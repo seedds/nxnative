@@ -379,7 +379,10 @@ int main(void) {
             for (uint64_t k = 0; g_imgpath[0] && k < g_mnt[0].img->n; k++) free(g_imgpath[0][k]);
             free(g_imgpath[0]); g_imgpath[0] = NULL;   // the tests reuse mount slot 0 for other images
         }
+        uint64_t fn_, fb, fns; dm_fs_frame_take(&fn_, &fb, &fns);   // reset the read counters: from here on, the checks below own them (the DM_FSLOG reads above are not counted here)
         CHECK(read_fs("rom:/data/a", got, sizeof got) && !strcmp(got, "hello"), "reads a file"); CHECK(read_fs("rom:/data/../data/c", got, sizeof got) && !strcmp(got, "xy"), "reads the next file, through ..");
+        dm_fs_frame_take(&fn_, &fb, &fns);
+        CHECK(fn_ == 2 && fb == 7 && fns < 2000000000ull, "the reads count as 2 reads of the bytes they served, 0–2 s for both (got %llu / %llu / %llu ms)", (unsigned long long)fn_, (unsigned long long)fb, (unsigned long long)fns / 1000000);   // "hello" 5 + "xy" 2 (the image entry clamps the read at the file end, never past it)
         uint64_t h; size_t n = 0; int64_t sz = 0; char b[16] = {0};
         CHECK(h_fs_OpenFile(&h, "rom:/data/a", MODE_READ) == RES_OK && h_fs_ReadFile(&n, h, 3, b, 10) == RES_OK && n == 2 && !memcmp(b, "lo", 2), "a read stops at the end of the file (got %zu)", n);
         CHECK(h_fs_GetFileSize(&sz, h) == RES_OK && sz == 5 && h_fs_GetFileOpenMode(h) == MODE_READ, "size 5, open for reading");

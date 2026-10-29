@@ -314,6 +314,14 @@ struct LauncherView: View {
                 AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
+            Box {
+                saveDataRow(icon: "square.and.arrow.up", title: "Export Save Data…") { exportSave() }
+                saveDataRow(icon: "square.and.arrow.down", title: "Import Save Data…") { importSave() }
+                Text("Export keeps a copy of the game's last save as a file. Import replaces this game's save with one; the replaced save is kept beside it.")
+                    .font(.footnote).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
                 Box {
                     if PrewarmManifestUpdate.available { PrewarmManifestRow() }
@@ -362,6 +370,48 @@ struct LauncherView: View {
                 }
             }
         }
+    }
+
+    private func saveDataRow(icon: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            HStack(spacing: 12) {
+                RowLabel(icon: icon) { Text(title) }
+                Spacer(minLength: 8)
+                Image(systemName: "chevron.right").font(.system(size: 11, weight: .semibold)).foregroundStyle(.tertiary).accessibilityHidden(true)
+            }
+            .contentShape(.rect)
+        }
+        .buttonStyle(PressRow())
+    }
+
+    // The save panel starts where a player looks for a file; the archive is written there (SaveData.export)
+    private func exportSave() {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [SaveData.contentType]
+        panel.nameFieldStringValue = SaveData.suggestedFileName()
+        panel.directoryURL = try? SaveData.defaultExportURL().deletingLastPathComponent()
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try SaveData.export(to: url); alert("Save data", "Exported to \(url.path)") }
+        catch { alert("Save data", error.localizedDescription, style: .warning) }
+    }
+
+    private func importSave() {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = [SaveData.contentType]
+        panel.canChooseDirectories = false
+        panel.allowsMultipleSelection = false
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        do { try SaveData.importArchive(from: url); alert("Save data", "Imported. The game starts with it.") }
+        catch { alert("Save data", error.localizedDescription, style: .warning) }
+    }
+
+    private func alert(_ title: String, _ text: String, style: NSAlert.Style = .informational) {
+        let a = NSAlert()
+        a.messageText = title
+        a.informativeText = text
+        a.alertStyle = style
+        a.addButton(withTitle: "OK")
+        a.runModal()
     }
 }
 

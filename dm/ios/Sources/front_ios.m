@@ -75,7 +75,7 @@ static UILabel *front_ios_fps_label(void);
     if (self.maxPixelWidth > 0) scale = MIN(scale, self.maxPixelWidth / MAX(self.bounds.size.width, 1));
     l.contentsScale = scale;
     screen_refresh();   // an iPad window moved to another display lays out again (the display scale trait above)
-    CGSize px = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);
+    CGSize px = CGSizeMake(round(self.bounds.size.width * l.contentsScale), round(self.bounds.size.height * l.contentsScale));
     if (!CGSizeEqualToSize(l.drawableSize, px)) { l.drawableSize = px; dm_fstep_settle(); }
 }
 @end
@@ -246,7 +246,20 @@ static void launcher_done(void) { [g_root startGame]; }
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
     if (!onTV && self.customPicture)
         layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
-    if (!onTV) self.game.frame = layout.game;
+    if (!onTV) {
+        // Keep the view and its drawable on the same physical-pixel grid. A fractional fit
+        // (782.222222 points at 3x) otherwise stretches a rounded 2346-pixel drawable.
+        // There is no Fill/cover layout any more (the custom picture stays inside the view), so every edge snaps inward.
+        CGFloat scale = self.view.window.windowScene.screen.nativeScale;
+        if (scale <= 0) scale = MAX(self.game.traitCollection.displayScale, 1);
+        CGRect r = layout.game;
+        CGFloat x0 = ceil(CGRectGetMinX(r) * scale);
+        CGFloat y0 = ceil(CGRectGetMinY(r) * scale);
+        CGFloat x1 = floor(CGRectGetMaxX(r) * scale);
+        CGFloat y1 = floor(CGRectGetMaxY(r) * scale);
+        layout.game = CGRectMake(x0 / scale, y0 / scale, MAX(x1 - x0, 0) / scale, MAX(y1 - y0, 0) / scale);
+        self.game.frame = layout.game;   // touch mapping below uses this same snapped rectangle
+    }
     layout.topSafeOnly = duoPortrait;
     NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];

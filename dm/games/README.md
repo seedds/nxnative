@@ -259,6 +259,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [FIFA 23 Legacy Edition](01001C8016B4E000/README.md) | `01001C8016B4E000` | 1.0.0, 1.0.3 | 13.3.5 | EA proprietary engine | NVN | — |
 | [Fire Emblem Engage](0100A6301214E000/README.md) | `0100A6301214E000` | 2.0.0 | 12.3.7 | Unity 2020.3.18f1 IL2CPP, Wwise | NVN | [60 fps target](0100A6301214E000/README.md#frame-rate) |
 | [Fire Emblem Fortune's Weave](04007EF01F8AE000/README.md) | `04007EF01F8AE000` | v131072 (Switch 2) | 22.2.0 (Ounce) | Intelligent Systems' engine, NintendoWare | NVN2 | 60 fps target, [120 fps option](04007EF01F8AE000/README.md#frame-rate) |
+| [Fire Emblem: Shadow Dragon and the Blade of Light](0100A12011CC8000/README.md) | `0100A12011CC8000` | 1.0.0 | 10.4.0 | an NES game inside `main` (no RomFS) | OpenGL | — |
 | [Fire Emblem: Three Houses](010055D009F78000/README.md) | `010055D009F78000` | 1.2.0 | 6.5.0 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](010055D009F78000/README.md#frame-rate) |
 | [Fire Emblem Warriors: Three Hopes](010071F0143EA000/README.md) | `010071F0143EA000` | 1.0.2 (Mac prologue battle tested) | 12.3.7 | Koei Tecmo's KTGL | NVN | — |
 | [Fitness Boxing 2: Rhythm & Exercise](0100073011382000/README.md) | `0100073011382000` | 1.2.0 (Mac tutorial tested) | 9.4.1 | Unity 2019.3.2f1 IL2CPP, FMOD | NVN | — |

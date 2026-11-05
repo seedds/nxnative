@@ -149,7 +149,7 @@ class ScratchWork(unittest.TestCase):
                 seen: dict[str, str] = {}
                 def stop(env, *a, out=seen): out.update(env); raise Stop()
                 said = self.run_main_to_prereqs(stop)
-                self.assertEqual(Path(seen['WORK']), Path(seen['DM_ROOT']) / 'tmp')
+                self.assertEqual(Path(seen['WORK']), Path(seen['DM_ROOT']) / nsp.TMP)
                 self.assertFalse(any(m.startswith('scratch folder (WORK): ') for m in said))
 
     def test_caller_work_uses_task_owned_subdir_and_cleans_up_on_exit(self):

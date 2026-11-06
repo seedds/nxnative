@@ -58,8 +58,6 @@ dm/gfx/tests/t_tex_fit_root.m	clang-analyzer-nullability.NullablePassedToNonnull
 dm/gfx/tests/t_transform_feedback.m	bugprone-suspicious-memory-comparison	4
 dm/gfx/tests/t_transform_feedback.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/gfx/tests/t_view_swizzle.m	clang-analyzer-nullability.NullablePassedToNonnull	2
-dm/gfx/vk/hle_vk.m	clang-analyzer-security.ArrayBound	1
-dm/gfx/vk/hle_vk.m	clang-analyzer-unix.Malloc	1
 dm/gfx/vk/hle_vk.m	misc-misplaced-const	3
 dm/host/haptics_apple.m	clang-analyzer-nullability.NullablePassedToNonnull	1
 dm/host/hle_fs.c	bugprone-suspicious-realloc-usage	3

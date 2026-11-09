@@ -90,6 +90,17 @@ class VariantStartup(unittest.TestCase):
         mods = self.app / 'mods'
         self.assertIn(f'DM_ROMFS_OVERLAY={self.variant / "romfs"}:/other-mod:{mods / "000"}:{mods / "001"}', result.stdout.splitlines())
 
+    def test_documents_res_overlay_replaces_a_set_overlay(self):
+        (self.variant / 'romfs').mkdir(parents=True)
+        (self.variant / 'env.txt').write_text('DM_FPS_TARGET=0\n')
+        (self.doc / 'res_overlay').mkdir()
+        (self.app / 'mods/000').mkdir(parents=True)
+        result = self.boot(DM_ROMFS_OVERLAY='/stale-mod')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        mods = self.app / 'mods'
+        self.assertIn(f'DM_ROMFS_OVERLAY={self.variant / "romfs"}:{self.doc / "res_overlay"}:{mods / "000"}', result.stdout.splitlines())
+        self.assertIn(f'boot: game file overlay {self.doc / "res_overlay"}', result.stderr)
+
     def test_packed_mods_alone(self):
         (self.app / 'mods/000').mkdir(parents=True)
         result = self.boot()

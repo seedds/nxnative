@@ -27,6 +27,9 @@ dm/host/hle_movie_vt.h	hle:*H264Decoder*	VideoToolbox reference history and life
 dm/host/hle_movie_vt.h	hle:_ZN*5movie7Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/ios/tests/*	-	iOS tests
 .github/*	-	CI
+dm/third_party/d2r-mobile/*	-	license text
+dm/tools/nx_extract_bin/THIRD-PARTY-NOTICES.txt	-	license notices
+dm/gfx/tools/dmsh_xlate_bin/THIRD-PARTY-NOTICES.txt	-	license notices
 dm/games/*/README.md	-	a game's note
 dm/games/*/smoke.tsv	-	a harness route
 dm/games/*/bench.tsv	-	a benchmark route

@@ -914,6 +914,11 @@ check_t_primitive_restart: RUN_ENV = MTL_DEBUG_LAYER=1
 t_depth16_clear: $(OBJ_DIR)/t/t_depth16_clear.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_depth16_clear: RUN_ENV = MTL_DEBUG_LAYER=1
+# The stereo tap and the headset's pass (dm/host/immersive_mac.m), drawn without a headset
+$(OBJ_DIR)/t/t_stereo.m.o $(OBJ_DIR)/up2/host/immersive_mac.m.o: ../../host/immersive_mac.h ../nvn/mtl_stereo.h
+t_stereo: $(OBJ_DIR)/t/t_stereo.m.o $(OBJ_DIR)/up2/host/immersive_mac.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW) -framework Cocoa -framework CompositorServices -framework ARKit
+check_t_stereo: RUN_ENV = MTL_DEBUG_LAYER=1
 t_clear_ds: $(OBJ_DIR)/t/t_clear_ds.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_clear_ds: RUN_ENV = MTL_DEBUG_LAYER=1

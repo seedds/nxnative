@@ -54,6 +54,7 @@ The work folder `0400D4201C6EA000-work` beside the dump has `run/boot.sh <log> <
 
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles).
 - [A game that decodes its code at run time](../../../docs/reference/services.md#a-game-that-decodes-its-code-at-run-time) and [NRR version 1](../../../docs/reference/services.md#nrr-version-1).
+- [The NRO capture takes the AppleDouble file for the captured module](../../../docs/reference/packing.md#the-nro-capture-takes-the-appledouble-file-for-the-captured-module): the build stopped after the capture boot on an exFAT drive.
 - [One scrambled archive indexed by the NRO](../../../docs/reference/shaders.md#one-scrambled-archive-indexed-by-the-nro).
 - [Shared font stand-ins sized for the game's font engines](../../../docs/reference/services.md#shared-font-stand-ins-sized-for-the-games-font-engines): a null pointer in `nn::font` at boot (resolved: the host's fonts load in the game's own 50 KB engine).
 - [A thread's arguments in slots its starter reuses after connecting to a service](../../../docs/reference/threads.md#a-threads-arguments-in-slots-its-starter-reuses-after-connecting-to-a-service): a crash at boot about once in a dozen runs.

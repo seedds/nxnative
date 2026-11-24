@@ -166,6 +166,45 @@ int main(void) { @autoreleasepool {
     EXPECT("batched archive: first group's base", 1, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f1", 0) error:nil] != nil);
     EXPECT("batched archive: second group's base", 1, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f2", 0) error:nil] != nil);
     EXPECT("batched archive: absent depth entry stays absent", 0, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f1", 1) error:nil] != nil);
+    // An archive in more files than one (pso_offline.py PART_PIPELINES; Metal looked up none of the bases of one merge of Metroid Prime 4 Beyond's 130,000): here a file per group,
+    // <gpu>.mtl4a, <gpu>-part-02-of-03.mtl4a, ...; the host opens every one with the first, takes a base from each and the probe finds the bases of all of them
+    NSString *parted = [root stringByAppendingPathComponent:@"parted"];
+    if (sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --shader-map %@/shader_map.tsv --out %@ --work %@/parted-work --batch-size 1 --part-pipelines 1 > %@/pso_parted.log 2>&1",
+            tool, gpu, msl, tables, tables, parted, root, root])) {
+        NSString *log = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_parted.log"] encoding:NSUTF8StringEncoding error:nil];
+        fprintf(stderr, "pso_offline.py in parts failed:\n%s\n", log.UTF8String); return 1;
+    }
+    NSArray<NSString *> *partNames = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:parted error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@", [gpu stringByAppendingString:@"-part-"]]];
+    EXPECT("parts: a file per group (two bases, the compute pipelines)", 2, partNames.count);
+    @autoreleasepool {
+        id<MTL4Archive> real = g_arch_bundle; NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSString *realDir = g_bundle_dir;
+        NSMutableArray *list = [NSMutableArray array]; g_arch_bundle = nil;
+        setenv("DM_PSO_BUNDLE", parted.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: every file opened", partNames.count + 1, list.count);
+        EXPECT("parts: every file one of the bundle's", partNames.count + 1, g_arch_bundles.count);
+        EXPECT("parts: the first file first", 1, g_arch_bundle && list.count && list[0] == g_arch_bundle);
+        EXPECT("parts: the first group's base", 1, bundle_render(pre_desc(@"v1", @"f1", 0)) != nil);
+        EXPECT("parts: the second group's base", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
+        EXPECT("parts: the second group's base is not in the first file", 0, [g_arch_bundle newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f2", 0) error:nil] != nil);
+        NSString *txt = [NSString stringWithContentsOfFile:[tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+        NSString *prest = [NSString stringWithContentsOfFile:[parted stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+        EXPECT("parts: the probe finds the bases of every file", 1, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        g_arch_bundles = @[g_arch_bundle];
+        EXPECT("parts: without the other files the probe misses theirs", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        // The last file holds only the compute pipelines, so the probe, which samples bases, finds every one without it: its name's count says it is missing
+        NSArray<NSString *> *sorted = [partNames sortedArrayUsingSelector:@selector(compare:)];
+        EXPECT("parts: the names carry the count", 1, [sorted.firstObject hasSuffix:@"-part-02-of-03.mtl4a"] && [sorted.lastObject hasSuffix:@"-part-03-of-03.mtl4a"]);
+        NSString *last = [parted stringByAppendingPathComponent:sorted.lastObject], *held = [root stringByAppendingPathComponent:@"held-part.mtl4a"];
+        EXPECT("parts: last file set aside", 1, [NSFileManager.defaultManager moveItemAtPath:last toPath:held error:nil]);
+        [list removeAllObjects]; g_arch_bundle = nil; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: a missing file is seen", 0, g_arch_bundle_whole);
+        EXPECT("parts: the other files' bases are still taken", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
+        EXPECT("parts: a missing file fails the probe that found every base", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        [NSFileManager.defaultManager moveItemAtPath:held toPath:last error:nil];
+        [list removeAllObjects]; g_arch_bundle = nil; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: every file back, whole again", 1, g_arch_bundle_whole && pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        g_arch_bundle_whole = 1; g_arch_bundle = real; g_arch_bundles = realAll; g_bundle_dir = realDir; setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1);
+    }
     // Whether a vertex shader writes the layer is its reflection's layer_out (dmsh_entry.py layer_out), as shader_load takes it, not the layer's name in its library: one with layer
     // entry points of its own (entry_layer, vs_layer_entry) names it there, and its main0 pairs get a base. One whose main0 writes it (layer_out) gets none: its pipelines take an input
     // primitive class
@@ -301,15 +340,15 @@ int main(void) { @autoreleasepool {
     @autoreleasepool {
         NSString *txt = [NSString stringWithContentsOfFile:[tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
         NSString *own = [arch stringByAppendingPathComponent:[[[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'p' AND self ENDSWITH '.mtl4a'"]] firstObject]];
-        id<MTL4Archive> real = g_arch_bundle; NSError *e = nil;
-        g_arch_bundle = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:own] error:&e];
+        id<MTL4Archive> real = g_arch_bundle; NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSError *e = nil;
+        g_arch_bundle = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:own] error:&e]; g_arch_bundles = g_arch_bundle ? @[g_arch_bundle] : @[];
         EXPECT("archive guard: real serialized archive accepted", 1, arch_file_ok(own));
         arch_reads rd = {0}; EXPECT("archive reads: serialized archive checked", 1, arch_file_check(own, &rd));
         EXPECT("archive reads: serialized archive, records and libraries", 1, rd.n >= 2);
         EXPECT("archive reads: serialized archive opens", 1, arch_open(own, &e) != nil);
         EXPECT("probe: another archive opened", 1, g_arch_bundle != nil);
         EXPECT("probe: its bases are not this run's", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, rest));
-        g_arch_bundle = real;
+        g_arch_bundle = real; g_arch_bundles = realAll;
         EXPECT("probe: the bundled archive holds them", 1, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, rest));
         EXPECT("probe: not for the other depth mode", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 1), 1, rest));
         // Raw-pair sampling can hit only ineligible pairs: 0 of 0 lookups must not suppress the device prebuild.

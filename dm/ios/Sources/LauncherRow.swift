@@ -165,6 +165,7 @@ enum Symbols {
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
         "DM_PAD_PRESS_TO_JOIN": "person.badge.plus",
+        "DM_PAD_LETTERS": "a.circle",
         "DM_SW2": "gamecontroller",
         "DM_NETWORK": "wifi",
         "DM_MIC": "mic",

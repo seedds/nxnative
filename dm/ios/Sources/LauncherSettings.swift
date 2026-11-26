@@ -62,6 +62,7 @@ final class LauncherModel: ObservableObject {
     let fixed: Set<String>      // set by an env file or by the launch environment: shown, not changed
     let fromLaunch: Set<String>   // of those, the ones the launch environment set (a front end's launch overrides, Xcode; DM_ENV_LAUNCH_KEYS from launcher.c or main.m)
     let ignoreSaved: Bool   // DM_SAVED_CHOICES=0: start from the defaults, and leave the saved choices as they are
+    let skipsLauncher: Bool
     @Published var values: [String: String] = [:]
 
     private let defaults: UserDefaults
@@ -73,6 +74,7 @@ final class LauncherModel: ObservableObject {
         fromLaunch = Set((env["DM_ENV_LAUNCH_KEYS"] ?? "").split(separator: " ").map(String.init))
         fixed = fromLaunch.union((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init))
         ignoreSaved = env["DM_SAVED_CHOICES"] == "0"
+        skipsLauncher = env["DM_LAUNCHER"] == "0"
         if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
         for s in settings {
             if fixed.contains(s.env), let v = env[s.env] {
@@ -163,8 +165,10 @@ final class LauncherModel: ObservableObject {
     // environment without writing UserDefaults.
     func apply(persist: Bool = true) {
         for s in settings {
-            let v = values[s.env] ?? s.def
-            if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(v) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }
+            let chosen = values[s.env] ?? s.def
+            if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(chosen) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }
+            // A skipped launcher cannot recover a menu hidden by a saved choice.
+            let v = !persist && skipsLauncher && s.env == "DM_MENU_BUTTON" ? s.def : chosen
             if persist { store(s, v) }
             setenv(s.env, v, 1)
             let tag = s.isDefault(v) ? "" : (persist ? " (changed)" : " (saved choice)")

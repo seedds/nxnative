@@ -1,0 +1,37 @@
+# Beyond Good & Evil - 20th Anniversary Edition (Ubisoft's Jade engine, Wwise, Bink 2), SDK 16.2.0, NVN.
+
+# ---- Identity ----
+title_id	0100E0A01DD20000
+program_id	0100E0A01DD20000
+
+# ---- App ----
+name	Beyond Good & Evil - 20th Anniversary Edition
+ipa	BeyondGoodEvil20thAnniversaryEdition.ipa
+app_category	public.app-category.adventure-games
+# A 3D game played with both sticks
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=505d9b393fb14e661366433c3b7871d6	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is GLSLC, which main does not call: not loaded
+modules	main sdk
+romfs_marker	Data/Paks/Resources.pak
+zip_store	.bk2:.pak:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB (3.14 GB in a 3.25 GB heap region); the NPDM declares no system resource
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data /Config/=config
+shader_note	Beyond Good & Evil - 20th Anniversary Edition shaders
+# The game selects near=0 at run time. Prebuild the same vertex entry point.
+depth_mode	zero

@@ -8,7 +8,7 @@
 #   DM_COPY_ROMFS=NO leaves the game files (RomFS) out of the IPA, as it does for the Xcode build phase: the package then stays small (a large game's full package can exceed what iOS extracts), and the app takes the files from Documents/romfs.img (scripts/push_romfs.sh); default: they are packed
 #   DM_SHADER_FILES=1 packs an NVN game's shader library as its separate files, msl/b-<chain>/, not as the one file b-<chain>.img, for install tools that cannot copy a large file (AltServer; pack_ipa.py --shader-files); default: off
 #   DM_ENTITLEMENTS is the unsigned IPA's entitlements, signed ad-hoc into the executable. Unset: the kernel memory triplet (Increased Memory Limit, Extended Virtual Addressing and
-#   the developer-only Increased Debugging Memory Limit). "distribution": IML + EVA (the two a distribution signing can carry). Empty string: none. Other values: the path of a plist.
+#   the developer-only Increased Debugging Memory Limit). "distribution": IML + EVA (the two a distribution signing can carry). Empty string: none. Other values: the path of a plist (relative to the caller's directory).
 #   AOC=add-on content directory (default $W/data/aoc; when it exists it goes to DmIOS.app/aoc/<index>/; an empty string = none), GFXAPI=nvn / vulkan / gl / none (default: by the shader libraries in MSL_IOS)
 #   The app name is the game name in the base NSP's control data ($W/data/v0/control.nacp, else the one next to the RomFS), the app version is the display version in the packed game's control data (the one next to the RomFS:
 #   nx_extract saves the update's there when an update is packed, else the base game's), the bundle ID is org.nxnative.<base game title ID in lowercase> (DM_DISPLAY_NAME / DM_APP_VERSION / DM_BUNDLE_ID override them);
@@ -27,7 +27,7 @@
 set -u
 # Both output modes change directories before copying the caller's entitlements.
 case ${DM_ENTITLEMENTS-} in
-  '' | /*) ;;
+  '' | distribution | /*) ;;
   *) DM_ENTITLEMENTS=$PWD/$DM_ENTITLEMENTS ;;
 esac
 cd "$(dirname "$0")/.." || exit 1

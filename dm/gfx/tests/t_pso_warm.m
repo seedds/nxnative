@@ -149,10 +149,12 @@ static void singleflight(NSString *dir) {
     }
     pso_key key = {0}; key.cfmt[0] = MTLPixelFormatRGBA8Unorm; key.samples = 1; key.chmask = 15;
     NSString *manifest = [dir stringByAppendingPathComponent:@"concurrent.tsv"];
-    NSString *text = [NSString stringWithFormat:@"S\twarm-vs\t0\n%@%@", row_pair(&key, "warm-fs", 0), row_pair(&key, "warm-fs2", 0)];
+    pso_key bad = key; bad.cfmt[0] = MTLPixelFormatDepth32Float;
+    NSString *text = [NSString stringWithFormat:@"S\twarm-vs\t0\n%@%@%@",
+                      row(&bad, 0), row(&key, 0), row_pair(&key, "warm-fs2", 0)];
     EXPECT("concurrent manifest written", 1, [text writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
     long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[manifest], &lines);
-    EXPECT("legacy S row ignored, two R pairs are distinct warm tasks", 2, lines == 2 && tasks.count == 2 ? 2 : 0);
+    EXPECT("legacy S and invalid R ignored, two valid R pairs are distinct warm tasks", 2, lines == 2 && tasks.count == 2 ? 2 : 0);
     if (tasks.count != 2) return;
     pso4_init();   // Match warm_start: initialize the real compiler before substituting the test device.
     WarmGateDevice *gate = [WarmGateDevice new]; gate->device = g_dev;

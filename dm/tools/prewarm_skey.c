@@ -19,7 +19,7 @@ int main(void) {
         line[strcspn(line, "\n")] = '\0';
         pso_skey key;
         if (line[1] != '\t' || (line[0] != 'R' && line[0] != 'M') ||
-            (line[0] == 'R' ? pso_skey_parse(line + 2, &key) : pso_mesh_skey_parse(line + 2, &key)) ||
+            (line[0] == 'R' ? pso_seed_render_parse(line + 2, &key) : pso_mesh_skey_parse(line + 2, &key)) ||
             !memchr(key.vs, 0, sizeof key.vs) || !memchr(key.fs, 0, sizeof key.fs) ||
             !library_name(key.vs, line[0] == 'R' && key.vs_stage == 0) ||
             (key.fs[0] && !library_name(key.fs, 0)) ||

@@ -2,6 +2,7 @@ import hashlib
 import os
 from pathlib import Path
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -115,6 +116,18 @@ class ImportSeeds(unittest.TestCase):
                          + '\n'.join([mesh, compute]) + '\n')
         self.assertIn('No manifest updates.', self.run_import('--apply').stdout)
         self.assertEqual(len(list(self.inbox.glob('*.tsv'))), 3)
+
+    def test_reject_depth_in_color_target_but_accept_depth_attachment(self):
+        render = bytearray.fromhex(key(SECOND_VERTEX))
+        mesh = bytearray.fromhex(key(MESH, 4))
+        # Serialized colour formats start at byte 104; depth follows the eight colour slots.
+        struct.pack_into('<I', render, 104, 252)
+        struct.pack_into('<I', mesh, 104 + 7 * 4, 252)
+        valid = bytearray.fromhex(key(SECOND_VERTEX))
+        struct.pack_into('<I', valid, 104 + 8 * 4, 252)
+        self.upload(f'R\t{render.hex()}', f'M\t{TASK}\t{mesh.hex()}', f'R\t{valid.hex()}')
+        self.assertIn('2 invalid pipeline', self.run_import('--apply').stdout)
+        self.assertEqual(self.manifest.read_text(), self.original + f'# Inbox captures from 1.0.0.\nR\t{valid.hex()}\n')
 
     def test_legacy_s_rows_are_ignored_and_captures_clean_up(self):
         s_only = self.upload(f'S\t{VERTEX}\t0', f'S\t{COMPUTE}\t5')

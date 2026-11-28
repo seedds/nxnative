@@ -68,9 +68,22 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
     return 0;
 }
 
+// An imported seed must not bind a depth/stencil-only pixel format as a colour target.
+static inline int pso_seed_render_parse(const char *hex, pso_skey *out) {
+    if (pso_skey_parse(hex, out)) return -1;
+    for (int i = 0; i < 8; i++) {
+        switch (out->k.cfmt[i]) {
+        case PSO_D16: case PSO_D32: case PSO_S8: case PSO_D32S8: case PSO_X32S8:
+        case 255: case 262:   // Metal's Mac-only Depth24Unorm_Stencil8 and X24_Stencil8
+            return -1;
+        }
+    }
+    return 0;
+}
+
 // M rows carry their optional object shader separately. They never use a tile-specialized fragment or a vertex layout.
 static inline int pso_mesh_skey_parse(const char *hex, pso_skey *out) {
-    if (pso_skey_parse(hex, out) || !out->vs[0] || (out->vs_stage != 4 && out->vs_stage != 7) ||
+    if (pso_seed_render_parse(hex, out) || !out->vs[0] || (out->vs_stage != 4 && out->vs_stage != 7) ||
         (out->fs[0] && out->fs_stage != 1) || out->merged || out->fz ||
         out->k.vs || out->k.fs || out->k.fsfn || !pso_ds_valid(out->k.dfmt, out->k.sfmt)) return -1;
     out->vs_stage = 4;   // An older prewarm S row could load this mesh with NVN2's stage 7; warm_parse also checks the shader map.

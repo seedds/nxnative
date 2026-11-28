@@ -1820,6 +1820,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **See also:** [Archive lookups asked every file](#archive-lookups-asked-every-file-so-a-few-files-made-a-start-compile-every-base-again), [Metal's archiver store filled by one flush period](#metals-archiver-store-filled-by-one-flush-period).
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md), [Cuphead](../../dm/games/0100A5C00D162000/README.md).
 
+### A prewarm seed puts a depth format in a colour slot
+
+- **Symptom:** Metal aborts before the first frame during shader preparation: `MTLPixelFormatDepth32Float is not color renderable`.
+- **Cause:** an inbox render seed imported in `045c179f` put Depth32Float in colour slot 0 with no depth or stencil attachment. The depth/stencil pair itself passed validation, and the prewarm descriptor passed the colour format through to Metal.
+- **Fix:** remove the invalid OoT seed and use the same seed parser in the host and the importer to reject depth/stencil-only formats in colour slots. A depth attachment is still allowed in its own slot.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) on an iPhone Duo: stock `e68ccb49` reproduced the abort with that row alone.
+
 ### An iPhone builds its prewarm lists' pipelines again after an iOS update
 
 - **Symptom:** after an iOS update, every start of the app logs one `[RED] pipeline archive file …/pso_archive/<file>.mtl4a not usable (deployment target for architecture applegpu_g18p found in archive … is not compatible with current OS)` per file of the device's archive (Ocarina of Time on an iPhone 17 after iOS 27.2.1: 121 files, at every start until [PR #2539](https://github.com/seedds/nxnative/pull/2539) removed them), and the device builds the prewarm lists' bases and mesh pipelines again: at the prepare step for the listed ones, at their first draw in play for the others (`pipelines up to frame N: … bases compiled 17 / 12872 ms`, and `4 / 45122 ms` in Castle Town, in windows that ran at 12-22 fps). The archive bundled with the app still opens.

@@ -189,10 +189,19 @@ def apf():
     return h + struct.pack('<I', ss.fnv1a32(h)) + packed + directory
 
 
+def hbh1():
+    """A Level-5 HBH1 file of one vertex stage: 'HBH1', six (offset, length) section pairs from +4, of which only the fifth (the NXGL section) is filled; NXGL: the magic, version 1,
+    code offset 0x20, code length, control offset, control length, 8 zero bytes, the code area, the control section"""
+    ctl, code = VS
+    nxgl = b'NXGL' + struct.pack('<5I', 1, 0x20, len(code), 0x20 + len(code), len(ctl)) + bytes(8) + code + ctl
+    d = bytearray(0x40); d[:4] = b'HBH1'; struct.pack_into('<II', d, 0x24, 0x40, len(nxgl))
+    return bytes(d + nxgl)
+
+
 def seeds():
     b = bnsh()
     return {'bnsh': b, 'bahs': bahs(), 'mshd': mshd(), 'sarc-yaz0': yaz0(sarc([(b'shader.bnsh', b)])), 'glslc': glslc([VS]), 'glslc-program': glslc([VS, PS]),
-            'sdf': sdf(), 'arh1': arh1(), 'rgxd': rgxd(), 'nxsd': nxsd(), 'nxvs': nxsh(b'NXVS', VS), 'nxfs': nxsh(b'NXFS', PS), 'vfs2': vfs2(), 'dbx': dbx(), 'nsgz': nsgz(), 'apf': apf()}
+            'sdf': sdf(), 'arh1': arh1(), 'rgxd': rgxd(), 'nxsd': nxsd(), 'nxvs': nxsh(b'NXVS', VS), 'nxfs': nxsh(b'NXFS', PS), 'vfs2': vfs2(), 'dbx': dbx(), 'nsgz': nsgz(), 'apf': apf(), 'hbh1': hbh1()}
 
 
 def check(data):

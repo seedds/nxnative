@@ -23,7 +23,7 @@ if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_A
     sys.exit(f'[RED] Capstone {capstone.__version__} is unsupported; the rewriter requires Capstone 5.x. Run: {shlex.join([sys.executable, "-m", "pip", "install", "capstone>=5,<6"])}')
 from capstone import *
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
-import mod_layout, nso, nso_asm, nso_syms
+import mod_layout, nso, nso_asm, nso_code, nso_syms
 from nso_asm import *   # the instruction encoders (B, ADRP, LDRX, ...), shared with the per-build patch files
 
 # The NSP script terminates a failed or cancelled rewrite with SIGTERM. Exit through the pool's context manager so it reaps the workers too.
@@ -234,8 +234,8 @@ UE_FIXED_PTR, UE_FIXED_FIELD, UE_FIXED_FLAG, ue_fixed_why = ue_fixed_rate.find(b
 if UE_FIXED_PTR is not None: print(f'{NAME}: {ue_fixed_why} (ue_fixed_rate.py)')
 elif ue_fixed_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_fixed_why[6:]}: the host cannot write it')
 
-# ---- Unity's frame rate (main: dm/tools/unity_fps.py finds Application.targetFrameRate and QualitySettings' vSyncCount through the engine's internal-call table, without a build ID) ----
-# The fixups table names their places (UNITY_TARGET_FPS; UNITY_QS_PTR, _IDX, _ARR, _SIZE, _VSYNC); the host writes the profile's fps_target there (hle_fpslock.c)
+# ---- Unity's frame rate (main: dm/tools/unity_fps.py) ----
+# The fixups name the internal-call settings and the NVN device's count and wait period. The host applies the profile's fps_target (hle_fpslock.c).
 import unity_fps
 UNITY_FPS, unity_why = unity_fps.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else ({}, '')
 if UNITY_FPS: print(f'{NAME}: {unity_why} (unity_fps.py)')
@@ -770,67 +770,11 @@ def site_retry_window(parts):
         emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(BX(here(), t)); emit(NOP)
     return start
 
-# ---- Function boundaries (eh_frame_hdr, or .eh_frame when a module has no .eh_frame_hdr) ----
-m0 = struct.unpack_from('<I', IMG, 4)[0]
-assert IMG[m0:m0 + 4] == b'MOD0'
-ehs_rel, ehe_rel = struct.unpack_from('<ii', IMG, m0 + 16)
-ehs, ehe = m0 + ehs_rel, m0 + ehe_rel
-def rd(o, enc):
-    fmt, app = enc & 0xF, enc & 0x70
-    spec, sz = {0x0: ('<Q', 8), 0x2: ('<H', 2), 0x3: ('<I', 4), 0x4: ('<Q', 8),
-                0xA: ('<h', 2), 0xB: ('<i', 4), 0xC: ('<q', 8)}[fmt]
-    v = struct.unpack_from(spec, IMG, o)[0]
-    if app == 0x10: v += o
-    if app == 0x30: v += ehs
-    return v, sz
-starts = set()
-if ehe > ehs:
-    _, penc, cenc, tenc = IMG[ehs:ehs + 4]
-    o = ehs + 4
-    _, s = rd(o, penc); o += s
-    nfde, s = rd(o, cenc); o += s
-    for _ in range(nfde):
-        a, s = rd(o, tenc); o += s
-        _, s = rd(o, tenc); o += s
-        starts.add(a)
-elif ehs_rel != 0:
-    # No .eh_frame_hdr (empty range in MOD0): devkitA64-linked modules (exlaunch plugins) point both ends at .eh_frame itself.
-    # Walk CIE/FDE records up to the zero terminator, indexing each CIE's 'R' pointer encoding by its offset.
-    cies, o = {}, ehs
-    while o + 8 <= len(IMG):
-        ln = struct.unpack_from('<I', IMG, o)[0]
-        if ln in (0, 0xFFFFFFFF) or ln < 4 or o + 4 + ln > len(IMG): break
-        cid = struct.unpack_from('<I', IMG, o + 4)[0]
-        if cid == 0:
-            ver = IMG[o + 8]
-            p = o + 9; aug = IMG[p:IMG.index(b'\0', p)].decode('latin1'); p += len(aug) + 1
-            if ver >= 4: p += 2   # address_size, segment_selector_size
-            for _ in range(2):    # code_alignment_factor (uleb), data_alignment_factor (sleb)
-                while IMG[p] & 0x80: p += 1
-                p += 1
-            if ver == 1: p += 1   # return_address_register
-            else:
-                while IMG[p] & 0x80: p += 1
-                p += 1
-            fenc = 0x00
-            if aug.startswith('z'):
-                while IMG[p] & 0x80: p += 1
-                p += 1
-                for c in aug[1:]:
-                    if c == 'R': fenc = IMG[p]; p += 1
-                    elif c == 'P': pe = IMG[p]; p += 1 + rd(p + 1, pe)[1]
-                    elif c == 'L': p += 1
-            cies[o] = fenc
-        else:
-            fenc = cies.get(o + 4 - cid)
-            if fenc is not None and fenc != 0xFF: starts.add(rd(o + 8, fenc)[0])
-        o += 4 + ln
-starts = sorted(x for x in starts if x < TEXT_END)
+# ---- Function boundaries ----
+starts = sorted({pc for pc, _ in nso_code.fde_table(IMG) if pc < TEXT_END})
 
 # ---- Linear scan to find all rewrite points (not relying on register read/write reports) ----
 # Data blocks in the text (nso_code.py: Absolum's main starts with 1.7 MB of them) are not code: words there that read as rewrite sites are left alone
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import nso_code
 DATA_BLOCKS = nso_code.data_blocks(IMG, TEXT_END, md)
 CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
 
@@ -1971,6 +1915,9 @@ with open(P('fixups.tsv'), 'w') as f:
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
     if 'target' in UNITY_FPS: f.write(f"# UNITY_TARGET_FPS\t{UNITY_FPS['target']:#x}\n")   # Unity's Application.targetFrameRate (unity_fps.py)
     if 'qs' in UNITY_FPS: f.write(''.join(f'# UNITY_QS_{k}\t{v:#x}\n' for k, v in zip(('PTR', 'IDX', 'ARR', 'SIZE', 'VSYNC'), UNITY_FPS['qs'])))   # its QualitySettings' vSyncCount (unity_fps.py)
+    if 'nvn' in UNITY_FPS:
+        count, period = UNITY_FPS['nvn']
+        f.write(f'# UNITY_NVN_COUNT\t{count:#x}\n# UNITY_NVN_PERIOD\t{period:#x}\n')
     if movie_native_color_keys(): f.write('# MOVIE_NATIVE_COLOR_KEYS\t0x1\n')
     for n, o in UE_CVARS.items(): f.write(f'# UE_CVAR:{n}\t{o:#x}\n')   # Unreal console variables (ue_cvar.py): the TAutoConsoleVariable registered under each name
     if RENDER_SCALE:   # a render-scale stub reads state +0x10, up to this scale (the loader holds DM_RENDER_SCALE to it; dm/games/settings.py offers the setting up to it)

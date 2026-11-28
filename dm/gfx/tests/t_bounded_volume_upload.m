@@ -89,6 +89,7 @@ static void run(pool_t *physical, pool_t *pool, uint64_t offset, unsigned format
 } }
 
 int main(void) { @autoreleasepool {
+    setenv("DM_NVN_SPARSE_TILES", "0", 1);
     mtl_init();
     if (!g_dev.supportsBCTextureCompression || !g_nvn_deswz_gpu || !nvn_deswz_gpu_sparse_supported()) return 77;
     size_t length = 1u << 20;

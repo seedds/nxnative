@@ -1,0 +1,47 @@
+# Game profile of Yo-kai Watch 4++ (Switch, base game v0 + update 2.2.0 = v917504). Plays on the Mac
+# Format: see dm/games/README.md
+# Level-5's engine with CRI middleware (CPK archives, ADX2 sound, Sofdec2 movies) on SDK 7.3.2, NVN; modules main + sdk.
+# The keys are the NSP script's provisional ones (dm/games/profile_guess.py), which booted and played as they are; the name, the IPA name and the shader note are written in English.
+# Shaders: Level-5 HBH1 files, one stage each, in data/nx/shader (shader.cpk and loose files): 1,353 shaders (shader_split.py hbh1_shaders)
+
+# ---- Identity ----
+title_id	010086C00AF7C000
+program_id	010086C00AF7C000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP
+name	Yo-kai Watch 4++
+# The 3D views' base size, docked then handheld (README.md, Resolution). DM_RENDER_SCALE scales it, but only the docked size.
+render_base	1600x900 1280x720
+ipa	YokaiWatch4.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# only the merged 2.2.0 copy is extracted; the base game's own build IDs are added when needed
+build	v917504	2.2.0	main=c7dab27f22acd2edfa334aeec30e5786	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v917504
+shader_versions	v917504
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	data/common/movie/yw4_eved_0002.usm
+zip_store	.awb:.cpk:.usm:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool minus 64 MB. That is a 3328 MB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/data/=data
+shader_note	Yo-kai Watch 4++ shaders
+
+# ---- Frame rate ----
+# 60 fps (30 on the Switch). A frame-step stub (patches.py) makes the game count 60 / the target vsyncs per frame, so 1 at 60 and 2 at 30.
+# The game then asks for present interval 1 itself at 60, so present_interval stays game. The game steps by the time that passed, and the host's whole-vsync step paces it (README.md, Frame rate).
+fps_target	60

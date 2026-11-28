@@ -1331,6 +1331,47 @@ int main(void) {
         printf("(compact records: %d cases, %d smaller, %zu bytes saved)\n", cases, smaller, saved);
         EXPECT("compact records expand to the canonical ones, in no more bytes", 0, bad);
         EXPECT("compact records are smaller in most cases", 1, smaller >= 35);
+        // Mixed plain, compact, op >= 64 (OP_DEPTH_BOUNDS), and special (OP_SIGNAL_EVENT) records through nq_flatten match nvn_rec_linear byte for byte,
+        // and NQ_COMMANDS buffer pooling reuses buffers across submissions without retaining > NQ_BPOOL_MAX allocations.
+        {
+            static uint32_t ev_w[16] __attribute__((aligned(4096)));
+            NVNmemoryPoolBuilder eb; NVNmemoryPool ep; P(nvnMemoryPoolBuilderSetDefaults)(&eb); P(nvnMemoryPoolBuilderSetStorage)(&eb, ev_w, sizeof ev_w); P(nvnMemoryPoolInitialize)(&ep, &eb);
+            NVNeventBuilder evb; NVNevent ev; P(nvnEventBuilderSetDefaults)(&evb); P(nvnEventBuilderSetStorage)(&evb, &ep, 0); P(nvnEventInitialize)(&ev, &evb);
+            g_rec_compact = 1;
+            P(nvnCommandBufferAddCommandMemory)(&ce, &mp, 0, sizeof m); P(nvnCommandBufferBeginRecording)(&ce);
+            P(nvnCommandBufferSetScissor)(&ce, 0, 0, 1280, 720);                         // compact
+            P(nvnCommandBufferSetDepthBounds)(&ce, 1, 0.1f, 0.9f);                      // plain op 64 (>= 64)
+            P(nvnCommandBufferSetLineWidth)(&ce, 2.0f);                                 // plain op < 64
+            P(nvnCommandBufferBindUniformBuffer)(&ce, NVN_SHADER_STAGE_FRAGMENT, 2, 0x30000, 0x100); // compact OPC_UBO
+            P(nvnCommandBufferBindColorState)(&ce, &cs);                                // compact OPC_STATE
+            P(nvnCommandBufferSignalEvent)(&ce, &ev, NVN_EVENT_SIGNAL_MODE_WRITE, NVN_EVENT_SIGNAL_LOCATION_BOTTOM, 0, 7); // special
+            P(nvnCommandBufferDrawElementsBaseVertex)(&ce, NVN_DRAW_PRIMITIVE_TRIANGLES, NVN_INDEX_TYPE_UNSIGNED_SHORT, 12, 0x10000, 3); // compact OPC_DRAW_IDX
+            P(nvnCommandBufferSetDepthClamp)(&ce, 1);                                   // plain op < 64
+            NVNcommandHandle hm = P(nvnCommandBufferEndRecording)(&ce);
+            size_t ln = 0; uint8_t *lin = nvn_rec_linear(hm, &ln);
+            nq_job j = {0}; j.objects.klen = 16;
+            nq_flatten(&j, (const uint8_t *)(uintptr_t)hm); nq_end(&j);
+            int flat_ok = j.staged_first && j.staged_first == j.staged_last && j.staged_first->kind == NQ_COMMANDS &&
+                          j.staged_first->length == ln && !memcmp(j.staged_first->bytes, lin, ln) && j.staged_first->signal_count == 1;
+            EXPECT("nq_flatten matches nvn_rec_linear on mixed plain/compact/op64/special records", 1, flat_ok);
+            uint8_t *buf = j.staged_first->bytes; size_t cap = j.staged_first->capacity;
+            pthread_mutex_lock(&nq_mu);
+            nq_buf_give_locked(buf, cap);
+            int pool_has = g_nq_bpool_n > 0 && g_nq_bpool_n <= NQ_BPOOL_N;
+            pthread_mutex_unlock(&nq_mu);
+            nq_node reuse = {0}; nq_buf_take(&reuse);
+            EXPECT("nq_buf_give_locked / nq_buf_take reuses pooled NQ_COMMANDS buffer", 1, pool_has && reuse.bytes != NULL && reuse.capacity >= 4096);
+            pthread_mutex_lock(&nq_mu);
+            nq_buf_give_locked(reuse.bytes, reuse.capacity);
+            int before_big = g_nq_bpool_n;
+            uint8_t *huge = malloc(16);
+            nq_buf_give_locked(huge, NQ_BPOOL_MAX + 4096);   // freed, not pooled
+            int after_big = g_nq_bpool_n;
+            pthread_mutex_unlock(&nq_mu);
+            EXPECT("nq_buf_give_locked does not pool buffers over NQ_BPOOL_MAX", before_big, after_big);
+            free(j.staged_first->signals); free(j.staged_first); free(j.objects.keys); free(j.objects.vals); free(lin);
+            P(nvnEventFinalize)(&ev); P(nvnMemoryPoolFinalize)(&ep);
+        }
         P(nvnCommandBufferFinalize)(&ce); P(nvnMemoryPoolFinalize)(&mp);
     }
     // 5b''. Host segment sizes (hostseg_size), as Super Mario Odyssey grants 512 bytes from an empty pool before recording: such a grant gets a HOSTSEG_SMALL segment; a recording
@@ -1792,6 +1833,68 @@ int main(void) {
         EXPECT("clearing packaged layout clears width too",0,((tex_builder_t*)&b)->d.pkg_layout);
         layout.layout[0]=0xff; layout.layout[1]=0xff; P(nvnTextureBuilderSetPackagedTextureLayout)(&b,&layout);
         EXPECT("all packaged H/D/W bits plus presence fit in 16 bits",0x1000,((tex_builder_t*)&b)->d.pkg_layout);
+    }
+
+    // A fully backed mip chain in a non-virtual pool needs no storage for the sparse tile padding after its last mip.
+    {
+        static uint8_t storage[2 * 65536] __attribute__((aligned(16384)));
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, 16384);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        NVNtextureBuilder b; NVNtexture texture;
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 16, 8); P(nvnTextureBuilderSetLevels)(&b, 2);
+        P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8); P(nvnTextureBuilderSetFlags)(&b, NVN_TEXTURE_FLAGS_SPARSE);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        const tex_t *t = (const tex_t *)&texture;
+        EXPECT("sparse builder retains its allocation size", 65536, P(nvnTextureBuilderGetStorageSize)(&b));
+        EXPECT("backed sparse mip chain uses two GOBs", 1024, t->L.size);
+        EXPECT("backed sparse mip chain retains its second mip offset", 512, nvn_tex_level_offset(&t->d, 1));
+        EXPECT("backed sparse mip chain retains its flag", NVN_TEXTURE_FLAGS_SPARSE, P(nvnTextureGetFlags)(&texture));
+        EXPECT("backed sparse mip chain is tracked", 1, nvn_dirty_tracked(t->mem, t->L.size));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
+    }
+
+    // An untracked texture can reuse its upload until an ordered write or the next submission.
+    {
+        enum { bytes = 16 * 8 * 4 };
+        static uint8_t storage[65536] __attribute__((aligned(16384)));
+        NVNmemoryPoolBuilder pb; NVNmemoryPool pool;
+        P(nvnMemoryPoolBuilderSetDefaults)(&pb); P(nvnMemoryPoolBuilderSetStorage)(&pb, storage, sizeof storage);
+        P(nvnMemoryPoolInitialize)(&pool, &pb);
+        nvn_dirty_remove_range(storage);
+        NVNtextureBuilder b; NVNtexture texture; NVNpackagedTextureLayout layout = {{1}};
+        P(nvnTextureBuilderSetDevice)(&b, &dev); P(nvnTextureBuilderSetDefaults)(&b);
+        P(nvnTextureBuilderSetSize2D)(&b, 16, 8); P(nvnTextureBuilderSetFormat)(&b, NVN_FORMAT_RGBA8);
+        P(nvnTextureBuilderSetPackagedTextureLayout)(&b, &layout);
+        P(nvnTextureBuilderSetStorage)(&b, &pool, 0); P(nvnTextureInitialize)(&texture, &b);
+        memset(storage, 0x11, bytes); memset(storage + 4096, 0x22, bytes);
+        NVNcopyRegion region = {0, 0, 0, 16, 8, 1};
+        uint64_t up, before, after;
+        mtl_pkg_stats(&up, &before);
+        P(nvnCommandBufferBeginRecording)(&cb); P(nvnCommandBufferSetCopyRowStride)(&cb, 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cb, &texture, NULL, &region, (NVNbufferAddress)(storage + 8192), 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cb, &texture, NULL, &region, (NVNbufferAddress)(storage + 12288), 0);
+        P(nvnCommandBufferCopyBufferToBuffer)(&cb, (NVNbufferAddress)(storage + 4096), (NVNbufferAddress)storage, bytes, 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cb, &texture, NULL, &region, (NVNbufferAddress)(storage + 16384), 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cb, &texture, NULL, &region, (NVNbufferAddress)(storage + 20480), 0);
+        NVNcommandHandle commands = P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnQueueSubmitCommands)(&q, 1, &commands); P(nvnQueueFinish)(&q);
+        mtl_pkg_stats(&up, &after);
+        EXPECT("untracked texture re-uploads only after ordered write", 1, after - before);
+        uint8_t original[bytes]; memset(original, 0x11, sizeof original);
+        EXPECT("both reads before the ordered write see the original", 0, memcmp(storage + 8192, original, bytes) || memcmp(storage + 12288, original, bytes));
+        EXPECT("both reads after the ordered write see its result", 0, memcmp(storage + 16384, storage + 4096, bytes) || memcmp(storage + 20480, storage + 4096, bytes));
+
+        memset(storage, 0x33, bytes);
+        P(nvnCommandBufferBeginRecording)(&cb);
+        P(nvnCommandBufferCopyTextureToBuffer)(&cb, &texture, NULL, &region, (NVNbufferAddress)(storage + 8192), 0);
+        commands = P(nvnCommandBufferEndRecording)(&cb);
+        P(nvnQueueSubmitCommands)(&q, 1, &commands); P(nvnQueueFinish)(&q);
+        mtl_pkg_stats(&up, &after);
+        EXPECT("next submission refreshes the untracked texture", 2, after - before);
+        EXPECT("next submission sees the CPU write", 0, memcmp(storage + 8192, storage, bytes));
+        P(nvnTextureFinalize)(&texture); P(nvnMemoryPoolFinalize)(&pool);
     }
 
     // 6c. Write-protected dirty pages: after a packaged texture is uploaded its pool pages are read-only; game write → page fault → mark dirty → re-upload on next use; a direct host read() write needs prepare first

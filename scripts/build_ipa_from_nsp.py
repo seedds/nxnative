@@ -1530,40 +1530,24 @@ def survey(nsp_dir, app, fam, keys, repo, py, env):
         if nup:
             dv = pack_nup.display_label(upd or fam["base"])
         elif not files:
-            m = re.search(
-                r"display version ([^\r\n]+)",
-                (logs / "extract.log").read_text(errors="replace"),
-            )
-            dv = m.group(1).strip() if m else ""
-    title = nacp.name(ex / "control.nacp") or (nsp_dir.name if dump else "")
-    check_aarch64(ex / "ExeFS", f"{title or '?'} ({app:016X})")
-    F = pg.facts_of(ex / "ExeFS", ex / "romfs_manifest.tsv")
-    mods, rom = (
-        F["mods"],
-        F["romfs"],
-    )  # dm/games/profile_guess.py: what the code modules and the RomFS show
-
-    def size(k):
-        return package_size(fam, k)[1] / 2**30
-
-    R = [
-        f"# Survey: {title or '?'} ({app:016X})",
-        "",
-        f"- display version: {dv or '?'}",
-    ]
-    R += [
-        f"- base: `{package_size(fam, fam['base'])[0]}` ({size(fam['base']):.2f} GB)"
-        if fam["base"] is not None
-        else "- base: none (the update is the whole game)"
-    ]
-    R += [
-        f"- update: `{package_size(fam, p)[0]}` (v{v}, {size(p):.2f} GB){' (used for this survey)' if p is upd else ''}"
-        for v, p in ups
-    ]
-    R += [
-        f"- DLC: `{package_size(fam, p)[0]}` ({size(p) * 2**20:.0f} KB{', licence only, no content' if size(p) < 1 / 1024 else ''})"
-        for _, _, p in fam["dlc"]
-    ]
+            m = re.search(r'display version ([^\r\n]+)', (logs / 'extract.log').read_text(errors='replace'))
+            dv = m.group(1).strip() if m else ''
+    title = nacp.name(ex / 'control.nacp') or (nsp_dir.name if dump else '')
+    check_aarch64(ex / 'ExeFS', f'{title or "?"} ({app:016X})')
+    F = pg.facts_of(ex / 'ExeFS', ex / 'romfs_manifest.tsv'); mods, rom = F['mods'], F['romfs']   # dm/games/profile_guess.py: what the code modules and the RomFS show
+    R = [f'# Survey: {title or "?"} ({app:016X})', '', f'- display version: {dv or "?"}']
+    if fam['base'] is not None:
+        name, b = package_size(fam, fam['base'])
+        R.append(f'- base: `{name}` ({b / 2**30:.2f} GB)')
+    else:
+        R.append('- base: none (the update is the whole game)')
+    for v, p in ups:
+        name, b = package_size(fam, p)
+        R.append(f'- update: `{name}` (v{v}, {b / 2**30:.2f} GB){" (used for this survey)" if p is upd else ""}')
+    for _, _, p in fam['dlc']:
+        name, b = package_size(fam, p)
+        gb = b / 2**30
+        R.append(f'- DLC: `{name}` ({gb * 2**20:.0f} KB{", licence only, no content" if gb < 1 / 1024 else ""})')
 
     # Code modules
     R += [
@@ -2080,19 +2064,8 @@ def write_profile(pdir, app, f, program_of=None):
 
 
 # ---- Derived profile (a version the game's profile was not brought up on) ----
-DERIVED_SKIP = {
-    "game.tsv",
-    "shader_map.tsv",
-    "shader_facts.tsv",
-    "shader_pairs.tsv",
-    "pso_pairs.tsv",
-    "geo_pairs.tsv",
-    "c1_full.tsv",
-    "cb_extent.tsv",
-    "vk_capture.tsv",
-    "gl_capture.tsv",
-    "patches.py",
-}  # made again from the packed version's own files (patches.py: the rewriter's patches of the registered builds)
+DERIVED_SHADER_TABLES = {'shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv', 'c1_full.tsv', 'cb_extent.tsv'}
+DERIVED_SKIP = DERIVED_SHADER_TABLES | {'game.tsv', 'vk_capture.tsv', 'gl_capture.tsv', 'patches.py'}
 
 
 def derived_key(profile_dir):
@@ -2127,20 +2100,16 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
     main.npdm's program ID when app is not the profile's title. The shader tables, the chain header and the run-time capture list are
     left out: the build makes them again from this version's own files, as for a provisional profile. The hand-written tables (the prewarm list, shader_facts_manual.tsv) are copied:
     they name shaders by content key. A folder derived from the same inputs (the files copied and the game.tsv written, kept in <pdir>.derived.key) is kept as it is, with what later
-    stages wrote into it (the heap check, the region check, the split's tables), so their own reuse holds. shader_only preserves all registered game.tsv rows and links its existing cuts:
-    only the shader tables change with installed DLC or newly decoded compute kernels. The modules are the profile's that this version ships and those main imports from that the list leaves out. A profile with frame step stubs (FRAME_STEP) and no function-matched ones (MATCH_FRAME_STEP) for other builds only gets fps_target 0 for this version:
+    stages wrote into it (the heap check, the region check, the split's tables), so their own reuse holds. shader_only preserves the registered game.tsv rows, cuts and OpenGL capture list:
+    only the generated shader tables change. The modules are the profile's that this version ships and those main imports from that the list leaves out. A profile with frame step stubs (FRAME_STEP) and no function-matched ones (MATCH_FRAME_STEP) for other builds only gets fps_target 0 for this version:
     its main has no state page, so a cap of 30 or 60 would present every vsync while the game steps 1/30 s per frame (double speed). Returns the version's display version"""
-    if (
-        pdir.resolve() == g.dir.resolve()
-    ):  # the delete below would take the files the copy reads; main never takes this script's own profiles as registered ones (own_profile_folders)
-        raise BuildError(
-            f"game profile {g.id} would be derived onto its own folder {g.dir}"
-        )
+    if pdir.resolve() == g.dir.resolve():   # the delete below would take the files the copy reads; main never takes this script's own profiles as registered ones (own_profile_folders)
+        raise BuildError(f'game profile {g.id} would be derived onto its own folder {g.dir}')
     src = sorted(
-        p
-        for p in g.dir.iterdir()
-        if p.is_file()
-        and (p.name not in DERIVED_SKIP or shader_only and p.name == "patches.py")
+      p 
+      for p in g.dir.iterdir() 
+      if p.is_file() 
+      and (p.name not in DERIVED_SKIP or shader_only and p.name in ('patches.py', 'gl_capture.tsv'))
     )
     # The display version: the package's control data, else the one the profile registers for this main build. A NUP update or a dump carries no control data, and the game asks
     # the host for the version by its main's build ID (hle_sdk16.c GetDisplayVersion, the build rows): a row with ? is what the game then shows (Super Mario Bros. Wonder 1.2.1
@@ -2324,22 +2293,14 @@ def derive_profile(g, pdir, ver, d, mods, app=None, shader_only=False, *, nup_la
         else None
     )
     if not why:
-        if reused(kf, key) is not None:
-            return disp
-        if (
-            reused(skf, skey) is not None
-        ):  # the tables later stages wrote (DERIVED_SKIP's names, but the patches.py link) stay
-            copy_in(lambda p: p.name in DERIVED_SKIP and p.name != "patches.py")
-            say(
-                f"derived profile {pdir}: copied files changed, the split's tables kept"
-            )
-            return disp
-        why = "no split key" if not skf.is_file() else "the split's inputs changed"
-    say(f"derived profile {pdir}: made again ({why})")
-    rmtree(kf)
-    rmtree(skf)
-    pdir.mkdir(parents=True, exist_ok=True)
-    atomic_text(pdir / "game.tsv", text)
+        if reused(kf, key) is not None: return disp
+        if reused(skf, skey) is not None:   # keep generated shader tables and refresh copied profile files
+            copy_in(lambda p: p.name in DERIVED_SHADER_TABLES)
+            say(f'derived profile {pdir}: copied files changed, the split\'s tables kept'); return disp
+        why = 'no split key' if not skf.is_file() else 'the split\'s inputs changed'
+    say(f'derived profile {pdir}: made again ({why})')
+    rmtree(kf); rmtree(skf); pdir.mkdir(parents=True, exist_ok=True)
+    atomic_text(pdir / 'game.tsv', text)
     copy_in(lambda p: False)
     return disp
 
@@ -2837,6 +2798,8 @@ def extract_nup(
         dst / "extract.key"
     )  # not nx_extract's output: an NSP build of this version extracts it again
 
+def extract_nup(ex, name, k, base, app, n, total=None):   # one version of a NUP (k: its base or an update package) into the layout extract makes; the code modules and the image are kept while unchanged
+    dst = ex / name; part = dst / 'RomFS.img.part'; rmtree(dst / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     def poll():
         try:
             return {"done": part.stat().st_size}
@@ -2845,31 +2808,28 @@ def extract_nup(
 
     try:
         PROG.stage(
-            f"unpack {name}",
-            poll=poll,
-            unit="B",
-            total=pack_nup.romfs_bytes(n, k, base),
-            est=True,
+          f'unpack {name}', 
+          poll=poll, unit='B', 
+          total=pack_nup.romfs_bytes(n, k, base) if total is None else total, 
+          est=True
         )
         how = pack_nup.pack_version(
-            n,
-            k,
-            base,
-            app,
-            dst,
-            say=lambda s: None,
-            step=lambda s: PROG.set(step=s),
-            note=say,
+          n, 
+          k, 
+          base, 
+          app, 
+          dst, 
+          say=lambda s: None, 
+          step=lambda s: PROG.set(step=s), 
+          note=say
         )
-    except pack_nup.Error as e:
-        raise BuildError(str(e)) from e
+    except pack_nup.Error as e: raise BuildError(str(e)) from e
     PROG.end(
-        amount((dst / "RomFS.img").stat().st_size, "B")
-        + {
-            "kept": ", reused (inputs unchanged)",
-            "verified": ", reused (image checked)",
-        }.get(how, "")
-    )
+      amount((dst / 'RomFS.img').stat().st_size, 'B') 
+      + {
+        'kept': ', reused (inputs unchanged)', 
+        'verified': ', reused (image checked)'
+      }.get(how, ''))
     return dst
 
 
@@ -2992,72 +2952,33 @@ def check_formats(dirs):
         if lines and lines[0] == ident:
             bad = [ln.split("\t") for ln in lines[1:]]
         else:
-            PROG.add(1)
-            PROG.stage(f"check {ver} files", step="reading file heads", unit="files")
-            bad = [
-                (p, str(size), head.hex())
-                for p, size, head in romfs_image.format_mismatches(
-                    img, lambda done, total: PROG.set(done=done, total=total)
-                )
-            ]
-            stamp.write_text("\n".join([ident] + ["\t".join(b) for b in bad]) + "\n")
-            PROG.end(f"{len(bad)} damaged" if bad else "ok")
-        if not bad:
-            continue
-        rows = "\n".join(
-            f"  {p} ({int(size):,} bytes, starts {head or '(nothing)'})"
-            for p, size, head in bad[:20]
-        ) + (f"\n  … {len(bad) - 20} more" if len(bad) > 20 else "")
-        msg = f"{ver}: {len(bad)} file(s) whose bytes do not start as their names promise (a .zs file that is not a zstd stream), so the game files are damaged:\n{rows}"
-        if not ALLOW_DAMAGED:
-            raise BuildError(
-                f"{msg}\nPack again from a good copy of the game (--allow-damaged packs these files as they are)"
-            )
-        say(f"[RED] {msg}\npacked as they are (--allow-damaged)")
+            PROG.add(1); PROG.stage(f'check {ver} files', step='reading file heads', unit='files')
+            bad = [(p, str(size), head.hex()) for p, size, head in romfs_image.format_mismatches(img, lambda done, total: PROG.set(done=done, total=total))]
+            stamp.write_text('\n'.join([ident] + ['\t'.join(b) for b in bad]) + '\n')
+            PROG.end(f'{len(bad)} damaged' if bad else 'ok')
+        if not bad: continue
+        rows = '\n'.join(f'  {p} ({int(size):,} bytes, starts {head or "(nothing)"})' for p, size, head in bad[:20]) + (f'\n  … {len(bad) - 20} more' if len(bad) > 20 else '')
+        msg = f'{ver}: {len(bad)} file(s) whose bytes do not start as their names promise (a .zs file that is not a zstd stream), so the game files are damaged:\n{rows}'
+        if not ALLOW_DAMAGED: raise BuildError(f'{msg}\nPack again from a good copy of the game (--allow-damaged packs these files as they are)')
+        say(f'[RED] {msg}\npacked as they are (--allow-damaged)')
 
 
-def scan_dump(
-    dump, want=None
-):  # a dump folder as scan_nsps gives a folder of NSPs, with folders for the packages: (title ID, {'base', 'updates', 'dlc', 'dump': True})
-    try:
-        app, vers, dlc = pack_dump.scan(dump)
-    except pack_dump.Error as e:
-        raise BuildError(str(e)) from e
-    if want is not None and want != app:
-        raise BuildError(
-            f"no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {app:016X}"
-        )
-    return app, {
-        "base": pack_dump.base_of(dump),
-        "updates": sorted(vers.items()),
-        "dlc": [(tid, None, roms) for tid, roms in dlc.items()],
-        "dump": True,
-    }
+def scan_dump(dump, want=None):   # a dump folder as scan_nsps gives a folder of NSPs, with folders for the packages: (title ID, {'base', 'updates', 'dlc', 'dump': True})
+    try: app, vers, dlc = pack_dump.scan(dump)
+    except pack_dump.Error as e: raise BuildError(str(e)) from e
+    if want is not None and want != app: raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {app:016X}')
+    return app, {'base': pack_dump.base_of(dump), 'updates': sorted(vers.items()), 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True}
 
 
-def extract_dump(
-    ex, name, src, app
-):  # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
-    dst = ex / name
-    part = dst / "RomFS.img.part"
-    rmtree(
-        dst / "extract.key"
-    )  # not nx_extract's output: an NSP build of this version extracts it again
-
+def extract_dump(ex, name, src, app, total=None):   # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
+    dst = ex / name; part = dst / 'RomFS.img.part'; rmtree(dst / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     def poll():
-        try:
-            return {"done": part.stat().st_size}
-        except OSError:
-            return None
-
-    PROG.stage(
-        f"pack {name}", poll=poll, unit="B", total=tree_size(src / "romfs")[1], est=True
-    )
-    try:
-        pack_dump.pack_version(src, app, dst, say=lambda s: None)
-    except pack_dump.Error as e:
-        raise BuildError(str(e)) from e
-    PROG.end(amount((dst / "RomFS.img").stat().st_size, "B"))
+        try: return {'done': part.stat().st_size}
+        except OSError: return None
+    PROG.stage(f'pack {name}', poll=poll, unit='B', total=tree_size(src / 'romfs')[1] if total is None else total, est=True)
+    try: pack_dump.pack_version(src, app, dst, say=lambda s: None)
+    except pack_dump.Error as e: raise BuildError(str(e)) from e
+    PROG.end(amount((dst / 'RomFS.img').stat().st_size, 'B'))
     return dst
 
 
@@ -7890,48 +7811,23 @@ def _main(args, cleanup):
     logs = work / "logs"
     check_prereqs(env, xlate, mac)
     picks = pick_nsps(fam, have, versions)
-    nup_label = (
-        pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ""
-    )
+    nup_label = pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ''
 
-    ex = work / "extract"
-    ex.mkdir(parents=True, exist_ok=True)
-    (work / "tmp").mkdir(exist_ok=True)
-    gb = (
-        (
-            sum(pack_nup.romfs_bytes(fam["nup"], u or b, b) for b, u in picks.values())
-            if nup
-            else sum(tree_size((u or b) / "romfs")[1] for b, u in picks.values())
-            if dump
-            else extract_bytes(picks, False)
-        )
-        / 2** 30
-        + 6
-    )  # every merged image is complete, including on APFS; shader cache + slack
-    if free_gb(work) < gb and not all((ex / v).exists() for v in versions):
-        raise BuildError(f"less than {gb:.0f} GB free on the volume of {work}")
-    heapck = (
-        provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)
-    )  # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
-    PROG.plan(
-        len(versions)
-        + bool(fam["dlc"] or aoc_dir)
-        + 4
-        - (prepare_xcode or (mac and not mac_pack))
-    )  # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
+    ex = work / 'extract'; ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
+    romfs_sizes = ({ver: pack_nup.romfs_bytes(fam['nup'], u or b, b) for ver, (b, u) in picks.items()} if nup else
+                   {ver: tree_size((u or b) / 'romfs')[1] for ver, (b, u) in picks.items()} if dump else {})
+    gb = (sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
+    if free_gb(work) < gb and not all((ex / v).exists() for v in versions): raise BuildError(f'less than {gb:.0f} GB free on the volume of {work}')
+    heapck = provisional and HEAP_CHECK and not args.no_heap_check and not heap_checked(g)   # the heap check, when the game needs one (once per provisional profile: it stamps the profile)
+    PROG.plan(len(versions) + bool(fam['dlc'] or aoc_dir) + 4 - (prepare_xcode or (mac and not mac_pack)))   # prepare Xcode (a Mac-only build: the Mac host) replaces app build + IPA pack with one stage (a Mac app: Mac host + Mac app)
     nx = None if dump else find_nx_extract(repo, env)
     dirs = {}
     for ver in versions:  # each merged version streams directly into its own image
         b, u = picks[ver]
-        dirs[ver] = (
-            extract_nup(ex, ver, u or b, b, app, fam["nup"])
-            if nup
-            else extract_dump(ex, ver, u or b, app)
-            if dump
-            else extract(nx, keys, ex, ver, b, u, logs, app, repo)
-        )
-        if not nup and not dump:
-            extract_html(nx, keys, dirs[ver], b, u, logs, app, repo)
+        dirs[ver] = (extract_nup(ex, ver, u or b, b, app, fam['nup'], total=romfs_sizes[ver]) if nup else
+                     extract_dump(ex, ver, u or b, app, total=romfs_sizes[ver]) if dump else
+                     extract(nx, keys, ex, ver, b, u, logs, app, repo))
+        if not nup and not dump: extract_html(nx, keys, dirs[ver], b, u, logs, app, repo)
     check_formats(dirs)
     check_versions_aarch64(
         dirs, logs, g, nacp.name(dirs[versions[0]] / "control.nacp") or f"{app:016X}"

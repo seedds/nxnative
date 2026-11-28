@@ -61,6 +61,22 @@ After a race:
 
 5. `game called nn::diag abort` with Result 0x1c286f (nn::codec 3604) on `VideoDecoderThread`, about 1 time in 5 before the post-race picture: registered decoder buffers were pre-signalled at generation 0 instead of waiting for a decoded picture ([Registered decoder buffers signalled before a picture was decoded](../../../docs/reference/movies.md#registered-decoder-buffers-signalled-before-a-picture-was-decoded)).
 
+## HDR
+
+Current: Game's HDR (`DM_HDR=2`) shows the game's own HDR picture, and BT.2446 (`DM_HDR=1`) the inverse tone map of its SDR picture ([HDR output](../../../docs/reference/rendering.md#hdr-output), [vi HDR status](../../../docs/reference/services.md#vi-hdr-status)).
+
+- The game calls `nn::vi::QueryDisplayHdrStatus` and `QueryDisplayHdrPaperWhite` (on 1.8.0 its patched frame-interval function `main+0x69cbb0` calls the status query) and sets the layer HDR metadata.
+- Run on the Mac (Mac17,6, M5 Max, macOS 27.2.1, the built-in XDR screen, local v0 build) in all three modes, switched from Window › HDR, with a host from before the per-frame vi answer and the dropped drawable. With Game's HDR, vi reports HDR, the game recreates its window as `0x3D` (RGB10A2) and the present takes the PQ route. The game sets the standard content luminance range to 0..222 nits and the extended one above the peak vi reports: 0..3,129 nits at a reported peak of 1,737 (headroom taken as 8.56). This build set no Bezier curve. BT.2446 ran at L_HDR 1,737 nits.
+- Measured from macOS HDR window captures (a window capture, not a panel measurement) at the start of the first race, linear luminance relative to SDR white:
+
+  | Mode | Peak | 99.9 % | 99 % | Capture headroom |
+  |---|---|---|---|---|
+  | Game's HDR | 1.77 | 1.76 | 1.67 | |
+  | BT.2446 | 8.64 | | 8.00 | 8.86 |
+
+  Game's HDR stays within about 1.8 x SDR white in that frame, while vi reported peaks up to 1,737 nits (8.56 x SDR white) in that run.
+- Colors outside BT.709 (current): its PQ window holds them. On the title frame (raw window values, a built-in XDR screen, peaks of 1,000 to 1,330 nits told) 0.9-3.1 % of the lit pixels lie outside BT.709, and clipped at 0 about 2 % moved by a ΔE_ITP above 10, up to 31. The title draws at most 175 nits while it declares up to 2,396. Kept since [HDR colors more saturated than Off](../../../docs/reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr).
+
 ## Frame rate
 
 The host handles [cube face splitting and pass merging](../../../docs/reference/rendering.md#a-draw-into-the-six-faces-of-a-cube-level-at-once-ran-short-of-threads) and [guest compute dispatch ordering](../../../docs/reference/frame-rate.md#compute-dispatches-that-wait-for-each-other). The shader chain [compares bounded uniform reads by row where it can prove the component is in range](../../../docs/reference/shaders.md#reads-past-a-uniform-bindings-size). The performance measurements are recorded with those mechanisms.
@@ -149,6 +165,7 @@ Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both 
 - `649e36162cad9e79`, a foliage shader with an 8x8 local size, keeps a first-invocation race: its setup loops over a uniform's count, so [the host cannot make it as stores](../../../docs/reference/shaders.md#a-store-only-a-dispatchs-first-invocation-makes). Its list's count read 0 in every one of 7,350 traced title frames, so the race had nothing to act on there; whether that list should be empty is not known.
 - The engine class screen offers 50, 100 and 150cc in this build.
 - **iPhone freeze on 1.8.0:** the app froze twice during scene loads on the reported build, and one freeze ended in a phone restart. See [A residency commit stays blocked in the iPhone kernel](../../../docs/reference/rendering.md#a-residency-commit-stays-blocked-in-the-iphone-kernel).
+- **HDR:** the Bezier curve (1.8.0 sets it every frame) and the HDR-to-SDR metadata are logged, not applied ([HDR](#hdr)). Not run with HDR on an iPhone.
 
 ## Audio route regression check
 
@@ -166,6 +183,7 @@ Mac regression on the M4 Pro with macOS 27.2.1 and Xcode 27.2, 2026-11-19. Both 
 
 ## Found on this game
 
+- [HDR colors more saturated than Off, and Off after HDR](../../../docs/reference/rendering.md#hdr-colors-more-saturated-than-off-and-off-after-hdr): its HDR picture has colors outside BT.709, which Game's HDR clipped; both HDR modes showed every color more saturated than Off on a P3 screen. Resolved.
 - [A game that changes its present interval every frame filled the log](../../../docs/reference/frame-rate.md#a-game-that-changes-its-present-interval-every-frame-filled-the-log): 11,614 interval changes in a 7-minute 1.8.0 iPhone race before the host frame step covered 1.8.0.
 - [A lone acquire thread kept its time-constraint policy through a long CPU burst](../../../docs/reference/frame-rate.md#a-lone-acquire-thread-kept-its-time-constraint-policy-through-a-long-cpu-burst): the freezes of up to about a minute at the end of a race ([GitHub issue #1859](https://github.com/seedds/nxnative/issues/1859)). Fixed from its logs and a synthetic measurement, not run on the game; the 12 to 16 s burst itself stays open.
 - [A residency commit stays blocked in the iPhone kernel](../../../docs/reference/rendering.md#a-residency-commit-stays-blocked-in-the-iphone-kernel) (open).

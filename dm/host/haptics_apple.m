@@ -282,10 +282,15 @@ static void ds4_send(int p) {
 }
 // As the emulators feed SDL: the strong motor follows the low band and the weak one the high band, mostly from the left and the right motor
 // respectively, linearly. The combined level of the Core Haptics route (dm_haptics_level) would run both motors on either band.
-static void erm_mix(const dm_haptic_state *s, uint8_t out[2]) {
+static void erm_mix_f(const dm_haptic_state *s, float out[2]) {
     const dm_vibration *l = &s->motor[0], *r = &s->motor[1];
-    out[0] = (uint8_t)lrintf(controller_level((0.85f * l->amplitude_low + 0.15f * r->amplitude_low) * gain) * 255);
-    out[1] = (uint8_t)lrintf(controller_level((0.15f * l->amplitude_high + 0.85f * r->amplitude_high) * gain) * 255);
+    out[0] = controller_level((0.85f * l->amplitude_low + 0.15f * r->amplitude_low) * gain);
+    out[1] = controller_level((0.15f * l->amplitude_high + 0.85f * r->amplitude_high) * gain);
+}
+static void erm_mix(const dm_haptic_state *s, uint8_t out[2]) {
+    float f[2]; erm_mix_f(s, f);
+    out[0] = (uint8_t)lrintf(f[0] * 255);
+    out[1] = (uint8_t)lrintf(f[1] * 255);
 }
 static void ds4_apply(dm_haptic_state s) {
     ds4_out *o = &ds4[s.player];
@@ -414,99 +419,156 @@ static void pro_release(int p) {
     if (o->dev && memcmp(o->sent, jc1_neutral_rumble, 8)) pro_send(self.player, jc1_neutral_rumble);
 }
 @end
-// An 8BitDo Ultimate 2 Wireless in its own mode (2DC8:6012, firmware 1.03 and later): GameController lists it with no haptics localities ("localities none,
-// 0 channels"), so Core Haptics cannot drive it. Its two rotating motors take output report 0x05 ({0x05, low motor, high motor, 0, 0}), as SDL's hidapi
-// 8BitDo driver sends it. Changes are paced to ABITDO_MIN_NS with peak-hold across the pacing interval so 5 ms pulses are not dropped and Bluetooth LE is
-// not flooded at 200 Hz, an active level is refreshed every ABITDO_REFRESH_NS, and a normal stop sends ABITDO_STOPS zero reports so a lost BLE stop does not
-// leave the motors running. Uses the same linear erm_mix (DM_RUMBLE_GAIN, DM_RUMBLE_MIN) as the DualShock 4 route; only controllers with no localities of
-// their own take it.
-#define ABITDO_MIN_NS     20000000ull
-#define ABITDO_REFRESH_NS 50000000ull
-enum { ABITDO_STOPS = 3 };
+// Dual-ERM controllers that GameController exposes with no haptics localities ("localities none, 0 channels"), driven through HID output report 0x05:
+// - 8BitDo Ultimate 2 Wireless (2DC8:6012, firmware 1.03+): {0x05, low u8, high u8, 0, 0}, 20 ms peak-hold pacing, 50 ms active refresh, 3 zero stops over BLE.
+// - Google Stadia Controller rev. A (18D1:9400, USB & BLE): {0x05, low u16le, high u16le}, 20 ms peak-hold pacing, no active refresh, 3 zero stops over BLE (1 over USB).
+// Both use the same linear erm_mix_f (DM_RUMBLE_GAIN, DM_RUMBLE_MIN) as the DualShock 4 route and only attach when GameController reports zero localities.
+static BOOL rumble_log;
+typedef struct {
+    const char *name, *target, *log;   // vendorName substring, channel target, log description
+    int vendor, pid;
+    uint64_t min_ns, refresh_ns;       // pacing interval; active refresh interval (0 = none)
+    int bt_stops;                      // zero reports on a normal transition to silence over Bluetooth/BLE (1 over USB)
+    BOOL bits16;                       // NO: {0x05, u8, u8, 0, 0}; YES: {0x05, u16le, u16le}
+} erm_hid_spec;
+static const erm_hid_spec erm_hid_specs[] = {
+    {"8BitDo", "8BitDo report", "8BitDo output report 0x05", 0x2DC8, 0x6012, 20000000ull, 50000000ull, 3, NO},
+    {"Stadia", "Stadia report", "Stadia effects report 0x05", 0x18D1, 0x9400, 20000000ull, 0, 3, YES},
+};
 typedef struct {
     IOHIDDeviceRef dev;
+    const erm_hid_spec *spec;
     uint64_t id, gen, last, due;   // id: its registry entry; gen: cancels stale dispatch_after ticks; last/due: CLOCK_MONOTONIC ns
-    uint8_t cur[2], peak[2], sent[2];
+    uint16_t cur[2], peak[2], sent[2];
     int stops;                     // zero reports still to send on a normal transition to silence
-    BOOL armed;
-} abitdo_out;
-static abitdo_out abitdo[DM_PLAYERS];
-static void abitdo_want(const abitdo_out *o, uint8_t out[2]) {
+    BOOL armed, bluetooth, uncertain, guest_on;
+} erm_hid_out;
+static erm_hid_out erm_hid[DM_PLAYERS];
+static void erm_hid_want(const erm_hid_out *o, uint16_t out[2]) {
     for (int i = 0; i < 2; i++) out[i] = o->peak[i] ? o->peak[i] : o->cur[i];
 }
-static BOOL abitdo_send(int p, const uint8_t m[2]) {
-    abitdo_out *o = &abitdo[p]; const uint8_t r[5] = {0x05, m[0], m[1], 0, 0};
+static BOOL erm_hid_send(int p, const uint16_t m[2], const char *why) {
+    erm_hid_out *o = &erm_hid[p];
+    uint8_t r[5] = {0x05, 0, 0, 0, 0};
+    if (o->spec->bits16) {
+        r[1] = (uint8_t)(m[0] & 255); r[2] = (uint8_t)(m[0] >> 8);
+        r[3] = (uint8_t)(m[1] & 255); r[4] = (uint8_t)(m[1] >> 8);
+    } else {
+        r[1] = (uint8_t)m[0]; r[2] = (uint8_t)m[1];
+    }
+    BOOL was_on = o->sent[0] || o->sent[1], now_on = m[0] || m[1];
     IOReturn e = IOHIDDeviceSetReport(o->dev, kIOHIDReportTypeOutput, r[0], r, sizeof r);
     o->last = now_ns();
-    if (e != kIOReturnSuccess) { if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: 8BitDo output report 0x05: IOReturn 0x%x\n", e); return NO; }
-    o->sent[0] = m[0]; o->sent[1] = m[1];
+    if (rumble_log && (now_on != was_on || !now_on || e != kIOReturnSuccess)) {
+        dm_vibration gl = dm_haptics_actual(p, 0), gr = dm_haptics_actual(p, 1);
+        fprintf(stderr, "rumble: player %d %s (%s) -> [%u, %u] guest L(%.3f,%.3f) R(%.3f,%.3f) err=0x%x\n",
+                p + 1, o->spec->log, why, m[0], m[1], gl.amplitude_low, gl.amplitude_high, gr.amplitude_low, gr.amplitude_high, e);
+    }
+    if (e != kIOReturnSuccess) {
+        o->uncertain = YES;   // a transport error does not prove the device ignored the report
+        if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: %s: IOReturn 0x%x\n", o->spec->log, e);
+        return NO;
+    }
+    o->sent[0] = m[0]; o->sent[1] = m[1]; o->uncertain = NO;
     return YES;
 }
-static void abitdo_step(int p);
-static void abitdo_arm(int p, uint64_t t, uint64_t target) {
-    abitdo_out *o = &abitdo[p];
+static void erm_hid_step(int p);
+static void erm_hid_arm(int p, uint64_t t, uint64_t target) {
+    erm_hid_out *o = &erm_hid[p];
     if (o->armed && o->due <= target) return;
     uint64_t gen = ++o->gen; o->armed = YES; o->due = target;
     int64_t wait = target > t ? (int64_t)(target - t) : 0;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, wait), queue, ^{
-        if (abitdo[p].gen != gen) return;
-        abitdo[p].armed = NO;
-        abitdo_step(p);
+        if (erm_hid[p].gen != gen) return;
+        erm_hid[p].armed = NO;
+        erm_hid_step(p);
     });
 }
-static void abitdo_step(int p) {
-    abitdo_out *o = &abitdo[p];
+static void erm_hid_step(int p) {
+    erm_hid_out *o = &erm_hid[p];
     if (!o->dev) return;
-    uint8_t m[2];
-    abitdo_want(o, m);
-    BOOL on = m[0] || m[1], dirty = m[0] != o->sent[0] || m[1] != o->sent[1], stopping = !on && (dirty || o->stops > 0);
-    if (!on && !stopping) return;
-    uint64_t t = now_ns(), need = (dirty || stopping) ? ABITDO_MIN_NS : ABITDO_REFRESH_NS;
+    uint16_t m[2];
+    erm_hid_want(o, m);
+    BOOL on = m[0] || m[1];
+    BOOL dirty = o->uncertain || m[0] != o->sent[0] || m[1] != o->sent[1];
+    BOOL stopping = !on && (dirty || o->stops > 0);
+    BOOL refresh = on && o->spec->refresh_ns > 0;
+    if (!dirty && !stopping && !refresh) return;
+    uint64_t t = now_ns(), need = (dirty || stopping) ? o->spec->min_ns : o->spec->refresh_ns;
     if (!o->last || t >= o->last + need) {
-        BOOL ok = abitdo_send(p, m);
+        BOOL ok = erm_hid_send(p, m, on ? (dirty ? "send" : "refresh") : "stop");
         t = o->last;
         o->peak[0] = o->peak[1] = 0;
-        if (ok) { if (on) o->stops = ABITDO_STOPS; else if (o->stops > 0) o->stops--; }
-        else if (!on) { o->stops = 0; return; }
-        abitdo_want(o, m);
-        on = m[0] || m[1]; dirty = m[0] != o->sent[0] || m[1] != o->sent[1]; stopping = !on && (dirty || o->stops > 0);
-        if (!on && !stopping) return;
-        need = (dirty || stopping) ? ABITDO_MIN_NS : ABITDO_REFRESH_NS;
+        if (ok) {
+            if (on) o->stops = o->bluetooth ? o->spec->bt_stops : 1;
+            else if (o->stops > 0) o->stops--;
+        } else if (!on) {
+            o->stops = 0; return;
+        } else {
+            dm_haptics_clear(p);   // failed nonzero write: clear guest state so a later identical command is not deduplicated away
+            return;
+        }
+        erm_hid_want(o, m);
+        on = m[0] || m[1];
+        dirty = o->uncertain || m[0] != o->sent[0] || m[1] != o->sent[1];
+        stopping = !on && (dirty || o->stops > 0);
+        refresh = on && o->spec->refresh_ns > 0;
+        if (!dirty && !stopping && !refresh) return;
+        need = (dirty || stopping) ? o->spec->min_ns : o->spec->refresh_ns;
     }
-    abitdo_arm(p, t, o->last + need);
+    erm_hid_arm(p, t, o->last + need);
 }
-static void abitdo_apply(dm_haptic_state s) {
-    abitdo_out *o = &abitdo[s.player];
+static void erm_hid_apply(dm_haptic_state s) {
+    erm_hid_out *o = &erm_hid[s.player];
     if (!o->dev) return;
-    uint8_t m[2];
-    erm_mix(&s, m);
+    float f[2];
+    erm_mix_f(&s, f);
+    float scale = o->spec->bits16 ? 65535.f : 255.f;
+    uint16_t m[2] = {(uint16_t)lrintf(f[0] * scale), (uint16_t)lrintf(f[1] * scale)};
+    BOOL on = m[0] || m[1];
+    if (rumble_log && on != o->guest_on) {
+        fprintf(stderr, "rumble: player %d %s guest -> %s L(%.3f,%.3f) R(%.3f,%.3f) out=[%u,%u]\n",
+                s.player + 1, o->spec->log, on ? "on" : "off",
+                s.motor[0].amplitude_low, s.motor[0].amplitude_high,
+                s.motor[1].amplitude_low, s.motor[1].amplitude_high, m[0], m[1]);
+    }
+    o->guest_on = on;
     for (int i = 0; i < 2; i++) {
         o->cur[i] = m[i];
         if (m[i] > o->peak[i]) o->peak[i] = m[i];
     }
-    abitdo_step(s.player);
+    erm_hid_step(s.player);
 }
-static void abitdo_release(int p) {
-    abitdo_out *o = &abitdo[p];
+static void erm_hid_release(int p) {
+    erm_hid_out *o = &erm_hid[p];
     uint64_t gen = o->gen + 1;
     o->gen = gen; o->armed = NO;
     if (o->dev) {
-        if (o->sent[0] || o->sent[1]) { const uint8_t z[2] = {0, 0}; abitdo_send(p, z); }
+        if (o->uncertain || o->sent[0] || o->sent[1]) { const uint16_t z[2] = {0, 0}; erm_hid_send(p, z, "release"); }
         IOHIDDeviceClose(o->dev, kIOHIDOptionsTypeNone); CFRelease(o->dev);
     }
-    *o = (abitdo_out){0};
+    *o = (erm_hid_out){0};
     o->gen = gen;
 }
-@interface DmAbitdoChannel : DmRumbleChannel   // one per motor; the route takes both motors' values at once (abitdo_apply)
+@interface DmErmHidChannel : DmRumbleChannel   // one per motor; the route takes both motors' values at once (erm_hid_apply)
 @end
-@implementation DmAbitdoChannel
+@implementation DmErmHidChannel
 - (void)apply:(dm_haptic_level)level { (void)level; }
 - (void)stop {
-    abitdo_out *o = &abitdo[self.player];
+    erm_hid_out *o = &erm_hid[self.player];
     o->cur[self.motor] = o->peak[self.motor] = 0;
     if (o->cur[0] || o->cur[1] || o->peak[0] || o->peak[1]) return;
-    o->gen++; o->armed = NO; o->stops = 0;
-    if (o->dev && (o->sent[0] || o->sent[1])) { const uint8_t z[2] = {0, 0}; abitdo_send(self.player, z); }
+    int prev_stops = o->stops;
+    o->gen++; o->armed = NO; o->stops = 0; o->guest_on = NO;
+    if (o->dev) {
+        // Explicit stop silences any active/uncertain state immediately, and on an idle Bluetooth/BLE link sends a safety zero
+        // (unless apply(idle) just sent one inside the same suspend) in case an earlier unacknowledged BLE stop was lost.
+        BOOL ble_idle_safety = o->bluetooth && !prev_stops && o->last && now_ns() >= o->last + o->spec->min_ns;
+        if (o->uncertain || o->sent[0] || o->sent[1] || ble_idle_safety) {
+            const uint16_t z[2] = {0, 0};
+            erm_hid_send(self.player, z, "suspend");
+        }
+    }
 }
 @end
 // The first non-synthetic HID device of the vendor, with one of the products, that no other player drives (ds4[] / pro[]: taken), opened for player p. The registry
@@ -578,14 +640,20 @@ static BOOL ds4_route(int p, GCController *controller) {
             ds4[p].bluetooth ? "Bluetooth" : "USB", [(__bridge NSNumber *)IOHIDDeviceGetProperty(ds4[p].dev, CFSTR(kIOHIDProductIDKey)) intValue]);
     return YES;
 }
-// Only a controller with no haptics of its own whose name says 8BitDo, while a free live non-synthetic 2DC8:6012 gamepad/joystick HID device accepts output
-// report 0x05: probing a zero report skips dead Bluetooth entries (#2237) and firmware that lacks report 0x05
-static BOOL abitdo_route(int p, GCController *controller) {
-    if (!controller.vendorName || controller.haptics.supportedLocalities.count ||
-        [controller.vendorName rangeOfString:@"8BitDo" options:NSCaseInsensitiveSearch].location == NSNotFound) return NO;
-    static const int pids[] = {0x6012};
+// Only a controller with no haptics of its own whose name matches a known dual-ERM report-0x05 controller, while a free live non-synthetic
+// gamepad/joystick HID device of its vendor/product accepts a zero report 0x05: probing skips dead Bluetooth entries (#2237) and unsupported firmware
+static BOOL erm_hid_route(int p, GCController *controller) {
+    if (!controller.vendorName || controller.haptics.supportedLocalities.count) return NO;
+    const erm_hid_spec *spec = NULL;
+    for (size_t k = 0; k < sizeof erm_hid_specs / sizeof erm_hid_specs[0]; k++) {
+        if ([controller.vendorName rangeOfString:@(erm_hid_specs[k].name) options:NSCaseInsensitiveSearch].location != NSNotFound) {
+            spec = &erm_hid_specs[k]; break;
+        }
+    }
+    if (!spec) return NO;
     uint64_t id = 0;
-    IOHIDDeviceRef dev = hid_take(0x2DC8, pids, 1, ^BOOL(uint64_t i) { for (int q = 0; q < DM_PLAYERS; q++) if (q != p && abitdo[q].dev && abitdo[q].id == i) return YES; return NO; },
+    IOHIDDeviceRef dev = hid_take(spec->vendor, &spec->pid, 1,
+                                  ^BOOL(uint64_t i) { for (int q = 0; q < DM_PLAYERS; q++) if (q != p && erm_hid[q].dev && erm_hid[q].id == i) return YES; return NO; },
                                   ^BOOL(IOHIDDeviceRef d) {
                                       int page = [(__bridge NSNumber *)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDPrimaryUsagePageKey)) intValue];
                                       int usage = [(__bridge NSNumber *)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDPrimaryUsageKey)) intValue];
@@ -594,11 +662,13 @@ static BOOL abitdo_route(int p, GCController *controller) {
                                       return IOHIDDeviceSetReport(d, kIOHIDReportTypeOutput, z[0], z, sizeof z) == kIOReturnSuccess;
                                   }, &id);
     if (!dev) return NO;
-    abitdo_out *o = &abitdo[p];
-    o->dev = dev; o->id = id; o->gen++;
-    for (int m = 0; m < 2; m++) { DmAbitdoChannel *c = [DmAbitdoChannel new]; c.player = p; c.motor = m; c.target = @"8BitDo report"; [channels[p] addObject:c]; }
-    fprintf(stderr, "haptics: player %d controller %s, rumble through the 8BitDo output report 0x05 (%s)\n", p + 1, controller.vendorName.UTF8String,
-            [(__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey)) UTF8String] ?: "unknown transport");
+    NSString *tr = (__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey));
+    erm_hid_out *o = &erm_hid[p];
+    o->dev = dev; o->spec = spec; o->id = id; o->gen++;
+    o->bluetooth = tr && [tr rangeOfString:@"Bluetooth" options:NSCaseInsensitiveSearch].location != NSNotFound;
+    for (int m = 0; m < 2; m++) { DmErmHidChannel *c = [DmErmHidChannel new]; c.player = p; c.motor = m; c.target = @(spec->target); [channels[p] addObject:c]; }
+    fprintf(stderr, "haptics: player %d controller %s, rumble through the %s (%s)\n", p + 1, controller.vendorName.UTF8String, spec->log,
+            tr ? tr.UTF8String : "unknown transport");
     return YES;
 }
 #endif
@@ -617,7 +687,7 @@ static void apply(dm_haptic_state s) {
 #if !TARGET_OS_IPHONE
         if ([out.firstObject isKindOfClass:DmDs4Channel.class]) { ds4_apply(s); return; }
         if ([out.firstObject isKindOfClass:DmProChannel.class]) { pro_apply(s); return; }
-        if ([out.firstObject isKindOfClass:DmAbitdoChannel.class]) { abitdo_apply(s); return; }
+        if ([out.firstObject isKindOfClass:DmErmHidChannel.class]) { erm_hid_apply(s); return; }
 #endif
         for (NSUInteger i = 0; i < out.count; i++) {
             if (s.epoch != dm_haptics_epoch(s.player)) break;   // a failed channel may replace this route
@@ -642,11 +712,11 @@ static void configure(int p, GCController *controller) {
     for (DmRumbleChannel *c in channels[p]) [c stop];
     channels[p] = [NSMutableArray new];
 #if !TARGET_OS_IPHONE
-    ds4_release(p); pro_release(p); abitdo_release(p);
+    ds4_release(p); pro_release(p); erm_hid_release(p);
 #endif
     if (sinks[p]) { sink_silence(p); dm_haptics_route(p, 1); return; }
 #if !TARGET_OS_IPHONE
-    if (controller && (ds4_route(p, controller) || pro_route(p, controller) || abitdo_route(p, controller))) { dm_haptics_route(p, 1); return; }   // the report first, as SDL drives it
+    if (controller && (ds4_route(p, controller) || pro_route(p, controller) || erm_hid_route(p, controller))) { dm_haptics_route(p, 1); return; }   // the report first, as SDL drives it
 #endif
     if (controller) {
         GCDeviceHaptics *h = controller.haptics;
@@ -713,6 +783,17 @@ void dm_haptics_apple_controller(int p, GCController *controller) {
     pthread_mutex_unlock(&routeLock);
 }
 static void suspend(unsigned reason, BOOL on) {
+#if !TARGET_OS_IPHONE
+    if (on && rumble_log) {
+        // Capture guest state before dm_haptics_suspend clears it, so a focus-change stop distinguishes guest nonzero vs lost BLE stop.
+        uint32_t avail = dm_haptics_available();
+        for (int p = 0; p < DM_PLAYERS; p++) if (avail >> p & 1) {
+            dm_vibration l = dm_haptics_actual(p, 0), r = dm_haptics_actual(p, 1);
+            fprintf(stderr, "rumble: player %d suspend reason=%u guest L(%.3f,%.3f) R(%.3f,%.3f)\n",
+                    p + 1, reason, l.amplitude_low, l.amplitude_high, r.amplitude_low, r.amplitude_high);
+        }
+    }
+#endif
     dm_haptics_suspend(reason, on);
     void (^stop)(void) = ^{
         for (int p = 0; p < DM_PLAYERS; p++) { for (DmRumbleChannel *c in channels[p]) [c stop]; sink_silence(p); }
@@ -733,6 +814,10 @@ void dm_haptics_apple_init(void) {
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }
         e = getenv("DM_RUMBLE");
         dm_haptics_init(apply, !e || atoi(e) != 0);
+#if !TARGET_OS_IPHONE
+        e = getenv("DM_RUMBLE_LOG");
+        rumble_log = e && (!*e || atoi(e) != 0);
+#endif
 #if TARGET_OS_IPHONE
         phoneSupported = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
 #endif

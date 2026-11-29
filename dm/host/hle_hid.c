@@ -18,6 +18,7 @@
 #include <time.h>
 #include <math.h>
 #include "motion_fusion.h"
+#include "pad_map.h"
 
 // The host exposes no external Joy-Con bus accessories. GetBusHandle leaves the output untouched when no bus is available
 // (SDK 20.5.21, +0x53c478 checks the reply flag before the store). NES Classics 9.1.0 polls this once per frame.
@@ -72,8 +73,49 @@ void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t 
     uint64_t old = atomic_exchange(&g_btn, buttons); atomic_fetch_or(&g_latch, buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_axes, pack(lx, ly, rx, ry));
     shake_note();
 }
+// The controller remap (pad_map.h; dm_pad_map_set), one per player: each table (PM_N bytes) kept as three atomic words under a sequence count, odd while a write is under
+// way, so a controller's thread reads a whole table, never one half old and half new (one writer: the front end's main thread). The raw state (before the remap) of every
+// controller is kept for dm_pad_raw_sources, a front end's press-to-bind
+_Static_assert(PM_N <= 24, "a remap table fits three words");
+static _Atomic uint64_t g_pm_words[DM_PLAYERS][3];
+static _Atomic uint32_t g_pm_seq[DM_PLAYERS];
+static _Atomic int g_pm_on[DM_PLAYERS];
+static _Atomic uint64_t g_raw_btn[DM_PLAYERS], g_raw_axes[DM_PLAYERS], g_raw_joy_btn[DM_PLAYERS][2], g_raw_joy_axes[DM_PLAYERS][2];
+void dm_pad_map_set(int p, const uint8_t *to) {
+    if (p < 0 || p >= DM_PLAYERS) return;
+    if (!to || pm_is_identity(to)) { atomic_store(&g_pm_on[p], 0); return; }
+    uint64_t w[3] = {0}; memcpy(w, to, PM_N);
+    atomic_fetch_add(&g_pm_seq[p], 1);
+    for (int i = 0; i < 3; i++) atomic_store(&g_pm_words[p][i], w[i]);
+    atomic_fetch_add(&g_pm_seq[p], 1);
+    atomic_store(&g_pm_on[p], 1);
+}
+static void pad_map(int p, uint64_t *b, int32_t ax[4]) {
+    if (!atomic_load(&g_pm_on[p])) return;
+    uint64_t w[3]; uint32_t s0, s1;
+    do { s0 = atomic_load(&g_pm_seq[p]); for (int i = 0; i < 3; i++) w[i] = atomic_load(&g_pm_words[p][i]); s1 = atomic_load(&g_pm_seq[p]); } while ((s0 & 1) || s0 != s1);
+    uint8_t to[24]; memcpy(to, w, sizeof to);
+    pm_apply(to, b, ax);
+}
+static int32_t ax(uint64_t v, int i);
+uint32_t dm_pad_raw_sources(int player) {
+    uint32_t s = 0;
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        if (player >= 0 && p != player) continue;
+        uint64_t v = atomic_load(&g_raw_axes[p]); int32_t a[4] = {ax(v, 0), ax(v, 1), ax(v, 2), ax(v, 3)};
+        s |= pm_sources(atomic_load(&g_raw_btn[p]), a);
+        for (int side = 0; side < 2; side++) {
+            uint64_t j = atomic_load(&g_raw_joy_axes[p][side]); int32_t b[4] = {0};
+            b[side * 2] = ax(j, 0); b[side * 2 + 1] = ax(j, 1);
+            s |= pm_sources(atomic_load(&g_raw_joy_btn[p][side]), b);
+        }
+    }
+    return s;
+}
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
+    atomic_store(&g_raw_btn[p], buttons); atomic_store(&g_raw_axes[p], pack(lx, ly, rx, ry));
+    { int32_t a[4] = {lx, ly, rx, ry}; pad_map(p, &buttons, a); lx = a[0]; ly = a[1]; rx = a[2]; ry = a[3]; }
     uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
     if (!p) shake_note();
 }
@@ -480,6 +522,12 @@ void dm_joy_attach(int p, uint32_t sides) {
 }
 void dm_joy_set(int p, int side, uint64_t buttons, int32_t sx, int32_t sy) {
     if (p < 0 || p >= DM_PLAYERS || (side != 0 && side != 1)) return;
+    atomic_store(&g_raw_joy_btn[p][side], buttons); atomic_store(&g_raw_joy_axes[p][side], pack(sx, sy, 0, 0));
+    {   // the remap, each Joy-Con on its own (a pair's too), its stick as its side's: an input mapped to the other side's stick is lost here; the pair's merged state
+        // (dm_pad_set_player), which a game without Joy-Con styles reads, has it
+        int32_t a[4] = {0}; a[side * 2] = sx; a[side * 2 + 1] = sy;
+        pad_map(p, &buttons, a); sx = a[side * 2]; sy = a[side * 2 + 1];
+    }
     uint64_t old = atomic_exchange(&g_joy_btn[p][side], buttons); atomic_fetch_or(&g_joy_latch[p][side], buttons & ~old);
     atomic_store(&g_joy_axes[p][side], pack(sx, sy, 0, 0));
     uint64_t l = atomic_load(&g_joy_btn[p][0]), r = atomic_load(&g_joy_btn[p][1]);

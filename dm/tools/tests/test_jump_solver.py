@@ -550,6 +550,79 @@ class Bounds(Solver):
             [sub_sp(0x20), str_x_sp(0, 0x10), add_x_sp(0, 0x10), bl(callee_at + 12, 0x400), add_sp(0x20), RET],
             [movz(0, 0)])[0])
 
+    NORET = 0x2000
+
+    def _after_a_call(self, callee):
+        """Sonic Racing: CrossWorlds 1.41 main+0x726240 / +0x726244 (issue #3383): one function ends with bl to `callee` and the next starts right after it, entered
+        by bl from elsewhere. The first passes sp to an unproved call before that bl, so its state has lost the stack; the second spills a 32-bit index to
+        [sp, #0x80] across a call and reloads it as 64-bit before cmp w4, #5; b.hi; ldrsw; br x18. (words, targets, the second function's start)"""
+        self._put_code(self.NORET, callee)
+        first = [add_x_sp(0, 0), bl(4, 0x404), mov_x(0, 1), bl(12, self.NORET)]
+        at = 4 * len(first)
+        # at: sub sp; add x29; subs w4, w8, #1; cbz w0, spill; b join; spill: str x4, [sp, #0x80]; bl; ldr x4, [sp, #0x80]; join: cmp; b.hi; adrp; add; adr; ldrsw; add; br
+        spill, join = at + 20, at + 32
+        adr_at = join + 16
+        t = [join + 32 + 4 * i for i in range(6)]
+        self.table(t, rel=adr_at)
+        second = [sub_sp(0xa0), add_x_sp(29, 0x90), subs_w(4, 8, 1), cbz(0, at + 12, spill), B(at + 16, join),
+                  str_x_sp(4, 0x80), bl(spill + 4, spill + 0x404), ldr_x_sp(4, 0x80),
+                  cmp_w(4, 5), bcond(HI, join + 4, t[-1] + 4), ADRP(17, join + 8, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff),
+                  adr(18, adr_at, adr_at), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18)] + [RET] * 7
+        return first + second, t, at
+
+    def test_a_call_that_never_returns_ends_the_block(self):
+        # 0x103840: stp x29, x30, [sp, #-0x10]!; mov x29, sp; mov x3, x0; mov w1, #8; bl (a reporting function that returns); b .; udf
+        n = self.NORET
+        self._put_code(0x2100, [RET])
+        w, t, at = self._after_a_call([stp_x_sp_pre(29, 30, -0x10), add_x_sp(29, 0), mov_x(3, 0), movz(1, 8), bl(n + 16, 0x2100), B(n + 20, n + 20), 0])
+        self.assertEqual(self.site(w, entries=(at,)), t)
+        # nothing else enters the second function: it starts after the call all the same, with a clean state
+        self.assertEqual(self.site(w), t)
+
+    def test_callees_that_end_the_block(self):
+        n, plt_at = self.NORET, 0x2800
+        cases = {
+            'self-branch': [B(n, n)],
+            'brk on one path, b . on the other': [cbz(0, n, n + 8), B(n + 4, n + 4), BRK],
+            'a call to a callee that never returns': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, 0x2100), ldp_x_sp_post(29, 30, 0x10), RET],
+            'a tail call to it': [B(n, 0x2100)],
+            'a call to the abort import': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, plt_at), 0],
+        }
+        for name, callee in cases.items():
+            with self.subTest(name):
+                self.img = bytearray(0x6000)
+                self._put_code(0x2100, [movz(0, 1), B(0x2104, 0x2104)])
+                self._install_plt(plt_at, 0x5200, 'abort')
+                w, t, at = self._after_a_call(callee)
+                self.assertTrue(jump_solver.CalleeAnalyzer(self.img, lambda a: 0 <= a < 0x4000).noreturn(n))
+                self.assertEqual(self.site(w, entries=(at,)), t)
+
+    def test_callees_that_may_return_keep_the_fall_through(self):
+        # fail closed: the fall-through stays, carrying the lost stack into the second function, whose table is then refused
+        n, plt_at = self.NORET, 0x2800
+        cases = {
+            'a ret on one path': [cbz(0, n, n + 8), B(n + 4, n + 4), RET],
+            'an indirect branch': [cbz(0, n, n + 8), B(n + 4, n + 4), BR(2)],
+            'an indirect call then a ret': [blr(2), RET],
+            'a tail call to a function that returns': [B(n, 0x2100)],
+            'zero fill': [0],
+            'padding': [BRK],
+            'a word that does not decode': [TRAP],
+            'past the end of the code': [B(n, 0x4000)],
+            'recursion': [bl(n, n), RET],
+            'longer than the walk may go': [NOP] * (jump_solver.CALLEE_INSNS + 1) + [B(n + 4 * (jump_solver.CALLEE_INSNS + 1), n + 4 * (jump_solver.CALLEE_INSNS + 1))],
+            'a call to an import that returns': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, plt_at), ldp_x_sp_post(29, 30, 0x10), RET],
+            'a tail call to it': [B(n, plt_at)],
+        }
+        for name, callee in cases.items():
+            with self.subTest(name):
+                self.img = bytearray(0x6000)
+                self._put_code(0x2100, [RET])
+                self._install_plt(plt_at, 0x5200, 'memcpy')
+                w, t, at = self._after_a_call(callee)
+                self.assertFalse(jump_solver.CalleeAnalyzer(self.img, lambda a: 0 <= a < 0x4000).noreturn(n))
+                self.assertIsNone(self.site(w, entries=(at,)))
+
     def test_shifted_down_then_a_32_bit_compare(self):
         # ASTRAL CHAIN main+0x6db104: lsr x17,x11,#32; cmp w17,#5; b.hi; ldrsw x17,[x13,x17,lsl #2]: the shift leaves the upper half zero
         t = [40 + 4 * i for i in range(5)]; self.table(t)

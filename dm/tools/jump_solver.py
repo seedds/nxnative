@@ -14,8 +14,9 @@ and of at most 0xfff) is computed exactly.
 
 Control enters a function at its start, at the entries the caller names (direct branches from other functions, targets of tables elsewhere), all with every register
 unknown, and at its C++ exception landing pads (from the LSDA), with what the calls they catch left: the callee-saved registers as they were. An edge carrying an unchecked
-index into a guarded run makes the bound fail by itself. Calls and system calls clobber x0-x18 and x30. Provably local fixed stack slots inside the function's allocated frame
-survive calls and reloads as long as no stack pointer escapes to memory, an unhandled operation, or an unproved call and no overlapping store writes the slot. A direct `bl`
+index into a guarded run makes the bound fail by itself. Calls and system calls clobber x0-x18 and x30. A direct `bl` to a callee that provably never returns (every path
+of a bounded walk ends in b ., a trap, or another such call or import) ends its block, and the code after it that nothing reaches starts a function. Provably local fixed
+stack slots inside the function's allocated frame survive calls and reloads as long as no stack pointer escapes to memory, an unhandled operation, or an unproved call and no overlapping store writes the slot. A direct `bl`
 receiving stack pointers is summarized over the callee's CFG (and known no-pointer scalar C99 PLT imports) to prove non-capture and exact written byte ranges, killing only
 overlapping slots and tracking any surviving pointer register lazily (`('sp?',)`). A dispatch through any register counts: its targets are edges (a byte
 or halfword table whose index stays unbounded lands on every pad it can). A br that reads no table (an indirect tail call) leaves the function, and code that nothing above
@@ -358,6 +359,11 @@ SAFE_NO_PTR_IMPORTS = frozenset((
     'abs', 'labs', 'llabs',
     '__errno_location',
 ))
+# Imports that never return to their caller (C11 / POSIX / the C++ ABI): a direct bl or b to one of their PLT stubs ends the path.
+NORETURN_IMPORTS = frozenset((
+    'abort', 'exit', '_exit', '_Exit', 'quick_exit', 'longjmp', 'siglongjmp', '__stack_chk_fail',
+    '__cxa_throw', '__cxa_rethrow', '__cxa_bad_cast', '__cxa_bad_typeid', '__cxa_throw_bad_array_new_length', '_ZSt9terminatev',
+))
 
 def _signed(v, bits):
     s = 1 << (bits - 1)
@@ -411,6 +417,7 @@ def _cond(cond: str, imm: int, w: int, taken: bool):
             'ge': (lambda x: s(x) >= si, None), 'lt': (lambda x: s(x) < si, None)}.get(cond)
 
 class Unsupported(Exception): pass
+class _Budget(Exception): pass   # a callee walk ran out of its budget
 
 class Ins:
     """An instruction with what the analysis reads of it decoded once: Capstone builds its operand objects again at every access"""
@@ -465,6 +472,7 @@ class CalleeAnalyzer:
         self._ins: dict[int, Ins | None] = {}
         self._imports: dict[int, str] | None = None
         self._cache: dict[tuple[int, frozenset[int], frozenset[int]], Any] = {}
+        self._noret: dict[int, bool] = {}
 
     def _decode(self, addr):
         if addr in self._ins: return self._ins[addr]
@@ -526,6 +534,57 @@ class CalleeAnalyzer:
         res = self._summarize(target, exact, any_, 0, set())
         self._cache[key] = res
         return res
+
+    def noreturn(self, target):
+        """Whether a direct `bl` to target provably never comes back to the instruction after it. A walk of every path from target (bl / blr / svc taken to
+        return, b followed as a jump or tail call) must find no ret, no br and no other control it cannot follow, and end every path in a self-branch (b .),
+        a trap (brk / udf / hlt, but not at target itself: zero fill or padding is no function), a direct bl to such a callee (CALLEE_DEPTH deep) or a
+        NORETURN_IMPORTS stub. Anything else, or a walk past CALLEE_INSNS instructions of one callee or CALLEE_STEPS of all, is False: the call returns"""
+        if target not in self._noret:
+            try: self._noret[target] = self._noreturn(target, 0, frozenset(), [CALLEE_STEPS])
+            except _Budget: self._noret[target] = False
+        return self._noret[target]
+
+    def _noreturn(self, target, depth, active, budget):
+        name = self._plt_import(target)
+        if name is not None: return name in NORETURN_IMPORTS
+        if self._noret.get(target): return True
+        if not self.code_ok(target) or target in active: return False
+        p = self._decode(target)
+        if p is None or p.mnemonic in TRAPS: return False
+        active = active | {target}
+        seen: set[int] = set()
+        work = [target]
+        while work:
+            addr = work.pop()
+            while addr not in seen:
+                seen.add(addr); budget[0] -= 1
+                if len(seen) > CALLEE_INSNS or budget[0] < 0: raise _Budget
+                p = self._decode(addr)
+                if p is None: return False
+                m, ops = p.mnemonic, p.operands
+                if m in ('brk', 'udf', 'hlt'): break
+                if m in RETS or m in BRS or m in TRAPS or m == 'br': return False
+                if m == 'b':
+                    dest = ops[0].imm
+                    if dest == addr: break
+                    name = self._plt_import(dest)
+                    if name is not None:
+                        if name in NORETURN_IMPORTS: break
+                        return False
+                    if not self.code_ok(dest): return False
+                    addr = dest; continue
+                if (m.startswith('b.') and m[2:] in CONDS) or m in ('cbz', 'cbnz', 'tbz', 'tbnz'):
+                    if not self.code_ok(ops[-1].imm): return False
+                    work.append(ops[-1].imm)
+                elif m == 'bl':
+                    if depth < CALLEE_DEPTH and self._noreturn(ops[0].imm, depth + 1, active, budget):
+                        self._noret[ops[0].imm] = True
+                        break
+                elif m not in BLRS and m not in ('svc', 'hvc', 'smc') and p.control(): return False
+                if not self.code_ok(addr + 4): return False
+                addr += 4
+        return True
 
     @staticmethod
     def _csp_shift(st, delta):
@@ -918,7 +977,7 @@ class Function:
         self.insl, self.img, self.code_ok, self.consts = insl, img, code_ok, consts
         self.callees = callees
         self.at = {p.address: k for k, p in enumerate(insl)}
-        self.leaders = set(); self.calls = None; self.landing = {}
+        self.leaders = set(); self.calls = None; self.landing = {}; self.noret = set()
 
     # Values
     def detach(self, st, root, n):
@@ -1117,6 +1176,9 @@ class Function:
         if m in ('bl', 'svc', 'hvc', 'smc') + BLRS:
             self.clobber(st, k, m in ('svc', 'hvc', 'smc'), ops[0].imm if m == 'bl' else None)
             if (m == 'bl' or m in BLRS) and self.calls is not None: self.calls.append((p.address, st.copy()))
+            if m == 'bl' and self.callees is not None and self.callees.noreturn(ops[0].imm):
+                self.noret.add(k)   # a call that never returns ends the block: what follows is another function's entry or padding, not this path
+                return []
             return fall
         if m in BRS: return []   # an authenticated indirect branch (braa / brab ...): leaves the function, as a br that reads no table does
         if m == 'br': return [(self.at[t], st.copy()) for t in edges.get(k, ()) if t in self.at]
@@ -1448,6 +1510,16 @@ class Function:
             if padded and (j < 0 or self.insl[j].mnemonic in ('b', 'br') + RETS + BRS + TRAPS or self.insl[j].address + 4 != self.insl[j + 1].address): out.add(k)
         return out
 
+    def after_noreturn(self):
+        """The first instruction after each call that never returns (and its udf / nop padding) that no path reaches: a function's start, entered by a call or a
+        pointer the analysis does not see, as the fall-through from that call wrongly made it before (Sonic Racing: CrossWorlds main+0x726244 after bl 0x103840)"""
+        out, insl = set(), self.insl
+        for k in self.noret:
+            j = k + 1
+            while j < len(insl) and insl[j].address == insl[j - 1].address + 4 and insl[j].mnemonic in ('udf', 'nop'): j += 1
+            if j < len(insl) and insl[j].address == insl[j - 1].address + 4 and j not in self.reached: out.add(j)
+        return out
+
     def solve(self, entries, outside, fixed=None, landing=None, unwound=True):
         """fixed: {br address: targets} every round starts from (the other reading's tables); landing: {landing pad: [call ranges]};
         unwound: False for text without unwind entries, whose unreached function starts are entries too (starts)"""
@@ -1467,7 +1539,7 @@ class Function:
             new = dict(edges)
             for a, ts in list(found.items()) + list(spread.items()): new[self.at[a]] = sorted(set(new.get(self.at[a], ())) | set(ts))
             if new == edges:
-                more = set() if unwound else self.starts() - seeds
+                more = (self.after_noreturn() | (set() if unwound else self.starts())) - seeds
                 if not more: self.edges = {insl[k].address: ts for k, ts in edges.items()}; return found, failed
                 seeds |= more; continue
             edges = new   # edges only grow, so the rounds end; a table read with more edges than it needs stays sound

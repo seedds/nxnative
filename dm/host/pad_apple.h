@@ -9,7 +9,11 @@
 #include <stdint.h>
 #include "dm_input.h"
 
+// DM_PAD_LABELS=1 or =0 overrides that per-pad default for every pad: 1 maps by the printed labels (an Xbox pad A
+// reaches the Switch A, which sits where the pad B is), 0 by position. Unset keeps the default above.
 static inline int dm_pad_labelled(GCController *c) {
+    const char *forced = getenv("DM_PAD_LABELS");
+    if (forced && *forced) return atoi(forced) != 0;
     NSString *k = c.productCategory;
     return [k isEqualToString:@"Switch Pro Controller"] || [k containsString:@"Joy-Con"];
 }

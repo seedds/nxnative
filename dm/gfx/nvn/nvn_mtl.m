@@ -113,13 +113,14 @@ static id compile_done(id result, NSError *error, NSError **out) {
     if (!result) { arch_died(error); if (out) *out = error; }
     plain_compile_end(); return result;
 }
-static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) {
-    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; return compile_done(ps, e, out);
-}
-static id<MTLRenderPipelineState> missing_pipeline_function(NSString *stage, NSError **out) {
+static id missing_pipeline_function(NSString *stage, NSError **out) {
     if (out) *out = [NSError errorWithDomain:@"nxnative.NVN.Pipeline" code:3
         userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"missing %@ function", stage]}];
     return nil;
+}
+static id<MTLComputePipelineState> dev_cps(id<MTLFunction> f, NSError **out) {
+    if (!f) return missing_pipeline_function(@"compute", out);
+    plain_compile_begin(); NSError *e = nil; id ps = [g_dev newComputePipelineStateWithFunction:f error:&e]; return compile_done(ps, e, out);
 }
 static id<MTLRenderPipelineState> dev_rps(MTLRenderPipelineDescriptor *d, NSError **out) {
     if (!d.vertexFunction) return missing_pipeline_function(@"vertex", out);

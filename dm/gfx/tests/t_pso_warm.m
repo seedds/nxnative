@@ -317,6 +317,8 @@ static void native_mesh(NSString *dir) {
     MTLRenderPipelineDescriptor *no_vertex = [MTLRenderPipelineDescriptor new];
     error = nil;
     EXPECT("missing vertex function returns an error", 1, dev_rps(no_vertex, &error) == nil && error.code == 3);
+    error = nil;
+    EXPECT("missing compute function returns an error", 1, dev_cps(nil, &error) == nil && error.code == 3);
     MTLMeshRenderPipelineDescriptor *no_fragment = [MTLMeshRenderPipelineDescriptor new];
     no_fragment.meshFunction = live->fn;
     error = nil;

@@ -3949,8 +3949,11 @@ def ue_inline_shaders(d, label, out):
     Unreal Engine 4.27 (OCTOPATH TRAVELER II: no shader code archives, each material's shaders in its .uexp, the global ones in Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin) keeps them as the
     entries of FShaderMapResourceCode: the code (i32 length, then an LZ4 block, the engine's shader compression since 4.26), the raw size (i32) and the frequency (u8). Found by the LZ4 block's
     first literals, which are the record's LSLG: the token (and its literal length bytes) right in front, the length before them, and a block that decodes to exactly the raw size after it.
+    Unreal paks can also contain standalone GLSLC outputs (ACE COMBAT 7's trueSKY plugin).
     The engine combines vertex and pixel shaders per draw (separable_pairs)"""
     import zlib, lz4.block
+    if d.startswith(GLSLC_MAGIC) and glslc_layout(d, 0)[0] == len(d):
+        out.extend(glslc_shaders(d, label, need=False, offsets=(0,)))
     def take(s, at):
         rec = uepak.lslg(s)
         if not rec: red(f'{label}: the shader record at {at:#x} is not an LSLG record of the known layout')

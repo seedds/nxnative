@@ -425,8 +425,16 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
     func windowWillClose(_ n: Notification) { finish(false) }
 
+    // The window follows the Form's height: fitted once, then only when the content's own height changes (a section expanded, a row shown), seen as the window's content
+    // height plus the Form's extra height changing. A resize from outside (the player, or a window manager that tiles the window: AeroSpace, yabai) changes both by the same
+    // amount and is left alone: fitting to it again undid it each time, the two resizing the window back and forth on every frame, and a click often landed on a moving
+    // control and was lost
+    private var fittedContent: CGFloat?
     func fit(_ extraHeight: CGFloat) {
         guard let w = window, let screen = w.screen else { return }
+        let content = w.contentLayoutRect.height + extraHeight
+        if let f = fittedContent, abs(content - f) < 0.5 { return }
+        fittedContent = content
         let frame = LauncherWindowLayout.fitted(w.frame, extraHeight: extraHeight, visible: screen.visibleFrame)
         if abs(frame.height - w.frame.height) > 0.5 { w.setFrame(frame, display: true) }
     }

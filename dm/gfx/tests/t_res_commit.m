@@ -101,6 +101,19 @@ int main(void) { @autoreleasepool {
         res_remove(x); res_remove(y); res_commit();
     }
     CHECK("racing commits leave nothing queued", !res_pending());
+    // Cross the 128-entry bulk-call boundary, then queue both directions on the same buffers
+    NSMutableArray<id<MTLBuffer>> *bulk = [NSMutableArray array];
+    for (int i = 0; i < 130; i++) { id<MTLBuffer> e = buf(4096); [bulk addObject:e]; res_add(e); }
+    res_remove(bulk[0]); res_remove(bulk[129]); res_add(bulk[129]);
+    res_commit();
+    BOOL membership = ![g_res containsAllocation:bulk[0]];
+    for (NSUInteger i = 1; i < bulk.count; i++) membership &= [g_res containsAllocation:bulk[i]];
+    CHECK("bulk commits keep add/remove order and membership", membership);
+    for (id<MTLBuffer> e in bulk) res_remove(e);
+    res_commit();
+    BOOL removed = YES;
+    for (id<MTLBuffer> e in bulk) removed &= ![g_res containsAllocation:e];
+    CHECK("bulk removal clears every allocation", removed);
     log_new();
 
     // Slow residency commits (the threshold lowered to 0: every commit with changes says it): what it applied, its thread, the feedback queue

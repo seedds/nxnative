@@ -885,7 +885,13 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
     uint64_t dt = 0;
     if (n) {
         uint64_t t0 = commit_now();
-        for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
+        // Runs of adds or of removes go through the bulk calls, in queue order, so an allocation removed and added again keeps its last state. The queue retains each one through the commit
+        id<MTLAllocation> __unsafe_unretained batch[128];
+        for (size_t i = 0; i < n;) {
+            int add = q[i].add; NSUInteger count = 0;
+            do batch[count++] = (__bridge id<MTLAllocation>)q[i++].o; while (i < n && count < sizeof batch / sizeof batch[0] && q[i].add == add);
+            if (add) [g_res addAllocations:batch count:count]; else [g_res removeAllocations:batch count:count];
+        }
         [g_res commit];
         dt = commit_now() - t0;
         pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);

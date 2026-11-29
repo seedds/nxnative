@@ -3959,13 +3959,23 @@ def ue_inline_shaders(d, label, out):
         why = check(label, st, ctl, code)
         if why: red(f'{label}: shader at {at:#x} ({st}): {why}')
         out.append((f'{label}#UE{at:x}', st, ctl, code))
+    view = memoryview(d)
     for m in ZLIB_HEAD.finditer(d):
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
         if not 2 <= n <= len(d) - i: continue
-        z = zlib.decompressobj()
-        try: s = z.decompress(d[i:i + n])
+        # Other package data can look like a zlib header with a length in front of it.
+        # Probe in small chunks so each false match does not copy or inflate that whole span.
+        end = i + n
+        probe, head = zlib.decompressobj(), b''
+        try:
+            for pos in range(i, end, 256):
+                head += probe.decompress(view[pos:min(pos + 256, end)], 4 - len(head))
+                if len(head) == 4 or probe.eof: break
+            if head != b'LSLG': continue
+            z = zlib.decompressobj()
+            s = z.decompress(view[i:end])
         except zlib.error: continue
-        if z.eof and not z.unused_data and s[:4] == b'LSLG': take(s, i)
+        if z.eof and not z.unused_data: take(s, i)
     for m in re.finditer(b'LSLG', d):
         i = m.start(); n = int.from_bytes(d[i - 4:i], 'little') if i >= 4 else 0
         if 2 <= n <= len(d) - i and uepak.lslg(d[i:i + n]): take(d[i:i + n], i); continue

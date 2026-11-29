@@ -391,6 +391,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 131,426 shaders on update v655360.
 - **Note:** nine more shaders exist only at run time ([Built-in shaders compiled with the game's own GLSLC](#built-in-shaders-compiled-with-the-games-own-glslc)).
 
+### Team NINJA databin / patchbin archives
+
+- **Symptom:** a Team NINJA title boots with sound and input, or draws only 2D UI and limited effects from `main`, while the 3D scene is black or blank (`[RED] shader <key> is not in the shader map`), and `shader_split.py` extracts only a small number of shaders from `main`.
+- **Cause:** RomFS holds `databin` and `patchbin` archives (`\x01\x00\x00\x00\x18\x00\x00\x00\x01\x00\x00\x00\x00\x00\x00\x00\x20\x00\x00\x00`, an index table at `+0x20` of `u32` pointers to `{u32 off_lo, u32 off_hi, u32 usz, u32 csz, ...}` entries relative to `data_off = size - max_end`, each entry zlib-compressed when `csz != 0`), with the game's GLSLC shaders packed inside `tdpack` entries. Without a reader for this archive, `shader_split.py` scans the compressed blob as one file and misses every shader inside.
+- **Fix:** `databin_jobs` and `databin_shaders` in `dm/gfx/tools/shader_split.py` parse the index table, split valid entries by stored size, inflate each entry, and pass it to `kt_shaders`.
+- **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md) (13 shaders in `main`, 1,283 unique shaders in 17 `tdpack` entries of `databin`), [NINJA GAIDEN Σ2](../../dm/games/0100696014F4A000/README.md) (439 in `main`, 260 in `databin`), [NINJA GAIDEN 3: Razor's Edge](../../dm/games/01002AF014F4C000/README.md) (873 in `main`, 306 in `databin`).
+
 ### GLSLC outputs in base64 in Heaps' shader cache
 
 - **Symptom:** the NSP script stops at `the shader split found no shaders in main or the RomFS` on a game whose `main` imports `glslcCompile` and whose RomFS is one or two `.pak` files.

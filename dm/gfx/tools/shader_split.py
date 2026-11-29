@@ -992,6 +992,63 @@ def linkdata_shaders(path, rel, rng, out):
             off, n, stored, comp = struct.unpack_from('<QQQQ', idx, i * 32)
             if n: kt_shaders(d[off:off + (stored if comp else n)], f'/{rel}#{i}', out)
 
+TN_DATABIN = b'\x01\x00\x00\x00\x18\x00\x00\x00'
+def databin_jobs(files, parts=64):
+    """Team NINJA's databin / patchbin archives (Ninja Gaiden Sigma 1/2/3): header {u32 1, u32 0x18, u32 1, u32 0, u32 idx_off=0x20, u32 idx_sz, ...},
+    then an entry table (u32 count, ..., count u32 pointers relative to idx_off, each entry {u32 off_lo, u32 off_hi, u32 usz, u32 csz, ...} relative to data_off).
+    databin packs data right after the index table; patchbin pads data_off to 0x10000 (size - max_end). → (jobs, paths)"""
+    jobs, paths = [], set()
+    for p, r in files:
+        size = os.path.getsize(p)
+        if size < 0x30: continue
+        with open(p, 'rb') as f:
+            hdr = f.read(0x20)
+            if len(hdr) < 0x20 or hdr[:8] != TN_DATABIN: continue
+            sec_cnt, unk, idx_off, idx_sz = struct.unpack_from('<4I', hdr, 8)
+            if sec_cnt != 1 or unk != 0 or idx_off != 0x20 or idx_sz < 0x10 or idx_off + idx_sz > size: continue
+            f.seek(idx_off)
+            idx = f.read(idx_sz)
+        n = struct.unpack_from('<I', idx, 0)[0]
+        if 0x10 + n * 4 > idx_sz: continue
+        ents, max_end, total = [], 0, 0
+        for i in range(n):
+            ptr = struct.unpack_from('<I', idx, 0x10 + i * 4)[0]
+            if ptr + 0x10 > idx_sz: continue
+            off_lo, off_hi, usz, csz = struct.unpack_from('<4I', idx, ptr)
+            if (off_lo == 0xffffffff and off_hi == 0xffffffff) or usz == 0: continue
+            off = (off_hi << 32) | off_lo
+            stored = csz if csz else usz
+            ents.append((i, off, usz, csz))
+            max_end = max(max_end, off + stored)
+            total += stored
+        if not ents: continue
+        data_off = size - max_end
+        if data_off < idx_off + idx_sz: continue
+        paths.add(p)
+        step = max(total // parts, 1)
+        cur, acc = [], 0
+        for e in ents:
+            cur.append(e)
+            acc += e[3] if e[3] else e[2]
+            if acc >= step:
+                jobs.append((p, r, (TN_DATABIN, data_off, cur)))
+                cur, acc = [], 0
+        if cur: jobs.append((p, r, (TN_DATABIN, data_off, cur)))
+    return jobs, paths
+
+def databin_shaders(path, rel, data_off, entries, out):
+    """Inflate each entry of a Team NINJA databin / patchbin slice and scan it for GLSLC / SARC / BNSH shaders."""
+    with open(path, 'rb') as f:
+        for idx, off, usz, csz in entries:
+            f.seek(data_off + off)
+            chunk = f.read(csz if csz else usz)
+            if csz:
+                try: raw = zlib.decompress(chunk)
+                except zlib.error as e: red(f'/{rel}#{idx}: databin zlib error: {e}')
+            else:
+                raw = chunk
+            kt_shaders(raw, f'/{rel}#{idx}', out)
+
 PKZL, PGDAT = b'pkzl', b'DAT\0'
 PG_STAGES = {b'VSO\0': 'vs', b'HSO\0': 'hs', b'DSO\0': 'ds', b'GSO\0': 'gs', b'PSO\0': 'ps', b'CSO\0': 'cs'}
 def pkz_entries(path):
@@ -5290,6 +5347,9 @@ def scan_file_in(args):
     if len(args) > 2 and args[2][0] == D3CPK:   # a byte range of a Diablo III package (d3cpk_jobs)
         d3cpk_shaders(path, rel, args[2][1], args[2][2], found)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == TN_DATABIN:   # entries of a Team NINJA databin / patchbin archive (databin_jobs)
+        databin_shaders(path, rel, args[2][1], args[2][2], found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and head[:4] == CPK:   # entries of a CRI CPK (cpk_jobs)
         pairs, deferred = cpk_shaders(path, rel, args[2], found, trees if not TREES else dict(TREES))
         extra = DeferredUnity((path, rel, tuple(deferred)), trees) if deferred else trees
@@ -5582,8 +5642,9 @@ def plan_jobs(files, heads, romfs_v, main_v):
     tt_jobs, ttdats = ttdat_jobs(files)   # TT Games' DATs: only indexed .nnx_shaders, Oodle through the game's own decoder
     dn_jobs, datnxs = datnx_jobs(files)   # TT Games / Double Eleven .DATNX archives: raw and LZHAM resources probed with ttdat_programs
     pk_jobs, pkas = falcom_pka_jobs(starting(FALCOM_PKA))   # PH3/Falcom deduplicated .pka archives (Trails into Reverie)
-    big += ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs
-    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas]
+    db_jobs, dbins = databin_jobs(starting(TN_DATABIN[:4]))   # Team NINJA's databin / patchbin archives (Ninja Gaiden Sigma 1/2/3)
+    big += ea_work + pak_jobs + tr_jobs + ue_jobs + bd_jobs + arc_jobs + pz_jobs + ck_jobs + mv_jobs + d3_jobs + ca_jobs + cr_jobs + zp_jobs + ah_jobs + fb_jobs + fg_jobs + pd_jobs + rp_jobs + ls_jobs + kt_jobs + tt_jobs + dn_jobs + pk_jobs + db_jobs
+    files = [(p, r) for p, r in files if not linkdata_jobs(p, r) and p not in paks and p not in trp and p not in uep and p not in bdts and p not in arcs and p not in pkzs and p not in cpks and p not in mvgls and p not in d3s and p not in cascs and p not in cras and p not in zips and p not in arhs and p not in fbs and p not in forges and p not in pdats and p not in rpfs and p not in lsps and p not in kits and p not in ttdats and p not in datnxs and p not in ea_paths and p not in pkas and p not in dbins]
     return big, files
 
 

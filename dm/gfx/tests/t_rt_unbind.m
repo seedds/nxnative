@@ -379,6 +379,40 @@ static void leading_subset(prog_t *red_pg, prog_t *green_pg, id<MTLLibrary> lib,
         pixels(&c0,0,255,"clear during leading-subset continuation lands on c0");
         pixels(&c1,0,255,"clear during leading-subset continuation leaves trailing target c1 intact");
     }
+    // Pool/bindless shader across redundant SetRenderTargets(same): continues with no barrier, splits after a barrier or with an image pool.
+    {
+        prog_t pool_pg = {.serial=882025}, imgp_pg = {.serial=882026};
+        NvProg *pp = [NvProg new]; pp->sh[0] = vs; pp->sh[1] = [NvShader new];
+        pp->sh[1]->stage = 1; pp->sh[1]->fn = [lib newFunctionWithName:@"green"]; strcpy(pp->sh[1]->key, "rt-pool-cont");
+        pp->sh[1]->rf.bindless = 1; pp->sh[1]->rf.pool = 1; pp->sh[1]->rf.color_known = 1; pp->sh[1]->rf.color_mask = 1;
+        pp->sh[1]->rf.nb = 2; pp->sh[1]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEXP,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT};
+        pp->sh[1]->rf.b[1] = (nvn_rbind){.kind=NVN_RB_GMEM};
+        serial_put(pool_pg.serial, pp);
+        NvProg *ip = [NvProg new]; ip->sh[0] = vs; ip->sh[1] = [NvShader new];
+        ip->sh[1]->stage = 1; ip->sh[1]->fn = [lib newFunctionWithName:@"green"]; strcpy(ip->sh[1]->key, "rt-imgp-split");
+        ip->sh[1]->rf.bindless = 1; ip->sh[1]->rf.pool = 1; ip->sh[1]->rf.color_known = 1; ip->sh[1]->rf.color_mask = 1;
+        ip->sh[1]->rf.nb = 1; ip->sh[1]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_IMGP,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT};
+        serial_put(imgp_pg.serial, ip);
+        for (int with_bar = 0; with_bar < 2; with_bar++) {
+            chain c = {0};
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, red_pg, 3); triangle(&c);
+            if (with_bar) { uint32_t bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT; emit(&c, OP_BARRIER, &bits, 4); }
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, &pool_pg, 3); triangle(&c);
+            chain warm = c; run(&warm);
+            uint64_t before = g_stat_pass; run(&c);
+            CHECK(g_stat_pass - before == (with_bar || !rtc_on() ? 2u : 1u),
+                  with_bar ? "bindless pool draw splits after an intervening barrier" : "bindless pool draw continues across a barrier-free redundant SetRenderTargets");
+            pixels(&c0, 0, 255, "bindless pool continuation renders expected pixels");
+        }
+        {
+            chain c = {0};
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, red_pg, 3); triangle(&c);
+            emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, &imgp_pg, 3); triangle(&c);
+            chain warm = c; run(&warm);
+            uint64_t before = g_stat_pass; run(&c);
+            CHECK(g_stat_pass - before == 2u, "image pool draw still splits across redundant SetRenderTargets");
+        }
+    }
     mtl_tex_release(&c0); mtl_tex_release(&c1); mtl_tex_release(&small);
 }
 int main(void) { @autoreleasepool {

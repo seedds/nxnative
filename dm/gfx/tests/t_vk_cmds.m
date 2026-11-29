@@ -709,6 +709,29 @@ int main(void) {
             ok &= near(px + 4 * (y * 4 + x), 11 + (x >= 2), 21 + (y >= 2), 30, 255);
         CHECK(ok, "a scaled linear blit fills the entire destination with interpolated source texels");
 
+        VkFormat ds_format = VK_FORMAT_D24_UNORM_S8_UINT;
+        VkImage ds_src = new_img(4, 4, ds_format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImage ds_dst = new_img(2, 2, ds_format, VK_SAMPLE_COUNT_1_BIT, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT);
+        VkImageSubresourceRange ds_range = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, 1};
+        VkClearDepthStencilValue near_depth = {.depth = 0.25f, .stencil = 3}, far_depth = {.depth = 0.75f, .stencil = 7};
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdClearDepthStencilImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &near_depth, 1, &ds_range);
+        h_vkCmdClearDepthStencilImage(cb, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &far_depth, 1, &ds_range);
+        VkImageBlit db = {.srcSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .srcOffsets = {{0, 0, 0}, {4, 4, 1}},
+                          .dstSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .dstOffsets = {{0, 0, 0}, {2, 2, 1}}};
+        h_vkCmdBlitImage(cb, ds_src, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &db, VK_FILTER_NEAREST);
+        VkBuffer aspects = new_buf(32, 0);
+        VkBufferImageCopy regions[] = {
+            {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}},
+            {.bufferOffset = 16, .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {2, 2, 1}},
+        };
+        h_vkCmdCopyImageToBuffer(cb, ds_dst, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, aspects, 2, regions); run(cb);
+        const uint8_t *aspects_bytes = bytes(aspects);
+        const float *depth_values = (const float *)aspects_bytes;
+        ok = 1;
+        for (int i = 0; i < 4; i++) ok &= fabsf(depth_values[i] - 0.25f) < 1e-6f && aspects_bytes[16 + i] == 7;
+        CHECK(ok, "a scaled depth-only blit writes depth and preserves the destination stencil");
+
         // ---- Indirect draws ----
         VkBuffer args = new_buf(64, 0);
         VkDrawIndirectCommand *dic = (VkDrawIndirectCommand *)bytes(args); dic[0] = (VkDrawIndirectCommand){0, 1, 0, 0}; dic[1] = (VkDrawIndirectCommand){3, 1, 0, 0};

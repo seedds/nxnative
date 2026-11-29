@@ -17,10 +17,10 @@ On an Apple M6 running macOS 27.2.1, the packaged app loaded the library and ren
 ## Found on this game
 
 - [Vulkan push descriptors](../../../docs/reference/rendering.md#vulkan-push-descriptors), [Vulkan shader modules with multiple entry points](../../../docs/reference/rendering.md#vulkan-shader-modules-with-multiple-entry-points) and [Vulkan shaders in Hovercraft title archives](../../../docs/reference/rendering.md#vulkan-shaders-in-hovercraft-title-archives).
+- [Vulkan scaled depth blits](../../../docs/reference/rendering.md#vulkan-scaled-depth-blits) are used during the Donkey Kong 64 opening. The Mac run with this fix reached save-file selection without the unsupported blit diagnostic.
 - [Title modules in zlib archives](../../../docs/reference/services.md#title-modules-in-zlib-archives) and [JIT initialization returns a result](../../../docs/reference/services.md#jit-initialization-returns-a-result).
 
 ## Open
 
-- One `unsupported vkCmdBlitImage format or region` diagnostic appeared during the opening. Its visual effect is unknown.
 - Other catalogue titles, suspend points and multiplayer remain untested.
 - All 46 Vulkan shader entries compile for macOS and iOS. Two Donkey Kong 64 captures produced the same three JIT requests after offline relocation. The Mac host served that image and reached frame 1500 without running the JIT plugin. An iOS build still needs JIT coverage across the catalogue and device testing.

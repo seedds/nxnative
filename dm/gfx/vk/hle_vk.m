@@ -2672,13 +2672,15 @@ static const char transfer_msl[] =
     "uint2 pixel_coord(float2 uv, uint2 size) { return min(uint2(max(uv,0.0)*float2(size)),size-1); }\n"
     "fragment uint4 blit_uint(V v [[stage_in]], texture2d<uint> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height()))); }\n"
     "fragment int4 blit_int(V v [[stage_in]], texture2d<int> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height()))); }\n"
+    "struct D { float z [[depth(any)]]; };\n"
+    "fragment D blit_depth(V v [[stage_in]], depth2d<float> t [[texture(0)]]) { return {t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())))}; }\n"
     "fragment uint4 resolve_uint(V v [[stage_in]], texture2d_ms<uint> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n"
     "fragment int4 resolve_int(V v [[stage_in]], texture2d_ms<int> t [[texture(0)]]) { return t.read(pixel_coord(v.uv,uint2(t.get_width(),t.get_height())),0u); }\n";
-enum { BLIT_FLOAT, BLIT_UINT, BLIT_INT, RESOLVE_UINT, RESOLVE_INT };
+enum { BLIT_FLOAT, BLIT_UINT, BLIT_INT, RESOLVE_UINT, RESOLVE_INT, BLIT_DEPTH };
 static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int variant) {
     static id<MTLLibrary> lib;
     static NSMutableDictionary<NSNumber *, id<MTLRenderPipelineState>> *psos;
-    static NSString *const fn[] = {@"blit_float", @"blit_uint", @"blit_int", @"resolve_uint", @"resolve_int"};
+    static NSString *const fn[] = {@"blit_float", @"blit_uint", @"blit_int", @"resolve_uint", @"resolve_int", @"blit_depth"};
     NSNumber *key = @((NSUInteger)format * 8 + variant);
     id<MTLRenderPipelineState> p = psos[key];   // replay is serial under g_qmu
     if (p) return p;
@@ -2688,7 +2690,8 @@ static id<MTLRenderPipelineState> transfer_pso(MTLPixelFormat format, int varian
         MTLRenderPipelineDescriptor *d = [MTLRenderPipelineDescriptor new];
         d.vertexFunction = [lib newFunctionWithName:@"blit_vs"];
         d.fragmentFunction = [lib newFunctionWithName:fn[variant]];
-        d.colorAttachments[0].pixelFormat = format;
+        if (variant == BLIT_DEPTH) d.depthAttachmentPixelFormat = format;
+        else d.colorAttachments[0].pixelFormat = format;
         p = [g_dev newRenderPipelineStateWithDescriptor:d error:&err];
     }
     if (!p) { LOG("[vk] [RED] image transfer pipeline for format %lu: %s", (unsigned long)format, err.localizedDescription.UTF8String); return nil; }
@@ -2708,12 +2711,21 @@ static void draw_transfer(rs_t *s, id<MTLTexture> src, id<MTLTexture> dst, uint3
     split_for_transfer(s);
     float uv[4] = {(float)a.x / src.width, (float)a.y / src.height, (float)b.x / src.width, (float)b.y / src.height};
     MTLRenderPassDescriptor *d = [MTLRenderPassDescriptor renderPassDescriptor];
-    MTLRenderPassColorAttachmentDescriptor *color = d.colorAttachments[0];
-    color.texture = dst; color.level = mip; color.slice = layer;
-    color.loadAction = MTLLoadActionLoad; color.storeAction = MTLStoreActionStore;
+    MTLRenderPassAttachmentDescriptor *attachment = d.colorAttachments[0];
+    if (variant == BLIT_DEPTH) attachment = d.depthAttachment;
+    attachment.texture = dst; attachment.level = mip; attachment.slice = layer;
+    attachment.loadAction = MTLLoadActionLoad; attachment.storeAction = MTLStoreActionStore;
     id<MTLRenderCommandEncoder> e = [s->cb renderCommandEncoderWithDescriptor:d];
     [e setRenderPipelineState:pso]; [e setViewport:vp]; [e setVertexBytes:uv length:sizeof uv atIndex:0]; [e setFragmentTexture:src atIndex:0];
-    if (variant == BLIT_FLOAT) {
+    if (variant == BLIT_DEPTH) {
+        static id<MTLDepthStencilState> write_depth;
+        if (!write_depth) {
+            MTLDepthStencilDescriptor *ds = [MTLDepthStencilDescriptor new];
+            ds.depthCompareFunction = MTLCompareFunctionAlways; ds.depthWriteEnabled = YES;
+            write_depth = [g_dev newDepthStencilStateWithDescriptor:ds];
+        }
+        [e setDepthStencilState:write_depth];
+    } else if (variant == BLIT_FLOAT) {
         static id<MTLSamplerState> samplers[2];
         int linear = filter == VK_FILTER_LINEAR;
         if (!samplers[linear]) {
@@ -2747,10 +2759,13 @@ static void blit_image(rs_t *s, const c_blit *x) {
         int copy = exact_aspect && a->fmt == b->fmt && a->type == b->type && dx > 0 && dy > 0 && dz > 0 &&
                    dx == a1.x - a0.x && dy == a1.y - a0.y && dz == a1.z - a0.z &&
                    (x->filter == VK_FILTER_NEAREST || (sk != K_INT && sk != K_DEPTH && sk != K_STENCIL));
-        if (!copy && (volume || !color || a0.z || b0.z || a1.z != 1 || b1.z != 1 ||
-            (sk != K_COLOR && sk != K_INT && sk != K_BLOCK) || (dk != K_COLOR && dk != K_INT) ||
-            (sk == K_INT) != (dk == K_INT) || (sk == K_INT && (sign != fmt_is_signed_int(b->f) || x->filter != VK_FILTER_NEAREST)))) {
-            RED1("unsupported vkCmdBlitImage format or region"); continue;
+        int depth = aspect == VK_IMAGE_ASPECT_DEPTH_BIT && fmt_has_depth(a->f) && a->fmt == b->fmt && x->filter == VK_FILTER_NEAREST;
+        int color_transfer = color && (sk == K_COLOR || sk == K_INT || sk == K_BLOCK) && (dk == K_COLOR || dk == K_INT) &&
+                             ((sk == K_INT) == (dk == K_INT)) && (sk != K_INT || (sign == fmt_is_signed_int(b->f) && x->filter == VK_FILTER_NEAREST));
+        if (!copy && (volume || a0.z || b0.z || a1.z != 1 || b1.z != 1 || (!depth && !color_transfer))) {
+            RED1("unsupported vkCmdBlitImage format or region: format %d type %d (%d,%d,%d)-(%d,%d,%d) to %d type %d (%d,%d,%d)-(%d,%d,%d), aspect %#x filter %d",
+                 a->fmt, a->type, a0.x, a0.y, a0.z, a1.x, a1.y, a1.z, b->fmt, b->type, b0.x, b0.y, b0.z, b1.x, b1.y, b1.z, aspect, x->filter);
+            continue;
         }
         for (uint32_t l = 0; l < src.layerCount; l++) {
             uint32_t sl = src.baseArrayLayer + l, dl = dst.baseArrayLayer + l;
@@ -2764,7 +2779,9 @@ static void blit_image(rs_t *s, const c_blit *x) {
             if (!view) { RED1("vkCmdBlitImage source view unavailable"); continue; }
             VkOffset3D start = {dx < 0 ? a1.x : a0.x, dy < 0 ? a1.y : a0.y}, end = {dx < 0 ? a0.x : a1.x, dy < 0 ? a0.y : a1.y};
             MTLViewport vp = {umin(b0.x,b1.x), umin(b0.y,b1.y), abs(dx), abs(dy), 0, 1};
-            draw_transfer(s, view, b->tex, dst.mipLevel, dl, start, end, vp, sk != K_INT ? BLIT_FLOAT : sign ? BLIT_INT : BLIT_UINT, x->filter);
+            int variant = sk == K_INT ? (sign ? BLIT_INT : BLIT_UINT) : BLIT_FLOAT;
+            if (depth) variant = BLIT_DEPTH;
+            draw_transfer(s, view, b->tex, dst.mipLevel, dl, start, end, vp, variant, x->filter);
         }
     }
 }

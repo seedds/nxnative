@@ -2295,6 +2295,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `test_vk_shaders.py` checks that a valid shader record is read and a truncated one is rejected.
 - **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
 
+### Vulkan scaled depth blits
+
+- **Symptom:** `unsupported vkCmdBlitImage format or region` for a nearest depth-only blit between same-format depth-stencil images of different sizes.
+- **Cause:** the render-pass transfer path handled only color. A Metal texture copy cannot scale depth.
+- **Fix:** read the nearest source texel and write its depth through a depth-only render pass. The destination stencil stays intact.
+- **Check:** `t_vk_cmds` verifies both aspects of the destination with Metal validation.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md), scaling `D24_UNORM_S8_UINT` from 960 × 720 to 320 × 240.
+
 ### Vulkan shaders in UCFB archives
 
 - **Symptom:** the packer falls back to Vulkan startup capture for a game that ships its shaders in `.lvl` archives. Shaders for scenes reached after startup are absent from the resulting library.

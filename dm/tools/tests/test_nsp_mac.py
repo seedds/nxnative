@@ -475,14 +475,14 @@ class Nvn(Base):
         p.write_text('{"step": "cache check", "done": 3, "total": 10, "cached": 2}')
         self.assertEqual(watch(), {'step': 'cache check', 'done': 3, 'total': 10, 'unit': 'shaders', 'note': '2 cached'})
         p.write_text('{"step": "compiling", "done": 7, "total": 10, "cached": 6, "misses": 4}')
-        self.assertEqual(watch(), {'step': 'compiling', 'done': 7, 'total': 10, 'unit': 'shaders', 'note': '4 not cached'})
+        self.assertEqual(watch(), {'step': 'compiling', 'done': 7, 'total': 10, 'unit': 'shaders', 'note': '6 cached at start'})
         p.write_text('{"step": "comp')   # half written: no progress this time, not an error
         self.assertIsNone(watch())
 
     def test_shader_watch_follows_all_phases(self):   # RT, mesh, single/dual library images, and table tools straight from DMSH_PROGRESS
         p = self.tmp / 'progress.json'; watch = nsp.ShaderWatch(p)
         p.write_text('{"step": "compiling", "done": 42848, "total": 42848, "cached": 42848, "misses": 0}')
-        self.assertEqual(watch(), {'step': 'compiling', 'done': 42848, 'total': 42848, 'unit': 'shaders', 'note': ''})
+        self.assertEqual(watch(), {'step': 'compiling', 'done': 42848, 'total': 42848, 'unit': 'shaders', 'note': '42,848 cached at start'})
         p.write_text('{"step": "compiling RT library", "done": 0, "total": 1}')
         self.assertEqual(watch(), {'step': 'compiling RT library', 'done': 0, 'total': 1})
         p.write_text('{"step": "compiling mesh libraries", "done": 3, "total": 12, "unit": "pairs"}')

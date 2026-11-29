@@ -95,8 +95,8 @@ class CheckTools(unittest.TestCase):
 class ShaderProgressTests(unittest.TestCase):
     def test_compile_line_matches_the_nsp_progress_fields(self):
         p = own_compilers.ShaderProgress(None)
-        line = p.format_line({'step': 'compiling', 'done': 9519, 'total': 15450, 'misses': 13748}, elapsed=273, eta=477, width=140, spin='⠋')
-        for text in ('[1/1] Mac shaders · compiling', '9,519/15,450 shaders', '13,748 cache misses at start', '62%', '4:33', 'ETA 7:57'):
+        line = p.format_line({'step': 'compiling', 'done': 9519, 'total': 15450, 'cached': 1702, 'misses': 13748}, elapsed=273, eta=477, width=140, spin='⠋')
+        for text in ('[1/1] Mac shaders · compiling', '9,519/15,450 shaders', '1,702 cached at start', '62%', '4:33', 'ETA 7:57'):
             self.assertIn(text, line)
 
     def test_cache_check_reports_cached_shaders(self):

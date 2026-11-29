@@ -181,9 +181,12 @@ static int res_port(const char *service, int flags, int type, uint16_t *port) {
 }
 static int res_layout_sdk4(int layout) {
     if (layout != DM_NET_AI_C) return layout == DM_NET_AI_SDK4;
-    // The C interface takes the layout of the SDK's C++ resolver the game imports; with both or neither the answer would be a guess
+    // The C interface takes the C struct addrinfo, the type of the plain-addrinfo C++ overload, so it gets that layout whenever the SDK has that overload. An SDK can have both:
+    // in Super Mario Bros. Wonder 1.2.1's, nnsocketGetAddrInfo (sdk+0x1481c0) branches straight to GetAddrInfo(const char *, const char *, const addrinfo *, addrinfo **,
+    // const ResolverOption *, size_t), and DNSSerializer::FromBufferInternal<addrinfo> (sdk+0x1493f0) puts the address at +0x20, where the nn::socket::AddrInfo one
+    // (sdk+0x148f60) puts it at +0x18. The AddrInfo layout only when the SDK has no plain overload; with neither there is nothing to go by
     int sdk4 = guest_sym("_ZN2nn6socket11GetAddrInfoEPKcS2_PK8addrinfoPPS3_") != NULL, modern = guest_sym("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_") != NULL;
-    return sdk4 == modern ? -1 : sdk4;
+    return sdk4 ? 1 : modern ? 0 : -1;
 }
 int dm_net_getaddrinfo(const char *host, const char *service, const void *hints, void **result, int layout) {
     if (!result) { dm_sk_set_errno(NX_EFAULT); return NX_EAI_SYSTEM; }

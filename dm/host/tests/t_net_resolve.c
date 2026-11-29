@@ -203,14 +203,23 @@ int main(void) {
     reply(wait_started(g_start_count + 1), 0, kDNSServiceErr_Timeout, 0); pthread_join(t, NULL);
     CHECK(g.code == NX_EAI_AGAIN, "a timeout: EAI_AGAIN");
 
-    // The C interface takes the layout of the C++ resolver the game imports, and fails when that is ambiguous
+    // The C interface takes the plain-addrinfo (SDK 4) layout whenever the game imports that overload, the AddrInfo one when it imports only that, and fails with neither
     hints = (nx_addrinfo){.type = 2, .flags = NX_AI_CANONNAME}; res = NULL;
     g_sdk4_import = 1; g_modern_import = 0;
     CHECK(dm_net_getaddrinfo("10.0.0.7", NULL, &hints, &res, DM_NET_AI_C) == 0 && res && ((nx_addrinfo_sdk4 *)res)->canonname && !strcmp(((nx_addrinfo_sdk4 *)res)->canonname, "10.0.0.7"),
           "C interface of an SDK 4 game: SDK 4 layout");
     dm_net_freeaddrinfo(res);
     g_sdk4_import = 1; g_modern_import = 1;
-    CHECK(dm_net_getaddrinfo("10.0.0.7", NULL, &hints, &res, DM_NET_AI_C) == NX_EAI_FAIL && !res, "both imported: EAI_FAIL rather than a guessed layout");
+    CHECK(dm_net_getaddrinfo("10.0.0.7", NULL, &hints, &res, DM_NET_AI_C) == 0 && res && ((nx_addrinfo_sdk4 *)res)->canonname && !strcmp(((nx_addrinfo_sdk4 *)res)->canonname, "10.0.0.7"),
+          "both imported (Super Mario Bros. Wonder 1.2.1): the C interface's own plain addrinfo layout");
+    dm_net_freeaddrinfo(res);
+    g_sdk4_import = 0; g_modern_import = 1;
+    CHECK(dm_net_getaddrinfo("10.0.0.7", NULL, &hints, &res, DM_NET_AI_C) == 0 && res && ((nx_addrinfo *)res)->canonname && !strcmp(((nx_addrinfo *)res)->canonname, "10.0.0.7"),
+          "only the AddrInfo overload imported: AddrInfo layout");
+    dm_net_freeaddrinfo(res);
+    g_sdk4_import = 0; g_modern_import = 0;
+    CHECK(dm_net_getaddrinfo("10.0.0.7", NULL, &hints, &res, DM_NET_AI_C) == NX_EAI_FAIL && !res, "neither imported: EAI_FAIL rather than a guessed layout");
+    g_sdk4_import = 0; g_modern_import = 1;
     CHECK(!strcmp(dm_net_gai_strerror(NX_EAI_NONAME), "hostname nor servname provided, or not known"), "GAIStrError text");
 
     CHECK(g_wait_depth == 0, "every wait balanced");

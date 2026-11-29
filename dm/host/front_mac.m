@@ -29,6 +29,7 @@
 #include "pad_hid_mac.h"
 #include "pad_gip_mac.h"
 #include "pad_switch2_apple.h"
+#include "dm_lan_peers.h"
 static int s2pad_player(s2_pad *d);   // the Switch 2 pads' player slots (below, beside the raw HID pads')
 static void s2pad_read(s2_pad *d);
 static void (*g_merge_sink)(const dm_haptic_state *);   // DM_PAD_MERGE: where player 1's rumble goes, the pads last used (merge_rumble_to): NULL for GameController's
@@ -1900,6 +1901,11 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 @end
 
 void front_run(void (*guest)(void)) {
+    const char *net = getenv("DM_NETWORK");
+    if (net && !strcmp(net, "lan")) {
+        dm_lan_apply_saved_peers();
+        dm_lan_discovery_start();   // the launcher already asked for local network access
+    }
     // Keep the latency-critical activity token alive for the host process, including windowless play.
     static id<NSObject> game_activity;
     if (!game_activity)

@@ -159,6 +159,16 @@ dm/host/audio_input_mac.m	hle:*InputStream*	Mac microphone capture and hot-plug 
 dm/host/audio_input_dualsense*	hle:*InputStream*	A DualSense on USB: its matching HID controller selected and unmuted when capture opens
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher
 dm/host/save_sync.*	hle:*fs*	cloud saves: the first save mount and every Commit (hle_fs.c)
+dm/host/hle_net.h	hle:_ZN2nn6socket*	the socket service's descriptor calls, offline and in network mode
+dm/host/hle_net.h	hle:_ZN2nn4nifm*	nifm's network request and address answers
+dm/host/net_socket.h	hle:_ZN2nn6socket*	the network-mode socket transport's interface (DM_NETWORK=lan)
+dm/host/net_socket.h	hle:_ZN2nn4nifm*	the network-mode LAN address nifm reports (dm_net_ipconfig)
+dm/host/hle_net_backend.c:dm_net_ipconfig|net_ip_scan|net_route_source	hle:_ZN2nn4nifm*	the network-mode LAN address nifm reports
+dm/host/hle_net_backend.c	hle:_ZN2nn6socket*	network-mode IPv4 sockets and event descriptors (DM_NETWORK=lan)
+dm/host/dm_lan_peers.h	hle:_ZN2nn6socket*	LAN peers: the addresses network-mode sockets send to and accept from
+dm/host/dm_lan_peers.h	hle:_ZN2nn4nifm*	LAN peers: the Wi-Fi address nifm reports
+dm/host/lan_discovery.m	hle:_ZN2nn6socket*	LAN peer discovery: the addresses network-mode sockets send to and accept from
+dm/host/lan_discovery.m	hle:_ZN2nn4nifm*	LAN peer discovery: the Wi-Fi address nifm reports
 dm/host/Makefile	*:*	the shared host build
 dm/host/hle_thread.c	svc:*	threads and synchronization
 dm/host/hle_svc.c	svc:*	SVCs

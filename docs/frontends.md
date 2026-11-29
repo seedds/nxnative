@@ -144,6 +144,14 @@ A packed Mac app exposes `DM_MIC` in its settings list when a game imports the s
 
 The Mac launcher stores a selected input device's Core Audio UID as the string `launcher.DM_MIC_DEVICE` in the app's preferences. A `DM_MIC_DEVICE` set at launch or in an env file takes precedence. Use `default` to follow the system input. `DM_MIC_GAIN` uses the saved choices described above.
 
+## LAN play
+
+`DM_NETWORK` defaults to `off`. Set it to `lan` at game launch to enable LAN sockets and peer discovery. The native launchers request local network access when the player enables the setting. A launch that skips the settings screen and already has LAN enabled starts discovery directly. The operating system controls access on each device. The player's `lan` choice stays in place while the system alert is up; discovery waits and continues when access is allowed.
+
+Peers are the other players' IPv4 addresses on the same Wi-Fi or Ethernet. The app finds them when it can, and a front end can pass more as `DM_LAN_PEERS` (comma, semicolon or space separated). The Mac and iPhone launchers keep that text as `launcher.DM_LAN_PEERS` in the same preferences domain as the other choices, including when it is empty to mean none. A `DM_LAN_PEERS` already in the environment or an `env.txt` wins. Addresses outside this network are ignored.
+
+The app's `Info.plist` needs `NSLocalNetworkUsageDescription` and `NSBonjourServices` containing `_http._tcp`. A packed app has both. The system allows only types in the running host's list ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)). Stock LiveContainer lists `_http._tcp` as well, so a guest discovers its peers the same way; a guest plist does not change the host's list. Discovery runs on the Wi-Fi interface. For Ethernet, `DM_LAN_PEERS` accepts IPv4 addresses on a directly connected subnet.
+
 ## Following main
 
 nxnative has no releases or tags: a front end pins a commit and moves it forward. Between the commit it has (`A`) and the one it moves to (`B`), two things say what changed for it.

@@ -1,5 +1,7 @@
-// Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen.
+// Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821), the screen's mode in fullscreen, the Display mode, the picture shape
+// "auto" resolves to and the picture's rectangle in the view.
 #include "../front_mac_present.h"
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 
@@ -71,6 +73,71 @@ int main(void) {
     CHECK(front_mac_want_fullscreen("yes", 0) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
     CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
     CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
+
+    // DM_FULLSCREEN parsing: 2 is the whole screen, any other value but 0 the native Space as before
+    CHECK(front_mac_fullscreen_mode(NULL) == FRONT_MAC_FS_WINDOW, "unset -> window");
+    CHECK(front_mac_fullscreen_mode("") == FRONT_MAC_FS_WINDOW, "empty -> window");
+    CHECK(front_mac_fullscreen_mode("0") == FRONT_MAC_FS_WINDOW, "0 -> window");
+    CHECK(front_mac_fullscreen_mode("1") == FRONT_MAC_FS_SPACE, "1 -> native fullscreen Space");
+    CHECK(front_mac_fullscreen_mode("2") == FRONT_MAC_FS_WHOLE, "2 -> whole screen");
+    CHECK(front_mac_fullscreen_mode("yes") == FRONT_MAC_FS_SPACE, "other -> native fullscreen Space");
+
+    // The start mode: DM_FULLSCREEN's, a window under DM_WINDOW_TOP
+    CHECK(front_mac_start_mode("2", 1) == FRONT_MAC_FS_WINDOW, "2 with DM_WINDOW_TOP -> window");
+    CHECK(front_mac_start_mode("1", 1) == FRONT_MAC_FS_WINDOW, "1 with DM_WINDOW_TOP -> window");
+    CHECK(front_mac_start_mode("2", 0) == FRONT_MAC_FS_WHOLE, "2 without DM_WINDOW_TOP -> whole screen");
+    CHECK(front_mac_start_mode("1", 0) == FRONT_MAC_FS_SPACE, "1 without DM_WINDOW_TOP -> native fullscreen Space");
+    CHECK(front_mac_start_mode(NULL, 0) == FRONT_MAC_FS_WINDOW, "unset -> window");
+    CHECK(front_mac_start_mode("", 0) == FRONT_MAC_FS_WINDOW, "empty -> window");
+    CHECK(front_mac_start_mode("0", 0) == FRONT_MAC_FS_WINDOW, "0 -> window");
+    CHECK(front_mac_start_mode("yes", 0) == FRONT_MAC_FS_SPACE, "other without DM_WINDOW_TOP -> native fullscreen Space");
+    CHECK(front_mac_start_mode(NULL, 1) == FRONT_MAC_FS_WINDOW, "unset with DM_WINDOW_TOP -> window");
+
+    // Picture shape auto: the area the Display mode covers. A 16-inch MacBook Pro is 1728x1117 points; its Space drawable of 3456x2168 on the 3456x2234 panel
+    // (docs/reference/rendering.md) leaves 1084 points, a 33-point camera housing. A 14-inch is 1512x982 points; the same housing is assumed there
+    char v[16];
+    front_mac_auto_shape(1728, 1117, 33, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "1.547"), "16-inch, whole screen -> the full frame, 1.547");
+    front_mac_auto_shape(1728, 1117, 33, FRONT_MAC_FS_SPACE, v, sizeof v);
+    CHECK(!strcmp(v, "1.594"), "16-inch, Space -> the frame below the housing, 1.594");
+    CHECK(front_mac_auto_shape(1728, 1117, 33, FRONT_MAC_FS_WINDOW, v, sizeof v) == 0 && !strcmp(v, "0"), "16-inch, window -> 16:9");
+    front_mac_auto_shape(1512, 982, 33, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "1.540"), "14-inch, whole screen -> 1.540");
+    front_mac_auto_shape(1512, 982, 33, FRONT_MAC_FS_SPACE, v, sizeof v);
+    CHECK(!strcmp(v, "1.593"), "14-inch, Space -> 1.593");
+    front_mac_auto_shape(1680, 1050, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "1.600"), "16:10 screen -> 1.600");
+    front_mac_auto_shape(1680, 1050, 0, FRONT_MAC_FS_SPACE, v, sizeof v);
+    CHECK(!strcmp(v, "1.600"), "16:10 screen without a housing, Space -> 1.600");
+    front_mac_auto_shape(1920, 1080, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "16:9 screen -> 0 (loader.c takes under 1.77)");
+    front_mac_auto_shape(3440, 1440, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "21:9 screen -> 0");
+    front_mac_auto_shape(1024, 1024, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "square screen -> 0 (loader.c takes 1.3 and up)");
+    front_mac_auto_shape(0, 0, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "no screen -> 0");
+    // The ends of loader.c's range (strtof, a >= 1.3f && a < 1.77f), checked on the value written: 1.7694 is written 1.769, 1.7697 would be 1.770, which loader.c refuses;
+    // 1.2996 is written 1.300, which loader.c takes, 1.2994 would be 1.299
+    front_mac_auto_shape(17694, 10000, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "1.769"), "1.7694 -> 1.769");
+    front_mac_auto_shape(17697, 10000, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "1.7697 -> 0, not 1.770");
+    front_mac_auto_shape(12996, 10000, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "1.300"), "1.2996 -> 1.300 (loader.c takes 1.3)");
+    front_mac_auto_shape(12994, 10000, 0, FRONT_MAC_FS_WHOLE, v, sizeof v);
+    CHECK(!strcmp(v, "0"), "1.2994 -> 0, not 1.299");
+
+    // The picture's rectangle, as the present draws it: within 1 % the whole view, otherwise bars
+    double r[4];
+    front_mac_picture_rect(1728, 1117, 1920.0 / 1248, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == 1728 && r[3] == 1117, "1920x1248 on a 16-inch screen -> the whole view");
+    front_mac_picture_rect(1728, 1117, 16.0 / 9, r);
+    CHECK(r[0] == 0 && r[2] == 1728 && fabs(r[3] - 972) < 1e-9 && fabs(r[1] - 72.5) < 1e-9, "16:9 on a 16-inch screen -> bars above and below");
+    front_mac_picture_rect(1920, 1080, 1920.0 / 1248, r);
+    CHECK(r[1] == 0 && r[3] == 1080 && fabs(r[2] - 1661.538461538) < 1e-6 && fabs(r[0] - (1920 - r[2]) / 2) < 1e-9, "1920x1248 on a 16:9 view -> bars at the sides");
+    front_mac_picture_rect(1280, 720, 16.0 / 9, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == 1280 && r[3] == 720, "16:9 in a 16:9 window -> the whole view");
 
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;

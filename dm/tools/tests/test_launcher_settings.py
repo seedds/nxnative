@@ -216,8 +216,9 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND', 'DM_KBD_PLAYER', 'DM_PAUSE_ON_FOCUS_LOSS'})   # Mac-only Display mode, NVN texture filtering, controllers in the background, keyboard mode and focus pause
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
-        s = mac['DM_FULLSCREEN']
-        self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
+        s = mac['DM_FULLSCREEN']   # front_mac_present.h front_mac_fullscreen_mode: 2 is the whole screen, 1 the native Space
+        self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen'], ['2', 'Fullscreen (whole screen)']], 'basic'))
+        self.assertIn('notch', s['note'])
 
     def test_custom_viewport_is_an_ios_only_toggle_with_dependent_ranges(self):
         ios = build(BOTW, 'nvn', 'ios')
@@ -254,6 +255,52 @@ class LauncherSettingsTests(unittest.TestCase):
                     rows = settings.build(gid, tmp, Path(tmp) / 'control.nacp')['settings']
                     shape = next(row for row in rows if row['env'] == 'DM_SCREEN_ASPECT')
                     self.assertEqual(shape['default'], 'auto')
+
+    def test_picture_shape_rows_by_platform(self):
+        """One row a platform: the iPhone's as before; the Mac's offers Match screen (front_mac.m front_env_resolve) at a 16:9 default, its note naming the Display mode it needs"""
+        cost = 'Taller shapes render more pixels and can increase GPU time and heat.'
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                (Path(tmp) / 'main.fixups.tsv').write_text('# SCREEN_ASPECT\t1\n', encoding='utf-8')
+                rows = [r for r in settings.build('0400486024DEC000', tmp, Path(tmp) / 'control.nacp')['settings'] if r['env'] == 'DM_SCREEN_ASPECT']
+                self.assertEqual(len(rows), 1)
+                s = rows[0]
+                if platform == 'ios':
+                    self.assertEqual((s['default'], s['options'], s['note']), ('auto', [['auto', 'Match screen'], ['1.43', 'iPhone Duo screen (1.43:1)'], ['0', '16:9 (Switch)']], cost))
+                else:
+                    self.assertEqual((s['default'], s['options']), ('0', [['auto', 'Match screen'], ['1.6', 'MacBook (16:10)'], ['1.43', 'iPhone Duo screen (1.43:1)'], ['0', '16:9 (Switch)']]))
+                    self.assertIn('Fullscreen (whole screen)', s['note'])
+                    self.assertTrue(s['note'].endswith(cost))
+                self.assertEqual(s['section'], 'Game')
+
+    def test_one_row_a_variable_for_each_platform(self):
+        """A variable has one row, or one for each platform, each naming its platform: two rows of one variable for one platform are refused, on either platform's build"""
+        mac_ios = 'DM_X\ttoggle\t-\t0\tplatform:ios\tGame\tX\nDM_X\ttoggle\t-\t1\talways&platform:mac\tGame\tX\n'
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp:
+                (Path(tmp) / 'settings.tsv').write_text(mac_ios, encoding='utf-8')
+                with patch.object(settings, 'HERE', Path(tmp)), patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'SETTINGS_PLATFORM': platform}):
+                    listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']
+                self.assertEqual([(s['env'], s['default']) for s in listed], [('DM_X', '0' if platform == 'ios' else '1')])
+        for case, rows in [('both shown always', 'DM_X\ttoggle\t-\t0\talways\tGame\tX\nDM_X\ttoggle\t-\t1\talways\tGame\tX\n'),
+                           ('one without a platform', 'DM_X\ttoggle\t-\t0\tplatform:ios\tGame\tX\nDM_X\ttoggle\t-\t1\talways\tGame\tX\n'),
+                           ('one platform twice', 'DM_X\ttoggle\t-\t0\tplatform:mac\tGame\tX\nDM_X\ttoggle\t-\t1\tplatform:mac\tGame\tX\n'),
+                           ('two platforms in one row', 'DM_X\ttoggle\t-\t0\tplatform:ios&platform:mac\tGame\tX\nDM_X\ttoggle\t-\t1\tplatform:mac\tGame\tX\n')]:
+            for platform in ('ios', 'mac'):
+                with self.subTest(case=case, platform=platform), tempfile.TemporaryDirectory() as tmp:
+                    (Path(tmp) / 'settings.tsv').write_text(rows, encoding='utf-8')
+                    with patch.object(settings, 'HERE', Path(tmp)), patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                            patch.dict(os.environ, {'SETTINGS_PLATFORM': platform}), self.assertRaisesRegex(SystemExit, 'a second row for DM_X'):
+                        settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+
+    def test_needs_takes_the_values_of_every_platforms_row(self):
+        rows = ('DM_X\tchoice\ta=A,b=B\ta\tplatform:ios\tGame\tX\nDM_X\tchoice\ta=A,c=C\ta\tplatform:mac\tGame\tX\n'
+                'DM_Y\ttoggle\t-\t0\talways\tGame\tY\t\tneeds=DM_X=b\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            (Path(tmp) / 'settings.tsv').write_text(rows, encoding='utf-8')
+            with patch.object(settings, 'HERE', Path(tmp)), patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'SETTINGS_PLATFORM': 'mac'}):
+                self.assertEqual([s['env'] for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']], ['DM_X', 'DM_Y'])
 
     def test_malformed_platform_defaults_are_rejected(self):
         for default in ('1|', '|0', '1|0|1'):

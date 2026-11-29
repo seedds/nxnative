@@ -45,7 +45,7 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, filecmp, hashlib, json, os, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
@@ -112,13 +112,21 @@ def read_pairs_files(paths):
     return out
 
 
+def read_manifest_text(path):
+    """Read a prewarm manifest that may be plain UTF-8 or gzip-compressed."""
+    raw = Path(path).read_bytes()
+    if raw.startswith(b'\x1f\x8b'): raw = gzip.decompress(raw)
+    return raw.decode('utf-8')
+
+
 def read_computes(maps, manifests):
     """The compute shaders by the library the host loads each from (<key>_b, as shader_load names it): the prewarm lists' C rows in their order, then the shader maps' rows of stage
     compute (column 3; the key is column 4, as shmap_load reads it), each once. Missing files are skipped"""
     out = {}
     for path, kind in [*((p, 'C') for p in manifests or ()), *((p, 'map') for p in maps or ())]:
         if not path or not Path(path).is_file(): continue
-        for line in Path(path).read_text(encoding='utf-8').split('\n'):
+        text = read_manifest_text(path) if kind == 'C' else Path(path).read_text(encoding='utf-8')
+        for line in text.split('\n'):
             c = line.rstrip('\r').split('\t')
             if kind == 'C' and len(c) >= 2 and c[0] == 'C' and c[1]: out.setdefault(c[1], None)
             elif kind == 'map' and len(c) > 3 and c[2] == 'compute' and c[3]: out.setdefault(c[3] + '_b', None)
@@ -608,7 +616,7 @@ def prewarm_rows(manifests):
     seen, out = set(), []
     for path in manifests or ():
         if not path or not Path(path).is_file(): continue
-        for line in Path(path).read_text(encoding='utf-8').split('\n'):
+        for line in read_manifest_text(path).split('\n'):
             line = line.rstrip('\r')
             if line.startswith(PREWARM_ROWS) and line not in seen: seen.add(line); out.append(line)
     return ''.join(f'{line}\n' for line in out)
@@ -903,7 +911,7 @@ def main(argv=None):
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game
         g = game.load(a.game)
         a.pairs = a.pairs or [str(g.table('shader_pairs.tsv')), str(g.table('pso_pairs.tsv'))]
-        a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.table('pso_manifest.tsv'))]
+        a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.manifest())]
         a.depth = a.depth or g.get('depth_mode', 'gl')
         if a.depth not in ('gl', 'zero'): sys.exit(f'[RED] pso_offline: {g.id}: depth_mode must be gl or zero: {a.depth}')
     if not a.pairs: sys.exit('[RED] pso_offline: no pair lists (--pairs or --game)')

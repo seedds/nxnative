@@ -32,6 +32,25 @@ static void put(NSString *dir, NSString *name, NSString *text) {
     if (![text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]) { printf("cannot write %s\n", name.UTF8String); exit(2); }
 }
 
+static NSData *gzip_utf8(NSString *text) {
+    NSData *src = [text dataUsingEncoding:NSUTF8StringEncoding];
+    z_stream zs = {0};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) abort();
+    zs.next_in = (Bytef *)src.bytes; zs.avail_in = (uInt)src.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:src.length + 64];
+    uint8_t chunk[4096];
+    int rc;
+    do {
+        zs.next_out = chunk; zs.avail_out = sizeof chunk;
+        rc = deflate(&zs, Z_FINISH);
+        size_t have = sizeof chunk - zs.avail_out;
+        if (have) [out appendBytes:chunk length:have];
+    } while (rc == Z_OK);
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) abort();
+    return out;
+}
+
 int main(void) { @autoreleasepool {
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
@@ -100,6 +119,41 @@ int main(void) { @autoreleasepool {
     NSArray<WarmTask *> *tasks = warm_parse(@[[dir stringByAppendingPathComponent:@"bgv.tsv"]], &lines);
     EXPECT_EQ("warm_parse accepts only the valid _bgv R row", 1, lines == 1 && tasks.count == 1 && [tasks[0]->vkey isEqualToString:@"0123456789abcdef_bgv"]);
     EXPECT_EQ("warm_parse counts missing _bgv and fragment _bgv as stale", 2, g_warm_skip_stale - stale0);
+
+    // gzipped manifest support: single-member, multi-member, empty, corrupt, seed preference, warm_parse, and pso_user_record dedup
+    g_shmap[@"3333333333333333"] = @"compute";
+    NSString *gz_path = [dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+    NSData *gz1 = gzip_utf8(valid);
+    NSData *gz2 = gzip_utf8(@"C\t3333333333333333_b\n");
+    NSMutableData *multi = [NSMutableData dataWithData:gz1]; [multi appendData:gz2];
+    [multi writeToFile:gz_path atomically:YES];
+    EXPECT_EQ("pso_manifest_read inflates multi-member gzip", 1, [[pso_manifest_read(gz_path) stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet] isEqualToString:[[valid stringByAppendingString:@"C\t3333333333333333_b"] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]]);
+    NSString *empty_gz = [dir stringByAppendingPathComponent:@"empty.tsv.gz"];
+    [gzip_utf8(@"") writeToFile:empty_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read inflates empty gzip to empty string", 1, [pso_manifest_read(empty_gz) isEqualToString:@""]);
+    NSString *trunc_gz = [dir stringByAppendingPathComponent:@"trunc.tsv.gz"];
+    [[gz1 subdataWithRange:NSMakeRange(0, gz1.length - 4)] writeToFile:trunc_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read rejects truncated gzip", 1, pso_manifest_read(trunc_gz) == nil);
+    NSString *junk_gz = [dir stringByAppendingPathComponent:@"junk.tsv.gz"];
+    NSMutableData *junk = [NSMutableData dataWithData:gz1]; [junk appendBytes:"junk" length:4];
+    [junk writeToFile:junk_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read rejects trailing non-gzip garbage", 1, pso_manifest_read(junk_gz) == nil);
+    NSArray<NSString *> *wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths prefers pso_manifest.tsv.gz over pso_manifest.tsv", 1, wp.count == 1 && [wp[0] isEqualToString:gz_path]);
+    long gz_lines = 0;
+    NSArray<WarmTask *> *gz_tasks = warm_parse(wp, &gz_lines);
+    EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
+    NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
+    setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
+    pso_user_record("C\t4444444444444444_b\n");   // new row
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    NSString *user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record deduplicates against pso_manifest.tsv.gz", 1, [user_out isEqualToString:@"C\t4444444444444444_b\n"]);
+    [NSFileManager.defaultManager removeItemAtPath:gz_path error:nil];
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

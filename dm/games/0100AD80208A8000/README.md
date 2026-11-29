@@ -19,7 +19,7 @@ On the Apple M6 in fullscreen, update 2.01 averaged 59.9 fps over 12 seconds of 
 - The NPDM declares 16 MiB of system resource. The shared Unreal rewriter recognizes `FMallocBinned3` and the engine's 62 GiB reservation. The Mac host kept the original reservation with its normal address space. With the 4.375 GiB alias region used by the iPhone profile, the shared gate reserved 4.06 GiB and the Mac run reached the opening fight. The SDK's existing node-area rule was selected by function match.
 - The game selects near-zero NVN depth and an upper-left window origin. The profile selects the near-zero vertex entry point for offline pipeline builds.
 - The `tex_dyn_slots` setting enables the existing binding for vertex programs that select buffer textures through the c2 driver tables. For example, `9e2cef6e64b83126` reads texture slots 2 and 4 at c2 + `0x170` and `0x178` and combines a texture word with sampler slot 0 at `0x568`. In the replay, all six shaders that had failed reflection conversion bound their buffer-texture arrays.
-- The [prewarm seed](pso_manifest.tsv) includes 387 render and 93 compute pipelines observed on 2.01 from startup through the opening fight at 60 fps.
+- The [prewarm seed](pso_manifest.tsv.gz) includes 387 render and 93 compute pipelines observed on 2.01 from startup through the opening fight at 60 fps.
 
 ## Files and shaders
 

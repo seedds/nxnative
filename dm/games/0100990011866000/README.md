@@ -17,7 +17,7 @@ The heap check found no heap to set: the game's own `SetMemoryHeapSize` is satis
 
 ## Shaders
 
-`shader_split.py` reads the Unity 2018.4.22 Shader objects of `Data/StreamingAssets/data.unity3d` through `unityfs.py`: 604 shaders, all 604 compiled for the Mac. Per-build shader tables (`shader_map.tsv`, `shader_facts.tsv`, `shader_pairs.tsv`, `pso_pairs.tsv`) are generated at pack time from the player's own game files rather than committed here; `shader_groups` and `shader_note` keep the provisional profile's values, since both are shader inputs. [`pso_manifest.tsv`](pso_manifest.tsv) is a recording of one Mac run over the disclaimer, the opening movie, the title and a new game's first lines (15 shaders, 7 render pipelines).
+`shader_split.py` reads the Unity 2018.4.22 Shader objects of `Data/StreamingAssets/data.unity3d` through `unityfs.py`: 604 shaders, all 604 compiled for the Mac. Per-build shader tables (`shader_map.tsv`, `shader_facts.tsv`, `shader_pairs.tsv`, `pso_pairs.tsv`) are generated at pack time from the player's own game files rather than committed here; `shader_groups` and `shader_note` keep the provisional profile's values, since both are shader inputs. [`pso_manifest.tsv`](pso_manifest.tsv.gz) is a recording of one Mac run over the disclaimer, the opening movie, the title and a new game's first lines (15 shaders, 7 render pipelines).
 
 ## Mac routes
 

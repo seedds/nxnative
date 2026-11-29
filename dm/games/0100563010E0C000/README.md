@@ -21,7 +21,7 @@ In the Mac host window, J sends A, K sends B and Return sends +. Enable the Meta
 
 ## Packaging
 
-Xcode 27.2 with `metalfe-32023.922.4` compiled all 11,906 stages for macOS and iOS. The Mac app and unsigned IPA ship with the RomFS and the [prewarm list](pso_manifest.tsv), which holds 184 render pipelines and one compute shader recorded on the Mac route above. The Mac app builds its pipeline bases on first launch.
+Xcode 27.2 with `metalfe-32023.922.4` compiled all 11,906 stages for macOS and iOS. The Mac app and unsigned IPA ship with the RomFS and the [prewarm list](pso_manifest.tsv.gz), which holds 184 render pipelines and one compute shader recorded on the Mac route above. The Mac app builds its pipeline bases on first launch.
 
 ## Open
 

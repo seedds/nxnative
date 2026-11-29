@@ -15,7 +15,7 @@ The packaged Mac app opened with its bundled Metal pipeline archive on Apple M6.
 - Near-zero NVN depth, as observed at boot. The profile selects the corresponding Metal vertex entry point for pipeline prebuilds.
 - The full touch pad layout. `Hk_project/Config/DefaultInput.ini` maps the D-pad to menus and game actions and the right stick to camera movement.
 - The shared Unreal rules locate FMallocBinned3 by its implementation and give its allocations a host malloc zone. The engine asks for a 62 GiB address reservation. On the iPhone layout the shared rule gives it 4.06 GiB, and the C library fits its startup heap in the remaining profile layout. The existing SDK rules match the node area and large-region alignment by function.
-- The [prewarm seed](pso_manifest.tsv) covers 133 render and 21 compute pipelines observed from boot to the end of the opening cutscene.
+- The [prewarm seed](pso_manifest.tsv.gz) covers 133 render and 21 compute pipelines observed from boot to the end of the opening cutscene.
 
 ## Frame rate
 

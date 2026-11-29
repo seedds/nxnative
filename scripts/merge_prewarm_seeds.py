@@ -4,6 +4,7 @@
 import argparse
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
+import gzip
 import hashlib
 import os
 from pathlib import Path
@@ -19,7 +20,7 @@ SHADER_TOOLS = NVN.parent / 'tools'
 PARSER_SOURCE = REPO / 'dm/tools/prewarm_skey.c'
 sys.path[:0] = [str(GAMES), str(SHADER_TOOLS), str(PARSER_SOURCE.parent)]
 from dmsh_chain import table_pairs
-from game import Game, extra_dirs
+from game import GZIP_MAGIC, Game, extra_dirs, gzip_bytes
 from nacp import bundle_version
 
 FILENAME = re.compile(r'([A-F0-9]{16})--([A-Za-z0-9][A-Za-z0-9 ._+()-]{0,63})--([a-f0-9]{64})\.tsv')
@@ -49,6 +50,8 @@ class Update:
     content: bytes
     name: str
     message: str
+    remove: Path | None = None
+    remove_original: bytes | None = None
 
 
 @dataclass
@@ -180,9 +183,22 @@ def validation_tables(profile: Game, versions: set[str]):
 
 def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: ImportPlan) -> None:
     repository_shaders, tables = validation_tables(profile, {capture.version for capture in captures})
-    path = profile.table('pso_manifest.tsv')
+    path = profile.table('pso_manifest.tsv.gz')
+    legacy_path = profile.table('pso_manifest.tsv')
     original = optional_bytes(path)
-    seed = original.decode('utf-8') if original is not None else HEADER
+    remove: Path | None = None
+    remove_original: bytes | None = None
+    if original is not None:
+        raw = gzip.decompress(original) if original.startswith(GZIP_MAGIC) else original
+        seed = raw.decode('utf-8')
+    else:
+        legacy = optional_bytes(legacy_path)
+        if legacy is not None:
+            raw = gzip.decompress(legacy) if legacy.startswith(GZIP_MAGIC) else legacy
+            seed = raw.decode('utf-8')
+            remove, remove_original = legacy_path, legacy
+        else:
+            seed = HEADER
     existing = [row for row in seed.splitlines() if ROW.fullmatch(row)]
     parsed = parse_pipelines(parser, existing)
     seen = {row_key(row, parsed) for row in existing}
@@ -235,7 +251,7 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
             _, vertex, geometry = row.rstrip('\n').split('\t')
             print(f'  Next shader build: mesh pair {vertex} {geometry}')
     message = f'Import {len(additions):,} rows ({breakdown}) from inbox recordings of {", ".join(versions)}.'
-    result.updates.append(Update(path, original, content.encode('utf-8'), name, message))
+    result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
 
 
 def plan(folder: Path) -> ImportPlan:
@@ -268,16 +284,21 @@ def apply(updates: list[Update]) -> None:
     for update in updates:
         if update.path.is_symlink() or optional_bytes(update.path) != update.original:
             raise ValueError(f'{update.path}: changed during the audit, run the import again')
+        if update.remove is not None and (update.remove.is_symlink() or optional_bytes(update.remove) != update.remove_original):
+            raise ValueError(f'{update.remove}: changed during the audit, run the import again')
     for update in updates:
         with NamedTemporaryFile(dir=update.path.parent, delete=False) as out:
             temporary = Path(out.name)
             try:
                 out.write(update.content)
                 out.close()
-                temporary.chmod(update.path.stat().st_mode & 0o777 if update.original is not None else 0o644)
+                mode_src = update.path if update.original is not None else update.remove
+                temporary.chmod(mode_src.stat().st_mode & 0o777 if mode_src is not None else 0o644)
                 temporary.replace(update.path)
             finally:
                 temporary.unlink(missing_ok=True)
+        if update.remove is not None:
+            update.remove.unlink(missing_ok=True)
 
 
 def delete_captures(captures: list[tuple[Path, os.stat_result]]) -> None:
@@ -314,8 +335,9 @@ def prepare_main() -> str:
 
 def push(plan: ImportPlan, base: str) -> None:
     paths = [update.path.relative_to(REPO).as_posix() for update in plan.updates]
+    paths.extend(update.remove.relative_to(REPO).as_posix() for update in plan.updates if update.remove is not None)
     for update in plan.updates:
-        if update.path.read_bytes() != update.content:
+        if update.path.read_bytes() != update.content or (update.remove is not None and update.remove.exists()):
             raise ValueError(f'{update.path.relative_to(REPO)}: changed after the import')
     if len(plan.updates) == 1:
         update = plan.updates[0]
@@ -326,7 +348,7 @@ def push(plan: ImportPlan, base: str) -> None:
     else:
         subject = 'tools/prewarm: import inbox seed lists'
         message = '\n\n'.join(f'{update.name} ({update.path.parent.name})\n{update.message}' for update in plan.updates)
-    git('add', '--', *paths)
+    git('add', '-A', '--', *paths)
     git('diff', '--cached', '--check', '--', *paths)
     git(*IDENTITY, 'commit', '--only', '-m', subject, '-m', message, '--', *paths)
     git('fetch', 'origin', 'main')
@@ -336,7 +358,7 @@ def push(plan: ImportPlan, base: str) -> None:
     titles.update(path.name.split('--', 1)[0] for path, _ in plan.captures_to_delete)
     for title in sorted(titles):
         directory = GAMES.relative_to(REPO) / title
-        inputs.extend(str(directory / name) for name in ('game.tsv', 'shader_map.tsv', 'pso_manifest.tsv', *GEOMETRY_TABLES))
+        inputs.extend(str(directory / name) for name in ('game.tsv', 'shader_map.tsv', 'pso_manifest.tsv', 'pso_manifest.tsv.gz', *GEOMETRY_TABLES))
     if git('diff', '--name-only', base, 'origin/main', '--', *inputs, capture=True):
         raise ValueError('origin/main changed import inputs during the run. The local commit needs a fresh audit before pushing')
     git(*IDENTITY, 'rebase', '--no-autostash', 'origin/main')
@@ -344,7 +366,7 @@ def push(plan: ImportPlan, base: str) -> None:
     changed = git('diff', '--name-only', change, capture=True).splitlines()
     commits = git('rev-list', '--count', change, capture=True).strip()
     if (sorted(changed) != sorted(paths) or commits != '1'
-            or any(update.path.read_bytes() != update.content for update in plan.updates)):
+            or any(update.path.read_bytes() != update.content or (update.remove is not None and update.remove.exists()) for update in plan.updates)):
         raise ValueError('the commit to push differs from this import')
     git('diff', '--check', change)
     git('push', 'origin', 'HEAD:main')

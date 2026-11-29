@@ -878,6 +878,11 @@ class Prewarm(BuildCase):
 
     def test_rows(self):
         self.assertEqual(po.prewarm_rows([self.prof / 'pso_manifest.tsv', self.t / 'none.tsv']), 'R\tr1\nM\t-\tm1\nR\tr2\n')
+        import gzip
+        gz = self.prof / 'pso_manifest.tsv.gz'
+        gz.write_bytes(gzip.compress((self.prof / 'pso_manifest.tsv').read_bytes(), compresslevel=6, mtime=0))
+        self.assertEqual(po.prewarm_rows([gz]), 'R\tr1\nM\t-\tm1\nR\tr2\n')
+        self.assertEqual(po.read_computes([], [gz]), ['c_b'])
 
     def test_cached_publication_preserves_ipa_reuse_metadata(self):
         for copy_only in (False, True):

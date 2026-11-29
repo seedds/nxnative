@@ -32,7 +32,7 @@ The 1,480 cover pairs supply the linker with all the fragment input locations it
 
 On v131072 with an M4 Pro, macOS 27.2.1 and Xcode 27.2, the run from a fresh save and device cache compiled 377 render bases between the first frame and clearing the tutorial ring gate. The prebaked replay, also from a fresh save and cache, compiled 2 bases in play, both for the unrecorded prologue pair `a24aa4c63498e731` / `7f62c7365c44ca42`. Both runs cleared the same gate. The replay used retimed steering and two extra attempts. NX18's separate M4 Max run reported 346 in-play compiles on its title-to-ring-course route. [NX18 baseline](https://github.com/kencalx/NX18/commit/72c84bd43102129eefcd83ad8729495d832f75df)
 
-The [prewarm seed](pso_manifest.tsv) has 326 shader rows, 226 render pipeline rows and 13 compute rows in capture order, including the start of the next lesson. The diagnostic prebake added 34.9 MiB. On replay, the 1.44 s prepare step loaded 195 archived bases and compiled one before the first frame.
+The [prewarm seed](pso_manifest.tsv.gz) has 326 shader rows, 226 render pipeline rows and 13 compute rows in capture order, including the start of the next lesson. The diagnostic prebake added 34.9 MiB. On replay, the 1.44 s prepare step loaded 195 archived bases and compiled one before the first frame.
 
 The normal Mac app build added a 34.2 MiB prewarm archive, with three captures timing out while waiting on concurrent use of the same shader function. The packaged app reached the title from a fresh save and cache. Its 1.16 s prepare step loaded 193 bases and compiled three before the first frame.
 

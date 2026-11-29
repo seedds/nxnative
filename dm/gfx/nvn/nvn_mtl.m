@@ -13,6 +13,8 @@
 #include <sys/mman.h>
 #include <sys/sysctl.h>
 #include <fcntl.h>
+#include <zlib.h>
+__asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manifest.tsv.gz without extra link flags in Makefiles or Xcode
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX
 #include <IOKit/IOKitLib.h>   // the GPU's core count (nvn_geometry.inc mesh_scratch)
@@ -8772,15 +8774,56 @@ static FILE *pso_user_file(void) {
     if (path) g_pso_user = fopen(path.fileSystemRepresentation, "a");
     return g_pso_user;
 }
+// Bundled prewarm seed list beside shader_map.tsv: prefer the gzipped form when present, fall back to plain .tsv.
+static NSString *pso_manifest_seed_path(void) {
+    if (!g_shmap_path) return nil;
+    NSString *dir = g_shmap_path.stringByDeletingLastPathComponent;
+    NSString *gz = [dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+    if ([NSFileManager.defaultManager fileExistsAtPath:gz]) return gz;
+    return [dir stringByAppendingPathComponent:@"pso_manifest.tsv"];
+}
+// Read a prewarm list (plain UTF-8 or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported).
+static NSString *pso_manifest_read(NSString *path) {
+    NSData *raw = [NSData dataWithContentsOfFile:path];
+    if (!raw) return nil;
+    const uint8_t *b = raw.bytes;
+    if (raw.length >= 2 && b[0] == 0x1f && b[1] == 0x8b) {
+        if (raw.length > UINT32_MAX) return nil;
+        z_stream zs = {0};
+        if (inflateInit2(&zs, 15 + 32) != Z_OK) return nil;
+        zs.next_in = (Bytef *)b;
+        zs.avail_in = (uInt)raw.length;
+        NSMutableData *out = [NSMutableData dataWithCapacity:raw.length < (1u << 24) ? raw.length * 4 : (1u << 26)];
+        uint8_t chunk[65536];
+        int rc = Z_OK;
+        for (;;) {
+            zs.next_out = chunk;
+            zs.avail_out = sizeof chunk;
+            rc = inflate(&zs, Z_NO_FLUSH);
+            size_t have = sizeof chunk - zs.avail_out;
+            if (have) [out appendBytes:chunk length:have];
+            if (rc == Z_STREAM_END) {
+                if (!zs.avail_in) break;
+                if (zs.avail_in < 2 || zs.next_in[0] != 0x1f || zs.next_in[1] != 0x8b || inflateReset(&zs) != Z_OK) { rc = Z_DATA_ERROR; break; }
+                continue;
+            }
+            if (rc != Z_OK) break;
+        }
+        inflateEnd(&zs);
+        if (rc != Z_STREAM_END) return nil;
+        return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+    }
+    return [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+}
 static void pso_user_record(const char *fmt, ...) {
     FILE *f = pso_user_file();
     if (!f) return;
     char line[8192]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     if (!g_pso_user_seen) {
         g_pso_user_seen = [NSMutableSet set];
-        NSString *seed = g_shmap_path ? [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"] : nil;
+        NSString *seed = pso_manifest_seed_path();
         NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed]; NSString *user = pso_user_path(); if (user) [paths addObject:user];
-        for (NSString *path in paths) { NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        for (NSString *path in paths) { NSString *txt = pso_manifest_read(path);
             for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [g_pso_user_seen addObject:old]; }
     }
     size_t ll = strlen(line); NSString *s = [[NSString alloc] initWithBytes:line length:ll && line[ll - 1] == '\n' ? ll - 1 : ll encoding:NSUTF8StringEncoding];   // Compared with the manifest file line by line (without the newline)
@@ -14824,7 +14867,7 @@ static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) 
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
     for (NSString *path in paths) {
-        NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
+        NSString *txt = pso_manifest_read(path);
         if (!txt) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
         { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
           MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
@@ -15122,17 +15165,17 @@ static void prepare_prebuild(void) {
     if (shown) front_progress(NULL, n, n);
 }
 // ---- The prebuild tool: what a first start would build, made with no game ----
-// The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv (beside the shader map) and this device's pso_user.tsv; none for
+// The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv.gz / pso_manifest.tsv (beside the shader map) and this device's pso_user.tsv; none for
 // DM_PSO_MANIFEST=off (env: its value, read before the prebuild tool turns it off). warm_start and the prebuild tool
 static NSArray<NSString *> *warm_paths(const char *e) {
     if (e && !strcmp(e, "off")) return nil;
     if (e && *e) return @[@(e)];
-    NSString *seed = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"pso_manifest.tsv"];
+    NSString *seed = pso_manifest_seed_path();
     NSMutableArray<NSString *> *all = [NSMutableArray array];
     // A profile without a bundled seed list still warms what this device recorded: returning here left pso_user.tsv growing at every start and never read, and the
     // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
-    if ([NSFileManager.defaultManager fileExistsAtPath:seed]) [all addObject:seed];
-    else MLOG("[RED] pipeline prewarm: seed list does not exist: %s", seed.UTF8String);
+    if (seed && [NSFileManager.defaultManager fileExistsAtPath:seed]) [all addObject:seed];
+    else MLOG("[RED] pipeline prewarm: seed list does not exist: %s", seed ? seed.UTF8String : "(no shader map)");
     NSString *user = pso_user_path();
     if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
     else MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");

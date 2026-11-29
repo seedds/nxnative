@@ -123,15 +123,16 @@ int main(void) { @autoreleasepool {
         snprintf(want_file, sizeof want_file, "%#lx", (unsigned long)(uintptr_t)file4);
         if (rf) {
             char line[512];
-            if (fgets(line, sizeof line, rf))
+            if (fgets(line, sizeof line, rf)) {
                 expect_str("regions header", "start\tsize MiB\tclass\tuser_tag\tshare_mode\tobj_id\tref_count\tresident MiB\tdirty MiB\tswapped MiB\tfile\n", line);
-            while (fgets(line, sizeof line, rf)) {
-                char *cols[16];
-                int nc = split_tabs(line, cols, 16);
-                if (nc != 11) continue;
-                if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);
-                if (strcmp(cols[0], want_anon) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "other") == 0 && strcmp(cols[10], "0") == 0) saw_anon = 1;
-                if (strcmp(cols[0], want_file) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "file") == 0 && strcmp(cols[10], "1") == 0) saw_file = 1;
+                while (fgets(line, sizeof line, rf)) {
+                    char *cols[16];
+                    int nc = split_tabs(line, cols, 16);
+                    if (nc != 11) continue;
+                    if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);
+                    if (strcmp(cols[0], want_anon) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "other") == 0 && strcmp(cols[10], "0") == 0) saw_anon = 1;
+                    if (strcmp(cols[0], want_file) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "file") == 0 && strcmp(cols[10], "1") == 0) saw_file = 1;
+                }
             }
             fclose(rf);
         }

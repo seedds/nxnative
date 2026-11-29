@@ -80,26 +80,32 @@ int main(void) { @autoreleasepool {
     expect_str("no dladdr", " addr=0xdeadbeef0", buf);
 
     // 7. VM census emits sub-GB/GB formatted free gaps, classifies dyld shared-cache submaps as system, and surfaces real file mappings in top file
+    FILE *tf = tmpfile();
+    if (!tf) return 2;
     void *anon = mmap(NULL, 4 << 20, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     const size_t fmap_sz = 40u << 20;
     void *fmap = MAP_FAILED;
     FILE *backing = tmpfile();
     if (backing && ftruncate(fileno(backing), (off_t)fmap_sz) == 0)
         fmap = mmap(NULL, fmap_sz, PROT_READ, MAP_SHARED, fileno(backing), 0);
-    FILE *tf = tmpfile();
-    if (!tf) return 2;
     dm_vm_census(tf);
-    fflush(tf);
-    fseek(tf, 0, SEEK_END);
-    long sz = ftell(tf);
-    fseek(tf, 0, SEEK_SET);
-    char *out = calloc(1, (size_t)sz + 1);
-    if (!out) return 2;
-    if (sz > 0) (void)fread(out, 1, (size_t)sz, tf);
+    long sz = fseek(tf, 0, SEEK_END) == 0 ? ftell(tf) : -1;
+    char *out = NULL;
+    if (sz > 0 && fseek(tf, 0, SEEK_SET) == 0) {
+        out = calloc(1, (size_t)sz + 1);
+        if (out && fread(out, 1, (size_t)sz, tf) != (size_t)sz) {
+            free(out);
+            out = NULL;
+        }
+    }
     fclose(tf);
     if (fmap != MAP_FAILED) munmap(fmap, fmap_sz);
     if (backing) fclose(backing);
     if (anon != MAP_FAILED) munmap(anon, 4 << 20);
+    if (!out) {
+        fputs("could not read VM census output\n", stderr);
+        return 2;
+    }
 
     expect_has("census header", out, "[dm] address space:");
     expect_has("census largest free", out, "largest free ");

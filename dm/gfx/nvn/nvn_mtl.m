@@ -9356,7 +9356,7 @@ static NvShader *builtin_get(const char *ctl) {
     }
     return nil;
 }
-static void up_mfx_read_color(NvShader *cs, const NVNshaderData *sd);
+static void up_mfx_read_color(NvShader *cs, const prog_t *p, unsigned st);
 static const prog_t *g_pg_lp; static uint64_t g_pg_lser, g_pg_lgen; static NvProg *g_pg_lpr;   // prog_get's last result: same object, same serial and unchanged serial table means it is used directly
 // The program's object, as a plain pointer (prog_get): a function that returns an object hands it over retained-and-autoreleased whatever qualifier its return type has, two
 // runtime calls at each of the calls every draw makes; the serial table and lpr hold the object
@@ -9372,6 +9372,7 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
     uint64_t gen = g_ser_gen;
     if (p == g_pg_lp && p->serial == g_pg_lser && gen == g_pg_lgen && g_pg_lpr) return (__bridge void *)g_pg_lpr;
     __unsafe_unretained NvProg *have = p->serial ? serial_get(p->serial) : nil;
+    if (!have && !p->nstage && p->serial) have = rtp_restore(p->serial);
     if (have) { g_pg_lp = p; g_pg_lser = p->serial; g_pg_lgen = gen; g_pg_lpr = have; return (__bridge void *)have; }
     shmap_load();
     NvProg *o = [NvProg new];
@@ -9398,7 +9399,7 @@ static void *prog_get_ref(const prog_t *cp) {   // Called only on the submit thr
         o->stages |= prog_stage_bit(stage);
         NvShader *sh = st >= 0 ? shader_get([k stringByAppendingString:@"_b"], st) : nil;
         if (sh) o->sh[st] = sh; else { MLOG("[RED] shader %s (%s) failed to load: build the shaders with dm/gfx/tools/dmsh_build.py first", k.UTF8String, stage.UTF8String); shader_missing_note(k.UTF8String); }
-        if (sh && st == 5) up_mfx_read_color(sh, &p->sd[i]);
+        if (sh && st == 5) up_mfx_read_color(sh, p, i);
         if (!sh && st == 2) strlcpy(o->gs_miss, k.UTF8String, sizeof o->gs_miss);
     }
     prog_fold_gs(o);   // a slice-writing geometry shader: the vertex shader's layer entry points instead
@@ -9452,8 +9453,8 @@ void mtl_prog_snapshot_pin(prog_t *copy,const prog_t *source) {
     own_prog_pin(source->serial);
 }
 void mtl_prog_snapshot(prog_t *copy,const prog_t *source) {
-    (void)prog_get(source);
-    mtl_prog_snapshot_pin(copy,source);
+    mtl_prog_snapshot_pin(copy,source);   // pin before prog_get so serial_put on a retired serial keeps its retired state
+    (void)prog_get(copy);
 }
 
 // ---------- Descriptor pool: texture ID / sampler ID → object ----------
@@ -11450,10 +11451,16 @@ static int prog_unbind(typeof(S) *s, const prog_t *p) {
 }
 void mtl_prog_forget(const prog_t *p) {   // caller holds the submission lock
     const prog_t *prog = S.prog, *cprog = S.cprog, *rprog = S.rprog;
+    const prog_t *host = p && p->serial ? own_prog_find(p->serial) : NULL;
     int active = prog_unbind(&S, p) > 0, inactive = 0;
+    if (host && host != p && prog_unbind(&S, host) > 0) active = 1;
     if (active) S.prog = bind_stages(NULL, 0);   // a composite of p's stage and another program's: taken again from the stages left (a saved queue's is at its activation, prog_resolve)
     if (S.prog != prog || S.cprog != cprog || S.rprog != rprog) { PSO_DIRTY(); args_dirty_all(); }
-    for (queue_state *q = g_queue_states; q; q = q->next) if (q != g_active_queue && prog_unbind(&q->s, p)) inactive++;
+    for (queue_state *q = g_queue_states; q; q = q->next) if (q != g_active_queue) {
+        int hit = prog_unbind(&q->s, p);
+        if (host && host != p) hit += prog_unbind(&q->s, host);
+        if (hit) inactive++;
+    }
     if (active || inactive) { static unsigned n; if (!n++ || !(n & (n - 1))) MLOG("finalized program %p dropped from queue bindings (active queue %d, inactive queues %d; %u times so far)", (const void *)p, active, inactive, n); }
 }
 
@@ -18524,6 +18531,7 @@ static inline void state_bind_program(const void *a) {
     const prog_t *p = bp_->prog;
     if (__builtin_expect(bp_->stages && p && !p->nstage && p->serial, 0)) {
         __unsafe_unretained NvProg *pr = serial_get(p->serial);
+        if (!pr) pr = rtp_restore(p->serial);
         if (pr && pr->raytracing) {
             if (p != S.rprog) { S.rprog = p; args_dirty(NVN_RT_RESOURCE_STAGE); }
             return;
@@ -25721,15 +25729,15 @@ static int up_mfx_1tex_1img(NvShader *cs, int *ti_out, int *oi_out) {
     if (oi_out) *oi_out = oi;
     return 1;
 }
-static void up_mfx_read_color(NvShader *cs, const NVNshaderData *sd) {
+static void up_mfx_read_color(NvShader *cs, const prog_t *p, unsigned st) {
     if (cs->up_color || !up_mfx_has_keys() || !up_mfx_on() || !up_mfx_named(cs)) return;
     if (!up_mfx_1tex_1img(cs, NULL, NULL)) {
         cs->up_color = UP_COLOR_KEEP;
         MLOG("upscaler %s: not one texture and one image; the game's shader runs", cs->key);
         return;
     }
-    uint32_t nctl, ncode = 0; if (sd->control) nvn_ctl_lens(sd->control, &nctl, &ncode);
-    cs->up_color = sd->data && ncode && ncode < (1u << 24) ? up_mfx_color((const void *)(uintptr_t)sd->data, ncode) : UP_COLOR_KEEP;
+    uint32_t ncode = prog_code_len(p, st);
+    cs->up_color = p->sd[st].data && ncode && ncode < (1u << 24) ? up_mfx_color((const void *)(uintptr_t)p->sd[st].data, ncode) : UP_COLOR_KEEP;
     MLOG("upscaler %s: %s", cs->key, cs->up_color == UP_COLOR_LINEAR ? "linear input and output, MetalFX in HDR mode" : cs->up_color == UP_COLOR_SRGB ? "sRGB-encoded input, linear output, MetalFX in perceptual mode" :
                             cs->up_color == UP_COLOR_ROOT ? "square-rooted input, linear output (the shader squares): squared into linear, then MetalFX in HDR mode" :
                             cs->up_color == UP_COLOR_SAME ? "no colour conversion: with a display-encoded UNORM input or output, MetalFX in perceptual mode, output not decoded" : "none of the colour shapes MetalFX draws; the game's shader runs");

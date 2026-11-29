@@ -397,10 +397,13 @@ int nvn_tex_level_range(const tex_t *t, unsigned level, unsigned layer, uint64_t
 // a stage whose code area was not yet in any memory pool then is computed the first time it is asked for, from the host's copy of its control section. The keys belong to
 // the program's serial, so a copy of the NVNprogram the game made after SetShaders finds them. Returns 0 = no such stage
 int prog_key(const prog_t *p, unsigned stage, uint8_t key[8]);
+uint32_t prog_code_len(const prog_t *p, unsigned stage);
 int nvn_shader_key(const NVNshaderData *shader, uint8_t key[8]);   // standard content key, synchronous readable input (also used for RT module snapshots)
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode);   // a control section's bytes in the shader key and its code area's length (NVN or NVN2), hle_nvn.c
 void mtl_reg_samp(int id, const samp_par *p);
 void mtl_prog_release(prog_t *p);
+const prog_t *own_prog_record(const prog_t *p);   // immutable host copy of p at record/init time, keyed by serial (nvn_owner.m)
+const prog_t *own_prog_find(uint64_t serial);     // immutable host copy previously registered for serial, or NULL
 void mtl_prog_unpin(prog_t *p); // submit lock held: release a queued descriptor or saved binding
 int mtl_sub_stream_on(void);
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source); // retain the serial without resolving the program on the submit thread

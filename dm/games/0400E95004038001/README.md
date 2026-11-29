@@ -66,6 +66,8 @@ allocator investigation before an IPA can be validated.
   include the NDSR pack inside `bf2.ard`.
 - [The Switch 2's order inside a GOB](../../../docs/reference/nvn-objects.md#the-switch-2s-order-inside-a-gob)
   applies to its font atlas and grading textures.
+- [Recorded program binds preserve identity through submission](../../../docs/reference/nvn-objects.md#recorded-program-binds-preserve-identity-through-submission)
+  fixes the `SIGBUS` reported when starting Torna – The Golden Country on M1 Pro (PR #3487; reporter retest on Torna with the immutable-descriptor form is pending).
 - The host uses [MetalFX for DLSS](../../../docs/reference/rendering.md#nvn2s-dlss-on-metalfx),
   and implements the [SDK 21 output stream](../../../docs/reference/audio.md#sdk-21s-outputstream-on-a-virtual-output-device)
   and [Opus decoder manager](../../../docs/reference/audio.md#sdk-21s-hardware-opus-decoder-manager).

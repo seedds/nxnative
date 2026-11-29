@@ -521,6 +521,9 @@ t_pend_index: t_pend_index.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -mllvm -asan-globals=0 -o $@ t_pend_index.m $(MTL_T_SRC) $(FW)
 t_bind_stages: t_bind_stages.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -mllvm -asan-globals=0 -o $@ t_bind_stages.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+# Record-time program identity (unmapped guest pages, same-address reuse, >4096 programs, delayed submit after finalize): CPU only
+t_prog_bind_identity: t_prog_bind_identity.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -mllvm -asan-globals=0 -o $@ t_prog_bind_identity.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 # The keys of the shaders a library lacks, kept for the next --seen-shaders build (DM_NVN_MISSING_KEYS): CPU only
 t_missing_keys: t_missing_keys.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -fsanitize=address,undefined -mllvm -asan-globals=0 -o $@ t_missing_keys.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)

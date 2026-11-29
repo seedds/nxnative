@@ -19,7 +19,10 @@ typedef struct nq_node {
 typedef struct nq_owned { struct nq_owned *next; unsigned kind; uint64_t data[]; } nq_owned;
 // An empty open job stays at the head of its queue until more nodes arrive.
 typedef struct nq_job { struct nq_job *next; nq_node *first, *last; nq_receipt *receipt; nq_owned *owned; nvn_hmap objects; uint64_t frame, submitted;
-    nq_node *staged_first, *staged_last; int open, waits; } nq_job;
+    nq_node *staged_first, *staged_last; int open, waits;
+    struct { volatile uint32_t *word; nq_node *node; int dead, after_signal; } ev_wait[16]; unsigned nev_wait;   // this submission's event waits, for nq_wait_trip (16 is room, not a limit on waits)
+    struct { volatile uint32_t *word; } sig_seen[16]; unsigned nsig_seen;   // the event words this submission has signalled so far (a wait behind one is satisfiable)
+} nq_job;
 static void nq_job_free(nq_job *j) {
     for(nq_owned *o=j->owned,*next;o;o=next) { next=o->next; if(o->kind==CAP_K_PROG) mtl_prog_unpin((prog_t *)o->data); else if(o->kind==CAP_K_TEX) mtl_tex_unpin(((tex_t *)o->data)->serial); free(o); }
     free(j->objects.keys); free(j->objects.vals); free(j);
@@ -99,6 +102,67 @@ static void nq_event_issued(volatile uint32_t *word,uint64_t fence,unsigned mode
     nq_event_write *w=nq_event_write_of(word);
     if(!w) { w=calloc(1,sizeof *w); if(!w) die("event ordering allocation failed"); w->word=word; w->next=nq_event_writes; nq_event_writes=w; }
     w->fence=fence; w->value=value; w->exact=mode==0;
+}
+// ---------- What an event wait costs, and the one case a single ordered queue cannot satisfy ----------
+// NVN: nvnCommandBufferWaitEvent is recorded in order, and everything recorded after it runs only once the event's value is reached. The value is written by a signal from
+// another queue, or by work submitted earlier on this one. A signal recorded *behind* the wait in the same submission can never release it there: the queue stops at the wait
+// and the signal is behind the stop. nvnCommandBufferWaitSync is the same wait on a sync object and reaches this file as the same continuation node (NQ_SYNC); what differs is
+// only how the value is fetched (a receipt's fence instead of a word), and a sync that was never fenced when it was submitted is a snapshot of nothing to wait for, which the
+// worker lets pass (#1808). So the invariant below covers both.
+//
+// This host: the ready continuations of every NVN queue are encoded onto ONE Metal queue, in the order they arrive, and a wait cuts the submission at the record it was
+// recorded at (nq_record_one). That one ordered queue is what makes the common case free: the continuation is encoded after the writer's command buffer, so Metal already
+// guarantees the order and no CPU wait is needed. Two cases take that fast path, both counted in g_ev_wait_fast:
+//   - nothing is in flight for the word and its value already satisfies the predicate (a signal from an earlier submission that has completed);
+//   - a write is in flight and it is an exact WRITE whose value satisfies the predicate: the value is known before it lands, and the continuation runs behind it on the queue.
+// An in-flight ADD is not exact (its result depends on the writes before it), so a wait on one parks.
+//
+// The fast path is valid ONLY on that one queue in arrival order. A second Metal queue, or an encoder running beside the replay thread, would let a continuation run before its
+// writer, and the fast path would become a lie: if that day comes, the NQ_EVENT branch in nq_worker must become a real cross-queue wait (an MTLSharedEvent the second queue
+// waits on), not the fall-through it is now.
+//
+// The safety net (the slow path): a wait whose value is not reached and has no queued writer parks its queue's continuation — the replay thread and whatever is queued behind
+// it on this NVN queue, never the submitting CPU — and wakes on nq_event_publish / nvn_queue_gpu_progress, with a 1 ms poll while a mapped-memory word could be changed by a
+// plain store. The work recorded before it was already committed as its own Metal command buffer (the wait cut the job at record time), so the writes it depends on are in
+// flight, not still in the encoder. Nothing bounds that wait by time: on the console nothing does either, and giving up would hand the game a wrong picture. A wait that has held
+// its queue 5 s says so once (below), with the word's value and whether a write of it is queued; the game's own GPU watchdog acts on the fences behind it.
+static _Atomic uint64_t g_ev_wait_fast, g_ev_wait_parked, g_ev_wait_unsat, g_ev_wait_ns;   // hle_nvn.c prints them every 300 frames (tsummary)
+// DM_NVN_WAIT_FORCE=1 (A/B switch): never take the in-flight-write shortcut, so a wait on an in-flight writer stops its queue until the writer completes. A word whose value is
+// already reached with nothing in flight still passes: there is nothing to wait for, and parking would wait for ever.
+static int nq_wait_force(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_WAIT_FORCE"); v = e && *e && atoi(e);
+        if (v) LOG("[nvn] event waits: DM_NVN_WAIT_FORCE=1, a wait on an in-flight writer parks its queue until the write lands (A/B against the in-order fast path)"); }
+    return v;
+}
+// A wait for a word that a later record in the same submission signals: marked dead at flatten time (the whole submission is known there), reported once, and passed by the
+// worker instead of parking for ever. A streamed submission publishes the wait node before the signal is copied, and the worker may even have consumed it by then, so the mark
+// lives in this list and the worker compares node pointers (never dereferenced); an entry whose node has been consumed is cleared there, so a reused allocation cannot match.
+static void nq_wait_note(nq_job *j, nq_node *n) {
+    if (j->nev_wait < sizeof j->ev_wait / sizeof *j->ev_wait) {
+        int seen = 0; for (unsigned k = 0; k < j->nsig_seen; k++) seen |= j->sig_seen[k].word == n->event;
+        j->ev_wait[j->nev_wait] = (__typeof__(j->ev_wait[0])){ n->event, n, 0, seen }; j->nev_wait++;
+    }
+}
+// The words this submission has signalled: a wait recorded after one of them is ordered by it on the single queue, so it can never be the "signal behind the wait" case
+static void nq_signal_seen(nq_job *j, volatile uint32_t *word) {
+    if (j->nsig_seen >= sizeof j->sig_seen / sizeof *j->sig_seen) return;
+    for (unsigned k = 0; k < j->nsig_seen; k++) if (j->sig_seen[k].word == word) return;
+    j->sig_seen[j->nsig_seen++].word = word;
+}
+static int nq_wait_dead(nq_job *j, const nq_node *n) {
+    for (unsigned k = 0; k < j->nev_wait; k++) if (j->ev_wait[k].node == n) return j->ev_wait[k].dead;
+    return 0;
+}
+static void nq_wait_trip(nq_job *j, volatile uint32_t *word) {
+    int hit = 0;
+    pthread_mutex_lock(&nq_mu);
+    for (unsigned k = 0; k < j->nev_wait; k++)
+        if (j->ev_wait[k].word == word && j->ev_wait[k].node && !j->ev_wait[k].dead && !j->ev_wait[k].after_signal) { j->ev_wait[k].dead = 1; hit = 1; }
+    if (hit) pthread_cond_broadcast(&nq_cv);
+    pthread_mutex_unlock(&nq_mu);
+    if (hit) { static _Atomic int said; if (atomic_fetch_add(&said, 1) < 8)
+        LOG("[RED] NVN event wait: the signal of %p is recorded behind the wait in the same submission; nothing can release it there, so the wait passes rather than stopping the queue for ever", (void *)word); }
 }
 
 enum { NQ_COMMANDS, NQ_EVENT, NQ_SYNC, NQ_FENCE, NQ_PRESENT };
@@ -204,20 +268,22 @@ static void *nq_worker(void *unused) {
                 if(!n) { nq_publish(j->receipt,q->physical); q->first=j->next; if(!q->first) q->last=NULL; nq_put(j->receipt);
                     pthread_mutex_unlock(&nq_mu); pthread_mutex_lock(&g_sub_mu); void *pool=objc_autoreleasePoolPush(); nq_job_free(j); objc_autoreleasePoolPop(pool); pthread_mutex_unlock(&g_sub_mu); pthread_mutex_lock(&nq_mu); goto scan_again; }
                 if(n->kind==NQ_EVENT && n->event) {
+                    if(nq_wait_dead(j,n)) { atomic_fetch_add(&g_ev_wait_unsat,1); break; }   // a signal is recorded behind it in this submission: reported at flatten, passed here
                     uint64_t predecessor=nq_event_pending(n->event);
                     if(!n->waiting) n->event_predecessor=predecessor;
                     // The queued GPU write satisfies the wait: the GPU runs this continuation after it (nq_event_write). Ocarina of Time waits on about 25 events a frame; each wait
                     // for the writer's completion left the GPU idle while the host encoded the next submission, 2 ms of its 14.5 ms frame, which its dynamic resolution read as work
                     nq_event_write *queued=predecessor>mtl_completed_fence() ? nq_event_write_of(n->event) : NULL;
                     // The writer's fence goes with the wait (q->physical below): a fence right behind it waits for the writer
-                    if(queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=queued->fence; break; }
+                    if(!nq_wait_force() && queued && queued->exact && nq_predicate(queued->value,n->mode,n->value)) { n->wait_fence=queued->fence; atomic_fetch_add(&g_ev_wait_fast,1); break; }
                     if(predecessor>mtl_completed_fence() || !nq_predicate(atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode,n->value)) {
                         // A queue held more than 5 s by one event wait: what it waits for, since the game's own GPU watchdog acts on the fences behind it (PRAGMATA aborts after 15 s)
-                        uint64_t t=now_ns(); if(!n->wait_since) n->wait_since=t;
+                        uint64_t t=now_ns(); if(!n->wait_since) { n->wait_since=t; atomic_fetch_add(&g_ev_wait_parked,1); }
                         else if(t-n->wait_since>5000000000ull && !n->wait_said) { static _Atomic int said; n->wait_said=1; if(atomic_fetch_add(&said,1)<8)
                             LOG("[RED] queue %llu: an event wait has held it %.1f s: word %p is %#x, waiting for %s %#x; a GPU write of it is %s",(unsigned long long)q->serial,(t-n->wait_since)/1e9,(void *)n->event,
                                 atomic_load_explicit((_Atomic uint32_t *)n->event,memory_order_acquire),n->mode==0?"equal to":"at least",n->value,predecessor>mtl_completed_fence()?"queued, not completed":"not queued"); }
                         n->waiting=1; mapped_event_wait=1; continue; }
+                    atomic_fetch_add(&g_ev_wait_fast,1);   // no write in flight and the value is already reached: nothing to wait for
                 }
                 if(n->kind==NQ_SYNC) {
                     nq_receipt *pending=(n->receipt && !n->receipt->published)?n->receipt:(n->next_receipt && !n->next_receipt->published)?n->next_receipt:NULL;
@@ -239,6 +305,10 @@ static void *nq_worker(void *unused) {
             else pthread_cond_wait(&nq_cv,&nq_mu);
         }
         j->first=n->next; if(!j->first) j->last=NULL;
+        if(n->kind==NQ_EVENT) {
+            if(n->wait_since) atomic_fetch_add(&g_ev_wait_ns, now_ns()-n->wait_since);   // what the safety net cost this queue
+            for(unsigned k=0;k<j->nev_wait;k++) if(j->ev_wait[k].node==n) j->ev_wait[k].node=NULL;   // consumed: a later signal must not mark a reused allocation
+        }
         // Round-robin ready queues: a continually fed independent producer cannot starve another queue.
         if(q->next) { nq_queue **link=&nq_queues; while(*link!=q) link=&(*link)->next; *link=q->next; nq_queue *tail=nq_queues; while(tail->next) tail=tail->next; tail->next=q; q->next=NULL; }
         uint64_t wait_phys=0, wait_copy=0;
@@ -357,7 +427,7 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
     if(h.op==OP_END || h.op==OP_JUMP || h.op==OP_CALL) die("NVN command list: a %s record inside a recording's piece at %p",h.op==OP_END?"END":h.op==OP_JUMP?"JUMP":"CALL",(const void *)p);
     if(h.op==OP_WAIT_EVENT || h.op==OP_WAIT_SYNC || h.op==OP_FENCE_SYNC) {
         nq_end(j); nq_node *n=nq_append(j,h.op==OP_WAIT_EVENT?NQ_EVENT:h.op==OP_WAIT_SYNC?NQ_SYNC:NQ_FENCE);
-        if(h.op==OP_WAIT_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); }
+        if(h.op==OP_WAIT_EVENT) { memcpy(&n->event,a,8); memcpy(&n->mode,a+8,4); memcpy(&n->value,a+12,4); nq_wait_note(j,n); }
         else { memcpy(&n->sync_source,a,8); if(h.op==OP_FENCE_SYNC) n->receipt=nq_new(); }
         if(j->open) {
             pthread_mutex_lock(&nq_mu);
@@ -375,6 +445,8 @@ static void nq_record_one(nq_job *j,const uint8_t *p,op_hdr h) {
         if(!cap_rec_fields(h.op,n->bytes+offset+8,h.size,&nq_snapshot_ops,j)) die("queue snapshot: unknown command %u",h.op);
         if(h.op==OP_SIGNAL_EVENT) {
             nq_signal sig; memcpy(&sig.event,a,8); memcpy(&sig.mode,a+8,4); memcpy(&sig.value,a+12,4); nq_signal_add(n,sig);
+            nq_signal_seen(j,sig.event);   // a wait behind this one for the same word is satisfied by it, in order
+            nq_wait_trip(j,sig.event);     // a wait ahead of it cannot be: reported, and passed rather than parked for ever
         }
     }
 }

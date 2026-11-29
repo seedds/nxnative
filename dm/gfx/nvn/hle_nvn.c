@@ -60,10 +60,28 @@ extern const char *nvn_names[NVN_NFUNC];
 extern void nvn_unimpl_entry(void);
 extern void nvn_prof_entry(void);
 extern void nvn_big_entry(void);
+extern void nvn_nop_entry(void);
 void *nvn_big_real[NVN_NFUNC];            // the real implementation of functions that run on the big host stack (nvn_entry.S nvn_big_entry)
 void *nvn_real[NVN_NFUNC];               // DM_NVN_PROF: the real implementation called by the timing wrapper
 _Atomic uint64_t nvn_prof_ticks[NVN_NFUNC]; // DM_NVN_PROF: cumulative time of each function (cntvct counts)
 static uint8_t g_unimpl_seen[NVN_NFUNC];
+// The empty implementations (g_nops, below) are real functions that do nothing, so neither the log nor DM_NVN_TSV tells their calls from a working implementation's: the thunk
+// counts the call either way, and the count looks the same. DM_NVN_STUB_LOG=1 points those slots at nvn_nop_entry (nvn_entry.S), which counts into g_nop_hits and names the
+// function once (g_nop_seen); with the switch off the slot is the bare nvn_nop and nothing here is touched. dump_frame prints the names that have been called, every 300 frames.
+static _Atomic uint64_t g_nop_hits[NVN_NFUNC];
+static uint8_t g_nop_seen[NVN_NFUNC];
+static int nvn_stub_log(void) {   // DM_NVN_STUB_LOG=1: count and name the empty implementations, per call
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_STUB_LOG"); v = e && *e && atoi(e); }
+    return v;
+}
+// Reached only through nvn_nop_entry: x16 held the slot address (nvn_unimpl_c's convention), and the arguments are the NVN call's, unused here (every name in g_nops returns void)
+uint64_t nvn_nop_counted_c(nvn_slot_t *slot) {
+    unsigned i = (unsigned)(slot - nvn_slot);
+    atomic_fetch_add_explicit(&g_nop_hits[i], 1, memory_order_relaxed);
+    if (!g_nop_seen[i]) { g_nop_seen[i] = 1; LOG("[nvn] empty implementation called: %s", nvn_names[i]); }
+    return 0;
+}
 
 uint64_t nvn_unimpl_c(nvn_slot_t *slot, uint64_t x0, uint64_t x1, uint64_t x2) {
     unsigned i = (unsigned)(slot - nvn_slot);
@@ -1472,10 +1490,15 @@ uint8_t *nvn_rec_linear(uint64_t handle, size_t *len) {
     if (len) *len = n;
     return buf;
 }
+// A wait in the stream, not on the CPU: the record cuts the submission here, and everything recorded after it is replayed only once the event's value is reached
+// (OP_WAIT_EVENT -> NQ_EVENT in nvn_queue.inc, where the invariant, the fast path and the parked safety net are written out). It used to be an empty function: that was correct
+// only because one serial Metal queue replays every submission in arrival order, and nothing said so; the counts that prove it still holds are in the 300-frame summary.
 NVN(nvnCommandBufferWaitEvent, void, NVNcommandBuffer *c, const NVNevent *e, NVNeventWaitMode mode, uint32_t value) {
     uint8_t *p=cmd_alloc(CB(c),24); put_hdr(p,OP_WAIT_EVENT,24); volatile uint32_t *word=((const ev_t *)e)->val; uint32_t m=mode;
     memcpy(p+8,&word,8); memcpy(p+16,&m,4); memcpy(p+20,&value,4);
 }
+// The same wait on a sync object (a fence): the same continuation node (NQ_SYNC), so the reasoning above applies unchanged. A sync not fenced when it is submitted has nothing
+// behind it, and the wait passes (nvn_queue.inc, #1808); one fenced by work already submitted is ordered by the fence, with no CPU wait.
 NVN(nvnCommandBufferWaitSync, void, NVNcommandBuffer *c, const NVNsync *s) {
     uint8_t *p=cmd_alloc(CB(c),16); put_hdr(p,OP_WAIT_SYNC,16); memcpy(p+8,&s,8);
 }
@@ -2209,8 +2232,11 @@ NVN(nvnQueueSubmitCommands, void, NVNqueue *q, int n, const NVNcommandHandle *h)
     nvn_queue_submit((queue_t *)q,n,(const uint64_t *)h);
 }
 
-// Commands that only affect GPU state / only execute on the GPU: the null device only counts them (the thunk has already counted)
+// Commands that only affect GPU state / only execute on the GPU: the null device only counts them (the thunk has already counted). An empty implementation is
+// indistinguishable from one that worked — same count, no line of its own — so DM_NVN_STUB_LOG=1 swaps the counted entry (nvn_nop_entry) into these slots; with the switch off
+// the slot is the plain nvn_nop below and a call costs one branch.
 static void nvn_nop(void) {}
+static unsigned g_nop_slot[16], g_nop_n;   // the slot indices of g_nops, looked up once (16 is room for the list, not its size)
 static const char *const g_nops[] = {
     "nvnCommandBufferSetShaderScratchMemory",
     "nvnCommandBufferPushDebugGroupDynamic",
@@ -2231,6 +2257,7 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
         if (i == NVN_NFUNC) die("NVN empty implementation %s is not in main's name table", g_nops[k]);
         if (nvn_slot[i].fn != (void *)nvn_unimpl_entry) die("NVN %s has an implementation and is also listed as an empty implementation", g_nops[k]);
         nvn_slot[i].fn = (void *)nvn_nop;
+        if (g_nop_n < sizeof g_nop_slot / sizeof *g_nop_slot) g_nop_slot[g_nop_n++] = i;
     }
     unsigned nnop = sizeof g_nops / sizeof *g_nops;
     // Implemented functions other than command recording (nvnCommandBuffer*, tens of thousands per frame, where the host only appends records) run on the big host stack: submit / present / object creation do Metal work, and a game thread's stack may be too small (see nvn_entry.S nvn_big_entry)
@@ -2240,11 +2267,21 @@ __attribute__((constructor)) static void nvn_nops_register(void) {
             nvn_big_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_big_entry; nbig++;
         }
     // DM_NVN_PROF=1: implemented functions (except unimplemented stubs and present: present includes the display-link wait and is counted separately) get a timing wrapper, used to break down the time spent in the "translation layer recording phase"
-    if (getenv("DM_NVN_PROF"))
+    int prof = getenv("DM_NVN_PROF") != NULL;
+    if (prof)
         for (unsigned i = 0; i < NVN_NFUNC; i++)
             if (nvn_slot[i].fn != (void *)nvn_unimpl_entry && strcmp(nvn_names[i], "nvnQueuePresentTexture")) { nvn_real[i] = nvn_slot[i].fn; nvn_slot[i].fn = (void *)nvn_prof_entry; }
-    LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub",
-        NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop);
+    // DM_NVN_STUB_LOG=1, last: the counted entry must not be wrapped by the two passes above (the big-stack entry looks its implementation up in nvn_big_real, and the timing
+    // wrapper would call the bare nop), so the empty slots are replaced here, and a timing run times the counted entry through nvn_real as it would any other implementation.
+    if (nvn_stub_log())
+        for (unsigned k = 0; k < g_nop_n; k++) {
+            unsigned i = g_nop_slot[k];
+            nvn_real[i] = (void *)nvn_nop_entry;
+            nvn_slot[i].fn = prof ? (void *)nvn_prof_entry : (void *)nvn_nop_entry;
+        }
+    unsigned ncalled = 0; for (unsigned k = 0; k < g_nop_n; k++) ncalled += atomic_load(&g_nop_hits[g_nop_slot[k]]) != 0;
+    LOG("[nvn] null device: %u names, %u implemented (%u semantic + %u empty, %u of them on the large host stack), the other %u go to the red-reporting stub, %u empty called%s",
+        NVN_NFUNC, g_nsem + nnop, g_nsem, nnop, nbig, NVN_NFUNC - g_nsem - nnop, ncalled, nvn_stub_log() ? " (DM_NVN_STUB_LOG=1: the empty class is counted by name every 300 frames)" : "");
 }
 
 // ---------- Window / present ----------
@@ -2693,6 +2730,17 @@ static void dump_frame(void) {
     if (g_tsv) fflush(g_tsv);
     if (g_frame <= (uint64_t)nframes) LOG("[nvn] %s %llu: %u functions %llu calls |%s", g_frame ? "frame" : "init", g_frame, nfn, total, line);
     else if (g_frame % 300 == 0) LOG("[nvn] frame %llu: %u functions %llu calls", g_frame, nfn, total);
+    // DM_NVN_STUB_LOG=1: the empty class by name, cumulative, once every 300 frames. Nothing else in the log tells a call to one of these from a call to an implementation that worked
+    if (g_frame % 300 == 0 && nvn_stub_log()) {
+        char b[1024]; size_t o = 0; unsigned called = 0; uint64_t all = 0;
+        for (unsigned k = 0; k < g_nop_n && o < sizeof b - 96; k++) {
+            unsigned i = g_nop_slot[k]; uint64_t h = atomic_load_explicit(&g_nop_hits[i], memory_order_relaxed);
+            if (!h) continue;
+            called++; all += h;
+            o += snprintf(b + o, sizeof b - o, " %s=%llu", nvn_names[i], (unsigned long long)h);
+        }
+        if (called) LOG("[nvn] empty implementations up to frame %llu: %u of %u called, %llu calls:%s", g_frame, called, g_nop_n, (unsigned long long)all, b);
+    }
     g_frame++; cs_dump();
 counts_done:
     // Every 300 frames read resident memory for the graphics layer's memory report (mtl_mem_stat). Memory watchdog: when resident memory exceeds the cap, log a failure and exit on its own. On by default only on the Mac host (24 GB: runaway host memory
@@ -2825,6 +2873,14 @@ static void tsummary(uint64_t frame) {
         o += snprintf(line + o, sizeof line - o, " %s p50 %.2f / p95 %.2f / max %.2f ms (%u frames);", g_tname[k], v[n / 2], v[(n * 95) / 100 < n ? (n * 95) / 100 : n - 1], v[n - 1], n);
     }
     LOG("[nvn] timing up to frame %llu:%s", frame, line);
+    // What the event waits cost (nvn_queue.inc counts them where they are decided): satisfied by work already submitted means the continuation was encoded behind it on the one
+    // Metal queue and nothing waited; parked is the safety net, and its milliseconds are time the next NVN command on that queue could not start. Printed when the window moved.
+    { static uint64_t pf, pp, pu, pns; uint64_t f = atomic_load(&g_ev_wait_fast), p = atomic_load(&g_ev_wait_parked), u = atomic_load(&g_ev_wait_unsat), ns = atomic_load(&g_ev_wait_ns);
+      if (f + p + u != pf + pp + pu)
+          LOG("[nvn] event waits up to frame %llu: %llu calls (%.1f a frame), %llu satisfied by submitted work (no host wait), %llu parked the queue (%.2f ms a frame), %llu signal-behind-wait skipped",
+              frame, (unsigned long long)(f + p + u - pf - pp - pu), (double)(f + p + u - pf - pp - pu) / 300.0,
+              (unsigned long long)(f - pf), (unsigned long long)(p - pp), (double)(ns - pns) / 1e6 / 300.0, (unsigned long long)(u - pu));
+      pf = f; pp = p; pu = u; pns = ns; }
     { static uint64_t pic; uint64_t ic = atomic_load(&g_itv_changes);   // the game's own pacing at work: a game that drops to its half rate and back does it here
       if (ic != pic) LOG("[nvn] present interval up to frame %llu: the game changed it %llu times (%llu since the start)", frame, (unsigned long long)(ic - pic), (unsigned long long)ic); pic = ic; }
     { void mtl_pso_line(char *, size_t); char pl[1024]; mtl_pso_line(pl, sizeof pl); LOG("[nvn] pipelines up to frame %llu: %s", frame, pl); }

@@ -2320,6 +2320,32 @@ int main(void) {
     EXPECT("unimplemented function stays reported past 256 calls", 1, g_unimpl_seen[ui]);
     nvn_slot[ui].fn = saved_fn;
 
+    // 7b. An empty implementation (g_nops): DM_NVN_STUB_LOG=1 swaps in nvn_nop_entry, which counts every call through the real thunk and names the function once; with the
+    // switch off the slot is the bare nvn_nop and nothing moves. This binary runs with the switch off, as a player's run does.
+    {
+        unsigned ni = 0; while (strcmp(nvn_names[ni], "nvnCommandBufferPopDebugGroup")) ni++;
+        uint64_t nh = atomic_load(&g_nop_hits[ni]); void *savedn = nvn_slot[ni].fn;
+        if (!nvn_stub_log()) {
+            EXPECT("an empty implementation is the bare no-op with DM_NVN_STUB_LOG off", 1, nvn_slot[ni].fn == (void *)nvn_nop);
+            P(nvnCommandBufferPopDebugGroup)(NULL);
+            EXPECT("a call to the bare no-op counts nothing", nh, atomic_load(&g_nop_hits[ni]));
+        }
+        g_nop_seen[ni] = 0;
+        nvn_slot[ni].fn = (void *)nvn_nop_entry;   // what nvn_nops_register installs with DM_NVN_STUB_LOG=1
+        char lpath[256]; snprintf(lpath, sizeof lpath, "%s/t_nvn_nop_log.XXXXXX", getenv("TMPDIR") ? getenv("TMPDIR") : "/tmp");
+        int lfd = mkstemp(lpath);
+        fflush(stderr); int lsave = dup(fileno(stderr)); if (lfd >= 0 && lsave >= 0) dup2(lfd, fileno(stderr));
+        P(nvnCommandBufferPopDebugGroup)(NULL); P(nvnCommandBufferPopDebugGroup)(NULL);
+        fflush(stderr); if (lsave >= 0) { dup2(lsave, fileno(stderr)); close(lsave); }
+        EXPECT("the counted entry counts every call", nh + 2, atomic_load(&g_nop_hits[ni]));
+        EXPECT("the counted entry marks the name reported after the first call", 1, g_nop_seen[ni]);
+        char lb[1024] = ""; ssize_t ln = lfd >= 0 ? pread(lfd, lb, sizeof lb - 1, 0) : -1; if (ln > 0) lb[ln] = 0;
+        int named = 0; for (const char *p = lb, *q; (q = strstr(p, "empty implementation called: nvnCommandBufferPopDebugGroup")); p = q + 1) named++;
+        EXPECT("the counted entry names the function exactly once", 1, named);
+        if (lfd >= 0) { close(lfd); unlink(lpath); }
+        nvn_slot[ni].fn = savedn;
+    }
+
     // 8. A texture buffer as 2D rows for wrapped 1D fetches (x & 0x3FFF, x >> 14; nvn_mtl.m tbuf_as_2d): full rows back to back, one short row rounded to the alignment
     {
         uint32_t w, h, row;

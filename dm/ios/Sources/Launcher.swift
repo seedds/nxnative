@@ -166,8 +166,11 @@ private struct LauncherView: View {
                 choose: { pickingCloudFolder = true },
                 clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
             )
-            if PrewarmUpload.available {
-                Section { PrewarmUploadSetting() }
+            if PrewarmManifestUpdate.available || PrewarmUpload.available {
+                Section {
+                    if PrewarmManifestUpdate.available { PrewarmManifestSetting() }
+                    if PrewarmUpload.available { PrewarmUploadSetting() }
+                }
             }
             Section {
                 HStack {

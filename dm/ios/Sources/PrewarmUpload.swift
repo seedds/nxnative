@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 import SwiftUI
+import zlib
 
 private final class PrewarmUploadDelegate: NSObject, URLSessionTaskDelegate {
     func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
@@ -116,4 +117,264 @@ struct PrewarmUploadSetting: View {
 @_cdecl("dm_prewarm_upload_schedule")
 public func dmPrewarmUploadSchedule() {
     PrewarmUpload.schedule()
+}
+
+private final class PrewarmManifestDelegate: NSObject, URLSessionTaskDelegate {
+    let allowedHost: String
+    init(allowedHost: String) { self.allowedHost = allowedHost }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, willPerformHTTPRedirection response: HTTPURLResponse,
+                    newRequest request: URLRequest, completionHandler: @escaping (URLRequest?) -> Void) {
+        guard request.httpMethod == "GET", let url = request.url, url.scheme == "https", url.host == allowedHost else {
+            completionHandler(nil)
+            return
+        }
+        completionHandler(URLRequest(url: url))
+    }
+}
+
+enum PrewarmManifestUpdate {
+    enum Result: Equatable {
+        case updated(pipelines: Int)
+        case upToDate(pipelines: Int)
+        case notFound
+        case failed(String)
+    }
+
+    static let label = "Update prewarm list"
+    static let defaultDetail = "Download the latest community prewarm list from GitHub."
+    static let maxCompressedBytes = 32 * 1024 * 1024
+    static let maxInflatedBytes = 256 * 1024 * 1024
+    private static let etagKey = "prewarm.manifest.etag"
+    private static let rowsKey = "prewarm.manifest.rows"
+    private static let host = "raw.githubusercontent.com"
+    private static let session = URLSession(configuration: .ephemeral, delegate: PrewarmManifestDelegate(allowedHost: host), delegateQueue: nil)
+
+    static var titleID: String? {
+        guard let title = Bundle.main.object(forInfoDictionaryKey: "DMTitleID") as? String,
+              title.wholeMatch(of: #/[0-9A-F]{16}/#) != nil else { return nil }
+        return title
+    }
+
+    static var sourceURL: URL? {
+        guard let title = titleID else { return nil }
+        return URL(string: "https://\(host)/seedds/nxnative/main/dm/games/\(title)/pso_manifest.tsv.gz")
+    }
+
+    static var destinationFile: URL? {
+        guard let save = getenv("DM_SAVE").map({ String(cString: $0) }), !save.isEmpty else { return nil }
+        return URL(fileURLWithPath: save).deletingLastPathComponent().appendingPathComponent("pso_manifest.tsv.gz")
+    }
+
+    static var available: Bool {
+        guard sourceURL != nil, destinationFile != nil, let res = Bundle.main.resourceURL else { return false }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path) { return false }
+        if fm.fileExists(atPath: res.appendingPathComponent("dm/c1_full.tsv").path) { return true }
+        if let msl = try? fm.contentsOfDirectory(atPath: res.appendingPathComponent("msl").path),
+           msl.contains(where: { $0.hasPrefix("b-") }) { return true }
+        return false
+    }
+
+    static func installedSummary(file: URL? = destinationFile, defaults: UserDefaults = .standard) -> String? {
+        guard let file, FileManager.default.fileExists(atPath: file.path) else { return nil }
+        let count = defaults.integer(forKey: rowsKey)
+        if count > 0 { return "Downloaded list active (\(count.formatted()) pipelines)." }
+        return "Downloaded prewarm list active."
+    }
+
+    /// Inflate a single- or multi-member gzip stream with a strict upper bound on uncompressed bytes.
+    static func gunzip(_ data: Data, maxBytes: Int = maxInflatedBytes) -> Data? {
+        guard data.count >= 2, data[data.startIndex] == 0x1f, data[data.index(after: data.startIndex)] == 0x8b,
+              data.count <= Int(UInt32.max) else { return nil }
+        return data.withUnsafeBytes { raw -> Data? in
+            guard let base = raw.bindMemory(to: Bytef.self).baseAddress else { return nil }
+            var zs = z_stream()
+            guard inflateInit2_(&zs, 15 + 32, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK else { return nil }
+            defer { inflateEnd(&zs) }
+            zs.next_in = UnsafeMutablePointer(mutating: base)
+            zs.avail_in = uInt(raw.count)
+            var out = Data()
+            out.reserveCapacity(min(maxBytes, data.count < (1 << 22) ? data.count * 4 : (1 << 24)))
+            var chunk = [UInt8](repeating: 0, count: 65536)
+            while true {
+                let rc: Int32 = chunk.withUnsafeMutableBytes { dst in
+                    zs.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                    zs.avail_out = uInt(dst.count)
+                    return inflate(&zs, Z_NO_FLUSH)
+                }
+                let have = chunk.count - Int(zs.avail_out)
+                if have > 0 {
+                    if out.count + have > maxBytes { return nil }
+                    out.append(contentsOf: chunk[0..<have])
+                }
+                if rc == Z_STREAM_END {
+                    if zs.avail_in == 0 { return out }
+                    guard zs.avail_in >= 2, zs.next_in[0] == 0x1f, zs.next_in[1] == 0x8b,
+                          inflateReset(&zs) == Z_OK else { return nil }
+                    continue
+                }
+                if rc != Z_OK { return nil }
+            }
+        }
+    }
+
+    private static func isHex(_ b: UInt8) -> Bool {
+        (b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x66)
+    }
+
+    private static func isHexRun(_ s: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int) -> Bool {
+        guard end > start, ((end - start) & 1) == 0, end - start <= 4096 else { return false }
+        for i in start..<end where !isHex(s[i]) { return false }
+        return true
+    }
+
+    private static func isKey16(_ s: UnsafeBufferPointer<UInt8>, _ start: Int) -> Bool {
+        guard start + 16 <= s.count else { return false }
+        for i in start..<(start + 16) where !isHex(s[i]) { return false }
+        return true
+    }
+
+    private static func isLib(_ s: UnsafeBufferPointer<UInt8>, _ start: Int, _ end: Int, allowSuffix: Bool) -> Bool {
+        let len = end - start
+        guard len >= 18, isKey16(s, start), s[start + 16] == 0x5f, s[start + 17] == 0x62 else { return false }   // <16hex>_b
+        if len == 18 { return true }
+        guard allowSuffix, len <= 24 else { return false }   // legacy side-library names (_bgv, _bg3, _bp, _bx, ...)
+        for i in (start + 18)..<end {
+            let b = s[i]
+            if !((b >= 0x30 && b <= 0x39) || (b >= 0x61 && b <= 0x7a)) { return false }
+        }
+        return true
+    }
+
+    /// Validate a downloaded gzipped manifest without allocating a full-file Swift String. Returns the count of R/C/M pipeline rows, or nil if invalid.
+    static func validate(_ gzData: Data, maxCompressed: Int = maxCompressedBytes, maxInflated: Int = maxInflatedBytes) -> Int? {
+        guard (1...maxCompressed).contains(gzData.count), let raw = gunzip(gzData, maxBytes: maxInflated) else { return nil }
+        return raw.withUnsafeBytes { buf -> Int? in
+            let s = buf.bindMemory(to: UInt8.self)
+            var pipelines = 0
+            var pos = 0
+            while pos < s.count {
+                var end = pos
+                while end < s.count && s[end] != 0x0a { end += 1 }
+                let len = end - pos
+                if len > 0 {
+                    let b0 = s[pos]
+                    if b0 == 0x23 {   // comment line (#): verify valid UTF-8
+                        guard String(bytes: s[pos..<end], encoding: .utf8) != nil else { return nil }
+                    } else {
+                        guard len >= 3, s[pos + 1] == 0x09 else { return nil }   // <kind><TAB>...
+                        switch b0 {
+                        case 0x52:   // R<TAB><hex>
+                            guard isHexRun(s, pos + 2, end) else { return nil }
+                            pipelines += 1
+                        case 0x43:   // C<TAB><key>_b
+                            guard isLib(s, pos + 2, end, allowSuffix: false) else { return nil }
+                            pipelines += 1
+                        case 0x4d:   // M<TAB>(-|<key>_b)<TAB><hex>
+                            var tab = pos + 2
+                            while tab < end && s[tab] != 0x09 { tab += 1 }
+                            guard tab < end else { return nil }
+                            let validTask = (tab == pos + 3 && s[pos + 2] == 0x2d) || isLib(s, pos + 2, tab, allowSuffix: false)
+                            guard validTask, isHexRun(s, tab + 1, end) else { return nil }
+                            pipelines += 1
+                        case 0x53:   // legacy S<TAB><key>_b[suffix]<TAB>[0-7]
+                            guard len >= 5, s[end - 2] == 0x09, s[end - 1] >= 0x30, s[end - 1] <= 0x37,
+                                  isLib(s, pos + 2, end - 2, allowSuffix: true) else { return nil }
+                        case 0x47:   // G<TAB><16hex><TAB><16hex>
+                            guard len == 35, s[pos + 18] == 0x09, isKey16(s, pos + 2), isKey16(s, pos + 19) else { return nil }
+                        default:
+                            return nil
+                        }
+                    }
+                }
+                pos = end < s.count ? end + 1 : s.count
+            }
+            return pipelines
+        }
+    }
+
+    static func update(url: URL? = sourceURL, destination: URL? = destinationFile, defaults: UserDefaults = .standard,
+                       session: URLSession? = nil, completion: @escaping (Result) -> Void) {
+        guard let url, let destination else {
+            DispatchQueue.main.async { completion(.failed("Prewarm list location is unavailable.")) }
+            return
+        }
+        var request = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 30)
+        request.httpMethod = "GET"
+        if FileManager.default.fileExists(atPath: destination.path), let etag = defaults.string(forKey: etagKey), !etag.isEmpty {
+            request.setValue(etag, forHTTPHeaderField: "If-None-Match")
+        }
+        let activeSession = session ?? Self.session
+        activeSession.dataTask(with: request) { data, response, error in
+            let result: Result
+            if let error {
+                result = .failed(error.localizedDescription)
+            } else if let http = response as? HTTPURLResponse {
+                switch http.statusCode {
+                case 304:
+                    result = .upToDate(pipelines: defaults.integer(forKey: rowsKey))
+                case 404:
+                    result = .notFound
+                case 200:
+                    if let data, let count = validate(data) {
+                        do {
+                            try FileManager.default.createDirectory(at: destination.deletingLastPathComponent(), withIntermediateDirectories: true)
+                            try data.write(to: destination, options: .atomic)
+                            if let etag = http.value(forHTTPHeaderField: "ETag"), !etag.isEmpty {
+                                defaults.set(etag, forKey: etagKey)
+                            } else {
+                                defaults.removeObject(forKey: etagKey)
+                            }
+                            defaults.set(count, forKey: rowsKey)
+                            result = .updated(pipelines: count)
+                        } catch {
+                            result = .failed("Could not save prewarm list: \(error.localizedDescription)")
+                        }
+                    } else {
+                        result = .failed("Downloaded file is not a valid prewarm list.")
+                    }
+                default:
+                    result = .failed("Server returned HTTP \(http.statusCode).")
+                }
+            } else {
+                result = .failed("Unexpected server response.")
+            }
+            DispatchQueue.main.async { completion(result) }
+        }.resume()
+    }
+}
+
+struct PrewarmManifestSetting: View {
+    @State private var updating = false
+    @State private var status = PrewarmManifestUpdate.installedSummary() ?? PrewarmManifestUpdate.defaultDetail
+
+    var body: some View {
+        if PrewarmManifestUpdate.available {
+            VStack(alignment: .leading, spacing: 4) {
+                HStack(spacing: 8) {
+                    Button(PrewarmManifestUpdate.label) {
+                        updating = true
+                        status = "Checking GitHub…"
+                        PrewarmManifestUpdate.update { result in
+                            updating = false
+                            switch result {
+                            case .updated(let n):
+                                status = "Updated (\(n.formatted()) pipelines). New pipelines prepare on next launch."
+                            case .upToDate(let n):
+                                status = n > 0 ? "Already up to date (\(n.formatted()) pipelines)." : "Already up to date."
+                            case .notFound:
+                                status = "No online prewarm list for this game yet."
+                            case .failed(let message):
+                                status = "Update failed: \(message)"
+                            }
+                        }
+                    }
+                    .disabled(updating)
+                    if updating { ProgressView().controlSize(.small) }
+                }
+                Text(status).font(.caption).foregroundStyle(.secondary)
+            }
+        }
+    }
 }

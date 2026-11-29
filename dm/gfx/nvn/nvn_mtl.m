@@ -8816,6 +8816,11 @@ static NSString *pso_manifest_seed_path(void) {
     if ([NSFileManager.defaultManager fileExistsAtPath:gz]) return gz;
     return [dir stringByAppendingPathComponent:@"pso_manifest.tsv"];
 }
+// Downloaded prewarm seed list beside the save directory (updated by the launcher from GitHub): read additively after the bundled seed so a newer app build never loses rows.
+static NSString *pso_manifest_downloaded_path(void) {
+    const char *save = getenv("DM_SAVE");
+    return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_manifest.tsv.gz"] : nil;
+}
 // Read a prewarm list (plain UTF-8 or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported).
 static NSString *pso_manifest_read(NSString *path) {
     NSData *raw = [NSData dataWithContentsOfFile:path];
@@ -8856,8 +8861,11 @@ static void pso_user_record(const char *fmt, ...) {
     char line[8192]; va_list ap; va_start(ap, fmt); vsnprintf(line, sizeof line, fmt, ap); va_end(ap);
     if (!g_pso_user_seen) {
         g_pso_user_seen = [NSMutableSet set];
-        NSString *seed = pso_manifest_seed_path();
-        NSMutableArray<NSString *> *paths = [NSMutableArray array]; if (seed) [paths addObject:seed]; NSString *user = pso_user_path(); if (user) [paths addObject:user];
+        NSString *seed = pso_manifest_seed_path(), *dl = pso_manifest_downloaded_path(), *user = pso_user_path();
+        NSMutableArray<NSString *> *paths = [NSMutableArray array];
+        if (seed) [paths addObject:seed];
+        if (dl && ![dl isEqualToString:seed]) [paths addObject:dl];
+        if (user) [paths addObject:user];
         for (NSString *path in paths) { NSString *txt = pso_manifest_read(path);
             for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [g_pso_user_seen addObject:old]; }
     }
@@ -15200,17 +15208,20 @@ static void prepare_prebuild(void) {
     if (shown) front_progress(NULL, n, n);
 }
 // ---- The prebuild tool: what a first start would build, made with no game ----
-// The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv.gz / pso_manifest.tsv (beside the shader map) and this device's pso_user.tsv; none for
-// DM_PSO_MANIFEST=off (env: its value, read before the prebuild tool turns it off). warm_start and the prebuild tool
+// The prewarm lists a start reads: DM_PSO_MANIFEST=<file> alone, else the profile's pso_manifest.tsv.gz / pso_manifest.tsv (beside the shader map), any downloaded pso_manifest.tsv.gz
+// beside DM_SAVE's parent, and this device's pso_user.tsv; none for DM_PSO_MANIFEST=off (env: its value, read before the prebuild tool turns it off). warm_start and the prebuild tool
 static NSArray<NSString *> *warm_paths(const char *e) {
     if (e && !strcmp(e, "off")) return nil;
     if (e && *e) return @[@(e)];
-    NSString *seed = pso_manifest_seed_path();
+    NSString *seed = pso_manifest_seed_path(), *dl = pso_manifest_downloaded_path();
     NSMutableArray<NSString *> *all = [NSMutableArray array];
-    // A profile without a bundled seed list still warms what this device recorded: returning here left pso_user.tsv growing at every start and never read, and the
+    // A profile without a bundled seed list still warms what this device downloaded or recorded: returning here left pso_user.tsv growing at every start and never read, and the
     // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
-    if (seed && [NSFileManager.defaultManager fileExistsAtPath:seed]) [all addObject:seed];
-    else MLOG("pipeline prewarm: no bundled seed list: %s", seed ? seed.UTF8String : "(no shader map)");
+    int has_seed = seed && [NSFileManager.defaultManager fileExistsAtPath:seed];
+    int has_dl = dl && ![dl isEqualToString:seed] && [NSFileManager.defaultManager fileExistsAtPath:dl];
+    if (has_seed) [all addObject:seed];
+    if (has_dl) [all addObject:dl];
+    if (!has_seed && !has_dl) MLOG("pipeline prewarm: no bundled seed list: %s", seed ? seed.UTF8String : "(no shader map)");
     NSString *user = pso_user_path();
     if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
     else MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");

@@ -155,6 +155,29 @@ int main(void) { @autoreleasepool {
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
 
+    // Downloaded manifest beside DM_SAVE's parent: merged additively after bundled seed and deduplicated by pso_user_record
+    NSString *dl_root = [dir stringByAppendingPathComponent:@"docs"];
+    NSString *dl_save = [dl_root stringByAppendingPathComponent:@"save"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dl_save withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dl_gz = [dl_root stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+    g_shmap[@"5555555555555555"] = @"compute";
+    [gzip_utf8(@"C\t5555555555555555_b\n") writeToFile:dl_gz atomically:YES];
+    setenv("DM_SAVE", dl_save.UTF8String, 1);
+    unsetenv("DM_PSO_USER");
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths appends downloaded pso_manifest.tsv.gz after bundled seed", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:dl_gz]);
+    long dl_lines = 0;
+    NSArray<WarmTask *> *dl_tasks = warm_parse(wp, &dl_lines);
+    EXPECT_EQ("warm_parse merges downloaded manifest rows", 1, dl_lines == 1 && dl_tasks.count == 1 && [dl_tasks[0]->key isEqualToString:@"5555555555555555_b"]);
+    NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
+    pso_user_record("C\t6666666666666666_b\n");   // new row
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    NSString *dl_user_out = [NSString stringWithContentsOfFile:dl_user encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record deduplicates against downloaded pso_manifest.tsv.gz", 1, [dl_user_out isEqualToString:@"C\t6666666666666666_b\n"]);
+    unsetenv("DM_SAVE");
+
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;

@@ -4,10 +4,10 @@ gate OBS_UE_MALLOC on each, and the host gives the object its own allocator's vt
 pools (74 of 512 MB), which an iPhone cannot give.
 
 The chain, each link unique or nothing is cut:
-- the allocator's name, the UTF-16 string "Binned3" (TEXT("Binned3"); it starts a string), in ro;
+- the allocator's name, the UTF-8 or UTF-16 string "Binned3" (TEXT("Binned3"); it starts a string), in ro;
 - its getter, GetDescriptiveName: adrp x0 + add x0 of the string, then ret;
 - the one data word holding the getter (the module's relative relocations applied), a slot of the vtable: the slots run back to a zero offset to top and either no RTTI or
-  the typeinfo for FMallocBinned3. The getter's slot number names the slot layout: 19 for Unreal Engine 4.26 and 4.27, 22 for UE 5, 26 for UE 5.5 / 5.6 (hle_uemalloc.c);
+  the typeinfo for FMallocBinned3. The getter's slot number names the slot layout in hle_uemalloc.c;
   any other stops the chain with a [RED] line;
 - the constructor: the one function other than the vtable's two destructors that stores the vtable's address (adrp + add, then str to [xN]);
 - its call sites, each a bl (no b to it): x0 there is the object, already made (GCreateMalloc mallocs it, or a bss object in nninitStartup). DRAGON BALL Sparking! ZERO (UE 5.1) has two,
@@ -18,8 +18,8 @@ registered cuts. Unreal Engine 3 (Batman: Arkham Knight) inlines the constructor
 Usage on its own: ue_malloc.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
-LAYOUTS = {17: 'Unreal Engine 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
-NAME = 'Binned3'.encode('utf-16-le') + b'\0\0'
+LAYOUTS = {17: 'Unreal Engine 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5',
+           23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
 
@@ -39,13 +39,15 @@ def find(img, text_end, ro_off, data_off):
     """(call sites, vtable, the getter's slot, reason) when the chain holds; (None, None, None, why not) otherwise, with why starting '[RED] ' when the allocator is there but cannot
     be replaced (its pools would take the address space)"""
     word = lambda a: struct.unpack_from('<I', img, a)[0]
-    s = -1; names = []
-    while True:
-        s = img.find(NAME, s + 1, data_off)
-        if s < 0: break
-        if s >= ro_off and s % 2 == 0 and (s == ro_off or img[s - 2:s] == b'\0\0'): names.append(s)
+    names = []
+    for encoding, width in (('utf-8', 1), ('utf-16-le', 2)):
+        name = 'Binned3\0'.encode(encoding)
+        s = img.find(name, ro_off, data_off)
+        while s >= 0:
+            if s % width == 0 and (s == ro_off or img[s - width:s] == b'\0' * width): names.append(s)
+            s = img.find(name, s + 1, data_off)
     if not names: return None, None, None, 'no FMallocBinned3 name'
-    if len(names) > 1: return None, None, None, f'[RED] {len(names)} FMallocBinned3 names: ' + ', '.join(f'{x:#x}' for x in names)
+    if len(names) > 1: return None, None, None, f'[RED] {len(names)} FMallocBinned3 names: ' + ', '.join(f'{x:#x}' for x in sorted(names))
     s = names[0]
     tail = struct.pack('<II', 0x91000000 | (s & 0xFFF) << 10, RET)   # add x0, x0, #lo; ret
     getters, a = [], -1

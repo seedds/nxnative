@@ -15175,7 +15175,7 @@ static NSArray<NSString *> *warm_paths(const char *e) {
     // A profile without a bundled seed list still warms what this device recorded: returning here left pso_user.tsv growing at every start and never read, and the
     // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
     if (seed && [NSFileManager.defaultManager fileExistsAtPath:seed]) [all addObject:seed];
-    else MLOG("[RED] pipeline prewarm: seed list does not exist: %s", seed ? seed.UTF8String : "(no shader map)");
+    else MLOG("pipeline prewarm: no bundled seed list: %s", seed ? seed.UTF8String : "(no shader map)");
     NSString *user = pso_user_path();
     if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
     else MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");

@@ -300,6 +300,10 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     case InstName.Shfl:
                         context.SetUsedFeature(FeatureFlags.Shuffle);
                         break;
+                    case InstName.Sam:
+                    case InstName.Ram:
+                        context.SetUsedFeature(FeatureFlags.SampleMask);
+                        break;
                     case InstName.S2r:
                         SetDirectCbeUses(definitions, context, new InstS2r(opCode).SReg);
                         break;

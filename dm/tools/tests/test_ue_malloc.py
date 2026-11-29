@@ -20,9 +20,11 @@ def put(img, at, *words): struct.pack_into('<' + 'I' * len(words), img, at, *wor
 def store_vt(at): return [ADRP(8, at, VT), ADDI(8, 8, VT & 0xfff), STRX(8, 0), RET]   # the vtable into [x0]
 
 
-def image(slot=19, calls=1, relocated=False, name=True):
+def image(slot=19, calls=1, relocated=False, name=True, encoding='utf-16-le'):
     img = bytearray(END)
-    if name: img[NAME:NAME + 16] = 'Binned3'.encode('utf-16-le') + b'\0\0'
+    if name:
+        literal = 'Binned3\0'.encode(encoding)
+        img[NAME:NAME + len(literal)] = literal
     put(img, GETTER, ADRP(0, GETTER, NAME), ADDI(0, 0, NAME & 0xfff), RET)
     for f in (DTOR0, DTOR1, CTOR): put(img, f, *store_vt(f))
     put(img, STUB, RET)
@@ -52,6 +54,24 @@ class FindTest(unittest.TestCase):
     def test_found_through_relocations(self):
         call, vt, slot, why = find(image(slot=26, relocated=True))
         self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 26), why)
+
+    def test_found_with_utf8_name_and_slot_23(self):
+        img = image(slot=23, relocated=True, encoding='utf-8')
+        img[NAME - 2:NAME] = b'.\0'  # only the preceding byte needs to be zero
+        call, vt, slot, why = find(img)
+        self.assertEqual((call, vt, slot), ((CALLER + 4,), VT, 23), why)
+
+    def test_utf8_suffix_is_not_a_name(self):
+        img = image(encoding='utf-8')
+        img[NAME - 1] = ord('x')
+        self.assertIsNone(find(img)[0])
+
+    def test_names_in_both_encodings_are_ambiguous(self):
+        img = image()
+        img[NAME + 0x21:NAME + 0x29] = b'Binned3\0'
+        call, _, _, why = find(img)
+        self.assertIsNone(call)
+        self.assertIn('[RED] 2 FMallocBinned3 names', why)
 
     def test_rtti_must_name_the_binned_allocator(self):
         img = image(slot=26, relocated=True)

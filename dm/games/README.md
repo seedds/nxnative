@@ -200,6 +200,9 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Night in the Woods](0100921006A04000/README.md) | `0100921006A04000` | 1.0.2 | 3.5.2 | Unity 5.6.4p1 IL2CPP, FMOD | NVN | — |
 | [Nintendo Switch 2 Welcome Tour](040057C02159A000/README.md) | `040057C02159A000` | v262144 (Switch 2) | 20.5.29 (Ounce) | NintendoWare Bezel Engine 2.16.0 | NVN2 | — |
 | [Nintendo Switch Sports Resort](04008E001F098000/README.md) | `04008E001F098000` | v65536 (Switch 2) | 22.2.10 (Ounce) | sead / agl / gsys, Havok | NVN2 | — |
+| [NINJA GAIDEN Σ](0100E2F014F46000/README.md) | `0100E2F014F46000` | 1.0.4 (Mac) | 10.9.0 | Team NINJA's engine | NVN | — |
+| [NINJA GAIDEN Σ2](0100696014F4A000/README.md) | `0100696014F4A000` | 1.0.2 (Mac) | 10.9.0 | Team NINJA's engine | NVN | — |
+| [NINJA GAIDEN 3: Razor's Edge](01002AF014F4C000/README.md) | `01002AF014F4C000` | 1.0.1 (Mac) | 10.4.1 | Team NINJA's engine | NVN | — |
 | [Oceanhorn: Monster of Uncharted Seas](01007D7001D0E000/README.md) | `01007D7001D0E000` | 1.0.1 | 3.7.0 | Cornfox & Bros.' engine | NVN | — |
 | [Oceanhorn 2: Knights of the Lost Realm](01006CB010840000/README.md) | `01006CB010840000` | 1.1 | 10.4.1 | Unreal Engine 4.24 | NVN | [60 fps target](01006CB010840000/README.md#frame-rate) |
 | [OCTOPATH TRAVELER](010057D006492000/README.md) | `010057D006492000` | 1.0.5 | 3.5.1 | Unreal Engine 4.18 | NVN | 60 fps target |

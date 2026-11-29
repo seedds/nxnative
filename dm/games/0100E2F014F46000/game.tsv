@@ -1,0 +1,43 @@
+# Game profile of NINJA GAIDEN Σ (Switch, update v262144 = 1.0.4).
+# Boots on the Mac through the Koei Tecmo logo and the stormy ocean title scene at 60 fps with sound,
+# 0 [RED] lines, ~913 MB resident and ~348 MB Metal allocated; gameplay beyond the title and iOS are untested.
+# Format: see dm/games/README.md
+# Team NINJA's engine on NVN, SDK 10.9.0. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: databin (2.47 GB, 6,515 zlib-compressed entries, 17 tdpack shader archives) + patchbin (4.6 MB, 26 entries)
+# plus loose .kno BGM and .mp4 movies. 1,296 GLSLC shaders (13 in main, 1,283 in databin tdpack entries).
+
+# ---- Identity ----
+title_id	0100E2F014F46000
+program_id	0100E2F014F46000
+
+# ---- App ----
+name	NINJA GAIDEN Σ
+ipa	NinjaGaiden.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=2c25898ac240e8146d940a71b9bbb2bc	subsdk0=84ad6bbd7473bf736132f417dc2e3932	sdk=9d4d47cf4d5162676ff65e81607d37aa
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	databin/databin
+zip_store	.mp4:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): nninitStartup sets a heap of the pool - used memory (3.14 GB).
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game sets nvnDeviceSetDepthMode near=0 (log: [nvn-mtl] depth mode: near=0, vertex shaders use the main0_z entry).
+depth_mode	zero
+
+# ---- Shader split (shader_split.py; GLSLC outputs in main and databin tdpack entries) ----
+shader_groups	/databin/=databin /patchbin/=patchbin
+shader_note	NINJA GAIDEN Σ shaders

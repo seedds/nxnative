@@ -1,0 +1,43 @@
+# Game profile of NINJA GAIDEN 3: Razor's Edge (Switch, update v65536 = 1.0.1).
+# Boots on the Mac through the logos, opening movie and stormy ocean title scene with sound and 0 [RED] lines;
+# gameplay beyond the title and iOS are untested.
+# Format: see dm/games/README.md
+# Team NINJA's engine on NVN, SDK 10.4.1. Modules main + subsdk0 (NintendoSDK_movie) + sdk.
+# RomFS: databin (2.56 GB) + patchbin (1.1 MB) + .xws streams + .mp4 movies.
+# 1,179 GLSLC shaders (873 in main, 306 in databin).
+
+# ---- Identity ----
+title_id	01002AF014F4C000
+program_id	01002AF014F4C000
+
+# ---- App ----
+name	NINJA GAIDEN 3: Razor's Edge
+ipa	NinjaGaiden3RazorsEdge.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=f20fdc280af01cbe4397ffec8c491bec	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 = NintendoSDK_movie)
+modules	main subsdk0 sdk
+romfs_marker	databin/databin
+zip_store	.mp4:.xws:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (META +0x14 = 0): nninitStartup sets a heap of the pool - used memory.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game sets nvnDeviceSetDepthMode near=0 (log: [nvn-mtl] depth mode: near=0, vertex shaders use the main0_z entry).
+depth_mode	zero
+
+# ---- Shader split (shader_split.py; GLSLC outputs in main and databin) ----
+shader_groups	/databin/=databin /patchbin/=patchbin
+shader_note	NINJA GAIDEN 3: Razor's Edge shaders

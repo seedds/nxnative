@@ -31,3 +31,7 @@ sys_resource	0x0
 # ---- Shader split ----
 shader_groups	/Effect/=effect /Layout/=layout
 shader_note	Tomodachi Life: Living the Dream shaders
+
+# ---- Frame rate ----
+# The game's interval controller takes the host frame step so simulation follows the present cadence.
+fps_target	60

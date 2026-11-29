@@ -826,6 +826,73 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             self.assertEqual(env['DM_GAMES_DIR'], str(g.profile_dir(tree).parent))
             self.assertEqual(env['DM_GAMES_FIRST'], '1')
 
+    def test_derived_profile_omits_linked_patches_across_revisions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (build / 'profile' / f'{gid}.derived.key').write_text('key\n')
+            checkout = root / 'checkout/dm/games' / gid; checkout.mkdir(parents=True)
+            (checkout / 'patches.py').write_text("CUTS = {'checkout': []}\n")
+            (own / 'patches.py').symlink_to(checkout / 'patches.py')   # as derive_profile(shader_only) links it
+
+            # Two distinct revision trees with identical patches.py bytes share the content-keyed
+            # profile directory without leaking a symlink from rev1 into rev2 (which would make
+            # rev2's patch_nso.py see duplicate CUTS across distinct realpaths).
+            rev1 = NS(path=root / 'rev1', id='rev1')
+            rev2 = NS(path=root / 'rev2', id='rev2')
+            bare = NS(path=root / 'bare', id='bare')
+            for tree in (rev1, rev2):
+                p = tree.path / 'dm/games' / gid; p.mkdir(parents=True)
+                (p / 'patches.py').write_text("CUTS = {'same': []}\n")
+            (bare.path / 'dm/games' / gid).mkdir(parents=True)
+
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1, p2, pb = g.profile_dir(rev1), g.profile_dir(rev2), g.profile_dir(bare)
+            self.assertEqual(p1, p2)
+            self.assertEqual(p1, pb)
+            for prof in (p1, p2, pb):
+                self.assertFalse((prof / 'patches.py').exists())
+                self.assertFalse((prof / 'patches.py').is_symlink())
+                self.assertEqual((prof / 'game.tsv').read_text(), 'depth_mode\tgl\n')
+            # Each revision's patch_nso.py still sees only its own dm/games/<id>/patches.py (and none in DM_GAMES_DIR).
+            for tree, expected in ((rev1, [rev1.path / 'dm/games' / gid / 'patches.py']),
+                                   (rev2, [rev2.path / 'dm/games' / gid / 'patches.py']),
+                                   (bare, [])):
+                dm_dir = Path(g.env(tree)['DM_GAMES_DIR'])
+                seen = sorted((tree.path / 'dm/games').glob('*/patches.py')) + sorted(dm_dir.glob('*/patches.py'))
+                self.assertEqual([os.path.realpath(p) for p in seen], [os.path.realpath(p) for p in expected])
+            # Rewriter cache keys still distinguish revisions whose dm/games/<id>/patches.py differs.
+            self.assertEqual(regress.rewriter_key(rev1), regress.rewriter_key(rev2))
+            self.assertNotEqual(regress.rewriter_key(rev1), regress.rewriter_key(bare))
+
+            # A dangling symlink in the build's derived profile is also ignored rather than crashing copytree.
+            (own / 'patches.py').unlink()
+            (own / 'patches.py').symlink_to(root / 'missing/patches.py')
+            (own / 'game.tsv').write_text('depth_mode\tzero\n')
+            dangling = g.profile_dir(rev1)
+            self.assertNotEqual(dangling, p1)
+            self.assertFalse((dangling / 'patches.py').exists())
+            self.assertFalse((dangling / 'patches.py').is_symlink())
+            self.assertEqual((dangling / 'game.tsv').read_text(), 'depth_mode\tzero\n')
+
+    def test_provisional_profile_keeps_regular_patches_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (own / 'patches.py').write_text("CUTS = {'prov1': []}\n")
+            tree = NS(path=root / 'rev', id='rev')
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1 = g.profile_dir(tree)
+            self.assertTrue((p1 / 'patches.py').is_file())
+            self.assertFalse((p1 / 'patches.py').is_symlink())
+            self.assertEqual((p1 / 'patches.py').read_text(), "CUTS = {'prov1': []}\n")
+            (own / 'patches.py').write_text("CUTS = {'prov2': []}\n")
+            p2 = g.profile_dir(tree)
+            self.assertNotEqual(p1, p2)
+            self.assertEqual((p2 / 'patches.py').read_text(), "CUTS = {'prov2': []}\n")
+
     def test_vk_roots_include_runtime_capture(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); build = root / ('0' * 16 + '_build')

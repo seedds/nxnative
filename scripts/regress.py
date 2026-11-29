@@ -291,6 +291,12 @@ class Game:
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
             # the same inputs, so the comparison is of the chains alone
             src = REPO / 'dm/games' / self.id
+        # A derived profile (build_ipa_from_nsp.py derive_profile, shader_only) symlinks patches.py to the checkout's profile so patch_nso.py deduplicates it by realpath.
+        # Copying that link turns it into a regular file claiming the same builds twice (and leaks the checkout's cuts into other revisions); linking it to tree's patches.py
+        # inside a content-keyed profiles/<key> cache would leak the first tree's path into a second tree with identical patch bytes. Omit the symlink from the copy: patch_nso.py
+        # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py.
+        skip = {VALIDATED}
+        if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
         extra = []
         if getattr(self, 'kind', None) == 'nvn' and not (src / 'shader_map.tsv').is_file():
             own = self.build / 'profile' / self.id
@@ -299,9 +305,9 @@ class Game:
             else:
                 # An older build needs this revision's reader to generate the tables in dst.
                 extra = tool_inputs.shader_split_files(tree.path)
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
+        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
         if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
 

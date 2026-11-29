@@ -63,6 +63,33 @@ def spirv_with_bindings(bindings):
     return struct.pack(f'<{len(words)}I', *words)
 
 
+class UcfbShaders(unittest.TestCase):
+    def test_finds_size_delimited_modules_in_core_and_launcher(self):
+        def chunk(tag, data):
+            return struct.pack('<4sI', tag, len(data)) + data + bytes(-len(data) % 4)
+
+        def shader(tag, data):
+            return chunk(tag, struct.pack('<I', len(data)) + data)
+
+        vertex = spirv_with_bindings([(1, 0, 3)])
+        fragment = spirv_with_bindings([(1, 0, 4)])
+        bad_length = struct.pack('<I', len(vertex) + 4) + vertex
+        overrun = vertex + struct.pack('<I', (8 << 16) | 71)
+        stages = chunk(b'VSP_', chunk(b'VS__', bad_length) + shader(b'VS__', vertex) + shader(b'VS__', overrun))
+        stages += chunk(b'PSP_', shader(b'PS__', fragment))
+        level = chunk(b'ucfb', chunk(b'SHDR', chunk(b'RTYP', b'ui\0') + chunk(b'PIPE', stages)))
+        launcher = chunk(b'ucfb', chunk(b'BIN_', chunk(b'NAME', b'ui\0') + chunk(b'BIN_', level + b'\0\0')))
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'a.lvl').write_bytes(level)
+            (root / 'b.lvl').write_bytes(launcher)
+            (root / 'c.lvl').write_bytes(level[:-8])
+            (root / 'd.lvl').write_bytes(chunk(b'ucfb', chunk(b'tex_', shader(b'VS__', vertex))))
+            self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
+            self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
+
+
 def translate_file(path, tmp):
     data = Path(path).read_bytes()
     key = hashlib.sha256(data).hexdigest()[:16]

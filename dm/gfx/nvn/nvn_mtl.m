@@ -8865,7 +8865,7 @@ static void pso_user_record(const char *fmt, ...) {
         NSString *seed = pso_manifest_seed_path(), *dl = pso_manifest_downloaded_path(), *user = pso_user_path();
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
         if (seed) [paths addObject:seed];
-        if (dl && ![dl isEqualToString:seed]) [paths addObject:dl];
+        if (dl && (!seed || ![dl isEqualToString:seed])) [paths addObject:dl];
         if (user) [paths addObject:user];
         for (NSString *path in paths) { NSString *txt = pso_manifest_read(path);
             for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [g_pso_user_seen addObject:old]; }
@@ -15222,7 +15222,7 @@ static NSArray<NSString *> *warm_paths(const char *e) {
     // A profile without a bundled seed list still warms what this device downloaded or recorded: returning here left pso_user.tsv growing at every start and never read, and the
     // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
     int has_seed = seed && [NSFileManager.defaultManager fileExistsAtPath:seed];
-    int has_dl = dl && ![dl isEqualToString:seed] && [NSFileManager.defaultManager fileExistsAtPath:dl];
+    int has_dl = dl && (!seed || ![dl isEqualToString:seed]) && [NSFileManager.defaultManager fileExistsAtPath:dl];
     if (has_seed) [all addObject:seed];
     if (has_dl) [all addObject:dl];
     if (!has_seed && !has_dl) MLOG("pipeline prewarm: no bundled seed list: %s", seed ? seed.UTF8String : "(no shader map)");

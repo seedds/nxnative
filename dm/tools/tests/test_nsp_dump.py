@@ -22,7 +22,7 @@ import romfs_image
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
-nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
+nsp.__dict__.update(pg=profile_guess, nacp=nacp)   # main sets them
 pack_dump = nsp.pack_dump
 
 TID = 0x040074A01BF12000   # a game with a profile in dm/games, whose registered version is an update

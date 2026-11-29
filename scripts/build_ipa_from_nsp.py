@@ -3113,9 +3113,73 @@ def shader_regressions(py, repo, lib_dir, chain, logs):
                      'ALLOW_SHADER_REGRESSIONS = True (--allow-shader-regressions) packs the app without those shaders')
 
 
-def layer_root_inputs(roots, dlc_roms, provisional):
-    """Fingerprint inputs for Vulkan/GL shader roots: pinned base roots (tree unless provisional) plus optional DLC roots."""
-    return [('stat' if provisional else 'tree', r) if rfs.isdir(r) else ('files', [r]) for r in roots] + dlc_inputs(dlc_roms)
+SPIRV_MAGIC = b'\x03\x02\x23\x07'
+BGFX_MATERIAL_MAGIC = struct.pack('<Q', 0x0A11DA1A)
+GL_SHADER_EXTS = ('.vert', '.frag', '.glsl', '.vs', '.fs')
+
+
+def _load_mvgl(repo):
+    path = Path(repo) / 'dm/gfx/tools/mvgl.py'
+    spec = importlib.util.spec_from_file_location('_dm_mvgl', path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def layer_shader_content(root, api, repo=None):
+    """Content-sensitive digest of shader inputs inside a loose directory (relative path + bytes),
+    scoped to the inputs vk_shaders.py or gl_shaders.py read so non-shader assets and audio archives are not hashed."""
+    h = hashlib.sha256()
+    mvgl_mod = None
+    for rel, _ in files_under(root):
+        p = os.path.join(os.fspath(root), rel)
+        low = rel.lower()
+        if api == 'vk':
+            try:
+                with open(p, 'rb') as f:
+                    head = f.read(8)
+                    if not (head.startswith(SPIRV_MAGIC) or head == BGFX_MATERIAL_MAGIC): continue
+                    fh = hashlib.sha256(head)
+                    while chunk := f.read(1 << 20): fh.update(chunk)
+            except OSError:
+                h.update(f'err\0{rel}\0'.encode())
+            else:
+                h.update(f'vk\0{rel}\0'.encode()); h.update(fh.digest())
+        elif api == 'gl':
+            if low.endswith(GL_SHADER_EXTS):
+                try:
+                    fh = hashlib.sha256()
+                    with open(p, 'rb') as f:
+                        while chunk := f.read(1 << 20): fh.update(chunk)
+                except OSError:
+                    h.update(f'err\0{rel}\0'.encode())
+                else:
+                    h.update(f'gl\0{rel}\0'.encode()); h.update(fh.digest())
+            elif low.endswith('.mvgl') and repo is not None:
+                if mvgl_mod is None: mvgl_mod = _load_mvgl(repo)
+                try: a = mvgl_mod.Archive(p)
+                except (OSError, ValueError): continue
+                for nm in sorted(a.files):
+                    if not nm.endswith('.shad'): continue
+                    h.update(f'mvgl\0{rel}\0{nm}\0'.encode())
+                    h.update(hashlib.sha256(a.read(nm)).digest())
+    return h.hexdigest()
+
+
+def layer_root_inputs(roots, dlc_roms, provisional, api=None, repo=None):
+    """Fingerprint inputs for Vulkan/GL shader roots: packed base images include physical file identity (as dlc_inputs does),
+    loose roots and captures include a content-sensitive shader digest alongside tree/stat, explicit files stay content-keyed."""
+    out = []
+    for r in roots:
+        if rfs.isdir(r):
+            out.append(('stat' if provisional else 'tree', r))
+            if os.path.isfile(r):
+                out.append(('romfs-image', romfs_image.file_identity(r)))
+            elif api in ('vk', 'gl'):
+                out.append(('shader-content', api, layer_shader_content(r, api, repo)))
+        else:
+            out.append(('files', [r]))
+    return out + dlc_inputs(dlc_roms)
 
 
 def layer_shaders(py, repo, api, name, roots, sh, key, logs, env, mac, options=(), mac_out=None):
@@ -3164,7 +3228,7 @@ def build_vk_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
     """A Vulkan game's SPIR-V shaders (roots: the RomFS, NSO, and a run-time capture folder; dlc_roms: optional DLC roots) → one Metal library each for the Mac (sh/vk/) and the iPhone (sh/ios/vk/, what build_ipa.sh takes from MSL_IOS;
     not with mac), replacing the NVN split and chain build (layer_shaders). Reused when the roots (paths and sizes), DLC roots, the tools, the profile and the compilers are as at the last successful run (reuse False: never)"""
     PROG.stage('Vulkan shaders', step='checking the inputs')
-    key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional),
+    key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional, api='vk', repo=repo),
                       ('files', tool_files(repo)), ('files', profile_files(g)), *toolchain(repo, env), env=env) if reuse else None
     return layer_shaders(py, repo, 'vk', 'Vulkan', [*roots, *dlc_roms], sh, key, logs, env, mac)
 
@@ -3179,7 +3243,7 @@ def build_gl_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
     PROG.stage('GL shaders', step='checking the inputs')
     if not fixed: require_glslang(env)
     compiler = ('option', 'fixed-function') if fixed else ('cmd', ['glslangValidator', '--version'])
-    key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional), ('files', tool_files(repo)), ('files', profile_files(g)), *toolchain(repo, env),
+    key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional, api='gl', repo=repo), ('files', tool_files(repo)), ('files', profile_files(g)), *toolchain(repo, env),
                       compiler, env=env) if reuse else None
     return layer_shaders(py, repo, 'gl', 'GL', [*roots, *dlc_roms], sh, key, logs, env, mac, ('--fixed-function',) if fixed else (), mac_out=mac_out)
 

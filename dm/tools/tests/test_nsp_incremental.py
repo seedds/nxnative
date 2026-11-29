@@ -1463,6 +1463,140 @@ class LayerShaders(Base):
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
                     go([loose_dlc]); self.assertEqual(len(runs), 5)
 
+    def test_equal_length_registered_base_image_and_loose_capture_rebuild(self):
+        import romfs_image
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir(); runs = []
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            out = Path(cmd[-1]) / api
+            out.mkdir(parents=True, exist_ok=True)
+            (out / f'{api}_shaders.metallib').write_bytes(b'library')
+            (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\n'); runs.append(cmd)
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            cases = (
+                ('gl', nsp.build_gl_shaders, 'shaders/a.frag', b'#version 330\nvoid main(){int a=1;}\n', b'#version 330\nvoid main(){int b=2;}\n'),
+                ('vk', nsp.build_vk_shaders, 'shaders/a.spv', b'\x03\x02\x23\x07AAAA', b'\x03\x02\x23\x07BBBB'),
+            )
+            for api, build, rel, first, second in cases:
+                self.assertEqual(len(first), len(second))
+                with self.subTest(api=api):
+                    # 1. Registered packed base RomFS.img: equal-length replacement rebuilds once, then reuses
+                    src = self.tmp / f'{api}_base_src'; (src / 'shaders').mkdir(parents=True)
+                    (src / rel).write_bytes(first)
+                    img = self.tmp / f'{api}_RomFS.img'
+                    romfs_image.pack(src, img)
+                    sh_img = self.tmp / f'{api}-base-img'
+                    roots_img = [nsp.rfs.Path(img), self.ex / 'ExeFS/main']
+                    go_img = partial(build, sys.executable, REPO, roots_img, sh_img, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False)
+                    runs.clear()
+                    go_img(); self.assertEqual(len(runs), 1)
+                    key1 = (sh_img / f'{api}.key').read_text()
+                    go_img(); self.assertEqual(len(runs), 1)
+                    (src / rel).write_bytes(second)
+                    romfs_image.pack(src, img)
+                    go_img(); self.assertEqual(len(runs), 2)
+                    key2 = (sh_img / f'{api}.key').read_text()
+                    self.assertNotEqual(key1, key2)
+                    go_img(); self.assertEqual(len(runs), 2)
+
+                    # 2. Registered loose root + loose capture: timestamp-only touch reuses; same-size edit (even same mtime) rebuilds once
+                    loose = self.tmp / f'{api}_loose'; (loose / 'shaders').mkdir(parents=True)
+                    cap = self.tmp / f'{api}_cap'; cap.mkdir(parents=True)
+                    lp = loose / rel; lp.write_bytes(first)
+                    cp = cap / Path(rel).name; cp.write_bytes(first)
+                    sh_loose = self.tmp / f'{api}-loose-reg'
+                    roots_loose = [loose, self.ex / 'ExeFS/main', cap]
+                    go_loose = partial(build, sys.executable, REPO, roots_loose, sh_loose, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=False)
+                    runs.clear()
+                    go_loose(); self.assertEqual(len(runs), 1)
+                    self.redump(lp); self.redump(cp)
+                    go_loose(); self.assertEqual(len(runs), 1)   # timestamp-only touch with identical shader bytes reuses
+                    st_lp = lp.stat()
+                    lp.write_bytes(second)
+                    os.utime(lp, ns=(st_lp.st_atime_ns, st_lp.st_mtime_ns))
+                    go_loose(); self.assertEqual(len(runs), 2)   # same-size edit in loose root rebuilds once
+                    go_loose(); self.assertEqual(len(runs), 2)
+                    st_cp = cp.stat()
+                    cp.write_bytes(second)
+                    os.utime(cp, ns=(st_cp.st_atime_ns, st_cp.st_mtime_ns))
+                    go_loose(); self.assertEqual(len(runs), 3)   # same-size edit in loose capture rebuilds once
+                    go_loose(); self.assertEqual(len(runs), 3)
+
+                    # 3. Provisional loose root: timestamp touch still invalidates
+                    sh_prov = self.tmp / f'{api}-loose-prov'
+                    go_prov = partial(build, sys.executable, REPO, [loose], sh_prov, {'WORK': str(self.tmp), 'PATH': ''}, logs, g, mac=True, provisional=True)
+                    runs.clear()
+                    go_prov(); self.assertEqual(len(runs), 1)
+                    self.redump(lp)
+                    go_prov(); self.assertEqual(len(runs), 2)
+
+    def test_real_vulkan_stage_rebuilds_on_equal_length_base_image_edit(self):
+        import romfs_image, struct, vk_shaders as vs
+        def min_frag_spv(float_bits):
+            words = [
+                0x07230203, 0x00010000, 0, 11, 0,
+                (2 << 16) | 17, 1,
+                (3 << 16) | 14, 0, 1,
+                (6 << 16) | 15, 4, 1, 0x6E69616D, 0, 9,
+                (3 << 16) | 16, 1, 7,
+                (4 << 16) | 71, 9, 30, 0,
+                (2 << 16) | 19, 2,
+                (3 << 16) | 33, 3, 2,
+                (3 << 16) | 22, 4, 32,
+                (4 << 16) | 23, 5, 4, 4,
+                (4 << 16) | 43, 4, 6, float_bits,
+                (7 << 16) | 44, 5, 7, 6, 6, 6, 6,
+                (4 << 16) | 32, 8, 3, 5,
+                (4 << 16) | 59, 8, 9, 3,
+                (5 << 16) | 54, 2, 1, 0, 3,
+                (2 << 16) | 248, 10,
+                (3 << 16) | 62, 9, 7,
+                (1 << 16) | 253,
+                (1 << 16) | 56,
+            ]
+            return struct.pack(f'<{len(words)}I', *words)
+        spv1, spv2 = min_frag_spv(0x3E800000), min_frag_spv(0x3F400000)
+        self.assertEqual(len(spv1), len(spv2))
+        key1 = hashlib.sha256(spv1).hexdigest()[:16]
+        key2 = hashlib.sha256(spv2).hexdigest()[:16]
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        src = self.tmp / 'real_vk_src'; (src / 'shaders').mkdir(parents=True)
+        (src / 'shaders/s.spv').write_bytes(spv1)
+        img = self.tmp / 'real_vk_RomFS.img'
+        romfs_image.pack(src, img)
+        sh = self.tmp / 'real_vk_sh'
+        env = dict(os.environ, WORK=str(self.tmp))
+        calls = []
+        def run_vk(cmd, log, **kw):
+            calls.append(cmd)
+            def fake_metallib(msls, out_dir, sdk, extra):
+                Path(out_dir).mkdir(parents=True, exist_ok=True)
+                lib = Path(out_dir) / 'vk_shaders.metallib'
+                lib.write_bytes(b'MTLB')
+                return str(lib)
+            argv = [str(x) for x in cmd[1:]]
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(vs, 'metallib', side_effect=fake_metallib):
+                vs.main()
+            Path(log).write_text('macosx: 1\n')
+        with mock.patch.object(nsp, 'run', side_effect=run_vk), mock.patch.object(nsp, 'toolchain', return_value=()):
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 1)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key1, tsv); self.assertNotIn(key2, tsv)
+            (src / 'shaders/s.spv').write_bytes(spv2)
+            romfs_image.pack(src, img)
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)
+            tsv = (sh / 'vk/vk_shaders.tsv').read_text()
+            self.assertIn(key2, tsv); self.assertNotIn(key1, tsv)
+            nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
+            self.assertEqual(len(calls), 2)   # unchanged run reuses
+
 
 class MacApp(Base):
     def test_packer_reports_reuse_and_first_pack_steps(self):

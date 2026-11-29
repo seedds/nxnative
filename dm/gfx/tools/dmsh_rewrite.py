@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -1003,6 +1003,43 @@ static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm
 %s}
 '''
 BLEND_ZERO_PARAM = f'constant dm_blend_state& dm_blend [[buffer({abi.BLEND_BUFFER})]]'
+
+
+# A discarded path writes no outputs. Maxwell's KIL kills the fragment and the program goes on; games follow it with a branch to the end, and the translator writes that as the
+# same condition again around `out.<member> = ...; return out;`, the members being whatever the registers held (zeroed under the condition). Nothing of that is ever written, the
+# fragment being discarded, but it is not free on every GPU: on an M2 Pro (applegpu_g14s, macOS 27.2) Mario + Rabbids Sparks of Hope's wet-ground box decal (5a384a75f082fbf0,
+# three box tests of that shape) painted blocks of green and black around its box. The same source is right at -O0, and right at -O1 once those returns return out as it stands;
+# zero-initialized locals (spirv-cross --force-zero-initialized-variables) and safe math change nothing, and the AIR of both forms branches to the end after the discard, so it is the
+# GPU's compiler that mishandles a computed return value on a discarded path (docs/reference/shaders.md, A discarded path that writes its outputs). So such a return keeps its
+# place and its condition, and loses its output writes and its blend guard: control flow, and with it what the other fragments of the quad get for their derivatives, is as it was
+_DISCARD_IF = re.compile(r'^([ \t]*)if \((!?_\d+)\)\n\1\{\n\1    discard_fragment\(\);\n\1\}\n', re.M)
+_OUT_WRITE = re.compile(r'out\.\w+(?:\.[xyzw]{1,4})? = [^;=\n]*;')
+
+
+def _discard_outputs(body):   # main0's body → (the body, the number of discarded returns that lost their writes)
+    k, pos = 0, 0
+    while True:
+        m = _DISCARD_IF.search(body, pos)
+        if not m: return body, k
+        pos = m.end(); cond = m.group(2)
+        if len(re.findall(r'\b%s = ' % re.escape(cond.lstrip('!')), body)) != 1: continue   # a condition assigned once: it is still the discard's where the return tests it
+        r = re.compile(r'^([ \t]*)if \(%s\)\n\1\{\n((?:\1    [^\n]*\n)+?)\1    return out;\n\1\}\n' % re.escape(cond), re.M).search(body, pos)
+        if not r: continue
+        ind = r.group(1) + '    '; lines = r.group(2).split('\n')[:-1]
+        if not all(_OUT_WRITE.fullmatch(ln[len(ind):]) or ln[len(ind):] == 'dm_blend0(out, dm_blend);' for ln in lines): continue   # anything else there is kept as it is
+        body = body[:r.start(2)] + body[r.end(2):]; k += 1
+
+
+def discard_outputs(msl):
+    """→ (msl whose returns under a condition that discarded write no outputs, the number of such returns). In main0, for each `if (c) { discard_fragment(); }` whose condition is a
+    temporary assigned once, the next `if (c) { out.<member> = ...; [dm_blend0(out, dm_blend);] return out; }` becomes `if (c) { return out; }`. Unchanged (0) when main0 has no
+    such pair, is not of a shape dmsh_side.entry knows, or has its body shared already; a return block holding anything but output writes and the blend guard is left as it is"""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e: return msl, 0
+    body, k = _discard_outputs(msl[e['head']:e['end']])
+    return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
 def blend_zero(msl):

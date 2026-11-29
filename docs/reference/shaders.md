@@ -2970,6 +2970,28 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md): 336 compute shaders, among them `26166d37ed56d6bb` and `3bc957e2739551e7`, dispatched at the title.
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_ampere_mem.py Sured64 WideAtomics`; `test_image_atomic_bounds.py` (the source-size gate).
 
+### A discarded path that writes its outputs
+
+- **Symptom:** blocks of bright green and black on the ground around a decal, which bloom spreads into a flickering glow; in cutscenes a mosaic of scene pieces over the same area. The G-buffer is clean, the garbage is in the lit scene target, and it goes when the decal's pixel shader is skipped (`DM_NVN_SKIP_FS`). No `[RED]` line.
+- **Cause:** not known to the bottom; a fault of the GPU's compiler on `applegpu_g14s`, as far as the comparisons below go. Maxwell's `KIL` kills the fragment and the program goes on; the game follows each `KIL` with a branch to the end, 29 to 50 lines of the translated source later and with no texture access between. The translator writes that as the discard's condition again around `out.<member> = <register>; return out;`, the registers having been zeroed under the same condition. Nothing a discarded fragment returns is written, yet with those writes there the pixels around the decal's box come out as garbage on an M2 Pro. The stencil, the linear depth, the instance buffer rows and the scene copy the shader reads were each read back and were right, as was its result where it does not discard.
+- **What the comparisons say** (one pixel shader, `5a384a75f082fbf0`, replaced through `DM_MSL_DIR`; a scripted walk of 12 screenshots from the same save, counted by their bright green pixels, so a faint block is not counted and the walk's path varies a little between runs):
+
+  | Variant | Screenshots with the blocks |
+  |---|---|
+  | source as built, `-O1` (the control) | 5 of 12; all 12 of a run that stood at its start behind a prompt |
+  | `spirv-cross --force-zero-initialized-variables` (three locals, each assigned on both sides of a later branch) | 9 of 12 |
+  | `-fmetal-math-mode=safe` | 7 of 12 |
+  | no `dm_blend0` on the discarded returns | 8 of 12 |
+  | **source as built, `-O0`** | **0 of 12** |
+  | **the discarded returns return `out` as it stands** (this fix) | **0 of 12** |
+  | `return out;` right after each `discard_fragment();` | 0 of 12 |
+
+  The source is right unoptimized, so it is not what the source says. The AIR of the control and of the fix both branch to the end after each discard; they differ in what the discarded path hands to the return's phi, a value computed through `dm_blend0` in the control and `zeroinitializer` in the fix. The shader has no store after a discard, no loop and no `switch`; its one implicit-LOD sample and its six `dfdx` / `dfdy` come after the last discarded return in every variant.
+- **Fix:** general (`chain`-bound), `discard_outputs` in `dmsh_rewrite.py`, after `blend_zero`. For each `if (c) { discard_fragment(); }` of main0 whose condition is a temporary assigned once, the next `if (c) { out.<member> = ...; [dm_blend0(out, dm_blend);] return out; }` becomes `if (c) { return out; }`. Nothing is inserted and no return moves, so control flow, and what the quad's other fragments get for their derivatives, is as it was. A return block holding anything but output writes and the blend guard, a condition assigned more than once, and every discard not written as that block are left as they are.
+- **Check:** `dm/gfx/tests/test_dmsh_discard_outputs.py` (the rewrite, after `blend_zero` and after `frag_z_snap`'s leading statement, the shapes it leaves, each text through Metal's compiler). In the game: the table above, an M2 Pro (macOS 27.2), an app of chain `a05cb08bf288` with the one library replaced and `DM_PSO_ARCHIVE=off`.
+- **Open:** another GPU and a build made whole with this chain have not been run; nor has the fault been reduced to a Metal test of its own.
+- **Found on:** [Mario + Rabbids Sparks of Hope](../../dm/games/0100317013770000/README.md) (1.6.2225577), Beacon Town in the rain. 735 of its 2,599 pixel shaders have such a return (1,219 returns).
+
 ### Reads past a uniform binding's size
 
 - **Symptom:** the GPU hangs (Metal command-buffer timeouts, `GPU access revoked`, exit 70; on the Mac WindowServer can lose its watchdog check-in and the session restarts) or a draw reads garbage, where a shader reads a uniform slot further than the game bound it. No `[RED]` line.

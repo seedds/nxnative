@@ -1079,7 +1079,8 @@ static int bundle_mount_child(const char *save, const char *title, const char *c
 static int write_file_bytes(const char *path, const uint8_t *buf, size_t len) {
     FILE *f = fopen(path, "wb");
     if (!f) return -1;
-    int bad = (len && fwrite(buf, 1, len, f) != len) || fclose(f);
+    int bad = len && fwrite(buf, 1, len, f) != len;
+    if (fclose(f)) bad = 1;
     return bad ? -1 : 0;
 }
 static void read_error_preservation_cases(const char *folder) {
@@ -1107,7 +1108,13 @@ static void read_error_preservation_cases(const char *folder) {
     CHECK(!ss_pack(remote, TID, cf, &mr), "pack competing cloud save");
 
     uint8_t *valid = NULL; size_t valid_len = 0;
-    CHECK(!read_file_bytes(cf, &valid, &valid_len) && valid_len > HDR + ENT, "snapshot valid cloud bundle");
+    int snapshot_ok = !read_file_bytes(cf, &valid, &valid_len) && valid_len > HDR + ENT;
+    CHECK(snapshot_ok, "snapshot valid cloud bundle");
+    if (!snapshot_ok) {
+        free(valid);
+        rm_tree(root);
+        return;
+    }
 
     // 1. Direct ss_read outcomes: unavailable (fopen EIO, mid-read EIO, trailer fgetc EIO, unknown version) vs malformed (truncation, digest)
     fail_bundle_suffix = "/save.dmsync";

@@ -38,7 +38,7 @@ Update 1.0.3 (`v196608`) over the base game, SDK 13.3.0. Valve's Source engine a
 
 ## Found on this game
 
-- [No audio input devices](../../../docs/reference/audio.md#no-audio-input-devices): `audio::AcquireAudioDeviceNotificationForInput` on the audio thread at start reached the `audren:u` service and aborted.
+- [No audio input devices](../../../docs/reference/audio.md#virtual-audio-input-streams-sdk-2122): `audio::AcquireAudioDeviceNotificationForInput` on the audio thread at start reached the `audren:u` service and aborted.
 - [NVN in NROs under an SDL main that names GL](../../../docs/reference/rendering.md#nvn-in-nros-under-an-sdl-main-that-names-gl): the survey now reads the NROs as the build does.
 - [A condition on a word the GPU writes](../../../docs/reference/rendering.md#a-condition-on-a-word-the-gpu-writes): NVIDIA's occlusion culling, a shader writes the operands.
 

@@ -998,40 +998,15 @@ def modules_for(tree, g, rewrite, jobs):
     shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
     if has_nro: shutil.copyfile(nro, tmp / 'nro.tsv')
     say(f'  {g.id}: rewriting {len(src)} modules with the rewriter of {tree.id}')
-    groups, todo, stop_sig = {}, list(src), signal.SIGTERM
     try:
-        while todo or groups:
-            while todo and len(groups) < jobs:
-                m = todo.pop(0); f = open(tmp / f'rewrite_{m}.log', 'w')
-                try:
-                    grp = proc_group.Group([sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m], env=mods, stdout=f, stderr=subprocess.STDOUT)
-                except BaseException:
-                    f.close(); raise
-                groups[m] = (grp, f)
-            for m in [m for m, (grp, _) in groups.items() if grp.p.poll() is not None]:
-                grp, f = groups[m]
-                if grp.p.returncode:
-                    raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {m} (see {tmp / f"rewrite_{m}.log"})')
-                groups.pop(m)
-                try:
-                    rc = grp.finish()
-                    if grp.stragglers:
-                        msg = f'[RED] patch_nso.py exited, but {proc_group.describe(grp.stragglers)} still ran {grp.drain:g} s later and was stopped: what it writes may be incomplete\n'
-                        os.write(f.fileno(), msg.encode())
-                except BaseException:
-                    groups[m] = (grp, f); raise
-                finally:
-                    if m not in groups: f.close()
-                if rc or grp.stragglers:
-                    raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {m} (see {tmp / f"rewrite_{m}.log"})')
-            if todo or groups: time.sleep(0.2)
-    except KeyboardInterrupt:
-        stop_sig = signal.SIGINT; raise
-    finally:
-        try:
-            proc_group.stop_all([grp for grp, _ in groups.values()], stop_sig)
-        finally:
-            for _, f in groups.values(): f.close()
+        proc_group.run_parallel(
+            src, jobs,
+            lambda m: [sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m],
+            lambda m: tmp / f'rewrite_{m}.log',
+            env=mods, tool='patch_nso.py',
+        )
+    except proc_group.ParallelError as e:
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {e.item} (see {e.log})') from None
     (tmp / '.done').write_text('')
     if dst.exists():
         if modules_complete(dst, src, has_nro):

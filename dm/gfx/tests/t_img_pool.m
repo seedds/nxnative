@@ -388,6 +388,15 @@ int main(void) { @autoreleasepool {
     submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
     CHECK(memory[READBACK_OFF + 0x4000] == 255, "NVN2 image pool writes a flagless compatible color texture");
     CHECK(!tex_made((const tex_t *)&compressed), "writable image pool skips compressed textures without materializing them");
+    os_unfair_lock_lock(&g_rmu);
+    nvn_rbind ro_float_pool = {.kind = NVN_RB_IMGP, .rw = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+    __unsafe_unretained id<MTLBuffer> ro_table = nil;
+    img_pool_gpu(&ro_float_pool, 0, &ro_table);
+    const uint32_t *ro_head = ro_table.contents;
+    const uint64_t *ro_slots = (const uint64_t *)((const uint8_t *)ro_head + DMSH_POOL_HEAD);
+    CHECK(ro_slots[341] == ro_slots[*ro_head], "read-only image pool maps compressed descriptors to the sink");
+    CHECK(!tex_made((const tex_t *)&compressed), "read-only image pool skips compressed textures without materializing them");
+    os_unfair_lock_unlock(&g_rmu);
     id<MTLTexture> bc = tex_mtl((const tex_t *)&compressed);
     CHECK(bc && !(bc.usage & MTLTextureUsageShaderWrite), "the compressed texture is resolved without shader write usage");
     CHECK(memory[READBACK_OFF + 0x6000] == 0x55, "a matching CPU-fed texture retains its unflushed contents");

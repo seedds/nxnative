@@ -4876,6 +4876,26 @@ static _Thread_local const void *t_rw_span;   // the dirty tracker's range of th
 static int run_written(const uint8_t *p, uint64_t n, uint64_t stamp) { return nvn_dirty_since_cached(&t_rw_span, p, n, stamp); }
 static int run_protect(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect(p, n); return 0; }
 int nvn_sparse_since(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp) { return vpt_walk(pool, a, n, gen, run_written, stamp); }
+// Diagnostic-only breakdown of why nvn_sparse_since returned dirty (DM_NVN_REUPLOADS=1): counts 4 KB guest pages mapped, remapped past gen, shadow-written, physically written, or untracked.
+int nvn_sparse_dirty_info(const void *pool, uint64_t a, uint64_t n, uint64_t gen, uint64_t stamp, uint32_t out[5]) {
+    memset(out, 0, 5 * sizeof *out);
+    pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a);
+    if (!v) { pthread_mutex_unlock(&g_vp_mu); return 0; }
+    uint64_t o = a - (uint64_t)(uintptr_t)v->base;
+    const void *span = NULL;
+    for (uint64_t at = o & ~0xFFFull; at < o + n && at < v->size; at += 0x1000) {
+        const vpte *e = vpt_get(v, at);
+        if (!e) { at |= (2u << 20) - 1; at -= 0xFFF; continue; }
+        if (gen != ~0ull && e->gen > gen) out[1]++;
+        if (!e->phys) continue;
+        out[0]++;
+        if (e->shadow) { if (e->wst > stamp) out[2]++; continue; }
+        if (!nvn_dirty_tracked(e->phys, 0x1000)) out[4]++;
+        else if (nvn_dirty_since_cached(&span, e->phys, 0x1000, stamp)) out[3]++;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return 1;
+}
 int nvn_sparse_mapped(const void *pool, uint64_t a, uint64_t n) {   // every page of [a, a+n) has memory behind it
     pthread_mutex_lock(&g_vp_mu); struct vpool *v = vpool_at(pool, a); int ok = v != NULL;
     for (uint64_t o = v ? (a - (uint64_t)(uintptr_t)v->base) & ~0xFFFull : 0, end = v ? a - (uint64_t)(uintptr_t)v->base + n : 0; ok && o < end; o += 0x1000) { const vpte *e = o < v->size ? vpt_get(v, o) : NULL; ok = e && e->phys; }

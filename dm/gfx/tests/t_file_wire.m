@@ -4,6 +4,8 @@
 // the guest's files"). Anonymous memory is not touched; mlock runs outside g_res_mu, so concurrent res_add callers racing on the same buffer balance their locks cleanly.
 #include "../nvn/nvn_mtl.m"
 #include <mach/mach_vm.h>
+static _Atomic int test_guest_file = 1;
+int dm_guest_file_active(void) { return atomic_load_explicit(&test_guest_file, memory_order_relaxed); }
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -91,7 +93,17 @@ int main(void) { @autoreleasepool {
     res_add(own); res_commit();
     CHECK("a buffer Metal allocated goes in as before", in_set(own));
 
-    res_remove(b); res_remove(b2); res_remove(b3); res_remove(b4); res_remove(ab); res_remove(own); res_commit();
+    // When guest memory is anonymous (DM_GUEST_FILE off), res_add skips the file-wiring VM walk altogether.
+    atomic_store_explicit(&test_guest_file, 0, memory_order_relaxed);
+    uint64_t fwire_before = g_fwire_n;
+    id<MTLBuffer> b5 = [g_dev newBufferWithBytesNoCopy:m length:n options:MTLResourceStorageModeShared deallocator:nil];
+    res_add(b5);
+    wired(m, n, &lo, &hi);
+    CHECK("res_add skips file_wire_prep when guest files are inactive", hi == 0 && g_fwire_n == fwire_before && in_set(b5));
+    res_commit();
+    atomic_store_explicit(&test_guest_file, 1, memory_order_relaxed);
+
+    res_remove(b); res_remove(b2); res_remove(b3); res_remove(b4); res_remove(b5); res_remove(ab); res_remove(own); res_commit();
     munmap(m, n); munmap(a, n); close(fd);
     printf("t_file_wire: %d checks, %d failed\n", checks, failed);
     return failed != 0;

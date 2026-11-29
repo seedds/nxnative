@@ -97,11 +97,15 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> outside = tex_mtl(&unrelated.t);
     CHECK("an unrelated texture upload leaves the copies pending", outside && g_cbgen == copy_gen);
     id<MTLTexture> kept = tex_mtl(&small[1].t), fresh = tex_mtl(&late.t);
+    uint64_t reups_after_copy = g_pkg_reuploads;
     CHECK("dependent GPU uploads submit one copy prefix", g_cbgen == copy_gen + 1);
     CHECK("same-submission copy completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
     CHECK("the unrelated upload keeps its texels", outside && same_texels(outside, &unrelated));
     CHECK("an uploaded texture read after a copy over it in the same submission shows the copy", kept && same_texels(kept, &moved[0]));
     CHECK("a new texture read after a copy over it in the same submission shows the copy", fresh && same_texels(fresh, &moved[1]));
+    mtl_sub_begin();
+    CHECK("next submission keeps copy-updated textures without re-uploading", tex_mtl(&small[1].t) == kept && tex_mtl(&late.t) == fresh && g_pkg_reuploads == reups_after_copy);
+    CHECK("clean follow-up submission completes", mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error());
 
     // Force the CPU fallback while the GPU is held behind an event. Committing the copy alone is insufficient: the CPU must wait before snapshotting its destination.
     upl cpu;

@@ -2732,10 +2732,34 @@ static void b2b_before_texture_upload(const tex_t *t) {
     sub_cut();
     g_b2b_cuts += g_cbgen != g_b2b_pending_gen;
 }
-void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
+// Geometry uploads in an open pass can feed vertex/index fetch from the source. Keep
+// the actual copies, in order, until the pass ends. Retain the resolved buffers
+// just as an encoded copy would if the guest retired its pool in the meantime.
+typedef struct {
+    uint64_t src, dst, size, so, dof;
+    id<MTLBuffer> from, to;
+} draw_copy;
+enum { DRAW_COPY_BYTES = 64 * 1024 };   // bound the index scan when the draw uses only a prefix of a vertex binding
+static draw_copy g_draw_copy[32];
+static int g_ndraw_copy;
+static uint64_t g_draw_copy_ib, g_draw_copy_pool_gen;
+static int draw_copy_defer(uint64_t src, uint64_t dst, uint64_t n);
+static void draw_copy_flush(void) {
+    int count = g_ndraw_copy;
+    g_ndraw_copy = 0;
+    for (int i = 0; i < count; i++) {
+        draw_copy *c = &g_draw_copy[i];
+        enc_b_copy_buffer(blit_buf(c->src, c->src + c->size, c->dst, c->dst + c->size), c->from, c->so, c->to, c->dof, c->size);
+        *c = (draw_copy){0};
+    }
+    enc_b_end(g_blit); g_blit = nil;
+}
+static void sub_copy(uint64_t src, uint64_t dst, uint64_t n, int replay) {
     if (!n) return;
     rc_copy(src,dst,n);
     pend_add(dst, n, 2); g_mdx_epoch++;
+    int forward = replay && enc_open() && draw_copy_defer(src, dst, n);
+    uint64_t gen = forward ? pool_gen_cur() : 0;
     void *sb, *db; uint64_t so, dof;
     if (!mtl_addr(src, n, &sb, &so) || !mtl_addr(dst, n, &db, &dof)) {
         void nvn_vpool_note(uint64_t, char *, size_t); char sn[256], dn[256]; nvn_vpool_note(src, sn, sizeof sn); nvn_vpool_note(dst, dn, sizeof dn);
@@ -2743,10 +2767,18 @@ void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) {
     }
     if (src != dst && src < dst + n && dst < src + n) { static int once;   // Metal leaves an overlapping copy undefined; seen only in Cuphead while its pool allocator gave out overlapping blocks (hle_nvn.c zcull_size)
         if (!once++) MLOG("[RED] buffer copy with overlapping source and destination (src %#llx dst %#llx, %llu bytes): the result is undefined", (unsigned long long)src, (unsigned long long)dst, (unsigned long long)n); }
+    if (forward && gen == pool_gen_cur() && (!g_ndraw_copy || gen == g_draw_copy_pool_gen)) {
+        g_draw_copy_pool_gen = gen;
+        g_draw_copy[g_ndraw_copy++] = (draw_copy){src, dst, n, so, dof, (__bridge id<MTLBuffer>)sb, (__bridge id<MTLBuffer>)db};
+        g_wr_epoch++;
+        nvn_buffer_write_ranges(dst, n, buffer_copy_note);
+        return;
+    }
     id<MTL4ComputeCommandEncoder> encoder = blit_buf(src, src + n, dst, dst + n);
     if (src != dst) nvn_buffer_write_ranges(dst, n, buffer_copy_note);
     enc_b_copy_buffer(encoder, (__bridge id<MTLBuffer>)sb, so, (__bridge id<MTLBuffer>)db, dof, n);
 }
+void mtl_sub_copy(uint64_t src, uint64_t dst, uint64_t n) { sub_copy(src, dst, n, 0); }
 
 // Inline uniform update (UpdateUniformBuffer): the data is copied into the host's own shared ring at encode time, then copied in order to the destination.
 // Previously it was read from command memory only when the GPU executed - if the game recycles command memory before the GPU runs, it reads the bytes of the next batch of commands (SMBW's fountain water wave simulation got the wrong coefficients and diverged to ±65504).
@@ -8029,7 +8061,10 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
     sd_finish(); enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
-    g_enc = nil; g_enc_geo_nocolor = 0; g_rt_merged = 0; g_rt_sub = 0; g_rt_sub_ever = 0; g_sm_pass = 0; g_fsp_pass = 0; ts_after(); ms_after();
+    g_enc = nil; g_enc_geo_nocolor = 0; g_rt_merged = 0; g_rt_sub = 0; g_rt_sub_ever = 0; g_sm_pass = 0; g_fsp_pass = 0;
+    g_draw_copy_ib = 0;
+    if (g_ndraw_copy) draw_copy_flush();
+    ts_after(); ms_after();
     if (g_nubd && g_nubd >= ubd_lazy()) ubd_flush();   // the inline updates deferred in this pass, in order (see mtl_sub_update); across passes they wait for the next copy or dispatch (blit_raw)
     if (g_nbcrt) bcrt_flush();   // blocks drawn into shadows go back into their compressed textures
     if (g_nrtm) rt_mirror_flush();
@@ -18470,22 +18505,23 @@ static inline void state_bind_vstream(const void *a) {
     const p_bind_vstream *b = a;
     if (S.nstream != b->n || memcmp(S.stream, b->st, 8 * (size_t)b->n)) { memcpy(S.stream, b->st, 8 * (size_t)b->n); S.nstream = b->n; g_vstream_gen++; PSO_DIRTY_V(); }
 }
+static inline void state_vbuf_range(unsigned slot, NVNbufferRange range) {
+    if (S.vbuf[slot].address == range.address && S.vbuf[slot].size == range.size) return;
+    S.vbuf[slot] = range;
+    uint32_t bit = 1u << slot;
+    g_vbuf_dirty |= bit;
+    if (g_vbuf_ubd_ver == g_ubd_ver) {
+        uint64_t a = range.address, n = range.size;
+        int clean = !a || !n || (n <= UINT64_MAX - a && (a + n <= g_ubd_env_lo || a >= g_ubd_env_hi));
+        if (clean) g_vbuf_ubd_clean |= (uint16_t)bit; else g_vbuf_ubd_clean &= (uint16_t)~bit;
+    }
+    if (__builtin_expect(!(g_vbuf_unaligned_mask & 0x10000u), 1)) {
+        if ((range.address & 3) && range.size) g_vbuf_unaligned_mask |= bit; else g_vbuf_unaligned_mask &= ~bit;
+    }
+}
 static inline void state_bind_vbuf1(const void *a) {
     const p_bind_vbuf1 *b = a;
-    if (b->index < 16) {
-        if (S.vbuf[b->index].address != b->addr || S.vbuf[b->index].size != b->size) {
-            S.vbuf[b->index] = (NVNbufferRange){b->addr, b->size};
-            uint32_t bit = 1u << b->index;
-            g_vbuf_dirty |= bit;
-            if (g_vbuf_ubd_ver == g_ubd_ver) {
-                int clean = !b->addr || !b->size || (b->size <= UINT64_MAX - b->addr && (b->addr + b->size <= g_ubd_env_lo || b->addr >= g_ubd_env_hi));
-                if (clean) g_vbuf_ubd_clean |= (uint16_t)bit; else g_vbuf_ubd_clean &= (uint16_t)~bit;
-            }
-            if (__builtin_expect(!(g_vbuf_unaligned_mask & 0x10000u), 1)) {
-                if ((b->addr & 3) && b->size) g_vbuf_unaligned_mask |= bit; else g_vbuf_unaligned_mask &= ~bit;
-            }
-        }
-    }
+    if (b->index < 16) state_vbuf_range(b->index, (NVNbufferRange){b->addr, b->size});
 }
 static inline void state_bind_ubo_small(const void *a) {
     const p_bind_ubo_small *b = a;
@@ -24566,14 +24602,135 @@ static void clear_ds_tri(const p_clear_ds *c) {
        (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
 }
 
-static int unb_keeps(uint32_t op) {   // state an open pass carries over to the targets set again (see g_unb)
+static int draw_copy_overlap(uint64_t a, uint64_t n, uint64_t b, uint64_t m) {
+    return n && m && (a <= b ? b - a < n : a - b < m);
+}
+// Latest copy touching a range. A partly overwritten range is read from the real
+// destination after landing the batch. A write also checks sources (WAR).
+static const draw_copy *draw_copy_hit(uint64_t addr, uint64_t n, int write) {
+    for (int i = g_ndraw_copy; i-- > 0;) {
+        const draw_copy *c = &g_draw_copy[i];
+        if (draw_copy_overlap(addr, n, c->dst, c->size) || (write && draw_copy_overlap(addr, n, c->src, c->size))) return c;
+    }
+    return NULL;
+}
+static int draw_copy_defer(uint64_t src, uint64_t dst, uint64_t n) {
+    if (g_ndraw_copy == sizeof g_draw_copy / sizeof g_draw_copy[0] || g_pass_swrite || g_rt_merged || g_rt_sub_ever ||
+        g_sm_pass || g_fsp_pass || g_unb || g_enc_mode || n > DRAW_COPY_BYTES || ((src | dst) & 3) ||
+        n > UINT64_MAX - src || n > UINT64_MAX - dst || draw_copy_overlap(src, n, dst, n)) return 0;
+    if (dst != g_draw_copy_ib) {
+        int i = 0;
+        while (i < 16 && S.vbuf[i].address != dst) i++;
+        if (i == 16) return 0;
+    }
+    // Vertex fetch can start earlier than a blit. Only forward a source with no
+    // earlier GPU writer, including other addresses for the same sparse pages.
+    if (nvn_sparse_gen() || g_sbw_over || pend_hits(src, n) || sbw_hits(src, src + n) || hw_sub_hits(src, src + n) ||
+        gw_live(src, src + n) || gsb_held((const void *)(uintptr_t)src, n) || ubd_hits(dst, dst + n)) return 0;
+    for (int i = 0; i < g_ndraw_copy; i++) if (draw_copy_overlap(dst, n, g_draw_copy[i].src, g_draw_copy[i].size)) return 0;
+    for (int i = -1; i < R.rt.n; i++) {
+        const tex_t *t = i < 0 ? R.rt.depth : R.rt.color[i];
+        if (t && t->mem && (!t->L.size || draw_copy_overlap(src, n, (uintptr_t)t->mem, t->L.size) ||
+                             draw_copy_overlap(dst, n, (uintptr_t)t->mem, t->L.size))) return 0;
+    }
+    return 1;
+}
+// Only directly bound, read-only resources can cross the postponed writes.
+// Indirect handles, storage writes and buffer textures keep normal copy order.
+static int draw_copy_shader_ok(NvShader *sh, int st) {
+    if (!sh) return 1;
+    for (int i = 0; i < sh->rf.nb; i++) {
+        const nvn_rbind *b = &sh->rf.b[i];
+        if (b->rw || b->atom) return 0;
+        switch (b->kind) {
+        case NVN_RB_CBUF: {
+            if (b->reg >= 16) return 0;
+            const p_bind_buf *u = &S.ubo[st][b->reg];
+            if (u->addr && (!u->size || u->size > UINT64_MAX - 255 || draw_copy_hit(u->addr, ub_bound(u->size), 0))) return 0;
+            break;
+        }
+        case NVN_RB_TEX: {
+            if (b->reg >= NTEX || b->dtt == MTLTextureTypeTextureBuffer) return 0;
+            int tid = bound_tex_id(bound_tex(st, b->reg));
+            os_unfair_lock_lock(&g_rmu);
+            const tex_t *t = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? &g_treg[tid].t : NULL;
+            int conflict = !t || g_treg[tid].gone || t->d.target == NVN_TEXTURE_TARGET_BUFFER ||
+                           (t->mem && (!t->L.size || draw_copy_hit((uintptr_t)t->mem, t->L.size, 0)));
+            os_unfair_lock_unlock(&g_rmu);
+            if (conflict) return 0;
+            break;
+        }
+        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_C1: case NVN_RB_SUPPORT:
+        case NVN_RB_CBSIZE: case NVN_RB_BORDER: case NVN_RB_PUSH: break;
+        default: return 0;
+        }
+    }
+    return 1;
+}
+// Resolve only bytes this direct draw can fetch. Games often bind a whole
+// dynamic vertex buffer and overwrite just the prefix named by these indices.
+static int draw_copy_inputs(p_draw_idx *di, NVNbufferRange forwarded[16], unsigned *mask) {
+    if (pool_gen_cur() != g_draw_copy_pool_gen || nvn_sparse_gen() || di->ind || di->mdi_cnt || di->count <= 0 || (di->itype != 1 && di->itype != 2) ||
+        di->prim != NVN_DRAW_PRIMITIVE_TRIANGLES || S.tf_on || S.rast_discard || !S.prog) return 0;
+    NvProg *pr = PROG_GET(S.prog);
+    if (!pr || !pr->sh[0] || pr->sh[0]->stage != 0 || pr->sh[2] || pr->sh[3] || pr->sh[4] ||
+        !draw_copy_shader_ok(pr->sh[0], 0) || !draw_copy_shader_ok(pr->sh[1], 1)) return 0;
+    uint64_t bytes = (uint64_t)di->count << di->itype;
+    const draw_copy *c = draw_copy_hit(di->ibuf, bytes, 0);
+    if (c) {
+        if (di->ibuf < c->dst || bytes > c->dst + c->size - di->ibuf) return 0;
+        di->ibuf = c->src + (di->ibuf - c->dst);
+    }
+    const nvn_refl *rf = &pr->sh[0]->rf;
+    for (unsigned streams = vs_streams(rf); streams; streams &= streams - 1) {
+        int s = __builtin_ctz(streams);
+        NVNbufferRange range = S.vbuf[s];
+        if (!range.address || !range.size) continue;
+        c = draw_copy_hit(range.address, range.size, 0);
+        if (!c) continue;
+        uint64_t n = range.size;
+        if (range.address < c->dst || n > c->dst + c->size - range.address) {
+            if (bytes > DRAW_COPY_BYTES) return 0;
+            n = vbuf_draw_bytes(s, rf, NULL, di);
+            if (!n || n > range.size) return 0;
+            c = draw_copy_hit(range.address, n, 0);
+            if (!c) continue;
+            if (range.address < c->dst || n > c->dst + c->size - range.address) return 0;
+        }
+        forwarded[s] = (NVNbufferRange){c->src + (range.address - c->dst), n};
+        *mask |= 1u << s;
+    }
+    return 1;
+}
+static void draw_copy_indexed(const p_draw_idx *di) {
+    NVNbufferRange forwarded[16], saved[16];
+    unsigned mask = 0;
+    p_draw_idx local = *di;
+    if (!draw_copy_inputs(&local, forwarded, &mask)) { rp_end(); draw_(NULL, di); return; }
+    for (unsigned m = mask; m; m &= m - 1) {
+        int s = __builtin_ctz(m); saved[s] = S.vbuf[s];
+        state_vbuf_range(s, forwarded[s]);
+    }
+    const uint8_t *next = g_exec_next; g_exec_next = NULL; // these bindings belong to this draw alone
+    uint64_t pass = g_stat_pass;
+    draw_(NULL, &local);
+    g_exec_next = next;
+    for (unsigned m = mask; m; m &= m - 1) {
+        int s = __builtin_ctz(m);
+        state_vbuf_range(s, saved[s]);
+    }
+    if (g_enc && pass != g_stat_pass) rp_end(); // an internal split landed the copies; order these last source reads as well
+}
+static int draw_binding_op(uint32_t op) {   // changes draw state without accessing guest buffer data
     switch (op) {
-        case OP_SET_RT: case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
+        case OP_VIEWPORTS: case OP_SCISSOR: case OP_DEPTH_RANGE: case OP_BIND_PROGRAM: case OP_BIND_STATE: case OP_BIND_VATTR: case OP_BIND_VSTREAM: case OP_BIND_VBUF: case OP_BIND_VBUF1:
         case OP_BIND_UBO: case OP_BIND_UBO_SMALL: case OP_BIND_SSBO: case OP_BIND_TEX: case OP_BIND_TEX1: case OP_BIND_SAMP: case OP_BIND_IMG: case OP_STENCIL: case OP_POLY_OFFSET: case OP_BLEND_COLOR:
-        case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_RAST_DISCARD: case OP_SET_TEX_POOL:
-        case OP_SET_SAMP_POOL: case OP_JUMP: case OP_CALL: return 1;
+        case OP_ALPHA_REF: case OP_PUSH_CONST: case OP_DEPTH_CLAMP: case OP_DEPTH_BOUNDS: case OP_PATCH_SIZE: case OP_LINE_WIDTH: case OP_VP_SWIZZLE: case OP_PRIM_RESTART: case OP_RAST_DISCARD: return 1;
         default: return 0;
     }
+}
+static int unb_keeps(uint32_t op) {   // state an open pass carries over to the targets set again (see g_unb)
+    return draw_binding_op(op) || op == OP_SET_RT || op == OP_SET_TEX_POOL || op == OP_SET_SAMP_POOL || op == OP_JUMP || op == OP_CALL;
 }
 #include "nvn_accel.inc"
 #include "nvn_raytrace_dispatch.inc"
@@ -24602,11 +24759,17 @@ void mtl_exec(const uint8_t *p) {
             { static uint64_t last; static int prev = -1; uint64_t now = g_dev.currentAllocatedSize; if (prev >= 0 && prev < 64 && now > last) g_ap_bytes[prev] += now - last; last = now; prev = h.op; }
         }
         const void *a = p + 8;
-        if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n) != 0, 0)) {
+        if (__builtin_expect((g_unb | g_nlc | g_mrun.n | g_b2b_n | g_ndraw_copy) != 0, 0)) {
             if (g_unb && !unb_keeps(h.op) && !(h.op == OP_END && g_ret_n)) { PD("M %llu unbound targets land before op %u", g_stat_pass, (unsigned)h.op); rp_flush(); }   // see g_unb
             if (g_nlc && !lc_keeps(h.op) && !(h.op == OP_END && g_ret_n)) lc_land();   // see lc_keeps (a sub-list's end returns to its caller)
             if (g_mrun.n && !geo_mesh_keeps(h.op) && !(h.op == OP_END && g_ret_n)) geo_mesh_flush();   // see geo_mesh_keeps
             if (g_b2b_n && h.op != OP_COPY_B2B && !(h.op == OP_END && g_ret_n)) b2b_flush();
+            if (g_ndraw_copy && h.op != OP_COPY_B2B && h.op != OP_DRAW_IDX) {
+                int keep = draw_binding_op(h.op);
+                if (h.op == OP_UPDATE_UB) { uint64_t range[2]; memcpy(range, a, sizeof range); keep = !draw_copy_hit(range[0], range[1], 1); }
+                if (h.op == OP_BARRIER) { uint32_t bits; memcpy(&bits, a, 4); keep = !(bits & ~NVN_BARRIER_INVALIDATE_SHADER_BIT); }
+                if (!keep) rp_end();
+            }
         }
         switch (h.op) {
             case OP_END: g_exec_cur = NULL;
@@ -24645,7 +24808,7 @@ void mtl_exec(const uint8_t *p) {
                 break; }
             case OP_CLEAR_BUF: { const p_clear_buf *cb = a; mtl_sub_fill(cb->addr, cb->size, cb->value); break; }
             case OP_COPY_B2B: { uint64_t s_, d, n; memcpy(&s_, a, 8); memcpy(&d, (const uint8_t *)a + 8, 8); memcpy(&n, (const uint8_t *)a + 16, 8);
-                PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); mtl_sub_copy(s_, d, n); break; }
+                PD("Y copy_b2b cmd=%p src=%#llx dst=%#llx bytes=%llu", p, (unsigned long long)s_, (unsigned long long)d, (unsigned long long)n); sub_copy(s_, d, n, 1); break; }
             case OP_UPDATE_UB: { uint64_t d, n; memcpy(&d, a, 8); memcpy(&n, (const uint8_t *)a + 8, 8);
                 if (p == g_mdx_stop) { g_mdx_epoch++; g_mdx_stop = NULL; }   // it writes a record or count that masked copies were made of (mdx_run)
                 PD("Y update_ub cmd=%p src=%#llx dst=%#llx bytes=%llu f=%g,%g,%g,%g", p, (unsigned long long)((const uint8_t *)a + 16), (unsigned long long)d, (unsigned long long)n,
@@ -24737,7 +24900,11 @@ void mtl_exec(const uint8_t *p) {
             case OP_DRAW: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
                 p_draw t; g_exec_cur = p; g_exec_next = p + h.size; const p_draw *dw = draw_rec(a, h.size, &t); cp_stamp cs = cp_begin(); if (__builtin_expect(dw->prim == DM_PRIM_MESH_TASKS, 0)) mesh_tasks_draw(dw); else draw_(dw, NULL); cp_end(5, cs); g_exec_next = NULL; break; }   // Lookahead start point
             case OP_DRAW_IDX: { if (g_rc_skip) break; if (g_fsm_ntaken && fsm_take(p)) { PD("L %llu face-split draw already drawn in an earlier pass (DM_NVN_FACE_MERGE)", g_stat_pass); break; }
-                p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin(); draw_(NULL, draw_idx_rec(a, h.size, &t)); cp_end(5, cs); g_exec_next = NULL; break; }
+                p_draw_idx t; g_exec_cur = p; g_exec_next = p + h.size; cp_stamp cs = cp_begin();
+                const p_draw_idx *di = draw_idx_rec(a, h.size, &t);
+                if (g_ndraw_copy) draw_copy_indexed(di); else draw_(NULL, di);
+                g_draw_copy_ib = g_enc ? di->ibuf : 0;
+                cp_end(5, cs); g_exec_next = NULL; break; }
             // Do not mark dirty if the state did not change (the game often re-sends the same program / state block / vertex format before each draw; the dirty flag only decides whether to re-fetch the pipeline / depth-stencil object, and equal values mean the same object)
             case OP_BIND_PROGRAM: { state_bind_program(a);
                 if (__builtin_expect(passdump(), 0)) { const p_bind_program *b = a; NvProg *pr = S.prog ? prog_get(S.prog) : nil;

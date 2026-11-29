@@ -14,6 +14,9 @@ build	v393216	1.0.0.4633	main=9356531edd2ec448a0463a73c8c676d3	subsdk0=95501e203
 package	v393216
 shader_versions	v393216
 
+# Unity's registered vSyncCount getter locates the game's interval on both builds.
+fps_target	60
+
 # ---- Files ----
 modules	main subsdk0 sdk
 romfs_marker	Data/resources.assets.resS

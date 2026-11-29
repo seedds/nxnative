@@ -1990,6 +1990,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `make -C dm/gfx/tests GAME=010015100B514000 check_t_copy_alias` exercises two no-copy buffers over one allocation, physical-to-virtual, virtual-to-physical and virtual-to-virtual sparse aliases, copies, inline updates and both fill paths, within one encoder and across encoder boundaries, with direct and deferred encoding and Metal validation. On an M4 Pro, the original host failed 37 of 101 checks; [PR #200](https://github.com/seedds/nxnative/pull/200) alone left 24 failures from missed intra-encoder sparse dependencies; the complete fix passes all 101 in both encoding modes.
 - **Found on:** synthetic regression using the sparse mapping mechanism of [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md); the game and iPhone have not been rerun for this change. The no-copy buffer failure was reported by MacNativeGames (`803128e`) in PR #200 and reproduced here.
 
+### Indexed geometry uploads inside a render pass
+
+- **Symptom:** Indexed sprite draws alternate with small buffer copies. A pass dump shows hundreds of one-draw passes on the same attachments, and GPU time increases sharply with resolution.
+- **Cause:** The first NVN buffer-to-buffer copy after a draw ended the Metal render pass to open a copy encoder. Uploading the next draw's vertices and indices forced the preceding draw to store its color and depth attachments, then the next draw loaded them again.
+- **Fix:** The shared NVN renderer can bind a direct indexed triangle draw to the upload sources and issue the original copies in order when the pass ends. It checks the actual index and vertex ranges and the shader's other resource reads. A partial overwrite, an unresolved dependency, a sparse mapping, or a consumer that needs the destination in memory takes the ordered copy path. The batch also ends before a source can be overwritten. The Metal regression `t_draw_upload` checks pixels from distinct uploads in one pass, final buffer contents, and copy dependencies.
+- **Found on:** [Graveyard Keeper](../../dm/games/0100B6800B5C8000/README.md#frame-rate).
+
 ### Inline uniform updates inside a render pass
 
 - **Symptom:** many render passes with one draw each and high submit time: Metroid Dread's cutscene frames had about 180 passes with one draw each (about 5 ms of submit time per frame on the Mac).

@@ -50,7 +50,7 @@ __thread _Atomic int dm_host_work;
 pthread_key_t g_key18;
 void crash_thread_init(void) {}
 void guest_thread_init(void) {}
-void guest_thread_set_id(uint64_t id) { (void)id; }
+void guest_thread_set_handle(uint32_t handle) { (void)handle; }
 void guest_gate_stack(int own_stack) { (void)own_stack; }
 void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) { (void)entry; (void)arg; (void)sp; abort(); }
 uint64_t now_ns(void) { return clock_ns; }

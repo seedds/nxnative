@@ -4,11 +4,37 @@
 //   a handle that names a thread waits until ArbitrateUnlock (svc 0x1B) hands the lock over, also when that thread has exited with its handle still open or is the caller itself.
 // - SignalProcessWideKey (svc 0x1D, SignalImpl): a condition waiter whose lock word names no thread gets the waiters bit set and its wait ended with InvalidState;
 //   one whose word names a thread becomes a lock waiter behind it.
+// - TLR[0x110] (CurrentThreadHandle, Horizon/SDK 22+): svc_thread_main_init and CreateThread/thread_main store the thread's handle (not its svcGetThreadId ID) at TLR+0x110,
+//   so a mutex owner word taken from TLR+0x110 is accepted by ArbitrateLock.
 // The host used to wait on the word alone in both, so a word of 0x40000000 (owner 0 with the waiters bit) held its caller until some thread released that address.
 // Each call runs on a guest thread of its own, so a call that blocks shows as a failed check rather than a hang.
 #include "../hle_thread.c"
 #include <assert.h>
 #include <unistd.h>
+
+pthread_key_t g_key18, g_keytls, g_keytlr, g_keygate;
+_Alignas(4096) uint64_t dm_gate_top[1024];
+const uint8_t dm_gate_stubs[16 * 1024];
+
+static uint32_t tlr_current_handle(void) {
+    uint8_t *tlr = pthread_getspecific(g_keytlr);
+    assert(tlr);
+    return *(uint32_t *)(tlr + 0x110);
+}
+void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) {
+    (void)sp;
+    ((void (*)(uint64_t))entry)(arg);
+    uint64_t r[31] = {0}; svc_thread(0x0A, r);
+    abort();
+}
+
+static _Atomic uint32_t g_worker_tlr;
+static _Atomic int g_worker_release;
+static void tlr_worker(uint64_t unused) {
+    (void)unused;
+    atomic_store_explicit(&g_worker_tlr, tlr_current_handle(), memory_order_release);
+    while (!atomic_load_explicit(&g_worker_release, memory_order_acquire)) usleep(1000);
+}
 
 static int g_fails, g_checks;
 #define CHECK(c, ...) do { g_checks++; int ok_ = (c); if (!ok_) g_fails++; printf("%s ", ok_ ? "✓" : "✗"); printf(__VA_ARGS__); printf("\n"); } while (0)
@@ -66,6 +92,8 @@ static void waits_for(const char *what, thr_t *caller, uint32_t owner) {
 
 int main(void) {
     alarm(30);
+    assert(!pthread_key_create(&g_key18, NULL) && !pthread_key_create(&g_keytls, NULL) && !pthread_key_create(&g_keytlr, NULL) && !pthread_key_create(&g_keygate, NULL));
+    guest_thread_init();
     uint32_t self = svc_thread_main_init();
     uint64_t ev[31] = {0}; assert(svc_thread(0x45, ev) && !ev[0]);   // CreateEvent: handles of another object
     uint32_t ev_w = (uint32_t)ev[1];
@@ -99,6 +127,29 @@ int main(void) {
     { thr_t *owner = new_thread(); waits_for("ArbitrateLock, a live owner", new_thread(), owner->handle); }
     { thr_t *owner = new_thread(); g_lock(); owner->exited = 1; g_unlock(); waits_for("ArbitrateLock, an exited owner whose handle is open", new_thread(), owner->handle); }
     { thr_t *t = new_thread(); waits_for("ArbitrateLock, the caller's own handle", t, t->handle); }
+
+    // TLR[0x110] (CurrentThreadHandle, Horizon/SDK 22+): must carry the thread handle, not the svcGetThreadId ID (0x51+), so SDK 22 mutex words work with ArbitrateLock
+    {
+        uint32_t main_tlr = tlr_current_handle();
+        uint64_t r[31] = {0, self}; assert(svc_thread(0x25, r) && !r[0]);
+        CHECK(main_tlr == self && main_tlr != (uint32_t)r[1], "TLR[0x110] main thread: %#x (handle %#x, tid %#llx)", main_tlr, self, (unsigned long long)r[1]);
+        waits_for("ArbitrateLock, main thread TLR[0x110] owner", new_thread(), main_tlr);
+    }
+    {
+        static uint8_t stack[4096] __attribute__((aligned(16)));
+        uint64_t cr[31] = {0, (uint64_t)tlr_worker, 0, (uint64_t)(stack + sizeof stack), 44, 0};
+        assert(svc_thread(0x08, cr) && !cr[0]);
+        uint32_t wh = (uint32_t)cr[1];
+        uint64_t st[31] = {wh}; assert(svc_thread(0x09, st) && !st[0]);
+        uint32_t w_tlr = 0;
+        for (int i = 0; i < 2000 && !(w_tlr = atomic_load_explicit(&g_worker_tlr, memory_order_acquire)); i++) usleep(1000);
+        uint64_t idr[31] = {0, wh}; assert(svc_thread(0x25, idr) && !idr[0]);
+        CHECK(w_tlr == wh && w_tlr != (uint32_t)idr[1], "TLR[0x110] created thread: %#x (handle %#x, tid %#llx)", w_tlr, wh, (unsigned long long)idr[1]);
+        waits_for("ArbitrateLock, created thread TLR[0x110] owner", new_thread(), w_tlr);
+        atomic_store_explicit(&g_worker_release, 1, memory_order_release);
+        uint64_t wr[31] = {0, (uint64_t)&wh, 1, (uint64_t)-1}; assert(svc_thread(0x18, wr) && !wr[0]);
+        uint64_t cl[31] = {wh}; assert(svc_thread(0x16, cl) && !cl[0]);
+    }
 
     // SignalProcessWideKey: a condition waiter W holds its lock and waits on the key (svc 0x1C lets the lock go); then the lock word is set to name `owner` and the key is signalled
     for (int named = 0; named < 2; named++) {

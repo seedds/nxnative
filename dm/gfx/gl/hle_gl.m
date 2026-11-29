@@ -585,6 +585,7 @@ typedef struct {
     uint8_t dmask, depth, blend, cull, scissor, stencil, poffset, poffset_line, lines, srgb;   // lines: glPolygonMode GL_LINE
     GLenum dfunc, cull_face, front, bsrc, bdst, bsa, bda, eqc, eqa;
     uint8_t sample_mask_on; GLbitfield sample_mask;
+    uint8_t restart, restart_fixed; GLuint restart_index;
     stface_t st[2];   // [0] front faces, [1] back faces
     GLint vp[4], sc[4]; float pfactor, punits, psize;
     float va[16][4];
@@ -993,12 +994,14 @@ static void tex_write(tex_t *t, int face, int lv, uint32_t x, uint32_t y, uint32
     [b endEncoding]; g_n_blit++;
     if (cb != g_cb) { dm_gfx_enter(); cb_commit_one(cb); dm_gfx_leave(); }   // no GPU work goes out while the app is in the background (dm_gfx_suspend)
 }
+static int tex_image_cube_face(GLenum target) { return target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z; }
+static tex_t *tex_image_bound(GLenum target) {
+    return target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || tex_image_cube_face(target) ? bound_tex(target) : NULL;
+}
 // glTexImage2D / glCompressedTexImage2D: the level's bytes, converted
-static void tex_image(GLenum target, GLint level, GLint ifmt, int f, int cv, uint32_t w, uint32_t h, uint32_t depth, void *conv, size_t pitch) {
-    tex_t *t = target == GL_TEXTURE_2D || target == GL_TEXTURE_2D_ARRAY || (target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z) ? bound_tex(target) : NULL;
-    int face = target >= GL_TEXTURE_CUBE_MAP_POSITIVE_X && target <= GL_TEXTURE_CUBE_MAP_NEGATIVE_Z ? (int)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
+static void tex_image(tex_t *t, GLenum target, GLint level, GLint ifmt, int f, uint32_t w, uint32_t h, uint32_t depth, void *conv, size_t pitch) {
+    int face = tex_image_cube_face(target) ? (int)(target - GL_TEXTURE_CUBE_MAP_POSITIVE_X) : 0;
     if (!t || level < 0 || level >= MAXLV) { RED1("glTexImage2D target %#x level %d with no texture bound", target, level); free(conv); return; }
-    (void)cv;
     uint32_t w0 = level ? w << level : w, h0 = level ? h << level : h;
     if (level == 0 && (t->fmt != f || t->w != w || t->h != h || t->d != depth) && (t->made || t->defined)) tex_drop(t);   // level 0 respecified: a new texture
     if (!t->made && !t->defined) { t->fmt = f; t->w = level ? umax(w0, 1) : w; t->h = level ? umax(h0, 1) : h; t->d = depth; }
@@ -1523,15 +1526,18 @@ static void bind_uniforms_textures(prog_t *p) {
     }
 }
 static int g_dl_mode, g_dl_n, g_dl_inst, g_dl_elems;   // the draw call being set up, for the DM_GL_DRAWLOG line
-// The vertex range a draw touches, which a client-memory array is copied by: draw_arrays' first..first+count, or the range of draw_elements' indices (plus its base vertex),
-// scanned only when a draw has such an array (draw_span), since the indices of a draw from vertex buffers are never read on the CPU
+// The vertex range copied from client memory: draw_arrays' first..first+count, or the range of an indexed draw's indices plus its base vertex.
+// draw_span scans the indices only when a vertex array needs that copy.
 static int64_t g_dl_first, g_dl_vend; static const uint8_t *g_dl_idx; static int g_dl_isz, g_dl_spanned;
+static uint32_t idx_read(const uint8_t *src, int isz, int i) {
+    return isz == 4 ? ((const uint32_t *)src)[i] : isz == 2 ? ((const uint16_t *)src)[i] : src[i];
+}
 static void draw_span(void) {
     if (g_dl_spanned || !g_dl_idx) return;
     g_dl_spanned = 1;
     uint64_t lo = UINT64_MAX, hi = 0;
     for (int i = 0; i < g_dl_n; i++) {
-        uint64_t x = g_dl_isz == 4 ? ((const uint32_t *)g_dl_idx)[i] : g_dl_isz == 2 ? ((const uint16_t *)g_dl_idx)[i] : g_dl_idx[i];
+        uint64_t x = idx_read(g_dl_idx, g_dl_isz, i);
         if (x < lo) lo = x; if (x > hi) hi = x;
     }
     if (lo == UINT64_MAX) lo = hi = 0;
@@ -1661,15 +1667,10 @@ static void draw_arrays(GLenum mode, GLint first, GLsizei count, GLsizei inst) {
     }
 }
 // base: added to every index (glDrawElementsBaseVertex: LÖVE draws its batched quads with one shared index buffer so)
-static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base, GLsizei inst) {
-    if (count <= 0 || inst <= 0) return;
+static void draw_elements_span(GLenum mode, GLsizei count, int isz, const uint8_t *src, buf_t *eb, uintptr_t io, GLint base, GLsizei inst) {
     @autoreleasepool {
         int conv; MTLPrimitiveType pt = prim_of(mode, &conv);
         if (conv < 0) return;
-        buf_t *eb = cur_vao()->ebo.obj;
-        uintptr_t io = (uintptr_t)indices; int isz = type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1;
-        const uint8_t *src = eb ? (eb->mb ? (const uint8_t *)eb->mb.contents + io : NULL) : (const uint8_t *)indices;
-        if (!src || (eb && io + (size_t)count * isz > eb->size)) { RED1("glDrawElements: indices outside their buffer"); return; }
         g_dl_mode = mode; g_dl_n = count; g_dl_inst = inst; g_dl_elems = 1; g_dl_first = base; g_dl_idx = src; g_dl_isz = isz; g_dl_spanned = 0;   // draw_span reads them
         if (!draw_setup()) return;
         if (!conv && isz > 1 && eb && io % 4 == 0) {   // the game's own index buffer
@@ -1681,11 +1682,32 @@ static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *i
         // client indices, 8-bit indices, an unaligned offset or a converted mode: 32-bit indices in transient memory
         size_t off; id<MTLBuffer> b = arena_alloc((size_t)count * 4 * (conv ? 6 : 1) + 16, &off);
         uint32_t *tmp = conv ? malloc((size_t)count * 4) : (uint32_t *)((uint8_t *)b.contents + off);
-        for (GLsizei i = 0; i < count; i++) tmp[i] = isz == 4 ? ((const uint32_t *)src)[i] : isz == 2 ? ((const uint16_t *)src)[i] : src[i];
+        for (GLsizei i = 0; i < count; i++) tmp[i] = idx_read(src, isz, i);
         uint32_t n = count;
         if (conv) { n = idx_convert(conv, tmp, count, 0, (uint32_t *)((uint8_t *)b.contents + off)); free(tmp); }
         if (n) [g_enc drawIndexedPrimitives:pt indexCount:n indexType:MTLIndexTypeUInt32 indexBuffer:b indexBufferOffset:off instanceCount:inst baseVertex:base baseInstance:0];
     }
+}
+static void draw_elements(GLenum mode, GLsizei count, GLenum type, const void *indices, GLint base, GLsizei inst) {
+    if (count <= 0 || inst <= 0) return;
+    buf_t *eb = cur_vao()->ebo.obj;
+    uintptr_t io = (uintptr_t)indices;
+    int isz = type == GL_UNSIGNED_INT ? 4 : type == GL_UNSIGNED_SHORT ? 2 : 1;
+    if (eb && (!eb->mb || io > eb->size || (size_t)count > (eb->size - io) / isz)) { RED1("glDrawElements: indices outside their buffer"); return; }
+    const uint8_t *src = eb ? (const uint8_t *)eb->mb.contents + io : indices;
+    if (!src) { RED1("glDrawElements: indices outside their buffer"); return; }
+    if (!S.restart || S.restart_fixed) {
+        draw_elements_span(mode, count, isz, src, eb, io, base, inst);
+        return;
+    }
+    // The restart index is compared before baseVertex. Every span starts a new primitive, including for converted modes.
+    GLsizei first = 0;
+    for (GLsizei i = 0; i < count; i++) {
+        if (idx_read(src, isz, i) != S.restart_index) continue;
+        if (i > first) draw_elements_span(mode, i - first, isz, src + (size_t)first * isz, eb, io + (size_t)first * isz, base, inst);
+        first = i + 1;
+    }
+    if (first < count) draw_elements_span(mode, count - first, isz, src + (size_t)first * isz, eb, io + (size_t)first * isz, base, inst);
 }
 GLB(glDrawArrays, void, GLenum mode, GLint first, GLsizei count) { draw_arrays(mode, first, count, 1); }
 GLB(glDrawArraysInstanced, void, GLenum mode, GLint first, GLsizei count, GLsizei inst) { draw_arrays(mode, first, count, inst); }
@@ -1815,6 +1837,7 @@ GLB(glClearBufferfv, void, GLenum buffer, GLint drawbuffer, const GLfloat *v) {
 static uint8_t *cap_of(GLenum cap) {
     switch (cap) { case GL_DEPTH_TEST: return &S.depth; case GL_BLEND: return &S.blend; case GL_CULL_FACE: return &S.cull; case GL_SCISSOR_TEST: return &S.scissor;
                    case GL_STENCIL_TEST: return &S.stencil; case GL_SAMPLE_MASK: return &S.sample_mask_on;
+                   case 0x8f9d /* PRIMITIVE_RESTART */: return &S.restart; case 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX */: return &S.restart_fixed;
                    case GL_POLYGON_OFFSET_FILL: return &S.poffset; case 0x2a02 /* POLYGON_OFFSET_LINE */: return &S.poffset_line; }
     return NULL;
 }
@@ -1834,7 +1857,7 @@ static void cap_set(GLenum cap, int on) {
         if (S.srgb != on) { clears_flush(); pass_end(); S.srgb = on; }
         return;
     }
-    if (cap == 0x809d /* MULTISAMPLE */ || cap == 0x8642 /* PROGRAM_POINT_SIZE */ || cap == 0x8d69 /* PRIMITIVE_RESTART_FIXED_INDEX */ || cap == 0x884f /* TEXTURE_CUBE_MAP_SEAMLESS */
+    if (cap == 0x809d /* MULTISAMPLE */ || cap == 0x8642 /* PROGRAM_POINT_SIZE */ || cap == 0x884f /* TEXTURE_CUBE_MAP_SEAMLESS */
         || cap == 0x864f /* DEPTH_CLAMP: Metal clamps to the depth range already */
         || cap == 0x92e0 /* DEBUG_OUTPUT */ || cap == 0x8242 /* DEBUG_OUTPUT_SYNCHRONOUS */) return;
     static GLenum seen[32]; static int n;
@@ -1843,6 +1866,7 @@ static void cap_set(GLenum cap, int on) {
 }
 GLB(glEnable, void, GLenum cap) { cap_set(cap, 1); }
 GLB(glDisable, void, GLenum cap) { cap_set(cap, 0); }
+GL(glPrimitiveRestartIndex, void, GLuint index) { S.restart_index = index; }
 static uint8_t color_mask(uint32_t r, uint32_t g, uint32_t b, uint32_t a) {
     return (r & 0xff ? 1 : 0) | (g & 0xff ? 2 : 0) | (b & 0xff ? 4 : 0) | (a & 0xff ? 8 : 0);
 }
@@ -2094,6 +2118,7 @@ GL(glGetIntegerv, void, GLenum p, GLint *v) {
         case GL_MINOR_VERSION: *v = g_ctx_es ? g_ctx_es->minor : 5; return;
         case GL_CONTEXT_PROFILE_MASK: *v = g_ctx_profile; return;
         case GL_CONTEXT_FLAGS: *v = 0; return;
+        case 0x8f9e /* PRIMITIVE_RESTART_INDEX */: *v = (GLint)S.restart_index; return;
         case GL_MAX_TEXTURE_SIZE: case GL_MAX_RENDERBUFFER_SIZE: case GL_MAX_CUBE_MAP_TEXTURE_SIZE: *v = 16384; return;
         case GL_MAX_3D_TEXTURE_SIZE: case GL_MAX_ARRAY_TEXTURE_LAYERS: *v = 2048; return;
         case GL_MAX_TEXTURE_BUFFER_SIZE: *v = (GLint)texture_buffer_limit(); return;
@@ -2587,9 +2612,8 @@ GL(glBindTexture, void, GLenum target, GLuint t) {
     if (x && !x->target) tex_init_params(x, target);
     *slot = t;
 }
-GL(glTexBuffer, void, GLenum target, GLenum internal_format, GLuint name) {
-    if (target != GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_ENUM); return; }
-    tex_t *t = bound_tex(target); buf_t *b = buf_of(name);
+static void tex_buffer_set(tex_t *t, GLenum internal_format, GLuint name) {
+    buf_t *b = buf_of(name);
     if (!t || (name && !b)) { gl_error(GL_INVALID_OPERATION); return; }
     int f;
     switch (internal_format) {
@@ -2599,6 +2623,15 @@ GL(glTexBuffer, void, GLenum target, GLenum internal_format, GLuint name) {
         default: gl_error(GL_INVALID_ENUM); return;
     }
     texture_buffer_attach(t, b); t->fmt = f; t->ifmt = (GLint)internal_format;
+}
+GL(glTexBuffer, void, GLenum target, GLenum internal_format, GLuint name) {
+    if (target != GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_ENUM); return; }
+    tex_buffer_set(bound_tex(target), internal_format, name);
+}
+GL(glTextureBuffer, void, GLuint texture, GLenum internal_format, GLuint buffer) {
+    tex_t *t = tex_of(texture);
+    if (!t || t->target != GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_OPERATION); return; }
+    tex_buffer_set(t, internal_format, buffer);
 }
 // A sampling parameter (samp_p) from glTexParameter* or glSamplerParameter*; v: the value as floats (four for the border colour). 0 for a parameter that is not one of them
 static int samp_param(samp_p *s, GLenum p, const float *v) {
@@ -2650,6 +2683,11 @@ GL(glTextureParameteri, void, GLuint name, GLenum p, GLint v) {
     tex_t *t = tex_of(name);
     if (!t || !t->target || t->target == GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_OPERATION); return; }
     float f[4] = {(float)v}; tex_param_obj(t, p, f);
+}
+GL(glTextureParameterf, void, GLuint name, GLenum p, GLfloat v) {
+    tex_t *t = tex_of(name);
+    if (!t || !t->target || t->target == GL_TEXTURE_BUFFER) { gl_error(GL_INVALID_OPERATION); return; }
+    float f[4] = {v}; tex_param_obj(t, p, f);
 }
 GL(glTextureParameterfv, void, GLuint name, GLenum p, const GLfloat *v) {
     tex_t *t = tex_of(name);
@@ -2734,11 +2772,29 @@ static void teximg_impl(const teximg_args *a) {
             if (g_fmt[f].kind != K_BLOCK || (size_t)a->size < need) { RED1("glCompressedTexImage2D: %d bytes for %dx%d %s (%zu expected)", a->size, a->w, a->h, g_fmt[f].name, need); return; }
             conv = pixels_convert(a->pixels, a->w, a->h, 0, 0, f, CV_COPY, &pitch);
         } else conv = pixels_convert(cv == CV_NONE ? NULL : a->pixels, a->w, a->h, a->format, a->type, f, cv, &pitch);
-        tex_image(a->target, a->level, a->ifmt, f, cv, a->w, a->h, 1, a->pixels || a->compressed ? conv : (free(conv), (void *)NULL), pitch);
+        tex_t *t = a->dsa ? tex_of(a->tex_name) : tex_image_bound(a->target);
+        tex_image(t, a->target, a->level, a->ifmt, f, a->w, a->h, 1, a->pixels || a->compressed ? conv : (free(conv), (void *)NULL), pitch);
     }
 }
 GL_SPLIT_STACK(glTexImage2D, void, 8, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum format, GLenum type, const void *pixels) {
+    // Reject invalid dimensions before converting pixels or reserving storage.
+    if (level < 0 || level >= MAXLV || w < 0 || h < 0 || (uint32_t)w > (16384u >> level) || (uint32_t)h > (16384u >> level)) { gl_error(GL_INVALID_VALUE); return; }
     (void)border; teximg_args a = {target, level, ifmt, 0, 0, w, h, format, type, pixels, 0, 0, 0, 0, 0}; ((void (*)(const teximg_args *))(const void *)teximg_impl_bs)(&a);
+}
+// EXT direct state access initializes a texture name for the given target without changing any unit's binding.
+// The guest passes type and pixels in separate eight-byte stack slots.
+GL_SPLIT_STACK(glTextureImage2DEXT, void, 16, GLuint name, GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h, GLint border, GLenum format, uint64_t type, const void *pixels) {
+    GLenum object_target = tex_image_cube_face(target) ? GL_TEXTURE_CUBE_MAP : target;
+    if (target != GL_TEXTURE_2D && !tex_image_cube_face(target)) { gl_error(GL_INVALID_ENUM); return; }
+    if (!name || name > 1u << 20) { gl_error(GL_INVALID_OPERATION); return; }
+    tex_t *t = tex_of(name);
+    if (!t) t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, name, sizeof(tex_t));
+    if (!t->target) tex_init_params(t, object_target);
+    if (t->target != object_target || t->slevels) { gl_error(GL_INVALID_OPERATION); return; }
+    if (level < 0 || level >= MAXLV || border || w < 0 || h < 0 || (uint32_t)w > (16384u >> level) || (uint32_t)h > (16384u >> level) ||
+        (object_target == GL_TEXTURE_CUBE_MAP && w != h)) { gl_error(GL_INVALID_VALUE); return; }
+    teximg_args a = {.target = target, .level = level, .ifmt = ifmt, .w = w, .h = h, .format = format, .type = (GLenum)type, .pixels = pixels, .dsa = 1, .tex_name = name};
+    ((void (*)(const teximg_args *))(const void *)teximg_impl_bs)(&a);
 }
 GL_SPLIT_STACK(glTexSubImage2D, void, 8, GLenum target, GLint level, GLint x, GLint y, GLsizei w, GLsizei h, GLenum format, GLenum type, const void *pixels) {
     teximg_args a = {target, level, 0, x, y, w, h, format, type, pixels, 0, 1, 0, 0, 0}; ((void (*)(const teximg_args *))(const void *)teximg_impl_bs)(&a);
@@ -2976,7 +3032,7 @@ static void compressed_impl(const compressed_args *a) {
                 umax(1, t->w >> a->level) != (uint32_t)a->w || umax(1, t->h >> a->level) != (uint32_t)a->h)) { gl_error(GL_INVALID_OPERATION); return; }
             void *copy = NULL;
             if (a->data && a->size) { copy = zalloc((size_t)a->size); memcpy(copy, a->data, (size_t)a->size); }
-            tex_image(target, a->level, a->format, f, CV_COPY, a->w, a->h, a->d, copy, pitch);
+            tex_image(t, target, a->level, a->format, f, a->w, a->h, a->d, copy, pitch);
             return;
         }
         level_t *l = &t->pend[face][a->level];
@@ -3425,7 +3481,7 @@ GLB(glCopyTexImage2D, void, GLenum target, GLint level, GLenum ifmt, GLint x, GL
         int cv, f = fmt_pick((GLint)ifmt, GL_RGBA, GL_UNSIGNED_BYTE, &cv);
         if (f < 0 || g_fmt[f].kind == K_BLOCK) { RED1("glCopyTexImage2D into internal format %#x not implemented", ifmt); return; }
         if (w <= 0 || h <= 0 || border) { gl_error(GL_INVALID_VALUE); return; }
-        tex_image(target, level, ifmt, f, cv, (uint32_t)w, (uint32_t)h, 1, NULL, fmt_pitch(f, (uint32_t)w));
+        tex_image(tex_image_bound(target), target, level, ifmt, f, (uint32_t)w, (uint32_t)h, 1, NULL, fmt_pitch(f, (uint32_t)w));
         tex_copy(target, level, 0, 0, 0, x, y, w, h);
     }
 }
@@ -4036,10 +4092,9 @@ GL(glProgramEnvParameter4fvARB, void, GLenum target, GLuint index, const GLfloat
 GL(glProgramLocalParameter4fvARB, void, GLenum target, GLuint index, const GLfloat *v) { (void)target; (void)index; (void)v; }
 // The current assembly program's properties, asked by its target (not glGetProgramiv, which takes a GLSL program): within the native limits (0x88b6), the rest 0
 GL(glGetProgramivARB, void, GLenum target, GLenum pname, GLint *v) { (void)target; *v = pname == 0x88b6; }
-// Write count elements from location loc of the current program: comps values each (a matrix: cols columns of comps / cols), into every stage that has the uniform.
+// Write count elements from location loc of the given program: comps values each (a matrix: cols columns of comps / cols), into every stage that has the uniform.
 // The default block is laid out as std140: a matrix column takes 16 bytes
-static void uni_write(GLint loc, GLsizei count, const void *v, int comps, int is_int, int transpose, int cols) {
-    prog_t *p = prog_of(S.prog);
+static void uni_write(prog_t *p, GLint loc, GLsizei count, const void *v, int comps, int is_int, int transpose, int cols) {
     int el, i = uni_of(p, loc, &el);
     if (i < 0 || count <= 0) return;
     puni_t *u = &p->u[i];
@@ -4068,46 +4123,66 @@ static void uni_write(GLint loc, GLsizei count, const void *v, int comps, int is
     }
 }
 // Integer values for a float uniform are converted (GL would reject them; NVIDIA's driver converts), as are float values for an integer one
-static void uni_ints(GLint loc, GLsizei n, const GLint *v, int comps) {
-    prog_t *p = prog_of(S.prog);
+static void uni_ints(prog_t *p, GLint loc, GLsizei n, const GLint *v, int comps) {
     int i = uni_of(p, loc, NULL);
     if (i >= 0 && !is_samp(p->u[i].type) && !is_intt(p->u[i].type)) {
         GLsizei len = n > 64 / comps ? 64 / comps : n;
         float f[64]; for (GLsizei k = 0; k < len; k++) for (int c = 0; c < comps; c++) f[k * comps + c] = (float)v[k * comps + c];
-        uni_write(loc, len, f, comps, 0, 0, 0); return;
+        uni_write(p, loc, len, f, comps, 0, 0, 0); return;
     }
-    uni_write(loc, n, v, comps, 1, 0, 0);
+    uni_write(p, loc, n, v, comps, 1, 0, 0);
 }
-static void uni_floats(GLint loc, GLsizei n, const GLfloat *v, int comps) {
-    prog_t *p = prog_of(S.prog);
+static void uni_floats(prog_t *p, GLint loc, GLsizei n, const GLfloat *v, int comps) {
     int i = uni_of(p, loc, NULL);
     if (i >= 0 && is_intt(p->u[i].type)) {
         GLsizei len = n > 64 / comps ? 64 / comps : n;
         GLint iv[64]; for (GLsizei k = 0; k < len; k++) for (int c = 0; c < comps; c++) iv[k * comps + c] = (GLint)v[k * comps + c];
-        uni_write(loc, len, iv, comps, 1, 0, 0); return;
+        uni_write(p, loc, len, iv, comps, 1, 0, 0); return;
     }
-    uni_write(loc, n, v, comps, 0, 0, 0);
+    uni_write(p, loc, n, v, comps, 0, 0, 0);
 }
-GL(glUniform1fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(loc, n, v, 1); }
-GL(glUniform2fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(loc, n, v, 2); }
-GL(glUniform3fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(loc, n, v, 3); }
-GL(glUniform4fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(loc, n, v, 4); }
-GL(glUniform1f, void, GLint loc, GLfloat x) { uni_floats(loc, 1, &x, 1); }
-GL(glUniform2f, void, GLint loc, GLfloat x, GLfloat y) { const GLfloat v[] = {x, y}; uni_floats(loc, 1, v, 2); }
-GL(glUniform3f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z) { const GLfloat v[] = {x, y, z}; uni_floats(loc, 1, v, 3); }
-GL(glUniform4f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z, GLfloat w) { const GLfloat v[] = {x, y, z, w}; uni_floats(loc, 1, v, 4); }
-GL(glUniform1i, void, GLint loc, GLint v) { uni_ints(loc, 1, &v, 1); }
-GL(glUniform1iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 1); }
-GL(glUniform2iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 2); }
-GL(glUniform3iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 3); }
-GL(glUniform4iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(loc, n, v, 4); }
-GL(glUniform1uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(loc, n, v, 1, 1, 0, 0); }
-GL(glUniform2uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(loc, n, v, 2, 1, 0, 0); }
-GL(glUniform3uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(loc, n, v, 3, 1, 0, 0); }
-GL(glUniform4uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(loc, n, v, 4, 1, 0, 0); }
-#define UMAT(name, c, r) GL(name, void, GLint loc, GLsizei n, uint32_t transpose, const GLfloat *v) { uni_write(loc, n, v, (c) * (r), 0, (transpose & 0xff) != 0, c); }
+GL(glUniform1fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(prog_of(S.prog), loc, n, v, 1); }
+GL(glUniform2fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(prog_of(S.prog), loc, n, v, 2); }
+GL(glUniform3fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(prog_of(S.prog), loc, n, v, 3); }
+GL(glUniform4fv, void, GLint loc, GLsizei n, const GLfloat *v) { uni_floats(prog_of(S.prog), loc, n, v, 4); }
+GL(glUniform1f, void, GLint loc, GLfloat x) { uni_floats(prog_of(S.prog), loc, 1, &x, 1); }
+GL(glUniform2f, void, GLint loc, GLfloat x, GLfloat y) { const GLfloat v[] = {x, y}; uni_floats(prog_of(S.prog), loc, 1, v, 2); }
+GL(glUniform3f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z) { const GLfloat v[] = {x, y, z}; uni_floats(prog_of(S.prog), loc, 1, v, 3); }
+GL(glUniform4f, void, GLint loc, GLfloat x, GLfloat y, GLfloat z, GLfloat w) { const GLfloat v[] = {x, y, z, w}; uni_floats(prog_of(S.prog), loc, 1, v, 4); }
+GL(glUniform1i, void, GLint loc, GLint v) { uni_ints(prog_of(S.prog), loc, 1, &v, 1); }
+GL(glUniform1iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(prog_of(S.prog), loc, n, v, 1); }
+GL(glUniform2iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(prog_of(S.prog), loc, n, v, 2); }
+GL(glUniform3iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(prog_of(S.prog), loc, n, v, 3); }
+GL(glUniform4iv, void, GLint loc, GLsizei n, const GLint *v) { uni_ints(prog_of(S.prog), loc, n, v, 4); }
+GL(glUniform1uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(prog_of(S.prog), loc, n, v, 1, 1, 0, 0); }
+GL(glUniform2uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(prog_of(S.prog), loc, n, v, 2, 1, 0, 0); }
+GL(glUniform3uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(prog_of(S.prog), loc, n, v, 3, 1, 0, 0); }
+GL(glUniform4uiv, void, GLint loc, GLsizei n, const GLuint *v) { uni_write(prog_of(S.prog), loc, n, v, 4, 1, 0, 0); }
+#define UMAT(name, c, r) GL(name, void, GLint loc, GLsizei n, uint32_t transpose, const GLfloat *v) { uni_write(prog_of(S.prog), loc, n, v, (c) * (r), 0, (transpose & 0xff) != 0, c); }
 UMAT(glUniformMatrix2fv, 2, 2) UMAT(glUniformMatrix3fv, 3, 3) UMAT(glUniformMatrix4fv, 4, 4) UMAT(glUniformMatrix2x3fv, 2, 3) UMAT(glUniformMatrix2x4fv, 2, 4)
 UMAT(glUniformMatrix3x2fv, 3, 2) UMAT(glUniformMatrix3x4fv, 3, 4) UMAT(glUniformMatrix4x2fv, 4, 2) UMAT(glUniformMatrix4x3fv, 4, 3)
+static prog_t *program_uniform_target(GLuint name, GLint loc, GLsizei count) {
+    if (!SP_CHECK(name, 1)) return NULL;
+    prog_t *p = prog_of(name);
+    if (!p->linked) { gl_error(GL_INVALID_OPERATION); return NULL; }
+    if (count < 0) { gl_error(GL_INVALID_VALUE); return NULL; }
+    if (loc == -1) return NULL;
+    int el, i = uni_of(p, loc, &el);
+    if (i < 0 || el >= (p->u[i].count ? p->u[i].count : 1)) { gl_error(GL_INVALID_OPERATION); return NULL; }
+    return p;
+}
+GL(glProgramUniform1i, void, GLuint name, GLint loc, GLint v) {
+    prog_t *p = program_uniform_target(name, loc, 1);
+    if (p) uni_ints(p, loc, 1, &v, 1);
+}
+GL(glProgramUniform4fv, void, GLuint name, GLint loc, GLsizei n, const GLfloat *v) {
+    prog_t *p = program_uniform_target(name, loc, n);
+    if (p) uni_floats(p, loc, n, v, 4);
+}
+GL(glProgramUniform4f, void, GLuint name, GLint loc, GLfloat x, GLfloat y, GLfloat z, GLfloat w) {
+    const GLfloat v[] = {x, y, z, w};
+    h_glProgramUniform4fv(name, loc, 1, v);
+}
 // Values read back from the program's own copy (LÖVE keeps the values a shader initialises its uniforms with): the first stage that has the uniform
 static void uni_read(GLuint pr, GLint loc, void *out, int as_int) {
     prog_t *p = prog_of(pr);

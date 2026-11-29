@@ -3001,6 +3001,20 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Found on:** LAYTON'S MYSTERY JOURNEY, v65536 ([PR #2955](https://github.com/seedds/nxnative/pull/2955)).
 - **Check:** `t_gl_imports` checks a padded two-row RG allocation, a byte-swapped 16-bit RED subimage, and float RG uploads into normalized and floating-point storage.
 
+### GL named textures and uniforms
+
+- **Symptom:** after the NVN intro, the game starts an EGL context and crashes at `pc=0`, `lr=main+0xcd2f4` in Shantae 1.0.1. With `DM_GL_STUBS=1`, the first missing call is `glTextureImage2DEXT`. The menu and game renderer also call missing named texture, uniform and primitive restart functions.
+- **Cause:** `eglGetProcAddress` returned null for entry points absent from the host's table. The load at `main+0xcd2c4` reads the `glTextureImage2DEXT` pointer from the loader's table. The next indirect call passes a texture name from `glGenTextures` and the AArch64 guest's pixel type and data pointer in two stack slots.
+- **Fix:** the EXT image call initializes the named texture and shares the bound-texture upload path without changing the unit's binding. The core named texture operations share the sampler-parameter and texel-buffer code. `glProgramUniform*` passes the destination program to the existing uniform writer. Programmable primitive restart splits an indexed draw at the specified index before adding the base vertex. Non-indexed draws and the existing fixed-index path retain their respective behavior.
+- **Found on:** [Shantae](../../dm/games/0100430013120000/README.md), which uses NVN for the intro and OpenGL for the Carbon Engine shell and game.
+
+### GL texture dimensions outside the supported range
+
+- **Symptom:** selecting the original mode in Shantae aborts in `teximg_impl` with `[gl] out of memory 11283641812889109505`, called by `glTexImage2D` from `main+0xeb9d0`.
+- **Cause:** the game supplies invalid image dimensions. A failing image load in the same renderer leaves its dimensions unset. `glTexImage2D` passed the dimensions to pixel conversion before checking the supported size, so `pixels_convert` tried to allocate the invalid area.
+- **Fix:** `glTexImage2D` records `GL_INVALID_VALUE` for negative or oversized dimensions and invalid levels before pixel conversion. The texture's previous contents and bindings are preserved.
+- **Found on:** [Shantae](../../dm/games/0100430013120000/README.md). `t_gl_imports` also exercises the import with oversized dimensions and checks that the previous texture remains intact.
+
 ### GL textures, swizzles and uploads
 
 - Textures are made on first use from the levels given so far (Digimon's loader defines them level by level). An upload into a texture a pending command buffer may still read is a blit in command order; any other is a CPU write. Metal reads a channel a format lacks as 0 (alpha 1) as GL does, so only luminance / alpha formats get a swizzle: Metal refuses a swizzle on a texture that can be a render target (`Texture swizzling is not compatable with MTLTextureUsageRenderTarget`, Digimon's first story scene).

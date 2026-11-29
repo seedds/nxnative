@@ -555,7 +555,12 @@ static void test_sampler_objects(int gpu) {
     h_glUniform1i(lt, 3); assert(u[1].unit == 3);
     h_glUniform1i(0, 5); h_glUniform1i(4095, 5); assert(u[1].unit == 3);
     GLint back = -1; h_glGetUniformiv(pr, lt, &back); assert(back == 3);
-    S.prog = was; p->linked = 0; p->nu = 0; p->u = NULL; h_glDeleteProgram(pr);
+    S.prog = was;
+    void (*set_sampler)(GLuint, GLint, GLint) = import("glProgramUniform1i");
+    set_sampler(pr, lt, 4); set_sampler(pr, -1, 5);
+    assert(S.prog == was && u[1].unit == 4 && h_glGetError() == GL_NO_ERROR);
+    set_sampler(pr, lt + 1, 5); assert(u[1].unit == 4 && h_glGetError() == GL_INVALID_OPERATION);
+    p->linked = 0; p->nu = 0; p->u = NULL; h_glDeleteProgram(pr);
 }
 
 // Extension names by gl_aliases.h (Fate/hollow ataraxia REMASTERED asks for its framebuffer functions by their EXT names, issue #2818), never by a stripped suffix; binds that
@@ -771,6 +776,8 @@ static void test_shared_contexts(void) {
     void (*tex_image)(GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, GLenum, const void *) = import("glTexImage2D");
     uint8_t pixels[32] = {0x3c, 0x51, 0x60, 0xff};
     tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+    tex_image(GL_TEXTURE_2D, 0, GL_RGBA8, 1 << 30, 1 << 30, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    assert(h_glGetError() == GL_INVALID_VALUE && tex_of(texture)->w == 4 && tex_of(texture)->h == 2);
     h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
     h_glViewport(0, 0, 4, 2);
     void *fence = h_glFenceSync(0x9117, 0);
@@ -2135,6 +2142,22 @@ static void test_dsa(void) {
     comp_sub2d(gen_t, 0, 0, 0, 4, 4, GL_COMPRESSED_RGBA_BPTC_UNORM, sizeof blk, blk); assert(h_glGetError() == GL_INVALID_OPERATION);
     tex_parami(gen_t, GL_TEXTURE_MIN_FILTER, GL_NEAREST); assert(h_glGetError() == GL_INVALID_OPERATION);
     tex_paramfv(gen_t, GL_TEXTURE_BORDER_COLOR, border); assert(h_glGetError() == GL_INVALID_OPERATION);
+    void (*image_ext)(GLuint, GLenum, GLint, GLint, GLsizei, GLsizei, GLint, GLenum, uint64_t, const void *) = import("glTextureImage2DEXT");
+    void (*paramf)(GLuint, GLenum, GLfloat) = import("glTextureParameterf");
+    void (*tex_buffer)(GLuint, GLenum, GLuint) = import("glTextureBuffer");
+    // Both guest stack arguments cross the GL guard. The named object is initialized without binding it.
+    GLuint ext_t; h_glGenTextures(1, &ext_t);
+    image_ext(ext_t, GL_TEXTURE_2D, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, sub2);
+    paramf(ext_t, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    assert(h_glGetError() == GL_NO_ERROR && tex_of(ext_t)->target == GL_TEXTURE_2D && tex_of(ext_t)->sp.magf == GL_NEAREST);
+    assert(tex_of(ext_t)->pend[0][0].data && !memcmp(tex_of(ext_t)->pend[0][0].data, sub2, sizeof sub2));
+    image_ext(ext_t, GL_TEXTURE_CUBE_MAP_POSITIVE_X, 0, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, sub2);
+    assert(h_glGetError() == GL_INVALID_OPERATION);
+    h_glDeleteTextures(1, &ext_t);
+    tex_buffer(tbuf, GL_RGBA32F, b);
+    assert(h_glGetError() == GL_NO_ERROR && tex_of(tbuf)->buffer == buf_of(b));
+    tex_buffer(tbuf, GL_RGBA32F, 0);
+    assert(h_glGetError() == GL_NO_ERROR && !tex_of(tbuf)->buffer);
     tex_storage2d(t3d, 1, GL_RGBA8, 4, 4); assert(h_glGetError() == GL_INVALID_OPERATION);
     tex_storage2d(tbuf, 1, GL_RGBA8, 4, 4); assert(h_glGetError() == GL_INVALID_OPERATION);
     tex_storage2d(t2d, 1, GL_RGBA8, 4, 4); assert(h_glGetError() == GL_INVALID_OPERATION);   // already immutable

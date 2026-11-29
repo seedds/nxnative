@@ -211,13 +211,19 @@ class Pfs0StorageTests {
             throw new HorizonResultException(ResultFs.NonRealDataVerificationFailed.Value);
         };
         Func<Nca, Nca, Func<IFileSystem>> matchNone = (b, u) => () => throw new HorizonResultException(ResultFs.NonRealDataVerificationFailed.Value);
+        // A patch whose pages all come from the update reads without a hash failure over any base (Minecraft Dungeons II 1.1.3.0); what it reads over the wrong base is marked
+        byte[] romWrong = LiteralColonRomFs(Encoding.UTF8.GetBytes("wrong-base"));
+        Func<Nca, Nca, Func<IFileSystem>> matchAny = (b, u) => () => new RomFsFileSystem(new MemoryStorage(ReferenceEquals(b, baseSparse) ? romA : romWrong));
+        Func<Nca, LibHac.Ncm.ContentType?> metaTypes = n =>
+            ReferenceEquals(n, baseSparse) || ReferenceEquals(n, updPatch) ? LibHac.Ncm.ContentType.HtmlDocument :
+            ReferenceEquals(n, baseLegal) || ReferenceEquals(n, updLegalFull) ? LibHac.Ncm.ContentType.LegalInformation : null;
 
-        (int Rc, string Log) RunCase(string name, System.Collections.Generic.List<Nca> bases, System.Collections.Generic.List<Nca> updates, Func<Nca, Nca, Func<IFileSystem>> openPatch) {
+        (int Rc, string Log) RunCase(string name, System.Collections.Generic.List<Nca> bases, System.Collections.Generic.List<Nca> updates, Func<Nca, Nca, Func<IFileSystem>> openPatch, Func<Nca, LibHac.Ncm.ContentType?> typeOf = null) {
             string dir = Path.Combine(tmp, name);
             Directory.CreateDirectory(dir);
             TextWriter saved = Console.Out;
             using var log = new StringWriter();
-            try { Console.SetOut(log); int rc = P.ExtractHtml(bases, updates, dir, openFull, openPatch); return (rc, log.ToString()); }
+            try { Console.SetOut(log); int rc = P.ExtractHtml(bases, updates, dir, openFull, openPatch, typeOf ?? (_ => null)); return (rc, log.ToString()); }
             finally { Console.SetOut(saved); }
         }
 
@@ -257,6 +263,17 @@ class Pfs0StorageTests {
         var c7 = RunCase("html_non_sparse_base_only", new() { baseLegal }, new(), matchNone);
         Check(c7.Rc == 0 && c7.Log.Contains("1 HtmlDocument NCAs"));
         Check(File.ReadAllText(Path.Combine(tmp, "html_non_sparse_base_only", "html0", "D:", "sample")) == "base-legal");
+
+        // 7b. A patch that reads cleanly over every base is read over the base of its content meta type, not the first in the package's order (the LegalInformation NCA first).
+        var c7b = RunCase("html_patch_by_meta_type", new() { baseLegal, baseSparse }, new() { updPatch, updLegalFull }, matchAny, metaTypes);
+        Check(c7b.Rc == 0 && c7b.Log.Contains("3 HtmlDocument NCAs"));
+        Check(File.ReadAllText(Path.Combine(tmp, "html_patch_by_meta_type", "html0", "D:", "sample")) == "patched-html");
+        Check(File.ReadAllText(Path.Combine(tmp, "html_patch_by_meta_type", "html2", "D:", "sample")) == "base-legal");
+
+        // 7c. A typed HtmlDocument patch with no base NCA of its type is read over none: not over the LegalInformation base, which is then read on its own.
+        var c7c = RunCase("html_patch_no_base_of_type", new() { baseLegal }, new() { updPatch }, matchAny, metaTypes);
+        Check(c7c.Rc == 0 && c7c.Log.Contains("patches none of the base game's") && c7c.Log.Contains("1 HtmlDocument NCAs"));
+        Check(File.ReadAllText(Path.Combine(tmp, "html_patch_no_base_of_type", "html0", "D:", "sample")) == "base-legal");
 
         // 8. End-to-end CLI (--html) on a synthetic base-only NSP containing a Program NCA and a sparse Manual NCA.
         string keysPath = Path.Combine(tmp, "dummy.keys"), baseNsp = Path.Combine(tmp, "sparse_base.nsp"), cliOut = Path.Combine(tmp, "html_cli_out");

@@ -157,8 +157,10 @@ static class P {
     // which base NCA it patches the header does not say, so the one it reads cleanly with passes the hash check. A sparse base Manual NCA is skipped only when an
     // update patch actually read through that exact base NCA; otherwise stop with exit code 4 (as for a sparse base Program NCA without its update) instead of
     // silently writing an incomplete HTML set.
+    // typeOf: an NCA's content type from its content meta (HtmlDocument or LegalInformation), null when not known (renamed NCA files, a package read without its content meta)
     internal static int ExtractHtml(List<Nca> bases, List<Nca> updates, string outDir,
-        Func<Nca, Func<IFileSystem>> openFull = null, Func<Nca, Nca, Func<IFileSystem>> openPatch = null) {
+        Func<Nca, Func<IFileSystem>> openFull = null, Func<Nca, Nca, Func<IFileSystem>> openPatch = null, Func<Nca, LibHac.Ncm.ContentType?> typeOf = null) {
+        typeOf ??= n => g_metaType.TryGetValue(n, out LibHac.Ncm.ContentType t) ? t : null;
         openFull ??= n => () => n.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
         openPatch ??= (b, u) => () => b.OpenFileSystemWithPatch(u, NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
         int k = 0, damagedBefore = g_damaged.Count;
@@ -177,7 +179,11 @@ static class P {
             bool patch = u.Header.GetFsHeader(Nca.GetSectionIndexFromType(NcaSectionType.Data, u.Header.ContentType)).IsPatchSection();
             if (!patch) { Copy(openFull(u), dst, null); created.Add(dst); k++; }   // a full NCA: its damage is the NSP's
             else {
-                Nca matched = bases.Find(b => Try(openPatch(b, u), dst));
+                // A patch is read over the base NCA of its own content type. Read by trial over every base, a patch whose pages all come from the update reads without a hash
+                // failure over any of them (Minecraft Dungeons II 1.1.3.0: its HtmlDocument patch over the base's LegalInformation NCA), and the first in the package's order won
+                LibHac.Ncm.ContentType? ut = typeOf(u);
+                var candidates = ut == null ? bases : bases.FindAll(b => typeOf(b) is not LibHac.Ncm.ContentType bt || bt == ut);
+                Nca matched = candidates.Find(b => Try(openPatch(b, u), dst));
                 if (matched != null) { Console.WriteLine($"{dst}: a patch of the base game's NCA"); patched.Add(matched); created.Add(dst); k++; }
                 else Console.WriteLine("[RED] an HtmlDocument NCA of the update patches none of the base game's: read over each, it fails the hash check");
             }
@@ -318,6 +324,9 @@ static class P {
     }
 
     // Files whose data failed the hash check: listed at the end; exit code 3 unless --allow-damaged
+    // Each NCA's content type as its package's content meta lists it (OpenNsp with a content meta type): HtmlDocument and LegalInformation are both NcaContentType.Manual in the NCA
+    // header, and an update's patch of one is matched to the base NCA of the same type, as Horizon mounts a patch over the base content of its type (ExtractHtml)
+    static readonly Dictionary<Nca, LibHac.Ncm.ContentType> g_metaType = new Dictionary<Nca, LibHac.Ncm.ContentType>(ReferenceEqualityComparer.Instance);
     static readonly List<string> g_damaged = new List<string>(); static bool g_allow; static Func<IFileSystem> g_lenient; static IFileSystem g_lenientFs;
     static bool HashError(HorizonResultException e) => e.ResultValue.Module == 2 && e.ResultValue.Description >= 4600 && e.ResultValue.Description < 4700;   // fs: integrity verification failures (2002-46xx)
     // Lists a file that failed the hash check and returns a new checked filesystem to read on with. LibHac's CachedStorage takes a block off its list before reading into it and
@@ -423,17 +432,17 @@ static class P {
         }
         if (only == null) return ncas;
         Fit(new[] { MissingKey(ks, ncas.FindAll(n => n.Header.ContentType == NcaContentType.Meta), path) });   // the content metas are read first, with the same keys
-        var listed = new HashSet<string>(); var titles = new List<ulong>();   // titles: every content meta of that type, to name them when none is the one asked for
+        var listed = new HashSet<string>(); var titles = new List<ulong>(); var types = new Dictionary<string, LibHac.Ncm.ContentType>();   // titles: every content meta of that type, to name them when none is the one asked for
         foreach (Cnmt cnmt in Metas(ncas)) {
             if (cnmt.Type != only) continue;
             titles.Add(cnmt.TitleId);
-            if (id == null || cnmt.TitleId == id) foreach (CnmtContentEntry c in cnmt.ContentEntries) listed.Add(Convert.ToHexString(c.NcaId).ToLowerInvariant());
+            if (id == null || cnmt.TitleId == id) foreach (CnmtContentEntry c in cnmt.ContentEntries) { string cid = Convert.ToHexString(c.NcaId).ToLowerInvariant(); listed.Add(cid); types[cid] = c.Type; }
         }
         if (id != null && titles.Count > 0 && !titles.Contains(id.Value))
             throw new Exception($"{Path.GetFileName(path)} has no {only} content meta of title {id:x16}; it has {string.Join(", ", titles.ConvertAll(t => t.ToString("x16")))}");
         if (listed.Count == 0) return ncas;
         var kept = new List<Nca>(); int other = 0;   // the meta NCAs list the others, not themselves
-        for (int i = 0; i < ncas.Count; i++) if (listed.Contains(ids[i])) kept.Add(ncas[i]); else if (ncas[i].Header.ContentType != NcaContentType.Meta) other++;
+        for (int i = 0; i < ncas.Count; i++) if (listed.Contains(ids[i])) { kept.Add(ncas[i]); g_metaType[ncas[i]] = types[ids[i]]; } else if (ncas[i].Header.ContentType != NcaContentType.Meta) other++;
         if (!kept.Exists(n => n.Header.ContentType == NcaContentType.Program)) {   // file names that are not content IDs (renamed NCAs): nothing matches, so read every NCA as before
             Console.WriteLine($"[RED] no NCA of {Path.GetFileName(path)} matches its {only} content meta by name (renamed NCA files?); reading all {ncas.Count}");
             return ncas;

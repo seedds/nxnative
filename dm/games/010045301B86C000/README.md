@@ -5,8 +5,14 @@ Update 1.1.0 (`v196608`) over the base cartridge. Unreal Engine 4.27, Nintendo S
 ## Memory and graphics
 
 - The NPDM declares 100 MiB of system resource. The game requests a 62 GiB engine region on startup. In a Mac probe with `DM_ALIAS_SIZE=0x118000000`, the existing Unreal rules gave it 4.06 GiB and ran `FMallocBinned3` on a host malloc zone. The probe reached frame 300 and ran for the full 18 seconds. The [engine region](../../../docs/reference/memory.md#unreals-engine-address-region-and-its-options), [allocator replacement](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator) and [SDK node-area rule](../../../docs/reference/memory.md#the-sdks-address-region-node-area) apply by engine or SDK code.
-- The game selects near-zero depth and an upper-left origin. Its default present interval is two refreshes at 60 Hz.
+- The game selects near-zero depth and an upper-left origin. Its stock present interval is two refreshes at 60 Hz.
 - The [shared LZ4 shader reader](../../../docs/reference/shaders.md#unreal-engine-427-shader-code-archives-lz4) decoded 28,391 entries from the global and two material archives. The split yielded 26,811 unique shaders: 5,740 vertex, 19,706 pixel, 1,362 compute and three geometry. The full Mac build reported 26,811 ready and zero lost accesses with Xcode 27.2 (27B52), Metal 32023.922.
+
+## Frame rate
+
+The profile defaults to 60 fps. The existing Unreal limiter writes one refresh into the game-thread and render-thread copies of `rhi.SyncInterval`. The rewriter finds `rhi.SyncInterval` and `t.MaxFPS` by name and `FixedFrameRate` through Unreal's reflection data on both the 1.0.0 cartridge and the 1.1.0 update. The 1.1.0 run needed writes only to `rhi.SyncInterval`. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
+
+On Apple M6 with macOS 27.2.1, 15-second samples standing in Sealed Cave from the same 1.1.0 autosave measured 30.1 fps at the stock limit and 60.0 fps at the new target. Median frame time fell from 33.31 to 16.66 ms and p99 from 35.53 to 18.19 ms. The p99 on-screen interval fell from 41.67 to 25.00 ms, with some presents still arriving one refresh late. The launcher also offers 30 fps, which can be selected with `DM_FPS_TARGET=30` in the app's `env.txt`.
 
 ## Mac verification
 

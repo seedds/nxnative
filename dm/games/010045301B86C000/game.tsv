@@ -24,6 +24,8 @@ zip_store	.bk2:.pak:.ucas:.utoc:.metallib
 # ---- Graphics ----
 # Observed at startup when the game calls nvnDeviceSetDepthMode.
 depth_mode	zero
+# Use the shared Unreal frame-rate controls. This title holds 60 fps with rhi.SyncInterval set to one refresh.
+fps_target	60
 
 # ---- Memory ----
 # The NPDM declares 100 MiB of system resource. The startup heap request fits in the 128 MiB heap region.

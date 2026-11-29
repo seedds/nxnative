@@ -8793,11 +8793,12 @@ static NSString *pso_manifest_read(NSString *path) {
     const uint8_t *b = raw.bytes;
     if (raw.length >= 2 && b[0] == 0x1f && b[1] == 0x8b) {
         if (raw.length > UINT32_MAX) return nil;
+        NSMutableData *out = [NSMutableData dataWithCapacity:raw.length < (1u << 24) ? raw.length * 4 : (1u << 26)];
+        if (!out) return nil;
         z_stream zs = {0};
         if (inflateInit2(&zs, 15 + 32) != Z_OK) return nil;
         zs.next_in = (Bytef *)b;
         zs.avail_in = (uInt)raw.length;
-        NSMutableData *out = [NSMutableData dataWithCapacity:raw.length < (1u << 24) ? raw.length * 4 : (1u << 26)];
         uint8_t chunk[65536];
         int rc = Z_OK;
         for (;;) {

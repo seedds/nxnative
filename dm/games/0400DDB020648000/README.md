@@ -14,7 +14,7 @@ A Switch 2 game: update v262144, SDK 20.5.3 built for the Switch 2 (`Ounce`), NV
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 |
 | `publish_shader_after_initialization` | [`patches.py`](patches.py) | build-gated (`afd670b6ba27b9e68d268e601bf91acd`, v262144): REDengine reserves a shader-cache slot and sets its reference count to 1 at `main+0x84dd30` before filling the record, so another worker can read a null control pointer (`mtl_prog_prefetch` abort); the patch keeps the count nonpositive until the three load paths finish and publishes it with `stlr` |
 
-[`pso_manifest.tsv`](pso_manifest.tsv) seeds pipeline prewarm from Mac captures covering the opening, Dogtown, and Nomad gameplay.
+[`pso_manifest.tsv`](pso_manifest.tsv.gz) seeds pipeline prewarm from Mac captures covering the opening, Dogtown, and Nomad gameplay.
 
 ## Shaders
 

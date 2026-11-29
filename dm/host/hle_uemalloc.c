@@ -12,6 +12,9 @@
 // 16 DumpAllocatorStats, 17 IsInternallyThreadSafe, 18 ValidateHeap, 19 GetDescriptiveName, 20 OnMallocInitialized (main+0x5e4c0e8: TryMalloc / TryRealloc call +0x18 / +0x28, GCreateMalloc
 // calls +0x88 and +0xa0; Free is main+0x10, which reads the pool base as GetAllocationSize does). OCTOPATH TRAVELER II's vtable has no OnMallocInitialized, so the 21st word copied
 // is the next vtable's offset to top, which nothing calls
+// Hogwarts Legacy's UE 4.27 (getter at slot 23) keeps slots 0–9 of the other 4.27 layout, then adds two slots with default false results (slot 11 also zeros its size output).
+// Slots 12–14 trim, schedule a trim, and wait for the trim (main+0x57b3bc8, +0x12e4940, +0x4322a0). The host drains its freed ring synchronously and has no trim task to join.
+// TLS setup and teardown are slots 15–16. Slots 17–24 stay as in the guest, from InitializeStatsMetadata through OnMallocInitialized.
 // Unreal Engine 4.24 (DRAGON BALL Z: KAKAROT, getter at slot 17) has 18 slots. Its interface predates TryMalloc and TryRealloc.
 // Malloc 3 takes x1/w2, Realloc 4 takes x1/x2/w3, Free 5 uses x1, QuantizeSize 6 takes x1/w2, and GetAllocationSize 7 stores 64 bits at [x2].
 // Trim, TLS cache setup and teardown, and DumpAllocatorStats move to slots 8, 9, 10, and 14. The two words after the getter are the next vtable's header.
@@ -31,15 +34,16 @@
 #include <pthread.h>
 #include <stdatomic.h>
 
-// Slot layouts: which slots the host fills, which drain the thread's freed ring (up to 2; 0 ends the list), and which do nothing (up to 5; 0 ends the list); the others keep the guest's own functions
-enum { UE5, UE4_27, UE5_6, UE3, UE4_24 };
+// Slot layouts: which slots the host fills, which drain the thread's freed ring, and which do nothing (0 ends either list); the others keep the guest's own functions
+enum { UE5, UE4_27, UE5_6, UE3, UE4_24, UE4_27_ASYNC_TRIM };
 // name: the slot of the name getter, which the rewriter reports (UE_MALLOC_SLOT); size32: the size arguments and results are 32-bit (UE3); try_malloc / try_realloc 0: no such slot
-static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim[2], nothing[5]; bool size32; } k_lay[] = {
+static const struct { int name, nslot, malloc_, try_malloc, realloc_, try_realloc, free_, quantize, get_size, trim[3], nothing[5]; bool size32; } k_lay[] = {
     [UE5] = { 22, 26, 6, 7, 8, 9, 10, 11, 12, { 13, 15 }, { 14, 19 } },             // trim: Trim, ClearAndDisableTLSCaches; nothing: SetupTLSCaches, DumpAllocatorStats
     [UE4_27] = { 19, 21, 3, 4, 5, 6, 7, 8, 9, { 10, 12 }, { 11, 16 } },
     [UE5_6] = { 26, 32, 6, 7, 8, 9, 10, 13, 14, { 15, 19 }, { 16, 17, 18, 23 } },   // trim: Trim, ClearAndDisableTLSCaches; nothing: Setup/Mark TLS caches, DumpAllocatorStats
     [UE3] = { -1, 25, 4, 0, 5, 0, 6, 3, 20, { 13, 22 }, { 21 }, true },             // trim: TLS cache flush, Trim; nothing: TLS cache setup
     [UE4_24] = { 17, 18, 3, 0, 4, 0, 5, 6, 7, { 8, 10 }, { 9, 14 } },
+    [UE4_27_ASYNC_TRIM] = { 23, 25, 3, 4, 5, 6, 7, 8, 9, { 12, 13, 16 }, { 14, 15 } },
 };
 static const struct { const char *build, *what; int layout; uint64_t obj, vtable, cut; uint32_t cut_insn; } k_ue[] = {   // cut_insn: the instruction the cut leaves
     // Batman: Arkham Knight 1.0.5: the allocator object (main+0x51818c0, bss), its vtable (main+0x329a408, 25 slots), the cut (main+0x192ec14: a branch past the inlined constructor)
@@ -193,7 +197,7 @@ static void fill(const uint8_t *vtable, int L, const char *what) {
     if (k_lay[L].try_realloc) slots[k_lay[L].try_realloc] = (void *)m_TryRealloc;
     slots[k_lay[L].free_] = (void *)m_Free;
     slots[k_lay[L].quantize] = s32 ? (void *)m_QuantizeSize32 : (void *)m_QuantizeSize; slots[k_lay[L].get_size] = s32 ? (void *)m_GetAllocationSize32 : (void *)m_GetAllocationSize;
-    for (int s = 0; s < 2 && k_lay[L].trim[s]; s++) slots[k_lay[L].trim[s]] = (void *)m_Trim;
+    for (int s = 0; s < 3 && k_lay[L].trim[s]; s++) slots[k_lay[L].trim[s]] = (void *)m_Trim;
     for (int s = 0; s < 5 && k_lay[L].nothing[s]; s++) slots[k_lay[L].nothing[s]] = (void *)m_Nothing;
     g_zone = malloc_create_zone(0, 0); malloc_set_zone_name(g_zone, "guest Unreal heap"); g_what = what;
 }

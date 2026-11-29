@@ -42,6 +42,7 @@ scripts/cheat_anchor.py	-	cheat files carried between builds offline: no game ru
 scripts/prepare_mod.py	-	offline mod exefs rewriter: no game runs it
 dm/tools/usage.py	-	the usage manifests
 dm/tools/il2cpp_sym.py	-	read-only IL2CPP address analysis; not part of a game build or the host
+dm/tools/proc_group.py	-	subprocess process-group supervision in build and regression scripts; runs no game code
 dm/tools/impact_map.tsv	-	this map
 dm/tools/lint_python_baseline.tsv	-	the lint baseline
 dm/gfx/hle_nv.c	hle:_ZN2nv*	graphics-library lifecycle and memory-query exports
@@ -53,6 +54,7 @@ dm/gfx/nvn/dmsh_abi.h	shader:stage:*	the shader library ABI (driver segment layo
 dm/gfx/nvn/nvn_mtl.m:atomic|imga	shader:image_atomic*	image atomics on Metal
 dm/gfx/nvn/nvn_mtl.m:warm_|prepare|prebuild|front_progress	present:pipeline_prepare	the prepare step and the prebuild before the first frame
 dm/gfx/nvn/nvn_mtl.m:pso_arch|arch_|pso_bundle	present:pipeline_archive	the pipeline archive
+dm/gfx/nvn/nvn_gpuarchiver.*	present:pipeline_archive	Metal compiler cache directory cleanup
 dm/gfx/nvn/nvn_mtl.m:^tf_|xfb	shader:transform_feedback	transform feedback
 dm/gfx/nvn/nvn_mtl.m:^geo_|^gs_	shader:stage:gs	geometry shaders
 dm/gfx/nvn/nvn_mtl.m:^lo_|^lop_	nvn:nvnColorStateSetLogicOp	logic operations
@@ -118,6 +120,8 @@ dm/gfx/tools/pso_offline.py	present:pipeline_prebuild	the offline pipeline archi
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
 dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
+dm/gfx/tools/kpka.py	shader:stage:*	RE Engine archive input to shader scanning
+dm/gfx/tools/shader_binary.py	shader:stage:*	NVN shader binary validation during scanning
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
 dm/tools/patch_nso.py	*:*	the rewriter: every game's code
 dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter

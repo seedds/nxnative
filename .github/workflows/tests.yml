@@ -59,8 +59,7 @@ jobs:
           cd dm/gfx/tests
           make GAME="$GAME" -j3 t_perf_order
           ./t_perf_order --cpu 2>&1 | tee ../../../logs/t_perf_order.log
-          make GAME="$GAME" -j3 t_pso_archive
-          ./t_pso_archive --cache-only 2>&1 | tee ../../../logs/t_pso_archive-cache.log
+          make check_t_gpuarchiver 2>&1 | tee ../../../logs/t_gpuarchiver.log
           make GAME="$GAME" -j3 perf-order-tsan 2>&1 | tee ../../../logs/t_perf_order-tsan.log
           make GAME="$GAME" -j3 tsan-dirty-init tsan-dirty-reuse 2>&1 | tee ../../../logs/t_dirty-tsan.log
           make GAME="$GAME" -j3 present-history-tsan 2>&1 | tee ../../../logs/t_present_history-tsan.log
@@ -132,10 +131,10 @@ jobs:
           cache-dependency-path: .github/requirements/coverage.txt
       - name: Install coverage.py and the packages the tools import
         run: python -m pip install -r .github/requirements/coverage.txt
-      - name: Install SPIRV-Tools for the Vulkan shader tests
+      - name: Install shader tools for the Vulkan and OpenGL tests
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install spirv-tools
+        run: brew install spirv-tools glslang
       - name: Host unit tests (dm/host/tests), llvm-cov
         continue-on-error: true
         run: |
@@ -199,10 +198,10 @@ jobs:
       - uses: actions/setup-dotnet@a98b56852c35b8e3190ac28c8c2271da59106c68 # v6.0.0
         with:
           dotnet-version: '10.0.x'   # the committed translator and nx_extract are native (no .NET); test_pfs0_storage and test_romfs_read build nx_extract's own code
-      - name: Install spirv-val   # spirv-cross is the in-repo build (dm/gfx/tools/spirv_cross_bin)
+      - name: Install spirv-val and glslangValidator   # spirv-cross is the in-repo build (dm/gfx/tools/spirv_cross_bin)
         env:
           HOMEBREW_NO_AUTO_UPDATE: 1
-        run: brew install spirv-tools
+        run: brew install spirv-tools glslang
       - name: Run the test files
         env:
           DM_GAME: ${{ env.GAME }}   # test_tbdr_budget runs a tool that needs a profile
@@ -210,6 +209,7 @@ jobs:
         run: |
           mkdir -p logs
           failed=0
+          env -u DM_GAME python dm/gfx/tests/test_kpka.py || failed=1
           for f in dm/tools/tests/test_*.py dm/ios/tests/test_*.py dm/gfx/tests/test_*.py; do
             echo "::group::$f"
             python -m unittest -v "$f" 2>&1 | tee "logs/$(basename "$f").log" || { echo "::error::$f failed"; failed=1; }

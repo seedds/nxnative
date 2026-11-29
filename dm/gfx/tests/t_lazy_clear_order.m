@@ -114,6 +114,56 @@ int main(void) { @autoreleasepool {
     }
     CHECK(zero_buf(1).length == (4u << 20), "the large rectangle keeps the zero buffer at 4 MiB");
     adjacent_texture_clears();
+    // Bindless/pool shader adopts a barrier-free waiting clear via lc_take, but lands it first once a barrier intervenes.
+    {
+        tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99830,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "bindless lazy clear target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+            NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->rf.bindless = 1; pr->sh[1]->rf.pool = 1;
+            for (int with_bar = 0; with_bar < 2; with_bar++) {
+                state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+                p_set_rt rt = {.n = 1, .color = {&t}}, rt_view = rt, empty = {0};
+                rt_view.has_cview[0] = 1; rt_view.cview[0] = (view_t){.set_format = 1, .format = NVN_FORMAT_RGBA8, .set_levels = 1, .base_level = 0, .nlevels = 1};
+                R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+                lc_push(); R.rt = empty;
+                if (with_bar) g_fb_bar++;
+                R.rt = rt_view; R.has_rt = 1;
+                uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+                lc_take(pr);
+                mtl_lc_stats(&t1, &l1);
+                CHECK((t1 - t0) == (uint64_t)!with_bar && (l1 - l0) == (uint64_t)with_bar,
+                      with_bar ? "bindless draw lands waiting clear after barrier" : "bindless draw adopts barrier-free waiting clear");
+                mtl_sub_commit(); mtl_drain();
+            }
+            mtl_tex_release(&t);
+        }
+    }
+    // A waiting clear covering multiple layers must not be adopted by a single-layer view of layer 0.
+    {
+        tex_t arr = {.magic = MAGIC('T','E','X',0), .serial = 99831,
+            .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 4, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&arr, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "array lazy clear target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&arr); serial_put(arr.serial, mt);
+            NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1;
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            p_set_rt rt_all = {.n = 1, .color = {&arr}}, rt_one = rt_all, empty = {0};
+            rt_one.has_cview[0] = 1; rt_one.cview[0] = (view_t){.set_layers = 1, .min_layer = 0, .nlayers = 1};
+            R.rt = rt_all; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+            lc_push(); R.rt = empty;
+            R.rt = rt_one; R.has_rt = 1;
+            uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            lc_take(pr);
+            mtl_lc_stats(&t1, &l1);
+            CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "multi-layer waiting clear lands instead of being adopted by single-layer view");
+            mtl_sub_commit(); mtl_drain();
+            mtl_tex_release(&arr);
+        }
+    }
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

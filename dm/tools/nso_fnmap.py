@@ -6,24 +6,33 @@
 #   Data offsets (globals): the adrp + add/ldr/str pairs in the old build that compute exactly that address are decoded at the same place in the new build when their function is an exact match; several references must agree.
 # One line per offset: old → new, method, old / new containing function; reported in red when the instruction at the new place differs (after masking) from the old one.
 # The .orig.bin files are produced by dm/tools/nso.py (the whole memory image).
-import bisect, collections, difflib, hashlib, struct, sys
-import numpy as np
+import array, bisect, collections, difflib, hashlib, os, sys
+try:
+    import numpy as np
+except ImportError:
+    np = None
+_TOOLS = os.path.dirname(os.path.abspath(__file__))
+if _TOOLS not in sys.path: sys.path.insert(0, _TOOLS)
+import nso_code
 
 class Img:
     def __init__(self, path):
-        self.b = open(path, 'rb').read()
-        self.w = np.frombuffer(self.b[:len(self.b) // 4 * 4], dtype='<u4')
-        m0 = struct.unpack_from('<I', self.b, 4)[0]
-        ehs = m0 + struct.unpack_from('<i', self.b, m0 + 16)[0]
-        _, penc, cenc, tenc = self.b[ehs:ehs + 4]
-        assert (penc, cenc, tenc) == (0x1b, 0x03, 0x3b), f'eh_frame_hdr encodings {penc:#x} {cenc:#x} {tenc:#x}'
-        n = struct.unpack_from('<I', self.b, ehs + 8)[0]
+        with open(path, 'rb') as f:
+            self.b = f.read()
+        aligned = self.b[:len(self.b) // 4 * 4]
+        if np is not None:
+            self.w = np.frombuffer(aligned, dtype='<u4')
+        else:
+            self.w = array.array('I')
+            self.w.frombytes(aligned)
+            if sys.byteorder != 'little': self.w.byteswap()
+        limit = len(self.w) * 4
         fn = {}
-        for i in range(n):
-            loc, fde = struct.unpack_from('<ii', self.b, ehs + 12 + i * 8); loc += ehs; fde += ehs
-            pc0 = fde + 8 + struct.unpack_from('<i', self.b, fde + 8)[0]; size = struct.unpack_from('<I', self.b, fde + 12)[0]
-            if pc0 != loc: continue   # skip FDEs whose encoding is not pcrel sdata4
-            fn[loc] = max(fn.get(loc, 0), size)
+        for s, e in nso_code.fde_ranges(self.b):
+            if 0 <= s < e <= limit:
+                fn[s] = max(fn.get(s, 0), e - s)
+        if not fn:
+            raise ValueError(f'{path}: no usable .eh_frame function ranges')
         self.starts = sorted(fn); self.size = fn
         self.mask = masked(self.w, min(self.starts), max(s + fn[s] for s in self.starts))
         self.hash = {s: hashlib.sha1(self.mask[s // 4:(s + fn[s]) // 4].tobytes()).digest() for s in self.starts}
@@ -34,13 +43,31 @@ class Img:
 
 def masked(w, lo, hi):
     """mask address-dependent bits word by word within lo..hi (unchanged outside)"""
+    rules = ((0x7c000000, 0x14000000, 0xfc000000),   # b / bl
+             (0xff000010, 0x54000000, 0xff00001f),   # b.cond
+             (0x7e000000, 0x34000000, 0xff00001f),   # cbz / cbnz
+             (0x7e000000, 0x36000000, 0xfff8001f),   # tbz / tbnz
+             (0x1f000000, 0x10000000, 0x9f00001f),   # adr / adrp
+             (0x3b000000, 0x18000000, 0xff00001f))   # literal ldr
+    if np is None:
+        m = array.array('I', w)
+        a, b = lo // 4, hi // 4
+        for i in range(a, b):
+            v = w[i]
+            for msk, val, keep in rules:
+                if (v & msk) == val: m[i] = v & keep; break
+        for i in range(a, b):
+            v = w[i]
+            if (v & 0x9f000000) != 0x90000000: continue
+            rd = v & 31
+            for j in range(i + 1, min(i + 9, b)):
+                u = w[j]
+                if ((u & 0xff800000) == 0x91000000 or (u & 0x3b000000) == 0x39000000) and (u >> 5) & 31 == rd:
+                    m[j] &= ~0x3ffc00 & 0xffffffff; break
+                if (u & 31) == rd and (u & 0x9f000000) != 0x90000000 and (u & 0x3b000000) != 0x39000000: break
+        return m
     m = w.copy(); s = slice(lo // 4, hi // 4); x = m[s]
-    for msk, val, keep in ((0x7c000000, 0x14000000, 0xfc000000),   # b / bl
-                           (0xff000010, 0x54000000, 0xff00001f),   # b.cond
-                           (0x7e000000, 0x34000000, 0xff00001f),   # cbz / cbnz
-                           (0x7e000000, 0x36000000, 0xfff8001f),   # tbz / tbnz
-                           (0x1f000000, 0x10000000, 0x9f00001f),   # adr / adrp
-                           (0x3b000000, 0x18000000, 0xff00001f)):  # literal ldr
+    for msk, val, keep in rules:
         sel = (x & msk) == val; x[sel] &= keep
     # add (64-bit immediate) / ldr / str (unsigned offset) within 8 instructions after an adrp, based on its destination register: mask the low 12 bits
     raw = w[s]; adrp = np.nonzero((raw & 0x9f000000) == 0x90000000)[0]
@@ -55,7 +82,7 @@ def masked(w, lo, hi):
 def adrp_refs(img, target):
     """instruction pairs in img whose adrp + add/ldr/str compute exactly target"""
     out = []; w = img.w; page = target & ~0xfff
-    cand = np.nonzero((w & 0x9f000000) == 0x90000000)[0]
+    cand = np.nonzero((w & 0x9f000000) == 0x90000000)[0] if np is not None else [i for i, v in enumerate(w) if (v & 0x9f000000) == 0x90000000]
     for i in cand:
         v = int(w[i]); imm = ((v >> 29) & 3) | (((v >> 5) & 0x7ffff) << 2)
         if imm & (1 << 20): imm -= 1 << 21
@@ -80,7 +107,10 @@ def pair_addr(img, a, b):
     return (a & ~0xfff) + (imm << 12) + lo
 
 def main():
-    old, new = Img(sys.argv[1]), Img(sys.argv[2])
+    try:
+        old, new = Img(sys.argv[1]), Img(sys.argv[2])
+    except (AssertionError, OSError, ValueError) as e:
+        sys.exit(f'[RED] {e}')
     by_new = collections.defaultdict(list)
     for s, h in new.hash.items(): by_new[h].append(s)
     by_old = collections.Counter(old.hash.values())

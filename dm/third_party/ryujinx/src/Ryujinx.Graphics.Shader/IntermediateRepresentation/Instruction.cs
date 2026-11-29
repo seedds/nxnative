@@ -134,6 +134,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         // nxnative: opaque-triangle traversal for a software continuation
         // scheduler. Writes a typed private hit context; never reads BVH bytes.
         RayQueryTrace,
+        Sam,
+        Ram,
 
         Count,
 

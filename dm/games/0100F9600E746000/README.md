@@ -36,7 +36,7 @@ From an empty save (the first boot writes the save and shows the controls screen
 
 A windowed session played by hand with a controller (the recorded input has analog stick values) and sound, 17,700 frames (about 5 minutes) from an empty save through the menus, stage 1 with Irori and its boss into stage 2: frame time p50 16.66–16.78 ms in every 300-frame report, 0 `[RED]`, 0 `UNIMPL`, no crash, 0 audio underruns in 62,000 device callbacks, footprint up to 2.59 GB. The player heard correct sound, and the slowdown under heavy fire that the arcade board has. The pause menu (RETURN TO GAME, RESTART, OPTION SETTING, QUICK SAVE / QUICK LOAD, GAME RESET, RANKING VIEWER, MATERIALS ROOM) opens and closes. The save is written at the first boot (four transactional commits).
 
-Recorded with `DM_PSO_RECORD` from a fresh root, that session is this folder's [`pso_manifest.tsv`](pso_manifest.tsv) (15 shaders, 9 render pipelines). The shader tables come from the NSP script's split of the shaders in `main` and the RomFS, unchanged.
+Recorded with `DM_PSO_RECORD` from a fresh root, that session is this folder's [`pso_manifest.tsv`](pso_manifest.tsv.gz) (15 shaders, 9 render pipelines). The shader tables come from the NSP script's split of the shaders in `main` and the RomFS, unchanged.
 
 ## Open
 

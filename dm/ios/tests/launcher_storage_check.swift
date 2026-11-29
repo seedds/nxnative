@@ -1,6 +1,46 @@
 // The launcher's storage (LauncherSettings.swift LauncherModel), run by test_launcher_storage.py on macOS: only choices that differ from the game's default are
 // stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn)
 import Foundation
+import zlib
+
+private final class StubManifestProtocol: URLProtocol {
+    static var handler: ((URLRequest) -> (Int, [String: String], Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let (status, headers, body) = Self.handler?(request) ?? (500, [:], Data())
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private func gzipTest(_ text: String) -> Data {
+    let src = Data(text.utf8)
+    var zs = z_stream()
+    precondition(deflateInit2_(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK)
+    defer { deflateEnd(&zs) }
+    var out = Data()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+    src.withUnsafeBytes { raw in
+        zs.next_in = raw.bindMemory(to: Bytef.self).baseAddress.map { UnsafeMutablePointer(mutating: $0) }
+        zs.avail_in = uInt(raw.count)
+        while true {
+            let rc: Int32 = chunk.withUnsafeMutableBytes { dst in
+                zs.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                zs.avail_out = uInt(dst.count)
+                return deflate(&zs, Z_FINISH)
+            }
+            let have = chunk.count - Int(zs.avail_out)
+            if have > 0 { out.append(contentsOf: chunk[0..<have]) }
+            if rc == Z_STREAM_END { break }
+            precondition(rc == Z_OK)
+        }
+    }
+    return out
+}
 @main struct Check {
     static func main() {
         var failed = 0
@@ -99,6 +139,35 @@ import Foundation
         launched.reset(); launched.apply()
         expect(launched.values["DM_OPMODE"] == "0" && d.string(forKey: "launcher.DM_OPMODE") == "1", "Reset then Play keeps the saved choice of a setting fixed at launch")
         unsetenv("DM_OPMODE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_OPMODE")
+        // Locked range overrides through both launch environment and env-file key lists: nonfinite, overflowing, out-of-range and valid values
+        expect(mm.rangeLabel(macScale, .nan) == "nan" && mm.rangeLabel(macScale, .infinity) == "inf" && mm.rangeLabel(macScale, 1e100) == String(1e100),
+               "rangeLabel handles nonfinite and overflowing doubles without trapping")
+        d.set("0.80", forKey: "launcher.DM_RENDER_SCALE")
+        for (sourceKey, isLaunch) in [("DM_ENV_LAUNCH_KEYS", true), ("DM_ENV_FILE_KEYS", false)] {
+            setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1)
+            setenv(sourceKey, "DM_RENDER_SCALE", 1)
+            for raw in ["nan", "inf", "-inf", "1e100", "0.25", "2.0", "invalid", "0.75"] {
+                setenv("DM_RENDER_SCALE", raw, 1)
+                let lm = LauncherModel(mac.settings, defaults: d)
+                lm.values["DM_OPMODE"] = "1"
+                let disp = lm.rangeDisplay(macScale)
+                if raw == "0.75" {
+                    expect(disp == .slider(value: 0.75, bounds: 0.5...1.0, step: 0.05, label: "1200 × 675 (75 %)"),
+                           "valid locked range \(raw) (\(sourceKey)) renders slider with expected bounds and pixel label")
+                } else {
+                    expect(disp == .raw(raw), "unsafe/out-of-range locked range \(raw) (\(sourceKey)) renders raw text without slider")
+                }
+                expect(lm.fixed.contains("DM_RENDER_SCALE") && lm.fromLaunch.contains("DM_RENDER_SCALE") == isLaunch && lm.values["DM_RENDER_SCALE"] == raw,
+                       "locked range \(raw) (\(sourceKey)) preserves locked state and original value")
+                lm.reset(); lm.apply()
+                expect(String(cString: getenv("DM_RENDER_SCALE")) == raw && d.string(forKey: "launcher.DM_RENDER_SCALE") == "0.80",
+                       "locked range \(raw) (\(sourceKey)) preserves launch env and saved choice across reset/apply")
+                if isLaunch && ["nan", "inf", "1e100", "2.0", "0.75"].contains(raw) {
+                    failed += checkLockedRangeLayout(lm, defaults: d, label: raw)
+                }
+            }
+        }
+        unsetenv("DM_RENDER_SCALE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_RENDER_SCALE")
         // The cloud-save dialog's answers name the cloud's save (save_sync.c read_choice), whichever side the player keeps
         let lh = String(repeating: "a", count: 32), ch = String(repeating: "b", count: 32)
         let both = SaveSyncReport(line: "sync=1 cloud=1 local=\(lh) saved=1 files=1 size=1 chash=\(ch) csaved=2 cfiles=1 csize=1 cdevice=iPhone17,1 sametitle=1 conflict=1 pull=0")!
@@ -133,6 +202,59 @@ import Foundation
         setenv("DM_SAVE_SYNC", "/tmp/env-cloud", 1)
         expect(SaveCheck.effectiveFolder(defaults: d) == "/tmp/env-cloud" && SaveSyncReport.syncEnabled(SaveCheck.effectiveFolder(defaults: d)), "DM_SAVE_SYNC path overrides saved folder")
         unsetenv("DM_SAVE_SYNC"); d.removeObject(forKey: "cloudSaves.folder")
+        // PrewarmManifestUpdate: gzip inflation, strict row validation, ETag conditional fetch, and atomic preservation on errors
+        let sample = "# Pok\u{00e9}mon \u{2014} header\nS\t0123456789abcdef_b\t0\nS\t0123456789abcdef_bgv\t0\nG\t0123456789abcdef\tfedcba9876543210\nC\t0123456789abcdef_b\nR\t" + String(repeating: "0a", count: 512) + "\nM\t-\t" + String(repeating: "1b", count: 512) + "\n"
+        let gz = gzipTest(sample)
+        let multi = gzipTest("# part 1\nC\t0123456789abcdef_b\n") + gzipTest("R\t00ff\n")
+        expect(PrewarmManifestUpdate.validate(gz) == 3, "validate counts R, C, M rows and accepts UTF-8 comments, legacy S/_bgv and G rows")
+        expect(PrewarmManifestUpdate.validate(multi) == 2, "validate handles multi-member gzip")
+        expect(PrewarmManifestUpdate.validate(Data(sample.utf8)) == nil, "validate rejects uncompressed text")
+        expect(PrewarmManifestUpdate.validate(gz.dropLast(4)) == nil, "validate rejects truncated gzip")
+        expect(PrewarmManifestUpdate.validate(gz + Data("junk".utf8)) == nil, "validate rejects trailing garbage after gzip")
+        expect(PrewarmManifestUpdate.validate(gz, maxInflated: 32) == nil, "validate enforces decompressed size cap")
+        expect(PrewarmManifestUpdate.validate(gzipTest("<html>not a manifest</html>\n")) == nil, "validate rejects HTML error pages")
+        expect(PrewarmManifestUpdate.validate(gzipTest("R\t00f\n")) == nil, "validate rejects odd-length hex rows")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubManifestProtocol.self]
+        let stubSession = URLSession(configuration: cfg)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-manifest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let dest = tmpDir.appendingPathComponent("pso_manifest.tsv.gz")
+        let manifestURL = URL(string: "https://raw.githubusercontent.com/seedds/nxnative/main/dm/games/010015100B514000/pso_manifest.tsv.gz")!
+        func runUpdate() -> PrewarmManifestUpdate.Result {
+            var got: PrewarmManifestUpdate.Result?
+            PrewarmManifestUpdate.update(url: manifestURL, destination: dest, defaults: d, session: stubSession) { got = $0 }
+            let deadline = Date().addingTimeInterval(5)
+            while got == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return got ?? .failed("timeout")
+        }
+        var seenETag: String?
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (200, ["ETag": "\"v1\""], gz)
+        }
+        expect(runUpdate() == .updated(pipelines: 3) && seenETag == nil && (try? Data(contentsOf: dest)) == gz, "update saves validated gzip manifest and ETag on HTTP 200")
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (304, [:], Data())
+        }
+        expect(runUpdate() == .upToDate(pipelines: 3) && seenETag == "\"v1\"", "update sends If-None-Match and reports upToDate on HTTP 304")
+        StubManifestProtocol.handler = { _ in (200, ["ETag": "\"bad\""], gzipTest("not valid\n")) }
+        if case .failed = runUpdate() {
+            expect((try? Data(contentsOf: dest)) == gz, "invalid payload fails without overwriting existing downloaded manifest")
+        } else {
+            expect(false, "invalid payload must fail")
+        }
+        StubManifestProtocol.handler = { _ in (404, [:], Data()) }
+        expect(runUpdate() == .notFound && (try? Data(contentsOf: dest)) == gz, "HTTP 404 reports notFound without deleting existing manifest")
+        try? FileManager.default.removeItem(at: dest)
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (200, ["ETag": "\"v2\""], multi)
+        }
+        expect(runUpdate() == .updated(pipelines: 2) && seenETag == nil, "missing local file drops stale If-None-Match and re-downloads")
+        d.removeObject(forKey: "prewarm.manifest.etag"); d.removeObject(forKey: "prewarm.manifest.rows")
         failed += checkLauncherLayout(LauncherModel(mac.settings, defaults: d), defaults: d)
         print("launcher storage: \(failed) failed")
         exit(failed == 0 ? 0 : 1)

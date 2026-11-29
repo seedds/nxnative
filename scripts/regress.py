@@ -92,6 +92,7 @@ proc_group = load_module('proc_group', REPO / 'dm/tools/proc_group.py')   # a jo
 tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work folder's quiet folders as one file each, and an old revision's compile cache
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
+tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
@@ -295,13 +296,16 @@ class Game:
             own = self.build / 'profile' / self.id
             if (own / 'shader_map.tsv').is_file():
                 extra = [own / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (own / n).is_file()]
+            else:
+                # An older build needs this revision's reader to generate the tables in dst.
+                extra = tool_inputs.shader_split_files(tree.path)
         key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
         if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
-        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst)
+        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
 
-    def _ensure_split(self, tree, dst):
+    def _ensure_split(self, tree, dst, table_inputs):
         if getattr(self, 'kind', None) != 'nvn': return
         tid = getattr(tree, 'id', str(tree.path))
         if (dst / 'shader_map.tsv').is_file():
@@ -328,7 +332,7 @@ class Game:
         dlc = [str(p) for p in sorted(aoc.iterdir()) if p.is_dir() or p.suffix == '.img'] if aoc.is_dir() else []
         split_py = tree.path / 'dm/gfx/tools/shader_split.py'
         manual = dst / 'shader_facts_manual.tsv'
-        key_parts = [digest([split_py, dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
+        key_parts = [digest(table_inputs + [dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
         for r, m in zip(roms, mains):
             rp, mp = Path(r), Path(m)
             key_parts.append(f'{rp}:{rp.stat().st_size if rp.is_file() else "dir"}:{mp}:{mp.stat().st_size}')
@@ -994,40 +998,15 @@ def modules_for(tree, g, rewrite, jobs):
     shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
     if has_nro: shutil.copyfile(nro, tmp / 'nro.tsv')
     say(f'  {g.id}: rewriting {len(src)} modules with the rewriter of {tree.id}')
-    groups, todo, stop_sig = {}, list(src), signal.SIGTERM
     try:
-        while todo or groups:
-            while todo and len(groups) < jobs:
-                m = todo.pop(0); f = open(tmp / f'rewrite_{m}.log', 'w')
-                try:
-                    grp = proc_group.Group([sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m], env=mods, stdout=f, stderr=subprocess.STDOUT)
-                except BaseException:
-                    f.close(); raise
-                groups[m] = (grp, f)
-            for m in [m for m, (grp, _) in groups.items() if grp.p.poll() is not None]:
-                grp, f = groups[m]
-                if grp.p.returncode:
-                    raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {m} (see {tmp / f"rewrite_{m}.log"})')
-                groups.pop(m)
-                try:
-                    rc = grp.finish()
-                    if grp.stragglers:
-                        msg = f'[RED] patch_nso.py exited, but {proc_group.describe(grp.stragglers)} still ran {grp.drain:g} s later and was stopped: what it writes may be incomplete\n'
-                        os.write(f.fileno(), msg.encode())
-                except BaseException:
-                    groups[m] = (grp, f); raise
-                finally:
-                    if m not in groups: f.close()
-                if rc or grp.stragglers:
-                    raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {m} (see {tmp / f"rewrite_{m}.log"})')
-            if todo or groups: time.sleep(0.2)
-    except KeyboardInterrupt:
-        stop_sig = signal.SIGINT; raise
-    finally:
-        try:
-            proc_group.stop_all([grp for grp, _ in groups.values()], stop_sig)
-        finally:
-            for _, f in groups.values(): f.close()
+        proc_group.run_parallel(
+            src, jobs,
+            lambda m: [sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m],
+            lambda m: tmp / f'rewrite_{m}.log',
+            env=mods, tool='patch_nso.py',
+        )
+    except proc_group.ParallelError as e:
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {e.item} (see {e.log})') from None
     (tmp / '.done').write_text('')
     if dst.exists():
         if modules_complete(dst, src, has_nro):
@@ -1257,7 +1236,7 @@ def smoke_context(g, art, route, a, hardware):
     env = {k: v for k, v in os.environ.items() if k.startswith(('DM_', 'DMSH_', 'XLATE_')) and not k.startswith('DM_SAVE_SYNC')}   # cloud saves are off in every run (run_env)
     # Version 2 also records pipeline_status: older cached runs cannot establish whether the profile matched runtime depth.
     return json.loads(json.dumps({'checks': 2, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
-                                 'profile': digest(sorted(art['profile'].glob('*.tsv'))), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
+                                 'profile': digest(sorted([*art['profile'].glob('*.tsv'), *art['profile'].glob('pso_manifest.tsv.gz')])), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
                                  'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang}))
 
 
@@ -1517,11 +1496,12 @@ def artifacts(tree, g, a, rewrite):
 
 
 def profile_tables(tree, g, m, out):
-    """The tables the host reads beside the shader map (pso_manifest.tsv, the pair lists, ...): the tree's, with c1_full.tsv and cb_extent.tsv as the chain build made them"""
+    """The tables the host reads beside the shader map (pso_manifest.tsv.gz / pso_manifest.tsv, the pair lists, ...): the tree's, with c1_full.tsv and cb_extent.tsv as the chain build made them"""
     prof = game_root(g) / 'profile' / f'{tree.id}-{m["key"]}'
     if not (prof / '.done').is_file():
         prof.mkdir(parents=True, exist_ok=True)
         for f in g.profile_dir(tree).glob('*.tsv'): shutil.copyfile(f, prof / f.name)
+        if (gz := g.profile_dir(tree) / 'pso_manifest.tsv.gz').is_file(): shutil.copyfile(gz, prof / gz.name)
         for f in (out / 'profile').glob('*.tsv') if g.kind == 'nvn' else []:
             if f.name in ('c1_full.tsv', 'cb_extent.tsv'): shutil.copyfile(f, prof / f.name)
         (prof / '.done').write_text('')

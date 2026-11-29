@@ -1474,3 +1474,19 @@ The MKW NSP folder's `0400C3F00006E000-work/analysis/dirty-range-cache-20261117/
   3. `res_check` requires both `a.heap` and `a` in `g_res_objects` for `MTLHeapTypePlacement` resources while keeping the heap-only check for `MTLHeapTypeAutomatic` stand-in heaps.
 - **Check:** `t_pool_cow_residency` (`MTL_DEBUG_LAYER=1`, `DM_NVN_ENC_THREAD=0/1`) plus updated `t_pool_standin`, `t_pool_typebridge`, `t_pool_notes`, `t_pool_replay`, `t_pool_seen_replace`, `t_pool_retire`, `t_tbuf_live`, `t_res_commit`, `t_res_cb`, and `t_pool_standin_sparse`.
 - **Found on:** audited while investigating [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([issue #1810](https://github.com/seedds/nxnative/issues/1810)). **Open:** confirmation on the reporter's cave-revisit save in #1810 awaits retest.
+
+### Pool finalization teardown order, ghost eviction, and pool-table residency checks
+
+- **Symptom:** a GPU page fault during world streaming or area transitions when memory pools and textures are finalized concurrently with replay, or `[RED] missing residency #…: pool_snap(…) slot … stale resource ID` / `treg.gone.view` under `DM_RES_CHECK=1`.
+- **Cause:** four host NVN pool-teardown and handle-resolution gaps found while auditing `nvn_mtl.m`, `nvn_owner.m`, and `hle_nvn.c`:
+  1. `mtl_alias_drop_pool` ran `own_pool_finalize_locked` under `g_smu` and unlocked before `treg_drop_pool_views` took `g_rmu` to mark descriptors `gone = 1`, and `nvnMemoryPoolFinalize` cleared `pool->magic = 0` only afterward. A concurrent replay lookup in that window could see the pool still live and re-create or re-publish a Metal texture over the finalizing pool.
+  2. `own_tex_end_locked` removed finalized textures from `g_pool_tex`, so ghost entries (`g_ghost`) whose backing object was no longer in `g_alias` or `g_pkg_share` (such as alias-takeover-evicted textures or standalone `NvPkg`s) survived `own_pool_finalize_locked` and remained resolvable via `tex_made`.
+  3. `htab_gpu` checked `(g_treg[tid].view || (!g_treg[tid].gone && tex_storage_live(&g_treg[tid].t)))`, bypassing `!g_treg[tid].gone` whenever `view` was non-NULL.
+  4. `treg_res_check` (`DM_RES_CHECK=1`) skipped `r->gone` descriptors and never validated live `g_psnap` pool tables for stale non-dummy `gpuResourceID` entries.
+- **Fix:** general, in the host (`hle_nvn.c`, `nvn_owner.h`, `nvn_owner.m`, `nvn_mtl.m`):
+  1. `nvnMemoryPoolFinalize` clears `o->magic = 0` before `mtl_alias_drop_pool(p)`. `treg_finalize_pool` holds `g_rmu` while marking descriptors `gone = 1`, dropping their views, and invoking the `g_smu` teardown callback (`g_rmu → g_smu` lock order) so descriptors are marked gone before and across owner eviction.
+  2. `NvPkg` records its `const void *pool`, and `mtl_alias_drop_pool` collects ghost objects from `gone_sers` (`own_ghost_ref_locked`) and pool-owned `NvPkg` ghosts (`own_ghost_each_locked`) into the `also` set passed to `own_pool_finalize_locked`.
+  3. `htab_gpu` requires `!g_treg[tid].gone` unconditionally before resolving `g_treg[tid].view`.
+  4. `treg_res_check` flags any `r->gone` descriptor still caching `r->view` and calls `pool_snap_res_check`, which scans up-to-date current-submission `g_psnap` tables and verifies every non-dummy `gpuResourceID` matches a live `!r->gone` descriptor view/stand-in/palt and passes `res_check`.
+- **Check:** `t_pool_cow_residency` (`MTL_DEBUG_LAYER=1`, `DM_NVN_ENC_THREAD=0/1`), `t_pool_notes`, `t_serial_owner`, and `t_sparse_pool_cache`.
+- **Found on:** audited while investigating [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([issue #1810](https://github.com/seedds/nxnative/issues/1810)). **Open:** reporter retest on current `main` (and with `DM_RES_CHECK=1` if a fault recurs on M2 Air) awaits confirmation.

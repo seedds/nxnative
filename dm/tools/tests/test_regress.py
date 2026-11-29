@@ -779,6 +779,34 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a)
             self.assertEqual(smoke.call_count, 2)   # changed settings record a fresh baseline
 
+    def test_legacy_split_tables_and_package_follow_the_imported_reader(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / 'nsp'
+            build = folder / ('0' * 16 + '_build')
+            (build / 'shader/pkg').mkdir(parents=True)
+            game = regress.Game(folder, build)
+
+            def revision(marker):
+                tree = NS(path=root / marker, id=marker)
+                profile = tree.path / 'dm/games' / game.id
+                profile.mkdir(parents=True)
+                (profile / 'game.tsv').write_text('depth_mode\tgl\n')
+                tools = tree.path / 'dm/gfx/tools'
+                tools.mkdir(parents=True)
+                (tools / 'kpka.py').write_text(f'MARKER = {marker!r}\n')
+                (tools / 'shader_split.py').write_text(
+                    'from pathlib import Path\nimport sys\nfrom kpka import MARKER\n'
+                    'Path(sys.argv[4]).mkdir()\nPath(sys.argv[5]).write_text(MARKER)\n')
+                return tree
+
+            first, second = revision('first'), revision('second')
+            first_profile = game.profile_dir(first)
+            second_profile = game.profile_dir(second)
+            self.assertEqual((first_profile / 'shader_map.tsv').read_text(), 'first')
+            self.assertEqual((second_profile / 'shader_map.tsv').read_text(), 'second')
+            self.assertNotEqual(game.pkg_dir(first), game.pkg_dir(second))
+
     def test_profiles_and_baselines_stay_in_the_game_work_folder(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); folder = root / 'nsp'; folder.mkdir()

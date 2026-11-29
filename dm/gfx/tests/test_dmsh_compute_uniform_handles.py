@@ -34,10 +34,21 @@ def kernel(first=12, second=13, offset=24, reverse=False, single=False, dynamic=
     return code(*body)
 
 
+def spilled_handle_kernel():
+    def local_access(opcode, register, byte_offset):
+        return opcode << 48 | PT << 16 | RZ << 8 | byte_offset << 20 | register
+
+    # LDL.B32 / STL.B32 through two different words of thread-local memory.
+    return code(mov_c(4, 2, 0x168), mov_c(5, 2, 0x570), lop_or(8, 4, 5),
+                local_access(0xef54, 8, 36), local_access(0xef44, 9, 36),
+                local_access(0xef54, 9, 148), local_access(0xef44, 11, 148), tld_b(10, 11),
+                mov_c(20, 0, abi.C0_SSBO_CS), mov_c(21, 0, abi.C0_SSBO_CS + 4), stg(20, 10), EXIT)
+
+
 RUNNER = r'''#import <Metal/Metal.h>
 #include <stdio.h>
 int main(int ac, char **av) { @autoreleasepool {
-    if (ac != 5) return 2;
+    if (ac != 8) return 2;
     id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;
     id<MTLLibrary> l = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];
     if (!l) { puts(e.description.UTF8String); return 2; }
@@ -48,15 +59,22 @@ int main(int ac, char **av) { @autoreleasepool {
     id<MTLBuffer> args = [d newBufferWithLength:a.encodedLength options:MTLResourceStorageModeShared];
     id<MTLBuffer> out = [d newBufferWithLength:64 options:MTLResourceStorageModeShared];
     id<MTLBuffer> bias = [d newBufferWithLength:64 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> lengths = [d newBufferWithLength:256 options:MTLResourceStorageModeShared];
+    ((uint32_t *)lengths.contents)[2 * atoi(av[6]) + 1] = (uint32_t)out.length;
+    id<MTLBuffer> driver = atoi(av[7]) < 0 ? nil : [d newBufferWithLength:4096 options:MTLResourceStorageModeShared];
     id<MTLBuffer> data = [d newBufferWithLength:256 options:MTLResourceStorageModeShared];
     ((float *)data.contents)[0] = 37.5f;
     MTLTextureDescriptor *td = [MTLTextureDescriptor textureBufferDescriptorWithPixelFormat:MTLPixelFormatR32Float width:64 resourceOptions:MTLResourceStorageModeShared usage:MTLTextureUsageShaderRead];
     id<MTLTexture> tex = [data newTextureWithDescriptor:td offset:0 bytesPerRow:256];
     [a setArgumentBuffer:args offset:0]; [a setTexture:tex atIndex:atoi(av[2])];
     [a setBuffer:out offset:0 atIndex:atoi(av[3])]; [a setBuffer:bias offset:0 atIndex:atoi(av[4])];
+    [a setBuffer:lengths offset:0 atIndex:atoi(av[5])];
+    if (driver) [a setBuffer:driver offset:0 atIndex:atoi(av[7])];
     id<MTLCommandBuffer> c = [[d newCommandQueue] commandBuffer]; id<MTLComputeCommandEncoder> ce = [c computeCommandEncoder];
     [ce setComputePipelineState:p]; [ce setBuffer:args offset:0 atIndex:0];
     [ce useResource:tex usage:MTLResourceUsageRead]; [ce useResource:out usage:MTLResourceUsageWrite]; [ce useResource:bias usage:MTLResourceUsageRead];
+    [ce useResource:lengths usage:MTLResourceUsageRead];
+    if (driver) [ce useResource:driver usage:MTLResourceUsageRead];
     [ce dispatchThreads:MTLSizeMake(1,1,1) threadsPerThreadgroup:MTLSizeMake(1,1,1)]; [ce endEncoding]; [c commit]; [c waitUntilCompleted];
     if (c.error) { puts(c.error.description.UTF8String); return 2; }
     printf("%.1f\n", ((float *)out.contents)[0]); return 0;
@@ -66,8 +84,8 @@ int main(int ac, char **av) { @autoreleasepool {
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class ComputeUniformHandles(unittest.TestCase):
-    def translate(self, work, stage='cs', **options):
-        blob = kernel(**options)
+    def translate(self, work, stage='cs', blob=None, **options):
+        if blob is None: blob = kernel(**options)
         if stage == 'vs': blob = struct.pack('<I', 1 | 1 << 10) + bytes(0x4c) + blob
         (work / 'k.bin').write_bytes(blob)
         (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage=stage, code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[1, 1, 1], debug=True)]))
@@ -165,13 +183,28 @@ class ComputeUniformHandles(unittest.TestCase):
     def test_translated_fetch_on_gpu(self):
         with tempfile.TemporaryDirectory() as d:
             work = Path(d); _, msl, binds = self.translate(work)
-            (work / 'k.metal').write_text(msl); (work / 'r.m').write_text(RUNNER)
-            subprocess.run(MAC_METAL + [str(work / 'k.metal'), '-o', str(work / 'k.air')], check=True, capture_output=True)
-            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'k.air'), '-o', str(work / 'k.metallib')], check=True, capture_output=True)
-            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(work / 'r.m'), '-o', str(work / 'r')], check=True, capture_output=True)
-            ids = [str(next(b['arg_id'] for b in binds if b['kind'] == kind)) for kind in (abi.KIND_TBUF_UBO, abi.KIND_SBUF, abi.KIND_TBIAS)]
-            r = subprocess.run([str(work / 'r'), str(work / 'k.metallib'), *ids], capture_output=True, text=True, timeout=30)
-            self.assertEqual((r.returncode, r.stdout.strip()), (0, '37.5'), r.stdout + r.stderr)
+            self.run_fetch(work, msl, binds, abi.KIND_TBUF_UBO)
+
+    @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on a Mac with Xcode')
+    def test_spilled_descriptor_fetch_on_gpu(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d); res, msl, binds = self.translate(work, blob=spilled_handle_kernel())
+            self.assertFalse(any('Failed to find handle source' in note for note in res['notes']), res['notes'])
+            texture, = [b for b in binds if b['kind'] == abi.KIND_TBUF]
+            self.assertEqual(texture['reg'], 128)
+            self.run_fetch(work, msl, binds, abi.KIND_TBUF)
+
+    def run_fetch(self, work, msl, binds, texture_kind):
+        (work / 'k.metal').write_text(msl); (work / 'r.m').write_text(RUNNER)
+        subprocess.run(MAC_METAL + [str(work / 'k.metal'), '-o', str(work / 'k.air')], check=True, capture_output=True)
+        subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(work / 'k.air'), '-o', str(work / 'k.metallib')], check=True, capture_output=True)
+        subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(work / 'r.m'), '-o', str(work / 'r')], check=True, capture_output=True)
+        resources = {b['kind']: b for b in binds}
+        ids = [str(resources[k]['arg_id']) for k in (texture_kind, abi.KIND_SBUF, abi.KIND_TBIAS, abi.KIND_SBLEN)]
+        driver = resources.get(abi.KIND_DRVCB, {})
+        ids.extend((str(resources[abi.KIND_SBUF]['sbx']), str(driver.get('arg_id', -1))))
+        r = subprocess.run([str(work / 'r'), str(work / 'k.metallib'), *ids], capture_output=True, text=True, timeout=30)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, '37.5'), r.stdout + r.stderr)
 
 
 if __name__ == '__main__':

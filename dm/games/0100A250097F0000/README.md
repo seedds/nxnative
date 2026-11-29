@@ -15,7 +15,7 @@ An earlier provisional build showed wrong or black textures on an iPhone with an
 - The 4 GiB guest layout gives the game a 3.25 GiB heap region. It opens about 3.14 GiB at startup. The NPDM declares no system resource.
 - The game selects near-zero depth and an upper-left window origin. The profile uses the near-zero vertex entry point for offline pipeline builds.
 - The full touch pad layout exposes the D-pad that the offline menus and battle tutorial use.
-- The [prewarm seed](pso_manifest.tsv) records pipelines used from startup through the first battle tutorial.
+- The [prewarm seed](pso_manifest.tsv.gz) records pipelines used from startup through the first battle tutorial.
 
 ## Files and shaders
 

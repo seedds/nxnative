@@ -24,7 +24,7 @@ Tested on the Mac: disclaimers, title screen, main menu, Language Selection, and
 | `depth_mode zero` | [`game.tsv`](game.tsv) | calls `nvnDeviceSetDepthMode` with near = 0 |
 | `programs 1=010099801C4FA001` | [`game.tsv`](game.tsv) | packs Program 1 with the launcher |
 
-No rewriter patch for Program 0. Program 1 carries a function-matched synchronization stub ([010099801C4FA001/patches.py](../010099801C4FA001/patches.py)).
+No rewriter patch for Program 0. Program 1 imports the shared function-matched synchronization stub ([010099801C4FA001/patches.py](../010099801C4FA001/patches.py)). See [0100C6F01C4F8000](../0100C6F01C4F8000/README.md) for the Japanese release.
 
 ## Mac input
 
@@ -32,6 +32,5 @@ With `DM_CTL`: wait ~22 s past the two disclaimer screens, then `A` on the title
 
 ## Open
 
-- iPhone: no device run yet.
-- Japanese release (`0100C6F01C4F8000` / `0100C6F01C4F8001`, reported in [issue #3212](https://github.com/seedds/nxnative/issues/3212)): has a different Program 0 `main` build (`9995809d…`) and requires the Multilingual Pack DLC for Program 1, though Program 1's `main` (`bca1a793…`), `subsdk0`, and `sdk` builds are identical.
+- iPhone: no device run on the Western release yet (standalone Program 1 on the identical `bca1a793…` build ran on iPhone 15 Pro Max A17 Pro on the [Japanese release](../0100C6F01C4F8001/README.md)).
 - Master Book, Screenplay Book, and Return to Launcher from Program 1 were not exercised yet.

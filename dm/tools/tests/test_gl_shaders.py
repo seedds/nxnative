@@ -529,6 +529,128 @@ class MainStrings(unittest.TestCase):
         self.assertIsNotNone(gl_shaders.GL_ENTRY.search(VERT.encode()))
 
 
+class JobScheduling(unittest.TestCase):
+    def _run_main(self, roots, out):
+        import io, threading
+        from unittest import mock
+        calls = []
+        active = set()
+        overlap = []
+        mu = threading.Lock()
+        real_translate = gl_shaders.translate
+        def tracked_translate(src, stage, key, tmp):
+            tag = (key, stage)
+            with mu:
+                if tag in active: overlap.append(tag)
+                active.add(tag)
+                calls.append(tag)
+            try:
+                return real_translate(src, stage, key, tmp)
+            finally:
+                with mu:
+                    active.discard(tag)
+        def fake_metallib(msls, out_dir, sdk, extra):
+            Path(out_dir).mkdir(parents=True, exist_ok=True)
+            lib = Path(out_dir) / 'gl_shaders.metallib'
+            lib.write_bytes(b'MTLB')
+            return str(lib)
+        buf = io.StringIO()
+        argv = ['gl_shaders.py', *[str(r) for r in roots], str(out)]
+        with mock.patch.object(sys, 'argv', argv), \
+             mock.patch.object(gl_shaders, 'translate', side_effect=tracked_translate), \
+             mock.patch.object(gl_shaders, 'metallib', side_effect=fake_metallib), \
+             mock.patch.object(sys, 'stdout', buf):
+            gl_shaders.main()
+        tsv = (Path(out) / 'gl/gl_shaders.tsv').read_text().splitlines()
+        rows = [line.split('\t') for line in tsv if line and not line.startswith('#')]
+        return calls, overlap, rows, buf.getvalue()
+
+    def test_twelve_vertex_sources_vert_glsl_and_both_deduplicate_without_overlap(self):
+        verts = [
+            f'#version 320 es\nlayout(location = 0) in vec4 pos;\nvoid main() {{ gl_Position = pos + vec4({i}.0, 0.0, 0.0, 0.0); }}\n'.encode()
+            for i in range(12)
+        ]
+        keys = {gl_shaders.hashlib.sha256(s).hexdigest()[:16] for s in verts}
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d_vert, d_glsl, d_both = root / 'v', root / 'g', root / 'b'
+            for d in (d_vert, d_glsl, d_both): d.mkdir()
+            for i, s in enumerate(verts):
+                (d_vert / f's{i:02d}.vert').write_bytes(s)
+                (d_glsl / f's{i:02d}.glsl').write_bytes(s)
+                (d_both / f's{i:02d}.vert').write_bytes(s)
+                (d_both / f's{i:02d}.glsl').write_bytes(s)
+
+            results = {}
+            for label, roots, expect_stages in (
+                ('vert', [d_vert], {'vert'}),
+                ('glsl', [d_glsl], {'vert', 'frag'}),
+                ('both', [d_both], {'vert', 'frag'}),
+                ('vert+glsl', [d_vert, d_glsl], {'vert', 'frag'}),
+                ('glsl+vert', [d_glsl, d_vert], {'vert', 'frag'}),
+            ):
+                calls, overlap, rows, out = self._run_main(roots, root / f'out_{label}')
+                self.assertEqual(overlap, [], label)
+                self.assertEqual(len(calls), len(set(calls)), label)
+                self.assertEqual(set(calls), {(k, st) for k in keys for st in expect_stages}, label)
+                self.assertEqual(len(rows), 12, label)
+                self.assertTrue(all(r[1] == 'vert' for r in rows), label)
+                self.assertNotIn('failed', out, label)
+                results[label] = [(r[0], r[1], r[2]) for r in rows]
+                if label == 'vert+glsl':
+                    self.assertTrue(all(r[3].endswith('.vert') for r in rows))
+                elif label == 'glsl+vert':
+                    self.assertTrue(all(r[3].endswith('.glsl') for r in rows))
+            self.assertEqual(results['vert'], results['glsl'])
+            self.assertEqual(results['vert'], results['both'])
+            self.assertEqual(results['vert'], results['vert+glsl'])
+            self.assertEqual(results['vert'], results['glsl+vert'])
+
+    def test_both_stage_source_and_untranslated_source_reporting(self):
+        both_src = b'#version 320 es\nvoid main() {}\n'
+        both_key = gl_shaders.hashlib.sha256(both_src).hexdigest()[:16]
+        bad_src = b'#version 320 es\nvoid main() { nope(); }\n'
+        bad_key = gl_shaders.hashlib.sha256(bad_src).hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            d1, d2 = root / 'r1', root / 'r2'
+            d1.mkdir(); d2.mkdir()
+            (d1 / 'neutral.vert').write_bytes(both_src)
+            (d2 / 'neutral.glsl').write_bytes(both_src)
+            (d2 / 'broken.glsl').write_bytes(bad_src)
+            calls, overlap, rows, out = self._run_main([d1, d2], root / 'out')
+            self.assertEqual(overlap, [])
+            self.assertEqual(len(calls), len(set(calls)))
+            self.assertEqual(set(calls), {(both_key, 'vert'), (both_key, 'frag'), (bad_key, 'vert'), (bad_key, 'frag')})
+            by_stage = {r[1]: r for r in rows if r[0] == both_key}
+            self.assertEqual(set(by_stage), {'vert', 'frag'})
+            self.assertEqual(by_stage['vert'][3], '/neutral.vert')
+            self.assertEqual(by_stage['frag'][3], '/neutral.glsl')
+            self.assertIn(f'[RED] /broken.glsl ({bad_key}) does not translate:', out)
+            self.assertIn('; 1 failed', out)
+
+    def test_regress_one_hook_sees_no_false_failure_on_overlapping_sources(self):
+        from unittest import mock
+        vert_src = b'#version 320 es\nlayout(location = 0) in vec4 pos;\nvoid main() { gl_Position = pos; }\n'
+        key = gl_shaders.hashlib.sha256(vert_src).hexdigest()[:16]
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); src = root / 'src'; src.mkdir()
+            (src / 'a.vert').write_bytes(vert_src)
+            (src / 'a.glsl').write_bytes(vert_src)
+            orig_one = gl_shaders.one
+            recorded = {}
+            def hook_one(item, tmp):
+                rows = orig_one(item, tmp)
+                for k, stage, fields, path, where in rows:
+                    recorded[k + '_' + (stage or item[1] or 'unknown')] = 'ok' if stage else 'translation failed'
+                return rows
+            with mock.patch.object(gl_shaders, 'one', side_effect=hook_one):
+                calls, overlap, rows, _ = self._run_main([src], root / 'out')
+            self.assertEqual(overlap, [])
+            self.assertEqual(len(calls), len(set(calls)))
+            self.assertEqual(recorded, {f'{key}_vert': 'ok'})
+
+
 def gpu_fixture(out):
     """Original GLSL → table and metallib → GL imports and GPU pixels in t_gl_imports.m."""
     out = Path(out); out.mkdir(exist_ok=True)

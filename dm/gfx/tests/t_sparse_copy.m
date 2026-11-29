@@ -184,10 +184,18 @@ static void buffer_alias(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cme
         .bc = {OP_BLEND_COLOR, sizeof(op_hdr) + sizeof(p_blend_color)}, .end = {OP_END, sizeof(op_hdr)}};
     mtl_exec((const uint8_t *)&ops);
     id<MTLTexture> direct = tex_mtl_all(&physical), mapped = tex_mtl_all((const tex_t *)&tx);
+    uint64_t reups_after_copy = g_pkg_reuploads;
     next_sub();
     CHECK(texture_not(direct, 0, 128, old) == 0, "same-submission sparse copy invalidates the physical texture");
     CHECK(texture_not(mapped, 0, 128, old) == 0, "same-submission sparse copy invalidates the sparse texture");
     CHECK(host_not(&physical, 0, 128, old) == 0, "physical upload includes the preceding copy's completion stamp");
+    CHECK(host_not((const tex_t *)&tx, 0, 128, old) == 0, "sparse upload includes the preceding copy's completion stamp");
+    CHECK(g_pkg_reuploads == reups_after_copy, "copy completion does not double-stamp and re-upload textures already uploaded after b2b_flush");
+    uint32_t sp_info[5] = {0};
+    NvPkg *tx_pk = (NvPkg *)tex_get(((const tex_t *)&tx)->serial);
+    CHECK(tx_pk && nvn_sparse_dirty_info(virt, (uint64_t)(uintptr_t)((const tex_t *)&tx)->mem, n, tx_pk->vgen, tx_pk->stamp, sp_info)
+          && sp_info[0] == (n >> 12) && !sp_info[1] && !sp_info[2] && !sp_info[3] && !sp_info[4],
+          "sparse dirty diagnostic reports clean mapped pages after upload");
     for (uint64_t i = 0; i < n; i += 4) *(uint32_t *)(cmem + 0x40000 + i) = copied;
     mtl_sub_copy((uintptr_t)(cmem + 0x40000), (uintptr_t)(virt->mem + vo), n);
     CHECK(map(virt, NULL, vo, 0, n), "destination unmapped before the copy completes");
@@ -220,6 +228,8 @@ int main(void) { @autoreleasepool {
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
     gather_only(1, &virt, &gphys, gmem, 0x300000, 0x00000);
+    dispatch_sync(res_commit_q(), ^{});
+    CHECK(g_up_pblock && [g_res containsAllocation:g_up_pblock], "shared upload block stays resident after sparse upload retirement");
     run(0, &virt, &phys, pmem, &cpool, cmem, 0x200000, 0x080000, 0x0C0000);
     gather_only(0, &virt, &gphys, gmem, 0x400000, 0x10000);
     g_nvn_deswz_gpu = gpu;

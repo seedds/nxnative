@@ -11,7 +11,7 @@ The registered build combines the original Switch base NSP with update 1.0.2 (`v
 
 The stripped `Shader` type hash `a70f7abc6586fb35b3a0641aa81e9375` uses the existing Unity 5.5 layout. All 134 `Shader` objects decode to their exact ends, and their compressed subprograms unpack successfully. The split produces 1,398 vertex, 1,325 pixel and 12 compute shaders. All 2,735 built for Mac and iOS.
 
-The [prewarm list](pso_manifest.tsv) records 42 render pipelines from startup through the bus station. On the first Mac run without a seed, two boot frames spent 190 ms compiling nine pipelines and loading their shaders. The packaged Mac app prewarmed all 42 pipelines in 31.5 ms and reached the title without pipeline compilation on its long frames. The game uses NVN's default depth convention.
+The [prewarm list](pso_manifest.tsv.gz) records 42 render pipelines from startup through the bus station. On the first Mac run without a seed, two boot frames spent 190 ms compiling nine pipelines and loading their shaders. The packaged Mac app prewarmed all 42 pipelines in 31.5 ms and reached the title without pipeline compilation on its long frames. The game uses NVN's default depth convention.
 
 ## Mac playtest
 

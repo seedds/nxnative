@@ -663,6 +663,33 @@ def capture_shader(stage, path, out):
         with open(os.path.join(out, 'gl_shaders.tsv'), 'w') as f:
             f.write(TABLE_ABI + '\n' + '\t'.join((key, stage, ' '.join(fields))) + '\n')
 
+def schedule_sources(raw):
+    """Deduplicate (source, stage, where) so each unique (source, concrete stage) runs at most once.
+    When an untyped source (stage=None) overlaps typed hints for the same bytes, collapse to one
+    untyped job (which runs vert then frag sequentially in one worker, preserving one()'s contract)
+    while recording deterministic first-seen attribution per (key, stage)."""
+    order, hints, first_where, first_src = [], {}, {}, {}
+    for s, st, where in raw:
+        key = hashlib.sha256(s).hexdigest()[:16]
+        if s not in hints:
+            order.append(s)
+            hints[s] = set()
+            first_src[s] = where
+        hints[s].add(st)
+        for concrete in (st,) if st else ('vert', 'frag'):
+            first_where.setdefault((key, concrete), where)
+    items = []
+    for s in order:
+        key = hashlib.sha256(s).hexdigest()[:16]
+        sts = hints[s]
+        if None in sts:
+            items.append((s, None, first_src[s]))
+        else:
+            for st in ('vert', 'frag'):
+                if st in sts:
+                    items.append((s, st, first_where[(key, st)]))
+    return items, first_where
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == '--capture-shader':
@@ -673,10 +700,7 @@ def main():
     if fixed: a.remove('--fixed-function')
     if len(a) < 2: sys.exit('usage: gl_shaders.py <input path>... <out dir> [--ios <dir>] [--fixed-function]')
     roots, out = a[:-1], a[-1]
-    items, seen_src = [], set()
-    for s, st, where in sources(roots):
-        if (s, st) in seen_src: continue
-        seen_src.add((s, st)); items.append((s, st, where))
+    items, first_where = schedule_sources(sources(roots))
     if fixed and items: red('GLSL sources found in a fixed-function build')
     if not fixed and not items: red(f'no GLSL shaders in {" ".join(roots)}')
     with tempfile.TemporaryDirectory() as tmp:
@@ -684,7 +708,7 @@ def main():
         seen, failed = {}, []
         for key, stage, f, msl, where in rows:
             if not stage: failed.append((key, where, f)); continue
-            if (key, stage) not in seen: seen[(key, stage)] = (stage, f, msl, where)
+            if (key, stage) not in seen: seen[(key, stage)] = (stage, f, msl, first_where.get((key, stage), where))
         for key, where, errs in failed:
             if not any(k == key for k, _ in seen): print(f'[RED] {where} ({key}) does not translate: {" / ".join(errs)}')
         if not fixed and not seen: red('no GLSL shaders translated')

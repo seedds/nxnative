@@ -620,6 +620,25 @@ int main(void) { @autoreleasepool {
         CHECK(ok16, "16 partial all-zero clear_tex zeros inside rect and preserves outside pixels");
     }
 
+    // 17. Incompatible-format COMPRESSIBLE <-> COMPRESSIBLE pairs are transient render-graph aliases (0 copies),
+    //     while COMPRESSIBLE <-> non-COMPRESSIBLE still syncs.
+    {
+        static uint8_t s17[STOR];
+        tex_t c17a = tex2d(NVN_FORMAT_RGB10A2, W, H, s17); c17a.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        tex_t c17b = tex2d(NVN_FORMAT_R11G11B10F, W, H, s17); c17b.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        tex_t u17  = tex2d(NVN_FORMAT_R32UI, W, H, s17);
+        CHECK(!ua_compat_desc(&c17a.d, 4, &c17b.d, 4), "17 COMPRESSIBLE <-> COMPRESSIBLE different formats are not uncompressed aliases");
+        CHECK(ua_compat_desc(&c17a.d, 4, &u17.d, 4), "17 COMPRESSIBLE <-> non-COMPRESSIBLE still qualifies");
+        mtl_tex_init(&c17a); mtl_tex_init(&c17b); mtl_tex_init(&u17);
+        mtl_reg_tex(80, &c17a, NULL); mtl_reg_tex(81, &c17b, NULL); mtl_reg_tex(82, &u17, NULL);
+        uint64_t c0_17 = g_ua_copies;
+        store_img(pr_w, 80, &c17a, p1, 0);
+        sample_tex(cs_r, 81);
+        CHECK(g_ua_copies == c0_17, "17 reading COMPRESSIBLE alias of COMPRESSIBLE writer performs 0 copies");
+        sample_tex(cs_r, 82);
+        CHECK(g_ua_copies == c0_17 + 1, "17 reading non-COMPRESSIBLE alias of COMPRESSIBLE writer still syncs once");
+    }
+
     printf("t_texel_alias: %d checks, %d failed (ua_copies=%llu, zero_fills=%llu)\n", checks, failed, (unsigned long long)g_ua_copies, (unsigned long long)g_ua_zero_fills);
     return failed != 0;
 } }

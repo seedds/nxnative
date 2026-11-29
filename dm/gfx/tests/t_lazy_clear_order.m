@@ -157,9 +157,11 @@ int main(void) { @autoreleasepool {
             lc_push(); R.rt = empty;
             R.rt = rt_one; R.has_rt = 1;
             uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            uint64_t p0 = g_stat_pass, bwl0 = g_bw_load;
             lc_take(pr);
             mtl_lc_stats(&t1, &l1);
             CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "multi-layer waiting clear lands instead of being adopted by single-layer view");
+            CHECK(g_stat_pass == p0 && g_bw_load == bwl0, "multi-layer standalone clear does not open an extra empty Load+Store pass");
             mtl_sub_commit(); mtl_drain();
             mtl_tex_release(&arr);
         }

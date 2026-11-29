@@ -3460,6 +3460,7 @@ static void rp_flush_at(const char *fn, int line);
 #define rp_flush() rp_flush_at(__func__, __LINE__)
 enum { FB_DS_DEPTH = 1, FB_DS_STENCIL = 2, FB_DS_BOTH = 3 };
 static void fb_ds_note_write(uint32_t planes);
+static inline void fb_pool_note_depth_write(id<MTLTexture> t);
 typedef struct { uint64_t frame, dpass, dup, dreup, dser; unsigned long nd; } cctx_t;
 static cctx_t cctx_take(void);   // What is in this submission (formatted only on error; defined before mtl_exec)
 typedef struct cbs_list cbs_list;   // The game's shaders one command buffer encoded (defined before encode_args)
@@ -8389,6 +8390,22 @@ static void *rp_begin_ex_(int clear_only) {
             if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
             enc_r_end(enc_r_begin(cp));
             fam_mark_valid(a.texture);
+            if (ds) fb_pool_note_depth_write(a.texture);
+        }
+    }
+    // When a clear-only pass (lc_land / rp_flush) cleared every attachment in standalone oversized/multi-layer
+    // passes above, skip opening a redundant empty Load+Store pass over those already-cleared attachments.
+    if (clear_only == 1 && !g_nrtm) {
+        int left = (pd.depthAttachment.texture && pd.depthAttachment.loadAction == MTLLoadActionClear)
+                || (pd.stencilAttachment.texture && pd.stencilAttachment.loadAction == MTLLoadActionClear);
+        for (int i = 0; i < R.rt.n && i < 8 && !left; i++)
+            left = pd.colorAttachments[i].texture && pd.colorAttachments[i].loadAction == MTLLoadActionClear;
+        if (!left) {
+            memset(R.clear_c, 0, sizeof R.clear_c); R.clear_d = R.clear_s = 0;
+            if (g_nbcrt) bcrt_flush();
+            if (g_nbcp) { bcp_flush(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; } }
+            if (g_nua_pend) ua_flush(1);
+            return NULL;
         }
     }
     // Bandwidth ledger: attachments with Load count as load, all attachments count as store (currently always Store)
@@ -23024,6 +23041,10 @@ static void ua_reg_idx(int id_, const tex_t *t, int add) {   // caller holds g_r
     os_unfair_lock_unlock(&g_ua_reg_lk);
 }
 static int ua_compat_desc(const nvn_texdesc *a, int ba, const nvn_texdesc *b, int bb) {
+    // Hardware delta-color-compression tags are format-specific on Tegra; two distinct COMPRESSIBLE
+    // textures of different formats over the same pool address are transient render-graph aliases,
+    // not bit-reinterpretation views (sRGB/linear twins already share one Metal texture).
+    if ((a->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && (b->flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE)) return 0;
     return ba > 0 && bb > 0 && a->format != b->format && (uint64_t)a->width * (uint64_t)ba == (uint64_t)b->width * (uint64_t)bb && a->height == b->height;
 }
 // An ID is registered at one storage address (ua_reg_idx takes it out of the old one first), so the writer at that address alone decides its bit: a registration that

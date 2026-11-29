@@ -121,9 +121,26 @@ $(B)/t_gates: t_gates.c ../hle.c ../hle.h ../dm.h $(GAME_H) | $(B)
 .PHONY: gates
 gates: $(B)/t_gates
 	$(B)/t_gates
+
+# The net tests link the production transport. crash.c provides dm_guest_write_prepare;
+# t_altstack_stub.c supplies its empty module table, and net_link.c supplies guest_sym and the native wait.
+NET_LINK = ../hle_net.c ../hle_net.h ../hle_net_backend.c ../net_socket.h ../crash.c t_altstack_stub.c net_link.c ../hle.h ../dm.h $(GAME_H)
+NET_OBJS = ../hle_net_backend.c ../crash.c t_altstack_stub.c net_link.c
+NET_CFLAGS = -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC)
+
 run: $(B)/t_server_environment
-$(B)/t_server_environment: t_server_environment.c ../hle_offline.c ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_server_environment.c
+# The test keeps its socket stubs (those calls must not run). hle_offline.c's other calls are the production
+# hle_net.c functions. Names the test defines, and the two HLE entries both files register, are renamed in
+# this object so the stubs and hle_offline.c's entries stay the ones that run.
+NET_STUB_HIDE = -Ddm_sk_socket=dm_sk_socket_keepstub -Ddm_sk_bind=dm_sk_bind_keepstub -Ddm_sk_connect=dm_sk_connect_keepstub \
+	-Ddm_sk_shutdown=dm_sk_shutdown_keepstub -Ddm_sk_name=dm_sk_name_keepstub -Ddm_sk_getopt=dm_sk_getopt_keepstub \
+	-Ddm_sk_setopt=dm_sk_setopt_keepstub -Ddm_sk_fcntl=dm_sk_fcntl_keepstub -Ddm_sk_recvfrom=dm_sk_recvfrom_keepstub \
+	-Ddm_sk_sendto=dm_sk_sendto_keepstub -Ddm_sk_poll=dm_sk_poll_keepstub -Ddm_sk_select=dm_sk_select_keepstub \
+	-Ddm_sk_errno=dm_sk_errno_keepstub -Dh_sk_Bind=h_sk_Bind_net -Dh_sk_Poll=h_sk_Poll_net
+$(B)/t_server_env_net.o: ../hle_net.c ../hle_net.h ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -c -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) $(NET_STUB_HIDE) -o $@ ../hle_net.c
+$(B)/t_server_environment: t_server_environment.c $(B)/t_server_env_net.o ../hle_offline.c $(NET_LINK) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -DDM_NET_LINK_CLOCK -o $@ t_server_environment.c $(B)/t_server_env_net.o $(NET_OBJS)
 .PHONY: server-environment
 server-environment: $(B)/t_server_environment
 	$(B)/t_server_environment
@@ -293,11 +310,11 @@ $(B)/t_crash_diag: t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m ../d
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m -framework Foundation -framework Metal
 $(B)/t_memstat: t_memstat.m ../memstat.m ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -fobjc-arc -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_memstat.m ../memstat.m -framework Foundation -framework Metal
-$(B)/t_net_eventfd: t_net_eventfd.c ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_eventfd.c
+$(B)/t_net_eventfd: t_net_eventfd.c $(NET_LINK) | $(B)
+	$(CLANG) $(NET_CFLAGS) -o $@ t_net_eventfd.c $(NET_OBJS)
 run: $(B)/t_net_loopback
-$(B)/t_net_loopback: t_net_loopback.c ../hle_net.c ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
-	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_loopback.c
+$(B)/t_net_loopback: t_net_loopback.c $(NET_LINK) | $(B)
+	$(CLANG) $(NET_CFLAGS) -o $@ t_net_loopback.c $(NET_OBJS)
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c

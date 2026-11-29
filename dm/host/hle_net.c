@@ -1,6 +1,8 @@
-// Network services stay offline. The BSD service additionally supplies process-local UDP and EventFd transports, which offline engines use for their own threads.
+// Network services stay offline by default. The BSD service additionally supplies process-local UDP and EventFd transports, which offline engines use for their own threads.
+// DM_NETWORK=lan (net_socket.h) puts the game's sockets and event descriptors on the host instead (hle_net_backend.c), and nifm reports the LAN interface.
 #include "hle.h"
 #include "hle_net.h"
+#include "net_socket.h"
 #include <pthread.h>
 #include <stdatomic.h>
 
@@ -18,17 +20,42 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // queries, 2,000 IPCs on the Switch but 0.1 ms here, so it cancelled and submitted again forever (1.17 billion queries a minute, a host core). Its stamp, now_ns() | 1, also read
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
-HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "offline: the request is on hold for the first query, then settles as unavailable", void, h_nifm_Submit, void) { atomic_store(&g_nifm_hold, 1); }
-HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "offline: drops the pending request", void, h_nifm_Cancel, void) { atomic_store(&g_nifm_hold, 0); }
-HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the first query after the submission", int, h_nifm_OnHold, void) {
+static _Atomic int g_nifm_submitted;   // a request is pending; in network mode it settles as accepted when the host has a LAN interface
+HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, the interface's state in network mode", void, h_nifm_Submit, void) {
+    if (dm_net_enabled()) atomic_store_explicit(&g_nifm_submitted, 1, memory_order_relaxed);   // offline keeps the one seq-cst store it had
+    atomic_store(&g_nifm_hold, 1);
+}
+HLE_FORCE("_ZN2nn4nifm20CancelNetworkRequestEv", "drops the pending request", void, h_nifm_Cancel, void) {
+    if (dm_net_enabled()) atomic_store_explicit(&g_nifm_submitted, 0, memory_order_relaxed);
+    atomic_store(&g_nifm_hold, 0);
+}
+HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "on hold for the first query after the submission", int, h_nifm_OnHold, void) {
     int h = atomic_load(&g_nifm_hold);
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
-HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable", int, h_nifm_Available, void) { return 0; }
+// Network mode answers from the host interface only once the submitted request has settled, so the on-hold sequence above stays the same in both modes.
+// The interface read itself happens inside dm_net_ipconfig, which returns before any socket or getifaddrs when DM_NETWORK is not lan.
+static int nifm_ready(void) { return dm_net_enabled() && atomic_load_explicit(&g_nifm_submitted, memory_order_relaxed) && !atomic_load(&g_nifm_hold); }
+static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
+void dm_nifm_submit_wait(void) {
+    if (!dm_net_enabled()) return;   // offline: not submitted, IsNetworkAvailable stays false, and this call opens nothing
+    atomic_store(&g_nifm_submitted, 1);
+    atomic_store(&g_nifm_hold, 0);   // SubmitNetworkRequestAndWait evaluates the request before it returns
+}
+uint32_t dm_nifm_config(uint32_t *ip, uint32_t *mask, uint32_t *gateway, uint32_t *dns0, uint32_t *dns1) {
+    uint32_t *p[5] = {ip, mask, gateway, dns0, dns1}; for (int i = 0; i < 5; i++) if (p[i]) *p[i] = 0;
+    uint32_t a = 0, m = 0;
+    if (!nifm_ready() || dm_net_ipconfig(&a, &m)) return RES_FAIL;
+    if (ip) *ip = a;
+    if (mask) *mask = m;
+    return RES_OK;
+}
+uint32_t dm_nifm_primary(uint32_t *ip) { return dm_nifm_config(ip, NULL, NULL, NULL, NULL); }
+HLE_FORCE("_ZN2nn4nifm18IsNetworkAvailableEv", "offline: the network is always unavailable; network mode: the settled request and the LAN interface", int, h_nifm_Available, void) { return nifm_available(); }
 // Returns bool (`and w0, w0, #1`, Metroid Dread's sdk+0x336210): whether the system's network screen resolved the error
-HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "offline: not resolved, shows no system network screen", unsigned, h_nifm_HandleErr, void) { return 0; }
-HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP", Result, h_nifm_GetIp, uint32_t *a) { if (a) *a = 0; return RES_FAIL; }
+HLE_FORCE("_ZN2nn4nifm31HandleNetworkRequestErrorResultEv", "not resolved offline, shows no system network screen; network mode: resolved when available", unsigned, h_nifm_HandleErr, void) { return (unsigned)nifm_available(); }
+HLE_FORCE("_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE", "offline: no IP; network mode: the LAN interface's IPv4 address", Result, h_nifm_GetIp, uint32_t *a) { return dm_nifm_primary(a); }
 HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: no proxy setting", Result, h_nifm_GetProxy, void *p) { (void)p; return RES_FAIL; }
 HLE_FORCE("nnsslInitialize", "connects to the ssl service; the network library's global init needs it to succeed, offline creates no session (cut)", Result, h_ssl_Initialize, void) { return RES_OK; }
 HLE_FORCE("nnsslFinalize", "pairs with nnsslInitialize (cut)", Result, h_ssl_Finalize, void) { return RES_OK; }
@@ -42,6 +69,23 @@ static __thread int t_skerr = SK_ENETDOWN;
 static int sk_error(int error) { t_skerr = error; return -1; }
 static int sk_fail(void) { return sk_error(SK_ENETDOWN); }
 int dm_sk_errno(void) { return t_skerr; }
+void dm_sk_set_errno(int error) { t_skerr = error; }
+// The game's own errno, in network mode (PR #3433, eyasbzour). On Horizon nn::socket's errno is the C library's: SetLastErrno and GetLastErrno write and read *__errno_location(),
+// and Mario Kart 8 Deluxe 4.0.1 imports both plus __errno_location. A failed hook also writes it, on the game's thread at the hook boundary (dm_sk_ret), and GetLastErrno reads it.
+// Offline nothing changes: sk_guest_errno returns NULL, and a game without __errno_location keeps the host's copy only.
+static int *(*_Atomic g_guest_errno)(void);
+static _Atomic int g_guest_errno_looked;
+static int *sk_guest_errno(void) {
+    if (!dm_net_enabled()) return NULL;
+    if (!atomic_load(&g_guest_errno_looked)) { g_guest_errno = (int *(*)(void))guest_sym("__errno_location"); atomic_store(&g_guest_errno_looked, 1); }
+    int *(*loc)(void) = g_guest_errno; return loc ? loc() : NULL;
+}
+long dm_sk_ret(long result) { if (result < 0) { int *e = sk_guest_errno(); if (e) *e = t_skerr; } return result; }
+int dm_sk_last_errno(void) { int *e = sk_guest_errno(); return e ? *e : t_skerr; }
+void dm_sk_set_last_errno(int error) { t_skerr = error; int *e = sk_guest_errno(); if (e) *e = error; }
+// Network mode owns every descriptor from DM_NET_FD_BASE up. That range and the offline service's 0..63 do not overlap, so an offline descriptor never asks whether LAN
+// mode is on: dm_net_enabled() is a one-time getenv, and calling it on every send was measurable against the offline path.
+static int sk_net(int fd) { return dm_net_owns(fd) && dm_net_enabled(); }
 #define SKF(m, cname, ...) HLE_FORCE(m, "local BSD descriptor service; remote networking unavailable", int, cname, __VA_ARGS__)
 void dm_guest_sleep_ns(int64_t ns);
 void dm_guest_cond_wait_ns(pthread_cond_t *c, pthread_mutex_t *m, int64_t ns);
@@ -78,10 +122,12 @@ static int efd_create(uint64_t v, int flags) {
     pthread_mutex_unlock(&g_efd_m); return fd;
 }
 int dm_sk_socket(int family, int type, int protocol) {
+    if (dm_net_enabled()) return dm_net_socket(family, type, protocol);
     if (family != 2 || type != 2 || (protocol && protocol != 17)) return sk_fail();
     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_UDP); pthread_mutex_unlock(&g_efd_m); return fd;
 }
 int dm_sk_close(int fd) {
+    if (sk_net(fd)) return dm_net_close(fd);
     dm_host_mutex_lock(&g_efd_m);
     if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
     sk_packet *p = g_efd[fd].head;
@@ -141,10 +187,12 @@ static int sk_bind_locked(int fd, uint32_t addr, uint16_t port) {
     g_efd[fd].addr = addr; g_efd[fd].port = port; return 0;
 }
 int dm_sk_bind(int fd, const void *a, unsigned n) {
+    if (sk_net(fd)) return dm_net_bind(fd, a, n);
     uint32_t addr; uint16_t port; if (sk_addr_read(a, n, &addr, &port)) return -1;
     dm_host_mutex_lock(&g_efd_m); int r = sk_udp_locked(fd) ? sk_bind_locked(fd, addr, port) : sk_error(SK_EBADF); pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_connect(int fd, const void *a, unsigned n) {
+    if (sk_net(fd)) return dm_net_connect(fd, a, n);
     uint32_t addr = 0; uint16_t port = 0; int disconnect = a && n >= 2 && ((const uint8_t *)a)[1] == 0;
     if (!disconnect && sk_addr_read(a, n, &addr, &port)) return -1;
     if (!disconnect && !port) return sk_error(SK_EINVAL);
@@ -155,6 +203,7 @@ int dm_sk_connect(int fd, const void *a, unsigned n) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
+    if (sk_net(fd)) return dm_net_name(fd, a, n, peer);
     if (!a || !n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -163,6 +212,7 @@ int dm_sk_name(int fd, void *a, unsigned *n, int peer) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_shutdown(int fd, int how) {
+    if (sk_net(fd)) return dm_net_shutdown(fd, how);
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
     else if (how < 0 || how > 2) r = sk_error(SK_EINVAL);
@@ -171,6 +221,7 @@ int dm_sk_shutdown(int fd, int how) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_fcntl(int fd, int cmd, int value) {
+    if (sk_net(fd)) return dm_net_fcntl(fd, cmd, value);
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_used(fd)) r = sk_error(SK_EBADF);
     else if (cmd == 1) r = g_efd[fd].fdflags;
@@ -181,6 +232,7 @@ int dm_sk_fcntl(int fd, int cmd, int value) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size) {
+    if (sk_net(fd)) return dm_net_sockopt(fd, level, option, (void *)value, &size, 1);
     if (!value) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -201,6 +253,7 @@ int dm_sk_setopt(int fd, int level, int option, const void *value, unsigned size
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
+    if (sk_net(fd)) return dm_net_sockopt(fd, level, option, value, size, 0);
     if (!value || !size) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m); int r = 0, v = 0;
     if (!sk_udp_locked(fd)) r = sk_error(SK_EBADF);
@@ -220,6 +273,7 @@ int dm_sk_getopt(int fd, int level, int option, void *value, unsigned *size) {
     pthread_mutex_unlock(&g_efd_m); return r;
 }
 long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const void *a, unsigned al) {
+    if (sk_net(fd)) return dm_net_send(fd, data, n, flags, a, al);
     if ((!data && n) || n > SK_UDP_MAX) return sk_error(n > SK_UDP_MAX ? SK_EMSGSIZE : SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | 4 | 0x20000)) return sk_error(SK_EOPNOTSUPP);
     uint32_t addr = 0; uint16_t port = 0; if (a && sk_addr_read(a, al, &addr, &port)) return -1;
@@ -251,19 +305,34 @@ long dm_sk_sendto(int fd, const void *data, unsigned long n, int flags, const vo
 done:
     pthread_mutex_unlock(&g_efd_m); return r;
 }
+// Read / Write on an event descriptor move its 8-byte counter, in either mode
+static long sk_net_read(int fd, void *data, unsigned long size) {
+    if (!dm_net_is_event(fd)) return dm_net_recv(fd, data, size, 0, NULL, NULL);
+    if (!data || size < sizeof(uint64_t)) return sk_error(SK_EINVAL);
+    uint64_t v; if (dm_net_eventfd_read(fd, &v)) return -1;
+    memcpy(data, &v, sizeof v); return sizeof v;
+}
+static long sk_net_write(int fd, const void *data, unsigned long size) {
+    if (!dm_net_is_event(fd)) return dm_net_send(fd, data, size, 0, NULL, 0);
+    if (!data || size < sizeof(uint64_t)) return sk_error(SK_EINVAL);
+    uint64_t v; memcpy(&v, data, sizeof v); return dm_net_eventfd_write(fd, v) ? -1 : (long)sizeof v;
+}
 long dm_sk_read(int fd, void *data, unsigned long size) {
+    if (sk_net(fd)) return sk_net_read(fd, data, size);
     dm_host_mutex_lock(&g_efd_m); int event = efd_used(fd); pthread_mutex_unlock(&g_efd_m);
     if (!event) return dm_sk_recvfrom(fd, data, size, 0, NULL, NULL);
     if (!data || size < sizeof(uint64_t)) return sk_error(SK_EINVAL);
     uint64_t v; if (efd_read(fd, &v)) return -1; memcpy(data, &v, sizeof v); return sizeof v;
 }
 long dm_sk_write(int fd, const void *data, unsigned long size) {
+    if (sk_net(fd)) return sk_net_write(fd, data, size);
     dm_host_mutex_lock(&g_efd_m); int event = efd_used(fd); pthread_mutex_unlock(&g_efd_m);
     if (!event) return dm_sk_sendto(fd, data, size, 0, NULL, 0);
     if (!data || size < sizeof(uint64_t)) return sk_error(SK_EINVAL);
     uint64_t v; memcpy(&v, data, sizeof v); return efd_write(fd, v) ? -1 : (long)sizeof v;
 }
 long dm_sk_recvfrom(int fd, void *data, unsigned long n, int flags, void *a, unsigned *al) {
+    if (sk_net(fd)) return dm_net_recv(fd, data, n, flags, a, al);
     if ((!data && n) || (a && !al)) return sk_error(SK_EINVAL);
     if (flags & ~(SK_MSG_DONTWAIT | SK_MSG_PEEK)) return sk_error(SK_EOPNOTSUPP);
     dm_host_mutex_lock(&g_efd_m); long r = -1;
@@ -300,7 +369,18 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
     }
     return ready;
 }
+static int sk_poll_local(void *fds, uint64_t n, int ms);
+// Network mode: sockets and event descriptors are all the transport's, so one host poll waits on them (hle_net_backend.c, PR #3435). A descriptor below its range is none of
+// this mode's and never becomes ready; an endless wait returns after 100 ms, as the local one below does.
 int dm_sk_poll(void *fds, uint64_t n, int ms) {
+    if (n > DM_NET_FD_END) return sk_error(SK_EINVAL);
+    sk_pollfd *p = fds; int net = 0;
+    if (p) for (uint64_t i = 0; i < n && !net; i++) if (dm_net_owns(p[i].fd)) net = dm_net_enabled();
+    if (!net) return sk_poll_local(fds, n, ms);
+    for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
+    return dm_net_poll(fds, n, ms < 0 ? 100 : ms);
+}
+static int sk_poll_local(void *fds, uint64_t n, int ms) {
     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
     if (!p && n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m);
@@ -315,58 +395,72 @@ int dm_sk_poll(void *fds, uint64_t n, int ms) {
     }
     pthread_mutex_unlock(&g_efd_m); return ready;
 }
-// fd_set is1024 bits; timeval is {i64 seconds, i64 microseconds}. Only this service's small descriptors can become ready.
+// fd_set is 1024 bits; timeval is {i64 seconds, i64 microseconds}. Offline, only this service's small descriptors can become ready. Network mode also watches its own.
 int dm_sk_select(int nfds, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t *tv) {
-    uint64_t *sets[3] = {r, w, e}; static const int16_t ask[3] = {SK_POLLIN, SK_POLLOUT, 0}; sk_pollfd p[EFD_MAX]; int np = 0;
-    if (nfds < 0 || (tv && (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000))) return sk_error(SK_EINVAL);
+    int net = nfds > DM_NET_FD_BASE && dm_net_enabled(), limit = net ? DM_NET_FD_END : EFD_MAX;
+    uint64_t *sets[3] = {r, w, e}; static const int16_t ask[3] = {SK_POLLIN, SK_POLLOUT, 0}; sk_pollfd stack_p[EFD_MAX], *p = stack_p, *heap = NULL; int np = 0;
+    if (net) { heap = calloc((size_t)DM_NET_FD_END, sizeof *heap); if (!heap) return sk_error(12); p = heap; }
+    if (nfds < 0 || (tv && (tv[0] < 0 || tv[1] < 0 || tv[1] >= 1000000))) { free(heap); return sk_error(SK_EINVAL); }
     if (nfds > 1024) nfds = 1024;
-    for (int fd = 0; fd < nfds && fd < EFD_MAX; fd++) { int in = 0; int16_t ev = 0;
+    for (int fd = 0; fd < nfds && fd < limit; fd++) { int in = 0; int16_t ev = 0;
         for (int k = 0; k < 3; k++) if (sets[k] && sets[k][fd >> 6] >> (fd & 63) & 1) { in = 1; ev |= ask[k]; }
         if (in) p[np++] = (sk_pollfd){fd, ev, 0};
     }
     int64_t ms = tv ? (tv[0] > 0x7fffffff / 1000 ? 0x7fffffff : tv[0] * 1000 + tv[1] / 1000) : -1;
     if (ms > 0x7fffffff) ms = 0x7fffffff;
-    dm_sk_poll(p, (uint64_t)np, (int)ms);
+    int ready = dm_sk_poll(p, (uint64_t)np, (int)ms);
+    if (ready < 0) { free(heap); return ready; }
     for (int k = 0; k < 3; k++) if (sets[k]) for (int fd = 0; fd < nfds; fd++) sets[k][fd >> 6] &= ~(1ull << (fd & 63));
     int n = 0;
     for (int i = 0; i < np; i++) {
-        if (p[i].revents & SK_POLLNVAL) return sk_error(SK_EBADF);
-        if (p[i].revents & (SK_POLLIN | SK_POLLRDNORM) && r) { r[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
-        if (p[i].revents & SK_POLLOUT && w) { w[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
+        if (p[i].revents & SK_POLLNVAL) { free(heap); return sk_error(SK_EBADF); }
+        int16_t gone = net ? (int16_t)(p[i].revents & (8 | 0x10)) : 0;   // a host socket's error or hangup makes a read or write return at once
+        if ((p[i].revents & (SK_POLLIN | SK_POLLRDNORM) || (gone && p[i].events & SK_POLLIN)) && r) { r[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
+        if ((p[i].revents & SK_POLLOUT || (gone && p[i].events & SK_POLLOUT)) && w) { w[p[i].fd >> 6] |= 1ull << (p[i].fd & 63); n++; }
     }
-    return n;
+    free(heap); return n;
 }
-SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
-SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
-SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
-SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { (void)s; (void)n; return sk_fail(); }
-SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { (void)s; (void)a; (void)n; return sk_fail(); }
-SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return dm_sk_close(s); }
-SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 1); }
-SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 0); }
-SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getopt(s, l, o, v, n); }
-SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setopt(s, l, o, v, n); }
-SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c, int v) { return dm_sk_fcntl(s, c, v); }
+SKF("_ZN2nn6socket6SocketENS0_6FamilyENS0_4TypeENS0_8ProtocolE", h_sk_Socket, int a, int b, int c) { return (int)dm_sk_ret(dm_sk_socket(a, b, c)); }
+SKF("_ZN2nn6socket4BindEiPKNS0_8SockAddrEj", h_sk_Bind, int s, const void *a, unsigned n) { return (int)dm_sk_ret(dm_sk_bind(s, a, n)); }
+SKF("_ZN2nn6socket7ConnectEiPKNS0_8SockAddrEj", h_sk_Connect, int s, const void *a, unsigned n) { return (int)dm_sk_ret(dm_sk_connect(s, a, n)); }
+int dm_sk_listen(int fd, int backlog) { return sk_net(fd) ? dm_net_listen(fd, backlog) : sk_fail(); }
+int dm_sk_accept(int fd, void *a, unsigned *n) { return sk_net(fd) ? dm_net_accept(fd, a, n) : sk_fail(); }
+SKF("_ZN2nn6socket6ListenEii", h_sk_Listen, int s, int n) { return (int)dm_sk_ret(dm_sk_listen(s, n)); }
+SKF("_ZN2nn6socket6AcceptEiPNS0_8SockAddrEPj", h_sk_Accept, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_accept(s, a, n)); }
+SKF("_ZN2nn6socket5CloseEi", h_sk_Close, int s) { return (int)dm_sk_ret(dm_sk_close(s)); }
+SKF("_ZN2nn6socket11GetPeerNameEiPNS0_8SockAddrEPj", h_sk_GetPeerName, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_name(s, a, n, 1)); }
+SKF("_ZN2nn6socket11GetSockNameEiPNS0_8SockAddrEPj", h_sk_GetSockName, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_name(s, a, n, 0)); }
+SKF("_ZN2nn6socket10GetSockOptEiNS0_5LevelENS0_6OptionEPvPj", h_sk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return (int)dm_sk_ret(dm_sk_getopt(s, l, o, v, n)); }
+SKF("_ZN2nn6socket10SetSockOptEiNS0_5LevelENS0_6OptionEPKvj", h_sk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return (int)dm_sk_ret(dm_sk_setopt(s, l, o, v, n)); }
+SKF("_ZN2nn6socket5FcntlEiNS0_12FcntlCommandEz", h_sk_Fcntl, int s, int c, int v) { return (int)dm_sk_ret(dm_sk_fcntl(s, c, v)); }
 // SDK 21 overloads Star Fox imports: plain sockaddr, the ShutdownMethod enum, Read / Write and a name lookup without options; SetAllocator keeps nothing, as no session is created
-SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 1); }
-SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { return dm_sk_shutdown(s, how); }
-HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
-HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
+SKF("_ZN2nn6socket11GetPeerNameEiP8sockaddrPj", h_sk_GetPeerName21, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_name(s, a, n, 1)); }
+SKF("_ZN2nn6socket8ShutdownEiNS0_14ShutdownMethodE", h_sk_Shutdown21, int s, int how) { return (int)dm_sk_ret(dm_sk_shutdown(s, how)); }
+HLE_FORCE("_ZN2nn6socket4ReadEiPvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Read, int s, void *b, unsigned long n) { return dm_sk_ret(dm_sk_read(s, b, n)); }
+HLE_FORCE("_ZN2nn6socket5WriteEiPKvm", "local UDP/EventFd (offline BSD service)", long, h_sk_Write, int s, const void *b, unsigned long n) { return dm_sk_ret(dm_sk_write(s, b, n)); }
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKc", "name resolution (cut): NULL", void *, h_sk_GetHostEnt21, const char *n) { (void)n; t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("_ZN2nn6socket12SetAllocatorEPNS_14MemoryResourceE", "socket library allocator; no session is created, ignored", void, h_sk_SetAlloc, void *r) { (void)r; }
-SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
+SKF("_ZN2nn6socket4PollEPNS0_6PollFdEmi", h_sk_Poll, void *f, unsigned long n, int t) { return (int)dm_sk_ret(dm_sk_poll(f, n, t)); }
 // The C library's poll (SDK 21's nnmusl, Star Fox): it needs the socket state of the initialization cut above and fails with EFAULT without it, which the game's loop takes as fatal, so it goes
 // to the host's Poll too
-SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
-SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return dm_sk_select(n, r, w, e, t); }
-HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "a descriptor of the bsd service that works offline: a host counter", int, h_sk_EventFd, unsigned long v, int f) { return efd_create(v, f); }
-HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "reads the host counter", int, h_sk_EventFdRead, int s, unsigned long *v) { uint64_t c = 0; int r = efd_read(s, &c); if (!r && v) *v = c; return r; }
-HLE_FORCE("_ZN2nn6socket12EventFdWriteEim", "adds to the host counter and wakes its pollers", int, h_sk_EventFdWrite, int s, unsigned long v) { return efd_write(s, v); }
+SKF("poll", h_libc_Poll, void *f, unsigned long n, int t) { return (int)dm_sk_ret(dm_sk_poll(f, n, t)); }
+SKF("_ZN2nn6socket6SelectEiPNS0_5FdSetES2_S2_PNS0_7TimeValE", h_sk_Select, int n, void *r, void *w, void *e, void *t) { return (int)dm_sk_ret(dm_sk_select(n, r, w, e, t)); }
+// A host counter in either mode: offline this service's table, in network mode a slot of the transport's socket table, so its Poll sees the counter beside the sockets (PR #3435)
+HLE_FORCE("_ZN2nn6socket7EventFdEmNS0_12EventFdFlagsE", "a host counter descriptor: the offline service's, or the transport's in network mode", int, h_sk_EventFd, unsigned long v, int f) {
+    return (int)dm_sk_ret(dm_net_enabled() ? dm_net_eventfd(v, f) : efd_create(v, f));
+}
+HLE_FORCE("_ZN2nn6socket11EventFdReadEiPm", "reads the host counter", int, h_sk_EventFdRead, int s, unsigned long *v) {
+    uint64_t c = 0; int r = dm_net_enabled() ? dm_net_eventfd_read(s, &c) : efd_read(s, &c); if (!r && v) *v = c; return (int)dm_sk_ret(r);
+}
+HLE_FORCE("_ZN2nn6socket12EventFdWriteEim", "adds to the host counter and wakes its pollers", int, h_sk_EventFdWrite, int s, unsigned long v) {
+    return (int)dm_sk_ret(dm_net_enabled() ? dm_net_eventfd_write(s, v) : efd_write(s, v));
+}
 SKF("_ZN2nn6socket17ResolverGetOptionEPNS0_14ResolverOptionENS0_17ResolverOptionKeyE", h_sk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("_ZN2nn6socket17ResolverSetOptionERKNS0_14ResolverOptionE", h_sk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
-HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
-HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
+HLE_FORCE("_ZN2nn6socket4RecvEiPvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_ret(dm_sk_recvfrom(s, b, n, f, NULL, NULL)); }
+HLE_FORCE("_ZN2nn6socket8RecvFromEiPvmNS0_7MsgFlagEPNS0_8SockAddrEPj", "local UDP (offline BSD service)", long, h_sk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_ret(dm_sk_recvfrom(s, b, n, f, a, al)); }
+HLE_FORCE("_ZN2nn6socket4SendEiPKvmNS0_7MsgFlagE", "local UDP (offline BSD service)", long, h_sk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_ret(dm_sk_sendto(s, b, n, f, NULL, 0)); }
+HLE_FORCE("_ZN2nn6socket12SetLastErrnoEi", "writes the game's errno and the host's copy", void, h_sk_SetErrno, int e) { dm_sk_set_last_errno(e); }
 HLE_FORCE("_ZN2nn6socket11GetAddrInfoEPKcS2_PKNS0_8AddrInfoEPPS3_", "name resolution (cut): EAI_FAIL", int, h_sk_GetAddrInfo, const char *h, const char *s, const void *hint, void **res) {
     (void)h; (void)s; (void)hint; if (res) *res = NULL; return 4;   // EAI_FAIL
 }
@@ -374,27 +468,27 @@ HLE_FORCE("_ZN2nn6socket12FreeAddrInfoEPNS0_8AddrInfoE", "pairs with GetAddrInfo
 HLE_FORCE("_ZN2nn6socket16GetHostEntByNameEPKcPKNS0_14ResolverOptionEm", "name resolution (cut): NULL", void *, h_sk_GetHostEnt, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
 HLE_FORCE("_ZN2nn6socket12GetLastErrorEv", "socket error code kept by the host", int, h_sk_GetLastError, void) { return t_skerr; }
 // C interface
-SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return dm_sk_socket(a, b, c); }
-SKF("nnsocketBind", h_nsk_Bind, int s, const void *a, unsigned n) { return dm_sk_bind(s, a, n); }
-SKF("nnsocketConnect", h_nsk_Connect, int s, const void *a, unsigned n) { return dm_sk_connect(s, a, n); }
-SKF("nnsocketClose", h_nsk_Close, int s) { return dm_sk_close(s); }
-SKF("nnsocketGetPeerName", h_nsk_GetPeerName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 1); }
-SKF("nnsocketGetSockName", h_nsk_GetSockName, int s, void *a, unsigned *n) { return dm_sk_name(s, a, n, 0); }
-SKF("nnsocketGetSockOpt", h_nsk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return dm_sk_getopt(s, l, o, v, n); }
-SKF("nnsocketSetSockOpt", h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return dm_sk_setopt(s, l, o, v, n); }
-SKF("nnsocketFcntl", h_nsk_Fcntl, int s, int c, int v) { return dm_sk_fcntl(s, c, v); }
-SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) { return dm_sk_poll(f, n, t); }
+SKF("nnsocketSocket", h_nsk_Socket, int a, int b, int c) { return (int)dm_sk_ret(dm_sk_socket(a, b, c)); }
+SKF("nnsocketBind", h_nsk_Bind, int s, const void *a, unsigned n) { return (int)dm_sk_ret(dm_sk_bind(s, a, n)); }
+SKF("nnsocketConnect", h_nsk_Connect, int s, const void *a, unsigned n) { return (int)dm_sk_ret(dm_sk_connect(s, a, n)); }
+SKF("nnsocketClose", h_nsk_Close, int s) { return (int)dm_sk_ret(dm_sk_close(s)); }
+SKF("nnsocketGetPeerName", h_nsk_GetPeerName, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_name(s, a, n, 1)); }
+SKF("nnsocketGetSockName", h_nsk_GetSockName, int s, void *a, unsigned *n) { return (int)dm_sk_ret(dm_sk_name(s, a, n, 0)); }
+SKF("nnsocketGetSockOpt", h_nsk_GetSockOpt, int s, int l, int o, void *v, unsigned *n) { return (int)dm_sk_ret(dm_sk_getopt(s, l, o, v, n)); }
+SKF("nnsocketSetSockOpt", h_nsk_SetSockOpt, int s, int l, int o, const void *v, unsigned n) { return (int)dm_sk_ret(dm_sk_setopt(s, l, o, v, n)); }
+SKF("nnsocketFcntl", h_nsk_Fcntl, int s, int c, int v) { return (int)dm_sk_ret(dm_sk_fcntl(s, c, v)); }
+SKF("nnsocketPoll", h_nsk_Poll, void *f, unsigned long n, int t) { return (int)dm_sk_ret(dm_sk_poll(f, n, t)); }
 SKF("nnsocketResolverGetOption", h_nsk_ResGet, void *o, int k) { (void)o; (void)k; return sk_fail(); }
 SKF("nnsocketResolverSetOption", h_nsk_ResSet, const void *o) { (void)o; return sk_fail(); }
-HLE_FORCE("nnsocketRecv", "local UDP (offline BSD service)", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_recvfrom(s, b, n, f, NULL, NULL); }
-HLE_FORCE("nnsocketSend", "local UDP (offline BSD service)", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_sendto(s, b, n, f, NULL, 0); }
-HLE_FORCE("nnsocketSendTo", "local UDP (offline BSD service)", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return dm_sk_sendto(s, b, n, f, a, al); }
-HLE_FORCE("nnsocketRecvFrom", "local UDP (offline BSD service)", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_recvfrom(s, b, n, f, a, al); }
-HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_read(s, b, n); }
-HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_write(s, b, n); }
+HLE_FORCE("nnsocketRecv", "local UDP (offline BSD service)", long, h_nsk_Recv, int s, void *b, unsigned long n, int f) { return dm_sk_ret(dm_sk_recvfrom(s, b, n, f, NULL, NULL)); }
+HLE_FORCE("nnsocketSend", "local UDP (offline BSD service)", long, h_nsk_Send, int s, const void *b, unsigned long n, int f) { return dm_sk_ret(dm_sk_sendto(s, b, n, f, NULL, 0)); }
+HLE_FORCE("nnsocketSendTo", "local UDP (offline BSD service)", long, h_nsk_SendTo, int s, const void *b, unsigned long n, int f, const void *a, unsigned al) { return dm_sk_ret(dm_sk_sendto(s, b, n, f, a, al)); }
+HLE_FORCE("nnsocketRecvFrom", "local UDP (offline BSD service)", long, h_nsk_RecvFrom, int s, void *b, unsigned long n, int f, void *a, unsigned *al) { return dm_sk_ret(dm_sk_recvfrom(s, b, n, f, a, al)); }
+HLE_FORCE("nnsocketRead", "local UDP/EventFd (offline BSD service)", long, h_nsk_Read, int s, void *b, unsigned long n) { return dm_sk_ret(dm_sk_read(s, b, n)); }
+HLE_FORCE("nnsocketWrite", "local UDP/EventFd (offline BSD service)", long, h_nsk_Write, int s, const void *b, unsigned long n) { return dm_sk_ret(dm_sk_write(s, b, n)); }
 HLE_FORCE("nnsocketGetHostByNameWithOptions", "name resolution (cut): NULL", void *, h_nsk_GetHost, const char *n, const void *o, unsigned long c) { (void)n; (void)o; (void)c; t_skerr = SK_ENETDOWN; return NULL; }
-HLE_FORCE("nnsocketGetLastErrno", "socket error code kept by the host", int, h_nsk_GetErrno, void) { return t_skerr; }
-HLE_FORCE("nnsocketSetLastErrno", "socket error code kept by the host", void, h_nsk_SetErrno, int e) { t_skerr = e; }
+HLE_FORCE("nnsocketGetLastErrno", "the game's errno in network mode, the host's copy offline", int, h_nsk_GetErrno, void) { return dm_sk_last_errno(); }
+HLE_FORCE("nnsocketSetLastErrno", "writes the game's errno and the host's copy", void, h_nsk_SetErrno, int e) { dm_sk_set_last_errno(e); }
 
 // ---------- ssl: offline, Initialize and a context's Create / Destroy succeed, everything else that contacts the service fails ----------
 // A context is a session of the local ssl service, so on Horizon Create works with no network and only a connection needs one; DRAGON QUEST BUILDERS 2 ends its startup when Create fails (main+0x861260).

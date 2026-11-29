@@ -37,8 +37,14 @@ void dm_switch2_rumble(const dm_haptic_state *st) {
     uint64_t t = now_ns();
     os_unfair_lock_lock(&g_rlog_lock); s2_rumble_log_add(&g_rlog[st->player], t, m); os_unfair_lock_unlock(&g_rlog_lock);
 }
-static NSTimer *g_rumble_timer;
+static dispatch_source_t g_rumble_timer;
 static struct { uint64_t last, maxgap, ticks, sent, busy, t0; } g_rstat;   // DM_SW2_VERBOSE: the rumble tick's spacing and the packets sent, each second
+static dispatch_source_t s2_every(double s, double leeway, dispatch_block_t b) {
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(s * NSEC_PER_SEC)), (uint64_t)(s * NSEC_PER_SEC), (uint64_t)(leeway * NSEC_PER_SEC));
+    dispatch_source_set_event_handler(t, b); dispatch_resume(t);
+    return t;
+}
 // One sample as the console treats it before coding: both bands scaled so that they add up to at most 0.98 (switch2_proto.h s2_rumble_cap)
 static void s2_rumble_limit(s2_haptic *v) { float lo = v->lf_amp / 1023.f, hi = v->hf_amp / 1023.f; s2_rumble_cap(&lo, &hi); v->lf_amp = s2_amp_code(lo); v->hf_amp = s2_amp_code(hi); }
 
@@ -88,7 +94,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     NSMutableArray<S2Command *> *_queue;
     BOOL _pending; uint8_t _pendingCmd; NSUInteger _seq; void (^_cb)(NSData *);
     s2_cal _cal[2];
-    NSTimer *_tick; uint64_t _reports; BOOL _handshaken; s2_rest _rest;
+    dispatch_source_t _tick; uint64_t _reports; BOOL _handshaken; s2_rest _rest;
     s2_clock _clk; uint64_t _lost; char _serial[15]; uint64_t _restSaved;   // sample times from the controller's clock; the serial its learned gyro offset is kept under
     CBCharacteristic *_vib; uint8_t _vseq; int _offLeft; s2_rumble_cursor _rcur;   // _rcur: where this controller is in its player's rumble log
     // The console's own command path (switch2_proto.h): its vibration + command channel and its side report. _viaVc: the first command got no answer on _wr before any reply
@@ -97,8 +103,9 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     int _player;   // the player at the last read (playerSync): a pad waiting for its first button press (DM_PAD_PRESS_TO_JOIN) gets one later
     int16_t _mouseX, _mouseY; BOOL _mouseSeen, _mouseOn;   // _mouseOn: its mouse sensor is turned on (features)   // the mouse sensor's counters at the last report
     s2_hold _hold;   // the choosing gesture this Joy-Con holds now (s2_gesture)
+    uint32_t _ivLogged;   // the report interval last logged
 }
-- (void)dealloc { [self saveRest]; }
+- (void)dealloc { if (_tick) dispatch_source_cancel(_tick); [self saveRest]; }
 - (instancetype)initWith:(CBPeripheral *)p pid:(uint16_t)pid use:(int)use {
     if ((self = [super init])) { _peripheral = p; _pid = pid; _use = use; p.delegate = self; _queue = [NSMutableArray new]; s2_cal_default(&_cal[0]); s2_cal_default(&_cal[1]); }
     return self;
@@ -114,7 +121,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     if (!_live) s2_session_closed(self);
 }
 - (void)teardown {
-    [_tick invalidate]; _tick = nil;
+    if (_tick) { dispatch_source_cancel(_tick); _tick = nil; }
     if (_pad) {
         s2_pad *p = _pad; _pad = NULL;
         int player = s2_player(p);
@@ -317,14 +324,15 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     [self setLEDs:nil];
     if (!_viaVc) [_peripheral setNotifyValue:YES forCharacteristic:_inp];
     __weak S2Session *w = self;   // the link drops after about ten seconds without a write from the host, so the LEDs are written once a second
-    _tick = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(NSTimer *t) {
-        S2Session *s = w; if (!s) { [t invalidate]; return; }
+    if (_tick) dispatch_source_cancel(_tick);
+    _tick = s2_every(1.0, 0.1, ^{
+        S2Session *s = w; if (!s) return;
         int pl = s2_player(s->_pad); uint8_t l[4] = {s2_led_pattern[pl >= 0 && pl < 8 ? pl : 0], 0, 0, 0}; uint8_t f[S2_VC_PREFIX + 12];
         CBCharacteristic *ch = s->_viaVc ? s->_vc : s->_wr;
         size_t n = [s frameCmd:f cap:sizeof f cmd:S2_CMD_LEDS sub:S2_SUB_LEDS_SET payload:l len:4];
         if (ch && n) [s->_peripheral writeValue:[NSData dataWithBytes:f length:n] forCharacteristic:ch type:CBCharacteristicWriteWithoutResponse];
         if (!s->_mouseOn && [s features] != S2_FEATURES) [s mouseOn];
-    }];
+    });
 }
 // Every 15 ms: this controller's share of the player's motors (s2_rumble_pick) over its next three 5 ms slots (switch2_proto.h, Rumble timing).
 // A buzz ends with three packets of silence, since one write without response can be lost
@@ -358,10 +366,12 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     s2_report r; if (!_pad || !s2_report_parse(d.bytes, d.length, &r)) return;
     s2_dev *dev = s2_dev_of(_pad, _pid); dev->r = r; _reports++;
     unsigned lost; uint64_t ts = s2_clock_sample(&_clk, r.clock_ms, now_ns(), &lost); _lost += lost;
+    uint32_t iv = s2_clock_interval(&_clk);
+    if (_clk.iv && (iv + 2 < _ivLogged || iv > _ivLogged + 2)) { _ivLogged = iv; LOG("[sw2] %s: a report every %u ms (%u a second)", s2_kind(_pid), iv, 1000 / iv); }
     int had = _rest.have; float was[3] = {_rest.bias[0], _rest.bias[1], _rest.bias[2]};
-    s2_rest_update(&_rest, r.raw);
+    if (_clk.iv) { _rest.need = (int)s2_clock_reports(&_clk, 1000); s2_rest_update(&_rest, r.raw); }   // from the second report: a second of rest is counted at the link's rate
     if (_rest.have && (!had || was[0] != _rest.bias[0] || was[1] != _rest.bias[1] || was[2] != _rest.bias[2]) && ts - _restSaved > 30000000000ull) { [self saveRest]; _restSaved = ts; }
-    if (g_verbose && _reports % 33 == 1) {
+    if (g_verbose && (_reports - 1) % s2_clock_reports(&_clk, 1000) == 0) {   // the first report of each second
         // The bytes the parser does not read (0x18..0x2F around the battery, and past the sensor at 0x3C), in hex: whether a report carries more than one IMU sample, or the
         // sensor's own timestamp, is not known yet (the report has room for one 12-byte sample at 0x30)
         char hex[3 * 0x50 + 1] = ""; const uint8_t *b = d.bytes; size_t len = d.length, o = 0;
@@ -525,7 +535,12 @@ static void s2_session_closed(S2Session *s) { [s teardown]; [g_sessions removeOb
     S2Session *s = [[S2Session alloc] initWith:p pid:a.pid use:use];
     g_sessions[p.identifier] = s;
     LOG("[sw2] %s %s (rssi %d), connecting", use == S2_ADV_WAKE ? "woke:" : "pairing:", s2_kind(a.pid), rssi.intValue);
-    [c connectPeripheral:p options:nil];
+#if TARGET_OS_OSX
+    NSDictionary *opts = @{@"kCBConnectOptionRequiresLowLatency": @YES};   // the 15 ms connection interval (switch2_proto.h, sample times), not macOS's default 30 ms
+#else
+    NSDictionary *opts = nil;   // untested with this private option on iOS
+#endif
+    [c connectPeripheral:p options:opts];
     NSUUID *id = p.identifier; __weak CBCentralManager *wc = c;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
         S2Session *t = g_sessions[id];
@@ -554,11 +569,11 @@ static void s2_central_start(void) { g_central = [[CBCentralManager alloc] initW
 // The rumble tick runs while a controller is connected (attachPad starts it, s2_session_closed stops it with the last one), not for the whole game
 static void s2_rumble_timer(void) {
     BOOL any = NO; for (S2Session *s in g_sessions.allValues) if (s.live) { any = YES; break; }
-    if (!any) { [g_rumble_timer invalidate]; g_rumble_timer = nil; return; }
+    if (!any) { if (g_rumble_timer) dispatch_source_cancel(g_rumble_timer); g_rumble_timer = nil; return; }
     if (g_rumble_timer) return;
     memset(&g_rstat, 0, sizeof g_rstat);
-    g_rumble_timer = [NSTimer scheduledTimerWithTimeInterval:S2_RUMBLE_TICK_S repeats:YES block:^(NSTimer *t) {
-        (void)t; uint64_t now = now_ns();
+    g_rumble_timer = s2_every(S2_RUMBLE_TICK_S, 0.001, ^{
+        uint64_t now = now_ns();
         if (g_rstat.last && now - g_rstat.last > g_rstat.maxgap) g_rstat.maxgap = now - g_rstat.last;
         g_rstat.last = now; g_rstat.ticks++;
         for (S2Session *s in g_sessions.allValues) [s rumbleTick];
@@ -567,7 +582,7 @@ static void s2_rumble_timer(void) {
             if (g_verbose && g_rstat.sent) LOG("[sw2] rumble: %llu ticks (longest gap %.1f ms), %llu packets, %llu while Bluetooth was not ready", (unsigned long long)g_rstat.ticks, g_rstat.maxgap / 1e6, (unsigned long long)g_rstat.sent, (unsigned long long)g_rstat.busy);
             g_rstat.ticks = g_rstat.sent = g_rstat.busy = g_rstat.maxgap = 0; g_rstat.t0 = now;
         }
-    }];
+    });
 }
 
 int dm_switch2_start(const dm_switch2_front *front) {

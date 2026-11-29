@@ -2279,6 +2279,22 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** `DM_VK_CAPTURE=<dir>` writes the modules; `vk_shaders.py` reads capture folders like a RomFS; `fix_strides` copies the stride onto the type before translating.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (3,089 modules, 4,535 pipelines).
 
+### Vulkan shader modules with multiple entry points
+
+- **Symptom:** `vk_shaders.py` stops when an SPIR-V module contains both a vertex and a fragment entry named `main`.
+- **Cause:** the shader table and the host assumed one shader per module hash. SPIRV-Cross can also keep interface variables used by functions belonging to an unselected entry, which can give the translated stage two outputs at the same Metal location.
+- **Fix:** isolate each entry, use SPIRV-Tools to remove the other entries' dead functions and variables, then translate these separately. The table keeps the original module hash and records each Metal function by stage and entry name. The host selects that row when creating a pipeline. Single-entry libraries retain their existing format.
+- **Check:** `test_vk_shaders.py` translates a module whose two stages share a name and whose outputs share a location.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
+
+### Vulkan shaders in Hovercraft title archives
+
+- **Symptom:** a title runs with audio, but the Vulkan log reports an unavailable fragment shader and skips the draws that use it.
+- **Cause:** the shader is a separate record inside that title's zlib-compressed `.dtz` archive. Donkey Kong 64's runtime module matched all 66,860 bytes of one record in the archive.
+- **Fix:** read the archive's record name and payload length. Translate complete SPIR-V records alongside loose shaders, using their original hashes.
+- **Check:** `test_vk_shaders.py` checks that a valid shader record is read and a truncated one is rejected.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
+
 ### Vulkan shaders in UCFB archives
 
 - **Symptom:** the packer falls back to Vulkan startup capture for a game that ships its shaders in `.lvl` archives. Shaders for scenes reached after startup are absent from the resulting library.
@@ -2299,6 +2315,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Cause:** SPIRV-Cross binds the push constant block at `buffer(0)`, where the first renumbered uniform buffer goes.
 - **Fix:** the translator moves it to the next free buffer slot (`p:0.0=<slot>` in the table) and the replay sets the recorded bytes there (`setVertexBytes` / `setFragmentBytes`, the pipeline layout's range).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md).
+
+### Vulkan push descriptors
+
+- **Symptom:** the library crashes on the first render pass after `vkGetDeviceProcAddr` returns null for `vkCmdPushDescriptorSetKHR`.
+- **Cause:** the host had no push-descriptor command. The guest's dispatch thunk at `main+0x805130` branches through that null slot when recording a draw.
+- **Fix:** advertise `VK_KHR_push_descriptor` and record descriptor snapshots owned by the command buffer. Incremental writes and template writes reuse descriptor conversion and binding. Compatible layouts preserve untouched entries. Resetting the command buffer releases the snapshots. [Vulkan descriptor-set specification](https://docs.vulkan.org/spec/latest/chapters/descriptorsets.html#descriptorsets-push).
+- **Check:** `t_vk_desc` checks snapshots, updates across compatible layouts, graphics and compute bind points, and reset.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
 
 ### Descriptor arrays bound to consecutive slots
 

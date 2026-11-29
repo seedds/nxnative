@@ -1784,7 +1784,8 @@ def collect_nros(py, repo, romfs, dst, env, logs):
     if not nrrs:
         rmtree(dst); rmtree(kf)   # an update can remove its NRRs: do not carry the previous manifest into the rewrite
         return {}
-    key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py')]), ('tree', romfs))
+    key = fingerprint(('files', nrrs + [repo / f for f in ('dm/tools/nro_collect.py', 'dm/tools/nso_syms.py', 'dm/gfx/tools/smash_arc.py', 'dm/tools/romfs.py',
+                                                           'dm/tools/hovercraft.py')]), ('tree', romfs))
     if not ((dst / 'nro.tsv').is_file() and reused(kf, key) is not None):
         tmp = dst.with_name(dst.name + '.partial'); rmtree(tmp)
         PROG.set(step=f'finding the NROs {len(nrrs)} NRR files register')
@@ -1880,7 +1881,11 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
     missing = nro_dir / 'missing.tsv'
     if not missing.is_file(): return g
-    want = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
+    missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
+    optional = set(g.words('nro_optional'))
+    want = {h: name for h, name in missing_hashes.items() if h not in optional}
+    for h in sorted(optional & missing_hashes.keys()):
+        say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
     if not want: return g
     PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
     work = out.parent
@@ -1893,7 +1898,7 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NRO_CAPTURE=str(cap))
     boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
     got = sorted(cap.glob('*.nro'))
-    if not got or got[0].stem not in want:
+    if not got or got[0].stem not in missing_hashes:
         PROG.end(ok=False)
         with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
         PROG.say(f'---- last lines of {log} ----\n' + tail)
@@ -1902,8 +1907,8 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     rows = [l for l in manifest.read_text().splitlines() if l]
     name = f'nro{sum(1 for l in rows if not l.startswith(("#", "refused")))}'
     shutil.move(got[0], nro_dir / f'{name}.nro')
-    manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{want.pop(sha)}\tcapture']) + '\n')
-    missing.write_text(''.join(f'{h}\t{n}\n' for h, n in want.items()))
+    manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{missing_hashes.pop(sha)}\tcapture']) + '\n')
+    missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
     rmtree(cap); rmtree(rd)
     PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
     return rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
@@ -3202,7 +3207,7 @@ def build_vk_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
     not with mac), replacing the NVN split and chain build (layer_shaders). Reused when the roots, DLC roots, vk_shaders.py's tool inputs and the compilers are as at the last successful run (reuse False: never)"""
     PROG.stage('Vulkan shaders', step='checking the inputs')
     key = fingerprint(*layer_root_inputs(roots, dlc_roms, provisional, api='vk', repo=repo),
-                      ('files', layer_tool_files(repo, 'vk')), *toolchain(repo, env), env=env) if reuse else None
+                      ('files', layer_tool_files(repo, 'vk')), *toolchain(repo, env), ('cmd', ['spirv-opt', '--version']), env=env) if reuse else None
     return layer_shaders(py, repo, 'vk', 'Vulkan', [*roots, *dlc_roms], sh, key, logs, env, mac)
 
 

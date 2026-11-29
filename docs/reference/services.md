@@ -1723,6 +1723,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) : command 3 at boot turns 4,235 precompiled MIPS blocks into 14.2 MB of code in 27 ms; command 4 compiles a handful of blocks in play. Its code needs nothing from the rewriter (no x18, SVC, system register or PC-relative literal in 3.55 million instructions).
 
 
+### JIT initialization returns a result
+
+- **Symptom:** selecting a title logs `init takeover: jit::Initialize`, then aborts at `main+0x8f1eb4` before `CreateJitEnvironment`.
+- **Cause:** `main+0x8f1da0` reads the result register and aborts if it is nonzero. The host declared the entry point `void`, leaving whatever the logging call returned in that register.
+- **Fix:** return a successful `Result` when the host's in-process JIT service is available.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
+
 ### A JIT plugin loaded a second time crashed
 
 - **Symptom:** a second `nn::jit::CreateJitEnvironment` for the same plugin, after `DestroyJitEnvironment`, crashes with SIGSEGV in `nro_load_alone` (a `memcpy` from address 0) right after `NRO <name> loaded alone (load 2, …)`.
@@ -2100,6 +2107,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the host's run of the stub is the decoder. `DM_NRO_CAPTURE=<folder>` writes the image of a `LoadModule` it has no rewritten copy of to `<folder>/<SHA-256>.nro` and ends the run (`hle_ro.c`). The NSP script (`capture_nro`) boots the rewritten `main` and `sdk` so when `nro_collect.py --missing-ok` lists a registered hash no file holds, about 2 s on the Mac, checks the image against the hash the NRR registers, adds it to the collected NROs and rewrites. A build then runs like any game with NROs, and the shader split takes the folder (`DM_NRO_DIR`) as well as `main`. Decisions that follow what the game imports count the NROs too (`dm_game_imports`): this `main` imports no `ScalableFontEngineHelper::Decode`, its NRO does.
 - **Check:** `scripts/build_ipa_from_nsp.py <folder> --platform mac` after removing `patched_*` and `nro_*` from the build folder: rewrite, capture, rewrite, split.
 - **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md).
+
+### Title modules in zlib archives
+
+- **Symptom:** the NSP packer reports title NROs missing and tries to capture them during its boot, before the guest selects a title.
+- **Cause:** the `.dtz` files are zlib streams. Their expanded archives contain the registered NROs at nonzero offsets.
+- **Fix:** the NRO collector decodes complete `.dtz` streams with bounded output, scans for NRO headers and accepts only exact NRR SHA-256 matches.
+- **Check:** `test_nro_collect.py` checks a truncated stream, an unregistered module and a registered module embedded at a nonzero offset.
+- **Found on:** [Nintendo 64 – Nintendo Classics](../../dm/games/0100C9A00ECE6000/README.md).
 
 ### NRR version 1
 

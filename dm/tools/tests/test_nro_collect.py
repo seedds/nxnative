@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """nro_collect.py: an NRR's hash table in both header layouts, and an NRO no file holds (a game that decodes it at run time, listed in missing.tsv for the NSP script's capture)."""
-import hashlib, os, struct, subprocess, sys, tempfile, unittest
+import hashlib, os, struct, subprocess, sys, tempfile, unittest, zlib
+from pathlib import Path
 TOOL = os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', 'nro_collect.py')
 
 
@@ -41,6 +42,28 @@ class Collect(unittest.TestCase):
         p, out, _, _ = self.run_tool(1)
         self.assertEqual(p.returncode, 1)
         self.assertFalse(os.path.exists(os.path.join(out, 'missing.tsv')))
+
+    def test_zlib_archive_matches_registered_nro_inside_payload(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            reg = root / 'rom/.nrr'
+            reg.mkdir(parents=True)
+            wanted, other = nro(1), nro(2)
+            digest = hashlib.sha256(wanted).digest()
+            (reg / 'game.nrr').write_bytes(nrr([digest], 0))
+            out = root / 'out'
+            archive = root / 'rom/title.dtz'
+            archive.write_bytes(zlib.compress(b'prefix' + other + wanted)[:-1])
+            cmd = [sys.executable, TOOL, str(reg.parent), str(out), '--missing-ok']
+            subprocess.run(cmd, capture_output=True, check=True)
+            self.assertEqual((out / 'missing.tsv').read_text(), f'{digest.hex()}\tgame.nrr\n')
+            archive.write_bytes(zlib.compress(b'prefix' + other + wanted))
+            valid = root / 'valid'
+            cmd[3] = str(valid)
+            subprocess.run(cmd, capture_output=True, check=True)
+            self.assertEqual((valid / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn('zlib title.dtz+0x106', (valid / 'nro.tsv').read_text())
+            self.assertFalse((valid / 'missing.tsv').exists())
 
 
 if __name__ == '__main__': unittest.main()

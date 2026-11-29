@@ -218,6 +218,38 @@ class VkShaders(unittest.TestCase):
         self.assertIn(f'vk_{key}_vp1(', srcs[1])
         self.assertEqual(len(self.translate(VERTEX_VIEWPORT.replace('BuiltIn InstanceIndex', 'BuiltIn VertexIndex'))[3]), 1)
 
+    def test_same_entry_name_in_vertex_and_fragment(self):
+        asm = VERTEX_VIEWPORT.replace('OpDecorate %instance', 'OpEntryPoint Fragment %fragment "main" %color\n'
+                                      'OpExecutionMode %fragment OriginUpperLeft\nOpDecorate %color Location 1\nOpDecorate %instance', 1)
+        asm = asm.replace('%main = OpFunction', '%color = OpVariable %vec_out Output\n%main = OpFunction')
+        asm += '%fragment = OpFunction %void None %fn\n%fragment_entry = OpLabel\nOpStore %color %pos\nOpReturn\nOpFunctionEnd\n'
+        path = self.assemble(asm)
+        data = path.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        rows = vs.module_entries((key, str(path), data), str(self.tmp))
+        self.assertEqual([(k, row[1]) for k, _, row in rows], [(key, 'vert'), (key, 'frag')])
+        self.assertEqual(rows[0][1], rows[1][1])
+        vert, frag = [Path(row[3][0]).read_text() for _, _, row in rows]
+        self.assertEqual(vert.count('[[user(locn1)]]'), 1)
+        self.assertIn('[[position]]', vert)
+        self.assertIn('[[color(1)]]', frag)
+        self.assertNotIn('[[position]]', frag)
+
+    def test_hovercraft_archive_reads_only_whole_shader_records(self):
+        import zlib
+        from hovercraft import RECORD
+
+        data = self.assemble(VERTEX_VIEWPORT).read_bytes()
+        def record(name, payload, size=None):
+            if size is None: size = len(payload)
+            return RECORD + bytes(12) + struct.pack('<HHH', len(name), size >> 16, size & 0xffff) + name + payload
+
+        path = self.tmp / 'title.dtz'
+        valid = record(b'vertex.spv\0', data)
+        path.write_bytes(zlib.compress(record(b'metadata.cfg\0', b'{}') + valid +
+                                       record(b'truncated.spv\0', data, len(data) + 4)))
+        self.assertEqual([blob for _, blob in vs.embedded_modules(str(path), 'dtz')], [data])
+
     def test_viewport_variant_preserves_unsigned_bone_indices(self):
         asm = VERTEX_VIEWPORT.replace('%position %route', '%position %route %bones', 1)
         asm = asm.replace('OpDecorate %instance', 'OpName %bones "a_indices"\nOpDecorate %bones Location 2\nOpDecorate %instance', 1)

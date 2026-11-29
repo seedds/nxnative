@@ -1,7 +1,7 @@
 // The in-game menu, opened by the gamepad's menu button at the top centre (DmGamepad.m): the controller layout, then the settings-screen settings the running game takes at once
 // (front_ios.m dm_setting_live), grouped as on the settings screen but without its headings, one row each, so the menu stays short over the game (its text size is fixed: front_ios.m
 // startGame). A pick is saved as Play saves it (LauncherModel.choose), so the settings screen shows it at the next start; a setting an env file fixes is shown, not changed. Settings
-// that need the next start (language, pipelines, the frame rate and so on), and the sliders, stay on the settings screen, which the menu's title points to.
+// that need the next start (language, pipelines, the frame rate and so on), and ranges without live support, stay on the settings screen, which the menu's title points to.
 import UIKit
 
 var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swift); nil in an app without one: the menu has the layout only
@@ -48,7 +48,13 @@ private func gameMenuItems() -> [UIMenuElement] {
         for section in m.sections {
             var rows: [UIMenuElement] = section == "Controls" ? [layout] : []
             if section == "Controls" { placed = true }
-            for s in m.rows(in: section) where (s.kind == "choice" || s.kind == "toggle") && dm_setting_live(s.env, nil) { rows.append(gameMenuRow(m, s)) }
+            for s in m.rows(in: section) where dm_setting_live(s.env, nil) {
+                if s.kind == "choice" || s.kind == "toggle" {
+                    rows.append(gameMenuRow(m, s))
+                } else if let range = gameMenuRange(m, s) {
+                    rows.append(range)
+                }
+            }
             if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
         }
     }
@@ -76,4 +82,27 @@ private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {
     let current = options.first { $0[0] == now }?[1] ?? now
     let actions = options.map { o in UIAction(title: o[1], attributes: attributes, state: o[0] == now ? .on : .off) { _ in pick(o[0]) } }
     return UIMenu(title: s.label, subtitle: fixed ? "\(current) · \(GameMenuText.fixedSetting.text)" : nil, options: .singleSelection, children: actions)
+}
+
+private func gameMenuRange(_ m: LauncherModel, _ s: Setting) -> UIMenuElement? {
+    guard let spec = s.rangeSpec else { return nil }
+    let now = m.values[s.env] ?? s.def
+    if m.fixed.contains(s.env) {
+        let label = s.validRangeValue(now).map { m.rangeLabel(s, $0) } ?? now
+        let action = UIAction(title: s.label, attributes: .disabled) { _ in }
+        action.subtitle = "\(label) · \(GameMenuText.fixedSetting.text)"
+        return action
+    }
+    let span = (spec.bounds.upperBound - spec.bounds.lowerBound) / spec.step
+    guard let steps = Int(exactly: span.rounded()), (1...100).contains(steps) else { return nil }
+    let actions = (0...steps).map { i in
+        let n = min(spec.bounds.upperBound, spec.bounds.lowerBound + Double(i) * spec.step)
+        let value = String(format: "%.2f", locale: Locale(identifier: "en_US_POSIX"), n)
+        let selected = abs((Double(now) ?? .nan) - n) < 1e-6
+        return UIAction(title: m.rangeLabel(s, n), state: selected ? .on : .off) { _ in
+            m.choose(s, value)
+            _ = dm_setting_live(s.env, value)
+        }
+    }
+    return UIMenu(title: s.label, options: .singleSelection, children: actions)
 }

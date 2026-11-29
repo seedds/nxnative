@@ -102,6 +102,10 @@ The game's own languages. The app was packed with one of them; pick another here
 
 iPhone, iPad and Mac. **Fit**, the default, shows the game's picture (16:9, or the taller one of [Picture shape](#picture-shape)) as large as it fits, with black bars where the screen has another shape. **Fill** enlarges it until it covers the whole screen and crops what lies outside; nothing is stretched. An iPhone loses some of the top and bottom, an iPad some of each side, so health bars, subtitles or maps near the edges can be cut off. A picture that fills the screen without cropping needs a patch for each game that renders a wider view. On iPhone and iPad, Fill applies in landscape; in portrait the picture stays fitted above the controls, and on a TV it is always fitted. On a Mac, Fill crops the picture to the window's shape: in fullscreen on a 16:10 screen a 16:9 game fills it and loses about 5.5 % at each side, with nothing stretched.
 
+On iPhone and iPad, **Custom** sizes the landscape picture from 60% to 100% of Fit, in 5 percentage point steps. **Horizontal position** and **Vertical position** move it through the available space in 25 percentage point steps. Zero centers the picture. Negative values move it left or up, and positive values move it right or down. If the picture already spans an axis, it stays fixed on that axis. Custom preserves the picture's shape and the controller layout. In handheld mode, a touch outside the Custom picture still works on virtual controls but cannot start a game touch.
+
+Choose Custom on the start screen or under **Picture** in the in-game gear menu. The three adjustment rows appear while Custom is selected. In the gear menu, a selection applies as soon as it is picked and is saved for the next launch. Portrait, tabletop and external displays keep their fitted layouts. [Render scale](#render-scale) independently controls the game's 3D render resolution where the profile supports it.
+
 ### Picture shape
 
 Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizons). **iPhone Duo screen (1.43:1)** renders a taller picture of the Duo's own shape: the sides of 16:9 with more above and below, and the HUD at the screen's edges. **16:9** is the Switch's picture. The taller picture has about a quarter more pixels, so it runs a little slower and warmer.
@@ -304,7 +308,9 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
 | Start save backups | `DM_SAVE_BACKUPS` | `0`: off (on by default: keeps up to 10 / 256 MB in `<save>-backups/<date> start`) |
-| Picture | `DM_PICTURE_FIT` | `fit` 16:9 with black bars, `fill` covers the screen (or Mac window), cropped |
+| Picture | `DM_PICTURE_FIT` | `fit` fits the picture, `fill` covers the screen (or Mac window) with cropping, `custom` enables the landscape viewport settings on iPhone and iPad |
+| Picture size | `DM_VIEWPORT_SCALE` | `0.60` to `1.00` of Fit, default `1.00` |
+| Picture position | `DM_VIEWPORT_X`, `DM_VIEWPORT_Y` | `-1.00` to `1.00` of the travel from center to the edge on each axis, default `0` |
 | Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |

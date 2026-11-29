@@ -132,13 +132,25 @@ class LauncherSettingsTests(unittest.TestCase):
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter and touch feedback are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
-        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_ROTATION'})
+        self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_ROTATION', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
         self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO'})   # Mac-only Display mode and NVN texture filtering
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
         self.assertEqual((s['kind'], s['default'], s['options'], s['level']), ('choice', '0', [['0', 'Window'], ['1', 'Fullscreen']], 'basic'))
+
+    def test_custom_picture_is_an_ios_only_choice_with_dependent_ranges(self):
+        ios = build(BOTW, 'nvn', 'ios')
+        mac = build(BOTW, 'nvn', 'mac')
+        fit_fill = [['fit', 'Fit'], ['fill', 'Fill']]
+        self.assertEqual(ios['DM_PICTURE_FIT']['options'], fit_fill + [['custom', 'Custom']])
+        self.assertEqual(mac['DM_PICTURE_FIT']['options'], fit_fill)
+        self.assertEqual(ios['DM_PICTURE_FIT']['default'], 'fit')
+        for key, lo, default, step in (('SCALE', 0.6, '1.00', 0.05), ('X', -1, '0', 0.25), ('Y', -1, '0', 0.25)):
+            row = ios[f'DM_VIEWPORT_{key}']
+            self.assertEqual((row['min'], row['max'], row['default'], row['step']), (lo, 1, default, step))
+            self.assertEqual(row['needs'], 'DM_PICTURE_FIT=custom')
 
     def test_defaults_follow_each_platform_host(self):
         # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: iOS on, Mac off.

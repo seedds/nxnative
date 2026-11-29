@@ -751,9 +751,23 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Unreal Engine 4.18 shaders inline in cooked packages
 
-- **How it is stored:** legacy version 4 paks with LZ5-compressed blocks ([01](../agents/01-extract.md)) and no shader code archive. Each material's shader map is serialized in its `.uexp` (38 to 87 shaders in the ones looked at) and the engine's global shaders in `Engine/GlobalShaderCache-GLSL_SWITCH.bin` (945: 597 pixel, 104 vertex, 241 compute, 3 geometry). Each shader's code is a byte array (`i32` length, then the bytes) holding one zlib stream that inflates to the same `LSLG` record as Unreal Engine 5's.
-- **Reader:** `shader_split.py` (`ue_legacy_jobs`, `ue_inline_shaders`) decodes every file of the newest copy of each path with the game's own LZ5 and takes each zlib stream that inflates whole from exactly the length in front of it and starts with `LSLG` (every such stream in the files looked at). Records stored uncompressed are taken too, but none were seen.
-- **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md): 38,892 unique shaders (4,654 vertex, 33,981 pixel, 234 compute, 23 geometry) from 1,740 files; vertex and pixel shaders are paired as single-stage programs, as for Octopath Traveler 0.
+- **How it is stored:** legacy version 4 paks with Zlib or LZ5 blocks ([01](../agents/01-extract.md)). Each material's shader map is serialized in its `.uexp` and the engine's global shaders in `Engine/GlobalShaderCache-GLSL_SWITCH.bin`. Each shader's code is a byte array with a 32-bit length followed by a zlib stream that inflates to the same `LSLG` record as Unreal Engine 5's.
+- **Reader:** `shader_split.py` (`ue_legacy_jobs`, `ue_inline_shaders`) scans the newest copy of each file, using Python for Zlib pak blocks and the game's decoder for LZ5. It takes zlib streams starting with `LSLG` that consume exactly their declared length. It also accepts uncompressed records.
+- **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) uses LZ5 pak blocks and has 38,892 unique shaders (4,654 vertex, 33,981 pixel, 234 compute and 23 geometry) from 1,740 files. Its global cache holds 945 shader records (597 pixel, 104 vertex, 241 compute and 3 geometry), and the materials examined hold 38 to 87 each. [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md) uses Zlib pak blocks. Both Unreal renderers bind vertex and pixel shaders as single-stage programs, as in Octopath Traveler 0.
+
+### Unreal inline shader scan stalls on large pak entries
+
+- **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.
+- **Cause:** the inline scanner treated a zlib signature preceded by a plausible length as a compressed shader candidate. On large entries such as Wwise audio packs, incidental matches caused it to copy large slices into zlib before it checked the decoded `LSLG` signature.
+- **Fix:** `ue_inline_shaders` checks the first four decoded bytes using small input chunks, then validates the full stream and declared length for matches. On an Apple M6, the scan of the 703 MB Japanese voice entry, measured after reading it from the pak, took 1.86 s with the fix and had exceeded a 15 s timeout before it. The global shader cache produced byte-identical shader data.
+- **Found on:** [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md).
+
+### Standalone GLSLC outputs inside Unreal paks
+
+- **Symptom:** the shader map omits GLSLC outputs in a pak even though the split finds the engine's inline shaders.
+- **Cause:** the Unreal entry reader looked for `LSLG` records and shader maps. A shader plugin can ship an entire GLSLC output as its own pak entry.
+- **Fix:** when the entry starts with GLSLC's magic and the declared output fills the entry, `ue_inline_shaders` passes it to the existing `glslc_shaders` reader at offset zero. The reader validates the GPU code sections and keeps any stages compiled together paired.
+- **Found on:** [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md), whose trueSKY plugin ships 68 `.nvn` entries in the same pak as the Unreal shader maps.
 
 ### Unreal Engine 4.27 shaders inline in cooked packages (LZ4)
 

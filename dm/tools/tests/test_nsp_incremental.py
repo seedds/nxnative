@@ -1597,6 +1597,99 @@ class LayerShaders(Base):
             nsp.build_vk_shaders(sys.executable, REPO, [nsp.rfs.Path(img)], sh, env, logs, g, mac=True, provisional=False)
             self.assertEqual(len(calls), 2)   # unchanged run reuses
 
+    def test_vk_and_gl_fingerprints_exclude_profile_and_unrelated_tools_and_track_min_os(self):
+        # Verify exact resolved tool sets against the real repo first.
+        vk_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'vk')]
+        gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
+        self.assertIn('dm/mac/min_os.mk', vk_rels)
+        self.assertIn('dm/mac/min_os.mk', gl_rels)
+        self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
+        self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
+        for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):
+            self.assertNotIn(rel, vk_rels)
+            self.assertNotIn(rel, gl_rels)
+
+        # Build a miniature editable repo copy to test warm hits and invalidations end-to-end.
+        fake_repo = self.tmp / 'repo'
+        for rel in set(vk_rels) | set(gl_rels) | {'dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'}:
+            dst = fake_repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes((REPO / rel).read_bytes())
+
+        self.derive(); g = game.Game(self.pdir)
+        logs = self.tmp / 'logs'; logs.mkdir()
+        runs = []
+        env = {'WORK': str(self.tmp), 'PATH': ''}
+        roots = [self.ex / 'RomFS']
+        def translate(cmd, log, **kw):
+            api = Path(cmd[1]).stem.split('_')[0]
+            ios_out = Path(cmd[cmd.index('--ios') + 1]) if '--ios' in cmd else None
+            mac_out = Path(cmd[2 + len(roots)])
+            for target_root in [mac_out] + ([ios_out] if ios_out else []):
+                out = target_root / api
+                out.mkdir(parents=True, exist_ok=True)
+                (out / f'{api}_shaders.metallib').write_bytes(b'library')
+                (out / f'{api}_shaders.tsv').write_text('# table\n')
+            Path(log).write_text('macosx: 1\niphoneos: 1\n')
+            runs.append((api, '--fixed-function' in cmd, '--ios' in cmd))
+
+        with mock.patch.object(nsp, 'run', side_effect=translate), mock.patch.object(nsp, 'toolchain', return_value=()), \
+             mock.patch.object(nsp.shutil, 'which', return_value='/glslangValidator'), \
+             mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout='compiler', stderr='')):
+            for mac in (True, False):
+                sh_vk = self.tmp / f'sh-vk-{mac}'
+                sh_gl = self.tmp / f'sh-gl-{mac}'
+                go_vk = partial(nsp.build_vk_shaders, sys.executable, fake_repo, roots, sh_vk, env, logs, g, mac=mac, provisional=False)
+                go_gl = partial(nsp.build_gl_shaders, sys.executable, fake_repo, roots, sh_gl, env, logs, g, mac=mac, provisional=False)
+                runs.clear()
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing profile files or unrelated NVN tools must keep both VK and GL warm.
+                (g.dir / 'README.md').write_text('# changed note\n')
+                (g.dir / 'usage.tsv').write_text('x\t1\n')
+                (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text() + '# comment\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_build.py').write_text('# unrelated edit\n')
+                (fake_repo / 'dm/gfx/tools/dmsh_chain.lock').write_text('changed\n')
+                (fake_repo / 'dm/games/game.py').write_text('# unrelated edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 2)
+
+                # Editing mvgl.py invalidates GL only; VK stays warm.
+                mvgl = fake_repo / 'dm/gfx/tools/mvgl.py'
+                mvgl.write_text(mvgl.read_text() + '\n# edit\n')
+                go_vk(); self.assertEqual(len(runs), 2)
+                go_gl(); self.assertEqual(len(runs), 3)
+
+                # Editing dm/mac/min_os.mk invalidates both VK and GL.
+                min_os = fake_repo / 'dm/mac/min_os.mk'
+                min_os.write_text(min_os.read_text() + '\n# bump\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 5)
+
+                # Editing shared imported helper ios_metal.py invalidates both VK and GL.
+                ios_metal = fake_repo / 'dm/ios/tools/ios_metal.py'
+                ios_metal.write_text(ios_metal.read_text() + '\n# edit\n')
+                go_vk(); go_gl()
+                self.assertEqual(len(runs), 7)
+
+                # Deleting an expected output forces a rebuild despite a matching stamp.
+                missing = (sh_vk / 'vk/vk_shaders.tsv') if mac else (sh_vk / 'ios/vk/vk_shaders.metallib')
+                missing.unlink()
+                go_vk()
+                self.assertEqual(len(runs), 8)
+
+            # GL fixed-function toggle invalidates and reuses independently.
+            sh_fx = self.tmp / 'sh-gl-fixed'
+            runs.clear()
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=False)
+            self.assertEqual(len(runs), 1)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            nsp.build_gl_shaders(sys.executable, fake_repo, roots, sh_fx, env, logs, g, mac=True, provisional=False, fixed=True)
+            self.assertEqual(len(runs), 2)
+            self.assertEqual([r[1] for r in runs], [False, True])
+
 
 class MacApp(Base):
     def test_packer_reports_reuse_and_first_pack_steps(self):

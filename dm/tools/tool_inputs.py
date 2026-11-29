@@ -16,5 +16,11 @@ def python_tool_files(repo, entry, roots):   # transitive repository imports, in
 
 def shader_split_files(repo):
     files = python_tool_files(repo, 'dm/gfx/tools/shader_split.py', ('dm/gfx/tools', 'dm/tools', 'dm/games'))
-    # The import walker follows flat modules. EASF is a package.
-    return files + sorted((repo / 'dm/gfx/tools/easf').glob('*.py'))
+    # The import walker follows flat modules. EASF is a package; LZHAM compiles C++ sources on demand.
+    lzham_c = [
+        repo / 'dm/gfx/tools/lzham_api.cpp',
+        *sorted((repo / 'dm/third_party/lzham/include').glob('*.h')),
+        *sorted((repo / 'dm/third_party/lzham/lzhamdecomp').glob('*.h')),
+        *sorted((repo / 'dm/third_party/lzham/lzhamdecomp').glob('*.cpp')),
+    ]
+    return files + sorted((repo / 'dm/gfx/tools/easf').glob('*.py')) + [p for p in lzham_c if p.is_file()]

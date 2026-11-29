@@ -79,8 +79,9 @@ class ImportSeeds(unittest.TestCase):
         self.env['DM_GAMES_DIR'] = str(root)
         return profile
 
-    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False):
-        data = ('\n'.join(rows) + '\n').encode()
+    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False, filtered=True):
+        lines = ('# prewarm-filtered-v1', *rows) if filtered else rows
+        data = ('\n'.join(lines) + '\n').encode()
         digest = '0' * 64 if corrupt else hashlib.sha256(data).hexdigest()
         path = self.inbox / f'{title}--{version}--{digest}.tsv'
         path.write_bytes(data)
@@ -335,23 +336,109 @@ class ImportSeeds(unittest.TestCase):
                          {p.relative_to(self.repo).as_posix() for p in (self.manifest, legacy)})
         self.assertEqual(self.git('rev-parse', 'refs/heads/main', cwd=bare), self.git('rev-parse', 'HEAD'))
 
-    def test_without_shader_map_validates_format_and_cleans_up(self):
+    def test_unfiltered_inbox_capture_is_rejected(self):
+        unfiltered = self.upload(f'C\t{COMPUTE}', filtered=False)
+        empty_filtered = self.upload()
+        applied = self.run_import('--apply').stdout
+        self.assertIn('expected filtered inbox header (# prewarm-filtered-v1)', applied)
+        self.assertIn('empty filtered inbox capture', applied)
+        self.assertIn('No manifest updates.', applied)
+        self.assertTrue(unfiltered.is_file())
+        self.assertTrue(empty_filtered.is_file())
+        self.assertEqual(self.read_manifest(), self.original)
+
+    def test_without_shader_map_skips_and_keeps_capture(self):
         self.manifest.with_name('shader_map.tsv').unlink()
         seed = f'C\t{COMPUTE}'
-        reader = f'R\t{key(GEOMETRY[:-2] + "_bgv")}'
-        bad = 'R\t00'
-        ok_capture = self.upload(f'S\t{VERTEX}\t0', seed, reader)
-        bad_capture = self.upload(bad)
+        foreign = f'C\t{"f" * 16}_b'
+        capture = self.upload(f'S\t{VERTEX}\t0', seed, foreign)
         applied = self.run_import('--apply').stdout
-        self.assertIn('no shader map available, format-validated only', applied)
-        self.assertIn('2 added, 1 ignored S', applied)
-        self.assertIn('1 invalid pipeline', applied)
-        self.assertIn('Deleted 1 inbox capture(s).', applied)
-        self.assertFalse(ok_capture.exists())
-        self.assertTrue(bad_capture.is_file())
-        text = self.read_manifest()
-        self.assertIn(seed + '\n', text)
-        self.assertIn(reader + '\n', text)
+        self.assertIn('skipped 3 rows (no shader map available)', applied)
+        self.assertIn('No manifest updates.', applied)
+        self.assertNotIn('Deleted', applied)
+        self.assertTrue(capture.is_file())
+        self.assertEqual(self.read_manifest(), self.original)
+
+    def test_games_dir_discovers_build_profiles_and_validates_fallback_version(self):
+        self.manifest.with_name('shader_map.tsv').unlink()
+        games_dir = self.root / 'nsp_collection'
+        profile = games_dir / f'Example Game [{TITLE}]' / f'{TITLE}_build' / 'profile' / TITLE
+        profile.mkdir(parents=True)
+        (profile / 'game.tsv').write_text(
+            f'title_id\t{TITLE}\nbuild\tv65536\t1.0.1\tmain={UPDATE_BUILD}\npackage\tv65536\nshader_versions\tv65536\n')
+        (profile / 'shader_map.tsv').write_text(
+            f'cs.bin\t0\tcompute\t{UPDATE_COMPUTE[:-2]}\nvs.bin\t0\tvertex\t{SECOND_VERTEX[:-2]}\n')
+        valid = f'C\t{UPDATE_COMPUTE}'
+        foreign = f'C\t{"e" * 16}_b'
+        capture = self.upload(valid, foreign, version='1.0.9')
+
+        applied = self.run_import('--games-dir', str(games_dir), '--apply').stdout
+        self.assertIn('no matching version map, using available shader map', applied)
+        self.assertIn('1 added, 1 missing shader', applied)
+        self.assertTrue(capture.is_file())
+        self.assertIn(valid + '\n', self.read_manifest())
+        self.assertNotIn(foreign, self.read_manifest())
+
+    def test_prune_removes_foreign_invalid_duplicate_and_s_rows_and_drops_empty_inbox_headers(self):
+        self.manifest.with_name('shader_map.tsv').unlink()
+        games_dir = self.root / 'builds'
+        local = games_dir / 'Example' / f'{TITLE}_build' / 'profile' / TITLE
+        local.mkdir(parents=True)
+        (local / 'game.tsv').write_text(
+            f'title_id\t{TITLE}\nbuild\tv0\t1.0.0\npackage\tv0\nshader_versions\tv0\n')
+        (local / 'shader_map.tsv').write_text(
+            f's.bin\t0\tvertex\t{VERTEX[:-2]}\ns.bin\t1\tcompute\t{COMPUTE[:-2]}\n')
+        # Add a second profile with no local shader map to verify --prune leaves it untouched.
+        other_title = '0100000000000001'
+        other = self.manifest.parent.with_name(other_title)
+        other.mkdir()
+        (other / 'game.tsv').write_text(f'title_id\t{other_title}\nname\tOther Game\nbuild\tv0\t1.0.0\npackage\tv0\n')
+        other_content = f'# Other\nC\t{"f" * 16}_b\n'
+        (other / 'pso_manifest.tsv.gz').write_bytes(gzip.compress(other_content.encode('utf-8'), compresslevel=6, mtime=0))
+
+        contaminated = (
+            '# Original header\n'
+            f'R\t{key(VERTEX)}\n'
+            f'S\t{VERTEX}\t0\n'
+            '# Inbox captures from 1.0.0.\n'
+            f'C\t{"f" * 16}_b\n'
+            f'M\t{TASK}\t{key(MESH, 4)}\n'
+            '# Inbox captures from 1.0.1.\n'
+            f'C\t{COMPUTE}\n'
+            f'C\t{COMPUTE}\n'
+            f'C\t{VERTEX}\n'
+            f'R\t{key(VERTEX, cfmt0=252)}\n'
+        )
+        self.manifest.write_bytes(gzip.compress(contaminated.encode('utf-8'), compresslevel=6, mtime=0))
+
+        preview = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--games-dir', str(games_dir)],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn('kept 2, removed 6', preview)
+        self.assertIn('1 skipped without a shader map', preview)
+        self.assertIn('Preview: 1 manifest(s) would change.', preview)
+        self.assertEqual(self.read_manifest(), contaminated)
+
+        applied = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--games-dir', str(games_dir), '--apply'],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn('Updated 1 manifest(s).', applied)
+        expected = (
+            '# Original header\n'
+            f'R\t{key(VERTEX)}\n'
+            '# Inbox captures from 1.0.1.\n'
+            f'C\t{COMPUTE}\n'
+        )
+        self.assertEqual(self.read_manifest(), expected)
+        self.assertEqual(self.read_manifest(other / 'pso_manifest.tsv.gz'), other_content)
+
+        again = subprocess.run(
+            [sys.executable, self.repo / SCRIPT, '--prune', '--games-dir', str(games_dir), '--apply'],
+            env=self.env, text=True, capture_output=True, check=True,
+        ).stdout
+        self.assertIn('No manifest updates.', again)
 
     def test_geometry_reader_bgv_pipelines_validate_and_deduplicate(self):
         bgv = GEOMETRY[:-2] + '_bgv'

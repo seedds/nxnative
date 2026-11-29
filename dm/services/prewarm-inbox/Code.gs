@@ -1,7 +1,8 @@
 const folderProperty = "PREWARM_FOLDER_ID";
 const mime = "text/tab-separated-values";
 const maxBytes = 32 * 1024 * 1024;
-const row = /^(?:S\t[0-9a-f]{16}_b\t[0-7]|C\t[0-9a-f]{16}_b|G\t[0-9a-f]{16}\t[0-9a-f]{16}|(?:R\t|M\t(?:-|[0-9a-f]{16}_b)\t)(?:[0-9a-f]{864}|[0-9a-f]{880}|[0-9a-f]{1008}|[0-9a-f]{1024}))$/;
+const filteredHeader = "# prewarm-filtered-v1";
+const row = /^(?:C\t[0-9a-f]{16}_b|G\t[0-9a-f]{16}\t[0-9a-f]{16}|(?:R\t|M\t(?:-|[0-9a-f]{16}_b)\t)(?:[0-9a-f]{864}|[0-9a-f]{880}|[0-9a-f]{1008}|[0-9a-f]{1024}))$/;
 
 // Run once as the maintainer. The new folder inherits the owner's private My Drive access.
 function setupInbox() {
@@ -15,13 +16,17 @@ function setupInbox() {
 }
 
 function validRows(text) {
-    let start = 0;
+    const firstEnd = text.indexOf("\n");
+    if (firstEnd < 0 || text.slice(0, firstEnd) !== filteredHeader) return false;
+    let start = firstEnd + 1;
+    let count = 0;
     while (start < text.length) {
         const end = text.indexOf("\n", start);
         if (end < 0 || end - start > 1045 || !row.test(text.slice(start, end))) return false;
+        count += 1;
         start = end + 1;
     }
-    return start > 0;
+    return count > 0;
 }
 
 function reply(body) {

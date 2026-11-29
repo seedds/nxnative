@@ -24,12 +24,14 @@ from game import GZIP_MAGIC, Game, extra_dirs, gzip_bytes
 from nacp import bundle_version
 
 FILENAME = re.compile(r'([A-F0-9]{16})--([A-Za-z0-9][A-Za-z0-9 ._+()-]{0,63})--([a-f0-9]{64})\.tsv')
+TITLE_ID = re.compile(r'[A-F0-9]{16}')
 HASH = r'[a-f0-9]{16}'
 LIBRARY = HASH + r'_b'
 ROW = re.compile(rf'S\t{LIBRARY}\t[0-7]|C\t{LIBRARY}|G\t{HASH}\t{HASH}|(?:R\t|M\t(?:-|{LIBRARY})\t)[a-f0-9]+')
 STAGES = {'vertex': '0', 'pixel': '1', 'geometry': '2', 'hull': '3', 'domain': '4',
           'compute': '5', 'task': '36', 'mesh': '47'}  # NVN2 task and mesh can use guest or host stage numbers.
 HEADER = '# Prewarm seed list (shipped in the app, next to shader_map.tsv). See docs/development.md#prewarm-lists.\n'
+FILTERED_HEADER = '# prewarm-filtered-v1'
 IDENTITY = ('-c', 'user.name=seedds', '-c', 'user.email=seedds@gmail.com')
 GEOMETRY_TABLES = ('geo_pairs.tsv', 'geo_mesh.tsv')
 
@@ -74,8 +76,13 @@ def load_capture(path: Path) -> Capture:
         raise ValueError('SHA-256 mismatch')
     if not data.endswith(b'\n'):
         raise ValueError('expected LF-terminated rows')
-    rows = data.decode('ascii')[:-1].split('\n')
-    for number, row in enumerate(rows, 1):
+    lines = data.decode('ascii')[:-1].split('\n')
+    if not lines or lines[0] != FILTERED_HEADER:
+        raise ValueError(f'expected filtered inbox header ({FILTERED_HEADER})')
+    rows = lines[1:]
+    if not rows:
+        raise ValueError('empty filtered inbox capture')
+    for number, row in enumerate(rows, 2):
         if not ROW.fullmatch(row):
             raise ValueError(f'line {number}: invalid inbox row')
     return Capture(path, title, version, rows, file_stat)
@@ -159,30 +166,101 @@ def covered_versions(profile: Game, registered: dict[str, dict[str, str]]) -> se
     return versions
 
 
-def validation_tables(profile: Game, versions: set[str]):
+def discover_local_profiles(games_dirs: list[Path] = ()) -> dict[str, list[Path]]:
+    """Index local profile folders by title ID from DM_GAMES_DIR, REGRESS_GAMES, and --games-dir.
+
+    Supports direct profile roots (<root>/<id>/game.tsv), single build or NSP folders
+    (<root>/<id>_build/profile/<id>/game.tsv or <root>/profile/<id>/game.tsv), and
+    game collection directories (<root>/<game>/<id>_build/profile/<id>/game.tsv).
+    """
+    roots: list[Path] = list(extra_dirs())
+    roots.extend(Path(p) for p in os.environ.get('REGRESS_GAMES', '').split(os.pathsep) if p)
+    roots.extend(games_dirs)
+    found: dict[str, list[Path]] = defaultdict(list)
+    seen: dict[str, set[Path]] = defaultdict(set)
+
+    def add_profile(folder: Path) -> None:
+        if not (folder / 'game.tsv').is_file():
+            return
+        title = folder.name.upper()
+        if not TITLE_ID.fullmatch(title):
+            return
+        resolved = folder.resolve()
+        if resolved not in seen[title]:
+            seen[title].add(resolved)
+            found[title].append(resolved)
+
+    def scan_profile_root(profile_root: Path) -> None:
+        if not profile_root.is_dir():
+            return
+        try:
+            entries = sorted(profile_root.iterdir())
+        except OSError:
+            return
+        for child in entries:
+            if child.is_dir():
+                add_profile(child)
+
+    def scan_build_parent(parent: Path) -> None:
+        if not parent.is_dir():
+            return
+        try:
+            entries = sorted(parent.iterdir())
+        except OSError:
+            return
+        for child in entries:
+            if not child.is_dir():
+                continue
+            if child.name.endswith('_build'):
+                scan_profile_root(child / 'profile')
+
+    for root in roots:
+        if not root.is_dir():
+            continue
+        add_profile(root)
+        scan_profile_root(root)
+        scan_profile_root(root / 'profile')
+        scan_build_parent(root)
+        try:
+            children = sorted(root.iterdir())
+        except OSError:
+            continue
+        for child in children:
+            if child.is_dir() and not child.name.endswith('_build'):
+                scan_build_parent(child)
+    return found
+
+
+def validation_tables(profile: Game, versions: set[str], local_profiles: dict[str, list[Path]] | None = None):
     repository_shaders = read_shader_map(profile)
     registered = profile.builds()
     tables: dict[str, tuple[dict[str, str], set[tuple[str, ...]]]] = {}
+    fallback_shaders: dict[str, str] = dict(repository_shaders)
     sources = [profile]
-    for root in extra_dirs():
-        folder = root / profile.id
+    local_dirs = (local_profiles.get(profile.id, ()) if local_profiles is not None
+                  else [root / profile.id for root in extra_dirs()])
+    for folder in local_dirs:
         if (folder / 'game.tsv').is_file() and folder.resolve() != profile.dir:
             sources.append(Game(folder))
     for source in sources:
         if source.get('title_id', '').upper() != profile.id:
             continue
-        matches = (covered_versions(source, registered) & versions) - tables.keys()
-        if not matches:
+        covered = covered_versions(source, registered)
+        if not covered:
             continue
         shaders = repository_shaders if source is profile else read_shader_map(source)
-        if shaders:
+        if not shaders:
+            continue
+        for key, stage in shaders.items():
+            fallback_shaders.setdefault(key, stage)
+        matches = (covered & versions) - tables.keys()
+        if matches:
             pairs = {('G', *pair) for pair in table_pairs(source.table('geo_pairs.tsv'))}
             tables.update(dict.fromkeys(matches, (shaders, pairs)))
-    return repository_shaders, tables
+    return fallback_shaders, tables
 
 
-def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: ImportPlan) -> None:
-    repository_shaders, tables = validation_tables(profile, {capture.version for capture in captures})
+def load_manifest(profile: Game) -> tuple[Path, bytes | None, str, Path | None, bytes | None]:
     path = profile.table('pso_manifest.tsv.gz')
     legacy_path = profile.table('pso_manifest.tsv')
     original = optional_bytes(path)
@@ -199,6 +277,13 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
             remove, remove_original = legacy_path, legacy
         else:
             seed = HEADER
+    return path, original, seed, remove, remove_original
+
+
+def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: ImportPlan,
+                 local_profiles: dict[str, list[Path]] | None = None) -> None:
+    fallback_shaders, tables = validation_tables(profile, {capture.version for capture in captures}, local_profiles)
+    path, original, seed, remove, remove_original = load_manifest(profile)
     existing = [row for row in seed.splitlines() if ROW.fullmatch(row)]
     parsed = parse_pipelines(parser, existing)
     seen = {row_key(row, parsed) for row in existing}
@@ -208,7 +293,10 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
     versions: dict[str, None] = {}
     for capture in captures:
         exact = tables.get(capture.version)
-        shaders, pairs = exact if exact is not None else (repository_shaders, set())
+        shaders, pairs = exact if exact is not None else (fallback_shaders, set())
+        if not shaders:
+            print(f'{capture.path.name}: skipped {len(capture.rows):,} rows (no shader map available)')
+            continue
         parsed = parse_pipelines(parser, capture.rows)
         counts: Counter[str] = Counter()
         for row in capture.rows:
@@ -220,7 +308,7 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
                 counts['invalid pipeline'] += 1
             elif key in seen or key in pairs:
                 counts['duplicate'] += 1
-            elif shaders and (reason := check_stages(row, parsed, shaders)):
+            elif (reason := check_stages(row, parsed, shaders)):
                 counts[reason] += 1
             else:
                 seen.add(key)
@@ -228,9 +316,7 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
                 kinds[row[0]] += 1
                 counts['added'] += 1
                 versions[capture.version] = None
-        note = ''
-        if exact is None:
-            note = ' (no matching version map, using repository shader map)' if repository_shaders else ' (no shader map available, format-validated only)'
+        note = '' if exact is not None else ' (no matching version map, using available shader map)'
         summary = ', '.join(f'{count:,} {kind}' for kind, count in sorted(counts.items()))
         print(f'{capture.path.name}{note}: {summary}')
         if counts['added'] + counts['duplicate'] + counts['ignored S'] == len(capture.rows):
@@ -254,7 +340,79 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
     result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
 
 
-def plan(folder: Path) -> ImportPlan:
+def prune_profile(parser: Path, profile: Game, local_profiles: dict[str, list[Path]],
+                  result: ImportPlan) -> tuple[str, int, int]:
+    path = profile.table('pso_manifest.tsv.gz')
+    legacy_path = profile.table('pso_manifest.tsv')
+    if not path.is_file() and not legacy_path.is_file():
+        return 'no manifest', 0, 0
+    shaders, _ = validation_tables(profile, set(), local_profiles)
+    if not shaders:
+        return 'no shader map', 0, 0
+    path, original, seed, remove, remove_original = load_manifest(profile)
+    lines = seed.splitlines()
+    raw_rows = [line for line in lines if line and not line.startswith('#') and ROW.fullmatch(line)]
+    parsed = parse_pipelines(parser, raw_rows)
+    seen: set[tuple[str, ...]] = set()
+    kept_lines: list[str] = []
+    pending_inbox_header: str | None = None
+    kept_count = 0
+    removed: Counter[str] = Counter()
+    for line in lines:
+        if not line:
+            continue
+        if line.startswith('#'):
+            if line.startswith('# Inbox captures from '):
+                pending_inbox_header = line
+            else:
+                pending_inbox_header = None
+                kept_lines.append(line)
+            continue
+        if not ROW.fullmatch(line):
+            removed['invalid row'] += 1
+            continue
+        if line.startswith('S\t'):
+            removed['ignored S'] += 1
+            continue
+        key = row_key(line, parsed)
+        if not key:
+            removed['invalid pipeline'] += 1
+            continue
+        if key in seen:
+            removed['duplicate'] += 1
+            continue
+        if reason := check_stages(line, parsed, shaders):
+            removed[reason] += 1
+            continue
+        seen.add(key)
+        if pending_inbox_header is not None:
+            kept_lines.append(pending_inbox_header)
+            pending_inbox_header = None
+        kept_lines.append(line)
+        kept_count += 1
+    removed_total = sum(removed.values())
+    if removed_total == 0 and remove is None:
+        return 'clean', kept_count, 0
+    content = ('\n'.join(kept_lines) + '\n') if kept_lines else HEADER
+    if content == seed and remove is None:
+        return 'clean', kept_count, 0
+    name = profile.get('name', profile.id)
+    breakdown = ', '.join(f'{count:,} {kind}' for kind, count in sorted(removed.items()))
+    detail = f' ({breakdown})' if breakdown else ''
+    print(f'{name} ({profile.id}): kept {kept_count:,}, removed {removed_total:,}{detail}')
+    message = f'Prune {removed_total:,} rows{detail} against shader maps ({kept_count:,} kept).'
+    result.updates.append(Update(path, original, gzip_bytes(content), name, message, remove, remove_original))
+    return 'pruned', kept_count, removed_total
+
+
+def compile_parser(work: Path) -> Path:
+    parser = work / 'prewarm_skey'
+    subprocess.run(['clang', '-std=c11', '-I', NVN, '-I', NVN / 'include',
+                    PARSER_SOURCE, '-o', parser], check=True)
+    return parser
+
+
+def plan(folder: Path, games_dirs: list[Path] = ()) -> ImportPlan:
     captures: dict[str, list[Capture]] = defaultdict(list)
     files = sorted((p for p in folder.glob('*.tsv') if p.is_file()), key=lambda p: (p.stat().st_mtime_ns, p.name))
     if not files:
@@ -271,12 +429,40 @@ def plan(folder: Path) -> ImportPlan:
             print(f'{path.name}: skipped {len(capture.rows):,} rows (no repository profile)')
     result = ImportPlan()
     if captures:
+        local_profiles = discover_local_profiles(games_dirs)
         with TemporaryDirectory(prefix='nxnative-prewarm-') as work:
-            parser = Path(work) / 'prewarm_skey'
-            subprocess.run(['clang', '-std=c11', '-I', NVN, '-I', NVN / 'include',
-                            PARSER_SOURCE, '-o', parser], check=True)
+            parser = compile_parser(Path(work))
             for title, sources in captures.items():
-                plan_profile(parser, Game(GAMES / title), sources, result)
+                plan_profile(parser, Game(GAMES / title), sources, result, local_profiles)
+    return result
+
+
+def plan_prune(games_dirs: list[Path] = (), only_games: set[str] | None = None) -> ImportPlan:
+    profiles = sorted(d for d in GAMES.iterdir() if d.is_dir() and (d / 'game.tsv').is_file()
+                      and (only_games is None or d.name.upper() in only_games))
+    if only_games:
+        missing = sorted(only_games - {d.name.upper() for d in profiles})
+        if missing:
+            raise ValueError(f'unknown game profile(s): {", ".join(missing)}')
+    local_profiles = discover_local_profiles(games_dirs)
+    result = ImportPlan()
+    checked = clean = skipped_no_map = total_kept = total_removed = 0
+    with TemporaryDirectory(prefix='nxnative-prewarm-') as work:
+        parser = compile_parser(Path(work))
+        for directory in profiles:
+            status, kept, removed = prune_profile(parser, Game(directory), local_profiles, result)
+            if status == 'no manifest':
+                continue
+            if status == 'no shader map':
+                skipped_no_map += 1
+                continue
+            checked += 1
+            total_kept += kept
+            total_removed += removed
+            if status == 'clean':
+                clean += 1
+    print(f'Prune audit: checked {checked:,} manifest(s) ({len(result.updates):,} changed, {clean:,} clean, '
+          f'{skipped_no_map:,} skipped without a shader map); kept {total_kept:,} rows, removed {total_removed:,}.')
     return result
 
 
@@ -333,7 +519,7 @@ def prepare_main() -> str:
     return git('rev-parse', 'HEAD', capture=True).strip()
 
 
-def push(plan: ImportPlan, base: str) -> None:
+def push(plan: ImportPlan, base: str, prune: bool = False) -> None:
     paths = [update.path.relative_to(REPO).as_posix() for update in plan.updates]
     paths.extend(update.remove.relative_to(REPO).as_posix() for update in plan.updates if update.remove is not None)
     for update in plan.updates:
@@ -341,12 +527,13 @@ def push(plan: ImportPlan, base: str) -> None:
             raise ValueError(f'{update.path.relative_to(REPO)}: changed after the import')
     if len(plan.updates) == 1:
         update = plan.updates[0]
-        subject = f'game: {update.name} adds prewarm seeds'
+        verb, infinitive = ('prunes', 'prune') if prune else ('adds', 'add')
+        subject = f'game: {update.name} {verb} prewarm seeds'
         if len(subject) > 72:
-            subject = f'game/{update.path.parent.name}: add prewarm seeds'
+            subject = f'game/{update.path.parent.name}: {infinitive} prewarm seeds'
         message = update.message
     else:
-        subject = 'tools/prewarm: import inbox seed lists'
+        subject = 'tools/prewarm: prune prewarm seed lists' if prune else 'tools/prewarm: import inbox seed lists'
         message = '\n\n'.join(f'{update.name} ({update.path.parent.name})\n{update.message}' for update in plan.updates)
     git('add', '-A', '--', *paths)
     git('diff', '--cached', '--check', '--', *paths)
@@ -374,17 +561,32 @@ def push(plan: ImportPlan, base: str) -> None:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('folder', type=Path, help='folder containing downloaded inbox TSVs')
+    parser.add_argument('folder', nargs='?', type=Path, help='folder containing downloaded inbox TSVs (omitted with --prune)')
+    parser.add_argument('--prune', action='store_true',
+                        help='audit existing repository pso_manifest.tsv(.gz) files against available shader maps')
+    parser.add_argument('--games-dir', action='append', type=Path, default=[],
+                        help='game build or profile root to search for shader_map.tsv (repeatable; also reads DM_GAMES_DIR and REGRESS_GAMES)')
+    parser.add_argument('--games', help='comma-separated title IDs to check with --prune')
     modes = parser.add_mutually_exclusive_group()
     modes.add_argument('--apply', action='store_true', help='update local manifests and clean up the inbox')
     modes.add_argument('--push', action='store_true', help='push all manifest updates to GitHub main in one commit, then clean up the inbox')
     args = parser.parse_args()
-    folder = args.folder.resolve()
-    if not folder.is_dir():
-        parser.error(f'not a folder: {folder}')
+    if args.prune:
+        if args.folder is not None:
+            parser.error('folder cannot be passed with --prune')
+    else:
+        if args.folder is None:
+            parser.error('the following arguments are required: folder')
+        if args.games:
+            parser.error('--games requires --prune')
+        folder = args.folder.resolve()
+        if not folder.is_dir():
+            parser.error(f'not a folder: {folder}')
+    only_games = {part.strip().upper() for part in args.games.split(',') if part.strip()} if args.games else None
+    games_dirs = [path.resolve() for path in args.games_dir]
     try:
         base = prepare_main() if args.push else None
-        result = plan(folder)
+        result = plan_prune(games_dirs, only_games) if args.prune else plan(folder, games_dirs)
         write = args.apply or args.push
         if not result.updates:
             print('No manifest updates.')
@@ -392,7 +594,7 @@ def main() -> int:
             apply(result.updates)
             print(f'Updated {len(result.updates)} manifest(s).', flush=True)
             if base is not None:
-                push(result, base)
+                push(result, base, prune=args.prune)
         else:
             print(f'Preview: {len(result.updates)} manifest(s) would change.')
         if write:

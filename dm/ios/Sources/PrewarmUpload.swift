@@ -20,6 +20,7 @@ enum PrewarmUpload {
     static let setting = "prewarm.upload"
     static let label = "Contribute prewarm lists automatically"
     static let detail = "Sends pso_user.tsv, the game title ID, and version to the nxnative inbox."
+    static let filteredHeader = "# prewarm-filtered-v1"
     private static let receipt = "prewarm.uploadedDigest"
     private static let maxBytes = 32 * 1024 * 1024
     private static let queue = DispatchQueue(label: "nxnative.prewarm-upload", qos: .utility)
@@ -46,7 +47,15 @@ enum PrewarmUpload {
         return url.url
     }
 
-    static var available: Bool { destination != nil }
+    static var bundledShaderMap: URL? {
+        guard let res = Bundle.main.resourceURL else { return nil }
+        let fm = FileManager.default
+        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path) { return nil }
+        let map = res.appendingPathComponent("dm/shader_map.tsv")
+        return fm.fileExists(atPath: map.path) ? map : nil
+    }
+
+    static var available: Bool { destination != nil && bundledShaderMap != nil }
     static var enabled: Bool { UserDefaults.standard.object(forKey: setting) as? Bool ?? true }
 
     static func setEnabled(_ value: Bool) {
@@ -56,29 +65,116 @@ enum PrewarmUpload {
     }
 
     static func schedule() {
-        guard enabled, let destination, let save = getenv("DM_SAVE").map({ String(cString: $0) }) else { return }
+        guard enabled, let destination, let shaderMap = bundledShaderMap,
+              let save = getenv("DM_SAVE").map({ String(cString: $0) }) else { return }
         let file = URL(fileURLWithPath: save).deletingLastPathComponent().appendingPathComponent("pso_user.tsv")
         if let override = getenv("DM_PSO_USER"), !String(cString: override).isEmpty,
            URL(fileURLWithPath: String(cString: override)).standardizedFileURL != file.standardizedFileURL { return }
-        queue.async { send(file: file, to: destination) }
+        queue.async { send(file: file, to: destination, shaderMap: shaderMap) }
     }
 
-    static func snapshot(_ file: URL) -> Data? {
+    private static func loadShaderMap(_ url: URL) -> [String: String]? {
+        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        var shaders: [String: String] = [:]
+        for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
+            if line.hasPrefix("#") || line.hasPrefix("package\t") { continue }
+            let cols = line.split(separator: "\t", maxSplits: 4, omittingEmptySubsequences: false)
+            if cols.count >= 4 {
+                shaders[String(cols[3])] = String(cols[2])
+            }
+        }
+        return shaders.isEmpty ? nil : shaders
+    }
+
+    private static func hexNibble(_ c: UInt8) -> UInt8? {
+        switch c {
+        case 0x30...0x39: return c - 0x30
+        case 0x61...0x66: return c - 0x61 + 10
+        default: return nil
+        }
+    }
+
+    private static func decodeHeader(_ hex: Substring) -> (vs: String, fs: String, vsStage: UInt8, fsStage: UInt8)? {
+        let utf8 = Array(hex.utf8)
+        guard utf8.count >= 100 else { return nil }
+        var bytes = [UInt8](repeating: 0, count: 50)
+        for i in 0..<50 {
+            guard let hi = hexNibble(utf8[i * 2]), let lo = hexNibble(utf8[i * 2 + 1]) else { return nil }
+            bytes[i] = (hi << 4) | lo
+        }
+        func cString(_ range: Range<Int>) -> String? {
+            let slice = bytes[range]
+            let end = slice.firstIndex(of: 0) ?? range.upperBound
+            for idx in end..<range.upperBound where bytes[idx] != 0 { return nil }
+            return String(bytes: bytes[range.lowerBound..<end], encoding: .ascii)
+        }
+        guard let vs = cString(0..<24), let fs = cString(24..<48) else { return nil }
+        return (vs, fs, bytes[48], bytes[49])
+    }
+
+    private static func baseKey(_ lib: String, suffix: String) -> String? {
+        guard lib.count == 16 + suffix.count, lib.hasSuffix(suffix) else { return nil }
+        return String(lib.prefix(16))
+    }
+
+    private static func rowMatchesShaderMap(_ line: Substring, shaders: [String: String]) -> Bool {
+        let fields = line.split(separator: "\t", omittingEmptySubsequences: false)
+        guard let kind = fields.first else { return false }
+        switch kind {
+        case "C":
+            guard fields.count == 2, let key = baseKey(String(fields[1]), suffix: "_b") else { return false }
+            return shaders[key] == "compute"
+        case "G":
+            guard fields.count == 3 else { return false }
+            return shaders[String(fields[1])] == "vertex" && shaders[String(fields[2])] == "geometry"
+        case "R":
+            guard fields.count == 2, let hdr = decodeHeader(fields[1]) else { return false }
+            if let key = baseKey(hdr.vs, suffix: "_bgv") {
+                guard shaders[key] == "geometry", hdr.vsStage == 0 else { return false }
+            } else if let key = baseKey(hdr.vs, suffix: "_b") {
+                guard shaders[key] == "vertex", hdr.vsStage == 0 else { return false }
+            } else {
+                return false
+            }
+            if !hdr.fs.isEmpty {
+                guard let key = baseKey(hdr.fs, suffix: "_b"), shaders[key] == "pixel", hdr.fsStage == 1 else { return false }
+            }
+            return true
+        case "M":
+            guard fields.count == 3, let hdr = decodeHeader(fields[2]) else { return false }
+            if fields[1] != "-" {
+                guard let key = baseKey(String(fields[1]), suffix: "_b"), shaders[key] == "task" else { return false }
+            }
+            guard let key = baseKey(hdr.vs, suffix: "_b"), shaders[key] == "mesh",
+                  hdr.vsStage == 4 || hdr.vsStage == 7 else { return false }
+            if !hdr.fs.isEmpty {
+                guard let fkey = baseKey(hdr.fs, suffix: "_b"), shaders[fkey] == "pixel", hdr.fsStage == 1 else { return false }
+            }
+            return true
+        default:
+            return false   // Drop legacy S rows and unknown rows
+        }
+    }
+
+    static func snapshot(_ file: URL, shaderMap: URL? = nil) -> Data? {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
               values.isSymbolicLink != true, let size = values.fileSize, (1...maxBytes).contains(size),
               var data = try? Data(contentsOf: file), data.count <= maxBytes,
               let end = data.lastIndex(of: 10) else { return nil }
         data.removeSubrange(data.index(after: end)..<data.endIndex)
-        guard data.count > 1, let text = String(data: data, encoding: .ascii),
-              text.dropLast().split(separator: "\n", omittingEmptySubsequences: false).allSatisfy({
-                  $0.utf8.count <= 1045 && $0.wholeMatch(of: row) != nil
-              }) else { return nil }
-        return data
+        guard data.count > 1, let text = String(data: data, encoding: .ascii) else { return nil }
+        let lines = text.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.allSatisfy({ $0.utf8.count <= 1045 && $0.wholeMatch(of: row) != nil }) else { return nil }
+        guard let shaderMap else { return data }
+        guard let shaders = loadShaderMap(shaderMap) else { return nil }
+        let filtered = lines.filter { rowMatchesShaderMap($0, shaders: shaders) }
+        guard !filtered.isEmpty else { return nil }
+        return Data((filteredHeader + "\n" + filtered.joined(separator: "\n") + "\n").utf8)
     }
 
-    private static func send(file: URL, to destination: URL) {
-        guard task == nil, enabled, let data = snapshot(file) else { return }
+    private static func send(file: URL, to destination: URL, shaderMap: URL) {
+        guard task == nil, enabled, let data = snapshot(file, shaderMap: shaderMap) else { return }
         let defaults = UserDefaults.standard
         let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
         guard defaults.string(forKey: receipt) != digest, enabled else { return }

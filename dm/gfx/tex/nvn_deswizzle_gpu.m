@@ -70,7 +70,7 @@ int nvn_deswz_gpu_encode(id<MTLComputeCommandEncoder> enc, id<MTLBuffer> src, ui
 }
 
 int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTable> table,
-                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, uint64_t src_off, int sparse,
+                            id<MTLBuffer> params, size_t params_off, id<MTLBuffer> src, size_t src_buf_off, uint64_t src_off, int sparse,
                             const nvn_texdesc *d, unsigned level, unsigned layer,
                             id<MTLBuffer> dst, uint64_t dst_off, size_t dst_pitch) {
     id<MTLComputePipelineState> pipeline = sparse ? g_nvn_deswz_sparse : g_nvn_deswz_pipeline;
@@ -86,7 +86,7 @@ int nvn_deswz_gpu_encode_m4(id<MTL4ComputeCommandEncoder> enc, id<MTL4ArgumentTa
     memcpy((uint8_t *)params.contents + params_off, &p, sizeof p);
     [enc setArgumentTable:table];
     [enc setComputePipelineState:pipeline];
-    [table setAddress:src.gpuAddress atIndex:0];
+    [table setAddress:src.gpuAddress + src_buf_off atIndex:0];
     [table setAddress:dst.gpuAddress atIndex:1];
     [table setAddress:params.gpuAddress + params_off atIndex:2];
     NSUInteger gobs_x = (row_bytes + 63u) >> 6;

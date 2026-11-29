@@ -220,6 +220,8 @@ int main(void) { @autoreleasepool {
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
     gather_only(1, &virt, &gphys, gmem, 0x300000, 0x00000);
+    dispatch_sync(res_commit_q(), ^{});
+    CHECK(g_up_pblock && [g_res containsAllocation:g_up_pblock], "shared upload block stays resident after sparse upload retirement");
     run(0, &virt, &phys, pmem, &cpool, cmem, 0x200000, 0x080000, 0x0C0000);
     gather_only(0, &virt, &gphys, gmem, 0x400000, 0x10000);
     g_nvn_deswz_gpu = gpu;

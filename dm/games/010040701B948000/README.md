@@ -15,6 +15,7 @@ Update 1.0.4 (`v262144`), Nintendo SDK 16.2.0. The collection's launcher loads B
 
 - On an Apple M4 Pro with macOS 27.2.1 and Xcode 27.2, the full 1.0.4 extraction yielded 1,359 unique shaders. All compiled to Metal.
 - Both **Play** buttons loaded their respective game modules. Battlefront I and Battlefront II rendered their title screens and reached Aspyr's first-run license agreement without a red line. Match gameplay remains unverified.
+- Battlefront II presented about 48 fps in a window on the MacBook Pro's fixed 47.95 Hz display mode. With `DM_FULLSCREEN=1`, the host's [fullscreen display matching](../../../docs/reference/frame-rate.md#fullscreen-switches-the-screen-to-a-rate-the-frame-rate-divides) selected 120 Hz for the session. After loading, Battlefront II presented 300 frames in 5.00 s. Exiting restored the previous display mode.
 - In Battlefront II, the player created a save on the Mac. The log recorded a writable mount and a successful commit after two writes, and the slot was present in the committed save folder. Loading it after a restart remains unverified.
 - In a fresh Mac session, Battlefront I also created and committed its own save. The Battlefront II slot remained in the committed save folder.
 - The development host opened a visible game window. The standalone Mac bundle passed `codesign --verify --strict`, but macOS held its ad-hoc launcher before startup on this machine. The unsigned iOS build completed with separate RomFS. Device testing remains open.

@@ -64,6 +64,32 @@ static void download(VkImage im, uint32_t w, uint32_t h, uint8_t *px) {
 static int near(const uint8_t *p, int r, int g, int b, int a) { return abs(p[0] - r) <= 1 && abs(p[1] - g) <= 1 && abs(p[2] - b) <= 1 && abs(p[3] - a) <= 1; }
 static int all_near(const uint8_t *px, int n, int r, int g, int b, int a) { for (int i = 0; i < n; i++) if (!near(px + 4 * i, r, g, b, a)) return 0; return 1; }
 
+static void test_tight_upload_pitch(void) {
+    // REI aligns its staging rows to the advertised hint and leaves bufferRowLength zero.
+    enum { width = 7, height = 3, row = width * 4 };
+    VkPhysicalDeviceProperties props;
+    h_vkGetPhysicalDeviceProperties(&g_pdev, &props);
+    VkDeviceSize align = props.limits.optimalBufferCopyRowPitchAlignment;
+    CHECK(align && !(align & (align - 1)), "the upload row pitch hint is a power of two");
+    if (!align || (align & (align - 1))) return;
+    VkDeviceSize pitch = (row + align - 1) & ~(align - 1);
+    VkBuffer staging = new_buf(pitch * height, 0xee);
+    uint8_t expected[row * height], readback[sizeof expected];
+    for (int i = 0; i < (int)sizeof expected; ++i) expected[i] = (uint8_t)i;
+    for (int y = 0; y < height; ++y) memcpy(bytes(staging) + y * pitch, expected + y * row, row);
+    VkImage im = new_img(width, height, VK_FORMAT_B8G8R8A8_UNORM, VK_SAMPLE_COUNT_1_BIT,
+                         VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT);
+    VkCommandBuffer cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+    VkBufferImageCopy r = whole(width, height);
+    h_vkCmdCopyBufferToImage(cb, staging, im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &r);
+    run(cb);
+    download(im, width, height, readback);
+    CHECK(!memcmp(expected, readback, sizeof expected), "a tight copy preserves every row when staging uses the pitch hint (%llu bytes)", pitch);
+    h_vkFreeCommandBuffers(dev, pool, 1, &cb);
+    h_vkDestroyImage(dev, im, NULL);
+    h_vkDestroyBuffer(dev, staging, NULL);
+}
+
 static VkRenderPass color_pass(VkFormat fmt, VkSampleCountFlagBits samples) {   // one colour attachment, cleared on load and stored
     VkAttachmentDescription at = {.format = fmt, .samples = samples, .loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR, .storeOp = VK_ATTACHMENT_STORE_OP_STORE, .finalLayout = VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL};
     VkAttachmentReference ref = {0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL};
@@ -711,6 +737,7 @@ int main(void) {
         test_indirect_fans(crp, cfb, target, fs);
         test_geometry_viewports(crp, cfb, target);
         test_extended_dynamic_state(crp, cfb, target, fs);
+        test_tight_upload_pitch();
 
         // ---- Dynamic blend constants: the pipeline blends with CONSTANT_COLOR, the constants come from the command ----
         VkPipeline blended = make_pipe(crp, ok_st, 2, 1);

@@ -103,7 +103,7 @@ def launcher_sources():   # units the launcher compiles, and the headers those u
 
 def swift_sources():   # the settings window, with shared settings and services
     ios = HERE.parent / 'ios/Sources'
-    return [HERE / 'Launcher.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
+    return [HERE / 'Launcher.swift', HERE / 'ControllerTest.swift', *(ios / name for name in ('LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift'))]
 
 
 def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the keyboard map's and the controllers' bridges, the host's cloud-save / session-event code and LAN discovery, linked by swiftc with the settings window (no Swift main: -parse-as-library)

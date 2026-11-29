@@ -2237,7 +2237,9 @@ def uses_jit(exefs):   # main imports nn::jit (Super Mario 64 of Super Mario 3D 
 
 def jit_stamp(patched, g):   # what captures depend on: the size of every rewritten module (the image's layout) and the profile's request keys
     sizes = sorted((f.name, f.stat().st_size) for f in Path(patched).glob('*.patched.bin'))
-    return json.dumps({'modules': sizes, 'jit_key_data': g.get('jit_key_data', ''), 'jit_out_code': g.get('jit_out_code', ''), 'jit_route': g.get('jit_route', '')})
+    stamp = {'modules': sizes, 'jit_key_data': g.get('jit_key_data', ''), 'jit_out_code': g.get('jit_out_code', ''), 'jit_route': g.get('jit_route', '')}
+    if boot_route := g.get('jit_boot_route', ''): stamp['jit_boot_route'] = boot_route
+    return json.dumps(stamp)
 
 
 def jit_boot_done(part):
@@ -2253,7 +2255,7 @@ def jit_boot_done(part):
 def capture_jit(py, repo, d, patched, work, env, logs, g):
     """A game that generates code at run time through nn::jit (uses_jit): the iPhone runs no such code, so it serves the plugin's output from an image built here (dm/tools/jit_capture.py,
     hle_jit.c). The game boots twice in the Mac host (headless and silent) with DM_JIT_CAPTURE, each run into a folder of its own under <version dir>/jit_capture (boot1, boot2): two runs in
-    different layouts tell which output words are host addresses. Every other folder there is added too: the captures of play on the Mac (the Mac run command writes them to
+    different layouts tell which output words are host addresses. The profile can play a boot route in both runs to reach the game's first JIT request. Every other folder there is added too: the captures of play on the Mac (the Mac run command writes them to
     jit_capture/play), since some code is made only when the game reaches it, and a request the image lacks stops the iPhone there. A capture folder made with other rewritten modules or
     request keys is cleared (jit_capture/stamp.json). The image goes beside the RomFS (<version dir>/jit), where build_ipa.sh takes it"""
     PROG.stage('JIT capture')
@@ -2263,6 +2265,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
         say(f'[RED] {caps}: made with other rewritten modules or request keys; cleared (play captures included: play the game on the Mac again for them)'); rmtree(caps)
     caps.mkdir(parents=True, exist_ok=True); sf.write_text(stamp)
     host = None
+    boot_route = g.get('jit_boot_route', '')
     route = g.get('jit_route', '')   # a third run plays this DM_KEYS route from a fresh save: what the game compiles past its boot (Super Mario 64: its file select's overlay blocks); a request the image lacks stops the iPhone
     for name in ('boot1', 'boot2') + (('route',) if route else ()):
         c = caps / name
@@ -2272,7 +2275,8 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
         rmtree(part); rmtree(rd); part.mkdir(parents=True)
         for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
         henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(d.parent.parent / 'shader'), DM_JIT_CAPTURE=str(part))
-        if name == 'route': henv['DM_KEYS'] = route
+        keys = route if name == 'route' else boot_route
+        if keys: henv['DM_KEYS'] = keys
         PROG.set(step=f'booting the game ({name})')
         say(f'booting the game in the Mac host to capture the code its JIT plugin makes ({name}) → {c}')
         t0 = time.time(); rc = boot_mac(host, patched, henv, rd, log, *((JIT_ROUTE_SECS, lambda: False) if name == 'route' else (JIT_SECS, jit_boot_done(part))))

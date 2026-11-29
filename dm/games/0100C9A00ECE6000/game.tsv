@@ -30,3 +30,7 @@ mem_alias	0x10000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
+
+# ---- JIT ----
+# The library opens the JIT environment only after a title is selected.
+jit_boot_route	4:A~0.4,8:A~0.4

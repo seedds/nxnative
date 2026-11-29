@@ -8,6 +8,8 @@ The [profile](game.tsv) loads `main` and `sdk`. The host supplies the Vulkan imp
 
 The game has 71 title NROs in `.dtz` archives and the loose `libHovercraftJITPlugin.nro`. The collector matches all 72 to their NRR hashes. One additional registration, `l-classics-app.nrr`, has no matching module in the supplied files. Its exact hash is optional for packing. The runtime still requires a matching NRO if the game requests it.
 
+The two iOS JIT boot captures select the first title from a fresh save. The library opens the JIT environment only after a title launches.
+
 ## Mac playtest
 
 Open **One Player**, select a title and press A. On the Mac keyboard, use the arrow keys to move the selection, J for A, K for B and Return for Plus. The visible Mac run used the standard offline services.

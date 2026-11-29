@@ -89,3 +89,17 @@ _nvn_big_entry:
     add x17, x17, _nvn_big_real@PAGEOFF
     ldr x16, [x17, x16, lsl #3]
     b _dm_bigstack_enter
+
+// Counted entry for the empty implementations (g_nops in hle_nvn.c), installed only when DM_NVN_STUB_LOG=1: when the thunk comes in, x16 = this function's slot address.
+// Counts the call (nvn_nop_counted_c) and names the function in the log once, then returns 0. The arguments are dropped: every name in g_nops returns void and its whole effect
+// is that nothing happens, so there is nothing to forward; the 0 in x0 is the honest answer should a non-void name ever join the list. With the switch off the slot points at
+// the bare nvn_nop and a call costs one branch, as before.
+    .globl _nvn_nop_entry
+    .p2align 2
+_nvn_nop_entry:
+    stp x29, x30, [sp, #-16]!
+    mov x29, sp
+    mov x0, x16
+    bl _nvn_nop_counted_c
+    ldp x29, x30, [sp], #16
+    ret

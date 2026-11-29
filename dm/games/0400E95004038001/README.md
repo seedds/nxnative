@@ -28,6 +28,25 @@ Build it from the NUP with `scripts/build_ipa_from_nsp.py <folder> --platform ma
 On a fresh save, dismiss the Switch 2 Edition information screen, choose New
 Game and Normal, then use Plus followed by A to skip the prologue.
 
+Torna – The Golden Country starts from the title menu and from a cold start on
+an M1 Pro MacBook Pro (16 GB of its 32 GB for the guest, macOS 26.6.2). Before
+[a submitted bind read the program as it was when bound](../../../docs/reference/nvn-objects.md#a-submitted-bind-reads-the-program-as-it-was-when-bound),
+both paths stopped the host with SIGBUS about twenty seconds after the choice;
+after it, two runs reached Torna's gameplay and wrote `iraoption.sav` and
+`irasavefile.sav` (an earlier form of the change, see the entry), and two more
+with the change as it is: one handheld, one docked, texture filtering at 16x,
+each through the main game and into Torna, no fault and no `[RED]` line, both
+exits 0. Torna is slow on it: the main game runs at p50 19 ms a frame handheld
+and 37 ms docked, Torna at 46 ms handheld (44–46 ms with the game's own
+filtering too) and 68 ms docked, 2,188 draws a frame against 704, the game's
+main thread yielding 38–47 ms of a Torna frame. Open: one of
+the two earlier runs ended at exit with SIGSEGV at address zero inside Apple's MPSGraph
+(`MPSGraphExecutable runInternalWithDevice…`, under Metal 4), after
+`pipeline archive at exit`, once in two runs. Open too: left at the title
+screen headless while its window was covered and shown again, one run of nine
+stopped with SIGBUS in the game's own code (`main+0x8ecb1c`), outside the
+path above.
+
 ## Address space
 
 The NPDM declares 96 MB of system resource. The Mac's Switch 2 guest layout
@@ -66,6 +85,8 @@ allocator investigation before an IPA can be validated.
   include the NDSR pack inside `bf2.ard`.
 - [The Switch 2's order inside a GOB](../../../docs/reference/nvn-objects.md#the-switch-2s-order-inside-a-gob)
   applies to its font atlas and grading textures.
+- [A submitted bind reads the program as it was when bound](../../../docs/reference/nvn-objects.md#a-submitted-bind-reads-the-program-as-it-was-when-bound)
+  starts Torna.
 - The host uses [MetalFX for DLSS](../../../docs/reference/rendering.md#nvn2s-dlss-on-metalfx),
   and implements the [SDK 21 output stream](../../../docs/reference/audio.md#sdk-21s-outputstream-on-a-virtual-output-device)
   and [Opus decoder manager](../../../docs/reference/audio.md#sdk-21s-hardware-opus-decoder-manager).

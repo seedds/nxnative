@@ -25,15 +25,26 @@ static void nq_job_free(nq_job *j) {
     free(j->objects.keys); free(j->objects.vals); free(j);
 }
 static int nq_snapshot_address(void *ctx,uint64_t *field,uint64_t len,int writable) { (void)ctx;(void)field;(void)len;(void)writable;return 1; }
+// The program a recorded bind names, as NVN had it when the game bound it (own_prog_recall). Without a copy kept (another program took its slot) the game's memory is read where it
+// lies, through vm_read_overwrite: a game that gave it back before the submission is answered with NULL, not a fault that stops the host, and the bind replays as a null one (its
+// draws have no program). Textures below are read as they lie, as before.
+static const prog_t *nq_prog_source(uint64_t addr,prog_t *held) {
+    if (own_prog_recall(addr,held)) return held;
+    vm_size_t n = 0;
+    if (vm_read_overwrite(mach_task_self(),(vm_address_t)addr,sizeof(prog_t),(vm_address_t)held,&n)==KERN_SUCCESS && n==sizeof(prog_t)) return held;
+    static _Atomic unsigned r; if (atomic_fetch_add(&r,1)<8) LOG("[RED] [nvn] queue submit: the memory of a bound program (%#llx) is gone and no copy of it was kept: the bind is dropped",(unsigned long long)addr);
+    return NULL;
+}
 static int nq_snapshot_object(void *ctx,int kind,uint64_t *field,uint8_t *payload,uint32_t size) {
     (void)payload;(void)size; nq_job *j=ctx; if(!*field || (kind!=CAP_K_PROG && kind!=CAP_K_TEX)) return 1;
     uint64_t key[2]={*field,(unsigned)kind}; nq_owned *o=nvn_hm_get(&j->objects,key);
     if(!o) {
+        prog_t held; const prog_t *source=NULL;
+        if(kind==CAP_K_PROG) { source=nq_prog_source(*field,&held); if(!source) { *field=0; return 1; } }
         size_t bytes=kind==CAP_K_PROG?sizeof(prog_t):sizeof(tex_t); o=calloc(1,sizeof *o+bytes); if(!o) die("queue descriptor allocation failed");
         o->kind=kind; o->next=j->owned; j->owned=o;
         if(kind==CAP_K_PROG) {
             prog_t *copy=(prog_t *)o->data;
-            const prog_t *source=(const prog_t *)(uintptr_t)*field;
             if(j->open) mtl_prog_snapshot_pin(copy,source);
             else mtl_prog_snapshot(copy,source);
         } else { memcpy(o->data,(const void *)(uintptr_t)*field,bytes); mtl_tex_pin(((tex_t *)o->data)->serial); }

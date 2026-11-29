@@ -401,6 +401,8 @@ int nvn_shader_key(const NVNshaderData *shader, uint8_t key[8]);   // standard c
 void nvn_ctl_lens(const void *control, uint32_t *nctl, uint32_t *ncode);   // a control section's bytes in the shader key and its code area's length (NVN or NVN2), hle_nvn.c
 void mtl_reg_samp(int id, const samp_par *p);
 void mtl_prog_release(prog_t *p);
+void own_prog_note(const prog_t *p);   // the game bound p (nvnCommandBufferBindProgram): its program is kept as it is now, for the submission's snapshot (nvn_owner.m, Programs as bound)
+const prog_t *own_prog_recall(uint64_t addr, prog_t *out); // that program as it was when last bound at addr, NULL when no copy of it is kept (nvn_queue.inc nq_prog_source)
 void mtl_prog_unpin(prog_t *p); // submit lock held: release a queued descriptor or saved binding
 int mtl_sub_stream_on(void);
 void mtl_prog_snapshot_pin(prog_t *copy, const prog_t *source); // retain the serial without resolving the program on the submit thread

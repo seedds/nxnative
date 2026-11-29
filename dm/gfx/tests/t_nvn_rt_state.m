@@ -175,6 +175,12 @@ int main(void) { @autoreleasepool {
     // No draw, dispatch or ray query is needed to complete that ownership path.
     mtl_sub_begin();uint64_t fence=mtl_sub_commit();
     CHECK(mtl_wait(fence,5000000000ull)&&!mtl_last_commit_error(),"retirement fence completes");mtl_drain();
+    // forgotten() bound rt at its own address and then finalized it there. Its copy stays pinned for g_prog_held_keep_ns, for a
+    // command buffer that bound it and is not submitted yet (nvn_owner.m, Programs as bound), so that one marker outlives the
+    // fence; the other three are gone. Past the keep the next commit lets it go.
+    CHECK(atomic_load(&markers_released)==3,"a released program that was bound stays pinned for the keep, the rest die");
+    g_prog_held_keep_ns=0;mtl_sub_begin();fence=mtl_sub_commit();
+    CHECK(mtl_wait(fence,5000000000ull)&&!mtl_last_commit_error(),"keep fence completes");mtl_drain();
     CHECK(atomic_load(&markers_released)==4,"RT marker objects die after the last owner releases their serial");
     h_nvnCommandBufferFinalize(&commands);
     printf("t_nvn_rt_state: %d checks, %d failed\n",checks,failed);return failed!=0;

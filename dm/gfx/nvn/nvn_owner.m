@@ -6,6 +6,7 @@
 #include "../../host/dm.h"
 #include <mach/mach.h>
 #include <os/lock.h>
+#include <time.h>
 
 #define ODIE(...) do { dm_log("[dm] [nvn-mtl] FATAL " __VA_ARGS__); abort(); } while (0)
 
@@ -561,6 +562,73 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
     return st;
 }
 
+// Programs as bound. NVN reads a program when it is bound and replays the bind from what it read then; the submit's snapshot of a recorded bind (nvn_queue.inc nq_snapshot_object)
+// read the game's NVNprogram again, so a game that gave that memory back before the submission stopped the host with SIGBUS (Xenoblade Chronicles 2, Nintendo Switch 2 Edition:
+// Torna's start, from the title menu and from a cold start alike). own_prog_note keeps a bound program as NVN had it, unpinned: its serial lives as long as the program does. A
+// released program (a finalize, SetShaders again) whose copy is kept is pinned, for g_prog_held_keep_ns: a command buffer that bound it and is not submitted yet still resolves
+// the serial. Pins let go at a submission's commit only, where the submission lock is held (own_prog_held_commit): those of the copies evicted since, and those past the keep.
+// Direct-mapped by address: a slot holds its entry until another program lands in it, and a bind whose copy is gone reads the game's memory as before.
+enum { PROG_HELD_N = 4096 };
+uint64_t g_prog_held_keep_ns = 10ull * 1000 * 1000 * 1000;   // how long a released program's copy stays pinned
+typedef struct { _Atomic uint64_t addr, serial; prog_t prog; int pinned; uint64_t since; } prog_held;
+typedef struct prog_gone { prog_t prog; struct prog_gone *next; } prog_gone;
+static prog_held g_prog_held[PROG_HELD_N];
+static os_unfair_lock g_prog_held_lk = OS_UNFAIR_LOCK_INIT;   // held alone, under no other lock: a game thread notes, a release and a commit hold the submission lock outside it
+static _Atomic unsigned g_prog_held_pinned;   // entries pinned: lets a commit skip the sweep without the lock
+static _Atomic unsigned g_prog_gone_n;        // copies evicted while pinned, their pin waiting for the next commit
+static prog_gone *g_prog_gone;                // them, newest first (the table's lock)
+static unsigned prog_held_slot(uint64_t addr) { return (unsigned)((addr >> 4) * 0x9E3779B97F4A7C15ull >> 32 & (PROG_HELD_N - 1)); }
+static uint64_t prog_held_now(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
+static void prog_gone_add(const prog_t *p) {   // the table's lock held
+    prog_gone *g = malloc(sizeof *g); if (!g) ODIE("program retention allocation failed");
+    g->prog = *p; g->next = g_prog_gone; g_prog_gone = g; atomic_fetch_add(&g_prog_gone_n, 1);
+}
+void own_prog_note(const prog_t *p) {   // the game bound p (nvnCommandBufferBindProgram)
+    if (!p) return;
+    uint64_t a = (uint64_t)(uintptr_t)p, s = p->serial; prog_held *h = &g_prog_held[prog_held_slot(a)];
+    if (atomic_load_explicit(&h->addr, memory_order_acquire) == a && atomic_load(&h->serial) == s) return;   // as at the last bind of this address
+    prog_t copy = *p; int drop = 0;
+    os_unfair_lock_lock(&g_prog_held_lk);
+    if (atomic_load(&h->addr) == a && atomic_load(&h->serial) == s) { os_unfair_lock_unlock(&g_prog_held_lk); return; }
+    drop = h->pinned; if (drop) { prog_gone_add(&h->prog); atomic_fetch_sub(&g_prog_held_pinned, 1); }
+    h->prog = copy; h->pinned = 0; atomic_store(&h->serial, s); atomic_store_explicit(&h->addr, a, memory_order_release);
+    os_unfair_lock_unlock(&g_prog_held_lk);
+}
+static void own_prog_retire(const prog_t *p) {   // mtl_prog_release, the submission lock held
+    if (!p->serial) return;
+    uint64_t a = (uint64_t)(uintptr_t)p; prog_held *h = &g_prog_held[prog_held_slot(a)];
+    os_unfair_lock_lock(&g_prog_held_lk);
+    if (atomic_load(&h->addr) == a && h->prog.serial == p->serial && !h->pinned) {
+        own_prog_pin(p->serial); h->pinned = 1; h->since = prog_held_now(); atomic_fetch_add(&g_prog_held_pinned, 1);
+    }
+    os_unfair_lock_unlock(&g_prog_held_lk);
+}
+const prog_t *own_prog_recall(uint64_t addr, prog_t *out) {   // the program as it was when last bound at addr, NULL when no copy of it is kept
+    if (!addr) return NULL;
+    prog_held *h = &g_prog_held[prog_held_slot(addr)]; int kept = 0;
+    os_unfair_lock_lock(&g_prog_held_lk);
+    if (atomic_load(&h->addr) == addr) { *out = h->prog; kept = 1; }
+    os_unfair_lock_unlock(&g_prog_held_lk);
+    return kept ? out : NULL;
+}
+void own_prog_held_commit(void) {   // a submission's commit (mtl_sub_commit), the submission lock held
+    if (!atomic_load(&g_prog_gone_n) && !atomic_load(&g_prog_held_pinned)) return;
+    static uint64_t last; uint64_t now = prog_held_now();   // under the submission lock
+    if (atomic_load(&g_prog_held_pinned) && now - last >= g_prog_held_keep_ns) {   // the sweep, at most once a keep
+        last = now;
+        os_unfair_lock_lock(&g_prog_held_lk);
+        for (unsigned i = 0; i < PROG_HELD_N; i++) {
+            prog_held *e = &g_prog_held[i];
+            if (e->pinned && now - e->since > g_prog_held_keep_ns) { prog_gone_add(&e->prog); e->pinned = 0; atomic_fetch_sub(&g_prog_held_pinned, 1); }
+        }
+        os_unfair_lock_unlock(&g_prog_held_lk);
+    }
+    os_unfair_lock_lock(&g_prog_held_lk);   // the list is taken whole: what a note evicts from here on waits for the next commit
+    prog_gone *g = g_prog_gone; g_prog_gone = NULL; atomic_store(&g_prog_gone_n, 0);
+    os_unfair_lock_unlock(&g_prog_held_lk);
+    while (g) { prog_gone *n = g->next; mtl_prog_unpin(&g->prog); free(g); g = n; }
+}
+
 // A submitted descriptor and a queue binding hold the compiled program by its immutable initialization serial. Retaining it must not mint serial aliases:
 // alias churn invalidates texture tables and changes composite-program keys
 typedef struct { unsigned refs, retired; } prog_pin;
@@ -570,6 +638,7 @@ static nvn_hmap g_prog_pins = {.klen = 8};
 static os_unfair_lock g_prog_pin_lk = OS_UNFAIR_LOCK_INIT;
 void mtl_prog_release(prog_t *p) {
     if (!p->serial) return;
+    own_prog_retire(p);   // a command buffer that bound it may not be submitted yet (Programs as bound)
     os_unfair_lock_lock(&g_prog_pin_lk);
     prog_pin *pin = nvn_hm_get(&g_prog_pins, &p->serial);
     if (pin) pin->retired = 1;

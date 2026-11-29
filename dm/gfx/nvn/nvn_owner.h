@@ -139,6 +139,11 @@ int own_tex_end_locked(tex_t *t);   // a finalize: -1 when t is a copy and the o
 // Program pins (takes its own lock); mtl_prog_release and mtl_prog_unpin (nvn_obj.h) also require the submission lock
 void own_prog_pin(uint64_t serial);
 
+// Programs as bound: a bind notes its program as it is (own_prog_note, nvn_obj.h), and a submission's snapshot reads the bind's program back from that copy, which outlives the
+// game's memory. The note takes no other lock; the commit runs at a submission's, the submission lock held, and lets the pins go (mtl_prog_unpin wants it)
+void own_prog_held_commit(void);
+extern uint64_t g_prog_held_keep_ns;   // how long a released program's copy stays pinned
+
 // The change generation. g_ser_gen is read directly (an atomic load on the hot paths); only the owner's functions change it
 enum { SER_NOTES = 64,     // notes kept between two takes
        SER_LOG = 4096 };   // notes kept by generation: a cache further behind rebuilds whole

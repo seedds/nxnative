@@ -136,6 +136,58 @@ class DevkitA64EhFrame(unittest.TestCase):
                 self.assertIn('\tsvc\t30\t', gates)
                 self.assertEqual(nso_code.fde_ranges(nso.load(raw, name).image), ranges)
 
+    def test_nso_fnmap_supports_raw_tableless_indexed_and_reports_empty(self):
+        import nso_fnmap
+
+        def indexed_img() -> bytes:
+            img = bytearray(nso.load(devkita64_nso(), 'main').image)
+            m0 = struct.unpack_from('<I', img, 4)[0]
+            ehf, _ = nso_code.eh_frame_hdr(img)
+            fdes = nso_code.fde_table(img)
+            self.assertEqual([pc for pc, _ in fdes], [0x100, 0x120])
+            fde1, fde2 = fdes[0][1], fdes[1][1]
+            # Add a shorter duplicate FDE for 0x100 (4 bytes vs 12 bytes) to verify longest-range retention.
+            cie0 = (fde1 + 4) - struct.unpack_from('<I', img, fde1 + 4)[0]
+            dup = fde2 + 20
+            struct.pack_into('<IIiIB', img, dup, 16, dup + 4 - cie0, 0x100 - (dup + 8), 4, 0)
+            ehs = ehf - 0x40
+            entries = [(0x100, dup), (0x100, fde1), (0x120, fde2)]
+            struct.pack_into('<4BiI', img, ehs, 1, 0x1B, 0x03, 0x3B, ehf - (ehs + 4), len(entries))
+            for i, (pc, fde) in enumerate(entries):
+                struct.pack_into('<ii', img, ehs + 12 + i * 8, pc - ehs, fde - ehs)
+            ehe = ehs + 12 + len(entries) * 8
+            struct.pack_into('<2i', img, m0 + 16, ehs - m0, ehe - m0)
+            return bytes(img)
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            cases = (
+                ('raw', nso.load(devkita64_nso(), 'raw').image),
+                ('tableless', nso.load(devkita64_nso(tableless_header=True), 'tableless').image),
+                ('indexed', indexed_img()),
+            )
+            for label, data in cases:
+                with self.subTest(kind=label):
+                    p = root / f'{label}.orig.bin'
+                    p.write_bytes(data)
+                    parsed = nso_fnmap.Img(str(p))
+                    self.assertEqual(parsed.size, {0x100: 12, 0x120: 8})
+                    r = subprocess.run(
+                        [sys.executable, str(TOOLS / 'nso_fnmap.py'), str(p), str(p), '0x100'],
+                        capture_output=True, text=True, check=False,
+                    )
+                    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                    self.assertIn('0x100 → 0x100  code  exact  old fn 0x100+0x0 → new 0x100', r.stdout)
+
+            empty = root / 'empty.orig.bin'
+            empty.write_bytes(nso.load(devkita64_nso(no_eh=True), 'empty').image)
+            r = subprocess.run(
+                [sys.executable, str(TOOLS / 'nso_fnmap.py'), str(empty), str(empty), '0x100'],
+                capture_output=True, text=True, check=False,
+            )
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn('no usable .eh_frame function ranges', r.stderr)
+
 
 class PrepareModScript(unittest.TestCase):
     def test_find_plugins_sorted_and_filtered(self):

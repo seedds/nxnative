@@ -99,6 +99,35 @@ import Foundation
         launched.reset(); launched.apply()
         expect(launched.values["DM_OPMODE"] == "0" && d.string(forKey: "launcher.DM_OPMODE") == "1", "Reset then Play keeps the saved choice of a setting fixed at launch")
         unsetenv("DM_OPMODE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_OPMODE")
+        // Locked range overrides through both launch environment and env-file key lists: nonfinite, overflowing, out-of-range and valid values
+        expect(mm.rangeLabel(macScale, .nan) == "nan" && mm.rangeLabel(macScale, .infinity) == "inf" && mm.rangeLabel(macScale, 1e100) == String(1e100),
+               "rangeLabel handles nonfinite and overflowing doubles without trapping")
+        d.set("0.80", forKey: "launcher.DM_RENDER_SCALE")
+        for (sourceKey, isLaunch) in [("DM_ENV_LAUNCH_KEYS", true), ("DM_ENV_FILE_KEYS", false)] {
+            setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1)
+            setenv(sourceKey, "DM_RENDER_SCALE", 1)
+            for raw in ["nan", "inf", "-inf", "1e100", "0.25", "2.0", "invalid", "0.75"] {
+                setenv("DM_RENDER_SCALE", raw, 1)
+                let lm = LauncherModel(mac.settings, defaults: d)
+                lm.values["DM_OPMODE"] = "1"
+                let disp = lm.rangeDisplay(macScale)
+                if raw == "0.75" {
+                    expect(disp == .slider(value: 0.75, bounds: 0.5...1.0, step: 0.05, label: "1200 × 675 (75 %)"),
+                           "valid locked range \(raw) (\(sourceKey)) renders slider with expected bounds and pixel label")
+                } else {
+                    expect(disp == .raw(raw), "unsafe/out-of-range locked range \(raw) (\(sourceKey)) renders raw text without slider")
+                }
+                expect(lm.fixed.contains("DM_RENDER_SCALE") && lm.fromLaunch.contains("DM_RENDER_SCALE") == isLaunch && lm.values["DM_RENDER_SCALE"] == raw,
+                       "locked range \(raw) (\(sourceKey)) preserves locked state and original value")
+                lm.reset(); lm.apply()
+                expect(String(cString: getenv("DM_RENDER_SCALE")) == raw && d.string(forKey: "launcher.DM_RENDER_SCALE") == "0.80",
+                       "locked range \(raw) (\(sourceKey)) preserves launch env and saved choice across reset/apply")
+                if isLaunch && ["nan", "inf", "1e100", "2.0", "0.75"].contains(raw) {
+                    failed += checkLockedRangeLayout(lm, defaults: d, label: raw)
+                }
+            }
+        }
+        unsetenv("DM_RENDER_SCALE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_RENDER_SCALE")
         // The cloud-save dialog's answers name the cloud's save (save_sync.c read_choice), whichever side the player keeps
         let lh = String(repeating: "a", count: 32), ch = String(repeating: "b", count: 32)
         let both = SaveSyncReport(line: "sync=1 cloud=1 local=\(lh) saved=1 files=1 size=1 chash=\(ch) csaved=2 cfiles=1 csize=1 cdevice=iPhone17,1 sametitle=1 conflict=1 pull=0")!

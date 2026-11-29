@@ -20,12 +20,22 @@ struct Setting: Decodable, Identifiable {
     func isDefault(_ v: String) -> Bool {   // a range compares as numbers (a slider writes 1.00 for 1.0)
         kind == "range" ? abs((Double(v) ?? .nan) - (Double(def) ?? .nan)) < 1e-6 : v == def
     }
+    var rangeSpec: (bounds: ClosedRange<Double>, step: Double)? {
+        guard kind == "range",
+              let lo = min, let hi = max, lo.isFinite, hi.isFinite, lo <= hi else { return nil }
+        let st = step ?? 0.05
+        guard st.isFinite, st > 0 else { return nil }
+        return (lo...hi, st)
+    }
+    func validRangeValue(_ v: String) -> Double? {
+        guard let spec = rangeSpec, !v.contains(where: { $0 == "x" || $0 == "X" }),
+              let n = Double(v), n.isFinite, spec.bounds.contains(n) else { return nil }
+        return n
+    }
     func accepts(_ v: String) -> Bool {   // a saved choice the game still offers
         switch kind {
         case "choice": return options?.contains { $0[0] == v } ?? false
-        case "range":
-            guard !v.contains(where: { $0 == "x" || $0 == "X" }), let n = Double(v), n.isFinite, let lo = min, let hi = max else { return false }
-            return n >= lo && n <= hi
+        case "range": return validRangeValue(v) != nil
         case "toggle": return v == onValue || v == offValue
         default: return true
         }
@@ -108,13 +118,35 @@ final class LauncherModel: ObservableObject {
         settings.filter { $0.basic == basic }.reduce(into: []) { if !$0.contains($1.sectionTitle) { $0.append($1.sectionTitle) } }
     }
     func rows(in section: String, basic: Bool) -> [Setting] { rows(in: section).filter { $0.basic == basic } }
-    // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
-    func rangeLabel(_ s: Setting, _ v: Double) -> String {
-        let p = "\(Int((v * 100).rounded())) %"
+    enum RangeDisplay: Equatable {
+        case slider(value: Double, bounds: ClosedRange<Double>, step: Double, label: String)
+        case raw(String)
+    }
+
+    private func formattedRangeLabel(_ s: Setting, _ v: Double) -> String? {
+        guard v.isFinite, let pct = Int(exactly: (v * 100).rounded()) else { return nil }
+        let p = "\(pct) %"
         guard let b = s.base else { return p }
         let size = (values["DM_OPMODE"] ?? "1") == "0" ? b.handheld : b.docked
         guard size.count == 2 else { return p }
-        return "\(Int((Double(size[0]) * v).rounded())) × \(Int((Double(size[1]) * v).rounded())) (\(p))"
+        guard let w = Int(exactly: (Double(size[0]) * v).rounded()),
+              let h = Int(exactly: (Double(size[1]) * v).rounded()) else { return nil }
+        return "\(w) × \(h) (\(p))"
+    }
+
+    // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
+    func rangeLabel(_ s: Setting, _ v: Double) -> String {
+        formattedRangeLabel(s, v) ?? String(v)
+    }
+
+    // Safe display state for a range row: only finite in-range values with valid bounds construct a Slider and formatted label;
+    // out-of-range, nonfinite or unparseable locked overrides render verbatim without a Slider.
+    func rangeDisplay(_ s: Setting) -> RangeDisplay {
+        let raw = values[s.env] ?? s.def
+        guard let spec = s.rangeSpec,
+              let n = s.validRangeValue(raw),
+              let label = formattedRangeLabel(s, n) else { return .raw(raw) }
+        return .slider(value: n, bounds: spec.bounds, step: spec.step, label: label)
     }
     var changed: Bool { settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } }
 

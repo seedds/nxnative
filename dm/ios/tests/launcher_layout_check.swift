@@ -52,3 +52,24 @@ func checkLauncherLayout(_ model: LauncherModel, defaults: UserDefaults) -> Int 
     expect(collapsed == initial, "collapse restores the content height and top edge")
     return failed
 }
+
+func checkLockedRangeLayout(_ model: LauncherModel, defaults: UserDefaults, label: String) -> Int {
+    NSApplication.shared.setActivationPolicy(.prohibited)
+    var failed = 0
+    func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
+    let ok = autoreleasepool { () -> Bool in
+        defaults.set(false, forKey: "window.advanced")
+        var extra: CGFloat?
+        let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { extra = $0 }).defaultAppStorage(defaults))
+        view.sizingOptions = []
+        view.frame = NSRect(x: 0, y: 0, width: 520, height: 660)
+        let limit = Date().addingTimeInterval(2)
+        while extra == nil && Date() < limit {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return extra != nil
+    }
+    expect(ok, "SettingRow/LauncherView renders locked range override (\(label)) without trapping")
+    return failed
+}

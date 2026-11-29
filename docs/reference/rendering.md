@@ -2265,6 +2265,21 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** `DM_VK_CAPTURE=<dir>` writes the modules; `vk_shaders.py` reads capture folders like a RomFS; `fix_strides` copies the stride onto the type before translating.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (3,089 modules, 4,535 pipelines).
 
+### Vulkan shaders in UCFB archives
+
+- **Symptom:** the packer falls back to Vulkan startup capture for a game that ships its shaders in `.lvl` archives. Shaders for scenes reached after startup are absent from the resulting library.
+- **Cause.** REI stores SPIR-V in `VS__` and `PS__` records under `SHDR` → `PIPE` → `VSP_` or `PSP_`. The launcher wraps its `ucfb` shader container in `BIN_` chunks. The SPIR-V magic starts inside the records.
+- **Fix.** `vk_shaders.py` follows the size-delimited UCFB chunks, seeking past unrelated assets. It verifies the declared module length and instruction boundaries, then sends the unchanged words to the offline translator with the archive path and byte offset. `profile_guess.py` finds the archives through the same reader and skips boot capture.
+- **Found on** [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md).
+
+### Vulkan upload row pitch hint and REI staging rows
+
+- **Symptom:** the launcher logos and buttons break into slanted bands while the background renders correctly.
+- **Cause.** REI rounds its staging rows to `optimalBufferCopyRowPitchAlignment` and passes zero `bufferRowLength` to `vkCmdCopyBufferToImage`, which requests tight packing. The host's 256-byte hint made the 631-pixel BGRA logos use 2,560-byte rows, while the copy stepped by 2,524 bytes. The 1,920-pixel background was aligned at either pitch.
+- **Fix.** Advertise a row pitch hint of 1. Metal's buffer-to-texture blits accept texel-aligned pitches. The Vulkan copy still honors the explicit `bufferRowLength` and interprets zero as tight packing. This works around REI's omission of the padded pitch.
+- **Check.** `t_vk_cmds` follows the same staging and copy sequence on a small BGRA image. The original hint failed GPU readback. In the launcher A/B on an Apple M4 Pro, all 359 rows at the original padded stride matched the tight staging bytes with the new hint. The launcher logos then rendered correctly.
+- **Found on** [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md).
+
 ### Push constants in the next free buffer slot
 
 - **Cause:** SPIRV-Cross binds the push constant block at `buffer(0)`, where the first renumbered uniform buffer goes.
@@ -2371,7 +2386,7 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Symptom:** a 4-bit font atlas draws as solid blocks — every glyph cell an opaque rectangle (a cyan box with a white glyph in it for STAR WARS Battlefront Classic Collection's version text) — or a 4444 texture's red and blue come out exchanged. `[RED] image format 1000340000 not mapped` for a pipeline or an image made with `VK_FORMAT_A4R4G4B4_UNORM_PACK16` or `A4B4G4R4_UNORM_PACK16`, or `[RED] image format 1000340000 is converted only for linear images (this one is optimal)` for an optimal-tiled one.
 - **Cause:** Metal has no packed 4444 format whose component order matches Vulkan's two. Metal names packed components from the low bits (`MTLPixelFormatABGR4Unorm` reads `0x4321` as R 4, G 3, B 2, A 1) and Vulkan from the high bits, so `R4G4B4A4` matches `ABGR4Unorm` while `A4R4G4B4` and `A4B4G4R4` (alpha high) do not: read through `ABGR4Unorm`, `A4R4G4B4`'s alpha lands in red and its blue in alpha. Battlefront's REI renderer uses `A4R4G4B4` (`REI_Format 0xf`) for its font atlas, white RGB with glyph coverage in the high nibble, so coverage was read as red and every cell drew opaque. Both formats were absent from the layer's table, and converted formats were previously refused for optimal-tiled images.
 - **Fix:** advertise `VK_EXT_4444_formats` in `g_dev_ext` and answer `VkPhysicalDevice4444FormatsFeaturesEXT` with both booleans `VK_TRUE` in `vkGetPhysicalDeviceFeatures2` (`pdev_feats_ext`, without mutating `vkCreateDevice`'s const `pNext` chain). Map both formats in `g_fmts_ext` (`fmt_of`: enum values 1000340000+ sit past the dense table) to `RGBA8Unorm` over 2-byte guest texels, keeping Vulkan's RGBA channel order so sampling, blending, clears and attachment writes agree. Withhold `VK_FORMAT_FEATURE_UNIFORM_TEXEL_BUFFER_BIT` for `f->conv` formats in `vkGetPhysicalDeviceFormatProperties` (and refuse them in `vkCreateBufferView`/`bview_tex`) since Metal texture buffers cannot alias 2-byte packed storage as 4-byte `RGBA8Unorm`. Lift the linear-only rejection in `vkCreateImage`, keep `vkGetImageSubresourceLayout` and memory requirements on `f->bytes`, and handle buffer ↔ image copies for all six `f->conv` formats on the GPU via inline MSL compute kernels (`conv_b2i` / `conv_i2b`), preserving submission-order coherency with GPU-written staging buffers and fulfilling `VK_FORMAT_FEATURE_TRANSFER_SRC_BIT` with no pipeline stall.
-- **Found on:** STAR WARS Battlefront Classic Collection (`010040701B948000`, profile not in this repository), whose REI renderer maps `REI_Format 0xf` to `VK_FORMAT_A4R4G4B4_UNORM_PACK16` only when `VK_EXT_4444_formats` is listed and to `VK_FORMAT_UNDEFINED` otherwise.
+- **Found on:** the REI renderer maps `REI_Format 0xf` to `VK_FORMAT_A4R4G4B4_UNORM_PACK16` only when `VK_EXT_4444_formats` is listed and to `VK_FORMAT_UNDEFINED` otherwise. [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md).
 - **Check:** `make -C dm/gfx/tests GAME=0100535012974000 check_t_vk_conv_upload` verifies extension/feature/format-property advertisement, non-mutating const `vkCreateDevice`, per-channel nibble unpacking for linear and optimal `A4R4G4B4`/`A4B4G4R4`, bit-exact `B2I → I2B` round-trips for all six `f->conv` formats, same-submit GPU-written staging (`vkCmdCopyBuffer → vkCmdCopyBufferToImage → vkCmdCopyImageToBuffer`), sub-rects/strides/2D arrays/3D volumes, and zero-extent/OOB guards.
 
 ### Image clears, dynamic stencil and line width
@@ -2478,7 +2493,7 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
   - `VK_DYNAMIC_STATE_DEPTH_TEST_ENABLE`, `VK_DYNAMIC_STATE_DEPTH_WRITE_ENABLE`, `VK_DYNAMIC_STATE_DEPTH_COMPARE_OP`, `VK_DYNAMIC_STATE_STENCIL_TEST_ENABLE`, and `VK_DYNAMIC_STATE_STENCIL_OP`: resolved alongside dynamic stencil masks through a small device-wide `MTLDepthStencilState` cache (`dss_get`).
   - `VK_DYNAMIC_STATE_DEPTH_BOUNDS_TEST_ENABLE` (`vkCmdSetDepthBoundsTestEnableEXT`): toggles `pre_draw`'s depth-bounds check and `setDepthTestMinBound:maxBound:`.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_vk_cmds` (`test_extended_dynamic_state`, under `MTL_DEBUG_LAYER=1`) verifies extension advertisement, feature query, `const` `vkCreateDevice` `pNext` preservation, lookup of all twelve `vkCmd*EXT` commands, and GPU readback for all twelve dynamic states (including `pStrides == NULL`, stride `0`, with-count isolation across pipelines, `TRIANGLE_STRIP`/`TRIANGLE_FAN`, depth write suppression when depth test is disabled, depth bounds enable, and stencil stamp/mask).
-- **Found on:** STAR WARS Battlefront Classic Collection (`010040701B948000`, no profile in the repository): its REI renderer loads `vkCmdBindVertexBuffers2EXT` only when `VK_EXT_extended_dynamic_state` is listed and calls it unconditionally on its draw path ([PR #3447](https://github.com/seedds/nxnative/pull/3447)).
+- **Found on:** the REI renderer loads `vkCmdBindVertexBuffers2EXT` only when `VK_EXT_extended_dynamic_state` is listed and calls it unconditionally on its draw path. [STAR WARS: Battlefront Classic Collection](../../dm/games/010040701B948000/README.md), [PR #3447](https://github.com/seedds/nxnative/pull/3447).
 
 ### SPIR-V compiled by DXC
 

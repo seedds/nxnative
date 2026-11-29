@@ -25,6 +25,7 @@ uint64_t dm_cheats_keys(void);
 #define DM_PLAYERS 8   // npads No1..No8; player 1 is the Handheld npad in handheld mode (DM_OPMODE=0)
 void dm_pad_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 void dm_pad_set_player(int player, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   // player 0..DM_PLAYERS-1 (player 1..8)
+void dm_kbd_set_player(int player, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);   // a keyboard that is a player of its own (DM_KBD_PLAYER separate, each): as dm_pad_set_player, without the controller remap (the keyboard map chose its targets)
 // The controller remap (pad_map.h): what each input of a controller presses, per player (player 0..DM_PLAYERS-1), applied to that player's controllers, dm_pad_set_player's
 // and dm_joy_set's (the keyboard's and the scripted paths are not remapped). to: PM_N targets by pad source, copied; NULL or the identity: none. dm_pad_raw_sources: the pad
 // sources held now on player's controllers (-1: any player's), before the remap (pad_map.h pm_sources), for a front end's press-to-bind. Any thread

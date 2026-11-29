@@ -112,12 +112,16 @@ uint32_t dm_pad_raw_sources(int player) {
     }
     return s;
 }
+void dm_kbd_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
+    if (p < 0 || p >= DM_PLAYERS) return;
+    uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
+    if (!p) shake_note();
+}
 void dm_pad_set_player(int p, uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry) {
     if (p < 0 || p >= DM_PLAYERS) return;
     atomic_store(&g_raw_btn[p], buttons); atomic_store(&g_raw_axes[p], pack(lx, ly, rx, ry));
-    { int32_t a[4] = {lx, ly, rx, ry}; pad_map(p, &buttons, a); lx = a[0]; ly = a[1]; rx = a[2]; ry = a[3]; }
-    uint64_t old = atomic_exchange(&g_pad_btn[p], buttons); atomic_fetch_or(&g_pad_latch[p], buttons & ~old); atomic_fetch_or(&g_peek_latch, buttons & ~old); atomic_store(&g_pad_axes[p], pack(lx, ly, rx, ry));
-    if (!p) shake_note();
+    int32_t a[4] = {lx, ly, rx, ry}; pad_map(p, &buttons, a);
+    dm_kbd_set_player(p, buttons, a[0], a[1], a[2], a[3]);
 }
 static int32_t pick(int32_t a, int32_t b);
 static int32_t ax(uint64_t v, int i);

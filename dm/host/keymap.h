@@ -373,3 +373,4 @@ static inline void km_sticks(const km_state *st, int32_t *lx, int32_t *ly, int32
     if (abs(st->mly) > abs(*ly)) *ly = st->mly;
 }
 static inline void km_release_all(km_state *st) { memset(st, 0, sizeof *st); }
+static inline int km_holds_any(const km_state *st) { for (int t = 0; t < KM_N; t++) if (st->held[t]) return 1; return 0; }   // a key holds a target

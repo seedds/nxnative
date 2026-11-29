@@ -10,7 +10,7 @@
 #include <string.h>
 #include "ctrl_prompt.h"
 #include "dm_input.h"
-#include "input_map.h"
+#include "keymap.h"
 
 // Front-end callbacks (all required, invoked on the main run loop).
 typedef struct {
@@ -23,13 +23,13 @@ typedef struct {
     void (*prompt_key)(int confirm, int cancel);
     void (*on_activity)(void);
     void (*publish)(int p, uint64_t btn, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
-    const key_map *keys;
+    const keymap *keys;   // the controls (keyboard_mac.h g_km): every keyboard plays by the same map
 } kbd_hid_front;
 
 typedef struct kbd_hid_dev {
     IOHIDDeviceRef dev;
-    key_state st;
-    int shift_left, shift_right, cmd_left, cmd_right;
+    km_state st;   // its keys held, its Shift, Control and Option keys too (st.down)
+    int cmd_left, cmd_right;
     char name[64];
     struct kbd_hid_dev *next;
 } kbd_hid_dev;
@@ -39,8 +39,8 @@ static kbd_hid_dev *g_kbd_hid_devs;
 static kbd_hid_front g_kbd_front;
 
 // USB HID Keyboard/Keypad usage (Page 0x07) -> macOS virtual key code (0..127), or -1 if unmapped.
-// Covers all non-modifier keys accepted by DM_KEYMAP (input_map.h); modifier usages (0xE0..0xE7)
-// are handled separately and Caps Lock (0x39), PrintScreen/ScrollLock/Pause (0x46..0x48), and Insert (0x49)
+// Covers all non-modifier keys keymap.h names; modifier usages (0xE0..0xE7)
+// are handled separately (kbd_hid_modifier_code) and Caps Lock (0x39), PrintScreen/ScrollLock/Pause (0x46..0x48), and Insert (0x49)
 // stay unmapped. Both 0x31 (US \) and 0x32 (ISO #/~) map to kVK_ANSI_Backslash (42) as on macOS.
 static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
     static const int8_t alpha[26] = {
@@ -63,6 +63,13 @@ static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
     return -1;
 }
 
+// The modifier usages 0xE0..0xE7 (left Control, Shift, Option, Command, then the right ones) -> macOS virtual key code, or -1 if not one.
+// Shift, Control and Option are keys of the map like any other when bound, and chords' modifiers (keymap.h km_mods_held reads them from st.down)
+static inline int kbd_hid_modifier_code(uint32_t usage) {
+    static const int8_t code[8] = {59, 56, 58, 55, 62, 60, 61, 54};
+    return usage >= 0xE0 && usage <= 0xE7 ? code[usage - 0xE0] : -1;
+}
+
 // Reject virtual keyboards and empty auxiliary HID nodes (both internal and Bluetooth keyboards expose
 // auxiliary Keyboard nodes with zero input elements and MaxInputReportSize == 0).
 static inline int kbd_hid_is_real_props(int is_virtual, int has_usage7_input, int max_input_report_size) {
@@ -71,7 +78,7 @@ static inline int kbd_hid_is_real_props(int is_virtual, int has_usage7_input, in
 }
 
 // A separated keyboard claims a player slot on its first mapped game key press (matching controllers' press-to-join
-// without analog stick drift: unmapped keys never reach here because key_state_event drops them).
+// without analog stick drift: unmapped keys never reach here because km_key drops them). held: whether its keys hold any target (km_holds_any).
 static inline int kbd_hid_should_join(int down, uint32_t held) {
     return down && held != 0;
 }
@@ -114,26 +121,27 @@ static kbd_hid_dev *kbd_hid_find(IOHIDDeviceRef dev) {
 
 static void kbd_hid_publish_dev(const kbd_hid_dev *d, int p) {
     int32_t lx, ly, rx, ry;
-    key_state_sticks(d->st.held, &lx, &ly, &rx, &ry);
-    g_kbd_front.publish(p, key_state_buttons(d->st.held), lx, ly, rx, ry);
+    km_sticks(&d->st, &lx, &ly, &rx, &ry);
+    g_kbd_front.publish(p, km_buttons(&d->st), lx, ly, rx, ry);
 }
 
 static void kbd_hid_process_key(kbd_hid_dev *d, uint32_t usage, int down) {
-    if (usage == 0xE1) { d->shift_left = down; return; }
-    if (usage == 0xE5) { d->shift_right = down; return; }
     if (usage == 0xE3) { d->cmd_left = down; return; }
     if (usage == 0xE7) { d->cmd_right = down; return; }
-    if (down && (d->cmd_left || d->cmd_right)) return;   // ignore Command shortcuts (⌘Q, ⌘⇧R, ⌃⌘F) so menu keys do not leak to the game
-    int code = kbd_hid_usage_to_keycode(usage);
-    if (code < 0) return;
+    int code = kbd_hid_modifier_code(usage);
+    if (code < 0 && (code = kbd_hid_usage_to_keycode(usage)) < 0) return;
+    if (down && (d->cmd_left || d->cmd_right)) {   // ignore Command shortcuts (⌘Q, ⌘⇧R, ⌃⌘F) so menu keys do not leak to the game; a modifier still counts as held
+        if (km_is_modifier(code)) d->st.down[code] = 1;
+        return;
+    }
     cp_phase phase = g_kbd_front.prompt_phase();
     if (cp_blocks_input(phase) && (code == 53 || code == 36)) {   // controller prompt owns Return (done) and Escape (cancel): never join on them or leak Plus to the game
         if (down && phase == CP_OPEN) g_kbd_front.prompt_key(code == 36, code == 53);
         return;
     }
-    if (!key_state_event(&d->st, g_kbd_front.keys, (unsigned)code, down, d->shift_left || d->shift_right)) return;
+    if (!km_key(g_kbd_front.keys, &d->st, code, down, 0)) return;
     int p = g_kbd_front.slot_of(d);
-    if (p < 0 && (!kbd_hid_should_join(down, d->st.held) || (p = g_kbd_front.join(d, d->name)) < 0)) return;
+    if (p < 0 && (!kbd_hid_should_join(down, km_holds_any(&d->st)) || (p = g_kbd_front.join(d, d->name)) < 0)) return;
     if (down) g_kbd_front.on_activity();
     if (g_kbd_front.prompt_poll()) return;
     kbd_hid_publish_dev(d, p);
@@ -209,7 +217,7 @@ static int kbd_hid_waiting(void) {
 static void kbd_hid_ab(int *a, int *b) {
     for (kbd_hid_dev *d = g_kbd_hid_devs; d; d = d->next) {
         if (g_kbd_front.slot_of(d) < 0) continue;
-        uint64_t m = key_state_buttons(d->st.held);
+        uint64_t m = km_buttons(&d->st);
         *a |= !!(m & DM_BTN_A);
         *b |= !!(m & DM_BTN_B);
     }
@@ -224,8 +232,10 @@ static void kbd_hid_reread(void) {
 
 static void kbd_hid_release_keys(int clear_mods) {
     for (kbd_hid_dev *d = g_kbd_hid_devs; d; d = d->next) {
-        key_state_clear(&d->st);
-        if (clear_mods) d->shift_left = d->shift_right = d->cmd_left = d->cmd_right = 0;
+        uint8_t mods[KM_KEYS]; memcpy(mods, d->st.down, sizeof mods);
+        km_release_all(&d->st);
+        if (clear_mods) d->cmd_left = d->cmd_right = 0;
+        else for (int c = 0; c < KM_KEYS; c++) if (km_is_modifier(c)) d->st.down[c] = mods[c];   // still held: chords keep working
         int p = g_kbd_front.slot_of(d);
         if (p >= 0) g_kbd_front.publish(p, 0, 0, 0, 0, 0);
     }

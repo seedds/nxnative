@@ -6,6 +6,7 @@
 // with the controller, its face buttons come out a quarter turn off.
 #pragma once
 #import <GameController/GameController.h>
+#include <math.h>
 #include <stdint.h>
 #include "dm_input.h"
 
@@ -18,6 +19,22 @@ static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {
     GCControllerButtonInput *a = g.buttonA, *b = g.buttonB, *x = g.buttonX, *y = g.buttonY;
     if (!dm_pad_labelled(g.controller)) { GCControllerButtonInput *t = a; a = b; b = t; t = x; x = y; y = t; }   // by position: right A, bottom B, top X, left Y
     return (a.isPressed ? DM_BTN_A : 0) | (b.isPressed ? DM_BTN_B : 0) | (x.isPressed ? DM_BTN_X : 0) | (y.isPressed ? DM_BTN_Y : 0);
+}
+// A pad's state as the Switch's: its buttons (DM_BTN_*: the face buttons as dm_pad_face reads them, the triggers past a quarter: some pads rest a little pressed, an Xbox LT
+// about 0.06, PR #2504) and its sticks (lx, ly, rx, ry, ±DM_STICK_MAX, y up). The one mapping of a GameController pad: the host's (front_mac.m pad_read) and the settings
+// window's press-to-bind and controller test (dm/mac/pad_bridge.m)
+static inline uint64_t dm_pad_state(GCExtendedGamepad *g, int32_t st[4]) {
+    uint64_t m = dm_pad_face(g);
+    #define DM_K(btn, bit) if (btn.isPressed) m |= bit
+    DM_K(g.leftShoulder, DM_BTN_L); DM_K(g.rightShoulder, DM_BTN_R);
+    if (g.leftTrigger.value > 0.25f) m |= DM_BTN_ZL;
+    if (g.rightTrigger.value > 0.25f) m |= DM_BTN_ZR;
+    DM_K(g.buttonMenu, DM_BTN_PLUS); DM_K(g.buttonOptions, DM_BTN_MINUS); DM_K(g.leftThumbstickButton, DM_BTN_LS); DM_K(g.rightThumbstickButton, DM_BTN_RS);   // nil on pads without them: not pressed
+    DM_K(g.dpad.left, DM_BTN_LEFT); DM_K(g.dpad.up, DM_BTN_UP); DM_K(g.dpad.right, DM_BTN_RIGHT); DM_K(g.dpad.down, DM_BTN_DOWN);
+    #undef DM_K
+    float v[4] = {g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value};
+    for (int i = 0; i < 4; i++) st[i] = (int32_t)(fmaxf(-1.f, fminf(1.f, v[i])) * DM_STICK_MAX);
+    return m;
 }
 // Player lights (a Switch Pro Controller's LEDs, a DualSense's) for player p (0-based), through GameController's playerIndex. It has only players 1-4, so 5-8 and a free
 // controller (p < 0) clear the index; returns whether a light is lit. The last app to set a controller's index wins: one that remaps controllers can set its own over this

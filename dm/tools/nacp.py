@@ -38,6 +38,22 @@ def display_version(path):
     return display_version_data(p.read_bytes()) if p.is_file() else ''
 
 
+NACP_AOC_BASE = 0x3070   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
+
+
+def ids_data(data):
+    """(application owner ID, add-on content base ID) from NACP bytes; None for each it does not give."""
+    if len(data) < NACP_AOC_BASE + 16: return None, None
+    aoc, owner = struct.unpack_from('<QQ', data, NACP_AOC_BASE)
+    return owner or None, aoc or None
+
+
+def ids(path):
+    """(application owner ID, add-on content base ID) from a control.nacp file; (None, None) when absent."""
+    p = Path(path)
+    return ids_data(p.read_bytes()) if p.is_file() else (None, None)
+
+
 def display_version_data(data):
     """Read the raw NACP display version from NACP bytes (0x10 bytes at 0x3060, NUL-terminated)."""
     if len(data) < 0x3070: return ''

@@ -26,7 +26,7 @@
 import argparse, hashlib, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
-import npdm as _npdm, romfs_image
+import nacp as _nacp, npdm as _npdm, romfs_image
 try: from compression import zstd
 except ImportError:
     try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
@@ -280,14 +280,12 @@ def is_nup(path):
     except OSError: return False
 
 
-NACP_AOC_BASE = 0x3070   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
+NACP_AOC_BASE = _nacp.NACP_AOC_BASE   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
 
 
 def nacp_ids(k):   # (application ID, add-on content base ID) from the package's NACP; None for each it does not give
     b = k.meta().get(T_NACP)
-    if b is None: return None, None
-    aoc, owner = struct.unpack_from('<QQ', b, NACP_AOC_BASE)
-    return owner or None, aoc or None
+    return _nacp.ids_data(b) if b is not None else (None, None)
 
 
 def scan(n, program=None):

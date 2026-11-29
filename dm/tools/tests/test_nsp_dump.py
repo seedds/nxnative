@@ -14,12 +14,15 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import nacp
+import profile_guess
 import romfs_image
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
+nsp.pg, nsp.nacp = profile_guess, nacp   # main sets them
 pack_dump = nsp.pack_dump
 
 TID = 0x040074A01BF12000   # a game with a profile in dm/games, whose registered version is an update
@@ -35,13 +38,14 @@ def npdm(tid):
     return bytes(d)
 
 
-def make_nacp(title, display='1.0.0', lang_mask=0b101):
+def make_nacp(title, display='1.0.0', lang_mask=0b101, aoc_base=0, owner=0):
     d = bytearray(0x4000)
     raw = title.encode('utf-8')
     d[:len(raw)] = raw
     struct.pack_into('<I', d, 0x302C, lang_mask)
     ver = display.encode('ascii')
     d[0x3060:0x3060 + len(ver)] = ver
+    struct.pack_into('<QQ', d, nacp.NACP_AOC_BASE, aoc_base, owner)
     return bytes(d)
 
 
@@ -261,6 +265,76 @@ class Pack(Base):
         pack_dump.pack_dlc(TID, dlc, aoc, say=lambda s: None)
         self.assertEqual(sorted(p.name for p in aoc.iterdir()), ['1.img', '1.img.inputs.json'])
         self.assertIn('dlcfile', romfs_image.read_index(aoc / '1.img'))
+
+    def test_cli_and_packer_preserve_edition_program_id_and_aoc_base(self):
+        cli = REPO / 'scripts/pack_dump.py'
+        sw1_app = 0x010015100B514000
+        sw2_ed = 0x040015100B514001
+        explicit_aoc = 0x010015100B516000
+        cases = (
+            ('program_zero', sw1_app, None, sw1_app + 0x1001, None, None),
+            ('edition_owner_fallback', sw2_ed, ('Acd_1', make_nacp('Wonder S2E', '2.0.0', owner=sw1_app)), sw1_app + 0x1001, 'Wonder S2E', False),
+            ('explicit_nacp_aoc_base', sw2_ed, ('Acd_1', make_nacp('Wonder Explicit', '2.0.1', aoc_base=explicit_aoc, owner=sw1_app)), explicit_aoc + 1, 'Wonder Explicit', False),
+            ('edition_absent_metadata', sw2_ed, None, (sw2_ed & ~0xFFF) + 0x1001, None, False),
+            ('edition_base_plus_update', sw2_ed, ('Acd_1', make_nacp('Wonder Update', '2.1.0', owner=sw1_app)), sw1_app + 0x1001, 'Wonder Update', True),
+        )
+        for label, pid, ctrl, dlc_tid, expect_title, with_update in cases:
+            with self.subTest(case=label):
+                d = self.dump.parent / f'case_{label}'
+                version(d / 'base', tid=pid, marker='base_m')
+                if with_update:
+                    version(d / f'updates/{VER}', tid=pid, main=b'upd', marker='upd_m')
+                    target_dir = d / f'updates/{VER}'
+                    ver_tag = f'v{VER}'
+                else:
+                    target_dir = d / 'base'
+                    ver_tag = 'v0'
+                if ctrl is not None:
+                    sub, nacp_bytes = ctrl
+                    cdir = target_dir / 'control' / sub
+                    cdir.mkdir(parents=True)
+                    (cdir / 'control.nacp').write_bytes(nacp_bytes)
+                    (cdir / 'icon_AmericanEnglish.dat').write_bytes(b'ed-icon')
+                    # Decoy control/ with wrong owner/title must be ignored for Ounce 0400 when Acd_1/ exists
+                    (target_dir / 'control/control.nacp').write_bytes(make_nacp('Decoy', owner=0x0100999999990000))
+                dlc_dir = d / f'dlc/{dlc_tid:016x}/0/romfs'
+                dlc_dir.mkdir(parents=True)
+                (dlc_dir / 'bonus.bin').write_text(label)
+
+                # Standalone pack_dump.py CLI
+                r = subprocess.run([sys.executable, str(cli), str(d)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f'{pid:016X}', r.stdout)
+                work = d / f'{pid:016X}_build'
+                out_ver = work / 'extract' / ver_tag
+                self.assertTrue((out_ver / 'ExeFS/main').is_file())
+                self.assertTrue((out_ver / 'RomFS.img').is_file())
+                if expect_title is not None:
+                    self.assertEqual(nacp.name(out_ver / 'control.nacp'), expect_title)
+                    self.assertEqual((out_ver / 'icon.jpg').read_bytes(), b'ed-icon')
+                self.assertIn('bonus.bin', romfs_image.read_index(work / 'aoc/1.img'))
+
+                # Main packer scan_dump + extract_aoc agree on identity and aoc/1.img
+                app, fam = nsp.scan_dump(d)
+                self.assertEqual(app, pid)
+                work2 = self.dump.parent / f'main_{label}'
+                work2.mkdir()
+                with mock.patch.object(nsp, 'PROG'):
+                    aoc_out = nsp.extract_aoc(None, None, REPO, work2, app, fam, work2)
+                self.assertEqual(aoc_out, work2 / 'aoc')
+                self.assertIn('bonus.bin', romfs_image.read_index(work2 / 'aoc/1.img'))
+
+        # Foreign DLC rejected by both standalone CLI and main packer
+        bad = self.dump.parent / 'case_foreign_dlc'
+        version(bad / 'base', tid=sw2_ed)
+        (bad / 'base/control/Acd_1').mkdir(parents=True)
+        (bad / 'base/control/Acd_1/control.nacp').write_bytes(make_nacp('Wonder S2E', owner=sw1_app))
+        (bad / 'dlc/0100000000001001/0/romfs').mkdir(parents=True)
+        r = subprocess.run([sys.executable, str(cli), str(bad)], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('is not a DLC of', r.stderr)
+        with self.assertRaisesRegex(nsp.BuildError, 'is not a DLC of'):
+            nsp.scan_dump(bad)
 
 
 class Stop(Exception): pass

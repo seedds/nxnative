@@ -63,3 +63,17 @@ void dm_km_preset_apply(keymap *m, int i, int device, int player) { if (i >= 0 &
 int dm_km_preset_is(const keymap *m, int i, int device, int player) { return i >= 0 && i < g_npresets && km_preset_is(m, &g_presets[i].map, device, player); }
 int dm_km_preset_save(const keymap *m, int device, int player, const char *name, char *path, size_t n) { return km_preset_save(m, device, player, name, path, n); }
 const char *dm_km_preset_dir(void) { static char d[1024]; return km_preset_dir(d, sizeof d) ? d : ""; }
+
+// The controller test (ControllerTest.swift): what an input presses through the map, as the game gets it. A key (or mouse button, 128 on) pressed with mods held (KM_MOD_*):
+// its target, -1 none; a controller's state through player's remap (pad_map.h pm_apply), in place; mouse movement a tick at a time (keymap_mouse.h, as the game's mouse look):
+// st is dm_km_mouse_state_size() bytes kept between ticks (zeroed to start), sticks lx, ly, rx, ry, motion tilt, turn rate, yaw; returns whether a direction turns the sensor
+int dm_km_targets(void) { return KM_N; }
+uint64_t dm_km_press_bits(int t) { return t >= 0 && t < KM_N ? km_press_bits(t) : 0; }   // what a held target sets in the state (pad_map.h): a button's bit, SL / SR's, the shake's bit 63
+int dm_km_key_target(const keymap *m, int code, int mods) { if (code < 0 || code >= KM_KEYS) return -1; int t = m->key[km_resolve(m, code, mods)]; return t == KM_NONE ? -1 : t; }
+void dm_km_pad_apply(const keymap *m, int player, uint64_t *buttons, int32_t *axes) { if (player >= 0 && player < KM_PLAYERS) pm_apply(m->pads[player], buttons, axes); }
+int dm_km_mouse_state_size(void) { return (int)sizeof(km_mouse); }
+int dm_km_mouse_step(const keymap *m, void *st, double dx, double dy, double dt, int32_t *sticks, uint64_t *press, double *motion) {
+    km_mouse_out o; km_mouse_step(m, (km_mouse *)st, dx, dy, dt, &o);
+    memcpy(sticks, o.sticks, sizeof o.sticks); *press = o.press; motion[0] = o.tilt; motion[1] = o.turn_rate; motion[2] = o.yaw;
+    return o.motion;
+}

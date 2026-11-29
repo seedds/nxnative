@@ -892,6 +892,12 @@ public func dmPrewarmManifestUpdateCLI() -> Int32 {
 @_silgen_name("dm_km_preset_is") private func dm_km_preset_is(_ m: UnsafeRawPointer, _ i: Int32, _ device: Int32, _ player: Int32) -> Int32
 @_silgen_name("dm_km_preset_save") private func dm_km_preset_save(_ m: UnsafeRawPointer, _ device: Int32, _ player: Int32, _ name: UnsafePointer<CChar>, _ path: UnsafeMutablePointer<CChar>, _ n: Int) -> Int32
 @_silgen_name("dm_km_preset_dir") private func dm_km_preset_dir() -> UnsafePointer<CChar>
+@_silgen_name("dm_km_targets") private func dm_km_targets() -> Int32
+@_silgen_name("dm_km_press_bits") private func dm_km_press_bits(_ t: Int32) -> UInt64
+@_silgen_name("dm_km_key_target") private func dm_km_key_target(_ m: UnsafeRawPointer, _ code: Int32, _ mods: Int32) -> Int32
+@_silgen_name("dm_km_mouse_state_size") private func dm_km_mouse_state_size() -> Int32
+@_silgen_name("dm_km_mouse_step") private func dm_km_mouse_step(_ m: UnsafeRawPointer, _ st: UnsafeMutableRawPointer, _ dx: Double, _ dy: Double, _ dt: Double, _ sticks: UnsafeMutablePointer<Int32>, _ press: UnsafeMutablePointer<UInt64>, _ motion: UnsafeMutablePointer<Double>) -> Int32
+@_silgen_name("dm_km_pad_apply") private func dm_km_pad_apply(_ m: UnsafeRawPointer, _ player: Int32, _ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
 
 /// What a view of the map shows: the keyboard and mouse (player 1's), or one player's controller (keymap.h KM_DEV_*)
 enum InputDevice: Int32 { case keyboard = 0, controller = 1 }
@@ -953,11 +959,30 @@ struct KeyMap: Equatable {
         return r == 0 ? String(cString: path) : nil
     }
 
+    /// The controller test's (ControllerTest.swift): what a key (or mouse button, 128 on) pressed with mods (1 Shift, 2 Control, 4 Option) presses, as the game resolves it
+    func target(key code: Int, mods: Int) -> Int? { let t = read { dm_km_key_target($0, Int32(code), Int32(mods)) }; return t < 0 ? nil : Int(t) }
+    /// Mouse movement through the map, a tick, as the game's mouse look (keymap_mouse.h): the filters' state (mouseState() to start), the movement since the last tick
+    /// in points (y down) and the tick's length; the sticks (lx, ly, rx, ry), the buttons pressed, and while a direction turns the motion sensor its tilt, turn rate and yaw
+    static func mouseState() -> [UInt8] { [UInt8](repeating: 0, count: Int(dm_km_mouse_state_size())) }
+    func mouseStep(_ st: inout [UInt8], dx: Double, dy: Double, dt: Double) -> (sticks: [Int32], press: UInt64, motion: (tilt: Double, turnRate: Double, yaw: Double)?) {
+        var sticks: [Int32] = [0, 0, 0, 0], press: UInt64 = 0, m: [Double] = [0, 0, 0]
+        let on = read { k in st.withUnsafeMutableBytes { s in dm_km_mouse_step(k, s.baseAddress!, dx, dy, dt, &sticks, &press, &m) } }
+        return (sticks, press, on != 0 ? (m[0], m[1], m[2]) : nil)
+    }
+    /// A controller's state through player's remap (pad_map.h pm_apply), as the game gets it
+    func remap(player: Int, _ buttons: UInt64, _ axes: [Int32]) -> (UInt64, [Int32]) {
+        var b = buttons, a = axes
+        read { m in a.withUnsafeMutableBufferPointer { dm_km_pad_apply(m, Int32(player), &b, $0.baseAddress!) } }
+        return (b, a)
+    }
+
     static func label(target: Int) -> String { String(cString: dm_km_target_label(Int32(target))) }
     static func label(key slot: Int) -> String { String(cString: dm_km_slot_label(Int32(slot))) }   // ⇧↑ for a chord, Pad B (bottom), Mouse ←
     static func bindable(_ code: Int) -> Bool { dm_km_bindable(Int32(code)) != 0 }
     static func fits(_ target: Int, _ slot: Int) -> Bool { dm_km_fits(Int32(target), Int32(slot)) != 0 }
     static func motion(_ target: Int) -> Bool { dm_km_target_motion(Int32(target)) != 0 }   // takes mouse movement only
+    static let targetCount = Int(dm_km_targets())
+    static func pressBits(_ target: Int) -> UInt64 { dm_km_press_bits(Int32(target)) }   // what a held target sets in the game's buttons (0 for a stick or a motion turn)
 
     /// The sheet's groups: keymap.h's (km_groups), the panel's and the keymap files' order
     static let groups: [(String, [Int])] = (0..<dm_km_groups()).map { g in
@@ -976,6 +1001,7 @@ struct KeyMap: Equatable {
 @_silgen_name("dm_launcher_pads") private func dm_launcher_pads(_ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
 @_silgen_name("dm_launcher_pad_sources") private func dm_launcher_pad_sources() -> UInt32
 enum PadInputs {
+    static func state() -> (UInt64, [Int32]) { var b: UInt64 = 0, a: [Int32] = [0, 0, 0, 0]; dm_launcher_pads(&b, &a); return (b, a) }
     static func held() -> UInt32 { dm_launcher_pad_sources() }
 }
 
@@ -1021,6 +1047,7 @@ struct KeyMapSheet: View {
     @State private var padTimer: Timer?   // while waiting: the controllers read (PadInputs)
     @State private var presets: [String] = []
     @State private var size = KeyMapSheet.fit()
+    @State private var testing = false   // the controller test (ControllerTest.swift)
 
     /// The sheet's size from the settings window's, when it opens (a sheet keeps one size): three columns of cards in a wide window, two or one in a narrow
     private static func fit() -> CGSize {
@@ -1047,6 +1074,8 @@ struct KeyMapSheet: View {
                     Text("Controller").foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("Test Player \(player + 1)…") { stop(); testing = true }   // the player, whichever device the view shows: player 1's keyboard, mouse and controllers together
+                    .help(player == 0 ? "See what the game gets from Player 1: the keyboard, the mouse and any connected controller" : "See what the game gets from Player \(player + 1)'s controller")
                 Text("Preset:")
                 Menu(activePreset) {
                     ForEach(presets.indices, id: \.self) { i in
@@ -1089,6 +1118,7 @@ struct KeyMapSheet: View {
         }
         .frame(width: size.width, height: size.height)
         .background(Surface.ground)
+        .sheet(isPresented: $testing) { ControllerTestSheet(map: map, player: player) }
         .onAppear { map = KeyMap(saved); presets = KeyMap.presets(view) }
         .onDisappear { stop() }
     }

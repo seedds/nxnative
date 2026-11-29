@@ -408,6 +408,97 @@ int main(void) {
             submit_cb(cb, "3D volume A4B4G4R4 round-trip");
             CHECK(memcmp(db, sb, vbytes) == 0, "3D volume A4B4G4R4 B2I -> I2B round-trips bit-exact");
             h_vkDestroyImage(dev, vim, NULL);
+
+            // 11. Single-aspect combined depth/stencil B2I -> I2B pitches (D24S8 stencil, D32S8 stencil, D32S8 depth).
+            // Tightly sized D24S8 stencil buffer (5x2 = 10 bytes): would overrun Metal validation if 4-byte f->bytes were used.
+            {
+                enum { SW = 5, SH = 2 };
+                VkImageCreateInfo d24ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D24_UNORM_S8_UINT,
+                                           .extent = {SW, SH, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                           .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VkImage d24im = NULL;
+                CHECK(h_vkCreateImage(dev, &d24ci, NULL, &d24im) == VK_SUCCESS && d24im, "D24S8 image created");
+                VkDeviceMemory tsmem = NULL, tdmem = NULL;
+                uint8_t *tsb = NULL, *tdb = NULL;
+                VkBuffer tight_src = make_host_buf(dev, SW * SH, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, &tsmem, &tsb);
+                VkBuffer tight_dst = make_host_buf(dev, SW * SH, VK_BUFFER_USAGE_TRANSFER_DST_BIT, &tdmem, &tdb);
+                CHECK(tight_src && tight_dst, "tight D24S8 stencil buffers bound");
+                for (uint32_t y = 0; y < SH; y++)
+                    for (uint32_t x = 0; x < SW; x++) tsb[y * SW + x] = (uint8_t)(0x10u + y * 0x40u + x * 3u);
+                memset(tdb, 0xEE, SW * SH);
+                VkBufferImageCopy sr = {.imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, 1}, .imageExtent = {SW, SH, 1}};
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyBufferToImage(cb, tight_src, d24im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sr);
+                h_vkCmdCopyImageToBuffer(cb, d24im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, tight_dst, 1, &sr);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D24S8 tightly packed 2-row stencil round-trip");
+                CHECK(memcmp(tdb, tsb, SW * SH) == 0, "D24S8 2-row stencil round-trips with 1-byte/texel pitch");
+                h_vkFreeMemory(dev, tdmem, NULL); h_vkFreeMemory(dev, tsmem, NULL);
+                h_vkDestroyBuffer(dev, tight_dst, NULL); h_vkDestroyBuffer(dev, tight_src, NULL);
+                h_vkDestroyImage(dev, d24im, NULL);
+            }
+
+            // D32S8 2-layer stencil with explicit bufferRowLength (7), bufferImageHeight (3), and non-zero bufferOffset (16).
+            {
+                enum { DW = 5, DH = 2, DL = 2, DRL = 7, DIH = 3, DOFF = 16 };
+                VkImageCreateInfo d32ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT_S8_UINT,
+                                           .extent = {DW, DH, 1}, .mipLevels = 1, .arrayLayers = DL, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                           .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VkImage d32im = NULL;
+                CHECK(h_vkCreateImage(dev, &d32ci, NULL, &d32im) == VK_SUCCESS && d32im, "D32S8 2-layer image created");
+
+                size_t sbpr = DRL, sbpi = sbpr * DIH;
+                memset(sb, 0xCC, 256); memset(db, 0x77, 256);
+                for (uint32_t l = 0; l < DL; l++)
+                    for (uint32_t y = 0; y < DH; y++)
+                        for (uint32_t x = 0; x < DW; x++)
+                            sb[DOFF + l * sbpi + y * sbpr + x] = (uint8_t)(0x21u + l * 0x50u + y * 0x10u + x);
+                VkBufferImageCopy sreg = {.bufferOffset = DOFF, .bufferRowLength = DRL, .bufferImageHeight = DIH,
+                                          .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, DL}, .imageExtent = {DW, DH, 1}};
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyBufferToImage(cb, src, d32im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &sreg);
+                h_vkCmdCopyImageToBuffer(cb, d32im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &sreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D32S8 2-layer strided stencil round-trip");
+                int sok = 1;
+                for (uint32_t l = 0; l < DL && sok; l++)
+                    for (uint32_t y = 0; y < DH && sok; y++) {
+                        size_t o = DOFF + l * sbpi + y * sbpr;
+                        if (memcmp(db + o, sb + o, DW) != 0) sok = 0;
+                        for (size_t p = DW; p < sbpr; p++) if (db[o + p] != 0x77) sok = 0;
+                    }
+                for (size_t p = 0; p < DOFF; p++) if (db[p] != 0x77) sok = 0;
+                CHECK(sok, "D32S8 2-layer strided stencil round-trips with 1-byte/texel pitch and preserves padding");
+
+                // D32S8 2-layer depth-only transfer with explicit bufferRowLength (6), bufferImageHeight (3), bufferOffset (32).
+                enum { FRL = 6, FIH = 3, FOFF = 32 };
+                size_t dbpr = FRL * 4, dbpi = dbpr * FIH;
+                memset(sb, 0xAA, 512); memset(db, 0x88, 512);
+                for (uint32_t l = 0; l < DL; l++)
+                    for (uint32_t y = 0; y < DH; y++)
+                        for (uint32_t x = 0; x < DW; x++) {
+                            float v = 0.0625f * (float)(1u + l * 10u + y * 5u + x);
+                            memcpy(sb + FOFF + l * dbpi + y * dbpr + x * 4, &v, 4);
+                        }
+                VkBufferImageCopy dreg = {.bufferOffset = FOFF, .bufferRowLength = FRL, .bufferImageHeight = FIH,
+                                          .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, DL}, .imageExtent = {DW, DH, 1}};
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyBufferToImage(cb, src, d32im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
+                h_vkCmdCopyImageToBuffer(cb, d32im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &dreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D32S8 2-layer strided depth round-trip");
+                int dok = 1;
+                for (uint32_t l = 0; l < DL && dok; l++)
+                    for (uint32_t y = 0; y < DH && dok; y++) {
+                        size_t o = FOFF + l * dbpi + y * dbpr;
+                        if (memcmp(db + o, sb + o, DW * 4) != 0) dok = 0;
+                        for (size_t p = DW * 4; p < dbpr; p++) if (db[o + p] != 0x88) dok = 0;
+                    }
+                for (size_t p = 0; p < FOFF; p++) if (db[p] != 0x88) dok = 0;
+                CHECK(dok, "D32S8 2-layer strided depth round-trips with 4-byte/texel pitch and preserves padding");
+
+                h_vkDestroyImage(dev, d32im, NULL);
+            }
         }
 
     cleanup_pool:

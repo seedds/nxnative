@@ -2903,6 +2903,23 @@ static void conv_i2b(rs_t *s, VkImage im, id<MTLBuffer> db, uint64_t dst_off, co
     }
     conv_copy_dispatch(s, pso, tb, db, &p);
 }
+// Aspect-aware buffer pitch and Metal blit option shared by C_COPYB2I and C_COPYI2B.
+// For combined depth/stencil formats, Vulkan packs a single aspect tightly (1-byte stencil or 4-byte float depth), matching Metal's per-aspect blit options.
+static void buf_img_layout(const fmt_t *f, const VkBufferImageCopy *r, NSUInteger *bpr_out, NSUInteger *bpi_out, MTLBlitOption *opt_out) {
+    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width;
+    uint32_t ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
+    MTLBlitOption opt = MTLBlitOptionNone;
+    NSUInteger tb = f->bytes;
+    if (f->kind == K_DS) {
+        int st = (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT) != 0;
+        opt = st ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil;
+        tb = st ? 1 : 4;
+    }
+    NSUInteger bpr = (NSUInteger)((rl + f->bw - 1) / f->bw) * tb;
+    *bpr_out = bpr;
+    *bpi_out = bpr * ((ih + f->bh - 1) / f->bh);
+    *opt_out = opt;
+}
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
@@ -3070,12 +3087,11 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 id<MTLBuffer> sb = mem_buf(x->src->mem);
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i];
-                    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
-                    NSUInteger bpr = (NSUInteger)((rl + f->bw - 1) / f->bw) * f->bytes, bpi = bpr * ((ih + f->bh - 1) / f->bh);
+                    NSUInteger bpr, bpi; MTLBlitOption opt;
+                    buf_img_layout(f, r, &bpr, &bpi, &opt);
                     if (f->conv) { conv_b2i(s, sb, x->src->off + r->bufferOffset, im, r, bpr, bpi); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     int is3d = im->type == VK_IMAGE_TYPE_3D;
-                    MTLBlitOption opt = f->kind == K_DS ? (r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil) : MTLBlitOptionNone;
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)
                         [be copyFromBuffer:sb sourceOffset:x->src->off + r->bufferOffset + l * bpi sourceBytesPerRow:bpr sourceBytesPerImage:is3d || im->layers > 1 ? bpi : 0
                                 sourceSize:MTLSizeMake(r->imageExtent.width, r->imageExtent.height, is3d ? r->imageExtent.depth : 1) toTexture:im->tex
@@ -3124,13 +3140,8 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 id<MTLBuffer> db = mem_buf(x->dst->mem);
                 for (uint32_t i = 0; i < x->n; i++) {
                     const VkBufferImageCopy *r = &x->r[i]; int is3d = im->type == VK_IMAGE_TYPE_3D;
-                    uint32_t rl = r->bufferRowLength ? r->bufferRowLength : r->imageExtent.width, ih = r->bufferImageHeight ? r->bufferImageHeight : r->imageExtent.height;
-                    MTLBlitOption opt = MTLBlitOptionNone; NSUInteger tb = f->bytes;
-                    if (f->kind == K_DS) {   // one aspect: Metal writes 4-byte depth or 1-byte stencil, as Vulkan's buffer layout for that aspect
-                        int st = r->imageSubresource.aspectMask & VK_IMAGE_ASPECT_STENCIL_BIT;
-                        opt = st ? MTLBlitOptionStencilFromDepthStencil : MTLBlitOptionDepthFromDepthStencil; tb = st ? 1 : 4;
-                    }
-                    NSUInteger bpr = f->kind == K_BLOCK ? (NSUInteger)((rl + f->bw - 1) / f->bw) * f->bytes : rl * tb, bpi = bpr * ((ih + f->bh - 1) / f->bh);
+                    NSUInteger bpr, bpi; MTLBlitOption opt;
+                    buf_img_layout(f, r, &bpr, &bpi, &opt);
                     if (f->conv) { conv_i2b(s, im, db, x->dst->off + r->bufferOffset, r, bpr, bpi); continue; }
                     id<MTLBlitCommandEncoder> be = blit(s, h->op);
                     for (uint32_t l = 0; l < (is3d ? 1 : r->imageSubresource.layerCount); l++)

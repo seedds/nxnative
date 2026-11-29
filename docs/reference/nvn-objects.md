@@ -434,6 +434,22 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Fix:** `nvn_replay` raises the counter to 2^61 before it loads a capture (`nvn_serial_floor`); a live run's serials stay far below that, and external textures take 2^62 and up. `check_t_capture_live` binds two programs to separate stages to cover it.
 - **Found on:** [Pokemon Scarlet](../../dm/games/0100A3D008C5C000/README.md) (frame 3000 of its regression route).
 
+### A replay without the live run's Switch 2 state
+
+- **Symptom:** `nvn_replay` of a Switch 2 (NVN2) capture ran with `dm_sdk_ounce() == 0` and Switch 1 counter timestamp units, because the standalone replayer runs neither the guest loader nor `nvnDeviceInitialize`.
+- **Cause:** the replay layer reads `dm_sdk_ounce()` for NVN2 compute group counts (`c0 + 4`), compute bindless constant buffer handles (`ucb_handle`), implicit `MTLTextureUsageShaderWrite` / image-pool membership on textures without `NVN_TEXTURE_FLAGS_IMAGE`, and MSAA sample rows, and `nvnDeviceInitialize` sets `nvn_timestamp_ns = dm_sdk_ounce()` for counter reports. `nvn_replay` linked the weak default `dm_sdk_ounce()` (0) in `hle_nvn.c` and left `nvn_timestamp_ns` at 0. (Per-texture GOB order is recorded separately inside each texture descriptor's `gob_order` field: [The Switch 2's order inside a GOB](#the-switch-2s-order-inside-a-gob).)
+- **Fix:** `CAP_STAT` in `nvn_capture.inc` records `sdk_ounce`, and `nvn_replay` overrides `dm_sdk_ounce()` and sets `nvn_timestamp_ns` from it.
+- **Check:** `make -C dm/gfx/tests GAME=040074A01BF12000 check_t_capture_live` captures a synthetic Switch 2 frame (including a packaged texture with `gob_order = 1`) and verifies `nvn_replay` applies `sdk_ounce` and `nvn_timestamp_ns` and matches the live digest twice (`MTL_DEBUG_LAYER=1`).
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#open) ([PR #1236](https://github.com/seedds/nxnative/pull/1236)).
+
+### A texture the GPU's copies filled that the capture did not read
+
+- **Symptom:** `DM_NVN_CAPTURE: texture ser=N WxH format F samples 1: content not captured (format the capture cannot read back)`; `nvn_replay --made` lists that texture; surfaces that sample it replay as the format's error colour (magenta for ASTC), and replays of one capture differ because the texture's memory was never written.
+- **Cause:** a texture whose content lives only in Metal (a GPU copy into it, no CPU-written storage) is read back by `cap_tex_read`, which knew plain texels and BC but no ASTC format. Donkey Kong Bananza's rock material array (512×512 ASTC 8×8 sRGB, 44 layers, 10 levels, Metal format 194) is registered through a texture ID, filled by buffer-to-texture copies over earlier frames, and its storage in the pools is all zero (`nvn_replay --uses`).
+- **Fix:** `cap_astc_block` in `nvn_capture.inc` gives the ASTC formats' 16-byte blocks and footprints (sRGB, LDR and HDR, skipping the +5 enum gaps), read back and filled by the same blit as BC.
+- **Check:** `make -C dm/gfx/tests GAME=040074A01BF12000 check_t_capture_live` verifies every ASTC enum entry in `cap_astc_block` and captures/replays a two-layer 20×12 ASTC 8×8 sRGB array with two levels written only by GPU copies (staging bytes cleared before the captured frame), matching the live digest bit for bit in two fresh replays (`MTL_DEBUG_LAYER=1`).
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md#open) ([PR #1236](https://github.com/seedds/nxnative/pull/1236)). A stock-settings live capture vs replay pixel comparison on Bananza remains **open**.
+
 ### A captured texture ID whose memory pool was finalized
 
 - **Symptom:** `DM_NVN_CAPTURE` reports `a record names … (0 bytes), outside every pool … texture registry entry …` for some texture IDs, with addresses that look like data; one capture stopped with `a sparse virtual pool (step 1 does not capture page tables): the capture is incomplete`, another with `straddles a region`.

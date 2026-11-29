@@ -8,7 +8,7 @@ Update 1.0.2 (v131072), SDK 13.3.0, NVN. One game of three programs, packed as o
 | 1, [Chrono Cross](../0100AC20128AC001/README.md) | the PlayStation game, remastered | starts from the selection screen |
 | 2, [Radical Dreamers](../0100AC20128AC002/README.md) | the Satellaview game | starts from the selection screen |
 
-Tested on the Mac (Apple M3 Max): the selection screen, Chrono Cross and Radical Dreamers each started from it, and the games' reset combination (L + ZL + R + ZR + Plus + Minus, the PlayStation soft reset) brings back the selection screen. The iPhone path has not been built.
+Tested on the Mac (Apple M3 Max), a standard packed build (the NSP script from program 0, `--platform mac-app`, shader tables made at build time): the selection screen starts each game and each game's soft reset (L + ZL + R + ZR + Plus + Minus, the PlayStation reset combination) brings it back, in both directions and repeatedly. Chrono Cross was played through the playable intro and the village, with battles, and Radical Dreamers through its first battle; saving and loading were checked in both (their notes say what was played). The iPhone path has not been built.
 
 ## How it is one game
 
@@ -33,4 +33,4 @@ No rewriter patch: nothing here depends on a build.
 
 ## Open
 
-- The games were started, not played through; the iPhone build has not been made.
+- Neither game was played to its end; the iPhone build has not been made.

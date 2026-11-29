@@ -2,7 +2,7 @@
 
 Program 1 of [CHRONO CROSS: THE RADICAL DREAMERS EDITION](../0100AC20128AC000/README.md), packed with it, update 1.0.2 (v131072, `main` `7a54fb69872aa45a58e58e80f8672f9a`), SDK 13.3.0, NVN. Modules `main` and `sdk`. RomFS 7.5 GB: the PlayStation data under `data/cdrom` and `data/cdrom2`, the remaster's art under `data/hd`, Bink 2 movies (`data/movie/*.bk2`), fonts and `glslc` shaders.
 
-Tested on the Mac (Apple M3 Max): started from the selection screen; the soft reset (L + ZL + R + ZR + Plus + Minus) returns to it.
+Tested on the Mac (Apple M3 Max), a standard packed build (the NSP script from program 0, `--platform mac-app`, shader tables made at build time): started from the selection screen and played the playable intro and the first village, with several battles; a save made in play and loaded again. The soft reset (L + ZL + R + ZR + Plus + Minus) returns to the selection screen, which starts the game again.
 
 ## What it needs
 
@@ -16,4 +16,4 @@ The selection screen passes no launch parameter, so a run of this program alone 
 
 ## Open
 
-- Started, not played through.
+- Played through the intro and the first village only; later areas, the remaster's options and the movies past the opening are not checked.

@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """A Maxwell zero-gradient cubemap comparison must not read its result from an inactive quad lane."""
 import os
+from pathlib import Path
+import sys
 import unittest
 
-from test_dmsh_maxwell_ftz import EXIT, PT, RZ, code, sts
-import test_dmsh_storage_offset as storage
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from test_dmsh_maxwell_ftz import EXIT, PT, RZ, code, sts   # noqa: E402
+import test_dmsh_storage_offset as storage   # noqa: E402
 
 SAM = 0xe370000000000000
 RAM = 0xe380000000000000

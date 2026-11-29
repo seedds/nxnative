@@ -3,6 +3,7 @@
 
 import argparse
 from collections import Counter, defaultdict
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 import gzip
 import hashlib
@@ -166,7 +167,7 @@ def covered_versions(profile: Game, registered: dict[str, dict[str, str]]) -> se
     return versions
 
 
-def discover_local_profiles(games_dirs: list[Path] = ()) -> dict[str, list[Path]]:
+def discover_local_profiles(games_dirs: Sequence[Path] = ()) -> dict[str, list[Path]]:
     """Index local profile folders by title ID from DM_GAMES_DIR, REGRESS_GAMES, and --games-dir.
 
     Supports direct profile roots (<root>/<id>/game.tsv), single build or NSP folders
@@ -412,7 +413,7 @@ def compile_parser(work: Path) -> Path:
     return parser
 
 
-def plan(folder: Path, games_dirs: list[Path] = ()) -> ImportPlan:
+def plan(folder: Path, games_dirs: Sequence[Path] = ()) -> ImportPlan:
     captures: dict[str, list[Capture]] = defaultdict(list)
     files = sorted((p for p in folder.glob('*.tsv') if p.is_file()), key=lambda p: (p.stat().st_mtime_ns, p.name))
     if not files:
@@ -437,7 +438,7 @@ def plan(folder: Path, games_dirs: list[Path] = ()) -> ImportPlan:
     return result
 
 
-def plan_prune(games_dirs: list[Path] = (), only_games: set[str] | None = None) -> ImportPlan:
+def plan_prune(games_dirs: Sequence[Path] = (), only_games: set[str] | None = None) -> ImportPlan:
     profiles = sorted(d for d in GAMES.iterdir() if d.is_dir() and (d / 'game.tsv').is_file()
                       and (only_games is None or d.name.upper() in only_games))
     if only_games:

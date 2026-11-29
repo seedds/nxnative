@@ -504,6 +504,41 @@ class DeriveProfile(Base):
             g = nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
         self.assertEqual(g.get('stdalloc_cap'), '0x40000000')
 
+    def test_region_check_reads_unreal_region_site_from_fixups(self):
+        with (self.src / 'game.tsv').open('a') as f: f.write('mem_alias\t0xC8000000\n')
+        self.derive(); patched = self.tmp / 'work/patched_v65536'; key = patched.with_name(patched.name + '.key')
+        patched.mkdir(parents=True); key.write_text('a' * 64 + '\n')
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# UE_REGION_RET\t0x14394\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        row = ['# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+               '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n']
+        def boot(*args): (logs / 'region_check.log').write_text('>>> nnMain\n'); (logs / 'regions.tsv').write_text(row[0]); return 0
+        def run():
+            said, ok = [], []
+            with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot), \
+                 mock.patch.object(nsp, 'say', side_effect=said.append), mock.patch.object(nsp.PROG, 'end', side_effect=lambda *a, **kw: ok.append(kw.get('ok', True))):
+                nsp.region_check(REPO, self.ex, patched, self.tmp / 'work', {}, logs, game.Game(self.pdir))
+            return said, ok[-1]
+        said, ok = run()
+        self.assertTrue(ok, said)
+        self.assertFalse(any(m.startswith('[RED]') for m in said), said)
+        self.assertTrue(any("only by Unreal's engine region, which the host makes fit" in m for m in said), said)
+
+        # opened past the 2.81 GB the host gives it on the 3.12 GB alias region: stays red
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0xc0000000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'more than the 2.81 GB the host gives it' in m for m in said), said)
+
+        # without UE_REGION_RET in main.fixups.tsv, the 62 GB request stays red
+        (patched / 'main.fixups.tsv').write_text('# PATCH_OFF\t0x1000\n# BUILD_ID\t' + 'a' * 32 + '\n')
+        row[0] = ('# alias region 0x1000000000; offset\tsize\twho\tmapped\tfirst opened\tend\tvia\n'
+                  '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n')
+        said, ok = run()
+        self.assertFalse(ok, said)
+        self.assertTrue(any(m.startswith('[RED]') and 'takes 62.00 GB' in m for m in said), said)
+
     def test_provisional_run_invalidates_derivation(self):
         self.derive()
         key = nsp.derived_key(self.pdir)

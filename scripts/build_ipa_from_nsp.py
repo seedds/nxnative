@@ -2533,7 +2533,9 @@ def region_check(repo, d, patched, work, env, logs, g, mac_only=False):
     stopped = (f'the host stopped before the end of the check window (exit {rc})' if rc is not None and reached else
                f'the host stopped before nnMain (exit {rc})' if rc is not None else
                'the host never reached nnMain within the time limit' if not reached else None)
-    found, mac_stamp = pg.region_verdict(rows, alias, syms, REGION_CHECK_NNMAIN_SECS, have, mac_only=mac_only, stopped=stopped)
+    try: unreal = pg.unreal_region_sites((patched / 'main.fixups.tsv').read_text(errors='replace'))   # Unreal's engine region: the host sizes it on the iPhone layout
+    except OSError: unreal = set()
+    found, mac_stamp = pg.region_verdict(rows, alias, syms, REGION_CHECK_NNMAIN_SECS, have, mac_only=mac_only, stopped=stopped, host_sized=unreal)
     if not rows: how = 'no region table (the sdk has no region gates)' if rc is None or reached else f'the host stopped before nnMain (exit {rc})'
     elif not found: how = 'no address regions'
     else: how = found[-1][1]

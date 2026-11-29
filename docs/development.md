@@ -323,6 +323,12 @@ handed to the map for the analyzer's eyes (a `CF_CONSUMED` declaration under
 `__clang_analyzer__` in `nvn_mtl.m`), so code that leaves an object there needs
 no `NOLINT` for a leak.
 
+Both lint workflows compare a pull request's baseline against `HEAD^1`, the
+first parent of the merge commit GitHub checks out (with `fetch-depth: 2`),
+rather than fetching the moving base branch tip: if `main` shrinks its baseline
+while a job is queued, the older PR snapshot is not falsely flagged as growing
+it.
+
 Raising `LLVM_VERSION` takes a new baseline in the same change
 (`tidy --rebaseline`; `dm/tools/tests/test_lint_c.py` checks that the two name
 the same release).

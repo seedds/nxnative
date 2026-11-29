@@ -49,7 +49,7 @@ class ShaderProgress:
         done, total = payload.get('done'), payload.get('total')
         unit = payload.get('unit') or ('shaders' if step in ('cache check', 'compiling') else '')
         if step == 'cache check': note = f"{payload.get('cached', 0):,} cached"
-        elif step == 'compiling': note = f"{payload.get('misses', 0):,} not cached" if payload.get('misses') else ''
+        elif step == 'compiling': note = f"{payload.get('misses', 0):,} cache misses at start" if payload.get('misses') else ''
         elif payload.get('bytes'):
             size = payload['bytes']; note = f'{size / (2**30):.1f} GB' if size >= 2**30 else f'{size / (2**20):.1f} MB'
         else: note = payload.get('note') or ''

@@ -291,17 +291,25 @@ class Game:
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
             # the same inputs, so the comparison is of the chains alone
             src = REPO / 'dm/games' / self.id
+        # A derived profile made for installed DLC (build_ipa_from_nsp.py derive_profile, shader_only) links its patches.py to the checkout's profile, the registered builds' cuts,
+        # which patch_nso.py counts once with the repository's (realpath). A copy of the link is a second file claiming the same builds (the rewrite stopped: Donkey Kong Bananza),
+        # and it holds the checkout's cuts, not the revision's. The copy links the revision tree's own file instead, or has none when the revision's profile has none
+        linked = self.derived and (src / 'patches.py').is_symlink()
+        own = tree.path / 'dm/games' / self.id / 'patches.py'
         extra = []
         if getattr(self, 'kind', None) == 'nvn' and not (src / 'shader_map.tsv').is_file():
-            own = self.build / 'profile' / self.id
-            if (own / 'shader_map.tsv').is_file():
-                extra = [own / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (own / n).is_file()]
+            built = self.build / 'profile' / self.id
+            if (built / 'shader_map.tsv').is_file():
+                extra = [built / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (built / n).is_file()]
             else:
                 # An older build needs this revision's reader to generate the tables in dst.
                 extra = tool_inputs.shader_split_files(tree.path)
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        files = sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED and not (linked and p.name == 'patches.py'))   # validated.tsv records a result about the profile, it is not an input of it
+        key = digest(files + ([own] if linked and own.is_file() else []) + extra)[:16]
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
+        if not (dst / 'game.tsv').is_file():
+            shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED, *(['patches.py'] if linked else [])))
+            if linked and own.is_file(): (dst / 'patches.py').symlink_to(own)
         if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
 

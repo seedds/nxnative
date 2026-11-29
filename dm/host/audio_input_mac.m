@@ -81,10 +81,52 @@ static AudioDeviceID selected_input_device(int *uses_default, int *fell_back) {
     return default_input_device();
 }
 
+static int device_channels(AudioDeviceID device, double *rate, int *channels) {
+    if (device == kAudioObjectUnknown) return 0;
+    AudioObjectPropertyAddress address = { kAudioDevicePropertyStreamConfiguration, kAudioDevicePropertyScopeInput, kAudioObjectPropertyElementMain };
+    UInt32 size = 0;
+    if (AudioObjectGetPropertyDataSize(device, &address, 0, NULL, &size) != noErr || !size) return 0;
+    AudioBufferList *list = malloc(size);
+    if (!list) return 0;
+    int count = 0;
+    if (AudioObjectGetPropertyData(device, &address, 0, NULL, &size, list) == noErr)
+        for (UInt32 i = 0; i < list->mNumberBuffers; i++) count += (int)list->mBuffers[i].mNumberChannels;
+    free(list);
+    if (!count) return 0;
+    double nominal = 0.0; size = sizeof nominal;
+    AudioObjectPropertyAddress rate_address = { kAudioDevicePropertyNominalSampleRate, kAudioObjectPropertyScopeGlobal, kAudioObjectPropertyElementMain };
+    if (AudioObjectGetPropertyData(device, &rate_address, 0, NULL, &size, &nominal) != noErr) nominal = 0.0;
+    if (channels) *channels = count;
+    if (rate) *rate = nominal;
+    return 1;
+}
+
 int dm_audio_input_platform_device_available(void) {
-    if (AVAudioApplication.sharedInstance.recordPermission != AVAudioApplicationRecordPermissionGranted) return 0;
     int uses_default, fell_back;
     return selected_input_device(&uses_default, &fell_back) != kAudioObjectUnknown;
+}
+
+// macOS asks the user once per app: allow "nxnative" under System Settings > Privacy & Security > Microphone.
+// The first Start while macOS reports "undetermined" posts the system prompt; until the user allows it, prepare
+// fails and the log says why. A game that asks for capture once at boot needs a restart after allowing.
+static _Atomic int g_permission_asked, g_permission_denied_logged;
+
+static int input_permission(void) {
+    AVAudioApplicationRecordPermission permission = AVAudioApplication.sharedInstance.recordPermission;
+    if (permission == AVAudioApplicationRecordPermissionGranted) return 1;
+    if (permission == AVAudioApplicationRecordPermissionDenied) {
+        if (!atomic_exchange_explicit(&g_permission_denied_logged, 1, memory_order_relaxed))
+            LOG("[RED] audio input: macOS refuses microphone access to this app; capture stays silent. Allow nxnative under System Settings > Privacy & Security > Microphone, then restart the game");
+        return 0;
+    }
+    if (!atomic_exchange_explicit(&g_permission_asked, 1, memory_order_relaxed)) {
+        LOG("audio input: asking macOS for microphone access (first capture). Allow nxnative under System Settings > Privacy & Security > Microphone; a game that asks for capture only at boot needs a restart after allowing");
+        [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+            if (granted) LOG("audio input: macOS granted microphone access; capture starts on the next Start");
+            else LOG("[RED] audio input: macOS denied microphone access; allow nxnative under System Settings > Privacy & Security > Microphone, then restart the game");
+        }];
+    }
+    return 0;
 }
 
 int dm_audio_input_platform_failed(void) { return atomic_load_explicit(&g_input.failed, memory_order_acquire); }
@@ -170,7 +212,7 @@ static int input_prepare_locked(void) {
     if (atomic_load_explicit(&g_input.failed, memory_order_acquire)) return 0;
     int uses_default = 0, fell_back = 0;
     AudioDeviceID device = selected_input_device(&uses_default, &fell_back);
-    if (device == kAudioObjectUnknown || AVAudioApplication.sharedInstance.recordPermission != AVAudioApplicationRecordPermissionGranted) return 0;
+    if (device == kAudioObjectUnknown || !input_permission()) return 0;
     dm_ds_usb_mic_enable(device);   // a DualSense over USB: its built-in mic selected and unmuted first
     if (fell_back) fprintf(stderr, "[dm] audio input: selected UID is unavailable; falling back to the system default input\n");
     AudioComponentDescription desc = { kAudioUnitType_Output, kAudioUnitSubType_HALOutput, kAudioUnitManufacturer_Apple, 0, 0 };
@@ -269,10 +311,24 @@ void dm_audio_input_platform_close(void) {
 }
 
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels) {
+    char n[0x100] = "unknown", u[0x100] = "unknown";
+    double rate = 0.0; int count = 0;
     pthread_mutex_lock(&g_input_lock);
-    if (name) strlcpy(name, g_input.name[0] ? g_input.name : "unknown", 0x100);
-    if (uid) strlcpy(uid, g_input.uid[0] ? g_input.uid : "unknown", 0x100);
-    if (sample_rate) *sample_rate = g_input.format.mSampleRate;
-    if (channels) *channels = g_input.channel_count;
+    if (g_input.name[0]) strlcpy(n, g_input.name, sizeof n);
+    if (g_input.uid[0]) strlcpy(u, g_input.uid, sizeof u);
+    rate = g_input.format.mSampleRate;
+    count = g_input.channel_count;
     pthread_mutex_unlock(&g_input_lock);
+    if (!count) {   // no unit open yet (a device is listed before the first Start): ask the device itself
+        int uses_default, fell_back;
+        AudioDeviceID device = selected_input_device(&uses_default, &fell_back);
+        char device_name[0x100];
+        if (device_string(device, kAudioObjectPropertyName, device_name)) strlcpy(n, device_name, sizeof n);
+        if (device_string(device, kAudioDevicePropertyDeviceUID, device_name)) strlcpy(u, device_name, sizeof u);
+        device_channels(device, &rate, &count);
+    }
+    if (name) strlcpy(name, n, 0x100);
+    if (uid) strlcpy(uid, u, 0x100);
+    if (sample_rate) *sample_rate = rate;
+    if (channels) *channels = count;
 }

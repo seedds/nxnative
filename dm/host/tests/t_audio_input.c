@@ -129,11 +129,11 @@ static void test_rollover(void) {
     dm_audio_input_close(s);
 }
 
-static void test_opt_in_and_start_failure(void) {
+static void test_opt_out_and_start_failure(void) {
     unsetenv("DM_MIC");
-    assert(!dm_audio_input_available() && !dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 8));
+    assert(dm_audio_input_available());   // a device present: the microphone is on by default
     assert(setenv("DM_MIC", "0", 1) == 0);
-    assert(!dm_audio_input_available());
+    assert(!dm_audio_input_available() && !dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 8));   // DM_MIC=0: the pre-microphone host
     assert(setenv("DM_MIC", "1", 1) == 0);
     device_available = 0;
     assert(!dm_audio_input_available() && !dm_audio_input_open(DM_AUDIO_INPUT_PCM16, 1, 48000, 8));
@@ -196,8 +196,8 @@ int main(void) {
     test_conversion_and_gain();
     test_microphone_gain_preserves_headroom();
     test_rollover();
-    test_opt_in_and_start_failure();
+    test_opt_out_and_start_failure();
     test_route_recovery();
-    puts("audio input queues, rollover, conversion, opt-in and route recovery: PASS");
+    puts("audio input queues, rollover, conversion, opt-out and route recovery: PASS");
     return 0;
 }

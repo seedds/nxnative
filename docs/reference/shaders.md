@@ -1710,7 +1710,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** NVN2 compute places texture handles in a per-shader c0 layout. Fixed reads already pass through `AMapC0` into the canonical c2 driver tables, but an indexed LDC keeps its native bank and byte offset. `BindlessToArray` turned that read into an array of a game's uniform-buffer handles instead; native c0 has no such uniform slot.
 - **Fix:** when the texture-array pass finds an indexed native compute c0 sampled-texture handle, it uses the control section's existing `QueryAmpereComputeC0Layout` metadata to map the recovered index into the canonical c2 combined or separate-texture table. A fixed separate sampler keeps its own c2 word. Reflection and replay then use their existing driver-table array path. Storage images, other constant-buffer banks and shaders without an NVN2 compute layout retain their previous lowering.
 - **Check:** `test_dmsh_nvn2_buffers.py` covers indexed combined handles and separate textures ORed with a fixed sampler; both declare c2 resources and retain no c0 read. The before/after shader-source comparison and rendered result are in the game's note.
-- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md).
+- **Found on:** [Fast Fusion](../../dm/games/040041E0212AE000/README.md); also resolves `3032440e5027bbe5` (`cp_t2d_cb0_0`, `shader/audience/audience_compute`) in [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md) ([issue #1246](https://github.com/seedds/nxnative/issues/1246)).
 
 ### Threadgroup stores in warp-synchronous code
 

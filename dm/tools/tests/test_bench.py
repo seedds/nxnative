@@ -55,7 +55,7 @@ class Bench(unittest.TestCase):
             for name, r in rs.items(): self.assertTrue(r['keys'] and r['secs'] > 0 and r['from'] >= 0, f'{t}: {name}')
 
     def test_optional_metrics_across_runs(self):
-        runs = [{'frames': 2, 'fps': 60, 'gpu_p50': None}, {'frames': 2, 'fps': 58, 'gpu_p50': 7, 'game_speed': 1.0},
+        runs = [{'frames': 2, 'fps': 1, 'host_failed': True}, {'frames': 2, 'fps': 60, 'gpu_p50': None}, {'frames': 2, 'fps': 58, 'gpu_p50': 7, 'game_speed': 1.0},
                 {'frames': 2, 'fps': 62, 'gpu_p50': 9}, {'frames': 0, 'fps': 1, 'game_speed': 0.1}]
         for order in (runs, list(reversed(runs))):
             row = bench.table({'base': order}, ['fps', 'gpu_p50', 'game_speed', 'missing']).splitlines()[-1]
@@ -102,6 +102,13 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
                     self.assertEqual(results['results']['base'][0]['frames'], 1)
                     self.assertTrue((root / 'relative-results/results.md').is_file())
                     self.assertEqual((build / 'run/save/sentinel').read_text(), 'original')
+                with host.open('a') as f: f.write('raise SystemExit(70)\n')   # a host that crashes after writing a frame
+                with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'failed-results', '--runs', '1', '--no-hud', '--variant', variant + ',pso=off']), \
+                     mock.patch.object(bench, 'routes', return_value={'test': route}), contextlib.redirect_stdout(io.StringIO()):
+                    with self.assertRaises(SystemExit) as ex: bench.main()
+                self.assertEqual(ex.exception.code, 1)
+                failed = json.loads((root / 'failed-results/results.json').read_text())['results']['base'][0]
+                self.assertEqual((failed['frames'], failed['host_exit'], failed['host_failed']), (1, 70, True))
             finally:
                 os.chdir(cwd)
 

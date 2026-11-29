@@ -4,7 +4,7 @@
 # Variants run the same route with other settings, in turn and repeated, so two hosts or two sets of switches compare under the same load; a screenshot after the measurement
 # window of every run shows whether a variant changes the picture without stalling a measured frame.
 # Usage: python3 scripts/bench.py <id>_build folder [options]   (the folder the NSP script made with --platform mac: tools/dmhost, the rewritten modules, the extracted RomFS,
-#   shader/cache and font; the game's title ID is the folder name's start). -h lists the options. Exit code 0 when every run gave frames, 1 otherwise, 130 when interrupted,
+#   shader/cache and font; the game's title ID is the folder name's start). -h lists the options. Exit code 0 when every run gave frames and its host did not exit with an error before the window ended, 1 otherwise, 130 when interrupted,
 #   143 when stopped by SIGTERM (either way the running host is stopped first and --lock released).
 #   --route <name>: a route of the game's profile (dm/games/<id>/bench.tsv); the first one by default. --save <folder>: the save the route starts from (default <id>_build/run/save);
 #   each run gets a copy, the folder itself is not changed. --variant 'label:KEY=VALUE,KEY=VALUE': a variant (repeatable; KEY host=<path> runs another host binary, msl=<folder>
@@ -163,7 +163,7 @@ def run_one(a, gid, build, var, route, out, lock):
     # Readback/PNG capture can stall a frame and change adaptive pacing. Keep the
     # default visual proof after the timing window, before the two-second exit tail.
     shots = sorted(a.shots) if a.shots else [route['from'] + route['secs'] + 0.5]
-    p = None
+    p = None; stopped = False
     with hold_lock(lock):
         try:
             with open(out / 'log.txt', 'w') as log, _defer_stops():
@@ -175,6 +175,7 @@ def run_one(a, gid, build, var, route, out, lock):
                     with open(out / 'ctl', 'a') as c: c.write(f'shot {out}/shot_{int(shots.pop(0))}s.png\n')
                 time.sleep(0.2)
         finally:
+            stopped = p is not None and p.poll() is None
             stop_host(p)
     budget = 1000.0 / (a.fps or 60)
     tsv_path = out / 'frames.tsv'
@@ -184,6 +185,8 @@ def run_one(a, gid, build, var, route, out, lock):
     m = re.findall(r'frame step: game time [\d.]+ s in [\d.]+ s \(([\d.]+) of real time\)', log_text)
     if m: s['game_speed'] = float(m[-1])
     s['red_lines'] = sum(1 for ln in log_text.splitlines() if '[RED]' in ln)
+    # A host that exited by itself with an error crashed mid-route: its frames are kept in results.json but left out of the medians
+    s['host_exit'] = p.returncode; s['host_failed'] = not stopped and p.returncode != 0
     return s
 
 
@@ -266,7 +269,7 @@ def table(results, keys):
     head = ['variant', 'runs'] + keys
     rows = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
     for label, rs in results.items():
-        ok = [r for r in rs if r.get('frames')]
+        ok = [r for r in rs if r.get('frames') and not r.get('host_failed')]
         def cell(k):
             values = [r[k] for r in ok if r.get(k) is not None]
             if not values: return '–'
@@ -335,6 +338,7 @@ def run_benchmark():
             d = out / f'{label}-{i + 1}'
             s = run_one(a, gid, build, var, route, d, lock); results[label].append(s)
             sub_note = f', sub {s["sub_cpu_p50"]} ms ({s["sub_us_draw"]} us/draw)' if s.get('sub_us_draw') is not None else ''
+            if s['host_failed']: print(f'  {label} run {i + 1}: host exited with {s["host_exit"]} (see {d / "log.txt"})', flush=True); continue
             print(f'  {label} run {i + 1}: ' + (f'{s["fps"]} fps, frame p50 {s["frame_p50"]} / p99 {s["frame_p99"]} / max {s["frame_max"]} ms, GPU p50 {s["gpu_p50"]} ms{sub_note}' if s.get('frames') else f'no frames (see {d / "log.txt"})'), flush=True)
     keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95']
     sub_keys = ['draws_p50', 'sub_cpu_p50', 'sub_us_draw', 'sub_minstr_p50', 'sub_kinstr_draw']
@@ -344,7 +348,7 @@ def run_benchmark():
           f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times\n\n' + table(results, keys) + '\n')
     (out / 'results.md').write_text(md); (out / 'results.json').write_text(json.dumps({'game': gid, 'route': a.route, **{k: v for k, v in vars(a).items() if k != 'build' and k != 'save'}, 'save': str(a.save), 'variants': variants, 'results': results}, indent=1, default=str))
     print('\n' + md)
-    sys.exit(0 if all(r.get('frames') for rs_ in results.values() for r in rs_) else 1)
+    sys.exit(0 if all(r.get('frames') and not r['host_failed'] for rs_ in results.values() for r in rs_) else 1)
 
 
 if __name__ == '__main__':

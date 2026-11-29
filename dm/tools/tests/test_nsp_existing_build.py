@@ -64,6 +64,10 @@ class ExistingBuild(unittest.TestCase):
         self.assertEqual(picks[f'v{VER - 65536}'], (None, older))
         self.assertEqual(picks[f'v{VER}'], (None, self.game))
 
+    def test_uses_the_profile_name_when_the_extraction_has_no_control_name(self):
+        self.assertEqual(nsp.extracted_app_name('', '', self.game, self.game, 'Profile Game'), 'Profile Game')
+        self.assertEqual(nsp.extracted_app_name('Command Line', '', self.game, self.game, 'Profile Game'), 'Command Line')
+
     def test_rejects_an_invalid_or_mixed_build_folder(self):
         (self.game / 'RomFS.img').write_bytes(b'not an image')
         self.assertFalse(nsp.existing_build_folder(self.build))

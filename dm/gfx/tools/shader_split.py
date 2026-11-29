@@ -3222,7 +3222,8 @@ def raw_shaders(d, label, known=()):
     """Control sections in main that are in no GLSLC output and no BNSH file: a shader compiled offline whose control section and code area the code hands to nvnShaderData itself (Advance Wars 1+2:
     Re-Boot Camp, Unity 2020.2 with Bink 2: the movie player's 32: 2 vertex, 22 pixel and 8 compute shaders; without them its movies drew white). Most are 0x20-byte records in data {code area
     pointer, control section pointer, u32 code length, u32 control length} (two tables, main+0x49eae50 and +0x49fb5c0), found as two relocated slots, the second pointing at the control section and
-    the first at a code area of the length its control +0x704 gives. The rest the code uses by address (main+0x1546b4c, +0x1547efc): adrp + add to the control section and to a code area it copies
+    the first at a code area of the length its control +0x704 gives. Tomodachi Life's 0x28-byte records put the control pointer first, then the headed code pointer, a zero word, and the two
+    lengths as u64s. The rest the code uses by address (main+0x1546b4c, +0x1547efc): adrp + add to the control section and to a code area it copies
     from, which lies right after the control section's own length (control +0x20, at 16-byte alignment) or right before it. Only a code area the code builds the address of is taken: both neighbours
     can look right, so the one whose address the code builds nearest to the control section's (within 1 KB) is taken: main+0x4a2c670 is a compute shader whose code is the 0x100 bytes before it (adds 0x20 apart,
     main+0x1548014 / +0x1548034); after it lies another vertex shader's code area, whose first 0x100 bytes pass the header and length checks, and that area is the vertex shader main+0x4a2d290 takes from
@@ -3253,7 +3254,14 @@ def raw_shaders(d, label, known=()):
     if not ctls: return []
     rel, code_of, cset = rel_targets(d), {}, set(ctls)
     for s, c in rel.items():
-        if c in cset and s - 8 in rel and c not in code_of and struct.unpack_from('<I', d, s + 8)[0] == struct.unpack_from('<I', d, c + 0x704)[0]: code_of[c] = rel[s - 8]
+        if c not in cset or c in code_of: continue
+        n = struct.unpack_from('<I', d, c + 0x704)[0]
+        if s - 8 in rel and s + 0xc <= len(d) and struct.unpack_from('<I', d, s + 8)[0] == n:
+            code_of[c] = rel[s - 8]
+        elif s + 0x28 <= len(d) and (k := rel.get(s + 8)) is not None and k >= 0 and d[k:k + 4] in (GFX_MAGIC, CS_MAGIC):
+            nctl = struct.unpack_from('<I', d, c + 0x20)[0]
+            if struct.unpack_from('<3Q', d, s + 0x10) == (0, nctl, n):
+                code_of[c] = k
     built = adrp_targets(d, min(ctls) - 0x100000, max(ctls) + 0x100000) if any(c not in code_of for c in ctls) else {}
     targets = set(rel.values())
     out, prev_end = [], 0

@@ -584,6 +584,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the reader (`raw_shaders`) takes them. Both neighbours can pass the header and length checks, so it takes only a code area the code builds the address of, the nearest one to the control section's.
 - **Found on:** [Advance Wars 1+2: Re-Boot Camp](../../dm/games/0100300012F2A000/README.md) (Unity 2020.2 with Bink 2's Unity plugin). Of 25 `main`s on hand no other has such control sections.
 
+### Control-first shader descriptors in main
+
+- **Symptom:** The shader split prints `[RED] main control section @…: no code area` and the extracted compute shader `c5ff159bbb4de612` fails in `Decoder.FillBlock` with `IndexOutOfRangeException`.
+- **Cause:** The 0x28-byte descriptor stores relocated pointers to the control section and headed code area, followed by a zero u64 and the control and code lengths as u64s. The older descriptor reader expected the code pointer before the control pointer. For the control at `main+0x2680978`, adjacency took nearby shifted bytes at `main+0x2680778`. The descriptor at `main+0x3007108` points to the correct code at `main+0x2669d74`.
+- **Fix:** `raw_shaders` follows the two relocations when the code has a shader header and both descriptor lengths agree with the control section. The reader checks that the code fits and matches its stage before exporting it.
+- **Found on:** [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md) 1.0.2. The reader corrects one compute record and recovers 14 skipped records. The before-and-after comparison returned identical records and diagnostics on 33 other local module images.
+- **Check:** `test_split_adjacent.py` exercises the relocated descriptor with a plausible neighbouring compute stream and verifies that a descriptor with a mismatched length leaves the adjacency fallback in effect.
+
 ### SNVN program records in Retro Studios' RFRM forms
 
 - **Symptom:** the provisional split finds only `main`'s 294 GLSLC outputs; the 3D scene and the title logo are magenta, with `[RED] shader … is not in the shader map` lines; or the NSP script stops at the shader split with `ADIR of 13 entries in 0x30c bytes, neither 36 nor 52 bytes each` for every pack and `the shader split found no shaders in main or the RomFS` (Metroid Prime 4: Beyond); or `[RED] the split shader tables differ from game profile 0100C1F0051B6000's` on supported Tropical Freeze 1.0.2 after the reader began accepting previously skipped records.

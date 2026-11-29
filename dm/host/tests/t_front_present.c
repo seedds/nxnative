@@ -1,5 +1,5 @@
 // Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821), the screen's mode in fullscreen, the Display mode, the picture shape
-// "auto" resolves to and the picture's rectangle in the view.
+// "auto" resolves to, the picture's rectangle in the view and the window's size for its shape.
 #include "../front_mac_present.h"
 #include <math.h>
 #include <stdio.h>
@@ -138,6 +138,51 @@ int main(void) {
     CHECK(r[1] == 0 && r[3] == 1080 && fabs(r[2] - 1661.538461538) < 1e-6 && fabs(r[0] - (1920 - r[2]) / 2) < 1e-9, "1920x1248 on a 16:9 view -> bars at the sides");
     front_mac_picture_rect(1280, 720, 16.0 / 9, r);
     CHECK(r[0] == 0 && r[1] == 0 && r[2] == 1280 && r[3] == 720, "16:9 in a 16:9 window -> the whole view");
+
+    // The window's content size: 1280 wide with the picture's height, fitted with its shape into the visible frame's content area. A 16-inch MacBook Pro's is about
+    // 1728x1051 points (1117 less the menu bar and the title bar)
+    double cs[2];
+    front_mac_window_size(1280, 0, 0, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 720, "no taller shape -> 1280x720");
+    front_mac_window_size(1280, 1920, 1080, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 720, "16:9 -> 1280x720");
+    front_mac_window_size(1280, 1920, 1080, 800, 500, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 720, "16:9 on a small screen -> 1280x720, AppKit places it");
+    front_mac_window_size(1280, 1920, 1248, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 832 && cs[0] * 1248 == cs[1] * 1920, "1920x1248 -> 1280x832, the picture's shape exactly");
+    front_mac_window_size(1280, 1920, 1200, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 800, "1920x1200 -> 1280x800");
+    front_mac_window_size(1280, 1920, 1344, 0, 0, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 896, "1920x1344 without a screen -> 1280x896");
+    front_mac_window_size(1280, 1920, 1344, 1366, 700, cs);
+    CHECK(cs[0] == 1000 && cs[1] == 700 && cs[0] * 1344 == cs[1] * 1920, "1920x1344 on a short screen -> 1000x700, the shape kept");
+    front_mac_window_size(1280, 1920, 1248, 1000, 900, cs);
+    CHECK(cs[0] == 1000 && cs[1] == 650, "1920x1248 on a narrow screen -> 1000x650");
+    front_mac_window_size(1280, 1920, 1248, 1280, 749, cs);
+    CHECK(cs[1] == 749 && cs[0] <= 1280 && fabs((cs[0] / cs[1]) / (1920.0 / 1248) - 1) < 0.001, "1920x1248 on a 1280x800 screen -> 749 high, within 0.1 % of the shape");
+    front_mac_picture_rect(cs[0], cs[1], 1920.0 / 1248, r);
+    CHECK(r[0] == 0 && r[1] == 0 && r[2] == cs[0] && r[3] == cs[1], "that window -> the picture fills it");
+    // Zero, negative and odd sizes: each side a whole point and at least 1
+    front_mac_window_size(1280, -1920, 1248, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 720, "negative picture width -> 1280x720");
+    front_mac_window_size(1280, 1920, -1248, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 720, "negative picture height -> 1280x720");
+    front_mac_window_size(1280, 1920, 1248, -5, -5, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 832, "negative visible frame -> no limit, 1280x832");
+    front_mac_window_size(1280, 1920, 1248, 0, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 832, "zero visible width -> no limit, 1280x832");
+    front_mac_window_size(0, 1920, 1248, 0, 0, cs);
+    CHECK(cs[0] == 1 && cs[1] == 1, "zero width -> 1x1");
+    front_mac_window_size(-10, 0, 0, 0, 0, cs);
+    CHECK(cs[0] == 1 && cs[1] == 1, "negative width, 16:9 -> 1x1");
+    front_mac_window_size(1280, 1920, 800, 1728, 1051, cs);
+    CHECK(cs[0] == 1280 && cs[1] == 533, "1920x800, wider than 16:9 -> 1280x533, a whole point");
+    front_mac_window_size(1280, 1920, 800, 1000, 900, cs);
+    CHECK(cs[0] == 1000 && cs[1] == 416, "1920x800 on a narrow screen -> 1000x416");
+    front_mac_window_size(1280, 1920, 1248, 3, 2, cs);
+    CHECK(cs[0] == 3 && cs[1] == 1, "a visible frame of 3x2 points -> 3x1");
+    front_mac_window_size(1280, 1920, 1248, 0.5, 0.5, cs);
+    CHECK(cs[0] == 1 && cs[1] == 1, "a visible frame under a point -> 1x1");
 
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;

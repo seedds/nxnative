@@ -2273,7 +2273,7 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 
 // Picture shape "auto" (front.h front_env_resolve; the settings window's Match screen): the shape of the area the Display mode covers on the screen the window opens on,
 // start_screen (front_mac_auto_shape): the whole frame over the whole screen, the frame below the camera housing in the Space, 16:9 in a
-// window. The state page takes the shape once (main.c dm_fps_state_apply), so a window left with ⌃⌘F keeps the taller picture, with bars at its sides
+// window. The state page takes the shape once (main.c dm_fps_state_apply), so a window left with ⌃⌘F keeps the taller picture, and front_run gives the window its shape
 void front_env_resolve(void) {
     const char *a = getenv("DM_SCREEN_ASPECT");
     if (!getenv("DM_WINDOW") || !a || strcmp(a, "auto")) return;
@@ -2289,6 +2289,15 @@ void front_env_resolve(void) {
         LOG("front end: picture shape auto: screen '%s' %.0fx%.0f points, camera housing %.0f points, %s (%.3f:1) → DM_SCREEN_ASPECT=%s",
             s ? s.localizedName.UTF8String : "none", f.width, f.height, inset, names[mode], r, v);
     }
+}
+
+// The picture the host renders, in pixels (loader.c dm_fps_state_apply, which runs before front_run): 1920 wide and the state page's output height (+0x48), which the loader
+// writes only for a taller DM_SCREEN_ASPECT on a build that declares the SCREEN_ASPECT capability (screen_shape.h); 0 x 0 for 16:9, which every other build and every
+// build without the page renders
+static void picture_output(double *w, double *h) {
+    uint32_t oh = 0;
+    if (dm_fps_state) memcpy(&oh, dm_fps_state + 0x48, sizeof oh);
+    *w = oh ? 1920 : 0; *h = oh;
 }
 
 void front_run(void (*guest)(void)) {
@@ -2313,7 +2322,14 @@ void front_run(void (*guest)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSRect r = NSMakeRect(0, 0, 1280, 720);
+        // The content takes the shape of the picture the host renders, so the window shows no bars beside it. It is sized before the window exists because the frame
+        // saved for the whole screen (whole_screen_set) and the one AppKit restores on leaving the Space are this one
+        double pw, ph; picture_output(&pw, &ph);
+        NSScreen *home = start_screen();
+        NSSize vis = home ? [NSWindow contentRectForFrameRect:home.visibleFrame styleMask:k_win_style].size : NSZeroSize;
+        double cs[2]; front_mac_window_size(1280, pw, ph, vis.width, vis.height, cs);
+        NSRect r = NSMakeRect(0, 0, cs[0], cs[1]);
+        if (ph) LOG("front end: window %.0fx%.0f points for the %.0fx%.0f picture", cs[0], cs[1], pw, ph);
         NSWindow *win = [[DmGameWindow alloc] initWithContentRect:r styleMask:k_win_style backing:NSBackingStoreBuffered defer:NO];
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
         win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)

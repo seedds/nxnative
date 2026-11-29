@@ -106,6 +106,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_front_input
 	$(B)/t_input_map
 	$(B)/t_front_present
+	$(B)/t_screen_shape
 	$(B)/t_front_hdr
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	$(B)/t_fs_archive
@@ -446,6 +447,10 @@ $(B)/t_input_map: t_input_map.c ../input_map.h ../dm_input.h | $(B)
 run: $(B)/t_front_present
 $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_present.c
+# The screen shape DM_SCREEN_ASPECT gives a build, with and without the SCREEN_ASPECT capability (screen_shape.h, loader.c dm_fps_state_apply).
+run: $(B)/t_screen_shape
+$(B)/t_screen_shape: t_screen_shape.c ../screen_shape.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_screen_shape.c
 # Apple CAMetalLayer SDR <-> HDR color-space round trip (front_hdr_apple.h).
 run: $(B)/t_front_hdr
 $(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h | $(B)
@@ -687,5 +692,5 @@ coverage:
 	rm -rf $(B)/cov/prof
 	LLVM_PROFILE_FILE="$(call cov_profile,$(B)/cov)" $(MAKE) -i B=$(B)/cov SAN="$(COV_FLAGS)" run
 	@$(call cov_export,$(B)/cov)
-# loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put)
-$(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h
+# loader.c includes the frame step's header (FSTEP_UNIT_OFF, nvn_fstep_target_put) and the screen shape's (dm_screen_shape)
+$(B)/t_symbols $(B)/t_nro: ../../gfx/nvn/nvn_fstep.h ../screen_shape.h

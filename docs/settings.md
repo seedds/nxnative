@@ -128,7 +128,7 @@ Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizo
 - **iPhone Duo screen (1.43:1)**: the Duo's own shape, 1920x1344.
 - **16:9** is the Switch's picture, the default on a Mac.
 
-The shape is chosen when the game starts: a game started in fullscreen keeps its taller picture in a window, with black bars at the sides. The taller picture has more pixels (about a quarter more at 1.43:1), so it runs a little slower and warmer.
+The shape is chosen when the game starts. On a Mac the window takes the picture's shape, so a game started in fullscreen keeps its taller picture in a window of that shape, without black bars. The taller picture has more pixels (about a quarter more at 1.43:1), so it runs a little slower and warmer.
 
 ### Rotation
 

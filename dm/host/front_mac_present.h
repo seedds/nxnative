@@ -1,5 +1,5 @@
 // Mac presentation and window policies (front_mac.m): the layer's opacity (GitHub issue #1821), the screen's mode in fullscreen, DM_WINDOW_TOP/DM_FULLSCREEN interaction,
-// the Display mode, the picture shape "auto" resolves to and the picture's rectangle in the view (below).
+// the Display mode, the picture shape "auto" resolves to, the picture's rectangle in the view and the window's size for its shape (below).
 // On M4 Pro / M5 Pro Macs, macOS Direct-to-Display scanout of an opaque fullscreen CAMetalLayer on a mirrored HDMI
 // display flickers a purple/pink horizontal band across the top of the picture. Setting CAMetalLayer.opaque = NO opts
 // the layer out of Direct-to-Display into WindowServer compositing while keeping native fullscreen.
@@ -113,4 +113,21 @@ static inline void front_mac_picture_rect(double vw, double vh, double aspect, d
         else h = vw / aspect;              // bars above and below
     }
     r[0] = (vw - w) / 2; r[1] = (vh - h) / 2; r[2] = w; r[3] = h;
+}
+
+// The window's content size in points (front_mac.m front_run) for the picture of pw x ph pixels the host renders (loader.c dm_fps_state_apply; 0 x 0 or a size that is not
+// positive: 16:9): w0 wide with the picture's height rounded to the nearest point, so the window shows it without bars. A picture of another shape than 16:9 that does not fit
+// the content area of the screen's visible frame (vw x vh points; 0 or less: no limit) is shrunk to it: the limiting side takes the frame's size rounded down, the other its
+// share of it rounded down, so the content is under a point off the picture's shape on that side (under 1 % for a side of 100 points or more, where the present fills the
+// view). 16:9 is w0 x w0 * 9 / 16 on any screen, left to AppKit's placement. Each side is at least 1 point
+static inline void front_mac_window_size(double w0, double pw, double ph, double vw, double vh, double out[2]) {
+    double w = fmax(1, w0), h = w * 9 / 16;
+    if (pw > 0 && ph > 0 && pw * 9 != ph * 16) {
+        h = fmax(1, round(w * ph / pw));
+        if (vw > 0 && vh > 0 && (w > vw || h > vh)) {
+            if (vw / w < vh / h) { w = fmax(1, floor(vw)); h = floor(w * ph / pw); }
+            else { h = fmax(1, floor(vh)); w = floor(h * pw / ph); }
+        }
+    }
+    out[0] = fmax(1, w); out[1] = fmax(1, h);
 }

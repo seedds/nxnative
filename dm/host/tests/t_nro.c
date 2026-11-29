@@ -50,6 +50,36 @@ static void fps_variable(void) {
     puts("elapsed-time clock requires a matching build and explicit opt-in at 60 fps: OK");
 }
 
+// Screen shape (loader.c, compiled here): DM_SCREEN_ASPECT=1.6 gives the page its output height (+0x48, 1200) only for a build whose fixups table declares the SCREEN_ASPECT
+// capability; without it the page stays 16:9 (0), so the present and the Mac window (front_mac.m picture_output) keep 16:9
+static uint32_t page_height(const uint8_t *page) { uint32_t h; memcpy(&h, page + 0x48, 4); return h; }
+static void screen_aspect_gate(void) {
+    const char *was = getenv("DM_SCREEN_ASPECT"); char *saved = was ? strdup(was) : NULL;
+    unsetenv("DM_FPS_TARGET"); unsetenv("DM_RENDER_SCALE"); unsetenv("DM_DYNAMIC_RESOLUTION"); setenv("DM_SCREEN_ASPECT", "1.6", 1);
+    for (int declared = 0; declared <= 1; declared++) {
+        char dir[] = "/tmp/dm_screen_aspect_XXXXXX";
+        assert(mkdtemp(dir));
+        char path[256]; snprintf(path, sizeof path, "%s/test.fixups.tsv", dir);
+        FILE *f = fopen(path, "w"); assert(f);
+        fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n"
+              "# TEXT_END\t0x4000\n# RO_OFF\t0x4000\n# DATA_OFF\t0x4000\n"
+              "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n", f);
+        if (declared) fputs("# SCREEN_ASPECT\t1\n", f);   // as patch_nso.py writes a capability
+        fclose(f);
+        module_t m = {0}; strcpy(m.name, "test");
+        read_layout(&m, dir);
+        unlink(path); rmdir(dir);
+        assert(m.screen_aspect == declared);
+        _Alignas(8) uint8_t page[0x100] = {0};   // the page as the module's first bytes: +0x48 to +0x9c are written
+        m.base = page; m.size = sizeof page; m.key_page_off = m.key_page_size = m.fps_state_off = 0;
+        install_fps_state(&m); dm_fps_state_apply();
+        assert(page_height(page) == (declared ? 1200u : 0u));
+    }
+    if (saved) { setenv("DM_SCREEN_ASPECT", saved, 1); free(saved); } else unsetenv("DM_SCREEN_ASPECT");
+    dm_fps_state = NULL; g_fps_mod = NULL; g_fstep_t120 = 0; g_screen_aspect = 0;
+    puts("screen shape only for a build whose fixups table declares SCREEN_ASPECT, the output height in the state page: OK");
+}
+
 // ALIAS_CUT rows in fixups.tsv: restored at load on a 64 GB Mac alias region, kept under a smaller DM_ALIAS_SIZE or DM_KEEP_ALIAS_CUTS=1, and fail-closed on byte mismatch.
 static void alias_cuts(void) {
     char dir[] = "/tmp/dm_alias_cut_XXXXXX";
@@ -154,6 +184,7 @@ static void rtld_manual_lookup(void) {
 int main(void) {
     fps_40();
     fps_variable();
+    screen_aspect_gate();
     alias_cuts();
     rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);

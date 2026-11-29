@@ -295,9 +295,6 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
     for capture in captures:
         exact = tables.get(capture.version)
         shaders, pairs = exact if exact is not None else (fallback_shaders, set())
-        if not shaders:
-            print(f'{capture.path.name}: skipped {len(capture.rows):,} rows (no shader map available)')
-            continue
         parsed = parse_pipelines(parser, capture.rows)
         counts: Counter[str] = Counter()
         for row in capture.rows:
@@ -309,15 +306,20 @@ def plan_profile(parser: Path, profile: Game, captures: list[Capture], result: I
                 counts['invalid pipeline'] += 1
             elif key in seen or key in pairs:
                 counts['duplicate'] += 1
-            elif (reason := check_stages(row, parsed, shaders)):
+            elif shaders and (reason := check_stages(row, parsed, shaders)):
                 counts[reason] += 1
+            elif not shaders and row.startswith('M\t') and not profile.id.startswith('04'):
+                counts['stage mismatch'] += 1
             else:
                 seen.add(key)
                 additions.append(row + '\n')
                 kinds[row[0]] += 1
                 counts['added'] += 1
                 versions[capture.version] = None
-        note = '' if exact is not None else ' (no matching version map, using available shader map)'
+        note = ''
+        if exact is None:
+            note = (' (no matching version map, using available shader map)' if shaders
+                    else ' (no shader map available, client-filtered format check only)')
         summary = ', '.join(f'{count:,} {kind}' for kind, count in sorted(counts.items()))
         print(f'{capture.path.name}{note}: {summary}')
         if counts['added'] + counts['duplicate'] + counts['ignored S'] == len(capture.rows):

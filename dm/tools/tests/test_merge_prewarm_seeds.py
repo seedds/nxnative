@@ -347,17 +347,36 @@ class ImportSeeds(unittest.TestCase):
         self.assertTrue(empty_filtered.is_file())
         self.assertEqual(self.read_manifest(), self.original)
 
-    def test_without_shader_map_skips_and_keeps_capture(self):
+    def test_without_shader_map_imports_filtered_capture_and_rejects_sw2_mesh_on_sw1(self):
         self.manifest.with_name('shader_map.tsv').unlink()
         seed = f'C\t{COMPUTE}'
-        foreign = f'C\t{"f" * 16}_b'
-        capture = self.upload(f'S\t{VERTEX}\t0', seed, foreign)
+        reader = f'R\t{key(GEOMETRY[:-2] + "_bgv")}'
+        mesh = f'M\t{TASK}\t{key(MESH, 4)}'
+        ok_capture = self.upload(f'S\t{VERTEX}\t0', seed, reader)
+        bad_mesh_capture = self.upload(mesh)
+        bad_format_capture = self.upload('R\t00')
+
+        sw2_title = '0400000000000001'
+        sw2_profile = self.manifest.parent.with_name(sw2_title)
+        sw2_profile.mkdir()
+        (sw2_profile / 'game.tsv').write_text(f'title_id\t{sw2_title}\nname\tSwitch 2 Game\nbuild\tv0\t1.0.0\npackage\tv0\n')
+        sw2_capture = self.upload(mesh, title=sw2_title)
+
         applied = self.run_import('--apply').stdout
-        self.assertIn('skipped 3 rows (no shader map available)', applied)
-        self.assertIn('No manifest updates.', applied)
-        self.assertNotIn('Deleted', applied)
-        self.assertTrue(capture.is_file())
-        self.assertEqual(self.read_manifest(), self.original)
+        self.assertIn('no shader map available, client-filtered format check only', applied)
+        self.assertIn('2 added, 1 ignored S', applied)
+        self.assertIn('1 stage mismatch', applied)
+        self.assertIn('1 invalid pipeline', applied)
+        self.assertIn('Deleted 2 inbox capture(s).', applied)
+        self.assertFalse(ok_capture.exists())
+        self.assertFalse(sw2_capture.exists())
+        self.assertTrue(bad_mesh_capture.is_file())
+        self.assertTrue(bad_format_capture.is_file())
+        text = self.read_manifest()
+        self.assertIn(seed + '\n', text)
+        self.assertIn(reader + '\n', text)
+        self.assertNotIn(mesh, text)
+        self.assertIn(mesh + '\n', self.read_manifest(sw2_profile / 'pso_manifest.tsv.gz'))
 
     def test_games_dir_discovers_build_profiles_and_validates_fallback_version(self):
         self.manifest.with_name('shader_map.tsv').unlink()

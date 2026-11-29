@@ -135,7 +135,7 @@ static uint32_t test_el_usage(IOHIDElementRef e) { return ((__bridge TestKbdElem
 #include "../kbd_hid_mac.h"
 
 static pad_slots g_tslots;
-static key_map g_tkeys;
+static keymap g_tkeys;
 static ctrl_prompt g_tcp;
 static int g_tcan = 1, g_tact, g_tconfirm, g_tcancel;
 static uint64_t g_tbtn[DM_PLAYERS];
@@ -244,10 +244,9 @@ int main(void) {
         // Join helper: any mapped key press joins; key-up or empty state does not
         assert(kbd_hid_should_join(0, 1u) == 0);
         assert(kbd_hid_should_join(1, 0u) == 0);
-        assert(kbd_hid_should_join(1, 1u << 6) == 1);      // L button
-        assert(kbd_hid_should_join(1, 1u << IM_LUP) == 1); // W left stick
+        assert(kbd_hid_should_join(1, 1u) == 1);   // a key holds a target (km_holds_any)
 
-        key_map_default(&g_tkeys);
+        km_default(&g_tkeys);
         static const kbd_hid_front kf = {
             t_slot_of, t_join, t_leave, t_can_input,
             t_prompt_phase, t_prompt_poll, t_prompt_key,
@@ -333,12 +332,12 @@ int main(void) {
         send_key(kb2, 0xE1, 0);
         assert(g_tax[0][2] == 0);
 
-        // A modifier key with a function: right Option holds ZR, and Shift with a function still turns the arrows into the right stick
-        key_map_parse(&g_tkeys, "ZR=61,ZL=56");
+        // A modifier key with a function on a separated keyboard: right Option holds ZR, and a bound Shift is still Shift for the chords
+        assert(km_parse(&g_tkeys, "ZR=ropt,ZL=lshift", NULL, 0) == 0);
         send_key(kb2, 0xE6, 1);   // Right Option -> ZR
         assert(g_tbtn[0] == DM_BTN_ZR);
-        send_key(kb2, 0xE1, 1);   // Left Shift -> ZL, and Shift
-        send_key(kb2, 0x4F, 1);   // Right Arrow -> RRight
+        send_key(kb2, 0xE1, 1);   // Left Shift -> ZL
+        send_key(kb2, 0x4F, 1);   // Shift + Right Arrow -> RRight, ZL still held
         assert(g_tbtn[0] == (DM_BTN_ZR | DM_BTN_ZL) && g_tax[0][2] == DM_STICK_MAX);
         send_key(kb2, 0x4F, 0);
         send_key(kb2, 0xE1, 0);
@@ -351,7 +350,7 @@ int main(void) {
         send_key(kb2, 0xE1, 0);
         send_key(kb2, 0xE3, 0);
         assert(g_tbtn[0] == 0);
-        key_map_default(&g_tkeys);
+        km_default(&g_tkeys);
 
         // Controller prompt: kb2 holds W before prompt opens -> kbd_hid_release clears it
         send_key(kb2, 0x1A, 1);   // W -> LUp

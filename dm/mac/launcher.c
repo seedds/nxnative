@@ -8,8 +8,9 @@
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then dm/mac/Launcher.swift (sharing dm/ios/Sources/LauncherSettings.swift's LauncherModel)
 // resolves the app's settings from Resources/dm/launcher.json: saved choices (launcher.<VAR> strings in the app's preferences domain, checked against launcher.json; DM_SAVED_CHOICES=0
 // ignores them) and, for any unset setting, launcher.json's tested default.
-// DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: saved_controls() checks them with the host's own
-// parser (dm/host/input_map.h input_map_valid) on every launch (with or without the window), ignores any value the host would not take whole, and follows DM_SAVED_CHOICES=0.
+// DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: each is checked with the host's own parser on every
+// launch (with or without the window), any value the host would not take whole is ignored, and DM_SAVED_CHOICES=0 skips both: DM_PAD_MAP by saved_controls() (input_map.h),
+// DM_KEYMAP by saved_keymap() (keymap.h, which also takes input_map.h's form).
 // So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
 // Before the host starts, dm_mac_launcher runs in this process and puts the resolved settings into the environment while keeping what the launch environment and env files set
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
@@ -32,6 +33,7 @@
 #include "input_map.h"
 #include "romfs_image.h"
 #include "save_sync.h"
+#include "keymap.h"
 #include "session_events.h"
 
 extern char **environ;
@@ -115,7 +117,7 @@ static void env_file(const char *path) {   // KEY=VALUE lines, # starts a commen
     fclose(f);
 }
 
-// Saved control remaps (launcher.DM_KEYMAP, launcher.DM_PAD_MAP): validated whole by the host's parser (input_map.h), applied after launch env and env.txt on both windowed and no-window launches.
+// Saved controller button remap (launcher.DM_PAD_MAP): validated whole by the host's parser (input_map.h), applied after launch env and env.txt on both windowed and no-window launches.
 static void saved_control(CFStringRef domain, const char *env, int pad) {
     CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("launcher.%s"), env);
     if (!key) return;
@@ -142,8 +144,7 @@ static void saved_controls(void) {
     const char *off = getenv("DM_SAVED_CHOICES");
     if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: saved controls ignored (DM_SAVED_CHOICES=0)\n"); return; }
     CFPreferencesAppSynchronize(domain);
-    saved_control(domain, "DM_KEYMAP", 0);
-    saved_control(domain, "DM_PAD_MAP", 1);
+    saved_control(domain, "DM_PAD_MAP", 1);   // launcher.DM_KEYMAP is saved_keymap's: keymap.h takes this form and the Controller mapping's fuller one
 }
 
 // Local account (LauncherUsers.swift AccountUserRow, account.user in the app's preferences): selects DM_USER (1..8) for
@@ -223,6 +224,22 @@ static void lan_at_launch(void) {
     if (!enabled || strcmp(enabled, "lan")) return;
     dm_lan_apply_saved_peers();
     dm_lan_request_access();
+}
+
+// The controller mapping: a saved choice as the others (launcher.DM_KEYMAP in the app's preferences, keymap.h's full form, written by the settings window's Controller mapping and the
+// in-game Controller Mapping panel), in the same order and with DM_SAVED_CHOICES=0. It has no launcher.json row, so DMSettings cannot check it: the host's own parser does, and a value
+// it would not take whole is ignored. Read whether or not the settings window ran, since the window applies only launcher.json's settings
+static void saved_keymap(void) {
+    CFStringRef domain = CFBundleGetIdentifier(CFBundleGetMainBundle());
+    const char *off = getenv("DM_SAVED_CHOICES");
+    if (!domain || (off && !strcmp(off, "0"))) return;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("launcher.DM_KEYMAP"), domain); static char s[KM_FORMAT_MAX]; keymap m;
+    if (!v) return;
+    if (CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8)) fprintf(stderr, "launcher: saved choice for DM_KEYMAP ignored: not a string of at most %zu bytes\n", sizeof s - 1);
+    else if (km_parse(&m, s, NULL, 0)) fprintf(stderr, "launcher: saved choice DM_KEYMAP=%s ignored: the host does not take it\n", s);
+    else if (getenv("DM_KEYMAP")) fprintf(stderr, "launcher: saved choice DM_KEYMAP=%s not used: DM_KEYMAP=%s is set (environment or env.txt)\n", s, getenv("DM_KEYMAP"));
+    else { setenv("DM_KEYMAP", s, 0); fprintf(stderr, "launcher: env DM_KEYMAP=%s (saved choice)\n", s); }
+    CFRelease(v);
 }
 
 // A game of several programs (Super Mario 3D All-Stars): pack_app.py's table of them, with this app's paths filled in (it may move), for oe::ExecuteProgram (DM_PROGRAMS, hle_oe.c)
@@ -331,6 +348,7 @@ int main(int argc, char **argv) {
     int active_user = account_user();
     dm_prewarm_upload_schedule();
     cloud_saves_folder();
+    saved_keymap();
     microphone_at_launch();
     lan_at_launch();
     setenv("DM_ROOT", sup, 0); setenv("DM_ROMFS", romfs, 0); setenv("DM_TEMP", temp, 0);

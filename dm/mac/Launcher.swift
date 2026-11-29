@@ -310,7 +310,8 @@ struct LauncherView: View {
         VStack(spacing: 12) {
             Box {
                 ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
-                if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }
+                if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }   // beside Microphone, the setting it belongs to
+                ControllerMappingRow()
                 AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
@@ -844,5 +845,435 @@ public func dmPrewarmManifestUpdateCLI() -> Int32 {
     case .upToDate(let n): emit(["result": "up_to_date", "pipelines": n]); return 0
     case .notFound: emit(["result": "not_found"]); return 0
     case .failed(let message): emit(["result": "failed", "message": message]); return 1
+    }
+}
+
+// The controller mappings in the Mac settings window: the Controller mapping row under Controls (the preset the map is, and a button that opens it) and the map's sheet: a tab per player,
+// and for player 1 a choice of device, the keyboard and mouse or the controller (players 2 to 8 have a controller only), each listing every button, stick direction (and for
+// the mouse, motion turn) with its inputs; click one and press a key (or hold Shift, Control or Option and press a key for a chord) or click a mouse button, or press a
+// controller's button or push its stick (Esc stops without a change). Each device has its own presets. The map itself is the host's (dm/host/keymap.h, reached through
+// keymap_bridge.c's dm_km_* functions: this launcher imports no C header), kept here as opaque bytes. It is the saved choice launcher.DM_KEYMAP in keymap.h's full form,
+// absent while it is the default (docs/frontends.md, Saved choices); launcher.c checks it with the host's parser and makes it DM_KEYMAP before the host starts, with or without
+// this window. A DM_KEYMAP the launch environment or an env file set wins, and is shown here as fixed.
+
+@_silgen_name("dm_km_size") private func dm_km_size() -> Int32
+@_silgen_name("dm_km_players") private func dm_km_players() -> Int32
+@_silgen_name("dm_km_target_label") private func dm_km_target_label(_ t: Int32) -> UnsafePointer<CChar>
+@_silgen_name("dm_km_target_motion") private func dm_km_target_motion(_ t: Int32) -> Int32
+@_silgen_name("dm_km_slot_label") private func dm_km_slot_label(_ slot: Int32) -> UnsafePointer<CChar>
+@_silgen_name("dm_km_format_max") private func dm_km_format_max() -> Int32
+@_silgen_name("dm_km_slot") private func dm_km_slot(_ code: Int32, _ mods: Int32) -> Int32
+@_silgen_name("dm_km_pad_slot") private func dm_km_pad_slot(_ source: Int32) -> Int32
+@_silgen_name("dm_km_maxis_slot") private func dm_km_maxis_slot(_ dir: Int32) -> Int32
+@_silgen_name("dm_km_groups") private func dm_km_groups() -> Int32
+@_silgen_name("dm_km_group") private func dm_km_group(_ g: Int32, _ targets: UnsafeMutablePointer<Int32>, _ max: Int32, _ n: UnsafeMutablePointer<Int32>) -> UnsafePointer<CChar>
+@_silgen_name("dm_km_slots") private func dm_km_slots() -> Int32
+@_silgen_name("dm_km_bindable") private func dm_km_bindable(_ code: Int32) -> Int32
+@_silgen_name("dm_km_fits") private func dm_km_fits(_ target: Int32, _ slot: Int32) -> Int32
+@_silgen_name("dm_km_read") private func dm_km_read(_ map: UnsafePointer<CChar>?, _ m: UnsafeMutableRawPointer) -> Int32
+@_silgen_name("dm_km_write") private func dm_km_write(_ m: UnsafeRawPointer, _ out: UnsafeMutablePointer<CChar>, _ n: Int) -> Int32
+@_silgen_name("dm_km_same") private func dm_km_same(_ a: UnsafeRawPointer, _ b: UnsafeRawPointer) -> Int32
+@_silgen_name("dm_km_inputs") private func dm_km_inputs(_ m: UnsafeRawPointer, _ device: Int32, _ player: Int32, _ target: Int32, _ out: UnsafeMutablePointer<Int32>, _ max: Int32) -> Int32
+@_silgen_name("dm_km_clear") private func dm_km_clear(_ m: UnsafeMutableRawPointer, _ device: Int32, _ player: Int32, _ target: Int32)
+@_silgen_name("dm_km_bind") private func dm_km_bind(_ m: UnsafeMutableRawPointer, _ device: Int32, _ player: Int32, _ target: Int32, _ slot: Int32, _ add: Int32) -> Int32
+@_silgen_name("dm_km_outs") private func dm_km_outs() -> Int32
+@_silgen_name("dm_km_out_label") private func dm_km_out_label(_ o: Int32) -> UnsafePointer<CChar>
+@_silgen_name("dm_km_speed") private func dm_km_speed(_ m: UnsafeRawPointer, _ o: Int32) -> Float
+@_silgen_name("dm_km_set_speed") private func dm_km_set_speed(_ m: UnsafeMutableRawPointer, _ o: Int32, _ v: Float)
+@_silgen_name("dm_km_mouse_key") private func dm_km_mouse_key(_ button: Int32) -> Int32
+@_silgen_name("dm_km_mouse_use") private func dm_km_mouse_use(_ m: UnsafeMutableRawPointer, _ out: Int32)
+@_silgen_name("dm_km_mouse_dest") private func dm_km_mouse_dest(_ m: UnsafeRawPointer) -> Int32
+@_silgen_name("dm_km_mouse_moves") private func dm_km_mouse_moves(_ m: UnsafeRawPointer, _ out: Int32) -> Int32
+@_silgen_name("dm_km_mouse_inverted") private func dm_km_mouse_inverted(_ m: UnsafeRawPointer, _ out: Int32) -> Int32
+@_silgen_name("dm_km_mouse_invert") private func dm_km_mouse_invert(_ m: UnsafeMutableRawPointer, _ out: Int32, _ on: Int32)
+@_silgen_name("dm_km_presets_load") private func dm_km_presets_load(_ device: Int32) -> Int32
+@_silgen_name("dm_km_preset_name") private func dm_km_preset_name(_ i: Int32) -> UnsafePointer<CChar>
+@_silgen_name("dm_km_preset_apply") private func dm_km_preset_apply(_ m: UnsafeMutableRawPointer, _ i: Int32, _ device: Int32, _ player: Int32)
+@_silgen_name("dm_km_preset_is") private func dm_km_preset_is(_ m: UnsafeRawPointer, _ i: Int32, _ device: Int32, _ player: Int32) -> Int32
+@_silgen_name("dm_km_preset_save") private func dm_km_preset_save(_ m: UnsafeRawPointer, _ device: Int32, _ player: Int32, _ name: UnsafePointer<CChar>, _ path: UnsafeMutablePointer<CChar>, _ n: Int) -> Int32
+@_silgen_name("dm_km_preset_dir") private func dm_km_preset_dir() -> UnsafePointer<CChar>
+
+/// What a view of the map shows: the keyboard and mouse (player 1's), or one player's controller (keymap.h KM_DEV_*)
+enum InputDevice: Int32 { case keyboard = 0, controller = 1 }
+
+/// The controller mapping: keymap.h's keymap, kept as its bytes; every read and change goes through keymap_bridge.c, one view (a device, a player) at a time
+struct KeyMap: Equatable {
+    static let players = Int(dm_km_players())
+    static let outs = Int(dm_km_outs())
+    static let outputs = (0..<dm_km_outs()).map { String(cString: dm_km_out_label($0)) }   // keymap.h KM_OUT_*: what the mouse moves
+    static func mouseKey(_ button: Int) -> Int? { let k = dm_km_mouse_key(Int32(button)); return k < 0 ? nil : Int(k) }   // a mouse button's key code
+    static func padSlot(_ source: Int) -> Int { Int(dm_km_pad_slot(Int32(source))) }   // a controller's input (pad_map.h pad source) as a binding
+    static let mouseDirs = (0..<4).map { Int(dm_km_maxis_slot(Int32($0))) }   // mouse movement left, up, right, down as bindings
+    private var bytes = [UInt8](repeating: 0, count: Int(dm_km_size()))
+
+    /// keymap.h's DM_KEYMAP over the default map (an empty string: the default)
+    init(_ map: String = "") { _ = map.withCString { s in bytes.withUnsafeMutableBytes { dm_km_read(s, $0.baseAddress!) } } }
+    static func == (a: KeyMap, b: KeyMap) -> Bool { a.bytes.withUnsafeBytes { x in b.bytes.withUnsafeBytes { y in dm_km_same(x.baseAddress!, y.baseAddress!) != 0 } } }
+    private func read<T>(_ f: (UnsafeRawPointer) -> T) -> T { bytes.withUnsafeBytes { f($0.baseAddress!) } }
+    private mutating func change<T>(_ f: (UnsafeMutableRawPointer) -> T) -> T { bytes.withUnsafeMutableBytes { f($0.baseAddress!) } }
+
+    /// The full form ("A=j,pad:a B=k,pad:b ... P2.A=pad:b"), as launcher.DM_KEYMAP keeps it
+    var string: String {
+        var out = [CChar](repeating: 0, count: Int(dm_km_format_max()))   // any map's full form fits
+        _ = read { dm_km_write($0, &out, out.count) }
+        return String(cString: out)
+    }
+    /// The view's inputs of a target, as bindings
+    func inputs(_ d: InputDevice, _ player: Int, _ target: Int) -> [Int] {
+        var out = [Int32](repeating: 0, count: Int(dm_km_slots()))   // every input could be on one target
+        let n = read { dm_km_inputs($0, d.rawValue, Int32(player), Int32(target), &out, Int32(out.count)) }
+        return out.prefix(Int(n)).map(Int.init)
+    }
+    /// The binding presses target in the view, which keeps its other inputs there only with add; returns the target that had the binding before, if another
+    @discardableResult mutating func bind(_ d: InputDevice, _ player: Int, _ target: Int, _ slot: Int, add: Bool = false) -> Int? {
+        let was = change { dm_km_bind($0, d.rawValue, Int32(player), Int32(target), Int32(slot), add ? 1 : 0) }
+        return was < 0 ? nil : Int(was)
+    }
+    mutating func clear(_ d: InputDevice, _ player: Int, _ target: Int) { change { dm_km_clear($0, d.rawValue, Int32(player), Int32(target)) } }
+    func speed(_ o: Int) -> Float { read { dm_km_speed($0, Int32(o)) } }
+    mutating func setSpeed(_ o: Int, _ v: Float) { change { dm_km_set_speed($0, Int32(o), v) } }
+    /// The mouse's four directions on one output (nil: none), the output that has them (nil none, -2 another arrangement), whether an output takes any, its Invert Y
+    mutating func useMouse(_ o: Int?) { change { dm_km_mouse_use($0, Int32(o ?? -1)) } }
+    var mouseDest: Int? { let d = read { dm_km_mouse_dest($0) }; return d == -1 ? nil : Int(d) }
+    func mouseMoves(_ o: Int) -> Bool { read { dm_km_mouse_moves($0, Int32(o)) } != 0 }
+    func inverted(_ o: Int) -> Bool { read { dm_km_mouse_inverted($0, Int32(o)) } != 0 }
+    mutating func invert(_ o: Int, _ on: Bool) { change { dm_km_mouse_invert($0, Int32(o), on ? 1 : 0) } }
+
+    static let standard = KeyMap()
+    /// A device's presets, the in-game panel's too: Default and the keymap files of that device in the presets folder (keymap.h), read now; the last read are the ones
+    /// apply and isPreset name by index
+    static func presets(_ d: InputDevice) -> [String] { (0..<dm_km_presets_load(d.rawValue)).map { String(cString: dm_km_preset_name($0)) } }
+    mutating func apply(preset i: Int, _ d: InputDevice, _ player: Int) { change { dm_km_preset_apply($0, Int32(i), d.rawValue, Int32(player)) } }
+    func isPreset(_ i: Int, _ d: InputDevice, _ player: Int) -> Bool { read { dm_km_preset_is($0, Int32(i), d.rawValue, Int32(player)) } != 0 }
+    static var presetsFolder: URL { URL(fileURLWithPath: String(cString: dm_km_preset_dir())) }
+    /// The view saved as a preset named name (one of that name and device replaced); the file's path, or nil
+    func savePreset(_ name: String, _ d: InputDevice, _ player: Int) -> String? {
+        var path = [CChar](repeating: 0, count: 1024)
+        let r = read { m in name.withCString { dm_km_preset_save(m, d.rawValue, Int32(player), $0, &path, path.count) } }
+        return r == 0 ? String(cString: path) : nil
+    }
+
+    static func label(target: Int) -> String { String(cString: dm_km_target_label(Int32(target))) }
+    static func label(key slot: Int) -> String { String(cString: dm_km_slot_label(Int32(slot))) }   // ⇧↑ for a chord, Pad B (bottom), Mouse ←
+    static func bindable(_ code: Int) -> Bool { dm_km_bindable(Int32(code)) != 0 }
+    static func fits(_ target: Int, _ slot: Int) -> Bool { dm_km_fits(Int32(target), Int32(slot)) != 0 }
+    static func motion(_ target: Int) -> Bool { dm_km_target_motion(Int32(target)) != 0 }   // takes mouse movement only
+
+    /// The sheet's groups: keymap.h's (km_groups), the panel's and the keymap files' order
+    static let groups: [(String, [Int])] = (0..<dm_km_groups()).map { g in
+        var t = [Int32](repeating: 0, count: 32), n: Int32 = 0
+        let title = String(cString: dm_km_group(g, &t, Int32(t.count), &n))
+        return (title, t.prefix(Int(n)).map(Int.init))
+    }
+    /// A key pressed with the event's modifiers as a binding: the chord of a modifier held (keymap.h km_layer), else the key
+    static func slot(_ code: Int, _ f: NSEvent.ModifierFlags) -> Int {
+        Int(dm_km_slot(Int32(code), (f.contains(.shift) ? 1 : 0) | (f.contains(.control) ? 2 : 0) | (f.contains(.option) ? 4 : 0)))
+    }
+}
+
+/// The controllers as the host's default mapping reads them (dm/mac/pad_bridge.m, pad_apple.h dm_pad_state): every connected controller's state ORed (buttons as DM_BTN_*
+/// bits, the sticks lx, ly, rx, ry in ±32767 each the most deflected), and the inputs held as pad sources (pad_map.h: bit s; a stick direction past half), for press-to-bind
+@_silgen_name("dm_launcher_pads") private func dm_launcher_pads(_ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
+@_silgen_name("dm_launcher_pad_sources") private func dm_launcher_pad_sources() -> UInt32
+enum PadInputs {
+    static func held() -> UInt32 { dm_launcher_pad_sources() }
+}
+
+/// The Controller mapping row on the main page, after the game's settings: its symbol tinted while the map is not the default one, "Set by an env file" when DM_KEYMAP is
+/// fixed there, and the button that opens the sheet (KeyMapSheet)
+struct ControllerMappingRow: View {
+    @AppStorage("launcher.DM_KEYMAP") private var saved = ""
+    @State private var editing = false
+    private let fixed: String? = {
+        let env = ProcessInfo.processInfo.environment
+        let keys = ((env["DM_ENV_FILE_KEYS"] ?? "") + " " + (env["DM_ENV_LAUNCH_KEYS"] ?? "")).split(separator: " ")
+        return keys.contains("DM_KEYMAP") || env["DM_KEYMAP"] != nil ? env["DM_KEYMAP"] : nil
+    }()
+
+    var body: some View {
+        HStack(spacing: 12) {
+            RowLabel(icon: "gamecontroller", changed: fixed == nil && KeyMap(saved) != .standard, changedHelp: "Controller mapping changed") {
+                HStack(spacing: 6) {
+                    Text("Controller mapping")
+                    InfoButton(title: "Controller mapping", text: "Which key, mouse button or movement, or controller input presses each of the Switch's buttons and sticks, for each player. Also in the game's Window menu while playing.")
+                }
+                if fixed != nil { Text("Set by an env file").font(.footnote).foregroundStyle(.secondary) }
+            }
+            Spacer(minLength: 8)
+            Button("Customize…") { editing = true }.disabled(fixed != nil)
+        }
+        .sheet(isPresented: $editing) { KeyMapSheet(saved: $saved) }
+    }
+}
+
+/// The map: a tab per player, the device (player 1: the keyboard and mouse or the controller), then a card per group of targets, each with its inputs on a button; click one,
+/// then press its input
+struct KeyMapSheet: View {
+    @Binding var saved: String
+    @Environment(\.dismiss) private var dismiss
+    @State private var map = KeyMap()
+    @State private var player = 0
+    @State private var device = InputDevice.keyboard
+    @State private var capturing: Int?
+    @State private var adding = false   // the input awaited joins the target's (Add Input…)
+    @State private var status = ""
+    @State private var monitor: Any?
+    @State private var padTimer: Timer?   // while waiting: the controllers read (PadInputs)
+    @State private var presets: [String] = []
+    @State private var size = KeyMapSheet.fit()
+
+    /// The sheet's size from the settings window's, when it opens (a sheet keeps one size): three columns of cards in a wide window, two or one in a narrow
+    private static func fit() -> CGSize {
+        let w = NSApp.mainWindow?.contentLayoutRect.size ?? CGSize(width: 760, height: 800)
+        return CGSize(width: min(1060, max(380, w.width - 40)), height: min(760, max(460, w.height - 60)))
+    }
+    private var view: InputDevice { player == 0 ? device : .controller }   // players 2 to 8: a controller only
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Picker("", selection: Binding(get: { player }, set: { select($0) })) {   // the players, one tab each
+                ForEach(0..<KeyMap.players, id: \.self) { Text("Player \($0 + 1)").tag($0) }
+            }
+            .pickerStyle(.segmented).labelsHidden()
+            .padding(.horizontal, 20).padding(.top, 16)
+            HStack(spacing: 12) {   // the device, and its presets (the preset this view is, always shown, as emulators show their profile)
+                if player == 0 {
+                    Picker("", selection: Binding(get: { device }, set: { device = $0; stop(); status = ""; presets = KeyMap.presets(view) })) {
+                        Text("Keyboard & mouse").tag(InputDevice.keyboard)
+                        Text("Controller").tag(InputDevice.controller)
+                    }
+                    .pickerStyle(.segmented).labelsHidden().fixedSize()
+                } else {
+                    Text("Controller").foregroundStyle(.secondary)
+                }
+                Spacer()
+                Text("Preset:")
+                Menu(activePreset) {
+                    ForEach(presets.indices, id: \.self) { i in
+                        Toggle(presets[i], isOn: Binding(get: { map.isPreset(i, view, player) }, set: { _ in stop(); map.apply(preset: i, view, player); save("\(presets[i]) \(view == .keyboard ? "keyboard" : "controller") layout.") }))
+                    }
+                    Divider()
+                    Button("Save as Preset…") { savePreset() }
+                    Button("Show Presets Folder") {
+                        try? FileManager.default.createDirectory(at: KeyMap.presetsFolder, withIntermediateDirectories: true)
+                        NSWorkspace.shared.open(KeyMap.presetsFolder)
+                    }
+                }
+                .fixedSize()
+            }
+            .padding(.horizontal, 20).padding(.top, 10)
+            ScrollView {   // one scroll; the cards in as many columns as the width takes, each column filled top down
+                let split = KeyMapSheet.columns(size.width, view)
+                HStack(alignment: .top, spacing: 16) {
+                    ForEach(split.indices, id: \.self) { c in
+                        VStack(spacing: 16) {
+                            ForEach(split[c], id: \.self) { g in
+                                if let group = KeyMap.groups.first(where: { $0.0 == g }) {
+                                    card { header(group.0); ForEach(group.1.filter { view == .keyboard || !KeyMap.motion($0) }, id: \.self) { t in row(t) } }
+                                } else { card { mouse } }
+                            }
+                        }
+                        .frame(maxWidth: .infinity)
+                    }
+                }
+                .padding(20)
+            }
+            Text(status.isEmpty ? footnote : status)
+                .font(.footnote).foregroundStyle(status.isEmpty ? .secondary : .primary)
+                .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 8)
+            HStack {
+                Spacer()
+                Button("Done") { stop(); dismiss() }.keyboardShortcut(.defaultAction).disabled(capturing != nil)
+            }
+            .padding(20)
+        }
+        .frame(width: size.width, height: size.height)
+        .background(Surface.ground)
+        .onAppear { map = KeyMap(saved); presets = KeyMap.presets(view) }
+        .onDisappear { stop() }
+    }
+
+    private func select(_ p: Int) { stop(); status = ""; player = p; presets = KeyMap.presets(view) }
+
+    private static let mouseCard = "Mouse and trackpad"
+    /// The cards, one per group (the buttons first, as the controller is read) and, for the keyboard, the mouse's, in as many columns as the width takes, each filled top down
+    /// until it holds about its share of the rows
+    private static func columns(_ width: CGFloat, _ d: InputDevice) -> [[String]] {
+        let first = ["Buttons", "Left stick", "Right stick", "D-pad"]
+        let order = first.filter { t in KeyMap.groups.contains { $0.0 == t } } + KeyMap.groups.map(\.0).filter { !first.contains($0) } + (d == .keyboard ? [mouseCard] : [])
+        let rows = order.map { t in (KeyMap.groups.first { $0.0 == t }?.1.count ?? 5) + 1 }   // the mouse's: its output, three speeds and a note
+        let n = width >= 1032 ? 3 : width >= 696 ? 2 : 1, share = Double(rows.reduce(0, +)) / Double(n) * 1.1
+        var cols: [[String]] = [[]], height = 0
+        for (t, r) in zip(order, rows) {
+            if !cols[cols.count - 1].isEmpty && Double(height + r) > share && cols.count < n { cols.append([]); height = 0 }
+            cols[cols.count - 1].append(t); height += r
+        }
+        return cols
+    }
+    private var activePreset: String { presets.indices.first { map.isPreset($0, view, player) }.map { presets[$0] } ?? "Custom" }
+
+    /// What mouse movement moves: its four directions on one output (Custom while they are bound otherwise: a row's menu binds one), then each output's speed and Invert Y
+    @ViewBuilder private var mouse: some View {
+        header(KeyMapSheet.mouseCard)
+        line("Mouse moves") {
+            Menu(map.mouseDest.map { $0 < 0 ? "Custom" : KeyMap.outputs[$0] } ?? "None") {
+                Button("None") { map.useMouse(nil); save("The mouse moves nothing.") }
+                ForEach(0..<KeyMap.outs, id: \.self) { o in
+                    Button(KeyMap.outputs[o]) { map.useMouse(o); save("The mouse moves the \(KeyMap.outputs[o]); in the game a click captures the pointer.") }
+                }
+            }
+            .frame(width: 150)
+        }
+        ForEach(0..<KeyMap.outs, id: \.self) { o in   // each output the mouse moves: its sensitivity and Invert Y axis, a row each (named for the output when the mouse moves several)
+            if map.mouseMoves(o) {
+                let name = map.mouseDest == o ? "" : "\(KeyMap.outputs[o]): "
+                line("\(name)Sensitivity") { speedSlider(o) }
+                if map.mouseDest == o {
+                    line("\(name)Invert Y axis") {
+                        Toggle("", isOn: Binding(get: { map.inverted(o) }, set: { map.invert(o, $0); save("\(KeyMap.outputs[o]): Invert Y axis \(map.inverted(o) ? "on" : "off").") }))
+                            .labelsHidden()
+                    }
+                }
+            }
+        }
+        Text("In the game a click captures the pointer; Esc lets it go. Right-click a row for a single mouse direction (on a button, a quick flick that way presses it).")
+            .font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+    }
+
+    private func header(_ title: String) -> some View { Text(title).font(.headline).padding(.top, 6) }
+    /// A card of the grid: rows on the settings window's box colour and corners (Box in LauncherRow.swift), on its ground
+    private func card<C: View>(@ViewBuilder _ content: () -> C) -> some View {
+        VStack(alignment: .leading, spacing: 8) { content() }
+            .padding(14).frame(maxWidth: .infinity, alignment: .leading)
+            .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
+    }
+    /// A row: its label at the left, its control at the right
+    private func line<C: View>(_ label: String, @ViewBuilder _ control: () -> C) -> some View {
+        HStack { Text(label); Spacer(minLength: 8); control() }
+    }
+
+    private var footnote: String {
+        view == .keyboard ? "Click a button, then press its key (or hold Shift, Control or Option and press a key), or click a mouse button; right-click for Clear, Add Input… or a mouse direction."
+                          : "Click a button, then press a controller's button or push its stick; right-click for Clear or Add Input…. A controller's buttons are named for where they are, as on any controller."
+    }
+
+    @ViewBuilder private func row(_ t: Int) -> some View {
+        let keys = map.inputs(view, player, t), title = keys.isEmpty ? "None" : keys.map { KeyMap.label(key: $0) }.joined(separator: ", ")
+        line(KeyMap.label(target: t)) {
+            if KeyMap.motion(t) {   // mouse movement only: the directions to pick
+                Menu(title) { rowMenu(t) }.frame(minWidth: 140, alignment: .trailing)
+            } else {
+                Button(capturing == t ? (view == .keyboard ? "Press a key…" : "Press a button…") : title) { capturing == t ? stop() : start(t) }
+                    .frame(minWidth: 140, alignment: .trailing)
+                    .foregroundStyle(keys.isEmpty && capturing != t ? .secondary : .primary)
+                    .contextMenu { rowMenu(t) }
+            }
+        }
+    }
+    /// A row's menu: Clear, Add Input… (not on a motion turn), and for the keyboard the mouse's four directions, added to its inputs
+    @ViewBuilder private func rowMenu(_ t: Int) -> some View {
+        let name = KeyMap.label(target: t)
+        Button("Clear") { map.clear(view, player, t); save("\(name) has no input.") }
+        if !KeyMap.motion(t) { Button("Add Input…") { start(t, add: true) } }
+        if view == .keyboard {
+            Divider()
+            ForEach(KeyMap.mouseDirs, id: \.self) { d in
+                Button(KeyMap.label(key: d)) {
+                    let was = map.bind(.keyboard, 0, t, d, add: true)
+                    save(was.map { "\(KeyMap.label(key: d)) is \(name) now, no longer \(KeyMap.label(target: $0)); in the game a click captures the pointer." } ?? "\(KeyMap.label(key: d)) is \(name) too; in the game a click captures the pointer.")
+                }
+            }
+        }
+    }
+
+    /// A speed slider (0.2 to 10, tenths) with its value beside it, saved when the drag ends
+    private func speedSlider(_ o: Int) -> some View {
+        HStack {
+            Slider(value: Binding(get: { Double(map.speed(o)) }, set: { map.setSpeed(o, Float(($0 * 10).rounded() / 10)) }), in: 0.2...10) { editing in
+                if !editing { save(String(format: "%@: mouse sensitivity %.1f.", KeyMap.outputs[o], map.speed(o))) }
+            }
+            .frame(width: 110)
+            Text(String(format: "%.1f", map.speed(o))).monospacedDigit().frame(width: 30)
+        }
+    }
+
+    /// The view as a preset of its device in the presets folder, under a name the player types
+    private func savePreset() {
+        stop()
+        let a = NSAlert()
+        a.messageText = view == .keyboard ? "Save Keyboard Preset" : "Save Controller Preset"
+        a.informativeText = "A preset in the presets folder, for every game. A preset of the same name is replaced."
+        let f = NSTextField(frame: NSRect(x: 0, y: 0, width: 260, height: 24)); f.placeholderString = "Name"
+        a.accessoryView = f; a.addButton(withTitle: "Save"); a.addButton(withTitle: "Cancel")
+        a.window.initialFirstResponder = f
+        guard a.runModal() == .alertFirstButtonReturn else { return }
+        let typed = f.stringValue.trimmingCharacters(in: .whitespaces)
+        guard !typed.isEmpty else { return }
+        if let path = map.savePreset(typed, view, player) { status = "Saved as \(typed) (\((path as NSString).lastPathComponent))."; presets = KeyMap.presets(view) }
+        else { status = "Could not save the preset." }
+    }
+
+    /// The map as launcher.DM_KEYMAP: removed while it is the default, so the default of a later build applies
+    private func save(_ note: String) {
+        saved = map == .standard ? "" : map.string
+        status = note
+    }
+
+    /// Wait for the row's input: a key or a mouse button (the keyboard's view), or a controller's button or stick (a controller's view: any controller, as none is a player here)
+    private func start(_ t: Int, add: Bool = false) {
+        stop()
+        capturing = t; adding = add
+        let d = view
+        status = d == .keyboard ? "Press \(add ? "another" : "a") key or click a mouse button for \(KeyMap.label(target: t)) (Esc stops)."
+                                : "Press \(add ? "another" : "a") button or push a stick on a controller for \(KeyMap.label(target: t)) (Esc stops)."
+        if d == .controller {
+            var held = PadInputs.held()   // held when the wait began (or since): binds nothing until let go and pressed again
+            padTimer = Timer.scheduledTimer(withTimeInterval: 1.0 / 60, repeats: true) { _ in
+                let now = PadInputs.held(), fresh = now & ~held; held &= now
+                if fresh != 0, let t = capturing { bind(t, KeyMap.padSlot(fresh.trailingZeroBitCount)) }
+            }
+        }
+        var pending: Int?   // a modifier pressed: bound alone if let go before a key
+        monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown]) { e in
+            guard let t = capturing else { return e }
+            let f = e.modifierFlags, code = Int(e.keyCode)
+            if e.type == .keyDown && code == 53 && !f.contains(.shift) && !f.contains(.control) && !f.contains(.option) { stop(); status = ""; return nil }   // Esc: no change
+            if d == .controller { return e.type == .keyDown && !f.contains(.command) ? nil : e }   // a controller's view takes no key or click
+            if e.type == .leftMouseDown || e.type == .rightMouseDown || e.type == .otherMouseDown {   // a mouse button is an input as a key is (the click that started this has ended)
+                pending = nil
+                if let k = KeyMap.mouseKey(Int(e.buttonNumber)) { bind(t, KeyMap.slot(k, f)) } else { NSSound.beep() }
+                return nil
+            }
+            if e.type == .flagsChanged {
+                // a Shift, Control or Option key: down, it may start a chord; up with no key between, it is the binding. ⌘, Caps Lock and fn are not bindable
+                // that very key, left or right: the device-dependent bits (NX_DEVICE*KEYMASK), as keyboard_mac.h's kb_modifier_down
+                let bits: [Int: UInt] = [56: 0x2, 60: 0x4, 59: 0x1, 62: 0x2000, 58: 0x20, 61: 0x40]
+                guard let bit = bits[code] else { return e }
+                let down = f.rawValue & bit != 0
+                if down { pending = code } else if pending == code { pending = nil; bind(t, code) }
+                return nil
+            }
+            pending = nil
+            if e.isARepeat { return nil }
+            if f.contains(.command) { return e }   // ⌘ shortcuts stay the menus'
+            let slot = KeyMap.slot(code, f)
+            if KeyMap.bindable(slot) { bind(t, slot) } else { NSSound.beep() }
+            return nil
+        }
+    }
+
+    private func bind(_ t: Int, _ code: Int) {
+        guard KeyMap.fits(t, code) else { NSSound.beep(); return }
+        let also = adding, v = view
+        let was = map.bind(v, player, t, code, add: also)
+        stop()
+        let key = KeyMap.label(key: code), name = KeyMap.label(target: t)
+        save(was.map { "\(key) is \(name)\(also ? " too" : "") now; \(KeyMap.label(target: $0)) \(map.inputs(v, player, $0).isEmpty ? "has no input" : "keeps its other inputs")." } ?? "\(key) is \(name)\(also ? " too" : "").")
+    }
+
+    private func stop() {
+        if let m = monitor { NSEvent.removeMonitor(m) }
+        padTimer?.invalidate(); padTimer = nil
+        monitor = nil; capturing = nil; adding = false
     }
 }

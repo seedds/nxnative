@@ -92,6 +92,7 @@ proc_group = load_module('proc_group', REPO / 'dm/tools/proc_group.py')   # a jo
 tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work folder's quiet folders as one file each, and an old revision's compile cache
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
+tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
@@ -295,13 +296,16 @@ class Game:
             own = self.build / 'profile' / self.id
             if (own / 'shader_map.tsv').is_file():
                 extra = [own / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (own / n).is_file()]
+            else:
+                # An older build needs this revision's reader to generate the tables in dst.
+                extra = tool_inputs.shader_split_files(tree.path)
         key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
         if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
-        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst)
+        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
 
-    def _ensure_split(self, tree, dst):
+    def _ensure_split(self, tree, dst, table_inputs):
         if getattr(self, 'kind', None) != 'nvn': return
         tid = getattr(tree, 'id', str(tree.path))
         if (dst / 'shader_map.tsv').is_file():
@@ -328,7 +332,7 @@ class Game:
         dlc = [str(p) for p in sorted(aoc.iterdir()) if p.is_dir() or p.suffix == '.img'] if aoc.is_dir() else []
         split_py = tree.path / 'dm/gfx/tools/shader_split.py'
         manual = dst / 'shader_facts_manual.tsv'
-        key_parts = [digest([split_py, dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
+        key_parts = [digest(table_inputs + [dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
         for r, m in zip(roms, mains):
             rp, mp = Path(r), Path(m)
             key_parts.append(f'{rp}:{rp.stat().st_size if rp.is_file() else "dir"}:{mp}:{mp.stat().st_size}')

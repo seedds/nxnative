@@ -13,11 +13,12 @@ import sys
 import zlib
 
 import fuzzlib
+import kpka
 
 ss = fuzzlib.import_shader_split()
 
 HARNESS = 'shader_split'
-fuzzlib.guard(ss)
+fuzzlib.guard(ss, kpka)
 CTL, GFX, GLSLC = ss.CTL_MAGIC, ss.GFX_MAGIC, b'\x91\x68\x86\x19'
 
 
@@ -197,7 +198,7 @@ def seeds():
 
 def check(data):
     try:
-        if data[:4] == b'SDF\0': found = ss.sdf_shaders(data, '/fuzz.sdf')
+        if data[:4] == b'SDF\0': found = kpka.sdf_shaders(data, '/fuzz.sdf')
         elif data[:4] == b'NXSD':
             found = ss.nxsd_shaders(data, '/fuzz.nxsd'); ss.separable_pairs(ss.uniq_keys(found))
         elif data[:4] == b'arh1': ss.arh_entries(data); return

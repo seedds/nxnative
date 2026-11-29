@@ -210,6 +210,7 @@ jobs:
         run: |
           mkdir -p logs
           failed=0
+          env -u DM_GAME python dm/gfx/tests/test_kpka.py || failed=1
           for f in dm/tools/tests/test_*.py dm/ios/tests/test_*.py dm/gfx/tests/test_*.py; do
             echo "::group::$f"
             python -m unittest -v "$f" 2>&1 | tee "logs/$(basename "$f").log" || { echo "::error::$f failed"; failed=1; }

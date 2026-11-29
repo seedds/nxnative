@@ -846,6 +846,15 @@ static void pool_depth_snapshot_case(void) {
     fb_prepare(pr); fb_prepare(pr);
     CHECK(g_enc && first && fb_pool_table(binding) == first && !g_fb_dread, "consecutive depth-writing draws reuse the copied table in one pass");
     rp_end();
+    // Ordering-only barrier (0x3) does not advance g_fb_bar; a cache-invalidating barrier with no depth write reuses the snapshot without copying.
+    uint64_t bar0 = g_fb_bar;
+    exec_barrier(NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT);
+    CHECK(g_fb_bar == bar0, "ordering-only (0x3) barrier does not advance g_fb_bar");
+    g_fb_pool_snap_dw_seq = g_fb_pool_dw_seq;   // simulate clean depth (no depth write since last snapshot)
+    uint64_t enc0 = g_cm_enc;
+    g_fb_bar++;
+    fb_prepare(pr);
+    CHECK(g_cm_enc == enc0 && g_fb_pool_copied && g_fb_pool_bar == g_fb_bar, "barrier without depth write skips redundant pool depth snapshot copy");
     R.clear_d = 1; R.cd = 0.75;
     g_fb_bar++;
     fb_prepare(pr);

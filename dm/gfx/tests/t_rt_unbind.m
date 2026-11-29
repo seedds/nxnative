@@ -393,15 +393,18 @@ static void leading_subset(prog_t *red_pg, prog_t *green_pg, id<MTLLibrary> lib,
         ip->sh[1]->rf.bindless = 1; ip->sh[1]->rf.pool = 1; ip->sh[1]->rf.color_known = 1; ip->sh[1]->rf.color_mask = 1;
         ip->sh[1]->rf.nb = 1; ip->sh[1]->rf.b[0] = (nvn_rbind){.kind=NVN_RB_IMGP,.dtt=MTLTextureType2D,.dpf=NVN_DPF_FLOAT};
         serial_put(imgp_pg.serial, ip);
-        for (int with_bar = 0; with_bar < 2; with_bar++) {
+        for (int bar_kind = 0; bar_kind < 3; bar_kind++) {
             chain c = {0};
             emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, red_pg, 3); triangle(&c);
-            if (with_bar) { uint32_t bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT; emit(&c, OP_BARRIER, &bits, 4); }
+            if (bar_kind == 1) { uint32_t bits = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT; emit(&c, OP_BARRIER, &bits, 4); }
+            else if (bar_kind == 2) { uint32_t bits = NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_INVALIDATE_TEXTURE_BIT; emit(&c, OP_BARRIER, &bits, 4); }
             emit(&c, OP_SET_RT, &sub, sizeof sub); program(&c, &pool_pg, 3); triangle(&c);
             chain warm = c; run(&warm);
             uint64_t before = g_stat_pass; run(&c);
-            CHECK(g_stat_pass - before == (with_bar || !rtc_on() ? 2u : 1u),
-                  with_bar ? "bindless pool draw splits after an intervening barrier" : "bindless pool draw continues across a barrier-free redundant SetRenderTargets");
+            CHECK(g_stat_pass - before == (bar_kind == 2 || !rtc_on() ? 2u : 1u),
+                  bar_kind == 2 ? "bindless pool draw splits after a cache-invalidating barrier"
+                  : bar_kind == 1 ? "bindless pool draw continues across an ordering-only (0x3) barrier"
+                  : "bindless pool draw continues across a barrier-free redundant SetRenderTargets");
             pixels(&c0, 0, 255, "bindless pool continuation renders expected pixels");
         }
         {

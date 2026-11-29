@@ -500,9 +500,12 @@ int main(void) { @autoreleasepool {
     CHECK(g_enc == enc14, "14 ua_prepare_prog does not split open render pass for active RT in g_ua_bdirty");
     CHECK(g_ua_copies == c0, "14 ua_prepare_prog performs zero alias copies while target is active RT");
     rp_end();
-    // Subsequent compute dispatch (even while R.has_rt still holds act_rt) must sync the final blue pixels once.
+    // Subsequent compute dispatch before a cache-invalidating barrier defers; after a barrier it syncs the final blue pixels once.
     ua_prepare_shader(cs_bindless14, 5);
-    CHECK(g_ua_copies == c0 + 1, "14 subsequent compute dispatch syncs act_rt to bindless alias once");
+    CHECK(g_ua_copies == c0, "14 bindless compute dispatch without barrier defers GPU write sync");
+    g_fb_bar++;
+    ua_prepare_shader(cs_bindless14, 5);
+    CHECK(g_ua_copies == c0 + 1, "14 subsequent compute dispatch after barrier syncs act_rt to bindless alias once");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "14 submission completes");
     {
         id<MTLBuffer> got14 = bytes_of(mact_al);
@@ -544,7 +547,10 @@ int main(void) { @autoreleasepool {
     CHECK(g_ua_copies == c0, "14b mid-pass recycled bindless alias performs zero copies while scene RT is active");
     rp_end();
     ua_prepare_shader(cs_bindless_f, 5);
-    CHECK(g_ua_copies == c0 + 1, "14b post-pass compute dispatch syncs active scene RT to recycled bindless alias once");
+    CHECK(g_ua_copies == c0, "14b post-pass compute dispatch without barrier defers recycled bindless alias sync");
+    g_fb_bar++;
+    ua_prepare_shader(cs_bindless_f, 5);
+    CHECK(g_ua_copies == c0 + 1, "14b post-pass compute dispatch after barrier syncs active scene RT to recycled bindless alias once");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "14b second pass completes");
     R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL; R.clear_c[0] = 0;
 
@@ -587,6 +593,32 @@ int main(void) { @autoreleasepool {
     rp_end();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "15 submission completes");
     R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL;
+
+    // 16. Partial-rect all-zero clear_tex uses zero_buf blit (0 render passes) and preserves pixels outside the rect.
+    static uint8_t s16[STOR];
+    tex_t z16 = tex2d(NVN_FORMAT_RGBA8, W, H, s16);
+    mtl_tex_init(&z16);
+    mtl_sub_begin();
+    id<MTLTexture> mz16 = base_of(&z16);
+    enc_b_copy_buffer_texture(blit(), p1, 0, ROW, SIZE, MTLSizeMake(W, H, 1), mz16, 0, 0, MTLOriginMake(0, 0, 0));
+    fam_mark_valid(mz16);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "16 initial fill completes");
+    p_clear_tex ct16 = {.tex = &z16, .r = {2, 2, 0, 4, 4, 1}, .mask = 0xf, .c.f = {0, 0, 0, 0}};
+    uint64_t p0_16 = g_stat_pass;
+    mtl_sub_begin(); clear_tex(&ct16);
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "16 partial zero clear_tex completes");
+    CHECK(g_stat_pass == p0_16, "16 partial all-zero clear_tex opens zero render passes");
+    {
+        id<MTLBuffer> got16 = bytes_of(base_of(&z16));
+        const uint32_t *gpx = (const uint32_t *)got16.contents;
+        const uint32_t *epx = (const uint32_t *)p1.contents;
+        int ok16 = 1;
+        for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+            int inside = x >= 2 && x < 6 && y >= 2 && y < 6;
+            ok16 &= gpx[y * W + x] == (inside ? 0u : epx[y * W + x]);
+        }
+        CHECK(ok16, "16 partial all-zero clear_tex zeros inside rect and preserves outside pixels");
+    }
 
     printf("t_texel_alias: %d checks, %d failed (ua_copies=%llu, zero_fills=%llu)\n", checks, failed, (unsigned long long)g_ua_copies, (unsigned long long)g_ua_zero_fills);
     return failed != 0;

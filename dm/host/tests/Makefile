@@ -251,6 +251,20 @@ $(B)/t_audio_input: t_audio_input.c ../audio_input.c ../audio_input.h | $(B)
 audio-input: $(B)/t_audio_input
 	$(B)/t_audio_input
 run: audio-input
+$(B)/t_audio_in: t_audio_in.c ../hle_audio.c ../audio_input.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_audio_in.c ../hle_bigstack.c ../audio_input.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+.PHONY: audio-in
+audio-in: $(B)/t_audio_in
+	$(B)/t_audio_in
+run: audio-in
+$(B)/t_mic_tone: t_mic_tone.c | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -o $@ t_mic_tone.c -framework AudioToolbox -framework CoreAudio -framework CoreFoundation
+.PHONY: mic-tone
+mic-tone: $(B)/t_mic_tone   # a 1 kHz loopback feeder for the microphone check: not in `run`
+$(B)/t_audio_in_live: t_audio_in_live.c ../hle_audio.c ../audio_input.c ../audio_input_mac.m ../audio_input_dualsense_mac.m ../dualsense_mic_mac.c ../audio_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fobjc-arc -I.. $(GINC) -o $@ t_audio_in_live.c ../hle_bigstack.c ../audio_input.c ../audio_input_mac.m ../audio_input_dualsense_mac.m ../dualsense_mic_mac.c -framework AudioToolbox -framework CoreAudio -framework AVFAudio -framework CoreFoundation -framework IOKit -framework IOUSBHost
+.PHONY: audio-in-live
+audio-in-live: $(B)/t_audio_in_live   # real input device, for the microphone loopback check: not in `run`
 $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_dualsense_mic.c ../dualsense_mic_mac.c
 .PHONY: dualsense-mic

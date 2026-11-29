@@ -46,6 +46,35 @@ int dm_audio_input_read(dm_audio_input_stream *stream, void *dst, int frames);
 float dm_audio_input_gain(const dm_audio_input_stream *stream);
 void dm_audio_input_set_gain(dm_audio_input_stream *stream, float gain);
 
+// ---- nn::audio::AudioIn, the legacy audin service ----
+// The game appends AudioInBuffer descriptors and takes them back filled. The descriptor is the SDK's own
+// five-word object (hle.h asserts aout_buf's offsets; AudioInBuffer has the same layout). One capture queue
+// per AudioIn pulls from the same microphone capture the SDK 21 streams read, so both APIs can be open at once.
+// The capture core is mono: an AudioIn that opened with more channels gets the same signal on each (a
+// microphone is one point source), and every returned data size stays within what the buffer declared.
+typedef struct { void *next; void *ptr; uint64_t cap, size, offset; } dm_ain_buffer;
+typedef struct dm_audio_in dm_audio_in;
+
+dm_audio_in *dm_audio_in_open(int format, int channels, int rate);
+void dm_audio_in_close(dm_audio_in *in);
+int dm_audio_in_start(dm_audio_in *in);                 // 0 started, -1 no device / not allowed
+int dm_audio_in_stop(dm_audio_in *in);                  // buffers released with the frames captured so far
+int dm_audio_in_state(const dm_audio_in *in);           // 0 started, 1 stopped, 2 closed
+int dm_audio_in_channels(const dm_audio_in *in);
+int dm_audio_in_append(dm_audio_in *in, dm_ain_buffer *buffer);   // bool: 0 when the queue is full
+dm_ain_buffer *dm_audio_in_released(dm_audio_in *in);
+int dm_audio_in_flush(dm_audio_in *in);                 // release every pending buffer, partial data kept
+int dm_audio_in_service(dm_audio_in *in);               // move captured frames into pending buffers; buffers completed
+int dm_audio_in_buffer_count(const dm_audio_in *in);    // appended and not yet released
+int dm_audio_in_contains(const dm_audio_in *in, const dm_ain_buffer *buffer);
+float dm_audio_in_gain(const dm_audio_in *in);
+void dm_audio_in_set_gain(dm_audio_in *in, float gain);
+
+// DM_MIC_LOG reports go through here: the host sets it to its own log sink once (hle_audio.c). Unset, lines
+// go to stderr, which is what the standalone capture test reads.
+extern void (*dm_audio_input_log)(const char *line);
+
+
 // The platform callback supplies planar Float32 samples at the device sample rate.
 // Conversion and fan-out use preallocated queues and do not take locks.
 void dm_audio_input_process(const float *const *channels, int channel_count, uint32_t frames, double sample_rate);

@@ -865,29 +865,149 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
     return b;
 }
 
-// Audio input (a microphone): the host has none. SDL3's Switch audio driver lists the input devices when its audio starts (Absolum); the SDK's versions reach the audin service.
-// No device is listed and an open fails, so the calls that need an open AudioIn are never reached; they still answer without touching the guest object, in case a game ignores the open's result.
-// The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) only fill and read the game's own struct and run in the sdk
-HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; the host has no microphone: 0 entries", int, h_ai_List, void *info, int n) { (void)info; (void)n; return 0; }
-static Result ai_open(const char *name, void *lr) {
-    static _Atomic int once; char sb[64];
-    if (!atomic_exchange(&once, 1)) LOG("audio input %s: the host has no microphone, the open fails (call site %s)", name ? name : "(default)", site(lr, sb, sizeof sb));
-    return RES_FAIL;
+// Audio input (the legacy audin service): the game appends AudioInBuffers and takes them back filled from the
+// same Mac microphone capture that the SDK 21 input streams read (audio_input.c). ListAudioIns reports the one
+// virtual input device, "AudioVirtualInput"; an AudioInInfo is 0x100 bytes of name (switchbrew's audin: a
+// listing carries no more), and the channels and rate come from the open and the Get* calls below. A machine
+// with no input device, or DM_MIC=0, answers exactly as before: 0 entries and every open fails.
+// The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) only fill and read
+// the game's own struct and run in the sdk: AudioInBuffer has aout_buf's layout (hle.h).
+enum { AIN_STARTED = 0, AIN_STOPPED = 1 };
+typedef struct {
+    dm_audio_in *in;
+    void *event;
+    _Atomic int run;
+    dispatch_semaphore_t wake;
+    pthread_t th;
+    int id, ch;
+} ain;
+static void ain_info(void *g, int ch, int state) { uint32_t *f = g; f[0] = RATE; f[1] = (uint32_t)ch; f[2] = FMT_PCM16; f[3] = (uint32_t)state; }
+static void mic_log_line(const char *line) { LOG("%s", line); }   // audio_input.c's DM_MIC_LOG lines join the host log
+static void mic_log_init(void) { if (!dm_audio_input_log) dm_audio_input_log = mic_log_line; }
+
+// The guest's release event fires when buffers go back; one wake per batch, as the AudioOut notifier does.
+// Service every 5 ms while recording (the capture callback fills the queue), 100 ms when stopped.
+static void *ain_pump(void *p) {
+    ain *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);
+    for (;;) {
+        int started = dm_audio_in_state(a->in) == AIN_STARTED;
+        dispatch_semaphore_wait(a->wake, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(started ? 5 : 100) * 1000000));
+        if (!atomic_load_explicit(&a->run, memory_order_acquire)) break;
+        if (dm_audio_in_service(a->in) && a->event) hle_signal_system_event(a->event);
+    }
+    return NULL;
 }
-HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE", "connect to the audin service; no microphone on the host: fails",
-          Result, h_ai_Open, void *g, void *ev, const char *name, const void *param) { (void)g; (void)ev; (void)param; return ai_open(name, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE", "connect to the audin service (no buffer event: Patrick's Parabox imports this one); no microphone on the host: fails",
-          Result, h_ai_OpenNoEv, void *g, const char *name, const void *param) { (void)g; (void)param; return ai_open(name, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE", "connect to the audin service (default device); no microphone on the host: fails",
-          Result, h_ai_OpenDef, void *g, void *ev, const void *param) { (void)g; (void)ev; (void)param; return ai_open(NULL, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio12StartAudioInEPNS0_7AudioInE", "start recording; never opened on the host: fails", Result, h_ai_Start, void *g) { (void)g; return RES_FAIL; }
-HLE_FORCE("_ZN2nn5audio11StopAudioInEPNS0_7AudioInE", "stop recording; never opened on the host", void, h_ai_Stop, void *g) { (void)g; }
-HLE_FORCE("_ZN2nn5audio12CloseAudioInEPNS0_7AudioInE", "close the audio input; never opened on the host", void, h_ai_Close, void *g) { (void)g; }
-HLE_FORCE("_ZN2nn5audio19AppendAudioInBufferEPNS0_7AudioInEPNS0_13AudioInBufferE", "append a recording buffer; never opened on the host: refused", unsigned, h_ai_Append, void *g, void *b) { (void)g; (void)b; return 0; }
-HLE_FORCE("_ZN2nn5audio24GetReleasedAudioInBufferEPNS0_7AudioInE", "get a recorded buffer; never opened on the host: none", void *, h_ai_Released, void *g) { (void)g; return NULL; }
+
+static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *param, void *lr) {
+    if (!g || objmap_get(g)) return RES_FAIL;
+    mic_log_init();
+    int rate = param ? *(const int32_t *)param : 0;
+    int ch = param ? *(const uint16_t *)(param + 4) : 0;
+    if (!ch) {   // 0: the device's own channel count (AudioInParameter is sample rate, channel count, as AudioOutParameter)
+        dm_audio_input_platform_info(NULL, NULL, NULL, &ch);
+        if (!ch) ch = 2;
+    }
+    char sb[64];
+    if (rate && rate != RATE) {
+        LOG("[RED] AudioIn sample rate %d: audin takes 48 kHz only, the open fails (call site %s)", rate, site(lr, sb, sizeof sb));
+        return 0x699u;
+    }
+    if (ch < 1 || ch > 2) {
+        LOG("[RED] AudioIn channels %d: the host captures one or two, the open fails (call site %s)", ch, site(lr, sb, sizeof sb));
+        return RES_FAIL;
+    }
+    dm_audio_in *in = dm_audio_in_open(FMT_PCM16, ch, RATE);
+    if (!in) {
+        static _Atomic int once;
+        if (!atomic_exchange(&once, 1)) LOG("audio input %s: the host has no input device (or DM_MIC=0), the open fails (call site %s)", name ? name : "(default)", site(lr, sb, sizeof sb));
+        return RES_FAIL;
+    }
+    ain *a = calloc(1, sizeof *a);
+    if (!a) { dm_audio_in_close(in); return RES_FAIL; }
+    a->in = in; a->event = ev; a->ch = ch;
+    a->wake = dispatch_semaphore_create(0);
+    static _Atomic int nopen; a->id = atomic_fetch_add(&nopen, 1);
+    atomic_init(&a->run, 1);
+    if (ev) hle_bind_system_event(ev, 1);   // the buffer release event, bound on the guest thread as AudioOut's
+    if (pthread_create(&a->th, NULL, ain_pump, a)) { dm_audio_in_close(in); free(a); return RES_FAIL; }
+    objmap_put(g, a);
+    ain_info(g, ch, AIN_STOPPED);
+    LOG("audio in #%d OpenAudioIn %s channels %d 48000 Hz PCM16%s (call site %s)", a->id, name ? name : "(default)", ch, ev ? "" : ", no release event (the game polls)", site(lr, sb, sizeof sb));
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; the host's one virtual input, or none", int, h_ai_List, void *info, int n) {
+    if (!info || n <= 0 || !dm_audio_input_available()) return 0;
+    mic_log_init();
+    char *names = info; memset(names, 0, 0x100); strlcpy(names, DM_AUDIO_INPUT_DEVICE, 0x100);
+    char name[0x100] = "unknown"; double rate = 0.0; int channels = 0;
+    dm_audio_input_platform_info(name, NULL, &rate, &channels);
+    LOG("audio input: ListAudioIns reports \"%s\" (%d channels, %.0f Hz, PCM16)", names, channels, rate);
+    return 1;
+}
+HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE", "connect to audin; a capture queue on the host microphone",
+          Result, h_ai_Open, void *g, void *ev, const char *name, const uint8_t *param) { return ai_open_at(g, ev, name, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE", "connect to audin (no buffer event: Patrick's Parabox imports this one); a capture queue on the host microphone",
+          Result, h_ai_OpenNoEv, void *g, const char *name, const uint8_t *param) { return ai_open_at(g, NULL, name, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE", "connect to audin (default device); a capture queue on the host microphone",
+          Result, h_ai_OpenDef, void *g, void *ev, const uint8_t *param) { return ai_open_at(g, ev, NULL, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE", "connect to audin (default device, no event); a capture queue on the host microphone",
+          Result, h_ai_OpenDefNoEv, void *g, const uint8_t *param) { return ai_open_at(g, NULL, NULL, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio12StartAudioInEPNS0_7AudioInE", "start capturing into the appended buffers", Result, h_ai_Start, void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return RES_FAIL;
+    int result = dm_audio_in_start(a->in);
+    if (!result) { ain_info(g, a->ch, AIN_STARTED); dispatch_semaphore_signal(a->wake); }
+    LOG("audio in #%d StartAudioIn %s", a->id, result ? "failed; capture unavailable (no device, macOS permission, or DM_MIC=0)" : "started");
+    return result ? RES_FAIL : RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio11StopAudioInEPNS0_7AudioInE", "stop capturing; pending buffers come back with the frames captured so far", void, h_ai_Stop, void *g) {
+    ain *a = objmap_get(g); if (!a) return;
+    int released = dm_audio_in_stop(a->in);
+    ain_info(g, a->ch, AIN_STOPPED);
+    if (released && a->event) hle_signal_system_event(a->event);
+}
+HLE_FORCE("_ZN2nn5audio12CloseAudioInEPNS0_7AudioInE", "close the audio input", void, h_ai_Close, void *g) {
+    ain *a = objmap_del(g); if (!a) return;
+    int released = dm_audio_in_stop(a->in);
+    atomic_store_explicit(&a->run, 0, memory_order_release);
+    dispatch_semaphore_signal(a->wake);
+    pthread_join(a->th, NULL);
+    if (released && a->event) hle_signal_system_event(a->event);
+    dm_audio_in_close(a->in);
+    free(a);
+}
+HLE_FORCE("_ZN2nn5audio19AppendAudioInBufferEPNS0_7AudioInEPNS0_13AudioInBufferE", "append a recording buffer; false when the queue is full", unsigned, h_ai_Append, void *g, dm_ain_buffer *b) {
+    ain *a = objmap_get(g); if (!a || !b) return 0;
+    int ok = dm_audio_in_append(a->in, b);
+    if (ok) dispatch_semaphore_signal(a->wake);
+    return (unsigned)ok;
+}
+HLE_FORCE("_ZN2nn5audio24GetReleasedAudioInBufferEPNS0_7AudioInE", "get a recorded buffer; NULL if none", dm_ain_buffer *, h_ai_Released, void *g) {
+    ain *a = objmap_get(g); return a ? dm_audio_in_released(a->in) : NULL;
+}
 HLE_FORCE("_ZN2nn5audio20GetAudioInSampleRateEPKNS0_7AudioInE", "recording sample rate", int, h_ai_Rate, const void *g) { (void)g; return RATE; }
-HLE_FORCE("_ZN2nn5audio22GetAudioInChannelCountEPKNS0_7AudioInE", "recording channel count", int, h_ai_Ch, const void *g) { (void)g; return 2; }
+HLE_FORCE("_ZN2nn5audio22GetAudioInChannelCountEPKNS0_7AudioInE", "recording channel count", int, h_ai_Ch, const void *g) { ain *a = objmap_get(g); return a ? a->ch : 2; }
 HLE_FORCE("_ZN2nn5audio22GetAudioInSampleFormatEPKNS0_7AudioInE", "recording sample format", int, h_ai_Fmt, const void *g) { (void)g; return FMT_PCM16; }
+HLE_FORCE("_ZN2nn5audio15GetAudioInStateEPKNS0_7AudioInE", "recording state: 0 started, 1 stopped", int, h_ai_State, const void *g) {
+    ain *a = objmap_get(g); return a && dm_audio_in_state(a->in) == AIN_STARTED ? 0 : 1;
+}
+HLE_FORCE("_ZN2nn5audio14GetAudioInNameEPKNS0_7AudioInE", "device name", const char *, h_ai_Name, const void *g) { (void)g; return DM_AUDIO_INPUT_DEVICE; }
+HLE_FORCE("_ZN2nn5audio21GetAudioInBufferCountEPKNS0_7AudioInE", "buffers appended and not yet released", unsigned, h_ai_BufCount, const void *g) {
+    ain *a = objmap_get(g); return a ? (unsigned)dm_audio_in_buffer_count(a->in) : 0;
+}
+HLE_FORCE("_ZN2nn5audio19FlushAudioInBuffersEPNS0_7AudioInE", "release every pending buffer with the frames captured so far", void, h_ai_Flush, void *g) {
+    ain *a = objmap_get(g); if (!a) return;
+    if (dm_audio_in_flush(a->in) && a->event) hle_signal_system_event(a->event);
+}
+HLE_FORCE("_ZN2nn5audio21ContainsAudioInBufferEPKNS0_7AudioInEPNS0_13AudioInBufferE", "whether the buffer is still in the input's queues", unsigned, h_ai_Contains, const void *g, const dm_ain_buffer *b) {
+    ain *a = objmap_get(g); return a && dm_audio_in_contains(a->in, b);
+}
+HLE_FORCE("_ZN2nn5audio20GetAudioInDeviceGainEPKNS0_7AudioInE", "device gain", float, h_ai_GetGain, const void *g) {
+    ain *a = objmap_get(g); return a ? dm_audio_in_gain(a->in) : 1.0f;
+}
+HLE_FORCE("_ZN2nn5audio20SetAudioInDeviceGainEPNS0_7AudioInEfNS_8TimeSpanE", "set the device gain without a ramp", void, h_ai_SetGain, void *g, float gain, int64_t time_span) {
+    (void)time_span; ain *a = objmap_get(g); if (a) dm_audio_in_set_gain(a->in, gain);
+}
 
 // ---------- SDK 21's OutputStream (Xenoblade Chronicles 2's Switch 2 Edition, SDK 21.4.4) ----------
 // nn::audio::OpenOutputStream on a virtual output device (GetDefaultVirtualOutputDevice) takes a StreamFormat {sample format, channels, sample rate} and a capacity in frames; the game
@@ -1028,6 +1148,7 @@ typedef struct { int32_t format, channels, rate; } os_format;   // nn::audio::St
 // SDK 21/22 polling input streams. The host opens a capture queue only when the player enabled the microphone and macOS granted access.
 HLE_FORCE("_ZN2nn5audio23ListVirtualInputDevicesEPNS0_15AudioDeviceNameEi", "list an input device without prompting; the Mac launcher requests permission before play", int, h_is_List, void *names, int n) {
     if (!names || n <= 0 || !dm_audio_input_available()) return 0;
+    mic_log_init();
     dm_audio_input_device_name(names);
     LOG("audio input: ListVirtualInputDevices returns 1 virtual device");
     return 1;
@@ -1041,6 +1162,7 @@ HLE_FORCE("_ZN2nn5audio31GetVirtualInputDevicePropertiesEPNS0_23VirtualDevicePro
 HLE_FORCE("_ZN2nn5audio15OpenInputStreamEPNS0_15InputStreamTypeEPvmRKNS0_15AudioDeviceNameERKNS0_12StreamFormatEi", "open a polling queue; hardware start is deferred until StartInputStream", Result, h_is_Open,
           void *g, void *buf, size_t size, const char *dev, const void *fmt, int frames) {
     (void)buf; (void)size;
+    mic_log_init();
     if (!g || !dev || !fmt || strncmp(dev, DM_AUDIO_INPUT_DEVICE, sizeof DM_AUDIO_INPUT_DEVICE) || objmap_get(g)) return RES_FAIL;
     os_format f; memcpy(&f, fmt, sizeof f);
     dm_audio_input_stream *s = dm_audio_input_open(f.format, f.channels, f.rate, frames);

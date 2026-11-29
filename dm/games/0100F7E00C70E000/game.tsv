@@ -29,6 +29,7 @@ sys_resource	0x1000000
 
 # ---- Graphics ----
 depth_mode	zero
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

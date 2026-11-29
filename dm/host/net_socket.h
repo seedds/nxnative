@@ -25,3 +25,14 @@ long dm_net_send(int fd, const void *buf, unsigned long len, int flags, const vo
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
 // nifm: the IPv4 address and mask of the first up, running, broadcast-capable non-loopback interface. 0 on success
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask);
+
+// Name resolution in network mode (hle_net_resolve.c), IPv4 only, through the system's DNS. GetAddrInfo returns Horizon's AiErrno (FreeBSD numbers) in the guest's layout:
+// nn::socket::AddrInfo, SDK 4's plain addrinfo, or for the C interface the one of the C++ resolver the game imports
+enum { DM_NET_AI_MODERN = 0, DM_NET_AI_SDK4 = 1, DM_NET_AI_C = 2 };
+int dm_net_getaddrinfo(const char *host, const char *service, const void *hints, void **result, int layout);
+void dm_net_freeaddrinfo(void *result);   // ignores a pointer the host did not give
+const char *dm_net_gai_strerror(int code);
+// A thread-local entry valid until the thread's next call. A cancel ID from dm_net_request_cancel_handle lets dm_net_cancel end the lookup with ECANCELED; 0 is none
+void *dm_net_gethostbyname(const char *name, uint32_t cancel_id);
+uint32_t dm_net_request_cancel_handle(void);
+int dm_net_cancel(uint32_t cancel_id);

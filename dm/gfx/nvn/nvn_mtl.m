@@ -13151,16 +13151,21 @@ static void plain_compile_begin(void) { ser_compile_enter(1); }
 static void ser_compile_leave(int plain) { pthread_mutex_lock(&g_ser_mu); g_ser_plain -= plain; if (!--g_ser_compiles && g_ser_want) pthread_cond_broadcast(&g_ser_cv); pthread_mutex_unlock(&g_ser_mu); }
 static void ser_compile_end(void) { ser_compile_leave(0); }
 static void plain_compile_end(void) { ser_compile_leave(1); }
-// A stuck capture must not stop every later compile behind a waiting write: after SER_WAIT_MS the write can proceed beside captures of other periods. An unresolved plain compile
-// could still report service death, so the writer drops its period instead. New compiles stay held back until ser_end. Returns the unresolved plain count under that exclusion
-enum { SER_WAIT_MS = 2000 };
+// A stuck capture must not stop every later compile behind a waiting write: after g_ser_wait_ms the write can proceed beside captures of other periods. An unresolved plain compile
+// could still report service death, so the writer drops its period instead. New compiles stay held back until ser_end. Returns the unresolved plain count under that exclusion.
+// Bounded workaround for slow Metal compilation (#2513 / #2825 / #294): the offline prebuild tool (g_pre_tool) plays nothing and exits after its last write, so it waits up to
+// g_ser_tool_wait_ms (120 s) instead of 2 s, avoiding dropped full-period waves (single-threaded arch_pkg_recover retries or unkeyed losses) and #2513 serialize-beside-compile races
+// on multi-second compute/mesh compiles while still bounding a hung compile. Play and in-app prepare keep the 2 s bound. Tests may adjust g_ser_wait_ms / g_ser_tool_wait_ms.
+enum { SER_WAIT_MS = 2000, SER_TOOL_WAIT_MS = 120000 };
+static int g_ser_wait_ms = SER_WAIT_MS, g_ser_tool_wait_ms = SER_TOOL_WAIT_MS;
 static int ser_begin(void) {
     pthread_mutex_lock(&g_ser_mu); g_ser_want++;
-    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += SER_WAIT_MS / 1000; until.tv_nsec += (long)(SER_WAIT_MS % 1000) * 1000000;
+    const int wait_ms = g_pre_tool ? g_ser_tool_wait_ms : g_ser_wait_ms;
+    struct timespec until; clock_gettime(CLOCK_REALTIME, &until); until.tv_sec += wait_ms / 1000; until.tv_nsec += (long)(wait_ms % 1000) * 1000000;
     if (until.tv_nsec >= 1000000000) { until.tv_sec++; until.tv_nsec -= 1000000000; }
     while (g_ser_compiles && pthread_cond_timedwait(&g_ser_cv, &g_ser_mu, &until) != ETIMEDOUT) {}
     int left = g_ser_compiles, plain = g_ser_plain; pthread_mutex_unlock(&g_ser_mu);
-    static _Atomic int told; if (left && !atomic_exchange(&told, 1)) MLOG("pipeline archive: %d compiles still under way after %d ms (%d plain): %s", left, SER_WAIT_MS, plain,
+    static _Atomic int told; if (left && !atomic_exchange(&told, 1)) MLOG("pipeline archive: %d compiles still under way after %d ms (%d plain): %s", left, wait_ms, plain,
         plain ? "the period is not written before those compiles report their errors" : "the write goes ahead beside captures of other periods (Metal may crash on that, see ser_begin)");
     return plain;
 }
@@ -13348,10 +13353,11 @@ static void fn_release(const uint64_t *k, int n) {
     for (int i = 0; i < n; i++) for (int j = 0; j < g_fn_nbusy; j++) if (g_fn_busy[j] == k[i]) { g_fn_busy[j] = g_fn_busy[--g_fn_nbusy]; break; }
     pthread_cond_broadcast(&g_fn_cv); pthread_mutex_unlock(&g_fn_mu);
 }
+static int fn_wait_ms(void) { return g_pre_tool ? g_ser_tool_wait_ms : g_fn_wait_ms; }
 static void fn_gave_up(const char *what) {   // a capture's wait ran out: it is built without the archive
     if (!atomic_fetch_add(&g_fn_plain, 1))
         MLOG("pipeline archive: a %s capture waited %d ms for another of the same shader function: built without the archive (Metal crashes on two at once, fn_claim); "
-             "the prebuild tool's last line counts them", what, g_fn_wait_ms);
+             "the prebuild tool's last line counts them", what, fn_wait_ms());
 }
 static int arch_pkg_on(void) { return g_pre_tool || g_pre_out != nil; }
 static void arch_pkg_reset(void) {
@@ -13449,7 +13455,7 @@ static id<MTLRenderPipelineState> arch_capture_try(MTL4PipelineDescriptor *d, NS
     if (arch_pkg_on()) arch_pkg_note_fallback(d, vd, 0, ps != nil, ce, pe);
     return ps;
 }
-static id<MTLRenderPipelineState> arch_capture(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) { return arch_capture_try(d, e, vd, captured, g_fn_wait_ms, NULL); }
+static id<MTLRenderPipelineState> arch_capture(MTL4PipelineDescriptor *d, NSError **e, int vd, int *captured) { return arch_capture_try(d, e, vd, captured, fn_wait_ms(), NULL); }
 // The same for a compute pipeline (cps_new). It counts as a base with a vertex layout does: its file is a plain one, never a p<seq> file, so its lookups skip the prebuild's files
 static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor *d, NSError **e, int *captured) {
     if (captured) *captured = 0;
@@ -13460,7 +13466,7 @@ static id<MTLComputePipelineState> arch_capture_cs(MTL4ComputePipelineDescriptor
         return ps;
     }
     uint64_t fk[3]; int fn = fn_ids(d, fk);
-    if (!fn_claim(fk, fn, g_fn_wait_ms)) {
+    if (!fn_claim(fk, fn, fn_wait_ms())) {
         fn_gave_up("compute");
         NSError *pe = nil; id<MTLComputePipelineState> ps = plain_cps(d, &pe);
         if (e && pe) *e = pe;
@@ -13683,6 +13689,13 @@ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError
         if (ps) return ps;
     }
     uint64_t t1 = bp_now();
+    if (g_pre_tool && g_comp4 && d) {
+        // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
+        // of compiling via MTLDevice (dev_cps, a plain compile) and then compiling a second time serially on arch_harvest_q.
+        ps = arch_capture_cs(d, e, NULL);
+        if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); }
+        return ps;
+    }
     ps = dev_cps(fn_dev_b(f, off), e);
     if (ps) { atomic_fetch_add(&g_cps_built, 1); atomic_fetch_add(&g_cps_build_ns, bp_now() - t1); arch_harvest(d, 0); }
     return ps;
@@ -13823,6 +13836,10 @@ enum ArchFlush { ARCH_FLUSH_NORMAL, ARCH_FLUSH_NOW, ARCH_FLUSH_TIMER, ARCH_FLUSH
 // Returns 1 when a windowed timer needs to try again. The timer claims the Metal serialization gate before detaching the period and writes it on this queue right away.
 static int arch_hand_over(ArchEpoch *only, enum ArchFlush mode) {
     int warm_due = 0, batchable = mode == ARCH_FLUSH_FULL;
+    // Bulk prebuild and prepare waves (g_pre_tool, prepare_prebuild, warm_prepare) write full ARCH_PERIOD_MAX periods in parallel waves and drain the remainder at each pass's end.
+    // The 10 s idle-play timer armed by pso_build_ex and arch_harvest must not cut partial files or bump g_arch_flush_gen during those passes (otherwise pre_warm_lists leaves
+    // dozens of partial files that the next start compacts, and breaks ARCH_SER_BATCH wave batching).
+    if (mode == ARCH_FLUSH_TIMER && (g_pre_tool || atomic_load(&g_arch_batching) > 0)) return 0;
     if (!g_arch_cap || (!only && mode != ARCH_FLUSH_NOW && atomic_load(&g_warm_running) && !(warm_due = arch_warm_flush_due()))) return 0;
     int windowed_timer = mode == ARCH_FLUSH_TIMER && mtl_has_window();
     if (windowed_timer && arch_recent_present()) return 1;
@@ -13933,7 +13950,7 @@ static int arch_pkg_recover(void) {
                 @autoreleasepool {
                     NSError *e = nil; int cap = 0;
                     if (compute) (void)arch_capture_cs((MTL4ComputePipelineDescriptor *)d, &e, &cap);
-                    else (void)arch_capture_try(d, &e, vd, &cap, g_fn_wait_ms, NULL);
+                    else (void)arch_capture(d, &e, vd, &cap);
                 }
             }
             arch_flush_wait();
@@ -13950,7 +13967,7 @@ static int arch_pkg_recover(void) {
             @autoreleasepool {
                 NSError *e = nil; int cap = 0;
                 if (compute) (void)arch_capture_cs((MTL4ComputePipelineDescriptor *)d, &e, &cap);
-                else (void)arch_capture_try(d, &e, vd, &cap, g_fn_wait_ms, NULL);
+                else (void)arch_capture(d, &e, vd, &cap);
             }
             arch_flush_wait();   // isolate each unconfirmed pipeline in its own period so a deterministic crasher cannot discard innocent entries
         }
@@ -15406,7 +15423,7 @@ int mtl_pso_prebuild_tool(void) {
     else if (lists) MLOG("pipeline prebuild: no Metal 4 compiler or no archive to capture into: the prewarm lists are left to the first start");
     arch_batch_end();
     MLOG("pipeline prebuild: %d captures found another of the same shader function under way (fn_claim); %d of them waited %d ms in vain and were built without the archive",
-         (int)atomic_load(&g_fn_waits), (int)atomic_load(&g_fn_plain), g_fn_wait_ms);
+         (int)atomic_load(&g_fn_waits), (int)atomic_load(&g_fn_plain), fn_wait_ms());
     if (!g_pre_out) {
         if (g_comp4 && g_arch_cap) (void)arch_pkg_recover();
         return 1;

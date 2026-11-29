@@ -690,6 +690,13 @@ static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvSh
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(m4, 1);
             return ps;
         }
+        if (g_pre_tool) {
+            // The prebuild tool keeps nothing and only wants the archive capture: capture directly on the worker thread instead
+            // of compiling via MTLDevice (dev_mps, a plain compile) and then compiling a second time serially on arch_harvest_q.
+            ps = arch_capture(m4, error, 0, NULL);
+            if (ps) g_mtk_built++;
+            return ps;
+        }
     }
     MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
     m.meshFunction = fn_dev_b(ms->fn, off); m.fragmentFunction = fn_dev_b(ff, off); m.maxTotalThreadsPerMeshThreadgroup = ms->mesh_threads;

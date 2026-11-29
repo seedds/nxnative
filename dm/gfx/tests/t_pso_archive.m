@@ -268,6 +268,30 @@ static void compute_pipelines(void) {
         EXPECT(quit ? "queued capture, quit: written" : "queued capture, flush: written", files + 1, archive_files(@(kdir)).count);
         EXPECT(quit ? "queued capture, quit: nothing left" : "queued capture, flush: nothing left", 0, g_arch_new);
     }
+    // prebuild tool direct capture: captures on the calling thread without dev_cps or arch_harvest_q, and writes to the archive
+    {
+        NSString *st = [src stringByReplacingOccurrencesOfString:@"void k(" withString:@"void kt("];
+        id<MTLLibrary> lt = [g_dev newLibraryWithSource:st options:nil error:&err];
+        id<MTLFunction> ft = fn4_note([lt newFunctionWithName:@"kt"], lt, @"kt", nil);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+        dispatch_async(arch_harvest_q(), ^{ dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); });
+        EXPECT("compute tool direct: harvest queue held", 0, dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        int saved_tool = g_pre_tool; g_pre_tool = 1; arch_pkg_reset();
+        built = g_cps_built; pending = g_arch_new;
+        id<MTLComputePipelineState> pt = cps_new(ft, &err);
+        EXPECT("compute tool direct: a pipeline", 1, pt != nil);
+        EXPECT("compute tool direct: counted as built", built + 1, g_cps_built);
+        EXPECT("compute tool direct: captured without arch_harvest_q", pending + 1, g_arch_new);
+        EXPECT("compute tool direct: its dispatch writes", 1, run_kernel(pt));
+        dispatch_semaphore_signal(release);
+        arch_flush_wait();
+        g_pre_tool = saved_tool; arch_pkg_reset();
+        NSArray<NSString *> *after = [archive_files(@(kdir)) sortedArrayUsingSelector:@selector(compare:)];
+        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(kdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        g_arch4 = fa ? @[fa] : @[];
+        built = g_cps_built; run = g_cps_run;
+        EXPECT("compute tool direct: archived pipeline serves next start", 1, cps_new(ft, &err) != nil && g_cps_run == run + 1 && g_cps_built == built);
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(kdir) error:nil]; g_arch_dir = saved; g_arch4 = @[];
 }
 // Draws mesh pipeline ps (one triangle over the target) into a 4x4 RGBA8 target cleared to red: 1 when the centre pixel is the fragment's colour, or red with no fragment
@@ -370,6 +394,28 @@ static void mesh_pipelines(void) {
     dispatch_sync(arch_harvest_q(), ^{});
     EXPECT("mesh without a descriptor: not captured", pending, g_arch_new);
     EXPECT("mesh without a descriptor: its draw writes", 1, mesh_draw_ok(up, 1));
+    // prebuild tool direct capture: captures on the calling thread without dev_mps or arch_harvest_q, and writes to the archive
+    {
+        pso_key kt = k; kt.cfmt[0] = MTLPixelFormatRGBA16Float;
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+        dispatch_async(arch_harvest_q(), ^{ dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); });
+        EXPECT("mesh tool direct: harvest queue held", 0, dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        int saved_tool = g_pre_tool; g_pre_tool = 1; arch_pkg_reset();
+        built = g_mtk_built; pending = g_arch_new;
+        id<MTLRenderPipelineState> pt = mtk_build(&kt, nil, ms, fs, &err, NULL);
+        EXPECT("mesh tool direct: a pipeline", 1, pt != nil && pt.maxTotalThreadgroupsPerMeshGrid > 0);
+        EXPECT("mesh tool direct: counted as built", built + 1, g_mtk_built);
+        EXPECT("mesh tool direct: captured without arch_harvest_q", pending + 1, g_arch_new);
+        dispatch_semaphore_signal(release);
+        arch_flush_wait();
+        g_pre_tool = saved_tool; arch_pkg_reset();
+        NSArray<NSString *> *after = [archive_files(@(mdir)) sortedArrayUsingSelector:@selector(compare:)];
+        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(mdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        g_arch4 = @[]; g_arch4p = fa ? @[fa] : @[];
+        built = g_mtk_built; arch = g_mtk_arch; int hit = 0;
+        id<MTLRenderPipelineState> qt = mtk_build(&kt, nil, ms, fs, &err, &hit);
+        EXPECT("mesh tool direct: archived pipeline serves next start", 1, qt != nil && hit && g_mtk_arch == arch + 1 && g_mtk_built == built);
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(mdir) error:nil]; g_arch_dir = saved; g_arch4 = @[]; g_arch4p = @[];
 }
 // Notes whether the compaction marker exists while the serializer writes (issue #342: a flush that does not return leaves it)
@@ -783,6 +829,42 @@ static void repeated_archive_miss(void) {
     nvn_hm_clear(&g_pbase_miss, hm_rel);
 }
 
+// A write's wait for a plain compile still running (ser_begin): in play it gives up after g_ser_wait_ms and drops its period; in the prebuild tool it waits past
+// play's bound up to g_ser_tool_wait_ms, while remaining bounded if a compile hangs (#294).
+static int plain_left_after(int tool, uint64_t compile_ms, uint64_t *waited_ms) {
+    g_pre_tool = tool; plain_compile_begin();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)compile_ms * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ plain_compile_end(); });
+    uint64_t t0 = now_ns(); int plain = ser_begin(); ser_end(); *waited_ms = (now_ns() - t0) / 1000000;
+    pthread_mutex_lock(&g_ser_mu); while (g_ser_compiles) { pthread_mutex_unlock(&g_ser_mu); usleep(10000); pthread_mutex_lock(&g_ser_mu); } pthread_mutex_unlock(&g_ser_mu);
+    g_pre_tool = 0; return plain;
+}
+static void tool_write_waits_for_compiles(void) {
+    EXPECT("ser_begin defaults: play 2 s, tool 120 s", 1, g_ser_wait_ms == SER_WAIT_MS && g_ser_tool_wait_ms == SER_TOOL_WAIT_MS);
+    int saved_play = g_ser_wait_ms, saved_tool = g_ser_tool_wait_ms;
+    g_ser_wait_ms = 120; g_ser_tool_wait_ms = 450;
+    uint64_t ms = 0;
+    EXPECT("in play a write leaves a plain compile running past g_ser_wait_ms unresolved", 1, plain_left_after(0, 260, &ms));
+    EXPECT("in play the write gave up near g_ser_wait_ms", 1, ms >= 90 && ms < 240);
+    EXPECT("the prebuild tool's write waits past play's bound for that compile", 0, plain_left_after(1, 260, &ms));
+    EXPECT("tool waited until the compile returned", 1, ms >= 220 && ms < 430);
+    EXPECT("the prebuild tool's write still gives up past g_ser_tool_wait_ms", 1, plain_left_after(1, 620, &ms));
+    EXPECT("tool gave up near g_ser_tool_wait_ms", 1, ms >= 400 && ms < 600);
+    // fn_claim in g_pre_tool uses g_ser_tool_wait_ms rather than play's 2 s bound so concurrent workers sharing a slow shader capture instead of falling back to plain compiles
+    int saved_fn = g_fn_wait_ms; g_fn_wait_ms = 120;
+    const uint64_t fk = 0xfeedfaceULL;
+    for (int tool = 0; tool < 2; tool++) {
+        g_pre_tool = tool;
+        EXPECT("fn_wait: holder claimed", 1, fn_claim(&fk, 1, 0));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ uint64_t k = fk; fn_release(&k, 1); });
+        int got = fn_claim(&fk, 1, fn_wait_ms());
+        EXPECT(tool ? "fn_wait: tool waits past play's bound" : "fn_wait: play gives up at g_fn_wait_ms", tool, got);
+        if (got) fn_release(&fk, 1);
+        pthread_mutex_lock(&g_fn_mu); while (fn_busy(&fk, 1)) { pthread_mutex_unlock(&g_fn_mu); usleep(10000); pthread_mutex_lock(&g_fn_mu); } pthread_mutex_unlock(&g_fn_mu);
+    }
+    g_pre_tool = 0; g_fn_wait_ms = saved_fn;
+    g_ser_wait_ms = saved_play; g_ser_tool_wait_ms = saved_tool;
+}
+
 // Injects per-stride compile failures across both the current compiler and fresh compilers created by ep_new().
 @interface StrideFaultCompiler : NSObject {
 @public
@@ -1179,6 +1261,14 @@ static void batch_wave(void) {
             EXPECT("wave: two full periods parked before reaching batch limit 3", 2, queued);
             EXPECT("wave: parked periods released their compilers", 0, comps_live);
             EXPECT("wave: no files written before wave fills", 0, archive_files(@(bdir)).count);
+            uint64_t gen0 = atomic_load(&g_arch_flush_gen);
+            dispatch_sync(g_arch_q, ^{
+                (void)arch_hand_over(nil, ARCH_FLUSH_TIMER);
+                queued = g_arch_batch.count;
+            });
+            EXPECT("wave: archive timer does not drain parked batch periods", 2, queued);
+            EXPECT("wave: archive timer does not bump flush generation", gen0, atomic_load(&g_arch_flush_gen));
+            EXPECT("wave: archive timer writes no partial files mid-wave", 0, archive_files(@(bdir)).count);
         }
     }
     dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
@@ -1341,6 +1431,28 @@ int main(int argc, char **argv) { @autoreleasepool {
         fire_archive_timer();
         dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
         EXPECT("headless timer wrote the capture", 4, archive_files(@(dir)).count);
+        g_pre_tool = 1;   // the prebuild tool: a file per full period and the rest at a pass's end, never one per timer
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("tool: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
+        fire_archive_timer();
+        dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+        EXPECT("tool: the timer writes nothing", 4, archive_files(@(dir)).count);
+        EXPECT("tool: the capture waits for the pass's end", 1, atomic_load(&g_arch_new));
+        arch_flush_wait();
+        EXPECT("tool: the pass's end writes it", 5, archive_files(@(dir)).count);
+        g_pre_tool = 0;
+        arch_batch_begin();   // bulk prepare / prebuild wave: timer writes nothing and does not bump g_arch_flush_gen
+        uint64_t gen0 = atomic_load(&g_arch_flush_gen);
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("batching: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
+        fire_archive_timer();
+        dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+        EXPECT("batching: the timer writes nothing", 5, archive_files(@(dir)).count);
+        EXPECT("batching: flush generation unchanged", gen0, atomic_load(&g_arch_flush_gen));
+        EXPECT("batching: the capture stays pending", 1, atomic_load(&g_arch_new));
+        arch_batch_end();
+        arch_flush_wait();
+        EXPECT("batching: pass end writes it", 6, archive_files(@(dir)).count);
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive active flush: %d checks, %d failed\n", checks, failed);
         return failed != 0;
@@ -1859,6 +1971,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     crashed_flush_race(0);
     crashed_flush_race(1);
     compiler_death_notifications();
+    tool_write_waits_for_compiles();
     batch_wave();
     // key normalization
     pso_key k; memset(&k, 0, sizeof k); k.blend_en = 0x5; k.dfmt = MTLPixelFormatDepth32Float; k.sfmt = MTLPixelFormatStencil8;

@@ -284,6 +284,12 @@ static void sh_load(void) {
 }
 static const shinfo *sh_find(const char *key) { shinfo k; memcpy(k.key, key, 16); return g_nsh ? bsearch(&k, g_sh, g_nsh, sizeof *g_sh, sh_cmp) : NULL; }
 
+static id<MTLCounterSet> g_ts_set;
+static id<MTLBuffer> g_ts_scratch;
+static id<MTLEvent> g_ts_ev;
+static uint64_t g_ts_ev_val;
+static int g_ts_ok;   // 1 when classic Metal stage-boundary timestamp counter sampling is available
+
 static void dev_init_once(void) {
     @autoreleasepool {
         g_dev = (__bridge id<MTLDevice>)mtl_device_classic();
@@ -293,6 +299,16 @@ static void dev_init_once(void) {
         g_q = [g_dev newCommandQueueWithMaxCommandBufferCount:64]; g_q.label = @"vk";
         g_ev = [g_dev newSharedEvent];
         g_dss_off = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]];
+        if ([g_dev supportsCounterSampling:MTLCounterSamplingPointAtStageBoundary]) {
+            for (id<MTLCounterSet> cs in g_dev.counterSets) {
+                if ([cs.name isEqualToString:MTLCommonCounterSetTimestamp]) { g_ts_set = cs; break; }
+            }
+        }
+        if (g_ts_set) {
+            g_ts_scratch = [g_dev newBufferWithLength:4 options:MTLResourceStorageModePrivate];
+            g_ts_ev = [g_dev newEvent];
+            g_ts_ok = g_ts_scratch != nil && g_ts_ev != nil;
+        }
         sh_load();
         VLOG("Metal device %s; %d shader table entries", g_dev.name.UTF8String, g_nsh);
     }
@@ -503,7 +519,7 @@ static void pdev_props(VkPhysicalDeviceProperties *p) {
     l->maxFramebufferWidth = l->maxFramebufferHeight = 16384; l->maxFramebufferLayers = 2048;
     l->framebufferColorSampleCounts = l->framebufferDepthSampleCounts = l->framebufferStencilSampleCounts = l->framebufferNoAttachmentsSampleCounts = 0x7;
     l->maxColorAttachments = 8; l->sampledImageColorSampleCounts = l->sampledImageIntegerSampleCounts = l->sampledImageDepthSampleCounts = l->sampledImageStencilSampleCounts = 0x7;
-    l->storageImageSampleCounts = 1; l->maxSampleMaskWords = 1; l->timestampComputeAndGraphics = 1; l->timestampPeriod = 1;
+    l->storageImageSampleCounts = 1; l->maxSampleMaskWords = 1; l->timestampComputeAndGraphics = g_ts_ok ? 1 : 0; l->timestampPeriod = 1;
     l->maxClipDistances = 8; l->maxCullDistances = 0; l->maxCombinedClipAndCullDistances = 8; l->discreteQueuePriorities = 2;
     l->pointSizeRange[0] = 1; l->pointSizeRange[1] = 511; l->lineWidthRange[0] = l->lineWidthRange[1] = 1; l->pointSizeGranularity = 0.0625f; l->lineWidthGranularity = 0;
     l->strictLines = 1; l->standardSampleLocations = 1; l->optimalBufferCopyOffsetAlignment = 256; l->nonCoherentAtomSize = 64;
@@ -547,7 +563,8 @@ VK(vkGetPhysicalDeviceMemoryProperties2, void, VkPhysicalDevice pd, VkPhysicalDe
 VK(vkGetPhysicalDeviceQueueFamilyProperties, void, VkPhysicalDevice pd, uint32_t *n, VkQueueFamilyProperties *p) {
     (void)pd; if (!p) { *n = 1; return; }
     if (!*n) return;
-    *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, 64, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
+    dev_init();
+    *n = 1; p[0] = (VkQueueFamilyProperties){VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT | VK_QUEUE_TRANSFER_BIT, 16, g_ts_ok ? 64u : 0u, {1, 1, 1}};   // every VkQueue is the same serial Metal queue
 }
 // Apple Metal's read-write texture format tiers: tier 1 supports R32 float/uint/sint, and tier 2 adds the formats below.
 // https://developer.apple.com/documentation/metal/mtlreadwritetexturetier/tier1
@@ -1534,7 +1551,7 @@ typedef struct { uint32_t count, inst, first, first_inst; } c_draw;
 typedef struct { uint32_t off, size; VkShaderStageFlags stages; uint8_t data[]; } c_push;
 typedef struct { VkImage src, dst; uint32_t n; VkImageCopy r[]; } c_copyi;
 typedef struct { VkImage src; VkBuffer dst; uint32_t n; VkBufferImageCopy r[]; } c_copyi2b;
-typedef struct { VkQueryPool q; uint32_t first, n; } c_query;
+typedef struct { VkQueryPool q; uint32_t first, n; VkPipelineStageFlagBits stage; } c_query;
 typedef struct { int what; VkStencilFaceFlags faces; uint32_t v; } c_stencil;   // what: 0 compare mask, 1 write mask, 2 reference
 typedef struct { VkImage im; int ds; VkClearValue v; uint32_t n; VkImageSubresourceRange r[]; } c_cleari;   // vkCmdClearColorImage / vkCmdClearDepthStencilImage
 typedef struct { int what; float v[4]; } c_dyn;   // what: 0 blend constants, 1 depth bias (constant factor, clamp, slope factor)
@@ -1767,10 +1784,10 @@ VK(vkCmdClearDepthStencilImage, void, VkCommandBuffer cb, VkImage im, VkImageLay
 VK(vkCmdCopyImageToBuffer, void, VkCommandBuffer cb, VkImage src, VkImageLayout lay, VkBuffer dst, uint32_t n, const VkBufferImageCopy *r) {
     (void)lay; c_copyi2b *c = rec(cb, C_COPYI2B, sizeof *c + n * sizeof *r); c->src = src; c->dst = dst; c->n = n; memcpy(c->r, r, n * sizeof *r);
 }
-VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n) { *(c_query *)rec(cb, C_QRESET, sizeof(c_query)) = (c_query){q, first, n}; }
-VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool q, uint32_t i) { (void)st; *(c_query *)rec(cb, C_QTS, sizeof(c_query)) = (c_query){q, i, 1}; }
-VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { (void)f; *(c_query *)rec(cb, C_QBEGIN, sizeof(c_query)) = (c_query){q, i, 1}; }
-VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QEND, sizeof(c_query)) = (c_query){q, i, 1}; }
+VK(vkCmdResetQueryPool, void, VkCommandBuffer cb, VkQueryPool q, uint32_t first, uint32_t n) { *(c_query *)rec(cb, C_QRESET, sizeof(c_query)) = (c_query){q, first, n, 0}; }
+VK(vkCmdWriteTimestamp, void, VkCommandBuffer cb, VkPipelineStageFlagBits st, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QTS, sizeof(c_query)) = (c_query){q, i, 1, st}; }
+VK(vkCmdBeginQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i, VkQueryControlFlags f) { (void)f; *(c_query *)rec(cb, C_QBEGIN, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
+VK(vkCmdEndQuery, void, VkCommandBuffer cb, VkQueryPool q, uint32_t i) { *(c_query *)rec(cb, C_QEND, sizeof(c_query)) = (c_query){q, i, 1, 0}; }
 // Barriers order nothing here: one serial queue, and Metal tracks hazards between the passes and blits it encodes
 VK(vkCmdPipelineBarrier, void, VkCommandBuffer cb, VkPipelineStageFlags s, VkPipelineStageFlags d, VkDependencyFlags f, uint32_t nm, const VkMemoryBarrier *m,
    uint32_t nb, const VkBufferMemoryBarrier *b, uint32_t ni, const VkImageMemoryBarrier *i) {
@@ -1783,11 +1800,17 @@ VK(vkCmdPipelineBarrier2, void, VkCommandBuffer cb, const VkDependencyInfo *i) {
 }
 
 // ---------- Command buffers: replay at submit ----------
-// Each render encoder counting an occlusion query gets a slot in the submit's visibility buffer.
+// Each render encoder counting an occlusion query gets a slot in the submit's visibility buffer,
+// and each timestamp marker gets a slot in the submit's MTLCounterSampleBuffer.
 // Apply the writes in replay order on Metal completion, including starts and timestamps.
-enum { QUERY_START = -1, QUERY_TIMESTAMP = -2 };
-typedef struct { VkQueryPool q; uint32_t idx; int64_t slot; } query_write;
-typedef struct { uint64_t v; id<MTLBuffer> vis; uint32_t nvis, cap, nwrites, write_cap; query_write *writes; } subq_t;
+enum { QW_OCC = 0, QW_START = 1, QW_TS = 2, QW_TS_FALLBACK = 3 };
+typedef struct { VkQueryPool q; uint32_t idx; uint32_t slot; uint8_t kind; } query_write;
+typedef struct {
+    uint64_t v;
+    id<MTLBuffer> vis; uint32_t nvis, cap;
+    id<MTLCounterSampleBuffer> ts_buf; uint32_t nts, ts_cap, ts_seg_start;
+    uint32_t nwrites, write_cap; query_write *writes;
+} subq_t;
 typedef struct { uint64_t offset; uint32_t count, isz, restart, inst; int32_t base; uint32_t first_inst; } fan_p;   // vk_fan.metal's Fan
 typedef struct { const void *cmd; uint64_t at; VkBuffer ib; fan_p p; } fan_job;   // an indexed fan converted ahead (fan_prepare): its arguments at s->fan_out + at, its indices 32 bytes on
 typedef struct {
@@ -1886,19 +1909,19 @@ static id<MTLBlitCommandEncoder> blit(rs_t *s, uint32_t op) {
 }
 // The occlusion query running counts the render encoder there is, each from a slot of its own in the submit's visibility buffer. It may have begun outside a render pass (Vulkan lets a query span
 // from before a pass to after it: Super Mario 3D All-Stars' Sunshine, Hagi's GX) and a pass's encoder may be split for a copy: every encoder started while it runs gets a slot
-static void query_record(subq_t *s, VkQueryPool pool, uint32_t idx, int64_t slot) {
+static void query_record(subq_t *s, VkQueryPool pool, uint32_t idx, uint32_t slot, uint8_t kind) {
     if (s->nwrites == s->write_cap) {
         uint32_t cap = s->write_cap ? 2 * s->write_cap : 16;
         query_write *next = realloc(s->writes, cap * sizeof *next);
         if (!next) die("[vk] out of memory for query writes");
         s->writes = next; s->write_cap = cap;
     }
-    s->writes[s->nwrites++] = (query_write){pool, idx, slot};
+    s->writes[s->nwrites++] = (query_write){pool, idx, slot, kind};
 }
 static void occ_start(rs_t *s) {
     subq_t *q = s->sq; if (!s->aq || !s->re) return;
     if (q->nvis == q->cap) { RED1("occlusion query: more encoders than the visibility buffer has slots"); return; }
-    query_record(q, s->aq, s->aq_first, q->nvis);
+    query_record(q, s->aq, s->aq_first, q->nvis, QW_OCC);
     [s->re setVisibilityResultMode:MTLVisibilityResultModeCounting offset:q->nvis * 8]; q->nvis++;
 }
 static void load_rp(rs_t *s) {
@@ -2304,7 +2327,7 @@ static void fan_arrays(rs_t *s, const c_draw *x) {
 static int fan_scan_passes(uint32_t op) {   // commands that never end a render encoder; any other ends the scan
     switch (op) {
         case C_PIPE: case C_SETS: case C_VB: case C_IB: case C_VP: case C_SC: case C_VPC: case C_SCC: case C_DRAWI: case C_DRAW: case C_PUSH:
-        case C_QRESET: case C_QTS: case C_QBEGIN: case C_QEND: case C_STENCIL: case C_DYN: case C_EDS: return 1;
+        case C_QRESET: case C_QBEGIN: case C_QEND: case C_STENCIL: case C_DYN: case C_EDS: return 1;
     }
     return 0;
 }
@@ -2920,6 +2943,39 @@ static void buf_img_layout(const fmt_t *f, const VkBufferImageCopy *r, NSUIntege
     *bpi_out = bpr * ((ih + f->bh - 1) / f->bh);
     *opt_out = opt;
 }
+static void write_timestamp(rs_t *s, const c_query *x) {
+    if (x->first >= x->q->n) return;
+    subq_t *q = s->sq;
+    x->q->ticket[x->first] = q->v;
+    if (g_ts_ok && q->ts_buf && q->nts < q->ts_cap) {
+        split_for_transfer(s);
+        uint32_t slot = q->nts++;
+        // Classic Metal on Apple Silicon only samples at stage boundaries and may overlap independent encoders across pipes.
+        // Bracket a minimal scratch blit encoder with device-local MTLEvent barriers to capture an ordered GPU point per marker.
+        uint64_t ev0 = ++g_ts_ev_val;
+        [s->cb encodeSignalEvent:g_ts_ev value:ev0];
+        [s->cb encodeWaitForEvent:g_ts_ev value:ev0];
+        MTLBlitPassDescriptor *bpd = [MTLBlitPassDescriptor blitPassDescriptor];
+        MTLBlitPassSampleBufferAttachmentDescriptor *sa = bpd.sampleBufferAttachments[0];
+        sa.sampleBuffer = q->ts_buf;
+        if (x->stage == VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT) {
+            sa.startOfEncoderSampleIndex = slot;
+            sa.endOfEncoderSampleIndex = MTLCounterDontSample;
+        } else {
+            sa.startOfEncoderSampleIndex = MTLCounterDontSample;
+            sa.endOfEncoderSampleIndex = slot;
+        }
+        id<MTLBlitCommandEncoder> be = [s->cb blitCommandEncoderWithDescriptor:bpd];
+        [be fillBuffer:g_ts_scratch range:NSMakeRange(0, 4) value:0];
+        [be endEncoding];
+        uint64_t ev1 = ++g_ts_ev_val;
+        [s->cb encodeSignalEvent:g_ts_ev value:ev1];
+        [s->cb encodeWaitForEvent:g_ts_ev value:ev1];
+        query_record(q, x->q, x->first, slot, QW_TS);
+    } else {
+        query_record(q, x->q, x->first, 0, QW_TS_FALLBACK);
+    }
+}
 static void replay_ops(rs_t *s, VkCommandBuffer cb) {
     const chdr *prev_cmd = s->cmd; const uint8_t *prev_end = s->cmd_end;
     s->cmd_end = cb->buf + cb->n;
@@ -3154,21 +3210,14 @@ static void replay_ops(rs_t *s, VkCommandBuffer cb) {
                 break;
             }
             case C_QRESET: { const c_query *x = c; for (uint32_t i = 0; i < x->n && x->first + i < x->q->n; i++) x->q->ticket[x->first + i] = FENCE_NONE; break; }
-            case C_QTS: {
-                const c_query *x = c;
-                if (x->first < x->q->n) {
-                    x->q->ticket[x->first] = s->sq->v;
-                    query_record(s->sq, x->q, x->first, QUERY_TIMESTAMP);
-                }
-                break;
-            }
+            case C_QTS: write_timestamp(s, c); break;
             case C_QBEGIN: {
                 const c_query *x = c; subq_t *q = s->sq;
                 if (!s->re && s->cut) resume_rp(s);
                 if (x->q->type != VK_QUERY_TYPE_OCCLUSION) { RED1("query type %d not implemented", x->q->type); break; }
                 if (!q->vis || x->first >= x->q->n) { RED1("occlusion query past its pool"); break; }
                 s->aq = x->q; s->aq_first = x->first; x->q->ticket[x->first] = FENCE_NONE;
-                query_record(q, x->q, x->first, QUERY_START);
+                query_record(q, x->q, x->first, 0, QW_START);
                 occ_start(s);
                 break;
             }
@@ -3223,14 +3272,15 @@ static void replay(rs_t *s, VkCommandBuffer cb) {
     end_blit(s); end_comp(s);
     free(s->fj); s->fj = NULL; s->nfj = s->fjcap = 0; s->fan_out = nil;
 }
-// Per command buffer, before it is replayed: occlusion queries begun and the encoders a query may span (a pass, or what splits a pass's encoder), secondary buffers included
-static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, int depth) {
+// Per command buffer, before it is replayed: occlusion queries begun, encoders a query may span (a pass, or what splits a pass's encoder), and timestamp markers, secondary buffers included
+static void count_ops(VkCommandBuffer c, uint32_t *cap, uint32_t *nsplit, uint32_t *nts, int depth) {
     for (size_t o = 0; o < c->n; o += ((const chdr *)(c->buf + o))->size) {
         const chdr *h = (const chdr *)(c->buf + o); uint32_t op = h->op;
         *cap += op == C_QBEGIN;
+        *nts += op == C_QTS;
         *nsplit += op == C_BRP || op == C_COPYB || op == C_COPYB2I || op == C_COPYI || op == C_COPYI2B || op == C_CLEARI || op == C_DISPATCH ||
-                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
-        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, depth + 1); }
+                   op == C_FILL || op == C_UPDATE || op == C_RESOLVE || op == C_BLIT || op == C_QCOPY || op == C_QTS || op == C_DRAWIND || op == C_EXEC || op == C_BARRIER || op == C_CLEARA;
+        if (op == C_EXEC && depth < 2) { const c_exec *x = (const void *)(h + 1); for (uint32_t i = 0; i < x->n; i++) if (x->cb[i]) count_ops(x->cb[i], cap, nsplit, nts, depth + 1); }
     }
 }
 
@@ -3244,19 +3294,28 @@ static void done_advance(uint64_t v) {
 }
 static uint64_t submit_segment(id<MTLCommandBuffer> cb, subq_t *q, VkFence fence, int last) {
     uint64_t v = ++g_ev_val;
+    uint32_t ts_from = q->ts_seg_start, ts_count = q->nts - ts_from;
+    q->ts_seg_start = q->nts;
     [cb encodeSignalEvent:g_ev value:v];
     if (fence) atomic_store(&fence->val, v);
     [cb addCompletedHandler:^(id<MTLCommandBuffer> c) {
         if (c.error) { static int k; if (k++ < 20) LOG("[vk] [RED] command buffer error (submission %llu): %s", (unsigned long long)v, c.error.localizedDescription.UTF8String); }
-        uint64_t at = now_ns();
+        uint64_t at = c.GPUEndTime > 0 ? (uint64_t)(c.GPUEndTime * 1e9) : now_ns();
         const uint64_t *visibility = q->vis.contents;
+        NSData *tsd = (q->ts_buf && ts_count) ? [q->ts_buf resolveCounterRange:NSMakeRange(ts_from, ts_count)] : nil;
+        const MTLCounterResultTimestamp *tsr = tsd.bytes;
+        size_t tsn = tsd.length / sizeof *tsr;
         for (uint32_t i = 0; i < q->nwrites; i++) {
             const query_write *w = &q->writes[i];
-            if (w->slot == QUERY_TIMESTAMP) w->q->val[w->idx] = at;
-            else if (w->slot == QUERY_START) w->q->val[w->idx] = 0;
+            if (w->kind == QW_TS) {
+                uint32_t k = w->slot - ts_from;
+                uint64_t raw = (tsr && k < tsn) ? tsr[k].timestamp : MTLCounterErrorValue;
+                w->q->val[w->idx] = (raw != MTLCounterErrorValue && raw != 0) ? raw : at;
+            } else if (w->kind == QW_TS_FALLBACK) w->q->val[w->idx] = at;
+            else if (w->kind == QW_START) w->q->val[w->idx] = 0;
             else w->q->val[w->idx] += visibility[w->slot];
         }
-        if (last) { q->vis = nil; free(q->writes); free(q); }
+        if (last) { q->vis = nil; q->ts_buf = nil; free(q->writes); free(q); }
         done_advance(v);   // publish completion only after the query writes
     }];
     [cb commit];
@@ -3277,12 +3336,22 @@ VKB(vkQueueSubmit, VkResult, VkQueue q, uint32_t n, const VkSubmitInfo *si, VkFe
         conv_sync();
         pthread_mutex_lock(&g_qmu);
         id<MTLCommandBuffer> cb = [g_q commandBuffer];
-        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0;
-        for (uint32_t i = 0; i < n; i++)   // occlusion queries need a visibility buffer before the first render pass is encoded
-            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, 0);
+        subq_t *sq = zalloc(sizeof *sq); sq->v = g_ev_val + 1; uint32_t nsplit = 0, nts = 0;
+        for (uint32_t i = 0; i < n; i++)   // occlusion and timestamp queries need their buffers before the first encoder
+            for (uint32_t j = 0; j < si[i].commandBufferCount; j++) count_ops(si[i].pCommandBuffers[j], &sq->cap, &nsplit, &nts, 0);
         if (sq->cap) {
             sq->cap += nsplit;
             sq->vis = [g_dev newBufferWithLength:sq->cap * 8 options:MTLResourceStorageModeShared]; memset(sq->vis.contents, 0, sq->cap * 8);
+        }
+        if (nts && g_ts_ok) {
+            MTLCounterSampleBufferDescriptor *csd = [MTLCounterSampleBufferDescriptor new];
+            csd.counterSet = g_ts_set;
+            csd.storageMode = MTLStorageModeShared;
+            csd.sampleCount = nts;
+            NSError *cerr = nil;
+            sq->ts_buf = [g_dev newCounterSampleBufferWithDescriptor:csd error:&cerr];
+            if (sq->ts_buf) sq->ts_cap = nts;
+            else RED1("cannot create timestamp counter sample buffer (%u samples): %s", nts, cerr ? cerr.localizedDescription.UTF8String : "unknown");
         }
         for (uint32_t i = 0; i < n; i++)
             for (uint32_t j = 0; j < si[i].commandBufferCount; j++) {

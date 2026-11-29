@@ -806,6 +806,92 @@ int main(void) {
         const uint64_t *gpu = (const uint64_t *)bytes(consumed);
         CHECK(gpu[0] == host[0] && gpu[1] == 1, "a later GPU command sees the query value and availability in the same submit (availability %#llx)",
               (unsigned long long)gpu[1]);
+
+        // ---- Individual GPU timestamps ----
+        VkPhysicalDeviceProperties pdp = {0};
+        h_vkGetPhysicalDeviceProperties(&g_pdev, &pdp);
+        uint32_t qfn = 1; VkQueueFamilyProperties qfp = {0};
+        h_vkGetPhysicalDeviceQueueFamilyProperties(&g_pdev, &qfn, &qfp);
+        CHECK((pdp.limits.timestampComputeAndGraphics != 0) == (qfp.timestampValidBits == 64),
+              "advertised timestampComputeAndGraphics (%u) matches queue timestampValidBits (%u)",
+              pdp.limits.timestampComputeAndGraphics, qfp.timestampValidBits);
+        CHECK(qfp.timestampValidBits == 64 && pdp.limits.timestampPeriod > 0.0f,
+              "Metal device supports 64-bit GPU timestamps (bits=%u, period=%.3f ns)", qfp.timestampValidBits, pdp.limits.timestampPeriod);
+
+        // 1. Bracket substantial GPU work in one submission: positive elapsed interval + host/buffer copy agreement.
+        VkDeviceSize big_sz = 16u << 20;
+        VkBuffer big_a = NULL, big_b = NULL;
+        VkDeviceMemory big_ma = NULL, big_mb = NULL;
+        VkBufferCreateInfo bci = {.sType = VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO, .size = big_sz,
+                                  .usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT};
+        VkMemoryAllocateInfo bmai = {.sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO, .allocationSize = big_sz, .memoryTypeIndex = 0};
+        h_vkCreateBuffer(dev, &bci, NULL, &big_a); h_vkAllocateMemory(dev, &bmai, NULL, &big_ma); h_vkBindBufferMemory(dev, big_a, big_ma, 0);
+        h_vkCreateBuffer(dev, &bci, NULL, &big_b); h_vkAllocateMemory(dev, &bmai, NULL, &big_mb); h_vkBindBufferMemory(dev, big_b, big_mb, 0);
+        VkBuffer ts_copy = new_buf(48, 0xDD);
+        VkBufferCopy full_big = {0, 0, big_sz};
+        uint64_t wall0 = now_ns();
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 3);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        for (int rep = 0; rep < 4; rep++) {
+            h_vkCmdFillBuffer(cb, big_a, 0, 16u << 20, 0x11223344u + (uint32_t)rep);
+            h_vkCmdCopyBuffer(cb, big_a, big_b, 1, &full_big);
+        }
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        h_vkCmdCopyQueryPoolResults(cb, qp, 0, 3, ts_copy, 0, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        run(cb);
+        uint64_t wall_ns = now_ns() - wall0;
+        uint64_t th[4] = {0};
+        VkResult qr0 = h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof th, th, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        uint64_t th2[2] = {0x9999, 0x9999};
+        VkResult qr2 = h_vkGetQueryPoolResults(dev, qp, 2, 1, sizeof th2, th2, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        const uint64_t *tc = (const uint64_t *)bytes(ts_copy);
+        double elapsed_ns = th[2] > th[0] ? (double)(th[2] - th[0]) * (double)pdp.limits.timestampPeriod : 0.0;
+        CHECK(qr0 == VK_SUCCESS && th[1] == 1 && th[3] == 1 && th[0] > 0 && th[2] > th[0],
+              "bracketed GPU work produces a strictly positive elapsed GPU interval (%llu -> %llu)",
+              (unsigned long long)th[0], (unsigned long long)th[2]);
+        CHECK(elapsed_ns > 0.0 && elapsed_ns <= (double)wall_ns * 4.0 + 5e7,
+              "GPU timestamp period scales elapsed interval near wall time (gpu=%.3f ms, wall=%.3f ms)",
+              elapsed_ns / 1e6, (double)wall_ns / 1e6);
+        CHECK(tc[0] == th[0] && tc[1] == 1 && tc[2] == th[2] && tc[3] == 1 && tc[5] == 0 && tc[4] == 0xDDDDDDDDDDDDDDDDull,
+              "buffer-copied bracketed timestamps match host results and leave unwritten slot unavailable");
+        CHECK(qr2 == VK_NOT_READY && th2[1] == 0 && th2[0] == 0x9999,
+              "reset leaves unwritten timestamp slot unavailable on host read");
+
+        // 2. Two consecutive submissions advance monotonically.
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 2);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 0);
+        run(cb);
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdFillBuffer(cb, big_a, 0, 16u << 20, 0x55667788u);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        run(cb);
+        uint64_t seq[2] = {0};
+        CHECK(h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof seq, seq, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && seq[0] > 0 && seq[1] > seq[0],
+              "two consecutive submissions produce strictly increasing GPU timestamps (%llu -> %llu)",
+              (unsigned long long)seq[0], (unsigned long long)seq[1]);
+
+        // 3. Timestamps inside an active render pass split and resume cleanly without corrupting draws.
+        cb = new_cb(VK_COMMAND_BUFFER_LEVEL_PRIMARY);
+        h_vkCmdResetQueryPool(cb, qp, 0, 2);
+        begin_pass(cb, crp, cfb, 4, 4, VK_SUBPASS_CONTENTS_INLINE);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qp, 0);
+        h_vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_GRAPHICS, good);
+        h_vkCmdDraw(cb, 3, 1, 0, 0);
+        h_vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, qp, 1);
+        h_vkCmdEndRenderPass(cb);
+        h_vkCmdCopyQueryPoolResults(cb, qp, 0, 2, ts_copy, 0, 16, VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
+        run(cb);
+        uint64_t rpt[2] = {0};
+        CHECK(h_vkGetQueryPoolResults(dev, qp, 0, 2, sizeof rpt, rpt, 8, VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+              rpt[0] > 0 && rpt[1] >= rpt[0] && tc[0] == rpt[0] && tc[1] == 1 && tc[2] == rpt[1] && tc[3] == 1,
+              "timestamps inside a render pass resolve in order and agree with buffer copy (%llu -> %llu)",
+              (unsigned long long)rpt[0], (unsigned long long)rpt[1]);
+        download(target, 4, 4, px);
+        CHECK(all_near(px, 16, 255, 128, 0, 255), "render pass with inner timestamps still draws expected colour (first texel %u,%u,%u,%u)", px[0], px[1], px[2], px[3]);
+        h_vkDestroyBuffer(dev, big_a, NULL); h_vkDestroyBuffer(dev, big_b, NULL);
+        h_vkFreeMemory(dev, big_ma, NULL); h_vkFreeMemory(dev, big_mb, NULL);
     }
     printf("Vulkan commands: %d checks, %d failed\n", checks, fails);
     return fails != 0;

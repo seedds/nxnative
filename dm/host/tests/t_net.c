@@ -21,6 +21,7 @@ void dm_thread_native_wait(int entering) {
 // Records the spans the transport prepares before the kernel writes guest memory
 static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
 void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
+void *guest_sym(const char *name) { (void)name; return NULL; }
 
 static int checks, failed;
 #define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
@@ -167,6 +168,19 @@ int main(void) {
     CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
     h_nifm_Cancel();
     CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
+
+    // Name resolution through the game's entry points (t_net_resolve covers the resolver itself): numeric answers need no DNS
+    typedef struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } nx_ai;
+    nx_ai hint = {.family = 2, .type = 2}; void *res = NULL;
+    CHECK(h_sk_GetAddrInfo("127.0.0.1", "7777", &hint, &res) == 0 && res, "GetAddrInfo of a numeric address");
+    uint8_t *ra = res ? ((nx_ai *)res)->addr : NULL;
+    CHECK(ra && ra[0] == 16 && ra[1] == 2 && port_of(ra) == 7777 && ra[4] == 127 && ra[7] == 1 && !((nx_ai *)res)->next, "its one datagram answer, in Horizon's sockaddr");
+    h_sk_FreeAddrInfo(res);
+    typedef struct { char *name; char **aliases; int32_t family, length; char **addresses; } nx_he;
+    nx_he *he = h_sk_GetHostEnt21("10.0.0.1");
+    CHECK(he && he->family == 2 && he->length == 4 && (uint8_t)he->addresses[0][0] == 10 && !he->addresses[1], "GetHostEntByName of a numeric address");
+    uint32_t cid = h_sk_RequestCancel();
+    CHECK(cid && h_sk_Cancel(cid) == 0 && h_nsk_GetHostCancel("10.0.0.2", cid), "a cancel ID; a numeric lookup with it");
 
     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");

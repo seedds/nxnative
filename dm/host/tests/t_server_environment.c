@@ -31,6 +31,9 @@ int dm_sk_select(int n, uint64_t *r, uint64_t *w, uint64_t *e, const int64_t *tv
 int dm_sk_listen(int fd, int n) { (void)fd; (void)n; unexpected++; return -1; }
 int dm_sk_accept(int fd, void *a, unsigned *n) { (void)fd; (void)a; (void)n; unexpected++; return -1; }
 int dm_net_enabled(void) { return 0; }   // offline: the Accept / Listen overloads answer -1 themselves
+int dm_net_getaddrinfo(const char *h, const char *s, const void *hint, void **res, int layout) { (void)h; (void)s; (void)hint; (void)res; (void)layout; unexpected++; return 4; }
+void dm_net_freeaddrinfo(void *ai) { (void)ai; unexpected++; }
+const char *dm_net_gai_strerror(int e) { (void)e; unexpected++; return ""; }
 int dm_sk_errno(void) { unexpected++; return 0; }
 extern const struct mach_header_64 _mh_execute_header;
 #define CHECK(c, msg) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)

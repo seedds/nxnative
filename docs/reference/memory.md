@@ -388,6 +388,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
   - [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) (Unreal Engine 3 with a binned allocator of this kind, 1.0.5, SDK 14.3.0): the static constructors reserve 1 GB for its tables and 37 GB for its pools (`main+0x192eee8`, `main+0x192fe50`; the region check stops the provisional build there). The object is in the bss (`main+0x51818c0`) and its constructor is inlined into the guarded function behind `GMalloc` (`main+0x192eb30`), so the cut is a branch from the guard's acquisition to its release, not a nop; `hle_uemalloc.c` checks for that word. It has no `Binned3` name for the engine-wide rule, so its cut stays its build's (`patches.py`) with a row of fixed addresses. Its FMalloc interface is UE3's: 25 slots with 32-bit sizes and no `TryMalloc` / `TryRealloc` (layout `UE3`: QuantizeSize 3, Malloc 4, Realloc 5, Free 6, GetAllocationSize 20, which stores a 32-bit size), found by the vtable offsets of `GMalloc`'s 36,800 call sites (`+0x20` / `+0x28` / `+0x30` for 8,090 / 8,423 / 20,308 of them). The host heap held 1.75 GB 45 s into the boot.
 - **Note:** Unreal Engine 4.18 (DRAGON QUEST XI S) needs no allocator cut: the SDK's `NumberLineAllocator` hands its region out in 64 KB units (`main+0x177c4d0`), and the engine maps only what it uses.
 
+### Unreal's allocator constructor publishes its object
+
+- **Symptom:** Unreal Engine 5.7.3 crashes at `main+0x14b8d8` shortly after `nnMain`, after the host allocator is installed. The same null read occurs with the 4.375 GiB and 64 GiB alias regions.
+- **Cause:** An allocation that outgrows the thread-local 64 KiB block reads the base allocator from a global. FMallocBinned3's constructor publishes the object to that global and stores the global's address through a GOT entry. Replacing the constructor call skipped both stores. The allocation's lazy initialization path initializes a separate pointer and leaves the base allocator global null.
+- **Fix:** `ue_malloc.py` matches the two stores at the end of the constructor and resolves the second destination through its relocation. The rewriter replays both stores after the observation gate installs the host vtable. Constructors without the matched sequence retain their existing rewrite.
+- **Found on:** [Bluey's Happy Snaps](../../dm/games/01005970258FE000/README.md) 1.0.6. The stores are at `main+0xaa704` and `main+0xaa714`.
+
 ### A read of a just-freed block on the host allocator
 
 - **Symptom:** an Unreal game keeps running but stops making progress. In SHIN MEGAMI TENSEI V: Vengeance the first landed hit of a battle never returns to the menu: animations and audio continue, no thread is blocked, and there is no `[RED]` line.

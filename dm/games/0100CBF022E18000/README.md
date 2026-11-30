@@ -6,6 +6,14 @@ Switch update 1.10 (`v655360`), Visual Concepts, Nintendo SDK 19.3.11 and NVN 55
 
 The NPDM declares no system resource. The game requests a 3.01 GiB heap at startup, which fits in the profile's 3.25 GiB heap region. The NVN device sets near depth to zero and the window origin to upper left.
 
+## Frame rate
+
+The engine initializes its default `FrameLock` channel to two vsyncs. Its effective interval governs both the native NVN present interval and the engine's locked time step. [The profile's patch](patches.py) changes that initial channel to one vsync, targeting 60 fps. The engine still controls its explicit locks for pregame presentation, camera cuts, pause and replay. All 40 gameplay camera entries request one vsync in both supplied builds.
+
+The rewriter finds the complete `FrameLock_InitModule` function and checks its original instruction before changing the default. The same match resolved at `main+0xffa154` in the 1.00 cartridge and `main+0x1009364` in update 1.10. Builds without a unique match keep their original setting. [Function-matched cuts](../../../docs/reference/rewriter.md#function-matched-cuts-for-unregistered-builds)
+
+On an M6 Mac mini, stock 1.10 ran Pacers at Thunder at 30.1 fps over 150 first-quarter frames, with a 33.33 ms median. The rewritten build averaged 59.2 fps over 770 first-quarter frames, with a 16.66 ms median. Both headless runs used the same save, input sequence and partial shader library. During live play the quarter clock advanced by 2.29 s in 2.12 s on stock and 22.48 s in 20.65 s with the patch. The windowed test also reached live play at interval 1. The cartridge was checked by rewriting, and iOS performance remains untested.
+
 ## Shaders
 
 The update's 57.09 GiB RomFS contains 94 numbered stores. The splitter found 63,479 unique shaders, including 62 compute and five geometry shaders. The NSP script generates the shader tables from the supplied game files. [Visual Concepts ZIP shader records](../../../docs/reference/shaders.md#visual-concepts-zip-shader-records)

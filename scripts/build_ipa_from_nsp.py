@@ -804,6 +804,7 @@ def same_build(nsp_dir, app, fam, keys, repo, env, skip=()):
     for v, upd in targets:
         PROG.set(step=f'main of {"the base game" if upd is None else "update v" + str(v)}')
         if fam.get('extracted'):
+            assert upd is not None   # every target from scan_existing_build is a version folder
             main = upd / 'ExeFS/main'
         else:
             tmp = work / 'exefs.partial'; rmtree(tmp)

@@ -90,6 +90,11 @@
 "setting.DM_UPSCALER.label" = "Game's upscaler";
 "setting.DM_UPSCALER.option.game" = "Game's own";
 "setting.DM_UPSCALER.option.metalfx" = "MetalFX";
+"setting.DM_HDR.label" = "HDR";
+"setting.DM_HDR.note" = "Brighter picture on an HDR (EDR) screen. A brighter screen uses more power.";
+"setting.DM_HDR.option.0" = "Off";
+"setting.DM_HDR.option.1" = "BT.2446";
+"setting.DM_HDR.option.2" = "Game's HDR";
 "setting.DM_NVN_ANISO.label" = "Texture filtering";
 "setting.DM_NVN_ANISO.note" = "Sharper ground and walls seen at an angle. 16x costs little on a Mac.";
 "setting.DM_NVN_ANISO.option.0" = "Game default";

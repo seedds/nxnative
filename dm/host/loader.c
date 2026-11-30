@@ -145,35 +145,58 @@ int dm_game_imports(const char *prefix) {
     return 0;
 }
 
-// SDK major version, from the version string the SDK's libraries keep in the sdk module's read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
+// Modules that may hold Nintendo's SDK: sdk first, then subsdk0, subsdk1, ... in numerical order.
+// Most games ship an sdk module; some (such as 30XX) ship only subsdk modules with the SDK in subsdk0.
+static int subsdk_index(const char *name) {
+    if (strncmp(name, "subsdk", 6) || !name[6]) return -1;
+    for (const char *p = name + 6; *p; p++) if (*p < '0' || *p > '9') return -1;
+    return atoi(name + 6);
+}
+int dm_sdk_modules(module_t **out, int max) {
+    int n = 0;
+    for (int i = 0; i < g_nmod && n < max; i++) if (!strcmp(g_mod[i].name, "sdk")) out[n++] = &g_mod[i];
+    int first_sub = n;
+    for (int i = 0; i < g_nmod && n < max; i++) {
+        int idx = subsdk_index(g_mod[i].name);
+        if (idx < 0) continue;
+        int pos = n++;
+        while (pos > first_sub && subsdk_index(out[pos - 1]->name) > idx) { out[pos] = out[pos - 1]; pos--; }
+        out[pos] = &g_mod[i];
+    }
+    return n;
+}
+
+// SDK major version, from the version string the SDK's libraries keep in the SDK modules' read-only data ("NintendoSDK_nnSdk-10_4_0"; SDK 12 spells it NintendoSdk_;
 // Switch 2 SDKs name a variant first: "NintendoSdk_nnSdk-Generic_20_5_19", Donkey Kong Bananza).
-// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no sdk module or no version string
+// Behaviour that follows the SDK version is decided by it (the NVN API version, the shared-font layout), not by the game profile. 0 = no SDK module or no version string
 int dm_sdk_major(void) {
     static int major = -1;
     if (major >= 0) return major;
     major = 0;
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;   // read-only data, data and bss
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms && !major; i++) {
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;   // read-only data, data and bss
         for (const char *p = b; (p = memmem(p, (size_t)(e - p), "_nnSdk-", 7)); p += 7) {
             if (p - b < 11 || strncasecmp(p - 11, "NintendoSDK", 11)) continue;
             const char *v = p + 7;
             while (v < e && ((*v >= 'A' && *v <= 'Z') || (*v >= 'a' && *v <= 'z'))) v++;   // a variant name ("Generic") and its '_'
             if (v > p + 7 && v < e && *v == '_') v++;
-            if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d)", p + 7, major); break; }
+            if (v < e && *v >= '0' && *v <= '9') { major = atoi(v); LOG("sdk: NintendoSDK nnSdk-%.20s (major %d, in %s)", p + 7, major, ms[i]->name); break; }
         }
     }
-    if (!major) LOG("[RED] sdk: no SDK version string in the sdk module; SDK-dependent behaviour takes the newer SDKs' side");
+    if (!major) LOG("[RED] sdk: no SDK version string in the SDK modules; SDK-dependent behaviour takes the newer SDKs' side");
     return major;
 }
 
-// Whether the sdk module was built for the Switch 2 ("Ounce"): its file system access log line names the build spec ("FS_ACCESS: { sdk_version: 20.5.19, spec: Ounce }";
+// Whether an SDK module was built for the Switch 2 ("Ounce"): its file system access log line names the build spec ("FS_ACCESS: { sdk_version: 20.5.19, spec: Ounce }";
 // Switch 1 SDKs say "spec: NX"). The Switch 2's NVN (NVN2) reports another API version (hle_nvn.c nvn_api)
 int dm_sdk_ounce(void) {
     static int ounce = -1;
     if (ounce >= 0) return ounce;
     ounce = 0;
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const char *b = (const char *)g_mod[i].base + g_mod[i].ro_off, *e = (const char *)g_mod[i].base + g_mod[i].key_page_off;
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms && !ounce; i++) {
+        const char *b = (const char *)ms[i]->base + ms[i]->ro_off, *e = (const char *)ms[i]->base + ms[i]->key_page_off;
         if (memmem(b, (size_t)(e - b), "spec: Ounce", 11)) ounce = 1;
     }
     if (ounce) LOG("sdk: built for the Switch 2 (spec: Ounce)");
@@ -183,8 +206,9 @@ int dm_sdk_ounce(void) {
 // NVN 53's device-info switch in SDK 5.4.0 uses signed word offsets from its table. Case 0 returns the 53 set before the dispatch; case 1 sets the minor and branches to the same epilogue.
 // Read both cases from the mapped SDK without calling its driver. Fall back when the compiler laid the switch out differently.
 int dm_sdk_nvn1_minor(void) {
-    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-        const module_t *m = &g_mod[i];
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        const module_t *m = ms[i];
         const uint32_t *text = (const uint32_t *)m->base;
         int minor = -1;
         for (size_t p = 0; p + 5 < m->text_end / 4; p++) {
@@ -211,7 +235,7 @@ int dm_sdk_nvn1_minor(void) {
             if (minor >= 0) return -1;
             minor = (int)((b[0] >> 5) & 0xffff);
         }
-        return minor;
+        if (minor >= 0) return minor;
     }
     return -1;
 }
@@ -224,8 +248,9 @@ int dm_sdk_nvn2_item(unsigned item, int *out) {
     static const uint8_t *table; static const uint32_t *cases; static unsigned last; static int found = -1;
     if (found < 0) {
         found = 0;
-        for (int i = 0; i < g_nmod && !found; i++) if (!strcmp(g_mod[i].name, "sdk")) {
-            const uint32_t *t = (const uint32_t *)g_mod[i].base; size_t n = g_mod[i].ro_off / 4;
+        module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+        for (int i = 0; i < nms && !found; i++) {
+            const uint32_t *t = (const uint32_t *)ms[i]->base; size_t n = ms[i]->ro_off / 4;
             for (size_t p = 8; p + 9 < n && !found; p++) if (t[p] == 0x52801CE0) {   // mov w0, #231
                 const uint8_t *tb = NULL; const uint32_t *adr = NULL; int lim = -1, ldrb = 0, br = 0;
                 for (size_t q = p - 8; q <= p + 8; q++) {
@@ -241,7 +266,7 @@ int dm_sdk_nvn2_item(unsigned item, int *out) {
                     else if ((w & 0xFFFFFC1F) == 0xD61F0000) br = 1;       // br
                 }
                 if (!tb || !adr || lim <= 1 || !ldrb || !br) continue;
-                const char *ro = (const char *)g_mod[i].base + g_mod[i].ro_off, *ro_end = (const char *)g_mod[i].base + g_mod[i].key_page_off;
+                const char *ro = (const char *)ms[i]->base + ms[i]->ro_off, *ro_end = (const char *)ms[i]->base + ms[i]->key_page_off;
                 if ((const char *)tb < ro || (const char *)tb + lim >= ro_end) continue;
                 table = tb; cases = adr; last = (unsigned)lim; found = 1;
             }
@@ -272,9 +297,10 @@ static int sdk_has_local_language_list(void) {
         "20.5.19, spec: Ounce }", "20.5.25, spec: Ounce }", "21.4.0, spec: Ounce }",
         "21.4.1, spec: Ounce }", "22.2.8, spec: Ounce }", "22.2.10, spec: Ounce }",
     };
-    for (int i = 0; i < g_nmod; i++) {
-        module_t *m = &g_mod[i];
-        if (strcmp(m->name, "sdk") || m->ro_off >= m->data_off || m->data_off > m->size ||
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        module_t *m = ms[i];
+        if (m->ro_off >= m->data_off || m->data_off > m->size ||
             !module_sym(m, k_language_list) || !module_sym(m, k_language_count)) continue;
         const uint8_t *p = m->base + m->ro_off, *end = m->base + m->data_off;
         while ((p = memmem(p, (size_t)(end - p), prefix, sizeof prefix - 1))) {

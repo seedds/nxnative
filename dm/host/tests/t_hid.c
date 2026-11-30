@@ -2002,6 +2002,12 @@ int main(void) {
     t_six_ic_info();
     t_touch_sampling();
     t_rec();
+    {
+        const uint32_t id = NPAD_NO1;
+        uint64_t handle = UINT64_MAX;
+        CHECK(!h_hidbus_GetBusHandle(&handle, &id, 2), "an external controller bus handle is unavailable");
+        CHECK(handle == UINT64_MAX, "a failed bus lookup leaves the handle untouched");
+    }
     {   // Mouse history by handle, as polled by Cyberpunk 2077.
         const uint32_t handle = 0;
         uint64_t state[5] = {1, 2, 3, 4, 5};

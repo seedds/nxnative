@@ -56,6 +56,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Reminder alarms:** `nn::notification`'s alarm calls (`ListAlarmSettings`, `RegisterAlarmSetting`, `UpdateAlarmSetting`, `DeleteAlarmSetting`, `LoadApplicationParameter`), which most SDKs link, connect to `notif:a` on their first call and abort on any failure: Fit Boxing 3 2.0.0 (SDK 21.4.4) lists them when its Settings open. The client sends only commands 1000 (Initialize, with the process ID), 500, 510, 520, 530 and 540 (SDK 21: `sdk+0x58ac80`..`0x58ad10` in Splatoon Raiders 1.1's `sdk`); the notification event comes from `am`, not from this service. The host schedules no alarms, so `notif:a` is served: a list is empty and leaves the caller's array as it is, a registration succeeds with ID 0 and never fires, a parameter loads 0 bytes.
 - **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) (SDK 20.5.4); [Super Smash Bros. Ultimate](../../dm/games/01006A800016E000/README.md) (capture services); Fit Boxing 3 2.0.0 (`0100AC101BFA2000`, a provisional profile, no note: `notif:a`, PR #1974).
 
+### External controller bus lookup
+
+- **Symptom:** `[RED] sf: the game connects to service hidbus itself, which the host does not serve`, then `CRASH sig=11 addr=0` at `subsdk0+0x53c46c` before the menu.
+- **Cause:** SDK 20.5.21's `nn::hidbus::detail::GetBusHandle` invokes a method on the null service proxy after the missing `hidbus` connection. With a service present, command 1 returns a flag and a bus handle. The SDK stores the handle only when the flag is set. [libnx client](https://github.com/switchbrew/libnx/blob/master/nx/source/services/hidbus.c#L187-L209)
+- **Fix:** The host exposes no bus accessories. `hle_hid.c` answers the public `nn::hidbus::GetBusHandle` with `false` and leaves the output untouched. This is shared by all callers of the SDK symbol. The NES app polls every frame, so the hook avoids opening a transient HIPC session on each query.
+- **Check:** `t_hid` checks the return value and unchanged output. The Mac playtest reaches the catalogue and runs Ikari Warriors with the hook active.
+- **Found on:** [Nintendo Entertainment System – Nintendo Classics](../../dm/games/0100D870045B6000/README.md) (`0100D870045B6000`, 9.1.0), with the SDK loaded as both `subsdk0` and `sdk`.
+
 ### Mission events through `mnpp:app`
 
 - **Symptom:** `[RED] sf: the game connects to service mnpp:app itself, which the host does not serve`, then an `nn::diag` abort with Result 0xe15 (`main+0x37080`) when a game is started.

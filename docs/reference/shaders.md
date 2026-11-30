@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Super Evil Megacorp PAK2 shader resources
+
+- **Symptom:** the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`.
+- **Cause:** PAK2 v1.1 has a trailing index of stored and zlib-compressed entries. The shaders are `RSC0` resources whose payload is a whole GLSLC output, compressed again with zlib. Each compression layer hides its shader data from a scan of the stored archive.
+- **Fix:** the splitter recognizes the archive by its magic and version, checks its index and entry ranges, and reads the resource headers. It checks the two decoded lengths and passes each whole GLSLC output to the existing stage reader, which retains the original keys and program pairs.
+- **Check:** synthetic archive tests cover both compression layers, stored entries, stage pairing and malformed lengths and ranges. The reader recovered all 165 missing keys captured in the opening scene.
+- **Found on:** [Teenage Mutant Ninja Turtles: Splintered Fate](../../dm/games/01005CF01E784000/README.md).
+
 ### Creation Engine FXP shaders in BSA archives
 
 - **Symptom:** the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu.

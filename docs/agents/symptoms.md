@@ -1449,6 +1449,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Shaders
 
+- the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`. → [Super Evil Megacorp PAK2 shader resources](../reference/shaders.md#super-evil-megacorp-pak2-shader-resources)
 - the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu. → [Creation Engine FXP shaders in BSA archives](../reference/shaders.md#creation-engine-fxp-shaders-in-bsa-archives)
 - the shader splitter cannot reach an EA title's shader programs inside its BIG4 archives. A reader that imports PyCryptodome only on encountering EASF instead fails late in a clean tool environment. → [EA BIG4, EASF and NXSHADER archives](../reference/shaders.md#ea-big4-easf-and-nxshader-archives)
 - `[RED] the shader split found no shaders in main or the RomFS`, with `shaders: 0`, on a Telltale Tool game whose RomFS is `.ttarch2` archives and whose `main` names `*.t3fxpack`. No BNSH, BAHS or control-section magic appears in the compressed files. → [Telltale effect packs in ttarch2 archives](../reference/shaders.md#telltale-effect-packs-in-ttarch2-archives)

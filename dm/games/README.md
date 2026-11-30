@@ -98,6 +98,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Catherine: Full Body](0100BF00112C0000/README.md) | `0100BF00112C0000` | 1.0.1a | 8.2.1 | Atlus GFD (CRI middleware) | NVN | [60 fps mode](0100BF00112C0000/README.md#frame-rate) |
 | [Celeste](01002B30028F6000/README.md) | `01002B30028F6000` | 1.4.1.1 | 15.3.2 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Chained Echoes](0100C510166F0000/README.md) | `0100C510166F0000` | 1.1.1 | 14.3.0 | Unity 2020.3.36f1 IL2CPP, NintendoSDK_movie | NVN | — |
+| [Clubhouse Games: 51 Worldwide Classics](010047700D540000/README.md) | `010047700D540000` | 1.0.0 (base) | 9.3.1 | NintendoWare Bezel Engine 1.44.0 | NVN | — |
 | [Cozy Land](0100777022394000/README.md) | `0100777022394000` | 1.0.0 (base) | 17.5.8 | Unity 2023.2.20f1 IL2CPP | NVN | — |
 | [Cult of the Lamb](01002E7016C46000/README.md) | `01002E7016C46000` | 1.5.28 | 19.3.14 | Unity 2022.3.62f3 IL2CPP, FMOD | NVN | — |
 | [Cuphead](0100A5C00D162000/README.md) | `0100A5C00D162000` | 1.3.7 | 5.5.0 | Unity 2017.4.9f1 IL2CPP | NVN | — |
@@ -221,6 +222,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Outer Wilds](01003DC0144B6000/README.md) | `01003DC0144B6000` | 1.1.15.1027 | 14.3.0 | Unity 2019.4.40f1 IL2CPP, FMOD | NVN | [60 fps target](01003DC0144B6000/README.md#frame-rate) |
 | [Overcooked! 2](01006FD0080B2000/README.md) | `01006FD0080B2000` | 1.0.19 | 20.5.14 | Unity 6000.0.51f1 IL2CPP, FMOD | NVN | [60 fps target](01006FD0080B2000/README.md#frame-rate) |
 | [Overcooked! All You Can Eat](0100F28011892000/README.md) | `0100F28011892000` | 1.0.12 | 10.4.1 | Unity 2019.4.11f1 IL2CPP, FMOD | NVN | 60 fps target |
+| [Overcooked! Special Edition](01009B900401E000/README.md) | `01009B900401E000` | 1.1.1 | 1.6.0 | Unity 5.5.0p1 IL2CPP, FMOD | NVN | [60 fps target](01009B900401E000/README.md#frame-rate) |
 | [Paper Mario: The Origami King](0100A3900C3E2000/README.md) | `0100A3900C3E2000` | 1.0.1 | 8.3.1 | Intelligent Systems' engine on NintendoWare | NVN | — |
 | [Paper Mario: The Thousand-Year Door](0100ECD018EBE000/README.md) | `0100ECD018EBE000` | 1.0.1 | 15.3.2 | Intelligent Systems' engine on NintendoWare | NVN | 60 fps target |
 | [Patrick's Parabox](0100E44016C22000/README.md) | `0100E44016C22000` | 1.0.1 | 13.3.7 | Unity 2020.3.30f1 IL2CPP | NVN | — |
@@ -327,6 +329,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [The Witcher 3: Wild Hunt — Complete Edition](0100A0800E9C4000/README.md) | `0100A0800E9C4000` | 4.04b | 15.3.0 | CD PROJEKT RED's REDengine 3 (Saber Interactive port) | NVN | 60 fps target |
 | [Thronebreaker: The Witcher Tales](0100E910103B4000/README.md) | `0100E910103B4000` | 1.0.2 (provisional Mac profile) | 8.2.1 | Unity 2018.4.2f1 IL2CPP, Wwise | NVN | [60 fps target](0100E910103B4000/README.md#frame-rate) |
 | [Tomodachi Life: Living the Dream](010051F0207B2000/README.md) | `010051F0207B2000` | 1.0.2 | 20.5.3 | Nintendo EPD (sead / agl / gsys, NintendoWare) | NVN | [60 fps target](010051F0207B2000/README.md#frame-rate) |
+| [Trails in the Sky 1st Chapter](01002C9022770000/README.md) | `01002C9022770000` | 1.0.6 | 19.3.13 | Nihon Falcom's SORA engine | NVN | — |
 | [Trails in the Sky 2nd Chapter](01007A2027548000/README.md) | `01007A2027548000` | 1.0.4 | 21.4.4 | Nihon Falcom's engine | NVN | — |
 | [TRIANGLE STRATEGY](0100CC80140F8000/README.md) | `0100CC80140F8000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | 60 fps target |
 | [TSUKIHIME A piece of blue glass moon](010057A01E4D4000/README.md) | `010057A01E4D4000` | 1.0.2 | 17.5.4 | its own (not named) | NVN | — |

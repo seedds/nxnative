@@ -408,6 +408,10 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/DonkeyKongBananza --platform mac-a
 # A NUP with no base game (an empty base record, or none and standalone_update on every update) packs the selected update, which needs its own ExeFS and RomFS, as the whole game; only its update versions are selectable (no v0)
 python3 scripts/build_ipa_from_nsp.py ~/Games/DonkeyKongBananza.nup --platform mac-app
 
+# continue from an existing build folder after its NSPs or NUP are gone: extract/v*/ExeFS and RomFS.img are the game input, so no prod.keys or second copy is needed.
+# The repository profile is still used when one exists (a local provisional profile is reused only when the repository has none); omit --work-dir or name this same folder. extract/ is validated in place and never copied, replaced or deleted.
+python3 scripts/build_ipa_from_nsp.py /Volumes/Games/040074A01BF12000_build --platform mac
+
 # play the game in Japanese (a code or a name: ja, fr, de, es, zh-Hans, zh-Hant, ko, en-GB, ..., Japanese; English by default)
 python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys -l ja
 
@@ -442,7 +446,7 @@ python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --
 python3 scripts/build_ipa_from_nsp.py ~/Games/MarioWonder -k ~/keys/prod.keys --platform mac-app --mac-sign "Developer ID Application: <name> (<team ID>)"
 ```
 
-`--platform` takes `ios` (the default: the IPA, or the Xcode project with `--prepare-xcode`), `mac` ([A Mac-only build for development](#a-mac-only-build-for-development)) and `mac-app` ([A Mac app](#a-mac-app)). With either Mac platform, `--seen-shaders` builds only the shaders a game's playtests used ([Building selected Mac shaders](#building-selected-mac-shaders)).
+`--platform` takes `ios` (the default: the IPA, or the Xcode project with `--prepare-xcode`), `mac` ([A Mac-only build for development](#a-mac-only-build-for-development)) and `mac-app` ([A Mac app](#a-mac-app)). With either Mac platform, `--seen-shaders` builds only the shaders a game's playtests used ([Building selected Mac shaders](#building-selected-mac-shaders)). An existing build-folder input is its own work directory, cannot be redirected to another `--work-dir`, and keeps `extract/` even when `--no-keep-extracted` is passed.
 
 For a NUP without embedded add-on content, pass `--aoc-dir <folder>` to include separate DLC RomFS images. Keep the folder outside the build cache and name each image `<index>.img`, with the index the game uses (1 to 2000). Each run of the script takes the images currently in the selected folder. Remove an image or omit the option to build without that DLC. For an existing Xcode project, run the script again with `--prepare-xcode` after changing the selection. See [Separate DLC for a NUP](reference/packing.md#separate-dlc-for-a-nup).
 

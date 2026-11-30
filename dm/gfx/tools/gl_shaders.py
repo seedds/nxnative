@@ -121,6 +121,7 @@ def sources(roots):
 #   · the compatibility colour declared as a plain varying, `out vec4 gl_FrontColor;` in the vertex shader and `in vec4 gl_Color;` in the fragment shader (DOOM 3): NVIDIA links the two
 #     as GL's fixed pipeline does, so both become one varying, dm_Color, which the host matches by name;
 #   · `sampler` as a name (DOOM 3's helpers take `sampler2D sampler`): a reserved word in Vulkan GLSL, an ordinary name in OpenGL's;
+#   · a shader's own function named as a newer GLSL built-in (desktop 1.10–1.30: trunc, etc.) or a Metal sampling option type (bias, level, ...): renamed to a collision-free dm_ name;
 #   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
 #     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
 #     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
@@ -192,10 +193,29 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-def fixups(t, stage, renamed=None):
+# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
+METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
+NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
+
+def rename_user_functions(t, names):
+    """Rename shader-defined functions in `names` (declarations, definitions, and calls) to collision-free dm_ names."""
+    used = None
+    for name in names:
+        decl = rf'^[ \t]*(?!(?:return|else|case|do|if|for|while|switch)\b)(?:(?:highp|mediump|lowp)\s+)?[A-Za-z_]\w*\s+{name}\s*\([^;{{}}]*\)\s*[{{;]'
+        if not re.search(decl, t, flags=re.M): continue
+        if used is None: used = set(re.findall(r'\b\w+\b', t))
+        new, i = f'dm_{name}', 0
+        while new in used: i += 1; new = f'dm_{name}_{i}'
+        used.add(new)
+        t = re.sub(rf'(?<!\.)\b{name}\b(?=\s*\()', new, t)
+    return t
+
+def fixups(t, stage, renamed=None, desktop_legacy=False):
     if renamed is None: renamed = {}
     t = empty_declarations(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
+    t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
     t = rename_identifier(t, 'sampler', 'dm_sampler', renamed)
     if stage == 'vert': t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FrontColor\s*;', 'gl_FrontColor', 'dm_Color', 'out vec4 dm_Color;')
@@ -562,7 +582,7 @@ def translate(src, stage, key, tmp):
     pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
-    fixed = fixups(pre, stage, renamed)
+    fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]

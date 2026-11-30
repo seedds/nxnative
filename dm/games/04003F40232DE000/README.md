@@ -1,6 +1,6 @@
 # Hyrule Warriors: Age of Imprisonment (`04003F40232DE000`)
 
-A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (NintendoSDK_movie: VP9 movies) and `sdk`. **Plays on the Mac** from a new save through the first-run settings, the opening movies and cutscenes into the first field, where Zelda walks; the frame time's median is 16.6 ms there, with long frames every few frames on a 16 GB Mac ([Performance](#performance)). Battles have not been reached. No IPA has been built.
+A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (NintendoSDK_movie: VP9 movies) and `sdk`. **Plays on the Mac** from a new save through the first-run settings, the opening movies and cutscenes, the first field and the first battle, with long frames every few frames on a 16 GB Mac ([Performance](#performance)). The battle completes and play continues; a later save commits `DATA.BIN` to disk ([Saves](#saves)). No IPA has been built.
 
 ## What it needs
 
@@ -26,24 +26,25 @@ The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers the
 ## Performance
 
 - The first field, from boot: frame time p50 16.6 ms, p95 about 18 ms, p99 100–114 ms on an M6 Mac with 16 GB. Each frame takes 3–6 ms of GPU time; the long frames wait for Metal's submission queue.
+- Through and after the first battle on an M6 Mac (macOS 27.2.1; memory size and p99 not reported): steady 300-frame windows were 16.75–16.87 ms p50, 17.96–18.33 ms p95 and 2.7–4.0 ms GPU, at a 6.37 GB process footprint. This run used a partial library and Xcode 27.3's unregistered Metal compiler (`32023.925`) through `--allow-other-metal`; no wrong picture was seen on this route, but it is not shader-chain validation.
 - Resolved: about 10 fps (p50 100 ms) in the field. Each dedicated c1 constant block of the partial library was a Metal buffer of its own, and the residency set's 16,118 objects made every commit slow ([Dedicated c1 constants as slices of a bank](../../../docs/reference/frame-rate.md#dedicated-c1-constants-as-slices-of-a-bank)).
 - Current (open): the Metal driver wires and unwires memory for each submission, 2.8 s of every 4 s in a Metal System Trace. The game's own GPU memory pool is a constant 4,655 MB (`main+0x19eb098`), with a second pool of 350 MB, and its GPU allocations total 7 GB; the 16 GB Mac had 9.7 GB wired system-wide and about 160 MB free. With fewer commits per frame (`DM_NVN_CUT=0`) p99 was 52–69 ms. A Mac with more memory has not been tried.
 
 ## Saves
 
 - The save is one file, `DATA.BIN` (8 MB). A new save creates it at boot with its defaults (operation 0 of the game's file request routine, `main+0x1325be0`); every boot reads its header and three areas (operations 1, 6, 7 and 8).
-- The game writes it at its autosave points (operation 2; four of its nine write requests come from the state machine of the save manager, a sequence the game creates only when it saves, `main+0x15463d4`). The opening and the first field reach none, so until then every boot starts at the first-run settings again. Checked: in a 12-minute playtest the game asked for no write and called no file or SDK function to save.
+- The game writes it at its autosave points (operation 2; four of its nine write requests come from the state machine of the save manager, a sequence the game creates only when it saves, `main+0x15463d4`). A new save commits its initial two writes about eight seconds after boot; the opening and the first field reach no autosave point, so until a later save every boot starts at the first-run settings again. A later play run reached `save commit #3`: the host atomically swapped `save.work` into `save`, after six save writes, leaving an 8 MiB `DATA.BIN` on disk. The battle's earlier autosave indication alone still did not make a write.
 - The autosave icon in the lower right corner after confirming the first-run settings is not a write: the game makes no request and no SDK call while it shows.
-- A save written at an autosave point and loaded again has not been seen yet.
+- Reloading this later committed save has not been checked yet.
 
 ## Driving it on the Mac
 
-Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covered window takes the focus away (`oe focus state → 2`), which slows the display link to about once a second and holds `DM_CTL` screenshots. Shots of the 3840x2160 swap chain hold the 1920x1080 picture in its top-left quarter. From a new save: about 40 s to the settings screen, `A` (Next), `A` (Yes), `A` at the autosave notice, then the movies and cutscenes, `A` every 25 s or so; a tap of `Plus` does not skip. Zelda is in the field about 8 minutes after boot, and `LUp` walks. Presses during fades are lost. The work folder has `boot.sh`, `ctl.sh`, `see.sh`, `shaders.sh` and `to_field.sh`.
+Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covered window takes the focus away (`oe focus state → 2`), which slows the display link to about once a second and holds `DM_CTL` screenshots. Shots of the 3840x2160 swap chain hold the 1920x1080 picture in its top-left quarter. From a new save: about 40 s to the settings screen, `A` (Next), `A` (Yes), `A` at the autosave notice, then the movies and cutscenes, `A` every 25 s or so; a tap of `Plus` does not skip. Zelda is in the field about 8 minutes after boot, and `LUp` walks. Following the objectives from there reaches and completes the first battle. Presses during fades are lost. The work folder has `boot.sh`, `ctl.sh`, `see.sh`, `shaders.sh` and `to_field.sh`.
 
 ## Open
 
 - The long frames ([Performance](#performance)).
-- Battles, the picture against a Switch 2, an IPA (a full iOS shader build first).
+- Reloading the committed save, the picture against a Switch 2, an IPA (a full iOS shader build first).
 
 ## Found on this game
 
@@ -54,3 +55,4 @@ Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covere
 - [Dedicated c1 constants as slices of a bank](../../../docs/reference/frame-rate.md#dedicated-c1-constants-as-slices-of-a-bank): about 10 fps in the first field.
 - [Barrier moves around warp shuffles](../../../docs/reference/shaders.md#barrier-moves-around-warp-shuffles): two pixel shaders left out of the build.
 - [LDC with the bank in its address register (`.IS`)](../../../docs/reference/shaders.md#ldc-with-the-bank-in-its-address-register-is): two shaders left out of the build.
+- [A completed build still needs its original package or NUP](../../../docs/reference/packing.md#a-completed-build-still-needs-its-original-package-or-nup): rebuilding the 43 GB extracted build folder without the 44 GB NUP.

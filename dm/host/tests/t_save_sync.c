@@ -49,7 +49,10 @@ static int copy_file(const char *src, const char *dst) {
     FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
     if (!in || !out) { if (in) fclose(in); if (out) fclose(out); return 0; }
     unsigned char buf[4096]; size_t n; int ok = 1;
-    while ((n = fread(buf, 1, sizeof buf, in)) > 0) if (fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    do {
+        n = fread(buf, 1, sizeof buf, in);
+        if (n && fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    } while (n == sizeof buf);
     if (ferror(in)) ok = 0;
     if (fclose(out)) ok = 0;
     fclose(in);
@@ -62,7 +65,7 @@ static int same_file(const char *a, const char *b) {
     for (;;) {
         size_t na = fread(ba, 1, sizeof ba, fa), nb = fread(bb, 1, sizeof bb, fb);
         if (na != nb || memcmp(ba, bb, na)) { eq = 0; break; }
-        if (na == 0) { if (ferror(fa) || ferror(fb)) eq = 0; break; }
+        if (na < sizeof ba) { eq = !ferror(fa) && !ferror(fb); break; }
     }
     fclose(fa); fclose(fb);
     return eq;

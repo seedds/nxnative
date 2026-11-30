@@ -39,6 +39,13 @@
 - **Not known from the file:** whether the update is the whole game. The flag does not promise it (the spec says such an update needs a matching base elsewhere), and an update holding only changed files would pack and then fail at boot, after a full shader build. The scripts print that the update is taken as the whole game. Measured: both NUPs at hand have an update RomFS that holds every path of its base (Age of Imprisonment: 2,065 base files, 2,153 in the update, none missing; Yoshi and the Mysterious Book: 147 and 147, none missing).
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md). Reproduced with its base dump repackaged by the reference tool as a standalone-update fixture; this checks packaging, not the reported 1.8.0's contents or gameplay. Synthetic tests cover both entry points, both forms of no base, multiple versions, control data, DLC and incomplete updates.
 
+### A completed build still needs its original package or NUP
+
+- **Symptom:** after a successful build, removing the original NSPs or NUP saves tens of gigabytes, but the next `build_ipa_from_nsp.py` run asks for `prod.keys` or reports no package. The build already holds the complete `extract/v*/ExeFS` and `RomFS.img` that the game runs from.
+- **Cause:** the script recognized only packages, NUP containers and loose dump trees as inputs. Its extracted image was a cache owned by one of those sources, never a source itself, even though every later stage reads that image and the rewritten modules, shaders, host and saves already share its build folder.
+- **Fix:** an existing build folder (with `extract/v*` and no package, NUP or dump beside it) is an input. Every `extract/v*` entry must have `ExeFS/main`, `ExeFS/main.npdm`, a valid `RomFS.img` (and valid `romfs_programs/*.img` if present), and one shared program ID; `-p` selects among its versions. Existing `aoc/*.img` files (ignoring `._*` sidecars) are validated and reused in place, and no package, NUP, key or extraction step is involved. Profile lookup stays normal: repository profiles (and regional `same_build` matches) take precedence over build-local `profile/` outputs so repo updates and derived builds work, while an unregistered game reuses its local provisional profile or surveys from `extract/v*`. The input is also the work folder: another `--work-dir` is refused, `--no-keep-extracted` keeps `extract/` untouched, and missing-icon/name notices never advise deleting `extract/`.
+- **Found on:** [Hyrule Warriors: Age of Imprisonment](../../dm/games/04003F40232DE000/README.md), whose 43 GB extracted image rebuilt from its build folder after the 44 GB NUP was no longer used (PR #3530). `test_nsp_existing_build.py` covers detection, numeric version ordering, validation, package precedence, repo-vs-local profile precedence, derivation, provisional reuse, `same_build`, `survey_extracted`, `--no-keep-extracted`, missing-icon notices, and `aoc/` reuse.
+
 ### A registered update with its own shader tables is reported red or packed with another version's shaders
 
 - **Symptom:** packing a registered build from a derived profile on a multi-build game prints `[RED] this Mac app uses <ver> (<disp>), which game profile <id> was not brought up on (...): its settings, with this version's own shaders; every module is a registered build`, naming `<ver>` among the registered builds. Or, when a profile registers an update whose shaders are not in `shader_versions` and both the base and update are present, the build stays non-derived and packs `shader_versions`' shader libraries into the update instead of the update's own shaders.
@@ -365,6 +372,14 @@
 - **Found on:** the NSP folder of [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md): commit and chain unknown before; after, `786715256f37` and `ded41f8d62ed` from its app, the values the same script reports for the app, with the same 18 files in the zip. `dm/tools/tests/test_bug_report.py` covers one app, two apps, an app of another title, runtime Mac and iPhone startup logs, and data-bundle `msl` symlinks.
 
 ## IPA archives
+
+### iOS embedding rejects an alias cut in the fixups table
+
+- **Symptom:** the IPA's `gen_embed` step stops with `ValueError: dictionary update sequence element ... has length 4; 2 is required`.
+- **Cause:** the embed generator split every rewrite record into separate words and expected exactly a key and a value. `ALIAS_CUT` carries an offset, original bytes and replacement bytes after its key.
+- **Fix:** `gen_embed.py` splits each header record at its first whitespace and parses the scalar layout fields it uses. The native loader still gets the full fixups table, including every alias cut.
+- **Check:** the iOS compile and link fixture (`dm/ios/tools/build_smoke.py`) includes an `ALIAS_CUT` row alongside the layout fields.
+- **Found on:** [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md#found-on-this-game), update 1.0.6.
 
 ### AltServer cannot install a file of 2 GiB or more
 

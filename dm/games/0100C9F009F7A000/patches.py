@@ -1,6 +1,6 @@
 """Torna's player-camera timing, matched by function across the base and update."""
 
-from monolith_fps import REVIEWED
+from monolith_fps import REVIEWED as reviewed
 from nso_asm import ADRP, B, BEQ, LDRX
 
 
@@ -33,10 +33,10 @@ def camera_step(ctx):
     ctx.fps_ready = True
 
 
-CAMERA_UPDATE = {'size': 0x984,
+camera_update = {'size': 0x984,
                  'fingerprints': ['bb539f22f8095c1dbdf9f8f3a31627cd808abffe0a1043520307b1ae94467705',
                                   '2f3f27cca5de3f79f0f863293700570ede9ff55fca500f8fa86a0c2147157330']}
-INTERVAL_SETTER = next(variant.setter for variant in REVIEWED if variant.name == 'Monolith 2')
+interval_setter = next(variant.setter for variant in reviewed if variant.name == 'Monolith 2')
 
 # The orbit routine has one direct caller and no address taken in the reviewed builds.
 MATCH_STUBS = {'main': [
@@ -44,8 +44,8 @@ MATCH_STUBS = {'main': [
      'fingerprints': ['758916545f0c04b13cc101de759bc20ef19bc5421a5475bbf7c5db34e107b001',
                       '9717027db79c45a8bec9e2e7c9d7238bef4c7a70c76783df00c1339ec56a368f'],
      'stub': camera_step, 'fps_required': True,
-     'called_by': {**CAMERA_UPDATE, 'call': 0x1b8},
-     'others': {'Monolith interval setter': {'size': INTERVAL_SETTER.size, 'fingerprints': [INTERVAL_SETTER.fingerprint]}},
+     'called_by': {**camera_update, 'call': 0x1b8},
+     'others': {'Monolith interval setter': {'size': interval_setter.size, 'fingerprints': [interval_setter.fingerprint]}},
      },
 ]}
 

@@ -843,7 +843,7 @@ Games read this count as a position in their own command memory and size their h
 - **Symptom:** `-[MTLBuffer newTextureWithDescriptor:offset:bytesPerRow:]` aborts on a Metal descriptor assertion before the host can log a red line.
 - **Cause:** a linear texture may become a view on its memory pool's buffer. This path bypassed `tex_desc`'s dimension check.
 - **Fix:** `linear_fit` and `tex_desc` share the 2D size check (16,384 on older supported GPUs, 32,768 from Apple10). An oversized linear texture falls through to the descriptor check and its red line. `t_linear_readback` checks that a buffer view at the device limit succeeds and that one pixel past either dimension is refused.
-- **Found on:** Nintendo Switch Sports 1.5.0 has a 1024×32768 R8 linear glyph cache ([PR #2908](https://github.com/seedds/nxnative/pull/2908)). An M4 Pro on macOS 27.2.1 reproduced the Metal assertion with a buffer view 16,385 rows high.
+- **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 has a 1024×32768 R8 linear glyph cache ([PR #2908](https://github.com/seedds/nxnative/pull/2908)). An M4 Pro on macOS 27.2.1 reproduced the Metal assertion with a buffer view 16,385 rows high.
 
 ### Linear textures whose rows overlap
 

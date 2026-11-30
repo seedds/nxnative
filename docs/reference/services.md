@@ -866,7 +866,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `hle_hid.c` answers `EnableSixAxisSensorPassthrough` and `IsSixAxisSensorPassthroughEnabled`. The setting is kept per sensor, as the game last set it, with device 2's under device 0 as for its calibration, and a handle that is no npad or names a device past 2 is refused with the SDK's codes. The host's values do not change with it: it has no user calibration to leave out, and the rest offset it takes off a GameController's gyro stays.
 - **Open:** what passthrough leaves out on a console is taken from its name (the user calibration); no game is known to read the difference.
 - **Check:** `t_hid`: off before it is set, then as set; per device; on and off through device 2 read through device 0, and the other way, on a sensor nothing else set; the two invalid handles refused.
-- **Found on:** Nintendo Switch Sports 1.5.0 (`0100D2F00D5C0000`, no profile here), [#3378](https://github.com/seedds/nxnative/issues/3378): it crashed about 2.8 s after boot, before the title screen; the reporter's run with the same two hooks gets past it.
+- **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (`0100D2F00D5C0000`), [#3378](https://github.com/seedds/nxnative/issues/3378): it crashed about 2.8 s after boot, before the title screen; the reporter's run with the same two hooks gets past it.
 
 ### `nfp`'s extended application area
 
@@ -1560,7 +1560,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Symptom:** a won Chambara match ends in `nn::diag` abort Result `0xe15`, after `[RED] sf: the game connects to service prepo:u itself`.
 - **Cause:** the SDK's `nn::prepo::GetTransmissionStatus` opens `prepo:u` through `sm`. The host has no play report service process, and `sm` returns ResultNotRegistered.
 - **Fix:** `hle_offline.c` answers success with status 0 (idle). The offline host discards reports, so the upload queue is always empty.
-- **Found on:** Nintendo Switch Sports 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
+- **Found on:** [Nintendo Switch Sports](../../dm/games/0100D2F00D5C0000/README.md) 1.5.0 (SDK 13.3.4), with a won match replayed after the fix in [PR #2908](https://github.com/seedds/nxnative/pull/2908).
 
 ### SDK 21 socket initialization and overloads
 

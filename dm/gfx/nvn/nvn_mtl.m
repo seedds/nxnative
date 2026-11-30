@@ -22399,6 +22399,17 @@ static int rb_swap_gpu(uint64_t src, size_t row, size_t img, uint64_t dst, size_
     static int once; if (!once++) MLOG("RGB565-family copy between guest memory and a host texture: red and blue exchanged on the GPU (first case %zux%zux%zu texels)", wb / 2, rows, nz);
     return 1;
 }
+// Metal requires buffer<->texture copy offsets, row strides, and (for multi-slice / 3D copies) image strides to be multiples of the texture's pixel or compressed-block byte size;
+// Apple Silicon hardware silently truncates misaligned offsets/strides and Metal API validation aborts. NVN accepts arbitrary linear byte offsets and strides (A Hat in Time uploads
+// a 256x256 BC1 splash from +2 mod 8, issue #3514). Stage misaligned copies through a 256-byte-aligned frame-arena slot on the GPU so command order is preserved.
+static size_t copy_buf_align(id<MTLTexture> t, int bpb) {
+    size_t a = mtl_pf_block_bytes(t.pixelFormat);
+    if (a) return a;
+    if (t.pixelFormat == MTLPixelFormatDepth16Unorm) return 2;
+    if (t.pixelFormat == MTLPixelFormatDepth32Float) return 4;
+    if (t.pixelFormat == MTLPixelFormatStencil8) return 1;
+    return bpb > 0 ? (size_t)bpb : 0;
+}
 // Whether a copy into or out of this host texture crosses between the guest's order and Metal's for the RGB565 family: the red bit position (rb_packed_shift), 0 for other formats and for a
 // texture on a pool's buffer, which holds the guest's bits (linear and buffer textures)
 static int rb_copy_shift(const tex_t *t, id<MTLTexture> mt) { return mt.buffer ? 0 : rb_packed_shift(t->d.format); }
@@ -22412,22 +22423,54 @@ static void copy_t2b(const p_copy_b2t *c, uint32_t size) {
     int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
     if (!tex_level_ok(t, level, "texture-to-buffer copy")) return;
     const p_copy_strides *cs = copy_strides(c, size); int64_t rs = cs ? cs->row : S.copy_stride, is = cs ? cs->image : S.copy_img_stride;   // S: OP_COPY_STRIDE of an older capture
-    size_t row = rs ? (size_t)rs : (size_t)((c->r.width + bw - 1) / bw) * bpb;
-    size_t rows = (c->r.height + bh - 1) / bh, img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
+    size_t wb = (size_t)((c->r.width + bw - 1) / bw) * (size_t)bpb;
+    size_t row = rs ? (size_t)rs : wb;
+    size_t rows = (size_t)((c->r.height + bh - 1) / bh), img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     void *mb; uint64_t mo;
     if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(31, "texture→buffer copy destination is in no memory pool"); return; }
     sbw_note(c->src, img * nz, SBW_GPU);
     if (!fam_is_valid(t)) { mtl_sub_fill(c->src, img * nz, 0); return; }   // cross-size read of a compressed family: zero without decoding another size's blocks or disturbing the live size
+    id<MTLBuffer> db = (__bridge id<MTLBuffer>)mb;
+    size_t align = copy_buf_align(t, bpb);
+    int bad_off = align > 1 && (mo % align != 0);
+    int bad_row = align > 1 && (row % align != 0);
+    int bad_img = align > 1 && nz > 1 && (img % align != 0);
+    int staged = (bad_off || bad_row || bad_img) && wb && rows && nz > 0;
+    id<MTLBuffer> tb = db; uint64_t to = mo;
+    size_t trow = row, timg = img;
+    if (staged) {
+        trow = (wb + align - 1) / align * align;
+        timg = trow * rows;
+        to = arena_alloc(timg * (size_t)nz, &tb);
+    }
     id<MTL4ComputeCommandEncoder> b = blit();
     if (is3d)
-        enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), (__bridge id<MTLBuffer>)mb, mo, row, img);
+        enc_b_copy_texture_buffer(b, t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset), MTLSizeMake(c->r.width, c->r.height, nz), tb, to, trow, nz > 1 ? timg : 0);
     else
         for (int z = 0; z < nz; z++)
-            enc_b_copy_texture_buffer(b, t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0), MTLSizeMake(c->r.width, c->r.height, 1), (__bridge id<MTLBuffer>)mb, mo + z * img, row, img);
+            enc_b_copy_texture_buffer(b, t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0), MTLSizeMake(c->r.width, c->r.height, 1), tb, to + (size_t)z * timg, trow, 0);
     int shift = rb_copy_shift(c->tex, t);   // into the guest's order, in the buffer
-    if (shift) { uint64_t a = ((__bridge id<MTLBuffer>)mb).gpuAddress + mo; size_t wb = (size_t)((c->r.width + bw - 1) / bw) * bpb;
-        if (!rb_swap_gpu(a, row, img, a, row, img, wb, rows, nz, shift)) RED_ONCE(6, "RGB565-family texture→buffer copy left in Metal's order: red and blue exchanged"); }
+    if (shift) { uint64_t a = tb.gpuAddress + to;
+        if (!rb_swap_gpu(a, trow, timg, a, trow, timg, wb, rows, nz, shift)) RED_ONCE(6, "RGB565-family texture→buffer copy left in Metal's order: red and blue exchanged"); }
+    if (staged) {
+        size_t avail = img * (size_t)nz;
+        id<MTL4ComputeCommandEncoder> e = blit();
+        if (row == trow && trow == wb && (nz == 1 || img == timg)) {
+            size_t n = MIN(timg * (size_t)nz, avail);
+            if (n) enc_b_copy_buffer(e, tb, to, db, mo, n);
+        } else if (row == trow && trow == wb) {
+            for (int z = 0; z < nz; z++) {
+                size_t dst_off = (size_t)z * img, n = dst_off < avail ? MIN(timg, avail - dst_off) : 0;
+                if (n) enc_b_copy_buffer(e, tb, to + (size_t)z * timg, db, mo + dst_off, n);
+            }
+        } else {
+            for (int z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+                size_t dst_off = (size_t)z * img + y * row, n = dst_off < avail ? MIN(wb, avail - dst_off) : 0;
+                if (n) enc_b_copy_buffer(e, tb, to + (size_t)z * timg + y * trow, db, mo + dst_off, n);
+            }
+        }
+    }
 }
 // ReadTexels from the texture's storage, undoing its block-linear layout (mtl_read_texels)
 static void read_texels_storage(const tex_t *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst, size_t row, size_t img) {
@@ -22544,8 +22587,9 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     int ua_whole = level == 0 && !c->r.xoffset && !c->r.yoffset && (NSUInteger)c->r.width == t.width && (NSUInteger)c->r.height == t.height;
     if (level == 0 && !ua_whole) ua_before_read(c->tex, t);
     const p_copy_strides *cs = copy_strides(c, size); int64_t rs = cs ? cs->row : S.copy_stride, is = cs ? cs->image : S.copy_img_stride;   // S: OP_COPY_STRIDE of an older capture
-    size_t row = rs ? (size_t)rs : (size_t)((c->r.width + bw - 1) / bw) * bpb;
-    size_t rows = (c->r.height + bh - 1) / bh, img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
+    size_t wb = (size_t)((c->r.width + bw - 1) / bw) * (size_t)bpb;
+    size_t row = rs ? (size_t)rs : wb;
+    size_t rows = (size_t)((c->r.height + bh - 1) / bh), img = is ? (size_t)is : row * rows;   // per layer: SetCopyImageStride, else tightly packed
     int is3d = c->tex->d.target == 2, nz = c->r.depth ? c->r.depth : 1;
     PD("C ser=%llu target %d %ux%ux%u format %#x lv%u sl%u region %d,%d,%d %dx%dx%d from %#llx row %zu image %zu", c->tex->serial, c->tex->d.target, c->tex->d.width, c->tex->d.height, c->tex->d.depth,
        c->tex->d.format, level, layer0, c->r.xoffset, c->r.yoffset, c->r.zoffset, c->r.width, c->r.height, c->r.depth, (unsigned long long)c->src, row, img);
@@ -22566,11 +22610,38 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (is3d && passdump()) { const char *dd = getenv("DM_NVN_CBDUMP"); if (dd) {   // the source bytes of a 3D upload, beside the uniform dumps (F<frame>_c3d_<serial>.bin)
         char p[1024]; snprintf(p, sizeof p, "%s/F%llu_c3d_%llu.bin", dd, (unsigned long long)atomic_load(&g_cur_frame), (unsigned long long)c->tex->serial);
         FILE *f = fopen(p, "wb"); if (f) { fwrite((const uint8_t *)sb.contents + mo, 1, img * nz, f); fclose(f); } } }
+    size_t align = copy_buf_align(t, bpb);
+    int bad_off = align > 1 && (mo % align != 0);
+    int bad_row = align > 1 && (row % align != 0);
+    int bad_img = align > 1 && nz > 1 && (img % align != 0);
+    if ((bad_off || bad_row || bad_img) && wb && rows && nz > 0) {
+        size_t avail = img * (size_t)nz;
+        size_t drow = bad_row ? (wb + align - 1) / align * align : row;
+        size_t dimg = (bad_row || bad_img) ? drow * rows : (nz > 1 ? img : row * rows);
+        size_t need = dimg * (size_t)nz;
+        id<MTLBuffer> ab; size_t ao = arena_alloc(need, &ab);
+        id<MTL4ComputeCommandEncoder> e = blit();
+        if (!bad_row && !bad_img) {
+            size_t n = MIN(need, avail);
+            if (n) enc_b_copy_buffer(e, sb, mo, ab, ao, n);
+        } else if (!bad_row) {
+            for (int z = 0; z < nz; z++) {
+                size_t so = (size_t)z * img, n = so < avail ? MIN(dimg, avail - so) : 0;
+                if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg, n);
+            }
+        } else {
+            for (int z = 0; z < nz; z++) for (size_t y = 0; y < rows; y++) {
+                size_t so = (size_t)z * img + y * row, n = so < avail ? MIN(wb, avail - so) : 0;
+                if (n) enc_b_copy_buffer(e, sb, mo + so, ab, ao + (size_t)z * dimg + y * drow, n);
+            }
+        }
+        sb = ab; mo = ao; row = drow; img = dimg;
+    }
     // Into Metal's order (rb_copy_shift): converted on the GPU into a staging area of the frame arena, which the blit copies from
     int shift = rb_copy_shift(c->tex, t);
     uint64_t gsrc = sb.gpuAddress + mo; size_t grow = row, gimg = img;   // the guest's bytes, the storage's order (gsb_store_buf)
     if (shift) {
-        size_t wb = (size_t)((c->r.width + bw - 1) / bw) * bpb; id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
+        id<MTLBuffer> ab; size_t ao = arena_alloc(wb * rows * nz, &ab);
         if (rb_swap_gpu(sb.gpuAddress + mo, row, img, ab.gpuAddress + ao, wb, wb * rows, wb, rows, nz, shift)) { sb = ab; mo = ao; row = wb; img = wb * rows; }
         else RED_ONCE(7, "RGB565-family buffer→texture copy left in the guest's order: red and blue exchanged");
     }
@@ -22578,10 +22649,10 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     fam_prepare_write(t, fam_full);
     id<MTL4ComputeCommandEncoder> b = blit();
     if (is3d)
-        enc_b_copy_buffer_texture(b, sb, mo, row, img, MTLSizeMake(c->r.width, c->r.height, nz), t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset));
+        enc_b_copy_buffer_texture(b, sb, mo, row, nz > 1 ? img : 0, MTLSizeMake(c->r.width, c->r.height, nz), t, 0, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, c->r.zoffset));
     else
         for (int z = 0; z < nz; z++)
-            enc_b_copy_buffer_texture(b, sb, mo + z * img, row, img, MTLSizeMake(c->r.width, c->r.height, 1), t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0));
+            enc_b_copy_buffer_texture(b, sb, mo + (size_t)z * img, row, 0, MTLSizeMake(c->r.width, c->r.height, 1), t, layer0 + c->r.zoffset + z, level, MTLOriginMake(c->r.xoffset, c->r.yoffset, 0));
     // The copy writes the texture's storage too, as the hardware's does, when the CPU can read it: stored on the GPU after it, from the same source bytes (gsb_store_buf). Yoshi's Crafted
     // World's texture streamer (Unreal's RHIAsyncReallocateTexture2D) copies resident levels on the GPU into a texture it fills from the CPU, uploaded from its storage; Star Fox streams
     // BC7 arrays a level of a layer per copy; LEGO Star Wars: The Skywalker Saga fills BC6H volumes a slice per copy and moves them by copying their storage (GitHub #1856)

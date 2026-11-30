@@ -18,6 +18,7 @@
 import os, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from decomp import lz4_block
 
 MATCH = [(0xff, 2, 0, 0, 1), (0xffff, 2, 0, 0, 2), (0xffff, 6, 15, 2, 2), (0xffffff, 8, 31, 3, 3),
          (0xff, 2, 0, 0, 1), (0xffff, 2, 0, 0, 2), (0xffff, 6, 15, 2, 2), (0xffffffff, 11, 255, 3, 4)]   # mask, offset shift, length mask, length shift, size
@@ -56,16 +57,6 @@ def doboz(b):
         ctl >>= 1
     if i - (1 + 2 * w) > csize + 4: raise ValueError('doboz stream overrun')
     return bytes(out)
-
-
-def lz4_block(b, size):
-    import lz4.block
-    if size and (not b or size > 255 * len(b)):
-        raise ValueError('impossible LZ4 length %#x for %#x bytes' % (size, len(b)))
-    try: out = lz4.block.decompress(b, uncompressed_size=size)
-    except lz4.block.LZ4BlockError as e: raise ValueError('invalid LZ4 block: %s' % e) from e
-    if len(out) != size: raise ValueError('LZ4 decoded %#x bytes, expected %#x' % (len(out), size))
-    return out
 
 
 def read_entry(f, off, n, cn, wide=False):

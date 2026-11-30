@@ -19,6 +19,12 @@ The splitter finds 13,960 shaders, including 37 compute shaders, in the Unity re
 
 Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` and run the command it prints. `J` confirms and advances dialogue, `K` goes back, and the arrow keys select menu entries. Set `DM_METAL_HUD=1` for the Metal HUD.
 
+## Frame rate
+
+The profile targets 60 fps. The shared [Unity frame-rate locator](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table) finds both settings through their internal-call names. The host changes `Application.targetFrameRate` from 30 to 60 and `QualitySettings.vSyncCount` from 2 to 1. The locator found both fields in the base 1.0.0 and update 1.0.2 executables. Set `DM_FPS_TARGET=0` to use stock timing.
+
+On the M6 Mac mini with 1920 × 1080 guest output, median frame time went from 33.33 ms at stock timing to 16.67 ms at 60 fps on 1.0.2. The 60 fps smoke run reached the prologue classroom and advanced dialogue. The opening movie played at its source rate of 30 pictures per second and output the same 2,835 pictures in both runs. After rebuilding, the profile alone produced 16.67 ms frames through the difficulty menu.
+
 ## Testing
 
 - On 2026-11-30, the Mac development build compiled all shaders with zero unresolved bindings on an Apple M6 Mac mini running macOS 27.2.1 and Xcode 27.2.

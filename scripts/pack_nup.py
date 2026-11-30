@@ -505,6 +505,9 @@ def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=N
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
+    kf = out / 'extract.key'   # not nx_extract's output: an NSP build of this version extracts it again
+    if kf.is_dir() and not kf.is_symlink(): shutil.rmtree(kf)
+    else: kf.unlink(missing_ok=True)
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
     how = pack(n, d, out / 'RomFS.img', say, step)

@@ -141,6 +141,9 @@ def copy_control(src, out):   # map extracted Control NCA metadata to nx_extract
 def pack_version(src, app, out, say=print):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata
     if not (src / 'exefs/main').is_file() or not (src / 'exefs/main.npdm').is_file() or not (src / 'romfs').is_dir(): raise Error(f'{src}: no exefs/main, exefs/main.npdm and romfs')
     if (pid := program_id(src / 'exefs/main.npdm')) != app: raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
+    kf = out / 'extract.key'   # not nx_extract's output: an NSP build of this version extracts it again
+    if kf.is_dir() and not kf.is_symlink(): shutil.rmtree(kf)
+    else: kf.unlink(missing_ok=True)
     exefs(src / 'exefs', out / 'ExeFS')
     copy_control(src, out)
     pack(src / 'romfs', out / 'RomFS.img', say)

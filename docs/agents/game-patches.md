@@ -116,6 +116,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 9 | 0 | 0 | `game` |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
+| [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](#xenoblade-chronicles-2--nintendo-switch-2-edition) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
@@ -826,6 +827,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game` → `engine`**, address space, blocked: sharing the cut requires checking the resulting address layout on other SORA titles, checked: Switch 1.0.6 initializer and iPhone-layout boot on Mac: SORA allocator reservation multiplier for the iPhone alias region. The matched SORA initializer computes both the SDK reservation and its free ranges from this size
 
 - **function-matched** (`main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: 1 function, 1 cut
+
+### Xenoblade Chronicles 2 – Nintendo Switch 2 Edition
+
+[Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](../../dm/games/0400E95004038001/README.md), `0400E95004038001`, [patches.py](../../dm/games/0400E95004038001/patches.py).
+
+- **`game`**, address space, at goal, checked: 3.0.1 (v0) main 8bef68ed1eebc24bf7278040e63b83f6: unique 16-byte FDE match at 0xbddb40 across 48,532 functions: malloc region 60 GB → 16 GB. Monolith's own allocator calls nn::os directly twice; function-matched (alias_only MATCH_CUTS) so updates survive without build offsets and Mac restores 60 GB. The cause, iOS's 64 GiB virtual address limit, is a platform limit
+
+- **function-matched** (`main` of builds without CUTS): Monolith malloc region 60 GB → 16 GB: 1 function, 1 cut
 
 ### Xenoblade Chronicles 2: Torna - The Golden Country
 

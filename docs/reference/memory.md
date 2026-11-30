@@ -51,7 +51,7 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** repartition the guest block (`hle_svc.c` `mem_init`): Mario uses alias 2.875 GB, stacks 256 MB, heap 1.625 GB (it asks for 1.47 GB), 5 GB in total.
 - **Found on:** [Super Mario Bros. Wonder](../../dm/games/010015100B514000/README.md).
 - **Check:** measure before sizing (`DM_SVC=1`: the `SetHeapSize` request and the highest `MapPhysicalMemory` address).
-- **Note:** on iOS without the extended-virtual-addressing entitlement a single 6 GB reservation succeeds and 7 GB fails, but Metal and the rest of the process need address space too; 5 GB is the total proven on a phone (D2R).
+- **Note:** without entitlements (for example, an IPA re-signed without `com.apple.developer.kernel.increased-memory-limit` or `extended-virtual-addressing`), iOS limits a single reservation to about 6 GiB (7 GiB fails), and Metal and the rest of the process need address space too; 5 GB is the total proven on an unentitled phone (D2R). On iOS/iPadOS 27.2.1, `com.apple.developer.kernel.increased-memory-limit` alone (which nxnative requests by default and a free Personal Team can sign) raised the single `mmap(PROT_NONE)` limit from 6 GiB to 64 GiB (64–65 × 1 GiB held at once) on both an iPad Pro M4 1 TB (15.06 GiB RAM) and an iPhone 16 Pro Max (7.44 GiB RAM) ([issue #3506](https://github.com/seedds/nxnative/issues/3506)); lower-RAM models and older OS versions are untested.
 
 ### Thread stacks placed at random in the stack region
 

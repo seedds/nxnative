@@ -15,13 +15,6 @@ GZIP_MAGIC = b'\x1f\x8b'
 MANIFEST_NAMES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')
 
 
-def read_text_maybe_gz(path):
-    """Read a UTF-8 table that may be gzip-compressed (detected by magic bytes)."""
-    data = Path(path).read_bytes()
-    if data.startswith(GZIP_MAGIC): data = gzip.decompress(data)
-    return data.decode('utf-8')
-
-
 def gzip_bytes(data):
     """Deterministic gzip (level 6, mtime=0) so appending rows leaves the compressed prefix stable for git deltas."""
     if isinstance(data, str): data = data.encode('utf-8')

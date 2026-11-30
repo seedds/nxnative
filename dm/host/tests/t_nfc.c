@@ -1,6 +1,7 @@
 // Public NFC hooks must stop an older SDK from opening nfc:user, while preserving
 // the existing NFP no-tag path. Exercise the real forced registrations, no guest SDK.
 #include "../hle_sdk16.c"
+#include <ftw.h>
 
 static int checks, fails, lookups;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)
@@ -42,6 +43,11 @@ static void *forced(const hle_force_ent *e, const char *name) {
     CHECK(!strcmp(e->name, name) && e->fn, "forced registration has the exact public symbol and a function");
     CHECK(e->why && e->why[0], "forced hook has a reason");
     return e->fn;
+}
+
+static int rm_entry(const char *p, const struct stat *sb, int type, struct FTW *ftw) {
+    (void)sb; (void)type; (void)ftw;
+    return remove(p);
 }
 
 int main(void) {
@@ -112,7 +118,7 @@ int main(void) {
         Result (*recreate_area)(const NfpDeviceHandle *, const uint8_t *) = forced(&hle_force_h_nfp_RecreateArea, "_ZN2nn3nfp23RecreateApplicationAreaERKNS0_12DeviceHandleERKNS0_25ApplicationAreaCreateInfoE");
         Result (*get_area)(void *, uint64_t *, const NfpDeviceHandle *, uint64_t) = forced(&hle_force_h_nfp_GetArea, "_ZN2nn3nfp18GetApplicationAreaEPvPmRKNS0_12DeviceHandleEm");
         Result (*set_area)(const NfpDeviceHandle *, const void *, uint64_t) = forced(&hle_force_h_nfp_SetArea, "_ZN2nn3nfp18SetApplicationAreaERKNS0_12DeviceHandleEPKvm");
-        char root[512], sys[560], path[600], bad[600], name[128], cmd[700]; const char *tmp = getenv("TMPDIR");
+        char root[512], sys[560], path[600], bad[600], name[128]; const char *tmp = getenv("TMPDIR");
         snprintf(root, sizeof root, "%s/t_nfc.%d", tmp && *tmp ? tmp : "/tmp", (int)getpid()); mkdir(root, 0755);
         snprintf(sys, sizeof sys, "%s/sys", root);
         unsetenv("DM_ROOT"); setenv("DM_SYSTEM_DIR", sys, 1);   // works with DM_SYSTEM_DIR alone (as on iOS, where DM_ROOT is unset)
@@ -147,7 +153,8 @@ int main(void) {
         memcpy(info, &id, 4); memcpy(info + 8, &dp, 8); memcpy(info + 0x10, &huge, 8);
         CHECK(create_area(&h, info) == NFP_RES_WRONG_AREA_SIZE && create_area(&h, NULL) == NFP_RES_WRONG_AREA_SIZE, "64-bit size overflow and null create info are rejected");
         memcpy(info + 0x10, &size, 8);
-        CHECK(create_area(&h, info) == RES_OK && create_area(&h, info) == NFP_RES_AREA_EXISTS, "the application area is created once");
+        CHECK(create_area(&h, info) == RES_OK, "the application area is created");
+        CHECK(create_area(&h, info) == NFP_RES_AREA_EXISTS, "creating the application area twice is refused");
         uint64_t got = 0; uint8_t area[0xD8];
         CHECK(get_area(area, &got, &h, sizeof area) == NFP_RES_AREA_NOT_CREATED && got == 0, "a newly created area must be opened before reading");
         CHECK(open_area(&h, 0x1019C800) == RES_OK, "newly created area opens by its access ID");
@@ -187,7 +194,7 @@ int main(void) {
         nfp_fini();
         CHECK(atomic_load(&signal_held_lock) == 0, "system events are never signalled while holding the NFP mutex");
         unsetenv("DM_SYSTEM_DIR");
-        snprintf(cmd, sizeof cmd, "rm -rf '%s'", root); if (system(cmd)) fails++;
+        CHECK(nftw(root, rm_entry, 16, FTW_DEPTH | FTW_PHYS) == 0, "temp directory removed");
     }
     CHECK(lookups == 0, "NFC and NFP hooks do not call an original SDK service path");
     printf("NFC availability: %d checks, %d failed\n", checks, fails);

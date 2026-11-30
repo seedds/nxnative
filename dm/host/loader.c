@@ -70,10 +70,10 @@ static void parse_dynamic(module_t *m) {
     build_symhash(m);
 }
 
-static void *module_sym_linear(module_t *m, const char *name) {
+static const Elf64_Sym *module_sym_linear(module_t *m, const char *name) {
     for (unsigned i = 1; i < m->nsym; i++) {
         const Elf64_Sym *s = &m->symtab[i];
-        if (s->st_shndx && !strcmp(m->strtab + s->st_name, name)) return m->base + s->st_value;
+        if (s->st_shndx && !strcmp(m->strtab + s->st_name, name)) return s;
     }
     return NULL;
 }
@@ -93,18 +93,29 @@ static void build_symhash(module_t *m) {
     }
 }
 static unsigned long g_symchk_n, g_symchk_bad;
-void *module_sym(module_t *m, const char *name) {
-    unsigned long nq; (void)nq;
+static const Elf64_Sym *module_find_sym(module_t *m, const char *name) {
     if (!m->symh) return module_sym_linear(m, name);
-    void *r = NULL;
+    const Elf64_Sym *r = NULL;
     for (unsigned j = sym_hash(name) & m->symh_mask; m->symh[j]; j = (j + 1) & m->symh_mask) {
         const Elf64_Sym *s = &m->symtab[m->symh[j]];
-        if (!strcmp(m->strtab + s->st_name, name)) { r = m->base + s->st_value; break; }
+        if (!strcmp(m->strtab + s->st_name, name)) { r = s; break; }
     }
     static int chk = -1; if (chk < 0) chk = getenv("DM_SYMCHECK") != NULL;
-    if (chk) { void *l = module_sym_linear(m, name); g_symchk_n++; nq = g_symchk_n;
-               if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, r, l); } }
+    if (chk) { const Elf64_Sym *l = module_sym_linear(m, name); g_symchk_n++;
+               if (l != r) { g_symchk_bad++; LOG("[RED] DM_SYMCHECK: %s in %s hash %p ≠ linear %p", name, m->name, (const void *)r, (const void *)l); } }
     return r;
+}
+void *module_sym(module_t *m, const char *name) {
+    const Elf64_Sym *s = module_find_sym(m, name);
+    return s ? m->base + s->st_value : NULL;
+}
+static const Elf64_Sym *module_find_export(module_t *m, const char *name) {
+    const Elf64_Sym *s = module_find_sym(m, name);
+    if (!s || ELF64_ST_BIND(s->st_info) != STB_LOCAL) return s;
+    // The general index keeps the first definition. A local definition with the same name cannot hide a later export.
+    for (s++; s < m->symtab + m->nsym; s++)
+        if (s->st_shndx && ELF64_ST_BIND(s->st_info) != STB_LOCAL && !strcmp(m->strtab + s->st_name, name)) return s;
+    return NULL;
 }
 static void *loaded_sym(const char *name) {   // caller holds g_modules_mu, or is doing startup relocation before guest threads run
     for (int i = 0; i < g_nloaded; i++) { void *p = module_sym(g_loaded[i], name); if (p) return p; }
@@ -113,6 +124,21 @@ static void *loaded_sym(const char *name) {   // caller holds g_modules_mu, or i
 void *guest_sym(const char *name) {
     pthread_rwlock_rdlock(&g_modules_mu); void *p = loaded_sym(name); pthread_rwlock_unlock(&g_modules_mu);
     return p;
+}
+void *guest_next_sym(const void *caller, const char *name) {
+    void *symbol = NULL;
+    pthread_rwlock_rdlock(&g_modules_mu);
+    module_t *from = module_of(caller);
+    int i = 0;
+    while (i < g_nloaded && g_loaded[i] != from) i++;
+    // Horizon walks auto-loaded modules followed by manually loaded ones, starting after the caller's module.
+    for (int next = i + 1; next < g_nloaded; next++) {
+        module_t *m = g_loaded[next];
+        const Elf64_Sym *s = module_find_export(m, name);
+        if (s) { symbol = m->base + s->st_value; break; }
+    }
+    pthread_rwlock_unlock(&g_modules_mu);
+    return symbol;
 }
 void *guest_module_sym(uintptr_t base, const char *name) {
     void *symbol = NULL;
@@ -1131,6 +1157,16 @@ static void map_image(module_t *m, const char *dir) {
 static char g_module_dir[1024];   // the folder the modules were loaded from (dm_module_dir)
 const char *dm_module_dir(void) { return g_module_dir; }
 
+// The runtime linker gives each auto-loaded module the address of one shared callback slot.
+// nn::ro::InitializeForRuntime writes LookupGlobalManual through that pointer during SDK startup.
+static void init_rtld_manual_lookup(module_t *m) {
+    static void *lookup;
+    const Elf64_Sym *s = module_find_export(m, "_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE");
+    if (s && s->st_value >= m->data_off &&
+        s->st_value < m->key_page_off && m->key_page_off - s->st_value >= sizeof(void *))
+        *(void ***)(m->base + s->st_value) = &lookup;
+}
+
 void load_modules(const char *dir, const char **names, int n) {
     strlcpy(g_module_dir, dir, sizeof g_module_dir);
     // Map everything and parse the symbol tables first, then relocate all at once (cross-module symbols must all be in place first)
@@ -1159,7 +1195,12 @@ void load_modules(const char *dir, const char **names, int n) {
         m->loaded = 1; g_loaded[g_nloaded++] = m; g_nmod++;
     }
     force_init();
-    t = now_ns(); for (int i = 0; i < g_nmod; i++) relocate(&g_mod[i]); tr = now_ns() - t;
+    t = now_ns();
+    for (int i = 0; i < g_nmod; i++) {
+        relocate(&g_mod[i]);
+        init_rtld_manual_lookup(&g_mod[i]);
+    }
+    tr = now_ns() - t;
     force_check();
     preload_nros(dir, nros);   // mapped now, relocated when the game loads them (hle_ro.c)
     { void hlecount_seal(void); hlecount_seal(); }   // DM_HLECOUNT: relocation done, seal the counting stub pages as read-only executable

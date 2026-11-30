@@ -196,6 +196,7 @@ enum {
 #define GL_MAP_INVALIDATE_BUFFER_BIT 0x8
 #define GL_MAP_UNSYNCHRONIZED_BIT 0x20
 #define GL_MAP_PERSISTENT_BIT 0x40
+#define GL_DYNAMIC_STORAGE_BIT 0x100
 #define GL_SYNC_FLUSH_COMMANDS_BIT 0x1
 #define GL_COLOR_BUFFER_BIT 0x4000
 #define GL_DEPTH_BUFFER_BIT 0x100
@@ -448,7 +449,7 @@ static void *name_at(void ***tab, uint32_t *n, uint32_t *cap, uint32_t k, size_t
 // use: serial of the last command buffer that read it; immutable: made by glBufferStorage (LÖVE's persistently mapped streams), never orphaned, the game keeps a pointer into it.
 // created: made by glCreateBuffers or bound at least once (DSA rejects names that glGenBuffers only reserved);
 // refs: 1 for the name-table slot (g_bufs) plus one per live context binding, VAO binding or buffer-texture attachment (OpenGL §5.1.3).
-typedef struct { __strong id<MTLBuffer> mb; size_t size; uint64_t use; int immutable; uint8_t created; unsigned refs; } buf_t;
+typedef struct { __strong id<MTLBuffer> mb; size_t size; uint64_t use; int immutable; uint8_t dynamic_storage, created; unsigned refs; } buf_t;
 typedef struct { GLuint name; buf_t *obj; } buf_bind_t;
 NAMES(buf_t, g_bufs, g_nbufs, g_capbufs)
 static buf_t *buf_of(GLuint n) { return n && n < g_nbufs ? g_bufs[n] : NULL; }
@@ -2265,46 +2266,58 @@ GLB(glNamedBufferData, void, GLuint name, GLsizeiptr size, const void *data, GLe
 }
 // Immutable storage that stays mapped: the game writes into the MTLBuffer's own memory and fences what the GPU still reads (LÖVE's StreamBufferPersistentMapSync)
 GLB(glBufferStorage, void, GLenum target, GLsizeiptr size, const void *data, GLbitfield flags) {
-    (void)flags; buf_t *b = bound_buf(target);
+    buf_t *b = bound_buf(target);
     if (!b || size <= 0) { RED1("glBufferStorage(%#x, %ld) with no buffer bound", target, (long)size); return; }
     @autoreleasepool { b->mb = [g_dev newBufferWithLength:(size + 15) & ~(GLsizeiptr)15 options:MTLResourceStorageModeShared]; }
-    b->size = size; b->use = 0; b->immutable = 1;
+    b->size = size; b->use = 0; b->immutable = 1; b->dynamic_storage = (flags & GL_DYNAMIC_STORAGE_BIT) != 0;
     if (data) memcpy(b->mb.contents, data, size);
 }
-// In command order: new bytes for a buffer a pending command buffer may still read go into a copy of it, which later draws use (the draws already encoded keep the old one)
+static int sync_wait(id<MTLSharedEvent> event, uint64_t serial, uint64_t timeout_ns);
+static uint64_t g_map_wait_ns = 10000000000ull;   // 10 s cap on synchronized buffer GPU waits
+// Submit the recording command buffer only when it holds b's last use, then wait for that serial before modifying b's shared memory.
+static int buf_wait_gpu(buf_t *b, const char *fn, GLenum target, GLintptr off, GLsizeiptr len) {
+    uint64_t serial = b->use;
+    if (serial >= g_serial) {
+        dm_gfx_enter();
+        if (g_cb) cb_commit();
+        dm_gfx_leave();
+    }
+    if (!sync_wait(g_ev, serial, g_map_wait_ns)) {
+        RED1("%s(%#x, %ld, %ld) timed out waiting for GPU serial %llu", fn, target, (long)off, (long)len, (unsigned long long)serial);
+        gl_error_at(GL_OUT_OF_MEMORY, fn);
+        return 0;
+    }
+    b->use = 0;
+    return 1;
+}
+// In command order: mutable buffers in flight orphan into a copy; permitted immutable storage keeps its MTLBuffer stable and waits for its last-use serial
 GLB(glBufferSubData, void, GLenum target, GLintptr off, GLsizeiptr size, const void *data) {
     buf_t *b = bound_buf(target);
-    if (!b || !b->mb || off < 0 || size < 0 || (size_t)(off + size) > b->size) { RED1("glBufferSubData(%#x, %ld, %ld) outside the bound buffer", target, (long)off, (long)size); return; }
+    if (!b || !b->mb) { RED1("glBufferSubData(%#x, %ld, %ld) with no buffer storage", target, (long)off, (long)size); gl_error(GL_INVALID_OPERATION); return; }
+    if (off < 0 || size < 0 || (size_t)off > b->size || (size_t)size > b->size - (size_t)off) { RED1("glBufferSubData(%#x, %ld, %ld) outside the bound buffer", target, (long)off, (long)size); gl_error(GL_INVALID_VALUE); return; }
+    if (b->immutable && !b->dynamic_storage) { gl_error(GL_INVALID_OPERATION); return; }   // OpenGL 4.6 Core §6.2: forbidden even when size == 0
+    if (!size) return;
     if (b->use > atomic_load(&g_done)) {
-        if (b->immutable) RED1("glBufferSubData into a buffer glBufferStorage made while the GPU may still read it");
-        else { @autoreleasepool { id<MTLBuffer> nb = [g_dev newBufferWithLength:b->mb.length options:MTLResourceStorageModeShared]; memcpy(nb.contents, b->mb.contents, b->size); b->mb = nb; } b->use = 0; }
+        if (b->immutable) {
+            if (!buf_wait_gpu(b, __func__, target, off, size)) return;
+        } else {
+            @autoreleasepool { id<MTLBuffer> nb = [g_dev newBufferWithLength:b->mb.length options:MTLResourceStorageModeShared]; memcpy(nb.contents, b->mb.contents, b->size); b->mb = nb; }
+            b->use = 0;
+        }
     }
-    if (size) memcpy((uint8_t *)b->mb.contents + off, data, size);
+    memcpy((uint8_t *)b->mb.contents + off, data, size);
 }
-static int sync_wait(id<MTLSharedEvent> event, uint64_t serial, uint64_t timeout_ns);
-static uint64_t g_map_wait_ns = 10000000000ull;   // 10 s cap on synchronized glMapBufferRange GPU waits
 // The mapping is the MTLBuffer's own memory: a persistent or unsynchronized mapping is the game's to fence; invalidating a whole mutable buffer in flight orphans it, as glBufferData does;
 // an ordinary synchronized write map submits the recording command buffer when needed and waits for the buffer's last-use serial before returning writable memory.
 GLB(glMapBufferRange, void *, GLenum target, GLintptr off, GLsizeiptr len, GLbitfield access) {
     buf_t *b = bound_buf(target);
-    if (!b || !b->mb || off < 0 || len <= 0 || (size_t)(off + len) > b->size) { RED1("glMapBufferRange(%#x, %ld, %ld) outside the bound buffer", target, (long)off, (long)len); return NULL; }
+    if (!b || !b->mb || off < 0 || len <= 0 || (size_t)off > b->size || (size_t)len > b->size - (size_t)off) { RED1("glMapBufferRange(%#x, %ld, %ld) outside the bound buffer", target, (long)off, (long)len); return NULL; }
     if (b->use > atomic_load(&g_done) && (access & GL_MAP_WRITE_BIT)) {
         if (!b->immutable && (access & GL_MAP_INVALIDATE_BUFFER_BIT) && !(access & GL_MAP_READ_BIT)) {
             @autoreleasepool { b->mb = [g_dev newBufferWithLength:b->mb.length options:MTLResourceStorageModeShared]; }
             b->use = 0;
         } else if (!(access & (GL_MAP_PERSISTENT_BIT | GL_MAP_UNSYNCHRONIZED_BIT))) {
-            uint64_t serial = b->use;
-            if (serial >= g_serial) {
-                dm_gfx_enter();
-                if (g_cb) cb_commit();
-                dm_gfx_leave();
-            }
-            if (!sync_wait(g_ev, serial, g_map_wait_ns)) {
-                RED1("glMapBufferRange(%#x, %ld, %ld) timed out waiting for GPU serial %llu", target, (long)off, (long)len, (unsigned long long)serial);
-                gl_error(GL_OUT_OF_MEMORY);
-                return NULL;
-            }
-            b->use = 0;
+            if (!buf_wait_gpu(b, __func__, target, off, len)) return NULL;
         }
     }
     return (uint8_t *)b->mb.contents + off;

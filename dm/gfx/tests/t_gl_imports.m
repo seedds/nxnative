@@ -1577,7 +1577,76 @@ static void test_fixed_function(int gpu) {
             buf_of(vbo)->use = 0;
             g_map_wait_ns = saved_wait;
 
+            // (6)-(10) Immutable buffer glBufferSubData: dynamic storage orders against earlier draws with stable backing;
+            // non-dynamic immutable storage rejects subdata (including 0 bytes) with GL_INVALID_OPERATION.
+            GLuint imm_dyn = 0, imm_ro = 0;
+            h_glGenBuffers(1, &imm_dyn);
+            h_glGenBuffers(1, &imm_ro);
+            h_glBindBuffer(GL_ARRAY_BUFFER, imm_dyn);
+            h_glBufferStorage(GL_ARRAY_BUFFER, sizeof v_red, v_red, GL_DYNAMIC_STORAGE_BIT);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->immutable && buf_of(imm_dyn)->dynamic_storage);
+            void *imm_ptr = buf_of(imm_dyn)->mb.contents;
+            h_glColorPointer(4, GL_UNSIGNED_BYTE, 0, NULL);
+
+            // (6) Unsubmitted first draw red + immutable glBufferSubData blue -> red/blue with stable backing
+            h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0 && pixels[3] == 255);
+            assert(pixels[4] == 0 && pixels[5] == 0 && pixels[6] == 255 && pixels[7] == 255);
+
+            // (7) Already-submitted draw (glFlush) + immutable glBufferSubData -> red/blue with stable backing
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_red, v_red);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glFlush();
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0 && pixels[3] == 255);
+            assert(pixels[4] == 0 && pixels[5] == 0 && pixels[6] == 255 && pixels[7] == 255);
+
+            // (8) Permitted zero-byte update at end of busy buffer needs no commit or wait; invalid/overflowing ranges rejected
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            serial_before = g_serial;
+            uint64_t use_before = buf_of(imm_dyn)->use;
+            assert(use_before > atomic_load(&g_done));
+            h_glBufferSubData(GL_ARRAY_BUFFER, sizeof v_blue, 0, v_red);
+            assert(h_glGetError() == GL_NO_ERROR && g_serial == serial_before && buf_of(imm_dyn)->use == use_before);
+            h_glBufferSubData(GL_ARRAY_BUFFER, -1, 1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, -1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, sizeof v_blue, 1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 1, INTPTR_MAX, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            assert(h_glMapBufferRange(GL_ARRAY_BUFFER, 1, INTPTR_MAX, GL_MAP_WRITE_BIT) == NULL);
+            assert(!memcmp(imm_ptr, v_blue, sizeof v_blue));
+            h_glFinish();
+
+            // (9) Timed-out GPU wait on busy immutable glBufferSubData sets GL_OUT_OF_MEMORY and leaves bytes unchanged
+            g_map_wait_ns = 1000000ull;   // 1 ms
+            buf_of(imm_dyn)->use = g_serial + 100;
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_red, v_red);
+            assert(h_glGetError() == GL_OUT_OF_MEMORY && buf_of(imm_dyn)->use == g_serial + 100);
+            assert(buf_of(imm_dyn)->mb.contents == imm_ptr && !memcmp(imm_ptr, v_blue, sizeof v_blue));
+            buf_of(imm_dyn)->use = 0;
+            g_map_wait_ns = saved_wait;
+
+            // (10) Immutable storage without GL_DYNAMIC_STORAGE_BIT rejects nonempty and zero-byte subdata
+            h_glBindBuffer(GL_ARRAY_BUFFER, imm_ro);
+            h_glBufferStorage(GL_ARRAY_BUFFER, sizeof v_red, v_red, 0);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_ro)->immutable && !buf_of(imm_ro)->dynamic_storage);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_INVALID_OPERATION && !memcmp(buf_of(imm_ro)->mb.contents, v_red, sizeof v_red));
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, 0, v_blue);
+            assert(h_glGetError() == GL_INVALID_OPERATION && !memcmp(buf_of(imm_ro)->mb.contents, v_red, sizeof v_red));
+
             h_glBindBuffer(GL_ARRAY_BUFFER, 0);
+            h_glDeleteBuffers(1, &imm_dyn);
+            h_glDeleteBuffers(1, &imm_ro);
             h_glDeleteBuffers(1, &vbo);
         }
 

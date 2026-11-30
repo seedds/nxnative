@@ -108,6 +108,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 7 | 0 | 43 | 0 | 0 | `build` → `game` ×2 |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -691,6 +692,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, runtime, at goal, checked: 1.0.9: both null dereferences traced to the two calls in the same function; caller and callees fingerprinted: character selection without EOS lobby updates. The game's own character-select path asks for an EOS lobby even after EOS initialization fails
 
 - **function-matched** (`main` of builds without CUTS): character selection without EOS lobby updates: 1 function, 2 cuts
+
+### The Elder Scrolls V: Skyrim
+
+[The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md), `01000A10041EA000`, [patches.py](../../dm/games/01000A10041EA000/patches.py).
+
+- **`game`**, race, at goal, checked: listener and singleton initialization on v0 and 1.1.404.0, a new build-ID copy of the update, and delayed-thread boot tests on the Mac: keep startup input and file I/O outside the Havok router table. Skyrim starts the two helper threads before installing its Havok listener and their entry notifications can arrive after it is installed. The guard follows Skyrim’s singleton initializers
+
+- **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x360 bytes, `+0x0` in it
+- **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x358 bytes, `+0x0` in it
 
 ### The Legend of Heroes: Trails into Reverie
 

@@ -12,9 +12,19 @@ Update 1.1.404.0 (`v393216`) over the base game. Bethesda's Creation Engine uses
 
 The SDK rewriter applies its existing rules to `2aef2cff…`.
 
+### Havok startup thread registration
+
+Skyrim starts `AsyncFileIOThread` and `InputThread` before installing its Havok thread listener. If their entry notifications arrive after installation, both take slots in Havok's 16-entry memory-router table. `SaveLoad thread` then traps with `Too many threads` in `hkFreeListMemorySystem.cpp` at `main+0x10a1d7c` on the update and `main+0xf74578` on the base game. A passing boot can leave both helpers outside the table. Both helpers can run on any guest application core. Same-core preemption orders pinned peers.
+
+The rewriter excludes those two startup singleton objects from this listener's entry and exit notifications. This works around a timing dependency in Skyrim's thread startup code. It preserves the helpers' normal execution and the other thread listeners. The Skyrim profile matches the complete listener, game startup and input initializer functions and derives both singleton addresses from the matched code. All three functions must match before it applies the guard. The base game (1.0.12.517175) and update 1.1.404.0 use different implementations. The update rewrites byte-identically when only its build ID changes.
+
 ## Mac validation
 
-All 23,133 shaders compiled with Xcode 27.2 (27B52). A 60-second windowed run with the Metal HUD and the 8 GiB alias region on Apple M6, macOS 27.2.1, reached the title menu, the controller notice, and the opening carriage scene from a new save. The run logged zero missing shaders and zero crashes. In the carriage scene, frames 1201–1500 had a median frame time of 33.34 ms and a p95 of 33.61 ms at 1600×900.
+All 23,133 update shaders compiled with Xcode 27.2 (27B52). On Apple M6 with macOS 27.2.1, four of ten update launches tracing Havok registration hit the unpatched race. Delaying only the two helper threads at guest entry reproduced the trap on both versions. With the same delays and the matched guard, both helpers took the guard and the game continued on both versions. ARM64 instruction checks exercised both helpers and other objects on entry and exit.
+
+A 60-second windowed run of the update with the matched guard, the Metal HUD and the 8 GiB alias region reached the title menu, the controller notice, and the opening carriage scene from a new save. The run logged zero missing shaders and zero crashes. In the carriage scene, frames 1201–1500 had a median frame time of 33.34 ms and a p95 of 34.08 ms at 1600×900.
+
+The base game built with its own 23,133 Mac shaders using a derived profile. Its 60-second windowed smoke check showed the controller notice and logged zero missing shaders and zero crashes. Its mapped regions reached +7.75 GiB of the 8 GiB alias region during the run.
 
 In the Mac window, press J for A to open the title menu, select **New**, then acknowledge the controller notice. For the same brief smoke route from a fresh save, use `DM_KEYS=11:A,14:A,17:A`.
 
@@ -26,4 +36,4 @@ In the Mac window, press J for A to open the title menu, select **New**, then ac
 ## Open
 
 - The unsigned iOS IPA and all 23,133 iOS shaders built with Xcode 27.2. The IPA uses `--romfs separate` and the matching `RomFS.img`. Its `DM_ENTITLEMENTS` plist requests Increased Memory Limit and [Extended Virtual Addressing](https://developer.apple.com/documentation/bundleresources/entitlements/com.apple.developer.kernel.extended-virtual-addressing). Device signing must grant extended addressing for the 8.625 GiB guest reservation. Device boot and gameplay remain untested.
-- The base game alone and later gameplay remain untested.
+- Later gameplay remains untested on both versions.

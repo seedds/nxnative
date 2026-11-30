@@ -1,6 +1,6 @@
 # Hyrule Warriors: Age of Imprisonment (`04003F40232DE000`)
 
-A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (NintendoSDK_movie: VP9 movies) and `sdk`. **Plays on the Mac** from a new save through the first-run settings, the opening movies and cutscenes, the first field and the first battle, with long frames every few frames on a 16 GB Mac ([Performance](#performance)). The battle completes and play continues; a later save commits `DATA.BIN` to disk ([Saves](#saves)). No IPA has been built.
+A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). Koei Tecmo's KTGL engine on NVN2, modules `main`, `subsdk0` (NintendoSDK_movie: VP9 movies) and `sdk`. **Plays on the Mac** from a new save through the first-run settings, the opening movies and cutscenes, the first field and the first battle. All runs and measurements below used the same Apple M6 Mac mini with 16 GB unified memory ([Performance](#performance)). The battle completes and play continues; a later save commits `DATA.BIN` to disk ([Saves](#saves)). No IPA has been built.
 
 ## What it needs
 
@@ -25,10 +25,10 @@ The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers the
 
 ## Performance
 
-- The first field, from boot: frame time p50 16.6 ms, p95 about 18 ms, p99 100–114 ms on an M6 Mac with 16 GB. Each frame takes 3–6 ms of GPU time; the long frames wait for Metal's submission queue.
-- Through and after the first battle on an M6 Mac (macOS 27.2.1; memory size and p99 not reported): steady 300-frame windows were 16.75–16.87 ms p50, 17.96–18.33 ms p95 and 2.7–4.0 ms GPU, at a 6.37 GB process footprint. This run used a partial library and Xcode 27.3's unregistered Metal compiler (`32023.925`) through `--allow-other-metal`; no wrong picture was seen on this route, but it is not shader-chain validation.
+- The first field, from boot, on the same Apple M6 Mac mini with 16 GB unified memory: frame time p50 16.6 ms, p95 about 18 ms, p99 100–114 ms. Each frame takes 3–6 ms of GPU time; the long frames wait for Metal's submission queue.
+- Through and after the first battle on that same 16 GB Apple M6 Mac mini (macOS 27.2.1; p99 was not captured): steady 300-frame windows are 16.75–16.87 ms p50, 17.96–18.33 ms p95 and 2.7–4.0 ms GPU, at a 6.37 GB process footprint. This run used a partial library and Xcode 27.3's unregistered Metal compiler (`32023.925`) through `--allow-other-metal`; no wrong picture was seen on this route, but it is not shader-chain validation.
 - Resolved: about 10 fps (p50 100 ms) in the field. Each dedicated c1 constant block of the partial library was a Metal buffer of its own, and the residency set's 16,118 objects made every commit slow ([Dedicated c1 constants as slices of a bank](../../../docs/reference/frame-rate.md#dedicated-c1-constants-as-slices-of-a-bank)).
-- Current (open): the Metal driver wires and unwires memory for each submission, 2.8 s of every 4 s in a Metal System Trace. The game's own GPU memory pool is a constant 4,655 MB (`main+0x19eb098`), with a second pool of 350 MB, and its GPU allocations total 7 GB; the 16 GB Mac had 9.7 GB wired system-wide and about 160 MB free. With fewer commits per frame (`DM_NVN_CUT=0`) p99 was 52–69 ms. A Mac with more memory has not been tried.
+- Current (open): the Metal driver wires and unwires memory for each submission, 2.8 s of every 4 s in a Metal System Trace. The game's own GPU memory pool is a constant 4,655 MB (`main+0x19eb098`), with a second pool of 350 MB, and its GPU allocations total 7 GB; the same 16 GB M6 Mac mini had 9.7 GB wired system-wide and about 160 MB free. With fewer commits per frame (`DM_NVN_CUT=0`) p99 was 52–69 ms. A Mac with more memory has not been tried.
 
 ## Saves
 

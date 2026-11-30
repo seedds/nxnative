@@ -245,6 +245,12 @@ int main(void) { @autoreleasepool {
           "no table is built and no ID went down the slow path: the takeover's note names no ID");
     same_as_whole(b18, "the patched table holds what a table built whole does (a finalized twin's base taken over)");
 
+    // More than 64 serial notes between syncs stay within SER_NOTES (4096) instead of overflowing into a full epoch reset
+    ep = g_treg_ep;
+    for (int i = 0; i < 100; i++) own_note(9000000ull + (uint64_t)i);
+    os_unfair_lock_lock(&g_rmu); uint64_t ep_after = treg_ep(); os_unfair_lock_unlock(&g_rmu);
+    CHECK(ep_after == ep, "100 serial notes between syncs do not bump g_treg_ep");
+
     mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(5, NULL, NULL); mtl_reg_tex(6, NULL, NULL); mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
     mtl_tex_release(&t2); h_nvnTextureFinalize(&t1); h_nvnTextureFinalize(&t5); h_nvnTextureFinalize(&t9); h_nvnTextureFinalize(&t10);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&dpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&epool);

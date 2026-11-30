@@ -142,7 +142,7 @@ int own_tex_end_locked(tex_t *t);   // a finalize: -1 when t is a copy and the o
 void own_prog_pin(uint64_t serial);
 
 // The change generation. g_ser_gen is read directly (an atomic load on the hot paths); only the owner's functions change it
-enum { SER_NOTES = 64,     // notes kept between two takes
+enum { SER_NOTES = 4096,    // notes kept between two takes (matches SER_LOG so batches >64 do not drop epochs)
        SER_LOG = 4096 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1

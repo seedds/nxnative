@@ -79,4 +79,37 @@ class NroPack(unittest.TestCase):
         build(); self.assertEqual(self.rewrites, 4)
 
 
+class CaptureNro(unittest.TestCase):
+    """capture_nro reads the profile's optional nro_optional key (issue #3564: a profile without it stopped the build with a KeyError)."""
+    HASH = 'cd' * 32
+
+    def setUp(self):
+        sys.path.insert(0, str(REPO / 'dm/games')); self.addCleanup(sys.path.remove, str(REPO / 'dm/games'))
+        import game
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.prof = self.tmp / '0400D4201C6EA000'; self.prof.mkdir()
+        self.nro_dir = self.tmp / 'nro'; self.nro_dir.mkdir()
+        (self.nro_dir / 'missing.tsv').write_text(f'{self.HASH}\tgame.nrr\n')
+        self.game = game.Game
+        mock.patch.object(nsp, 'PROG', mock.Mock()).start(); self.addCleanup(mock.patch.stopall)
+
+    def capture(self, rows):
+        (self.prof / 'game.tsv').write_text('title_id\t0400D4201C6EA000\nmodules\tmain\n' + rows)
+        g = self.game(self.prof)
+        class Booted(Exception): pass
+        with mock.patch.object(nsp, 'build_mac_host', side_effect=Booted), mock.patch.object(nsp, 'say') as say:
+            try: got = nsp.capture_nro(sys.executable, REPO, self.tmp / 'ExeFS', self.tmp / 'work/patched', self.nro_dir, {}, self.tmp, g, False)
+            except Booted: got = 'booted'
+        return got, g, say
+
+    def test_without_nro_optional_the_missing_nro_is_captured(self):
+        got, _, _ = self.capture('')   # Mario Tennis Fever's profile has no nro_optional row
+        self.assertEqual(got, 'booted')
+
+    def test_an_optional_nro_is_not_waited_for(self):
+        got, g, say = self.capture(f'nro_optional\t{self.HASH}\n')
+        self.assertIs(got, g)
+        self.assertIn('optional NRO game.nrr', say.call_args.args[0])
+
+
 if __name__ == '__main__': unittest.main()

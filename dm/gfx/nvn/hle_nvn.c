@@ -878,20 +878,43 @@ NVN(nvnSamplerInitialize, NVNboolean, NVNsampler *s, const NVNsamplerBuilder *b)
 NVN(nvnSamplerFinalize, void, NVNsampler *s) { ((samp_t *)s)->magic = 0; }
 
 // ---------- Programs ----------
+static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER;
+static CFMutableDictionaryRef g_pk, g_program_devices;   // shader serial → keys; program address awaiting its first SetShaders → creating device
+static void program_track_device(const NVNprogram *p, const NVNdevice *d) {
+    pthread_mutex_lock(&g_pk_mu);
+    if (d) {
+        if (!g_program_devices) g_program_devices = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
+        CFDictionarySetValue(g_program_devices, p, d);
+    } else if (g_program_devices) CFDictionaryRemoveValue(g_program_devices, p);
+    pthread_mutex_unlock(&g_pk_mu);
+}
 NVN(nvnProgramInitialize, NVNboolean, NVNprogram *p, NVNdevice *d) {
-    (void)d; memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G'); return 1;
+    memset(p, 0, sizeof(prog_t)); ((prog_t *)p)->magic = MAGIC('P', 'R', 'O', 'G');
+    program_track_device(p, d);
+    return 1;
 }
 NVN(nvnProgramFinalize, void, NVNprogram *p) {
     pthread_mutex_lock(&g_sub_mu); mtl_prog_forget((const prog_t *)p); mtl_prog_release((prog_t *)p); pthread_mutex_unlock(&g_sub_mu);
+    program_track_device(p, NULL);
     ((prog_t *)p)->magic = 0;
 }
 // A program's per-stage keys, one record per SetShaders, found by prog_t.serial (bit i of ok = stage i computed). A game may copy an NVNprogram after SetShaders and draw with
 // the copy, as on the console the struct holds the whole program: Unity does (Ori and the Will of the Wisps: 135 single-stage programs a boot). The copy carries the serial
 // but not the address; looked up by address, a copy had no record, so its stages were keyed at the first draw from the control section, which the game had freed by then:
-// random keys, "not in the shader map", draws skipped and a picture of noise. A record stays as long as the process (64 bytes and a table entry a SetShaders): a copy can
+// random keys, "not in the shader map", draws skipped and a picture of noise. A record stays as long as the process: a copy can
 // outlive the program it was made from, and the host cannot see when the last copy goes. The Metal side finds a program's translation by its serial too (prog_get)
-typedef struct { uint8_t key[6][8]; uint32_t ncode[6]; uint8_t ok, ncode_ok; } prog_keys_t;
-static pthread_mutex_t g_pk_mu = PTHREAD_MUTEX_INITIALIZER; static CFMutableDictionaryRef g_pk;   // serial → record
+typedef struct { uint8_t key[6][8]; uint32_t ncode[6]; uint8_t ok, ncode_ok; const dev_t_ *device; } prog_keys_t;
+static const dev_t_ *program_device(const NVNprogram *p, uint64_t serial) {
+    pthread_mutex_lock(&g_pk_mu);
+    const dev_t_ *d = g_program_devices ? CFDictionaryGetValue(g_program_devices, p) : NULL;
+    if (d) CFDictionaryRemoveValue(g_program_devices, p);   // ownership follows the new shader serial from here on
+    else if (g_pk && serial) {   // this program or a by-value copy already has a shader record
+        const prog_keys_t *old = CFDictionaryGetValue(g_pk, (const void *)(uintptr_t)serial);
+        if (old) d = old->device;
+    }
+    pthread_mutex_unlock(&g_pk_mu);
+    return d;
+}
 static prog_keys_t *pk_get(uint64_t serial) {
     pthread_mutex_lock(&g_pk_mu);
     if (!g_pk) g_pk = CFDictionaryCreateMutable(NULL, 0, NULL, NULL);
@@ -956,13 +979,16 @@ uint32_t prog_code_len(const prog_t *p, unsigned st) {
 NVN(nvnProgramSetShaders, NVNboolean, NVNprogram *p, int n, const NVNshaderData *sd) {
     prog_t *o = (prog_t *)p;
     if (n < 0 || n > 6) { LOG("[RED] ProgramSetShaders stage count %d", n); return 0; }
+    const dev_t_ *device = program_device(p, o->serial);
     pthread_mutex_lock(&g_sub_mu); mtl_prog_release(o); pthread_mutex_unlock(&g_sub_mu);
     o->nstage = n; memcpy(o->sd, sd, n * sizeof *sd); o->serial = nvn_new_serial();
+    if (device) o->depth = device->depth_mode == NVN_DEPTH_MODE_NEAR_IS_ZERO ? PROG_DEPTH_ZERO : PROG_DEPTH_MINUS_W;
     // The keys are computed here (see prog_key in nvn_obj.h): the control section is only guaranteed valid during this call; the code area lives in a memory pool and stays valid while the program is in use
     static int dump = -1; if (dump < 0) dump = getenv("DM_NVN_SHDUMP") != NULL;
     static const char *trace; static int trace_init;
     if (!trace_init) { trace = getenv("DM_NVN_PROGTRACE"); trace_init = 1; }
     prog_keys_t *k = pk_get(o->serial);   // a new serial: a new record
+    k->device = device;
     for (int i = 0; i < n; i++) {
         if (sd[i].control) {
             uint32_t nctl, ncode; nvn_ctl_lens(sd[i].control, &nctl, &ncode);
@@ -2263,7 +2289,7 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
-    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->native = s->native; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->dev = s->dev; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
     o->offscreen = dm_native_window_offscreen(s->native);
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize %sswap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->offscreen ? "off-screen " : "", o->ntex, window_active(o), o->interval,
@@ -3472,7 +3498,7 @@ static const int *present_crop(const int win[4], int tw, int th, int lc[4]) {
     return lc;
 }
 NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
-    (void)q; win_t *o = (win_t *)w; o->presents++;
+    win_t *o = (win_t *)w; o->presents++;
     if (o->offscreen) return;   // dropped (nvnWindowInitialize)
     dm_ue_cvar_tick();
     if (fps_high()) high_cap_tick();
@@ -3510,7 +3536,10 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     if (idx >= 0 && idx < o->ntex && idx < 4) {   // enqueue only, return immediately
         presented = 1;
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
-        uint64_t new_tk = nvn_queue_present((queue_t *)q, t, present_period(o) / 1e9, crop);
+        queue_t *queue = (queue_t *)q;
+        const dev_t_ *dev = (const dev_t_ *)(o->dev ? o->dev : queue->dev);
+        int origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+        uint64_t new_tk = nvn_queue_present(queue, t, present_period(o) / 1e9, crop, origin_ll);
         uint64_t drop[3] = {0}; int nd = 0;
         int acq_next = acq_next_on(), used_ref = 0;
         if (acq_next) nvn_queue_present_ref(new_tk);   // speculatively retain a reference for the previous image's next_ticket
@@ -4531,16 +4560,17 @@ NVN(nvnProgramBuilderSetProgramRayTracingFlags, void, void *b, uint32_t flags) {
 NVN(nvnProgramBuilderGetProgramRayTracingFlags, uint32_t, const void *b) { return ((const prog_builder_t *)b)->flags; }
 NVN(nvnProgramInitializeFromBuilder, NVNboolean, NVNprogram *p, const void *b) {
     const prog_builder_t *o = (const prog_builder_t *)b;
-    if (!h_nvnProgramInitialize(p,o->dev)) return 0;
     if (o->n<0 || o->n>6 || o->nrt<0 || (o->n && !o->sd) || (o->nrt && !o->rt) || (o->n && o->nrt)) {
         LOG("[RED] invalid or mixed raster/RT program builder: shaders=%d modules=%d",o->n,o->nrt);return 0;
     }
+    if (!h_nvnProgramInitialize(p,o->dev)) return 0;
     if (!o->nrt) return !o->n || h_nvnProgramSetShaders(p,o->n,o->sd);
     pthread_mutex_lock(&g_sub_mu);
     int ok=mtl_rt_program_set((prog_t *)p,o->nrt,o->rt,o->trace_depth,o->callable_depth,o->flags);
     if (ok && !((prog_t *)p)->serial) { LOG("[RED] RT backend initialized a program without a real serial");ok=0; }
     pthread_mutex_unlock(&g_sub_mu);
     if (ok) own_prog_record((const prog_t *)p);
+    else program_track_device(p, NULL);
     return ok!=0;
 }
 NVN(nvnProgramGetShaderGroupHandle, void, const NVNprogram *p, nvn_rt_group group, void *out16) {

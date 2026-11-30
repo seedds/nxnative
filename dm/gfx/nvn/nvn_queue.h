@@ -2,7 +2,7 @@
 #pragma once
 #include "nvn_obj.h"
 void nvn_queue_submit(queue_t *q, int n, const uint64_t *handles);
-uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4]);
+uint64_t nvn_queue_present(queue_t *q,const tex_t *t,double period,const int crop[4],int origin_ll);
 void nvn_queue_present_ref(uint64_t ticket);
 void nvn_queue_present_wait(uint64_t ticket);
 int nvn_queue_present_wait_timeout(uint64_t ticket, uint64_t timeout_ns);

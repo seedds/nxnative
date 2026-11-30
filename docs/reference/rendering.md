@@ -925,7 +925,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** text a game renders into textures for the title and the menus comes out upside down, while the scene looks right.
 - **Cause:** a game that never calls `nvnDeviceSetWindowOriginMode` keeps NVN's default, lower-left (OpenGL), where NDC y = -1 lands on a render target's first memory row. Read as upper-left, every texture the game renders and samples came out flipped and cancelled out, but not the text, and the game copies the frame with `MIRROR_Y`.
-- **Fix:** viewport and scissor rectangles, fragment coordinates, copies and texture coordinates address the same memory rows in both conventions, so the host flips the direction inside the viewport (negative viewport height, using its [recorded device origin](#viewport-origin-belongs-to-the-recording-device)) and flips the window image at present and in raw screenshots (`g_origin_ll` in `nvn_mtl.m`). Facing also follows the [raster flip captured at queue initialization](#queue-initialization-captures-the-raster-origin).
+- **Fix:** viewport and scissor rectangles, fragment coordinates, copies and texture coordinates address the same memory rows in both conventions, so the host flips the direction inside the viewport (negative viewport height, using its [recorded device origin](#viewport-origin-belongs-to-the-recording-device)) and flips the window image at present and in raw screenshots when the [queued frame has a lower-left origin](#window-origin-belongs-to-the-presented-frame). Facing also follows the [raster flip captured at queue initialization](#queue-initialization-captures-the-raster-origin).
 - **Found on:** [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md); the six games before it all switch to upper-left.
 - **Note:** the window's Y-direction system register under this origin is open ([Open: the window Y-direction register `SR_Y_DIRECTION`](shaders.md#open-the-window-y-direction-register-sr_y_direction)); the OpenGL layer renders through this origin ([GL orientation through the lower-left origin](#gl-orientation-through-the-lower-left-origin)), and Absolum combines it with a viewport swizzle ([Viewport swizzles applied as a flipped viewport](#viewport-swizzles-applied-as-a-flipped-viewport)).
 
@@ -945,6 +945,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_queue_origin` tests full and compact records, later origin changes, a second recording device, independent viewport updates, retained queue state, implicit and legacy viewports, culling, facing, asymmetric pixels, negative-Y swizzles and the projective sample proof. On Apple M6 / macOS 27.2 / Xcode 27.2, 3,072 of 13,839 checks fail on unchanged main; all 13,839 pass with the correction in each encoder mode. `t_capture` checks the origin's layout and relocation, accepts the complete earlier format-2 layout and rejects format 1 and incomplete layouts.
 - **Found on:** Deathsmiles II's `NvnVideoRenderer`, reported by hada0127 in [issue #593](https://github.com/seedds/nxnative/issues/593#issuecomment-6628114255). Its movie device keeps the default lower-left origin while submitting to the game's upper-left device queue.
 - **Open:** Deathsmiles has no repository profile; its current-build movie and iOS confirmation remain open. The issue's separate idle VideoToolbox session failure and the remaining game bring-up are not resolved by this change.
+
+### Window origin belongs to the presented frame
+
+- **Symptom:** the startup movie displays upright, then the entire title screen and menu are vertically flipped after another NVN device initializes.
+- **Cause:** initializing a device set the host's global origin to NVN's lower-left default. The presenter took that value from the most recently initialized device, although the window still belonged to the first device with upper-left origin.
+- **Fix:** retain the device from the window builder and record its origin with each queued frame. The display and screenshot encoders use that frame's value through both queue stages. OpenGL supplies lower-left origin and Vulkan supplies upper-left origin for their external swapchain images.
+- **Check:** `t_present_crop` holds replay while a second device initializes and the first device's origin and crop change. It checks the queued frame and the next frame, plus lower-left image output on Metal.
+- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md). See also [Depth mode belongs to the program's device](shaders.md#depth-mode-belongs-to-the-programs-device).
 
 ### The residency set committed before a present
 

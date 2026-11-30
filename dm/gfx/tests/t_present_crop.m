@@ -99,7 +99,7 @@ static void hdr_checks(void) {
     EXPECT("PQ window into BGRA8: decoded to SDR",ROUTE_PQ_SDR,present_route(MTLPixelFormatRGB10A2Unorm,MTLPixelFormatBGRA8Unorm));
     EXPECT("PQ window into RGBA16Float: linear",ROUTE_PQ_LINEAR,present_route(MTLPixelFormatRGB10A2Unorm,MTLPixelFormatRGBA16Float));
     {   // vi's answer back to SDR (Game's HDR, then BT.2446 or Off): a 10-bit window is 8-bit values again. t_present_vi, which present_now sets from the frame's
-        // pq_item.vi_hdr, wins over the last answer (the path from the game's queue present to the route: main, "real QueuePresent" HDR case)
+        // pq_item.flags, wins over the last answer (the path from the game's queue present to the route: main, "real QueuePresent" HDR case)
         atomic_store(&g_hdr_vi_on,0);
         EXPECT("vi reports SDR again: a 10-bit window into BGRA8 is 8-bit values",ROUTE_COPY,present_route(MTLPixelFormatRGB10A2Unorm,MTLPixelFormatBGRA8Unorm));
         EXPECT("  into RGBA16Float: the inverse tone map",ROUTE_ITM,present_route(MTLPixelFormatRGB10A2Unorm,MTLPixelFormatRGBA16Float));
@@ -329,7 +329,7 @@ static double minify_ref(const uint8_t *v, int w, int h, int ow, int oh, int x, 
 // into an ow x oh square canvas (1:1 layer); returns the red channel's largest difference from the exact tent model and the
 // interior column spread (max - min). m4 = 0 uses present_encode, m4 = 1 uses present_offscreen_wait (Metal 4).
 static void check_minify_ex(const char *name, int w, int h, const int crop[4], int ow, int oh, uint8_t (*pattern)(int, int), int m4, int *maxdiff, int *spread) {
-    int flip = atomic_load(&g_origin_ll);   // lower-left origin: stored bottom-up, so output row y is model row oh - 1 - y
+    int flip = t_present_origin_ll;   // lower-left origin: stored bottom-up, so output row y is model row oh - 1 - y
     int cx = crop ? crop[0] : 0, cy = crop ? crop[1] : 0, cw = crop ? crop[2] : w, ch = crop ? crop[3] : h;
     MTLTextureDescriptor *sd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:w height:h mipmapped:NO];sd.storageMode=MTLStorageModeShared;sd.usage=MTLTextureUsageShaderRead;
     id<MTLTexture> s=[g_dev newTextureWithDescriptor:sd];uint8_t *px=calloc((size_t)w*h,4), *sub=calloc((size_t)cw*ch,4);
@@ -432,7 +432,7 @@ static void check_external_screenshots(void) {
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 250 * NSEC_PER_MSEC), dispatch_get_global_queue(0, 0), ^{ [cb commit]; });
     uint64_t serial = mtl_ext_tex((__bridge void *)tex);
     dm_gfx_shot_at(1, queued);
-    uint64_t ticket = mtl_present_ext(serial, 1.0 / 60, (__bridge void *)ready, 1, NULL);
+    uint64_t ticket = mtl_present_ext(serial, 1.0 / 60, (__bridge void *)ready, 1, NULL, 0);
     EXPECT("external present returns a ticket", 1, ticket != 0);
     if (ticket) mtl_present_wait(ticket);
     check_external_png(scheduled);
@@ -491,10 +491,10 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("cropped 3:2 ramp: matches exact tent with no bleed outside the crop, within 1",1,md<=1);
         check_minify_ex("Metal 4 4:3 ramp present",16,16,NULL,12,12,ramp,1,&md,&sp);
         EXPECT("Metal 4 4:3 ramp matches the exact tent filter within 1",1,md<=1);
-        atomic_store(&g_origin_ll,1);
+        t_present_origin_ll=1;
         check_minify("3:2 ramp present, lower-left origin",24,24,16,16,ramp,&md,&sp);
         EXPECT("3:2 ramp with the lower-left origin is the exact tent picture upside down, within 1",1,md<=1);
-        atomic_store(&g_origin_ll,0);
+        t_present_origin_ll=0;
     }
     {
         // sRGB swapchain: present sends the raw bytes (as the Switch's scan-out does) without decoding first; unfixed, 128/64/200 decode to about 55/13/148
@@ -546,7 +546,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         od.storageMode=MTLStorageModePrivate;od.usage=MTLTextureUsageRenderTarget|MTLTextureUsageShaderRead;id<MTLTexture> out=[g_dev newTextureWithDescriptor:od];
         const int crops[4][4]={{0},{8,8,48,48},{8,8,48,48},{8,8,48,48}};
         for (int mode=0;mode<4;mode++) {
-            g_fx_mode=mode==3?0:1;atomic_store(&g_origin_ll,mode==2);
+            g_fx_mode=mode==3?0:1;t_present_origin_ll=mode==2;
             EXPECT("offscreen present reports the scaler actually used",mode==3?PRESENT_STANDARD:PRESENT_METALFX,present_offscreen_wait(big,crops[mode],out));
             id<MTLBuffer> rb=[g_dev newBufferWithLength:W*H*4 options:MTLResourceStorageModeShared];id<MTLCommandBuffer> cb=[g_q commandBuffer];id<MTLBlitCommandEncoder> bl=[cb blitCommandEncoder];
             [bl copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(W,H,1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:W*4 destinationBytesPerImage:W*H*4];
@@ -561,7 +561,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT("  quadrant centres keep their colours, raw bytes of the sRGB source (4 checked)",0,bad);
         #undef PX
         }
-        atomic_store(&g_origin_ll,0);g_fx_mode=1;
+        t_present_origin_ll=0;g_fx_mode=1;
         MTLTextureDescriptor *smallD=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:32 height:32 mipmapped:NO];
         smallD.storageMode=MTLStorageModePrivate;smallD.usage=MTLTextureUsageRenderTarget;
         id<MTLTexture> small=[g_dev newTextureWithDescriptor:smallD];int whole[4]={0},invalidCrop[4]={63,0,2,2};
@@ -663,25 +663,50 @@ int main(int argc, char **argv) { @autoreleasepool {
     EXPECT("fixture queue initialized",1,h_nvnQueueInitialize(&queue,&builder));
     uint64_t before, done;
     tex_t tex={.magic=MAGIC('T', 'E', 'X', 0), .serial =10001};tex.d.width=tex.d.height=8;tex.d.depth=tex.d.levels=1;tex.d.format=NVN_FORMAT_RGBA8;tex.d.target=NVN_TEXTURE_TARGET_2D;serial_put(tex.serial,src);
-    win_t win={.ntex=1};win.tex[0]=(NVNtexture *)&tex;set((NVNwindow *)&win,4,4,4,4);
+    NVNwindow window = {0}; win_t *win = (win_t *)&window;
+    NVNdevice dev = {0}, other = {0};
+    NVNdeviceBuilder db = {0};
+    NVNwindowBuilder wb = {0};
+    NVNtexture *texture = (NVNtexture *)&tex;
+    EXPECT("window device initialized",1,h_nvnDeviceInitialize(&dev,&db));
+    h_nvnDeviceSetWindowOriginMode(&dev,NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT);
+    h_nvnWindowBuilderSetDefaults(&wb);
+    h_nvnWindowBuilderSetDevice(&wb,&dev);
+    h_nvnWindowBuilderSetTextures(&wb,1,&texture);
+    EXPECT("window initialized on the first device",1,h_nvnWindowInitialize(&window,&wb));
+    set(&window,4,4,4,4);
     mtl_present_progress(&before,&done);
-    // Replay is held until the window changes: QueuePresent must take this frame's crop when it queues the frame, not when replay presents it
+    // Hold replay through a second device's initialization and a change to the first device's origin and crop.
     nvn_queue_test_hold(1);
-    present(&queue,(NVNwindow *)&win,0);set((NVNwindow *)&win,0,0,8,8);
+    present(&queue,&window,0);
+    EXPECT("a second device initializes while the present is queued",1,h_nvnDeviceInitialize(&other,&db));
+    h_nvnDeviceSetWindowOriginMode(&dev,NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT);
+    set(&window,0,0,8,8);
     {   // without a working hold the crop check below would pass whenever replay ran first
         uint64_t held; usleep(20000); mtl_present_progress(&held,&done);
         EXPECT("the held replay queues no frame for the display",1,held==before);
     }
     nvn_queue_test_hold(0);
-    uint64_t tk=display_ticket(win.ticket[0],before);
+    uint64_t tk=display_ticket(win->ticket[0],before);
 #ifdef CROP_LEGACY_HEADER
     EXPECT("old queue struct has no room for a four-value copy (struct check)",1,sizeof(pq_item)>=sizeof(tex_t)+sizeof(double)+sizeof(uint64_t)+sizeof br);
 #else
     pthread_mutex_lock(&g_pq_mu);
-    int saved=tk && memcmp(g_pq[(tk-1)%PQ].crop,br,sizeof br)==0;pthread_mutex_unlock(&g_pq_mu);
+    int saved=tk && memcmp(g_pq[(tk-1)%PQ].crop,br,sizeof br)==0;
+    int upper=tk && !(g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
+    pthread_mutex_unlock(&g_pq_mu);
     EXPECT("real QueuePresent: the frame's crop copy does not change with the window",1,saved);
+    EXPECT("real QueuePresent: the queued frame retains the upper-left origin",1,upper);
+    h_nvnDeviceSetWindowOriginMode(&other,NVN_WINDOW_ORIGIN_MODE_UPPER_LEFT);
+    mtl_present_progress(&before,&done);
+    present(&queue,&window,0);
+    tk=display_ticket(win->ticket[0],before);
+    pthread_mutex_lock(&g_pq_mu);
+    int lower=tk && (g_pq[(tk-1)%PQ].flags & PRESENT_ORIGIN_LL);
+    pthread_mutex_unlock(&g_pq_mu);
+    EXPECT("real QueuePresent: the window uses its device's lower-left origin",1,lower);
 #endif
-    h_nvnWindowFinalize((NVNwindow *)&win);
+    h_nvnWindowFinalize(&window);
 #ifndef CROP_LEGACY_HEADER
     {   // A window without a crop of its own presents by the vi layer crop (Link's Awakening in handheld mode: 1280x720 of its 1920x1080 window textures, cropped through vi::SetLayerCrop)
         int none[4]={0},lay[4]={0,4,4,4},over[4]={0,0,16,16},lc[4];
@@ -800,7 +825,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         dm_gfx_shot_at(1,path.UTF8String);
         nvn_queue_test_hold(0);
         uint64_t t4=display_ticket(w4.ticket[0],before);
-        pthread_mutex_lock(&g_pq_mu);int kept=t4 && g_pq[(t4-1)%PQ].vi_hdr==1;pthread_mutex_unlock(&g_pq_mu);
+        pthread_mutex_lock(&g_pq_mu);int kept=t4 && (g_pq[(t4-1)%PQ].flags & PRESENT_VI_HDR);pthread_mutex_unlock(&g_pq_mu);
         EXPECT("real QueuePresent: the frame carries vi's answer from when the game queued it (HDR)",1,kept);
         CGImageSourceRef is=CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:path],NULL);CGImageRef img=is?CGImageSourceCreateImageAtIndex(is,0,NULL):NULL;
         uint8_t o[4]={0};

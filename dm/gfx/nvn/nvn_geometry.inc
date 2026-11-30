@@ -345,6 +345,13 @@ static geo_access geo_access_of(NvProg *pr, NvShader *gs) {
     }
     return a;
 }
+static NvShader *geo_reader_get(NvShader *base) {
+    if (!(base->geo_bg_tried & 0x80)) {
+        base->geo_bg_tried |= 0x80;
+        base->geo_bgv_v = shader_get_z([NSString stringWithFormat:@"%.16s_bgv", base->key], 0, base->depth_zero);
+    }
+    return base->geo_bgv_v;
+}
 // A passthrough geometry shader cannot change the vertices it passes on: with input of points, lines or triangles, its lean
 // kernel (dmsh_geometry.lean) reads only the capture words it decides with, writes the viewport masks and its storage, and the
 // program's own vertex and fragment stages draw the kept primitives. Instanced or multi-invocation draws, vertex shaders with
@@ -356,14 +363,11 @@ static NvShader *geo_lean_pick(NvProg *pr, NvShader *gs, int topology, int insta
     static int lean_on = -1; if (lean_on < 0) { const char *e = getenv("DM_NVN_GEO_LEAN"); lean_on = !(e && !strcmp(e, "0")); }
     __unsafe_unretained NvShader *vs = pr->sh[0], *base = pr->sh[2];   // the program holds them, and a geometry shader its kernels
     if (!lean_on || instances > 1 || (gs && gs->geo_invocations != 1) || base->geo_invocations != 1 || !vs || vs->discard_fn || vs->viewport_mask || S.tf_on || !pr->sh[1] || !(topology == 0 || topology == 1 || topology == 3)) return NULL;
-    if (!(base->geo_bg_tried & 0x80)) {
-        base->geo_bg_tried |= 0x80;
-        base->geo_bgv_v = shader_get([NSString stringWithFormat:@"%.16s_bgv", base->key], 0);
-    }
-    if (base->geo_bgv_v && base->geo_bgv_v->layer_out) return NULL;
+    NvShader *reader = geo_reader_get(base);
+    if (reader && reader->layer_out) return NULL;
     if (!(base->geo_lean_tried >> topology & 1)) {
         base->geo_lean_tried |= 1 << topology;
-        base->geo_lean_v[topology] = shader_get([NSString stringWithFormat:@"%.16s_bl%d", base->key, topology], 2);
+        base->geo_lean_v[topology] = shader_get_z([NSString stringWithFormat:@"%.16s_bl%d", base->key, topology], 2, 0);
     }
     __unsafe_unretained NvShader *lean = base->geo_lean_v[topology];
     if (!lean || !lean->geo_slot || lean->geo_vertices != (uint32_t)nvn_geo_width(topology) || lean->geo_invocations != 1) return NULL;
@@ -1006,13 +1010,9 @@ static int geo_prep(NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, geo_jo
     // in Donkey Kong Bananza (an NSString format, a substring and two dictionary lookups a draw, at hundreds of geometry draws a frame)
     if (!(base->geo_bg_tried >> topology & 1)) {
         base->geo_bg_tried |= 1 << topology;
-        base->geo_bg_v[topology] = shader_get([NSString stringWithFormat:@"%.16s_bg%d", base->key, topology], 2);
+        base->geo_bg_v[topology] = shader_get_z([NSString stringWithFormat:@"%.16s_bg%d", base->key, topology], 2, 0);
     }
-    if (!(base->geo_bg_tried & 0x80)) {
-        base->geo_bg_tried |= 0x80;
-        base->geo_bgv_v = shader_get([NSString stringWithFormat:@"%.16s_bgv", base->key], 0);
-    }
-    NvShader *gs = base->geo_bg_v[topology], *reader = base->geo_bgv_v;
+    NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
     if (!gs || !reader) return 0;
     j->access=geo_access_of(pr,gs);
     NvShader *lean = geo_lean_pick(pr, gs, topology, instances);
@@ -1174,13 +1174,9 @@ static uint64_t geo_gpu_kernels(NvProg *pr, NvShader *__strong *gs_out, NvShader
     if (!base || !base->geo_vertices || topology < 0) return 0;
     if (!(base->geo_bg_tried >> topology & 1)) {
         base->geo_bg_tried |= 1 << topology;
-        base->geo_bg_v[topology] = shader_get([NSString stringWithFormat:@"%.16s_bg%d", base->key, topology], 2);
+        base->geo_bg_v[topology] = shader_get_z([NSString stringWithFormat:@"%.16s_bg%d", base->key, topology], 2, 0);
     }
-    if (!(base->geo_bg_tried & 0x80)) {
-        base->geo_bg_tried |= 0x80;
-        base->geo_bgv_v = shader_get([NSString stringWithFormat:@"%.16s_bgv", base->key], 0);
-    }
-    NvShader *gs = base->geo_bg_v[topology], *reader = base->geo_bgv_v;
+    NvShader *gs = base->geo_bg_v[topology], *reader = geo_reader_get(base);
     if (!gs || !reader) return 0;
     if (!gs->geo_pso) { NSError *e = nil; gs->geo_pso = dev_cps(fn_dev(gs->fn), &e);
         if (!gs->geo_pso) { MLOG("[RED] geometry compute %s: %s", gs->key, e.localizedDescription.UTF8String); return 0; } }

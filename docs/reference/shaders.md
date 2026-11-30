@@ -3193,6 +3193,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [LEGO Harry Potter Collection](../../dm/games/010052A00B5D2000/README.md) ([issue #3084](https://github.com/seedds/nxnative/issues/3084) runtime log and [issue #3382](https://github.com/seedds/nxnative/issues/3382) gameplay retest). The launcher (`nro2`) loaded vertex shaders under `near=0` and finalized its device. Years 5–7 (`nro0`) re-initialized NVN and set `near=0`, triggering two `[RED] depth mode changed after 518 vertex shaders were loaded` lines.
 - **Check:** `dm/gfx/tests/t_depth_mode.m` exercises real Metal shader fixtures across `nvnDeviceInitialize` / `nvnDeviceSetDepthMode` / `nvnDeviceFinalize` transitions (same-mode reuse, stale-generation async load, cross-mode cache isolation for vertex/layer/mesh stages, and genuine mid-device change warnings).
 
+### Depth mode belongs to the program's device
+
+- **Symptom:** a vertex shader on a device configured for `near=0` uses the GL depth entry after a second NVN device initializes.
+- **Cause:** the shader cache distinguishes the two entry points, but the runtime chose between them using the process-wide default last set by any device.
+- **Fix:** take the depth mode from the program's creating device at `nvnProgramSetShaders`. The immutable descriptor carries that mode through demand loading, both prefetch paths and command capture. The geometry reader uses its geometry shader's mode. Older captures use their original header depth mode.
+- **Check:** `t_depth_mode` attaches the same vertex shader to two live devices after the second device initializes. Each selects its own Metal entry point. The test repeats shader assignment on a copy after the original program is finalized.
+- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md). See also [Window origin belongs to the presented frame](rendering.md#window-origin-belongs-to-the-presented-frame).
+
 ### Offline pipeline archive made for another major version
 
 - **Symptom:** `pipeline archive bundled with the app: this system cannot open …/applegpu_<gpu>.mtl4a (deployment target for architecture … found in archive … is not compatible with current OS …): the bases are built on the device`. On macOS 26.6 with Xcode 27.1, `t_pso_bundle` failed 10 checks, from `bundle: opened` on, and a Mac app packed there compiled every base on its first start, as without the archive.

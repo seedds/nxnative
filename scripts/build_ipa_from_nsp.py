@@ -1970,7 +1970,7 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     missing = nro_dir / 'missing.tsv'
     if not missing.is_file(): return g
     missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
-    optional = set(g.words('nro_optional'))
+    optional = set(g.words('nro_optional', ''))
     want = {h: name for h, name in missing_hashes.items() if h not in optional}
     for h in sorted(optional & missing_hashes.keys()):
         say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')

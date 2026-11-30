@@ -26421,7 +26421,7 @@ static id<MTLTexture> present_copy(id<MTLTexture> src, int k, uint64_t ticket) {
     return v;
 }
 static int g_pq_used_q4 = 1;   // presenting thread only: 1 when the last committed present ran on g_q4, 0 on g_pq4 (drains across queue switches for shared g_fx_present)
-static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, int vi_hdr, int origin_ll, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, int completes_ticket) {
+static int present_now(const tex_t *t, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, int vi_hdr, int origin_ll, id<CAMetalDrawable> _Nullable supplied, double target_ts, double latch_ts, uint64_t snap_v, int completes_ticket) {
     t_present_vi = vi_hdr;
     t_present_origin_ll = origin_ll != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }

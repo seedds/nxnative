@@ -8,6 +8,7 @@
 #undef g_ft
 
 static CAMetalLayer *g_test_layer;
+static CAMetalDisplayLink *g_test_link;
 void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -80,7 +81,7 @@ static uint64_t tick(void) {
     u.targetTimestamp = g_t + 1.0 / 120.0;
     g_t += 1.0 / 120.0;
     uint64_t before = g_present_n; g_present_ser = 0;
-    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:(CAMetalDisplayLink *)nil needsUpdate:(CAMetalDisplayLinkUpdate *)u];
+    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
     return g_present_n != before ? g_present_ser : 0;
 }
 
@@ -109,7 +110,7 @@ static void rewarm(int base) {
 }
 
 int main(int argc, char **argv) { @autoreleasepool {
-    alarm(60); setbuf(stdout, NULL);
+    alarm(60); assert(!setvbuf(stdout, NULL, _IONBF, 0));
     int off = argc > 1 && !strcmp(argv[1], "off");
     setenv("DM_FRAMEGEN", off ? "0" : "1", 1);
     setenv("DM_FPS_TARGET", "60", 1);
@@ -119,6 +120,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_TEST_MANUAL_LINK", "1", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev;
+    g_test_link = (CAMetalDisplayLink *)[NSObject new];
     g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
     mtl_present_screen(W, H); mtl_present_layer(W, H);
     // This test calls the display-link delegate itself. Mark the link as owned without creating a CAMetalDisplayLink object.
@@ -209,7 +211,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     g_t += 1.0 / 120.0;
     dispatch_semaphore_t real_done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        [[NvMetalDisplayLinkDelegate new] metalDisplayLink:(CAMetalDisplayLink *)nil needsUpdate:(CAMetalDisplayLinkUpdate *)suspend_update];
+        [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)suspend_update];
         dispatch_semaphore_signal(real_done);
     });
     uint64_t spin0 = now_ns(); while (!atomic_load(&g_link_presenting) && now_ns() - spin0 < 1000000000ull) usleep(1000);

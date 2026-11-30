@@ -286,6 +286,30 @@ class Matching(unittest.TestCase):
         for bad in (dict(rule, called_by=dict(size=28)), dict(rule, called_by=dict(caller_rule, call=28))):
             with self.assertRaises(ValueError): locate_stub(original, 0x2000, [bad], messages.append)
 
+    def test_locate_stubs_runs_named_groups_without_red_on_misses(self):
+        # Engine-wide MATCH_STUBS: independent named groups, alternatives within a group, red=False on non-matching games
+        from nso_match import locate_stubs
+        fn_a = [0x52800020, RET]
+        fn_b = [0x52800040, RET]
+        other = [0x52800060, RET]
+        img = image({0x100: fn_a, 0x200: fn_b, 0x300: other})
+        parsed = Image(img, 0x2000)
+        r_a = dict(name='patch-a', size=8, fingerprints=[parsed.fingerprint(0x100)], stub=lambda ctx: None,
+                   others={'helper': dict(size=8, fingerprints=[parsed.fingerprint(0x300)])})
+        r_a_alt = dict(name='patch-a', size=12, fingerprints=['0' * 64], stub=lambda ctx: None)
+        r_miss = dict(name='patch-miss', size=12, fingerprints=['1' * 64], stub=lambda ctx: None)
+        r_b = dict(name='patch-b', size=8, fingerprints=[parsed.fingerprint(0x200)], stub=lambda ctx: None)
+        messages = []
+        got = locate_stubs(img, 0x2000, [r_a, r_a_alt, r_miss, r_b], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': 0x300}, None), (r_b, 0x200, {}, None)])
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        # Missing helper for a matched primary function still reports red.
+        img_no_other = image({0x100: fn_a})
+        messages = []
+        got = locate_stubs(img_no_other, 0x2000, [r_a], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': None}, None)])
+        self.assertTrue(any(m.startswith('[RED] stub') and 'helper' in m for m in messages), messages)
+
     def test_anchored_frame_step_finds_the_one_caller_or_nothing(self):
         # an anchored rule: the one function that calls the import, whatever its size or fingerprint, and what its find returned; find refusing, no caller or two give a red
         # line and no stub

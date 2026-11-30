@@ -1,6 +1,6 @@
 # The rewriter's engine-wide function patches: fixes of middleware code (Unity, Unreal, ...) that hold for every game shipping that engine code, matched by function
 # (dm/tools/nso_match.py) in every game's module of the named kind, whatever the profile and with no build ID. dm/tools/patch_nso.py applies them as it does
-# sdk_patches.py's MATCH_CUTS: to a module whose build has no CUTS, with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
+# sdk_patches.py's MATCH_CUTS (and engine-wide MATCH_STUBS): with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
 # patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
 
 import struct
@@ -231,4 +231,84 @@ MATCH_CUTS = {'main': [
             (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
             (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
     ]},
+]}
+
+
+# REDengine 3 (The Witcher 3: Wild Hunt) clears its 256-bin (1,024-byte) luminance histogram SSBO with a compute shader and immediately dispatches the atomic fill into
+# the same SSBO with no nvnCommandBufferBarrier between them (it only records barrier 0x21 = ORDER_PRIMITIVES | INVALIDATE_SHADER between fill and reduce). Under NVN's
+# barrier model, Metal 4's concurrent compute encoder can overlap clear and fill, dropping histogram counts until the reducer writes NaN and eye adaptation latches max
+# exposure permanently (GitHub issue #3048, docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
+# - 4.04 (0100E67012924000 v262144): ClearBuffer (0xf58c9c, size 0xbc) is a standalone void helper whose sole caller is eye adaptation (0xfe1880), and Barrier0x21
+#   (0x864d80, size 0x28) is a 0-arg void tail-call wrapper for nvnCommandBufferBarrier(cmd, 0x21). Replacing ClearBuffer's final ret (+0xb8) with b Barrier0x21 emits the
+#   missing barrier right after the compute clear with zero trampoline overhead.
+# - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
+#   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
+def redengine_histogram_clear_barrier_404(ctx):
+    barrier = ctx.others.get('barrier')
+    if barrier is None:
+        return
+    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
+    ctx.site(barrier + 0x0c, '2104805200010191')
+    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
+    ret_off = ctx.base + 0xb8
+    ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
+            'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
+
+
+def redengine_histogram_clear_barrier_37(ctx):
+    base = ctx.base
+    fill_call = base + 0x6f4
+    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
+    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
+    ctx.site(base + 0x7c8, '2104805200013fd6')
+    device_state = ctx.address(base + 0x708)
+    barrier = ctx.address(base + 0x7c0)
+    start = ctx.here()
+    emit = ctx.emit
+
+    emit(nso_asm.STP_PRE(0, 1, 31, -0x30))
+    emit(nso_asm.STP(2, 3, 31, 0x10))
+    emit(nso_asm.STP(8, 30, 31, 0x20))
+
+    # The same current-command-buffer lookup the game uses after the fill.
+    emit(nso_asm.ADRP(8, ctx.here(), device_state))
+    emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
+    for word in (
+        0x5286E309,  # mov w9, #0x3718
+        0x72A00029,  # movk w9, #1, lsl #16
+        0x52845E0A,  # mov w10, #0x22f0
+        0xB8696909,  # ldr w9, [x8, x9]
+        0x51000529,  # sub w9, w9, #1
+        0x9BAA2128,  # umaddl x8, w9, w10, x8
+        0x529E6C09,  # mov w9, #0xf360
+        0x72A00EC9,  # movk w9, #0x76, lsl #16
+        0xF8696908,  # ldr x8, [x8, x9]
+    ):
+        emit(word)
+    emit(nso_asm.ADDI(0, 8, 0x40))
+    emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    emit(nso_asm.LDRX(8, 8, (barrier & 0xFFF) // 8))
+    emit(0x52800421)  # mov w1, #0x21
+    emit(nso_asm.BLR(8))
+
+    emit(nso_asm.LDP(8, 30, 31, 0x20))
+    emit(nso_asm.LDP(2, 3, 31, 0x10))
+    emit(nso_asm.LDP_POST(0, 1, 31, 0x30))
+    emit(nso_asm.BR(8))  # Original fill call with its arguments and return address.
+    ctx.put(fill_call, [nso_asm.BL(fill_call, start)],
+            'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xbc,
+     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'stub': redengine_histogram_clear_barrier_404,
+     'others': {
+         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
+     }},
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xd42c,
+     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
+     'stub': redengine_histogram_clear_barrier_37},
 ]}

@@ -8938,6 +8938,8 @@ static NSString *pso_manifest_read(NSString *path) {
     }
     return [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
 }
+static _Atomic int g_warm_capped;   // warm_parse hit the row cap (skip arch_sweep; pso_user_record records skipped rows that a draw builds)
+static _Atomic int g_warm_budget_stop;   // 1 = OS memory pressure, 2 = low memory headroom (stops prewarm early)
 static void pso_user_record(const char *fmt, ...) {
     FILE *f = pso_user_file();
     if (!f) return;
@@ -8946,8 +8948,12 @@ static void pso_user_record(const char *fmt, ...) {
         g_pso_user_seen = [NSMutableSet set];
         NSString *seed = pso_manifest_seed_path(), *dl = pso_manifest_downloaded_path(), *user = pso_user_path();
         NSMutableArray<NSString *> *paths = [NSMutableArray array];
-        if (seed) [paths addObject:seed];
-        if (dl && (!seed || ![dl isEqualToString:seed])) [paths addObject:dl];
+        // When startup prewarm was capped or stopped early by memory budget, deduplicate only against pso_user.tsv so
+        // rows skipped from community manifests get promoted into pso_user.tsv when drawn and prewarmed first next launch.
+        if (!atomic_load(&g_warm_capped) && !atomic_load(&g_warm_budget_stop)) {
+            if (seed) [paths addObject:seed];
+            if (dl && (!seed || ![dl isEqualToString:seed])) [paths addObject:dl];
+        }
         if (user) [paths addObject:user];
         for (NSString *path in paths) { NSString *txt = pso_manifest_read(path);
             for (NSString *old in [txt componentsSeparatedByString:@"\n"]) if (old.length && ![old hasPrefix:@"#"]) [g_pso_user_seen addObject:old]; }
@@ -14974,10 +14980,80 @@ static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock 
 @interface WarmLoad : NSObject { @public dispatch_group_t done; id shader; } @end
 @implementation WarmLoad @end
 static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
+static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
+static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0;
+static _Atomic int g_warm_budget_active;
+static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS
+static uint64_t warm_avail_bytes(void) {
+    if (g_warm_avail_fn) return g_warm_avail_fn();
+#if TARGET_OS_IPHONE
+    return (uint64_t)os_proc_available_memory();
+#else
+    return 0;
+#endif
+}
+// Maximum manifest rows to prewarm upfront (0 = unbounded). On iOS, community manifests can hold 30,000+ whole-game
+// pipelines whose upfront MTLDevice compilation exceeds AGX's compiled-variants footprint limit and copies gigabytes of
+// .metallib data into malloc before frame 1 (#3494, #3561). Default to 6,000 rows on iOS (prioritizing pso_user.tsv
+// first) and unbounded on macOS, offline prebuild (g_pre_tool), or explicit DM_PSO_MANIFEST=<path>. DM_PSO_WARM_MAX=<n>
+// overrides (0 = unbounded).
+#define DM_IOS_WARM_MAX_DEFAULT 6000L
+static long warm_max_lines(const char *manifest_env) {
+    if (g_pre_tool) return 0;
+    const char *e = getenv("DM_PSO_WARM_MAX");
+    if (e && *e) {
+        char *end = NULL; long v = strtol(e, &end, 10);
+        if (end != e && *end == '\0' && v >= 0) return v;
+    }
+    if (manifest_env && *manifest_env) return 0;
+#if TARGET_OS_OSX
+    return 0;
+#else
+    return DM_IOS_WARM_MAX_DEFAULT;
+#endif
+}
+static void warm_budget_begin(int bounded) {
+    atomic_store(&g_warm_budget_stop, 0);
+    atomic_store(&g_warm_budget_active, bounded ? 1 : 0);
+    atomic_store(&g_warm_mp0, atomic_load(&g_mp_n[1]) + atomic_load(&g_mp_n[2]));
+    uint64_t floor = 0;
+    if (bounded && !g_pre_tool) {
+        uint64_t avail0 = warm_avail_bytes();
+        if (avail0 > 0) {
+            floor = avail0 - avail0 / 4;   // spend at most 25% of starting headroom on upfront prewarm
+            if (avail0 > (1ull << 30) && floor < (1ull << 30)) floor = 1ull << 30;
+        }
+    }
+    atomic_store(&g_warm_avail_floor, floor);
+}
+static int warm_budget_exceeded(void) {
+    if (atomic_load_explicit(&g_warm_budget_stop, memory_order_relaxed)) return 1;
+    if (!atomic_load_explicit(&g_warm_budget_active, memory_order_relaxed)) return 0;
+    if (atomic_load(&g_mp_n[1]) + atomic_load(&g_mp_n[2]) > atomic_load(&g_warm_mp0)) {
+        int expected = 0;
+        if (atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 1))
+            MLOG("pipeline prewarm: stopping early on OS memory pressure (%ld lines done)", (long)atomic_load(&g_warm_done));
+        return 1;
+    }
+    uint64_t floor = atomic_load_explicit(&g_warm_avail_floor, memory_order_relaxed);
+    if (floor) {
+        uint64_t avail = warm_avail_bytes();
+        if (avail && avail < floor) {
+            int expected = 0;
+            if (atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 2))
+                MLOG("pipeline prewarm: stopping early at %llu MB memory headroom (floor %llu MB, %ld lines done)",
+                     (unsigned long long)(avail >> 20), (unsigned long long)(floor >> 20), (long)atomic_load(&g_warm_done));
+            return 1;
+        }
+    }
+    return 0;
+}
 static void warm_load_begin(void) {
     g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
+    atomic_store(&g_warm_done, 0);
+    atomic_store(&g_warm_capped, 0); atomic_store(&g_warm_budget_stop, 0);
+    atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
 }
-static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
 // A prewarm list may name shaders of another version of the game: the bundled list of the version the profile was brought up on, packed with another version (the NSP script's
 // derived profile: Hollow Knight: Silksong's 1.0.30000 list named 16 shaders its base game 1.0.27776 does not have), or a device's pso_user.tsv kept across a game update.
 // A line with a key the shader map does not have is dropped quietly (the keys are counted in the "prewarm done" line); the game never draws with it
@@ -15037,59 +15113,73 @@ static void warm_enqueue(WarmItem *item) {
     atomic_store_explicit(&g_warm_ready, 1, memory_order_release);
     os_unfair_lock_unlock(&g_warm_lock);
 }
-// The lists' lines as tasks; *lines: the lines they hold
-static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
+// The lists' lines as tasks; *lines: the lines they hold. max_lines > 0 caps total accepted rows (recording skipped count in *skipped and g_warm_capped).
+static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array]; NSMutableDictionary<NSString *, WarmTask *> *pairs = [NSMutableDictionary dictionary];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0;
+    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
+    int capped = 0;
     for (NSString *path in paths) {
-        NSString *txt = pso_manifest_read(path);
-        if (!txt) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
-        { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
-          MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
-        for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
-            if (!line.length || [line hasPrefix:@"#"] || [seen containsObject:line]) continue;
-            [seen addObject:line];
-            NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
-            WarmTask *t = nil;
-            if ([c[0] isEqualToString:@"C"] && c.count >= 2) {
-                if (!c[1].length || warm_stale(c[1], stale)) continue;
-                if (stage_of(warm_map_stage(c[1])) != 5) continue;
-                t = [WarmTask new]; t->kind = 2; t->key = c[1]; t->stage = 5; [tasks addObject:t];
-            } else if ([c[0] isEqualToString:@"R"] && c.count >= 2) {
-                pso_skey sk; if (pso_skey_parse(c[1].UTF8String, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt)) continue;
-                NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk]; if ([seen_k containsObject:kd]) continue;
-                [seen_k addObject:kd];
-                NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
-                if (!vkey.length || warm_stale_vs(vkey, sk.vs_stage, stale) || (fkey.length && warm_stale(fkey, stale))) continue;
-                NSString *pk = [NSString stringWithFormat:@"%@|%@", vkey, fkey];
-                t = pairs[pk];
-                if (!t) { t = [WarmTask new]; t->kind = 1; t->vkey = vkey; t->fkey = fkey; t->rs = [NSMutableArray array]; pairs[pk] = t; [tasks addObject:t]; }
-                [t->rs addObject:kd];
-            } else if ([c[0] isEqualToString:@"M"] && c.count == 3) {
-                pso_skey sk; if (pso_mesh_skey_parse(c[2].UTF8String, &sk)) continue;
-                NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
-                NSString *tkey = [c[1] isEqualToString:@"-"] ? nil : c[1];
-                if (!vkey.length || warm_stale(vkey, stale) || (fkey.length && warm_stale(fkey, stale)) ||
-                    (tkey && (!tkey.length || warm_stale(tkey, stale)))) continue;
-                // warm_shader caches by name, so reject a mismatched stage before it can publish a shader.
-                if (![warm_map_stage(vkey) isEqualToString:@"mesh"] ||
-                    (fkey.length && ![warm_map_stage(fkey) isEqualToString:@"pixel"]) ||
-                    (tkey && ![warm_map_stage(tkey) isEqualToString:@"task"])) continue;
-                NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk];
-                NSMutableSet<NSData *> *seen_for_task = seen_mesh[c[1]];   // The same mesh state with a different task shader is a different pipeline.
-                if (!seen_for_task) { seen_for_task = [NSMutableSet set]; seen_mesh[c[1]] = seen_for_task; }
-                if ([seen_for_task containsObject:kd]) continue;
-                [seen_for_task addObject:kd];
-                t = [WarmTask new]; t->kind = 3; t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
-                t->rs = [NSMutableArray arrayWithObject:kd];
-                [tasks addObject:t];
-            } else continue;
-            n++;
+        if (capped) break;
+        @autoreleasepool {
+            NSString *txt = pso_manifest_read(path);
+            if (!txt) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
+            { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
+              MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
+            for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
+                if (!line.length || [line hasPrefix:@"#"]) continue;
+                if (capped) { drop++; continue; }
+                if ([seen containsObject:line]) continue;
+                [seen addObject:line];
+                NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+                WarmTask *t = nil;
+                if ([c[0] isEqualToString:@"C"] && c.count >= 2) {
+                    if (!c[1].length || warm_stale(c[1], stale)) continue;
+                    if (stage_of(warm_map_stage(c[1])) != 5) continue;
+                    if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
+                    t = [WarmTask new]; t->kind = 2; t->key = c[1]; t->stage = 5; [tasks addObject:t];
+                } else if ([c[0] isEqualToString:@"R"] && c.count >= 2) {
+                    pso_skey sk; if (pso_skey_parse(c[1].UTF8String, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt)) continue;
+                    NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk]; if ([seen_k containsObject:kd]) continue;
+                    [seen_k addObject:kd];
+                    NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
+                    if (!vkey.length || warm_stale_vs(vkey, sk.vs_stage, stale) || (fkey.length && warm_stale(fkey, stale))) continue;
+                    if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
+                    NSString *pk = [NSString stringWithFormat:@"%@|%@", vkey, fkey];
+                    t = pairs[pk];
+                    if (!t) { t = [WarmTask new]; t->kind = 1; t->vkey = vkey; t->fkey = fkey; t->rs = [NSMutableArray array]; pairs[pk] = t; [tasks addObject:t]; }
+                    [t->rs addObject:kd];
+                } else if ([c[0] isEqualToString:@"M"] && c.count == 3) {
+                    pso_skey sk; if (pso_mesh_skey_parse(c[2].UTF8String, &sk)) continue;
+                    NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
+                    NSString *tkey = [c[1] isEqualToString:@"-"] ? nil : c[1];
+                    if (!vkey.length || warm_stale(vkey, stale) || (fkey.length && warm_stale(fkey, stale)) ||
+                        (tkey && (!tkey.length || warm_stale(tkey, stale)))) continue;
+                    // warm_shader caches by name, so reject a mismatched stage before it can publish a shader.
+                    if (![warm_map_stage(vkey) isEqualToString:@"mesh"] ||
+                        (fkey.length && ![warm_map_stage(fkey) isEqualToString:@"pixel"]) ||
+                        (tkey && ![warm_map_stage(tkey) isEqualToString:@"task"])) continue;
+                    NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk];
+                    NSMutableSet<NSData *> *seen_for_task = seen_mesh[c[1]];   // The same mesh state with a different task shader is a different pipeline.
+                    if (!seen_for_task) { seen_for_task = [NSMutableSet set]; seen_mesh[c[1]] = seen_for_task; }
+                    if ([seen_for_task containsObject:kd]) continue;
+                    [seen_for_task addObject:kd];
+                    if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
+                    t = [WarmTask new]; t->kind = 3; t->vkey = vkey; t->fkey = fkey; t->tkey = tkey;
+                    t->rs = [NSMutableArray arrayWithObject:kd];
+                    [tasks addObject:t];
+                } else continue;
+                n++;
+            }
         }
     }
+    atomic_store(&g_warm_capped, capped);
+    if (skipped) *skipped = drop;
     *lines = n; return tasks;
+}
+static NSArray<WarmTask *> *warm_parse(NSArray<NSString *> *paths, long *lines) {
+    return warm_parse_cap(paths, 0, lines, NULL);
 }
 static void warm_task(WarmTask *t) {
     @autoreleasepool {
@@ -15123,7 +15213,7 @@ static void warm_task(WarmTask *t) {
             g_warm_done++; return;
         }
         for (NSData *row in t->rs) {
-            if (atomic_load(&g_warm_stop)) break;
+            if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break;
             [row getBytes:&sk length:sizeof sk];
             if (!vs || (t->fkey.length && !fs)) { g_warm_done++; continue; }
             id<MTLFunction> fsfn = nil;
@@ -15145,7 +15235,8 @@ static void warm_task(WarmTask *t) {
     }
 }
 static void warm_finish(void) {
-    if (g_warm_rps + g_warm_cps + g_warm_mps) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
+    int partial = atomic_load(&g_warm_capped) || atomic_load(&g_warm_budget_stop);
+    if ((g_warm_rps + g_warm_cps + g_warm_mps) && !partial) { atomic_store(&g_sweep_warm, 1); arch_sweep(); }   // the lists asked for their pipelines: the files none was taken from go
     MLOG("pipeline prewarm done: shaders %llu / render pipelines %llu (specialized fragment skipped %llu) / compute pipelines %llu, background time %.1f ms; shader keys not in the shader map (another game version) %llu",
          (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_skip_fz, (unsigned long long)g_warm_cps, (bp_now() - g_warm_t0) / 1e6, (unsigned long long)g_warm_skip_stale);
     if (g_warm_mps) MLOG("pipeline prewarm: %llu native task / mesh pipelines; so far %llu taken from the pipeline archive, %llu built and captured for it, %llu built without it",
@@ -15207,7 +15298,7 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     __block _Atomic long next = 0;
     dispatch_group_t g = dispatch_group_create();
     for (int w = 0; w < workers; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
-        for (;;) { long i = atomic_fetch_add(&next, 1); if (i >= n || atomic_load(&g_warm_stop)) break; warm_task(tasks[(NSUInteger)i]); }
+        for (;;) { long i = atomic_fetch_add(&next, 1); if (i >= n || atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(tasks[(NSUInteger)i]); }
     });
     int shown = 0;
     while (dispatch_group_wait(g, dispatch_time(DISPATCH_TIME_NOW, 50 * (int64_t)NSEC_PER_MSEC))) {
@@ -15220,9 +15311,12 @@ static void warm_prepare(NSArray<WarmTask *> *tasks, long lines) {
     if (shown) front_progress(NULL, lines, lines);
     char again[64] = "";   // only a compacting start captures bases again
     if (g_compact_enabled) snprintf(again, sizeof again, " (%d of them captured again for the compaction)", (int)g_compact_bases);
-    MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen %s; "
+    long done = atomic_load(&g_warm_done);
+    char stopped[64] = "";
+    if (atomic_load(&g_warm_budget_stop)) snprintf(stopped, sizeof stopped, " (stopped early at %ld of %ld lines)", done, lines);
+    MLOG("pipeline prepare: %ld lines (%llu shaders, %llu render pipelines, %llu compute pipelines) in %.2f s on %d workers before the first frame, progress screen %s%s; "
          "bases %llu compiled, %llu from the archive%s, %llu reused; %llu specializations",
-         lines, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, shown ? "shown" : "not shown",
+         done, (unsigned long long)g_warm_shaders, (unsigned long long)g_warm_rps, (unsigned long long)g_warm_cps, (bp_now() - t0) / 1e9, workers, shown ? "shown" : "not shown", stopped,
          (unsigned long long)(g_pb_built - built0), (unsigned long long)(g_pb_archived - arch0), again, (unsigned long long)(g_pb_reused - reused0), (unsigned long long)(g_pb_spec - spec0));
 }
 // Opens newly written prebuild files (p*.mtl4a) into g_arch_ix / g_arch4p before frame 0, so the session that just ran prepare_prebuild() finds those pulling bases without waiting
@@ -15353,12 +15447,17 @@ static NSArray<NSString *> *warm_paths(const char *e) {
     // pipeline archive never compacted (Donkey Kong Bananza: 2,132 lines unread, 88 archive files opened in 7 s)
     int has_seed = seed && [NSFileManager.defaultManager fileExistsAtPath:seed];
     int has_dl = dl && (!seed || ![dl isEqualToString:seed]) && [NSFileManager.defaultManager fileExistsAtPath:dl];
+    NSString *user = pso_user_path();
+    int has_user = user && [NSFileManager.defaultManager fileExistsAtPath:user];
+    // When prewarm is bounded (iOS default or DM_PSO_WARM_MAX > 0), prioritize this device's pso_user.tsv before
+    // whole-game community manifests so the player's active areas warm first within the budget.
+    int user_first = !TARGET_OS_OSX || warm_max_lines(e) > 0;
+    if (user_first && has_user) [all addObject:user];
     if (has_seed) [all addObject:seed];
     if (has_dl) [all addObject:dl];
     if (!has_seed && !has_dl) MLOG("pipeline prewarm: no bundled seed list: %s", seed ? seed.UTF8String : "(no shader map)");
-    NSString *user = pso_user_path();
-    if (user && [NSFileManager.defaultManager fileExistsAtPath:user]) [all addObject:user];
-    else MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");
+    if (!user_first && has_user) [all addObject:user];
+    if (!has_user) MLOG("pipeline prewarm: this device's user list %s%s", user ? "does not exist yet: " : "has no path (neither DM_PSO_USER nor DM_SAVE is set)", user ? user.UTF8String : "");
     return all.count ? all : nil;
 }
 // The prewarm lists' pipelines, captured into the archive and nothing kept: the lines a prepare step builds before the first frame (warm_parse, warm_task: the same decode, the same
@@ -15487,14 +15586,19 @@ int mtl_pso_prebuild_tool(void) {
 }
 static void warm_start(void) {
     if (g_warm_started++) return;
-    NSArray<NSString *> *paths = warm_paths(getenv("DM_PSO_MANIFEST"));
+    const char *manifest_env = getenv("DM_PSO_MANIFEST");
+    NSArray<NSString *> *paths = warm_paths(manifest_env);
     if (!paths) return;
     warm_load_begin();
     pso4_init();   // the pipeline archive opens before the prewarm builds from it
     g_warm_t0 = bp_now();
+    long cap = warm_max_lines(manifest_env);
+    warm_budget_begin(cap > 0);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
-        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
+        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
+        if (skipped || atomic_load(&g_warm_capped))
+            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables)", lines, skipped);
         if (lines) warm_prepare(tasks, lines);
         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
         if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
@@ -15506,7 +15610,10 @@ static void warm_start(void) {
     dispatch_queue_t q = dispatch_queue_create("dm.nvn.pso-warm", attr);
     atomic_store(&g_warm_bg, 1);
     dispatch_async(q, ^{ @autoreleasepool {
-        long lines = 0; for (WarmTask *t in warm_parse(paths, &lines)) { if (atomic_load(&g_warm_stop)) return; warm_task(t); }
+        long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
+        if (skipped || atomic_load(&g_warm_capped))
+            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables)", lines, skipped);
+        for (WarmTask *t in tasks) { if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
     } });
 }
@@ -22147,7 +22254,25 @@ static dispatch_queue_t progpf_queue(void) {
 // takes them (warm_claim) instead of its first draw loading each on the submit thread: in Donkey Kong Bananza a level's first frames loaded 3 to 7 libraries there, 20-90 ms
 // with the drive idle and up to 4 s with it busy. A draw that comes before its library has loaded loads it itself, as before. DM_NVN_PREFETCH=0 turns it off
 static _Atomic uint64_t g_progpf_loaded;
-static int prefetch_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PREFETCH"); v = !(e && !strcmp(e, "0")); } return v; }
+static _Atomic int g_progpf_on = -1;
+// Default on only when shader libraries borrow reclaimable file mappings (macOS, or DM_MSL_LIB_COPY=0). When libraries
+// are copied into malloc (iOS default, #2965), eager program-creation prefetch loads thousands of never-drawn shaders
+// into permanent dirty memory (#3561); DM_NVN_PREFETCH=1/0 overrides explicitly.
+static int prefetch_on(void) {
+    int v = atomic_load_explicit(&g_progpf_on, memory_order_relaxed);
+    if (v < 0) {
+        const char *e = getenv("DM_NVN_PREFETCH");
+        v = e && *e ? strcmp(e, "0") != 0 : lib_borrow();
+        int expected = -1;
+        if (atomic_compare_exchange_strong_explicit(&g_progpf_on, &expected, v, memory_order_relaxed, memory_order_relaxed)) {
+            if (!v && !(e && *e))
+                MLOG("shader prefetch at program creation: off while shader libraries are copied into memory (DM_NVN_PREFETCH=1 turns it on)");
+        } else {
+            v = expected;
+        }
+    }
+    return v;
+}
 void mtl_prog_prefetch(const prog_t *cp) {
     prog_t *p = (prog_t *)cp;
     if (!g_dev) return;

@@ -239,7 +239,7 @@ DM_NVN_POOL_FIRST	diagnostic	`1` logs every first read through the pool table of
 DM_NVN_POOL_MARK_SKIP	switch	`0` keeps the bindless texture-pool read-tracking bitmap atomic in every pipeline (`dm_pool_mark_off = false`); by default (`1`) steady-state frames compile out `dm_pool_mark` via `DMSH_POOL_MARK_FC` while keeping startup, streaming bursts, periodic 1-in-30 probes, and pre-`tu_pass` probes marked, restoring Apple Silicon TBDR hidden surface removal and hardware early-Z on pool fragments; `ab` alternates with `DM_AB`
 DM_NVN_POOL_STANDIN	switch	`0` leaves the dummy (reads 0) in the pool tables for a texture the walk does not make, as before; by default, once the walk's budget is full, such a texture holds a stand-in until a shader reads its ID: its own smallest levels, or its last level cut down to every n-th block, so the first read draws the texture's colours coarse for one frame instead of black (Ocarina of Time's cliff beside the castle town wall dark for one frame when the game streams a sharper texture into it, issue #1969)
 DM_NVN_PREDICT	switch	`0` turns off the parallel precompile look-ahead: a pipeline miss compiles only the pipeline it needs
-DM_NVN_PREFETCH	switch	`0` turns off loading a program's shader libraries in the background when the game makes it (`nvnProgramSetShaders`); they load at its first draw instead
+DM_NVN_PREFETCH	switch	`0` turns off loading a program's shader libraries in the background when the game makes it (`nvnProgramSetShaders`), `1` forces it on; defaults on when borrowing file mappings (macOS) and off when shader libraries are copied into memory (iOS default)
 DM_NVN_PRESENT_FINISH	diagnostic	`=1` makes each present return once the GPU has run the frame, so the game never runs ahead of the GPU
 DM_NVN_PROF	diagnostic	`=1` wraps the implemented NVN functions in a timing wrapper and collects the time each takes during recording
 DM_NVN_PROGTRACE	diagnostic	`=<vertex keys,...>` logs matching ProgramSetShaders calls and their guest backtraces
@@ -390,6 +390,7 @@ DM_PSO_PULL_ALL	diagnostic	`=1`: every draw that has a pulling pipeline draws wi
 DM_PSO_RECORD	path	`=<file>`: appends the shaders and pipelines used in the run to that file, for re-recording the prewarm manifest
 DM_PSO_USER	path	The per-device list of shaders and pipelines built on the spot (default: `pso_user.tsv` in the parent of `DM_SAVE`)
 DM_PSO_WAITLOG	diagnostic	`=1` logs each draw that waited more than 20 ms for its pipeline, with its shader pair and why no stand-in served it
+DM_PSO_WARM_MAX	switch	`=<n>`: maximum prewarm manifest rows prepared upfront (`0` = unbounded; defaults to `0` on macOS, offline prebuild, and explicit `DM_PSO_MANIFEST=<path>`, and `6000` on iOS with `pso_user.tsv` prioritized first and early stop on memory pressure or low headroom)
 DM_PYTHON	path	`=<python executable>`: Python executable for `build_ipa.sh` and `dm/host/Makefile` (the NSP script sets it to its own Python; defaults to `python3` on `PATH`; `FONT_PY` still overrides it for `make_shared_fonts.py`)
 DM_QOS_EDGES	switch	`=e1,e2`: the Switch priority edges of `DM_QOS_MAP` (default `44,59`)
 DM_QOS_MAP	switch	`=1` maps guest thread priority to QoS class: ≤ 44 user-interactive, 45–59 user-initiated, the rest utility (off by default: every guest thread runs user-interactive)

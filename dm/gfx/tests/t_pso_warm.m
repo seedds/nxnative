@@ -390,6 +390,42 @@ static void geometry_reader(NSString *dir) {
     g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
 }
 
+static void budget_stop_case(NSString *dir) {
+    nvn_hm_clear(&g_pso, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
+    warm_load_begin();
+    g_warm_rps = g_warm_claim_rps = 0; atomic_store(&g_warm_ready, 0); atomic_store(&g_sweep_warm, 0);
+    pso_key k0 = {0}, k1 = {0};
+    k0.cfmt[0] = MTLPixelFormatRGBA8Unorm; k0.samples = 1; k0.chmask = 15;
+    k1 = k0; k1.chmask = 3;
+    NSString *manifest = [dir stringByAppendingPathComponent:@"budget.tsv"];
+    NSString *text = [NSString stringWithFormat:@"%@%@", row(&k0, 0), row(&k1, 0)];
+    EXPECT("budget manifest written", 1, [text writeToFile:manifest atomically:YES encoding:NSUTF8StringEncoding error:nil]);
+    long lines = 0, skipped = 0;
+    NSArray<WarmTask *> *tasks = warm_parse_cap(@[manifest], 1, &lines, &skipped);
+    EXPECT("budget parse keeps 1 row and skips 1", 1, lines == 1 && skipped == 1 && atomic_load(&g_warm_capped) == 1);
+    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    warm_prepare(tasks, lines);
+    warm_finish();
+    EXPECT("capped prepare builds only 1 pipeline", 1, g_warm_rps);
+    EXPECT("capped prepare does not trigger archive sweep", 0, atomic_load(&g_sweep_warm));
+
+    // Stopping on OS memory pressure before workers begin builds 0 pipelines and skips archive sweep.
+    nvn_hm_clear(&g_pso, hm_rel); g_shcache = nil; g_warm_items = [NSMutableArray array];
+    warm_load_begin();
+    g_warm_rps = 0; atomic_store(&g_sweep_warm, 0);
+    tasks = warm_parse_cap(@[manifest], 0, &lines, &skipped);
+    EXPECT("uncapped budget manifest has 2 rows", 2, lines);
+    warm_budget_begin(1);
+    atomic_fetch_add(&g_mp_n[1], 1);
+    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    warm_prepare(tasks, lines);
+    warm_finish();
+    EXPECT("memory pressure stops prepare before compiling", 0, g_warm_rps);
+    EXPECT("pressure-stopped prepare sets budget stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+    EXPECT("pressure-stopped prepare does not trigger archive sweep", 0, atomic_load(&g_sweep_warm));
+    g_shcache = nil; nvn_hm_clear(&g_pso, hm_rel);
+}
+
 int main(void) { @autoreleasepool {
     alarm(60);   // A regression in owner/waiter progress must fail rather than hang the suite.
     setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_NVN_PREDICT", "0", 1);
@@ -403,6 +439,7 @@ int main(void) { @autoreleasepool {
     scenario(@(dir), 0); scenario(@(dir), 1);
     native_mesh(@(dir));
     geometry_reader(@(dir));
+    budget_stop_case(@(dir));
     const char *mode = getenv("DM_PSO_MTL4");
     if (mode) EXPECT("requested compiler path selected", strcmp(mode, "0") != 0, g_comp4 != nil);
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];

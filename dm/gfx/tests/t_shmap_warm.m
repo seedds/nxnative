@@ -28,6 +28,9 @@ static int g_checks, g_failed;
     g_failed += w_ != g_; \
 } while (0)
 
+static uint64_t g_test_avail_bytes;
+static uint64_t test_avail_bytes(void) { return g_test_avail_bytes; }
+
 static void put(NSString *dir, NSString *name, NSString *text) {
     if (![text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]) { printf("cannot write %s\n", name.UTF8String); exit(2); }
 }
@@ -180,6 +183,117 @@ int main(void) { @autoreleasepool {
     NSString *dl_user_out = [NSString stringWithContentsOfFile:dl_user encoding:NSUTF8StringEncoding error:nil];
     EXPECT_EQ("pso_user_record deduplicates against the downloaded manifest without a shader map path", 1, [dl_user_out isEqualToString:@"C\t6666666666666666_b\n"]);
     unsetenv("DM_SAVE");
+
+    // Bounded prewarm (DM_PSO_WARM_MAX): user-first ordering, row capping, pso_user_record promotion of skipped seed rows, headroom/pressure budget, and prefetch default
+    g_shmap_path = [dir stringByAppendingPathComponent:@"shader_map.tsv"];
+    g_shmap[@"4444444444444444"] = @"compute";
+    g_shmap[@"6666666666666666"] = @"compute";
+    g_shmap[@"7777777777777777"] = @"compute";
+    g_shmap[@"8888888888888888"] = @"compute";
+    unsetenv("DM_PSO_WARM_MAX");
+    EXPECT_EQ("warm_max_lines defaults unbounded on macOS", 0, warm_max_lines(NULL));
+    setenv("DM_PSO_WARM_MAX", "3", 1);
+    EXPECT_EQ("warm_max_lines reads DM_PSO_WARM_MAX", 3, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines respects explicit DM_PSO_WARM_MAX with explicit manifest", 3, warm_max_lines("/tmp/explicit.tsv"));
+    g_pre_tool = 1;
+    EXPECT_EQ("warm_max_lines stays unbounded for offline prebuild tool", 0, warm_max_lines(NULL));
+    g_pre_tool = 0;
+    setenv("DM_PSO_WARM_MAX", "0", 1);
+    EXPECT_EQ("warm_max_lines=0 disables cap", 0, warm_max_lines(NULL));
+    setenv("DM_PSO_WARM_MAX", "bogus", 1);
+    EXPECT_EQ("warm_max_lines ignores non-numeric values", 0, warm_max_lines(NULL));
+
+    put(dir, @"pso_manifest.tsv", @"# seed\nC\t3333333333333333_b\nC\t5555555555555555_b\nC\t7777777777777777_b\nC\t8888888888888888_b\n");
+    put(dir, @"pso_user.tsv", @"C\t4444444444444444_b\nC\t6666666666666666_b\n");
+    setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+    setenv("DM_PSO_WARM_MAX", "3", 1);
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
+
+    long cap_lines = 0, cap_skipped = 0;
+    NSArray<WarmTask *> *cap_tasks = warm_parse_cap(wp, 3, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse_cap keeps 3 rows across user then seed", 3, cap_lines);
+    EXPECT_EQ("warm_parse_cap reports 3 skipped rows", 3, cap_skipped);
+    EXPECT_EQ("warm_parse_cap sets g_warm_capped", 1, atomic_load(&g_warm_capped));
+    EXPECT_EQ("warm_parse_cap prioritizes both user rows before first seed row", 1,
+              cap_tasks.count == 3 &&
+              [cap_tasks[0]->key isEqualToString:@"4444444444444444_b"] &&
+              [cap_tasks[1]->key isEqualToString:@"6666666666666666_b"] &&
+              [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
+
+    // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
+    pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
+              [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
+
+    // Exact fit does not mark g_warm_capped.
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[user_tsv], 3, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse_cap exact fit keeps all 3 rows", 3, cap_lines);
+    EXPECT_EQ("warm_parse_cap exact fit skips 0 rows", 0, cap_skipped);
+    EXPECT_EQ("warm_parse_cap exact fit clears g_warm_capped", 0, atomic_load(&g_warm_capped));
+    unsetenv("DM_PSO_WARM_MAX");
+
+    // Memory headroom and OS pressure budget checks
+    g_warm_avail_fn = test_avail_bytes;
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin reserves 75% headroom floor for 4 GiB", (long long)(3ull << 30), (long long)atomic_load(&g_warm_avail_floor));
+    g_test_avail_bytes = (3ull << 30) + (64ull << 20);
+    EXPECT_EQ("warm_budget_exceeded allows above floor", 0, warm_budget_exceeded());
+    g_test_avail_bytes = (3ull << 30) - (1ull << 20);
+    EXPECT_EQ("warm_budget_exceeded trips below floor", 1, warm_budget_exceeded());
+    EXPECT_EQ("low headroom records stop reason 2", 2, atomic_load(&g_warm_budget_stop));
+
+    g_test_avail_bytes = 1200ull << 20;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin clamps floor to 1 GiB when avail0 > 1 GiB", (long long)(1ull << 30), (long long)atomic_load(&g_warm_avail_floor));
+    g_test_avail_bytes = 800ull << 20;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
+
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_exceeded clear before pressure event", 0, warm_budget_exceeded());
+    atomic_fetch_add(&g_mp_n[1], 1);
+    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // Real warm_prepare + warm_finish with memory pressure active: stops before building and skips arch_sweep.
+    warm_load_begin();
+    g_warm_rps = g_warm_cps = g_warm_mps = 0; atomic_store(&g_sweep_warm, 0);
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[user_tsv], 0, &cap_lines, &cap_skipped);
+    warm_budget_begin(1);
+    atomic_fetch_add(&g_mp_n[1], 1);
+    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    warm_prepare(cap_tasks, cap_lines);
+    warm_finish();
+    EXPECT_EQ("warm_prepare stops before running tasks under OS memory pressure", 0, atomic_load(&g_warm_done));
+    EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
+    EXPECT_EQ("warm_finish does not trigger arch_sweep after budget stop", 0, atomic_load(&g_sweep_warm));
+
+    warm_budget_begin(0);
+    g_test_avail_bytes = 16ull << 20;
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("unbounded prewarm ignores headroom and pressure stop", 0, warm_budget_exceeded());
+    g_warm_avail_fn = NULL;
+
+    // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
+    unsetenv("DM_NVN_PREFETCH");
+    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("prefetch_on defaults on when borrowing file mappings", 1, prefetch_on());
+    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("prefetch_on defaults off when copying libraries into malloc", 0, prefetch_on());
+    setenv("DM_NVN_PREFETCH", "1", 1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("DM_NVN_PREFETCH=1 overrides copy-mode default", 1, prefetch_on());
+    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
+    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

@@ -1088,6 +1088,14 @@ t_sparse_copy: t_sparse_copy.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_sparse_copy.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 check_t_sparse_copy: RUN_ENV = MTL_DEBUG_LAYER=1
 
+t_framegen120: t_framegen120.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_framegen120.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+.PHONY: check_t_framegen120
+check_t_framegen120: t_framegen120
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_framegen120 off
+	DM_NVN_ENC_THREAD=0 MTL_DEBUG_LAYER=1 ./t_framegen120
+	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_framegen120
+
 # Depth bounds (t_depth_bounds.m): real Apple10+ hardware rejection/pass + encoder-call caching, on and off the encode thread
 t_depth_bounds: t_depth_bounds.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_depth_bounds.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)

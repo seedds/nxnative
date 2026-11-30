@@ -519,7 +519,7 @@ static void au_replace(aout *a, int route) {
 }
 static void aout_free(aout *a) {
     if (a->au) au_dispose(a->au);
-    dispatch_release(a->notify_sem);
+    if (a->notify_sem) dispatch_release(a->notify_sem);
     if (a->rel_sem) dispatch_release(a->rel_sem);
     if (a->dump) fclose(a->dump);
     pthread_mutex_destroy(&a->m); free(a);
@@ -667,6 +667,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
         return 0x699u;
     }
     aout *a = calloc(1, sizeof *a);
+    if (!a) return RES_FAIL;
     const char *mute = getenv("DM_AUDIO_MUTE"); a->mute = mute && atoi(mute);
     pthread_mutex_init(&a->m, NULL); a->event = ev; a->ch = ch; a->dev_ch = ch;
     a->sink_pcm = source == AU_DEVICE_SINK;
@@ -674,12 +675,24 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
     atomic_init(&a->q_head, 0); atomic_init(&a->q_tail, 0); atomic_init(&a->q_played, 0);
     atomic_init(&a->rel_head, 0); atomic_init(&a->rel_tail, 0);
-    atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 1);
+    atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 0);
     atomic_init(&a->notify_pending, 0); atomic_init(&a->notify_armed, 0);
     atomic_init(&a->st_pending, 0);
-    a->notify_sem = dispatch_semaphore_create(0); a->id = atomic_fetch_add(&nopen, 1);
-    pthread_create(&a->notify_th, NULL, event_notify, a);
-    if (ev) hle_bind_system_event(ev, 1);   // Buffer release event: bind a kernel event on the guest thread (auto-clear), afterwards signaled by the audio thread
+    if (ev) {
+        a->notify_sem = dispatch_semaphore_create(0);
+        if (!a->notify_sem) {
+            pthread_mutex_destroy(&a->m); free(a);
+            return RES_FAIL;
+        }
+        atomic_store_explicit(&a->notify_run, 1, memory_order_relaxed);
+        if (pthread_create(&a->notify_th, NULL, event_notify, a)) {
+            dispatch_release(a->notify_sem);
+            pthread_mutex_destroy(&a->m); free(a);
+            return RES_FAIL;
+        }
+        hle_bind_system_event(ev, 1);   // Buffer release event: bind a kernel event on the guest thread (auto-clear), afterwards signaled by the audio thread
+    }
+    a->id = atomic_fetch_add(&nopen, 1);
     char sb[64]; int use_au = real_audio();
     LOG("audio #%d OpenAudioOut %s channels %d %s%s (call site %s)", a->id, name ? name : "(default)", ch, use_au ? "real output" : "silent sink", ev ? "" : ", no release event (the game polls)", site(lr, sb, sizeof sb));
     // The helper finishes (and is joined) before lifecycle/watchdog readers can find this output.
@@ -776,9 +789,11 @@ static void au_close(void *g, void *lr) {
     au_note(ao(g), "Close", lr);
     au_stop_at(g, NULL);
     aout *a = objmap_del(g);
-    atomic_store_explicit(&a->notify_run, 0, memory_order_release);
-    dispatch_semaphore_signal(a->notify_sem);
-    pthread_join(a->notify_th, NULL);
+    if (a->notify_sem) {
+        atomic_store_explicit(&a->notify_run, 0, memory_order_release);
+        dispatch_semaphore_signal(a->notify_sem);
+        pthread_join(a->notify_th, NULL);
+    }
     if (a->dump) { fclose(a->dump); a->dump = NULL; }
     audio_report report;
     pthread_mutex_lock(&g_aos_lock);
@@ -932,7 +947,7 @@ static Result os_open(void *g, void *ev, const int32_t *fmt, int frames, void *l
     pthread_mutex_init(&o->m, NULL); o->ch = ch; o->fmt = f; o->cap = frames; o->state = OS_STOPPED;
     uint8_t param[8] = {0}; *(int32_t *)param = RATE; *(uint16_t *)(param + 4) = (uint16_t)ch;
     Result r = au_open_at(o->key, ev, "OutputStream", param, lr, AU_OUTPUT_STREAM);
-    if (r) { free(o); return r; }
+    if (r) { pthread_mutex_destroy(&o->m); free(o); return r; }
     objmap_put(g, o);
     return RES_OK;
 }

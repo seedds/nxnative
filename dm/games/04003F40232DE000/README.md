@@ -55,3 +55,4 @@ Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covere
 - [Dedicated c1 constants as slices of a bank](../../../docs/reference/frame-rate.md#dedicated-c1-constants-as-slices-of-a-bank): about 10 fps in the first field.
 - [Barrier moves around warp shuffles](../../../docs/reference/shaders.md#barrier-moves-around-warp-shuffles): two pixel shaders left out of the build.
 - [LDC with the bank in its address register (`.IS`)](../../../docs/reference/shaders.md#ldc-with-the-bank-in-its-address-register-is): two shaders left out of the build.
+- [A completed build still needs its original package or NUP](../../../docs/reference/packing.md#a-completed-build-still-needs-its-original-package-or-nup): rebuilding the 43 GB extracted build folder without the 44 GB NUP.

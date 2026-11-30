@@ -1929,7 +1929,25 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+// Whether an Xbox pad is connected (prompts.h picks the game's prompts from it). GameController lists a connected pad a moment after the first ask, so with none listed yet the run loop gets to
+// run for a short while, once, before the answer is no
+static int xbox_pad_connected(void) {
+    NSDate *until = [NSDate dateWithTimeIntervalSinceNow:0.4];
+    do {
+        NSArray<GCController *> *all = GCController.controllers;
+        for (GCController *c in all) if (dm_pad_xbox(c)) return 1;
+        if (all.count) return 0;
+        [NSRunLoop.currentRunLoop runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.02]];
+    } while (until.timeIntervalSinceNow > 0);
+    return 0;
+}
+
 void front_run(void (*guest)(void)) {
+    const char *asked = getenv("DM_BUTTON_PROMPTS"), *dir = getenv("DM_BUTTON_PROMPTS_DIR");
+    if (asked || (dir && *dir)) {   // a game without a prompts folder keeps its own prompts whatever was asked
+        int xbox = dm_prompts_resolve(xbox_pad_connected);
+        LOG("button prompts: %s (DM_BUTTON_PROMPTS %s, folder %s)", xbox ? "Xbox" : "the game's own", asked && *asked ? asked : "auto", dir && *dir ? dir : "none");
+    }
     // Keep the latency-critical activity token alive for the host process, including windowless play.
     static id<NSObject> game_activity;
     if (!game_activity)

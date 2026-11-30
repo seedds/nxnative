@@ -4,7 +4,8 @@
 # and in Contents/Resources what the IPA carries (dm/ios/tools/build_ipa.sh): romfs.img (the RomFS image), control.nacp (the game's control data, which the host finds beside the RomFS: hle_fs.c control_read), msl/<b-chain.img | vk | gl> (the Mac shader libraries, named as in the IPA),
 # aoc/<index>/ (DLC), pso/ (an NVN game's pipeline archive made offline for this Mac's GPU, dm/gfx/tools/pso_offline.py: the launcher hands it to the host as DM_PSO_BUNDLE),
 # and dm/ (the rewritten modules and their rewriter tables, nro.tsv, the profile's shader_map.tsv / pso_manifest.tsv / c1_full.tsv / cb_extent.tsv / shader_pairs.tsv / pso_pairs.tsv, font/, env.txt,
-# launcher.json: the game's launcher settings, dm/games/settings.py, which the settings window and Mac front ends show),
+# launcher.json: the game's launcher settings, dm/games/settings.py, which the settings window and Mac front ends show; xbox_prompts/: a profile's button prompts for an Xbox pad, a RomFS overlay
+# folder its xbox_prompts.py makes from the RomFS image, which the launcher hands to the host as DM_BUTTON_PROMPTS_DIR),
 # plus AppIcon.icns from the game's icon (sips, iconutil) and the Info.plist keys the launcher reads (DMTitleID, DMRomfsMarker, DMLanguage).
 # romfs.img, msl, aoc and pso are links into the signed data bundles in Contents/PlugIns that hold them (see Data bundles below), so that a pack which changes only the host signs in a second.
 # The large folders are APFS clones (cp -c) when the app is on the same APFS volume as the build, so they take no space; plain copies otherwise.
@@ -30,6 +31,7 @@ MSL_FILES = ('*.metallib', '*.json', '*.tsv')   # what the host reads from msl/ 
 TABLES = ('shader_map.tsv', 'c1_full.tsv', 'cb_extent.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv')
 MANIFEST_TABLES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')   # prefer the compressed seed list when both exist
 RUNTIME_TABLES = ('game.tsv', 'shader_facts.tsv', 'bf_want.tsv')
+PROMPTS_TOOL = 'xbox_prompts.py'   # a profile's button-prompt generator: it makes dm/xbox_prompts/ (a RomFS overlay folder) from the RomFS image; the host reads it as DM_BUTTON_PROMPTS_DIR (launcher.c, dm/host/prompts.h)
 PSO_FILES = ('*.mtl4a', '*-prewarm-*.keys', 'prebuilt.tsv', 'rest_pairs.tsv', 'archive.tsv', 'prewarm.tsv')   # what the app takes of pso_offline.py's output folder
 EXE = 'nxnative'   # the launcher's file name (Contents/MacOS/nxnative)
 ICON_SIZES = (16, 32, 128, 256, 512)
@@ -336,7 +338,8 @@ def selected_inputs(a):
     if manifest: tables.append(manifest)
     pairs = Path(a.pso_pairs) if a.pso_pairs and not any(p.name == 'pso_pairs.tsv' for p in tables) else None
     fonts = sorted(p for p in Path(a.font).glob('*.ttf') if not detritus(p.name))
-    files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else [])
+    prompts = Path(a.tables) / PROMPTS_TOOL
+    files = [Path(a.host)] + mods + msls + pso + tables + fonts + ([pairs] if pairs else []) + ([prompts] if prompts.is_file() else [])
     files += [Path(p) for p in (a.env_file, a.settings, a.icon, a.control_nacp) if p]
     for p in files:
         if not p.is_file(): raise SystemExit(f'no input file at {p}')
@@ -523,6 +526,11 @@ def pack(a):
         copy_runtime(runtime_python, runtime, res / 'nvn-compiler')
     if pairs: shutil.copyfile(pairs, dm / 'pso_pairs.tsv')   # the split's copy, for a profile without the table
     if fonts: copy(fonts, dm / 'font', False)
+    prompts = Path(a.tables) / PROMPTS_TOOL
+    if prompts.is_file() and romfs.is_file():   # the game's own Xbox prompts, made from its RomFS (nothing of the game is kept in this repository). A game version the tool does not know leaves the app without them, not unbuilt
+        step('Xbox button prompts')
+        r = subprocess.run([sys.executable, str(prompts), str(romfs), str(dm / 'xbox_prompts')], capture_output=True, text=True)
+        if r.returncode: shutil.rmtree(dm / 'xbox_prompts', ignore_errors=True); print(f'[YELLOW] no Xbox button prompts in the app: {(r.stderr or r.stdout).strip()[-600:]}', flush=True)
     if a.env_file: shutil.copyfile(a.env_file, dm / 'env.txt')
     if a.settings: shutil.copyfile(a.settings, dm / 'launcher.json')
     if a.control_nacp: shutil.copyfile(a.control_nacp, res / 'control.nacp')

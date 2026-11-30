@@ -8,10 +8,17 @@
 #import <GameController/GameController.h>
 #include <stdint.h>
 #include "dm_input.h"
+#include "prompts.h"
 
+// A Nintendo pad's face buttons carry their printed labels, so GameController names them as they are printed; any other pad's by position. With the Xbox prompts (prompts.h) the game draws its A at the
+// bottom, where an Xbox pad's A is: every other pad is then mapped by name too, so the button the prompt shows is the button that does it.
 static inline int dm_pad_labelled(GCController *c) {
     NSString *k = c.productCategory;
-    return [k isEqualToString:@"Switch Pro Controller"] || [k containsString:@"Joy-Con"];
+    return [k isEqualToString:@"Switch Pro Controller"] || [k containsString:@"Joy-Con"] || dm_prompts_xbox();
+}
+// An Xbox pad: GameController's category for it, or a name that says so (a pad of another make that presents itself as one reports it)
+static inline int dm_pad_xbox(GCController *c) {
+    return [c.productCategory isEqualToString:GCProductCategoryXboxOne] || [c.vendorName containsString:@"Xbox"];
 }
 // DM_BTN_A / B / X / Y of the pad's pressed face buttons
 static inline uint64_t dm_pad_face(GCExtendedGamepad *g) {

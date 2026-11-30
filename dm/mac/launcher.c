@@ -203,6 +203,7 @@ int main(int argc, char **argv) {
         setenv("DM_NVN_RUNTIME_SOURCE", "1", 0);
     }
     snprintf(p, sizeof p, "%s/aoc", res); if (!stat(p, &st)) setenv("DM_AOC_DIR", p, 0);
+    snprintf(p, sizeof p, "%s/xbox_prompts", dm); if (!stat(p, &st)) setenv("DM_BUTTON_PROMPTS_DIR", p, 0);   // the game's Xbox button prompts, a RomFS overlay folder the build made (dm/host/prompts.h)
     snprintf(p, sizeof p, "%s/pso", res); if (!stat(p, &st)) setenv("DM_PSO_BUNDLE", p, 0);   // the bases of every shader pair: the first start builds none
     if (*lang) setenv("DM_LANG", lang, 0);
     setenv("DM_WINDOW", "1", 0); setenv("DM_AUDIO", "1", 0);

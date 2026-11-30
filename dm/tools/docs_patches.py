@@ -175,8 +175,7 @@ def build_rows(gs):   # {build ID: [(game, display version, module)]}
 
 
 OTHER_STEP = 0x200000
-OTHER_BASE = 0x8000000   # where the dry run puts a MATCH_FRAME_STEP rule's other functions, 2 MB apart, so their sites read as offsets in them; its patch area starts at 0x6000000,
-                          # within a b's reach (128 MB) of a main's sites below it and of up to forty-eight other functions above
+OTHER_BASE = 0x4000000   # Place matched dependencies 2 MiB apart, within branch reach of the primary function and the patch area.
 
 
 def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of each site a FRAME_STEP function (or a MATCH_FRAME_STEP stub, its function at base) writes, whether it marks a
@@ -184,7 +183,8 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
     def emit(w): pos[0] += 4
     at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
     ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
-                                others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0)
+                                others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0,
+                                unity_qs=(0, 0, 0, 4, 0))
     fn(ctx)
     in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + OTHER_STEP) for label, a in at.items()}
     return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)

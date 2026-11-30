@@ -99,6 +99,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -607,6 +608,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
 
+### Romancing SaGa 3
+
+[Romancing SaGa 3](../../dm/games/0100D0400D27A000/README.md), `0100D0400D27A000`, [patches.py](../../dm/games/0100D0400D27A000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: function identities, instruction sites and caller edges in Switch 1.0.0 and 1.0.2: script and transition timing under the Unity 60 fps target. Scripts, sprites and field movement count 30 Hz game ticks. Fades use a 60 Hz counter. Preserve their cadence while drawing at 60 fps.
+
+- **function-matched stub** (`main` of builds without STUBS): script and transition timing under the Unity 60 fps target: a function of 0x338 bytes, `+0x15c`, `+0x178`, `+0x1b0`, `+0x1f0`, `+0x2a4` in it; native frame targets require the complete correction
+
 ### South Park: The Fractured But Whole
 
 [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md), `01008F2005154000`, [patches.py](../../dm/games/01008F2005154000/patches.py).
@@ -868,6 +877,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 |---|---|---|---|
 | `draw_barriers game` | [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | `game` → `host`, gap | what NVN specifies: a default for every game after `regress.py check` on the games |
 | `enc_thread on` | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | `game` → `host`, gap | what iOS does for every game: a default for every game after `regress.py check` on the games |
+| `fps_target 30` | [Romancing SaGa 3](../../dm/games/0100D0400D27A000/README.md) | `game`, at goal | a choice per game |
 | `game_env DOTNET_GCRegionRange=60000000` | [Absolum](../../dm/games/0100A83022A22000/README.md) | `game`, at goal | measured for the game's regions |
 | `launch_param hex:2d726567696f6e206575202d6c616e20656e202d73656c66726567696f6e204555202d7265736f6c7574696f6e2030202d75707363616c652030202d6c61756e63686572706174682030` | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](../../dm/games/010099801C4FA001/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |
 | `launch_param hex:2d726567696f6e206a70202d6c616e206a70202d73656c66726567696f6e204a50202d7265736f6c7574696f6e2030202d75707363616c652030202d6c61756e63686572706174682030` | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](../../dm/games/0100C6F01C4F8001/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |

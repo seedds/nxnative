@@ -29,6 +29,10 @@ sys_resource	0x0
 # ---- Graphics ----
 depth_mode	zero
 
+# ---- Frame rate ----
+# Keep the stock default. The launcher also offers the experimental 60 fps mode described in README.md.
+fps_target	30
+
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Romancing SaGa 3 shaders

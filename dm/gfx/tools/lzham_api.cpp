@@ -4,7 +4,13 @@
 #include <string.h>
 #include "lzham_decomp.h"
 
-extern "C" int dm_lzham_decompress(
+#ifdef _WIN32
+#define DM_LZHAM_EXPORT __declspec(dllexport)
+#else
+#define DM_LZHAM_EXPORT
+#endif
+
+extern "C" DM_LZHAM_EXPORT int dm_lzham_decompress(
     const uint8_t *src, size_t src_len,
     uint8_t *dst, size_t *dst_len,
     uint32_t dict_size_log2, uint32_t flags)

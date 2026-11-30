@@ -837,6 +837,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** `linear_fit` and `tex_desc` share the 2D size check (16,384 on older supported GPUs, 32,768 from Apple10). An oversized linear texture falls through to the descriptor check and its red line. `t_linear_readback` checks that a buffer view at the device limit succeeds and that one pixel past either dimension is refused.
 - **Found on:** Nintendo Switch Sports 1.5.0 has a 1024×32768 R8 linear glyph cache ([PR #2908](https://github.com/seedds/nxnative/pull/2908)). An M4 Pro on macOS 27.2.1 reproduced the Metal assertion with a buffer view 16,385 rows high.
 
+### Linear textures whose rows overlap
+
+- **Symptom:** Metal aborts while making a buffer-backed texture with `Linear texture: bytesPerRow (3840) must be greater or equal to (5120) bytes`.
+- **Cause:** the game's 1280×720 RGBA8 descriptor puts the next row 3,840 bytes after the start of the current one. The offset and pitch both pass the alignment test, so `linear_fit` offered Metal a view even though each row requires 5,120 bytes.
+- **Fix:** route a pitch shorter than the texel row through the existing linear upload path. Upload and `ReadTexels` keep the guest row starts and bound each read by the texture's storage. Bytes beyond the end of that storage read as zero.
+- **Check:** `t_linear_readback` verifies three overlapping rows through both `ReadTexels` and Metal readback, with a canary after the declared storage.
+- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md).
+
 ### Textures written with `nvnTextureWriteTexels`
 
 - **Symptom:** video frames, or a game's built-in default textures, are all zero.

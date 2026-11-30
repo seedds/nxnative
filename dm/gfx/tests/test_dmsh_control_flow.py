@@ -5,6 +5,8 @@ Needs DMSH_TEST_XLATE (the translator) like the other translator tests."""
 import json, os, re, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
+# unittest imports this module by package name, without adding its sibling directory.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS)); import dmsh_chain   # noqa: E402  (the chain's MSL version)
 from test_dmsh_ldc_offset import code as maxwell_code, mov32i, s2r_tid_x, sts   # noqa: E402

@@ -2,7 +2,8 @@
 // ABI references: Atmosphere-NX socket_types.hpp / socket_errno.hpp; switchbrew/libnx socket.c. Horizon uses the BSD sockaddr (u8 length, u8 family), Linux errno numbers
 // (nn::socket::Errno: EAGAIN 11, as Mario Kart 8 Deluxe's receive loop compares it), O_NONBLOCK 0x800, SOCK_NONBLOCK 0x20000000 and FreeBSD option numbers, some of which Darwin
 // numbers differently (SO_NOSIGPIPE is 0x800 on Horizon, 0x1022 here). Guest structures are always copied field by field, never cast to Darwin's.
-// Name resolution, TLS, LDN and the online services are not part of this transport: they keep hle_net.c's / hle_offline.c's offline answers.
+// Name resolution, LDN and the online services are not part of this transport: they keep hle_net.c's / hle_offline.c's offline answers. TLS (hle_ssl_apple.m) runs over
+// these sockets through dm_net_dup_native and dm_net_close_generation.
 #include "hle.h"
 #include "hle_net.h"
 #include "net_socket.h"
@@ -148,6 +149,24 @@ int dm_net_close(int guest) {
     int fd = g_net[slot].native; g_net[slot].used = 0;
     pthread_mutex_unlock(&g_net_lock);
     // shutdown reaches the socket under every duplicate: a TCP waiter on another thread wakes now rather than at its next slice
+    shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
+    return net_host_result(result, err);
+}
+// nn::ssl's Connection takes a socket the guest connected (SetSocketDescriptor). The TLS layer reads and writes a duplicate of its native descriptor, so a Close on another
+// thread never closes a descriptor TLS is using, and closes the guest's socket at Destroy only while the slot still holds that same socket (its generation), never a reused one
+int dm_net_dup_native(int guest, uint64_t *generation) {
+    net_ref r;
+    if (net_borrow(guest, &r)) return -1;
+    if (generation) *generation = r.generation;
+    return r.fd;
+}
+int dm_net_close_generation(int guest, uint64_t generation) {
+    if (!dm_net_owns(guest)) return net_error(9);
+    int slot = guest - DM_NET_FD_BASE;
+    dm_host_mutex_lock(&g_net_lock);
+    if (!g_net[slot].used || g_net[slot].generation != generation) { pthread_mutex_unlock(&g_net_lock); return net_error(9); }
+    int fd = g_net[slot].native; g_net[slot].used = 0;   // checked and released under one lock: a Close and a reuse on another thread cannot come between
+    pthread_mutex_unlock(&g_net_lock);
     shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
     return net_host_result(result, err);
 }

@@ -299,6 +299,14 @@ $(B)/t_net_loopback: t_net_loopback.c t_net_host_stub.c $(NET_SRC) | $(B)
 run: $(B)/t_net
 $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net.c ../hle_net_backend.c
+# Network-mode TLS (hle_ssl.c, hle_ssl_apple.m) against a local test server (test_ssl_transport.py: an ephemeral CA, openssl and Python's ssl); `offline` checks the answers without DM_NETWORK
+run: ssl
+.PHONY: ssl
+ssl: $(B)/t_ssl
+	$(B)/t_ssl offline $(QUIET)
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
+$(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_ssl_apple.m -framework Foundation -framework Security
 
 $(B)/t_pctl: t_pctl.c ../hle_misc.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_pctl.c
@@ -537,7 +545,7 @@ asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
 TSAN_T = t_audio t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_ue_heap_span
-TSAN_T += t_net_eventfd t_net_loopback t_net t_account
+TSAN_T += t_net_eventfd t_net_loopback t_net t_ssl t_account
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
@@ -546,6 +554,8 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
+	$(B)/t_ssl offline
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_audio
 	$(B)/t_audio_stats
 	$(B)/t_audio_device

@@ -23,5 +23,9 @@ long dm_net_recv(int fd, void *buf, unsigned long len, int flags, void *addr, un
 long dm_net_send(int fd, const void *buf, unsigned long len, int flags, const void *addr, unsigned addrlen);
 // Readiness of network descriptors only: entries outside this transport's range are left untouched (revents 0); the caller merges offline ones
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
+// TLS (hle_ssl_apple.m): a duplicate of the socket's native descriptor that the caller closes, and the slot's generation; -1 with EBADF for a descriptor not open here.
+// dm_net_close_generation closes the guest's socket only while its slot still holds that generation (EBADF once the guest closed it, or the slot was reused)
+int dm_net_dup_native(int fd, uint64_t *generation);
+int dm_net_close_generation(int fd, uint64_t generation);
 // nifm: the IPv4 address and mask of the first up, running, broadcast-capable non-loopback interface. 0 on success
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask);

@@ -16,6 +16,7 @@ import struct
 import sys
 import tempfile
 from types import SimpleNamespace
+from typing import Any
 import unittest
 from unittest.mock import patch
 
@@ -98,6 +99,18 @@ class Matching(unittest.TestCase):
                 changed = bytearray(self.original); struct.pack_into('<I', changed, off, word)
                 with self.assertRaisesRegex(MatchError, '0 matching'):
                     Image(changed, 0x2000).match(self.rule)
+
+    def test_data_check_can_reject_matching_code(self):
+        def check(module, start):
+            self.assertEqual(start, 0x100)
+            if module.image[0x2200] != 1:
+                raise MatchError('unexpected data')
+
+        rule = dict(self.rule, check=check)
+        with self.assertRaisesRegex(MatchError, 'unexpected data'):
+            Image(self.original, 0x2000).match(rule)
+        self.original[0x2200] = 1
+        self.assertEqual(Image(self.original, 0x2000).match(rule)[0][0], 0x108)
 
     def test_call_redirected_to_different_function(self):
         changed = image({0x100: caller(0x100, 0x600), 0x500: [0xd2800020, RET], 0x600: [0xd2800040, RET]})
@@ -220,6 +233,82 @@ class Matching(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'one frame step'): locate_stub(moved, 0x2000, [stub, dict(stub, name='other')], messages.append)
         with self.assertRaisesRegex(ValueError, 'stub'): locate_stub(moved, 0x2000, [dict(stub, stub=None)], messages.append)
         with self.assertRaisesRegex(ValueError, 'name, size'): locate_stub(moved, 0x2000, [dict(stub, cuts=[])], messages.append)
+
+    def test_frame_step_alternative_implementations_resolve_only_their_own_others(self):
+        # Multiple same-name implementations (e.g. two game builds): only the matched one's others are located, with no red lines for the other build's extras; none or two matches fail closed
+        from nso_match import locate_stub
+        alt_words = [ADRP(8, 0x900, 0x2980), ADDI(8, 8, 0x980), NOP, MOV, B(0x910, 0x1200) | 0x80000000, 0x54000040, NOP, RET]
+        v1 = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET], 0x1400: [0xd2800060, RET]})
+        v0 = image({0x900: alt_words, 0x1200: [0xd2800020, RET]})
+        p1, p0 = Image(v1, 0x2000), Image(v0, 0x2000)
+        leaf, extra = p1.fingerprint(0x1200), p1.fingerprint(0x1400)
+        r1 = dict(name='step', size=28, fingerprints=[p1.fingerprint(0x800)], stub=lambda ctx: None,
+                  others={'leaf': dict(size=8, fingerprints=[leaf]), 'extra': dict(size=8, fingerprints=[extra])})
+        r0 = dict(name='step', size=32, fingerprints=[p0.fingerprint(0x900)], stub=lambda ctx: None,
+                  others={'leaf': dict(size=8, fingerprints=[leaf])})
+        for img, want_rule, want_start, want_others in (
+            (v1, r1, 0x800, {'leaf': 0x1200, 'extra': 0x1400}),
+            (v0, r0, 0x900, {'leaf': 0x1200}),
+        ):
+            messages = []
+            self.assertEqual(locate_stub(img, 0x2000, [r1, r0], messages.append), (want_rule, want_start, want_others, None))
+            self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        for img, why in (
+            (image({0x100: [RET]}), '0 matching'),
+            (image({0x800: caller(0x800, 0x1200, 0x2980), 0x900: alt_words, 0x1200: [0xd2800020, RET]}), '2 implementations match'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [r1, r0], messages.append))
+            self.assertTrue(messages[0].startswith('[RED] frame step') and why in messages[0], messages)
+
+    def test_stub_rule_supports_called_by(self):
+        # MATCH_STUBS / MATCH_FRAME_STEP: called_by disambiguates an identical short callee across relocations, with optional others
+        from nso_match import locate_stub
+        leaf = [0x52800020, RET]
+        wait = [0x52800080, RET]
+        original = image({0x100: caller(0x100, 0x500), 0x500: leaf, 0x600: leaf, 0x700: wait})
+        parsed = Image(original, 0x2000)
+        caller_rule = dict(size=28, fingerprints=[parsed.fingerprint(0x100)], call=12)
+        rule = dict(
+            name='wake', size=8, fingerprints=[parsed.fingerprint(0x500)], stub=lambda ctx: None,
+            called_by=caller_rule,
+            others={'wait': dict(size=8, fingerprints=[parsed.fingerprint(0x700)])},
+        )
+        moved = image({0x800: caller(0x800, 0x1200), 0x1200: leaf, 0x1400: leaf, 0x1600: wait})
+        messages = []
+        self.assertEqual(locate_stub(moved, 0x2000, [rule], messages.append), (rule, 0x1200, {'wait': 0x1600}, None))
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        # Changing the callee invalidates the caller match and installs nothing.
+        struct.pack_into('<I', moved, 0x1200, 0x52800040)
+        messages = []
+        self.assertIsNone(locate_stub(moved, 0x2000, [rule], messages.append))
+        self.assertTrue(messages[0].startswith('[RED] '), messages)
+        for bad in (dict(rule, called_by=dict(size=28)), dict(rule, called_by=dict(caller_rule, call=28))):
+            with self.assertRaises(ValueError): locate_stub(original, 0x2000, [bad], messages.append)
+
+    def test_locate_stubs_runs_named_groups_without_red_on_misses(self):
+        # Engine-wide MATCH_STUBS: independent named groups, alternatives within a group, red=False on non-matching games
+        from nso_match import locate_stubs
+        fn_a = [0x52800020, RET]
+        fn_b = [0x52800040, RET]
+        other = [0x52800060, RET]
+        img = image({0x100: fn_a, 0x200: fn_b, 0x300: other})
+        parsed = Image(img, 0x2000)
+        r_a = dict(name='patch-a', size=8, fingerprints=[parsed.fingerprint(0x100)], stub=lambda ctx: None,
+                   others={'helper': dict(size=8, fingerprints=[parsed.fingerprint(0x300)])})
+        r_a_alt = dict(name='patch-a', size=12, fingerprints=['0' * 64], stub=lambda ctx: None)
+        r_miss = dict(name='patch-miss', size=12, fingerprints=['1' * 64], stub=lambda ctx: None)
+        r_b = dict(name='patch-b', size=8, fingerprints=[parsed.fingerprint(0x200)], stub=lambda ctx: None)
+        messages = []
+        got = locate_stubs(img, 0x2000, [r_a, r_a_alt, r_miss, r_b], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': 0x300}, None), (r_b, 0x200, {}, None)])
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        # Missing helper for a matched primary function still reports red.
+        img_no_other = image({0x100: fn_a})
+        messages = []
+        got = locate_stubs(img_no_other, 0x2000, [r_a], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': None}, None)])
+        self.assertTrue(any(m.startswith('[RED] stub') and 'helper' in m for m in messages), messages)
 
     def test_anchored_frame_step_finds_the_one_caller_or_nothing(self):
         # an anchored rule: the one function that calls the import, whatever its size or fingerprint, and what its find returned; find refusing, no caller or two give a red
@@ -383,6 +472,29 @@ class Matching(unittest.TestCase):
                 with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
             self.assertIn("function patch 'heap' skipped", printed.getvalue())
             self.assertNotIn('[RED]', printed.getvalue())
+
+    def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
+        # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv
+        with self.assertRaises(ValueError): validate(dict(self.rule, alias_only='yes'))
+        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
+        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')
+        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
+        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        gid, known = '0100000000000001', 'ab' * 16
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
+            g = root / 'games' / gid; g.mkdir(parents=True)
+            rule = dict(self.rule, alias_only=True)
+            (g / 'patches.py').write_text(
+                f"CUTS = {{{known!r}: [(0x108, 'e00317aa', '1f2003d5', 'alias')]}}\n"
+                f"ALIAS_CUTS = {{{known!r}: [0x108]}}\n"
+                f"MATCH_CUTS = {{'main': [{rule!r}]}}\n")
+            for bid, expected_nb in ((known, '1f2003d5'), ('00' * 16, 'e0124091')):
+                img = bytearray(self.original)
+                ns: dict[str, Any] = dict(__file__=str(root / 'tools/patch_nso.py'), os=os, glob=glob, importlib=importlib,
+                                          MOD=SimpleNamespace(build_id=bytes.fromhex(bid)), IMG=img, TEXT_END=0x2000, NAME='main', outdir=str(root / f'out_{bid}'))
+                with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
+                self.assertEqual([(c[0], c[1], c[2]) for c in ns['ALIAS_APPLIED']], [(0x108, 'e00317aa', expected_nb)])
 
 
 class RegionGates(unittest.TestCase):

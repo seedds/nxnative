@@ -7,7 +7,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
     static class Optimizer
     {
-        public static void RunPass(TransformContext context)
+        public static void RunPass(TransformContext context, bool hasGlobalWrite)
         {
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
             {
@@ -15,6 +15,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             RunOptimizationPasses(context.Blocks, context.ResourceManager);
+
+            if (context.UsedFeatures.HasFlag(FeatureFlags.SampleMask))
+            {
+                SampleMask.RunPass(context.Blocks, context.GpuAccessor);
+                RunOptimizationPasses(context.Blocks, context.ResourceManager);
+            }
 
             // nxnative: a hull shader's stores into the stage's circular buffer become its outputs, once the header words are constants and the addresses are folded
             if (context.UsedFeatures.HasFlag(FeatureFlags.DirectCbe))
@@ -30,7 +36,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // TODO: Some of those are not optimizations and shouldn't be here.
 
-            GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage, context.Ampere);
+            if (context.UsedFeatures.HasFlag(FeatureFlags.LocalMemory))
+            {
+                BindlessLocalMemory.RunPass(context.Blocks);
+            }
+
+            GlobalToStorage.RunPass(context.Hfm, context.Blocks, context.ResourceManager, context.GpuAccessor, context.TargetLanguage, context.Ampere, hasGlobalWrite);
 
             bool hostSupportsShaderFloat64 = context.GpuAccessor.QueryHostSupportsShaderFloat64();
 

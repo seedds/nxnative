@@ -19,10 +19,10 @@ There is no game-specific rewriter patch, host branch or shader override. The sh
 - The supplied NUP is named v0 but contains a standalone update v262144, with no base package, control data or icon. The actual display version is unknown; the app bundle uses the packer's fallback version 1.0. The update holds all files needed by the tested route.
 - RomFS: 3,355 files, 3.62 GB. The `SHN!` wrapper also carries textures, particles and other resources; finding that magic alone does not identify a shader.
 - 152 loose `.shdr` files and 402 `.w3d` scene files contain 2,948 unique shader stages in `SHDROUNC` objects. All 26 shader control keys and GPU-code areas captured at startup match the offline extraction byte for byte. See [SHN resources and embedded shader objects](../../../docs/reference/shaders.md#shn-resources-and-embedded-shader-objects).
-- The loose NDSR pack contributes 28 more stages. [`shader_map.tsv`](shader_map.tsv) has 2,976: 1,398 vertex, 1,431 pixel, 85 compute, 31 task and 31 mesh. Every shader builds on the Mac.
+- The loose NDSR pack contributes 28 more stages. `shader_map.tsv` has 2,976: 1,398 vertex, 1,431 pixel, 85 compute, 31 task and 31 mesh. Every shader builds on the Mac.
 - The task and mesh programs need [subword stage-memory accesses](../../../docs/reference/shaders.md#subword-task-and-mesh-payload-accesses). Before those were implemented, all 62 failed to translate.
 - `cded8d0899ba4a6d` (`shaders/volumetricfog.shdr`) needs [indexed texture handles in NVN2 compute c0](../../../docs/reference/shaders.md#indexed-texture-handles-in-nvn2-compute-c0). Before the fix its reflection could not load and the race's sky was black. All 2,975 other base Metal shader sources are byte-identical across that fix.
-- [`pso_manifest.tsv`](pso_manifest.tsv) records the title, menus and first race: 932 shader, 292 render-pipeline and 2 compute-pipeline rows. It does not cover the other courses.
+- [`pso_manifest.tsv`](pso_manifest.tsv.gz) records the title, menus and first race: 932 shader, 292 render-pipeline and 2 compute-pipeline rows. It does not cover the other courses.
 
 ## Running on the Mac
 
@@ -56,6 +56,7 @@ Regression level: moderate, because shared shader extraction and translation cha
 
 ## Found on this game
 
+- [Registered shader sources across RomFS files](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles). In [#3130](https://github.com/seedds/nxnative/issues/3130), `_clock.w3d` supplied two keys registered under `blocker_full.w3d`, moving 94 map rows. The local v262144 NUP and a reconstruction with the extra source both pass the strict table check with the registered map.
 - [Directed rounding in FADD, FMUL and FFMA](../../../docs/reference/shaders.md#directed-rounding-in-fadd-fmul-and-ffma). The Ampere shader and menu-route comparison is in [Validation](#validation).
 - [FMNMX and HMNMX2 signed-zero ordering](../../../docs/reference/shaders.md#fmnmx-and-hmnmx2-signed-zero-ordering). Shader and menu-route regression results are in [Validation](#validation).
 - Two `default_shader.shdr` fragment variants (`2a5e0eefdce48f4b` and `e92d1bf7adaa6d31`) compile with their read-only storage slot in Metal's constant address space. Both appear in the shader prewarm list. The recorded render pipelines and traces of the standard menu route, the first race, the Ultra Quality menu and Fusion Shop gave no draw of either variant. Live coverage is open. [Device loads from read-only storage buffers](../../../docs/reference/shaders.md#device-loads-from-read-only-storage-buffers)

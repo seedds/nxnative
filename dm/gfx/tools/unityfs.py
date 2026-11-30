@@ -223,6 +223,11 @@ Shader: string m_Name; SerializedShader m_ParsedForm; vector<data:unsigned int> 
 SHADER_2017_4 = SHADER_2018_3.replace('bool m_HasInstancingVariant; bool! m_HasProceduralInstancingVariant',
                                       'bool! m_HasInstancingVariant').replace(
     '; map<data:pair(string,PPtr<Texture>)>~ m_NonModifiableTextures', '')
+# Unity 2017.2.1p3 (Mercenaries Wings: The False Phoenix): the 2017.4 layout without m_MultiSampled in TextureParameter
+# or m_StructParams in ConstantBuffer. All 1,178 nodes and alignment flags match AssetRipper's TypeTreeDumps
+# StructsDump/release/2017.2.1p3.dump. All 53 Shader objects read to their exact ends and yield 456 programs.
+SHADER_2017_2 = SHADER_2017_4.replace('; bool m_MultiSampled', '').replace(
+    '; vector<data:StructParameter> m_StructParams', '')
 # The Unity 2019.4 Shader (Dodgeball Academia, Unity 2019.4.21f1: every serialized file is stripped and no bundle carries a tree), from Unity 2019.4.21f1's type tree as AssetRipper's
 # TypeTreeDumps records it (StructsDump/release/2019.4.21f1.dump): the 2018.3 layout with global and local keyword indices per subprogram, a ray tracing program in each pass, and 2019.3's
 # segments (offsets, compressedLengths and decompressedLengths hold one list per platform). Checked node for node with the flags (1,481 nodes), and equal to the tree Subnautica's 2019.4.36f1
@@ -231,6 +236,11 @@ SHADER_2019_4 = SHADER_2018_3.replace('vector<data:UInt16> m_KeywordIndices', 'v
     'SerializedProgram progDomain; bool', 'SerializedProgram progDomain; SerializedProgram progRayTracing; bool').replace(
     'vector<data:unsigned int> offsets; vector<data:unsigned int> compressedLengths; vector<data:unsigned int> decompressedLengths',
     'vector<data:vector<data:unsigned int>> offsets; vector<data:vector<data:unsigned int>> compressedLengths; vector<data:vector<data:unsigned int>> decompressedLengths')
+# Unity 2020.1.17f1 adds conservative raster state and a buffer binding array size to the 2019.4 Shader layout.
+# All 1,499 nodes and alignment flags match AssetRipper's StructsDump/release/2020.1.17f1.dump.
+SHADER_2020_1 = SHADER_2019_4.replace(
+    'SerializedShaderFloatValue culling; ', 'SerializedShaderFloatValue culling; SerializedShaderFloatValue conservative; ').replace(
+    'BufferBinding: int m_NameIndex; int m_Index\n', 'BufferBinding: int m_NameIndex; int m_Index; int m_ArraySize\n')
 # The Unity 2022.3 ComputeShader (Monster Train 2, Unity 2022.3.54f1: 12 in Data/sharedassets2.assets, which carries no type trees, and no bundle has one), from Unity 2022.3.54f1's type tree
 # as AssetRipper's TypeTreeDumps records it (StructsDump/release/2022.3.54f1.dump). Each kernel variant's code is a program code of one stage, compute (the layout of a Shader's subprogram code)
 COMPUTE_2022_3 = '''ComputeShaderResource: string name; string generatedName; int bindPoint; int samplerBindPoint; int texDimension
@@ -254,6 +264,9 @@ COMPUTE_2021_3 = COMPUTE_2022_3.replace(
 # The hash is not MADiSON's alone: the release dumps of 2020.3.0f1, 18f1, 27f1, 30f1 and 48f1 all give it.
 # The 2021.3 layout (variantMap, unaligned staticvector threadGroupSize) without the kernel's trailing SInt64 requirements.
 COMPUTE_2020_3 = COMPUTE_2021_3.replace('; SInt64 requirements', '')
+# Unity 2020.1.17f1 has one validKeywords list per kernel parent. The release dump matches all 136 nodes and alignment flags.
+COMPUTE_2020_1 = COMPUTE_2020_3.replace('vector<data:string> globalKeywords; vector<data:string> localKeywords',
+                                      'vector<data:string> validKeywords')
 # Unity 2019.4.27f1's release tree (AssetRipper TypeTreeDumps, StructsDump/release/2019.4.27f1.dump): kernels hold code directly, without keyword variants or requirements.
 # Pokemon Brilliant Diamond's stripped built-ins use this hash; their GPU skinning dispatch needs these kernels. Checked against the dump's nodes and alignment flags.
 COMPUTE_2019_4 = '''ComputeShaderResource: string name; string generatedName; int bindPoint; int samplerBindPoint; int texDimension
@@ -269,6 +282,11 @@ ComputeShader: string m_Name; vector<data:ComputeShaderVariant> variants
 # Return of the Obra Dinn's stripped built-ins use this hash; its internalskinning object (12 kernels) reads to its exact end.
 COMPUTE_2017_4 = COMPUTE_2019_4.replace('int samplerBindPoint; int texDimension', 'ComputeBufferCounter counter') + \
     'ComputeBufferCounter: int bindpoint; int offset\n'
+# Unity 5.5.0f3's release tree (AssetRipper TypeTreeDumps, class 72). Names are wrapped in FastPropertyName, the sampler is signed,
+# and only the code byte vector has Array alignment. All 131 nodes and alignment flags match the dump.
+COMPUTE_5_5 = (COMPUTE_2017_4.replace('string name', 'FastPropertyName name').replace('string generatedName', 'FastPropertyName generatedName')
+               .replace('unsigned int sampler;', 'int sampler;').replace('> ', '>~ ').replace('vector<data:UInt8>~ code', 'vector<data:UInt8> code')
+               + 'FastPropertyName: string name\n')
 # Unity 6000.3 (Hello Kitty Party Land, 6000.3.11f1: its stripped built-ins, GPU skinning among them, in Data/Resources/unity default resources, and Data/globalgamemanagers.assets carry no type trees):
 # 2022.3's layout with a resource type after each resource's texture dimension and threadGroupSize a staticvector again. All 159 nodes and alignment flags match AssetRipper's
 # StructsDump/release dumps of 6000.3.0b4, 6000.3.0f1, 6000.3.11f1 and 6000.3.20f1.
@@ -276,6 +294,7 @@ COMPUTE_6000_3 = COMPUTE_2022_3.replace('int texDimension', 'int texDimension; i
     'vector<data:unsigned int>~ threadGroupSize', 'staticvector<data:unsigned int>~ threadGroupSize')
 # Unity 5.5.0f3 release tree (AssetRipper TypeTreeDumps). Lovers in a Dangerous
 # Spacetime 1.0.4 reports 5.5.0p1; all 69 Shader objects read to their exact ends.
+# Night in the Woods uses the same layout with a Unity 5.6.4p1 type hash. All 134 Shader objects read to their exact ends.
 SHADER_5_5 = '''SerializedTextureProperty: string m_DefaultName; int m_TexDim
 SerializedProperty: string m_Name; string m_Description; vector<data:string>~ m_Attributes; int m_Type; unsigned int m_Flags; float m_DefValue[0]; float m_DefValue[1]; float m_DefValue[2]; float m_DefValue[3]; SerializedTextureProperty m_DefTexture
 SerializedProperties: vector<data:SerializedProperty>~ m_Props
@@ -312,21 +331,26 @@ SHADER_2021_3 = SHADER_2021_2.replace('SerializedProgram: vector<data:Serialized
 
 CLASS_COMPUTE_SHADER = 72
 KNOWN_TREES = {(CLASS_SHADER, bytes.fromhex('4496e93f2179252104401c8dda0a1751')): ('Shader', SHADER_5_5),
+               (CLASS_SHADER, bytes.fromhex('a70f7abc6586fb35b3a0641aa81e9375')): ('Shader', SHADER_5_5),
                (CLASS_SHADER, bytes.fromhex('f0c184272a05e54447e36366ec4876a6')): ('Shader', SHADER_2021_3),
                (CLASS_SHADER, bytes.fromhex('ea424a5fc1e48db62144df956f9e1005')): ('Shader', SHADER_2022_3),
                (CLASS_SHADER, bytes.fromhex('d8236c9bd87d85edb203acf352348124')): ('Shader', SHADER_2021_2),
                (CLASS_SHADER, bytes.fromhex('2ec7223dce3af4232b14ae1441bd7999')): ('Shader', SHADER_6000_0),
                (CLASS_SHADER, bytes.fromhex('57f0dd2d4ef24437b4655529a673a936')): ('Shader', SHADER_6000_3),
                (CLASS_SHADER, bytes.fromhex('a30e3dcf6c6d25153d6f64e5e41caf4e')): ('Shader', SHADER_2020_3),
+               (CLASS_SHADER, bytes.fromhex('31c1d774d30883c78dfe966a3fc76e7e')): ('Shader', SHADER_2020_1),
                (CLASS_SHADER, bytes.fromhex('ed2a06ce7fb8203f6efb5ab5e0ce20d5')): ('Shader', SHADER_2019_4),
                (CLASS_SHADER, bytes.fromhex('8db760073e1392061e4a36995f0735af')): ('Shader', SHADER_2018_3),
                (CLASS_SHADER, bytes.fromhex('266d53113fa30d2b858f2768f92eaa14')): ('Shader', SHADER_2017_4),
+               (CLASS_SHADER, bytes.fromhex('71556c0fc74d861cf024e0cd349bd987')): ('Shader', SHADER_2017_2),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('43a0948a3f403068c0b31bff90ba0c9a')): ('ComputeShader', COMPUTE_6000_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('bfdf63ab0ce84d5a2c765ee560d90fe7')): ('ComputeShader', COMPUTE_2022_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('abd9135b8ce83d043fef4e9ec7f53366')): ('ComputeShader', COMPUTE_2021_3),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('d0171b849bb064b2424893e7d4809be5')): ('ComputeShader', COMPUTE_2020_3),
+               (CLASS_COMPUTE_SHADER, bytes.fromhex('3560e48193e55f4b8f8a36657cb38b7f')): ('ComputeShader', COMPUTE_2020_1),
                (CLASS_COMPUTE_SHADER, bytes.fromhex('1a95529ac2eb1a97cd9d2a4356bd722f')): ('ComputeShader', COMPUTE_2019_4),
-               (CLASS_COMPUTE_SHADER, bytes.fromhex('20291e020d10074c35d8286f5191593f')): ('ComputeShader', COMPUTE_2017_4)}
+               (CLASS_COMPUTE_SHADER, bytes.fromhex('20291e020d10074c35d8286f5191593f')): ('ComputeShader', COMPUTE_2017_4),
+               (CLASS_COMPUTE_SHADER, bytes.fromhex('781bfaa64a7e305b5de35905f0292fca')): ('ComputeShader', COMPUTE_5_5)}
 
 def _split_top(s, sep):   # s split at sep outside <> and ()
     out, depth, cur = [], 0, ''

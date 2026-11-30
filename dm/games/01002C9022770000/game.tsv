@@ -1,0 +1,27 @@
+# Trails in the Sky 1st Chapter, Switch update 1.0.6 (v327680), SDK 19.3.13 and NVN.
+title_id	01002C9022770000
+program_id	01002C9022770000
+name	Trails in the Sky 1st Chapter
+ipa	TrailsInTheSky1stChapter.ipa
+app_category	public.app-category.role-playing-games
+
+build	v327680	1.0.6	main=2b18130bd191cac5d407b54c3c8a2381	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+package	v327680
+shader_versions	v327680
+modules	main subsdk0 sdk
+romfs_marker	movie_en/mp4/sora_1st_ed.mp4
+zip_store	.bmp:.mp4:.otf:.png:.metallib
+
+# The game requests a 2.02 GiB heap. The iPhone layout keeps a 2.125 GiB heap region and gives the alias region 3.375 GiB of the 6 GiB block.
+# With the SDK's 62 MiB node area and the SORA allocator's smaller reservation (patches.py), the engine region ends at alias +3.16 GiB.
+# The Mac uses the Switch's 64 GiB alias region and restores the original SORA reservation.
+mem_reserve	0x180000000
+mem_alias	0xd8000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/asset/=asset /voice/=voice /voice_en/=voiceen /se/=se /vfx/=vfx /scene/=scene /script_de/=scriptde /script_en/=scripten /script_es/=scriptes /script_fr/=scriptfr /table_de/=tablede /table_en/=tableen /table_es/=tablees /table_fr/=tablefr /asset_fr/=assetfr /asset_de/=assetde /asset_es/=assetes /layout/=layout /asset_en/=asseten /bgm1/=bgm1 /bgm2/=bgm2 /bgm3/=bgm3 /system/=system /movie_en/=movieen
+shader_note	Trails in the Sky 1st Chapter shaders
+# The game calls nvnDeviceSetDepthMode with near zero before rendering.
+depth_mode	zero

@@ -8,7 +8,14 @@
 #undef g_ft
 #define P(name) ((NVNT_##name)nvn_lookup(#name))
 void *front_metal_layer(void) { return NULL; }
-module_t *module_of(const void *p) { (void)p; return NULL; }
+static int staged_call;
+module_t *module_of(const void *p) {
+    static module_t main = {.name = "main"};
+    if (!staged_call) return NULL;
+    main.base = (uint8_t *)((uintptr_t)p - DM_GAME_TEX_COPY_STAGING_PC);
+    snprintf(main.build_id, sizeof main.build_id, "%s", DM_GAME_TEX_COPY_STAGING_BUILD);
+    return &main;
+}
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
@@ -114,6 +121,31 @@ int main(void) { @autoreleasepool {
     release(); finish(&sync); CHECK(pixels(0, 255, 0, 0), "parked draw retains its original red program");
     submit(0, record(&target, &reused, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "later bind sees the reused green program object");
 
+    puts("CASE program object reused at the same address before submit");
+    P(nvnProgramFinalize)(&reused); init_program(&reused, red);
+    NVNcommandHandle h_red = record(&target, &reused, 0, 1, 0);
+    // Keep the first serial live (as a game that moves/reuses NVNprogram storage does) and overwrite the same address with green before either handle is submitted.
+    init_program(&reused, green);
+    NVNcommandHandle h_green = record(&target, &reused, 0, 1, BYTES);
+    NVNcommandHandle both[2] = {h_red, h_green};
+    P(nvnSyncInitialize)(&sync, &device);
+    P(nvnQueueSubmitCommands)(&queues[0], 2, both);
+    P(nvnQueueFenceSync)(&queues[0], &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    finish(&sync);
+    CHECK(pixels(0, 255, 0, 0) && pixels(BYTES, 0, 255, 0), "same-address program reuse before submit keeps both recordings' original programs");
+
+    puts("CASE program page unmapped between recording and submit");
+    size_t pg_sz = (size_t)getpagesize();
+    NVNprogram *mapped_prog = mmap(NULL, pg_sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(mapped_prog != MAP_FAILED, "mapped page allocated for NVNprogram");
+    init_program(mapped_prog, red);
+    uint64_t mapped_ser = ((prog_t *)mapped_prog)->serial;
+    NVNcommandHandle h_unmapped = record(&target, mapped_prog, 0, 1, 0);
+    require(munmap(mapped_prog, pg_sz) == 0, "NVNprogram page unmapped before submit");
+    submit(0, h_unmapped, &sync); finish(&sync);
+    CHECK(pixels(0, 255, 0, 0), "submitting a recording after unmapping NVNprogram draws without faulting");
+    { prog_t rel = {.serial = mapped_ser}; pthread_mutex_lock(&g_sub_mu); mtl_prog_release(&rel); pthread_mutex_unlock(&g_sub_mu); }
+
     puts("CASE bound program survives retiring its owning job");
     submit(0, record(&target, &stable_red, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "job A binds and draws red");
     submit(1, record(&target, &stable_green, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "another queue binds and draws green after job A retires");
@@ -129,6 +161,31 @@ int main(void) { @autoreleasepool {
     P(nvnCommandBufferCopyTextureToBuffer)(&command, &replacement, NULL, &region, output + BYTES, 0);
     submit(0, P(nvnCommandBufferEndRecording)(&command), &sync); finish(&sync);
     CHECK(pixels(BYTES, 0, 0, 255), "queued draw did not write the replacement texture's backing");
+
+    if (DM_GAME_TEX_COPY_STAGING_PC) {
+        puts("CASE staging source reused before the command is submitted");
+        const size_t source = EVENT + 0x1000;
+        for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){255, 0, 0, 255}, 4);
+        P(nvnCommandBufferBeginRecording)(&command);
+        staged_call = 1;
+        P(nvnCommandBufferCopyBufferToTexture)(&command, (uintptr_t)(memory + source), &target, NULL, &region, 0);
+        staged_call = 0;
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        NVNcommandHandle staged = P(nvnCommandBufferEndRecording)(&command);
+        memset(memory + source, 0, BYTES);
+        submit(0, staged, &sync); finish(&sync);
+        CHECK(pixels(0, 255, 0, 0), "staged upload uses record-time bytes after the resource thread reuses them");
+        submit(0, staged, &sync); finish(&sync);
+        CHECK(pixels(0, 255, 0, 0), "staged upload survives resubmitting the same handle");
+
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferCopyBufferToTexture)(&command, (uintptr_t)(memory + source), &target, NULL, &region, 0);
+        P(nvnCommandBufferCopyTextureToBuffer)(&command, &target, NULL, &region, output, 0);
+        NVNcommandHandle ordinary = P(nvnCommandBufferEndRecording)(&command);
+        for (size_t i = 0; i < BYTES; i += 4) memcpy(memory + source + i, (uint8_t[]){0, 0, 255, 255}, 4);
+        submit(0, ordinary, &sync); finish(&sync);
+        CHECK(pixels(0, 0, 0, 255), "an ordinary upload still reads the live buffer in command order");
+    }
 
     P(nvnQueueFinish)(&queues[0]); P(nvnQueueFinish)(&queues[1]);
     P(nvnProgramFinalize)(&reused); P(nvnProgramFinalize)(&stable_red); P(nvnProgramFinalize)(&stable_green);

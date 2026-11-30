@@ -21,7 +21,7 @@ The window origin is upper left. The presented picture is 1920x1080. Audio uses 
 
 `main` contains 20 GLSL source strings. At boot its own GLSLC (API 17.17, GPU code 1.15) produces 19 single-stage outputs: 9 vertex and 10 pixel shaders. All 19 translate and build for both the Mac and iOS. The NSP script captures them automatically into the extraction's `glslc_capture` folder, using the existing [runtime GLSLC capture](../../../docs/reference/shaders.md#built-in-shaders-compiled-with-the-games-own-glslc) path. The default translator binding layout works.
 
-The map, pairs and facts come from that capture. [`pso_manifest.tsv`](pso_manifest.tsv) records the initial Mac route through the opening, menus and first room clear.
+The map, pairs and facts come from that capture. [`pso_manifest.tsv`](pso_manifest.tsv.gz) records the initial Mac route through the opening, menus and first room clear.
 
 ## Memory
 

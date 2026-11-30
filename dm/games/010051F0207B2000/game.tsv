@@ -1,0 +1,37 @@
+# Tomodachi Life: Living the Dream, update 1.0.2. See README.md for bring-up and verification.
+
+# ---- Identity ----
+title_id	010051F0207B2000
+program_id	010051F0207B2000
+
+# ---- App ----
+name	Tomodachi Life: Living the Dream
+ipa	TomodachiLifeLivingTheDream.ipa
+app_category	public.app-category.games
+# The island tutorial uses the left stick for the cursor and the right stick for the camera.
+pad_layout	full
+
+# ---- Versions ----
+build	v131072	1.0.2	main=a1efe1b6bbb0328f702f74b046ea1275	sdk=651781821e2c2e0b2bdfe905e8676f56
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Font/Font_CNzh.Nin_NX_NVN.bfarc.zs
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup requests 3.14 GB of the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Effect/=effect /Layout/=layout
+shader_note	Tomodachi Life: Living the Dream shaders
+
+# ---- Frame rate ----
+# The game's interval controller takes the host frame step so simulation follows the present cadence.
+fps_target	60

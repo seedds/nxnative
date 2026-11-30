@@ -3,6 +3,7 @@
 #import <IOKit/IOKitLib.h>
 #import <IOKit/hid/IOHIDDevice.h>
 #include <assert.h>
+#include <stdatomic.h>
 #include <time.h>
 
 static int test_clock_gettime(clockid_t clock, struct timespec *t);
@@ -52,16 +53,17 @@ static IOReturn test_device_report(IOHIDDeviceRef d, IOHIDReportType t, CFIndex 
 @end
 @implementation TestTimer
 @end
-static uint64_t testTime = 100 * NSEC_PER_SEC;
+static _Atomic uint64_t testTime = 100 * NSEC_PER_SEC;
 static NSMutableArray<TestTimer *> *timers;   // owned by the adapter's serial queue, like its engines
 static int test_clock_gettime(clockid_t clock, struct timespec *t) {
     assert(clock == CLOCK_MONOTONIC);
-    t->tv_sec = testTime / NSEC_PER_SEC; t->tv_nsec = testTime % NSEC_PER_SEC;
+    uint64_t ns = atomic_load(&testTime);
+    t->tv_sec = ns / NSEC_PER_SEC; t->tv_nsec = ns % NSEC_PER_SEC;
     return 0;
 }
 static dispatch_time_t test_dispatch_time(dispatch_time_t when, int64_t delta) {
     assert(when == DISPATCH_TIME_NOW && delta >= 0);
-    return testTime + delta;
+    return atomic_load(&testTime) + delta;
 }
 static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, dispatch_block_t block) {
     assert(target == queue && dispatch_get_specific(&queue));
@@ -168,45 +170,62 @@ static void test_dispatch_after(dispatch_time_t when, dispatch_queue_t target, d
 // A HID device in the fake registry: its entry (one per connection), and the handles made on it
 @interface TestHid : NSObject
 @property io_service_t service;
-@property int product, opens, closes;
-@property BOOL bluetooth, failOpen;
+@property int vendor, product, page, usage, opens, closes, reportAttempts;
+@property BOOL bluetooth, synthetic, failOpen, failReport;
+@property IOReturn reportError;
+@property dispatch_semaphore_t writeStarted, writeGate;
+@property NSString *transport;
 @property NSData *report;
+@property NSMutableArray<NSData *> *reports;
 @end
 @implementation TestHid
+- (instancetype)init { if ((self = [super init])) _reports = [NSMutableArray new]; return self; }
 @end
 @interface TestHandle : NSObject
 @property TestHid *hid;
 @end
 @implementation TestHandle
 @end
-#define SONY_ITERATOR 77
+#define HID_ITERATOR 77
 static NSMutableArray<TestHid *> *registry;
 static NSArray<TestHid *> *listed;   // what the open iterator walks
 static NSUInteger listedNext;
 static int objects;   // iterators and services not released yet
-static TestHid *hid_add(int product) {
+static TestHid *hid_add_vp(int vendor, int product) {
     static io_service_t next = 1000;
-    TestHid *h = [TestHid new]; h.service = next++; h.product = product; h.bluetooth = YES;
+    TestHid *h = [TestHid new]; h.service = next++; h.vendor = vendor; h.product = product; h.page = 1; h.usage = 5; h.bluetooth = YES;
     [registry addObject:h]; return h;
 }
+static TestHid *hid_add(int product) { return hid_add_vp(0x054C, product); }
 static TestHid *hid_of(int player) {
     __block IOHIDDeviceRef d; dispatch_sync(queue, ^{ d = ds4[player].dev; });
     return d ? ((__bridge TestHandle *)d).hid : nil;
 }
+static TestHid *pro_of(int player) {
+    __block IOHIDDeviceRef d; dispatch_sync(queue, ^{ d = pro[player].dev; });
+    return d ? ((__bridge TestHandle *)d).hid : nil;
+}
+static TestHid *erm_hid_of(int player) {
+    __block IOHIDDeviceRef d; dispatch_sync(queue, ^{ d = erm_hid[player].io ? erm_hid[player].io->dev : NULL; });
+    return d ? ((__bridge TestHandle *)d).hid : nil;
+}
 static kern_return_t test_matching_services(mach_port_t port, CFDictionaryRef match, io_iterator_t *it) {
     (void)port;
-    assert(!listed && [(__bridge NSNumber *)CFDictionaryGetValue(match, CFSTR(kIOHIDVendorIDKey)) intValue] == 0x054C);
+    int vendor = [(__bridge NSNumber *)CFDictionaryGetValue(match, CFSTR(kIOHIDVendorIDKey)) intValue];
+    assert(!listed && (vendor == 0x054C || vendor == 0x057E || vendor == 0x2DC8 || vendor == 0x18D1 || vendor == 0x0171));
     CFRelease(match);
-    listed = [registry copy]; listedNext = 0; objects++; *it = SONY_ITERATOR;
+    NSMutableArray<TestHid *> *want = [NSMutableArray new];
+    for (TestHid *h in registry) if (h.vendor == vendor) [want addObject:h];
+    listed = want; listedNext = 0; objects++; *it = HID_ITERATOR;
     return KERN_SUCCESS;
 }
 static io_object_t test_iterator_next(io_iterator_t it) {
-    assert(it == SONY_ITERATOR);
+    assert(it == HID_ITERATOR);
     if (listedNext == listed.count) return 0;
     objects++; return listed[listedNext++].service;
 }
 static kern_return_t test_object_release(io_object_t o) {
-    objects--; if (o == SONY_ITERATOR) listed = nil;
+    objects--; if (o == HID_ITERATOR) listed = nil;
     return KERN_SUCCESS;
 }
 static TestHid *hid_listed(io_service_t s) {
@@ -221,9 +240,12 @@ static IOHIDDeviceRef test_device_create(CFAllocatorRef a, io_service_t s) {
 }
 static CFTypeRef test_device_property(IOHIDDeviceRef d, CFStringRef key) {
     TestHid *h = ((__bridge TestHandle *)d).hid;
+    if (CFEqual(key, CFSTR(kIOHIDGCSyntheticDeviceKey))) return h.synthetic ? kCFBooleanTrue : NULL;
     if (CFEqual(key, CFSTR(kIOHIDProductIDKey))) return (__bridge CFTypeRef)@(h.product);
+    if (CFEqual(key, CFSTR(kIOHIDPrimaryUsagePageKey))) return (__bridge CFTypeRef)@(h.page);
+    if (CFEqual(key, CFSTR(kIOHIDPrimaryUsageKey))) return (__bridge CFTypeRef)@(h.usage);
     assert(CFEqual(key, CFSTR(kIOHIDTransportKey)));
-    return (__bridge CFTypeRef)(h.bluetooth ? @"Bluetooth" : @"USB");
+    return (__bridge CFTypeRef)(h.transport ?: (h.bluetooth ? @"Bluetooth" : @"USB"));
 }
 static IOReturn test_device_open(IOHIDDeviceRef d, IOOptionBits o) {
     TestHid *h = ((__bridge TestHandle *)d).hid; assert(o == kIOHIDOptionsTypeNone);
@@ -234,21 +256,35 @@ static IOReturn test_device_close(IOHIDDeviceRef d, IOOptionBits o) { (void)o; (
 static IOReturn test_device_report(IOHIDDeviceRef d, IOHIDReportType t, CFIndex id, const uint8_t *r, CFIndex n) {
     TestHid *h = ((__bridge TestHandle *)d).hid;
     assert(t == kIOHIDReportTypeOutput && id == r[0] && h.opens > h.closes);
+    if (h.writeStarted) dispatch_semaphore_signal(h.writeStarted);
+    if (h.writeGate) dispatch_semaphore_wait(h.writeGate, DISPATCH_TIME_FOREVER);
+    h.reportAttempts++;
     if (![registry containsObject:h]) return kIOReturnNoDevice;
+    if (h.reportError != kIOReturnSuccess) return h.reportError;
+    if (h.failReport) return kIOReturnError;
     h.report = [NSData dataWithBytes:r length:n];
+    [h.reports addObject:h.report];
     return kIOReturnSuccess;
 }
-static void drain(void) { dispatch_sync(queue, ^{}); dispatch_sync(queue, ^{}); }
+static void test_sink(const dm_haptic_state *s) { (void)s; }
+static void drain(void) {
+    for (;;) {
+        dispatch_sync(queue, ^{});
+        dispatch_sync(queue, ^{});
+        if (!dispatch_group_wait(erm_hid_grp(), DISPATCH_TIME_NOW)) break;
+        dispatch_group_wait(erm_hid_grp(), DISPATCH_TIME_FOREVER);
+    }
+}
 static void advance(NSTimeInterval seconds) {
-    uint64_t end = testTime + (uint64_t)llround(seconds * NSEC_PER_SEC);
+    uint64_t end = atomic_load(&testTime) + (uint64_t)llround(seconds * NSEC_PER_SEC);
     for (;;) {
         __block BOOL fired = NO;
         dispatch_sync(queue, ^{
             TestTimer *next = nil;
             for (TestTimer *timer in timers)
                 if (timer.deadline <= end && (!next || timer.deadline < next.deadline)) next = timer;
-            if (!next) { testTime = end; return; }
-            testTime = next.deadline; [timers removeObject:next];
+            if (!next) { atomic_store(&testTime, end); return; }
+            atomic_store(&testTime, next.deadline); [timers removeObject:next];
             next.block(); fired = YES;
         });
         drain();   // a callback may enqueue an epoch change or another output snapshot
@@ -550,12 +586,13 @@ int main(void) { @autoreleasepool {
     assert(ds.haptics.attempts == 1 && ds.haptics.engines[0].testPlayer.levels.lastObject.floatValue == 0.6f);
     send_pair(0, 0); drain();
     dm_haptics_apple_controller(0, nil); drain();
-    // Devices the route cannot use are passed over: another Sony product, one that refuses to open
-    hid_add(0x0CE6); TestHid *refused = hid_add(0x05C4); refused.failOpen = YES;
+    // Devices the route cannot use are passed over: another Sony product, a synthetic GameController device, one that refuses to open
+    hid_add(0x0CE6); TestHid *synth = hid_add(0x05C4); synth.synthetic = YES;
+    TestHid *refused = hid_add(0x05C4); refused.failOpen = YES;
     TestHid *first = hid_add(0x05C4);
     TestController *ds1 = [TestController new]; ds1.haptics = [TestHaptics new]; ds1.productCategory = GCProductCategoryDualShock4;
     dm_haptics_apple_controller(0, (id)ds1); drain();
-    assert(hid_of(0) == first && first.opens == 1 && channels[0].count == 2 && [channels[0][0] isKindOfClass:DmDs4Channel.class]);
+    assert(hid_of(0) == first && first.opens == 1 && synth.opens == 0 && channels[0].count == 2 && [channels[0][0] isKindOfClass:DmDs4Channel.class]);
     // A controller that connects long after the first gets its own device, not the first one's and not Core Haptics (issue #1165)
     TestController *ds2 = [TestController new]; ds2.haptics = [TestHaptics new]; ds2.productCategory = GCProductCategoryDualShock4;
     dm_haptics_apple_controller(1, (id)ds2); drain();
@@ -588,6 +625,505 @@ int main(void) { @autoreleasepool {
     dm_haptics_apple_controller(0, nil); dm_haptics_apple_controller(1, nil); drain();
     assert(back.closes == 1 && second.closes == 1 && objects == 0);   // every iterator and service released
     assert(ds4_crc((const uint8_t *)"123456789", 9) == 0xCBF43926u);   // the report's CRC32 (IEEE, reflected)
+
+    // Switch Pro Controller route: falls back to Core Haptics without a free live 057E:2009 HID device
+    [registry removeAllObjects];
+    TestController *pc = [TestController new]; pc.haptics = [TestHaptics new]; pc.productCategory = @"Switch Pro Controller"; pc.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(0, (id)pc); drain();
+    assert(!pro_of(0));
+    send_pair(0.6, 0); drain();
+    assert(pc.haptics.attempts == 1 && pc.haptics.engines[0].testPlayer.levels.lastObject.floatValue == 0.6f);
+    send_pair(0, 0); drain();
+    dm_haptics_apple_controller(0, nil); drain();
+    // Skips another Nintendo product, a synthetic GameController device, a refused open and a dead entry whose 0x48 enable fails (#2237)
+    hid_add_vp(0x057E, 0x2006);
+    TestHid *proSynth = hid_add_vp(0x057E, 0x2009); proSynth.synthetic = YES;
+    TestHid *proRefused = hid_add_vp(0x057E, 0x2009); proRefused.failOpen = YES;
+    TestHid *proDead = hid_add_vp(0x057E, 0x2009); proDead.failReport = YES;
+    TestHid *proBt = hid_add_vp(0x057E, 0x2009);
+    TestController *pc1 = [TestController new]; pc1.haptics = [TestHaptics new]; pc1.productCategory = @"Switch Pro Controller"; pc1.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(0, (id)pc1); drain();
+    assert(pro_of(0) == proBt && proBt.opens == 1 && proSynth.opens == 0 && proDead.opens == 1 && proDead.closes == 1);
+    assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmProChannel.class] && pc1.haptics.attempts == 0);
+    // Connect enables vibration with 49-byte subcommand 0x48 01 over Bluetooth
+    assert(proBt.reports.count == 1 && proBt.report.length == JC1_REPORT_LEN);
+    b = proBt.report.bytes;
+    assert(b[0] == 0x01 && b[1] == 0x00 && !memcmp(b + 2, jc1_neutral_rumble, 8) && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    // Second Pro Controller over USB gets its own device and 64-byte reports
+    TestHid *proUsb = hid_add_vp(0x057E, 0x2009); proUsb.bluetooth = NO;
+    TestController *pc2 = [TestController new]; pc2.haptics = [TestHaptics new]; pc2.productCategory = @"Switch Pro Controller"; pc2.vendorName = @"Pro Controller";
+    dm_haptics_apple_controller(1, (id)pc2); drain();
+    assert(pro_of(1) == proUsb && pro_of(0) == proBt && proUsb.reports.count == 1 && proUsb.report.length == 64);
+    b = proUsb.report.bytes;
+    assert(b[0] == 0x01 && b[10] == JC1_SUB_VIBRATION && b[11] == 0x01);
+    // Stereo L/R and both frequency bands via pad_jc1.h's exact table (including 0.04 -> code 9, and silent non-default frequency -> neutral)
+    dm_vibration_update pu[] = {
+        {0, 0, {0.04f, 160, 0.5f, 1000}},
+        {0, 1, {0, 80, 0, 600}},
+        {1, 0, {0, 160, 0, 320}},
+        {1, 1, {1, 160, 1, 320}},
+    };
+    dm_haptics_send(pu, 4); drain();
+    uint8_t wantL[4], wantR[4];
+    dm_vibration vL = {0.04f, 160, 0.5f, 1000}, vFull = {1, 160, 1, 320};
+    jc1_rumble_encode(&vL, wantL); jc1_rumble_encode(&vFull, wantR);
+    assert(proBt.reports.count == 2 && proBt.report.length == JC1_REPORT_LEN);
+    b = proBt.report.bytes;
+    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, wantL, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
+    assert((b[4] >> 7) == (9 & 1) && b[5] == 0x40 + 9 / 2);   // exact log table code 9 for 0.04
+    assert(proUsb.reports.count == 2 && proUsb.report.length == 64);
+    b = proUsb.report.bytes;
+    assert(b[0] == 0x10 && b[1] == 1 && !memcmp(b + 2, jc1_neutral_rumble, 4) && !memcmp(b + 6, wantR, 4));
+    // Steady state refreshes every 30 ms without extra writes in between
+    advance(0.029);
+    assert(proBt.reports.count == 2 && proUsb.reports.count == 2);
+    advance(0.001);
+    assert(proBt.reports.count == 3 && proUsb.reports.count == 3);
+    assert(((const uint8_t *)proBt.report.bytes)[1] == 2);
+    advance(0.030);
+    assert(proBt.reports.count == 4 && ((const uint8_t *)proBt.report.bytes)[1] == 3);
+    // 15 ms pacing with peak-hold: a 5 ms spike (0.8) cleared to silence at 10 ms is not dropped and does not flood Bluetooth
+    NSUInteger before = proBt.reports.count;
+    advance(0.005); send_pair(0.8f, 0);
+    assert(proBt.reports.count == before);   // throttled inside 15 ms
+    advance(0.005); send_pair(0, 0);
+    assert(proBt.reports.count == before);
+    advance(0.005);   // 15 ms after last send: plays held 0.8 peak
+    assert(proBt.reports.count == before + 1);
+    uint8_t wantPeak[4]; dm_vibration vPeak = {0.8f, 160, 0, 320}; jc1_rumble_encode(&vPeak, wantPeak);
+    b = proBt.report.bytes;
+    assert(b[0] == 0x10 && !memcmp(b + 2, wantPeak, 4) && !memcmp(b + 6, jc1_neutral_rumble, 4));
+    advance(0.015);   // 15 ms later: sends neutral and goes idle
+    assert(proBt.reports.count == before + 2);
+    b = proBt.report.bytes;
+    assert(b[0] == 0x10 && !memcmp(b + 2, jc1_neutral_rumble, 8));
+    advance(0.2);
+    assert(proBt.reports.count == before + 2);   // idle: no refresh timers while silent
+    // Rumble cutoff (DM_RUMBLE_MIN) and gain apply to the Pro Controller route
+    rumble_min = 0.5f; gain = 2.0f;
+    before = proBt.reports.count;
+    send_pair(0.2f, 0);   // 0.2 * 2 = 0.4 <= 0.5: silenced by cutoff
+    assert(proBt.reports.count == before);
+    send_pair(0.375f, 0);   // 0.375 * 2 = 0.75 -> stretched to 0.5
+    assert(proBt.reports.count == before + 1);
+    uint8_t wantCut[4]; dm_vibration vCut = {0.5f, 160, 0, 320}; jc1_rumble_encode(&vCut, wantCut);
+    assert(!memcmp((const uint8_t *)proBt.report.bytes + 2, wantCut, 4));
+    rumble_min = 0; gain = 1;
+    // Focus suspend immediately silences and cancels pending refreshes; returning focus replays nothing
+    before = proBt.reports.count;
+    NSUInteger usbBefore = proUsb.reports.count;
+    suspend(DM_HAPTICS_INACTIVE, YES); drain();
+    assert(proBt.reports.count == before + 1 && !memcmp((const uint8_t *)proBt.report.bytes + 2, jc1_neutral_rumble, 8));
+    assert(proUsb.reports.count == usbBefore + 1 && !memcmp((const uint8_t *)proUsb.report.bytes + 2, jc1_neutral_rumble, 8));
+    suspend(DM_HAPTICS_INACTIVE, NO); advance(0.1);
+    assert(proBt.reports.count == before + 1 && proUsb.reports.count == usbBefore + 1);
+    // Switching a player to a sink closes its Pro Controller HID handle; clearing the sink re-acquires it
+    dm_haptics_apple_set_sink(0, test_sink); drain();
+    assert(!pro_of(0) && proBt.closes == 1);
+    dm_haptics_apple_set_sink(0, NULL); drain();
+    assert(pro_of(0) == proBt && proBt.opens == 2);
+    // Failed silence write on a gone device tries once at the pacing boundary and does not spin retrying silence
+    send_pair(0.6f, 0);
+    advance(0.005); proBt.failReport = YES; send_pair(0, 0);
+    before = proBt.reports.count;
+    int attemptsBefore = proBt.reportAttempts;
+    advance(0.2);
+    assert(proBt.reports.count == before && proBt.reportAttempts == attemptsBefore + 1);
+    proBt.failReport = NO;
+    // Disconnect stops an active controller once and releases every IOKit object
+    dm_vibration_update pu2[] = {{1, 0, {0.7f, 160, 0, 320}}};
+    dm_haptics_send(pu2, 1); drain();
+    usbBefore = proUsb.reports.count;
+    dm_haptics_apple_controller(0, nil); dm_haptics_apple_controller(1, nil); drain();
+    assert(!pro_of(0) && !pro_of(1) && proBt.closes == 2 && proUsb.closes == 1 && objects == 0);
+    assert(proUsb.reports.count == usbBefore + 1 && !memcmp((const uint8_t *)proUsb.report.bytes + 2, jc1_neutral_rumble, 8));
+
+    // 8BitDo Ultimate 2 Wireless (2DC8:6012) route: taken only when GameController gives no haptics and a live gamepad interface accepts report 0x05
+    [registry removeAllObjects];
+    TestController *eb = [TestController new]; eb.haptics = [TestHaptics new]; eb.haptics.supportedLocalities = [NSSet set]; eb.vendorName = @"8BitDo Ultimate 2 Wireless";
+    dm_haptics_apple_controller(0, (id)eb); drain();
+    assert(!erm_hid_of(0) && channels[0].count == 0);   // no HID device: stays without rumble
+    dm_haptics_apple_controller(0, nil); drain();
+    // Skips another 8BitDo PID, non-gamepad interface (keyboard), synthetic device, refused open, and dead/unsupported entry whose 0x05 probe fails
+    hid_add_vp(0x2DC8, 0x301B);
+    TestHid *ebKeys = hid_add_vp(0x2DC8, 0x6012); ebKeys.usage = 6;
+    TestHid *ebSynth = hid_add_vp(0x2DC8, 0x6012); ebSynth.synthetic = YES;
+    TestHid *ebRefused = hid_add_vp(0x2DC8, 0x6012); ebRefused.failOpen = YES;
+    TestHid *ebDead = hid_add_vp(0x2DC8, 0x6012); ebDead.failReport = YES;
+    TestHid *ebPad = hid_add_vp(0x2DC8, 0x6012);
+    // A controller with haptics of its own or another name does not take the 8BitDo HID device
+    TestController *ebHaptic = [TestController new]; ebHaptic.haptics = [TestHaptics new]; ebHaptic.vendorName = @"8BitDo Pro 2";
+    dm_haptics_apple_controller(0, (id)ebHaptic); drain();
+    assert(!erm_hid_of(0) && channels[0].count == 1 && ebPad.opens == 0);
+    TestController *generic = [TestController new]; generic.haptics = [TestHaptics new]; generic.haptics.supportedLocalities = [NSSet set]; generic.vendorName = @"Generic Gamepad";
+    dm_haptics_apple_controller(0, (id)generic); drain();
+    assert(!erm_hid_of(0) && channels[0].count == 0 && ebPad.opens == 0);
+    // Live gamepad connects after probing {0x05, 0, 0, 0, 0}
+    dm_haptics_apple_controller(0, (id)eb); drain();
+    assert(erm_hid_of(0) == ebPad && ebPad.opens == 1 && ebSynth.opens == 0 && ebKeys.opens == 1 && ebKeys.closes == 1 && ebDead.opens == 1 && ebDead.closes == 1);
+    assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmErmHidChannel.class]);
+    assert(ebPad.reports.count == 1 && ebPad.report.length == 5);
+    b = ebPad.report.bytes;
+    assert(b[0] == 0x05 && b[1] == 0 && b[2] == 0 && b[3] == 0 && b[4] == 0);
+    // Second 8BitDo gets its own HID device
+    TestHid *ebPad2 = hid_add_vp(0x2DC8, 0x6012);
+    TestController *eb2 = [TestController new]; eb2.haptics = [TestHaptics new]; eb2.haptics.supportedLocalities = [NSSet set]; eb2.vendorName = @"8BitDo Ultimate 2 Wireless";
+    dm_haptics_apple_controller(1, (id)eb2); drain();
+    assert(erm_hid_of(1) == ebPad2 && erm_hid_of(0) == ebPad && ebPad2.reports.count == 1);
+    // Linear 0.85/0.15 low/high band mix: strong motor follows low band, weak motor follows high band independently
+    dm_vibration_update ebu[] = {{0, 0, {1, 160, 0, 320}}, {0, 1, {0, 160, 0, 320}}, {1, 0, {0, 160, 0, 320}}, {1, 1, {0, 160, 1, 320}}};
+    dm_haptics_send(ebu, 4); drain();
+    b = ebPad.report.bytes;
+    assert(ebPad.reports.count == 2 && ebPad.report.length == 5 && b[0] == 0x05 && b[1] == 217 && b[2] == 0 && b[3] == 0 && b[4] == 0);
+    b = ebPad2.report.bytes;
+    assert(ebPad2.reports.count == 2 && ebPad2.report.length == 5 && b[0] == 0x05 && b[1] == 0 && b[2] == 217 && b[3] == 0 && b[4] == 0);
+    // Steady active level refreshes every 50 ms without extra writes in between
+    advance(0.049);
+    assert(ebPad.reports.count == 2 && ebPad2.reports.count == 2);
+    advance(0.001);
+    assert(ebPad.reports.count == 3 && ebPad2.reports.count == 3);
+    advance(0.050);
+    assert(ebPad.reports.count == 4 && ebPad2.reports.count == 4);
+    // 20 ms pacing with peak-hold: a 5 ms spike cleared at 10 ms is not dropped, then silence goes out three times 20 ms apart and ticks stop
+    before = ebPad.reports.count;
+    advance(0.005); send_pair(0.8f, 0.8f);   // low band 0.8 -> 204
+    assert(ebPad.reports.count == before);   // throttled inside 20 ms
+    advance(0.005); send_pair(0, 0);
+    assert(ebPad.reports.count == before);
+    advance(0.010);   // 20 ms after last send: plays held peak (204)
+    b = ebPad.report.bytes;
+    assert(ebPad.reports.count == before + 1 && b[1] == 204 && b[2] == 0);
+    advance(0.020);   // 1st zero report
+    b = ebPad.report.bytes;
+    assert(ebPad.reports.count == before + 2 && b[1] == 0 && b[2] == 0);
+    advance(0.020);   // 2nd zero report
+    assert(ebPad.reports.count == before + 3);
+    advance(0.020);   // 3rd zero report -> idle
+    assert(ebPad.reports.count == before + 4);
+    advance(0.2);
+    assert(ebPad.reports.count == before + 4);   // idle: no timers while silent
+    // Rumble cutoff (DM_RUMBLE_MIN) and gain apply linearly
+    rumble_min = 0.5f; gain = 2.0f;
+    before = ebPad.reports.count;
+    send_pair(0.2f, 0.2f);   // 0.2 * 2 = 0.4 <= 0.5: silenced
+    assert(ebPad.reports.count == before);
+    send_pair(0.375f, 0.375f);   // 0.375 * 2 = 0.75 -> stretched to 0.5 -> 128
+    b = ebPad.report.bytes;
+    assert(ebPad.reports.count == before + 1 && b[1] == 128 && b[2] == 0);
+    rumble_min = 0; gain = 1;
+    // Focus suspend immediately silences once and cancels pending refreshes; returning focus replays nothing
+    before = ebPad.reports.count;
+    NSUInteger eb2Before = ebPad2.reports.count;
+    suspend(DM_HAPTICS_INACTIVE, YES); drain();
+    b = ebPad.report.bytes;
+    assert(ebPad.reports.count == before + 1 && b[1] == 0 && b[2] == 0);
+    b = ebPad2.report.bytes;
+    assert(ebPad2.reports.count == eb2Before + 1 && b[1] == 0 && b[2] == 0);
+    suspend(DM_HAPTICS_INACTIVE, NO); advance(0.2);
+    assert(ebPad.reports.count == before + 1 && ebPad2.reports.count == eb2Before + 1);
+    // Switching a player to a sink closes its HID handle; clearing the sink re-acquires it
+    dm_haptics_apple_set_sink(0, test_sink); drain();
+    assert(!erm_hid_of(0) && ebPad.closes == 1);
+    dm_haptics_apple_set_sink(0, NULL); drain();
+    assert(erm_hid_of(0) == ebPad && ebPad.opens == 2);
+    // Failed silence write on a gone device tries once at the pacing boundary and does not spin retrying silence
+    send_pair(0.6f, 0.6f);
+    advance(0.005); ebPad.failReport = YES; send_pair(0, 0);
+    before = ebPad.reports.count;
+    attemptsBefore = ebPad.reportAttempts;
+    advance(0.2);
+    assert(ebPad.reports.count == before && ebPad.reportAttempts == attemptsBefore + 1);
+    ebPad.failReport = NO;
+    // Disconnect stops an active controller once and releases every IOKit object
+    dm_vibration_update ebu2[] = {{1, 0, {0.7f, 160, 0, 320}}, {1, 1, {0.7f, 160, 0, 320}}};
+    dm_haptics_send(ebu2, 2); drain();
+    eb2Before = ebPad2.reports.count;
+    dm_haptics_apple_controller(0, nil); dm_haptics_apple_controller(1, nil); drain();
+    assert(!erm_hid_of(0) && !erm_hid_of(1) && ebPad.closes == 2 && ebPad2.closes == 1 && objects == 0);
+    b = ebPad2.report.bytes;
+    assert(ebPad2.reports.count == eb2Before + 1 && b[1] == 0 && b[2] == 0);
+    advance(0.2);
+    assert(ebPad2.reports.count == eb2Before + 1);
+
+    // Stadia Controller (18D1:9400) route: shares the zero-locality dual-ERM HID driver with 16-bit LE report 0x05, 20 ms peak-hold pacing,
+    // no active refresh, 3 zero stops over Bluetooth Low Energy (1 over USB), failed-write uncertainty, and DM_RUMBLE_LOG tracing
+    [registry removeAllObjects];
+    const uint8_t stadiaZero[5] = {5, 0, 0, 0, 0};
+    // Skips another Google PID, non-gamepad interface, synthetic device, refused open, and dead/unsupported entry whose zero probe fails
+    hid_add_vp(0x18D1, 0x9401);
+    TestHid *stKeys = hid_add_vp(0x18D1, 0x9400); stKeys.usage = 6;
+    TestHid *stSynth = hid_add_vp(0x18D1, 0x9400); stSynth.synthetic = YES;
+    TestHid *stRefused = hid_add_vp(0x18D1, 0x9400); stRefused.failOpen = YES;
+    TestHid *stDead = hid_add_vp(0x18D1, 0x9400); stDead.failReport = YES;
+    TestController *st = [TestController new]; st.haptics = [TestHaptics new]; st.haptics.supportedLocalities = [NSSet set]; st.vendorName = @"Stadia Controller rev. A";
+    dm_haptics_apple_controller(0, (id)st); drain();
+    assert(!erm_hid_of(0) && !(dm_haptics_available() & 1) && stSynth.opens == 0 && stKeys.opens == 1 && stKeys.closes == 1 && stDead.opens == 1 && stDead.closes == 1);
+    dm_haptics_apple_controller(0, nil); drain();
+    // A Stadia controller that exposes Core Haptics localities keeps Core Haptics and does not open HID
+    TestHid *stAvail = hid_add_vp(0x18D1, 0x9400);
+    TestController *stHaptic = [TestController new]; stHaptic.haptics = [TestHaptics new]; stHaptic.vendorName = @"Stadia Controller rev. A";
+    dm_haptics_apple_controller(0, (id)stHaptic); drain();
+    assert(!erm_hid_of(0) && channels[0].count == 1 && stAvail.opens == 0);
+    dm_haptics_apple_controller(0, nil); drain();
+    [registry removeAllObjects];
+    // Exercise both USB and macOS's "Bluetooth Low Energy" transport string, including DM_RUMBLE_LOG tracing
+    for (int bt = 0; bt < 2; bt++) {
+        rumble_log = bt == 1;
+        TestHid *pad = hid_add_vp(0x18D1, 0x9400); pad.bluetooth = bt; pad.transport = bt ? @"Bluetooth Low Energy" : @"USB";
+        TestController *sc = [TestController new]; sc.haptics = [TestHaptics new]; sc.haptics.supportedLocalities = [NSSet set]; sc.vendorName = @"Stadia Controller rev. A";
+        dm_haptics_apple_controller(0, (id)sc); drain();
+        assert(erm_hid_of(0) == pad && pad.opens == 1 && pad.reports.count == 1 && !memcmp(pad.report.bytes, stadiaZero, 5) && (dm_haptics_available() & 1));
+        assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmErmHidChannel.class] && erm_hid[0].bluetooth == (BOOL)bt);
+        // Failed nonzero write sets uncertain=YES, clears guest state, and sends an explicit zero report once the transport recovers
+        pad.failReport = YES; send_pair(0.2f, 0);
+        assert(erm_hid[0].uncertain && dm_haptics_actual(0, 0).amplitude_low == 0);
+        attemptsBefore = pad.reportAttempts; pad.failReport = NO;
+        advance(0.020);
+        assert(pad.reportAttempts == attemptsBefore + 1 && !erm_hid[0].uncertain && !memcmp(pad.report.bytes, stadiaZero, 5));
+        // Exact 5-byte 16-bit LE encoding with linear 0.85/0.15 mix; steady active state does not resend or run refresh timers
+        advance(0.020);
+        dm_vibration_update su[] = {{0, 0, {1, 160, 0, 320}}, {0, 1, {0, 160, 1, 320}}};
+        dm_haptics_send(su, 2); drain();
+        const uint8_t mixed[5] = {5, 0x99, 0xD9, 0x99, 0xD9};
+        assert(pad.report.length == 5 && !memcmp(pad.report.bytes, mixed, 5));
+        before = pad.reports.count;
+        dm_haptics_send(su, 2); drain(); advance(0.2);
+        assert(pad.reports.count == before);   // unchanged output is not resent and no active refresh fires
+        // 20 ms peak-hold pacing: 5 ms spike cleared at 10 ms plays peak at 20 ms, then 3 zero stops over BLE or 1 over USB
+        before = pad.reports.count;
+        send_pair(0.5f, 0.5f);   // immediate (>= 20 ms since last report)
+        assert(pad.reports.count == before + 1);
+        advance(0.005); send_pair(0.8f, 0.8f);   // throttled inside 20 ms
+        assert(pad.reports.count == before + 1);
+        advance(0.005); send_pair(0, 0);
+        assert(pad.reports.count == before + 1);
+        advance(0.010);   // 20 ms boundary: plays held 0.8 peak (52428 = 0xCCCC)
+        b = pad.report.bytes;
+        assert(pad.reports.count == before + 2 && b[0] == 5 && b[1] == 0xCC && b[2] == 0xCC && b[3] == 0 && b[4] == 0);
+        int wantStops = bt ? 3 : 1;
+        for (int k = 1; k <= wantStops; k++) {
+            advance(0.020);
+            assert(pad.reports.count == before + 2 + (NSUInteger)k && !memcmp(pad.report.bytes, stadiaZero, 5));
+        }
+        advance(0.2);
+        assert(pad.reports.count == before + 2 + (NSUInteger)wantStops);   // idle after stops
+        // On an idle BLE link, focus suspend still sends a safety zero report in case an earlier BLE stop was dropped
+        before = pad.reports.count;
+        suspend(DM_HAPTICS_INACTIVE, YES); drain();
+        assert(pad.reports.count == before + (bt ? 1u : 0u) && !memcmp(pad.report.bytes, stadiaZero, 5));
+        suspend(DM_HAPTICS_INACTIVE, NO); drain();
+        // Gain saturation and DM_RUMBLE_MIN cutoff
+        advance(0.020);
+        gain = 3; send_pair(1, 1); gain = 1;
+        b = pad.report.bytes;
+        assert(b[1] == 255 && b[2] == 255 && b[3] == 0 && b[4] == 0);
+        // Stale epoch after focus suspend is dropped
+        dm_haptic_state old = {0, dm_haptics_epoch(0), {{1, 160, 0, 320}, {0, 160, 1, 320}}};
+        suspend(DM_HAPTICS_INACTIVE, YES); drain(); assert(!memcmp(pad.report.bytes, stadiaZero, 5));
+        suspend(DM_HAPTICS_INACTIVE, NO); apply(old); drain(); assert(!memcmp(pad.report.bytes, stadiaZero, 5));
+        // Enable/disable and shutdown silence the controller
+        advance(0.020); dm_haptics_send(su, 2); drain(); assert(!memcmp(pad.report.bytes, mixed, 5));
+        dm_haptics_set_enabled(0); drain(); advance(0.080); assert(!memcmp(pad.report.bytes, stadiaZero, 5));
+        dm_haptics_set_enabled(1); dm_haptics_send(su, 2); drain(); assert(!memcmp(pad.report.bytes, mixed, 5));
+        // Failed nonzero write followed immediately by suspend still sends zero once transport recovers
+        advance(0.020); pad.failReport = YES; send_pair(0.1f, 0); pad.failReport = NO;
+        suspend(DM_HAPTICS_INACTIVE, YES); drain(); assert(!erm_hid[0].uncertain && !memcmp(pad.report.bytes, stadiaZero, 5));
+        suspend(DM_HAPTICS_INACTIVE, NO);
+        advance(0.020); dm_haptics_send(su, 2); drain(); dm_haptics_apple_shutdown(); drain(); assert(!memcmp(pad.report.bytes, stadiaZero, 5));
+        suspend(DM_HAPTICS_INACTIVE, NO);
+        // Sink handover closes and re-acquires the Stadia HID device
+        dm_haptics_apple_set_sink(0, test_sink); drain();
+        assert(!erm_hid_of(0) && pad.closes == 1);
+        dm_haptics_apple_set_sink(0, NULL); drain();
+        assert(erm_hid_of(0) == pad && pad.opens == 2);
+        dm_haptics_apple_controller(0, nil); drain();
+        assert(pad.closes == 2 && !erm_hid_of(0) && !memcmp(pad.report.bytes, stadiaZero, 5));
+        [registry removeObject:pad];
+    }
+    rumble_log = NO;
+    // Two Stadia controllers (USB + BLE) get distinct HID devices and disconnect independently
+    TestHid *stUsb = hid_add_vp(0x18D1, 0x9400); stUsb.bluetooth = NO; stUsb.transport = @"USB";
+    TestHid *stBle = hid_add_vp(0x18D1, 0x9400); stBle.bluetooth = YES; stBle.transport = @"Bluetooth Low Energy";
+    TestController *sc1 = [TestController new]; sc1.haptics = [TestHaptics new]; sc1.haptics.supportedLocalities = [NSSet set]; sc1.vendorName = @"Stadia Controller rev. A";
+    TestController *sc2 = [TestController new]; sc2.haptics = [TestHaptics new]; sc2.haptics.supportedLocalities = [NSSet set]; sc2.vendorName = @"Stadia Controller rev. A";
+    dm_haptics_apple_controller(0, (id)sc1); dm_haptics_apple_controller(1, (id)sc2); drain();
+    assert(erm_hid_of(0) == stUsb && erm_hid_of(1) == stBle && erm_hid[0].id != erm_hid[1].id && stUsb.opens == 1 && stBle.opens == 1);
+    send_pair(1, 0); NSUInteger otherReports = stBle.reports.count;
+    dm_haptics_apple_controller(0, nil); drain(); assert(stBle.reports.count == otherReports && stUsb.closes == 1);
+    dm_haptics_apple_controller(1, nil); drain(); assert(stBle.closes == 1 && objects == 0);
+    [registry removeAllObjects];
+
+    // Amazon Luna Controller (0171:0419) route: shares erm_hid_route (zero localities, 9-byte PID Set Effect report 0x03, scale 0-100),
+    // skips the connect probe so old firmware cannot block connect for 30 s, runs writes on a per-output queue with peak-hold coalescing,
+    // and disables the spec for the session on kIOReturnTimeout so bluetoothd's forced disconnect/reconnect does not loop 30 s timeouts.
+    const uint8_t lunaZero[9] = {0x03, 0x0F, 0, 0, 0, 0, 0xFF, 0x00, 0xEB};
+    hid_add_vp(0x0171, 0x0418);
+    TestHid *lnKeys = hid_add_vp(0x0171, 0x0419); lnKeys.usage = 6; lnKeys.transport = @"Bluetooth Low Energy";
+    TestHid *lnSynth = hid_add_vp(0x0171, 0x0419); lnSynth.synthetic = YES; lnSynth.transport = @"Bluetooth Low Energy";
+    TestHid *lnRefused = hid_add_vp(0x0171, 0x0419); lnRefused.failOpen = YES; lnRefused.transport = @"Bluetooth Low Energy";
+    TestController *lc = [TestController new]; lc.haptics = [TestHaptics new]; lc.haptics.supportedLocalities = [NSSet set]; lc.vendorName = @"Luna Gamepad";
+    dm_haptics_apple_controller(0, (id)lc); drain();
+    assert(!erm_hid_of(0) && !(dm_haptics_available() & 1) && lnSynth.opens == 0 && lnKeys.opens == 1 && lnKeys.closes == 1);
+    dm_haptics_apple_controller(0, nil); drain();
+    // A Luna exposing Core Haptics localities keeps Core Haptics and does not open HID
+    TestHid *lnPad = hid_add_vp(0x0171, 0x0419); lnPad.transport = @"Bluetooth Low Energy";
+    TestController *lcHaptic = [TestController new]; lcHaptic.haptics = [TestHaptics new]; lcHaptic.vendorName = @"Luna Gamepad";
+    dm_haptics_apple_controller(0, (id)lcHaptic); drain();
+    assert(!erm_hid_of(0) && channels[0].count == 1 && lnPad.opens == 0);
+    dm_haptics_apple_controller(0, nil); drain();
+    // Connects beside a DualShock 4: each takes its own vendor's device, and Luna sends no connect probe
+    TestHid *dsAlongside = hid_add(0x05C4);
+    TestController *dsAlongsideCtrl = [TestController new]; dsAlongsideCtrl.haptics = [TestHaptics new]; dsAlongsideCtrl.productCategory = GCProductCategoryDualShock4;
+    dm_haptics_apple_controller(0, (id)lc); dm_haptics_apple_controller(1, (id)dsAlongsideCtrl); drain();
+    assert(erm_hid_of(0) == lnPad && hid_of(1) == dsAlongside && lnPad.opens == 1 && lnPad.reports.count == 0);
+    assert(channels[0].count == 2 && [channels[0][0] isKindOfClass:DmErmHidChannel.class] && (dm_haptics_available() & 1));
+    // Exact 9-byte PID Set Effect report (0.85 * 100 = 85), unchanged levels not resent, single BLE stop, no idle BLE safety zero
+    dm_vibration_update lu[] = {{0, 0, {1, 160, 0, 320}}, {0, 1, {0, 160, 1, 320}}};
+    dm_haptics_send(lu, 2); drain();
+    assert(lnPad.reports.count == 1 && lnPad.report.length == 9 && !memcmp(lnPad.report.bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 85, 85, 0xFF, 0x00, 0xEB}, 9));
+    dm_haptics_send(lu, 2); drain();
+    assert(lnPad.reports.count == 1);   // unchanged levels are not resent
+    send_pair(0, 0);
+    assert(lnPad.reports.count == 2 && !memcmp(lnPad.report.bytes, lunaZero, 9));
+    advance(0.1);
+    assert(lnPad.reports.count == 2);   // single stop on acknowledged BLE; no extra stops or refreshes
+    suspend(DM_HAPTICS_INACTIVE, YES); drain();
+    assert(lnPad.reports.count == 2);   // idle acknowledged BLE link does not send a redundant safety zero
+    suspend(DM_HAPTICS_INACTIVE, NO); drain();
+    // DM_RUMBLE_MIN and gain apply to Luna's 0-100 scale
+    rumble_min = 0.5f; gain = 2.0f;
+    before = lnPad.reports.count;
+    send_pair(0.2f, 0.2f);   // 0.2 * 2 = 0.4 <= 0.5: silent
+    assert(lnPad.reports.count == before);
+    send_pair(0.375f, 0.375f);   // 0.375 * 2 = 0.75 -> stretched to 0.5 -> 50
+    assert(lnPad.reports.count == before + 1 && !memcmp(lnPad.report.bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 50, 0, 0xFF, 0x00, 0xEB}, 9));
+    rumble_min = 0; gain = 1;
+    send_pair(0, 0);
+    // Sink handover closes and re-acquires the Luna HID device
+    dm_haptics_apple_set_sink(0, test_sink); drain();
+    assert(!erm_hid_of(0) && lnPad.closes == 1);
+    dm_haptics_apple_set_sink(0, NULL); drain();
+    assert(erm_hid_of(0) == lnPad && lnPad.opens == 2);
+    // Per-output off-queue writer: while player 0's Luna write blocks, updates merge with peak-hold, player 1 is NOT head-of-line blocked,
+    // and short pulses ending mid-write are preserved instead of dropped
+    dm_haptics_apple_controller(1, nil); drain();
+    TestHid *lnPad2 = hid_add_vp(0x0171, 0x0419); lnPad2.transport = @"Bluetooth Low Energy";
+    TestController *lc2 = [TestController new]; lc2.haptics = [TestHaptics new]; lc2.haptics.supportedLocalities = [NSSet set]; lc2.vendorName = @"Luna Gamepad";
+    dm_haptics_apple_controller(1, (id)lc2); drain();
+    assert(erm_hid_of(1) == lnPad2);
+    lnPad.writeStarted = dispatch_semaphore_create(0);
+    lnPad.writeGate = dispatch_semaphore_create(0);
+    before = lnPad.reports.count;
+    dm_vibration_update l0a[] = {{0, 0, {0.1f, 160, 0, 320}}, {0, 1, {0.1f, 160, 0, 320}}};
+    dm_haptics_send(l0a, 2);   // [10, 0] enters blocked write
+    dispatch_semaphore_wait(lnPad.writeStarted, DISPATCH_TIME_FOREVER);
+    // Player 1's Luna writes immediately without waiting on player 0's blocked BLE write
+    dm_vibration_update l1a[] = {{1, 0, {0.6f, 160, 0, 320}}, {1, 1, {0.6f, 160, 0, 320}}};
+    dm_haptics_send(l1a, 2);
+    dispatch_sync(queue, ^{}); dispatch_sync(erm_hid[1].io->q, ^{}); dispatch_sync(queue, ^{});
+    assert(lnPad2.reports.count == 1 && !memcmp(lnPad2.report.bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 60, 0, 0xFF, 0x00, 0xEB}, 9));
+    // While player 0 is blocked, send 0.2 then 0.3 + high 0.05 -> merges into one follow-up report [30, 5]
+    dm_vibration_update l0b[] = {{0, 0, {0.2f, 160, 0, 320}}, {0, 1, {0.2f, 160, 0, 320}}};
+    dm_vibration_update l0c[] = {{0, 0, {0.3f, 160, 0.05f, 320}}, {0, 1, {0.3f, 160, 0.05f, 320}}};
+    dm_haptics_send(l0b, 2); dm_haptics_send(l0c, 2);
+    dispatch_sync(queue, ^{});   // both updates processed on queue while write 1 is still blocked
+    dispatch_semaphore_signal(lnPad.writeGate);   // release [10, 0]
+    dispatch_semaphore_wait(lnPad.writeStarted, DISPATCH_TIME_FOREVER);   // merged [30, 5] starts
+    // While [30, 5] is blocked, send a short pulse 0.8 -> 0: peak [80, 0] must play, then zero stop
+    dm_vibration_update l0p[] = {{0, 0, {0.8f, 160, 0, 320}}, {0, 1, {0.8f, 160, 0, 320}}};
+    dm_vibration_update l0z[] = {{0, 0, {0, 160, 0, 320}}, {0, 1, {0, 160, 0, 320}}};
+    dm_haptics_send(l0p, 2); dm_haptics_send(l0z, 2);
+    dispatch_sync(queue, ^{});
+    lnPad.writeStarted = nil;
+    dispatch_semaphore_signal(lnPad.writeGate);   // release [30, 5]
+    dispatch_semaphore_signal(lnPad.writeGate);   // release peak [80, 0]
+    dispatch_semaphore_signal(lnPad.writeGate);   // release stop [0, 0]
+    drain();
+    lnPad.writeGate = nil;
+    assert(lnPad.reports.count == before + 4);
+    assert(!memcmp(lnPad.reports[before + 0].bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 10, 0, 0xFF, 0x00, 0xEB}, 9));
+    assert(!memcmp(lnPad.reports[before + 1].bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 30, 5, 0xFF, 0x00, 0xEB}, 9));
+    assert(!memcmp(lnPad.reports[before + 2].bytes, (const uint8_t[9]){0x03, 0x0F, 0, 0, 80, 0, 0xFF, 0x00, 0xEB}, 9));
+    assert(!memcmp(lnPad.reports[before + 3].bytes, lunaZero, 9));
+    // Focus suspend while a nonzero write is in flight queues an immediate zero stop as soon as the write finishes
+    lnPad.writeStarted = dispatch_semaphore_create(0);
+    lnPad.writeGate = dispatch_semaphore_create(0);
+    before = lnPad.reports.count;
+    dm_vibration_update l0s[] = {{0, 0, {0.5f, 160, 0, 320}}, {0, 1, {0.5f, 160, 0, 320}}};
+    dm_haptics_send(l0s, 2);
+    dispatch_semaphore_wait(lnPad.writeStarted, DISPATCH_TIME_FOREVER);
+    suspend(DM_HAPTICS_INACTIVE, YES);   // must not deadlock waiting on the blocked BLE write
+    lnPad.writeStarted = nil;
+    dispatch_semaphore_signal(lnPad.writeGate);   // release [50, 0]
+    dispatch_semaphore_signal(lnPad.writeGate);   // release deferred suspend stop [0, 0]
+    drain();
+    lnPad.writeGate = nil;
+    assert(lnPad.reports.count == before + 2 && !memcmp(lnPad.report.bytes, lunaZero, 9));
+    suspend(DM_HAPTICS_INACTIVE, NO); drain();
+    // Disconnect while a nonzero write is in flight sends one release stop and closes the handle once done
+    lnPad.writeStarted = dispatch_semaphore_create(0);
+    lnPad.writeGate = dispatch_semaphore_create(0);
+    before = lnPad.reports.count;
+    int closesBefore = lnPad.closes;
+    dm_haptics_send(l0s, 2);
+    dispatch_semaphore_wait(lnPad.writeStarted, DISPATCH_TIME_FOREVER);
+    dm_haptics_apple_controller(0, nil);   // returns without waiting for the blocked write; keeps dev open until done
+    assert(!erm_hid_of(0) && lnPad.closes == closesBefore);
+    lnPad.writeStarted = nil;
+    dispatch_semaphore_signal(lnPad.writeGate);   // release [50, 0]
+    dispatch_semaphore_signal(lnPad.writeGate);   // release disconnect stop [0, 0]
+    drain();
+    lnPad.writeGate = nil;
+    assert(lnPad.reports.count == before + 2 && !memcmp(lnPad.report.bytes, lunaZero, 9) && lnPad.closes == closesBefore + 1);
+    // Timeout (firmware 305164020): disables the route immediately, closes the handle, and latches the spec for the session
+    // so bluetoothd's forced disconnect + reconnect does not loop 30 s timeouts
+    dm_haptics_apple_controller(1, nil); drain();
+    assert(lnPad2.closes == 1);
+    rumble_log = YES;
+    dm_haptics_apple_controller(0, (id)lc); drain();
+    assert(erm_hid_of(0) == lnPad);
+    lnPad.reportError = kIOReturnTimeout;
+    attemptsBefore = lnPad.reportAttempts;
+    closesBefore = lnPad.closes;
+    int opensBefore = lnPad.opens;
+    send_pair(0.4f, 0.4f);
+    assert(lnPad.reportAttempts == attemptsBefore + 1 && !erm_hid_of(0) && !(dm_haptics_available() & 1) && lnPad.closes == closesBefore + 1);
+    lnPad.reportError = kIOReturnSuccess;
+    send_pair(0.6f, 0.6f);
+    assert(lnPad.reportAttempts == attemptsBefore + 1);   // nothing sent after timeout
+    // Reconnect after timeout stays disabled for the session
+    dm_haptics_apple_controller(0, nil); drain();
+    dm_haptics_apple_controller(0, (id)lc); drain();
+    assert(!erm_hid_of(0) && !(dm_haptics_available() & 1) && lnPad.opens == opensBefore);
+    dm_haptics_apple_controller(0, nil); drain();
+    // Disconnect while a timing-out write is in flight: skips the release stop (no second 30 s hang), closes once done,
+    // latches the timeout for the session, and does not disturb a replacement controller on the same player slot
+    dispatch_sync(queue, ^{ erm_hid_timed_out = 0; });
+    dm_haptics_apple_controller(0, (id)lc); drain();
+    lnPad.writeStarted = dispatch_semaphore_create(0);
+    lnPad.writeGate = dispatch_semaphore_create(0);
+    lnPad.reportError = kIOReturnTimeout;
+    attemptsBefore = lnPad.reportAttempts;
+    closesBefore = lnPad.closes;
+    dm_haptics_send(l0s, 2);
+    dispatch_semaphore_wait(lnPad.writeStarted, DISPATCH_TIME_FOREVER);
+    dm_haptics_apple_controller(0, (id)dsAlongsideCtrl);   // replace player 0 with DS4 while Luna write is stuck
+    assert(hid_of(0) == dsAlongside && (dm_haptics_available() & 1));
+    lnPad.writeStarted = nil;
+    dispatch_semaphore_signal(lnPad.writeGate);   // stuck write returns kIOReturnTimeout
+    drain();
+    lnPad.writeGate = nil;
+    lnPad.reportError = kIOReturnSuccess;
+    assert(lnPad.reportAttempts == attemptsBefore + 1 && lnPad.closes == closesBefore + 1);   // no second stop attempt
+    assert(hid_of(0) == dsAlongside && (dm_haptics_available() & 1));   // replacement controller unaffected
+    dm_haptics_apple_controller(0, (id)lc); drain();
+    assert(!erm_hid_of(0) && !(dm_haptics_available() & 1));   // timeout still latched for Luna
+    dm_haptics_apple_controller(0, nil); drain();
+    rumble_log = NO;
+    dispatch_sync(queue, ^{ erm_hid_timed_out = 0; });
+    assert(objects == 0);
+    [registry removeAllObjects];
+
     dm_haptics_apple_shutdown();
-    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff and the DualShock 4 route passed");
+    puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes passed");
 } }

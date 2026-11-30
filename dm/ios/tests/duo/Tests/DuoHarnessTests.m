@@ -12,6 +12,7 @@
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DuoHarnessRuntime.h"
+#import "DmRotation.h"
 #include "dm_input.h"
 #include <math.h>
 #include <stdio.h>
@@ -97,6 +98,7 @@ typedef void (^DuoLiveHandler)(id<GCDevicePhysicalInput>, id<GCPhysicalInputElem
 @property (nonatomic, readonly) GCExtendedGamepad *extendedGamepad;
 @property (nonatomic, readonly) GCMotion *motion;
 @property (nonatomic, readonly) DuoLiveInput *input;
+@property (nonatomic) GCControllerPlayerIndex playerIndex;
 - (instancetype)initWithCategory:(NSString *)category;
 @end
 @implementation DuoLiveController
@@ -104,6 +106,7 @@ typedef void (^DuoLiveHandler)(id<GCDevicePhysicalInput>, id<GCPhysicalInputElem
     if ((self = [super init])) {
         _productCategory = [category copy];
         _input = [DuoLiveInput new];
+        _playerIndex = GCControllerPlayerIndexUnset;
     }
     return self;
 }
@@ -1429,13 +1432,17 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
     DuoLiveController *left = [[DuoLiveController alloc] initWithCategory:@"Nintendo Switch Joy-Con (L)"];
     DuoLiveController *right = [[DuoLiveController alloc] initWithCategory:@"Nintendo Switch Joy-Con (R)"];
+    left.playerIndex = GCControllerPlayerIndex3;
     [self setHarnessControllers:@[(GCController *)right, (GCController *)left] notification:GCControllerDidConnectNotification];
     XCTAssertEqual(duo_harness_state().connected_players, 0u);
+    XCTAssertEqual(left.playerIndex, GCControllerPlayerIndexUnset, @"Waiting controllers must clear any stale player index");
+    XCTAssertEqual(right.playerIndex, GCControllerPlayerIndexUnset);
     [left.input moveX:1 y:0];
     [left.input setPressed:YES button:GCInputButtonHome];
     XCTAssertEqual(duo_harness_state().connected_players, 0u, @"Stick and system Home must not join a player");
     [left.input setPressed:YES button:GCInputLeftShoulder];
     XCTAssertEqual(duo_harness_state().connected_players, 1u, @"First press gets player 1 even when listed second");
+    XCTAssertEqual(left.playerIndex, GCControllerPlayerIndex1);
     XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_L);
 
     NSUInteger originalSubviews = window.subviews.count;
@@ -1455,12 +1462,15 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [self waitForExpectations:@[closed] timeout:5];
     XCTAssertEqual(result, 1);
     XCTAssertEqual(duo_harness_state().connected_players, 3u);
+    XCTAssertEqual(right.playerIndex, GCControllerPlayerIndex2);
     XCTAssertEqual(duo_harness_state().players[1].buttons, 0u, @"The button that closed the prompt is held back until release");
     [right.input setPressed:NO button:GCInputButtonA];
     XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_L, @"Both players' current input is restored on release");
     [right.input setPressed:YES button:GCInputButtonA];
     XCTAssertEqual(duo_harness_state().players[1].buttons, DM_BTN_B);
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    XCTAssertEqual(left.playerIndex, GCControllerPlayerIndexUnset);
+    XCTAssertEqual(right.playerIndex, GCControllerPlayerIndexUnset);
 }
 
 - (void)testControllersKeepIndependentPlayersAndLayoutKeepsMotionState {
@@ -1470,6 +1480,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         XCTAssertTrue(first.isSnapshot);
         XCTAssertTrue(second.isSnapshot);
         [self setHarnessControllers:@[first, second] notification:GCControllerDidConnectNotification];
+        XCTAssertEqual(first.playerIndex, GCControllerPlayerIndex1);
+        XCTAssertEqual(second.playerIndex, GCControllerPlayerIndex2);
 
         CGRect bounds = CGRectMake(0, 0, 844, 390);
         UIView *pad = [self padForLayout:dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9) bounds:bounds];
@@ -1503,6 +1515,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         // Reordering the connected-controller snapshot must not move either player's slot.
         [self setHarnessControllers:@[second, first] notification:GCControllerDidConnectNotification];
         [self setHarnessControllers:@[second] notification:GCControllerDidDisconnectNotification];
+        XCTAssertEqual(first.playerIndex, GCControllerPlayerIndexUnset);
+        XCTAssertEqual(second.playerIndex, GCControllerPlayerIndex2);
         state = duo_harness_state();
         XCTAssertEqual(state.connected_players, 0x2);
         XCTAssertEqual(state.players[0].buttons, 0);
@@ -1516,6 +1530,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         XCTAssertEqual(state.players[1].buttons, DM_BTN_B);
 
         [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+        XCTAssertEqual(second.playerIndex, GCControllerPlayerIndexUnset);
         state = duo_harness_state();
         XCTAssertEqual(state.connected_players, 0);
         XCTAssertEqual(state.players[1].buttons, 0);
@@ -1524,5 +1539,34 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     }
 }
 
+// Rotation (DM_ROTATION): the view controllers' mask and the app's, which replaces the Info.plist list (main.m), so a phone can be locked upright
+- (void)testRotationSettingSetsTheOrientationMasks {
+    const UIInterfaceOrientationMask all = UIInterfaceOrientationMaskAll, land = UIInterfaceOrientationMaskLandscape,
+        upright = UIInterfaceOrientationMaskPortrait | UIInterfaceOrientationMaskPortraitUpsideDown;
+    XCTAssertEqual(dm_rotation_mask(NULL, all), all);
+    XCTAssertEqual(dm_rotation_mask("auto", land), land, @"auto keeps the device's own list");
+    XCTAssertEqual(dm_rotation_mask("landscape", all), land);
+    XCTAssertEqual(dm_rotation_mask("portrait", land), upright, @"portrait is allowed even where the Info.plist lists only landscape");
+    XCTAssertEqual(dm_rotation_mask("sideways", land), land, @"an unknown value is auto");
+
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    [root.view layoutIfNeeded];
+    unsetenv("DM_ROTATION");
+    BOOL pad = UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad;
+    XCTAssertEqual(root.supportedInterfaceOrientations, all);
+    XCTAssertEqual(front_ios_app_orientations(), pad ? all : land, @"auto: the Info.plist list for this device");
+    XCTAssertTrue(dm_setting_live("DM_ROTATION", NULL), @"the in-game menu offers Rotation");
+    dm_setting_live("DM_ROTATION", "landscape");
+    XCTAssertEqual(root.supportedInterfaceOrientations, land);
+    XCTAssertEqual(front_ios_app_orientations(), land);
+    dm_setting_live("DM_ROTATION", "portrait");
+    XCTAssertEqual(root.supportedInterfaceOrientations, upright);
+    XCTAssertEqual(front_ios_app_orientations(), upright);
+    dm_setting_live("DM_ROTATION", "auto");
+    XCTAssertEqual(root.supportedInterfaceOrientations, all);
+    XCTAssertEqual(front_ios_app_orientations(), pad ? all : land);
+    unsetenv("DM_ROTATION");
+}
 
 @end

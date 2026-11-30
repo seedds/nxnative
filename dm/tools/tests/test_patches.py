@@ -56,7 +56,7 @@ class Registry(unittest.TestCase):
         with self.assertRaisesRegex(AssertionError, 'invalid address'): env['stub_address'](0, 'test', 0)
 
     def test_no_build_claimed_twice(self):
-        for kind in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
+        for kind in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES'):
             seen = {}
             for p, m in MODS.items():
                 for bid in getattr(m, kind, {}):
@@ -68,6 +68,10 @@ class Registry(unittest.TestCase):
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 for off, ob, nb, why in cuts:
                     self.assertTrue(isinstance(off, int) and HEX.match(ob) and HEX.match(nb) and len(ob) == len(nb) and len(ob) % 8 == 0 and why, f'{p} {bid} {off:#x}')
+            for bid, offs in getattr(m, 'ALIAS_CUTS', {}).items():
+                self.assertRegex(bid, r'^[0-9a-f]{32}$')
+                own = {c[0] for c in getattr(m, 'CUTS', {}).get(bid, [])}
+                self.assertTrue(offs and len(offs) == len(set(offs)) and set(offs) <= own, f'{p} ALIAS_CUTS {bid}: not offsets of its CUTS')
             for bid, gates in getattr(m, 'OBS', {}).items():
                 for off, oid, word, why in gates:
                     self.assertTrue(isinstance(off, int) and isinstance(oid, int) and HEX.match(word) and len(word) == 8 and why, f'{p} {bid} {off:#x}')
@@ -78,7 +82,7 @@ class Registry(unittest.TestCase):
                 self.assertRegex(bid, r'^[0-9a-f]{32}$')
                 self.assertEqual(len(names), len(set(names)))
                 for name in names: self.assertRegex(name, r'^[A-Z][A-Z0-9_]*$')
-            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'BINDING')} - set(dir(__import__('nso_asm'))),
+            self.assertFalse({k for k in vars(m) if k.isupper() and k not in ('CUTS', 'ALIAS_CUTS', 'OBS', 'FRAME_STEP', 'STUBS', 'CAPABILITIES', 'MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS', 'BINDING')} - set(dir(__import__('nso_asm'))),
                              f'{p}: a table patch_nso.py does not read')
             # every patch file states each patch's binding (docs_patches.py "Binding"), and no goal is tighter than the binding now
             self.assertTrue(getattr(m, 'BINDING', None), f'{p}: no BINDING (docs/agents/game-patches.md, "Binding")')
@@ -108,14 +112,61 @@ class Registry(unittest.TestCase):
                 for rule in rules: validate(rule)
 
     def test_engine_rules(self):
-        # engine-wide rules (engine_patches.py): function-matched cuts of a game's own modules, never of Nintendo's sdk, whatever the profile
-        from nso_match import validate
+        # engine-wide rules (engine_patches.py): function-matched cuts and stubs of a game's own modules, never of Nintendo's sdk, whatever the profile
+        from nso_match import validate, validate_stub
         m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
         self.assertTrue(m['MATCH_CUTS'])
-        self.assertFalse({k for k in m if k.isupper()} - {'MATCH_CUTS'}, 'engine_patches.py holds only MATCH_CUTS: no build-keyed tables')
+        self.assertFalse({k for k in m if k.isupper()} - {'MATCH_CUTS', 'MATCH_STUBS'}, 'engine_patches.py holds only MATCH_CUTS and MATCH_STUBS: no build-keyed tables')
         for module, rules in m['MATCH_CUTS'].items():
             self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
             for rule in rules: validate(rule)
+        for module, rules in m.get('MATCH_STUBS', {}).items():
+            self.assertNotEqual(module, 'sdk', "Nintendo's SDK fixes belong in sdk_patches.py")
+            for rule in rules: validate_stub(rule)
+
+    def test_redengine_va_reserve_check(self):
+        # check_redengine_va_reserve accepts a bl at +0x14 targeting a standard PLT stub for nn::os::AllocateAddressRegion and rejects wrong symbols or non-PLT targets
+        import struct
+        from nso_match import MatchError
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        check = m['check_redengine_va_reserve']
+        rules = [r for r in m['MATCH_CUTS']['main'] if r['name'].startswith('REDengine 3 virtual address reservation')]
+        self.assertEqual(len(rules), 2)
+        for r in rules:
+            self.assertTrue(r.get('alias_only'))
+
+        def make_module(sym_name, valid_plt=True):
+            img = bytearray(0x6000)
+            # MOD0 at 0x1000 pointing to DT_DYNAMIC at 0x1100
+            struct.pack_into('<I', img, 4, 0x1000)
+            img[0x1000:0x1004] = b'MOD0'
+            struct.pack_into('<i', img, 0x1004, 0x100)
+            # DT_DYNAMIC at 0x1100: DT_STRTAB(5)=0x2000, DT_SYMTAB(6)=0x2200, DT_JMPREL(23)=0x2400, DT_PLTRELSZ(2)=24
+            dyn = [(5, 0x2000), (6, 0x2200), (23, 0x2400), (2, 24), (0, 0)]
+            for i, (t, v) in enumerate(dyn):
+                struct.pack_into('<qQ', img, 0x1100 + i * 16, t, v)
+            raw = sym_name.encode('ascii') + b'\0'
+            img[0x2001:0x2001 + len(raw)] = raw
+            # Sym 1 at 0x2200 + 24: st_name=1
+            struct.pack_into('<I', img, 0x2218, 1)
+            # JMPREL entry at 0x2400: r_offset=got=0x3008, r_info=(1<<32)|1026
+            struct.pack_into('<QQq', img, 0x2400, 0x3008, (1 << 32) | 1026, 0)
+            # Function at 0x200: bl at 0x214 -> plt at 0x400 (imm26 = (0x400-0x214)//4 = 0x7b)
+            struct.pack_into('<I', img, 0x214, 0x94000000 | ((0x400 - 0x214) // 4))
+            # PLT stub at 0x400: adrp x16, #0x3000; ldr x17, [x16, #8]; add x16, x16, #8; br x17
+            # adrp x16 from page 0x0 to page 0x3000: imm=3 -> immlo=3, immhi=0 -> 0xf0000010
+            struct.pack_into('<IIII', img, 0x400,
+                             0xf0000010,
+                             0xf9400611 if valid_plt else 0xd503201f,
+                             0x91002210,
+                             0xd61f0220)
+            return docs_patches.types.SimpleNamespace(image=img, text_end=0x1000)
+
+        check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os17FreeAddressRegionEm'), 0x200)
+        with self.assertRaises(MatchError):
+            check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
 
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
@@ -196,16 +247,23 @@ class Registry(unittest.TestCase):
         self.assertTrue(any(e['what'].startswith('movie frame') for e in m.BINDING))
 
     def test_sdk_wide_rules_change_what_their_names_say(self):
-        # the rules were taken from registered SDK cuts, and the builds they reproduce exactly have no row any more: each cut replaces the constant its rule names (0x3fe00000, the node
-        # area; 0x400000, 0x2000000 and 0x40000000, the alignments of the 4 MB, 32 MB and 1 GB classes; as movz or orr from wzr) with the reviewed one (62 MB; SDK 20's 2 MB) in the same register
+        # The modern rules replace the node area with 62 MB and the three large-region alignments with 2 MB, keeping the destination register.
+        # The older VammManager rules patch the reservation and alignment together. Check the exact replacements in each function.
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
         words = {m.node_area: ({'08fca752', '09fca752', 'e8230b32', 'e9230b32'}, {'087ca052', '097ca052'}),
                  m.alignment: ({'0808a052', 'e8030a32', '0b40a052', 'eb030732', '0a00a852', 'ea030232'}, {'0804a052', '0b04a052', '0a04a052'})}
         for rule in m.MATCH_CUTS['sdk']:
-            old_words, new_words = words[rule['name']]
-            for delta, old, new, why in rule['cuts']:
-                self.assertIn(old, old_words, why); self.assertIn(new, new_words, why)
-                self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)
+            with self.subTest(rule=rule['name']):
+                if rule['name'] == m.old_vamm:
+                    self.assertEqual(
+                        [[(old, new) for _, old, new, _ in fn['cuts']] for fn in rule['functions']],
+                        [[('e9030232', '0980a052'), ('ea030232', '0a80a052')], [('ea030232', '0a40a052')]],
+                    )
+                    continue
+                old_words, new_words = words[rule['name']]
+                for _, old, new, why in rule['cuts']:
+                    self.assertIn(old, old_words, why); self.assertIn(new, new_words, why)
+                    self.assertEqual(int(old[:2], 16) & 31, int(new[:2], 16) & 31, why)
 
     def test_game_files_name_their_own_builds(self):
         for p, m in MODS.items():
@@ -220,7 +278,7 @@ class Registry(unittest.TestCase):
         sdk = {bid for g in game.all_games() for bid, m in builds_of(g).items() if m == 'sdk'}
         m = MODS[REPO / 'dm/tools/sdk_patches.py']
         self.assertFalse(getattr(m, 'OBS', {}) or getattr(m, 'FRAME_STEP', {}) or getattr(m, 'STUBS', {}))
-        for bid in m.CUTS: self.assertIn(bid, sdk, f'sdk_patches.py: {bid} is no sdk build of any profile')
+        for bid in getattr(m, 'CUTS', {}): self.assertIn(bid, sdk, f'sdk_patches.py: {bid} is no sdk build of any profile')
 
 
 class ExternalRegistry(unittest.TestCase):
@@ -251,9 +309,10 @@ class ExternalRegistry(unittest.TestCase):
 
     def test_shared_rules_merge_by_module(self):
         (self.tools / 'sdk_patches.py').write_text("MATCH_CUTS = {'sdk': ['sdk rule']}\n")
-        (self.tools / 'engine_patches.py').write_text("MATCH_CUTS = {'main': ['engine rule'], 'sdk': ['engine sdk rule']}\n")
+        (self.tools / 'engine_patches.py').write_text("MATCH_CUTS = {'main': ['engine rule'], 'sdk': ['engine sdk rule']}\nMATCH_STUBS = {'main': ['engine stub']}\n")
         tables, _ = self.registry()
         self.assertEqual(tables['SDK_MATCH_CUTS'], {'sdk': ['sdk rule', 'engine sdk rule'], 'main': ['engine rule']})
+        self.assertEqual(tables['SDK_MATCH_STUBS'], {'main': ['engine stub']})
 
     def test_repository_patches_under_bracketed_directory(self):
         tools = self.tmp / 'game [0400486024DEC000][v131072]' / 'dm/tools'; tools.mkdir(parents=True)

@@ -53,7 +53,25 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                 bool converted = table == TableHandle.Set && TryConvertBindless(block, resourceManager, gpuAccessor, texOp);
                 if (!converted && texOp.Inst == Instruction.ImageAtomic && texOp.Flags.HasFlag(TextureFlags.AtomicMetal))
                 {
-                    throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
+                    // Dynamic 32-bit atomics use the same descriptor IDs as the other image operations. Preserve the instruction's signed type, if known.
+                    // With a descriptor-sized operation the format comes from the runtime descriptor. A sign-independent operation can use an unsigned view.
+                    // Cyberpunk 2077 loads the handles of 14 engine compute shaders from a table at an address pushed into block 7.
+                    if (texOp.Format == TextureFormat.Unknown)
+                    {
+                        if ((texOp.Flags & TextureFlags.AtomicMask) is TextureFlags.Minimum or TextureFlags.Maximum)
+                        {
+                            throw new NotSupportedException("Metal image min/max requires known descriptor signedness.");
+                        }
+
+                        texOp.Format = TextureFormat.R32Uint;
+                    }
+
+                    if (!GenerateBindlessAccess(block, resourceManager, gpuAccessor, texOp, node))
+                    {
+                        throw new NotSupportedException("Metal image atomics require a statically resolved image handle.");
+                    }
+
+                    continue;
                 }
 
                 if (!converted &&
@@ -99,8 +117,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // and !P0 with UP0 the vote of P0, P4 and P5 with P5 = P4 && !P1, and P6 and a branch over !P6. The phi then also takes the handle's first word and what the register held before.
         // With the OR unguarded the phi lies on its source, not on the handle.
         // A handle whose words the shader loads from memory on some path (a Load, or a global load GlobalToStorage served through a helper: IsLoaded) is a real
-        // bindless access, also as a source of the OR, for a read GenerateBindlessAccess indexes the pools for (pooled: a sampled texture other than a buffer texture): that reads the
-        // texture the handle names whatever its source. Other reads keep their candidates for those leaves (their slot arrays take c[2]'s handles only). PRAGMATA's
+        // bindless access, also as a source of the OR, for an access GenerateBindlessAccess indexes the pools for (pooled: any image, or a sampled texture other than a buffer texture): that reads or writes
+        // the resource the handle names whatever its source. Sampled buffer textures keep their candidates for those leaves (their slot arrays take c[2]'s handles only). PRAGMATA's
         // compute shader 02e1292114121308 reads its texture with (an ID from a material record, through the pool table) | constant sampler 0x104, under the guard that loads the ID; the
         // register held c[24] + 0x114 (a pushed buffer address's high word) on the other path, and that word alone was taken as the handle: the host had no slot for it and the dispatch ran
         // without its shader
@@ -109,7 +127,16 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         // A global load GlobalToStorage served is a copy that keeps the load's storage kind, of its helper's result (or of 0 where it dropped the load): Copy.GlobalMemory(Call)
         private static bool IsLoaded(Operand leaf) => leaf.AsgOp is Operation op && (op.Inst is Instruction.Load or Instruction.Call || (op.Inst == Instruction.Copy && op.StorageKind != StorageKind.None));
 
-        private static bool IsPooled(TextureOperation texOp) => !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
+        // NVN embeds c[1] in the shader package. A dynamically indexed literal (such as a BRX jump offset) cannot supply a runtime texture handle.
+        private static bool IsShaderLiteralLoad(Operation load, ResourceManager resourceManager, IGpuAccessor gpuAccessor)
+        {
+            return load.StorageKind == StorageKind.ConstantBuffer &&
+                   gpuAccessor.QueryConstantBuffer1Size() > 0 &&
+                   load.GetSource(0) is { Type: OperandType.Constant } binding &&
+                   resourceManager.TryGetConstantBufferSlot(binding.Value, out int slot) && slot == 1;
+        }
+
+        private static bool IsPooled(TextureOperation texOp) => texOp.Inst.IsImage() || (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;   // as GenerateBindlessAccess
 
         private static TableHandle TryTableHandle(BasicBlock block, ResourceManager resourceManager, IGpuAccessor gpuAccessor, TextureOperation texOp, LinkedListNode<INode> node, bool deferSeveral)
         {
@@ -150,7 +177,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                         }
                     }
                 }
-                else if (leaf.AsgOp is Operation { Inst: Instruction.Load } || (IsPooled(texOp) && IsLoaded(leaf)))
+                else if (IsPooled(texOp) ? IsLoaded(leaf) :
+                    leaf.AsgOp is Operation { Inst: Instruction.Load } load && !IsShaderLiteralLoad(load, resourceManager, gpuAccessor))
                 {
                     return TableHandle.None;   // a handle loaded from memory or an input is a real bindless access (GenerateBindlessAccess)
                 }
@@ -380,16 +408,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             Operand bindlessHandle = texOp.GetSource(0);
 
-            // nxnative: a sampled texture other than a buffer texture is indexed in the game's whole texture and sampler pools (the replay binds them by ID: dmsh_build.py pool_arrays,
-            // nvn_mtl.m pool_gpu), so its arrays take the pool lengths. Buffer textures and images keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
-            bool pooled = !texOp.Inst.IsImage() && (texOp.Type & SamplerType.Mask) != SamplerType.TextureBuffer;
+            // nxnative: a sampled texture other than a buffer texture indexes the game's whole texture and sampler pools (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_gpu), and any
+            // non-atomic image (2D, 3D, array, cube, 1D or buffer image, whether its handle comes from c2, a uniform buffer, memory or arithmetic) indexes the image pool by ID
+            // (nvn_mtl.m img_pool_gpu). Only sampled buffer textures keep arrays of NvnSlotArrayLength, which the replay binds slot by slot (tex_dyn_slots)
+            bool pooled = IsPooled(texOp);
 
-            // nxnative: a pooled read takes its handle from any source. Its texture ID indexes the pool as the GPU's does, so where the handle comes from does not matter; a handle the
-            // shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) was deleted and read 0 before.
-            // The slot arrays of images and buffer textures keep Ryujinx's limit: the replay binds them only for handles from c2's tables
+            // nxnative: a pooled access takes its handle from any source. Its texture / image ID indexes the pool as the GPU's does, so where the handle comes from does not matter;
+            // a handle the shader computes (RE Engine: a heap index from game memory or a uniform buffer, clamped to its range and ORed with a sampler ID) or loads from memory
+            // (The Duskbloods' GXFogVolume_* fog volume) was deleted or clamped to 31 before. Sampled buffer-texture slot arrays keep Ryujinx's limit: the replay binds them only for c2's tables
             if (!pooled && !IsBindlessHandleAllowed(bindlessHandle))
             {
                 return false;
+            }
+
+            if (pooled && gpuAccessor.QueryTextureArrayLengthFromPool() > NvnSlotArrayLength &&
+                texOp.Inst is Instruction.TextureQuerySize or Instruction.TextureQuerySamples)
+            {
+                LowerPoolQuery(block, resourceManager, texOp, node, bindlessHandle);
+                return true;
             }
 
             Operand textureHandle = OperandHelper.Local();
@@ -407,13 +443,17 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             bool hasSampler = !texOp.Inst.IsImage();
 
+            // A pooled wrapped 1D fetch can name a native buffer or a 1D texture.
+            // Keep its binding separate so Metal can select by the live descriptor.
+            int poolHandle = TextureHandle.PackOffsets(
+                pooled && texOp.Flags.HasFlag(TextureFlags.RowWrap) ? 1 : 0, 0, TextureHandleType.Direct);
             SetBindingPair textureSetAndBinding = resourceManager.GetTextureOrImageBinding(
                 texOp.Inst,
                 texOp.Type,
                 texOp.Format,
                 texOp.Flags & ~TextureFlags.Bindless,
                 0,
-                TextureHandle.PackOffsets(0, 0, TextureHandleType.Direct),
+                poolHandle,
                 texturePoolLength,
                 hasSampler);
 
@@ -444,6 +484,63 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             return true;
+        }
+
+        // TXQ gets the shape from the descriptor. A handle loaded at run time can name any texture target.
+        // The host's view metadata (DMSH_TEX_QUERY_* in dmsh_abi.h) has one zero row after the last ID.
+        private static void LowerPoolQuery(
+            BasicBlock block,
+            ResourceManager resourceManager,
+            TextureOperation query,
+            LinkedListNode<INode> node,
+            Operand handle)
+        {
+            Operand Const(int value) => OperandHelper.Const(value);
+            Operand binding = Const(resourceManager.GetTextureQueryBinding());
+
+            Operand Emit(Instruction inst, params Operand[] args)
+            {
+                Operand dest = OperandHelper.Local();
+                block.Operations.AddBefore(node, new Operation(inst, dest, args));
+                return dest;
+            }
+
+            Operand Read(Operand word)
+            {
+                Operand dest = OperandHelper.Local();
+                block.Operations.AddBefore(node, new Operation(Instruction.Load, StorageKind.StorageBuffer, dest, binding, Const(0), word));
+                return dest;
+            }
+
+            Operand id = Emit(Instruction.BitwiseAnd, handle, Const(0xfffff));
+            Operand index = Emit(Instruction.MinimumU32, id, Read(Const(0)));
+            Operand row = Emit(Instruction.Multiply, index, Const(6));
+            Operand At(int field) => Read(Emit(Instruction.Add, row, Const(1 + field)));
+
+            Operand result;
+            if (query.Inst == Instruction.TextureQuerySamples)
+            {
+                result = At(4);
+            }
+            else if (query.Index == 3)
+            {
+                result = At(3);
+            }
+            else
+            {
+                Operand lod = query.GetSource(1);
+                Operand dimension = At(query.Index);
+                Operand mipped = Emit(Instruction.BitwiseAnd, At(5), Const(1 << query.Index));
+                Operand shift = Emit(Instruction.ConditionalSelect, Emit(Instruction.CompareNotEqual, mipped, Const(0)),
+                    Emit(Instruction.MinimumU32, lod, Const(31)), Const(0));
+                Operand size = Emit(Instruction.MaximumU32, Emit(Instruction.ShiftRightU32, dimension, shift), Const(1));
+                Operand valid = Emit(Instruction.CompareLessU32, lod, At(3));
+                result = Emit(Instruction.ConditionalSelect, valid, size, Const(0));
+            }
+
+            Operand dest = query.Dest;
+            block.Operations.AddBefore(node, new Operation(Instruction.Copy, dest, result));
+            Utils.DeleteNode(node, query);
         }
 
         private static bool IsBindlessHandleAllowed(Operand bindlessHandle)

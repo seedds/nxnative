@@ -1,5 +1,7 @@
 """NSP script with a NUP container (scripts/pack_nup.py): the container is read and checked, its versions and DLC packed into what the script's later steps read, its control data saved,
 and the script asks for no keys. The NUPs are written here (SPEC v1, https://github.com/a55uka/nup). The run stops at the prerequisite check; no game files, keys or Xcode needed."""
+import contextlib
+import errno
 import hashlib
 import importlib.util
 import json
@@ -13,8 +15,11 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import nacp
+import profile_guess
+import romfs
 import romfs_image
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
@@ -47,7 +52,7 @@ def write_nup(path, packages, *, update_flags=0):
         kids = sorted(tree.items(), key=lambda kv: kv[0].encode())
         first = len(slots); slots.extend([None] * len(kids)); dirs[d][1:] = [first, len(kids)]
         for j, (n, v) in enumerate(kids):
-            if isinstance(v, bytes): slots[first + j] = ('f', len(files)); files.append((n, v))
+            if not isinstance(v, dict): slots[first + j] = ('f', len(files)); files.append((n, v))
         for j, (n, v) in enumerate(kids):
             if isinstance(v, dict): slots[first + j] = ('d', walk(n, v))
         return d
@@ -75,16 +80,21 @@ def write_nup(path, packages, *, update_flags=0):
     for r in recs:
         metas.append((pos, r[6])); pos = (pos + len(r[6]) + 15) // 16 * 16
     blob, blobs = pos, []
-    ext = []
+    ext, meta_f = [], []
     for n, data in files:
-        stored, codec = (zstd.compress(data), 1) if len(data) >= 200 else (data, 0)
-        if not data: ext.append((0, 0, 0)); continue
+        if isinstance(data, tuple):
+            decl_size, sha_bytes, stored, codec = data
+        else:
+            decl_size, sha_bytes = len(data), hashlib.sha256(data).digest()
+            stored, codec = (zstd.compress(data), 1) if len(data) >= 200 else (data, 0)
+        meta_f.append((decl_size, sha_bytes))
+        if not decl_size and not stored: ext.append((0, 0, 0)); continue
         ext.append((pos, len(stored), codec)); blobs.append((pos, stored)); pos = (pos + len(stored) + 15) // 16 * 16
     toc = bytearray(struct.pack('<4sIQQQQQ', b'TOC\x01', len(recs), len(dirs), len(files), pool_off, len(pool), 0))
     for r, (moff, m) in zip(recs, metas):
         toc += struct.pack('<QIIIIBBHIQI20x', r[0], r[1], r[2], r[3], r[4], r[5], update_flags if r[5] == 1 else 0, 0, 0, moff if m else 0, len(m))
     for (o, ln), d in zip(names_d, dirs): toc += struct.pack('<IIIIQ', o, ln, d[1], d[2], 0)
-    for (o, ln), (n, data), (eo, es, c) in zip(names_f, files, ext): toc += struct.pack('<IIQQQ32sBBH12x', o, ln, len(data), eo, es, hashlib.sha256(data).digest(), c, 0, 0)
+    for (o, ln), (decl_size, sha_bytes), (eo, es, c) in zip(names_f, meta_f, ext): toc += struct.pack('<IIQQQ32sBBH12x', o, ln, decl_size, eo, es, sha_bytes, c, 0, 0)
     for k, i in slots: toc += struct.pack('<I', i if k == 'd' else len(dirs) + i)
     toc += pool; toc += b'\0' * (toc_size - len(toc))
     body = bytearray(pos)
@@ -175,6 +185,100 @@ class Read(Base):
         b = bytearray(self.path.read_bytes()); b[n.files[i][3] + n.files[i][4] - 1] ^= 0xFF; n.close(); self.path.write_bytes(b)
         n = self.open()
         with self.assertRaises(pack_nup.Error): n.read(i)
+
+    def test_read_returns_bytes_for_empty_raw_and_compressed(self):
+        n = self.open(); _, base, _, _ = pack_nup.scan(n)
+        romfs_kids = {name: i for name, _, i in n.children(base.romfs)}
+        targets = (
+            (romfs_kids[b'empty'], 0, b''),
+            (n.child(base.exefs, b'main'), 0, b'code'),
+            (n.child(romfs_kids[b'dir'], b'old'), 1, b'data' * 100),
+        )
+        for idx, codec, expected in targets:
+            self.assertEqual(n.files[idx][5], codec)
+            got = n.read(idx)
+            self.assertIs(type(got), bytes)
+            self.assertEqual(got, expected)
+
+    def test_bounded_zstd_streaming_and_frame_validation(self):
+        class CountingSink:
+            def __init__(self): self.writes = []; self.hash = hashlib.sha256(); self.total = 0
+            def write(self, b):
+                self.writes.append(len(b)); self.hash.update(b); self.total += len(b); return len(b)
+
+        def compress_csum(data):
+            return zstd.compress(data, options={zstd.CompressionParameter.checksum_flag: 1})
+
+        one_mib = b'A' * (1 << 20)
+        two_mib = b'B' * (1 << 20) + b'C' * (1 << 20)
+        multi_mib = (b'0123456789abcdef' * 4096) * 56   # 3.5 MiB highly compressible
+        short_raw = b'raw short'
+        c_one, c_two, c_multi = compress_csum(one_mib), compress_csum(two_mib), compress_csum(multi_mib)
+        tree = {
+            'exefs': {'main': b'code', 'main.npdm': npdm(TID)},
+            'romfs': {
+                'empty': b'',
+                'raw': short_raw,
+                'one': (len(one_mib), hashlib.sha256(one_mib).digest(), c_one, 1),
+                'two': (len(two_mib), hashlib.sha256(two_mib).digest(), c_two, 1),
+                'multi': (len(multi_mib), hashlib.sha256(multi_mib).digest(), c_multi, 1),
+            },
+        }
+        write_nup(self.path, [(0, TID, 0, tree, b'')])
+        with pack_nup.Nup(self.path) as n:
+            app, base, _, _ = pack_nup.scan(n)
+            by_name = {f[0]: idx for idx, f in enumerate(n.files)}
+            # Exact 1 MiB, 2 MiB, multi-block compressible, raw, and empty all verify and respect the 1 MiB write cap.
+            for fname, expected in ((b'empty', b''), (b'raw', short_raw), (b'one', one_mib), (b'two', two_mib), (b'multi', multi_mib)):
+                sink = CountingSink()
+                got = n.copy(by_name[fname], sink)
+                self.assertEqual((got, sink.total, sink.hash.digest()), (len(expected), len(expected), hashlib.sha256(expected).digest()))
+                if sink.writes: self.assertLessEqual(max(sink.writes), 1 << 20)
+            # Checksum split into the next input chunk on exact 1 MiB and 2 MiB boundaries.
+            for fname, expected, comp in ((b'one', one_mib, c_one), (b'two', two_mib, c_two)):
+                sink = CountingSink()
+                with mock.patch.object(pack_nup.Nup, 'READ_CHUNK', len(comp) - 4):
+                    got = n.copy(by_name[fname], sink)
+                self.assertEqual((got, sink.total, sink.hash.digest()), (len(expected), len(expected), hashlib.sha256(expected).digest()))
+                self.assertLessEqual(max(sink.writes), 1 << 20)
+            # Real verify and pack_version entry points succeed cleanly.
+            self.assertEqual(pack_nup.verify(n, say=lambda s: None), 0)
+            out = self.dir / 'bounded_out'
+            pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+            self.assertEqual((romfs.Path(out / 'RomFS.img') / 'multi').read_bytes(), multi_mib)
+
+        # Invalid streams: rejected block must never reach the sink; verify counts damaged members; pack cleans up .part.
+        over_payload = b'Z' * ((1 << 20) + 17)
+        c_over = compress_csum(over_payload)
+        second_frame = c_one + compress_csum(b'extra')
+        stray_bytes = c_one + b'junk'
+        bad_cases = [
+            ('truncated', (len(one_mib), hashlib.sha256(one_mib).digest(), c_one[:-5], 1), None),
+            ('overlength_small_decl', (100, hashlib.sha256(over_payload[:100]).digest(), c_over, 1), None),
+            ('overlength_at_1mib', (len(one_mib), hashlib.sha256(one_mib).digest(), c_over, 1), None),
+            ('wrong_digest', (len(one_mib), b'\x00' * 32, c_one, 1), None),
+            ('stray_same_chunk', (len(one_mib), hashlib.sha256(one_mib).digest(), stray_bytes, 1), None),
+            ('stray_next_chunk', (len(one_mib), hashlib.sha256(one_mib).digest(), stray_bytes, 1), len(c_one)),
+            ('second_frame_same_chunk', (len(one_mib), hashlib.sha256(one_mib).digest(), second_frame, 1), None),
+            ('second_frame_next_chunk', (len(one_mib), hashlib.sha256(one_mib).digest(), second_frame, 1), len(c_one)),
+        ]
+        for label, entry, read_chunk in bad_cases:
+            with self.subTest(case=label):
+                bad_nup = self.dir / f'bad_{label}.nup'
+                write_nup(bad_nup, [(0, TID, 0, {'exefs': {'main': b'code', 'main.npdm': npdm(TID)}, 'romfs': {'bad': entry}}, b'')])
+                with pack_nup.Nup(bad_nup) as n:
+                    app, base, _, _ = pack_nup.scan(n)
+                    idx = next(i for i, f in enumerate(n.files) if f[0] == b'bad')
+                    sink = CountingSink()
+                    ctx = mock.patch.object(pack_nup.Nup, 'READ_CHUNK', read_chunk) if read_chunk else contextlib.nullcontext()
+                    with ctx:
+                        with self.assertRaises(pack_nup.Error): n.copy(idx, sink)
+                        self.assertLessEqual(sink.total, entry[0])   # rejected oversized block never reaches the sink
+                        self.assertEqual(pack_nup.verify(n, say=lambda s: None), 1)
+                        fail_out = self.dir / f'out_{label}'
+                        with self.assertRaises(pack_nup.Error): pack_nup.pack_version(n, base, base, app, fail_out, say=lambda s: None)
+                        self.assertFalse((fail_out / 'RomFS.img').exists())
+                        self.assertFalse((fail_out / 'RomFS.img.part').exists())
 
     def test_no_base_refused(self):
         write_nup(self.path, [(1, TID, VER, version(), b'')])
@@ -353,6 +457,19 @@ class ImageReuse(Base):
 
 
 class Pack(Base):
+    def test_display_label_is_numeric_and_belongs_to_the_package(self):
+        labels = [(b'1.1.1', '1.1.1'), (b'v1.8.0', '1.8.0'), (b'2.1', '2.1'), (b'4', '4'),
+                  (b'', ''), (b'1.8.0 beta', ''), (b'1.2.3.4', ''), ('١.٢.٣'.encode(), ''),
+                  (b'1.2\0', ''), (b'1' * 16, ''), (f'v{VER + 10}'.encode(), '')]
+        packages = [(0, TID, 0, version(), tlv([(pack_nup.T_DISPLAY, b'9.9.9')]))]
+        packages += [(1, TID, VER + i, version(), tlv([(pack_nup.T_DISPLAY, raw)]) if raw else b'')
+                     for i, (raw, _) in enumerate(labels)]
+        write_nup(self.path, packages)
+        _, _, updates, _ = pack_nup.scan(self.open())
+        for i, (raw, expected) in enumerate(labels):
+            with self.subTest(raw=raw):
+                self.assertEqual(pack_nup.display_label(updates[VER + i]), expected)
+
     def out(self): return self.dir / 'out'
 
     def test_standalone_updates_keep_their_versions_and_dlc(self):
@@ -439,9 +556,35 @@ class Pack(Base):
         self.assertIn('dir/base', romfs_image.read_index(self.out() / 'RomFS.img'))
         self.assertEqual((self.out() / 'ExeFS/main').read_bytes(), b'updated')
 
+    def test_update_without_an_icon_takes_its_base_games(self):   # a build may pack only the update: Ocarina of Time's NUP has the icon on its base record, and the Mac app had none
+        n = self.open(); app, base, vers, _ = pack_nup.scan(n)
+        u = self.out() / 'u'; pack_nup.pack_version(n, vers[VER], base, app, u, say=lambda s: None)
+        self.assertEqual((u / 'icon.jpg').read_bytes(), b'\xff\xd8 icon')
+        self.assertFalse((u / 'control.nacp').exists())   # the NACP stays the package's own: its display version and languages are that version's
+        self.assertEqual(nsp.app_icon(None, None, u, u), (u / 'icon.jpg', False))   # what the script reads when no folder holds the base game alone
+        licons = lambda d: b''.join(bytes([len(t)]) + t.encode() + struct.pack('<I', len(b)) + b for t, b in d.items())   # the localized icons record (SPEC 0x000A)
+        for base_meta, own, want in ((META, tlv([(pack_nup.T_ICON, b'new icon')]), b'new icon'),                                                  # the update's own icon stays
+                                     (tlv([(pack_nup.T_LICONS, licons({'ja': b'ja icon', 'en-US': b'en icon'}))]), b'', b'en icon'),                # the base game's localized icons
+                                     (b'', b'', None)):                                                                                             # none anywhere: none written, an earlier one goes
+            write_nup(self.path, [(0, TID, 0, version(), base_meta), (1, TID, VER, version(), own)])
+            n = self.open(); app, base, vers, _ = pack_nup.scan(n)
+            pack_nup.pack_version(n, vers[VER], base, app, u, say=lambda s: None)
+            self.assertEqual((u / 'icon.jpg').read_bytes() if (u / 'icon.jpg').exists() else None, want)
+
     def test_mismatched_program_ids_refused(self):
         write_nup(self.path, [(0, TID, 0, version(), b''), (1, TID, VER, version(tid=TID + 0x2000), b'')])
         with self.assertRaisesRegex(pack_nup.Error, 'different applications'): pack_nup.scan(self.open())
+
+    def test_npdm_bounds_and_header_aci0_text(self):
+        d = bytearray(npdm(TID)); d[0x20:0x24] = b'ACI0'; d[0x30:0x38] = b'1.0.0\0\0\0'
+        self.assertEqual(pack_nup.program_id(bytes(d), 'test'), TID)
+        for raw, msg in ((b'META', 'not an NPDM'),
+                         (b'META' + bytes(0x70), 'not an NPDM'),
+                         (d[:0x90], 'no ACI0 section')):
+            with self.assertRaisesRegex(pack_nup.Error, msg): pack_nup.program_id(bytes(raw), 'test')
+        for off, size in ((0x20, 0x20), (0x80, 0x17), (0x80, 0x200)):
+            bad = bytearray(d); struct.pack_into('<II', bad, 0x70, off, size)
+            with self.assertRaisesRegex(pack_nup.Error, 'no ACI0 section'): pack_nup.program_id(bytes(bad), 'test')
 
     def test_update_packed_on_its_own_with_control_data(self):
         n = self.open(); app, base, vers, _ = pack_nup.scan(n)
@@ -535,6 +678,164 @@ class Pack(Base):
         self.assertEqual((aoc / '1.img').read_bytes(), b'from the NSP')
 
 
+ICON = b'\xff\xd8 icon'
+BUILD_ID = bytes(range(32))
+# a whole meta block in SPEC §5's numbers: NPDM 1, NACP 2, icon 3, display version 4, title 5, publisher 6, build ID 7 (32 bytes), source name 8
+FULL = [(1, npdm(TID)), (2, control_nacp('Test Game', 'テス', '1.2.3')), (3, ICON), (4, b'1.2.3'), (5, b'TG'), (6, b'Pub'), (7, BUILD_ID), (8, b'game.nsp')]
+
+
+def shifted(recs):   # the block as nup writes it since its PR #20 (merged 2026-11-04): every type one too low (NPDM 0 … localized icons 9)
+    return tlv([(t - 1, v) for t, v in recs])
+
+
+class ShiftedMeta(Base):
+    """NUPs whose meta block numbers every record one too low (nup since its PR #20): told apart by the rule of nup PR #32 (a record of type 0, or one of type 7 that is not
+    32 bytes) and read one type up; a block in SPEC §5's numbers is read as it is. A "NACP" that is not 0x4000 bytes is left out, never saved as control.nacp"""
+    def out(self): return self.dir / 'out'
+
+    def pack(self, meta):   # a base game with this meta block, packed; returns the lines said
+        write_nup(self.path, [(0, TID, 0, version(), meta)])
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        said = []
+        pack_nup.pack_version(n, base, base, app, self.out(), say=said.append)
+        return said
+
+    def control(self):
+        return nacp.name(self.out() / 'control.nacp'), nacp.version(self.out() / 'control.nacp'), (self.out() / 'icon.jpg').read_bytes()
+
+    def test_shifted_block_read_one_type_up(self):
+        for what, recs in (('whole block', FULL), ('marked by its NPDM (type 0) alone', [r for r in FULL if r[0] != 8]),
+                           ('marked by its source name (type 7, not 32 bytes) alone', [r for r in FULL if r[0] != 1])):
+            with self.subTest(what):
+                said = self.pack(shifted(recs))
+                self.assertEqual(self.control(), ('Test Game', '1.2.3', ICON))   # it was the icon JPEG as control.nacp and the display version as icon.jpg
+                lines = [s for s in said if 'one too low' in s]
+                self.assertEqual(len(lines), 1, said)
+                self.assertTrue(lines[0].startswith('game.nup (base): '), lines[0])
+
+    def test_shifted_localized_icons(self):   # localized icons (SPEC 10, shifted 9) with no default icon: the American English one
+        local = b''.join(bytes([len(t)]) + t + struct.pack('<I', len(i)) + i for t, i in ((b'ja', b'ja icon'), (b'en-US', b'us icon')))
+        self.pack(shifted([(1, npdm(TID)), (2, control_nacp('Test Game', 'テス', '1.2.3')), (10, local)]))
+        self.assertEqual(self.control(), ('Test Game', '1.2.3', b'us icon'))
+
+    def test_spec_block_read_as_it_is(self):   # older nup: SPEC numbers, a 32-byte build ID at type 7 and no type 0
+        for what, recs in (('whole block', FULL), ('build ID only', [r for r in FULL if r[0] in (2, 3, 7)])):
+            with self.subTest(what):
+                said = self.pack(tlv(recs))
+                self.assertEqual(self.control(), ('Test Game', '1.2.3', ICON))
+                self.assertFalse([s for s in said if 'one too low' in s or 'NACP' in s], said)
+
+    def test_type_7_record_decides(self):   # the same records without an NPDM: a 32-byte type 7 is SPEC's build ID, another size the shifted source name
+        for source, expected_type in ((BUILD_ID, 7), (b'game.nsp', 8)):
+            with self.subTest(source=source):
+                write_nup(self.path, [(0, TID, 0, version(), tlv([(7, source)]))])
+                with pack_nup.Nup(self.path) as n:
+                    self.assertEqual(n.packages[0].meta(), {expected_type: source})
+
+    def test_wrong_size_nacp_left_out(self):   # a NACP record of another size is no NACP: never saved as control.nacp (the icon at SPEC's type 3 keeps the block as it is)
+        for size in (0, 0x3FFF, 0x4001):
+            with self.subTest(size=size):
+                said = self.pack(tlv([(2, bytes(size)), (3, ICON), (5, b'TG')]))
+                self.assertFalse((self.out() / 'control.nacp').exists())
+                self.assertEqual((self.out() / 'icon.jpg').read_bytes(), ICON)
+                self.assertEqual([s for s in said if 'NACP' in s], [f'game.nup (base): its NACP record is {size:,} bytes, not 16,384 (0x4000): it is not a NACP, left out'])
+
+    def test_wrong_size_nacp_cannot_supply_scan_ids(self):
+        for size in (0x3FFF, 0x4001):
+            with self.subTest(size=size):
+                payload = bytearray(size)
+                struct.pack_into('<QQ', payload, pack_nup.NACP_AOC_BASE, TID + 0x5000, TID + 0x4000)
+                records = tlv([(pack_nup.T_NACP, bytes(payload))])
+                dlc_id = TID + 0x1001
+                write_nup(self.path, [(0, TID, 0, version(), records),
+                                      (2, dlc_id, 0, {'romfs': {'addon': b'data'}}, b'')])
+                with pack_nup.Nup(self.path) as n:
+                    app, base, _, dlc = pack_nup.scan(n)
+                    self.assertEqual((app, n.application, n.aoc_base, list(dlc)), (TID, TID, TID + 0x1000, [dlc_id]))
+                    pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
+                self.assertFalse((self.out() / 'control.nacp').exists())
+
+    def test_nacp_title_starting_with_meta(self):
+        payload = control_nacp('METAL', 'テス', '1.2.3')
+        for records in ([(2, payload), (7, bytes(20))], [(1, payload)]):
+            with self.subTest(record_type=records[0][0]):
+                self.pack(tlv(records))
+                self.assertEqual(nacp.name(self.out() / 'control.nacp'), 'METAL')
+
+    def test_records_decide_before_the_rule(self):
+        """nup PR #32's rule misses a shifted block with no type 0 or 7 record, and takes a SPEC block with a type 0 record or a type 7 record of another size than 32 for a shifted one:
+        where the NACP (0x4000 bytes) or the icon (a JPEG or PNG) is decides first, the rule only when they cannot"""
+        nacp_ = control_nacp('Test Game', 'テス', '1.2.3')
+        png = b'\x89PNG\r\n\x1a\n icon'
+        for what, recs, shifted_, icon in (
+                ('shifted, no type 0 or 7 (an update with no NPDM)', [(1, nacp_), (2, ICON), (3, b'1.2.3')], True, ICON),
+                ('shifted, no type 0 or 7, icon only', [(2, png), (3, b'1.2.3'), (4, b'TG')], True, png),
+                ('shifted, a NACP of the wrong size: the icon decides', [(1, b'short'), (2, ICON), (3, b'1.2.3')], True, ICON),
+                ('SPEC, with a packer\'s own type 0', [(0, b'vendor'), (2, nacp_), (3, ICON)], False, ICON),
+                ('SPEC, a 64-character build ID at type 7', [(1, npdm(TID)), (2, nacp_), (3, ICON), (7, b'ab' * 32)], False, ICON),
+                ('SPEC, no NACP, a 20-byte build ID: the icon decides', [(1, npdm(TID)), (3, ICON), (7, bytes(20))], False, ICON),
+                ('SPEC, an NPDM of 0x4000 bytes is no NACP', [(1, npdm(TID) + bytes(0x4000 - 0x100)), (2, nacp_), (3, ICON), (7, bytes(20))], False, ICON),
+                ('neither place holds a NACP or an icon: the rule', [(0, npdm(TID)), (3, b'TG')], True, None),
+                ('shifted, no NACP, an icon of 0x4000 bytes is no NACP', [(0, npdm(TID)), (2, ICON + bytes(0x4000 - len(ICON))), (3, b'1.2.3')], True, ICON + bytes(0x4000 - len(ICON))),
+                ('SPEC, no NACP, an icon of 0x4000 bytes', [(1, npdm(TID)), (3, ICON + bytes(0x4000 - len(ICON))), (4, b'1.2.3')], False, ICON + bytes(0x4000 - len(ICON)))):
+            with self.subTest(what):
+                said = self.pack(tlv(recs))
+                self.assertEqual(len([s for s in said if pack_nup.SHIFTED in s]), int(shifted_), said)
+                if not shifted_ and any(t == 0 or t == 7 and len(v) != 32 for t, v in recs):   # the rule said shifted, the records not: a line says so
+                    self.assertTrue(any('read as it is' in s for s in said), said)
+                got = self.out() / 'icon.jpg'
+                self.assertEqual(got.read_bytes() if got.exists() else None, icon)
+                if any(v == nacp_ for _, v in recs): self.assertEqual(nacp.name(self.out() / 'control.nacp'), 'Test Game')
+                else: self.assertFalse((self.out() / 'control.nacp').exists())
+
+    def test_duplicate_and_odd_records(self):   # the first record of a type counts; an empty record is no icon; a truncated record is a clear error, not a misread
+        self.pack(tlv([(2, control_nacp('First', 'テス', '1.0.0')), (2, control_nacp('Second', 'テス', '2.0.0')), (3, b''), (3, ICON)]))
+        self.assertEqual(nacp.name(self.out() / 'control.nacp'), 'First')
+        self.assertFalse((self.out() / 'icon.jpg').exists())
+        self.pack(tlv([(2, control_nacp('Test Game', 'テス', '1.2.3')), (3, ICON)]) + b'\3\0\0')   # a trailing scrap shorter than a record header is ignored
+        self.assertEqual(self.control(), ('Test Game', '1.2.3', ICON))
+        cut = tlv([(2, control_nacp('Test Game', 'テス', '1.2.3')), (3, ICON)])[:-2]
+        with self.assertRaisesRegex(pack_nup.Error, r'package 0: meta record 0x3 runs past its block'): self.pack(cut)
+
+    def test_huge_icon(self):   # an icon of 48 MiB is copied as it is (sips scales it), in seconds
+        big = ICON + bytes(48 << 20)
+        self.pack(tlv([(2, control_nacp('Test Game', 'テス', '1.2.3')), (3, big)]))
+        self.assertEqual((self.out() / 'icon.jpg').stat().st_size, len(big))
+
+    def test_wrong_size_nacp_falls_back_to_the_base_records(self):   # a standalone update's own bad NACP leaves the empty base record's good one in place
+        write_nup(self.path, [(0, 0, 0, {}, tlv([(2, control_nacp('Test Game', 'テス', '1.2.3'))])), (1, TID, VER, version(), tlv([(2, b'short'), (3, ICON)]))])
+        n = self.open(); app, base, vers, _ = pack_nup.scan(n)
+        said = []
+        pack_nup.pack_version(n, vers[VER], base, app, self.out(), say=said.append)
+        self.assertEqual(self.control(), ('Test Game', '1.2.3', ICON))
+        self.assertEqual(len([s for s in said if 'not a NACP' in s]), 1, said)
+
+    def test_said_once_per_package(self):   # the survey and the extraction both read a version's control data
+        write_nup(self.path, [(0, TID, 0, version(), shifted(FULL))])
+        n = self.open(); _, base, _, _ = pack_nup.scan(n)
+        said = []
+        for _ in range(2): pack_nup.control(base, self.dir, say=said.append)
+        self.assertEqual(len(said), 1, said)
+
+    def test_build_says_the_line(self):   # the NSP script's extraction keeps the packing quiet, not the lines about the control data (a profile: no survey)
+        write_nup(self.path, [(0, TID, 0, version(), shifted(FULL)), (1, TID, VER, version(main=b'new code'), tlv([(1, b'short'), (2, ICON)]))])
+        said = []
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), mock.patch.object(nsp, 'PROD_KEYS', ''), \
+             mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'say', side_effect=said.append), mock.patch.object(nsp, 'check_versions_aarch64', side_effect=Stop), \
+             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked for something')):
+            with self.assertRaises(Stop): nsp.main(nsp.parse_args([str(self.path)]))
+        self.assertEqual([s for s in said if 'one too low' in s or 'not a NACP' in s], [f'game.nup (update {VER}): {pack_nup.SHIFTED}',
+                         f'game.nup (update {VER}): its NACP record is 5 bytes, not 16,384 (0x4000): it is not a NACP, left out'])
+
+    def test_survey_reads_a_shifted_block(self):   # the NSP script's survey (a NUP with no profile) saves the same control data, and says the line through its own output
+        write_nup(self.path, [(0, NEW, 0, version(tid=NEW), shifted(FULL))])
+        n = self.open(); _, base, _, _ = pack_nup.scan(n)
+        said = []
+        with mock.patch.object(nsp, 'say', side_effect=said.append): nsp.survey_nup(n, base, base, self.dir / 'survey')
+        self.assertEqual(nacp.name(self.dir / 'survey/control.nacp'), 'Test Game')
+        self.assertTrue(any('one too low' in s for s in said), said)
+
+
 class Stop(Exception): pass
 
 
@@ -610,6 +911,59 @@ class Programs(Base):
         pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
         self.assertFalse((self.out() / 'romfs_programs').exists())   # a sibling of an earlier pack goes
 
+    def test_sidecar_cleanup_and_sibling_pruning_happen_only_on_success(self):
+        write_nup(self.path, edition())
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        out = self.out()
+        # Seed offline HTML through the real NSP helper and extract.key.
+        repo = self.dir / 'repo'; (repo / 'dm/tools/nx_extract').mkdir(parents=True)
+        (repo / 'dm/tools/nx_extract/Program.cs').write_text('// stub\n')
+        (repo / 'dm/tools/nx_extract/nx_extract.csproj').write_text('<Project/>\n')
+        base_nsp = self.dir / 'base.nsp'; base_nsp.write_bytes(b'nsp')
+        def fake_nx(cmd, log, **kw):
+            target = Path(cmd[4]); (target / 'html0').mkdir(parents=True); (target / 'html0/page.html').write_text('nsp page')
+        out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(nsp, 'run', fake_nx), mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            nsp.extract_html(self.dir / 'nx_extract', self.dir / 'prod.keys', out, base_nsp, None, self.dir, app, repo)
+        (out / 'extract.key').write_text('nsp-key\n')
+        progs = out / 'romfs_programs'; progs.mkdir()
+        (progs / '9.img').write_bytes(b'stale sibling')
+        (progs / 'stray_dir').mkdir(); (progs / 'stray_dir/junk').write_text('junk')
+        (progs / '0.img.stale').write_text('unrelated suffix')
+        (progs / '0.img.formats').write_text('0 0\n')
+        outside = self.dir / 'outside'; outside.mkdir(); (outside / 'keep.txt').write_text('do not delete')
+        (progs / 'link_out').symlink_to(outside)
+
+        # Preflight rejection keeps the original key and all sidecars intact.
+        with self.assertRaises(pack_nup.Error):
+            pack_nup.pack_version(n, base, base, app + 0x2000, out, say=lambda s: None)
+        self.assertTrue((out / 'extract.key').is_file())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        self.assertTrue((progs / '9.img').is_file())
+
+        # Forced last-output failure (control) clears extract.key but leaves old sidecars intact until retry succeeds.
+        with mock.patch.object(pack_nup, 'control', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertFalse((out / 'extract.key').exists())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        self.assertTrue((progs / '9.img').is_file())
+
+        # Successful retry removes NSP HTML/key and obsolete/stray romfs_programs entries while keeping valid sibling image + stamps and link target.
+        pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertFalse((out / 'html').exists())
+        self.assertFalse((out / 'html.key').exists())
+        self.assertEqual({p.name for p in progs.iterdir()}, {'0.img', '0.img.inputs.json', '0.img.formats'})
+        self.assertEqual((outside / 'keep.txt').read_text(), 'do not delete')
+
+        # Repeat NUP-to-NUP preserves valid siblings and reuses unchanged images.
+        before = (progs / '0.img').stat().st_mtime_ns
+        how = pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertEqual(how, 'kept')
+        self.assertEqual({p.name for p in progs.iterdir()}, {'0.img', '0.img.inputs.json', '0.img.formats'})
+        self.assertEqual((progs / '0.img').stat().st_mtime_ns, before)
+
     def test_refusals(self):
         other = edition(nacp=program_nacp(owner=0x0100F00000020000))
         two = edition() + [(0, S2, 0, {'exefs': {'main': b'x', 'main.npdm': npdm(S2)}, 'romfs': {'a': b'a'}}, b'')]
@@ -618,6 +972,33 @@ class Programs(Base):
             with self.subTest(error=error):
                 write_nup(self.path, packages)
                 with pack_nup.Nup(self.path) as n, self.assertRaisesRegex(pack_nup.Error, error): pack_nup.scan(n)
+
+    def test_same_family_multi_program_collection_defaults_to_program_zero(self):
+        # A multi-title collection NUP (all programs under the same base ID, e.g. ACA NEOGEO SELECTION Vol.9: programs 0, 1, 6)
+        # defaults to program 0 (the launcher), leaves sibling_romfs empty (each program is packed as its own executable), and exposes
+        # sibling indices (including program 6) for build_ipa_from_nsp.py's provisional discovery.
+        c0, c1, c6 = 0x01008E3025222000, 0x01008E3025222001, 0x01008E3025222006
+        write_nup(self.path, [
+            (0, c0, 0, {'exefs': version(tid=c0)['exefs'], 'romfs': {'menu.bin': b'launcher'}}, META),
+            (0, c1, 0, {'exefs': version(tid=c1)['exefs'], 'romfs': {'g1.bin': b'game1'}}, b''),
+            (0, c6, 0, {'exefs': version(tid=c6)['exefs'], 'romfs': {'g6.bin': b'magician-lord'}}, b''),
+        ])
+        n = self.open()
+        app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, n.application, n.multi_program, sorted(n.siblings), vers, dlc), (c0, c0, True, [1, 6], {}, {}))
+        self.assertEqual(pack_nup.sibling_romfs(n, base), {})
+        discovered = nsp.discover_sibling_programs({'nup': n}, c0, base, None, None, None, self.dir / 'list.log', {})
+        self.assertEqual(discovered, {
+            1: {'tid': c1, 'in_base': True, 'in_update': False},
+            6: {'tid': c6, 'in_base': True, 'in_update': False},
+        })
+        out = self.dir / 'out_coll'
+        pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertFalse((out / pack_nup.PROGRAMS).exists())
+        # Explicit --program 6 selects Magician Lord cleanly.
+        app6, base6, _, _ = pack_nup.scan(self.open(), 6)
+        self.assertEqual(app6, c6)
+        self.assertEqual(base6.title_id, c6)
 
     def test_script_reads_the_program_and_its_siblings(self):   # --program, --title-id (the program's or the application's), the survey's manifest, the disk estimate, the format check
         write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))
@@ -631,7 +1012,7 @@ class Programs(Base):
         self.assertEqual(nsp.survey_nup(n, fam['base'], fam['base'], out), 2)
         rows = (out / 'romfs_manifest.tsv').read_text().splitlines()[1:]
         self.assertIn(f'/System/RegionLangMask.txt\t3\t{b"own".hex()}', rows)   # its own file wins over the other program's of that path
-        self.assertTrue(any(r.startswith('/data/s1\t') for r in rows))
+        self.assertIn(f'/data/s1\t400\t{(b"data" * 8).hex()}\tprogram:0', rows)
         self.assertEqual(pack_nup.romfs_bytes(n, fam['base'], fam['base']), 3 + 400 + 2)
         with mock.patch.object(nsp, 'PROG', mock.Mock()):
             d = nsp.extract_nup(self.dir / 'ex', 'v0', fam['base'], fam['base'], got, n)
@@ -640,6 +1021,103 @@ class Programs(Base):
             write_nup(self.path, bad); got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
             nsp.extract_nup(self.dir / 'ex', 'v0', fam['base'], fam['base'], got, fam['nup'])
             with mock.patch.object(nsp, 'ALLOW_DAMAGED', False), self.assertRaisesRegex(nsp.BuildError, r'v0 program 0: 1 file'): nsp.check_formats({'v0': d})
+
+    def test_provisional_romfs_marker_stays_in_packed_program(self):   # issue #3289: a sibling program's larger RomFS stays in the combined inventory, never becomes romfs_marker
+        for case, own_romfs, program, want_marker, want_n, want_bytes in (
+            ('small own file vs large sibling', {'dummy.bin': b'12345'}, None, 'dummy.bin', 2, 5 + 800),
+            ('empty own RomFS vs large sibling', {}, None, '', 1, 800),
+            ('path collision keeps own row eligible', {'System/RegionLangMask.txt': b'own'}, None, 'System/RegionLangMask.txt', 2, 3 + 800),
+            ('program 0 selected picks its own largest file', {'dummy.bin': b'12345'}, 0, 'sound/jp.pck', 2, 5 + 800),
+        ):
+            with self.subTest(case=case):
+                s1 = {'exefs': {'main': b'switch 1 code', 'main.npdm': npdm(S1)},
+                      'romfs': {'sound/jp.pck': b'AKPK' + b'x' * 796, **({'System/RegionLangMask.txt': b's1'} if 'System/RegionLangMask.txt' in own_romfs else {})}}
+                s2 = {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(S2)}, 'romfs': own_romfs}
+                write_nup(self.path, [(0, S1, 0, s1, META), (0, S2, 0, s2, program_nacp())])
+                got, fam = nsp.scan_nup(self.path, program=program); self.addCleanup(fam['nup'].close)
+                survey_out = self.dir / f'survey_{case.split()[0]}'
+                self.assertEqual(nsp.survey_nup(fam['nup'], fam['base'], fam['base'], survey_out), want_n)
+                facts = profile_guess.facts_of(survey_out / 'ExeFS', survey_out / 'romfs_manifest.tsv')
+                self.assertEqual((facts['romfs']['n'], facts['romfs']['bytes']), (want_n, want_bytes))
+                self.assertEqual(facts['romfs']['mags']['Wwise pck'], 1)
+                self.assertEqual(facts['romfs']['biggest'][1], want_marker)
+                facts['mods'] = {'main': {'bid': '00' * 16}}
+                pdir = self.dir / f'profile_{case.split()[0]}'
+                with mock.patch.object(nsp, 'pg', profile_guess, create=True), \
+                     mock.patch.object(profile_guess, 'guess', return_value={'modules': ('main', '')}), mock.patch.object(nsp, 'say'):
+                    nsp.write_profile(pdir, got, {'F': facts, 'name': 'Test', 'survey': 'survey.md', 'version': 'v0', 'display': '2.0.0'})
+                marker = next(line.partition('\t')[2] for line in (pdir / 'game.tsv').read_text().splitlines() if line.startswith('romfs_marker\t'))
+                self.assertEqual(marker, want_marker)
+                ex_dir = self.dir / f'ex_{case.split()[0]}'
+                pack_nup.pack_version(fam['nup'], fam['base'], fam['base'], got, ex_dir, say=lambda s: None)
+                self.assertTrue((romfs.Path(ex_dir / 'RomFS.img') / marker).exists())
+
+    def test_preflight_nup_romfs_bytes_reused_for_progress(self):
+        write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))
+        got, fam = nsp.scan_nup(self.path); n = fam['nup']; self.addCleanup(n.close)
+        real_romfs_bytes, calls, stages = pack_nup.romfs_bytes, [], []
+        def counting_bytes(nup_obj, k, base):
+            val = real_romfs_bytes(nup_obj, k, base)
+            calls.append((k.name, val))
+            return val
+        class Stop(Exception): pass
+        prog = mock.Mock(stage=mock.Mock(side_effect=lambda title, **kw: stages.append((title, kw.get('total')))))
+        args = nsp.parse_args([str(self.path), '--platform', 'mac'])
+        prof = mock.Mock(id=f'{S2:016X}', builds=lambda: {'v0': {}}, versions=lambda: ['v0'],
+                         shader_versions=lambda: ['v0'],
+                         words=lambda k, d='': ['main'] if k == 'modules' else [],
+                         get=lambda k, d='': 'Game.ipa' if k == 'ipa' else d,
+                         table=lambda n: self.dir / 'missing.tsv')
+        gm = mock.Mock(load=lambda tid: prof if tid == f'{S2:016X}' else None, by_title=lambda *a, **k: prof, by_build=lambda *a, **k: None)
+        with mock.patch.dict(sys.modules, {'game': gm}), \
+             mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
+             mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \
+             mock.patch.object(nsp, 'find_nx_extract', return_value=Path('/bin/true')), \
+             mock.patch.object(pack_nup, 'romfs_bytes', side_effect=counting_bytes), \
+             mock.patch.object(nsp, 'PROG', prog), mock.patch.object(nsp, 'check_formats', side_effect=Stop()), \
+             mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')):
+            with self.assertRaises(Stop): nsp.main(args)
+        self.assertEqual(calls, [(fam['base'].name, 3 + 400 + 2)])   # combined multi-program size computed once
+        self.assertEqual(stages, [('unpack v0', 3 + 400 + 2)])
+
+    def test_reused_provisional_profile_reconciles_stale_sibling_marker(self):
+        # Retrying a multi-program NUP with a provisional profile created before 2cc4cda2 must replace
+        # the stale sibling romfs_marker while preserving hand-edited settings and comments.
+        import game as gamemod
+        for case, own_romfs, want_marker in (
+            ('small own file replaces stale sibling marker', {'dummy.bin': b'12345'}, 'dummy.bin'),
+            ('empty own RomFS clears stale sibling marker', {}, ''),
+            ('valid hand-edited marker stays untouched', {'dummy.bin': b'12345', 'keep.dat': b'1'}, 'keep.dat'),
+        ):
+            with self.subTest(case=case):
+                s1 = {'exefs': {'main': b'switch 1 code', 'main.npdm': npdm(S1)}, 'romfs': {'sound/jp.pck': b'AKPK' + b'x' * 796}}
+                s2 = {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(S2)}, 'romfs': own_romfs}
+                write_nup(self.path, [(0, S1, 0, s1, META), (0, S2, 0, s2, program_nacp())])
+                got, fam = nsp.scan_nup(self.path); self.addCleanup(fam['nup'].close)
+                ex_dir = self.dir / f'ex_retry_{case.split()[0]}'
+                pack_nup.pack_version(fam['nup'], fam['base'], fam['base'], got, ex_dir, say=lambda s: None)
+                pdir = self.dir / f'prof_retry_{case.split()[0]}' / f'{got:016X}'
+                pdir.mkdir(parents=True)
+                initial_marker = 'keep.dat' if want_marker == 'keep.dat' else 'sound/jp.pck'
+                (pdir / 'game.tsv').write_text(
+                    f'# hand-edited provisional profile\n'
+                    f'title_id\t{got:016X}\n'
+                    f'modules\tmain\n'
+                    f'romfs_marker\t{initial_marker}\n'
+                    f'# user custom tuning\n'
+                    f'mem_reserve\t0x12340000\n',
+                    encoding='utf-8',
+                )
+                g = gamemod.Game(pdir)
+                with mock.patch.object(nsp, 'say'):
+                    g2 = nsp.reconcile_provisional_marker(g, nsp.rfs.source(ex_dir))
+                self.assertEqual(g2.get('romfs_marker'), want_marker)
+                self.assertEqual(g2.get('mem_reserve'), '0x12340000')
+                text = (pdir / 'game.tsv').read_text(encoding='utf-8')
+                self.assertIn('# hand-edited provisional profile', text)
+                self.assertIn('# user custom tuning', text)
+                self.assertTrue((romfs.Path(ex_dir / 'RomFS.img') / want_marker).exists())
 
 
 class StandaloneCLI(Base):
@@ -660,7 +1138,137 @@ class StandaloneCLI(Base):
         self.assertFalse((work / 'extract/v0').exists())
 
 
+class ExternalDlc(Base):
+    def setUp(self):
+        super().setUp()
+        self.source = self.dir / 'player-dlc'; self.source.mkdir()
+        self.work = self.dir / 'build'
+        self.romfs = self.dir / 'dlc-romfs'; self.romfs.mkdir()
+        self.marker = self.romfs / 'marker'
+
+    def image(self, name, content):
+        self.marker.write_bytes(content)
+        img = self.source / name
+        romfs_image.pack(self.romfs, img)
+        return img
+
+    def test_rebuild_uses_only_current_selected_images(self):
+        old = self.open()
+        app, _, _, dlc = pack_nup.scan(old)
+        cached = self.work / 'aoc'
+        pack_nup.pack_dlc(old, app, dlc, cached, say=lambda _: None)   # a stamped image from a previous pack
+        (cached / '4.img').write_bytes((cached / '1.img').read_bytes())   # an earlier NSP extraction had only a directory-wide key
+        (self.work / 'aoc.key').write_text('previous extraction')
+        one = self.image('1.img', b'original')
+        two = self.image('2.IMG', b'other')
+        (self.source / '._1.img').write_bytes(b'AppleDouble')
+
+        staged = nsp.stage_external_dlc(self.work, self.source)
+        assert staged is not None
+        self.assertEqual(sorted(p.name for p in staged.iterdir()), ['1.img', '2.img'])
+        self.assertEqual((staged / '1.img').read_bytes(), one.read_bytes())
+        self.assertEqual((staged / '2.img').read_bytes(), two.read_bytes())
+        with mock.patch.object(nsp.shutil, 'copyfile', side_effect=AssertionError('copied unchanged DLC')):
+            self.assertEqual(nsp.stage_external_dlc(self.work, self.source), staged)
+
+        before = one.stat()
+        self.image(one.name, b'replaced')
+        os.utime(one, ns=(before.st_atime_ns, before.st_mtime_ns))
+        self.assertEqual(one.stat().st_size, before.st_size)
+        self.assertEqual(nsp.stage_external_dlc(self.work, self.source), staged)
+        self.assertEqual(nsp.rfs.Path(staged / '1.img/marker').read_bytes(), b'replaced')
+        two.unlink()
+        self.assertEqual(nsp.stage_external_dlc(self.work, self.source), staged)
+        self.assertEqual(sorted(p.name for p in staged.iterdir()), ['1.img'])
+        self.assertEqual((staged / '1.img').read_bytes(), one.read_bytes())
+        self.assertEqual(nsp.rfs.Path(staged / '1.img/marker').read_bytes(), b'replaced')
+
+        nsp.rmtree(staged.parent)   # a front end can discard the stage after a successful build
+        self.assertEqual(nsp.stage_external_dlc(self.work, self.source), staged)
+        self.assertEqual(nsp.rfs.Path(staged / '1.img/marker').read_bytes(), b'replaced')
+        one.unlink()
+        self.assertIsNone(nsp.stage_external_dlc(self.work, self.source))
+        self.assertEqual(list(staged.iterdir()), [])
+        self.assertEqual(sorted(p.name for p in cached.iterdir()), ['1.img', '1.img.inputs.json', '4.img'])
+
+    def test_invalid_image_keeps_the_previous_stage(self):
+        one = self.image('1.img', b'original')
+        staged = nsp.stage_external_dlc(self.work, self.source)
+        assert staged is not None
+        before = one.read_bytes()
+        self.image(one.name, b'replaced')
+        broken = self.source / '2.img'; broken.write_bytes(b'not a RomFS image')
+        with self.assertRaisesRegex(nsp.BuildError, r'invalid RomFS image .*2\.img'):
+            nsp.stage_external_dlc(self.work, self.source)
+        self.assertEqual(list(staged.iterdir()), [staged / '1.img'])
+        self.assertEqual((staged / '1.img').read_bytes(), before)
+        self.assertFalse(staged.parent.with_suffix('.partial').exists())
+        broken.unlink()
+        self.assertEqual(nsp.stage_external_dlc(self.work, self.source), staged)
+        self.assertEqual((staged / '1.img').read_bytes(), one.read_bytes())
+
+    def test_invalid_index_is_rejected(self):
+        img = self.image('2001.img', b'dlc')
+        with self.assertRaisesRegex(nsp.BuildError, r'indices 1 to 2000: .*2001\.img'):
+            nsp.stage_external_dlc(self.work, self.source)
+        self.assertTrue(img.is_file())
+
+    def test_option_requires_a_nup_without_embedded_dlc(self):
+        for target in (self.source, self.path):
+            with self.subTest(target=target), self.assertRaisesRegex(nsp.BuildError, 'requires a NUP without embedded DLC'):
+                nsp.main(nsp.parse_args([str(target), '--aoc-dir', str(self.source)]))
+
+
 class Main(Base):
+    def test_aoc_dir_supplies_the_builds_dlc(self):
+        write_nup(self.path, [(0, TID, 0, version(), META), (1, TID, VER, version(), b'')])
+        romfs = self.dir / 'dlc-romfs'; romfs.mkdir()
+        (romfs / 'marker').touch()
+        source = self.dir / 'aoc'; source.mkdir()
+        romfs_image.pack(romfs, source / '1.img')
+        work = self.dir / f'{TID:016X}_build'
+        stale = work / 'aoc'; stale.mkdir(parents=True)
+        romfs_image.pack(romfs, stale / '2.img')
+        from game import Game
+        game = Game(REPO / 'dm/games' / f'{TID:016X}')
+        sources = {'graphics': ('gl', 'test'), 'gl_capture': (False, ''), 'gl_fixed': (False, '')}
+        with mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'check_versions_aarch64'), \
+             mock.patch.object(nsp, 'build_mismatch', return_value=[]), mock.patch.object(nsp, 'build_sources', return_value=sources), \
+             mock.patch.object(nsp, 'rewrite', return_value=game), mock.patch.object(nsp, 'chain_header'), \
+             mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'build_gl_shaders', side_effect=Stop) as shaders:
+            for extra, expected in ((['--aoc-dir', str(source)], [work / 'external-dlc/aoc/1.img']), ([], [])):
+                with self.subTest(extra=extra), self.assertRaises(Stop):
+                    nsp.main(nsp.parse_args([str(self.path)] + extra))
+                self.assertEqual(len(shaders.call_args.args[2]), 2)
+                self.assertEqual(shaders.call_args.kwargs['dlc_roms'], expected)
+
+    def test_app_version_from_a_nup_when_only_the_update_is_extracted(self):
+        tid, ver = 0x0400486024DEC000, 131072
+        from game import Game
+        row = Game(REPO / 'dm/games' / f'{tid:016X}').builds()[f'v{ver}']
+        update = version(tid=tid)
+        for module, bid in row.items():
+            if module != 'display': update['exefs'][module] = b'NSO0' + bytes(0x3c) + bytes.fromhex(bid)
+        npdm64 = bytearray(update['exefs']['main.npdm']); npdm64[0xc] = 1
+        update['exefs']['main.npdm'] = bytes(npdm64)
+        label = tlv([(pack_nup.T_DISPLAY, b'v1.1.1')])
+        base_label = tlv([(pack_nup.T_DISPLAY, b'1.0.0')])
+        update_nacp = tlv([(pack_nup.T_NACP, control_nacp('Test Game', '', '2.3.4'))])
+        sources = {'graphics': ('gl', 'test'), 'gl_capture': (False, '')}
+        registered = row['display']
+        for expected, display, base_meta, update_meta in (('1.1.1', '?', base_label, label), ('1.0', '?', base_label, b''),
+                                                          ('1.2.3', '?', META, label), ('1.1.1', registered, META, label),
+                                                          ('1.1.1', registered, b'', b''), ('2.3.4', registered, META, label + update_nacp)):
+            with self.subTest(expected=expected, display=display):
+                write_nup(self.path, [(0, tid, 0, version(tid=tid), base_meta), (1, tid, ver, update, update_meta)])
+                with mock.patch.object(Game, 'builds', return_value={f'v{ver}': {**row, 'display': display}}), \
+                     mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
+                     mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'build_sources', return_value=sources), \
+                     mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'say_game', side_effect=Stop) as app:
+                    with self.assertRaises(Stop): nsp.main(nsp.parse_args([str(self.path), '--platform', 'ios']))
+                self.assertEqual(app.call_args.args[2], expected)
+                self.assertFalse((self.dir / f'{tid:016X}_build/extract/v0').exists())
+
     def run_main(self, target, *, extract=False, package=None):
         seen, said = {}, []
         def stop(env, *a):
@@ -691,7 +1299,7 @@ class Main(Base):
             with self.assertRaisesRegex(nsp.BuildError, 'version to pack .* is not in the folder'):
                 self.run_main(target, package='v0')
 
-    def test_both_forms_of_no_base_pack_alike(self):   # Mario's profile needs v0 and registers the update: without a base game it is packed from a derived profile, whichever the form
+    def test_both_forms_of_no_base_pack_alike(self):   # Wonder generates shader tables from the registered update alone
         tid, ver = 0x010015100B514000, 327680
         for packages, flags in (([(1, tid, ver, version(tid=tid), META)], pack_nup.STANDALONE), ([(0, 0, 0, {'exefs': {}}, META), (1, tid, ver, version(tid=tid), b'')], 0)):
             with self.subTest(flags=flags):
@@ -700,7 +1308,8 @@ class Main(Base):
                 self.assertFalse((work / 'extract/v0').exists())
                 self.assertEqual((work / f'extract/v{ver}/ExeFS/main').read_bytes(), b'code')
                 self.assertEqual(nacp.name(work / f'extract/v{ver}/control.nacp'), 'Test Game')
-                self.assertTrue(any('the folder has no v0' in s for s in said), said)
+                self.assertIn(f'game profile: {tid:016X}', said)
+                self.assertFalse(any('from a profile derived from it' in s for s in said), said)
                 self.assertIn(pack_nup.NO_BASE, said)
 
     def test_a_version_it_cannot_pack_is_a_red_line(self):   # through cli(): the disk check reads the RomFS folder before any extraction
@@ -715,6 +1324,155 @@ class Main(Base):
                      mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp.PROG, 'say') as red:
                     self.assertEqual(nsp.cli(argv), 1)
                 self.assertRegex(red.call_args.args[0], r'^\[RED\] .*no romfs/')
+
+
+class WriterErrors(Base):
+    def test_copy_failure_closes_mmap_and_preserves_original_error(self):
+        tree = {
+            'exefs': {'main': b'code', 'main.npdm': npdm(TID)},
+            'romfs': {'stored.bin': b'short-stored-entry', 'compressed.bin': b'zstd-entry-' * 40},
+        }
+        write_nup(self.path, [(0, TID, 0, tree, META)])
+
+        class EnospcSink:
+            def write(self, data):
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+
+        for member, expected_codec in ((b'stored.bin', 0), (b'compressed.bin', 1)):
+            with self.subTest(member=member):
+                holder = {}
+                with self.assertRaises(OSError) as ctx:
+                    with pack_nup.Nup(self.path) as n:
+                        holder['n'] = n
+                        idx = n.child(n.packages[0].romfs, member)
+                        self.assertIsNotNone(idx)
+                        self.assertEqual(n.files[idx][5], expected_codec)
+                        n.copy(idx, EnospcSink())
+                self.assertEqual(ctx.exception.errno, errno.ENOSPC)
+                self.assertTrue(holder['n'].mm.closed)
+
+        # Corrupted zstd payload also closes the mapping and propagates pack_nup.Error (not BufferError)
+        raw = bytearray(self.path.read_bytes())
+        with pack_nup.Nup(self.path) as n:
+            idx = n.child(n.packages[0].romfs, b'compressed.bin')
+            eoff = n.files[idx][3]
+        raw[eoff:eoff + 4] = b'\xff\xff\xff\xff'
+        bad_nup = self.dir / 'bad_zstd.nup'
+        bad_nup.write_bytes(raw)
+        holder = {}
+        with self.assertRaises(pack_nup.Error):
+            with pack_nup.Nup(bad_nup) as n:
+                holder['n'] = n
+                n.copy(idx, EnospcSink())
+        self.assertTrue(holder['n'].mm.closed)
+
+    def test_top_level_pack_enospc_preserves_previous_image_and_reports_oserror(self):
+        # First pack a finished image
+        v1 = {'exefs': {'main': b'code', 'main.npdm': npdm(TID)}, 'romfs': {'stored.bin': b'first-image', 'z.bin': b'a' * 300}}
+        v2 = {'exefs': {'main': b'code', 'main.npdm': npdm(TID)}, 'romfs': {'stored.bin': b'second-image', 'z.bin': b'b' * 300}}
+        write_nup(self.path, [(0, TID, 0, v1, META)])
+        work = self.dir / 'work'
+        with mock.patch.object(sys, 'argv', ['pack_nup.py', str(self.path), '--work-dir', str(work)]):
+            pack_nup.main()
+        img = work / 'extract/v0/RomFS.img'
+        previous = img.read_bytes()
+
+        # Replace NUP with updated RomFS and fail writing RomFS.img.part with ENOSPC
+        write_nup(self.path, [(0, TID, 0, v2, META)])
+        real_open = open
+
+        class FailingWriter:
+            def __init__(self, f):
+                self._f = f
+                self._writes = 0
+            def write(self, data):
+                self._writes += 1
+                if self._writes >= 2:
+                    raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+                return self._f.write(data)
+            def __enter__(self): return self
+            def __exit__(self, *a): return self._f.__exit__(*a)
+            def __getattr__(self, name): return getattr(self._f, name)
+
+        def patched_open(file, mode='r', *a, **kw):
+            f = real_open(file, mode, *a, **kw)
+            if 'w' in mode and os.fspath(file).endswith('RomFS.img.part'):
+                return FailingWriter(f)
+            return f
+
+        with mock.patch.object(romfs_image, 'open', side_effect=patched_open, create=True), \
+             mock.patch.object(sys, 'argv', ['pack_nup.py', str(self.path), '--work-dir', str(work)]):
+            with self.assertRaises(SystemExit) as ctx:
+                pack_nup.main()
+        self.assertIn('[RED]', str(ctx.exception))
+        self.assertIn(os.strerror(errno.ENOSPC), str(ctx.exception))
+        self.assertEqual(img.read_bytes(), previous)
+        self.assertFalse(Path(str(img) + '.part').exists())
+
+
+class Verify(Base):
+    def test_clean_container_succeeds_and_writes_nothing(self):
+        with pack_nup.Nup(self.path) as n:
+            nfiles = len(n.files)
+        before = sorted(p.name for p in self.dir.iterdir())
+        work = self.dir / 'should_not_exist'
+        r = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nup.py'), str(self.path), '--verify', '--work-dir', str(work)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stderr, '')
+        self.assertIn(f'all {nfiles} files match their size and SHA-256', r.stdout)
+        self.assertEqual(sorted(p.name for p in self.dir.iterdir()), before)
+        self.assertFalse(work.exists())
+
+    def test_damaged_entries_are_all_reported_and_exit_one(self):
+        tree = {
+            'exefs': {'main': b'code', 'main.npdm': npdm(TID)},
+            'romfs': {'stored.bin': b'short-stored-entry', 'compressed.bin': b'zstd-entry-' * 40, 'healthy.bin': b'intact', 'empty.bin': b''},
+        }
+        write_nup(self.path, [(0, TID, 0, tree, META)])
+        with pack_nup.Nup(self.path) as n:
+            total = len(n.files)
+            stored = n.child(n.packages[0].romfs, b'stored.bin')
+            comp = n.child(n.packages[0].romfs, b'compressed.bin')
+            assert stored is not None and comp is not None
+            self.assertEqual((n.files[stored][5], n.files[comp][5]), (0, 1))
+            stored_off, comp_off = n.files[stored][3], n.files[comp][3]
+        raw = bytearray(self.path.read_bytes())
+        raw[stored_off] ^= 0xFF
+        raw[comp_off:comp_off + 4] = b'\xff\xff\xff\xff'
+        self.path.write_bytes(raw)
+
+        said = []
+        with pack_nup.Nup(self.path) as n:
+            self.assertEqual(pack_nup.verify(n, say=said.append), 2)
+        self.assertEqual(len(said), 2, said)
+        self.assertTrue(any('[RED]' in s and 'stored.bin' in s for s in said), said)
+        self.assertTrue(any('[RED]' in s and 'compressed.bin' in s for s in said), said)
+        self.assertFalse(any('healthy.bin' in s for s in said), said)
+
+        work = self.dir / 'should_not_exist'
+        r = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nup.py'), str(self.path), '--verify', '--work-dir', str(work)],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('stored.bin', r.stdout)
+        self.assertIn('compressed.bin', r.stdout)
+        self.assertNotIn('healthy.bin', r.stdout)
+        self.assertIn(f'[RED] 2 of {total} files are damaged', r.stderr)
+        self.assertNotIn('Traceback', r.stderr)
+        self.assertFalse(work.exists())
+
+    def test_missing_zstd_guard(self):
+        said = []
+        with pack_nup.Nup(self.path) as n, mock.patch.object(pack_nup, 'zstd', None):
+            with self.assertRaisesRegex(pack_nup.Error, 'zstd module'):
+                pack_nup.verify(n, say=said.append)
+        self.assertEqual(said, [])
+
+        raw_only = self.dir / 'raw.nup'
+        write_nup(raw_only, [(0, TID, 0, {'exefs': {'main': b'code'}, 'romfs': {'a': b'raw'}}, b'')])
+        with pack_nup.Nup(raw_only) as n, mock.patch.object(pack_nup, 'zstd', None):
+            self.assertEqual(pack_nup.verify(n, say=said.append), 0)
+        self.assertEqual(said, [])
 
 
 if __name__ == '__main__':

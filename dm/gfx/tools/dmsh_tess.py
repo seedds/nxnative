@@ -326,13 +326,15 @@ def domain(src, spv, mode):
         raise ValueError(f'tessellation: domain mode {mode and mode["mode"]} is not implemented (quads and triangles)')
     md = mode_bits(mode)
     io = spirv_io(spv)
-    entry = re.search(r'\[\[ patch\(\w+, \d+\) \]\] vertex main0_out main0\((.*?)\)\s*\{\n', src, re.S)
+    entry_pattern = re.compile(r'\[\[ patch\(\w+, \d+\) \]\] vertex main0_out main0\((.*?)\)\s*\{\n', re.S)
+    entry = entry_pattern.search(src)
     if not entry:
         raise ValueError('tessellation: domain without a patch vertex entry')
-    params = [p.strip() for p in entry.group(1).split(', ')]
+    params = [p.strip() for p in entry.group(1).split(', ') if p.strip()]
+    patch_param = 'main0_patchIn patchIn [[stage_in]]'
     keep = []
     for p in params:
-        if p == 'main0_patchIn patchIn [[stage_in]]' or p == 'float3 gl_TessCoord [[position_in_patch]]':
+        if p in (patch_param, 'float3 gl_TessCoord [[position_in_patch]]'):
             continue
         if re.fullmatch(r'uint gl_PrimitiveID \[\[patch_id\]\]', p):
             continue
@@ -357,8 +359,8 @@ def domain(src, spv, mode):
             plain.append(f'    {ty}4 {mem};')
         src = src[:m.start()] + 'struct main0_in\n{\n' + '\n'.join(plain) + '\n};' + src[m.end():]
     m, lines = _struct(src, 'main0_patchIn')
-    if not m:
-        raise ValueError('tessellation: domain without main0_patchIn')
+    if bool(m) != (patch_param in params):
+        raise ValueError('tessellation: domain patch input struct and parameter disagree')
     patch_loads, plain = [], []
     for ln in lines:
         if ln.strip() == 'patch_control_point<main0_in> gl_in;':
@@ -377,8 +379,9 @@ def domain(src, spv, mode):
               '    T operator[](uint i) const thread { return i < n && i < 32u ? e[i] : T{}; }\n'
               '    uint size() const thread { return n; }\n};\n\n' + TESS_MSL + '\n')
 
-    src = src[:m.start()] + helper + 'struct main0_patchIn\n{\n' + '\n'.join(plain) + '\n};' + src[m.end():]
-    entry = re.search(r'\[\[ patch\(\w+, \d+\) \]\] vertex main0_out main0\((.*?)\)\s*\{\n', src, re.S)
+    if m:
+        src = src[:m.start()] + helper + 'struct main0_patchIn\n{\n' + '\n'.join(plain) + '\n};' + src[m.end():]
+    entry = entry_pattern.search(src)
     o = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     pos = re.search(r'float4 (\w+) \[\[position(?:, invariant)?\]\];', o.group(1)) if o else None
     if not pos:
@@ -389,20 +392,23 @@ def domain(src, spv, mode):
     # dm_tinfo[0] = {0, control points, patch-output offset, 0}; dm_tinfo[1] = {factor offset, cell-list offset, 0, lmax}. Vertex v is
     # corner v % 6 of the list entry v / 6 (patch << 12 | entry, see TESS_MSL dm_tvert), written by the host's expansion kernel, which
     # lists no entry for a culled patch. The mode is this shader's own (md), compiled in.
-    pro = ['    uint dm_ncp = dm_tinfo[0].y;',
-           '    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];',
+    pro = ['    uint dm_e = ((device const uint*)((device const uchar*)dm_tbuf + dm_tinfo[1].y))[dm_vid / 6u];',
            '    uint gl_PrimitiveID = dm_e >> 12, dm_k = dm_vid % 6u;',
            '    device const half* dm_lev = (device const half*)((device const uchar*)dm_tbuf + dm_tinfo[1].x) + ulong(gl_PrimitiveID) * 6u;',
-           f'    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);',
-           '    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;',
-           '    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
-           '    main0_patchIn patchIn;',
-           '    patchIn.gl_in.n = dm_ncp;',
-           '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
-           '    {']
-    pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
-    pro += ['    }']
-    pro += [f'    patchIn.{mem} = {ld(mem, ty, f"dm_pp[{slot}u]")};' for mem, ty, slot in patch_loads]
+           f'    float3 gl_TessCoord = dm_tvert(dm_e & 4095u, dm_k, dm_lev, float(dm_tinfo[1].w), {md}u);']
+    # SPIRV-Cross omits the stage-in struct for procedural domain shaders that read
+    # tessellation coordinates or a primitive ID without consuming patch attributes.
+    if m:
+        pro.insert(0, '    uint dm_ncp = dm_tinfo[0].y;')
+        pro += ['    device const float4* dm_cp = dm_tbuf + ulong(gl_PrimitiveID) * dm_ncp * ' + str(CP_SLOTS) + 'u;',
+                '    device const float4* dm_pp = dm_tbuf + dm_tinfo[0].z / 16u + ulong(gl_PrimitiveID) * ' + str(PATCH_SLOTS) + 'u;',
+                '    main0_patchIn patchIn;',
+                '    patchIn.gl_in.n = dm_ncp;',
+                '    for (uint dm_i = 0; dm_i < dm_ncp && dm_i < 32u; dm_i++)',
+                '    {']
+        pro += [f'        patchIn.gl_in.e[dm_i].{mem} = {ld(mem, ty, f"dm_cp[dm_i * {CP_SLOTS}u + {slot}u]")};' for mem, ty, slot in cp_loads]
+        pro += ['    }']
+        pro += [f'    patchIn.{mem} = {ld(mem, ty, f"dm_pp[{slot}u]")};' for mem, ty, slot in patch_loads]
     body_start = entry.end()
     end, depth = body_start, 1
     while depth and end < len(src):
@@ -412,5 +418,5 @@ def domain(src, spv, mode):
     if 'return out;' not in body:
         raise ValueError('tessellation: domain without return')
     head = 'vertex main0_out main0(' + ', '.join(keep) + ')\n{\n'
-    src = src[:entry.start()] + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
+    src = src[:entry.start()] + ('' if m else TESS_MSL + '\n') + head + '\n'.join(pro) + '\n' + body + src[end - 1:]
     return src, {'mode': mode['mode'], 'spacing': mode['spacing'], 'winding': mode['winding'], 'md': md, 'cp_slots': CP_SLOTS, 'patch_slots': PATCH_SLOTS}

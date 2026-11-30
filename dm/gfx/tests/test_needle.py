@@ -138,6 +138,13 @@ class NeedleTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'lie outside'):
             split.pacx4_parts(d[:-1], 'cut.pac')   # the root's last chunk cut short
 
+    def test_pacx403_invalid_lz4_chunk(self):
+        d = bytearray(pacx403([]))
+        root, stored = struct.unpack_from('<II', d, 0x10)
+        d[root:root + stored] = bytes(stored)
+        with self.assertRaisesRegex(SystemExit, r'^\[RED\] corrupt\.pac: PACx 403 root: invalid LZ4 chunk'):
+            split.pacx4_parts(d, 'corrupt.pac')
+
     def test_pacx403_truncated_header_and_root_chunk_table(self):
         deps = 0x18
         d = pacx403([], deps=deps)
@@ -181,12 +188,25 @@ class NeedleTests(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'outside its HNSHV002 container'):
             split.needle_shaders(data + container('ps'), 'bad code offset')
 
-    def test_control_length_must_match_descriptor(self):
+    def test_nvn1_control_section_must_fit_descriptor_span(self):
         data = bytearray(container('vs'))
         c = data.index(split.CTL_MAGIC)
-        struct.pack_into('<I', data, c - 0x90 + 0x3c, 0x880)
+        struct.pack_into('<I', data, c - 0x90 + 0x3c, 0x840)
         with self.assertRaisesRegex(SystemExit, 'control length'):
             split.needle_shaders(data, 'bad control length')
+
+    def test_nvn1_control_span_can_include_trailing_data(self):
+        _, ctl, code = shader('ps')
+        data = bytearray(container('ps', 'vs'))
+        c = data.index(split.CTL_MAGIC)
+        trailing = bytes(range(0x80))
+        data[c + len(ctl):c + len(ctl)] = trailing
+        struct.pack_into('>I', data, 8, len(data))
+        struct.pack_into('<I', data, c - 0x90 + 0x34, 0x90 + len(ctl) + len(trailing))
+        struct.pack_into('<I', data, c - 0x90 + 0x3c, len(ctl) + len(trailing))
+        found = split.needle_shaders(data, 'control trailer')
+        self.assertEqual([(s, ctl, code) for _, s, ctl, code in found],
+                         [('ps', ctl, code), ('vs', *shader('vs')[1:])])
 
 
 if __name__ == '__main__':

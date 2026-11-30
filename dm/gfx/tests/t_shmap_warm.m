@@ -1,7 +1,17 @@
 // Reading the shader map is one thing and starting the prewarm another. The map is read once from any thread (shmap_read_once: the prefetch at nvnProgramSetShaders, the submit thread), inside a
 // dispatch_once; the prewarm and its prepare step run on the submit path, at the first submission, and reach shmap_load again (pso_prebuild). With the prewarm inside the once, that second call on
 // the same thread trapped in _dispatch_once_wait: every game with a window and a prebuild, at its first program.
+static unsigned g_freeze_mask;
+static int g_freeze_on[8], g_freeze_off[8];
+static void test_clock_freeze(int reason, int on) {
+    if (reason >= 0 && reason < 8) {
+        if (on) { g_freeze_mask |= 1u << reason; g_freeze_on[reason]++; }
+        else { g_freeze_mask &= ~(1u << reason); g_freeze_off[reason]++; }
+    }
+}
+#define guest_clock_freeze_for test_clock_freeze
 #include "../nvn/nvn_mtl.m"
+#undef guest_clock_freeze_for
 #include <stdlib.h>
 #include <unistd.h>
 
@@ -18,14 +28,42 @@ static int g_checks, g_failed;
     g_failed += w_ != g_; \
 } while (0)
 
+static uint64_t g_test_avail_bytes;
+static uint64_t test_avail_bytes(void) { return g_test_avail_bytes; }
+
 static void put(NSString *dir, NSString *name, NSString *text) {
     if (![text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]) { printf("cannot write %s\n", name.UTF8String); exit(2); }
+}
+
+static NSData *gzip_utf8(NSString *text) {
+    NSData *src = [text dataUsingEncoding:NSUTF8StringEncoding];
+    z_stream zs = {0};
+    if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) abort();
+    zs.next_in = (Bytef *)src.bytes; zs.avail_in = (uInt)src.length;
+    NSMutableData *out = [NSMutableData dataWithCapacity:src.length + 64];
+    uint8_t chunk[4096];
+    int rc;
+    do {
+        zs.next_out = chunk; zs.avail_out = sizeof chunk;
+        rc = deflate(&zs, Z_FINISH);
+        size_t have = sizeof chunk - zs.avail_out;
+        if (have) [out appendBytes:chunk length:have];
+    } while (rc == Z_OK);
+    deflateEnd(&zs);
+    if (rc != Z_STREAM_END) abort();
+    return out;
 }
 
 int main(void) { @autoreleasepool {
     char tmpl[] = "/tmp/t_shmap_warm.XXXXXX";
     if (!mkdtemp(tmpl)) { perror("mkdtemp"); return 2; }
     NSString *dir = @(tmpl);
+    NSString *lib = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s", DMSH_CHAIN]];
+    [NSFileManager.defaultManager createDirectoryAtPath:lib withIntermediateDirectories:YES attributes:nil error:nil];
+    put(lib, @"inputs.tsv", [NSString stringWithFormat:@"game\t%s\ninputs\taaaaaaaaaaaa\n", DM_GAME_ID]);
+    NSString *head = [NSString stringWithFormat:@"# chain b-%s inputs aaaaaaaaaaaa", DMSH_CHAIN];
+    put(dir, @"c1_full.tsv", [head stringByAppendingString:@"\n00112233aabbccdd\n"]);
+    put(dir, @"cb_extent.tsv", [head stringByAppendingString:@"\n# comment\n00112233aabbccdd\t0:64\n"]);
     put(dir, @"shader_map.tsv", @"# no shaders\n");
     put(dir, @"pso_manifest.tsv", @"# an empty seed list: the prepare step goes on to the prebuild\n");
     setenv("DM_NVN_SHMAP", [dir stringByAppendingPathComponent:@"shader_map.tsv"].UTF8String, 1);
@@ -34,19 +72,228 @@ int main(void) { @autoreleasepool {
     unsetenv("DM_PSO_MANIFEST"); unsetenv("DM_SAVE"); unsetenv("DM_PSO_PREBUILD"); unsetenv("DM_PSO_HYBRID");
     mtl_init();
 
+    EXPECT_EQ("table_head_ok accepts clean header", 1, table_head_ok(head, head));
+    EXPECT_EQ("table_head_ok accepts CRLF header", 1, table_head_ok([head stringByAppendingString:@"\r"], head));
+    EXPECT_EQ("table_head_ok accepts legacy timestamp header", 1, table_head_ok([head stringByAppendingString:@" 2026-11-01T21:36:26+00:00"], head));
+    EXPECT_EQ("table_head_ok rejects extended inputs digest", 0, table_head_ok([head stringByAppendingString:@"0"], head));
+    EXPECT_EQ("table_head_ok rejects nil header", 0, table_head_ok(nil, head));
+
     shmap_read_once();   // what the prefetch does at the game's first program
     EXPECT_EQ("the map is read without starting the prewarm", 0, g_warm_started);
+    EXPECT_EQ("c1_full.tsv loaded with clean header", 1, g_c1_full_valid && [g_c1_full containsObject:@"00112233aabbccdd"]);
+    EXPECT_EQ("cb_extent.tsv loaded with clean header", 1, [g_cb_ext[@"00112233aabbccdd"] isEqualToString:@"0:64"]);
 
     warm_enqueue([WarmItem new]);   // a library the prefetch finished before the first submission
     EXPECT_EQ("an item finished before the prewarm starts is kept", 1, g_warm_items.count);
 
     mtl_prepare();   // the first submission: the prewarm, then the prebuild, which calls shmap_load again on this thread
     EXPECT_EQ("the first submission starts the prewarm", 1, g_warm_started);
+    EXPECT_EQ("the prepare step balanced its guest clock freeze (reason 3)", 1, g_freeze_on[3] == 1 && g_freeze_off[3] == 1);
+    EXPECT_EQ("pso4_init balanced its guest clock freeze (reason 4)", 1, g_freeze_on[4] == 1 && g_freeze_off[4] == 1);
+    EXPECT_EQ("no guest clock freeze left held after prepare", 0, g_freeze_mask);
     EXPECT_EQ("the prebuild path was reached: the compiler it needs exists", 1, hybrid_on());
     EXPECT_EQ("the item is still there", 1, g_warm_items.count);
 
     mtl_prepare(); shmap_load();   // later calls: nothing starts twice
     EXPECT_EQ("the prewarm starts once", 1, g_warm_started);
+    EXPECT_EQ("later calls do not freeze again", 1, g_freeze_on[3] == 1 && g_freeze_on[4] == 1);
+
+    // _bgv compute-path geometry reader parsing in warm_parse (no Metal toolchain needed)
+    g_shmap[@"0123456789abcdef"] = @"geometry";
+    g_shmap[@"1111111111111111"] = @"vertex";
+    g_shmap[@"2222222222222222"] = @"pixel";
+    pso_key pk = {0}; pk.cfmt[0] = MTLPixelFormatRGBA8Unorm; pk.samples = 1; pk.chmask = 15;
+    NvShader *vs = [NvShader new], *fs = [NvShader new];
+    strlcpy(vs->key, "0123456789abcdef_bgv", sizeof vs->key); vs->stage = 0;
+    strlcpy(fs->key, "2222222222222222_b", sizeof fs->key); fs->stage = 1;
+    pso_skey sk; char hex[sizeof sk * 2 + 1];
+    pso_skey_from(&pk, vs, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+    NSString *valid = [NSString stringWithFormat:@"R\t%s\n", hex];
+    sk.vs_stage = 2; pso_skey_hex(&sk, hex);
+    NSString *bad_stage = [NSString stringWithFormat:@"R\t%s\n", hex];
+    sk.vs_stage = 0; strlcpy(sk.vs, "1111111111111111_bgv", sizeof sk.vs); pso_skey_hex(&sk, hex);
+    NSString *wrong_stage = [NSString stringWithFormat:@"R\t%s\n", hex];
+    strlcpy(sk.vs, "fedcba9876543210_bgv", sizeof sk.vs); pso_skey_hex(&sk, hex);
+    NSString *missing = [NSString stringWithFormat:@"R\t%s\n", hex];
+    strlcpy(sk.vs, "1111111111111111_b", sizeof sk.vs); strlcpy(sk.fs, "0123456789abcdef_bgv", sizeof sk.fs); pso_skey_hex(&sk, hex);
+    NSString *bgv_fs = [NSString stringWithFormat:@"R\t%s\n", hex];
+    put(dir, @"bgv.tsv", [NSString stringWithFormat:@"%@%@%@%@%@", bad_stage, wrong_stage, missing, bgv_fs, valid]);
+    uint64_t stale0 = g_warm_skip_stale; long lines = 0;
+    NSArray<WarmTask *> *tasks = warm_parse(@[[dir stringByAppendingPathComponent:@"bgv.tsv"]], &lines);
+    EXPECT_EQ("warm_parse accepts only the valid _bgv R row", 1, lines == 1 && tasks.count == 1 && [tasks[0]->vkey isEqualToString:@"0123456789abcdef_bgv"]);
+    EXPECT_EQ("warm_parse counts missing _bgv and fragment _bgv as stale", 2, g_warm_skip_stale - stale0);
+
+    // gzipped manifest support: single-member, multi-member, empty, corrupt, seed preference, warm_parse, and pso_user_record dedup
+    g_shmap[@"3333333333333333"] = @"compute";
+    NSString *gz_path = [dir stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+    NSData *gz1 = gzip_utf8(valid);
+    NSData *gz2 = gzip_utf8(@"C\t3333333333333333_b\n");
+    NSMutableData *multi = [NSMutableData dataWithData:gz1]; [multi appendData:gz2];
+    [multi writeToFile:gz_path atomically:YES];
+    EXPECT_EQ("pso_manifest_read inflates multi-member gzip", 1, [[pso_manifest_read(gz_path) stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet] isEqualToString:[[valid stringByAppendingString:@"C\t3333333333333333_b"] stringByTrimmingCharactersInSet:NSCharacterSet.newlineCharacterSet]]);
+    NSString *empty_gz = [dir stringByAppendingPathComponent:@"empty.tsv.gz"];
+    [gzip_utf8(@"") writeToFile:empty_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read inflates empty gzip to empty string", 1, [pso_manifest_read(empty_gz) isEqualToString:@""]);
+    NSString *trunc_gz = [dir stringByAppendingPathComponent:@"trunc.tsv.gz"];
+    [[gz1 subdataWithRange:NSMakeRange(0, gz1.length - 4)] writeToFile:trunc_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read rejects truncated gzip", 1, pso_manifest_read(trunc_gz) == nil);
+    NSString *junk_gz = [dir stringByAppendingPathComponent:@"junk.tsv.gz"];
+    NSMutableData *junk = [NSMutableData dataWithData:gz1]; [junk appendBytes:"junk" length:4];
+    [junk writeToFile:junk_gz atomically:YES];
+    EXPECT_EQ("pso_manifest_read rejects trailing non-gzip garbage", 1, pso_manifest_read(junk_gz) == nil);
+    NSArray<NSString *> *wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths prefers pso_manifest.tsv.gz over pso_manifest.tsv", 1, wp.count == 1 && [wp[0] isEqualToString:gz_path]);
+    long gz_lines = 0;
+    NSArray<WarmTask *> *gz_tasks = warm_parse(wp, &gz_lines);
+    EXPECT_EQ("warm_parse reads gzipped manifest rows", 1, gz_lines == 2 && gz_tasks.count == 2);
+    NSString *user_tsv = [dir stringByAppendingPathComponent:@"pso_user.tsv"];
+    setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t3333333333333333_b\n");   // already in pso_manifest.tsv.gz
+    pso_user_record("C\t4444444444444444_b\n");   // new row
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    NSString *user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record deduplicates against pso_manifest.tsv.gz", 1, [user_out isEqualToString:@"C\t4444444444444444_b\n"]);
+    [NSFileManager.defaultManager removeItemAtPath:gz_path error:nil];
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+
+    // Downloaded manifest beside DM_SAVE's parent: merged additively after bundled seed and deduplicated by pso_user_record
+    NSString *dl_root = [dir stringByAppendingPathComponent:@"docs"];
+    NSString *dl_save = [dl_root stringByAppendingPathComponent:@"save"];
+    [NSFileManager.defaultManager createDirectoryAtPath:dl_save withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *dl_gz = [dl_root stringByAppendingPathComponent:@"pso_manifest.tsv.gz"];
+    g_shmap[@"5555555555555555"] = @"compute";
+    [gzip_utf8(@"C\t5555555555555555_b\n") writeToFile:dl_gz atomically:YES];
+    setenv("DM_SAVE", dl_save.UTF8String, 1);
+    unsetenv("DM_PSO_USER");
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths appends downloaded pso_manifest.tsv.gz after bundled seed", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:dl_gz]);
+    long dl_lines = 0;
+    NSArray<WarmTask *> *dl_tasks = warm_parse(wp, &dl_lines);
+    EXPECT_EQ("warm_parse merges downloaded manifest rows", 1, dl_lines == 1 && dl_tasks.count == 1 && [dl_tasks[0]->key isEqualToString:@"5555555555555555_b"]);
+    g_shmap_path = nil;
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths uses the downloaded manifest without a shader map path", 1, wp.count == 1 && [wp[0] isEqualToString:dl_gz]);
+    NSString *dl_user = [dl_root stringByAppendingPathComponent:@"pso_user.tsv"];
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t5555555555555555_b\n");   // already in downloaded manifest
+    pso_user_record("C\t6666666666666666_b\n");   // new row
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    NSString *dl_user_out = [NSString stringWithContentsOfFile:dl_user encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record deduplicates against the downloaded manifest without a shader map path", 1, [dl_user_out isEqualToString:@"C\t6666666666666666_b\n"]);
+    unsetenv("DM_SAVE");
+
+    // Bounded prewarm (DM_PSO_WARM_MAX): user-first ordering, row capping, pso_user_record promotion of skipped seed rows, headroom/pressure budget, and prefetch default
+    g_shmap_path = [dir stringByAppendingPathComponent:@"shader_map.tsv"];
+    g_shmap[@"4444444444444444"] = @"compute";
+    g_shmap[@"6666666666666666"] = @"compute";
+    g_shmap[@"7777777777777777"] = @"compute";
+    g_shmap[@"8888888888888888"] = @"compute";
+    unsetenv("DM_PSO_WARM_MAX");
+    EXPECT_EQ("warm_max_lines defaults unbounded on macOS", 0, warm_max_lines(NULL));
+    setenv("DM_PSO_WARM_MAX", "3", 1);
+    EXPECT_EQ("warm_max_lines reads DM_PSO_WARM_MAX", 3, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines respects explicit DM_PSO_WARM_MAX with explicit manifest", 3, warm_max_lines("/tmp/explicit.tsv"));
+    g_pre_tool = 1;
+    EXPECT_EQ("warm_max_lines stays unbounded for offline prebuild tool", 0, warm_max_lines(NULL));
+    g_pre_tool = 0;
+    setenv("DM_PSO_WARM_MAX", "0", 1);
+    EXPECT_EQ("warm_max_lines=0 disables cap", 0, warm_max_lines(NULL));
+    setenv("DM_PSO_WARM_MAX", "bogus", 1);
+    EXPECT_EQ("warm_max_lines ignores non-numeric values", 0, warm_max_lines(NULL));
+
+    put(dir, @"pso_manifest.tsv", @"# seed\nC\t3333333333333333_b\nC\t5555555555555555_b\nC\t7777777777777777_b\nC\t8888888888888888_b\n");
+    put(dir, @"pso_user.tsv", @"C\t4444444444444444_b\nC\t6666666666666666_b\n");
+    setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+    setenv("DM_PSO_WARM_MAX", "3", 1);
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
+
+    long cap_lines = 0, cap_skipped = 0;
+    NSArray<WarmTask *> *cap_tasks = warm_parse_cap(wp, 3, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse_cap keeps 3 rows across user then seed", 3, cap_lines);
+    EXPECT_EQ("warm_parse_cap reports 3 skipped rows", 3, cap_skipped);
+    EXPECT_EQ("warm_parse_cap sets g_warm_capped", 1, atomic_load(&g_warm_capped));
+    EXPECT_EQ("warm_parse_cap prioritizes both user rows before first seed row", 1,
+              cap_tasks.count == 3 &&
+              [cap_tasks[0]->key isEqualToString:@"4444444444444444_b"] &&
+              [cap_tasks[1]->key isEqualToString:@"6666666666666666_b"] &&
+              [cap_tasks[2]->key isEqualToString:@"3333333333333333_b"]);
+
+    // When capped, a skipped seed row built on demand is recorded into pso_user.tsv so the next launch warms it first, while existing user rows stay deduplicated.
+    g_pso_user_checked = 0; g_pso_user = NULL; g_pso_user_seen = nil;
+    pso_user_record("C\t4444444444444444_b\n");   // already in pso_user.tsv
+    pso_user_record("C\t8888888888888888_b\n");   // in seed past cap -> must be promoted into pso_user.tsv
+    if (g_pso_user) { fclose(g_pso_user); g_pso_user = NULL; }
+    user_out = [NSString stringWithContentsOfFile:user_tsv encoding:NSUTF8StringEncoding error:nil];
+    EXPECT_EQ("pso_user_record promotes skipped seed row when capped", 1,
+              [user_out isEqualToString:@"C\t4444444444444444_b\nC\t6666666666666666_b\nC\t8888888888888888_b\n"]);
+
+    // Exact fit does not mark g_warm_capped.
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[user_tsv], 3, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse_cap exact fit keeps all 3 rows", 3, cap_lines);
+    EXPECT_EQ("warm_parse_cap exact fit skips 0 rows", 0, cap_skipped);
+    EXPECT_EQ("warm_parse_cap exact fit clears g_warm_capped", 0, atomic_load(&g_warm_capped));
+    unsetenv("DM_PSO_WARM_MAX");
+
+    // Memory headroom and OS pressure budget checks
+    g_warm_avail_fn = test_avail_bytes;
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin reserves 75% headroom floor for 4 GiB", (long long)(3ull << 30), (long long)atomic_load(&g_warm_avail_floor));
+    g_test_avail_bytes = (3ull << 30) + (64ull << 20);
+    EXPECT_EQ("warm_budget_exceeded allows above floor", 0, warm_budget_exceeded());
+    g_test_avail_bytes = (3ull << 30) - (1ull << 20);
+    EXPECT_EQ("warm_budget_exceeded trips below floor", 1, warm_budget_exceeded());
+    EXPECT_EQ("low headroom records stop reason 2", 2, atomic_load(&g_warm_budget_stop));
+
+    g_test_avail_bytes = 1200ull << 20;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin clamps floor to 1 GiB when avail0 > 1 GiB", (long long)(1ull << 30), (long long)atomic_load(&g_warm_avail_floor));
+    g_test_avail_bytes = 800ull << 20;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
+
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("warm_budget_exceeded clear before pressure event", 0, warm_budget_exceeded());
+    atomic_fetch_add(&g_mp_n[1], 1);
+    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // Real warm_prepare + warm_finish with memory pressure active: stops before building and skips arch_sweep.
+    warm_load_begin();
+    g_warm_rps = g_warm_cps = g_warm_mps = 0; atomic_store(&g_sweep_warm, 0);
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[user_tsv], 0, &cap_lines, &cap_skipped);
+    warm_budget_begin(1);
+    atomic_fetch_add(&g_mp_n[1], 1);
+    g_warm_t0 = bp_now(); atomic_store(&g_warm_running, 1);
+    warm_prepare(cap_tasks, cap_lines);
+    warm_finish();
+    EXPECT_EQ("warm_prepare stops before running tasks under OS memory pressure", 0, atomic_load(&g_warm_done));
+    EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
+    EXPECT_EQ("warm_finish does not trigger arch_sweep after budget stop", 0, atomic_load(&g_sweep_warm));
+
+    warm_budget_begin(0);
+    g_test_avail_bytes = 16ull << 20;
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("unbounded prewarm ignores headroom and pressure stop", 0, warm_budget_exceeded());
+    g_warm_avail_fn = NULL;
+
+    // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
+    unsetenv("DM_NVN_PREFETCH");
+    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("prefetch_on defaults on when borrowing file mappings", 1, prefetch_on());
+    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("prefetch_on defaults off when copying libraries into malloc", 0, prefetch_on());
+    setenv("DM_NVN_PREFETCH", "1", 1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("DM_NVN_PREFETCH=1 overrides copy-mode default", 1, prefetch_on());
+    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
+    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

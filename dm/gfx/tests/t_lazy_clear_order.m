@@ -13,6 +13,45 @@ static int checks, failed;
 static uint8_t ops[1024]; static size_t nops;
 static void *op(uint32_t code, size_t size) { op_hdr h = {code, (uint32_t)(sizeof h + size)}; memcpy(ops + nops, &h, sizeof h); void *a = ops + nops + sizeof h; memset(a, 0, size); nops += h.size; return a; }
 
+static void adjacent_texture_clears(void) {
+    tex_t t[2];
+    id<MTLTexture> targets[2];
+    const size_t snapshot_offset = (sizeof(p_clear_tex) + 7) & ~(size_t)7;
+    nops = 0;
+    for (int i = 0; i < 2; i++) {
+        t[i] = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = (uint64_t)(99820 + i),
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *desc = tex_desc(&t[i], 0);
+        desc.usage |= MTLTextureUsageRenderTarget;
+        targets[i] = [g_dev newTextureWithDescriptor:desc];
+        CHECK(targets[i], "the independent clear target allocates");
+        if (!targets[i]) return;
+        res_add(targets[i]); mtl_tex_init(&t[i]); serial_put(t[i].serial, targets[i]);
+        p_clear_tex *clear = op(OP_CLEAR_TEX, snapshot_offset + sizeof(tex_t));
+        tex_t *snap = (void *)((uint8_t *)clear + snapshot_offset);
+        *snap = t[i];
+        *clear = (p_clear_tex){.tex = snap, .r = {0, 0, 0, 8, 8, 1}, .mask = 0xf, .c.f = {i == 0, i == 1, 0, 1}};
+    }
+    op(OP_END, 0);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    int encoders = g_cm_enc;
+    mtl_exec(ops);
+    CHECK(g_cm_enc == encoders + 1, "consecutive full clears use one render encoder");
+    id<MTLBuffer> out = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModeShared];
+    res_add(out);
+    for (int i = 0; i < 2; i++)
+        enc_b_copy_texture_buffer(blit(), targets[i], 0, 0, MTLOriginMake(0, 0, 0), MTLSizeMake(8, 8, 1), out, (NSUInteger)i * 2048, 256, 2048);
+    CHECK(mtl_wait(mtl_sub_commit(), 10000000000ull) && !mtl_last_commit_error(), "batched clear completes with Metal validation");
+    for (int i = 0; i < 2; i++) {
+        const uint8_t want[4] = {i == 0 ? 255 : 0, i == 1 ? 255 : 0, 0, 255};
+        int exact = 1;
+        for (int y = 0; y < 8; y++) for (int x = 0; x < 8; x++)
+            exact &= !memcmp((const uint8_t *)out.contents + i * 2048 + y * 256 + x * 4, want, sizeof want);
+        CHECK(exact, "each attachment has its exact clear colour");
+        mtl_tex_release(&t[i]);
+    }
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     id<MTLCommandQueue> queue = [g_dev newCommandQueue];
@@ -74,6 +113,59 @@ int main(void) { @autoreleasepool {
         mtl_tex_release(&t);
     }
     CHECK(zero_buf(1).length == (4u << 20), "the large rectangle keeps the zero buffer at 4 MiB");
+    adjacent_texture_clears();
+    // Bindless/pool shader adopts a barrier-free waiting clear via lc_take, but lands it first once a barrier intervenes.
+    {
+        tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99830,
+            .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&t, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "bindless lazy clear target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&t); serial_put(t.serial, mt);
+            NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1; pr->sh[1]->rf.bindless = 1; pr->sh[1]->rf.pool = 1;
+            for (int with_bar = 0; with_bar < 2; with_bar++) {
+                state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+                p_set_rt rt = {.n = 1, .color = {&t}}, rt_view = rt, empty = {0};
+                rt_view.has_cview[0] = 1; rt_view.cview[0] = (view_t){.set_format = 1, .format = NVN_FORMAT_RGBA8, .set_levels = 1, .base_level = 0, .nlevels = 1};
+                R.rt = rt; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 1, 0, 1);
+                lc_push(); R.rt = empty;
+                if (with_bar) g_fb_bar++;
+                R.rt = rt_view; R.has_rt = 1;
+                uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+                lc_take(pr);
+                mtl_lc_stats(&t1, &l1);
+                CHECK((t1 - t0) == (uint64_t)!with_bar && (l1 - l0) == (uint64_t)with_bar,
+                      with_bar ? "bindless draw lands waiting clear after barrier" : "bindless draw adopts barrier-free waiting clear");
+                mtl_sub_commit(); mtl_drain();
+            }
+            mtl_tex_release(&t);
+        }
+    }
+    // A waiting clear covering multiple layers must not be adopted by a single-layer view of layer 0.
+    {
+        tex_t arr = {.magic = MAGIC('T','E','X',0), .serial = 99831,
+            .d = {.target = NVN_TEXTURE_TARGET_2D_ARRAY, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 4, .levels = 1, .samples = 1}};
+        MTLTextureDescriptor *d = tex_desc(&arr, 0); d.usage |= MTLTextureUsageRenderTarget;
+        id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d]; CHECK(mt != nil, "array lazy clear target allocates");
+        if (mt) {
+            res_add(mt); mtl_tex_init(&arr); serial_put(arr.serial, mt);
+            NvProg *pr = [NvProg new]; pr->sh[1] = [NvShader new]; pr->sh[1]->stage = 1;
+            state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+            p_set_rt rt_all = {.n = 1, .color = {&arr}}, rt_one = rt_all, empty = {0};
+            rt_one.has_cview[0] = 1; rt_one.cview[0] = (view_t){.set_layers = 1, .min_layer = 0, .nlayers = 1};
+            R.rt = rt_all; R.has_rt = 1; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 1, 1);
+            lc_push(); R.rt = empty;
+            R.rt = rt_one; R.has_rt = 1;
+            uint64_t t0, l0, t1, l1; mtl_lc_stats(&t0, &l0);
+            uint64_t p0 = g_stat_pass, bwl0 = g_bw_load;
+            lc_take(pr);
+            mtl_lc_stats(&t1, &l1);
+            CHECK((t1 - t0) == 0 && (l1 - l0) == 1, "multi-layer waiting clear lands instead of being adopted by single-layer view");
+            CHECK(g_stat_pass == p0 && g_bw_load == bwl0, "multi-layer standalone clear does not open an extra empty Load+Store pass");
+            mtl_sub_commit(); mtl_drain();
+            mtl_tex_release(&arr);
+        }
+    }
     printf("lazy clear order: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

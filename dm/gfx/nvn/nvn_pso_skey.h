@@ -11,8 +11,9 @@ typedef struct {
     uint32_t atest, logic;   // atest: 1 = drawn with the alpha test, the fragment from the shader's side library <key>_bx (nvn_mtl.m atest_key); last, so a prewarm row written before it reads as 0
                              // logic: 1 = drawn with a logic operation, the fragment from the side library <key>_bx (lop_key); in what was padding (0 in older rows)
     va_st attr_hi[16];       // NVN2's attributes 16 to 31 (pso_key_attr); last, so a prewarm row written before them reads as 0
-    uint32_t border, border_spare;   // border: 1 = a sampler the draw binds has a twin, so the shaders keep their border colour corrections (nvn_mtl.m border_need); 0 = specialized without
-                                     // them (fn_off); last, so a prewarm row written before it reads as 0. border_spare keeps the key a whole number of 8-byte words
+    uint32_t border;                    // border: a sampler has a twin (border_need).
+    uint8_t early_read_only, pool_mark_off, pso_pad[2];   // early_read_only: a fragment with discard can test read-only depth early. pool_mark_off: bindless pool read marks compiled out (FN_OFF_POOL_MARK).
+                                                          // Both occupy the former zero padding, keeping sizeof(pso_key) unchanged so older prewarm rows deserialize identically.
 } pso_key;
 static inline va_st pso_key_attr(const pso_key *k, int a) { return a < 16 ? k->attr[a] : k->attr_hi[a - 16]; }
 
@@ -53,7 +54,7 @@ static inline void pso_skey_hex(const pso_skey *key, char *out) {
 }
 
 static inline int pso_skey_parse(const char *hex, pso_skey *out) {
-    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.border_spare), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
+    size_t n = sizeof *out * 2, old2 = n - 2 * (sizeof out->k.border + sizeof out->k.early_read_only + sizeof out->k.pool_mark_off + sizeof out->k.pso_pad), old1 = old2 - 2 * sizeof out->k.attr_hi, old = old1 - 2 * (sizeof out->k.atest + sizeof out->k.logic);   // a row from before the border field, before the high attributes, or also before the alpha test field: the key without them
     if (!hex || (strlen(hex) != n && strlen(hex) != old2 && strlen(hex) != old1 && strlen(hex) != old)) return -1;
     if (strlen(hex) != n) { n = strlen(hex); memset(out, 0, sizeof *out); }
     uint8_t *p = (uint8_t *)out;
@@ -71,7 +72,7 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
 static inline int pso_mesh_skey_parse(const char *hex, pso_skey *out) {
     if (pso_skey_parse(hex, out) || !out->vs[0] || (out->vs_stage != 4 && out->vs_stage != 7) ||
         (out->fs[0] && out->fs_stage != 1) || out->merged || out->fz ||
-        out->k.vs || out->k.fs || out->k.fsfn || !pso_ds_valid(out->k.dfmt, out->k.sfmt)) return -1;
+        out->k.vs || out->k.fs || out->k.fsfn || !pso_formats_valid(out->k.cfmt, out->k.dfmt, out->k.sfmt)) return -1;
     out->vs_stage = 4;   // An older prewarm S row could load this mesh with NVN2's stage 7; warm_parse also checks the shader map.
     memset(out->k.attr, 0, sizeof out->k.attr);
     memset(out->k.attr_hi, 0, sizeof out->k.attr_hi);

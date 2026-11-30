@@ -4,6 +4,7 @@ from pathlib import Path
 import tempfile
 import unittest
 from unittest import mock
+from xml.etree import ElementTree as ET
 
 REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
@@ -12,6 +13,17 @@ nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 spec = importlib.util.spec_from_file_location('romfs_image', REPO / 'dm/tools/romfs_image.py')
 assert spec is not None and spec.loader is not None
 romfs_image = importlib.util.module_from_spec(spec); spec.loader.exec_module(romfs_image)
+
+
+def make_image(root, name, data):
+    source = root / 'source'
+    config = source / name
+    config.parent.mkdir(parents=True)
+    config.write_bytes(data)
+    (source / 'other.bin').write_bytes(b'other')
+    image = root / 'RomFS.img'
+    romfs_image.pack(source, image)
+    return image
 
 
 class RomfsOption(unittest.TestCase):
@@ -46,6 +58,96 @@ class RomfsOption(unittest.TestCase):
             self.assertIn('needed again only when the image changed', text)
             self.assertNotIn('[RED]', text)
             said.clear(); nsp.say_push_romfs(nsp.rfs.Path(src), 'org.x'); self.assertIn('[RED]', '\n'.join(said))   # a folder has no identity
+
+
+class NativeDefaults(unittest.TestCase):
+    title = 0x010037C022390000
+    spec_path = 'resources/specifications.xml'
+    spec = br"""<gameinfo>
+      <spec><conditions><!-- Default for all hardware --></conditions><uuid>OriginalDefaultUUID</uuid>
+        <regkey path="Software\IO Interactive\Hitman Absolution\Setup">
+          <value name="IdleFPS" type="integer">30</value>
+          <value name="ResponsiveFPS" type="integer">30</value>
+          <value name="FPSTarget" type="integer">30</value>
+        </regkey>
+      </spec>
+      <spec><conditions><OS_version_major><equal>2</equal></OS_version_major></conditions>
+        <regkey path="Software\IO Interactive\Hitman Absolution\Setup">
+          <value name="IdleFPS" type="integer">30</value>
+        </regkey>
+      </spec></gameinfo>"""
+
+    def test_pack_game_defaults_without_touching_original(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            stock = make_image(root, self.spec_path, self.spec)
+            self.assertEqual(nsp.packed_romfs(REPO, root, self.title + 1), nsp.rfs.source(root))
+            packed = nsp.packed_romfs(REPO, root, self.title)
+            self.assertNotEqual(packed, nsp.rfs.source(root))
+            self.assertEqual((nsp.rfs.source(root) / self.spec_path).read_bytes(), self.spec)
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertFalse(romfs_image.same_identity(romfs_image.identity(stock), romfs_image.identity(packed)))
+            specs = ET.fromstring((packed / self.spec_path).read_bytes()).findall('spec')
+            self.assertEqual([(v.get('name'), v.text) for v in specs[0].findall('regkey/value')],
+                             [('IdleFPS', '60'), ('ResponsiveFPS', '60'), ('FPSTarget', '30')])
+            self.assertEqual(specs[0].findtext('uuid'), 'OriginalDefaultUUID')
+            self.assertEqual(specs[1].findtext('regkey/value'), '30')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), packed)
+
+    def test_missing_or_ambiguous_setting_keeps_original(self):
+        changed = self.spec.replace(b'name="ResponsiveFPS"', b'name="IdleFPS"')
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
+            root = Path(t)
+            make_image(root, self.spec_path, changed)
+            self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+            self.assertIn('Using the original game image', say.call_args.args[0])
+            self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class KtDefaults(unittest.TestCase):
+    title = 0x0100041018810000
+    path = 'COMMON/SETTINGS/SETTINGS.CFG'
+    config = b'''Engine.Device =
+{
+    PS4 = {
+        VSyncMode = "E_VSYNCMODE_30FPS",
+    },
+    Switch =
+    {
+        Width = 1920,
+        VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting
+    },
+}
+Engine.Renderer =
+{
+    Switch = {
+        OptimalFrameDuration_ms = 31.0,
+    },
+}
+'''.replace(b'\n', b'\r\n')
+
+    def test_pack_only_switch_vsync_default(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, self.path, self.config)
+            packed = nsp.packed_romfs(REPO, root, self.title)
+            expected = self.config.replace(b'30FPS", -- Switch', b'60FPS", -- Switch')
+            self.assertEqual((packed / self.path).read_bytes(), expected)
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), self.config)
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), packed)
+
+    def test_ambiguous_or_missing_switch_vsync_keeps_original(self):
+        field = b'VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting'
+        for replacement in (field + b'\r\n        ' + field, b''):
+            config = self.config.replace(field, replacement)
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
+                root = Path(t)
+                make_image(root, self.path, config)
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('expected one Switch VSyncMode', say.call_args.args[0])
 
 
 if __name__ == '__main__':

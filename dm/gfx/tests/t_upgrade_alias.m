@@ -36,9 +36,62 @@ static void borrowed_texture_retirement(void) {
     CHECK(!memcmp(dst.contents, pixels, sizeof pixels), "the GPU reads the retired texture through the replay fence");
     mtl_tex_release(&t);
 }
+static void packaged_texture_views_follow_upgrade(void) {
+    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99298};
+    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&t.d, &t.L);
+    vc_key key = {.pf = MTLPixelFormatRGBA8Unorm, .nl = 1, .ns = 1, .tt = MTLTextureType2D};
+
+    mtl_sub_begin();
+    mtl_tex_init(&t);
+    NvPkg *pkg = [NvPkg new];
+    pkg->tex = [g_dev newTextureWithDescriptor:tex_desc(&t, 1)];
+    id<MTLTexture> old = pkg->tex;
+    res_add(old);
+    tex_put(t.serial, pkg);
+    id<MTLTexture> view = [old newTextureViewWithPixelFormat:old.pixelFormat];
+    CHECK(view && vc_put_registered(old, t.pool, &key, view, pkg), "the package caches a view of its uploaded texture");
+
+    id<MTLTexture> upgraded = tex_upgrade(&t, old, MTLTextureUsageRenderTarget, old.pixelFormat);
+    NvPkg *owner = nil;
+    CHECK(upgraded != old && pkg->tex == upgraded, "the usage upgrade replaces the package's backing");
+    CHECK(!vc_get_registered(upgraded, &key, t.serial, &owner) && owner == pkg, "the registered view of the retired backing is invalidated");
+    mtl_sub_commit();
+    mtl_drain();
+    mtl_tex_release(&t);
+}
+static void cube_mips_share_array_storage(void) {
+    tex_t cube = {.magic = MAGIC('T','E','X',0), .serial = 99296, .off = 0x8000};
+    cube.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_CUBEMAP, .format = NVN_FORMAT_RGBA16F, .width = 8, .height = 8, .depth = 1, .levels = 2, .samples = 1};
+    nvn_tex_layout(&cube.d, &cube.L);
+    tex_t array = cube;
+    array.serial++; array.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; array.d.depth = 6;
+    nvn_tex_layout(&array.d, &array.L);
+    mtl_sub_begin(); mtl_tex_init(&cube); mtl_tex_init(&array);
+    id<MTLTexture> base = tex_mtl(&array);
+    CHECK(base && tex_mtl(&cube) == base, "a cube and an array over its six faces share their backing");
+    view_t face_mips = {.set_levels = 1, .base_level = 1, .nlevels = 1};
+    mtl_reg_tex(949, &cube, &face_mips);
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> view = tex_by_id(949);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(view && view.textureType == MTLTextureTypeCube && view.parentTexture == base && view.parentRelativeLevel == 1, "the sampling view stays a cubemap at mip 1");
+    uint64_t pixels[16]; for (unsigned i = 0; i < 16; i++) pixels[i] = 0x3c003c003c003c00ull + i;
+    id<MTLBuffer> src = [g_dev newBufferWithBytes:pixels length:sizeof pixels options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [g_dev newBufferWithLength:sizeof pixels options:MTLResourceStorageModeShared];
+    res_add(src); res_add(dst);
+    MTLSize size = MTLSizeMake(4, 4, 1);
+    MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    enc_b_copy_buffer_texture(blit(), src, 0, 32, sizeof pixels, size, base, 4, 1, origin);
+    enc_b_copy_texture_buffer(blit(), view, 4, 0, origin, size, dst, 0, 32, sizeof pixels);
+    mtl_sub_commit(); mtl_drain();
+    CHECK(!memcmp(dst.contents, pixels, sizeof pixels), "a GPU write through the array reaches face 4 of the cubemap's smaller mip");
+    mtl_reg_tex(949, NULL, NULL);
+    mtl_tex_release(&cube); mtl_tex_release(&array);
+}
 int main(void) { @autoreleasepool {
     setenv("DM_TBUF_ALIGN", "16", 1);   // every Mac viewed at the M4 Pro's alignment (tbuf_align reads it once): the buffer texture below is 2 R32 elements past a boundary
-    mtl_init(); borrowed_texture_retirement(); mtl_sub_begin();
+    mtl_init(); borrowed_texture_retirement(); packaged_texture_views_follow_upgrade(); cube_mips_share_array_storage(); mtl_sub_begin();
     tex_t a = {.magic=MAGIC('T','E','X',0), .serial=99301};
     a.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
     nvn_tex_layout(&a.d, &a.L); tex_t b = a, ghost = a;

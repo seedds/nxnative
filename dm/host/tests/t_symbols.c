@@ -9,14 +9,14 @@
 
 static hle_ent entries[4];
 static hle_force_ent forces[3];
-static hle_force_ent *force_sec = forces; static unsigned long force_sec_n = 3;   // the alias phase swaps in its own table
+static hle_force_ent *force_sec = forces; static unsigned long force_sec_n = 3, force_sec_extra;   // the alias phase swaps in its own table
 static int have_sections;
 static uint8_t *test_section(const struct mach_header_64 *mh, const char *seg, const char *sect, unsigned long *size) {
     (void)mh; assert(!strcmp(seg, "__DATA"));
     *size = 0;
     if (!have_sections) return NULL;
     if (!strcmp(sect, "swhle")) { *size = sizeof entries; return (uint8_t *)entries; }
-    assert(!strcmp(sect, "swforce")); *size = force_sec_n * sizeof *force_sec; return (uint8_t *)force_sec;
+    assert(!strcmp(sect, "swforce")); *size = force_sec_n * sizeof *force_sec + force_sec_extra; return (uint8_t *)force_sec;
 }
 #define getsectiondata test_section
 #include "../hle.c"
@@ -30,8 +30,10 @@ uint64_t now_ns(void) { return 0; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 void guest_clock_read_wait(void) {}
+void guest_applet_wait(void) {}
 void hlecount_seal(void) {}
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture
+void dm_exl_sync_all(void) {}
 void thr_svc_enter(uint64_t *r, uint64_t a) { (void)r; (void)a; }
 void thr_svc_leave(void) {}
 void dm_spin_wait(uint64_t r, uint64_t a) { (void)r; (void)a; }
@@ -107,6 +109,95 @@ static void check_language_bindings(void) {
     force_sec = forces; force_sec_n = 3;
 }
 
+static void check_sdk_modules(void) {
+    uint8_t ro[64] = {0};
+    strcpy((char *)ro + 16, "NintendoSDK_nnSdk-13_3_5");
+    module_t mods[] = {
+        {.name = "main"},
+        {.name = "subsdk10"},
+        {.name = "subsdk_bad"},
+        {.name = "subsdk"},
+        {.name = "subsdk2"},
+        {.name = "subsdk0", .base = ro, .size = sizeof ro, .ro_off = 16, .key_page_off = sizeof ro},
+        {.name = "sdk"},
+    };
+    g_mod = mods; g_nmod = (int)(sizeof mods / sizeof *mods);
+    module_t *out[8];
+    int n = dm_sdk_modules(out, 8);
+    assert(n == 4 && !strcmp(out[0]->name, "sdk") && !strcmp(out[1]->name, "subsdk0") &&
+           !strcmp(out[2]->name, "subsdk2") && !strcmp(out[3]->name, "subsdk10"));
+    // Without an sdk module, dm_sdk_major falls back to subsdk0 in numerical order.
+    g_nmod = (int)(sizeof mods / sizeof *mods) - 1;
+    n = dm_sdk_modules(out, 8);
+    assert(n == 3 && !strcmp(out[0]->name, "subsdk0") && !strcmp(out[1]->name, "subsdk2") && !strcmp(out[2]->name, "subsdk10"));
+    assert(dm_sdk_major() == 13);
+    g_mod = NULL; g_nmod = 0;
+}
+
+static int run_check_tables_capture(char *buf, size_t cap) {
+    fflush(stderr);
+    int pfd[2];
+    int pr = pipe(pfd); assert(!pr);
+    int saved = dup(STDERR_FILENO); assert(saved >= 0);
+    int dr = dup2(pfd[1], STDERR_FILENO); assert(dr >= 0);
+    close(pfd[1]);
+    int rc = dm_check_tables();
+    fflush(stderr);
+    dr = dup2(saved, STDERR_FILENO); assert(dr >= 0);
+    close(saved);
+    ssize_t n = read(pfd[0], buf, cap - 1);
+    close(pfd[0]);
+    buf[n > 0 ? n : 0] = 0;
+    return rc;
+}
+
+static void check_tables_selfcheck(void) {
+    char err[1024];
+    int dummy = 0;
+    hle_force_ent ok[] = {
+        {"_ZN2nn2vi10InitializeEv", &dummy, "vi", NULL},
+        {"_ZN2nn9bluetooth13InitializeBleEv", &dummy, "ble", NULL},
+        {"_ZN2nn5codec19HardwareOpusDecoder5ResetEv", NULL, "alias", "_ZN2nn5codec11OpusDecoder5ResetEv"},
+    };
+    have_sections = 1; force_sec = ok; force_sec_n = 3; force_sec_extra = 0;
+    int rc = run_check_tables_capture(err, sizeof err);
+    assert(rc == 0 && !err[0]);
+
+    // Empty section fails the build-time self-check.
+    have_sections = 0;
+    rc = run_check_tables_capture(err, sizeof err);
+    assert(rc == 1 && strstr(err, "empty"));
+
+    // Duplicate + alias-to-taken-over are both reported in one pass without aborting.
+    hle_force_ent dup_and_alias[] = {
+        {"_ZN2nn2vi10InitializeEv", &dummy, "vi", NULL},
+        {"_ZN2nn9bluetooth13InitializeBleEv", &dummy, "ble 1", NULL},
+        {"_ZN2nn9bluetooth13InitializeBleEv", &dummy, "ble 2", NULL},
+        {"_ZN2nn5codec3BadEv", NULL, "alias to taken over", "_ZN2nn2vi10InitializeEv"},
+    };
+    have_sections = 1; force_sec = dup_and_alias; force_sec_n = 4;
+    rc = run_check_tables_capture(err, sizeof err);
+    assert(rc == 1 && strstr(err, "_ZN2nn9bluetooth13InitializeBleEv") && strstr(err, "forced alias _ZN2nn5codec3BadEv"));
+
+    // Malformed entries (missing fn/to, both fn and to, NULL why, NULL name) are rejected.
+    hle_force_ent bad_entries[] = {
+        {"missing_impl", NULL, "bad", NULL},
+        {"both_fn_and_to", &dummy, "bad", "target"},
+        {"missing_why", &dummy, NULL, NULL},
+        {NULL, &dummy, "bad", NULL},
+    };
+    force_sec = bad_entries; force_sec_n = 4;
+    rc = run_check_tables_capture(err, sizeof err);
+    assert(rc == 1 && strstr(err, "malformed"));
+
+    // Misaligned section size is rejected.
+    force_sec = ok; force_sec_n = 3; force_sec_extra = 1;
+    rc = run_check_tables_capture(err, sizeof err);
+    assert(rc == 1 && strstr(err, "not a multiple"));
+
+    force_sec = forces; force_sec_n = 3; force_sec_extra = 0; have_sections = 0;
+}
+
 int main(void) {
     // Empty/missing sections must still give misses after lazy initialization.
     assert(!hle_implements("absent")); assert(!hle_implements("absent"));
@@ -178,6 +269,9 @@ int main(void) {
     g_loaded = NULL; g_nloaded = 0; force_sec = forces; force_sec_n = 3;
     reset_sections();
     check_language_bindings();
+    check_sdk_modules();
+    check_tables_selfcheck();
+    puts("Build-time table self-check: valid table accepted; empty, duplicate, bad alias, malformed and misaligned rejected: OK");
     puts("Language list and count: verified SDK exports and paired host fallback: OK");
     puts("Guest aliases: bound to the loaded definition over the module's own, orphan left as bound, alias to a taken-over name rejected: OK");
     puts("Symbol indexes: collisions, duplicate precedence/rejection, misses, wrappers and 4096 reusable stubs: OK");

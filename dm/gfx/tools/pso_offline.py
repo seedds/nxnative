@@ -45,7 +45,7 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, filecmp, hashlib, json, os, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
@@ -54,9 +54,20 @@ import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
-# The function constants the host's prebuild sets in a base's functions (nvn_mtl.m pre_fn), by name: (index, bool value). A pair whose functions declare another constant is left to the
-# device: the host leaves it at its default, which metal-tt can do too, but no other constant was tried there, and one function metal-tt fails fails its whole group
-HOST_CONSTANTS = {'dm_border_off': (abi.BORDER_FC, True)}
+# The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool value). dm_border_off is true (almost no draw binds a border twin);
+# dm_blend_off is false so one pulling base in the pair archive serves both blend_live = 0 and 1 draws as hybrid stand-ins (hybrid_get), while steady-state pipelines specialize it true
+# when both blend words are 0; dm_mwa3_fc is false by default (matching nvn_mtl.m mwa_on: opt-in via DM_NVN_METALWA=1 after issue #3405). A pair whose functions declare another
+# constant is left to the device (rest_pairs.tsv)
+def mwa_on(platform, osmin):
+    """Whether the target OS uses KK3's ballot rewrite by default (nvn_mtl.m mwa_on): off by default until a macOS 26 / iOS-verified lowering is established (issue #3405)."""
+    return False
+
+
+def host_constants(platform='ios', osmin=None):
+    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+
+
+HOST_CONSTANTS = host_constants()
 
 BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime footprint at this size was 2.065 GiB on an 8 GB M2
 MAX_FAILED = 8   # pipelines of one group metal-tt may fail on before the run counts as failed (compile_isolating)
@@ -77,13 +88,35 @@ def pair_text(paths):
 
 
 def read_pairs(text):
-    """(vertex key, pixel key) per line, in order, without empty lines, comments and repeated lines (pso_prebuild's reading)"""
-    seen, out = set(), []
+    """(vertex key, pixel key) per line, in order, without empty lines, comments, # cover padding sections and repeated lines (pso_prebuild's reading)"""
+    seen, out, cover = set(), [], False
     for line in text.decode('utf-8').split('\n'):
-        if not line or line.startswith('#') or line in seen: continue
+        if not line: continue
+        if line.startswith('#'):
+            if line.startswith('# cover') and (len(line) == 7 or line[7] in ':\t '): cover = True
+            elif line.startswith('# kind:'): cover = False
+            continue
+        if cover or line in seen: continue
         seen.add(line); c = line.split('\t')
         if len(c) >= 2: out.append((c[0], c[1]))
     return out
+
+
+def read_pairs_files(paths):
+    """read_pairs across files independently so a # cover section in one file never hides a headerless later file."""
+    seen, out = set(), []
+    for p in paths:
+        if not p or not Path(p).is_file(): continue
+        for row in read_pairs(Path(p).read_bytes()):
+            if row not in seen: seen.add(row); out.append(row)
+    return out
+
+
+def read_manifest_text(path):
+    """Read a prewarm manifest that may be plain UTF-8 or gzip-compressed."""
+    raw = Path(path).read_bytes()
+    if raw.startswith(b'\x1f\x8b'): raw = gzip.decompress(raw)
+    return raw.decode('utf-8')
 
 
 def read_computes(maps, manifests):
@@ -92,7 +125,8 @@ def read_computes(maps, manifests):
     out = {}
     for path, kind in [*((p, 'C') for p in manifests or ()), *((p, 'map') for p in maps or ())]:
         if not path or not Path(path).is_file(): continue
-        for line in Path(path).read_text(encoding='utf-8').split('\n'):
+        text = read_manifest_text(path) if kind == 'C' else Path(path).read_text(encoding='utf-8')
+        for line in text.split('\n'):
             c = line.rstrip('\r').split('\t')
             if kind == 'C' and len(c) >= 2 and c[0] == 'C' and c[1]: out.setdefault(c[1], None)
             elif kind == 'map' and len(c) > 3 and c[2] == 'compute' and c[3]: out.setdefault(c[3] + '_b', None)
@@ -181,8 +215,13 @@ def plan(lib_dir, chain, pairs, zero):
         if vf is None or ff is None: left['library'] += 1; continue
         if ventry not in vf or fentry not in ff: left['entry'] += 1; continue
         if any(c not in HOST_CONSTANTS for c in vf[ventry] + ff[fentry]): rest.append((vk, fk)); continue   # script specializes HOST_CONSTANTS as the host does
-        b = (vl, ventry, fl, fentry)
-        if b not in seen: seen.add(b); bases.append(b)
+        entries = [fentry]
+        early = fj.get('entry_early')
+        if early in ff and all(c in HOST_CONSTANTS for c in ff[early]):
+            entries.append(early)
+        for entry in entries:
+            b = (vl, ventry, fl, entry)
+            if b not in seen: seen.add(b); bases.append(b)
     return bases, rest, left
 
 
@@ -227,11 +266,12 @@ def cut_entries(lib_dir, bases, computes=()):
     return found
 
 
-def script(lib_dir, bases, computes=()):
+def script(lib_dir, bases, computes=(), constants_map=None):
     """A Metal 4 pipelines script (metal4-pipelines-script(5), the .mtl4-json format metal-tt reads) with one render pipeline descriptor per base, and one compute pipeline descriptor per
     compute pipeline (library, entry) that names the function alone, as the host's lookup does (cps_bundle in nvn_mtl.m: no threadgroup size, no indirect command buffers).
-    A function that declares constants is named through its specialization by HOST_CONSTANTS (a pair with other constants is not among the bases: plan), from a library of its
-    own when it is not its library's first function (needs_cut)"""
+    A function that declares constants is named through its specialization by constants_map (default HOST_CONSTANTS; a pair with other constants is not among the bases: plan), from a
+    library of its own when it is not its library's first function (needs_cut)"""
+    cmap = HOST_CONSTANTS if constants_map is None else constants_map
     libs, fns, specs, declared, pipes = {}, {}, {}, {}, []
     def fd(lib, entry):
         if lib not in declared:
@@ -246,7 +286,7 @@ def script(lib_dir, bases, computes=()):
         if label not in specs:
             specs[label] = {'label': f'{label}.host', 'function_descriptor': f'fnd:{label}',
                             'constant_values': [{'id_type': 'FunctionConstantIndex', 'id': {'data': i}, 'value_type': 'ConstantBool', 'value': {'data': v}}
-                                                for i, v in sorted(HOST_CONSTANTS[c] for c in cs if c in HOST_CONSTANTS)]}
+                                                for i, v in sorted(cmap[c] for c in cs if c in cmap)]}
         return f'fnd:{label}.host'
     for vl, ve, fl, fe in bases:
         pipes.append({'vertex_function_descriptor': fd(vl, ve), 'fragment_function_descriptor': fd(fl, fe),
@@ -297,8 +337,8 @@ def run_key(a, archs, text, osmin):
 
 
 def outputs(out, work, archs):
-    """What a run left: each file of the output folder that is its own (not the prewarm pipelines the NSP script links there after it) by size and time, and each architecture's key"""
-    files = {f.name: [f.stat().st_size, f.stat().st_mtime_ns] for f in sorted(out.iterdir()) if f.is_file() and '-prewarm-' not in f.name and f.name != 'prewarm.tsv'}
+    """What a run left: each file of the output folder that is its own (not the prewarm pipelines, and not AppleDouble detritus) by size and time, and each architecture's key"""
+    files = {f.name: [f.stat().st_size, f.stat().st_mtime_ns] for f in sorted(out.iterdir()) if f.is_file() and not f.name.startswith('._') and '-prewarm-' not in f.name and f.name != 'prewarm.tsv'}
     return {'files': files, 'keys': {arch: (work / f'key.{arch}').read_text() if (work / f'key.{arch}').is_file() else None for arch in archs}}
 
 
@@ -419,7 +459,7 @@ def compile_isolating(lib_dir, bases, computes, js, part, work, arch, platform, 
     the device at its first start. Found by halving: a half that compiles is clean, so the other holds a failure; a single pipeline is tried alone before it is named, and a
     run in which nothing compiles, or more than MAX_FAILED pipelines fail, is the tool's failure and stops as before"""
     def run(items):
-        write_script(js, script(real_libraries(lib_dir, [x for k, x in items if k == 'b'], work, [x for k, x in items if k == 'c']), [x for k, x in items if k == 'b'], [x for k, x in items if k == 'c']))
+        write_script(js, script(real_libraries(lib_dir, [x for k, x in items if k == 'b'], work, [x for k, x in items if k == 'c']), [x for k, x in items if k == 'b'], [x for k, x in items if k == 'c'], host_constants(platform, osmin)))
         try: compile_archive(js, part, work, arch, platform, osmin, len(items)); return None
         except CompileFailed as e: return str(e)
         finally: clear_real_libraries(work)
@@ -490,7 +530,7 @@ def clear_real_libraries(work): shutil.rmtree(Path(work) / 'libraries', ignore_e
 def compile_batch(lib_dir, bases, work, arch, platform, osmin, toolchain, computes=()):
     """Cache one bounded group by its actual libraries and descriptors; also used for an isolated pilot. The pipelines it left out are in read_failed(work, arch)"""
     work.mkdir(parents=True, exist_ok=True)
-    configuration = script(lib_dir, bases, computes)
+    configuration = script(lib_dir, bases, computes, host_constants(platform, osmin))
     js = work / 'bases.mtl4-json'; write_script(js, configuration)
     key = archive_key(configuration, library_digest(lib_dir, bases, computes), arch, platform, osmin, toolchain)
     del configuration
@@ -576,7 +616,7 @@ def prewarm_rows(manifests):
     seen, out = set(), []
     for path in manifests or ():
         if not path or not Path(path).is_file(): continue
-        for line in Path(path).read_text(encoding='utf-8').split('\n'):
+        for line in read_manifest_text(path).split('\n'):
             line = line.rstrip('\r')
             if line.startswith(PREWARM_ROWS) and line not in seen: seen.add(line); out.append(line)
     return ''.join(f'{line}\n' for line in out)
@@ -600,14 +640,14 @@ def library_stamp(lib_dir):
     return json.dumps(rows).encode()
 
 
-def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build):
+def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build, mwa=True):
     h = hashlib.sha256()
-    for part in (b'prewarm-host-2', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir), b'zero' if zero else b'gl', os_build.encode()):
+    for part in (b'prewarm-host-2', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir), b'zero' if zero else b'gl', os_build.encode(), b'mwa=1' if mwa else b'mwa=0'):
         h.update(hashlib.sha256(part).digest())
     return h.hexdigest()
 
 
-def prewarm_host(host, lib_dir, shader_map, rows, work, zero):
+def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scripts=True):
     """The host's prebuild tool on rows (prewarm_rows): → (its output folder, this Mac's architecture as its files name it, reused). The folder holds <arch>-prewarm-<NN>.mtl4a and .keys
     and prewarm-<NN>.mtl4-json per flush period and prewarm.tsv; it is kept while its key holds, and the tool's work folder (its captures) while an unfinished run's key holds, so a run
     killed part way goes on from there. Raises PrewarmFailed"""
@@ -616,9 +656,11 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero):
     srcs = prewarm_tables(shader_map)
     if not srcs: raise PrewarmFailed(f'no shader map at {shader_map}')
     os_build = subprocess.run(['sysctl', '-n', 'kern.osversion'], capture_output=True, text=True).stdout.strip()
-    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, os_build)
-    def mac(): return sorted({f.name.split('-prewarm-')[0] for f in made.glob('applegpu_*-prewarm-*.keys')})
-    if (made / 'key').is_file() and (made / 'key').read_text().strip() == key and list(made.glob('prewarm-*.mtl4-json')) and len(mac()) == 1: return made, mac()[0], True
+    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, os_build, mwa)
+    def mac(): return sorted({f.name.split('-prewarm-')[0] for f in made.glob('applegpu_*-prewarm-*.mtl4a')})
+    cached_archives, cached_scripts = sorted(made.glob('applegpu_*-prewarm-*.mtl4a')), sorted(made.glob('prewarm-*.mtl4-json'))
+    if (made / 'key').is_file() and (made / 'key').read_text().strip() == key and cached_archives and len(mac()) == 1 and (not need_scripts or len(cached_scripts) == len(cached_archives)):
+        return made, mac()[0], True
     shutil.rmtree(made, ignore_errors=True)
     if not ((stage / 'key').is_file() and (stage / 'key').read_text().strip() == key): shutil.rmtree(stage, ignore_errors=True)   # another run's captures: not these inputs'
     shutil.rmtree(tables, ignore_errors=True); tables.mkdir(parents=True); stage.mkdir(parents=True, exist_ok=True); (stage / 'key').write_text(key + '\n')
@@ -626,7 +668,7 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero):
     (pw / 'rows.tsv').write_text(rows)
     env = {k: v for k, v in os.environ.items() if not k.startswith(('DM_', 'MTL_')) or k == 'DM_PSO_PREBUILD_THREADS'}   # the profile's lists alone, not a player's (DM_SAVE, DM_PSO_USER), no capture layer; DM_PSO_PREBUILD_THREADS: fewer workers on a small Mac
     env.update(DM_PSO_PREBUILD='tool', DM_PSO_ARCHIVE=str(stage), DM_PSO_PREBUILD_OUT=str(made), DM_PSO_BUNDLE='off', DM_PSO_MANIFEST=str(pw / 'rows.tsv'),
-               DM_MSL_DIR=str(Path(str(lib_dir)).parent), DM_NVN_SHMAP=str(tables / 'shader_map.tsv'))
+               DM_MSL_DIR=str(Path(str(lib_dir)).parent), DM_NVN_SHMAP=str(tables / 'shader_map.tsv'), DM_NVN_METALWA='1' if mwa else '0')
     if zero: env['DM_PSO_PREBUILD_DEPTH'] = 'zero'
     log = pw / 'host.log'
     try:
@@ -634,7 +676,7 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero):
     except OSError as e: raise PrewarmFailed(f'cannot run the prewarm host {host}: {e}') from e
     text = log.read_text(errors='replace') if log.is_file() else ''
     scripts, archives = sorted(made.glob('prewarm-*.mtl4-json')), sorted(made.glob('applegpu_*-prewarm-*.mtl4a'))
-    if r.returncode or not scripts or len(scripts) != len(archives) or len(mac()) != 1:
+    if r.returncode or not archives or len(mac()) != 1 or (need_scripts and len(scripts) != len(archives)):
         shutil.rmtree(made, ignore_errors=True)
         raise PrewarmFailed(f'the host\'s prebuild tool made {len(archives)} files and {len(scripts)} scripts (exit {r.returncode}; a host of another chain than the libraries takes none of them; '
                             f'{log}): ' + '\n'.join(ln for ln in text.splitlines() if 'prebuild' in ln or '[RED]' in ln)[-1500:])
@@ -724,13 +766,22 @@ def prewarm_script_key(js, arch, platform, osmin, toolchain):
 
 
 def prewarm_compile(made, mac, out, archs, platform, osmin, toolchain, work, lib_dir, batch_size):
-    """The host's scripts (prewarm_host's folder made, its files named for this Mac's architecture mac) compiled for each of archs into out as <arch>-prewarm-<NN>.mtl4a, each with the
-    index of its period (<mac>-prewarm-<NN>.keys: the same pipelines, so the same keys), and the tool's stamp prewarm.tsv. A script already compiled for these inputs is taken from
-    the cache (prewarm/<arch>/). → ({arch: files}, [(arch, script name, kind, why)] of pipelines left out). Raises PrewarmFailed (out then holds no prewarm file)"""
-    pw, out = Path(work) / 'prewarm', Path(out)
-    scripts = sorted(Path(made).glob('prewarm-*.mtl4-json'))
-    todo = []
-    for arch in archs:
+    """The host's prewarm outputs (prewarm_host's folder made, its files named for this Mac's architecture mac) published for each of archs into out as <arch>-prewarm-<NN>.mtl4a, each
+    with the index of its period (<mac>-prewarm-<NN>.keys: the same pipelines, so the same keys), and the tool's stamp prewarm.tsv. On macOS, this Mac's own GPU publishes the host's
+    native captures directly without metal-tt; every other GPU (and every iOS GPU) compiles the pipelines scripts with metal-tt, cached under prewarm/<arch>/.
+    → ({arch: files}, [(arch, script name, kind, why)] of pipelines left out). Raises PrewarmFailed (out then holds no prewarm file)"""
+    pw, out, made = Path(work) / 'prewarm', Path(out), Path(made)
+    native = platform == 'macos' and mac in archs
+    other_archs = [arch for arch in archs if not (platform == 'macos' and arch == mac)]
+    archives = sorted(made.glob(f'{mac}-prewarm-*.mtl4a'))
+    scripts = sorted(made.glob('prewarm-*.mtl4-json'))
+    if other_archs and (not scripts or len(scripts) != len(archives)):
+        msg = f'the host wrote {len(scripts)} pipelines scripts for {len(archives)} files'
+        if not native: raise PrewarmFailed(msg)
+        print(f'[RED] pso_offline: prewarm for {", ".join(other_archs)}: {msg}; those GPUs build them on their first start', flush=True)
+        other_archs = []
+    todo, skip_other = [], set()
+    for arch in other_archs:
         for js in scripts:
             cache = pw / arch / f'{js.stem}.mtl4a'; kf = cache.with_suffix('.key'); key = prewarm_script_key(js, arch, platform, osmin, toolchain)
             if not (cache.is_file() and cache.stat().st_size and kf.is_file() and kf.read_text().strip() == key): todo.append((arch, js, key, cache, kf))
@@ -738,20 +789,39 @@ def prewarm_compile(made, mac, out, archs, platform, osmin, toolchain, work, lib
         real_js = pw / 'scripts'; shutil.rmtree(real_js, ignore_errors=True); real_js.mkdir(parents=True)
         for js in dict.fromkeys(js for _, js, _, _, _ in todo): shutil.copyfile(js, real_js / js.name)
         try: script_libraries(sorted(real_js.iterdir()), lib_dir, pw / 'libraries')
-        except (LookupError, OSError, ValueError) as e: raise PrewarmFailed(str(e)) from e
-        try:
-            for arch, js, key, cache, kf in todo:
-                kf.unlink(missing_ok=True); cache.parent.mkdir(parents=True, exist_ok=True)
-                print(f'pso_offline: prewarm: {arch}: {js.name}, metal-tt ...', flush=True); t0 = time.time()
-                bad = compile_script(json.loads((real_js / js.name).read_text()), cache, pw / arch / f'{js.stem}.work', arch, platform, osmin, batch_size)
-                cache.with_suffix('.failed').write_text(''.join(f'{k}\t{compiler_line(why)}\n' for k, _, why in bad))
-                kf.write_text(key + '\n')
-                print(f'pso_offline: prewarm: {arch}: {js.name}: {cache.stat().st_size / 2**20:.0f} MB in {time.time() - t0:.0f} s' + (f', {len(bad)} pipelines left out' if bad else ''), flush=True)
-        finally: shutil.rmtree(pw / 'libraries', ignore_errors=True); shutil.rmtree(real_js, ignore_errors=True)
+        except (LookupError, OSError, ValueError) as e:
+            shutil.rmtree(pw / 'libraries', ignore_errors=True); shutil.rmtree(real_js, ignore_errors=True)
+            if not native: raise PrewarmFailed(str(e)) from e
+            print(f'[RED] pso_offline: prewarm for {", ".join(other_archs)}: {e}; those GPUs build them on their first start', flush=True)
+            other_archs = []; todo = []
+        if todo:
+            try:
+                for arch, js, key, cache, kf in todo:
+                    kf.unlink(missing_ok=True); cache.parent.mkdir(parents=True, exist_ok=True)
+                    print(f'pso_offline: prewarm: {arch}: {js.name}, metal-tt ...', flush=True); t0 = time.time()
+                    try:
+                        bad = compile_script(json.loads((real_js / js.name).read_text()), cache, pw / arch / f'{js.stem}.work', arch, platform, osmin, batch_size)
+                    except PrewarmFailed as e:
+                        if not native: raise
+                        cache.unlink(missing_ok=True); skip_other.add((arch, js.stem))
+                        print(f'[RED] pso_offline: prewarm: {arch}: {js.name} failed ({e}); that GPU builds those pipelines on its first start', flush=True)
+                        continue
+                    cache.with_suffix('.failed').write_text(''.join(f'{k}\t{compiler_line(why)}\n' for k, _, why in bad))
+                    kf.write_text(key + '\n')
+                    print(f'pso_offline: prewarm: {arch}: {js.name}: {cache.stat().st_size / 2**20:.0f} MB in {time.time() - t0:.0f} s' + (f', {len(bad)} pipelines left out' if bad else ''), flush=True)
+            finally: shutil.rmtree(pw / 'libraries', ignore_errors=True); shutil.rmtree(real_js, ignore_errors=True)
     files, failed, publish = {}, [], {}
-    for arch in archs:
+    if native:
+        for src in archives:
+            publish[src.name] = src
+            keys = src.with_suffix('.keys')
+            if keys.is_file(): publish[keys.name] = keys
+            files.setdefault(mac, []).append(out / src.name)
+    for arch in other_archs:
         for js in scripts:
-            cache = pw / arch / f'{js.stem}.mtl4a'; keys = Path(made) / f'{mac}-{js.stem}.keys'
+            if (arch, js.stem) in skip_other: continue
+            cache = pw / arch / f'{js.stem}.mtl4a'; keys = made / f'{mac}-{js.stem}.keys'
+            if not cache.is_file(): continue
             fl = cache.with_suffix('.failed')
             omitted = fl.read_text().splitlines() if fl.is_file() else []
             # The host's complete index describes its original capture, including any pipelines metal-tt omitted for this GPU. Such a key would shadow the device's later capture:
@@ -761,8 +831,8 @@ def prewarm_compile(made, mac, out, archs, platform, osmin, toolchain, work, lib
             files.setdefault(arch, []).append(out / f'{arch}-{js.stem}.mtl4a')
             failed += [(arch, js.name, *row.split('\t', 1)) for row in omitted]
     for arch in [p.name for p in pw.iterdir() if p.is_dir() and p.name.startswith('applegpu_')] if pw.is_dir() else ():   # architectures no longer asked for
-        if arch not in archs: shutil.rmtree(pw / arch)
-    if (Path(made) / 'prewarm.tsv').is_file(): publish['prewarm.tsv'] = Path(made) / 'prewarm.tsv'
+        if arch not in other_archs: shutil.rmtree(pw / arch)
+    if (made / 'prewarm.tsv').is_file(): publish['prewarm.tsv'] = made / 'prewarm.tsv'
     publish_prewarm(out, publish)
     return files, failed
 
@@ -780,22 +850,26 @@ def publish_prewarm(out, sources):
 
 
 def clear_prewarm(out):
-    for f in Path(out).glob('*-prewarm-*'): f.unlink()
-    (Path(out) / 'prewarm.tsv').unlink(missing_ok=True)
+    out = Path(out)
+    if not out.is_dir(): return
+    for f in out.glob('*-prewarm-*'): f.unlink()
+    (out / 'prewarm.tsv').unlink(missing_ok=True)
 
 
 def update_prewarm(a, lib_dir, out, work, archs, zero):
-    """Validate the independent prewarm cache even when the pair archive uses its fast path. The Mac packer's separate mac_prebake stage owns its files when no host is supplied here"""
-    if a.platform == 'macos' and not a.prewarm_host: return
+    """Validate and publish prewarm archives for both iOS and macOS, even when the pair archive uses its fast path; clears stale prewarm files whenever --prewarm-host is omitted or unused"""
     rows = prewarm_rows(a.manifest) if a.prewarm_host else ''
     prewarm = 'none (no --prewarm-host)' if not a.prewarm_host else 'none (the prewarm lists have no R or M rows)'
     if rows and not Path(a.prewarm_host).is_file(): prewarm = f'none (no host at {a.prewarm_host})'; print(f'[RED] pso_offline: prewarm: no host at {a.prewarm_host}: the device builds the prewarm lists\' pipelines')
     if rows and Path(a.prewarm_host).is_file():
         try:
             t1 = time.time(); n = rows.count('\n'); print(f'pso_offline: prewarm: {n} R and M rows, the host\'s prebuild tool (minutes when its inputs changed) ...', flush=True)
-            made, mac, reused = prewarm_host(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero)
+            osmin = a.os_min or os_min_default(a.platform)
+            made, mac, reused = prewarm_host(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), need_scripts=a.platform != 'macos')
             if reused: print('pso_offline: prewarm: the host\'s files reused (inputs unchanged)')
-            files, pfailed = prewarm_compile(made, mac, out, archs, a.platform, a.os_min or os_min_default(a.platform), tool_version(a.platform), work, lib_dir, a.batch_size)
+            need_tt = any(not (a.platform == 'macos' and arch == mac) for arch in archs)
+            tv = tool_version(a.platform) if need_tt else ''
+            files, pfailed = prewarm_compile(made, mac, out, archs, a.platform, osmin, tv, work, lib_dir, a.batch_size)
             size = sum(f.stat().st_size for fs in files.values() for f in fs)
             prewarm = f'{sum(map(len, files.values()))} files ({size / 2**20:.0f} MB) from {n} rows, {len(pfailed)} pipelines left out (metal-tt could not compile them: left to the device)'
             for arch, name, kind, why in pfailed: print(f'[RED] pso_offline: prewarm: {arch}: metal-tt cannot compile a pipeline of {name} ({kind}: {why}): left out, the device builds it', flush=True)
@@ -837,7 +911,7 @@ def main(argv=None):
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game
         g = game.load(a.game)
         a.pairs = a.pairs or [str(g.table('shader_pairs.tsv')), str(g.table('pso_pairs.tsv'))]
-        a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.table('pso_manifest.tsv'))]
+        a.shader_map = a.shader_map or [str(g.table('shader_map.tsv'))]; a.manifest = a.manifest or [str(g.manifest())]
         a.depth = a.depth or g.get('depth_mode', 'gl')
         if a.depth not in ('gl', 'zero'): sys.exit(f'[RED] pso_offline: {g.id}: depth_mode must be gl or zero: {a.depth}')
     if not a.pairs: sys.exit('[RED] pso_offline: no pair lists (--pairs or --game)')
@@ -850,7 +924,8 @@ def main(argv=None):
     if not text: sys.exit(f'[RED] pso_offline: no pair list ({", ".join(a.pairs)})')
     zero = a.depth == 'zero'
     t0 = time.time()
-    quick = None if a.script_only else run_key(a, archs, text, a.os_min or os_min_default(a.platform))
+    osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else os_min_default(a.platform))
+    quick = None if a.script_only else run_key(a, archs, text, osmin)
     if quick and (notes := run_reused(work, quick, out, archs)):
         print('\n'.join(notes))
         prewarm = update_prewarm(a, lib_dir, out, work, archs, zero)
@@ -860,13 +935,13 @@ def main(argv=None):
         save_run(work, quick, out, archs)
         return 0
     (work / 'run.key').unlink(missing_ok=True)   # written again at the end of a run that succeeds
-    pairs = read_pairs(text)
+    pairs = read_pairs_files(a.pairs)
     bases, rest, left = plan(lib_dir, chain, pairs, zero)
     shaders = [] if a.no_compute else read_computes(a.shader_map, a.manifest)
     computes, cleft = plan_compute(lib_dir, chain, shaders)
     work.mkdir(parents=True, exist_ok=True); out.mkdir(parents=True, exist_ok=True)
     js = work / 'bases.mtl4-json'   # metal-tt takes the format from the extension: .mtl4-json is Metal 4's (.mtlp-json is the Metal 3 format)
-    configuration = script(lib_dir, bases, computes)
+    configuration = script(lib_dir, bases, computes, host_constants(a.platform, osmin))
     write_script(js, configuration)
     st = stamp(chain, zero, text)
     print(f'pso_offline: {len(pairs)} pairs: {len(bases)} bases, {len(rest)} left to the device (function constants), left out as the host leaves them: '
@@ -875,10 +950,11 @@ def main(argv=None):
                       + ', '.join(f'{k} {v}' for k, v in cleft.items()))
     if a.script_only: write_changed(out / 'prebuilt.tsv', st); return 0
     if pairs and not bases and not rest: sys.exit('[RED] pso_offline: no base to build')   # pairs, but the host would leave out every one: wrong or missing libraries
-    if not pairs: print('pso_offline: no pairs (only a header): nothing to build, no archive')   # a profile whose split found no pair (GitHub issue #338)
+    if not pairs and not computes: print('pso_offline: no prebuild pairs or compute shaders: nothing to build, no archive')   # a profile whose split found no prebuild pair (GitHub issue #338) or only padding covers
+    elif not pairs: print('pso_offline: no prebuild pairs (only padding covers or header); building compute pipelines only')
     gpus = archs   # the prewarm files' architectures, also when there is no pair archive
     if not bases and not computes: archs = []   # no pair, or every eligible pair needs device specialization, and no compute pipeline; clear old archives and still write the stamp and the remainder list
-    osmin = a.os_min or os_min_default(a.platform); tv = tool_version(a.platform) if bases or computes else 'not used (function constants only)'
+    tv = tool_version(a.platform) if bases or computes else 'not used (function constants only)'
     libraries = library_digest(lib_dir, bases, computes)
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
@@ -899,6 +975,7 @@ def main(argv=None):
         os.replace(part, dst); kf.write_text(key + '\n')
         print(f'pso_offline: {arch}: {dst.stat().st_size / 2**20:.0f} MB in {time.time() - t1:.0f} s')
     for f in out.glob('*.mtl4a'):   # a prewarm-only build has no pair archives, but still has the requested target GPUs; keep their files for publication to reuse
+        if f.name.startswith('._'): continue
         keep = f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.stem in archs
         if not keep: f.unlink()
     write_changed(out / 'prebuilt.tsv', st)

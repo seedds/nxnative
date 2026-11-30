@@ -44,9 +44,41 @@ def adr(d, at, to): off = to - at; return 0x10000000 | (off & 3) << 29 | ((off >
 def bl(at, to): return 0x94000000 | (((to - at) >> 2) & 0x3ffffff)
 def ldrb_reg(e, b, i): return 0x38606800 | i << 16 | b << 5 | e           # ldrb wE, [xB, xI]
 def add_w(d, s, n): return 0x11000000 | n << 10 | s << 5 | d              # add wD, wS, #n
+def subs_w(d, s, n): return 0x71000000 | n << 10 | s << 5 | d             # subs wD, wS, #n
+def sub_sp(n): return 0xd10003ff | n << 10                                # sub sp, sp, #n
+def add_sp(n): return 0x910003ff | n << 10                                # add sp, sp, #n
+def add_x_sp(d, n): return 0x910003e0 | n << 10 | d                       # add xD, sp, #n (mov xD, sp when n == 0)
+def add_x_imm(d, s, n): return 0x91000000 | n << 10 | s << 5 | d          # add xD, xS, #n
+def sub_x_imm(d, s, n): return 0xd1000000 | n << 10 | s << 5 | d          # sub xD, xS, #n
+def str_x_sp(r, off): return 0xf90003e0 | (off // 8) << 10 | r            # str xR, [sp, #off]
+def ldr_x_sp(r, off): return 0xf94003e0 | (off // 8) << 10 | r            # ldr xR, [sp, #off]
+def str_w_sp(r, off): return 0xb90003e0 | (off // 4) << 10 | r            # str wR, [sp, #off]
+def ldr_w_sp(r, off): return 0xb94003e0 | (off // 4) << 10 | r            # ldr wR, [sp, #off]
+def strb_sp(r, off): return 0x390003e0 | off << 10 | r                    # strb wR, [sp, #off]
+def strh_sp(r, off): return 0x790003e0 | (off // 2) << 10 | r             # strh wR, [sp, #off]
+def str_q_sp(q, off): return 0x3d8003e0 | (off // 16) << 10 | q           # str qQ, [sp, #off]
+def stp_x_sp(a, b, off): return 0xa90003e0 | ((off // 8) & 0x7f) << 15 | b << 10 | a
+def ldp_x_sp(a, b, off): return 0xa94003e0 | ((off // 8) & 0x7f) << 15 | b << 10 | a
+def stp_x_sp_pre(a, b, off): return 0xa98003e0 | ((off // 8) & 0x7f) << 15 | b << 10 | a
+def stur_x(r, b, off): return 0xf8000000 | (off & 0x1ff) << 12 | b << 5 | r
+def ldur_x(r, b, off): return 0xf8400000 | (off & 0x1ff) << 12 | b << 5 | r
+def str_x_base(r, b, off): return 0xf9000000 | (off // 8) << 10 | b << 5 | r
+def str_x_idx(r, b, i): return 0xf8206800 | i << 16 | b << 5 | r          # str xR, [xB/sp, xI]
+def stxr_x_sp(s, r): return 0xc8007fe0 | s << 16 | r                      # stxr wS, xR, [sp]
+def sub_sp_reg(r): return 0xcb2063ff | r << 16                            # sub sp, sp, xR
+def dup_v_x(v, r): return 0x4e080c00 | r << 5 | v                         # dup vV.2d, xR
+def dc_zva(r): return 0xd50b7420 | r                                      # dc zva, xR
+def csel_x(d, a, b): return 0x9a800000 | b << 16 | a << 5 | d             # csel xD, xA, xB, eq
 def lsr_x(d, s, n): return 0xd340fc00 | n << 16 | s << 5 | d              # lsr xD, xS, #n
 def ubfx_x(d, s, lsb, k): return 0xd3400000 | lsb << 16 | (lsb + k - 1) << 10 | s << 5 | d   # ubfx xD, xS, #lsb, #k
-RETAB = 0xd65f0fff
+def ldp_x_sp_post(a, b, off): return 0xa8c003e0 | ((off // 8) & 0x7f) << 15 | b << 10 | a
+def stp_x_base(a, b, base, off=0): return 0xa9000000 | ((off // 8) & 0x7f) << 15 | b << 10 | base << 5 | a
+def blr(r): return 0xd63f0000 | r << 5
+def fmov_d_x(d, r): return 0x9e670000 | r << 5 | d
+LDP_D01_X0, LDP_D23_X1, LDR_S4_X2, FSQRT_S0 = 0x6d400400, 0x6d400c22, 0xbd400044, 0x1e21c000
+STR_XZR_X0_POST8, LDR_W8_X0_POST4 = 0xf800841f, 0xb8404408
+BRK, BTI_C, RET_AB = 0xd4200000, 0xd503245f, 0xd65f0fff
+RETAB = RET_AB
 
 
 class Solver(unittest.TestCase):
@@ -60,13 +92,13 @@ class Solver(unittest.TestCase):
         for i, t in enumerate(targets): struct.pack_into(fmt, self.img, at + size * i, (t - rel) // (4 if fmt == '<H' else 1))
         struct.pack_into('<i', self.img, at + size * len(targets), poison)
 
-    def solve(self, words, entries=(), outside=(), landing=None):
+    def solve(self, words, entries=(), outside=(), landing=None, unwound=True, callees=None):
         md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
         ins = [p for i, w in enumerate(words) for p in md.disasm(struct.pack('<I', w), 4 * i)]
-        return jump_solver.solve(ins, self.img, lambda t: 0 <= t < 0x4000, entries, outside, landing)
+        return jump_solver.solve(ins, self.img, lambda t: 0 <= t < 0x4000, entries, outside, landing, unwound, callees)
 
-    def site(self, words, entries=(), outside=(), at=None, landing=None):
-        found, failed = self.solve(words, entries, outside, landing)
+    def site(self, words, entries=(), outside=(), at=None, landing=None, unwound=True, callees=None):
+        found, failed = self.solve(words, entries, outside, landing, unwound, callees)
         at = next(4 * i for i, w in enumerate(words) if w == BR(18)) if at is None else at
         return found.get(at)
 
@@ -118,6 +150,66 @@ class Bounds(Solver):
         w = self.base() + [ldr_w(18), sub_w(0, 18, 0xd1), cmp_w(0, 0x31), bcond(HI, 20, 40), ldrsw(18, 4, 0), ADDR(18, 18, 4), BR(18)] + [RET] * 55
         self.assertEqual(self.site(w), t)
 
+    def test_masked_copy_wider_than_the_low_bits(self):
+        # DRAGON BALL FighterZ 1.50 main+0x252b60: and w18,w8,#0xffff; cmp w18,#0x10; b.hi; and x18,x8,#0xffff; ldrsw x18,[x14,x18,lsl #2].
+        # A guard on a mask wider than 12 bits records its range on (root & mask), so any subsequent or earlier mask of the same root inherits the bound.
+        def run(load, copy, again, between=()):
+            head = self.base() + [load(8), copy, cmp_w(copy & 31, 16)]
+            at = 4 * len(head)   # the b.hi
+            body = list(between) + [again, ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)]
+            start = at + 4 + 4 * len(body)
+            t = [start + 4 * i for i in range(17)]; self.table(t)
+            return self.site(head + [bcond(HI, at, start + 4 * 17)] + body + [RET] * 18), t
+        for load, copy in ((ldr_w, and_w(18, 8, 16)),    # the copy in x18 itself, overwritten by the index (FighterZ)
+                           (ldr_w, and_w(16, 8, 16)),    # the copy in another register
+                           (ldr_x, and_w(18, 8, 16))):   # a 64-bit x8: the copy reads w8 (w, and 0xffff), the index x8 (and 0xffff)
+            found, t = run(load, copy, and_x(18, 8, 16))
+            self.assertEqual(found, t)
+        # Checked register clobbered before the second mask: the bound lives on x8's root, not on the temporary copy
+        found, t = run(ldr_w, and_w(18, 8, 16), and_x(18, 8, 16), [movz(18, 0)])
+        self.assertEqual(found, t)
+        # Narrower submasks (15-bit and 8-bit) inherit the 16-bit bound
+        for bits in (15, 8):
+            found, t = run(ldr_x, and_w(18, 8, 16), and_x(18, 8, bits))
+            self.assertEqual(found, t)
+        # Pre-check mask on a 64-bit root: x6 is masked before the guard on w18
+        head = self.base() + [ldr_x(8), and_x(6, 8, 16), and_w(18, 8, 16), cmp_w(18, 16)]
+        at = 4 * len(head); body = [ldrsw(18, 4, 6), ADDR(18, 18, 4), BR(18)]
+        start = at + 4 + 4 * len(body); t = [start + 4 * i for i in range(17)]; self.table(t)
+        self.assertEqual(self.site(head + [bcond(HI, at, start + 4 * 17)] + body + [RET] * 18), t)
+        # Phi root after an if/else join: masked bounds attach to phi roots too
+        phi = self.base() + [ldr_w(0), cbz(0, 12, 24), ldr_w(8), B(20, 28), ldr_w(8), and_w(18, 8, 16), cmp_w(18, 16)]
+        at = 4 * len(phi); body = [and_x(18, 8, 16), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)]
+        start = at + 4 + 4 * len(body); t = [start + 4 * i for i in range(17)]; self.table(t)
+        self.assertEqual(self.site(phi + [bcond(HI, at, start + 4 * 17)] + body + [RET] * 18), t)
+        # Post-mask offset check: sub w0, w18, #5; cmp w0, #16; b.hi; and x18, x8, #0xffff; sub w18, w18, #5
+        off = self.base() + [ldr_x(8), and_w(18, 8, 16), sub_w(0, 18, 5), cmp_w(0, 16)]
+        at = 4 * len(off); body = [and_x(18, 8, 16), sub_w(18, 18, 5), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)]
+        start = at + 4 + 4 * len(body); t = [start + 4 * i for i in range(17)]; self.table(t)
+        self.assertEqual(self.site(off + [bcond(HI, at, start + 4 * 17)] + body + [RET] * 18), t)
+        # Refusals: wider mask, x8 overwritten after check, and an unchecked path joining before the load
+        found, _ = run(ldr_w, and_w(16, 8, 16), and_x(18, 8, 17))
+        self.assertIsNone(found)
+        for copy in (and_w(18, 8, 16), and_w(16, 8, 16)):
+            found, _ = run(ldr_w, copy, and_x(18, 8, 16), [ldr_w(8)])
+            self.assertIsNone(found)
+        unchecked = self.base() + [ldr_w(0), ldr_w(8), cbz(0, 16, 32), and_w(18, 8, 16), cmp_w(18, 16), bcond(HI, 28, 48 + 4 * 17),
+                                   and_x(18, 8, 16), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)]
+        t = [48 + 4 * i for i in range(17)]; self.table(t)
+        self.assertIsNone(self.site(unchecked + [RET] * 18))
+
+    def test_masked_range_soundness(self):
+        # Non-contiguous mask must not collapse into full range or filter low 12 bits; submask loses its lower bound if a cleared bit may be set
+        c = jump_solver._mk(5, 10, jump_solver.FULL, ((0xff00, 0, 0),))
+        self.assertEqual(c[:2], (5, 10))
+        self.assertEqual(c[2], jump_solver._pattern(5, 10))
+        self.assertEqual(c[3], ((0xff00, 0, 0),))
+        c2 = jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((0xffff, 5, 0x9000),))
+        self.assertEqual(jump_solver._mrange(c2, 0x7fff), (0, 0x7fff))
+        c3 = jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((0xffff, 5, 0x10),))
+        self.assertEqual(jump_solver._mrange(c3, 0x7fff), (5, 0x10))
+        self.assertEqual(jump_solver._mrange(c3, 0x1ffff), (0, 0x1ffff))
+
     def test_64_bit_compare_and_32_bit_values(self):
         # OCTOPATH TRAVELER main+0x1676f30: cmp x22,#0x10 bounds the 64-bit index. A 32-bit compare bounds it only where the upper half is known zero
         t = [36 + 4 * i for i in range(5)]; self.table(t)
@@ -126,6 +218,450 @@ class Bounds(Solver):
         self.assertEqual(run(ldr_x(22), cmp_x(22, 4)), t)
         self.assertEqual(run(ldr_w(22), cmp_w(22, 4)), t)
         self.assertIsNone(run(ldr_x(22), cmp_w(22, 4)))   # ldr x22: the upper half is unknown, the index is not bounded
+
+    def test_spilled_32_bit_index_reloaded_as_64_bit(self):
+        # Sonic Racing: CrossWorlds 1.41 main+0x726afc (issue #3383): subs w4, w8, #1 (zero upper half) spilled to [sp, #0x80] across two bl calls,
+        # reloaded as ldr x4, [sp, #0x80], joined with the direct path, then guarded by cmp w4, #5; b.hi; ldrsw x0, [x17, x4, lsl #2]; adr x18; add; br x18.
+        def build(prologue=(), between=(), spill=None, reload_=None):
+            spill = [str_x_sp(4, 0x80)] if spill is None else list(spill)
+            reload_ = [ldr_x_sp(4, 0x80)] if reload_ is None else list(reload_)
+            # Layout: prologue; subs w4, w8, #1; cbz w0, spill_blk; B join; spill_blk: spill; between; reload; join: cmp w4, #5; b.hi exit; base; adr; ldrsw; add; br; targets...
+            head = list(prologue) + [subs_w(4, 8, 1)]
+            cbz_at = 4 * len(head)
+            spill_at = cbz_at + 8
+            mid = spill + list(between) + reload_
+            join_at = spill_at + 4 * len(mid)
+            adr_at = join_at + 16
+            tail_len = 8
+            t0 = join_at + 4 * tail_len
+            t = [t0 + 4 * i for i in range(6)]
+            exit_at = t0 + 4 * 6
+            self.table(t, rel=adr_at)
+            tail = [
+                cmp_w(4, 5), bcond(HI, join_at + 4, exit_at),
+                ADRP(17, join_at + 8, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff),
+                adr(18, adr_at, adr_at), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18),
+            ]
+            w = head + [cbz(0, cbz_at, spill_at), B(cbz_at + 4, join_at)] + mid + tail + [RET] * 7
+            return w, t
+        # Basic spill/reload across two calls inside an allocated frame (with standard AAPCS64 frame pointer x29 = sp + 0x90)
+        w, t = build(prologue=[sub_sp(0xa0), add_x_sp(29, 0x90)], between=[bl(0, 0x400), bl(0, 0x400)])
+        self.assertEqual(self.site(w), t)
+        # Two-stage prologue: stp x29, x30, [sp, #-0x20]!; mov x29, sp; sub sp, sp, #0xa0 (shifts x29 to sp + 0xa0)
+        w, t = build(prologue=[stp_x_sp_pre(29, 30, -0x20), add_x_sp(29, 0), sub_sp(0xa0)], between=[bl(0, 0x400)])
+        self.assertEqual(self.site(w), t)
+        # Spill via stp and reload via ldp, and via frame pointer stur/ldur [x29, #-0x10] (x29 = sp + 0x90 -> sp + 0x80)
+        w, t = build(prologue=[sub_sp(0xa0)], spill=[stp_x_sp(4, 5, 0x80)], between=[bl(0, 0x400)], reload_=[ldp_x_sp(4, 5, 0x80)])
+        self.assertEqual(self.site(w), t)
+        w, t = build(prologue=[sub_sp(0xa0), add_x_sp(29, 0x90)], spill=[stur_x(4, 29, -0x10)], between=[bl(0, 0x400)], reload_=[ldur_x(4, 29, -0x10)])
+        self.assertEqual(self.site(w), t)
+        # Non-overlapping write to another slot (str w0, [sp, #0x70]; str q0, [sp, #0x60]) and non-stack store (str x0, [x1]) keep [sp, #0x80] intact
+        w, t = build(prologue=[sub_sp(0xa0)], between=[str_w_sp(0, 0x70), str_q_sp(0, 0x60), str_x_base(0, 1, 0), bl(0, 0x400)])
+        self.assertEqual(self.site(w), t)
+        # Temporary sub sp / add sp around a call shifts and preserves the slot
+        w, t = build(prologue=[sub_sp(0xa0)], between=[sub_sp(0x20), bl(0, 0x400), add_sp(0x20)])
+        self.assertEqual(self.site(w), t)
+        # Reloading the low 32 bits (ldr w4) of an 8-byte spill works too
+        w, t = build(prologue=[sub_sp(0xa0)], between=[bl(0, 0x400)], reload_=[ldr_w_sp(4, 0x80)])
+        self.assertEqual(self.site(w), t)
+        # Spilled table base and pre-guarded index survive a call too
+        t3 = [64, 68, 72]; self.table(t3)
+        w_base = [sub_sp(0x40), ADRP(4, 4, self.TABLE), ADDI(4, 4, 0), str_x_sp(4, 0x10), ldr_w(5), cmp_w(5, 2), bcond(HI, 24, 76),
+                  str_x_sp(5, 0x18), bl(32, 0x400), ldr_x_sp(4, 0x10), ldr_x_sp(5, 0x18), ldrsw(18, 4, 5), ADDR(18, 18, 4), BR(18), NOP, NOP] + [RET] * 5
+        self.assertEqual(self.site(w_base), t3)
+        # Loop that updates and spills a 32-bit index on every iteration widens cleanly while preserving width 32
+        t_loop = [68, 72, 76, 80]; self.table(t_loop)
+        w_loop = [sub_sp(0x40), ADRP(19, 4, self.TABLE), ADDI(19, 19, 0), ldr_w(8),
+                  # loop @ 16: subs w4, w8, #1; str x4, [sp,#0x10]; bl; ldr x4, [sp,#0x10]; cmp w4, #3; b.hi exit; ldrsw; add; br
+                  subs_w(4, 8, 1), str_x_sp(4, 0x10), bl(24, 0x400), ldr_x_sp(4, 0x10), cmp_w(4, 3), bcond(HI, 36, 84),
+                  ldrsw(18, 19, 4), ADDR(18, 18, 19), BR(18), NOP, NOP, NOP, NOP,
+                  add_w(8, 8, 1), B(72, 16), RET, RET, RET]
+        self.table([68, 76, 80, 84])
+        self.assertEqual(self.site(w_loop), [68, 76, 80, 84])
+
+    def test_stack_slot_soundness_refusals(self):
+        # Every aliasing, escape, overlap, frame-bounds, or width violation must refuse the proof (even though all 6 table targets lie in the function).
+        def build(prologue=(), between=(), spill=None, reload_=None, entries=()):
+            spill = [str_x_sp(4, 0x80)] if spill is None else list(spill)
+            reload_ = [ldr_x_sp(4, 0x80)] if reload_ is None else list(reload_)
+            head = list(prologue) + [subs_w(4, 8, 1)]
+            cbz_at = 4 * len(head); spill_at = cbz_at + 8
+            mid = spill + list(between) + reload_
+            join_at = spill_at + 4 * len(mid); adr_at = join_at + 16
+            t0 = join_at + 32; t = [t0 + 4 * i for i in range(6)]; exit_at = t0 + 24
+            self.table(t, rel=adr_at)
+            tail = [cmp_w(4, 5), bcond(HI, join_at + 4, exit_at), ADRP(17, join_at + 8, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff),
+                    adr(18, adr_at, adr_at), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18)]
+            return self.site(head + [cbz(0, cbz_at, spill_at), B(cbz_at + 4, join_at)] + mid + tail + [RET] * 7, entries=entries)
+        # 1. No frame allocated / slot outside frame (caller's stack may already be aliased)
+        self.assertIsNone(build(prologue=[]))
+        self.assertIsNone(build(prologue=[sub_sp(0x80)]))   # 0x80..0x88 lies past frame size 0x80
+        self.assertIsNone(build(prologue=[sub_sp(0x84)]))   # partial overlap with caller's frame
+        # 2. 64-bit reload from a 32-bit spill leaves upper 32 bits unknown
+        self.assertIsNone(build(prologue=[sub_sp(0xa0)], spill=[str_w_sp(4, 0x80)], reload_=[ldr_x_sp(4, 0x80)]))
+        # 3. Overlapping writes to the slot (same offset, upper half, byte, halfword, 16-byte vector, stp, fp-relative stur, indexed store, stxr)
+        for killer in (
+            [str_x_sp(9, 0x80)],
+            [str_w_sp(9, 0x84)],
+            [strb_sp(9, 0x83)],
+            [strh_sp(9, 0x86)],
+            [str_q_sp(0, 0x80)],
+            [stp_x_sp(9, 10, 0x78)],
+            [stur_x(9, 29, -0x10)],
+            [str_x_idx(9, 31, 0)],
+            [add_sp(0x80), stxr_x_sp(0, 9), sub_sp(0x80)],
+        ):
+            with self.subTest(killer=killer):
+                self.assertIsNone(build(prologue=[sub_sp(0xa0), add_x_sp(29, 0x90)], between=killer))
+        # 4. Stack pointer escape to a call (via sp, via x29, via x8 sret, or before the spill)
+        for esc in (
+            [add_x_sp(0, 0x20), bl(0, 0x400)],
+            [add_x_sp(8, 0x20), bl(0, 0x400)],
+            [sub_x_imm(0, 29, 0x70), bl(0, 0x400)],
+            [add_x_sp(0, 0), bl(0, 0x400)],
+            [SVC],
+        ):
+            with self.subTest(esc=esc):
+                self.assertIsNone(build(prologue=[sub_sp(0xa0), add_x_sp(29, 0x90)], between=esc))
+        # Escape before the spill still invalidates later spills across calls (callee could have saved the pointer)
+        self.assertIsNone(build(prologue=[sub_sp(0xa0), add_x_sp(0, 0x20), bl(0, 0x400)], between=[bl(0, 0x400)]))
+        # Callee-saved stack pointer survives one call but kills overlapping store via [x19, #0x60] and escapes if passed to a later call
+        self.assertIsNone(build(prologue=[sub_sp(0xa0), add_x_sp(19, 0x20)], between=[bl(0, 0x400), str_x_base(9, 19, 0x60)]))
+        self.assertIsNone(build(prologue=[sub_sp(0xa0), add_x_sp(19, 0x20)], between=[bl(0, 0x400), mov_x(0, 19), bl(0, 0x400)]))
+        # 5. Stack pointer escape to memory or unhandled instruction (dup, dc zva, csel, dynamic sub sp, mov w0 from sp-reg)
+        for esc in (
+            [add_x_sp(9, 0x20), str_x_base(9, 1, 0)],
+            [add_x_sp(9, 0x20), str_x_sp(9, 0x10)],
+            [add_x_sp(9, 0x20), dup_v_x(0, 9)],
+            [add_x_sp(9, 0x20), dc_zva(9)],
+            [add_x_sp(9, 0x20), csel_x(10, 9, 1)],
+            [add_x_sp(9, 0x20), mov_w(10, 9)],
+            [sub_sp_reg(0)],
+        ):
+            with self.subTest(esc=esc):
+                self.assertIsNone(build(prologue=[sub_sp(0xa0)], between=esc))
+        # 6. Mismatched ('sp', off) across a join marks stack escaped
+        # Prologue: sub sp, #0xa0; cbz w1, +8; add x9, sp, #0x20; b +8; add x9, sp, #0x30; (join with x9 mismatched -> escaped)
+        self.assertIsNone(build(prologue=[sub_sp(0xa0), cbz(1, 4, 16), add_x_sp(9, 0x20), B(12, 20), add_x_sp(9, 0x30)], between=[bl(0, 0x400)]))
+        # 7. External entry skipping the prologue (frame == 0 on that path) invalidates stack proof
+        self.assertIsNone(build(prologue=[sub_sp(0xa0)], between=[bl(0, 0x400)], entries=[4]))
+        # 8. Unspilled 64-bit reload is still refused even though all 6 targets lie inside the function
+        self.assertIsNone(build(prologue=[sub_sp(0xa0)], spill=[], reload_=[ldr_x_sp(4, 0x80)]))
+        # 9. Stack-probe loop (sub sp, sp, #0x1000 in a loop) still terminates cleanly
+        t2 = [48, 52, 56]; self.table(t2)
+        probe = [sub_sp(0x100), cbz(0, 4, 16), sub_sp(0x100), B(12, 4), ADRP(4, 16, self.TABLE), ADDI(4, 4, 0),
+                 ldr_w(18), cmp_w(18, 2), bcond(HI, 32, 60), ldrsw(18, 4, 18), ADDR(18, 18, 4), BR(18)] + [RET] * 5
+        self.assertEqual(self.site(probe), t2)
+        # 10. C++ landing pad preserves a non-escaped slot across a throwing call, and drops it if escaped
+        t4 = [56, 60, 64, 68]; self.table(t4)
+        lp = [sub_sp(0x40), ADRP(19, 4, self.TABLE), ADDI(19, 19, 0), subs_w(4, 8, 1), str_x_sp(4, 0x10), bl(20, 0x400), RET,
+              ldr_x_sp(4, 0x10), cmp_w(4, 3), bcond(HI, 36, 72), ldrsw(18, 19, 4), ADDR(18, 18, 19), BR(18), NOP] + [RET] * 6
+        self.assertEqual(self.site(lp, landing={28: [(20, 24)]}), t4)
+        lp_esc = [sub_sp(0x40), ADRP(19, 4, self.TABLE), ADDI(19, 19, 0), subs_w(4, 8, 1), str_x_sp(4, 0x10), add_x_sp(0, 0x20), bl(24, 0x400), RET,
+                  ldr_x_sp(4, 0x10), cmp_w(4, 3), bcond(HI, 40, 76), ldrsw(18, 19, 4), ADDR(18, 18, 19), BR(18)] + [RET] * 6
+        self.assertIsNone(self.site(lp_esc, landing={32: [(24, 28)]}))
+
+    def _put_code(self, addr, words):
+        for i, w in enumerate(words):
+            struct.pack_into('<I', self.img, addr + 4 * i, w)
+
+    def _install_plt(self, plt_addr, got_addr, sym_name, bti=False):
+        # Minimal MOD0 + DT_DYNAMIC + R_AARCH64_JUMP_SLOT + PLT stub in self.img (away from code < 0x4000 and TABLE at 0x4000).
+        mod0, dyn, strtab, symtab, jmprel = 0x5000, 0x5040, 0x5100, 0x5140, 0x5180
+        struct.pack_into('<I', self.img, 4, mod0)
+        self.img[mod0:mod0 + 4] = b'MOD0'
+        struct.pack_into('<i', self.img, mod0 + 4, dyn - mod0)
+        ents = [(5, strtab), (6, symtab), (20, 7), (23, jmprel), (2, 24), (0, 0)]
+        for i, (tag, val) in enumerate(ents):
+            struct.pack_into('<qQ', self.img, dyn + 16 * i, tag, val)
+        raw_name = b'\0' + sym_name.encode() + b'\0'
+        self.img[strtab:strtab + len(raw_name)] = raw_name
+        struct.pack_into('<IBBHQQ', self.img, symtab + 24, 1, 0x12, 0, 0, 0, 0)
+        struct.pack_into('<QQq', self.img, jmprel, got_addr, (1 << 32) | 1026, 0)
+        off = plt_addr
+        stub = []
+        if bti:
+            stub.append(BTI_C)
+            off += 4
+        lo = got_addr & 0xfff
+        stub += [ADRP(16, off, got_addr), 0xf9400211 | ((lo // 8) << 10), ADDI(16, 16, lo), 0xd61f0220]
+        self._put_code(plt_addr, stub)
+
+    def _build_callee_dispatch(self, callee_setup, between=(), extra_loop_back=False):
+        """Sonic Racing: CrossWorlds 1.41 main+0x726244 frame (sub sp,#0x140; add x29,sp,#0x110) with a call passing
+        stack-local pointers and a spilled 32-bit index at [sp,#0x80] reloaded as 64-bit before cmp w4,#5; b.hi; br x18."""
+        self.img = bytearray(0x6000)
+        # Prologue: sub sp, #0x140; stp x29, x30, [sp, #0x110]; add x29, sp, #0x110
+        head = [sub_sp(0x140), stp_x_sp(29, 30, 0x110), add_x_sp(29, 0x110)]
+        loop_at = 4 * len(head)
+        # Loop body: subs w4, w8, #1; cbz w0, spill_blk; callee_setup; mov x0, #0; mov x1, #0; b loop (or join)
+        call_blk = list(callee_setup)
+        body_pre = [subs_w(4, 8, 1)]
+        cbz_at = loop_at + 4 * len(body_pre)
+        call_at = cbz_at + 4
+        spill_at = call_at + 4 * (len(call_blk) + 1)
+        mid = [str_x_sp(4, 0x80)] + list(between) + [ldr_x_sp(4, 0x80)]
+        join_at = spill_at + 4 * len(mid)
+        adr_at = join_at + 16
+        t0 = join_at + 32
+        t = [t0 + 4 * i for i in range(6)]
+        exit_at = t0 + 24
+        self.table(t, rel=adr_at)
+        call_end = call_at + 4 * len(call_blk)
+        call_branch = B(call_end, loop_at if extra_loop_back else join_at)
+        tail = [
+            cmp_w(4, 5), bcond(HI, join_at + 4, exit_at),
+            ADRP(17, join_at + 8, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff),
+            adr(18, adr_at, adr_at), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18),
+        ]
+        # Replace placeholder bl targets encoded relative to 0 with actual PC-relative offsets where needed? Caller supplies PC-aware builder or fixed addresses.
+        w = head + body_pre + [cbz(0, cbz_at, spill_at)] + call_blk + [call_branch] + mid + tail + [RET] * 7
+        return w, t, call_at
+
+    def test_bounded_callee_preserves_spilled_index(self):
+        # Sonic Racing: CrossWorlds 1.41 main+0x726244 + callee 0x38c5fb0 (issue #3383): two calls in the same loop pass
+        # x0 = x29 - 0x40 (sp+0xd0) and x1 = x29 - 0x10 (sp+0x100) to a read-only helper whose slow path calls sqrtf.
+        callee_at, sqrtf_at, plt_at = 0x2000, 0x2200, 0x2800
+        # 1. Read-only framed callee calling local sqrtf on slow path, leaving x0/x1 untouched on fast path, looping back to the spill path
+        w, t, call_at = self._build_callee_dispatch(
+            [sub_x_imm(0, 29, 0x40), sub_x_imm(1, 29, 0x10), mov_x(2, 9), bl(0x14 + 12, callee_at),
+             sub_x_imm(0, 29, 0x40), sub_x_imm(1, 29, 0x10), bl(0x14 + 24, callee_at),
+             movz(0, 0), movz(1, 0)],
+            between=[bl(0, 0x400), bl(0, 0x400)], extra_loop_back=True)
+        self.assertEqual(call_at, 0x14)
+        self._put_code(sqrtf_at, [FSQRT_S0, RET])
+        self._put_code(callee_at, [
+            stp_x_sp_pre(29, 30, -0x20), add_x_sp(29, 0),
+            LDP_D01_X0, LDP_D23_X1, LDR_S4_X2,
+            cbz(2, callee_at + 20, callee_at + 28),
+            bl(callee_at + 24, sqrtf_at),
+            ldp_x_sp_post(29, 30, 0x20), RET,
+        ])
+        self.assertEqual(self.site(w), t)
+        # 2. Same callee whose slow path calls sqrtf via an AArch64 PLT stub (and Switch 2 BTI PLT stub) while x0/x1 remain untouched
+        for bti in (False, True):
+            with self.subTest(bti=bti):
+                w, t, _ = self._build_callee_dispatch(
+                    [sub_x_imm(0, 29, 0x40), sub_x_imm(1, 29, 0x10), mov_x(2, 9), bl(0x14 + 12, callee_at),
+                     movz(0, 0), movz(1, 0)],
+                    between=[bl(0, 0x400)], extra_loop_back=True)
+                self._install_plt(plt_at, 0x5200, 'sqrtf', bti=bti)
+                self._put_code(callee_at, [
+                    stp_x_sp_pre(29, 30, -0x20), add_x_sp(29, 0),
+                    LDP_D01_X0, LDP_D23_X1, LDR_S4_X2,
+                    cbz(2, callee_at + 20, callee_at + 28),
+                    bl(callee_at + 24, plt_at),
+                    ldp_x_sp_post(29, 30, 0x20), RET,
+                ])
+                self.assertEqual(self.site(w), t)
+        # 3. Read-only callee with a post-increment read loop over x0 (converges as read-only)
+        w, t, _ = self._build_callee_dispatch(
+            [sub_x_imm(0, 29, 0x40), bl(0x14 + 4, callee_at), movz(0, 0)],
+            between=[bl(0, 0x400)], extra_loop_back=True)
+        self._put_code(callee_at, [LDR_W8_X0_POST4, subs_w(2, 2, 1), bcond(NE, callee_at + 8, callee_at), RET])
+        self.assertEqual(self.site(w), t)
+        # 4. Bounded-range writer callee writing [x0, #0..#16) at sp+0xd0 (disjoint from [sp, #0x80])
+        w, t, _ = self._build_callee_dispatch(
+            [sub_x_imm(0, 29, 0x40), bl(0x14 + 4, callee_at), movz(0, 0)],
+            between=[sub_x_imm(0, 29, 0x40), bl(0x14 + 16 + 8, callee_at), movz(0, 0), bl(0, 0x400)], extra_loop_back=True)
+        self._put_code(callee_at, [stp_x_base(8, 9, 0, 0), RET])
+        self.assertEqual(self.site(w), t)
+        # 5. Callee with a cold brk path and a normal ret path still proves read-only
+        w, t, _ = self._build_callee_dispatch(
+            [sub_x_imm(0, 29, 0x40), bl(0x14 + 4, callee_at), movz(0, 0)],
+            between=[bl(0, 0x400)], extra_loop_back=True)
+        self._put_code(callee_at, [LDP_D01_X0, cbz(2, callee_at + 4, callee_at + 12), RET, BRK])
+        self.assertEqual(self.site(w), t)
+        # 6. Mismatched ('sp', off) across a join that is overwritten before any read or call does not escape the frame
+        w, t, _ = self._build_callee_dispatch(
+            [cbz(1, 0x14, 0x20), add_x_sp(9, 0x20), B(0x1c, 0x24), add_x_sp(9, 0x30), movz(9, 0)],
+            between=[bl(0, 0x400)], extra_loop_back=True)
+        self.assertEqual(self.site(w), t)
+
+    def test_bounded_callee_soundness_refusals(self):
+        # Negative cases: overlapping bounded writes (including negative offset from a disjoint base), unbounded/loop writes,
+        # pointer capture/return/escape, writes above callee sp, pointer-taking PLT imports, and unproved/trap/recursive callees.
+        callee_at, plt_at = 0x2000, 0x2800
+
+        def run_between_call(setup, callee_words, post_call=(), plt=None):
+            # Spill [sp,#0x80], run setup + bl callee_at + post_call + unknown bl 0x400, reload [sp,#0x80].
+            # Compute bl address inside mid: head(3) + subs(1) + cbz(1) + call_blk(0) + B(1) + str(1) = 7 words = 0x1c.
+            bl_at = 0x1c + 4 * len(setup)
+            between = list(setup) + [bl(bl_at, callee_at)] + list(post_call) + [bl(0, 0x400)]
+            w, t, call_at = self._build_callee_dispatch([], between=between)
+            self.assertEqual(call_at + 8 + 4 * len(setup), bl_at)
+            if plt is not None:
+                self._install_plt(plt_at, 0x5200, plt)
+            if callee_words is not None:
+                self._put_code(callee_at, callee_words)
+            return self.site(w), t
+
+        # Sanity check: with a read-only callee and cleared x0, run_between_call resolves all 6 targets (so every refusal below is due to the tested failure mode)
+        found, t = run_between_call([sub_x_imm(0, 29, 0x40)], [LDP_D01_X0, RET], [movz(0, 0)])
+        self.assertEqual(found, t)
+        # 1. Overlapping bounded writes: direct [sp+0x80], partial [sp+0x7c..0x84), and negative offset [x0 - 0x50] from x0 = sp+0xd0
+        self.assertIsNone(run_between_call([add_x_sp(0, 0x80)], [str_x_base(8, 0, 0), RET], [movz(0, 0)])[0])
+        self.assertIsNone(run_between_call([add_x_sp(0, 0x7c)], [str_x_base(8, 0, 0), RET], [movz(0, 0)])[0])
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [sub_x_imm(8, 0, 0x50), str_x_base(9, 8, 0), RET], [movz(0, 0)])[0])
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [0xf81b0009, RET], [movz(0, 0)])[0])   # stur x9, [x0, #-0x50]
+        # 2. Unbounded / indexed / loop / derived-offset writes through x0
+        for bad_write in (
+            [str_x_idx(8, 0, 1), RET],
+            [STR_XZR_X0_POST8, subs_w(2, 2, 1), bcond(NE, callee_at + 8, callee_at), RET],
+            [0x8b020008, str_x_base(9, 8, 0), RET],   # add x8, x0, x2; str x9, [x8]
+        ):
+            with self.subTest(bad_write=bad_write):
+                self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], bad_write, [movz(0, 0)])[0])
+        # 3. Pointer capture / escape inside callee (stored to heap/global, moved to FP/SIMD, dc zva, blr, br, svc, udf, brk-only, pointer-taking PLT, recursion)
+        for bad_escape in (
+            [str_x_base(0, 2, 0), RET],
+            [fmov_d_x(0, 0), RET],
+            [dup_v_x(0, 0), RET],
+            [dc_zva(0), RET],
+            [blr(2), RET],
+            [BR(2)],
+            [SVC, RET],
+            [0x00000000],                              # udf #0 (zero-filled)
+            [BRK],                                     # no reachable ret
+            [bl(callee_at, callee_at), RET],           # direct recursion cycle
+            [bl(callee_at, 0x400), RET],               # unproved nested callee while x0 holds caller pointer
+            [mov_x(19, 0), RET],                       # leaks x0 in callee-saved x19
+            [stur_x(8, 29, -0x90), RET],               # writes through caller's x29 into [sp, #0x80]
+        ):
+            with self.subTest(bad_escape=bad_escape):
+                self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], bad_escape, [movz(0, 0)])[0])
+        # Pointer-taking PLT imports (modff / frexpf / memcpy) must NOT be treated as safe no-pointer calls
+        for ptr_plt in ('modff', 'frexpf', 'memcpy'):
+            with self.subTest(ptr_plt=ptr_plt):
+                self.assertIsNone(run_between_call(
+                    [sub_x_imm(0, 29, 0x40)],
+                    [stp_x_sp_pre(29, 30, -0x20), bl(callee_at + 4, plt_at), ldp_x_sp_post(29, 30, 0x20), RET],
+                    [movz(0, 0)], plt=ptr_plt)[0])
+        # 4. Callee returns caller pointer (identity: ret) and caller writes through returned x0 or passes it untouched to an unproved bl
+        self.assertIsNone(run_between_call([add_x_sp(0, 0x80)], [RET], [str_x_base(9, 0, 0), movz(0, 0)])[0])
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [RET], [])[0])   # x0 stays ('sp', 0xd0) into bl 0x400
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [csel_x(0, 0, 2), RET], [str_x_base(9, 0, 0), movz(0, 0)])[0])
+        # 5. Callee writes outside its own frame (above entry sp into caller's stack)
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [str_x_sp(8, 0x80), RET], [movz(0, 0)])[0])
+        self.assertIsNone(run_between_call([sub_x_imm(0, 29, 0x40)], [sub_sp(0x20), str_x_sp(8, 0x20), add_sp(0x20), RET], [movz(0, 0)])[0])
+        # 6. Callee spills x0 to its own stack and passes its own stack pointer to an unproved nested call
+        self.assertIsNone(run_between_call(
+            [sub_x_imm(0, 29, 0x40)],
+            [sub_sp(0x20), str_x_sp(0, 0x10), add_x_sp(0, 0x10), bl(callee_at + 12, 0x400), add_sp(0x20), RET],
+            [movz(0, 0)])[0])
+
+    NORET = 0x2000
+
+    def _after_a_call(self, callee, pad=()):
+        """Sonic Racing: CrossWorlds 1.41 main+0x726240 / +0x726244 (issue #3383): one function ends with bl to `callee` and the next starts right after it, entered
+        by bl from elsewhere. The first passes sp to an unproved call before that bl, so its state has lost the stack; the second spills a 32-bit index to
+        [sp, #0x80] across a call and reloads it as 64-bit before cmp w4, #5; b.hi; ldrsw; br x18. (words, targets, the second function's start)"""
+        self._put_code(self.NORET, callee)
+        first = [add_x_sp(0, 0), bl(4, 0x404), mov_x(0, 1), bl(12, self.NORET)] + list(pad)
+        at = 4 * len(first)
+        # at: sub sp; add x29; subs w4, w8, #1; cbz w0, spill; b join; spill: str x4, [sp, #0x80]; bl; ldr x4, [sp, #0x80]; join: cmp; b.hi; adrp; add; adr; ldrsw; add; br
+        spill, join = at + 20, at + 32
+        adr_at = join + 16
+        t = [join + 32 + 4 * i for i in range(6)]
+        self.table(t, rel=adr_at)
+        second = [sub_sp(0xa0), add_x_sp(29, 0x90), subs_w(4, 8, 1), cbz(0, at + 12, spill), B(at + 16, join),
+                  str_x_sp(4, 0x80), bl(spill + 4, spill + 0x404), ldr_x_sp(4, 0x80),
+                  cmp_w(4, 5), bcond(HI, join + 4, t[-1] + 4), ADRP(17, join + 8, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff),
+                  adr(18, adr_at, adr_at), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18)] + [RET] * 7
+        return first + second, t, at
+
+    def test_a_call_that_never_returns_ends_the_block(self):
+        # 0x103840: stp x29, x30, [sp, #-0x10]!; mov x29, sp; mov x3, x0; mov w1, #8; bl (a reporting function that returns); b .; udf
+        n = self.NORET
+        self._put_code(0x2100, [RET])
+        reporter = [stp_x_sp_pre(29, 30, -0x10), add_x_sp(29, 0), mov_x(3, 0), movz(1, 8), bl(n + 16, 0x2100), B(n + 20, n + 20), 0]
+        w, t, at = self._after_a_call(reporter)
+        self.assertEqual(self.site(w, entries=(at,)), t)
+        # Even when the inner reporting helper exceeds CALLEE_INSNS, the outer b . still proves noreturn without descending into it
+        self._put_code(0x2100, [NOP] * (jump_solver.CALLEE_INSNS + 8) + [RET])
+        self.assertEqual(self.site(w, entries=(at,)), t)
+        # In text without unwind entries (unwound=False), udf padding after a non-returning bl starts an indirect-only function cleanly
+        w_pad, t_pad, _ = self._after_a_call(reporter, pad=(0,))
+        self.assertEqual(self.site(w_pad, unwound=False), t_pad)
+
+    def test_dead_code_after_unannotated_noreturn_does_not_poison_table(self):
+        # Inside one function, an unannotated fatal helper called after cmp w4,#5; b.hi may be followed by dead fall-through code (b dispatch).
+        # Ending the block without falsely seeding that unpadded dead block must keep the guarded table proved (both unwound=True and unwound=False).
+        n = self.NORET
+        self._put_code(n, [B(n, n)])
+        # 0: ldr w4; 4: cmp w4,#5; 8: b.hi exit(52); 12: cbz w0, disp(24); 16: bl NORET; 20: b disp(24) [dead];
+        # 24: adrp x17; 28: add x17; 32: adr x18; 36: ldrsw x0,[x17,x4,lsl #2]; 40: add x18,x18,x0; 44: br x18; 48..72: targets; 76: ret
+        t = [48 + 4 * i for i in range(6)]
+        self.table(t, rel=32)
+        w = [ldr_w(4), cmp_w(4, 5), bcond(HI, 8, 72), cbz(0, 12, 24), bl(16, n), B(20, 24),
+             ADRP(17, 24, self.TABLE), ADDI(17, 17, self.TABLE & 0xfff), adr(18, 32, 32), ldrsw(0, 17, 4), ADDR(18, 18, 0), BR(18)] + [RET] * 7
+        self.assertEqual(self.site(w, unwound=True), t)
+        self.assertEqual(self.site(w, unwound=False), t)
+
+    def test_noreturn_call_still_feeds_exception_landing_pad(self):
+        # A throwing noreturn call (__cxa_throw) still passes its post-call state to an LSDA landing pad catching that call.
+        plt_at = 0x2800
+        self._install_plt(plt_at, 0x5200, '__cxa_throw')
+        # 0..8: base(x19) [callee-saved]; 8: ldr w20; 12: cmp w20,#3; 16: b.hi exit(48); 20: bl __cxa_throw;
+        # 24 (landing pad): ldrsw x18,[x19,x20,lsl #2]; 28: add x18,x18,x19; 32: br x18; 36..48: targets; 52: ret
+        t = [36 + 4 * i for i in range(4)]
+        self.table(t)
+        w = [ADRP(19, 0, self.TABLE), ADDI(19, 19, self.TABLE & 0xfff), ldr_w(20), cmp_w(20, 3), bcond(HI, 16, 52),
+             bl(20, plt_at), ldrsw(18, 19, 20), ADDR(18, 18, 19), BR(18)] + [RET] * 5
+        self.assertEqual(self.site(w, landing={24: [(20, 24)]}), t)
+
+    def test_callees_that_end_the_block(self):
+        n, plt_at = self.NORET, 0x2800
+        cases = {
+            'self-branch': [B(n, n)],
+            'multi-instruction infinite loop': [NOP, B(n + 4, n)],
+            'brk on one path, b . on the other': [cbz(0, n, n + 8), B(n + 4, n + 4), BRK],
+            'a call to a callee that never returns': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, 0x2100), ldp_x_sp_post(29, 30, 0x10), RET],
+            'a huge returning call then a call that never returns': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, 0x2c00), bl(n + 8, 0x2100), ldp_x_sp_post(29, 30, 0x10), RET],
+            'a tail call to it': [B(n, 0x2100)],
+            'a call to the abort import': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, plt_at), 0],
+        }
+        for name, callee in cases.items():
+            with self.subTest(name):
+                self.img = bytearray(0x6000)
+                self._put_code(0x2100, [movz(0, 1), B(0x2104, 0x2104)])
+                self._put_code(0x2c00, [NOP] * (jump_solver.CALLEE_INSNS + 8) + [RET])
+                self._install_plt(plt_at, 0x5200, 'abort')
+                w, t, at = self._after_a_call(callee)
+                callees = jump_solver.CalleeAnalyzer(self.img, lambda a: 0 <= a < 0x4000)
+                self.assertTrue(callees.noreturn(n))
+                if 'huge' in name: self.assertNotIn(0x2c00, callees._noret)   # inner CALLEE_INSNS cap fell back locally without aborting outer proof
+                self.assertEqual(self.site(w, entries=(at,), callees=callees), t)
+
+    def test_callees_that_may_return_keep_the_fall_through(self):
+        # fail closed: the fall-through stays, carrying the lost stack into the second function, whose table is then refused
+        n, plt_at = self.NORET, 0x2800
+        cases = {
+            'a ret on one path': [cbz(0, n, n + 8), B(n + 4, n + 4), RET],
+            'an indirect branch': [cbz(0, n, n + 8), B(n + 4, n + 4), BR(2)],
+            'an indirect call then a ret': [blr(2), RET],
+            'a tail call to a function that returns': [B(n, 0x2100)],
+            'zero fill': [0],
+            'padding': [BRK],
+            'a word that does not decode': [TRAP],
+            'past the end of the code': [B(n, 0x4000)],
+            'recursion': [bl(n, n), RET],
+            'longer than the walk may go': [NOP] * (jump_solver.CALLEE_INSNS + 1) + [B(n + 4 * (jump_solver.CALLEE_INSNS + 1), n + 4 * (jump_solver.CALLEE_INSNS + 1))],
+            'a call to an import that returns': [stp_x_sp_pre(29, 30, -0x10), bl(n + 4, plt_at), ldp_x_sp_post(29, 30, 0x10), RET],
+            'a tail call to it': [B(n, plt_at)],
+        }
+        for name, callee in cases.items():
+            with self.subTest(name):
+                self.img = bytearray(0x6000)
+                self._put_code(0x2100, [RET])
+                self._install_plt(plt_at, 0x5200, 'memcpy')
+                w, t, at = self._after_a_call(callee)
+                callees = jump_solver.CalleeAnalyzer(self.img, lambda a: 0 <= a < 0x4000)
+                self.assertFalse(callees.noreturn(n))
+                self.assertIsNone(self.site(w, entries=(at,), callees=callees))
+                # Shared CalleeAnalyzer caches returning callees as False as well
+                self.assertIn(n, callees._noret)
+                self.assertFalse(callees._noret[n])
 
     def test_shifted_down_then_a_32_bit_compare(self):
         # ASTRAL CHAIN main+0x6db104: lsr x17,x11,#32; cmp w17,#5; b.hi; ldrsw x17,[x13,x17,lsl #2]: the shift leaves the upper half zero
@@ -137,9 +673,16 @@ class Bounds(Solver):
 
     def test_widening_keeps_the_parts_that_held(self):
         # ASTRAL CHAIN main+0x6db1a4: w12 - 2 checked against 3 on four paths of a loop; the root's full range grows past the visits allowed, its low 32 bits do not
-        r = ('p', 1, 12, 64); old = jump_solver._mk(2, 5, jump_solver.FULL, 2, 5); new = jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, 2, 5)
-        self.assertEqual(jump_solver._widen(old, new, r)[3:], (2, 5))
-        self.assertEqual(jump_solver._widen(new, jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, 0, 9), r), jump_solver._default(r))
+        r = ('p', 1, 12, 64)
+        old = jump_solver._mk(2, 5, jump_solver.FULL, ((jump_solver.M32, 2, 5),))
+        new = jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((jump_solver.M32, 2, 5),))
+        self.assertEqual(jump_solver._mrange(jump_solver._widen(old, new, r), jump_solver.M32), (2, 5))
+        self.assertEqual(jump_solver._widen(new, jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((jump_solver.M32, 0, 9),)), r), jump_solver._default(r))
+        # A 16-bit masked range widens independently of the full range as well
+        old16 = jump_solver._mk(0, 16, jump_solver.FULL, ((0xffff, 0, 16),))
+        new16 = jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((0xffff, 0, 16),))
+        self.assertEqual(jump_solver._mrange(jump_solver._widen(old16, new16, r), 0xffff), (0, 16))
+        self.assertEqual(jump_solver._widen(new16, jump_solver._mk(0, jump_solver.M64, jump_solver.FULL, ((0xffff, 0, 32),)), r), jump_solver._default(r))
 
     def test_guard_root_keeps_w_register_width_during_widening(self):
         # Timespinner: sub w10,w14,#1; cmp w10,#3; b.hi. The taken interval cannot be inverted across the wrap.
@@ -150,7 +693,7 @@ class Bounds(Solver):
         narrowed = state.regs[10]
         root = narrowed[1]
         self.assertNotEqual(narrowed, value)
-        prior = jump_solver._mk(4, 100, jump_solver.FULL, 4, 100)
+        prior = jump_solver._mk(4, 100, jump_solver.FULL)
         state.cons[root] = jump_solver._widen(prior, state.con(root), root)
         widened = jump_solver._eval(state, narrowed)
         assert widened is not None

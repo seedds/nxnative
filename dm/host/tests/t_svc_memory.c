@@ -893,6 +893,9 @@ int main(int argc, char **argv) {
 #endif
     assert(!g_nmap && !g_alias_mapped && !g_heap_cur);
     assert(info(I_UsedMem) == DM_GAME_MEM_USED);
+    uint64_t unknown_info[31] = {0, 0x55};
+    svc_dispatch(0x29, unknown_info, 0);
+    assert(unknown_info[0] == 0xf001 && unknown_info[1] == 0x55);
     // Offline NRO copies are not extra guest memory: the game allocates their buffers in its heap. Ordinary modules' large bss still counts.
     g_nmod = 2;
     g_mod[0] = (module_t){.size=0x10000000, .file_image_len=0x100000, .patch_off=-0x2000000};

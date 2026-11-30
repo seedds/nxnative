@@ -31,6 +31,11 @@ app_pool	0xCD500000
 # The game sets NVN's near depth to zero; the offline pipelines use the same convention.
 depth_mode	zero
 
+# ---- Frame rate ----
+# Unity sets interval 2 on the window. The host can pace it at 60 fps while the game steps by elapsed time.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Overcooked! 2 shaders

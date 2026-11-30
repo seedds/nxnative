@@ -1213,6 +1213,7 @@ def branch_entries(ranges):
     return out
 def code_ok(a): return any(s_ <= a < e_ for s_, e_ in CODE_RANGES)
 solved, entries_in, pad_starts, pads_at = {}, {}, [], {}
+callees = jump_solver.CalleeAnalyzer(IMG, code_ok)
 fde_starts = set(starts)
 def solve_fn(fa, fb, insl, outside=()):
     global pad_starts
@@ -1222,7 +1223,7 @@ def solve_fn(fa, fb, insl, outside=()):
     i, j = bisect.bisect_left(pad_starts, fa), bisect.bisect_left(pad_starts, fb)
     landing = {a: pads_at[a] for a in pad_starts[i:j]}
     unwound = (fa, fb) == func_of(fa) and fa in fde_starts   # a function its FDE describes, not a piece of text without unwind entries
-    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound)
+    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound, callees)
     return solved[(fa, fb)]
 def table_at(fa, fb, insl, at):
     """(targets, None) for the table the br at at reads, or (None, why)"""

@@ -604,6 +604,54 @@ def noire_vfp_shaders(d, label):
     if ctl_end != controls_len or code_end != code_len: red(f'{label}: unclaimed bytes in VFP arrays')
     return out
 
+RENDERDRAGON_MATERIAL = struct.pack('<Q', 0x0A11DA1A)
+RENDERDRAGON_GRAPHICS = re.compile(rb'[VF]SH\x05')
+
+
+def renderdragon_nvn_material(d, label):
+    """RenderDragon's size-prefixed bgfx v5 graphics entries with NVN payloads.
+
+    The variable-length reflection data ends in two u32 sizes, then the NVN control and code
+    sections. The stored control size includes padding that its internal size can omit.
+    """
+    rows = []
+    end = len(RENDERDRAGON_MATERIAL)
+    for match in RENDERDRAGON_GRAPHICS.finditer(d):
+        start = match.start()
+        if start - 4 < end:
+            continue
+        stop = start + struct.unpack_from('<I', d, start - 4)[0]
+        section = d.find(CTL_MAGIC, start + 18, stop)
+        if section < 0:
+            continue
+        where = f'{label} bgfx entry at {start:#x}'
+        if section + 0x708 > stop or stop > len(d):
+            red(f'{where}: NVN sections exceed the bgfx entry')
+        nctl, ncode = struct.unpack_from('<II', d, section - 8)
+        gpu = section + nctl
+        if nctl < 0x708 or ncode < 0x80 or gpu + ncode != stop:
+            red(f'{where}: bgfx entry size does not match the NVN sections')
+        stage = 'vs' if d[start] == ord('V') else 'ps'
+        ctl, code = d[section:gpu], d[gpu:stop]
+        why = check(where, stage, ctl, code)
+        if why or sph_stage(code) != stage:
+            red(f'{where}: {why or "SPH stage does not match the bgfx tag"}')
+        rows.append((where, stage, ctl, code, d[start + 4:start + 8]))
+        end = stop
+
+    # Each material variation stores its vertex and fragment entries together and shares an I/O hash.
+    if len(rows) % 2:
+        red(f'{label}: incomplete RenderDragon shader pair')
+    found = []
+    for index in range(0, len(rows), 2):
+        vs, ps = rows[index:index + 2]
+        if vs[1] != 'vs' or ps[1] != 'ps' or vs[4] != ps[4]:
+            red(f'{vs[0]}: inconsistent RenderDragon shader pair')
+        where = f'{label}#var{index // 2}'
+        found.extend((where, *row[1:4]) for row in (vs, ps))
+    return found
+
+
 def glslc_stage(ctl, code):
     """A GLSLC output's stage, from its code area's header (graphics: the SPH's stage bits), or compute when the code has no header and the control's thread group (+0x748) is filled"""
     if nvn2_ctl(ctl): return nvn2_stage(ctl, code)
@@ -5470,6 +5518,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] == DBX:   # DrinkBox's shader container (shaders.dat.nx): one whole-file format, blocks self-checking
         with open(path, 'rb') as f: found += dbx_shaders(f.read(), '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:8] == RENDERDRAGON_MATERIAL:
+        with open(path, 'rb') as f: found = renderdragon_nvn_material(f.read(), '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == FZLC:   # REDengine 3's static shader cache (fzlc_shaders)
         found += fzlc_shaders(path, '/' + rel)

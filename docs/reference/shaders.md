@@ -35,6 +35,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `vk_shaders.py` checks the material and bgfx headers, bounds-checks the uniform records and shader length, and requires the SPIR-V instruction stream to occupy that length exactly. It deduplicates by the same hash of the payload that the runtime uses. Compute rows include their workgroup size. Fragment shaders with three or more color outputs keep their normal MRT layout, which Metal cannot compile as dual-source blending.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 1,784 unique graphics and 44 compute modules, including 11 built-in modules in `main`.
 
+### RenderDragon NVN material shaders
+
+- **Symptom:** the split finds the built-in shaders in `main` and misses the vertex and fragment stages in RenderDragon's NVN materials. The boot log reports missing shader keys as the game starts drawing.
+- **Cause:** the materials contain size-prefixed bgfx v5 graphics entries. An entry's reflection data ends in two little-endian sizes followed by the NVN control section and GPU code. The stored control section can include padding that its internal length omits.
+- **Fix:** `renderdragon_nvn_material` checks the entry bounds, the control and code sizes and the SPH stage. It passes the original sections and adjacent vertex and fragment records that share an I/O hash to the shader split. The built-in stages use the existing raw shader reader.
+- **Check:** the same material files yield 0 stages with the old splitter and 1,940 with the reader, including 20 of the 22 keys requested during the 15-second startup probe. The other two keys come from `main`. Synthetic inputs cover control padding, tag bytes inside a payload, a truncated entry and a Vulkan payload.
+- **Found on:** [Minecraft Legends](../../dm/games/01007C6012CC8000/README.md).
+
 ### L.A. Noire WAD and VFP shader arrays
 
 - **Symptom:** the split finds only a few dozen shaders. The notebook pages render black, and game scenes have missing materials.

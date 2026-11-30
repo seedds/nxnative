@@ -92,6 +92,26 @@ class CheckTools(unittest.TestCase):
             if stops: self.assertIn(f'metal_macosx {OTHER}', msg); self.assertIn(f'metal_iphoneos {OTHER}', msg)
 
 
+class ShaderProgressTests(unittest.TestCase):
+    def test_compile_line_matches_the_nsp_progress_fields(self):
+        p = own_compilers.ShaderProgress(None)
+        line = p.format_line({'step': 'compiling', 'done': 9519, 'total': 15450, 'misses': 13748}, elapsed=273, eta=477, width=140, spin='⠋')
+        for text in ('[1/1] Mac shaders · compiling', '9,519/15,450 shaders', '13,748 not cached', '62%', '4:33', 'ETA 7:57'):
+            self.assertIn(text, line)
+
+    def test_cache_check_reports_cached_shaders(self):
+        p = own_compilers.ShaderProgress(None)
+        line = p.format_line({'step': 'cache check', 'done': 3000, 'total': 15450, 'cached': 1702}, elapsed=12, eta=None, width=120, spin='⠙')
+        for text in ('cache check', '3,000/15,450 shaders', '1,702 cached', '12s'):
+            self.assertIn(text, line)
+
+    def test_other_phase_uses_its_unit_and_note(self):
+        p = own_compilers.ShaderProgress(None)
+        line = p.format_line({'step': 'writing library', 'done': 2, 'total': 4, 'unit': 'files', 'note': '2.1 GB'}, elapsed=65, eta=30, width=120, spin='⠹')
+        for text in ('writing library', '2/4 files', '2.1 GB', '1:05', 'ETA 30s'):
+            self.assertIn(text, line)
+
+
 class NspScript(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)

@@ -50,6 +50,74 @@ fragment main0_out main0(main0_in in [[stage_in]], constant spvDescriptorSetBuff
 
 
 class Regress(unittest.TestCase):
+    def test_regress_progress_file_does_not_replace_the_callers_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            env = {'DMSH_PROGRESS': str(Path(td) / 'caller.json')}
+            build_env, path = regress.regress_progress_env(env, Path(td) / 'chain')
+            self.assertIs(build_env, env)
+            self.assertIsNone(path)
+
+    def test_regress_progress_file_is_unique_to_a_chain_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); out = root / 'chain'; out.mkdir()
+            stale = out / 'dmsh-progress.json'; stale.write_text('{"old":true}')
+            build_env, path = regress.regress_progress_env({'DM_GAME': 'game'}, out)
+            self.assertEqual(build_env['DMSH_PROGRESS'], str(stale))
+            self.assertEqual(path, stale)
+            self.assertFalse(stale.exists())
+
+    def test_dmsh_progress_line_reports_cached_at_start_without_cache_miss_wording(self):
+        line = regress.dmsh_progress_line(
+            'game shader build',
+            {'step': 'compiling', 'done': 25, 'total': 100, 'cached': 17, 'misses': 83},
+            elapsed=10,
+            eta=30,
+        )
+        self.assertIn('25%, 25/100 shaders', line)
+        self.assertIn('17 cached at start', line)
+        self.assertIn('elapsed 0:10', line)
+        self.assertIn('ETA 0:30', line)
+        self.assertNotIn('not cached', line)
+
+    def test_run_heavy_reports_progress_from_its_child_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            progress = root / 'progress.json'
+            child = (
+                'import json, os, time; from pathlib import Path; print("child build output", flush=True); '
+                'Path(os.environ["DMSH_PROGRESS"]).write_text(json.dumps('
+                '{"step":"compiling","done":5,"total":10,"cached":3,"misses":7})); time.sleep(2.2)'
+            )
+            messages = []
+            with patch.object(regress, 'say', side_effect=messages.append), patch.object(regress, 'PROGRESS_REPORT', 0.1):
+                rc, paused = regress.run_heavy(
+                    [sys.executable, '-c', child], root / 'build.log', root,
+                    dict(os.environ, DMSH_PROGRESS=str(progress)), NS(pause_lock=None), 'game shader build', progress,
+                )
+            self.assertEqual((rc, paused), (0, 0))
+            progress_lines = [line for line in messages if '5/10 shaders' in line]
+            self.assertGreaterEqual(len(progress_lines), 2, messages)
+            self.assertIn('child build output', (root / 'build.log').read_text())
+            self.assertFalse(any('child build output' in line for line in messages))
+
+    def test_run_heavy_does_not_render_a_callers_progress_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            progress = root / 'progress.json'
+            child = (
+                'import json, os, time; from pathlib import Path; '
+                'Path(os.environ["DMSH_PROGRESS"]).write_text(json.dumps('
+                '{"step":"compiling","done":5,"total":10,"cached":3})); time.sleep(2.2)'
+            )
+            messages = []
+            with patch.object(regress, 'say', side_effect=messages.append):
+                rc, paused = regress.run_heavy(
+                    [sys.executable, '-c', child], root / 'build.log', root,
+                    dict(os.environ, DMSH_PROGRESS=str(progress)), NS(pause_lock=None), 'external shader build',
+                )
+            self.assertEqual((rc, paused), (0, 0))
+            self.assertFalse(any('external shader build: compiling' in line for line in messages), messages)
+
     def test_gl_chain_key_tracks_the_glsl_compiler(self):
         with tempfile.TemporaryDirectory() as d:
             root = Path(d); compiler = root / 'glslangValidator'; compiler.write_bytes(b'compiler version one')
@@ -594,13 +662,20 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
 ''')
             g = NS(id='game', kind='nvn', folder=root, build=build, env=lambda t: dict(os.environ), profile_dir=lambda t: root / 'profile')
             a = NS(jobs=1, tools_fp='', shader_cache_gb=None)
-            def run(cmd, log, cwd, env, args, what):
+            progress_paths = []
+            def run(cmd, log, cwd, env, args, what, progress_path=None):
+                assert progress_path is not None
+                self.assertEqual(env['DMSH_PROGRESS'], str(progress_path))
+                progress_paths.append(progress_path)
+                progress_path.write_text('{"step":"compiling","done":1,"total":1,"cached":1}')
                 r = regress.sh(cmd, cwd=cwd, env=env); log.write_text(r.stdout + r.stderr); return r.returncode, 0
             with patch.object(regress, 'chain_key', side_effect=[('v', 'i', 'key1'), ('v', 'i', 'key2')]), patch.object(regress, 'interface_check', return_value={'bad': []}), patch.object(regress, 'run_heavy', side_effect=run), patch.object(regress, 'say'):
                 for key, reused in (('key1', 'False'), ('key2', 'True')):
                     manifest, out = regress.chain_build(NS(path=tree, id='revision'), g, a)
                     self.assertEqual((manifest['total'], manifest['ok']), (1, 1))
                     self.assertEqual((regress.shader_lib.view(out / 'b-v') / 'reused.txt').read_text(), reused)
+            self.assertEqual(len(progress_paths), 2)
+            self.assertTrue(all(not path.exists() for path in progress_paths))
             self.assertEqual(normal.read_bytes(), before)
             s = regress.shader_cache.Store(regress.game_root(g) / 'cas.db'); self.addCleanup(s.close)
             self.assertEqual(s.get('metallib/mac/new.metallib'), b'new')
@@ -1481,7 +1556,7 @@ class HostAndGL(unittest.TestCase):
                    env=lambda t: dict(os.environ), profile_dir=lambda t: prof)
             regress.game_root(g).mkdir(parents=True, exist_ok=True)
             a = NS(jobs=1, tools_fp='', pause_lock=None, shader_cache_gb=None)
-            def run(cmd, log, cwd, env, args, what):
+            def run(cmd, log, cwd, env, args, what, progress_path=None):
                 r = regress.sh(cmd, cwd=cwd, env=env); log.write_text(r.stdout + r.stderr); return r.returncode, 0
 
             with patch.object(regress, 'interface_check', return_value={'checked': 0, 'bad': []}), \

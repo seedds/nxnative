@@ -670,12 +670,17 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
             pkg = g.pkg_dir(tree) if hasattr(g, 'pkg_dir') else g.build / 'shader/pkg'
             say(f'  {g.id}: chain {v} (inputs {inp}) of {tree.id}: translating the shaders ({jobs} workers) → {out}')
             command = [sys.executable, entry, pkg, out]
-            if cas.suffix == '.db':
-                command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, pkg, out]
-                rc, paused = run_heavy(command, log, tree.path, env, a, f'{g.id} shader build')
-            else:
-                tree_tar.unpack(cas, say)
-                rc, paused = run_heavy(command, log, tree.path, env, a, f'{g.id} shader build')
+            build_env, progress_path = regress_progress_env(env, out)
+            try:
+                if cas.suffix == '.db':
+                    command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, pkg, out]
+                else:
+                    tree_tar.unpack(cas, say)
+                rc, paused = run_heavy(command, log, tree.path, build_env, a, f'{g.id} shader build', progress_path)
+            finally:
+                if progress_path is not None:
+                    try: progress_path.unlink(missing_ok=True)
+                    except OSError: pass
             t0 += paused
             if rc or not (shader_lib.view(lib) / '_b_build.json').is_file():   # a folder (an older revision's dmsh_build.py) or the image a newer one writes
                 raise HarnessError(f'{g.id}: dmsh_build.py of {tree.id} failed (exit {rc}); last lines of {log}:\n' + ''.join(collections.deque(open(log, errors='replace'), maxlen=8)))
@@ -1074,16 +1079,80 @@ def take_lock(lock, what):
 
 
 HEAVY_POLL = 2   # seconds between looks at the measuring lock while a heavy job runs
+PROGRESS_REPORT = 5   # keep redirected regression output readable while showing a long shader build's progress
 
 
-def run_heavy(cmd, log, cwd, env, a, what):
+def regress_progress_env(env, out):
+    if env.get('DMSH_PROGRESS'): return env, None
+    path = Path(out) / 'dmsh-progress.json'
+    try: path.unlink()
+    except FileNotFoundError: pass
+    except OSError: return env, None
+    return dict(env, DMSH_PROGRESS=str(path)), path
+
+
+def progress_time(seconds):
+    seconds = max(0, int(seconds))
+    minutes, second = divmod(seconds, 60)
+    hours, minute = divmod(minutes, 60)
+    return f'{hours}:{minute:02d}:{second:02d}' if hours else f'{minutes}:{second:02d}'
+
+
+def dmsh_progress_line(what, progress, elapsed, eta=None):
+    step = progress.get('step') or 'compiling'
+    done, total = progress.get('done'), progress.get('total')
+    unit = progress.get('unit') or ('shaders' if step in ('cache check', 'compiling') else '')
+    fields = [f'{what}: {step}']
+    if isinstance(done, int) and isinstance(total, int) and total > 0:
+        fields.append(f'{done * 100 // total}%, {done:,}/{total:,}' + (f' {unit}' if unit else ''))
+    if step == 'compiling' and isinstance(progress.get('cached'), int):
+        fields.append(f'{progress["cached"]:,} cached at start')
+    elif step == 'cache check' and isinstance(progress.get('cached'), int):
+        fields.append(f'{progress["cached"]:,} cached')
+    elif progress.get('bytes'):
+        fields.append(f'{progress["bytes"]:,} bytes')
+    elif progress.get('note'):
+        fields.append(str(progress['note']))
+    fields.append(f'elapsed {progress_time(elapsed)}')
+    if eta is not None: fields.append(f'ETA {progress_time(eta)}')
+    return ' · '.join(fields)
+
+
+def run_heavy(cmd, log, cwd, env, a, what, progress_path=None):
     """A heavy job (a shader build) in its own process group, stopped (SIGSTOP) while another process holds the measuring lock and resumed when it is free, so it never
     skews someone else's measurement (the shared rule: heavy jobs wait for the lock). The group is proc_group's: an interrupt, a SIGTERM (main) or an error here stops all of
     it, resumed first; a process of the group still running proc_group.DRAIN s after the job's own exit is stopped and fails the job (exit status 1 when the job's own was 0;
     its line ends the log: what it writes may be incomplete). → (exit status, seconds paused)"""
     paused, t_pause = 0.0, None
+    started = time.monotonic(); phase_started = 0.0; phase_done = 0
+    last_progress, last_step, last_report = None, None, float('-inf')
+
+    def active_elapsed():
+        stopped = time.time() - t_pause if t_pause is not None else 0
+        return time.monotonic() - started - paused - stopped
+
+    def report_progress(force=False):
+        nonlocal phase_started, phase_done, last_progress, last_step, last_report
+        if progress_path is None: return
+        try: current = json.loads(Path(progress_path).read_text())
+        except (OSError, ValueError): return
+        if not isinstance(current, dict): return
+        now = time.monotonic(); elapsed = active_elapsed(); step = current.get('step') or 'compiling'
+        done, total = current.get('done'), current.get('total')
+        if step != last_step:
+            phase_started = elapsed; phase_done = done if isinstance(done, int) else 0
+            force = True
+        last_step = step; last_progress = current
+        if not force and now - last_report < PROGRESS_REPORT: return
+        eta = None
+        if isinstance(done, int) and isinstance(total, int) and total >= done and done > phase_done:
+            eta = (total - done) * (elapsed - phase_started) / (done - phase_done)
+        say('    ' + dmsh_progress_line(what, current, elapsed, eta))
+        last_report = now
+
     with open(log, 'w') as f, proc_group.Group(cmd, cwd=cwd, env=env, stdout=f, stderr=subprocess.STDOUT) as g:
         while g.p.poll() is None:
+            report_progress()
             held = bench.lock_holder(a.pause_lock) if a.pause_lock else None
             if held is not None and t_pause is None:
                 g.pause(); t_pause = time.time(); say(f'    {what}: paused while process {held} holds the measuring lock')
@@ -1091,7 +1160,11 @@ def run_heavy(cmd, log, cwd, env, a, what):
                 g.resume(); paused += time.time() - t_pause; t_pause = None; say(f'    {what}: resumed')
             try: g.p.wait(HEAVY_POLL)
             except subprocess.TimeoutExpired: pass
-        if t_pause is not None: paused += time.time() - t_pause   # it ended while stopped (killed from outside)
+            report_progress()
+        if t_pause is not None:
+            paused += time.time() - t_pause   # it ended while stopped (killed from outside)
+            t_pause = None
+        report_progress(force=True)
         rc = g.finish()
         if g.stragglers:   # at the log's end (the job's descriptor shares its offset), where the caller's message reads it
             msg = f'[RED] the job exited, but {proc_group.describe(g.stragglers)} still ran {g.drain:g} s later and was stopped: what it writes may be incomplete\n'

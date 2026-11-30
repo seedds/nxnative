@@ -23,6 +23,7 @@ static int square_x(int i) { return 20 + 16 * (i % 8); }
 
 static void bright(id<MTLTexture> texture, int *lo, int *hi, int *still) {
     id<MTLBuffer> out = [g_dev newBufferWithLength:W * 4 options:MTLResourceStorageModeShared];
+    assert(out);
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
     [blit copyFromTexture:texture sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, Y0 + SQ / 2, 0)
               sourceSize:MTLSizeMake(W, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * 4];

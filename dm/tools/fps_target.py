@@ -11,15 +11,13 @@ and The Thousand-Year Door (Intelligent Systems' older engine) among them.
 Usage on its own: fps_target.py <module>... (what it finds in each)"""
 import struct, sys, os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loader_census import adrp_page, got_values, is_adrp
+
 # A reader is the division of 60.0 by the field. Fortune's Weave has 59; a lone division of 60 by an int field (a rate in a menu, a timer) must not count as the game's step
 MIN_READERS = 8
 SIXTY = 0x42700000   # 60.0f
 
-def adrp_page(w, pc):
-    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
-    if imm & (1 << 32): imm -= 1 << 33
-    return (pc & ~0xFFF) + imm
-def is_adrp(w): return (w & 0x9F000000) == 0x90000000
 def movz_w(w):   # movz wD, #imm{, lsl #16}: (d, value), or None
     if (w & 0xFF800000) != 0x52800000: return None
     return w & 31, ((w >> 5) & 0xFFFF) << (16 * ((w >> 21) & 1))
@@ -31,11 +29,6 @@ def writes(u):   # the general register an instruction writes, roughly: Rd of an
     if (u & 0x1C000000) == 0x14000000: return None   # branches, system instructions
     if (u & 0x1F000000) == 0x1E000000 and (u >> 29) & 1 == 0 and (u & 0xFFFFFC00) not in (0x1E260000, 0x9E660000): return None   # FP data processing (fmov wD, sN writes a general one)
     return u & 31
-
-def relocated(img):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from loader_census import got_values
-    return got_values(img)
 
 def globals_of(img):
     """global_of(i, b): the global whose value register xB holds at word offset i (ldr xB, [xA] a few words before, xA the global's address made by adrp + add, or loaded from
@@ -66,7 +59,7 @@ def globals_of(img):
                     if (v & 0xFFC00000) == 0xF9400000 and (v >> 5) & 31 == a:   # ldr xA, [xA, #got]: the GOT slot
                         page = page_of(k2, a)
                         if page is None: return None
-                        if rel is None: rel = relocated(img)
+                        if rel is None: rel = got_values(img)
                         return rel.get(page + ((v >> 10) & 0xFFF) * 8)
                     return None
                 return None
@@ -141,7 +134,7 @@ def find_re_engine(img, text_end, data_off):
 
     # Four neighboring accessors get/set the base and get/set MaxFps through
     # the same singleton. Their GOT relocations yield the pointer slot.
-    rel = relocated(img)
+    rel = got_values(img)
     candidates = set()
     for limit in fields:
         base = limit - 4

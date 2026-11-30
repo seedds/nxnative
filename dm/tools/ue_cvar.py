@@ -10,16 +10,14 @@ before the name (registered_at, base_of). A name registered at two objects gives
 Usage on its own: ue_cvar.py <module>... (the objects of NAMES in each)"""
 import re, struct, sys, os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loader_census import adrp_page, is_adrp
+
 # The variables the host may write: the engine's frame limit, its present interval (rhi., or nvn. in the Switch RHI of UE 4.18), the texture streaming pool, and a game's own frame-limit
 # variable a profile names with ue_fps_cvar (SHIN MEGAMI TENSEI V: Vengeance's Project.FrameRateLimit, which its settings apply to t.MaxFPS). A name a profile names must be listed here
 NAMES = ('t.MaxFPS', 'rhi.SyncInterval', 'nvn.SyncInterval', 'r.Streaming.PoolSize', 'Project.FrameRateLimit')
 RET = 0xD65F03C0
 
-def adrp_page(w, pc):
-    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
-    if imm & (1 << 32): imm -= 1 << 33
-    return (pc & ~0xFFF) + imm
-def is_adrp(w): return (w & 0x9F000000) == 0x90000000
 def add_imm(w):   # add Xd, Xn, #imm (64-bit, optionally shifted by 12): (d, n, imm), or None
     if (w & 0xFF800000) != 0x91000000: return None
     return w & 31, (w >> 5) & 31, ((w >> 10) & 0xFFF) << (12 * ((w >> 22) & 1))

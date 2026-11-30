@@ -14,7 +14,8 @@ NAME = b'ALLOC_BUCKET'
 CAP = 256 << 20   # the reservation an iPhone's alias region can spare for it
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from ue_cvar import adrp_page, is_adrp, add_imm, writes
+from loader_census import adrp_page, is_adrp
+from ue_cvar import add_imm, writes
 
 def movz32(u):   # mov wD, #imm (movz, 32-bit): (d, value), or None
     if (u & 0xFF800000) != 0x52800000: return None

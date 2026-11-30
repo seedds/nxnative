@@ -20,21 +20,13 @@ holds at any rate, as far as the game's own code steps by the engine's delta tim
 Usage on its own: ue_fixed_rate.py <module>... (what it finds in each)"""
 import re, struct, sys, os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loader_census import adrp_page, got_values, is_adrp
+
 NAME = b'FixedFrameRate\0'
 FLOAT = 0x0A   # EPropertyGenFlags::Float (Unreal Engine 4.22 and later)
 KEY = 'GameEngine'.encode('utf-16-le') + b'\0\0'   # FEngineLoop::Init's config key for the engine class
 STORE_REACH, RELOAD_REACH, CALL_REACH, BACK_REACH = 0x100, 8, 6, 0x4000   # bytes after the key's reference; instructions to the reload and from it to the call; bytes back to xR's value
-
-def relocated(img):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from loader_census import got_values
-    return got_values(img)
-
-def adrp_page(w, pc):
-    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
-    if imm & (1 << 32): imm -= 1 << 33
-    return (pc & ~0xFFF) + imm
-def is_adrp(w): return (w & 0x9F000000) == 0x90000000
 
 def fields(img, ro_off, data_off, rel):
     """{reflection entry offset: the property's offset in its class} of the float properties named FixedFrameRate"""
@@ -129,7 +121,7 @@ def engine_global(img, text_end, ro_off, data_off, rel):
 def find(img, text_end, ro_off, data_off):
     """(GEngine's offset in main, FixedFrameRate's offset in UEngine, bUseFixedFrameRate as byte offset << 8 | bit mask, reason), or (None, None, None, why not); why starts
     '[RED] ' when the property is there and the engine's creation names more than one global, the property has more than one offset or its flag is not found"""
-    rel = relocated(img)
+    rel = got_values(img)
     fs = fields(img, ro_off, data_off, rel)
     if not fs: return None, None, None, 'no UEngine::FixedFrameRate'
     offs = sorted(set(fs.values()))

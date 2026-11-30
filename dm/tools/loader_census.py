@@ -16,11 +16,17 @@ def image(path):
     except nso.Error as e: sys.exit(f'[RED] {e}')
     return bytes(m.image), m.text_end
 
-def adrp(w, pc):
-    if (w & 0x9f000000) != 0x90000000: return None
-    imm = ((((w >> 5) & 0x7ffff) << 2) | ((w >> 29) & 3)) << 12
+def is_adrp(w, rd=None):
+    return (w & 0x9F000000) == 0x90000000 and (rd is None or (w & 31) == rd)
+
+def adrp_page(w, pc):
+    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
     if imm & (1 << 32): imm -= 1 << 33
-    return w & 31, (pc & ~0xfff) + imm
+    return (pc & ~0xFFF) + imm
+
+def adrp(w, pc):
+    if not is_adrp(w): return None
+    return w & 31, adrp_page(w, pc)
 def addimm(w): return (w & 31, (w >> 5) & 31, (w >> 10) & 0xfff) if (w & 0xffc00000) == 0x91000000 else None
 def ldr64(w): return (w & 31, (w >> 5) & 31, ((w >> 10) & 0xfff) * 8) if (w & 0xffc00000) == 0xf9400000 else None
 def is_call(w): return (w & 0xfc000000) == 0x94000000 or (w & 0xfffffc1f) == 0xd63f0000   # bl, blr

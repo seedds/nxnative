@@ -19,11 +19,17 @@ The existing IoStore decoder read 1,950 global and 3,562 game shader records fro
 
 ## Mac playtest
 
-The bundled host reached the title screen, the opening movie and the playable ferry tutorial on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2). The HUD-enabled run used an isolated save and the profile's 4.375 GiB alias region. The two packaged runs reached at most 3.53 GiB of alias space. The standing tutorial sample ending at frame 4,800 had a median frame time of 33.34 ms and p95 of 33.66 ms. Six shaders bound the dynamic buffer-texture arrays during the tutorial. The packaged runs logged zero crashes and zero `[RED]` lines.
+The bundled host reached the title screen, the opening movie and the playable ferry tutorial on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2). The initial HUD-enabled runs used an isolated save and the profile's 4.375 GiB alias region, reaching at most 3.53 GiB. Six shaders bound the dynamic buffer-texture arrays during the tutorial. The packaged runs logged zero crashes and zero `[RED]` lines.
 
 Press J (Switch A) on **Play**, then on **Play Game**. The opening scenes lead to the tutorial prompt to follow the arrows and stand on the star. The first launch also shows the publisher's terms.
 
 The Mac app passed signature and resource checks. The unsigned iOS IPA passed ZIP integrity and resource checks.
+
+## Frame rate
+
+The profile defaults to 60 fps. The [shared Unreal frame pacing support](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name) finds `rhi.SyncInterval` by its registered name and changes both thread copies from two display ticks to one. The launcher's **Frame rate** setting offers 30 fps. For direct host runs, `DM_FPS_TARGET=0` restores the game's own timing.
+
+On the same Apple M6 Mac mini, the standing ferry tutorial ran at 29.8 fps with the native cap and 60.0 fps with the new target. Median frame time fell from 33.34 to 16.67 ms (p95 from 33.49 to 16.87 ms). Host-reported CPU power rose from about 0.6 to 1.1 W. The opening movie took about 20 seconds in both runs. With the same menu inputs, the ferry tutorial prompt appeared between the 130- and 134-second captures in both runs.
 
 ## Open
 

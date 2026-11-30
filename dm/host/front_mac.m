@@ -2084,7 +2084,13 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
         // DM_FOCUS_KEEP=1 (scripts/regress.py): the game stays in focus while its window is up, whichever app is active. Tears of the Kingdom stops presenting out of focus, so
         // another app taking the key window during an unattended run read as a hang (no frame after the last focus change)
-        static int keep = -1; if (keep < 0) keep = getenv("DM_FOCUS_KEEP") && atoi(getenv("DM_FOCUS_KEEP"));
+        // A Mac window that loses the key window is not a backgrounded console. Reporting that as OutOfFocus makes the
+        // game pause itself, and Ocarina of Time's pause never finishes (its main loop waits for the GX thread), which
+        // reads as a freeze with no frames at all. So the guest stays InFocus while the window is up; DM_FOCUS_KEEP=0
+        // asks for the old behaviour back.
+        static int keep = -1;
+        if (keep < 0) { const char *e = getenv("DM_FOCUS_KEEP"); keep = e ? atoi(e) != 0 : 1; }
+        if (keep && getenv("DM_FOCUS_KEEP") == NULL) LOG("front end: focus kept while the window is up (the guest stays InFocus; DM_FOCUS_KEEP=0 for the old behaviour)");
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); if (!win.miniaturized && !g_text_box && !keep) dm_focus_set(2); }];
         [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_resume(); dm_focus_set(1); }];
         [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; input_release(); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];

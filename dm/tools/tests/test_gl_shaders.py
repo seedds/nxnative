@@ -469,6 +469,28 @@ void main() {
         self.assertIn('dm_var_texelFetchOffset(tex, p, 2, o)', fetch)
         self.assertIn('texelFetch(s, p + ivec3(o, 0), l)', fetch)
 
+    def test_user_function_builtin_and_metal_clashes(self):
+        # Desktop GLSL 1.20 shaders (30XX) define helpers named after newer GLSL built-ins (`trunc`) and Metal sampling types (`bias`).
+        src = (b'#version 120\n'
+               b'varying vec2 uv;\n'
+               b'float trunc(float x) { return x < 0.0 ? -floor(abs(x)) : floor(x); }\n'
+               b'float bias(float t, float b) { return t / (((1.0 / b - 2.0) * (1.0 - t)) + 1.0); }\n'
+               b'void main() { float v = bias(fract(uv.x), 0.5) + trunc(uv.y); gl_FragColor = vec4(v); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            r = gl_shaders.translate(src, 'frag', '0236' + 'a' * 12, tmp)
+            self.assertIsInstance(r, tuple, r)
+            msl = Path(r[0]).read_text()
+            self.assertIn('dm_trunc', msl)
+            self.assertIn('dm_bias', msl)
+        # Variables named `bias` and built-in `trunc` in modern GLSL stay untouched.
+        var_src = '#version 330\nvoid main() { float bias = 1.0; float y = trunc(bias); }\n'
+        self.assertEqual(gl_shaders.fixups(var_src, 'frag'), var_src)
+        # Collision-free naming when `dm_bias` already exists.
+        clash = 'float dm_bias = 0.0;\nfloat bias(float x) { return x; }\nvoid main() { float y = bias(dm_bias); }\n'
+        fixed = gl_shaders.fixups(clash, 'frag')
+        self.assertIn('float dm_bias_1(float x)', fixed)
+        self.assertIn('dm_bias_1(dm_bias)', fixed)
+
     def test_variable_texel_offsets_more_forms(self):
         head = '#version 320 es\nprecision highp float;\nprecision highp int;\nuniform ivec2 step_;\nin vec2 uv;\nout vec4 color;\n'
         cases = [  # (declarations, the expression; it must compile)

@@ -366,6 +366,14 @@
 
 ## IPA archives
 
+### iOS embedding rejects an alias cut in the fixups table
+
+- **Symptom:** the IPA's `gen_embed` step stops with `ValueError: dictionary update sequence element ... has length 4; 2 is required`.
+- **Cause:** the embed generator split every rewrite record into separate words and expected exactly a key and a value. `ALIAS_CUT` carries an offset, original bytes and replacement bytes after its key.
+- **Fix:** `gen_embed.py` splits each header record at its first whitespace and parses the scalar layout fields it uses. The native loader still gets the full fixups table, including every alias cut.
+- **Check:** the iOS compile and link fixture (`dm/ios/tools/build_smoke.py`) includes an `ALIAS_CUT` row alongside the layout fields.
+- **Found on:** Trails in the Sky 1st Chapter, update 1.0.6 ([issue #877](https://github.com/seedds/nxnative/issues/877)).
+
 ### AltServer cannot install a file of 2 GiB or more
 
 - **Symptom:** AltServer stops installing an IPA with "The file “b-<chain>.img” couldn’t be saved in the folder “msl”", although the RomFS stays out of it (`--romfs separate`). Other install tools install the same IPA.

@@ -20,7 +20,7 @@ static int stub(const char *t, const char *s, const char *g, const char *i, int 
     return g_ret;
 }
 
-static uint8_t arg[0x500], work[0x1000], sbuf[0x7d4];
+static uint8_t arg[0x520], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg up to SDK 18's work buffer pointer at +0x518
 static struct { uint8_t *p; uint64_t n; } str = {sbuf, sizeof sbuf};
 static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
     memset(arg, 0, sizeof arg); memset(work, 0, sizeof work); memset(sbuf, 0xAA, sizeof sbuf);
@@ -107,6 +107,27 @@ int main(void) {
     static const uint8_t w8[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
     CHECK(!strcmp(g_init, "Hero"), "SDK 4 initial text decoded as '%s', expected Hero", g_init);
     CHECK(r == 0 && bytes_eq(w8, sizeof w8), "SDK 4 UTF-16 write-back bytes differ");
+
+    printf("9 SDK 18 and later keyboard uses the work buffer at +0x518 (issue #3546)\n");
+    sdk_major = 19;   // Pokémon Friends' SDK 19.3.11: MakePreset clears 0x518 bytes, so +0x4d0 stays 0
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Carl";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w9[] = {'C', 'a', 'r', 'l', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w9, sizeof w9), "SDK 19 UTF-8 write-back bytes differ");
+    sdk_major = 17;   // the last SDK this host keeps at +0x4d0 (which SDK from 12 to 18 moved it is not known)
+    mkarg(1, 10, hero, 4);
+    r = swkbd_show(&str, arg, stub);
+    CHECK(!strcmp(g_init, "Hero"), "SDK 17 initial text decoded as '%s', expected Hero from +0x4d0", g_init);
+    sdk_major = 0;    // no SDK version string: the newer SDKs' side, as dm_sdk_major's red line says
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    r = swkbd_show(&str, arg, stub);
+    CHECK(!strcmp(g_init, "Hero"), "unknown SDK initial text decoded as '%s', expected Hero from +0x518", g_init);
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

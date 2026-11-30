@@ -204,6 +204,55 @@ static void buffer_alias(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cme
     CHECK(host_not(&physical, 0, 128, copied) == 0, "completion invalidates the physical destination after unmapping");
     mtl_tex_release(&physical); h_nvnTextureFinalize(&tx);
 }
+// A sparse texture mapped contiguously across two adjacent physical memory pools (PRAGMATA ser=45459, #3311):
+// vpt_walk_locked coalesces the physical addresses into one cross-pool run. Both pools must be tracked as clean
+// after upload (no spurious re-uploads when global dirty/sparse clocks move) and both must be write-protected.
+static void adjacent_pools(pool_t *virt) {
+    uint8_t *pair = NULL; posix_memalign((void **)&pair, 16384, 0x20000);
+    const uint32_t c_init = 0xff224466, c_hi = 0xff88aa22;
+    for (uint64_t i = 0; i < 0x20000; i += 4) *(uint32_t *)(pair + i) = c_init;
+    pool_t pa = {0}, pb = {0};
+    pool_builder_t b = {.mem = pair, .size = 0x10000, .flags = 0x24};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pa, (NVNmemoryPoolBuilder *)&b), "adjacent physical pool A");
+    b = (pool_builder_t){.mem = pair + 0x10000, .size = 0x10000, .flags = 0x24};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pb, (NVNmemoryPoolBuilder *)&b), "adjacent physical pool B");
+    const uint64_t vo = 0x600000, half = 0x8000, n = 0x10000;
+    CHECK(map(virt, &pa, vo, 0x8000, half) && map(virt, &pb, vo + half, 0, half), "sparse texture mapped contiguously across pools A and B");
+    NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, 128); h_nvnTextureBuilderSetHeight(&tb, 128);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)virt, vo);
+    CHECK(h_nvnTextureInitialize(&tx, &tb), "cross-pool sparse texture initialized");
+    id<MTLTexture> first = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(first && texture_not(first, 0, 128, c_init) == 0, "cross-pool sparse texture uploads initial texels");
+    uint64_t reups0 = g_pkg_reuploads;
+    // Advance both global dirty and sparse mapping clocks on an unrelated range so tex_mtl must walk the page table.
+    nvn_dirty_touch();
+    CHECK(map(virt, &pa, vo + 0x100000, 0, 0x1000), "unrelated sparse mapping advances global sparse gen");
+    next_sub();
+    id<MTLTexture> again = tex_mtl_all((const tex_t *)&tx);
+    CHECK(again == first && g_pkg_reuploads == reups0, "clean cross-pool sparse texture does not spuriously re-upload");
+    // CPU write in pool B (second half of the coalesced run) must fault and trigger a re-upload.
+    for (uint64_t i = 0; i < half; i += 4) *(uint32_t *)(pair + 0x10000 + i) = c_hi;
+    next_sub();
+    id<MTLTexture> after_hi = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(g_pkg_reuploads == reups0 + 1 && after_hi && texture_not(after_hi, 0, 128, c_init) == 8192 && texture_not(after_hi, 0, 128, c_hi) == 8192,
+          "CPU write to second adjacent physical pool invalidates and updates cross-pool sparse texture");
+    // CPU write in pool A (first half of the coalesced run) must also fault and trigger a re-upload.
+    for (uint64_t i = 0; i < half; i += 4) *(uint32_t *)(pair + 0x8000 + i) = c_hi;
+    next_sub();
+    id<MTLTexture> after_lo = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(g_pkg_reuploads == reups0 + 2 && after_lo && texture_not(after_lo, 0, 128, c_hi) == 0,
+          "CPU write to first adjacent physical pool invalidates and updates cross-pool sparse texture");
+    CHECK(map(virt, NULL, vo, 0, n) && map(virt, NULL, vo + 0x100000, 0, 0x1000), "unmap cross-pool sparse test mappings");
+    h_nvnTextureFinalize(&tx);
+    next_sub();
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa);
+    free(pair);
+}
 void crash_install(void);
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
@@ -234,6 +283,7 @@ int main(void) { @autoreleasepool {
     gather_only(0, &virt, &gphys, gmem, 0x400000, 0x10000);
     g_nvn_deswz_gpu = gpu;
     buffer_alias(&virt, &phys, pmem, cmem);
+    adjacent_pools(&virt);
     sparse_pattern(&virt, &phys, pmem);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gphys);

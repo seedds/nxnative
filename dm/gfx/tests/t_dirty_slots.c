@@ -162,6 +162,71 @@ static void test_cache_slot_reuse(void) {
     munmap(mapping, mapping_size);
 }
 
+// Sparse page-table walks coalesce consecutive physical pages even across
+// adjacent memory pools; tracking, protection, sparse-write accounting, and
+// dirty checks must cover every range in the run and still treat real gaps as
+// untracked.
+static void test_adjacent_multi_range_span(void) {
+    size_t pg = (size_t)getpagesize();
+    size_t map_sz = 6 * pg;
+    uint8_t *blk = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (blk == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *p1 = blk, *p2 = blk + 2 * pg, *p3 = blk + 5 * pg;
+    nvn_dirty_add_range(p1, 2 * pg);
+    nvn_dirty_add_range(p2, 2 * pg);
+    nvn_dirty_add_range(p3, pg);
+
+    EXPECT("contiguous multi-pool span is tracked", 1, nvn_dirty_tracked(blk, 4 * pg));
+    EXPECT("span with an untracked gap is not tracked", 0, nvn_dirty_tracked(blk, 6 * pg));
+
+    nvn_dirty_protect(blk, 4 * pg);
+    uint64_t stamp = nvn_dirty_now();
+    const void *span = NULL;
+    EXPECT("clean contiguous multi-pool span reports clean", 0, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+    EXPECT("span with an untracked gap stays conservatively dirty", 1, nvn_dirty_since_cached(&span, blk, 6 * pg, stamp));
+
+    p2[8] = 0x42;
+    EXPECT("CPU write in second pool of coalesced span faults and marks dirty", 1, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+
+    nvn_dirty_protect(blk, 4 * pg);
+    stamp = nvn_dirty_now();
+    EXPECT("re-protected multi-pool span is clean again", 0, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+    p1[8] = 0x24;
+    EXPECT("CPU write in first pool of coalesced span faults and marks dirty", 1, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+
+    uint64_t sw0 = nvn_dirty_sparse_writes();
+    nvn_dirty_protect_sparse(blk, 4 * pg);
+    stamp = nvn_dirty_now();
+    p2[pg + 4] = 0x77;
+    EXPECT("protect_sparse tracks writes in second pool of coalesced span", 1, nvn_dirty_sparse_writes() > sw0 && nvn_dirty_since(blk, 4 * pg, stamp));
+
+    // Also cover a gap in protect_span: p3 after the gap still gets protected.
+    nvn_dirty_protect(blk, 6 * pg);
+    stamp = nvn_dirty_now();
+    p3[4] = 0x99;
+    EXPECT("protect across an untracked gap still protects trailing pool", 1, nvn_dirty_since(p3, pg, stamp));
+
+    nvn_dirty_remove_range(p2);
+    EXPECT("destroying second pool leaves multi-pool span untracked", 0, nvn_dirty_tracked(blk, 4 * pg));
+    EXPECT("destroying second pool makes multi-pool span conservatively dirty", 1, nvn_dirty_since(blk, 4 * pg, nvn_dirty_now()));
+    nvn_dirty_remove_range(p1);
+    nvn_dirty_remove_range(p3);
+
+    // Adjacent 4 KB-aligned pools sharing a host page in the middle of a multi-pool span.
+    uint8_t *s1 = blk, *s2 = blk + pg + GUEST_PAGE_SIZE;
+    nvn_dirty_add_range(s1, pg + GUEST_PAGE_SIZE);
+    nvn_dirty_add_range(s2, 2 * pg - GUEST_PAGE_SIZE);
+    EXPECT("page-sharing multi-pool span is tracked", 1, nvn_dirty_tracked(blk, 3 * pg));
+    nvn_dirty_protect(blk, 3 * pg);
+    stamp = nvn_dirty_now();
+    EXPECT("page-sharing multi-pool span starts clean", 0, nvn_dirty_since(blk, 3 * pg, stamp));
+    s2[0] = 0x55;
+    EXPECT("write at shared host-page boundary marks multi-pool span dirty", 1, nvn_dirty_since(blk, 3 * pg, stamp));
+    nvn_dirty_remove_range(s1);
+    nvn_dirty_remove_range(s2);
+    munmap(blk, map_sz);
+}
+
 int main(void) {
     crash_install();
 
@@ -306,5 +371,6 @@ int main(void) {
         pthread_join(reader, NULL);
     }
     test_cache_slot_reuse();
+    test_adjacent_multi_range_span();
     return g_fail != 0;
 }

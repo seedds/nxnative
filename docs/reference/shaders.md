@@ -1914,6 +1914,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 16 pixel shaders (an `LDC c[0x1][R20+0x790]`, then a conditional BRA to the BRX).
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_control_flow.py` (`test_table_loaded_in_a_block_split_later`).
 
+### Maxwell jump tables bounded by a register
+
+- **Symptom:** `Failed to find targets for BRX instruction` in a Maxwell shader whose table index is capped by an unsigned minimum.
+- **Cause:** The decoder looked for an immediate as the second operand of `IMNMX`. The compiler can instead put the limit in the first operand's register and read the other value from a uniform. The failed match left the indirect branch and its destinations out of the translation.
+- **Fix:** `FindBrxTargetRange` recognizes the unsigned minimum, shift and table load in the branch's block. It proves a register bound by tracing unconditional immediate writes on every incoming path. The bound must fit in the embedded constant buffer. The emitted branch still uses the runtime value.
+- **Found on:** Two pixel shaders in [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md#found-on-this-game).
+- **Check:** `test_dmsh_control_flow.py` checks that a code-looking constant beyond the proven bound stays out of the jump table and that overwriting the register on one path prevents recovery.
+
 ### MUFU.F16
 
 - **Symptom:** `Ampere instruction 308` refused; a neural upscaler's programs missing, so the frame never reaches the window (a black 3D scene).
@@ -2689,6 +2697,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `dm/gfx/tests/test_dmsh_raw_last.py`: the shared 5-word (and 6-word read+write) register cache shape, zero table reads on the hit path, pure `dmsh_raw_find`, and on the GPU reads and atomic writes + `gmem_log` bit verification over runs of addresses that hit, leave and come back to pools (adjacent pools, a gap, a hinted chunk above 4 GiB, a 4 GiB-straddling pool, and unmapped misses). `test_dmsh_meshstage.py` for the thread variables. Earlier Ocarina of Time measurement (index-only last entry, M6 Mac, macOS 27.2, `save_ref`): at the spawn point right after loading, GPU span p50 went `16.53 / 16.41 → 14.11 / 14.57 ms`, and over the walk `15.7 → 14.0 ms`.
 - **Open:** Ocarina of Time's earlier index-only walk had frame time p95 `19 → 26 ms` under 8 GB of swap and differing end positions (unsettled). Keeping the range in registers was originally neutral on Ocarina's foliage mesh shader before 128-bit raw vector loads landed (when it was bottlenecked on unmerged word loads), whereas on shaders with dozens of raw loads per pixel (53–69 in Cyberpunk's G-buffer materials, 3,567 of 6,755 shaders using `gmem_map`) eliminating the 5 table loads per hit saves ~3–4 ms/frame.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md); the diagnosis, the cache and the first measurements in [PR 1464](https://github.com/seedds/nxnative/pull/1464) and [PR 1405](https://github.com/seedds/nxnative/pull/1405#issuecomment-6678379920).
+
+### Raw global memory writes in another shader function
+
+- **Symptom:** `dmsh_xlate` throws `IndexOutOfRangeException` in `GlobalToStorage.TryGenerateRawStorageOp` when it lowers a raw global store or atomic in a shader subroutine.
+- **Cause:** The optimizer chose the cache layout separately for each function, but the shader shares the cache. A function with only loads allocated five words. A later function that writes tried to use the sixth word for the pool index needed by the write log. A load that filled the cache without that index could also leave a stale index for a later write.
+- **Fix:** The translator checks for global writes across all functions before lowering any of them. Every helper in a shader that writes then keeps the pool index with the cached range. Read-only shaders keep the five-word layout.
+- **Check:** `test_dmsh_storage_bounds.py` translates a Maxwell shader with a raw load in its entry point and a raw store in a subroutine. It checks that the load saves the pool index and the store has a write log binding.
+- **Found on:** Two pixel shaders in [Clubhouse Games: 51 Worldwide Classics](../../dm/games/010047700D540000/README.md#found-on-this-game).
 
 ### Raw global lookups built once for every call
 

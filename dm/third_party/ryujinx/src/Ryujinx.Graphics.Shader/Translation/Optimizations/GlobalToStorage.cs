@@ -302,31 +302,22 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public int Delta => OrigOffset - Group.MinOff;
         }
 
+        public static bool HasGlobalWrites(ControlFlowGraph[] graphs)
+        {
+            return graphs.SelectMany(graph => graph.Blocks).SelectMany(block => block.Operations).Any(node =>
+                node is Operation operation && IsGlobalMemory(operation.StorageKind) &&
+                (operation.Inst == Instruction.Store || operation.Inst.IsAtomic()));
+        }
+
         public static void RunPass(
             HelperFunctionManager hfm,
             BasicBlock[] blocks,
             ResourceManager resourceManager,
             IGpuAccessor gpuAccessor,
             TargetLanguage targetLanguage,
-            bool ampere)
+            bool ampere,
+            bool hasGlobalWrite)
         {
-            bool hasGlobalWrite = false;
-            foreach (BasicBlock block in blocks)
-            {
-                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
-                {
-                    if (node.Value is Operation op && IsGlobalMemory(op.StorageKind) && (op.Inst == Instruction.Store || op.Inst.IsAtomic()))
-                    {
-                        hasGlobalWrite = true;
-                        break;
-                    }
-                }
-                if (hasGlobalWrite)
-                {
-                    break;
-                }
-            }
-
             GtsContext gtsContext = new(hfm, ampere, gpuAccessor.QueryRawGlobalMemory(), hasGlobalWrite, gpuAccessor.QueryConstantBuffer1Size() != 0);
 
             // Pre-collect SharedMemory/LocalMemory base-address stores so FindUniqueBaseAddressCb has complete visibility during raw coalescing discovery.

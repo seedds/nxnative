@@ -481,6 +481,13 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** `GetInfo(UserExceptionContextAddress)` must return a real buffer.
 - **Found on:** the source names no game.
 
+### Invalid `GetInfo` types preserve the value register
+
+- **Symptom:** NBA 2K26 1.10 draws its cover screen indefinitely before the autosave prompt.
+- **Cause:** The game's startup handler calls `svcGetInfo` with invalid type `0x55`. At `main+0x1cf1620` the original host returned success and `x1=0`. The next comparison sends execution to `main+0x1cf1b98`, which resets the startup state. The ARM64 kernel wrapper starts the output slot with the incoming register and reloads it after the handler returns. The invalid-type handler leaves that slot intact. [Atmosphère ARM64 wrapper](https://github.com/Atmosphere-NX/Atmosphere/blob/master/libraries/libvapours/include/vapours/svc/codegen/impl/svc_codegen_impl_layout_conversion.hpp#L158-L173), [GetInfo handler](https://github.com/Atmosphere-NX/Atmosphere/blob/master/libraries/libmesosphere/source/svc/kern_svc_info.cpp#L359-L365)
+- **Fix:** Unknown types return `ResultInvalidEnumValue` (`0xf001`) in `w0`, with `x1` untouched. Named types with temporary zero-valued answers keep their existing behavior. The Mac retest measured `x0=0xf001, x1=0x55` and reached the autosave prompt without changing the RomFS.
+- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. Civilization VII 1.5.0.1 [also checks the returned register](rewriter.md#stack-frames-of-an-odd-size-sub-sp-sp-imm).
+
 ## Running out of memory
 
 ### A null-pool buffer from a game heap that ran out

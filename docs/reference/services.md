@@ -1928,6 +1928,13 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - `nn::ro::ProtectRelro` (called from `main`'s DSO init), a new import of SDK 20, needs nothing: it runs natively on the host's no-op `SetMemoryPermission` / `SetMemoryAttribute`. Found on [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) (1.9.0, SDK 20.5.22).
 
+### Runtime linker callback and caller-relative symbol lookup
+
+- **Symptom:** `CRASH sig=11 addr=0 pc=subsdk0+0x149fe0` during `nn::ro::InitializeForRuntime`. The same SDK's native `LookupNextSymbol` also walks the absent runtime-linker lists.
+- **Cause:** Horizon's `rtld+0x888` gives each startup module exporting `g_pLookupGlobalManualFunctionPointer` the address of one process-wide writable callback slot. The SDK writes `LookupGlobalManual` through that pointer. The host replaces `rtld`, so the first implementation of the SDK function dereferenced a null pointer. The SDK looks up a next symbol starting after the module containing its immediate caller and traverses automatic, then manual loads.
+- **Fix:** `loader.c` initializes each writable exported pointer to the shared slot after relocation. `hle_ro.c` recovers the guest caller from the HLE trampoline and queries the host's loaded-module order. A miss returns `0xa16` and leaves the destination untouched.
+- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. The cartridge build carries the same `rtld`, `subsdk0` and `sdk` builds.
+
 ### The SDK rejects a module that `svcQueryMemory` finds
 
 - **Symptom:** `Failed to get our const data section!` before `nnMain`. The SDK's `GetRequiredBufferSizeForGetAllModuleInfo` finds the game's code mapping but returns zero.

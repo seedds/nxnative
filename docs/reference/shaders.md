@@ -369,6 +369,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` reads zip archives member by member in parallel ranges (`zip_jobs` / `zip_shaders`; `zipfile`), each member scanned like a loose file, whole GLSLC outputs included. `profile_guess.py` `shader_sources` asks for the run-time GLSLC capture when an NRO the game loads imports `glslcCompile` and a subsdk defines it (`glslc_capture`). Portal's map: 242 keys from the `.nvsb` files and 13 from the capture, 229 vertex and pixel pairs.
 - **Found on:** [Portal](../../dm/games/01007BB017812000/README.md). No other profile's RomFS has a zip archive holding shaders.
 
+### Visual Concepts ZIP shader records
+
+- **Symptom:** A regular ZIP directory read misses the shader libraries in numbered RomFS files and in the main NSO. A legacy LZNA shader aborts the decoder with Oodle's fuzz-safe mode enabled.
+- **Cause:** The shaders are ZIP local entries named by stage and a 16-digit hex identifier. The engine places multiple ZIP streams and other data in one numbered store. Method 8 is raw DEFLATE. Method 27 uses the Oodle library linked into the game, with legacy LZNA blocks (`8c 05`) running with `fuzzSafe=0` in the game's decoder call. In NBA 2K26 1.10, `main+0x2f77108` calls `OodleLZ_Decompress` at `main+0x3256468` with that argument.
+- **Fix:** `visual_concepts.py` scans bounded ranges of each numbered store and the decompressed main for local shader records. It checks each decoded size and CRC, then reads the stage and section lengths from the `0xc69e1ce8` wrapper and verifies the control and code area. Only LZNA requests from this reader select the legacy mode of the offline Mac decoder. The `VS.2d02b4029169d2b3.shader` sample from `0C` decodes to 4,585 bytes with CRC `5400cc94`.
+- **Found on:** [NBA 2K26](../../dm/games/0100CBF022E18000/README.md), Switch 1.10. The [1.00 prototype](../reports/nba-2k26-player-lighting.md) used the same container and decoder.
+
 ### PMAP records in phx's PDAT archives
 
 - **Symptom:** a Switch 2 game whose split finds no shader: the RomFS holds `Asset/assets_a000.dat` (magic `PDAT`, 16.6 GB) and `Asset/assets.cat` (magic `PARC`, a table of 64-bit ID hashes), and the first boot stops on `cannot read the shader map`.

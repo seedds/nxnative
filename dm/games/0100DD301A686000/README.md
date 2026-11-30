@@ -80,8 +80,9 @@ unverified.
   array stays unproven.
 - `depth_mode zero` seeds pipeline prebuild with the zero-to-one depth range
   observed at startup. The runtime follows the game's depth-mode calls.
-- The prewarm seed records 550 shaders, 463 render pipelines and 53 compute
-  pipelines from startup through the first combat wave and parking lot.
+- The prewarm list starts with the Mac recording of 1.21.1: 550 shaders, 463
+  render pipelines and 53 compute pipelines from startup through the first
+  combat wave and parking lot. Rows from players' inbox recordings follow it.
 - `pad_layout full` exposes both sticks for movement and camera control.
 - **Resolved on main (`d20e9e7e`):** global `ATOM.CAS` was silently omitted in three compute
   shaders (`56e279e8fac3fa1c`, `b63078f53df8db95`, `e918336692525691`). The

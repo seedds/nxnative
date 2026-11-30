@@ -39,6 +39,9 @@ static prog_t recorded_program;
 static int32_t indices_seen[3];
 static uint8_t handle_prefix[16]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
 static pthread_mutex_t g_sub_mu=PTHREAD_MUTEX_INITIALIZER;
+static void program_track_device(const NVNprogram *program,const NVNdevice *device) {
+    (void)program; (void)device;
+}
 static void require_submit_lock(void) {
     int result=pthread_mutex_trylock(&g_sub_mu);CHECK(result==EBUSY);
     if(!result)pthread_mutex_unlock(&g_sub_mu);

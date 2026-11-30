@@ -12,6 +12,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** synthetic archive tests cover both compression layers, stored entries, stage pairing and malformed lengths and ranges. The reader recovered all 165 missing keys captured in the opening scene.
 - **Found on:** [Teenage Mutant Ninja Turtles: Splintered Fate](../../dm/games/01005CF01E784000/README.md).
 
+### KT Engine PFX shaders in PPKG archives
+
+- **Symptom:** the split finds no shaders. The host reports missing shader keys from the first draw.
+- **Cause:** KT Engine PPKG version 2 archives index their assets by name. The NVN stages are in PFX effects, framed with a PKGB marker and usually compressed with LZ4. Each stage stores its code immediately before its control section. The engine's records have no outer GLSLC header.
+- **Fix:** the splitter follows the archive index and reads the PFX members from base chunks and their patches. It validates each member's length and uses the control section's code length and the code header to recover the NVN stage. Vertex stages use the existing pixel-input cover.
+- **Check:** synthetic archives exercise raw and compressed members, graphics and compute stages, and rejection of truncated records. The full WRC Generations split found all 51 shaders requested in the diagnostic boot.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
 ### Creation Engine FXP shaders in BSA archives
 
 - **Symptom:** the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu.
@@ -1800,6 +1808,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_tess`: `test_dmsh_tess.py` checks that the expansion kernel and the domain prologue share `TESS_MSL`, and `t_tess` runs the layout and the expansion kernel on the GPU from that text in all 12 modes (2 domains, 3 spacings, 2 windings): about 36,700 patches of curated and random factors against an independent reference (entry counts, each side's points for its spacing, winding, area 1 or 1/2, no fold or overlap), 72 meshes (10 x 10 quads in all 8 orientations and 10 x 10 squares of two triangles in all 6, every spacing; no crack), the expansion kernel's counts, culling, budget and fixed level, game-like factor patterns in every mode, and `dm_tess_geo`'s counts and dispatches.
 - **Hull shaders that write into the circular buffer:** some games' hull shaders write their control points with global stores instead of attributes, which the translator turns into outputs ([A hull shader's control points written into the stage's circular buffer](#a-hull-shaders-control-points-written-into-the-stages-circular-buffer)).
 - **Note:** the vertex shaders that feed a hull or geometry shader can be found from the shader headers (SPH): the generic attribute map at +0x18 of the consumer's header (inputs) equals the one at +0x36 of the vertex shader's (outputs). In Luigi's Mansion 3, 40 vertex shaders match a hull shader and 49 a geometry shader.
+
+### Domain shaders without patch inputs
+
+- **Symptom:** the host skips a tessellated draw even though the hull and domain shaders compiled. The domain shader's reflection reports `tessellation: domain without main0_patchIn`.
+- **Cause:** SPIRV-Cross leaves out the stage input struct when the domain shader consumes no patch attributes. The replay rewrite required it even for a shader that builds its vertices from tessellation coordinates and uniforms.
+- **Fix:** the rewrite derives tessellation coordinates from the generated patch list. It loads patch and control-point data only when there is a stage input struct.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), domain shader `2841793b262e235a` in the cascaded shadow effect used by Rally Estonia.
 
 ### A hull shader's control points written into the stage's circular buffer
 

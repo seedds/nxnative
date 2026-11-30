@@ -474,6 +474,22 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `dm/gfx/tests/t_bc_alias.m` under Metal validation (65 checks): a copy into an RGBA32UI alias with no texture lands in the BC3 texture's blocks, makes the alias no texture and is counted, and a second one lands through the reused staging buffer; a copy into a texture over other storage leaves the BC3 texture as it was; an image store into the alias (through `image_prepare` and `bcp_flush`) fills the alias from the BC3 texture first and reaches its blocks byte for byte; a copy into the BC3 texture reaches the alias's texels in its region only; a later store into part of the alias keeps the BC3 copy's blocks; a read-only image binding copies nothing; an image handle relative to the execution pool's base finds the alias; a render pass that clears the alias reaches the BC3 texture when it ends; a registration that changes texture leaves the pair; a second alias made after the BC3 texture was written holds its blocks; an upload into the BC3 texture reaches the alias; a texture clear and a scissored zero clear of the alias reach the BC3 texture's blocks in their regions only. With `DM_NVN_BC_ALIAS=0`, 23 checks fail.
 - **Open:** the upload batch's fills read the other side as the replay's earlier segments left it: a side made and only read in the segment that wrote the other side, before it, reads what the side held before that write (the side's first write fills it again in order, `bcp_before`). Image stores into a texture that has no pair are still not written into storage the CPU can read; a pair's are, through its copy. Not run on an iPhone.
 
+### Cubemap lighting lost through an uncompressed image alias
+
+- **Symptom:** car paint and other reflective surfaces render almost black. The GPU writes BC6H probe blocks through an integer image, but the compressed cubemap sampled by deferred lighting contains zeros.
+- **Cause:** compressed-alias tracking recognized single-layer 2D textures. A cubemap and a 2D array image can have the same block-linear layout, one array slice per face and one RGBA32UI texel per BC6H block. The two Metal textures did not share writes.
+- **Fix:** the existing compressed-alias path recognizes that pair when storage, block geometry, face stride, and mip layouts match. Image writes carry their mip level to the end of the pass or dispatch. The copies use the corresponding mip and faces, and partial copies and clears carry the destination's face range. Initial fills cover the shared subresources.
+- **Check:** `t_bc_alias` checks all six faces at two mip levels under Metal validation. In WRC, the specular probe's BC6H blocks survived the alias replay and reflections returned. The diffuse probe also needed its [source mips shared across sampling targets](#cubemap-mip-writes-through-a-2d-array).
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
+### Cubemap mip writes through a 2D array
+
+- **Symptom:** the title cars have reflections, but shadowed body panels, tires, and spectators stay almost black. The 32×32 diffuse cubemap has the same black BC6H block on all six faces.
+- **Cause:** the game renders the top mip of an HDR cubemap and generates the lower mips through a separate 2D array texture over the same storage. The sharing key contained the NVN target, so the cube sampler still read empty lower mips when it generated the diffuse probe.
+- **Fix:** `tex_alias_key` uses the common 2D array backing shape for cubes, cube arrays, and 2D arrays. Layout, mip count, format, and storage still match through the key. Binding a registered view retains its own sampling type.
+- **Check:** `t_upgrade_alias` writes a nonzero mip and face through an array and reads the same bytes through a cube view. WRC's title probe went from one black block repeated 384 times to 159 distinct BC6H blocks, restoring diffuse lighting on the car and the crowd.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
+
 ### A shorter mip chain lost the uploaded levels
 
 - **Symptom:** the ground and several buildings are nearly black in an otherwise visible battle. The texture an arena material samples reads back as zero, while the preceding texture object at the same pool offset contains the uploaded BC1 blocks.
@@ -1697,6 +1713,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** the game copies its depth-stencil target (Metal `Depth32Float_Stencil8`, 260) into a depth-only texture (`Depth32Float`, 252) of the same size. A Metal blit copies only between equal formats, and the draw path does not take depth formats.
 - **Fix:** such a copy, either way between the two formats, goes through a staging buffer kept from copy to copy: the 32-bit float depth is copied out of the source with `MTLBlitOptionDepthFromDepthStencil` and into the destination's depth plane the same way (`nvn_mtl.m`, the texture copy).
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (Frostbite): from the title on.
+
+### Copies between 2D textures and 3D texture planes
+
+- **Symptom:** the host reports a 32×32×1 texture-to-texture copy as unimplemented with matching formats and 3D 0→1.
+- **Cause:** the NVN replay rejected copies whenever only one of the textures was 3D. Metal's region-copy command accepts these copies one plane at a time.
+- **Fix:** the replay addresses a 3D plane through the origin's z coordinate and a 2D array layer through the texture slice. Matching-size, matching-format regions use the normal blit path.
+- **Check:** a Metal 4 round trip from 2D to depth plane 2 and back matched the source bytes under Metal API validation.
+- **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md), during startup.
 
 ### Depth plane copies on the encode thread
 

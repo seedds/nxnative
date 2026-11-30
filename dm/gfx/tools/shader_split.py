@@ -65,6 +65,7 @@
 #   · VFS2 (Cornfox & Bros., Oceanhorn: Monster of Uncharted Seas): indexed archives (directory table, file table, optional name table) holding GLSLC outputs stored raw, bitwise-inverted, or length-prefixed zlib; see vfs2_shaders
 #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
 #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
+#   · PPKG (Kylotonn's KT Engine, WRC Generations): LZ4-compressed .PFX effects containing NVN code areas followed by their control sections; see ppkg_shaders
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -4902,7 +4903,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -5386,6 +5387,83 @@ def bsa_shaders(path, label):
         if files != nfiles: red(f'{label}: BSA folder counts do not match the filename table')
         return out
 
+PPKG2 = b'PPKG\x02\0\0\0'
+
+
+def pfx_shaders(data, label):
+    """KT Engine effects store each NVN stage as code followed by its control section."""
+    if not data.startswith(b'UNDEFINDENDI'):
+        red(f'{label}: missing PFX header')
+    found = []
+    for match in re.finditer(re.escape(CTL_MAGIC), data):
+        end = match.start()
+        where = f'{label}#PFX@{end:#x}'
+        control = span(data, end, 0x880, where)
+        length, = field(control, '<I', 0x704, where)
+        code = span(data, end - length, length, where)
+        stage = glslc_stage(control, code)
+        if not stage or code[:4] not in (GFX_MAGIC, CS_MAGIC):
+            red(f'{where}: invalid NVN code area')
+        if why := check(where, stage, control, code):
+            red(f'{where}: {why}')
+        found.append((where, stage, control, code))
+    return found
+
+
+def ppkg_shaders(path, label):
+    """Read PPKG version 2's variable-length index and decode only its effect members.
+
+    The stored length excludes the PKGB prefix. Codec 0 stores raw bytes and
+    codec 2 stores one LZ4 frame. Chunk patches use the same format as the base chunk.
+    """
+    import lz4.frame
+
+    found = []
+    with open(path, 'rb') as archive:
+        size = archive.seek(0, 2)
+        archive.seek(8)
+        count, index_size = field(archive.read(8), '<II', 0, label)
+        index_end = 0x30 + index_size
+        if index_end > size or count > index_size // 84:
+            red(f'{label}: invalid PPKG index bounds')
+        archive.seek(0x30)
+        index = archive.read(index_size)
+        pos = 0
+        for _ in range(count):
+            name_size, = field(index, '<I', pos, label)
+            name = span(index, pos + 4, name_size, label)
+            pos += 4 + name_size
+            entry = span(index, pos, 80, label)
+            pos += len(entry)
+            if not name.upper().endswith(b'.PFX'):
+                continue
+            member = name.decode('utf-8', errors='replace').replace('\\', '/')
+            where = f'{label}/{member}'
+            offset, stored, raw, codec = struct.unpack_from('<Q8xQQI', entry, 4)
+            if offset < index_end or offset + 4 + stored > size:
+                red(f'{where}: PPKG member exceeds archive bounds')
+            archive.seek(offset)
+            if archive.read(4) != b'PKGB':
+                red(f'{where}: missing PPKG member marker')
+            data = archive.read(stored)
+            if codec == 2:
+                decoder = lz4.frame.LZ4FrameDecompressor()
+                try:
+                    data = decoder.decompress(data, max_length=raw + 1)
+                except (RuntimeError, OverflowError) as error:
+                    red(f'{where}: invalid PPKG LZ4 frame: {error}')
+                if not decoder.eof or decoder.unused_data:
+                    red(f'{where}: PPKG member must contain exactly one LZ4 frame')
+            elif codec != 0:
+                red(f'{where}: unsupported PPKG codec {codec}')
+            if len(data) != raw:
+                red(f'{where}: PPKG member length does not match its index')
+            found.extend(pfx_shaders(data, where))
+        if pos != len(index):
+            red(f'{label}: PPKG entry count does not match its index length')
+    return found
+
+
 def scan_file_in(args):
     import kpka
     path, rel = args[:2]
@@ -5405,6 +5483,9 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), {}
     if head[:8] == BSA105:
         found = bsa_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), set(), {}
+    if head[:8] == PPKG2:
+        found = ppkg_shaders(path, '/' + rel)
         return rel, uniq_keys(found), set(), {}
     if ext == '.archive' and head[:8] == b'RDAR\x0c\0\0\0':   # REDengine 4 cooked assets; its Switch 2 GPU programs are kept in the separate RDHS caches.
         return rel, {}, set(), {}

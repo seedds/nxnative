@@ -23,7 +23,7 @@
 # --verify checks every file in the container against its size and SHA-256 and writes nothing: the check a build makes as it extracts, done in one read pass,
 # so a damaged container is reported before a build rather than partway through.
 # Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR] [--verify]   (exit 1 on error)
-import argparse, hashlib, mmap, os, re, shutil, struct, sys
+import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
@@ -246,9 +246,7 @@ class Nup:
         return n
 
     def read(self, i):
-        class Buf(bytearray):
-            write = bytearray.extend
-        b = Buf(); self.copy(i, b); return bytes(b)
+        b = io.BytesIO(); self.copy(i, b); return b.getvalue()
 
     def head(self, i, n=32):   # file i's first n bytes (fewer for a shorter file), for a survey's RomFS manifest; not checked against the SHA-256, which covers the whole file
         name, size, sha, eoff, esz, codec = self.files[i]

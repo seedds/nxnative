@@ -186,6 +186,20 @@ class Read(Base):
         n = self.open()
         with self.assertRaises(pack_nup.Error): n.read(i)
 
+    def test_read_returns_bytes_for_empty_raw_and_compressed(self):
+        n = self.open(); _, base, _, _ = pack_nup.scan(n)
+        romfs_kids = {name: i for name, _, i in n.children(base.romfs)}
+        targets = (
+            (romfs_kids[b'empty'], 0, b''),
+            (n.child(base.exefs, b'main'), 0, b'code'),
+            (n.child(romfs_kids[b'dir'], b'old'), 1, b'data' * 100),
+        )
+        for idx, codec, expected in targets:
+            self.assertEqual(n.files[idx][5], codec)
+            got = n.read(idx)
+            self.assertIs(type(got), bytes)
+            self.assertEqual(got, expected)
+
     def test_bounded_zstd_streaming_and_frame_validation(self):
         class CountingSink:
             def __init__(self): self.writes = []; self.hash = hashlib.sha256(); self.total = 0

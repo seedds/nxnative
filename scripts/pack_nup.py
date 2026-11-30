@@ -208,12 +208,19 @@ class Nup:
     def tree_bytes(self, d):   # the uncompressed size of everything under folder d
         return sum(self.files[i][1] if not isdir else self.tree_bytes(i) for _, isdir, i in self.children(d))
 
+    READ_CHUNK = 4 << 20
+    DECODE_CHUNK = 1 << 20
+
     def copy(self, i, out):
         """File i's content to out (anything with write), streamed and checked against its size and SHA-256; returns its size"""
         name, size, sha, eoff, esz, codec = self.files[i]
         h, n = hashlib.sha256(), 0
+        def bad():
+            raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
         def put(b):
             nonlocal n
+            if not b: return
+            if n + len(b) > size: bad()
             h.update(b); out.write(b); n += len(b)
         with memoryview(self.mm) as view:
             if codec == 0:
@@ -223,15 +230,19 @@ class Nup:
             elif size:
                 if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
                 d = zstd.ZstdDecompressor()
+                end = eoff + esz
                 try:
-                    for p in range(eoff, eoff + esz, 4 << 20):
-                        with view[p:min(p + (4 << 20), eoff + esz)] as chunk:
-                            data = d.decompress(chunk)
-                        put(data)
-                        if n > size: break
-                except zstd.ZstdError as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
-                if not d.eof: n = -1
-        if n != size or h.digest() != sha: raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
+                    for p in range(eoff, end, self.READ_CHUNK):
+                        if d.eof: bad()
+                        step_end = min(p + self.READ_CHUNK, end)
+                        with view[p:step_end] as chunk:
+                            put(d.decompress(chunk, max_length=self.DECODE_CHUNK))
+                        while not d.eof and not d.needs_input:
+                            put(d.decompress(b'', max_length=self.DECODE_CHUNK))
+                        if d.eof and (d.unused_data or step_end < end): bad()
+                except (zstd.ZstdError, EOFError) as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
+                if not d.eof: bad()
+        if n != size or h.digest() != sha: bad()
         return n
 
     def read(self, i):

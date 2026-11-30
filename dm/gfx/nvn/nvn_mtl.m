@@ -27773,9 +27773,8 @@ static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4]
         return 0;
     }
     uint64_t gen = ss && g_snap[slot].gen_ok && fg_period_eligible(period, 1.0 / 120.0) ? g_snap[slot].gen_serial : 0;
-    pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){.t = *t, .period = period, .frame = atomic_load(&g_cur_frame), .t_in = CACurrentMediaTime(), .ev_val = ev_val, .snap_v = ss ? g_snap[slot].ev : 0, .sub_v = !ss && !ev_val && on_sub_thread() ? g_fence : 0, .gen = gen, .flags = flags, .vi_hdr = vi_hdr, .origin_ll = (flags & PRESENT_ORIGIN_LL) != 0};
+    pq_item *it = &g_pq[g_pq_in % PQ]; *it = (pq_item){.t = *t, .period = period, .frame = atomic_load(&g_cur_frame), .t_in = CACurrentMediaTime(), .ev_val = ev_val, .snap_v = ss ? g_snap[slot].ev : 0, .sub_v = !ss && !ev_val && on_sub_thread() ? g_fence : 0, .gen = gen, .flags = flags, .vi_hdr = (flags & PRESENT_VI_HDR) != 0, .origin_ll = (flags & PRESENT_ORIGIN_LL) != 0};
     if (crop) memcpy(it->crop, crop, sizeof it->crop);   // The current frame's state is enqueued with the ticket number, rather than reading the mutable window late on the present thread
-    it->origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     uint64_t tk = ++g_pq_in;
     g_pres_tin[tk % PRING] = it->t_in;
     g_pres_frm[tk % PRING] = it->frame;

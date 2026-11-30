@@ -617,6 +617,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the texture is upgraded to render-target use first, as format views are upgraded (`tex_upgrade`; [Integer views for images a shader declares uint or int](#integer-views-for-images-a-shader-declares-uint-or-int)).
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md) (the clear of a 32x80 packaged texture); [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) (a format-converting copy of a 128x128 RGBA8 render target into a packaged RG8 texture, mirrored in Y, as the boat arrives in Rogueport, about frame 10,950: `copy_t2t_draw` declined a destination made without render-target use).
 
+### A usage upgrade invalidates an uploaded texture's cached views
+
+- **Symptom:** early Metal 4 submissions fail with `kIOGPUCommandBufferCallbackErrorPageFault`. `DM_RES_CHECK=1` reports views whose backing textures have left the residency set.
+- **Cause:** the usage-upgrade path in `tex_upgrade` replaced `NvPkg.tex` directly. The package's per-view caches still returned views of the old backing when the descriptor registry refreshed after the upgrade. The deferred release retired the old backing at the fence from the upgrade while later draws and copies still resolved those views.
+- **Fix:** `tex_upgrade` uses `pkg_replace_texture`, the existing replacement path for uploads. It drops both package view caches before changing the backing. The existing serial generation invalidates downstream descriptors, and the existing fence keeps views and the old backing alive for commands already encoded.
+- **Check:** `check_t_upgrade_alias` caches a registered view of an uploaded texture, upgrades its usage and verifies that the cache cannot return the old view for the replacement backing.
+- **Found on:** [SONIC FORCES](../../dm/games/0100111004460000/README.md#found-on-this-game). The Apple M6 faulted during boot. A residency trace matched four released backing textures to views still used by the game.
+
 ### A texture upgrade while a draw binds its arguments ends the pass
 
 - **Symptom:** `CRASH sig=11 addr=0x794` in `-[AGXG16GFamilyRenderContext_mtlnext drawIndexedPrimitives:…]+0x50`, called from `draw_`, right after the log line `texture upgraded to allow format views` (Metal API validation reports nothing first).

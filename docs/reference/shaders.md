@@ -561,6 +561,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` `needle_shaders` uses the container's big-endian whole length at +8, then the little-endian NVN section descriptors: 0x90 bytes immediately before each control section, with control offset, code offset, code length and control length at +0x30. Both regions must fit within that container, and the control/code headers and lengths must agree. Graphics stages come from SPH; headerless compute stages from the control's thread-group dimensions. Each program is paired with the single-stage cover, since its draw-time partner is not recorded by this wrapper. Synthetic fixtures check embedded variants, compute, length mismatches and container boundaries.
 - **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md#shaders), with 0x850-byte control sections. The game note records counts and runtime coverage.
 
+### Needle NVN1 control spans with trailing data
+
+- **Symptom:** the shader split rejects a Needle archive member with `invalid control offset or control length` and leaves out its shaders.
+- **Cause:** the Needle descriptor's +0x3c field gives the stored control span. An NVN1 control header gives its own length at +0x20. The span can include trailing data beyond that section.
+- **Fix:** `needle_shaders` checks that the declared NVN1 control section fits inside the span and that the whole span ends before the separately located code. It passes only the declared control bytes to shader validation and keeps the existing code length and container bounds checks.
+- **Found on:** [SONIC FORCES](../../dm/games/0100111004460000/README.md#shaders). The record at `0x2178` in `wars_patch.cpk/NeedleShader.pac.000` declares a `0x2888`-byte control section and stores it in a `0x2908`-byte span. The code starts at the descriptor's `0x2998` and its length agrees with the control header.
+
 ### Needle containers with NVN2 records
 
 - **Symptom:** `[RED] main NEEDLE @<addr>: invalid control offset or control length at <addr>`, and the split stops on `main`.

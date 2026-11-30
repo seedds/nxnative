@@ -36,3 +36,7 @@ shader_note	The Elder Scrolls V: Skyrim shaders
 # ---- Graphics ----
 # nvnDeviceSetDepthMode selects near zero at boot.
 depth_mode	zero
+
+# Skyrim advances by elapsed time. The display interval paces its frame loop.
+fps_target	60
+present_interval	display

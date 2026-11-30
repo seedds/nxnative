@@ -28,6 +28,16 @@ The base game built with its own 23,133 Mac shaders using a derived profile. Its
 
 In the Mac window, press J for A to open the title menu, select **New**, then acknowledge the controller notice. For the same brief smoke route from a fresh save, use `DM_KEYS=11:A,14:A,17:A`.
 
+## Frame rate
+
+The game initializes its NVN window with present interval 2. The profile uses `present_interval display` and `fps_target 60` to pace the game at one 60 Hz presentation tick per frame. Select **Frame rate → 30 fps** to restore the two-tick cadence. This setting follows the game profile across builds. See [A present interval that is the game's only limit](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode).
+
+On Apple M6 with macOS 27.2.1 and update 1.1.404.0, the opening carriage scene at 1600×900 went from 33.34 ms median frame time (p95 33.76 ms) to 16.67 ms (p95 16.95 ms). These are 300-frame windows from the last seconds of the 85-second runs. Both runs used the same inputs. One-second screenshots of the opening showed a median one-second lead at 60 fps at both ends of the comparison. The update's `iFPSClamp` defaults to zero, and Havok's default `fMaxTime` is 1/60 s.
+
+The same settings on the base game reached 16.66 ms median and 17.08 ms p95 in the opening during a 55-second Mac check. The base and update frame-rate runs had zero missing shaders and zero crashes.
+
+The rebuilt Mac app started at the launcher's 60 fps default and reached the carriage scene with a median of 16.68 ms and a p95 of 17.78 ms (frames 2101–2400). Both packages include the 30 fps launcher option.
+
 ## Found on this game
 
 - [Creation Engine FXP shaders in BSA archives](../../../docs/reference/shaders.md#creation-engine-fxp-shaders-in-bsa-archives). The split finds 23,080 keys in `Data/Skyrim - Shaders.bsa` and 53 in `main`. The archive supplies 24 of the 30 keys requested in the first 15 seconds of the instrumented boot. The executable supplies the other six.

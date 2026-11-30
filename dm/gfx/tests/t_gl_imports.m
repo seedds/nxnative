@@ -12,7 +12,8 @@ module_t *g_mod; int g_nmod;
 struct dm_flags g_flag;
 pthread_key_t g_key18;   // written by hle.c's counter gate for mrs x18, cntpct_el0; in the host it is defined in loader.c (never created here: no gate runs)
 void svc_thread_dump(void) {}
-void dm_vi_layer_size(int *w, int *h) { *w = *h = 0; }
+static int g_test_vi_w, g_test_vi_h;
+void dm_vi_layer_size(int *w, int *h) { *w = g_test_vi_w; *h = g_test_vi_h; }
 void dm_vi_layer_crop(int c[4]) { memset(c, 0, 4 * sizeof *c); }
 int dm_opmode(void) { return 1; }
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -697,6 +698,97 @@ static void test_egl_pbuffer_lifetime(void) {
     assert(destroy_context(d, c1) && destroy_context(d, c2));
     assert(!g_surfaces);
     puts("EGL pbuffers: distinct identities, concurrent threads, BAD_ACCESS and deferred destruction: OK");
+}
+
+static void test_egl_query_surface(void) {
+    EGLDisplay d = (EGLDisplay)&g_egl;
+    EGLBoolean (*query_surface)(EGLDisplay, EGLSurface, EGLint, EGLint *) = import("eglQuerySurface");
+    assert(h_eglGetProcAddress("eglQuerySurface") == (void *)query_surface);
+    EGLSurface (*create_window)(EGLDisplay, EGLConfig, void *, const EGLint *) = import("eglCreateWindowSurface");
+    EGLSurface (*create_pbuffer)(EGLDisplay, EGLConfig, const EGLint *) = import("eglCreatePbufferSurface");
+    EGLBoolean (*destroy_surface)(EGLDisplay, EGLSurface) = import("eglDestroySurface");
+    EGLBoolean (*make_current)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = import("eglMakeCurrent");
+    EGLContext (*create_context)(EGLDisplay, EGLConfig, EGLContext, const EGLint *) = import("eglCreateContext");
+    EGLBoolean (*destroy_context)(EGLDisplay, EGLContext) = import("eglDestroyContext");
+    EGLint (*get_error)(void) = import("eglGetError");
+
+    const EGLint gl_attr[] = {EGL_RENDERABLE_TYPE, EGL_GL_BIT, 0x3038};
+    const EGLint es_attr[] = {EGL_RENDERABLE_TYPE, 0x40, 0x3038};
+    EGLConfig gl_cfg = NULL, es_cfg = NULL;
+    EGLint n = 0, cfg_id = 0, v = 0;
+    assert(h_eglChooseConfig(d, gl_attr, &gl_cfg, 1, &n) && n == 1);
+    assert(h_eglChooseConfig(d, es_attr, &es_cfg, 1, &n) && n == 1);
+
+    // Window surface with default 1280x720 dimensions and GL config.
+    g_test_vi_w = g_test_vi_h = 0;
+    EGLSurface win = create_window(d, gl_cfg, NULL, NULL);
+    assert(win);
+    assert(h_eglGetConfigAttrib(d, gl_cfg, 0x3028, &cfg_id) && cfg_id == 1);
+    assert(query_surface(d, win, 0x3057, &v) && v == 1280);
+    assert(query_surface(d, win, 0x3056, &v) && v == 720);
+    assert(query_surface(d, win, 0x3028, &v) && v == cfg_id);
+    assert(query_surface(d, win, 0x3086, &v) && v == 0x3084);   // RENDER_BUFFER: BACK_BUFFER
+    assert(query_surface(d, win, 0x3093, &v) && v == 0x3095);   // SWAP_BEHAVIOR: BUFFER_DESTROYED
+    assert(query_surface(d, win, 0x3099, &v) && v == 0x309a);   // MULTISAMPLE_RESOLVE: DEFAULT
+    assert(query_surface(d, win, 0x3090, &v) && v == -1);
+    assert(query_surface(d, win, 0x3091, &v) && v == -1);
+    assert(query_surface(d, win, 0x3092, &v) && v == -1);
+    assert(query_surface(d, win, 0x309d, &v) && v == 0x308a);   // GL_COLORSPACE: LINEAR
+    assert(query_surface(d, win, 0x3087, &v) && v == 0x308a);   // VG_COLORSPACE: LINEAR
+    assert(query_surface(d, win, 0x3088, &v) && v == 0x308b);   // VG_ALPHA_FORMAT: NONPRE
+    // EGL 1.5 §3.5.6: pbuffer-only attributes succeed on a window surface without modifying *v.
+    v = 0x1234;
+    assert(query_surface(d, win, 0x3058, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3080, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3081, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3082, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3083, &v) && v == 0x1234);
+    assert(destroy_surface(d, win));
+
+    // Window surface with custom VI layer size and ES config.
+    g_test_vi_w = 1920; g_test_vi_h = 1080;
+    EGLSurface es_win = create_window(d, es_cfg, NULL, NULL);
+    assert(es_win);
+    assert(h_eglGetConfigAttrib(d, es_cfg, 0x3028, &cfg_id) && cfg_id == 2);
+    assert(query_surface(d, es_win, 0x3057, &v) && v == 1920);
+    assert(query_surface(d, es_win, 0x3056, &v) && v == 1080);
+    assert(query_surface(d, es_win, 0x3028, &v) && v == cfg_id);
+
+    // Pbuffer reports its own dimensions and config ID, independent of g_win.
+    const EGLint pb_attr[] = {0x3057, 64, 0x3056, 32, 0x3038};
+    EGLSurface pb = create_pbuffer(d, es_cfg, pb_attr);
+    assert(pb);
+    assert(query_surface(d, pb, 0x3057, &v) && v == 64);
+    assert(query_surface(d, pb, 0x3056, &v) && v == 32);
+    assert(query_surface(d, pb, 0x3028, &v) && v == 2);
+    assert(query_surface(d, pb, 0x3058, &v) && v == EGL_FALSE);
+    assert(query_surface(d, pb, 0x3080, &v) && v == 0x305c);
+    assert(query_surface(d, pb, 0x3081, &v) && v == 0x305c);
+    assert(query_surface(d, pb, 0x3082, &v) && v == EGL_FALSE);
+    assert(query_surface(d, pb, 0x3083, &v) && v == 0);
+
+    // Error paths leave *v untouched and record the EGL 1.5 error.
+    v = 0x5678;
+    assert(!query_surface(d, NULL, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(!query_surface(d, (EGLSurface)(uintptr_t)0xdead, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(!query_surface(d, pb, 0x3057, NULL) && get_error() == 0x300c);
+    assert(!query_surface(d, pb, 0x3999, &v) && get_error() == 0x3004 && v == 0x5678);
+
+    // Destroying a current surface invalidates it for eglQuerySurface immediately.
+    EGLContext ctx = create_context(d, gl_cfg, NULL, NULL);
+    assert(ctx && make_current(d, pb, pb, ctx));
+    assert(destroy_surface(d, pb));
+    assert(!query_surface(d, pb, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(make_current(d, NULL, NULL, NULL));
+    assert(destroy_context(d, ctx));
+    assert(destroy_surface(d, es_win));
+
+    // Restore default 1280x720 window state for later tests.
+    g_test_vi_w = g_test_vi_h = 0;
+    EGLSurface reset_win = create_window(d, gl_cfg, NULL, NULL);
+    assert(reset_win && destroy_surface(d, reset_win));
+    assert(!g_surfaces);
+    puts("EGL eglQuerySurface: window/pbuffer dimensions, config ID, attributes and error codes: OK");
 }
 
 static void test_egl_client_api(void) {
@@ -2447,6 +2539,7 @@ int main(int argc, char **argv) {
     test_sampler_objects(!cpu);
     test_extension_names_and_egl();
     test_egl_pbuffer_lifetime();
+    test_egl_query_surface();
     test_egl_client_api();
     test_shared_buffer_lifetime();
     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }

@@ -4321,6 +4321,7 @@ enum { EGL_SURF_WINDOW = 1, EGL_SURF_PBUFFER = 2 };
 typedef struct egl_surface {
     EGLSurface handle;
     int kind, destroyed;
+    EGLint config_id;
     uint32_t w, h;
     struct egl_surface *next;
 } egl_surface;
@@ -4425,11 +4426,12 @@ static egl_surface *surface_find(EGLSurface handle) {
         if (s->handle == handle && !s->destroyed) return s;
     return NULL;
 }
-static egl_surface *surface_new(int kind, uint32_t w, uint32_t h) {
+static egl_surface *surface_new(int kind, EGLConfig cfg, uint32_t w, uint32_t h) {
     static uintptr_t next_surface = 3;
     egl_surface *s = zalloc(sizeof *s);
     s->handle = (EGLSurface)next_surface++;
     s->kind = kind;
+    s->config_id = cfg == es_config ? 2 : 1;
     s->w = w; s->h = h;
     s->next = g_surfaces; g_surfaces = s;
     return s;
@@ -4505,7 +4507,7 @@ EGL(eglDestroyContext, EGLBoolean, EGLDisplay d, EGLContext handle) {
     return EGL_TRUE;
 }
 EGL(eglCreatePbufferSurface, EGLSurface, EGLDisplay d, EGLConfig cfg, const EGLint *attr) {
-    (void)d; (void)cfg;
+    (void)d;
     EGLint w = 0, h = 0;
     for (int i = 0; attr && i < 64 && attr[i] != 0x3038; i += 2) {
         if (attr[i] == 0x3057) w = attr[i + 1];        // EGL_WIDTH
@@ -4513,7 +4515,7 @@ EGL(eglCreatePbufferSurface, EGLSurface, EGLDisplay d, EGLConfig cfg, const EGLi
     }
     if (w < 0 || h < 0) { t_egl_error = 0x300c; return NULL; }   // BAD_PARAMETER
     RED1("eglCreatePbufferSurface: drawing into it is not implemented");
-    return surface_new(EGL_SURF_PBUFFER, (uint32_t)w, (uint32_t)h)->handle;
+    return surface_new(EGL_SURF_PBUFFER, cfg, (uint32_t)w, (uint32_t)h)->handle;
 }
 EGL(eglCreateContext, EGLContext, EGLDisplay d, EGLConfig cfg, EGLContext share, const EGLint *attr) {
     (void)d;
@@ -4552,13 +4554,41 @@ EGL(eglCreateContext, EGLContext, EGLDisplay d, EGLConfig cfg, EGLContext share,
     return c->handle;
 }
 EGL(eglCreateWindowSurface, EGLSurface, EGLDisplay d, EGLConfig cfg, void *win, const EGLint *attr) {
-    (void)d; (void)cfg; (void)win; (void)attr; dev_init();
+    (void)d; (void)win; (void)attr; dev_init();
     int w, h; dm_vi_layer_size(&w, &h); if (w <= 0 || h <= 0) { w = 1280; h = 720; }
     if (P.open) pass_end();
     if (g_win.made && (g_win.w != (uint32_t)w || g_win.h != (uint32_t)h)) g_win.made = 0;
     if (!g_win.made) win_make(w, h);
     g_egl.surface = 1;
-    return surface_new(EGL_SURF_WINDOW, (uint32_t)w, (uint32_t)h)->handle;
+    return surface_new(EGL_SURF_WINDOW, cfg, (uint32_t)w, (uint32_t)h)->handle;
+}
+// Query tracked EGL surface attributes (EGL 1.5 §3.5.6): window dimensions follow g_win, pbuffers report their own.
+EGL(eglQuerySurface, EGLBoolean, EGLDisplay d, EGLSurface handle, EGLint attr, EGLint *v) {
+    (void)d;
+    egl_surface *s = surface_find(handle);
+    if (!s) { t_egl_error = 0x300d; return EGL_FALSE; }   // BAD_SURFACE
+    if (!v) { t_egl_error = 0x300c; return EGL_FALSE; }   // BAD_PARAMETER
+    uint32_t w = s->kind == EGL_SURF_WINDOW && g_win.made ? g_win.w : s->w;
+    uint32_t h = s->kind == EGL_SURF_WINDOW && g_win.made ? g_win.h : s->h;
+    switch (attr) {
+        case 0x3057: *v = (EGLint)w; return EGL_TRUE;   // WIDTH
+        case 0x3056: *v = (EGLint)h; return EGL_TRUE;   // HEIGHT
+        case 0x3028: *v = s->config_id; return EGL_TRUE;   // CONFIG_ID
+        case 0x3086: *v = 0x3084; return EGL_TRUE;   // RENDER_BUFFER: BACK_BUFFER
+        case 0x3093: *v = 0x3095; return EGL_TRUE;   // SWAP_BEHAVIOR: BUFFER_DESTROYED
+        case 0x3099: *v = 0x309a; return EGL_TRUE;   // MULTISAMPLE_RESOLVE: DEFAULT
+        case 0x3090: case 0x3091: case 0x3092: *v = -1; return EGL_TRUE;   // HORIZONTAL/VERTICAL_RESOLUTION, PIXEL_ASPECT_RATIO: UNKNOWN
+        case 0x3058: if (s->kind == EGL_SURF_PBUFFER) *v = EGL_FALSE; return EGL_TRUE;   // LARGEST_PBUFFER
+        case 0x3080: case 0x3081: if (s->kind == EGL_SURF_PBUFFER) *v = 0x305c; return EGL_TRUE;   // TEXTURE_FORMAT, TEXTURE_TARGET: NO_TEXTURE
+        case 0x3082: if (s->kind == EGL_SURF_PBUFFER) *v = EGL_FALSE; return EGL_TRUE;   // MIPMAP_TEXTURE
+        case 0x3083: if (s->kind == EGL_SURF_PBUFFER) *v = 0; return EGL_TRUE;   // MIPMAP_LEVEL
+        case 0x3087: case 0x309d: *v = 0x308a; return EGL_TRUE;   // VG_COLORSPACE, GL_COLORSPACE: LINEAR
+        case 0x3088: *v = 0x308b; return EGL_TRUE;   // VG_ALPHA_FORMAT: NONPRE
+        default:
+            RED1("eglQuerySurface(%#x) not implemented", attr);
+            t_egl_error = 0x3004;   // BAD_ATTRIBUTE
+            return EGL_FALSE;
+    }
 }
 EGL(eglDestroySurface, EGLBoolean, EGLDisplay d, EGLSurface handle) {
     (void)d;

@@ -124,7 +124,7 @@ int main(void) {
         unsetenv("DM_ROOT"); setenv("DM_SYSTEM_DIR", sys, 1);   // works with DM_SYSTEM_DIR alone (as on iOS, where DM_ROOT is unset)
         uint8_t dump[540]; memset(dump, 0, sizeof dump);
         static const uint8_t head[] = {0x04, 0x11, 0x22, 0xBF, 0x33, 0x44, 0x55, 0x66, 0x44, 0x48, 0x0F, 0xE0, 0xF1, 0x10, 0xFF, 0xEE, 0xA5, 0x01, 0x02};
-        static const uint8_t model[] = {0x01, 0x00, 0x00, 0x00, 0x03, 0x4B, 0x09, 0x02};
+        static const uint8_t model[] = {0x01, 0x00, 0x00, 0x01, 0x03, 0x4B, 0x09, 0x02};   // character 0x0100, variant 0, figure type 1 (card), model 0x034B, series 9 (The Legend of Zelda)
         memcpy(dump, head, sizeof head); memcpy(dump + 0x54, model, sizeof model);
         snprintf(path, sizeof path, "%s/Link.bin", root);
         FILE *f = fopen(path, "wb"); fwrite(dump, 1, sizeof dump, f); fclose(f);
@@ -145,7 +145,7 @@ int main(void) {
         CHECK(tag_info(out, &h) == RES_OK && !memcmp(out, "\x04\x11\x22\x33\x44\x55\x66", 7) && out[0x0A] == 7 && out[0x20] == 1 && out[0x24] == 2, "tag info: the 7-byte UID without its check byte, NFC-A type 2");
         CHECK(mount(&h, 0, 3) == RES_OK && device_state(&h) == NFP_STATE_MOUNTED, "mount");
         CHECK(dm_amiibo_scan(path) == -1, "scanning while mounted is refused without corrupting the active tag");
-        CHECK(model_info(out, &h) == RES_OK && !memcmp(out, "\x01\x00\x00\x00\x4B\x03\x09", 7), "model info: the model number in host byte order");
+        CHECK(model_info(out, &h) == RES_OK && !memcmp(out, "\x01\x00\x00\x09\x4B\x03\x01", 7), "model info: the series at +3, the model number in host byte order at +4, the figure type at +6");
         CHECK(common(out, &h) == RES_OK && out[4] == 0x02 && out[5] == 0x01 && out[8] == 0xD8, "common info: the write counter and the application area size");
         CHECK(reg(out, &h) == RES_OK && !strcmp((char *)out + 0x5C, "nxnative"), "register info: the host's owner");
         CHECK(open_area(&h, 0x1019C800) == NFP_RES_AREA_NOT_CREATED, "a fresh amiibo has no application area");

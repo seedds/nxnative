@@ -8,6 +8,7 @@
 
 module_t *g_mod;
 int g_nmod;
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }

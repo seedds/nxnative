@@ -7,6 +7,7 @@
 // Unused host facilities referenced by the real clock and entropy code.
 module_t *g_mod;
 int g_nmod;
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
 void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
 int dm_sdk_ounce(void) { return 1; }
 void crash_watch_frame(void) {}

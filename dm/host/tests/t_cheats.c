@@ -22,6 +22,7 @@
 // the loader's module table (loader.c allocates it from the NSO list and the NRO manifest), here a fixed array: "main"
 // and the second modules "sdk" and "sdk2"
 static module_t mods[3]; module_t *g_mod = mods; int g_nmod;
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
 __thread _Atomic int dm_host_work;
 void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
 void *guest_sym(const char *name) { (void)name; return NULL; }

@@ -643,6 +643,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Program code:** on Switch every subprogram is one whole NVN program. Its code is a 0x60-byte header of four `i32 ×6` arrays indexed by NVN stage (0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute): an unused / scratch size, the block offset from +0x60 (−1 = no stage), the control size and the code size. Each block is the control section followed by the code area. The vertex and fragment stages of one program form a pair.
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md): 209 `Shader` objects in 188 bundles plus the engine files, 9,269 stage shaders (4,634 vertex / pixel pairs and one geometry shader), no compute shaders.
 
+### Stripped Unity 2020.1 shader types
+
+- **Symptom:** The shader split stops with `[RED] Data/Resources/unity default resources: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow`.
+- **Cause:** The stripped Unity 2020.1.17f1 objects have type hashes `31c1d774d30883c78dfe966a3fc76e7e` (Shader) and `3560e48193e55f4b8f8a36657cb38b7f` (ComputeShader). No bundle supplies those trees.
+- **Fix:** Register the layouts by class and type hash in `unityfs.py`. The Shader layout adds conservative raster state and buffer binding array sizes to the 2019.4 layout. The ComputeShader layout has one `validKeywords` list per kernel parent in place of the two keyword lists in 2020.3. The hashes, all 1,499 Shader nodes and all 136 ComputeShader nodes match the release dump, including alignment flags. [AssetRipper's Unity 2020.1.17f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/2020.1.17f1.dump)
+- **Found on:** [Danganronpa: Trigger Happy Havoc Anniversary Edition](../../dm/games/0100812014172000/README.md). All 179 stripped Shader objects and four ComputeShader objects read to their exact ends.
+
 ### Unity compute kernels with no code
 
 - **Symptom:** `[RED] 1 file(s) could not be read, their shaders are left out (first: Data/resources.assets: error: unpack_from requires a buffer of at least 96 bytes for unpacking 96 bytes at offset 0 (actual buffer size is 0))` from the shader split, and the game's built-in shaders in that file missing at run time.

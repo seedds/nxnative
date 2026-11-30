@@ -251,6 +251,34 @@ class Regress(unittest.TestCase):
             self.assertIsNone(r['hang_at_s'])
             self.assertGreaterEqual(r['max_frame'], 1200)
 
+    def test_shots_count_from_the_first_frame(self):   # GitHub issue #3513: a cold start prepares pipelines for minutes before frame 1
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            now = [0.0]; log = Path(td) / 'log.txt'; ctl = Path(td) / 'ctl'; frames = Path(td) / 'frames.tsv'
+            child = NS(pid=4242, returncode=0, poll=lambda: 0 if now[0] >= 20 else None, send_signal=lambda _: None, wait=lambda _: None)
+            cafe = NS(poll=lambda: 0)
+            first_shot = []
+
+            def popen(cmd, **kw):
+                return cafe if cmd[0] == 'caffeinate' else child
+
+            def sleep(secs):
+                now[0] += secs
+                if now[0] >= 10 and not frames.exists():   # frame 1 ten seconds in, as after a cold pipeline prepare
+                    frames.write_text('frame\tname\tvalue\n100\t@t_s\t10.0\n')
+                if not first_shot and ctl.exists() and 'shot ' in ctl.read_text(): first_shot.append(now[0])
+            for name, value in (('check_disk', None), ('wait_idle', True), ('take_lock', None), ('footprint', None), ('hang_evidence', None)):
+                stack.enter_context(patch.object(regress, name, return_value=value))
+            stack.enter_context(patch.object(regress.subprocess, 'Popen', side_effect=popen))
+            stack.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: now[0]))
+            stack.enter_context(patch.object(regress.time, 'sleep', side_effect=sleep))
+            r = regress.run_watched(['host'], {}, Path(td), log, NS(min_free_gb=0, wait_idle=0, lock=None), limit=12, hang=30,
+                                    kind='nvn', what='synthetic', shots=[1], frames=frames)
+            self.assertEqual(len(first_shot), 1, 'the shot was never requested')
+            self.assertGreaterEqual(first_shot[0], 11.0, 'a shot timed from the process start, not from the first frame')
+            self.assertIn('shot_1s.png', ctl.read_text())
+            self.assertGreaterEqual(r['wall'], 13.0, 'the run stopped on its cap, charging the cold start to the play time')
+            self.assertEqual(r['frame_at'](0), 100, 'a reach deadline charged for the time before the first frame')
+
     def test_routes(self):   # every profile's smoke.tsv reads
         for f in (REPO / 'dm/games').glob('*/smoke.tsv'):
             r = regress.read_route(f)

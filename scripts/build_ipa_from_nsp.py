@@ -41,6 +41,7 @@ import romfs as rfs
 import romfs_image
 from tool_inputs import python_tool_files, shader_split_files
 import feral_defaults
+import kt_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
 import nso   # the code module loader: nso.Error is a damaged module (its file cut short or not what its header says)
@@ -1697,26 +1698,30 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
 
 def packed_romfs(repo, game, app):
     source = rfs.source(game)
-    rules = repo / 'dm/games' / f'{app:016X}' / 'feral_defaults.tsv'
-    if not rules.is_file():
+    profile = repo / 'dm/games' / f'{app:016X}'
+    for name, adapter in (('feral_defaults.tsv', feral_defaults), ('kt_defaults.tsv', kt_defaults)):
+        rules = profile / name
+        if rules.is_file():
+            break
+    else:
         return source
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
     settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
     dst = game / 'RomFS.defaults.img'
     stamp = dst.with_suffix('.key')
     source_id = romfs_image.file_identity(source)
-    inputs = fingerprint(source_id, ('files', [rules, Path(feral_defaults.__file__), Path(romfs_image.__file__)]))
+    inputs = fingerprint(source_id, ('files', [rules, Path(adapter.__file__), Path(romfs_image.__file__)]))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
     try:
         image = rfs.Image(source)
-        key = image.find(feral_defaults.PATH)
+        key = image.find(adapter.PATH)
         if image.entry(key)[-2:] != (1, 0):
             raise ValueError('the game specification is not an intact file')
-        data = (source / feral_defaults.PATH).read_bytes()
-        updated = feral_defaults.apply(data, settings)
+        data = (source / adapter.PATH).read_bytes()
+        updated = adapter.apply(data, settings)
     except (FileNotFoundError, ValueError) as error:
-        say(f'[RED] Cannot set native defaults in {feral_defaults.PATH} ({error}). Using the original game image.')
+        say(f'[RED] Cannot set native defaults in {adapter.PATH} ({error}). Using the original game image.')
         return source
     if updated == data:
         return source
@@ -1728,7 +1733,7 @@ def packed_romfs(repo, game, app):
         romfs_image.replace_file(rfs.Image(staged), key, updated)
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
-    say(f'game defaults: applied {len(settings)} native settings in {feral_defaults.PATH}')
+    say(f'game defaults: applied {len(settings)} native settings in {adapter.PATH}')
     return rfs.Path(dst)
 
 

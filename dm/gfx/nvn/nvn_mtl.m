@@ -24585,7 +24585,7 @@ static void sub_cut(void) { sub_cut_(0); }
 // stored and loaded for nothing (DM_NVN_CUT=0, or above DM_NVN_PASS_SPLIT)
 static uint64_t g_pass_splits, g_split_pass; static int g_split_n;   // g_split_n: splits of the pass g_split_pass so far
 static int pass_split_draws(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT"); v = e ? atoi(e) : 256; } return v; }
-static int pass_split_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT_MAX"); v = e ? atoi(e) : 2; } return v; }   // per NVN pass: each split stores and loads its attachments
+static int pass_split_max(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_PASS_SPLIT_MAX"); v = e ? atoi(e) : DM_GAME_PASS_SPLIT_MAX; } return v; }   // per NVN pass: each split stores and loads its attachments (default the profile's pass_split_max, else 2; 0 = no limit)
 static void pass_split_try(void) {
     int n = pass_split_draws();
     if (n <= 0 || !g_enc || g_stat_draw - g_cut_draw0 < (uint64_t)n || rx_inflight() > 0 || !sub_cut_ready()) return;

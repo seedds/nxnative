@@ -36,3 +36,13 @@ sys_resource	0x0
 # ---- Shader split (shader_split.py) ----
 shader_groups	/Shader/=shader /Effect/=effect /UI/=layout
 shader_note	Donkey Kong Bananza shaders
+
+# ---- Graphics ----
+# Metal encoding on its own thread on the Mac (nvn_rec.h rec_on; DM_NVN_ENC_THREAD overrides): 2026-11-30, M1 Max, upstream 40cb5847, checkpoint route (~24-26k draws, 2 runs each):
+# sub_cpu_p50 14.90 -> 10.81 ms (0.62 -> 0.45 us/draw), 49.85 -> 56.75 fps
+enc_thread	on
+# Draw passes ordered by the game's own barriers (nvn_mtl.m barrier_game; DM_NVN_BARRIER=full overrides) and at most 1 split of one long render pass (nvn_mtl.m pass_split_try;
+# DM_NVN_PASS_SPLIT_MAX overrides): with enc_thread on, 2026-11-30 M1 Max checkpoint route (~26.2k draws, 2 runs each): GPU p50 12.04 -> 10.25 ms, GPU p95 13.78 -> 12.24 ms,
+# frame p50 17.57 -> 16.66 ms, frame p99 19.07 -> 17.90 ms, shown p99 33.33 -> 16.67 ms, 56.75 -> 59.95 fps; lighter live save (~8.5k draws, 2 runs): 60.0 fps, frame p99 16.94 ms, shown max 16.67 ms
+draw_barriers	game
+pass_split_max	1

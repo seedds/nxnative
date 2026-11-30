@@ -902,6 +902,37 @@ int main(void) {
         snprintf(b, sizeof b, "  two failed probes from 6 ticks give the hold-6 ratio %.2f (%d probes) and it decides (%.2f)", r.ratio_at[2][6], r.ratio_n[2][6], nvn_fgpu_ratio(&r));
         check(r.ratio_n[2][6] >= FSTEP_GPU_FAILS && r.ratio_at[2][6] > 1.9 && r.ratio_at[2][6] < 2.1 && nvn_fgpu_ratio(&r) > 1.9, b);
     }
+    {   // A failed probe from hold 2 must return at most to hold 2 (pk clamp), never jump 2 → 1 → 3 on a cold GPU or spike during the probe
+        sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 30, 1.4, 1, 3, 0);
+        m.slow = 1;
+        for (int i = 0; i < 400 && !m.s.probe; i++) run(&m, 1, 1.4, 1, 3, 0);
+        int probed = m.s.probe == 1 && m.s.k == 1;
+        run(&m, FSTEP_GRACE + 3, 2.4, 1, 3, 0);
+        snprintf(b, sizeof b, "failed probe from hold 2 with 2.4-vsync frames returns to hold 2, not 3 (k %d, failed %llu)", m.s.k, (unsigned long long)m.s.failed);
+        check(probed && m.s.k == 2 && m.s.failed >= 1, b);
+    }
+    {   // Ramp renewal via GPU time falling while cost stays pinned near shown, with a periodic single-frame spike resisted by the median
+        sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 30, 1.4, 1, 3, 0);
+        m.slow = 1; m.s.ramp = 1;
+        for (int i = 0; i < 400 && !m.s.probe; i++) run(&m, 1, 1.4, 1, 3, 0);
+        int probed = m.s.probe == 1 && m.s.k == 1;
+        for (int i = 0; i < FSTEP_GRACE; i++) {
+            m.s.gpu_on = 1;
+            m.s.gpu = i < FSTEP_GRACE / 2 ? 1.5 : (i == FSTEP_GRACE - 2 ? 2.5 : 1.2);   // one spike in second half, median still drops 1.5 → 1.2
+            run(&m, 1, 1.5, 1, 3, 0);   // cost pinned flat at 1.5
+        }
+        snprintf(b, sizeof b, "ramp probe renews grace when GPU median drops despite flat cost and spike (k %d, grace %d)", m.s.k, m.s.grace);
+        check(probed && m.s.k == 1 && m.s.probe == 1 && m.s.grace == FSTEP_GRACE, b);
+    }
+    {   // Stale learned ratio near 1 is cleared when a later non-probe step-up observed entry <= kmin and GPU jumped by >= FSTEP_GPU_SLOW at hold 2
+        nvn_fgpu g = {0}; nvn_fstep s = {0}; s.k = 1;
+        for (int i = 0; i < 40; i++) nvn_fstep_gpu_slowed(&g, 0.85, &s, 1);
+        g.ratio_at[1][2] = 0.99; g.ratio_n[1][2] = FSTEP_GPU_FAILS;
+        s.k = 2; int sl = 0;
+        for (int i = 0; i < FSTEP_GPU_N; i++) sl = nvn_fstep_gpu_slowed(&g, 1.5, &s, 1);
+        snprintf(b, sizeof b, "stale ratio near 1 cleared after clean kmin entry and >= 1.3× jump at hold 2 (ratio %.2f, slow %d)", g.ratio_at[1][2], sl);
+        check(g.ratio_at[1][2] == 0 && g.ratio_n[1][2] == 0 && sl == 1, b);
+    }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;
 }

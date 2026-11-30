@@ -3413,11 +3413,18 @@ static void fstep_tick(const win_t *o, int c) {
     // Lateness is then what the screen shows: the on-screen interval of the frame 8 presents back against its hold (pres_expect_ms), late by a quarter or dropped
     // A game that is slower than its hold frame after frame (not a few long frames: 12 of the last 16 started late) is late too, though the screen misses only every few frames:
     // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30
+    // A hold change at present P takes effect on present P itself (g_hold_ring[P]), so the first on-screen interval of the new hold is P → P + 1 (pn = P + 1, read 8 presents later).
+    // Before pn reaches k_since, the interval 8 presents back belongs to the previous hold: reading hold-1 late frames after a step to hold 2 (or a failed probe) immediately cascaded
+    // 2 → 3 even when hold 2 was on time. Treat pre-step intervals as on time until the new hold's first frame reaches the screen.
     if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1);
-        if (a < 0) g_fs.screen = 2; else if (a > 0 && b > 0) g_fs.screen = (a - b) * 1e3 > 1.25 * pres_expect_ms(pn) ? 2 : 1;
-        static uint16_t slow_bits; static int slow_k; int k = g_fs.k ? g_fs.k : kmin;
-        if (k != slow_k) { slow_k = k; slow_bits = 0; }   // judged against the hold in force, not the frames before a step
+        static uint16_t slow_bits; static int slow_k; static uint64_t k_since; int k = g_fs.k ? g_fs.k : kmin;
+        if (k != slow_k) { if (slow_k) k_since = o->presents; slow_k = k; slow_bits = 0; }   // judged against the hold in force, not the frames before a step
+        uint64_t pn = o->presents - 8;
+        if (pn < k_since) g_fs.screen = 1;
+        else {
+            double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1);
+            if (a < 0) g_fs.screen = 2; else if (a > 0 && b > 0) g_fs.screen = (a - b) * 1e3 > 1.25 * pres_expect_ms(pn) ? 2 : 1;
+        }
         slow_bits = (uint16_t)(slow_bits << 1 | (shown > k + FSTEP_LATE * kv));
         if (__builtin_popcount(slow_bits) >= 12) g_fs.screen = 2;
     }

@@ -811,6 +811,59 @@ class Programs(Base):
         pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
         self.assertFalse((self.out() / 'romfs_programs').exists())   # a sibling of an earlier pack goes
 
+    def test_sidecar_cleanup_and_sibling_pruning_happen_only_on_success(self):
+        write_nup(self.path, edition())
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        out = self.out()
+        # Seed offline HTML through the real NSP helper and extract.key.
+        repo = self.dir / 'repo'; (repo / 'dm/tools/nx_extract').mkdir(parents=True)
+        (repo / 'dm/tools/nx_extract/Program.cs').write_text('// stub\n')
+        (repo / 'dm/tools/nx_extract/nx_extract.csproj').write_text('<Project/>\n')
+        base_nsp = self.dir / 'base.nsp'; base_nsp.write_bytes(b'nsp')
+        def fake_nx(cmd, log, **kw):
+            target = Path(cmd[4]); (target / 'html0').mkdir(parents=True); (target / 'html0/page.html').write_text('nsp page')
+        out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(nsp, 'run', fake_nx), mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            nsp.extract_html(self.dir / 'nx_extract', self.dir / 'prod.keys', out, base_nsp, None, self.dir, app, repo)
+        (out / 'extract.key').write_text('nsp-key\n')
+        progs = out / 'romfs_programs'; progs.mkdir()
+        (progs / '9.img').write_bytes(b'stale sibling')
+        (progs / 'stray_dir').mkdir(); (progs / 'stray_dir/junk').write_text('junk')
+        (progs / '0.img.stale').write_text('unrelated suffix')
+        (progs / '0.img.formats').write_text('0 0\n')
+        outside = self.dir / 'outside'; outside.mkdir(); (outside / 'keep.txt').write_text('do not delete')
+        (progs / 'link_out').symlink_to(outside)
+
+        # Preflight rejection keeps the original key and all sidecars intact.
+        with self.assertRaises(pack_nup.Error):
+            pack_nup.pack_version(n, base, base, app + 0x2000, out, say=lambda s: None)
+        self.assertTrue((out / 'extract.key').is_file())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        self.assertTrue((progs / '9.img').is_file())
+
+        # Forced last-output failure (control) clears extract.key but leaves old sidecars intact until retry succeeds.
+        with mock.patch.object(pack_nup, 'control', side_effect=OSError('disk full')), self.assertRaises(OSError):
+            pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertFalse((out / 'extract.key').exists())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        self.assertTrue((progs / '9.img').is_file())
+
+        # Successful retry removes NSP HTML/key and obsolete/stray romfs_programs entries while keeping valid sibling image + stamps and link target.
+        pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertFalse((out / 'html').exists())
+        self.assertFalse((out / 'html.key').exists())
+        self.assertEqual({p.name for p in progs.iterdir()}, {'0.img', '0.img.inputs.json', '0.img.formats'})
+        self.assertEqual((outside / 'keep.txt').read_text(), 'do not delete')
+
+        # Repeat NUP-to-NUP preserves valid siblings and reuses unchanged images.
+        before = (progs / '0.img').stat().st_mtime_ns
+        how = pack_nup.pack_version(n, base, base, app, out, say=lambda s: None)
+        self.assertEqual(how, 'kept')
+        self.assertEqual({p.name for p in progs.iterdir()}, {'0.img', '0.img.inputs.json', '0.img.formats'})
+        self.assertEqual((progs / '0.img').stat().st_mtime_ns, before)
+
     def test_refusals(self):
         other = edition(nacp=program_nacp(owner=0x0100F00000020000))
         two = edition() + [(0, S2, 0, {'exefs': {'main': b'x', 'main.npdm': npdm(S2)}, 'romfs': {'a': b'a'}}, b'')]

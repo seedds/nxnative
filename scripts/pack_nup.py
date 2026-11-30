@@ -499,28 +499,35 @@ def romfs_of(k, base):   # the RomFS folder a version runs with: its own, or the
 PROGRAMS = 'romfs_programs'   # beside a version's RomFS.img: <index>.img, the RomFS of each other program of the application (the host's MountRom by program index, hle_fs.c)
 
 
+def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
+    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+    else: path.unlink(missing_ok=True)
+
+
 def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
     """One version (the base package, or an update package) → out/ExeFS, out/RomFS.img and its control data, and out/romfs_programs/<index>.img for each other program of the
     application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say."""
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
-    kf = out / 'extract.key'   # not nx_extract's output: an NSP build of this version extracts it again
-    if kf.is_dir() and not kf.is_symlink(): shutil.rmtree(kf)
-    else: kf.unlink(missing_ok=True)
+    _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
     how = pack(n, d, out / 'RomFS.img', say, step)
     others = {f'{idx}.img': sd for idx, sd in sibling_romfs(n, k).items()}
     progs = out / PROGRAMS
-    if progs.is_dir():
-        for f in progs.iterdir():
-            if not any(f.name == w or f.name.startswith(w + '.') for w in others): f.unlink()   # an image and the files beside it (its stamp, the NSP script's format check)
-        if not others: progs.rmdir()
     for name, sd in others.items():
         say(f'program {name.removesuffix(".img")} of the application ({n.siblings[int(name.removesuffix(".img"))][0]:016X}): its RomFS → {PROGRAMS}/{name}')
         pack(n, sd, progs / name, say, step)
     control(k, out, app_package(n) if base is None else None, base, say=say if note is None else note)
+    _remove_entry(out / 'html')
+    _remove_entry(out / 'html.key')
+    if not others:
+        _remove_entry(progs)
+    elif progs.is_dir() and not progs.is_symlink():
+        keep = {entry for w in others for entry in (w, w + '.inputs.json', w + '.formats')}
+        for f in progs.iterdir():
+            if f.name not in keep: _remove_entry(f)
     return how
 
 

@@ -44,6 +44,9 @@ static void require_submit_lock(void) {
     if(!result)pthread_mutex_unlock(&g_sub_mu);
 }
 
+// program_track_device is a static of hle_nvn.c outside the regions inserted below. A builder path only clears a program's device here, which this fixture does not model.
+static void program_track_device(const NVNprogram *program, const NVNdevice *device) { (void)program; (void)device; }
+
 static NVNboolean h_nvnProgramInitialize(NVNprogram *program,NVNdevice *device) {
     initialized++;device_seen=device;
     if(!init_result)return 0;

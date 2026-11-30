@@ -82,7 +82,7 @@ class Image:
     def children(self, k):
         a, b, _, _, t, _ = self.entry(k)
         if t: raise NotADirectoryError(self.path)
-        return [(_os.fsdecode(self.name(j)), j) for j in range(a, a + b)]
+        return ((_os.fsdecode(self.name(j)), j) for j in range(a, a + b))
 
 
 @functools.lru_cache(maxsize=8)

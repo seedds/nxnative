@@ -221,6 +221,37 @@ class PackReuse(unittest.TestCase):
         self.assert_reused()
         self.assertEqual((partial / 'leave').read_text(), 'untouched')
 
+    def test_packed_shader_library_eligibility_short_circuits_and_reuses(self):
+        lib = self.tmp / 'cache/b-0123456789ab'
+        img = Path(pack_app.shader_lib.image_of(lib))
+        img.parent.mkdir(parents=True, exist_ok=True)
+        for label, contents, want in (
+            ('empty', {}, []),
+            ('metadata-only', {'inputs.tsv': b'stamp', '_b_build.json': b'{}', 'k_b.json': b'{}', 'k_b.metal': b'src'}, []),
+            ('hidden-and-temp-metallibs', {'.hidden_b.metallib': b'x', 'k.tmp-1_b.metallib': b'x', 'k_b.metallib.tmp': b'x'}, []),
+            ('variant-only', {'a' * 16 + '_bp.metallib': b'pulling', 'inputs.tsv': b'stamp'}, [img]),
+        ):
+            with self.subTest(case=label):
+                pack_app.shader_lib.write(contents, str(img))
+                self.assertEqual(pack_app.msl_inputs(str(lib)), want)
+        self.assertFalse(pack_app.shader_lib.has_library(str(lib)))   # variant-only still differs from has_library (*_b.metallib)
+        full = {f'{i:04x}_b.metallib': b'lib' for i in range(64)}
+        full['inputs.tsv'] = b'stamp'
+        pack_app.shader_lib.write(full, str(img))
+        self.assertEqual(pack_app.msl_inputs(str(lib)), [img])
+        self.assertTrue(pack_app.shader_lib.has_library(str(lib)))
+        # Verify short-circuit: after the image index is cached, has_app_library decodes only the first matching entry.
+        orig_name, seen_names = pack_app.rfs.Image.name, []
+        with mock.patch.object(pack_app.rfs.Image, 'name', lambda image_self, k: (seen_names.append(k), orig_name(image_self, k))[1]):
+            self.assertEqual(pack_app.msl_inputs(str(lib)), [img])
+        self.assertEqual(len(seen_names), 1)
+        # Repeat Mac pack reuses the packed image, and a real content change invalidates reuse.
+        self.args.msl = str(lib)
+        self.pack(); self.assert_reused()
+        full['0000_b.metallib'] = b'changed library'
+        pack_app.shader_lib.write(full, str(img))
+        self.assert_repacked(); self.assert_reused()
+
     def test_source_identity_invalidates_reuse_and_matches_metadata(self):
         # Same selected runtime files, different checkout provenance: the cache
         # must not keep an earlier DMCommit, including clean/dirty/no-git changes.

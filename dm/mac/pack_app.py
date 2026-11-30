@@ -296,7 +296,7 @@ def is_chain_library(msl): return shader_lib.name_of(msl).startswith('b-')   # n
 
 def msl_inputs(msl):
     """The input files of the shader libraries, which the reuse key follows: the library's one file, or the folder's files that go in. [] when no library is among them"""
-    if is_chain_library(msl) and str(shader_lib.view(msl)).endswith('.img'): return [Path(shader_lib.image_of(msl))] if any(n.endswith('.metallib') for n in shader_lib.app_files(msl)) else []
+    if is_chain_library(msl) and str(shader_lib.view(msl)).endswith('.img'): return [Path(shader_lib.image_of(msl))] if shader_lib.has_app_library(msl) else []
     files = sorted(p for pat in MSL_FILES for p in Path(msl).glob(pat) if p.is_file() and p.name != '_b_build.json' and not detritus(p.name))
     return files if any(p.suffix == '.metallib' for p in files) else []
 

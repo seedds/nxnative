@@ -48,6 +48,15 @@ class ReadImage(unittest.TestCase):
         with romfs.open(self.root / 'output', 'wb') as f: f.write(b'normal output')
         self.assertEqual((self.root / 'output').read_bytes(), b'normal output')
 
+    def test_image_children_is_lazy_and_validates_directory_eagerly(self):
+        img = romfs.Image(self.image)
+        children = img.children(0)
+        self.assertIs(iter(children), children)
+        first = next(children)
+        self.assertEqual(first[0], 'a')
+        self.assertEqual([name for name, _ in img.children(0)], ['a', 'data'])
+        with self.assertRaises(NotADirectoryError): img.children(img.find('a'))
+
     def test_scan_reuses_descriptors_and_closes_the_backing_on_error(self):
         with patch.object(romfs._os, 'dup', wraps=romfs._os.dup) as duplicate:
             with self.assertRaisesRegex(RuntimeError, 'stop scan'), romfs.reuse_descriptors([self.image]):

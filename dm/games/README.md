@@ -85,6 +85,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Bloodstained: Curse of the Moon](01004B800AF5A000/README.md) | `01004B800AF5A000` | 1.1.1 | 4.5.0 | Inti Creates' engine | NVN | — |
 | [Bloodstained: Curse of the Moon 2](01004680124E6000/README.md) | `01004680124E6000` | 1.3.2 | 10.6.0 | Inti Creates' engine | NVN | — |
 | [Bloodstained: Ritual of the Night](0100BF500207C000/README.md) | `0100BF500207C000` | 1.60 | 7.6.0 | Unreal Engine 4, CRIWARE | NVN | 60 fps target |
+| [Bluey's Happy Snaps](01005970258FE000/README.md) | `01005970258FE000` | 1.0.6 | 20.5.17 | Unreal Engine 5.7.3, Wwise | NVN | — |
 | [Bluey: The Videogame](01008C2019598000/README.md) | `01008C2019598000` | 1.0.13 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
 | [Boomerang Fu](010081A00EE62000/README.md) | `010081A00EE62000` | 1.3.7 | 18.3.5 | Unity 2022.3.54f1 IL2CPP, FMOD | NVN | — |
 | [Borderlands: Game of the Year Edition](010064800F66A000/README.md) | `010064800F66A000` | 1.0.2 | 9.3.0 | Unreal Engine 3 (package version 595), FMOD | NVN | 60 fps target |
@@ -104,6 +105,8 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Cuphead](0100A5C00D162000/README.md) | `0100A5C00D162000` | 1.3.7 | 5.5.0 | Unity 2017.4.9f1 IL2CPP | NVN | — |
 | [Cyberpunk 2077](0400DDB020648000/README.md) | `0400DDB020648000` | v262144 (Switch 2) | 20.5.3 (Ounce) | REDengine 4, Wwise | NVN2 | — |
 | [Cytus α](010063100B2C2000/README.md) | `010063100B2C2000` | 1.0.6 | 6.4.2 | Unity 2018.2.18f1 IL2CPP, FMOD | NVN | — |
+| [Danganronpa: Trigger Happy Havoc Anniversary Edition](0100812014172000/README.md) | `0100812014172000` | 1.0.1 (provisional Mac profile) | 10.4.1 | Unity 2020.1.17f1 IL2CPP, FMOD | NVN | — |
+| [Danganronpa 2: Goodbye Despair Anniversary Edition](010083A014174000/README.md) | `010083A014174000` | 1.0.1 (provisional Mac profile) | 10.4.1 | Unity 2020.1.17f1 IL2CPP, FMOD | NVN | — |
 | [DARK SOULS: REMASTERED](01004AB00A260000/README.md) | `01004AB00A260000` | 1.0.3 | 4.5.0 | FromSoftware's engine | NVN | [60 fps mode](01004AB00A260000/README.md#frame-rate) |
 | [DAVE THE DIVER](010097F018538000/README.md) | `010097F018538000` | 1.0.6.1267 | 20.5.29 | Unity 6000.0.52f1 IL2CPP, FMOD | NVN | — |
 | [Dead Cells](0100646009FBE000/README.md) | `0100646009FBE000` | 1.25.0 | 13.3.5 | Heaps / HashLink (HL/C) | NVN | — |
@@ -193,6 +196,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Metroid Prime Remastered](010012101468C000/README.md) | `010012101468C000` | 1.0.0 (base) | 12.3.1 | Retro Studios' engine | NVN | — |
 | [Minecraft Dungeons II](0100A7C01B792000/README.md) | `0100A7C01B792000` | 1.1.3.0 | 20.5.15 | Unreal Engine 5, Wwise, Havok | NVN | 60 fps target, [120 fps option](0100A7C01B792000/README.md#frame-rate) |
 | [Minecraft for Nintendo Switch](0100D71004694000/README.md) | `0100D71004694000` | 1.26.62 | 20.5.14 | RenderDragon, FMOD | Vulkan | — |
+| [Minecraft Legends](01007C6012CC8000/README.md) | `01007C6012CC8000` | 1.18.19068.0 (Mac campaign intro checked) | 14.3.0 | RenderDragon, FMOD, Bink 2 | NVN | — |
 | [Minecraft: Nintendo Switch Edition](01006BD001E06000/README.md) | `01006BD001E06000` | 1.0.17 | 4.4.1 | 4J Studios' engine | NVN | — |
 | [Monster Hunter Rise](0100B04011742000/README.md) | `0100B04011742000` | 16.0.2 | 11.4.3 | Capcom's RE Engine | NVN | 60 fps target |
 | [Monster Train 2](010051701FB46000/README.md) | `010051701FB46000` | 1.1.1 | 18.3.5 | Unity 2022.3.54f1 IL2CPP | NVN | [60 fps mode](010051701FB46000/README.md#frame-rate) |
@@ -278,6 +282,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Sid Meier's Civilization VII](0100C3601518C000/README.md) | `0100C3601518C000` | 1.5.0.1 (Mac; iOS address space open) | 19.3.11 | Firaxis, Coherent Gameface / V8, Wwise | NVN | — |
 | [Silver Pines](0100D5B026844000/README.md) | `0100D5B026844000` | 1.0.0 (base) | 21.4.7 | Unity 6000.3.15f1 IL2CPP | NVN | — |
 | [Slay the Spire](010026300BA4A000/README.md) | `010026300BA4A000` | 1.0 (base) | 7.3.2 | libGDX on MonoGame.Switch (BRUTE) | OpenGL | — |
+| [SONIC FORCES](0100111004460000/README.md) | `0100111004460000` | 1.1.0 | 1.5.0 | Hedgehog Engine 2, Havok, CRIWARE | NVN | [60 fps target](0100111004460000/README.md#frame-rate) |
 | [Sonic Frontiers Definitive Edition](0400921025B32000/README.md) | `0400921025B32000` | v65536 (Switch 2) | 21.4.1 (Ounce) | Hedgehog Engine 2, CRIWARE | NVN2 | — |
 | [Sonic Superstars](01008F701C074000/README.md) | `01008F701C074000` | 1.1.8 | 16.2.0 | Unity 2021.3.25f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [South Park: The Fractured But Whole](01008F2005154000/README.md) | `01008F2005154000` | 1.05 | 3.5.1 | Ubisoft Snowdrop | NVN | 60 fps target |
@@ -316,6 +321,7 @@ One row per profile; the notes are each profile's `README.md`. Entries marked pr
 | [Tales of Eternia Remastered](010006E0230AC000/README.md) | `010006E0230AC000` | 2.0.0, 2.1.0 | 21.4.4 | Unity 6000.0.66f2 IL2CPP, CRIWARE | NVN | — |
 | [Team Sonic Racing](010092B0091D0000/README.md) | `010092B0091D0000` | 1.0.3 | 5.6.0 | Sumo Digital's engine, Wwise | NVN | — |
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](0100FE701475A000/README.md) | `0100FE701475A000` | 1.0.9 | 13.3.2 | Tribute Games' ParisEngine / MonoGame | NVN | Offline |
+| [The Elder Scrolls V: Skyrim](01000A10041EA000/README.md) | `01000A10041EA000` | 1.1.404.0 (provisional Mac profile) | 14.3.0 | Bethesda's Creation Engine, Havok, Bink | NVN | [60 fps target](01000A10041EA000/README.md#frame-rate) |
 | [The Great Ace Attorney Chronicles](010036E00FB20000/README.md) | `010036E00FB20000` | 1.0.0 (base) | 10.4.1 | Capcom's MT Framework | NVN | — |
 | [The Legend of Heroes: Trails into Reverie](01008CB0156BC000/README.md) | `01008CB0156BC000` | 1.0.4 | 14.3.0 | PhyreEngine (PH3 Switch port) | NVN | [60 fps target](01008CB0156BC000/README.md#frame-rate) |
 | [The Legend of Zelda: Breath of the Wild](01007EF00011E000/README.md) | `01007EF00011E000` | 1.9.0 | 20.5.22 | Nintendo EPD (sead / agl / gsys / ksys, Havok) | NVN | 60 fps target |

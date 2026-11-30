@@ -1,0 +1,36 @@
+# SONIC FORCES 1.1.0, Hedgehog Engine 2, Nintendo SDK 1.5.0, NVN.
+
+# ---- Identity ----
+title_id	0100111004460000
+program_id	0100111004460000
+
+# ---- App ----
+name	SONIC FORCES
+ipa	SonicForces.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v65536	1.1.0	main=6d9ea94f8aac00a8dbae3098d3b5739a	subsdk0=e165e336493441a04b3b2fb01ac5f112	subsdk1=d6dbd45b4d7251926484f54813a32bdc	subsdk2=b43e2fdcf4b3fad2eb10e3680981223f	sdk=14dc7d4a236a3ffb82e7da0c321ad897
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 subsdk2 sdk
+romfs_marker	disk/wars_0.cpk
+zip_store	.cpk:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares zero system resource.
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_groups	/disk/=disk
+shader_note	SONIC FORCES shaders
+
+# ---- Graphics ----
+# The game selects near = 0 at boot. The pipeline prebuild needs the same depth mode.
+depth_mode	zero

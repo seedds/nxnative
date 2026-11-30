@@ -419,60 +419,152 @@ static void pro_release(int p) {
     if (o->dev && memcmp(o->sent, jc1_neutral_rumble, 8)) pro_send(self.player, jc1_neutral_rumble);
 }
 @end
-// Dual-ERM controllers that GameController exposes with no haptics localities ("localities none, 0 channels"), driven through HID output report 0x05:
+// Dual-ERM controllers that GameController exposes with no haptics localities ("localities none, 0 channels"), driven through HID output reports:
 // - 8BitDo Ultimate 2 Wireless (2DC8:6012, firmware 1.03+): {0x05, low u8, high u8, 0, 0}, 20 ms peak-hold pacing, 50 ms active refresh, 3 zero stops over BLE.
 // - Google Stadia Controller rev. A (18D1:9400, USB & BLE): {0x05, low u16le, high u16le}, 20 ms peak-hold pacing, no active refresh, 3 zero stops over BLE (1 over USB).
-// Both use the same linear erm_mix_f (DM_RUMBLE_GAIN, DM_RUMBLE_MIN) as the DualShock 4 route and only attach when GameController reports zero localities.
+// - Amazon Luna Controller over Bluetooth LE (0171:0419): PID Set Effect {0x03, 0x0F, 0, 0, left 0-100, right 0-100, 0xFF, 0, 0xEB}. macOS writes third-party BLE
+//   output reports as ATT Write Requests (blocking ~40-170 ms on firmware 305165720, or 30 s until timeout + forced disconnect on 305164020), so connect skips the
+//   zero probe and a timeout disables the spec for the session.
+// All use the same linear erm_mix_f (DM_RUMBLE_GAIN, DM_RUMBLE_MIN) as the DualShock 4 route and only attach when GameController reports zero localities.
+// Output writes run on a per-output serial queue so a slow or timing-out BLE write never blocks dm.rumble, main-thread controller/focus changes, or other players.
 static BOOL rumble_log;
+enum { ERM_HID_U8_05, ERM_HID_U16_05, ERM_HID_PID_03 };
 typedef struct {
     const char *name, *target, *log;   // vendorName substring, channel target, log description
     int vendor, pid;
-    uint64_t min_ns, refresh_ns;       // pacing interval; active refresh interval (0 = none)
+    uint8_t fmt;                       // ERM_HID_* report encoding
+    uint16_t max_val;                  // motor scale: 255, 65535 or 100
+    uint64_t min_ns, refresh_ns;       // pacing interval (0 = paced by write completion); active refresh interval (0 = none)
     int bt_stops;                      // zero reports on a normal transition to silence over Bluetooth/BLE (1 over USB)
-    BOOL bits16;                       // NO: {0x05, u8, u8, 0, 0}; YES: {0x05, u16le, u16le}
+    BOOL probe;                        // YES: zero probe on connect to skip dead/unsupported entries; NO: skip probe (blocking BLE ATT writes)
+    const char *timeout_hint;          // appended to the timeout diagnostic, or NULL
 } erm_hid_spec;
 static const erm_hid_spec erm_hid_specs[] = {
-    {"8BitDo", "8BitDo report", "8BitDo output report 0x05", 0x2DC8, 0x6012, 20000000ull, 50000000ull, 3, NO},
-    {"Stadia", "Stadia report", "Stadia effects report 0x05", 0x18D1, 0x9400, 20000000ull, 0, 3, YES},
+    {"8BitDo", "8BitDo report", "8BitDo output report 0x05", 0x2DC8, 0x6012, ERM_HID_U8_05, 255, 20000000ull, 50000000ull, 3, YES, NULL},
+    {"Stadia", "Stadia report", "Stadia effects report 0x05", 0x18D1, 0x9400, ERM_HID_U16_05, 65535, 20000000ull, 0, 3, YES, NULL},
+    {"Luna", "Luna report", "Luna output report 0x03", 0x0171, 0x0419, ERM_HID_PID_03, 100, 0, 0, 1, NO,
+     " (Luna firmware 305164020 never answers; update it with the Luna Controller app)"},
 };
-typedef struct {
+typedef struct { uint8_t b[9]; size_t n; } erm_hid_pkt;
+static erm_hid_pkt erm_hid_encode(const erm_hid_spec *spec, const uint16_t m[2]) {
+    erm_hid_pkt p = {{0}, 5};
+    if (spec->fmt == ERM_HID_PID_03) {
+        const uint8_t l[9] = {0x03, 0x0F, 0, 0, (uint8_t)m[0], (uint8_t)m[1], 0xFF, 0x00, 0xEB};
+        memcpy(p.b, l, sizeof l); p.n = sizeof l;
+    } else if (spec->fmt == ERM_HID_U16_05) {
+        p.b[0] = 0x05;
+        p.b[1] = (uint8_t)(m[0] & 255); p.b[2] = (uint8_t)(m[0] >> 8);
+        p.b[3] = (uint8_t)(m[1] & 255); p.b[4] = (uint8_t)(m[1] >> 8);
+    } else {
+        p.b[0] = 0x05; p.b[1] = (uint8_t)m[0]; p.b[2] = (uint8_t)m[1];
+    }
+    return p;
+}
+// Tracks active and retiring off-queue erm_hid writes so shutdown can wait up to 1 s for final stops without blocking on a timed-out device.
+static dispatch_group_t erm_hid_grp(void) {
+    static dispatch_group_t g;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ g = dispatch_group_create(); });
+    return g;
+}
+@interface DmErmHidDev : NSObject {
+@public
     IOHIDDeviceRef dev;
+    dispatch_queue_t q;
+    BOOL timedOut;   // q only: skips sending a second timing-out stop on release
+}
+- (void)close;
+@end
+@implementation DmErmHidDev
+- (void)close { if (dev) { IOHIDDeviceClose(dev, kIOHIDOptionsTypeNone); CFRelease(dev); dev = NULL; } }
+- (void)dealloc { [self close]; }
+@end
+typedef struct {
+    DmErmHidDev *io;
     const erm_hid_spec *spec;
     uint64_t id, gen, last, due;   // id: its registry entry; gen: cancels stale dispatch_after ticks; last/due: CLOCK_MONOTONIC ns
     uint16_t cur[2], peak[2], sent[2];
     int stops;                     // zero reports still to send on a normal transition to silence
-    BOOL armed, bluetooth, uncertain, guest_on;
+    BOOL armed, bluetooth, uncertain, guest_on, in_flight, in_flight_zero, dead, want_suspend_stop;
 } erm_hid_out;
 static erm_hid_out erm_hid[DM_PLAYERS];
+static uint32_t erm_hid_timed_out;   // specs that timed out this session (queue only): avoids looping 30 s disconnects on reconnect
 static void erm_hid_want(const erm_hid_out *o, uint16_t out[2]) {
     for (int i = 0; i < 2; i++) out[i] = o->peak[i] ? o->peak[i] : o->cur[i];
 }
-static BOOL erm_hid_send(int p, const uint16_t m[2], const char *why) {
+static void erm_hid_step(int p);
+static void erm_hid_send(int p, const uint16_t m[2], const char *why);
+static void erm_hid_done(int p, DmErmHidDev *io, const erm_hid_spec *spec, uint16_t m0, uint16_t m1, const char *why,
+                         BOOL was_on, IOReturn e, uint64_t t0, uint64_t t1) {
     erm_hid_out *o = &erm_hid[p];
-    uint8_t r[5] = {0x05, 0, 0, 0, 0};
-    if (o->spec->bits16) {
-        r[1] = (uint8_t)(m[0] & 255); r[2] = (uint8_t)(m[0] >> 8);
-        r[3] = (uint8_t)(m[1] & 255); r[4] = (uint8_t)(m[1] >> 8);
-    } else {
-        r[1] = (uint8_t)m[0]; r[2] = (uint8_t)m[1];
-    }
-    BOOL was_on = o->sent[0] || o->sent[1], now_on = m[0] || m[1];
-    IOReturn e = IOHIDDeviceSetReport(o->dev, kIOHIDReportTypeOutput, r[0], r, sizeof r);
-    o->last = now_ns();
+    BOOL current = o->io == io;
+    BOOL now_on = m0 || m1;
     if (rumble_log && (now_on != was_on || !now_on || e != kIOReturnSuccess)) {
         dm_vibration gl = dm_haptics_actual(p, 0), gr = dm_haptics_actual(p, 1);
-        fprintf(stderr, "rumble: player %d %s (%s) -> [%u, %u] guest L(%.3f,%.3f) R(%.3f,%.3f) err=0x%x\n",
-                p + 1, o->spec->log, why, m[0], m[1], gl.amplitude_low, gl.amplitude_high, gr.amplitude_low, gr.amplitude_high, e);
+        fprintf(stderr, "rumble: player %d %s (%s) -> [%u, %u] guest L(%.3f,%.3f) R(%.3f,%.3f) err=0x%x (%.1f ms)\n",
+                p + 1, spec->log, why, m0, m1, gl.amplitude_low, gl.amplitude_high, gr.amplitude_low, gr.amplitude_high, e, (double)(t1 - t0) / 1e6);
     }
+    if (e == kIOReturnTimeout) {
+        size_t idx = (size_t)(spec - erm_hid_specs);
+        if (idx < 32) erm_hid_timed_out |= 1u << idx;
+        fprintf(stderr, "[RED] haptics: player %d %s timed out: disabling for this session%s\n",
+                p + 1, spec->log, spec->timeout_hint ?: "");
+        if (current) {
+            o->in_flight = NO; o->dead = YES; o->armed = NO; o->gen++; o->stops = 0; o->uncertain = NO;
+            o->want_suspend_stop = NO; o->cur[0] = o->cur[1] = o->peak[0] = o->peak[1] = 0;
+            [o->io close]; o->io = nil;
+            [channels[p] removeAllObjects];
+            dm_haptics_route(p, 0);
+        }
+        return;
+    }
+    if (!current) return;
+    o->in_flight = NO;
+    o->last = t1;
     if (e != kIOReturnSuccess) {
         o->uncertain = YES;   // a transport error does not prove the device ignored the report
-        if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: %s: IOReturn 0x%x\n", o->spec->log, e);
-        return NO;
+        if (++errors <= 8 || errors % 64 == 0) fprintf(stderr, "[RED] haptics: %s: IOReturn 0x%x\n", spec->log, e);
+        if (!now_on) { o->stops = 0; o->want_suspend_stop = NO; return; }
+        dm_haptics_clear(p);   // failed nonzero write: clear guest state so a later identical command is not deduplicated away
+        if (!o->want_suspend_stop) return;
+    } else {
+        o->sent[0] = m0; o->sent[1] = m1; o->uncertain = NO;
+        if (now_on) o->stops = o->bluetooth ? spec->bt_stops : 1;
+        else if (o->stops > 0) o->stops--;
     }
-    o->sent[0] = m[0]; o->sent[1] = m[1]; o->uncertain = NO;
-    return YES;
+    if (o->want_suspend_stop) {
+        o->want_suspend_stop = NO;
+        if (!o->cur[0] && !o->cur[1] && !o->peak[0] && !o->peak[1] && (o->uncertain || o->sent[0] || o->sent[1])) {
+            const uint16_t z[2] = {0, 0};
+            erm_hid_send(p, z, "suspend");
+            return;
+        }
+    }
+    erm_hid_step(p);
 }
-static void erm_hid_step(int p);
+static void erm_hid_send(int p, const uint16_t m[2], const char *why) {
+    erm_hid_out *o = &erm_hid[p];
+    DmErmHidDev *io = o->io;
+    const erm_hid_spec *spec = o->spec;
+    erm_hid_pkt pkt = erm_hid_encode(spec, m);
+    uint16_t m0 = m[0], m1 = m[1];
+    BOOL was_on = o->sent[0] || o->sent[1];
+    o->in_flight = YES;
+    o->in_flight_zero = !m0 && !m1;
+    o->peak[0] = o->peak[1] = 0;
+    dispatch_group_t grp = erm_hid_grp();
+    dispatch_group_enter(grp);
+    dispatch_async(io->q, ^{
+        uint64_t t0 = now_ns();
+        IOReturn e = io->timedOut ? kIOReturnTimeout : IOHIDDeviceSetReport(io->dev, kIOHIDReportTypeOutput, pkt.b[0], pkt.b, (CFIndex)pkt.n);
+        uint64_t t1 = now_ns();
+        if (e == kIOReturnTimeout) io->timedOut = YES;
+        dispatch_async(queue, ^{
+            erm_hid_done(p, io, spec, m0, m1, why, was_on, e, t0, t1);
+            dispatch_group_leave(grp);
+        });
+    });
+}
 static void erm_hid_arm(int p, uint64_t t, uint64_t target) {
     erm_hid_out *o = &erm_hid[p];
     if (o->armed && o->due <= target) return;
@@ -486,7 +578,7 @@ static void erm_hid_arm(int p, uint64_t t, uint64_t target) {
 }
 static void erm_hid_step(int p) {
     erm_hid_out *o = &erm_hid[p];
-    if (!o->dev) return;
+    if (!o->io || o->dead || o->in_flight) return;
     uint16_t m[2];
     erm_hid_want(o, m);
     BOOL on = m[0] || m[1];
@@ -495,35 +587,18 @@ static void erm_hid_step(int p) {
     BOOL refresh = on && o->spec->refresh_ns > 0;
     if (!dirty && !stopping && !refresh) return;
     uint64_t t = now_ns(), need = (dirty || stopping) ? o->spec->min_ns : o->spec->refresh_ns;
-    if (!o->last || t >= o->last + need) {
-        BOOL ok = erm_hid_send(p, m, on ? (dirty ? "send" : "refresh") : "stop");
-        t = o->last;
-        o->peak[0] = o->peak[1] = 0;
-        if (ok) {
-            if (on) o->stops = o->bluetooth ? o->spec->bt_stops : 1;
-            else if (o->stops > 0) o->stops--;
-        } else if (!on) {
-            o->stops = 0; return;
-        } else {
-            dm_haptics_clear(p);   // failed nonzero write: clear guest state so a later identical command is not deduplicated away
-            return;
-        }
-        erm_hid_want(o, m);
-        on = m[0] || m[1];
-        dirty = o->uncertain || m[0] != o->sent[0] || m[1] != o->sent[1];
-        stopping = !on && (dirty || o->stops > 0);
-        refresh = on && o->spec->refresh_ns > 0;
-        if (!dirty && !stopping && !refresh) return;
-        need = (dirty || stopping) ? o->spec->min_ns : o->spec->refresh_ns;
+    if (!o->last || !need || t >= o->last + need) {
+        erm_hid_send(p, m, on ? (dirty ? "send" : "refresh") : "stop");
+        return;
     }
     erm_hid_arm(p, t, o->last + need);
 }
 static void erm_hid_apply(dm_haptic_state s) {
     erm_hid_out *o = &erm_hid[s.player];
-    if (!o->dev) return;
+    if (!o->io || o->dead) return;
     float f[2];
     erm_mix_f(&s, f);
-    float scale = o->spec->bits16 ? 65535.f : 255.f;
+    float scale = (float)o->spec->max_val;
     uint16_t m[2] = {(uint16_t)lrintf(f[0] * scale), (uint16_t)lrintf(f[1] * scale)};
     BOOL on = m[0] || m[1];
     if (rumble_log && on != o->guest_on) {
@@ -543,12 +618,29 @@ static void erm_hid_release(int p) {
     erm_hid_out *o = &erm_hid[p];
     uint64_t gen = o->gen + 1;
     o->gen = gen; o->armed = NO;
-    if (o->dev) {
-        if (o->uncertain || o->sent[0] || o->sent[1]) { const uint16_t z[2] = {0, 0}; erm_hid_send(p, z, "release"); }
-        IOHIDDeviceClose(o->dev, kIOHIDOptionsTypeNone); CFRelease(o->dev);
-    }
+    DmErmHidDev *io = o->io;
+    const erm_hid_spec *spec = o->spec;
+    BOOL in_flight = o->in_flight;
+    BOOL need_stop = io && !o->dead && ((in_flight && !o->in_flight_zero) || (!in_flight && (o->uncertain || o->sent[0] || o->sent[1])));
     *o = (erm_hid_out){0};
     o->gen = gen;
+    if (!io) return;
+    if (need_stop || in_flight) {
+        dispatch_group_t grp = erm_hid_grp();
+        dispatch_group_enter(grp);
+        dispatch_async(io->q, ^{
+            if (need_stop && !io->timedOut) {
+                const uint16_t z[2] = {0, 0};
+                erm_hid_pkt pkt = erm_hid_encode(spec, z);
+                IOReturn e = IOHIDDeviceSetReport(io->dev, kIOHIDReportTypeOutput, pkt.b[0], pkt.b, (CFIndex)pkt.n);
+                if (e == kIOReturnTimeout) io->timedOut = YES;
+            }
+            [io close];
+            dispatch_group_leave(grp);
+        });
+    } else {
+        [io close];
+    }
 }
 @interface DmErmHidChannel : DmRumbleChannel   // one per motor; the route takes both motors' values at once (erm_hid_apply)
 @end
@@ -560,11 +652,13 @@ static void erm_hid_release(int p) {
     if (o->cur[0] || o->cur[1] || o->peak[0] || o->peak[1]) return;
     int prev_stops = o->stops;
     o->gen++; o->armed = NO; o->stops = 0; o->guest_on = NO;
-    if (o->dev) {
-        // Explicit stop silences any active/uncertain state immediately, and on an idle Bluetooth/BLE link sends a safety zero
-        // (unless apply(idle) just sent one inside the same suspend) in case an earlier unacknowledged BLE stop was lost.
-        BOOL ble_idle_safety = o->bluetooth && !prev_stops && o->last && now_ns() >= o->last + o->spec->min_ns;
-        if (o->uncertain || o->sent[0] || o->sent[1] || ble_idle_safety) {
+    if (o->io && !o->dead) {
+        // Explicit stop silences any active/uncertain state immediately, and on an idle unacknowledged Bluetooth/BLE link sends a safety zero
+        // (unless apply(idle) just sent one inside the same suspend) in case an earlier BLE stop was lost.
+        BOOL ble_idle_safety = o->bluetooth && o->spec->bt_stops > 1 && !prev_stops && o->last && now_ns() >= o->last + o->spec->min_ns;
+        if (o->in_flight) {
+            o->want_suspend_stop = YES;
+        } else if (o->uncertain || o->sent[0] || o->sent[1] || ble_idle_safety) {
             const uint16_t z[2] = {0, 0};
             erm_hid_send(self.player, z, "suspend");
         }
@@ -640,31 +734,38 @@ static BOOL ds4_route(int p, GCController *controller) {
             ds4[p].bluetooth ? "Bluetooth" : "USB", [(__bridge NSNumber *)IOHIDDeviceGetProperty(ds4[p].dev, CFSTR(kIOHIDProductIDKey)) intValue]);
     return YES;
 }
-// Only a controller with no haptics of its own whose name matches a known dual-ERM report-0x05 controller, while a free live non-synthetic
-// gamepad/joystick HID device of its vendor/product accepts a zero report 0x05: probing skips dead Bluetooth entries (#2237) and unsupported firmware
+// Only a controller with no haptics of its own whose name matches a known dual-ERM HID controller, while a free live non-synthetic
+// gamepad/joystick HID device of its vendor/product is available. Specs with probe=YES send a zero report on connect to skip dead Bluetooth
+// entries (#2237) and unsupported firmware; specs with probe=NO (Luna BLE ATT Write Requests) skip the probe so old firmware cannot block connect for 30 s.
 static BOOL erm_hid_route(int p, GCController *controller) {
     if (!controller.vendorName || controller.haptics.supportedLocalities.count) return NO;
     const erm_hid_spec *spec = NULL;
+    size_t spec_idx = 0;
     for (size_t k = 0; k < sizeof erm_hid_specs / sizeof erm_hid_specs[0]; k++) {
         if ([controller.vendorName rangeOfString:@(erm_hid_specs[k].name) options:NSCaseInsensitiveSearch].location != NSNotFound) {
-            spec = &erm_hid_specs[k]; break;
+            spec = &erm_hid_specs[k]; spec_idx = k; break;
         }
     }
-    if (!spec) return NO;
+    if (!spec || (spec_idx < 32 && (erm_hid_timed_out & (1u << spec_idx)))) return NO;
     uint64_t id = 0;
     IOHIDDeviceRef dev = hid_take(spec->vendor, &spec->pid, 1,
-                                  ^BOOL(uint64_t i) { for (int q = 0; q < DM_PLAYERS; q++) if (q != p && erm_hid[q].dev && erm_hid[q].id == i) return YES; return NO; },
+                                  ^BOOL(uint64_t i) { for (int q = 0; q < DM_PLAYERS; q++) if (q != p && erm_hid[q].io && erm_hid[q].id == i) return YES; return NO; },
                                   ^BOOL(IOHIDDeviceRef d) {
                                       int page = [(__bridge NSNumber *)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDPrimaryUsagePageKey)) intValue];
                                       int usage = [(__bridge NSNumber *)IOHIDDeviceGetProperty(d, CFSTR(kIOHIDPrimaryUsageKey)) intValue];
                                       if (page != 1 || (usage != 4 && usage != 5)) return NO;
-                                      const uint8_t z[5] = {0x05, 0, 0, 0, 0};
-                                      return IOHIDDeviceSetReport(d, kIOHIDReportTypeOutput, z[0], z, sizeof z) == kIOReturnSuccess;
+                                      if (!spec->probe) return YES;
+                                      const uint16_t z[2] = {0, 0};
+                                      erm_hid_pkt pkt = erm_hid_encode(spec, z);
+                                      return IOHIDDeviceSetReport(d, kIOHIDReportTypeOutput, pkt.b[0], pkt.b, (CFIndex)pkt.n) == kIOReturnSuccess;
                                   }, &id);
     if (!dev) return NO;
     NSString *tr = (__bridge NSString *)IOHIDDeviceGetProperty(dev, CFSTR(kIOHIDTransportKey));
+    DmErmHidDev *io = [DmErmHidDev new];
+    io->dev = dev;
+    io->q = dispatch_queue_create("dm.rumble.hid", DISPATCH_QUEUE_SERIAL);
     erm_hid_out *o = &erm_hid[p];
-    o->dev = dev; o->spec = spec; o->id = id; o->gen++;
+    o->io = io; o->spec = spec; o->id = id; o->gen++;
     o->bluetooth = tr && [tr rangeOfString:@"Bluetooth" options:NSCaseInsensitiveSearch].location != NSNotFound;
     for (int m = 0; m < 2; m++) { DmErmHidChannel *c = [DmErmHidChannel new]; c.player = p; c.motor = m; c.target = @(spec->target); [channels[p] addObject:c]; }
     fprintf(stderr, "haptics: player %d controller %s, rumble through the %s (%s)\n", p + 1, controller.vendorName.UTF8String, spec->log,
@@ -801,7 +902,12 @@ static void suspend(unsigned reason, BOOL on) {
     if (on) { if (dispatch_get_specific(&queue)) stop(); else dispatch_sync(queue, stop); }
 }
 void dm_haptics_apple_shutdown(void) {
-    if (queue) suspend(DM_HAPTICS_INACTIVE, YES);
+    if (!queue) return;
+    suspend(DM_HAPTICS_INACTIVE, YES);
+#if !TARGET_OS_IPHONE
+    // HID motors keep running until the next report: wait up to 1 s for queued stops to finish without hanging exit on a timed-out BLE device.
+    dispatch_group_wait(erm_hid_grp(), dispatch_walltime(NULL, NSEC_PER_SEC));
+#endif
 }
 void dm_haptics_apple_init(void) {
     static dispatch_once_t once;

@@ -348,10 +348,54 @@ int main(void) { @autoreleasepool {
         CHECK("the cut tile has a slot of its own", eps->slot[31] && eps->slot[0] && eps->slot[31] != eps->slot[0]);
         CHECK("the whole tile holds all of the page", same(em, 0, 0, 0, TW, TW, el, (unsigned)ew));
         free(el); free(es); }
-    // Small: the whole upload, as before
+    // Small packaged: the whole upload, as before (keeps sparse_view's level clamp)
     NVNtexture sx; h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE); h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, 2ull << 30);
     CHECK("small sparse texture", h_nvnTextureInitialize(&sx, &tb));
     CHECK("stays whole", !resolve(&sx).isSparse);
+    // Small GPU-written sparse texture (staging work texture < 64 MB, e.g., 512x512 SPARSE | COMPRESSIBLE):
+    // must still use placement sparse so GPU writes travel with its physical pages when remapped into a large sparse texture.
+    {   const uint64_t sv = (2ull << 30) + (16ull << 20), po = 36 * TILE;
+        uint32_t *wp = malloc((size_t)TW * TW * 4); for (size_t i = 0; i < (size_t)TW * TW; i++) wp[i] = 0xFF996633u;
+        NVNtexture sgx; h_nvnTextureBuilderSetWidth(&tb, 512); h_nvnTextureBuilderSetHeight(&tb, 512); h_nvnTextureBuilderSetLevels(&tb, 1);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+        h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+        h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, sv);
+        CHECK("small GPU-written sparse staging texture", h_nvnTextureInitialize(&sgx, &tb));
+        map_at(sv, TILE, po, 1);
+        id<MTLTexture> sm = resolve(&sgx);
+        CHECK("small GPU-written sparse texture uses placement sparse", sm.isSparse);
+        p_clear_tex pc = {.tex = (const tex_t *)&sgx, .r = {0, 0, 0, TW, TW, 1}, .mask = 0xF, .c.f = {0x33 / 255.0f, 0x66 / 255.0f, 0x99 / 255.0f, 1.0f}};
+        mtl_sub_begin(); clear_tex(&pc); finish();
+        map_at(sv, TILE, 0, 0);
+        h_nvnTextureFinalize(&sgx);
+        mtl_sub_begin(); finish(); defer_drain();
+        map_at((1ull << 30) + 4 * TILE, TILE, po, 1);
+        (void)resolve(&gx);
+        CHECK("large sparse texture reads pixels written into small staging sparse texture", same_tile(g, 4 * TW, 0, TW, TW, wp));
+        map_at((1ull << 30) + 4 * TILE, TILE, 0, 0); (void)resolve(&gx);
+        // Same via an sRGB view over a placement sparse texture: drawing through the view marks the parent's shared tile drawn.
+        const uint64_t sv2 = sv + (16ull << 20), po2 = 37 * TILE;
+        NVNtexture base_tx, srgb_tx;
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, sv2);
+        CHECK("base sparse texture for sRGB view", h_nvnTextureInitialize(&base_tx, &tb));
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8_SRGB);
+        CHECK("sRGB twin over sparse texture", h_nvnTextureInitialize(&srgb_tx, &tb));
+        map_at(sv2, TILE, po2, 1);
+        id<MTLTexture> bm = resolve(&base_tx), vm = resolve(&srgb_tx);
+        CHECK("sRGB twin is a view of the placement sparse texture", bm.isSparse && vm.parentTexture == bm);
+        p_clear_tex pc2 = {.tex = (const tex_t *)&srgb_tx, .r = {0, 0, 0, TW, TW, 1}, .mask = 0xF, .c.f = {1.0f, 0.0f, 0.0f, 1.0f}};
+        for (size_t i = 0; i < (size_t)TW * TW; i++) wp[i] = 0xFF0000FFu;
+        mtl_sub_begin(); clear_tex(&pc2); finish();
+        map_at(sv2, TILE, 0, 0);
+        h_nvnTextureFinalize(&srgb_tx); h_nvnTextureFinalize(&base_tx);
+        mtl_sub_begin(); finish(); defer_drain();
+        map_at((1ull << 30) + 6 * TILE, TILE, po2, 1);
+        (void)resolve(&gx);
+        CHECK("large sparse texture reads pixels written through sRGB view of placement sparse texture", same_tile(g, 6 * TW, 0, TW, TW, wp));
+        map_at((1ull << 30) + 6 * TILE, TILE, 0, 0); (void)resolve(&gx);
+        free(wp);
+        h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    }
     // The physical pool's Finalize gives back the heap tiles kept for its memory
     uint64_t kept = kept_for(phys, plen), live2 = g_sp_live;
     CHECK("tiles kept for the pool's memory", kept >= 1);

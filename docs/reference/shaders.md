@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Creation Engine FXP shaders in BSA archives
+
+- **Symptom:** the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu.
+- **Cause:** BSA version 105 indexes the engine's `.fxp` packs alongside other assets. These packs store graphics groups as vertex and pixel counts followed by separate stage records. Compute groups have a single count. Each record's stage-specific header precedes a descriptor with the NVN control and code ranges.
+- **Fix:** `bsa_shaders` follows the archive index and reads only `.fxp` members. `fxp_shaders` walks the counted groups, checks each record's bounds and stage, and passes the original sections to the normal shader pipeline. Vertex stages use the existing pixel-input cover.
+- **Check:** `test_split_bsa.py` exercises stored and LZ4-compressed members, the three stages, and rejection of a truncated record. The full split and boot coverage are recorded in the game note.
+- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md).
+
 ### EA BIG4, EASF and NXSHADER archives
 
 - **Symptom:** the shader splitter cannot reach an EA title's shader programs inside its BIG4 archives. A reader that imports PyCryptodome only on encountering EASF instead fails late in a clean tool environment.
@@ -26,6 +34,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** RenderDragon places bgfx vertex and fragment v5 and compute v3 shader records in `renderer/materials/*.material.bin`. Its built-in graphics shader records are in the main NSO. Each record has a uniform table and a length-prefixed SPIR-V payload.
 - **Fix:** `vk_shaders.py` checks the material and bgfx headers, bounds-checks the uniform records and shader length, and requires the SPIR-V instruction stream to occupy that length exactly. It deduplicates by the same hash of the payload that the runtime uses. Compute rows include their workgroup size. Fragment shaders with three or more color outputs keep their normal MRT layout, which Metal cannot compile as dual-source blending.
 - **Found on:** [Minecraft for Nintendo Switch](../../dm/games/0100D71004694000/README.md) 1.26.62, with 1,784 unique graphics and 44 compute modules, including 11 built-in modules in `main`.
+
+### RenderDragon NVN material shaders
+
+- **Symptom:** the split finds the built-in shaders in `main` and misses the vertex and fragment stages in RenderDragon's NVN materials. The boot log reports missing shader keys as the game starts drawing.
+- **Cause:** the materials contain size-prefixed bgfx v5 graphics entries. An entry's reflection data ends in two little-endian sizes followed by the NVN control section and GPU code. The stored control section can include padding that its internal length omits.
+- **Fix:** `renderdragon_nvn_material` checks the entry bounds, the control and code sizes and the SPH stage. It passes the original sections and adjacent vertex and fragment records that share an I/O hash to the shader split. The built-in stages use the existing raw shader reader.
+- **Check:** the same material files yield 0 stages with the old splitter and 1,940 with the reader, including 20 of the 22 keys requested during the 15-second startup probe. The other two keys come from `main`. Synthetic inputs cover control padding, tag bytes inside a payload, a truncated entry and a Vulkan payload.
+- **Found on:** [Minecraft Legends](../../dm/games/01007C6012CC8000/README.md).
 
 ### L.A. Noire WAD and VFP shader arrays
 
@@ -553,6 +569,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` `needle_shaders` uses the container's big-endian whole length at +8, then the little-endian NVN section descriptors: 0x90 bytes immediately before each control section, with control offset, code offset, code length and control length at +0x30. Both regions must fit within that container, and the control/code headers and lengths must agree. Graphics stages come from SPH; headerless compute stages from the control's thread-group dimensions. Each program is paired with the single-stage cover, since its draw-time partner is not recorded by this wrapper. Synthetic fixtures check embedded variants, compute, length mismatches and container boundaries.
 - **Found on:** [Persona 5 Royal](../../dm/games/01005CA01580E000/README.md#shaders), with 0x850-byte control sections. The game note records counts and runtime coverage.
 
+### Needle NVN1 control spans with trailing data
+
+- **Symptom:** the shader split rejects a Needle archive member with `invalid control offset or control length` and leaves out its shaders.
+- **Cause:** the Needle descriptor's +0x3c field gives the stored control span. An NVN1 control header gives its own length at +0x20. The span can include trailing data beyond that section.
+- **Fix:** `needle_shaders` checks that the declared NVN1 control section fits inside the span and that the whole span ends before the separately located code. It passes only the declared control bytes to shader validation and keeps the existing code length and container bounds checks.
+- **Found on:** [SONIC FORCES](../../dm/games/0100111004460000/README.md#shaders). The record at `0x2178` in `wars_patch.cpk/NeedleShader.pac.000` declares a `0x2888`-byte control section and stores it in a `0x2908`-byte span. The code starts at the descriptor's `0x2998` and its length agrees with the control header.
+
 ### Needle containers with NVN2 records
 
 - **Symptom:** `[RED] main NEEDLE @<addr>: invalid control offset or control length at <addr>`, and the split stops on `main`.
@@ -627,6 +650,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Type trees:** the player's files have no type trees; they borrow the bundles' `Shader` tree with the same type hash (same Unity build, same layout). Type-tree strings with the high bit set index Unity's common string table, which `unityfs.common_strings` reads from the game's own `main` (`AABB\0AnimationClip\0…`).
 - **Program code:** on Switch every subprogram is one whole NVN program. Its code is a 0x60-byte header of four `i32 ×6` arrays indexed by NVN stage (0 vertex, 1 fragment, 2 geometry, 3 tess control, 4 tess evaluation, 5 compute): an unused / scratch size, the block offset from +0x60 (−1 = no stage), the control size and the code size. Each block is the control section followed by the code area. The vertex and fragment stages of one program form a pair.
 - **Found on:** [Fire Emblem Engage](../../dm/games/0100A6301214E000/README.md): 209 `Shader` objects in 188 bundles plus the engine files, 9,269 stage shaders (4,634 vertex / pixel pairs and one geometry shader), no compute shaders.
+
+### Stripped Unity 2020.1 shader types
+
+- **Symptom:** The shader split stops with `[RED] Data/Resources/unity default resources: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow`.
+- **Cause:** The stripped Unity 2020.1.17f1 objects have type hashes `31c1d774d30883c78dfe966a3fc76e7e` (Shader) and `3560e48193e55f4b8f8a36657cb38b7f` (ComputeShader). No bundle supplies those trees.
+- **Fix:** Register the layouts by class and type hash in `unityfs.py`. The Shader layout adds conservative raster state and buffer binding array sizes to the 2019.4 layout. The ComputeShader layout has one `validKeywords` list per kernel parent in place of the two keyword lists in 2020.3. The hashes, all 1,499 Shader nodes and all 136 ComputeShader nodes match the release dump, including alignment flags. [AssetRipper's Unity 2020.1.17f1 release tree](https://github.com/AssetRipper/TypeTreeDumps/blob/main/StructsDump/release/2020.1.17f1.dump)
+- **Found on:** [Danganronpa: Trigger Happy Havoc Anniversary Edition](../../dm/games/0100812014172000/README.md). All 179 stripped Shader objects and four ComputeShader objects read to their exact ends.
 
 ### Unity compute kernels with no code
 

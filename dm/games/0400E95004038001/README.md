@@ -38,11 +38,25 @@ of mapped pages at the end of that check. The existing SDK-wide rewriter rule
 matches the 21.4.4 address-region node area. The game needs no executable cuts
 of its own on the Mac.
 
-**iPhone and iPad remain open.** With `DM_ALIAS_SIZE=0x118000000` on the Mac,
-the first 60 GB reservation fails and `nninitStartup` reaches `memset` with
-a null destination (`main+0xb7a64c` → `sdk+0x798ce8`). The stock 128 GB Mac
-layout reaches the frame loop. The compact iOS alias layout needs a separate
-allocator investigation before an IPA can be validated.
+**iPhone and iPad (contributor bring-up, [issue #3506](https://github.com/seedds/nxnative/issues/3506)):**
+With `DM_ALIAS_SIZE=0x118000000` on the Mac, the first 60 GB reservation fails
+and `nninitStartup` reaches `memset` with a null destination (`main+0xb7a64c` →
+`sdk+0x798ce8`). Function-matching `main+0xbddb40` from 60 GB to 16 GB per container
+([patches.py](patches.py), `alias_only` `MATCH_CUTS` so updates survive and the Mac restores 60 GB)
+with `mem_alias 0x880000000` / `mem_reserve 0x8a8000000` (34 / 34.625 GiB)
+keeps the 4 GB first arena intact and fits both the 8.75 GB startup probe and
+the second container's >6 GB live working set (`alias +32.13 GB`). On
+iOS/iPadOS 27.2.1 with nxnative's default `increased-memory-limit` entitlement
+(which grants 64 GiB VA on both tested devices), an iPad Pro 13-inch (M4, 1 TB,
+15.06 GiB RAM, footprint ~4 GiB) and an iPhone 16 Pro Max (7.44 GiB RAM,
+file-backed guest memory, footprint ~1.75–2.0 GiB, 144 s of play) both booted
+and drew the 3D scene with `DM_PSO_MTL4=1`. Without `DM_PSO_MTL4=1`, classic
+`MTLDevice` pipelines failed on depth-writing fragment shaders
+(`5b90889672dc4890_b`, `bd8c16beba3110a5_b`) in depthless passes; the general
+`main0_u` depth-output gating fix resolves that path. **Open:** retest on iOS
+with the default classic `MTLDevice` path (`DM_PSO_MTL4=0`) after rebuilding
+shaders on the new chain, and lower-RAM iPad/iPhone models (such as 8 GB iPad Pro)
+or older OS versions that may not grant 34 GiB VA under `increased-memory-limit`.
 
 ## Files and shaders
 
@@ -69,5 +83,7 @@ allocator investigation before an IPA can be validated.
 - [Recorded program binds preserve identity through submission](../../../docs/reference/nvn-objects.md#recorded-program-binds-preserve-identity-through-submission)
   fixes the `SIGBUS` reported when starting Torna – The Golden Country on M1 Pro (PR #3487; reporter retest on Torna with the immutable-descriptor form is pending).
 - The host uses [MetalFX for DLSS](../../../docs/reference/rendering.md#nvn2s-dlss-on-metalfx),
+  strips [depth outputs in depthless passes on classic `MTLDevice`](../../../docs/reference/rendering.md#depth-writing-fragment-shaders-in-passes-without-a-depth-attachment)
+  (retest on iOS with `DM_PSO_MTL4=0` open),
   and implements the [SDK 21 output stream](../../../docs/reference/audio.md#sdk-21s-outputstream-on-a-virtual-output-device)
   and [Opus decoder manager](../../../docs/reference/audio.md#sdk-21s-hardware-opus-decoder-manager).

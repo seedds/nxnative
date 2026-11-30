@@ -58,6 +58,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_audren_sv
 	$(B)/t_time
 	$(B)/t_sync_wait $(QUIET)
+	$(B)/t_arbitrate_lock
 	$(B)/t_shared_font
 	$(B)/t_system_event
 	$(B)/t_vorbis
@@ -70,7 +71,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_objmap
 	$(B)/t_stack_alloc
 	$(B)/t_vi_history $(QUIET)
-	$(B)/t_nfc
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 	$(B)/t_motion
 	$(B)/t_motion_apple
 	$(B)/t_pad_apple
@@ -94,6 +95,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_haptics_apple
 	$(B)/t_front_role
 	$(B)/t_front_present
+	$(B)/t_front_hdr
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
 	$(B)/t_nro
 	$(B)/t_symbols
@@ -109,6 +111,9 @@ $(B)/t_sync_wait: t_sync_wait.c t_condvar_stub.c ../hle_thread.c ../hle_os.c ../
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
 .PHONY: sync-wait
+run: $(B)/t_arbitrate_lock
+$(B)/t_arbitrate_lock: t_arbitrate_lock.c t_condvar_stub.c ../hle_thread.c ../thread.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -DDM_TEST_REAL_THREAD -I.. $(GINC) -o $@ t_arbitrate_lock.c t_condvar_stub.c ../thread.c
 run: $(B)/t_symbols
 run: $(B)/t_gates
 $(B)/t_gates: t_gates.c ../hle.c ../hle.h ../dm.h $(GAME_H) | $(B)
@@ -322,7 +327,7 @@ $(B)/t_nfc: t_nfc.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -I.. $(GINC) -o $@ t_nfc.c
 .PHONY: nfc
 nfc: $(B)/t_nfc
-	$(B)/t_nfc
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 $(B)/t_language: t_language.c ../hle_sdk16.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-frame-address -fsanitize=address,undefined -I.. $(GINC) -o $@ t_language.c
 $(B)/t_motion: t_motion.c ../motion_fusion.h | $(B)
@@ -371,6 +376,10 @@ $(B)/t_front_role: t_front_role.c ../front_role.h | $(B)
 run: $(B)/t_front_present
 $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_front_present.c
+# Apple CAMetalLayer SDR <-> HDR color-space round trip (front_hdr_apple.h).
+run: $(B)/t_front_hdr
+$(B)/t_front_hdr: t_front_hdr.m ../front_hdr_apple.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -I.. -o $@ t_front_hdr.m -framework QuartzCore -framework Metal -framework CoreGraphics -framework CoreFoundation
 $(B)/t_haptics: t_haptics.c ../hle_haptics.c ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_haptics.c ../hle_haptics.c
 $(B)/t_haptics_apple: t_haptics_apple.m ../haptics_apple.m ../haptics_apple.h ../hle_haptics.c ../hle_haptics.h ../pad_jc1.h ../pad_pro.h | $(B)
@@ -530,13 +539,14 @@ include ../../sanitizers/sanitizers.mk
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
-TSAN_T = t_audio t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_ue_heap_span
-TSAN_T += t_net_eventfd t_net_loopback t_account
+TSAN_T = t_audio t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
+TSAN_T += t_net_eventfd t_net_loopback t_account t_nfc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
 tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_account
+	TMPDIR="$(abspath $(B))" $(B)/t_nfc
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_audio
@@ -558,6 +568,7 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_handoff_wait --all-peers
 	$(B)/t_altstack
 	$(B)/t_sync_wait
+	$(B)/t_arbitrate_lock
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers

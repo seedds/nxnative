@@ -39,6 +39,14 @@ def audio_input_capable(modules):
     return False
 
 
+def imports_prefix(modules, prefix):   # a module imports a symbol whose name starts with prefix, as loader.c dm_game_imports reads main and the NROs
+    for module in modules:
+        try: symbols = dynsyms(module.read_bytes())
+        except (AssertionError, KeyError, IndexError, ValueError, struct.error): continue
+        if any(not defined and name.startswith(prefix) for name, defined, _ in symbols): return True
+    return False
+
+
 def defined(img):   # {name: (offset, size)} of the module's defined dynamic symbols; {} without a symbol table it can read (New Super Mario Bros. U Deluxe's sdk: a 32-bit module, whose dynamic table has 8-byte entries)
     try:
         mod0 = struct.unpack_from('<I', img, 4)[0]
@@ -60,6 +68,10 @@ def defined(img):   # {name: (offset, size)} of the module's defined dynamic sym
 
 def imports(exefs, mod='main'): return {s for s, defined, _ in dynsyms(load(os.path.join(exefs, mod))) if not defined}
 def exports(exefs, mod='sdk'): return {s for s, defined, bind in dynsyms(load(os.path.join(exefs, mod))) if defined and bind in (1, 2)}
+def sdk_exports(exefs):   # exports of sdk and every subsdk<N> module: some games (such as 30XX) ship Nintendo's SDK in subsdk0 with no sdk module
+    mods = sorted((m for m in os.listdir(exefs) if m == 'sdk' or re.fullmatch(r'subsdk\d+', m)),
+                  key=lambda m: (0 if m == 'sdk' else 1, 0 if m == 'sdk' else int(m[6:])))
+    return set().union(*(exports(exefs, m) for m in mods))
 
 def area(s):
     m = re.match(r'_ZN(?:K)?2nn(\d+)(\w+)', s)
@@ -85,7 +97,7 @@ if __name__ == '__main__':
     host, A, B = sys.argv[1:4]
     hooks = host_hooks(host)
     import nso
-    try: ia, ib, eb = (set() if A == '-' else imports(A)), imports(B), exports(B)   # A = -: no reference game, compare with the host hooks only
+    try: ia, ib, eb = (set() if A == '-' else imports(A)), imports(B), sdk_exports(B)   # A = -: no reference game, compare with the host hooks only
     except nso.Error as e: sys.exit(f'[RED] {e}')
     print('HLE hooks in host:', len(hooks), '| present in new game sdk exports:', len(hooks & eb))
     print('main imports: old game %d, new game %d, shared %d, new-only %d' % (len(ia), len(ib), len(ia & ib), len(ib - ia)))

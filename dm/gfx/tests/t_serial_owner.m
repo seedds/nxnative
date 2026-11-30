@@ -227,6 +227,18 @@ int main(void) { @autoreleasepool {
         serial_put(ps, pr); own_prog_pin(ps); mtl_prog_unpin(&p);
         CHECK(live(ps), "an unpin of a program never released leaves its entry");
         serial_del(ps);
+        // Released before a delayed submit pins and rebuilds it: last unpin drops the rebuilt entry, across repeated delayed submits
+        uint64_t ps2 = 93042; prog_t p2 = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = ps2};
+        const prog_t *h2 = own_prog_record(&p2);
+        CHECK(h2 && h2 != &p2 && h2->serial == ps2 && own_prog_find(ps2) == h2, "own_prog_record keeps an immutable host copy keyed by serial");
+        serial_put(ps2, pr); mtl_prog_release(&p2);
+        CHECK(!live(ps2), "releasing an unpinned program drops it immediately");
+        for (int rep = 0; rep < 2; rep++) {
+            own_prog_pin(ps2); serial_put(ps2, pr);
+            CHECK(serial_get(ps2) == pr, "a delayed submit can rebuild a retired serial while pinned");
+            mtl_prog_unpin(&p2);
+            CHECK(!live(ps2), "and its last unpin drops the rebuilt entry again with no leak");
+        }
         step("program pins");
     }
 

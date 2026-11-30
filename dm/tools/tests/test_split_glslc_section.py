@@ -45,6 +45,13 @@ def output(own, code_off, ncode=0x200, header=True):
 
 
 class GlslcSectionTest(unittest.TestCase):
+    def test_unreal_pak_member_can_be_a_whole_glslc_output(self):
+        shader = output(0x880, 0x880)
+        out = []
+        ss.ue_inline_shaders(shader, '/Game.pak#Clouds.nvn', out)
+        self.assertEqual(out, ss.glslc_shaders(shader, '/Game.pak#Clouds.nvn'))
+        self.assertEqual(len(out), 1)
+
     def test_code_area_past_the_control_length(self):
         own, code_off = 0x1000, 0x1180            # the code area 0x180 bytes past the control section's own length, as in the game
         d = output(own, code_off)

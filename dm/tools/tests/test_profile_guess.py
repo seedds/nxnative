@@ -366,6 +366,54 @@ class AddressRegions(unittest.TestCase):
         self.assertIn('the request returning to main+0x30 takes 62.00 GB through nn::os::AllocateAddressRegion: a smaller one works only if its allocator places nothing by fixed offsets', text)
         self.assertNotIn('stdalloc_cap', text)
 
+    def test_unreal_engine_region_the_host_sizes(self):
+        # Minecraft Dungeons II v65536: Unreal's 62 GB engine region, gated by the rewriter (ue_region.py -> main.fixups.tsv UE_REGION_RET),
+        # in the 3.12 GB alias region of the 3.75 GB block. The host gives it 2.81 GB and the run opened +1.35 GB, so not red; without the gate it stays red.
+        t = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n'
+        site = pg.unreal_region_sites('# PATCH_OFF\t0x1000\n# UE_REGION_RET\t0x14394\n# BUILD_ID\tabcd\n')
+        self.assertEqual(site, {'main+0x14394'})
+        self.assertEqual(pg.unreal_region_sites('# UE_REGION_RET\t0x1439A\n'), {'main+0x1439a'})
+        self.assertEqual(pg.unreal_region_sites('# PATCH_OFF\t0x1000\n'), set())
+
+        f, mac_stamp = pg.region_verdict(t, 0xC8000000, self.SYMS, mac_only=True, host_sized=site)
+        self.assertFalse(mac_stamp)   # fits the iPhone layout too: shared stamp
+        self.assertFalse(any(red for red, _ in f), f)
+        self.assertIn('on the iPhone layout the host gives it 2.81 GB, what the alias region has room for', f[0][1])
+        self.assertIn("only by Unreal's engine region, which the host makes fit", f[-1][1])
+        red, text = pg.region_findings(t, 0xC8000000, self.SYMS)[-1]
+        self.assertTrue(red); self.assertIn('the request returning to main+0x14394 takes 62.00 GB', text)
+
+        # regions made after it need more than the 256 MB the host leaves: red, and no profile key changes that
+        later = t + '0xf84000000\t0x40000000\tmain+0x40\t0\t-\t-\t0x2010\n'
+        red, text = pg.region_findings(later, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red); self.assertIn('the regions made after the one returning to main+0x14394 take 1.00 GB, more than the 0.25 GB the host leaves them', text)
+
+        # the run opened more of it than the host gives it on the iPhone layout: red (and on Mac-only, judged against Mac's 64 GB with a Mac-only stamp)
+        big = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0xc0000000\t0\n'
+        red, text = pg.region_findings(big, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red); self.assertIn('the run opened 3.00 GB of the region returning to main+0x14394, more than the 2.81 GB the host gives it', text)
+        mac_big, mac_stamp = pg.region_verdict(big, 0xC8000000, self.SYMS, mac_only=True, host_sized=site)
+        self.assertTrue(mac_stamp); self.assertFalse(any(r for r, _ in mac_big), mac_big)
+
+        # both overflows at once: both reasons stay reported
+        both = big + '0xf84000000\t0x40000000\tmain+0x40\t0\t-\t-\t0x2010\n'
+        red, text = pg.region_findings(both, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red)
+        self.assertIn('take 1.00 GB, more than the 0.25 GB the host leaves them', text)
+        self.assertIn('opened 3.00 GB of the region returning to main+0x14394, more than the 2.81 GB the host gives it', text)
+
+        # alias region leaves no room (room == 0) even with nothing opened yet: red (hle_svc.c ue_region skips capping when cap == 0)
+        unopened = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0\t-\t-\t0\n'
+        f0 = pg.region_findings(unopened, 0x10000000, self.SYMS, host_sized=site)
+        self.assertTrue(f0[-1][0]); self.assertIn('leaves the region returning to main+0x14394 no room', f0[-1][1])
+        self.assertIn('leaves it no room', f0[0][1])
+
+        # a small (< 256 MB) StandardAllocator region after Unreal's 62 GB region moves down with it and does not mislabel the closing line
+        with_small_std = t + '0xf84000000\t0x1000000\tmain+0x10\t0\t-\t-\t0x1010\n'
+        fm = pg.region_findings(with_small_std, 0xC8000000, self.SYMS, host_sized=site)
+        self.assertFalse(any(r for r, _ in fm), fm)
+        self.assertIn("only by Unreal's engine region, which the host makes fit", fm[-1][1])
+
     def test_together_too_big(self):
         t = self.HEAD + '0x4000000\t0xc0000000\tmain+0x30\t0\t-\t-\t0x2010\n0xc4000000\t0x80000000\tmain+0x50\t0\t-\t-\t0x2010\n'
         red, text = pg.region_findings(t, 0x118000000, self.SYMS)[-1]

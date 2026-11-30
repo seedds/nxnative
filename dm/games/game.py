@@ -7,10 +7,18 @@
 # DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
 #   <NSP folder>/<id>_build/profile/<id>/ and points DM_GAMES_DIR at <id>_build/profile, so the shader tools, the host build and build_ipa.sh all find it.
 #   DM_GAMES_FIRST=1 searches DM_GAMES_DIR before dm/games (the NSP script's --provisional: a provisional profile for a game that has one in dm/games, to test the guesses)
-import os, re, sys
+import gzip, os, re, sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+GZIP_MAGIC = b'\x1f\x8b'
+MANIFEST_NAMES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')
+
+
+def gzip_bytes(data):
+    """Deterministic gzip (level 6, mtime=0) so appending rows leaves the compressed prefix stable for git deltas."""
+    if isinstance(data, str): data = data.encode('utf-8')
+    return gzip.compress(data, compresslevel=6, mtime=0)
 
 
 class Game:
@@ -32,6 +40,13 @@ class Game:
     def words(self, key, default=None): return self.get(key, default).split()
     def int(self, key): return int(self.get(key), 0)
     def table(self, name): return self.dir / name
+
+    def manifest(self):
+        """The profile's prewarm seed list: prefer pso_manifest.tsv.gz when present, else pso_manifest.tsv, defaulting to .tsv.gz."""
+        for name in MANIFEST_NAMES:
+            p = self.dir / name
+            if p.is_file(): return p
+        return self.dir / MANIFEST_NAMES[0]
 
     @property
     def title_id(self): return int(self.get('title_id'), 16)

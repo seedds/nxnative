@@ -557,12 +557,14 @@ static void drain(int nout) {
 }
 // No output slots: submissions remain queued, so input ownership and the EOS commit can be checked independently of decode scheduling.
 static void terminal_inputs(void) {
-    mdec_t d = { .type = MD_TYPE_AVC, .fmt_sent = 1, .started = 1, .ninfree = MD_NIN };
+    mdec_t d = { .type = MD_TYPE_AVC, .mode = MD_MODE_CPU, .fmt_sent = 1, .started = 1, .ninfree = MD_NIN_AVC };
     pthread_mutex_init(&d.mu, NULL); pthread_mutex_init(&d.dmu, NULL);
-    void *self[2] = { NULL, &d }; int inputs[MD_NIN], idx, left;
-    for (int i = 0; i < MD_NIN; i++) d.infree[i] = i;
-    for (int i = 0; i < MD_NIN; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
+    void *self[2] = { NULL, &d }; int inputs[MD_NIN_AVC], idx, left;
+    for (int i = 0; i < MD_NIN_AVC; i++) d.infree[i] = i;
+    for (int i = 0; i < MD_NIN_AVC; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
+    assert(h_movie_AcqIn(self, &idx, &left) == MD_NO_INPUT);
     assert(h_movie_SendIn(self, -1, 0, 0, 0, 4) == 0x100b);
+    assert(h_movie_SendIn(self, MD_NIN_AVC, 0, 0, 0, 4) == 0x100b);
     assert(h_movie_SendIn(self, inputs[0], -1, 0, 0, 4) == 0x100b);
     assert(h_movie_SendIn(self, inputs[0], 0, MD_INCAP + 1, 0, 4) == 0x100b);
     assert(!d.in_eos && !d.npend && d.inown[inputs[0]]);
@@ -571,23 +573,23 @@ static void terminal_inputs(void) {
     assert(!d.in_eos && d.npend == 1 && d.pend[0].size == 1 && d.pend[0].pts == 111);
     assert(!h_movie_SendIn(self, inputs[1], 0, 1, 222, 4));   // the accepted EOS can carry payload
     assert(!h_movie_SendIn(self, inputs[2], 0, 1, 333, 0));   // ordinary data after EOS is returned too
-    assert(!h_movie_SendIn(self, inputs[3], 0, 0, 444, 4));
-    assert(d.in_eos && d.npend == 2 && d.pend[0].pts == 111 && d.pend[1].pts == 222 && d.pend[1].size == 1 && d.ninfree == 2);
+    for (int i = 3; i < MD_NIN_AVC; i++) assert(!h_movie_SendIn(self, inputs[i], 0, 0, 444, 4));
+    assert(d.in_eos && d.npend == 2 && d.pend[0].pts == 111 && d.pend[1].pts == 222 && d.pend[1].size == 1 && d.ninfree == MD_NIN_AVC - 2);
     // The pump removes a packet before decoding it: it is neither pending nor free nor client-owned. A repeat must not return its index while the worker still uses it.
     d.npend = 0;
-    assert(h_movie_SendIn(self, inputs[1], 0, 0, 555, 4) == 0x100b && d.ninfree == 2);
-    assert(!h_movie_Flush(self) && !d.in_eos && d.ninfree == MD_NIN);
-    for (int i = 0; i < MD_NIN; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
-    for (int i = 0; i < MD_NIN; i++) assert(!h_movie_SendIn(self, inputs[i], 0, 1, i, 0));
-    assert(d.npend == MD_NIN && !d.in_eos);
-    assert(h_movie_SendIn(self, inputs[3], 0, 0, 0, 4) == 0x100b && !d.in_eos && d.npend == MD_NIN);
+    assert(h_movie_SendIn(self, inputs[1], 0, 0, 555, 4) == 0x100b && d.ninfree == MD_NIN_AVC - 2);
+    assert(!h_movie_Flush(self) && !d.in_eos && d.ninfree == MD_NIN_AVC);
+    for (int i = 0; i < MD_NIN_AVC; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
+    for (int i = 0; i < MD_NIN_AVC; i++) assert(!h_movie_SendIn(self, inputs[i], 0, 1, i, 0));
+    assert(d.npend == MD_NIN_AVC && !d.in_eos);
+    assert(h_movie_SendIn(self, inputs[3], 0, 0, 0, 4) == 0x100b && !d.in_eos && d.npend == MD_NIN_AVC);
     // Flush returns still-held inputs before their late sends. They already occur in the free list and must not be added a second time after the next EOS.
     assert(!h_movie_Flush(self));
-    for (int i = 0; i < MD_NIN; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
+    for (int i = 0; i < MD_NIN_AVC; i++) assert(!h_movie_AcqIn(self, &inputs[i], &left));
     assert(!h_movie_Flush(self));
     assert(!h_movie_SendIn(self, inputs[0], 0, 0, 666, 4));
-    for (int i = 1; i < MD_NIN; i++) assert(!h_movie_SendIn(self, inputs[i], 0, 0, 666, 4));
-    assert(d.npend == 1 && d.ninfree == MD_NIN - 1);
+    for (int i = 1; i < MD_NIN_AVC; i++) assert(!h_movie_SendIn(self, inputs[i], 0, 0, 666, 4));
+    assert(d.npend == 1 && d.ninfree == MD_NIN_AVC - 1);
     pthread_mutex_destroy(&d.mu); pthread_mutex_destroy(&d.dmu);
 }
 // Native-texture slots (md_rendered): one written into the client's texture stays taken, so no packet is decoded into it before the client's own release can come (GitHub

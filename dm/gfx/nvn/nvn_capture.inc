@@ -166,7 +166,7 @@ static int cap_enc_obj(void *ctx, int kind, uint64_t *field, uint8_t *payload, u
             const prog_t *p = (const prog_t *)(uintptr_t)v; uint64_t k[2] = {v, p->serial};
             void *have = nvn_hm_get(&g_cap_prog, k); if (have) { *field = cap_obj(CAP_K_PROG, (uint64_t)(uintptr_t)have - 1); return 1; }
             uint32_t idx = g_cap_nprog++; nvn_hm_put(&g_cap_prog, k, (void *)(uintptr_t)(idx + 1));
-            cap_prog o = {idx, p->nstage, p->serial, {{0}}, 0, {0}, {0}};
+            cap_prog o = {.index = idx, .nstage = p->nstage, .serial = p->serial, .depth = p->depth};
             for (unsigned s = 0; s < p->nstage && s < 6; s++) if (prog_key(p, s, o.key[s])) o.ok |= (uint8_t)(1u << s);
             cap_iface(prog_get(p), o.iface);
             cap_buf_put(&g_cap_progb, &o, sizeof o); *field = cap_obj(CAP_K_PROG, idx); return 1;
@@ -229,10 +229,21 @@ static int cap_pf_bpp(MTLPixelFormat f, int plane) {   // bytes per pixel of a p
     if (f >= MTLPixelFormatRGBA32Uint && f <= MTLPixelFormatRGBA32Float) return 16;
     return 0;
 }
-// bytes per block of a plane and the block's size in texels (1x1 for plain texels; BC formats 4x4); 0 = a format the capture cannot read back
+// ASTC formats come in three runs (sRGB from 186, LDR from 204, HDR from 222), one per block footprint, 16 bytes a block. The 8x5 and larger footprints sit one value above the
+// order below: the 5th entry (value +5) names no format. Returns 0 for any other format
+static int cap_astc_block(MTLPixelFormat f, uint32_t *bw, uint32_t *bh) {
+    static const uint8_t dim[15][2] = {{4, 4}, {5, 4}, {5, 5}, {6, 5}, {6, 6}, {0, 0}, {8, 5}, {8, 6}, {8, 8}, {10, 5}, {10, 6}, {10, 8}, {10, 10}, {12, 10}, {12, 12}};
+    int base = f >= MTLPixelFormatASTC_4x4_sRGB && f <= MTLPixelFormatASTC_12x12_sRGB ? MTLPixelFormatASTC_4x4_sRGB
+             : f >= MTLPixelFormatASTC_4x4_LDR && f <= MTLPixelFormatASTC_12x12_LDR ? MTLPixelFormatASTC_4x4_LDR
+             : f >= MTLPixelFormatASTC_4x4_HDR && f <= MTLPixelFormatASTC_12x12_HDR ? MTLPixelFormatASTC_4x4_HDR : 0;
+    if (!base || !dim[f - base][0]) return 0;
+    *bw = dim[f - base][0]; *bh = dim[f - base][1]; return 16;
+}
+// bytes per block of a plane and the block's size in texels (1x1 for plain texels; BC formats 4x4; ASTC their footprint); 0 = a format the capture cannot read back
 static int cap_pf_block(MTLPixelFormat f, int plane, uint32_t *bw, uint32_t *bh) {
     *bw = *bh = 1;
     int b = cap_pf_bpp(f, plane); if (b || plane) return b;
+    if ((b = cap_astc_block(f, bw, bh))) return b;
     *bw = *bh = 4;
     if (f == MTLPixelFormatBC1_RGBA || f == MTLPixelFormatBC1_RGBA_sRGB || f == MTLPixelFormatBC4_RUnorm || f == MTLPixelFormatBC4_RSnorm) return 8;
     if ((f >= MTLPixelFormatBC2_RGBA && f <= MTLPixelFormatBC3_RGBA_sRGB) || f == MTLPixelFormatBC5_RGUnorm || f == MTLPixelFormatBC5_RGSnorm
@@ -347,7 +358,10 @@ static void cap_head(void) {
 #undef KV
     cap_put(&g_cap_w, CAP_HEAD, 0, h.p, h.n, 0); cap_buf_free(&h);
     const char *lay = cap_layout(); cap_put(&g_cap_w, CAP_LAYT, 0, lay, strlen(lay), 0);
-    snprintf(line, sizeof line, "tex_pool_n\t%d\nsamp_pool_n\t%d\norigin_ll\t%d\nqueue_origin_ll\t%d\ndepth_zero\t%d\n", g_tpool_n, g_spool_n, atomic_load(&g_origin_ll), g_queue_origin_ll, atomic_load(&g_depth_zero));
+    // sdk_ounce: the Switch 2's NVN2 (dm_sdk_ounce, from the game's sdk module). The replayer runs no guest code and no nvnDeviceInitialize,
+    // so without it NVN2 compute dispatch counts, bindless UBO handles, implicit storage-image usage, MSAA sample rows and timestamp units stay on Switch 1 paths.
+    snprintf(line, sizeof line, "tex_pool_n\t%d\nsamp_pool_n\t%d\norigin_ll\t%d\nqueue_origin_ll\t%d\ndepth_zero\t%d\nsdk_ounce\t%d\n",
+             g_tpool_n, g_spool_n, atomic_load(&g_origin_ll), g_queue_origin_ll, atomic_load(&g_depth_zero), dm_sdk_ounce() != 0);
     cap_put(&g_cap_w, CAP_STAT, 0, line, strlen(line), 0);
 }
 static void cap_pools(uint32_t submit) {   // regions for pools not covered yet (all of them at submit 1), and the replay layer's pool list

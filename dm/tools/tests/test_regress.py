@@ -155,6 +155,20 @@ class Regress(unittest.TestCase):
                     self.assertIn('set ' + missing + ':', result.stderr)
             self.assertEqual(list(Path(td).iterdir()), [])
 
+    def test_list_stops_without_games(self):   # as check and usage do; only list runs here, since they clean Metal's cache before they look
+        env = dict(regress.os.environ, REGRESS_ROOT='', REGRESS_GAMES='', REGRESS_SKIP='')
+        with tempfile.TemporaryDirectory() as td:
+            root, empty = Path(td) / 'harness', Path(td) / 'empty'; empty.mkdir()
+            (empty / 'no-build').mkdir()   # an NSP folder without a Mac build
+            command = [regress.sys.executable, REPO / 'scripts/regress.py', '--root', root]
+            for games in (Path(td) / 'mistyped', empty):
+                with self.subTest(games=games.name):
+                    result = regress.sh([*command, '--games-dir', games, 'list'], cwd=td, env=env)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stderr, f'[RED] regress.py: no game with a Mac build under {games}\n')
+                    self.assertEqual(result.stdout, '')
+            self.assertFalse(root.exists())
+
     def test_interface(self):
         vo, fi = regress.msl_io(VS, 'main0_z', 'vs'), regress.msl_io(PS, 'main0', 'ps')
         self.assertEqual(vo, {'locn0': 'float4', 'locn2': 'float4'})
@@ -779,6 +793,34 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a)
             self.assertEqual(smoke.call_count, 2)   # changed settings record a fresh baseline
 
+    def test_legacy_split_tables_and_package_follow_the_imported_reader(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / 'nsp'
+            build = folder / ('0' * 16 + '_build')
+            (build / 'shader/pkg').mkdir(parents=True)
+            game = regress.Game(folder, build)
+
+            def revision(marker):
+                tree = NS(path=root / marker, id=marker)
+                profile = tree.path / 'dm/games' / game.id
+                profile.mkdir(parents=True)
+                (profile / 'game.tsv').write_text('depth_mode\tgl\n')
+                tools = tree.path / 'dm/gfx/tools'
+                tools.mkdir(parents=True)
+                (tools / 'kpka.py').write_text(f'MARKER = {marker!r}\n')
+                (tools / 'shader_split.py').write_text(
+                    'from pathlib import Path\nimport sys\nfrom kpka import MARKER\n'
+                    'Path(sys.argv[4]).mkdir()\nPath(sys.argv[5]).write_text(MARKER)\n')
+                return tree
+
+            first, second = revision('first'), revision('second')
+            first_profile = game.profile_dir(first)
+            second_profile = game.profile_dir(second)
+            self.assertEqual((first_profile / 'shader_map.tsv').read_text(), 'first')
+            self.assertEqual((second_profile / 'shader_map.tsv').read_text(), 'second')
+            self.assertNotEqual(game.pkg_dir(first), game.pkg_dir(second))
+
     def test_profiles_and_baselines_stay_in_the_game_work_folder(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); folder = root / 'nsp'; folder.mkdir()
@@ -797,6 +839,73 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             env = g.env(tree)
             self.assertEqual(env['DM_GAMES_DIR'], str(g.profile_dir(tree).parent))
             self.assertEqual(env['DM_GAMES_FIRST'], '1')
+
+    def test_derived_profile_omits_linked_patches_across_revisions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (build / 'profile' / f'{gid}.derived.key').write_text('key\n')
+            checkout = root / 'checkout/dm/games' / gid; checkout.mkdir(parents=True)
+            (checkout / 'patches.py').write_text("CUTS = {'checkout': []}\n")
+            (own / 'patches.py').symlink_to(checkout / 'patches.py')   # as derive_profile(shader_only) links it
+
+            # Two distinct revision trees with identical patches.py bytes share the content-keyed
+            # profile directory without leaking a symlink from rev1 into rev2 (which would make
+            # rev2's patch_nso.py see duplicate CUTS across distinct realpaths).
+            rev1 = NS(path=root / 'rev1', id='rev1')
+            rev2 = NS(path=root / 'rev2', id='rev2')
+            bare = NS(path=root / 'bare', id='bare')
+            for tree in (rev1, rev2):
+                p = tree.path / 'dm/games' / gid; p.mkdir(parents=True)
+                (p / 'patches.py').write_text("CUTS = {'same': []}\n")
+            (bare.path / 'dm/games' / gid).mkdir(parents=True)
+
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1, p2, pb = g.profile_dir(rev1), g.profile_dir(rev2), g.profile_dir(bare)
+            self.assertEqual(p1, p2)
+            self.assertEqual(p1, pb)
+            for prof in (p1, p2, pb):
+                self.assertFalse((prof / 'patches.py').exists())
+                self.assertFalse((prof / 'patches.py').is_symlink())
+                self.assertEqual((prof / 'game.tsv').read_text(), 'depth_mode\tgl\n')
+            # Each revision's patch_nso.py still sees only its own dm/games/<id>/patches.py (and none in DM_GAMES_DIR).
+            for tree, expected in ((rev1, [rev1.path / 'dm/games' / gid / 'patches.py']),
+                                   (rev2, [rev2.path / 'dm/games' / gid / 'patches.py']),
+                                   (bare, [])):
+                dm_dir = Path(g.env(tree)['DM_GAMES_DIR'])
+                seen = sorted((tree.path / 'dm/games').glob('*/patches.py')) + sorted(dm_dir.glob('*/patches.py'))
+                self.assertEqual([os.path.realpath(p) for p in seen], [os.path.realpath(p) for p in expected])
+            # Rewriter cache keys still distinguish revisions whose dm/games/<id>/patches.py differs.
+            self.assertEqual(regress.rewriter_key(rev1), regress.rewriter_key(rev2))
+            self.assertNotEqual(regress.rewriter_key(rev1), regress.rewriter_key(bare))
+
+            # A dangling symlink in the build's derived profile is also ignored rather than crashing copytree.
+            (own / 'patches.py').unlink()
+            (own / 'patches.py').symlink_to(root / 'missing/patches.py')
+            (own / 'game.tsv').write_text('depth_mode\tzero\n')
+            dangling = g.profile_dir(rev1)
+            self.assertNotEqual(dangling, p1)
+            self.assertFalse((dangling / 'patches.py').exists())
+            self.assertFalse((dangling / 'patches.py').is_symlink())
+            self.assertEqual((dangling / 'game.tsv').read_text(), 'depth_mode\tzero\n')
+
+    def test_provisional_profile_keeps_regular_patches_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (own / 'patches.py').write_text("CUTS = {'prov1': []}\n")
+            tree = NS(path=root / 'rev', id='rev')
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1 = g.profile_dir(tree)
+            self.assertTrue((p1 / 'patches.py').is_file())
+            self.assertFalse((p1 / 'patches.py').is_symlink())
+            self.assertEqual((p1 / 'patches.py').read_text(), "CUTS = {'prov1': []}\n")
+            (own / 'patches.py').write_text("CUTS = {'prov2': []}\n")
+            p2 = g.profile_dir(tree)
+            self.assertNotEqual(p1, p2)
+            self.assertEqual((p2 / 'patches.py').read_text(), "CUTS = {'prov2': []}\n")
 
     def test_vk_roots_include_runtime_capture(self):
         with tempfile.TemporaryDirectory() as td:

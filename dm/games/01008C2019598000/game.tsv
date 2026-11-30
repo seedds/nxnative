@@ -1,0 +1,36 @@
+# Bluey: The Videogame, Switch update 1.0.13.
+
+# ---- Identity ----
+title_id	01008C2019598000
+program_id	01008C2019598000
+
+# ---- App ----
+name	Bluey: The Videogame
+ipa	BlueyTheVideogame.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	1.0.13	main=421b149333cb768405aaee0da422d121	subsdk0=b94b22a35b112945c8a43e9c40a93821	sdk=871fb219c95d507fd5b45f667d51f9c1
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets6.assets.resS
+zip_store	.assets:.bank:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The opening scene needs alias space beyond the SDK allocator's uncapped reservation. See README.md.
+stdalloc_cap	0x50000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Bluey: The Videogame shaders

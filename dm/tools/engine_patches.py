@@ -1,7 +1,173 @@
 # The rewriter's engine-wide function patches: fixes of middleware code (Unity, Unreal, ...) that hold for every game shipping that engine code, matched by function
 # (dm/tools/nso_match.py) in every game's module of the named kind, whatever the profile and with no build ID. dm/tools/patch_nso.py applies them as it does
-# sdk_patches.py's MATCH_CUTS: to a module whose build has no CUTS, with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
-# patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Each rule names the engine versions it was checked on.
+# sdk_patches.py's MATCH_CUTS (and engine-wide MATCH_STUBS): with a plain line (no red) where nothing matches, as most games ship other engines. A game's own
+# patches.py holds what only that game needs; sdk_patches.py holds Nintendo's SDK. Profiles can also import a shared rule to opt in.
+
+import struct
+
+import nso_asm
+from loader_census import adrp, got_values, ldr64
+from nso_match import MatchError
+
+
+def check_redengine_va_reserve(module, start):
+    # Verify the bl at +0x14 targets the PLT stub for nn::os::AllocateAddressRegion(uintptr_t*, size_t).
+    call_pc = start + 0x14
+    w = struct.unpack_from('<I', module.image, call_pc)[0]
+    if (w & 0xfc000000) != 0x94000000:
+        raise MatchError('virtual-address initializer does not call at +0x14')
+    imm26 = w & 0x3ffffff
+    if imm26 & (1 << 25): imm26 -= 1 << 26
+    plt = call_pc + imm26 * 4
+    if not 0 <= plt <= module.text_end - 16:
+        raise MatchError('virtual-address initializer call target is outside text')
+    w0, w1, _, w3 = struct.unpack_from('<IIII', module.image, plt)
+    page = adrp(w0, plt)
+    load = ldr64(w1)
+    if page is None or load is None or page[0] != 16 or load[:2] != (17, 16) or w3 != 0xd61f0220:
+        raise MatchError('virtual-address initializer does not target a standard PLT stub')
+    got = page[1] + load[2]
+    img = module.image
+    mod0 = struct.unpack_from('<I', img, 4)[0]
+    if img[mod0:mod0 + 4] != b'MOD0':
+        raise MatchError('missing MOD0 header')
+    dyn = mod0 + struct.unpack_from('<i', img, mod0 + 4)[0]
+    tags = {}
+    for k in range(4096):
+        t, v = struct.unpack_from('<qQ', img, dyn + k * 16)
+        if t == 0: break
+        tags.setdefault(t, v)
+    if not {2, 5, 6, 23} <= tags.keys():
+        raise MatchError('missing dynamic relocation tables')
+    symtab, strtab, jmprel, pltrelsz = tags[6], tags[5], tags[23], tags[2]
+    for off in range(jmprel, jmprel + pltrelsz, 24):
+        r_off, r_info, _ = struct.unpack_from('<QQq', img, off)
+        if r_off == got:
+            name_off = struct.unpack_from('<I', img, symtab + (r_info >> 32) * 24)[0]
+            end = img.index(b'\0', strtab + name_off)
+            sym = bytes(img[strtab + name_off:end]).decode('latin1')
+            if sym != '_ZN2nn2os21AllocateAddressRegionEPmm':
+                raise MatchError(f'virtual-address initializer calls {sym}, not nn::os::AllocateAddressRegion')
+            return
+    raise MatchError('virtual-address initializer PLT slot has no JMPREL entry')
+
+
+def check_lets_go_period_table(module, start):
+    # Match the relocated table behind the constructor's ADRP/LDR, whose
+    # address the fingerprint normalizes across builds.
+    page_word, load_word = struct.unpack_from('<II', module.image, start + 0xc0)
+    page = adrp(page_word, start + 0xc0)
+    load = ldr64(load_word)
+    if page is None or load is None or page[0] != load[1]:
+        raise MatchError('the frame-period table load does not match')
+    table = got_values(module.image).get(page[1] + load[2])
+    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+    if table is None or table < module.text_end or module.image[table:table + len(periods)] != periods:
+        raise MatchError('the first two frame periods are not 16,666,667 and 33,333,334 ns')
+
+
+# Both Let's Go profiles import this rule through their MATCH_CUTS. The framework constructor initializes the
+# periods that drive presentation and simulation. Their application override
+# resets the simulation period every update, so the two cuts apply together.
+lets_go_frame_periods = {
+    'name': 'one-tick render and simulation periods',
+    'functions': [
+        {'size': 0x224,
+         'fingerprints': ['2ceb7798508227178c3b40a4a1cab7d56793ccedf9727f84185b533edc596b94'],
+         'check': check_lets_go_period_table,
+         'cuts': [(0xc8, '080540f9', '080140f9', 'initialize both frame periods from the one-tick entry')]},
+        {'size': 0x18,
+         'fingerprints': ['81673279c08d7094e975f22e4d974b45e6b994714cb3257a3ff11ccb06bba883'],
+         'cuts': [(0x10, 'e2030032', '02008052', 'select the one-tick simulation period on every update')]},
+    ],
+}
+
+lets_go_frame_period_binding = [{
+    'what': 'one-tick render and simulation periods',
+    'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'why': "the profiles choose a faster default and the game's application override sets the simulation period. Both functions and the relocated period table must match",
+    'checked': 'Pikachu and Eevee 1.0.0 and 1.0.2 match both functions and the period table offline',
+}]
+
+
+# Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
+# import this rule through their MATCH_STUBS.
+#
+# The renderer manager drives a dedicated RenderThread (core 2, priority 58) with two manual-clear nn::os events:
+#   +0x470 (kick): initialized 0; kick_render (main+0x8ba40 on 1.3.0) signals it; RenderThread (main+0x8bca0) waits and clears it.
+#   +0x480 (done): initialized 1; RenderThread signals it after EndFrame (main+0x8bd04); wait_render (main+0x8bbe4) waits and clears it.
+#
+# Two data races in kick_render / wait_render break on Apple Silicon:
+# 1. Premature kick before set_resolve: kick_render signals +0x470 at +0x1c..+0x20, then takes ~90 instructions before calling set_resolve
+#    (main+0x9dcc1c at +0x18c) to populate the non-double-buffered MSAA resolve target at [renderer + 0x1210..0x1224], which EndFrame (main+0x9dc694)
+#    clears to NULL after every frame. When RenderThread on another core reaches main+0x9d9f08 before set_resolve runs, it dereferences NULL
+#    in main+0xf28c (SIGSEGV at addr=0x20). Core preemption does not prevent this because producer (core 0) and RenderThread (core 2) run on different cores.
+# 2. Stale done event at boot: +0x480 starts signaled (1), and startup calls kick_render twice without an intervening wait_render (main+0x1f4ae8,
+#    then main+0x1f4858). The first wait_render (main+0x1f4864) consumes the stale signal immediately, shifting +0x480 one frame ahead of RenderThread
+#    so main+0x1f5e28 returns while RenderThread is still inside frame 4; main thread then enters BeginFrame/EndFrame (main+0x1f863c..+0x1f866c)
+#    concurrently with RenderThread, hitting NVN command-buffer re-entry ([RED] BeginRecording re-entered) and concurrent WindowAcquireTexture.
+#
+# Root-cause synchronization fix (three sites, all position-independent):
+# Maintain the invariant "+0x480 == 1 iff RenderThread is idle":
+# - wait_render (+0x60..+0x68): return after WaitEvent(+0x480) without clearing +0x480, so repeated waits stay idempotent and +0x480 reflects idle state.
+# - kick_render (+0x18): wait for +0x480 (RenderThread idle), clear +0x480 (RenderThread busy), store the do_render flag ([mgr + 0x454]),
+#   and skip the premature SignalEvent(+0x470) at +0x1c..+0x20.
+# - kick_render (+0x190, after set_resolve and the cbz bypass): signal +0x470 through callee-saved x23 (mgr + 0x180, so [x23, #0x2f0] == mgr + 0x470)
+#   so RenderThread only wakes after set_resolve has published [renderer + 0x1210..0x1224].
+def peace_walker_render_thread_sync_stub(ctx):
+    wait_fn = ctx.others.get('wait_render')
+    render_fn = ctx.others.get('render_thread')
+    sig_ev = ctx.others.get('nn_signal_event')
+    wait_ev = ctx.others.get('nn_wait_event')
+    clr_ev = ctx.others.get('nn_clear_event')
+    if None in (wait_fn, render_fn, sig_ev, wait_ev, clr_ev):
+        return
+    kick = ctx.base
+    ctx.site(kick + 0x18, '01501139')                       # strb w1, [x0, #0x454]
+    ctx.site(kick + 0x190, 'f44f43a9')                      # ldp x20, x19, [sp, #0x30]
+    ctx.site(wait_fn + 0x60, 'e00313aaf44f41a9fd7bc2a8')    # mov x0, x19; ldp x20, x19, [sp, #0x10]; ldp x29, x30, [sp], #0x20
+
+    begin = ctx.here()
+    ctx.emit(nso_asm.MOVX(20, 1))                                   # save do_render flag (x20 is callee-saved, dead until kick + 0x2c)
+    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480] (done EventType*)
+    ctx.emit(nso_asm.BL(ctx.here(), wait_ev))                       # wait until RenderThread is idle (+0x480 == 1)
+    ctx.emit(nso_asm.LDRX(0, 19, 0x480 // 8))                       # ldr x0, [x19, #0x480]
+    ctx.emit(nso_asm.BL(ctx.here(), clr_ev))                        # mark RenderThread busy (+0x480 = 0)
+    ctx.emit(0x39115274)                                            # strb w20, [x19, #0x454] (original instruction while RenderThread is idle)
+    ctx.emit(nso_asm.B(ctx.here(), kick + 0x24))                    # skip original add x0, x0, #0x470; bl SignalEvent
+
+    end = ctx.here()
+    ctx.emit(nso_asm.LDRX(0, 23, 0x2f0 // 8))                       # ldr x0, [x23, #0x2f0] (x23 == mgr + 0x180 -> kick EventType* at +0x470)
+    ctx.emit(nso_asm.BL(ctx.here(), sig_ev))                        # wake RenderThread after set_resolve has published resolve target
+    ctx.emit(nso_asm.LDP(20, 19, 31, 0x30))                         # ldp x20, x19, [sp, #0x30] (original instruction)
+    ctx.emit(nso_asm.B(ctx.here(), kick + 0x194))
+
+    ctx.put(kick + 0x18, [nso_asm.B(kick + 0x18, begin)], 'kick_render: wait+clear done event (+0x480) before writing frame state, defer kick (+0x470)')
+    ctx.put(kick + 0x190, [nso_asm.B(kick + 0x190, end)], 'kick_render: signal RenderThread (+0x470) after set_resolve')
+    ctx.put(wait_fn + 0x60, [nso_asm.LDP(20, 19, 31, 0x10), nso_asm.LDP_POST(29, 30, 31, 0x20), 0xD65F03C0],
+            'wait_render: keep done event (+0x480) signaled while RenderThread is idle')
+
+
+peace_walker_render_thread_sync = {
+    'name': 'render-thread synchronization',
+    'size': 0x1a4,
+    'fingerprints': ['2784f9a010822523817f5275051321a25e2c39726a8eb29234607c718a4ad0bf'],
+    'stub': peace_walker_render_thread_sync_stub,
+    'others': {
+        'wait_render': {'size': 0x70, 'fingerprints': ['056a63c16f229c5deb43f2d94e33129a54436e7c7caed748206575279030bc08']},
+        'render_thread': {'size': 0xa4, 'fingerprints': ['25ba2e18e9ae036f75d547cd9c5abdbff1b808f9fd1f1b18ab733112274587a2']},
+        'nn_signal_event': {'size': 0x4, 'fingerprints': ['bfe9eaa0c2306b5d6587fd01d26d9973b0ea716c9d567f46c5a561bebe4b4556']},
+        'nn_wait_event': {'size': 0x4, 'fingerprints': ['31dfee1fbfc85e7c39007e4fe42e9f5421efbf4f37a1bf5afcac7902077e04fd']},
+        'nn_clear_event': {'size': 0x4, 'fingerprints': ['955a92d0347d4ef7fc50ddcf472976c4985cc68888fee32c659c0a11f15f8cde']},
+    },
+}
+
+peace_walker_render_thread_sync_binding = [{
+    'what': 'render-thread synchronization (defer kick past set_resolve, track idle state in done event)', 'now': 'game', 'goal': 'game', 'purpose': 'race',
+    'checked': '1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
+    'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
+}]
+
 
 MATCH_CUTS = {'main': [
     # Unity 2018's ThreadedStreamBuffer, the ring buffer every Unity worker thread is fed through (UnityGfxDeviceWorker, BatchDeleteObjects, ...), wakes a sleeping side with a Dekker
@@ -18,6 +184,7 @@ MATCH_CUTS = {'main': [
     # helper of another body in the other two builds, hence its three fingerprints.
     # Checked 2026-11-20: Untitled Goose Game 1.1.2 (Unity 2018.4.1f1): the first three functions match at main+0x182ed20, +0x182f310 and +0x182f650. The fourth
     # (main+0x182fa50) calls a different log helper and keeps the stlr w25 to +0xd8 and the ldr of +0x40 at +0x168. Unity 2017.4 (Cuphead, AI: THE SOMNIUM FILES) has other code there, not reviewed.
+    # Thronebreaker 1.0.2 (Unity 2018.4.2f1) keeps the same writer-sleep handshake and the plain load at +0x168. Its game note records the ordering test.
     {'name': 'Unity 2018 ThreadedStreamBuffer: load-acquires after its store-releases', 'functions': [
         # the reader going to sleep (FINAL FANTASY CRYSTAL CHRONICLES 1.0.3 main+0x1e67930)
         {'size': 528, 'fingerprints': ['6b48e9a19281a61d041d534127efd9514bcfd37c971463d342ed1ffe3bde0630'], 'cuts': [
@@ -34,8 +201,114 @@ MATCH_CUTS = {'main': [
             (0x2bc, '080140b9', '08fddf88', 'stream writer: ldr w8,[x8] → ldar ("reader sleeping" after the store-release of the write position)')]},
         # the writer going to sleep (main+0x1e68660; Raging Loop's and FINAL FANTASY CRYSTAL CHRONICLES 1.0.0's call a log helper of another body)
         {'size': 576, 'fingerprints': ['aa8a3dc16b30ea6c510161b632162019a41a95b81a71ccf909d439a08691b1b6', '57a283d159be07dc3178d4158ddecd7c4ebb34e6631a7965111c38c02724b2f2',
-                                     'eb41f41ceeffc7e1428740e81625bc7b8aa12aa6823cf1fd4152e50e752e2d4f',
-                                     '1ef244e58a3747e8662a00de83267f6eb3add6bdc8bb0f93639f08eada3e74bb'], 'cuts': [
+                                     'eb41f41ceeffc7e1428740e81625bc7b8aa12aa6823cf1fd4152e50e752e2d4f', '1ef244e58a3747e8662a00de83267f6eb3add6bdc8bb0f93639f08eada3e74bb',
+                                     'e1bff2e6d23005e70825edfaa2b79abb67f475c3615a6d364cebc76befd49815'], 'cuts': [
             (0x168, '290140b9', '29fddf88', 'stream writer going to sleep: ldr w9,[x9] → ldar (read position after the store-release of "writer sleeping")')]},
     ]},
+
+    # REDengine 3 (The Witcher 3: Wild Hunt) reserves a 48 GiB address region in DT_INIT_ARRAY[0] without checking the result, then bumps four sub-ranges sequentially out of it:
+    # 8 GiB for the small-block slab allocator (which pre-commits exactly 340 x 1 MiB slabs = 340 MiB once and recycles them), 32 GiB for the main TLSF heap (initial commit
+    # 0x6e900000 = 1.7275 GiB, growing in 4 MiB steps, TLSF table sized dynamically from end - start), 33.7 MiB (0x21b0000) for a fixed TLSF pool, and 40 MiB for a 2 x 20 MiB pool.
+    # Nothing places fixed offsets inside the 48 GiB region. On iOS without the extended-virtual-addressing entitlement, the 48 GiB reservation fails and the first 1 MiB commit
+    # traps with 0xe03. Shrinking the reservation to 2.75 GiB (384 MiB small-block + 2.25 GiB TLSF + 73.7 MiB fixed pools = 2.697 GiB) leaves >530 MiB of TLSF growth headroom
+    # (more than the Switch's 3.21 GiB app pool can physically commit beside the fixed and GPU pools) and ~615 MiB of room for separate regions inside the standard 4.375 GiB iPhone
+    # alias region. Marked alias_only so the Mac loader restores the original 48 / 8 / 32 GiB instructions under its 64 GiB alias region (GitHub issue #3384).
+    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
+        # 4.04b (0100E67012924000 v262144: main+0x89d8, main+0x4db0)
+        {'size': 40, 'fingerprints': ['cf21ec09194b61c5ab5089baa0e6828d81e59b53fc934b7ae717abf9e0e8c05a'],
+         'check': check_redengine_va_reserve, 'cuts': [
+            (0x10, '8101c0d2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
+        {'size': 104, 'fingerprints': ['7234b1b192c7cd2c2e41d3de09ed19705e1e99c341cbc0b4dc9e0918ffb9cf35'], 'cuts': [
+            (0x0c, '4900c0d2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
+            (0x30, '0901c0d2', '0900b2d2', 'REDengine 3 TLSF heap VA range: mov x9,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
+    ]},
+    {'name': 'REDengine 3 virtual address reservation: 48 GiB → 2.75 GiB for iOS alias region', 'alias_only': True, 'functions': [
+        # 3.7 (0100E67012924000 v0: main+0x350f80, main+0x34dff0)
+        {'size': 40, 'fingerprints': ['43e8e08ff50941a5a62ab644eb293732d0b1bc859d50efabef60dd7e1fd50342'],
+         'check': check_redengine_va_reserve, 'cuts': [
+            (0x10, 'e1075eb2', '0100b6d2', 'REDengine 3 VA reservation: mov x1,#0xc00000000 (48 GiB) → #0xb0000000 (2.75 GiB)')]},
+        {'size': 124, 'fingerprints': ['22b574f20fe0a891908c0e2659d6cc43232ee8d851e5d9afe01995480e2b2170'], 'cuts': [
+            (0x14, 'e9035fb2', '0900a3d2', 'REDengine 3 small-block VA range: mov x9,#0x200000000 (8 GiB) → #0x18000000 (384 MiB)'),
+            (0x40, 'e8035db2', '0800b2d2', 'REDengine 3 TLSF heap VA range: mov x8,#0x800000000 (32 GiB) → #0x90000000 (2.25 GiB)')]},
+    ]},
+]}
+
+
+# REDengine 3 (The Witcher 3: Wild Hunt) clears its 256-bin (1,024-byte) luminance histogram SSBO with a compute shader and immediately dispatches the atomic fill into
+# the same SSBO with no nvnCommandBufferBarrier between them (it only records barrier 0x21 = ORDER_PRIMITIVES | INVALIDATE_SHADER between fill and reduce). Under NVN's
+# barrier model, Metal 4's concurrent compute encoder can overlap clear and fill, dropping histogram counts until the reducer writes NaN and eye adaptation latches max
+# exposure permanently (GitHub issue #3048, docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
+# - 4.04 (0100E67012924000 v262144): ClearBuffer (0xf58c9c, size 0xbc) is a standalone void helper whose sole caller is eye adaptation (0xfe1880), and Barrier0x21
+#   (0x864d80, size 0x28) is a 0-arg void tail-call wrapper for nvnCommandBufferBarrier(cmd, 0x21). Replacing ClearBuffer's final ret (+0xb8) with b Barrier0x21 emits the
+#   missing barrier right after the compute clear with zero trampoline overhead.
+# - 3.7 (0100E67012924000 v0 main+0x1c46e70; 0100BFE00E9CA000 3.7 main+0x1c50800): ClearBuffer and the barrier call are inlined into the 0xd42c-byte eye-adaptation
+#   function. The trampoline calls nvnCommandBufferBarrier(cmd, 0x21) before dispatching the fill at +0x6f4 using the same command-buffer lookup the game uses at +0x798..+0x7cc.
+def redengine_histogram_clear_barrier_404(ctx):
+    barrier = ctx.others.get('barrier')
+    if barrier is None:
+        return
+    ctx.site(ctx.base + 0xac, 'f44f43a9fe5742a9ff030191c0035fd6')
+    ctx.site(barrier + 0x0c, '2104805200010191')
+    ctx.site(barrier + 0x1c, '020140f9fe0741f840001fd6')
+    ret_off = ctx.base + 0xb8
+    ctx.put(ret_off, [nso_asm.B(ret_off, barrier)],
+            'REDengine 3 ClearBuffer: tail-call nvnCommandBufferBarrier(0x21) after compute clear')
+
+
+def redengine_histogram_clear_barrier_37(ctx):
+    base = ctx.base
+    fill_call = base + 0x6f4
+    ctx.site(base + 0x6dc, '00555af9080040f9083540f9e1031b2ae2030032e303003200013fd6')
+    ctx.site(base + 0x798, '09e386522900a0720a5e8452096969b8290500512821aa9b096c9e52c90ea072086969f800010191')
+    ctx.site(base + 0x7c8, '2104805200013fd6')
+    device_state = ctx.address(base + 0x708)
+    barrier = ctx.address(base + 0x7c0)
+    start = ctx.here()
+    emit = ctx.emit
+
+    emit(nso_asm.STP_PRE(0, 1, 31, -0x30))
+    emit(nso_asm.STP(2, 3, 31, 0x10))
+    emit(nso_asm.STP(8, 30, 31, 0x20))
+
+    # The same current-command-buffer lookup the game uses after the fill.
+    emit(nso_asm.ADRP(8, ctx.here(), device_state))
+    emit(nso_asm.LDRX(8, 8, (device_state & 0xFFF) // 8))
+    for word in (
+        0x5286E309,  # mov w9, #0x3718
+        0x72A00029,  # movk w9, #1, lsl #16
+        0x52845E0A,  # mov w10, #0x22f0
+        0xB8696909,  # ldr w9, [x8, x9]
+        0x51000529,  # sub w9, w9, #1
+        0x9BAA2128,  # umaddl x8, w9, w10, x8
+        0x529E6C09,  # mov w9, #0xf360
+        0x72A00EC9,  # movk w9, #0x76, lsl #16
+        0xF8696908,  # ldr x8, [x8, x9]
+    ):
+        emit(word)
+    emit(nso_asm.ADDI(0, 8, 0x40))
+    emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    emit(nso_asm.LDRX(8, 8, (barrier & 0xFFF) // 8))
+    emit(0x52800421)  # mov w1, #0x21
+    emit(nso_asm.BLR(8))
+
+    emit(nso_asm.LDP(8, 30, 31, 0x20))
+    emit(nso_asm.LDP(2, 3, 31, 0x10))
+    emit(nso_asm.LDP_POST(0, 1, 31, 0x30))
+    emit(nso_asm.BR(8))  # Original fill call with its arguments and return address.
+    ctx.put(fill_call, [nso_asm.BL(fill_call, start)],
+            'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
+
+
+MATCH_STUBS = {'main': [
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xbc,
+     'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],
+     'stub': redengine_histogram_clear_barrier_404,
+     'others': {
+         'barrier': {'size': 0x28, 'fingerprints': ['5e351f6eddbbb4a8f79ce2033578d4321cbe59fe3e156f2132a456a27528fb7e']},
+     }},
+    {'name': 'REDengine 3 luminance histogram clear barrier',
+     'size': 0xd42c,
+     'fingerprints': ['fa6f9beb157e4152707c57e81bc38ae38085a05b465fc36b1e2dea1176a8155a'],
+     'stub': redengine_histogram_clear_barrier_37},
 ]}

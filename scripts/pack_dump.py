@@ -77,17 +77,30 @@ def is_dump(folder):   # whether a folder has the layout above: a base game's co
     return any(is_version(p) for p in ups)
 
 
+def identities(dump, app, vers):
+    """(application owner ID, add-on content base ID) from the dump's selected control metadata (newest update, then base),
+    falling back to owner = app & ~0xFFF and aoc_base = owner + 0x1000 (matching pack_nup.py)."""
+    base = base_of(dump)
+    ordered = [vers[v] for v in sorted(vers, reverse=True)] + ([base] if base else [])
+    parsed = [_nacp.ids(p) for src in ordered if (p := control_sources(src, app=app)['control.nacp']) is not None]
+    owner = next((o for o, _ in parsed if o is not None), app & ~0xFFF)
+    aoc = next((a for _, a in parsed if a is not None), owner + 0x1000)
+    return owner, aoc
+
+
 def scan(dump):
     """What a dump folder holds: (title ID, {update version: its folder}, {DLC title ID: its RomFS folder}). The title ID is the base game's program ID, else the newest whole update's"""
     if not is_dump(dump): raise Error(f'{dump}: no base/exefs/main.npdm with a RomFS in base/ or updates/<version>/, nor exefs/main.npdm and romfs in the folder or in updates/<version>/')
     vers = updates(dump)
     app = program_id((base_of(dump) or max((p for p in vers.values() if is_version(p)), key=lambda p: int(p.name))) / 'exefs/main.npdm')
-    if app & 0xFFF: raise Error(f'{dump}: base program ID {app:016X} is not a base title ID')
+    if app & 0x800: raise Error(f'{dump}: base program ID {app:016X} is not a base title ID')
+    owner, aoc_base = identities(dump, app, vers)
     dlc = {}
     for d in sorted(p for p in (dump / 'dlc').iterdir() if p.is_dir()) if (dump / 'dlc').is_dir() else []:
         try: tid = int(d.name, 16)
         except ValueError: raise Error(f'{d}: not a DLC title ID') from None
-        if not 0 < tid - app - 0x1000 <= 2000: raise Error(f'{d}: {tid:016X} is not a DLC of {app:016X}')
+        if not 0 < tid - aoc_base <= 2000:
+            raise Error(f'{d}: {tid:016X} is not a DLC of {owner:016X} (its add-on content IDs start at {aoc_base:016X})')
         roms = sorted(d.glob('*/romfs')) or ([d / 'romfs'] if (d / 'romfs').is_dir() else [])
         if len(roms) != 1: raise Error(f'{d}: expected one <n>/romfs folder, found {len(roms)}')
         dlc[tid] = roms[0]
@@ -101,12 +114,12 @@ def pick_icon(directory):   # Control NCA localized JPEG in NACP language order 
     return next((p for p in sorted(directory.glob('icon_*.dat')) if p.is_file()), None)
 
 
-def control_sources(src):
+def control_sources(src, app=None):
     """Extracted Control NCA files inside a chosen version directory (src), with loose src/{control.nacp,icon.jpg} fallback.
     An Ounce (0400) program prefers control/Acd_1/ over control/; other programs ignore Acd_1/. Never walks above src."""
     ctrl = src / 'control'
     try: ounce = program_id(src / 'exefs/main.npdm') >> 56 == 0x04
-    except (OSError, Error): ounce = False
+    except (OSError, Error): ounce = (app >> 56 == 0x04) if app is not None else False
     acd = ctrl / 'Acd_1'
     dirs = (acd, ctrl) if ounce and acd.is_dir() else (ctrl,)
     nacp_src = next((p for p in (*(d / 'control.nacp' for d in dirs), src / 'control.nacp') if p.is_file()), None)
@@ -125,16 +138,24 @@ def copy_control(src, out):   # map extracted Control NCA metadata to nx_extract
         clone(source, dest)
 
 
+def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
+    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+    else: path.unlink(missing_ok=True)
+
+
 def pack_version(src, app, out, say=print):   # one version's folder (base/ or updates/<version>/) → out/ExeFS, out/RomFS.img and control metadata
     if not (src / 'exefs/main').is_file() or not (src / 'exefs/main.npdm').is_file() or not (src / 'romfs').is_dir(): raise Error(f'{src}: no exefs/main, exefs/main.npdm and romfs')
     if (pid := program_id(src / 'exefs/main.npdm')) != app: raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
+    _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     exefs(src / 'exefs', out / 'ExeFS')
     copy_control(src, out)
     pack(src / 'romfs', out / 'RomFS.img', say)
+    for name in ('html', 'html.key', 'romfs_programs'): _remove_entry(out / name)
 
 
-def pack_dlc(app, dlc, aoc, say=print):   # {DLC title ID: its RomFS folder} → aoc/<index>.img; images of DLC no longer in the folder go
-    want = {f'{tid - app - 0x1000}.img': roms for tid, roms in dlc.items()}
+def pack_dlc(app, dlc, aoc, say=print, *, aoc_base=None):   # {DLC title ID: its RomFS folder} → aoc/<index>.img; images of DLC no longer in the folder go
+    base = (app & ~0xFFF) + 0x1000 if aoc_base is None else aoc_base
+    want = {f'{tid - base}.img': roms for tid, roms in dlc.items()}
     if aoc.is_dir():
         for f in aoc.iterdir():
             if f.name.removesuffix('.inputs.json') not in want: f.unlink()
@@ -155,12 +176,13 @@ def main():
         base = base_of(dump)
         if not ver and not base: raise Error(f'{dump}: no base game (base/), only updates {", ".join(map(str, sorted(vers)))}')
         src = vers[ver] if ver else base
+        _, aoc_base = identities(dump, app, vers)
         work = (a.work_dir or dump / f'{app:016X}_build').resolve()
         out = work / 'extract' / f'v{ver}'
         print(f'{app:016X} version {ver}: {src}', flush=True)
         say = lambda s: print(s, flush=True)
         pack_version(src, app, out, say)
-        pack_dlc(app, dlc, work / 'aoc', say)
+        pack_dlc(app, dlc, work / 'aoc', say, aoc_base=aoc_base)
     except Error as e: sys.exit(f'[RED] {e}')
     print(f'done: {out}' + (f', {len(dlc)} DLC in {work / "aoc"}' if dlc else ''))
 

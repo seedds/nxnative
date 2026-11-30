@@ -1,0 +1,42 @@
+# The Elder Scrolls V: Skyrim 1.1.404.0, Creation Engine, SDK 14.3.0, NVN.
+
+# ---- Identity ----
+title_id	01000A10041EA000
+program_id	01000A10041EA000
+
+# ---- App ----
+name	The Elder Scrolls V: Skyrim
+ipa	TheElderScrollsVSkyrim.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v393216	1.1.404.0	main=0c0cac3fcf0f0beb9dcf79cb68e30739	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/Skyrim.esm
+zip_store	.bik:.bsa:.esm:.metallib
+
+# ---- Memory ----
+# The boot reserves through alias +6.92 GiB. Keep 8 GiB of alias space and the
+# survey's existing stack and heap partition. This reservation needs extended VA on iOS.
+mem_reserve	0x228000000
+mem_alias	0x200000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 8 MiB of system resource.
+sys_resource	0x800000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	The Elder Scrolls V: Skyrim shaders
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode selects near zero at boot.
+depth_mode	zero
+
+# Skyrim advances by elapsed time. The display interval paces its frame loop.
+fps_target	60
+present_interval	display

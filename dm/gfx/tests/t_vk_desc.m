@@ -171,7 +171,7 @@ int main(void) {
         VkDescriptorSet s3; h_vkAllocateDescriptorSets(dev, &ai, &s3);
         VkGraphicsPipelineCreateInfo gci = {.sType = VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO, .layout = pl};   // no stages: made and handed out without a Metal state
         VkPipeline p; h_vkCreateGraphicsPipelines(dev, NULL, 1, &gci, NULL, &p);
-        CHECK(L3->refs == 3, "the set layout is held by its handle, the set and the pipeline");
+        CHECK(L3->refs == 4, "the set layout is held by its handle, the set, the pipeline layout and the pipeline");
         h_vkDestroyPipelineLayout(dev, pl, NULL); h_vkDestroyDescriptorSetLayout(dev, L3, NULL);
         CHECK(L3->refs == 2, "destroying the layouts drops only the handle's hold");
         CHECK(p->pc_size == 96 && p->nset == 1 && p->set[0] == L3, "the pipeline keeps its push-constant size and set layout");
@@ -191,6 +191,57 @@ int main(void) {
         h_vkDestroyRenderPass(dev, rp, NULL);
     }
     CHECK(!wdss, "a destroyed pipeline releases its dynamic depth-stencil state");
+    @autoreleasepool {
+        VkPhysicalDevicePushDescriptorPropertiesKHR props = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PUSH_DESCRIPTOR_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2 = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, .pNext = &props};
+        h_vkGetPhysicalDeviceProperties2(&g_pdev, &p2);
+        CHECK(props.maxPushDescriptors == MAX_PUSH_DESCRIPTORS, "the driver reports its push descriptor limit");
+
+        VkDescriptorSetLayoutBinding binding = {0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 2, VK_SHADER_STAGE_VERTEX_BIT, NULL};
+        VkDescriptorSetLayoutCreateInfo dci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO,
+            .flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR, .bindingCount = 1, .pBindings = &binding};
+        VkDescriptorSetLayout layout; h_vkCreateDescriptorSetLayout(dev, &dci, NULL, &layout);
+        VkPipelineLayoutCreateInfo lci = {.sType = VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO, .setLayoutCount = 1, .pSetLayouts = &layout};
+        VkPipelineLayout lp; h_vkCreatePipelineLayout(dev, &lci, NULL, &lp);
+        VkPipelineLayout same; h_vkCreatePipelineLayout(dev, &lci, NULL, &same);
+        VkPushConstantRange range = {VK_SHADER_STAGE_VERTEX_BIT, 0, 4};
+        lci.pushConstantRangeCount = 1; lci.pPushConstantRanges = &range;
+        VkPipelineLayout other; h_vkCreatePipelineLayout(dev, &lci, NULL, &other);
+        h_vkDestroyDescriptorSetLayout(dev, layout, NULL);
+
+        struct VkCommandBuffer_T cb = {0};
+        struct VkBuffer_T buffer = {0};
+        VkDescriptorBufferInfo bi = {&buffer, 64, 128};
+        VkWriteDescriptorSet write = {.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, .descriptorCount = 1,
+            .descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, .pBufferInfo = &bi};
+        h_vkCmdPushDescriptorSetKHR(&cb, VK_PIPELINE_BIND_POINT_GRAPHICS, lp, 0, 1, &write);
+        VkDescriptorSet first = cb.sets[0][0].pushed;
+        VkDescriptorUpdateTemplateEntry entry = {0, 1, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 0, sizeof bi};
+        VkDescriptorUpdateTemplateCreateInfo tci = {.sType = VK_STRUCTURE_TYPE_DESCRIPTOR_UPDATE_TEMPLATE_CREATE_INFO,
+            .descriptorUpdateEntryCount = 1, .pDescriptorUpdateEntries = &entry,
+            .templateType = VK_DESCRIPTOR_UPDATE_TEMPLATE_TYPE_PUSH_DESCRIPTORS_KHR,
+            .pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS, .pipelineLayout = same};
+        VkDescriptorUpdateTemplate t; h_vkCreateDescriptorUpdateTemplate(dev, &tci, NULL, &t);
+        bi.offset = 128;
+        h_vkCmdPushDescriptorSetWithTemplateKHR(&cb, t, same, 0, &bi);
+        VkDescriptorSet second = cb.sets[0][0].pushed;
+        CHECK(first->d[0].off == 64 && first->d[1].off == 0, "the first push owns an immutable snapshot");
+        CHECK(second->d[0].off == 64 && second->d[1].off == 128, "a compatible template push preserves untouched descriptors");
+
+        write.dstArrayElement = 1; bi.offset = 192;
+        h_vkCmdPushDescriptorSetKHR(&cb, VK_PIPELINE_BIND_POINT_GRAPHICS, other, 0, 1, &write);
+        VkDescriptorSet third = cb.sets[0][0].pushed;
+        CHECK(third->d[0].off == 0 && third->d[1].off == 192, "an incompatible layout discards the previous descriptors");
+        h_vkCmdPushDescriptorSetKHR(&cb, VK_PIPELINE_BIND_POINT_COMPUTE, same, 0, 1, &write);
+        CHECK(cb.sets[0][0].pushed == third && cb.sets[1][0].pushed != third, "graphics and compute pushes have independent state");
+        rs_t state = {0}; replay_ops(&state, &cb);
+        CHECK(state.set[0].s == third && state.cset[0].s == cb.sets[1][0].pushed, "replay binds each snapshot to its recorded bind point");
+        h_vkDestroyDescriptorUpdateTemplate(dev, t, NULL);
+        h_vkDestroyPipelineLayout(dev, other, NULL); h_vkDestroyPipelineLayout(dev, same, NULL); h_vkDestroyPipelineLayout(dev, lp, NULL);
+        cb_reset(&cb);
+        CHECK(!cb.pushes && !cb.n && !cb.sets[0][0].pushed && !cb.sets[1][0].pushed, "command-buffer reset releases its push snapshots");
+        free(cb.buf);
+    }
     // Pipeline depth bounds test (pipe_make, vkCmdSetDepthBounds, nvn_dbnd.h): static bounds resolved with the pipeline;
     // with VK_DYNAMIC_STATE_DEPTH_BOUNDS Vulkan ignores the static bounds and pre_draw resolves the dynamic command's bounds.
     @autoreleasepool {

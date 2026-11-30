@@ -50,6 +50,7 @@ static void mii_default(mii_charinfo *c, int gender, int index) {
     c->glass_color = 8; c->glass_scale = 4; c->glass_y = 10;
     c->mole_scale = 4; c->mole_x = 2; c->mole_y = 20;
 }
+void dm_mii_default_charinfo(void *out) { mii_default(out, 0, 0); }   // an amiibo's owner (hle_sdk16.c)
 
 // The console's Mii database, from the player's own console: <DM_SYSTEM_DIR>/save/8000000000000030/MiiDatabase.dat, the mii service's system save as the Switch and the Switch 2 keep it
 // (Switch 2 program 0400000000000039 mounts that save as "mii" and reads mii:/MiiDatabase.dat). The file is 0x1a98 bytes: "NFDB", 100 StoreData of 0x44 bytes, the version (1) at +0x1a94,

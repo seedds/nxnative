@@ -13,7 +13,7 @@
 #       (checking the tools against dmsh_chain.lock, and rewriting it, is tool_lock.py's: the checks decide no output, so they are outside V and the shaders' cache keys)
 # Environment: XLATE_DEBUG / XLATE_REDUCED (same meaning as in dmsh_build.py, default 1 / 1), DMSH_SCONST (dmsh_wide.constant_reads, default fp; non-default options yield a different V, which the host will not load)
 from typing import Any
-import os, sys, ast, hashlib
+import gzip, os, sys, ast, hashlib
 from pathlib import Path
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HERE = os.path.dirname(os.path.abspath(__file__)); GFX = os.path.dirname(HERE); HOME = os.path.expanduser('~')
@@ -27,7 +27,7 @@ FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'StructuredIr/ShaderProperties.cs', 'StructuredIr/AstOperand.cs', 'StructuredIr/AstOptimizer.cs', 'StructuredIr/StructuredProgram.cs',
     'Translation/Optimizations/BindlessElimination.cs', 'Translation/Optimizations/Optimizer.cs',
     'Translation/Optimizations/GlobalToStorage.cs', 'CodeGen/Spirv/SpirvGenerator.cs')]
-FILES += ['tools/' + f for f in ('dmsh_rt.py', 'dmsh_rt_build.py', 'dmsh_rt_compile.py', 'shader_split.py', 'dmsh_wrap.py')]
+FILES += ['tools/' + f for f in ('dmsh_rt.py', 'dmsh_rt_build.py', 'dmsh_rt_compile.py', 'shader_split.py', 'shader_binary.py', 'dmsh_wrap.py')]
 FILES += ['../third_party/ryujinx/src/Ryujinx.Graphics.Shader/' + f for f in (
     'IGpuAccessor.cs', 'Decoders/DecoderAmpere.cs', 'Instructions/InstEmitAmpere.cs',
     'Instructions/InstEmitAmpereAlu.cs', 'Instructions/InstEmitAmpereMem.cs',
@@ -110,11 +110,17 @@ def load_game():   # the current game profile (DM_GAME), only for what needs one
 def profile_rows(g):   # the profile keys that change how a shader is built (nvn_*, shader_*)
     return ''.join(f'{k}\t{chr(9).join(v)}\n' for k, v in g.rows if k.startswith(('nvn_', 'shader_'))).encode()
 
+def manifest_path(g):
+    gz = g.table('pso_manifest.tsv.gz')
+    return gz if gz.exists() else g.table('pso_manifest.tsv')
+
 def table_pairs(p, kind=None):
     """{(vertex key, geometry key)} of a pair table: geo_mesh.tsv's or geo_pairs.tsv's rows (kind None), or the G rows of a pipeline record (kind 'G'); a missing table has none"""
     out = set()
     if not p.exists(): return out
-    for ln in p.read_text().splitlines():
+    raw = p.read_bytes()
+    text = (gzip.decompress(raw) if raw.startswith(b'\x1f\x8b') else raw).decode('utf-8')
+    for ln in text.splitlines():
         c = ln.split('\t') if kind else ln.split()
         if kind: c = c[1:] if c[:1] == [kind] else []
         elif not ln.strip() or ln.startswith('#'): continue
@@ -124,7 +130,7 @@ def table_pairs(p, kind=None):
 def mesh_pairs(g, package=None):
     """The vertex / geometry pairs that may get a mesh library (dmsh_mesh.py; dmsh_build.py builds one where the geometry shader has a lean passthrough kernel): every pair of a shader
     variation, which the split writes (geo_pairs.tsv: the profile's, else the split's copy beside the package, as pso_pairs.tsv), those the game drew with a lean geometry kernel and no
-    mesh library, which the host writes to the pipeline record as G rows (pso_manifest.tsv; nvn_geometry.inc geo_mesh_fn), and the hand-written geo_mesh.tsv, for pairs no variation
+    mesh library, which the host writes to the pipeline record as G rows (pso_manifest.tsv.gz / pso_manifest.tsv; nvn_geometry.inc geo_mesh_fn), and the hand-written geo_mesh.tsv, for pairs no variation
     names (NieR:Automata's separate programs)"""
     geo = g.table('geo_pairs.tsv')
     if not geo.exists() and package: geo = Path(package).resolve().with_name('geo_pairs.tsv')
@@ -132,7 +138,7 @@ def mesh_pairs(g, package=None):
 
 def asked_mesh_pairs(g):
     """The pairs drawn (the pipeline record's G rows) or named by hand (geo_mesh.tsv): those whose mesh library failing is a red line; a variation pair no one drew only counts"""
-    return table_pairs(g.table('pso_manifest.tsv'), 'G') | table_pairs(g.table('geo_mesh.tsv'))
+    return table_pairs(manifest_path(g), 'G') | table_pairs(g.table('geo_mesh.tsv'))
 
 def inputs(g):
     """Digest of a game profile's inputs to its shader library: the shader tables (a missing one counts as such) and the nvn_* / shader_* keys. Of the pipeline record only its G rows
@@ -141,7 +147,7 @@ def inputs(g):
     for f in INPUT_TABLES:
         p = g.table(f)
         h.update(f'game/{f}'.encode() + b'\0' + (p.read_bytes() if p.exists() else b'missing') + b'\0')
-    rec = table_pairs(g.table('pso_manifest.tsv'), 'G')
+    rec = table_pairs(manifest_path(g), 'G')
     if rec: h.update(b'game/pso_manifest.tsv G\0' + ''.join(f'{v}\t{k}\n' for v, k in sorted(rec)).encode() + b'\0')
     h.update(profile_rows(g))
     return h.hexdigest()[:12]

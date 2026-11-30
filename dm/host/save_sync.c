@@ -290,73 +290,107 @@ static int path_ok(const char *p) {
 
 int ss_read(const char *bundle, const char *into, ss_meta *m) {
     memset(m, 0, sizeof *m);
-    FILE *f = fopen(bundle, "rb"); if (!f) return -1;
+    FILE *f = fopen(bundle, "rb");
+    if (!f) { if (!errno) errno = EIO; return SS_READ_UNAVAILABLE; }
     uint8_t *buf = malloc(CHUNK), hdr[HDR], h[ENT], end[sizeof END], d[CC_SHA256_DIGEST_LENGTH];
     char want[SS_HASH + 1] = "", path[PATH_MAX], guest[1024], out[PATH_MAX];
-    uint32_t version, n; int r = -1, fd = -1; unsigned seen_size = 0;
+    uint32_t version, n;
+    int r = SS_READ_MALFORMED, err = 0, fd = -1;
+    unsigned seen_size = 0;
     CC_SHA256_CTX sha; CC_SHA256_Init(&sha);
-    if (!buf || fread(hdr, 1, HDR, f) != HDR || memcmp(hdr, MAGIC, 8)) goto done;
+    if (!buf) { r = SS_READ_UNAVAILABLE; err = errno ? errno : ENOMEM; goto done; }
+    if (fread(hdr, 1, HDR, f) != HDR) {
+        if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+        goto done;
+    }
+    if (memcmp(hdr, MAGIC, 8)) goto done;
     memcpy(&version, hdr + 8, 4); memcpy(&n, hdr + 12, 4);
-    if (version != 1) goto done;
+    if (version != 1) { r = SS_READ_UNAVAILABLE; err = ENOTSUP; goto done; }
     memcpy(want, hdr + 16, SS_HASH); memcpy(&m->saved, hdr + 48, 8); memcpy(m->title, hdr + 56, 23); memcpy(m->device, hdr + 80, 63);
     for (uint32_t i = 0; i < n; i++) {
         uint16_t pl, gl; uint64_t size; int64_t mt;
-        if (fread(h, 1, ENT, f) != ENT) goto done;
+        if (fread(h, 1, ENT, f) != ENT) {
+            if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+            goto done;
+        }
         memcpy(&pl, h + 2, 2); memcpy(&gl, h + 4, 2); memcpy(&size, h + 8, 8); memcpy(&mt, h + 16, 8);
         if ((h[0] != 1 && h[0] != 2 && h[0] != 3) || !pl || pl >= sizeof path || gl > sizeof guest || (h[0] == 1 && size)) goto done;
         if (h[0] == 3 && (gl || !size || size >= 128)) goto done;
-        if (fread(path, 1, pl, f) != pl || fread(guest, 1, gl, f) != gl) goto done;
+        if (fread(path, 1, pl, f) != pl || fread(guest, 1, gl, f) != gl) {
+            if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+            goto done;
+        }
         path[pl] = 0;
         if (strlen(path) != pl) goto done;
         if (h[0] == 3) {
             int si = size_path_index(path);
             char sbuf[128]; int64_t ps = 0, pj = 0;
-            if (si < 0 || (seen_size & (1u << si)) || fread(sbuf, 1, (size_t)size, f) != (size_t)size || parse_size_record(sbuf, (size_t)size, &ps, &pj)) goto done;
+            if (si < 0 || (seen_size & (1u << si))) goto done;
+            if (fread(sbuf, 1, (size_t)size, f) != (size_t)size) {
+                if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+                goto done;
+            }
+            if (parse_size_record(sbuf, (size_t)size, &ps, &pj)) goto done;
             seen_size |= 1u << si;
             CC_SHA256_Update(&sha, h, 16); CC_SHA256_Update(&sha, path, pl); CC_SHA256_Update(&sha, sbuf, (CC_LONG)size);
             if (into) {
-                if (snprintf(out, sizeof out, "%s/%s", into, path) >= (int)sizeof out) goto done;
-                if (mkdirs(into) || (fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) goto done;
-                if (write_all(fd, sbuf, (size_t)size)) goto done;
+                if (snprintf(out, sizeof out, "%s/%s", into, path) >= (int)sizeof out) { r = SS_READ_UNAVAILABLE; err = ENAMETOOLONG; goto done; }
+                if (mkdirs(into) || (fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
+                if (write_all(fd, sbuf, (size_t)size)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
                 struct timespec t[2] = {{(time_t)mt, 0}, {(time_t)mt, 0}}; futimens(fd, t);
-                int bad = close(fd); fd = -1; if (bad) goto done;
+                int bad = close(fd); fd = -1;
+                if (bad) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
             }
             continue;
         }
         if (!path_ok(path)) goto done;
         CC_SHA256_Update(&sha, h, 16); CC_SHA256_Update(&sha, path, pl); CC_SHA256_Update(&sha, guest, gl);
         if (into) {
-            if (snprintf(out, sizeof out, "%s/%s", into, path) >= (int)sizeof out) goto done;
-            if (h[0] == 1) { if (mkdirs(out)) goto done; }
+            if (snprintf(out, sizeof out, "%s/%s", into, path) >= (int)sizeof out) { r = SS_READ_UNAVAILABLE; err = ENAMETOOLONG; goto done; }
+            if (h[0] == 1) { if (mkdirs(out)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; } }
             else {
                 *strrchr(out, '/') = 0; int made = mkdirs(out); out[strlen(out)] = '/';
-                if (made || (fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) goto done;
+                if (made || (fd = open(out, O_WRONLY | O_CREAT | O_EXCL, 0644)) < 0) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
             }
-            if (gl && setxattr(out, GUEST_NAME, guest, gl, 0, XATTR_NOFOLLOW)) goto done;
+            if (gl && setxattr(out, GUEST_NAME, guest, gl, 0, XATTR_NOFOLLOW)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
         }
         for (uint64_t left = size; left; ) {
             size_t k = left < CHUNK ? (size_t)left : CHUNK;
-            if (fread(buf, 1, k, f) != k) goto done;
+            if (fread(buf, 1, k, f) != k) {
+                if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+                goto done;
+            }
             CC_SHA256_Update(&sha, buf, (CC_LONG)k);
-            if (fd >= 0 && write_all(fd, buf, k)) goto done;
+            if (fd >= 0 && write_all(fd, buf, k)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
             left -= k;
         }
         if (fd >= 0) {   // the file's own date back: the newest one is the save's age when two changed saves are compared (ss_decide), not the time of the copy
             struct timespec t[2] = {{(time_t)mt, 0}, {(time_t)mt, 0}}; futimens(fd, t);
-            int bad = close(fd); fd = -1; if (bad) goto done;
+            int bad = close(fd); fd = -1;
+            if (bad) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
         }
         if (h[0] == 2) m->files++, m->bytes += (int64_t)size;
     }
     if (seen_size && !m->files) goto done;
-    if (fread(end, 1, sizeof end, f) != sizeof end || memcmp(end, END, sizeof end) || fgetc(f) != EOF) goto done;
+    if (fread(end, 1, sizeof end, f) != sizeof end) {
+        if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; }
+        goto done;
+    }
+    if (memcmp(end, END, sizeof end)) goto done;
+    int extra = fgetc(f);
+    if (extra != EOF) goto done;
+    if (ferror(f)) { r = SS_READ_UNAVAILABLE; err = errno ? errno : EIO; goto done; }
     CC_SHA256_Final(d, &sha); hex(d, m->hash);
     if (!m->files) m->hash[0] = 0;
     if (strcmp(m->hash, want)) goto done;
-    r = 0;
+    r = SS_READ_OK;
 done:
     if (fd >= 0) close(fd);
     free(buf); fclose(f);
-    if (r) m->files = 0, m->bytes = 0, m->hash[0] = 0;
+    if (r != SS_READ_OK) {
+        memset(m, 0, sizeof *m);
+        if (r == SS_READ_UNAVAILABLE) errno = err ? err : EIO;
+    }
     return r;
 }
 
@@ -1007,9 +1041,15 @@ static int send_save(const char *save, const char *title, const char *cloud) {
         if (!atomic_exchange(&gone, 1)) SLOG("not sent: the cloud has no save for this game, though this device synced one there (removed, or not listed yet); the next start decides");
         goto done;
     }
-    if (got && ss_read(theirs, NULL, &other)) {   // no save can be read from it, so no progress is lost: the file itself is kept before replacing (pruned only after replacement commits)
+    int rr = got ? ss_read(theirs, NULL, &other) : SS_READ_OK;
+    if (got && rr == SS_READ_UNAVAILABLE) { SLOG("the cloud's save %s cannot be verified now (errno=%d); sending later", cloud, errno); goto done; }
+    if (got && rr == SS_READ_MALFORMED) {   // confirmed damaged, so no progress is lost: the file itself is kept before replacing (pruned only after replacement commits)
         if (backup_dir(save, "cloud", kept, sizeof kept) || snprintf(raw, sizeof raw, "%s/save.dmsync", kept) >= (int)sizeof raw || rename(theirs, raw)) { SRED("cannot keep the cloud's damaged save before replacing it (errno=%d); not sent", errno); goto done; }
         damaged = 1;
+    }
+    else if (got && strcasecmp(other.title, title)) {
+        SRED("not sent: the cloud's save %s is %s's, not %s's", cloud, other.title, title);
+        goto done;
     }
     else if (got && !strcmp(other.hash, mine.hash)) { write_base(save, mine.hash); ok = 1; goto done; }
     else if (got && other.files && strcmp(other.hash, base)) {
@@ -1042,7 +1082,7 @@ done:
 // ---------- the host: the first mount, the sender, flushes ----------
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER, g_mount_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_cv = PTHREAD_COND_INITIALIZER;
-static _Atomic int g_on;
+static _Atomic int g_on, g_offline;
 static int g_mounted, g_want, g_busy, g_failed;   // the mount ran; a send asked for without a Commit (the mount found this save newer, a flush); a send running; the last one failed
 static uint64_t g_commits, g_sent;                // Commits seen; the Commits the last send covered
 static char g_save[PATH_MAX], g_title[24], g_cloud[PATH_MAX];
@@ -1084,14 +1124,22 @@ static int mount_once(const char *save, const char *title) {
     }
     clean_backup_staging(save);
     if (!cloud_file(title, cloud, sizeof cloud)) { keep_start_copy(save, NULL); return 0; }
+    choice_kind choice = read_choice(chosen);
+    if (choice == CH_OFFLINE) {
+        SLOG("the player chose to play with this device's save without the cloud's; it is not sent until it has been compared with the cloud's");
+        keep_start_copy(save, NULL);
+        atomic_store(&g_offline, 1);
+        return 0;
+    }
     SLOG("on: %s", cloud);
     snprintf(tmp, sizeof tmp, "%s.sync-tmp", save); snprintf(theirs, sizeof theirs, "%s/in.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d): off", tmp, errno); keep_start_copy(save, NULL); return 0; }   // rm_tree: what an earlier session left
     if (ss_scan(save, &mine)) { SRED("this device's save %s cannot be read (errno=%d): off", save, errno); return 0; }
     read_base(save, base);
-    choice_kind choice = read_choice(chosen);
-    int got = choice == CH_OFFLINE ? -1 : fetch_timed(cloud, theirs, FETCH_MS, NULL), both = 0, failed = 0, damaged = 0, pulled = 0, pr;
-    if (got > 0 && ss_read(theirs, NULL, &other)) { SRED("the cloud's save %s is damaged: playing on with this device's, which replaces it (the damaged file is kept)", cloud); got = 0; damaged = 1; }
+    int got = fetch_timed(cloud, theirs, FETCH_MS, NULL), both = 0, failed = 0, damaged = 0, pulled = 0, pr;
+    int rr = got > 0 ? ss_read(theirs, NULL, &other) : SS_READ_OK;
+    if (got > 0 && rr == SS_READ_UNAVAILABLE) { SRED("the cloud's save %s cannot be verified (errno=%d): not used", cloud, errno); got = -1; }
+    else if (got > 0 && rr == SS_READ_MALFORMED) { SRED("the cloud's save %s is damaged: playing on with this device's, which replaces it (the damaged file is kept)", cloud); got = 0; damaged = 1; }
     else if (got > 0 && strcasecmp(other.title, title)) { SRED("the cloud's save %s is %s's, not %s's: not used", cloud, other.title, title); got = -1; }
     if (got < 0) { SLOG("playing on with this device's save; it is not sent until it has been compared with the cloud's"); failed = 1; }
     ss_way way = got < 0 ? SS_KEEP : ss_decide(mine.hash, damaged ? "" : base, got ? other.hash : "", mine.saved, other.saved, choice != CH_NONE, &both);
@@ -1101,7 +1149,7 @@ static int mount_once(const char *save, const char *title) {
         if (strcmp(choice == CH_CLOUD ? chosen : (*chosen ? chosen : "none"), now))   // the way stays ss_decide's: a save that changed on both sides is replaced on neither
             SRED("the cloud's save changed after the player chose (now %s): the choice is not used", now);
         else way = choice == CH_CLOUD ? SS_PULL : SS_PUSH;
-    } else if (choice == CH_OFFLINE) SLOG("the player chose to play with this device's save without the cloud's");
+    }
     switch (way) {
     case SS_PULL:
         when(other.saved, t, sizeof t);
@@ -1178,7 +1226,11 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
         snprintf(theirs, sizeof theirs, "%s/report-%d-%d.dmsync", tmp, (int)getpid(), atomic_fetch_add(&seq, 1));
         if (!mkdirs(tmp)) {
             got = fetch_timed(cloud, theirs, wait_ms > 0 ? wait_ms : FETCH_MS, NULL);
-            if (got > 0 && ss_read(theirs, NULL, &other)) { SRED("the cloud's save %s is damaged", cloud); got = 0; damaged = 1; memset(&other, 0, sizeof other); }   // the mount replaces it
+            if (got > 0) {
+                int rr = ss_read(theirs, NULL, &other);
+                if (rr == SS_READ_UNAVAILABLE) { SRED("the cloud's save %s cannot be verified (errno=%d)", cloud, errno); got = -1; }
+                else if (rr == SS_READ_MALFORMED) { SRED("the cloud's save %s is damaged", cloud); got = 0; damaged = 1; }   // the mount replaces it
+            }
             unlink(theirs); rmdir(tmp);
         }
         if (got > 0 && strcasecmp(other.title, title)) same = 0;
@@ -1207,6 +1259,7 @@ void save_sync_committed(void) {
 }
 
 int save_sync_flush(int timeout_ms) {
+    if (atomic_load(&g_offline)) return 0;
     if (!atomic_load(&g_on)) return 1;
     struct timespec ts; deadline(timeout_ms, &ts);
     pthread_mutex_lock(&g_mu);
@@ -1218,12 +1271,14 @@ int save_sync_flush(int timeout_ms) {
 }
 
 int save_sync_after_exit(const char *save, const char *title) {   // save: DM_SAVE, its trailing slashes stripped as h_fs_MountSave strips them (the same <save>.sync and <save>-backups)
-    char cloud[PATH_MAX], dd[PATH_MAX];
+    char cloud[PATH_MAX], dd[PATH_MAX], chosen[SS_HASH + 1];
     if (!save || !*save) return 1;
     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
     pull_journal j;
     if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); return 0; }   // what is in place may be half the cloud's
-    return !cloud_file(title, cloud, sizeof cloud) || send_save(dd, title, cloud);
+    if (!cloud_file(title, cloud, sizeof cloud)) return 1;
+    if (read_choice(chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); return 0; }
+    return send_save(dd, title, cloud);
 }
 
 // ---------- the platform's parts: POSIX primitives shared by the weak defaults and save_sync_apple.m's NSFileCoordinator accessors ----------

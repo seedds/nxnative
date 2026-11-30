@@ -45,6 +45,31 @@ static int same(const char *p, const char *s) {
     char b[64] = {0}; FILE *f = fopen(p, "r"); if (!f) return 0; size_t k = fread(b, 1, sizeof b - 1, f); fclose(f);
     return k == strlen(s) && !memcmp(b, s, k);
 }
+static int copy_file(const char *src, const char *dst) {
+    FILE *in = fopen(src, "rb"), *out = in ? fopen(dst, "wb") : NULL;
+    if (!in || !out) { if (in) fclose(in); if (out) fclose(out); return 0; }
+    unsigned char buf[4096]; size_t n; int ok = 1;
+    do {
+        n = fread(buf, 1, sizeof buf, in);
+        if (n && fwrite(buf, 1, n, out) != n) { ok = 0; break; }
+    } while (n == sizeof buf);
+    if (ferror(in)) ok = 0;
+    if (fclose(out)) ok = 0;
+    fclose(in);
+    return ok;
+}
+static int same_file(const char *a, const char *b) {
+    FILE *fa = fopen(a, "rb"), *fb = fa ? fopen(b, "rb") : NULL;
+    if (!fa || !fb) { if (fa) fclose(fa); if (fb) fclose(fb); return 0; }
+    unsigned char ba[4096], bb[4096]; int eq = 1;
+    for (;;) {
+        size_t na = fread(ba, 1, sizeof ba, fa), nb = fread(bb, 1, sizeof bb, fb);
+        if (na != nb || memcmp(ba, bb, na)) { eq = 0; break; }
+        if (na < sizeof ba) { eq = !ferror(fa) && !ferror(fb); break; }
+    }
+    fclose(fa); fclose(fb);
+    return eq;
+}
 static void mkd(const char *p) { char c[1200]; snprintf(c, sizeof c, "%s", p); for (char *s = c + 1; *s; s++) if (*s == '/') { *s = 0; mkdir(c, 0755); *s = '/'; } mkdir(c, 0755); }
 static void set_mtime(const char *p, time_t t) { struct timeval tv[2] = {{t, 0}, {t, 0}}; utimes(p, tv); }
 static time_t mtime_of(const char *p) { struct stat st; return stat(p, &st) ? 0 : st.st_mtimespec.tv_sec; }
@@ -268,6 +293,50 @@ int main(void) {
     unsetenv("DM_SAVE_SYNC");
     CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1, "sync off: nothing to do");
 
+    {   // foreign-title bundles at the destination must never be overwritten or accepted as synced
+        char fa[1200], fempty[1200], fcloud[1200], fcf[1400], fbase[1400], bsnap[1400], cfsnap[1400], fdata[1400];
+        char low_id[32]; ss_meta fm;
+        snprintf(fa, sizeof fa, "%s/foreign/a/save", root); mkd(fa);
+        snprintf(fempty, sizeof fempty, "%s/foreign/empty/save", root); mkd(fempty);
+        snprintf(fcloud, sizeof fcloud, "%s/foreign/cloud", root); mkd(fcloud);
+        snprintf(fcf, sizeof fcf, "%s/%s/save.dmsync", fcloud, id);
+        snprintf(fbase, sizeof fbase, "%s.sync", fa);
+        snprintf(bsnap, sizeof bsnap, "%s/foreign/base.snap", root);
+        snprintf(cfsnap, sizeof cfsnap, "%s/foreign/cloud.snap", root);
+        snprintf(fdata, sizeof fdata, "%s/game.dat", fa);
+        for (size_t i = 0; i < sizeof low_id - 1 && id[i]; i++) { low_id[i] = (char)tolower((unsigned char)id[i]); low_id[i + 1] = 0; }
+
+        put(fdata, "a1");
+        setenv("DM_SAVE_SYNC", fcloud, 1);
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a1") && copy_file(fbase, bsnap),
+              "foreign title: seed title A and its base");
+
+        // (a) valid title B bundle holding title A's old payload (matching A's base)
+        CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with old A payload");
+        put(fdata, "a2");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "foreign title with old A payload: unsent, destination bytes and base file unchanged");
+
+        // (b) valid title B bundle holding the same hash as A's new local save
+        CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with new A payload");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "foreign title with same hash as new local save: unsent, destination bytes and base file unchanged");
+
+        // (c) valid empty title B bundle
+        CHECK(!ss_pack(fempty, "010000000000000B", fcf, &fm) && !ss_read(fcf, NULL, &fm) && fm.files == 0 && copy_file(fcf, cfsnap),
+              "foreign title: plant valid empty title B bundle");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+              "valid empty foreign title bundle: unsent, destination bytes and base file unchanged");
+
+        // (d) normal same-title sending (case-insensitive title match)
+        char fa_old[1200]; snprintf(fa_old, sizeof fa_old, "%s/foreign/a_old/save", root); mkd(fa_old);
+        snprintf(p, sizeof p, "%s/game.dat", fa_old); put(p, "a1");
+        CHECK(!ss_pack(fa_old, low_id, fcf, &fm), "same title: restore title A bundle with old base payload (lowercase title)");
+        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a2") && !ss_read(fcf, NULL, &fm) && !strcasecmp(fm.title, DM_GAME_ID),
+              "same title: edit sends normally and updates the destination");
+        unsetenv("DM_SAVE_SYNC");
+    }
+
     printf("(8) the game's own folder chosen\n");
     char C[1200], own[1300]; snprintf(C, sizeof C, "%s/mac2/save", root); mkd(C); snprintf(own, sizeof own, "%s/%s", cloud, id);
     snprintf(p, sizeof p, "%s/game.dat", C);
@@ -317,6 +386,34 @@ int main(void) {
     CHECK(run(M, cloud2, NULL, NULL, choice_of("cloud", cf2), NULL, READABLE) == 0 && same(p, "p1"), "with the cloud back, the player chooses the iPhone's: it comes in");
     backup_of(M, "local", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
     CHECK(*back && same(q, "m3"), "and the Mac's m3 is kept (%s)", back);
+    // Offline session must never send even when the cloud folder is empty or becomes readable during play, on both sender and Mac post-exit paths
+    {   char OF[1200], ocloud[1200], ocf[1400], op[1400];
+        snprintf(OF, sizeof OF, "%s/offline_fresh/save", root); snprintf(ocloud, sizeof ocloud, "%s/iCloud Drive/Offline Fresh", root);
+        mkd(OF); mkd(ocloud); snprintf(ocf, sizeof ocf, "%s/%s/save.dmsync", ocloud, id);
+        snprintf(op, sizeof op, "%s/game.dat", OF); put(op, "seed");
+        CHECK(run(OF, ocloud, "game.dat", "off1", "offline", NULL, READABLE) == NOT_SENT && same(op, "off1") && !exists(ocf),
+              "offline session with fresh cloud: local save intact, flush reports unsent, no cloud file created");
+        backup_of(OF, "start", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
+        CHECK(*back && same(q, "seed"), "offline session still keeps the normal start backup (%s)", back);
+        setenv("DM_SAVE_SYNC", ocloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+        CHECK(save_sync_after_exit(OF, DM_GAME_ID) == 0 && !exists(ocf),
+              "offline post-exit sender reports unsent and creates no cloud file");
+        unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
+        CHECK(run(OF, ocloud, NULL, NULL, "ask", NULL, READABLE) == 0 && same(op, "off1") && cloud_has(ocf, root, "game.dat", "off1"),
+              "following ordinary launch compares and sends the offline save");
+        // Previously synced cloud that becomes readable during play: offline still suppresses sending, next ordinary launch syncs
+        CHECK(run(M, cloud2, "game.dat", "m4", "offline", cf2, LATE) == NOT_SENT && same(p, "m4") && cloud_has(cf2, root, "game.dat", "p1"),
+              "offline session on previously synced save whose cloud becomes readable during play: unsent, cloud untouched");
+        setenv("DM_SAVE_SYNC", cloud2, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
+        CHECK(save_sync_after_exit(M, DM_GAME_ID) == 0 && cloud_has(cf2, root, "game.dat", "p1"),
+              "offline post-exit sender leaves previously synced cloud untouched");
+        unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
+        CHECK(run(M, cloud2, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "m4") && cloud_has(cf2, root, "game.dat", "m4"),
+              "following ordinary launch sends the offline progress over the unchanged cloud base");
+        // Restore cloud2/M to p1 so later sections see the same state as before
+        CHECK(session(P2, cloud2, "game.dat", "p1") == 0 && session(M, cloud2, NULL, NULL) == 0 && cloud_has(cf2, root, "game.dat", "p1"),
+              "restore cloud2 to p1 for subsequent checks");
+    }
 
     printf("(12) the first play on a new Mac\n");
     snprintf(p, sizeof p, "%s/game.dat", N);

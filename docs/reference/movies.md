@@ -223,6 +223,14 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - **Fix:** a video decoder now has 16 (`MD_NOUT_VIDEO`); a slot is allocated when first used, so the 8 more cost 24 MB of NV12 at 1080p only in a player that holds them all.
 - **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) (the in-flight movie `Movie/OpeningMovie.webm`, VP9 1080p and Vorbis through `movie::Extractor`).
 
+### AVC input slots let an interleaved stream reach its audio
+
+- **Symptom:** the publisher logo stops on a picture while the game keeps presenting it. Its AudioOut callbacks continue and underrun indefinitely.
+- **Cause:** Shantae's `movie::Extractor` reads the MP4 in packet order. On a stalled run, the player held all 16 video outputs and the decoder had four video packets pending. There were no free video inputs, so the extractor could produce no more AAC packets to advance the audio clock. The host provided four input slots, while the SDK's NVIDIA AVC component initializes the input port with ten in SDK 8.2.0 (`subsdk0+0x2a0058`) and 9.3.1 (`subsdk0+0x47c88`).
+- **Fix:** `hle_movie.c` exposes ten input buffers in the CPU-buffer AVC path. The extractor can read more of the interleaved stream while the player holds its video outputs. The extra slots reserve up to 24 MiB of address space per decoder. Only pages storing compressed data need physical memory.
+- **Found on:** Two stopped runs of Shantae 1.01 both decoded 56 video packets and 96 audio packets before the input queue filled. [Game note](../../dm/games/0100ADA012370000/README.md)
+- **Check:** `t_movie_avc` fills all ten input slots, tests the bounds and outstanding ownership, then flushes and acquires the full set again.
+
 ### AAC decoders offer at most 32 outputs
 
 - **Symptom:** a crash in the game's heap free (`sead::ExpHeap`) on a movie thread, a second into the first movie, at the same address every boot (`pc=main+0x42f980`, a free-list unlink through a link of 0x3f, `addr=0x47`).

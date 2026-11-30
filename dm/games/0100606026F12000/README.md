@@ -16,7 +16,7 @@ Status: brought up on the Mac: the first-boot brightness screen, the title, a ne
 | `sys_resource 0x1400000` | `game.tsv` | the NPDM declares 20 MB of system resource |
 | `tex_dyn_slots on` | `game.tsv` | 2,077 particle vertex shaders pick their texture slot at run time; see [Shaders](#shaders) |
 | `depth_mode zero` | `game.tsv` | the game sets near = 0 (`depth mode near=0` in the log); without the key the NSP script built the app's 668 MB pipeline archive for near = -w, and the host passed over it at every start ([Offline pipeline archive and profile depth disagree](../../../docs/reference/shaders.md#offline-pipeline-archive-and-profile-depth-disagree)) |
-| Prewarm seed list, 2,987 lines | [`pso_manifest.tsv`](pso_manifest.tsv) | the pipelines met from the first boot through the opening, the first battles and Continue into Chapter 1, recorded on the Mac (PR #1344); see [Frame rate](#frame-rate) |
+| Prewarm seed list, 2,987 lines | [`pso_manifest.tsv`](pso_manifest.tsv.gz) | the pipelines met from the first boot through the opening, the first battles and Continue into Chapter 1, recorded on the Mac (PR #1344); see [Frame rate](#frame-rate) |
 | `pad_layout full` | `game.tsv` | a 3D field whose camera the right stick tilts and turns. It plays docked (1920x1080) |
 
 ## Frame rate

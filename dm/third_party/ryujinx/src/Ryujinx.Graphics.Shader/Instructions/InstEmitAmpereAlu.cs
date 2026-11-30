@@ -208,19 +208,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // .FTZ (bit 80 of FSET and FSETP, after the comparison's 76..80, Mesa NAK's layout). Without it a sum of weights that NVIDIA flushes to zero passes a "!= 0" guard and its reciprocal
         // overflows: Mario Kart World's deferred lighting (635061c90d75a8d1) normalises its four depth-weighted half-resolution samples by 1 / sum only where sum != 0, and the NaN came out
-        // of a min(x, 1.0) as a fully lit dot. The arithmetic's own .FTZ stays dropped: Metal has no denormal mode, and a flush on every FADD, FMUL and FFMA would cost far more than it can show
-        private static Operand AFtz(EmitterContext context, AmpereOp x, Operand v)
-        {
-            return x.Bit(80) ? FlushDenormal(context, v) : v;
-        }
+        // of a min(x, 1.0) as a fully lit dot. The arithmetic's own .FTZ stays dropped: Metal has no denormal mode, and a flush on every FADD, FMUL and FFMA would cost far more than it can show.
+        // Comparing against a normal non-zero constant skips the flush via FlushDenormalForCompare (every denormal compares identically to 0.0 against |c| >= FLT_MIN).
 
         // FSET Rd, a, b: 1.0 where (a cmp b) bop P (87..90) holds, else 0.0
         public static void AFset(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
+            (Operand fa, Operand fb) = FlushDenormalForCompare(context, AFloat(context, a), AFloat(context, b), x.Bit(80));
 
-            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+            Operand res = GetFPComparison(context, (FComp)x.Bits(76, 80), fa, fb);
             res = GetPredLogicalOp(context, (BoolOp)x.Bits(74, 76), res, APred(context, x, 87, 90));
 
             ASet(context, x, context.ConditionalSelect(res, ConstF(1), Const(0)));
@@ -231,8 +229,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             (ASrc a, ASrc b) = ASecond(context, x);
+            (Operand fa, Operand fb) = FlushDenormalForCompare(context, AFloat(context, a), AFloat(context, b), x.Bit(80));
 
-            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), AFtz(context, x, AFloat(context, a)), AFtz(context, x, AFloat(context, b)));
+            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), fa, fb);
             Operand p = APred(context, x, 87, 90);
             BoolOp bop = (BoolOp)x.Bits(74, 76);
 
@@ -1091,10 +1090,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // An indexed constant read's bank and immediate offset: an NVN2 graphics stage's buffer bank moves to c[24] by its push block's base (AMapC0, AStageBlock)
+        // An indexed constant read's bank and immediate offset: a push block's bank moves to c[24] by the block's base (AMapC0, APushBlock)
         private static (int Bank, int Offset) AIndexedBank(EmitterContext context, int bank, int offset)
         {
-            return bank > 24 ? (24, AStageBlock(context, bank) * 0x100 + offset) : (bank, offset);
+            return bank > 24 ? (24, APushBlock(bank) * 0x100 + offset) : (bank, offset);
         }
 
         private static void ALoadConstant(EmitterContext context, AmpereOp x, int bank, Operand index, int offset, bool uniform)

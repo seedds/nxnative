@@ -1,5 +1,6 @@
 """NSP script with a dump folder (scripts/pack_dump.py): the folder's layout is read and packed into what the script's later steps read, and the script asks for no keys.
 The run stops at the prerequisite check; no game files, keys or Xcode needed."""
+import collections
 import importlib.util
 import os
 from pathlib import Path
@@ -13,12 +14,15 @@ import unittest
 from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/games'))
 sys.path.insert(0, str(REPO / 'dm/tools'))
 import nacp
+import profile_guess
 import romfs_image
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
+nsp.__dict__.update(pg=profile_guess, nacp=nacp)   # main sets them
 pack_dump = nsp.pack_dump
 
 TID = 0x040074A01BF12000   # a game with a profile in dm/games, whose registered version is an update
@@ -34,13 +38,14 @@ def npdm(tid):
     return bytes(d)
 
 
-def make_nacp(title, display='1.0.0', lang_mask=0b101):
+def make_nacp(title, display='1.0.0', lang_mask=0b101, aoc_base=0, owner=0):
     d = bytearray(0x4000)
     raw = title.encode('utf-8')
     d[:len(raw)] = raw
     struct.pack_into('<I', d, 0x302C, lang_mask)
     ver = display.encode('ascii')
     d[0x3060:0x3060 + len(ver)] = ver
+    struct.pack_into('<QQ', d, nacp.NACP_AOC_BASE, aoc_base, owner)
     return bytes(d)
 
 
@@ -253,6 +258,57 @@ class Pack(Base):
         pack_dump.pack_version(src, TID, self.out(), say=lambda s: None)
         self.assertEqual(main.read_bytes(), b'patched code')
 
+    def test_transition_removes_stale_nsp_html_and_nup_siblings_only_on_success(self):
+        # Seed offline HTML via the real NSP helper and extract.key, then verify preflight failure, late write failure, and clean dump transition.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_nsp_nup
+        out = self.out()
+        repo = self.dump.parent / 'repo'; (repo / 'dm/tools/nx_extract').mkdir(parents=True)
+        (repo / 'dm/tools/nx_extract/Program.cs').write_text('// stub\n')
+        (repo / 'dm/tools/nx_extract/nx_extract.csproj').write_text('<Project/>\n')
+        base_nsp = self.dump.parent / 'base.nsp'; base_nsp.write_bytes(b'nsp')
+        def fake_nx(cmd, log, **kw):
+            target = Path(cmd[4]); (target / 'html0').mkdir(parents=True); (target / 'html0/page.html').write_text('nsp page')
+        out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(nsp, 'run', fake_nx), mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            nsp.extract_html(self.dump.parent / 'nx_extract', self.dump.parent / 'prod.keys', out, base_nsp, None, self.dump.parent, TID, repo)
+        (out / 'extract.key').write_text('nsp-key\n')
+        src = self.dump / f'updates/{VER}'
+        (src / 'control.nacp').write_bytes(make_nacp('Dump Title', '1.2.3'))
+        with self.assertRaises(pack_dump.Error):
+            pack_dump.pack_version(src, TID + 0x2000, out, say=lambda s: None)
+        self.assertTrue((out / 'extract.key').is_file())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        with mock.patch.object(pack_dump, 'pack', side_effect=pack_dump.Error('disk full')), self.assertRaises(pack_dump.Error):
+            pack_dump.pack_version(src, TID, out, say=lambda s: None)
+        self.assertFalse((out / 'extract.key').exists())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        pack_dump.pack_version(src, TID, out, say=lambda s: None)
+        self.assertFalse((out / 'html').exists())
+        self.assertFalse((out / 'html.key').exists())
+        self.assertTrue((out / 'RomFS.img').is_file())
+        self.assertTrue((out / 'RomFS.img.inputs.json').is_file())
+        self.assertEqual(nacp.name(out / 'control.nacp'), 'Dump Title')
+
+        # Multi-program NUP (Switch 2 Edition, program 1 with sibling 0.img) followed by an index-1 single-program dump: romfs_programs goes whole.
+        ed_out = self.dump.parent / 'edition_out'
+        nup_path = self.dump.parent / 'edition.nup'
+        test_nsp_nup.write_nup(nup_path, test_nsp_nup.edition())
+        with nsp.pack_nup.Nup(nup_path) as n:
+            app, base, _, _ = nsp.pack_nup.scan(n)
+            nsp.pack_nup.pack_version(n, base, base, app, ed_out, say=lambda s: None)
+        (ed_out / 'romfs_programs/0.img.formats').write_text('0 0\n')
+        self.assertTrue((ed_out / 'romfs_programs/0.img').is_file())
+        self.assertTrue((ed_out / 'romfs_programs/0.img.inputs.json').is_file())
+        s2_dump = self.dump.parent / 's2_dump'
+        version(s2_dump, tid=test_nsp_nup.S2, main=b's2 dump code', marker='s2only')
+        pack_dump.pack_version(s2_dump, test_nsp_nup.S2, ed_out, say=lambda s: None)
+        self.assertFalse((ed_out / 'romfs_programs').exists())
+        self.assertEqual((ed_out / 'ExeFS/main').read_bytes(), b's2 dump code')
+        self.assertIn('dir/s2only', set(romfs_image.read_index(ed_out / 'RomFS.img')))
+
     def test_dlc_images_follow_the_folder(self):
         aoc = self.out() / 'aoc'
         aoc.mkdir(parents=True); (aoc / '7.img').write_bytes(b'gone'); (aoc / '7.img.inputs.json').write_text('{}')
@@ -260,6 +316,76 @@ class Pack(Base):
         pack_dump.pack_dlc(TID, dlc, aoc, say=lambda s: None)
         self.assertEqual(sorted(p.name for p in aoc.iterdir()), ['1.img', '1.img.inputs.json'])
         self.assertIn('dlcfile', romfs_image.read_index(aoc / '1.img'))
+
+    def test_cli_and_packer_preserve_edition_program_id_and_aoc_base(self):
+        cli = REPO / 'scripts/pack_dump.py'
+        sw1_app = 0x010015100B514000
+        sw2_ed = 0x040015100B514001
+        explicit_aoc = 0x010015100B516000
+        cases = (
+            ('program_zero', sw1_app, None, sw1_app + 0x1001, None, None),
+            ('edition_owner_fallback', sw2_ed, ('Acd_1', make_nacp('Wonder S2E', '2.0.0', owner=sw1_app)), sw1_app + 0x1001, 'Wonder S2E', False),
+            ('explicit_nacp_aoc_base', sw2_ed, ('Acd_1', make_nacp('Wonder Explicit', '2.0.1', aoc_base=explicit_aoc, owner=sw1_app)), explicit_aoc + 1, 'Wonder Explicit', False),
+            ('edition_absent_metadata', sw2_ed, None, (sw2_ed & ~0xFFF) + 0x1001, None, False),
+            ('edition_base_plus_update', sw2_ed, ('Acd_1', make_nacp('Wonder Update', '2.1.0', owner=sw1_app)), sw1_app + 0x1001, 'Wonder Update', True),
+        )
+        for label, pid, ctrl, dlc_tid, expect_title, with_update in cases:
+            with self.subTest(case=label):
+                d = self.dump.parent / f'case_{label}'
+                version(d / 'base', tid=pid, marker='base_m')
+                if with_update:
+                    version(d / f'updates/{VER}', tid=pid, main=b'upd', marker='upd_m')
+                    target_dir = d / f'updates/{VER}'
+                    ver_tag = f'v{VER}'
+                else:
+                    target_dir = d / 'base'
+                    ver_tag = 'v0'
+                if ctrl is not None:
+                    sub, nacp_bytes = ctrl
+                    cdir = target_dir / 'control' / sub
+                    cdir.mkdir(parents=True)
+                    (cdir / 'control.nacp').write_bytes(nacp_bytes)
+                    (cdir / 'icon_AmericanEnglish.dat').write_bytes(b'ed-icon')
+                    # Decoy control/ with wrong owner/title must be ignored for Ounce 0400 when Acd_1/ exists
+                    (target_dir / 'control/control.nacp').write_bytes(make_nacp('Decoy', owner=0x0100999999990000))
+                dlc_dir = d / f'dlc/{dlc_tid:016x}/0/romfs'
+                dlc_dir.mkdir(parents=True)
+                (dlc_dir / 'bonus.bin').write_text(label)
+
+                # Standalone pack_dump.py CLI
+                r = subprocess.run([sys.executable, str(cli), str(d)], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+                self.assertIn(f'{pid:016X}', r.stdout)
+                work = d / f'{pid:016X}_build'
+                out_ver = work / 'extract' / ver_tag
+                self.assertTrue((out_ver / 'ExeFS/main').is_file())
+                self.assertTrue((out_ver / 'RomFS.img').is_file())
+                if expect_title is not None:
+                    self.assertEqual(nacp.name(out_ver / 'control.nacp'), expect_title)
+                    self.assertEqual((out_ver / 'icon.jpg').read_bytes(), b'ed-icon')
+                self.assertIn('bonus.bin', romfs_image.read_index(work / 'aoc/1.img'))
+
+                # Main packer scan_dump + extract_aoc agree on identity and aoc/1.img
+                app, fam = nsp.scan_dump(d)
+                self.assertEqual(app, pid)
+                work2 = self.dump.parent / f'main_{label}'
+                work2.mkdir()
+                with mock.patch.object(nsp, 'PROG'):
+                    aoc_out = nsp.extract_aoc(None, None, REPO, work2, app, fam, work2)
+                self.assertEqual(aoc_out, work2 / 'aoc')
+                self.assertIn('bonus.bin', romfs_image.read_index(work2 / 'aoc/1.img'))
+
+        # Foreign DLC rejected by both standalone CLI and main packer
+        bad = self.dump.parent / 'case_foreign_dlc'
+        version(bad / 'base', tid=sw2_ed)
+        (bad / 'base/control/Acd_1').mkdir(parents=True)
+        (bad / 'base/control/Acd_1/control.nacp').write_bytes(make_nacp('Wonder S2E', owner=sw1_app))
+        (bad / 'dlc/0100000000001001/0/romfs').mkdir(parents=True)
+        r = subprocess.run([sys.executable, str(cli), str(bad)], capture_output=True, text=True)
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn('is not a DLC of', r.stderr)
+        with self.assertRaisesRegex(nsp.BuildError, 'is not a DLC of'):
+            nsp.scan_dump(bad)
 
 
 class Stop(Exception): pass
@@ -359,7 +485,7 @@ class Main(Base):
             args = nsp.parse_args([str(self.dump), '--platform', 'mac-app', '-o', str(out_app), *opts])
             if in_programs is not None: args.in_programs = in_programs
             said, game_events, kept_calls = [], [], []
-            def fake_extract(ex, ver, src, app):
+            def fake_extract(ex, ver, src, app, total=None):
                 d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
                 if game_icon: (d / 'icon.jpg').write_bytes(b'game-jpg')
                 else: (d / 'icon.jpg').unlink(missing_ok=True)
@@ -417,7 +543,7 @@ class Main(Base):
         out_app = self.dump.parent / 'Game.app'
         seen = []
         args = nsp.parse_args([str(self.dump), '--platform', 'mac-app', '-o', str(out_app)])
-        def fake_extract(ex, ver, src, app):
+        def fake_extract(ex, ver, src, app, total=None):
             d = ex / ver; (d / 'ExeFS').mkdir(parents=True, exist_ok=True); (d / 'RomFS').mkdir(exist_ok=True)
             title = 'Update Edition Name' if ver == f'v{VER}' else 'Base Name'
             (d / 'control.nacp').write_bytes(make_nacp(title, '1.2.1' if ver == f'v{VER}' else '1.0.0'))
@@ -489,6 +615,68 @@ class Survey(Base):
             shutil.rmtree(d / f'updates/{VER}/exefs'); seen.clear()
             self.assertEqual(nsp.same_build(d, app, fam, None, REPO, {}), (prof, 'v0', 'ab' * 16))
             self.assertEqual(seen, ['ab' * 16])
+
+    def test_preflight_romfs_size_reused_for_extract_progress_and_low_space_refused(self):
+        d = self.dump.parent / 'sized'; version(d / 'base', marker='a.bin'); version(d / f'updates/{VER}', marker='b.bin')
+        (d / f'updates/{VER}/romfs/big.bin').write_bytes(b'x' * 4096)
+        args = nsp.parse_args([str(d), '--platform', 'mac'])
+        real_tree_size, walked, stages = nsp.tree_size, [], []
+        def counting_tree_size(path):
+            walked.append(Path(path))
+            return real_tree_size(path)
+        def fake_stage(title, **kw): stages.append((title, kw.get('total')))
+        prog = mock.Mock(stage=mock.Mock(side_effect=fake_stage))
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
+             mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=1.0), \
+             mock.patch.object(nsp, 'tree_size', side_effect=counting_tree_size), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')), \
+             self.assertRaisesRegex(nsp.BuildError, 'less than .* GB free'):
+            nsp.main(args)
+        self.assertEqual(len(walked), 1)   # only the selected version walked before low-space refusal
+        walked.clear(); stages.clear()
+        with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
+             mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
+             mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \
+             mock.patch.object(nsp, 'tree_size', side_effect=counting_tree_size), mock.patch.object(nsp, 'PROG', prog), \
+             mock.patch.object(nsp, 'check_formats', side_effect=Stop()), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'ask', side_effect=AssertionError('asked')):
+            with self.assertRaises(Stop): nsp.main(args)
+        expected_romfs = d / f'updates/{VER}/romfs'
+        self.assertEqual(walked, [expected_romfs])   # preflight + extract_dump progress share one walk
+        self.assertEqual(stages, [(f'pack v{VER}', real_tree_size(expected_romfs)[1])])
+
+    def test_survey_queries_package_size_once_per_row(self):
+        d = self.dump.parent / 'survey_once'
+        version(d / 'base', tid=0x0400000000000000)
+        version(d / f'updates/{VER}', tid=0x0400000000000000)
+        dlc_lic = d / 'dlc' / f'{0x0400000000001001:016X}'; (dlc_lic / 'romfs').mkdir(parents=True)
+        (dlc_lic / 'romfs/ticket.bin').write_bytes(b'x' * 512)
+        dlc_big = d / 'dlc' / f'{0x0400000000001002:016X}'; (dlc_big / 'romfs').mkdir(parents=True)
+        (dlc_big / 'romfs/content.bin').write_bytes(b'y' * (2 * 1024 * 1024))
+        app, fam = nsp.scan_dump(d)
+        real_pkg_size, queried = nsp.package_size, []
+        def counting_pkg_size(f, k):
+            queried.append(k)
+            return real_pkg_size(f, k)
+        facts = {'mods': {'main': {'kind': 'main', 'bid': '00' * 16, 'sizes': (0, 0, 0), 'bss': 0, 'imports': {'nvnBootstrapLoader'}, 'exports': set()}},
+                 'romfs': {'n': 1, 'bytes': 4, 'tops': collections.Counter(), 'topb': collections.Counter(),
+                           'mags': collections.Counter(), 'magb': collections.Counter(), 'exts': collections.Counter()},
+                 'program': app, 'sysres': 0, 'sdkver': set(), 'comps': set(), 'unity': set(), 'markers': {}, 'glsl_src': 0, 'glslc': 0}
+        with mock.patch.object(nsp, 'package_size', side_effect=counting_pkg_size), \
+             mock.patch.object(nsp, 'check_aarch64'), mock.patch.object(nsp, 'say'), mock.patch.object(nsp, 'PROG', mock.Mock()), \
+             mock.patch.object(nsp.pg, 'facts_of', return_value=facts), mock.patch.object(nsp.pg, 'guess', return_value={'modules': ('main', '')}), \
+             mock.patch.object(nsp, 'run') as run_mock:
+            def fake_run(cmd, log, **kw): log.parent.mkdir(parents=True, exist_ok=True); log.write_text('ok\n')
+            run_mock.side_effect = fake_run
+            nsp.survey(d, app, fam, None, REPO, Path(sys.executable), {})
+        self.assertEqual(len(queried), 4)   # 1 base + 1 update + 2 DLC rows
+        text = (d / f'{app:016X}_survey/survey.md').read_text()
+        self.assertIn('- base: `base` (0.00 GB)', text)
+        self.assertIn(f'- update: `{VER}` (v{VER}, 0.00 GB) (used for this survey)', text)
+        self.assertIn('- DLC: `romfs` (0 KB, licence only, no content)', text)
+        self.assertIn('- DLC: `romfs` (2048 KB)', text)
+        self.assertNotIn('- DLC: `romfs` (2048 KB, licence only', text)
 
 
 if __name__ == '__main__':

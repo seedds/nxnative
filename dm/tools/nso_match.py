@@ -226,6 +226,8 @@ class Image:
     def match(self, rule):
         validate(rule)
         start = self.locate_rule(rule)
+        if 'check' in rule:
+            rule['check'](self, start)
         cuts = []
         for delta, old, new, reason in rule['cuts']:
             off = start + delta
@@ -329,6 +331,47 @@ def locate_stub(image, text_end, rules, report=print):
     return rule, start, others, got
 
 
+def locate_stubs(image, text_end, rules, report=print, red=True):
+    """Locate every matching named stub group in rules (engine-wide MATCH_STUBS). Returns [(rule, start, others, found), ...].
+    Rules with the same name are alternatives for one patch (exactly one must match); different names are independent patches.
+    red=False logs a group that does not match as a plain line (engine-wide patches, which most games do not need)."""
+    if not rules: return []
+    groups = {}
+    for rule in rules:
+        validate_stub(rule)
+        groups.setdefault(rule['name'], []).append(rule)
+    try: module = Image(image, text_end)
+    except MatchError as e:
+        for name in groups: report(f'{"[RED] " if red else ""}stub {name!r} skipped: {e}')
+        return []
+    out = []
+    for name, alternatives in groups.items():
+        found, misses = [], []
+        for i, rule in enumerate(alternatives, 1):
+            try:
+                if 'calls' in rule:
+                    callers = module.callers(rule['calls'])
+                    if len(callers) != 1: raise MatchError(f'{len(callers)} functions call {rule["calls"]} (need exactly one)')
+                    (start, calls), = callers.items()
+                    found.append((i, rule, start, rule['find'](Function(module, start, calls))))
+                else: found.append((i, rule, module.locate_rule(rule), None))
+            except MatchError as e: misses.append(str(e))
+        if len(found) != 1:
+            report(f'{"[RED] " if red else ""}stub {name!r} skipped: ' + (f'{len(found)} implementations match (need exactly one)' if found else '; '.join(misses)))
+            continue
+        (i, rule, start, got), = found
+        report(f'stub {name!r}: matched the function at {start:#x}' + (f' (the one that calls {rule["calls"]})' if 'calls' in rule else '')
+               + (f' (implementation {i} of {len(alternatives)})' if len(alternatives) > 1 else ''))
+        others = {}
+        for label, fn in rule.get('others', {}).items():
+            try:
+                others[label] = module.locate(fn['size'], fn['fingerprints']); report(f'stub {name!r}: {label} at {others[label]:#x}')
+            except MatchError as e:
+                others[label] = None; report(f'[RED] stub {name!r}: {label} left out: {e}')
+        out.append((rule, start, others, got))
+    return out
+
+
 class Function:
     """A function an anchored frame-step rule located, for its find(): start and end (module offsets), calls (offsets in it of its calls to the anchor), words (its
     instruction words) and the module's text words (text), with checks that read the code (uses, branch_targets). They raise MatchError on code they cannot read"""
@@ -371,15 +414,18 @@ def validate(rule):
             raise ValueError('a patch of several functions needs only name, functions and optional alias_only')
         if not isinstance(rule['functions'], (list, tuple)) or len(rule['functions']) < 2: raise ValueError('a patch of several functions needs at least two')
         for fn in rule['functions']:
-            if 'name' in fn or 'functions' in fn or 'alias_only' in fn: raise ValueError('a function of a patch has size, fingerprints, cuts and optional called_by')
+            if 'name' in fn or 'functions' in fn or 'alias_only' in fn:
+                raise ValueError('a function of a patch has size, fingerprints, cuts and optional called_by and check')
             validate(dict(fn, name=rule['name']))
         return
     required = {'name', 'size', 'fingerprints', 'cuts'}
-    if not required <= set(rule) <= required | {'called_by', 'alias_only'}:
+    if not required <= set(rule) <= required | {'called_by', 'alias_only', 'check'}:
         raise ValueError('function patch needs name, size, fingerprints and cuts')
     validate_function(rule)
     if 'called_by' in rule:
         validate_called_by(rule['called_by'], rule['name'])
+    if 'check' in rule and not callable(rule['check']):
+        raise ValueError('a function patch check must be callable')
     if not rule['cuts']: raise ValueError('function patch has no cuts')
     used = set()
     for delta, old, new, reason in rule['cuts']:

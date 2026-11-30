@@ -24,6 +24,30 @@ class Adjacent(unittest.TestCase):
         self.assertEqual([v[1:] for v in found], [('cs', ctl, code)])
         self.assertEqual(log.getvalue(), '')
 
+    def test_control_first_relocations_choose_the_referenced_code(self):
+        ctl, instructions = compute()
+        code = ss.CS_MAGIC + bytes(0xfc) + instructions
+        ctl = bytearray(ctl)
+        struct.pack_into('<2I', ctl, 0x700, len(code), len(code))
+        ctl = bytes(ctl)
+        neighbour = instructions + bytes(0x100)
+        image = bytearray(0x3000)
+        struct.pack_into('<I', image, 4, 0x20)
+        struct.pack_into('<i', image, 0x24, 0x10)
+        struct.pack_into('<6Q', image, 0x30, 36, 0x80, 35, 16, 0, 0)
+        struct.pack_into('<2Q', image, 0x80, 0x100, 0x108)
+        struct.pack_into('<5Q', image, 0x100, 0x2000, 0x1000, 0, len(ctl), len(code))
+        image[0x1000:0x1000 + len(code)] = code
+        image[0x2000 - len(neighbour):0x2000] = neighbour
+        image[0x2000:0x2000 + len(ctl)] = ctl
+
+        found = ss.raw_shaders(bytes(image), 'main')
+        self.assertEqual([v[1:] for v in found], [('cs', ctl, code)])
+
+        struct.pack_into('<Q', image, 0x118, len(ctl) - 8)
+        found = ss.raw_shaders(bytes(image), 'main')
+        self.assertEqual([v[1:] for v in found], [('cs', ctl, neighbour)])
+
     def test_separate_code_copied_by_address(self):
         ctl, code = fz.VS
         ctl = bytearray(ctl)

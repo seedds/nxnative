@@ -30,6 +30,7 @@ uint64_t now_ns(void) { return 0; }
 uint64_t guest_ns(void) { return 0; }
 uint64_t guest_ticks(void) { return 0; }
 void guest_clock_read_wait(void) {}
+void guest_applet_wait(void) {}
 void hlecount_seal(void) {}
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }   // no memory mappings in this fixture
 void dm_exl_sync_all(void) {}
@@ -106,6 +107,31 @@ static void check_language_bindings(void) {
     }
     g_mod = NULL; g_nmod = 0; g_loaded = NULL; g_nloaded = 0;
     force_sec = forces; force_sec_n = 3;
+}
+
+static void check_sdk_modules(void) {
+    uint8_t ro[64] = {0};
+    strcpy((char *)ro + 16, "NintendoSDK_nnSdk-13_3_5");
+    module_t mods[] = {
+        {.name = "main"},
+        {.name = "subsdk10"},
+        {.name = "subsdk_bad"},
+        {.name = "subsdk"},
+        {.name = "subsdk2"},
+        {.name = "subsdk0", .base = ro, .size = sizeof ro, .ro_off = 16, .key_page_off = sizeof ro},
+        {.name = "sdk"},
+    };
+    g_mod = mods; g_nmod = (int)(sizeof mods / sizeof *mods);
+    module_t *out[8];
+    int n = dm_sdk_modules(out, 8);
+    assert(n == 4 && !strcmp(out[0]->name, "sdk") && !strcmp(out[1]->name, "subsdk0") &&
+           !strcmp(out[2]->name, "subsdk2") && !strcmp(out[3]->name, "subsdk10"));
+    // Without an sdk module, dm_sdk_major falls back to subsdk0 in numerical order.
+    g_nmod = (int)(sizeof mods / sizeof *mods) - 1;
+    n = dm_sdk_modules(out, 8);
+    assert(n == 3 && !strcmp(out[0]->name, "subsdk0") && !strcmp(out[1]->name, "subsdk2") && !strcmp(out[2]->name, "subsdk10"));
+    assert(dm_sdk_major() == 13);
+    g_mod = NULL; g_nmod = 0;
 }
 
 static int run_check_tables_capture(char *buf, size_t cap) {
@@ -243,6 +269,7 @@ int main(void) {
     g_loaded = NULL; g_nloaded = 0; force_sec = forces; force_sec_n = 3;
     reset_sections();
     check_language_bindings();
+    check_sdk_modules();
     check_tables_selfcheck();
     puts("Build-time table self-check: valid table accepted; empty, duplicate, bad alias, malformed and misaligned rejected: OK");
     puts("Language list and count: verified SDK exports and paired host fallback: OK");

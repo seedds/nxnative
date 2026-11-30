@@ -62,6 +62,7 @@
 #   · Falcom .pkg / .pka (Trails into Reverie): headerless .pkg tables (LZ4 block or zstd entries) and deduplicated .pka archives (0x7ff7cf0d) holding BNSH or Phyre RYHP GLSLC effects, see falcom_pkg, falcom_pka_jobs
 #   · NXSD (TETRIS THE GRAND MASTER 4): descriptor-referenced NVN control sections and code areas, one stage per entry; see nxsd_shaders
 #   · MVGL / NXSH (Media.Vision, Digimon Story Time Stranger): MDB1 archives (wide 64-bit LZ4 or legacy 32-bit doboz, mvgl.py) whose .shad entries and embedded main records are NXVS / NXFS / NXCS containers with control and code spans; see mvgl_jobs and nxsh_shader
+#   · BPAK (Beyond Good & Evil 20th Anniversary Edition): an index at the end of the file, LZ4 entries; '.sbc' entries are {stage, control length, code length, u32} + code + control; see bpak_shaders
 #   · VFS2 (Cornfox & Bros., Oceanhorn: Monster of Uncharted Seas): indexed archives (directory table, file table, optional name table) holding GLSLC outputs stored raw, bitwise-inverted, or length-prefixed zlib; see vfs2_shaders
 #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
 #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
@@ -4575,6 +4576,45 @@ VFS2 = b'VFS2'
 VFS2_MAX = 16 << 20   # single GLSLC output upper bound; keeps corrupt/fuzz length prefixes within fuzzlib's allocation cap
 _VFS2_INV = bytes(range(255, -1, -1))
 
+BPAK = b'BPAK'
+BPAK_MAX = 1 << 24
+
+def bpak_shaders(d, label):
+    """Beyond Good & Evil 20th Anniversary Edition's BPAK archives (Data/Paks/*.pak; the shaders are in Shaders.pak, 12,829 entries): 'BPAK', u32 version (1), u32, u32,
+    u32 entry count, u32 index size; the index is the file's last bytes: per entry {u8 flags, u32 name length, name, u32 length, u32 stored length, u64 0, u64 offset from the end of
+    the 0x18-byte header}; an entry whose stored length differs from its length is one LZ4 block. A '.sbc' entry is {u32 NVN stage (0 vertex, 1 fragment, 5 compute), u32 control
+    length, u32 code length, u32}, then the code area, then the control section"""
+    import lz4.block
+    if len(d) < 0x18 or d[:4] != BPAK: red(f'{label}: truncated BPAK header ({len(d)} bytes)')
+    ver, _, _, n, isz = struct.unpack_from('<5I', d, 4)
+    # Only Shaders.pak names '.sbc' entries; the other paks (audio, text, Engine.pak of version 0x201, the 3.2 GB Resources.pak) hold no NVN code or control section
+    # anywhere, and their index layout differs: an index without '.sbc' is left alone instead of being read as a shader archive
+    if not 0 < isz <= len(d) - 0x18 or d.find(b'.sbc', len(d) - isz) < 0: return []
+    if ver != 1: red(f'{label}: BPAK version {ver}: only version 1 is known')
+    p, found = len(d) - isz, []
+    for i in range(n):
+        if p + 5 > len(d): red(f'{label}: BPAK index ends after {i} of its {n} entries')
+        k, = struct.unpack_from('<I', d, p + 1)
+        if p + 5 + k + 24 > len(d): red(f'{label}: BPAK entry {i} runs past the end of the index')
+        name = bytes(d[p + 5:p + 5 + k]).decode('utf-8', 'replace'); p += 5 + k
+        ulen, clen, _, off = struct.unpack_from('<IIQQ', d, p); p += 24
+        if not name.endswith('.sbc'): continue
+        if 0x18 + off + clen > len(d) or not 0x10 < ulen <= BPAK_MAX: red(f'{label}/{name}: BPAK entry out of bounds ({off:#x}+{clen:#x}, {ulen:#x} bytes)')
+        raw = bytes(d[0x18 + off:0x18 + off + clen])
+        try: body = raw if clen == ulen else lz4.block.decompress(raw, uncompressed_size=ulen)
+        except lz4.block.LZ4BlockError as e: red(f'{label}/{name}: BPAK entry failed to decompress: {e}')
+        if len(body) != ulen: red(f'{label}/{name}: BPAK entry decompressed to {len(body):#x} bytes, its index says {ulen:#x}')
+        stage, nctl, ncode, _ = struct.unpack_from('<4I', body)
+        if 0x10 + ncode + nctl != len(body): red(f'{label}/{name}: BPAK shader of {len(body):#x} bytes is not its 0x10-byte header, {ncode:#x} code and {nctl:#x} control bytes')
+        code, ctl = body[0x10:0x10 + ncode], body[0x10 + ncode:]
+        if code[:4] not in (GFX_MAGIC, CS_MAGIC) or ctl[:4] != CTL_MAGIC: red(f'{label}/{name}: BPAK shader without the NVN code and control magics')
+        st = 'cs' if code[:4] == CS_MAGIC else sph_stage(code)
+        if st is None: red(f'{label}/{name}: BPAK shader has an unknown SPH stage')
+        why = check(f'{label}/{name}', st, ctl, code)
+        if why: red(f'{label}/{name} ({st}): {why}')
+        found.append((f'{label}/{name}#BPAK@', st, ctl, code))   # one stage per entry, paired at draw time: separable_pairs gives each vertex shader the pixel cover
+    return found
+
 def vfs2_shaders(d, label):
     """Cornfox & Bros. VFS2 archive (Oceanhorn: Monster of Uncharted Seas data.vfs): 'VFS2', u32 ndir, ndir × 20-byte directory records ({hash, idx, parent, first_sub, first_file}),
     u32 nfile, nfile × 24-byte file records ({hash, idx, flags, dir_idx, offset, stored_size}), u32 names_off (0 = omitted), then payload data from data_start (data_start + offset).
@@ -4796,7 +4836,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#BPAK@', '#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#SCIMITAR:', '#RDHS4@', '#FXP@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -5443,6 +5483,10 @@ def scan_file_in(args):
     if head[:4] == RFRM:   # a Retro Studios form or pack (rfrm_shaders)
         from romfs import mmap   # mapped, not read: Metroid Prime 4's packs reach 3.9 GB and only their MTRL resources are looked at
         with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d: found += rfrm_shaders(d, '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == BPAK:   # Beyond Good & Evil 20th's BPAK archive (bpak_shaders): the index is read from the mapping, only '.sbc' entries are decompressed
+        from romfs import mmap
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d: found += bpak_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == VFS2:   # Cornfox & Bros. VFS2 archive (vfs2_shaders): indexed GLSLC outputs
         from romfs import mmap

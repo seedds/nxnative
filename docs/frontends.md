@@ -5,6 +5,7 @@ A graphical app that packs games, keeps a library of them or starts them is a pr
 - [Building: the NSP script](#building-the-nsp-script)
 - [The settings list](#the-settings-list)
 - [Starting a game](#starting-a-game)
+- [Session events](#session-events)
 - [An app that hosts the engine](#an-app-that-hosts-the-engine)
 - [Microphone input on Mac](#microphone-input-on-mac)
 - [Following main](#following-main)
@@ -66,6 +67,17 @@ Settings a player chose in a front end and wants kept, also for a start from Fin
 **An IPA** is installed by the player (sideloading); its own settings screen starts the game. Lines in the app's `Documents/env.txt` win over that screen ([Settings in a file](settings.md#settings-in-a-file)). The save, `log.txt` and exported album PNGs (`Documents/album/`, overridable with `DM_ALBUM_DIR`) are in the app's Documents folder.
 
 An iOS front end can localize the in-game gear menu with `DM_GAME_MENU_TEXT`. Pass four lines in order: "More settings on the start screen", "Controller layout", "Tap", and "Set in env.txt". For a packaged IPA, join the labels with literal `\n` in the app's `dm/env.txt` so the variable takes one line. A missing or blank label keeps its English text without shifting later labels.
+
+## Session events
+
+When `DM_EVENTS` is set in the launch environment (or an `env.txt`), the host and launchers append newline-delimited JSON objects to that path on both macOS and iOS (nothing is opened or written when unset or empty; on iOS a relative path resolves under `Documents`, including before `chdir` on boot failure). Every line has `schema` (`1`), `ev`, `t` (Unix time in seconds, millisecond precision), and `pid`:
+
+| `ev` | Fields | When |
+|---|---|---|
+| `start` | `title_id` (`DMTitleID` in `Info.plist`, else the profile ID), `version` (`CFBundleShortVersionString` or `null`), `commit` (`DMCommit` or `null`), `chain` (`DMChain` or `null`; `null` for Vulkan/GL apps) | once, immediately before the game runs (after any settings window, pre-flight checks, and host module load). Cancelling the settings window emits neither `start` nor `end`. |
+| `end` | `outcome`: `quit`, `crash`, `gpu_lost`, or `boot_failed`; `sig` (POSIX signal number on signal crashes); `exit_code` (on non-signal fatal host exits such as `svcBreak` 42, memory watchdog 86, or guest-file low-disk guard 87); plus `title_id`, `version`, `commit`, `chain` whenever no `start` preceded it (`boot_failed` or a crash during preload) | at most once per process. A `start` with no matching `end` for that `pid` means the system killed the process (memory/Jetsam or background termination). |
+
+The file descriptor is pre-opened with `O_APPEND | O_CLOEXEC` and metadata is pre-formatted at startup, so `end` writes directly through `write(2)` without allocation or locks, including from crash signal handlers before the crash dump touches `stderr`. Schema 1 grows only by optional fields; readers ignore unknown fields.
 
 ## Local users and the account selector
 
@@ -171,4 +183,4 @@ Most commits have none, and commits from before this section have none either. A
 
 ## What a front end cannot see yet
 
-While a game runs, the host says what happens only in its log, as text meant for people: a controller that connects or goes away, the preparing of shaders before the first frame, a red line. A front end that reads the log to show these would break when a line's wording changes. Events a program can read (one JSON object per line, as the NSP script's) would be the next piece of this interface; until then, treat log lines as diagnostics, not as an interface.
+Session start and final outcomes have the `DM_EVENTS` JSON-lines interface above. Everything else while a game runs—periodic frame-rate and timing summaries, a controller that connects or goes away, shader/pipeline preparation progress (outside an embedded `front_progress_hook`), and red diagnostic lines—is still written only to the log as text meant for people; treat those log lines as diagnostics, not as a stable interface.

@@ -10,8 +10,8 @@ FMOD on Nintendo SDK 1.6.0. NVN lives in `subsdk2`. The host loads `main`,
 - [The profile](game.tsv) uses the older 4 GiB guest layout. The NPDM declares
   zero system resource, and startup requests a 3.14 GiB heap within its
   3.25 GiB heap region.
-- The shared NVN host uses its default near depth of −w and honours the
-  game's present interval of two. The profile has no game-specific patches.
+- The shared NVN host uses its default near depth of −w. The profile has no
+  game-specific code patches.
 
 ## Shaders
 
@@ -42,8 +42,31 @@ stores the result at `main+0x1f9d840` through GOT entry `main+0x1e3a890`.
 A scan for direct address references found no reader of that slot. The
 smoke test advanced past both lookups without a fault.
 
+## Frame rate
+
+The profile defaults to 60 fps. Unity requests present interval 2, which
+holds stock pacing at 30 fps on a 60 Hz screen. The existing NVN display
+mode applies the selected cap through the present interval. The launcher
+offers 30 fps, and a direct Mac host launch can use `DM_FPS_TARGET=30`.
+The pacing mechanism is shared. The choice of default is game-bound.
+[NVN display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+On the Apple M6 Mac mini at 1920×1080, the [rooftop route](bench.tsv)
+measured 10 seconds at rest from fresh saves. Wall-clock screenshots from
+both runs showed the same phases of the opening fly-in and both reached the
+first ingredient prompt by the 104-second sample.
+
+| Target | Host FPS | Frame time p50 | Frame time p95 | GPU time p50 |
+|---|---:|---:|---:|---:|
+| Stock 30 fps | 30.0 | 33.33 ms | 34.37 ms | 4.46 ms |
+| Profile 60 fps | 59.9 | 16.67 ms | 17.71 ms | 5.19 ms |
+
+The display link logged one present per tick through the 60 fps timing
+window. Metal supplied no usable on-screen timestamps for either run.
+
 ## Open
 
-- Completing an order, later kitchens, and local multiplayer.
+- Chef movement, the active cooking countdown, later kitchens, and
+  local multiplayer at 60 fps.
 - iPhone and iPad gameplay. The unsigned 1.1.1 IPA was built and checked for
   archive integrity. The standalone base version is untested.

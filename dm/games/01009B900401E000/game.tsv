@@ -27,6 +27,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Frame rate ----
+# Unity's window requests interval 2. The rooftop intro keeps its timing at either display cap.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Overcooked! Special Edition shaders

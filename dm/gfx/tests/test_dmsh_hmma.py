@@ -44,7 +44,7 @@ struct spvUnsafeArray
 # A's LDSM address, A's four offsets, A's row stride, out D1, the scratch
 HELPER = '''
 static inline __attribute__((always_inline))
-int dmsh_hmma16816_f16(thread const int& _10, thread const int& _11, thread const int& _12, thread const int& _13, thread const int& _14, thread const int& _15, thread const int& _16, thread const int& _17, thread const int& _18, thread const int& _19, thread const int& _20, thread const int& _21, thread const int& _22, thread const int& _23, thread const int& _24, thread const int& _25, thread const int& _26, thread int& _27, threadgroup spvUnsafeArray<uint, 1024>& _34)
+int dmsh_hmma16816_f16(thread const int& _10, thread const int& _11, thread const int& _12, thread const int& _13, thread const int& _14, thread const int& _15, thread const int& _16, thread const int& _17, thread const int& _18, thread const int& _19, thread const int& _20, thread const int& _21, thread const int& _22, thread const int& _23, thread const int& _24, thread const int& _25, thread const int& _26, thread const int& _28, thread const int& _29, thread int& _27, threadgroup spvUnsafeArray<uint, 1024>& _34)
 {
     uint _40 = uint(int(uint(_10) >> uint(2)));
     _34[_11 + int(_40)] = uint(_12);
@@ -66,7 +66,7 @@ kernel void check(device const uint *in [[buffer(0)]], device uint *out [[buffer
     int a0 = int(in[gid * 8 + 0]), a1 = int(in[gid * 8 + 1]), a2 = int(in[gid * 8 + 2]), a3 = int(in[gid * 8 + 3]);
     int b0 = int(in[gid * 8 + 4]), b1 = int(in[gid * 8 + 5]), c0 = int(in[gid * 8 + 6]), c1 = int(in[gid * 8 + 7]);
     int d1;
-    int d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, d1, scr);
+    int d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr);
     out[gid * 2] = uint(d0); out[gid * 2 + 1] = uint(d1);
 }
 '''
@@ -105,10 +105,10 @@ kernel void check_seq(device const ushort *in [[buffer(0)]], device uint *out [[
     int f1 = 16 | 4, f2 = 1 | 2 | 16, f3 = 8 | 4 | 1 << 8, f4 = 2 | 16 | 32 | 1 << 8, z = 0;
     int o0 = 0, o1 = 384, o2 = 16, o3 = 400, s0 = 48, p0 = 0, p1 = 16, p2 = 256, p3 = 272, s1 = 32;
     int e1, e2, e3, e4;
-    int d1 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, addr0, o0, o1, o2, o3, s0, e1, scr);
-    int d2 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, d1, e1, f2, addr0, o0, o1, o2, o3, s0, e2, scr);
-    int d3 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b20, b21, z, z, f3, z, z, z, z, z, z, e3, scr);
-    int d4 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b30, b31, d3, e3, f4, addr1, p0, p1, p2, p3, s1, e4, scr);
+    int d1 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, addr0, o0, o1, o2, o3, s0, z, z, e1, scr);
+    int d2 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, d1, e1, f2, addr0, o0, o1, o2, o3, s0, z, z, e2, scr);
+    int d3 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b20, b21, z, z, f3, z, z, z, z, z, z, z, z, e3, scr);
+    int d4 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b30, b31, d3, e3, f4, addr1, p0, p1, p2, p3, s1, z, z, e4, scr);
     out[gid * 4] = uint(d2); out[gid * 4 + 1] = uint(e2); out[gid * 4 + 2] = uint(d4); out[gid * 4 + 3] = uint(e4);
 }
 '''
@@ -150,10 +150,10 @@ kernel void check_seq(device const ushort *in [[buffer(0)]], device uint *out [[
     int addr0 = base0 + ((l & 7) + 8 * ((l >> 3) & 1)) * 48 + 16 * (l >> 4), addr1 = base1 + (l & 7) * 32 + ((l >> 3) & 1) * 16 + (l >> 4) * 256;
     int f1 = 4, f2 = 8, f3 = 0, f4 = 2, z = 0;
     int e1, e2, e3, e4;
-    int d1 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, z, z, z, z, z, z, e1, scr);
-    int d2 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b20, b21, z, z, f2, z, z, z, z, z, z, e2, scr);
-    int d3 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b30, b31, d2, e2, f3, z, z, z, z, z, z, e3, scr);
-    int d4 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, d1, e1, f4, z, z, z, z, z, z, e4, scr);
+    int d1 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, z, z, z, z, z, z, z, z, e1, scr);
+    int d2 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b20, b21, z, z, f2, z, z, z, z, z, z, z, z, e2, scr);
+    int d3 = dmsh_hmma16816_f16(l, blk, a10, a11, a12, a13, b30, b31, d2, e2, f3, z, z, z, z, z, z, z, z, e3, scr);
+    int d4 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, d1, e1, f4, z, z, z, z, z, z, z, z, e4, scr);
     out[gid * 4] = uint(d4); out[gid * 4 + 1] = uint(e4); out[gid * 4 + 2] = uint(d3); out[gid * 4 + 3] = uint(e3);
 }
 '''
@@ -285,13 +285,13 @@ kernel void check_slots(device const uint *in [[buffer(0)]], device uint *out [[
     int d1;
     int k1 = as_type<int>(w0);
     int k2 = as_type<int>(w1);
-    int d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, k1, k2, c0, c1, z, z, z, z, z, z, z, d1, scr);
+    int d0 = dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, k1, k2, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr);
     for (int i = 0; i < 3; i++)
     {
         int k3 = as_type<int>(w0);
         int k4 = as_type<int>(w1);
         int e1;
-        int e0 = dmsh_hmma16816_f16(l, blk, a1, a2, a3, a0, k3, k4, d0, d1, z, z, z, z, z, z, z, e1, scr);
+        int e0 = dmsh_hmma16816_f16(l, blk, a1, a2, a3, a0, k3, k4, d0, d1, z, z, z, z, z, z, z, z, z, e1, scr);
         d0 = e0;
         d1 = e1;
     }
@@ -300,30 +300,30 @@ kernel void check_slots(device const uint *in [[buffer(0)]], device uint *out [[
         int k5 = as_type<int>(v0);
         int k6 = as_type<int>(v1);
         int e1;
-        int e0 = dmsh_hmma16816_f16(l, blk, a2, a3, a0, a1, k5, k6, d0, d1, z, z, z, z, z, z, z, e1, scr);
+        int e0 = dmsh_hmma16816_f16(l, blk, a2, a3, a0, a1, k5, k6, d0, d1, z, z, z, z, z, z, z, z, z, e1, scr);
         d0 = e0;
         d1 = e1;
     }
     int k7 = as_type<int>(v0);
     int k8 = as_type<int>(v1);
     int f1;
-    int f0 = dmsh_hmma16816_f16(l, blk, a3, a0, a1, a2, k7, k8, d0, d1, z, z, z, z, z, z, z, f1, scr);
+    int f0 = dmsh_hmma16816_f16(l, blk, a3, a0, a1, a2, k7, k8, d0, d1, z, z, z, z, z, z, z, z, z, f1, scr);
     int g1 = 0;
     if (in[1] != 7u)
     {
         int k9 = as_type<int>(v0);
         int k10 = as_type<int>(v1);
-        f0 = dmsh_hmma16816_f16(l, blk, a0, a2, a1, a3, k9, k10, f0, f1, z, z, z, z, z, z, z, g1, scr);
+        f0 = dmsh_hmma16816_f16(l, blk, a0, a2, a1, a3, k9, k10, f0, f1, z, z, z, z, z, z, z, z, z, g1, scr);
     }
     int h1;
-    int h0 = dmsh_hmma16816_f16(l, blk, a1, a0, a3, a2, g1, k8, f0, f1, z, z, z, z, z, z, z, h1, scr);
+    int h0 = dmsh_hmma16816_f16(l, blk, a1, a0, a3, a2, g1, k8, f0, f1, z, z, z, z, z, z, z, z, z, h1, scr);
     u0 = u0 ^ 0x00010001;
     int p1;
-    int p0 = dmsh_hmma16816_f16(l, blk, a2, a1, a0, a3, u0, u1, h0, h1, z, z, z, z, z, z, z, p1, scr);
+    int p0 = dmsh_hmma16816_f16(l, blk, a2, a1, a0, a3, u0, u1, h0, h1, z, z, z, z, z, z, z, z, z, p1, scr);
     int q1;
     int k11 = as_type<int>(w0);
     touch(k11);
-    int q0 = dmsh_hmma16816_f16(l, blk, a3, a2, a1, a0, k11, k2, p0, p1, z, z, z, z, z, z, z, q1, scr);
+    int q0 = dmsh_hmma16816_f16(l, blk, a3, a2, a1, a0, k11, k2, p0, p1, z, z, z, z, z, z, z, z, z, q1, scr);
     out[gid * 4] = uint(d0); out[gid * 4 + 1] = uint(f0); out[gid * 4 + 2] = uint(q0); out[gid * 4 + 3] = uint(q1);
 }
 """
@@ -397,9 +397,9 @@ kernel void check_fromd(device const ushort *in [[buffer(0)]], device uint *out 
     int c0 = int(pk(C, g * 8 + 2 * t, g * 8 + 2 * t + 1)), c1 = int(pk(C, (g + 8) * 8 + 2 * t, (g + 8) * 8 + 2 * t + 1));
     int f1 = 2048 | 3 << 22, f2 = 8 | 2048 | 5 << 22 | 1 << 27, f3 = 8 | 128 | 3 << 12 | 5 << 17, z = 0;
     int x1, y1, e1;
-    int x0 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, z, z, z, z, z, z, x1, scr);
-    int y0 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, z, z, f2, z, z, z, z, z, z, y1, scr);
-    int e0 = dmsh_hmma16816_f16(l, blk, x0, x1, y0, y1, b20, b21, z, z, f3, z, z, z, z, z, z, e1, scr);
+    int x0 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b00, b01, c0, c1, f1, z, z, z, z, z, z, z, z, x1, scr);
+    int y0 = dmsh_hmma16816_f16(l, blk, a00, a01, a02, a03, b10, b11, z, z, f2, z, z, z, z, z, z, z, z, y1, scr);
+    int e0 = dmsh_hmma16816_f16(l, blk, x0, x1, y0, y1, b20, b21, z, z, f3, z, z, z, z, z, z, z, z, e1, scr);
     out[gid * 4] = uint(e0); out[gid * 4 + 1] = uint(e1); out[gid * 4 + 2] = uint(x0); out[gid * 4 + 3] = uint(x1);
 }
 """
@@ -441,6 +441,21 @@ int main(int argc, char **argv) {
     }
 }
 """
+
+
+# B from the registers before a MOVM.MT88 (FlagBMovm): the kernel transposes each B word with MOVM's per-lane code (InstEmitAmpereTensor.MovmLane: a transpose, its own
+# inverse), passes those as B's registers before the move and zeros as B itself, which the body must not read. The same reference as the single call
+MOVM_KERNEL = KERNEL.replace("    int d1;\n", """    int d1;
+    uint r = lane >> 2, t = lane & 3;
+    int bx0 = 0, bx1 = 0;
+    for (uint j = 0; j < 2; j++) {
+        uint src = (((t << 1) + j) << 2) + (r >> 1), sh = (r & 1) << 4;
+        bx0 |= int(extract_bits(simd_shuffle(uint(b0), ushort(src)), sh, 16u) << (16 * j));
+        bx1 |= int(extract_bits(simd_shuffle(uint(b1), ushort(src)), sh, 16u) << (16 * j));
+    }
+    int fm = 1 << 28;
+""").replace("dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr)", "dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, z, z, c0, c1, fm, z, z, z, z, z, z, bx0, bx1, d1, scr)")
+assert 'fm = 1 << 28' in MOVM_KERNEL and 'bx0, bx1, d1' in MOVM_KERNEL
 
 
 class HmmaRewrite(unittest.TestCase):
@@ -488,12 +503,12 @@ class HmmaRewrite(unittest.TestCase):
         self.assertIn('thread simdgroup_half8x8 (&bm)[4], thread simdgroup_half8x8 (&dk)[48], const int bmode', out)
 
     def test_other_shaders_unchanged(self):
-        src = HEAD + KERNEL.replace('dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, d1, scr)', 'a0')
+        src = HEAD + KERNEL.replace('dmsh_hmma16816_f16(l, blk, a0, a1, a2, a3, b0, b1, c0, c1, z, z, z, z, z, z, z, z, z, d1, scr)', 'a0')
         self.assertEqual(hmma_msl(src), src)
 
     def test_unexpected_signature_refused(self):
         with self.assertRaises(ValueError):
-            hmma_msl(HEAD + HELPER.replace('thread const int& _26, ', ''))
+            hmma_msl(HEAD + HELPER.replace('thread const int& _28, ', ''))
 
     def test_block_end_as_a_scan_of_every_character(self):   # block_end steps from brace to brace; it gives what a scan of every character gives, a start past the end and an open block included
         def scan(src, start):
@@ -539,6 +554,9 @@ class HmmaOnGpu(unittest.TestCase):
 
     def test_a_from_d_matches_reference(self):
         compile_and_run(self, hmma_msl(HEAD + HELPER + FROMD_KERNEL), FROMD_RUNNER)
+
+    def test_b_before_movm_matches_reference(self):
+        compile_and_run(self, hmma_msl(HEAD + HELPER + MOVM_KERNEL), RUNNER)
 
     def test_calls_outside_a_chain_leave_its_slot_alone(self):
         compile_and_run(self, hmma_msl(HEAD + HELPER + CLOBBER_KERNEL), SEQ_RUNNER)
@@ -615,6 +633,28 @@ class TranslatorFlags(unittest.TestCase):
         flags = [int(consts.get(c.split(',')[10].strip(), c.split(',')[10].strip())) for c in re.findall(r'dmsh_hmma16816_f16\(([^()]*)\)', msl)]
         only = 1 << 27
         self.assertEqual(flags, [8 | 16 | 2048 | only, 1 | 8 | 16 | 2048 | 1 << 22 | only, 8 | 128 | 0 << 12 | 1 << 17])   # X, Y kept in slots 0, 1 (registers unused); E takes A from them
+
+    MOVM0 = (0x0000000000000000, 0x000000002404723a)  # MOVM.16.MT88 R4, R36
+    MOVM1 = (0x0000000000000000, 0x000000002505723a)  # MOVM.16.MT88 R5, R37: B = R4, R5 of HMMA0
+
+    def test_b_before_movm(self):
+        code = b''.join(inst(*waiting(i)) for i in (self.S2R, self.IMAD, self.LDSM, self.MOVM0, self.MOVM1, self.HMMA0, self.STS, self.STS1)) + inst(*self.EXIT)
+        with tempfile.TemporaryDirectory(prefix='tensor_') as d:
+            work = Path(d); (work / 'k.bin').write_bytes(code)
+            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=[0, 0, 3, 0x40, 0], shared=0x1000)]
+            (work / 'jobs.json').write_text(json.dumps(job))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+        msl = r.stdout[r.stdout.index('kernel void main0'):]
+        consts = dict(re.findall(r'int (_\d+) = (-?\d+);', msl))
+        calls = [[a.strip() for a in c.split(',')] for c in re.findall(r'dmsh_hmma16816_f16\(([^()]*)\)', msl)]
+        self.assertEqual(len(calls), 1)
+        self.assertTrue(int(consts.get(calls[0][10], calls[0][10])) & 1 << 28)           # FlagBMovm
+        self.assertFalse(set(calls[0][17:19]) & {k for k, v in consts.items() if v == '0'})   # B's registers before the move, not zeros
 
     def test_rows_not_strided_gather_a(self):
         msl, addr, first, second, same = self.flags((self.S2R, self.SQUARE, self.SCALE))

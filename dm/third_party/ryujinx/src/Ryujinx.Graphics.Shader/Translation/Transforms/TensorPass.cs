@@ -32,11 +32,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         public const int FlagAFromD = 128;   // A is (D0, D1) of call x then (D0, D1) of call y, earlier calls of the block whose D stays in keep slots x = (flags >> 12) & 31, y = (flags >> 17) & 31
         public const int FlagDKeep = 2048;   // D is also kept in keep slot (flags >> 22) & 31 for later calls whose A it is
         public const int FlagDKeepOnly = 1 << 27;   // with FlagDKeep: D's only uses are as the A of calls that take it from the keep slot (or keep the A of one that did): the registers are not written
+        public const int FlagBMovm = 1 << 28;   // B0, B1 are MOVM.MT88 of two registers, which follow as the last two arguments: B is those matrices as they lie, untransposed
         public const int Slots = 8;          // accumulator slots, two 8 x 8 matrices each
         public const int KeepSlots = 24;     // keep slots, two 8 x 8 matrices each: as many as the D registers they replace (agl's NDSR networks keep up to 22 at once)
 
-        // lane, block, A (4), B (2), C (2), flags, LDSM address, A's four offsets, row stride
-        public const int HmmaInArguments = 17;
+        // lane, block, A (4), B (2), C (2), flags, LDSM address, A's four offsets, row stride, B's two registers before MOVM
+        public const int HmmaInArguments = 19;
 
         // DMSH_TENSOR_TRACE=1 (dmsh_xlate on one job): why each HMMA that loads its A does not load it where an LDSM read it
         private static readonly bool Trace = Environment.GetEnvironmentVariable("DMSH_TENSOR_TRACE") == "1";
@@ -233,8 +234,19 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                         }
                     }
 
+                    // B a layer's activations, transposed by MOVM.MT88 (agl's NDSR: 2,985 of its 2,986 MOVMs in Ocarina of Time's agl_ndsr.pck): the Metal body stores the
+                    // registers before the move where it stores B and loads B without the transpose, which is the same matrix, and the move's shuffles go unused
+                    Operand bx0 = Const(0), bx1 = Const(0);
+
+                    if (MovedFrom(op.GetSource(7)) is Operand m0 && MovedFrom(op.GetSource(8)) is Operand m1)
+                    {
+                        flags |= FlagBMovm;
+                        bx0 = m0;
+                        bx1 = m1;
+                    }
+
                     flagsOf[i] = flags;
-                    extra[i] = [addr, Const(offsets[0]), Const(offsets[1]), Const(offsets[2]), Const(offsets[3]), Const(stride)];
+                    extra[i] = [addr, Const(offsets[0]), Const(offsets[1]), Const(offsets[2]), Const(offsets[3]), Const(stride), bx0, bx1];
                 }
 
                 KeepDs(mmas, index, flagsOf);
@@ -381,6 +393,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 return LowerLoad(context, node, operation);
             }
 
+            if (operation.Inst == Instruction.MatrixMove)
+            {
+                return LowerMove(context, node, operation);
+            }
+
             if (operation.Inst != Instruction.MatrixMultiplyAdd)
             {
                 return node;
@@ -442,6 +459,31 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             return last;
         }
 
+        // MatrixMove (the matrix) → InstEmit.MovmLane, as InstEmitAmpereTensor.AMovm emits it outside compute shaders
+        private static LinkedListNode<INode> LowerMove(TransformContext context, LinkedListNode<INode> node, Operation operation)
+        {
+            EmitterContext emit = new();
+            Operand lane = emit.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+
+            if (context.GpuAccessor.QueryHostSubgroupSize() > 32)
+            {
+                lane = emit.BitwiseAnd(lane, Const(0x1f));
+            }
+
+            emit.Copy(operation.Dest, InstEmit.MovmLane(emit, lane, operation.GetSource(0)));
+
+            LinkedListNode<INode> last = node;
+
+            foreach (Operation op in emit.GetOperations())
+            {
+                last = node.List.AddBefore(node, op);
+            }
+
+            Utils.DeleteNode(node, operation);
+
+            return last;
+        }
+
         // Whether an operation may write shared memory, or let the other subgroups' writes show (a barrier); a call is taken to do either
         private static bool WritesShared(Operation op)
         {
@@ -489,6 +531,12 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             return true;
+        }
+
+        // The register a MatrixMove transposed into x, or null
+        private static Operand MovedFrom(Operand x)
+        {
+            return x.Type == OperandType.LocalVariable && x.AsgOp is Operation def && def.Inst == Instruction.MatrixMove ? def.GetSource(0) : null;
         }
 
         // A's four registers are four different matrices of their LDSM (so it is an LDSM.x4, whose 32 lanes all hold a row address)

@@ -26,11 +26,22 @@ enum PrewarmUpload {
     private static let queue = DispatchQueue(label: "nxnative.prewarm-upload", qos: .utility)
     private static let session = URLSession(configuration: .ephemeral, delegate: PrewarmUploadDelegate(), delegateQueue: nil)
     private static var task: URLSessionUploadTask?
+    private static var inFlight = false
     private static let row = #/S\t[0-9a-f]{16}_b\t[0-7]|C\t[0-9a-f]{16}_b|G\t[0-9a-f]{16}\t[0-9a-f]{16}|(?:R\t|M\t(?:-|[0-9a-f]{16}_b)\t)(?:[0-9a-f]{864}|[0-9a-f]{880}|[0-9a-f]{1008}|[0-9a-f]{1024})/#
 
     private struct Receipt: Decodable {
         let sha256: String
     }
+
+    struct StoredReceipt: Codable, Equatable {
+        let destination: String
+        let captureSHA: String
+        let shaderMapSHA: String
+        let filterVersion: String
+        let payloadSHA: String
+    }
+
+    typealias UploadTransport = (URLRequest, Data, @escaping (Data?, URLResponse?, Error?) -> Void) -> Void
 
     private static var destination: URL? {
         guard let endpoint = Bundle.main.object(forInfoDictionaryKey: "DMPrewarmUploadURL") as? String,
@@ -73,8 +84,8 @@ enum PrewarmUpload {
         queue.async { send(file: file, to: destination, shaderMap: shaderMap) }
     }
 
-    private static func loadShaderMap(_ url: URL) -> [String: String]? {
-        guard let text = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+    private static func loadShaderMap(data: Data) -> [String: String]? {
+        guard let text = String(data: data, encoding: .utf8) else { return nil }
         var shaders: [String: String] = [:]
         for line in text.split(separator: "\n", omittingEmptySubsequences: true) {
             if line.hasPrefix("#") || line.hasPrefix("package\t") { continue }
@@ -156,42 +167,104 @@ enum PrewarmUpload {
         }
     }
 
-    static func snapshot(_ file: URL, shaderMap: URL? = nil) -> Data? {
+    private static func sha256Hex(_ data: Data) -> String {
+        SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func loadReceipt(from defaults: UserDefaults) -> StoredReceipt? {
+        guard let raw = defaults.data(forKey: receipt) else { return nil }
+        return try? JSONDecoder().decode(StoredReceipt.self, from: raw)
+    }
+
+    private static func saveReceipt(_ value: StoredReceipt, to defaults: UserDefaults) {
+        if let encoded = try? JSONEncoder().encode(value) {
+            defaults.set(encoded, forKey: receipt)
+        }
+    }
+
+    private static func readCaptureFile(_ file: URL, maxBytes: Int = maxBytes) -> Data? {
         let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
         guard let values = try? file.resourceValues(forKeys: keys), values.isRegularFile == true,
               values.isSymbolicLink != true, let size = values.fileSize, (1...maxBytes).contains(size),
-              var data = try? Data(contentsOf: file), data.count <= maxBytes,
-              let end = data.lastIndex(of: 10) else { return nil }
-        data.removeSubrange(data.index(after: end)..<data.endIndex)
-        guard data.count > 1, let text = String(data: data, encoding: .ascii) else { return nil }
-        let lines = text.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
-        guard lines.allSatisfy({ $0.utf8.count <= 1045 && $0.wholeMatch(of: row) != nil }) else { return nil }
-        guard let shaderMap else { return data }
-        guard let shaders = loadShaderMap(shaderMap) else { return nil }
-        let filtered = lines.filter { rowMatchesShaderMap($0, shaders: shaders) }
-        guard !filtered.isEmpty else { return nil }
-        return Data((filteredHeader + "\n" + filtered.joined(separator: "\n") + "\n").utf8)
+              let data = try? Data(contentsOf: file), (1...maxBytes).contains(data.count) else { return nil }
+        return data
     }
 
-    private static func send(file: URL, to destination: URL, shaderMap: URL) {
-        guard task == nil, enabled, let data = snapshot(file, shaderMap: shaderMap) else { return }
-        let defaults = UserDefaults.standard
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard defaults.string(forKey: receipt) != digest, enabled else { return }
+    static func snapshot(captureData rawCapture: Data, shaderMapData: Data? = nil, maxBytes: Int = maxBytes) -> Data? {
+        guard (1...maxBytes).contains(rawCapture.count), let end = rawCapture.lastIndex(of: 10) else { return nil }
+        let trimmed = rawCapture.prefix(through: end)
+        guard trimmed.count > 1, let text = String(data: trimmed, encoding: .ascii) else { return nil }
+        let lines = text.dropLast().split(separator: "\n", omittingEmptySubsequences: false)
+        guard lines.allSatisfy({ $0.utf8.count <= 1045 && $0.wholeMatch(of: row) != nil }) else { return nil }
+        guard let shaderMapData else { return Data(trimmed) }
+        guard let shaders = loadShaderMap(data: shaderMapData) else { return nil }
+        let filtered = lines.filter { rowMatchesShaderMap($0, shaders: shaders) }
+        guard !filtered.isEmpty else { return nil }
+        let out = Data((filteredHeader + "\n" + filtered.joined(separator: "\n") + "\n").utf8)
+        guard out.count <= maxBytes else { return nil }
+        return out
+    }
+
+    static func snapshot(_ file: URL, shaderMap: URL? = nil) -> Data? {
+        guard let rawCapture = readCaptureFile(file) else { return nil }
+        let rawMap: Data?
+        if let shaderMap {
+            guard let loaded = try? Data(contentsOf: shaderMap) else { return nil }
+            rawMap = loaded
+        } else {
+            rawMap = nil
+        }
+        return snapshot(captureData: rawCapture, shaderMapData: rawMap)
+    }
+
+    static func send(file: URL, to destination: URL, shaderMap: URL, defaults: UserDefaults = .standard,
+                     isEnabled: () -> Bool = { enabled },
+                     filter: (Data, Data) -> Data? = { snapshot(captureData: $0, shaderMapData: $1) },
+                     transport: UploadTransport? = nil) {
+        guard !inFlight, task == nil, isEnabled(),
+              let rawCapture = readCaptureFile(file),
+              let rawMap = try? Data(contentsOf: shaderMap) else { return }
+        let destKey = destination.absoluteString
+        let captureSHA = sha256Hex(rawCapture)
+        let shaderMapSHA = sha256Hex(rawMap)
+        let stored = loadReceipt(from: defaults)
+        if let stored,
+           stored.destination == destKey,
+           stored.captureSHA == captureSHA,
+           stored.shaderMapSHA == shaderMapSHA,
+           stored.filterVersion == filteredHeader {
+            return
+        }
+        guard let data = filter(rawCapture, rawMap), !data.isEmpty, data.count <= maxBytes else { return }
+        let digest = sha256Hex(data)
+        if let stored, stored.destination == destKey, stored.payloadSHA == digest {
+            saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
+                                      filterVersion: filteredHeader, payloadSHA: digest), to: defaults)
+            return
+        }
+        guard isEnabled() else { return }
         var request = URLRequest(url: destination, timeoutInterval: 60)
         request.httpMethod = "POST"
         request.setValue("text/tab-separated-values", forHTTPHeaderField: "Content-Type")
-        let next = session.uploadTask(with: request, from: data) { body, response, error in
-            queue.async {
-                task = nil
-                if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
-                   let body, (try? JSONDecoder().decode(Receipt.self, from: body))?.sha256 == digest {
-                    UserDefaults.standard.set(digest, forKey: receipt)
-                }
+        let complete: (Data?, URLResponse?, Error?) -> Void = { body, response, error in
+            inFlight = false
+            task = nil
+            if error == nil, (response as? HTTPURLResponse)?.statusCode == 200,
+               let body, (try? JSONDecoder().decode(Receipt.self, from: body))?.sha256 == digest {
+                saveReceipt(StoredReceipt(destination: destKey, captureSHA: captureSHA, shaderMapSHA: shaderMapSHA,
+                                          filterVersion: filteredHeader, payloadSHA: digest), to: defaults)
             }
         }
-        task = next
-        next.resume()
+        inFlight = true
+        if let transport {
+            transport(request, data, complete)
+        } else {
+            let next = session.uploadTask(with: request, from: data) { body, response, error in
+                queue.async { complete(body, response, error) }
+            }
+            task = next
+            next.resume()
+        }
     }
 }
 

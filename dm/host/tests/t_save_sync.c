@@ -30,9 +30,13 @@
 //        and a save the mount refuses (a journal that cannot be put back or read) is not copied
 #include "../hle_fs.c"
 #include <ctype.h>
+#include <signal.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
+
+extern int (*t_game_imports)(const char *);
+static int dual_save_imports(const char *prefix) { return !strcmp(prefix, "_ZN2nn2fs13MountSaveData"); }
 
 struct dm_flags g_flag; uint64_t g_t0_ns;
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
@@ -155,7 +159,13 @@ static int backups(const char *save, const char *side) {   // how many backups o
     return k;
 }
 
-int main(void) {
+int main(int argc, char **argv) {
+    if (argc == 3 && !strcmp(argv[1], "--check-lock")) {
+        setenv("DM_SAVE", argv[2], 1);
+        unsetenv("DM_SAVE_SYNC");
+        Result r = h_fs_MountSave("save", NULL);
+        return r == RES_OK ? 0 : r == RES_TARGET_LOCKED ? 2 : 3;
+    }
     char root[1024]; const char *sp = getenv("TMPDIR"); snprintf(root, sizeof root, "%s/t_save_sync.XXXXXX", sp ? sp : "/private/tmp");
     if (!mkdtemp(root)) { perror("mkdtemp"); return 1; }
     char p[1400], q[1400], u[1400], bundle[1400];
@@ -825,6 +835,241 @@ int main(void) {
         CHECK(*back && !exists(p) && !exists(q), "cap sync: start backup of restored older bundle holds no stale size records");
 
         unsetenv("DM_SAVE"); unsetenv("DM_CONTROL_NACP");
+    }
+
+    printf("(21) save store ownership: competing processes, crash release, aliases, independent roots/users, pre-mount extend, launcher defer, exec\n");
+    {
+        char lroot[1200], LA[1200], LB[1200], lcloud[1200], lcf[1200], nacp_l[1200];
+        const uint64_t uid1[2] = {DM_UID0, DM_UID1};
+        const uint64_t uid2[2] = {DM_UID0 + 1, DM_UID1};
+        snprintf(lroot, sizeof lroot, "%s/lock", root);
+        snprintf(LA, sizeof LA, "%s/saveA", lroot);
+        snprintf(LB, sizeof LB, "%s/saveB", lroot);
+        snprintf(lcloud, sizeof lcloud, "%s/cloud", lroot);
+        snprintf(lcf, sizeof lcf, "%s/%s/save.dmsync", lcloud, DM_GAME_ID);
+        snprintf(nacp_l, sizeof nacp_l, "%s/control.nacp", lroot);
+        mkd(LA); mkd(LB); mkd(lcloud);
+        static uint8_t lnacp[0x4000];
+        memset(lnacp, 0, sizeof lnacp);
+        const int64_t acc[2] = {62 << 20, 1 << 20}, dev[2] = {32 << 20, 2 << 20};
+        const int64_t mx[2] = {128 << 20, 8 << 20}, dmx[2] = {64 << 20, 4 << 20};
+        memcpy(lnacp + 0x3080, acc, sizeof acc); memcpy(lnacp + 0x3090, dev, sizeof dev);
+        memcpy(lnacp + 0x3148, mx, sizeof mx); memcpy(lnacp + 0x3158, dmx, sizeof dmx);
+        FILE *nf = fopen(nacp_l, "wb"); fwrite(lnacp, 1, sizeof lnacp, nf); fclose(nf);
+        setenv("DM_CONTROL_NACP", nacp_l, 1);
+
+        // Register a second local user on LA before launching competing processes
+        setenv("DM_SAVE", LA, 1);
+        CHECK(dm_account_create_user(1) == 0, "lock: register second local user on LA");
+
+        // Pre-mount capacity extension acquires lock transiently and releases it for another process
+        {
+            char pre_save[1200];
+            snprintf(pre_save, sizeof pre_save, "%s/pre_extend", lroot);
+            fflush(stdout); fflush(stderr);
+            pid_t pext = fork();
+            if (!pext) {
+                setenv("DM_SAVE", pre_save, 1); unsetenv("DM_SAVE_SYNC");
+                int bad = h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) != RES_OK;
+                bad += h_fs_ExtendDeviceSave(48 << 20, 4 << 20) != RES_OK;
+                _exit(bad);
+            }
+            int st = 0; waitpid(pext, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "lock: capacity extension before first mount succeeds");
+            // While a second process mounts pre_save, it reads back the extended capacity cleanly
+            fflush(stdout); fflush(stderr);
+            pid_t pmnt = fork();
+            if (!pmnt) {
+                setenv("DM_SAVE", pre_save, 1); unsetenv("DM_SAVE_SYNC");
+                int64_t s1 = 0, j1 = 0, s2 = 0, j2 = 0;
+                int bad = h_fs_MountSave("save", NULL) != RES_OK;
+                bad += h_fs_SaveSize(&s1, &j1, uid1) != RES_OK || s1 != (96 << 20) || j1 != (4 << 20);
+                bad += h_fs_DeviceSaveSize(&s2, &j2) != RES_OK || s2 != (48 << 20) || j2 != (4 << 20);
+                _exit(bad);
+            }
+            waitpid(pmnt, &st, 0);
+            CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "lock: another process mounts after pre-mount capacity extension");
+        }
+
+        // Two competing processes on APFS: A mounts + aliases + dual device save + writes "A",
+        // B fails on LA (writable, device, RO, extend, after_exit) while succeeding on independent LB and user 2,
+        // A commits "A" and exits, then B acquires LA and reads "A" + launcher uploads.
+        {
+            int ready[2], go[2];
+            CHECK(pipe(ready) == 0 && pipe(go) == 0, "lock: create sync pipes");
+            fflush(stdout); fflush(stderr);
+            pid_t pa = fork();
+            if (!pa) {
+                close(ready[0]); close(go[1]);
+                t_game_imports = dual_save_imports;
+                setenv("DM_SAVE", LA, 1); setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+                int bad = 0;
+                bad += h_fs_MountSave("save", uid1) != RES_OK;
+                bad += h_fs_MountSave("alias", uid1) != RES_OK;
+                bad += h_fs_MountDeviceSave("CommonSave") != RES_OK;
+                bad += h_fs_MountSaveRO("ro", DM_GAME_PROGRAM_ID, uid1) != RES_OK;
+                bad += h_fs_ExtendSave(uid1, 80 << 20, 2 << 20) != RES_OK;
+                bad += h_fs_ExtendDeviceSave(40 << 20, 2 << 20) != RES_OK;
+                uint64_t h = 0;
+                if (h_fs_CreateFile("save:/slot.dat", 1) != RES_OK || h_fs_OpenFile(&h, "save:/slot.dat", MODE_WRITE) != RES_OK ||
+                    h_fs_WriteFile(h, 0, "A", 1, NULL) != RES_OK) bad++;
+                if (h) h_fs_CloseFile(h);
+                uint64_t dh = 0;
+                if (h_fs_CreateFile("CommonSave:/dev.dat", 1) != RES_OK || h_fs_OpenFile(&dh, "CommonSave:/dev.dat", MODE_WRITE) != RES_OK ||
+                    h_fs_WriteFile(dh, 0, "D", 1, NULL) != RES_OK) bad++;
+                if (dh) h_fs_CloseFile(dh);
+                char b = bad ? 'E' : 'R';
+                (void)write(ready[1], &b, 1);
+                char cmd = 0;
+                (void)read(go[0], &cmd, 1);
+                // Verify A's uncommitted write survived B's rejected attempts, then commit
+                if (h_fs_Commit("save") != RES_OK) bad++;
+                if (h_fs_Commit("CommonSave") != RES_OK) bad++;
+                close(ready[1]); close(go[0]);
+                _exit(bad);
+            }
+            close(ready[1]); close(go[0]);
+            char sig = 0;
+            CHECK(read(ready[0], &sig, 1) == 1 && sig == 'R', "lock: process A owns LA (primary + alias + device + RO + extend) and wrote uncommitted A");
+            close(ready[0]);
+
+            // Competing process B tries every primary/device entry point on LA, plus independent root LB and independent local user 2
+            fflush(stdout); fflush(stderr);
+            pid_t pb = fork();
+            if (!pb) {
+                t_game_imports = dual_save_imports;
+                setenv("DM_SAVE", LA, 1); setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+                int bad = 0;
+                if (h_fs_MountSave("save", uid1) != RES_TARGET_LOCKED) bad |= 1;
+                if (h_fs_MountDeviceSave("CommonSave") != RES_TARGET_LOCKED) bad |= 2;
+                if (h_fs_MountSaveRO("ro", DM_GAME_PROGRAM_ID, uid1) != RES_TARGET_LOCKED) bad |= 4;
+                if (h_fs_ExtendSave(uid1, 96 << 20, 4 << 20) != RES_TARGET_LOCKED) bad |= 8;
+                if (h_fs_ExtendDeviceSave(48 << 20, 4 << 20) != RES_TARGET_LOCKED) bad |= 16;
+                if (save_sync_after_exit(LA, DM_GAME_ID) != 0) bad |= 32;
+                // Additional local user 2 on LA has an independent store
+                if (h_fs_MountSave("u2", uid2) != RES_OK) bad |= 64;
+                if (h_fs_ExtendSave(uid2, 80 << 20, 2 << 20) != RES_OK) bad |= 128;
+                uint64_t uh = 0;
+                if (h_fs_CreateFile("u2:/u2.dat", 2) != RES_OK || h_fs_OpenFile(&uh, "u2:/u2.dat", MODE_WRITE) != RES_OK ||
+                    h_fs_WriteFile(uh, 0, "U2", 2, NULL) != RES_OK) bad |= 256;
+                if (uh) h_fs_CloseFile(uh);
+                if (h_fs_Commit("u2") != RES_OK) bad |= 256;
+                // Independent save root LB mounts and commits cleanly while A owns LA
+                setenv("DM_SAVE", LB, 1);
+                if (h_fs_MountSave("saveB", NULL) != RES_OK) bad |= 512;
+                uint64_t bh = 0;
+                if (h_fs_CreateFile("saveB:/b.dat", 1) != RES_OK || h_fs_OpenFile(&bh, "saveB:/b.dat", MODE_WRITE) != RES_OK ||
+                    h_fs_WriteFile(bh, 0, "B", 1, NULL) != RES_OK) bad |= 1024;
+                if (bh) h_fs_CloseFile(bh);
+                if (h_fs_Commit("saveB") != RES_OK) bad |= 1024;
+                _exit(bad ? 1 : 0);
+            }
+            int stb = 0; waitpid(pb, &stb, 0);
+            CHECK(WIFEXITED(stb) && WEXITSTATUS(stb) == 0,
+                  "lock: process B refused on LA (mount/device/RO/extend/after_exit) while succeeding on user 2 and independent root LB");
+
+            // Tell A to commit and exit
+            char c = 'G'; (void)write(go[1], &c, 1); close(go[1]);
+            int sta = 0; waitpid(pa, &sta, 0);
+            CHECK(WIFEXITED(sta) && WEXITSTATUS(sta) == 0, "lock: process A commits A + device D and exits cleanly");
+
+            snprintf(p, sizeof p, "%s/slot.dat", LA);
+            snprintf(q, sizeof q, "%s_device/dev.dat", LA);
+            CHECK(same(p, "A") && same(q, "D"), "lock: A's committed files survived B's rejected attempts");
+            snprintf(p, sizeof p, "%s_user2/u2.dat", LA);
+            snprintf(q, sizeof q, "%s/b.dat", LB);
+            CHECK(same(p, "U2") && same(q, "B"), "lock: B's user 2 and independent root LB committed cleanly");
+
+            // After A exits, Mac launcher post-exit send acquires LA's lock and uploads A
+            setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            CHECK(save_sync_after_exit(LA, DM_GAME_ID) == 1 && cloud_has(lcf, root, "slot.dat", "A"),
+                  "lock: save_sync_after_exit acquires LA after A exits and uploads A");
+
+            // And a new process B2 can mount LA and read "A"
+            fflush(stdout); fflush(stderr);
+            pid_t pb2 = fork();
+            if (!pb2) {
+                setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+                int bad = h_fs_MountSave("save", uid1) != RES_OK;
+                uint64_t h = 0; char buf[8] = {0}; size_t got = 0;
+                if (h_fs_OpenFile(&h, "save:/slot.dat", MODE_READ) != RES_OK ||
+                    h_fs_ReadFile(&got, h, 0, buf, sizeof buf) != RES_OK || got != 1 || buf[0] != 'A') bad++;
+                if (h) h_fs_CloseFile(h);
+                _exit(bad);
+            }
+            int stb2 = 0; waitpid(pb2, &stb2, 0);
+            CHECK(WIFEXITED(stb2) && WEXITSTATUS(stb2) == 0, "lock: process B acquires LA after A exits and reads A");
+        }
+
+        // Crash (SIGKILL) releases OS flock immediately so B can acquire LA and recover cleanly
+        {
+            int ready[2];
+            CHECK(pipe(ready) == 0, "lock: create crash-test pipe");
+            fflush(stdout); fflush(stderr);
+            pid_t pk = fork();
+            if (!pk) {
+                close(ready[0]);
+                setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+                int bad = h_fs_MountSave("save", uid1) != RES_OK;
+                uint64_t h = 0;
+                if (h_fs_OpenFile(&h, "save:/slot.dat", MODE_WRITE) != RES_OK ||
+                    h_fs_WriteFile(h, 0, "X", 1, NULL) != RES_OK) bad++;
+                if (h) h_fs_CloseFile(h);
+                char b = bad ? 'E' : 'R';
+                (void)write(ready[1], &b, 1);
+                close(ready[1]);
+                for (;;) pause();
+            }
+            close(ready[1]);
+            char sig = 0;
+            CHECK(read(ready[0], &sig, 1) == 1 && sig == 'R', "lock: crash holder owns LA with uncommitted X");
+            close(ready[0]);
+
+            // Confirm contention while holder is alive
+            fflush(stdout); fflush(stderr);
+            pid_t pc = fork();
+            if (!pc) {
+                setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+                _exit(h_fs_MountSave("save", uid1) == RES_TARGET_LOCKED ? 0 : 1);
+            }
+            int stc = 0; waitpid(pc, &stc, 0);
+            CHECK(WIFEXITED(stc) && WEXITSTATUS(stc) == 0, "lock: competing mount refused before crash");
+
+            kill(pk, SIGKILL);
+            int stk = 0; waitpid(pk, &stk, 0);
+            CHECK(WIFSIGNALED(stk) && WTERMSIG(stk) == SIGKILL, "lock: crash holder killed with SIGKILL");
+
+            // After SIGKILL, OS releases flock and B mounts LA, seeing committed "A" (not uncommitted "X")
+            fflush(stdout); fflush(stderr);
+            pid_t pb3 = fork();
+            if (!pb3) {
+                setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+                int bad = h_fs_MountSave("save", uid1) != RES_OK;
+                uint64_t h = 0; char buf[8] = {0}; size_t got = 0;
+                if (h_fs_OpenFile(&h, "save:/slot.dat", MODE_READ) != RES_OK ||
+                    h_fs_ReadFile(&got, h, 0, buf, sizeof buf) != RES_OK || got != 1 || buf[0] != 'A') bad++;
+                if (h) h_fs_CloseFile(h);
+                _exit(bad);
+            }
+            int stb3 = 0; waitpid(pb3, &stb3, 0);
+            CHECK(WIFEXITED(stb3) && WEXITSTATUS(stb3) == 0, "lock: process B acquires LA after SIGKILL and sees committed A");
+        }
+
+        // O_CLOEXEC: execve (e.g. oe::ExecuteProgram / relaunch) releases the previous process's lock fd
+        {
+            fflush(stdout); fflush(stderr);
+            pid_t px = fork();
+            if (!px) {
+                setenv("DM_SAVE", LA, 1); unsetenv("DM_SAVE_SYNC");
+                if (h_fs_MountSave("save", uid1) != RES_OK) _exit(10);
+                execl(argv[0], argv[0], "--check-lock", LA, (char *)NULL);
+                _exit(11);
+            }
+            int stx = 0; waitpid(px, &stx, 0);
+            CHECK(WIFEXITED(stx) && WEXITSTATUS(stx) == 0, "lock: O_CLOEXEC releases store lock across execve so relaunched host can mount");
+        }
+
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) { char c[1200]; snprintf(c, sizeof c, "rm -rf '%s'", root); system(c); }

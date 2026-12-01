@@ -22,6 +22,7 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked
 #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
 #define RES_INVALID_SIZE      0x2F5C02u // fs module 2, description 6062: ResultInvalidSize
 #define RES_EXT_SIZE_TOO_LARGE 0x2F6402u // fs module 2, description 6066: ResultExtensionSizeTooLarge
@@ -1017,9 +1018,20 @@ static Result save_size_get(int64_t *size, int64_t *journal, int device, int use
 // and fails if persisting the record fails.
 static Result save_size_extend(int device, int user, int64_t size, int64_t journal) {
     if (size < 0 || journal < 0) return RES_INVALID_SIZE;
-    char p[1100];
-    if (save_size_path(p, sizeof p, device, user)) {
+    const char *d = getenv("DM_SAVE");
+    char lock_base[1024], p[1100];
+    if (!d || !*d || user_save_dir(lock_base, sizeof lock_base, d, device ? 0 : user) || save_size_path(p, sizeof p, device, user)) {
         LOG("[RED] fs extend %s save data: DM_SAVE is unset or too long, cannot record size", device ? "device" : "account");
+        return RES_FAIL;
+    }
+    uint64_t lock_tok = 0;
+    int lr = save_store_acquire_temp(lock_base, &lock_tok);
+    if (lr == SS_LOCK_BUSY) {
+        LOG("[RED] fs extend %s save data: save %s is in use by another process", device ? "device" : "account", lock_base);
+        return RES_TARGET_LOCKED;
+    }
+    if (lr != SS_LOCK_OK) {
+        LOG("[RED] fs extend %s save data: cannot lock %s (errno=%d)", device ? "device" : "account", lock_base, errno);
         return RES_FAIL;
     }
     int64_t max_s = 0, max_j = 0;
@@ -1029,18 +1041,21 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     save_size_current_locked(p, device, &cur_s, &cur_j, NULL);
     if (size <= cur_s && journal <= cur_j) {
         pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): already %lld / %lld",
             device ? "device" : "account", (long long)size, (long long)journal, (long long)cur_s, (long long)cur_j);
         return RES_OK;
     }
     if ((size > cur_s && size > max_s) || (journal > cur_j && journal > max_j)) {
         pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
         LOG("fs extend %s save data (%lld bytes, journal %lld) exceeds max (%lld, %lld)",
             device ? "device" : "account", (long long)size, (long long)journal, (long long)max_s, (long long)max_j);
         return RES_EXT_SIZE_TOO_LARGE;
     }
     if ((size > cur_s && size % SAVE_EXT_UNIT) || (journal > cur_j && journal % SAVE_EXT_UNIT)) {
         pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
         LOG("fs extend %s save data to %lld bytes (journal %lld): not aligned to 1 MiB",
             device ? "device" : "account", (long long)size, (long long)journal);
         return RES_EXT_SIZE_INVALID;
@@ -1049,6 +1064,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     int64_t new_j = journal > cur_j ? journal : cur_j;
     int bad = save_size_put_locked(p, device, new_s, new_j);
     pthread_mutex_unlock(&g_lock);
+    save_store_release(lock_tok);
     if (bad) return RES_FAIL;
     if (device || user == 0) save_sync_committed();
     LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
@@ -1132,18 +1148,31 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
-static void save_sync_or_stop(const char *dd) {
-    if (save_sync_mount(dd, DM_GAME_ID)) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
+static Result save_sync_or_stop(const char *dd) {
+    int r = save_sync_mount(dd, DM_GAME_ID);
+    if (r == SS_LOCK_BUSY) {
+        LOG("[RED] save %s is in use by another process: not mounted", dd);
+        return RES_TARGET_LOCKED;
+    }
+    if (r < 0) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
+    return RES_OK;
 }
 static Result mount_own_save_ro(const char *name, int user) {
     const char *d = getenv("DM_SAVE");
-    if (!d || !*d) { LOG("[RED] fs read-only mount of this game's save data %s: DM_SAVE is not set, answered as no save data", name); return 0x7d402u; }   // fs ResultTargetNotFound
+    if (!d || !*d) { LOG("[RED] fs read-only mount of this game's save data %s: DM_SAVE is not set, answered as no save data", name); return RES_TARGET_NOT_FOUND; }
     char dd[1024]; if (user_save_dir(dd, sizeof dd, d, user)) return RES_FAIL;
-    if (!user) save_sync_or_stop(dd);   // sync the primary account before reading its committed save
     // A first launch has no committed save yet: an empty one, as the console's new save data. The folder is checked here, since mount_ex would stop on a missing one as on missing game files
     struct stat st;
-    if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return 0x7d402u; }
-    if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return 0x7d402u; }
+    if (!stat(dd, &st) && !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs read-only mount of this game's save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs read-only mount of this game's save data %s: cannot lock save %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
+    if (!user) {
+        Result sr = save_sync_or_stop(dd);   // sync the primary account before reading its committed save
+        if (sr != RES_OK) return sr;
+    }
+    if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
+    if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
     return mount_ex(name, dd, 1, 0);
 }
 HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; this game's own save data read-only (the committed save; ApplicationId 0 is the calling application); another program's: none", Result, h_fs_MountSaveRO, const char *name, uint64_t app, const void *uid) { dm_thread_service_request();
@@ -1160,7 +1189,13 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each regis
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; if (user_save_dir(dd, sizeof dd, d, user)) return RES_FAIL;
-    if (!user) save_sync_or_stop(dd);   // sync the primary account before cloning its work directory
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
+    if (!user) {
+        Result sr = save_sync_or_stop(dd);   // sync the primary account before cloning its work directory
+        if (sr != RES_OK) return sr;
+    }
     return mount_ex(name, dd, 0, 1);
 }
 // Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
@@ -1173,8 +1208,12 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
-    save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
-    strlcat(dd, "_device", sizeof dd);
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount device save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount device save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
+    Result sr = save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
+    if (sr != RES_OK) return sr;
+    if (strlcat(dd, "_device", sizeof dd) >= sizeof dd) return RES_FAIL;
     return mount_ex(name, dd, 0, 1);
 }
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }

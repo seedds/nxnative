@@ -56,11 +56,24 @@ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_
 int save_sync_report(const char *save, const char *title, const char *folder, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
+// Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
+// Prevents competing processes (two host runs, or a host and the Mac launcher's post-exit upload) from racing
+// on recovery, backup staging cleanup, transactional .work/.new trees, or capacity records.
+// SS_LOCK_OK (0): store owned by this process; SS_LOCK_BUSY (1): another process holds it; SS_LOCK_ERR (-1): I/O or path error (errno set).
+enum { SS_LOCK_ERR = -1, SS_LOCK_OK = 0, SS_LOCK_BUSY = 1 };
+// Acquire persistent ownership for this process (reuses existing same-process ownership; OS releases on exit, crash, or execve via O_CLOEXEC).
+int save_store_acquire(const char *base);
+// Acquire temporary ownership when not already persistently owned by this process: returns SS_LOCK_OK and stores a release token in *token_out
+// (passed to save_store_release(); releasing while persistent ownership is held leaves the persistent lock intact).
+int save_store_acquire_temp(const char *base, uint64_t *token_out);
+void save_store_release(uint64_t token);
+
 const char *dm_save_title(void);          // the title ID the cloud file is named after (hle_fs.c, from the game's profile): for a front end in the host's process (the iPhone launcher)
-// The game's first save mount (hle_fs.c): puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
-// cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender. 0: the save may be mounted
-// (whether or not the cloud's came in); -1: it may not, as this device's save could not be put back whole (the log says where it is; the next start tries again;
-// no start copy). A second mount gets the first's answer
+// The game's first save mount (hle_fs.c): acquires store ownership, puts back this device's save from a pull of the cloud's that did not finish (<save>.pull, whatever DM_SAVE_SYNC says),
+// cleans leftover backup staging, brings the cloud's save in when it is the one to keep, keeps the start copy, and starts the sender.
+// 0 (SS_LOCK_OK): the save may be mounted (whether or not the cloud's came in);
+// 1 (SS_LOCK_BUSY): another process owns the save store (not mounted, not latched);
+// -1 (SS_LOCK_ERR): it may not be mounted (an interrupted pull could not be put back, or the store lock could not be opened). A second mount gets the first's answer
 int save_sync_mount(const char *save, const char *title);
 void save_sync_committed(void);           // a Commit went through (hle_fs.c, under its locks: it only wakes the sender)
 int save_sync_flush(int timeout_ms);      // sends now what was committed and not sent (the iPhone app going to the background): 1 = in step with the cloud, 0 = not (yet)

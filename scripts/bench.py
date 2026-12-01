@@ -4,7 +4,7 @@
 # Variants run the same route with other settings, in turn and repeated, so two hosts or two sets of switches compare under the same load; a screenshot after the measurement
 # window of every run shows whether a variant changes the picture without stalling a measured frame.
 # Usage: python3 scripts/bench.py <id>_build folder [options]   (the folder the NSP script made with --platform mac: tools/dmhost, the rewritten modules, the extracted RomFS,
-#   shader/cache and font; the game's title ID is the folder name's start). -h lists the options. Exit code 0 when every run gave frames, 1 otherwise, 130 when interrupted,
+#   shader/cache and font; the game's title ID is the folder name's start). -h lists the options. Exit code 0 when every run gave frames and its host stayed up until the run ended, 1 otherwise, 130 when interrupted,
 #   143 when stopped by SIGTERM (either way the running host is stopped first and --lock released).
 #   --route <name>: a route of the game's profile (dm/games/<id>/bench.tsv); the first one by default. --save <folder>: the save the route starts from (default <id>_build/run/save);
 #   each run gets a copy, the folder itself is not changed. --variant 'label:KEY=VALUE,KEY=VALUE': a variant (repeatable; KEY host=<path> runs another host binary, msl=<folder>
@@ -23,6 +23,7 @@ import romfs as rfs
 import run_saves   # cloud saves off in every run (run_one)
 
 HOST_GRACE = 5.0   # seconds the host has to end after SIGTERM (its graceful exit) before SIGKILL
+EXIT_TAIL = 2.0    # seconds after the measuring window before stopping the host (leaves room for the post-window screenshot)
 
 
 class Stopped(BaseException):   # a SIGTERM, raised by main's handler: not an Exception, so it ends the benchmark through run_one's finally (the host stopped, the lock released)
@@ -159,11 +160,12 @@ def run_one(a, gid, build, var, route, out, lock):
     try: run_saves.cloud_off(env, var['DM_SAVE_SYNC'] if 'DM_SAVE_SYNC' in var else run_saves.asked(a.env))   # last, after every override (dm/tools/run_saves.py)
     except run_saves.CloudSync as e: fail(str(e))
     (out / 'ctl').write_text('')
-    end = route['from'] + route['secs'] + 2
+    end = route['from'] + route['secs'] + EXIT_TAIL
     # Readback/PNG capture can stall a frame and change adaptive pacing. Keep the
     # default visual proof after the timing window, before the two-second exit tail.
     shots = sorted(a.shots) if a.shots else [route['from'] + route['secs'] + 0.5]
     p = None
+    host_exit: int | None = None
     with hold_lock(lock):
         try:
             with open(out / 'log.txt', 'w') as log, _defer_stops():
@@ -175,7 +177,9 @@ def run_one(a, gid, build, var, route, out, lock):
                     with open(out / 'ctl', 'a') as c: c.write(f'shot {out}/shot_{int(shots.pop(0))}s.png\n')
                 time.sleep(0.2)
         finally:
-            stop_host(p)
+            if p is not None:
+                host_exit = p.poll()   # None when bench.py stops the host at end; its return code when the host exited on its own earlier
+                stop_host(p)
     budget = 1000.0 / (a.fps or 60)
     tsv_path = out / 'frames.tsv'
     s = {**summary(*frames(tsv_path, route['from'], route['from'] + route['secs']), route['secs'], budget),
@@ -184,6 +188,7 @@ def run_one(a, gid, build, var, route, out, lock):
     m = re.findall(r'frame step: game time [\d.]+ s in [\d.]+ s \(([\d.]+) of real time\)', log_text)
     if m: s['game_speed'] = float(m[-1])
     s['red_lines'] = sum(1 for ln in log_text.splitlines() if '[RED]' in ln)
+    if host_exit is not None: s['host_exit'] = host_exit   # exited before the run ended (crash, signal or early exit 0): kept in results.json, excluded from medians
     return s
 
 
@@ -262,11 +267,16 @@ def wait_lock(lock, owner=''):   # the measuring lock other runs on this Mac hol
         time.sleep(2)
 
 
+def run_ok(r):
+    """A run counts toward medians and exit 0 only when it produced frames and the host stayed up until bench.py stopped it."""
+    return bool(r.get('frames')) and r.get('host_exit') is None
+
+
 def table(results, keys):
     head = ['variant', 'runs'] + keys
     rows = ['| ' + ' | '.join(head) + ' |', '|' + '---|' * len(head)]
     for label, rs in results.items():
-        ok = [r for r in rs if r.get('frames')]
+        ok = [r for r in rs if run_ok(r)]
         def cell(k):
             values = [r[k] for r in ok if r.get(k) is not None]
             if not values: return '–'
@@ -334,17 +344,22 @@ def run_benchmark():
         for label, var in variants.items():
             d = out / f'{label}-{i + 1}'
             s = run_one(a, gid, build, var, route, d, lock); results[label].append(s)
-            sub_note = f', sub {s["sub_cpu_p50"]} ms ({s["sub_us_draw"]} us/draw)' if s.get('sub_us_draw') is not None else ''
-            print(f'  {label} run {i + 1}: ' + (f'{s["fps"]} fps, frame p50 {s["frame_p50"]} / p99 {s["frame_p99"]} / max {s["frame_max"]} ms, GPU p50 {s["gpu_p50"]} ms{sub_note}' if s.get('frames') else f'no frames (see {d / "log.txt"})'), flush=True)
+            if s.get('host_exit') is not None:
+                print(f'  {label} run {i + 1}: host exited early with {s["host_exit"]} (see {d / "log.txt"})', flush=True)
+            elif s.get('frames'):
+                sub_note = f', sub {s["sub_cpu_p50"]} ms ({s["sub_us_draw"]} us/draw)' if s.get('sub_us_draw') is not None else ''
+                print(f'  {label} run {i + 1}: {s["fps"]} fps, frame p50 {s["frame_p50"]} / p99 {s["frame_p99"]} / max {s["frame_max"]} ms, GPU p50 {s["gpu_p50"]} ms{sub_note}', flush=True)
+            else:
+                print(f'  {label} run {i + 1}: no frames (see {d / "log.txt"})', flush=True)
     keys = ['fps', 'frame_p50', 'frame_p95', 'frame_p99', 'frame_max', 'shown_p99', 'shown_max', 'dropped', 'over_budget', 'gpu_p50', 'gpu_p95']
     sub_keys = ['draws_p50', 'sub_cpu_p50', 'sub_us_draw', 'sub_minstr_p50', 'sub_kinstr_draw']
-    if any(r.get(k) is not None for rs_ in results.values() for r in rs_ for k in sub_keys): keys += sub_keys
+    if any(r.get(k) is not None for rs_ in results.values() for r in rs_ if run_ok(r) for k in sub_keys): keys += sub_keys
     keys += ['game_speed', 'red_lines']
     md = (f'{gid}, route `{a.route}` ({route["about"]}), window {route["secs"]:g} s, fps target {a.fps or "profile"}, render scale {a.scale or "profile"}; '
           f'medians over runs (range); times in ms; over_budget = frames longer than 1.5 frame times\n\n' + table(results, keys) + '\n')
     (out / 'results.md').write_text(md); (out / 'results.json').write_text(json.dumps({'game': gid, 'route': a.route, **{k: v for k, v in vars(a).items() if k != 'build' and k != 'save'}, 'save': str(a.save), 'variants': variants, 'results': results}, indent=1, default=str))
     print('\n' + md)
-    sys.exit(0 if all(r.get('frames') for rs_ in results.values() for r in rs_) else 1)
+    sys.exit(0 if all(run_ok(r) for rs_ in results.values() for r in rs_) else 1)
 
 
 if __name__ == '__main__':

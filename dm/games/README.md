@@ -293,6 +293,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [ROMANCE OF THE THREE KINGDOMS XIV with Power-Up Kit (Asia)](0100CD4012DCA000/README.md) | `0100CD4012DCA000` | 1.1.1 | 10.4.1 | Koei Tecmo's KTGL | NVN | — |
 | [Romancing SaGa 2: Revenge of the Seven](010045301B86C000/README.md) | `010045301B86C000` | 1.1.0 | 16.2.6 | Unreal Engine 4.27, Bink 2 | NVN | [60 fps target](010045301B86C000/README.md#frame-rate) |
 | [Romancing SaGa 3](0100D0400D27A000/README.md) | `0100D0400D27A000` | 1.0.2 (provisional Mac profile) | 7.3.0 | Unity 2017.4.20f2 IL2CPP, FMOD | [60 fps option (experimental)](0100D0400D27A000/README.md#frame-rate) |
+| [Rune Factory 3 Special](0100E000191B4000/README.md) | `0100E000191B4000` | 1.0.4 | 14.3.0 | Unity 2020.3.40f1 IL2CPP, CRIWARE, FMOD | NVN | — |
 | [Sam & Max: The Devil's Playhouse](0100D5501857E000/README.md) | `0100D5501857E000` | 1.8.0 (provisional Mac profile) | 17.5.6 | Telltale Tool, FMOD | NVN | — |
 | [SD GUNDAM G GENERATION CROSS RAYS](010055700CEA8000/README.md) | `010055700CEA8000` | 1.6.3 | 9.4.1 | TOM CREATE's engine on CRIWARE | NVN | — |
 | [Sea of Stars](01008C0016544000/README.md) | `01008C0016544000` | 2.0.59001 | 16.2.0 | Unity 2021.3.25f1 IL2CPP | NVN | — |

@@ -5937,6 +5937,54 @@ def plan_jobs(files, heads, romfs_v, main_v):
     return big, files
 
 
+def write_packages(pkg, keys):
+    """Stream sorted shader records directly into <stage>_<group>.bin without buffering whole packages in memory."""
+    os.makedirs(pkg, exist_ok=True)
+    for f in os.listdir(pkg):
+        if f.endswith('.bin'): os.unlink(os.path.join(pkg, f))
+    counts = collections.Counter(); rows = []; facts = {}; stat = collections.Counter()
+    active_grp = None; writers = {}; written = []
+
+    def close_writers():
+        for fh in writers.values(): fh.close()
+        writers.clear()
+
+    try:
+        for key in sorted(keys, key=lambda k: (group(keys[k][0]), keys[k][0], k)):   # the same input gives byte-identical output
+            where, st, ctl, code = keys[key]
+            grp = group(where)
+            if grp != active_grp:
+                close_writers()
+                active_grp = grp
+            name = f'{st}_{grp}.bin'
+            rec = bytearray(b'BTCDBTCD' + bytes.fromhex(key) + bytes(0x28)); struct.pack_into('<2I', rec, 0x28, len(ctl), len(code)); rec += code + ctl
+            if rec.find(CTL_MAGIC, 0x38) != 0x38 + len(code): red(f'key {key}: the control magic appears in the code area, dmsh_build would split the record wrongly')
+            if rec.count(b'BTCDBTCD') != 1: red(f'key {key}: the record separator appears inside the record')
+            if st == 'cs':
+                # NVN2: the thread group at +0x58 (32 1 1 in Donkey Kong Bananza's effects); shared memory taken from +0x64, not yet seen nonzero (unverified)
+                at = (0x58, 0x64) if nvn2_ctl(ctl) else (0x748, 0x754)
+                x, y, z = struct.unpack_from('<3I', ctl, at[0]); sh = struct.unpack_from('<I', ctl, at[1])[0]
+                if not x * y * z: red(f'compute shader {key}: control +{at[0]:#x} thread group is 0 ({where})')
+                facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
+            fh = writers.get(name)
+            if fh is None:
+                path = os.path.join(pkg, name)
+                fh = open(path, 'wb')
+                writers[name] = fh
+                written.append(path)
+            fh.write(rec)
+            rows.append((name, counts[name], STAGE_NAME[st], key, where)); counts[name] += 1; stat[st] += 1
+    except BaseException:
+        close_writers()
+        for path in written:
+            try: os.unlink(path)
+            except OSError: pass
+        raise
+    else:
+        close_writers()
+    return rows, facts, stat
+
+
 def main():
     from profile_guess import glsl_sources
     args = sys.argv[1:]
@@ -6041,25 +6089,7 @@ def main():
     sp, cover = separable_pairs(keys)
     sp_cover = sp - pairs   # synthetic single-stage covers stay separate from real variation pairs so pso_offline.py and pso_prebuild skip them while dmsh_build.py still pads outputs
     if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
-    os.makedirs(pkg, exist_ok=True)
-    for f in os.listdir(pkg):
-        if f.endswith('.bin'): os.unlink(os.path.join(pkg, f))
-    recs = collections.defaultdict(list); rows = []; facts = {}; stat = collections.Counter()
-    for key in sorted(keys, key=lambda k: (group(keys[k][0]), keys[k][0], k)):   # the same input gives byte-identical output
-        where, st, ctl, code = keys[key]
-        name = f'{st}_{group(where)}.bin'
-        rec = bytearray(b'BTCDBTCD' + bytes.fromhex(key) + bytes(0x28)); struct.pack_into('<2I', rec, 0x28, len(ctl), len(code)); rec += code + ctl
-        if rec.find(CTL_MAGIC, 0x38) != 0x38 + len(code): red(f'key {key}: the control magic appears in the code area, dmsh_build would split the record wrongly')
-        if rec.count(b'BTCDBTCD') != 1: red(f'key {key}: the record separator appears inside the record')
-        rows.append((name, len(recs[name]), STAGE_NAME[st], key, where)); recs[name].append(bytes(rec)); stat[st] += 1
-        if st == 'cs':
-            # NVN2: the thread group at +0x58 (32 1 1 in Donkey Kong Bananza's effects); shared memory taken from +0x64, not yet seen nonzero (unverified)
-            at = (0x58, 0x64) if nvn2_ctl(ctl) else (0x748, 0x754)
-            x, y, z = struct.unpack_from('<3I', ctl, at[0]); sh = struct.unpack_from('<I', ctl, at[1])[0]
-            if not x * y * z: red(f'compute shader {key}: control +{at[0]:#x} thread group is 0 ({where})')
-            facts[key] = {'local': [x, y, z], 'shared': (sh + 15) // 16 * 16}
-    for name, rr in recs.items():
-        with open(os.path.join(pkg, name), 'wb') as f: f.write(b''.join(rr))
+    rows, facts, stat = write_packages(pkg, keys)
     with open(mapout, 'w') as f:
         kinds = ' / '.join(k for k, hit in (('BNSH / BAHS', any('#BNSH@' in r[4] or '#BAHS@' in r[4] for r in rows)), ('Monolith HCPS / SLCT', any('#HCPS@' in r[4] for r in rows)), ('Unity Shader', any('#var' in r[4] and '#HCPS@' not in r[4] and '#PMAP@' not in r[4] and '#BNSH@' not in r[4] and '#MSHD#' not in r[4] and '#SDF#' not in r[4] and '#GLSLC@' not in r[4] and '#SNVN@' not in r[4] and '#BSHD#' not in r[4] for r in rows)),
                                             ('Retro Studios SNVN', any('#SNVN@' in r[4] for r in rows)),

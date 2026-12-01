@@ -23,5 +23,7 @@ sys_resource	0x1000000
 
 # The game selects near-zero depth at NVN initialization.
 depth_mode	zero
+# Use the frame-rate settings found by Unity's internal-call matcher.
+fps_target	60
 shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
 shader_note	Core Keeper shaders

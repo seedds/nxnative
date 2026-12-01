@@ -1511,7 +1511,7 @@ def smoke_diff(base, cand, route):
         runs = lambda p: f"baseline runs {p[1] + 1} and {p[2] + 1}" + (f" ({', '.join(Path(base[i]['dir']).name for i in p[1:])})" if all(base[i].get('dir') for i in p[1:]) else '')
         wb = f"{bits_tol} dHash bits" + (f" (the cap, not {2 * noise_bits})" if 2 * noise_bits > TOL['dhash_bits_max'] else '') if bits_tol > TOL['dhash_bits'] else None
         wr = f"RGB {rgb_tol:g}" if rgb_tol > TOL['rgb_diff'] else None
-        if wb and wr and by_bits[1:] == by_rgb[1:]: wide = [f"{runs(by_bits)} are {noise_bits} dHash bits and RGB {noise:g} apart, which widens its limits to {wb} and {wr}"]
+        if wb and wr and by_bits and by_rgb and by_bits[1:] == by_rgb[1:]: wide = [f"{runs(by_bits)} are {noise_bits} dHash bits and RGB {noise:g} apart, which widens its limits to {wb} and {wr}"]
         else: wide = ([f"{runs(by_bits)} are {noise_bits} dHash bits apart, which widens its dHash limit to {wb}"] if wb else []) + ([f"{runs(by_rgb)} are RGB {noise:g} apart, which widens its RGB limit to {wr}"] if wr else [])
         if wide: known.append(f"screenshot at {t} s: " + '; '.join(wide) + ' (if one of those runs was disturbed, record the baseline again)')
         if diff > rgb_tol and bits > TOL['dhash_bits'] // 2 or bits > bits_tol and diff > TOL['rgb_diff'] / 2: regress.append(f'screenshot at {t} s differs (dHash {bits} bits, RGB {diff})')

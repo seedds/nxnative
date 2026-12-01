@@ -1,0 +1,36 @@
+# CAPCOM FIGHTING COLLECTION, Switch update 1.0.5. MT Framework, SDK 16.2.4, NVN.
+
+# ---- Identity ----
+title_id	01002DD016E50000
+program_id	01002DD016E50000
+
+# ---- App ----
+name	CAPCOM FIGHTING COLLECTION
+ipa	CapcomFightingCollection.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.0.5	main=d7e1b0eb354a82df61e4af07c996e05c	sdk=12f161039300861f1054371f0e36b8c9
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	nativeNXx64/arc/nx/game_91.arc
+zip_store	.arc:.mfx:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.04 GiB heap, within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Match the game's near = 0 depth mode when building offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/nativeNXx64/=nativenxx64
+shader_note	CAPCOM FIGHTING COLLECTION shaders

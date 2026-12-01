@@ -259,7 +259,7 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         m->commit[0] = 0; m->txn_root = -1;
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
         mkdir(dir, 0755);
-        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's clone takes (dm_fs_clone_committed)
+        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's snapshot takes (dm_fs_snapshot_committed)
         const char *why = NULL;
         if (!access(work, F_OK) && rm_tree(work)) why = "cannot clear the work directory left over from last time";
         else if (!access(neu, F_OK) && rm_tree(neu)) why = "cannot clear the .new left over from last time";
@@ -1222,12 +1222,23 @@ HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save dat
 HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
-// The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, so the clone taken under them is one whole committed version
-int dm_fs_clone_committed(const char *dir, const char *to) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    int r = clonefile(dir, to, 0) ? -1 : 0, e = errno;
-    pthread_mutex_unlock(&g_lock);
-    errno = e; return r;
+// The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, and ExtendSaveData holds g_lock,
+// so checking and cloning both save directories and both .size records under one lock acquisition produces one consistent committed snapshot.
+int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    int r, e;
+    {
+        PATH_LOCK(); pthread_mutex_lock(&g_lock);
+        r = ss_snapshot_committed_unlocked(save, snap);
+        e = r ? errno : 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (r) {
+        errno = e;
+        ss_discard_snapshot(snap);
+        errno = e;
+        return -1;
+    }
+    return 0;
 }
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
@@ -1280,7 +1291,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
-        save_sync_committed();   // wakes the cloud sender, which clones the committed save through dm_fs_clone_committed above (save_sync.h)
+        save_sync_committed();   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }
     return r;
 }

@@ -233,6 +233,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `dm/host/tests/t_save_sync.c` section 21 (two processes on APFS: A holds primary+alias+device+RO+extend and writes `A`, B fails with `ResultTargetLocked` on mount/device/RO/extend and `save_sync_after_exit` defers while B succeeds on user 2 and an independent save root, A commits `A` and exits, B and launcher acquire cleanly; `SIGKILL` crash release; pre-mount capacity extension; `O_CLOEXEC` across `execve`), `t_fs`, `t_fs_case`, `t_fs_commit_list`, `t_fs_mutation`, `t_save_sync_metadata`, and `t_account_save` (plain, ASan/UBSan, and TSan).
 - **Found on:** no single game; codebase save-integrity audit.
 
+### Cloud send could publish a torn multi-component save snapshot
+
+- **Symptom:** `[RED] save sync: snapshotting … failed (errno=…): not sent` on a failed component clone, or previously a published cloud archive mixing components from different committed states (for example, account save `1` with device save `2`, or updated save files with a stale `.size` record) after a concurrent `Commit` or `ExtendSaveData`.
+- **Cause:** `send_save` (`dm/host/save_sync.c`) checked `has_entries()` and `lstat()` outside host locks and called `dm_fs_clone_committed()` up to four separate times (once each for `<save>`, `<save>_device`, `<save>.size`, and `<save>_device.size`), releasing `g_path_lock` and `g_lock` between components.
+- **Fix:** replaced per-file `dm_fs_clone_committed` with `dm_fs_snapshot_committed` backed by shared `ss_snapshot_committed_unlocked` and `ss_discard_snapshot` in `dm/host/save_sync.c` (used directly via a weak default by the standalone Mac launcher). `hle_fs.c`'s strong override acquires `g_path_lock` and `g_lock` once in their existing order, checks and clones both save directories (using a zero-allocation `has_entries` scan) and both regular `.size` records, and releases both locks before hashing, packing, cloud I/O, or discarding partial snapshot outputs on error.
+- **Check:** `dm/host/tests/t_save_sync.c` section 22 (deterministic `1/1 → 2/1 → 2/2` barriers across account/device commits and capacity extensions, verifying zero torn states in published archives and live sender snapshots), `dm/host/tests/t_save_sync_metadata.c` (`snapshot_failure_cases`: injected `clonefile` failures on `_device`, `.size`, and `_device.size` discard partial outputs and leave the previous cloud archive and `.sync` base intact), plus plain, ASan/UBSan, and TSan runs.
+- **Found on:** no single game; codebase save-integrity audit.
+
 ### A competing cloud save could be overwritten during send
 
 - **Symptom:** two senders racing on the same cloud title both succeed: the second overwrites the first's `save.dmsync` without a backup and advances its own `<save>.sync` base, so the first device's next start sees `local == base != remote` and pulls over its own progress without asking.

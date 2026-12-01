@@ -39,6 +39,11 @@ static const char *const SIZE_FILES[2] = {"save.size", "save_device.size"};   //
 
 // ---------- files ----------
 static void folder_path(const char *save, int i, char *out, size_t n) { snprintf(out, n, i ? "%s_device" : "%s", save); }
+static int folder_path_checked(const char *save, int i, char *out, size_t n) {
+    int w = snprintf(out, n, i ? "%s_device" : "%s", save);
+    if (w < 0 || w >= (int)n) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
 static int size_file_path(const char *save, int i, char *out, size_t n) {
     int w = snprintf(out, n, i ? "%s_device.size" : "%s.size", save);
     if (w < 0 || w >= (int)n) { errno = ENAMETOOLONG; return -1; }
@@ -130,9 +135,21 @@ static int rm_tree(const char *p) {   // rm -rf: 0 when nothing is left
 // 1: a save; 0: none (no folder, or an empty one); -1 (errno set): a folder that cannot be read, which is not "no save": a pack, a send or a pull that took it
 // for none would leave this device's save out (a send would replace a cloud save that has it with one that does not)
 static int has_entries(const char *dir) {
-    char **v; size_t n, k = 0; if (names_of(dir, &v, &n)) return errno == ENOENT ? 0 : -1;
-    for (size_t i = 0; i < n; i++) k += strcmp(v[i], ".DS_Store") != 0;
-    free_names(v, n); return k > 0;
+    DIR *d = opendir(dir);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int found = 0, err = 0;
+    struct dirent *e;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) { err = errno; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".DS_Store")) continue;
+        found = 1;
+        break;
+    }
+    closedir(d);
+    if (err) { errno = err; return -1; }
+    return found;
 }
 
 static int write_all(int fd, const void *b, size_t n) {
@@ -1016,22 +1033,9 @@ static int send_save(const char *save, const char *title, const char *cloud) {
     snprintf(tmp, sizeof tmp, "%s.sync-tmp/out", save); snprintf(snap, sizeof snap, "%s/s", tmp);
     snprintf(packed, sizeof packed, "%s/save.dmsync", tmp); snprintf(theirs, sizeof theirs, "%s/cloud.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d)", tmp, errno); goto done; }
-    // A clone of the committed folders and any capacity records, taken while no Commit or ExtendSaveData can swap them: the game may commit again while this packs
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; folder_path(save, i, from, sizeof from); folder_path(snap, i, to, sizeof to);
-        int h = has_entries(from);
-        if (h < 0) { SRED("%s cannot be read (errno=%d): not sent", from, errno); goto done; }   // not packed as no save: the cloud's copy of it would go
-        if (h && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; struct stat st;
-        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) { SRED("save size path is too long: not sent"); goto done; }
-        if (lstat(from, &st)) {
-            if (errno == ENOENT) continue;
-            SRED("%s cannot be read (errno=%d): not sent", from, errno); goto done;
-        }
-        if (S_ISREG(st.st_mode) && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
+    // One consistent clone of both committed folders and both capacity records, taken under the host's path and mount locks once:
+    // locks are released before hashing, packing, cloud I/O, or discarding any partial snapshot on error.
+    if (dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
     if (ss_pack(snap, title, packed, &mine)) { SRED("packing %s failed (errno=%d)", save, errno); goto done; }
     read_base(save, base);
     if (!mine.files || !strcmp(mine.hash, base)) { ok = 1; goto done; }   // no save yet, or the one already in step
@@ -1512,4 +1516,43 @@ __attribute__((weak)) int front_save_sync_fetch(const char *cloud, const char *l
 __attribute__((weak)) int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_id *expected) { return ss_store_conditional(local, cloud, expected); }
 __attribute__((weak)) void front_save_backup_exclude(const char *dir) { (void)dir; }
 
-__attribute__((weak)) int dm_fs_clone_committed(const char *dir, const char *to) { return clonefile(dir, to, 0) ? -1 : 0; }
+void ss_discard_snapshot(const char *snap) {
+    if (!snap || !*snap) return;
+    int saved_errno = errno;
+    for (int i = 0; i < 2; i++) {
+        char to[PATH_MAX];
+        if (!folder_path_checked(snap, i, to, sizeof to)) rm_tree(to);
+        if (!size_file_path(snap, i, to, sizeof to)) unlink(to);
+    }
+    errno = saved_errno;
+}
+
+int ss_snapshot_committed_unlocked(const char *save, const char *snap) {
+    if (!save || !*save || !snap || !*snap) { errno = EINVAL; return -1; }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        if (folder_path_checked(save, i, from, sizeof from) || folder_path_checked(snap, i, to, sizeof to)) return -1;
+        int h = has_entries(from);
+        if (h < 0) return -1;   // unreadable save folder: never treat as empty
+        if (h && clonefile(from, to, 0)) return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        struct stat st;
+        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) return -1;
+        if (lstat(from, &st)) {
+            if (errno == ENOENT) continue;
+            return -1;
+        }
+        if (S_ISREG(st.st_mode) && clonefile(from, to, 0)) return -1;
+    }
+    return 0;
+}
+
+__attribute__((weak)) int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    if (ss_snapshot_committed_unlocked(save, snap)) {
+        ss_discard_snapshot(snap);
+        return -1;
+    }
+    return 0;
+}

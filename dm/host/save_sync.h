@@ -102,5 +102,12 @@ int ss_fetch_copy(const char *cloud, const char *local, ss_cloud_id *id);
 int ss_store_conditional(const char *local, const char *cloud, const ss_cloud_id *expected);
 // Marks the <save>-backups root as excluded from device backups on iOS so APFS clones do not multiply iCloud/Finder device backups (no-op on macOS and tests).
 void front_save_backup_exclude(const char *dir);
-// Clones the committed save folder `dir` to `to` while no Commit can swap it (hle_fs.c takes its lock; the default, with no host running, does not need one). 0 on success
-int dm_fs_clone_committed(const char *dir, const char *to);
+// Shared component-copy implementation: checks and clones both committed save directories (<save>, <save>_device)
+// and both regular capacity records (<save>.size, <save>_device.size) into <snap>*. Caller holds any host locks.
+// Returns 0 on success, -1 on error (errno set; caller discards partial outputs via ss_discard_snapshot after unlocking).
+int ss_snapshot_committed_unlocked(const char *save, const char *snap);
+void ss_discard_snapshot(const char *snap);
+// Takes one consistent snapshot of the committed save (both directories and both .size records) into <snap>*.
+// hle_fs.c holds its path and mount mutexes once in their existing order and releases them before returning or discarding partial outputs;
+// the weak default (with no host running, e.g. the standalone Mac launcher) calls ss_snapshot_committed_unlocked directly. 0 on success
+int dm_fs_snapshot_committed(const char *save, const char *snap);

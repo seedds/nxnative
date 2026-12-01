@@ -51,6 +51,20 @@ def rows():
         yield n, c + [''] * (9 - len(c))
 
 
+def one_row_per_platform(listed):
+    """A variable has one row, or one for each platform: then every row of it names its platform (platform:<ios | mac> in shown), each a platform no other row of it names,
+    so a front end never gets two rows that set the same variable"""
+    by_var = {}
+    for n, c in listed: by_var.setdefault(c[0], []).append((n, {p[9:] for p in c[4].split('&') if p.startswith('platform:')}))
+    for var, of in by_var.items():
+        if len(of) < 2: continue
+        taken = set()
+        for n, platforms in of:
+            if len(platforms) != 1 or platforms & taken:
+                sys.exit(f'settings.tsv:{n}: a second row for {var}: rows of one variable need one platform:<ios | mac> each in shown, a different one')
+            taken |= platforms
+
+
 def fixups_keys(path):   # '# KEY<TAB>value' header rows of a rewriter table, as {KEY: value}
     if not path.is_file(): return {}
     return {m[1]: m[2].strip() for m in re.finditer(r'^# (\w+)\t(.*)$', path.read_text(encoding='utf-8'), re.M)}
@@ -136,8 +150,12 @@ def build(gid, patched, control, other_programs=()):
         parts = v.split('?', 1)
         return len(parts) == 1 or all(shown(c, n) for c in parts[1].split('&'))
 
-    out, table, base = [], {r[1][0]: takes(r[1][1], r[1][2]) for r in rows()}, render_base(g)
-    for n, (var, kind, values, default, cond, section, label, note, extra) in rows():
+    listed = list(rows())
+    out, table, base = [], {}, render_base(g)
+    for _, (var, kind, values, *_) in listed:   # a variable of one row for each platform takes the values of all its rows
+        can, had = takes(kind, values), table.get(var, set())
+        table[var] = None if can is None or had is None else had | can
+    for n, (var, kind, values, default, cond, section, label, note, extra) in listed:
         m = meta(extra, n)
         if 'needs' in m:
             need, want = m['needs'].split('=', 1)
@@ -165,6 +183,7 @@ def build(gid, patched, control, other_programs=()):
             s.update(on=on_off[0], off=on_off[1], default=on_off[0] if s['default'] == '1' else on_off[1])   # the default as the value the variable takes
         else: sys.exit(f'settings.tsv:{n}: unknown kind {kind}')
         out.append(s)
+    one_row_per_platform(listed)   # after the rows' own checks, which name what is wrong in a row
     return {'schema': SCHEMA, 'game': g.id, 'settings': out}
 
 

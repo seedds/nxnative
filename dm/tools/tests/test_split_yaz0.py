@@ -218,13 +218,10 @@ class Yaz0(unittest.TestCase):
             ss.yaz0_native.cache_clear()
             try: self.assertIsNone(ss.yaz0_native())
             finally: ss.yaz0_native.cache_clear()
-        prev = (ss.COMMON, ss.TREES, ss.ZDICTS, ss._YAZ0_NATIVE)
-        try:
+        with mock.patch.multiple(ss, COMMON=None, TREES={}, ZDICTS={}, _YAZ0_NATIVE=True):
             ss._pool_init(None, {}, {}, [], yaz0_ok=False)
             with mock.patch.object(ss, 'yaz0_native', side_effect=AssertionError('worker retried native build')):
                 self.assertEqual(ss.yaz0(s), b'\x01\x02\x03\x04')
-        finally:
-            ss.COMMON, ss.TREES, ss.ZDICTS, ss._YAZ0_NATIVE = prev
 
     def test_fuzz_exercises_python_fallback_only(self):
         """fuzz_shader_split.check disables the native C decoder and restores _YAZ0_NATIVE afterwards"""

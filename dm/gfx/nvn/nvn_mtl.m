@@ -3879,7 +3879,7 @@ static int tex_need_pfv(MTLPixelFormat base, MTLPixelFormat view) {
 }
 // Cache tables on the replay hot path always use nvn_hmap (C hash, keys not boxed); the table stores CFBridgingRetain'ed objects, CFRelease'd on replace / delete
 static void hm_rel(void *v) { CFRelease(v); }   // hm_get_id, hm_put_id and hm_del_id are nvn_owner.h's
-// The serial tables' change generation (g_ser_gen) and its notes are nvn_owner.m's: own_note, own_epoch, own_notes_take, own_note_at
+// The serial tables' change generation (g_ser_gen) and its notes are nvn_owner.m's: own_note, own_epoch, own_note_at
 // The sharing table (textures shared by storage: pool + offset + description) is nvn_owner.m's: own_alias_take, own_alias_publish, own_view_put, own_upgrade,
 // own_alias_drop_pool_locked (nvn_owner.h), and so are retirement's waiting objects (own_retire_locked). What stays here under g_smu: the shared packaged textures
 // (g_pkg_share, weak, partitioned by pool) and the image descriptions (g_image_desc)
@@ -9694,20 +9694,23 @@ static uint64_t g_treg_ep = 1, g_ser_synced = 1;
 static void treg_drop_views(treg_t *r);
 static void treg_drop_transient_all(int force);
 static void ser_sync(void) {
-    uint64_t s[SER_NOTES];
-    uint64_t sg; unsigned n = own_notes_take(s, &sg);
-    if (sg - g_ser_synced != n) { g_treg_ep++; treg_drop_transient_all(1); }
-    else for (unsigned i = 0; i < n; i++) {
+    uint64_t sg = atomic_load(&g_ser_gen);
+    int ok = sg - g_ser_synced <= SER_LOG;
+    for (uint64_t g = g_ser_synced + 1; ok && g <= sg; g++) {
+        uint64_t serial = 0;
+        if (!own_note_at(g, &serial)) { ok = 0; break; }
+        if (!serial) continue;
         int evicted = -1;
-        for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &s[i]); k; k = g_treg[k - 1].next) {
+        for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k; k = g_treg[k - 1].next) {
             treg_t *r = &g_treg[k - 1];
             r->view_ser = 0;
             if (r->retired && r->view) {
-                if (evicted < 0) evicted = own_resolve_ref(s[i]) == NULL;
+                if (evicted < 0) evicted = own_resolve_ref(serial) == NULL;
                 if (evicted) { treg_drop_views(r); r->transient_sub = 0; }
             }
         }
     }
+    if (!ok) { g_treg_ep++; treg_drop_transient_all(1); }
     g_ser_synced = sg;
 }
 static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync(); return g_treg_ep; }
@@ -16607,7 +16610,7 @@ static uint64_t pool_walk(int samp, int dtt, int dpf, int base, __unsafe_unretai
         if (known && p->ser != sg) {
             for (uint64_t g = p->ser + 1; g <= sg && known; g++) {
                 uint64_t serial = 0; known = own_note_at(g, &serial);
-                if (known) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nid < POOL_IDS_MAX; k = g_treg[k - 1].next) POOL_ID(k - 1);
+                if (known && serial) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nid < POOL_IDS_MAX; k = g_treg[k - 1].next) POOL_ID(k - 1);
             }
         }
         if (known && pools) {   // a memory pool came or went: the IDs found without storage may have it now (the IDs of a pool Finalize removed were noted, treg_gone)
@@ -16743,7 +16746,7 @@ static void pool_snap_res_check(void) {   // caller holds g_rmu; DM_RES_CHECK=1:
 // Once a second, when a submission begins: the shared render targets another one drew over and that have not been used since go (nvn_owner.m, own_alias_dead_locked). Unused for
 // TU_IDLE, a target the game still reads every frame stays. Their texture IDs drop their views, so a pool walk gives them the dummy until a pass writes the texture again
 // (pool_unwritten_target), as for a target never written, rather than making it again; a binding or a write makes it again (tex_mtl_), filled as a new texture is. TU_MAX a pass at
-// most: each serial that goes is a note, and past SER_NOTES of them every texture ID takes the slow path once
+// most: each serial that goes is a note, and past SER_LOG of them every texture ID takes the slow path once
 enum { TU_IDLE = 30, TU_MAX = 256 };   // deciseconds; textures a pass
 static uint32_t g_tu_last;   // g_tu_now at the last pass
 static uint64_t g_tu_n, g_tu_bytes, g_tu_serials, g_tu_pinned, g_tu_ns, g_tu_passes;
@@ -17069,7 +17072,7 @@ static uint64_t img_pool_gpu(const nvn_rbind *b, int base, __unsafe_unretained i
         if (known && table->sg != sg) {
             for (uint64_t g = table->sg + 1; g <= sg && known; g++) {
                 uint64_t serial = 0; known = own_note_at(g, &serial);
-                if (known) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nid < POOL_IDS_MAX; k = g_treg[k - 1].next) IPOOL_ID(k - 1);
+                if (known && serial) for (int k = (int)(uintptr_t)nvn_hm_get(&g_treg_serial, &serial); k && nid < POOL_IDS_MAX; k = g_treg[k - 1].next) IPOOL_ID(k - 1);
             }
         }
         if (known && pools) {
@@ -18050,8 +18053,8 @@ static int args_cbuf_only(__unsafe_unretained NvShader *sh) {
     int ok = 1, cb = 0;
     for (int i = 0; i < sh->rf.nb && ok; i++) switch (sh->rf.b[i].kind) {
         case NVN_RB_CBUF: cb = 1; break;
-        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_TEX: case NVN_RB_IMG: case NVN_RB_SBUFP: case NVN_RB_SUPPORT: case NVN_RB_C1:
-        case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_BORDER: case NVN_RB_GEOMETRY: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN: break;   // TBIAS/SBLEN: SBUFU/SBUFQ/UBOP are already rejected above, so SBLEN depends only on SBUFP bindings
+        case NVN_RB_SAMP: case NVN_RB_SAMPT: case NVN_RB_SAMPI: case NVN_RB_TEX: case NVN_RB_IMG: case NVN_RB_SBUFP: case NVN_RB_TEXP: case NVN_RB_SAMPP: case NVN_RB_IMGP: case NVN_RB_TEXQUERY: case NVN_RB_SUPPORT: case NVN_RB_C1:
+        case NVN_RB_DRV0: case NVN_RB_DRV2: case NVN_RB_PUSH: case NVN_RB_BORDER: case NVN_RB_GEOMETRY: case NVN_RB_CBSIZE: case NVN_RB_TBIAS: case NVN_RB_SBLEN: break;   // TBIAS/SBLEN: SBUFU/SBUFQ/UBOP are already rejected above, so SBLEN depends only on SBUFP bindings; TEXP/SAMPP/IMGP/TEXQUERY follow pool bases (args_dirty_all) and g_psnap_gen (checked before this)
         default: ok = 0;
     }
     sh->ab_cbuf_only = ok && cb ? 1 : 2;
@@ -18925,9 +18928,9 @@ static inline void state_bind_program(const void *a) {
             return;
         }
     }
-    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; args_dirty_all(); }
+    if (__builtin_expect((bp_->stages & 0x20) && bp_->prog != S.cprog, 0)) { S.cprog = bp_->prog; args_dirty(5); }
     int gbits = gfx_stage_bits(bp_->stages);
-    if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); args_dirty_all(); } }
+    if (__builtin_expect(gbits != 0, 1)) { const prog_t *np = bind_stages(bp_->prog, gbits); if (np != S.prog) { S.prog = np; PSO_DIRTY_PROG(); } }
 }
 static int state_op(uint32_t op, const void *a) {
     switch (op) {
@@ -19831,7 +19834,7 @@ static void ks_finish(void) {
         int n = pass ? g_ks_natt : g_ks_nsrc;
         for (int i = 0; i < n && nj < (int)(sizeof jobs / sizeof jobs[0]); i++) {
             const ks_tex_ent *e = &arr[i];
-            const char *kind = pass ? "att" : (e->is_img ? "img" : "src");
+            const char *kind = pass ? "att" : (e->is_img ? DMSH_KIND_IMG : "src");
             if (!e->tex) continue;
             id<MTLTexture> root = e->tex; NSUInteger lv = e->lv, sl = e->sl;
             while (root.parentTexture) { lv += root.parentRelativeLevel; sl += root.parentRelativeSlice; root = root.parentTexture; }
@@ -22437,7 +22440,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     }
     const nvn_refl *vertex = pr->sh[0] ? &pr->sh[0]->rf : NULL;
     if (cur_pull) { pull_bind(en, vertex, dw, di); g_hy_draws += !g_geo_mesh.on && !g_wl.on; }   // a pulling pipeline reads the streams itself (no conversion either: dm_fetch decodes every format)
-    else {
+    else if (!g_mtk.on) {
         int bad = bind_vbufs(en, vertex, g_geo_vrange ? g_geo_vrange : dw, g_geo_vrange ? NULL : di);
         if (bad >= 0) {
             RED_ONCE(158, "vertex stream %d's buffer %#llx is in no memory pool; draw skipped", bad, (unsigned long long)S.vbuf[bad].address);

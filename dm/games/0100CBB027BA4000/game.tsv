@@ -1,0 +1,25 @@
+# Avatar Legends: The Fighting Game 1.0.5, Nintendo SDK 21.4.1.
+title_id	0100CBB027BA4000
+program_id	0100CBB027BA4000
+name	Avatar Legends™: The Fighting Game
+ipa	AvatarLegendsTheFightingGame.ipa
+app_category	public.app-category.games
+
+build	v327680	1.0.5	main=111d0adc8f904c29add1110587c9a0d6	subsdk1=9ee8b5572cc59b036f2ff1c9a042da44	sdk=f6646eb5e62328fc384e53ff7cc7b30b
+package	v327680
+shader_versions	v327680
+
+# subsdk1 is NintendoSDK_movie. The host implements the NVN path.
+modules	main subsdk1 sdk
+romfs_marker	data_packages/korra_nightmare.pak
+zip_store	.nro:.pak:.metallib
+
+# The NPDM declares 64 MiB of system resource. Startup uses StandardAllocator with virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x4000000
+
+shader_groups	/data_packages/=datapackages /nro/=nro /.nrr/=nrr /data/=data
+shader_note	Avatar Legends™: The Fighting Game shaders

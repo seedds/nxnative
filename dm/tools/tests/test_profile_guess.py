@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 import zlib
 from unittest import mock
 
@@ -177,6 +178,26 @@ class GlslSources(unittest.TestCase):
                   mock.patch.dict(sys.modules, {'vk_shaders': None})):
                 src = pg.build_sources(exefs, romfs, ['main'])
             self.assertEqual(src['graphics'][0], 'gl')
+
+    def test_build_sources_prefers_packaged_nvn_shaders_over_gl_names(self):
+        imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface', 'vkCreateInstance')]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(b'\0glShaderSource\0', '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports)):
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/first.glslc', b'not compiled')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'a', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/second.glslc', pg.GLSLC_MAGIC + bytes(0x900))
+                src = pg.build_sources(exefs, romfs, ['main'])
+                self.assertEqual(src['graphics'][0], 'nvn')
+                self.assertFalse(src['gl_capture'][0])
+                (romfs / 'shader.vert').write_text('#version 330\nvoid main() { gl_Position = vec4(0); }\n')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
 
     def test_survey_detects_a_managed_gl_loader(self):
         managed = 'glShaderSource'.encode('utf-16-le')

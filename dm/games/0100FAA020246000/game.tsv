@@ -1,0 +1,34 @@
+# Tetris Forever 1.0.7 (Switch, v458752), Digital Eclipse's Bakesale Engine on NVN, SDK 21.4.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100FAA020246000
+program_id	0100FAA020246000
+
+# ---- App ----
+name	Tetris® Forever
+ipa	TetrisForever.ipa
+app_category	public.app-category.puzzle-games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=27aaee5f94e54f6af0b121e736df25cb	subsdk0=070207ee2e345e1d67a6dcb30aacd4d9	subsdk2=676ec187b783e8cd3b06f6eeb6ff4cb5	sdk=a54aeb48bc09ad696a3eca7e7da37105
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie and subsdk2 is GLSLC. The renderer uses NVN and does not need the OpenGL driver in subsdk1.
+modules	main subsdk0 subsdk2 sdk
+romfs_marker	assets/shaders/sprite.shader
+zip_store	.font:.ifs:.ogg:.png:.replay:.sprite:.strings:.waves:.webm:.zip:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests 3.14 GiB at boot, within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/assets/=assets
+shader_note	Tetris® Forever shaders

@@ -30,6 +30,20 @@ int main(void) { @autoreleasepool {
         NSMutableArray *many = [NSMutableArray array]; for (int i = 0; i <= DMSH_GPTR_MAX; i++) [many addObject:@[@0, @(8 * i)]];
         b[@"pointers"] = many; check("raw pointers: too many rejected", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
     }
+    {   // A direct texture handle in the sampler table binds one argument.
+        NSMutableDictionary *b = [@{@"kind": @"tex_c2a", @"off": @(DMSH_C2_SAMP + DMSH_C2_ROW),
+            @"msl_name": @"fp_t_tcb_15C", @"msl_type": @"texture2d<float>"} mutableCopy];
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[b]};
+        check("sampler-table texture: conversion", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("sampler-table texture: replay kind", NVN_RB_TEXA, r.b[0].kind);
+        check("sampler-table texture: one element", 1, r.b[0].n);
+        check("sampler-table texture: c2 offset", DMSH_C2_SAMP + DMSH_C2_ROW, r.b[0].off);
+        check("sampler-table texture: Metal type", MTLTextureType2D, r.b[0].dtt);
+        for (NSNumber *offset in @[@(DMSH_C2_SAMP - DMSH_C2_ROW), @(DMSH_C2_SAMP + 1), @(DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS)]) {
+            b[@"off"] = offset;
+            check("sampler-table texture: invalid offset", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
+        }
+    }
     {   // A row-wrapped BUFFER binding has a lead group followed by logical widths.
         NSArray *forms = @[
             @{@"kind": @"tex", @"reg": @0, @"msl_name": @"cp_t_tcb_8", @"msl_type": @"texture2d<uint>"},

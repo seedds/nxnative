@@ -67,6 +67,12 @@ def game_modules(folder):   # main and the NROs nro.tsv lists, the modules loade
     return [p for p in (folder / f'{n}.patched.bin' for n in names) if p.is_file()]
 
 
+def sdk_modules(folder):   # sdk and subsdk<N> modules, as loader.c dm_sdk_modules reads them
+    folder = Path(folder)
+    mods = [p for p in folder.glob('*.patched.bin') if re.fullmatch(r'(?:sdk|subsdk\d+)\.patched\.bin', p.name)]
+    return sorted(mods, key=lambda p: (0 if p.name == 'sdk.patched.bin' else 1, 0 if p.name == 'sdk.patched.bin' else int(p.name[6:-12])))
+
+
 def build(gid, patched, control, other_programs=()):
     platform = os.environ.get('SETTINGS_PLATFORM') or 'ios'
     if platform not in ('ios', 'mac'): sys.exit(f'SETTINGS_PLATFORM must be ios or mac: {platform}')
@@ -75,7 +81,7 @@ def build(gid, patched, control, other_programs=()):
     keys = fixups_keys(Path(patched) / 'main.fixups.tsv')
     mac_mic = platform == 'mac' and nso_syms.audio_input_capable(
         p for folder in (patched, *other_programs) for p in Path(folder).glob('*.patched.bin'))
-    vi_hdr = []   # read once, when a row asks: main is large
+    vi_hdr, vi_res = [], []   # read once, when a row asks: main is large
     have = nacp.languages(control)
     langs = [(c, n) for c, n in nacp.LANGUAGES if not have or c in have]   # no list (a dump or a NUP has no control data, none of its packages may): any language may be the game's, as DM_LANG and the NSP script's check take it
 
@@ -90,6 +96,18 @@ def build(gid, patched, control, other_programs=()):
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))
             return vi_hdr[0]
+        if cond == 'vi-res':
+            if not vi_res:
+                found = False
+                for folder in (patched, *other_programs):
+                    mods = game_modules(folder)
+                    if nso_syms.imports_prefix(mods, '_ZN2nn2vi31QueryDisplayBufferMaxResolution'):
+                        found = True; break
+                    if nso_syms.imports_prefix(mods, '_ZN2nn2vi12ListDisplays') and any(
+                            b'spec: Ounce' in p.read_bytes() for p in sdk_modules(folder)):
+                        found = True; break
+                vi_res.append(found)
+            return vi_res[0]
         if cond == 'languages>1': return len(langs) > 1
         if cond.startswith('fixups:'): return cond[7:] in keys
         if cond.startswith('gfxapi:'): return os.environ.get('GFXAPI', '') == cond[7:]

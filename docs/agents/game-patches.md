@@ -53,6 +53,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `engine` | Unity's constant-buffer table locked on the shared device | race | blocked: the stubs have no function-matched form yet, and no other Unity 2018.4 main on the drive shares these functions (Ori and the Blind Forest 1.0.2: no fingerprint match) | checked: probes of both threads inserting the same key and of the table API's callers by thread; Blind Forest main compared with nso_fnmap | 1 | [Ori and the Will of the Wisps](../../dm/games/01008DD013200000/README.md) | Unity 2018.4's threaded GfxDevice: the main thread registers layouts on the real device while the render thread uses the same table; any Unity 2018.4 build with this code has the race |
 | `build` → `game` | 60 fps frame step on 1.3.0 (the same stub at its known addresses) | frame rate | blocked: 1.3.0's main is on neither drive to fingerprint (v458752 is the update on them) | judgement | 1 | [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md) | the stub above, placed at 1.3.0's addresses: the matched rule would serve it once its functions are fingerprinted |
 | `build` → `game` | cutscene fade scheduling uses the sequence frame rate | frame rate | blocked: the scheduler has no unwind entry in 1.1.1, which the function matcher needs | checked: 1.1.1 disassembly and post-Porquillon runtime trace of the fade trigger, sequence rate and opacity | 1 | [Pikmin 4](../../dm/games/0100B7C00933A000/README.md) | the title's fade scheduler compares sequence-frame positions after converting seconds with the engine frame rate |
+| `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `build` → `game` | screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT) | rendering | blocked: the stubs have no function-matched form yet | judgement | 1 | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) | the output size is the host's, but where the game takes its sizes, its cameras and its layouts are this build's code |
 | `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: Switch 1.0.6 initializer and iPhone-layout boot on Mac | 1 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md) | the matched SORA initializer computes both the SDK reservation and its free ranges from this size |
@@ -106,6 +107,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
 | [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -670,6 +672,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
 
+### SONIC X SHADOW GENERATIONS
+
+[SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md), `01005EA01C0FC000`, [patches.py](../../dm/games/01005EA01C0FC000/patches.py).
+
+- **`game` → `engine`**, rendering, blocked: the tested Sonic Frontiers build lacks both instruction sequences, checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10: Hedgehog Engine 2 texture mip unmap offsets. The two engine functions supply page indices where NVN requires byte offsets
+
+- **function-matched** (`main` of builds without CUTS): Hedgehog Engine 2 texture mip unmap offsets: 2 functions, 2 cuts
+
 ### South Park: The Fractured But Whole
 
 [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md), `01008F2005154000`, [patches.py](../../dm/games/01008F2005154000/patches.py).
@@ -964,6 +974,7 @@ Profile keys (`game.tsv`) whose value changes what the host does, set away from 
 | `launch_param lang8 f32:1.12 f32:2.24` | [Super Mario 3D All-Stars: Super Mario 64](../../dm/games/010049900F546001/README.md) | `game`, at goal | what another program of the application hands over with oe::ExecuteProgram, for one run alone |
 | `present_snap on` | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | `game` → `host`, gap | a setting the game was tested with: a default for every game after `regress.py check` on the games |
 | `programs 1=010049900F546001 2=010049900F546002` | [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
+| `programs 1=01005EA01C0FC001` | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=010099801C4FA001` | [METAL GEAR SOLID: Peace Walker - Master Collection Version](../../dm/games/010099801C4FA000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0100C07018CA6001 2=0100C07018CA6002` | [Baten Kaitos I & II HD Remaster](../../dm/games/0100C07018CA6000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |
 | `programs 1=0100C6F01C4F8001` | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan)](../../dm/games/0100C6F01C4F8000/README.md) | `game`, at goal | which programs a game has that this host can run: a fact of its files, the profiles that exist for them |

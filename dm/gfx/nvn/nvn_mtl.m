@@ -9785,6 +9785,7 @@ static inline uint64_t fbc_gen_load(void) { return atomic_load_explicit(&g_fbc_g
 static inline void fbc_gen_bump(void) { atomic_fetch_add_explicit(&g_fbc_gen, 1, memory_order_release); }
 static samp_par *g_sreg; static uint8_t *g_sreg_ok; static void **g_sview; static uint64_t *g_srid; static int g_nsreg;   // g_sview: sampler ID → MTLSamplerState (retained)
 static void **g_sview_w; static uint64_t *g_srid_w; static float (*g_sbk)[4];   // a sampler's twin for a border colour Metal lacks (retained, NULL = none) and the shader's factors k (see nvn_border.h)
+static void **g_sview_g; static uint64_t *g_srid_g;   // a sampler DM_NVN_ANISO raised: its state at the game's own anisotropy, for single-level textures (retained, NULL = not raised; nvn_aniso.h)
 static _Atomic int g_border_any;   // a sampler needing corrections has been registered (sticky). Set before its lazy Metal creation, so its very first draw keeps the corrections
 static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage);
 // Memory pool Finalize: for texture IDs whose registered texture lives on this pool, drop the cached MTLTexture (view or base texture). The cache used to be released only when the ID was registered again,
@@ -10306,10 +10307,13 @@ void mtl_reg_samp(int sid, const samp_par *sp) {
     os_unfair_lock_lock(&g_rmu);
     if (id_ >= g_nsreg) { int n = id_ + 256; g_sreg = realloc_or_die(g_sreg, n * sizeof *g_sreg, "the sampler registrations"); g_sreg_ok = realloc_or_die(g_sreg_ok, n, "the sampler registrations"); g_sview = realloc_or_die(g_sview, n * sizeof *g_sview, "the sampler registrations"); g_srid = realloc_or_die(g_srid, n * sizeof *g_srid, "the sampler registrations");
         g_sview_w = realloc_or_die(g_sview_w, n * sizeof *g_sview_w, "the sampler registrations"); g_srid_w = realloc_or_die(g_srid_w, n * sizeof *g_srid_w, "the sampler registrations"); g_sbk = realloc_or_die(g_sbk, n * sizeof *g_sbk, "the sampler registrations");
+        g_sview_g = realloc_or_die(g_sview_g, n * sizeof *g_sview_g, "the sampler registrations"); g_srid_g = realloc_or_die(g_srid_g, n * sizeof *g_srid_g, "the sampler registrations");
         memset(g_sreg_ok + g_nsreg, 0, n - g_nsreg); memset(g_sview + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview); memset(g_srid + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid);
-        memset(g_sview_w + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_w); memset(g_srid_w + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_w); g_nsreg = n; }
+        memset(g_sview_w + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_w); memset(g_srid_w + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_w);
+        memset(g_sview_g + g_nsreg, 0, (n - g_nsreg) * sizeof *g_sview_g); memset(g_srid_g + g_nsreg, 0, (n - g_nsreg) * sizeof *g_srid_g); g_nsreg = n; }
     if (g_sview[id_]) { CFRelease(g_sview[id_]); g_sview[id_] = NULL; g_srid[id_] = 0; }
     if (g_sview_w[id_]) { CFRelease(g_sview_w[id_]); g_sview_w[id_] = NULL; g_srid_w[id_] = 0; }
+    if (g_sview_g[id_]) { CFRelease(g_sview_g[id_]); g_sview_g[id_] = NULL; g_srid_g[id_] = 0; }
     g_sreg[id_] = *sp; g_sreg_ok[id_] = 1;
     int bn, bw; float k[4]; const uint8_t wrap[3] = {sp->ws, sp->wt, sp->wr};
     if (nvn_border(sp->border, wrap, sp->reduction, &bn, &bw, k)) atomic_store(&g_border_any, 1);
@@ -10799,6 +10803,7 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
         if (aniso_floor) MLOG("DM_NVN_ANISO: surface samplers filter with anisotropy %d or more", aniso_floor);
     }
     float aniso = nvn_aniso_floor(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, p.aniso, aniso_floor);
+    NSUInteger game_aniso = p.aniso < 1 ? 1 : p.aniso > 16 ? 16 : (NSUInteger)p.aniso;
     d.maxAnisotropy = aniso < 1 ? 1 : aniso > 16 ? 16 : (NSUInteger)aniso;
     if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
     // Reduction (NVN 1 min / 2 max): the minimum or maximum of the texels a filtered sample covers, per channel (Metal 26). Pokémon Legends: Z-A builds its depth pyramid with a min sampler
@@ -10815,6 +10820,12 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.supportArgumentBuffers = YES;
     id<MTLSamplerState> s = [g_dev newSamplerStateWithDescriptor:d];
     if (s) { g_sview[sid] = (void *)CFBridgingRetain(s); g_srid[sid] = s.gpuResourceID._impl; }
+    if (s && d.maxAnisotropy != game_aniso) {   // DM_NVN_ANISO raised it: the game's own state too, for the single-level textures it reads (nvn_aniso.h nvn_aniso_tex)
+        NSUInteger raised = d.maxAnisotropy; d.maxAnisotropy = game_aniso;
+        id<MTLSamplerState> g = [g_dev newSamplerStateWithDescriptor:d];
+        if (g) { g_sview_g[sid] = (void *)CFBridgingRetain(g); g_srid_g[sid] = g.gpuResourceID._impl; }
+        d.maxAnisotropy = raised;
+    }
     if (s && twin) {
         d.borderColor = (MTLSamplerBorderColor)bw; id<MTLSamplerState> t = [g_dev newSamplerStateWithDescriptor:d];
         if (t) { g_sview_w[sid] = (void *)CFBridgingRetain(t); g_srid_w[sid] = t.gpuResourceID._impl; memcpy(g_sbk[sid], k, sizeof k); }
@@ -17640,6 +17651,18 @@ static int sampu_id(int stage, const nvn_rbind *b, int k) {
 }
 // The sampler ID a sampler binding reads in the current state: SAMPT the sampler part of a combined handle (texture ID | sampler ID << 20), SAMPU the same with the handle in a uniform buffer,
 // SAMPI a sampler ID the shader names as a constant
+// DM_NVN_ANISO: whether sampler binding b of sh reads a single-level texture view, which takes the game's own sampler state (nvn_aniso.h nvn_aniso_tex).
+// SAMPT samples the texture of its own slot, SAMP the TEX binding SPIRV-Cross paired it with (nvn_rbind.ptex); the other kinds are not known here and keep the raised state
+static int samp_lone_level(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b) {
+    int reg;
+    if (b->kind == NVN_RB_SAMPT) { if (b->reg >= NTEX) return 0; reg = b->reg; }
+    else if (b->kind == NVN_RB_SAMP && b->ptex && b->ptex <= sh->rf.nb && sh->rf.b[b->ptex - 1].kind == NVN_RB_TEX) reg = sh->rf.b[b->ptex - 1].reg;
+    else return 0;
+    int tid = bound_tex_id(bound_tex(nvn_stage, reg)); if (tid < 0) return 0;
+    void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; tex_fast_rid_meta(tid, &tv, &vtt, &vpf);
+    __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
+    return t && !nvn_aniso_tex((unsigned)t.mipmapLevelCount);
+}
 static int bind_sid(int nvn_stage, const nvn_rbind *b) {
     int reg = b->reg;
     if (b->kind == NVN_RB_SAMPU) return sampu_id(nvn_stage, b, -1);
@@ -18385,6 +18408,9 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             if (b->bw && ss && sid > 0 && g_sview_w[sid]) {   // a twin (dmsh_rewrite.py border_emu) of a sampler whose border colour Metal lacks: the shader corrects its samples
                 ss = (__bridge id<MTLSamplerState>)g_sview_w[sid]; slots[aid] = g_srid_w[sid];
                 bmask |= 1u << (b->bw - 1); memcpy(bk[b->bw - 1], g_sbk[sid], sizeof bk[0]);
+            } else if (ss && sid > 0 && g_srid_g[sid] && samp_lone_level(sh, nvn_stage, b)) {   // raised by DM_NVN_ANISO, reading a single-level texture: the game's own state
+                ss = (__bridge id<MTLSamplerState>)g_sview_g[sid]; slots[aid] = g_srid_g[sid];
+                static int nlog; if (nlog < 8 && !(sh->logged & 64)) { sh->logged |= 64; nlog++; MLOG("DM_NVN_ANISO: shader %s (stage %d) reads a single-level texture through sampler %d: the game's anisotropy %g, not the raised one", sh->key, nvn_stage, sid, g_sreg[sid].aniso); }
             } else slots[aid] = ss ? samp_rid(sid) : dummy_samp_rid();   // a twin of any other sampler is never sampled
             USE(ss ? ss : dummy_samp(), MTLResourceUsageRead);
             if (bl && sid == SAMP_POOL_ZERO) PD("B %llu st%d samp reg%d sid=0 (reserved pool sampler)", g_stat_pass, nvn_stage, reg);

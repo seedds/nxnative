@@ -92,7 +92,7 @@ For a screen that shows HDR (Apple calls it EDR: a MacBook Pro's or an iPad Pro'
 
 ### Texture filtering
 
-Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) on mipmapped linear surface samplers while leaving lookup, pixel-art, shadow-comparison, reduction and single-LOD samplers unchanged. **Game default**, the default, keeps the game's own sampler settings.
+Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) on mipmapped linear surface samplers while leaving lookup, pixel-art, shadow-comparison, reduction and single-LOD samplers unchanged. Textures without mip levels (colour grading tables, atlases, render targets) are still read with the game's own sampler. **Game default**, the default, keeps the game's own sampler settings.
 
 ### Game language
 

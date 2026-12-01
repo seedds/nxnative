@@ -162,6 +162,14 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 FAIL("B binding %s has no resolved slot number", [b[@"msl_name"] UTF8String]);
             o->nb++;
         }
+        // Each separate sampler binding's texture: SPIRV-Cross combines a texture and a sampler as <texture> and <texture>Smplr. Every binding above took one entry of o->b, in order
+        for (int i = 0; i < o->nb && i < (int)bs.count; i++) {
+            nvn_rbind *r = &o->b[i]; NSString *nm = bs[i][@"msl_name"];
+            if (r->kind != NVN_RB_SAMP || ![nm isKindOfClass:[NSString class]] || ![nm hasSuffix:@"Smplr"]) continue;
+            NSString *tn = [nm substringToIndex:nm.length - 5];
+            for (int k = 0; k < o->nb && k < (int)bs.count; k++)
+                if (o->b[k].kind == NVN_RB_TEX && [bs[k][@"msl_name"] isEqual:tn]) { r->ptex = (uint8_t)(k + 1); break; }
+        }
         for (int i = 0; i < o->nb; i++) {   // every offset table entry a binding takes lies in the table the shader declares
             const nvn_rbind *r = &o->b[i]; int count = (r->n ? r->n : 1) * (r->f1d && r->dtt == MTLTextureType2D ? 2 : 1);
             if (r->tbx && r->tbx - 1 + count > o->tbias_n) FAIL("B binding %d: offset table entries %d + %d past the table's %d", i, r->tbx - 1, count, o->tbias_n);

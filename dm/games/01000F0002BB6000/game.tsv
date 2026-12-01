@@ -22,8 +22,5 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
-# Halley halves the SDK's advertised PCM16 capacity when it allocates a movie packet.
-movie_aac_capacity	sdk
-
 shader_groups	/=romfs
 shader_note	Wargroove shaders

@@ -6,7 +6,7 @@ Update 2.1.7 (`v917504`), Halley on NintendoSDK 9.3.0 with NVN. The profile load
 
 - The NPDM declares zero system resource, so the game uses the application pool for its heap. The provisional 4 GiB address layout worked on the Mac.
 - The RomFS holds 14 Halley archives. `shaders.dat` contains 34 BNSH programs for Switch. The shader split yields 42 distinct stages and 28 vertex/pixel pairs. All 42 stages compile for Metal. The base game's unencrypted pack also splits, yielding 41 distinct stages.
-- `movie_aac_capacity sdk` gives the intro movie the PCM buffer capacity its player expects.
+- The host recognizes Halley's Switch movie player and reports the [SDK's AAC buffer capacity](../../../docs/reference/movies.md#the-aac-output-capacity-and-the-decoded-frame) during the intro.
 
 ## Audio startup
 

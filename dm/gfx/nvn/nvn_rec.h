@@ -100,16 +100,13 @@ typedef struct { uint32_t op, nobj; uint64_t a[15]; } rec_t;   // the first nobj
 enum { REC_BLK = 2048 };
 typedef struct rec_blk { struct rec_blk *next; int n; rec_t r[REC_BLK]; } rec_blk;
 
-// On by default on iOS: Breath of the Wild on an iPhone 17 Pro Max (handheld, the Great Plateau) took about 8 ms of submit thread per frame without it and 3.3–4.5 ms with it
+// On by default on iOS and macOS: Breath of the Wild on an iPhone 17 Pro Max (handheld, the Great Plateau) took about 8 ms of submit thread per frame without it and 3.3–4.5 ms with it;
+// Need for Speed: Hot Pursuit Remastered on the Mac dropped from 18.1 to 16.7 ms, and Donkey Kong Bananza's heavy checkpoint save on M1 Max went from 49.85 to 56.75 fps
 static int g_rec = -1;
 static inline int rec_on(void) {
     if (__builtin_expect(g_rec >= 0, 1)) return g_rec;
     const char *e = getenv("DM_NVN_ENC_THREAD");
-#if TARGET_OS_IPHONE
     g_rec = !e || atoi(e) > 0;
-#else
-    g_rec = e ? atoi(e) > 0 : DM_GAME_ENC_THREAD;   // the profile's enc_thread: Need for Speed: Hot Pursuit Remastered waits on its fence each frame, so encoding on its thread took its 60 fps frame from 18.1 to 16.7 ms
-#endif
     if (g_rec) MLOG("Metal encoding runs on its own thread (DM_NVN_ENC_THREAD=0 turns it off)");
     return g_rec;
 }
@@ -156,7 +153,7 @@ static int g_rx_after, g_rx_want_stamp;   // the last record was a held submissi
 static uint64_t g_rx_ubc;   // the newest uniform shadow the held submissions read (ubc_wait at the commit)
 static struct { uint64_t v; _Atomic uint64_t *p; } g_rx_post[2 * RX_PEND_MAX + 4]; static id g_rx_post_ev[2 * RX_PEND_MAX + 4]; static int g_rx_npost;   // the signals (an event) and notes that followed held commits: made after the real one, in order
 static _Atomic int g_rx_fly, g_rx_held, g_rx_drain, g_rx_busy_hold;   // main command buffers committed and not reported back (DM_NVN_SUB_IDLE_FB); commits are held (rec_drain waits for them); rec_drain callers waiting; tests: synthetic in-flight commits
-static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence)
+static id<MTLSharedEvent> g_rx_ev; static _Atomic uint64_t g_rx_seq, g_rx_need_fence, g_rx_queued;   // signalled with ++g_rx_seq after every commit on g_q4 (rx_mark_locked); highest fence a blocking waiter needs committed (rec_wake_for_fence); RO_COMMIT buffers queued on the encode thread and not yet committed to g_q4
 static uint64_t g_rx_merged, g_rx_cbs; static int g_rx_last_nb;   // submissions / segments held and committed with a later one; commit calls of main command buffers; command buffers in the last one
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int rx_merge_on(void) {
@@ -194,6 +191,8 @@ static inline int rx_need_flush(void) {
         || atomic_load_explicit(&g_rx_need_fence, memory_order_seq_cst) > atomic_load_explicit(&g_sub_cmt, memory_order_seq_cst);
 }
 static int rx_busy(void) { return rx_inflight() > 0; }
+// Main command buffers queued for the encode thread or still running on g_q4 (used by submit-thread pass splitting so it does not split again before the encode thread commits the first split)
+static int rx_work_pending(void) { return atomic_load_explicit(&g_rx_queued, memory_order_acquire) > 0 || rx_inflight() > 0; }
 static double rx_stamp_s(id heap, int slot) {   // a boundary stamp in seconds on the Mach clock, as a commit feedback's GPU times are; 0 when it was not written
     if (!heap || slot < 0) return 0;
     NSData *d = [(id<MTL4CounterHeap>)heap resolveCounterRange:NSMakeRange((NSUInteger)slot, 1)]; const MTL4TimestampHeapEntry *en = d.bytes;
@@ -229,6 +228,7 @@ static void rx_commit(int cur, DmCommitFB *own, uint64_t ubc) {
     uint64_t elapsed = q4_commit_elapsed(buffers, (NSUInteger)nb, o);
     rx_mark_locked();
     pthread_mutex_unlock(&g_res_commit_mu);
+    atomic_fetch_sub_explicit(&g_rx_queued, (uint64_t)nb, memory_order_release);   // after rx_mark_locked() so rx_work_pending() sees no 0 gap between queued and in-flight
     if (cur) g_rx_cb = nil;
     g_rx_cbs++; g_rx_merged += (uint64_t)n; g_rx_last_nb = nb;
     for (int i = 0; i < g_rx_npost; i++) {   // what followed the held commits
@@ -551,7 +551,11 @@ static void rec_cb_block(id cb, void (^block)(id<MTL4CommandBuffer>)) {
 static id rec_table(id t) { if (!rec_on() || !t) return t; DmRecTable *s = [DmRecTable new]; s->real = t; return s; }
 // The replay's main command buffer: committed once the uniform shadows queued so far are made (ubc_wait)
 static void rec_commit(id cb, DmCommitFB *fb, int end) {   // end: REC_CMT_NOW / REC_CMT_END / REC_CMT_SEG
-    if ([cb isKindOfClass:[DmRecCB class]]) { rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(fb); r->a[2] = ubc_head(); r->a[5] = (uint64_t)end; return; }
+    if ([cb isKindOfClass:[DmRecCB class]]) {
+        atomic_fetch_add_explicit(&g_rx_queued, 1, memory_order_release);
+        rec_t *r = rec_put(RO_COMMIT, 1); r->a[0] = rec_obj(fb); r->a[2] = ubc_head(); r->a[5] = (uint64_t)end;
+        return;
+    }
     ubc_wait(ubc_head());
     id<MTL4CommandBuffer> buffers[] = {cb}; MTL4CommitOptions *o = commit_opts(fb);
     // Under g_res_commit_mu as the encode thread's commits: nothing lands between a present's copy and its signal (nvn_mtl.m present_copy), which the present would wait for too

@@ -162,6 +162,6 @@ int main(void) { @autoreleasepool {
     CHECK(got_src == 1, "source raw file matches uploaded R16Uint texels");
     CHECK(got_att == 1, "attachment raw file matches Draw 2 output (before overwrite)");
     CHECK(bad_file == 0, "no files written for RGBA8 draw or exhausted count");
-    printf("t_keysnap: %s (%d/%d checks, enc_thread=%s)\n", failed ? "FAILED" : "ok", checks - failed, checks, getenv("DM_NVN_ENC_THREAD") ?: "0");
+    printf("t_keysnap: %s (%d/%d checks, enc_thread=%d)\n", failed ? "FAILED" : "ok", checks - failed, checks, rec_on());
     return failed != 0;
 } }

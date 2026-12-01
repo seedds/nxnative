@@ -21,6 +21,10 @@ void dm_thread_native_wait(int entering) {
 // Records the spans the transport prepares before the kernel writes guest memory
 static _Atomic(void *) g_prep_addr; static _Atomic size_t g_prep_len; static _Atomic int g_prep_count;
 void dm_guest_write_prepare(void *addr, size_t len) { atomic_store(&g_prep_addr, addr); atomic_store(&g_prep_len, len); atomic_fetch_add(&g_prep_count, 1); }
+// The game's own thread-local errno (its C library's __errno_location), which Horizon's nn::socket shares
+static __thread int g_game_errno;
+static int *game_errno_location(void) { return &g_game_errno; }
+void *guest_sym(const char *name) { return !strcmp(name, "__errno_location") ? (void *)game_errno_location : NULL; }
 
 static int checks, failed;
 #define CHECK(c, what) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL %s:%d %s\n", __FILE__, __LINE__, what); } } while (0)
@@ -67,6 +71,14 @@ int main(void) {
     CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && h_sk_GetLastError() == 11 && dm_sk_errno() == 11, "an empty MSG_DONTWAIT receive is EAGAIN 11 (Horizon's number, not Darwin's 35)");
     uint8_t bad[16]; address(bad, 0x7f000001, 1); bad[1] = 0;
     CHECK(h_nsk_SendTo(u, "x", 1, 0, bad, 16) == -1 && h_sk_GetLastError() == 97, "a family other than AF_INET is EAFNOSUPPORT 97");
+    g_game_errno = 0; CHECK(h_nsk_SendTo(u, "x", 1, 0, bad, 16) == -1 && g_game_errno == 97, "a failed call sets the game's own errno too, as Horizon's errno is the C library's");
+    g_game_errno = 0; CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && g_game_errno == 11, "an empty MSG_DONTWAIT receive leaves EAGAIN in the game's errno (gRPC reads errno itself)");
+    g_game_errno = 115; CHECK(h_sk_GetLastError() == 115 && h_nsk_GetErrno() == 115 && dm_sk_errno() == 115, "GetLastError and GetLastErrno read the game's errno directly");
+    h_nsk_SetErrno(4); CHECK(g_game_errno == 4 && t_skerr == 4 && h_sk_GetLastError() == 4, "SetLastErrno sets both the game's errno and the host copy");
+    g_game_errno = 0; CHECK(h_sk_GetHostEnt21("example.invalid") == NULL && g_game_errno == 100, "a pointer-returning failure sets the game's errno to Linux ENETDOWN 100");
+    g_game_errno = 0; CHECK(h_sk_ResGet(NULL, 0) == -1 && g_game_errno == 100, "a resolver failure sets the game's errno to Linux ENETDOWN 100");
+    unsigned long empty_ev = 0; g_game_errno = 0;
+    CHECK(h_sk_EventFdRead(event, &empty_ev) == -1 && g_game_errno == 11, "an empty non-blocking EventFd read sets Linux EAGAIN 11 in network mode");
     uint8_t zero_len[16]; memcpy(zero_len, b, 16); zero_len[0] = 0;
     CHECK(h_nsk_SendTo(u, "z", 1, 0, zero_len, 16) == 1, "sin_len 0 is accepted, as hand-written game code leaves it");
     CHECK(h_sk_Recv(v, data, sizeof data, 0) == 1, "and arrives");
@@ -120,8 +132,8 @@ int main(void) {
     CHECK(ready == 1 && (p[1].revents & 1) && !p[0].revents && ms_now() - t0 < 1000, "a mixed Poll wakes for the EventFd");
     unsigned long counter; h_sk_EventFdRead(event, &counter);
     int dead = h_sk_Socket(2, 2, 0); assert(dm_net_owns(dead)); h_sk_Close(dead);
-    p[0] = (sk_pollfd){dead, 1, 0};
-    CHECK(h_sk_Poll(p, 1, 0) == 1 && p[0].revents == 0x20, "a closed descriptor polls POLLNVAL");
+    p[0] = (sk_pollfd){dead, 1, 0}; g_game_errno = 115;
+    CHECK(h_sk_Poll(p, 1, 0) == 1 && p[0].revents == 0x20 && g_game_errno == 115, "a closed descriptor polls POLLNVAL without clobbering the game's errno");
     memset(rs, 0, sizeof rs); rs[dead >> 6] |= 1ull << (dead & 63); int64_t ztv[2] = {0, 0};
     CHECK(h_sk_Select(1024, rs, NULL, NULL, ztv) == -1 && h_sk_GetLastError() == 9 && (rs[dead >> 6] >> (dead & 63) & 1),
           "Select on a closed descriptor returns EBADF without clearing the caller's fd_set");
@@ -143,6 +155,11 @@ int main(void) {
     uint8_t sentinel[16]; memset(sentinel, 0xaa, sizeof sentinel); n = sizeof sentinel;
     CHECK(h_sk_RecvFrom(s, data, 2, 0x40, sentinel, &n) == 2 && !memcmp(data, "ok", 2) && n == 0 && sentinel[0] == 0xaa,
           "TCP RecvFrom reports addrlen 0 and does not copy stack bytes into addr");
+    uint32_t short_to = 40; CHECK(h_sk_SetSockOpt(s, 0xffff, 0x1006, &short_to, sizeof short_to) == 0, "short SO_RCVTIMEO for partial MSG_WAITALL");
+    CHECK(h_sk_Send(c, "ab", 2, 0) == 2, "send 2 bytes before 5-byte MSG_WAITALL");
+    g_game_errno = 115;
+    CHECK(h_sk_Recv(s, data, 5, 0x40) == 2 && !memcmp(data, "ab", 2) && g_game_errno == 115, "a partial MSG_WAITALL receive returns its bytes without clobbering the game's errno");
+    CHECK(h_sk_SetSockOpt(s, 0xffff, 0x1006, none, sizeof none) == 0, "clear SO_RCVTIMEO");
     n = sizeof from; CHECK(h_sk_GetPeerName(c, from, &n) == 0 && port_of(from) == port_of(la), "GetPeerName");
     CHECK(h_sk_Close(s) == 0, "the server closes");
     dm_guest_sleep_ns(20000000);

@@ -77,17 +77,19 @@ static int net_errno(int e) {   // Darwin's errno as Horizon's (Linux's) number
 static int net_host_result(int result, int err) { return result < 0 ? net_error(net_errno(err)) : result; }
 static uint64_t net_ms(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000 + (uint64_t)t.tv_nsec / 1000000; }
 
-static int net_borrow(int guest, net_ref *r) {
-    if (!dm_net_owns(guest)) return net_error(9);
+// Returns 0 on success or a Horizon errno without setting the caller's errno (used directly by dm_net_poll for POLLNVAL, where poll itself succeeds)
+static int net_borrow_raw(int guest, net_ref *r) {
+    if (!dm_net_owns(guest)) return 9;
     int slot = guest - DM_NET_FD_BASE;
     dm_host_mutex_lock(&g_net_lock);
-    if (!g_net[slot].used) { pthread_mutex_unlock(&g_net_lock); return net_error(9); }
+    if (!g_net[slot].used) { pthread_mutex_unlock(&g_net_lock); return 9; }
     net_slot s = g_net[slot];
     int fd = fcntl(s.native, F_DUPFD_CLOEXEC, 0), err = errno;
     pthread_mutex_unlock(&g_net_lock);
-    if (fd < 0) return net_error(net_errno(err));
+    if (fd < 0) { int e = net_errno(err); return e ? e : 5; }
     *r = (net_ref){fd, slot, s.nonblock, s.type, s.generation, s.send_ms, s.recv_ms}; return 0;
 }
+static int net_borrow(int guest, net_ref *r) { int e = net_borrow_raw(guest, r); return e ? net_error(e) : 0; }
 static int net_live(const net_ref *r) {
     dm_host_mutex_lock(&g_net_lock);
     int live = g_net[r->slot].used && g_net[r->slot].generation == r->generation;
@@ -107,20 +109,21 @@ static int net_register(int fd, int type, int nonblock) {
     if (i == NET_SLOTS) { close(fd); return net_error(24); }   // EMFILE
     return DM_NET_FD_BASE + i;
 }
+// Returns 0 when ready or a Horizon errno without setting the caller's errno (a partial MSG_WAITALL receive returns what it already read without clobbering errno)
 static int net_wait(const net_ref *r, short events, int64_t timeout, uint64_t start) {
     for (;;) {
-        if (!net_live(r)) return net_error(9);
+        if (!net_live(r)) return 9;
         int slice = NET_SLICE_MS;
         if (timeout >= 0) {
             uint64_t elapsed = net_ms() - start;
-            if (elapsed >= (uint64_t)timeout) return net_error(11);
+            if (elapsed >= (uint64_t)timeout) return 11;
             if ((uint64_t)slice > (uint64_t)timeout - elapsed) slice = (int)((uint64_t)timeout - elapsed);
         }
         struct pollfd p = {.fd = r->fd, .events = events};
         dm_thread_native_wait(1); int count = poll(&p, 1, slice), err = errno; dm_thread_native_wait(0);
         if (count < 0 && err == EINTR) continue;   // the host's pause and lifecycle signals are not the guest's interrupts
-        if (count < 0) return net_error(net_errno(err));
-        if (!net_live(r)) return net_error(9);
+        if (count < 0) { int e = net_errno(err); return e ? e : 5; }
+        if (!net_live(r)) return 9;
         if (count) return 0;
     }
 }
@@ -172,10 +175,11 @@ int dm_net_connect(int guest, const void *addr, unsigned len) {
     net_ref r; if (net_borrow(guest, &r)) return -1;
     uint64_t start = net_ms(); int result = connect(r.fd, (struct sockaddr *)&a, sizeof a), err = errno;
     if (result < 0 && err == EINPROGRESS && !r.nonblock) {   // a blocking connect: wait for the handshake, then report its own result
-        result = net_wait(&r, POLLOUT, r.send_ms, start);
-        if (!result) {
+        int w = net_wait(&r, POLLOUT, r.send_ms, start);
+        if (w) result = net_error(w);
+        else {
             socklen_t n = sizeof err; if (getsockopt(r.fd, SOL_SOCKET, SO_ERROR, &err, &n) < 0) err = errno;
-            if (err) result = net_error(net_errno(err));
+            result = err ? net_error(net_errno(err)) : 0;
         }
     } else result = net_host_result(result, err);
     close(r.fd); return result;
@@ -192,7 +196,8 @@ int dm_net_accept(int guest, void *addr, unsigned *len) {
         socklen_t n = sizeof a; fd = accept(r.fd, (struct sockaddr *)&a, &n); int err = errno;
         if (fd >= 0) break;
         if (err != EAGAIN || r.nonblock) { net_error(net_errno(err)); break; }
-        if (net_wait(&r, POLLIN, r.recv_ms, start)) break;
+        int w = net_wait(&r, POLLIN, r.recv_ms, start);
+        if (w) { net_error(w); break; }
     }
     close(r.fd);
     if (fd < 0) return -1;
@@ -259,7 +264,8 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
             continue;
         }
         if (err != EAGAIN || r.nonblock || (flags & NX_MSG_DONTWAIT)) { if (!total) result = net_error(net_errno(err)); break; }
-        if (net_wait(&r, POLLIN, r.recv_ms, start)) { if (!total) result = -1; break; }
+        int w = net_wait(&r, POLLIN, r.recv_ms, start);
+        if (w) { if (!total) result = net_error(w); break; }
     }
     close(r.fd);
     if (addr && result >= 0) {
@@ -279,7 +285,8 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
         result = addr ? sendto(r.fd, buf, len, hostflags, (struct sockaddr *)&a, sizeof a) : send(r.fd, buf, len, hostflags); int err = errno;
         if (result >= 0) break;
         if (err != EAGAIN || r.nonblock || (flags & NX_MSG_DONTWAIT)) { result = net_error(net_errno(err)); break; }
-        if (net_wait(&r, POLLOUT, r.send_ms, start)) { result = -1; break; }
+        int w = net_wait(&r, POLLOUT, r.send_ms, start);
+        if (w) { result = net_error(w); break; }
     }
     close(r.fd); return result;
 }
@@ -389,7 +396,7 @@ int dm_net_poll(void *fds, uint64_t count, int timeout_ms) {
         int fd = guest[i].fd; uint16_t events = (uint16_t)guest[i].events;
         if (!dm_net_owns(fd)) continue;
         guest[i].revents = 0;
-        if (net_borrow(fd, &refs[i])) { refs[i].fd = -1; guest[i].revents = 0x20; invalid++; continue; }   // POLLNVAL
+        if (net_borrow_raw(fd, &refs[i])) { refs[i].fd = -1; guest[i].revents = 0x20; invalid++; continue; }   // POLLNVAL
         host[i].fd = refs[i].fd; host[i].events = net_poll_events(events);
     }
     uint64_t start = net_ms();

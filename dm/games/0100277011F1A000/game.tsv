@@ -1,0 +1,36 @@
+# Super Mario Bros. 35, Switch update 1.0.2.
+
+# ---- Identity ----
+title_id	0100277011F1A000
+program_id	0100277011F1A000
+
+# ---- App ----
+name	Super Mario Bros. 35
+ipa	SuperMarioBros35.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=ef1e5ea4171b94b0f22a6c565bb30017	subsdk0=62802903bbb1e41dfef55e6ba53c9b3e	subsdk1=3ab92c3444d4ece2f52417b5d8ee86eb	sdk=95832210b36121e88b4f9b7b66239dad
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	stream/013_BGM_MENU_200804.dspadpcm.bfstm
+zip_store	.bea:.bfstm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup requests a 3.14 GiB heap in this layout.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Match the game's runtime near-depth mode when prebuilding pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Archive/=archive /stream/=stream /Dat/=dat
+shader_note	Super Mario Bros. 35 shaders

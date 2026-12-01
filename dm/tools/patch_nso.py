@@ -1949,6 +1949,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if 'nvn' in UNITY_FPS:
         count, period = UNITY_FPS['nvn']
         f.write(f'# UNITY_NVN_COUNT\t{count:#x}\n# UNITY_NVN_PERIOD\t{period:#x}\n')
+        if UNITY_FPS.get('nvn_single_vblank'): f.write('# UNITY_NVN_SINGLE_VBLANK\t0x1\n')
     if movie_native_color_keys(): f.write('# MOVIE_NATIVE_COLOR_KEYS\t0x1\n')
     for n, o in UE_CVARS.items(): f.write(f'# UE_CVAR:{n}\t{o:#x}\n')   # Unreal console variables (ue_cvar.py): the TAutoConsoleVariable registered under each name
     if RENDER_SCALE:   # a render-scale stub reads state +0x10, up to this scale (the loader holds DM_RENDER_SCALE to it; dm/games/settings.py offers the setting up to it)

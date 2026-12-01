@@ -158,8 +158,10 @@ static void check(int which) {
         f = (float *)(base + 0x6010);
         g_mod[0].unity_nvn_count = 0x6000;
         if (which != 45) g_mod[0].unity_nvn_period = 0x6010;
-        if (which == 42 || which == 43) setenv("DM_FPS_TARGET", which == 42 ? "30" : "0", 1);
-        *sync = which == 44 ? 0 : which == 42 ? 1 : 2;
+        if (which >= 46) g_mod[0].unity_nvn_single_vblank = 1;
+        if (which == 42 || which == 47) setenv("DM_FPS_TARGET", "30", 1);
+        if (which == 43 || which == 49) setenv("DM_FPS_TARGET", "0", 1);
+        *sync = which == 44 || which == 48 ? 0 : which == 42 || which == 47 ? 1 : 2;
         *f = *sync / 60.0f;
     } else if (which >= 9) {   // the present interval alone (UE 4.18's nvn.SyncInterval); 12: a main the rewriter found no variable in
         strcpy(g_mod[0].build_id, "0123456789abcdef0123456789abcdef");
@@ -172,15 +174,16 @@ static void check(int which) {
     dm_fps_lock_tick();
     assert(dm_fps_lock_engine() == engine);
     if (which >= 41) {
-        int32_t want = which == 41 ? 1 : which == 44 ? 0 : 2;
-        int expected_writes = which == 41 || which == 42 ? 2 : 0;
-        assert(*sync == want && *f == want / 60.0f && writes == expected_writes);
+        int32_t want = which == 41 || which == 46 ? 1 : which == 44 || which == 48 ? 0 : 2;
+        float period = which == 46 ? 0.0f : want / 60.0f;
+        int expected_writes = which == 41 || which == 42 || which == 46 || which == 47 ? 2 : 0;
+        assert(*sync == want && *f == period && writes == expected_writes);
         dm_fps_lock_tick();
         assert(writes == expected_writes);
-        if (which == 41) {
+        if (which == 41 || which == 46) {
             *sync = 2; *f = 2 / 60.0f;
             dm_fps_lock_tick();
-            assert(*sync == want && *f == want / 60.0f && writes == 4);
+            assert(*sync == want && *f == period && writes == 4);
         }
         munmap(base, len); return;
     }
@@ -295,7 +298,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 46; i++) {
+    for (int i = 0; i < 50; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

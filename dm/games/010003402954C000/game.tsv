@@ -35,3 +35,6 @@ sys_resource	0x1000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	GRIME II shaders
+
+# ---- Frame rate ----
+fps_target	60

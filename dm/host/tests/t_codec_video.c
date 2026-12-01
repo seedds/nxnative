@@ -186,6 +186,33 @@ static void vt_reference_recovery(bool test_av1) {
     }
     puts("VideoToolbox reference recovery: all 36 original pictures and timestamps across three loops, loss at each packet and again during replay/resubmission");
 }
+static void vt_avc_mmco_zero_pts(void) {
+    uint64_t expected[12];
+    for (int zero_pts = 0; zero_pts < 2; zero_pts++) {
+        mavc *c = mavc_new(NULL); uint8_t nv12[64 * 64 * 3 / 2]; int64_t pts; int got = 0, prev_y = -1;
+        for (int i = 0; i < 12; i++) {
+            int64_t in_pts = zero_pts ? 0 : (int64_t)vt_avc_mmco_packets[i].pts * 33333;
+            assert(!mavc_decode(c, vt_avc_mmco_data + vt_avc_mmco_packets[i].offset, (int)vt_avc_mmco_packets[i].size, in_pts));
+            assert(c->ordered && c->dpb_tracked);
+            while (mavc_take(c, 0, nv12, 64, 64, &pts)) {
+                assert(got < 12 && pts == (zero_pts ? 0 : (int64_t)got * 33333));
+                assert((int)nv12[0] > prev_y); prev_y = nv12[0];
+                uint64_t hash = vt_hash(nv12, 64, 64, 96);
+                if (!zero_pts) expected[got] = hash; else assert(expected[got] == hash);
+                got++;
+            }
+        }
+        while (mavc_take(c, 1, nv12, 64, 64, &pts)) {
+            assert(got < 12 && pts == (zero_pts ? 0 : (int64_t)got * 33333));
+            assert((int)nv12[0] > prev_y); prev_y = nv12[0];
+            uint64_t hash = vt_hash(nv12, 64, 64, 96);
+            if (!zero_pts) expected[got] = hash; else assert(expected[got] == hash);
+            got++;
+        }
+        assert(got == 12); mavc_free(c);
+    }
+    puts("VideoToolbox H.264 b-pyramid strict (MMCO 1) with zero PTS: all 12 pictures in presentation order");
+}
 static void vt_av1_random_access(void) {
     mav1 a = {0}; size_t n = 0; const uint8_t *seq = find_seq(av1, sizeof av1, &n);
     assert(seq && n <= sizeof a.seq); memcpy(a.seq, seq, n); a.nseq = n;
@@ -237,6 +264,7 @@ int main(void) {
     if (!test_av1) puts("VideoToolbox lifecycle: hardware AV1 unavailable; AV1 lifecycle cases skipped");
     vt_session_lifecycle(test_av1);
     vt_reference_recovery(test_av1);
+    vt_avc_mmco_zero_pts();
     vt_av1_random_access();
     vt_worker_lifecycle(test_av1);
     _Alignas(16) static uint8_t dec[0x400], pool[3][0x40], spt[0x80], mem[16 * 16 * 4];

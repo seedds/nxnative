@@ -14,6 +14,12 @@ The development build compiled all 19,694 unique shaders. On an Apple M6 running
 
 Both runs used the profile's 4.375 GiB alias region. The ferry reached 4.26 GiB into that region, with about 2.2 GB resident and 1.2 GB of Metal allocations. The runs produced no crashes or red lines. Later scenes and iOS remain untested.
 
+## Frame rate
+
+The profile targets 60 fps with `fps_target 60`. The rewriter finds Unreal's `t.MaxFPS` and `rhi.SyncInterval` by their registered names. The shared limiter raises `t.MaxFPS` from 30 to 60, with one refresh per frame as the game already requests. Use `DM_FPS_TARGET=0` to restore its original limit. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+In a 13-second window on the opening ferry on Apple M6 (macOS 27.2.1), the render rate went from 30.0 to 59.8 fps and median frame time fell from 33.33 to 16.72 ms. A foreground run displayed 59.4 fps with a median display interval of 16.67 ms. Over 15 seconds the island silhouette moved 237 pixels at the original limit and 234 pixels with the new target. The same right-stick input gave a comparable camera turn.
+
 ## Found on this game
 
 - **Resolved.** The split found zero shaders before it could read the game's pak. [Version 5 Unreal paks with shared shaders](../../../docs/reference/shaders.md#version-5-unreal-paks-with-shared-shaders)

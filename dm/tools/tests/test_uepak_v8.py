@@ -69,7 +69,9 @@ class Version5(unittest.TestCase):
             parsed = uepak.Pak(str(path))
             with parsed.f:
                 self.assertEqual(uepak.magic_back(parsed.f), (0x2c, 5))
-                self.assertGreater(parsed.entry(name)['off'], 0)
+                offset = parsed.entry(name)['off']
+                assert isinstance(offset, int)
+                self.assertGreater(offset, 0)
                 self.assertEqual(parsed.read(name), archive)
             self.assertEqual(uepak.pak_shader_sources(str(path)), (True, True))
             jobs, _ = ss.ue_legacy_jobs([(str(path), path.name)])

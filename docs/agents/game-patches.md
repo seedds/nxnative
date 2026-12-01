@@ -55,6 +55,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | cutscene fade scheduling uses the sequence frame rate | frame rate | blocked: the scheduler has no unwind entry in 1.1.1, which the function matcher needs | checked: 1.1.1 disassembly and post-Porquillon runtime trace of the fade trigger, sequence rate and opacity | 1 | [Pikmin 4](../../dm/games/0100B7C00933A000/README.md) | the title's fade scheduler compares sequence-frame positions after converting seconds with the engine frame rate |
 | `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
+| `game` → `engine` | render scale: the mode's resolution scale times the host's render scale | rendering | blocked: an engine binding would find the site by the cvar's name (render.resolution_scale_console), which the function matcher cannot anchor on: it takes a fingerprint or an imported symbol, and the cvar getter is the game's own code | checked: v131072 main: the fingerprint finds the function once, the site word and the free registers as above; pass dumps on the Mac (2026-11-21) | 1 | [Star Fox](../../dm/games/0400E88025B1A000/README.md) | the game's own render function, found by its fingerprint; the cvars it scales are the engine's (Star Fox's eclipse engine, no other game in the repository) |
 | `build` → `game` | screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT) | rendering | blocked: the stubs have no function-matched form yet | judgement | 1 | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) | the output size is the host's, but where the game takes its sizes, its cameras and its layouts are this build's code |
 | `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: Switch 1.0.6 initializer and iPhone-layout boot on Mac | 1 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md) | the matched SORA initializer computes both the SDK reservation and its free ranges from this size |
@@ -112,6 +113,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Star Fox](#star-fox) | 0 | 0 | 1 | 0 | 0 | `game` → `engine` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
 | [Taiko Risshiden V DX](#taiko-risshiden-v-dx) | 1 | 0 | 0 | 2 | 0 | `game` |
@@ -705,6 +707,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.0 and 1.01 match the complete caller and setter: South Park 60 fps target. The title passes 30 to its own Onyx frame-rate setter while requesting NVN present interval 1. The matched caller selects 60 through the same setter.
 
 - **function-matched** (`main` of builds without CUTS): South Park 60 fps target: 1 function, 1 cut
+
+### Star Fox
+
+[Star Fox](../../dm/games/0400E88025B1A000/README.md), `0400E88025B1A000`, [patches.py](../../dm/games/0400E88025B1A000/patches.py).
+
+- **`game` → `engine`**, rendering, blocked: an engine binding would find the site by the cvar's name (render.resolution_scale_console), which the function matcher cannot anchor on: it takes a fingerprint or an imported symbol, and the cvar getter is the game's own code, checked: v131072 main: the fingerprint finds the function once, the site word and the free registers as above; pass dumps on the Mac (2026-11-21): render scale: the mode's resolution scale times the host's render scale. The game's own render function, found by its fingerprint; the cvars it scales are the engine's (Star Fox's eclipse engine, no other game in the repository)
+
+- **function-matched frame step** (`main` of builds without FRAME_STEP): render scale times the resolution scale: a function of 0x744c bytes, `+0x25ac` in it
 
 ### Super Mario 3D All-Stars: Super Mario Sunshine
 

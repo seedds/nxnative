@@ -1474,6 +1474,25 @@ class Verify(Base):
             self.assertEqual(pack_nup.verify(n, say=said.append), 0)
         self.assertEqual(said, [])
 
+    def test_pack_reusable_skips_entries_enumeration(self):
+        img = self.dir / 'out/RomFS.img'
+        with pack_nup.Nup(self.path) as n:
+            d = n.packages[0].romfs
+            with mock.patch.object(pack_nup, 'entries', wraps=pack_nup.entries) as spy:
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'packed')
+                self.assertEqual(spy.call_count, 1)
+
+                # Cache hit returns 'kept' without enumerating the container tree.
+                spy.reset_mock()
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'kept')
+                self.assertEqual(spy.call_count, 0)
+
+                # Stale stamp with intact image enumerates once and verifies in place.
+                Path(str(img) + '.inputs.json').write_text('{"source": "stale", "image": []}\n')
+                spy.reset_mock()
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'verified')
+                self.assertEqual(spy.call_count, 1)
+
 
 if __name__ == '__main__':
     unittest.main()

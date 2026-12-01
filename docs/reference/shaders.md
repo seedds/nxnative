@@ -839,6 +839,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `shader_split.py` (`ue_legacy_jobs`, `ue_inline_shaders`) scans the newest copy of each file, using Python for Zlib pak blocks and the game's decoder for LZ5. It takes zlib streams starting with `LSLG` that consume exactly their declared length. It also accepts uncompressed records.
 - **Found on:** [DRAGON QUEST XI S](../../dm/games/01006C300E9F0000/README.md) uses LZ5 pak blocks and has 38,892 unique shaders (4,654 vertex, 33,981 pixel, 234 compute and 23 geometry) from 1,740 files. Its global cache holds 945 shader records (597 pixel, 104 vertex, 241 compute and 3 geometry), and the materials examined hold 38 to 87 each. [ACE COMBAT 7](../../dm/games/0100E3401D660000/README.md) uses Zlib pak blocks. Both Unreal renderers bind vertex and pixel shaders as single-stage programs, as in Octopath Traveler 0.
 
+### Version 5 Unreal paks with shared shaders
+
+- **Symptom:** The shader split finds zero shaders in a game whose version 5 Unreal pak holds shared shader archives.
+- **Cause:** `uepak.py` rejected version 5 before it could inspect the index. Version 5 has version 4's short footer and compression flags. The compressed block offsets are relative to the entry, as in version 8.
+- **Fix:** Read version 5 with the legacy pak parser and inspect its index for shared archives and cooked packages. The existing version 1 archive decoder handles the Zlib-compressed shader records. A synthetic test checks archive routing and a compressed file at a nonzero offset.
+- **Found on:** [What Remains of Edith Finch](../../dm/games/010038900DFE0000/README.md).
+
 ### Unreal inline shader scan stalls on large pak entries
 
 - **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.

@@ -1,0 +1,26 @@
+# Tetris Effect: Connected 1.0.0, Unreal Engine 4.26.2, Nintendo SDK 10.4.0.
+title_id	0100DE501433A000
+program_id	0100DE501433A000
+name	Tetris® Effect: Connected
+ipa	TetrisEffectConnected.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=02e64f62153c1f009b699806197e82db	subsdk0=2c35246689bc9c3d21b19cebedd74646	sdk=204eaef83fe5e5617d0787c8ef01a080
+package	v0
+shader_versions	v0
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	TetrisEffect/Content/Paks/TetrisEffect-Switch.pak
+zip_store	.mp4:.nro:.pak:.ucas:.metallib
+
+# The NPDM declares 80 MiB of system resources. The shared Unreal region and allocator handling fits the 5 GiB layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Tetris® Effect: Connected shaders

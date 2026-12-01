@@ -337,6 +337,20 @@ class Nvn(Base):
         self.assertTrue(want(g(pairs=True), 'g18p', False, {}))   # the archive is made of them
         self.assertTrue(want(g(), 'g18p', False, {}))   # no offline archive: runtime lists can still need pulling entries
         self.assertEqual(nsp.ios_gpus('', g()), 'none'); self.assertEqual(nsp.ios_gpus('', g('on')), 'g18p'); self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p')), 'g18p,g17p'); self.assertEqual(nsp.ios_gpus('g16p', g()), 'g16p')
+        self.assertEqual(nsp.ios_gpus('', g(), 'g19p'), 'none')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'g19p'), 'g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'applegpu_g19p'), 'applegpu_g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on'), 'g18p,g19p'), 'g18p,g19p')
+        self.assertEqual(nsp.ios_gpus('', g('on', gpu='g18p g17p'), 'g19p'), 'g19p')
+        self.assertEqual(nsp.ios_gpus('none', g('on'), 'g19p'), 'none')
+        self.assertEqual(nsp.ios_gpus('g17p', g('on'), 'g19p'), 'g17p')
+        for bad in ('none', 'g19p none', 'g19p;rm', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            with self.assertRaises(nsp.BuildError, msg=bad):
+                nsp.ios_gpus('', g('on'), bad)
+            with self.assertRaises(nsp.BuildError, msg=bad):
+                nsp.ios_gpus('', g(), bad)
+        self.assertEqual(nsp.parse_args(['--default-gpu', 'g19p']).default_gpu, 'g19p')
+        self.assertIsNone(nsp.parse_args([]).default_gpu)
 
     def test_old_chain_images_go_too(self):
         self.build(True)

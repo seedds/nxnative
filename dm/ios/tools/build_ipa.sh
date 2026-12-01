@@ -153,14 +153,16 @@ else TD=Gen/dm; program_tables; LJ=Gen/dm/launcher.json; fi
 # The pipeline archive made offline (dm/gfx/tools/pso_offline.py): the base of every shader pair and a pipeline per compute shader of the shader map, compiled here by metal-tt for each GPU architecture in DM_PSO_GPUS (comma-separated:
 # g18p = A19 / A19 Pro; another family's device has its own architecture, applegpu_g19p = the family after the A19 (its archive compiles with the current toolchain); none = no archive), so the device
 # does not build them on its first start (Breath of the Wild: 15,767 bases, 7-8 minutes on an iPhone 17 Pro Max).
-# Only the Metal 4 path reads it, which iOS turns on for a game whose profile sets pso_mtl4 on: the default is what the profile's pso_gpu key names (whitespace-separated architectures, joined for
-# pso_offline.py's --gpu), else g18p, and none for the games that do not set pso_mtl4 on (their app would carry it unread). It goes into the app as pso/ (main.m hands it to the host as
+# Only the Metal 4 path reads it, which iOS turns on for a game whose profile sets pso_mtl4 on: when DM_PSO_GPUS is unset, DM_PSO_DEFAULT_GPU overrides the default target GPU for pso_mtl4 on
+# profiles without enabling archives for pso_mtl4 off profiles, else the profile's pso_gpu key (whitespace-separated architectures, joined for pso_offline.py's --gpu), else g18p, and none for
+# games that do not set pso_mtl4 on (their app would carry it unread). It goes into the app as pso/ (main.m hands it to the host as
 # DM_PSO_BUNDLE), with the pulling vertex libraries the bases are made of. Each architecture adds about 650 MB to the app (Breath of the Wild; 220 MB in the IPA) and 4 minutes to the first build;
 # made again only when its inputs change (the libraries, the pairs, the profile's depth_mode, metal-tt)
 PSO=; P4=$("${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" pso_mtl4 off) || die "game profile $GD: pso_mtl4"; PG=$("${DM_PYTHON:-python3}" "$DM/games/game.py" "$GAME" pso_gpu '') || die "game profile $GD: pso_gpu"
 PGK=g18p; N=0; for w in $PG; do case $w in none) N=9; break ;; esac; case ${w#applegpu_} in '' | *[!A-Za-z0-9]*) N=9; break ;; esac; N=$((N+1)); done
 if [ "$P4" = on ] && [ "$PG" ]; then case $N in 1 | 2 | 3 | 4) PGK=$(echo "$PG" | tr -s ' \t' ',') ;; *) t "profile $GD: pso_gpu '$PG' is not 1-4 whitespace-separated GPU architectures (each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: without the key the archive defaults follow pso_mtl4) - taking g18p" ;; esac; fi
-if [ -n "${DM_PSO_GPUS+set}" ]; then GPUS=$DM_PSO_GPUS; elif [ "$P4" = on ]; then GPUS=$PGK; else GPUS=none; fi
+if [ -n "${DM_PSO_DEFAULT_GPU:-}" ]; then DGBAD=; case $DM_PSO_DEFAULT_GPU in *,|,*|*,,*|*[!A-Za-z0-9,_]*) DGBAD=1 ;; esac; IFS=, read -r -a _dg <<< "$DM_PSO_DEFAULT_GPU"; for w in "${_dg[@]}"; do case ${w#applegpu_} in g | g*[!A-Za-z0-9]*) DGBAD=1 ;; g*) ;; *) DGBAD=1 ;; esac; done; [ -z "$DGBAD" ] || die "DM_PSO_DEFAULT_GPU takes GPU architectures such as g19p or g18p,g19p: $DM_PSO_DEFAULT_GPU"; fi
+if [ -n "${DM_PSO_GPUS+set}" ]; then GPUS=$DM_PSO_GPUS; elif [ "$P4" = on ]; then GPUS=${DM_PSO_DEFAULT_GPU:-$PGK}; else GPUS=none; fi
 if [ "$GFXAPI" = nvn ] && [ -n "$GPUS" ] && [ "$GPUS" != none ] && [ -f "$GD/shader_pairs.tsv" ]; then
   PSO=$W/build/ios/pso/bundle
   # The prewarm lists' pipelines (the R rows' bases with a vertex layout and the M rows' task / mesh pipelines, which the archive above does not hold) go in beside it when there is a Mac

@@ -1153,14 +1153,15 @@ class Default(unittest.TestCase):
     def lines(self):
         lines = (REPO / 'dm/ios/tools/build_ipa.sh').read_text().splitlines()
         i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=; P4='))
-        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:i + 4])   # the P4 / pso_gpu reads, the key's shell guard and the GPUS chain
+        j = next(n for n in range(i, len(lines)) if lines[n].startswith('if [ "$GFXAPI" = nvn ]'))
+        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:j])   # the P4 / pso_gpu reads, the shell guards and the GPUS chain
 
     def gpus(self, profile, **env):
         with tempfile.TemporaryDirectory() as d:
             for k, v in profile.items(): Path(d, k).mkdir(); Path(d, k, 'game.tsv').write_text(v)
-            e = {k: v for k, v in os.environ.items() if k != 'DM_PSO_GPUS'}
+            e = {k: v for k, v in os.environ.items() if k not in ('DM_PSO_GPUS', 'DM_PSO_DEFAULT_GPU')}
             e.update(env, DM=str(REPO / 'dm'), DM_GAMES_DIR=d, GD=d)
-            return {gid: (r.stdout, r.stderr) for gid, r in
+            return {gid: (r.stdout, r.stderr, r.returncode) for gid, r in
                     ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$P4 $GPUS"'], env=dict(e, GAME=gid),
                                           capture_output=True, text=True)) for gid in profile)}
 
@@ -1183,6 +1184,19 @@ class Default(unittest.TestCase):
                          {k: v.split()[0] + ' g17p' for k, v in {k: p[0].strip() for k, p in r.items()}.items()})
         self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F000'][0].strip(), 'on none')
         self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), 'on')
+        dg = self.gpus(games, DM_PSO_DEFAULT_GPU='g19p')
+        self.assertEqual({k: p[0].strip() for k, p in dg.items()},
+                         {'0100000000F0F000': 'on g19p', '0100000000F0F001': 'off none', '0100000000F0F002': 'off none',
+                          '0100000000F0F003': 'on g19p', '0100000000F0F004': 'on g19p', '0100000000F0F005': 'on g19p',
+                          '0100000000F0F006': 'on g19p', '0100000000F0F007': 'off none'})
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='applegpu_g19p,g18p')['0100000000F0F000'][0].strip(), 'on applegpu_g19p,g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='')['0100000000F0F000'][0].strip(), 'on g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'on none')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='g17p', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'on g17p')
+        for bad in ('none', 'g19p none', 'g19p;id', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            out, _, rc = self.gpus({'0100000000F0F000': games['0100000000F0F000']}, DM_PSO_DEFAULT_GPU=bad)['0100000000F0F000']
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('DM_PSO_DEFAULT_GPU', out, bad)
 
     def test_nsp_defaults_follow_the_same_profile_gate(self):
         # Run the NSP script's actual choice block without extracting or building a game.
@@ -1193,13 +1207,24 @@ class Default(unittest.TestCase):
         block = script[script.index('def ios_gpus('):script.index('def ios_wants_pulling(')] + block   # the choice itself, which the shader step shares
         for p4, pg, expected in [('on', '', 'g18p'), ('on', 'g18p   applegpu_g19p', 'g18p,applegpu_g19p'),
                                  ('off', '', 'none'), ('off', 'g19p', 'none')]:
-            for explicit, setting in [('', ''), ('g17p', ''), ('none', ''), ('', 'g16p')]:
-                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting):
-                    scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting,
+            for explicit, setting, dgpu, dsetting in [
+                ('', '', '', ''), ('g17p', '', '', ''), ('none', '', '', ''), ('', 'g16p', '', ''),
+                ('', '', 'g19p', ''), ('', '', '', 'applegpu_g19p'), ('none', '', 'g19p', ''), ('g17p', '', 'g19p', ''),
+            ]:
+                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting, default_gpu=dgpu, default_setting=dsetting):
+                    scope = {'args': types.SimpleNamespace(gpu=explicit, default_gpu=dgpu), 'PSO_GPUS': setting, 'PSO_DEFAULT_GPU': dsetting,
                              'g': types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get),
                              're': re, 'BuildError': RuntimeError}
                     exec(block, scope)
-                    self.assertEqual(scope['gpus'], explicit or setting or expected)
+                    want = explicit or setting or ((dgpu or dsetting or expected) if p4 == 'on' else 'none')
+                    self.assertEqual(scope['gpus'], want)
+        for bad in ('none', 'g19p none', 'g19p;id'):
+            with self.subTest(bad_default_gpu=bad):
+                scope = {'args': types.SimpleNamespace(gpu='', default_gpu=bad), 'PSO_GPUS': '', 'PSO_DEFAULT_GPU': '',
+                         'g': types.SimpleNamespace(get={'pso_mtl4': 'on', 'pso_gpu': ''}.get),
+                         're': re, 'BuildError': RuntimeError}
+                with self.assertRaises(RuntimeError):
+                    exec(block, scope)
 
     def test_breath_of_the_wild(self):   # the profile that turns the Metal 4 path on: its app gets the archive
         r = subprocess.run([sys.executable, str(REPO / 'dm/games/game.py'), '01007EF00011E000', 'pso_mtl4', 'off'], capture_output=True, text=True)

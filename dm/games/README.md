@@ -257,6 +257,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Pokémon Brilliant Diamond](0100000011D90000/README.md) | `0100000011D90000` | 1.3.0 | 11.4.3 | Unity 2019.4.27f1 IL2CPP | NVN | 60 fps target |
 | [Pokémon FireRed Version](0100554023408000/README.md) | `0100554023408000` | 1.0.0 | 20.5.19 | Game Boy Advance emulator | NVN | — |
 | [Pokémon Friends](010008C01E742000/README.md) | `010008C01E742000` | 1.1.5 | 19.3.11 | Unity 2022.3.62f1 IL2CPP, FMOD | NVN | — |
+| [Pokémon LeafGreen Version](010034D02340E000/README.md) | `010034D02340E000` | 1.0.0 | 20.5.19 | Game Boy Advance emulator | NVN | — |
 | [Pokémon Legends: Arceus](01001F5010DFA000/README.md) | `01001F5010DFA000` | 1.1.1 | 11.4.0 | Game Freak's engine (between Sword's and Trinity) | NVN | — |
 | [Pokémon Legends: Z-A](0100F43008C44000/README.md) | `0100F43008C44000` | 2.0.2 | 19.3.11 | Game Freak's Trinity engine | NVN | — |
 | [Pokémon: Let's Go, Eevee!](0100187003A36000/README.md) | `0100187003A36000` | 1.0.2 | 5.4.151 | Game Freak's engine | NVN | [60 fps target on matching builds](0100187003A36000/README.md#frame-rate) |

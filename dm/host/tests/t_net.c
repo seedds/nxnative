@@ -109,7 +109,17 @@ int main(int argc, char **argv) {
     g_game_errno = 0; CHECK(h_sk_Recv(v, data, sizeof data, 0x80) == -1 && g_game_errno == 11, "an empty MSG_DONTWAIT receive leaves EAGAIN in the game's errno (gRPC reads errno itself)");
     g_game_errno = 115; CHECK(h_sk_GetLastError() == 115 && h_nsk_GetErrno() == 115 && dm_sk_errno() == 115, "GetLastError and GetLastErrno read the game's errno directly");
     h_nsk_SetErrno(4); CHECK(g_game_errno == 4 && t_skerr == 4 && h_sk_GetLastError() == 4, "SetLastErrno sets both the game's errno and the host copy");
-    g_game_errno = 0; CHECK(h_sk_GetHostEnt21("example.invalid") == NULL && g_game_errno == 100, "a pointer-returning failure sets the game's errno to Linux ENETDOWN 100");
+    // Name resolution through the entry points: numeric literals resolve without DNS in both modes; external DNS & cancel handles stay off in LAN mode
+    void *ai_res = NULL; struct { int32_t flags, family, type, protocol; uint32_t addrlen, pad; void *addr; char *canonname; void *next; } ai_num = {4, 2, 1, 6};
+    CHECK(h_sk_GetHostEnt21("127.0.0.1") != NULL, "numeric GetHostEntByName resolves in network mode");
+    CHECK(h_sk_GetAddrInfo("127.0.0.1", "8080", &ai_num, &ai_res) == 0 && ai_res, "numeric GetAddrInfo resolves in network mode");
+    h_sk_FreeAddrInfo(ai_res);
+    if (!online) {
+        g_game_errno = 0; CHECK(h_sk_GetHostEnt21("example.invalid") == NULL && g_game_errno == 100, "LAN external name failure sets Linux ENETDOWN 100");
+        g_game_errno = 0; CHECK(h_sk_RequestCancel() == 0 && g_game_errno == 100 && h_sk_Cancel(1) == -1 && g_game_errno == 100, "LAN cancel handles fail with Linux ENETDOWN 100");
+    } else {
+        CHECK(h_sk_GetAddrInfo("example.invalid", NULL, &ai_num, &ai_res) == 8 && !ai_res, "online AI_NUMERICHOST non-numeric fails EAI_NONAME without DNS");
+    }
     g_game_errno = 0; CHECK(h_sk_ResGet(NULL, 0) == -1 && g_game_errno == 100, "a resolver failure sets the game's errno to Linux ENETDOWN 100");
     unsigned long empty_ev = 0; g_game_errno = 0;
     CHECK(h_sk_EventFdRead(event, &empty_ev) == -1 && g_game_errno == 11, "an empty non-blocking EventFd read sets Linux EAGAIN 11 in network mode");

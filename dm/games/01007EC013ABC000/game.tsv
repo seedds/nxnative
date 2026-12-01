@@ -1,0 +1,27 @@
+# Spelunky 2 1.28.0, Nintendo SDK 13.3.0, NVN 55.15.
+title_id	01007EC013ABC000
+program_id	01007EC013ABC000
+name	Spelunky 2
+ipa	Spelunky2.ipa
+app_category	public.app-category.games
+
+build	v524288	1.28.0	main=389ea5c4c9736ed70e28bbc6174adaad	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v524288
+shader_versions	v524288
+
+modules	main sdk
+romfs_marker	.gitkeep
+zip_store	.metallib
+
+# 3 GiB for the measured 2.97 GiB heap and room for one 20 GiB address region.
+# The game's window selection needs the address region to start below +0x7f800000 within a 4 GiB range.
+mem_reserve	0x5F0000000
+mem_alias	0x510000000
+mem_alias_align	0x100000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x200000
+
+shader_groups	/=romfs
+shader_note	Spelunky 2 shaders
+depth_mode	zero

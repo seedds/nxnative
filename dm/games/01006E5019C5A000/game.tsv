@@ -33,6 +33,8 @@ stdalloc_cap	0x40000000
 # ---- NVN ----
 # Match the game's near plane for offline pipelines.
 depth_mode	zero
+# The shared Unity matcher finds vSyncCount and targetFrameRate from internal calls.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/Data/=data

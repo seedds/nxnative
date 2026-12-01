@@ -255,6 +255,7 @@ def header_one(g):
          f'#define DM_GAME_ROMFS_MARKER {q(g.get("romfs_marker"))}',
          f'#define DM_GAME_MEM_RESERVE {g.int("mem_reserve"):#x}ull',
          f'#define DM_GAME_MEM_ALIAS {g.int("mem_alias"):#x}ull',
+         f'#define DM_GAME_MEM_ALIAS_ALIGN {int(g.get("mem_alias_align", "0"), 0):#x}ull',
          f'#define DM_GAME_MEM_STACK {g.int("mem_stack"):#x}ull',
          f'#define DM_GAME_APP_POOL {g.int("app_pool"):#x}ull',
          f'#define DM_GAME_MEM_USED {int(g.get("mem_used", "0x4000000"), 0):#x}ull',   # used memory reported beside the heap (hle_svc.c GetInfo UsedMemorySize)

@@ -110,6 +110,19 @@ def kind(m):   # a short name for what a module is: its NintendoSDK component, G
     return areas.most_common(1)[0][0] if areas else '?'
 
 
+def _read_exact(f, n):
+    """Read up to n bytes from an unbuffered binary stream, looping on short reads."""
+    if n <= 0: return b''
+    first = f.read(n)
+    if not first or len(first) == n: return first
+    out = bytearray(first)
+    while len(out) < n:
+        chunk = f.read(n - len(out))
+        if not chunk: break
+        out += chunk
+    return bytes(out)
+
+
 def _romfs_entries(romfs):   # (path, size, first 32 bytes, own) of every RomFS file: from a manifest or RomFS folder; own is False on sibling-program rows of a multi-program NUP manifest
     romfs = Path(romfs)
     if romfs.is_file() and not is_image(romfs):
@@ -118,12 +131,13 @@ def _romfs_entries(romfs):   # (path, size, first 32 bytes, own) of every RomFS 
             path, size, head, *scope = line.split('\t')
             yield path, int(size), bytes.fromhex(head), not (scope and scope[0])
         return
-    for d, _, names in os.walk(romfs):
-        for n in names:
-            if os.fsencode(n) in ARTIFACTS: continue
-            p = Path(d) / n
-            with open(p, 'rb') as f: head = f.read(32)
-            yield '/' + str(p.relative_to(romfs)), p.stat().st_size, head, True
+    with reuse_descriptors([str(romfs)]):
+        for d, _, names in os.walk(romfs):
+            for n in names:
+                if os.fsencode(n) in ARTIFACTS: continue
+                p = Path(d) / n
+                with open(p, 'rb', buffering=0) as f: head = _read_exact(f, 32)
+                yield '/' + str(p.relative_to(romfs)), p.stat().st_size, head, True
 
 
 def romfs_files(romfs):   # (path, size, first 32 bytes) of every RomFS file: from nx_extract's manifest, or read from a RomFS folder
@@ -421,19 +435,19 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
             for d, _, names in os.walk(root):
                 for n in names:
                     path = os.path.join(d, n)
-                    with open(path, 'rb') as f:
-                        head = f.read(0x20)
+                    with open(path, 'rb', buffering=0) as f:
+                        head = _read_exact(f, 0x20)
                         if d == str(root) and n == '0A' and head.startswith(visual_concepts.INDEX): vc_stores = True
                         if n.endswith('.trpfs'):
                             trinity += head[:8] == b'ONEPACK\0'
                         elif n.endswith('.pkz') and head[:4] == b'pkzl' and len(head) >= 0x1c:
                             cnt, eo, nl = struct.unpack_from('<III', head, 0x10)
                             f.seek(eo + 0x20 * cnt)
-                            oodle_pkz += b'OodleKraken\0' in f.read(nl)
+                            oodle_pkz += b'OodleKraken\0' in _read_exact(f, nl)
                         elif n.endswith('.gfpak') and head[:8] == b'GFLXPACK' and len(head) >= 0x20:
                             cnt, _, tab = struct.unpack_from('<IIQ', head, 0x10)
                             f.seek(tab)
-                            t = f.read(0x18 * cnt)   # the file table: 0x18 bytes per file, u16 compression at +2 (shader_split.py gfpak_members)
+                            t = _read_exact(f, 0x18 * cnt)   # the file table: 0x18 bytes per file, u16 compression at +2 (shader_split.py gfpak_members)
                             oodle_gfpak += any(struct.unpack_from('<H', t, 0x18 * i + 2)[0] == 3 for i in range(len(t) // 0x18))
                         elif n.endswith('.forge') and len(head) >= 13 and forge.is_forge(head):
                             version = forge.version(head)
@@ -441,7 +455,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                         elif n.endswith('.pak'):
                             has_pak = True
                         if head[:4] == UE3_TAG:
-                            if len(head) == 0x20: head += f.read(0x1000 - len(head))
+                            if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
                             oodle_ue3 += ue3_oodle_package(head)
                     if n.lower().endswith('.dat'):
                         oodle_ttdat += ttdat.needs_oodle(path)

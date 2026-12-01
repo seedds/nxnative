@@ -113,6 +113,26 @@ static int same_3d(id<MTLTexture> m, unsigned level, unsigned x, unsigned y, uns
     if (!want) { for (size_t i = 0; i < bytes; i++) if (got[i]) return 0; return 1; }
     return memcmp(got, want, bytes) == 0;
 }
+static uint64_t live_columns(void) {
+    pthread_mutex_lock(&g_sp_mu);
+    uint64_t n = g_sp16_live;
+    pthread_mutex_unlock(&g_sp_mu);
+    return n;
+}
+static void test_column_fence(void) {
+    uint32_t retired = UINT32_MAX, other = UINT32_MAX;
+    pthread_mutex_lock(&g_sp_mu);
+    int allocated = sp16_slot(&retired);
+    if (allocated) sp16_slot_free(retired);
+    int got_other = allocated && sp16_slot(&other);
+    int still_pending = 0;
+    for (size_t i = 0; i < g_sp16_nlate; i++)
+        if (g_sp16_late[i].slot == retired && g_sp16_late[i].fence > atomic_load(&g_done)) still_pending = 1;
+    if (got_other) sp16_slot_free(other);
+    pthread_mutex_unlock(&g_sp_mu);
+    CHECK("a column is not reused before its retirement fence", got_other && retired != other && still_pending);
+    mtl_sub_begin(); finish();
+}
 // 3D placement sparse textures (MTLSparsePageSize16, slab-column refcounting, sibling-quadrant zeroing, partial unmap zeroing, full unmap reclamation, in-place rewrite, and BC1/BC6H volumes)
 static void test_sparse_3d(uint8_t *phys) {
     const uint64_t TILE = 0x10000;
@@ -217,8 +237,8 @@ static void test_sparse_3d(uint8_t *phys) {
         }
         if (v == 1) {   // Finalize path (deferred release drops NvPkg -> NvSparse dealloc once the next submission completes)
             mtl_sub_begin(); finish();
-            defer_drain();
-            CHECK("3D BC Finalize releases slab-column", g_sp16_live == live3_0);
+            defer_drain_wait();
+            CHECK("3D BC Finalize releases slab-column", live_columns() == live3_0);
             map_at(vols[v].vo + tidx * TILE, TILE, 0, 0);
         }
         free(lin); free(swz);
@@ -235,6 +255,7 @@ int main(void) { @autoreleasepool {
     pb = (pool_builder_t){.size = DM_GAME_APP_POOL + (8ull << 30), .flags = NVN_MEMORY_POOL_FLAGS_VIRTUAL};
     CHECK("sparse pool", h_nvnMemoryPoolInitialize((NVNmemoryPool *)&g_sparse, (const NVNmemoryPoolBuilder *)&pb));
     buffer_upload(phys);
+    test_column_fence();
     test_sparse_3d(phys);
     NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb); h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, W); h_nvnTextureBuilderSetHeight(&tb, W);
     h_nvnTextureBuilderSetLevels(&tb, LEVELS); h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE); h_nvnTextureBuilderSetStorage(&tb, (const NVNmemoryPool *)&g_sparse, 0);
@@ -368,7 +389,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); clear_tex(&pc); finish();
         map_at(sv, TILE, 0, 0);
         h_nvnTextureFinalize(&sgx);
-        mtl_sub_begin(); finish(); defer_drain();
+        mtl_sub_begin(); finish(); defer_drain_wait();
         map_at((1ull << 30) + 4 * TILE, TILE, po, 1);
         (void)resolve(&gx);
         CHECK("large sparse texture reads pixels written into small staging sparse texture", same_tile(g, 4 * TW, 0, TW, TW, wp));
@@ -388,7 +409,7 @@ int main(void) { @autoreleasepool {
         mtl_sub_begin(); clear_tex(&pc2); finish();
         map_at(sv2, TILE, 0, 0);
         h_nvnTextureFinalize(&srgb_tx); h_nvnTextureFinalize(&base_tx);
-        mtl_sub_begin(); finish(); defer_drain();
+        mtl_sub_begin(); finish(); defer_drain_wait();
         map_at((1ull << 30) + 6 * TILE, TILE, po2, 1);
         (void)resolve(&gx);
         CHECK("large sparse texture reads pixels written through sRGB view of placement sparse texture", same_tile(g, 6 * TW, 0, TW, TW, wp));

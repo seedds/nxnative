@@ -9,10 +9,9 @@
 #include <unistd.h>
 #include <limits.h>
 #include <dlfcn.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 #include "hle.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
+#include "host_image.h"
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
 #endif
@@ -401,7 +400,7 @@ static const char *force_entry_label(const hle_force_ent *e) {
     return "?";
 }
 static int force_build(int abort_on_error) {
-    unsigned long sz = 0; g_force = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &sz);
+    unsigned long sz = 0; g_force = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &sz);
     if (g_force && sz % sizeof *g_force) {
         if (abort_on_error) die("forced takeover section size %lu is not a multiple of entry size %zu", sz, sizeof *g_force);
         LOG("forced takeover section size %lu is not a multiple of entry size %zu", sz, sizeof *g_force);
@@ -1035,7 +1034,7 @@ static void remap_at(module_t *m, vm_address_t to, const void *from, unsigned lo
 }
 // The image the module sections are read from (front.h dm_set_game_image_header). getsectiondata takes any loaded image's header and applies its slide
 #include "front.h"
-static const struct mach_header_64 *g_game_image = &_mh_execute_header;
+static const struct mach_header_64 *g_game_image = DM_HOST_IMAGE;
 void dm_set_game_image_header(const void *mh) { g_game_image = mh; }
 #define IMAGE_MH g_game_image
 // The NRO modules (loader.c "NRO modules") are packed instead of getting sections of their own: a Mach-O file has at most 255 sections, and Super Smash Bros. Ultimate's 98 NROs would

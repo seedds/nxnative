@@ -5711,7 +5711,11 @@ static _Atomic uint64_t g_sp_gpu_n;
 static NvSparse *sparse_gpu_of(id have) {
     if (!have || !atomic_load_explicit(&g_sp_gpu_n, memory_order_relaxed)) return nil;
     id root = have;
-    while (obj_is_tex(root) && ((id<MTLTexture>)root).parentTexture) root = ((id<MTLTexture>)root).parentTexture;
+    while (obj_is_tex(root)) {
+        id<MTLTexture> parent = ((id<MTLTexture>)root).parentTexture;
+        if (!parent) break;
+        root = parent;
+    }
     return objc_getAssociatedObject(root, &g_sp_key);
 }
 // A GPU-written placement sparse texture (or an sRGB/linear view over one) follows the game's mappings when resolved again (tex_mtl_)

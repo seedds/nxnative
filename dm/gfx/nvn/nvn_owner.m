@@ -587,6 +587,13 @@ static os_unfair_lock g_prog_desc_lk = OS_UNFAIR_LOCK_INIT;
 static const prog_t k_prog_empty = {.magic = MAGIC('P', 'R', 'O', 'G')};
 static const prog_t k_prog_zero;
 static inline unsigned prog_desc_slot(uint64_t serial) { return (unsigned)((serial * 0x9E3779B97F4A7C15ull) >> 52); }
+static int prog_desc_equal(const prog_t *a, const prog_t *b) {
+    if (a->magic != b->magic || a->nstage != b->nstage || a->depth != b->depth || a->serial != b->serial) return 0;
+    for (size_t i = 0; i < sizeof a->sd / sizeof a->sd[0]; i++) {
+        if (a->sd[i].data != b->sd[i].data || a->sd[i].control != b->sd[i].control) return 0;
+    }
+    return 1;
+}
 static prog_t *prog_slab_alloc_locked(const prog_t *src) {
     if (g_prog_slab_used >= PROG_SLAB_N) {
         prog_slab *s = calloc(1, sizeof *s);
@@ -601,8 +608,8 @@ const prog_t *own_prog_record(const prog_t *p) {
     if (!p) return NULL;
     uint64_t ser = p->serial;
     if (!ser) {
-        if (!memcmp(p, &k_prog_empty, sizeof *p)) return &k_prog_empty;
-        if (!memcmp(p, &k_prog_zero, sizeof *p)) return &k_prog_zero;
+        if (prog_desc_equal(p, &k_prog_empty)) return &k_prog_empty;
+        if (prog_desc_equal(p, &k_prog_zero)) return &k_prog_zero;
         os_unfair_lock_lock(&g_prog_desc_lk);
         const prog_t *copy = prog_slab_alloc_locked(p);
         os_unfair_lock_unlock(&g_prog_desc_lk);
@@ -614,7 +621,7 @@ const prog_t *own_prog_record(const prog_t *p) {
     os_unfair_lock_lock(&g_prog_desc_lk);
     const prog_t *have = nvn_hm_get(&g_prog_desc, &ser);
     if (have) {
-        if (!memcmp(have, p, sizeof *p)) {
+        if (prog_desc_equal(have, p)) {
             atomic_store_explicit(&g_prog_desc_cache[slot], (uintptr_t)have, memory_order_release);
             os_unfair_lock_unlock(&g_prog_desc_lk);
             return have;

@@ -1710,7 +1710,10 @@ def packed_romfs(repo, game, app):
     dst = game / 'RomFS.defaults.img'
     stamp = dst.with_suffix('.key')
     source_id = romfs_image.file_identity(source)
-    inputs = fingerprint(source_id, ('files', [rules, Path(adapter.__file__), Path(romfs_image.__file__)]))
+    adapter_src = adapter.__file__
+    if adapter_src is None:
+        raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
+    inputs = fingerprint(source_id, ('files', [rules, Path(adapter_src), Path(romfs_image.__file__)]))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
     try:

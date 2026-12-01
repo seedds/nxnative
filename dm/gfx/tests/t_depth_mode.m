@@ -219,8 +219,8 @@ int main(void) { @autoreleasepool {
     NSString *key = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x",
                      hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]];
     for (NSString *ext in @[@"json", @"metallib"]) {
-        NSString *src = [dir stringByAppendingPathComponent:[@"depth-vs" stringByAppendingPathExtension:ext]];
-        NSString *dst = [dir stringByAppendingPathComponent:[[key stringByAppendingString:@"_b"] stringByAppendingPathExtension:ext]];
+        NSString *src = [dir stringByAppendingPathComponent:[@"depth-vs." stringByAppendingString:ext]];
+        NSString *dst = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_b.%@", key, ext]];
         EXPECT("program fixture alias copied", 1, [NSFileManager.defaultManager copyItemAtPath:src toPath:dst error:nil]);
     }
     g_shmap = [@{key: @"vertex"} mutableCopy];

@@ -50,7 +50,7 @@
 #    (record layout or shader bindings changed: nvn_replay exits 2) is an ERROR asking for a new capture. report.json: games.<id>.replay = {"capture": {frame, tree, chain, noise_px, date},
 #    "baseline" / "candidate": {"exit", "secs", "busy", "red", "replays": [{"digest" (16 hex), "same", "pixels", "largest", "box"}]}}; capture: games.<id>.capture.
 # 3. Baselines: `baseline` records the runs of a revision in <NSP folder>/<id>-work/regress/baselines/<commit>/; `check` compares with the one of the baseline revision and records it first when there is none.
-#    A baseline of a route with screenshots takes at least two runs, so its screenshots' noise is measured (smoke_diff widens the tolerances by it); `check` adds a run to a stored one that has only one.
+#    A baseline of a route with screenshots takes at least two runs, so its screenshots' noise is measured (smoke_diff widens the tolerances by it; runs whose window was covered are left out); `check` adds a run to a stored one that has only one.
 #
 # report.json (beside report.md, in --out, default <root>/reports/<date-time>-<command>/):
 #   {"schema": "nxnative-regress/1", "command", "mode": "quick"|"full", "status", "exit", "started", "secs", "machine": {model, gpu, macos, xcode},
@@ -60,7 +60,7 @@
 #                 "newly_passing": [key],
 #                 "changed": {"msl", "reflection", "variants", "shaders", "keys": [key, at most 200]}, "added": n, "removed": n,
 #                 "interface": {"baseline": n, "candidate": n, "new": [PAIR], "known": [PAIR, at most 50]}},
-#       "smoke": {"route": {...}, "baseline": [RUN], "candidate": [RUN], "diff": {"new_red": [{"text", "count"}], "missing_libs": [baseline, candidate median per run], "shots": {<s>: {"dhash_bits", "rgb_diff", "baseline_noise", "baseline_noise_bits"}},
+#       "smoke": {"route": {...}, "baseline": [RUN], "candidate": [RUN], "diff": {"new_red": [{"text", "count"}], "missing_libs": [baseline, candidate median per run], "shots": {<s>: {"dhash_bits", "rgb_diff", "baseline_noise", "baseline_noise_bits", "baseline_pairs": [{"runs": [n, n], "dhash_bits", "rgb_diff"}]}},
 #                 "fps_p50_change_pct", "frame_p99_change_pct", "peak_footprint_change_pct", "prepare_change_s", "prebuild_change_s"}}}}}
 #   BUILD = {"key", "chain", "inputs", "total", "ok", "failed", "secs" (the build's time, 0 when reused), "failed_by_status": {status: n}}
 #   PAIR = {"vs", "entry", "ps", "missing": [locnN], "type": ["locnN vs-type/ps-type"]}
@@ -70,7 +70,7 @@
 #          "pipeline": {"depth_profile": "gl"|"zero", "depth_runtime": ["gl"|"zero"], "stamp_mismatch": bool} (NVN only; no depth observation = [])}
 #   status per game, worst first: ERROR (the harness could not check it), NEW-FAIL (something that worked in the baseline fails: a shader, a shader that builds but lost more than in the
 #   baseline (a deleted bindless access, extra entry points: shader_regressions.losses), the interface check, a crash, a hang, the frame not reached), REGRESSION (new [RED] lines, a screenshot beyond the tolerance, frame time, memory or prepare time worse beyond it), CHANGED (MSL or numbers differ, nothing worse),
-#   PASS. "known" lists failures the baseline has too, and limits the baseline sets (a screenshot whose own runs are too far apart); they do not fail the check.
+#   PASS. "known" lists failures the baseline has too, and limits the baseline sets (a screenshot limit its own runs widen, naming those runs); they do not fail the check.
 # Exit status: 0 = no regression, 1 = a regression (NEW-FAIL or REGRESSION) in some game, 2 = a harness error (and no regression found).
 import argparse, collections, concurrent.futures as cf, contextlib, ctypes, datetime, fcntl, hashlib, importlib.util, json, math, os, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 from pathlib import Path
@@ -1492,18 +1492,28 @@ def smoke_diff(base, cand, route):
     if b and c and c > b * TOL['prebuild_x'] and c - b > TOL['prebuild_s']: regress.append(f'prebuild {b:g} → {c:g} s')
     d['shots'] = {}
     for t in sorted({t for r in cand for t in r.get('shots', {})}, key=float):
-        bs = [r['shots'][t] for r in base if t in r.get('shots', {})]; cs = [r['shots'][t] for r in cand if t in r.get('shots', {})]
+        bs = [(i, r['shots'][t]) for i, r in enumerate(base) if t in r.get('shots', {})]; cs = [r['shots'][t] for r in cand if t in r.get('shots', {})]
         if not bs or not cs: continue
         # The baseline's noise: the largest distance between its own screenshots, in RGB and in dHash bits (GitHub issue #3513: a scene that moves from run to run). Each clause's
-        # main limit widens to twice it, the dHash one to at most dhash_bits_max; the guards stay at half the fixed limits. A baseline whose own runs are more than half the cap
-        # apart, so that twice that passes it, is noted as known
-        pairs = [shot_distance(x, y) for i, x in enumerate(bs) for y in bs[i + 1:]]
-        noise, noise_bits = max([v[1] for v in pairs] or [0]), max([v[0] for v in pairs] or [0])
-        nearest = [(min((shot_distance(x, y) for x in bs), key=lambda v: v[1]), y) for y in cs]
+        # main limit widens to twice it, the dHash one to at most dhash_bits_max; the guards stay at half the fixed limits. A run whose window was covered is left out: a covered
+        # window's display link fires about once a second, so its picture at t s lags the route, and it would widen the limits with that disturbance, not the route's noise.
+        # A limit the noise widens is noted as known with the two runs that set it, so a disturbance the harness cannot see (a run whose inputs landed a frame early) is named,
+        # not silent: with two runs one pair sets the noise, and the stored baseline keeps it until the baseline is recorded again
+        quiet = [(i, x) for i, x in bs if not base[i].get('covered')]
+        pairs = [(shot_distance(x, y), i, j) for k, (i, x) in enumerate(quiet) for j, y in quiet[k + 1:]]
+        by_bits, by_rgb = max(pairs, key=lambda v: v[0][0], default=None), max(pairs, key=lambda v: v[0][1], default=None)
+        noise, noise_bits = by_rgb[0][1] if by_rgb else 0, by_bits[0][0] if by_bits else 0
+        nearest = [(min((shot_distance(x, y) for _, x in bs), key=lambda v: v[1]), y) for y in cs]
         (bits, diff), shot = max(nearest, key=lambda v: v[0][1])
-        d['shots'][t] = {'dhash_bits': bits, 'rgb_diff': diff, 'baseline_noise': noise, 'baseline_noise_bits': noise_bits, 'dhash': shot['dhash']}
+        d['shots'][t] = {'dhash_bits': bits, 'rgb_diff': diff, 'baseline_noise': noise, 'baseline_noise_bits': noise_bits, 'dhash': shot['dhash'],
+                         'baseline_pairs': [{'runs': [i + 1, j + 1], 'dhash_bits': v[0], 'rgb_diff': v[1]} for v, i, j in pairs]}
         rgb_tol, bits_tol = max(TOL['rgb_diff'], 2 * noise), min(max(TOL['dhash_bits'], 2 * noise_bits), TOL['dhash_bits_max'])
-        if 2 * noise_bits > TOL['dhash_bits_max']: known.append(f"screenshot at {t} s: the baseline's own runs are {noise_bits} dHash bits apart: its limit stops at {TOL['dhash_bits_max']} bits, not {2 * noise_bits}")
+        runs = lambda p: f"baseline runs {p[1] + 1} and {p[2] + 1}" + (f" ({', '.join(Path(base[i]['dir']).name for i in p[1:])})" if all(base[i].get('dir') for i in p[1:]) else '')
+        wb = f"{bits_tol} dHash bits" + (f" (the cap, not {2 * noise_bits})" if 2 * noise_bits > TOL['dhash_bits_max'] else '') if bits_tol > TOL['dhash_bits'] else None
+        wr = f"RGB {rgb_tol:g}" if rgb_tol > TOL['rgb_diff'] else None
+        if wb and wr and by_bits[1:] == by_rgb[1:]: wide = [f"{runs(by_bits)} are {noise_bits} dHash bits and RGB {noise:g} apart, which widens its limits to {wb} and {wr}"]
+        else: wide = ([f"{runs(by_bits)} are {noise_bits} dHash bits apart, which widens its dHash limit to {wb}"] if wb else []) + ([f"{runs(by_rgb)} are RGB {noise:g} apart, which widens its RGB limit to {wr}"] if wr else [])
+        if wide: known.append(f"screenshot at {t} s: " + '; '.join(wide) + ' (if one of those runs was disturbed, record the baseline again)')
         if diff > rgb_tol and bits > TOL['dhash_bits'] // 2 or bits > bits_tol and diff > TOL['rgb_diff'] / 2: regress.append(f'screenshot at {t} s differs (dHash {bits} bits, RGB {diff})')
         elif diff > TOL['rgb_diff'] / 2: changed.append(f'screenshot at {t} s moved (RGB {diff})')
     return {'NEW-FAIL': newfail, 'REGRESSION': regress, 'CHANGED': changed}, known, d

@@ -485,7 +485,7 @@ class Regress(unittest.TestCase):
         far = run('fffffffffffff000', 0xff)   # 28 bits and RGB 203 from its nearest baseline run, b: past the widened RGB limit (72)
         lv, known, d = regress.smoke_diff([a, b], [far], route)
         self.assertTrue(any('screenshot' in x for x in lv['REGRESSION']), lv)
-        self.assertTrue(any('24 dHash bits apart' in x for x in known), known)   # twice the noise is past the 24-bit cap: noted
+        self.assertTrue(any('24 dHash bits (the cap, not 48)' in x for x in known), known)   # twice the noise is past the 24-bit cap: noted
         capped = run('ffffffffffffff00', 0x10 + 60)   # 32 bits and RGB 24 from b: within twice the noise in bits (48), past the 24-bit cap
         self.assertTrue(any('screenshot' in x for x in regress.smoke_diff([a, b], [capped], route)[0]['REGRESSION']))
         dim = run('0000000000000000', 0x10 + 30)   # a baseline whose runs differ in brightness only: RGB noise 30, no bits
@@ -494,6 +494,35 @@ class Regress(unittest.TestCase):
         same = run('0000000000000000', 0x10)
         lv, _, _ = regress.smoke_diff([a, b], [same], route)
         self.assertFalse(lv['REGRESSION'] or lv['CHANGED'], lv)
+
+    def test_screenshot_noise_skips_covered_runs_and_names_its_runs(self):   # review of the #3513 fix: one disturbed baseline run must not widen a route's limits silently
+        route = {'reach': None}
+        def run(dhash, rgb, n, **kw): return {'exit': None, 'max_frame': 500, 'dir': f'/w/runs/20261201-1200{n}0-baseline-full-{n}', 'shots': {'45': {'dhash': dhash, 'rgb16': f'{rgb:02x}' * 768}}, **kw}
+        a, b = run('0000000000000000', 0x10, 1), run('ffffff0000000000', 0x10 + 36, 2)   # 24 bits and RGB 36 apart
+        near = run('00000000000fffff', 0x10 + 10, 9)   # 20 bits and RGB 10 from a: within twice that noise, past the fixed limits
+        lv, known, d = regress.smoke_diff([a, b], [near], route)
+        self.assertFalse(lv['REGRESSION'], lv)
+        self.assertEqual(d['shots']['45']['baseline_pairs'], [{'runs': [1, 2], 'dhash_bits': 24, 'rgb_diff': 36.0}])
+        self.assertEqual(known, ['screenshot at 45 s: baseline runs 1 and 2 (20261201-120010-baseline-full-1, 20261201-120020-baseline-full-2) are 24 dHash bits and RGB 36 apart,'
+                                 ' which widens its limits to 24 dHash bits (the cap, not 48) and RGB 72 (if one of those runs was disturbed, record the baseline again)'])
+        covered = dict(b, covered=3)   # the same picture from a run whose window was covered: it lags the route, so it is no measure of the noise
+        lv, known, d = regress.smoke_diff([a, covered], [near], route)
+        self.assertTrue(any('screenshot' in x for x in lv['REGRESSION']), lv)   # the fixed 12 bits and RGB 12 hold
+        self.assertEqual((d['shots']['45']['baseline_noise_bits'], d['shots']['45']['baseline_noise'], d['shots']['45']['baseline_pairs']), (0, 0, []))
+        self.assertFalse(known, known)
+        c = run('0000000000000003', 0x10 + 2, 3)   # a third, quiet run: the noise comes from runs 1 and 3 only
+        lv, known, d = regress.smoke_diff([a, covered, c], [near], route)
+        self.assertEqual(d['shots']['45']['baseline_pairs'], [{'runs': [1, 3], 'dhash_bits': 2, 'rgb_diff': 2.0}])
+        self.assertTrue(lv['REGRESSION'], lv); self.assertFalse(known, known)
+        bright = run('0000000000000000', 0x10 + 9, 2)   # 9 RGB apart and no bits: only the RGB limit widens
+        self.assertEqual(regress.smoke_diff([dict(a, dir=None), dict(bright, dir=None)], [near], route)[1],
+                         ['screenshot at 45 s: baseline runs 1 and 2 are RGB 9 apart, which widens its RGB limit to RGB 18 (if one of those runs was disturbed, record the baseline again)'])
+        quiet = run('000000000000001f', 0x10 + 4, 2)   # 5 bits and RGB 4 apart, a quiet route: twice that stays under the fixed limits, so nothing widens and nothing is noted
+        lv, known, d = regress.smoke_diff([a, quiet], [run('000000000000003f', 0x10 + 3, 9)], route)
+        self.assertFalse(lv['REGRESSION'] or known, (lv, known))
+        self.assertEqual(d['shots']['45']['baseline_noise_bits'], 5)
+        nodir = {k: v for k, v in b.items() if k != 'dir'}   # runs without a folder (an older stored baseline) are named by number only
+        self.assertIn('baseline runs 1 and 2 are 24 dHash bits and RGB 36 apart', regress.smoke_diff([dict(a, dir=None), nodir], [near], route)[1][0])
 
     def test_shot_noise_runs(self):
         self.assertEqual(regress.shot_noise_runs({'secs': 90.0, 'quick': 60.0, 'shots': [45.0]}, False), 2)

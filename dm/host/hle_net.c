@@ -131,8 +131,8 @@ static uint64_t g_sk_generation;
 static uint16_t g_sk_ephemeral = 49152;
 static pthread_mutex_t g_efd_m = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_efd_c = PTHREAD_COND_INITIALIZER;
-static int sk_used(int fd) { return fd >= 0 && fd < EFD_MAX && g_efd[fd].used; }   // with g_efd_m held
-static int efd_used(int fd) { return sk_used(fd) && g_efd[fd].used == SK_EFD; }
+static int sk_kind_locked(int fd) { return fd >= 0 && fd < EFD_MAX ? g_efd[fd].used : 0; }
+static int efd_used(int fd) { return sk_kind_locked(fd) == SK_EFD; }
 static int sk_new_locked(int kind) {
     for (int i = 0; i < EFD_MAX; i++) if (!g_efd[i].used) {
         memset(&g_efd[i], 0, sizeof g_efd[i]); g_efd[i].used = kind; g_efd[i].generation = ++g_sk_generation;
@@ -140,7 +140,7 @@ static int sk_new_locked(int kind) {
     }
     return -24;   // EMFILE
 }
-static int sk_udp_locked(int fd) { return sk_used(fd) && g_efd[fd].used == SK_UDP; }
+static int sk_udp_locked(int fd) { return sk_kind_locked(fd) == SK_UDP; }
 static int efd_create(uint64_t v, int flags) {
     dm_host_mutex_lock(&g_efd_m); int fd = sk_new_locked(SK_EFD);
     if (fd >= 0) { g_efd[fd].count = v; g_efd[fd].flags = flags; }
@@ -154,7 +154,7 @@ int dm_sk_socket(int family, int type, int protocol) {
 int dm_sk_close(int fd) {
     if (sk_net(fd)) return dm_net_close(fd);
     dm_host_mutex_lock(&g_efd_m);
-    if (!sk_used(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
+    if (!sk_kind_locked(fd)) { pthread_mutex_unlock(&g_efd_m); return sk_fail(); }
     sk_packet *p = g_efd[fd].head;
     while (p) { sk_packet *next = p->next; free(p); p = next; }
     g_efd[fd].head = g_efd[fd].tail = NULL; g_efd[fd].used = 0; pthread_cond_broadcast(&g_efd_c);
@@ -248,7 +248,7 @@ int dm_sk_shutdown(int fd, int how) {
 int dm_sk_fcntl(int fd, int cmd, int value) {
     if (sk_net(fd)) return dm_net_fcntl(fd, cmd, value);
     dm_host_mutex_lock(&g_efd_m); int r = 0, err = 0;
-    if (!sk_used(fd)) err = SK_EBADF;
+    if (!sk_kind_locked(fd)) err = SK_EBADF;
     else if (cmd == 1) r = g_efd[fd].fdflags;
     else if (cmd == 2) g_efd[fd].fdflags = value & 1;
     else if (cmd == 3) r = g_efd[fd].used == SK_EFD ? (g_efd[fd].flags & 6 ? SK_NONBLOCK : 0) : g_efd[fd].flags;
@@ -387,7 +387,7 @@ static int efd_ready(sk_pollfd *p, uint64_t n, uint64_t open, const uint64_t gen
     for (uint64_t i = 0; i < n; i++) {
         p[i].revents = 0; int fd = p[i].fd;
         if (fd < 0 || fd >= EFD_MAX || !(open >> fd & 1)) continue;
-        if (!sk_used(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
+        if (!sk_kind_locked(fd) || g_efd[fd].generation != generation[fd]) { p[i].revents = SK_POLLNVAL; ready++; continue; }
         if (g_efd[fd].used == SK_EFD ? g_efd[fd].count != 0 : (g_efd[fd].head != NULL || g_efd[fd].shut_read)) p[i].revents |= p[i].events & (SK_POLLIN | SK_POLLRDNORM);
         if (g_efd[fd].used == SK_EFD || !g_efd[fd].shut_write) p[i].revents |= p[i].events & (SK_POLLOUT | SK_POLLWRNORM);
         if (p[i].revents) ready++;
@@ -409,7 +409,7 @@ static int sk_poll_local(void *fds, uint64_t n, int ms) {
     sk_pollfd *p = fds; uint64_t open = 0, generation[EFD_MAX] = {0};
     if (!p && n) return sk_error(SK_EINVAL);
     dm_host_mutex_lock(&g_efd_m);
-    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_used(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
+    for (uint64_t i = 0; i < n; i++) if (p[i].fd >= 0 && sk_kind_locked(p[i].fd)) { open |= 1ull << p[i].fd; generation[p[i].fd] = g_efd[p[i].fd].generation; }
     for (uint64_t i = 0; i < n; i++) p[i].revents = 0;
     if (!open) { pthread_mutex_unlock(&g_efd_m); return sk_idle(ms); }
     // Periodically return from an endless wait, as before, so guest garbage collection/shutdown can observe a thread outside the host hook.

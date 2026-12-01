@@ -223,7 +223,8 @@ int main(int argc, char **argv) {
     int c = h_sk_Socket(2, 1, 0);
     CHECK(h_sk_Connect(c, la, 16) == 0, "a blocking connect completes");
     n = sizeof from; int s = h_sk_Accept(l, from, &n);
-    CHECK(s >= DM_NET_FD_BASE && n == 16 && from[1] == 2 && from[4] == 127, "Accept reports the peer in Horizon's layout");
+    assert(dm_net_owns(s));   // the urgent-data check indexes an fd_set with this descriptor
+    CHECK(n == 16 && from[1] == 2 && from[4] == 127, "Accept reports the peer in Horizon's layout");
     len = sizeof value; CHECK(h_sk_GetSockOpt(s, 0xffff, 0x1008, &value, &len) == 0 && value == 1, "SO_TYPE is SOCK_STREAM 1");
     CHECK(h_sk_SetSockOpt(c, 6, 1, &one, sizeof one) == 0, "TCP_NODELAY at IPPROTO_TCP (6)");
     CHECK(h_sk_Send(c, "hello", 5, 0) == 5, "TCP send");

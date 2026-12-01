@@ -587,6 +587,11 @@ typedef union {
     unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))];
 } net_pktinfo;
 
+static inline ssize_t net_recv_nowait(int fd, void *buf, size_t len, int flags) {
+    // clang-tidy treats recv as blocking even with MSG_DONTWAIT.
+    return recv(fd, buf, len, flags | MSG_DONTWAIT);   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): MSG_DONTWAIT makes this receive nonblocking
+}
+
 // LAN-mode UDP admission: peek source + IP_PKTINFO before copying into guest memory; drop ineligible datagrams.
 // Returns 0 when an eligible datagram heads the queue, -1 at read-shutdown EOF, else a Darwin errno.
 static int net_udp_head(int fd, const net_slot *s, struct sockaddr_in *from) {
@@ -608,8 +613,8 @@ static int net_udp_head(int fd, const net_slot *s, struct sockaddr_in *from) {
                 (s->connection != NET_NATIVE_PEER ||
                  (info.ipi_ifindex == s->scope && source == s->conn_addr && from->sin_port == s->conn_port))) return 0;
         }
-        // O_NONBLOCK + MSG_DONTWAIT never blocks; held under g_net_lock so peek + drop is atomic
-        if (recv(fd, &byte, sizeof byte, MSG_DONTWAIT) < 0) return errno;
+        // Hold g_net_lock so peek + drop is atomic.
+        if (net_recv_nowait(fd, &byte, sizeof byte, 0) < 0) return errno;
     }
     return EAGAIN;
 }
@@ -654,8 +659,7 @@ long dm_net_recv(int guest, void *buf, unsigned long len, int flags, void *addr,
         eof = err < 0;
         ssize_t got = eof ? 0 : -1;
         if (!err) {
-            // O_NONBLOCK + MSG_DONTWAIT never blocks; guest waits happen in net_wait, unlocked
-            got = recv(r.fd, out, len - total, hostflags | MSG_DONTWAIT);
+            got = net_recv_nowait(r.fd, out, len - total, hostflags);
             if (got < 0) err = errno;
         }
         pthread_mutex_unlock(&g_net_lock);
@@ -1019,8 +1023,8 @@ int dm_net_eventfd_read(int guest, uint64_t *value) {
         generation = e->generation;
         if (e->count) {
             uint64_t take = e->efd_flags & 1 ? 1 : e->count; e->count -= take;
-            // e->native is O_NONBLOCK; drain under the lock so it cannot consume a subsequent writer's wakeup byte
-            if (!e->count) { char bytes[16]; while (recv(e->native, bytes, sizeof bytes, MSG_DONTWAIT) > 0) {} }
+            // Drain under the lock so it cannot consume a subsequent writer's wakeup byte.
+            if (!e->count) { char bytes[16]; while (net_recv_nowait(e->native, bytes, sizeof bytes, 0) > 0) {} }
             pthread_mutex_unlock(&g_net_lock);
             if (value) *value = take;
             return 0;

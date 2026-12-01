@@ -26,7 +26,7 @@ class ControllerTestCheck(unittest.TestCase):
             exe = tmp / 'controller_test_check'
             r = subprocess.run(['xcrun', '-sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-module-cache-path', str(tmp / 'module-cache'), '-o', str(exe),
                                 *map(str, pack_app.swift_sources()), str(Path(__file__).with_name('controller_test_check.swift')), *map(str, objs),
-                                '-framework', 'Foundation', '-framework', 'Network', '-framework', 'GameController'], capture_output=True, text=True, timeout=300)
+                                '-framework', 'Foundation', '-framework', 'Network', '-framework', 'GameController', '-framework', 'IOKit'], capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             r = subprocess.run([str(exe)], capture_output=True, text=True, timeout=120)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)

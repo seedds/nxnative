@@ -5,7 +5,8 @@
 // keyboard: the keys held (a chord as the game resolves it, keymap.h km_resolve), the mouse's buttons clicked on the window and its movement over the drawing (its speed as a
 // stick's deflection, at the output's sensitivity, as mouselook_mac.h measures it). The controllers: every connected controller (GameController, read as the host's default
 // mapping reads it: PadInputs) through that player's remap (pad_map.h pm_apply), since no controller is a player before the game starts. Mouse movement goes through the game's own mouse look (keymap.h
-// km_mouse_step, ticked at the game's 120 Hz), so what the drawing shows is what the game gets. The motion controls are analog: the turn and the tilt they hold, as two dials.
+// km_mouse_step, ticked at the game's 120 Hz), so what the drawing shows is what the game gets. The motion controls are analog: the turn and the tilt they hold, as two dials, from the mouse bound to them or from a controller's own motion sensor (pad_bridge.m: turned into an
+// orientation as the host does; the one that moved last shows).
 // Keys pressed while the test is open reach nothing else (Return is not Done).
 import AppKit
 import SwiftUI
@@ -91,6 +92,8 @@ final class ControllerTestInput: ObservableObject {
     private var dx = 0.0, dy = 0.0, last: CGPoint?          // the pointer's movement over the drawing since the last tick (y down), and where it was
     private var mouse = KeyMap.mouseState(), lastTick = 0.0
     var padState: ((UInt64, [Int32]))? = nil                // a check's stand-in for the controllers
+    var padMotion: PadMotion?, padMotionStub = false        // and for their motion (with padMotionStub set)
+    private var mouseIdle = 1e9                             // seconds since the mouse last moved over the drawing
     private var timer: Timer?, monitor: Any?
 
     func configure(map: KeyMap, player: Int) { self.map = map; self.player = player; mouse = KeyMap.mouseState() }
@@ -115,6 +118,7 @@ final class ControllerTestInput: ObservableObject {
                 return e
             }
         }
+        PadInputs.motionStart()
         lastTick = CACurrentMediaTime()
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 120, repeats: true) { [weak self] _ in
             guard let self else { return }
@@ -124,6 +128,7 @@ final class ControllerTestInput: ObservableObject {
     func stop() {
         if let m = monitor { NSEvent.removeMonitor(m) }
         timer?.invalidate(); timer = nil; monitor = nil
+        PadInputs.motionStop()
     }
 
     func key(_ code: Int, down: Bool, mods: Int? = nil) { if let m = mods { self.mods = m }; if down { keys.insert(code) } else { keys.remove(code) } }
@@ -143,6 +148,7 @@ final class ControllerTestInput: ObservableObject {
             for t in held.indices where held[t] > 0 { s.buttons |= KeyMap.pressBits(t) }   // buttons, SL / SR, the shake (keymap.h km_buttons)
             func dir(_ t: Int) -> Int32 { held[t] > 0 ? 32767 : 0 }   // 17.. the sticks' left, up, right, down
             s.sticks = [dir(19) - dir(17), dir(18) - dir(20), dir(23) - dir(21), dir(22) - dir(24)]
+            mouseIdle = dx != 0 || dy != 0 ? 0 : mouseIdle + dt
             let m = map.mouseStep(&mouse, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look (keymap.h km_mouse_step)
             s.buttons |= m.press
             for i in 0..<4 where abs(m.sticks[i]) > abs(s.sticks[i]) { s.sticks[i] = m.sticks[i] }   // the further over wins, as keymap.h km_sticks
@@ -152,6 +158,8 @@ final class ControllerTestInput: ObservableObject {
         let (rb, ra) = map.remap(player: player, b, a)
         s.buttons |= rb
         for i in 0..<4 where abs(ra[i]) > abs(s.sticks[i]) { s.sticks[i] = ra[i] }
+        // a controller's motion on the dials, when it turned more recently than the mouse moved (player 1's mouse can be bound to the motion controls)
+        if let pm = padMotionStub ? padMotion : PadInputs.motion(), !s.motion || pm.idle < mouseIdle { s.motion = true; s.tilt = pm.tilt; s.yaw = pm.yaw }
         if s != state { state = s }
     }
 }

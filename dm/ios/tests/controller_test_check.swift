@@ -76,6 +76,18 @@ import SwiftUI
         check(input.state.buttons == 2 && input.state.sticks == [0, 16000, 0, 0], "player 2: the keyboard's keys are not theirs, only the controller (\(input.state.buttons))")
         input.key(40, down: false); input.key(13, down: false); input.padState = nil
 
+        // a controller's motion on the dials: shown while it is live; on player 1 the newer of it and the mouse bound to the motion controls
+        map = KeyMap(); input.configure(map: map, player: 1); input.padMotionStub = true
+        input.padMotion = nil; input.step(dt: dt); check(!input.state.motion, "no controller motion: the dials off")
+        input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 0); input.step(dt: dt)
+        check(input.state.motion && input.state.tilt == 0.3 && input.state.yaw == -0.2, "a controller tilted up and turned right: the dials show it")
+        map.useMouse(2); input.configure(map: map, player: 0)
+        input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 5); run(30, dx: 200)
+        check(input.state.motion && input.state.yaw < -0.05 && input.state.tilt == 0, "the mouse moved since the controller turned: the mouse's turn (\(input.state.yaw))")
+        input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 0); run(1)
+        check(input.state.tilt == 0.3, "the controller turned since: its tilt (\(input.state.tilt))")
+        input.padMotionStub = false; input.padMotion = nil
+
         // the drawing (ControllerDrawing's grid): lit where the state says, not elsewhere. Right stick (685, 545) pushed right: its cap 28 right; A (919, 397), B (832, 484);
         // the D-pad's up arm (390, 485); the left stick (255, 395); ZR's bar (710…970, 112…152); samples off the lettering
         var s = SwitchInput(); s.buttons = 1; s.sticks = [0, 0, 32767, 0]

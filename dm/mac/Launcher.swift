@@ -976,10 +976,22 @@ struct KeyMap: Equatable {
 /// bits, the sticks lx, ly, rx, ry in ±32767 each the most deflected), and the inputs held as pad sources (pad_map.h: bit s; a stick direction past half), for press-to-bind
 @_silgen_name("dm_launcher_pads") private func dm_launcher_pads(_ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
 @_silgen_name("dm_launcher_pad_sources") private func dm_launcher_pad_sources() -> UInt32
+@_silgen_name("dm_launcher_motion_start") private func dm_launcher_motion_start()
+@_silgen_name("dm_launcher_motion_stop") private func dm_launcher_motion_stop()
+@_silgen_name("dm_launcher_motion") private func dm_launcher_motion(_ tilt: UnsafeMutablePointer<Double>, _ yaw: UnsafeMutablePointer<Double>, _ idle: UnsafeMutablePointer<Double>) -> Int32
 enum PadInputs {
     static func state() -> (UInt64, [Int32]) { var b: UInt64 = 0, a: [Int32] = [0, 0, 0, 0]; dm_launcher_pads(&b, &a); return (b, a) }
     static func held() -> UInt32 { dm_launcher_pad_sources() }
+    /// A controller's motion as the host turns it into an orientation (pad_bridge.m): read between motionStart and motionStop; nil while no controller's is live
+    static func motionStart() { dm_launcher_motion_start() }
+    static func motionStop() { dm_launcher_motion_stop() }
+    static func motion() -> PadMotion? {
+        var t = 0.0, y = 0.0, i = 0.0
+        return dm_launcher_motion(&t, &y, &i) != 0 ? PadMotion(tilt: t, yaw: y, idle: i) : nil
+    }
 }
+/// A controller's motion: its tilt (radians, up positive), its turn (radians, right negative) and the seconds since it last turned
+struct PadMotion: Equatable { var tilt = 0.0, yaw = 0.0, idle = 0.0 }
 
 /// The Controller mapping row on the main page, after the game's settings: its symbol tinted while the map is not the default one, "Set by an env file" when DM_KEYMAP is
 /// fixed there, and the button that opens the sheet (KeyMapSheet)

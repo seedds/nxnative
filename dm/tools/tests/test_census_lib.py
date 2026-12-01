@@ -13,7 +13,9 @@ import unittest
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
+sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
 import census_lib
+import dmsh_chain
 import shader_lib
 
 
@@ -47,6 +49,9 @@ static inline void dm_body_main0(device float* out_buf, constant float4* fp_c0, 
     float _43 = _42 ? 0.0 : acc;
     bool _44 = abs(acc) < 1.1754943508e-38;
     float _45 = _44 ? 0.0 : acc;
+    half _52 = as_type<half2>(as_type<uint>(_50)).x;
+    half _53 = as_type<half2>(as_type<uint>(_50)).y;
+    half _54 = as_type<half2>(_51).x;
     if (_43 > 0.5)
     {
         _11 = true;
@@ -130,6 +135,12 @@ class TestCensusLib(unittest.TestCase):
             census_lib.main(list(args))
         return buf.getvalue()
 
+    def _run_fail(self, *args: str) -> tuple[int | str | None, str]:
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err), self.assertRaises(SystemExit) as cm:
+            census_lib.main(list(args))
+        return cm.exception.code, err.getvalue()
+
     def test_full_mode_metrics_and_body_detection(self) -> None:
         (self.lib / 'k_full_b.metal').write_text(SHADER_FULL, encoding='utf-8')
         (self.lib / 'k_stage_b.metal').write_text(SHADER_STAGE_BODY, encoding='utf-8')
@@ -161,6 +172,9 @@ class TestCensusLib(unittest.TestCase):
         self.assertEqual(r['ftz_cb'], '1')
         self.assertEqual(r['ftz_lit'], '1')
         self.assertEqual(r['ftz_var'], '1')
+        self.assertEqual(r['ftz_dup'], '1')
+        self.assertEqual(r['h2unpack'], '3')
+        self.assertEqual(r['h2unpack_dup'], '1')
         self.assertEqual(r['loops'], '1')
         self.assertEqual(r['flags'], '2')
         self.assertEqual(r['flags_loop'], '1')
@@ -331,6 +345,62 @@ class TestCensusLib(unittest.TestCase):
         self._run(str(img), str(self.smap), str(out_img_j2), '-j', '2', '--chunksize', '2')
         self.assertEqual(out_j1.read_bytes(), out_img_j1.read_bytes())
         self.assertEqual(out_j1.read_bytes(), out_img_j2.read_bytes())
+
+    def test_chain_stamp_comparison(self) -> None:
+        tree_chain = dmsh_chain.version()
+        (self.lib / 'k1_b.metal').write_text(SHADER_MAIN0, encoding='utf-8')
+        self._write_smap([('frag', 'k1', 'pak#UE0')])
+
+        # Mismatched chain (b-deadbeef1234 != tree_chain) annotates summary, non-fatal
+        summary_mismatch = self._run(str(self.lib), str(self.smap), str(self.out), '-j', '1')
+        self.assertIn(f'chain=b-deadbeef1234 (this tree wants {tree_chain})', summary_mismatch)
+
+        # Matching chain produces no mismatch annotation
+        match_lib = self.root / f'b-{tree_chain}'
+        match_lib.mkdir()
+        (match_lib / 'k1_b.metal').write_text(SHADER_MAIN0, encoding='utf-8')
+        summary_match = self._run(str(match_lib), str(self.smap), str(self.out), '-j', '1')
+        self.assertIn(f'chain=b-{tree_chain}', summary_match)
+        self.assertNotIn('this tree wants', summary_match)
+
+    def test_error_diagnostics(self) -> None:
+        (self.lib / 'k1_b.metal').write_text(SHADER_MAIN0, encoding='utf-8')
+        self._write_smap([('frag', 'k1', 'pak#UE0')])
+
+        # Bad regex in --patterns fails in parent before spawning workers
+        bad_rx = self.root / 'bad_rx.tsv'
+        bad_rx.write_text('broken\t[unclosed\n', encoding='utf-8')
+        code, err = self._run_fail(str(self.lib), str(self.smap), str(self.out), '--patterns', str(bad_rx), '-j', '2')
+        self.assertEqual(code, 1)
+        self.assertIn('[RED] census_lib:', err)
+        self.assertIn('invalid regex', err)
+
+        # Malformed patterns line (missing tab)
+        bad_line = self.root / 'bad_line.tsv'
+        bad_line.write_text('no_tab_here\n', encoding='utf-8')
+        code, err = self._run_fail(str(self.lib), str(self.smap), str(self.out), '--patterns', str(bad_line), '-j', '1')
+        self.assertEqual(code, 1)
+        self.assertIn('[RED] census_lib:', err)
+        self.assertIn('name<TAB>regex', err)
+
+        # Missing shader_map.tsv
+        missing_smap = self.root / 'does_not_exist.tsv'
+        code, err = self._run_fail(str(self.lib), str(missing_smap), str(self.out), '-j', '1')
+        self.assertEqual(code, 1)
+        self.assertIn('[RED] census_lib:', err)
+        self.assertIn('shader_map', err)
+
+        # Wrong directory (parent cache dir containing b-<chain>/ instead of the library itself)
+        code, err = self._run_fail(str(self.root), str(self.smap), str(self.out), '-j', '1')
+        self.assertEqual(code, 1)
+        self.assertIn('[RED] census_lib:', err)
+        self.assertIn('b-<chain>', err)
+
+        # Nonexistent library path
+        code, err = self._run_fail(str(self.root / 'b-missing'), str(self.smap), str(self.out), '-j', '1')
+        self.assertEqual(code, 1)
+        self.assertIn('[RED] census_lib:', err)
+        self.assertIn('b-<chain>', err)
 
 
 if __name__ == '__main__':

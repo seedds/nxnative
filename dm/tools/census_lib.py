@@ -10,18 +10,22 @@ Usage:
 
 Columns (default full mode):
   key, stage, family, variants:
-    Shader key, pipeline stage, source program family (Unity `#varN.M` stripped;
-    FromSoftware `.fpo/.vpo/.gpo/.cpo` option suffix after `___` stripped;
-    Unreal archive name), and variant count sharing the family.
-  lines, loops, h2pack, h2unpack, precise, isnan, select, atomics, simd,
-  sample, read, write, gather, dmw, idiv, cb, ssbo, border, deriv, fconst,
-  half, discard:
+    Shader key, pipeline stage (copied verbatim from `shader_map.tsv` column 3),
+    source program family (Unity `#varN.M` stripped; FromSoftware
+    `.fpo/.vpo/.gpo/.cpo` option suffix after `___` stripped; Unreal archive
+    name), and variant count sharing the family.
+  lines, loops, h2pack, h2unpack, h2unpack_dup, precise, isnan, select,
+  atomics, simd, sample, read, write, gather, dmw, idiv, cb, ssbo, border,
+  deriv, fconst, half, discard:
     Source metrics counted in the translated body (`dm_body_main0` /
     `dm_stage_body`, else `main0`), excluding chain helper functions (`fconst`
     and `alpha_fc` scan the full file; `discard` excludes `dm_at` lines).
-  ftz_cb, ftz_lit, ftz_var:
-    FTZ denormal flushes of a constant-buffer word, compared with a literal, or
-    other variable.
+    `h2unpack_dup` counts SSA registers unpacked more than once via
+    `as_type<half2>(as_type<uint>(_N))` (paired `.x`/`.y` double-unpacks).
+  ftz_cb, ftz_lit, ftz_var, ftz_dup:
+    FTZ denormal flushes of a constant-buffer word, compared with a literal,
+    other variable, and duplicate flushes of the same source expression/SSA
+    variable within a shader body.
   flags, flags_loop:
     Function-scope `bool _N = false;` goto flags and those assigned inside a
     `do { ... } while (...)` loop.
@@ -64,10 +68,14 @@ import os
 from pathlib import Path
 import re
 import sys
+from typing import NoReturn
 
 _TOOLS_DIR = os.path.dirname(os.path.abspath(__file__))
-if _TOOLS_DIR not in sys.path:
-    sys.path.insert(0, _TOOLS_DIR)
+_GFX_TOOLS_DIR = os.path.normpath(os.path.join(_TOOLS_DIR, '..', 'gfx', 'tools'))
+for _d in (_TOOLS_DIR, _GFX_TOOLS_DIR):
+    if _d not in sys.path:
+        sys.path.insert(0, _d)
+import dmsh_chain
 import shader_lib
 
 P_BODY = {
@@ -120,13 +128,14 @@ RE_AS_THREAD = re.compile(r'\bthread\b')
 RE_IF = re.compile(r'\bif\s*\(')
 RE_SWITCH = re.compile(r'\bswitch\s*\(')
 RE_RETURN = re.compile(r'\breturn\b')
+RE_H2UNPACK_REG = re.compile(r'as_type<half2>\((?:as_type<uint>\()?(_\d+)\)?\)')
 
 BUILTIN_NUM_COLS = [
     'lines',
-    'loops', 'h2pack', 'h2unpack', 'precise', 'isnan', 'select',
+    'loops', 'h2pack', 'h2unpack', 'h2unpack_dup', 'precise', 'isnan', 'select',
     'atomics', 'simd', 'sample', 'read', 'write', 'gather', 'dmw',
     'idiv', 'cb', 'ssbo', 'border', 'deriv', 'fconst', 'half', 'discard',
-    'ftz_cb', 'ftz_lit', 'ftz_var',
+    'ftz_cb', 'ftz_lit', 'ftz_var', 'ftz_dup',
     'flags', 'flags_loop',
     'tarr', 'tarr_b', 'alpha_fc',
     'as_device', 'as_constant', 'as_threadgroup', 'as_thread',
@@ -137,6 +146,11 @@ _V = None
 _PAT: dict[str, re.Pattern[str]] = {}
 _ONLY = False
 _WCOLS: list[str] = []
+
+
+def _die(msg: str) -> NoReturn:
+    print(f'[RED] census_lib: {msg}', file=sys.stderr)
+    sys.exit(1)
 
 
 def _open_view(lib: str):
@@ -206,15 +220,6 @@ def _read_inputs_tsv(view) -> dict[str, str]:
     return stamp
 
 
-def _detect_chain(lib: str, view) -> tuple[str | None, str | None]:
-    base = os.path.basename(os.path.normpath(lib))
-    if base.endswith('.img'):
-        base = base[:-4]
-    chain = base if base.startswith('b-') else None
-    stamp = _read_inputs_tsv(view)
-    return chain, stamp.get('inputs') or None
-
-
 def _init_worker(lib: str, pat_specs: list[tuple[str, str]], only: bool, wcols: list[str], view=None) -> None:
     global _V, _PAT, _ONLY, _WCOLS
     _V = view if view is not None else _open_view(lib)
@@ -254,10 +259,13 @@ def _process_key(k: str) -> tuple[str, list[str]]:
 
     # FTZ flushes: `bool c = <abs> < 1.17549435e-38; float f = c ? 0.0 : x;`
     fl: dict[str, tuple[int, bool]] = {}
+    ftz_srcs: collections.Counter[str] = collections.Counter()
     for i, l in enumerate(L):
         m = RE_FTZ_FLOAT.match(l)
         if m and i and '1.1754943508' in L[i - 1]:
-            fl[m[1]] = (i, '_c' in m[2] and '_m0[' in m[2])
+            src_expr = m[2].strip()
+            fl[m[1]] = (i, '_c' in src_expr and '_m0[' in src_expr)
+            ftz_srcs[src_expr] += 1
     litv: set[str] = set()
     for i, l in enumerate(L):
         for m in RE_CMPR.finditer(l):
@@ -267,6 +275,10 @@ def _process_key(k: str) -> tuple[str, list[str]]:
     r['ftz_cb'] = sum(1 for _, (_, cb) in fl.items() if cb)
     r['ftz_lit'] = sum(1 for v in fl if v in litv and not fl[v][1])
     r['ftz_var'] = len(fl) - r['ftz_cb'] - r['ftz_lit']
+    r['ftz_dup'] = sum(n - 1 for n in ftz_srcs.values() if n > 1)
+
+    h2_regs = collections.Counter(RE_H2UNPACK_REG.findall(s))
+    r['h2unpack_dup'] = sum(1 for n in h2_regs.values() if n > 1)
 
     loops: list[tuple[int, int]] = []
     st: list[int] = []
@@ -354,37 +366,68 @@ def main(argv: list[str] | None = None) -> None:
 
     pat_dict: dict[str, str] = {}
     if ns.patterns:
-        with open(ns.patterns, encoding='utf-8', errors='replace') as f:
-            for l in f:
-                if l.strip() and not l.startswith('#'):
-                    n, rx = l.rstrip('\n').split('\t', 1)
-                    pat_dict['p_' + n.strip()] = rx
+        try:
+            with open(ns.patterns, encoding='utf-8', errors='replace') as f:
+                for lineno, l in enumerate(f, 1):
+                    if not l.strip() or l.startswith('#'):
+                        continue
+                    if '\t' not in l:
+                        _die(f'{ns.patterns}:{lineno}: expected name<TAB>regex')
+                    n, rx = l.rstrip('\r\n').split('\t', 1)
+                    name = n.strip()
+                    if not name:
+                        _die(f'{ns.patterns}:{lineno}: empty pattern name')
+                    try:
+                        re.compile(rx, re.M)
+                    except re.error as e:
+                        _die(f'{ns.patterns}:{lineno}: invalid regex for {name!r}: {e}')
+                    pat_dict['p_' + name] = rx
+        except OSError as e:
+            _die(f'cannot read patterns file {ns.patterns}: {e}')
     pat_specs = list(pat_dict.items())
     pat_names = [n for n, _ in pat_specs]
 
-    V = _open_view(lib)
+    if not shader_lib.exists(lib):
+        _die(f'shader library not found: {lib} (pass a b-<chain> directory or .img)')
+    try:
+        V = _open_view(lib)
+        entries = list(V.iterdir())
+    except (OSError, ValueError) as e:
+        _die(f'cannot open shader library {lib}: {e}')
+
     has_build_json, compile_st_map = _load_build_json(V)
-    det_chain, inputs_digest = _detect_chain(lib, V)
+    stamp = _read_inputs_tsv(V)
+    metal_keys = {p.name[:-8] for p in entries if p.name.endswith('_b.metal')}
+    if not metal_keys and not has_build_json and not stamp:
+        _die(f'{lib} has no *_b.metal, _b_build.json, or inputs.tsv (pass a b-<chain> directory or .img)')
+
+    base = os.path.basename(os.path.normpath(lib))
+    if base.endswith('.img'):
+        base = base[:-4]
+    det_chain = base if base.startswith('b-') else None
+    inputs_digest = stamp.get('inputs') or None
     chain = ns.chain if ns.chain is not None else det_chain
     game = ns.game if ns.game is not None else _detect_game(smap)
     if game is None:
-        game = _read_inputs_tsv(V).get('game') or None
+        game = stamp.get('game') or None
     meta_items = (('game', game), ('engine', engine), ('api', api), ('chain', chain), ('inputs', inputs_digest))
 
     src: dict[str, str] = {}
     stage: dict[str, str] = {}
-    with open(smap, encoding='utf-8', errors='replace') as f:
-        for l in f:
-            if l.startswith('#') or l.startswith('package\t'):
-                continue
-            p = l.rstrip('\n').split('\t')
-            if len(p) >= 5:
-                src[p[3]] = p[4]
-                stage[p[3]] = p[2]
+    try:
+        with open(smap, encoding='utf-8', errors='replace') as f:
+            for l in f:
+                if l.startswith(('#', 'package\t')):
+                    continue
+                p = l.rstrip('\n').split('\t')
+                if len(p) >= 5:
+                    src[p[3]] = p[4]
+                    stage[p[3]] = p[2]
+    except OSError as e:
+        _die(f'cannot read shader_map {smap}: {e}')
     fam = {k: family(s) for k, s in src.items()}
     famn = collections.Counter(fam.values())
 
-    metal_keys = {p.name[:-8] for p in V.iterdir() if p.name.endswith('_b.metal')}
     fail_keys = {k for k, st in compile_st_map.items() if st != 'ok'}
     keys = sorted(metal_keys | fail_keys)
 
@@ -402,34 +445,45 @@ def main(argv: list[str] | None = None) -> None:
         fvar = famn.get(fk, 0) if fk is not None else 0
         return '\t'.join([k, stage.get(k, '?'), fk if fk is not None else '?', str(fvar), *row_vals]) + '\n'
 
-    with open(out, 'w', encoding='utf-8') as o:
-        if ns.meta_header:
-            for mk, mv in meta_items:
-                if mv:
-                    o.write(f'# {mk}\t{mv}\n')
-        o.write('\t'.join(['key', 'stage', 'family', 'variants', *cols]) + '\n')
-        if jobs == 1 or len(keys) == 0:
-            _init_worker(lib, pat_specs, only, wcols, view=V)
-            for k in keys:
-                _, vals = _process_key(k)
-                o.write(_fmt_row(k, vals))
-        else:
-            chunksize = max(1, ns.chunksize) if ns.chunksize is not None else max(1, min(128, len(keys) // (jobs * 8)))
-            workers = min(jobs, len(keys))
-            with concurrent.futures.ProcessPoolExecutor(
-                max_workers=workers,
-                initializer=_init_worker,
-                initargs=(lib, pat_specs, only, wcols),
-            ) as ex:
-                for k, vals in ex.map(_process_key, keys, chunksize=chunksize):
+    try:
+        with open(out, 'w', encoding='utf-8') as o:
+            if ns.meta_header:
+                for mk, mv in meta_items:
+                    if mv:
+                        o.write(f'# {mk}\t{mv}\n')
+            o.write('\t'.join(['key', 'stage', 'family', 'variants', *cols]) + '\n')
+            if jobs == 1 or len(keys) == 0:
+                _init_worker(lib, pat_specs, only, wcols, view=V)
+                for k in keys:
+                    _, vals = _process_key(k)
                     o.write(_fmt_row(k, vals))
+            else:
+                chunksize = max(1, ns.chunksize) if ns.chunksize is not None else max(1, min(128, len(keys) // (jobs * 8)))
+                workers = min(jobs, len(keys))
+                with concurrent.futures.ProcessPoolExecutor(
+                    max_workers=workers,
+                    initializer=_init_worker,
+                    initargs=(lib, pat_specs, only, wcols),
+                ) as ex:
+                    for k, vals in ex.map(_process_key, keys, chunksize=chunksize):
+                        o.write(_fmt_row(k, vals))
+    except OSError as e:
+        _die(f'cannot write output {out}: {e}')
 
     summary = f'{out}: {len(keys)} shaders, {len(famn)} families'
     if has_build_json:
         ok_n = sum(1 for k in keys if compile_st_map.get(k) == 'ok')
         fail_n = sum(1 for k in keys if k in compile_st_map and compile_st_map[k] != 'ok')
         summary += f', compile {ok_n} ok / {fail_n} fail'
-    meta_parts = [f'{mk}={mv}' for mk, mv in meta_items if mv]
+    tree_chain = dmsh_chain.version() if chain and chain.startswith('b-') else None
+    meta_parts: list[str] = []
+    for mk, mv in meta_items:
+        if not mv:
+            continue
+        if mk == 'chain' and tree_chain and mv[2:] != tree_chain:
+            meta_parts.append(f'{mk}={mv} (this tree wants {tree_chain})')
+        else:
+            meta_parts.append(f'{mk}={mv}')
     if meta_parts:
         summary += f' [{", ".join(meta_parts)}]'
     print(summary)

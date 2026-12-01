@@ -403,6 +403,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [WarioWare: Get It Together!](0100563010E0C000/README.md) | `0100563010E0C000` | 1.0.0 (provisional Mac profile) | 10.4.1 | NintendoWare Bezel Engine | NVN | 60 fps target |
 | [WarioWare: Move It!](010045B018EC2000/README.md) | `010045B018EC2000` | 1.0.0 (Mac Story setup verified) | 14.3.0 | NintendoWare Bezel Engine 1.58.0 | NVN | 60 fps at title |
 | [Well Dweller](0100217023F6C000/README.md) | `0100217023F6C000` | 1.0.0 | 22.2.0 | GameMaker Studio 2 (its runner) | OpenGL | — |
+| [Wingspan](0100E05011350000/README.md) | `0100E05011350000` | 1.7.723 (Mac tested) | 20.5.15 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN | — |
 | [WRC Generations - The FIA WRC Official Game](0100041018810000/README.md) | `0100041018810000` | 1.2.2 (Mac rally verified) | 13.3.0 | KT Engine, FMOD | NVN | 60 fps target |
 | [XCOM 2 Collection](0100D0B00FB74000/README.md) | `0100D0B00FB74000` | 1.0.3 (`v131072`) | 9.3.1 | Unreal Engine 3, Wwise | NVN | Mac |
 | [Xenoblade Chronicles: Definitive Edition](0100FF500E34A000/README.md) | `0100FF500E34A000` | 1.1.2 | 9.3.1 | Monolith's engine | NVN | — |

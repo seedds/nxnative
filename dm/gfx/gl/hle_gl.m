@@ -3242,8 +3242,8 @@ GL(glCreateFramebuffers, void, GLsizei n, GLuint *out) {
 GLB(glDeleteFramebuffers, void, GLsizei n, const GLuint *f) {
     for (GLsizei i = 0; i < n; i++) {
         fb_t *x = fb_of(f[i]); if (!x) continue;
+        if (g_pend_clear.bits && g_pend_clear.fb == f[i]) clears_flush();
         if (P.open && P.fb == f[i]) pass_end();
-        if (g_pend_clear.fb == f[i]) { g_pend_clear.bits = 0; g_pend_clear.colors = 0; }
         free(x); g_fbs[f[i]] = NULL;
         if (S.fb == f[i]) S.fb = 0;
         if (S.read_fb == f[i]) S.read_fb = 0;

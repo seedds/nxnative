@@ -2527,6 +2527,38 @@ static void test_dsa(void) {
     puts("GL 4.5 direct state access: OK");
 }
 
+static void test_delete_framebuffer_flushes_deferred_clear(void) {
+    dev_init();
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    const uint8_t red[4] = {255, 0, 0, 255};
+    // Run both the delete-while-bound path and the explicit-unbind control path.
+    for (int unbind_first = 0; unbind_first < 2; unbind_first++) {
+        GLuint tex = 0, fb = 0;
+        h_glGenTextures(1, &tex);
+        h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+        h_glGenFramebuffers(1, &fb);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glViewport(0, 0, 1, 1);
+        h_glDisable(GL_SCISSOR_TEST);
+        h_glColorMask(1, 1, 1, 1);
+        h_glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        h_glClear(GL_COLOR_BUFFER_BIT);
+        assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb);
+        if (unbind_first) h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        h_glDeleteFramebuffers(1, &fb);
+        assert(S.fb == 0 && S.read_fb == 0 && !g_pend_clear.bits);
+        uint8_t got[4] = {0};
+        h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, red, sizeof red));
+        h_glBindTexture(GL_TEXTURE_2D, 0);
+        h_glDeleteTextures(1, &tex);
+    }
+    h_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--srgb")) return test_framebuffer_srgb();
     if (argc == 2 && !strcmp(argv[1], "--capture")) return test_capture_shaders();
@@ -2680,7 +2712,7 @@ int main(int argc, char **argv) {
     test_fate_calls();
     test_fixed_function(!cpu);
     if (!cpu) {
-        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding();
+        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);
         assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE && h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
         assert(atomic_load(&g_gl_frame_ticks) == gl_ticks0 + 2);

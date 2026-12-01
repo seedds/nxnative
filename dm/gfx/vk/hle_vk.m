@@ -245,15 +245,15 @@ static int sh_read_resources(shinfo *s, char *res) {
     s->res = entries; return 1;
 }
 static void sh_read_table(FILE *f) {
-    char *line = NULL; size_t length = 0; int cap = 0;
+    char *line = NULL; size_t length = 0; int cap = g_nsh;
     while (getline(&line, &length, f) >= 0) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\n");   // strsep keeps the empty resource field of a shader without resources
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || !line[0]) continue;
+        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\r\n");   // strsep keeps the empty resource field of a shader without resources
         if (!key || !stage || !res || strlen(key) != 16) { LOG("[vk] [RED] malformed shader table row; shader refused"); continue; }
         shinfo s = {0}; memcpy(s.key, key, 16); s.frag = !strcmp(stage, "frag");
-        if (rest) {
-            strsep(&rest, "\t\n");   // source path, present in both table formats
-            const char *entry = strsep(&rest, "\t\n"), *metal = strsep(&rest, "\t\r\n");
+        if (rest && *rest && *rest != '\n' && *rest != '\r') {
+            strsep(&rest, "\t\r\n");   // source path, present in both table formats
+            const char *entry = rest ? strsep(&rest, "\t\r\n") : NULL, *metal = rest ? strsep(&rest, "\t\r\n") : NULL;
             if (entry && metal && strlen(entry) == 16 && strlen(metal) < sizeof s.metal) {
                 strlcpy(s.entry, entry, sizeof s.entry); strlcpy(s.metal, metal, sizeof s.metal);
             }
@@ -268,7 +268,7 @@ static void sh_read_table(FILE *f) {
             s.geom_vp = (int)loc + 1;
         } else if (strcmp(stage, "vert") && !s.frag) goto invalid_stage;
         if (!sh_read_resources(&s, res)) continue;
-        if (g_nsh == cap) { cap = cap ? cap * 2 : 128; shinfo *q = realloc(g_sh, cap * sizeof *g_sh); if (!q) die("[vk] out of memory for the shader table"); g_sh = q; }
+        if (g_nsh == cap) { cap = cap ? cap * 2 : 128; shinfo *q = realloc(g_sh, (size_t)cap * sizeof *g_sh); if (!q) die("[vk] out of memory for the shader table"); g_sh = q; }
         g_sh[g_nsh++] = s;
         continue;
     invalid_stage:
@@ -276,7 +276,7 @@ static void sh_read_table(FILE *f) {
     }
     free(line);
     if (ferror(f)) die("[vk] cannot read the shader table");
-    qsort(g_sh, g_nsh, sizeof *g_sh, sh_cmp);   // looked up by key (Super Mario Galaxy creates over 3,000 modules at boot)
+    qsort(g_sh, (size_t)g_nsh, sizeof *g_sh, sh_cmp);   // looked up by key (Super Mario Galaxy creates over 3,000 modules at boot)
 }
 static void sh_load(void) {
     const char *d = getenv("DM_MSL_DIR"); char p[1024];

@@ -250,13 +250,18 @@ typedef struct { char name[96]; uint16_t slot, count, stride, mstride; uint32_t 
 typedef struct { char key[17]; int frag, ub_slot, ub_size, arg_slot, nargs, na, nu, nt, nb, nm; shattr *a; shuni *u; shsamp *t; shblk *b; shbm *m; } shinfo;
 static shinfo *g_sh; static int g_nsh;
 static int sh_cmp(const void *a, const void *b) { int c = memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); return c ? c : ((const shinfo *)a)->frag - ((const shinfo *)b)->frag; }
-static int sh_read_abi(FILE *f) {
-    char line[sizeof "# GL shader ABI 3\n"];
-    return fgets(line, sizeof line, f) && (!strcmp(line, "# GL shader ABI 2\n") || !strcmp(line, "# GL shader ABI 3\n"));
+static int sh_abi_line(const char *line) {
+    static const char *const abis[] = {"# GL shader ABI 2", "# GL shader ABI 3"};
+    for (int i = 0; i < 2; i++) {
+        size_t n = strlen(abis[i]);
+        if (!strncmp(line, abis[i], n) && (line[n] == '\n' || line[n] == '\r' || !line[n])) return 1;
+    }
+    return 0;
 }
+static int sh_read_abi(FILE *f) { char line[64]; return fgets(line, sizeof line, f) && sh_abi_line(line); }
 static void sh_free(shinfo *s) { free(s->a); free(s->u); free(s->t); free(s->b); free(s->m); }
 static int sh_read_row(char *line, shinfo *s) {
-    char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\n");
+    char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\r\n");
     if (!key || !stage || strlen(key) != 16 || (strcmp(stage, "vert") && strcmp(stage, "frag"))) return 0;
     *s = (shinfo){.frag = !strcmp(stage, "frag"), .ub_slot = -1, .arg_slot = -1, .nargs = -1};
     memcpy(s->key, key, 16);
@@ -266,11 +271,11 @@ static int sh_read_row(char *line, shinfo *s) {
     }
     int na = 0, nu = 0, nt = 0, nb = 0, nmem = 0;
     for (const char *c = res; *c; c++) if (c == res || c[-1] == ' ') { na += *c == 'a'; nu += *c == 'u'; nt += *c == 't'; nb += *c == 'n'; nmem += *c == 'm'; }
-    s->a = zalloc((na + 1) * sizeof *s->a); s->u = zalloc((nu + 1) * sizeof *s->u); s->t = zalloc((nt + 1) * sizeof *s->t); s->b = zalloc((nb + 1) * sizeof *s->b);
-    s->m = zalloc((nmem + 1) * sizeof *s->m);
+    s->a = zalloc((size_t)(na + 1) * sizeof *s->a); s->u = zalloc((size_t)(nu + 1) * sizeof *s->u); s->t = zalloc((size_t)(nt + 1) * sizeof *s->t); s->b = zalloc((size_t)(nb + 1) * sizeof *s->b);
+    s->m = zalloc((size_t)(nmem + 1) * sizeof *s->m);
     int bad = 0;
     char *save;
-    for (char *t = strtok_r(res, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
+    for (char *t = strtok_r(res, " \r", &save); t; t = strtok_r(NULL, " \r", &save)) {
         char nm[96], ty[32]; unsigned a1, a2, a3; int sa;
         if (t[0] == 'a' && (unsigned)s->na < (unsigned)na && sscanf(t, "a:%63[^=]=%u:%31s", nm, &a1, ty) == 3 && a1 < 16) {
             shattr *x = &s->a[s->na++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->type = tcode(ty);
@@ -326,13 +331,13 @@ static void sh_load(void) {
         GLOG("[RED] GL shader table has an incompatible ABI; rebuild with dm/gfx/tools/gl_shaders.py"); fclose(f); return;
     }
     while (fgets(line, sizeof line, f)) {
-        if (line[0] == '#' || line[0] == '\n') continue;
+        if (line[0] == '#' || line[0] == '\n' || line[0] == '\r' || !line[0]) continue;
         shinfo s; if (!sh_read_row(line, &s)) continue;
-        if (g_nsh == cap) { cap = cap ? cap * 2 : 1024; g_sh = realloc(g_sh, cap * sizeof *g_sh); }
+        if (g_nsh == cap) { cap = cap ? cap * 2 : 1024; g_sh = realloc(g_sh, (size_t)cap * sizeof *g_sh); }
         g_sh[g_nsh++] = s;
     }
     fclose(f);
-    qsort(g_sh, g_nsh, sizeof *g_sh, sh_cmp);
+    qsort(g_sh, (size_t)g_nsh, sizeof *g_sh, sh_cmp);
     snprintf(p, sizeof p, "%s/gl/gl_shaders.metallib", d);
     g_lib = sh_library(p);
 }

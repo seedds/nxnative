@@ -184,7 +184,9 @@ enum {
     GL_ALIASED_POINT_SIZE_RANGE = 0x846d, GL_TEXTURE_BINDING_CUBE_MAP = 0x8514, GL_MAX_CUBE_MAP_TEXTURE_SIZE = 0x851c, GL_MAX_DRAW_BUFFERS = 0x8824, GL_MAX_ARRAY_TEXTURE_LAYERS = 0x88ff,
     GL_FLOAT_VEC2 = 0x8b50, GL_FLOAT_VEC3, GL_FLOAT_VEC4, GL_INT_VEC2, GL_INT_VEC3, GL_INT_VEC4, GL_BOOL, GL_FLOAT_MAT2 = 0x8b5a, GL_FLOAT_MAT3, GL_FLOAT_MAT4, GL_SAMPLER_2D = 0x8b5e,
     GL_SAMPLER_3D, GL_SAMPLER_CUBE, GL_SAMPLER_2D_SHADOW = 0x8b62, GL_FLOAT_MAT2x3 = 0x8b65, GL_FLOAT_MAT2x4, GL_FLOAT_MAT3x2, GL_FLOAT_MAT3x4, GL_FLOAT_MAT4x2, GL_FLOAT_MAT4x3, GL_TEXTURE_2D_ARRAY = 0x8c1a, GL_TEXTURE_BINDING_2D_ARRAY = 0x8c1d,
-    GL_READ_FRAMEBUFFER = 0x8ca8, GL_DRAW_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RENDERBUFFER_SAMPLES, GL_FRAMEBUFFER_COMPLETE = 0x8cd5, GL_MAX_COLOR_ATTACHMENTS = 0x8cdf,
+    GL_READ_FRAMEBUFFER = 0x8ca8, GL_DRAW_FRAMEBUFFER, GL_READ_FRAMEBUFFER_BINDING, GL_RENDERBUFFER_SAMPLES, GL_FRAMEBUFFER_COMPLETE = 0x8cd5,
+    GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT = 0x8cd6, GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT = 0x8cd7, GL_FRAMEBUFFER_UNSUPPORTED = 0x8cdd,
+    GL_MAX_COLOR_ATTACHMENTS = 0x8cdf, GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE = 0x8d56,
     GL_RENDERBUFFER_WIDTH = 0x8d42, GL_RENDERBUFFER_HEIGHT, GL_RENDERBUFFER_INTERNAL_FORMAT, GL_FRAMEBUFFER_SRGB = 0x8db9, GL_SAMPLER_2D_ARRAY = 0x8dc1,
     GL_UNSIGNED_INT_VEC2 = 0x8dc6, GL_UNSIGNED_INT_VEC3, GL_UNSIGNED_INT_VEC4, GL_TEXTURE_SWIZZLE_R = 0x8e42, GL_TEXTURE_SWIZZLE_A = 0x8e45, GL_TEXTURE_SWIZZLE_RGBA = 0x8e46,
     GL_OBJECT_TYPE = 0x9112, GL_SYNC_CONDITION, GL_SYNC_STATUS, GL_SYNC_FLAGS, GL_SYNC_FENCE, GL_SYNC_GPU_COMMANDS_COMPLETE, GL_UNSIGNALED, GL_SIGNALED,
@@ -3312,14 +3314,105 @@ GLB(glBindFramebuffer, void, GLenum target, GLuint f) {
     S.fb = f;   // the pass ends at the next draw or clear into another framebuffer (pass_ensure)
 }
 GL(glIsFramebuffer, uint32_t, GLuint f) { fb_t *fb = fb_of(f); return fb && fb->bound; }
-GL(glCheckFramebufferStatus, GLenum, GLenum target) { (void)target; return GL_FRAMEBUFFER_COMPLETE; }
+static int att_same(att_t a, att_t b);
+static int fb_target_valid(GLenum target) {
+    return target == GL_FRAMEBUFFER || target == GL_DRAW_FRAMEBUFFER || target == GL_READ_FRAMEBUFFER;
+}
+// Validate one framebuffer attachment purely from metadata (OpenGL 4.5 §9.4.1).
+// role: 0 = color, 1 = depth, 2 = stencil. Returns 1 on complete attachment (filling *fmt_out and *samples_out), 0 on incomplete.
+static int fb_check_att(const att_t *a, int role, int *fmt_out, uint32_t *samples_out) {
+    int fmt = -1;
+    uint32_t samples = 1;
+    if (a->kind == 1) {
+        const tex_t *t = a->tex;
+        if (!t || t->fmt < 0 || !t->w || !t->h) return 0;
+        if (t->made && !t->tex) return 0;
+        if (a->level < 0 || a->level >= MAXLV || a->face < 0) return 0;
+        int vol = t->target == GL_TEXTURE_3D, arr = t->target == GL_TEXTURE_2D_ARRAY, cube = t->target == GL_TEXTURE_CUBE_MAP;
+        if (t->target != GL_TEXTURE_2D && !cube && !arr && !vol) return 0;
+        if ((arr || vol) && !t->d) return 0;
+        uint32_t h0 = cube ? t->w : t->h;
+        uint32_t full = 1;
+        for (uint32_t m = umax(umax(t->w, h0), vol ? t->d : 1); m > 1; m >>= 1) full++;
+        if (t->slevels) {
+            if ((uint32_t)a->level >= umin(umin((uint32_t)t->slevels, full), (uint32_t)MAXLV)) return 0;
+        } else if (t->made) {
+            if (a->level >= t->levels) return 0;
+        } else {
+            if ((uint32_t)a->level >= full) return 0;
+            if (a->level == 0) {
+                if (!(t->defined & 1) && (!cube || a->face >= 6 || !t->pend[a->face][0].w)) return 0;
+            } else {
+                uint32_t need = (1u << (a->level + 1)) - 1u;
+                if ((t->defined & need) != need) return 0;
+            }
+        }
+        if (t->target == GL_TEXTURE_2D && a->face != 0) return 0;
+        if (cube && a->face >= 6) return 0;
+        if (arr && (uint32_t)a->face >= t->d) return 0;
+        if (vol && (uint32_t)a->face >= umax(1u, t->d >> a->level)) return 0;
+        fmt = t->fmt;
+        if (t->tex) samples = (uint32_t)t->tex.sampleCount;
+    } else if (a->kind == 2) {
+        const rb_t *r = a->rb;
+        if (!r || !r->tex || !r->w || !r->h) return 0;
+        fmt = r->fmt;
+        samples = (uint32_t)r->tex.sampleCount;
+    } else {
+        return 0;
+    }
+    int ok = role == 0 ? (g_fmt[fmt].kind == K_COL && fmt != F_L8 && fmt != F_A8 && fmt != F_LA8)
+           : role == 1 ? (fmt == F_D16 || fmt == F_D32F || fmt == F_D32FS8)
+           : (fmt == F_D32FS8 || fmt == F_S8);
+    if (!ok) return 0;
+    if (fmt_out) *fmt_out = fmt;
+    if (samples_out) *samples_out = samples;
+    return 1;
+}
+static GLenum fb_check_status(GLuint fb) {
+    if (!fb) return GL_FRAMEBUFFER_COMPLETE;
+    const fb_t *f = fb_of(fb);
+    if (!f) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+    int any = 0, depth_fmt = -1, stencil_fmt = -1;
+    uint32_t samples = 0;
+    for (int i = 0; i < NGL_COLORS; i++) {
+        if (!f->col[i].kind) continue;
+        any = 1;
+        uint32_t s = 0;
+        if (!fb_check_att(&f->col[i], 0, NULL, &s)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        if (samples && s != samples) return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+        samples = s;
+    }
+    if (f->depth.kind) {
+        any = 1;
+        uint32_t s = 0;
+        if (!fb_check_att(&f->depth, 1, &depth_fmt, &s)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        if (samples && s != samples) return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+        samples = s;
+    }
+    if (f->stencil.kind) {
+        any = 1;
+        uint32_t s = 0;
+        if (!fb_check_att(&f->stencil, 2, &stencil_fmt, &s)) return GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT;
+        if (samples && s != samples) return GL_FRAMEBUFFER_INCOMPLETE_MULTISAMPLE;
+        samples = s;
+    }
+    if (!any) return GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT;
+    if (f->depth.kind && f->stencil.kind && (depth_fmt == F_D32FS8 || stencil_fmt == F_D32FS8) && !att_same(f->depth, f->stencil))
+        return GL_FRAMEBUFFER_UNSUPPORTED;
+    return GL_FRAMEBUFFER_COMPLETE;
+}
+GL(glCheckFramebufferStatus, GLenum, GLenum target) {
+    if (!fb_target_valid(target)) { gl_error(GL_INVALID_ENUM); return 0; }
+    return fb_check_status(target == GL_READ_FRAMEBUFFER ? S.read_fb : S.fb);
+}
 GL(glCheckNamedFramebufferStatus, GLenum, GLuint fb, GLenum target) {
-    if (target != GL_FRAMEBUFFER && target != GL_DRAW_FRAMEBUFFER && target != GL_READ_FRAMEBUFFER) { gl_error(GL_INVALID_ENUM); return 0; }
+    if (!fb_target_valid(target)) { gl_error(GL_INVALID_ENUM); return 0; }
     if (fb) {
         fb_t *f = fb_of(fb);
         if (!f || !f->bound) { gl_error(GL_INVALID_OPERATION); return 0; }
     }
-    return GL_FRAMEBUFFER_COMPLETE;
+    return fb_check_status(fb);
 }
 static int color_index(GLuint fb, GLenum buffer) {
     if (!buffer) return 0;   // GL_NONE

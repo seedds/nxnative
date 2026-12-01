@@ -151,6 +151,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return (fa, fb);
         }
 
+        // .FMZ (Direct3D 9 / NVIDIA multiply-zero mode): a product with a zero factor is zero whatever the other factor
+        // (0 times Inf or NaN gives 0, not NaN). Shared by Maxwell (FMUL / FFMA / FMUL32I / FFMA32I) and Ampere (AFmul / AFfma).
+        public static Operand FPFmzZeroFactor(EmitterContext context, Operand a, Operand b)
+        {
+            return context.BitwiseOr(context.FPCompareEqual(a, ConstF(0)), context.FPCompareEqual(b, ConstF(0)));
+        }
+
+        public static Operand FPApplyFmz(EmitterContext context, bool fmz, Operand a, Operand b, Operand res, Operand zeroProduct)
+        {
+            return fmz ? context.ConditionalSelect(FPFmzZeroFactor(context, a, b), zeroProduct, res) : res;
+        }
+
         // Directed rounding of FADD, FMUL and FFMA (.RM, .RP, .RZ; RoundMode 1, 2, 3). Metal only rounds to nearest, so the instruction is computed to nearest (r), the exact error of r is
         // computed with the operations below, and r is moved one ULP (an integer step on its bits) where the error lies on the side the mode excludes. Only the instructions with a directed
         // mode get the extra code. The error's

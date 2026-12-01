@@ -1,0 +1,39 @@
+# SHINOBI: Art of Vengeance 1.21, Nintendo SDK 18.3.5, Unity 2021.3.45f2 IL2CPP on NVN.
+
+# ---- Identity ----
+title_id	010046701B488000
+program_id	010046701B488000
+
+# ---- App ----
+name	SHINOBI: Art of Vengeance
+ipa	ShinobiArtOfVengeance.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.21	main=3f3a13a214350f46753ad9c286d7a19f	subsdk0=8a72a4dcbfd375d2952288284259da94	sdk=6075151627016eef437c1312f2e3ed56
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/menus_scenes_worldmap_13508ecc5fddf15e62defe663543585b.bundle
+zip_store	.assets:.bnk:.bundle:.dat:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Keep the Switch pool size and leave room for Unity's own address regions.
+stdalloc_cap	0x40000000
+
+# ---- NVN ----
+# Match the game's near plane when prebuilding pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	SHINOBI: Art of Vengeance shaders

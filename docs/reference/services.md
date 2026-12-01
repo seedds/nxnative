@@ -111,7 +111,7 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** all 16 SDK symbols are taken over in `hle_friends.c` with the same offline policy as their existing `Uid` and `nn::account::AsyncContext` counterparts: `Ensure*` and service queries fail at once (`RES_FAIL`), `Check*Availability` reports unavailable (`*out = 0`) with `RES_OK`, `UserPresence::Initialize()` and `AsyncContext::Cancel()` return `RES_OK`, and `NotificationQueue::Finalize()` is a no-op. Bound to the SDK symbols with no title or build gate.
 - **Open:** returning `RES_FAIL` from `EnsureBlockedUserListAvailable` matches `EnsureFriendListAvailable` and works on SUPER BOMBERMAN R 2, though another title could turn it into an error applet (as DARK SOULS: REMASTERED did with SDK 4's `GetBlockedUserList`).
 - **Check:** `make -C dm/host/tests GAME=<id> build/t_friends`, then `dm/host/tests/build/t_friends`, resolves all 16 registered symbols and verifies their results, output flags, null safety and untouched buffers.
-- **Found on:** SUPER BOMBERMAN R 2 (`0100B87017D94000`, 1.0.0, SDK 14.3.0; provisional profile, no note yet, [issue #3177](https://github.com/seedds/nxnative/issues/3177)): Mac gameplay through the title screen, main menu, Story (World 1) and Battle Offline vs 3 COMs at 60 fps with no `[RED]` lines or aborts.
+- **Found on:** [SUPER BOMBERMAN R 2](../../dm/games/0100B87017D94000/README.md) (SDK 14.3.0). The [1.0.0 report](https://github.com/seedds/nxnative/issues/3177) verified the fix in Story and Battle Offline. Update 1.3.1 also passed the title screen and reached Story gameplay.
 
 ### Friend-ID lists and network error Results on SDK 7
 

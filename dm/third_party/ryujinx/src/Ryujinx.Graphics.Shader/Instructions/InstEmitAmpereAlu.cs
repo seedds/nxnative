@@ -180,17 +180,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
         private static RoundMode ARound(AmpereOp x) => (RoundMode)x.Bits(78, 80);
 
         // .FMZ (bit 76 of FMUL and FFMA, NAK's dnz): a product with a zero factor is zero, whatever the other factor (Direct3D 9's rule; Inf or NaN times 0 is 0, not NaN)
-        private static Operand AFmz(EmitterContext context, AmpereOp x, Operand a, Operand b, Operand res, Operand zeroProduct)
-        {
-            if (!x.Bit(76))
-            {
-                return res;
-            }
-
-            Operand zero = context.BitwiseOr(context.FPCompareEqual(a, ConstF(0)), context.FPCompareEqual(b, ConstF(0)));
-
-            return context.ConditionalSelect(zero, zeroProduct, res);
-        }
+        private static Operand AFmz(EmitterContext context, AmpereOp x, Operand a, Operand b, Operand res, Operand zeroProduct) =>
+            FPApplyFmz(context, x.Bit(76), a, b, res, zeroProduct);
 
         public static void AFmnmx(EmitterContext context)
         {

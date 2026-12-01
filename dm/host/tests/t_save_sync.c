@@ -149,7 +149,7 @@ static int stage_ver(const char *path, const char *val) {
 static int cloud_archive_valid(const char *bundle, const char *tmp_dir, char want_acc, char want_dev) {
     char out[PATH_MAX], p[PATH_MAX], a[16] = "", d[16] = "", asz[64] = "", dsz[64] = "";
     snprintf(out, sizeof out, "%s/unpacked", tmp_dir);
-    char cmd[PATH_MAX + 32]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", out); system(cmd);
+    if (rm_tree(out) && errno != ENOENT) return 0;
     ss_meta m;
     if (ss_read(bundle, out, &m) != SS_READ_OK) return 0;
     snprintf(p, sizeof p, "%s/save/ver.txt", out);
@@ -1380,6 +1380,6 @@ int main(int argc, char **argv) {
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
     }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
-    if (!fails) { char c[1200]; snprintf(c, sizeof c, "rm -rf '%s'", root); system(c); }
+    if (!fails) rm_tree(root);
     return fails != 0;
 }

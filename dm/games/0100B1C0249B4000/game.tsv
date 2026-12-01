@@ -24,5 +24,7 @@ sys_resource	0x0
 # Match the game's NVN depth mode when compiling offline pipeline bases.
 depth_mode	zero
 
+fps_target	60
+
 shader_groups	/=romfs
 shader_note	Frostpunk shaders

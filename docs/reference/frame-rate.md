@@ -199,6 +199,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** `t_nvn` verifies literal 33,333,333 / 16,666,666 ns periods for 30 / 60, display-link targets, disabled frame-step logic for native engines, target zero and movie/state-page precedence. All 134 NVN checks pass with Metal validation.
 - **Found on:** [NieR:Automata iPhone controls](../../dm/games/010056B015FE8000/README.md#iphone-resolution-and-frame-rate-controls).
 
+### Liquid Engine waits before presenting
+
+- **Symptom:** Frostpunk presents about 30 frames per second with spare GPU time, even at NVN interval 1.
+- **Cause:** `LiquidRenderer::_OnProcessMessage` reads the time since the last frame, compares it with an immediate 33.333 ms period and sleeps the remaining whole milliseconds before `RenderingDeviceNvn::Present`. The host and SDK honor both requests.
+- **Fix:** `fps_target.py` recognizes the two period loads inside the named engine function and verifies its calls to `usleep` and `RenderingDeviceNvn::Present`. The rewriter replaces both immediate loads with reads of one float after the key page. The loader initializes the float to the original period and the existing millisecond limiter applies `fps_target`. The engine keeps its own wait and its separate simulation clock. The matcher leaves other code shapes alone.
+- **Check:** The two loads match in the 1.0.0 and 1.0.1 mains at different addresses. The matcher test rejects calls to other sleep or present targets.
+- **Found on:** [Frostpunk](../../dm/games/0100B1C0249B4000/README.md#frame-rate).
+
 ### Resolution policy is independent of the frame-rate cap
 
 - **Symptom:** the game always renders at full resolution, or turning off dynamic resolution still allows the native controller to lower it.

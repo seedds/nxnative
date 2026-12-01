@@ -29,5 +29,5 @@ int dm_net_eventfd_write(int fd, uint64_t value);
 int dm_net_is_event(int fd);   // sets no errno
 // Readiness of network descriptors only: entries outside this transport's range are left untouched (revents 0)
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
-// nifm: the IPv4 address and mask of the first up, running, broadcast-capable non-loopback interface. 0 on success; with DM_NETWORK off returns -1 without opening anything
+// nifm: the IPv4 address and mask of the default-route eligible interface (or first eligible if none matches). 0 on success; with DM_NETWORK off returns -1 without opening anything
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask);

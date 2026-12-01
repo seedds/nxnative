@@ -30,5 +30,6 @@ sys_resource	0x1000000
 
 # ---- Graphics ----
 depth_mode	zero
+fps_target	60
 shader_groups	/raw/=raw
 shader_note	SONIC X SHADOW GENERATIONS shaders

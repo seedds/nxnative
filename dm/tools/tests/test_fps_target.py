@@ -131,6 +131,24 @@ class HedgehogEngineTest(unittest.TestCase):
         return obj(at, ptr, got) + [ldr_s(3, 8, field), 0x1e2e1002, fdiv(4, 2, 3), movz(8, 0x447a0000), fmov_s_w(5, 8),
                                     0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068, RET]
 
+    @staticmethod
+    def reset_float(at):
+        return obj(at, GLOBAL, got=False)[:2] + [LDRX(20, 8), 0x39407268, 0x39004288, ldr_s(0, 19, 0x18),
+                                                str_w(0, 20, FIELD) | 0x04000000, 0xbd014680, RET]
+
+    @staticmethod
+    def budget_reordered(at, field=FIELD):
+        return obj(at, GLOBAL, got=True) + [ldr_s(3, 8, field), movz(8, 0x447a0000), fmov_s_w(5, 8),
+                                           0x528aaac8, 0x72a830a8, fdiv(4, 2, 3), 0x1e202068,
+                                           fmov_s_w(3, 8), 0x1e250884, 0x1e23cc83, RET]
+
+    def test_float_reset_and_reordered_budget_agree_on_the_field(self):
+        img = image(self.reset_float, self.budget_reordered)
+        result = fps_target.find_float(bytes(img), TEXT, DATA, END)
+        self.assertEqual(result[:2], (GLOBAL, FIELD), result[2])
+        img = image(self.reset_float, lambda a: self.budget_reordered(a, FIELD + 4))
+        self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, END)[0])
+
     def test_resolves_the_clock_when_its_slot_is_in_bss(self):
         ptr = END + 0x100
         img = image(lambda a: self.reset(a, ptr), lambda a: self.budget(a, got=True))

@@ -175,27 +175,36 @@ def find_hedgehog_engine(img, text_end, data_off, data_end):
     word = struct.Struct('<I')
     global_of = globals_of(img)
     # The frame-clock reset copies its mode and FPS from the settings object, then starts a new timing sample.
-    reset = struct.pack('<3I', 0x39407008, 0x39004268, 0xb9401808)  # ldrb w8,[x0,#0x1c]; strb w8,[x19,#0x10]; ldr w8,[x0,#0x18]
+    resets = (
+        (struct.pack('<3I', 0x39407008, 0x39004268, 0xb9401808), 19, 0xb9000268, 0xb9014668),  # copy FPS bits through w8
+        (struct.pack('<3I', 0x39407268, 0x39004288, 0xbd401a60), 20, 0xbd000280, 0xbd014680),  # copy FPS through s0
+    )
     settings = set()
-    for at in _sites(img, reset, text_end):
-        store = at + len(reset)
-        if store + 8 > text_end: continue
-        rate, measured = struct.unpack_from('<II', img, store)
-        if rate & 0xffc003ff != 0xb9000268 or measured != 0xb9014668: continue  # str w8,[x19,#FPS]; str w8,[x19,#0x144]
-        ptr = global_of(store, 19)
-        if ptr is not None and data_off <= ptr <= data_end - 8 and ptr % 8 == 0:
-            settings.add((ptr, (rate >> 10 & 0xfff) * 4))
+    for reset, base, store_fps, store_sample in resets:
+        for at in _sites(img, reset, text_end):
+            store = at + len(reset)
+            if store + 8 > text_end: continue
+            rate, measured = struct.unpack_from('<II', img, store)
+            if rate & 0xffc003ff != store_fps or measured != store_sample: continue
+            ptr = global_of(store, base)
+            if ptr is not None and data_off <= ptr <= data_end - 8 and ptr % 8 == 0:
+                settings.add((ptr, (rate >> 10 & 0xfff) * 4))
     # Dynamic resolution uses 1000 * (1 / FPS) from the same clock. The scheduler uses 1 / FPS for its wait and simulation step.
-    budget = struct.pack('<8I', 0x1e2e1002, 0x1e231844, 0x52a88f48, 0x1e270105,  # 1 / FPS, load 1000.0f
-                         0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068)  # load fallback bits, multiply, compare FPS with zero
+    # The compiler schedules the reciprocal, multiply and zero comparison differently in the two observed forms.
+    budgets = (
+        struct.pack('<8I', 0x1e2e1002, 0x1e231844, 0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068),
+        struct.pack('<9I', 0x52a88f48, 0x1e270105, 0x528aaac8, 0x72a830a8, 0x1e231844, 0x1e202068, 0x1e270103, 0x1e250884, 0x1e23cc83),
+    )
     candidates = set()
     if settings:
-        for at in _sites(img, budget, text_end):
-            if at < 4: continue
-            load, = word.unpack_from(img, at - 4)
-            if load & 0xffc003ff != 0xbd400103: continue  # ldr s3,[x8,#FPS]
-            clock = global_of(at - 4, 8), (load >> 10 & 0xfff) * 4
-            if clock in settings: candidates.add(clock)
+        for budget in budgets:
+            for at in _sites(img, budget, text_end):
+                load_at = at - 4
+                if load_at < 0: continue
+                load, = word.unpack_from(img, load_at)
+                if load & 0xffc003ff != 0xbd400103: continue  # ldr s3,[x8,#FPS]
+                clock = global_of(load_at, 8), (load >> 10 & 0xfff) * 4
+                if clock in settings: candidates.add(clock)
     if len(candidates) > 1: return None, None, '[RED] multiple Hedgehog Engine 2 frame clocks'
     if not candidates: return None, None, ''
     ptr, field = candidates.pop()

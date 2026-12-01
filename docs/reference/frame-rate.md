@@ -327,11 +327,11 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 
 ### Hedgehog Engine 2's frame clock and resolution budget
 
-- **Symptom:** Sonic Frontiers holds 30 fps while asking NVN for one refresh per present on a 60 Hz display.
+- **Symptom:** Sonic Frontiers and Shadow Generations hold 30 fps while asking NVN for one refresh per present on a 60 Hz display.
 - **Cause:** the engine sets a floating-point target in its frame clock. The scheduler takes its reciprocal for the frame period, uses that period for its `SleepThread` budget, and produces the step the game loop distributes to its updates. The dynamic resolution code reads the same target to get its budget in milliseconds.
-- **Fix:** `fps_target.py` follows the relative relocations from the clock's settings reset and from the dynamic resolution budget. Both must identify the same writable pointer slot and field, and only one pair may qualify. The rewriter emits the existing float FPS fixups for the host's `fps_target` setting. The engine continues to own the wait, simulation step and resolution policy.
+- **Fix:** `fps_target.py` resolves the clock from its settings reset and its dynamic resolution budget. Both must identify the same writable pointer slot and field, and only one pair may qualify. The matcher recognizes resets that copy the float through either an integer or float register, and the two instruction orders in the budget calculation. The rewriter emits the existing float FPS fixups for the host's `fps_target` setting. The engine continues to own the wait, simulation step and resolution policy.
 - **Binding:** engine. The reset and reader are matched from their instructions. The game profile chooses the target, and the recognizer resolves the addresses for each executable.
-- **Found on:** [Sonic Frontiers](../../dm/games/01004AD014BF0000/README.md#frame-rate), whose base and update binaries have the same timing code at different addresses.
+- **Found on:** [Sonic Frontiers](../../dm/games/01004AD014BF0000/README.md#frame-rate) and [Shadow Generations](../../dm/games/01005EA01C0FC000/README.md#frame-rate). Both games' base and update binaries match.
 
 ### 120 fps follows the frame step
 

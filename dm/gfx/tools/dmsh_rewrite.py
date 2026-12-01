@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -1003,6 +1003,165 @@ static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm
 %s}
 '''
 BLEND_ZERO_PARAM = f'constant dm_blend_state& dm_blend [[buffer({abi.BLEND_BUFFER})]]'
+
+
+# A discarded path writes no outputs. Maxwell's KIL marks a fragment discarded without ending the program; games follow it with a branch to the end (EXIT), and the translator
+# writes that as `if (c) { discard_fragment(); }` followed later by `if (c) { out.<member> = ...; return out; }` (or an unconditional `discard_fragment(); ... return out;`),
+# onto which blend_zero also inserts `dm_blend0(out, dm_blend);`. Nothing a discarded fragment returns is ever written, yet on an M2 Pro (applegpu_g14s, macOS 27.2) Mario + Rabbids
+# Sparks of Hope's wet-ground box decal (5a384a75f082fbf0, three such box tests) painted blocks of green and black around its box at -O1 (0/12 at -O0 and 0/12 once the discarded
+# returns drop their output writes and blend guard, while --force-zero-initialized-variables, safe math and dropping dm_blend0 alone still corrupted 7-9/12: docs/reference/shaders.md,
+# A discarded path that writes its outputs). We track lexical block dominance across main0's body with a scope stack: an immutable-bool `if (c) { discard_fragment(); }` marks `c`
+# discarded for the remainder of its enclosing block (and nested blocks, reset at switch case/default labels), and an unconditional `discard_fragment();` marks the remainder of its
+# block discarded. Immediately before `return out;` in any discarded block, contiguous preceding pure `out.<member> = ...;` assignments and `dm_blend0(out, dm_blend);` calls are
+# dropped in place. Control flow is untouched in MSL so convergent ops (derivatives, implicit-LOD samples) keep their helper lanes; metal -O1 can then drop dead phis/selects and
+# fold pure intervening code into direct exits where no convergent op sits between.
+_DISCARD_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
+_DISCARD_COND = re.compile(r'^([ \t]*)if \((!?_\d+)\)$')
+_DISCARD_CASE = re.compile(r'^[ \t]*(?:case\b[^:]*:|default\s*:)')
+_OUT_WRITE = re.compile(r'^out\.\w+(?:\.[xyzw]{1,4})? = ([^;\n]+);$')
+_PURE_OUT_CALLS = frozenset({
+    'as_type', 'static_cast',
+    'float', 'float2', 'float3', 'float4', 'half', 'half2', 'half3', 'half4',
+    'int', 'int2', 'int3', 'int4', 'uint', 'uint2', 'uint3', 'uint4',
+    'short', 'short2', 'short3', 'short4', 'ushort', 'ushort2', 'ushort3', 'ushort4',
+    'bool', 'bool2', 'bool3', 'bool4',
+})
+
+
+def _pure_out_rhs(rhs):
+    """True when the RHS of an `out.<member> = rhs;` assignment has no side effects (no assignments, increments, or non-cast/constructor calls)."""
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): return False
+    return all(m.group(1) in _PURE_OUT_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', rhs))
+
+
+def _is_dead_output_stmt(s):
+    if s == 'dm_blend0(out, dm_blend);': return True
+    m = _OUT_WRITE.match(s)
+    return bool(m and _pure_out_rhs(m.group(1)))
+
+
+def _immutable_bools(masked_body, full_msl):
+    """Set of `_N` boolean temporaries in main0's body declared with an initializer, assigned exactly once, and never aliased by address or mutable reference."""
+    if re.search(r'\bthread\s+bool\s*[&*]', full_msl): return set()
+    decls = set(re.findall(r'\bbool\s+(_\d+)\s*=', masked_body))
+    if not decls: return set()
+    writes = collections.Counter(re.findall(r'\b(_\d+)\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)', masked_body))
+    addr = set(re.findall(r'(?<![&\w])&\s*(_\d+)\b', masked_body))
+    return {v for v in decls if writes[v] == 1 and v not in addr}
+
+
+def _prev_nonempty_line(m_lines, idx):
+    for j in range(idx - 1, -1, -1):
+        s = m_lines[j].strip()
+        if s: return s
+    return '{'
+
+
+def _discard_outputs(body, full_msl):   # main0's body (with outer braces) → (rewritten body, count of cleaned returns)
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    if re.search(r'\bgoto\b', masked): return body, 0
+    immut = _immutable_bools(masked, full_msl)
+    raw_lines = body.splitlines(True)
+    m_lines = masked.splitlines()
+    # Each scope frame: [killed_all, killed_conds, blk_indent, stmt_floor]
+    # stmt_floor is the earliest line index in this block that backward stripping before `return out;` may examine.
+    stack = [[False, set(), None, 0]]
+    drop, k = set(), 0
+    prev_nonempty = '{'
+    i, n = 0, len(m_lines)
+    while i < n:
+        ml = m_lines[i]
+        mlr = ml.rstrip()
+        ms = mlr.strip()
+        # 4-line `if (c)\n{\n    discard_fragment();\n}`: marks immutable `c` discarded in the current block and its descendants
+        dm = _DISCARD_COND.match(mlr)
+        if dm and i + 3 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if (m_lines[i + 1].rstrip() == ind + '{' and
+                    m_lines[i + 2].rstrip() == ind + '    discard_fragment();' and
+                    m_lines[i + 3].rstrip() == ind + '}'):
+                if cond.lstrip('!') in immut: stack[-1][1].add(cond)
+                stack[-1][3] = i + 4
+                prev_nonempty = '}'
+                i += 4
+                continue
+        # 2-line `if (c)\n{`: if `c` is already discarded in this scope, the entire `if` block is discarded
+        if dm and i + 1 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if m_lines[i + 1].rstrip() == ind + '{':
+                killed = stack[-1][0] or (cond in stack[-1][1])
+                stack.append([killed, set(stack[-1][1]), ind + '    ', i + 2])
+                prev_nonempty = '{'
+                i += 2
+                continue
+        # Switch case/default label can be entered without passing earlier cases: reset current block's kill state to its parent
+        if _DISCARD_CASE.match(mlr) and len(stack) >= 2:
+            parent = stack[-2]
+            stack[-1][0], stack[-1][1], stack[-1][2], stack[-1][3] = parent[0], set(parent[1]), None, i + 1
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Unconditional `discard_fragment();` directly in the current block (not under an unbraced if/else/loop)
+        if ms == 'discard_fragment();' and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][2] is None or cur_ind == stack[-1][2]:
+                stack[-1][0] = True
+                stack[-1][3] = i + 1
+                prev_nonempty = ms
+                i += 1
+                continue
+        # `return out;` in a discarded block: drop immediately preceding pure `out.<member> = ...;` and `dm_blend0(out, dm_blend);` lines
+        if ms == 'return out;' and stack[-1][0] and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][2] is None or cur_ind == stack[-1][2]:
+                j, stripped = i - 1, []
+                while j >= stack[-1][3]:
+                    jm = m_lines[j]
+                    js = jm.strip()
+                    if not js: break
+                    j_ind = jm[:len(jm) - len(jm.lstrip(' \t'))]
+                    if j_ind != cur_ind or '/*' in raw_lines[j] or '*/' in raw_lines[j] or not _is_dead_output_stmt(js): break
+                    if _prev_nonempty_line(m_lines, j)[-1] not in ';{}:': break   # never strip the single-statement body of an unbraced if/else/loop
+                    stripped.append(j)
+                    j -= 1
+                if stripped:
+                    drop.update(stripped)
+                    k += 1
+            stack[-1][3] = i + 1
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Track all other braces on the line; fail closed on unbalanced braces
+        if '{' in ml or '}' in ml:
+            for ch in ml:
+                if ch == '{':
+                    blk_ind = (ml[:len(ml) - len(ml.lstrip(' \t'))] + '    ') if ms == '{' else None
+                    stack.append([stack[-1][0], set(stack[-1][1]), blk_ind, i + 1])
+                elif ch == '}':
+                    if len(stack) == 1: return body, 0
+                    stack.pop()
+                    stack[-1][3] = i + 1
+        elif ms and stack[-1][2] is None:
+            stack[-1][2] = ml[:len(ml) - len(ml.lstrip(' \t'))]
+        if ms: prev_nonempty = ms
+        i += 1
+    if len(stack) != 1 or not k: return body, 0
+    return ''.join(ln for idx, ln in enumerate(raw_lines) if idx not in drop), k
+
+
+def discard_outputs(msl):
+    """→ (msl whose returns on already-discarded paths drop dead output writes and blend guards, the number of returns cleaned).
+    Tracks lexical block dominance across main0: `if (c) { discard_fragment(); }` (immutable bool `c`) marks `c` discarded for the
+    rest of its block (and nested blocks, reset at switch `case:`/`default:`), and an unconditional `discard_fragment();` marks
+    the rest of its block discarded. Contiguous pure `out.<member> = ...;` writes and `dm_blend0(out, dm_blend);` calls directly
+    before `return out;` in any discarded block are dropped in place without moving control flow. Unchanged (0) when main0 has no
+    `discard_fragment();`, does not return `main0_out`, has its body shared already, uses `goto`, or has unbalanced braces."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body, k = _discard_outputs(msl[e['head']:e['end']], msl)
+    return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
 def blend_zero(msl):

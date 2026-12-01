@@ -1179,6 +1179,14 @@ t_depth_mode: t_depth_mode.m $(MTL_T_DEP)
 check_t_depth_mode: t_depth_mode
 	./t_depth_mode
 
+# Indirect conversion cache across native task/mesh draws, sb_ro storage buffers, draw shader writes + barriers, and sparse aliases
+t_ixc_mesh: t_ixc_mesh.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ixc_mesh.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ixc_mesh
+check_t_ixc_mesh: t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
+
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c
 	clang -O2 -g -Wall -Wextra -o $@ t_yaz0.c ../tools/yaz0.c

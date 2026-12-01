@@ -2264,6 +2264,7 @@ static void sub_cut_begin(void); static void ts_sub_begin(void), ts_boundary(voi
 static void tu_tick(void);
 static void gmem_commit_patch(void);   // the raw pool table words of the arguments encoded so far follow the pools (gmem_slot_note)
 static void treg_sparse_notes(void);
+static void treg_sampled_pkg_notes(void);
 static void pass_split_try(void);
 static uint64_t g_setrt_n;   // render target changes so far (pass_split_try: splits per NVN pass)
 static int g_split_resume;   // the pass was split at this draw: it opens again where the dispatch scan already looked (cs_hoist_try)
@@ -2279,6 +2280,7 @@ void mtl_sub_begin(void) {
     treg_sparse_notes();   // the mappings made before this submission
     { void nvn_shadow_sync(void); nvn_shadow_sync(); }   // CPU writes behind per-run shadowed sparse mappings, before any texture or shader read of this submission
     if (g_pkg_kept) { g_pkg_kept = 0; nvn_dirty_touch(); } seg_clk_put(g_sclk); g_sclk = NULL;
+    treg_sampled_pkg_notes();
     movie_kept_flush();
     sub_cut_begin();
     defer_drain();
@@ -9687,7 +9689,7 @@ typedef struct { tex_t t; int ok; view_t v; int has_v; void *view, *view_fam; ui
                  void *alt, *alt_of; uint64_t alt_rid; uint8_t alt_type;   // alt: compatible view used when the shader's declared type differs from view (tex_fit), alt_of = the view it was built from
                  void *im, *im_of; uint64_t im_rid;                       // im: the view an image slot reads in the shader's pixel class (img_fit), im_of = the view it was built from
                  int prev, next, retired, gone; uint64_t transient_sub; uint8_t tt1, sp, evicted, in_transient;   // prev / next: descriptor index + 1, by texture serial; gone: its memory pool was finalized (treg_drop_pool_views); sp: in g_treg_sp; evicted: idle package freed (pkg_evict_idle); in_transient: tracked in g_treg_transient
-                 void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no;
+                 void *stand; uint64_t stand_rid, stand_sum, reg_frame; uint8_t stand_tt1, stand_no, sampled_pkg;
                  uint32_t used; } treg_t;   // stand: what its pool table entries hold while its texture is not made (pool_stand; retained), stand_tt1 its texture type + 1, stand_no: it can have none (STAND_NO), or none until a mapping notes its pages (STAND_WAIT); reg_frame: the frame of the registration
 enum { STAND_NO = 1, STAND_WAIT = 2 };   // treg_t.stand_no: no stand-in while the registration stands; none until a mapping over its pages notes it (treg_sparse_notes)
 static treg_t *g_treg; static int g_ntreg;
@@ -9721,6 +9723,41 @@ static void ser_sync(void) {
     g_ser_synced = sg;
 }
 static inline uint64_t treg_ep(void) { if (g_ser_gen != g_ser_synced) ser_sync(); return g_treg_ep; }
+// A sampled pool can keep a resource ID across CPU writes to its backing storage. Note the
+// written textures at the next submission, as for sparse mappings, so pool_walk re-resolves
+// those IDs and patches a new table while earlier submissions keep theirs.
+static int *g_sampled_pkg_ids;
+static size_t g_sampled_pkg_n, g_sampled_pkg_cap;
+static int treg_sampled_pkg(const treg_t *r) {
+    return r->ok && !r->gone && r->view && r->view_pkg && r->t.serial && (!r->t.pool || !nvn_sparse_pool(r->t.pool));
+}
+static void treg_sampled_pkg_add(int tid) {   // caller holds g_rmu on the submit thread
+    treg_t *r = &g_treg[tid];
+    if (r->sampled_pkg || !treg_sampled_pkg(r)) return;
+    if (g_sampled_pkg_n == g_sampled_pkg_cap) {
+        g_sampled_pkg_cap = g_sampled_pkg_cap ? 2 * g_sampled_pkg_cap : 256;
+        g_sampled_pkg_ids = realloc_or_die(g_sampled_pkg_ids, g_sampled_pkg_cap * sizeof *g_sampled_pkg_ids, "sampled pool texture IDs");
+    }
+    g_sampled_pkg_ids[g_sampled_pkg_n++] = tid;
+    r->sampled_pkg = 1;
+}
+static void treg_sampled_pkg_notes(void) {
+    static uint64_t checked;
+    uint64_t dirty = nvn_dirty_now();
+    if (!g_sampled_pkg_n || checked == dirty) return;
+    checked = dirty;
+    size_t live = 0;
+    os_unfair_lock_lock(&g_rmu);
+    for (size_t i = 0; i < g_sampled_pkg_n; i++) {
+        int tid = g_sampled_pkg_ids[i];
+        treg_t *r = &g_treg[tid];
+        if (!treg_sampled_pkg(r)) { r->sampled_pkg = 0; continue; }
+        g_sampled_pkg_ids[live++] = tid;
+        if (!r->view_span || nvn_dirty_since_span(r->view_span, r->t.mem, r->t.L.size, r->view_stamp)) own_note(r->t.serial);
+    }
+    g_sampled_pkg_n = live;
+    os_unfair_lock_unlock(&g_rmu);
+}
 // Sparse mappings as serial notes. A mapping request changes what a texture of a sparse pool reads (its page table, nvn_sparse_copy) with no registration, serial change or CPU
 // write: the ID views, pool tables, handle tables and argument blocks that hold the texture's resource ID kept reading its old pages, as nothing sent its IDs through tex_mtl_
 // again. So at each submission's start the requests since the last (nvn_sparse_notes) note the serial of every registered texture whose storage they overlap (own_note): its IDs
@@ -10413,6 +10450,7 @@ static void *tex_by_id_ref(int tid) {
         if (base && (base == v || v.parentTexture == base)) { rp->view_ser = sg; rp->view_dirty = dg; treg_pkg_stamp(rp, base); return rp->view; }
         defer_obj_unref(v); CFRelease(rp->view); rp->view = NULL; rp->view_fam = NULL; rp->view_rid = rp->view_fam_wh = 0; rp->view_pf = 0; rp->view_tt = 0; rp->view_nl = 0; v = nil;
     } else base = treg_tex(rp);
+    rp->view_pkg = !rp->gone && tex_from_storage(&rp->t);   // the first resolution can discover CPU-written storage
     treg_t r = *rp;
     if (!base) { if (rp->gone) { static uint64_t n; if (n++ < 4) MLOG("texture ID %d read after its memory pool was finalized ser=%llu %ux%u format %#x: treated as an empty slot (%llu so far)", tid, (unsigned long long)rp->t.serial, rp->t.d.width, rp->t.d.height, rp->t.d.format, (unsigned long long)n); } return NULL; }
     v = base;
@@ -16298,6 +16336,7 @@ static void pool_seen_scan(void) {
                     er = pool_bridge_pair((int)tt, q->dtt) ? pool_fit(id_, (__bridge id<MTLTexture>)tv, q->dtt) : 0;
                     if (!er) { pool_type_note(id_, (int)tt, q->dtt); continue; } }
                 pool_snap_set(q, (uint32_t)at, er, &forked);
+                treg_sampled_pkg_add(id_);
                 if (ret_trans) { ids_push(&q->trans, id_); if (!q->trans_gen) q->trans_gen = g_treg_trans_gen; if (sub_trans && !q->sub) q->sub = g_sub_serial; } }
         }
     }
@@ -16434,6 +16473,7 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
         if (lk >= 0 && g_treg[id_].palt[lk]) chk = (__bridge id<MTLTexture>)g_treg[id_].palt[lk];
     }
     if (__builtin_expect(g_res_check_on, 0)) res_check(chk, "pool_gpu", id_);
+    treg_sampled_pkg_add(id_);
     if (g_treg[id_].retired && g_treg[id_].view) *transient = g_treg[id_].transient_sub == g_sub_serial ? 1 : 2;
     return tr;
 }

@@ -27,3 +27,6 @@ stdalloc_cap	0x40000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	GRIME shaders
+
+# ---- Frame rate ----
+fps_target	60

@@ -190,6 +190,93 @@ esac
                 with self.assertRaises(FileNotFoundError): bench.run_one(argparse.Namespace(**{**vars(a), 'env': ['DM_SAVE_SYNC=0']}), '01007EF00011E000', build, {'host': str(root / 'host')}, route, root / 'out', None)
                 self.assertEqual(seen['DM_SAVE_SYNC'], '0')
 
+    def test_rerun_clears_stale_artifacts_and_preserves_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            good_host = root / 'good_host'
+            good_host.write_text(f'''#!{sys.executable}
+import os, pathlib, signal
+pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t16\\n')
+pathlib.Path('shot_1s.png').write_bytes(b'old-png')
+(pathlib.Path(os.environ['DM_TEMP']) / 'stale.tmp').write_text('old-temp')
+pathlib.Path('keep.txt').write_text('unrelated')
+while True: signal.pause()
+''')
+            good_host.chmod(0o755)
+            silent_host = root / 'silent_host'
+            silent_host.write_text(f'''#!{sys.executable}
+import signal
+while True: signal.pause()
+''')
+            silent_host.chmod(0o755)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+
+            # First run succeeds with 1 frame, screenshot, temp file, and an unrelated file.
+            argv1 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={good_host}']
+            with mock.patch.object(sys, 'argv', argv1), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 0)
+            run_dir = out / 'base-1'
+            self.assertTrue((run_dir / 'frames.tsv').is_file())
+            self.assertTrue((run_dir / 'shot_1s.png').is_file())
+            self.assertTrue((run_dir / 'temp/stale.tmp').is_file())
+            self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
+
+            # Second run with a host that stays alive without writing frames.tsv must NOT inherit stale frames.
+            argv2 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={silent_host}']
+            with mock.patch.object(sys, 'argv', argv2), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 1)
+            r2 = json.loads((out / 'results.json').read_text())['results']['base'][0]
+            self.assertEqual(r2['frames'], 0)
+            self.assertFalse((run_dir / 'frames.tsv').exists())
+            self.assertFalse((run_dir / 'shot_1s.png').exists())
+            self.assertFalse((run_dir / 'temp/stale.tmp').exists())
+            self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
+
+            # Seed stale frames again, then rerun with /usr/bin/false: must report 0 frames and nonzero exit.
+            (run_dir / 'frames.tsv').write_text('1\t@t_s\t0.01\n1\t@frame_ms\t16\n')
+            argv3 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', 'base:host=/usr/bin/false']
+            with mock.patch.object(sys, 'argv', argv3), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 1)
+            r3 = json.loads((out / 'results.json').read_text())['results']['base'][0]
+            self.assertEqual(r3['frames'], 0)
+            self.assertEqual(r3.get('host_exit'), 1)
+
+    def test_aborted_rerun_clears_stale_summaries(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            out.mkdir()
+            (out / 'results.json').write_text('{"stale": true}')
+            (out / 'results.md').write_text('stale')
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={root / "missing-host"}']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(FileNotFoundError): bench.main()
+            self.assertFalse((out / 'results.json').exists())
+            self.assertFalse((out / 'results.md').exists())
+
+    def test_concurrent_out_lock_fails_fast(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            with bench.hold_out_lock(out):
+                err = io.StringIO()
+                argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', 'base:host=/usr/bin/false']
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ex: bench.main()
+                self.assertEqual(ex.exception.code, 1)
+                self.assertIn('already writing', err.getvalue())
+
 
 class Stop(unittest.TestCase):
     """bench.py stopped while a host runs (a real bench.py process, a fake host that writes its pid once the lock is taken): a front end's SIGTERM or an interrupt to bench.py

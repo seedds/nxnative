@@ -43,14 +43,17 @@ static NvShader *make_shader(id<MTLLibrary> lib, NSString *entry, const char *ke
 }
 static int check_raw_u16(const char *path, uint16_t delta) {
     FILE *f = fopen(path, "rb"); if (!f) return 0;
+    char header[128], end;
     unsigned long w = 0, h = 0, pf = 0; size_t row = 0;
-    int hdr = fscanf(f, "%lu %lu %lu %zu\n", &w, &h, &pf, &row) == 4;
     uint16_t data[16] = {0};
-    size_t got = fread(data, 1, sizeof data, f);
+    int ok = fgets(header, sizeof header, f) && !feof(f) &&
+             sscanf(header, "%lu %lu %lu %zu%c", &w, &h, &pf, &row, &end) == 5 && end == '\n' &&
+             w == 4 && h == 4 && pf == (unsigned long)MTLPixelFormatR16Uint && row == 8 &&
+             fread(data, 1, sizeof data, f) == sizeof data;
     fclose(f);
-    if (!hdr || w != 4 || h != 4 || pf != (unsigned long)MTLPixelFormatR16Uint || row != 8 || got != sizeof data) return 0;
+    if (!ok) return 0;
     for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
-        uint16_t want = (uint16_t)(0x1000u + (uint16_t)(y * 16 + x) + delta);
+        uint16_t want = (uint16_t)(0x1020u + (uint16_t)(y * 16 + x) + delta);
         if (data[y * 4 + x] != want) return 0;
     }
     return 1;
@@ -83,7 +86,8 @@ int main(void) { @autoreleasepool {
     id<MTLTexture> mt_u16 = tex_mtl(&u16_src);
     CHECK(mt_u16 != nil, "create R16Uint source texture");
     uint16_t src_data[16];
-    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) src_data[y * 4 + x] = (uint16_t)(0x1000u + (uint16_t)(y * 16 + x));
+    // The first texel starts with a space byte, which must stay in the payload.
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) src_data[y * 4 + x] = (uint16_t)(0x1020u + (uint16_t)(y * 16 + x));
     id<MTLBuffer> up = [g_dev newBufferWithBytes:src_data length:sizeof src_data options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> q = [g_dev newCommandQueue];
     id<MTLCommandBuffer> ucb = [q commandBuffer];

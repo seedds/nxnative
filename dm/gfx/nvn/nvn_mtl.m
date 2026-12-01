@@ -19828,7 +19828,7 @@ static void ks_finish(void) {
         int n = pass ? g_ks_natt : g_ks_nsrc;
         for (int i = 0; i < n && nj < (int)(sizeof jobs / sizeof jobs[0]); i++) {
             const ks_tex_ent *e = &arr[i];
-            const char *kind = pass ? "att" : (e->is_img ? "img" : "src");
+            const char *kind = pass ? "att" : (e->is_img ? DMSH_KIND_IMG : "src");
             if (!e->tex) continue;
             id<MTLTexture> root = e->tex; NSUInteger lv = e->lv, sl = e->sl;
             while (root.parentTexture) { lv += root.parentRelativeLevel; sl += root.parentRelativeSlice; root = root.parentTexture; }

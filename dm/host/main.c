@@ -2,6 +2,7 @@
 #include "dm.h"
 #include "front.h"
 #include "session_events.h"
+#include "dm_lan_peers.h"
 #include "../gfx/nvn/dmsh_chain.h"
 #include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
@@ -100,6 +101,7 @@ static pthread_key_t g_race_keys[512];
 static unsigned g_race_n, g_race_want;
 static void *keyrace_thread(void *unused);
 static void host_preload(int argc, char **argv) {
+    dm_net_set_lan_hooks(dm_lan_hooks());
     g_t0_ns = proc_start_mono_ns();
     flags_init();
     { void dm_diag_samplers_start(void); dm_diag_samplers_start(); }   // DM_MEMSTAT / DM_THRCPU (memstat.m): after the iOS front end has set the env files' switches

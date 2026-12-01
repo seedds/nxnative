@@ -60,7 +60,34 @@ The game builds Mii heads from the console's MiiModel system data, starting at b
 - From a fresh save, L+R at the title opens "Select a Mii" (Right, A takes the first default Mii).
 - 2P: from a save past the Mii pick, L+R at the title, Down, A (2P), A (Grand Prix), A (50cc) opens the controller applet; 1.5–4 s between presses, or the menu fades drop them. Headless runs report one player; two players need a second controller.
 
+## LAN Play
+
+On the main menu, hold L and R and click the left stick (`L+R+LS` in `DM_CTL`). Wireless Play changes to LAN Play. One player selects Create Room and the others select the host under Lobby. The game supports up to 12 racers. [Nintendo's LAN Play instructions](https://www.nintendo.com/en-gb/Support/Purchases-Subscriptions/Games/How-to-Use-the-LAN-Play-Feature-of-Mario-Kart-8-Deluxe-1515603.html)
+
+The 4.0.1 `main` imports the SDK 4 IPv4 configuration calls, `__errno_location`, socket error accessors, `Poll`, `SendTo` and `RecvFrom`. Its import table contains no direct `RecvMsg` or `SendMsg` call. A contributor reported completing a 4.0.1 race between two Mac processes with native sockets and Horizon errno translation. They also observed that Mario Kart ignored a room when the peers' addresses were in different /24s. This can matter on a large LAN even when the operating system can reach both addresses. [Mac race and room discovery report](https://github.com/seedds/nxnative/pull/565)
+
+**Wi-Fi HTTP discovery on the integration build, 2026-11-29.** These checks preceded the interface-selection and socket review changes. An M4 Pro Mac and a directly installed iPhone 16 Pro each hosted a 4.0.1 room. With Bluetooth discovery off and empty manual peer lists, each validated the other over HTTP, joined the room and showed moving karts on both screens. After the guest quit, each host removed its address. These short checks ended during the race. In a separate three-device check, the 16 Pro hosted, the Mac joined at 1/12, and an iPhone Duo running stock LiveContainer 3.8.14 joined at 2/12. Each device discovered the other two over Wi-Fi with empty address lists and Bluetooth discovery off. All three karts moved on track. When the Duo left, both remaining devices removed it.
+
+Each game advertises its HTTP capabilities as `_http._tcp` on Wi-Fi. The Mac firewall must allow incoming connections to the game executable for the phone to validate it. The expected discovery logs are:
+
+```
+lan: discovery http
+lan: explicit peers 0
+lan: on-link en0 192.0.2.10/24 wifi
+lan: http peer 192.0.2.11 instance=<16 hex digits> iface=en0
+```
+
+When the other game quits, it logs `lan: http removed 192.0.2.11 reason=gone`. If the other game stops answering, it logs `reason=timeout` or `reason=unreachable` after two rechecks, about 20 seconds. A Wi-Fi address change logs `reason=interface`. These lines mean something else:
+
+- `lan: http discovery refused (not authorized)`: the running app's `NSBonjourServices` lacks `_http._tcp`, or local network access was denied.
+- `lan: http discovery is waiting for local network access`: the system prompt is still open.
+- `lan: on-link none`: the device has no Wi-Fi IPv4 address.
+
+The Mac launcher only asks for access, so it never logs `discovery http`, and nothing is advertised under its name.
+
 ## Found on this game
+
+- [LAN rooms across nxnative devices](../../../docs/reference/services.md#lan-rooms-across-nxnative-devices).
 
 - [Offline HTML startup overflows a small guest stack](../../../docs/reference/services.md#offline-html-startup-overflows-a-small-guest-stack): the Info screen (main menu, bottom row) crashed on 4.0.1. Checked on the Mac with 4.0.0 (2026-11-13): the page (`htmlcontents.htdocs/html/USen/index.html`) shows, B closes it (exit reason 1), it opens again and the menu takes input after.
 - [Offline pages moved by the Switch browser's focus navigation](../../../docs/reference/services.md#offline-pages-moved-by-the-switch-browsers-focus-navigation) (resolved): the Info page's D-pad and A did nothing (its entries are `tabindex` elements the Switch browser's spatial navigation moves), its clicks threw on `window.nx.playReport`, its footer icon drew as an empty square, and after a subpage B no longer closed it. Checked on the Mac with 4.0.0 (2026-11-13): the D-pad moves through Driving Techniques, Items and Battle with the page's own wraps, A opens each, the Items grid moves both ways, B goes back and from the index closes the page (exit reason 1), and the menu takes input after. The page's sounds (`nx.playSystemSe`) stay silent.

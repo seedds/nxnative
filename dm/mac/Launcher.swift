@@ -188,6 +188,9 @@ struct LauncherView: View {
                 }
                 if advanced {
                     settingSections(basic: false)
+                    if m.values["DM_NETWORK"] == "lan" {
+                        Section { LanPeersField(m: m) }
+                    }
                     Section {
                         Button("Reset to tested defaults") { m.reset() }
                             .disabled(!m.changed)
@@ -217,6 +220,8 @@ struct LauncherView: View {
             .padding(20)
         }
         .frame(minWidth: 520, idealWidth: 560)
+        .onAppear { LanPlay.follow(m) }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
     }
 
     /// Play, once the cloud's save is compared with this Mac's: a save that changed on both sides is the player's pick, not the newer file's (SaveCheck)
@@ -511,10 +516,12 @@ private func launcherSettings() -> [Setting]? {
 }
 
 // Record which settings in dm/launcher.json are already set in the launch environment, before launcher.c reads env.txt.
+// DM_LAN_PEERS is not a row. A value set at launch is still fixed, or the peers field replaces it with the saved text.
 @_cdecl("dm_mac_record_launch_keys")
 public func dmMacRecordLaunchKeys() {
     let settings = launcherSettings() ?? []
-    let keys = settings.map(\.env).filter { getenv($0) != nil }
+    var keys = settings.map(\.env).filter { getenv($0) != nil }
+    if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
     setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
 }
 

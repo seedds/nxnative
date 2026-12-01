@@ -7,11 +7,14 @@ import io
 import json
 from pathlib import Path
 import struct
+import subprocess
+import sys
 import tempfile
 import unittest
 
 REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('fsbench', REPO / 'dm/gfx/tools/fsbench/fsbench.py')
+assert spec is not None and spec.loader is not None
 fsbench = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(fsbench)
 
@@ -247,6 +250,17 @@ class SceneAndDriverBlockTest(unittest.TestCase):
             with self.assertRaises(SystemExit) as cm:
                 fsbench.main([])
         self.assertEqual(cm.exception.code, 2)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'fsbench.m builds with macOS clang/Metal frameworks')
+    def test_tool_builds_fsbench_binary(self):
+        with tempfile.TemporaryDirectory() as d:
+            bin_path = Path(d) / 'fsbench'
+            with contextlib.redirect_stdout(io.StringIO()):
+                fsbench.main(['tool', '--bin', str(bin_path)])
+            self.assertTrue(bin_path.is_file())
+            r = subprocess.run([str(bin_path)], capture_output=True, text=True, check=False)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn('usage: fsbench', r.stderr)
 
 
 if __name__ == '__main__':

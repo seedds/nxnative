@@ -13,7 +13,7 @@ python3 dm/gfx/tools/fsbench/fsbench.py scene --log game.log --frame F --pass P 
 python3 dm/gfx/tools/fsbench/fsbench.py synth --key K --json K_b.json --msl K_b.metal [--cb DIR] [--fill rich|zero] [--w W] [--h H] --out scene.json
 python3 dm/gfx/tools/fsbench/fsbench.py cscene --log game.log --frame F --key K --json K_b.json --msl K_b.metal [--cb DIR] [--groups AxBxC] [--draw N] [--fill rich|zero] --out scene.json
 python3 dm/gfx/tools/fsbench/fsbench.py variants <base.metal> <dir> [name...]   # source variants (VARIANTS in fsbench.py), "+" combines
-python3 dm/gfx/tools/fsbench/fsbench.py compile <in.metal> <out.metallib> [extra...]   # the chain's Metal flags (dmsh_build.MAC_METAL)
+python3 dm/gfx/tools/fsbench/fsbench.py compile <in.metal> <out.metallib> [extra...]   # the chain's Metal flags (dmsh_chain.MAC_METAL)
 fsbench stats <lib.metallib> [fn] [colour MTLPixelFormat] [--msl <file>]   # registers, spill, instruction mix of the fragment stage; its interpolants come from
                                                                            # <lib>.metal beside the library or --msl, and stats stops without one
 fsbench vstats <lib.metallib> [fn]                                         # a vertex function's statistics beside a null fragment (every stage printed)
@@ -33,6 +33,8 @@ fsbench crun <scene.json> <out dir> <lib[@t<N>]>…                          # t
 ### Output comparison and timing
 
 `run` prints one `output` line for the first library and a `diff` line for each of the others: bit-exact, or the share of pixels that differ and by how much. It ends with a `time` table: the median ms of a pass with its IQR, the net ms after subtracting a null shader, and the change against the first library. The output images (`.png`, `.diff.png`) and float dumps (`.rgba32f`) go to the out dir.
+
+`run` pairs the fragment shader with a synthetic trivial full-screen vertex stage generated from its `main0_in` interpolants, so timings measure fragment cost under that synthetic VS rather than the game's vertex stage. Any `user(locnN)` mismatch between the generated VS and the compiled fragment library fails pipeline creation.
 
 `crun` compares each written buffer or storage image in place, and where words differ, also as a multiset of 32-bit words. Some kernels differ from themselves between dispatches (atomic appends in scheduling order, or racing writes), so judge a variant against the first library run against a copy of itself.
 

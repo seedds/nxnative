@@ -3,7 +3,7 @@
 
   fsbench.py tool                                  build the fsbench binary (beside this file, in $FSBENCH_BIN or the work folder given by --bin)
   fsbench.py fetch <img> <key> <dir>               the shader's _b.metal / _b.json / _b.metallib from a build's shader image (shader_lib.py cat)
-  fsbench.py compile <in.metal> <out.metallib>     one source through the chain's compile (dmsh_build.MAC_METAL flags, -fbracket-depth=1024)
+  fsbench.py compile <in.metal> <out.metallib>     one source through the chain's compile (dmsh_chain.MAC_METAL flags, -fbracket-depth=1024)
   fsbench.py scene --log game.log --frame F --pass P --key K --json K_b.json --msl K_b.metal --cb DIR [--draw N] [--fill rich|zero] [--lights N] --out scene.json
   fsbench.py synth --key K --json K_b.json --msl K_b.metal [--cb DIR] [--fill rich|zero] [--w W] [--h H] --out scene.json   a synthetic fragment scene
   fsbench.py cscene --log game.log --frame F --key K --json K_b.json --msl K_b.metal [--cb DIR] [--groups AxBxC] [--draw N] [--fill rich|zero] --out scene.json   a compute dispatch
@@ -15,7 +15,11 @@ import argparse, glob, json, os, re, struct, subprocess, sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, '..', '..', '..', '..'))
-METAL = ['xcrun', '-sdk', 'macosx', 'metal', '-c', '-O1', '-fpreserve-invariance', '-fwrapv', '-fbracket-depth=1024']   # dmsh_build.MAC_METAL + METAL_DEPTH
+if os.path.dirname(HERE) not in sys.path:
+    sys.path.insert(0, os.path.dirname(HERE))
+import dmsh_chain
+
+METAL = [*dmsh_chain.MAC_METAL, '-fbracket-depth=1024']   # dmsh_chain.MAC_METAL + dmsh_build.METAL_DEPTH (dmsh_build runs a build on import)
 
 def compile_msl(src, lib, extra=()):
     air = lib + '.air'

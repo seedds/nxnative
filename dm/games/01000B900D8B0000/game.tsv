@@ -1,0 +1,33 @@
+# Cadence of Hyrule, Switch update 1.5.0. Nintendo SDK 6.5.0, NVN, FMOD.
+
+# ---- Identity ----
+title_id	01000B900D8B0000
+program_id	01000B900D8B0000
+
+# ---- App ----
+name	Cadence of Hyrule: Crypt of the NecroDancer featuring The Legend of Zelda
+ipa	CadenceOfHyrule.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.5.0	main=095b8bf19189f1a0323fe41b49abb6ee	subsdk0=305ef5b2e6cd40196faf6e42e21b222d	subsdk1=8d073b25b9abda677e6967cef9ef6070	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# Load order on Horizon. subsdk0 is NintendoSDK_movie and subsdk1 is GLSLC.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	sound_banks/DLC_Music_Common.bank
+zip_store	.bank:.bffnt:.bin:.mp4:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game's 3.14 GiB heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/shaders_bin/=shadersbin
+shader_note	Cadence of Hyrule: Crypt of the NecroDancer featuring The Legend of Zelda shaders

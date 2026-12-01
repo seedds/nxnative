@@ -45,6 +45,13 @@
 "setting.DM_OPMODE.label" = "Console mode";
 "setting.DM_OPMODE.option.1" = "Docked";
 "setting.DM_OPMODE.option.0" = "Handheld";
+"setting.DM_DISPLAY_RES.label" = "TV resolution";
+"setting.DM_DISPLAY_RES.note" = "Higher renders more pixels: slower and warmer.";
+"setting.DM_DISPLAY_RES.option.auto" = "Automatic";
+"setting.DM_DISPLAY_RES.option.720" = "720p";
+"setting.DM_DISPLAY_RES.option.1080" = "1080p";
+"setting.DM_DISPLAY_RES.option.1440" = "1440p";
+"setting.DM_DISPLAY_RES.option.2160" = "4K";
 "setting.DM_PRESENT_UPSCALE.label" = "Upscaling";
 "setting.DM_PRESENT_UPSCALE.note" = "Uses more GPU time and can increase heat.";
 "setting.DM_PRESENT_UPSCALE.option.off" = "Standard";

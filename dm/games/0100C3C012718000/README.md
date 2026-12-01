@@ -16,6 +16,12 @@ The development build ran on Apple M6 with macOS 27.2.1 (26B131), Xcode 27.2 (27
 
 After accepting the first-launch terms, select **Start** with J (Switch A). WASD moves, Shift and the arrow keys control the camera, and U (Switch X) enters or exits a vehicle. The profile uses the full virtual gamepad layout for the right stick.
 
+## Frame rate
+
+The profile targets 60 fps through the shared Unreal timing code. The game sets `t.MaxFPS` to 30 and `rhi.SyncInterval` to 2. The host sets both threads' copies to 60 fps and one vsync. The rewriter found both variables by their registered names at different addresses in the base release and update 1.0.8. The launcher's 30 fps option keeps the stock rate. A direct host run can use `DM_FPS_TARGET=0` for stock timing. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+On Apple M6, two windowed 1.0.8 development runs stood at the same spot on Callahan Bridge. In 10-second samples, stock timing averaged 29.9 fps (33.37 ms median, 35.31 ms p95) and `DM_FPS_TARGET=60` averaged 59.8 fps (16.71 ms median, 17.56 ms p95). The HUD clock advanced 15 game minutes in 15.4 seconds at stock and in 15.2 seconds at 60. Both runs exited cleanly with no runtime red lines or recorded audio underruns.
+
 ## Found on this game
 
 - **Resolved on the opening route.** The current pak reader decodes the 16,057-byte `Engine/Config/BaseCompat.ini` in one Zlib block. Both paks split with zero unreadable files, and 3D geometry renders at Callahan Bridge. [Single-block Unreal pak entries truncated by their 6-bit block size](../../../docs/reference/shaders.md#single-block-unreal-pak-entries-truncated-by-their-6-bit-block-size)

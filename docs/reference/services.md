@@ -637,6 +637,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`, v65536), on the Mac with the keyboard and `DM_KEYS`: after the fix the applet is not opened once in 220 s, and Play leads to its one-controller screen ("press the button") and into a doubles Tennis match at its serve prompt. Pokémon: Let's Go, Eevee! (`0100187003A36000`, v131072, provisional profile) reports Handheld | JoyLeft | JoyRight | Palma (`0x5a`, `main+0x1400bc`). The PR author checked docked keyboard input on the Mac with the single-Joy-Con fallback.
 - **Check:** `t_hid` (`t_unsupported_style`, `t_single_joy_fallback`, `t_style_read_snapshot`).
 
+### Controls on an emulated single Joy-Con
+
+- **Symptom:** a game that asks for SL and SR together stays on its title screen when played with the Mac keyboard or scripted input.
+- **Symptom:** WASD moves the player a quarter turn off in a game that requests horizontal Joy-Con hold.
+- **Cause:** the whole controller's input carried no rail buttons, and `single_joy_fold` copied the stick axes into the chosen Joy-Con's upright coordinates. A real Joy-Con reports its axes in its own frame. The game rotates those coordinates based on how the player holds it.
+- **Fix:** `front_mac.m` sends SL and SR from **[** and **]**. `DM_KEYS` and `DM_CTL` accept `SL` and `SR`, and `DM_REC` writes them. `single_joy_fold` maps the rail buttons to the chosen side and converts whole-controller stick axes to that side's upright frame when the game has set horizontal hold. `fill_joy` continues to take real Joy-Con state directly. `t_hid` checks both sides, the default vertical mapping, FullKey filtering and the recording format.
+- **Found on:** [Super Mario Party 1.1.0](../../dm/games/010036B0034E4000/README.md).
+
 ### Live controller motion
 
 - **Symptom:** motion controls do nothing with a controller that has a gyroscope (Breath of the Wild: aiming with its Motion Controls option on); the six-axis sensor always lies flat.

@@ -387,6 +387,7 @@ static int key_bit(unsigned short code) {
         case 12: return 6;  case 14: return 7;  case 6: return 8;   case 8: return 9;    // Q E Z C → L R ZL ZR
         case 36: return 10; case 48: return 11;                                          // Return Tab → + −
         case 123: return 12; case 126: return 13; case 124: return 14; case 125: return 15; // ← ↑ → ↓
+        case 33: return 26; case 30: return 27;                                          // [ ] → SL SR on a single Joy-Con
     }
     return -1;
 }

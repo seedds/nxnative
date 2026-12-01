@@ -40,6 +40,14 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(s['options'], [list(l) for l in settings.nacp.LANGUAGES])
         self.assertEqual((s['default'], s['note']), ('en-US', settings.UNKNOWN_LANGUAGES))
 
+    def test_button_prompts_row_is_for_a_game_with_xbox_prompts_on_the_mac(self):
+        OOT = '0400486024DEC000'   # its profile folder has xbox_prompts.py
+        s = build(OOT, 'nvn', 'mac')['DM_BUTTON_PROMPTS']
+        self.assertEqual((s['kind'], s['section'], s['default'], s.get('level')), ('choice', 'Controls', 'auto', 'basic'))
+        self.assertEqual(s['options'], [['auto', 'Automatic'], ['xbox', 'Xbox'], ['switch', 'Nintendo Switch']])
+        self.assertNotIn('DM_BUTTON_PROMPTS', build(OOT, 'nvn', 'ios'))   # only the Mac app builds the folder
+        self.assertNotIn('DM_BUTTON_PROMPTS', build(BOTW, 'nvn', 'mac'))   # a game with no xbox_prompts.py in its profile
+
     def test_upscaling_is_opt_in_for_every_graphics_api(self):
         for api, gid in [('nvn', BOTW), ('vulkan', '0100535012974000'), ('gl', '010014E00DB56000')]:
             with self.subTest(api=api):

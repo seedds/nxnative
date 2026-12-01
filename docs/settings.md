@@ -4,7 +4,7 @@ The screen before the game starts shows the settings the game supports. A settin
 
 - [Tested defaults](#tested-defaults)
 - [Game](#game): [Frame rate](#frame-rate), [Render scale](#render-scale), [Console mode](#console-mode), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Picture](#picture), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
-- [Controls](#controls): [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
+- [Controls](#controls): [Button prompts](#button-prompts), [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
 - [In-game menu](#in-game-menu)
@@ -115,6 +115,10 @@ iPhone and iPad. **Automatic**, the default, turns with the device as before: la
 Shows the frames per second at the top left.
 
 ## Controls
+
+### Button prompts
+
+Mac apps of a game that has them (Ocarina of Time): which controller the game's on-screen button prompts are drawn for. **Automatic** (the default) draws the Xbox prompts when an Xbox controller is connected as the game starts, **Xbox** always, **Nintendo Switch** never: the game's own. The game's prompts are a Switch's (A right, B bottom, X top, Y left, the shoulders L and R), so the Xbox ones are made from the game's own files at the build and put in front of them: the action prompt's four buttons read Y top, A bottom, X left, B right, the shoulders LB, RB, LT and RT, and the menu buttons Menu and View. With them the controller is mapped by its labels, not by position: the bottom button, A on an Xbox pad, is the game's A. The choice is made as the game starts (the game reads its fonts and layouts then), so a controller connected later changes it at the next start. In an `env.txt`: `DM_BUTTON_PROMPTS=auto`, `xbox` or `switch`.
 
 **Microphone (Mac).** Apps that support microphone input have this switch off by default. Turn it on and press Play to grant macOS access. The first enabled launch can ask even if the settings window is hidden. Choose an input device while the switch is on. Microphone gain is under Advanced settings.
 
@@ -308,6 +312,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
+| Button prompts (Mac, a game that has Xbox prompts) | `DM_BUTTON_PROMPTS` | `auto`, `xbox`, `switch` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `3` |

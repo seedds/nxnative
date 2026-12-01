@@ -9,7 +9,7 @@
 @implementation TestButton
 @end
 @interface TestController : NSObject
-@property NSString *productCategory;
+@property NSString *productCategory, *vendorName;
 @property GCControllerPlayerIndex playerIndex;
 @end
 @implementation TestController
@@ -48,5 +48,22 @@ int main(void) { @autoreleasepool {
     for (int p = 0; p < 4; p++) { assert(dm_pad_lights(gc, p) == 1); assert(c.playerIndex == want[p]); }
     for (int p = 4; p < 8; p++) { c.playerIndex = GCControllerPlayerIndex2; assert(dm_pad_lights(gc, p) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset); }
     c.playerIndex = GCControllerPlayerIndex3; assert(dm_pad_lights(gc, -1) == 0); assert(c.playerIndex == GCControllerPlayerIndexUnset);
+    // An Xbox pad: GameController's category, or a name that says so; no other pad
+    TestController *x = [TestController new]; x.productCategory = @"Xbox One"; assert(dm_pad_xbox((GCController *)(id)x));
+    x.productCategory = @"HID"; x.vendorName = @"Xbox 360 Wired Controller"; assert(dm_pad_xbox((GCController *)(id)x));
+    x.productCategory = @"DualSense"; x.vendorName = @"DualSense Wireless Controller"; assert(!dm_pad_xbox((GCController *)(id)x));
+    x.productCategory = @"Switch Pro Controller"; x.vendorName = @"Pro Controller"; assert(!dm_pad_xbox((GCController *)(id)x));
+    assert(!dm_pad_xbox((GCController *)(id)[TestController new]));
+    // With the Xbox prompts the game's A is drawn at the bottom, where buttonA is: every pad maps by name, so GameController's A reaches the Switch A
+    setenv("DM_BUTTON_PROMPTS", "xbox", 1);
+    for (NSString *k in @[@"Xbox One", @"DualSense", @"HID", @"Switch Pro Controller"]) {
+        assert(face(k, 'A') == DM_BTN_A); assert(face(k, 'B') == DM_BTN_B); assert(face(k, 'X') == DM_BTN_X); assert(face(k, 'Y') == DM_BTN_Y);
+    }
+    setenv("DM_BUTTON_PROMPTS", "switch", 1);   // the game's own prompts: by position again
+    assert(face(@"Xbox One", 'A') == DM_BTN_B && face(@"Xbox One", 'B') == DM_BTN_A);
+    setenv("DM_BUTTON_PROMPTS", "auto", 1);   // a choice not made
+    assert(face(@"Xbox One", 'A') == DM_BTN_B);
+    unsetenv("DM_BUTTON_PROMPTS");
+    assert(face(@"Xbox One", 'A') == DM_BTN_B);
     printf("t_pad_apple OK\n");
 } return 0; }

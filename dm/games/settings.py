@@ -86,6 +86,7 @@ def build(gid, patched, control, other_programs=()):
     def shown(cond, n):
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
+        if cond.startswith('profile:'): return g.table(cond[8:]).is_file()   # the game's profile folder has this file (xbox_prompts.py: the game has Xbox button prompts)
         if cond == 'mac-mic': return mac_mic
         if cond == 'vi-hdr':
             if not vi_hdr: vi_hdr.append(nso_syms.imports_prefix((m for folder in (patched, *other_programs) for m in game_modules(folder)), '_ZN2nn2vi21QueryDisplayHdrStatus'))

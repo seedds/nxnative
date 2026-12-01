@@ -1289,9 +1289,15 @@ class RewriteWorkers(Base):
             with self.subTest(value=value):
                 out = self.tmp / f'patched-{value or "auto"}'
                 env = {'DM_GAME': str(self.src), 'DM_REWRITE_J': value}
+                def fake_rewrite(cmd, **kw):
+                    dst, mod = Path(cmd[3]), cmd[4]
+                    (dst / f'{mod}.patched.bin').write_bytes(b'rewritten')
+                    (dst / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                    (dst / f'{mod}.gates.tsv').write_text('')
+                    return mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])
                 with mock.patch.object(nsp, 'collect_nros', return_value={}), mock.patch.object(nsp, 'patch_files', return_value=[]), \
                      mock.patch.object(nsp.os, 'cpu_count', return_value=14), mock.patch.object(nsp.time, 'sleep'), \
-                     mock.patch.object(nsp.proc_group, 'Group', return_value=mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])) as popen:
+                     mock.patch.object(nsp.proc_group, 'Group', side_effect=fake_rewrite) as popen:
                     nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
                 self.assertEqual(popen.call_args.kwargs['env']['DM_REWRITE_J'], expected)
                 self.assertEqual(env['DM_REWRITE_J'], value)

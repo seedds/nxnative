@@ -958,9 +958,7 @@ def build_modules_key(patched):
 
 
 def modules_complete(dst, names, has_nro):
-    if not (dst / '.done').is_file(): return False
-    if (dst / 'nro.tsv').is_file() != has_nro: return False
-    return all((dst / f'{m}.{ext}').is_file() for m in names for ext in ('patched.bin', 'fixups.tsv', 'gates.tsv'))
+    return (dst / '.done').is_file() and tool_inputs.rewrite_outputs_complete(dst, names, has_nro)
 
 
 def modules_for(tree, g, rewrite, jobs):
@@ -1013,6 +1011,10 @@ def modules_for(tree, g, rewrite, jobs):
         )
     except proc_group.ParallelError as e:
         raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {e.item} (see {e.log})') from None
+    missing = tool_inputs.missing_rewrite_outputs(tmp, src, has_nro)
+    if missing:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} finished without expected outputs: {", ".join(missing)}')
     (tmp / '.done').write_text('')
     if dst.exists():
         if modules_complete(dst, src, has_nro):

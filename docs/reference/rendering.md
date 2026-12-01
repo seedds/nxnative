@@ -192,6 +192,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md#files-and-shaders) (four shaders, 3,813 draws in a run to the diner). The same red line is recorded on [FINAL FANTASY RESONANCE](../../dm/games/0100606026F12000/README.md), [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](../../dm/games/0100C2A01A730000/README.md), [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) and [Hyrule Warriors: Age of Calamity](../../dm/games/01002B00111A2000/README.md), none of them run with this rule.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_cube_placeholder` also covers a 2D texture and one- and five-layer 2D arrays in a `texture3d` argument: an unselected fallback leaves the real volume's output alone, a selected one reads zero.
 
+### A 3D texture in a 2D array slot binds the zero 2D array
+
+- **Symptom:** `[RED] texture type mismatch: shader … declares slot … as Metal type 3, texture ID … is type 7 … bound as is`.
+- **Cause:** a game can leave a 3D texture bound in a slot its shader declares as `texture2d_array`, and Metal cannot create a `texture2d_array` view of a 3D texture. In Ocarina of Time, UI merge shaders leave a 3D volume bound in slot 7 while an active branch skips sampling it. What the Switch reads if that 3D descriptor is sampled through a 2D-array instruction is not known.
+- **Fix:** `tex_fit_view` handles pure `fit_layers` view creation and returns `nil` when no view bridges the types; handle-array callers (`htab_gpu`, `TEXU` array, `TEXD`, `TEXA`) call `tex_fit_view` directly so unbridgeable elements (including 2D in 3D and 3D in 2D array) take the caller's own typed zero resource without being marked real. Single-slot `tex_fit` calls `tex_fit_view` and, for supported unbridgeable pairs (2D/short-array in cube, 2D/2D-array in 3D, and 3D in 2D array), binds a zero texture of the shader's declared pixel class (`dpf`) and logs the first case (`2D array binding fallback`).
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#open): UI merge shader `9b310b3349825e9a` (plus `c0aff0eee66cda0f` and `09ab31c69af710c9` reported in [PR #2311](https://github.com/seedds/nxnative/pull/2311)) at slot 7.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_cube_placeholder` covers a 3D descriptor in a `texture2d_array` slot on the GPU under Metal API validation (unselected branch preserves the real volume's output, selected branch reads zero), typed integer fallbacks (`uint` / `sint`) across 2D-array, cube and 3D slots, and `tex_fit_view` returning `nil` for handle-array callers.
+
 ### Multisample texture slots
 
 - **Symptom:** `[RED] texture type mismatch: shader … declares slot … as Metal type 2, texture ID … is type 4 (NVN target 5, …); bound as is`, for a shader whose MSL declares the slot `texture2d_ms`.

@@ -30,6 +30,7 @@ import sys
 import tempfile
 import time
 import traceback
+from typing import Any
 import zlib
 
 REPO = Path(__file__).resolve().parents[3]
@@ -104,7 +105,7 @@ class InputFile:
         return self.path
 
 
-def import_shader_split():
+def import_shader_split() -> Any:   # an import by name at run time: Any, so callers may set its module globals (the Yaz0 tests and harness switch _YAZ0_NATIVE)
     """shader_split loads a game profile at import: any profile does (its readers do not depend on it); DM_GAME is put back after, as other tests expect no default game"""
     had = os.environ.get('DM_GAME'); os.environ['DM_GAME'] = had or '010015100B514000'
     try: return importlib.import_module('shader_split')

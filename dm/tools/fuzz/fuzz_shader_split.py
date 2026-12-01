@@ -198,7 +198,9 @@ def seeds():
 
 def check(data):
     # Fuzz the pure-Python Yaz0 fallback independently: Atheris instruments Python bytecode, while yaz0.c is tested under ASan/UBSan in the C sanitizer job.
-    prev, ss._YAZ0_NATIVE = ss._YAZ0_NATIVE, False
+    state = vars(ss)
+    prev = state['_YAZ0_NATIVE']
+    state['_YAZ0_NATIVE'] = False
     try:
         if data[:4] == b'SDF\0': found = kpka.sdf_shaders(data, '/fuzz.sdf')
         elif data[:4] == b'NXSD':
@@ -214,7 +216,7 @@ def check(data):
     except SystemExit as e:
         if not str(e).startswith('[RED] '): raise   # red(): the declared rejection
     finally:
-        ss._YAZ0_NATIVE = prev
+        state['_YAZ0_NATIVE'] = prev
         ss.BAHS_VAR.clear()
 
 

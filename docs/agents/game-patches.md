@@ -58,6 +58,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `engine` | Hedgehog Engine 2 texture mip unmap offsets | rendering | blocked: the tested Sonic Frontiers build lacks both instruction sequences | checked: both NVN unmap callers disassembled on Shadow v1.00 and v1.10 | 1 | [SONIC X SHADOW GENERATIONS](../../dm/games/01005EA01C0FC000/README.md) | the two engine functions supply page indices where NVN requires byte offsets |
 | `game` → `engine` | Hedgehog Engine frame wait for 60 Hz | frame rate | blocked: no other supported Hedgehog Engine 1 game with this loop has been identified | checked: frame wait loop and NVN present interval on Sonic Generations 1.01 | 1 | [Sonic Generations](../../dm/games/01005EA01C0FC001/README.md) | the engine compares its measured time with an immediate wait threshold and updates using elapsed time |
 | `build` → `game` | screen shape: the sizes, the view, the layouts' projection and their edge widgets (DM_SCREEN_ASPECT) | rendering | blocked: the stubs have no function-matched form yet | judgement | 1 | [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) | the output size is the host's, but where the game takes its sizes, its cameras and its layouts are this build's code |
+| `build` → `game` | Select the native 60 fps timing mode for one-player races | frame rate | blocked: the selector is an inline site outside the unwind ranges in 1.41; the base has the equivalent selection in a separate leaf without an unwind range | checked: the selector and native timing table in base and 1.41; the race startup reads the requested row to set Unreal, the race interval and the race scale | 1 | [Sonic Racing: CrossWorlds](../../dm/games/01006E001823C000/README.md) | Sonic chooses its simulation and Unreal rates together. The shared Unreal override alone leaves the 30 Hz race step and speeds up the countdown. |
 | `game` → `engine` | Snowdrop three-pool allocator: 12 GB of ranges → 4 GB | address space | blocked: only this game has been checked with the older initializer and this allocation split | checked: unique function and original bytes on 1.0 and 1.05; pool use measured on the Mac, 2026-10-31 | 1 | [South Park: The Fractured But Whole](../../dm/games/01008F2005154000/README.md) | the older initializer holds the pool bounds in separate immediates; its complete function moves between game builds. The 4 GB size works around the iPhone's address-space limit |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: Switch 1.0.6 initializer and iPhone-layout boot on Mac | 1 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md) | the matched SORA initializer computes both the SDK reservation and its free ranges from this size |
 | `build` → `game` | 60 fps intervals and dynamic-resolution constants | frame rate | kept: 1.0.3 (v131072) is the newest update of both releases and likely their last: a function match would serve no other build; the rewriter would also need matched rules that write fixups and declare capabilities, a new mechanism (2026-11-09) | checked: both releases' mains, where the host's rows for them were found; the global main's sites mapped into ASTRAL CHAIN and Bayonetta 1-3 (2026-11-09) | 2 | [NieR:Automata The End of YoRHa Edition (010056B015FE8000)](../../dm/games/010056B015FE8000/README.md); [NieR:Automata The End of YoRHa Edition (0100B8E016F76000)](../../dm/games/0100B8E016F76000/README.md) | the game's own constants; the Asian release's function is the global one's 0x13c0 further on, so one function-matched rule could serve both releases. No PlatinumGames sibling shares the code: none of its sites has an exact match in ASTRAL CHAIN or Bayonetta 1-3 (nso_fnmap, 2026-11-09) |
@@ -113,6 +114,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Sonic Generations](#sonic-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
+| [Sonic Racing: CrossWorlds](#sonic-racing-crossworlds) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -706,6 +708,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game` → `engine`**, frame rate, blocked: no other supported Hedgehog Engine 1 game with this loop has been identified, checked: frame wait loop and NVN present interval on Sonic Generations 1.01: Hedgehog Engine frame wait for 60 Hz. The engine compares its measured time with an immediate wait threshold and updates using elapsed time
 
 - **function-matched** (`main` of builds without CUTS): Hedgehog Engine frame wait for 60 Hz: 1 function, 1 cut
+
+### Sonic Racing: CrossWorlds
+
+[Sonic Racing: CrossWorlds](../../dm/games/01006E001823C000/README.md), `01006E001823C000`, [patches.py](../../dm/games/01006E001823C000/patches.py).
+
+- **`build` → `game`**, frame rate, blocked: the selector is an inline site outside the unwind ranges in 1.41; the base has the equivalent selection in a separate leaf without an unwind range, checked: the selector and native timing table in base and 1.41; the race startup reads the requested row to set Unreal, the race interval and the race scale: Select the native 60 fps timing mode for one-player races. Sonic chooses its simulation and Unreal rates together. The shared Unreal override alone leaves the 30 Hz race step and speeds up the countdown.
+
+- **1.41 `main`** `6455a932…` ([patches.py:4](../../dm/games/01006E001823C000/patches.py#L4))
+  - cut `+0x4bce820`: Select the native 60 fps timing mode for one-player races
 
 ### SONIC X SHADOW GENERATIONS
 

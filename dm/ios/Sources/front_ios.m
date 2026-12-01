@@ -4,6 +4,9 @@
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
@@ -14,6 +17,7 @@
 #import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
+#include "game_profile.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
 #include "dm_lan_peers.h"
@@ -611,6 +615,91 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+// Screenshots: the in-game menu's Take Screenshot, or a controller's Capture / Share button, captures the next presented frame at the view's own size (the picture the player
+// sees, in the current screen orientation), into the Photos library. The graphics side draws the frame through the same present encoding into an offscreen texture of the
+// drawable's size (mtl_grab_next_present, the whole-window capture path) and hands back a CGImage; a short flash and a label confirm it on the main thread. The system's own
+// screenshot takes the HDR layer as it is and can come out overexposed, so the host takes the frame before the present's tone map.
+void mtl_grab_next_present(void (^cb)(CGImageRef img));   // nvn_mtl.m: no header yet; the graphics tests include the .m directly
+static UIView *g_shot_toast;
+static NSString *front_screenshot_dir(void) {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return nil;
+    return [[docs stringByAppendingPathComponent:@"Screenshots"] stringByAppendingPathComponent:[NSString stringWithFormat:@"%016llX", (unsigned long long)DM_GAME_PROGRAM_ID]];
+}
+static void shot_flash(void) {
+    UIView *host = g_root.view; if (!host) return;
+    UIView *f = [[UIView alloc] initWithFrame:host.bounds];
+    f.backgroundColor = UIColor.whiteColor; f.alpha = 0.55f; f.userInteractionEnabled = NO;
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host addSubview:f];
+    [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0.0f; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
+}
+static void shot_toast(NSString *text, int flash) {
+    UIView *host = g_root.view; if (!host) return;
+    if (flash) shot_flash();
+    [g_shot_toast removeFromSuperview];
+    UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"camera.fill"]]; icon.tintColor = UIColor.whiteColor;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]]; row.spacing = 8; row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:row]; [host addSubview:pill];
+    UILayoutGuide *safe = host.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16], [row.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+        [row.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor], [pill.heightAnchor constraintEqualToConstant:40],
+        [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
+    g_shot_toast = pill; pill.alpha = 0.0f;
+    [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_shot_toast != pill) return;
+        [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
+    });
+}
+// The graphics side hands back the CGImage on a completion queue; write it to a temporary PNG, then hand that to Photos. A refused import (no permission) keeps the PNG
+// in Documents/Screenshots/<title ID>/ (visible in the Files app) instead, so a capture is never lost.
+static void shot_import_photos(CGImageRef img, NSString *tmp, NSString *fallback) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!img) { shot_toast(@"Screenshot not saved", 0); return; }
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
+    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    if (dst) CGImageDestinationAddImage(dst, img, NULL);
+    BOOL wrote = dst && CGImageDestinationFinalize(dst);
+    if (dst) CFRelease(dst); if (url) CFRelease(url);
+    if (!wrote) { shot_toast(@"Screenshot not saved", 0); return; }
+    [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+        [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:[NSURL fileURLWithPath:tmp]];
+    } completionHandler:^(BOOL success, NSError *error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (success) { [fm removeItemAtPath:tmp error:nil]; shot_toast(@"Screenshot saved to Photos", 0); return; }
+            LOG("[RED] front end: screenshot: the photo library refused it (%s); keeping it in Files", error.localizedDescription.UTF8String ?: "?");
+            BOOL kept = NO;
+            if (fallback && [fm createDirectoryAtPath:fallback.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil]) {
+                if ([fm moveItemAtPath:tmp toPath:fallback error:nil]) kept = YES;
+                else if ([fm copyItemAtPath:tmp toPath:fallback error:nil]) { kept = YES; [fm removeItemAtPath:tmp error:nil]; }
+            }
+            if (!kept) [fm removeItemAtPath:tmp error:nil];
+            shot_toast(kept ? @"Screenshot saved to Files" : @"Screenshot not saved", 0);
+        });
+    }];
+}
+void front_screenshot_take(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
+    if (!g_root) return;   // the launcher, or no game window yet
+    NSDateFormatter *df = [NSDateFormatter new]; df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss"; df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *stamp = [df stringFromDate:NSDate.date];
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%ld.png", (long)NSDate.date.timeIntervalSince1970];
+    NSString *dir = front_screenshot_dir();
+    NSString *fallback = dir ? [dir stringByAppendingFormat:@"/%@.png", stamp] : nil;
+    shot_toast(@"Saving screenshot…", 1);
+    // Grab the next frame through the present path at the drawable's size: a window texture held at another shape (an ACNH union canvas turned from portrait to landscape)
+    // would otherwise give a portrait PNG with the landscape picture letterboxed into it. The callback runs on a graphics completion queue; the photo work hops to the main thread.
+    mtl_grab_next_present(^(CGImageRef img) {
+        if (!img) { dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(@"Screenshot not saved", 0); }); return; }
+        shot_import_photos(img, tmp, fallback);
+    });
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;

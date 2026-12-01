@@ -637,6 +637,11 @@ static BOOL pad_listen(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (g) {
         for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
+        // Capture / Share takes a screenshot through the host (front_screenshot_take): the frame before the present's tone map, so an HDR picture is not overexposed
+        GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
+        if (share && !share.pressedChangedHandler) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+            (void)b; (void)v; if (down) dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); });
+        };
         if (g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
             (void)el;

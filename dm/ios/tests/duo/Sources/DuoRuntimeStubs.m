@@ -117,6 +117,7 @@ bool dm_show_launcher(void *viewController, void (*done)(void)) { (void)viewCont
 
 uint64_t g_t0_ns;
 uint64_t now_ns(void) { return 1; }
+void dm_gfx_shot_at(long k, const char *path) { (void)k; (void)path; }   // the harness takes no pictures; the screenshot wiring is compile/link tested (DuoGameMenuTests)
 uint64_t mtl_present_count(void) { return 0; }
 void mtl_present_edr(float potential, float live) { (void)potential; (void)live; }
 __thread _Atomic int dm_host_work;

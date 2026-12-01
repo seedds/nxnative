@@ -728,6 +728,12 @@ check_t_dlss_scaler: RUN_ENV = MTL_DEBUG_LAYER=1
 t_int_float_view: t_int_float_view.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_int_float_view.m $(MTL_T_SRC) $(FW)
 check_t_int_float_view: RUN_ENV = MTL_DEBUG_LAYER=1
+t_keysnap: t_keysnap.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_keysnap.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_keysnap
+check_t_keysnap: t_keysnap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_keysnap
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_keysnap
 check_t_pfv: RUN_ENV = MTL_DEBUG_LAYER=1
 t_integer_blend: t_integer_blend.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_integer_blend.m $(MTL_T_SRC) $(FW)

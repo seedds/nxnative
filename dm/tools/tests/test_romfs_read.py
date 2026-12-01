@@ -48,6 +48,15 @@ class ReadImage(unittest.TestCase):
         with romfs.open(self.root / 'output', 'wb') as f: f.write(b'normal output')
         self.assertEqual((self.root / 'output').read_bytes(), b'normal output')
 
+    def test_image_children_is_lazy_and_validates_directory_eagerly(self):
+        img = romfs.Image(self.image)
+        children = img.children(0)
+        self.assertIs(iter(children), children)
+        first = next(children)
+        self.assertEqual(first[0], 'a')
+        self.assertEqual([name for name, _ in img.children(0)], ['a', 'data'])
+        with self.assertRaises(NotADirectoryError): img.children(img.find('a'))
+
     def test_scan_reuses_descriptors_and_closes_the_backing_on_error(self):
         with patch.object(romfs._os, 'dup', wraps=romfs._os.dup) as duplicate:
             with self.assertRaisesRegex(RuntimeError, 'stop scan'), romfs.reuse_descriptors([self.image]):
@@ -98,6 +107,25 @@ class ReadImage(unittest.TestCase):
         with romfs.open(self.virtual / 'data/zero', 'rb') as f: self.assertEqual(f.read(), b'')
         with romfs.open(self.virtual / 'data/game.zip', 'rb') as f, zipfile.ZipFile(f) as z:
             self.assertEqual(z.read('member'), b'archive member')
+
+    def test_unbuffered_read_clamps_and_avoids_overreading(self):
+        sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            sizes.append(n)
+            return real_pread(fd, n, off)
+        with patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            with romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(32), self.data[:32])
+                self.assertEqual(f.read(0), b'')
+                f.seek(len(self.data) - 6)
+                self.assertEqual(f.read(1 << 30), self.data[-6:])
+                self.assertEqual(f.read(16), b'')
+            with self.assertRaises(ValueError): f.read(1)
+            with romfs.open(self.virtual / 'a', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(-1), b'prefix!')
+                self.assertEqual(f.read(), b'')
+        self.assertEqual(sizes, [32, 6, 7])
 
     def test_build_scanners_discover_the_same_inputs_from_image_and_folder(self):
         import gl_shaders

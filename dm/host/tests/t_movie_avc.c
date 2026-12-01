@@ -202,12 +202,14 @@ static size_t escaped_nal(writer *w, uint8_t *out) {
     }
     return n;
 }
-static void dpb_params(mavc *a, unsigned profile, int refs, int restriction, int reorder, int capacity) {
+static void dpb_params_ex(mavc *a, unsigned profile, int refs, int frame_only, int restriction, int reorder, int capacity) {
     writer w = {0}; uint8_t nal[1024];
     put(&w, 0x67, 8); put(&w, profile, 8); put(&w, 0, 8); put(&w, 41, 8); ue(&w, 0);
     if (profile == 100) { ue(&w, 1); ue(&w, 0); ue(&w, 0); put(&w, 0, 2); } // chroma, bit depths, bypass, scaling list
     ue(&w, 0); ue(&w, 0); ue(&w, 0); ue(&w, (unsigned)refs); put(&w, 0, 1);
-    ue(&w, 119); ue(&w, 67); put(&w, 1, 1); put(&w, 1, 1); put(&w, 0, 1);
+    ue(&w, 119); ue(&w, frame_only ? 67 : 33); put(&w, (unsigned)frame_only, 1);
+    if (!frame_only) put(&w, 1, 1); // mb_adaptive_frame_field_flag
+    put(&w, 1, 1); put(&w, 0, 1);
     put(&w, restriction, 1);
     if (restriction) {
         put(&w, 0, 8); put(&w, 1, 1); put(&w, 1, 1);
@@ -219,21 +221,45 @@ static void dpb_params(mavc *a, unsigned profile, int refs, int restriction, int
     ue(&w, 0); ue(&w, 0); put(&w, 0, 3); ue(&w, 0); ue(&w, 0); ue(&w, 0); put(&w, 0, 3); put(&w, 1, 1);
     n = escaped_nal(&w, nal); keep_ps(a, nal, n); a->dirty = 0; // the sentinel session substitutes decompression only
 }
-static void dpb_picture(mavc *a, int idr, int reference, int frame, int poc, int marker, int64_t pts, int adaptive) {
+static void dpb_params(mavc *a, unsigned profile, int refs, int restriction, int reorder, int capacity) {
+    dpb_params_ex(a, profile, refs, 1, restriction, reorder, capacity);
+}
+static void dpb_picture_ex(mavc *a, int idr, int reference, int slice_type, int frame, int poc, int marker, int64_t pts,
+                           int field_pic, int idr_discard, int idr_lt, const avc_mmco *mmco, int nmmco) {
     writer w = {0}; uint8_t au[1024] = {0, 0, 0, 1};
     put(&w, idr ? 0x65 : reference ? 0x41 : 1, 8);
-    ue(&w, 0); ue(&w, idr ? 2 : reference ? 0 : 1); ue(&w, 0); put(&w, (unsigned)frame & 15, 4);
+    ue(&w, 0); ue(&w, (unsigned)slice_type); ue(&w, 0); put(&w, (unsigned)frame & 15, 4);
+    if (!a->sp.frame_only) { put(&w, (unsigned)field_pic, 1); if (field_pic) put(&w, 0, 1); }
     if (idr) ue(&w, 0);
     put(&w, (unsigned)poc & 15, 4);
     if (!idr) {
-        if (!reference) put(&w, 1, 1); // B direct prediction
-        put(&w, 0, 1); put(&w, 0, 1); // reference override, list 0 modification
-        if (!reference) put(&w, 0, 1); // list 1 modification
+        if (slice_type == 1) put(&w, 1, 1); // B direct prediction
+        if (slice_type != 2) {
+            put(&w, 0, 1); put(&w, 0, 1); // reference override, list 0 modification
+            if (slice_type == 1) put(&w, 0, 1); // list 1 modification
+        }
     }
-    if (reference) { put(&w, adaptive, 1); if (idr) put(&w, 0, 1); else if (adaptive) ue(&w, 0); }
+    if (reference) {
+        if (idr) { put(&w, (unsigned)idr_discard, 1); put(&w, (unsigned)idr_lt, 1); }
+        else if (nmmco >= 0) {
+            put(&w, 1, 1);
+            for (int i = 0; i < nmmco; i++) {
+                ue(&w, mmco[i].op);
+                if (mmco[i].op == 1 || mmco[i].op == 3) ue(&w, mmco[i].a);
+                if (mmco[i].op == 2) ue(&w, mmco[i].a);
+                if (mmco[i].op == 3 || mmco[i].op == 6) ue(&w, mmco[i].b);
+                if (mmco[i].op == 4) ue(&w, mmco[i].a);
+            }
+            ue(&w, 0);
+        } else put(&w, 0, 1);
+    }
     put(&w, 1, 1); while (w.bit % 8) put(&w, 0, 1); put(&w, (unsigned)marker, 8);
     size_t n = escaped_nal(&w, au + 4);
     assert(!mavc_decode(a, au, (int)n + 4, pts));
+}
+static void dpb_picture(mavc *a, int idr, int reference, int frame, int poc, int marker, int64_t pts, int adaptive) {
+    dpb_picture_ex(a, idr, reference, idr ? 2 : reference ? 0 : 1, frame, poc, marker, pts,
+                   0, idr ? adaptive : 0, 0, NULL, !idr && adaptive ? 0 : -1);
 }
 static int64_t dpb_time(int frame, int cadence) {
     if (cadence == 0) return 0; // POC still orders streams with no useful timestamps
@@ -304,11 +330,20 @@ static void dpb_limits(void) {
     // An IDR drains the old sequence and starts its own DPB, even with restarting PTS.
     dpb_picture(a, 1, 1, 0, 0, 32, 0, 0);
     assert(mavc_take(a, 0, out, 16, 16, &pts) && pts == 3000 && !mavc_ready(a));
-    // Adaptive marking and reference-number gaps must not continue a sliding-window approximation.
-    dpb_picture(a, 0, 1, 1, 6, 33, 1000, 1); assert(!a->ordered);
+    // A frame_num gap drops exact DPB fullness tracking while keeping POC presentation order (even with zero PTS).
+    mavc_drop(a); dpb_picture(a, 1, 1, 0, 0, 16, 0, 0); assert(a->ordered && a->dpb_tracked);
+    dpb_picture(a, 0, 1, 3, 6, 19, 0, 0); assert(a->ordered && !a->dpb_tracked);
+    assert(mavc_take(a, 0, out, 16, 16, &pts) && out[0] == 16 && !pts && !mavc_ready(a));
+    dpb_picture(a, 0, 0, 4, 2, 17, 0, 0);
+    assert(mavc_take(a, 0, out, 16, 16, &pts) && out[0] == 17 && !pts && !mavc_ready(a));
+    dpb_picture(a, 0, 0, 4, 4, 18, 0, 0);
+    assert(mavc_take(a, 0, out, 16, 16, &pts) && out[0] == 18 && !pts && !mavc_ready(a));
+    assert(mavc_take(a, 1, out, 16, 16, &pts) && out[0] == 19 && !pts && !mavc_queued(a));
+    // An invalid MMCO operation falls back to PTS lookahead.
+    mavc_drop(a); dpb_picture(a, 1, 1, 0, 0, 32, 0, 0);
+    const avc_mmco bad_op = {.op = 7};
+    dpb_picture_ex(a, 0, 1, 0, 1, 6, 33, 1000, 0, 0, 0, &bad_op, 1); assert(!a->ordered && !a->dpb_tracked);
     assert(mavc_take(a, 0, out, 16, 16, &pts) && pts == 0 && !mavc_ready(a));
-    mavc_drop(a); dpb_picture(a, 1, 1, 0, 0, 16, 0, 0); assert(a->ordered);
-    dpb_picture(a, 0, 1, 3, 6, 19, 3000, 0); assert(!a->ordered);
     mavc_drop(a); dpb_params(a, 100, 4, 1, 5, 4); assert(!a->sp.valid); // reorder exceeds capacity
     dpb_params(a, 100, 4, 1, 2, 3); assert(!a->sp.valid); // capacity cannot hold the declared four references
     dpb_params(a, 100, 4, 1, 2, 5); assert(!a->sp.valid); // exceeds the level limit
@@ -318,6 +353,88 @@ static void dpb_limits(void) {
     assert(mavc_take(a, 0, out, 16, 16, &pts) && out[0] == 16 && !mavc_queued(a));
     dpb_picture(a, 0, 1, 1, 2, 17, 1000, 0);
     assert(mavc_take(a, 0, out, 16, 16, &pts) && out[0] == 17 && pts == 1000 && !mavc_queued(a));
+    synthetic_free(a);
+}
+// Adaptive reference marking (MMCO 1–6), long-term references and MBAFF frame pictures:
+// CRI Sofdec2 hands zero timestamps to the decoder, so B-pyramid streams with MMCO 1 must keep POC ordering.
+static void dpb_adaptive_and_long_term(void) {
+    mavc *a = synthetic_avc(); uint8_t out[16 * 16 * 3 / 2]; int64_t pts;
+    // 1. Hierarchical B-pyramid strict with MMCO 1 and zero PTS (max_num_reorder_frames = 2, max_dec_frame_buffering = 4).
+    dpb_params(a, 100, 4, 1, 2, 4);
+    int got = 0;
+    const avc_mmco m1_prev = {.op = 1, .a = 0};  // unmark frame_num - 1 (the B-ref)
+    const avc_mmco m1_old  = {.op = 1, .a = 3};  // unmark frame_num - 4 (the oldest ref)
+    dpb_picture_ex(a, 1, 1, 2, 0, 0, 16 + 0, 0, 0, 0, 0, NULL, -1); // I0 (fn 0)
+    dpb_picture_ex(a, 0, 1, 0, 1, 4, 16 + 4, 0, 0, 0, 0, NULL, -1); // P4 (fn 1)
+    dpb_picture_ex(a, 0, 1, 1, 2, 2, 16 + 2, 0, 0, 0, 0, NULL, -1); // B2 ref (fn 2)
+    dpb_picture_ex(a, 0, 0, 1, 3, 1, 16 + 1, 0, 0, 0, 0, NULL, -1); // B1 (fn 3)
+    dpb_picture_ex(a, 0, 0, 1, 3, 3, 16 + 3, 0, 0, 0, 0, NULL, -1); // B3 (fn 3)
+    while (mavc_take(a, 0, out, 16, 16, &pts)) { assert(out[0] == 16 + got && !pts); got++; }
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 3 && got == 3);
+    // P8 (fn 3) marks B2 (fn 2) unused with MMCO 1; B6 ref (fn 4) marks I0 (fn 0) unused with MMCO 1.
+    dpb_picture_ex(a, 0, 1, 0, 3, 8, 16 + 8, 0, 0, 0, 0, &m1_prev, 1);
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 3);
+    dpb_picture_ex(a, 0, 1, 1, 4, 6, 16 + 6, 0, 0, 0, 0, &m1_old, 1);
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 3);
+    dpb_picture_ex(a, 0, 0, 1, 5, 5, 16 + 5, 0, 0, 0, 0, NULL, -1); // B5
+    dpb_picture_ex(a, 0, 0, 1, 5, 7, 16 + 7, 0, 0, 0, 0, NULL, -1); // B7
+    while (mavc_take(a, 0, out, 16, 16, &pts)) { assert(out[0] == 16 + got && !pts); got++; }
+    assert(got == 7 && mavc_queued(a) == 2 && !mavc_ready(a));
+    while (mavc_take(a, 1, out, 16, 16, &pts)) { assert(out[0] == 16 + got && !pts); got++; }
+    assert(got == 9 && !mavc_queued(a));
+
+    // 2. Long-term references (IDR long_term_reference_flag, MMCO 4, 3, 6, 2) and MMCO 5 sequence/POC/frame_num reset.
+    mavc_drop(a); got = 0;
+    dpb_picture_ex(a, 1, 1, 2, 0, 0, 32 + 0, 0, 0, 0, 1, NULL, -1); // IDR long-term idx 0
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 1 && a->max_lt_idx == 0);
+    const avc_mmco lt_setup[] = {{.op = 4, .a = 3}, {.op = 6, .b = 1}}; // max_lt=2, mark current as lt 1
+    dpb_picture_ex(a, 0, 1, 0, 1, 6, 32 + 3, 0, 0, 0, 0, lt_setup, 2);
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 2 && a->max_lt_idx == 2);
+    dpb_picture_ex(a, 0, 0, 1, 2, 2, 32 + 1, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 4, 32 + 2, 0, 0, 0, 0, NULL, -1);
+    while (mavc_take(a, 0, out, 16, 16, &pts)) { assert(out[0] == 32 + got && !pts); got++; }
+    assert(got == 2);
+    // P (fn 2, poc 8) short-term, then P (fn 3, poc 10) promotes fn 2 -> lt 2 (MMCO 3) and unmarks lt 0 (MMCO 2).
+    dpb_picture_ex(a, 0, 1, 0, 2, 8, 32 + 4, 0, 0, 0, 0, NULL, -1);
+    const avc_mmco lt_prom[] = {{.op = 3, .a = 0, .b = 2}, {.op = 2, .a = 0}};
+    dpb_picture_ex(a, 0, 1, 0, 3, 10, 32 + 5, 0, 0, 0, 0, lt_prom, 2);
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 3);
+    // MMCO 5 (fn 4, poc 12): drains all earlier pictures in POC order, resets POC and frame_num to 0.
+    const avc_mmco m5 = {.op = 5};
+    dpb_picture_ex(a, 0, 1, 0, 4, 12, 32 + 6, 0, 0, 0, 0, &m5, 1);
+    assert(a->ordered && a->dpb_tracked && avc_active_count(a) == 1 && a->prev_frame == 0 && a->prev_lsb == 0);
+    while (mavc_take(a, 0, out, 16, 16, &pts)) { assert(out[0] == 32 + got && !pts); got++; }
+    assert(got == 6 && mavc_queued(a) == 1 && !mavc_ready(a)); // 32+6 (MMCO 5, poc 0) waits in new sequence
+    // Next B-group after MMCO 5 starts at frame_num 1, poc 6/2/4 with zero PTS.
+    dpb_picture_ex(a, 0, 1, 0, 1, 6, 32 + 9, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 2, 32 + 7, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 4, 32 + 8, 0, 0, 0, 0, NULL, -1);
+    while (mavc_take(a, 1, out, 16, 16, &pts)) { assert(out[0] == 32 + got && !pts); got++; }
+    assert(got == 10 && a->ordered && a->dpb_tracked);
+
+    // 3. MMCO 1 targeting a nonexistent reference drops DPB tracking but preserves POC ordering.
+    mavc_drop(a);
+    dpb_picture_ex(a, 1, 1, 2, 0, 0, 64 + 0, 0, 0, 0, 0, NULL, -1);
+    const avc_mmco miss = {.op = 1, .a = 5};
+    dpb_picture_ex(a, 0, 1, 0, 1, 6, 64 + 3, 0, 0, 0, 0, &miss, 1);
+    assert(a->ordered && !a->dpb_tracked);
+    dpb_picture_ex(a, 0, 0, 1, 2, 2, 64 + 1, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 4, 64 + 2, 0, 0, 0, 0, NULL, -1);
+    got = 0; while (mavc_take(a, 1, out, 16, 16, &pts)) { assert(out[0] == 64 + got && !pts); got++; }
+    assert(got == 4);
+
+    // 4. frame_mbs_only_flag = 0: frame-coded MBAFF pictures keep POC/DPB tracking; field pictures fall back.
+    mavc_drop(a); dpb_params_ex(a, 100, 4, 0, 1, 2, 4);
+    assert(a->sp.valid && !a->sp.frame_only && a->sp.reorder == 2);
+    dpb_picture_ex(a, 1, 1, 2, 0, 0, 80 + 0, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 1, 0, 1, 6, 80 + 3, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 2, 80 + 1, 0, 0, 0, 0, NULL, -1);
+    dpb_picture_ex(a, 0, 0, 1, 2, 4, 80 + 2, 0, 0, 0, 0, NULL, -1);
+    assert(a->ordered && a->dpb_tracked);
+    got = 0; while (mavc_take(a, 1, out, 16, 16, &pts)) { assert(out[0] == 80 + got && !pts); got++; }
+    assert(got == 4);
+    dpb_picture_ex(a, 0, 1, 0, 2, 8, 84, 0, 1, 0, 0, NULL, -1); // field_pic_flag = 1
+    assert(!a->ordered && !a->dpb_tracked);
     synthetic_free(a);
 }
 // Ready output without another input packet: all slots occupied, release, then resume until only the codec's pending reference remains.
@@ -644,13 +761,19 @@ static void save_color_key(void *md, const char *key, int value) {
 static void ignore_rect(void *md, const char *key, int l, int t, int r, int b) {
     (void)md; (void)key; (void)l; (void)t; (void)r; (void)b;
 }
+static const char *output_mime;
+static void save_mime(void *md, const char *key, const char *mime) {
+    (void)md; assert(!strcmp(key, "mime")); output_mime = mime;
+}
 static void color_keys(void) {
     mdec_t d = {.type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080, .avc = mavc_new(NULL)};
     G.set_i32 = save_color_key;
     G.set_rect = ignore_rect;
+    G.set_str = save_mime;
     int key = -1;
     md_format(&d, &key);
     assert(key == 3);   // SDK 4.4.1, BT.709 limited
+    assert(!strcmp(output_mime, "video/raw"));
     G.native_color_keys = 1;
     md_format(&d, &key);
     assert(key == 2);   // SDK 7.3.2, same planes
@@ -670,13 +793,16 @@ static void color_keys(void) {
     G.native_color_keys = 0;
     md_format(&d, &key);
     assert(key == 4);
+    d.type = MD_TYPE_AAC;
+    md_format(&d, &key);
+    assert(!strcmp(output_mime, "audio/raw"));
     puts("movie NV12 metadata: SDK 4.4.1 and 7.3.2 keys match the matrix and delivered range");
 }
 
 int main(void) {
     output_notifications(); output_flush_fence(); output_after_flush_reset();
-    dpb_order(); dpb_reordered_b(); dpb_limits(); pump_due();
-    puts("AVC DPB: reference occupancy drives output, with variable/zero PTS, POC and frame_num wraps, IDR/Flush, reordered B-pictures, bounds, unsupported marking and slot-release pumping");
+    dpb_order(); dpb_reordered_b(); dpb_limits(); dpb_adaptive_and_long_term(); pump_due();
+    puts("AVC DPB: reference occupancy (sliding-window, adaptive MMCO 1–6, long-term) drives output, with variable/zero PTS, POC and frame_num wraps, IDR/Flush, reordered B-pictures, MBAFF frames, gaps and slot-release pumping");
     loop_order(1); loop_order(0);
     puts("AVC loops: all 36 pictures ordered through packet parsing and callback refcons, with 3- and 4-byte start codes");
     annex_b_only();

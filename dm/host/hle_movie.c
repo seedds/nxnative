@@ -74,6 +74,7 @@ typedef struct {
     pthread_mutex_t mu;                          // guards the queues and slots below
     int type, fmt, mode, nout;                   // nout: output slots, MD_NOUT_VIDEO for video, MD_NOUT_AAC for AAC, MD_NOUT for Vorbis (see the constructor)
     int out_align;                               // SDK 3's GetOutputBufferSize puts an alignment in its second output where later SDKs put the mode; 0 = the mode (h_movie_Decoder3)
+    int aac_sdk_capacity;                        // the client sizes buffers from the SDK's advertised PCM capacity
     void **evc;                                  // the client's DecoderEvents: {input, output, format, error} EventType*, read at signal time as the SDK does (md_event)
     void *ev[4];                                 // the entries that were events at registration: used when the client's entry no longer is one (by Metroid Dread's second movie its struct had been overwritten and Start crashed signalling)
     int w, h, fmt_sent, started, in_eos;          // in_eos: an end-of-stream packet was sent; no input until Flush / Stop (h_movie_AcqIn)
@@ -116,6 +117,7 @@ static struct {
     void *(*data)(const void *buf);
     size_t (*cap)(const void *buf);
     void (*set_i32)(void *md, const char *k, int v);
+    void (*set_str)(void *md, const char *k, const char *v);
     void (*set_rect)(void *md, const char *k, int l, int t, int r, int b);
     int (*find_i32)(const void *md, const char *k, int *v);
     int (*find_buf)(const void *md, const char *k, void **buf);
@@ -218,6 +220,7 @@ static void md_syms(void) {
     G.data = buffer_getter("_ZNK5movie6Buffer4DataEv", "_ZN5movie6Buffer4DataEv");
     G.cap = buffer_getter("_ZNK5movie6Buffer8CapacityEv", "_ZN5movie6Buffer8CapacityEv");
     G.set_i32 = msym("_ZN5movie9MediaData8SetInt32EPKci");
+    G.set_str = guest_sym("_ZN5movie9MediaData9SetStringEPKcS2_");
     G.set_rect = msym("_ZN5movie9MediaData7SetRectEPKciiii");
     G.find_i32 = msym("_ZNK5movie9MediaData9FindInt32EPKcPi");
     G.find_buf = msym("_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE");
@@ -228,6 +231,27 @@ static void md_syms(void) {
     G.signal = msym("_ZN2nn2os11SignalEventEPNS0_9EventTypeE");
 }
 static mdec_t *md_of(void **self) { return self ? (mdec_t *)self[1] : NULL; }
+
+static int md_has_halley_nx_movie_player(const module_t *m) {
+    static const char player[] = "N6Halley13NXMoviePlayerE";
+    static const char plugin[] = "Movie/NX";
+    if (!m->ro_off || m->ro_off >= m->data_off || m->data_off > m->size) return 0;
+    const uint8_t *ro = m->base + m->ro_off;
+    size_t size = m->data_off - m->ro_off;
+    return memmem(ro, size, player, sizeof player) && memmem(ro, size, plugin, sizeof plugin);
+}
+
+static pthread_once_t md_aac_capacity_once = PTHREAD_ONCE_INIT;
+static int md_aac_sdk_capacity;
+static void md_detect_aac_capacity(void) {
+    // Halley's Switch player halves the SDK capacity when allocating its PCM16 buffer.
+    // Its player RTTI and plugin name are present in both shipped Halley generations.
+    for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
+        md_aac_sdk_capacity = md_has_halley_nx_movie_player(&g_mod[i]);
+        break;
+    }
+}
+
 // An EventType pointer that can be signalled: 8-byte aligned and readable (vm_read_overwrite fails instead of faulting)
 static int ev_ok(const void *p) {
     uint64_t w; vm_size_t got = 0; uintptr_t a = (uintptr_t)p;
@@ -661,6 +685,10 @@ HLE_FORCE("_ZN5movie7DecoderC1ENS_11DecoderTypeENS_19DecoderOutputFormatENS_11De
     mdec_t *d = calloc(1, sizeof *d);
     pthread_mutex_init(&d->mu, NULL); pthread_mutex_init(&d->dmu, NULL); pthread_mutex_init(&d->wmu, NULL); pthread_cond_init(&d->wcv, NULL);
     d->type = type; d->fmt = fmt; d->mode = mode;
+    if (type == MD_TYPE_AAC) {
+        pthread_once(&md_aac_capacity_once, md_detect_aac_capacity);
+        d->aac_sdk_capacity = md_aac_sdk_capacity;
+    }
     // A Vorbis decoder keeps 64 outputs, an AAC decoder 32 (about 0.7 s), a video decoder 16. The host decodes far faster than the Switch, and a player that feeds its decoders in file order
     // stops at the first track with no free input. DRAGON QUEST XI S's player fills every track before it plays (IsPreDecodingCompleted: one output queued on each, polled once a frame),
     // while its render thread's first fetch takes every decoded picture and shows the newest. With 8 audio outputs, both audio tracks were full before 240 ms of video was decoded: the
@@ -925,6 +953,9 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     return r;
 }
 static void md_format(mdec_t *d, void *md) {
+    // MediaCodec's decoded output identifies its media type. Halley uses
+    // this key to select the fields that give the dimensions of its texture.
+    if (G.set_str) G.set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
     if (MD_AUDIO(d)) { G.set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); G.set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     G.set_i32(md, "width", w); G.set_i32(md, "height", h);
@@ -966,7 +997,14 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
     if (MD_AUDIO(d)) {
         int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
-        *size = d->type == MD_TYPE_AAC && d->ch > 0 ? 1024 * (sbr ? 2 : 1) * d->ch * 2 : MD_PCM_CAP; *mode = d->out_align ? d->out_align : d->mode;
+        // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
+        // Halley's movie player allocates half that capacity for one LC frame. Keep the
+        // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
+        // entire allocation to AudioOut, irrespective of the decoded byte count.
+        *size = MD_PCM_CAP;
+        if (d->type == MD_TYPE_AAC && d->ch > 0)
+            *size = (d->aac_sdk_capacity || sbr ? 4096 : 2048) * d->ch;
+        *mode = d->out_align ? d->out_align : d->mode;
         MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", *size); return 0;
     }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);

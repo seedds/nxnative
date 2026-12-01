@@ -154,6 +154,123 @@ int main(void) {
             if (ok != iw * ih) fprintf(stderr, "  %u of %u texels matched\n", ok, iw * ih);
             h_vkDestroyFramebuffer(dev, fb, NULL); h_vkDestroyRenderPass(dev, rp, NULL); h_vkDestroyImageView(dev, view, NULL); h_vkDestroyImage(dev, im, NULL);
         }
+
+        // 3D image clear: pre-fill a 1x1x3 RGBA8 3D image with blue via Metal blit, clear to red with vkCmdClearColorImage,
+        // and verify all 3 depth planes (not only plane 0) became red.
+        {
+            const uint32_t BLUE = 0xFFFF0000u, RED = 0xFF0000FFu, GREEN = 0xFF00FF00u;
+            VkClearColorValue clr_blue = {.float32 = {0.0f, 0.0f, 1.0f, 1.0f}};
+            VkClearColorValue clr_red = {.float32 = {1.0f, 0.0f, 0.0f, 1.0f}};
+            VkClearColorValue clr_green = {.float32 = {0.0f, 1.0f, 0.0f, 1.0f}};
+            VkCommandBufferAllocateInfo cai = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO, .commandPool = cp, .level = VK_COMMAND_BUFFER_LEVEL_PRIMARY, .commandBufferCount = 1};
+            VkCommandBufferBeginInfo cbi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+
+            VkImageCreateInfo ci3 = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {1, 1, 3},
+                                     .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VkImage im3 = NULL;
+            CHECK(h_vkCreateImage(dev, &ci3, NULL, &im3) == VK_SUCCESS && im3, "1x1x3 3D image created");
+            id<MTLBuffer> init3 = [g_dev newBufferWithLength:3 * 4 options:MTLResourceStorageModeShared];
+            uint32_t *ip = init3.contents; ip[0] = BLUE; ip[1] = BLUE; ip[2] = BLUE;
+            id<MTLCommandBuffer> icb = [g_q commandBuffer];
+            id<MTLBlitCommandEncoder> ibe = [icb blitCommandEncoder];
+            [ibe copyFromBuffer:init3 sourceOffset:0 sourceBytesPerRow:4 sourceBytesPerImage:4 sourceSize:MTLSizeMake(1, 1, 3)
+                      toTexture:im3->tex destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+            [ibe endEncoding]; [icb commit]; [icb waitUntilCompleted];
+            CHECK(icb.status == MTLCommandBufferStatusCompleted, "1x1x3 3D image initialized to blue");
+
+            VkCommandBuffer cb = NULL; h_vkAllocateCommandBuffers(dev, &cai, &cb);
+            VkImageSubresourceRange sr3 = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            h_vkBeginCommandBuffer(cb, &cbi);
+            h_vkCmdClearColorImage(cb, im3, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_red, 1, &sr3);
+            h_vkEndCommandBuffer(cb);
+            rs_t rs = {0}; subq_t sq = {0}; rs.cb = [g_q commandBuffer]; rs.sq = &sq; replay(&rs, cb);
+            id<MTLBuffer> out3 = [g_dev newBufferWithLength:3 * 4 options:MTLResourceStorageModeShared];
+            id<MTLBlitCommandEncoder> be = [rs.cb blitCommandEncoder];
+            [be copyFromTexture:im3->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(1, 1, 3)
+                       toBuffer:out3 destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+            [be endEncoding]; [rs.cb commit]; [rs.cb waitUntilCompleted];
+            CHECK(rs.cb.status == MTLCommandBufferStatusCompleted, "1x1x3 3D clear replay completed");
+            const uint32_t *p3 = out3.contents;
+            CHECK(p3[0] == RED && p3[1] == RED && p3[2] == RED, "vkCmdClearColorImage clears all 3 depth planes of a 1x1x3 3D image");
+            h_vkDestroyImage(dev, im3, NULL);
+
+            // Mip-restricted 3D clear: 4x4x4 with 2 mips (mip 0: 4x4x4, mip 1: 2x2x2).
+            VkImageCreateInfo cim = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_3D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {4, 4, 4},
+                                     .mipLevels = 2, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VkImage imm = NULL;
+            CHECK(h_vkCreateImage(dev, &cim, NULL, &imm) == VK_SUCCESS && imm, "4x4x4 2-mip 3D image created");
+            VkImageSubresourceRange sr_all = {VK_IMAGE_ASPECT_COLOR_BIT, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+            VkImageSubresourceRange sr_m1 = {VK_IMAGE_ASPECT_COLOR_BIT, 1, 1, 0, 1};
+            VkImageSubresourceRange sr_m0 = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+            h_vkAllocateCommandBuffers(dev, &cai, &cb);
+            h_vkBeginCommandBuffer(cb, &cbi);
+            h_vkCmdClearColorImage(cb, imm, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_blue, 1, &sr_all);
+            h_vkCmdClearColorImage(cb, imm, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_green, 1, &sr_m1);
+            h_vkEndCommandBuffer(cb);
+            rs = (rs_t){0}; sq = (subq_t){0}; rs.cb = [g_q commandBuffer]; rs.sq = &sq; replay(&rs, cb);
+            id<MTLBuffer> out_m0 = [g_dev newBufferWithLength:4 * 4 * 4 * 4 options:MTLResourceStorageModeShared];
+            id<MTLBuffer> out_m1 = [g_dev newBufferWithLength:2 * 2 * 2 * 4 options:MTLResourceStorageModeShared];
+            be = [rs.cb blitCommandEncoder];
+            [be copyFromTexture:imm->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 4)
+                       toBuffer:out_m0 destinationOffset:0 destinationBytesPerRow:4 * 4 destinationBytesPerImage:4 * 4 * 4];
+            [be copyFromTexture:imm->tex sourceSlice:0 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(2, 2, 2)
+                       toBuffer:out_m1 destinationOffset:0 destinationBytesPerRow:2 * 4 destinationBytesPerImage:2 * 2 * 4];
+            [be endEncoding]; [rs.cb commit]; [rs.cb waitUntilCompleted];
+            CHECK(rs.cb.status == MTLCommandBufferStatusCompleted, "mip-restricted 3D clear (mip 1) completed");
+            const uint32_t *pm0 = out_m0.contents, *pm1 = out_m1.contents;
+            int m0_ok = 1, m1_ok = 1;
+            for (int i = 0; i < 4 * 4 * 4; i++) if (pm0[i] != BLUE) m0_ok = 0;
+            for (int i = 0; i < 2 * 2 * 2; i++) if (pm1[i] != GREEN) m1_ok = 0;
+            CHECK(m0_ok && m1_ok, "clearing mip 1 of 3D image clears both depth planes of mip 1 and leaves mip 0 blue");
+
+            h_vkAllocateCommandBuffers(dev, &cai, &cb);
+            h_vkBeginCommandBuffer(cb, &cbi);
+            h_vkCmdClearColorImage(cb, imm, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_red, 1, &sr_m0);
+            h_vkEndCommandBuffer(cb);
+            rs = (rs_t){0}; sq = (subq_t){0}; rs.cb = [g_q commandBuffer]; rs.sq = &sq; replay(&rs, cb);
+            be = [rs.cb blitCommandEncoder];
+            [be copyFromTexture:imm->tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 4)
+                       toBuffer:out_m0 destinationOffset:0 destinationBytesPerRow:4 * 4 destinationBytesPerImage:4 * 4 * 4];
+            [be copyFromTexture:imm->tex sourceSlice:0 sourceLevel:1 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(2, 2, 2)
+                       toBuffer:out_m1 destinationOffset:0 destinationBytesPerRow:2 * 4 destinationBytesPerImage:2 * 2 * 4];
+            [be endEncoding]; [rs.cb commit]; [rs.cb waitUntilCompleted];
+            CHECK(rs.cb.status == MTLCommandBufferStatusCompleted, "mip-restricted 3D clear (mip 0) completed");
+            m0_ok = 1; m1_ok = 1;
+            for (int i = 0; i < 4 * 4 * 4; i++) if (pm0[i] != RED) m0_ok = 0;
+            for (int i = 0; i < 2 * 2 * 2; i++) if (pm1[i] != GREEN) m1_ok = 0;
+            CHECK(m0_ok && m1_ok, "clearing mip 0 of 3D image clears all 4 depth planes of mip 0 and leaves mip 1 green");
+            h_vkDestroyImage(dev, imm, NULL);
+
+            // 2D array partial layer-range clear (regression check for non-3D path).
+            VkImageCreateInfo cia = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_R8G8B8A8_UNORM, .extent = {4, 4, 1},
+                                     .mipLevels = 1, .arrayLayers = 3, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                     .usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+            VkImage ima = NULL;
+            CHECK(h_vkCreateImage(dev, &cia, NULL, &ima) == VK_SUCCESS && ima, "4x4 3-layer 2D array image created");
+            VkImageSubresourceRange sr_l1 = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 1, 1};
+            h_vkAllocateCommandBuffers(dev, &cai, &cb);
+            h_vkBeginCommandBuffer(cb, &cbi);
+            h_vkCmdClearColorImage(cb, ima, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_blue, 1, &sr_all);
+            h_vkCmdClearColorImage(cb, ima, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_red, 1, &sr_l1);
+            h_vkEndCommandBuffer(cb);
+            rs = (rs_t){0}; sq = (subq_t){0}; rs.cb = [g_q commandBuffer]; rs.sq = &sq; replay(&rs, cb);
+            id<MTLBuffer> out_a = [g_dev newBufferWithLength:3 * 4 * 4 * 4 options:MTLResourceStorageModeShared];
+            be = [rs.cb blitCommandEncoder];
+            for (uint32_t l = 0; l < 3; l++)
+                [be copyFromTexture:ima->tex sourceSlice:l sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(4, 4, 1)
+                           toBuffer:out_a destinationOffset:l * 4 * 4 * 4 destinationBytesPerRow:4 * 4 destinationBytesPerImage:4 * 4 * 4];
+            [be endEncoding]; [rs.cb commit]; [rs.cb waitUntilCompleted];
+            CHECK(rs.cb.status == MTLCommandBufferStatusCompleted, "2D array partial-layer clear completed");
+            const uint32_t *pa = out_a.contents;
+            int a_ok = 1;
+            for (int l = 0; l < 3; l++)
+                for (int i = 0; i < 4 * 4; i++)
+                    if (pa[l * 16 + i] != (l == 1 ? RED : BLUE)) a_ok = 0;
+            CHECK(a_ok, "clearing layer 1 of 2D array clears only layer 1 and preserves layers 0 and 2");
+            h_vkDestroyImage(dev, ima, NULL);
+        }
     }
     printf("Vulkan integer clears: %d checks, %d failed\n", checks, fails);
     return fails != 0;

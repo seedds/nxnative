@@ -258,6 +258,57 @@ class Pack(Base):
         pack_dump.pack_version(src, TID, self.out(), say=lambda s: None)
         self.assertEqual(main.read_bytes(), b'patched code')
 
+    def test_transition_removes_stale_nsp_html_and_nup_siblings_only_on_success(self):
+        # Seed offline HTML via the real NSP helper and extract.key, then verify preflight failure, late write failure, and clean dump transition.
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_nsp_nup
+        out = self.out()
+        repo = self.dump.parent / 'repo'; (repo / 'dm/tools/nx_extract').mkdir(parents=True)
+        (repo / 'dm/tools/nx_extract/Program.cs').write_text('// stub\n')
+        (repo / 'dm/tools/nx_extract/nx_extract.csproj').write_text('<Project/>\n')
+        base_nsp = self.dump.parent / 'base.nsp'; base_nsp.write_bytes(b'nsp')
+        def fake_nx(cmd, log, **kw):
+            target = Path(cmd[4]); (target / 'html0').mkdir(parents=True); (target / 'html0/page.html').write_text('nsp page')
+        out.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(nsp, 'run', fake_nx), mock.patch.object(nsp, 'PROGRAM_INDEX', 0), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            nsp.extract_html(self.dump.parent / 'nx_extract', self.dump.parent / 'prod.keys', out, base_nsp, None, self.dump.parent, TID, repo)
+        (out / 'extract.key').write_text('nsp-key\n')
+        src = self.dump / f'updates/{VER}'
+        (src / 'control.nacp').write_bytes(make_nacp('Dump Title', '1.2.3'))
+        with self.assertRaises(pack_dump.Error):
+            pack_dump.pack_version(src, TID + 0x2000, out, say=lambda s: None)
+        self.assertTrue((out / 'extract.key').is_file())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        with mock.patch.object(pack_dump, 'pack', side_effect=pack_dump.Error('disk full')), self.assertRaises(pack_dump.Error):
+            pack_dump.pack_version(src, TID, out, say=lambda s: None)
+        self.assertFalse((out / 'extract.key').exists())
+        self.assertTrue((out / 'html/html0/page.html').is_file())
+        self.assertTrue((out / 'html.key').is_file())
+        pack_dump.pack_version(src, TID, out, say=lambda s: None)
+        self.assertFalse((out / 'html').exists())
+        self.assertFalse((out / 'html.key').exists())
+        self.assertTrue((out / 'RomFS.img').is_file())
+        self.assertTrue((out / 'RomFS.img.inputs.json').is_file())
+        self.assertEqual(nacp.name(out / 'control.nacp'), 'Dump Title')
+
+        # Multi-program NUP (Switch 2 Edition, program 1 with sibling 0.img) followed by an index-1 single-program dump: romfs_programs goes whole.
+        ed_out = self.dump.parent / 'edition_out'
+        nup_path = self.dump.parent / 'edition.nup'
+        test_nsp_nup.write_nup(nup_path, test_nsp_nup.edition())
+        with nsp.pack_nup.Nup(nup_path) as n:
+            app, base, _, _ = nsp.pack_nup.scan(n)
+            nsp.pack_nup.pack_version(n, base, base, app, ed_out, say=lambda s: None)
+        (ed_out / 'romfs_programs/0.img.formats').write_text('0 0\n')
+        self.assertTrue((ed_out / 'romfs_programs/0.img').is_file())
+        self.assertTrue((ed_out / 'romfs_programs/0.img.inputs.json').is_file())
+        s2_dump = self.dump.parent / 's2_dump'
+        version(s2_dump, tid=test_nsp_nup.S2, main=b's2 dump code', marker='s2only')
+        pack_dump.pack_version(s2_dump, test_nsp_nup.S2, ed_out, say=lambda s: None)
+        self.assertFalse((ed_out / 'romfs_programs').exists())
+        self.assertEqual((ed_out / 'ExeFS/main').read_bytes(), b's2 dump code')
+        self.assertIn('dir/s2only', set(romfs_image.read_index(ed_out / 'RomFS.img')))
+
     def test_dlc_images_follow_the_folder(self):
         aoc = self.out() / 'aoc'
         aoc.mkdir(parents=True); (aoc / '7.img').write_bytes(b'gone'); (aoc / '7.img.inputs.json').write_text('{}')

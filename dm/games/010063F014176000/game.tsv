@@ -1,0 +1,42 @@
+# Danganronpa V3: Killing Harmony Anniversary Edition, Switch update 1.0.2 (v131072).
+# Unity 2020.1.17f1 IL2CPP with FMOD and NintendoSDK_movie, SDK 10.4.1, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010063F014176000
+program_id	010063F014176000
+
+# ---- App ----
+name	Danganronpa V3: Killing Harmony Anniversary Edition
+ipa	DanganronpaV3KillingHarmonyAnniversaryEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=6cbee0573826ff73225754b85f3b7cb4	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.ab:.assets:.mp4:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reach +3.84 GiB of the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near depth to zero. Offline pipeline prebuild takes the same mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Unity's named internal calls identify the frame-rate settings in each main.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Danganronpa V3: Killing Harmony Anniversary Edition shaders

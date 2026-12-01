@@ -15,6 +15,17 @@ assert spec is not None and spec.loader is not None
 romfs_image = importlib.util.module_from_spec(spec); spec.loader.exec_module(romfs_image)
 
 
+def make_image(root, name, data):
+    source = root / 'source'
+    config = source / name
+    config.parent.mkdir(parents=True)
+    config.write_bytes(data)
+    (source / 'other.bin').write_bytes(b'other')
+    image = root / 'RomFS.img'
+    romfs_image.pack(source, image)
+    return image
+
+
 class RomfsOption(unittest.TestCase):
     def test_option_and_setting(self):
         self.assertEqual(nsp.ROMFS, 'bundle')   # the default build is the one that always was
@@ -66,19 +77,10 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
-    def make_image(self, root, spec):
-        source = root / 'source'
-        (source / 'resources').mkdir(parents=True)
-        (source / self.spec_path).write_bytes(spec)
-        (source / 'other.bin').write_bytes(b'other')
-        image = root / 'RomFS.img'
-        romfs_image.pack(source, image)
-        return image
-
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
-            stock = self.make_image(root, self.spec)
+            stock = make_image(root, self.spec_path, self.spec)
             self.assertEqual(nsp.packed_romfs(REPO, root, self.title + 1), nsp.rfs.source(root))
             packed = nsp.packed_romfs(REPO, root, self.title)
             self.assertNotEqual(packed, nsp.rfs.source(root))
@@ -97,10 +99,55 @@ class NativeDefaults(unittest.TestCase):
         changed = self.spec.replace(b'name="ResponsiveFPS"', b'name="IdleFPS"')
         with tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
             root = Path(t)
-            self.make_image(root, changed)
+            make_image(root, self.spec_path, changed)
             self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
             self.assertIn('Using the original game image', say.call_args.args[0])
             self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class KtDefaults(unittest.TestCase):
+    title = 0x0100041018810000
+    path = 'COMMON/SETTINGS/SETTINGS.CFG'
+    config = b'''Engine.Device =
+{
+    PS4 = {
+        VSyncMode = "E_VSYNCMODE_30FPS",
+    },
+    Switch =
+    {
+        Width = 1920,
+        VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting
+    },
+}
+Engine.Renderer =
+{
+    Switch = {
+        OptimalFrameDuration_ms = 31.0,
+    },
+}
+'''.replace(b'\n', b'\r\n')
+
+    def test_pack_only_switch_vsync_default(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, self.path, self.config)
+            packed = nsp.packed_romfs(REPO, root, self.title)
+            expected = self.config.replace(b'30FPS", -- Switch', b'60FPS", -- Switch')
+            self.assertEqual((packed / self.path).read_bytes(), expected)
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), self.config)
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), packed)
+
+    def test_ambiguous_or_missing_switch_vsync_keeps_original(self):
+        field = b'VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting'
+        for replacement in (field + b'\r\n        ' + field, b''):
+            config = self.config.replace(field, replacement)
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
+                root = Path(t)
+                make_image(root, self.path, config)
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('expected one Switch VSyncMode', say.call_args.args[0])
 
 
 if __name__ == '__main__':

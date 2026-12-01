@@ -6,7 +6,7 @@ import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, B, NOP, STRX
+from nso_asm import ADRP, ADDI, B, LDRX, MOVX, NOP, STRX
 import ue_malloc
 
 RET = 0xd65f03c0
@@ -41,7 +41,9 @@ def image(slot=19, calls=1, relocated=False, name=True, encoding='utf-16-le'):
     return img
 
 
-def find(img): return ue_malloc.find(bytes(img), TEXT, RO, DATA)
+def find(img):
+    calls, vtable, slot, _, why = ue_malloc.find(bytes(img), TEXT, RO, DATA)
+    return calls, vtable, slot, why
 
 
 class FindTest(unittest.TestCase):
@@ -105,6 +107,21 @@ class FindTest(unittest.TestCase):
         call, _, _, why = find(img)
         self.assertIsNone(call)
         self.assertTrue(why.startswith('[RED] ') and '1 calls and 1 jumps' in why, why)
+
+    def test_publication_requires_the_same_global_and_a_relocated_pointer(self):
+        img = image(slot=26, relocated=True)
+        allocator, pointer, got = END + 0x20, END + 0x28, 0xa800
+        rela_size = struct.unpack_from('<Q', img, 0xb818)[0]
+        struct.pack_into('<QQq', img, 0x9000 + rela_size, got, 1027, pointer)
+        struct.pack_into('<Q', img, 0xb818, rela_size + 24)
+        put(img, CTOR + 12, MOVX(19, 0), ADRP(8, CTOR + 16, allocator), ADRP(9, CTOR + 20, got),
+            STRX(19, 8, (allocator & 0xfff) // 8), ADRP(8, CTOR + 28, allocator), ADDI(8, 8, allocator & 0xfff),
+            LDRX(9, 9, (got & 0xfff) // 8), STRX(8, 9), RET)
+        call, vt, slot, publication, why = ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)
+        self.assertEqual((call, vt, slot, publication), ((CALLER + 4,), VT, 26, (allocator, got)), why)
+        self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA)[3])   # without the BSS the destination is out of bounds
+        put(img, CTOR + 32, ADDI(8, 8, (allocator & 0xfff) + 8))
+        self.assertIsNone(ue_malloc.find(bytes(img), TEXT, RO, DATA, END + 0x1000)[3])
 
 
 if __name__ == '__main__':

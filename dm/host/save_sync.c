@@ -39,6 +39,11 @@ static const char *const SIZE_FILES[2] = {"save.size", "save_device.size"};   //
 
 // ---------- files ----------
 static void folder_path(const char *save, int i, char *out, size_t n) { snprintf(out, n, i ? "%s_device" : "%s", save); }
+static int folder_path_checked(const char *save, int i, char *out, size_t n) {
+    int w = snprintf(out, n, i ? "%s_device" : "%s", save);
+    if (w < 0 || w >= (int)n) { errno = ENAMETOOLONG; return -1; }
+    return 0;
+}
 static int size_file_path(const char *save, int i, char *out, size_t n) {
     int w = snprintf(out, n, i ? "%s_device.size" : "%s.size", save);
     if (w < 0 || w >= (int)n) { errno = ENAMETOOLONG; return -1; }
@@ -130,9 +135,21 @@ static int rm_tree(const char *p) {   // rm -rf: 0 when nothing is left
 // 1: a save; 0: none (no folder, or an empty one); -1 (errno set): a folder that cannot be read, which is not "no save": a pack, a send or a pull that took it
 // for none would leave this device's save out (a send would replace a cloud save that has it with one that does not)
 static int has_entries(const char *dir) {
-    char **v; size_t n, k = 0; if (names_of(dir, &v, &n)) return errno == ENOENT ? 0 : -1;
-    for (size_t i = 0; i < n; i++) k += strcmp(v[i], ".DS_Store") != 0;
-    free_names(v, n); return k > 0;
+    DIR *d = opendir(dir);
+    if (!d) return errno == ENOENT ? 0 : -1;
+    int found = 0, err = 0;
+    struct dirent *e;
+    for (;;) {
+        errno = 0;
+        e = readdir(d);
+        if (!e) { err = errno; break; }
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..") || !strcmp(e->d_name, ".DS_Store")) continue;
+        found = 1;
+        break;
+    }
+    closedir(d);
+    if (err) { errno = err; return -1; }
+    return found;
 }
 
 static int write_all(int fd, const void *b, size_t n) {
@@ -1016,22 +1033,9 @@ static int send_save(const char *save, const char *title, const char *cloud) {
     snprintf(tmp, sizeof tmp, "%s.sync-tmp/out", save); snprintf(snap, sizeof snap, "%s/s", tmp);
     snprintf(packed, sizeof packed, "%s/save.dmsync", tmp); snprintf(theirs, sizeof theirs, "%s/cloud.dmsync", tmp);
     if (rm_tree(tmp) || mkdirs(tmp)) { SRED("cannot make %s (errno=%d)", tmp, errno); goto done; }
-    // A clone of the committed folders and any capacity records, taken while no Commit or ExtendSaveData can swap them: the game may commit again while this packs
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; folder_path(save, i, from, sizeof from); folder_path(snap, i, to, sizeof to);
-        int h = has_entries(from);
-        if (h < 0) { SRED("%s cannot be read (errno=%d): not sent", from, errno); goto done; }   // not packed as no save: the cloud's copy of it would go
-        if (h && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
-    for (int i = 0; i < 2; i++) {
-        char from[PATH_MAX], to[PATH_MAX]; struct stat st;
-        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) { SRED("save size path is too long: not sent"); goto done; }
-        if (lstat(from, &st)) {
-            if (errno == ENOENT) continue;
-            SRED("%s cannot be read (errno=%d): not sent", from, errno); goto done;
-        }
-        if (S_ISREG(st.st_mode) && dm_fs_clone_committed(from, to)) { SRED("cloning %s failed (errno=%d)", from, errno); goto done; }
-    }
+    // One consistent clone of both committed folders and both capacity records, taken under the host's path and mount locks once:
+    // locks are released before hashing, packing, cloud I/O, or discarding any partial snapshot on error.
+    if (dm_fs_snapshot_committed(save, snap)) { SRED("snapshotting %s failed (errno=%d): not sent", save, errno); goto done; }
     if (ss_pack(snap, title, packed, &mine)) { SRED("packing %s failed (errno=%d)", save, errno); goto done; }
     read_base(save, base);
     if (!mine.files || !strcmp(mine.hash, base)) { ok = 1; goto done; }   // no save yet, or the one already in step
@@ -1046,6 +1050,10 @@ static int send_save(const char *save, const char *title, const char *cloud) {
     if (got && rr == SS_READ_MALFORMED) {   // confirmed damaged, so no progress is lost: the file itself is kept before replacing (pruned only after replacement commits)
         if (backup_dir(save, "cloud", kept, sizeof kept) || snprintf(raw, sizeof raw, "%s/save.dmsync", kept) >= (int)sizeof raw || rename(theirs, raw)) { SRED("cannot keep the cloud's damaged save before replacing it (errno=%d); not sent", errno); goto done; }
         damaged = 1;
+    }
+    else if (got && strcasecmp(other.title, title)) {
+        SRED("not sent: the cloud's save %s is %s's, not %s's", cloud, other.title, title);
+        goto done;
     }
     else if (got && !strcmp(other.hash, mine.hash)) { write_base(save, mine.hash); ok = 1; goto done; }
     else if (got && other.files && strcmp(other.hash, base)) {
@@ -1073,6 +1081,121 @@ static int send_save(const char *save, const char *title, const char *cloud) {
 done:
     rm_tree(tmp); *strrchr(tmp, '/') = 0; rmdir(tmp);   // <save>.sync-tmp too, once nothing else is in it (a fetch that came too late may still be)
     return ok;
+}
+
+// ---------- process-level save store ownership (nonblocking OS-released flock) ----------
+// Each save store has one stable sibling lock file (<base>.lock), opened with O_CLOEXEC and never unlinked so
+// concurrent openers always synchronize on the same inode. Because BSD flock is per open file description,
+// same-process aliases reuse the held descriptor by (st_dev, st_ino); fork() drops inherited descriptors in the
+// child so parent exit releases ownership for the child immediately.
+typedef struct {
+    dev_t dev;
+    ino_t ino;
+    int fd;
+    int persistent;
+    int temp_refs;
+    uint64_t id;
+} store_lock_t;
+static pthread_mutex_t g_store_lock_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_once_t g_store_lock_once = PTHREAD_ONCE_INIT;
+static store_lock_t *g_store_locks;
+static size_t g_store_lock_n, g_store_lock_cap;
+static uint64_t g_store_lock_next_id;
+
+static void store_lock_atfork_prepare(void) { pthread_mutex_lock(&g_store_lock_mu); }
+static void store_lock_atfork_parent(void) { pthread_mutex_unlock(&g_store_lock_mu); }
+static void store_lock_atfork_child(void) {
+    for (size_t i = 0; i < g_store_lock_n; i++) close(g_store_locks[i].fd);
+    g_store_lock_n = 0;
+    pthread_mutex_unlock(&g_store_lock_mu);
+}
+static void store_lock_init(void) {
+    pthread_atfork(store_lock_atfork_prepare, store_lock_atfork_parent, store_lock_atfork_child);
+}
+
+static int store_lock_acquire_impl(const char *base, int persistent, uint64_t *token_out) {
+    if (token_out) *token_out = 0;
+    if (!base || !*base) { errno = EINVAL; return SS_LOCK_ERR; }
+    size_t len = strlen(base);
+    while (len > 1 && base[len - 1] == '/') len--;
+    char lp[PATH_MAX];
+    int w = snprintf(lp, sizeof lp, "%.*s.lock", (int)len, base);
+    if (w < 0 || (size_t)w >= sizeof lp) { errno = ENAMETOOLONG; return SS_LOCK_ERR; }
+    pthread_once(&g_store_lock_once, store_lock_init);
+    int fd = open(lp, O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0644);
+    if (fd < 0) return SS_LOCK_ERR;
+    struct stat st;
+    if (fstat(fd, &st)) { int e = errno; close(fd); errno = e; return SS_LOCK_ERR; }
+    if (!S_ISREG(st.st_mode)) { close(fd); errno = EINVAL; return SS_LOCK_ERR; }
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) {
+        if (g_store_locks[i].dev == st.st_dev && g_store_locks[i].ino == st.st_ino) {
+            close(fd);
+            if (persistent) g_store_locks[i].persistent = 1;
+            else {
+                g_store_locks[i].temp_refs++;
+                if (token_out) *token_out = g_store_locks[i].id;
+            }
+            pthread_mutex_unlock(&g_store_lock_mu);
+            return SS_LOCK_OK;
+        }
+    }
+    while (flock(fd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EINTR) continue;
+        int e = errno;
+        pthread_mutex_unlock(&g_store_lock_mu);
+        close(fd);
+        errno = e;
+        return (e == EWOULDBLOCK || e == EAGAIN) ? SS_LOCK_BUSY : SS_LOCK_ERR;
+    }
+    if (g_store_lock_n == g_store_lock_cap) {
+        size_t ncap = g_store_lock_cap ? g_store_lock_cap * 2 : 16;
+        store_lock_t *grown = realloc(g_store_locks, ncap * sizeof *grown);
+        if (!grown) {
+            pthread_mutex_unlock(&g_store_lock_mu);
+            close(fd);
+            errno = ENOMEM;
+            return SS_LOCK_ERR;
+        }
+        g_store_locks = grown;
+        g_store_lock_cap = ncap;
+    }
+    uint64_t id = ++g_store_lock_next_id;
+    g_store_locks[g_store_lock_n++] = (store_lock_t){
+        .dev = st.st_dev,
+        .ino = st.st_ino,
+        .fd = fd,
+        .persistent = persistent,
+        .temp_refs = persistent ? 0 : 1,
+        .id = id,
+    };
+    if (!persistent && token_out) *token_out = id;
+    pthread_mutex_unlock(&g_store_lock_mu);
+    return SS_LOCK_OK;
+}
+
+int save_store_acquire(const char *base) { return store_lock_acquire_impl(base, 1, NULL); }
+
+int save_store_acquire_temp(const char *base, uint64_t *token_out) {
+    if (!token_out) { errno = EINVAL; return SS_LOCK_ERR; }
+    return store_lock_acquire_impl(base, 0, token_out);
+}
+
+void save_store_release(uint64_t token) {
+    if (!token) return;
+    int close_fd = -1;
+    pthread_mutex_lock(&g_store_lock_mu);
+    for (size_t i = 0; i < g_store_lock_n; i++) {
+        if (g_store_locks[i].id != token) continue;
+        if (g_store_locks[i].temp_refs > 0) g_store_locks[i].temp_refs--;
+        if (!g_store_locks[i].persistent && g_store_locks[i].temp_refs == 0) {
+            close_fd = g_store_locks[i].fd;
+            g_store_locks[i] = g_store_locks[--g_store_lock_n];
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_store_lock_mu);
+    if (close_fd >= 0) close(close_fd);
 }
 
 // ---------- the host: the first mount, the sender, flushes ----------
@@ -1243,7 +1366,19 @@ int save_sync_report(const char *save, const char *title, const char *folder, in
 int save_sync_mount(const char *save, const char *title) {   // the first mount does it; a second one (the device save) waits for it and gets its answer
     static int unsafe;
     pthread_mutex_lock(&g_mount_mu);
-    if (!g_mounted) { g_mounted = 1; unsafe = mount_once(save, title) != 0; }
+    if (!g_mounted) {
+        int lr = save_store_acquire(save);
+        if (lr != SS_LOCK_OK) {
+            int e = errno;
+            pthread_mutex_unlock(&g_mount_mu);
+            if (lr == SS_LOCK_BUSY) SRED("save %s is in use by another process: not mounted", save);
+            else SRED("cannot lock save %s (errno=%d): not mounted", save, e);
+            errno = e;
+            return lr;
+        }
+        g_mounted = 1;
+        unsafe = mount_once(save, title) != 0;
+    }
     int r = unsafe ? -1 : 0;
     pthread_mutex_unlock(&g_mount_mu);
     return r;
@@ -1270,11 +1405,22 @@ int save_sync_after_exit(const char *save, const char *title) {   // save: DM_SA
     char cloud[PATH_MAX], dd[PATH_MAX], chosen[SS_HASH + 1];
     if (!save || !*save) return 1;
     snprintf(dd, sizeof dd, "%s", save); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
+    uint64_t tok = 0;
+    int lr = save_store_acquire_temp(dd, &tok);
+    if (lr != SS_LOCK_OK) {
+        if (lr == SS_LOCK_BUSY) SLOG("save %s is in use by another process: deferring post-exit send", dd);
+        else SRED("cannot lock save %s before post-exit send (errno=%d): deferring", dd, errno);
+        return 0;
+    }
+    int ok = 0;
     pull_journal j;
-    if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); return 0; }   // what is in place may be half the cloud's
-    if (!cloud_file(title, cloud, sizeof cloud)) return 1;
-    if (read_choice(chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); return 0; }
-    return send_save(dd, title, cloud);
+    if (journal_read(dd, &j)) { SRED("a pull of the cloud's save did not finish: nothing is sent until the next start puts this device's save back"); goto out; }   // what is in place may be half the cloud's
+    if (!cloud_file(title, cloud, sizeof cloud)) { ok = 1; goto out; }
+    if (read_choice(chosen) == CH_OFFLINE) { SLOG("the player chose to play without the cloud's save: not sent after exit"); goto out; }
+    ok = send_save(dd, title, cloud);
+out:
+    save_store_release(tok);
+    return ok;
 }
 
 // ---------- the platform's parts: POSIX primitives shared by the weak defaults and save_sync_apple.m's NSFileCoordinator accessors ----------
@@ -1370,4 +1516,43 @@ __attribute__((weak)) int front_save_sync_fetch(const char *cloud, const char *l
 __attribute__((weak)) int front_save_sync_store(const char *local, const char *cloud, const ss_cloud_id *expected) { return ss_store_conditional(local, cloud, expected); }
 __attribute__((weak)) void front_save_backup_exclude(const char *dir) { (void)dir; }
 
-__attribute__((weak)) int dm_fs_clone_committed(const char *dir, const char *to) { return clonefile(dir, to, 0) ? -1 : 0; }
+void ss_discard_snapshot(const char *snap) {
+    if (!snap || !*snap) return;
+    int saved_errno = errno;
+    for (int i = 0; i < 2; i++) {
+        char to[PATH_MAX];
+        if (!folder_path_checked(snap, i, to, sizeof to)) rm_tree(to);
+        if (!size_file_path(snap, i, to, sizeof to)) unlink(to);
+    }
+    errno = saved_errno;
+}
+
+int ss_snapshot_committed_unlocked(const char *save, const char *snap) {
+    if (!save || !*save || !snap || !*snap) { errno = EINVAL; return -1; }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        if (folder_path_checked(save, i, from, sizeof from) || folder_path_checked(snap, i, to, sizeof to)) return -1;
+        int h = has_entries(from);
+        if (h < 0) return -1;   // unreadable save folder: never treat as empty
+        if (h && clonefile(from, to, 0)) return -1;
+    }
+    for (int i = 0; i < 2; i++) {
+        char from[PATH_MAX], to[PATH_MAX];
+        struct stat st;
+        if (size_file_path(save, i, from, sizeof from) || size_file_path(snap, i, to, sizeof to)) return -1;
+        if (lstat(from, &st)) {
+            if (errno == ENOENT) continue;
+            return -1;
+        }
+        if (S_ISREG(st.st_mode) && clonefile(from, to, 0)) return -1;
+    }
+    return 0;
+}
+
+__attribute__((weak)) int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    if (ss_snapshot_committed_unlocked(save, snap)) {
+        ss_discard_snapshot(snap);
+        return -1;
+    }
+    return 0;
+}

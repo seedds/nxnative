@@ -46,6 +46,28 @@ int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
     size_t psz = 256 << 10; uint8_t *pool = NULL; if (posix_memalign((void **)&pool, (size_t)getpagesize(), psz)) return 2;
     memset(pool, 0, psz); mtl_pool_add(pool, psz); nvn_dirty_add_range(pool, psz);
+    // a chunked large pool (>= BIG_MIN) in g_big with no g_pools entry until a GPU lookup touches a stride:
+    // - two aliased textures at one untouched offset (small <= 1 MiB first, then 4 MiB): without g_big in cap_pools, the small one makes a kind-1 region and the large one fails nvn_replay's dec_addr
+    // - a packaged texture at another untouched offset (uploaded through up_big_src, leaving no g_pools chunk)
+    // - buffer copies at an untouched offset before submit 1 (len == 0 record) and modified between submit 1 and submit 2 (CAP_PDIF on a sparse region)
+    uint8_t *big = mmap(NULL, BIG_MIN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (big == MAP_FAILED) return 2;
+    mtl_pool_add(big, BIG_MIN); nvn_dirty_add_range(big, BIG_MIN);
+    if (g_nbig < 1) { fprintf(stderr, "FAIL: BIG_MIN pool did not register in g_big\n"); return 1; }
+    static pool_t bigpool; bigpool = (pool_t){MAGIC('P', 'O', 'O', 'L'), NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, big, BIG_MIN, NULL, 0};
+    tex_t bt_small = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = &bigpool, .mem = big + (128u << 20), .off = 128u << 20};
+    bt_small.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&bt_small.d, &bt_small.L); mtl_tex_init(&bt_small); mtl_reg_tex(7, &bt_small, NULL);
+    tex_t bt_large = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = &bigpool, .mem = big + (128u << 20), .off = 128u << 20};
+    bt_large.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&bt_large.d, &bt_large.L); mtl_tex_init(&bt_large); mtl_reg_tex(8, &bt_large, NULL);
+    tex_t bt_pkg = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .has_layout = 1, .pool = &bigpool, .mem = big + (200u << 20), .off = 200u << 20};
+    bt_pkg.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1, .gob_order = 1};
+    nvn_tex_layout(&bt_pkg.d, &bt_pkg.L);
+    static uint8_t big_lin[64 * 64 * 4];
+    for (int y = 0; y < 64; y++) for (int x = 0; x < 64; x++) { uint8_t *px = big_lin + 4 * (y * 64 + x); px[0] = 33; px[1] = (uint8_t)(x * 4); px[2] = (uint8_t)(y * 4); px[3] = 255; }
+    if (nvn_swizzle(&bt_pkg.d, 0, 0, big_lin, 64 * 4, bt_pkg.mem)) { fprintf(stderr, "FAIL: big-pool packaged texture swizzle failed\n"); return 1; }
+    mtl_tex_init(&bt_pkg); mtl_reg_tex(9, &bt_pkg, NULL);
     tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial()};
     rt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 64, .height = 64, .depth = 1, .levels = 1, .samples = 1, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE};
     nvn_tex_layout(&rt.d, &rt.L); mtl_tex_init(&rt);
@@ -86,8 +108,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     nvn_tex_layout(&t2.d, &t2.L); mtl_tex_init(&t2); mtl_reg_tex(5, &t2, NULL);
     mtl_pool_del(mem2); mtl_alias_drop_pool(&p2); p2 = (pool_t){0, 0x24924924, (uint8_t *)0x2492492492497f80ull, 0x2492492492497f80ull, NULL, 2};
     memset(pool + 0x4000, 0, 2 * 96 + 2 * 32);   // the staging copy of frame 1 is gone: the array's content is in Metal only
-    // frame 2: two submits; the CPU writes the pool before each, the second copy reads what was written between them
+    // frame 2: two submits; the CPU writes the pools before each, the second copy reads what was written between them
     for (int i = 0; i < 16 * 16; i++) { pool[0x10000 + 4 * i] = 200; pool[0x10000 + 4 * i + 1] = (uint8_t)(3 * i); pool[0x10000 + 4 * i + 2] = 90; pool[0x10000 + 4 * i + 3] = 255; }
+    for (int i = 0; i < 16 * 16; i++) { uint8_t *px = big + (64u << 20) + 4 * i; px[0] = 20; px[1] = 180; px[2] = (uint8_t)i; px[3] = 255; }
     chain a = {{0}, 0};
     // two programs bound to the vertex and fragment stages apart: the replay layer makes a combined program and gives it a serial of its own (bind_stages). The target
     // above keeps serial 1 in the capture, so a replay counting from 1 gave that serial to the combined program and the target resolved to it (Pokemon Scarlet)
@@ -96,11 +119,14 @@ int main(int argc, char **argv) { @autoreleasepool {
     { p_bind_program *p = emit(&a, OP_BIND_PROGRAM, sizeof *p); *p = (p_bind_program){&pf, 0x2}; }
     { p_set_rt *r = emit(&a, OP_SET_RT, sizeof *r); r->n = 1; r->color[0] = &rt; }
     copy_block(&a, &rt, (uint64_t)(uintptr_t)pool + 0x10000, 32, 8);
+    copy_block(&a, &rt, (uint64_t)(uintptr_t)big + (64u << 20), 16, 24);
     { uint64_t *c = emit(&a, OP_CALL, 8); *c = (uint64_t)(uintptr_t)sub.p; }
     emit(&a, OP_END, 0);
     submit(a.p);
     for (int i = 0; i < 16 * 16; i++) { pool[0x20000 + 4 * i] = (uint8_t)(i * 5); pool[0x20000 + 4 * i + 1] = 40; pool[0x20000 + 4 * i + 2] = (uint8_t)(255 - i); pool[0x20000 + 4 * i + 3] = 255; }
+    for (int i = 0; i < 16 * 16; i++) { uint8_t *px = big + (64u << 20) + 4096 + 4 * i; px[0] = 240; px[1] = (uint8_t)(255 - i); px[2] = 60; px[3] = 255; }
     chain b = {{0}, 0}; copy_block(&b, &rt, (uint64_t)(uintptr_t)pool + 0x20000, 8, 40);
+    copy_block(&b, &rt, (uint64_t)(uintptr_t)big + (64u << 20) + 4096, 32, 24);
     // the array's two levels back into the pool (the blocks as bytes), then those bytes copied into the target as texels: the presented frame carries the array's content
     { p_copy_b2t *t = emit(&b, OP_COPY_T2B, sizeof *t); t->src = (uint64_t)(uintptr_t)pool + 0x6000; t->tex = &at; t->r = (NVNcopyRegion){0, 0, 0, 20, 12, 2}; }
     { p_copy_b2t *t = emit(&b, OP_COPY_T2B, sizeof *t); t->src = (uint64_t)(uintptr_t)pool + 0x6000 + 2 * 96; t->tex = &at; t->has_view = 1; t->view.set_levels = 1; t->view.base_level = 1;
@@ -109,6 +135,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     // the packaged texture's top-left 16x16 into the pool (untiled by the host), then into the target
     { p_copy_b2t *t = emit(&b, OP_COPY_T2B, sizeof *t); t->src = (uint64_t)(uintptr_t)pool + 0xC000; t->tex = &pk; t->r = (NVNcopyRegion){0, 0, 0, 16, 16, 1}; }
     copy_block(&b, &rt, (uint64_t)(uintptr_t)pool + 0xC000, 40, 40);
+    // the packaged texture sitting in an untouched part of the chunked large pool (uploaded via up_big_src)
+    { p_copy_b2t *t = emit(&b, OP_COPY_T2B, sizeof *t); t->src = (uint64_t)(uintptr_t)pool + 0xE000; t->tex = &bt_pkg; t->r = (NVNcopyRegion){0, 0, 0, 16, 16, 1}; }
+    copy_block(&b, &rt, (uint64_t)(uintptr_t)pool + 0xE000, 0, 24);
     emit(&b, OP_END, 0);
     submit(b.p);
     for (int y = 0; y < 16; y++) for (int x = 0; x < 16; x++) if (memcmp(pool + 0xC000 + 4 * (y * 16 + x), lin + 4 * (y * 64 + x), 4)) {
@@ -122,7 +151,8 @@ int main(int argc, char **argv) { @autoreleasepool {
               fprintf(stderr, "FAIL: cap_astc_block(%lu) -> %d (%ux%u)\n", (unsigned long)(bases[r] + (MTLPixelFormat)k), bpb, bw, bh); return 1; } } }
     nvn_cap_present(&rt, NULL);
     if (!g_cap_done || g_cap_failed) { fprintf(stderr, "FAIL: capture %s\n", g_cap_done ? "incomplete" : "not written"); return 1; }
-    if (g_cap_unmapped) { fprintf(stderr, "FAIL: %llu addresses outside every pool (the finalized pool's object read)\n", (unsigned long long)g_cap_unmapped); return 1; }
+    if (g_cap_unmapped) { fprintf(stderr, "FAIL: %llu addresses outside every pool (the finalized pool's object read or large pool omitted)\n", (unsigned long long)g_cap_unmapped); return 1; }
+    if (g_cap_w.raw >= (16u << 20)) { fprintf(stderr, "FAIL: sparse 256 MiB large pool wrote %llu raw bytes (expected bounded non-zero spans only)\n", (unsigned long long)g_cap_w.raw); return 1; }
     if (*(uint32_t *)(pool + 0x30000) != 0x11223344) { fprintf(stderr, "FAIL: the called segment's buffer fill did not run\n"); return 1; }
     // a shader's interface hash is of its binding values, not of nvn_refl.h's struct bytes: pinned, so a field widened or added there (682fdd26: nvn_rbind.n, soff) does not
     // change it, which made the replayer refuse every capture although no binding had changed

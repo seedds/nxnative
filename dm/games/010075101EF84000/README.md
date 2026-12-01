@@ -28,3 +28,7 @@ On Apple M6 with the iPhone address layout, the stock opening measured 29.8–30
 `Hk_project/Content/Paks/Hk_project-Switch.pak` is a version 11 pak with an unencrypted index, 57,176 entries, and stored, Oodle and Zlib data. The global cache is `Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin`. Material shaders are inline in the cooked packages. The existing split reads them using the game's Oodle decoder and also scans `main`.
 
 The split found 10,792 unique shaders (2,314 vertex, 7,799 fragment, 676 compute and 3 geometry). All translated.
+
+## Found on this game
+
+- [Raised anisotropy on single-level textures](../../../docs/reference/rendering.md#raised-anisotropy-on-single-level-textures): at 8x or 16x **Texture filtering**, the colour grading table took taps from neighbouring tiles and shaded areas turned red (resolved).

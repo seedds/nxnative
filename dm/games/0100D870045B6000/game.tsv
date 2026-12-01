@@ -1,0 +1,33 @@
+# Nintendo Entertainment System – Nintendo Classics 9.1.0 (SDK 20.5.21).
+
+# ---- Identity ----
+title_id	0100D870045B6000
+program_id	0100D870045B6000
+
+# ---- App ----
+name	Nintendo Entertainment System – Nintendo Classics
+ipa	NintendoEntertainmentSystemNintendoClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v2621440	9.1.0	main=a614ffe01a6a3cc1718c2b39e232a10a	subsdk0=c668ae02ea221e429677aa61d3dab7c6	sdk=c668ae02ea221e429677aa61d3dab7c6
+package	v2621440
+shader_versions	v2621440
+
+# ---- Files ----
+# This update carries byte-identical subsdk0 and sdk modules. Load both in Horizon order.
+modules	main subsdk0 sdk
+romfs_marker	titles/lclassics.titlesdb
+zip_store	.dat:.png:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The title sizes its heap from the application pool.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+shader_groups	/bootapp/=bootapp /titles/=titles /kachikachi/=kachikachi /sysdata/=sysdata /crt240/=crt240
+shader_note	Nintendo Entertainment System – Nintendo Classics shaders

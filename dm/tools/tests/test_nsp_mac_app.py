@@ -139,12 +139,17 @@ class PackReuse(unittest.TestCase):
             'pso/prebuilt.tsv': b'prebuilt', 'pso/rest_pairs.tsv': b'rest', 'pso/archive.tsv': b'index',
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher',
-            'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
+            'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
             'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
         for n, content in files.items(): (t / n).write_bytes(content)
+        # launcher_sources() is the reuse key's list. A name this fixture already wrote keeps that local stub; anything else is copied from the checkout, including a unit or header added later.
+        dm = pack_app.HERE.parent
+        for src in pack_app.launcher_sources():
+            dest = t / 'source' / src.relative_to(pack_app.HERE) if src.is_relative_to(pack_app.HERE) else t / src.relative_to(dm)
+            if not dest.exists(): dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(src.read_bytes())
         for tool in ('clang', 'swiftc', 'codesign', 'other-codesign'):
             (t / 'bin' / tool).write_text('fake ' + tool); (t / 'bin' / tool).chmod(0o755)
         self.args = pack_app.parse([str(t / 'Game.app'), '--host', str(t / 'dmhost'), '--patched', str(t / 'patched'),
@@ -220,6 +225,37 @@ class PackReuse(unittest.TestCase):
         partial = Path(self.args.out + '.partial'); partial.mkdir(); (partial / 'leave').write_text('untouched')
         self.assert_reused()
         self.assertEqual((partial / 'leave').read_text(), 'untouched')
+
+    def test_packed_shader_library_eligibility_short_circuits_and_reuses(self):
+        lib = self.tmp / 'cache/b-0123456789ab'
+        img = Path(pack_app.shader_lib.image_of(lib))
+        img.parent.mkdir(parents=True, exist_ok=True)
+        for label, contents, want in (
+            ('empty', {}, []),
+            ('metadata-only', {'inputs.tsv': b'stamp', '_b_build.json': b'{}', 'k_b.json': b'{}', 'k_b.metal': b'src'}, []),
+            ('hidden-and-temp-metallibs', {'.hidden_b.metallib': b'x', 'k.tmp-1_b.metallib': b'x', 'k_b.metallib.tmp': b'x'}, []),
+            ('variant-only', {'a' * 16 + '_bp.metallib': b'pulling', 'inputs.tsv': b'stamp'}, [img]),
+        ):
+            with self.subTest(case=label):
+                pack_app.shader_lib.write(contents, str(img))
+                self.assertEqual(pack_app.msl_inputs(str(lib)), want)
+        self.assertFalse(pack_app.shader_lib.has_library(str(lib)))   # variant-only still differs from has_library (*_b.metallib)
+        full = {f'{i:04x}_b.metallib': b'lib' for i in range(64)}
+        full['inputs.tsv'] = b'stamp'
+        pack_app.shader_lib.write(full, str(img))
+        self.assertEqual(pack_app.msl_inputs(str(lib)), [img])
+        self.assertTrue(pack_app.shader_lib.has_library(str(lib)))
+        # Verify short-circuit: after the image index is cached, has_app_library decodes only the first matching entry.
+        orig_name, seen_names = pack_app.rfs.Image.name, []
+        with mock.patch.object(pack_app.rfs.Image, 'name', lambda image_self, k: (seen_names.append(k), orig_name(image_self, k))[1]):
+            self.assertEqual(pack_app.msl_inputs(str(lib)), [img])
+        self.assertEqual(len(seen_names), 1)
+        # Repeat Mac pack reuses the packed image, and a real content change invalidates reuse.
+        self.args.msl = str(lib)
+        self.pack(); self.assert_reused()
+        full['0000_b.metallib'] = b'changed library'
+        pack_app.shader_lib.write(full, str(img))
+        self.assert_repacked(); self.assert_reused()
 
     def test_source_identity_invalidates_reuse_and_matches_metadata(self):
         # Same selected runtime files, different checkout provenance: the cache
@@ -303,6 +339,8 @@ class PackReuse(unittest.TestCase):
         sync_apple = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('save_sync_apple.m'))
         self.assertIn('-fobjc-arc', sync_apple)
         self.assertIn(sync_apple[sync_apple.index('-o') + 1], s)   # save_sync_apple.m's object: NSFileCoordinator wrapper shared with host/iOS
+        events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
+        self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
             'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
@@ -462,6 +500,11 @@ class PackReuse(unittest.TestCase):
             ('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi', False, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, True, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, False, True),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', True, False),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE', False, True),
         )
         for name, defined, supported in cases:
             with self.subTest(name=name, defined=defined):
@@ -959,9 +1002,16 @@ class App(unittest.TestCase):
         r = broken / 'Contents/Resources/romfs'
         shutil.rmtree(r.resolve() if r.is_symlink() else r)   # the data itself: in its data bundle, behind the link
         (self.tmp / 'home/alert.txt').unlink(missing_ok=True)
-        p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(self.tmp / 'home'), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin'), capture_output=True, text=True, timeout=30)
+        events = self.tmp / 'home/events.jsonl'; events.unlink(missing_ok=True)
+        p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(self.tmp / 'home'), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin', DM_EVENTS=str(events)), capture_output=True, text=True, timeout=30)
         self.assertEqual(p.returncode, 1)
         self.assertIn('game data inside this app is missing', (self.tmp / 'home/alert.txt').read_text())
+        rows = [json.loads(ln) for ln in events.read_text().splitlines()]
+        self.assertEqual(len(rows), 1)
+        self.assertEqual((rows[0]['schema'], rows[0]['ev'], rows[0]['outcome'], rows[0]['title_id'], rows[0]['version']), (1, 'end', 'boot_failed', TID, '1.0.1'))
+        self.assertEqual(rows[0]['chain'], '0123456789ab')
+        self.assertIsInstance(rows[0]['t'], (int, float))
+        self.assertIsInstance(rows[0]['pid'], int)
 
     def test_data_bundles(self):
         # the game's files sit in signed nested bundles (Contents/PlugIns/<name>.bundle) behind links in Resources, and the app's signature holds them by hash

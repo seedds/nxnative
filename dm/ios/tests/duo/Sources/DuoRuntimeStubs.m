@@ -133,5 +133,9 @@ const char *front_ios_boot_message(void) { return NULL; }
 const char *front_ios_device_check(void) { return NULL; }   // a supported GPU
 bool front_ios_hud_enabled_from_saved_choice(void) { return false; }
 void dm_cloud_saves_env(void) {}
+void dm_lan_apply_saved_peers(void) {}
+void dm_lan_discovery_start(void) {}
+void dm_lan_discovery_stop(void) {}
 int save_sync_flush(int timeout_ms) { (void)timeout_ms; return 1; }
 int front_web_touch(void) { return 0; }
+void dm_session_events_end_boot_failed(void) {}

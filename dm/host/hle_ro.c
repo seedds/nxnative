@@ -57,6 +57,17 @@ HLE_FORCE("_ZN2nn2ro12LookupSymbolEPmPKc", "look up a definition by name in the 
     return 0;
 }
 
+static Result ro_lookup_next(uintptr_t *out, const char *name, const void *caller) {
+    void *p = name ? guest_next_sym(caller, name) : NULL;
+    if (!p) return RO_SYMBOL_NOT_FOUND;
+    *out = (uintptr_t)p;
+    return 0;
+}
+
+HLE_FORCE("_ZN2nn2ro16LookupNextSymbolEPmPKc", "look up a definition after the calling module in load order", Result, h_ro_LookupNextSymbol, uintptr_t *out, const char *name) {
+    return ro_lookup_next(out, name, dm_bigstack_caller(__builtin_return_address(0)));
+}
+
 // nn::ro::Module as the SDK fills it (LoadModuleInternal): +0 the module object (RoModule, inside the NRO on Horizon; the host's module_t here), +8 state (1 = loaded), +0x10 image, +0x18 buffer
 typedef struct { void *module; uint32_t state, pad; const void *image; void *buffer; } ro_module;
 static module_t *module_from(const ro_module *rm) {

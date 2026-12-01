@@ -7,7 +7,7 @@ one call per name with the function in x1 and the name in x0 (icall_code). From 
 - Application.set_targetFrameRate stores its argument into a global int32 (adrp xN; str w0, [xN, #lo]), possibly behind a branch: UNITY_TARGET_FPS, that global's offset.
 - QualitySettings.get_vSyncCount reads the current quality level's count: the QualitySettings object from a global (adrp; ldr xQ, [xP, #lo]) or from the engine's managers array
   (bl to mov w0, #K; b to adrp; add; ldr x0, [x8, w0, sxtw #3]: GetManagerFromContext(K)), the level index (ldrsw xI, [xQ, #IDX]), the levels (ldr xA, [xQ, #ARR]), the level
-  (add xL, xA, xI, lsl #S, or mov wT, #SIZE; madd xL, xI, xT, xA), the count (ldr w0, [xL, #VSYNC]): UNITY_QS_PTR (the global), _IDX, _ARR, _SIZE, _VSYNC.
+  (add xL, xA, xI, lsl #S, or mov wT, #SIZE followed by madd or smaddl), the count (ldr w0, [xL, #VSYNC]): UNITY_QS_PTR (the global), _IDX, _ARR, _SIZE, _VSYNC.
 - Unity's NVN device can also wait for its own vblank period. Its setter writes the integer count and count / 60.0 seconds, and its vblank method on the same vtable
   compares elapsed time against 0.9 times that seconds field. The locator requires both method shapes and the engine's NVN thread name, independently of internal-call registration.
 Found on The Rogue Prince of Persia 1.1.0 (Unity 6000.0.64f1): targetFrameRate at main+0x8d33de8, vSyncCount at [[main+0x90957d8]+0x20] + [[main+0x90957d8]+0x64] * 0x100 + 0x88,
@@ -150,7 +150,7 @@ def vsync_count(img, f, text_end):
         elif (u & 0xFFE00000) == 0x8B000000 and (u >> 22) & 3 == 0:   # add xD, xN, xM, lsl #s
             if regs.get(n, ('',))[0] == 'arr' and regs.get(m, ('',))[0] == 'idx': regs[d] = ('lvl', 1 << ((u >> 10) & 63))
             else: regs.pop(d, None)
-        elif (u & 0xFFE08000) == 0x9B000000:   # madd xD, xN, xM, xA
+        elif (u & 0xFFE08000) in (0x9B000000, 0x9B200000):   # madd xD, xN, xM, xA or smaddl xD, wN, wM, xA
             ri, rt, ra = regs.get(n, ('',)), regs.get(m, ('',)), regs.get((u >> 10) & 31, ('',))
             if ri[0] == 'idx' and rt[0] == 'imm' and ra[0] == 'arr': regs[d] = ('lvl', rt[1])
             else: regs.pop(d, None)
@@ -164,6 +164,11 @@ def vsync_count(img, f, text_end):
 _NVN_SET_STORE = re.compile(re.escape(struct.pack('<4I', 0x1e220020, 0x52a84e09, 0x1e270121, 0xb9000101)))
 _NVN_WAIT_READ = struct.pack('<4I', 0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101)
 _NVN_WAIT_COMPARE = struct.pack('<3I', 0x1e623821, 0x1e690800, 0x1e602020)  # subtract timestamps, multiply period by 0.9, compare
+_NVN_ADJACENT_SET_SCALE = re.compile(re.escape(struct.pack('<3I', 0x1e220020, 0x52a84e08, 0x1e270101)))
+_NVN_ADJACENT_WAIT_COMPARE = re.compile(re.escape(struct.pack('<8I', 0x1e22c000, 0xc8dffe88, 0x9e670101, 0xfd400a82,
+                                                            0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185)))
+_NVN_FRESH_STAMP = (0xc8dffe88, 0xfd400a81, 0x9e670100, 0x1e602020, 0x54fffe24,
+                    0xc8dffe88, 0xf240f91f, 0x54fffee1, 0x17ffffed)
 
 
 def _adrp_add(page, add, at, reg):
@@ -190,11 +195,29 @@ def _nvn_wait_reads(img, wait, text_end, period):
             img[at + 20:at + 32] == _NVN_WAIT_COMPARE)
 
 
-def nvn_vblank(img, rel, text_end, ro_off, data_off):
-    """Find one pair of NVN device timing globals through their setter and waiter."""
-    if img.find(b'GfxDeviceNvn.GPUEndFrameThread\0', ro_off, data_off) < 0:
-        return None
-    matches = set()
+def _nvn_adjacent_wait_reads(img, wait, text_end, period):
+    # This layout loads the period directly from an ADRP page and keeps the
+    # 0.9 threshold in d10. The compare uses stamps at x20 and x20 + 0x10.
+    for match in _NVN_ADJACENT_WAIT_COMPARE.finditer(img, wait + 44, min(wait + 0x140, text_end)):
+        at = match.start() - 4
+        if at % 4 or at + 92 > text_end:
+            continue
+        w = struct.unpack_from('<11I', img, at - 40)
+        if (w[0], w[3], w[7], w[8], w[9]) != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a, 0x1400000c):
+            continue
+        # Check the separate wait for a fresh stamp and its consumption on exit.
+        loop = struct.unpack_from('<14I', img, at + 36)
+        if (loop[0] != 0xaa1303e0 or loop[1] & 0xfc000000 != 0x94000000 or loop[2:11] != _NVN_FRESH_STAMP or
+                loop[11] != 0xc8dffe88 or loop[13] != 0xf9000a88):
+            continue
+        if (_adrp_add(w[1], w[2], at - 36, 20) is not None and _adrp_add(w[5], w[6], at - 20, 19) is not None and
+                w[4] & 0x9f00001f == 0x90000015 and w[10] & 0xffc003ff == 0xbd4002a0 and
+                adrp_page(w[4], at - 24) + ((w[10] >> 10) & 0xfff) * 4 == period):
+            return True
+    return False
+
+
+def _nvn_setters(img, rel, text_end):
     for m in _NVN_SET_STORE.finditer(img, 28, text_end):
         at = m.start() - 28
         if at % 4 or at + 60 > text_end:
@@ -207,13 +230,44 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
             continue
         count = rel.get(adrp_page(w[0], at) + ((w[2] >> 10) & 0xfff) * 8)
         period = _adrp_add(w[11], w[12], at + 44, 8)
+        yield at, count, period
+    for m in _NVN_ADJACENT_SET_SCALE.finditer(img, 28, text_end):
+        at = m.start() - 28
+        if at % 4 or at + 84 > text_end:
+            continue
+        w = struct.unpack_from('<21I', img, at)
+        # A direct count load, clamp and same-count return, followed by
+        # count / 60.0 and two adjacent stores before the NVN tail call.
+        if (w[0] & 0x9f00001f != 0x90000008 or w[2] & 0xffc003ff != 0xb9400108 or
+                (w[1], *w[3:7]) != (0x7100043f, 0x1a9f8421, 0x6b01011f, 0x54000041, RET) or
+                w[10] & 0x9f00001f != 0x90000008 or w[11] & 0x9f00001f != 0x90000009 or
+                w[12] & 0xffc003ff != 0xf9400108 or w[15] & 0xffc003ff != 0xf9400120 or
+                w[16:] != (0xb9000141, 0x1e211800, 0xf9400102, 0xbd000540, 0xd61f0040)):
+            continue
+        count = adrp_page(w[0], at) + ((w[2] >> 10) & 0xfff) * 4
+        if _adrp_add(w[13], w[14], at + 52, 10) == count:
+            yield at, count, count + 4
+
+
+def nvn_vblank(img, rel, text_end, ro_off, data_off):
+    """Find one pair of NVN device timing globals through their setter and waiter."""
+    if img.find(b'GfxDeviceNvn.GPUEndFrameThread\0', ro_off, data_off) < 0:
+        return None
+    matches = set()
+    for at, count, period in _nvn_setters(img, rel, text_end):
         if (count is None or period is None or count == period or
                 any(v % 4 or not data_off <= v <= len(img) - 4 for v in (count, period))):
             continue
         # In the reviewed NVN vtables the vblank method precedes SetVSyncCount by 11 slots.
-        if any(fn == at and _nvn_wait_reads(img, rel.get(slot - 0x58, 0), text_end, period)
-               for slot, fn in rel.items() if slot >= data_off + 0x58 and slot % 8 == 0):
-            matches.add((count, period))
+        for slot, fn in rel.items():
+            if fn != at or slot < data_off + 0x58 or slot % 8:
+                continue
+            wait = rel.get(slot - 0x58, 0)
+            if 0 < wait < text_end and wait % 4 == 0:
+                if _nvn_adjacent_wait_reads(img, wait, text_end, period):
+                    matches.add((count, period, True))
+                elif _nvn_wait_reads(img, wait, text_end, period):
+                    matches.add((count, period, False))
     return matches.pop() if len(matches) == 1 else None
 
 
@@ -232,8 +286,10 @@ def find(img, text_end, ro_off, data_off):
         else: why.append(f'[RED] vSyncCount getter at {calls[VSYNC]:#x} not read')
     nvn = nvn_vblank(img, rel, text_end, ro_off, data_off)
     if nvn:
-        out['nvn'] = nvn
-        why.append(f'NVN vblank interval at {nvn[0]:#x}, period at {nvn[1]:#x}')
+        count, period, single_vblank = nvn
+        out['nvn'] = count, period
+        if single_vblank: out['nvn_single_vblank'] = True
+        why.append(f'NVN vblank interval at {count:#x}, period at {period:#x}' + (' with a fresh-stamp wait' if single_vblank else ''))
     if calls: return out, f'Unity internal calls ({len(calls)}): ' + ', '.join(why)
     return out, 'Unity ' + why[0] if why else 'no Unity internal-call table'
 

@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Render scale](#render-scale), [Console mode](#console-mode), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Picture](#picture), [Picture shape](#picture-shape), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Picture](#picture), [Picture shape](#picture-shape), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
@@ -42,6 +42,10 @@ Hades II goes up to 300 %: it renders its whole picture, the HUD and text includ
 ### Console mode
 
 **Docked** renders at the Switch's TV resolution, **Handheld** at its lower handheld resolution, which is lighter on the phone and can give a higher frame rate.
+
+### TV resolution
+
+Switch 2 games that query the display's resolution, while **Docked**. The output resolution the game is told its TV takes, as on a Switch 2 under System Settings › TV Output › Resolution: **Automatic**, the default, picks the largest of 720p, 1080p, 1440p and 4K that the screen holds; the others fix it there, all 16:9. Games that size their rendering from this query render fewer pixels at a lower tier (for example, Fire Emblem Fortune's Weave renders 960×540 into 1920×1080 at 1080p instead of 1280×720 into 2560×1440 at 1440p). Handheld mode keeps the Switch 2's own 1080p screen.
 
 ### Upscaling
 
@@ -92,7 +96,7 @@ For a screen that shows HDR (Apple calls it EDR: a MacBook Pro's or an iPad Pro'
 
 ### Texture filtering
 
-Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) on mipmapped linear surface samplers while leaving lookup, pixel-art, shadow-comparison, reduction and single-LOD samplers unchanged. **Game default**, the default, keeps the game's own sampler settings.
+Mac (NVN games). Sets a minimum anisotropic filtering level (**2x** to **16x**) on mipmapped linear surface samplers while leaving lookup, pixel-art, shadow-comparison, reduction and single-LOD samplers unchanged. Textures without mip levels (colour grading tables, atlases, render targets) are still read with the game's own sampler. **Game default**, the default, keeps the game's own sampler settings.
 
 ### Game language
 
@@ -125,6 +129,12 @@ Shows the frames per second at the top left.
 ## Controls
 
 **Microphone (Mac).** Apps that support microphone input have this switch off by default. Turn it on and press Play to grant macOS access. The first enabled launch can ask even if the settings window is hidden. Choose an input device while the switch is on. Microphone gain is under Advanced settings.
+
+### LAN play
+
+**Off by default.** Enable **LAN play** on each device and allow local network access when prompted. Open the game's own LAN menu to create or join a room. Discovery uses Wi-Fi. For Ethernet, enter peer addresses on each device.
+
+If another nxnative player is missing, enter their local IPv4 address under **Players on this network** (under Advanced settings on Mac). Separate multiple addresses with commas. Players on the same Wi-Fi find each other without addresses: each game serves a small HTTP page that says which game and protocol it runs, advertises it as `_http._tcp`, and adds another player only after that page answers. Discovery uses Wi-Fi only. Each manual address must belong to a subnet directly connected to the device. Apple's local network privacy rules ([TN3179](https://developer.apple.com/documentation/technotes/tn3179-understanding-local-network-privacy)) allow only Bonjour types listed in the host app's `NSBonjourServices`; nxnative's apps and stock LiveContainer both list `_http._tcp`.
 
 
 ### Touch feedback
@@ -221,7 +231,7 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 
 ### Encode thread
 
-The app turns the game's graphics commands into Metal commands on a thread of its own instead of the game's submitting thread, so the game's thread can go on sooner (in Breath of the Wild about 4 ms per frame instead of 8). Frame buffering needs it for games that present their frames from another thread than the one that draws them. It is on by default on the iPhone; on the Mac it is off, where it lowered the typical frame time but made the slowest frames slower.
+The app turns the game's graphics commands into Metal commands on a thread of its own instead of the game's submitting thread, so the game's thread can go on sooner (in Breath of the Wild about 4 ms per frame instead of 8; in Donkey Kong Bananza's heavy checkpoint save on M1 Max, 49.85 → 56.75 fps). Frame buffering needs it for games that present their frames from another thread than the one that draws them. It is on by default on both iPhone and Mac.
 
 - **When to change it:** leave it on unless a game misbehaves with it; turning it off is a diagnostic step.
 
@@ -314,6 +324,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Frame rate | `DM_FPS_TARGET` | `30`, `40` (Ocarina of Time, a 120 Hz screen), `60`, `120` (games with `fps_max 120`) |
 | Render scale | `DM_RENDER_SCALE` | `0.5` to `1.0` (Hades II: to `3.0`) |
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
+| TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Display mode (Mac) | `DM_FULLSCREEN` | `0` a window, `1` fullscreen (macOS's own), `2` fullscreen over the whole screen |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
@@ -327,6 +338,8 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `3` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
 | Press a button to join | `DM_PAD_PRESS_TO_JOIN` | `1`, `0` |
+| LAN play | `DM_NETWORK` | `lan`, `off` |
+| Players on this network | `DM_LAN_PEERS` | comma-separated IPv4 addresses on this LAN (`lan` only) |
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |
 | Game's upscaler | `DM_UPSCALER` | `game`, `metalfx` |
 | HDR | `DM_HDR` | `0` Off, `1` BT.2446, `2` Game's HDR |

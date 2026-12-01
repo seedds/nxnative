@@ -95,6 +95,57 @@ class LauncherSettingsTests(unittest.TestCase):
                 names = set(re.findall(r"""['"](_ZN2nn2vi\d+QueryDisplayHdr\w*)['"]""", (ROOT / path).read_text(encoding='utf-8')))
                 self.assertEqual(names, {prefix})
 
+    def test_tv_resolution_is_listed_only_when_modules_query_switch2_display_resolution(self):
+        """vi-res: main or an NRO imports QueryDisplayBufferMaxResolution, or ListDisplays alongside an Ounce SDK module"""
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        want_opts = [['auto', 'Automatic'], ['720', '720p'], ['1080', '1080p'], ['1440', '1440p'], ['2160', '4K']]
+        nro_rows = '# name\tsha256\tsize\tnrr\twhere\nrefused\t' + '0' * 64 + '\t0\nloop\t' + '1' * 64 + '\t4096\n'
+        for case, files, expect in [
+                ('no modules', {}, False),
+                ('main imports QueryDisplayBufferMaxResolution', {'main.patched.bin': module(BUF_MAX_RES_QUERY)}, True),
+                ('main defines QueryDisplayBufferMaxResolution', {'main.patched.bin': module(BUF_MAX_RES_QUERY, defined=True)}, False),
+                ('an NRO imports QueryDisplayBufferMaxResolution', {'main.patched.bin': module('x'), 'nro.tsv': nro_rows, 'loop.patched.bin': module(BUF_MAX_RES_QUERY)}, True),
+                ('ListDisplays with Switch 1 sdk', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: NX }'}, False),
+                ('ListDisplays with Switch 2 sdk', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
+                ('ListDisplays with Switch 2 subsdk0', {'main.patched.bin': module(LIST_DISPLAYS_QUERY), 'subsdk0.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, True),
+                ('Ounce sdk alone without VI resolution query', {'main.patched.bin': module('x'), 'sdk.patched.bin': b'FS_ACCESS: { spec: Ounce }'}, False)]:
+            for platform in ('ios', 'mac'):
+                with self.subTest(case=case, platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                        patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                    for name, data in files.items(): (Path(tmp) / name).write_bytes(data.encode() if isinstance(data, str) else data)
+                    listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                    rows = {r['env']: r for r in listed['settings']}
+                    self.assertEqual('DM_DISPLAY_RES' in rows, expect)
+                    if expect:
+                        s = rows['DM_DISPLAY_RES']
+                        self.assertEqual((s['kind'], s['section'], s['default'], s['needs']), ('choice', 'Game', 'auto', 'DM_OPMODE=1'))
+                        self.assertEqual(s['options'], want_opts)
+                    self.assertEqual(conforms(listed, schema, schema), [])
+
+    def test_tv_resolution_checks_other_programs_without_cross_pairing_sdks(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn'}):
+            p0, p1 = Path(tmp) / 'p0', Path(tmp) / 'p1'
+            p0.mkdir(); p1.mkdir()
+            (p0 / 'main.patched.bin').write_bytes(module(LIST_DISPLAYS_QUERY))
+            (p0 / 'sdk.patched.bin').write_bytes(b'spec: NX')
+            (p1 / 'main.patched.bin').write_bytes(module('x'))
+            (p1 / 'sdk.patched.bin').write_bytes(b'spec: Ounce')
+            rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
+            self.assertNotIn('DM_DISPLAY_RES', rows)
+            (p1 / 'main.patched.bin').write_bytes(module(BUF_MAX_RES_QUERY))
+            rows = {r['env']: r for r in settings.build(BOTW, p0, p0 / 'control.nacp', other_programs=[p1])['settings']}
+            self.assertIn('DM_DISPLAY_RES', rows)
+
+    def test_launcher_and_host_ask_for_the_same_vi_res_queries(self):   # settings.py's vi-res and hle_vi.c's buf_max_res callers
+        settings_text = (ROOT / 'dm/games/settings.py').read_text(encoding='utf-8')
+        vi_text = (ROOT / 'dm/gfx/hle_vi.c').read_text(encoding='utf-8')
+        for prefix, full in (('_ZN2nn2vi31QueryDisplayBufferMaxResolution', BUF_MAX_RES_QUERY),
+                             ('_ZN2nn2vi12ListDisplays', LIST_DISPLAYS_QUERY)):
+            with self.subTest(prefix=prefix):
+                self.assertTrue(full.startswith(prefix))
+                self.assertIn(f"'{prefix}'", settings_text)
+                self.assertIn(f'"{full}"', vi_text)
+
     def test_a_hidden_default_falls_back_to_the_first_value_offered(self):
         rows = 'DM_X\tchoice\ta=A?vi-hdr,b=B,c=C?vi-hdr\ta\talways\tGame\tX\n'
         with tempfile.TemporaryDirectory() as tmp:
@@ -142,12 +193,12 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertIn('notch', s['note'])
 
     def test_defaults_follow_each_platform_host(self):
-        # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: iOS on, Mac off.
+        # nvn_mtl.m pso4_on: Mac defaults on, iOS follows the profile. nvn_rec.h rec_on: on by default on both iOS and Mac.
         for gid, ios_pso in ((BOTW, '1'), (WONDER, '0')):
             with self.subTest(game=gid):
                 ios, mac = build(gid, 'nvn', 'ios'), build(gid, 'nvn', 'mac')
                 self.assertEqual((ios['DM_PSO_MTL4']['default'], ios['DM_NVN_ENC_THREAD']['default']), (ios_pso, '1'))
-                self.assertEqual((mac['DM_PSO_MTL4']['default'], mac['DM_NVN_ENC_THREAD']['default']), ('1', '0'))
+                self.assertEqual((mac['DM_PSO_MTL4']['default'], mac['DM_NVN_ENC_THREAD']['default']), ('1', '1'))
 
     def test_unknown_platform_is_rejected(self):
         with self.assertRaisesRegex(SystemExit, 'SETTINGS_PLATFORM must be ios or mac'):
@@ -226,7 +277,8 @@ class LauncherSettingsTests(unittest.TestCase):
             listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
         rows = {s['env']: s for s in listed['settings']}
         self.assertEqual(listed['schema'], 1)
-        self.assertEqual([e for e, s in rows.items() if s.get('level') == 'basic'], ['DM_FPS_TARGET', 'DM_RENDER_SCALE', 'DM_OPMODE', 'DM_LANG', 'DM_RUMBLE'])
+        self.assertEqual([e for e, s in rows.items() if s.get('level') == 'basic'], ['DM_FPS_TARGET', 'DM_RENDER_SCALE', 'DM_OPMODE', 'DM_LANG', 'DM_RUMBLE', 'DM_NETWORK'])
+        self.assertEqual((rows['DM_NETWORK']['on'], rows['DM_NETWORK']['off'], rows['DM_NETWORK']['default']), ('lan', 'off', 'off'))
         self.assertEqual(rows['DM_RUMBLE_GAIN']['needs'], 'DM_RUMBLE=1')
         self.assertFalse({'level', 'needs'} & set(rows['DM_METAL_HUD']), 'a row without meta has no optional fields')
 
@@ -305,6 +357,8 @@ class LauncherSettingsTests(unittest.TestCase):
 
 
 HDR_QUERY = '_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE'
+BUF_MAX_RES_QUERY = '_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE'
+LIST_DISPLAYS_QUERY = '_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi'
 
 
 def module(symbol, defined=False):

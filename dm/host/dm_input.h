@@ -8,7 +8,7 @@ enum {
     DM_BTN_LS = 1u << 4, DM_BTN_RS = 1u << 5, DM_BTN_L = 1u << 6, DM_BTN_R = 1u << 7,
     DM_BTN_ZL = 1u << 8, DM_BTN_ZR = 1u << 9, DM_BTN_PLUS = 1u << 10, DM_BTN_MINUS = 1u << 11,
     DM_BTN_LEFT = 1u << 12, DM_BTN_UP = 1u << 13, DM_BTN_RIGHT = 1u << 14, DM_BTN_DOWN = 1u << 15,
-    // The rail buttons of a Joy-Con held on its own (NpadButton 24..27); only dm_joy_set reports them
+    // Joy-Con rail buttons (NpadButton 24..27). For whole controllers, use RSL/RSR to request SL/SR on the single Joy-Con shown to the game.
     DM_BTN_LSL = 1u << 24, DM_BTN_LSR = 1u << 25, DM_BTN_RSL = 1u << 26, DM_BTN_RSR = 1u << 27,
 };
 #define DM_BTN_SHAKE (1ull << 63)   // not an NpadButton: the controller is shaken while set (its six-axis sensor, hle_hid.c); never reaches the game's buttons
@@ -16,8 +16,7 @@ enum {
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 uint64_t dm_input_samples(void);   // Cumulative number of times the game has sampled the controller
 // The cheat VM's key mask (hle_cheats.c): every input source's button bits (0..15 in the enum above) ORed and the
-// merged axes' eight stick-direction bits (16..23), one flat bitset; no latches are consumed (the game's own reads
-// keep them). The NpadButton SL / SR bits (24 / 25) never fire: no input source of this host reports them
+// merged axes' eight stick-direction bits (16..23), one flat bitset. Rail buttons are excluded, and the game's own reads keep their latches.
 uint64_t dm_cheats_keys(void);
 // Physical controller path (Mac / iOS GameController): stored separately from keyboard / touch and scripted input (DM_KEYS / DM_CTL); when the game reads player 1,
 // buttons are ORed bitwise and each stick axis takes whichever source is deflected more. All 0 when no controller is connected.

@@ -1,0 +1,37 @@
+# Uncharted Waters IV with Power-Up Kit HD Version, Switch update 1.0.2 (v131072).
+# Koei Tecmo's KTGL on NVN, Nintendo SDK 10.4.1. Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100F0E0136BE000
+program_id	0100F0E0136BE000
+
+# ---- App ----
+name	Uncharted Waters IV with Power-Up Kit HD Version
+ipa	UnchartedWatersIVWithPowerUpKitHDVersion.ipa
+app_category	public.app-category.strategy-games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=b0af08523e1f31067bb9e170532047ac	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	TownGrp.DK4
+zip_store	.dat:.dk4:.g1t:.ktsl2stbin:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game sets a 3.14 GiB heap in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Use the near = 0 depth mode observed at startup for offline pipeline bases.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/res/=res
+shader_note	Uncharted Waters IV with Power-Up Kit HD Version shaders

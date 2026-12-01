@@ -35,6 +35,11 @@ def setter(at): return [ADRP(8, at, TFR_G), str_w0(8, TFR_G & 0xfff), RET]
 def getter6000(at): return [ADRP(8, at, QS_G), LDRX(8, 8, (QS_G & 0xfff) // 8), ldrsw(9, 8, 0x64), LDRX(8, 8, 0x20 // 8), add_lsl(8, 8, 9, 8), ldr_w(0, 8, 0x88), RET]
 
 
+def getter6000_signed(at):
+    return [ADRP(8, at, QS_G), movz(10, 0x108), LDRX(8, 8, (QS_G & 0xfff) // 8), ldrsw(9, 8, 0x64),
+            LDRX(8, 8, 0x20 // 8), 0x9b2a2128, ldr_w(0, 8, 0x88), RET]   # smaddl x8, w9, w10, x8
+
+
 def context(at):   # GetManagerFromContext(K) at at + 8: mov w0, #11; b there; adrp x8; add x8, x8, #lo; ldr x0, [x8, w0, sxtw #3]; ret
     return [movz(0, 11), B(at + 4, at + 8), ADRP(8, at + 8, CTX), ADDI(8, 8, CTX & 0xfff), ldr_idx(0, 8, 0), RET]
 
@@ -107,6 +112,23 @@ def nvn_wait(at, period=NVN_PERIOD):
             0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101, 0xfd45c282, 0x1e623821, 0x1e690800, 0x1e602020, RET]
 
 
+def nvn_adjacent_setter(at, count=NVN_COUNT, store=NVN_COUNT):
+    return [ADRP(8, at, count), 0x7100043f, ldr_w(8, 8, count & 0xfff), 0x1a9f8421, 0x6b01011f, 0x54000041, RET,
+            0x1e220020, 0x52a84e08, 0x1e270101,
+            ADRP(8, at + 40, GOT), ADRP(9, at + 44, NVN_VTABLE), LDRX(8, 8, (GOT & 0xfff) // 8),
+            ADRP(10, at + 52, store), ADDI(10, 10, store & 0xfff), LDRX(0, 9, (NVN_VTABLE & 0xfff) // 8),
+            0xb9000141, 0x1e211800, 0xf9400102, 0xbd000540, 0xd61f0040]
+
+
+def nvn_adjacent_wait(at, period=NVN_COUNT + 4):
+    return [0xb202e7e8, ADRP(20, at + 4, 0xab00), ADDI(20, 20, 0xb00), 0xf29999a8, ADRP(21, at + 16, period),
+            ADRP(19, at + 20, 0xad00), ADDI(19, 19, 0xd00), 0xf2e7fd88, 0x9e67010a, 0x1400000c,
+            0xbd4002a0 | (period & 0xfff) // 4 << 10, 0x1e22c000, 0xc8dffe88, 0x9e670101, 0xfd400a82,
+            0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185, 0xaa1303e0, bl(at + 80, at + 132),
+            0xc8dffe88, 0xfd400a81, 0x9e670100, 0x1e602020, 0x54fffe24, 0xc8dffe88, 0xf240f91f, 0x54fffee1, 0x17ffffed,
+            0xc8dffe88, 0x1e693900, 0xf9000a88, RET]
+
+
 def nvn_image(setter=nvn_setter, wait=nvn_wait, marker=True, duplicate=False):
     funcs = {'nvn_set': setter, 'nvn_wait': wait}
     got = [(GOT, NVN_COUNT), (NVN_VTABLE, 'nvn_set'), (NVN_VTABLE - 0x58, 'nvn_wait')]
@@ -125,6 +147,10 @@ class FindTest(unittest.TestCase):
     def test_unity6000(self):
         out, why = find(image({unity_fps.TFR: setter, unity_fps.VSYNC: getter6000}))
         self.assertEqual(out, {'target': TFR_G, 'qs': (QS_G, 0x64, 0x20, 0x100, 0x88)}, why)
+
+    def test_unity6000_signed_quality_level_index(self):
+        out, why = find(image({unity_fps.TFR: setter, unity_fps.VSYNC: getter6000_signed}))
+        self.assertEqual(out, {'target': TFR_G, 'qs': (QS_G, 0x64, 0x20, 0x108, 0x88)}, why)
 
     def test_unity2021_thunk_and_managers_array(self):
         thunk = (lambda at, real: [B(at, real)], [REAL])
@@ -176,6 +202,25 @@ class FindTest(unittest.TestCase):
 
     def test_nvn_vblank_rejects_multiple_distinct_pairs(self):
         out, why = find(nvn_image(duplicate=True))
+        self.assertNotIn('nvn', out, why)
+
+    def test_nvn_vblank_adjacent_count_and_period(self):
+        out, why = find(nvn_image(setter=nvn_adjacent_setter, wait=nvn_adjacent_wait))
+        self.assertEqual(out, {'nvn': (NVN_COUNT, NVN_COUNT + 4), 'nvn_single_vblank': True}, why)
+
+    def test_nvn_vblank_adjacent_layout_requires_matching_loads(self):
+        for img in (nvn_image(setter=nvn_adjacent_setter, wait=lambda at: nvn_adjacent_wait(at, NVN_PERIOD)),
+                    nvn_image(setter=lambda at: nvn_adjacent_setter(at, store=NVN_COUNT + 8), wait=nvn_adjacent_wait)):
+            out, why = find(img)
+            self.assertNotIn('nvn', out, why)
+
+    def test_nvn_vblank_adjacent_layout_requires_fresh_stamp(self):
+        def without_fresh_stamp(at):
+            words = nvn_adjacent_wait(at)
+            words[25] = RET   # replace the branch that accepts only a newer stamp
+            return words
+
+        out, why = find(nvn_image(setter=nvn_adjacent_setter, wait=without_fresh_stamp))
         self.assertNotIn('nvn', out, why)
 
 

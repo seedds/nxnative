@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, LDRX
+from nso_asm import ADRP, ADDI, BL, LDRX
 import fps_target
 
 RET = 0xd65f03c0
@@ -88,6 +88,30 @@ class FindTest(unittest.TestCase):
         self.assertTrue(why.startswith('[RED] '), why)
 
 
+class LiquidEngineTest(unittest.TestCase):
+    def test_only_the_named_render_wait_with_both_verified_calls_matches(self):
+        present, sleep = 0x500, 0x700
+        for start in (0x1000, 0x2040):
+            at = start + 0x10
+            img = image()
+            words = (0x528aaaa8, 0x72a840a8, 0x1e624000, 0x1e210800, 0x1e270101, 0x1e212000, 0x5400012a,
+                     0x528aaaa9, 0x72a840a9, 0x1e270121, 0x52807d08, 0x1e203820, 0x1e390009, 0x1b087d20,
+                     BL(at + 0x38, sleep), LDRX(0, 19, 0x4e0 // 8), BL(at + 0x40, present))
+            struct.pack_into('<17I', img, at, *words)
+            symbols = {'_ZN14LiquidRenderer17_OnProcessMessageEP13MessageHeader': (start, 0x100),
+                       '_ZN18RenderingDeviceNvn7PresentEP8RDWindow': (present, 4)}
+            with patch('nso_syms.defined', return_value=symbols), patch('nso_code.fde_ranges', return_value=[]), \
+                 patch('nso_match.Image._plt_import', side_effect=lambda target: 'usleep' if target == sleep else None):
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), (at, at + 0x1c))
+                struct.pack_into('<I', img, at + 0x3c, LDRX(0, 19, 0x4f0 // 8))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), (at, at + 0x1c))
+                struct.pack_into('<I', img, at + 0x38, BL(at + 0x38, sleep + 0x10))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), ())
+                struct.pack_into('<I', img, at + 0x38, words[14])
+                struct.pack_into('<I', img, at + 0x40, BL(at + 0x40, present + 0x10))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), ())
+
+
 class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000
@@ -111,13 +135,62 @@ class REEngineTest(unittest.TestCase):
 
     def test_re_engine_rate_and_global(self):
         with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            ptr, field, why = fps_target.find_re_engine(bytes(self.make_image()), TEXT, DATA)
+            ptr, field, why = fps_target.find_float(bytes(self.make_image()), TEXT, DATA, END)
         self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
         with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
             for img in (self.make_image(other_slot=True), self.make_image(other_fixed_rate=True)):
                 self.assertIsNone(fps_target.find_re_engine(bytes(img), TEXT, DATA)[0])
+
+
+class HedgehogEngineTest(unittest.TestCase):
+    @staticmethod
+    def reset(at, ptr=GLOBAL, field=FIELD):
+        return obj(at, ptr, got=False)[:2] + [LDRX(19, 8), 0x39407008, 0x39004268, 0xb9401808,
+                                              str_w(8, 19, field), str_w(8, 19, 0x144), RET]
+
+    @staticmethod
+    def budget(at, ptr=GLOBAL, field=FIELD, got=False):
+        return obj(at, ptr, got) + [ldr_s(3, 8, field), 0x1e2e1002, fdiv(4, 2, 3), movz(8, 0x447a0000), fmov_s_w(5, 8),
+                                    0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068, RET]
+
+    @staticmethod
+    def reset_float(at):
+        return obj(at, GLOBAL, got=False)[:2] + [LDRX(20, 8), 0x39407268, 0x39004288, ldr_s(0, 19, 0x18),
+                                                str_w(0, 20, FIELD) | 0x04000000, 0xbd014680, RET]
+
+    @staticmethod
+    def budget_reordered(at, field=FIELD):
+        return obj(at, GLOBAL, got=True) + [ldr_s(3, 8, field), movz(8, 0x447a0000), fmov_s_w(5, 8),
+                                           0x528aaac8, 0x72a830a8, fdiv(4, 2, 3), 0x1e202068,
+                                           fmov_s_w(3, 8), 0x1e250884, 0x1e23cc83, RET]
+
+    def test_float_reset_and_reordered_budget_agree_on_the_field(self):
+        img = image(self.reset_float, self.budget_reordered)
+        result = fps_target.find_float(bytes(img), TEXT, DATA, END)
+        self.assertEqual(result[:2], (GLOBAL, FIELD), result[2])
+        img = image(self.reset_float, lambda a: self.budget_reordered(a, FIELD + 4))
+        self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, END)[0])
+
+    def test_resolves_the_clock_when_its_slot_is_in_bss(self):
+        ptr = END + 0x100
+        img = image(lambda a: self.reset(a, ptr), lambda a: self.budget(a, got=True))
+        struct.pack_into('<q', img, RELA + 16, ptr)
+        result = fps_target.find_float(bytes(img), TEXT, DATA, ptr + 8)
+        self.assertEqual(result[:2], (ptr, FIELD), result[2])
+        self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, ptr)[0])
+
+    def test_rejects_a_budget_for_a_different_clock_or_field(self):
+        for budget in (lambda a: self.budget(a, GLOBAL2), lambda a: self.budget(a, field=FIELD + 4)):
+            img = image(self.reset, budget)
+            self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, END)[0])
+
+    def test_rejects_two_clocks(self):
+        img = image(self.reset, self.budget, lambda a: self.reset(a, GLOBAL2), lambda a: self.budget(a, GLOBAL2))
+        ptr, field, why = fps_target.find_float(bytes(img), TEXT, DATA, END)
+        self.assertEqual((ptr, field), (None, None))
+        self.assertTrue(why.startswith('[RED] '), why)
 
 
 if __name__ == '__main__':

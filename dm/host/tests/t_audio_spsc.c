@@ -102,7 +102,8 @@ static int stop_pending(void) {
     h_au_InitParam(prm); if (h_au_Open(out, ev, NULL, prm)) return 1;
     aout *a = ao(out); atomic_store(&a->state, STATE_STARTED);   // deterministic callback, no backend thread
     atomic_store(&a->q_head, UINT32_MAX-2); atomic_store(&a->q_tail, UINT32_MAX-2);
-    atomic_store(&a->rel_head, UINT32_MAX-1); atomic_store(&a->rel_tail, UINT32_MAX-1);
+    atomic_store(&a->q_played, UINT32_MAX-2);
+    atomic_store(&a->rel_head, UINT32_MAX-2); atomic_store(&a->rel_tail, UINT32_MAX-2);
     for (int i=0; i<5; i++) { buffers[i].ptr=bytes[i]; buffers[i].size=buffers[i].cap=8; if (!h_au_Append(out,&buffers[i])) return 1; }
     pull(a,played,sizeof played);   // one released buffer followed by a partly played one
     a->rel_sem=dispatch_semaphore_create(0);

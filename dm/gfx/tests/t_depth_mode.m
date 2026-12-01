@@ -69,6 +69,7 @@ static id<MTLLibrary> make_fixtures(NSString *dir) {
         "vertex LayerOut vs_l(uint id [[vertex_id]]) { return {float4(0, 0, -1, 1), 0}; }\n"
         "vertex LayerOut vs_lz(uint id [[vertex_id]]) { return {float4(0, 0, 0, 1), 0}; }\n"
         "fragment float4 fs_main() { return float4(1); }\n"
+        "kernel void gs_main() {}\n"
         "struct MeshVertex { float4 pos [[position]]; };\n"
         "using Tri = mesh<MeshVertex, void, 3, 1, topology::triangle>;\n"
         "struct Block { uint first; };\n"
@@ -79,7 +80,7 @@ static id<MTLLibrary> make_fixtures(NSString *dir) {
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&error];
     if (!lib) { fprintf(stderr, "newLibraryWithSource failed: %s\n", error.localizedDescription.UTF8String); return nil; }
     NSData *placeholder = [@"MTLB" dataUsingEncoding:NSUTF8StringEncoding];
-    for (NSString *name in @[@"depth-vs", @"depth-fs", @"depth-ms"]) {
+    for (NSString *name in @[@"depth-vs", @"depth-fs", @"depth-ms", @"depth-gs", @"depth-gs_bgv"]) {
         if (![placeholder writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".metallib"]] atomically:YES]) return nil;
     }
     NSDictionary *vs_refl = @{
@@ -98,7 +99,12 @@ static id<MTLLibrary> make_fixtures(NSString *dir) {
         @"mesh_stage": @{@"kind": @"ms", @"threads": @1},
         @"bindings": @[], @"vertex_inputs": @[]
     };
-    NSDictionary *all = @{@"depth-vs": vs_refl, @"depth-fs": fs_refl, @"depth-ms": ms_refl};
+    NSDictionary *gs_refl = @{
+        @"chain": @DMSH_CHAIN, @"route": @"B", @"entry": @"gs_main",
+        @"bindings": @[], @"vertex_inputs": @[]
+    };
+    NSDictionary *all = @{@"depth-vs": vs_refl, @"depth-fs": fs_refl, @"depth-ms": ms_refl,
+                          @"depth-gs": gs_refl, @"depth-gs_bgv": vs_refl};
     for (NSString *name in all) {
         NSData *json = [NSJSONSerialization dataWithJSONObject:all[name] options:0 error:nil];
         if (![json writeToFile:[dir stringByAppendingPathComponent:[name stringByAppendingString:@".json"]] atomically:YES]) return nil;
@@ -205,6 +211,47 @@ int main(void) { @autoreleasepool {
     });
     EXPECT("device 4 re-init + near=0 after prior warning emits no [RED]", 1, [log4 rangeOfString:@"[RED]"].location == NSNotFound);
     dev_fini(&dev4);
+
+    // Both devices remain alive. Load the same shader on each after the second device has reset the fallback.
+    uint8_t control[0x880] = {0}, hash[8];
+    NVNshaderData data = {.control = control};
+    EXPECT("fixture shader has a key", 1, nvn_shader_key(&data, hash));
+    NSString *key = [NSString stringWithFormat:@"%02x%02x%02x%02x%02x%02x%02x%02x",
+                     hash[0], hash[1], hash[2], hash[3], hash[4], hash[5], hash[6], hash[7]];
+    for (NSString *ext in @[@"json", @"metallib"]) {
+        NSString *src = [dir stringByAppendingPathComponent:[@"depth-vs." stringByAppendingString:ext]];
+        NSString *dst = [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@_b.%@", key, ext]];
+        EXPECT("program fixture alias copied", 1, [NSFileManager.defaultManager copyItemAtPath:src toPath:dst error:nil]);
+    }
+    g_shmap = [@{key: @"vertex"} mutableCopy];
+    setenv("DM_NVN_PREFETCH", "0", 1);
+    setenv("DM_PSO_MANIFEST", "off", 1);
+    NVNprogram primary = {0}, secondary = {0};
+    dev_init(&dev1, &builder);
+    h_nvnProgramInitialize(&primary, &dev1);
+    set_depth(&dev1, NVN_DEPTH_MODE_NEAR_IS_ZERO);
+    dev_init(&dev2, &builder);
+    h_nvnProgramInitialize(&secondary, &dev2);
+    EXPECT("first device attaches its vertex shader after the second initializes", 1, h_nvnProgramSetShaders(&primary, 1, &data));
+    EXPECT("second device attaches the same vertex shader", 1, h_nvnProgramSetShaders(&secondary, 1, &data));
+    NvShader *primary_vs = prog_get((prog_t *)&primary)->sh[0];
+    NvShader *secondary_vs = prog_get((prog_t *)&secondary)->sh[0];
+    EXPECT("first device still gets the near-zero entry", 1, primary_vs && [primary_vs->ventry isEqualToString:@"vs_z"]);
+    EXPECT("second device gets the default depth entry", 1, secondary_vs && [secondary_vs->ventry isEqualToString:@"vs_gl"]);
+    NVNprogram copied = primary;
+    h_nvnProgramFinalize(&primary);
+    EXPECT("a copied program can set shaders after the original is finalized", 1, h_nvnProgramSetShaders(&copied, 1, &data));
+    EXPECT("a copied program keeps its creating device", 1, prog_get((prog_t *)&copied)->sh[0] == primary_vs);
+    NvShader *gs_zero = shader_get_z(@"depth-gs", 2, 1), *gs_gl = shader_get_z(@"depth-gs", 2, 0);
+    EXPECT("geometry shaders keep separate reader caches", 1, gs_zero && gs_gl && gs_zero != gs_gl);
+    NvShader *reader_zero = gs_zero ? geo_reader_get(gs_zero) : nil;
+    NvShader *reader_gl = gs_gl ? geo_reader_get(gs_gl) : nil;
+    EXPECT("near-zero geometry uses the near-zero reader", 1, reader_zero && [reader_zero->ventry isEqualToString:@"vs_z"]);
+    EXPECT("default depth geometry uses the GL reader", 1, reader_gl && [reader_gl->ventry isEqualToString:@"vs_gl"]);
+    h_nvnProgramFinalize(&copied);
+    h_nvnProgramFinalize(&secondary);
+    dev_fini(&dev1);
+    dev_fini(&dev2);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("t_depth_mode: %d checks, %d failed\n", checks, failed);

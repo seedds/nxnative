@@ -68,7 +68,7 @@ static VkBuffer make_host_buf(VkDevice dev, VkDeviceSize size, VkBufferUsageFlag
     return buf;
 }
 
-static void readback_tex(id<MTLTexture> tex, uint32_t bpp, uint32_t w, uint32_t h, uint8_t *out_bytes) {
+static void readback_tex_opt(id<MTLTexture> tex, uint32_t bpp, uint32_t w, uint32_t h, MTLBlitOption opt, uint8_t *out_bytes) {
     size_t row = (size_t)w * bpp, total = row * h;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:total options:MTLResourceStorageModeShared];
     CHECK(buf != nil, "readback buffer allocated");
@@ -76,12 +76,15 @@ static void readback_tex(id<MTLTexture> tex, uint32_t bpp, uint32_t w, uint32_t 
     id<MTLCommandBuffer> cb = [g_q commandBuffer];
     id<MTLBlitCommandEncoder> be = [cb blitCommandEncoder];
     [be copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, h, 1)
-               toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:total];
+               toBuffer:buf destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:total options:opt];
     [be endEncoding];
     [cb commit];
     [cb waitUntilCompleted];
     CHECK(cb.status == MTLCommandBufferStatusCompleted, "readback blit completed");
     memcpy(out_bytes, buf.contents, total);
+}
+static void readback_tex(id<MTLTexture> tex, uint32_t bpp, uint32_t w, uint32_t h, uint8_t *out_bytes) {
+    readback_tex_opt(tex, bpp, w, h, MTLBlitOptionNone, out_bytes);
 }
 
 static void check_all_texels(const uint8_t *got, uint32_t bpp, const uint8_t *want, const char *label) {
@@ -498,6 +501,172 @@ int main(void) {
                 CHECK(dok, "D32S8 2-layer strided depth round-trips with 4-byte/texel pitch and preserves padding");
 
                 h_vkDestroyImage(dev, d32im, NULL);
+            }
+
+            // 12. D24 depth buffer <-> image conversion (X8_D24_UNORM_PACK32 and D24_UNORM_S8_UINT) + D32_SFLOAT control.
+            {
+                // Independent readback + upload checks on X8_D24_UNORM_PACK32 (4x2).
+                enum { DW = 4, DH = 2 };
+                static const uint32_t d24_words[DW * DH] = {
+                    0xFF000000u, 0xAB000001u, 0xCD7fffffu, 0x5A800001u,
+                    0x99fffffeu, 0x7Effffffu, 0x12345678u, 0xDEabcdefu,
+                };
+                VkImageCreateInfo x24ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_X8_D24_UNORM_PACK32,
+                                           .extent = {DW, DH, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                           .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VkImage x24im = NULL;
+                CHECK(h_vkCreateImage(dev, &x24ci, NULL, &x24im) == VK_SUCCESS && x24im, "X8_D24 image created");
+                VkImageSubresourceRange drange = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 1, 0, 1};
+                VkClearDepthStencilValue clr1 = {1.0f, 0}, clr_half = {0.5f, 0};
+                VkBufferImageCopy dreg = {.imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, 1}, .imageExtent = {DW, DH, 1}};
+
+                // Clear to 1.0 -> readback must yield 0x00ffffff (not float32 0x3f800000), byte 3 zeroed.
+                memset(db, 0xEE, 256);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdClearDepthStencilImage(cb, x24im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr1, 1, &drange);
+                h_vkCmdCopyImageToBuffer(cb, x24im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &dreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "X8_D24 clear 1.0 -> readback");
+                int ok = 1;
+                for (uint32_t i = 0; i < DW * DH; i++) {
+                    uint32_t got = 0; memcpy(&got, db + i * 4, 4);
+                    if (got != 0x00ffffffu) ok = 0;
+                }
+                CHECK(ok, "X8_D24 clear 1.0 reads back as 0x00ffffff");
+
+                // Clear to 0.5 -> readback yields 0x00800000 (rint(0.5 * 16777215) = 8388608).
+                memset(db, 0xEE, 256);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdClearDepthStencilImage(cb, x24im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_half, 1, &drange);
+                h_vkCmdCopyImageToBuffer(cb, x24im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &dreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "X8_D24 clear 0.5 -> readback");
+                ok = 1;
+                for (uint32_t i = 0; i < DW * DH; i++) {
+                    uint32_t got = 0; memcpy(&got, db + i * 4, 4);
+                    if (got != 0x00800000u) ok = 0;
+                }
+                CHECK(ok, "X8_D24 clear 0.5 reads back as 0x00800000");
+
+                // Upload D24 words with garbage top byte -> inspect raw Metal float32 texture directly, then readback via Vulkan.
+                memcpy(sb, d24_words, sizeof d24_words);
+                memset(db, 0x77, 256);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyBufferToImage(cb, src, x24im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &dreg);
+                h_vkCmdCopyImageToBuffer(cb, x24im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &dreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "X8_D24 upload -> raw float + readback");
+                float raw_f[DW * DH];
+                readback_tex_opt(x24im->tex, 4, DW, DH, MTLBlitOptionNone, (uint8_t *)raw_f);
+                int fok = 1, rok = 1;
+                for (uint32_t i = 0; i < DW * DH; i++) {
+                    uint32_t w24 = d24_words[i] & 0x00ffffffu;
+                    float want_f = (float)w24 / 16777215.0f;
+                    if (raw_f[i] != want_f) fok = 0;
+                    uint32_t got = 0; memcpy(&got, db + i * 4, 4);
+                    if (got != w24) rok = 0;
+                }
+                CHECK(fok, "X8_D24 B2I writes exact float32 depth values with top 8 bits ignored");
+                CHECK(rok, "X8_D24 B2I -> I2B round-trips all 24-bit edge/odd values bit-exact with byte 3 zeroed");
+                h_vkDestroyImage(dev, x24im, NULL);
+
+                // D24_UNORM_S8_UINT: 2 layers, strided depth upload/readback, independent stencil preservation, and padding checks.
+                enum { DL = 2, RL = 6, IH = 3, DOFF = 20 };
+                size_t dbpr = RL * 4, dbpi = dbpr * IH;
+                VkImageCreateInfo d24s8ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D24_UNORM_S8_UINT,
+                                             .extent = {DW, DH, 1}, .mipLevels = 1, .arrayLayers = DL, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                             .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VkImage d24s8im = NULL;
+                CHECK(h_vkCreateImage(dev, &d24s8ci, NULL, &d24s8im) == VK_SUCCESS && d24s8im, "D24S8 2-layer image created");
+
+                // Clear both layers to depth 0.25, stencil 0xA7 -> verify depth readback (0x00400000) and stencil readback (0xA7).
+                VkImageSubresourceRange dsrange = {VK_IMAGE_ASPECT_DEPTH_BIT | VK_IMAGE_ASPECT_STENCIL_BIT, 0, 1, 0, DL};
+                VkClearDepthStencilValue clr_ds = {0.25f, 0xA7u};
+                VkBufferImageCopy d24r = {.bufferOffset = DOFF, .bufferRowLength = RL, .bufferImageHeight = IH,
+                                          .imageSubresource = {VK_IMAGE_ASPECT_DEPTH_BIT, 0, 0, DL}, .imageExtent = {DW, DH, 1}};
+                VkBufferImageCopy s8r = {.bufferOffset = 0, .imageSubresource = {VK_IMAGE_ASPECT_STENCIL_BIT, 0, 0, DL}, .imageExtent = {DW, DH, 1}};
+                memset(db, 0x99, 512);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdClearDepthStencilImage(cb, d24s8im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr_ds, 1, &dsrange);
+                h_vkCmdCopyImageToBuffer(cb, d24s8im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &d24r);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D24S8 clear (0.25, 0xA7) -> strided depth readback");
+                ok = 1;
+                for (uint32_t l = 0; l < DL && ok; l++)
+                    for (uint32_t y = 0; y < DH && ok; y++) {
+                        size_t row = DOFF + l * dbpi + y * dbpr;
+                        for (uint32_t x = 0; x < DW; x++) {
+                            uint32_t got = 0; memcpy(&got, db + row + x * 4, 4);
+                            if (got != 0x00400000u) ok = 0;
+                        }
+                        for (size_t p = DW * 4; p < dbpr; p++) if (db[row + p] != 0x99) ok = 0;
+                    }
+                for (size_t p = 0; p < DOFF; p++) if (db[p] != 0x99) ok = 0;
+                CHECK(ok, "D24S8 clear 0.25 reads back as 0x00400000 across 2 strided layers and preserves padding");
+
+                // Upload strided D24 depth with non-zero upper bytes, verify raw Metal depth on layer 0, read back depth + verify stencil stayed 0xA7.
+                memset(sb, 0xCC, 512); memset(db, 0x66, 512);
+                for (uint32_t l = 0; l < DL; l++)
+                    for (uint32_t y = 0; y < DH; y++)
+                        for (uint32_t x = 0; x < DW; x++) {
+                            uint32_t w = d24_words[y * DW + x] ^ (l ? 0x33102040u : 0u);
+                            memcpy(sb + DOFF + l * dbpi + y * dbpr + x * 4, &w, 4);
+                        }
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyBufferToImage(cb, src, d24s8im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &d24r);
+                h_vkCmdCopyImageToBuffer(cb, d24s8im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &d24r);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D24S8 2-layer strided depth B2I -> I2B");
+                readback_tex_opt(d24s8im->tex, 4, DW, DH, MTLBlitOptionDepthFromDepthStencil, (uint8_t *)raw_f);
+                fok = 1; rok = 1;
+                for (uint32_t i = 0; i < DW * DH; i++) {
+                    float want_f = (float)(d24_words[i] & 0x00ffffffu) / 16777215.0f;
+                    if (raw_f[i] != want_f) fok = 0;
+                }
+                for (uint32_t l = 0; l < DL && rok; l++)
+                    for (uint32_t y = 0; y < DH && rok; y++) {
+                        size_t row = DOFF + l * dbpi + y * dbpr;
+                        for (uint32_t x = 0; x < DW; x++) {
+                            uint32_t want = (d24_words[y * DW + x] ^ (l ? 0x33102040u : 0u)) & 0x00ffffffu;
+                            uint32_t got = 0; memcpy(&got, db + row + x * 4, 4);
+                            if (got != want) rok = 0;
+                        }
+                        for (size_t p = DW * 4; p < dbpr; p++) if (db[row + p] != 0x66) rok = 0;
+                    }
+                for (size_t p = 0; p < DOFF; p++) if (db[p] != 0x66) rok = 0;
+                CHECK(fok, "D24S8 depth B2I writes exact float32 depth values into Depth32Float_Stencil8");
+                CHECK(rok, "D24S8 2-layer strided depth B2I -> I2B round-trips exact 24-bit values and preserves padding");
+
+                // Read back stencil after depth transfers: must still be 0xA7 on both layers.
+                memset(db, 0x33, 64);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdCopyImageToBuffer(cb, d24s8im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &s8r);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D24S8 stencil readback after depth transfers");
+                ok = 1;
+                for (uint32_t i = 0; i < DW * DH * DL; i++) if (db[i] != 0xA7u) ok = 0;
+                CHECK(ok, "D24S8 stencil aspect (0xA7) is untouched by depth B2I/I2B conversion");
+                h_vkDestroyImage(dev, d24s8im, NULL);
+
+                // Control: D32_SFLOAT clear 1.0 must still read back raw float32 bits (0x3f800000), not D24.
+                VkImageCreateInfo f32ci = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .imageType = VK_IMAGE_TYPE_2D, .format = VK_FORMAT_D32_SFLOAT,
+                                           .extent = {DW, DH, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT, .tiling = VK_IMAGE_TILING_OPTIMAL,
+                                           .usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT};
+                VkImage f32im = NULL;
+                CHECK(h_vkCreateImage(dev, &f32ci, NULL, &f32im) == VK_SUCCESS && f32im, "D32_SFLOAT control image created");
+                memset(db, 0xEE, 64);
+                h_vkBeginCommandBuffer(cb, &cbi);
+                h_vkCmdClearDepthStencilImage(cb, f32im, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clr1, 1, &drange);
+                h_vkCmdCopyImageToBuffer(cb, f32im, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, dst, 1, &dreg);
+                h_vkEndCommandBuffer(cb);
+                submit_cb(cb, "D32_SFLOAT control clear 1.0 -> readback");
+                ok = 1;
+                for (uint32_t i = 0; i < DW * DH; i++) {
+                    uint32_t got = 0; memcpy(&got, db + i * 4, 4);
+                    if (got != 0x3f800000u) ok = 0;
+                }
+                CHECK(ok, "D32_SFLOAT control clear 1.0 still reads back raw float32 0x3f800000");
+                h_vkDestroyImage(dev, f32im, NULL);
             }
         }
 

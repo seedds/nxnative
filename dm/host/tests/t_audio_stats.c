@@ -159,6 +159,8 @@ static void check_staging_limit(unsigned channels) {
     atomic_store(&a->q_head, UINT32_MAX);
     atomic_store(&a->q_tail, UINT32_MAX);
     atomic_store(&a->q_played, UINT32_MAX);
+    atomic_store(&a->rel_head, UINT32_MAX);
+    atomic_store(&a->rel_tail, UINT32_MAX);
     int16_t pcm[(CALLBACK_FRAMES + TAIL_FRAMES + 1) * 2] = {0}, played[CALLBACK_FRAMES * 2];
     aout_buf buffer = {.ptr = pcm, .cap = sizeof pcm, .size = (CALLBACK_FRAMES + TAIL_FRAMES) * channels * sizeof(int16_t)};
     CHECK(h_au_Append(out, &buffer), "queue a block with exactly 10 ms left after one callback");

@@ -1927,6 +1927,25 @@ static void t_single_joy_fallback(void) {
     CHECK(h_hid_SixHandles(h, 2, &id, STYLE_HANDHELD | STYLE_JOYLEFT) == 1 && h[0] == 6 && six_connected(h[0]), "one connected left sensor with the mixed style mask");
     CHECK(h_hid_VibHandles(h, 2, &id, STYLE_JOYLEFT) == 1 && h[0] == 6, "one left vibration handle");
     dm_input_set(0, 0, 0, 0, 0); npad_of(id, STYLE_JOYLEFT);
+    key_step rails = {0}; char keys[] = "SL+SR", recorded[32];
+    parse_keys(keys, &rails);
+    CHECK(rails.btn == (DM_BTN_RSL | DM_BTN_RSR), "script rail inputs use the whole controller's SL/SR buttons");
+    rec_keys(&(rec_state){.btn = rails.btn}, recorded, sizeof recorded);
+    CHECK(!strcmp(recorded, "SL+SR"), "recorded SL/SR round-trip through the script format");
+    h_hid_HoldType(JOY_HOLD_HORIZONTAL);
+    script_set(rails.btn, 12000, -9000, 0, 0);
+    st = npad_of(id, STYLE_JOYLEFT);
+    CHECK(st.buttons == (DM_BTN_LSL | DM_BTN_LSR), "both rail buttons reach the left Joy-Con");
+    CHECK(st.lx == -9000 && st.ly == -12000 && !st.rx && !st.ry, "sideways left Joy-Con receives the inverse stick rotation");
+    h_hid_SetStyles(STYLE_JOYRIGHT);
+    st = npad_of(id, STYLE_JOYRIGHT);
+    CHECK(st.buttons == (DM_BTN_RSL | DM_BTN_RSR), "both rail buttons reach the right Joy-Con");
+    CHECK(!st.lx && !st.ly && st.rx == 9000 && st.ry == 12000, "sideways right Joy-Con receives the inverse stick rotation");
+    h_hid_SetStyles(STYLE_FULLKEY);
+    st = npad_of(id, STYLE_FULLKEY);
+    CHECK(!st.buttons && st.lx == 12000 && st.ly == -9000 && !st.rx && !st.ry, "full-key state keeps its axes and omits the rail buttons");
+    h_hid_HoldType(0);
+    script_set(0, 0, 0, 0, 0);
     dm_haptics_init(NULL, 0); dm_pad_players(1); h_hid_SetStyles(0xffffffffu);
 }
 
@@ -2002,6 +2021,12 @@ int main(void) {
     t_six_ic_info();
     t_touch_sampling();
     t_rec();
+    {
+        const uint32_t id = NPAD_NO1;
+        uint64_t handle = UINT64_MAX;
+        CHECK(!h_hidbus_GetBusHandle(&handle, &id, 2), "an external controller bus handle is unavailable");
+        CHECK(handle == UINT64_MAX, "a failed bus lookup leaves the handle untouched");
+    }
     {   // Mouse history by handle, as polled by Cyberpunk 2077.
         const uint32_t handle = 0;
         uint64_t state[5] = {1, 2, 3, 4, 5};

@@ -1,0 +1,35 @@
+# Shantae Advance: Risky Revolution, Switch update 1.0.925387. See README.md for the tested route and profile settings.
+
+# ---- Identity ----
+title_id	010031101D400000
+program_id	010031101D400000
+
+# ---- App ----
+name	Shantae Advance: Risky Revolution
+ipa	ShantaeAdvanceRiskyRevolution.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.925387	main=e2839e21595302b9f2f705dc1d07bb4f	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The first 15 seconds in nnMain use address regions up to alias +3.86 GiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Shantae Advance: Risky Revolution shaders

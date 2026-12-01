@@ -7,7 +7,7 @@
 // DM_OODLE_JOB=<job file> runs the decoder on every record right before nnMain, writes <job file>.out and exits (the NSP script, Unreal);
 // DM_OODLE_SERVE=1 answers requests on stdin / stdout from the guest main thread before the SDK starts, until stdin ends (shader_split.py's workers, Trinity: the packs are decoded file by file
 // while they are scanned, about 4.7 GB, so they are never written out). Request: u64 compressed length, u64 decompressed length, the compressed bytes; answer: u64 bytes decoded (0 on failure),
-// then those bytes.
+// then those bytes. The high bit in the requested raw length selects the legacy LZNA mode used by Visual Concepts' ZIP shader entries.
 // Job file: "DMOJ", u32 count, then per record u32 compressed length, u32 raw length and the compressed bytes. Output: "DMOR", u32 count, then per record u32 decoded length
 // (0 = failed) and the decoded bytes.
 #include "hle.h"
@@ -137,10 +137,13 @@ static void dec_find(const char *mode) {
     }
     die("%s: no main module", mode);
 }
-static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n) {
+static int64_t dec_run(const void *c, int64_t cl, void *r, int64_t rl, void *scratch, int64_t scratch_n, int legacy_lzna) {
+    // LZNA (block decoder 5) predates Oodle's fuzz-safe API. The offline ZIP reader requests this only for an LZNA entry from the extracted game.
+    const uint8_t *header = c;
+    if (legacy_lzna && (!g_dec.oodle || cl < 2 || (header[0] & 0x0f) != 0x0c || (header[1] & 0x7f) != 5)) return -1;
     if (g_dec.lz5) return cl > INT32_MAX || rl > INT32_MAX ? -1 : g_dec.lz5(c, r, (int32_t)cl, (int32_t)rl);
     if (!g_dec.oodle) return lzd_run(c, cl, r, rl, scratch, scratch_n);
-    return g_dec.oodle(c, cl, r, rl, 1, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // fuzz safe, no CRC check, silent, unthreaded
+    return g_dec.oodle(c, cl, r, rl, !legacy_lzna, 0, 0, NULL, 0, NULL, NULL, scratch, scratch_n, 3);   // ZIP CRC is checked by its reader
 }
 
 static uint32_t rd32(FILE *f) { uint32_t v = 0; if (fread(&v, 4, 1, f) != 1) die("DM_OODLE_JOB: the job file ends early"); return v; }
@@ -162,7 +165,7 @@ void dm_oodle_job_maybe(void) {
         uint32_t cl = rd32(in), rl = rd32(in);
         uint8_t *c = malloc(cl ? cl : 1), *r = malloc(rl ? rl : 1);
         if (fread(c, 1, cl, in) != cl) die("DM_OODLE_JOB: record %u ends early", i);
-        int64_t got = dec_run(c, cl, r, rl, scratch, (int64_t)scratch_n);
+        int64_t got = dec_run(c, cl, r, rl, scratch, (int64_t)scratch_n, 0);
         uint32_t ol = got == (int64_t)rl ? rl : 0;
         if (!ol && bad++ < 8) LOG("[RED] DM_OODLE_JOB: record %u (%u → %u bytes) failed (decoder returned %lld)", i, cl, rl, (long long)got);
         fwrite(&ol, 4, 1, out); if (ol) fwrite(r, 1, ol, out);
@@ -194,11 +197,13 @@ void dm_oodle_serve_maybe(int late) {
     for (;;) {
         uint64_t hdr[2];
         if (!read_all(0, hdr, sizeof hdr)) break;
+        int legacy_lzna = (int)(hdr[1] >> 63);
+        hdr[1] &= INT64_MAX;
         if (hdr[0] > (1ull << 32) || hdr[1] > (1ull << 32)) die("DM_OODLE_SERVE: request too large (%#llx → %#llx)", (unsigned long long)hdr[0], (unsigned long long)hdr[1]);
         if (hdr[0] > comp_cap) { free(comp); comp_cap = hdr[0]; if (!(comp = malloc(comp_cap))) die("DM_OODLE_SERVE: input buffer"); }
         if (hdr[1] + SLACK > raw_cap) { free(raw); raw_cap = hdr[1] + SLACK; if (!(raw = malloc(raw_cap))) die("DM_OODLE_SERVE: output buffer"); }
         if (!read_all(0, comp, hdr[0])) die("DM_OODLE_SERVE: request cut short");
-        int64_t got = dec_run(comp, (int64_t)hdr[0], raw, (int64_t)hdr[1], scratch, (int64_t)scratch_n);
+        int64_t got = dec_run(comp, (int64_t)hdr[0], raw, (int64_t)hdr[1], scratch, (int64_t)scratch_n, legacy_lzna);
         uint64_t out = got == (int64_t)hdr[1] ? (uint64_t)got : 0;
         if (!out && hdr[1] && bad++ < 8) LOG("[RED] DM_OODLE_SERVE: request %llu (%llu → %llu bytes) failed (decoder returned %lld)", (unsigned long long)n, (unsigned long long)hdr[0], (unsigned long long)hdr[1], (long long)got);
         write_all(1, &out, sizeof out);

@@ -16,6 +16,7 @@ ipa	Subnautica.ipa
 app_category	public.app-category.adventure-games
 # first-person 3D: the right stick looks around
 pad_layout	full
+fps_target	60
 
 # ---- Versions ----
 build	v458752	1.23.83358	main=b3db5a1edaf8454f8cd52b31dc82fb02	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2

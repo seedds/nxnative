@@ -10,7 +10,9 @@ static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
 
 static int sdk_major = 16;
+static size_t sdk_workbuf_offset = 0;
 int dm_sdk_major(void) { return sdk_major; }
+size_t dm_sdk_swkbd_workbuf_offset(void) { return sdk_workbuf_offset; }
 
 // Input stub: record the arguments received and return as configured
 static const char *g_reply; static int g_ret, g_called; static char g_title[256], g_init[256]; static int g_max;
@@ -20,7 +22,7 @@ static int stub(const char *t, const char *s, const char *g, const char *i, int 
     return g_ret;
 }
 
-static uint8_t arg[0x500], work[0x1000], sbuf[0x7d4];
+static uint8_t arg[0x580], work[0x1000], sbuf[0x7d4];   // ShowKeyboardArg through SDK 18 (+0x518) and a hypothetical future offset (+0x560)
 static struct { uint8_t *p; uint64_t n; } str = {sbuf, sizeof sbuf};
 static void mkarg(int utf8, int maxlen, const uint16_t *init, int ilen) {
     memset(arg, 0, sizeof arg); memset(work, 0, sizeof work); memset(sbuf, 0xAA, sizeof sbuf);
@@ -107,6 +109,58 @@ int main(void) {
     static const uint8_t w8[] = {'W', 0, 'o', 0, 'r', 0, 'l', 0, 'd', 0, 0, 0};
     CHECK(!strcmp(g_init, "Hero"), "SDK 4 initial text decoded as '%s', expected Hero", g_init);
     CHECK(r == 0 && bytes_eq(w8, sizeof w8), "SDK 4 UTF-16 write-back bytes differ");
+
+    printf("9 SDK 1 keyboard uses the work buffer at +0x3e0\n");
+    sdk_major = 1;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x3e0, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x400, 0x55, sizeof(uint8_t *));   // poison newer slots to ensure they are not read
+    memset(arg + 0x4d0, 0x55, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Ray";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w9[] = {'R', 'a', 'y', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 1 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w9, sizeof w9), "SDK 1 UTF-8 write-back bytes differ");
+
+    printf("10 SDK 18+ fallback uses +0x518 (issue #3546)\n");
+    sdk_major = 19;   // Pokémon Friends' SDK 19.3.11: MakePreset clears 0x518 bytes, so +0x4d0 stays 0
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x518, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Carl";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w10[] = {'C', 'a', 'r', 'l', 0};
+    CHECK(!strcmp(g_init, "Hero"), "SDK 19 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w10, sizeof w10), "SDK 19 UTF-8 write-back bytes differ");
+
+    printf("11 unknown SDK (0) and unverified boundaries (2, 17) fail closed without reading past an older struct\n");
+    uint8_t *small_arg = calloc(1, 0x3e0);   // exact minimal size up to SDK 1's workBuf: ASan catches any read at +0x3e0/+0x400/+0x4d0/+0x518
+    if (!small_arg) return 1;
+    int unk_sdks[] = {0, 2, 17};
+    for (size_t i = 0; i < sizeof unk_sdks / sizeof *unk_sdks; i++) {
+        sdk_major = unk_sdks[i];
+        mkarg(1, 10, hero, 4);
+        memcpy(small_arg, arg, 0x3e0);
+        g_ret = 1; g_reply = "Safe";
+        r = swkbd_show(&str, small_arg, stub);
+        static const uint8_t w11[] = {'S', 'a', 'f', 'e', 0};
+        CHECK(g_init[0] == 0, "SDK %d should skip initial text when layout is unknown, got '%s'", sdk_major, g_init);
+        CHECK(r == 0 && bytes_eq(w11, sizeof w11), "SDK %d write-back bytes differ", sdk_major);
+    }
+    free(small_arg);
+
+    printf("12 SDK-decoded offset takes precedence even when SDK version is unknown or layout grows\n");
+    sdk_major = 0;
+    sdk_workbuf_offset = 0x560;
+    mkarg(1, 10, hero, 4);
+    memcpy(arg + 0x560, arg + 0x4d0, sizeof(uint8_t *));
+    memset(arg + 0x4d0, 0, sizeof(uint8_t *));
+    g_ret = 1; g_reply = "Decoded";
+    r = swkbd_show(&str, arg, stub);
+    static const uint8_t w12[] = {'D', 'e', 'c', 'o', 'd', 'e', 'd', 0};
+    CHECK(!strcmp(g_init, "Hero"), "decoded +0x560 initial text decoded as '%s', expected Hero", g_init);
+    CHECK(r == 0 && bytes_eq(w12, sizeof w12), "decoded +0x560 write-back bytes differ");
+    sdk_workbuf_offset = 0;
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

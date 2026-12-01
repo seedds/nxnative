@@ -12,7 +12,8 @@ module_t *g_mod; int g_nmod;
 struct dm_flags g_flag;
 pthread_key_t g_key18;   // written by hle.c's counter gate for mrs x18, cntpct_el0; in the host it is defined in loader.c (never created here: no gate runs)
 void svc_thread_dump(void) {}
-void dm_vi_layer_size(int *w, int *h) { *w = *h = 0; }
+static int g_test_vi_w, g_test_vi_h;
+void dm_vi_layer_size(int *w, int *h) { *w = g_test_vi_w; *h = g_test_vi_h; }
 void dm_vi_layer_crop(int c[4]) { memset(c, 0, 4 * sizeof *c); }
 int dm_opmode(void) { return 1; }
 uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -697,6 +698,227 @@ static void test_egl_pbuffer_lifetime(void) {
     assert(destroy_context(d, c1) && destroy_context(d, c2));
     assert(!g_surfaces);
     puts("EGL pbuffers: distinct identities, concurrent threads, BAD_ACCESS and deferred destruction: OK");
+}
+
+static void test_egl_query_surface(void) {
+    EGLDisplay d = (EGLDisplay)&g_egl;
+    EGLBoolean (*query_surface)(EGLDisplay, EGLSurface, EGLint, EGLint *) = import("eglQuerySurface");
+    assert(h_eglGetProcAddress("eglQuerySurface") == (void *)query_surface);
+    EGLSurface (*create_window)(EGLDisplay, EGLConfig, void *, const EGLint *) = import("eglCreateWindowSurface");
+    EGLSurface (*create_pbuffer)(EGLDisplay, EGLConfig, const EGLint *) = import("eglCreatePbufferSurface");
+    EGLBoolean (*destroy_surface)(EGLDisplay, EGLSurface) = import("eglDestroySurface");
+    EGLBoolean (*make_current)(EGLDisplay, EGLSurface, EGLSurface, EGLContext) = import("eglMakeCurrent");
+    EGLContext (*create_context)(EGLDisplay, EGLConfig, EGLContext, const EGLint *) = import("eglCreateContext");
+    EGLBoolean (*destroy_context)(EGLDisplay, EGLContext) = import("eglDestroyContext");
+    EGLint (*get_error)(void) = import("eglGetError");
+
+    const EGLint gl_attr[] = {EGL_RENDERABLE_TYPE, EGL_GL_BIT, 0x3038};
+    const EGLint es_attr[] = {EGL_RENDERABLE_TYPE, 0x40, 0x3038};
+    EGLConfig gl_cfg = NULL, es_cfg = NULL;
+    EGLint n = 0, cfg_id = 0, v = 0;
+    assert(h_eglChooseConfig(d, gl_attr, &gl_cfg, 1, &n) && n == 1);
+    assert(h_eglChooseConfig(d, es_attr, &es_cfg, 1, &n) && n == 1);
+
+    // Window surface with default 1280x720 dimensions and GL config.
+    g_test_vi_w = g_test_vi_h = 0;
+    EGLSurface win = create_window(d, gl_cfg, NULL, NULL);
+    assert(win);
+    assert(h_eglGetConfigAttrib(d, gl_cfg, 0x3028, &cfg_id) && cfg_id == 1);
+    assert(query_surface(d, win, 0x3057, &v) && v == 1280);
+    assert(query_surface(d, win, 0x3056, &v) && v == 720);
+    assert(query_surface(d, win, 0x3028, &v) && v == cfg_id);
+    assert(query_surface(d, win, 0x3086, &v) && v == 0x3084);   // RENDER_BUFFER: BACK_BUFFER
+    assert(query_surface(d, win, 0x3093, &v) && v == 0x3095);   // SWAP_BEHAVIOR: BUFFER_DESTROYED
+    assert(query_surface(d, win, 0x3099, &v) && v == 0x309a);   // MULTISAMPLE_RESOLVE: DEFAULT
+    assert(query_surface(d, win, 0x3090, &v) && v == -1);
+    assert(query_surface(d, win, 0x3091, &v) && v == -1);
+    assert(query_surface(d, win, 0x3092, &v) && v == -1);
+    assert(query_surface(d, win, 0x309d, &v) && v == 0x308a);   // GL_COLORSPACE: LINEAR
+    assert(query_surface(d, win, 0x3087, &v) && v == 0x308a);   // VG_COLORSPACE: LINEAR
+    assert(query_surface(d, win, 0x3088, &v) && v == 0x308b);   // VG_ALPHA_FORMAT: NONPRE
+    // EGL 1.5 §3.5.6: pbuffer-only attributes succeed on a window surface without modifying *v.
+    v = 0x1234;
+    assert(query_surface(d, win, 0x3058, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3080, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3081, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3082, &v) && v == 0x1234);
+    assert(query_surface(d, win, 0x3083, &v) && v == 0x1234);
+    assert(destroy_surface(d, win));
+
+    // Window surface with custom VI layer size and ES config.
+    g_test_vi_w = 1920; g_test_vi_h = 1080;
+    EGLSurface es_win = create_window(d, es_cfg, NULL, NULL);
+    assert(es_win);
+    assert(h_eglGetConfigAttrib(d, es_cfg, 0x3028, &cfg_id) && cfg_id == 2);
+    assert(query_surface(d, es_win, 0x3057, &v) && v == 1920);
+    assert(query_surface(d, es_win, 0x3056, &v) && v == 1080);
+    assert(query_surface(d, es_win, 0x3028, &v) && v == cfg_id);
+
+    // Pbuffer reports its own dimensions and config ID, independent of g_win.
+    const EGLint pb_attr[] = {0x3057, 64, 0x3056, 32, 0x3038};
+    EGLSurface pb = create_pbuffer(d, es_cfg, pb_attr);
+    assert(pb);
+    assert(query_surface(d, pb, 0x3057, &v) && v == 64);
+    assert(query_surface(d, pb, 0x3056, &v) && v == 32);
+    assert(query_surface(d, pb, 0x3028, &v) && v == 2);
+    assert(query_surface(d, pb, 0x3058, &v) && v == EGL_FALSE);
+    assert(query_surface(d, pb, 0x3080, &v) && v == 0x305c);
+    assert(query_surface(d, pb, 0x3081, &v) && v == 0x305c);
+    assert(query_surface(d, pb, 0x3082, &v) && v == EGL_FALSE);
+    assert(query_surface(d, pb, 0x3083, &v) && v == 0);
+
+    // Error paths leave *v untouched and record the EGL 1.5 error.
+    v = 0x5678;
+    assert(!query_surface(d, NULL, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(!query_surface(d, (EGLSurface)(uintptr_t)0xdead, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(!query_surface(d, pb, 0x3057, NULL) && get_error() == 0x300c);
+    assert(!query_surface(d, pb, 0x3999, &v) && get_error() == 0x3004 && v == 0x5678);
+
+    // Destroying a current surface invalidates it for eglQuerySurface immediately.
+    EGLContext ctx = create_context(d, gl_cfg, NULL, NULL);
+    assert(ctx && make_current(d, pb, pb, ctx));
+    assert(destroy_surface(d, pb));
+    assert(!query_surface(d, pb, 0x3057, &v) && get_error() == 0x300d && v == 0x5678);
+    assert(make_current(d, NULL, NULL, NULL));
+    assert(destroy_context(d, ctx));
+    assert(destroy_surface(d, es_win));
+
+    // Restore default 1280x720 window state for later tests.
+    g_test_vi_w = g_test_vi_h = 0;
+    EGLSurface reset_win = create_window(d, gl_cfg, NULL, NULL);
+    assert(reset_win && destroy_surface(d, reset_win));
+    assert(!g_surfaces);
+    puts("EGL eglQuerySurface: window/pbuffer dimensions, config ID, attributes and error codes: OK");
+}
+
+static void test_egl_configs_dsa_pbo_and_state(void) {
+    EGLDisplay d = (EGLDisplay)&g_egl;
+    EGLBoolean (*get_configs)(EGLDisplay, EGLConfig *, EGLint, EGLint *) = import("eglGetConfigs");
+    EGLint (*get_error)(void) = import("eglGetError");
+    assert(h_eglGetProcAddress("eglGetConfigs") == (void *)get_configs);
+
+    // eglGetConfigs reports both GL and ES configs per EGL 1.5 §3.4.1.
+    EGLConfig cfgs[4] = {0};
+    EGLint num = -1, id0 = 0, id1 = 0;
+    assert(!get_configs(d, cfgs, 4, NULL) && get_error() == 0x300c);
+    assert(get_configs(d, NULL, 0, &num) && num == 2);
+    assert(get_configs(d, cfgs, 1, &num) && num == 1 && cfgs[0] == gl_config);
+    assert(get_configs(d, cfgs, 4, &num) && num == 2 && cfgs[0] == gl_config && cfgs[1] == es_config);
+    assert(h_eglGetConfigAttrib(d, cfgs[0], 0x3028, &id0) && id0 == 1);
+    assert(h_eglGetConfigAttrib(d, cfgs[1], 0x3028, &id1) && id1 == 2);
+
+    // Depth range clamping, glIsEnabled, glGetBooleanv and glMaxShaderCompilerThreadsARB.
+    void (*depth_range)(GLdouble, GLdouble) = import("glDepthRange");
+    void (*depth_rangef)(GLfloat, GLfloat) = import("glDepthRangef");
+    uint32_t (*is_enabled)(GLenum) = import("glIsEnabled");
+    void (*get_bool)(GLenum, uint8_t *) = import("glGetBooleanv");
+    void (*max_threads)(GLuint) = import("glMaxShaderCompilerThreadsARB");
+    GLfloat dr[2] = {-1, -1};
+    h_glGetFloatv(0x0b70, dr); assert(dr[0] == 0.0f && dr[1] == 1.0f);
+    depth_rangef(-0.5f, 0.75f);
+    h_glGetFloatv(0x0b70, dr); assert(dr[0] == 0.0f && dr[1] == 0.75f);
+    depth_range(0.25, 2.0);
+    h_glGetFloatv(0x0b70, dr); assert(dr[0] == 0.25f && dr[1] == 1.0f);
+    depth_range(0.0, 1.0);
+    uint8_t b4[4] = {0};
+    h_glDepthMask(0); get_bool(0x0b72, b4); assert(b4[0] == 0);
+    h_glDepthMask(1); get_bool(0x0b72, b4); assert(b4[0] == 1);
+    h_glColorMask(1, 0, 1, 0); get_bool(0x0c23, b4);
+    assert(b4[0] == 1 && b4[1] == 0 && b4[2] == 1 && b4[3] == 0);
+    h_glColorMask(1, 1, 1, 1);
+    h_glEnable(GL_BLEND); assert(is_enabled(GL_BLEND) == 1);
+    get_bool(GL_BLEND, b4); assert(b4[0] == 1);
+    h_glDisable(GL_BLEND); assert(is_enabled(GL_BLEND) == 0);
+    h_glEnable(GL_FRAMEBUFFER_SRGB); assert(is_enabled(GL_FRAMEBUFFER_SRGB) == 1);
+    get_bool(GL_FRAMEBUFFER_SRGB, b4); assert(b4[0] == 1);
+    h_glDisable(GL_FRAMEBUFFER_SRGB); assert(is_enabled(GL_FRAMEBUFFER_SRGB) == 0);
+    max_threads(4);
+    GLint iv = 0; h_glGetIntegerv(0x91b0, &iv); assert(iv == 1);
+
+    // GL 4.5 DSA named buffer storage, subdata, mapping, flushing and unmapping.
+    void (*create_bufs)(GLsizei, GLuint *) = import("glCreateBuffers");
+    void (*named_storage)(GLuint, GLsizeiptr, const void *, GLbitfield) = import("glNamedBufferStorage");
+    void (*named_subdata)(GLuint, GLintptr, GLsizeiptr, const void *) = import("glNamedBufferSubData");
+    void *(*map_named)(GLuint, GLintptr, GLsizeiptr, GLbitfield) = import("glMapNamedBufferRange");
+    uint32_t (*unmap_named)(GLuint) = import("glUnmapNamedBuffer");
+    void (*flush_named)(GLuint, GLintptr, GLsizeiptr) = import("glFlushMappedNamedBufferRange");
+    GLuint gen_b = 0, dsa_b = 0, imm_b = 0;
+    h_glGenBuffers(1, &gen_b);
+    named_storage(gen_b, 16, NULL, GL_DYNAMIC_STORAGE_BIT); assert(h_glGetError() == GL_INVALID_OPERATION);
+    assert(!unmap_named(gen_b) && h_glGetError() == GL_INVALID_OPERATION);
+    create_bufs(1, &dsa_b); create_bufs(1, &imm_b);
+    const uint32_t init_words[4] = {10, 20, 30, 40};
+    named_storage(dsa_b, sizeof init_words, init_words, GL_DYNAMIC_STORAGE_BIT | GL_MAP_WRITE_BIT);
+    assert(h_glGetError() == GL_NO_ERROR);
+    const uint32_t patch_word = 99;
+    named_subdata(dsa_b, 4, sizeof patch_word, &patch_word);
+    assert(h_glGetError() == GL_NO_ERROR);
+    uint32_t *mapped = map_named(dsa_b, 8, 8, GL_MAP_WRITE_BIT);
+    assert(mapped && mapped[0] == 30 && mapped[1] == 40);
+    mapped[0] = 300;
+    flush_named(dsa_b, 8, 4);
+    assert(unmap_named(dsa_b) == 1 && h_glGetError() == GL_NO_ERROR);
+    assert(((const uint32_t *)buf_of(dsa_b)->mb.contents)[1] == 99 && ((const uint32_t *)buf_of(dsa_b)->mb.contents)[2] == 300);
+    // Immutable buffer without GL_DYNAMIC_STORAGE_BIT rejects glNamedBufferSubData.
+    named_storage(imm_b, 16, init_words, 0);
+    named_subdata(imm_b, 0, 4, &patch_word); assert(h_glGetError() == GL_INVALID_OPERATION);
+    // Re-allocating immutable storage fails with GL_INVALID_OPERATION.
+    named_storage(imm_b, 16, NULL, 0); assert(h_glGetError() == GL_INVALID_OPERATION);
+
+    // GL_PIXEL_UNPACK_BUFFER (0x88ec) + BGRA<->RGBA sub-image upload (CV_SWAP_RB) + compressed PBO upload.
+    GLuint pbo = 0, t_rgba = 0, t_bgra = 0, t_bc = 0;
+    create_bufs(1, &pbo);
+    const uint8_t pbo_bytes[32] = {
+        /* offset 0: two BGRA pixels (B,G,R,A) */ 30, 20, 10, 255, 60, 50, 40, 128,
+        /* offset 8: two RGBA pixels (R,G,B,A) */ 11, 22, 33, 255, 44, 55, 66, 200,
+        /* offset 16: one 16-byte BPTC block   */ 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5, 0xa5,
+                                                  0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a, 0x5a,
+    };
+    named_storage(pbo, sizeof pbo_bytes, pbo_bytes, 0);
+    h_glBindBuffer(0x88ec, pbo);
+    h_glGetIntegerv(0x88ef, &iv); assert(iv == (GLint)pbo);
+    h_glGenTextures(1, &t_rgba); h_glBindTexture(GL_TEXTURE_2D, t_rgba);
+    h_glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 1);
+    h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_BGRA, GL_UNSIGNED_BYTE, (const void *)0);
+    assert(h_glGetError() == GL_NO_ERROR && tex_of(t_rgba)->made);
+    uint8_t out_px[16] = {0};
+    [tex_of(t_rgba)->tex getBytes:out_px bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+    const uint8_t want_rgba[8] = {10, 20, 30, 255, 40, 50, 60, 128};
+    assert(!memcmp(out_px, want_rgba, 8));
+
+    // RGBA sub-image into a BGRA8 texture swaps R and B too, reading from PBO offset 8.
+    h_glGenTextures(1, &t_bgra); h_glBindTexture(GL_TEXTURE_2D, t_bgra);
+    h_glBindBuffer(0x88ec, 0);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 2, 1, 0, GL_BGRA, GL_UNSIGNED_BYTE, NULL);
+    assert(tex_of(t_bgra)->fmt == F_BGRA8);
+    h_glBindBuffer(0x88ec, pbo);
+    h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)8);
+    assert(h_glGetError() == GL_NO_ERROR);
+    if (!tex_of(t_bgra)->made) tex_make(tex_of(t_bgra), 0);
+    [tex_of(t_bgra)->tex getBytes:out_px bytesPerRow:8 fromRegion:MTLRegionMake2D(0, 0, 2, 1) mipmapLevel:0];
+    const uint8_t want_bgra[8] = {33, 22, 11, 255, 66, 55, 44, 200};
+    assert(!memcmp(out_px, want_bgra, 8));
+
+    // Compressed sub-image from PBO offset 16.
+    h_glGenTextures(1, &t_bc); h_glBindTexture(GL_TEXTURE_2D, t_bc);
+    h_glTexStorage2D(GL_TEXTURE_2D, 1, GL_COMPRESSED_RGBA_BPTC_UNORM, 4, 4);
+    h_glCompressedTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 4, 4, GL_COMPRESSED_RGBA_BPTC_UNORM, 16, (const void *)16);
+    assert(h_glGetError() == GL_NO_ERROR && tex_of(t_bc)->made);
+    [tex_of(t_bc)->tex getBytes:out_px bytesPerRow:16 fromRegion:MTLRegionMake2D(0, 0, 4, 4) mipmapLevel:0];
+    assert(!memcmp(out_px, pbo_bytes + 16, 16));
+
+    // Out-of-bounds PBO offset is rejected with GL_INVALID_OPERATION.
+    h_glBindTexture(GL_TEXTURE_2D, t_rgba);
+    h_glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, (const void *)28);
+    assert(h_glGetError() == GL_INVALID_OPERATION);
+
+    // Deleting a bound PBO unbinds GL_PIXEL_UNPACK_BUFFER.
+    GLuint del_bufs[4] = {pbo, dsa_b, imm_b, gen_b};
+    h_glDeleteBuffers(4, del_bufs);
+    h_glGetIntegerv(0x88ef, &iv); assert(iv == 0);
+    GLuint del_texs[3] = {t_rgba, t_bgra, t_bc};
+    h_glDeleteTextures(3, del_texs);
+    puts("EGL eglGetConfigs, DSA named buffers, PBO uploads, BGRA/RGBA swap, depth range and boolean queries: OK");
 }
 
 static void test_egl_client_api(void) {
@@ -1577,7 +1799,76 @@ static void test_fixed_function(int gpu) {
             buf_of(vbo)->use = 0;
             g_map_wait_ns = saved_wait;
 
+            // (6)-(10) Immutable buffer glBufferSubData: dynamic storage orders against earlier draws with stable backing;
+            // non-dynamic immutable storage rejects subdata (including 0 bytes) with GL_INVALID_OPERATION.
+            GLuint imm_dyn = 0, imm_ro = 0;
+            h_glGenBuffers(1, &imm_dyn);
+            h_glGenBuffers(1, &imm_ro);
+            h_glBindBuffer(GL_ARRAY_BUFFER, imm_dyn);
+            h_glBufferStorage(GL_ARRAY_BUFFER, sizeof v_red, v_red, GL_DYNAMIC_STORAGE_BIT);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->immutable && buf_of(imm_dyn)->dynamic_storage);
+            void *imm_ptr = buf_of(imm_dyn)->mb.contents;
+            h_glColorPointer(4, GL_UNSIGNED_BYTE, 0, NULL);
+
+            // (6) Unsubmitted first draw red + immutable glBufferSubData blue -> red/blue with stable backing
+            h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0 && pixels[3] == 255);
+            assert(pixels[4] == 0 && pixels[5] == 0 && pixels[6] == 255 && pixels[7] == 255);
+
+            // (7) Already-submitted draw (glFlush) + immutable glBufferSubData -> red/blue with stable backing
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_red, v_red);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glClearColor(0, 0, 0, 1); h_glClear(GL_COLOR_BUFFER_BIT);
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glFlush();
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_dyn)->mb.contents == imm_ptr);
+            h_glViewport(1, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            h_glReadPixels(0, 0, 2, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixels);
+            assert(pixels[0] == 255 && pixels[1] == 0 && pixels[2] == 0 && pixels[3] == 255);
+            assert(pixels[4] == 0 && pixels[5] == 0 && pixels[6] == 255 && pixels[7] == 255);
+
+            // (8) Permitted zero-byte update at end of busy buffer needs no commit or wait; invalid/overflowing ranges rejected
+            h_glViewport(0, 0, 1, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+            serial_before = g_serial;
+            uint64_t use_before = buf_of(imm_dyn)->use;
+            assert(use_before > atomic_load(&g_done));
+            h_glBufferSubData(GL_ARRAY_BUFFER, sizeof v_blue, 0, v_red);
+            assert(h_glGetError() == GL_NO_ERROR && g_serial == serial_before && buf_of(imm_dyn)->use == use_before);
+            h_glBufferSubData(GL_ARRAY_BUFFER, -1, 1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, -1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, sizeof v_blue, 1, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 1, INTPTR_MAX, v_red); assert(h_glGetError() == GL_INVALID_VALUE);
+            assert(h_glMapBufferRange(GL_ARRAY_BUFFER, 1, INTPTR_MAX, GL_MAP_WRITE_BIT) == NULL && h_glGetError() == GL_INVALID_VALUE);
+            assert(!memcmp(imm_ptr, v_blue, sizeof v_blue));
+            h_glFinish();
+
+            // (9) Timed-out GPU wait on busy immutable glBufferSubData sets GL_OUT_OF_MEMORY and leaves bytes unchanged
+            g_map_wait_ns = 1000000ull;   // 1 ms
+            buf_of(imm_dyn)->use = g_serial + 100;
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_red, v_red);
+            assert(h_glGetError() == GL_OUT_OF_MEMORY && buf_of(imm_dyn)->use == g_serial + 100);
+            assert(buf_of(imm_dyn)->mb.contents == imm_ptr && !memcmp(imm_ptr, v_blue, sizeof v_blue));
+            buf_of(imm_dyn)->use = 0;
+            g_map_wait_ns = saved_wait;
+
+            // (10) Immutable storage without GL_DYNAMIC_STORAGE_BIT rejects nonempty and zero-byte subdata
+            h_glBindBuffer(GL_ARRAY_BUFFER, imm_ro);
+            h_glBufferStorage(GL_ARRAY_BUFFER, sizeof v_red, v_red, 0);
+            assert(h_glGetError() == GL_NO_ERROR && buf_of(imm_ro)->immutable && !buf_of(imm_ro)->dynamic_storage);
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, sizeof v_blue, v_blue);
+            assert(h_glGetError() == GL_INVALID_OPERATION && !memcmp(buf_of(imm_ro)->mb.contents, v_red, sizeof v_red));
+            h_glBufferSubData(GL_ARRAY_BUFFER, 0, 0, v_blue);
+            assert(h_glGetError() == GL_INVALID_OPERATION && !memcmp(buf_of(imm_ro)->mb.contents, v_red, sizeof v_red));
+
             h_glBindBuffer(GL_ARRAY_BUFFER, 0);
+            h_glDeleteBuffers(1, &imm_dyn);
+            h_glDeleteBuffers(1, &imm_ro);
             h_glDeleteBuffers(1, &vbo);
         }
 
@@ -2185,6 +2476,7 @@ static void test_dsa(void) {
     GLuint fb = 0, gen_fb = 0;
     create_fbs(1, &fb);
     assert(fb && h_glIsFramebuffer(fb) && h_glGetError() == GL_NO_ERROR);
+    assert(check_named_fb(fb, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT && h_glGetError() == GL_NO_ERROR);
     named_fb_tex(fb, GL_COLOR_ATTACHMENT0, t2d, 1);
     assert(h_glGetError() == GL_NO_ERROR && fb_of(fb)->col[0].kind == 1 && fb_of(fb)->col[0].name == t2d && fb_of(fb)->col[0].level == 1);
     assert(check_named_fb(fb, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
@@ -2194,6 +2486,7 @@ static void test_dsa(void) {
     assert(h_glGetError() == GL_NO_ERROR);
     named_fb_tex(fb, GL_COLOR_ATTACHMENT0, 0, -99);   // detaching ignores level
     assert(h_glGetError() == GL_NO_ERROR && !fb_of(fb)->col[0].kind && !fb_of(fb)->col[0].name);
+    assert(check_named_fb(fb, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT && h_glGetError() == GL_NO_ERROR);
     // Framebuffer DSA validation
     create_fbs(-1, &gen_fb); assert(h_glGetError() == GL_INVALID_VALUE);
     h_glGenFramebuffers(1, &gen_fb);
@@ -2234,6 +2527,337 @@ static void test_dsa(void) {
     h_glDeleteBuffers(4, sb); h_glDeleteBuffers(1, &b); h_glDeleteBuffers(1, &gen_b); h_glDeleteBuffers(1, &imm_b);
     h_glBindVertexArray(0); h_glDeleteVertexArrays(1, &vao);
     puts("GL 4.5 direct state access: OK");
+}
+
+static void test_delete_framebuffer_flushes_deferred_clear(void) {
+    dev_init();
+    const uint8_t blue[4] = {0, 0, 255, 255};
+    const uint8_t red[4] = {255, 0, 0, 255};
+    // Run both the delete-while-bound path and the explicit-unbind control path.
+    for (int unbind_first = 0; unbind_first < 2; unbind_first++) {
+        GLuint tex = 0, fb = 0;
+        h_glGenTextures(1, &tex);
+        h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, blue);
+        h_glGenFramebuffers(1, &fb);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glViewport(0, 0, 1, 1);
+        h_glDisable(GL_SCISSOR_TEST);
+        h_glColorMask(1, 1, 1, 1);
+        h_glClearColor(1.0f, 0.0f, 0.0f, 1.0f);
+        h_glClear(GL_COLOR_BUFFER_BIT);
+        assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb);
+        if (unbind_first) h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        h_glDeleteFramebuffers(1, &fb);
+        assert(S.fb == 0 && S.read_fb == 0 && !g_pend_clear.bits);
+        uint8_t got[4] = {0};
+        h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glGetTexImage(GL_TEXTURE_2D, 0, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, red, sizeof red));
+        h_glBindTexture(GL_TEXTURE_2D, 0);
+        h_glDeleteTextures(1, &tex);
+    }
+    h_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+}
+
+static void test_framebuffer_attachment_ownership(void) {
+    dev_init();
+    const uint8_t green[4]   = {0, 255, 0, 255};
+    const uint8_t yellow[4]  = {255, 255, 0, 255};
+    const uint8_t magenta[4] = {255, 0, 255, 255};
+    const uint8_t cyan[4]    = {0, 255, 255, 255};
+    const uint8_t purple[4]  = {128, 0, 128, 255};
+
+    // 1. Textures: detach from bound draw & read FBOs (flushing pending clear first),
+    // retain in unbound FBO across numeric-name reuse, and release on replacement/destruction.
+    {
+        GLuint tex = 0, fb_draw = 0, fb_read = 0, fb_unbound = 0;
+        h_glGenTextures(1, &tex);
+        h_glBindTexture(GL_TEXTURE_2D, tex);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, green);
+        tex_t *orig_tex = tex_of(tex);
+        assert(orig_tex && orig_tex->refs == 1);
+
+        h_glGenFramebuffers(1, &fb_draw);
+        h_glGenFramebuffers(1, &fb_read);
+        h_glGenFramebuffers(1, &fb_unbound);
+
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb_unbound);
+        h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_draw);
+        h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
+        h_glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+        assert(orig_tex->refs == 4);
+
+        // Queue a deferred clear on bound draw FBO before deleting the texture.
+        h_glViewport(0, 0, 1, 1);
+        h_glDisable(GL_SCISSOR_TEST);
+        h_glColorMask(1, 1, 1, 1);
+        h_glClearColor(1.0f, 1.0f, 0.0f, 1.0f);
+        h_glClear(GL_COLOR_BUFFER_BIT);
+        assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb_draw);
+
+        h_glDeleteTextures(1, &tex);
+        assert(!tex_of(tex) && !g_pend_clear.bits);
+        assert(fb_of(fb_draw)->col[0].kind == 0 && !fb_of(fb_draw)->col[0].tex);
+        assert(fb_of(fb_read)->col[0].kind == 0 && !fb_of(fb_read)->col[0].tex);
+        assert(fb_of(fb_unbound)->col[0].kind == 1 && fb_of(fb_unbound)->col[0].tex == orig_tex && orig_tex->refs == 1);
+
+        // Recycle the same numeric name for a new differently-colored texture.
+        GLuint reused = 0;
+        h_glGenTextures(1, &reused);
+        assert(reused == tex && tex_of(reused) != orig_tex);
+        h_glBindTexture(GL_TEXTURE_2D, reused);
+        h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 1, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, magenta);
+        assert(fb_of(fb_unbound)->col[0].tex == orig_tex);
+
+        // Reading from fb_unbound must still see orig_tex (yellow from flushed clear), not reused (magenta).
+        h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_unbound);
+        GLint qname = 0;
+        h_glGetFramebufferAttachmentParameteriv(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, 0x8cd1, &qname);
+        assert(qname == (GLint)tex);
+        uint8_t got[4] = {0};
+        h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, yellow, sizeof yellow));
+
+        // Attaching the recycled name replaces the old retained object (att_same compares pointers).
+        h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
+        h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, reused, 0);
+        assert(fb_of(fb_unbound)->col[0].tex == tex_of(reused) && tex_of(reused)->refs == 2);
+        h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, magenta, sizeof magenta));
+
+        h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        h_glDeleteFramebuffers(1, &fb_unbound);
+        assert(tex_of(reused)->refs == 1);
+        h_glDeleteFramebuffers(1, &fb_draw);
+        h_glDeleteFramebuffers(1, &fb_read);
+        h_glBindTexture(GL_TEXTURE_2D, 0);
+        h_glDeleteTextures(1, &reused);
+    }
+
+    // 2. Renderbuffers: detach from bound draw & read FBOs, unbind GL_RENDERBUFFER,
+    // retain in unbound FBO across numeric-name reuse, and refcount depth+stencil slots.
+    {
+        GLuint rb = 0, fb_draw = 0, fb_read = 0, fb_unbound = 0, fb_tmp = 0;
+        h_glGenRenderbuffers(1, &rb);
+        h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+        h_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1);
+        rb_t *orig_rb = rb_of(rb);
+        assert(orig_rb && orig_rb->refs == 1);
+
+        h_glGenFramebuffers(1, &fb_draw);
+        h_glGenFramebuffers(1, &fb_read);
+        h_glGenFramebuffers(1, &fb_unbound);
+        h_glGenFramebuffers(1, &fb_tmp);
+
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb_unbound);
+        h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+        h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_draw);
+        h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+        h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
+        h_glFramebufferRenderbuffer(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+        assert(orig_rb->refs == 4);
+
+        // Clear bound draw FBO to cyan (deferred), then delete the renderbuffer while bound.
+        h_glClearColor(0.0f, 1.0f, 1.0f, 1.0f);
+        h_glClear(GL_COLOR_BUFFER_BIT);
+        assert((g_pend_clear.bits & GL_COLOR_BUFFER_BIT) != 0 && g_pend_clear.fb == fb_draw);
+
+        h_glDeleteRenderbuffers(1, &rb);
+        assert(!rb_of(rb) && S.rb == 0 && !g_pend_clear.bits);
+        assert(fb_of(fb_draw)->col[0].kind == 0 && !fb_of(fb_draw)->col[0].rb);
+        assert(fb_of(fb_read)->col[0].kind == 0 && !fb_of(fb_read)->col[0].rb);
+        assert(fb_of(fb_unbound)->col[0].kind == 2 && fb_of(fb_unbound)->col[0].rb == orig_rb && orig_rb->refs == 1);
+
+        // Recycle the same numeric name for a new purple renderbuffer.
+        GLuint reused_rb = 0;
+        h_glGenRenderbuffers(1, &reused_rb);
+        assert(reused_rb == rb && rb_of(reused_rb) != orig_rb);
+        h_glBindRenderbuffer(GL_RENDERBUFFER, reused_rb);
+        h_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 1, 1);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, fb_tmp);
+        h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, reused_rb);
+        h_glClearColor(128.0f / 255.0f, 0.0f, 128.0f / 255.0f, 1.0f);
+        h_glClear(GL_COLOR_BUFFER_BIT);
+
+        // Reading from fb_unbound still reads orig_rb (cyan), not reused_rb (purple).
+        h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_unbound);
+        uint8_t got[4] = {0};
+        h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, cyan, sizeof cyan));
+
+        // Attaching reused_rb onto fb_unbound replaces orig_rb and now reads purple.
+        h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb_unbound);
+        h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, reused_rb);
+        assert(fb_of(fb_unbound)->col[0].rb == rb_of(reused_rb) && rb_of(reused_rb)->refs == 3);
+        h_glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+        assert(!memcmp(got, purple, sizeof purple));
+
+        // Depth-stencil combined attachment holds a ref in both depth and stencil slots.
+        GLuint ds_rb = 0;
+        h_glGenRenderbuffers(1, &ds_rb);
+        h_glBindRenderbuffer(GL_RENDERBUFFER, ds_rb);
+        h_glRenderbufferStorage(GL_RENDERBUFFER, 0x88f0 /* GL_DEPTH24_STENCIL8 */, 1, 1);
+        rb_t *ds_ptr = rb_of(ds_rb);
+        h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds_rb);
+        assert(ds_ptr->refs == 3);
+        h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        h_glDeleteRenderbuffers(1, &ds_rb);
+        assert(!rb_of(ds_rb) && ds_ptr->refs == 2);
+
+        h_glDeleteFramebuffers(1, &fb_unbound);
+        h_glDeleteFramebuffers(1, &fb_tmp);
+        assert(rb_of(reused_rb)->refs == 1);
+        h_glDeleteFramebuffers(1, &fb_draw);
+        h_glDeleteFramebuffers(1, &fb_read);
+        h_glDeleteRenderbuffers(1, &reused_rb);
+    }
+
+    h_glClearColor(0.0f, 0.0f, 0.0f, 0.0f);
+    puts("GL framebuffer attachment ownership: OK");
+}
+
+static void test_framebuffer_completeness(void) {
+    dev_init();
+    assert(h_glGetError() == GL_NO_ERROR);
+
+    // Default framebuffer is complete for all valid targets; invalid targets return 0 + GL_INVALID_ENUM.
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    assert(h_glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glCheckNamedFramebufferStatus(0, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glGetError() == GL_NO_ERROR);
+    assert(h_glCheckFramebufferStatus(0x1234) == 0 && h_glGetError() == GL_INVALID_ENUM);
+    assert(h_glCheckNamedFramebufferStatus(0, 0x1234) == 0 && h_glGetError() == GL_INVALID_ENUM);
+
+    // Invalid / never-bound named framebuffers fail with GL_INVALID_OPERATION and return 0.
+    GLuint uncreated = 0;
+    h_glGenFramebuffers(1, &uncreated);
+    assert(h_glCheckNamedFramebufferStatus(uncreated, GL_FRAMEBUFFER) == 0 && h_glGetError() == GL_INVALID_OPERATION);
+    assert(h_glCheckNamedFramebufferStatus(999999, GL_FRAMEBUFFER) == 0 && h_glGetError() == GL_INVALID_OPERATION);
+    h_glDeleteFramebuffers(1, &uncreated);
+
+    // Fresh empty bound FBO -> INCOMPLETE_MISSING_ATTACHMENT; attach valid texture -> COMPLETE; detach -> INCOMPLETE_MISSING_ATTACHMENT.
+    GLuint fb = 0, fb_read = 0, tex = 0;
+    h_glGenFramebuffers(1, &fb);
+    h_glGenFramebuffers(1, &fb_read);
+    h_glBindFramebuffer(GL_DRAW_FRAMEBUFFER, fb);
+    h_glBindFramebuffer(GL_READ_FRAMEBUFFER, fb_read);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+    assert(h_glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+    assert(h_glCheckNamedFramebufferStatus(fb, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+
+    h_glGenTextures(1, &tex);
+    h_glBindTexture(GL_TEXTURE_2D, tex);
+    // Unallocated texture (0x0) -> INCOMPLETE_ATTACHMENT.
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    assert(h_glCheckNamedFramebufferStatus(fb, GL_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    // Allocate level 0 (4x4 RGBA8) -> COMPLETE; read FBO still empty -> INCOMPLETE_MISSING_ATTACHMENT.
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glCheckNamedFramebufferStatus(fb, GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    assert(h_glCheckFramebufferStatus(GL_READ_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+    // Out-of-range mip level (level 1 not yet defined) -> INCOMPLETE_ATTACHMENT; defining level 1 -> COMPLETE; level 3 (> max) -> INCOMPLETE.
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 1);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    h_glTexImage2D(GL_TEXTURE_2D, 1, GL_RGBA8, 2, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, tex, 3);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    // Detach returns to INCOMPLETE_MISSING_ATTACHMENT.
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, 0, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+
+    // Renderbuffer: unallocated -> INCOMPLETE_ATTACHMENT; allocated -> COMPLETE; deleting bound RB detaches -> INCOMPLETE_MISSING_ATTACHMENT.
+    GLuint rb = 0;
+    h_glGenRenderbuffers(1, &rb);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_RGBA8, 8, 8);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    // Mismatched non-zero attachment sizes are valid in OpenGL 4.5 (4x4 texture + 8x8 renderbuffer -> COMPLETE).
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 1, GL_TEXTURE_2D, tex, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0 + 1, GL_TEXTURE_2D, 0, 0);
+    h_glDeleteRenderbuffers(1, &rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_MISSING_ATTACHMENT);
+
+    // Format compatibility: depth/stencil in color slot, color in depth slot, S8 in depth slot, compressed texture in color slot.
+    GLuint d_rb = 0, s_rb = 0, ds_rb = 0, ds_rb2 = 0, bc_tex = 0;
+    h_glGenRenderbuffers(1, &d_rb); h_glBindRenderbuffer(GL_RENDERBUFFER, d_rb); h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 4, 4);
+    h_glGenRenderbuffers(1, &s_rb); h_glBindRenderbuffer(GL_RENDERBUFFER, s_rb); h_glRenderbufferStorage(GL_RENDERBUFFER, GL_STENCIL_INDEX8, 4, 4);
+    h_glGenRenderbuffers(1, &ds_rb); h_glBindRenderbuffer(GL_RENDERBUFFER, ds_rb); h_glRenderbufferStorage(GL_RENDERBUFFER, 0x88f0 /* GL_DEPTH24_STENCIL8 */, 4, 4);
+    h_glGenRenderbuffers(1, &ds_rb2); h_glBindRenderbuffer(GL_RENDERBUFFER, ds_rb2); h_glRenderbufferStorage(GL_RENDERBUFFER, 0x88f0, 4, 4);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, d_rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_RENDERBUFFER, 0);
+
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_TEXTURE_2D, tex, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, s_rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    // Separate depth + stencil renderbuffers -> COMPLETE.
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, d_rb);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, s_rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    // Combined DEPTH24_STENCIL8 attached to both slots -> COMPLETE; two different D24S8 objects -> UNSUPPORTED.
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds_rb);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_STENCIL_ATTACHMENT, GL_RENDERBUFFER, ds_rb2);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_UNSUPPORTED);
+    h_glFramebufferRenderbuffer(GL_DRAW_FRAMEBUFFER, GL_DEPTH_STENCIL_ATTACHMENT, GL_RENDERBUFFER, 0);
+
+    // Compressed texture in color attachment -> INCOMPLETE_ATTACHMENT.
+    h_glGenTextures(1, &bc_tex);
+    h_glBindTexture(GL_TEXTURE_2D, bc_tex);
+    uint8_t blk[16] = {0};
+    h_glCompressedTexImage2D(GL_TEXTURE_2D, 0, GL_COMPRESSED_RGBA_BPTC_UNORM, 4, 4, 0, sizeof blk, blk);
+    h_glFramebufferTexture2D(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, bc_tex, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+
+    // 2D array layer and 3D slice bounds checks.
+    GLuint arr_tex = 0, vol_tex = 0;
+    h_glGenTextures(1, &arr_tex);
+    h_glBindTexture(GL_TEXTURE_2D_ARRAY, arr_tex);
+    h_glTexImage3D(GL_TEXTURE_2D_ARRAY, 0, GL_RGBA8, 4, 4, 2, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr_tex, 0, 1);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    h_glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, arr_tex, 0, 2);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+
+    h_glGenTextures(1, &vol_tex);
+    h_glBindTexture(GL_TEXTURE_3D, vol_tex);
+    h_glTexImage3D(GL_TEXTURE_3D, 0, GL_RGBA8, 4, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, vol_tex, 0, 3);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE);
+    h_glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, vol_tex, 0, 4);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+    h_glFramebufferTextureLayer(GL_DRAW_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, vol_tex, 1, 0);
+    assert(h_glCheckFramebufferStatus(GL_DRAW_FRAMEBUFFER) == GL_FRAMEBUFFER_INCOMPLETE_ATTACHMENT);
+
+    // Cleanup.
+    h_glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    h_glDeleteFramebuffers(1, &fb);
+    h_glDeleteFramebuffers(1, &fb_read);
+    h_glBindTexture(GL_TEXTURE_2D, 0);
+    h_glBindTexture(GL_TEXTURE_2D_ARRAY, 0);
+    h_glBindTexture(GL_TEXTURE_3D, 0);
+    h_glDeleteTextures(1, &tex);
+    h_glDeleteTextures(1, &bc_tex);
+    h_glDeleteTextures(1, &arr_tex);
+    h_glDeleteTextures(1, &vol_tex);
+    h_glDeleteRenderbuffers(1, &d_rb);
+    h_glDeleteRenderbuffers(1, &s_rb);
+    h_glDeleteRenderbuffers(1, &ds_rb);
+    h_glDeleteRenderbuffers(1, &ds_rb2);
+    assert(h_glGetError() == GL_NO_ERROR);
+    puts("GL framebuffer completeness: OK");
 }
 
 int main(int argc, char **argv) {
@@ -2378,6 +3002,8 @@ int main(int argc, char **argv) {
     test_sampler_objects(!cpu);
     test_extension_names_and_egl();
     test_egl_pbuffer_lifetime();
+    test_egl_query_surface();
+    test_egl_configs_dsa_pbo_and_state();
     test_egl_client_api();
     test_shared_buffer_lifetime();
     if (!cpu) { test_shared_contexts(); test_nvn_interop(); }
@@ -2387,7 +3013,7 @@ int main(int argc, char **argv) {
     test_fate_calls();
     test_fixed_function(!cpu);
     if (!cpu) {
-        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding();
+        test_image_copies(); test_multiple_draw_buffers(); test_texture_buffer_storage(); test_timestamps(); test_swizzle_and_layout_binding(); test_delete_framebuffer_flushes_deferred_clear(); test_framebuffer_attachment_ownership(); test_framebuffer_completeness();
         int gl_ticks0 = atomic_load(&g_gl_frame_ticks);
         assert(h_eglSwapBuffers(NULL, NULL) == EGL_TRUE && h_eglSwapBuffers(NULL, NULL) == EGL_TRUE);
         assert(atomic_load(&g_gl_frame_ticks) == gl_ticks0 + 2);

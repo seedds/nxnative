@@ -1,0 +1,39 @@
+# Clubhouse Games: 51 Worldwide Classics, Switch base 1.0.0.
+
+# ---- Identity ----
+title_id	010047700D540000
+program_id	010047700D540000
+
+# ---- App ----
+name	Clubhouse Games: 51 Worldwide Classics
+ipa	ClubhouseGames51WorldwideClassics.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+build	v0	1.0.0	main=e177514096472a4fbccf5dfd0bbd65df	subsdk0=0e0956c8d8d7489bf178e9efd9055a3b	subsdk1=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	Archive/menu2.nx.bea
+zip_store	.bea:.bfstm:.webm:.nro:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap in this layout.
+sys_resource	0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Mode ----
+# The menu and first-run introduction accept touch in handheld mode.
+op_mode	handheld
+
+# ---- Shader split ----
+shader_groups	/stream/=stream /Archive/=archive /movie/=movie /nro/=nro /.nrr/=nrr
+shader_note	Clubhouse Games: 51 Worldwide Classics shaders

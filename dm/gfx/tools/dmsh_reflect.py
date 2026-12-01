@@ -571,11 +571,17 @@ def reflect(key, stage, msl, res):
             e.update(kind=abi.KIND_SAMP_C2A if nm.endswith('Smplr') else abi.KIND_TEX_C2A, off=off, **({'soff': soff} if soff is not None else {}))
             if not nm.endswith('Smplr') and 'texture_buffer' in ty and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # an array of buffer textures: its first entry
         elif nm.endswith('Smplr'):   # handle type 0 = texture and sampler combined in one handle: the sampler index is taken from the high bits of that texture slot's handle
-            t, s, ty = decode_tex(nm[:-5]); e.update(  # pyright: ignore[reportGeneralTypeIssues]  (a sampler whose name does not decode stops the shader here)
-                kind=abi.KIND_SAMP_ID, reg=const_sampler(nm[:-5])) if ty == 3 else e.update(kind=abi.KIND_SAMP, reg=s) if ty else e.update(kind=abi.KIND_SAMP_TEX, reg=t)
+            t, s, handle_type = decode_tex(nm[:-5])  # pyright: ignore[reportGeneralTypeIssues]  (a sampler whose name does not decode stops the shader here)
+            if handle_type == 3: e.update(kind=abi.KIND_SAMP_ID, reg=const_sampler(nm[:-5]))
+            elif handle_type or (t is None and s is not None and s < abi.C2_SEP_SLOTS): e.update(kind=abi.KIND_SAMP, reg=s)
+            else: e.update(kind=abi.KIND_SAMP_TEX, reg=t)
         else:
             d = decode_tex(nm)
             if not d: e.update(kind=abi.KIND_UNKNOWN)
+            elif d[0] is None and d[1] is not None and d[1] < abi.C2_SEP_SLOTS and d[2] == 0 and ty.startswith(('texture', 'depth')):
+                # Frostpunk's SMAA TEX/TEXS instructions read a whole handle from c2's sampler table.
+                # Use that word's texture ID, including ID zero, through the driver-table binding path.
+                e.update(kind=abi.KIND_TEX_C2A, off=SAMP_BASE + abi.C2_ROW * d[1])
             else: e.update(kind=abi.KIND_IMG if re.match(r'[a-z]+_i', nm) else (abi.KIND_TBUF if 'texture_buffer' in ty else abi.KIND_TEX), reg=d[0])
             # native texture atomics (dmsh_atomic.py): Metal allows them only on an R32Uint / R32Sint texture made with the shader-atomic usage, which the host checks for this slot
             if e.get('kind') == abi.KIND_IMG and has_word(msl, nm + '.atomic_'): e['atomic'] = True

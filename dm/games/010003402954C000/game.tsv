@@ -1,0 +1,40 @@
+# GRIME II (Switch, base v0). Unity 6000.3.13f1 IL2CPP, FMOD, SDK 21.4.4, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010003402954C000
+program_id	010003402954C000
+
+# ---- App ----
+name	GRIME II
+ipa	GrimeIi.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.3.19000	main=84f418985659f64a9a056a212ca8d5ed	subsdk0=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/core_scenes_mainmenuscene.bundle
+zip_store	.assets:.bin:.bundle:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The game maps its own virtual
+# memory in the 4.375 GiB alias region and doesn't request a conventional heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+# The game sets near=0 before rendering.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	GRIME II shaders
+
+# ---- Frame rate ----
+fps_target	60

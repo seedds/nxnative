@@ -193,9 +193,21 @@ def expand(lib):
     os.rename(work, folder); os.unlink(image)
 
 
+def is_app_file(name, skip_suffix=()):
+    return (name.endswith(APP_SUFFIXES) and name not in APP_LEAVE_OUT
+            and not name.startswith('.') and '.tmp' not in name
+            and not name.endswith(tuple(skip_suffix) or ('\0',)))
+
+
 def app_files(lib, skip_suffix=()):
     """{name: path} of what an app carries of the library: what the host reads, and of that what the build wants (build_ipa.sh leaves out the pulling vertex libraries when nothing uses them)"""
-    return {p.name: str(p) for p in view(lib).iterdir() if p.name.endswith(APP_SUFFIXES) and p.name not in APP_LEAVE_OUT and not p.name.startswith('.') and '.tmp' not in p.name and not p.name.endswith(tuple(skip_suffix) or ('\0',))}
+    return {p.name: str(p) for p in view(lib).iterdir() if is_app_file(p.name, skip_suffix)}
+
+
+def has_app_library(lib, skip_suffix=()):
+    """Whether lib holds at least one app-eligible .metallib (including variant suffixes), stopping at the first match."""
+    with romfs.scandir(view(lib)) as entries:
+        return any(e.name.endswith('.metallib') and is_app_file(e.name, skip_suffix) for e in entries)
 
 
 def subset(lib, dst, skip_suffix=()):   # → the number of files in the image dst

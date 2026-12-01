@@ -7,7 +7,7 @@ import json, os, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_maxwell_ftz import EXIT, PT, RZ, TOOLS, code, sts   # noqa: E402
+from test_dmsh_maxwell_ftz import EXIT, NOP, PT, RZ, TOOLS, code, s2r_tid, sts   # noqa: E402
 from test_dmsh_nvn2_buffers import EXIT as A_EXIT, SUATOM_R5, ULDC64_C0_10, inst   # noqa: E402
 from test_dmsh_storage_offset import iadd_c, ldg, mov_c, shl_i   # noqa: E402
 from test_dmsh_hull_cbe import stg   # noqa: E402
@@ -95,6 +95,20 @@ class StorageBounds(unittest.TestCase):
         out, stores = dmsh_rewrite.first_store(src, [32, 1, 1])
         self.assertEqual(stores, [('cp_s0', 0, 0), ('cp_s0', 1, 0), ('cp_s0', 2, 0)])
         self.assertNotIn('if (!_71)', out)
+
+    def test_raw_load_caches_pool_index_for_a_store_in_a_subroutine(self):
+        # CAL at 0x28 targets the STG at 0x48. Both functions use the same raw address.
+        call = 0xe260000000000000 | (0x48 - 0x30) << 20
+        ret = 0xe32000000007000f
+        body = code(s2r_tid(4), ldg(2, 4), sts(2, 8), call, EXIT, NOP, stg(4, 2), ret)
+        _, msl, binds = self.translate(dict(stage='cs', shared=0x1000), body)
+        self.assertIn(('gmem_log', True), [(b['kind'], b['rw']) for b in binds])
+        load = re.search(r'^int _\d+\([^\n]+thread uint& (_\d+)\)\n\{([\s\S]*?)^\}', msl, re.M)
+        self.assertIsNotNone(load, msl)
+        cached_index, load_body = load.groups()
+        lookup = re.search(r'int (_\d+) = dmsh_raw_find\(', load_body)
+        self.assertIsNotNone(lookup, load_body)
+        self.assertIn(f'{cached_index} = uint({lookup[1]});', load_body)
 
     @unittest.skipUnless(os.environ.get('DMSH_TEST_METAL'), 'set DMSH_TEST_METAL=1 to compile with the Metal compiler')
     def test_it_compiles(self):

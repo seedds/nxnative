@@ -1,0 +1,29 @@
+# Shovel Knight Dig 2.0.3, Unity 2021.3.4f1, Nintendo SDK 14.3.0, NVN 55.15.
+title_id	0100B62017E68000
+program_id	0100B62017E68000
+name	Shovel Knight Dig
+ipa	ShovelKnightDig.ipa
+app_category	public.app-category.games
+
+build	v458752	2.0.3	main=c2a154055becd74995dbd10c47e74152	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v458752
+shader_versions	v458752
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/bundle_shared_assets_all_87b38c524d931c4732156a23f334333d.bundle
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave alias space for Unity's own regions while keeping the Switch application pool.
+stdalloc_cap	0x60000000
+
+shader_groups	/Data/=data
+shader_note	Shovel Knight Dig shaders
+# Match the game's near plane when prebuilding pipelines.
+depth_mode	zero

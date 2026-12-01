@@ -18,6 +18,9 @@ int main(void) {
     CHECK(nvn_aniso_floor(5, 1, 0, 1, 0, 16, 1, 8) == 1, "min reduction (depth pyramid): unchanged");
     CHECK(nvn_aniso_floor(5, 1, 0, 0, 2, 2, 1, 8) == 1, "clamped to one LOD: unchanged");
     CHECK(nvn_aniso_floor(5, 1, 0, 0, -1, 0, 1, 8) == 1, "negative lod_min with lod_max 0 clamps to single LOD: unchanged");
+    CHECK(nvn_aniso_tex(10) && nvn_aniso_tex(2), "a texture with mips keeps the raised sampler");
+    CHECK(!nvn_aniso_tex(1), "a single-level texture (a lookup table, an atlas, a render target) takes the game's sampler");
+    CHECK(nvn_aniso_tex(0), "no texture known: the raised sampler stays");
     CHECK(nvn_aniso_env(NULL) == 0 && nvn_aniso_env("") == 0 && nvn_aniso_env("0") == 0 && nvn_aniso_env("1") == 0 &&
           nvn_aniso_env("2") == 2 && nvn_aniso_env("8") == 8 && nvn_aniso_env("16") == 16 &&
           nvn_aniso_env("17") == 0 && nvn_aniso_env("8x") == 0 && nvn_aniso_env("x") == 0,

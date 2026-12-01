@@ -12,21 +12,30 @@
 // full frame rate, a game whose only hold is the longer one, and a game whose GPU is light at the longer hold cost nothing. The caller also stops it (allowed = 0) when the window
 // is not focused or is covered, while nothing is presented, while presents are discarded for a suspend, at heavy thermal pressure (macOS slowing the Mac for heat) or a serious
 // thermal state, and in Low Power Mode.
+//
+// The shortest hold is learned only from a period the game kept for GPU_KEEP_SETTLE presents in a row: one stray short present (a display-rate change, an early stamp) would
+// otherwise make every later frame of a game at its full rate look held longer, for the rest of the session (PR #3586's review). And a hold of GPU_KEEP_SCRIPTED times the
+// shortest or more is not probed: a game picks 3 vsyncs for a cutscene or passes through them at a load (Bananza: one to three frames at interval 3 between 1 and 2), while a
+// frame-rate controller that falls back for performance steps one vsync (1 to 2). Such a hold still counts as longer, so passing through it neither wins nor resets a probe.
 #pragma once
 #include <stdint.h>
 
 #define GPU_KEEP_LONGER 1.5                 // a present period above this many times the shortest one seen is a longer hold (2 vsyncs against 1, 3 against 2)
+#define GPU_KEEP_SCRIPTED 2.5               // and at this many times or more, a hold the game chose: not probed (3 vsyncs against 1)
+#define GPU_KEEP_SETTLE 30                  // presents in a row at one period before it can be the shortest hold (half a second at 60 fps)
 #define GPU_KEEP_FIT 0.6                    // a frame's GPU time above this share of the shortest period: the GPU's clock may be what keeps the longer hold
 #define GPU_KEEP_PROBE_NS 4000000000ull     // macOS raises the clock over seconds; Bananza's controller then needs 6 frames that fit
 #define GPU_KEEP_COOL_NS 8000000000ull      // the wait after the first loss, doubled after each further one
 #define GPU_KEEP_TRIES 4                    // losses in a row before waiting for the hold to shorten by itself
 
 enum { GPU_KEEP_IDLE, GPU_KEEP_PROBE, GPU_KEEP_COOL, GPU_KEEP_DONE };
-enum { GPU_KEEP_EV_NONE, GPU_KEEP_EV_START, GPU_KEEP_EV_WON, GPU_KEEP_EV_LOST, GPU_KEEP_EV_STOPPED };
+enum { GPU_KEEP_EV_NONE, GPU_KEEP_EV_START, GPU_KEEP_EV_WON, GPU_KEEP_EV_LOST, GPU_KEEP_EV_STOPPED, GPU_KEEP_EV_SCRIPTED };
 
 typedef struct {
-    double p_min;       // the shortest present period seen, in seconds (0: none yet)
+    double p_min;       // the shortest present period kept for GPU_KEEP_SETTLE presents in a row, in seconds (0: none yet)
     double period;      // the latest present's period, in seconds
+    double run;         // the period of the current run of presents at one period, and its length
+    uint32_t run_n;
     int state;          // GPU_KEEP_*
     int losses;         // probes lost in a row in this stretch of longer holds
     uint64_t t_state;   // when state was entered (the caller's clock, ns)
@@ -38,9 +47,12 @@ typedef struct {
 static inline void nvn_gpu_keep_period(nvn_gpu_keep *k, double period) {
     if (!(period > 0)) return;
     k->period = period;
-    if (!(k->p_min > 0) || period < k->p_min) k->p_min = period;
+    if (k->run > 0 && period > k->run * 0.99 && period < k->run * 1.01) { if (k->run_n < UINT32_MAX) k->run_n++; }
+    else { k->run = period; k->run_n = 1; }
+    if (k->run_n >= GPU_KEEP_SETTLE && (!(k->p_min > 0) || k->run < k->p_min * 0.99)) k->p_min = k->run;
 }
 static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period > k->p_min * GPU_KEEP_LONGER; }
+static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period >= k->p_min * GPU_KEEP_SCRIPTED; }
 static inline int nvn_gpu_keep_spin(const nvn_gpu_keep *k) { return k->state == GPU_KEEP_PROBE; }
 
 // One step: now (ns), gpu_ms a frame's recent GPU time (< 0: not known), allowed (see above). Returns the event, GPU_KEEP_EV_*.
@@ -54,10 +66,11 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
     }
     switch (k->state) {
     case GPU_KEEP_IDLE:
-        if (allowed && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3) { k->state = GPU_KEEP_PROBE; k->t_state = now; k->probes++; return GPU_KEEP_EV_START; }
+        if (allowed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3) { k->state = GPU_KEEP_PROBE; k->t_state = now; k->probes++; return GPU_KEEP_EV_START; }
         return GPU_KEEP_EV_NONE;
     case GPU_KEEP_PROBE:
         if (!allowed) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_STOPPED; }   // not a loss: the probe did not get its time
+        if (nvn_gpu_keep_scripted(k)) { k->state = GPU_KEEP_IDLE; return GPU_KEEP_EV_SCRIPTED; }   // the game chose a much longer hold meanwhile: neither won nor lost
         if (now - k->t_state < GPU_KEEP_PROBE_NS) return GPU_KEEP_EV_NONE;
         k->lost++; k->losses++; k->t_state = now;
         k->cool_ns = k->cool_ns ? k->cool_ns * 2 : GPU_KEEP_COOL_NS;

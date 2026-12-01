@@ -592,13 +592,20 @@ static Result save_path_error(const char *op, const char *path) {
     if (!fs_guest_error(e)) save_poison_path(path, e);
     errno = e; return err_res(op, path);
 }
+// Cap repeated read-only write errors: a save manager retrying failed writes in a tight loop (e.g. after ENOSPC or non-APFS fallback) can otherwise flood the log
+static _Atomic uint64_t g_ro_write_logs;
+static void log_ro_write(const char *path) {
+    uint64_t k = atomic_fetch_add(&g_ro_write_logs, 1);
+    if (k < 8) LOG("fs write to a read-only mount: %s", path);
+    else if (k == 8) LOG("fs write to a read-only mount: %s (suppressing further messages)", path);
+}
 // Name resolution shares one lock with create/rename/enumerate, aliases and xattr are published to the guest together.
 #define HP_ACCESS(path, create, mutating) PATH_LOCK(); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return (mutating) ? save_path_error("path", path) : err_res("path", path)
 #define HP_EX(path, create) HP_ACCESS(path, create, 0)
 #define HP(path) HP_EX(path, 0)
-#define RW() if (ro) { LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW() if (ro) { log_ro_write(hp); return RES_FAIL; }
 // Create directory / create file: if the target exists, answer "already exists" as a writable mount would -- that is the only failure the game understands (the original save storage never fails to write); with a generic failure it carries on with a null handle
-#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; log_ro_write(hp); return RES_FAIL; }
 
 // ---------- Mount ----------
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
@@ -1300,7 +1307,7 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
         if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
-        if (mode & (MODE_WRITE | MODE_APPEND)) { LOG("fs write to a read-only mount: %s", path); return RES_FAIL; }
+        if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
         img_ent *ent = &g_mnt[mi].img->e[k];   // a damaged file is named once, at its first open
         if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
             LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);

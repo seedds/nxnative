@@ -1,9 +1,29 @@
 // Clock snapshot arithmetic (hle_time.c, from PR #36): CalculateSpanBetween and CalculateStandardUserSystemClockDifferenceByUser looked up by their mangled names in the real swforce
 // registrations, run on both host snapshot entries and on edited copies; the C library's local-time functions, UTC as on a Switch, against nn::time's local conversion (issue #2784)
-#include "../hle_time.c"
+#include "../hle.h"
+#include <sys/wait.h>
+#include <time.h>
+#include <unistd.h>
 #include <mach-o/getsect.h>
 
-uint64_t guest_ns(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC); }
+static uint64_t test_wall_ns, test_steady_ns, test_guest_ns;
+static uint64_t test_clock_gettime_nsec_np(clockid_t clock) {
+    if (!test_wall_ns) return clock_gettime_nsec_np(clock);
+    return clock == CLOCK_REALTIME ? test_wall_ns : test_steady_ns;
+}
+static time_t test_time(time_t *out) {
+    if (!test_wall_ns) return time(out);
+    time_t seconds = test_wall_ns / 1000000000ull;
+    if (out) *out = seconds;
+    return seconds;
+}
+#define clock_gettime_nsec_np test_clock_gettime_nsec_np
+#define time test_time
+#include "../hle_time.c"
+#undef time
+#undef clock_gettime_nsec_np
+
+uint64_t guest_ns(void) { return test_wall_ns ? test_guest_ns : clock_gettime_nsec_np(CLOCK_MONOTONIC); }
 static int checks, fails;
 extern const struct mach_header_64 _mh_execute_header;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s\n", msg); } } while (0)
@@ -48,7 +68,46 @@ void *guest_sym(const char *name) {
 }
 static void put64(uint8_t *s, int off, int64_t v) { memcpy(s + off, &v, 8); }
 static int64_t get64(const uint8_t *s, int off) { int64_t v; memcpy(&v, s + off, 8); return v; }
+static void check_sample_phase(uint64_t phase) {
+    const int64_t offset = 1794821231;
+    pid_t pid = fork();
+    if (pid == 0) {
+        unsetenv("DM_FIXED_TIME");
+        test_steady_ns = 300000000000000ull + phase;
+        test_guest_ns = test_steady_ns;
+        test_wall_ns = test_steady_ns + offset * 1000000000ull + 400000000ull;
+        uint8_t a[0xd0], b[0xd0];
+        h_time_Snapshot(a);
+        int phase_stable = get64(a, 0) == offset;
+        test_wall_ns += 1000000000ull;
+        h_time_Snapshot(b);
+        int threshold = !memcmp(a, b, 0x20);
+        test_wall_ns += 1000000000ull;
+        h_time_Snapshot(b);
+        int forward = h_time_UserDiff(a, b) == 2000000000ll;
+        test_wall_ns -= 4000000000ull;
+        h_time_Snapshot(b);
+        int backward = h_time_UserDiff(a, b) == -2000000000ll;
+        // Simulate an elapsed interval with frozen guest ticks.
+        memcpy(a, b, sizeof a);
+        test_steady_ns += 60000000000ull;
+        test_wall_ns += 60000000000ull;
+        h_time_Snapshot(b);
+        int elapsed = !memcmp(a, b, 0x20) && get64(b, 0x90) - get64(a, 0x90) == 60;
+        _exit((!phase_stable) | ((!threshold) << 1) | ((!forward) << 2) |
+              ((!backward) << 3) | ((!elapsed) << 4));
+    }
+    int status;
+    int result = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 31;
+    CHECK(!(result & 1), "same wall-to-steady separation gives one offset across fresh processes");
+    CHECK(!(result & 2), "a one-second change keeps the existing context");
+    CHECK(!(result & 4), "a forward wall-clock adjustment beyond the threshold is reported");
+    CHECK(!(result & 8), "a backwards wall-clock adjustment beyond the threshold is reported");
+    CHECK(!(result & 16), "elapsed time with suspended guest ticks does not change the user clock");
+}
 int main(void) {
+    check_sample_phase(250000000ull);
+    check_sample_phase(750000000ull);
     Result (*snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_");
     Result (*adj_snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot31CreateWithAdjustableSystemClockEPS1_");
     unsigned (*span)(int64_t *, const uint8_t *, const uint8_t *) = hook("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_");
@@ -149,6 +208,60 @@ int main(void) {
     int64_t tsp[2] = {-1, -1}, tsq[2] = {-1, -1};
     CHECK(net_ts && net_ts(tsp) == 0 && tsp[0] == 1700000000 && tsp[1] == 0 && adj_net_ts && adj_net_ts(tsq) == 0 && tsq[0] == 1700000000 && tsq[1] == 0,
           "the network clocks' real-time getters read the host clock");
+    // Device location name (IANA name): GetDeviceLocationName, ClockSnapshot (+0xa8), and detail::GetDeviceLocationNameAndUpdatedTime
+    Result (*get_loc)(char *) = hook("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE");
+    if (get_loc) {
+        // Guarded buffer and zero-fill past the NUL
+        uint8_t lg[0x44]; memset(lg, 0xa5, sizeof lg);
+        setenv("TZ", "Asia/Tokyo", 1); tzset();
+        CHECK(get_loc((char *)lg + 0x10) == RES_OK && !strcmp((const char *)lg + 0x10, "Asia/Tokyo"), "GetDeviceLocationName honors IANA TZ");
+        int loc_ok = 1;
+        for (int i = 0; i < 0x10; i++) loc_ok &= lg[i] == 0xa5 && lg[0x34 + i] == 0xa5;
+        for (size_t i = strlen("Asia/Tokyo"); i < LOCATION_NAME_SIZE; i++) loc_ok &= lg[0x10 + i] == 0;
+        CHECK(loc_ok, "GetDeviceLocationName writes only 0x24 bytes and zero-fills past the name");
+        // All three hooks agree on the IANA name
+        CHECK(snap(a) == RES_OK && !memcmp(a + 0xa8, lg + 0x10, LOCATION_NAME_SIZE), "ClockSnapshot carries the IANA location name");
+        memset(loc, 0x55, sizeof loc); memset(tp, 0x55, sizeof tp);
+        CHECK(loc_upd && loc_upd(loc, tp) == RES_OK && !memcmp(loc, lg + 0x10, LOCATION_NAME_SIZE), "detail::GetDeviceLocationNameAndUpdatedTime agrees with GetDeviceLocationName");
+        // Accepted TZ forms (plain, leading ':', zoneinfo path, UTC, multi-segment, Etc)
+        static const struct { const char *in, *want; } valid_tz[] = {
+            {"America/Los_Angeles", "America/Los_Angeles"},
+            {":Asia/Tokyo", "Asia/Tokyo"},
+            {"/var/db/timezone/zoneinfo/Europe/Berlin", "Europe/Berlin"},
+            {"/usr/share/zoneinfo/America/Argentina/Buenos_Aires", "America/Argentina/Buenos_Aires"},
+            {"Australia/Lord_Howe", "Australia/Lord_Howe"},
+            {"Etc/GMT+5", "Etc/GMT+5"},
+            {"UTC", "UTC"},
+        };
+        for (size_t i = 0; i < sizeof valid_tz / sizeof *valid_tz; i++) {
+            char buf[LOCATION_NAME_SIZE]; memset(buf, 0x55, sizeof buf);
+            int ok = location_name_from_tz(valid_tz[i].in, buf) && !strcmp(buf, valid_tz[i].want);
+            for (size_t j = strlen(valid_tz[i].want); ok && j < LOCATION_NAME_SIZE; j++) ok &= buf[j] == 0;
+            CHECK(ok, valid_tz[i].in);
+        }
+        // Rejected TZ forms (abbreviations, POSIX rules with or without commas, invalid zone, traversal, too long)
+        static const char *const bad_tz[] = {
+            NULL, "", "PST", "JST", "EST5EDT", "PST8PDT,M3.2.0,M11.1.0", "JST-9", "<+09>-9", "+08",
+            "Not/A_Zone", "/etc/localtime", "../../etc/passwd", "America/A_name_far_too_long_for_LocationName",
+        };
+        for (size_t i = 0; i < sizeof bad_tz / sizeof *bad_tz; i++) {
+            char buf[LOCATION_NAME_SIZE]; memset(buf, 'K', sizeof buf); buf[4] = 0;
+            CHECK(!location_name_from_tz(bad_tz[i], buf) && !strcmp(buf, "KKKK"), bad_tz[i] ? bad_tz[i] : "(null)");
+        }
+        // Live system zone via CoreFoundation when TZ is unset or invalid
+        unsetenv("TZ"); tzset();
+        memset(loc, 0x55, sizeof loc);
+        CHECK(get_loc(loc) == RES_OK && loc[0] && loc[LOCATION_NAME_SIZE - 1] == 0 &&
+              (strchr(loc, '/') != NULL || !strcmp(loc, "UTC")), "unset TZ resolves system IANA zone via CoreFoundation");
+        int sys_zero = 1;
+        for (size_t i = strlen(loc); i < LOCATION_NAME_SIZE; i++) sys_zero &= loc[i] == 0;
+        CHECK(sys_zero, "system IANA location is zero-filled past the NUL");
+        CHECK(snap(a) == RES_OK && !memcmp(a + 0xa8, loc, LOCATION_NAME_SIZE), "ClockSnapshot agrees on live system zone");
+        setenv("TZ", "PST8PDT,M3.2.0,M11.1.0", 1); tzset();
+        char fallback_loc[LOCATION_NAME_SIZE];
+        CHECK(get_loc(fallback_loc) == RES_OK && !memcmp(fallback_loc, loc, LOCATION_NAME_SIZE), "POSIX rule TZ falls back to system IANA zone");
+        setenv("TZ", "UTC", 1); tzset();
+    }
     printf("time: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

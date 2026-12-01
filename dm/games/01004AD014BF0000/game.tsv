@@ -1,0 +1,38 @@
+# Sonic Frontiers 1.4.1, Hedgehog Engine 2, Nintendo SDK 13.3.2, NVN.
+
+# ---- Identity ----
+title_id	01004AD014BF0000
+program_id	01004AD014BF0000
+
+# ---- App ----
+name	Sonic Frontiers
+ipa	SonicFrontiers.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.4.1	main=d7a05d106ff46fc0c09605c54dc8fbbd	sdk=357efc198e728cb5d55265aff304f03c
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	raw/sound/bgm.awb
+zip_store	.acb:.awb:.ntsp:.pac:.usm:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# main.npdm declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/raw/=raw
+shader_note	Sonic Frontiers shaders
+
+# ---- Graphics ----
+# The game selects near = 0 at device initialization. Offline pipelines use the same vertex entry.
+depth_mode	zero
+# Use the engine frame clock located by fps_target.py.
+fps_target	60

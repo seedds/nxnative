@@ -4,6 +4,7 @@ using Ryujinx.Graphics.Shader.Translation;
 using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Linq;
 using System.Numerics;
 using static Spv.Specification;
 
@@ -94,6 +95,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             Add(Instruction.FindMSBU32,               GenerateFindMSBU32);
             Add(Instruction.Floor,                    GenerateFloor);
             Add(Instruction.FusedMultiplyAdd,         GenerateFusedMultiplyAdd);
+            Add(Instruction.HalfFusedMultiplyAdd,     GenerateHalfFusedMultiplyAdd);
             Add(Instruction.GroupMemoryBarrier,       GenerateGroupMemoryBarrier);
             Add(Instruction.ImageAtomic,              GenerateImageAtomic);
             Add(Instruction.ImageLoad,                GenerateImageLoad);
@@ -594,6 +596,19 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return GenerateTernary(context, operation, context.Delegates.GlslFma, null);
         }
 
+        private static OperationResult GenerateHalfFusedMultiplyAdd(CodeGenContext context, AstOperation operation)
+        {
+            context.AddCapability(Capability.Float16);
+            SpvInstruction half = context.TypeFloat(16);
+            SpvInstruction a = context.FConvert(half, context.GetFP32(operation.GetSource(0)));
+            SpvInstruction b = context.FConvert(half, context.GetFP32(operation.GetSource(1)));
+            SpvInstruction c = context.FConvert(half, context.GetFP32(operation.GetSource(2)));
+            SpvInstruction result = context.GlslFma(half, a, b, c);
+
+            // Widen the already rounded result exactly for the existing half-pair modifiers and packing.
+            return new OperationResult(AggregateType.FP32, context.FConvert(context.TypeFP32(), result));
+        }
+
         private static OperationResult GenerateGroupMemoryBarrier(CodeGenContext context, AstOperation operation)
         {
             context.MemoryBarrier(context.Constant(context.TypeU32(), Scope.Workgroup), context.Constant(context.TypeU32(), DefaultMemorySemantics));
@@ -712,18 +727,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             // first; dmsh_atomic.wide_atomics turns that pair into one texture2d<ulong>::atomic_max / atomic_min on the RG32Uint texture and fails the shader on any other
             // access of the image. The pair is only ever a marker: it never runs as two 32-bit atomics. After uncraftablexd's PR #1801
             bool wide = bounded && texOp.Format == TextureFormat.R32G32Uint;
-            if (wide && (!texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
+            if (wide && (declaration.IsIndexed || !texOp.Flags.HasFlag(TextureFlags.AtomicDiscardResult) ||
                 ((texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Minimum && (texOp.Flags & TextureFlags.AtomicMask) != TextureFlags.Maximum) ||
                 texOp.Type == SamplerType.TextureBuffer))
             {
                 throw new NotSupportedException("Metal 64-bit image atomics support a max or min with no result on 2D/2D-array/3D images only.");
             }
-            if (bounded && (declaration.IsIndexed ||
+            // nxnative: an indexed declaration is an image pool array (BindlessElimination.GenerateBindlessAccess): SPIRV-Cross writes the atomic on the indexed element, and
+            // dmsh_reflect.pool_arrays moves a buffer image's coordinate by the element's lead as it does for its reads and writes
+            if (bounded && (
                 (texOp.Type != SamplerType.TextureBuffer && texOp.Type != SamplerType.Texture2D &&
                  texOp.Type != (SamplerType.Texture2D | SamplerType.Array) && texOp.Type != SamplerType.Texture3D) ||
                 (texOp.Format != TextureFormat.R32Uint && texOp.Format != TextureFormat.R32Sint && !wide)))
             {
-                throw new NotSupportedException("Metal image atomics support non-indexed 32-bit buffer/2D/2D-array/3D images only.");
+                throw new NotSupportedException("Metal image atomics support 32-bit buffer/2D/2D-array/3D images only.");
             }
 
             SpvInstruction resultType = context.GetType(componentType);
@@ -733,7 +750,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 SpvInstruction textureIndex = Src(AggregateType.S32);
 
-                image = context.AccessChain(imagePointerType, image, textureIndex);
+                image = context.AccessChain(declaration.ImagePointerType, image, textureIndex);
                 MarkNonUniform(context, image);
             }
 
@@ -2076,13 +2093,20 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             int count = countOperand.Value;
             SpvInstruction vectorType = context.TypeVector(context.TypeU32(), count);
+            SpvInstruction u64 = context.TypeInt(64, 0);
             SpvInstruction addressWords = context.CompositeConstruct(
                 context.TypeVector(context.TypeU32(), 2),
                 context.Get(AggregateType.U32, operation.GetSource(0)),
                 context.Get(AggregateType.U32, operation.GetSource(1)));
+            SpvInstruction addr64 = context.Bitcast(u64, addressWords);
+            if (operation.SourcesCount >= 5)
+            {
+                SpvInstruction off64 = context.UConvert(u64, context.Get(AggregateType.U32, operation.GetSource(4)));
+                addr64 = context.IAdd(u64, addr64, off64);
+            }
             SpvInstruction pointer = context.ConvertUToPtr(
                 context.TypePointer(StorageClass.PhysicalStorageBuffer, vectorType),
-                context.Bitcast(context.TypeInt(64, 0), addressWords));
+                addr64);
 
             SpvInstruction value = context.Load(vectorType, pointer, MemoryAccessMask.Aligned);
             value.AddOperand((SpvLiteralInteger)4);
@@ -2151,12 +2175,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 context.Constant(s32, 0),
                 context.Constant(s32, sizeIndex >> 2),
                 context.Constant(s32, sizeIndex & 3));
-            SpvInstruction sizeWords = context.ShiftRightLogical(u32, context.Load(u32, sizePointer), context.Constant(u32, 2u));
-
+            SpvInstruction size = context.Load(u32, sizePointer);
             SpvInstruction vec = context.Get(AggregateType.S32, vecNode);
             SpvInstruction elem = context.Get(AggregateType.S32, elemNode);
-            SpvInstruction word = context.BitwiseOr(u32, context.ShiftLeftLogical(u32, context.Bitcast(u32, vec), context.Constant(u32, 2u)), context.Bitcast(u32, elem));
-            SpvInstruction inBounds = context.ULessThan(context.TypeBool(), word, sizeWords);
+            SpvInstruction row = context.Bitcast(u32, vec);
+            SpvInstruction inBounds;
+
+            if (UniformElementInRow(elemNode))
+            {
+                // The host's size table is rounded to 256 bytes, so every
+                // row is entirely in or out of bounds. The direct comparison
+                // also prevents the word calculation from wrapping.
+                SpvInstruction sizeRows = context.ShiftRightLogical(u32, size, context.Constant(u32, 4u));
+                inBounds = context.ULessThan(context.TypeBool(), row, sizeRows);
+            }
+            else
+            {
+                SpvInstruction sizeWords = context.ShiftRightLogical(u32, size, context.Constant(u32, 2u));
+                SpvInstruction word = context.BitwiseOr(u32, context.ShiftLeftLogical(u32, row, context.Constant(u32, 2u)), context.Bitcast(u32, elem));
+                inBounds = context.ULessThan(context.TypeBool(), word, sizeWords);
+            }
 
             SpvInstruction pointer = context.AccessChain(
                 context.TypePointer(StorageClass.Uniform, type),
@@ -2176,6 +2214,24 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return true;
         }
 
+        private static bool UniformElementInRow(IAstNode elem)
+        {
+            if (elem is AstOperand { Type: OperandType.Constant } constant)
+            {
+                return (uint)constant.Value < 4;
+            }
+
+            if (elem is AstOperand { Type: OperandType.LocalVariable, AddressTaken: false } local &&
+                local.Defs.Count == 1 && local.Defs.First() is AstAssignment assignment)
+            {
+                elem = assignment.Source;
+            }
+
+            return elem is AstOperation { Inst: Instruction.BitwiseAnd, SourcesCount: 2 } mask &&
+                (mask.GetSource(0) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 } ||
+                 mask.GetSource(1) is AstOperand { Type: OperandType.Constant, Value: >= 0 and <= 3 });
+        }
+
         private static SpvInstruction GetStoragePointer(CodeGenContext context, AstOperation operation, out AggregateType varType)
         {
             StorageKind storageKind = operation.StorageKind;
@@ -2189,17 +2245,28 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             {
                 case StorageKind.GlobalMemory:
                     // nxnative: an address traced to no storage buffer, already moved to the host's GPU address (GlobalToStorage.TryGenerateRawStorageOp):
-                    // a physical storage buffer pointer to its 32-bit word, from the address's low and high words
+                    // a physical storage buffer pointer to its 32-bit word, from the address's low and high words (plus optional byte offset and 4-byte word mask for coalesced loads)
+                    SpvInstruction u64 = context.TypeInt(64, 0);
                     SpvInstruction addressWords = context.CompositeConstruct(
                         context.TypeVector(context.TypeU32(), 2),
                         context.Get(AggregateType.U32, operation.GetSource(0)),
                         context.Get(AggregateType.U32, operation.GetSource(1)));
+                    SpvInstruction addr64 = context.Bitcast(u64, addressWords);
+                    if (operation.Inst == Instruction.Load && operation.SourcesCount >= 3)
+                    {
+                        SpvInstruction off64 = context.UConvert(u64, context.Get(AggregateType.U32, operation.GetSource(2)));
+                        addr64 = context.IAdd(u64, addr64, off64);
+                        if (operation.SourcesCount >= 4 && operation.GetSource(3) is AstOperand { Type: OperandType.Constant, Value: not 0 })
+                        {
+                            addr64 = context.BitwiseAnd(u64, addr64, context.Constant(u64, ~3UL));
+                        }
+                    }
 
                     varType = AggregateType.U32;
 
                     return context.ConvertUToPtr(
                         context.TypePointer(StorageClass.PhysicalStorageBuffer, context.TypeU32()),
-                        context.Bitcast(context.TypeInt(64, 0), addressWords));
+                        addr64);
 
                 case StorageKind.ConstantBuffer:
                 case StorageKind.StorageBuffer:
@@ -2314,6 +2381,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                         : (isOutput ? context.Outputs : context.Inputs);
 
                     baseObj = dict[ioDefinition];
+
+                    if (baseObj == context.IndexedFragmentInputArray)
+                    {
+                        storageClass = StorageClass.Private;
+                    }
                     break;
 
                 default:

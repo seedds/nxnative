@@ -11,7 +11,8 @@
 //   tex live    serial → the texture object it was initialized in (mtl_tex_init until its finalize), which decides between live and ghost; and the live serials of each memory pool
 //               (the pool recorded at initialization), whose entries the pool's Finalize ends (own_pool_finalize_locked)
 //   tex pins    serial → a retained object a queued descriptor or saved binding still resolves after the serial's entries go (mtl_tex_pin / mtl_tex_unpin)
-//   prog pins   serial → pins on a program a queued descriptor or saved binding holds: its release waits for the last unpin (under the submission lock, not g_smu)
+//   prog pins   serial → pins on a program a queued descriptor or saved binding holds: its release waits for the last unpin (under g_prog_pin_lk; release and unpin also hold
+//               the submission lock, which serial_del needs). A streamed producer can pin without the submission lock.
 //   sharing     alias_key (pool, offset, description) → the texture that holds those bytes (own_alias_*): NVN textures over the same storage with the same description are one
 //               texture. Kept resident by the table; an entry goes when its pool is finalized (own_pool_finalize_locked), a new texture takes its bytes over (own_alias_publish)
 //               or another texture drew over them and it has not been used since (own_alias_dead_locked). The first and the last take the serial entries that name the
@@ -68,6 +69,8 @@ enum { NGHOST = 512,             // ghost entries kept once idle
 // Lookups (borrowed, see above)
 const void *own_live_ref(uint64_t k);       // the live entry
 const void *own_resolve_ref(uint64_t k);    // live, then ghost (a use of the ghost entry), then a texture pin
+const void *own_ghost_ref_locked(uint64_t k);   // the ghost entry alone (no use stamp); caller holds g_smu
+void own_ghost_each_locked(void (^fn)(uint64_t serial, id o));   // every ghost entry; caller holds g_smu
 static inline id serial_get(uint64_t k) { return (__bridge id)own_live_ref(k); }
 static inline id tex_get(uint64_t k) { return (__bridge id)own_resolve_ref(k); }
 
@@ -95,6 +98,7 @@ int own_view_drop_stale(uint64_t k, id view);        // a view no longer valid: 
 // An upgrade (a texture made again with more usage): every name of `from`, the serial tables, the pins and the sharing table, moves to `to` in place (a new epoch); then `put` (when not
 // nil) is published under serial unless the rename already named it there (an sRGB / linear twin passes its view made again on `to`). One hold of g_smu. → whether serial was one of from's names
 int own_upgrade(id from, id to, uint64_t serial, id put);
+void own_drop_object(id obj);   // drops every live/ghost serial entry naming obj (or views of it) and every sharing-table entry naming obj (unmapped sparse buffer-backed texture)
 // Shared textures another one drew over (nvn_mtl.m's tu_pass, nvn_owner.m says why). The replay layer keeps two stamps of a texture it covers, in its own clock (0: none)
 typedef struct { uint32_t use, wr; } own_use;   // its last use (a read or a write) and its last write by the GPU
 typedef int (*own_use_fn)(id o, own_use *u);    // o's stamps: 1; 0 for a texture the release does not cover (it is never released, and its writes count for nothing)
@@ -110,6 +114,7 @@ uint32_t own_pool_finalize_locked(const void *pool, CFSetRef also);
 void own_alias_at_locked(const void *pool, int64_t off, void (^fn)(const alias_key *k, id o));   // the entries that start at off in the pool (its cell of the index)
 void own_alias_each_locked(void (^fn)(const alias_key *k, id o));
 typedef struct { uint32_t n, cap, cells; uint64_t evicted, taken, pool_entries, looks; } own_alias_stats;   // entries, capacity, index cells, evicted with pools / on takeover in total, serial entries that went with their pools, entries takeovers looked at
+uint64_t own_alias_takeover_gen(void);   // incremented whenever alias_take_over evicts a shared texture (unnoted own_note(0) change)
 own_alias_stats own_alias_stats_locked(void);
 // The entries only the sharing table keeps: no live or finalized serial, view or pin holds their texture (entry_holds, tex_object_pinned). Bytes count each texture once
 // (allocatedSize, several keys can name one); writable_bytes is the part made to be drawn into or written by shaders, whose content the pool may not have; oldest_idle is the
@@ -133,7 +138,7 @@ int own_tex_live_locked(uint64_t serial);
 int own_tex_live(uint64_t serial);
 int own_tex_end_locked(tex_t *t);   // a finalize: -1 when t is a copy and the object the texture was initialized in still holds it (nothing ends), else whether it was live (it is not now)
 
-// Program pins (the caller holds the submission lock); mtl_prog_release and mtl_prog_unpin (nvn_obj.h) are the other two
+// Program pins (takes its own lock); mtl_prog_release and mtl_prog_unpin (nvn_obj.h) also require the submission lock
 void own_prog_pin(uint64_t serial);
 
 // The change generation. g_ser_gen is read directly (an atomic load on the hot paths); only the owner's functions change it
@@ -150,6 +155,9 @@ int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial n
 typedef struct { uint32_t live, live_cap, ghost, retire_wait; uint64_t ghost_puts; } own_stats;
 own_stats own_stats_locked(void);
 void own_each_locked(void (^fn)(uint64_t serial, id o, int ghost));
+// Every entry, live or ghost, whose object gone() names goes (each serial noted, its ring slot freed, its object dropped as serial_del drops it); each(serial) is told of
+// each. The replay layer's eviction of idle uploaded textures (nvn_mtl.m pkg_evict_idle). → how many went
+uint32_t own_drop_where_locked(int (^gone)(id o), void (^each)(uint64_t serial));
 
 // ---- What the replay layer provides (nvn_mtl.m). Called with g_smu held
 void own_hook_drop(id o, int keep_resident);   // an object the owner lets go: released after the submission in flight (keep_resident: it stays in the residency set, as something else holds it)

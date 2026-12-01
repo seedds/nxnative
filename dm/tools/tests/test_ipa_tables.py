@@ -24,7 +24,8 @@ class IpaTables(unittest.TestCase):
         script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
         start = script.index('program_tables() {')
         end = script.index('\n}', start) + 2
-        env = dict(os.environ, GD=str(self.profile), PATCHED=str(self.patched), TD=str(self.tables),
+        env = {k: v for k, v in os.environ.items() if k != 'DM_PYTHON'}
+        env.update(GD=str(self.profile), PATCHED=str(self.patched), TD=str(self.tables),
                    GFXAPI=api, DM=str(REPO / 'dm'), GAME='test', VNACP='absent')
         # Settings generation is outside this test. All table copies use the real cp.
         helpers = 'set -u\ndie() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*"; }\npython3() { :; }\n'
@@ -49,11 +50,28 @@ class IpaTables(unittest.TestCase):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual((self.tables / 'pso_manifest.tsv').read_bytes(), seed)
 
-    def test_missing_required_shader_map_still_fails(self):
-        (self.profile / 'shader_map.tsv').unlink()
+    def test_gzipped_seed_is_preferred_over_plain_for_every_api(self):
+        import gzip
+        (self.profile / 'pso_manifest.tsv').write_bytes(b'C\tplain\n')
+        gz = gzip.compress(b'C\tgzipped\n', compresslevel=6, mtime=0)
+        (self.profile / 'pso_manifest.tsv.gz').write_bytes(gz)
         for api in ('nvn', 'vulkan', 'gl'):
             with self.subTest(api=api):
-                self.assertNotEqual(self.stage(api).returncode, 0)
+                (self.tables / 'pso_manifest.tsv').unlink(missing_ok=True)
+                (self.tables / 'pso_manifest.tsv.gz').unlink(missing_ok=True)
+                result = self.stage(api)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertEqual((self.tables / 'pso_manifest.tsv.gz').read_bytes(), gz)
+                self.assertFalse((self.tables / 'pso_manifest.tsv').exists())
+
+    def test_missing_required_shader_map_fails_for_nvn_only(self):
+        (self.profile / 'shader_map.tsv').unlink()
+        self.assertNotEqual(self.stage('nvn').returncode, 0)
+        for api in ('vulkan', 'gl'):
+            with self.subTest(api=api):
+                result = self.stage(api)
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                self.assertFalse((self.tables / 'shader_map.tsv').exists())
 
     def test_missing_required_nvn_constants_still_fails(self):
         (self.profile / 'c1_full.tsv').unlink()
@@ -65,6 +83,18 @@ class IpaTables(unittest.TestCase):
         result = self.stage('nvn', 'cp() { for arg in "$@"; do case "$arg" in */pso_manifest.tsv) return 1;; esac; done; command cp "$@"; }\n')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('FAIL:', result.stdout)
+
+    def test_c1_header_check_accepts_clean_and_legacy_headers_only(self):
+        script = (REPO / 'dm/ios/tools/build_ipa.sh').read_text()
+        line = next(ln.strip().removesuffix('; fi') for ln in script.splitlines() if 'c1_full.tsv' in ln and 'grep' in ln)
+        env = dict(os.environ, GD=str(self.profile), V='0123456789ab', IN='aaaaaaaaaaaa')
+        def check(header):
+            (self.profile / 'c1_full.tsv').write_text(header)
+            return subprocess.run(['bash', '-c', f'die() {{ exit 1; }}\n{line}\n'], env=env, capture_output=True, text=True).returncode
+        self.assertEqual(check('# chain b-0123456789ab inputs aaaaaaaaaaaa\n'), 0)
+        self.assertEqual(check('# chain b-0123456789ab inputs aaaaaaaaaaaa 2026-11-01T21:36:26+00:00\n'), 0)
+        self.assertNotEqual(check('# chain b-0123456789ab inputs aaaaaaaaaaaa0\n'), 0)
+        self.assertNotEqual(check('# chain b-0123456789ab inputs bbbbbbbbbbbb\n'), 0)
 
 
 if __name__ == '__main__': unittest.main()

@@ -1,7 +1,6 @@
 // nn::account: durable local profiles, process-local open sessions, and the native user selector.
 // Online accounts remain unavailable. DM_NICK names user 1 (default Player).
 #include "hle.h"
-#include <stdatomic.h>
 #include "front.h"
 #include "account_users.h"
 
@@ -20,9 +19,31 @@ static pthread_mutex_t g_account_lock = PTHREAD_MUTEX_INITIALIZER;
 static account_session *g_account_sessions;
 static uint64_t g_account_token = UINT64_C(0x5553455200000000);
 static int g_last_user;
+static unsigned g_pushed_users;   // bitmask snapshotted by PushOpenUsers for the next program (oe::ExecuteProgram)
+static int g_open_popped;         // incoming DM_OPEN_USERS handoff is consumed at most once per process
 static unsigned opened_users(void) {   // g_account_lock held
     unsigned mask = 0;
     for (account_session *s = g_account_sessions; s; s = s->next) mask |= 1u << s->user;
+    return mask;
+}
+static unsigned parse_open_users(const char *text) {
+    if (!text || !*text) return 0;
+    unsigned mask = 0;
+    for (const char *p = text; *p; p++) {
+        unsigned d;
+        if (*p >= '0' && *p <= '9') d = (unsigned)(*p - '0');
+        else if (*p >= 'a' && *p <= 'f') d = (unsigned)(*p - 'a' + 10);
+        else if (*p >= 'A' && *p <= 'F') d = (unsigned)(*p - 'A' + 10);
+        else return 0;
+        mask = (mask << 4) | d;
+        if (mask >= (1u << DM_USERS)) return 0;
+    }
+    return mask;
+}
+unsigned dm_account_pushed_users(void) {
+    pthread_mutex_lock(&g_account_lock);
+    unsigned mask = g_pushed_users;
+    pthread_mutex_unlock(&g_account_lock);
     return mask;
 }
 static int list_users(Uid *out, int max, unsigned mask) {
@@ -96,19 +117,30 @@ static Result show_selector(Uid *out, const void *settings, int creator) {
 HLE_FORCE("_ZN2nn7account16ShowUserSelectorEPNS0_3UidERKNS0_21UserSelectionSettingsE", "native user choice, respecting excluded UIDs and skip settings", Result, h_acc_ShowSel, Uid *out, const void *settings) {
     DM_APPLET("user selector"); return show_selector(out, settings, 0);
 }
-// A HOME launch has no inherited users (Mario falls back to TryOpenPreselectedUser). A program handoff (DM_PREV_PROGRAM is the previous program's index) hands over
-// the launch user once, with a session of its own: MGS4 calls GetUserId on the first handle without checking the count.
-// shortcut: only the launch user is handed over; serialize PushOpenUsers's open sessions across the handoff when a game hands over another user.
-static _Atomic int g_users_popped;
-HLE_FORCE("_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi", "users inherited from the previous program: the launch user, once", void, h_acc_PopOpen, int *n, UserHandle *out, int max) {
-    *n = 0;
-    const char *prev = getenv("DM_PREV_PROGRAM");
-    if (!prev || !*prev || max <= 0 || !out) return;
-    char *end; errno = 0; long index = strtol(prev, &end, 10);
-    if (errno || *end || index < 0 || index > 15 || atomic_exchange(&g_users_popped, 1)) return;
-    if (open_user(&out[0], &k_uid) == RES_OK) *n = 1;
+// Open users handed over by the previous program through oe::ExecuteProgram (DM_OPEN_USERS).
+// PopOpenUsers consumes the handoff once and opens fresh sessions in this process (never copying
+// tokens from the previous process). PushOpenUsers snapshots open users in memory; oe::ExecuteProgram
+// emits DM_OPEN_USERS into the next process's environment without mutating this process's environ.
+HLE_FORCE("_ZN2nn7account12PopOpenUsersEPiPNS0_10UserHandleEi", "consume users handed over by the previous program", void, h_acc_PopOpen, int *n, UserHandle *out, int max) {
+    unsigned mask = 0;
+    pthread_mutex_lock(&g_account_lock);
+    if (!g_open_popped) {
+        g_open_popped = 1;
+        mask = parse_open_users(getenv("DM_OPEN_USERS"));
+    }
+    pthread_mutex_unlock(&g_account_lock);
+    int count = 0;
+    for (int i = 0; out && i < DM_USERS && count < max; i++) if (mask & (1u << i)) {
+        Uid uid = user_uid(i);
+        if (open_user(out + count, &uid) == RES_OK) count++;
+    }
+    if (n) *n = count;
 }
-HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "the launch user is inherited through the program handoff (PopOpenUsers)", void, h_acc_PushOpen, void) {}
+HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "snapshot current open users for the next program", void, h_acc_PushOpen, void) {
+    pthread_mutex_lock(&g_account_lock);
+    g_pushed_users = opened_users();
+    pthread_mutex_unlock(&g_account_lock);
+}
 HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) { return open_user(h, &k_uid) == RES_OK; }
 // SDK 6 uses the Result; newer SDKs ignore it. Preserve that shared ABI.
 HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user", Result, h_acc_OpenPre, UserHandle *h) { return open_user(h, &k_uid); }
@@ -127,7 +159,9 @@ HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "DM_NICK for
 }
 
 // ---------- Online accounts: cut ----------
-HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "network service account, out of scope; cut: always unavailable", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return RES_FAIL; }
+// The host has only local accounts. Return the result of cancelling the SDK account applet,
+// ResultCancelledByUser (2124-0001). See "The network account check is cancelled offline" in docs/reference/services.md.
+HLE_FORCE("_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE", "offline network account check returns applet cancellation", Result, h_acc_EnsureNsa, const UserHandle *h) { (void)h; return RES_ACC_CANCELED; }
 HLE_FORCE("_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE", "network service account, out of scope; cut", Result, h_acc_GetNsaId, void *id, const UserHandle *h) { (void)id; (void)h; return RES_FAIL; }
 HLE_FORCE("_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandleE", "network service account token, out of scope; cut", Result, h_acc_LoadTok, uint64_t *n, char *buf, uint64_t sz, const UserHandle *h) {
     (void)buf; (void)sz; (void)h; if (n) *n = 0; return RES_FAIL;

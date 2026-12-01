@@ -4,6 +4,7 @@
 # A NUP holds the same packages as a dump folder (scripts/pack_dump.py): the base game, updates by version and DLC by title ID, each an exefs/ and romfs/ tree, its files stored raw or as one zstd
 # frame each, with a SHA-256 per file. Its files are not encrypted, so it needs no keys. Unlike a dump it may carry control data in each package's meta block: the NACP and the icon. Its name,
 # publisher and display version records are labels the packer typed (Hyrule Warriors: Age of Imprisonment's says "HWAoI"), not the console's: without a NACP the name comes from the profile.
+# The build script can use a numeric display version label from the selected package after checking control data and the profile.
 # A container may hold no base game, in two forms that mean the same: no base record, with standalone_update on every update (SPEC §3.1.2), or a base record with no files (title ID 0), as packers
 # leave when an update holds the whole game (Pokemon Pokopia's v655360). The title ID is then the program ID of the code present, there is no version 0, and the selected update needs its own ExeFS
 # and RomFS, taken as the whole game. The flag does not promise that (the spec says such an update needs a matching base elsewhere), and nothing in a container can prove it, so the scripts say so
@@ -11,7 +12,7 @@
 # Writes, under the build folder (<folder of the .nup>/<title ID>_build unless --work-dir names another):
 #   extract/v<version>/ExeFS/   the version's code modules
 #   extract/v<version>/RomFS.img   its RomFS as one image (dm/tools/romfs_image.py), written straight from the container: the RomFS is never unpacked into loose files
-#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG icon by its content)
+#   extract/v<version>/control.nacp, icon.jpg   the package's NACP and its icon, when it carries them (sips reads a PNG icon by its content); an update without an icon has its base game's
 #   extract/v<version>/romfs_programs/<index>.img   for an application of several programs (a Switch 2 Edition of a Switch 1 game), the RomFS of each program not packed, which the
 #                                       packed one mounts by program index (nn::fs::MountRom(name, index, ...), hle_fs.c); --program picks the program, default the highest index
 #   aoc/<index>.img   each DLC's RomFS (index = DLC title ID − the NACP's AddOnContentBaseId, else − base title ID − 0x1000), the host's DM_AOC_DIR
@@ -19,11 +20,13 @@
 # Every file read is checked against its SHA-256. A repeat run keeps code modules whose content is the same and an image made from the same container tree by the same packer,
 # or, after a packer update, an image whose bytes check against the container's hashes.
 # Needs the zstd module: compression.zstd (Python 3.14+) or backports.zstd, as the NSP script.
-# Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR]   (exit 1 on error)
-import argparse, hashlib, mmap, os, shutil, struct, sys
+# --verify checks every file in the container against its size and SHA-256 and writes nothing: the check a build makes as it extracts, done in one read pass,
+# so a damaged container is reported before a build rather than partway through.
+# Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR] [--verify]   (exit 1 on error)
+import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
-import romfs_image
+import nacp as _nacp, npdm as _npdm, romfs_image
 try: from compression import zstd
 except ImportError:
     try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
@@ -43,7 +46,9 @@ NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON = 0, 1, 2
 KINDS = ('base', 'update', 'addon', 'addon_update', 'system')
 STANDALONE = 1   # package flags bit 0: an update in a container without a base
-T_NACP, T_ICON, T_LICONS = 2, 3, 10
+T_NACP, T_ICON, T_DISPLAY, T_BUILD_ID, T_LICONS = 2, 3, 4, 7, 10   # SPEC §5's numbers
+NACP_SIZE = 0x4000   # every NACP's size: a record of another size is something else
+SHIFTED = 'its meta block uses type numbers one too low (upstream nup PR #20). Reading each record one type up'
 ARTIFACTS = romfs_image.ARTIFACTS   # dump-tool files a producer may have kept (SPEC §6.3): not game files
 NO_BASE = 'no base game in this NUP: its update is taken as the whole game (if the game then stops on missing files, the update holds only what changed: pack a NUP with the base game)'
 
@@ -54,23 +59,72 @@ class Package:
         self.title_id, self.root, self.exefs, self.romfs, self.version, self.kind, self.flags, r1, r2, self.meta_off, self.meta_size = rec
         if self.kind >= len(KINDS): raise Error(f'{nup.path}: package {index} of unknown kind {self.kind}')
         if r1 or r2 or self.flags & ~STANDALONE: raise Error(f'{nup.path}: package {index} has reserved fields or flags set')
+        self._meta_reported = False
         self.name = f'{nup.path.name} ({KINDS[self.kind]}' + (f' {self.version}' if self.kind == UPDATE else f' {self.title_id:016X}' if self.kind == ADDON else '') + ')'   # what pick_nsps prints
 
-    def meta(self):   # {TLV type: payload}
-        out, b = {}, self.nup.mm[self.meta_off:self.meta_off + self.meta_size] if self.meta_size else b''
+    def meta(self, *, say=None):
+        """First payload per TLV type, in SPEC §5 numbering, with wrong-size NACP records omitted."""
+        recs = {}
+        b = self.nup.mm[self.meta_off:self.meta_off + self.meta_size] if self.meta_size else b''
         p = 0
         while p + TLV.size <= len(b):
             t, _, n = TLV.unpack_from(b, p); p += TLV.size
             if p + n > len(b): raise Error(f'{self.nup.path}: package {self.index}: meta record {t:#x} runs past its block')
-            out.setdefault(t, bytes(b[p:p + n])); p += n
-        return out
+            recs.setdefault(t, b[p:p + n]); p += n
+        shifted, marked = shifted_meta(recs)
+        if shifted:
+            recs = {t + 1: v for t, v in recs.items()}
+        bad_size = None
+        if (control := recs.get(T_NACP)) is not None and len(control) != NACP_SIZE:
+            bad_size = len(control)
+            del recs[T_NACP]
+        if say is not None and not self._meta_reported:
+            if shifted:
+                say(f'{self.name}: {SHIFTED}')
+            elif marked:
+                say(f'{self.name}: its meta block has a shift marker, but its NACP or icon uses SPEC §5 numbering. The block is read as it is')
+            if bad_size is not None:
+                say(f'{self.name}: its NACP record is {bad_size:,} bytes, not {NACP_SIZE:,} (0x4000): it is not a NACP, left out')
+            self._meta_reported = True
+        return recs
+
+
+def image(v): return v is not None and (v[:2] == b'\xff\xd8' or v[:4] == b'\x89PNG')   # a JPEG's start of image, or PNG's signature
+
+
+def nacp_like(v):
+    if v is None or len(v) != NACP_SIZE or image(v):
+        return False
+    if not v.startswith(b'META'):
+        return True
+    # An uncompressed NACP title can start with META too. Check the NPDM's ACI0.
+    try:
+        program_id(v, 'NUP metadata')
+    except Error:
+        return True
+    return False
+
+
+def shifted_meta(recs):
+    """Detect metadata written by nup PR #20, which started the TLV enum at 0 instead of 1.
+
+    Prefer NACP and image evidence. Fall back to the markers from upstream PR #32:
+    type 0 or a type 7 whose length differs from the 32-byte SPEC build ID.
+    Return whether to shift, and whether the content overruled a shift marker.
+    """
+    build_id = recs.get(T_BUILD_ID)
+    rule = 0 in recs or (build_id is not None and len(build_id) != 32)
+    for test, at in ((nacp_like, T_NACP), (image, T_ICON)):
+        low, spec = test(recs.get(at - 1)), test(recs.get(at))
+        if low != spec: return low, rule and not low
+    return rule, False
 
 
 class Nup:
     """A validated NUP (SPEC §6.1): the superblock, the TOC's SHA-256, every record's bounds. File content is checked against its SHA-256 as it is read"""
     def __init__(self, path):
         self.path = Path(path)
-        self.application, self.aoc_base, self.siblings = None, None, {}   # scan's: the application, its add-on content base ID, the other programs
+        self.application, self.aoc_base, self.siblings, self.multi_program = None, None, {}, False   # scan's: the application, its add-on content base ID, the other programs, whether same-family multi-program
         with open(self.path, 'rb') as f:   # the map keeps its own descriptor
             try: self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError: raise Error(f'{self.path}: empty file') from None
@@ -154,32 +208,45 @@ class Nup:
     def tree_bytes(self, d):   # the uncompressed size of everything under folder d
         return sum(self.files[i][1] if not isdir else self.tree_bytes(i) for _, isdir, i in self.children(d))
 
+    READ_CHUNK = 4 << 20
+    DECODE_CHUNK = 1 << 20
+
     def copy(self, i, out):
         """File i's content to out (anything with write), streamed and checked against its size and SHA-256; returns its size"""
         name, size, sha, eoff, esz, codec = self.files[i]
-        h, n, view = hashlib.sha256(), 0, memoryview(self.mm)
+        h, n = hashlib.sha256(), 0
+        def bad():
+            raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
         def put(b):
             nonlocal n
+            if not b: return
+            if n + len(b) > size: bad()
             h.update(b); out.write(b); n += len(b)
-        if codec == 0:
-            for p in range(eoff, eoff + esz, 8 << 20): put(view[p:min(p + (8 << 20), eoff + esz)])
-        elif size:
-            if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
-            d = zstd.ZstdDecompressor()
-            try:
-                for p in range(eoff, eoff + esz, 4 << 20):
-                    put(d.decompress(view[p:min(p + (4 << 20), eoff + esz)]))
-                    if n > size: break
-            except zstd.ZstdError as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
-            if not d.eof: n = -1
-        view.release()
-        if n != size or h.digest() != sha: raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
+        with memoryview(self.mm) as view:
+            if codec == 0:
+                for p in range(eoff, eoff + esz, 8 << 20):
+                    with view[p:min(p + (8 << 20), eoff + esz)] as chunk:
+                        put(chunk)
+            elif size:
+                if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
+                d = zstd.ZstdDecompressor()
+                end = eoff + esz
+                try:
+                    for p in range(eoff, end, self.READ_CHUNK):
+                        if d.eof: bad()
+                        step_end = min(p + self.READ_CHUNK, end)
+                        with view[p:step_end] as chunk:
+                            put(d.decompress(chunk, max_length=self.DECODE_CHUNK))
+                        while not d.eof and not d.needs_input:
+                            put(d.decompress(b'', max_length=self.DECODE_CHUNK))
+                        if d.eof and (d.unused_data or step_end < end): bad()
+                except (zstd.ZstdError, EOFError) as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
+                if not d.eof: bad()
+        if n != size or h.digest() != sha: bad()
         return n
 
     def read(self, i):
-        class Buf(bytearray):
-            write = bytearray.extend
-        b = Buf(); self.copy(i, b); return bytes(b)
+        b = io.BytesIO(); self.copy(i, b); return b.getvalue()
 
     def head(self, i, n=32):   # file i's first n bytes (fewer for a shorter file), for a survey's RomFS manifest; not checked against the SHA-256, which covers the whole file
         name, size, sha, eoff, esz, codec = self.files[i]
@@ -194,11 +261,26 @@ class Nup:
         return out[:n]
 
 
+class Sink:
+    """copy()'s out when the content is only checked: it keeps nothing"""
+    def write(self, b): return len(b)
+
+
+def verify(n, say=print):
+    """Every file against its size and SHA-256, writing nothing (--verify). Reports each damaged file and goes on, so one pass lists them all; returns how many."""
+    if zstd is None and any(f[5] for f in n.files):
+        raise Error('checking a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
+    sink, bad = Sink(), 0
+    for i in range(len(n.files)):
+        try: n.copy(i, sink)
+        except Error as e: say(f'[RED] {e}'); bad += 1
+        if (i + 1) % 50000 == 0: say(f'  {i + 1:,} of {len(n.files):,} files checked, {bad} damaged')
+    return bad
+
+
 def program_id(npdm, where):   # the ACI0 program ID of an NPDM
-    if npdm[:4] != b'META': raise Error(f'{where}: not an NPDM')
-    off, size = struct.unpack_from('<II', npdm, 0x70)
-    if npdm[off:off + 4] != b'ACI0' or size < 0x18: raise Error(f'{where}: no ACI0 section')
-    return struct.unpack_from('<Q', npdm, off + 0x10)[0]
+    try: return _npdm.program_id(npdm)
+    except _npdm.Error as e: raise Error(f'{where}: {e}') from None
 
 
 def is_nup(path):
@@ -207,14 +289,12 @@ def is_nup(path):
     except OSError: return False
 
 
-NACP_AOC_BASE, NACP_SAVE_OWNER = 0x3070, 0x3078   # ApplicationControlProperty: AddOnContentBaseId, SaveDataOwnerId (the application's ID)
+NACP_AOC_BASE = _nacp.NACP_AOC_BASE   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
 
 
 def nacp_ids(k):   # (application ID, add-on content base ID) from the package's NACP; None for each it does not give
-    b = k.meta().get(T_NACP, b'')
-    if len(b) < NACP_SAVE_OWNER + 8: return None, None
-    aoc, owner = struct.unpack_from('<QQ', b, NACP_AOC_BASE)
-    return owner or None, aoc or None
+    b = k.meta().get(T_NACP)
+    return _nacp.ids_data(b) if b is not None else (None, None)
 
 
 def scan(n, program=None):
@@ -256,10 +336,11 @@ def scan(n, program=None):
             if not k.version: raise Error(f'{n.path}: an update of version 0')
             vers[k.version] = k
         layout[pid & 0xFFF] = (pid, own_bases[0] if own_bases else None, vers)
-    if program is None: program = max(layout)
+    multi_program = len(layout) > 1 and all((pid & ~0xFFF) == owner[pid] for pid in progs)
+    if program is None: program = min(layout) if multi_program else max(layout)
     if program not in layout: raise Error(f'{n.path}: no program {program}; it holds ' + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(layout.items())))
     app, base, vers = layout.pop(program)
-    n.application, n.siblings = owner[app], layout
+    n.application, n.siblings, n.multi_program = owner[app], layout, multi_program
     newest = [vers[v] for v in sorted(vers, reverse=True)] + ([base] if base else []) + [k for _, b, vs in layout.values() for k in [*vs.values(), *([b] if b else [])]]
     n.aoc_base = next((a for k in newest if (a := nacp_ids(k)[1]) is not None), n.application + 0x1000)
     dlc = {}
@@ -274,7 +355,9 @@ def scan(n, program=None):
 
 def sibling_romfs(n, k):
     """{program index: RomFS folder} of the other programs of the application (scan's n.siblings) at the version package k runs: each one's newest update of no higher version, else its
-    base (an update without romfs/ uses its base's). On Horizon the programs of an application are patched together, and a program mounts another's RomFS by its index"""
+    base (an update without romfs/ uses its base's). On Horizon the programs of an application are patched together, and a program mounts another's RomFS by its index. Same-family
+    multi-program collections pack each program as its own executable instead of copying every other program's RomFS beside each one."""
+    if getattr(n, 'multi_program', False): return {}
     out = {}
     for idx, (_, sbase, svers) in sorted(n.siblings.items()):
         u = max((v for v in svers if v <= k.version), default=None)
@@ -386,16 +469,31 @@ def pick(tags, code):   # the record for a language code: the exact tag, then it
     return tags.get(code) or tags.get(code.split('-')[0])
 
 
+def display_label(k):
+    """The selected package's numeric display label, bounded to the console's 15 version bytes."""
+    raw = k.meta().get(T_DISPLAY, b'')
+    if raw == f'v{k.version}'.encode('ascii'): return ''   # a package version tag, e.g. v131072
+    label = raw.removeprefix(b'v')
+    return label.decode('ascii') if len(label) <= 15 and re.fullmatch(rb'[0-9]+(?:\.[0-9]+){0,2}', label) else ''
+
+
 def app_package(n):   # the record that holds application metadata when no base game is there (SPEC §5.1): a base record with no files, as packers attach it there, else the first package
     return next((k for k in n.packages if k.kind == BASE), n.packages[0])
 
 
-def control(k, out, fallback=None):   # the package's control data beside its ExeFS; what it lacks comes from fallback
-    meta = fallback.meta() if fallback is not None else {}
-    meta.update(k.meta())
-    nacp_bytes = meta.get(T_NACP)
+def icon_of(meta):   # a package's icon among its records: the icon, else the American English one of its localized icons, else the first of them
     icons = localized(meta.get(T_LICONS, b''))
-    icon = meta.get(T_ICON) or pick(icons, 'en-US') or next(iter(icons.values()), None)
+    return meta.get(T_ICON) or pick(icons, 'en-US') or next(iter(icons.values()), None)
+
+
+def control(k, out, fallback=None, base=None, *, say=print):
+    """The package's control data beside its ExeFS; what it lacks comes from fallback. An update without an icon takes its base game's (base): the NSP script reads the base game's
+    control data in the folder the base is extracted to alone, and a build that packs only the update makes none (The Legend of Zelda: Ocarina of Time v131072: the app had no icon).
+    The NACP stays the package's own: its display version and languages are that version's"""
+    meta = fallback.meta(say=say) if fallback is not None and fallback is not k else {}
+    meta.update(k.meta(say=say))
+    nacp_bytes = meta.get(T_NACP)
+    icon = icon_of(meta) or (icon_of(base.meta(say=say)) if base is not None and base is not k else None)
     for name, data in (('control.nacp', nacp_bytes), ('icon.jpg', icon)):
         if data: (out / name).write_bytes(data)
         else: (out / name).unlink(missing_ok=True)
@@ -410,25 +508,35 @@ def romfs_of(k, base):   # the RomFS folder a version runs with: its own, or the
 PROGRAMS = 'romfs_programs'   # beside a version's RomFS.img: <index>.img, the RomFS of each other program of the application (the host's MountRom by program index, hle_fs.c)
 
 
-def pack_version(n, k, base, app, out, say=print, step=lambda s: None):
+def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
+    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+    else: path.unlink(missing_ok=True)
+
+
+def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
     """One version (the base package, or an update package) → out/ExeFS, out/RomFS.img and its control data, and out/romfs_programs/<index>.img for each other program of the
-    application (sibling_romfs); returns how pack() got this program's image"""
+    application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say."""
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
+    _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
     how = pack(n, d, out / 'RomFS.img', say, step)
     others = {f'{idx}.img': sd for idx, sd in sibling_romfs(n, k).items()}
     progs = out / PROGRAMS
-    if progs.is_dir():
-        for f in progs.iterdir():
-            if not any(f.name == w or f.name.startswith(w + '.') for w in others): f.unlink()   # an image and the files beside it (its stamp, the NSP script's format check)
-        if not others: progs.rmdir()
     for name, sd in others.items():
         say(f'program {name.removesuffix(".img")} of the application ({n.siblings[int(name.removesuffix(".img"))][0]:016X}): its RomFS → {PROGRAMS}/{name}')
         pack(n, sd, progs / name, say, step)
-    control(k, out, app_package(n) if base is None else None)
+    control(k, out, app_package(n) if base is None else None, base, say=say if note is None else note)
+    _remove_entry(out / 'html')
+    _remove_entry(out / 'html.key')
+    if not others:
+        _remove_entry(progs)
+    elif progs.is_dir() and not progs.is_symlink():
+        keep = {entry for w in others for entry in (w, w + '.inputs.json', w + '.formats')}
+        for f in progs.iterdir():
+            if f.name not in keep: _remove_entry(f)
     return how
 
 
@@ -447,10 +555,18 @@ def main():
     ap.add_argument('--version', type=int, help='the update version to pack (default: the newest in the container; 0 = the base game)')
     ap.add_argument('--program', type=int, help='a NUP holding several programs of one application (a Switch 2 Edition of a Switch 1 game): the index of the one to pack (default: the highest)')
     ap.add_argument('--work-dir', type=Path, help='the build folder (default: <folder of the .nup>/<title ID>_build)')
+    ap.add_argument('--verify', action='store_true', help='check every file in the container against its size and SHA-256, write nothing, and list the damaged ones (exit 1 if any)')
     a = ap.parse_args()
     path = a.nup.resolve()
     try:
         with Nup(path) as n:
+            if a.verify:
+                say = lambda s: print(s, flush=True)
+                say(f'{path.name}: {len(n.files):,} files, {sum(f[1] for f in n.files) / 2**30:.2f} GB')
+                bad = verify(n, say)
+                if bad: sys.exit(f'[RED] {bad} of {len(n.files):,} files are damaged')
+                say(f'all {len(n.files):,} files match their size and SHA-256')
+                return
             app, base, vers, dlc = scan(n, a.program)
             ver = a.version if a.version is not None else max(vers, default=0)
             if ver and ver not in vers: raise Error(f'no update {ver} in {path.name} (have: {", ".join(map(str, sorted(vers))) or "none"})')

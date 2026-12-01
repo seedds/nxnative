@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
@@ -44,6 +45,29 @@ def legacy_pak(path, key, files):
     data += aes_encrypt(key, bytes(index))
     data += struct.pack('<BIIQQ', 1, uepak.PAK_MAGIC, 4, ioff, len(index)) + bytes(20)
     path.write_bytes(bytes(data))
+
+
+class InlineShaderZlib(unittest.TestCase):
+    def test_shader_header_can_follow_multiple_input_chunks(self):
+        code = ss.GFX_MAGIC + bytes(0x7c)
+        control = bytearray(0x880)
+        control[:4] = uepak.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        struct.pack_into('<I', control, 0x704, len(code))
+        record = b'LSLGSV' + struct.pack('<I', len(code)) + code + struct.pack('<I', len(control)) + control
+        stream = zlib.compress(record)
+        # Non-final empty stored blocks delay the first output past the probe's first chunk.
+        stream = stream[:2] + b'\x00\x00\x00\xff\xff' * 70 + stream[2:]
+        package = struct.pack('<I', len(stream)) + stream
+        out = []
+        ss.ue_inline_shaders(package, '/Game.pak#M', out)
+        self.assertEqual(out, [('/Game.pak#M#UE4', 'vs', bytes(control), code)])
+
+    def test_matching_header_requires_a_stream_that_fills_its_declared_span(self):
+        stream = zlib.compress(b'LSLG') + b'trailing bytes'
+        out = []
+        ss.ue_inline_shaders(struct.pack('<I', len(stream)) + stream, '/Game.pak#M', out)
+        self.assertEqual(out, [])
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'CommonCrypto')

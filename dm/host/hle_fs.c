@@ -22,7 +22,11 @@
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
 #define RES_PATH_EXISTS    0x402u      // fs module 2, description 2
+#define RES_TARGET_LOCKED  0xE02u      // fs module 2, description 7: ResultTargetLocked
 #define RES_RENAME_OTHER_FS 0x2F2402u  // fs module 2, description 6034: ResultRenameToOtherFileSystem
+#define RES_INVALID_SIZE      0x2F5C02u // fs module 2, description 6062: ResultInvalidSize
+#define RES_EXT_SIZE_TOO_LARGE 0x2F6402u // fs module 2, description 6066: ResultExtensionSizeTooLarge
+#define RES_EXT_SIZE_INVALID  0x2F6602u // fs module 2, description 6067: ResultExtensionSizeInvalid
 enum { MODE_READ = 1, MODE_WRITE = 2, MODE_APPEND = 4 };
 enum { ENT_DIR = 0, ENT_FILE = 1 };
 enum { DIRMODE_DIR = 1, DIRMODE_FILE = 2 };
@@ -50,16 +54,17 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 typedef struct {
     char name[32]; char dir[1024]; char overlay[4096]; char commit[1024];
     romfs_img *img;                  // non-NULL: dir is a RomFS image file
-    int ro;
-    int aoc;                         // add-on content: Unmount releases the name (mount_aoc)
-    int released;                    // an add-on content entry after its Unmount: kept for open handles and a later mount of its image, matched by no name (mnt_is)
+    int ro, immutable;
+    int releasable;                  // save data, add-on content and cache storage release their names at Unmount
+    int released;                    // a releasable entry after its Unmount: kept for open handles and a later mount of its target, matched by no name (mnt_is)
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
+    _Atomic uint64_t work_gen;       // bumped when rollback swaps out the working tree, invalidating prior writable handles
     _Atomic uint64_t first_write_ns;
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
 static int g_nmnt;
-// Whether entry m is mounted under the n-byte name s; a released entry (aoc_release) is under none
+// Whether entry m is mounted under the n-byte name s; a released entry (host_unmount) is under none
 static int mnt_is(const mount_t *m, const char *s, size_t n) { return !m->released && strlen(m->name) == n && !strncmp(m->name, s, n); }
 static int mnt_named(const mount_t *m, const char *name) { return mnt_is(m, name, strlen(name)); }
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -68,6 +73,7 @@ static void path_unlock(pthread_mutex_t **m) { pthread_mutex_unlock(*m); }
 #define PATH_LOCK() pthread_mutex_t *path_guard __attribute__((cleanup(path_unlock))) = &g_path_lock; pthread_mutex_lock(path_guard)
 static uint8_t g_fmode[65536];              // fd → open mode
 static _Atomic uint16_t g_ftxn[65536];       // fd → 1-based canonical transaction index, or 0
+static _Atomic uint64_t g_fgen[65536];       // fd → txn_root work_gen captured at open
 static _Atomic int g_save_writes;           // number of writes on the save mount (shared by the injection point and the commit log)
 static pthread_once_t g_save_test_once = PTHREAD_ONCE_INIT;
 static int g_save_kill_n, g_save_fail_n, g_save_fail_e;
@@ -98,9 +104,36 @@ static void save_poison(int e) { // Test helper: poison the first mounted transa
 }
 // The default weak implementation only logs (Mac); the iOS front end provides a strong implementation of the same name that shows a native alert. Called on the game thread, the front end switches to the main thread itself
 __attribute__((weak)) void front_save_failed(int err) { LOG("front_save_failed(errno=%d): no front end attached (default weak implementation)", err); }
-// DM_FSLOG=<file>: each ReadFile logs one TSV line "seconds since boot\tguest path\toffset\tlength\tguest buffer address" (which bytes boot read, for offline reverse lookup against the manifest)
-static FILE *g_fslog; static char *g_fdpath[4096]; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
-static void fslog_init(void) { static int done; if (done) return; done = 1; const char *e = getenv("DM_FSLOG"); if (e && !(g_fslog = fopen(e, "w"))) die("cannot open DM_FSLOG %s", e); if (g_fslog) setvbuf(g_fslog, NULL, _IOLBF, 0); }   // line-buffered: runs end at the time-limit alarm or a crash, which never flush stdio
+// DM_FSLOG=<file>: each ReadFile logs one TSV line "seconds since boot\tguest path\toffset\tlength\tguest buffer address" (which bytes boot read, for offline reverse lookup against the manifest).
+// The path is the one the file was opened by: a host file's per descriptor (g_fdpath), a packed RomFS image entry's per mount and entry (g_imgpath, one array per mount at its first
+// logged open), as an image handle is no descriptor. Every open of an image entry is the same handle, so an entry open twice at once under two spellings logs the latest one.
+// The first open of either kind opens the log, as a game may read its RomFS before it opens any host file
+static FILE *g_fslog; static char *g_fdpath[4096]; static char **g_imgpath[MAX_MOUNT]; static _Atomic int g_fslog_ready; static pthread_mutex_t g_fslog_lock = PTHREAD_MUTEX_INITIALIZER;
+static void fslog_init(void) {   // under the lock: another thread's first open waits until the log is open, and its path is noted in it
+    if (atomic_load_explicit(&g_fslog_ready, memory_order_acquire)) return;
+    pthread_mutex_lock(&g_fslog_lock);
+    if (!atomic_load_explicit(&g_fslog_ready, memory_order_relaxed)) {
+        const char *e = getenv("DM_FSLOG"); if (e && !(g_fslog = fopen(e, "w"))) die("cannot open DM_FSLOG %s", e);
+        if (g_fslog) setvbuf(g_fslog, NULL, _IOLBF, 0);   // line-buffered: runs end at the time-limit alarm or a crash, which never flush stdio
+        atomic_store_explicit(&g_fslog_ready, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&g_fslog_lock);
+}
+static void fslog_open(uint64_t h, const char *path) {   // h: the host handle (FH_IN form), a descriptor or an image entry
+    fslog_init(); if (!g_fslog) return;
+    pthread_mutex_lock(&g_fslog_lock);
+    char **slot = NULL;
+    if (IMG_H(h)) { int mi = IMG_M(h);
+        if (!g_imgpath[mi]) g_imgpath[mi] = calloc(g_mnt[mi].img->n, sizeof *g_imgpath[mi]);
+        if (g_imgpath[mi]) slot = &g_imgpath[mi][IMG_K(h)];
+    } else if (h < 4096) slot = &g_fdpath[h];
+    if (slot && (!*slot || strcmp(*slot, path))) { free(*slot); *slot = strdup(path); }
+    pthread_mutex_unlock(&g_fslog_lock);
+}
+static const char *fslog_path(uint64_t h) {   // under g_fslog_lock
+    const char *p = IMG_H(h) ? (g_imgpath[IMG_M(h)] ? g_imgpath[IMG_M(h)][IMG_K(h)] : NULL) : h < 4096 ? g_fdpath[h] : NULL;
+    return p ? p : "?";
+}
 
 static const char *envdir(const char *var, const char *rel, char *buf, size_t n) {
     const char *v = getenv(var);
@@ -162,6 +195,7 @@ static const char *fwd_slashes(const char *p, char *buf, size_t n) {
     buf[i] = 0; return buf;
 }
 static int norm_rest(const char *rest, char *out, size_t n);
+static const char *normalize_rest(const char *rest, char *out, size_t n);
 static int rom_overlay_path(const mount_t *m, const char *rest, char *out, size_t n);
 // A path on an image mount: returns 1 with the mount in *mi and the entry in *k (-1 with errno set when there is none); 0 for a path on any other mount, or one an overlay folder (DM_ROMFS_OVERLAY) has, which then opens as a host file
 static int img_path(const char *p, int *mi, int64_t *k) {
@@ -170,116 +204,132 @@ static int img_path(const char *p, int *mi, int64_t *k) {
     for (int i = 0; i < g_nmnt; i++) {
         if (!mnt_is(&g_mnt[i], p, ln)) continue;
         if (!g_mnt[i].img) return 0;
-        char normed[1024]; const char *rest = c + 1; *mi = i;
-        if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) { *k = -1; return 1; } rest = normed; }
+        char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed); *mi = i;
+        if (!rest) { *k = -1; return 1; }
         char ov[1024]; if (g_mnt[i].overlay[0] && rom_overlay_path(&g_mnt[i], rest, ov, sizeof ov)) return 0;
         *k = img_find(g_mnt[i].img, rest); return 1;
     }
     return 0;
 }
 static void save_old_names(const char *from, const char *to);
-static Result mount_ex(const char *name, const char *dir, int ro, int txn) {
+static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable) {
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nmnt; i++)
-        if (mnt_named(&g_mnt[i], name)) {
-            // Repeating the same mount is harmless, but a different account's
-            // save under this name must not silently resolve to the old account.
-            const char *backing = g_mnt[i].commit[0] ? g_mnt[i].commit : g_mnt[i].dir;
-            Result r = !strcmp(backing, dir) && g_mnt[i].ro == ro ? RES_OK : RES_PATH_EXISTS;
+    int back = -1, root = -1;
+    for (int i = 0; i < g_nmnt; i++) {
+        const mount_t *m = &g_mnt[i];
+        const char *backing = m->commit[0] ? m->commit : m->dir;
+        if (mnt_named(m, name)) {
+            // Repeating the same mount is harmless, but a different target
+            // under this name must not silently resolve to the old mount.
+            Result r = !strcmp(backing, dir) && m->ro == ro && m->immutable == immutable ? RES_OK : RES_PATH_EXISTS;
             pthread_mutex_unlock(&g_lock); return r;
         }
-    if (g_nmnt >= MAX_MOUNT) die("mount table full");
-    strlcpy(g_mnt[g_nmnt].name, name, sizeof g_mnt[0].name);
-    g_mnt[g_nmnt].ro = ro; g_mnt[g_nmnt].aoc = 0; g_mnt[g_nmnt].released = 0; g_mnt[g_nmnt].overlay[0] = 0; g_mnt[g_nmnt].commit[0] = 0;
-    g_mnt[g_nmnt].txn_root = -1;
-    atomic_store(&g_mnt[g_nmnt].poison, 0);
-    atomic_store(&g_mnt[g_nmnt].first_write_ns, 0);
+        if (strcmp(backing, dir)) continue;
+        if (txn && !m->released && m->txn_root >= 0) root = m->txn_root;
+        if (!releasable || !m->releasable || !m->released) continue;
+        if (txn) {
+            // Reuse released save entries. Read-only save entries hold no image or transaction handle.
+            if (m->txn_root >= 0 && (back < 0 || i == m->txn_root)) back = i;
+            else if (back < 0 && m->ro && !m->immutable) back = i;
+        } else if (m->txn_root < 0 && m->ro == ro && m->immutable == immutable) back = i;
+    }
+    if (!txn && back >= 0) {
+        strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name);
+        g_mnt[back].released = 0;
+        pthread_mutex_unlock(&g_lock);
+        if (!ro) mkdir(dir, 0755);
+        LOG("fs mount %s: → %s (%sthe entry it had before its unmount)", name, dir, ro ? "read-only, " : "");
+        return RES_OK;
+    }
+    if (back < 0 && g_nmnt >= MAX_MOUNT) die("mount table full");
+    int slot = back >= 0 ? back : g_nmnt++;
+    mount_t *m = &g_mnt[slot];
+    strlcpy(m->name, name, sizeof m->name);
+    m->ro = ro; m->immutable = immutable; m->releasable = releasable; m->released = 0; m->overlay[0] = 0;
     const char *overlay = !strcmp(name, "rom") ? getenv("DM_ROMFS_OVERLAY") : NULL;
-    if (overlay) strlcpy(g_mnt[g_nmnt].overlay, overlay, sizeof g_mnt[0].overlay);
+    if (overlay) strlcpy(m->overlay, overlay, sizeof m->overlay);
     // The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only -- saves still read, every write fails, commits are no-ops, the committed version is untouched, and the front end is told
     // (each of these three failures used to call die: with the phone's storage full the game exited as soon as it mounted its saves)
-    int txn_err = 0, k = 0;
-    while (txn && k < g_nmnt && strcmp(g_mnt[k].commit, dir)) k++;
-    if (txn && k < g_nmnt) {   // a second name for a save already mounted (account and device save data are one host save): it shares that transaction, whose pending writes a new clone would drop
-        strlcpy(g_mnt[g_nmnt].commit, g_mnt[k].commit, sizeof g_mnt[0].commit); strlcpy(g_mnt[g_nmnt].dir, g_mnt[k].dir, sizeof g_mnt[0].dir);
-        g_mnt[g_nmnt].txn_root = g_mnt[k].txn_root;
+    int txn_err = 0;
+    if (root >= 0) {   // a second writable name shares the live transaction, including its pending writes
+        if (slot != root) { strlcpy(m->commit, g_mnt[root].commit, sizeof m->commit); strlcpy(m->dir, g_mnt[root].dir, sizeof m->dir); }
+        m->txn_root = root;
     } else if (txn) {
+        m->commit[0] = 0; m->txn_root = -1;
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
         mkdir(dir, 0755);
-        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's clone takes (dm_fs_clone_committed)
+        save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's snapshot takes (dm_fs_snapshot_committed)
         const char *why = NULL;
         if (!access(work, F_OK) && rm_tree(work)) why = "cannot clear the work directory left over from last time";
         else if (!access(neu, F_OK) && rm_tree(neu)) why = "cannot clear the .new left over from last time";
         else if (dm_fs_test_fail("mountclone") || clonefile(dir, work, 0))   // ENOTSUP: HFS+ and exFAT can neither clone nor swap directories (RENAME_SWAP), so no transaction can work on them
             why = errno == ENOTSUP ? "the save folder's filesystem cannot clone directories (save transactions need APFS: set DM_SAVE to a folder on an APFS volume)" : "cloning the work directory failed";
-        if (why) { txn_err = errno ? errno : EIO; g_mnt[g_nmnt].ro = 1; strlcpy(g_mnt[g_nmnt].dir, dir, sizeof g_mnt[0].dir);
+        if (why) { txn_err = errno ? errno : EIO; m->ro = 1; m->immutable = 0; strlcpy(m->dir, dir, sizeof m->dir);
             LOG("[RED] save transaction: %s (%s, errno=%d) -- mounting the committed directory %s read-only instead: saves cannot be written this session, the committed version is unchanged", why, work, txn_err, dir); }
         else {
-            strlcpy(g_mnt[g_nmnt].commit, dir, sizeof g_mnt[0].commit);
-            g_mnt[g_nmnt].txn_root = g_nmnt;
-            atomic_store(&g_mnt[g_nmnt].poison, 0);
-            atomic_store(&g_mnt[g_nmnt].first_write_ns, 0);
-            strlcpy(g_mnt[g_nmnt].dir, work, sizeof g_mnt[0].dir); }
-    } else strlcpy(g_mnt[g_nmnt].dir, dir, sizeof g_mnt[0].dir);
-    g_mnt[g_nmnt].img = NULL;
+            strlcpy(m->commit, dir, sizeof m->commit);
+            m->txn_root = slot;
+            atomic_store(&m->poison, 0);
+            atomic_fetch_add(&m->work_gen, 1);
+            atomic_store(&m->first_write_ns, 0);
+            strlcpy(m->dir, work, sizeof m->dir); }
+    } else { m->commit[0] = 0; m->txn_root = -1; strlcpy(m->dir, dir, sizeof m->dir); }
+    m->img = NULL;
     struct stat ist;
     if (ro && !txn) {   // game files: a RomFS folder, or a RomFS image file in its place
         // A path that is neither is a stale or mistyped one (an old run command still naming the RomFS folder a rebuild replaced with RomFS.img): stop here, not at the game's
         // first failed read (Echoes of Wisdom crashed 0.3 s after nnMain, GitHub issue #615). Add-on content and system data check their own paths before they mount
         if (stat(dir, &ist) || !(S_ISDIR(ist.st_mode) || S_ISREG(ist.st_mode)))
             die("the game files %s (%s:) are missing: neither a folder nor a RomFS image (the rom mount is DM_ROMFS, or $DM_ROOT/romfs when DM_ROMFS is unset)", dir, name);
-        if (S_ISREG(ist.st_mode) && !(g_mnt[g_nmnt].img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
+        if (S_ISREG(ist.st_mode) && !(m->img = img_open(dir))) die("the game files %s are not a complete RomFS image", dir);
     }
-    g_nmnt++;
     pthread_mutex_unlock(&g_lock);
     if (txn_err) front_save_failed(txn_err);
     if (!ro && !txn) mkdir(dir, 0755);
-    LOG("fs mount %s: → %s%s%s", name, txn ? g_mnt[g_nmnt - 1].dir : dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", g_mnt[g_nmnt - 1].overlay[0] ? " (overlay first)" : "");
+    LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
     return RES_OK;
 }
-static Result mount(const char *name, const char *dir, int ro) { return mount_ex(name, dir, ro, 0); }
+static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0); }
+static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro); }
 
-// Add-on content under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the add-on it names: Pokémon Friends'
-// AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it. The host's table keeps its entries, as an open
-// image file names its entry by index (IMG_HANDLE): Unmount marks an add-on's entry released (aoc_release; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same image takes that entry back,
-// so cycling through the add-ons does not grow the table. A name still in use keeps its target, as mount_ex does for every mount.
-static Result mount_aoc(const char *name, const char *dir) {
+// Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
+// AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
+// storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file names its entry by index (IMG_HANDLE): Unmount
+// marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
+// entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
+static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro); }
+// Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
+// 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
+static int host_unmount(const char *name) {
+    char released_dir[sizeof g_mnt[0].dir] = "";
+    int found = 0;
     {
         PATH_LOCK(); pthread_mutex_lock(&g_lock);
-        int back = -1;
-        for (int i = 0; i < g_nmnt; i++) {
-            if (mnt_named(&g_mnt[i], name)) { pthread_mutex_unlock(&g_lock); return RES_OK; }
-            if (g_mnt[i].released && !strcmp(g_mnt[i].dir, dir)) back = i;
-        }
-        if (back >= 0) {
-            strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name); g_mnt[back].released = 0;
-            pthread_mutex_unlock(&g_lock);
-            LOG("fs mount %s: → %s (read-only, the entry it had before its unmount)", name, dir);
-            return RES_OK;
-        }
+        for (int i = 0; i < g_nmnt; i++)
+            if (mnt_named(&g_mnt[i], name)) {
+                found = 1;
+                if (g_mnt[i].releasable) {
+                    g_mnt[i].released = 1;
+                    strlcpy(released_dir, g_mnt[i].dir, sizeof released_dir);
+                    int txn = g_mnt[i].txn_root;
+                    if (txn >= 0) {
+                        int j = 0;
+                        while (j < g_nmnt && (g_mnt[j].released || g_mnt[j].txn_root != txn)) j++;
+                        if (j == g_nmnt) {
+                            // The next writable mount clones the committed save. Old writable handles cannot touch that transaction.
+                            pthread_rwlock_wrlock(&g_txn_lock[txn]);
+                            atomic_fetch_add(&g_mnt[txn].work_gen, 1);
+                            pthread_rwlock_unlock(&g_txn_lock[txn]);
+                        }
+                    }
+                }
+                break;
+            }
         pthread_mutex_unlock(&g_lock);
     }
-    Result r = mount(name, dir, 1);   // mount_ex logs it
-    if (r == RES_OK) {
-        PATH_LOCK(); pthread_mutex_lock(&g_lock);
-        for (int i = g_nmnt - 1; i >= 0; i--) if (mnt_named(&g_mnt[i], name)) { g_mnt[i].aoc = 1; break; }
-        pthread_mutex_unlock(&g_lock);
-    }
-    return r;
-}
-// Unmount of an add-on content mount: the name is released, the entry and its image stay (a handle left open still reads the image it opened). 1 if the name was one
-static int aoc_release(const char *name) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    for (int i = 0; i < g_nmnt; i++)
-        if (g_mnt[i].aoc && mnt_named(&g_mnt[i], name)) {
-            g_mnt[i].released = 1;
-            pthread_mutex_unlock(&g_lock);
-            LOG("fs unmount %s: add-on content released (%s)", name, g_mnt[i].dir);
-            return 1;
-        }
-    pthread_mutex_unlock(&g_lock);
-    return 0;
+    if (released_dir[0]) LOG("fs unmount %s: released (%s)", name, released_dir);
+    return found;
 }
 
 // APFS is case-insensitive by default, Horizon paths are case-sensitive: every component is looked up exactly by guest name.
@@ -303,8 +353,9 @@ static struct dirent *dir_next(DIR *d) {
     do { errno = 0; e = readdir(d); } while (e && (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")));
     return e;
 }
-// Name index of the directories of read-only mounts (RomFS, a save that fell back to read-only): guest name → physical name, sorted by guest name. The mount table is resident and a read-only mount does not change for the whole process,
-// so each directory's index is built once at its first lookup and stays valid. The entry-by-entry comparison below calls getxattr on every entry of the parent directory for each path component:
+// Name index of the directories of immutable read-only mounts (RomFS, add-on content, system data): guest name → physical name, sorted by guest name.
+// The mount table is resident and an immutable mount does not change for the whole process, whereas read-only save mounts can see sibling commits and scan live.
+// The entry-by-entry comparison below calls getxattr on every entry of the parent directory for each path component:
 // Engage's voice bank directories have 38,000 entries, and walking the whole RomFS at boot (9,680 directories) took about 17 s of black screen on the Mac and longer on the phone;
 // in play every audio file Wwise opened also took tens of milliseconds, all while holding the global path lock. Callers all hold PATH_LOCK (like host_path_ex), so the index takes no lock of its own.
 typedef struct { const char *guest, *phys; } name_ent;
@@ -340,8 +391,8 @@ static const dir_index *dir_index_get(const char *dir) {
     x->hash = h; x->n = n; x->pool = pool; x->next = *slot; *slot = x;
     return x;
 }
-static int path_component(char *parent, size_t n, const char *name, int create, int ro) {
-    if (ro && !create) {
+static int path_component(char *parent, size_t n, const char *name, int create, int immutable) {
+    if (immutable && !create) {
         const dir_index *x = dir_index_get(parent);
         if (x) {
             name_ent key = {name, NULL}; const name_ent *hit = bsearch(&key, x->e, x->n, sizeof *x->e, name_ent_cmp);
@@ -427,6 +478,12 @@ static int norm_rest(const char *rest, char *out, size_t n) {
     }
     return 1;
 }
+// Normalize a forward-slash guest path suffix after ':': returns rest unchanged when it has no dot components, out when normalized, or NULL with errno set on error.
+static const char *normalize_rest(const char *rest, char *out, size_t n) {
+    if (!strstr(rest, "/.") && strcmp(rest, ".") && strcmp(rest, "..") && strncmp(rest, "./", 2) && strncmp(rest, "../", 3))
+        return rest;
+    return norm_rest(rest, out, n) ? out : NULL;
+}
 // create only allows the last component to not exist yet; intermediate directories still need an exact match.
 static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create) {
     char fwd[1024]; p = fwd_slashes(p, fwd, sizeof fwd); const char *c = strchr(p, ':');
@@ -435,8 +492,8 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
     for (int i = 0; i < g_nmnt; i++) {
         if (!mnt_is(&g_mnt[i], p, ln)) continue;
         if (ro) *ro = g_mnt[i].ro;
-        char normed[1024]; const char *rest = c + 1;
-        if (strstr(rest, "/.")) { if (!norm_rest(rest, normed, sizeof normed)) return 0; rest = normed; }   // only paths with "." components are normalized; the rest walk component by component as before
+        char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed);
+        if (!rest) return 0;
         if (g_mnt[i].overlay[0] && !create) return rom_overlay_path(&g_mnt[i], rest, out, n);
         strlcpy(out, g_mnt[i].dir, n);
         while (*rest) {
@@ -448,7 +505,7 @@ static int host_path_ex(const char *p, char *out, size_t n, int *ro, int create)
             memcpy(part, rest, k); part[k] = 0;
             if (!strcmp(part, "..")) { errno = ENOENT; return 0; }
             const char *next = end; while (*next == '/') next++;
-            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].ro)) return 0;
+            if (strcmp(part, ".") && !path_component(out, n, part, create && !*next, g_mnt[i].immutable)) return 0;
             rest = end;
         }
         return 1;
@@ -536,13 +593,20 @@ static Result save_path_error(const char *op, const char *path) {
     if (!fs_guest_error(e)) save_poison_path(path, e);
     errno = e; return err_res(op, path);
 }
+// Cap repeated read-only write errors: a save manager retrying failed writes in a tight loop (e.g. after ENOSPC or non-APFS fallback) can otherwise flood the log
+static _Atomic uint64_t g_ro_write_logs;
+static void log_ro_write(const char *path) {
+    uint64_t k = atomic_fetch_add(&g_ro_write_logs, 1);
+    if (k < 8) LOG("fs write to a read-only mount: %s", path);
+    else if (k == 8) LOG("fs write to a read-only mount: %s (suppressing further messages)", path);
+}
 // Name resolution shares one lock with create/rename/enumerate, aliases and xattr are published to the guest together.
 #define HP_ACCESS(path, create, mutating) PATH_LOCK(); char hp[1024]; int ro = 0; if (!host_path_ex(path, hp, sizeof hp, &ro, create)) return (mutating) ? save_path_error("path", path) : err_res("path", path)
 #define HP_EX(path, create) HP_ACCESS(path, create, 0)
 #define HP(path) HP_EX(path, 0)
-#define RW() if (ro) { LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW() if (ro) { log_ro_write(hp); return RES_FAIL; }
 // Create directory / create file: if the target exists, answer "already exists" as a writable mount would -- that is the only failure the game understands (the original save storage never fails to write); with a generic failure it carries on with a null handle
-#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; LOG("fs write to a read-only mount: %s", hp); return RES_FAIL; }
+#define RW_CREATE() if (ro) { if (!access(hp, F_OK)) return RES_PATH_EXISTS; log_ro_write(hp); return RES_FAIL; }
 
 // ---------- Mount ----------
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
@@ -614,7 +678,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
         return RES_TARGET_NOT_FOUND;
     }
-    return mount_aoc(name, dir);
+    return mount_releasable(name, dir, 1);
 }
 // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
 // RomFS files, mounted read-only. Without it, the two Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
@@ -824,35 +888,211 @@ HLE_FORCE("_ZN2nn2fs18CreateCacheStorageEill", "fsp-srv; cache storage → host 
     cache_size_put(index, size, journal); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKci", "fsp-srv; cache storage → host directory", Result, h_fs_MountCache, const char *name, int index) {
-    char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount(name, b, 0);
+    char b[1100]; cache_dir(index, b, sizeof b); mkdir(b, 0755); return mount_releasable(name, b, 0);
 }
 HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes the host directory", Result, h_fs_DeleteCache, int index) {
     char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); unlink(cache_size_path(index, b, sizeof b)); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
-// Save data size (Monster Hunter Rise, SDK 11): the save directory has no size of its own, so it reports 256 MB of data and journal, more than a game asks for; extending succeeds without doing anything
-HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save data size: 256 MB data + 256 MB journal", Result, h_fs_SaveSize, int64_t *size, int64_t *journal, const void *uid) {
-    (void)uid; if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
+// PR #2846's stable per-user paths. Unknown UIDs never fall back to player 1.
+// Additional users are local: the current cloud-sync format holds only the
+// primary account and device save. Each directory has its own existing transaction.
+static int user_save_dir(char *dd, size_t cap, const char *save, int user) {
+    size_t n = strlen(save); while (n > 1 && save[n - 1] == '/') n--;
+    if (!n || n >= cap) return -1;
+    memcpy(dd, save, n); dd[n] = 0;
+    if (user > 0) {
+        int len = snprintf(dd + n, cap - n, "_user%d", user + 1);
+        if (len < 0 || (size_t)len >= cap - n) return -1;
+    }
+    return 0;
 }
-// The largest save data the game may extend to (Octopath Traveler 0, SDK 19: Unreal's save system asks before its first save, about 13 minutes in; the SDK's version read the fsp-srv
-// object the host never made, SIGSEGV at GetSaveDataSizeMax+0xbc), the size of a cache storage and the free space of a mount: the same 256 MB the save data size reports, more than a game asks for
-HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size: 256 MB data + 256 MB journal", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
-    if (size) *size = 256 << 20; if (journal) *journal = 256 << 20; return RES_OK;
+// Default fallback when neither an ExtendSaveData record nor control.nacp names a save size:
+// 256 MB data and 16 MB journal (not equal: games such as Little Busters! Converted Edition compute
+// usable save space as size - journal, which evaluated to 0 MB when both were 256 MB).
+#define SAVE_FALLBACK_SIZE    ((int64_t)(256 << 20))
+#define SAVE_FALLBACK_JOURNAL ((int64_t)(16 << 20))
+#define SAVE_EXT_UNIT         ((int64_t)(1 << 20))   // nn::fs::SaveDataExtensionUnitSize (1 MiB)
+static int nacp_size_pair(off_t off, int64_t *size, int64_t *journal) {
+    int64_t c[2] = {0, 0}; char p[1100];
+    int r = dm_control_read(off, c, sizeof c, p, sizeof p);
+    if (r == -2) LOG("[RED] control data: %s is too short", p);
+    if (r || c[0] <= 0 || c[1] < 0) return -1;
+    *size = c[0]; *journal = c[1]; return 0;
+}
+// Maximum save size declared by control.nacp (0x3148/0x3150 account, 0x3158/0x3160 device).
+// Returns 1 for an explicit max (clamped >= base so a partial NACP never puts max below base),
+// 0 for the base NACP size when max is 0 (non-extendable beyond base), or -1 when NACP declares neither.
+static int save_size_nacp_max(int device, int64_t *size, int64_t *journal) {
+    int64_t bs = 0, bj = 0, ms = 0, mj = 0;
+    int have_base = !nacp_size_pair(device ? 0x3090 : 0x3080, &bs, &bj);
+    int have_max = !nacp_size_pair(device ? 0x3158 : 0x3148, &ms, &mj);
+    if (!have_base && !have_max) return -1;
+    if (have_max) {
+        *size = have_base && bs > ms ? bs : ms;
+        *journal = have_base && bj > mj ? bj : mj;
+        return 1;
+    }
+    *size = bs; *journal = bj;
+    return 0;
+}
+// Effective maximum save size shared by GetSaveDataSizeMax and ExtendSaveData/ExtendDeviceSaveData:
+// explicit NACP max (clamped >= base), else NACP base, else fallback 256 MB / 16 MB.
+static void save_size_max_limit(int device, int64_t *size, int64_t *journal, const char **from) {
+    int m = save_size_nacp_max(device, size, journal);
+    if (m < 0) {
+        *size = SAVE_FALLBACK_SIZE;
+        *journal = SAVE_FALLBACK_JOURNAL;
+    }
+    if (from) *from = m == 1 ? "the control data's max"
+                    : m == 0 ? "the control data's base size"
+                             : "no control data: 256 MB / 16 MB";
+}
+static int save_size_path(char *out, size_t cap, int device, int user) {
+    const char *d = getenv("DM_SAVE");
+    if (!d || !*d) return -1;
+    char dd[1024];
+    if (user_save_dir(dd, sizeof dd, d, device ? 0 : user)) return -1;
+    int len = snprintf(out, cap, "%s%s.size", dd, device ? "_device" : "");
+    return len < 0 || (size_t)len >= cap ? -1 : 0;
+}
+static int save_size_read_locked(const char *p, int64_t *size, int64_t *journal) {
+    FILE *f = fopen(p, "r");
+    long long s = 0, j = 0; char extra = 0;
+    int ok = f && fscanf(f, "%lld %lld %c", &s, &j, &extra) == 2 && s > 0 && j >= 0 && !ferror(f);
+    if (f) fclose(f);
+    if (!ok) return -1;
+    *size = (int64_t)s; *journal = (int64_t)j; return 0;
+}
+static int save_size_put_locked(const char *p, int device, int64_t size, int64_t journal) {
+    char t[1200];
+    if (snprintf(t, sizeof t, "%s.tmp", p) >= (int)sizeof t) {
+        LOG("[RED] fs %s save: size record path is too long (%s)", device ? "device" : "account", p);
+        return -1;
+    }
+    FILE *f = fopen(t, "w"); int bad = 0, err = 0;
+    if (!f || fprintf(f, "%lld %lld\n", (long long)size, (long long)journal) < 0 || fflush(f) || fsync(fileno(f))) {
+        bad = 1; err = errno;
+    }
+    if (f && fclose(f) && !bad) { bad = 1; err = errno; }
+    if (!bad && rename(t, p)) { bad = 1; err = errno; }
+    if (bad) {
+        LOG("[RED] fs %s save: cannot record its size in %s (%s)", device ? "device" : "account", p, strerror(err));
+        unlink(t);
+        return -1;
+    }
+    return 0;
+}
+// Current save size under g_lock: at least control.nacp's base (or fallback 256 MB / 16 MB),
+// grown monotonically by any valid .size record beside DM_SAVE.
+static void save_size_current_locked(const char *p, int device, int64_t *size, int64_t *journal, const char **from) {
+    int64_t bs = 0, bj = 0, rs = 0, rj = 0;
+    int have_base = !nacp_size_pair(device ? 0x3090 : 0x3080, &bs, &bj);
+    if (!have_base) { bs = SAVE_FALLBACK_SIZE; bj = SAVE_FALLBACK_JOURNAL; }
+    int have_rec = p && !save_size_read_locked(p, &rs, &rj);
+    if (have_rec && (rs > bs || rj > bj || (rs == bs && rj == bj))) {
+        *size = rs > bs ? rs : bs;
+        *journal = rj > bj ? rj : bj;
+        if (from) *from = "its record";
+    } else {
+        *size = bs; *journal = bj;
+        if (from) *from = have_base ? "the control data" : "no record and no control data: 256 MB / 16 MB";
+    }
+}
+static Result save_size_get(int64_t *size, int64_t *journal, int device, int user) {
+    char p[1100]; const char *path = save_size_path(p, sizeof p, device, user) ? NULL : p;
+    int64_t s = 0, j = 0; const char *from = NULL;
+    pthread_mutex_lock(&g_lock);
+    save_size_current_locked(path, device, &s, &j, &from);
+    pthread_mutex_unlock(&g_lock);
+    if (size) *size = s;
+    if (journal) *journal = j;
+    LOG("fs %s save data size: %lld bytes, journal %lld (%s)", device ? "device" : "account", (long long)s, (long long)j, from);
+    return RES_OK;
+}
+// Follows Horizon's ExtendApplicationSaveData + ExtendSaveDataIfNeeded:
+// enforces the same limit GetSaveDataSizeMax reports (NACP max, else NACP base, else 256 MB / 16 MB)
+// on any growing dimension (ResultExtensionSizeTooLarge) while grandfathering already-recorded oversized
+// capacity as monotonic no-ops, grows monotonically per dimension without shrinking (so e.g. journal=0
+// keeps the current journal), requires 1 MiB alignment on each growing dimension (ResultExtensionSizeInvalid),
+// and fails if persisting the record fails.
+static Result save_size_extend(int device, int user, int64_t size, int64_t journal) {
+    if (size < 0 || journal < 0) return RES_INVALID_SIZE;
+    const char *d = getenv("DM_SAVE");
+    char lock_base[1024], p[1100];
+    if (!d || !*d || user_save_dir(lock_base, sizeof lock_base, d, device ? 0 : user) || save_size_path(p, sizeof p, device, user)) {
+        LOG("[RED] fs extend %s save data: DM_SAVE is unset or too long, cannot record size", device ? "device" : "account");
+        return RES_FAIL;
+    }
+    uint64_t lock_tok = 0;
+    int lr = save_store_acquire_temp(lock_base, &lock_tok);
+    if (lr == SS_LOCK_BUSY) {
+        LOG("[RED] fs extend %s save data: save %s is in use by another process", device ? "device" : "account", lock_base);
+        return RES_TARGET_LOCKED;
+    }
+    if (lr != SS_LOCK_OK) {
+        LOG("[RED] fs extend %s save data: cannot lock %s (errno=%d)", device ? "device" : "account", lock_base, errno);
+        return RES_FAIL;
+    }
+    int64_t max_s = 0, max_j = 0;
+    save_size_max_limit(device, &max_s, &max_j, NULL);
+    pthread_mutex_lock(&g_lock);
+    int64_t cur_s = 0, cur_j = 0;
+    save_size_current_locked(p, device, &cur_s, &cur_j, NULL);
+    if (size <= cur_s && journal <= cur_j) {
+        pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
+        LOG("fs extend %s save data to %lld bytes (journal %lld): already %lld / %lld",
+            device ? "device" : "account", (long long)size, (long long)journal, (long long)cur_s, (long long)cur_j);
+        return RES_OK;
+    }
+    if ((size > cur_s && size > max_s) || (journal > cur_j && journal > max_j)) {
+        pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
+        LOG("fs extend %s save data (%lld bytes, journal %lld) exceeds max (%lld, %lld)",
+            device ? "device" : "account", (long long)size, (long long)journal, (long long)max_s, (long long)max_j);
+        return RES_EXT_SIZE_TOO_LARGE;
+    }
+    if ((size > cur_s && size % SAVE_EXT_UNIT) || (journal > cur_j && journal % SAVE_EXT_UNIT)) {
+        pthread_mutex_unlock(&g_lock);
+        save_store_release(lock_tok);
+        LOG("fs extend %s save data to %lld bytes (journal %lld): not aligned to 1 MiB",
+            device ? "device" : "account", (long long)size, (long long)journal);
+        return RES_EXT_SIZE_INVALID;
+    }
+    int64_t new_s = size > cur_s ? size : cur_s;
+    int64_t new_j = journal > cur_j ? journal : cur_j;
+    int bad = save_size_put_locked(p, device, new_s, new_j);
+    pthread_mutex_unlock(&g_lock);
+    save_store_release(lock_tok);
+    if (bad) return RES_FAIL;
+    if (device || user == 0) save_sync_committed();
+    LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
+    return RES_OK;
+}
+// Save data size (Monster Hunter Rise, SDK 11; Little Busters! Converted Edition, SDK 8): an extended size recorded by ExtendSaveData, else the application's control data
+// (UserAccountSaveDataSize / UserAccountSaveDataJournalSize, s64 at 0x3080 / 0x3088), else 256 MB data + 16 MB journal
+HLE_FORCE("_ZN2nn2fs15GetSaveDataSizeEPlS1_RKNS_7account3UidE", "fsp-srv; save data size from ExtendSaveData record or control.nacp", Result, h_fs_SaveSize, int64_t *size, int64_t *journal, const void *uid) {
+    int user = dm_account_user(uid);
+    if (user < 0) return RES_TARGET_NOT_FOUND;
+    return save_size_get(size, journal, 0, user);
+}
+// The largest account save data the game may extend to (Octopath Traveler 0, SDK 19: Unreal's save system asks before its first save, about 13 minutes in; the SDK's version read the
+// fsp-srv object the host never made, SIGSEGV at GetSaveDataSizeMax+0xbc): UserAccountSaveDataSizeMax / JournalSizeMax (s64 at 0x3148 / 0x3150, clamped >= base), else
+// UserAccountSaveDataSize / JournalSize (0x3080 / 0x3088) when the title declares no separate max, else 256 MB data + 16 MB journal
+HLE_FORCE("_ZN2nn2fs18GetSaveDataSizeMaxEPlS1_", "fsp-srv; largest save data size from control.nacp", Result, h_fs_SaveSizeMax, int64_t *size, int64_t *journal) {
+    int64_t s = 0, j = 0; const char *from = NULL;
+    save_size_max_limit(0, &s, &j, &from);
+    if (size) *size = s;
+    if (journal) *journal = j;
+    LOG("fs save data size max: %lld bytes, journal %lld (%s)", (long long)s, (long long)j, from);
+    return RES_OK;
 }
 // The application's control data (control.nacp: nn::ns::ApplicationControlProperty, 0x4000 bytes, little-endian), which Horizon serves the SDK from the installed title: DM_CONTROL_NACP, else
 // control.nacp beside the RomFS (the NSP script's extraction folder <version>/{RomFS,control.nacp}, the Mac app's Resources). 0 = len bytes read at off
 static int control_read(off_t off, void *out, size_t len) {
-    char p[1100], b[1024]; const char *e = getenv("DM_CONTROL_NACP");
-    if (e && *e) snprintf(p, sizeof p, "%s", e);
-    else {
-        snprintf(p, sizeof p, "%s", envdir("DM_ROMFS", "romfs", b, sizeof b));
-        size_t k = strlen(p); while (k > 1 && p[k - 1] == '/') p[--k] = 0;
-        char *sl = strrchr(p, '/'); if (sl) sl[1] = 0; else p[0] = 0;
-        strlcat(p, "control.nacp", sizeof p);
-    }
-    int fd = open(p, O_RDONLY); ssize_t r = fd < 0 ? -1 : pread(fd, out, len, off);
-    if (fd >= 0) close(fd);
-    if (r != (ssize_t)len) { LOG("[RED] control data: %s %s", p, fd < 0 ? "is missing" : "is too short"); return -1; }
+    char p[1100]; int r = dm_control_read(off, out, len, p, sizeof p);
+    if (r) { LOG("[RED] control data: %s %s", p, r == -1 ? "is missing" : "is too short"); return -1; }
     return 0;
 }
 // The cache storage limits the application declares: CacheStorageDataAndJournalSizeMax (s64 at 0x3180) and CacheStorageIndexMax (u16 at 0x3188). Without the SDK's service the call read a null
@@ -883,13 +1123,22 @@ HLE_FORCE("_ZN2nn2fs19GetCacheStorageSizeEPlS1_i", "fsp-srv; cache storage size:
 HLE_FORCE("_ZN2nn2fs16GetFreeSpaceSizeEPlPKc", "fsp-srv; free space of a mount: 256 MB (the host directory has no size limit of its own)", Result, h_fs_FreeSpace, int64_t *out, const char *path) {
     (void)path; if (out) *out = 256 << 20; return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: the host directory has no size limit", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) {
-    (void)uid; LOG("fs extend save data to %lld bytes (journal %lld): nothing to do", (long long)size, (long long)journal); return RES_OK;
+HLE_FORCE("_ZN2nn2fs14ExtendSaveDataERKNS_7account3UidEll", "fsp-srv; extend save data: record the new size beside DM_SAVE", Result, h_fs_ExtendSave, const void *uid, int64_t size, int64_t journal) {
+    int user = dm_account_user(uid);
+    if (user < 0) return RES_TARGET_NOT_FOUND;
+    return save_size_extend(0, user, size, journal);
 }
 HLE_FORCE("_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE", "fsp-srv; the save directory is created at mount time", Result, h_fs_EnsureSave, const void *uid) { (void)uid; return RES_OK; }
+// An ApplicationId of 0 is the Horizon/SDK sentinel for the calling application, not another program:
+// resolve 0 to this profile's program ID in both save-data calls that take an ApplicationId; any other
+// non-zero ID still names another program's save data (the host has none)
+static uint64_t save_app_self(uint64_t app) { return app ? app : DM_GAME_PROGRAM_ID; }
 // Another application's save data (Tears of the Kingdom asks by application ID and would mount it read-only): the host keeps only this game's own save, which exists once mounted
-HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; only this game's own save data exists", int, h_fs_SaveExisting, uint64_t app, const void *uid) {
-    return app == DM_GAME_PROGRAM_ID && dm_account_user(uid) >= 0;
+HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; only this game's own save data exists (ApplicationId 0 is the calling application)", int, h_fs_SaveExisting, uint64_t app, const void *uid) {
+    return save_app_self(app) == DM_GAME_PROGRAM_ID && dm_account_user(uid) >= 0;
+}
+HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this game's own save data exists for registered users (returns bool)", int, h_fs_SaveExists, const void *uid) {
+    return h_fs_SaveExisting(DM_GAME_PROGRAM_ID, uid);
 }
 // A read-only mount of an application's save data. Another program's: the host has none. This game's own: its committed account save, read-only, as Horizon mounts the save
 // data of that application and user (IsSaveDataExisting above says it exists, and on the console the system creates it at the first launch). Nintendo Switch Sports Resort mounts
@@ -899,36 +1148,36 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingENS_13ApplicationIdERKNS_7account3UidE",
 // The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
-static void save_sync_or_stop(const char *dd) {
-    if (save_sync_mount(dd, DM_GAME_ID)) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
-}
-// PR #2846's stable per-user paths. Unknown UIDs never fall back to player 1.
-// Additional users are local: the current cloud-sync format holds only the
-// primary account and device save. Each directory has its own existing transaction.
-static int user_save_dir(char *dd, size_t cap, const char *save, int user) {
-    size_t n = strlen(save); while (n > 1 && save[n - 1] == '/') n--;
-    if (!n || n >= cap) return -1;
-    memcpy(dd, save, n); dd[n] = 0;
-    if (user > 0) {
-        int len = snprintf(dd + n, cap - n, "_user%d", user + 1);
-        if (len < 0 || (size_t)len >= cap - n) return -1;
+static Result save_sync_or_stop(const char *dd) {
+    int r = save_sync_mount(dd, DM_GAME_ID);
+    if (r == SS_LOCK_BUSY) {
+        LOG("[RED] save %s is in use by another process: not mounted", dd);
+        return RES_TARGET_LOCKED;
     }
-    return 0;
+    if (r < 0) die("this game's save %s is not whole after a pull of the cloud's save that could not be undone: not mounted (the [save-sync] lines above say where this device's save is kept; the next start tries again)", dd);
+    return RES_OK;
 }
 static Result mount_own_save_ro(const char *name, int user) {
     const char *d = getenv("DM_SAVE");
-    if (!d || !*d) { LOG("[RED] fs read-only mount of this game's save data %s: DM_SAVE is not set, answered as no save data", name); return 0x7d402u; }   // fs ResultTargetNotFound
+    if (!d || !*d) { LOG("[RED] fs read-only mount of this game's save data %s: DM_SAVE is not set, answered as no save data", name); return RES_TARGET_NOT_FOUND; }
     char dd[1024]; if (user_save_dir(dd, sizeof dd, d, user)) return RES_FAIL;
-    if (!user) save_sync_or_stop(dd);   // sync the primary account before reading its committed save
     // A first launch has no committed save yet: an empty one, as the console's new save data. The folder is checked here, since mount_ex would stop on a missing one as on missing game files
     struct stat st;
-    if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return 0x7d402u; }
-    if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return 0x7d402u; }
+    if (!stat(dd, &st) && !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs read-only mount of this game's save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs read-only mount of this game's save data %s: cannot lock save %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
+    if (!user) {
+        Result sr = save_sync_or_stop(dd);   // sync the primary account before reading its committed save
+        if (sr != RES_OK) return sr;
+    }
+    if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
+    if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
     return mount_ex(name, dd, 1, 0);
 }
-HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; this game's own save data read-only (the committed save); another program's: none", Result, h_fs_MountSaveRO, const char *name, uint64_t app, const void *uid) { dm_thread_service_request();
+HLE_FORCE("_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE", "fsp-srv; this game's own save data read-only (the committed save; ApplicationId 0 is the calling application); another program's: none", Result, h_fs_MountSaveRO, const char *name, uint64_t app, const void *uid) { dm_thread_service_request();
     int user = dm_account_user(uid);
-    if (app == DM_GAME_PROGRAM_ID) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
+    if (save_app_self(app) == DM_GAME_PROGRAM_ID) return user >= 0 ? mount_own_save_ro(name, user) : 0x7d402u;
     LOG("[RED] fs read-only mount of another program's save data %s: program %016llx, the host has none", name, (unsigned long long)app); return 0x7d402u;   // fs ResultTargetNotFound
 }
 const char *dm_save_title(void) { return DM_GAME_ID; }   // save_sync.h: the iPhone launcher names the cloud file with it before the game runs
@@ -940,7 +1189,13 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each regis
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; if (user_save_dir(dd, sizeof dd, d, user)) return RES_FAIL;
-    if (!user) save_sync_or_stop(dd);   // sync the primary account before cloning its work directory
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
+    if (!user) {
+        Result sr = save_sync_or_stop(dd);   // sync the primary account before cloning its work directory
+        if (sr != RES_OK) return sr;
+    }
     return mount_ex(name, dd, 0, 1);
 }
 // Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
@@ -953,22 +1208,37 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
     const char *d = getenv("DM_SAVE");
     if (!d) die("DM_SAVE is not set: point it at a writable copy of a save directory");
     char dd[1024]; strlcpy(dd, d, sizeof dd); size_t L = strlen(dd); while (L > 1 && dd[L - 1] == '/') dd[--L] = 0;
-    save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
-    strlcat(dd, "_device", sizeof dd);
+    int lr = save_store_acquire(dd);
+    if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount device save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
+    if (lr != SS_LOCK_OK) { LOG("[RED] fs mount device save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
+    Result sr = save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
+    if (sr != RES_OK) return sr;
+    if (strlcat(dd, "_device", sizeof dd) >= sizeof dd) return RES_FAIL;
     return mount_ex(name, dd, 0, 1);
 }
-HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size: 256 MB data + 256 MB journal", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return h_fs_SaveSize(size, journal, NULL); }
-HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: the host directory has no size limit", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return h_fs_ExtendSave(NULL, size, journal); }
+HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }
+HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, 0, size, journal); }
 // The restore flag marks save data the system restored from a backup (cloud save data backup), which a game may check once and then clear with the commit option below; the host never restores
 HLE_FORCE("_ZN2nn2fs22GetSaveDataRestoreFlagEPbPKc", "fsp-srv; save data restored from a backup: never", Result, h_fs_RestoreFlag, uint8_t *out, const char *name) { (void)name; *out = 0; return RES_OK; }
 static _Atomic uint64_t g_save_commits;   // number of successful commits (used by the front end when going to background to wait for "the game's current save has been committed")
 uint64_t dm_fs_commit_count(void) { return atomic_load(&g_save_commits); }
-// The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, so the clone taken under them is one whole committed version
-int dm_fs_clone_committed(const char *dir, const char *to) {
-    PATH_LOCK(); pthread_mutex_lock(&g_lock);
-    int r = clonefile(dir, to, 0) ? -1 : 0, e = errno;
-    pthread_mutex_unlock(&g_lock);
-    errno = e; return r;
+// The cloud sender's copy of a committed save (save_sync.c): a Commit holds both locks for its clone and swap, and ExtendSaveData holds g_lock,
+// so checking and cloning both save directories and both .size records under one lock acquisition produces one consistent committed snapshot.
+int dm_fs_snapshot_committed(const char *save, const char *snap) {
+    int r, e;
+    {
+        PATH_LOCK(); pthread_mutex_lock(&g_lock);
+        r = ss_snapshot_committed_unlocked(save, snap);
+        e = r ? errno : 0;
+        pthread_mutex_unlock(&g_lock);
+    }
+    if (r) {
+        errno = e;
+        ss_discard_snapshot(snap);
+        errno = e;
+        return -1;
+    }
+    return 0;
 }
 // Both Commit overloads share this transaction engine. Caller holds the path
 // and mount locks; front-end failure notification is delivered after unlocking.
@@ -984,7 +1254,8 @@ static Result commit_mount_locked(int i, int *notify_error) {
     // not checked against the SDK); the host commits anyway. A refused commit below reclones the work directory, and a handle opened before it then points into the
     // discarded tree: what is written through it is lost at the next commit. Named so a game that does this shows itself before the host follows Horizon's rule (open)
     int nopen = 0, nwrite = 0; uint16_t token = (uint16_t)(txn + 1);
-    for (int k = 0; k < 65536; k++) if (atomic_load(&g_ftxn[k]) == token) { nopen++; nwrite += (g_fmode[k] & (MODE_WRITE | MODE_APPEND)) != 0; }
+    uint64_t gen = atomic_load(&g_mnt[txn].work_gen);
+    for (int k = 0; k < 65536; k++) if (atomic_load(&g_ftxn[k]) == token && atomic_load(&g_fgen[k]) == gen) { nopen++; nwrite += (g_fmode[k] & (MODE_WRITE | MODE_APPEND)) != 0; }
     if (nwrite) { static int red; if (red++ < 8) LOG("[RED] save commit with %d file(s) open for writing in this transaction (%d open in all); Horizon refuses such a commit, the host goes on", nwrite, nopen); }
     if (perr) {                                                         // a write failed in this transaction: refuse the commit, discard the working directory
         char torn[512] = ""; size_t tl = 0; DIR *d0 = opendir(g_mnt[i].dir); struct dirent *e0;   // record files truncated to 0 bytes (the damage that would enter the save if committed as usual)
@@ -1003,7 +1274,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
         if (!access(re, F_OK) && rm_tree(re)) rerr = errno ? errno : EIO;
         else if (dm_fs_test_fail("reclone") || clonefile(g_mnt[i].commit, re, 0)) { rerr = errno ? errno : EIO; rm_tree(re); }
         else if (renamex_np(re, g_mnt[i].dir, RENAME_SWAP)) { rerr = errno ? errno : EIO; rm_tree(re); }
-        else rm_tree(re);                                               // the swapped-out tainted work directory
+        else { atomic_fetch_add(&g_mnt[txn].work_gen, 1); rm_tree(re); }   // invalidate handles opened in the swapped-out work tree
         if (rerr) { save_poison_txn(txn, perr); LOG("[RED] save transaction: recloning the work directory failed errno=%d -- the work directory is left as it is and stays tainted (the next commit is refused again and retries), the committed version is unchanged", rerr); }
         LOG("[RED] save commit refused: a save write failed in this transaction errno=%d (0-byte files in the work directory: %s); the committed version is unchanged, the work directory %s%s", perr, tl ? torn + 1 : "none", rerr ? "could not be recloned (see the previous line)" : "was recloned from the committed version",
             nopen && !rerr ? "; [RED] save files are still open: they point into the discarded work directory, and what is written through them is lost" : nopen ? "; [RED] save files are still open" : "");
@@ -1020,7 +1291,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
-        save_sync_committed();   // wakes the cloud sender, which clones the committed save through dm_fs_clone_committed above (save_sync.h)
+        save_sync_committed();   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }
     return r;
 }
@@ -1064,14 +1335,13 @@ out:
 HLE_FORCE("_ZN2nn2fs6CommitEPKcRKNS0_12CommitOptionE", "fsp-srv; same as Commit (the option only clears the restore flag)", Result, h_fs_CommitOpt, const char *name, const void *opt) { (void)opt; return h_fs_Commit(name); }
 // SDK 11's old name: CommitSaveData(mount name) is the later Commit (Metroid Dread)
 HLE_FORCE("_ZN2nn2fs14CommitSaveDataEPKc", "fsp-srv; same as Commit (SDK 11's old name)", Result, h_fs_CommitSaveData, const char *name) { return h_fs_Commit(name); }
-// The host's mount table is permanent, so unmounting one of its names changes nothing, except an add-on content mount's, whose name is released (aoc_release, mount_aoc:
-// a game may mount the next add-on under it). A mount call the host does not take over runs in the SDK and registers in the SDK's own table
+// Save, add-on content and cache storage mounts release the name so the guest can reuse it. Permanent host mounts such as RomFS stay mounted.
+// A mount call the host does not take over runs in the SDK and registers in the SDK's own table
 // (nn::fs::MountRamDisk), and only the SDK can release it. Paper Mario: The Thousand-Year Door unmounts its "cache" RAM disk, frees the buffer and mounts it again, which with the entry left
 // behind failed with MountNameAlreadyExists and aborted (main+0x303b74, GitHub issue #1012). The SDK's Unmount aborts on a name it does not hold, hence its IsMounted first; a name in
 // neither table stays a no-op. No host lock is held across the SDK's calls, which take the SDK's own locks and free guest memory
-HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; host mounts are permanent, a no-op, but an add-on content mount releases its name; a mount in the SDK's own table (RAM disk) is released there", void, h_fs_Unmount, const char *name) {
-    if (!name) return;
-    if (host_mounted(name)) { aoc_release(name); return; }
+HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; releases save, add-on content and cache storage names; SDK-owned mounts (RAM disks) are released in the SDK", void, h_fs_Unmount, const char *name) {
+    if (!name || host_unmount(name)) return;
     int (*sdk_is_mounted)(const char *) = guest_sym("_ZN2nn2fs9IsMountedEPKc");
     void (*sdk_unmount)(const char *) = guest_sym("_ZN2nn2fs7UnmountEPKc");
     if (!sdk_is_mounted || !sdk_unmount || !sdk_is_mounted(name)) return;
@@ -1087,11 +1357,12 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
         if (!g_mnt[mi].img->e[k].type) return RES_PATH_NOT_FOUND;
-        if (mode & (MODE_WRITE | MODE_APPEND)) { LOG("fs write to a read-only mount: %s", path); return RES_FAIL; }
+        if (mode & (MODE_WRITE | MODE_APPEND)) { log_ro_write(path); return RES_FAIL; }
         img_ent *ent = &g_mnt[mi].img->e[k];   // a damaged file is named once, at its first open
         if ((ent->flags & IMG_ENT_DAMAGED) && !(__atomic_fetch_or(&ent->flags, IMG_ENT_REPORTED, __ATOMIC_RELAXED) & IMG_ENT_REPORTED))
             LOG("[RED] fs %s failed the NCA's hash check when it was extracted (a damaged NSP, --allow-damaged); its bytes may be wrong", path);
         *out = FH_OUT(IMG_HANDLE(mi, k));
+        fslog_open(IMG_HANDLE(mi, k), path);
         if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → image entry %lld", (now_ns() - g_t0_ns) / 1e9, path, mode, (long long)k);
         return RES_OK;
     }
@@ -1103,11 +1374,12 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (S_ISDIR(st.st_mode)) { close(fd); return RES_PATH_NOT_FOUND; }
     if (fd >= (int)sizeof g_fmode) die("fd beyond the table");
     g_fmode[fd] = (uint8_t)mode; *out = FH_OUT(fd);
-    { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0;
-      for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) { token = (uint16_t)(g_mnt[i].txn_root + 1); break; }
-      atomic_store(&g_ftxn[fd], token); }
-    fslog_init();
-    if (g_fslog && fd < 4096) { pthread_mutex_lock(&g_fslog_lock); free(g_fdpath[fd]); g_fdpath[fd] = strdup(path); pthread_mutex_unlock(&g_fslog_lock); }
+    { const char *c = strchr(path, ':'); size_t ln = c ? (size_t)(c - path) : 0; uint16_t token = 0; uint64_t gen = 0;
+      for (int i = 0; c && i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, ln) && g_mnt[i].txn_root >= 0) {
+          int txn = g_mnt[i].txn_root; token = (uint16_t)(txn + 1); gen = atomic_load(&g_mnt[txn].work_gen); break;
+      }
+      atomic_store(&g_fgen[fd], gen); atomic_store(&g_ftxn[fd], token); }
+    fslog_open((uint64_t)fd, path);
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
 }
@@ -1144,8 +1416,8 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
-        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, !IMG_H(h) && (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf, (unsigned long long)fh);
-        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, !IMG_H(h) && (int)h < 4096 && g_fdpath[(int)h] ? g_fdpath[(int)h] : "?", (long long)off, got, buf);
+        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf, (unsigned long long)fh);
+        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf);
         pthread_mutex_unlock(&g_fslog_lock); }
     if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
@@ -1155,13 +1427,30 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
     }
     return RES_OK;
 }
+// Acquire the transaction read lock for a writable fd and reject handles opened before a rollback.
+static int txn_write_enter(int fd, const char *op, pthread_rwlock_t **guard, int *stale) {
+    uint16_t token = atomic_load(&g_ftxn[fd]);
+    uint64_t gen = atomic_load(&g_fgen[fd]);
+    int txn = token ? token - 1 : -1;
+    *stale = 0;
+    if (txn >= 0) {
+        *guard = &g_txn_lock[txn];
+        pthread_rwlock_rdlock(*guard);
+        if (gen != atomic_load(&g_mnt[txn].work_gen)) {
+            static _Atomic int stale_red;
+            if (atomic_fetch_add(&stale_red, 1) < 8) LOG("[RED] fs %s on fd %d rejected: handle opened before save rollback", op, fd);
+            *stale = 1;
+        }
+    }
+    return txn;
+}
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", Result (*)(uint64_t, int64_t, const void *, size_t, const void *), RES_FAIL, h, off, buf, sz, opt);
     h = FH_IN(h);
     if (!h || IMG_H(h)) return RES_FAIL;
-    int fd = (int)h & 0xffff; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
+    int stale = 0, txn = txn_write_enter((int)h & 0xffff, "WriteFile", &txn_guard, &stale);
+    if (stale) return RES_FAIL;
     (void)opt; size_t put = 0;
     if (txn >= 0) {                                                     // Save write injection point (for deterministic regression; only writes on the save mount are counted)
         pthread_once(&g_save_test_once, save_test_init);
@@ -1190,9 +1479,9 @@ HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)
     SDK_HANDLE(h, "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", Result (*)(uint64_t, int64_t), RES_FAIL, h, sz);
     h = FH_IN(h);
     if (!h || IMG_H(h)) return RES_FAIL;
-    int fd = (int)h & 0xffff; uint16_t token = atomic_load(&g_ftxn[fd]); int txn = token ? token - 1 : -1;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
-    if (txn >= 0) { txn_guard = &g_txn_lock[txn]; pthread_rwlock_rdlock(txn_guard); }
+    int stale = 0, txn = txn_write_enter((int)h & 0xffff, "SetFileSize", &txn_guard, &stale);
+    if (stale) return RES_FAIL;
     if (!ftruncate((int)h, sz)) return RES_OK;
     if (txn >= 0) save_poison_txn(txn, errno);
     return err_res("ftruncate", "fd");
@@ -1209,7 +1498,7 @@ HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void,
     }
     h = FH_IN(h);
     if (!h || IMG_H(h)) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
-    g_fmode[(int)h & 0xffff] = 0; atomic_store(&g_ftxn[(int)h & 0xffff], 0);
+    g_fmode[(int)h & 0xffff] = 0; atomic_store(&g_ftxn[(int)h & 0xffff], 0); atomic_store(&g_fgen[(int)h & 0xffff], 0);
     close((int)h); }
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) {
     SDK_HANDLE(h, "_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", int (*)(uint64_t), 0, h);
@@ -1229,7 +1518,13 @@ HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftrunc
 }
 HLE_FORCE("_ZN2nn2fs10DeleteFileEPKc", "fsp-srv → unlink(2)", Result, h_fs_DeleteFile, const char *path) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs10DeleteFileEPKc", Result (*)(const char *), path);
-    HP_ACCESS(path, 0, 1); RW(); return unlink(hp) ? save_path_error("unlink", path) : RES_OK; }
+    HP_ACCESS(path, 0, 1); RW();
+    if (!unlink(hp)) return RES_OK;
+    // A directory is not a file to Horizon (save data keeps them in separate tables): DeleteFile finds no file there, answers PathNotFound and changes nothing. Apple's unlink(2)
+    // gives EPERM for a directory (Linux EISDIR), which save_path_error would take for the host's error and so refuse the save's next commit
+    int e = errno; struct stat st;
+    if ((e == EPERM || e == EISDIR) && !lstat(hp, &st) && S_ISDIR(st.st_mode)) { if (g_flag.fs) LOG("fs unlink of a directory, not found as a file: %s", path); return RES_PATH_NOT_FOUND; }
+    errno = e; return save_path_error("unlink", path); }
 HLE_FORCE("_ZN2nn2fs15CreateDirectoryEPKc", "fsp-srv → mkdir(2)", Result, h_fs_CreateDirectory, const char *path) { dm_thread_service_request();
     SDK_PATH(path, "_ZN2nn2fs15CreateDirectoryEPKc", Result (*)(const char *), path);
     int mi; int64_t k; if (img_path(path, &mi, &k)) return k >= 0 ? RES_PATH_EXISTS : RES_FAIL;
@@ -1321,7 +1616,42 @@ HLE_FORCE("_ZN2nn2fs12GetEntryTypeEPNS0_18DirectoryEntryTypeEPKc", "fsp-srv → 
 }
 
 // ---------- Directories ----------
-typedef struct { DIR *d; char path[1024]; DirectoryEntry *snap; int64_t nsnap, psnap; int mode; } dirh_t;
+typedef struct {
+    DIR *d; char path[1024];
+    const romfs_img *img; uint64_t img_first, img_count, img_pos;
+    DirectoryEntry *snap; int64_t nsnap, psnap;
+    const char **snap_sorted;
+    int mode;
+} dirh_t;
+static int cstr_ptr_cmp(const void *a, const void *b) {
+    return strcmp(*(const char *const *)a, *(const char *const *)b);
+}
+static int snap_has_name(const dirh_t *h, const char *s, size_t len) {
+    if (!h->snap_sorted) return 0;
+    size_t lo = 0, hi = (size_t)h->nsnap;
+    while (lo < hi) {
+        size_t mid = lo + (hi - lo) / 2;
+        const char *m = h->snap_sorted[mid];
+        int c = strncmp(m, s, len);
+        if (!c) c = (m[len] != '\0');
+        if (!c) return 1;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
+static int img_dir_has_name(const romfs_img *m, uint64_t first, uint64_t count, const char *name) {
+    size_t len = strlen(name);
+    uint64_t lo = first, hi = first + count;
+    while (lo < hi) {
+        uint64_t mid = lo + (hi - lo) / 2;
+        const img_ent *x = &m->e[mid];
+        int c = memcmp(m->names + x->name, name, x->nlen < len ? x->nlen : len);
+        if (!c) c = (x->nlen > len) - (x->nlen < len);
+        if (!c) return 1;
+        if (c < 0) lo = mid + 1; else hi = mid;
+    }
+    return 0;
+}
 typedef struct { const char *name; size_t at; } name_at;
 static int name_at_cmp(const void *a, const void *b) {
     const name_at *x = a, *y = b; int c = strcmp(x->name, y->name);
@@ -1340,21 +1670,21 @@ static size_t names_first(char (*names)[0x301], size_t n) {
     free(again); free(by);
     return m;
 }
-// 0, or -1 with errno set when a folder of the overlay cannot be read: nothing is kept
+// 0, or -1 with errno set when a folder of the overlay cannot be read: nothing is kept. rest is already forward-slash and parent-normalized.
+// For an image base, only the physical overlay layers are materialized into h->snap; the sorted image child run is attached to h->img and streamed without copying or per-child lookups.
 static int dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
-    char fwd[1024]; rest = fwd_slashes(rest, fwd, sizeof fwd);
     char *roots = strdup(m->overlay);
-    size_t cap = 2048; char (*names)[0x301] = malloc(cap * sizeof *names);
+    size_t cap = 64; char (*names)[0x301] = malloc(cap * sizeof *names);
     const char **all = calloc(65, sizeof *all);
     char *parent = malloc(1024), *guest = malloc(0x301), *rel = malloc(2048), *resolved = malloc(1024);
     if (!roots || !names || !all || !parent || !guest || !rel || !resolved) die("rom overlay directory snapshot allocation failed");
     size_t nn = 0; int nr = 0, err = 0;
-    all[nr++] = m->dir;
+    if (!m->img) all[nr++] = m->dir;
     char *save = NULL;
     for (char *root = strtok_r(roots, ":", &save); root && nr < 65; root = strtok_r(NULL, ":", &save)) all[nr++] = root;
     for (int ri = nr - 1; ri >= 0; ri--) {
         if (!root_path(all[ri], rest, parent, 1024)) continue;
-        DIR *x = opendir(parent); if (!x) continue;   // an image base is no folder: its names are added below
+        DIR *x = opendir(parent); if (!x) continue;
         struct dirent *e;
         while ((e = dir_next(x))) {
             if (!guest_name(parent, e->d_name, guest, 0x301)) continue;
@@ -1364,53 +1694,70 @@ static int dir_snapshot(dirh_t *h, const mount_t *m, const char *rest) {
         err = errno; closedir(x);
         if (err) goto done;
     }
-    int64_t dk = m->img ? img_find(m->img, rest) : -1;
-    if (dk >= 0 && !m->img->e[dk].type)   // the image's own entries of this directory, after the overlay folders'
-        for (uint64_t j = 0; j < m->img->e[dk].b; j++) {
-            const img_ent *c = &m->img->e[m->img->e[dk].a + j]; size_t l = c->nlen < 0x300 ? c->nlen : 0x300;
-            memcpy(guest, m->img->names + c->name, l); guest[l] = 0;
-            if (nn == cap && !(names = realloc(names, (cap *= 2) * sizeof *names))) die("rom overlay directory snapshot allocation failed");
-            strlcpy(names[nn++], guest, sizeof names[0]);
+    if (nn) {
+        nn = names_first(names, nn);
+        h->snap = calloc(nn, sizeof *h->snap); h->nsnap = (int64_t)nn;
+        if (!h->snap) die("rom overlay directory snapshot allocation failed");
+        for (size_t j = 0; j < nn; j++) {
+            strlcpy(h->snap[j].name, names[j], sizeof h->snap[j].name);
+            snprintf(rel, 2048, "%s/%s", rest, names[j]);
+            struct stat st;
+            if (rom_overlay_path(m, rel, resolved, 1024) && !stat(resolved, &st)) {
+                h->snap[j].type = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE;
+                h->snap[j].size = S_ISDIR(st.st_mode) ? 0 : st.st_size;
+            }
         }
-    nn = names_first(names, nn);
-    h->snap = calloc(nn ? nn : 1, sizeof *h->snap); h->nsnap = (int64_t)nn;
-    if (!h->snap) die("rom overlay directory snapshot allocation failed");
-    for (size_t j = 0; j < nn; j++) {
-        strlcpy(h->snap[j].name, names[j], sizeof h->snap[j].name);
-        snprintf(rel, 2048, "%s/%s", rest, names[j]);
-        struct stat st; int64_t k;
-        if (rom_overlay_path(m, rel, resolved, 1024)) { if (!stat(resolved, &st)) { h->snap[j].type = S_ISDIR(st.st_mode) ? ENT_DIR : ENT_FILE; h->snap[j].size = S_ISDIR(st.st_mode) ? 0 : st.st_size; } }
-        else if (m->img && (k = img_find(m->img, rel)) >= 0) { h->snap[j].type = m->img->e[k].type ? ENT_FILE : ENT_DIR; h->snap[j].size = m->img->e[k].type ? (int64_t)m->img->e[k].b : 0; }
+    }
+    if (m->img) {
+        int64_t dk = img_find(m->img, rest);
+        if (dk >= 0 && !m->img->e[dk].type) {
+            h->img = m->img; h->img_first = m->img->e[dk].a; h->img_count = m->img->e[dk].b; h->img_pos = 0;
+            if (nn) {
+                h->snap_sorted = malloc(nn * sizeof *h->snap_sorted);
+                if (!h->snap_sorted) die("rom overlay directory snapshot allocation failed");
+                for (size_t j = 0; j < nn; j++) h->snap_sorted[j] = h->snap[j].name;
+                qsort(h->snap_sorted, nn, sizeof *h->snap_sorted, cstr_ptr_cmp);
+            }
+        }
     }
 done:
     free(resolved); free(rel); free(guest); free(parent); free(all); free(names); free(roots);
     errno = err; return err ? -1 : 0;
 }
 HLE_FORCE("_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci", "fsp-srv → opendir(3)", Result, h_fs_OpenDirectory, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
+    if (!path) { errno = EINVAL; return RES_FAIL; }
     Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs13OpenDirectoryEPNS0_15DirectoryHandleEPKci");
     if (sdk_open) return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE");
+    char fwd[1024], normed[1024], norm_path[1024];
+    const char *p = fwd_slashes(path, fwd, sizeof fwd), *c = strchr(p, ':'), *rest = NULL, *open_path = p;
+    if (c) {
+        rest = normalize_rest(c + 1, normed, sizeof normed);
+        if (!rest) return err_res("opendir", path);
+        if (rest != c + 1) {
+            if (snprintf(norm_path, sizeof norm_path, "%.*s:%s", (int)(c - p), p, rest) >= (int)sizeof norm_path) {
+                errno = ENAMETOOLONG; return err_res("opendir", path);
+            }
+            open_path = norm_path;
+        }
+    }
     int mi; int64_t k;
-    if (img_path(path, &mi, &k)) {   // an image directory: its children are one run of entries, listed from a snapshot like the overlay's
+    if (img_path(open_path, &mi, &k)) {   // an image directory: its children are one immutable run in the image index, streamed by cursor without allocating a snapshot
         if (k >= 0 && g_mnt[mi].img->e[k].type) errno = ENOTDIR, k = -1;
         if (k < 0) return err_res("opendir", path);
         const romfs_img *m = g_mnt[mi].img; const img_ent *x = &m->e[k];
-        dirh_t *h = calloc(1, sizeof *h); if (!h || !(h->snap = calloc(x->b ? x->b : 1, sizeof *h->snap))) die("RomFS image directory allocation failed");
-        h->nsnap = (int64_t)x->b; h->mode = mode; strlcpy(h->path, path, sizeof h->path);
-        for (uint64_t j = 0; j < x->b; j++) {
-            const img_ent *c = &m->e[x->a + j]; DirectoryEntry *o = &h->snap[j];
-            memcpy(o->name, m->names + c->name, c->nlen < sizeof o->name ? c->nlen : sizeof o->name - 1);
-            o->type = c->type ? ENT_FILE : ENT_DIR; o->size = c->type ? (int64_t)c->b : 0;
-        }
+        dirh_t *h = calloc(1, sizeof *h);
+        if (!h) return err_res("directory allocation", path);
+        h->img = m; h->img_first = x->a; h->img_count = x->b; h->mode = mode; strlcpy(h->path, open_path, sizeof h->path);
         *out = (uint64_t)h; return RES_OK;
     }
-    HP(path); DIR *d = opendir(hp);
+    HP(open_path); DIR *d = opendir(hp);
     if (!d) return err_res("opendir", hp);
     dirh_t *h = calloc(1, sizeof *h);
     if (!h) { int e = errno; closedir(d); errno = e; return err_res("directory allocation", hp); }
     h->d = d; strlcpy(h->path, hp, sizeof h->path); h->mode = mode;
-    const char *c = strchr(path, ':');
-    if (c) for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].overlay[0] && mnt_is(&g_mnt[i], path, (size_t)(c - path))) {
-        if (dir_snapshot(h, &g_mnt[i], c + 1)) { int err = errno; closedir(d); free(h); errno = err; return err_res("opendir", hp); }
+    if (c) for (int i = 0; i < g_nmnt; i++) if (g_mnt[i].overlay[0] && mnt_is(&g_mnt[i], p, (size_t)(c - p))) {
+        if (dir_snapshot(h, &g_mnt[i], rest)) { int err = errno; closedir(d); free(h); errno = err; return err_res("opendir", hp); }
+        closedir(d); h->d = NULL;
         break;
     }
     *out = (uint64_t)h; return RES_OK;
@@ -1419,7 +1766,23 @@ HLE_FORCE("_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandl
     SDK_HANDLE(hh, "_ZN2nn2fs13ReadDirectoryEPlPNS0_14DirectoryEntryENS0_15DirectoryHandleEl", Result (*)(int64_t *, DirectoryEntry *, uint64_t, int64_t), RES_FAIL, count, ents, hh, max);
     if (!hh) { *count = 0; return RES_FAIL; }
     PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0; struct dirent *e;
-    if (h->snap) { while (n < max && h->psnap < h->nsnap) { DirectoryEntry *src = &h->snap[h->psnap++]; if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue; ents[n++] = *src; } *count = n; return RES_OK; }
+    if (!h->d) {
+        while (n < max && h->psnap < h->nsnap) {
+            DirectoryEntry *src = &h->snap[h->psnap++];
+            if (!(h->mode & (src->type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE))) continue;
+            ents[n++] = *src;
+        }
+        while (n < max && h->img && h->img_pos < h->img_count) {
+            const img_ent *c = &h->img->e[h->img_first + h->img_pos++];
+            if (!(h->mode & (c->type ? DIRMODE_FILE : DIRMODE_DIR))) continue;
+            size_t l = c->nlen < sizeof ents[0].name ? c->nlen : sizeof ents[0].name - 1;
+            if (snap_has_name(h, h->img->names + c->name, l)) continue;
+            DirectoryEntry *o = &ents[n++]; memset(o, 0, sizeof *o);
+            memcpy(o->name, h->img->names + c->name, l);
+            o->type = c->type ? ENT_FILE : ENT_DIR; o->size = c->type ? (int64_t)c->b : 0;
+        }
+        *count = n; return RES_OK;
+    }
     int dfd = dirfd(h->d);
     while (n < max) {
         if (!(e = dir_next(h->d))) { if (errno) { *count = n; return err_res("readdir", h->path); } break; }
@@ -1442,7 +1805,7 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
         return;
     }
     if (!hh) return;   // the game also closes after a failed open (handle 0): nothing to do in the original either
-    dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); free(h->snap); free(h);
+    dirh_t *h = (dirh_t *)hh; if (h->d) closedir(h->d); free(h->snap_sorted); free(h->snap); free(h);
 }
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
@@ -1451,7 +1814,7 @@ HLE_FORCE("_ZN2nn2fs8MountRomEPKc", "fsp-srv; rom → host RomFS directory (over
 // OpenDataStorageByProgramIndex): any program can mount another's RomFS. A Switch 2 Edition of a Switch 1 game is one application of two programs, and the Switch 2 program's own
 // RomFS holds a few files: Super Mario Bros. Wonder's mounts the Switch 1 program's, index 0, as content: and its upgrade add-on as aocup: (issue/PR #2692).
 // The other programs' RomFS images are <index>.img in DM_ROMFS_PROGRAMS, by default the folder romfs_programs beside DM_ROMFS (scripts/pack_nup.py writes them, the app carries them
-// beside its RomFS); an index with no image there gets this program's own RomFS (its own index, or a build that has only this program's)
+// beside its RomFS). The current program's index uses DM_ROMFS directly. For other indices, keep the fallback for builds with only this program's image.
 static int program_romfs(int idx, char *out, size_t n) {
     char b[1024], dir[1100]; const char *e = getenv("DM_ROMFS_PROGRAMS");
     if (e && *e) snprintf(dir, sizeof dir, "%s", e);
@@ -1465,6 +1828,7 @@ static int program_romfs(int idx, char *out, size_t n) {
     return idx >= 0 && snprintf(out, n, "%s/%d.img", dir, idx) < (int)n && !stat(out, &st) && S_ISREG(st.st_mode);
 }
 HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of the program with this index → its RomFS image (romfs_programs/<index>.img beside DM_ROMFS), else this program's", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
+    if (idx == (int)(DM_GAME_PROGRAM_ID & 0xfff)) return h_fs_MountRom(name, cache, sz);
     char img[1200];
     if (program_romfs(idx, img, sizeof img)) { dm_thread_service_request(); return mount(name, img, 1); }   // mount_ex logs it
     if (idx) LOG("[RED] fs::MountRom(%s, program index %d): no RomFS image of program %d beside this program's (romfs_programs/%d.img): this program's own", name, idx, idx, idx);
@@ -1486,7 +1850,30 @@ HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvmRKNS0_10ReadOptionE", "fsp-sr
 HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv; directory entry count (filtered by the mode given at open, read position untouched)", Result, h_fs_DirCount, int64_t *out, uint64_t hh) { dm_thread_service_request();
     SDK_HANDLE(hh, "_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", Result (*)(int64_t *, uint64_t), RES_FAIL, out, hh);
     PATH_LOCK(); dirh_t *h = (dirh_t *)hh; int64_t n = 0;
-    if (h->snap) { for (int64_t i = 0; i < h->nsnap; i++) if (h->mode & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++; *out = n; return RES_OK; }
+    if (!h->d) {
+        int want = h->mode & (DIRMODE_DIR | DIRMODE_FILE);
+        if (want) {
+            for (int64_t i = 0; i < h->nsnap; i++)
+                if (want & (h->snap[i].type == ENT_DIR ? DIRMODE_DIR : DIRMODE_FILE)) n++;
+            if (h->img) {
+                if (want == (DIRMODE_DIR | DIRMODE_FILE)) {
+                    int64_t dup = 0;
+                    for (int64_t i = 0; i < h->nsnap; i++)
+                        dup += img_dir_has_name(h->img, h->img_first, h->img_count, h->snap[i].name);
+                    n += (int64_t)h->img_count - dup;
+                } else {
+                    for (uint64_t i = 0; i < h->img_count; i++) {
+                        const img_ent *c = &h->img->e[h->img_first + i];
+                        if (!(want & (c->type ? DIRMODE_FILE : DIRMODE_DIR))) continue;
+                        size_t l = c->nlen < sizeof((DirectoryEntry *)0)->name ? c->nlen : sizeof((DirectoryEntry *)0)->name - 1;
+                        if (snap_has_name(h, h->img->names + c->name, l)) continue;
+                        n++;
+                    }
+                }
+            }
+        }
+        *out = n; return RES_OK;
+    }
     DIR *d = opendir(h->path); if (!d) return err_res("opendir", h->path);
     struct dirent *e;
     while ((e = dir_next(d))) {
@@ -1498,8 +1885,6 @@ HLE_FORCE("_ZN2nn2fs22GetDirectoryEntryCountEPlNS0_15DirectoryHandleE", "fsp-srv
     if (err) { errno = err; return err_res("readdir", h->path); }
     *out = n; return RES_OK;
 }
-// Whether save data exists: the host's save directory is created at mount time, so from the game's point of view it always exists (EnsureSaveData always succeeds too)
-HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; save data always exists (returns bool)", unsigned, h_fs_SaveExists, const void *uid) { (void)uid; return 1; }
 // File system access log and thread priority: on the real device both ask fsp-srv (the access log switch lives in the service); the host has no access log and priority does not affect pread
 HLE_FORCE("_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE", "fsp-srv; file read priority, ignored by the host", void, h_fs_SetPrio, int prio) { (void)prio; }
 HLE_FORCE("_ZN2nn2fs6detail18IsEnabledAccessLogEj", "fsp-srv; access log always off (returns bool)", unsigned, h_fs_AccessLogMask, unsigned mask) { (void)mask; return 0; }

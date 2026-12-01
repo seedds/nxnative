@@ -1,0 +1,33 @@
+# Sonic Generations, program 1 of SONIC X SHADOW GENERATIONS. Switch update v131072.
+
+# ---- Identity ----
+title_id	01005EA01C0FC001
+program_id	01005EA01C0FC001
+
+# ---- App ----
+program_of	01005EA01C0FC000
+name	Sonic Generations
+ipa	SonicGenerations.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.01	main=d91c67509c6aed8d949e33c6b1aee307	subsdk0=2f9e7f4ec017bb00e214af7c2fd70f4b	sdk=311deab1f062b504f3d646a49ddcd4e8
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	movie/StaffRoll.usm
+zip_store	.00:.01:.02:.03:.04:.05:.06:.07:.awb:.pfd:.usm:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/raw/=raw /Sound/=sound /movie/=movie
+shader_note	SONIC X SHADOW GENERATIONS shaders

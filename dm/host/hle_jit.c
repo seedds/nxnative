@@ -197,7 +197,10 @@ static void jit_capture(jit_env *e, uint64_t cmd, const void *in, size_t in_size
     static int n; if (n++ < 64) LOG("jit capture: command %llu → %s (%llu bytes of code)", (unsigned long long)cmd, key, (unsigned long long)o0->size);
 }
 
-HLE_FORCE("_ZN2nn3jit10InitializeEv", "connects to the jit service; the host runs the plugin itself", void, h_jit_Initialize, void) { LOG("init takeover: jit::Initialize (no-op)"); }
+HLE_FORCE("_ZN2nn3jit10InitializeEv", "connects to the jit service; the host runs the plugin itself", Result, h_jit_Initialize, void) {
+    LOG("init takeover: jit::Initialize (in-process service)");
+    return 0;
+}
 HLE_FORCE("_ZN2nn3jit8FinalizeEv", "Initialize opened no session", void, h_jit_Finalize, void) { }
 
 // Create, Destroy, Control and GenerateCode run the game's JIT plugin, the game's own code: on the caller's stack (hle.h HLE_FORCE_DIRECT)

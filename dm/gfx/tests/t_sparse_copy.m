@@ -37,16 +37,21 @@ static void copy_in(pool_t *cpool, NVNtexture *tx, unsigned level, unsigned w, c
 }
 static int words_not(const uint8_t *p, uint64_t n, uint32_t want) { int bad = 0; for (uint64_t i = 0; i < n; i += 4) bad += *(const uint32_t *)(p + i) != want; return bad; }
 // Texels of level `level` (w x w) of the host texture other than want: the texture is looked up (and uploaded if its pages changed) in this submission, and read after it
-static int host_not(const tex_t *t, unsigned level, unsigned w, uint32_t want) {
-    id<MTLTexture> mt = tex_mtl_all(t);
-    next_sub();
-    if (!mt || level >= mt.mipmapLevelCount || mt.width != t->d.width) return -1;
+static int texture_not(id<MTLTexture> mt, unsigned level, unsigned w, uint32_t want) {
+    if (!mt || level >= mt.mipmapLevelCount) return -1;
     id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)w * w * 4 options:MTLResourceStorageModeShared];
+    if (!b) abort();
     id<MTLCommandBuffer> c = q_cb(); id<MTLBlitCommandEncoder> e = [c blitCommandEncoder];
     [e copyFromTexture:mt sourceSlice:0 sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, w, 1) toBuffer:b destinationOffset:0
         destinationBytesPerRow:w * 4 destinationBytesPerImage:(NSUInteger)w * w * 4];
     [e endEncoding]; [c commit]; [c waitUntilCompleted];
     return words_not(b.contents, (uint64_t)w * w * 4, want);
+}
+static int host_not(const tex_t *t, unsigned level, unsigned w, uint32_t want) {
+    id<MTLTexture> mt = tex_mtl_all(t);
+    next_sub();
+    if (!mt || mt.width != t->d.width) return -1;
+    return texture_not(mt, level, w, want);
 }
 static void run(int gpu, pool_t *virt, pool_t *phys, uint8_t *pmem, pool_t *cpool, uint8_t *cmem, uint64_t VO, uint64_t P0, uint64_t P1) {
     const uint32_t A = 0xff112233, B = 0xff445566, C = 0xff778899;
@@ -114,6 +119,140 @@ static void gather_only(int gpu, pool_t *virt, pool_t *gphys, uint8_t *gmem, uin
     snprintf(n, sizeof n, "%s: and leaves it out of the residency set (pools resident %d, before %d)", how, g_pool_res_n, res); CHECK(g_pool_res_n == res, n);
     h_nvnTextureFinalize(&tx);
 }
+// Check the sparse kernel's page lookup and short row segments against the
+// CPU deswizzle with nonuniform bytes and an unmapped page between two mappings.
+static void sparse_pattern(pool_t *virt, pool_t *phys, uint8_t *pmem) {
+    enum { Width = 127, Height = 33, Pitch = 512 };
+    const uint64_t vo = 0x600000, po = 0x120000;
+    for (uint64_t i = 0; i < 0x2000; i++) pmem[po + i] = (uint8_t)(i ^ (i >> 6) ^ (i >> 12));
+    CHECK(map(virt, phys, vo, po, 0x1000) && map(virt, phys, vo + 0x2000, po + 0x1000, 0x1000),
+          "two physical pages mapped on either side of a hole");
+    for (int order = 0; order < 2; order++) {
+        tex_t t = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = virt,
+                   .mem = virt->mem + vo + 16, .off = vo + 16, .has_layout = 1,
+                   .d = {.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = Width,
+                         .height = Height, .depth = 1, .levels = 1, .samples = 1, .gob_order = order}};
+        nvn_tex_layout(&t.d, &t.L);
+        uint8_t *storage = malloc(t.L.size), want[Pitch * Height];
+        if (!storage) abort();
+        nvn_sparse_copy(virt, storage, (uint64_t)(uintptr_t)t.mem, t.L.size);
+        CHECK(!nvn_deswizzle(&t.d, 0, 0, storage, want, Pitch), "CPU reference deswizzles the sparse bytes");
+        free(storage);
+        uint64_t stamp;
+        id<MTLTexture> mt = pkg_upload(&t, &stamp, nil, 0, nil, NULL, 0, NULL);
+        next_sub();
+        id<MTLBuffer> out = [g_dev newBufferWithLength:sizeof want options:MTLResourceStorageModeShared];
+        id<MTLCommandBuffer> cb = q_cb();
+        id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];
+        [enc copyFromTexture:mt sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                 sourceSize:MTLSizeMake(Width, Height, 1) toBuffer:out destinationOffset:0
+        destinationBytesPerRow:Pitch destinationBytesPerImage:sizeof want];
+        [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];
+        int equal = cb.status == MTLCommandBufferStatusCompleted;
+        for (int y = 0; y < Height && equal; y++)
+            equal = !memcmp((uint8_t *)out.contents + y * Pitch, want + y * Pitch, Width * 4);
+        CHECK(equal, order ? "Switch 2 sparse texels equal the CPU reference" : "Switch sparse texels equal the CPU reference");
+        defer_obj_release(mt);
+    }
+}
+// A buffer copy through a sparse virtual address must invalidate uploads from its physical pages, including textures reached through the page table.
+static void buffer_alias(pool_t *virt, pool_t *phys, uint8_t *pmem, uint8_t *cmem) {
+    const uint64_t vo = 0x500000, po = 0x100000, n = 0x10000;
+    const uint32_t old = 0xff123456, copied = 0xffabcdef;
+    dm_guest_write_prepare(pmem + po, n);
+    for (uint64_t i = 0; i < n; i += 4) { *(uint32_t *)(pmem + po + i) = old; *(uint32_t *)(cmem + 0x40000 + i) = copied; }
+    CHECK(map(virt, phys, vo, po, n), "buffer-copy destination mapped to physical pages");
+    tex_t physical = {.magic = MAGIC('T', 'E', 'X', 0), .serial = nvn_new_serial(), .pool = phys, .mem = pmem + po, .off = po, .has_layout = 1};
+    physical.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 128, .height = 128, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&physical.d, &physical.L);
+    NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, 128); h_nvnTextureBuilderSetHeight(&tb, 128);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)virt, vo);
+    CHECK(h_nvnTextureInitialize(&tx, &tb), "texture over the sparse destination initialized");
+    mtl_tex_cpu_written(&physical);
+    CHECK(host_not(&physical, 0, 128, old) == 0 && host_not((const tex_t *)&tx, 0, 128, old) == 0, "physical and sparse textures uploaded before the copy");
+    mtl_sub_copy((uint64_t)(uintptr_t)(cmem + 0x40000), (uint64_t)(uintptr_t)(virt->mem + vo), n);
+    next_sub();
+    CHECK(words_not(pmem + po, n, copied) == 0, "buffer copy writes the physical pages");
+    CHECK(host_not(&physical, 0, 128, copied) == 0, "completed sparse buffer copy invalidates the physical texture");
+    CHECK(host_not((const tex_t *)&tx, 0, 128, copied) == 0, "completed sparse buffer copy invalidates the sparse texture");
+    CHECK(tex_mtl_all(&physical) && tex_mtl_all((const tex_t *)&tx), "both destination textures accessed in the copy's submission");
+    for (uint64_t i = 0; i < n; i += 4) *(uint32_t *)(cmem + 0x40000 + i) = old;
+    struct { op_hdr c; uint64_t a[3]; op_hdr bc; p_blend_color col; op_hdr end; } ops = {
+        .c = {OP_COPY_B2B, sizeof(op_hdr) + 24}, .a = {(uintptr_t)(cmem + 0x40000), (uintptr_t)(virt->mem + vo), n},
+        .bc = {OP_BLEND_COLOR, sizeof(op_hdr) + sizeof(p_blend_color)}, .end = {OP_END, sizeof(op_hdr)}};
+    mtl_exec((const uint8_t *)&ops);
+    id<MTLTexture> direct = tex_mtl_all(&physical), mapped = tex_mtl_all((const tex_t *)&tx);
+    uint64_t reups_after_copy = g_pkg_reuploads;
+    next_sub();
+    CHECK(texture_not(direct, 0, 128, old) == 0, "same-submission sparse copy invalidates the physical texture");
+    CHECK(texture_not(mapped, 0, 128, old) == 0, "same-submission sparse copy invalidates the sparse texture");
+    CHECK(host_not(&physical, 0, 128, old) == 0, "physical upload includes the preceding copy's completion stamp");
+    CHECK(host_not((const tex_t *)&tx, 0, 128, old) == 0, "sparse upload includes the preceding copy's completion stamp");
+    CHECK(g_pkg_reuploads == reups_after_copy, "copy completion does not double-stamp and re-upload textures already uploaded after b2b_flush");
+    uint32_t sp_info[5] = {0};
+    NvPkg *tx_pk = (NvPkg *)tex_get(((const tex_t *)&tx)->serial);
+    CHECK(tx_pk && nvn_sparse_dirty_info(virt, (uint64_t)(uintptr_t)((const tex_t *)&tx)->mem, n, tx_pk->vgen, tx_pk->stamp, sp_info)
+          && sp_info[0] == (n >> 12) && !sp_info[1] && !sp_info[2] && !sp_info[3] && !sp_info[4],
+          "sparse dirty diagnostic reports clean mapped pages after upload");
+    for (uint64_t i = 0; i < n; i += 4) *(uint32_t *)(cmem + 0x40000 + i) = copied;
+    mtl_sub_copy((uintptr_t)(cmem + 0x40000), (uintptr_t)(virt->mem + vo), n);
+    CHECK(map(virt, NULL, vo, 0, n), "destination unmapped before the copy completes");
+    next_sub();
+    CHECK(words_not(pmem + po, n, copied) == 0, "copy still writes the physical pages retained by its Metal buffer");
+    CHECK(host_not(&physical, 0, 128, copied) == 0, "completion invalidates the physical destination after unmapping");
+    mtl_tex_release(&physical); h_nvnTextureFinalize(&tx);
+}
+// A sparse texture mapped contiguously across two adjacent physical memory pools (PRAGMATA ser=45459, #3311):
+// vpt_walk_locked coalesces the physical addresses into one cross-pool run. Both pools must be tracked as clean
+// after upload (no spurious re-uploads when global dirty/sparse clocks move) and both must be write-protected.
+static void adjacent_pools(pool_t *virt) {
+    uint8_t *pair = NULL; posix_memalign((void **)&pair, 16384, 0x20000);
+    const uint32_t c_init = 0xff224466, c_hi = 0xff88aa22;
+    for (uint64_t i = 0; i < 0x20000; i += 4) *(uint32_t *)(pair + i) = c_init;
+    pool_t pa = {0}, pb = {0};
+    pool_builder_t b = {.mem = pair, .size = 0x10000, .flags = 0x24};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pa, (NVNmemoryPoolBuilder *)&b), "adjacent physical pool A");
+    b = (pool_builder_t){.mem = pair + 0x10000, .size = 0x10000, .flags = 0x24};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pb, (NVNmemoryPoolBuilder *)&b), "adjacent physical pool B");
+    const uint64_t vo = 0x600000, half = 0x8000, n = 0x10000;
+    CHECK(map(virt, &pa, vo, 0x8000, half) && map(virt, &pb, vo + half, 0, half), "sparse texture mapped contiguously across pools A and B");
+    NVNtextureBuilder tb; NVNtexture tx; h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetTarget(&tb, NVN_TEXTURE_TARGET_2D); h_nvnTextureBuilderSetWidth(&tb, 128); h_nvnTextureBuilderSetHeight(&tb, 128);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_SPARSE);
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)virt, vo);
+    CHECK(h_nvnTextureInitialize(&tx, &tb), "cross-pool sparse texture initialized");
+    id<MTLTexture> first = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(first && texture_not(first, 0, 128, c_init) == 0, "cross-pool sparse texture uploads initial texels");
+    uint64_t reups0 = g_pkg_reuploads;
+    // Advance both global dirty and sparse mapping clocks on an unrelated range so tex_mtl must walk the page table.
+    nvn_dirty_touch();
+    CHECK(map(virt, &pa, vo + 0x100000, 0, 0x1000), "unrelated sparse mapping advances global sparse gen");
+    next_sub();
+    id<MTLTexture> again = tex_mtl_all((const tex_t *)&tx);
+    CHECK(again == first && g_pkg_reuploads == reups0, "clean cross-pool sparse texture does not spuriously re-upload");
+    // CPU write in pool B (second half of the coalesced run) must fault and trigger a re-upload.
+    for (uint64_t i = 0; i < half; i += 4) *(uint32_t *)(pair + 0x10000 + i) = c_hi;
+    next_sub();
+    id<MTLTexture> after_hi = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(g_pkg_reuploads == reups0 + 1 && after_hi && texture_not(after_hi, 0, 128, c_init) == 8192 && texture_not(after_hi, 0, 128, c_hi) == 8192,
+          "CPU write to second adjacent physical pool invalidates and updates cross-pool sparse texture");
+    // CPU write in pool A (first half of the coalesced run) must also fault and trigger a re-upload.
+    for (uint64_t i = 0; i < half; i += 4) *(uint32_t *)(pair + 0x8000 + i) = c_hi;
+    next_sub();
+    id<MTLTexture> after_lo = tex_mtl_all((const tex_t *)&tx);
+    next_sub();
+    CHECK(g_pkg_reuploads == reups0 + 2 && after_lo && texture_not(after_lo, 0, 128, c_hi) == 0,
+          "CPU write to first adjacent physical pool invalidates and updates cross-pool sparse texture");
+    CHECK(map(virt, NULL, vo, 0, n) && map(virt, NULL, vo + 0x100000, 0, 0x1000), "unmap cross-pool sparse test mappings");
+    h_nvnTextureFinalize(&tx);
+    next_sub();
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa);
+    free(pair);
+}
 void crash_install(void);
 int main(void) { @autoreleasepool {
     alarm(120); if (setvbuf(stdout, NULL, _IONBF, 0)) abort();
@@ -121,6 +260,7 @@ int main(void) { @autoreleasepool {
     mtl_init(); mtl_sub_begin();
     int gpu = g_nvn_deswz_gpu;
     CHECK(gpu, "the GPU deswizzle is available");
+    CHECK(nvn_deswz_gpu_sparse_supported(), "the sparse GPU deswizzle is available");
     uint8_t *pmem = NULL, *cmem = NULL; posix_memalign((void **)&pmem, 16384, 2 << 20); memset(pmem, 0, 2 << 20);
     posix_memalign((void **)&cmem, 16384, 1 << 20); memset(cmem, 0, 1 << 20);
     pool_t phys = {0}, virt = {0}, cpool = {0}; pool_builder_t pb = {.mem = pmem, .size = 2 << 20, .flags = 0x24};
@@ -137,9 +277,14 @@ int main(void) { @autoreleasepool {
     CHECK(nvn_sparse_pool(&virt), "the pool reads through its page table");
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
     gather_only(1, &virt, &gphys, gmem, 0x300000, 0x00000);
+    dispatch_sync(res_commit_q(), ^{});
+    CHECK(g_up_pblock && [g_res containsAllocation:g_up_pblock], "shared upload block stays resident after sparse upload retirement");
     run(0, &virt, &phys, pmem, &cpool, cmem, 0x200000, 0x080000, 0x0C0000);
     gather_only(0, &virt, &gphys, gmem, 0x400000, 0x10000);
     g_nvn_deswz_gpu = gpu;
+    buffer_alias(&virt, &phys, pmem, cmem);
+    adjacent_pools(&virt);
+    sparse_pattern(&virt, &phys, pmem);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&virt); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&cpool); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&phys);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&gphys);
     mtl_sub_commit(); mtl_drain(); free(pmem); free(cmem); free(gmem);

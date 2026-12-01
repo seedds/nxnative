@@ -1,4 +1,4 @@
-// Offline UDP startup self-test and datagram semantics, without opening any host socket.
+// Offline UDP startup, datagram semantics, and SSL initialization.
 #include "../hle_net.c"
 __thread _Atomic int dm_host_work;
 #include <assert.h>
@@ -27,7 +27,24 @@ static void *delayed_sender(void *p) {
     assert(dm_sk_sendto(s, "ping", 4, 0, addr, 16) == 4); assert(h_sk_Close(s) == 0); return NULL;
 }
 
+static void ssl_lifecycle(void) {
+    assert(h_ssl_FinCpp() == 0xca7b);
+    assert(h_ssl_Initialize() == 0);
+    assert(h_ssl_InitCpp() == 0x1927b);
+    assert(h_ssl_InitializeLimit(2) == 0x1927b);
+    assert(h_ssl_InitLimitCpp(2) == 0x1927b);
+    assert(h_ssl_Finalize() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_Finalize() == 0);
+    assert(h_ssl_Finalize() == 0xca7b);
+    assert(h_ssl_InitCpp() == 0);
+    assert(h_ssl_FinCpp() == 0);
+    assert(h_ssl_FinCpp() == 0xca7b);
+}
+
 int main(void) {
+    ssl_lifecycle();
     uint8_t a[16], b[16], from[16]; char data[64] = {0}; unsigned n;
     int event = h_sk_EventFd(0, 6); assert(event == 0);
     int self = bound(0, a); assert(self == 1); unsigned port = port_of(a); address(a, 0x7f000001, port);

@@ -1,0 +1,41 @@
+# ACE COMBAT 7: SKIES UNKNOWN DELUXE EDITION 1.0.0, Unreal Engine 4.18.2, Nintendo SDK 15.3.2.
+
+# ---- Identity ----
+title_id	0100E3401D660000
+program_id	0100E3401D660000
+
+# ---- App ----
+name	ACE COMBAT™7: SKIES UNKNOWN DELUXE EDITION
+ipa	AceCombat7SkiesUnknownDeluxeEdition.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=fdbee885a65a2b92f2218bba710712cc	subsdk0=368f01d5cb42f06cd125dc739d036719	sdk=8618895246b420329b77746b960a66ab
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Nimbus/Content/Paks/Nimbus-Switch.pak
+zip_store	.pak:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup requests a 16 GiB engine region and sets no process heap in the boot check.
+# The shared Unreal region gate grants 4.0625 GiB on the 4.375 GiB alias layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game selects near = 0 at device initialization.
+depth_mode	zero
+# Use Unreal's t.MaxFPS, found by name, and the host's existing engine present cap.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	GlobalShaderCache=global #Engine/Plugins/TrueSkyPlugin/=sky #Engine/=engine #Nimbus/=game
+shader_note	ACE COMBAT™7: SKIES UNKNOWN DELUXE EDITION shaders

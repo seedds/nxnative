@@ -9,9 +9,11 @@ The game passes nn::ro::LoadModule the NRO's bytes; the host finds the rewritten
 Where: a loose file whose bytes at +0x10 are NRO0 (Hades and Hades II ship their EOS SDK so); the .nro files among the current files of an archive with an index (Super Smash Bros. Ultimate's data.arc,
 read by dm/gfx/tools/smash_arc.py: 98 NROs, while the NRRs of every older release also register 666 superseded copies the archive still holds, which are left out); else a scan of the
 other RomFS files for stored NROs and zstd frames that inflate to one (on data.arc: all 764 registered hashes in 7 minutes); and NERD's Hagi .nrolz files, an NRO compressed with
-LZ4 (the uncompressed size as a big-endian u32, then one LZ4 block), which Hagi unpacks and loads (Super Mario 3D All-Stars' Super Mario Sunshine: its statically recompiled game)."""
+LZ4 (the uncompressed size as a big-endian u32, then one LZ4 block), which Hagi unpacks and loads (Super Mario 3D All-Stars' Super Mario Sunshine: its statically recompiled game).
+Nintendo 64 – Nintendo Classics embeds its per-title NROs in zlib-compressed .dtz archives."""
 import hashlib, struct, sys
 from multiprocessing import Pool
+from hovercraft import read_dtz
 from romfs import os, open, mmap
 
 ZMAGIC = b'\x28\xb5\x2f\xfd'
@@ -50,19 +52,26 @@ def frame(mm, p, zstd):
     return b''.join(parts)
 
 
+def stored_nros(data, start, end, want):
+    p = data.find(b'NRO0', start, end)
+    while p != -1:
+        off = p - 0x10
+        size = nro_size(data[off:p + 0x30]) if off >= 0 else 0
+        if size and off + size <= len(data):
+            view = memoryview(data)[off:off + size]
+            h = hashlib.sha256(view).digest()
+            if h in want: yield h, off, bytes(view)
+        p = data.find(b'NRO0', p + 4, end)
+
+
 def scan(job):
     """NROs in [a, b) of one file: stored ones (NRO0 at +0x10) and zstd frames whose first block inflates to an NRO header. Returns [(sha256, path, offset, how, bytes)] of wanted ones"""
     path, a, b, want = job
     zstd = zstd_mod(); out = []
     with open(path, 'rb') as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        p = mm.find(b'NRO0', a, b)
-        while p != -1:
-            s = p - 0x10; n = nro_size(mm[s:s + 0x40]) if s >= 0 else 0
-            if n and s + n <= len(mm):
-                body = mm[s:s + n]; h = hashlib.sha256(body).digest()
-                if h in want: out.append((h, path, s, 'stored', body))
-            p = mm.find(b'NRO0', p + 4, b)
+        for h, off, body in stored_nros(mm, a, b, want):
+            out.append((h, path, off, 'stored', body))
         p = mm.find(ZMAGIC, a, b)
         while p != -1:
             try:
@@ -103,7 +112,12 @@ def main():
     for dp, _, fs in os.walk(romfs):
         for f in sorted(fs):
             p = os.path.join(dp, f); sz = os.path.getsize(p)
-            if f.endswith('.nrr') or sz < 0x40: continue
+            if f.endswith('.nrr'): continue
+            if f.lower().endswith('.dtz') and want.keys() - found.keys():
+                data = read_dtz(p)
+                for h, off, body in stored_nros(data, 0, len(data), want.keys() - found.keys()):
+                    found[h] = (f'{os.path.relpath(p, romfs)}+{off:#x}', 'zlib', body)
+            if sz < 0x40: continue
             with open(p, 'rb') as fh: head = fh.read(0x40)
             if f.lower().endswith('.nrolz'):   # NERD's Hagi: LZ4 block behind its big-endian uncompressed size
                 import lz4.block

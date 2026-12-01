@@ -43,6 +43,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_primitive.h"
 #include "nvn_link_drain.h"
 #include "nvn_link_latch.h"
+#include "nvn_gpu_keep.h"
 #include "nvn_present_history.h"
 #include "nvn_timestamp.h"
 #include "nvn_pso_ds.h"
@@ -107,6 +108,7 @@ void guest_clock_freeze_for(int reason, int on);
 #endif
 
 static id<MTLDevice> g_dev;
+static void gpu_keep_start(void), gpu_keep_note(double period);   // the GPU clock keeper (after mtl_present_discard)
 static void ser_compile_begin(void), ser_compile_end(void), plain_compile_begin(void), plain_compile_end(void);
 static void arch_died(NSError *e);
 // Every compile reports service death before leaving the serialization gate, even when its caller ignores the error. Archive lookups do not compile.
@@ -1345,6 +1347,7 @@ static void mtl_init_once(void) {
     MLOG("Metal device %s", g_dev.name.UTF8String);
     rop_f16_probe();
     udc_selftest();
+    gpu_keep_start();
 }
 
 void mtl_init(void) {
@@ -26993,6 +26996,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
     if (g_present_stall_ns) { struct timespec ts = {0, (long)g_present_stall_ns}; nanosleep(&ts, NULL); }
     g_present_n++;
+    gpu_keep_note(period);
     if (bootprof() && (g_present_n == 1 || g_present_n % 120 == 0)) {
         if (g_present_n == 1) g_bp_first_present = bp_now() - g_bp_t0;
         MLOG("[bootprof] t=%.3f s present #%llu: metallibs loaded %llu / %.1f ms; pipelines created %llu / %.1f ms (all synchronous on the submit thread); prewarmed and used: shaders %llu / render pipelines %llu / compute pipelines %llu; "
@@ -27631,6 +27635,121 @@ void mtl_link_pause(int on);
 // When turned on, also clear the frames already queued: the system first stops the display-link callback and only afterwards notifies about going to the background, and in that gap the game has already filled the swapchain and is stuck at "before acquiring the next texture, wait for its previous present to be processed"
 // (hle_nvn.c nvnWindowAcquireTexture -> mtl_present_wait). Without clearing, the game cannot advance a single tick during those 2.5 seconds of waiting for the save, and the save is not written (the same pattern three times in player logs: 3 frames queued, 0 submits)
 void mtl_present_discard(int on) { atomic_store(&g_present_discard, on != 0); if (on) present_drop_for_suspend(); }
+
+// ---------- GPU clock keeper (Mac) ----------
+// macOS lowers the GPU's clock when frames held for two vsyncs leave it idle half the time, and a game's frame-rate controller that waits for its frames to fit one vsync again
+// then stays at 30 fps (nvn_gpu_keep.h has the case and the decisions; Donkey Kong Bananza). The host already declares the shorter deadline to the CPU scheduler for the same
+// reason (hle_nvn.c rt_period_ns); this is the GPU's side. A thread of its own sleeps on g_gk_cv while the frames are at their shortest hold. While a probe runs it keeps one
+// threadgroup of 32 threads spinning on a command queue of its own, only while the game's queue has nothing in flight (rx_inflight), each spin about 0.8 ms at the top clock,
+// so the GPU never idles and its clock rises, and the spin never stands in front of a frame for long (PR #1847's first form spun 3-4 ms whatever was in flight). Every GK_TICK_NS
+// it checks whether it may run (gk_allowed): the window focused (dm_focus_now 1: not out of focus, minimized or suspended) and not covered, a present in the last GK_PRESENT_NS,
+// presents not discarded for a suspend, thermal state under serious, Low Power Mode off. At quit (atexit) it is stopped and waited for. DM_GPU_KEEP=0 turns it off
+enum { GK_SPIN = 35000, GK_LINES = 40 };
+#define GK_TICK_NS 50000000ull
+#define GK_PRESENT_NS 250000000ull
+static nvn_gpu_keep g_gk;   // under g_gk_mu
+static pthread_mutex_t g_gk_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_gk_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_gk_on, g_gk_stop;
+static _Atomic uint64_t g_gk_present_ns;
+static dispatch_semaphore_t g_gk_done;
+static void gpu_keep_note(double period) {   // present_now, each present
+    if (!atomic_load_explicit(&g_gk_on, memory_order_relaxed)) return;
+    atomic_store_explicit(&g_gk_present_ns, now_ns(), memory_order_relaxed);
+    pthread_mutex_lock(&g_gk_mu);
+    int was = nvn_gpu_keep_longer(&g_gk); nvn_gpu_keep_period(&g_gk, period); int wake = !was && nvn_gpu_keep_longer(&g_gk);
+    pthread_mutex_unlock(&g_gk_mu);
+    if (wake) pthread_cond_signal(&g_gk_cv);
+}
+static const char *gk_allowed(uint64_t now) {   // NULL when the keeper may run, else why not
+    if (dm_focus_now() != 1) return "the window is not focused";
+    if (front_window_covered()) return "the window is covered";
+    if (atomic_load(&g_present_discard)) return "the app is being suspended";
+    uint64_t p = atomic_load_explicit(&g_gk_present_ns, memory_order_relaxed);   // a present may stamp a time after now was read
+    if (p < now && now - p > GK_PRESENT_NS) return "nothing is presented";
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    if (pi.thermalState >= NSProcessInfoThermalStateSerious) return "the thermal state is serious";
+    if (@available(macOS 12.0, iOS 15.0, *)) { if (pi.lowPowerModeEnabled) return "Low Power Mode is on"; }
+    return NULL;
+}
+static double gk_gpu_ms(void) {   // a frame's GPU time over the last 30 frames, 8 frames back as the timing line takes it (< 0: not known)
+    uint64_t f = atomic_load(&g_cur_frame); double sum = 0; int n = 0;
+    for (uint64_t d = 8; d < 38 && f > d; d++) { double g = mtl_gpu_ms(f - d); if (g >= 0) { sum += g; n++; } }
+    return n >= 4 ? sum / n : -1;
+}
+static void gk_log(int ev, const nvn_gpu_keep *k, double gpu, const char *why, double spun_ms, double probe_s) {
+    static unsigned lines;
+    if (ev == GPU_KEEP_EV_NONE || (lines++ >= GK_LINES && (k->probes & (k->probes - 1)))) return;   // the first GK_LINES events, then at probes 64, 128, ...
+    double f = k->period * 1e3, s = k->p_min * 1e3;
+    if (ev == GPU_KEEP_EV_START) MLOG("GPU clock keeper: probe %u: frames held %.1f ms against %.1f ms at the shortest, a frame's GPU time %.1f ms; keeping the GPU busy", k->probes, f, s, gpu);
+    else if (ev == GPU_KEEP_EV_WON) MLOG("GPU clock keeper: probe %u won: frames back to %.1f ms after %.1f s, %.0f ms of spinning (%u won, %u lost so far)", k->probes, f, probe_s, spun_ms, k->won, k->lost);
+    else if (ev == GPU_KEEP_EV_LOST) MLOG("GPU clock keeper: probe %u lost: frames still held %.1f ms, a frame's GPU time %.1f ms, %.0f ms of spinning; %s (%u won, %u lost so far)", k->probes, f, gpu, spun_ms,
+                                          k->state == GPU_KEEP_DONE ? "no more tries until the hold shortens" : "next try after a wait", k->won, k->lost);
+    else MLOG("GPU clock keeper: probe %u stopped: %s", k->probes, why ? why : "?");
+}
+static void *gpu_keep_main(void *arg) {
+    (void)arg; pthread_setname_np("dm-gpu-keep");
+    NSError *e = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\nkernel void dm_keep(device float *o [[buffer(0)]], constant uint &n [[buffer(1)]], uint t [[thread_position_in_grid]]) { float x = t; for (uint i = 0; i < n; i++) x = fma(x, 1.0000001f, 0.5f); if (x == 12345.f) o[t] = x; }\n" options:nil error:&e];
+    id<MTLFunction> fn = lib ? [lib newFunctionWithName:@"dm_keep"] : nil;
+    id<MTLComputePipelineState> ps = fn ? [g_dev newComputePipelineStateWithFunction:fn error:&e] : nil;
+    id<MTLCommandQueue> q = [g_dev newCommandQueue]; id<MTLBuffer> o = [g_dev newBufferWithLength:4096 options:MTLResourceStorageModePrivate];
+    if (!ps || !q || !o) {
+        atomic_store(&g_gk_on, 0); MLOG("[RED] GPU clock keeper: cannot make its kernel (%s); off", e ? e.localizedDescription.UTF8String : "no error");
+        dispatch_semaphore_signal(g_gk_done); return NULL;
+    }
+    uint32_t n = GK_SPIN; uint64_t next = 0, probe_t0 = 0, spun_ns = 0; int spin = 0;
+    while (!atomic_load(&g_gk_stop)) { @autoreleasepool {
+        uint64_t now = now_ns();
+        if (now >= next) {
+            const char *why = gk_allowed(now); double gpu = gk_gpu_ms();
+            pthread_mutex_lock(&g_gk_mu);
+            int ev = nvn_gpu_keep_step(&g_gk, now, gpu, !why); nvn_gpu_keep k = g_gk;
+            spin = nvn_gpu_keep_spin(&g_gk);
+            pthread_mutex_unlock(&g_gk_mu);
+            if (ev == GPU_KEEP_EV_START) { probe_t0 = now; spun_ns = 0; }
+            gk_log(ev, &k, gpu, why, spun_ns / 1e6, (now - probe_t0) / 1e9);   // before any sleep below: a won probe's line waited for the next longer hold, never written when none came
+            if (!spin) {   // no probe: asleep at the shortest hold until a longer one, else until the next check (both looked at again under the lock: gpu_keep_note signals under it)
+                pthread_mutex_lock(&g_gk_mu);
+                if (atomic_load(&g_gk_stop) || nvn_gpu_keep_spin(&g_gk)) {}
+                else if (!nvn_gpu_keep_longer(&g_gk)) pthread_cond_wait(&g_gk_cv, &g_gk_mu);
+                else { struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); uint64_t w = (uint64_t)ts.tv_nsec + GK_TICK_NS * 4; ts.tv_sec += (time_t)(w / 1000000000ull); ts.tv_nsec = (long)(w % 1000000000ull); pthread_cond_timedwait(&g_gk_cv, &g_gk_mu, &ts); }
+                pthread_mutex_unlock(&g_gk_mu);
+            }
+            next = spin ? now + GK_TICK_NS : 0;   // after a sleep, check again at once
+            continue;
+        }
+        if (!spin) continue;
+        if (rx_inflight() > 0) { usleep(500); continue; }   // the game's work keeps the GPU busy itself
+        id<MTLCommandBuffer> cb = [q commandBuffer]; id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+        [ce setComputePipelineState:ps]; [ce setBuffer:o offset:0 atIndex:0]; [ce setBytes:&n length:4 atIndex:1];
+        [ce dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(32, 1, 1)]; [ce endEncoding];
+        uint64_t t0 = now_ns(); [cb commit]; [cb waitUntilCompleted]; spun_ns += now_ns() - t0;
+    } }
+    dispatch_semaphore_signal(g_gk_done);
+    return NULL;
+}
+static void gpu_keep_quit(void) {   // atexit: no spin left running or committed as the process goes
+    if (!atomic_load(&g_gk_on)) return;
+    atomic_store(&g_gk_stop, 1);
+    pthread_mutex_lock(&g_gk_mu); pthread_cond_broadcast(&g_gk_cv); pthread_mutex_unlock(&g_gk_mu);
+    if (dispatch_semaphore_wait(g_gk_done, dispatch_time(DISPATCH_TIME_NOW, 200 * NSEC_PER_MSEC))) MLOG("GPU clock keeper: its thread did not stop within 200 ms at quit");
+}
+static void gpu_keep_start(void) {   // mtl_init_once, after the device
+#if TARGET_OS_OSX
+    const char *e = getenv("DM_GPU_KEEP");
+    if (e && !strcmp(e, "0")) { MLOG("GPU clock keeper: off (DM_GPU_KEEP=0)"); return; }
+    g_gk_done = dispatch_semaphore_create(0);
+    atomic_store(&g_gk_on, 1);
+    pthread_t th;
+    if (pthread_create(&th, NULL, gpu_keep_main, NULL)) { atomic_store(&g_gk_on, 0); MLOG("[RED] GPU clock keeper: cannot start its thread; off"); return; }
+    pthread_detach(th);
+    atexit(gpu_keep_quit);
+    MLOG("GPU clock keeper: on; it keeps the GPU busy for a few seconds when frames are held longer than the shortest hold and their GPU time may not fit it at the lowered clock (DM_GPU_KEEP=0 turns it off)");
+#else
+    (void)gpu_keep_main; (void)gpu_keep_quit;   // the Mac's only: an iPhone's heat and battery were not measured with it
+#endif
+}
 static uint64_t present_enqueue(const tex_t *t, double period, const int crop[4], uint64_t ev_val, unsigned flags, uint64_t *copy);
 uint64_t mtl_present(const tex_t *t, double period, const int crop[4], unsigned flags, uint64_t *copy) { return present_enqueue(t, period, crop, 0, flags, copy); }
 void *mtl_device(void) { mtl_init(); return (__bridge void *)g_dev; }

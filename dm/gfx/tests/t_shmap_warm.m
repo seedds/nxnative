@@ -285,15 +285,15 @@ int main(void) { @autoreleasepool {
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
     unsetenv("DM_NVN_PREFETCH");
-    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("prefetch_on defaults on when borrowing file mappings", 1, prefetch_on());
-    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("prefetch_on defaults off when copying libraries into malloc", 0, prefetch_on());
     setenv("DM_NVN_PREFETCH", "1", 1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("DM_NVN_PREFETCH=1 overrides copy-mode default", 1, prefetch_on());
-    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
-    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

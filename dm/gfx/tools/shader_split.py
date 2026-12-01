@@ -66,6 +66,7 @@
 #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
 #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
 #   · PPKG (Kylotonn's KT Engine, WRC Generations): LZ4-compressed .PFX effects containing NVN code areas followed by their control sections; see ppkg_shaders
+#   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -735,6 +736,44 @@ def glslc_shaders(d, label, need=True, skip=(), ranges=None, offsets=None):
         accept(h, size, [(f'{label}#GLSLC@{h:#x}', st, ctl, code)])
     if not out and need: red(f'{label}: no GLSLC output')
     return out
+
+def bl_shader_archive(data, image, label):
+    """BL's Shader.dat wraps one ARC in a ZIP. Undo the three-bit circular shift and the two repeating XOR tables used by the game before it inflates the member.
+    The ZIP magic identifies word 8 of the first table in main. The second table follows the first, and the recovered ZIP header and member CRC verify the candidate."""
+    import io, zipfile
+
+    if len(data) < 30:
+        return []
+    shifted = bytes(((a << 3) & 0xff) | (b >> 5) for a, b in zip(data, data[1:] + data[:1]))
+    marker = (struct.unpack_from('<I', shifted)[0] ^ int.from_bytes(ZIP, 'little')).to_bytes(4, 'little')
+    for match in re.finditer(re.escape(marker), image):
+        start = match.start() - 8 * 4
+        if start < 0 or start % 4 or start + 32 * 4 > len(image):
+            continue
+        masks = struct.unpack_from('<32I', image, start)
+        _, version_flags, method_time, date_crc = (word ^ masks[i + 8] for i, word in enumerate(struct.unpack_from('<4I', shifted)))
+        if not 10 <= (version_flags & 0xffff) <= 63 or method_time & 0xffff not in (zipfile.ZIP_STORED, zipfile.ZIP_DEFLATED):
+            continue
+        second_start = (date_crc >> 24) & 0x7f
+        decoded = bytearray(shifted)
+        for i, (word,) in enumerate(struct.iter_unpack('<I', shifted[:len(shifted) & ~3])):
+            mask = masks[(8 + i) % 15]
+            if i >= 4:
+                mask ^= masks[15 + (second_start + i - 4) % 17]
+            struct.pack_into('<I', decoded, i * 4, word ^ mask)
+        try:
+            with zipfile.ZipFile(io.BytesIO(decoded)) as archive:
+                entries = archive.infolist()
+                if len(entries) != 1 or entries[0].header_offset != 0:
+                    red(f'{label}: expected one ZIP member')
+                member = entries[0]
+                raw = archive.read(member)
+        except (ValueError, RuntimeError, zipfile.BadZipFile, zlib.error) as e:
+            red(f'{label}: cannot decode BL shader archive: {e}')
+        if not raw.startswith(b'ARC\0\0\1'):
+            red(f'{label}#{member.filename}: expected BL ARC version 0x100')
+        return glslc_shaders(raw, f'{label}#{member.filename}')
+    return []
 
 SNOWDROP_RECORD = rb'[\xc5\xc6]\x00\xcd\xab'
 def snowdrop_wrapped(d, label):
@@ -6037,6 +6076,11 @@ def main():
         if visual_concepts.HEADER.search(img):
             found.extend(visual_concepts.embedded(img, 'main' + ('@' + tag if tag else ''), vc_oodle))
         found += glslc_shaders(img, 'main' + ('@' + tag if tag else ''), need=False)
+        bl_path = 'Data/Shaders/Shader.dat'
+        bl_archive = os.path.join(romfs, bl_path)
+        if os.path.isfile(bl_archive):
+            with open(bl_archive, 'rb') as f:
+                found += bl_shader_archive(f.read(), img, '/' + (tag + '/' if tag else '') + bl_path)
         found += tfxo_streams(img, 'main' + ('@' + tag if tag else ''))   # YEBIS's effect file, a zlib stream in main (Pokémon Sword)
         found += retro_main_forms(img, 'main' + ('@' + tag if tag else ''))   # Retro's startup material archive, LZSS in main (Donkey Kong Country: Tropical Freeze)
         if b'spel2:/Data/ShadersNX/' in img:

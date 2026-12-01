@@ -355,6 +355,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
   - [Absolum](../../dm/games/0100A83022A22000/README.md): 163 GLSLC outputs in `shaders.nx.bin` (`rom:/shaders.nx.bin`: a u32 count, then per entry a u32 hash, a u32 size and one whole output): 162 unique shaders, 83 pixel and 79 vertex, every vertex shader paired with the single-stage cover ([Single-stage programs paired with a cover](#single-stage-programs-paired-with-a-cover)). Its `.xnb` effects are XNA's D3D9 effects, MOJOSHADER linked in, which the GPU does not run.
   - [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md): 3,050 loose files in `data/shaders_binary` (`*.vs` / `*.ps`, one stage each, one output per file), read like FINAL FANTASY TACTICS' technique files; its vertex shaders are in two parts ([VertexA and VertexB parts merged into one vertex shader](#vertexa-and-vertexb-parts-merged-into-one-vertex-shader)).
 
+### GLSLC outputs in a BL shader archive
+
+- **Symptom:** the split finds 497 stages in `main`. The boot and opening sequence report five missing shader keys and skip draws.
+- **Cause:** BL's `Data/Shaders/Shader.dat` is a scrambled ZIP whose member is a BL ARC with more GLSLC outputs. The game's loader reverses a three-bit circular shift, then XORs complete words with one 15-word table and, from byte 16, a second 17-word table. Both tables are in the executable.
+- **Fix:** `shader_split.py` uses the scrambled ZIP magic to locate the tables in the matching executable and checks the decoded ZIP header, member CRC and ARC signature before passing the payload to the existing GLSLC reader.
+- **Found on:** [Tactics Ogre: Reborn](../../dm/games/0100E12013C1A000/README.md), 1.0.6. The control and code bytes for all five missing keys match the decoded archive.
+
 ### SHARC archives in GIANTS Engine
 
 - **Symptom:** the shader split finds no shaders in main or the RomFS, which keeps them in `shared/shader_switch.sharc`.

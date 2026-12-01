@@ -116,6 +116,7 @@ static struct {
     void *(*data)(const void *buf);
     size_t (*cap)(const void *buf);
     void (*set_i32)(void *md, const char *k, int v);
+    void (*set_str)(void *md, const char *k, const char *v);
     void (*set_rect)(void *md, const char *k, int l, int t, int r, int b);
     int (*find_i32)(const void *md, const char *k, int *v);
     int (*find_buf)(const void *md, const char *k, void **buf);
@@ -218,6 +219,7 @@ static void md_syms(void) {
     G.data = buffer_getter("_ZNK5movie6Buffer4DataEv", "_ZN5movie6Buffer4DataEv");
     G.cap = buffer_getter("_ZNK5movie6Buffer8CapacityEv", "_ZN5movie6Buffer8CapacityEv");
     G.set_i32 = msym("_ZN5movie9MediaData8SetInt32EPKci");
+    G.set_str = guest_sym("_ZN5movie9MediaData9SetStringEPKcS2_");
     G.set_rect = msym("_ZN5movie9MediaData7SetRectEPKciiii");
     G.find_i32 = msym("_ZNK5movie9MediaData9FindInt32EPKcPi");
     G.find_buf = msym("_ZNK5movie9MediaData10FindBufferEPKcPPNS_6BufferE");
@@ -925,6 +927,9 @@ HLE_FORCE("_ZN5movie7Decoder24AcquireOutputBufferIndexEPiPlPjS1_", "movie decode
     return r;
 }
 static void md_format(mdec_t *d, void *md) {
+    // MediaCodec's decoded output identifies its media type. Halley uses
+    // this key to select the fields that give the dimensions of its texture.
+    if (G.set_str) G.set_str(md, "mime", MD_AUDIO(d) ? "audio/raw" : "video/raw");
     if (MD_AUDIO(d)) { G.set_i32(md, "channel-count", d->ch > 0 ? d->ch : 2); G.set_i32(md, "sample-rate", d->rate > 0 ? d->rate : 48000); return; }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);
     G.set_i32(md, "width", w); G.set_i32(md, "height", h);
@@ -966,7 +971,14 @@ HLE_FORCE("_ZN5movie7Decoder19GetOutputBufferSizeEPiS1_", "movie decoder: output
     // Vorbis packets vary in length (a long block gives far more than a short one), so its outputs stay at the bound
     if (MD_AUDIO(d)) {
         int sbr = d->vhdr_n[0] > 0 && ((d->vhdr[0][0] >> 3) == 5 || (d->vhdr[0][0] >> 3) == 29);
-        *size = d->type == MD_TYPE_AAC && d->ch > 0 ? 1024 * (sbr ? 2 : 1) * d->ch * 2 : MD_PCM_CAP; *mode = d->out_align ? d->out_align : d->mode;
+        // The SDK's PCM16 capacity is 4096 bytes per channel (DecoderImpl::GetOutputBufferSize).
+        // Halley's movie player allocates half that capacity for one LC frame. Keep the
+        // frame-sized answer for clients such as Mario vs. Donkey Kong that append the
+        // entire allocation to AudioOut, irrespective of the decoded byte count.
+        *size = MD_PCM_CAP;
+        if (d->type == MD_TYPE_AAC && d->ch > 0)
+            *size = (DM_GAME_MOVIE_AAC_SDK_CAPACITY || sbr ? 4096 : 2048) * d->ch;
+        *mode = d->out_align ? d->out_align : d->mode;
         MD_TRACE(d, 11, "GetOutputBufferSize → %d (PCM)", *size); return 0;
     }
     int w, h, stride, slice; md_dims(d, &w, &h, &stride, &slice);

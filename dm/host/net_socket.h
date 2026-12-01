@@ -1,13 +1,29 @@
 // Network-mode nn::socket transport (hle_net_backend.c): real Darwin IPv4 TCP/UDP sockets behind the guest's BSD ABI.
-// Off by default. DM_NETWORK=lan turns it on; with it off, hle_net.c's offline local UDP/EventFd service answers every call exactly as before.
+// Off by default. DM_NETWORK=lan turns on on-link LAN-isolated IPv4 sockets (+ optional LAN peer discovery/fanout); DM_NETWORK=online turns on unrestricted IPv4 sockets.
+// With DM_NETWORK off/unset, hle_net.c's offline local UDP/EventFd service answers every call unchanged.
 // The guest's descriptors here start at DM_NET_FD_BASE, above the offline service's range (0..63), so both fit one fd_set namespace. In network mode the event descriptors
 // are this table's too (dm_net_eventfd), so one host poll waits on sockets and event descriptors together.
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
-enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024 };   // fd_set holds 1024 descriptors
-int dm_net_enabled(void);                  // DM_NETWORK=lan, read once
+enum { DM_NET_FD_BASE = 64, DM_NET_FD_END = 1024, DM_NET_LAN_PEER_CAP = 16 };   // fd_set holds 1024 descriptors
+typedef enum { DM_NET_OFF = 0, DM_NET_LAN = 1, DM_NET_ONLINE = 2 } dm_net_mode_t;
+dm_net_mode_t dm_net_mode(void);            // DM_NETWORK: "lan", "online", else off (read once)
+int dm_net_enabled(void);                   // dm_net_mode() != DM_NET_OFF (kept as a function so offline tests can stub it)
+static inline int dm_net_lan_isolated(void) { return dm_net_mode() == DM_NET_LAN; }
+static inline int dm_net_online_enabled(void) { return dm_net_mode() == DM_NET_ONLINE; }
 static inline int dm_net_owns(int fd) { return fd >= DM_NET_FD_BASE && fd < DM_NET_FD_END; }
+
+// Optional LAN discovery hooks registered by lan_discovery.m (or a test fixture). Points to static/process-lifetime storage, or NULL to clear.
+// With no hooks registered, hle_net_backend.c stays pure C and uses getifaddrs() for on-link checks and nifm.
+typedef struct {
+    void (*start)(void);
+    unsigned (*peer_interface)(uint32_t network_order_addr);
+    size_t (*peer_addresses)(uint32_t *out, size_t capacity);
+    int (*wifi_ipconfig)(uint32_t *address, uint32_t *mask);
+} dm_lan_hooks_t;
+void dm_net_set_lan_hooks(const dm_lan_hooks_t *hooks);
 
 // Each call sets the guest's last socket error (Horizon's Linux errno numbers) through dm_sk_set_errno on failure.
 int dm_net_socket(int family, int type, int protocol);

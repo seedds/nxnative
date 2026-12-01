@@ -1,8 +1,9 @@
-// Network-mode nn::socket transport (DM_NETWORK=lan, hle_net_backend.c) through the game's own entry points in hle_net.c, on real loopback sockets.
+// Network-mode nn::socket transport (DM_NETWORK=lan and DM_NETWORK=online, hle_net_backend.c) through the game's own entry points in hle_net.c, on real loopback sockets.
 // Offline behaviour without DM_NETWORK is t_net_loopback's and t_net_eventfd's, unchanged.
 #include "../hle_net.c"
 __thread _Atomic int dm_host_work;
 #include <assert.h>
+#include <net/if.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -50,9 +51,38 @@ static void *blocked_event_read(void *p) {
     a->result = h_sk_EventFdRead(a->fd, &c); a->error = h_sk_GetLastError(); a->took = ms_now() - t0; return NULL;
 }
 
-int main(void) {
-    setenv("DM_NETWORK", "lan", 1);
-    CHECK(dm_net_enabled(), "DM_NETWORK=lan turns the transport on");
+// Mock LAN discovery hooks verify decoupling, start-once in lan mode only, wifi_ipconfig priority, and additive broadcast fanout
+static _Atomic int g_lan_starts, g_lan_wifi_calls, g_lan_fanout_loopback;
+static void mock_lan_start(void) { atomic_fetch_add(&g_lan_starts, 1); }
+static unsigned mock_lan_peer_if(uint32_t addr) {
+    return (ntohl(addr) >> 24) == 127 ? if_nametoindex("lo0") : 0;
+}
+static size_t mock_lan_peers(uint32_t *out, size_t cap) {
+    if (!atomic_load(&g_lan_fanout_loopback)) return 0;
+    if (out && cap) out[0] = htonl(0x7f000001);
+    return cap ? 1 : 0;
+}
+static int mock_lan_wifi_ipconfig(uint32_t *addr, uint32_t *mask) {
+    atomic_fetch_add(&g_lan_wifi_calls, 1);
+    if (addr) *addr = htonl(0xc0a8010au);   // 192.168.1.10
+    if (mask) *mask = htonl(0xffffff00u);   // 255.255.255.0
+    return 0;
+}
+static const dm_lan_hooks_t g_mock_hooks = {
+    .start = mock_lan_start,
+    .peer_interface = mock_lan_peer_if,
+    .peer_addresses = mock_lan_peers,
+    .wifi_ipconfig = mock_lan_wifi_ipconfig,
+};
+
+int main(int argc, char **argv) {
+    int online = argc > 1 && !strcmp(argv[1], "--online");
+    dm_net_set_lan_hooks(&g_mock_hooks);
+    setenv("DM_NETWORK", online ? "online" : "lan", 1);
+    CHECK(dm_net_enabled(), "DM_NETWORK turns the transport on");
+    CHECK(dm_net_mode() == (online ? DM_NET_ONLINE : DM_NET_LAN), "dm_net_mode matches DM_NETWORK");
+    CHECK(dm_net_lan_isolated() == !online && dm_net_online_enabled() == online, "lan isolation vs online flags match");
+    CHECK(atomic_load(&g_lan_starts) == !online, "LAN discovery start hook runs once in lan mode and not in online mode");
     uint8_t a[16] = {0}, b[16] = {0}, from[16] = {0}; char data[64]; unsigned n;
 
     // EventFd is the transport's too, numbered with its sockets
@@ -188,6 +218,14 @@ int main(void) {
     CHECK(h_sk_SetSockOpt(c, 6, 1, &one, sizeof one) == 0, "TCP_NODELAY at IPPROTO_TCP (6)");
     CHECK(h_sk_Send(c, "hello", 5, 0) == 5, "TCP send");
     CHECK(h_sk_Recv(s, data, 5, 0x40) == 5 && !memcmp(data, "hello", 5), "MSG_WAITALL gets the whole message");
+    // Darwin TCP OOB (POLLPRI / Select exception set): urgent byte wakes Poll/Select with POLLPRI; EOF does not
+    CHECK(h_sk_Send(c, "!", 1, 1) == 1, "TCP send MSG_OOB (1)");
+    sk_pollfd oobp = {s, 2, 0};
+    CHECK(h_sk_Poll(&oobp, 1, 1000) == 1 && (oobp.revents & 2), "Poll sees TCP urgent data as POLLPRI (0x2)");
+    uint64_t exs[16] = {0}; exs[s >> 6] |= 1ull << (s & 63);
+    CHECK(h_sk_Select(1024, NULL, NULL, exs, stv) == 1 && (exs[s >> 6] >> (s & 63) & 1), "Select exception set sees TCP urgent data");
+    data[0] = 0;
+    CHECK(h_sk_Recv(s, data, 1, 1) == 1 && data[0] == '!', "Recv MSG_OOB consumes the urgent byte");
     sk_iovec tcp_iov[2] = {{(void *)"ab", 2}, {(void *)"cd", 2}}; sk_msghdr tcp_out = {NULL, 0, 0, tcp_iov, 2, 0, NULL, 0, 0};
     char tcp_in[4] = {0}; sk_iovec tcp_in_iov = {tcp_in, 4}; sk_msghdr tcp_msg = {NULL, 0, 0, &tcp_in_iov, 1, 0, NULL, 0, 0};
     CHECK(h_nsk_SendMsg(c, &tcp_out, 0) == 4 && h_nsk_RecvMsg(s, &tcp_msg, 0x40) == 4 && !memcmp(tcp_in, "abcd", 4) && !tcp_msg.flags, "SendMsg and RecvMsg over TCP");
@@ -222,12 +260,67 @@ int main(void) {
     h_sk_Close(nb);
     CHECK(h_sk_Socket(2, 3, 0) == -1 && h_sk_GetLastError() == 94, "SOCK_RAW is ESOCKTNOSUPPORT 94");
 
-    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config overloads share the host interface
+    // Mode-specific checks: LAN isolation + broadcast peer fanout vs unrestricted online mode, and EOF does not trigger POLLPRI
+    int eof_l = bound(1, la), eof_c = h_sk_Socket(2, 1, 0);
+    h_sk_Listen(eof_l, 1); h_sk_Connect(eof_c, la, 16);
+    int eof_s = h_sk_Accept(eof_l, NULL, NULL); h_sk_Close(eof_c);
+    dm_guest_sleep_ns(20000000);
+    sk_pollfd eofp = {eof_s, 1 | 2, 0};
+    CHECK(h_sk_Poll(&eofp, 1, 1000) == 1 && !(eofp.revents & 2), "TCP EOF does not spuriously set POLLPRI on Darwin");
+    h_sk_Close(eof_s); h_sk_Close(eof_l);
+
+    if (!online) {
+        // Off-subnet traffic fails closed with ENETUNREACH 101 in lan mode; IGMP multicast membership is refused
+        uint8_t off[16] = {0}; address(off, 0xc6336401u, 9000);   // 198.51.100.1 (TEST-NET-2)
+        CHECK(h_nsk_SendTo(u, "off", 3, 0, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet UDP send with ENETUNREACH 101");
+        int off_tcp = h_sk_Socket(2, 1, 0);
+        CHECK(h_sk_Connect(off_tcp, off, 16) == -1 && h_sk_GetLastError() == 101, "lan mode rejects off-subnet TCP connect with ENETUNREACH 101");
+        h_sk_Close(off_tcp);
+        uint8_t mreq[8] = {0xe0, 0, 0, 251, 0, 0, 0, 0};
+        CHECK(h_sk_SetSockOpt(u, 0, 12, mreq, sizeof mreq) == -1 && h_sk_GetLastError() == 92, "lan mode refuses IP_ADD_MEMBERSHIP");
+        // SO_DONTROUTE / IP_TTL keep shadow guest state while kernel TTL stays 1 hop
+        int dr = 1, ttl = 32; unsigned optn = sizeof dr;
+        CHECK(h_sk_SetSockOpt(u, 0xffff, 16, &dr, sizeof dr) == 0 && (dr = 0, h_sk_GetSockOpt(u, 0xffff, 16, &dr, &optn) == 0 && dr == 1), "lan mode shadows SO_DONTROUTE");
+        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && (ttl = 0, h_sk_GetSockOpt(u, 0, 4, &ttl, &optn) == 0 && ttl == 32), "lan mode shadows IP_TTL");
+
+        // Broadcast to 255.255.255.255: requires SO_BROADCAST and fans out via peer hook (connected & unconnected)
+        uint8_t bcast[16] = {0}; address(bcast, 0xffffffffu, port_of(b));
+        int no_bc = h_sk_Socket(2, 2, 0);
+        CHECK(h_nsk_SendTo(no_bc, "n", 1, 0, bcast, 16) == -1 && h_sk_GetLastError() == 13, "broadcast without SO_BROADCAST fails with EACCES 13");
+        h_sk_Close(no_bc);
+
+        atomic_store(&g_lan_fanout_loopback, 1);
+        CHECK(h_nsk_SendTo(u, "bc1", 3, 0, bcast, 16) == 3, "unconnected broadcast fans out");
+        n = sizeof from; memset(data, 0, sizeof data);
+        CHECK(h_sk_RecvFrom(v, data, sizeof data, 0, from, &n) == 3 && !memcmp(data, "bc1", 3) && port_of(from) == port_of(a),
+              "fanout delivers datagram to mock peer on its interface");
+        int bc_conn = bound(2, from);
+        CHECK(h_sk_SetSockOpt(bc_conn, 0xffff, 0x20, &one, sizeof one) == 0 && h_sk_Connect(bc_conn, bcast, 16) == 0,
+              "UDP connect to 255.255.255.255 binds a virtual broadcast peer");
+        uint8_t peer_out[16] = {0}; n = sizeof peer_out;
+        CHECK(h_sk_GetPeerName(bc_conn, peer_out, &n) == 0 && !memcmp(peer_out + 4, bcast + 4, 4) && port_of(peer_out) == port_of(b),
+              "GetPeerName reports the virtual broadcast peer");
+        CHECK(h_sk_Send(bc_conn, "bc2", 3, 0) == 3, "connected send fans out to broadcast peers");
+        memset(data, 0, sizeof data);
+        CHECK(h_sk_Recv(v, data, sizeof data, 0) == 3 && !memcmp(data, "bc2", 3), "connected fanout delivers datagram to peer");
+        h_sk_Close(bc_conn);
+        atomic_store(&g_lan_fanout_loopback, 0);
+    } else {
+        // online mode applies IP_TTL directly and skips LAN-specific wifi_ipconfig
+        int ttl = 32, got_ttl = 0; unsigned ttln = sizeof got_ttl;
+        CHECK(h_sk_SetSockOpt(u, 0, 4, &ttl, sizeof ttl) == 0 && h_sk_GetSockOpt(u, 0, 4, &got_ttl, &ttln) == 0 && got_ttl == 32,
+              "online mode sets real kernel IP_TTL");
+    }
+
+    // nifm: the on-hold sequence is the offline one; SubmitNetworkRequestAndWait settles immediately; IP config prefers wifi_ipconfig in lan mode
     h_nifm_Submit();
     CHECK(!h_nifm_Available(), "unavailable while the request is on hold");
     CHECK(h_nifm_OnHold(), "the request is on hold at the first query");
     CHECK(!h_nifm_OnHold(), "and settled at the next");
     uint32_t ip = 0, mask = 0, gw = 1, dns0 = 2, dns1 = 3, want = 0, want_mask = 0; int have = !dm_net_ipconfig(&want, &want_mask);
+    if (!online) CHECK(have && want == htonl(0xc0a8010au) && want_mask == htonl(0xffffff00u) && atomic_load(&g_lan_wifi_calls) > 0,
+                       "lan mode nifm prefers the registered wifi_ipconfig hook");
+    else CHECK(atomic_load(&g_lan_wifi_calls) == 0, "online mode skips lan discovery wifi_ipconfig hook");
     CHECK(h_nifm_Available() == have, "available exactly when the host has an interface");
     CHECK((h_nifm_GetIp(&ip) == RES_OK) == have && ip == want, "GetCurrentPrimaryIpAddress is that interface's address");
     CHECK((dm_nifm_config(&ip, &mask, &gw, &dns0, &dns1) == RES_OK) == have && ip == want && mask == want_mask && !gw && !dns0 && !dns1,
@@ -240,6 +333,6 @@ int main(void) {
 
     h_sk_Close(u); h_sk_Close(v); h_sk_Close(event);
     CHECK(atomic_load(&g_wait_depth) == 0, "no wait left the guest core released");
-    printf("t_net: %d checks, %d failed\n", checks, failed);
+    printf("t_net%s: %d checks, %d failed\n", online ? " (--online)" : "", checks, failed);
     return failed != 0;
 }

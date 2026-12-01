@@ -55,6 +55,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
+	$(B)/t_net --online
 	$(B)/t_sf
 	$(B)/t_audren_sv
 	$(B)/t_time
@@ -576,6 +577,7 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
+	$(B)/t_net --online
 	$(B)/t_audio
 	$(B)/t_audio_in
 	$(B)/t_audio_stats

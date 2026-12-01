@@ -90,6 +90,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open, is_image, reuse_descriptors
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, visual_concepts
+from halley_pack import MAGIC as HALLEY_PACK, shader_members as halley_shader_members
 from shader_binary import (CS_MAGIC, CTL_MAGIC, GFX_MAGIC, NVN2_KEY_CTL, check, ctl_len, field,
                            nvn2_ctl, nvn2_stage, red, span, sph_stage, zstd_mod)
 
@@ -1160,17 +1161,19 @@ def rpf_shaders(path, rel, key, ents, out):
 
 EA_ARCHIVE = b'EAARCHIVE'
 
-def ea_jobs(files, heads, romfs, mains):
-    """EA archives in the normal worker/error path, with each version's own main for key discovery. DLC uses the newest main."""
-    from easf.reader import recognizes
+def version_archive_jobs(files, romfs, mains, kind):
+    """Give each archive the main of its own version for key discovery. DLC uses the newest main."""
     roots = [(os.path.abspath(r).rstrip('/') + '/', m) for r, m in zip(romfs, mains)]
     jobs = []
     for path, rel in files:
-        if not recognizes(heads[path]): continue
         full = os.path.abspath(path)
         module = next((m for r, m in roots if full.startswith(r)), mains[-1])
-        jobs.append((path, rel, (EA_ARCHIVE, module)))
+        jobs.append((path, rel, (kind, module)))
     return jobs, {p for p, _, _ in jobs}
+
+def ea_jobs(files, heads, romfs, mains):
+    from easf.reader import recognizes
+    return version_archive_jobs(((p, r) for p, r in files if recognizes(heads[p])), romfs, mains, EA_ARCHIVE)
 
 def rgxd_shaders(d, label):
     """A RAGE effect ('rgxd', Red Dead Redemption's .nvn files in shaders.rpf: 131 effects, 3,413 shaders, 2,089 vertex and 1,324 pixel): after the effect's parameter names, each shader is a
@@ -5691,6 +5694,10 @@ def scan_file_in(args):
         from easf import reader
         found = reader.scan(path, args[2][1], label=rel) or []
         return rel, uniq_keys(found), var_pairs(found), trees
+    if len(args) > 2 and args[2][0] == HALLEY_PACK:
+        for name, record in halley_shader_members(path, args[2][1]):
+            found.extend(bnsh_shaders(record, 12, f'/{rel}/{name}'))
+        return rel, uniq_keys(found), var_pairs(found), trees
     if len(args) > 2 and args[2][0] == TTDAT:
         if args[2][1] is None: red(args[2][2])
         ttdat_shaders(path, rel, args[2][1], found)
@@ -6092,6 +6099,10 @@ def plan_jobs(files, heads, romfs_v, main_v):
     def starting(*magics): return [(p, r) for p, r in files if heads[p][:4] in magics]
 
     big = liquid + [j for p, r in files for j in (linkdata_jobs(p, r) or [])]   # Three Houses' 6.9 GB DATA1.bin: one job per range of entries, not one read of the whole file
+    halley, halley_paths = version_archive_jobs(((p, r) for p, r in files if heads[p] == HALLEY_PACK), romfs_v, main_v, HALLEY_PACK)
+    big += halley
+    if halley_paths:
+        files = [(p, r) for p, r in files if p not in halley_paths]
     pak_jobs, paks = kpka.jobs(files)   # Monster Hunter Rise's PAKs: the newest copy of each path, in ranges of entries
     tr_jobs, trp = trpfs_jobs(files)   # Pokémon Legends: Z-A's Trinity packs (data.trpfs and its index data.trpfd), decoded by the game's own Oodle in the Mac host
     ue_jobs, uep = ue_legacy_jobs(files, mains=main_v)   # Unreal paks with inline shaders: DRAGON QUEST XI S's legacy ones (the game's own LZ5 in the Mac host), OCTOPATH TRAVELER II's (Zlib)

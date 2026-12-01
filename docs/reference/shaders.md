@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### id Tech render programs in IDCL archives
+
+- **Symptom:** the shader split finds no shaders. The game reaches its first NVN present and reports missing vertex and pixel keys.
+- **Cause:** IDCL version 12 `.resources` archives store the render programs as typed `renderProgResource` members. A directory record refers to the member's name and type through a string index. The shader payloads in Wolfenstein II are GLSLC outputs inside Oodle Kraken streams, so their headers are absent from the stored bytes.
+- **Fix:** the splitter follows the checked directory and string tables and reads only render programs. The packer detects compressed render programs before splitting and starts the game's Oodle decoder through the existing Mac host path. The GLSLC reader keeps the original control and code bytes and pairs stages compiled together.
+- **Check:** `test_split_idcl.py` covers directory and RomFS image input, odd string reference indices, raw and compressed members, paired stages, and malformed ranges. The game note records the real archive and startup shader counts.
+- **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md).
+
 ### Super Evil Megacorp PAK2 shader resources
 
 - **Symptom:** the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`.

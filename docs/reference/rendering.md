@@ -4,6 +4,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ## Textures and formats
 
+### Streamed textures kept stale in sampled descriptor pools
+
+- **Symptom:** bright magenta patches on block-compressed materials persist after the game streams valid texture data into memory.
+- **Cause:** the sampled descriptor pool cached a Metal resource ID from the first upload. CPU writes changed the texture's storage without changing its descriptor, so the next pool lookup could keep returning the old resource ID without checking the dirty pages.
+- **Fix:** at submission start, check the dirty pages of CPU-backed textures already in sampled pool tables. Send changed textures through the existing serial notes and texture re-upload path. Updated tables go into another buffer, so earlier draws keep the texture they were encoded to read.
+- **Check:** `t_pool_replay` covers a CPU write through a mapped pool, two descriptor IDs naming the same texture, unchanged registration, and the earlier table retaining its original IDs.
+- **Found on:** [Wolfenstein II: The New Colossus](../../dm/games/01009040091E0000/README.md).
+
 ### Direct compute dispatches with an empty grid
 
 - **Symptom:** a direct zero-sized grid changes replay state or reaches Metal's invalid empty-grid dispatch API.

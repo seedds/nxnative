@@ -1095,6 +1095,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Rendering
 
+- bright magenta patches on block-compressed materials persist after the game streams valid texture data into memory. → [Streamed textures kept stale in sampled descriptor pools](../reference/rendering.md#streamed-textures-kept-stale-in-sampled-descriptor-pools)
 - a direct zero-sized grid changes replay state or reaches Metal's invalid empty-grid dispatch API. → [Direct compute dispatches with an empty grid](../reference/rendering.md#direct-compute-dispatches-with-an-empty-grid)
 - Shader Validation aborts with `Texture is not resident` in a fragment sampling copy even though the texture's heap is resident. → [Views of placed textures need their parent resident](../reference/rendering.md#views-of-placed-textures-need-their-parent-resident)
 - a compressed texture's Metal copy and guest storage disagree after a GPU copy. FIFA 23 shows a corrupt checkerboard in place of the controller-button glyph before Select. → [GPU copies into compressed IMAGE textures](../reference/rendering.md#gpu-copies-into-compressed-image-textures)
@@ -1477,6 +1478,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Shaders
 
+- the shader split finds no shaders. The game reaches its first NVN present and reports missing vertex and pixel keys. → [id Tech render programs in IDCL archives](../reference/shaders.md#id-tech-render-programs-in-idcl-archives)
 - the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`. → [Super Evil Megacorp PAK2 shader resources](../reference/shaders.md#super-evil-megacorp-pak2-shader-resources)
 - the split finds no shaders. The host reports missing shader keys from the first draw. → [KT Engine PFX shaders in PPKG archives](../reference/shaders.md#kt-engine-pfx-shaders-in-ppkg-archives)
 - the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu. → [Creation Engine FXP shaders in BSA archives](../reference/shaders.md#creation-engine-fxp-shaders-in-bsa-archives)

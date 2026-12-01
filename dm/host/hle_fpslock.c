@@ -235,8 +235,12 @@ static void fb_tick(int target, const char *src) {
     }
 }
 
-// The rewriter supplies the clock's target field and identifies whether it is a float or an integer.
+// The rewriter supplies either a period in milliseconds or a rate in fps.
 static int target_row(const module_t *m, lock_t *out) {
+    if (m->liquid_render_period) {
+        *out = (lock_t){ "", "Liquid Engine render period", 0, (uint32_t)m->liquid_render_period, MS_F32, 1 };
+        return 1;
+    }
     if (!m->fps_target_ptr) return 0;
     *out = (lock_t){ "", "target frame rate", m->fps_target_ptr, m->fps_target_field,
         m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };

@@ -216,6 +216,49 @@ def find_float(img, text_end, data_off, data_end):
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
 
 
+def liquid_render_limit(img, text_end):
+    """Find Liquid Engine's two immediate loads of the same pre-present period."""
+    import nso_match
+    import nso_syms
+
+    # Compare the elapsed milliseconds to 33.333332f, then use the same value
+    # to compute the remaining whole milliseconds for usleep. The branch skips
+    # the entire sleep, and both paths continue to RenderingDeviceNvn::Present.
+    wait = struct.pack('<14I', 0x528aaaa8, 0x72a840a8, 0x1e624000, 0x1e210800, 0x1e270101,
+                       0x1e212000, 0x5400012a, 0x528aaaa9, 0x72a840a9, 0x1e270121,
+                       0x52807d08, 0x1e203820, 0x1e390009, 0x1b087d20)
+    if img.find(wait, 0, text_end) < 0:
+        return ()
+    symbols = nso_syms.defined(img)
+    start, size = symbols.get('_ZN14LiquidRenderer17_OnProcessMessageEP13MessageHeader', (0, 0))
+    present, present_size = symbols.get('_ZN18RenderingDeviceNvn7PresentEP8RDWindow', (0, 0))
+    if (start | present) & 3 or not (0 < start < start + size <= text_end and 0 < present < present + present_size <= text_end):
+        return ()
+    sites = list(_sites(img[start:start + size], wait, size))
+    if len(sites) != 1:
+        return ()
+    at = start + sites[0]
+    sleep = at + len(wait)
+    if sleep + 12 > start + size:
+        return ()
+    sleep_call, load_window, present_call = struct.unpack_from('<3I', img, sleep)
+
+    def called_from(pc, word):
+        if word & 0xfc000000 == 0x94000000:
+            return pc + 4 * ((word & 0x1ffffff) - (word & 0x2000000))
+
+    sleep_target = called_from(sleep, sleep_call)
+    # The window argument loads into x0. Its field offset can vary by layout.
+    if sleep_target is None or load_window & 0xffc0001f != 0xf9400000 or called_from(sleep + 8, present_call) != present:
+        return ()
+    try:
+        if nso_match.Image(img, text_end)._plt_import(sleep_target) == 'usleep':
+            return at, at + 0x1c
+    except nso_match.MatchError:
+        pass
+    return ()
+
+
 def _sites(img, pattern, end):
     at = img.find(pattern, 0, end)
     while at >= 0:

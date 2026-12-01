@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, LDRX
+from nso_asm import ADRP, ADDI, BL, LDRX
 import fps_target
 
 RET = 0xd65f03c0
@@ -86,6 +86,30 @@ class FindTest(unittest.TestCase):
         g, f, why = find(image(*[reader] * N, lambda a: store(a, 30), *[lambda a: reader(a, g=GLOBAL2)] * N, lambda a: store(a, 30, g=GLOBAL2)))
         self.assertIsNone(g)
         self.assertTrue(why.startswith('[RED] '), why)
+
+
+class LiquidEngineTest(unittest.TestCase):
+    def test_only_the_named_render_wait_with_both_verified_calls_matches(self):
+        present, sleep = 0x500, 0x700
+        for start in (0x1000, 0x2040):
+            at = start + 0x10
+            img = image()
+            words = (0x528aaaa8, 0x72a840a8, 0x1e624000, 0x1e210800, 0x1e270101, 0x1e212000, 0x5400012a,
+                     0x528aaaa9, 0x72a840a9, 0x1e270121, 0x52807d08, 0x1e203820, 0x1e390009, 0x1b087d20,
+                     BL(at + 0x38, sleep), LDRX(0, 19, 0x4e0 // 8), BL(at + 0x40, present))
+            struct.pack_into('<17I', img, at, *words)
+            symbols = {'_ZN14LiquidRenderer17_OnProcessMessageEP13MessageHeader': (start, 0x100),
+                       '_ZN18RenderingDeviceNvn7PresentEP8RDWindow': (present, 4)}
+            with patch('nso_syms.defined', return_value=symbols), patch('nso_code.fde_ranges', return_value=[]), \
+                 patch('nso_match.Image._plt_import', side_effect=lambda target: 'usleep' if target == sleep else None):
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), (at, at + 0x1c))
+                struct.pack_into('<I', img, at + 0x3c, LDRX(0, 19, 0x4f0 // 8))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), (at, at + 0x1c))
+                struct.pack_into('<I', img, at + 0x38, BL(at + 0x38, sleep + 0x10))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), ())
+                struct.pack_into('<I', img, at + 0x38, words[14])
+                struct.pack_into('<I', img, at + 0x40, BL(at + 0x40, present + 0x10))
+                self.assertEqual(fps_target.liquid_render_limit(img, TEXT), ())
 
 
 class REEngineTest(unittest.TestCase):

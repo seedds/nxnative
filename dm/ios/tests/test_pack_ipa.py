@@ -362,15 +362,48 @@ class PackIpa(unittest.TestCase):
                     self.assertEqual(self.out.read_bytes(), before); self.assertEqual(Path(str(self.out) + '.idx').read_bytes(), index)
                     for suffix in ('.partial', '.clone'): self.assertFalse(Path(str(self.out) + suffix).exists())
 
+    def test_closes_old_ipa_before_replace(self):
+        self.run_pack()
+        load_index, replace, opened, closed_before_replace = pack.load_index, os.replace, [], []
+        def track_index(out):
+            result = load_index(out)
+            if result: opened.append(result[0])
+            return result
+        def checked_replace(src, dst):
+            if str(dst) == str(self.out): closed_before_replace.append(opened[-1].closed)
+            return replace(src, dst)
+        with patch.object(pack, 'load_index', track_index), patch.object(pack.os, 'replace', checked_replace):
+            self.run_pack()
+        self.assertEqual(len(opened), 1)
+        self.assertEqual(closed_before_replace, [True])
+        self.assertTrue(opened[0].closed)
+        self.assertEqual(self.reused, 6)
+        self.same_as_fresh()
+
+    def test_prefix_error_closes_old_ipa(self):
+        self.run_pack()
+        load_index, opened = pack.load_index, []
+        def track_index(out):
+            result = load_index(out)
+            if result: opened.append(result[0])
+            return result
+        with patch.object(pack, 'load_index', track_index), patch.object(pack, 'prefix', side_effect=OSError('prefix failed')):
+            with self.assertRaisesRegex(OSError, 'prefix failed'): self.run_pack()
+        self.assertEqual(len(opened), 1)
+        self.assertTrue(opened[0].closed)
+
     def test_non_apfs_mapping_never_reuses_files(self):
         self.assertEqual(pack.fs_type(self.tmp / 'missing'), b'')
         self.run_pack()
         for unsafe, filesystem, expected in (({str(self.rom)}, b'exfat', 2), ({str(self.app)}, b'exfat', 4), ({str(self.app), str(self.rom)}, b'', 0)):
             with self.subTest(unsafe=unsafe, filesystem=filesystem):
                 with patch.object(pack, 'fs_type', side_effect=lambda root: filesystem if root in unsafe else b'apfs') as fs, \
+                        patch.object(pack, 'load_index', wraps=pack.load_index) as load_index, \
                         patch.object(pack, 'load', wraps=pack.load) as loaded:
                     self.run_pack()
                 self.assertEqual(self.reused, expected)
+                self.assertEqual(load_index.call_count, int(expected > 0))
+                if expected == 0: self.assertEqual(self.kept, 0)
                 self.assertEqual({call.args[0] for call in fs.call_args_list}, {str(self.app), str(self.rom)})
                 self.assertEqual(fs.call_count, 2)
                 self.assertEqual(len(loaded.call_args_list), 6 - expected)

@@ -51,6 +51,7 @@ typedef struct {
                              // (nvn_mtl.m tbuf_lead); TEXD / TEXA of buffer textures: element 0's, element k's at tbx - 1 + k; 0 = none
     uint8_t sbx;             // SBUFU / SBUFQ: the binding's slot in the shader's length table (SBLEN, dmsh_abi.h DMSH_SBLEN_BANK) + 1, whose words bound its accesses (nvn_mtl.m sblen_put); 0 = unbounded
     uint8_t img_rd;          // IMG / IMGU / IMGP: 1 when the shader reads as well as writes the image (access::read_write)
+    uint8_t ptex;            // SAMP / SAMPU / SAMPI (including border twins): the TEX / TEXU / single-element TEXA binding it samples with (SPIRV-Cross names the pair <texture> and <texture>Smplr) + 1; 0 = not known. SAMPT takes the texture of its own slot
 } nvn_rbind;
 typedef struct {
     int nb, abi, nv;         // Binding count, argument buffer slot, vertex input count

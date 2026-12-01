@@ -174,6 +174,12 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+t_aniso_replay: t_aniso_replay.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_aniso_replay.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_aniso_replay
+check_t_aniso_replay: t_aniso_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_aniso_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_aniso_replay
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

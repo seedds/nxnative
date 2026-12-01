@@ -70,6 +70,9 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     }
                 }
 
+                // A phi with no source for the current block is not this pass's business: removing the branch
+                // does not change what it receives from its other predecessors. A phi with a source for the
+                // current block but none for the next block keeps the branch (IsSameValue(x, null) is false).
                 if (fromCurrent != null && !IsSameValue(fromCurrent, fromNext))
                 {
                     return false;

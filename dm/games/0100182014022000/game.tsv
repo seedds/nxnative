@@ -22,6 +22,8 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x5000000
 
+# The shared Unreal timing code finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
 depth_mode	zero
 shader_groups	#Engine/=engine #Gameface/=game
 shader_note	Grand Theft Auto: Vice City – The Definitive Edition shaders

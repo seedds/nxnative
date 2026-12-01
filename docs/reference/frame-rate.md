@@ -315,6 +315,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Check:** the recognizer found both supplied Apollo Justice builds at different singleton addresses and declined the tested PRAGMATA and Resident Evil 4 builds. Synthetic checks cover mismatched accessor slots, mismatched step fields and repeated runtime writes that preserve the adjacent base rate.
 - **Found on:** [Apollo Justice: Ace Attorney Trilogy](../../dm/games/010020D01B890000/README.md#frame-rate).
 
+### Hedgehog Engine 2's frame clock and resolution budget
+
+- **Symptom:** Sonic Frontiers holds 30 fps while asking NVN for one refresh per present on a 60 Hz display.
+- **Cause:** the engine sets a floating-point target in its frame clock. The scheduler takes its reciprocal for the frame period, uses that period for its `SleepThread` budget, and produces the step the game loop distributes to its updates. The dynamic resolution code reads the same target to get its budget in milliseconds.
+- **Fix:** `fps_target.py` follows the relative relocations from the clock's settings reset and from the dynamic resolution budget. Both must identify the same writable pointer slot and field, and only one pair may qualify. The rewriter emits the existing float FPS fixups for the host's `fps_target` setting. The engine continues to own the wait, simulation step and resolution policy.
+- **Binding:** engine. The reset and reader are matched from their instructions. The game profile chooses the target, and the recognizer resolves the addresses for each executable.
+- **Found on:** [Sonic Frontiers](../../dm/games/01004AD014BF0000/README.md#frame-rate), whose base and update binaries have the same timing code at different addresses.
+
 ### 120 fps follows the frame step
 
 - **Symptom:** with a game's target frame rate written to 120 and a 120 Hz display link, the game holds 120 where frames fit, but a scene whose frames take 14 ms runs in slow motion at 72 fps, and on a 60 Hz screen the whole game runs at half speed.

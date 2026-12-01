@@ -220,7 +220,7 @@ for w in ue_cvar_why:
 # ---- A target frame rate the game steps by (main: dm/tools/fps_target.py finds it by the code that reads and sets it, without a build ID) ----
 # The fixups table names the global pointer and the field (FPS_TARGET_PTR, FPS_TARGET_FIELD); the host writes the profile's fps_target there (hle_fpslock.c)
 import fps_target
-FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_re_engine(bytes(IMG), TEXT_END, DATA_OFF) if NAME == 'main' else (None, None, '')
+FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_float(bytes(IMG), TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, None, '')
 FPS_TARGET_F32 = FPS_TARGET_PTR is not None
 if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)

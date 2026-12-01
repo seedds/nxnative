@@ -111,13 +111,44 @@ class REEngineTest(unittest.TestCase):
 
     def test_re_engine_rate_and_global(self):
         with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
-            ptr, field, why = fps_target.find_re_engine(bytes(self.make_image()), TEXT, DATA)
+            ptr, field, why = fps_target.find_float(bytes(self.make_image()), TEXT, DATA, END)
         self.assertEqual((ptr, field), (GLOBAL, FIELD + 4), why)
 
     def test_rejects_disagreement_between_the_accessors_or_timing_paths(self):
         with patch('nso_code.fde_ranges', return_value=[(self.LOOP, self.LOOP + 32)]):
             for img in (self.make_image(other_slot=True), self.make_image(other_fixed_rate=True)):
                 self.assertIsNone(fps_target.find_re_engine(bytes(img), TEXT, DATA)[0])
+
+
+class HedgehogEngineTest(unittest.TestCase):
+    @staticmethod
+    def reset(at, ptr=GLOBAL, field=FIELD):
+        return obj(at, ptr, got=False)[:2] + [LDRX(19, 8), 0x39407008, 0x39004268, 0xb9401808,
+                                              str_w(8, 19, field), str_w(8, 19, 0x144), RET]
+
+    @staticmethod
+    def budget(at, ptr=GLOBAL, field=FIELD, got=False):
+        return obj(at, ptr, got) + [ldr_s(3, 8, field), 0x1e2e1002, fdiv(4, 2, 3), movz(8, 0x447a0000), fmov_s_w(5, 8),
+                                    0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068, RET]
+
+    def test_resolves_the_clock_when_its_slot_is_in_bss(self):
+        ptr = END + 0x100
+        img = image(lambda a: self.reset(a, ptr), lambda a: self.budget(a, got=True))
+        struct.pack_into('<q', img, RELA + 16, ptr)
+        result = fps_target.find_float(bytes(img), TEXT, DATA, ptr + 8)
+        self.assertEqual(result[:2], (ptr, FIELD), result[2])
+        self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, ptr)[0])
+
+    def test_rejects_a_budget_for_a_different_clock_or_field(self):
+        for budget in (lambda a: self.budget(a, GLOBAL2), lambda a: self.budget(a, field=FIELD + 4)):
+            img = image(self.reset, budget)
+            self.assertIsNone(fps_target.find_float(bytes(img), TEXT, DATA, END)[0])
+
+    def test_rejects_two_clocks(self):
+        img = image(self.reset, self.budget, lambda a: self.reset(a, GLOBAL2), lambda a: self.budget(a, GLOBAL2))
+        ptr, field, why = fps_target.find_float(bytes(img), TEXT, DATA, END)
+        self.assertEqual((ptr, field), (None, None))
+        self.assertTrue(why.startswith('[RED] '), why)
 
 
 if __name__ == '__main__':

@@ -235,11 +235,10 @@ static void fb_tick(int target, const char *src) {
     }
 }
 
-// The rewriter found either the integer rate the game steps by or RE Engine's
-// floating-point MaxFps. RE Engine keeps its separate base rate as a time unit.
+// The rewriter supplies the clock's target field and identifies whether it is a float or an integer.
 static int target_row(const module_t *m, lock_t *out) {
     if (!m->fps_target_ptr) return 0;
-    *out = (lock_t){ "", m->fps_target_f32 ? "RE Engine MaxFps" : "target frame rate", m->fps_target_ptr, m->fps_target_field,
+    *out = (lock_t){ "", "target frame rate", m->fps_target_ptr, m->fps_target_field,
         m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };
     return 1;
 }

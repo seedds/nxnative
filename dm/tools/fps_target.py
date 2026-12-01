@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A target frame rate the game steps by, found in main by the code that reads and sets it, without a build ID: patch_nso.py writes its place into main's fixups (FPS_TARGET_PTR, the
 global pointer's offset, and FPS_TARGET_FIELD, the field's offset in the object it points to), and the host writes the profile's fps_target there (hle_fpslock.c).
-The field is an int32 frame rate in an object a global points to. Its readers load it into a float register, convert it and divide 60.0 by it: the vsyncs one frame stands for, by which
+For an int32 frame rate, readers load it into a float register, convert it and divide 60.0 by it: the vsyncs one frame stands for, by which
 they step the game (ldr sN, [xB, #F]; scvtf sC, sN; fdiv sD, s60, sC, the 60.0 made by movz wK, #0x4270, lsl #16 and fmov). The game sets it with an immediate 30 or 60 (str wK, [xB, #F]).
 The object's address is loaded from the global each time: ldr xB, [xA], xA made by adrp + add (the global) or adrp + ldr (its GOT slot, the module's relative relocations applied).
 A field with at least MIN_READERS such readers and a store of 30 is the target; exactly one must be, or nothing is written (two give a [RED] line).
@@ -170,6 +170,43 @@ def find_re_engine(img, text_end, data_off):
     return ptr, field, f'RE Engine MaxFps at [{ptr:#x}]+{field:#x}'
 
 
+def find_hedgehog_engine(img, text_end, data_off, data_end):
+    """Find the Hedgehog Engine 2 frame clock through its settings writer and resolution budget reader."""
+    word = struct.Struct('<I')
+    global_of = globals_of(img)
+    # The frame-clock reset copies its mode and FPS from the settings object, then starts a new timing sample.
+    reset = struct.pack('<3I', 0x39407008, 0x39004268, 0xb9401808)  # ldrb w8,[x0,#0x1c]; strb w8,[x19,#0x10]; ldr w8,[x0,#0x18]
+    settings = set()
+    for at in _sites(img, reset, text_end):
+        store = at + len(reset)
+        if store + 8 > text_end: continue
+        rate, measured = struct.unpack_from('<II', img, store)
+        if rate & 0xffc003ff != 0xb9000268 or measured != 0xb9014668: continue  # str w8,[x19,#FPS]; str w8,[x19,#0x144]
+        ptr = global_of(store, 19)
+        if ptr is not None and data_off <= ptr <= data_end - 8 and ptr % 8 == 0:
+            settings.add((ptr, (rate >> 10 & 0xfff) * 4))
+    # Dynamic resolution uses 1000 * (1 / FPS) from the same clock. The scheduler uses 1 / FPS for its wait and simulation step.
+    budget = struct.pack('<8I', 0x1e2e1002, 0x1e231844, 0x52a88f48, 0x1e270105,  # 1 / FPS, load 1000.0f
+                         0x528aaac8, 0x72a830a8, 0x1e250884, 0x1e202068)  # load fallback bits, multiply, compare FPS with zero
+    candidates = set()
+    if settings:
+        for at in _sites(img, budget, text_end):
+            if at < 4: continue
+            load, = word.unpack_from(img, at - 4)
+            if load & 0xffc003ff != 0xbd400103: continue  # ldr s3,[x8,#FPS]
+            clock = global_of(at - 4, 8), (load >> 10 & 0xfff) * 4
+            if clock in settings: candidates.add(clock)
+    if len(candidates) > 1: return None, None, '[RED] multiple Hedgehog Engine 2 frame clocks'
+    if not candidates: return None, None, ''
+    ptr, field = candidates.pop()
+    return ptr, field, f'Hedgehog Engine 2 frame clock at [{ptr:#x}]+{field:#x}'
+
+
+def find_float(img, text_end, data_off, data_end):
+    ptr, field, why = find_re_engine(img, text_end, data_off)
+    return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
+
+
 def _sites(img, pattern, end):
     at = img.find(pattern, 0, end)
     while at >= 0:
@@ -184,6 +221,6 @@ if __name__ == '__main__':
         try: m = nso.read(path)
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
         img = bytes(m.image)
-        g, f, why = find_re_engine(img, m.text_end, m.segments[2][0])
+        g, f, why = find_float(img, m.text_end, m.segments[2][0], len(img) + m.bss)
         if not why: g, f, why = find(img, m.text_end, m.segments[1][0], m.segments[2][0])
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

@@ -34,3 +34,5 @@ shader_note	Sonic Frontiers shaders
 # ---- Graphics ----
 # The game selects near = 0 at device initialization. Offline pipelines use the same vertex entry.
 depth_mode	zero
+# Use the engine frame clock located by fps_target.py.
+fps_target	60

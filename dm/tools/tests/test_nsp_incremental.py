@@ -2088,4 +2088,72 @@ class StreamedFingerprints(unittest.TestCase):
         self.assertLess(peak, 3 << 20)
 
 
+class ExtractAocCleanup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.work = self.tmp / 'work'; self.work.mkdir()
+        self.logs = self.tmp / 'logs'; self.logs.mkdir()
+
+    def _make_img(self, dst):
+        import romfs_image
+        src = self.tmp / f'src_{dst.stem}_{len(list(self.tmp.iterdir()))}'
+        src.mkdir(parents=True)
+        (src / 'dlc.bin').write_bytes(b'dlc-data')
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        romfs_image.pack(src, dst)
+
+    def test_removed_dlc_retires_cached_aoc_and_keeps_external_dlc(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        dlc_nsp = self.tmp / 'dlc1.nsp'; dlc_nsp.write_bytes(b'nsp-dlc-1')
+        ext_dir = self.tmp / 'ext_dlc'; self._make_img(ext_dir / '1.img')
+
+        def fake_run(cmd, log, **kw):
+            self._make_img(Path(cmd[4]))
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'run', side_effect=fake_run):
+            ext_out = nsp.stage_external_dlc(self.work, ext_dir)
+            self.assertEqual(ext_out, self.work / 'external-dlc/aoc')
+
+            out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': [(tid, 0, dlc_nsp)]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            self.assertTrue((self.work / 'aoc/1.img').is_file())
+            self.assertTrue((self.work / 'aoc.key').is_file())
+
+            # Seed leftover partials and decoder source memo alongside work/aoc.
+            (self.work / 'aoc.partial').mkdir()
+            (self.work / 'aoc.old.partial').mkdir()
+            (self.work / 'aoc.sources').write_text('stale\n')
+
+            # Source rebuild with 0 DLC removes all cached DLC artifacts and does not touch external-dlc.
+            res = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': []}, self.logs)
+            self.assertIsNone(res)
+            for stale in ('aoc', 'aoc.key', 'aoc.partial', 'aoc.old.partial', 'aoc.sources'):
+                self.assertFalse((self.work / stale).exists(), stale)
+            self.assertTrue((self.work / 'external-dlc/aoc/1.img').is_file())
+
+            # Subsequent existing-build repack sees no ghost DLC.
+            repack = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'extracted': True, 'dlc': []}, self.logs)
+            self.assertIsNone(repack)
+
+    def test_nup_and_dump_pack_dlc_clear_stale_nsp_key(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        with mock.patch.object(nsp, 'PROG', mock.Mock()):
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_nup, 'pack_dlc') as pack_nup_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'nup': object(), 'dlc': [(tid, 0, 'k')]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_nup_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_dump, 'pack_dlc') as pack_dump_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dump': True, 'dlc': [(tid, 0, [])]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_dump_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+
 if __name__ == '__main__': unittest.main()

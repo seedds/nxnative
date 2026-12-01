@@ -738,6 +738,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - BALL x PIT keeps most of its shaders in the player's loose serialized files (`resources.assets`, `sharedassets1.assets`, the built-in resources), which have no type trees; they borrow the `Shader` tree its 10 shader bundles carry (`shader_split.py` defers a file that raises `NoTree` to a second pass), so it needed no layout either.
 - **Found on:** [Hollow Knight: Silksong](../../dm/games/010013C00E930000/README.md) (Unity 6000.0.50f1): 2,450 stage shaders: 1,189 vertex, 1,193 pixel, 67 compute and one geometry shader, which does not build; 11 of them are the player's own in `main`. [BALL x PIT](../../dm/games/010086A022444000/README.md) (6000.0.62f1): 38,099 shaders, most of them in the loose files. [Silver Pines](../../dm/games/0100D5B026844000/README.md) (6000.3.15f1): 56,386 stage shaders in its Addressables bundles, read with no change.
 
+### UnityFS bundles with a short prefix
+
+- **Symptom:** The game reaches the title screen, but the host reports `shader … is not in the shader map` and `program has no vertex shader`. The split has already read the player's Unity assets and the ordinary Addressables bundles.
+- **Cause:** Some loose assets contain a complete UnityFS bundle after a short prefix. The splitter only recognized the magic at byte zero, so it never decoded those bundles' Shader objects.
+- **Fix:** `unityfs.bundle_payload` looks for the magic within the first 256 bytes. It checks the format version and block-info lengths and requires the declared bundle to reach the end of the file, allowing up to three zero padding bytes. The splitter sends that payload through the ordinary Unity reader, including its second pass for borrowed type trees.
+- **Found on:** [PARANORMASIGHT: The Mermaid's Curse](../../dm/games/0100FA801DB0A000/README.md#found-on-this-game).
+- **Check:** `test_unity_text_glslc.py` checks shader extraction from a prefixed bundle with trailing padding and rejects incidental or truncated headers.
+
 ### Unity ComputeShader objects
 
 - **Symptom:** the 3D battle scene was black behind a correct UI, with `[RED] shader 854a8afc9d07f88d is not in the shader map` and `the dispatched program has no compute shader`.

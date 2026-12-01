@@ -245,7 +245,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Paper Mario: The Origami King](0100A3900C3E2000/README.md) | `0100A3900C3E2000` | 1.0.1 | 8.3.1 | Intelligent Systems' engine on NintendoWare | NVN | — |
 | [Paper Mario: The Thousand-Year Door](0100ECD018EBE000/README.md) | `0100ECD018EBE000` | 1.0.1 | 15.3.2 | Intelligent Systems' engine on NintendoWare | NVN | 60 fps target |
 | [PARANORMASIGHT: The Mermaid's Curse](0100FA801DB0A000/README.md) | `0100FA801DB0A000` | 1.1.1 | 19.3.13 | Unity 6000.0.46f1 IL2CPP, FMOD | NVN | — |
-| [PARANORMASIGHT: The Seven Mysteries of Honjo](01006E5019C5A000/README.md) | `01006E5019C5A000` | 1.2 | 14.3.0 | Unity 2021.3.8f1 IL2CPP, FMOD | NVN | — |
+| [PARANORMASIGHT: The Seven Mysteries of Honjo](01006E5019C5A000/README.md) | `01006E5019C5A000` | 1.2 | 14.3.0 | Unity 2021.3.8f1 IL2CPP, FMOD | NVN | [60 fps target](01006E5019C5A000/README.md#frame-rate) |
 | [Patrick's Parabox](0100E44016C22000/README.md) | `0100E44016C22000` | 1.0.1 | 13.3.7 | Unity 2020.3.30f1 IL2CPP | NVN | — |
 | [Pentiment](010036F01AE9E000/README.md) | `010036F01AE9E000` | 1.3.2 | 16.2.0 | Unity 2021.3.23f1 IL2CPP, FMOD | NVN | — |
 | [Persona 3 Portable](0100DCD01525A000/README.md) | `0100DCD01525A000` | 1.0.2 | 14.3.0 | Atlus in-house (CRI middleware) | NVN | — |

@@ -14,6 +14,14 @@ On an Apple M6 with macOS 27.2.1 (26B131) and Xcode 27.2 (27B52), the developmen
 
 For a Mac development run, use `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac` and add `DM_METAL_HUD=1` to the printed command. Use the D-pad to select **Start Game** and A to confirm and advance the dialogue. In handheld mode (`DM_OPMODE=0`), touch also selects **Start Game**.
 
+## Frame rate
+
+The profile defaults to 60 fps. The launcher's **Frame rate** setting or `DM_FPS_TARGET=30` restores 30 fps. The shared matcher finds both settings through Unity's internal calls. The host changes `QualitySettings.vSyncCount` from 2 to 1 and `Application.targetFrameRate` from 30 to 60, and presents once per display tick. [Unity's frame limiter](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+In the same 10-second title-screen window on the Apple M6, the stock and 60 fps runs presented 300 and 600 frames, with median frame times of 33.33 ms and 16.66 ms. In the opening Storyteller sequence from 31 to 40 seconds, the medians were 33.33 ms and 16.67 ms. The same timed inputs reached the same animation pose and dialogue line at 39 seconds, a few characters apart in the text reveal. Neither run logged a runtime `[RED]` message.
+
+The rebuilt profile reached 60.0 fps on the title and 59.7 fps over the same Storyteller window, with zero audio underruns. The 30 fps option reached 30.0 fps on the title. Overriding only the presentation interval also reached about 60 fps, but left Unity's timing settings at their stock values and logged 153 underruns in its first 2,000 audio callbacks.
+
 ## Found on this game
 
 - The 35 prefixed UnityFS bundles add 20 unique shaders. The opening's missing shader keys `2addcb788059941c` and `f32b45a1a5ddb02f` are both in `Data/StreamingAssets/a001` and other scene bundles. [UnityFS bundles with a short prefix](../../../docs/reference/shaders.md#unityfs-bundles-with-a-short-prefix)

@@ -5,6 +5,9 @@ name	Wolfenstein II: The New Colossus
 ipa	WolfensteinIITheNewColossus.ipa
 app_category	public.app-category.games
 
+# Present at 60 Hz. Give the adaptive game clock room for frame intervals shorter than 1/60 s.
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
+
 build	v131072	1.2	main=f2fe5ef877839f4f9334388d278366b2	sdk=9de92bad67c4150268943ab4843ace65
 package	v131072
 shader_versions	v131072

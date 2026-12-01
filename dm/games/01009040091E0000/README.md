@@ -4,9 +4,15 @@ The [profile](game.tsv) registers Switch update 1.2 (`v131072`) over the supplie
 
 ## Memory and graphics
 
-The NPDM declares zero system resource. Startup sets a 3.14 GiB heap in the 3.25 GiB heap region. The game sets NVN depth to near = 0 before presenting and requests present interval 2. The shared rewriter handles both modules and applies the existing SDK 4 rules.
+The NPDM declares zero system resource. Startup sets a 3.14 GiB heap in the 3.25 GiB heap region. The game sets NVN depth to near = 0 before presenting. The shared rewriter handles both modules and applies the existing SDK 4 rules.
 
 The 1.2 RomFS contains `gameresources.resources`, `patch_1.resources` and `patch_2.resources`. Across the three archives, 2,611 render programs yield 4,366 distinct NVN stages (1,663 vertex, 1,577 pixel, 583 compute and 543 geometry). The split recovered both shader keys from the first NVN present.
+
+## Frame rate
+
+The Switch defaults to a two-refresh swap interval and a 30 Hz adaptive gameplay tick ceiling. The profile passes `+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` through id Tech's command-line parser. The one-refresh interval targets 60 fps. The 90 Hz adaptive ceiling lets the engine account for short frame intervals using elapsed time. A 60 Hz ceiling clipped them and advanced game time about 7% too fast in the submarine room. The renderer's dedicated Bink mode still requests a two-refresh interval. The published [FPSLocker 1.2 configuration](https://github.com/masagrator/FPSLocker-Warehouse/blob/v4/SaltySD/plugins/FPSLocker/patches/01009040091E0000/F2FE5EF877839F4F.yaml) identifies the same adaptive tick variable.
+
+The stock and 60 fps runs both reached the standing submarine checkpoint on an Apple M6 Mac. Median frame time in the room fell from 31.5–32.3 ms to 15.7–16.7 ms. With the 90 Hz ceiling, 1,320 frames took 21.942 wall seconds (60.2 fps) while the game clock advanced 21.944 seconds. The scripted 60 fps runs used `DM_FOCUS_KEEP=1` because the game suppresses input when its window loses focus.
 
 ## Mac validation
 

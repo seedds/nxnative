@@ -10,6 +10,7 @@ name	Green Hell
 ipa	GreenHell.ipa
 app_category	public.app-category.games
 pad_layout	full
+fps_target	60
 
 # ---- Versions ----
 build	v0	1.0	main=0b0ed086a895204cbdc0ca518dbd90fe	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76

@@ -169,7 +169,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Game Boy Advance – Nintendo Classics](010012F017576000/README.md) | `010012F017576000` | 3.2.0 | 20.5.3 | Nintendo's own Game Boy Advance emulator (Lua UI, NintendoSDK_movie) | NVN | — |
 | [Ghost Trick: Phantom Detective](010029B018432000/README.md) | `010029B018432000` | 1.0.0 (base) | 13.3.0 | Capcom's RE Engine, Wwise | NVN | — |
 | [Grand Theft Auto III – The Definitive Edition](0100C3C012718000/README.md) | `0100C3C012718000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | [60 fps target](0100C3C012718000/README.md#frame-rate) |
-| [Grand Theft Auto: San Andreas – The Definitive Edition](010065A014024000/README.md) | `010065A014024000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | — |
+| [Grand Theft Auto: San Andreas – The Definitive Edition](010065A014024000/README.md) | `010065A014024000` | 1.0.8 (Mac tested) | 10.4.1 | Unreal Engine 4.26, NintendoSDK_movie | NVN | [60 fps target](010065A014024000/README.md#frame-rate) |
 | [Graveyard Keeper](0100B6800B5C8000/README.md) | `0100B6800B5C8000` | 1.0.0.4633 | 7.3.2 | Unity 2018.3.6f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](0100B6800B5C8000/README.md#frame-rate) |
 | [Graveyard Keeper 2](0100005027A18000/README.md) | `0100005027A18000` | 1.0.5 | 21.4.4 | Unity 6000.3.9f1 IL2CPP, FMOD, NintendoSDK_movie | NVN | [60 fps target](0100005027A18000/README.md#frame-rate) |
 | [Guacamelee! 2](01007E100456C000/README.md) | `01007E100456C000` | 1.0.4 (provisional Mac profile) | 5.3.0 | DrinkBox Studios' engine, FMOD | NVN | — |

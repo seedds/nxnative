@@ -167,6 +167,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Fire Emblem Engage](0100A6301214E000/README.md) | `0100A6301214E000` | 2.0.0 | 12.3.7 | Unity 2020.3.18f1 IL2CPP, Wwise | NVN | 60 fps target |
 | [Fire Emblem Fortune's Weave](04007EF01F8AE000/README.md) | `04007EF01F8AE000` | v131072 (Switch 2) | 22.2.0 (Ounce) | Intelligent Systems' engine, NintendoWare | NVN2 | 60 fps target, [120 fps option](04007EF01F8AE000/README.md#frame-rate) |
 | [Fire Emblem: Three Houses](010055D009F78000/README.md) | `010055D009F78000` | 1.2.0 | 6.5.0 | Koei Tecmo's KTGL | NVN | [60 fps mode](010055D009F78000/README.md#frame-rate) |
+| [Frostpunk](0100B1C0249B4000/README.md) | `0100B1C0249B4000` | 1.0.1 (Mac tested) | 20.5.19 | 11 bit studios' Liquid Engine | NVN | — |
 | [Game Boy – Nintendo Classics](0100C62011050000/README.md) | `0100C62011050000` | 3.1.0 | 20.5.3 | Nintendo's own Game Boy / Game Boy Color emulator (Lua UI, NintendoSDK_movie) | NVN | — |
 | [Game Boy Advance – Nintendo Classics](010012F017576000/README.md) | `010012F017576000` | 3.2.0 | 20.5.3 | Nintendo's own Game Boy Advance emulator (Lua UI, NintendoSDK_movie) | NVN | — |
 | [Ghost Trick: Phantom Detective](010029B018432000/README.md) | `010029B018432000` | 1.0.0 (base) | 13.3.0 | Capcom's RE Engine, Wwise | NVN | — |

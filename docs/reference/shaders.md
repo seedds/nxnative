@@ -397,6 +397,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `pdat_jobs` and `pdat_shaders` in `shader_split.py`: a byte range of the archive per job, every zstd frame whose decoded tag is `PMAP`, and control sections outside any frame. The catalog is not read. A frame's first block can be 128 KB, and zstd gives no output before it has the whole block, so the tag check feeds it that much: fed 4 KB, 21,962 of 27,540 shaders were silently left out. A loose `.ndsr` file also never reached `ndsr_shaders` (the prefilter for loose files did not know its magic); it does now: `Bin/Nvn2-upper_left.ndsr`, 28 shaders, in Star Fox's and Bananza's record layout from +0x10.
 - **Found on:** [Kirby Air Riders](../../dm/games/040077201BE50000/README.md): 27,568 shaders, 13,078 pixel, 8,092 compute, 6,322 vertex and 76 geometry.
 
+### Shader files in Liquid Engine archives
+
+- **Symptom:** the shader split finds no NVN stages in a RomFS whose archives come in `.idx`, `.str` and `.dat` files. Treating `.dat` as a loose zstd stream also inflates unrelated textures and other assets.
+- **Cause:** Liquid Engine stores separately compiled NVN stages as indexed archive members. The 11-byte header starts with `00 05 02`, then gives the entry count and a reserved word. Each 29-byte index entry gives a name hash, stored and decoded lengths, a data offset and a zstd flag. The string table associates hashes with names. Shader members start with `0xcdbe5660` and contain a version-4 header, a code area, a control section and the HLSL include list.
+- **Fix:** `shader_split.py` takes the three companion files as one archive. It probes each member's magic after decoding at most the first zstd block, then reads the full member for the shader stages. Standalone vertex stages use the fragment input cover. `test_split_liquid.py` checks a synthetic RomFS image, stored and compressed stages, and malformed entries.
+- **Found on:** [Frostpunk](../../dm/games/0100B1C0249B4000/README.md), whose `common.dat` supplies all 2,550 stages.
+
 ### LZ4-chained zip members behind a VZIP preamble, and shader binaries of one stage
 
 - **Symptom:** a Switch 2 game's RomFS is one `data.zip` that does not start with a zip's local header, zipfile reads a member of it only to stop on `Bad CRC-32`, and the split finds no shader: every member is listed as stored, yet most are smaller on disk than their file size.
@@ -2994,13 +3001,20 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `dmsh_reflect.py` `c2_array` names it `tex_c2a` / `samp_c2a` with the c2 byte offset of element 0; the replay fills element k from the slot whose c2 word is at that offset + 8k (combined, else separate), and the dummy elsewhere (`NVN_RB_TEXA` / `NVN_RB_SAMPA`, `c2_handle`).
 - **Found on:** [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) (586 pixel shaders, the shadow cascades).
 
+### A direct texture instruction reads a sampler-table word
+
+- **Symptom:** `reflection conversion failed: B binding fp_t_tcb_15A has no resolved slot number`. The same error can name `15C` or `15E`.
+- **Cause:** a direct Maxwell `TEX` or `TEXS` instruction supplies a c2 handle-word index. These indices are bytes `0x568`, `0x570` and `0x578`, in the separate-sampler table. The Switch SDK writes that table at `0x568 + 8 × slot`; the translated shader reads the texture ID from the low 20 bits and the sampler ID from the rest of the word. The reflector only assigned a texture binding to words in the combined or separate-texture tables.
+- **Fix:** a direct read of an aligned word in the sampler table uses the existing c2 texture binding path for one argument and the separate sampler binding for the same slot. The replay uses the low bits as stored, including the ordinary handling of texture ID zero. Other direct handles and two-word handles keep their bindings.
+- **Found on:** [Frostpunk](../../dm/games/0100B1C0249B4000/README.md), 40 SMAA pixel shaders. `test_dmsh_reflect.py` and `t_refl` cover the scalar binding, sampler twin and bounds.
+
 ### Arrays of c2 handles cover the whole table, with a separate sampler word
 
 - **Symptom:** `[RED] shader … reflection conversion failed: B binding fp_t2d_cb196610_10570000 has no resolved slot number`, then, with that resolved, `… reads driver-bank locations at run time that the replay layer cannot fill: c2 dynamic index`; the shader does not load and its draws are skipped.
 - **Cause:** two gaps in [An array of handles from the driver table c2](#an-array-of-handles-from-the-driver-table-c2). The translator sized every texture array from a buffer at 32 elements (`Program.cs` `QueryTextureArrayLengthFromBuffer`) and clamps the index to the last one, but over c2 the index is any handle word's byte offset ÷ 8: EA SPORTS FC 27's pixel shader `dc446d7f52c14ea6` loops over separate texture slots i = 1, 2, …, reads each handle word at c2 byte 0x168 + 8i and samples element 45 + i, so every element it picked was clamped to 31 (a combined slot). And the handle is type 1: `BindlessToArray` ORs one fixed separate sampler word (c2 byte 0x570, separate sampler slot 1) into every element's handle, which `c2_array` did not decode (it took only `_cb2_` with type 0), so the texture array had no slot and its sampler array took that one slot.
 - **Fix:** a chain change. `Program.cs` gives an array over c2 one element per handle word up to the end of the separate sampler table (`C2HandleWords`, 301; other buffers keep 32), `c2_array` decodes type 1 with the sampler word in c2 too (`soff` in the reflection), and the replay ORs that word into each element's handle for the samplers (`NVN_RB_SAMPA`; `c2_handle` now also answers the separate sampler table). `nvn_rbind.n` is 16 bits and `NVN_REFL_MAXARG` 768 (such a pair takes 602 argument entries). The same loop reads each handle word itself at a computed c2 index (`fp_c2._m0[int(_237)]`, to test the light's handle), which `unfillable` refused for any bank; the replay fills c2's handle tables whole (`DRV2` in `encode_args`), so a computed index into c2 is accepted, and one into c0, filled only in its tables, still refused. Luigi's Mansion 3's cascade arrays become 301 long as well; the host fills the elements past the handles with the dummy.
 - **Found on:** [EA SPORTS FC 27](../../dm/games/0100C49025D3E000/README.md) (its lights in a match).
-- **Check:** `test_dmsh_reflect.py` (`DriverTableArrays`, `DriverReads`) and `test_dmsh_abi.py` (the translator's table length agrees with the header).
+- **Check:** `test_dmsh_reflect.py` (`DriverTableBindings`, `DriverReads`) and `test_dmsh_abi.py` (the translator's table length agrees with the header).
 
 ### A texture slot that shares its c2 word with an image slot
 

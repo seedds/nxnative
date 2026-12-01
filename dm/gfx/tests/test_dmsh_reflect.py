@@ -178,7 +178,7 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
-class DriverTableArrays(unittest.TestCase):
+class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -194,6 +194,21 @@ class DriverTableArrays(unittest.TestCase):
     def test_sampler_word_in_another_buffer_is_not_a_driver_table_array(self):   # the sampler word in c3 (slots 0x40002): not this form
         got = self.reflect([('array<texture2d<float>, 301>', 'fp_t2d_cb262146_10570000', 0)])
         self.assertNotEqual(got[0]['kind'], 'tex_c2a')
+
+    def test_direct_handle_in_sampler_table(self):
+        tex, samp, twin = self.reflect([
+            ('texture2d<float>', 'fp_t_tcb_15C', 0),
+            ('sampler', 'fp_t_tcb_15CSmplr', 1),
+            ('sampler', 'fp_t_tcb_15CSmplr_w', 2),
+        ])
+        self.assertEqual((tex['kind'], tex['off']), ('tex_c2a', 0x570))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp', 1))
+        self.assertEqual((twin['kind'], twin['reg'], twin['border_bit']), ('samp', 1, 0))
+
+    def test_direct_handle_outside_sampler_table_stays_unresolved(self):
+        tex, samp = self.reflect([('texture2d<float>', 'fp_t_tcb_25A', 0), ('sampler', 'fp_t_tcb_25ASmplr', 1)])
+        self.assertEqual((tex['kind'], tex['reg']), ('tex', None))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp_tex', None))
 
 
 class UniformArraysWithDriverSampler(unittest.TestCase):

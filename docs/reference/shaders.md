@@ -115,6 +115,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_narc.py` checks malformed headers, sections, tables and members, alongside the valid packed shader banks. `test_fuzz_corpus.py` replays the minimized synthetic CI input and its truncated header.
 - **Found on:** the [nightly fuzz run of November 14, 2026](https://github.com/seedds/nxnative/actions/runs/43584958990); no game files.
 
+### Spelunky 2 shaders in the embedded asset archive
+
+- **Symptom:** the split finds zero shaders although the executable references over a hundred `spel2:/Data/ShadersNX/*.nvn` paths. RomFS holds only an empty marker file.
+- **Cause:** the executable stores the assets in a packed region between code ranges. Members carry a path hash and stored length, with the shader payloads encrypted and compressed. Each decoded shader contains a length-prefixed NVN code area followed by a length-prefixed control section. Some control sections have compiler reflection appended after their declared control length.
+- **Fix:** `spelunky_assets.py` locates and validates the index using the embedded shader paths, then decodes only those members. `shader_split.py` checks each stage and takes the control length used by NVN before hashing. The archive construction was also documented for the PC release. [Modlunky2 archive reader](https://github.com/spelunky-fyi/modlunky2/blob/main/crates/ml2_assets/src/assets.rs)
+- **Found on:** [Spelunky 2](../../dm/games/01007EC013ABC000/README.md).
+
 ### Sumo Ninty_NX shaders and MuxFDMR streams
 
 - **Symptom:** the split finds no shaders in `main` or RomFS, while reporting control sections in `main` with no code area. The game has `.sp4` resources and loose `.nvnbin` files rather than BNSH archives or whole GLSLC outputs.

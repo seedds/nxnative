@@ -318,8 +318,10 @@ static void *alias_windows_thread(void *arg);
 static void *regions_thread(void *arg);
 static void mem_init_once(void) {
     size_t pg = (size_t)getpagesize();
+    size_t alignment = DM_GAME_MEM_ALIAS_ALIGN;
     if (RESERVE < 0x10000000 || DM_GAME_MEM_ALIAS > RESERVE - 0x10000000 ||
         DM_GAME_MEM_STACK > RESERVE - 0x10000000 - DM_GAME_MEM_ALIAS ||
+        (alignment && ((alignment & (alignment - 1)) || (alignment & (pg - 1)))) ||
         ((RESERVE | DM_GAME_MEM_ALIAS | DM_GAME_MEM_STACK) & (pg - 1)))
         die("guest address-space profile has invalid native boundaries");
     // The alias region is the console's on the Mac (64 GB for Switch 1, 128 GB for Switch 2; or the profile's, when larger): games lay their regions out for that much, and what the
@@ -327,14 +329,27 @@ static void mem_init_once(void) {
     // Edition (two 60 GB reservations) at start. It is address space, not memory: the application pool bounds what is mapped. DM_ALIAS_SIZE=<bytes> sets another size, the heap and
     // stacks as they are; the profile's value reproduces an iPhone's address space on the Mac (the NSP script's heap check)
     size_t alias = dm_alias_size_for(dm_sdk_ounce());
-    g_reserve = RESERVE - DM_GAME_MEM_ALIAS + alias;
-    g_as = mmap(NULL, g_reserve, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    size_t alias_offset = RESERVE - DM_GAME_MEM_ALIAS;
+    size_t padding = alignment ? alignment - pg : 0;
+    if (alias_offset > SIZE_MAX - padding || alias > SIZE_MAX - alias_offset - padding)
+        die("guest address-space reservation is too large");
+    g_reserve = alias_offset + alias;
+    g_as = mmap(NULL, g_reserve + padding, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (g_as == MAP_FAILED) {
 #if TARGET_OS_IPHONE
         if (g_reserve > ((size_t)6 << 30))
             die("reserve guest AS (%.2f GiB, errno %d): on iOS reservations over 6 GiB require com.apple.developer.kernel.increased-memory-limit (up to 64 GiB on tested iOS 27.2 devices) or com.apple.developer.kernel.extended-virtual-addressing", g_reserve / 1073741824.0, errno);
 #endif
         die("reserve guest AS (%.2f GiB, errno %d)", g_reserve / 1073741824.0, errno);
+    }
+    if (padding) {
+        // Keep the heap and stack sizes while choosing the guest alias region's base alignment.
+        size_t before = -(uintptr_t)(g_as + alias_offset) & (alignment - 1);
+        size_t after = padding - before;
+        if ((before && munmap(g_as, before)) ||
+            (after && munmap(g_as + before + g_reserve, after)))
+            die("trim aligned guest address-space reservation (errno %d)", errno);
+        g_as += before;
     }
     guest_file_init();
     // Fixed partition (all inside the reserved block): 256 MB in front, the heap, the stacks, then the alias region. Mario: a heap region of 1.625 GB, stack 256 MB, alias 2.875 GB.

@@ -5852,6 +5852,32 @@ def nso_image(path):   # an NSO's image (dm/tools/nso.py); nso.Error (a ValueErr
     import nso
     with open(path, 'rb') as f: return bytes(nso.load(f.read(), path).image)
 
+def spelunky_shaders(img, label):
+    from spelunky_assets import shader_members
+    found = []
+    try:
+        for path, data in shader_members(img):
+            where = f'{label}#{path}'
+            code_size, = field(data, '<I', 0, where)
+            stored_ctl, = field(data, '<I', 4 + code_size, where)
+            code = span(data, 4, code_size, where)
+            ctl = span(data, 8 + code_size, stored_ctl, where)
+            size, = field(ctl, '<I', 0x20, where)
+            if len(data) != 8 + code_size + stored_ctl or size > stored_ctl:
+                red(f'{where}: shader lengths do not fit the member')
+            # Some pixel members append reflection after the control bytes the NVN key uses.
+            ctl = ctl[:size]
+            stage = glslc_stage(ctl, code)
+            if stage not in ('vs', 'ps'):
+                red(f'{where}: invalid shader stage')
+            if why := check(where, stage, ctl, code):
+                red(f'{where}: {why}')
+            found.append((where, stage, ctl, code))
+    except ValueError as error:
+        red(f'{label}: {error}')
+    return found
+
+
 def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
     return [scan_file(j) for j in jobs]
 
@@ -5946,6 +5972,8 @@ def main():
         found += glslc_shaders(img, 'main' + ('@' + tag if tag else ''), need=False)
         found += tfxo_streams(img, 'main' + ('@' + tag if tag else ''))   # YEBIS's effect file, a zlib stream in main (Pokémon Sword)
         found += retro_main_forms(img, 'main' + ('@' + tag if tag else ''))   # Retro's startup material archive, LZSS in main (Donkey Kong Country: Tropical Freeze)
+        if b'spel2:/Data/ShadersNX/' in img:
+            found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''), {c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})   # compared at their own length, as raw_shaders reads them
         # NROs the game decodes at run time (Mario Tennis Fever: main is a boot stub, and the real code's data holds 11 shaders the game draws its UI and sky with): scanned like main, as no RomFS file holds them

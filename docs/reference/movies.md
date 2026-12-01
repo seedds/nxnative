@@ -267,8 +267,8 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - **Symptom:** The intro stalls after `movie: client audio output buffer is 2048 bytes, this packet needs 4096`.
 - **Cause:** Halley's player divides the SDK's output capacity by two to size its PCM16 buffer (`main+0x8756ec` in Wargroove 2.1.7). NintendoSDK_movie 9.3.0 reports 4096 bytes per channel (`subsdk0+0x123480`). The host had reported the size of one decoded LC frame, 2048 bytes per channel, so the client allocated half a frame. The same SDK capacity calculation is present in sampled movie modules from 4.4.1 through 20.5.22.
 - **Fix:** At the first AAC decoder, the host looks for Halley's `NXMoviePlayer` RTTI name and `Movie/NX` plugin name in the executable's read-only data. A match selects the SDK capacity. The decoded byte count stays the size of the packet. Other players keep the frame-sized answer used by [Mario vs. Donkey Kong](#aac-output-buffer-size-is-one-frame), whose player appends its full allocation to AudioOut.
-- **Check:** Wargroove 2.1.7 received 8,192 bytes for stereo AAC and played its intro to the title menu with automatic detection. `t_movie_vpx` checks the Halley match, the 4,096-byte stereo AAC-LC reply for other players and the 8,192-byte SBR reply.
-- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
+- **Check:** Both Wargroove games received 8,192 bytes for stereo AAC and played through their intro movies to the title menu with automatic detection. `t_movie_vpx` checks the Halley match, the 4,096-byte stereo AAC-LC reply for other players and the 8,192-byte SBR reply.
+- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md) and [Wargroove 2, version 1.2.12](../../dm/games/0100AD401A2F0000/README.md).
 
 ## Native-texture output
 

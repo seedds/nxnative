@@ -17,27 +17,54 @@ MAX_INDEX = 64 << 20
 
 
 def shader_entries(index, data_size):
+    # Both database layouts use the same pack header. Require a complete parse
+    # before accepting either, since a legacy asset count can equal its type ID.
+    try:
+        return read_shader_entries(index, data_size, typed=False)
+    except ValueError as legacy_error:
+        try:
+            return read_shader_entries(index, data_size, typed=True)
+        except ValueError as typed_error:
+            raise ValueError(f'invalid Halley asset database ({legacy_error}; {typed_error})') from typed_error
+
+
+def read_shader_entries(index, data_size, *, typed):
     stream = io.BytesIO(index)
 
-    def count():
-        return U32.unpack(stream.read(4))[0]
-
-    def string():
-        size = count()
+    def read(size):
         value = stream.read(size)
         if len(value) != size:
-            raise ValueError('truncated asset string')
+            raise ValueError('truncated asset database')
         return value
 
+    def count():
+        return U32.unpack(read(4))[0]
+
+    def string():
+        return read(count())
+
     entries = []
+    shader_kind = 5 if typed else 4
     for _ in range(count()):
-        kind, num_assets = count(), count()
-        for _ in range(num_assets):
+        kind = count()
+        if typed and count() != kind:
+            raise ValueError('asset database key and type differ')
+        for _ in range(count()):
             name, location = string(), string()
+            if typed and count() != 3:  # Halley ConfigNode map
+                raise ValueError('asset metadata is not a map')
             for _ in range(count()):
-                string()  # metadata name
-                string()  # metadata value
-            if kind == 4 and name.endswith(b':glsl'):
+                string()  # metadata key
+                value_type = count() if typed else 1
+                if value_type == 1:  # string
+                    string()
+                elif value_type == 4:  # int32
+                    read(4)
+                elif value_type == 16:  # bool
+                    read(1)
+                else:
+                    raise ValueError(f'unsupported asset metadata type {value_type}')
+            if kind == shader_kind and name.endswith(b':glsl'):
                 off, size = map(int, location.split(b':'))
                 if not 0 <= off <= data_size or not 20 <= size <= data_size - off:
                     raise ValueError('shader asset lies outside the pack')

@@ -54,10 +54,10 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Halley asset packs
 
-- **Symptom:** The shader split finds no shaders in the executable or RomFS. The loose `.dat` files start with `HALLEYPK`.
-- **Cause:** Each pack has a zlib-compressed asset database. The database gives the type, name, offset and size of each member. A Switch shader asset holds one BNSH program under the `:glsl` variant. The pack's payload can be AES-CBC encrypted with a key derived from a seed in the executable. [Halley asset pack format](https://github.com/amzeratul/halley/blob/master/src/engine/core/src/resources/asset_pack.cpp)
-- **Fix:** `halley_pack.py` reads the index and opens only packs that contain Switch shader assets. For encrypted data it recognizes the ARM64 seed producer in the matching version's main, derives the key and verifies it against the indexed shader header before decoding the payload. `shader_split.py` reads each BNSH with the normal stage and pairing logic.
-- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
+- **Symptom:** The shader split finds no shaders in the executable or RomFS. The loose `.dat` files start with `HALLEYPK`. The older reader reports `truncated asset string` or `trailing bytes in asset database` on the newer packs.
+- **Cause:** Each pack has a zlib-compressed asset database. Its two layouts share the same pack header. The newer database serializes each type as both a map key and a field of the type's database, and its metadata is a typed ConfigNode map instead of string pairs. Its shader type is 5, up from 4. In both layouts the `:glsl` variant holds a BNSH program. The pack's payload can be AES-CBC encrypted with a key derived from a seed in the executable. [Halley asset pack format](https://github.com/amzeratul/halley/blob/master/src/engine/core/src/resources/asset_pack.cpp) · [Newer Halley asset database](https://github.com/amzeratul/halley/blob/develop/src/engine/core/src/resources/asset_database.cpp)
+- **Fix:** `halley_pack.py` requires a complete index parse and opens only packs that contain Switch shader assets. For encrypted data it recognizes the ARM64 seed producer in the matching version's main, derives the key and verifies it against the indexed shader header before decoding the payload. `shader_split.py` reads each BNSH with the normal stage and pairing logic.
+- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md) and [Wargroove 2, version 1.2.12](../../dm/games/0100AD401A2F0000/README.md).
 
 ### RenderDragon material shaders
 

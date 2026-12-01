@@ -1,0 +1,28 @@
+# Wargroove 2 (Switch, 1.2.12). Halley on SDK 20.5.17 with NVN.
+# Format: see dm/games/README.md
+
+title_id	0100AD401A2F0000
+program_id	0100AD401A2F0000
+name	Wargroove 2
+ipa	Wargroove2.ipa
+app_category	public.app-category.strategy-games
+
+build	v983040	1.2.12	main=8f3f1c1829d9a0e063c4be305ee7af5f	subsdk0=ab62fe8edd07a6a293f885d54359e559	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v983040
+shader_versions	v983040
+
+modules	main subsdk0 sdk
+romfs_marker	music.dat
+zip_store	.dat:.metallib
+
+# The NPDM declares no system resource. The game uses the application pool.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Halley sets NVN depth to zero-to-one at graphics initialization.
+depth_mode	zero
+shader_groups	/=romfs
+shader_note	Wargroove 2 shaders

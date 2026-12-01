@@ -411,11 +411,13 @@ HLE_FORCE("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", "tag inf
     memset(out, 0, 0x58); nfp_uid(out); out[0x0A] = 7; uint32_t protocol = 1, type = 2; memcpy(out + 0x20, &protocol, 4); memcpy(out + 0x24, &type, 4);
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
-// ModelInfo: character ID (2 bytes as on the tag), variant, figure type, model number (byte-swapped from the tag's big-endian value), series
+// ModelInfo from the tag's model block (character ID 2 bytes, variant, figure type, model number big-endian, series): +0 character ID as on the tag, +2 variant, +3 series,
+// +4 model number byte-swapped to the console's order, +6 figure type (libnx NfpModelInfo, Ryujinx; yuzu's ModelInfo has the two the other way round). The host had yuzu's order (issue #3538):
+// Mario Kart 8 Deluxe 4.0.1 reads +3 (main+0x48629c) and switches on the series values 4-19 (Splatoon, Animal Crossing, Zelda, Kirby, Pikmin, Metroid), which a figure type (0-3) never is
 HLE_FORCE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", "model info: the dump's model block", Result, h_nfp_ModelInfo, uint8_t *out, const NfpDeviceHandle *h) { (void)h;
     Result r = nfp_need("GetModelInfo", 1); if (r) return r;
     const uint8_t *m = g_tag.dump + 0x54;
-    memset(out, 0, 0x40); memcpy(out, m, 4); out[4] = m[5]; out[5] = m[4]; out[6] = m[6];
+    memset(out, 0, 0x40); memcpy(out, m, 3); out[3] = m[6]; out[4] = m[5]; out[5] = m[4]; out[6] = m[3];
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
 static Result nfp_mount(void) {

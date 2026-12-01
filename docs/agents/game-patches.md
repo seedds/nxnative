@@ -132,6 +132,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 9 | 0 | 0 | `game` |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
+| [Uncharted Waters IV with Power-Up Kit HD Version](#uncharted-waters-iv-with-power-up-kit-hd-version) | 0 | 0 | 3 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](#xenoblade-chronicles-2--nintendo-switch-2-edition) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -944,6 +945,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game` → `engine`**, address space, blocked: sharing the cut requires checking the resulting address layout on other SORA titles, checked: Switch 1.0.6 initializer and iPhone-layout boot on Mac: SORA allocator reservation multiplier for the iPhone alias region. The matched SORA initializer computes both the SDK reservation and its free ranges from this size
 
 - **function-matched** (`main` of builds without CUTS): SORA allocator reservation multiplier for the iPhone alias region: 1 function, 1 cut
+
+### Uncharted Waters IV with Power-Up Kit HD Version
+
+[Uncharted Waters IV with Power-Up Kit HD Version](../../dm/games/0100F0E0136BE000/README.md), `0100F0E0136BE000`, [patches.py](../../dm/games/0100F0E0136BE000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: one complete function and its direct callees match in base 1.0.0 and update 1.0.2: 60 fps frame wait and game clock. The frame update advances this title’s game clock. The NVN present already uses interval 1.
+
+- **function-matched stub** (`main` of builds without STUBS): 60 fps frame wait and game clock: a function of 0x168 bytes, `+0x74`, `+0x7c`, `+0x98` in it
 
 ### Xenoblade Chronicles 2 – Nintendo Switch 2 Edition
 

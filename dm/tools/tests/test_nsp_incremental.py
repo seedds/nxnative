@@ -2156,4 +2156,86 @@ class ExtractAocCleanup(unittest.TestCase):
             self.assertFalse((self.work / 'aoc.key').exists())
 
 
+class CheckFormatsStamp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _pack_zs(self, name, payload):
+        import romfs_image
+        src = self.tmp / f'src_{name}'; src.mkdir()
+        (src / 'a.zs').write_bytes(payload)
+        img = self.tmp / f'{name}.img'
+        romfs_image.pack(src, img)
+        return img
+
+    def test_same_size_and_mtime_replacement_invalidates_stamp(self):
+        import romfs_image
+        vdir = self.tmp / 'v0'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        good = self._pack_zs('good', b'\x28\xb5\x2f\xfd' + b'x' * 28)
+        bad = self._pack_zs('bad', b'\x00\x00\x00\x00' + b'x' * 28)
+        shutil.copyfile(good, img)
+        orig_st = img.stat()
+        stamp = vdir / 'RomFS.img.formats'
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            with mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text().splitlines()[0], json.dumps(romfs_image.file_identity(img)))
+                # Unchanged image reuses the stamp without rescanning.
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+
+            # Replace with damaged image of identical size and identical mtime_ns.
+            os.utime(bad, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(bad, img)
+            new_st = img.stat()
+            self.assertEqual(new_st.st_size, orig_st.st_size)
+            self.assertEqual(new_st.st_mtime_ns, orig_st.st_mtime_ns)
+            with self.assertRaisesRegex(nsp.BuildError, r'v0: 1 file'):
+                nsp.check_formats({'v0': vdir})
+
+    def test_legacy_and_malformed_stamps_trigger_rescan(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_malformed'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good2', b'\x28\xb5\x2f\xfd' + b'y' * 28), img)
+        st = img.stat()
+        ident = json.dumps(romfs_image.file_identity(img))
+        stamp = vdir / 'RomFS.img.formats'
+
+        for label, body in (
+            ('legacy', f'{st.st_size} {st.st_mtime_ns}\n'),
+            ('truncated_cols', f'{ident}\na.zs\t32\n'),
+            ('bad_size', f'{ident}\na.zs\tnotanint\t0000\n'),
+            ('bad_hex', f'{ident}\na.zs\t32\tzzzz\n'),
+        ):
+            with self.subTest(label=label):
+                stamp.write_text(body)
+                with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+                     mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                    nsp.check_formats({'v0': vdir})
+                    self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text(), f'{ident}\n')
+
+    def test_image_changed_mid_scan_fails_without_stamping(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_race'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good3', b'\x28\xb5\x2f\xfd' + b'z' * 28), img)
+        replacement = self._pack_zs('rep3', b'\x00\x00\x00\x00' + b'z' * 28)
+        stamp = vdir / 'RomFS.img.formats'
+
+        def mutate_during_scan(path, cb=None):
+            os.replace(replacement, path)
+            return []
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+             mock.patch.object(romfs_image, 'format_mismatches', side_effect=mutate_during_scan):
+            with self.assertRaisesRegex(nsp.BuildError, 'changed while checking file formats'):
+                nsp.check_formats({'v0': vdir})
+        self.assertFalse(stamp.exists())
+
+
 if __name__ == '__main__': unittest.main()

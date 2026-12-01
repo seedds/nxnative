@@ -163,6 +163,12 @@ dm/host/audio_input_dualsense*	hle:*AudioIn*	A DualSense on USB: its matching HI
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher
 dm/host/dualsense_mic*	hle:*AudioIn*	The DualSense SetState report and USB audio-to-HID matcher for legacy AudioIn
 dm/host/save_sync.*	hle:*fs*	cloud saves: the first save mount and every Commit (hle_fs.c)
+dm/host/hle_net.h	hle:_ZN2nn6socket*	the socket service's descriptor calls, offline and in network mode
+dm/host/hle_net.h	hle:_ZN2nn4nifm*	nifm's network request and address answers
+dm/host/net_socket.h	hle:_ZN2nn6socket*	the network-mode socket transport's interface (DM_NETWORK=lan)
+dm/host/net_socket.h	hle:_ZN2nn4nifm*	the network-mode host address nifm reports (dm_net_ipconfig)
+dm/host/hle_net_backend.c:dm_net_ipconfig|net_ip_scan	hle:_ZN2nn4nifm*	the network-mode host address nifm reports
+dm/host/hle_net_backend.c	hle:_ZN2nn6socket*	network-mode IPv4 sockets on Darwin (DM_NETWORK=lan)
 dm/host/Makefile	*:*	the shared host build
 dm/host/hle_thread.c	svc:*	threads and synchronization
 dm/host/hle_svc.c	svc:*	SVCs

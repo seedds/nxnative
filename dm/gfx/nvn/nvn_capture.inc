@@ -45,6 +45,19 @@ static uint64_t cap_hash_block(const uint8_t *p, size_t n) {   // a fast 64-bit 
     for (; i < n; i++) h = (h ^ p[i]) * 0x100000001b3ull;
     return h;
 }
+static int cap_block_zero(const uint8_t *p, size_t n) {
+    uint64_t acc = 0, v; size_t i = 0;
+    for (; i + 8 <= n; i += 8) { memcpy(&v, p + i, 8); acc |= v; }
+    for (; i < n; i++) acc |= p[i];
+    return acc == 0;
+}
+static uint64_t cap_hash_zero(size_t n) {
+    static const uint8_t z[4096];
+    static uint64_t h4k;
+    if (n == 4096) { if (!h4k) h4k = cap_hash_block(z, 4096); return h4k; }
+    return cap_hash_block(z, n);
+}
+static uint64_t cap_hash_page(const uint8_t *p, size_t n) { return cap_block_zero(p, n) ? cap_hash_zero(n) : cap_hash_block(p, n); }
 static void cap_fail(const char *why) { if (!g_cap_failed++) MLOG("[RED] DM_NVN_CAPTURE: %s: the capture is incomplete", why); }
 static int cap_reject_queues(void) {
     const char *why = cap_queue_unsupported(&g_cap_queues); if (!why) return 0;
@@ -64,7 +77,7 @@ static int cap_reg_find(uint64_t a) {   // the region holding address a (regions
 }
 static void cap_reg_hash(cap_region *r, const uint8_t *p) {   // p: the region's bytes (or the copy that was written)
     size_t nb = (size_t)((r->size + 4095) / 4096); r->hash = realloc(r->hash, nb * 8);
-    for (size_t b = 0; b < nb; b++) { uint64_t o = (uint64_t)b * 4096; r->hash[b] = cap_hash_block(p + o, (size_t)MIN(4096, r->size - o)); }
+    for (size_t b = 0; b < nb; b++) { uint64_t o = (uint64_t)b * 4096; r->hash[b] = cap_hash_page(p + o, (size_t)MIN(4096, r->size - o)); }
 }
 // Regions are written once their index is fixed; a later region gets the next index, so the sorted order is kept in a separate index table
 static uint32_t *g_cap_rid; static uint32_t g_cap_nrid;   // g_cap_rid[sorted position] = region number in the file
@@ -364,11 +377,22 @@ static void cap_head(void) {
              g_tpool_n, g_spool_n, atomic_load(&g_origin_ll), g_queue_origin_ll, atomic_load(&g_depth_zero), dm_sdk_ounce() != 0);
     cap_put(&g_cap_w, CAP_STAT, 0, line, strlen(line), 0);
 }
+// A large pool (BIG_MIN or more) lives in g_big, with g_pools holding only the 16 MiB chunks lookups have made so far (big_lookup) and a whole-pool entry once promoted
+// (big_full). List each large pool whole in place of its chunks so untouched ranges (such as packaged textures uploaded through up_big_src) stay in its kind-0 region and
+// CAP_PADD instead of falling into kind-1 outside-pool regions. Regions larger than CAP_SPAN_MAX are written sparsely (header-only CAP_REGN + bounded CAP_RSPA chunks).
 static void cap_pools(uint32_t submit) {   // regions for pools not covered yet (all of them at submit 1), and the replay layer's pool list
+    typedef struct { uint64_t lo, hi; } pool_rng;
     pthread_mutex_lock(&g_mu);
-    int n = g_npool; pool_ent *ps = malloc((size_t)MAX(n, 1) * sizeof *ps); memcpy(ps, g_pools, (size_t)n * sizeof *ps);
+    int n0 = g_npool, nb = g_nbig; pool_rng *ps = malloc((size_t)MAX(n0 + nb, 1) * sizeof *ps); int n = 0;
+    for (int i = 0; i < n0; i++) {
+        if (g_pools[i].hi <= g_pools[i].lo) continue;
+        int in_big = 0;
+        for (int k = 0; k < nb; k++) if (g_pools[i].lo >= g_big[k].lo && g_pools[i].hi <= g_big[k].hi) { in_big = 1; break; }
+        if (!in_big) ps[n++] = (pool_rng){g_pools[i].lo, g_pools[i].hi};
+    }
+    for (int k = 0; k < nb; k++) if (g_big[k].hi > g_big[k].lo) ps[n++] = (pool_rng){g_big[k].lo, g_big[k].hi};
     pthread_mutex_unlock(&g_mu);
-    qsort_b(ps, (size_t)n, sizeof *ps, ^int(const void *a, const void *b) { uintptr_t x = ((const pool_ent *)a)->lo, y = ((const pool_ent *)b)->lo; return x < y ? -1 : x > y; });
+    qsort_b(ps, (size_t)n, sizeof *ps, ^int(const void *a, const void *b) { uint64_t x = ((const pool_rng *)a)->lo, y = ((const pool_rng *)b)->lo; return x < y ? -1 : x > y; });
     for (int i = 0; i < n;) {   // overlapping pools make one region
         uint64_t lo = ps[i].lo, hi = ps[i].hi; int j = i + 1;
         while (j < n && ps[j].lo < hi) { hi = MAX(hi, ps[j].hi); j++; }
@@ -383,43 +407,88 @@ static void cap_pools(uint32_t submit) {   // regions for pools not covered yet 
     for (int i = 0; i < n; i++) { cap_padd a = {ps[i].lo, ps[i].hi - ps[i].lo}; cap_enc_addr(NULL, &a.mem, 0, 0); cap_buf_put(&b, &a, sizeof a); }
     cap_put(&g_cap_w, CAP_PADD, submit, b.p, b.n, 1); cap_buf_free(&b); free(ps);
 }
+// Bounded span stream for CAP_RSPA (sparse region init) and CAP_PDIF (per-submit diffs): flushes at CAP_SPAN_MAX so copy + LZFSE scratch stays bounded (~33 MiB).
+typedef struct { cap_buf b; uint32_t tag, submit, rid; int open; size_t hdr; uint64_t off, len; } cap_span_w;
+static void cap_span_close(cap_span_w *s) {
+    if (!s->open) return;
+    cap_span sp = {s->rid, 0, s->off, s->len};
+    memcpy(s->b.p + s->hdr, &sp, sizeof sp);
+    s->open = 0;
+}
+static void cap_span_flush(cap_span_w *s) {
+    cap_span_close(s);
+    if (s->b.n) { cap_put(&g_cap_w, s->tag, s->submit, s->b.p, s->b.n, 1); s->b.n = 0; }
+}
+static void cap_span_put(cap_span_w *s, uint32_t rid, uint64_t off, const uint8_t *p, size_t len) {
+    if (s->open && (s->rid != rid || s->off + s->len != off)) cap_span_close(s);
+    if (!s->open) {
+        cap_span sp = {rid, 0, off, 0};
+        s->rid = rid; s->off = off; s->len = 0; s->hdr = s->b.n; s->open = 1;
+        cap_buf_put(&s->b, &sp, sizeof sp);
+    }
+    cap_buf_put(&s->b, p, len); s->len += len;
+    if (s->b.n >= CAP_SPAN_MAX) cap_span_flush(s);
+}
 // The pool bytes, last in a submit's step: the texture readbacks and the records before it take seconds, the game's other threads run meanwhile, and the live replay of the
-// submit reads the pools as they are once the step ends. A new region is written whole (its bytes once, as they are then); of the others, the 4 KiB blocks that changed since
-// they were last written. The bytes of new regions that changed after the region was found are counted in the log (0 in Breath of the Wild's and Pokemon Scarlet's frames)
-static uint64_t cap_reg_write(uint32_t submit) {   // the new regions, whole; → their bytes that changed after they were found (what a copy at that point would have missed)
+// submit reads the pools as they are once the step ends. Small regions (<= CAP_SPAN_MAX) are written whole as dense CAP_REGN; larger ones emit header-only CAP_REGN plus
+// bounded CAP_RSPA chunks of their non-zero 4 KiB blocks (keeping untouched pages unmaterialized in capture and replay). Of existing regions, the 4 KiB blocks that changed
+// since they were last written go as bounded CAP_PDIF chunks.
+static uint64_t cap_reg_write(uint32_t submit) {   // the new regions; → their bytes that changed after they were found (what a copy at that point would have missed)
     uint64_t moved = 0;
+    cap_span_w sw = {.tag = CAP_RSPA, .submit = submit};
     for (uint32_t i = 0; i < g_cap_nreg; i++) {
         cap_region *r = &g_cap_reg[i]; if (!r->pending) continue;
         size_t nb = (size_t)((r->size + 4095) / 4096);
-        for (size_t k = 0; k < nb; k++) { uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o); if (cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, len) != r->hash[k]) moved += len; }
         cap_regn hh = {g_cap_rid[i], r->kind, r->lo, r->size}; r->pending = 0;
+        if (r->size > CAP_SPAN_MAX) {
+            cap_put(&g_cap_w, CAP_REGN, submit, &hh, sizeof hh, 0);
+            for (size_t k = 0; k < nb; k++) {
+                uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o);
+                const uint8_t *src = (const uint8_t *)(uintptr_t)r->lo + o;
+                if (cap_block_zero(src, len)) {
+                    uint64_t h = cap_hash_zero(len);
+                    if (h != r->hash[k]) moved += len;
+                    r->hash[k] = h;
+                    cap_span_close(&sw);
+                    continue;
+                }
+                uint8_t blk[4096]; memcpy(blk, src, len);
+                uint64_t h = cap_hash_block(blk, len);
+                if (h != r->hash[k]) moved += len;
+                r->hash[k] = h;   // of the copy: a write after it is a change for the next diff
+                cap_span_put(&sw, g_cap_rid[i], o, blk, len);
+            }
+            cap_span_close(&sw);
+            continue;
+        }
+        for (size_t k = 0; k < nb; k++) { uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o); if (cap_hash_page((const uint8_t *)(uintptr_t)r->lo + o, len) != r->hash[k]) moved += len; }
         uint8_t *b = malloc(sizeof hh + r->size); if (!b) { cap_fail("out of memory for a region"); continue; }
         memcpy(b, &hh, sizeof hh); memcpy(b + sizeof hh, (const void *)(uintptr_t)r->lo, (size_t)r->size);
         cap_reg_hash(r, b + sizeof hh);   // of the copy: a write after it is a change for the next diff
         cap_put(&g_cap_w, CAP_REGN, submit, b, sizeof hh + r->size, 1); free(b);
     }
+    cap_span_flush(&sw); cap_buf_free(&sw.b);
     return moved;
 }
 static void cap_mem(uint32_t submit) {
     uint64_t moved = cap_reg_write(submit);
     if (moved) MLOG("DM_NVN_CAPTURE: submit %u: %llu bytes of the pools changed while it was captured (written as they are at its end)", submit, (unsigned long long)moved);
-    cap_buf b = {0};
+    cap_span_w sw = {.tag = CAP_PDIF, .submit = submit};
     for (uint32_t i = 0; i < g_cap_nreg; i++) {
         cap_region *r = &g_cap_reg[i]; size_t nb = (size_t)((r->size + 4095) / 4096);
-        for (size_t k = 0; k < nb;) {
+        for (size_t k = 0; k < nb; k++) {
             uint64_t o = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, r->size - o);
-            uint64_t h = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, len);
-            if (h == r->hash[k]) { k++; continue; }
-            size_t k1 = k; uint64_t end = o;
-            while (k1 < nb) { uint64_t o1 = (uint64_t)k1 * 4096; size_t l1 = (size_t)MIN(4096, r->size - o1); uint64_t h1 = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o1, l1);
-                if (h1 == r->hash[k1]) break; r->hash[k1] = h1; end = o1 + l1; k1++; }
-            struct { uint32_t region, pad; uint64_t off, len; } d = {g_cap_rid[i], 0, o, end - o};
-            cap_buf_put(&b, &d, sizeof d); cap_buf_put(&b, (const uint8_t *)(uintptr_t)r->lo + o, (size_t)(end - o));
-            k = k1;
+            const uint8_t *src = (const uint8_t *)(uintptr_t)r->lo + o;
+            if (cap_hash_page(src, len) == r->hash[k]) { cap_span_close(&sw); continue; }
+            uint8_t blk[4096]; memcpy(blk, src, len);
+            uint64_t h = cap_hash_block(blk, len);
+            if (h == r->hash[k]) { cap_span_close(&sw); continue; }
+            r->hash[k] = h;
+            cap_span_put(&sw, g_cap_rid[i], o, blk, len);
         }
+        cap_span_close(&sw);
     }
-    if (b.n) cap_put(&g_cap_w, CAP_PDIF, submit, b.p, b.n, 1);
-    cap_buf_free(&b);
+    cap_span_flush(&sw); cap_buf_free(&sw.b);
 }
 static void cap_flush_objs(uint32_t submit) {
     if (g_cap_pobj.n) cap_put(&g_cap_w, CAP_POBJ, submit, g_cap_pobj.p, g_cap_pobj.n, 1);
@@ -519,7 +588,7 @@ static void cap_present_step(const tex_t *t, const int crop[4]) {
         cap_buf hb = {0};
         for (uint32_t i = 0; i < g_cap_nreg; i++) {
             cap_region *r = &g_cap_reg[i]; uint32_t nb = (uint32_t)((r->size + 4095) / 4096), hd[2] = {g_cap_rid[i], nb}; cap_buf_put(&hb, hd, 8);
-            for (uint32_t k = 0; k < nb; k++) { uint64_t o = (uint64_t)k * 4096, h = cap_hash_block((const uint8_t *)(uintptr_t)r->lo + o, (size_t)MIN(4096, r->size - o)); cap_buf_put(&hb, &h, 8); }
+            for (uint32_t k = 0; k < nb; k++) { uint64_t o = (uint64_t)k * 4096, h = cap_hash_page((const uint8_t *)(uintptr_t)r->lo + o, (size_t)MIN(4096, r->size - o)); cap_buf_put(&hb, &h, 8); }
         }
         cap_put(&g_cap_w, CAP_PHSH, g_cap_cur_submit, hb.p, hb.n, 1); cap_buf_free(&hb);
     }

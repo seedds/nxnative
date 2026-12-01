@@ -54,12 +54,28 @@ def gl_fixed_calls(img, imports):
 
 
 RO_LOOKUP = '_ZN2nn2ro12LookupSymbolEPmPKc'
+VK_CREATE_NAMES = (b'\0vkCreateInstance\0', b'\0vkCreateDevice\0')
+VK_DRAW_CMDS = (b'\0vkCmdDraw\0', b'\0vkCmdDrawIndexed\0', b'\0vkCmdDrawIndirect\0', b'\0vkCmdDrawIndexedIndirect\0')
+
+
+def _vk_imports(imports):
+    return {s for s in imports if re.match(r'vk[A-Z]', s)}
 
 
 def named_vulkan(img, imports):
-    # RenderDragon gets the loader through nn::ro, then loads instance and device functions by name. A lone SDL loader name is insufficient.
-    return (RO_LOOKUP in imports and not any(re.match(r'vk[A-Z]', s) for s in imports)
-            and all(name in img for name in (b'\0vkGetInstanceProcAddr\0', b'\0vkCreateInstance\0', b'\0vkCreateDevice\0')))
+    """Whether main resolves Vulkan by name rather than importing its commands statically.
+
+    Matches RenderDragon loading vkGetInstanceProcAddr through nn::ro::LookupSymbol (Minecraft), or a main that
+    imports only vkGetInstanceProcAddr and names instance/device creation, graphics pipeline creation, and a core
+    draw command (MARVEL Cosmic Invasion), while excluding unused SDL loaders (Balatro).
+    """
+    if not all(name in img for name in VK_CREATE_NAMES): return False
+    vk = _vk_imports(imports)
+    if RO_LOOKUP in imports and not vk:
+        return b'\0vkGetInstanceProcAddr\0' in img
+    return (vk == {'vkGetInstanceProcAddr'}
+            and b'\0vkCreateGraphicsPipelines\0' in img
+            and any(name in img for name in VK_DRAW_CMDS))
 
 
 APP_POOL = 0xCD500000               # the application memory pool of a 4 GB Switch (3285 MiB), what every profile but Engage's reports
@@ -283,7 +299,7 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 # ---- Shader sources: decided from the game files at every build, not kept in the profile (scripts/build_ipa_from_nsp.py; shader_split.py reads what those steps write) ----
 def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False):
-    """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
+    """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro or vkGetInstanceProcAddr with render commands, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
     gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (a Vulkan game without SPIR-V files generates its shaders at run time), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
     archives for the split), oodle_packs (Trinity packs, oodle_pkz PlatinumGames PKZ archives, oodle_gfpak Game Freak GFPAK archives with Oodle Kraken entries, oodle_ue3 Unreal Engine 3 packages with Oodle chunks
@@ -297,10 +313,10 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     nro_imports: what the NROs the game loads at run time import. Portal's main is SDL with its EGL backend (it names glShaderSource for SDL's GL renderer) and renders nothing: its Source engine
     NROs draw with NVN (materialsystem.nro and video_nx.nro import nvnBootstrapLoader) and call glslcCompile; the GLSLC outputs it ships (nxcontent/nvsb in game.zip) are read by the split"""
     nro_nvn = 'nvnBootstrapLoader' in nro_imports
-    vk = sum(1 for s in imports if re.match(r'vk[A-Z]', s) and s != 'vkGetInstanceProcAddr')
+    vk = len(_vk_imports(imports) - {'vkGetInstanceProcAddr'})
     # Re:ZERO loads Vulkan through this function and ships SPIR-V. Balatro imports the same loader through SDL and draws through EGL.
     vk_loader = 'vkGetInstanceProcAddr' in imports and bool(spirv) and 'eglCreateWindowSurface' not in imports and not nro_nvn
-    vulkan = bool(vk or vk_loader or vk_named) and 'nvnBootstrapLoader' not in imports
+    vulkan = bool(vk or vk_loader or (vk_named and not nro_nvn)) and 'nvnBootstrapLoader' not in imports
     # A main that imports nvnBootstrapLoader and compiles its own GLSL with GLSLC draws with NVN even when it also imports EGL and names glShaderSource: Rayman 30th Anniversary
     # Edition (Digital Eclipse, SDK 20) links both paths, never calls EGL on the Mac, and compiles the GLSL in its .shader files with subsdk2's glslcCompile; taken for OpenGL, it
     # got no GLSLC capture and drew nothing (black screen, sound and input working)
@@ -312,6 +328,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     gl = gl_fixed or (egl and shader_gl and not own_glslc)
     nro_glslc = not vulkan and not gl and 'glslcCompile' in nro_imports and bool(glslc_mods)
     vk_reason = (f'main imports {vk} Vulkan functions' if vk else
+                 'main imports vkGetInstanceProcAddr and names Vulkan render commands' if vk_named and 'vkGetInstanceProcAddr' in imports else
                  'main looks up Vulkan through nn::ro::LookupSymbol' if vk_named else
                  f'main imports only vkGetInstanceProcAddr, no EGL or NVN loader, and the RomFS holds {spirv} SPIR-V files')
     return {'graphics': ('vulkan', vk_reason + ": the host's Vulkan layer (dm/gfx/vk/hle_vk.m)") if vulkan else
@@ -458,7 +475,7 @@ def build_sources(exefs, romfs, modules):
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
     import uepak
-    if vk_named or any(re.match(r'vk[A-Z]', s) for s in imports):
+    if 'nvnBootstrapLoader' not in imports and (vk_named or _vk_imports(imports)):
         import vk_shaders
         spirv = sum(1 for _ in vk_shaders.spirv_files(str(romfs)))
         if not spirv and vk_named: spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)

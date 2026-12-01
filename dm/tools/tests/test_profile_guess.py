@@ -134,6 +134,50 @@ class GlslSources(unittest.TestCase):
             self.assertEqual(other['graphics'][0], api)
             self.assertFalse(other['gl_fixed'][0])
 
+    def test_direct_vulkan_loader_with_egl_is_vulkan_not_gl(self):
+        egl_loader = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        base = b'\0vkCreateInstance\0vkCreateDevice\0'
+        for draw in pg.VK_DRAW_CMDS:
+            with self.subTest(draw=draw):
+                img = base + b'vkCreateGraphicsPipelines\0' + draw
+                self.assertTrue(pg.named_vulkan(img, egl_loader))
+                self.assertTrue(pg.named_vulkan(img, egl_loader | {pg.RO_LOOKUP}))
+        # MARVEL Cosmic Invasion: imports vkGetInstanceProcAddr, EGL, and nn::ro::LookupSymbol (for its EOS NRO).
+        mci_imports = egl_loader | {pg.RO_LOOKUP}
+        mci_src = pg.shader_sources(mci_imports, 0, [], 0, 0, gl_names=2, vk_named=True)
+        self.assertEqual(mci_src['graphics'][0], 'vulkan')
+        self.assertIn('vkGetInstanceProcAddr', mci_src['graphics'][1])
+        self.assertNotIn('nn::ro', mci_src['graphics'][1])
+        self.assertTrue(mci_src['vk_capture'][0])
+        # Balatro control: unused SDL loader with EGL names no pipeline+draw pair and stays on OpenGL.
+        for non_renderer in (b'\0vkGetInstanceProcAddr\0', base, base + b'vkCreateGraphicsPipelines\0', base + b'vkCmdDraw\0'):
+            with self.subTest(non_renderer=non_renderer):
+                self.assertFalse(pg.named_vulkan(non_renderer, egl_loader))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=False)['graphics'][0], 'gl')
+        # RenderDragon through nn::ro (Minecraft) still requires the vkGetInstanceProcAddr string and reports nn::ro.
+        self.assertTrue(pg.named_vulkan(b'\0vkGetInstanceProcAddr' + base, {pg.RO_LOOKUP}))
+        self.assertFalse(pg.named_vulkan(base, {pg.RO_LOOKUP}))
+        self.assertIn('nn::ro::LookupSymbol', pg.shader_sources({pg.RO_LOOKUP}, 0, [], 1, 0, vk_named=True)['graphics'][1])
+        # Static Vulkan imports stay on the vk-count path, and NVN in main or NROs keeps precedence over named Vulkan.
+        full = base + b'vkCreateGraphicsPipelines\0vkCmdDrawIndexed\0'
+        self.assertFalse(pg.named_vulkan(full, egl_loader | {'vkQueueSubmit'}))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True, nro_imports=frozenset({'nvnBootstrapLoader'}))['graphics'][0], 'nvn')
+        self.assertEqual(pg.shader_sources(egl_loader | {'nvnBootstrapLoader'}, 0, [], 0, 0, gl_names=2, vk_named=True)['graphics'][0], 'gl')
+
+    def test_build_sources_skips_vk_scan_when_nvn_is_imported(self):
+        img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0glShaderSource\0'
+        imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(img, '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports),
+                  mock.patch.dict(sys.modules, {'vk_shaders': None})):
+                src = pg.build_sources(exefs, romfs, ['main'])
+            self.assertEqual(src['graphics'][0], 'gl')
+
     def test_survey_detects_a_managed_gl_loader(self):
         managed = 'glShaderSource'.encode('utf-16-le')
         with tempfile.TemporaryDirectory() as d:

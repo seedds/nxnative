@@ -357,6 +357,151 @@ class Matching(unittest.TestCase):
             self.assertIsNone(locate_stub(img, 0x2000, [rule], messages.append))
             self.assertIn(why, messages[0])
 
+    def test_anchored_frame_step_with_others(self):
+        # Anchored rules with others locate companion functions all-or-nothing, validating every companion start is a verified unwind function.
+        from nso_match import locate_stub
+        base = imported('nn::oe::TryPopNotificationMessage')
+        img = image({0x100: caller(0x100, 0x1800), 0x400: [MOV, RET]})
+        img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
+        struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+        rule = dict(name='multi', calls='nn::oe::TryPopNotificationMessage', others=('peer',),
+                    find=lambda fn: (0, {'peer': 0x400}), stub=lambda ctx: None, reviewed=[0])
+        messages = []
+        self.assertEqual(locate_stub(img, 0x2000, [rule], messages.append), (rule, 0x100, {'peer': 0x400}, 0))
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        for bad_find, why in (
+            (lambda fn: 0, 'must return'),
+            (lambda fn: (0, {}), 'others mismatch'),
+            (lambda fn: (0, {'peer': 0x404}), 'not a verified unwind function'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [dict(rule, find=bad_find)], messages.append))
+            self.assertIn(why, messages[0])
+        for bad_others in ((), ('a', 'a'), ('',), {'peer': {}}):
+            with self.assertRaises(ValueError): locate_stub(img, 0x2000, [dict(rule, others=bad_others)], messages.append)
+
+    def test_totk_anchored_frame_step(self):
+        # Tears of the Kingdom's anchored locator finds all six functions on both 1.4.3 (x24/s10) and 1.4.2 (x25/s9) layouts and fails closed on broken assumptions.
+        from nso_match import locate_stub
+        spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
+        totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
+        rule, = totk.MATCH_FRAME_STEP['main']
+        base = imported(rule['calls'])
+
+        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False):
+            step_at, read1_at, read2_at, fade_at, swap_at, view_at = 0x300, 0x100, 0x500, 0x700, 0x900, 0xb00
+            setter_at, iv_at = 0xd00, 0xd40
+            # step: sub sp,#0x60; stp x29,x30,[sp,#0x20]; stp x20,x19,[sp,#0x50]; add x29,sp,#0x20; ldrb w9,[x0,#0x58]; mov x19,x1; mov x20,x0; ldr x8,[x1,#0x118]; ...
+            step_w = [
+                0xd10183ff, 0xa9027bfd, 0xa9054ff4, 0x910083fd,
+                0x39416009, 0xaa0103f3, 0xaa0003f4, 0xf9408c28,
+                0x52800788, 0x1ad50d09, 0xb9005289,
+                *( [0xb9402408] if step_touch_24 else [NOP] ),
+                0xa9454ff4, 0xa9427bfd, 0x910183ff, RET,
+            ]
+            # read1: calls step right before ldr s0,[xR,#0x250], converts 60.0 / float(fps) * 0.5, calls ANCHOR
+            read1_w = [NOP, B(read1_at + 4, 0x1800) | 0x80000000, RET] if v100_anchor else [
+                0x91080000 | (r1 << 5), 0xaa0003e1 | (r1 << 16),
+                B(read1_at + 8, step_at) | 0x80000000,
+                0xbd425000 | (r1 << 5), 0x52a84e08, 0x1e270101,
+                0x5e21d800, 0x1e201820, 0x1e2c1001,
+                B(read1_at + 36, 0x1800) | 0x80000000, RET,
+            ]
+            read2_w = [NOP, RET] if drop_r2 else [
+                NOP, 0xbd425000 | (r2 << 5), 0x52a84e08, 0x5e21d800, 0x1e270101, 0x1e201820, 0x1e2c1001, RET,
+            ]
+            fade_w = [
+                0xbc5e0001 | (fade_base << 5),
+                0x1e202008, 0x1f080400 | fade_dst,
+                0x79402808 | (fade_base << 5), 0x121c6d08, 0x79002808 | (fade_base << 5),
+                0xbc1e0000 | (fade_base << 5) | fade_dst,
+                *( [B(fade_at + 28, fade_at + 8)] if fade_branch_mid else [NOP] ),
+                RET,
+            ]
+            setter_w = [0x7200003f, 0x52800048, 0x1a880508, 0x3902a408, RET]
+            iv_w = [0x3942a008, RET]
+            swap_w = [0x3940a261, B(swap_at + 4, setter_at) | 0x80000000, B(swap_at + 8, iv_at) | 0x80000000, RET]
+            # view: join at +0 (ldr x8,[x0,#8]), view block at +4, ldr x8,[x0,#0x18] at +24, dyn block at +28
+            view_w = [
+                0xf9400408,
+                0x52a8d008, 0x1e250840, 0x1e240861, 0x1e270104, 0x1e241006, 0xf9400c08,
+                0xbd402906, 0x1e2608a5, 0x1e260884, B(view_at + 40, view_at),
+                *extra_view, RET,
+            ]
+            img = image({read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w})
+            img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            return img
+
+        for label, fade_base, fade_dst, want_words in (
+            ('1.4.3', 24, 10, (0x785fa308, 0x785f8308, 0x1f08040a)),
+            ('1.4.2', 25, 9,  (0x785fa328, 0x785f8328, 0x1f080409)),
+        ):
+            with self.subTest(build=label):
+                img = build(fade_base, fade_dst)
+                messages = []
+                got = locate_stub(img, 0x2000, [rule], messages.append)
+                assert got is not None, messages
+                self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+                _, start, others, found = got
+                emitted, puts, pos = [], [], [0x10000]
+                def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
+                def _site(off, orig, img=img): self.assertEqual(img[off:off + len(bytes.fromhex(orig))].hex(), orig)
+                def _put(off, words, why, puts=puts): puts.append(off)
+                def _here(pos=pos): return pos[0]
+                ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, state=0x20000, render_scale=0, step_max=0,
+                                      base=start, others=others, found=found, capabilities=set())
+                totk.stub(ctx)
+                self.assertEqual(len(puts), 9)
+                self.assertEqual(ctx.render_scale, 1)
+                for w in want_words: self.assertIn(w, emitted)
+
+        for bad_img, why in (
+            (build(drop_r2=True), 'second fps-reader'),
+            (build(fade_branch_mid=True), 'D-pad menu fade'),
+            (build(extra_view=[0x1e2e1010]), 'v7/v16'),
+            (build(step_touch_24=True), 'timing +0x24'),
+            (build(v100_anchor=True), 'step-call + fps-reader'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(bad_img, 0x2000, [rule], messages.append))
+            self.assertIn(why, messages[0])
+
+    def test_zero_site_frame_step_clears_state_page(self):
+        # When an all-or-nothing MATCH_FRAME_STEP stub returns without installing any site (missing companion function), patch_nso.py must not emit FPS_STATE_OFF.
+        import subprocess
+        img = image({0x100: [NOP, RET]})
+        fp = Image(img, 0x2000).fingerprint(0x100)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Minimal valid uncompressed NSO wrapping img (text=0x2000, ro=0x2000, data=0).
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)         # text: file_off, mem_off, size
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)   # ro: file_off, mem_off, size
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)        # data
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)        # file sizes
+            nso_hdr[0x40:0x50] = bytes.fromhex('aa' * 16)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000099'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            (pdir / 'patches.py').write_text(
+                'def stub(ctx):\n'
+                '    if ctx.others.get("missing") is None: return\n'
+                '    ctx.render_scale = 1\n'
+                f'MATCH_FRAME_STEP = {{"main": [{{"name": "partial", "size": 8, "fingerprints": ["{fp}"], "stub": stub, '
+                '"others": {"missing": {"size": 12, "fingerprints": ["' + '0' * 64 + '"]}}}]}\n'
+            )
+            out = root / 'out'; out.mkdir()
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+            r = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            fixups = (out / 'main.fixups.tsv').read_text()
+            self.assertNotIn('FPS_STATE_OFF', fixups)
+            self.assertNotIn('RENDER_SCALE', fixups)
+            self.assertIn('[RED] frame step', r.stdout + r.stderr)
+
     def test_overlapping_rules_are_rejected(self):
         other = dict(self.rule, name='another patch')
         with self.assertRaisesRegex(MatchError, 'overlap'):

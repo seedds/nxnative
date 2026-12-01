@@ -479,19 +479,24 @@ typedef struct {
     samp_p sp; GLint maxlv, swz[4]; int smp_dirty;
     GLint ifmt;   // GL base image format, including RGB images expanded to RGBA in Metal
     buf_t *buffer;   // for GL_TEXTURE_BUFFER, the object survives until the texture is detached
+    unsigned refs;   // 1 for g_texs slot plus one per framebuffer attachment (OpenGL §5.1.3)
 } tex_t;
 NAMES(tex_t, g_texs, g_ntexs, g_captexs)
 static tex_t *tex_of(GLuint n) { return n && n < g_ntexs ? g_texs[n] : NULL; }
+static GLuint tex_new(void) { GLuint n = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t)); g_texs[n]->refs = 1; return n; }
+static tex_t *tex_at(GLuint n) { tex_t *t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, n, sizeof(tex_t)); if (!t->refs) t->refs = 1; return t; }
 // A sampler object (glGenSamplers): its parameters only; glBindSampler puts it on a unit (Mega Man Legacy Collection sets its filters and wraps on one per unit, none on its textures)
 typedef struct { samp_p sp; } so_t;
 NAMES(so_t, g_sos, g_nsos, g_capsos)
 static so_t *so_of(GLuint n) { return n && n < g_nsos ? g_sos[n] : NULL; }
 
-typedef struct { int fmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; } rb_t;
+typedef struct { int fmt; uint32_t w, h; __strong id<MTLTexture> tex, linear_rt; uint64_t gen; unsigned refs; } rb_t;
 NAMES(rb_t, g_rbs, g_nrbs, g_caprbs)
 static rb_t *rb_of(GLuint n) { return n && n < g_nrbs ? g_rbs[n] : NULL; }
+static GLuint rb_new(void) { GLuint n = name_new((void ***)&g_rbs, &g_nrbs, &g_caprbs, sizeof(rb_t)); g_rbs[n]->refs = 1; return n; }
+static rb_t *rb_at(GLuint n) { rb_t *r = name_at((void ***)&g_rbs, &g_nrbs, &g_caprbs, n, sizeof(rb_t)); if (!r->refs) r->refs = 1; return r; }
 
-typedef struct { int kind; GLuint name; int level, face; } att_t;   // kind 0 none, 1 texture, 2 renderbuffer; face: a cube face, an array layer or a 3D slice
+typedef struct { int kind; GLuint name; int level, face; tex_t *tex; rb_t *rb; } att_t;   // kind 0 none, 1 texture, 2 renderbuffer; face: a cube face, an array layer or a 3D slice
 // The draw table maps output locations to attachments (+1, with 0 for GL_NONE).
 typedef struct { att_t col[NGL_COLORS], depth, stencil; uint64_t gen; uint8_t draw[NGL_COLORS], read, bound; } fb_t;
 NAMES(fb_t, g_fbs, g_nfbs, g_capfbs)
@@ -910,6 +915,24 @@ static void texture_buffer_attach(tex_t *t, buf_t *b) {
     }
     t->tex = nil;
 }
+static void tex_free(tex_t *t) { texture_buffer_attach(t, NULL); tex_drop(t); t->smp = nil; free(t); }
+static void tex_release(tex_t *t) { if (t && --t->refs == 0) tex_free(t); }
+static void rb_free(rb_t *r) { r->tex = r->linear_rt = nil; free(r); }
+static void rb_release(rb_t *r) { if (r && --r->refs == 0) rb_free(r); }
+static void att_set(att_t *slot, att_t a) {
+    if (a.kind == 1 && a.tex) a.tex->refs++;
+    else if (a.kind == 2 && a.rb) a.rb->refs++;
+    if (slot->kind == 1) tex_release(slot->tex);
+    else if (slot->kind == 2) rb_release(slot->rb);
+    *slot = a;
+}
+static void fb_release_attachments(fb_t *f) {
+    if (!f) return;
+    att_t none = {0};
+    for (int i = 0; i < NGL_COLORS; i++) att_set(&f->col[i], none);
+    att_set(&f->depth, none);
+    att_set(&f->stencil, none);
+}
 static NSUInteger texture_buffer_limit(void) {
     NSUInteger limit = g_dev.maxBufferLength / 16;
     return limit < (1u << 28) ? limit : (1u << 28);
@@ -1072,16 +1095,16 @@ static void query_count(int enabled) {
 }
 
 static id<MTLTexture> att_tex(const att_t *a, uint64_t *gen) {
-    if (a->kind == 1) { tex_t *t = tex_of(a->name); if (!t) return nil; if (!t->made) tex_make(t, 1); *gen += t->gen; t->use = g_serial; return t->tex; }
-    if (a->kind == 2) { rb_t *r = rb_of(a->name); if (!r) return nil; *gen += r->gen; return r->tex; }
+    if (a->kind == 1) { tex_t *t = a->tex; if (!t) return nil; if (!t->made) tex_make(t, 1); *gen += t->gen; t->use = g_serial; return t->tex; }
+    if (a->kind == 2) { rb_t *r = a->rb; if (!r) return nil; *gen += r->gen; return r->tex; }
     return nil;
 }
 // Sampling keeps the texture's sRGB format. Framebuffer writes and destination blending use
 // that format only while GL_FRAMEBUFFER_SRGB is enabled; otherwise the same bytes are linear.
 static id<MTLTexture> color_attachment(const att_t *a, id<MTLTexture> image) {
     if (S.srgb || image.pixelFormat != MTLPixelFormatRGBA8Unorm_sRGB) return image;
-    tex_t *t = a->kind == 1 ? tex_of(a->name) : NULL;
-    rb_t *r = a->kind == 2 ? rb_of(a->name) : NULL;
+    tex_t *t = a->kind == 1 ? a->tex : NULL;
+    rb_t *r = a->kind == 2 ? a->rb : NULL;
     id<MTLTexture> view = t ? t->linear_rt : r ? r->linear_rt : nil;
     if (!view) {
         view = [image newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm];
@@ -1188,6 +1211,26 @@ static int pass_ensure(void) {
 // Clears no draw followed: a pass that only clears
 static void clears_flush(void) {
     if (g_pend_clear.bits) { GLuint keep = S.fb; S.fb = g_pend_clear.fb; pass_end(); pass_begin(-1); pass_end(); S.fb = keep; }
+}
+// Detach a deleted texture (kind=1) or renderbuffer (kind=2) from a currently bound framebuffer,
+// flushing any pending clear on that framebuffer and closing an open pass first.
+static void fb_detach_obj(GLuint fb, int kind, const void *obj) {
+    fb_t *f = fb_of(fb);
+    if (!f || !obj) return;
+    int hit = 0;
+    for (int i = 0; i < NGL_COLORS; i++)
+        if (f->col[i].kind == kind && (kind == 1 ? (const void *)f->col[i].tex : (const void *)f->col[i].rb) == obj) hit = 1;
+    if (f->depth.kind == kind && (kind == 1 ? (const void *)f->depth.tex : (const void *)f->depth.rb) == obj) hit = 1;
+    if (f->stencil.kind == kind && (kind == 1 ? (const void *)f->stencil.tex : (const void *)f->stencil.rb) == obj) hit = 1;
+    if (!hit) return;
+    if (g_pend_clear.bits && g_pend_clear.fb == fb) clears_flush();
+    if (P.open && P.fb == fb) pass_end();
+    att_t none = {0};
+    for (int i = 0; i < NGL_COLORS; i++)
+        if (f->col[i].kind == kind && (kind == 1 ? (const void *)f->col[i].tex : (const void *)f->col[i].rb) == obj) att_set(&f->col[i], none);
+    if (f->depth.kind == kind && (kind == 1 ? (const void *)f->depth.tex : (const void *)f->depth.rb) == obj) att_set(&f->depth, none);
+    if (f->stencil.kind == kind && (kind == 1 ? (const void *)f->stencil.tex : (const void *)f->stencil.rb) == obj) att_set(&f->stencil, none);
+    f->gen++;
 }
 
 // ---------- Pipelines ----------
@@ -2126,10 +2169,10 @@ static const uint8_t g_format_bits[F_N][6] = {
 };
 static int attachment_format(const att_t *a) {
     if (a->kind == 1) {
-        tex_t *t = tex_of(a->name);
+        tex_t *t = a->tex;
         if (t && (t->w || t->made)) return t->fmt;
     } else if (a->kind == 2) {
-        rb_t *r = rb_of(a->name);
+        rb_t *r = a->rb;
         if (r && r->w) return r->fmt;
     }
     return -1;
@@ -2674,7 +2717,7 @@ GL(glTexEnviv, void, GLenum t, GLenum p, const GLint *v) {
 GL(glAlphaFunc, void, GLenum f, GLfloat ref) { if (f >= GL_NEVER && f <= GL_NEVER + 7) { F.afunc = f; F.aref = ref < 0 ? 0 : ref > 1 ? 1 : ref; } else gl_error(GL_INVALID_ENUM); }
 
 // ---------- Textures ----------
-GL(glGenTextures, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t)); }
+GL(glGenTextures, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = tex_new(); }
 GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
     int supported = target == GL_TEXTURE_2D || target == GL_TEXTURE_CUBE_MAP || target == GL_TEXTURE_3D || target == GL_TEXTURE_2D_ARRAY || target == GL_TEXTURE_BUFFER;
     int unimpl = target == 0x0de0 /* 1D */ || target == 0x8c18 /* 1D_ARRAY */ || target == 0x84f5 /* RECTANGLE */ ||
@@ -2683,19 +2726,24 @@ GL(glCreateTextures, void, GLenum target, GLsizei n, GLuint *out) {
     if (n < 0) { gl_error(GL_INVALID_VALUE); return; }
     if (unimpl) { RED1("glCreateTextures target %#x not implemented", target); return; }
     for (GLsizei i = 0; i < n; i++) {
-        out[i] = name_new((void ***)&g_texs, &g_ntexs, &g_captexs, sizeof(tex_t));
+        out[i] = tex_new();
         tex_init_params(tex_of(out[i]), target);
     }
 }
-GL(glDeleteTextures, void, GLsizei n, const GLuint *t) {
+GLB(glDeleteTextures, void, GLsizei n, const GLuint *t) {
+    // OpenGL §5.1.2–3 / §9.2.3: unbind from current context's texture units and detach from currently bound draw/read FBOs;
+    // unbound FBOs (and other contexts' FBOs) retain the texture until replaced or destroyed.
     for (GLsizei i = 0; i < n; i++) {
         tex_t *x = tex_of(t[i]); if (!x) continue;
-        texture_buffer_attach(x, NULL); tex_drop(x); x->smp = nil; free(x); g_texs[t[i]] = NULL;
+        g_texs[t[i]] = NULL;
         for (int u = 0; u < NUNITS; u++) {
             if (S.units[u].t2d == t[i]) S.units[u].t2d = 0; if (S.units[u].tcube == t[i]) S.units[u].tcube = 0;
             if (S.units[u].t3d == t[i]) S.units[u].t3d = 0; if (S.units[u].t2da == t[i]) S.units[u].t2da = 0;
             if (S.units[u].tbuf == t[i]) S.units[u].tbuf = 0;
         }
+        if (S.fb) fb_detach_obj(S.fb, 1, x);
+        if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 1, x);
+        tex_release(x);
     }
 }
 GL(glActiveTexture, void, GLenum u) { if (u >= GL_TEXTURE0 && u < GL_TEXTURE0 + NUNITS) S.unit = u - GL_TEXTURE0; }
@@ -2705,7 +2753,7 @@ GL(glBindTexture, void, GLenum target, GLuint t) {
     tex_t *x = tex_of(t);
     if (t && !x) {   // a name glGenTextures never gave: GL makes the texture on its first bind
         if (t > 1u << 20) { RED1("glBindTexture of name %u", t); return; }
-        x = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, t, sizeof(tex_t));
+        x = tex_at(t);
     }
     if (x && !x->target) tex_init_params(x, target);
     *slot = t;
@@ -2911,7 +2959,7 @@ GL_SPLIT_STACK(glTextureImage2DEXT, void, 16, GLuint name, GLenum target, GLint 
     if (target != GL_TEXTURE_2D && !tex_image_cube_face(target)) { gl_error(GL_INVALID_ENUM); return; }
     if (!name || name > 1u << 20) { gl_error(GL_INVALID_OPERATION); return; }
     tex_t *t = tex_of(name);
-    if (!t) t = name_at((void ***)&g_texs, &g_ntexs, &g_captexs, name, sizeof(tex_t));
+    if (!t) t = tex_at(name);
     if (!t->target) tex_init_params(t, object_target);
     if (t->target != object_target || t->slevels) { gl_error(GL_INVALID_OPERATION); return; }
     if (level < 0 || level >= MAXLV || border || w < 0 || h < 0 || (uint32_t)w > (16384u >> level) || (uint32_t)h > (16384u >> level) ||
@@ -3244,6 +3292,7 @@ GLB(glDeleteFramebuffers, void, GLsizei n, const GLuint *f) {
         fb_t *x = fb_of(f[i]); if (!x) continue;
         if (g_pend_clear.bits && g_pend_clear.fb == f[i]) clears_flush();
         if (P.open && P.fb == f[i]) pass_end();
+        fb_release_attachments(x);
         free(x); g_fbs[f[i]] = NULL;
         if (S.fb == f[i]) S.fb = 0;
         if (S.read_fb == f[i]) S.read_fb = 0;
@@ -3302,11 +3351,22 @@ GL(glReadBuffer, void, GLenum b) {
 }
 GL(glInvalidateFramebuffer, void, GLenum target, GLsizei n, const GLenum *att) { (void)target; (void)n; (void)att; }   // the contents are kept (a store action)
 GL(glDiscardFramebufferEXT, void, GLenum target, GLsizei n, const GLenum *att) { (void)target; (void)n; (void)att; }
-GL(glGenRenderbuffers, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = name_new((void ***)&g_rbs, &g_nrbs, &g_caprbs, sizeof(rb_t)); }
-GL(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) { for (GLsizei i = 0; i < n; i++) { rb_t *x = rb_of(r[i]); if (!x) continue; x->tex = x->linear_rt = nil; free(x); g_rbs[r[i]] = NULL; } }
+GL(glGenRenderbuffers, void, GLsizei n, GLuint *out) { for (GLsizei i = 0; i < n; i++) out[i] = rb_new(); }
+GLB(glDeleteRenderbuffers, void, GLsizei n, const GLuint *r) {
+    // OpenGL §5.1.2–3 / §9.2.3–4: unbind from GL_RENDERBUFFER and detach from currently bound draw/read FBOs;
+    // unbound FBOs (and other contexts' FBOs) retain the renderbuffer until replaced or destroyed.
+    for (GLsizei i = 0; i < n; i++) {
+        rb_t *x = rb_of(r[i]); if (!x) continue;
+        g_rbs[r[i]] = NULL;
+        if (S.rb == r[i]) S.rb = 0;
+        if (S.fb) fb_detach_obj(S.fb, 2, x);
+        if (S.read_fb && S.read_fb != S.fb) fb_detach_obj(S.read_fb, 2, x);
+        rb_release(x);
+    }
+}
 GL(glBindRenderbuffer, void, GLenum target, GLuint r) {   // a name glGenRenderbuffers never gave is made at its first bind, as glBindFramebuffer's
     (void)target;
-    if (r && !rb_of(r)) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } name_at((void ***)&g_rbs, &g_nrbs, &g_caprbs, r, sizeof(rb_t)); }
+    if (r && !rb_of(r)) { if (r > 1u << 20) { RED1("glBindRenderbuffer of name %u", r); return; } rb_at(r); }
     S.rb = r;
 }
 static void h_glRenderbufferStorage(GLenum target, GLenum ifmt, GLsizei w, GLsizei h);
@@ -3336,7 +3396,7 @@ GLB(glRenderbufferStorage, void, GLenum target, GLenum ifmt, GLsizei w, GLsizei 
     }
     OLOG("renderbuffer %u: %dx%d %s", S.rb, w, h, g_fmt[f].name);
 }
-static int att_same(att_t a, att_t b) { return a.kind == b.kind && a.name == b.name && a.level == b.level && a.face == b.face; }
+static int att_same(att_t a, att_t b) { return a.kind == b.kind && a.name == b.name && a.level == b.level && a.face == b.face && a.tex == b.tex && a.rb == b.rb; }
 static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, int level, int face, int dsa) {
     fb_t *f = fb_of(fb);
     if (!f || (dsa && !f->bound)) {
@@ -3353,12 +3413,21 @@ static void fb_attach_obj(GLuint fb, GLenum attachment, int kind, GLuint name, i
         else RED1("framebuffer attachment %#x not implemented", attachment);
         return;
     }
-    att_t a = name ? (att_t){kind, name, level, face} : (att_t){0};
+    att_t a = {0};
+    if (name) {
+        tex_t *t = kind == 1 ? tex_of(name) : NULL;
+        rb_t *r = kind == 2 ? rb_of(name) : NULL;
+        if ((kind == 1 && !t) || (kind == 2 && !r)) {
+            gl_error(GL_INVALID_OPERATION);
+            return;
+        }
+        a = (att_t){kind, name, level, face, t, r};
+    }
     if (att_same(*slot, a) && (!both || att_same(f->stencil, a))) return;
     // A pending clear addresses the images that were attached at glClear, even when the framebuffer name stays bound.
     if (g_pend_clear.bits && g_pend_clear.fb == fb) clears_flush();
-    *slot = a;
-    if (both) f->stencil = a;
+    att_set(slot, a);
+    if (both) att_set(&f->stencil, a);
     f->gen++;
 }
 static void fb_attach(GLenum target, GLenum attachment, int kind, GLuint name, int level, int face) {
@@ -3404,8 +3473,8 @@ GL(glGetFramebufferAttachmentParameteriv, void, GLenum target, GLenum attachment
         else if (attachment == GL_STENCIL_ATTACHMENT) a = &f->stencil;
         else if (attachment == GL_DEPTH_STENCIL_ATTACHMENT && att_same(f->depth, f->stencil)) a = &f->depth;
         else { gl_error(attachment == GL_DEPTH_STENCIL_ATTACHMENT ? GL_INVALID_OPERATION : GL_INVALID_ENUM); return; }
-        if (a->kind == 1) { tex_t *t = tex_of(a->name); if (t) { kind = 0x1702; format = t->fmt; } }   // TEXTURE
-        else if (a->kind == 2) { rb_t *r = rb_of(a->name); if (r) { kind = GL_RENDERBUFFER; format = r->fmt; } }
+        if (a->kind == 1) { tex_t *t = a->tex; if (t) { kind = 0x1702; format = t->fmt; } }   // TEXTURE
+        else if (a->kind == 2) { rb_t *r = a->rb; if (r) { kind = GL_RENDERBUFFER; format = r->fmt; } }
     }
     if (p == 0x8cd0) { *v = kind; return; }   // OBJECT_TYPE
     if (p == 0x8cd1 && a) { *v = kind ? (GLint)a->name : 0; return; }   // OBJECT_NAME
@@ -4580,7 +4649,7 @@ static void context_free(gl_context *c) {
     h_glUseProgram(0);
     state_release_buffers(&S);
     vao_release_buffers(&g_vao0);
-    for (uint32_t i = 1; i < g_nfbs; i++) free(g_fbs[i]);
+    for (uint32_t i = 1; i < g_nfbs; i++) if (g_fbs[i]) { fb_release_attachments(g_fbs[i]); free(g_fbs[i]); }
     for (uint32_t i = 1; i < g_nvaos; i++) if (g_vaos[i]) { vao_release_buffers(g_vaos[i]); free(g_vaos[i]); }
     for (uint32_t i = 1; i < g_nqueries; i++) if (g_queries[i]) query_free(g_queries[i]);
     free(g_fbs); free(g_vaos); free(g_queries);

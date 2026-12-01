@@ -1,0 +1,36 @@
+# CAPCOM BEAT 'EM UP BUNDLE, MT Framework on NVN, SDK 5.4.0
+
+# ---- Identity ----
+title_id	010094E00B52E000
+program_id	010094E00B52E000
+
+# ---- App ----
+name	CAPCOM BEAT 'EM UP BUNDLE
+ipa	CapcomBeatEmUpBundle.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=fde56d0d80cf091dabd40ada01080fc4	sdk=f7c7b7a90ecdc2d41c97508cc7236b8a
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	nativeNXx64/arc/game_nx.arc
+zip_store	.arc:.mfx:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The development boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game selects NVN's near = 0 mode. Use its vertex entries for offline pipeline archives.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/nativeNXx64/=nativenxx64
+shader_note	CAPCOM BEAT 'EM UP BUNDLE shaders

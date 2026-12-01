@@ -108,6 +108,25 @@ class ReadImage(unittest.TestCase):
         with romfs.open(self.virtual / 'data/game.zip', 'rb') as f, zipfile.ZipFile(f) as z:
             self.assertEqual(z.read('member'), b'archive member')
 
+    def test_unbuffered_read_clamps_and_avoids_overreading(self):
+        sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            sizes.append(n)
+            return real_pread(fd, n, off)
+        with patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            with romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(32), self.data[:32])
+                self.assertEqual(f.read(0), b'')
+                f.seek(len(self.data) - 6)
+                self.assertEqual(f.read(1 << 30), self.data[-6:])
+                self.assertEqual(f.read(16), b'')
+            with self.assertRaises(ValueError): f.read(1)
+            with romfs.open(self.virtual / 'a', 'rb', buffering=0) as f:
+                self.assertEqual(f.read(-1), b'prefix!')
+                self.assertEqual(f.read(), b'')
+        self.assertEqual(sizes, [32, 6, 7])
+
     def test_build_scanners_discover_the_same_inputs_from_image_and_folder(self):
         import gl_shaders
         import vk_shaders

@@ -641,6 +641,35 @@ class DecoderSources(unittest.TestCase):
         counts = pg.decoder_archives([empty_dir, empty_img, forge_dir, forge_img])
         self.assertEqual(counts['anvil_forges'], 2)
 
+    def test_header_scans_read_only_header_bytes_and_handle_short_reads(self):
+        import romfs
+        (_, big_dir), (_, big_img) = self._roots({'assets/big.bin': b'A' * 65536, 'assets/small.bin': b'tiny'})
+        # Warm the image index cache before spying on os.pread for file header reads.
+        romfs.Image(big_img)
+        pread_sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            pread_sizes.append(n)
+            return real_pread(fd, n, off)
+        with mock.patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            self.assertEqual(pg.decoder_archives([big_img]), pg.decoder_archives([big_dir]))
+            img_entries = list(pg.romfs_files(big_img))
+            dir_entries = list(pg.romfs_files(big_dir))
+        self.assertEqual(sorted(img_entries), sorted(dir_entries))
+        self.assertTrue(pread_sizes)
+        self.assertTrue(all(n <= 32 for n in pread_sizes), pread_sizes)
+
+        # _read_exact assembles multi-chunk short reads cleanly without losing bytes.
+        class ShortStream:
+            def __init__(self, data): self._d = data; self._i = 0
+            def read(self, n):
+                chunk = self._d[self._i:self._i + min(n, 3)]
+                self._i += len(chunk)
+                return chunk
+        self.assertEqual(pg._read_exact(ShortStream(b'0123456789abcdef'), 10), b'0123456789')
+        self.assertEqual(pg._read_exact(ShortStream(b'short'), 32), b'short')
+        self.assertEqual(pg._read_exact(ShortStream(b''), 32), b'')
+
 
 if __name__ == '__main__':
     unittest.main()

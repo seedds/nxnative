@@ -155,6 +155,14 @@ class _File(io.RawIOBase):
         pos = offset + (self.pos if whence == 1 else self.length if whence == 2 else 0)
         if whence not in (0, 1, 2) or pos < 0: raise ValueError('invalid seek')
         self.pos = pos; return pos
+    def read(self, size=-1):
+        self._checkClosed()
+        rem = max(0, self.length - self.pos)
+        n = rem if size is None or size < 0 else min(size, rem)
+        if not n: return b''
+        data = _os.pread(self.fd, n, self.start + self.pos)
+        self.pos += len(data)
+        return data
     def readinto(self, buffer):
         size = min(len(buffer), max(0, self.length - self.pos))
         data = _os.pread(self.fd, size, self.start + self.pos)

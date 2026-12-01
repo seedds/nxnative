@@ -2,6 +2,8 @@
 
 Switch update 1.1.0 (`v65536`), Hedgehog Engine 2 with Havok and CRIWARE, on Nintendo SDK 1.5.0 and NVN. The profile loads `main`, `subsdk0` (libcurl), `subsdk1` (NVN), `subsdk2` (`nn::sf`) and `sdk`.
 
+[Release `01001270012B6000`](../01001270012B6000/README.md) shares the 1.1.0 module build IDs and the function-matched render divisor rule.
+
 ## What it needs
 
 - [The profile](game.tsv) uses the 4 GiB layout. The game sets a 3.14 GiB heap in the 3.25 GiB heap region, and its NPDM declares zero system resource.

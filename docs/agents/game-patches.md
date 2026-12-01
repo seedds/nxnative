@@ -103,7 +103,8 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
-| [SONIC FORCES](#sonic-forces) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -644,11 +645,19 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched stub** (`main` of builds without STUBS): script and transition timing under the Unity 60 fps target: a function of 0x338 bytes, `+0x15c`, `+0x178`, `+0x1b0`, `+0x1f0`, `+0x2a4` in it; native frame targets require the complete correction
 
-### SONIC FORCES
+### SONIC FORCES (0100111004460000)
 
-[SONIC FORCES](../../dm/games/0100111004460000/README.md), `0100111004460000`, [patches.py](../../dm/games/0100111004460000/patches.py).
+[SONIC FORCES (0100111004460000)](../../dm/games/0100111004460000/README.md), `0100111004460000`, [patches.py](../../dm/games/0100111004460000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Both functions, their call sites and the divisor stores verified in 1.0.0 and 1.1.0; the update and render cadence probed on 1.1.0: SONIC FORCES 60 fps render cadence. The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.
+- **`game`**, frame rate, at goal, checked: Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000: SONIC FORCES 60 fps render cadence. The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.
+
+- **function-matched** (`main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
+
+### SONIC FORCES (01001270012B6000)
+
+[SONIC FORCES (01001270012B6000)](../../dm/games/01001270012B6000/README.md), `01001270012B6000`, [patches.py](../../dm/games/01001270012B6000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000: SONIC FORCES 60 fps render cadence. The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.
 
 - **function-matched** (`main` of builds without CUTS): SONIC FORCES 60 fps render cadence: 2 functions, 2 cuts
 

@@ -90,6 +90,29 @@ lets_go_frame_period_binding = [{
 }]
 
 
+# Both SONIC FORCES profiles opt in. Select divisor 1 at startup and on the
+# loading event to render after each 1/60 s update. Keep the engine's clock
+# and its scene rate setter.
+sonic_forces_render_divisor = {
+    'name': 'SONIC FORCES 60 fps render cadence',
+    'functions': [
+        {'size': 0x190,
+         'fingerprints': ['2d5627557df471674b783c04ea9a975b80ec0d5b1d608ed554044243ff3d0805',
+                          'd07fad55c21b4af52ce8a564de98abb8b7e00ed55668a2b37b84d5123ef5ae8c'],
+         'cuts': [(0xe4, 'e8031f32', 'e8030032', 'Start with one update per render')]},
+        {'size': 0xb4,
+         'fingerprints': ['d698a698b2dd9e8f066e5019a2d22f410c5ff98639876d870425a000ffa7854e'],
+         'cuts': [(0x48, 'e1031f32', 'e1030032', 'Keep one update per render at load')]},
+    ],
+}
+
+sonic_forces_render_binding = [{
+    'what': sonic_forces_render_divisor['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'checked': 'Both functions matched in 1.0.0 and 1.1.0. The call sites, divisor stores and 1.1.0 runtime cadence were checked on release 0100111004460000',
+    'why': 'The title selects the render divisor in its own startup and loading event. The host already honors its one-refresh present interval.',
+}]
+
+
 # Both METAL GEAR SOLID: Peace Walker - Master Collection Version Program 1 profiles (Western 010099801C4FA001 and Japanese 0100C6F01C4F8001)
 # import this rule through their MATCH_STUBS.
 #

@@ -10,7 +10,8 @@
 // soon as the hold shortens (won), and gives up when it does not (lost): the scene really needs the longer hold, or something other than the GPU holds it. Each loss in a row
 // doubles the wait before the next try, and after GPU_KEEP_TRIES losses the keeper waits until the hold shortens by itself. At the shortest hold it never runs, so a game at its
 // full frame rate, a game whose only hold is the longer one, and a game whose GPU is light at the longer hold cost nothing. The caller also stops it (allowed = 0) when the window
-// is not focused or is covered, while nothing is presented, while presents are discarded for a suspend, at a serious thermal state and in Low Power Mode.
+// is not focused or is covered, while nothing is presented, while presents are discarded for a suspend, at heavy thermal pressure (macOS slowing the Mac for heat) or a serious
+// thermal state, and in Low Power Mode.
 #pragma once
 #include <stdint.h>
 

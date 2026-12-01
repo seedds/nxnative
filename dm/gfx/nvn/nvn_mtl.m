@@ -19,6 +19,8 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include <TargetConditionals.h>
 #if TARGET_OS_OSX
 #include <IOKit/IOKitLib.h>   // the GPU's core count (nvn_geometry.inc mesh_scratch)
+#include <notify.h>
+#include <libkern/OSThermalNotification.h>   // the thermal pressure level (the GPU clock keeper's gk_pressure)
 #endif
 #include <os/os_sync_wait_on_address.h>   // the uniform copy hand-off (nvn_rec.h ubc_wait)
 #if TARGET_OS_IPHONE
@@ -27643,7 +27645,11 @@ void mtl_present_discard(int on) { atomic_store(&g_present_discard, on != 0); if
 // threadgroup of 32 threads spinning on a command queue of its own, only while the game's queue has nothing in flight (rx_inflight), each spin about 0.8 ms at the top clock,
 // so the GPU never idles and its clock rises, and the spin never stands in front of a frame for long (PR #1847's first form spun 3-4 ms whatever was in flight). Every GK_TICK_NS
 // it checks whether it may run (gk_allowed): the window focused (dm_focus_now 1: not out of focus, minimized or suspended) and not covered, a present in the last GK_PRESENT_NS,
-// presents not discarded for a suspend, thermal state under serious, Low Power Mode off. At quit (atexit) it is stopped and waited for. DM_GPU_KEEP=0 turns it off
+// presents not discarded for a suspend, thermal pressure under heavy and thermal state under serious, Low Power Mode off. At quit (atexit) it is stopped and waited for.
+// The thermal pressure level (gk_pressure: kOSThermalNotificationPressureLevelName through notify(3); nominal, moderate, heavy, trapping, sleeping) is what powermetrics -s thermal
+// and menu bar monitors show; heavy is macOS slowing the Mac for heat. NSProcessInfo's thermal state is coarser and its mapping to those levels is not documented, so it stays as a
+// backstop only. While frames are held longer, a line says when heat or Low Power Mode starts and stops holding the keeper back, and each probe's line names the pressure level.
+// DM_GPU_KEEP=0 turns it off
 enum { GK_SPIN = 35000, GK_LINES = 40 };
 #define GK_TICK_NS 50000000ull
 #define GK_PRESENT_NS 250000000ull
@@ -27661,27 +27667,49 @@ static void gpu_keep_note(double period) {   // present_now, each present
     pthread_mutex_unlock(&g_gk_mu);
     if (wake) pthread_cond_signal(&g_gk_cv);
 }
-static const char *gk_allowed(uint64_t now) {   // NULL when the keeper may run, else why not
+static int gk_pressure(void) {   // the thermal pressure level (kOSThermalPressureLevel*: 0 nominal .. 4 sleeping on the Mac), -1 when not known; the keeper's thread only
+#if TARGET_OS_OSX
+    static int tok, reg = -1;
+    if (reg < 0) reg = notify_register_check(kOSThermalNotificationPressureLevelName, &tok) == NOTIFY_STATUS_OK;
+    uint64_t st = 0;
+    return reg && notify_get_state(tok, &st) == NOTIFY_STATUS_OK && st <= 4 ? (int)st : -1;
+#else
+    return -1;
+#endif
+}
+static const char *gk_pressure_name(int p) {
+    static const char *const names[] = {"nominal", "moderate", "heavy", "trapping", "sleeping"};
+    return p >= 0 && p <= 4 ? names[p] : "not known";
+}
+static const char GK_WHY_HEAVY[] = "the thermal pressure is heavy or worse", GK_WHY_SERIOUS[] = "the thermal state is serious", GK_WHY_LOW_POWER[] = "Low Power Mode is on";   // compared by address (gk_why_held)
+static const char *gk_allowed(uint64_t now, int pressure) {   // NULL when the keeper may run, else why not
     if (dm_focus_now() != 1) return "the window is not focused";
     if (front_window_covered()) return "the window is covered";
     if (atomic_load(&g_present_discard)) return "the app is being suspended";
     uint64_t p = atomic_load_explicit(&g_gk_present_ns, memory_order_relaxed);   // a present may stamp a time after now was read
     if (p < now && now - p > GK_PRESENT_NS) return "nothing is presented";
+#if TARGET_OS_OSX
+    if (pressure >= kOSThermalPressureLevelHeavy) return GK_WHY_HEAVY;   // macOS is slowing the Mac for heat: spinning would add to it
+#else
+    (void)pressure;
+#endif
     NSProcessInfo *pi = NSProcessInfo.processInfo;
-    if (pi.thermalState >= NSProcessInfoThermalStateSerious) return "the thermal state is serious";
-    if (@available(macOS 12.0, iOS 15.0, *)) { if (pi.lowPowerModeEnabled) return "Low Power Mode is on"; }
+    if (pi.thermalState >= NSProcessInfoThermalStateSerious) return GK_WHY_SERIOUS;
+    if (@available(macOS 12.0, iOS 15.0, *)) { if (pi.lowPowerModeEnabled) return GK_WHY_LOW_POWER; }
     return NULL;
 }
+static int gk_why_held(const char *why) { return why == GK_WHY_HEAVY || why == GK_WHY_SERIOUS || why == GK_WHY_LOW_POWER; }   // heat or Low Power Mode, not the window
 static double gk_gpu_ms(void) {   // a frame's GPU time over the last 30 frames, 8 frames back as the timing line takes it (< 0: not known)
     uint64_t f = atomic_load(&g_cur_frame); double sum = 0; int n = 0;
     for (uint64_t d = 8; d < 38 && f > d; d++) { double g = mtl_gpu_ms(f - d); if (g >= 0) { sum += g; n++; } }
     return n >= 4 ? sum / n : -1;
 }
-static void gk_log(int ev, const nvn_gpu_keep *k, double gpu, const char *why, double spun_ms, double probe_s) {
+static void gk_log(int ev, const nvn_gpu_keep *k, double gpu, const char *why, double spun_ms, double probe_s, int pressure) {
     static unsigned lines;
     if (ev == GPU_KEEP_EV_NONE || (lines++ >= GK_LINES && (k->probes & (k->probes - 1)))) return;   // the first GK_LINES events, then at probes 64, 128, ...
     double f = k->period * 1e3, s = k->p_min * 1e3;
-    if (ev == GPU_KEEP_EV_START) MLOG("GPU clock keeper: probe %u: frames held %.1f ms against %.1f ms at the shortest, a frame's GPU time %.1f ms; keeping the GPU busy", k->probes, f, s, gpu);
+    if (ev == GPU_KEEP_EV_START) MLOG("GPU clock keeper: probe %u: frames held %.1f ms against %.1f ms at the shortest, a frame's GPU time %.1f ms, thermal pressure %s; keeping the GPU busy",
+                                      k->probes, f, s, gpu, gk_pressure_name(pressure));
     else if (ev == GPU_KEEP_EV_WON) MLOG("GPU clock keeper: probe %u won: frames back to %.1f ms after %.1f s, %.0f ms of spinning (%u won, %u lost so far)", k->probes, f, probe_s, spun_ms, k->won, k->lost);
     else if (ev == GPU_KEEP_EV_LOST) MLOG("GPU clock keeper: probe %u lost: frames still held %.1f ms, a frame's GPU time %.1f ms, %.0f ms of spinning; %s (%u won, %u lost so far)", k->probes, f, gpu, spun_ms,
                                           k->state == GPU_KEEP_DONE ? "no more tries until the hold shortens" : "next try after a wait", k->won, k->lost);
@@ -27698,17 +27726,25 @@ static void *gpu_keep_main(void *arg) {
         atomic_store(&g_gk_on, 0); MLOG("[RED] GPU clock keeper: cannot make its kernel (%s); off", e ? e.localizedDescription.UTF8String : "no error");
         dispatch_semaphore_signal(g_gk_done); return NULL;
     }
-    uint32_t n = GK_SPIN; uint64_t next = 0, probe_t0 = 0, spun_ns = 0; int spin = 0;
+    uint32_t n = GK_SPIN; uint64_t next = 0, probe_t0 = 0, spun_ns = 0; int spin = 0, held = 0; unsigned held_lines = 0;
     while (!atomic_load(&g_gk_stop)) { @autoreleasepool {
         uint64_t now = now_ns();
         if (now >= next) {
-            const char *why = gk_allowed(now); double gpu = gk_gpu_ms();
+            int pressure = gk_pressure(); const char *why = gk_allowed(now, pressure); double gpu = gk_gpu_ms();
             pthread_mutex_lock(&g_gk_mu);
             int ev = nvn_gpu_keep_step(&g_gk, now, gpu, !why); nvn_gpu_keep k = g_gk;
             spin = nvn_gpu_keep_spin(&g_gk);
             pthread_mutex_unlock(&g_gk_mu);
             if (ev == GPU_KEEP_EV_START) { probe_t0 = now; spun_ns = 0; }
-            gk_log(ev, &k, gpu, why, spun_ns / 1e6, (now - probe_t0) / 1e9);   // before any sleep below: a won probe's line waited for the next longer hold, never written when none came
+            gk_log(ev, &k, gpu, why, spun_ns / 1e6, (now - probe_t0) / 1e9, pressure);   // before any sleep below: a won probe's line waited for the next longer hold, never written when none came
+            if (nvn_gpu_keep_longer(&k)) {   // only while frames are held longer, where it would act: heat or Low Power Mode holding it back, logged as it starts and ends (the window's reasons come and go with the player, not logged)
+                int h = gk_why_held(why);
+                if (h != held && held_lines++ < GK_LINES * 2) {
+                    if (h) MLOG("GPU clock keeper: held back: %s (thermal pressure %s); frames held %.1f ms, a frame's GPU time %.1f ms", why, gk_pressure_name(pressure), k.period * 1e3, gpu);
+                    else MLOG("GPU clock keeper: no longer held back by heat or Low Power Mode (thermal pressure %s)", gk_pressure_name(pressure));
+                }
+                held = h;
+            }
             if (!spin) {   // no probe: asleep at the shortest hold until a longer one, else until the next check (both looked at again under the lock: gpu_keep_note signals under it)
                 pthread_mutex_lock(&g_gk_mu);
                 if (atomic_load(&g_gk_stop) || nvn_gpu_keep_spin(&g_gk)) {}

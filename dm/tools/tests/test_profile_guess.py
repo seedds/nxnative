@@ -110,6 +110,8 @@ class HeapCheckAddressSpace(unittest.TestCase):
 
 
 class GlslSources(unittest.TestCase):
+    """Renderer/shader-path detection in shader_sources and named_vulkan (GL, Vulkan, NVN evidence)."""
+
     def test_fixed_function_detection_preserves_shader_and_api_evidence(self):
         egl = {'eglCreateWindowSurface'}
         for image, imports in ((b'glVertexPointer\0', egl), (b'', egl | {'glMatrixMode'}),
@@ -133,6 +135,24 @@ class GlslSources(unittest.TestCase):
             other = pg.shader_sources(imports, 0, [], 0, 0, gl_fixed_calls=True)
             self.assertEqual(other['graphics'][0], api)
             self.assertFalse(other['gl_fixed'][0])
+
+    def test_direct_vulkan_loader_with_egl_is_vulkan_not_gl(self):
+        # MARVEL Cosmic Invasion (MonoGame): imports vkGetInstanceProcAddr directly, links EGL as a fallback, and names the Vulkan command stream in main.
+        egl_loader = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        mci = b'\0vkGetInstanceProcAddr\0vkCreateInstance\0vkCreateDevice\0vkCmdDrawIndexed\0vkCreateGraphicsPipelines\0'
+        self.assertTrue(pg.named_vulkan(mci, egl_loader))
+        mci_src = pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True)
+        self.assertEqual(mci_src['graphics'][0], 'vulkan')
+        self.assertTrue(mci_src['vk_capture'][0])   # no SPIR-V file passed: captured at boot
+        # Balatro (LÖVE/SDL): the same loader import and EGL, but the loader "nothing uses" — main names no Vulkan render command, so it stays OpenGL.
+        balatro = b'\0vkGetInstanceProcAddr\0vkCreateInstance\0vkCreateDevice\0'   # SDL's bootstrap names, no command stream
+        self.assertFalse(pg.named_vulkan(balatro, egl_loader))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=False)['graphics'][0], 'gl')
+        # RenderDragon through nn::ro (Minecraft) is unchanged: the bootstrap names alone suffice when the loader comes from nn::ro, with no static vk import.
+        self.assertTrue(pg.named_vulkan(balatro, {pg.RO_LOOKUP}))
+        # A lone loader name (no instance/device creators) is insufficient, and a real static vk import is left to the vk-count path, not named_vulkan.
+        self.assertFalse(pg.named_vulkan(b'\0vkGetInstanceProcAddr\0', egl_loader))
+        self.assertFalse(pg.named_vulkan(mci, egl_loader | {'vkQueueSubmit'}))
 
     def test_survey_detects_a_managed_gl_loader(self):
         managed = 'glShaderSource'.encode('utf-16-le')

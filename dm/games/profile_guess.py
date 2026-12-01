@@ -56,10 +56,27 @@ def gl_fixed_calls(img, imports):
 RO_LOOKUP = '_ZN2nn2ro12LookupSymbolEPmPKc'
 
 
+VK_RENDERER_CMDS = (b'\0vkCmdDrawIndexed\0', b'\0vkCreateGraphicsPipelines\0')   # device-level render commands only a Vulkan renderer records; an unused SDL loader never names them
+
+
 def named_vulkan(img, imports):
-    # RenderDragon gets the loader through nn::ro, then loads instance and device functions by name. A lone SDL loader name is insufficient.
-    return (RO_LOOKUP in imports and not any(re.match(r'vk[A-Z]', s) for s in imports)
-            and all(name in img for name in (b'\0vkGetInstanceProcAddr\0', b'\0vkCreateInstance\0', b'\0vkCreateDevice\0')))
+    """Whether main draws with Vulkan it loads by name (not by static import), from its memory image and dynamic imports.
+
+    :param img: main's memory image (bytes); scanned for the NUL-delimited Vulkan symbol names the loader resolves.
+    :param imports: main's undefined dynamic symbols (the functions it imports).
+    :returns: True for a RenderDragon main that resolves Vulkan through nn::ro (Minecraft), or a main that imports vkGetInstanceProcAddr
+        directly and names the Vulkan command stream it records (MARVEL Cosmic Invasion); False for a game that only links the loader
+        and renders with OpenGL (Balatro).
+    """
+    # A main can load the Vulkan API by name instead of by static import: RenderDragon through nn::ro (Minecraft), or a MonoGame title by importing
+    # vkGetInstanceProcAddr directly (MARVEL Cosmic Invasion). Either way it names the instance and device creators; a lone SDL loader name is insufficient.
+    base = all(name in img for name in (b'\0vkGetInstanceProcAddr\0', b'\0vkCreateInstance\0', b'\0vkCreateDevice\0'))
+    via_ro = RO_LOOKUP in imports and not any(re.match(r'vk[A-Z]', s) for s in imports)
+    # The direct-loader case links EGL as a fallback too, so to tell it apart from a game that only links the loader and draws with OpenGL (Balatro, whose
+    # loader "nothing uses"), require main to name the Vulkan command stream it records (VK_RENDERER_CMDS), which an unused loader never does.
+    via_loader = ('vkGetInstanceProcAddr' in imports and not any(re.match(r'vk[A-Z]', s) for s in imports if s != 'vkGetInstanceProcAddr')
+                  and all(name in img for name in VK_RENDERER_CMDS))
+    return base and (via_ro or via_loader)
 
 
 APP_POOL = 0xCD500000               # the application memory pool of a 4 GB Switch (3285 MiB), what every profile but Engage's reports
@@ -312,7 +329,8 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     gl = gl_fixed or (egl and shader_gl and not own_glslc)
     nro_glslc = not vulkan and not gl and 'glslcCompile' in nro_imports and bool(glslc_mods)
     vk_reason = (f'main imports {vk} Vulkan functions' if vk else
-                 'main looks up Vulkan through nn::ro::LookupSymbol' if vk_named else
+                 'main looks up Vulkan through nn::ro::LookupSymbol' if vk_named and RO_LOOKUP in imports else
+                 'main imports vkGetInstanceProcAddr and names the Vulkan command stream' if vk_named else
                  f'main imports only vkGetInstanceProcAddr, no EGL or NVN loader, and the RomFS holds {spirv} SPIR-V files')
     return {'graphics': ('vulkan', vk_reason + ": the host's Vulkan layer (dm/gfx/vk/hle_vk.m)") if vulkan else
                         ('gl', 'main imports EGL and names OpenGL fixed-function calls, with no GLSL found') if gl_fixed else

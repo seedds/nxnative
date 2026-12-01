@@ -155,9 +155,13 @@ dm/host/romfs_identity.h	*:*	RomFS identity checks at iOS startup for every game
 dm/host/hle_fs.c	hle:*fs*	filesystem mounts, paths and file operations
 dm/host/hle_audio.c:(notify_release|event_notify)	hle:*AudioOutE*	guest AudioOut buffer-release notifications; the host renderer uses rel_sem
 dm/host/audio_input.*	hle:*InputStream*	SDK polling microphone queues, format conversion and device lifecycle
+dm/host/audio_input.*	hle:*AudioIn*	legacy AudioIn capture queue backed by the shared microphone core
 dm/host/audio_input_mac.m	hle:*InputStream*	Mac microphone capture and hot-plug recovery
+dm/host/audio_input_mac.m	hle:*AudioIn*	Mac microphone capture and hot-plug recovery for legacy AudioIn
 dm/host/audio_input_dualsense*	hle:*InputStream*	A DualSense on USB: its matching HID controller selected and unmuted when capture opens
+dm/host/audio_input_dualsense*	hle:*AudioIn*	A DualSense on USB: its matching HID controller selected and unmuted when legacy AudioIn opens
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher
+dm/host/dualsense_mic*	hle:*AudioIn*	The DualSense SetState report and USB audio-to-HID matcher for legacy AudioIn
 dm/host/save_sync.*	hle:*fs*	cloud saves: the first save mount and every Commit (hle_fs.c)
 dm/host/Makefile	*:*	the shared host build
 dm/host/hle_thread.c	svc:*	threads and synchronization

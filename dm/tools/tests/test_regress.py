@@ -1020,9 +1020,14 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                     g = NS(id='game', folder=root / str(derived), build=root / 'build', ver='v0',
                            patched=root / 'patched_v0', derived=derived, env=lambda tree, config=env: dict(config))
                     tree = NS(id='tree', path=root, py=lambda code, e: 'main')
-                    group = NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+                    def fake_rewrite(cmd, **kw):
+                        out, mod = Path(cmd[3]), cmd[4]
+                        (out / f'{mod}.patched.bin').write_bytes(b'patched')
+                        (out / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                        (out / f'{mod}.gates.tsv').write_text('')
+                        return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
                     with patch.object(regress, 'rewriter_key', return_value='key'), patch.object(regress, 'say'), \
-                         patch.object(regress.proc_group, 'Group', return_value=group) as spawn, patch.object(regress.time, 'sleep'):
+                         patch.object(regress.proc_group, 'Group', side_effect=fake_rewrite) as spawn, patch.object(regress.time, 'sleep'):
                         dst, _ = regress.modules_for(tree, g, True, 1)
                     selected = spawn.call_args.kwargs['env']
                     self.assertEqual(selected.get('DM_GAMES_DIR'), env['DM_GAMES_DIR'] if derived else None)
@@ -1105,6 +1110,17 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
+
+            # A rewriter exiting 0 without writing all products must fail without publishing .done.
+            (exefs / 'main').write_bytes(b'main-v3')
+            def incomplete_rewrite(cmd, **kw):
+                out, mod = Path(cmd[3]), cmd[4]
+                (out / f'{mod}.patched.bin').write_bytes(b'only-bin')
+                return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+            with patch.object(regress, 'rewriter_key', return_value='rev1'), patch.object(regress, 'say'), \
+                 patch.object(regress.proc_group, 'Group', side_effect=incomplete_rewrite), patch.object(regress.time, 'sleep'):
+                with self.assertRaisesRegex(regress.HarnessError, 'main.fixups.tsv'):
+                    regress.modules_for(tree, g, True, 1)
 
     def test_modules_for_without_rewrite_tracks_build_bytes_and_rewriter_tracks_nso_syms(self):
         with tempfile.TemporaryDirectory() as td:

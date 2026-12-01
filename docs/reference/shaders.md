@@ -751,7 +751,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** The game reaches the title screen, but the host reports `shader … is not in the shader map` and `program has no vertex shader`. The split has already read the player's Unity assets and the ordinary Addressables bundles.
 - **Cause:** Some loose assets contain a complete UnityFS bundle after a short prefix. The splitter only recognized the magic at byte zero, so it never decoded those bundles' Shader objects.
 - **Fix:** `unityfs.bundle_payload` looks for the magic within the first 256 bytes. It checks the format version and block-info lengths and requires the declared bundle to reach the end of the file, allowing up to three zero padding bytes. The splitter sends that payload through the ordinary Unity reader, including its second pass for borrowed type trees.
-- **Found on:** [PARANORMASIGHT: The Mermaid's Curse](../../dm/games/0100FA801DB0A000/README.md#found-on-this-game).
+- **Found on:** [PARANORMASIGHT: The Mermaid's Curse](../../dm/games/0100FA801DB0A000/README.md#found-on-this-game) and [PARANORMASIGHT: The Seven Mysteries of Honjo](../../dm/games/01006E5019C5A000/README.md#found-on-this-game).
 - **Check:** `test_unity_text_glslc.py` checks shader extraction from a prefixed bundle with trailing padding and rejects incidental or truncated headers.
 
 ### Unity ComputeShader objects

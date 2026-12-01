@@ -30,9 +30,9 @@ Update 1.23.83358 (v458752) over the base game, SDK 13.3.5. Unity 2019.4.36f1 IL
 
 ## Frame rate
 
-- 30 fps, as on the Switch: the game sets present interval 1 at its window and 2 once it runs. On the Mac (M-series) frame time p50 33.33 ms, p95 33.5–33.7 ms in the lifepod; GPU p50 3–6 ms, p95 under 9 ms; CPU energy 0.9 W.
+- The profile defaults to 60 fps. The launcher also offers 30 fps, and direct host runs can set `DM_FPS_TARGET=0` for the game's own limits. The game opens its window at one vblank per frame, then uses two vblanks and sets `Application.targetFrameRate` to 30. The shared Unity matcher finds that setting and `QualitySettings.vSyncCount` by name in both the base release and update 1.23.83358. The host uses those settings and the existing NVN pacing path. [Unity frame pacing](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+- On an Apple M6 Mac, update 1.23.83358 reached player control in a fresh Survival game at both settings. Over 16 seconds standing in the lifepod, median game frame time fell from 33.34 ms at the stock limit to 16.58 ms at the new default (p95 33.54 to 20.23 ms). At the default, the median interval between frames on screen was 16.67 ms. Unity's render and physics clocks tracked wall time within 1% at both settings, with the same 100 ms fixed physics step. Both runs logged the same known texture mismatch diagnostics.
 - The game crops its window textures to the size it renders (`WindowCrop 0,0 1440x810` of 1920x1080 at the menu): a DM_CTL screenshot without `DM_NVN_SHOT_OUT` shows the whole window texture, the screen and `DM_NVN_SHOT_OUT=1920x1080` the crop.
-- Not tried: `present_interval display` for 60 fps.
 
 ## Audio
 

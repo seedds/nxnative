@@ -97,6 +97,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Burnout Paradise Remastered](0100DBF01000A000/README.md) | `0100DBF01000A000` | 1.0.0 (base) | 9.3.0 | Criterion's engine | NVN | — |
 | [Cadence of Hyrule: Crypt of the NecroDancer featuring The Legend of Zelda](01000B900D8B0000/README.md) | `01000B900D8B0000` | 1.5.0 | 6.5.0 | FMOD | NVN | — |
 | [Capcom Arcade 2nd Stadium](0100DC60167B4000/README.md) | `0100DC60167B4000` | 1.0.5 | 13.3.0 | Capcom's RE Engine | NVN | — |
+| [Capcom Arcade Stadium](01001E0013208000/README.md) | `01001E0013208000` | 1.0.9 | 10.4.1 | Capcom's RE Engine, Havok, Wwise | NVN | — |
 | [CAPCOM BEAT 'EM UP BUNDLE](010094E00B52E000/README.md) | `010094E00B52E000` | 1.0.1 | 5.4.0 | Capcom's MT Framework | NVN | — |
 | [CAPCOM FIGHTING COLLECTION](01002DD016E50000/README.md) | `01002DD016E50000` | 1.0.5 | 16.2.4 | Capcom's MT Framework | NVN | — |
 | [Captain Toad: Treasure Tracker](01009BF0072D4000/README.md) | `01009BF0072D4000` | 1.4.2 | 8.2.0 | Nintendo EPD Tokyo (`al` over sead / agl) | NVN | — |

@@ -52,6 +52,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_ttarch2.py` covers deflate chunks, both wrappers, unaligned and headerless compute records, inconsistent control lengths, non-shader archives and file-scanner dispatch with the original shader bytes preserved. A real-archive A/B check against the pre-integration splitter finds zero keys without the reader and 24,243 with it; the keys exactly match [PR #1965](https://github.com/seedds/nxnative/pull/1965).
 - **Found on:** [Sam & Max: The Devil's Playhouse 1.8.0](../../dm/games/0100D5501857E000/README.md), a provisional Mac profile with a successful user playtest; episode completion and save/reload remain unvalidated.
 
+### Halley asset packs
+
+- **Symptom:** The shader split finds no shaders in the executable or RomFS. The loose `.dat` files start with `HALLEYPK`.
+- **Cause:** Each pack has a zlib-compressed asset database. The database gives the type, name, offset and size of each member. A Switch shader asset holds one BNSH program under the `:glsl` variant. The pack's payload can be AES-CBC encrypted with a key derived from a seed in the executable. [Halley asset pack format](https://github.com/amzeratul/halley/blob/master/src/engine/core/src/resources/asset_pack.cpp)
+- **Fix:** `halley_pack.py` reads the index and opens only packs that contain Switch shader assets. For encrypted data it recognizes the ARM64 seed producer in the matching version's main, derives the key and verifies it against the indexed shader header before decoding the payload. `shader_split.py` reads each BNSH with the normal stage and pairing logic.
+- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
+
 ### RenderDragon material shaders
 
 - **Symptom:** the packer finds no loose SPIR-V files, although the game creates its modules from assets it ships.

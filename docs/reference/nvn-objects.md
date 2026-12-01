@@ -213,6 +213,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `make -C dm/gfx/tests GAME=010015100B514000 check_t_descriptor_pools` (`texture_zero`, with `MTL_DEBUG_LAYER=1`: unregistered vs registered slot 0 across two pools via direct `tex`, `tex_ubo`, `tex_pool` and `bound_handle` 20-bit clamp), `check_t_feedback`, `check_t_pool_standin`; in Story of Seasons on Mac, frame 1000 binds `st1 tex reg3 tid=0 real ser=2408` with 0 `[RED]` lines and renders a sharp 3D scene.
 - **Found on:** [STORY OF SEASONS: Friends of Mineral Town](../../dm/games/0100ED400EEC2000/README.md), [#420](https://github.com/seedds/nxnative/issues/420).
 
+### Texture and sampler pools have independent descriptor IDs
+
+- **Symptom:** `[RED] texture pools exceed 16` or `[RED] sampler pools exceed 16`, with sprites drawing pieces of unrelated texture atlases. In Wargroove this corrupts the first story scene.
+- **Cause:** the seventeenth pool of each kind fell back to the first pool's host ID range. Registrations in one pool replaced the same relative IDs in other pools. Finalized pools never returned their ranges.
+- **Fix:** `dpool_init` allocates a distinct range for each live pool and stores its base in the NVN object. The finalize calls clear registrations before returning the range. Queue replay still resolves IDs against the bound pool, and frame captures carry its base through replay.
+- **Check:** `check_t_descriptor_pools` initializes 20 pools of each kind, registers beyond the former limit, then checks that a reused range starts empty.
+- **Found on:** [Wargroove](../../dm/games/01000F0002BB6000/README.md#mac-checks).
+
 ### The sparse tile layout of a texture
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnTextureBuilderGetSparseTileLayout`, then an out-of-memory abort in Unreal's allocator (`Failed to allocate 1879113728 bytes from Standard Allocator`, on `DM_DBG=1`).

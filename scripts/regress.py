@@ -50,6 +50,7 @@
 #    (record layout or shader bindings changed: nvn_replay exits 2) is an ERROR asking for a new capture. report.json: games.<id>.replay = {"capture": {frame, tree, chain, noise_px, date},
 #    "baseline" / "candidate": {"exit", "secs", "busy", "red", "replays": [{"digest" (16 hex), "same", "pixels", "largest", "box"}]}}; capture: games.<id>.capture.
 # 3. Baselines: `baseline` records the runs of a revision in <NSP folder>/<id>-work/regress/baselines/<commit>/; `check` compares with the one of the baseline revision and records it first when there is none.
+#    A baseline of a route with screenshots takes at least two runs, so its screenshots' noise is measured (smoke_diff widens the tolerances by it); `check` adds a run to a stored one that has only one.
 #
 # report.json (beside report.md, in --out, default <root>/reports/<date-time>-<command>/):
 #   {"schema": "nxnative-regress/1", "command", "mode": "quick"|"full", "status", "exit", "started", "secs", "machine": {model, gpu, macos, xcode},
@@ -59,7 +60,7 @@
 #                 "newly_passing": [key],
 #                 "changed": {"msl", "reflection", "variants", "shaders", "keys": [key, at most 200]}, "added": n, "removed": n,
 #                 "interface": {"baseline": n, "candidate": n, "new": [PAIR], "known": [PAIR, at most 50]}},
-#       "smoke": {"route": {...}, "baseline": [RUN], "candidate": [RUN], "diff": {"new_red": [{"text", "count"}], "missing_libs": [baseline, candidate median per run], "shots": {<s>: {"dhash_bits", "rgb_diff", "baseline_noise"}},
+#       "smoke": {"route": {...}, "baseline": [RUN], "candidate": [RUN], "diff": {"new_red": [{"text", "count"}], "missing_libs": [baseline, candidate median per run], "shots": {<s>: {"dhash_bits", "rgb_diff", "baseline_noise", "baseline_noise_bits"}},
 #                 "fps_p50_change_pct", "frame_p99_change_pct", "peak_footprint_change_pct", "prepare_change_s", "prebuild_change_s"}}}}}
 #   BUILD = {"key", "chain", "inputs", "total", "ok", "failed", "secs" (the build's time, 0 when reused), "failed_by_status": {status: n}}
 #   PAIR = {"vs", "entry", "ps", "missing": [locnN], "type": ["locnN vs-type/ps-type"]}
@@ -69,7 +70,7 @@
 #          "pipeline": {"depth_profile": "gl"|"zero", "depth_runtime": ["gl"|"zero"], "stamp_mismatch": bool} (NVN only; no depth observation = [])}
 #   status per game, worst first: ERROR (the harness could not check it), NEW-FAIL (something that worked in the baseline fails: a shader, a shader that builds but lost more than in the
 #   baseline (a deleted bindless access, extra entry points: shader_regressions.losses), the interface check, a crash, a hang, the frame not reached), REGRESSION (new [RED] lines, a screenshot beyond the tolerance, frame time, memory or prepare time worse beyond it), CHANGED (MSL or numbers differ, nothing worse),
-#   PASS. "known" lists failures the baseline has too (they do not fail the check).
+#   PASS. "known" lists failures the baseline has too, and limits the baseline sets (a screenshot whose own runs are too far apart); they do not fail the check.
 # Exit status: 0 = no regression, 1 = a regression (NEW-FAIL or REGRESSION) in some game, 2 = a harness error (and no regression found).
 import argparse, collections, concurrent.futures as cf, contextlib, ctypes, datetime, fcntl, hashlib, importlib.util, json, math, os, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 from pathlib import Path
@@ -102,7 +103,7 @@ HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dot
 HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
 TOL = {'fps_pct': 10.0, 'p99_pct': 30.0, 'p99_ms': 4.0, 'footprint_pct': 15.0, 'footprint_mb': 300.0, 'prepare_s': 10.0, 'prepare_x': 1.5, 'prebuild_x': 1.5, 'prebuild_s': 30.0,
-       'dhash_bits': 12, 'rgb_diff': 12.0,
+       'dhash_bits': 12, 'rgb_diff': 12.0, 'dhash_bits_max': 24,   # the dHash limit widens with the baseline's noise to at most this: unrelated 8x8 dHashes are about 32 bits apart
        'replay_noise_x': 2.0,
        'missing_libs_x': 2.0, 'missing_libs': 500}   # a replay may differ from the live frame in this many times the pixels capture measured (a few replays see less than the whole spread: Breath of the Wild 154, then 157)
 
@@ -1493,13 +1494,26 @@ def smoke_diff(base, cand, route):
     for t in sorted({t for r in cand for t in r.get('shots', {})}, key=float):
         bs = [r['shots'][t] for r in base if t in r.get('shots', {})]; cs = [r['shots'][t] for r in cand if t in r.get('shots', {})]
         if not bs or not cs: continue
-        noise = max([shot_distance(x, y)[1] for i, x in enumerate(bs) for y in bs[i + 1:]] or [0])
+        # The baseline's noise: the largest distance between its own screenshots, in RGB and in dHash bits (GitHub issue #3513: a scene that moves from run to run). Each clause's
+        # main limit widens to twice it, the dHash one to at most dhash_bits_max; the guards stay at half the fixed limits. A baseline whose own runs are more than half the cap
+        # apart, so that twice that passes it, is noted as known
+        pairs = [shot_distance(x, y) for i, x in enumerate(bs) for y in bs[i + 1:]]
+        noise, noise_bits = max([v[1] for v in pairs] or [0]), max([v[0] for v in pairs] or [0])
         nearest = [(min((shot_distance(x, y) for x in bs), key=lambda v: v[1]), y) for y in cs]
         (bits, diff), shot = max(nearest, key=lambda v: v[0][1])
-        d['shots'][t] = {'dhash_bits': bits, 'rgb_diff': diff, 'baseline_noise': noise, 'dhash': shot['dhash']}
-        if diff > max(TOL['rgb_diff'], 2 * noise) and bits > TOL['dhash_bits'] // 2 or bits > TOL['dhash_bits'] and diff > TOL['rgb_diff'] / 2: regress.append(f'screenshot at {t} s differs (dHash {bits} bits, RGB {diff})')
+        d['shots'][t] = {'dhash_bits': bits, 'rgb_diff': diff, 'baseline_noise': noise, 'baseline_noise_bits': noise_bits, 'dhash': shot['dhash']}
+        rgb_tol, bits_tol = max(TOL['rgb_diff'], 2 * noise), min(max(TOL['dhash_bits'], 2 * noise_bits), TOL['dhash_bits_max'])
+        if 2 * noise_bits > TOL['dhash_bits_max']: known.append(f"screenshot at {t} s: the baseline's own runs are {noise_bits} dHash bits apart: its limit stops at {TOL['dhash_bits_max']} bits, not {2 * noise_bits}")
+        if diff > rgb_tol and bits > TOL['dhash_bits'] // 2 or bits > bits_tol and diff > TOL['rgb_diff'] / 2: regress.append(f'screenshot at {t} s differs (dHash {bits} bits, RGB {diff})')
         elif diff > TOL['rgb_diff'] / 2: changed.append(f'screenshot at {t} s moved (RGB {diff})')
     return {'NEW-FAIL': newfail, 'REGRESSION': regress, 'CHANGED': changed}, known, d
+
+
+def shot_noise_runs(route, quick):
+    """The baseline runs a route needs: two when it takes screenshots, so the distance between the baseline's own screenshots (the noise smoke_diff widens its tolerances by)
+    is measured, else one. A single baseline run has no noise (GitHub issue #3513)"""
+    secs = route.get('quick' if quick else 'secs', float('inf'))
+    return 2 if any(t < secs - 1 for t in route.get('shots') or []) else 1
 
 
 LEVELS = ['ERROR', 'NEW-FAIL', 'REGRESSION', 'CHANGED', 'PASS']
@@ -1584,7 +1598,7 @@ def cmd_baseline(a):
                 gr['status'] = 'NEW-FAIL'; gr['reasons'].append(f'{len(bad)} pipeline bases whose pixel shader reads an output the vertex shader does not write (metal-tt refuses the archive)')
             if route:
                 t1 = time.time()
-                runs = smoke_series(g, tree, art, route, a.quick, 'baseline', a, a.runs)
+                runs = smoke_series(g, tree, art, route, a.quick, 'baseline', a, max(a.runs, shot_noise_runs(route, a.quick)))
                 (bd / f'smoke-{"quick" if a.quick else "full"}.json').write_text(json.dumps({'route': route, 'runs': runs, 'tree': tree.id,
                                                                                         'context': smoke_context(g, art, route, a, rep['machine'])}, indent=1))
                 gr['smoke'] = {'route': route, 'baseline': [public_run(r) for r in runs]}
@@ -1640,11 +1654,17 @@ def cmd_check(a, smoke=True):
                 context = smoke_context(g, bart, route, a, rep['machine'])
                 if bf.is_file() and json.loads(bf.read_text()).get('context') != context:
                     say(f'  {g.id}: the stored {mode} baseline of {base.id} has different inputs or run settings: recording it again'); bf.unlink()
+                need = shot_noise_runs(route, a.quick)
                 if not bf.is_file():
                     say(f'  {g.id}: no stored {mode} baseline for {base.id}: recording it')
-                    runs = smoke_series(g, base, bart, route, a.quick, 'baseline', a, a.runs)
+                    runs = smoke_series(g, base, bart, route, a.quick, 'baseline', a, max(a.runs, need))
                     bf.parent.mkdir(parents=True, exist_ok=True); bf.write_text(json.dumps({'route': route, 'runs': runs, 'tree': base.id, 'context': context}, indent=1))
-                bruns = json.loads(bf.read_text())['runs']
+                stored = json.loads(bf.read_text())
+                if len(stored['runs']) < need:
+                    say(f"  {g.id}: the stored {mode} baseline of {base.id} has {len(stored['runs'])} run: recording {need - len(stored['runs'])} more to measure its screenshots' noise")
+                    stored['runs'] += smoke_series(g, base, bart, route, a.quick, 'baseline', a, need - len(stored['runs']))
+                    bf.write_text(json.dumps(stored, indent=1))
+                bruns = stored['runs']
                 cruns = smoke_series(g, cand, cart, route, a.quick, 'candidate', a, a.runs)
                 lv, known, d = smoke_diff(bruns, cruns, route)
                 for k, v in lv.items(): levels[k] += v
@@ -1974,7 +1994,7 @@ def report_md(rep):
             L.append(f"  - {'new' if x in itf.get('new', []) else 'known'} interface: vs `{x['vs']}` {x['entry']} → ps `{x['ps']}`: " + ', '.join(f'{l} not written' for l in x['missing']) + ', '.join(x['type']))
         d = (g.get('smoke') or {}).get('diff') or {}
         for x in d.get('new_red', [])[:15]: L.append(f"  - new RED ×{x['count']}: `{x['text']}`")
-        if d.get('shots'): L.append('  - screenshots (s: dHash bits / RGB diff / baseline noise): ' + ', '.join(f"{t}: {v['dhash_bits']}/{v['rgb_diff']}/{v['baseline_noise']}" for t, v in d['shots'].items()))
+        if d.get('shots'): L.append('  - screenshots (s: dHash bits / RGB diff, the baseline\'s noise in bits / RGB): ' + ', '.join(f"{t}: {v['dhash_bits']}/{v['rgb_diff']}, {v.get('baseline_noise_bits', 0)}/{v['baseline_noise']}" for t, v in d['shots'].items()))
         sm = g.get('smoke') or {}
         for label in ('baseline', 'candidate'):
             for r in sm.get(label, []):
@@ -2027,7 +2047,7 @@ def main():
             p.add_argument('--quick', action='store_true', help='the chain checks and a short boot (the route\'s quick seconds, no prebuild)')
             p.add_argument('--no-smoke', action='store_true', help='no game runs')
             p.add_argument('--record', action='store_true', help='write dm/games/<id>/validated.tsv for each game that is green after a boot run (chain, commit, mode, date, machine)')
-            p.add_argument('--runs', type=int, default=1, help='runs per revision (default 1)')
+            p.add_argument('--runs', type=int, default=1, help='runs per revision (default 1; a baseline of a route with screenshots takes at least two, to measure their noise)')
             p.add_argument('--wait-idle', type=float, default=900, help='seconds to wait for other builds to end before a run (default 900)')
             p.add_argument('--rewrite', action='store_true', help='rewrite the modules with each revision\'s rewriter (default only when the rewriters differ)')
             p.add_argument('--no-hud', action='store_true', help='no Metal performance HUD')

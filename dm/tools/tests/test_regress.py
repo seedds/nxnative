@@ -472,6 +472,36 @@ class Regress(unittest.TestCase):
         quit0 = [dict(base[0], exit=0)]   # the game ended by itself before the route did: a failure even with exit status 0
         self.assertTrue(any('exited before the end' in x for x in regress.smoke_diff(base, quit0, route)[0]['NEW-FAIL']))
 
+    def test_screenshot_tolerances_widen_with_the_baselines_noise(self):   # GitHub issue #3513: a moving title screen puts two runs of one revision 24 dHash bits apart
+        route = {'reach': None}
+        def run(dhash, rgb): return {'exit': None, 'max_frame': 500, 'shots': {'350': {'dhash': dhash, 'rgb16': f'{rgb:02x}' * 768}}}
+        a, b = run('0000000000000000', 0x10), run('ffffff0000000000', 0x10 + 36)   # the baseline's own runs: 24 bits and RGB 36 apart
+        near = run('00000000000fffff', 0x10 + 10)   # 20 bits and RGB 10 from run a: within twice the noise
+        lv, _, d = regress.smoke_diff([a], [near], route)   # one baseline run has no noise: the fixed 12 bits and RGB 12 hold
+        self.assertTrue(any('screenshot' in x for x in lv['REGRESSION']), lv)
+        lv, _, d = regress.smoke_diff([a, b], [near], route)
+        self.assertFalse(lv['REGRESSION'], lv)
+        self.assertEqual((d['shots']['350']['baseline_noise_bits'], d['shots']['350']['baseline_noise']), (24, 36.0))
+        far = run('fffffffffffff000', 0xff)   # 28 bits and RGB 203 from its nearest baseline run, b: past the widened RGB limit (72)
+        lv, known, d = regress.smoke_diff([a, b], [far], route)
+        self.assertTrue(any('screenshot' in x for x in lv['REGRESSION']), lv)
+        self.assertTrue(any('24 dHash bits apart' in x for x in known), known)   # twice the noise is past the 24-bit cap: noted
+        capped = run('ffffffffffffff00', 0x10 + 60)   # 32 bits and RGB 24 from b: within twice the noise in bits (48), past the 24-bit cap
+        self.assertTrue(any('screenshot' in x for x in regress.smoke_diff([a, b], [capped], route)[0]['REGRESSION']))
+        dim = run('0000000000000000', 0x10 + 30)   # a baseline whose runs differ in brightness only: RGB noise 30, no bits
+        shape = run('000000003fffffff', 0x10 + 15)   # 30 bits and RGB 15 from both: the RGB guard of the bits clause stays at 6
+        self.assertTrue(any('screenshot' in x for x in regress.smoke_diff([a, dim], [shape], route)[0]['REGRESSION']))
+        same = run('0000000000000000', 0x10)
+        lv, _, _ = regress.smoke_diff([a, b], [same], route)
+        self.assertFalse(lv['REGRESSION'] or lv['CHANGED'], lv)
+
+    def test_shot_noise_runs(self):
+        self.assertEqual(regress.shot_noise_runs({'secs': 90.0, 'quick': 60.0, 'shots': [45.0]}, False), 2)
+        self.assertEqual(regress.shot_noise_runs({'secs': 90.0, 'quick': 60.0, 'shots': [45.0]}, True), 2)
+        self.assertEqual(regress.shot_noise_runs({'secs': 400.0, 'quick': 60.0, 'shots': [350.0]}, True), 1)   # the quick run ends before its screenshot
+        self.assertEqual(regress.shot_noise_runs({'secs': 90.0, 'quick': 60.0, 'shots': []}, False), 1)
+        self.assertEqual(regress.shot_noise_runs({'reach': None, 'shots': []}, True), 1)
+
     def test_route_capture_frame(self):
         with tempfile.TemporaryDirectory() as td:
             f = Path(td) / 'smoke.tsv'
@@ -887,6 +917,35 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             self.assertEqual(smoke.call_count, 1)   # candidate only
             smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a)
             self.assertEqual(smoke.call_count, 2)   # changed settings record a fresh baseline
+
+    def test_check_measures_the_baselines_screenshot_noise(self):   # GitHub issue #3513: one baseline run has no noise, so check records two for a route with screenshots
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            root = Path(td); tree = NS(id='tree')
+            route = {'reach': None, 'secs': 90.0, 'quick': 60.0, 'shots': [4.0]}
+            g = NS(id='game', name='game', folder=root, route=lambda: route)
+            a = NS(baseline='base', candidate='cand', no_smoke=False, rewrite=False, quick=True, runs=1)
+            art = {'manifest': {'kind': 'nvn', 'shaders': {}, 'failed': 0}}
+            good = {'exit': None, 'max_frame': 500, 'shots': {'4': {'dhash': '0' * 16, 'rgb16': '00' * 768}}}
+            stack.enter_context(patch.object(regress, 'ROOT', root))
+            stack.enter_context(patch.object(regress, 'Tree', return_value=tree))
+            stack.enter_context(patch.object(regress, 'select', return_value=[g]))
+            stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
+            stack.enter_context(patch.object(regress, 'artifacts', return_value=art))
+            stack.enter_context(patch.object(regress, 'new_report', side_effect=lambda *args, **kwargs: {'games': {}, 'machine': {}}))
+            stack.enter_context(patch.object(regress, 'finish', return_value=0))
+            stack.enter_context(patch.object(regress, 'say'))
+            stack.enter_context(patch.object(regress, 'smoke_context', return_value={'settings': 'a'}))
+            smoke = stack.enter_context(patch.object(regress, 'smoke_series', side_effect=lambda g, tree, art, route, quick, label, a, runs: [dict(good) for _ in range(runs)]))
+            regress.cmd_check(a)
+            self.assertEqual([(c.args[5], c.args[7]) for c in smoke.call_args_list], [('baseline', 2), ('candidate', 1)])
+            stored, = root.rglob('smoke-quick.json')
+            self.assertEqual(len(json.loads(stored.read_text())['runs']), 2)
+            smoke.reset_mock(); regress.cmd_check(a)
+            self.assertEqual([(c.args[5], c.args[7]) for c in smoke.call_args_list], [('candidate', 1)])   # two stored runs: reused
+            one = json.loads(stored.read_text()); one['runs'] = one['runs'][:1]; stored.write_text(json.dumps(one))   # a baseline recorded with one run (`baseline --runs 1`)
+            smoke.reset_mock(); regress.cmd_check(a)
+            self.assertEqual([(c.args[5], c.args[7]) for c in smoke.call_args_list], [('baseline', 1), ('candidate', 1)])   # one more run, kept
+            self.assertEqual(len(json.loads(stored.read_text())['runs']), 2)
 
     def test_legacy_split_tables_and_package_follow_the_imported_reader(self):
         with tempfile.TemporaryDirectory() as td:

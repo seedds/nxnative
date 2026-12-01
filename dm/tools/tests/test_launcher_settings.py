@@ -197,7 +197,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
         self.assertEqual(set(ios) - set(mac), {'DM_SHOW_FPS', 'DM_TOUCH_HAPTICS', 'DM_ROTATION', 'DM_VIEWPORT_CUSTOM', 'DM_VIEWPORT_SCALE', 'DM_VIEWPORT_X', 'DM_VIEWPORT_Y'})
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO'})   # Mac-only Display mode and NVN texture filtering
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND'})   # Mac-only Display mode, NVN texture filtering and controllers in the background
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
@@ -316,6 +316,13 @@ class LauncherSettingsTests(unittest.TestCase):
                 (Path(tmp) / 'main.fixups.tsv').write_text(f'# RENDER_SCALE\t{value}\n')
                 row = {s['env']: s for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}['DM_RENDER_SCALE']
             self.assertEqual((row['min'], row['max']), (0.5, top))
+
+    def test_every_setting_is_a_player_switch(self):   # docs/env_switches.tsv lists each settings row's variable with class player
+        rows = [l.split('\t') for l in (ROOT / 'docs/env_switches.tsv').read_text().splitlines()[1:] if l]
+        cls = {r[0]: r[1] for r in rows if len(r) > 1}
+        keys = {l.split('\t')[0] for l in (ROOT / 'dm/games/settings.tsv').read_text().splitlines() if l and not l.startswith('#') and l.startswith('DM_')}
+        self.assertTrue(keys)
+        self.assertEqual({k: cls.get(k) for k in keys if cls.get(k) != 'player'}, {})
 
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'

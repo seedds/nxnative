@@ -32,6 +32,11 @@ sys_resource	0x0
 # The game sets near = 0 at startup. Build offline pipeline bases for that depth mode.
 depth_mode	zero
 
+# ---- Frame rate ----
+# GameFramework steps by elapsed time. Present once per display refresh.
+fps_target	60
+present_interval	display
+
 # ---- Shader split ----
 shader_groups	/=romfs
 shader_note	LEGO® MARVEL Super Heroes shaders

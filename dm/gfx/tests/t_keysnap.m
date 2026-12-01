@@ -46,7 +46,7 @@ static int check_raw_u16(const char *path, uint16_t delta) {
     unsigned long w = 0, h = 0, pf = 0; size_t row = 0;
     int hdr = fscanf(f, "%lu %lu %lu %zu\n", &w, &h, &pf, &row) == 4;
     uint16_t data[16] = {0};
-    size_t got = fread(data, 1, sizeof data, f);
+    size_t got = hdr ? fread(data, 1, sizeof data, f) : 0;   // no data read past a header that did not parse
     fclose(f);
     if (!hdr || w != 4 || h != 4 || pf != (unsigned long)MTLPixelFormatR16Uint || row != 8 || got != sizeof data) return 0;
     for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {

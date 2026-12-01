@@ -33,6 +33,7 @@ static int test_snapshot_committed_unlocked(const char *save, const char *snap);
 #define ss_snapshot_committed_unlocked test_snapshot_committed_unlocked
 #include "../hle_fs.c"
 #undef ss_snapshot_committed_unlocked
+#include <removefile.h>
 #include <ctype.h>
 #include <signal.h>
 #include <sys/wait.h>
@@ -149,7 +150,7 @@ static int stage_ver(const char *path, const char *val) {
 static int cloud_archive_valid(const char *bundle, const char *tmp_dir, char want_acc, char want_dev) {
     char out[PATH_MAX], p[PATH_MAX], a[16] = "", d[16] = "", asz[64] = "", dsz[64] = "";
     snprintf(out, sizeof out, "%s/unpacked", tmp_dir);
-    char cmd[PATH_MAX + 32]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", out); system(cmd);
+    removefile(out, NULL, REMOVEFILE_RECURSIVE);
     ss_meta m;
     if (ss_read(bundle, out, &m) != SS_READ_OK) return 0;
     snprintf(p, sizeof p, "%s/save/ver.txt", out);

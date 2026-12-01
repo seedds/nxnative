@@ -247,6 +247,36 @@ static void texture_zero(const NVNtexturePool tp[2], const NVNsamplerPool sp[2],
     mtl_pool_del(zmem);
     munmap(zmem, 32768);
 }
+static void many_pools(const tex_t *texture) {
+    NVNtexturePool tp[20]; NVNsamplerPool sp[20];
+    NVNsamplerBuilder builder = {0};
+    h_nvnSamplerBuilderSetDefaults(&builder);
+    int tb[20], sb[20];
+    for (int i = 0; i < 20; i++) {
+        if (!h_nvnTexturePoolInitialize(&tp[i], NULL, 0, 264) ||
+            !h_nvnSamplerPoolInitialize(&sp[i], NULL, 0, 264)) {
+            CHECK(0, "twenty pools of each kind initialize");
+            return;
+        }
+        tb[i] = nvn_dpool_base(&tp[i], 1);
+        sb[i] = nvn_dpool_base(&sp[i], 0);
+        CHECK(!i || (tb[i] >= tb[i-1] + 264 && sb[i] >= sb[i-1] + 264), "live ranges are disjoint");
+    }
+    h_nvnTexturePoolRegisterImage(&tp[17], 263, (const NVNtexture *)texture, NULL);
+    h_nvnSamplerPoolRegisterSamplerBuilder(&sp[17], 263, &builder);
+    CHECK(g_treg[tb[17] + 263].ok && g_sreg_ok[sb[17] + 263], "each pool receives its own registrations");
+    h_nvnTexturePoolFinalize(&tp[17]);
+    h_nvnSamplerPoolFinalize(&sp[17]);
+    CHECK(h_nvnTexturePoolInitialize(&tp[17], NULL, 0, 264) &&
+          h_nvnSamplerPoolInitialize(&sp[17], NULL, 0, 264), "a second lifetime can reuse the pool objects");
+    CHECK(nvn_dpool_base(&tp[17], 1) == tb[17] && nvn_dpool_base(&sp[17], 0) == sb[17], "the freed ranges are reused");
+    CHECK(!g_treg[tb[17] + 263].ok && !g_sreg_ok[sb[17] + 263], "reused ranges start empty");
+    for (int i = 0; i < 20; i++) {
+        h_nvnTexturePoolFinalize(&tp[i]);
+        h_nvnSamplerPoolFinalize(&sp[i]);
+    }
+}
+
 int main(void) { @autoreleasepool {
     alarm(30); mtl_init();
     // Before any texture registration (g_ntreg == 0, g_treg == NULL), pool_gpu must not dereference g_treg[0].
@@ -298,5 +328,6 @@ int main(void) { @autoreleasepool {
     CHECK(a == 64 && b == 191, "the same image slot writes distinct 3D images after a pool change");
     sampler_zero(sp, (uint32_t *)(images + 32768));
     texture_zero(tp, sp, (uint32_t *)(images + 36864));
+    many_pools(&tex[0]);
     mtl_pool_del(images); h_nvnCommandBufferFinalize(&cb); printf("t_descriptor_pools: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

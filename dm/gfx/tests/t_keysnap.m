@@ -44,11 +44,11 @@ static NvShader *make_shader(id<MTLLibrary> lib, NSString *entry, const char *ke
 static int check_raw_u16(const char *path, uint16_t delta) {
     FILE *f = fopen(path, "rb"); if (!f) return 0;
     unsigned long w = 0, h = 0, pf = 0; size_t row = 0;
-    int hdr = fscanf(f, "%lu %lu %lu %zu\n", &w, &h, &pf, &row) == 4;
+    if (fscanf(f, "%lu %lu %lu %zu\n", &w, &h, &pf, &row) != 4) { fclose(f); return 0; }   // no fread after a failed scan: the stream is at EOF or its position indeterminate
     uint16_t data[16] = {0};
     size_t got = fread(data, 1, sizeof data, f);
     fclose(f);
-    if (!hdr || w != 4 || h != 4 || pf != (unsigned long)MTLPixelFormatR16Uint || row != 8 || got != sizeof data) return 0;
+    if (w != 4 || h != 4 || pf != (unsigned long)MTLPixelFormatR16Uint || row != 8 || got != sizeof data) return 0;
     for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
         uint16_t want = (uint16_t)(0x1000u + (uint16_t)(y * 16 + x) + delta);
         if (data[y * 4 + x] != want) return 0;

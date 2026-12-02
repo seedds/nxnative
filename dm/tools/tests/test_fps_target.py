@@ -112,6 +112,56 @@ class LiquidEngineTest(unittest.TestCase):
                 self.assertEqual(fps_target.liquid_render_limit(img, TEXT), ())
 
 
+class Level5Test(unittest.TestCase):
+    def test_live_interval_moves_and_requires_the_same_startup_and_present_slot(self):
+        for start, interval in ((0x1000, GLOBAL), (0x2450, END + 0x37b)):
+            with self.subTest(start=start, interval=interval):
+                img = image()
+
+                def put(at, *words, img=img):
+                    struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+                first = start + 0x48
+                present = start + 0x268
+                live = start + 0x330
+                wait = live + 0x3c
+                sleep = wait + 0x64
+                put(first, ADRP(8, first, interval), 0x39400108 | ((interval & 0xfff) << 10), 0xb9008fe8)
+                put(start + 0x70, ADRP(8, start + 0x70, RO), ldr_s(0, 8, 0x40))
+                put(start + 0x7c, 0xbd006be0)
+                put(start + 0x80, ADRP(8, start + 0x80, RO), ldr_s(9, 8, 0x44))
+                put(start + 0x124, 0xbd006fe9)
+                put(RO + 0x40, 0x3c75c290, 0x3c888889)
+                put(present - 0x38, 0xb9408fe8, 0xf94796d5, 0x12001d13, BL(present - 0x2c, 0x700),
+                    0xf9402ea8, 0xcb080008, 0xf90032a0, 0x9e630100, 0xfd478f01, 0x1e600820,
+                    0xfd0036a0, 0xf94796c0, 0xf9400008, 0xfd003800)
+                put(present, 0xf9404508, 0x2a1303e1, 0xd63f0100)
+                put(live, ADRP(8, live, interval), ADDI(8, 8, interval & 0xfff),
+                    0x1e624009, 0xfd000920, 0xaa0803e9, 0x39400508, 0x39400129, 0x4eac1d8a,
+                    0x90000013, 0x90000015, 0x910002b5, 0x12800017, 0x90000018, 0x9000001b, 0x9100037b)
+                put(wait, 0xb9008fe9, 0x34000448, 0x4eac1d8a, 0x34000409, 0x51000528, 0x1e230100,
+                    0x2d4d07e2, 0x1e210801, 0x1e2b3920, 0x1e222821, 0x1e212000, 0x4eac1d8a, 0x540002e5,
+                    0x1e203820, 0x1e22c00a, 0xfd4013e0, 0x1e600940, 0x1e790008, 0x340000c8,
+                    0x2a0803e8, 0x52884809, 0x72a001e9, 0x9b097d00, 0x14000002, 0xaa1603e0)
+                put(sleep, BL(sleep, 0x500), BL(sleep + 4, 0x700))
+                imports = {0x500: '_ZN2nn2os11SleepThreadENS_8TimeSpanE', 0x700: '_ZN2nn2os13GetSystemTickEv'}
+                with patch('nso_syms.defined', return_value={'nnMain': (start, 0x410)}), \
+                     patch('nso_code.fde_ranges', return_value=[]), patch('nso_match.Image._plt_import', side_effect=imports.get):
+                    def find_interval(end=END + 0x400, img=img):
+                        return fps_target.level5_live_interval(img, TEXT, RO, DATA, end)
+
+                    self.assertEqual(find_interval(), interval)
+                    self.assertIsNone(find_interval(interval + 1))  # full pair of interval and enable bytes must fit
+                    put(first + 4, 0x39400108 | (((interval + 1) & 0xfff) << 10))
+                    self.assertIsNone(find_interval())
+                    put(first + 4, 0x39400108 | ((interval & 0xfff) << 10))
+                    put(sleep, BL(sleep, 0x700))
+                    self.assertIsNone(find_interval())
+                    put(sleep, BL(sleep, 0x500))
+                    put(present - 0x38, 0xb9408be8)
+                    self.assertIsNone(find_interval())
+
+
 class REEngineTest(unittest.TestCase):
     LOOP = 0x1000
     ACCESSORS = 0x2000

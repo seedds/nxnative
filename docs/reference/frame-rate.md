@@ -325,6 +325,14 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [Xenoblade Chronicles X: Definitive Edition](../../dm/games/0100453019AA8000/README.md#frame-rate), whose note records the runtime comparison and remaining validation.
 - **Check:** synthetic recognizer tests (`test_monolith_fps.py`) and native frame-limit tests (`t_fpslock`, cases 30–37: 60, 30, no target, zero's default, uninitialized and unexpected values, repeated scene writes, adjacent state preserved).
 
+### Level-5's live frame interval
+
+- **Symptom:** Yo-kai Gakuen Y 4.0.0 runs at about 31.5 fps when display mode asks for 60 fps, with GPU time to spare.
+- **Cause:** the main thread reads a byte that selects both the frame-end sleep budget and the interval passed to NVN. The loop budgets 15 ms plus 1/60 s for each vblank beyond the first. Sampling caught the game's main thread in that sleep, and the SDK call probe recorded 30 ms requests with interval 2.
+- **Fix:** `fps_target.py` finds the live byte in `nnMain`. It requires the startup and per-frame reads to agree, the same stack slot to supply the present call, and the sleep path to use the expected literals and SDK calls. The rewriter records the writable address in `FPS_INTERVAL_U8`. The host's existing frame limiter selects one vblank at 60 fps or two at 30, writing only that byte when it holds 1 or 2. Target 0 leaves the engine's choice.
+- **Binding:** engine implementation. The recognizer resolves the address from the code without a title or build ID. The base game's loop caches its frame budget at startup and does not match. Without a match, the host keeps the game's own pacing. The default target is set in the game profile.
+- **Found on:** [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](../../dm/games/010051D010FC2000/README.md#frame-rate) 4.0.0.
+
 ### A render-thread limiter with a constant and a fixed time step
 
 - **Symptom:** the game presents at interval 1, yet every frame takes exactly 33.3 ms of "frame work"; after only the limiter was raised, everything ran twice as fast on the iPhone.

@@ -259,6 +259,105 @@ def liquid_render_limit(img, text_end):
     return ()
 
 
+def level5_live_interval(img, text_end, ro_off, data_off, image_end):
+    """Find the live byte that controls Level-5's frame wait and NVN present interval.
+
+    Yo-kai Gakuen Y 4.0.0 reads it again each frame. The base game's startup
+    caches its wait period, so it cannot take the same live override.
+    """
+    import nso_match
+    import nso_syms
+
+    # Load the live interval and wait-enable flag, save the interval for the
+    # next present, and wait for 15 ms + (interval - 1) / 60 seconds.
+    wait = struct.pack('<25I', 0xb9008fe9, 0x34000448, 0x4eac1d8a, 0x34000409,
+                       0x51000528, 0x1e230100, 0x2d4d07e2, 0x1e210801, 0x1e2b3920,
+                       0x1e222821, 0x1e212000, 0x4eac1d8a, 0x540002e5, 0x1e203820,
+                       0x1e22c00a, 0xfd4013e0, 0x1e600940, 0x1e790008, 0x340000c8,
+                       0x2a0803e8, 0x52884809, 0x72a001e9, 0x9b097d00, 0x14000002,
+                       0xaa1603e0)
+    if img.find(wait, 0, text_end) < 0:
+        return None
+    start, size = nso_syms.defined(img).get('nnMain', (0, 0))
+    end = start + size
+    if not 0 < start < end <= text_end:
+        return None
+
+    def word(at):
+        return struct.unpack_from('<I', img, at)[0]
+
+    def address(at, low, opcode, scale=1):
+        hi, lo = word(at), word(low)
+        if hi & 0x9f00001f == 0x90000008 and lo & 0xffc003ff == opcode:
+            return adrp_page(hi, at) + ((lo >> 10) & 0xfff) * scale
+        return None
+
+    sites = [start + at for at in _sites(img[start:end], wait, size)]
+    if len(sites) != 1:
+        return None
+    live = sites[0] - 0x3c
+    if live < start or sites[0] + 0x8c > end:
+        return None
+    interval = address(live, live + 4, 0x91000108)  # adrp/add x8, then ldrb from x8
+    if interval is None or not data_off <= interval < min(image_end - 1, 1 << 32):
+        return None
+    # Follow w9 from the byte read to the stack slot used by the wait and
+    # present. Only address immediates in the intervening instructions vary.
+    if struct.unpack_from('<5I', img, live + 8) != (0x1e624009, 0xfd000920, 0xaa0803e9, 0x39400508, 0x39400129):
+        return None
+    masks = (0xffffffff, 0x9f00001f, 0x9f00001f, 0xffc003ff, 0xffffffff,
+             0x9f00001f, 0x9f00001f, 0xffc003ff)
+    expected = (0x4eac1d8a, 0x90000013, 0x90000015, 0x910002b5, 0x12800017,
+                0x90000018, 0x9000001b, 0x9100037b)
+    if tuple(w & m for w, m in zip(struct.unpack_from('<8I', img, live + 0x1c), masks)) != expected:
+        return None
+
+    def offsets(opcodes):
+        raw = struct.pack('<' + 'I' * len(opcodes), *opcodes)
+        return [start + at for at in _sites(img[start:live], raw, live - start)]
+
+    initial = offsets((0xb9008fe8,))   # nnMain's initial copy of the interval
+    # The object's virtual call takes the interval in w1 and measured elapsed
+    # seconds in d0. Check the slot-to-argument path, allowing field offsets.
+    present = offsets((0xf9404508, 0x2a1303e1, 0xd63f0100))
+    if (len(initial) != 1 or initial[0] < start + 8
+            or address(initial[0] - 8, initial[0] - 4, 0x39400108) != interval
+            or len(present) != 1 or present[0] < start + 0x38):
+        return None
+    before = struct.unpack_from('<14I', img, present[0] - 0x38)
+    masks = (0xffffffff, 0xffc003ff, 0xffffffff, 0xfc000000, 0xffc003ff, 0xffffffff, 0xffc003ff,
+             0xffffffff, 0xffc003ff, 0xffffffff, 0xffc003ff, 0xffc003ff, 0xffffffff, 0xffc003ff)
+    expected = (0xb9408fe8, 0xf94002d5, 0x12001d13, 0x94000000, 0xf94002a8, 0xcb080008, 0xf90002a0,
+                0x9e630100, 0xfd400301, 0x1e600820, 0xfd0002a0, 0xf94002c0, 0xf9400008, 0xfd000000)
+    if tuple(w & m for w, m in zip(before, masks)) != expected:
+        return None
+
+    # Verify the two period literals and the calls that implement the wait.
+    for store, back, load, literal in ((0xbd006be0, 12, 0xbd400100, 0x3c75c290),
+                                       (0xbd006fe9, 0xa4, 0xbd400109, 0x3c888889)):
+        loc = offsets((store,))
+        if len(loc) != 1 or loc[0] < start + back:
+            return None
+        addr = address(loc[0] - back, loc[0] - back + 4, load, 4)
+        if addr is None or not ro_off <= addr <= data_off - 4 or word(addr) != literal:
+            return None
+    sleep = sites[0] + len(wait)
+    try:
+        module = nso_match.Image(img, text_end)
+        tick = '_ZN2nn2os13GetSystemTickEv'
+        for at, name in ((sleep, '_ZN2nn2os11SleepThreadENS_8TimeSpanE'),
+                         (sleep + 4, tick), (present[0] - 0x2c, tick)):
+            inst = word(at)
+            if inst & 0xfc000000 != 0x94000000:
+                return None
+            target = at + 4 * ((inst & 0x1ffffff) - (inst & 0x2000000))
+            if module._plt_import(target) != name:
+                return None
+    except nso_match.MatchError:
+        return None
+    return interval
+
+
 def _sites(img, pattern, end):
     at = img.find(pattern, 0, end)
     while at >= 0:

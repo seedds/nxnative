@@ -20,16 +20,19 @@
 #     whose blend factors read source 1
 # Super Mario Galaxy generates its GX shaders at run time; they come from a capture folder (the Mac host's DM_VK_CAPTURE), read like a RomFS: every input folder is
 # searched for SPIR-V files by their magic
+# REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
+# Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
 #   o maps a dynamic buffer's set.binding to an offset index, and q gives that offset buffer's Metal slot
 # RenderDragon material bone-index inputs are repaired in SPIR-V before translation; keys still identify the game's original words.
 # Usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>]
-import concurrent.futures as cf, hashlib, json, os, re, struct, subprocess, sys, tempfile
+import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
@@ -81,6 +84,39 @@ def bgfx_modules(data):
         if whole_module(data, start, end): yield start, bytes(data[start:end])
 
 
+def ucfb_chunks(f, start, end):
+    """Yield the tag and payload bounds of each word-aligned UCFB chunk."""
+    while start + 8 <= end:
+        f.seek(start)
+        header = f.read(8)
+        if len(header) != 8: return
+        tag, size = struct.unpack('<4sI', header)
+        payload = start + 8
+        limit = payload + size
+        if limit > end: return
+        yield tag, payload, limit
+        start = (limit + 3) & ~3
+
+
+def ucfb_modules(f):
+    """Read REI vertex and fragment modules, seeking past other asset chunks."""
+    pending = [(0, f.seek(0, 2))]
+    while pending:
+        for tag, start, end in ucfb_chunks(f, *pending.pop()):
+            if tag in (b'ucfb', b'BIN_', b'SHDR', b'PIPE', b'VSP_', b'PSP_'):
+                pending.append((start, end))
+            elif tag in (b'VS__', b'PS__') and end - start >= 28:
+                f.seek(start)
+                header = f.read(8)
+                if len(header) != 8: continue
+                size, magic = struct.unpack('<I4s', header)
+                if size != end - start - 4 or magic != SPIRV_MAGIC: continue
+                start += 4
+                f.seek(start)
+                data = f.read(size)
+                if len(data) == size and whole_module(data, 0, size): yield start, data
+
+
 def shader_inputs(root):
     if os.path.isfile(root):   # explicit ExeFS input for built-in shaders
         with open(root, 'rb') as f:
@@ -92,10 +128,22 @@ def shader_inputs(root):
             with open(p, 'rb') as fh: head = fh.read(8)
             if head.startswith(SPIRV_MAGIC): yield p, 'spirv'
             elif head == MATERIAL_MAGIC: yield p, 'material'
+            elif head.startswith(b'ucfb'): yield p, 'ucfb'
+            elif f.lower().endswith('.dtz'): yield p, 'dtz'
 
 
 def embedded_modules(path, kind):
-    with open(path, 'rb') as f: data = f.read()
+    if kind == 'dtz':
+        data = read_dtz(path)
+        for name, start, end in records(data):
+            if name.lower().endswith(b'.spv') and whole_module(data, start, end):
+                yield start, data[start:end]
+        return
+    with open(path, 'rb') as f:
+        if kind == 'ucfb':
+            yield from ucfb_modules(f)
+            return
+        data = f.read()
     if kind == 'nso': data = nso.load(data, path).image
     yield from bgfx_modules(data)
 
@@ -392,13 +440,43 @@ def viewport_variant(src, key, location):
     i, j = out.start(1) + member.start(1), out.start(1) + member.end(1)
     return (src[:i] + '[[viewport_array_index]]' + src[j:]).replace(f'vk_{key}', f'vk_{key}_vp{location}')
 
-def one(source, tmp):
-    key, path, data = source
+def shader_words(source):
+    _, path, data = source
     if len(data) % 4: red(f'{path}: SPIR-V length {len(data)} is not a multiple of 4')
     words = fix_strides(list(struct.unpack(f'<{len(data) // 4}I', data)))
     if '.material.bin@' in path: words = unsigned_bone_indices(words)
+    return words
+
+def shader_entries(words):
+    return [(a[0], a[1], b''.join(w.to_bytes(4, 'little') for w in a[2:]).split(b'\0', 1)[0])
+            for op, a in spv_ops(words) if op == 15]
+
+def only_entry(words, entry):
+    model, func, name = entry
+    out = words[:5]
+    for op, a in spv_ops(words):
+        if op == 15 and (a[0] != model or a[1] != func or
+                         b''.join(w.to_bytes(4, 'little') for w in a[2:]).split(b'\0', 1)[0] != name):
+            continue
+        if op in (16, 331) and a[0] != func: continue   # OpExecutionMode / OpExecutionModeId
+        out.extend((((len(a) + 1) << 16) | op, *a))
+    return out
+
+def one(source, tmp, *, words=None, isolate=False):
+    key, path, _ = source
+    if words is None: words = shader_words(source)
     src_spv = os.path.join(tmp, key + '.in.spv')
     with open(src_spv, 'wb') as f: f.write(struct.pack(f'<{len(words)}I', *words))
+    if isolate:
+        opt = shutil.which('spirv-opt')
+        if not opt: red(f'{path}: multi-entry SPIR-V needs spirv-opt (brew install spirv-tools)')
+        # SPIRV-Cross can still emit globals used by dead entry functions (for example a fragment
+        # output sharing a location with a vertex output). Prune those functions and globals first.
+        r = subprocess.run([opt, '--eliminate-dead-functions', '--eliminate-dead-variables', src_spv, '-o', src_spv],
+                           capture_output=True, text=True)
+        if r.returncode: red(f'{path}: spirv-opt failed: {r.stderr.strip()[:300]}')
+        with open(src_spv, 'rb') as f: raw = f.read()
+        words = list(struct.unpack(f'<{len(raw) // 4}I', raw))
     refl = json.loads(subprocess.run([SPIRV_CROSS, src_spv, '--reflect'], capture_output=True, text=True, check=True).stdout)
     eps = refl.get('entryPoints', [])
     if len(eps) != 1: red(f'{path}: entry points {eps} are not exactly one')
@@ -559,6 +637,20 @@ def one(source, tmp):
             with open(msl_vp, 'w') as f: f.write(variant)
     return key, field, res, msls, path
 
+def module_entries(source, tmp):
+    key, path, data = source
+    words = shader_words(source)
+    entries = shader_entries(words)
+    if len(entries) <= 1:
+        return [(key, '', one(source, tmp, words=words))]
+    rows = []
+    for entry in entries:
+        model, _, name = entry
+        name_key = hashlib.sha256(name).hexdigest()[:16]
+        metal_key = f'{key}_{model}_{name_key}'
+        rows.append((key, name_key, one((metal_key, path, data), tmp, words=only_entry(words, entry), isolate=True)))
+    return rows
+
 def metallib(msls, out, sdk, extra):
     os.makedirs(out, exist_ok=True)
     airs = []
@@ -584,18 +676,20 @@ def main():
     files = list(spirv_sources(roots))
     if not files: red(f'no SPIR-V files in {" ".join(roots)}')
     with tempfile.TemporaryDirectory() as tmp:
-        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: rows = list(ex.map(lambda src: one(src, tmp), files))
+        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: modules = list(ex.map(lambda src: module_entries(src, tmp), files))
         seen, skipped = {}, {}
-        for row in rows:
-            if isinstance(row, str): skipped[row] = skipped.get(row, 0) + 1; continue
-            key, stage, res, msl, src = row
-            seen[key] = (stage, res, msl, src)
+        for rows in modules:
+            for key, entry, row in rows:
+                if isinstance(row, str): skipped[row] = skipped.get(row, 0) + 1; continue
+                metal_key, stage, res, msl, src = row
+                seen[key, stage, entry] = (stage, res, msl, src, metal_key)
         if skipped: print('[RED] skipped unsupported shader stages: ' + ', '.join(f'{k} {v}' for k, v in sorted(skipped.items())))
         viewport_suffixes = {f'_vp{v[0].split(":")[1]}.metal' for v in seen.values() if v[0].startswith('geomvp:')}
         msls = [m for v in seen.values() for m in v[2] if '_vp' not in os.path.basename(m) or any(m.endswith(s) for s in viewport_suffixes)]
         tsv = ['# Vulkan shaders (dm/gfx/tools/vk_shaders.py): key = sha256(SPIR-V)[:16], Metal function vk_<key>; stage vert/frag/comp:x,y,z/geomvp:location; resource kinds u/b/t/s/c/p and argument-buffer U/B/T/S/o/q',
                '# spirv-cross ' + ' '.join((lambda r: r.stdout + r.stderr)(subprocess.run([SPIRV_CROSS, '--revision'], capture_output=True, text=True)).split())]
-        tsv += [f'{k}\t{stage}\t{" ".join(res)}\t{src}' for k, (stage, res, _, src) in sorted(seen.items())]
+        tsv += [f'{key}\t{stage}\t{" ".join(res)}\t{src}' + (f'\t{entry}\t{metal_key}' if entry else '')
+                for (key, _, entry), (stage, res, _, src, metal_key) in sorted(seen.items())]
         dirs = [(os.path.join(out, 'vk'), 'macosx', [MAC_MIN_FLAG])]   # the Mac host's minimum macOS, as the NVN chain's libraries (dmsh_chain.py MAC_MIN)
         # The iPhone library is compiled with -fmetal-math-mode=relaxed, as the NVN chain's (dm/ios/tools/ios_metal.py): the default fast mode lets the GPU compiler assume there is
         # no NaN / Inf, which would let it drop the NaN handling of the precise:: functions above

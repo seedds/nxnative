@@ -1,0 +1,38 @@
+# Curious Expedition 1.0.4, Nintendo SDK 9.3.1, Unity 2018.4.11f1 IL2CPP on NVN.
+
+# ---- Identity ----
+title_id	010079500E0DA000
+program_id	010079500E0DA000
+
+# ---- App ----
+name	Curious Expedition
+ipa	CuriousExpedition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=3ce463dabca6a84086884d944750d24b	subsdk0=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The startup allocator opens a 3.14 GiB span in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource memory.
+sys_resource	0x1000000
+
+# ---- NVN ----
+# Match the game's near plane for offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Curious Expedition shaders

@@ -90,10 +90,15 @@ int main(void) {
     CHECK(mount("rom", save, 1) == RES_OK && content("rom:/LEGACY", "old"), "a read-only mount reads mapped names");
     CHECK(h_fs_GetEntryType(&type, "rom:/Legacy") == RES_PATH_NOT_FOUND, "a read-only mount also looks up by exact case");
     const uint64_t uid[2] = {DM_UID0, DM_UID1};
-    // MountSaveDataReadOnly: this game's own save data is its committed save (Nintendo Switch Sports Resort mounts it as SaveReadOnly), another program's has none
+    // MountSaveDataReadOnly / IsSaveDataExisting: this game's own save data (explicit program ID or ApplicationId 0 = calling application) is its committed save (Nintendo Switch Sports Resort mounts it as SaveReadOnly), another program's has none
+    CHECK(h_fs_SaveExisting(DM_GAME_PROGRAM_ID, uid) && h_fs_SaveExisting(0, uid) && !h_fs_SaveExisting(DM_GAME_PROGRAM_ID ^ 0x1000, uid),
+          "IsSaveDataExisting accepts the profile's program ID and ApplicationId 0, and rejects another program's ID");
     CHECK(h_fs_MountSaveRO("SaveReadOnly", DM_GAME_PROGRAM_ID, uid) == RES_OK, "this game's own save data mounts read-only");
     CHECK(content("SaveReadOnly:/LEGACY", "old") && h_fs_GetEntryType(&type, "SaveReadOnly:/plain") == RES_PATH_NOT_FOUND, "it reads the committed save, not the work directory's uncommitted files");
     CHECK(h_fs_CreateFile("SaveReadOnly:/new", 0) != RES_OK && h_fs_GetEntryType(&type, "save:/new") == RES_PATH_NOT_FOUND, "it refuses writes");
+    CHECK(h_fs_MountSaveRO("OwnZeroRO", 0, uid) == RES_OK, "ApplicationId 0 resolves to the calling application's committed save read-only");
+    CHECK(content("OwnZeroRO:/LEGACY", "old") && h_fs_GetEntryType(&type, "OwnZeroRO:/plain") == RES_PATH_NOT_FOUND, "ApplicationId 0 reads the committed save, not uncommitted work files");
+    CHECK(h_fs_CreateFile("OwnZeroRO:/new0", 0) != RES_OK && h_fs_GetEntryType(&type, "save:/new0") == RES_PATH_NOT_FOUND, "ApplicationId 0 mount still refuses writes");
     CHECK(h_fs_MountSaveRO("OtherRO", DM_GAME_PROGRAM_ID ^ 0x1000, uid) == 0x7d402u, "another program's save data: TargetNotFound");
     snprintf(p, sizeof p, "%s/fresh", root); setenv("DM_SAVE", p, 1);
     CHECK(h_fs_MountSaveRO("FreshRO", DM_GAME_PROGRAM_ID, uid) == RES_OK && h_fs_GetEntryType(&type, "FreshRO:/") == RES_OK && type == ENT_DIR,
@@ -102,6 +107,33 @@ int main(void) {
     CHECK(h_fs_MountSaveRO("NoSaveRO", DM_GAME_PROGRAM_ID, uid) == 0x7d402u, "no save folder (DM_SAVE unset): TargetNotFound, no exit");
     snprintf(p, sizeof p, "%s/afile", root); FILE *af = fopen(p, "w"); if (af) fclose(af); setenv("DM_SAVE", p, 1);   // a file, not a folder
     CHECK(h_fs_MountSaveRO("FileRO", DM_GAME_PROGRAM_ID, uid) == 0x7d402u, "a save path that is a file: TargetNotFound, no exit");
+    snprintf(p, sizeof p, "%s/remount", root); setenv("DM_SAVE", p, 1);
+    CHECK(h_fs_MountSaveRO("savedata", 0, uid) == RES_OK && h_fs_IsMounted("savedata"), "mount an account save read-only under the game's save name");
+    CHECK(h_fs_MountSave("savedata", uid) == RES_PATH_EXISTS, "a mounted read-only name cannot be replaced without unmounting");
+    h_fs_Unmount("savedata");
+    CHECK(!h_fs_IsMounted("savedata"), "unmount releases the read-only save name");
+    CHECK(h_fs_MountSave("savedata", uid) == RES_OK, "remount that name as a writable save transaction");
+    CHECK(h_fs_CreateFile("savedata:/slot", 0) == RES_OK && write_text("savedata:/slot", "saved") && h_fs_Commit("savedata") == RES_OK,
+          "write and commit a slot through the remounted name");
+    CHECK(h_fs_MountSave("alias", uid) == RES_OK && write_text("alias:/slot", "pending"), "a second writable name shares the transaction");
+    h_fs_Unmount("savedata");
+    CHECK(!h_fs_IsMounted("savedata") && content("alias:/slot", "pending"), "unmount one name and keep the other name's pending writes");
+    CHECK(h_fs_MountSaveRO("savedata", 0, uid) == RES_OK && content("savedata:/slot", "saved"), "read-only remount reads the committed slot");
+    uint64_t stale = 0;
+    CHECK(h_fs_OpenFile(&stale, "alias:/slot", MODE_WRITE) == RES_OK, "open a writable handle before the last unmount");
+    h_fs_Unmount("alias"); h_fs_Unmount("savedata");
+    CHECK(h_fs_MountSave("savedata", uid) == RES_OK && content("savedata:/slot", "saved"), "remount after the last writable name discards pending writes");
+    CHECK(h_fs_WriteFile(stale, 0, "stale", 5, NULL) != RES_OK, "a handle from the previous transaction cannot write after remount");
+    if (stale) h_fs_CloseFile(stale);
+    h_fs_Unmount("savedata");
+    int slots = g_nmnt, reused = 1;
+    for (int i = 0; i < MAX_MOUNT; i++) {
+        reused &= h_fs_MountSaveRO("savedata", 0, uid) == RES_OK;
+        h_fs_Unmount("savedata");
+        reused &= h_fs_MountSave("savedata", uid) == RES_OK;
+        h_fs_Unmount("savedata");
+    }
+    CHECK(reused && g_nmnt == slots, "repeated read-write remounts reuse their slots");
     setenv("DM_SAVE", save, 1);
     CHECK(h_fs_CreateDirectory("save:/Trail/") == RES_OK && listed("save:/", "Trail", ENT_DIR), "a trailing slash on create directory does not become an empty name");
     CHECK(h_fs_CreateFile("save:/.dm-case-1", 0) == RES_OK && write_text("save:/.dm-case-1", "real"), "a real guest name with the alias prefix can be created");

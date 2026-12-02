@@ -1,8 +1,8 @@
 // Mac app launcher: the settings window shown before the game starts, in the launcher's own process (launcher.c calls dm_mac_launcher before it starts the host). Its settings come from the
 // app's Resources/dm/launcher.json (dm/games/settings.py with SETTINGS_PLATFORM=mac); the model and the rows are the iOS launcher's (dm/ios/Sources/LauncherSettings.swift, LauncherRow.swift),
-// and so is the store: launcher.<VAR> in the app's preferences, which launcher.c reads when the window is not shown (docs/frontends.md, Saved choices). Basic settings (level basic) come
+// and so is the store: launcher.<VAR> in the app's preferences, which LauncherModel reads on both windowed and no-window launches (docs/frontends.md, Saved choices). Basic settings (level basic) come
 // first, the others under Advanced settings, each in the list's sections. Play puts the settings into this process's environment, which the host inherits; Quit and closing the window end the
-// app without the game. "Show this window at launch" off: no window unless Option is held at launch, and launcher.c applies the saved choices. The window never takes focus by itself: an app
+// app without the game. "Show this window at launch" off: no window unless Option is held at launch, and LauncherModel applies the saved choices and launcher.json defaults without saving. The window never takes focus by itself: an app
 // opened in the background (open -g) keeps its window behind until the player switches to it
 import AppKit
 import AVFAudio
@@ -146,7 +146,7 @@ enum SaveCheck {
 struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let done: (Bool) -> Void
-    let fit: (CGFloat) -> Void
+    let fit: (LauncherWindowLayout.FormHeight) -> Void
     @AppStorage("window.show") private var show = true
     @AppStorage("window.advanced") private var advanced = false
     @State private var checking = false
@@ -167,6 +167,12 @@ struct LauncherView: View {
                 settingSections(basic: true)
                 if m.values["DM_MIC"] == "1" { MicrophoneDevicePicker() }
                 CloudSavesSection()
+                if PrewarmManifestUpdate.available || PrewarmUpload.available {
+                    Section {
+                        PrewarmManifestSetting()
+                        PrewarmUploadSetting()
+                    }
+                }
                 Section {
                     // a Button, not an empty DisclosureGroup: the sections below live outside it, and in a grouped Form a DisclosureGroup does not toggle on row/label clicks (and failed to open on macOS 27)
                     Button { advanced.toggle() } label: {
@@ -182,6 +188,9 @@ struct LauncherView: View {
                 }
                 if advanced {
                     settingSections(basic: false)
+                    if m.values["DM_NETWORK"] == "lan" {
+                        Section { LanPeersField(m: m) }
+                    }
                     Section {
                         Button("Reset to tested defaults") { m.reset() }
                             .disabled(!m.changed)
@@ -191,10 +200,11 @@ struct LauncherView: View {
                 }
             }
             .formStyle(.grouped)
-            .onScrollGeometryChange(for: CGFloat.self) {
-                $0.contentSize.height + $0.contentInsets.top + $0.contentInsets.bottom - $0.containerSize.height
-            } action: { _, extraHeight in
-                fit(extraHeight)
+            .onScrollGeometryChange(for: LauncherWindowLayout.FormHeight.self) {
+                let content = $0.contentSize.height + $0.contentInsets.top + $0.contentInsets.bottom
+                return LauncherWindowLayout.FormHeight(content: content, extra: content - $0.containerSize.height)
+            } action: { _, form in
+                fit(form)
             }
             HStack {
                 Toggle("Show this window at launch", isOn: $show).toggleStyle(.checkbox)
@@ -210,6 +220,8 @@ struct LauncherView: View {
             .padding(20)
         }
         .frame(minWidth: 520, idealWidth: 560)
+        .onAppear { LanPlay.follow(m) }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
     }
 
     /// Play, once the cloud's save is compared with this Mac's: a save that changed on both sides is the player's pick, not the newer file's (SaveCheck)
@@ -419,10 +431,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
     func windowWillClose(_ n: Notification) { finish(false) }
 
-    func fit(_ extraHeight: CGFloat) {
+    private var fittedContent: CGFloat?
+    func fit(_ form: LauncherWindowLayout.FormHeight) {
         guard let w = window, let screen = w.screen else { return }
-        let frame = LauncherWindowLayout.fitted(w.frame, extraHeight: extraHeight, visible: screen.visibleFrame)
-        if abs(frame.height - w.frame.height) > 0.5 { w.setFrame(frame, display: true) }
+        if let frame = LauncherWindowLayout.fittedIfContentChanged(w.frame, form: form, lastContent: &fittedContent, visible: screen.visibleFrame) {
+            w.setFrame(frame, display: true)
+        }
     }
 
     func finish(_ play: Bool) {
@@ -438,10 +452,25 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
 }
 
 enum LauncherWindowLayout {
+    struct FormHeight: Equatable {
+        let content: CGFloat
+        let extra: CGFloat
+    }
+
     static func fitted(_ frame: NSRect, extraHeight: CGFloat, visible: NSRect) -> NSRect {
         let top = min(frame.maxY, visible.maxY)
         let height = min(frame.height + extraHeight, top - visible.minY)
         return NSRect(x: frame.minX, y: top - height, width: frame.width, height: height)
+    }
+
+    // The window follows the Form's height: fitted once, then only when the Form's own content height changes (a section expanded, a row shown).
+    // A resize from outside (the player, macOS tiling, or a tiling window manager such as AeroSpace or yabai) changes only the container height and is left alone:
+    // fitting to it again undid it each time, the two resizing the window back and forth on every frame, and a click often landed on a moving control and was lost.
+    static func fittedIfContentChanged(_ frame: NSRect, form: FormHeight, lastContent: inout CGFloat?, visible: NSRect) -> NSRect? {
+        if let last = lastContent, abs(form.content - last) < 0.5 { return nil }
+        lastContent = form.content
+        let next = fitted(frame, extraHeight: form.extra, visible: visible)
+        return abs(next.height - frame.height) > 0.5 ? next : nil
     }
 }
 
@@ -470,24 +499,56 @@ public func dmMacMicrophoneConsent() -> Int32 {
     return 0
 }
 
-// 1: Play (the window's settings are in the environment), 0: the player quit, 2: no window (no launcher.json, or "Show this window at launch" off): launcher.c applies the saved choices
+private var cachedLauncherSettings: [Setting]?
+private var loadedLauncherSettings = false
+
+private func launcherSettings() -> [Setting]? {
+    if loadedLauncherSettings { return cachedLauncherSettings }
+    loadedLauncherSettings = true
+    guard let url = Bundle.main.resourceURL?.appendingPathComponent("dm/launcher.json"),
+          let data = try? Data(contentsOf: url) else { return nil }
+    guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data) else {
+        fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr)
+        return nil
+    }
+    cachedLauncherSettings = file.settings
+    return file.settings
+}
+
+// Record which settings in dm/launcher.json are already set in the launch environment, before launcher.c reads env.txt.
+// DM_LAN_PEERS is not a row. A value set at launch is still fixed, or the peers field replaces it with the saved text.
+@_cdecl("dm_mac_record_launch_keys")
+public func dmMacRecordLaunchKeys() {
+    let settings = launcherSettings() ?? []
+    var keys = settings.map(\.env).filter { getenv($0) != nil }
+    if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
+    setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
+}
+
+// 1: start the game (resolved settings from dm/launcher.json are in the environment), 0: the player quit.
+// showWindow == 0 (DM_LAUNCHER=0 or --no-launcher): resolve and apply saved choices + launcher.json defaults without initializing AppKit or SaveCheck.
 @_cdecl("dm_mac_launcher")
-public func dmMacLauncher() -> Int32 {
-    guard let url = Bundle.main.resourceURL?.appendingPathComponent("dm/launcher.json"), let data = try? Data(contentsOf: url) else { return 2 }
-    guard let file = try? JSONDecoder().decode(SettingsFile.self, from: data), !file.settings.isEmpty else { fputs("[RED] launcher: dm/launcher.json cannot be read; starting the game\n", stderr); return 2 }
+public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
+    guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
+    if showWindow == 0 {
+        LauncherModel(settings).apply(persist: false)
+        return 1
+    }
     if (UserDefaults.standard.object(forKey: "window.show") as? Bool) == false && !NSEvent.modifierFlags.contains(.option) {
         fputs("launcher: settings window off (hold Option at launch to show it)\n", stderr)
-        return SaveCheck.withoutWindow() ? 2 : 0
+        guard SaveCheck.withoutWindow() else { return 0 }
+        LauncherModel(settings).apply(persist: false)
+        return 1
     }
-    let model = LauncherModel(file.settings)
+    let model = LauncherModel(settings)
     let app = NSApplication.shared, launcher = Launcher(model)
     app.setActivationPolicy(.regular)
     app.delegate = launcher
-    fputs("launcher: \(file.settings.count) settings shown\n", stderr)
+    fputs("launcher: \(settings.count) settings shown\n", stderr)
     app.run()
     CATransaction.flush()   // finish's order-out
     app.setActivationPolicy(.prohibited)   // the host is the game's app from here on
     guard launcher.play else { fputs("launcher: quit without starting the game\n", stderr); return 0 }
-    model.apply()
+    model.apply(persist: true)
     return 1
 }

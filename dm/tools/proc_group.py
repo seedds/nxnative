@@ -164,3 +164,61 @@ def stop_all(groups, sig=signal.SIGTERM):
 
 def describe(stragglers):   # for the caller's message
     return ', '.join(name if pid is None else f'{name} (pid {pid})' for pid, name in stragglers)
+
+
+class ParallelError(Exception):
+    """A job in run_parallel() exited non-zero or left stragglers; sibling groups are already stopped and all logs closed."""
+
+    def __init__(self, item, returncode, stragglers, drain, log):
+        self.item, self.returncode, self.stragglers, self.drain, self.log = item, returncode, list(stragglers), drain, log
+        super().__init__(f'{item}: exit {returncode}' if returncode else f'{item}: stragglers {describe(stragglers)}')
+
+
+def run_parallel(items, jobs, make_cmd, log_path, *, env=None, tool='subprocess', on_done=None, poll=0.2):
+    """Run make_cmd(item) for each item in up to max(1, jobs) concurrent process groups, logging stdout+stderr to log_path(item).
+    On a non-zero exit, straggler, or exception (SIGINT on KeyboardInterrupt, else SIGTERM), stops every remaining group and closes
+    every open log file before raising ParallelError (or re-raising the exception)."""
+    todo = list(items)
+    total = len(todo)
+    limit = max(1, int(jobs))
+    groups, stop_sig = {}, signal.SIGTERM
+    try:
+        while todo or groups:
+            while todo and len(groups) < limit:
+                item = todo.pop(0)
+                lp = log_path(item)
+                f = open(lp, 'w')
+                try:
+                    grp = Group(make_cmd(item), env=env, stdout=f, stderr=subprocess.STDOUT)
+                except BaseException:
+                    f.close(); raise
+                groups[item] = (grp, f, lp)
+            for item in [k for k, (grp, _, _) in groups.items() if grp.p.poll() is not None]:
+                grp, f, lp = groups[item]
+                if grp.p.returncode:
+                    raise ParallelError(item, grp.p.returncode, (), grp.drain, lp)
+                groups.pop(item)
+                try:
+                    rc = grp.finish()
+                    if grp.stragglers:
+                        msg = f'[RED] {tool} exited, but {describe(grp.stragglers)} still ran {grp.drain:g} s later and was stopped: what it writes may be incomplete\n'
+                        os.write(f.fileno(), msg.encode())
+                except BaseException:
+                    groups[item] = (grp, f, lp); raise
+                finally:
+                    if item not in groups: f.close()
+                if on_done is not None:
+                    on_done(total - len(todo) - len(groups))
+                if rc or grp.stragglers:
+                    raise ParallelError(item, rc, grp.stragglers, grp.drain, lp)
+            if todo or groups:
+                time.sleep(poll)
+    except KeyboardInterrupt:
+        stop_sig = signal.SIGINT; raise
+    finally:
+        try:
+            stop_all([grp for grp, _, _ in groups.values()], stop_sig)
+        finally:
+            for _, fh, _ in groups.values():
+                fh.close()
+            groups.clear()

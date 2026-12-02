@@ -7,8 +7,8 @@ import json, os, re, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_maxwell_ftz import EXIT, PT, RZ, TOOLS, code, sts   # noqa: E402
-from test_dmsh_nvn2_buffers import EXIT as A_EXIT, SUATOM_R5, ULDC64_C0_10, inst   # noqa: E402
+from test_dmsh_maxwell_ftz import EXIT, NOP, PT, RZ, TOOLS, code, s2r_tid, sts   # noqa: E402
+from test_dmsh_nvn2_buffers import EXIT as A_EXIT, SUATOM_R5, ULDC64_C0_10, ULDC64_C0_20, inst   # noqa: E402
 from test_dmsh_storage_offset import iadd_c, ldg, mov_c, shl_i   # noqa: E402
 from test_dmsh_hull_cbe import stg   # noqa: E402
 sys.path.insert(0, str(TOOLS))
@@ -58,6 +58,7 @@ class StorageBounds(unittest.TestCase):
         self.assertRegex(msl, r'(_\d+) \? \(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[\1 \? _\d+ : 0\] : 0u')
         self.assertRegex(msl, r'if \(_\d+\)\s*\{\s*\(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[_\d+ \? _\d+ : 0\] = ')
         self.assertEqual(len(re.findall(r'< %s' % t, msl)), 3, msl)   # uniform load + uniform store + c[0] load
+        self.assertEqual(msl.count('dmsh_sparse_storage_address('), 2, msl)  # helper plus the sized c[0] load
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]
@@ -79,15 +80,50 @@ class StorageBounds(unittest.TestCase):
         push = [b for b in binds if b['kind'] == abi.KIND_SBUF_PUSH]
         self.assertEqual([b.get('sbx') for b in push], [0])
 
+    def test_first_store_hoists_real_bounded_words(self):
+        # Maxwell STG.E.32 [Ra + imm24], Rs at byte offsets 0, 4, 8 storing RZ (0u) into c[0][0x110]
+        def stg_off(a, rs, off): return 0xeed8 << 48 | 4 << 48 | 1 << 45 | (off & 0xffffff) << 20 | PT << 16 | a << 8 | rs
+        body = (iadd_c(2, RZ, 0, 0x110, cc=True), iadd_c(3, RZ, 0, 0x114, x=True),
+                stg_off(2, RZ, 0), stg_off(2, RZ, 4), stg_off(2, RZ, 8), EXIT)
+        _, msl, _ = self.translate(dict(stage='cs', shared=0x1000), code(*body))
+        self.assertRegex(msl, r'\(\*spvDescriptorSet0\.cp_s0\)\._m0\[int\(_\d+\)\] = 0u;')
+        m = re.search(r'kernel void main0\([^\n]*\)\n\{\n(.*?)\n\}', msl, re.S)
+        self.assertIsNotNone(m, msl)
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import test_dmsh_first_store
+        import dmsh_rewrite
+        src = (test_dmsh_first_store.BODY % (5, '!=')).replace('        (*spvDescriptorSet0.cp_s0)._m0[1] = 0u;\n', m.group(1) + '\n')
+        out, stores = dmsh_rewrite.first_store(src, [32, 1, 1])
+        self.assertEqual(stores, [('cp_s0', 0, 0), ('cp_s0', 1, 0), ('cp_s0', 2, 0)])
+        self.assertNotIn('if (!_71)', out)
+
+    def test_raw_load_caches_pool_index_for_a_store_in_a_subroutine(self):
+        # CAL at 0x28 targets the STG at 0x48. Both functions use the same raw address.
+        call = 0xe260000000000000 | (0x48 - 0x30) << 20
+        ret = 0xe32000000007000f
+        body = code(s2r_tid(4), ldg(2, 4), sts(2, 8), call, EXIT, NOP, stg(4, 2), ret)
+        _, msl, binds = self.translate(dict(stage='cs', shared=0x1000), body)
+        self.assertIn(('gmem_log', True), [(b['kind'], b['rw']) for b in binds])
+        load = re.search(r'^int _\d+\([^\n]+thread uint& (_\d+)\)\n\{([\s\S]*?)^\}', msl, re.M)
+        self.assertIsNotNone(load, msl)
+        cached_index, load_body = load.groups()
+        lookup = re.search(r'int (_\d+) = dmsh_raw_find\(', load_body)
+        self.assertIsNotNone(lookup, load_body)
+        self.assertIn(f'{cached_index} = uint({lookup[1]});', load_body)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_METAL'), 'set DMSH_TEST_METAL=1 to compile with the Metal compiler')
     def test_it_compiles(self):
-        body = (inst(*ULDC64_C0_10) + inst(*S2R_R5) + inst(*waiting(LDG_R8_R5_UR4)) + inst(*MOV_R20_UR4) + inst(*MOV_R21_UR5) + inst(*ATOMG_ADD) +
-                inst(*waiting(suatom(8))) + inst(*waiting(suatom(6))) + inst(*A_EXIT))
-        _, msl, _ = self.translate(dict(stage='cs', arch='sm86', nvn2_cs=[1, 0, 0, 0x40, 0, 0, 0, 0x10]), body)
-        with tempfile.TemporaryDirectory() as d:
-            p = Path(d) / 'k.metal'; p.write_text(msl)
-            r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.1', '-c', str(p), '-o', str(Path(d) / 'k.air')], capture_output=True, text=True)
-            self.assertEqual(r.returncode, 0, r.stderr)
+        for pointer, sparse in ((ULDC64_C0_10, False), (ULDC64_C0_20, True)):
+            with self.subTest(sparse=sparse), tempfile.TemporaryDirectory() as d:
+                body = (inst(*pointer) + inst(*S2R_R5) + inst(*waiting(LDG_R8_R5_UR4)) + inst(*MOV_R20_UR4) + inst(*MOV_R21_UR5) + inst(*ATOMG_ADD) +
+                        inst(*waiting(suatom(8))) + inst(*waiting(suatom(6))) + inst(*A_EXIT))
+                _, msl, _ = self.translate(dict(stage='cs', arch='sm86', nvn2_cs=[1, 0, 0, 0x40, 0, 0, 0, 0x10]), body)
+                self.assertEqual('dmsh_sparse_storage_address(' in msl, sparse)
+                if sparse:
+                    self.assertRegex(msl, r'atomic_fetch_add_explicit\(\(device atomic_uint\*\)&?\*?\(?reinterpret_cast<device uint\*>')
+                p = Path(d) / 'k.metal'; p.write_text(msl)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.1', '-c', str(p), '-o', str(Path(d) / 'k.air')], capture_output=True, text=True)
+                self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == '__main__':

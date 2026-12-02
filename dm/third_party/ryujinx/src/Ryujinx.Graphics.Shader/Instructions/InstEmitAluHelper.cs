@@ -2,6 +2,7 @@ using Ryujinx.Graphics.Shader.Decoders;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
 using System;
+using System.Collections.Generic;
 using static Ryujinx.Graphics.Shader.Instructions.InstEmitHelper;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
@@ -9,14 +10,117 @@ namespace Ryujinx.Graphics.Shader.Instructions
 {
     static class InstEmitAluHelper
     {
+        // Try to resolve an FP32 operand to its constant 32-bit IEEE representation (handles Const, RZ, and Copy/FPAbs/FPNeg wrappers).
+        public static bool TryGetConstF32Bits(Operand v, out int bits)
+        {
+            for (int depth = 0; depth < 8 && v != null; depth++)
+            {
+                if (v.Type == OperandType.Constant)
+                {
+                    bits = v.Value;
+                    return true;
+                }
+                if (v.Type == OperandType.Register &&
+                    v.GetRegister() is { Type: RegisterType.Gpr, Index: RegisterConsts.RegisterZeroIndex })
+                {
+                    bits = 0;
+                    return true;
+                }
+                if (v is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        v = op.GetSource(0);
+                        continue;
+                    }
+                    if (op.Inst == (Instruction.Absolute | Instruction.FP32) && TryGetConstF32Bits(op.GetSource(0), out int innerAbs))
+                    {
+                        bits = innerAbs & 0x7fffffff;
+                        return true;
+                    }
+                    if (op.Inst == (Instruction.Negate | Instruction.FP32) && TryGetConstF32Bits(op.GetSource(0), out int innerNeg))
+                    {
+                        bits = innerNeg ^ int.MinValue;
+                        return true;
+                    }
+                }
+                break;
+            }
+            bits = 0;
+            return false;
+        }
+
+        private static bool TryGetConstPred(Operand p, out bool value)
+        {
+            bool invert = false;
+            for (int depth = 0; depth < 8 && p != null; depth++)
+            {
+                if (p.Type == OperandType.Constant)
+                {
+                    value = (p.Value != 0) ^ invert;
+                    return true;
+                }
+                if (p.Type == OperandType.Register &&
+                    p.GetRegister() is { Type: RegisterType.Predicate or RegisterType.UniformPredicate, Index: RegisterConsts.PredicateTrueIndex })
+                {
+                    value = !invert;
+                    return true;
+                }
+                if (p is { Type: OperandType.LocalVariable, AsgOp: Operation op })
+                {
+                    if (op.Inst == Instruction.Copy)
+                    {
+                        p = op.GetSource(0);
+                        continue;
+                    }
+                    if (op.Inst == Instruction.BitwiseNot)
+                    {
+                        invert = !invert;
+                        p = op.GetSource(0);
+                        continue;
+                    }
+                }
+                break;
+            }
+            value = false;
+            return false;
+        }
+
+        public static bool IsNonZeroConstF32(Operand v) =>
+            TryGetConstF32Bits(v, out int bits) && (bits & 0x7fffffff) != 0;
+
+        public static bool IsNonNanConstF32(Operand v) =>
+            TryGetConstF32Bits(v, out int bits) && (bits & 0x7fffffff) <= 0x7f800000;
+
+        // A normal non-zero float (|c| >= FLT_MIN) or ±Inf: every denormal has the same ordering against c as 0.0, so FTZ on the other operand is a no-op.
+        public static bool IsNormalNonZeroConstF32(Operand v) =>
+            TryGetConstF32Bits(v, out int bits) && (bits & 0x7f800000) != 0 && (bits & 0x7fffffff) <= 0x7f800000;
+
         // nxnative: FMNMX and HMNMX2 order -0 below +0 whatever the operand order: min(+0, -0) is -0 and max(+0, -0) is +0. Metal's fmin and fmax may return
         // either zero. Where both operands are zeros, the minimum is their bits ORed (-0 if either is) and the maximum their bits ANDed (+0 unless both are -0).
         // The test is on the bits, so a NaN (never a zero) keeps fmin and fmax's own result and fast math, which assumes no signed zeros, cannot fold it away.
-        // Each instruction costs an OR, a shift, an integer compare and a select, plus an AND for the maximum; a constant predicate keeps one side.
+        // When either operand is a non-zero constant, bothZero is always false and the signed-zero tie-break is omitted; a constant predicate emits only one side.
         public static Operand FPMinMax(EmitterContext context, Operand isMin, Operand a, Operand b)
         {
+            bool hasConstPred = TryGetConstPred(isMin, out bool pickMin);
+            if (IsNonZeroConstF32(a) || IsNonZeroConstF32(b))
+            {
+                if (hasConstPred)
+                {
+                    return pickMin ? context.FPMinimum(a, b) : context.FPMaximum(a, b);
+                }
+                return context.ConditionalSelect(isMin, context.FPMinimum(a, b), context.FPMaximum(a, b));
+            }
+
             Operand or = context.BitwiseOr(a, b);
             Operand bothZero = context.ICompareEqual(context.ShiftLeft(or, Const(1)), Const(0));
+            if (hasConstPred)
+            {
+                return pickMin
+                    ? context.ConditionalSelect(bothZero, or, context.FPMinimum(a, b))
+                    : context.ConditionalSelect(bothZero, context.BitwiseAnd(a, b), context.FPMaximum(a, b));
+            }
+
             Operand min = context.ConditionalSelect(bothZero, or, context.FPMinimum(a, b));
             Operand max = context.ConditionalSelect(bothZero, context.BitwiseAnd(a, b), context.FPMaximum(a, b));
 
@@ -33,6 +137,69 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             return context.ConditionalSelect(context.FPCompareLess(context.FPAbsolute(v), ConstF(1.17549435e-38f)), ConstF(0), v);
+        }
+
+        // Flush denormals for an FP32 comparison: skip flushing one operand when the other is a normal non-zero constant (|c| >= FLT_MIN or ±Inf),
+        // because every denormal compares identically to 0.0 against c under all 16 IEEE/SASS comparison modes.
+        public static (Operand A, Operand B) FlushDenormalForCompare(EmitterContext context, Operand a, Operand b, bool ftz)
+        {
+            if (!ftz)
+            {
+                return (a, b);
+            }
+            Operand fa = IsNormalNonZeroConstF32(b) ? a : FlushDenormal(context, a);
+            Operand fb = IsNormalNonZeroConstF32(a) ? b : FlushDenormal(context, b);
+            return (fa, fb);
+        }
+
+        private readonly struct OpEmitter
+        {
+            private readonly EmitterContext _context;
+            private readonly LinkedListNode<INode> _before;
+
+            public OpEmitter(EmitterContext context)
+            {
+                _context = context;
+                _before = null;
+            }
+
+            public OpEmitter(LinkedListNode<INode> before)
+            {
+                _context = null;
+                _before = before;
+            }
+
+            public Operand Emit(Instruction inst, params Operand[] srcs)
+            {
+                if (_context != null)
+                {
+                    return _context.Add(inst, Local(), srcs);
+                }
+
+                Operand dst = Local();
+                _before.List.AddBefore(_before, new Operation(inst, dst, srcs));
+                return dst;
+            }
+        }
+
+        // .FMZ (Direct3D 9 / NVIDIA multiply-zero mode): a product with a zero factor is zero whatever the other factor
+        // (0 times Inf or NaN gives 0, not NaN). Shared by Maxwell (FMUL / FFMA / FMUL32I / FFMA32I) and Ampere (AFmul / AFfma).
+        public static Operand FPFmzZeroFactor(EmitterContext context, Operand a, Operand b) =>
+            FPFmzZeroFactor(new OpEmitter(context), a, b);
+
+        private static Operand FPFmzZeroFactor(OpEmitter emit, Operand a, Operand b)
+        {
+            return emit.Emit(Instruction.BitwiseOr,
+                emit.Emit(Instruction.FP32 | Instruction.CompareEqual, a, ConstF(0)),
+                emit.Emit(Instruction.FP32 | Instruction.CompareEqual, b, ConstF(0)));
+        }
+
+        public static Operand FPApplyFmz(EmitterContext context, bool fmz, Operand a, Operand b, Operand res, Operand zeroProduct) =>
+            FPApplyFmz(new OpEmitter(context), fmz, a, b, res, zeroProduct);
+
+        private static Operand FPApplyFmz(OpEmitter emit, bool fmz, Operand a, Operand b, Operand res, Operand zeroProduct)
+        {
+            return fmz ? emit.Emit(Instruction.ConditionalSelect, FPFmzZeroFactor(emit, a, b), zeroProduct, res) : res;
         }
 
         // Directed rounding of FADD, FMUL and FFMA (.RM, .RP, .RZ; RoundMode 1, 2, 3). Metal only rounds to nearest, so the instruction is computed to nearest (r), the exact error of r is
@@ -85,12 +252,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             // An exact zero sum of addends that are not both +0 is -0 when rounding down
             Operand negZero = mode == RoundMode.Rm ? context.BitwiseAnd(FPIsZero(context, s2), context.ICompareNotEqual(context.BitwiseOr(a, b), Const(0))) : null;
 
-            return FPRoundDirected(context, mode, r, err, FPAllFinite(context, a, b), negZero);
+            OpEmitter emit = new(context);
+            return FPRoundDirected(emit, mode, r, err, FPAllFinite(emit, a, b), negZero);
         }
 
         // FMUL with a directed mode: a * b times scale (a power of two, null for none), rounded per mode. Scaling is exact, and so is giving both factors the exponent 0: the error of the
         // product of the two significands has the sign of the product's error, and it is never a denormal
-        public static Operand FPMultiplyRounded(EmitterContext context, RoundMode mode, Operand a, Operand b, Operand scale)
+        public static Operand FPMultiplyRounded(EmitterContext context, RoundMode mode, Operand a, Operand b, Operand scale) =>
+            FPMultiplyRounded(new OpEmitter(context), mode, a, b, scale);
+
+        private static Operand FPMultiplyRounded(OpEmitter emit, RoundMode mode, Operand a, Operand b, Operand scale)
         {
             Operand scaledA = a, scaledB = b;
 
@@ -98,18 +269,43 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 // Apply a downscale to the larger operand and an upscale to the smaller.
                 // This avoids losing range in an intermediate when the scaled product is normal.
-                Operand aLarger = context.ICompareGreaterOrEqualUnsigned(
-                    context.BitwiseAnd(a, Const(0x7fffffff)), context.BitwiseAnd(b, Const(0x7fffffff)));
+                Operand aLarger = emit.Emit(Instruction.CompareGreaterOrEqualU32,
+                    emit.Emit(Instruction.BitwiseAnd, a, Const(0x7fffffff)),
+                    emit.Emit(Instruction.BitwiseAnd, b, Const(0x7fffffff)));
                 bool downscale = scale.AsFloat() < 1f;
-                scaledA = context.FPMultiply(context.ConditionalSelect(aLarger, downscale ? a : b, downscale ? b : a), scale);
-                scaledB = context.ConditionalSelect(aLarger, downscale ? b : a, downscale ? a : b);
+                scaledA = emit.Emit(Instruction.FP32 | Instruction.Multiply,
+                    emit.Emit(Instruction.ConditionalSelect, aLarger, downscale ? a : b, downscale ? b : a), scale);
+                scaledB = emit.Emit(Instruction.ConditionalSelect, aLarger, downscale ? b : a, downscale ? a : b);
             }
 
-            Operand r = context.FPMultiply(scaledA, scaledB);
-            Operand a1 = FPSignificand(context, a), b1 = FPSignificand(context, b);
-            Operand err = context.FPFusedMultiplyAdd(a1, b1, context.FPNegate(context.FPMultiply(a1, b1)));
+            Operand r = emit.Emit(Instruction.FP32 | Instruction.Multiply, scaledA, scaledB);
+            Operand a1 = FPSignificand(emit, a), b1 = FPSignificand(emit, b);
+            Operand prod1 = emit.Emit(Instruction.FP32 | Instruction.Multiply, a1, b1);
+            Operand err = emit.Emit(Instruction.FP32 | Instruction.FusedMultiplyAdd, a1, b1, emit.Emit(Instruction.FP32 | Instruction.Negate, prod1));
 
-            return FPRoundDirected(context, mode, r, err, FPAllFinite(context, a, b), null);
+            return FPRoundDirected(emit, mode, r, err, FPAllFinite(emit, a, b), null);
+        }
+
+        // Expand a deferred unscaled f32 FMUL.RZ in SSA using the shared directed-rounding path.
+        public static void ExpandDeferredFmulRz(LinkedListNode<INode> node, Operation op, bool ftz, bool fmz)
+        {
+            OpEmitter emit = new(node);
+            Operand fa = FPFlushSigned(emit, op.GetSource(0), ftz);
+            Operand fb = FPFlushSigned(emit, op.GetSource(1), ftz);
+            Operand res = FPMultiplyRounded(emit, RoundMode.Rz, fa, fb, null);
+            res = FPApplyFmz(emit, fmz, fa, fb, res, ConstF(0));
+            res = FPFlushSigned(emit, res, ftz);
+            op.TurnIntoCopy(res);
+        }
+
+        // Preserve .FMZ when a deferred FMUL.RZ drops software .RZ emulation in SSA.
+        public static void ExpandDeferredFmulFmz(LinkedListNode<INode> node, Operation op)
+        {
+            OpEmitter emit = new(node);
+            Operand fa = op.GetSource(0);
+            Operand fb = op.GetSource(1);
+            Operand r = emit.Emit(Instruction.FP32 | Instruction.Multiply, fa, fb);
+            op.TurnIntoCopy(FPApplyFmz(emit, true, fa, fb, r, ConstF(0)));
         }
 
         // FFMA with a directed mode: a * b + c, rounded per mode. The error is Boldo and Muller's ErrFma (2011): the product split into its rounded value and its error, then two TwoSums;
@@ -132,7 +328,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand pe = context.ISubtract(context.IAdd(ea, eb), Const(127));
             Operand m = context.IMaximumS32(context.ConditionalSelect(pZero, Const(-1000), pe), context.ConditionalSelect(cZero, Const(-1000), ec));
 
-            Operand a1 = FPSignificand(context, a);
+            OpEmitter emit = new(context);
+            Operand a1 = FPSignificand(emit, a);
             Operand b1 = context.ConditionalSelect(pZero, Const(0), FPWithExponent(context, b, context.IMaximumS32(context.ISubtract(context.IAdd(ea, eb), m), Const(57))));
             Operand c1 = context.ConditionalSelect(cZero, Const(0), FPWithExponent(context, c, context.IMaximumS32(context.IAdd(context.ISubtract(ec, m), Const(127)), Const(57))));
 
@@ -157,7 +354,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 negZero = context.BitwiseAnd(FPIsZero(context, r1), context.BitwiseOr(pNotPosZero, context.ICompareNotEqual(c, Const(0))));
             }
 
-            return FPRoundDirected(context, mode, r, err, FPAllFinite(context, a, b, c), negZero);
+            return FPRoundDirected(emit, mode, r, err, FPAllFinite(emit, a, b, c), negZero);
         }
 
         private static Operand FPExponent(EmitterContext context, Operand v)
@@ -172,9 +369,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // v's sign and significand, in [1, 2)
-        private static Operand FPSignificand(EmitterContext context, Operand v)
+        private static Operand FPSignificand(OpEmitter emit, Operand v)
         {
-            return context.BitwiseOr(context.BitwiseAnd(v, Const(unchecked((int)0x807fffff))), Const(0x3f800000));
+            return emit.Emit(Instruction.BitwiseOr, emit.Emit(Instruction.BitwiseAnd, v, Const(unchecked((int)0x807fffff))), Const(0x3f800000));
         }
 
         private static Operand FPIsZero(EmitterContext context, Operand v)
@@ -184,26 +381,30 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         // Directed arithmetic tests raw input/result bits, so its FTZ must preserve the sign
         // before the residual is computed and after the integer correction.
-        public static Operand FPFlushSigned(EmitterContext context, Operand value, bool ftz)
+        public static Operand FPFlushSigned(EmitterContext context, Operand value, bool ftz) =>
+            FPFlushSigned(new OpEmitter(context), value, ftz);
+
+        private static Operand FPFlushSigned(OpEmitter emit, Operand value, bool ftz)
         {
             if (!ftz)
             {
                 return value;
             }
 
-            return context.ConditionalSelect(
-                context.ICompareLessUnsigned(context.BitwiseAnd(value, Const(0x7fffffff)), Const(0x00800000)),
-                context.BitwiseAnd(value, Const(int.MinValue)), value);
+            Operand abs = emit.Emit(Instruction.BitwiseAnd, value, Const(0x7fffffff));
+            Operand sub = emit.Emit(Instruction.CompareLessU32, abs, Const(0x00800000));
+            Operand sign = emit.Emit(Instruction.BitwiseAnd, value, Const(int.MinValue));
+            return emit.Emit(Instruction.ConditionalSelect, sub, sign, value);
         }
 
-        private static Operand FPAllFinite(EmitterContext context, params Operand[] values)
+        private static Operand FPAllFinite(OpEmitter emit, params Operand[] values)
         {
             Operand res = null;
 
             foreach (Operand v in values)
             {
-                Operand finite = context.ICompareNotEqual(context.BitwiseAnd(v, Const(0x7f800000)), Const(0x7f800000));
-                res = res == null ? finite : context.BitwiseAnd(res, finite);
+                Operand finite = emit.Emit(Instruction.CompareNotEqual, emit.Emit(Instruction.BitwiseAnd, v, Const(0x7f800000)), Const(0x7f800000));
+                res = res == null ? finite : emit.Emit(Instruction.BitwiseAnd, res, finite);
             }
 
             return res;
@@ -212,39 +413,48 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // r rounded to nearest, err the exact value minus r (only its sign counts; nothing is corrected when it is zero, Inf or NaN). A finite r moves one ULP toward zero (bits - 1)
         // or away from it (bits + 1). An Inf r from finite operands is an overflow, whose exact value lies toward zero: RZ gives the largest float of its sign, RM gives +max and -Inf,
         // RP +Inf and -max. negZero (RM only): the result is an exact zero that is -0
-        private static Operand FPRoundDirected(EmitterContext context, RoundMode mode, Operand r, Operand err, Operand allFinite, Operand negZero)
+        private static Operand FPRoundDirected(OpEmitter emit, RoundMode mode, Operand r, Operand err, Operand allFinite, Operand negZero)
         {
-            Operand rAbs = context.BitwiseAnd(r, Const(0x7fffffff));
-            Operand errAbs = context.BitwiseAnd(err, Const(0x7fffffff));
+            Operand rAbs = emit.Emit(Instruction.BitwiseAnd, r, Const(0x7fffffff));
+            Operand errAbs = emit.Emit(Instruction.BitwiseAnd, err, Const(0x7fffffff));
 
             // r and err finite and not zero
-            Operand ok = context.BitwiseAnd(
-                context.ICompareLessUnsigned(context.ISubtract(rAbs, Const(1)), Const(0x7f7fffff)),
-                context.ICompareLessUnsigned(context.ISubtract(errAbs, Const(1)), Const(0x7f7fffff)));
+            Operand ok = emit.Emit(Instruction.BitwiseAnd,
+                emit.Emit(Instruction.CompareLessU32, emit.Emit(Instruction.Subtract, rAbs, Const(1)), Const(0x7f7fffff)),
+                emit.Emit(Instruction.CompareLessU32, emit.Emit(Instruction.Subtract, errAbs, Const(1)), Const(0x7f7fffff)));
 
-            Operand differ = context.ICompareLess(context.BitwiseExclusiveOr(r, err), Const(0));
-            Operand overflow = context.BitwiseAnd(context.ICompareEqual(rAbs, Const(0x7f800000)), allFinite);
+            Operand xor = emit.Emit(Instruction.BitwiseExclusiveOr, r, err);
+            Operand differ = emit.Emit(Instruction.CompareLess, xor, Const(0));
+            Operand overflow = emit.Emit(Instruction.BitwiseAnd, emit.Emit(Instruction.CompareEqual, rAbs, Const(0x7f800000)), allFinite);
 
             // The exact value lies toward zero from r, or away from zero
-            Operand toZero = context.BitwiseOr(context.BitwiseAnd(ok, differ), overflow);
-            Operand away = context.BitwiseAnd(ok, context.ICompareGreaterOrEqual(context.BitwiseExclusiveOr(r, err), Const(0)));
+            Operand toZero = emit.Emit(Instruction.BitwiseOr, emit.Emit(Instruction.BitwiseAnd, ok, differ), overflow);
+            Operand down = emit.Emit(Instruction.Subtract, r, Const(1));
 
-            Operand neg = context.ICompareLess(r, Const(0));
-            Operand pos = context.ICompareGreaterOrEqual(r, Const(0));
-
-            Operand down = context.ISubtract(r, Const(1));
-            Operand up = context.IAdd(r, Const(1));
-
-            Operand res = mode switch
+            Operand res;
+            if (mode == RoundMode.Rz)
             {
-                RoundMode.Rz => context.ConditionalSelect(toZero, down, r),
-                RoundMode.Rm => context.ConditionalSelect(context.BitwiseAnd(neg, away), up, context.ConditionalSelect(context.BitwiseAnd(pos, toZero), down, r)),
-                _ => context.ConditionalSelect(context.BitwiseAnd(pos, away), up, context.ConditionalSelect(context.BitwiseAnd(neg, toZero), down, r)),
-            };
+                res = emit.Emit(Instruction.ConditionalSelect, toZero, down, r);
+            }
+            else
+            {
+                Operand away = emit.Emit(Instruction.BitwiseAnd, ok, emit.Emit(Instruction.CompareGreaterOrEqual, xor, Const(0)));
+                Operand neg = emit.Emit(Instruction.CompareLess, r, Const(0));
+                Operand pos = emit.Emit(Instruction.CompareGreaterOrEqual, r, Const(0));
+                Operand up = emit.Emit(Instruction.Add, r, Const(1));
+
+                res = mode == RoundMode.Rm
+                    ? emit.Emit(Instruction.ConditionalSelect, emit.Emit(Instruction.BitwiseAnd, neg, away), up,
+                        emit.Emit(Instruction.ConditionalSelect, emit.Emit(Instruction.BitwiseAnd, pos, toZero), down, r))
+                    : emit.Emit(Instruction.ConditionalSelect, emit.Emit(Instruction.BitwiseAnd, pos, away), up,
+                        emit.Emit(Instruction.ConditionalSelect, emit.Emit(Instruction.BitwiseAnd, neg, toZero), down, r));
+            }
 
             if (negZero != null)
             {
-                res = context.ConditionalSelect(context.BitwiseAnd(context.ICompareEqual(r, Const(0)), negZero), Const(int.MinValue), res);
+                res = emit.Emit(Instruction.ConditionalSelect,
+                    emit.Emit(Instruction.BitwiseAnd, emit.Emit(Instruction.CompareEqual, r, Const(0)), negZero),
+                    Const(int.MinValue), res);
             }
 
             return res;

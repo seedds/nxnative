@@ -284,10 +284,10 @@ def main():
     part, tmp, ipart = a.out + '.partial', a.out + '.clone', a.out + '.idx.partial'
     for path in (part, tmp, ipart):
         if os.path.lexists(path): os.unlink(path)
-    old, idx, infos = (None, None, {}) if a.no_reuse else load_index(a.out) or (None, None, {})
-    keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
+    old, idx, infos = (None, None, {}) if a.no_reuse or not any(apfs.values()) else load_index(a.out) or (None, None, {})
     z = None
     try:
+        keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
         if kept:
             if clone(old, tmp):
                 with open(tmp, 'r+b') as f: f.truncate(kept)
@@ -318,6 +318,7 @@ def main():
                 pend.append(('load', e, pool.submit(load, e.path, deflate))); inflight += e.st.st_size
             while pend: inflight -= one()
         z.close()
+        if old: old.close(); old = None   # close before replacing the old IPA (Windows refuses os.replace onto an open file)
         st = os.stat(part)   # bind the index to this file before publishing; rename preserves its mtime
         os.replace(part, a.out)
     except BaseException:
@@ -326,7 +327,6 @@ def main():
             if os.path.lexists(path): os.unlink(path)
         if old: old.close()
         raise
-    if old: old.close()
     try:   # the index only after the rename: an IPA it does not describe (size, time) makes it ignored
         blob = json.dumps({'version': IDX_VERSION, 'level': LEVEL, 'zlib': zlib.ZLIB_RUNTIME_VERSION, 'ipa': [st.st_size, st.st_mtime_ns], 'files': files})
         with open(ipart, 'w') as f: f.write(blob)

@@ -11,6 +11,9 @@
 #include "../dm.h"
 
 int dm_memstat_walk_interval(const char *s);
+int dm_memstat_dump_at(const char *s);
+int dm_memstat_should_dump(int dump_at, double elapsed_s);
+int dm_memstat_dump_regions(const char *path);
 void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk);
 void dm_diag_samplers_start(void);
 
@@ -78,6 +81,69 @@ int main(void) { @autoreleasepool {
     expect_int("walk trailing", 1, dm_memstat_walk_interval("30s"));
     expect_int("walk leading space", 1, dm_memstat_walk_interval(" 30"));
     expect_int("walk overflow", 1, dm_memstat_walk_interval("99999999999999999999999"));
+
+    // 1b. DM_MEMSTAT_DUMP parsing and elapsed-time trigger (matches %.0f seconds in memstat.tsv)
+    expect_int("dump null", -1, dm_memstat_dump_at(NULL));
+    expect_int("dump empty", -1, dm_memstat_dump_at(""));
+    expect_int("dump 0", 0, dm_memstat_dump_at("0"));
+    expect_int("dump 20", 20, dm_memstat_dump_at("20"));
+    expect_int("dump negative", -1, dm_memstat_dump_at("-1"));
+    expect_int("dump alpha", -1, dm_memstat_dump_at("abc"));
+    expect_int("dump trailing", -1, dm_memstat_dump_at("20s"));
+    expect_int("dump leading space", -1, dm_memstat_dump_at(" 20"));
+    expect_int("dump overflow", -1, dm_memstat_dump_at("99999999999999999999999"));
+    expect_int("should_dump disabled", 0, dm_memstat_should_dump(-1, 100.0));
+    expect_int("should_dump 0 at 0.0", 1, dm_memstat_should_dump(0, 0.0));
+    expect_int("should_dump 20 at 19.4", 0, dm_memstat_should_dump(20, 19.4));
+    expect_int("should_dump 20 at 19.5", 1, dm_memstat_should_dump(20, 19.5));
+    expect_int("should_dump 20 at 20.0", 1, dm_memstat_should_dump(20, 20.0));
+    expect_int("should_dump 20 at 25.0", 1, dm_memstat_should_dump(20, 25.0));
+
+    // 1c. dm_memstat_dump_regions includes clean >=1 MiB file/anon mappings and classifies dyld shared-cache submaps as system
+    {
+        const char *rtmp = getenv("TMPDIR");
+        if (!rtmp || !*rtmp) rtmp = "/tmp";
+        char rpath[512];
+        snprintf(rpath, sizeof rpath, "%s/t_memstat_reg_%d.regions", rtmp, (int)getpid());
+        const size_t clean_sz = 4u << 20;
+        void *anon4 = mmap(NULL, clean_sz, PROT_NONE, MAP_PRIVATE | MAP_ANON, -1, 0);
+        void *file4 = MAP_FAILED;
+        FILE *bf = tmpfile();
+        if (bf && ftruncate(fileno(bf), (off_t)clean_sz) == 0)
+            file4 = mmap(NULL, clean_sz, PROT_READ, MAP_SHARED, fileno(bf), 0);
+        expect_true("mmap clean 4 MiB anon", anon4 != MAP_FAILED);
+        expect_true("mmap clean 4 MiB file", file4 != MAP_FAILED);
+        expect_int("dump_regions ok", 1, dm_memstat_dump_regions(rpath));
+        FILE *rf = fopen(rpath, "r");
+        expect_true("regions file readable", rf != NULL);
+        int saw_anon = 0, saw_file = 0;
+        unsigned long long sys_mib = 0;
+        char want_anon[32], want_file[32];
+        snprintf(want_anon, sizeof want_anon, "%#lx", (unsigned long)(uintptr_t)anon4);
+        snprintf(want_file, sizeof want_file, "%#lx", (unsigned long)(uintptr_t)file4);
+        if (rf) {
+            char line[512];
+            if (fgets(line, sizeof line, rf)) {
+                expect_str("regions header", "start\tsize MiB\tclass\tuser_tag\tshare_mode\tobj_id\tref_count\tresident MiB\tdirty MiB\tswapped MiB\tfile\n", line);
+                while (fgets(line, sizeof line, rf)) {
+                    char *cols[16];
+                    int nc = split_tabs(line, cols, 16);
+                    if (nc != 11) continue;
+                    if (strcmp(cols[2], "system") == 0) sys_mib += strtoull(cols[1], NULL, 10);
+                    if (strcmp(cols[0], want_anon) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "other") == 0 && strcmp(cols[10], "0") == 0) saw_anon = 1;
+                    if (strcmp(cols[0], want_file) == 0 && strcmp(cols[1], "4") == 0 && strcmp(cols[2], "file") == 0 && strcmp(cols[10], "1") == 0) saw_file = 1;
+                }
+            }
+            fclose(rf);
+        }
+        expect_true("regions includes clean 4 MiB anon", saw_anon);
+        expect_true("regions includes clean 4 MiB file", saw_file);
+        expect_true("regions classifies dyld shared cache as system", sys_mib >= 10240);
+        unlink(rpath);
+        if (file4 != MAP_FAILED) munmap(file4, clean_sz);
+        if (bf) fclose(bf);
+        if (anon4 != MAP_FAILED) munmap(anon4, clean_sz);
+    }
 
     // 2. sample() walk=1 vs walk=0 caches class columns and preserves TSV format
     FILE *tf = tmpfile();
@@ -147,24 +213,28 @@ int main(void) { @autoreleasepool {
 
     setenv("DM_MEMSTAT", path, 1);
     setenv("DM_MEMSTAT_WALK", "30", 1);
+    setenv("DM_MEMSTAT_DUMP", "0", 1);
     unsetenv("DM_THRCPU");
     dm_diag_samplers_start();
 
     char hdr0[1024] = {0}, hdr1[1024] = {0}, row0[1024] = {0};
-    int got_lines = 0;
+    char reg_path[700];
+    snprintf(reg_path, sizeof reg_path, "%s.regions", path);
+    int got_lines = 0, got_reg = 0;
     for (int i = 0; i < 200; i++) {
         FILE *rf = fopen(path, "r");
         if (rf) {
-            if (fgets(hdr0, sizeof hdr0, rf) && fgets(hdr1, sizeof hdr1, rf) && fgets(row0, sizeof row0, rf)) {
+            if (fgets(hdr0, sizeof hdr0, rf) && fgets(hdr1, sizeof hdr1, rf) && fgets(row0, sizeof row0, rf))
                 got_lines = 1;
-                fclose(rf);
-                break;
-            }
             fclose(rf);
         }
+        struct stat st;
+        if (stat(reg_path, &st) == 0 && st.st_size > 0) got_reg = 1;
+        if (got_lines && got_reg) break;
         usleep(10000);
     }
     expect_true("comma path written", got_lines);
+    expect_true("DM_MEMSTAT_DUMP=0 wrote regions file", got_reg);
     if (got_lines) {
         expect_true("header comment", strncmp(hdr0, "# unit MiB;", 11) == 0);
         expect_str("column header",
@@ -174,6 +244,7 @@ int main(void) { @autoreleasepool {
         expect_int("e2e row col count", 17, split_tabs(row0, rc, 20));
     }
 
+    unlink(reg_path);
     unlink(path);
     rmdir(dir);
 

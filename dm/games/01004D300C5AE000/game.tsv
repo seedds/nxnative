@@ -2,7 +2,7 @@
 # Format: see dm/games/README.md
 # HAL Laboratory's own engine on NintendoWare (G3d, Font, Fxt) and nn::atk2 sound, SDK 11.4.0, NVN; subsdk0 is the movie module (VP9 / Vorbis WebM cinematics and guide movies).
 # The shaders are BNSH archives inside HAL's .cmp containers under gfx/, ptcl/ and lyt/, in the loose shader/ files and embedded in main (shader_split.py); no run met a shader missing from the map.
-# The game asks for present interval 1 and paces itself at 30 fps, as on the Switch
+# The game asks for present interval 1. basil_defaults.tsv selects its native 60 fps scene mode.
 
 # ---- Identity ----
 title_id	01004D300C5AE000

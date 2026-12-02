@@ -1,0 +1,36 @@
+# Monument Valley 1.0.643 (v0), Nintendo SDK 18.3.2, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A0D02127E000
+program_id	0100A0D02127E000
+
+# ---- App ----
+name	Monument Valley
+ipa	MonumentValley.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.643	main=55ca9bbdb77a729bb31c417fe61bed90	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.dat:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource. The Mac address-region check reached 4.07 GB of the 4.375 GB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Match the game's nvnDeviceSetDepthMode call when prebuilding pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Monument Valley shaders

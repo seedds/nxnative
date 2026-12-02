@@ -413,19 +413,70 @@ void nvn_dirty_close(void) {
     pthread_mutex_unlock(&g_slot_mu);
 }
 void nvn_dirty_open_stats(uint64_t *opened, uint64_t *changed) { *opened = atomic_load(&g_opened); *changed = atomic_load(&g_open_changed); }
+// Find a live range containing cur, preferring one that covers all of [cur, end)
+// or otherwise the one extending furthest toward end. Caller holds g_slot_mu.
+static range_t *find_prefix_locked(uintptr_t cur, uintptr_t end) {
+    range_t *best = NULL;
+    uintptr_t best_end = 0;
+    int n = atomic_load(&g_nr);
+    for (int i = 0; i < n; i++) {
+        range_t *r = rg(i);
+        if (!live_at(i)) continue;
+        uintptr_t b = rb(r), e = re(r);
+        if (cur < b || cur >= e) continue;
+        if (e >= end) return r;
+        if (e > best_end) { best = r; best_end = e; }
+    }
+    return best;
+}
+// Lock-free counterpart to find_prefix_locked: pin the live range containing cur
+// that extends furthest toward end (or immediately covers all of [cur, end)).
+static range_t *pin_prefix(uintptr_t cur, uintptr_t end) {
+    for (int tries = 0; tries < 4; tries++) {
+        range_t *best = NULL;
+        uintptr_t best_end = 0;
+        int n = atomic_load(&g_nr);
+        for (int i = 0; i < n; i++) {
+            range_t *r = rg(i);
+            if (!live_at(i)) continue;
+            uintptr_t b = rb(r), e = re(r);
+            if (cur < b || cur >= e) continue;
+            if (e >= end) { best = r; break; }
+            if (e > best_end) { best = r; best_end = e; }
+        }
+        if (!best) return NULL;
+        if (pin(best)) {
+            if (cur >= rb(best) && cur < re(best)) return best;
+            unpin(best);
+        }
+    }
+    return NULL;
+}
 int nvn_dirty_tracked(const void *addr, size_t len) {
-    return find_span((uintptr_t)addr, len) != NULL;
+    uintptr_t a = (uintptr_t)addr;
+    if (find_span(a, len)) return 1;
+    if (!len) return 0;
+    uintptr_t end = a + len;
+    if (end < a) return 0;
+    for (uintptr_t cur = a; cur < end; ) {
+        range_t *r = pin_prefix(cur, end);
+        if (!r) return 0;
+        uintptr_t next = re(r);
+        unpin(r);
+        cur = next < end ? next : end;
+    }
+    return 1;
 }
 // The tracked range holding [addr, addr+len), as a handle a caller keeps (packaged textures: the scan over every range ran twice per texture lookup). NULL = untracked
 const void *nvn_dirty_span(const void *addr, size_t len) { return len ? find_span((uintptr_t)addr, len) : NULL; }
-// Set read-only: mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
-void nvn_dirty_protect(const void *addr, size_t len) {
-    // Keep this descriptor live through the last mprotect. Retirement restores
-    // RW under this same mutex; it must not finish between lookup and PG_BUSY.
-    pthread_mutex_lock(&g_slot_mu);
-    range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
-    if (!r) { pthread_mutex_unlock(&g_slot_mu); return; }
-    uintptr_t a = (uintptr_t)addr, p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
+// Set read-only over [lo, hi) within r (caller holds g_slot_mu): mark the pages BUSY first and mark them PROT only after mprotect has landed (for the order and the invariant see the state notes at the top of the file)
+static void protect_range_locked(range_t *r, uintptr_t lo, uintptr_t hi, int sparse) {
+    uintptr_t base = rb(r), p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
+    if (sparse) {
+        _Atomic uint8_t *sp = atomic_load(&r->sparse);
+        if (!sp) { sp = calloc(r->cap, 1); atomic_store(&r->sparse, sp); }
+        if (sp) for (uintptr_t i = p; i <= q; i++) atomic_store(&sp[i], 1);
+    }
     // Consecutive pages are merged into one mprotect (per-page calls reach thousands per frame on the first upload of large textures; character select page startup frame 5: 4888 calls).
     // Pages already PROT / BUSY break the consecutive run: do not protect again, and do not touch pages another thread is changing.
     // A BUSY page is waited out (the run so far is protected first, so none of ours is BUSY meanwhile) and looked at again: an unprotect in progress leaves the page writable
@@ -435,24 +486,48 @@ void nvn_dirty_protect(const void *addr, size_t len) {
         uint8_t st = PG_NONE;
         int took = i <= q && atomic_compare_exchange_strong(&r->state[i], &st, PG_BUSY);
         if (took && !open) { run = i; open = 1; }
-        if (!took && open) { mp(rb(r) + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
+        if (!took && open) { mp(base + (run << g_shift), (i - run) << g_shift, PROT_READ); for (uintptr_t k = run; k < i; k++) atomic_store(&r->state[k], PG_PROT); open = 0; }
         if (!took && i <= q && st == PG_BUSY && busy_wait(r, i)) i--;   // this page again
     }
-    pthread_mutex_unlock(&g_slot_mu);
 }
-// As nvn_dirty_protect, for the pages behind a placement sparse tile: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
-// until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
-void nvn_dirty_protect_sparse(const void *addr, size_t len) {
-    nvn_dirty_protect(addr, len);
+static void protect_span(const void *addr, size_t len, int sparse) {
+    if (!len) return;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return;
+    // Keep each descriptor live through the last mprotect. Retirement restores
+    // RW under this same mutex; it must not finish between lookup and PG_BUSY.
     pthread_mutex_lock(&g_slot_mu);
-    range_t *r = len ? find_span((uintptr_t)addr, len) : NULL;
+    range_t *r = find_span(a, len);
     if (r) {
-        _Atomic uint8_t *sp = atomic_load(&r->sparse);
-        if (!sp) { sp = calloc(r->cap, 1); atomic_store(&r->sparse, sp); }
-        if (sp) for (uintptr_t i = ((uintptr_t)addr - rb(r)) >> g_shift, q = ((uintptr_t)addr + len - 1 - rb(r)) >> g_shift; i <= q; i++) atomic_store(&sp[i], 1);
+        protect_range_locked(r, a, end, sparse);
+    } else {
+        // Contiguous runs across adjacent physical pools (e.g. vpt_walk_locked) span multiple ranges: protect every covered segment.
+        for (uintptr_t cur = a; cur < end; ) {
+            r = find_prefix_locked(cur, end);
+            if (!r) {
+                uintptr_t next = end;
+                int n = atomic_load(&g_nr);
+                for (int i = 0; i < n; i++) {
+                    range_t *c = rg(i);
+                    if (!live_at(i)) continue;
+                    uintptr_t b = rb(c);
+                    if (b > cur && b < next) next = b;
+                }
+                cur = next;
+                continue;
+            }
+            uintptr_t next = re(r);
+            if (next > end) next = end;
+            protect_range_locked(r, cur, next, sparse);
+            cur = next;
+        }
     }
     pthread_mutex_unlock(&g_slot_mu);
 }
+void nvn_dirty_protect(const void *addr, size_t len) { protect_span(addr, len, 0); }
+// As nvn_dirty_protect, for the pages behind a placement sparse tile: a write to one of them moves nvn_dirty_sparse_writes, which nothing else moves, so its textures need no look at their tiles
+// until one is written (the page table's walk per look is what this replaces; nvn_mtl.m sparse_look)
+void nvn_dirty_protect_sparse(const void *addr, size_t len) { protect_span(addr, len, 1); }
 uint64_t nvn_dirty_sparse_writes(void) { return atomic_load(&g_sparse_writes); }
 uint64_t nvn_dirty_now(void) { return atomic_load(&g_now); }
 // A GPU blit does not fault on CPU page protection. Keep the protection in place for the next CPU write.
@@ -483,15 +558,37 @@ void nvn_dirty_touch(void) { atomic_fetch_add(&g_now, 1); }
 // As nvn_dirty_since, with the caller's last range kept in *span (rechecked, scanned again only if it no longer holds the span; a slot reused by another pool over the same memory
 // holds it too, and a stamp older than that pool's registration then counts as written: born): a packaged texture keeps its handle (the scan over every range ran twice per texture lookup), and a sparse texture's page-table walk (hle_nvn.c vpt_walk) asks once per run of
 // physical pages, which mostly lie in one pool, where find_span scans every registered range (about 4,300 in a Mario Kart World race)
+static int range_dirty(range_t *r, uintptr_t lo, uintptr_t hi, uint64_t stamp) {
+    if (stamp < atomic_load_explicit(&r->born, memory_order_relaxed)) return 1;   // checked before this pool was registered over the memory: what was written there in between left no generation (born)
+    uintptr_t base = rb(r), p = (lo - base) >> g_shift, q = (hi - 1 - base) >> g_shift;
+    for (uintptr_t i = p; i <= q; i++)
+        if (atomic_load(&r->gen[i]) > stamp) return 1;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
+    return 0;
+}
 int nvn_dirty_since_cached(const void **span, const void *addr, size_t len, uint64_t stamp) {
     if (!len) return 0;
-    uintptr_t a = (uintptr_t)addr; range_t *r = pin_span((range_t *)*span, a, len); *span = r;
-    if (!r) return 1;   // When untracked, conservatively treat as dirty: better to upload more than to show stale content
-    int w = stamp < atomic_load_explicit(&r->born, memory_order_relaxed);   // checked before this pool was registered over the memory: what was written there in between left no generation (born)
-    uintptr_t p = (a - rb(r)) >> g_shift, q = (a + len - 1 - rb(r)) >> g_shift;
-    for (uintptr_t i = p; i <= q && !w; i++) w = atomic_load(&r->gen[i]) > stamp;   // The generation of the last write before upload is <= the stamp; any later write must be > the stamp
-    unpin(r);
-    return w;
+    uintptr_t a = (uintptr_t)addr, end = a + len;
+    if (end < a) return 1;
+    range_t *r = pin_span((range_t *)*span, a, len);
+    if (r) {
+        *span = r;
+        int w = range_dirty(r, a, end, stamp);
+        unpin(r);
+        return w;
+    }
+    // No single range covers [a, end): step across adjacent registered ranges (e.g. a sparse texture mapped contiguously across physical pools).
+    for (uintptr_t cur = a; cur < end; ) {
+        r = pin_prefix(cur, end);
+        if (!r) { *span = NULL; return 1; }   // When untracked, conservatively treat as dirty: better to upload more than to show stale content
+        uintptr_t next = re(r);
+        if (next > end) next = end;
+        int w = range_dirty(r, cur, next, stamp);
+        *span = r;
+        unpin(r);
+        if (w) return 1;
+        cur = next;
+    }
+    return 0;
 }
 int nvn_dirty_since_span(const void *span, const void *addr, size_t len, uint64_t stamp) { return nvn_dirty_since_cached(&span, addr, len, stamp); }
 int nvn_dirty_since(const void *addr, size_t len, uint64_t stamp) { return nvn_dirty_since_span(NULL, addr, len, stamp); }

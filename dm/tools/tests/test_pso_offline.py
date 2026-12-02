@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import re
 import types
 from pathlib import Path
 import shutil
@@ -92,6 +91,11 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.functions(p), {'main0': True, 'main0_u': True, 'vs': False})
             self.assertEqual(po.HOST_CONSTANTS['dm_border_off'], (216, True))   # dmsh_abi.h DMSH_BORDER_FC, set as nvn_mtl.m pre_fn sets it
             self.assertEqual(po.HOST_CONSTANTS['dm_blend_off'], (217, False))   # dmsh_abi.h DMSH_BLEND_OFF_FC: false in the pair archive so hybrid stand-ins serve every blend state
+            self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
+            self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
+            self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
+            self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
+            self.assertEqual(po.host_constants('ios', '27.0')['dm_mwa3_fc'], (220, False))
 
     @unittest.skipUnless(shutil.which('xcrun'), 'needs the Metal compiler')
     def test_a_real_library(self):
@@ -139,6 +143,13 @@ class Plan(unittest.TestCase):
         self.assertEqual(left, {'reflection': 2, 'mesh': 1, 'stage inputs': 1, 'library': 1, 'layer': 1, 'primitive ID': 1, 'entry': 1})
         bases, _, _ = po.plan(self.d, CHAIN, pairs[:2], True)   # near = 0: the entry_z entries
         self.assertEqual(bases, [('pull_bp', 'main0_z', 'fs_b', 'main0'), ('plain_b', 'main0_z', 'fs_b', 'main0')])
+
+    def test_fragment_early_depth_keeps_both_pipeline_bases(self):
+        self.shader('vs', {}, {'_b': [('main0', False)]})
+        self.shader('fs', {'entry_early': 'main0_early'}, {'_b': [('main0', False), ('main0_early', False)]})
+        bases, rest, _ = po.plan(self.d, CHAIN, [('vs', 'fs')], False)
+        self.assertEqual(bases, [('vs_b', 'main0', 'fs_b', 'main0'), ('vs_b', 'main0', 'fs_b', 'main0_early')])
+        self.assertEqual(rest, [])
 
     def test_vertex_entry_is_the_name_the_reflection_gives_the_library(self):   # nvn_mtl.m side_entry, as shader_load and pre_desc take it
         own = {'entry': 'main0', 'entry_z': 'main0_z'}
@@ -263,14 +274,24 @@ class Compute(unittest.TestCase):
         self.assertEqual(pipes, [('c1_b', 'main0'), ('c2_b', 'main0')])   # each once
         self.assertEqual(left, {'reflection': 3, 'library': 1, 'entry': 1, 'constants': 1})
 
-    def test_border_constant_kernel_is_specialized(self):   # the border corrections' constant alone: specialized as cps_new looks up the common dispatch's pipeline (cps_new_b)
+    def test_border_constant_kernel_is_specialized(self):   # host constants (border, KK3): specialized as cps_new looks up the common dispatch's pipeline (cps_new_b)
         self.shader('kb', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off',))]})
+        self.shader('km', {'stage': 'cs'}, {'_b': [('main0', ('dm_mwa3_fc',))]})
+        self.shader('kbm', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off', 'dm_mwa3_fc'))]})
         self.shader('kbs', {'stage': 'cs'}, {'_b': [('main0', ('dm_border_off', 'spvLinearTextureAlignmentOverride'))]})
-        pipes, left = po.plan_compute(self.d, CHAIN, ['kb_b', 'kbs_b'])
-        self.assertEqual(pipes, [('kb_b', 'main0')]); self.assertEqual(left['constants'], 1)
-        j = po.script(self.d, [], pipes)
-        self.assertEqual(j['pipeline_descriptors']['compute_pipeline_descriptors'], [{'compute_function_descriptor': 'fnd:kb_b.main0.host'}])
-        self.assertEqual(j['function_descriptors']['specialized_function_descriptors'][0]['constant_values'][0]['id'], {'data': 216})
+        pipes, left = po.plan_compute(self.d, CHAIN, ['kb_b', 'km_b', 'kbm_b', 'kbs_b'])
+        self.assertEqual(pipes, [('kb_b', 'main0'), ('km_b', 'main0'), ('kbm_b', 'main0')]); self.assertEqual(left['constants'], 1)
+        j27 = po.script(self.d, [], pipes, po.host_constants('macos', '27.0'))
+        self.assertEqual(j27['pipeline_descriptors']['compute_pipeline_descriptors'],
+                         [{'compute_function_descriptor': 'fnd:kb_b.main0.host'}, {'compute_function_descriptor': 'fnd:km_b.main0.host'}, {'compute_function_descriptor': 'fnd:kbm_b.main0.host'}])
+        specs27 = {s['label']: s['constant_values'] for s in j27['function_descriptors']['specialized_function_descriptors']}
+        self.assertEqual(specs27['kb_b.main0.host'], [{'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}}])
+        self.assertEqual(specs27['km_b.main0.host'], [{'id_type': 'FunctionConstantIndex', 'id': {'data': 220}, 'value_type': 'ConstantBool', 'value': {'data': False}}])
+        self.assertEqual(specs27['kbm_b.main0.host'], [{'id_type': 'FunctionConstantIndex', 'id': {'data': 216}, 'value_type': 'ConstantBool', 'value': {'data': True}},
+                                                       {'id_type': 'FunctionConstantIndex', 'id': {'data': 220}, 'value_type': 'ConstantBool', 'value': {'data': False}}])
+        j26 = po.script(self.d, [], [('km_b', 'main0')], po.host_constants('macos', '26.0'))
+        self.assertEqual(j26['function_descriptors']['specialized_function_descriptors'][0]['constant_values'],
+                         [{'id_type': 'FunctionConstantIndex', 'id': {'data': 220}, 'value_type': 'ConstantBool', 'value': {'data': False}}])
 
     def test_pipelines_from_a_library_image(self):   # one-file libraries (b-<chain>.img, shader_lib.py), as dmsh_build.py writes them: read in place, as plan reads the bases
         self.shader('c1', {'stage': 'cs'}, {'_b': [('main0', False)]})
@@ -427,15 +448,17 @@ class Build(BuildCase):
         self.assertTrue(self.reads()); self.assertEqual(len(self.calls), 2)
         self.assertFalse(self.reads())
 
-    def test_an_architectures_prewarm_pipelines_stay(self):
-        # the NSP script links them into the output folder after a run (mac_prebake) and takes them away: a run that removed them gave the files the app packs new change times
+    def test_macos_without_prewarm_host_clears_stale_prewarm(self):
+        # Without --prewarm-host, macOS clears stale prewarm files just like iOS (no split ownership with build_ipa_from_nsp.py).
         self.main('--platform', 'macos', '--os-min', '27.0', '--gpu', 'g18p,g17p')
-        for gpu in ('applegpu_g18p', 'applegpu_g17p'): (self.out / f'{gpu}-prewarm-00.mtl4a').write_bytes(b'bases'); (self.out / f'{gpu}-prewarm-00.keys').write_bytes(b'index')
+        for gpu in ('applegpu_g18p', 'applegpu_g17p'):
+            (self.out / f'{gpu}-prewarm-00.mtl4a').write_bytes(b'bases')
+            (self.out / f'{gpu}-prewarm-00.keys').write_bytes(b'index')
         (self.out / 'prewarm.tsv').write_text('stamp\n')
-        self.main('--platform', 'macos', '--os-min', '27.0', '--gpu', 'g18p,g17p')
-        self.assertEqual(sorted(p.name for p in self.out.glob('*-prewarm-*.mtl4a')), ['applegpu_g17p-prewarm-00.mtl4a', 'applegpu_g18p-prewarm-00.mtl4a'])
-        self.main('--platform', 'macos', '--os-min', '27.0', '--gpu', 'g18p')   # an architecture no longer asked for goes with its prewarm pipelines
-        self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g18p-prewarm-00.mtl4a', 'applegpu_g18p.mtl4a'])
+        self.main('--platform', 'macos', '--os-min', '27.0', '--gpu', 'g18p')
+        self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+        self.assertFalse(list(self.out.glob('*-prewarm-*')))
+        self.assertFalse((self.out / 'prewarm.tsv').exists())
 
     def test_chain_move_reuses_binary_and_refreshes_metadata_for_both_platforms(self):
         for platform in ('macos', 'ios'):
@@ -474,8 +497,8 @@ class Build(BuildCase):
         self.main('--depth', 'gl')
         self.assertEqual(len(self.calls), 2)
         original = po.script
-        def changed(lib_dir, bases, computes=()):
-            config = original(lib_dir, bases, computes)
+        def changed(lib_dir, bases, computes=(), constants_map=None):
+            config = original(lib_dir, bases, computes, constants_map)
             config['pipeline_descriptors']['render_pipeline_descriptors'][0]['raster_sample_count'] = 4
             return config
         with mock.patch.object(po, 'script', changed):
@@ -825,7 +848,7 @@ class Prewarm(BuildCase):
         (self.prof / 'pso_manifest.tsv').write_text('# list\nS\tv\t0\nR\tr1\nC\tc_b\nM\t-\tm1\nR\tr1\nR\tr2\n')
         self.host = self.t / 'dmhost'; self.host.write_bytes(b'host 1')
         self.vbp = hashlib.sha256((self.lib / 'v_bp.metallib').read_bytes()).hexdigest().upper()
-        self.host_runs, self.tt, self.periods, self.host_exit, self.tt_fail = [], [], 2, 0, ()
+        self.host_runs, self.tt, self.periods, self.host_exit, self.tt_fail, self.write_scripts = [], [], 2, 0, (), True
 
     def fake_run(self, cmd, **kw):
         cmd = [str(c) for c in cmd]
@@ -834,14 +857,15 @@ class Prewarm(BuildCase):
             env = kw['env']; self.host_runs.append(env); made = Path(env['DM_PSO_PREBUILD_OUT']); made.mkdir(parents=True, exist_ok=True)
             for k in range(self.periods if not self.host_exit else 0):
                 (made / f'{self.MAC}-prewarm-{k:02d}.mtl4a').write_bytes(b'mac'); (made / f'{self.MAC}-prewarm-{k:02d}.keys').write_bytes(b'DMPSOIX2' + bytes([k]))
-                rp = [{'vertex_function_descriptor': f'fnd:F{k}{i}', 'label': f'p{k}{i}'} for i in range(3)]
-                (made / f'prewarm-{k:02d}.mtl4-json').write_text(json.dumps({'libraries': [{'label': self.vbp, 'path': '_Path_not_available_for_lib_from_data_with_UUID_' + self.vbp}],
-                    'function_descriptors': {'library_function_descriptors': [{'label': f'F{k}{i}', 'name': 'main0', 'library': self.vbp} for i in range(3)]},
-                    'pipeline_descriptors': {'render_pipeline_descriptors': rp, 'mesh_render_pipeline_descriptors': [{'mesh_function_descriptor': f'fnd:F{k}0', 'label': f'm{k}'}]}}))
+                if self.write_scripts:
+                    rp = [{'vertex_function_descriptor': f'fnd:F{k}{i}', 'label': f'p{k}{i}'} for i in range(3)]
+                    (made / f'prewarm-{k:02d}.mtl4-json').write_text(json.dumps({'libraries': [{'label': self.vbp, 'path': '_Path_not_available_for_lib_from_data_with_UUID_' + self.vbp}],
+                        'function_descriptors': {'library_function_descriptors': [{'label': f'F{k}{i}', 'name': 'main0', 'library': self.vbp} for i in range(3)]},
+                        'pipeline_descriptors': {'render_pipeline_descriptors': rp, 'mesh_render_pipeline_descriptors': [{'mesh_function_descriptor': f'fnd:F{k}0', 'label': f'm{k}'}]}}))
             if not self.host_exit: (made / 'prewarm.tsv').write_text('chain\tX\n')
             print('[dm] [nvn-mtl] pipeline prebuild: the prewarm lists\' 3 lines in 1.0 s: 2 render pipelines', file=kw['stdout'])
             return subprocess.CompletedProcess(cmd, self.host_exit)
-        if 'metal-tt' in cmd and '-ios-version-min' in cmd and 'pipelines.mtl4-json' in cmd[8]:
+        if 'metal-tt' in cmd and ('-ios-version-min' in cmd or '-macos-version-min' in cmd) and 'pipelines.mtl4-json' in cmd[8]:
             d = json.loads(Path(cmd[8]).read_text()); labels = [x['label'] for k in po.PIPELINE_KINDS for x in d['pipeline_descriptors'].get(k, [])]
             self.tt.append((cmd[5], labels)); self.assertTrue(Path(d['libraries'][0]['path']).is_file())   # the library found by its bytes
             if set(labels) & set(self.tt_fail): return subprocess.CompletedProcess(cmd, 1)
@@ -853,6 +877,11 @@ class Prewarm(BuildCase):
 
     def test_rows(self):
         self.assertEqual(po.prewarm_rows([self.prof / 'pso_manifest.tsv', self.t / 'none.tsv']), 'R\tr1\nM\t-\tm1\nR\tr2\n')
+        import gzip
+        gz = self.prof / 'pso_manifest.tsv.gz'
+        gz.write_bytes(gzip.compress((self.prof / 'pso_manifest.tsv').read_bytes(), compresslevel=6, mtime=0))
+        self.assertEqual(po.prewarm_rows([gz]), 'R\tr1\nM\t-\tm1\nR\tr2\n')
+        self.assertEqual(po.read_computes([], [gz]), ['c_b'])
 
     def test_cached_publication_preserves_ipa_reuse_metadata(self):
         for copy_only in (False, True):
@@ -963,14 +992,59 @@ class Prewarm(BuildCase):
             self.main()
             self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))
 
-    def test_mac_pair_step_preserves_separately_baked_prewarm(self):
-        self.main('--platform', 'macos')
-        archive = self.out / 'applegpu_g18p-prewarm-00.mtl4a'; archive.write_bytes(b'mac prewarm')
-        keys = archive.with_suffix('.keys'); keys.write_bytes(b'index')
-        (self.out / 'prewarm.tsv').write_text('mac stamp\n')
-        self.main('--platform', 'macos')
-        self.assertEqual(archive.read_bytes(), b'mac prewarm')
-        self.assertEqual(keys.read_bytes(), b'index')
+    def test_macos_native_prewarm_skips_metal_tt_and_compiles_other_gpus(self):
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(self.tt, [])   # this Mac's GPU publishes the host's native captures directly
+        archive = self.out / 'applegpu_g16g-prewarm-00.mtl4a'
+        self.assertEqual(archive.read_bytes(), b'mac')
+        self.assertEqual(archive.stat().st_ino, (self.work / 'prewarm/host/applegpu_g16g-prewarm-00.mtl4a').stat().st_ino)
+        before = (archive.stat().st_ino, archive.stat().st_ctime_ns)
+        self.host_runs.clear()
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(self.host_runs, [])
+        self.assertEqual((archive.stat().st_ino, archive.stat().st_ctime_ns), before)
+        # Adding another Mac GPU compiles only that GPU's scripts with metal-tt and keeps this Mac's native files.
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g,g17p', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(sorted(a for a, _ in self.tt), ['applegpu_g17p'] * 2)
+        self.assertEqual((self.out / 'applegpu_g17p-prewarm-00.mtl4a').read_bytes(), b'archive applegpu_g17p')
+        self.assertEqual((self.out / 'applegpu_g17p-prewarm-00.keys').read_bytes(), b'DMPSOIX2\x00')
+        self.assertEqual((archive.stat().st_ino, archive.stat().st_ctime_ns), before)
+        # Dropping --prewarm-host clears prewarm files while keeping the pair archive.
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g'), 0)
+        self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g16g.mtl4a'])
+        self.assertFalse(list(self.out.glob('*-prewarm-*')) + list(self.out.glob('prewarm.tsv')))
+
+    def test_macos_prewarm_only_bundle_without_base_or_metal_tt(self):
+        (self.prof / 'shader_pairs.tsv').write_text('# cover: single-stage padding pairs\nv\tf\n')
+        self.out.mkdir(parents=True, exist_ok=True)
+        (self.out / 'applegpu_g16g-prewarm-99.mtl4a').write_bytes(b'stale')
+        with mock.patch.object(po, 'tool_version', side_effect=AssertionError('native macOS prewarm-only must not require metal-tt')):
+            self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--no-compute', '--prewarm-host', str(self.host)), 0)
+        self.assertEqual(sorted(p.name for p in self.out.glob('*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
+        self.assertTrue((self.out / 'prebuilt.tsv').is_file())
+        self.assertTrue((self.out / 'prewarm.tsv').is_file())
+        # Without --prewarm-host on a 0-base profile, stale prewarm files are cleared completely.
+        self.assertEqual(self.main('--platform', 'macos', '--gpu', 'g16g', '--no-compute'), 0)
+        self.assertEqual(list(self.out.glob('*.mtl4a')), [])
+        self.assertFalse((self.out / 'prewarm.tsv').exists())
+
+    def test_macos_other_gpu_prewarm_failure_keeps_native_files(self):
+        self.tt_fail = ('p00', 'p01', 'p02', 'm0', 'p10', 'p11', 'p12', 'm1')
+        out = io.StringIO()
+        with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g16g,g17p', '--os-min', '27.0', '--prewarm-host', str(self.host)])
+        self.assertEqual(r, 0)
+        self.assertEqual(sorted(p.name for p in self.out.glob('*-prewarm-*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
+        self.assertIn('[RED] pso_offline: prewarm: applegpu_g17p:', out.getvalue())
+        # Without scripts at all, this Mac's native files still publish while the other GPU warns.
+        shutil.rmtree(self.work / 'prewarm')
+        self.write_scripts, self.tt_fail = False, ()
+        out = io.StringIO()
+        with mock.patch.object(po.subprocess, 'run', self.fake_run), mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(out):
+            r = po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work), '--platform', 'macos', '--gpu', 'g16g,g17p', '--os-min', '27.0', '--prewarm-host', str(self.host)])
+        self.assertEqual(r, 0)
+        self.assertEqual(sorted(p.name for p in self.out.glob('*-prewarm-*.mtl4a')), ['applegpu_g16g-prewarm-00.mtl4a', 'applegpu_g16g-prewarm-01.mtl4a'])
+        self.assertIn('wrote 0 pipelines scripts', out.getvalue())
 
     def test_a_failed_host_leaves_the_archive(self):
         self.out.mkdir(); (self.out / 'applegpu_g18p-prewarm-07.mtl4a').write_bytes(b'old')
@@ -1071,22 +1145,23 @@ class IpaFallback(unittest.TestCase):
 
 
 class Default(unittest.TestCase):
-    """Which games get an archive without DM_PSO_GPUS: build_ipa.sh's own lines, run with game.py's default form, so only a profile with pso_mtl4 on (the Metal 4 path, which alone
-    reads the archive on iOS) gets one — g18p by default, the profile key pso_gpu's architectures when it names them (joined with commas) and g18p on a key the shell guard does not take —
+    """Which games get an archive without DM_PSO_GPUS: build_ipa.sh's own line (game.py pso-gpus), so only a profile with pso_mtl4 on (the Metal 4 path, which alone
+    reads the archive on iOS) gets one — DM_PSO_DEFAULT_GPU when set, else the profile key pso_gpu's architectures (joined with commas) and g18p on a missing or rejected key —
     and an explicit DM_PSO_GPUS wins, also when empty"""
 
     def lines(self):
         lines = (REPO / 'dm/ios/tools/build_ipa.sh').read_text().splitlines()
-        i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=; P4='))
-        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:i + 4])   # the P4 / pso_gpu reads, the key's shell guard and the GPUS chain
+        i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=;'))
+        j = next(n for n in range(i, len(lines)) if lines[n].startswith('if [ "$GFXAPI" = nvn ]'))
+        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:j])
 
     def gpus(self, profile, **env):
         with tempfile.TemporaryDirectory() as d:
             for k, v in profile.items(): Path(d, k).mkdir(); Path(d, k, 'game.tsv').write_text(v)
-            e = {k: v for k, v in os.environ.items() if k != 'DM_PSO_GPUS'}
+            e = {k: v for k, v in os.environ.items() if k not in ('DM_PSO_GPUS', 'DM_PSO_DEFAULT_GPU')}
             e.update(env, DM=str(REPO / 'dm'), DM_GAMES_DIR=d, GD=d)
-            return {gid: (r.stdout, r.stderr) for gid, r in
-                    ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$P4 $GPUS"'], env=dict(e, GAME=gid),
+            return {gid: (r.stdout, r.stderr, r.returncode) for gid, r in
+                    ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$GPUS"'], env=dict(e, GAME=gid),
                                           capture_output=True, text=True)) for gid in profile)}
 
     def test_by_profile(self):
@@ -1100,31 +1175,55 @@ class Default(unittest.TestCase):
                  '0100000000F0F007': 'title_id\t0100000000F0F007\npso_mtl4\toff\npso_gpu\tg19p\n'}
         r = self.gpus(games)
         self.assertEqual({k: p[0].strip() for k, p in r.items()},
-                         {'0100000000F0F000': 'on g18p', '0100000000F0F001': 'off none', '0100000000F0F002': 'off none',
-                          '0100000000F0F003': 'on applegpu_g19p', '0100000000F0F004': 'on g18p,g19p', '0100000000F0F005': 'on g18p',
-                          '0100000000F0F006': 'on g18p', '0100000000F0F007': 'off none'})
+                         {'0100000000F0F000': 'g18p', '0100000000F0F001': 'none', '0100000000F0F002': 'none',
+                          '0100000000F0F003': 'applegpu_g19p', '0100000000F0F004': 'g18p,g19p', '0100000000F0F005': 'g18p',
+                          '0100000000F0F006': 'g18p', '0100000000F0F007': 'none'})
         self.assertEqual({k for k, p in r.items() if 'taking g18p' in p[1]}, {'0100000000F0F005', '0100000000F0F006'})   # a key the guard rejects keeps the default, and says so
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_PSO_GPUS='g17p').items()},
-                         {k: v.split()[0] + ' g17p' for k, v in {k: p[0].strip() for k, p in r.items()}.items()})
-        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F000'][0].strip(), 'on none')
-        self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), 'on')
+                         {k: 'g17p' for k in games})
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F000'][0].strip(), 'none')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), '')
+        dg = self.gpus(games, DM_PSO_DEFAULT_GPU='g19p')
+        self.assertEqual({k: p[0].strip() for k, p in dg.items()},
+                         {'0100000000F0F000': 'g19p', '0100000000F0F001': 'none', '0100000000F0F002': 'none',
+                          '0100000000F0F003': 'g19p', '0100000000F0F004': 'g19p', '0100000000F0F005': 'g19p',
+                          '0100000000F0F006': 'g19p', '0100000000F0F007': 'none'})
+        self.assertEqual({k for k, p in dg.items() if 'taking g18p' in p[1]}, set())   # DM_PSO_DEFAULT_GPU overrides pso_gpu without a spurious taking-g18p warning
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='applegpu_g19p,g18p')['0100000000F0F000'][0].strip(), 'applegpu_g19p,g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='')['0100000000F0F000'][0].strip(), 'g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'none')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='g17p', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'g17p')
+        for bad in ('none', 'g19p none', 'g19p;id', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            out, err, rc = self.gpus({'0100000000F0F000': games['0100000000F0F000']}, DM_PSO_DEFAULT_GPU=bad)['0100000000F0F000']
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('DM_PSO_DEFAULT_GPU', out + err, bad)
+        for bad in ('g19p none', 'g19p;id', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            out, err, rc = self.gpus({'0100000000F0F000': games['0100000000F0F000']}, DM_PSO_GPUS=bad)['0100000000F0F000']
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('DM_PSO_GPUS', out + err, bad)
 
     def test_nsp_defaults_follow_the_same_profile_gate(self):
-        # Run the NSP script's actual choice block without extracting or building a game.
-        script = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
-        start = script.index("    gpus = (args.gpu or PSO_GPUS).strip()")
-        end = script.index("    ipa_env['DM_PSO_GPUS'] = gpus", start)
-        block = '\n'.join(line[4:] for line in script[start:end].splitlines())
-        block = script[script.index('def ios_gpus('):script.index('def ios_wants_pulling(')] + block   # the choice itself, which the shader step shares
+        # Load the NSP script and exercise its shared ios_gpus helper and early CLI validation directly.
+        nsp_spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_pso_test', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert nsp_spec and nsp_spec.loader
+        nsp = importlib.util.module_from_spec(nsp_spec)
+        nsp_spec.loader.exec_module(nsp)
         for p4, pg, expected in [('on', '', 'g18p'), ('on', 'g18p   applegpu_g19p', 'g18p,applegpu_g19p'),
                                  ('off', '', 'none'), ('off', 'g19p', 'none')]:
-            for explicit, setting in [('', ''), ('g17p', ''), ('none', ''), ('', 'g16p')]:
-                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting):
-                    scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting,
-                             'g': types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get),
-                             're': re, 'BuildError': RuntimeError}
-                    exec(block, scope)
-                    self.assertEqual(scope['gpus'], explicit or setting or expected)
+            for explicit, setting, dgpu, dsetting in [
+                ('', '', '', ''), ('g17p', '', '', ''), ('none', '', '', ''), ('', 'g16p', '', ''),
+                ('', '', 'g19p', ''), ('', '', '', 'applegpu_g19p'), ('none', '', 'g19p', ''), ('g17p', '', 'g19p', ''),
+            ]:
+                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting, default_gpu=dgpu, default_setting=dsetting):
+                    g = types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get)
+                    got = nsp.ios_gpus((explicit or setting).strip(), g, (dgpu or dsetting).strip())
+                    want = explicit or setting or ((dgpu or dsetting or expected) if p4 == 'on' else 'none')
+                    self.assertEqual(got, want)
+        for bad in ('none', 'g19p none', 'g19p;id'):
+            with self.subTest(bad_default_gpu=bad):
+                g = types.SimpleNamespace(get={'pso_mtl4': 'on', 'pso_gpu': ''}.get)
+                with self.assertRaises(nsp.BuildError):
+                    nsp.ios_gpus('', g, bad)
 
     def test_breath_of_the_wild(self):   # the profile that turns the Metal 4 path on: its app gets the archive
         r = subprocess.run([sys.executable, str(REPO / 'dm/games/game.py'), '01007EF00011E000', 'pso_mtl4', 'off'], capture_output=True, text=True)

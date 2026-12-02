@@ -27,6 +27,7 @@ static char g_watch_stage[2][256] = {"startup", "startup"};
 static unsigned g_watch_stall;
 static void (*g_dump_hook)(void);
 static void (*g_wait_dump)(void);
+__attribute__((weak)) void dm_session_events_end_crash_sig(int sig) { (void)sig; }   // session_events.c provides the strong definition (standalone tests link crash.c alone)
 
 static uint64_t watch_now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -91,6 +92,7 @@ static void *watchdog_main(void *arg) {
             { const char *d = getenv("DM_WATCH_SAMPLE");   // Mac diagnostics: when stuck, sample itself for 1 second and write the thread stacks to this path
               if (d) { if (watch_sample(d)) LOG("watchdog: sampling failed"); else LOG("watchdog: thread stacks written to %s", d); } }
 #endif
+            dm_session_events_end_crash_sig(SIGALRM);
             _exit(128 + SIGALRM);
         }
     }
@@ -173,6 +175,49 @@ static void crash_gate(int sig) {
 }
 __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
 __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
+static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
+    if (byte_off < 0) {
+        uint64_t d = (uint64_t)(-byte_off);
+        if (base < d) return 0;
+        base -= d;
+    } else {
+        uint64_t d = (uint64_t)byte_off;
+        if (base > UINT64_MAX - d) return 0;
+        base += d;
+    }
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)base, sizeof *out, (vm_address_t)out, &got) == KERN_SUCCESS && got == sizeof *out;
+}
+// Stack dump and scan: read every word through vm_read_overwrite so a crash near the top of a big stack
+// (sp = top - 16 after dm_bigstack_enter) or a stack guard page does not fault again inside on_crash,
+// truncating the dump, skipping dm_vm_census / g_dump_hook, and replacing the exit signal with SIGBUS (138).
+void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
+    // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
+    fprintf(f, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)fp);
+    for (int i = -32; i < 0 && sp && !(sp & 7); i++) {
+        uint64_t v = 0;
+        if (crash_read_u64(sp, (int64_t)i * 8, &v)) fprintf(f, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)v);
+        else fprintf(f, "%s?", (i + 32) % 4 ? " " : "\n[dm]   ");
+    }
+    fputc('\n', f);
+    // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
+    int n = 0, seen_above = 0;
+    fprintf(f, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
+    for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
+        uint64_t v = 0;
+        if (!crash_read_u64(sp, (int64_t)i * 8, &v)) {
+            if (i >= 0 && seen_above) break;
+            continue;
+        }
+        if (i >= 0) seen_above = 1;
+        if (v < 0x100000000ull || (v & 3)) continue;
+        Dl_info di;
+        int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
+        if (mod >= 0) { fprintf(f, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
+        else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(f, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
+    }
+    fputc('\n', f);
+}
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
@@ -181,6 +226,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
     }
     crash_gate(sig);
+    dm_session_events_end_crash_sig(sig);
     // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
     // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
     for (int i = 0; ftrylockfile(stderr); i++) {
@@ -235,21 +281,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         }
     }
     dm_backtrace(uc->uc_mcontext->__ss.__fp);
-    // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
-    {   uint64_t sp = uc->uc_mcontext->__ss.__sp;   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
-        fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)uc->uc_mcontext->__ss.__fp);
-        for (int i = -32; i < 0 && sp && !(sp & 7); i++) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)((uint64_t *)sp)[i]);
-        fputc('\n', stderr); }
-    {   uint64_t sp = uc->uc_mcontext->__ss.__sp; int n = 0;
-        fprintf(stderr, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
-        for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
-            uint64_t v = ((uint64_t *)sp)[i]; Dl_info di;
-            if (v < 0x100000000ull || (v & 3)) continue;
-            int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
-            if (mod >= 0) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
-            else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
-        }
-        fputc('\n', stderr); }
+    crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();

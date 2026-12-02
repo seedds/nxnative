@@ -8,6 +8,11 @@
 static module_t fake_sdk = {.name = "sdk"};
 module_t *g_mod = &fake_sdk;
 int g_nmod = 1;
+int dm_sdk_modules(module_t **out, int max) {
+    if (max <= 0 || g_nmod <= 0) return 0;
+    out[0] = &g_mod[0];
+    return 1;
+}
 
 static const uint64_t STACK_BASE = 0x7000000000ull, STACK_END = 0x7010000000ull;
 static const uint64_t ASLR_BASE  = 0x6000000000ull, ASLR_END  = 0x7000000000ull;

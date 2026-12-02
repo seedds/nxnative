@@ -1,0 +1,45 @@
+# Sifu update v393216, Unreal Engine 4.26.2, Nintendo SDK 13.3.2.
+
+# ---- Identity ----
+title_id	01007B5017A12000
+program_id	01007B5017A12000
+
+# ---- App ----
+name	Sifu
+ipa	Sifu.ipa
+app_category	public.app-category.games
+# The full layout exposes the right stick for camera control.
+pad_layout	full
+
+# ---- Versions ----
+# The update's NACP reports display version 0.1.
+build	v393216	0.1	main=4a5d86da05a4e7bb7551ab8de5510177	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Sifu/Content/Paks/pakchunk0-Switch.pak
+zip_store	.mov:.mp4:.pak:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resource. The shared Unreal region gate
+# sizes the engine's 62 GiB reservation to the available alias space on iOS.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Graphics ----
+# Sifu selects near = 0 at device initialization.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by their registered names.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Sifu shaders

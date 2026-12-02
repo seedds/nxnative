@@ -1,0 +1,36 @@
+# NINJA GAIDEN: Ragebound, Switch update 1.0.7. See README.md for the bring-up.
+
+# ---- Identity ----
+title_id	0100781020710000
+program_id	0100781020710000
+
+# ---- App ----
+name	NINJA GAIDEN: Ragebound
+ipa	NinjaGaidenRagebound.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.0.7	main=5cbaf9e303664284bdc3310889dde23e	subsdk0=9c8b2c03854ffda4e33614d6f42d4a64	sdk=0cc95d4d30133833d7df439a890414de
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bundle:.dat:.json:.png:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave Unity room for its later regions in the profile's alias range.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	NINJA GAIDEN: Ragebound shaders

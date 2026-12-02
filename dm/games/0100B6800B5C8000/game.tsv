@@ -1,0 +1,37 @@
+# Graveyard Keeper, Switch update 1.0.0.4633. Unity 2018.3.6f1 IL2CPP, SDK 7.3.2, NVN.
+
+# ---- Identity ----
+title_id	0100B6800B5C8000
+program_id	0100B6800B5C8000
+
+# ---- App ----
+name	Graveyard Keeper
+ipa	GraveyardKeeper.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.0.0.4633	main=9356531edd2ec448a0463a73c8c676d3	subsdk0=95501e203c3f39918fcc7c25fee7cc84	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v393216
+shader_versions	v393216
+
+# Unity's registered vSyncCount getter locates the game's interval on both builds.
+fps_target	60
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.default:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# NPDM declares 16 MiB of system resource. StandardAllocator reaches 3.21 GiB into the 4.375 GiB alias region at boot.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+# The guest selects near-zero NVN depth for the offline pipeline bases.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Graveyard Keeper shaders

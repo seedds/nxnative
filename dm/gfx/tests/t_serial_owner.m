@@ -227,6 +227,18 @@ int main(void) { @autoreleasepool {
         serial_put(ps, pr); own_prog_pin(ps); mtl_prog_unpin(&p);
         CHECK(live(ps), "an unpin of a program never released leaves its entry");
         serial_del(ps);
+        // Released before a delayed submit pins and rebuilds it: last unpin drops the rebuilt entry, across repeated delayed submits
+        uint64_t ps2 = 93042; prog_t p2 = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = ps2};
+        const prog_t *h2 = own_prog_record(&p2);
+        CHECK(h2 && h2 != &p2 && h2->serial == ps2 && own_prog_find(ps2) == h2, "own_prog_record keeps an immutable host copy keyed by serial");
+        serial_put(ps2, pr); mtl_prog_release(&p2);
+        CHECK(!live(ps2), "releasing an unpinned program drops it immediately");
+        for (int rep = 0; rep < 2; rep++) {
+            own_prog_pin(ps2); serial_put(ps2, pr);
+            CHECK(serial_get(ps2) == pr, "a delayed submit can rebuild a retired serial while pinned");
+            mtl_prog_unpin(&p2);
+            CHECK(!live(ps2), "and its last unpin drops the rebuilt entry again with no leak");
+        }
         step("program pins");
     }
 
@@ -608,6 +620,30 @@ int main(void) { @autoreleasepool {
                 step("own_drop_object");
             }
         }
+    }
+
+    {   // own_alias_has_any and own_alias_overlaps: exact/twin presence and cell-indexed byte-range overlap queries
+        enum { P = 0x9000, Q = 0xa000 };
+        alias_key ka = akey(P, 0, NVN_FORMAT_RGBA8);
+        alias_key ksrgb = akey(P, 0, NVN_FORMAT_RGBA8_SRGB);
+        alias_key kother = akey(P, 0, NVN_FORMAT_R32F);
+        alias_key kdisjoint = akey(P, 0x40000, NVN_FORMAT_R32F);
+        alias_key kother_pool = akey(Q, 0, NVN_FORMAT_R32F);
+        const uint8_t rgba8_twins[5] = {NVN_FORMAT_RGBA8, 0};
+        const uint8_t srgb_twins[5] = {NVN_FORMAT_RGBA8_SRGB, 0};
+        id oa = [NSObject new];
+        tex_t sa = texture(98501); tex_live(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "empty sharing table reports neither presence nor overlap");
+        own_alias_publish(sa.serial, &ka, oa);
+        CHECK(own_alias_has_any(&ka, NULL) && own_alias_has_any(&ksrgb, rgba8_twins), "own_alias_has_any finds both exact keys and listed sRGB/linear twins");
+        CHECK(!own_alias_has_any(&kother, NULL) && !own_alias_has_any(&kother_pool, rgba8_twins), "own_alias_has_any rejects unrelated format or pool");
+        CHECK(!own_alias_overlaps(&ka), "own_alias_overlaps ignores the key's own entry");
+        CHECK(own_alias_overlaps(&kother), "own_alias_overlaps detects another description overlapping the same byte range");
+        CHECK(!own_alias_overlaps(&kdisjoint) && !own_alias_overlaps(&kother_pool), "own_alias_overlaps ignores disjoint offsets and other pools");
+        pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
+        tex_end(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "pool finalize clears both presence and overlap");
+        step("own_alias_has_any and own_alias_overlaps");
     }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);

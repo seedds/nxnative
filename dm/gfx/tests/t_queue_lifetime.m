@@ -121,6 +121,31 @@ int main(void) { @autoreleasepool {
     release(); finish(&sync); CHECK(pixels(0, 255, 0, 0), "parked draw retains its original red program");
     submit(0, record(&target, &reused, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "later bind sees the reused green program object");
 
+    puts("CASE program object reused at the same address before submit");
+    P(nvnProgramFinalize)(&reused); init_program(&reused, red);
+    NVNcommandHandle h_red = record(&target, &reused, 0, 1, 0);
+    // Keep the first serial live (as a game that moves/reuses NVNprogram storage does) and overwrite the same address with green before either handle is submitted.
+    init_program(&reused, green);
+    NVNcommandHandle h_green = record(&target, &reused, 0, 1, BYTES);
+    NVNcommandHandle both[2] = {h_red, h_green};
+    P(nvnSyncInitialize)(&sync, &device);
+    P(nvnQueueSubmitCommands)(&queues[0], 2, both);
+    P(nvnQueueFenceSync)(&queues[0], &sync, NVN_SYNC_CONDITION_ALL_GPU_COMMANDS_COMPLETE, 0);
+    finish(&sync);
+    CHECK(pixels(0, 255, 0, 0) && pixels(BYTES, 0, 255, 0), "same-address program reuse before submit keeps both recordings' original programs");
+
+    puts("CASE program page unmapped between recording and submit");
+    size_t pg_sz = (size_t)getpagesize();
+    NVNprogram *mapped_prog = mmap(NULL, pg_sz, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    require(mapped_prog != MAP_FAILED, "mapped page allocated for NVNprogram");
+    init_program(mapped_prog, red);
+    uint64_t mapped_ser = ((prog_t *)mapped_prog)->serial;
+    NVNcommandHandle h_unmapped = record(&target, mapped_prog, 0, 1, 0);
+    require(munmap(mapped_prog, pg_sz) == 0, "NVNprogram page unmapped before submit");
+    submit(0, h_unmapped, &sync); finish(&sync);
+    CHECK(pixels(0, 255, 0, 0), "submitting a recording after unmapping NVNprogram draws without faulting");
+    { prog_t rel = {.serial = mapped_ser}; pthread_mutex_lock(&g_sub_mu); mtl_prog_release(&rel); pthread_mutex_unlock(&g_sub_mu); }
+
     puts("CASE bound program survives retiring its owning job");
     submit(0, record(&target, &stable_red, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 255, 0, 0), "job A binds and draws red");
     submit(1, record(&target, &stable_green, 0, 1, 0), &sync); finish(&sync); CHECK(pixels(0, 0, 255, 0), "another queue binds and draws green after job A retires");

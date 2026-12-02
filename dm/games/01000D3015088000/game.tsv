@@ -1,0 +1,38 @@
+# Mini Motorways 1.22 (v1703936), Nintendo SDK 19.3.14, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01000D3015088000
+program_id	01000D3015088000
+
+# ---- App ----
+name	Mini Motorways
+ipa	MiniMotorways.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1703936	1.22	main=145fc28ef4e0f8d5232b22f152234cd4	subsdk0=b94b22a35b112945c8a43e9c40a93821	sdk=871fb219c95d507fd5b45f667d51f9c1
+package	v1703936
+shader_versions	v1703936
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie. The NRR registers both NROs under Plugins/.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Sounds/48000/core.bytes
+zip_store	.assets:.bytes:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The startup check reached alias +4.26 GiB of 4.375 GiB.
+# A 1 GiB StandardAllocator reservation leaves room for Unity's regions in the compact layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# Match the game's near = 0 depth mode when prebuilding pipelines.
+depth_mode	zero
+shader_groups	/Data/=data /Plugins/=plugins /.nrr/=nrr
+shader_note	Mini Motorways shaders

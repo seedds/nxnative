@@ -1,0 +1,36 @@
+# Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World (1.1.0, SDK 19.3.7 Ounce, NVN2).
+
+# ---- Identity ----
+title_id	04004D300C5AE001
+program_id	04004D300C5AE001
+
+# ---- App ----
+name	Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World
+ipa	KirbyAndTheForgottenLandSwitch2Edition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+# The supplied NUP puts 1.1.0 in its base package.
+build	v0	1.1.0	main=395fc326c2e5b1651d937074f8cfd75d	subsdk0=411c90dfba759498adbff820f33b7a71	sdk=5e81e79381e8be36fe8bcf05ae18d6dd
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main subsdk0 sdk
+# The program's own RomFS is empty. It mounts its assets from add-on index 1.
+romfs_marker
+zip_store	.metallib
+
+# ---- Memory ----
+# Startup's 20, 10 and 5 GiB StandardAllocator regions reach alias +35.07 GiB.
+# Allow 36 GiB of alias space plus 640 MiB for the front, heap and stacks.
+mem_reserve	0x928000000
+mem_alias	0x900000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/=romfs
+shader_note	Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World shaders

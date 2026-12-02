@@ -24,7 +24,7 @@ static int checks, failed;
 enum { SLOT = 3, POOL = 64u << 10, AT = 0x1000, VPOOL = 1u << 20, RUN = 0x30000, READ = 0x50000 };
 static const char *kSource =
     "#include <metal_stdlib>\nusing namespace metal;\n"
-    "struct L { uint4 m[16]; };\n"
+    "struct L { uint4 m[48]; };\n"
     // the translator's comparison for storage slot 3: its words at u32 6 and 7 of the table
     "static bool inside(constant L &t, int idx) { return (uint(idx) + t.m[1].z) < t.m[1].w; }\n"
     "kernel void rd(device uint *buf [[buffer(0)]], constant L &t [[buffer(1)]], constant int &first [[buffer(2)]], device uint *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
@@ -39,6 +39,19 @@ static const char *kSource =
     "    int idx = idxs[i]; bool in = inside(t, idx); uint r;\n"
     "    if (in) r = atomic_fetch_add_explicit((device atomic_uint *)&buf[in ? idx : 0], 1u, memory_order_relaxed); else r = 0u;\n"
     "    out[i] = r;\n"
+    "}\n"
+    "kernel void sparse(device uint *buf [[buffer(0)]], constant L &t [[buffer(1)]], constant uint *idxs [[buffer(2)]], device uint2 *out [[buffer(3)]], uint i [[thread_position_in_grid]]) {\n"
+    "    uint idx = idxs[i]; bool in = inside(t, int(idx));\n"
+    "    uint4 b = t.m[19];\n"
+    "    device uint *word = in ? &buf[idx] : nullptr;\n"
+    "    if (!in && idx < b.w) {\n"
+    "        uint at = idx + b.z;\n"
+    "        ulong page = reinterpret_cast<device ulong *>(as_type<ulong>(b.xy))[at >> 10];\n"
+    "        if (page) word = reinterpret_cast<device uint *>(page) + (at & 1023);\n"
+    "    }\n"
+    "    if (!word) { out[i] = uint2(0); return; }\n"
+    "    uint old = *word; *word = old + 1;\n"
+    "    out[i] = uint2(old, atomic_fetch_add_explicit((device atomic_uint *)word, 2u, memory_order_relaxed));\n"
     "}\n";
 
 static id<MTLCommandQueue> g_q; static id<MTLLibrary> g_lib;
@@ -49,23 +62,32 @@ static id<MTLComputePipelineState> kernel_named(NSString *name) {
     return pso;
 }
 // The binding of an address as the replay makes it (encode_args, NVN_RB_SBUFQ): the buffer that holds it and the offset there, or none, with its length table
-typedef struct { id<MTLBuffer> buf; uint64_t off; id<MTLBuffer> table; uint32_t before, total; } binding;
-static binding bind_addr(uint64_t addr) {
+typedef struct { id<MTLBuffer> buf; uint64_t off; id<MTLBuffer> table, pages, later; uint32_t before, total; } binding;
+static binding bind_span(uint64_t addr, uint64_t size, uint64_t later) {
     binding b = {0}; void *mb; uint64_t mo, gpu;
-    uint32_t t[DMSH_SBLEN_SLOTS * 2]; memset(t, 0xEE, sizeof t);
-    nvn_rbind rb = {.kind = NVN_RB_SBUFQ, .sbx = SLOT + 1};
+    uint32_t t[DMSH_SBLEN_BYTES / sizeof(uint32_t)] = {0};
+    nvn_rbind rb = {.kind = size ? NVN_RB_SBUFP : NVN_RB_SBUFQ, .sbx = SLOT + 1};
     if (addr && mtl_gpu_addr(addr, 1, &mb, &mo, &gpu)) { b.buf = (__bridge id<MTLBuffer>)mb; b.off = mo; sblen_put(t, &rb, b.buf, mo); }
     else { b.buf = dummy_buf(); b.off = 0; sblen_put(t, &rb, nil, 0); }
     b.before = t[2 * SLOT]; b.total = t[2 * SLOT + 1];
+    if (sbuf_sparse(t, &rb, addr, size, (b.total - b.before) * 4ull)) {
+        uint32_t *words = t + 2 * DMSH_SBLEN_SLOTS + 4 * SLOT;
+        uint64_t address = words[0] | (uint64_t)words[1] << 32;
+        for (int i = 0; i < SBUF_MAPS; i++) if (g_sbuf_maps[i].pages.gpuAddress == address) b.pages = g_sbuf_maps[i].pages;
+    }
+    if (later && mtl_addr(later, 4, &mb, &mo)) b.later = (__bridge id<MTLBuffer>)mb;
     b.table = [g_dev newBufferWithBytes:t length:sizeof t options:MTLResourceStorageModeShared];
     return b;
 }
+static binding bind_addr(uint64_t addr) { return bind_span(addr, 0, 0); }
 static id<MTLBuffer> run_kernel(NSString *name, const binding *b, const void *arg, size_t arg_len, uint32_t n, size_t out_len) {
     id<MTLComputePipelineState> k = kernel_named(name); if (!k) return nil;
     id<MTLBuffer> out = out_len ? [g_dev newBufferWithLength:out_len options:MTLResourceStorageModeShared] : nil;
     id<MTLCommandBuffer> cmd = [g_q commandBuffer]; id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     [enc setComputePipelineState:k]; [enc setBuffer:b->buf offset:b->off atIndex:0]; [enc setBuffer:b->table offset:0 atIndex:1]; [enc setBytes:arg length:arg_len atIndex:2];
     if (out) [enc setBuffer:out offset:0 atIndex:3];
+    if (b->pages) [enc useResource:b->pages usage:MTLResourceUsageRead];
+    if (b->later) [enc useResource:b->later usage:MTLResourceUsageRead | MTLResourceUsageWrite];
     [enc dispatchThreads:MTLSizeMake(n, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     [enc endEncoding]; [cmd commit]; [cmd waitUntilCompleted];
     CHECK("kernel completed", cmd.status == MTLCommandBufferStatusCompleted);
@@ -134,6 +156,44 @@ int main(void) { @autoreleasepool {
             if (w >= 0 && w < RUN / 4) run_ok &= o[i] == ((const uint32_t *)(const void *)phys)[w]; else zeros &= o[i] == 0; }
         CHECK("the mapped run reads the physical pages", run_ok);
         CHECK("past the run, where nothing is mapped, every word reads 0, as on the console", zeros); }
+    // Fenyx's case: a storage buffer spans a gap and a later mapping.
+    enum { LATER = 0x80000 };
+    r.voff = LATER; r.poff = LATER;
+    CHECK("map a later run", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp, 1, (const NVNmappingRequest *)&r));
+    uint32_t *backing = (uint32_t *)(void *)phys;
+    binding span = bind_span(base, VPOOL, base + LATER);
+    CHECK("the page table covers the later run", span.pages && span.later);
+    CHECK("unchanged mappings reuse the page table", bind_span(base, VPOOL, base + LATER).pages == span.pages);
+    const uint32_t indices[] = {0, RUN / 4, LATER / 4, VPOOL / 4, UINT32_MAX};
+    uint32_t first = backing[0], later = backing[LATER / 4], gap = backing[RUN / 4];
+    id<MTLBuffer> result = run_kernel(@"sparse", &span, indices, sizeof indices, 5, 10 * 4);
+    const uint32_t *values = result.contents;
+    CHECK("loads, stores and atomics reach both runs", values && values[0] == first && values[1] == first + 1 && backing[0] == first + 3 &&
+          values[4] == later && values[5] == later + 1 && backing[LATER / 4] == later + 3);
+    CHECK("the hole and out-of-range words read zero and drop writes", values && values[2] == 0 && values[3] == 0 && values[6] == 0 && values[7] == 0 &&
+          values[8] == 0 && values[9] == 0 && backing[RUN / 4] == gap);
+    binding hole = bind_span(base + RUN, VPOOL - RUN, base + LATER);
+    CHECK("a binding can start in an unmapped page", !hole.total && hole.pages);
+    uint32_t from_hole = (LATER - RUN) / 4;
+    result = run_kernel(@"sparse", &hole, &from_hole, sizeof from_hole, 1, 8);
+    CHECK("a binding starting in a hole can reach a later mapping", result && ((uint32_t *)result.contents)[0] == later + 3);
+    r.phys = NULL;
+    CHECK("unmap the later run", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp, 1, (const NVNmappingRequest *)&r));
+    CHECK("the latest table excludes unmapped pages", !bind_span(base, VPOOL, base + LATER).pages);
+
+    if (getpagesize() > 0x1000) {
+        enum { PAGE_VIRTUAL = RUN + 0x1000, PAGE_PHYSICAL = RUN + 0x8000 };
+        map_req page = {.phys = (NVNmemoryPool *)&pp, .poff = PAGE_PHYSICAL, .voff = PAGE_VIRTUAL, .size = 0x1000};
+        CHECK("map a 4 KiB page without a native alias", h_nvnMemoryPoolMapVirtual((NVNmemoryPool *)&vp, 1, (const NVNmappingRequest *)&page) &&
+              !mtl_addr_known(base + PAGE_VIRTUAL, 4));
+        const p_bind_buf words = {.addr = base, .size = VPOOL};
+        mtl_sub_begin();
+        storage_initial_store(&words, (PAGE_VIRTUAL + 4) / 4, 0x12345678u);
+        storage_initial_store(&words, RUN / 4, 0xffffffffu);
+        mtl_sub_commit(); mtl_finish();
+        CHECK("the dispatch's initial store reaches the page-table mapping", backing[PAGE_PHYSICAL / 4 + 1] == 0x12345678u);
+        CHECK("the initial store to a hole changes nothing", backing[RUN / 4] == gap);
+    }
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&vp); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pp);
 
     // 3. An address in no pool: the dummy, nothing readable

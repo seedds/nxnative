@@ -1,0 +1,33 @@
+# Sega Mega Drive Classics 1.0.2, Unity 2017.4.4f1 IL2CPP, Nintendo SDK 4.5.0, NVN.
+
+# ---- Identity ----
+title_id	0100F7300B24E000
+program_id	0100F7300B24E000
+
+# ---- App ----
+name	Sega Mega Drive Classics
+ipa	SegaMegaDriveClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=60b7597943d57b4bafe980ddd721c008	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource, so virtual address memory is disabled.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Sega Mega Drive Classics shaders

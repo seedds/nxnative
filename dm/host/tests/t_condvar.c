@@ -13,7 +13,7 @@ uint32_t svc_thread_main_init(void);
 void (*dm_test_cv_after_release)(void);
 
 static _Atomic uint32_t g_mutex, g_key;            // mutex word, condition key (corresponding to one word of the SDK's InternalCriticalSection / InternalConditionVariable)
-static uint32_t g_wtag, g_rtag = 0x2002;
+static uint32_t g_wtag, g_rtag;                    // R's tag is a thread handle (CreateThread, never started): Horizon waits a signalled waiter only behind a thread its lock word names
 static _Atomic int g_rstate;                       // 0 not started 1 lock acquired 2 about to send 0x1D 3 done
 static pthread_mutex_t g_m = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_c = PTHREAD_COND_INITIALIZER;
 static int g_go, g_wdone; static int64_t g_wret = -1; static uint32_t g_wlock_after;
@@ -42,6 +42,7 @@ static void hook(void) {   // inside W's 0x1C, holding the host global lock G, l
 static void *waiter(void *a) {
     (void)a;
     g_wtag = svc_thread_main_init();
+    { uint64_t c[31] = {0, 0, 0, 0, 44, 0}; svc_thread(0x08, c); g_rtag = (uint32_t)c[1]; }   // before R runs: R starts on g_go, set in the hook
     uint32_t z = 0; atomic_compare_exchange_strong(&g_mutex, &z, g_wtag);                 // W holds the lock
     dm_test_cv_after_release = hook;
     uint64_t r[31] = {(uint64_t)&g_mutex, (uint64_t)&g_key, g_wtag, (uint64_t)-1};

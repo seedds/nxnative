@@ -15,6 +15,7 @@ Small synthetic contracts are labelled separately from hardware recordings."""
 import ast
 import collections
 import concurrent.futures
+from fractions import Fraction
 import gzip
 import importlib
 import json
@@ -44,20 +45,17 @@ KNOWN = {
     'hmma_16816_f32': 'HMMA.16816.F32: the f32 accumulator does not add the products as the tensor core does (about 1 ULP)',
     # the translator refuses these
     'fdiv_rn': 'FCHK (0x302) is not implemented; its slow path calls the CUDA driver',
-    'f2i_s64': 'F2I.S64 (0x311) is not implemented',
     'dadd': 'DADD (0x229) is not implemented', 'dmul': 'DMUL (0x228) is not implemented',
     'hmin2_nan': 'HMNMX2.NAN is not implemented', 'bmin2': 'HMNMX2.BF16_V2 is not implemented', 'bmax2_nan': '(as bmin2)',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
-    'imma_16832_s8': 'IMMA is not implemented', 'i2i_s8_sat': 'I2I .SAT is not implemented', 'i2i_u16_sat': '(as i2i_s8_sat)',
+    'imma_16832_s8': 'IMMA is not implemented',
     'iadd_sat': 'PLOP3 with .SIGN register sources (0x21f) is not implemented', 'isub_sat': '(as iadd_sat)',
-    'prmt': 'PRMT modes other than the index form (.F4E .B4E .RC8 .ECL .ECR .RC16) are not implemented',
-    'mufu_tanh': 'MUFU.TANH is not implemented', 'mufu_tanh_f16x2': '(as mufu_tanh)',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
 }
 # Ops that run Metal's own approximation (MUFU, and the divisions built on it): compared and reported, never failed
 APPROX = {'mufu_ex2', 'mufu_ex2_ftz', 'mufu_lg2', 'mufu_lg2_ftz', 'mufu_rcp', 'mufu_rcp_ftz', 'mufu_rsqrt', 'mufu_rsqrt_ftz', 'mufu_sqrt', 'mufu_sqrt_ftz', 'mufu_sin',
-          'mufu_cos', 'mufu_ex2_f16x2', 'fdiv_full', 'fdiv_approx',
+          'mufu_cos', 'mufu_ex2_f16x2', 'mufu_tanh', 'mufu_tanh_f16x2', 'fdiv_full', 'fdiv_approx',
           # HMMA with an f16 accumulator: one block of 8 rounded once (PR #1897) matches 99.97 %; the rest are 1-2 ULP where the sum nearly cancels
           'hmma_16816_f16', 'hmma_1688_f16'}
 
@@ -93,9 +91,13 @@ def load_fixture():
     doc['ops'].extend(minmax_boundaries(doc['ops']))
     doc['ops'].extend(directed_rounding_boundaries(doc['ops']))
     doc['ops'].extend(i2f64_boundaries(doc['ops']))
+    doc['ops'].extend(f2i64_boundaries(doc['ops']))
     doc['ops'].extend(f2fp_boundaries(doc['ops']))
     doc['ops'].extend(idp_constant_buffer_cases(doc['ops']))
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
+    doc['ops'].extend(mufu_tanh_cases(doc['ops']))
+    doc['ops'].extend(prmt_cases(doc['ops']))
+    doc['ops'].extend(i2i_cases(doc['ops']))
     return doc
 
 
@@ -366,6 +368,100 @@ def i2f64_boundaries(ops):
                        oracle='synthetic integer-to-binary32 contract', derived_from=template['name'])
 
 
+def f2i64_boundaries(ops):
+    """Exact 64-bit integer outputs for rounding modes, FTZ, NTZ, Abs/Neg, saturation, NaNs, and cbuf/imm forms."""
+    template = next(op for op in ops if op['name'] == 'f2i_s64')
+    ((offset, base_lo, base_hi),) = [
+        (i * 16, lo, hi) for i, (lo, hi) in enumerate(struct.iter_unpack('<QQ', template['program']))
+        if lo & 0xfff == 0x311
+    ]
+    inputs = [
+        0x00000000, 0x80000000, 0x00000001, 0x807fffff,
+        0x3e800000, 0xbe800000, 0x3f000000, 0xbf000000,
+        0x3f000001, 0xbf800000, 0x3fc00000, 0xbfc00000,
+        0x4b7fffff, 0xcb7fffff, 0x4b800000, 0x4f7fffff,
+        0x5a7fffff, 0x5b000000, 0x5e7fffff, 0xde7fffff,
+        0x5f000000, 0xdf000000, 0x5f7fffff, 0x5f800000,
+        0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc00000,
+    ]
+
+    def expected(bits, *, signed, mode, ftz=False, ntz=False, src_abs=False, src_neg=False):
+        if src_abs:
+            bits &= 0x7fffffff
+        if src_neg:
+            bits ^= 0x80000000
+        sign = (bits >> 31) & 1
+        e = (bits >> 23) & 0xff
+        m = bits & 0x7fffff
+        if e == 0xff:
+            if m != 0:
+                val = 0 if ntz else (1 << 63)
+            elif signed:
+                val = (1 << 63) if sign else ((1 << 63) - 1)
+            else:
+                val = 0 if sign else ((1 << 64) - 1)
+            return [val & 0xffffffff, (val >> 32) & 0xffffffff]
+        if e == 0:
+            x = Fraction(0) if (ftz or m == 0) else Fraction(-m if sign else m, 1 << 149)
+        else:
+            sig = m | 0x800000
+            exp = e - 150
+            mag = Fraction(sig << exp) if exp >= 0 else Fraction(sig, 1 << -exp)
+            x = -mag if sign else mag
+        if mode == 0:
+            q, r = divmod(x.numerator, x.denominator)
+            twice = 2 * r
+            iv = q + 1 if twice > x.denominator else q if twice < x.denominator else q + (q & 1)
+        elif mode == 1:
+            iv = x.numerator // x.denominator
+        elif mode == 2:
+            iv = -((-x.numerator) // x.denominator)
+        else:
+            iv = int(x)
+        lo_lim, hi_lim = (-(1 << 63), (1 << 63) - 1) if signed else (0, (1 << 64) - 1)
+        val = max(lo_lim, min(hi_lim, iv)) & 0xffffffffffffffff
+        return [val & 0xffffffff, (val >> 32) & 0xffffffff]
+
+    def emit(name, *, signed, mode, ftz=False, ntz=False, src_abs=False, src_neg=False, cbuf=None, imm=None):
+        program = bytearray(template['program'])
+        lo, hi = base_lo, base_hi
+        if imm is not None:
+            lo = (lo & 0xffffffff & ~(7 << 9)) | (4 << 9) | (imm << 32)
+        elif cbuf is not None:
+            bank, off, _ = cbuf
+            lo = (lo & 0xffffffff & ~(7 << 9)) | (5 << 9) | (bank << 54) | (off << 38)
+        if imm is None:
+            lo = (lo & ~(3 << 62)) | (int(src_abs) << 62) | (int(src_neg) << 63)
+        hi = (hi & ~((1 << 8) | (1 << 13) | (3 << 14) | (1 << 16))) | (int(signed) << 8) | (int(ntz) << 13) | (mode << 14) | (int(ftz) << 16)
+        struct.pack_into('<QQ', program, offset, lo, hi)
+        if imm is not None:
+            rows = [[0]]
+            outs = [expected(imm, signed=signed, mode=mode, ftz=ftz, ntz=ntz)]
+        elif cbuf is not None:
+            rows = [[0]]
+            outs = [expected(cbuf[2], signed=signed, mode=mode, ftz=ftz, ntz=ntz, src_abs=src_abs, src_neg=src_neg)]
+        else:
+            rows = [[b] for b in inputs]
+            outs = [expected(b, signed=signed, mode=mode, ftz=ftz, ntz=ntz, src_abs=src_abs, src_neg=src_neg) for b in inputs]
+        extra = {'cbuf': cbuf} if cbuf is not None else {}
+        return dict(template, name=name, program=bytes(program), cases=len(rows), rows_in=rows, rows_gpu=outs,
+                    exact_bits=True, oracle='synthetic binary32-to-64-bit-integer contract', derived_from=template['name'], **extra)
+
+    for signed, kind in ((True, 's64'), (False, 'u64')):
+        for mode, suffix in enumerate(('rn', 'rm', 'rp', 'rz')):
+            yield emit(f'f2i_{kind}_boundary_{suffix}', signed=signed, mode=mode)
+    yield emit('f2i_s64_ftz_rm', signed=True, mode=1, ftz=True)
+    yield emit('f2i_u64_ftz_rp', signed=False, mode=2, ftz=True)
+    yield emit('f2i_s64_ntz_rz', signed=True, mode=3, ntz=True)
+    yield emit('f2i_u64_ntz_rz', signed=False, mode=3, ntz=True)
+    yield emit('f2i_s64_abs_rz', signed=True, mode=3, src_abs=True)
+    yield emit('f2i_s64_neg_rm', signed=True, mode=1, src_neg=True)
+    yield emit('f2i_s64_abs_neg_rp', signed=True, mode=2, src_abs=True, src_neg=True)
+    yield emit('f2i_s64_cbuf', signed=True, mode=1, cbuf=(3, 20, 0xbfc00000))
+    yield emit('f2i_u64_cbuf', signed=False, mode=3, cbuf=(3, 20, 0x5f000000))
+    yield emit('f2i_s64_imm', signed=True, mode=0, imm=0xbfc00000)
+
+
 def f2fp_boundaries(ops):
     """Derived PACK_AB forms use exact packed outputs from the conversion contract."""
     by_name = {o['name']: o for o in ops}
@@ -491,6 +587,187 @@ def vabsdiff_cases(ops):
             row[1 if source == 'b' else 2] = value
         program = alu_cbuf_variant(template, 0x014, source, bank, offset, modifiers=signed_bit if signed else 0)
         yield case('cbuf_' + source, program, signed, resolved, cbuf=(bank, offset, value))
+
+
+def mufu_tanh_cases(ops):
+    """Exact special-value contracts for MUFU.TANH and MUFU.TANH.F16, since the recorded ops sit in APPROX."""
+    by_name = {op['name']: op for op in ops}
+    f32_pairs = [
+        (0x00000000, 0x00000000),   # +0 -> +0
+        (0x80000000, 0x80000000),   # -0 -> -0
+        (0x41800000, 0x3f800000),   # +16 -> +1
+        (0xc1800000, 0xbf800000),   # -16 -> -1
+        (0x7f800000, 0x3f800000),   # +inf -> +1
+        (0xff800000, 0xbf800000),   # -inf -> -1
+        (0x7fc00001, 0x7fffffff),   # NaN -> NaN (nan-bits allowed)
+        (0x38800000, 0x38800000),   # 2^-14 -> 2^-14
+    ]
+    yield dict(by_name['mufu_tanh'], name='mufu_tanh_specials', cases=len(f32_pairs),
+               rows_in=[[a] for a, _ in f32_pairs], rows_gpu=[[b] for _, b in f32_pairs],
+               derived_from='mufu_tanh', oracle='synthetic MUFU.TANH special-value contract')
+    f16_pairs = [
+        (0x80000000, 0x80000000),   # (+0, -0) -> (+0, -0)
+        (0x80010001, 0x80010001),   # (+subnormal, -subnormal) preserved without flush
+        (0x83ff03ff, 0x83ff03ff),   # (+/- largest f16 subnormal) preserved
+        (0xcc004c00, 0xbc003c00),   # (+16, -16) -> (+1, -1)
+        (0xfc007c00, 0xbc003c00),   # (+inf, -inf) -> (+1, -1)
+        (0x7e01fc00, 0x7fffbc00),   # (-inf, NaN) -> (-1, NaN)
+    ]
+    yield dict(by_name['mufu_tanh_f16x2'], name='mufu_tanh_f16x2_specials', cases=len(f16_pairs),
+               rows_in=[[a] for a, _ in f16_pairs], rows_gpu=[[b] for _, b in f16_pairs],
+               derived_from='mufu_tanh_f16x2', oracle='synthetic MUFU.TANH.F16 special-value contract')
+
+
+def prmt_cases(ops):
+    """Exercise Ampere PRMT/UPRMT modes 0..6 with constant selectors (high bits set), constant-buffer slots and uniform registers."""
+    template = next(op for op in ops if op['name'] == 'prmt')
+    rows = [[0x807f0180, 0x55aa00ff, 0xffffba98],
+            [0x03020100, 0x07060504, 0x80007651],
+            [0xdeadbeef, 0x12345678, 0xffff5412],
+            [0xff00807f, 0x7f8000ff, 0x8000fed3],
+            [0x00000000, 0xffffffff, 0xffff8880],
+            [0xffffffff, 0x00000000, 0xfffffff1],
+            [0x81828384, 0x71727374, 0x00000002],
+            [0x10203040, 0x90a0b0c0, 0x80000003]]
+
+    def expected(a, c, sel, mode):
+        src = struct.pack('<II', a, c)
+        s = sel & 3
+        if mode == 0:
+            picks = [(sel >> (4 * i)) & 15 for i in range(4)]
+        elif mode == 1:
+            picks = [s + i for i in range(4)]
+        elif mode == 2:
+            picks = [(s - i) & 7 for i in range(4)]
+        elif mode == 3:
+            picks = [s] * 4
+        elif mode == 4:
+            picks = [max(s, i) for i in range(4)]
+        elif mode == 5:
+            picks = [min(s, i) for i in range(4)]
+        else:
+            picks = [2 * (s & 1) + (i & 1) for i in range(4)]
+        return int.from_bytes(bytes((255 if src[k & 7] & 128 else 0) if k & 8 else src[k] for k in picks), 'little')
+
+    def expect_rows(resolved_fn):
+        return [[expected(*resolved_fn(row, mode), mode) for mode in range(7)] for row in rows]
+
+    def case(suffix, program, resolved_fn, **extra):
+        return dict(template, name='prmt_' + suffix, program=program, cases=len(rows), rows_in=rows,
+                    rows_gpu=expect_rows(resolved_fn), exact_bits=True, derived_from=template['name'],
+                    oracle='synthetic PRMT contract', **extra)
+
+    # Constant-selector folding across all seven modes and all four s = sel & 3 values (with high bits set).
+    for s, imm0 in enumerate((0xffffba98, 0xffff7654, 0xffff5410, 0xfffffedc)):
+        program = bytearray(template['program'])
+        for i in range(0, len(program), 16):
+            lo, hi = struct.unpack_from('<QQ', program, i)
+            if lo & 0x1ff == 0x016:
+                mode = (hi >> 8) & 7
+                imm = imm0 if mode == 0 else (0xfffffffc | s)
+                lo = (lo & 0xffffffff & ~(7 << 9)) | (4 << 9) | (imm << 32)
+                struct.pack_into('<QQ', program, i, lo, hi)
+        yield case(f'imm_s{s}', bytes(program), lambda row, mode, s=s, imm0=imm0: (row[0], row[1], imm0 if mode == 0 else (0xfffffffc | s)))
+
+    # Constant-buffer selector (form 5) and high-word (form 3) slots across all seven modes.
+    bank, offset = 3, 20
+    for source, value in (('b', 0x8000fed3), ('c', 0x55aa00ff)):
+        program = bytearray(template['program'])
+        form = 5 if source == 'b' else 3
+        for i in range(0, len(program), 16):
+            lo, hi = struct.unpack_from('<QQ', program, i)
+            if lo & 0x1ff == 0x016:
+                if source == 'c':
+                    hi = (hi & ~0xff) | ((lo >> 32) & 0xff)
+                lo = (lo & 0xffffffff & ~(7 << 9)) | (form << 9) | (bank << 54) | (offset << 38)
+                struct.pack_into('<QQ', program, i, lo, hi)
+        yield case('cbuf_' + source, bytes(program),
+                   (lambda row, _m, v=value: (row[0], row[1], v)) if source == 'b' else (lambda row, _m, v=value: (row[0], v, row[2])),
+                   cbuf=(bank, offset, value))
+
+    # Uniform datapath UPRMT (0x096) in both uniform-register (form 1) and immediate-selector (form 4) forms.
+    ctrl = 0x000fe20000000000 | (0x3f << 52)  # wait on all scoreboards (bits 116..121) so R2UR reads committed LDS values
+    for suffix, imm_s in (('uprmt', None), ('uprmt_imm', 2)):
+        out = bytearray()
+        seeded = False
+        for lo, hi in struct.iter_unpack('<QQ', template['program']):
+            if lo & 0x1ff == 0x016:
+                if not seeded:
+                    for urd, ra in ((4, 0), (5, 7), (6, 6)):
+                        out += struct.pack('<QQ', 0x73c2 | (urd << 16) | (ra << 24), ctrl)
+                    seeded = True
+                rd = (lo >> 16) & 0xff
+                mode = (hi >> 8) & 7
+                if imm_s is None:
+                    out += struct.pack('<QQ', 0x7296 | (10 << 16) | (4 << 24) | (6 << 32), ctrl | 5 | (mode << 8))
+                else:
+                    imm = 0xffffba98 if mode == 0 else (0xfffffffc | imm_s)
+                    out += struct.pack('<QQ', 0x7896 | (10 << 16) | (4 << 24) | (imm << 32), ctrl | 5 | (mode << 8))
+                out += struct.pack('<QQ', 0x7c02 | (rd << 16) | (10 << 32), ctrl)
+            else:
+                out += struct.pack('<QQ', lo, hi)
+        yield case(suffix, bytes(out),
+                   (lambda row, _m: (row[0], row[1], row[2])) if imm_s is None
+                   else (lambda row, mode, s=imm_s: (row[0], row[1], 0xffffba98 if mode == 0 else (0xfffffffc | s))))
+
+
+def i2i_cases(ops):
+    """Exercise I2I.<dst>.S32.SAT directly without the fixture's post-masking PRMT/LOP3 across all four
+    destinations (U8, S8, U16, S16) and all supported B-slot operand forms (Reg, Imm, Cbuf, UReg)."""
+    template = next(op for op in ops if op['name'] == 'i2i_s8_sat')
+    edges = [0x80000000, -65536, -32769, -32768, -32767, -256, -129, -128, -127, -1,
+             0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 0x7fffffff]
+    rows = [[v & 0xffffffff] for v in edges]
+    limits = ((0, 'u8', 0, 255), (1, 's8', -128, 127), (2, 'u16', 0, 65535), (3, 's16', -32768, 32767))
+    nop = struct.pack('<QQ', 0x0000000000007918, 0x000fe20000000000)
+
+    def clamp_s32(v, lo_v, hi_v):
+        s = struct.unpack('<i', struct.pack('<I', v & 0xffffffff))[0]
+        return max(lo_v, min(hi_v, s)) & 0xffffffff
+
+    def build_unmasked(dst, *, form=1, imm=0, bank=0, offset=0, ureg=False):
+        out = bytearray()
+        for lo, hi in struct.iter_unpack('<QQ', template['program']):
+            if lo & 0x1ff == 0x038:
+                hi = (hi & ~(3 << 12)) | (dst << 12)
+                base_lo = (lo & 0xffffffff & ~(7 << 9) & ~(0xff << 16)) | (7 << 16)
+                if ureg:
+                    # Wait on all scoreboards (bits 116..121) so R2UR reads the committed LDS value from R2.
+                    out += struct.pack('<QQ', 0x73c2 | (4 << 16) | (2 << 24), 0x000fe20000000000 | (0x3f << 52))
+                    out += struct.pack('<QQ', base_lo | (6 << 9) | (4 << 32), hi)
+                elif form == 4:
+                    out += struct.pack('<QQ', base_lo | (4 << 9) | ((imm & 0xffffffff) << 32), hi)
+                elif form == 5:
+                    out += struct.pack('<QQ', base_lo | (5 << 9) | (bank << 54) | (offset << 38), hi)
+                else:
+                    out += struct.pack('<QQ', (lo & ~(0xff << 16)) | (7 << 16), hi)
+            elif lo & 0x1ff == 0x016:
+                out += nop
+            else:
+                out += struct.pack('<QQ', lo, hi)
+        return bytes(out)
+
+    def case(suffix, program, expected_rows, **extra):
+        return dict(template, name='i2i_' + suffix, program=program, cases=len(rows), rows_in=rows,
+                    rows_gpu=expected_rows, exact_bits=True, derived_from=template['name'],
+                    oracle='synthetic I2I.SAT contract', **extra)
+
+    # All four destination types, unmasked: checks clamped values and raw 32-bit upper bits (zero/sign extension).
+    for dst, tag, lo_v, hi_v in limits:
+        yield case(f'{tag}_unmasked', build_unmasked(dst), [[clamp_s32(r[0], lo_v, hi_v)] for r in rows])
+
+    # Form 4 (immediate) with negative immediates whose top bits 60..63 are set (must not be rejected as modifiers).
+    for dst, tag, lo_v, hi_v, imm in ((0, 'u8', 0, 255, -1000), (1, 's8', -128, 127, -1000), (3, 's16', -32768, 32767, 70000)):
+        yield case(f'{tag}_imm', build_unmasked(dst, form=4, imm=imm), [[clamp_s32(imm, lo_v, hi_v)]] * len(rows))
+
+    # Form 5 (constant buffer) at c[3][5] with negative and positive out-of-range values.
+    bank, offset = 3, 20
+    for dst, tag, lo_v, hi_v, val in ((2, 'u16', 0, 65535, 0xfffffe00), (3, 's16', -32768, 32767, 0x00012345)):
+        yield case(f'{tag}_cbuf', build_unmasked(dst, form=5, bank=bank, offset=offset),
+                   [[clamp_s32(val, lo_v, hi_v)]] * len(rows), cbuf=(bank, offset, val))
+
+    # Form 6 (uniform register) across all 21 edge inputs.
+    yield case('s16_ureg', build_unmasked(3, ureg=True), [[clamp_s32(r[0], -32768, 32767)] for r in rows])
 
 
 def chain_rewrites():

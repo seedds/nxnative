@@ -1,0 +1,36 @@
+# Vampire Survivors 1.14.111 (v1572864), Nintendo SDK 19.3.13, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010089A0197E4000
+program_id	010089A0197E4000
+
+# ---- App ----
+name	Vampire Survivors
+ipa	VampireSurvivors.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1572864	1.14.111	main=9c87379a80c47c5f24693bac79926ca5	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+package	v1572864
+shader_versions	v1572864
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.bundle:.dat:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity maps its memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero. Prebuild uses the same vertex entry as live draws.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Vampire Survivors shaders

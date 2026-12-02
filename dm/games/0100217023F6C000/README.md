@@ -40,7 +40,7 @@ On the Mac: the language list, the title screen, the opening story and the first
 General host changes first needed here; each applies to every game on the same SDK or path:
 
 - **Resolved: ZBIC modules** (NSO flag bit 7, system 22.0.0 on): `main` could not be read at all: [ZBIC-compressed NSO segments](../../../docs/reference/packing.md#zbic-compressed-nso-segments).
-- **Resolved: the thread ID at ThreadLocalRegion+0x110** (SDK 22): an `nn::diag` abort with `Result 0` at the first heap lock, in `main`'s static initialisers: [The thread ID at ThreadLocalRegion+0x110 (SDK 22)](../../../docs/reference/threads.md#the-thread-id-at-threadlocalregion0x110-sdk-22).
+- **Resolved: the thread handle at ThreadLocalRegion+0x110** (SDK 22): an `nn::diag` abort with `Result 0` at the first heap lock, in `main`'s static initialisers: [The thread handle at ThreadLocalRegion+0x110 (SDK 22)](../../../docs/reference/threads.md#the-thread-handle-at-threadlocalregion0x110-sdk-22).
 - **Resolved: `clock_gettime(CLOCK_MONOTONIC)`** (SDK 22): an uncaught `std::system_error` from `std::chrono::steady_clock::now()`: [`clock_gettime` is `nn::time`'s steady clock (SDK 22)](../../../docs/reference/services.md#clock_gettime-is-nntimes-steady-clock-sdk-22).
 - **SDK aborts with a message** (`nn::diag::detail::VAbortImpl`) log their format before the abort, which is how the `system_error` above was named: [`clock_gettime` is `nn::time`'s steady clock (SDK 22)](../../../docs/reference/services.md#clock_gettime-is-nntimes-steady-clock-sdk-22).
 - **Resolved: no audio**, `OpenAudioOut` without a release event (SDK 22): [`OpenAudioOut` without a release event (SDK 22)](../../../docs/reference/audio.md#openaudioout-without-a-release-event-sdk-22).

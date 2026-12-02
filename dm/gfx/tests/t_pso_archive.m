@@ -268,6 +268,30 @@ static void compute_pipelines(void) {
         EXPECT(quit ? "queued capture, quit: written" : "queued capture, flush: written", files + 1, archive_files(@(kdir)).count);
         EXPECT(quit ? "queued capture, quit: nothing left" : "queued capture, flush: nothing left", 0, g_arch_new);
     }
+    // prebuild tool direct capture: captures on the calling thread without dev_cps or arch_harvest_q, and writes to the archive
+    {
+        NSString *st = [src stringByReplacingOccurrencesOfString:@"void k(" withString:@"void kt("];
+        id<MTLLibrary> lt = [g_dev newLibraryWithSource:st options:nil error:&err];
+        id<MTLFunction> ft = fn4_note([lt newFunctionWithName:@"kt"], lt, @"kt", nil);
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+        dispatch_async(arch_harvest_q(), ^{ dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); });
+        EXPECT("compute tool direct: harvest queue held", 0, dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        int saved_tool = g_pre_tool; g_pre_tool = 1; arch_pkg_reset();
+        built = g_cps_built; pending = g_arch_new;
+        id<MTLComputePipelineState> pt = cps_new(ft, &err);
+        EXPECT("compute tool direct: a pipeline", 1, pt != nil);
+        EXPECT("compute tool direct: counted as built", built + 1, g_cps_built);
+        EXPECT("compute tool direct: captured without arch_harvest_q", pending + 1, g_arch_new);
+        EXPECT("compute tool direct: its dispatch writes", 1, run_kernel(pt));
+        dispatch_semaphore_signal(release);
+        arch_flush_wait();
+        g_pre_tool = saved_tool; arch_pkg_reset();
+        NSArray<NSString *> *after = [archive_files(@(kdir)) sortedArrayUsingSelector:@selector(compare:)];
+        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(kdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        g_arch4 = fa ? @[fa] : @[];
+        built = g_cps_built; run = g_cps_run;
+        EXPECT("compute tool direct: archived pipeline serves next start", 1, cps_new(ft, &err) != nil && g_cps_run == run + 1 && g_cps_built == built);
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(kdir) error:nil]; g_arch_dir = saved; g_arch4 = @[];
 }
 // Draws mesh pipeline ps (one triangle over the target) into a 4x4 RGBA8 target cleared to red: 1 when the centre pixel is the fragment's colour, or red with no fragment
@@ -370,6 +394,28 @@ static void mesh_pipelines(void) {
     dispatch_sync(arch_harvest_q(), ^{});
     EXPECT("mesh without a descriptor: not captured", pending, g_arch_new);
     EXPECT("mesh without a descriptor: its draw writes", 1, mesh_draw_ok(up, 1));
+    // prebuild tool direct capture: captures on the calling thread without dev_mps or arch_harvest_q, and writes to the archive
+    {
+        pso_key kt = k; kt.cfmt[0] = MTLPixelFormatRGBA16Float;
+        dispatch_semaphore_t entered = dispatch_semaphore_create(0), release = dispatch_semaphore_create(0);
+        dispatch_async(arch_harvest_q(), ^{ dispatch_semaphore_signal(entered); dispatch_semaphore_wait(release, DISPATCH_TIME_FOREVER); });
+        EXPECT("mesh tool direct: harvest queue held", 0, dispatch_semaphore_wait(entered, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)));
+        int saved_tool = g_pre_tool; g_pre_tool = 1; arch_pkg_reset();
+        built = g_mtk_built; pending = g_arch_new;
+        id<MTLRenderPipelineState> pt = mtk_build(&kt, nil, ms, fs, &err, NULL);
+        EXPECT("mesh tool direct: a pipeline", 1, pt != nil && pt.maxTotalThreadgroupsPerMeshGrid > 0);
+        EXPECT("mesh tool direct: counted as built", built + 1, g_mtk_built);
+        EXPECT("mesh tool direct: captured without arch_harvest_q", pending + 1, g_arch_new);
+        dispatch_semaphore_signal(release);
+        arch_flush_wait();
+        g_pre_tool = saved_tool; arch_pkg_reset();
+        NSArray<NSString *> *after = [archive_files(@(mdir)) sortedArrayUsingSelector:@selector(compare:)];
+        id<MTL4Archive> fa = after.count ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(mdir) stringByAppendingPathComponent:after.lastObject]] error:&err] : nil;
+        g_arch4 = @[]; g_arch4p = fa ? @[fa] : @[];
+        built = g_mtk_built; arch = g_mtk_arch; int hit = 0;
+        id<MTLRenderPipelineState> qt = mtk_build(&kt, nil, ms, fs, &err, &hit);
+        EXPECT("mesh tool direct: archived pipeline serves next start", 1, qt != nil && hit && g_mtk_arch == arch + 1 && g_mtk_built == built);
+    }
     [NSFileManager.defaultManager removeItemAtPath:@(mdir) error:nil]; g_arch_dir = saved; g_arch4 = @[]; g_arch4p = @[];
 }
 // Notes whether the compaction marker exists while the serializer writes (issue #342: a flush that does not return leaves it)
@@ -783,24 +829,40 @@ static void repeated_archive_miss(void) {
     nvn_hm_clear(&g_pbase_miss, hm_rel);
 }
 
-// An app's folder of Metal's build folders (ga_claim): a start with no other copy running lists the earlier runs' folders; a copy started beside it lists none; and once the first
-// exits, a third start still lists none while the second runs, whose folders are live. Each claim opens the lock anew, and flock locks of separate opens conflict as between processes
-static void app_folder_claim(void) {
-    EXPECT("app folder: a host without a bundle shares Metal's folder", 0, ga_own());
-    EXPECT("app folder: Metal's folder", 1, [ga_dir() hasSuffix:@"/com.apple.gpuarchiver"]);
-    NSString *dir = [@(archive_cache_root) stringByAppendingPathComponent:@"org.nxnative.test/com.apple.gpuarchiver"];
-    for (NSString *n in @[@"gpuarchiver-aaaaaa", @"gpuarchiver-bbbbbb"]) [NSFileManager.defaultManager createDirectoryAtPath:[dir stringByAppendingPathComponent:n] withIntermediateDirectories:YES attributes:nil error:nil];
-    [@"x" writeToFile:[dir stringByAppendingPathComponent:@"other"] atomically:NO encoding:NSUTF8StringEncoding error:nil];
-    int a, b, c, d;
-    NSSet<NSString *> *got = ga_claim(dir, &a), *want = [NSSet setWithObjects:@"gpuarchiver-aaaaaa", @"gpuarchiver-bbbbbb", nil];
-    EXPECT("app folder: the first copy lists the earlier runs' folders", 1, a >= 0 && [got isEqualToSet:want]);
-    EXPECT("app folder: a second copy lists none", 1, ga_claim(dir, &b) == nil && b >= 0);
-    close(a);   // the first copy quits
-    EXPECT("app folder: a third copy lists none while the second runs", 1, ga_claim(dir, &c) == nil && c >= 0);
-    close(b); close(c);
-    EXPECT("app folder: with no copy running, a start lists them again", 2, ga_claim(dir, &d).count);
-    close(d);
-    EXPECT("app folder: no folder, no lock", 1, ga_claim(nil, &d) == nil && d < 0);
+// A write's wait for a plain compile still running (ser_begin): in play it gives up after g_ser_wait_ms and drops its period; in the prebuild tool it waits past
+// play's bound up to g_ser_tool_wait_ms, while remaining bounded if a compile hangs (#294).
+static int plain_left_after(int tool, uint64_t compile_ms, uint64_t *waited_ms) {
+    g_pre_tool = tool; plain_compile_begin();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)compile_ms * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ plain_compile_end(); });
+    uint64_t t0 = now_ns(); int plain = ser_begin(); ser_end(); *waited_ms = (now_ns() - t0) / 1000000;
+    pthread_mutex_lock(&g_ser_mu); while (g_ser_compiles) { pthread_mutex_unlock(&g_ser_mu); usleep(10000); pthread_mutex_lock(&g_ser_mu); } pthread_mutex_unlock(&g_ser_mu);
+    g_pre_tool = 0; return plain;
+}
+static void tool_write_waits_for_compiles(void) {
+    EXPECT("ser_begin defaults: play 2 s, tool 120 s", 1, g_ser_wait_ms == SER_WAIT_MS && g_ser_tool_wait_ms == SER_TOOL_WAIT_MS);
+    int saved_play = g_ser_wait_ms, saved_tool = g_ser_tool_wait_ms;
+    g_ser_wait_ms = 120; g_ser_tool_wait_ms = 450;
+    uint64_t ms = 0;
+    EXPECT("in play a write leaves a plain compile running past g_ser_wait_ms unresolved", 1, plain_left_after(0, 260, &ms));
+    EXPECT("in play the write gave up near g_ser_wait_ms", 1, ms >= 90 && ms < 240);
+    EXPECT("the prebuild tool's write waits past play's bound for that compile", 0, plain_left_after(1, 260, &ms));
+    EXPECT("tool waited until the compile returned", 1, ms >= 220 && ms < 430);
+    EXPECT("the prebuild tool's write still gives up past g_ser_tool_wait_ms", 1, plain_left_after(1, 620, &ms));
+    EXPECT("tool gave up near g_ser_tool_wait_ms", 1, ms >= 400 && ms < 600);
+    // fn_claim in g_pre_tool uses g_ser_tool_wait_ms rather than play's 2 s bound so concurrent workers sharing a slow shader capture instead of falling back to plain compiles
+    int saved_fn = g_fn_wait_ms; g_fn_wait_ms = 120;
+    const uint64_t fk = 0xfeedfaceULL;
+    for (int tool = 0; tool < 2; tool++) {
+        g_pre_tool = tool;
+        EXPECT("fn_wait: holder claimed", 1, fn_claim(&fk, 1, 0));
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 240 * NSEC_PER_MSEC), dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{ uint64_t k = fk; fn_release(&k, 1); });
+        int got = fn_claim(&fk, 1, fn_wait_ms());
+        EXPECT(tool ? "fn_wait: tool waits past play's bound" : "fn_wait: play gives up at g_fn_wait_ms", tool, got);
+        if (got) fn_release(&fk, 1);
+        pthread_mutex_lock(&g_fn_mu); while (fn_busy(&fk, 1)) { pthread_mutex_unlock(&g_fn_mu); usleep(10000); pthread_mutex_lock(&g_fn_mu); } pthread_mutex_unlock(&g_fn_mu);
+    }
+    g_pre_tool = 0; g_fn_wait_ms = saved_fn;
+    g_ser_wait_ms = saved_play; g_ser_tool_wait_ms = saved_tool;
 }
 
 // Injects per-stride compile failures across both the current compiler and fresh compilers created by ep_new().
@@ -1144,7 +1206,132 @@ static void bundle_recovery_compute(void) {
     [NSFileManager.defaultManager removeItemAtPath:@(bdir) error:nil];
 }
 
+@interface BatchProbeSerializer : NSObject {
+@public
+    id<MTL4PipelineDataSetSerializer> ser;
+    _Atomic int *active, *peak, *calls, *bad_gate;
+} @end
+@implementation BatchProbeSerializer
+- (id)forwardingTargetForSelector:(SEL)selector { return ser; }
+- (BOOL)serializeAsArchiveAndFlushToURL:(NSURL *)url error:(NSError **)error {
+    atomic_fetch_add(calls, 1);
+    pthread_mutex_lock(&g_ser_mu);
+    int bad = g_ser_compiles != 0 || g_ser_want < 1;
+    pthread_mutex_unlock(&g_ser_mu);
+    if (bad) atomic_fetch_add(bad_gate, 1);
+    int cur = atomic_fetch_add(active, 1) + 1;
+    int prev = atomic_load(peak);
+    while (cur > prev && !atomic_compare_exchange_weak(peak, &prev, cur)) {}
+    usleep(40000);
+    BOOL ok = [ser serializeAsArchiveAndFlushToURL:url error:error];
+    atomic_fetch_sub(active, 1);
+    return ok;
+}
+@end
+
+static void batch_wave(void) {
+    char bdir[] = "/tmp/t_pso_wave.XXXXXX"; if (!mkdtemp(bdir)) abort();
+    arch_flush_wait();
+    NSString *saved_dir = g_arch_dir;
+    int saved_max = g_arch_period_max, saved_batch = g_arch_ser_batch;
+    g_arch_dir = @(bdir); g_arch_period_max = 2; g_arch_ser_batch = 3;
+    nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[]; g_arch4p = @[];
+
+    _Atomic int ser_active = 0, ser_peak = 0, ser_calls = 0, bad_gate = 0;
+    NSMutableArray<MTLRenderPipelineDescriptor *> *built = [NSMutableArray array];
+    NSError *err = nil;
+    arch_batch_begin();
+    for (int i = 0; i < 6; i++) {
+        // Wrap each new period's serializer before it rolls over to observe concurrent wave serialization and ser_begin exclusion.
+        if (i % 2 == 0 && ![(id)g_ep->ser isKindOfClass:BatchProbeSerializer.class]) {
+            BatchProbeSerializer *p = [BatchProbeSerializer new];
+            p->ser = g_ep->ser; p->active = &ser_active; p->peak = &ser_peak; p->calls = &ser_calls; p->bad_gate = &bad_gate;
+            g_ep->ser = (id<MTL4PipelineDataSetSerializer>)p;
+        }
+        MTLRenderPipelineDescriptor *cd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
+        cd.vertexDescriptor.layouts[16].stride = 16 * (i + 300);
+        EXPECT("wave: pipeline built", 1, pso_build(cd, 0, &err) != nil);
+        [built addObject:cd];
+        if (i == 3) {
+            __block NSUInteger queued = 0; __block int comps_live = 0;
+            dispatch_sync(g_arch_q, ^{
+                queued = g_arch_batch.count;
+                for (ArchEpoch *e in g_arch_batch) if (e->comp != nil) comps_live++;
+            });
+            EXPECT("wave: two full periods parked before reaching batch limit 3", 2, queued);
+            EXPECT("wave: parked periods released their compilers", 0, comps_live);
+            EXPECT("wave: no files written before wave fills", 0, archive_files(@(bdir)).count);
+            uint64_t gen0 = atomic_load(&g_arch_flush_gen);
+            dispatch_sync(g_arch_q, ^{
+                (void)arch_hand_over(nil, ARCH_FLUSH_TIMER);
+                queued = g_arch_batch.count;
+            });
+            EXPECT("wave: archive timer does not drain parked batch periods", 2, queued);
+            EXPECT("wave: archive timer does not bump flush generation", gen0, atomic_load(&g_arch_flush_gen));
+            EXPECT("wave: archive timer writes no partial files mid-wave", 0, archive_files(@(bdir)).count);
+        }
+    }
+    dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+    EXPECT("wave: third full period flushed all 3 files", 3, archive_files(@(bdir)).count);
+    EXPECT("wave: serializer invoked for all 3 periods", 3, atomic_load(&ser_calls));
+    EXPECT("wave: serializers ran concurrently inside one wave", 1, atomic_load(&ser_peak) >= 2);
+    EXPECT("wave: ser_begin held with zero compiles active", 0, atomic_load(&bad_gate));
+    EXPECT("wave: unwritten count drained", 0, atomic_load(&g_arch_new));
+
+    // Partial wave (1 full parked period + 1 partial period in g_ep) drains cleanly on arch_batch_end + arch_flush_wait.
+    for (int i = 6; i < 9; i++) {
+        MTLRenderPipelineDescriptor *cd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
+        cd.vertexDescriptor.layouts[16].stride = 16 * (i + 300);
+        EXPECT("wave tail: pipeline built", 1, pso_build(cd, 0, &err) != nil);
+        [built addObject:cd];
+    }
+    arch_batch_end();
+    arch_flush_wait();
+    NSArray<NSString *> *names = [archive_files(@(bdir)) sortedArrayUsingSelector:@selector(compare:)];
+    EXPECT("wave tail: all 5 period files written", 5, names.count);
+    EXPECT("wave tail: unwritten count drained", 0, atomic_load(&g_arch_new));
+
+    // Every base from the parallel wave is usable through Metal's archive open.
+    NSMutableArray<id<MTL4Archive>> *opened = [NSMutableArray array];
+    for (NSString *n in names) {
+        id<MTL4Archive> a = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:[@(bdir) stringByAppendingPathComponent:n]] error:&err];
+        if (a) [opened addObject:a];
+    }
+    EXPECT("wave verify: all 5 archives opened", 5, opened.count);
+    nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = opened;
+    int found = 0;
+    for (MTLRenderPipelineDescriptor *cd in built) if (pso_build_ex(cd, 0, &err, 0) != nil) found++;
+    EXPECT("wave verify: all 9 bases found in archives with compile=0", 9, found);
+
+    // Compiler death discards any already-parked period in the batch instead of publishing it.
+    char ddir[] = "/tmp/t_pso_wdeath.XXXXXX"; if (!mkdtemp(ddir)) abort();
+    g_arch_dir = @(ddir); nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[];
+    uint64_t disc0 = atomic_load(&g_arch_discarded);
+    arch_batch_begin();
+    for (int i = 0; i < 2; i++) {
+        MTLRenderPipelineDescriptor *cd = desc(MTLPixelFormatRGBA8Unorm, 0, MTLPixelFormatRGBA8Unorm, MTLColorWriteMaskAll, 1);
+        cd.vertexDescriptor.layouts[16].stride = 16 * (i + 340);
+        EXPECT("wave death: pipeline built", 1, pso_build(cd, 0, &err) != nil);
+    }
+    arch_died([NSError errorWithDomain:@"AGX" code:2 userInfo:@{NSLocalizedDescriptionKey: @"XPC_ERROR_CONNECTION_INTERRUPTED"}]);
+    arch_batch_end();
+    arch_flush_wait();
+    EXPECT("wave death: parked period discarded, no archive written", 0, archive_files(@(ddir)).count);
+    EXPECT("wave death: discard counted", 1, atomic_load(&g_arch_discarded) > disc0);
+    EXPECT("wave death: unwritten count drained", 0, atomic_load(&g_arch_new));
+
+    nvn_hm_clear(&g_pbase, hm_rel); g_arch4 = @[]; g_arch4p = @[];
+    g_arch_dir = saved_dir; g_arch_period_max = saved_max; g_arch_ser_batch = saved_batch;
+    [NSFileManager.defaultManager removeItemAtPath:@(bdir) error:nil];
+    [NSFileManager.defaultManager removeItemAtPath:@(ddir) error:nil];
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
+    if (argc == 2 && !strcmp(argv[1], "--cache-only")) {
+        NSString *bin = [NSBundle.mainBundle.executablePath.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"t_gpuarchiver"];
+        execl(bin.fileSystemRepresentation, "t_gpuarchiver", (char *)NULL);
+        perror("t_gpuarchiver"); return 1;
+    }
     if (!mkdtemp(archive_cache_root)) abort();
     atexit(archive_cache_cleanup);
     NSString *cache_path = [@(archive_cache_root) stringByAppendingPathComponent:@"com.apple.gpuarchiver"];
@@ -1194,6 +1381,11 @@ int main(int argc, char **argv) { @autoreleasepool {
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive compiler death: %d checks, %d failed\n", checks, failed); return failed != 0;
     }
+    if (argc == 2 && !strcmp(argv[1], "--batch-wave")) {
+        pso4_init(); batch_wave();
+        [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
+        printf("t_pso_archive batch wave: %d checks, %d failed\n", checks, failed); return failed != 0;
+    }
     if (argc == 2 && !strcmp(argv[1], "--active-flush")) {
         pso4_init();
         test_archive_timer = 1;
@@ -1239,6 +1431,28 @@ int main(int argc, char **argv) { @autoreleasepool {
         fire_archive_timer();
         dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
         EXPECT("headless timer wrote the capture", 4, archive_files(@(dir)).count);
+        g_pre_tool = 1;   // the prebuild tool: a file per full period and the rest at a pass's end, never one per timer
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("tool: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
+        fire_archive_timer();
+        dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+        EXPECT("tool: the timer writes nothing", 4, archive_files(@(dir)).count);
+        EXPECT("tool: the capture waits for the pass's end", 1, atomic_load(&g_arch_new));
+        arch_flush_wait();
+        EXPECT("tool: the pass's end writes it", 5, archive_files(@(dir)).count);
+        g_pre_tool = 0;
+        arch_batch_begin();   // bulk prepare / prebuild wave: timer writes nothing and does not bump g_arch_flush_gen
+        uint64_t gen0 = atomic_load(&g_arch_flush_gen);
+        cd.vertexDescriptor.layouts[16].stride += 16;
+        EXPECT("batching: capture before the timer", 1, pso_build(cd, 0, &err) != nil && atomic_load(&g_arch_new) == 1);
+        fire_archive_timer();
+        dispatch_group_wait(g_arch_pending, DISPATCH_TIME_FOREVER);
+        EXPECT("batching: the timer writes nothing", 5, archive_files(@(dir)).count);
+        EXPECT("batching: flush generation unchanged", gen0, atomic_load(&g_arch_flush_gen));
+        EXPECT("batching: the capture stays pending", 1, atomic_load(&g_arch_new));
+        arch_batch_end();
+        arch_flush_wait();
+        EXPECT("batching: pass end writes it", 6, archive_files(@(dir)).count);
         [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
         printf("t_pso_archive active flush: %d checks, %d failed\n", checks, failed);
         return failed != 0;
@@ -1757,6 +1971,8 @@ int main(int argc, char **argv) { @autoreleasepool {
     crashed_flush_race(0);
     crashed_flush_race(1);
     compiler_death_notifications();
+    tool_write_waits_for_compiles();
+    batch_wave();
     // key normalization
     pso_key k; memset(&k, 0, sizeof k); k.blend_en = 0x5; k.dfmt = MTLPixelFormatDepth32Float; k.sfmt = MTLPixelFormatStencil8;
     for (int i = 0; i < 8; i++) { k.cfmt[i] = MTLPixelFormatRGBA8Unorm; k.blend[i].src_rgb = 5; k.blend[i].dst_rgb = 6; }   // every target present: only the blend rule acts
@@ -1816,7 +2032,6 @@ int main(int argc, char **argv) { @autoreleasepool {
     repeated_archive_miss();
     spec_desc_ownership();
     capture_preserves_foreign_folder();
-    app_folder_claim();
     [NSFileManager.defaultManager removeItemAtPath:@(dir) error:nil];
     printf("t_pso_archive: %d checks, %d failed\n", checks, failed);
     return failed != 0;

@@ -31,17 +31,6 @@ static inline CGRect dm_aspect_fit(CGRect b, CGFloat aspect) {
     return CGRectMake(floor(CGRectGetMidX(b) - w / 2), floor(CGRectGetMidY(b) - h / 2), w, h);
 }
 
-// Picture "Fill" (DM_PICTURE_FIT=fill, a launcher and in-game menu setting): the smallest centered rectangle of the picture's shape that covers b. The game's picture keeps
-// its shape, so what lies outside b is cropped, never stretched. Not rounded, so it covers b exactly.
-static inline CGRect dm_aspect_fill(CGRect b, CGFloat aspect) {
-    CGFloat w = b.size.width, h = b.size.height;
-    if (w <= 0 || h <= 0 || aspect <= 0) return CGRectZero;
-    if (w / h > aspect) h = w / aspect; else w = h * aspect;
-    return CGRectMake(CGRectGetMidX(b) - w / 2, CGRectGetMidY(b) - h / 2, w, h);
-}
-
-static inline BOOL dm_picture_fill(const char *_Nullable value) { return value && !strcmp(value, "fill"); }   // DM_PICTURE_FIT: fit (default) or fill
-
 static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
     if (CGRectIsNull(division) || division.size.width <= division.size.height) return CGRectNull;
     // Preserve zero-height inactive folds and clip regions during display handoff.
@@ -74,15 +63,7 @@ static inline DmLayout dm_layout(CGRect b, UIEdgeInsets insets, BOOL partiallyOp
 // The picture is on a TV (front_ios.m DmTVSceneDelegate): the controls take the whole view and no touch goes to the game's touch screen (the game is docked there).
 static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZero, b, NO, NO }; }
 
-// Fill covers the full view only in the overlay layout (landscape). A portrait or tabletop split keeps the picture fitted in its
-// area above the controls, where cropping a small picture would cost more than the bars.
-static inline DmLayout dm_layout_picture(DmLayout l, CGRect b, BOOL fill, CGFloat aspect) {
-    if (fill && !l.separated && !CGRectIsEmpty(b)) l.game = dm_aspect_fill(b, aspect);
-    return l;
-}
-
-// A point in the view as the game's touch screen sees it: normalized on the game rectangle, which with Fill is larger than the view,
-// so a touch on the visible part lands where that part of the picture is. Clamped to [0, 0.999].
+// A point in the view as the game's touch screen sees it: normalized on the game rectangle. Clamped to [0, 0.999].
 static inline CGPoint dm_game_touch_point(CGRect game, CGPoint p) {
     CGFloat w = game.size.width, h = game.size.height;
     if (w <= 0 || h <= 0) return CGPointZero;

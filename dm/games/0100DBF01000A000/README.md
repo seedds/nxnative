@@ -14,7 +14,7 @@ The NSP script's provisional profile as it was made. There is no game-specific h
 | `modules main subsdk0 sdk` | [`game.tsv`](game.tsv) | `main` imports both |
 | `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | `profile_guess.py`'s hardware pool: the game sets a 3.14 GB heap in the 3.25 GB heap region |
 | `sys_resource 0x0` | `game.tsv` | the NPDM declares no system resource, so no virtual address memory |
-| [`pso_manifest.tsv`](pso_manifest.tsv) | profile | the prewarm list: 229 shaders and 156 render pipelines, recorded on the Mac over a new save from boot to the first drive and a load of that save |
+| [`pso_manifest.tsv`](pso_manifest.tsv.gz) | profile | the prewarm list: 229 shaders and 156 render pipelines, recorded on the Mac over a new save from boot to the first drive and a load of that save |
 
 ## Shaders
 

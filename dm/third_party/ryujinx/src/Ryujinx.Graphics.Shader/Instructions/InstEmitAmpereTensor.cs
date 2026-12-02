@@ -222,6 +222,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 for (int kk = 0; kk < k; kk++)
                 {
                     acc[i] = context.FPFusedMultiplyAdd(a[row, kk], b[c, kk], acc[i]);
+
+                    // nxnative: Ampere's f16-accumulator HMMA rounds after each block of 8 products (matching compute's simdgroup_matrix path in dmsh_rewrite.py).
+                    // Mask the packed half so Optimizer.PropagatePack does not fold UnpackHalf2x16(PackHalf2x16(x)) back to the unrounded f32 (as InstEmitAmpereAlu.AF2f does)
+                    if (!f32 && kk == 7 && k == 16)
+                    {
+                        acc[i] = context.UnpackHalf2x16Low(context.BitwiseAnd(context.PackHalf2x16(acc[i], ConstF(0f)), Const(0xffff)));
+                    }
                 }
             }
 
@@ -317,10 +324,22 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, $"MOVM mode {x.Bits(78, 80)}");
             }
 
-            Operand lane = ALaneId(context);
+            // nxnative: in a compute shader a MatrixMove (source: the matrix), which TensorPass lowers to the same per-lane code (MovmLane) once it knows whether the HMMAs whose
+            // B it is take B from the matrix before the move instead (FlagBMovm: the move is a transpose, which the Metal body's load of B undoes)
+            Operand src = AGpr(x.Ra);
+            Operand result = context.TranslatorContext.Definitions.Stage == ShaderStage.Compute ? context.Add(Instruction.MatrixMove, Local(), src) : MovmLane(context, ALaneId(context), src);
+
+            if (x.Rd < RegisterConsts.RegisterZeroIndex)
+            {
+                context.Copy(Register(x.Rd, RegisterType.Gpr), result);
+            }
+        }
+
+        // MOVM per lane: lane L's register of the transpose of the 8 x 8 matrix the warp holds in src
+        public static Operand MovmLane(EmitterContext context, Operand lane, Operand src)
+        {
             Operand r = context.ShiftRightU32(lane, Const(2));
             Operand t = context.BitwiseAnd(lane, Const(3));
-            Operand src = AGpr(x.Ra);
             Operand[] h = new Operand[2];
 
             for (int j = 0; j < 2; j++)
@@ -331,10 +350,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 h[j] = context.BitfieldExtractU32(v, context.ShiftLeft(context.BitwiseAnd(r, Const(1)), Const(4)), Const(16));
             }
 
-            if (x.Rd < RegisterConsts.RegisterZeroIndex)
-            {
-                context.Copy(Register(x.Rd, RegisterType.Gpr), context.BitwiseOr(h[0], context.ShiftLeft(h[1], Const(16))));
-            }
+            return context.BitwiseOr(h[0], context.ShiftLeft(h[1], Const(16)));
         }
 
         // HSETP2 Pd0, Pd1, a, b, P: each half's comparison (76..80) combined with P (87..90) by the operation at 69..71; with .H_AND (71) the two halves' results ANDed

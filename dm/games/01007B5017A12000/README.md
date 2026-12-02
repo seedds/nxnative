@@ -20,4 +20,8 @@ Testing covered the opening only. The final macOS and iOS builds, combat, later 
 
 ## Frame rate
 
-Sifu requests two refreshes per frame. At the original 30 fps limit the development host recorded 29.8 submitted fps over 10 seconds standing still in the opening courtyard, with a median frame time of 33.51 ms. The 1920 × 1080 game output was shown in a 1280 × 720 Mac window on a 60 Hz display. The Metal presentation callbacks did not provide a usable on-screen rate.
+The Switch device profile sets `rhi.SyncInterval=2`, and the engine config sets `bUseFixedFrameRate=False`. The profile now targets 60 fps. The shared Unreal limiter finds `rhi.SyncInterval` and `t.MaxFPS` by their registered names. It changes the sync interval to one refresh on both Unreal threads. Set `DM_FPS_TARGET=0` to restore the game's original rate. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+On the M6 Mac mini, 10 seconds standing still in the opening courtyard went from 29.8 to 60.0 submitted fps. Median frame time went from 33.42 to 16.64 ms. Both runs used the same save, a 60 Hz display and 1920 × 1080 game output. The Metal presentation callbacks did not provide a usable on-screen rate.
+
+A 0.35 s right-stick hold turned the camera farther at 60 fps. A 0.175 s hold at 60 fps gave a similar turn to 0.35 s at the stock rate. This check measured camera response. Combat timing and later levels remain unverified.

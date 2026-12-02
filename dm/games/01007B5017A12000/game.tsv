@@ -36,6 +36,10 @@ sys_resource	0x5000000
 # Sifu selects near = 0 at device initialization.
 depth_mode	zero
 
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by their registered names.
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Sifu shaders

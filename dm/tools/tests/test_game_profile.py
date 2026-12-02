@@ -34,7 +34,7 @@ class PsoGPU(unittest.TestCase):
     def test_rejected_tokens(self):
         for rows in ('pso_gpu\tnone\n',                     # none is not a value: absence of the key says no archive of its own
                      'pso_mtl4\ton\npso_gpu\tg18p none\n', 'pso_gpu\tx g18p!\n', 'pso_gpu\tg14s g15s g16s g17p g18p\n',
-                     'pso_gpu\tapplegpu_g19p,x\n'):
+                     'pso_gpu\tapplegpu_g19p,x\n', 'pso_gpu\tg\n', 'pso_gpu\tapplegpu_none\n'):
             rc, out = header(rows)
             self.assertNotEqual(rc, 0, rows)
             self.assertIn(': pso_gpu takes 1-4 whitespace-separated GPU architectures', out, rows)

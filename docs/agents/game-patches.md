@@ -75,6 +75,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `build` → `game` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
+| [Bayonetta Origins: Cereza and the Lost Demon](#bayonetta-origins-cereza-and-the-lost-demon) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
@@ -311,6 +312,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0xc5ab94`: queue pop: ldr w9, [x19, #0x1c] (the head again) → and x9, x8, #0xffff
   - cut `+0xc5ab98`: queue pop: and x9, x9, #0xffff → ldr x8, [x19] (the ring; then ldr x8, [x8, x9, lsl #3]: the item)
   - host [hle_uemalloc.c:50](../../dm/host/hle_uemalloc.c#L50): Unreal's allocator on a host malloc zone
+
+### Bayonetta Origins: Cereza and the Lost Demon
+
+[Bayonetta Origins: Cereza and the Lost Demon](../../dm/games/0100CF5010FEC000/README.md), `0100CF5010FEC000`, [patches.py](../../dm/games/0100CF5010FEC000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: Disassembly of the mode setter, clock, duration setters and NVN interval in 1.0.0. No matching frame loop in Bayonetta 3 1.2.0, ASTRAL CHAIN 1.0.1 or NieR:Automata 1.0.3: Bayonetta Origins 60 fps default timing. The game selects fixed simulation timing and a two-refresh present interval with the same flag. The host only receives the interval and cannot select the game's timing mode.
+
+- **function-matched** (`main` of builds without CUTS): Bayonetta Origins 60 fps default timing: 1 function, 1 cut
 
 ### Catherine: Full Body
 

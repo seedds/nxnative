@@ -26,3 +26,7 @@ sys_resource	0x5000000
 depth_mode	zero
 shader_groups	/movies/=movies /.nrr/=nrr /nro/=nro
 shader_note	Tomb Raider: Definitive Edition shaders
+
+# The game steps by elapsed time. The host can pace its presents at 60 fps.
+fps_target	60
+present_interval	display

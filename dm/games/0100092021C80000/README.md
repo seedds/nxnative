@@ -2,7 +2,7 @@
 
 Version 1.0.4 (`v262144`), Nintendo SDK 19.3.11, NVN. The Foundation Engine uses FMOD audio, Bink movies, and numbered Tiger archives. This is the Switch port of the 2013 game.
 
-The Mac development build played through the opening on December 2, 2026 (Apple M6, 16 GB, macOS 27.2.1, Xcode 27.2). A fresh scratch save reached the title, first-run Aspyr license dialog, main menu, opening movie, and the first swing prompt in Scavenger's Den. Lara swung on left-stick input and the game created its first save slot. The run logged zero missing shaders. Later campaign sections, save reload, and iPhone and iPad operation remain unverified.
+The Mac development build played through the opening on December 2, 2026 (Apple M6, 16 GB, macOS 27.2.1, Xcode 27.2). A fresh scratch save reached the title, first-run Aspyr license dialog, main menu, opening movie, and the first swing prompt in Scavenger's Den. Lara swung on left-stick input and the game created its first save slot. The 60 fps check reloaded that slot and reached the same tutorial. Both runs logged zero missing shaders. Later campaign sections and iPhone and iPad operation remain unverified.
 
 ## What it needs
 
@@ -16,7 +16,11 @@ The Mac development split found 15,958 distinct shaders (4,447 vertex, 11,494 pi
 
 ## Frame rate and audio
 
-The game chooses a present interval of 2 at 60 Hz. In the cave, median frame time was 33.33–33.34 ms and p95 was 33.44–33.53 ms across the five 300-frame windows ending at frame 10,800. The opening movie used a separate AudioRenderer stream, which logged one window with 55 ms of zero-filled samples. Subsequent windows showed zero underruns.
+**Current: 60 fps by default.** The game requests two 60 Hz ticks per frame in gameplay. `present_interval display` uses the host's presentation pacing, and `fps_target 60` sets the cap. The player's **Frame rate** setting or `DM_FPS_TARGET=30` selects 30 fps. The settings apply to the game profile and use the existing host path. [Display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+**Mac timing check (1.0.4, Apple M6).** With copies of the same save and the same menu inputs, screenshots one second apart showed about 40 seconds from the beach shot with the mooring ring to the first lantern-lit cave shot in both modes. The 60 fps run reached both shots about two seconds earlier. Median frame time was 33.33 ms at the stock interval and 16.67 ms at the 60 fps default, with p95 at 33.62 and 16.93 ms respectively in the scene. In the 60 fps cave tutorial, Lara responded to left-stick input at a median 16.67 ms per frame. The 30 fps setting also booted at 33.33 ms.
+
+The opening movie uses a separate AudioRenderer stream. The initial 30 fps playtest logged one window with 55 ms of zero-filled samples. Subsequent windows showed zero underruns.
 
 ## Running on the Mac
 

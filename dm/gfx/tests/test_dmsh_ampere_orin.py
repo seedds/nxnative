@@ -50,7 +50,6 @@ KNOWN = {
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
     'imma_16832_s8': 'IMMA is not implemented', 'i2i_s8_sat': 'I2I .SAT is not implemented', 'i2i_u16_sat': '(as i2i_s8_sat)',
     'iadd_sat': 'PLOP3 with .SIGN register sources (0x21f) is not implemented', 'isub_sat': '(as iadd_sat)',
-    'prmt': 'PRMT modes other than the index form (.F4E .B4E .RC8 .ECL .ECR .RC16) are not implemented',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
 }
@@ -96,6 +95,7 @@ def load_fixture():
     doc['ops'].extend(idp_constant_buffer_cases(doc['ops']))
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
     doc['ops'].extend(mufu_tanh_cases(doc['ops']))
+    doc['ops'].extend(prmt_cases(doc['ops']))
     return doc
 
 
@@ -520,6 +520,99 @@ def mufu_tanh_cases(ops):
     yield dict(by_name['mufu_tanh_f16x2'], name='mufu_tanh_f16x2_specials', cases=len(f16_pairs),
                rows_in=[[a] for a, _ in f16_pairs], rows_gpu=[[b] for _, b in f16_pairs],
                derived_from='mufu_tanh_f16x2', oracle='synthetic MUFU.TANH.F16 special-value contract')
+
+
+def prmt_cases(ops):
+    """Exercise Ampere PRMT/UPRMT modes 0..6 with constant selectors (high bits set), constant-buffer slots and uniform registers."""
+    template = next(op for op in ops if op['name'] == 'prmt')
+    rows = [[0x807f0180, 0x55aa00ff, 0xffffba98],
+            [0x03020100, 0x07060504, 0x80007651],
+            [0xdeadbeef, 0x12345678, 0xffff5412],
+            [0xff00807f, 0x7f8000ff, 0x8000fed3],
+            [0x00000000, 0xffffffff, 0xffff8880],
+            [0xffffffff, 0x00000000, 0xfffffff1],
+            [0x81828384, 0x71727374, 0x00000002],
+            [0x10203040, 0x90a0b0c0, 0x80000003]]
+
+    def expected(a, c, sel, mode):
+        src = struct.pack('<II', a, c)
+        s = sel & 3
+        if mode == 0:
+            picks = [(sel >> (4 * i)) & 15 for i in range(4)]
+        elif mode == 1:
+            picks = [s + i for i in range(4)]
+        elif mode == 2:
+            picks = [(s - i) & 7 for i in range(4)]
+        elif mode == 3:
+            picks = [s] * 4
+        elif mode == 4:
+            picks = [max(s, i) for i in range(4)]
+        elif mode == 5:
+            picks = [min(s, i) for i in range(4)]
+        else:
+            picks = [2 * (s & 1) + (i & 1) for i in range(4)]
+        return int.from_bytes(bytes((255 if src[k & 7] & 128 else 0) if k & 8 else src[k] for k in picks), 'little')
+
+    def expect_rows(resolved_fn):
+        return [[expected(*resolved_fn(row, mode), mode) for mode in range(7)] for row in rows]
+
+    def case(suffix, program, resolved_fn, **extra):
+        return dict(template, name='prmt_' + suffix, program=program, cases=len(rows), rows_in=rows,
+                    rows_gpu=expect_rows(resolved_fn), exact_bits=True, derived_from=template['name'],
+                    oracle='synthetic PRMT contract', **extra)
+
+    # Constant-selector folding across all seven modes and all four s = sel & 3 values (with high bits set).
+    for s, imm0 in enumerate((0xffffba98, 0xffff7654, 0xffff5410, 0xfffffedc)):
+        program = bytearray(template['program'])
+        for i in range(0, len(program), 16):
+            lo, hi = struct.unpack_from('<QQ', program, i)
+            if lo & 0x1ff == 0x016:
+                mode = (hi >> 8) & 7
+                imm = imm0 if mode == 0 else (0xfffffffc | s)
+                lo = (lo & 0xffffffff & ~(7 << 9)) | (4 << 9) | (imm << 32)
+                struct.pack_into('<QQ', program, i, lo, hi)
+        yield case(f'imm_s{s}', bytes(program), lambda row, mode, s=s, imm0=imm0: (row[0], row[1], imm0 if mode == 0 else (0xfffffffc | s)))
+
+    # Constant-buffer selector (form 5) and high-word (form 3) slots across all seven modes.
+    bank, offset = 3, 20
+    for source, value in (('b', 0x8000fed3), ('c', 0x55aa00ff)):
+        program = bytearray(template['program'])
+        form = 5 if source == 'b' else 3
+        for i in range(0, len(program), 16):
+            lo, hi = struct.unpack_from('<QQ', program, i)
+            if lo & 0x1ff == 0x016:
+                if source == 'c':
+                    hi = (hi & ~0xff) | ((lo >> 32) & 0xff)
+                lo = (lo & 0xffffffff & ~(7 << 9)) | (form << 9) | (bank << 54) | (offset << 38)
+                struct.pack_into('<QQ', program, i, lo, hi)
+        yield case('cbuf_' + source, bytes(program),
+                   (lambda row, _m, v=value: (row[0], row[1], v)) if source == 'b' else (lambda row, _m, v=value: (row[0], v, row[2])),
+                   cbuf=(bank, offset, value))
+
+    # Uniform datapath UPRMT (0x096) in both uniform-register (form 1) and immediate-selector (form 4) forms.
+    ctrl = 0x000fe20000000000 | (0x3f << 52)  # wait on all scoreboards (bits 116..121) so R2UR reads committed LDS values
+    for suffix, imm_s in (('uprmt', None), ('uprmt_imm', 2)):
+        out = bytearray()
+        seeded = False
+        for lo, hi in struct.iter_unpack('<QQ', template['program']):
+            if lo & 0x1ff == 0x016:
+                if not seeded:
+                    for urd, ra in ((4, 0), (5, 7), (6, 6)):
+                        out += struct.pack('<QQ', 0x73c2 | (urd << 16) | (ra << 24), ctrl)
+                    seeded = True
+                rd = (lo >> 16) & 0xff
+                mode = (hi >> 8) & 7
+                if imm_s is None:
+                    out += struct.pack('<QQ', 0x7296 | (10 << 16) | (4 << 24) | (6 << 32), ctrl | 5 | (mode << 8))
+                else:
+                    imm = 0xffffba98 if mode == 0 else (0xfffffffc | imm_s)
+                    out += struct.pack('<QQ', 0x7896 | (10 << 16) | (4 << 24) | (imm << 32), ctrl | 5 | (mode << 8))
+                out += struct.pack('<QQ', 0x7c02 | (rd << 16) | (10 << 32), ctrl)
+            else:
+                out += struct.pack('<QQ', lo, hi)
+        yield case(suffix, bytes(out),
+                   (lambda row, _m: (row[0], row[1], row[2])) if imm_s is None
+                   else (lambda row, mode, s=imm_s: (row[0], row[1], 0xffffba98 if mode == 0 else (0xfffffffc | s))))
 
 
 def chain_rewrites():

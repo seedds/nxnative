@@ -1714,51 +1714,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, context.IAbsolute(AGet(context, AOne(context, x, neg: false, abs: false))));
         }
 
-        // PRMT Rd, a, sel, c: byte i of the result is byte (s & 7) of {c:a}, or that byte's sign repeated when s & 8, s = sel's nibble i (mode 72..75: index)
+        // PRMT Rd, a, sel, c: byte permutation over {c:a}; mode in bits 72..74 (0 index, 1 F4E, 2 B4E, 3 RC8, 4 ECL, 5 ECR, 6 RC16; shared with Maxwell in InstEmitPermute.cs)
         public static void APrmt(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             bool u = AUniform(context);
             (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, u, neg: false, abs: false);
+            int mode = x.Bits(72, 75);
 
-            if (x.Bits(72, 75) != 0)
+            if ((uint)mode > (uint)PMode.Rc16)
             {
-                throw AFail(context, $"PRMT mode {x.Bits(72, 75)}");
+                throw AFail(context, $"PRMT mode {mode}");
             }
 
-            Operand srcA = AGet(context, a);
-            Operand sel = AGet(context, b);
-            Operand srcC = AGet(context, c);
-            Operand res = Const(0);
-
-            for (int i = 0; i < 4; i++)
-            {
-                Operand byteValue;
-
-                if (sel.Type == OperandType.Constant)
-                {
-                    int s = (sel.Value >> (i * 4)) & 0xf;
-                    Operand src = (s & 4) != 0 ? srcC : srcA;
-                    byteValue = context.BitfieldExtractU32(src, Const((s & 3) * 8), Const(8));
-
-                    if ((s & 8) != 0)
-                    {
-                        byteValue = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
-                    }
-                }
-                else
-                {
-                    Operand s = context.BitfieldExtractU32(sel, Const(i * 4), Const(4));
-                    Operand src = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(4)), Const(0)), srcC, srcA);
-                    byteValue = context.BitfieldExtractU32(src, context.ShiftLeft(context.BitwiseAnd(s, Const(3)), Const(3)), Const(8));
-                    Operand sign = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
-                    byteValue = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(8)), Const(0)), sign, byteValue);
-                }
-
-                res = context.BitwiseOr(res, context.ShiftLeft(context.BitwiseAnd(byteValue, Const(0xff)), Const(i * 8)));
-            }
-
-            ASet(context, x, res, u);
+            ASet(context, x, EmitPrmtValue(context, AGet(context, a), AGet(context, b), AGet(context, c), (PMode)mode), u);
         }
 
         // POPC Rd, b: bit count (63: of the bitwise not)

@@ -495,5 +495,22 @@ class SingleInstructionSemantics(Alu):
         self.assertEqual(self.stored(self.MOV_R5_3, imad), '10u')
 
 
+class PrmtModes(Alu):
+    """Reserved PRMT / UPRMT mode 7 fails translation."""
+
+    def test_reserved_mode_7_is_rejected(self):
+        ctrl = 0x000fe20000000000
+        for name, op in (
+            ('prmt_r', (ctrl | 7 << 8 | 20, 0x0000001513067216)),
+            ('prmt_i', (ctrl | 7 << 8 | 20, 0x0000000213067816)),
+            ('uprmt_r', (ctrl | 7 << 8 | 5, 0x00000006040a7296)),
+            ('uprmt_i', (ctrl | 7 << 8 | 5, 0x00000002040a7896)),
+        ):
+            with self.subTest(form=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19, 20, 21))
+                self.assertIn('PRMT mode 7', str(ctx.exception))
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -1,0 +1,39 @@
+# Game profile of BioShock Infinite: The Complete Edition (Switch, update 1.0.2 = v65536). Plays on the Mac
+# Format: see dm/games/README.md; bring-up and measurements in README.md beside this file
+# Blind Squirrel's Unreal Engine 3 port of Irrational Games' BioShock Infinite, SDK 9, NVN. Modules main (26.9 MB text) and sdk (5.2 MB text); rtld is replaced by the host.
+# The shaders are stored inside LZ4-compressed .xxx UE3 packages as LZ4-compressed DNBC shader arrays (shader_split.py ue3_body, _ue3_dnbc_shaders): 34,367 keys (20,458 pixel, 13,909 vertex).
+# The legal-terms pages end with the browser's close(), which dm/host/web_apple.m answers as exit reason 4; the game then writes its own first-run save (FirstRun.nx) and skips those pages on later boots.
+
+# ---- Identity ----
+title_id	0100D560102C8000
+program_id	0100D560102C8000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP
+name	BioShock Infinite: The Complete Edition
+ipa	BioShockInfiniteTheCompleteEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.2	main=48681f1d90704f6c802cb5a0afc25a34	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	XGame/Content/Audio/Packed/NX/Packs/CombinedStreaming_SFX.pck
+zip_store	.bik:.pck:.tfc:.upk:.xml:.xxx:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (IsVirtualAddressMemoryEnabled is false), so main sets its own heap: at most the pool less 64 MB.
+# The split below is the survey's; the game boots, plays and saves with it, but it was not measured against hardware (README.md, What is open)
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/DLC/=dlc /XGame/=xgame
+shader_note	BioShock Infinite: The Complete Edition shaders (LZ4-compressed .xxx UE3 packages, DNBC shader arrays)

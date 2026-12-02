@@ -1003,7 +1003,7 @@ int main(void) {
         int v_start_ok = nvn_fstep_screen_verdict(&sc, 2, 1.0167, 1.0, 16.67, 0);
         int v_start_late = nvn_fstep_screen_verdict(&sc, 3, 1.0334, 1.0, 16.67, 0);
         int v_start_drop = nvn_fstep_screen_verdict(&sc, 4, -1.0, 1.0, 16.67, 0);
-        for (int i = 0; i < 11; i++) nvn_fstep_screen_verdict(&sc, (uint64_t)(5 + i), 1.0167, 1.0, 16.67, 1);   // 11 late starts before step
+        for (uint64_t i = 0; i < 11; i++) nvn_fstep_screen_verdict(&sc, 5 + i, 1.0167, 1.0, 16.67, 1);   // 11 late starts before step
         nvn_fstep_screen_note_hold(&sc, 2, 100);   // hold changed 1 → 2 at present 100
         int v_pre_late = nvn_fstep_screen_verdict(&sc, 99, 1.0500, 1.0, 16.67, 1);      // pn < P: late pre-step interval guarded; 1st late start after reset does not hit 12
         int v_pre_drop = nvn_fstep_screen_verdict(&sc, 99, -1.0, 1.0, 16.67, 0);        // pn < P: dropped pre-step present guarded
@@ -1014,8 +1014,8 @@ int main(void) {
         int v_post_drop = nvn_fstep_screen_verdict(&sc, 101, -1.0, 1.0, 33.33, 0);      // pn == P + 1: first clean post-step interval (dropped)
         nvn_fstep_screen_note_hold(&sc, 1, 200);   // reset slow_bits on new hold
         int v_slow11 = 0, v_slow12 = 0;
-        for (int i = 0; i < 12; i++) {
-            int v = nvn_fstep_screen_verdict(&sc, (uint64_t)(201 + i), 1.0167, 1.0, 16.67, 1);
+        for (uint64_t i = 0; i < 12; i++) {
+            int v = nvn_fstep_screen_verdict(&sc, 201 + i, 1.0167, 1.0, 16.67, 1);
             if (i == 10) v_slow11 = v;
             if (i == 11) v_slow12 = v;
         }

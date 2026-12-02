@@ -4,6 +4,7 @@ import struct
 import sys
 import tempfile
 import unittest
+from unittest.mock import patch
 import zlib
 
 REPO = Path(__file__).resolve().parents[3]
@@ -87,6 +88,16 @@ class Version8(unittest.TestCase):
         self.p = Path(self.tmp.name) / 'pakchunk0-Switch.pak'
         self.shader = b'LSLG' + bytes(range(256)) * 8
         pak(self.p, [('AT/Content/M_Test.uexp', self.shader, True), ('Engine/Config/a.ini', b'[x]\n', False)])
+
+    def test_unrepresentable_raw_size_is_rejected_before_block_io(self):
+        name = 'AT/Content/M_Test.uexp'
+        pk = uepak.Pak(str(self.p))
+        with pk.f, patch.object(pk, 'read_at', side_effect=AssertionError('read an oversized entry')):
+            entry = pk.entry(name)
+            for size in (sys.maxsize, sys.maxsize + 1):
+                with self.subTest(size=size), patch.object(pk, 'entry', return_value=dict(entry, raw=size)):
+                    with self.assertRaisesRegex(ValueError, 'raw size'):
+                        pk.read(name)
 
     def test_zstd_pak_blocks_do_not_use_the_game_decoder(self):
         zstd = uepak.zstd_mod()

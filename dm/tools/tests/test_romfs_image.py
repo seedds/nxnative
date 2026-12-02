@@ -143,17 +143,17 @@ class Images(unittest.TestCase):
         ):
             with self.subTest(case=label):
                 calls = 0
-                def fail_after_first(path, out):
+                def fail_after_first(path, out, failure=err):
                     nonlocal calls
                     calls += 1
                     if calls == 2:
                         self.assertTrue(part_path.is_file())
                         self.assertGreaterEqual(part_path.stat().st_size, 2 << 20)
-                        raise err
+                        raise failure
                     return real_copy(path, out)
                 with patch.object(image, 'copy_file', side_effect=fail_after_first), self.assertRaises(type(err)) as cm:
                     image.pack(self.src, self.dst, reuse=False)
-                if isinstance(err, OSError):
+                if isinstance(cm.exception, OSError):
                     self.assertEqual(cm.exception.errno, errno.ENOSPC)
                 self.assertFalse(part_path.exists())
                 self.assertEqual(self.dst.read_bytes(), original)

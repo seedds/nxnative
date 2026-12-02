@@ -7,6 +7,7 @@
 #include "../nvn/hle_nvn.c"
 #undef g_ft
 static CAMetalLayer *g_test_layer;
+static CAMetalDisplayLink *g_test_link;
 void *front_metal_layer(void) { return (__bridge void *)g_test_layer; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
@@ -31,8 +32,13 @@ static tex_t frame(int i) {
     t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8;
     serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
 }
+static id<MTLBuffer> readback_buffer(size_t size) {
+    id<MTLBuffer> out = [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared];
+    if (!out) die("frame generation test: could not allocate %zu readback bytes", size);
+    return out;
+}
 static void bright_d(id<MTLTexture> t, int d, int *lo, int *hi, int *still) {
-    id<MTLBuffer> out = [g_dev newBufferWithLength:W * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = readback_buffer(W * 4);
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, (Y0 + SQ / 2) / d, 0) sourceSize:MTLSizeMake(W / d, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * 4];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -58,8 +64,7 @@ static uint64_t tick(void) {
     TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
     uint64_t n = g_present_n; g_present_ser = 0;
     uint64_t t0 = now_ns();
-    id dummy_link = nil;
-    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:dummy_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
+    [[NvMetalDisplayLinkDelegate new] metalDisplayLink:g_test_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
     g_tick_ms = (now_ns() - t0) / 1e6;
     return g_present_n != n ? g_present_ser : 0;
 }
@@ -123,7 +128,7 @@ static tex_t sb_tex(float ox, int i) {
 }
 static uint8_t *sb_read(id<MTLTexture> t) {
     size_t nb = (size_t)g_sw * g_sh * 4;
-    id<MTLBuffer> out = [g_dev newBufferWithLength:nb options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = readback_buffer(nb);
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake((NSUInteger)g_sw, (NSUInteger)g_sh, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:(NSUInteger)g_sw * 4 destinationBytesPerImage:nb];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -219,7 +224,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
     if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();
-    alarm(90); setbuf(stdout, NULL);
+    alarm(90); if (setvbuf(stdout, NULL, _IONBF, 0)) return 2;
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -244,6 +249,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     CHECK("after one-tick present, generation resumes cleanly", ok[0] && ok[1] && ok[2]);
 
     pthread_mutex_lock(&g_pq_mu); g_link_owns_layer = 1; pthread_mutex_unlock(&g_pq_mu);
+    // A display link takes over its layer's drawables. Keep tick() in control of g_test_layer.
+    CAMetalLayer *link_layer = [CAMetalLayer layer]; link_layer.device = g_dev;
+    g_test_link = [[CAMetalDisplayLink alloc] initWithMetalLayer:link_layer];
     g_dm_present_link = 1; g_link_started = 1;
     for (int i = 0; i < 4; i++) tick();
     CHECK("link runs at 60 Hz", mtl_link_rate() == 60 && g_link_vperiod == 0);

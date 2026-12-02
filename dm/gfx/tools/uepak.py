@@ -386,6 +386,9 @@ class Pak:
         """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib, LZ4 and Zstd blocks are decoded here (OCTOPATH TRAVELER II: Zlib, BRAVELY DEFAULT II: Zstd); any other
         method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
+        raw = cast(int, e['raw'])
+        # The result must fit in one Python bytes object. Zstd also needs a representable one-byte overrun check.
+        if not 0 <= raw < sys.maxsize: raise ValueError(f'{self.path}: {path} has an out-of-range raw size {raw:#x}')
         if not e['method']: return self.read_at(cast(int, e['off']) + self.stored_header, e['size'], e['encrypted'])
         import zlib
         bad = (zlib.error,)   # a block its decoder refuses
@@ -395,8 +398,7 @@ class Pak:
             decode = zstd_block; bad = (zstd.ZstdError,)
         elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=lz4_raw(b, k, path)); bad = (lz4.block.LZ4BlockError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
-        raw = cast(int, e['raw']); out, left = [], raw
-        if left < 0: raise ValueError(f'{self.path}: {path} has negative raw size {left:#x}')
+        out, left = [], raw
         bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])
         if len(e['blocks']) > 1 and bsz <= 0: raise ValueError(f'{self.path}: {path} has non-positive block size {bsz:#x}')
         for i, (s, n) in enumerate(e['blocks']):

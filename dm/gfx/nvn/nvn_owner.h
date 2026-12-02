@@ -91,6 +91,8 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // regis
                                                                         // live entry or a pin holds them or a lookup found them lately), goes in under k and is published under serial.
                                                                         // → what serial resolves to now: o, or the texture another thread registered under k first (o is then the caller's to retire)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
+int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture
+int own_alias_overlaps(const alias_key *k);                             // whether another description in the sharing table overlaps k's byte range in k->pool (uses g_alias_cells)
 // sRGB / linear views of a shared texture (tex_mtl_'s twins). A view is valid while its parent is in the sharing table or it or its parent is pinned; each decision is taken in the
 // same hold of g_smu as the entry it changes (docs/reference/nvn-objects.md, A finalized twin view left in the ghost ring)
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view);   // tex_put of the view only while its parent is pk's shared texture (pk marked looked up): 1 published, 0 nothing changed

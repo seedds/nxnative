@@ -4,9 +4,9 @@ Update v65536 = 1.0.2, SDK 9, NVN. Blind Squirrel's port of Irrational's Unreal 
 Scaleform menus (`.gsc`), Bink movies (`.bik`), its maps as `.bsm` packages, two 1 GB `bulkcontent` archives, and its shaders in one container of its own
 (`shadercache.nx`). No middleware beyond Scaleform and Bink.
 
-**Plays on the Mac** (M1 Pro, 16 GB, macOS 26.6.2): the two legal pages of a fresh save, the title and difficulty menus, the plane cabin from the opening and the
-ocean after the crash, at the game's own 30 fps, with no `[RED]` line and no shader-map miss in the runs below. The memory split is the survey's, not measured
-against hardware ([What is open](#what-is-open)). Nothing here was run on an iPhone.
+**Plays on the Mac**: the two legal pages of a fresh save, the title and difficulty menus, the plane cabin from the opening and the ocean after the crash.
+The original bring-up ran at 30 fps on an M1 Pro with 16 GB and macOS 26.6.2. The profile now [targets 60 fps](#frame-rate).
+The memory split is the survey's, not measured against hardware ([What is open](#what-is-open)). Nothing here was run on an iPhone.
 
 ## What it needs
 
@@ -15,10 +15,21 @@ against hardware ([What is open](#what-is-open)). Nothing here was run on an iPh
 | `romfs_marker bulkcontent/bulkpatch1.blk` | [`game.tsv`](game.tsv) | the RomFS's first large archive; the game has no small file that names it |
 | memory keys: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0x0` | `game.tsv` | the NPDM declares no system resource, so `main` sets its own heap of at most the pool less 64 MB |
 | `shader_groups` | `game.tsv` | the split's grouping of the RomFS folders |
+| `present_interval display`, `fps_target 60` | `game.tsv` | shared NVN display pacing uses one refresh per frame at the 60 fps target |
 | the `shadercache.nx` reader | `dm/gfx/tools/shader_split.py` (`shadercache_nx`) | the title ships its shaders in a container of its own ([Shaders](#shaders)) |
 | the web view's answer to `window.close()` | `dm/host/web_apple.m` | both legal pages end with the browser's `close()`, which the host did not answer at all ([The legal pages](#the-legal-pages)) |
 
 There is no `patches.py`: this build needs no rewriter cut, no frame-step stub and no allocator replacement.
+
+## Frame rate
+
+The Switch port requests two NVN refreshes per frame. The [shared display pacing mode](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+uses one refresh at the 60 fps target. The stock engine updates at that pace with its original timing code and settings.
+The profile applies this choice without executable addresses. The 30 fps option (`DM_FPS_TARGET=30`) uses two refreshes.
+
+On an Apple M6 Mac mini at 60 Hz (macOS 27.2.1, BioShock 1.0.2), two runs with the same save and menu inputs reached the ocean at about 81 seconds from launch.
+Over the same nine seconds after the crash, 270 frames reached the screen with stock pacing and 540 with the new target. The median and 95th-percentile
+presentation intervals both fell from 33.33 ms to 16.67 ms. The rebuilt default also displayed 840 frames in 14 seconds while idling at the surface by the burning wreckage.
 
 ## Files
 

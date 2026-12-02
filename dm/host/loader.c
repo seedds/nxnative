@@ -531,6 +531,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FPS_TARGET_FIELD")) m->fps_target_field = (uint32_t)v;
         else if (!strcmp(key, "FPS_TARGET_F32")) m->fps_target_f32 = v == 1;
         else if (!strcmp(key, "FPS_INTERVAL_U8")) m->fps_interval_u8 = v;
+        else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
@@ -598,6 +599,20 @@ static void install_fps_state(module_t *m) {
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
+    // Set the startup interval after the launcher's settings are in place.
+    // The engine reads this once, before deriving its wait and present timing.
+    for (int i = 0; i < g_nmod; i++) {
+        module_t *m = &g_mod[i];
+        if (!m->fps_startup_interval || m->native_fps_blocked) continue;
+        const char *e = getenv("DM_FPS_TARGET");
+        int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+        uint8_t interval = t == 60 ? 1 : t == 30 ? 2 : 0;
+        m->base[m->fps_startup_interval] = interval;
+        if (interval)
+            LOG("%s: startup frame interval %u vsyncs (%d fps; %s)", m->name, interval, t, e ? "DM_FPS_TARGET" : "game profile fps_target");
+        else if (t)
+            LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
+    }
     if (!dm_fps_state) return;
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
@@ -663,13 +678,16 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
-    if (m->liquid_render_period) {
-        uint64_t off = m->liquid_render_period;
+    if (m->fps_startup_interval || m->liquid_render_period) {
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period;
         uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
-        if (m->fps_state_off || off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off >= m->size)
-            die("%s: render period out of range", m->name);
+        if (m->fps_state_off || (m->fps_startup_interval && m->liquid_render_period) ||
+            off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)
+            die("%s: engine timing page out of range", m->name);
+    }
+    if (m->liquid_render_period) {
         const float stock = 1000.0f / 30;
-        memcpy(m->base + off, &stock, sizeof stock);
+        memcpy(m->base + m->liquid_render_period, &stock, sizeof stock);
     }
 }
 

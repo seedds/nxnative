@@ -31,3 +31,7 @@ sys_resource	0x0
 shader_groups	/data/=data
 shader_note	Yo-kai Watch 4 PuraPura shaders
 depth_mode	zero
+
+# ---- Frame rate ----
+# The engine caches the native interval at startup for its wait and present.
+fps_target	60

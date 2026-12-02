@@ -217,11 +217,16 @@ if SHARED_STUB_RULES:
 # is also the start of the appended patch area, move the executable area up.
 HAS_FRAME_STEP = NAME == 'main' and bool(BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH)
 LIQUID_SITES = fps_target.liquid_render_limit(IMG, TEXT_END) if NAME == 'main' and not HAS_FRAME_STEP else ()
+LEVEL5_STARTUP = (fps_target.level5_startup_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+                  if NAME == 'main' and not HAS_FRAME_STEP and not LIQUID_SITES else None)
 TIMING_PAGE = KEY_PAGE_OFF + 0x4000
 if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
     print(f'[RED] {NAME}: Liquid Engine render period is out of range; keeping the original wait')
     LIQUID_SITES = ()
-if HAS_FRAME_STEP or LIQUID_SITES:
+if LEVEL5_STARTUP and TIMING_PAGE >= 1 << 32:
+    print(f'[RED] {NAME}: Level-5 startup interval is out of range; keeping the original timing')
+    LEVEL5_STARTUP = None
+if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP:
     if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
     elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
@@ -261,7 +266,8 @@ if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
 elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[6:]}: the host cannot write it')
-FPS_INTERVAL_U8 = fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END) if NAME == 'main' and not HAS_FRAME_STEP else None
+FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+                   if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
 if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
@@ -1565,6 +1571,22 @@ for off, reg in zip(LIQUID_SITES, (8, 9)):
     stub_put(off, [ADRP(reg, off, TIMING_PAGE), 0xb9400000 | (reg << 5) | reg],
              'Liquid Engine: read the render period in milliseconds', 'liquid_render_limit')
 
+if LEVEL5_STARTUP:
+    off, interval = LEVEL5_STARTUP
+    stub_site(off, ORIG_TEXT[off:off + 8].hex(), 'Level-5 startup interval')
+    use_area(off)
+    entry = here()
+    # Load the requested interval first. Zero executes the original read.
+    # The checked instruction after this site overwrites x8.
+    emit(ADRP(8, here(), TIMING_PAGE))
+    emit(0x39400114)  # ldrb w20,[x8]
+    emit(CBNZW(20, here(), entry + 20))
+    emit(ADRP(8, here(), interval))
+    emit(0x39400114 | ((interval & 0xfff) << 10))
+    emit(B(here(), off + 8))
+    stub_put(off, [B(off, entry), NOP], 'Level-5: select interval before the engine caches it', 'level5_startup_interval')
+    print(f'{NAME}: Level-5 startup frame interval read at main+{off:#x} (fps_target.py)')
+
 def stub_address(off, what, lo_off=None):   # ADRP and its low instruction (adjacent unless explicitly supplied), read from the original text
     lo_off = off + 4 if lo_off is None else lo_off
     assert lo_off > off and not (off | lo_off) & 3, f'{what}: invalid address instruction offsets'
@@ -2006,6 +2028,7 @@ with open(P('fixups.tsv'), 'w') as f:
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
     if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
     if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
+    if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
     if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)
     if NATIVE_FPS_BLOCKED: f.write('# NATIVE_FPS_BLOCKED\t0x1\n')   # a required matched timing correction was not installed

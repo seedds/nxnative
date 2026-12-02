@@ -333,6 +333,15 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Binding:** engine implementation. The recognizer resolves the address from the code without a title or build ID. The base game's loop caches its frame budget at startup and does not match. Without a match, the host keeps the game's own pacing. The default target is set in the game profile.
 - **Found on:** [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](../../dm/games/010051D010FC2000/README.md#frame-rate) 4.0.0.
 
+### Level-5's startup frame interval
+
+- **Symptom:** Yo-kai Watch 4 stays at 30 fps with GPU time to spare. The engine requests a two-vblank present and also waits on the CPU.
+- **Cause:** In this version of Level-5's engine, `nnMain` reads the interval byte once. It derives a nominal rate of 60 divided by the interval and a wait budget of 15 ms plus one 60 Hz tick for each additional vblank. It passes the cached interval to the NVN presenter and measures elapsed time separately.
+- **Fix:** `fps_target.py` recognizes the startup read, rate calculations, cached interval used by the presenter, and matching SDK sleep and clock calls. The rewriter redirects the read to take the host's launch setting when set. The loader writes one vblank for 60 fps or two for 30 to `FPS_STARTUP_INTERVAL`. A zero request executes the engine's original read.
+- **Binding:** Engine. The recognizer checks the implementation without a title ID or build ID. It finds both supplied Yo-kai Watch 4 builds, 1.0.0 and 2.2.0. The game profile selects the default, and only 2.2.0 has runtime validation.
+- **Found on:** [Yo-kai Watch 4 PuraPura](../../dm/games/010086C00AF7C000/README.md#frame-rate).
+- **Check:** `test_fps_target.py` covers both layouts and rejects a wrong present slot, another writer to the cached slot, a wrong sleep call, and a changed wait constant.
+
 ### A render-thread limiter with a constant and a fixed time step
 
 - **Symptom:** the game presents at interval 1, yet every frame takes exactly 33.3 ms of "frame work"; after only the limiter was raised, everything ran twice as fast on the iPhone.

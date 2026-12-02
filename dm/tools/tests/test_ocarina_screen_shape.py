@@ -147,6 +147,108 @@ class PaneGuard(Arm64ScreenShape):
 
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
+class FullScreenCapture(Arm64ScreenShape):
+    def run_capture(self, *, title=b'ShortCutBG_00', index=3, name=b'C_CaptureBG_00', kind=5, height=2160.0, width=3840.0, oh=1200, sy=1.0, ty=0.0, tx=0.0, tz=0.0, count=8):
+        # A synthetic pane array with one indexed pane (up to 128 nodes); its global matrix rides in q0-q3 (columns), the Y column in q1.
+        area = 0xb000000
+        if not hasattr(self, 'pane_area'):
+            self.u.mem_map(area, 0x8000); self.pane_area = area
+        layout, res, nodes = area, area + 0x180, area + 0x1000
+        records, names, record = area + 0x200, area + 0x600, area + 0xc00
+        pane = nodes + index * 0xb0
+        t, node_name = area + 0xd00, area + 0xd40
+        for addr, fmt, value in (
+            (self.state + 0x48, 'I', oh), (self.state + 0x5c, 'f', (16 / 9) / (1920 / oh) if oh else 1.0),
+            (pane + 0x18, 'Q', layout), (pane + 0xa8, 'I', kind << 22),
+            (layout + 0x10, 'Q', res), (layout + 0x100, 'Q', nodes), (layout + 0x13c, 'H', count),
+            (res, 'I', 0x004c4955), (res + 0x18, 'Q', t), (res + 0x20, 'Q', names), (res + 0x28, 'Q', records), (res + 0x38, 'I', count),
+            (records + index * 8, 'Q', record), (names + index * 8, 'Q', node_name),
+            (record + 0x38, 'I', kind << 7), (record + 0x30, 'f', height), (record + 0x2c, 'f', width),
+        ):
+            self.u.mem_write(addr, struct.pack('<' + fmt, value))
+        self.u.mem_write(t, title + b'\0')
+        self.u.mem_write(node_name, name + b'\0')
+        q = lambda *f: int.from_bytes(struct.pack('<4f', *f), 'little')
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q0, q(1.0, 0, 0, 0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q1, q(0, sy, 0, 0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q2, q(0, 0, 1.0, 0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q3, q(tx, ty, tz, 0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_X19, pane)
+        self.u.reg_write(self.arm.UC_ARM64_REG_SP, self.frame + 0xf00)
+        site = self.base + FUNCTIONS['pane global matrix'] + 0x3b0
+        self.u.emu_start(site, site + 4, count=2000)
+        self.assertEqual(self.u.reg_read(self.arm.UC_ARM64_REG_PC), site + 4)
+        y = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q1).to_bytes(16, 'little'))
+        self.translation = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q3).to_bytes(16, 'little'))[:3]
+        self.translation_y = self.translation[1]
+        return y[1]
+
+    def test_item_select_capture_takes_the_screen_height(self):
+        self.assertAlmostEqual(self.run_capture(), 10 / 9, places=5)                                                    # 16:10: (16/9) / 1.6
+        self.assertAlmostEqual(self.run_capture(oh=1440), 4 / 3, places=5)                                              # 4:3
+        self.assertAlmostEqual(self.run_capture(index=2, name=b'C_CaptureClearBG_00'), 10 / 9, places=5)
+        for title, index in ((b'MenuBG_00', 2), (b'SystemBG_00', 3), (b'MessageLog_01', 1), (b'TitleMenuBG_00', 3), (b'StaffRollEnd_00', 2)):
+            with self.subTest(title=title):
+                self.assertAlmostEqual(self.run_capture(title=title, index=index, name=b'C_Capture_00'), 10 / 9, places=5)
+
+    def test_other_panes_and_16_9_stay(self):
+        self.assertEqual(self.run_capture(oh=0), 1.0)                       # shape off
+        self.assertEqual(self.run_capture(oh=1080), 1.0)                    # 16:9
+        self.assertEqual(self.run_capture(name=b'C_Other_00'), 1.0)         # another name at the index
+        self.assertEqual(self.run_capture(kind=1), 1.0)                     # a picture, not a capture
+        self.assertEqual(self.run_capture(height=2000.0), 1.0)              # another authored size
+        self.assertEqual(self.run_capture(title=b'ShortCut_01'), 1.0)       # another layout
+
+    def test_item_select_shade_moves_to_the_bottom_edge(self):
+        # ShortCut_01's P_Bg_00 (3840x1362, its origin at its bottom edge, y -1080) moves down by the extra half-height, unscaled
+        shade = dict(title=b'ShortCut_01', index=1, name=b'P_Bg_00', kind=1, height=1362.0, ty=-1080.0)
+        for oh, y in ((1200, -1200.0), (1440, -1440.0), (1080, -1080.0), (0, -1080.0)):
+            with self.subTest(oh=oh):
+                self.assertEqual(self.run_capture(oh=oh, **shade), 1.0)
+                self.assertAlmostEqual(self.translation_y, y, places=3)
+        self.run_capture(**dict(shade, height=1360.0)); self.assertEqual(self.translation_y, -1080.0)   # another authored size
+        self.run_capture(**dict(shade, name=b'P_Other_00')); self.assertEqual(self.translation_y, -1080.0)
+
+    def test_item_select_back_prompt_moves_to_the_bottom_edge(self):
+        # ShortCut_01's Pa_Guide_02 (parts, 200x200, at (1795, -1017)) moves down by the extra half-height
+        guide = dict(title=b'ShortCut_01', index=5, name=b'Pa_Guide_02', kind=6, height=200.0, width=200.0, tx=1795.0, ty=-1017.0)
+        for oh, y in ((1200, -1137.0), (1440, -1377.0), (1080, -1017.0), (0, -1017.0)):
+            with self.subTest(oh=oh):
+                self.run_capture(oh=oh, **guide)
+                self.assertAlmostEqual(self.translation_y, y, places=3)
+        self.run_capture(**dict(guide, kind=1)); self.assertEqual(self.translation_y, -1017.0)               # another class
+        self.run_capture(**dict(guide, name=b'Pa_Guide_01')); self.assertEqual(self.translation_y, -1017.0)  # another name at the index
+
+    def test_loading_icon_moves_to_the_bottom_edge(self):
+        # LoadingFade_00's N_IconIn_00 (1778, -936), a HUD chain past the edge region: down by the extra half-height, marked moved; its centred fade stays
+        icon = dict(title=b'LoadingFade_00', index=3, name=b'N_IconIn_00', kind=0, height=0.0, width=0.0, tx=1778.0, ty=-936.0)
+        for oh, y in ((1200, -1056.0), (1440, -1296.0), (1080, -936.0), (0, -936.0)):
+            with self.subTest(oh=oh):
+                self.run_capture(oh=oh, **icon)
+                self.assertAlmostEqual(self.translation_y, y, places=3)
+        self.assertEqual(self.translation[2], 0.0)                                                           # shape off (the last run): no mark
+        self.run_capture(**icon); self.assertAlmostEqual(self.translation[2], -5 / 1024, places=6)
+        self.run_capture(**dict(icon, index=2, name=b'P_Fade_00', kind=1, tx=0.0, ty=0.0)); self.assertEqual(self.translation_y, 0.0)
+        self.run_capture(**dict(icon, title=b'LoadingOther_00')); self.assertEqual(self.translation_y, -936.0)   # a layout not on the HUD list
+
+    def test_dungeon_minimap_icons_move_with_the_minimap(self):
+        # MapMenu_00 node 86 (N_PatternDungeonMini_01): in a dungeon the game places it at the minimap, (1536, -690), under the map page's node 81,
+        # so it arrives with the menu mark (-3/1024); it moves down with the minimap and is marked moved (-5/1024)
+        icons = dict(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0, height=0.0, width=0.0, count=102, tx=1536.0, ty=-690.0,
+                     tz=-3 / 1024)
+        for oh, y, z in ((1200, -810.0, -5 / 1024), (1440, -1050.0, -5 / 1024), (1080, -690.0, -3 / 1024), (0, -690.0, -3 / 1024)):
+            with self.subTest(oh=oh):
+                self.run_capture(oh=oh, **icons)
+                self.assertAlmostEqual(self.translation[0], 1536.0, places=3)
+                self.assertAlmostEqual(self.translation_y, y, places=3)
+                self.assertAlmostEqual(self.translation[2], z, places=6)
+        self.run_capture(**dict(icons, tx=0.0, ty=0.0)); self.assertEqual(self.translation_y, 0.0)          # on the map page, at the centre
+        self.run_capture(**dict(icons, tz=-5 / 1024)); self.assertEqual(self.translation_y, -690.0)       # already moved with a parent
+        self.run_capture(**dict(icons, name=b'N_PatternDungeon_01')); self.assertEqual(self.translation_y, -690.0)   # another name at the index
+        self.run_capture(**dict(icons, index=82, name=b'N_MapIcon_00')); self.assertAlmostEqual(self.translation_y, -810.0, places=3)   # node 82 on the field
+
+
+@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
 class ProjectionFields(Arm64ScreenShape):
     def set_fovy(self, proj, fovy, aspect):
         # sead's setFovy and its inlined copies write the angle, sin, cos and tan of its half together

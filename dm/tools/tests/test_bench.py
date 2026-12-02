@@ -9,6 +9,25 @@ spec = importlib.util.spec_from_file_location('bench', REPO / 'scripts/bench.py'
 
 
 class Bench(unittest.TestCase):
+    @contextlib.contextmanager
+    def wait_for_host_fixture(self):
+        real_popen = subprocess.Popen
+
+        def popen(*args, cwd, **kwargs):
+            ready = Path(cwd) / 'host.ready'
+            ready.unlink(missing_ok=True)
+            proc = real_popen(*args, cwd=cwd, **kwargs)
+            self.addCleanup(bench.stop_host, proc)
+            # Let the fixture finish setup or exit before bench starts its short window.
+            deadline = time.monotonic() + 10
+            while not ready.is_file() and proc.poll() is None:
+                self.assertLess(time.monotonic(), deadline, 'the synthetic host did not become ready')
+                time.sleep(0.02)
+            return proc
+
+        with mock.patch.object(bench.subprocess, 'Popen', popen), mock.patch.object(bench, 'EXIT_TAIL', 0):
+            yield
+
     def test_window_and_percentiles(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / 'frames.tsv'
@@ -74,7 +93,7 @@ class Bench(unittest.TestCase):
             (root / 'variant/msl').mkdir(); (root / 'variant/pso').mkdir(); (root / 'variant/shmap.tsv').write_text('# synthetic\n')
             host = root / 'variant/host'
             host.write_text(f'''#!{sys.executable}
-import json, os, pathlib, signal, sys
+import os, pathlib, signal, sys
 paths = [sys.argv[1]] + [os.environ[k] for k in ('DM_ROOT', 'DM_ROMFS', 'DM_SAVE', 'DM_TEMP', 'DM_MSL_DIR', 'DM_NVN_SHMAP', 'DM_NVN_TSV', 'DM_CTL', 'DM_PSO_BUNDLE')]
 assert all(pathlib.Path(p).is_absolute() for p in paths), paths
 assert pathlib.Path(sys.argv[1]).is_dir()
@@ -87,7 +106,7 @@ save = pathlib.Path(os.environ['DM_SAVE']) / 'sentinel'
 assert save.read_text() == 'original'
 save.write_text('child changed its copy')
 pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n')
-pathlib.Path('paths.json').write_text(json.dumps(paths))
+pathlib.Path('host.ready').touch()
 while True: signal.pause()
 ''')
             host.chmod(0o755)
@@ -99,8 +118,8 @@ while True: signal.pause()
                 for extra in (['--variant', variant + ',pso=variant/pso'], ['--variant', variant, '--pso-archive', 'variant/pso'],
                               ['--variant', variant + ',pso=off'], ['--variant', variant, '--pso-archive', 'off']):
                     with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'relative-results', '--runs', '1', '--no-hud'] + extra), \
-                         mock.patch.object(bench, 'routes', return_value={'test': route}), mock.patch.object(bench, 'EXIT_TAIL', 1.0), \
-                         contextlib.redirect_stdout(io.StringIO()):
+                         mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                         self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaises(SystemExit) as ex: bench.main()
                     self.assertEqual(ex.exception.code, 0, (root / 'relative-results/base-1/log.txt').read_text())
                     results = json.loads((root / 'relative-results/results.json').read_text())
@@ -121,6 +140,7 @@ if [ "$FAKE_EXIT" = mixed ]; then
     if [ ! -e "$FAKE_MARKER" ]; then
         : > "$FAKE_MARKER"
         printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n2\\t@t_s\\t0.02\\n2\\t@frame_ms\\t10\\n' > "$DM_NVN_TSV"
+        : > host.ready
         exec sleep 60
     fi
     printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n1\\t@draws\\t500\\n1\\t@sub_cpu_ms\\t1.0\\n' > "$DM_NVN_TSV"
@@ -128,7 +148,7 @@ if [ "$FAKE_EXIT" = mixed ]; then
 fi
 printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n' > "$DM_NVN_TSV"
 case "$FAKE_EXIT" in
-    stay) exec sleep 60 ;;
+    stay) : > host.ready; exec sleep 60 ;;
     kill) kill -9 $$ ;;
     *) exit "$FAKE_EXIT" ;;
 esac
@@ -139,7 +159,7 @@ esac
                 out = root / f'out-{mode}'; buf = io.StringIO()
                 argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={host},FAKE_EXIT={mode}']
                 with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
-                     mock.patch.object(bench, 'EXIT_TAIL', 0.4), contextlib.redirect_stdout(buf):
+                     self.wait_for_host_fixture(), contextlib.redirect_stdout(buf):
                     with self.assertRaises(SystemExit) as ex: bench.main()
                 self.assertEqual(ex.exception.code, want_rc, mode)
                 r = json.loads((out / 'results.json').read_text())['results']['base'][0]
@@ -154,7 +174,7 @@ esac
             out = root / 'out-mixed'; marker = root / 'mixed.seen'; buf = io.StringIO()
             argv = ['bench.py', str(build), '--out', str(out), '--runs', '2', '--no-hud', '--variant', f'base:host={host},FAKE_EXIT=mixed,FAKE_MARKER={marker}']
             with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
-                 mock.patch.object(bench, 'EXIT_TAIL', 0.4), contextlib.redirect_stdout(buf):
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(buf):
                 with self.assertRaises(SystemExit) as ex: bench.main()
             self.assertEqual(ex.exception.code, 1)
             rs = json.loads((out / 'results.json').read_text())['results']['base']
@@ -201,12 +221,14 @@ pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_
 pathlib.Path('shot_1s.png').write_bytes(b'old-png')
 (pathlib.Path(os.environ['DM_TEMP']) / 'stale.tmp').write_text('old-temp')
 pathlib.Path('keep.txt').write_text('unrelated')
+pathlib.Path('host.ready').touch()
 while True: signal.pause()
 ''')
             good_host.chmod(0o755)
             silent_host = root / 'silent_host'
             silent_host.write_text(f'''#!{sys.executable}
-import signal
+import pathlib, signal
+pathlib.Path('host.ready').touch()
 while True: signal.pause()
 ''')
             silent_host.chmod(0o755)
@@ -215,7 +237,7 @@ while True: signal.pause()
             # First run succeeds with 1 frame, screenshot, temp file, and an unrelated file.
             argv1 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={good_host}']
             with mock.patch.object(sys, 'argv', argv1), mock.patch.object(bench, 'routes', return_value={'test': route}), \
-                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as ex: bench.main()
             self.assertEqual(ex.exception.code, 0)
             run_dir = out / 'base-1'
@@ -227,7 +249,7 @@ while True: signal.pause()
             # Second run with a host that stays alive without writing frames.tsv must NOT inherit stale frames.
             argv2 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={silent_host}']
             with mock.patch.object(sys, 'argv', argv2), mock.patch.object(bench, 'routes', return_value={'test': route}), \
-                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as ex: bench.main()
             self.assertEqual(ex.exception.code, 1)
             r2 = json.loads((out / 'results.json').read_text())['results']['base'][0]
@@ -241,7 +263,7 @@ while True: signal.pause()
             (run_dir / 'frames.tsv').write_text('1\t@t_s\t0.01\n1\t@frame_ms\t16\n')
             argv3 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', 'base:host=/usr/bin/false']
             with mock.patch.object(sys, 'argv', argv3), mock.patch.object(bench, 'routes', return_value={'test': route}), \
-                 mock.patch.object(bench, 'EXIT_TAIL', 0.2), contextlib.redirect_stdout(io.StringIO()):
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
                 with self.assertRaises(SystemExit) as ex: bench.main()
             self.assertEqual(ex.exception.code, 1)
             r3 = json.loads((out / 'results.json').read_text())['results']['base'][0]

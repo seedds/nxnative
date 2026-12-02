@@ -1431,6 +1431,14 @@ Games read this count as a position in their own command memory and size their h
 - **Fix:** read the registration under the lock the argument encoder already holds and keep scheduling writeback for the same range. `t_buffer_image_bias` checks that the production encoder binds a real writable buffer image, and `t_sparse_shadow` checks writeback into physical pages.
 - **Found on:** [Mario + Rabbids Sparks of Hope](../../dm/games/0100317013770000/README.md) 1.6.2225577 on the Mac (Apple M6, macOS 27.2.1).
 
+### Buffer image writes and CPU reads of indirect draw arguments
+
+- **Symptom:** A scene stutters when a geometry shader draws thousands of copies of the same primitive. The geometry path reads an indirect draw's vertex and instance counts before the GPU has updated them.
+- **Cause.** Argument encoding scheduled sparse shadow writeback for a writable buffer image, but the guest bytes shared by the image and the indirect command were absent from the GPU write tracker. The CPU's range check in `geo_indirect_args` allowed a read of an older command even with a producer queued on the GPU.
+- **Fix.** The shared NVN argument encoder records the active range of a writable or atomic buffer image with `sbw_note`. The range follows the actual Metal view's width after subtracting its alignment prefix. The tracker preserves shadow writeback and lets CPU consumers use their existing overlap checks.
+- **Check.** `t_buffer_image_bias` queues a write to a buffer image that shares storage with a draw command. The CPU reads the producer's one-vertex, seven-instance command through the production geometry path. The same test on the old host reads the preloaded command.
+- **Found on.** [Immortals Fenyx Rising](../../dm/games/01004A600EC0A000/README.md#shore-profiling).
+
 ### Plural texture binds, builder-registered samplers, strided texel writes, device item 0x67
 
 - `nvnCommandBufferBindTextures` (the plural of `BindTexture`), `nvnSamplerPoolRegisterSamplerBuilder` (a sampler registered from its builder), `nvnTextureWriteTexelsStrided` (`WriteTexels` with row and image strides) and device item 0x67, which the game reads before every program it loads and uses as the alignment of its copies of the shader (256, the driver's own constant: [Separate sampler bindings per stage](#separate-sampler-bindings-per-stage)).

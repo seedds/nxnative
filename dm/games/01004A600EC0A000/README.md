@@ -18,9 +18,25 @@ The two visible runs used the same alias layout, the Metal HUD and Core Audio. T
 
 On a fresh save, press A at the title, then + to advance each setup screen. Move the cursor with the left stick and press A on **New Game** and the difficulty. Hold + to confirm the difficulty. The profile selects the iOS touch layout with both sticks.
 
+## Frame rate
+
+The Switch build sets NVN present interval 2 when creating its window (`main+0xbc97a4` in 1.3.4). The profile uses the shared [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) and defaults to 60 fps. Set **Frame rate** to **30 fps** in the launcher, or launch the development host with `DM_FPS_TARGET=30`.
+
+On an Apple M6 Mac running macOS 27.2.1, the 60 fps trial reached character creation, rendered the opening beach with terrain and water, and created the first **A Stranger Shore** checkpoint. The rebuilt host showed 33.33 ms median frame time at the 30 fps cap and 16.67 ms at 60 in the title menu.
+
+From copies of the same shore checkpoint, a two-second forward input and a 1.2-second camera input moved the camera a similar distance and angle at both caps. Facing the cliff, ten seconds averaged 29.2 fps at the 30 cap and 36.6 fps at 60. Frame time p95 rose from 39 ms to 137 ms in those samples. Facing the sea, the samples averaged about 9 fps at both caps. The sea-facing 30 fps sample was 4.6 seconds and included a 2.74-second frame. At the 60 cap, GPU time p95 was 145 ms facing the cliff and 446 ms facing the sea. The host ran point-list geometry through its compute path in these scenes.
+
+### Shore profiling
+
+The slow frames spent most of their time rasterizing the output of point-list geometry shaders in the G-buffer and shadow maps. In one 307 ms Metal profile, render passes took 262 ms and compute and copies took 24 ms. A single 1,024 × 1,024 depth pass using geometry shader `55c2ce60d70a6df5` and fragment shader `aa8b3a6677208e2a` drew 589,824 triangles and took 73 ms. All eight sampled positions in one 98,304-point draw matched in clip space.
+
+Culling shaders `31f233eeb98fea35` and `c221fd01f1212d68` write draw arguments through a writable R32 buffer image (texture serial 1368 in the trace). In a diagnostic run, the CPU found no recorded overlap at one such draw and read 5,472 vertices for one instance. Waiting for the producer changed the same command to one vertex for six instances. The [shared NVN fix](../../../docs/reference/nvn-objects.md#buffer-image-writes-and-cpu-reads-of-indirect-draw-arguments) records these writes so CPU geometry assembly waits only for overlapping producers.
+
+With all draws enabled at the 60 fps cap on the same M6 Mac, the sea-facing checkpoint sample went from 9.56 to 59.75 fps and GPU time p95 fell from 446 to 10.6 ms. The cliff-facing sample reached 60.0 fps with GPU time p95 of 10.9 ms. The replay used timed inputs and separate stationary samples of each view.
+
 ## Open
 
-- Character creation, playable terrain at **A Stranger Shore**, and the previously reported sea-facing slowdown still need a current-build visual check. The Typhon scene rendered in this test. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
+- Reloading **A Stranger Shore** showed stretched geometry in the original 30 fps mode. With the GPU stall fix active at 60, stationary shots still show Fenyx disappearing and the wet foreground turning flat. The character alternated on and off across all three window buffers in frames 4751–4761 of the draw trace. Frames 4810 and 4817 logged the same shader pairs and draw counts into the scene's G-buffer. Its color and normal targets already showed both differences. Resolving the counts of both forms of indirect multi-draw on the CPU still reproduced the flicker. The cause of the visual defects remains open. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
 - Both visible logs report unregistered sampler 315. The fresh run also reports that Metal kept eight of the ten requested levels of a 128×128×8 texture. The translation log reports unsupported `PIXLD.COVMASK` instructions in 2,677 shaders. The visual effect of these diagnostics remains unverified.
 - Core Audio reported underruns during startup (9 in the fresh run and 1,087 on reload), then reported zero in each subsequent sample.
 - DLC gameplay and iOS remain unverified. Final Mac app and iOS builds were skipped.
@@ -29,3 +45,4 @@ On a fresh save, press A at the title, then + to advance each setup screen. Move
 
 - [Misaligned physical mappings into a sparse virtual pool](../../../docs/reference/nvn-objects.md#misaligned-physical-mappings-into-a-sparse-virtual-pool).
 - [Reads past a storage buffer's bound address](../../../docs/reference/shaders.md#reads-past-a-storage-buffer-bound-by-address).
+- [Buffer image writes and CPU reads of indirect draw arguments](../../../docs/reference/nvn-objects.md#buffer-image-writes-and-cpu-reads-of-indirect-draw-arguments).

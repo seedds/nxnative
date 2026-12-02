@@ -18937,7 +18937,12 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
                     tex_t bt = tid >= 0 && tid < g_ntreg && g_treg[tid].ok ? g_treg[tid].t : (tex_t){0};
                     if (bt.mem && bt.d.target == NVN_TEXTURE_TARGET_BUFFER) {
                         int bw, bh, bpb = nvn_fmt_bpb(bt.d.format, &bw, &bh);
-                        if (bpb) post_shadow_wb((uint64_t)(uintptr_t)bt.mem, (uint64_t)bt.d.width * (uint64_t)bpb);
+                        // Buffer images write guest memory directly. CPU consumers, including
+                        // indirect geometry draws, must see these writes in the hazard tracker.
+                        if (bpb && t.width > lead) {
+                            uint64_t bytes = (uint64_t)(t.width - lead) * (uint64_t)bpb;
+                            sbw_note((uint64_t)(uintptr_t)bt.mem, bytes, SBW_GPU);
+                        }
                     }
                 }
             }

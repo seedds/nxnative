@@ -34,3 +34,8 @@ sys_resource	0x800000
 depth_mode	zero
 shader_groups	/videos/=videos /sounddata/=sounddata /dlc_44/=dlc44 /dlc_38/=dlc38 /dlc_43/=dlc43 /dlc_47/=dlc47 /dlc_48/=dlc48 /dlc_10/=dlc10 /dlc_11/=dlc11 /dlc_12/=dlc12 /dlc_18/=dlc18 /dlc_19/=dlc19 /dlc_20/=dlc20 /dlc_21/=dlc21 /dlc_22/=dlc22 /dlc_23/=dlc23 /dlc_25/=dlc25 /dlc_26/=dlc26 /dlc_27/=dlc27 /dlc_28/=dlc28 /dlc_29/=dlc29 /dlc_30/=dlc30 /dlc_40/=dlc40 /dlc_41/=dlc41
 shader_note	Immortals Fenyx Rising shaders
+
+# ---- Frame rate ----
+# Anvil's Switch window requests present interval 2. Use the host's display pacing to lift the cap.
+fps_target	60
+present_interval	display

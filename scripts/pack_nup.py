@@ -120,6 +120,15 @@ def shifted_meta(recs):
     return rule, False
 
 
+def _valid_child_name(raw):
+    if raw in (b'', b'.', b'..') or b'/' in raw or b'\0' in raw:
+        return False
+    if os.name != 'posix':
+        filename = os.fsdecode(raw)
+        return Path(filename).name == filename
+    return True
+
+
 class Nup:
     """A validated NUP (SPEC §6.1): the superblock, the TOC's SHA-256, every record's bounds. File content is checked against its SHA-256 as it is read"""
     def __init__(self, path):
@@ -170,6 +179,16 @@ class Nup:
         for s in self.slots:
             if s >= self.ndirs + nfiles: raise Error(f'{self.path}: child {s} out of bounds')
         self._acyclic()
+        # NUP names are labels (§6.1). Reject non-component child names before any consumer uses them as host paths.
+        checked = bytearray(self.ndirs + nfiles)
+        for _, first, count in self.dirs:
+            for s in self.slots[first:first + count]:
+                if checked[s]: continue
+                checked[s] = 1
+                child = self.dirs[s][0] if s < self.ndirs else self.files[s - self.ndirs][0]
+                if not _valid_child_name(child):
+                    kind = 'folder' if s < self.ndirs else 'file'
+                    raise Error(f'{self.path}: invalid {kind} name {child!r}')
         for k in self.packages:
             if k.root >= self.ndirs or any(d != NO_DIR and d >= self.ndirs for d in (k.exefs, k.romfs)) or k.meta_size and k.meta_off + k.meta_size > fsize:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
@@ -371,14 +390,7 @@ def romfs_bytes(n, k, base):   # the bytes of the images packing version k write
 
 
 def exefs(n, k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
-    files = []
-    for name, isdir, i in n.children(k.exefs):
-        if isdir: continue
-        # NUP names are labels (§6.1). Validate them before using them as host paths.
-        filename = os.fsdecode(name)
-        if filename in ('', '.', '..') or '\0' in filename or Path(filename).name != filename:
-            raise Error(f'{n.path}: invalid ExeFS name {name!r}')
-        if not name.startswith(b'.'): files.append((name, i))
+    files = [(name, i) for name, isdir, i in n.children(k.exefs) if not isdir and not name.startswith(b'.')]
     def same():
         if not dst.is_dir() or {os.fsencode(p.name) for p in dst.iterdir()} != {name for name, _ in files}: return False
         def sha(f):

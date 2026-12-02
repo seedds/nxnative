@@ -44,7 +44,7 @@ def tlv(recs):
     return b''.join(struct.pack('<HHI', t, 0, len(v)) + v for t, v in recs)
 
 
-def write_nup(path, packages, *, update_flags=0):
+def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
     """packages: [(kind, title ID, version, {'exefs': {name: bytes}, 'romfs': {path: bytes}}, meta bytes)] → a NUP file, every file of 200 bytes or more zstd-compressed"""
     dirs, files, slots, pool = [], [], [], bytearray()
     def walk(name, tree):   # tree: {name: bytes or dict}; dirs pre-order, children contiguous and sorted
@@ -65,7 +65,7 @@ def write_nup(path, packages, *, update_flags=0):
         return t
     recs = []
     for kind, tid, ver, tree, meta in packages:
-        t = {k: v if k == 'exefs' else nest(v) for k, v in tree.items()}
+        t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
@@ -133,8 +133,8 @@ class Base(unittest.TestCase):
         n = pack_nup.Nup(self.path); self.addCleanup(n.close); return n
 
 
-class ExeFSNames(unittest.TestCase):
-    def test_rejects_names_that_are_not_path_components(self):
+class ChildNames(unittest.TestCase):
+    def test_rejects_exefs_names_that_are_not_path_components(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             target = root / 'sentinel'
@@ -145,13 +145,77 @@ class ExeFSNames(unittest.TestCase):
                 with self.subTest(name=name):
                     tree = {'exefs': {name: b'overwritten'}}
                     write_nup(archive, [(0, TID, 0, tree, b'')])
-                    try:
-                        with pack_nup.Nup(archive) as n:
-                            with self.assertRaisesRegex(pack_nup.Error, 'invalid ExeFS name'):
-                                pack_nup.exefs(n, n.packages[0], dst)
-                    finally:
-                        self.assertEqual(target.read_bytes(), b'original')
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid file name'):
+                        pack_nup.Nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+                    self.assertFalse(dst.exists())
                     self.assertFalse(dst.with_name('ExeFS.partial').exists())
+
+    def test_rejects_romfs_file_and_directory_names_before_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            target = root / 'sentinel.nro'
+            target.write_bytes(b'original')
+            archive = root / 'game.nup'
+            exefs = {'main': b'code', 'main.npdm': npdm(TID)}
+            for name in (str(target), '../sentinel.nro', 'nested/file.nro', '', '.', '..', 'bad\0name.nro'):
+                with self.subTest(kind='file', name=name):
+                    tree = {'exefs': exefs, 'romfs': {name: b'overwritten'}}
+                    write_nup(archive, [(0, TID, 0, tree, b'')], raw_romfs=True)
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid file name'):
+                        pack_nup.Nup(archive)
+                    with self.assertRaisesRegex(nsp.BuildError, 'invalid file name'):
+                        nsp.scan_nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+            for name in (str(target.parent), '../sentinel', 'nested/dir', '', '.', '..', 'bad\0dir'):
+                with self.subTest(kind='folder', name=name):
+                    tree = {'exefs': exefs, 'romfs': {name: {'sentinel.nro': b'overwritten'}}}
+                    write_nup(archive, [(0, TID, 0, tree, b'')], raw_romfs=True)
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid folder name'):
+                        pack_nup.Nup(archive)
+                    with self.assertRaisesRegex(nsp.BuildError, 'invalid folder name'):
+                        nsp.scan_nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+
+    def test_preserves_unnamed_package_root_with_padded_slot_table(self):
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / 'padded.nup'
+            tree = {'exefs': {'main': b'code', 'main.npdm': npdm(TID)}, 'romfs': {'dir/file': b'ok'}}
+            write_nup(archive, [(0, TID, 0, tree, b'')])
+            raw = bytearray(archive.read_bytes())
+            # Insert 4 zero bytes of padding between the slot table and the string pool so slot table ends with 0 (dir 0, unnamed root).
+            toc_off, toc_size = struct.unpack_from('<QQ', raw, 0x08)
+            blob, fsize = struct.unpack_from('<QQ', raw, 0x38)
+            _, _, _, _, pool_off, pool_size, _ = pack_nup.TOC.unpack_from(raw, toc_off)
+            toc = bytearray(raw[toc_off:toc_off + toc_size])
+            new_pool_off = pool_off + 4
+            new_toc = toc[:pool_off] + b'\0' * 4 + toc[pool_off:pool_off + pool_size]
+            new_toc_size = (len(new_toc) + 15) // 16 * 16
+            new_toc += b'\0' * (new_toc_size - len(new_toc))
+            struct.pack_into('<Q', new_toc, 0x18, new_pool_off)
+            delta = new_toc_size - toc_size
+            out = bytearray(raw[:toc_off]) + new_toc + raw[toc_off + toc_size:]
+            # Adjust metadata and file extent offsets if toc_size grew.
+            if delta:
+                npkg = struct.unpack_from('<I', out, 0x48)[0]
+                tpkg, ndirs, nfiles = struct.unpack_from('<IQQ', new_toc, 4)
+                assert tpkg == npkg
+                p = pack_nup.TOC.size
+                for i in range(npkg):
+                    moff, msz = struct.unpack_from('<QI', new_toc, p + i * pack_nup.PKG.size + 28)
+                    if msz: struct.pack_into('<Q', new_toc, p + i * pack_nup.PKG.size + 28, moff + delta)
+                p += npkg * pack_nup.PKG.size + ndirs * pack_nup.DIR.size
+                for i in range(nfiles):
+                    sz, eoff = struct.unpack_from('<QQ', new_toc, p + i * pack_nup.FILE.size + 8)
+                    if sz or eoff: struct.pack_into('<Q', new_toc, p + i * pack_nup.FILE.size + 16, eoff + delta)
+                out[toc_off:toc_off + new_toc_size] = new_toc
+                struct.pack_into('<Q', out, 0x10, new_toc_size)
+                struct.pack_into('<QQ', out, 0x38, blob + delta, fsize + delta)
+            out[0x18:0x38] = hashlib.sha256(bytes(out[toc_off:toc_off + new_toc_size])).digest()
+            archive.write_bytes(out)
+            with pack_nup.Nup(archive) as n:
+                self.assertEqual(n.dirs[n.packages[0].root][0], b'')
+                self.assertEqual(n.read(n.child(n.packages[0].exefs, b'main')), b'code')
 
 
 class Read(Base):

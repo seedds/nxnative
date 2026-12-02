@@ -257,7 +257,10 @@ static size_t sh_chomp(char *line) {
 }
 static int sh_read_abi(FILE *f) {
     char line[64];
-    if (!fgets(line, sizeof line, f)) return 0;
+    if (!fgets(line, sizeof line, f)) {
+        if (ferror(f)) GLOG("[RED] cannot read GL shader table header: %s", strerror(errno));
+        return 0;
+    }
     sh_chomp(line);
     return !strcmp(line, "# GL shader ABI 2") || !strcmp(line, "# GL shader ABI 3");
 }

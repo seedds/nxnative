@@ -1260,7 +1260,8 @@ static void test_program_validation(void) {
     };
     for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
         FILE *f = tmpfile(); assert(f);
-        fputs(good_abis[i], f); rewind(f);
+        assert(fputs(good_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
         assert(sh_read_abi(f));
         fclose(f);
     }
@@ -1271,15 +1272,16 @@ static void test_program_validation(void) {
     };
     for (size_t i = 0; i < sizeof bad_abis / sizeof *bad_abis; i++) {
         FILE *f = tmpfile(); assert(f);
-        fputs(bad_abis[i], f); rewind(f);
+        assert(fputs(bad_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
         assert(!sh_read_abi(f));
         fclose(f);
     }
     FILE *crlf_table = tmpfile(); assert(crlf_table);
-    fputs("# GL shader ABI 3\r\n\r\n# comment\r\n"
-          "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D\r\n"
-          "fedcba9876543210\tfrag\tr:0:4 t:u_uv=2:3:sampler2D:1 m:blk.x=0:0:vec4:0:0:0:1\r\n", crlf_table);
-    rewind(crlf_table);
+    assert(fputs("# GL shader ABI 3\r\n\r\n# comment\r\n"
+                 "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D\r\n"
+                 "fedcba9876543210\tfrag\tr:0:4 t:u_uv=2:3:sampler2D:1 m:blk.x=0:0:vec4:0:0:0:1\r\n", crlf_table) != EOF);
+    assert(fseek(crlf_table, 0, SEEK_SET) == 0);
     assert(sh_read_abi(crlf_table));
     char tline[256];
     assert(fgets(tline, sizeof tline, crlf_table) && !sh_chomp(tline));

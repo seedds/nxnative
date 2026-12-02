@@ -68,6 +68,7 @@ static int present_read_rgb(id<MTLTexture> src, MTLPixelFormat out_pf, NSUIntege
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_pf width:ow height:oh mipmapped:NO];
     d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
     id<MTLTexture> out = [g_dev newTextureWithDescriptor:d];
+    if (!out) die("frame generation test: could not allocate %zux%zu output texture", ow, oh);
     int bpp = out_pf == MTLPixelFormatRGBA16Float ? 8 : 4;
     int kind = present_offscreen_wait(src, NULL, out);
     id<MTLBuffer> rb = readback_buffer((size_t)bpp);

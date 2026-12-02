@@ -44,6 +44,15 @@ _SIGNED = re.compile(r'^\s*int (' + _IDENT + r') = int\((' + _IDENT + r')\);\s*$
 _TABLE = r'\(\*spvDescriptorSet0\.[a-z]+_c%d\)\._m0\[\d+\]\.[xyzw]' % abi.SBLEN_BANK   # a word of the length table
 _INSIDE = re.compile(r'^\s*bool (' + _IDENT + r') = \(uint\((' + _IDENT + r')\) \+ (' + _TABLE + r')\) < (' + _TABLE + r');\s*$')
 _BLOAD = re.compile(r'select\(0u, \(\*spvDescriptorSet0\.(' + _BUF + r')\)\._m0\[(' + _IDENT + r') \? (' + _IDENT + r') : 0\], \2\)')   # as select_guards writes it (dmsh_rewrite.py)
+_SPARSE_READ = re.compile(
+    r'(?m)^(?P<lookup>(?P<indent> *)ulong (?P<addr>_\d+) = dmsh_sparse_storage_address\([^;\n]+\);\n)'
+    r'(?P=indent)uint (?P<value>_\d+);\n'
+    r'(?P=indent)if \((?P=addr) != 0ul\)\s*\{\s*(?P=value) = \*\(reinterpret_cast<(?:const )?device uint\*>\((?P=addr)\)\);\s*\}\s*else\s*\{\s*'
+    r'(?P=value) = (?P<direct>select\(0u, \(\*spvDescriptorSet0\.(?P<buf>' + _BUF + r')\)\._m0\['
+    r'(?P<in>' + _IDENT + r') \? ' + _IDENT + r' : 0\], (?P=in)\));\s*\}')
+_SPARSE_WORD = ('#ifndef DM_SPARSE_WORD\n#define DM_SPARSE_WORD\n'
+                'static inline __attribute__((always_inline)) uint dmsh_sparse_word(ulong address, uint direct)\n'
+                '{ return address ? *reinterpret_cast<const device uint*>(address) : direct; }\n#endif\n')
 
 
 def _root(v, adds):   # (value, byte offset) the sums lead back to
@@ -58,6 +67,15 @@ def wide_loads(msl):
     if ' >> uint(2)' not in msl: return msl
     ro = set(_RO.findall(msl))
     if not ro: return msl
+    original = msl
+    if 'dmsh_sparse_storage_address' in msl:
+        # Keep the contiguous reads visible to packed-load formation. Every lane still evaluates its own sparse page address.
+        def compact(m):
+            if m['buf'] not in ro: return m[0]
+            return f"{m['lookup']}{m['indent']}uint {m['value']} = dmsh_sparse_word({m['addr']}, {m['direct']});"
+        compacted = _SPARSE_READ.sub(compact, msl)
+        if compacted != msl:
+            msl = compacted.replace('using namespace metal;\n', 'using namespace metal;\n' + _SPARSE_WORD, 1)
     lines = msl.split('\n')
     adds, idx, signed, inside = {}, {}, {}, {}
     for ln in lines:
@@ -99,6 +117,7 @@ def wide_loads(msl):
                 decl = (f'bool {name}_in = {ins[0]} && {ins[-1]};\n'
                         f'{vec} {name} = {name}_in ? *(const device {vec}*)&{src}[{first}] : {vec}({lanes});')
             for w, (i, m, _) in enumerate(run): edits.setdefault(i, []).append((m.start(), m.end(), f'{name}.{"xyzw"[w]}', decl if w == 0 else None))
+    if not edits: return original
     for i, es in edits.items():
         ln, pre = lines[i], []
         for s, e, rep, decl in sorted(es, reverse=True):

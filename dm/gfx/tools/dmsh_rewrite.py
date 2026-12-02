@@ -122,6 +122,28 @@ FLOAT_ADD_BOUND = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do
                              r'(?P=ind)        (?P=res) = (?P=seen);\n'
                              r'(?P=ind)    \}\n(?P=ind)    else\n(?P=ind)    \{\n(?P=ind)        (?P=res) = 0u;\n(?P=ind)    \}\n'
                              r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
+# Sized storage bindings add a fallback load and compare-and-swap through the same page table.
+FLOAT_ADD_SPARSE = re.compile(
+    r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
+    r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n'
+    r'(?P=ind)    ulong (?P<a1>_\d+) = dmsh_sparse_storage_address\((?P=c1), (?P<page>[^;\n]+)\);\n'
+    r'(?P=ind)    uint (?P<load>_\d+);\n'
+    r'(?P=ind)    if \((?P=a1) != 0ul\)\s*\{\s*(?P=load) = \*\(reinterpret_cast<device uint\*>\((?P=a1)\)\);\s*\}\s*else\s*\{\s*'
+    r'(?P=load) = (?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u;\s*\}\n'
+    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=load)\);\n'
+    r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
+    r'(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n'
+    r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
+    r'(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n'
+    r'(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)'
+    r'\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
+    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*(?P=res) = 0u;\s*\}\n'
+    r'(?P=ind)    ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=c2), (?P=page)\);\n'
+    r'(?P=ind)    uint (?P<result>_\d+);\n(?P=ind)    if \((?P=a2) != 0ul\)\s*\{\s*'
+    r'uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), '
+    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = (?P=res);\s*\}\n'
+    r'(?P=ind)    uint (?P<found>_\d+) = (?P=result);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
 # Workaround for Apple's AGX3 GPU compiler defect (AIR-NT 32023.922, GitHub issue #2825): on M5 / M5 Pro (applegpu_g17g / g17s, macOS 26.x) and M5 iPad Pro / iPhone 17 (applegpu_g17g /
 # g18p, iOS 26.x), an inline atomic_fetch_add_explicit on a dispatch-uniform device atomic_float* hoists @llvm.agx3.disable.smashing.float into agc.main.constant_program, where GlobalISel
 # aborts MTLCompilerService with "cannot select". Calling atomic_fetch_add_explicit through a noinline leaf helper keeps the intrinsic out of the constant program while keeping hardware float atomics.
@@ -142,6 +164,15 @@ def float_add_msl(msl):
                 f"{m.group('ind')}    dm_atomic_add_f32((device atomic_float*)&{m.group('buf1')}[{idx1}], {m.group('val') or m.group('valp')});\n"
                 f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n")
     out = FLOAT_ADD_BOUND.sub(bound_sub, out)
+    def sparse_sub(m):
+        idx = '1' if m['bi'] else m['idx']
+        if idx != ('1' if m['bi2'] else m['idx2']): return m[0]
+        i, v = m['ind'], m['val'] or m['valp']
+        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{m['buf']}[{idx}], {v});\n{i}}}\n"
+                f"{i}else\n{i}{{\n{i}    ulong {m['a1']} = dmsh_sparse_storage_address(false, {m['page']});\n"
+                f"{i}    if ({m['a1']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a1']}), {v});\n{i}}}\n"
+                f"{i}bool {m['again']} = false;\n")
+    if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)
     if out == msl or '#define DM_ATOMIC_ADD_F32' in out: return out
     head = re.search(r'^using namespace metal;\n', out, re.M)
     if not head: raise ValueError('float_add_msl: no "using namespace metal;" to put dm_atomic_add_f32 after')
@@ -667,6 +698,14 @@ def first_store(msl, local):
                 elif v[5:-1] in values: bstores.append((n, w, values[v[5:-1]]))
                 else: return msl, []
                 pos = sm.end()
+                # The sparse branch is the same store through a later page. The host's pre-dispatch fill already resolves the final address.
+                if sm.group('c') and (slot := re.fullmatch(r'cp_s(\d+)', n)):
+                    row = abi.SBLEN_SLOTS // 2 + int(slot[1])
+                    sparse = re.compile(
+                        r'ulong (?P<addr>_\d+) = dmsh_sparse_storage_address\(%s, uint\(%d\), \(\*spvDescriptorSet0\.cp_c%d\)\._m0\[%d\]\);\s*'
+                        r'if \((?P=addr) != 0ul\)\s*\{\s*\*\(reinterpret_cast<device uint\*>\((?P=addr)\)\) = %s;\s*\}\s*'
+                        r'(?:else\s*\{\s*\}\s*)?' % (sm.group('c'), w, abi.SBLEN_BANK, row, re.escape(v)))
+                    if fallback := sparse.match(msl, pos): pos = fallback.end()
             bt = block_tail.match(msl, pos)
             if bstores and bt:
                 stores.extend(bstores); at = bt.end(); continue

@@ -34,9 +34,11 @@ Culling shaders `31f233eeb98fea35` and `c221fd01f1212d68` write draw arguments t
 
 With all draws enabled at the 60 fps cap on the same M6 Mac, the sea-facing checkpoint sample went from 9.56 to 59.75 fps and GPU time p95 fell from 446 to 10.6 ms. The cliff-facing sample reached 60.0 fps with GPU time p95 of 10.9 ms. The replay used timed inputs and separate stationary samples of each view.
 
+The [sparse storage binding fix](../../../docs/reference/shaders.md#sized-storage-bindings-across-holes-in-sparse-pools) restored Fenyx's skinning throughout the game's rotating buffer. Fenyx stayed visible in 64 captures across the cliff- and sea-facing views. The sea-facing sample averaged 60.1 fps on the M6. A separate 14-second cliff-facing comparison with warmed pipelines averaged 55.2 fps before the fix and 56.0 after, with median GPU time falling from 11.88 to 11.02 ms.
+
 ## Open
 
-- Reloading **A Stranger Shore** showed stretched geometry in the original 30 fps mode. With the GPU stall fix active at 60, stationary shots still show Fenyx disappearing and the wet foreground turning flat. The character alternated on and off across all three window buffers in frames 4751–4761 of the draw trace. Frames 4810 and 4817 logged the same shader pairs and draw counts into the scene's G-buffer. Its color and normal targets already showed both differences. Resolving the counts of both forms of indirect multi-draw on the CPU still reproduced the flicker. The cause of the visual defects remains open. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
+- Reloading **A Stranger Shore** showed stretched geometry in the original 30 fps mode. At 60 fps after the skinning fix, the wet foreground still switches to flat terrain in the stationary cliff-facing view. The near-water mesh covers the same pixels at the same depth in adjacent wet and dry frames. At (400, 600) the water depth is 0.01175 and the earlier scene depth changes from 0.01055 to 0.01447, rejecting the water under reversed-Z in the dry frame. A pass starting with `8f597019f0c5f508` and `90b3dcc0f380eef4` writes 0.01447. Which draw introduces the depth and why it changes remain open. Resolving indirect counts at the draw and extending uniform snapshots to cover the near-water shader's largest uniform binding still reproduced the defect. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
 - Both visible logs report unregistered sampler 315. The fresh run also reports that Metal kept eight of the ten requested levels of a 128×128×8 texture. The translation log reports unsupported `PIXLD.COVMASK` instructions in 2,677 shaders. The visual effect of these diagnostics remains unverified.
 - Core Audio reported underruns during startup (9 in the fresh run and 1,087 on reload), then reported zero in each subsequent sample.
 - DLC gameplay and iOS remain unverified. Final Mac app and iOS builds were skipped.
@@ -45,4 +47,5 @@ With all draws enabled at the 60 fps cap on the same M6 Mac, the sea-facing chec
 
 - [Misaligned physical mappings into a sparse virtual pool](../../../docs/reference/nvn-objects.md#misaligned-physical-mappings-into-a-sparse-virtual-pool).
 - [Reads past a storage buffer's bound address](../../../docs/reference/shaders.md#reads-past-a-storage-buffer-bound-by-address).
+- [Sized storage bindings across holes in sparse pools](../../../docs/reference/shaders.md#sized-storage-bindings-across-holes-in-sparse-pools).
 - [Buffer image writes and CPU reads of indirect draw arguments](../../../docs/reference/nvn-objects.md#buffer-image-writes-and-cpu-reads-of-indirect-draw-arguments).

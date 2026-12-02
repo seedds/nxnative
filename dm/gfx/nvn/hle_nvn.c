@@ -3804,7 +3804,7 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
 struct vshadow { uint64_t voff, size; const uint8_t *src; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np; };   // misaligned physical mapping kept as a per-run copy; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only on GPU-written pages
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB); alias_reg: counted in resource_vis (mtl_sparse_alias_delta)
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
@@ -3918,6 +3918,7 @@ int nvn_vpool_unmapped(uint64_t a) {
 }
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    if (phys && voff + size > v->page_top) v->page_top = voff + size;
     g_vnote[gen % VNOTE_N].gen = gen; g_vnote[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + voff; g_vnote[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + voff + size;
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
     for (uint64_t o = 0; o < size; o += 0x1000) {
@@ -4275,7 +4276,7 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
     if (v->nsh) vshadow_cut(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
     if (misaligned) {
-        static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: a request %s (%s %#llx+%#llx) is kept in the page table only: textures read it, the GPU cannot address it (later cases are not logged)",
+        static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: a request %s (%s %#llx+%#llx) is kept in the page table only (later cases are not logged)",
                                                                    (const void *)v->pool, (uint64_t)r->voff + r->size > v->len ? "beyond the reservation" : "not aligned to the host page", r->phys ? "map" : "unmap", (unsigned long long)r->voff, (unsigned long long)r->size);
         return 1;
     }
@@ -4996,6 +4997,35 @@ int nvn_sparse_pages(const void *pool, uint64_t a, uint64_t n, const uint8_t **o
     pthread_mutex_unlock(&g_vp_mu); return 1;
 }
 static int run_protect_tile(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect_sparse(p, n); return 0; }
+// Snapshot the pages of a sized storage binding whose first Metal buffer only covers a prefix.
+// Keep aliased pages on the guest mapping and shadowed pages on their shadow, just as direct bindings do.
+const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct_end) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return NULL;
+    const uint8_t **pages = NULL;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a < base || a - base >= v->len) continue;
+        uint64_t off = a - base, top = v->page_top;
+        if (off >= top) break;
+        *n = MIN(*n, top - off);
+        if (*n <= direct_end) break;
+        uint64_t start = off & ~0xFFFull, count = ((off + *n - 1 - start) >> 12) + 1;
+        for (uint64_t p = (off + direct_end) & ~0xFFFull, run = 0; p < off + *n;) {
+            const vpte *e = vpt_get(v, p);
+            if (e && e->phys) {
+                if (!pages && !(pages = calloc((size_t)count, sizeof *pages))) die("sparse storage page table allocation failed");
+                while (run < (uint64_t)v->nrun && v->run[run].hi <= p) run++;
+                pages[(p - start) >> 12] = run < (uint64_t)v->nrun && v->run[run].lo <= p ? v->base + p : e->phys;
+            }
+            p = e ? p + 0x1000 : ((p >> 21) + 1) << 21;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return pages;
+}
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }
 // The physical memory behind the 64 KB tile at a: its first page when all 16 are mapped and consecutive, NULL otherwise (nvn_mtl.m keys shared sparse tiles by it, sp_share)
 const uint8_t *nvn_sparse_tile_phys(const void *pool, uint64_t a) {

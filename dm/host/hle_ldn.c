@@ -1,7 +1,7 @@
 // nn::ldn (local wireless): offline by default (every call fails, state is 0/None, no sockets or threads).
 // Under DM_NETWORK=lan, runs both Access Point (host) and Station (joiner) roles over the standard ldn_mitm LAN protocol (UDP/TCP port 11452, 12-byte magic 0x11451400 header,
 // zero-run compression, Scan/ScanResp/Connect/SyncNetwork). Interoperates with other nxnative instances on Wi-Fi (discovered via lan_discovery.m or DM_LAN_PEERS) and with
-// Switches running spacemeowx2/ldn_mitm. On-link LAN isolation (IP_TTL=1, on-link peer admission via dm_net_lan_peer_interface) matches hle_net_backend.c.
+// Switches running spacemeowx2/ldn_mitm. On-link LAN isolation (IP_TTL=1, IP_BOUND_IF / IP_PKTINFO interface pinning, on-link peer admission via dm_net_lan_peer_interface) matches hle_net_backend.c.
 //
 // Station wire verification and ACNH 3.0.3 diagnosis (pctl, nifm local mode, friends PlayHistoryRegistrationKey): PR #871 (Skeletron72).
 #include "hle.h"
@@ -104,7 +104,7 @@ enum {
 enum { LDN_PKT_SCAN = 0, LDN_PKT_SCANRESP = 1, LDN_PKT_CONNECT = 2, LDN_PKT_SYNC = 3 };
 enum { LDN_PORT = 11452, LDN_HDR = 12, LDN_BUF = 2048, LDN_MAX_PAYLOAD = 1536, LDN_MAX_FILTER = 8, LDN_MAX_CLIENTS = 7 };
 enum { LDN_MAGIC = 0x11451400u };
-enum { LDN_FILTER_LCID = 1, LDN_FILTER_SESSION = 2, LDN_FILTER_NETTYPE = 4, LDN_FILTER_SSID = 16, LDN_FILTER_SCENE = 32 };
+enum { LDN_FILTER_LCID = 1, LDN_FILTER_SESSION = 2, LDN_FILTER_NETTYPE = 4, LDN_FILTER_BSSID = 8, LDN_FILTER_SSID = 16, LDN_FILTER_SCENE = 32 };
 enum { LDN_POLICY_ACCEPT = 0, LDN_POLICY_DENY = 1, LDN_POLICY_BLACKLIST = 2, LDN_POLICY_WHITELIST = 3 };
 enum { LDN_CHANGE_NONE = 0, LDN_CHANGE_CONNECT = 1, LDN_CHANGE_DISCONNECT = 2, LDN_CHANGE_BOTH = 3 };
 enum {
@@ -145,9 +145,13 @@ typedef struct {
     pthread_t sta_thread;
     // Test overrides (0 in production)
     int test_loopback;
+    int test_no_broadcast;
     uint16_t test_port;
     uint32_t test_local_ip_n, test_mask_n, test_scan_ip_n;
+    uint64_t test_default_lcid;
     int test_scan_ms;
+    // Bounded runtime diagnostic budgets (reset on Initialize)
+    _Atomic int log_scan, log_ap_scan, log_adv;
 } ldn_ctx;
 
 static ldn_ctx g_ldn = {
@@ -233,6 +237,17 @@ static int ldn_local_ip(const ldn_ctx *ctx, uint32_t *ip_n, uint32_t *mask_n) {
 static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
     if (ctx->test_loopback) return (ntohl(ip_n) >> 24) == 127;
     return dm_net_lan_peer_interface(ip_n) != 0;
+}
+
+static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
+    if (lcid != UINT64_MAX) return lcid;
+    if (ctx->test_default_lcid) return ctx->test_default_lcid;
+    return DM_GAME_PROGRAM_ID;
+}
+
+static const char *ldn_ip_str(uint32_t ip_n, char buf[INET_ADDRSTRLEN]) {
+    struct in_addr a = {.s_addr = ip_n};
+    return inet_ntop(AF_INET, &a, buf, INET_ADDRSTRLEN) ? buf : "?";
 }
 
 // ---------- ldn_mitm LAN wire codec (12-byte header + zero-run compression) ----------
@@ -357,10 +372,35 @@ static int ldn_send_tcp(int fd, int type, const void *data, size_t size, int gue
     return 0;
 }
 
-static int ldn_send_udp(int fd, int type, const void *data, size_t size, const struct sockaddr_in *to) {
+typedef union {
+    struct cmsghdr align;
+    unsigned char bytes[CMSG_SPACE(sizeof(struct in_pktinfo))];
+} ldn_pktinfo;
+
+static int ldn_send_udp(const ldn_ctx *ctx, int fd, int type, const void *data, size_t size,
+                        const struct sockaddr_in *to, unsigned ifindex, uint32_t src_ip_n) {
     uint8_t pkt[LDN_BUF];
     size_t plen = 0;
-    if (ldn_encode(type, data, size, pkt, sizeof pkt, &plen)) return -1;
+    if (ldn_encode(type, data, size, pkt, sizeof pkt, &plen)) { errno = EINVAL; return -1; }
+    if (!ctx->test_loopback && (ifindex || src_ip_n)) {
+        struct iovec io = {pkt, plen};
+        ldn_pktinfo control = {0};
+        struct msghdr msg = {
+            .msg_name = (void *)to,
+            .msg_namelen = sizeof *to,
+            .msg_iov = &io,
+            .msg_iovlen = 1,
+            .msg_control = control.bytes,
+            .msg_controllen = sizeof control.bytes,
+        };
+        struct cmsghdr *cmsg = CMSG_FIRSTHDR(&msg);
+        cmsg->cmsg_len = CMSG_LEN(sizeof(struct in_pktinfo));
+        cmsg->cmsg_level = IPPROTO_IP;
+        cmsg->cmsg_type = IP_PKTINFO;
+        struct in_pktinfo info = {.ipi_ifindex = ifindex, .ipi_spec_dst.s_addr = ifindex ? 0u : src_ip_n};
+        memcpy(CMSG_DATA(cmsg), &info, sizeof info);
+        return sendmsg(fd, &msg, MSG_DONTWAIT) < 0 ? -1 : 0;
+    }
     return sendto(fd, pkt, plen, MSG_DONTWAIT, (const struct sockaddr *)to, sizeof *to) < 0 ? -1 : 0;
 }
 
@@ -374,17 +414,19 @@ static void ldn_sanitize_netinfo(ldn_netinfo *ni, uint32_t fallback_host_ip_h) {
     if (fallback_host_ip_h && ni->ldn.node_count > 0 && !ni->ldn.nodes[0].ipv4) ni->ldn.nodes[0].ipv4 = fallback_host_ip_h;
 }
 
-static int ldn_filter_matches(const ldn_filter *f, const ldn_netinfo *ni) {
+static int ldn_filter_matches(const ldn_ctx *ctx, const ldn_filter *f, const ldn_netinfo *ni, int is_private) {
     if (!f) return 1;
-    if ((f->flag & LDN_FILTER_LCID) && f->id.intent.lcid != ni->id.intent.lcid) return 0;
-    if ((f->flag & LDN_FILTER_SESSION) &&
+    uint32_t flag = is_private ? f->flag : (f->flag & ~(uint32_t)LDN_FILTER_BSSID);
+    if ((flag & LDN_FILTER_LCID) && ldn_resolve_lcid(ctx, f->id.intent.lcid) != ldn_resolve_lcid(ctx, ni->id.intent.lcid)) return 0;
+    if ((flag & LDN_FILTER_SESSION) &&
         (f->id.session.high != ni->id.session.high || f->id.session.low != ni->id.session.low)) return 0;
-    if ((f->flag & LDN_FILTER_NETTYPE) && !(f->network_type & ni->common.network_type)) return 0;
-    if (f->flag & LDN_FILTER_SSID) {
+    if ((flag & LDN_FILTER_NETTYPE) && !(f->network_type & ni->common.network_type)) return 0;
+    if ((flag & LDN_FILTER_BSSID) && memcmp(f->bssid.raw, ni->common.bssid.raw, 6)) return 0;
+    if (flag & LDN_FILTER_SSID) {
         size_t slen = f->ssid.length <= 32 ? f->ssid.length : 32;
         if (f->ssid.length != ni->common.ssid.length || memcmp(f->ssid.raw, ni->common.ssid.raw, slen)) return 0;
     }
-    if ((f->flag & LDN_FILTER_SCENE) && f->id.intent.scene_id != ni->id.intent.scene_id) return 0;
+    if ((flag & LDN_FILTER_SCENE) && f->id.intent.scene_id != ni->id.intent.scene_id) return 0;
     return 1;
 }
 
@@ -577,7 +619,18 @@ static void *ldn_ap_thread(void *raw) {
                     int created = ctx->state == LDN_AP_CREATED;
                     snap = ctx->info;
                     pthread_mutex_unlock(&ctx->mu);
-                    if (created) (void)ldn_send_udp(udp_fd, LDN_PKT_SCANRESP, &snap, sizeof snap, &from);
+                    if (created) {
+                        unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(from.sin_addr.s_addr);
+                        int rc = ldn_send_udp(ctx, udp_fd, LDN_PKT_SCANRESP, &snap, sizeof snap, &from, ifindex, 0);
+                        int err = rc < 0 ? errno : 0;
+                        if (!ctx->test_loopback && atomic_fetch_add(&ctx->log_ap_scan, 1) < 8) {
+                            char ip[INET_ADDRSTRLEN];
+                            LOG("ldn: ap scan reply to %s:%u %s (errno %d, if=%u, lcid %016llx, scene %u, adv %u bytes)",
+                                ldn_ip_str(from.sin_addr.s_addr, ip), (unsigned)ntohs(from.sin_port),
+                                rc == 0 ? "ok" : "failed", err, ifindex,
+                                (unsigned long long)snap.id.intent.lcid, snap.id.intent.scene_id, snap.ldn.adv_size);
+                        }
+                    }
                 }
             }
         }
@@ -589,8 +642,10 @@ static void *ldn_ap_thread(void *raw) {
                 socklen_t plen = sizeof peer;
                 int cfd = accept(tcp_fd, (struct sockaddr *)&peer, &plen);
                 if (cfd < 0) break;
+                unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(peer.sin_addr.s_addr);
                 if (plen != sizeof peer || peer.sin_family != AF_INET || !ldn_peer_allowed(ctx, peer.sin_addr.s_addr) ||
-                    ldn_set_sock_defaults(cfd, 1)) {
+                    ldn_set_sock_defaults(cfd, 1) ||
+                    (!ctx->test_loopback && (!ifindex || setsockopt(cfd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0))) {
                     close(cfd);
                     continue;
                 }
@@ -774,6 +829,9 @@ static Result ldn_init(ldn_ctx *ctx) {
     ctx->accept_filter_count = 0;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+    atomic_store(&ctx->log_scan, 0);
+    atomic_store(&ctx->log_ap_scan, 0);
+    atomic_store(&ctx->log_adv, 0);
     pthread_mutex_unlock(&ctx->mu);
     return RES_OK;
 }
@@ -803,7 +861,12 @@ static Result ldn_open_ap(ldn_ctx *ctx) {
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_AP;
     ctx->disconnect_reason = 0;
+    memset(&ctx->info, 0, sizeof ctx->info);
+    ctx->info.ldn.accept_policy = LDN_POLICY_ACCEPT;
+    memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+    void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
@@ -818,7 +881,9 @@ static Result ldn_close_ap(ldn_ctx *ctx) {
     ctx->state = LDN_INIT;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+    void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
@@ -828,7 +893,9 @@ static Result ldn_open_sta(ldn_ctx *ctx) {
     if (ctx->state != LDN_INIT) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_STA;
     ctx->disconnect_reason = 0;
+    void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
@@ -843,7 +910,9 @@ static Result ldn_close_sta(ldn_ctx *ctx) {
     ctx->state = LDN_INIT;
     memset(&ctx->info, 0, sizeof ctx->info);
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
+    void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
@@ -907,6 +976,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     ldn_netinfo ni;
     memset(&ni, 0, sizeof ni);
     ni.id.intent = cfg->intent;
+    ni.id.intent.lcid = ldn_resolve_lcid(ctx, cfg->intent.lcid);
     if (secprm) {
         ni.id.session = secprm->session;
         memcpy(ni.ldn.security_param, secprm->data, sizeof ni.ldn.security_param);
@@ -921,8 +991,12 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     ni.common.channel = cfg->channel ? cfg->channel : 6;
     ni.common.link_level = 3;
     ni.common.network_type = 2;   // NetworkType_Ldn
-    ni.ldn.security_mode = sec->security_mode;
-    ni.ldn.accept_policy = LDN_POLICY_ACCEPT;
+    ni.ldn.security_mode = sec->security_mode ? sec->security_mode : 1;   // Horizon retail normalizes Any (0) -> Product (1)
+    // Preserve station accept policy and advertise data configured in LDN_AP before CreateNetwork.
+    ni.ldn.accept_policy = ctx->info.ldn.accept_policy <= LDN_POLICY_WHITELIST ? ctx->info.ldn.accept_policy : LDN_POLICY_ACCEPT;
+    uint16_t saved_adv = ctx->info.ldn.adv_size <= sizeof ni.ldn.adv ? ctx->info.ldn.adv_size : 0;
+    ni.ldn.adv_size = saved_adv;
+    if (saved_adv) memcpy(ni.ldn.adv, ctx->info.ldn.adv, saved_adv);
     ni.ldn.node_count_max = (cfg->node_count_max >= 1 && cfg->node_count_max <= 8) ? (uint8_t)cfg->node_count_max : 8;
     ni.ldn.node_count = 1;
     for (int i = 0; i < 8; i++) ni.ldn.nodes[i].node_id = (int8_t)i;
@@ -941,6 +1015,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         return RES_FAIL;
     }
     *arg = (ldn_ap_arg){.ctx = ctx, .udp_fd = udp_fd, .tcp_fd = tcp_fd};
+    ldn_netinfo prev_info = ctx->info;
     ctx->info = ni;
     memset(ctx->node_changes, 0, sizeof ctx->node_changes);
     ctx->node_changes[0] = LDN_CHANGE_CONNECT;
@@ -954,6 +1029,7 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
         free(arg);
         ldn_close_pipe(ctx->ap_wake);
         close(tcp_fd); close(udp_fd);
+        ctx->info = prev_info;
         ctx->state = LDN_AP;
         ctx->bound_port = 0;
         pthread_mutex_unlock(&ctx->mu);
@@ -963,7 +1039,8 @@ static Result ldn_create_network(ldn_ctx *ctx, const ldn_netcfg *cfg, const ldn_
     void *ev = ctx->state_ev;
     pthread_mutex_unlock(&ctx->mu);
     if (ev) hle_signal_system_event(ev);
-    LOG("ldn: created network on port %u (max %u nodes)", bound_port, ni.ldn.node_count_max);
+    LOG("ldn: created network on port %u (lcid %016llx, scene %u, max %u nodes, adv %u bytes)",
+        bound_port, (unsigned long long)ni.id.intent.lcid, ni.id.intent.scene_id, ni.ldn.node_count_max, ni.ldn.adv_size);
     return RES_OK;
 }
 
@@ -981,7 +1058,8 @@ static Result ldn_destroy_network(ldn_ctx *ctx) {
     return RES_OK;
 }
 
-static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n, uint32_t mask_n, uint16_t port) {
+static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n, uint32_t mask_n, uint16_t port,
+                                 int bcast_ok, size_t *out_peers, int *out_sent, int *out_err) {
     if (ctx->test_loopback) {
         struct sockaddr_in to = {
             .sin_len = sizeof to,
@@ -989,27 +1067,40 @@ static void ldn_send_scan_probes(const ldn_ctx *ctx, int fd, uint32_t local_ip_n
             .sin_port = htons(port),
             .sin_addr.s_addr = ctx->test_scan_ip_n ? ctx->test_scan_ip_n : htonl(INADDR_LOOPBACK),
         };
-        (void)ldn_send_udp(fd, LDN_PKT_SCAN, NULL, 0, &to);
+        if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &to, 0, 0) == 0) {
+            if (out_sent) (*out_sent)++;
+        } else if (out_err && !*out_err) {
+            *out_err = errno;
+        }
         return;
     }
-    uint32_t directed = local_ip_n | ~mask_n;
-    if (directed && directed != local_ip_n) {
-        struct sockaddr_in b1 = {.sin_len = sizeof b1, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = directed};
-        (void)ldn_send_udp(fd, LDN_PKT_SCAN, NULL, 0, &b1);
+    if (bcast_ok) {
+        uint32_t directed = local_ip_n | ~mask_n;
+        if (directed && directed != local_ip_n) {
+            struct sockaddr_in b1 = {.sin_len = sizeof b1, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = directed};
+            if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &b1, 0, local_ip_n) == 0 && out_sent) (*out_sent)++;
+        }
+        struct sockaddr_in b2 = {.sin_len = sizeof b2, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_BROADCAST};
+        if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &b2, 0, local_ip_n) == 0 && out_sent) (*out_sent)++;
     }
-    struct sockaddr_in b2 = {.sin_len = sizeof b2, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = INADDR_BROADCAST};
-    (void)ldn_send_udp(fd, LDN_PKT_SCAN, NULL, 0, &b2);
 
     uint32_t peers[DM_NET_LAN_PEER_CAP];
     size_t np = dm_net_lan_peer_addresses(peers, DM_NET_LAN_PEER_CAP);
+    if (out_peers) *out_peers = np;
     for (size_t i = 0; i < np; i++) {
         if (!peers[i] || peers[i] == local_ip_n) continue;
+        unsigned ifindex = dm_net_lan_peer_interface(peers[i]);
+        if (!ifindex) continue;
         struct sockaddr_in p = {.sin_len = sizeof p, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = peers[i]};
-        (void)ldn_send_udp(fd, LDN_PKT_SCAN, NULL, 0, &p);
+        if (ldn_send_udp(ctx, fd, LDN_PKT_SCAN, NULL, 0, &p, ifindex, 0) == 0) {
+            if (out_sent) (*out_sent)++;
+        } else if (out_err && !*out_err) {
+            *out_err = errno;
+        }
     }
 }
 
-static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, const ldn_filter *f) {
+static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, const ldn_filter *f, int is_private) {
     if (out_count) *out_count = 0;
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (!out || !out_count || max <= 0) return LDN_RES_INVALID_ARG;
@@ -1020,16 +1111,18 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
 
     int fd = socket(AF_INET, SOCK_DGRAM, 0);
     if (fd < 0) return RES_FAIL;
-    int one = 1;
-    if (ldn_set_sock_defaults(fd, 0) || setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one) < 0) {
+    if (ldn_set_sock_defaults(fd, 0)) {
         close(fd);
         return RES_FAIL;
     }
+    // Tolerate SO_BROADCAST refusal on unentitled iOS builds so unicast peer probes still run.
+    int one = 1;
+    int bcast_ok = !ctx->test_no_broadcast && (setsockopt(fd, SOL_SOCKET, SO_BROADCAST, &one, sizeof one) == 0);
     struct sockaddr_in local_bind = {
         .sin_len = sizeof local_bind,
         .sin_family = AF_INET,
         .sin_port = 0,
-        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : local_ip_n,
+        .sin_addr.s_addr = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(INADDR_ANY),
     };
     if (bind(fd, (const struct sockaddr *)&local_bind, sizeof local_bind) < 0) {
         close(fd);
@@ -1037,17 +1130,19 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
     }
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
-    int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 600;
+    int total_ms = ctx->test_scan_ms > 0 ? ctx->test_scan_ms : 800;
     uint64_t start = ldn_now_ms();
     uint64_t next_probe = start;
 
     ldn_netinfo found[16];
     int nfound = 0;
+    size_t peer_count = 0;
+    int probes_sent = 0, send_err = 0;
     uint8_t dgram[LDN_BUF], body[LDN_BUF];
     for (;;) {
         uint64_t now = ldn_now_ms();
         if (now >= next_probe) {
-            ldn_send_scan_probes(ctx, fd, local_ip_n, mask_n, port);
+            ldn_send_scan_probes(ctx, fd, local_ip_n, mask_n, port, bcast_ok, &peer_count, &probes_sent, &send_err);
             next_probe = now + 200;
         }
         uint64_t elapsed = now - start;
@@ -1089,9 +1184,21 @@ static Result ldn_scan(ldn_ctx *ctx, ldn_netinfo *out, int *out_count, int max, 
 
     int written = 0;
     for (int i = 0; i < nfound && written < max; i++) {
-        if (ldn_filter_matches(f, &found[i])) out[written++] = found[i];
+        if (ldn_filter_matches(ctx, f, &found[i], is_private)) out[written++] = found[i];
     }
     *out_count = written;
+    if (!ctx->test_loopback && atomic_fetch_add(&ctx->log_scan, 1) < 16) {
+        LOG("ldn: scan%s peers=%zu sent=%d bcast=%d rx=%d matched=%d (flag=0x%x lcid=%016llx scene=%u nettype=%u%s%d)",
+            is_private ? "(private)" : "", peer_count, probes_sent, bcast_ok, nfound, written,
+            f ? f->flag : 0u, (unsigned long long)(f ? ldn_resolve_lcid(ctx, f->id.intent.lcid) : 0ull),
+            f ? f->id.intent.scene_id : 0u, f ? f->network_type : 0u,
+            send_err ? " err=" : " ok=", send_err);
+        if (nfound > 0 && written == 0) {
+            LOG("ldn: scan filtered out %d network(s) (first: lcid=%016llx scene=%u nettype=%u adv=%u)",
+                nfound, (unsigned long long)found[0].id.intent.lcid, found[0].id.intent.scene_id,
+                found[0].common.network_type, found[0].ldn.adv_size);
+        }
+    }
     return RES_OK;
 }
 
@@ -1103,7 +1210,8 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     uint32_t local_ip_n = 0, mask_n = 0;
     if (ldn_local_ip(ctx, &local_ip_n, &mask_n)) return LDN_RES_CONNECT_FAILED;
     uint32_t host_n = ctx->test_loopback ? htonl(INADDR_LOOPBACK) : htonl(ni->ldn.nodes[0].ipv4);
-    if (!ldn_peer_allowed(ctx, host_n)) return LDN_RES_CONNECT_FAILED;
+    unsigned ifindex = ctx->test_loopback ? 0 : dm_net_lan_peer_interface(host_n);
+    if (!ldn_peer_allowed(ctx, host_n) || (!ctx->test_loopback && !ifindex)) return LDN_RES_CONNECT_FAILED;
 
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1112,7 +1220,11 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
 
     int fd = socket(AF_INET, SOCK_STREAM, 0);
     if (fd < 0) return LDN_RES_CONNECT_FAILED;
-    if (ldn_set_sock_defaults(fd, 1)) { close(fd); return LDN_RES_CONNECT_FAILED; }
+    if (ldn_set_sock_defaults(fd, 1) ||
+        (!ctx->test_loopback && setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &ifindex, sizeof ifindex) < 0)) {
+        close(fd);
+        return LDN_RES_CONNECT_FAILED;
+    }
 
     uint16_t port = ctx->test_loopback && ctx->test_port ? ctx->test_port : LDN_PORT;
     struct sockaddr_in to = {.sin_len = sizeof to, .sin_family = AF_INET, .sin_port = htons(port), .sin_addr.s_addr = host_n};
@@ -1136,7 +1248,14 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
             }
         }
     }
-    if (err) { close(fd); return LDN_RES_CONNECT_FAILED; }
+    if (err) {
+        if (!ctx->test_loopback) {
+            char ip[INET_ADDRSTRLEN];
+            LOG("ldn: connect to %s:%u failed (tcp errno %d, if=%u)", ldn_ip_str(host_n, ip), port, err, ifindex);
+        }
+        close(fd);
+        return LDN_RES_CONNECT_FAILED;
+    }
 
     ldn_node me;
     memset(&me, 0, sizeof me);
@@ -1147,7 +1266,14 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
     memcpy(me.user_name, user->user_name, 32);
     me.user_name[32] = 0;
     me.lc_version = (int16_t)version;
-    if (ldn_send_tcp(fd, LDN_PKT_CONNECT, &me, sizeof me, 1) < 0) { close(fd); return LDN_RES_CONNECT_FAILED; }
+    if (ldn_send_tcp(fd, LDN_PKT_CONNECT, &me, sizeof me, 1) < 0) {
+        if (!ctx->test_loopback) {
+            char ip[INET_ADDRSTRLEN];
+            LOG("ldn: connect to %s:%u failed (send Connect errno %d)", ldn_ip_str(host_n, ip), port, errno);
+        }
+        close(fd);
+        return LDN_RES_CONNECT_FAILED;
+    }
 
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_STA) { close(fd); pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
@@ -1176,8 +1302,14 @@ static Result ldn_connect(ldn_ctx *ctx, const ldn_netinfo *ni, const ldn_usercfg
         if (wr == ETIMEDOUT) break;
     }
     int connected = ctx->state == LDN_STA_CONNECTED;
+    uint8_t ncnt = ctx->info.ldn.node_count, nmax = ctx->info.ldn.node_count_max;
     if (!connected) ldn_stop_sta_locked(ctx);
     pthread_mutex_unlock(&ctx->mu);
+    if (!ctx->test_loopback) {
+        char ip[INET_ADDRSTRLEN];
+        if (connected) LOG("ldn: connected to %s:%u (%u/%u nodes)", ldn_ip_str(host_n, ip), port, ncnt, nmax);
+        else LOG("ldn: connect to %s:%u failed (no SyncNetwork)", ldn_ip_str(host_n, ip), port);
+    }
     return connected ? RES_OK : LDN_RES_CONNECT_FAILED;
 }
 
@@ -1264,13 +1396,22 @@ static Result ldn_set_adv(ldn_ctx *ctx, const void *data, uint64_t size) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if ((size && !data) || size > sizeof ctx->info.ldn.adv) return LDN_RES_INVALID_ARG;
     dm_host_mutex_lock(&ctx->mu);
-    if (ctx->state != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
+    int st = ctx->state;
+    if (st != LDN_AP && st != LDN_AP_CREATED) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     memset(ctx->info.ldn.adv, 0, sizeof ctx->info.ldn.adv);
     if (size) memcpy(ctx->info.ldn.adv, data, (size_t)size);
     ctx->info.ldn.adv_size = (uint16_t)size;
-    ctx->ap_sync_dirty = 1;
-    ldn_wake_pipe(ctx->ap_wake[1]);
+    void *ev = NULL;
+    if (st == LDN_AP_CREATED) {
+        ctx->ap_sync_dirty = 1;
+        ldn_wake_pipe(ctx->ap_wake[1]);
+        ev = ctx->state_ev;
+    }
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
+    if (!ctx->test_loopback && atomic_fetch_add(&ctx->log_adv, 1) < 8) {
+        LOG("ldn: set advertise data (%llu bytes, state %d)", (unsigned long long)size, st);
+    }
     return RES_OK;
 }
 
@@ -1280,11 +1421,14 @@ static Result ldn_set_policy(ldn_ctx *ctx, int policy) {
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state == LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->info.ldn.accept_policy = (uint8_t)policy;
+    void *ev = NULL;
     if (ctx->state == LDN_AP_CREATED) {
         ctx->ap_sync_dirty = 1;
         ldn_wake_pipe(ctx->ap_wake[1]);
+        ev = ctx->state_ev;
     }
     pthread_mutex_unlock(&ctx->mu);
+    if (ev) hle_signal_system_event(ev);
     return RES_OK;
 }
 
@@ -1367,12 +1511,12 @@ HLE_FORCE("_ZN2nn3ldn14DestroyNetworkEv", "local wireless: tears down hosted net
 HLE_FORCE("_ZN2nn3ldn4ScanEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless scan: ldn_mitm UDP Scan under DM_NETWORK=lan, else 0 found (cut)",
           Result, h_ldn_Scan, void *out, int *n, int max, const void *f, int ch) {
     (void)ch;
-    return ldn_scan(&g_ldn, out, n, max, f);
+    return ldn_scan(&g_ldn, out, n, max, f, 0);
 }
 HLE_FORCE("_ZN2nn3ldn11ScanPrivateEPNS0_11NetworkInfoEPiiRKNS0_10ScanFilterEi", "local wireless private scan: shares Scan under DM_NETWORK=lan, else 0 found (cut)",
           Result, h_ldn_ScanP, void *out, int *n, int max, const void *f, int ch) {
     (void)ch;
-    return ldn_scan(&g_ldn, out, n, max, f);
+    return ldn_scan(&g_ldn, out, n, max, f, 1);
 }
 HLE_FORCE("_ZN2nn3ldn13CreateNetworkERKNS0_13NetworkConfigERKNS0_14SecurityConfigERKNS0_10UserConfigE", "local wireless: creates hosted LAN room under DM_NETWORK=lan, else offline cut",
           Result, h_ldn_Create, const void *cfg, const void *sec, const void *user) {

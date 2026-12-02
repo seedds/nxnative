@@ -3,6 +3,7 @@
 // SetAdvertiseData, AcceptPolicy / AcceptFilter, Reject, Disconnect, DestroyNetwork, and room peer roster).
 #include "../hle_ldn.c"
 #include <mach-o/getsect.h>
+#include <net/if.h>
 
 __thread _Atomic int dm_host_work;
 static _Atomic int g_wait_depth;
@@ -207,21 +208,28 @@ static void check_loopback_room(void) {
 
     CHECK(ldn_init(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "AP Initialize enters LDN_INIT");
     CHECK(ldn_init(&ap) == LDN_RES_INVALID_STATE, "duplicate Initialize rejected");
-    CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP, "OpenAccessPoint enters LDN_AP");
+    CHECK(ldn_set_adv(&ap, "bad", 3) == LDN_RES_INVALID_STATE, "SetAdvertiseData rejected in LDN_INIT");
+    int ap_sig_before = atomic_load(&g_ap_signals);
+    CHECK(ldn_open_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_AP && atomic_load(&g_ap_signals) > ap_sig_before,
+          "OpenAccessPoint enters LDN_AP and signals state event");
 
+    // Horizon allows SetAdvertiseData and SetStationAcceptPolicy in LDN_AP and preserves them across CreateNetwork.
+    const uint8_t adv1[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
+    CHECK(ldn_set_adv(&ap, adv1, sizeof adv1) == RES_OK, "SetAdvertiseData succeeds in LDN_AP before CreateNetwork");
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_DENY) == RES_OK, "SetStationAcceptPolicy succeeds in LDN_AP before CreateNetwork");
+
+    ap.test_default_lcid = 0x01006f8002326000ull;
     ldn_netcfg cfg = {0};
-    cfg.intent.lcid = 0x01006f8002326000ull;
+    cfg.intent.lcid = UINT64_MAX;   // AutoLocalCommunicationId (-1) -> resolved to app's LocalCommunicationId
     cfg.intent.scene_id = 7;
     cfg.channel = 11;
     cfg.node_count_max = 4;
     cfg.lc_version = 3;
-    ldn_seccfg sec = {.security_mode = 1, .passphrase_size = 4, .passphrase = "1234"};
+    ldn_seccfg sec = {.security_mode = 0, .passphrase_size = 4, .passphrase = "1234"};   // Any (0) -> normalized to Product (1)
     ldn_usercfg host_user = {.user_name = "HostIsland"};
 
     CHECK(ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK && ldn_get_state(&ap) == LDN_AP_CREATED && ap.bound_port != 0,
           "CreateNetwork binds ephemeral loopback port and enters LDN_AP_CREATED");
-    const uint8_t adv1[] = {0xde, 0xad, 0xbe, 0xef, 0x42};
-    CHECK(ldn_set_adv(&ap, adv1, sizeof adv1) == RES_OK, "SetAdvertiseData succeeds on AP");
 
     uint32_t ip = 0, mask = 0;
     CHECK(ldn_get_ipv4(&ap, &ip, &mask) == RES_OK && ip == 0x7f000001u && mask == 0xff000000u, "GetIpv4Address returns host byte order");
@@ -230,38 +238,54 @@ static void check_loopback_room(void) {
     ldn_netinfo ap_ni = {0};
     ldn_node_update ap_upd[8] = {0};
     CHECK(ldn_get_secprm(&ap, &sp) == RES_OK && ldn_get_netcfg(&ap, &got_cfg) == RES_OK &&
-          got_cfg.intent.lcid == cfg.intent.lcid && got_cfg.channel == 11 && got_cfg.node_count_max == 4 && got_cfg.lc_version == 3,
-          "GetSecurityParameter and GetNetworkConfig match created room");
-    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_ni.ldn.node_count == 1 && ap_upd[0].state_change == LDN_CHANGE_CONNECT,
-          "AP GetNetworkInfo reports node 0 connected and consumes initial NodeLatestUpdate");
+          got_cfg.intent.lcid == ap.test_default_lcid && got_cfg.channel == 11 && got_cfg.node_count_max == 4 && got_cfg.lc_version == 3,
+          "GetSecurityParameter and GetNetworkConfig match created room with resolved AutoLocalCommunicationId");
+    CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_ni.ldn.node_count == 1 && ap_upd[0].state_change == LDN_CHANGE_CONNECT &&
+          ap_ni.ldn.security_mode == 1 && ap_ni.ldn.accept_policy == LDN_POLICY_DENY &&
+          ap_ni.ldn.adv_size == sizeof adv1 && !memcmp(ap_ni.ldn.adv, adv1, sizeof adv1),
+          "CreateNetwork normalizes SecurityMode and preserves pre-set advertise data and accept policy");
     CHECK(ldn_get_netinfo(&ap, &ap_ni, ap_upd, 8) == RES_OK && ap_upd[0].state_change == LDN_CHANGE_NONE,
           "second GetNetworkInfo clears NodeLatestUpdate");
 
-    // Station 1 scans with matching & non-matching ScanFilter and connects
+    // Station 1 scans with matching & non-matching ScanFilter (including AutoLocalCommunicationId, BSSID, and no-broadcast fallback)
     init_loopback_ctx(&sta1, ap.bound_port, 0x7f000002u);
     sta1.state_ev = g_ev_sta1;
-    CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK, "Station 1 enters LDN_STA");
+    sta1.test_default_lcid = ap.test_default_lcid;
+    sta1.test_no_broadcast = 1;
+    int sta1_sig_before = atomic_load(&g_sta1_signals);
+    CHECK(ldn_init(&sta1) == RES_OK && ldn_open_sta(&sta1) == RES_OK && atomic_load(&g_sta1_signals) > sta1_sig_before,
+          "Station 1 enters LDN_STA and signals state event");
 
     ldn_filter miss = {0};
     miss.id.intent.lcid = 0xdeadbeefull;
     miss.flag = LDN_FILTER_LCID;
     ldn_netinfo scanned[4];
     int nscan = -1;
-    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &miss) == RES_OK && nscan == 0, "ScanFilter excludes non-matching lcid");
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &miss, 0) == RES_OK && nscan == 0, "ScanFilter excludes non-matching lcid");
 
+    // Public Scan ignores BSSID flag, while ScanPrivate enforces it; AutoLocalCommunicationId (-1) matches resolved AP lcid.
     ldn_filter match = {0};
-    match.id.intent.lcid = cfg.intent.lcid;
+    match.id.intent.lcid = UINT64_MAX;
     match.id.intent.scene_id = 7;
     match.network_type = 3;   // NetworkType_All bitmask includes NetworkType_Ldn (2)
+    match.bssid.raw[0] = 0xfe;
     match.ssid = ap_ni.common.ssid;
-    match.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_NETTYPE | LDN_FILTER_SSID;
-    int found_ap = ldn_scan(&sta1, scanned, &nscan, 4, &match) == RES_OK && nscan == 1;
-    CHECK(found_ap, "Scan discovers exactly one AP with matching filter");
+    match.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_NETTYPE | LDN_FILTER_BSSID | LDN_FILTER_SSID;
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match, 1) == RES_OK && nscan == 0, "ScanPrivate enforces BSSID filter");
+    int found_ap = ldn_scan(&sta1, scanned, &nscan, 4, &match, 0) == RES_OK && nscan == 1;
+    CHECK(found_ap, "Public Scan ignores BSSID flag, resolves AutoLocalCommunicationId, and succeeds without SO_BROADCAST");
     if (!found_ap) goto cleanup_sta1;
-    CHECK(scanned[0].ldn.adv_size == sizeof adv1 && !memcmp(scanned[0].ldn.adv, adv1, sizeof adv1),
-          "Scan returns the AP's advertise data");
+    CHECK(scanned[0].id.intent.lcid == ap.test_default_lcid &&
+          scanned[0].ldn.adv_size == sizeof adv1 && !memcmp(scanned[0].ldn.adv, adv1, sizeof adv1),
+          "Scan returns resolved lcid and pre-create advertise data");
+    match.bssid = ap_ni.common.bssid;
+    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match, 1) == RES_OK && nscan == 1, "ScanPrivate matches AP BSSID");
 
+    // Pre-create Deny policy blocks Station 1 until AP opens acceptance.
     ldn_usercfg u1 = {.user_name = "Visitor1"};
+    CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == LDN_RES_CONNECT_FAILED && ldn_get_state(&sta1) == LDN_STA,
+          "pre-create Deny policy rejects Station 1");
+    CHECK(ldn_set_policy(&ap, LDN_POLICY_ACCEPT) == RES_OK, "AP switches policy to Accept");
     CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
           "Station 1 connects and receives SyncNetwork");
     CHECK(wait_for_nodes(&ap, 2), "AP sees 2 connected nodes after Station 1 joins");
@@ -335,9 +359,41 @@ cleanup_sta1:
     CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");
 }
 
+static void check_pktinfo_send(void) {
+    unsigned lo0 = if_nametoindex("lo0");
+    CHECK(lo0 != 0, "lo0 interface exists for IP_PKTINFO send check");
+    if (!lo0) return;
+
+    int rx = socket(AF_INET, SOCK_DGRAM, 0);
+    int tx = socket(AF_INET, SOCK_DGRAM, 0);
+    CHECK(rx >= 0 && tx >= 0, "open UDP sockets for IP_PKTINFO send check");
+    if (rx < 0 || tx < 0) { if (rx >= 0) close(rx); if (tx >= 0) close(tx); return; }
+
+    struct sockaddr_in bound = {.sin_len = sizeof bound, .sin_family = AF_INET, .sin_addr.s_addr = htonl(INADDR_LOOPBACK)};
+    socklen_t blen = sizeof bound;
+    CHECK(ldn_set_sock_defaults(rx, 0) == 0 && ldn_set_sock_defaults(tx, 0) == 0 &&
+          bind(rx, (const struct sockaddr *)&bound, sizeof bound) == 0 &&
+          getsockname(rx, (struct sockaddr *)&bound, &blen) == 0,
+          "bind loopback UDP receiver for IP_PKTINFO check");
+
+    // Non-loopback ctx triggers the real Darwin sendmsg + IP_PKTINFO path.
+    ldn_ctx real_ctx = {0};
+    int sent_ok = ldn_send_udp(&real_ctx, tx, LDN_PKT_SCAN, NULL, 0, &bound, lo0, 0) == 0;
+    struct pollfd p = {.fd = rx, .events = POLLIN};
+    uint8_t dgram[LDN_BUF], body[LDN_BUF];
+    int ptype = -1;
+    size_t blen_out = 0;
+    ssize_t got = (sent_ok && poll(&p, 1, 200) > 0) ? recv(rx, dgram, sizeof dgram, MSG_DONTWAIT) : -1;
+    CHECK(sent_ok && got > 0 && ldn_parse(dgram, (size_t)got, &ptype, body, sizeof body, &blen_out) > 0 && ptype == LDN_PKT_SCAN,
+          "ldn_send_udp delivers packet via Darwin IP_PKTINFO sendmsg");
+    close(rx);
+    close(tx);
+}
+
 int main(void) {
     check_offline_hooks();
     check_wire_codec();
+    check_pktinfo_send();
     check_loopback_room();
     printf("t_ldn: %d checks, %d failed\n", checks, fails);
     return fails != 0;

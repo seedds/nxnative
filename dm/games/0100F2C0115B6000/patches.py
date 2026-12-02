@@ -2,11 +2,11 @@
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import bisect
 import struct
-from nso_asm import ADRP, B, NOP, STP_PRE
+from nso_asm import ADRP, B, BL, CBNZW, NOP, STP_PRE
 from nso_match import Function, MatchError
 
 # Tears of the Kingdom 1.4.x picks a present interval each frame (1.4.3 main+0x2db174: 2 = 30 fps, 3 under load) and steps its game time by 60 / fps (int fps at timing +0x50,
-# read at 1.4.3 main+0x2daa54 and main+0x3e562c). The stub replaces that logic: int fps = 60 / step, and the float fps (timing +0x24, unused, per masagrator's FPSLocker config,
+# read at 1.4.3 main+0x2daa54 and main+0x3e562c). In whole-step mode int fps = 60 / step, and the float fps (timing +0x24, unused, per masagrator's FPSLocker config,
 # which found the sites) the same, which the consumers read. Until the host has decided a step (the first frames) the step is the measured frame time (timing frame +0xd8, 19.2 MHz
 # ticks), clamped to [1 / cap, 1 / 15 s]; game time that ran ahead after a short frame (the "lead", at most 0.25 s; totk-mobile) is paid back by later frames. Prerendered movies
 # hold 30 (the host's movie flag, state +4, hle_movie.c dm_movie_hz), the D-pad menu fade starts at full rate (FPSLocker's fix) and the swapchain argument becomes 1 as in FPSLocker.
@@ -134,6 +134,77 @@ def _parse_step(module, start):
     if sorted(restores) != sorted(saves):
         raise MatchError(f'frame step at {start:#x} epilogue restores do not match prologue saves')
     return site_off, 4 * (ep_i + 1)
+
+
+# These actor functions build a second animation clock from a literal 1/30 s and a
+# per-actor factor. Match their code and direct callees across relocations. The two
+# inlined sites overwrite x8 before its next use and do not use v31 anywhere.
+_cloth_actors = ((0x7694, '107f0d7720f5c85c98ef0fd683aeab8423e95ef18619a730cb1921648581f5c2'),
+                 (0x2088, '46cf1298f237f743d710787b1e24cdbeab4ea1bec628a9bb54a785479450eba4'),
+                 (0x0ee4, '7d4529f36cc6038924f4be63a49ad34a2f86396e426b04a8a5d0bc85bb2f1add'))
+# The three owners of the four integer mesh/actor fades. Their command constructors
+# differ, but every increment reads the same game clock and the same 2.1f literal.
+# A unique short sequence narrows the fingerprint check (many functions have the last one's size).
+_fade_actors = (((0x1e380008, 0x3942792a, 0x0b080148, 0x39027928), '50ae647e52a957b9bfaac8062bdaabbf64b912bcecdbb15336942ad82a7f1713'),
+                ((0x1e380008, 0x0b080128, 0x39027a88, 0xfd401be8), '19aa05da4276bc998aff0dcc9e945140f3a84729fa78d0f18fb2f094869a65d1'),
+                ((0x1e38000a, 0x0b0a012b, 0xd503201f, 0x885f7e8c), 'c5a78f17fb2286d8a75cb3b34fd0b539dc8446ade05b6ca14433a5ad7e74f33e'))
+
+
+def _variable_sites(fn, reader, reader2, fn_of):
+    """Find the frame boundary, four secondary clock sites and four integer fades. A different actor
+    implementation retains the ordinary frame step. The callee's third caller already
+    supplies the ordinary clock for both pairs of arguments and needs no change."""
+    module = fn.module
+    off, _, r = reader
+    i = off // 4
+    if (i < 4 or fn.words[i - 4:i - 1] != [0x54000080, 0x91080000 | r << 5, 0xaa0003e1 | r << 16]
+            or fn.words[i + 1] != 0x52a84e08):
+        return None    # b.eq join; add x0,xR,#0x200; mov x1,xR; bl setter; join: read fps
+    try:
+        actor, inline, outline = (module.locate(size, [fingerprint]) for size, fingerprint in _cloth_actors)
+        if fn.uses({'v31'}):     # our scratch at the frame boundary
+            return None
+        fades = []
+        for words, fingerprint in _fade_actors:
+            seq = struct.pack('<4I', *words)
+            at = module.image.find(seq, 0, module.text_end)
+            start = fn_of(at)
+            if (at < 0 or at % 4 or start is None or module.image.find(seq, at + 1, module.text_end) >= 0
+                    or module.fingerprint(start) != fingerprint):
+                return None
+            fades.append(at)
+    except MatchError:
+        return None
+    # Fingerprints keep instructions and register assignments, masking relocated data
+    # addresses. Verify that both constructors' ldr s still reads float(1/30).
+    def address(page_at, load_at, width):
+        page, load = fn.text[page_at // 4], fn.text[load_at // 4]
+        disp = _signed(((page >> 5 & 0x7ffff) << 2) | (page >> 29 & 3), 21)
+        return (page_at & ~0xfff) + disp * 4096 + (load >> 10 & 0xfff) * width
+
+    first, second, pre_actor = fades
+    for page, load, value in ((actor + 0x43a4, actor + 0x43ac, 1 / 30), (outline + 0x750, outline + 0x758, 1 / 30),
+                              (first - 12, first - 8, 2.1), (second - 16, second - 8, 2.1),
+                              (pre_actor - 12, pre_actor - 8, 2.1), (pre_actor + 0x70, pre_actor + 0x74, 2.1)):
+        literal = address(page, load, 4)
+        if literal < module.text_end or module.image[literal:literal + 4] != struct.pack('<f', value):
+            return None
+    # The second fps reader takes the FrameRateMgr from this GOT slot. The fade
+    # operands must come from the same FrameRateMgr (not an independently scaled object).
+    if (fn.text[reader2 // 4 - 4] & 0x9f00001f != 0x90000008 or fn.text[reader2 // 4 - 1] & 0xffc003ff != 0xf9400108
+            or fn.text[reader2 // 4 + 1] != 0xf9400114):
+        return None
+    mgr = address(reader2 - 16, reader2 - 4, 8)
+    if any(address(page, load, 8) != mgr for page, load in ((first - 0x13c, first - 0x134),
+                                                              (second - 0x124, second - 0x11c),
+                                                              (pre_actor - 0x94, pre_actor - 0x8c))):
+        return None
+    call_a, call_b = actor + 0x441c, outline + 0x788
+    targets = [at + 4 * _signed(fn.text[at // 4] & 0x3ffffff, 26) for at in (call_a, call_b)]
+    if targets[0] != targets[1]:
+        return None
+    return tuple(at - fn.start for at in (actor + 0x1e7c, inline + 0x698, call_a, call_b, targets[0],
+                                          first, second, pre_actor, pre_actor + 0x7c))
 
 
 def find_frame_step(fn):
@@ -268,16 +339,93 @@ def find_frame_step(fn):
     view_info = (view_addr - view_start, dyn_hits[0])
 
     found = {'step': step_info, 'read1': read1_info, 'read2': read2_info, 'fade': fade_info, 'swap': swap_info, 'view': view_info}
+    variable = _variable_sites(fn, read1_info, read2_start + read2_info[0], fn_of)
+    if variable:
+        found['variable'] = variable
     others = {'frame step': step_start, 'game step reader 2': read2_start, 'menu fade': fade_start, 'swapchain argument': swap_start, 'view render size': view_start}
     return found, others
 
 
+def _variable_step(ctx, reader, sites):
+    """Latch the host's measured 30 Hz ratio once per frame, before either frame-rate reader.
+    Both original readers keep their own half-step / full-step and game-time multipliers."""
+    here, emit = ctx.here, ctx.emit
+    off, _, r = reader
+    join = ctx.base + off
+    decision = join - 16
+    ctx.site(decision, '80000054')   # b.eq join, over the optional setter
+    legacy = here()
+    emit(0xf901861f)                    # str xzr,[x16,#0x308]: clear the latched clock and fade phase together
+    emit(0xa8c147f0)                    # ldp x16,x17,[sp],#16
+    emit(0x54000041)                    # b.ne +8; original b.eq join, with original flags
+    emit(B(here(), join)); emit(B(here(), decision + 4))
+    start = here()
+    emit(STP_PRE(16, 17, 31, -16)); emit(ADRP(16, here(), ctx.state))
+    emit(0xb9400211); emit(CBNZW(17, here(), legacy) ^ 0x01000000)   # cbz w17,legacy: game's own interval
+    emit(0xb9400611); emit(CBNZW(17, here(), legacy))               # cbnz w17,legacy: movie
+    emit(0xf9418211); emit(CBNZW(17, here(), legacy) ^ 0x01000000)   # ldr x17,[x16,#0x300]: both clock values in one sample
+    for w in (0x1e270220, 0xd360fe28,  # fmov s0,w17: raw ratio; lsr x8,x17,#32: conserved ticks from the same sample
+              0xb9430a11, 0x4a510631, 0x12000231,  # prior starting parity XOR prior tick count, masked to bit 0
+              0x0b080631,              # w17 = (this frame's carried 60 Hz ticks << 1) | starting parity
+              0x1e260008, 0xaa088231, 0xf9018611,  # pack raw ratio in the upper word; one aligned store publishes both
+              0x1e27d01f, 0x1e201bff,              # fmov s31,#30; fdiv s31,s31,s0
+              0xbd02241f | r << 5,   # str s31,[xR,#0x224]  float fps for both readers
+              0x1e3803f1, 0xb9025011 | r << 5,  # fcvtzs w17,s31; str w17,[xR,#0x250]
+              0x1e22c000, 0x1e67d01f, 0x1e7f1800,  # fcvt d0,s0; fmov d31,#30; fdiv d0,d0,d31
+              0xfd400e1f, 0x1e602be0, 0xfd000e00,  # add ratio/30 to the double game-seconds counter
+              0xa8c147f0):            # ldp x16,x17,[sp],#16
+        emit(w)
+    emit(B(here(), join))
+    ctx.put(decision, [B(decision, start)], 'latch measured game time once before the two frame-step readers')
+
+    inline_a, inline_b, call_a, call_b, callee, *fades = (ctx.base + off for off in sites)
+    for site, mul, seconds, ratio, store in (
+            (inline_a, 0x1e200940, 0x1e3f0800, 0x1e3f095f, 0xbd0367ff),
+            (inline_b, 0x1e210801, 0x1e3f0821, 0x1e3f081f, 0xbd0117ff)):
+        ctx.site(site, struct.pack('<I', mul).hex())
+        start = here(); emit(ADRP(8, here(), ctx.state))
+        for w in (0xb9430d08, 0x340000a8, 0x1e27011f,  # ldr w8,[x8,#0x30c]; cbz w8,original; fmov s31,w8
+                  seconds, ratio, store, mul):          # seconds *= ratio; store factor * ratio; original fmul by factor
+            emit(w)
+        emit(B(here(), site + 4))
+        ctx.put(site, [B(site, start)], 'advance the inline cloth and hair clock by the latched interval')
+    start = here(); emit(ADRP(8, here(), ctx.state))
+    for w in (0xb9430d08, 0x34000088, 0x1e270104, 0x1e240842, 0x1e240863):
+        emit(w)   # ldr w8,[x8,#0x30c]; cbz w8,original; fmov s4,w8; fmul s2,s2,s4; fmul s3,s3,s4
+    emit(B(here(), callee))           # tail call with the original LR and ordinary clock in s0/s1
+    for site in (call_a, call_b):
+        ctx.site(site, struct.pack('<I', BL(site, callee)).hex())
+        ctx.put(site, [BL(site, start)], 'advance only the explicit actor animation clock by the latched interval')
+    # The byte fades consume floor(2.1 * FrameRateMgr.ratio) at a native 30 Hz.
+    # At 44 FPS, independently truncating each fractional increment loses 16 units/s.
+    # Recover the original per-30-Hz-frame increment n from the game's scaled operand,
+    # then apply it over the 60 Hz ticks crossed since the preceding frame. A half-step
+    # can emit zero on one frame and one on the next. A paused clock still emits zero.
+    for site, rd in zip(fades, (8, 8, 10, 10)):
+        convert = 0x1e380000 | rd     # original fcvtzs wD,s0
+        ctx.site(site, struct.pack('<I', convert).hex())
+        start = here(); emit(ADRP(16, here(), ctx.state))
+        for w in (0xf9418610, 0xd360fe11, 0x34000151,  # ldr x16,[x16,#0x308]; lsr x17,x16,#32; cbz w17,original
+                  0x1e27023f, 0x1e3f181f, 0x1e3803e0 | rd,  # fmov s31,w17; fdiv s31,s0,s31; fcvtzs wD,s31
+                  0x53017e11,                     # lsr w17,w16,#1 (ticks from the same guest frame)
+                  0x0a000210 | rd << 16, 0x12000210,  # w16 = starting parity & n & 1
+                  0x1b114000 | rd << 5 | rd,      # madd wD,wD,w17,w16
+                  0x13017c00 | rd << 5 | rd):     # asr wD,wD,#1: (ticks*n + (starting parity & n & 1)) / 2
+            emit(w)
+        emit(B(here(), site + 4))
+        emit(convert); emit(B(here(), site + 4))
+        ctx.put(site, [B(site, start)], 'advance the integer fade across elapsed clock ticks')
+    ctx.capabilities.add('FRAME_STEP_VARIABLE')
+
+
 def stub(ctx):
-    """Assemble the frame-step and render-scale stubs at the six verified functions (ctx.base = read1, ctx.others = the other five, ctx.found = function-relative sites and registers)."""
+    """Install the ordinary frame-step and render-scale stubs, plus measured time if all its actor consumers matched."""
     here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
     o, f = ctx.others, ctx.found
     step, read1, read2, fade, swap, view = o['frame step'], ctx.base, o['game step reader 2'], o['menu fade'], o['swapchain argument'], o['view render size']
     step_off, epilogue_off = f['step']
+    if 'variable' in f:
+        _variable_step(ctx, f['read1'], f['variable'])
     # frame step (replaces ldrb w9,[x0,#0x58], the first instruction after the prologue)
     fs_site(step + step_off, '09604139')
     start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
@@ -413,7 +561,8 @@ def stub(ctx):
 MATCH_FRAME_STEP = {'main': [
     {'name': '60 fps frame step and render scale', 'calls': _anchor, 'others': _others, 'find': find_frame_step, 'stub': stub,
      'reviewed': [
-         {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 24, 10), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},   # 1.4.3
+         {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 24, 10), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c),
+          'variable': (-0x93b74, 0x6aee4, -0x915d4, -0x4ed88, -0x39be0, -0x232f5c, 0x683304, 0x33abc4, 0x33ac40)},   # 1.4.3
          {'step': (0x18, 0x110), 'read1': (0x34, 0x4c, 19), 'read2': (0x4c, 0x58, 22), 'fade': (0x130, 25, 9), 'swap': (0x1a4, 0x3940a261), 'view': (0x9c, 0x15c)},    # 1.4.2 fade registers (x25/s9)
      ]},
 ]}
@@ -421,6 +570,10 @@ MATCH_FRAME_STEP = {'main': [
 # How general each patch is and could be (dm/tools/docs_patches.py "Binding", listed in docs/agents/game-patches.md): what, its binding now, the loosest it could have (goal),
 # purpose, why; blocked or kept: why the gap stays open (cannot close yet, or left open on purpose); checked: what was checked on game files (else a judgement)
 BINDING = [
+    {'what': 'fractional game, cloth and integer fade clocks', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'the timing object, four actor animation sites and four byte fades belong to this game. Matching the actor functions and direct callees plus the relocated '
+            'time constants and shared FrameRateMgr slot allows code movement across updates. A changed clock layout retains the ordinary frame step.',
+     'checked': '1.4.3 main, including the unmodified third animation caller. ARM64 execution covers both timing decisions, actor time factors and the carried 44/53 FPS fade increments'},
     {'what': '60 fps frame step and render scale', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
      'why': "the game's own 1.4.x timing object, anchored on the one caller of nn::oe::TryPopNotificationMessage (which calls the frame step directly) and locating all six functions "
             'and their registers structurally with full code checks, so updates that move code or reallocate registers (such as 1.4.2\'s D-pad fade using x25/s9 vs 1.4.3\'s x24/s10) match '

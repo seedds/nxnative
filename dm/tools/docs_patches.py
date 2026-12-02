@@ -323,15 +323,18 @@ def page():
             for i, r in enumerate(rules):
                 if 'calls' in r:   # anchored: its sites on the reviewed builds
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
-                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0); caps_a = got[0][3]
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    caps_a = sorted({cap for g in got for cap in g[3]})
+                    cap_label = 'launcher capabilities on matching builds' if any(g[3] != caps_a for g in got) else 'launcher capabilities'
                     def _fmt_anchored(g):
-                        head = ', '.join(f'`+{off:#x}`' for off, _ in g[0]) + ' in it'
+                        head = ', '.join(f'`{off:+#x}`' for off, _ in g[0])
+                        head += ' from the anchor' if any(off < 0 for off, _ in g[0]) else ' in it'
                         tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in sites) for label, sites in g[2].items() if sites)
                         return f'{head} ({tail})' if tail else head
                     shown = list(dict.fromkeys(_fmt_anchored(g) for g in got))
                     lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
                                  + 'on the reviewed builds ' + '; '.join(shown)
-                                 + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
+                                 + (f'; {cap_label}: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
                 lines.append(f'- **function-matched frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: a function of {r["size"]:#x} bytes, '

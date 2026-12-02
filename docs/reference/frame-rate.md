@@ -4,6 +4,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 
 ## Frame step
 
+### A virtual display reports every drawable without a presentation time
+
+- **Symptom:** Breath of the Wild on the Great Plateau alternated between one-, two- and three-vsync holds on an active 60 Hz virtual Mac display. The original host averaged 24.2 game fps with a 50.21 ms p95. The display link took 823 of 825 measured frames, while Metal supplied zero positive presentation timestamps.
+- **Cause:** the integer controller interpreted every zero-time drawable callback as a missed frame. The same value can occur on a virtual display while WindowServer composes the game window. A frame deliberately discarded by the host has independent evidence in the presentation queue.
+- **Fix:** the controller can use a zero-time callback as evidence of a miss after it has seen a positive timestamp for the current screen. Before then, queue drops, measured frame intervals and CPU and GPU cost still inform its decisions. A window or screen transition starts a new observation period. Presentation diagnostics retain the raw outcome.
+- **Found on:** [Breath of the Wild 1.9.0](../../dm/games/01007EF00011E000/README.md) on an M6 Mac mini. Changing only presentation feedback in the baseline host raised the same save to 60.0 game fps with a 17.21 ms p95. The rewritten guest, whole-vsync clock and GPU fences were identical.
+
 ### Invalid GPU completion times inflate frame diagnostics
 
 - **Symptom:** after a GPU address fault, a frame's diagnostic GPU time is trillions of milliseconds while adjacent frames report ordinary timings.

@@ -3428,6 +3428,8 @@ static void fstep_tick(const win_t *o, int c) {
     drain_before = fs_drain_late;
     int settled = prev && (f_at != seen_focus || s_at != seen_settle);
     seen_focus = f_at; seen_settle = s_at;
+    static uint64_t screen_since = 1;
+    if (settled) screen_since = o->presents;
     double shown = prev ? span / v : 0, gpu = 0; prev = st; int gpu_on = 0;
     for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; gpu_on = 1; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
@@ -3451,7 +3453,9 @@ static void fstep_tick(const win_t *o, int c) {
     // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
     if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
         uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
-        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, mtl_presented_time(pn), mtl_presented_time(pn - 1), pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
+        double current, previous;
+        mtl_frame_pacing_times(pn, screen_since, &current, &previous);
+        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
     }
     // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
     // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)

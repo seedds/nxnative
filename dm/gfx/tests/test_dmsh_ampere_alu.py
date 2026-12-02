@@ -512,6 +512,40 @@ class PrmtModes(Alu):
                 self.assertIn('PRMT mode 7', str(ctx.exception))
 
 
+class I2iSat(Alu):
+    """I2I.<dst>.S32.SAT (0x038): rejects non-B-slot forms and unrecognized modifier fields; allows form-4 negative immediates."""
+    CTRL = 0x000fe20000000000
+
+    def test_unsupported_forms_are_rejected(self):
+        for form in (0, 2, 3, 7):
+            with self.subTest(form=form):
+                op = (self.CTRL | (1 << 12), 0x0000001300067038 | (form << 9))
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19,))
+                self.assertIn(f'I2I form {form}', str(ctx.exception))
+
+    def test_nonzero_modifier_fields_are_rejected(self):
+        cases = (
+            ('bits_72_75', (self.CTRL | (1 << 8) | (1 << 12), 0x0000001300067238)),
+            ('bits_78_90', (self.CTRL | (1 << 14) | (1 << 12), 0x0000001300067238)),
+            ('reg_bit_62', (self.CTRL | (1 << 12), 0x4000001300067238)),
+            ('reg_bit_63', (self.CTRL | (1 << 12), 0x8000001300067238)),
+            ('cbuf_bit_63', (self.CTRL | (1 << 12), 0x8000000000067a38 | (3 << 54) | (20 << 38))),
+            ('ureg_bit_60', (self.CTRL | (1 << 12), 0x1000000400067c38)),
+        )
+        for name, op in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19,))
+                self.assertIn('I2I with fields', str(ctx.exception))
+
+    def test_negative_immediate_top_bits_are_not_rejected(self):
+        # I2I.S8.S32.SAT R6, -1000 (0xfffffc18): bits 60..63 are 0xf and must clamp to -128 (0xffffff80 = 4294967168u).
+        op = (self.CTRL | (1 << 12), 0xfffffc1800067838)
+        m = re.findall(r'\] = (\w+);', self.kept(op))
+        self.assertEqual(m[-1] if m else None, '4294967168u')
+
+
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
     (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ

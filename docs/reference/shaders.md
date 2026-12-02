@@ -619,6 +619,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_hbh1.py` exercises loose and CPK-contained stages, headerless compute, and invalid ranges and headers.
 - **Found on:** [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](../../dm/games/010051D010FC2000/README.md#shaders).
 
+### Level-5 VFS3 shader archives
+
+- **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` when the RomFS has Level-5's `VFS3` revision 1 archives.
+- **Cause:** The archive puts GLSLC outputs in `.vfxo`, `.pfxo`, `.gfxo` and `.cfxo` members. Compressed members store zstd block bodies with signed lengths in a separate table. Negative lengths mark raw blocks, and the file record selects an archive dictionary or `-1` for no dictionary. [VFS3 format investigation by masagrator](https://github.com/masagrator/NXGameScripts/blob/main/Ni%20No%20Kuni%202/VFS_Unpacker.py)
+- **Fix:** `vfs3.py` uses the archive's file and name tables to locate shader assets. It bounds the file, dictionary and block ranges, reconstructs a zstd frame and checks the decoded size before handing the member to the existing GLSLC reader. The splitter maps the archive in place.
+- **Check:** `test_split_vfs3.py` checks stored and dictionary-compressed shader assets through the splitter and rejects inconsistent sizes and invalid payloads.
+- **Found on:** [Ni no Kuni II: Revenant Kingdom PRINCE’S EDITION](../../dm/games/0100BE7013E06000/README.md#shaders).
+
 ### CRI CPK archives with the table of contents at the end
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` on a game whose RomFS is CRI CPK archives, with many `[RED] /<archive>.cpk/<file>: not CRILAYLA; not scanned` lines; entries the TOC lists as stored start with another file's bytes (`CRILAYLA`, `DXBC`, path or name text).

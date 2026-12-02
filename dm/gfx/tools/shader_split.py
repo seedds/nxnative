@@ -3952,16 +3952,36 @@ def trinity_shaders(path, rel, packs, out):
                 scan_blob(data, f'/{rel}#{name}#{struct.unpack_from("<Q", d, hs[0] + 8 * k)[0]:016x}', out)
 
 UE3_TAG = bytes.fromhex('c1832a9e')   # an Unreal package's tag; Unreal Engine 3 has a positive file version after it (u16, Batman: Arkham Knight 0x360), Unreal Engine 4 a negative legacy version (i32)
-def ue3_package(head): return head[:4] == UE3_TAG and len(head) >= 6 and 0 < struct.unpack_from('<H', head, 4)[0] < 0x8000
+def _ue3_chunk0(head):
+    # BioShock Infinite's core/startup .xxx packages begin directly with a compressed chunk at offset 0 (FileVersion == 0, block size <= 16 MiB, non-zero chunk sizes).
+    return len(head) >= 16 and head[:4] == UE3_TAG and head[4:6] == b'\0\0' and 0 < struct.unpack_from('<I', head, 4)[0] <= 0x1000000 and all(struct.unpack_from('<II', head, 8))
+
+def ue3_package(head):
+    return head[:4] == UE3_TAG and len(head) >= 6 and (0 < struct.unpack_from('<H', head, 4)[0] < 0x8000 or _ue3_chunk0(head))
+
+def _ue3_decode_block(blk, u):
+    # RFC 1950: DEFLATE, a window no larger than 32 KiB, and the CMF/FLG check bits (MK11's Tweakvars.xxx uses 0x28 0x15).
+    is_zlib = len(blk) >= 2 and blk[0] & 0x0f == 8 and blk[0] >> 4 <= 7 and int.from_bytes(blk[:2], 'big') % 31 == 0
+    if is_zlib: return zlib.decompress(blk)
+    import lz4.block
+    try:
+        dec = lz4.block.decompress(blk, uncompressed_size=u)
+        if len(dec) == u: return dec
+    except lz4.block.LZ4BlockError:
+        pass
+    return oodle(blk, u)
 
 def ue3_body(d, label):
     """An Unreal Engine 3 package with its compressed chunks decoded: the summary, then chunks, each {tag, u32 block size, u32 compressed and raw size of the chunk, then per block a u32
-    compressed and raw size} and the blocks (Batman: Arkham Knight: blocks of 0x20000 bytes, Oodle Mermaid, 8C 0A; a block stored whole has its two sizes equal). Zlib blocks are inflated here,
-    the others go to the game's own decoder (oodle). Mortal Kombat 11 serializes the tag, sizes and block table as u64 instead of u32 (the tag's high word is zero).
-    A package without chunks is returned as it is"""
-    i = d.find(UE3_TAG, 4)
-    if i < 0: return d
-    out = [d[:i]]
+    compressed and raw size} and the blocks (Batman: Arkham Knight: blocks of 0x20000 bytes, Oodle Mermaid, 8C 0A; BioShock Infinite: LZ4 blocks, including chunk-at-offset-0 packages;
+    a block stored whole has its two sizes equal). Zlib and LZ4 blocks are inflated here, the others go to the game's own decoder (oodle). Mortal Kombat 11 serializes the tag, sizes and block table
+    as u64 instead of u32 (the tag's high word is zero). A package without chunks is returned as it is"""
+    if _ue3_chunk0(d):
+        i, out = 0, []
+    else:
+        i = d.find(UE3_TAG, 4)
+        if i < 0: return d
+        out = [d[:i]]
     while i < len(d):
         if d[i:i + 4] != UE3_TAG or i + 16 > len(d):
             # Borderlands: Game of the Year Edition pads cooked packages to a 32 KiB boundary after the last chunk.
@@ -3978,11 +3998,7 @@ def ue3_body(d, label):
             c, u = struct.unpack_from(fmt, d, table + 2 * word * k)
             if not c or u != min(bs, us - raw): red(f'{label}: chunk at {i:#x} block {k} has inconsistent sizes')
             blk = span(d, o, c, f'{label} chunk at {i:#x} block {k}')
-            # RFC 1950: DEFLATE, a window no larger than 32 KiB, and the
-            # CMF/FLG check bits. Smaller windows need not start with 0x78
-            # (MK11's Tweakvars.xxx uses 0x28 0x15).
-            is_zlib = len(blk) >= 2 and blk[0] & 0x0f == 8 and blk[0] >> 4 <= 7 and int.from_bytes(blk[:2], 'big') % 31 == 0
-            decoded = blk if c == u else zlib.decompress(blk) if is_zlib else oodle(blk, u)
+            decoded = blk if c == u else _ue3_decode_block(blk, u)
             if len(decoded) != u: red(f'{label}: chunk at {i:#x} block {k} decoded to {len(decoded)} bytes, expected {u}')
             out.append(decoded); o += c; raw += u
         if o - start != cs or raw != us: red(f'{label}: chunk at {i:#x} totals differ from its header')
@@ -4071,14 +4087,46 @@ def ue3_compact_shaders(d, label):
         end = mo + ml
     return out
 
+def _ue3_dnbc_shaders(d, label):
+    """LZ4-compressed DNBC shader arrays inside UE3 packages (BioShock Infinite): {u32 ulen, u32 clen, lz4_block} decompressing to concatenated 0x20-byte-header DNBC records."""
+    import lz4.block
+    out, pos = [], 0
+    while (idx := d.find(b'DNBC', pos)) >= 0:
+        pos = idx + 4
+        if idx < 9 or d[idx - 1] < 0x40: continue
+        ulen, clen = struct.unpack_from('<II', d, idx - 9)
+        if not (0x20 <= ulen <= 0x1000000 and 8 <= clen <= len(d) - (idx - 1)): continue
+        try:
+            dec = lz4.block.decompress(d[idx - 1 : idx - 1 + clen], uncompressed_size=ulen)
+        except lz4.block.LZ4BlockError:
+            continue
+        if len(dec) != ulen or dec[:4] != b'DNBC': continue
+        p = 0
+        while p + 0x20 <= len(dec) and dec[p:p + 4] == b'DNBC':
+            _, ver, code_sz, code_off, ctl_sz, ctl_off, ref_sz, ref_off = struct.unpack_from('<8I', dec, p)
+            if ver != 1: break
+            base = p + 0x20
+            code = dec[base + code_off : base + code_off + code_sz]
+            ctl = dec[base + ctl_off : base + ctl_off + ctl_sz]
+            if len(code) != code_sz or len(ctl) != ctl_sz or ctl[:4] != CTL_MAGIC: break
+            st = glslc_stage(ctl, code)
+            why = check(label, st, ctl, code) if st else 'no stage in the code area header'
+            if why: red(f'{label}: shader record at {idx - 1:#x}+{p:#x} ({st}): {why}')
+            out.append((f'{label}#UE3@{idx - 1:x}+{p:x}', st, ctl, code))
+            p = base + ref_off + ref_sz
+        pos = idx - 1 + clen
+    return out
+
 def ue3_shaders(d, label):
     """Shader records of an Unreal Engine 3 game's shader caches (Batman: Arkham Knight: GlobalShaderCache-Switch.bin, 'BMSG', 1,847 shaders; CombinedShaderCache-Switch.xxx, a package holding
     22,874 once its chunks are decoded, ue3_body; none of 68 other packages sampled holds any): u32 record length, u32 code area length, u32 control length (0x880), on the global cache one more u32,
     then the code area, right followed by its control section. Found by the control section's magic, its code area length (+0x704) back to the code area's magic, and the two lengths in front.
     Mortal Kombat 11 stores control-first records: {u32 control size, u32 code size, u32 0, u32 control size}, then the control (with trailing compiler text/reflection) and the code area.
     Compact UE3 caches (Batman: Arkham Asylum) store no control section at all, only {u32 region_len, u32 meta_len (< 0x880), u32 0, region, meta}, reconstructed via ue3_compact_shaders when the body holds no CTL_MAGIC.
+    BioShock Infinite stores LZ4-compressed DNBC shader arrays inside its .xxx packages (_ue3_dnbc_shaders).
     The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs)"""
-    out = []
+    out = _ue3_dnbc_shaders(d, label)
+    if out: return out
     for m in re.finditer(re.escape(CTL_MAGIC), d):
         c = m.start()
         if c + 0x708 > len(d): continue

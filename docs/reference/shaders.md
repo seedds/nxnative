@@ -1007,6 +1007,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` decodes the sibling package through the existing UE3 and Oodle reader. `ue3_shared_shaders` uses the two array offsets independently, checks their ranges and shader lengths, and uses the usual NVN stage and key logic, including headerless compute.
 - **Found on:** [XCOM 2 Collection](../../dm/games/0100D0B00FB74000/README.md), 33,034 unique keys in XCOM 2 and 39,939 in War of the Chosen.
 
+### Unreal Engine 3 LZ4 packages and DNBC shader arrays
+
+- **Symptom:** `shader_split.py` fails on UE3 `.xxx` packages with `Oodle- or LZ5-compressed game files: set DM_OODLE_HOST …` and finds `0` shaders, or skips core/startup `.xxx` packages that have no `FPackageFileSummary` before their first compressed chunk.
+- **Cause:** Some Unreal Engine 3 Switch ports compress `.xxx` package chunks with **LZ4** instead of zlib or Oodle, and core/startup packages (`Core.xxx`, `Engine.xxx`, `Startup.xxx`, `XCore.xxx`, …) begin directly with a compressed chunk at offset `0` (`FileVersion == 0`, `bs = 0x20000`) rather than a package summary. Inside the decompressed packages, shaders are stored as `{u32 ulen, u32 clen, lz4_block}` streams that decompress to concatenated `0x20`-byte-header `DNBC` (`0x43424e44`, version `1`) records (`code_sz, code_off, ctl_sz, ctl_off, ref_sz, ref_off` relative to `+0x20`).
+- **Fix:** `shader_split.py` (`ue3_package`, `ue3_body`, `_ue3_decode_block`) now detects chunk-at-offset-0 packages (`_ue3_chunk0`) and tries `lz4.block.decompress` (matching exact `u`) before falling back to `oodle()`. `_ue3_dnbc_shaders()` in `ue3_shaders()` decompresses `DNBC` shader arrays and validates each `DNBC` record's `ctl` and `code` via `glslc_stage` and `check`.
+- **Check:** `dm/tools/tests/test_split_shadercache.py` (`Ue3Lz4Dnbc.test_lz4_ue3_body_and_dnbc_shaders`) tests both prefixed and chunk-at-offset-0 LZ4 UE3 packages and `DNBC` shader array extraction.
+- **Found on:** [BioShock Infinite: The Complete Edition](../../dm/games/0100D560102C8000/README.md) (34,367 keys: 20,458 pixel and 13,909 vertex across 2,119 `.xxx` packages).
+
 ### Task and mesh shaders in BNSH, and indirect mesh draws
 
 - **Symptom:** `[RED] shader <key> is not in the shader map` for shaders whose code is in a `.bfsha` the split reads, `[RED] NVN unimplemented function called: nvnCommandBufferDrawMeshTasksIndirect`, and grass and ferns missing.

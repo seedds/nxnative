@@ -106,5 +106,39 @@ class ShadercacheNx(unittest.TestCase):
         with self.assertRaisesRegex(SystemExit, 'no NVN record'): ss.shadercache_nx(container(bad), '/shadercache.nx')
 
 
+class Ue3Lz4Dnbc(unittest.TestCase):
+    @staticmethod
+    def _dnbc_record(code, ctl):
+        ref = b'\x02\0\0\0' + bytes(12)
+        hdr = struct.pack('<8I', int.from_bytes(b'DNBC', 'little'), 1,
+                          len(code), 0, len(ctl), len(code), len(ref), len(code) + len(ctl))
+        return hdr + code + ctl + ref
+
+    @staticmethod
+    def _lz4_chunk(payload):
+        import lz4.block
+        comp = lz4.block.compress(payload, store_size=False)
+        return ss.UE3_TAG + struct.pack('<5I', 0x20000, len(comp), len(payload), len(comp), len(payload)) + comp
+
+    def test_lz4_ue3_body_and_dnbc_shaders(self):
+        import lz4.block
+        raw_dnbc = self._dnbc_record(VS[1], VS[0]) + self._dnbc_record(PS[1], PS[0])
+        comp_dnbc = lz4.block.compress(raw_dnbc, store_size=False)
+        body_payload = b'hdr' + struct.pack('<II', len(raw_dnbc), len(comp_dnbc)) + comp_dnbc + b'tail'
+        # 1) FPackageFileSummary-prefixed package with 32 KiB zero padding
+        pkg_prefixed = ss.UE3_TAG + struct.pack('<HH', 727, 78) + bytes(24) + self._lz4_chunk(body_payload) + bytes(64)
+        self.assertTrue(ss.ue3_package(pkg_prefixed[:32]))
+        dec_prefixed = ss.ue3_body(pkg_prefixed, '/prefixed.xxx')
+        self.assertTrue(dec_prefixed.endswith(body_payload))
+        # 2) Chunk-at-offset-0 package (FileVersion == 0)
+        pkg_chunk0 = self._lz4_chunk(body_payload)
+        self.assertTrue(ss.ue3_package(pkg_chunk0[:32]))
+        self.assertEqual(ss.ue3_body(pkg_chunk0, '/chunk0.xxx'), body_payload)
+        # 3) DNBC shader extraction from the decoded body
+        found = ss.ue3_shaders(body_payload, '/chunk0.xxx')
+        self.assertEqual(len(found), 2)
+        self.assertEqual({st for _, st, _, _ in found}, {'vs', 'ps'})
+
+
 if __name__ == '__main__':
     unittest.main()

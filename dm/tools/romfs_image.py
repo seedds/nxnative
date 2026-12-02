@@ -136,12 +136,17 @@ def pack(src, dst, reuse=False):
     ents = entries(src)
     digest = source_digest(src, ents)
     if reuse and reusable(dst, digest): return len(ents)
-    part = write(ents, dst, copy_file)
-    # A changing source must not publish a mixed image or a reuse stamp for stale data.
-    if source_digest(src, entries(src)) != digest:
-        os.unlink(part)
-        raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
-    publish(part, dst, digest)
+    part = dst + '.part'
+    try:
+        write(ents, dst, copy_file)
+        # A changing source must not publish a mixed image or a reuse stamp for stale data.
+        if source_digest(src, entries(src)) != digest:
+            raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
+        publish(part, dst, digest)
+    except BaseException:
+        try: Path(part).unlink(missing_ok=True)
+        except OSError: pass
+        raise
     return len(ents)
 
 

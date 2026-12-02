@@ -15,7 +15,9 @@ Playable on the Mac. A development build on Apple M6 (macOS 27.2.1, Xcode 27.2) 
 
 ## Frame rate
 
-The game requests a presentation interval of two refreshes on the test display at 60 Hz. The profile uses the game's own interval. Standing in Catwoman's opening fight, the display link averaged 30.0 fps over a 15-second sample (450 frames, 33.33 ms median and 95th-percentile interval). On the first visit, individual frames took up to 86 ms while Metal built new pipelines.
+The game asks NVN to present once every two refreshes. Gameplay reaches 60 fps with its stock engine settings and the [shared display pacing mode](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode). The profile selects one refresh at 60 Hz. The 30 fps option (`DM_FPS_TARGET=30`) uses two refreshes. Both settings apply across builds of this title without executable addresses or cooked config changes.
+
+On an Apple M6 Mac mini at 60 Hz, two runs with the same save, inputs and pipeline archive reached Catwoman's opening fight. Over the same 15 seconds standing in the fight, the display link averaged 29.7 fps with stock pacing and 59.0 fps at the new target. Both the median and 95th-percentile frame intervals dropped from 33.33 ms to 16.67 ms. The following seven seconds averaged 60.0 fps. The fight loaded within 0.2 seconds of the same wall-clock time in both runs, and Catwoman's health matched at four points over 28 seconds. The 30 fps option averaged 29.8 fps over five seconds on the startup warning screen. Metal can still compile pipelines on the first visit.
 
 ## Found on this game
 

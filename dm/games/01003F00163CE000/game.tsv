@@ -31,6 +31,9 @@ sys_resource	0x0
 # ---- Graphics ----
 # The game selects near-zero depth at boot, so offline pipeline bases use main0_z.
 depth_mode	zero
+# The port asks for two refreshes. The stock engine reaches 60 fps with display pacing alone.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/BmGame/=bmgame /Binaries/=binaries

@@ -425,7 +425,7 @@ int main(void) {
     // [prev, st] span actually crosses the pause (paying back 0 vsyncs), and back-to-back window events across Acquire/Present each land on their own frame
     {
       win_t w = {.interval = 1}; _Alignas(8) uint8_t state[64] = {0}; float cap = 60; memcpy(state, &cap, 4);
-      dm_fps_state = state; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; atomic_store(&g_fs_k, 0);
+      dm_fps_state = state; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       const uint64_t vs = 16666667ull; uint64_t t = 1000000000ull;
       // Startup events before frame 1's acquire are absorbed without triggering a stall
       atomic_store(&g_test_focus_in, t - 5000000ull); dm_fstep_settle();
@@ -454,7 +454,7 @@ int main(void) {
       t += vs; g_fs_start = t; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq);
       w.presents = 6; fstep_tick(&w, 60);
       EXPECT("fstep settle: event after acquire lands on frame 6", 3, g_fs.stalls);
-      dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; atomic_store(&g_fs_k, 0);
+      dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       atomic_store(&g_test_focus_in, 0); g_fs_start = g_fs_wait = 0;
     }
     crash_install();   // the same SIGSEGV / SIGBUS handling as production (the page-fault hook is dispatched from within it)

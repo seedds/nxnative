@@ -794,6 +794,28 @@ int main(void) {
         g_nmnt = 0;
     }
 
+    printf("⑫ SD card mount creates nested folder, serves read/write, and releases name on Unmount\n");
+    {   char sd[1100], sdfile[1200], blocker[1100], got[64] = {0};
+        snprintf(sd, sizeof sd, "%s/nested/sdmc", root);
+        snprintf(sdfile, sizeof sdfile, "%s/mod.txt", sd);
+        snprintf(blocker, sizeof blocker, "%s/sd_blocker", root);
+        put(blocker, "not-a-dir");
+        g_nmnt = 0;
+        CHECK(h_fs_IsSdCardInserted() == 1, "IsSdCardInserted reports inserted");
+        setenv("DM_SDCARD", blocker, 1);
+        CHECK(h_fs_MountSdCard("sdmc") == RES_FAIL && !h_fs_IsMounted("sdmc"), "MountSdCard fails when DM_SDCARD is a regular file");
+        setenv("DM_SDCARD", sd, 1);
+        CHECK(h_fs_MountSdCard("sdmc") == RES_OK && h_fs_IsMounted("sdmc"), "MountSdCard creates missing nested DM_SDCARD and mounts it");
+        CHECK(h_fs_CreateFile("sdmc:/mod.txt", 0) == RES_OK && write_save("sdmc:/mod.txt", "fast") == RES_OK, "write file on sdmc:");
+        CHECK(same(sdfile, "fast") && read_fs("sdmc:/mod.txt", got, sizeof got) && !strcmp(got, "fast"), "read file back from sdmc:");
+        h_fs_Unmount("sdmc");
+        CHECK(!h_fs_IsMounted("sdmc"), "Unmount releases SD card mount name");
+        CHECK(h_fs_MountSdCardDebug("sdmc") == RES_OK && h_fs_IsMounted("sdmc"), "MountSdCardForDebug remounts released name");
+        h_fs_Unmount("sdmc");
+        unsetenv("DM_SDCARD");
+        g_nmnt = 0;
+    }
+
     char cmd[1200]; snprintf(cmd, sizeof cmd, "rm -rf '%s'", root); system(cmd);
     printf("== %d checks, %d failed ==\n", checks, fails);
     return fails != 0;

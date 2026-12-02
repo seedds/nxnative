@@ -2,6 +2,7 @@
 //   rom   → $DM_ROMFS (default $DM_ROOT/romfs, read-only; the game parses the storage blocks in it itself)
 //   save  → $DM_SAVE (must be set, pointing to this run's copy of the standard save save_ref; if unset, report a failure and abort)
 //   temp  → $DM_TEMP (default $DM_ROOT/run/platform/temp)
+//   sdmc (any name MountSdCard is given) → $DM_SDCARD (default $DM_ROOT/sdmc, releasable on Unmount)
 // Paths look like "rom:/data/x". FileHandle / DirectoryHandle are 8 bytes passed by value, here they store the host fd (FH_OUT) / DIR*.
 // Struct layout follows the public Horizon ABI: DirectoryEntry = {char name[0x301], pad[3], s8 type, pad[3], s64 size} (0x310 bytes).
 #include "hle.h"
@@ -811,6 +812,42 @@ HLE_FORCE("_ZN2nn2fs26GetUtf16EntryNameLengthMaxEPbPmPKc", "fsp-srv; host mounts
 HLE_FORCE("_ZN2nn2fs21MountTemporaryStorageEPKc", "fsp-srv; temporary storage → host directory", Result, h_fs_MountTemp, const char *name) {
     char b[1024]; return mount(name, envdir("DM_TEMP", "run/platform/temp", b, sizeof b), 0);
 }
+static int mkdir_p(const char *path) {
+    char buf[1024];
+    if (!path || !*path || strlcpy(buf, path, sizeof buf) >= sizeof buf) { errno = ENAMETOOLONG; return -1; }
+    size_t len = strlen(buf);
+    while (len > 1 && buf[len - 1] == '/') buf[--len] = 0;
+    for (char *p = buf + 1; *p; p++) {
+        if (*p != '/') continue;
+        *p = 0;
+        if (mkdir(buf, 0755) && errno != EEXIST) return -1;
+        *p = '/';
+    }
+    if (mkdir(buf, 0755) && errno != EEXIST) return -1;
+    struct stat st;
+    if (stat(buf, &st)) return -1;
+    if (!S_ISDIR(st.st_mode)) { errno = ENOTDIR; return -1; }
+    return 0;
+}
+static Result mount_sd_card(const char *name) {
+    if (!name || !*name) return RES_FAIL;
+    char b[1024];
+    const char *dir = envdir("DM_SDCARD", "sdmc", b, sizeof b);
+    if (mkdir_p(dir)) {
+        LOG("[RED] fs mount SD card %s: cannot create %s (%s)", name, dir, strerror(errno));
+        return RES_FAIL;
+    }
+    return mount_releasable(name, dir, 0);
+}
+// SD card (e.g. a mod or homebrew reading its files from sdmc:): host folder $DM_SDCARD (default $DM_ROOT/sdmc,
+// created on first mount; iOS sets Documents/sdmc). Releasable so nn::fs::Unmount releases the mount name.
+HLE_FORCE("_ZN2nn2fs11MountSdCardEPKc", "fsp-srv; SD card → host directory", Result, h_fs_MountSdCard, const char *name) {
+    return mount_sd_card(name);
+}
+HLE_FORCE("_ZN2nn2fs19MountSdCardForDebugEPKc", "fsp-srv; SD card → host directory", Result, h_fs_MountSdCardDebug, const char *name) {
+    return mount_sd_card(name);
+}
+HLE_FORCE("_ZN2nn2fs16IsSdCardInsertedEv", "fsp-srv; the SD card is the host directory, always inserted", int, h_fs_IsSdCardInserted, void) { return 1; }   // bool in w0
 // Cache storage (Tears of the Kingdom; its first list call opened fsp-srv and aborted in sm::Initialize): storage <index> is the host folder <temporary storage>_cache<index>,
 // created when it is created or mounted; creating an existing one succeeds
 static const char *cache_dir(int index, char *b, size_t n) { char t[1024]; snprintf(b, n, "%s_cache%d", envdir("DM_TEMP", "run/platform/temp", t, sizeof t), index); return b; }

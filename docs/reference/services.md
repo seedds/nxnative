@@ -460,6 +460,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** static analysis reported in [issue #313](https://github.com/seedds/nxnative/issues/313#issuecomment-6543080671); reproduced without game files.
 - **Check:** `t_save_sync_metadata` injects open, write, close and rename failures into the production writer, including simultaneous write/close failures and cleanup changing `errno`. It checks descriptor closure, preservation of existing metadata, diagnostics and a successful replacement. No cloud service or gameplay validation is claimed.
 
+### SD card mounts (`MountSdCard`)
+
+- **Symptom:** a mod or title calling `nn::fs::MountSdCard`, `MountSdCardForDebug`, or `IsSdCardInserted` connects directly to `fsp-srv` and aborts (`Result 0xE15`).
+- **Cause:** `hle_fs.c` had no forced take-over for SD card mounting or presence queries.
+- **Fix:** `hle_fs.c` takes over `nn::fs::MountSdCard`, `MountSdCardForDebug`, and `IsSdCardInserted` (true), mounting `$DM_SDCARD` (default `$DM_ROOT/sdmc`, created including missing parents on first mount; iOS sets `Documents/sdmc`) through `mount_releasable` so `nn::fs::Unmount` releases the mount name cleanly.
+- **Check:** `dm/host/tests/t_fs.c` covers `IsSdCardInserted`, nested `DM_SDCARD` creation, failing cleanly when `DM_SDCARD` is a file, read/write on `sdmc:/`, and `Unmount` + remount via `MountSdCardForDebug`.
+- **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #3158).
+
 ## Add-on content
 
 ### Add-on content from `DM_AOC_DIR`

@@ -81,6 +81,21 @@ def image_with(img, start, words, keep=None):
     return out
 
 
+def patch_registry_code():
+    """Compile the rewriter's registry and cut application for the synthetic images."""
+    source = TOOLS / 'patch_nso.py'
+    body = ast.parse(source.read_text()).body
+
+    def assignment(name):
+        return next(i for i, node in enumerate(body)
+                    if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name)
+
+    # Timing-page allocation depends on the NSO layout, exercised by the CLI tests.
+    registry = body[assignment('SHARED'):assignment('HAS_FRAME_STEP')]
+    cuts = body[assignment('ALIAS_APPLIED'):assignment('KEYS')]
+    return compile(ast.Module(body=registry + cuts, type_ignores=[]), str(source), 'exec')
+
+
 class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
@@ -529,10 +544,7 @@ class Matching(unittest.TestCase):
         self.assertIn('2 implementations match', messages[0])
 
     def test_registry_scopes_rules_and_preserves_known_builds(self):
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
             for gid in ('0100000000000001', '0100000000000002'):
@@ -563,10 +575,7 @@ class Matching(unittest.TestCase):
 
     def test_registry_reports_what_an_unregistered_build_lost(self):
         # the repository profile's build rows name the registered builds of the module, whose CUTS the unregistered build did not get
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, known = '0100000000000001', 'ab' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
@@ -588,10 +597,7 @@ class Matching(unittest.TestCase):
     def test_sdk_wide_rules_apply_to_every_build_without_cuts(self):
         # sdk_patches.py's MATCH_CUTS apply to every game's sdk of a build with no CUTS, the selected profile's own builds too (without a match.tsv: they lost nothing); an empty
         # CUTS list keeps Nintendo's code; a miss is not red
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, own, kept = '0100000000000001', 'cd' * 16, 'ef' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir()
@@ -621,10 +627,7 @@ class Matching(unittest.TestCase):
     def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
         # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv
         with self.assertRaises(ValueError): validate(dict(self.rule, alias_only='yes'))
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, known = '0100000000000001', 'ab' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')

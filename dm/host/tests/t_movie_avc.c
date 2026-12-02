@@ -761,13 +761,19 @@ static void save_color_key(void *md, const char *key, int value) {
 static void ignore_rect(void *md, const char *key, int l, int t, int r, int b) {
     (void)md; (void)key; (void)l; (void)t; (void)r; (void)b;
 }
+static const char *output_mime;
+static void save_mime(void *md, const char *key, const char *mime) {
+    (void)md; assert(!strcmp(key, "mime")); output_mime = mime;
+}
 static void color_keys(void) {
     mdec_t d = {.type = MD_TYPE_AVC, .fmt = MD_FMT_NV12, .w = 1920, .h = 1080, .avc = mavc_new(NULL)};
     G.set_i32 = save_color_key;
     G.set_rect = ignore_rect;
+    G.set_str = save_mime;
     int key = -1;
     md_format(&d, &key);
     assert(key == 3);   // SDK 4.4.1, BT.709 limited
+    assert(!strcmp(output_mime, "video/raw"));
     G.native_color_keys = 1;
     md_format(&d, &key);
     assert(key == 2);   // SDK 7.3.2, same planes
@@ -787,6 +793,9 @@ static void color_keys(void) {
     G.native_color_keys = 0;
     md_format(&d, &key);
     assert(key == 4);
+    d.type = MD_TYPE_AAC;
+    md_format(&d, &key);
+    assert(!strcmp(output_mime, "audio/raw"));
     puts("movie NV12 metadata: SDK 4.4.1 and 7.3.2 keys match the matrix and delivered range");
 }
 

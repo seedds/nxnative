@@ -12,6 +12,7 @@ void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
+void crash_install(void);
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
@@ -44,6 +45,7 @@ static void same_as_whole(id<MTLBuffer> patched, const char *label) {
 
 int main(void) { @autoreleasepool {
     setenv("DM_NVN_RT_RECYCLE", "0", 1);
+    crash_install();
     mtl_init();
     uint8_t *ma = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (ma == MAP_FAILED) abort();
     pool_t a = {0}; pool_builder_t pb = {.mem = ma, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
@@ -119,6 +121,29 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 6; i++) { TOGGLE(i & 1); table(); }
     CHECK(g_pool_spare_bytes == spare_sum() && g_pool_spare_bytes <= g_pool_spare_cap && g_npool_spare <= 2, "with a cap of two tables, two spares at most");
     g_pool_spare_cap = cap0;
+
+    // The same bindless registration must read new CPU writes at the next submission.
+    uint8_t *stream = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (stream == MAP_FAILED) abort();
+    pool_t streamed_pool = {0};
+    pb = (pool_builder_t){.mem = stream, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&streamed_pool, (const NVNmemoryPoolBuilder *)&pb), "streamed pool initialized");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&streamed_pool, 0);
+    NVNtexture streamed = {0};
+    CHECK(h_nvnTextureInitialize(&streamed, &tb), "streamed texture initialized");
+    memset(stream, 0x55, ((tex_t *)&streamed)->L.size);
+    mtl_reg_tex(1, (const tex_t *)&streamed, NULL);
+    mtl_reg_tex(7, (const tex_t *)&streamed, NULL);
+    id<MTLBuffer> before = table();
+    uint64_t first = ents(before)[1];
+    CHECK(first != ents(before)[count(before)] && ents(before)[7] == first, "both IDs sample the first upload");
+    CHECK(table() == before, "unchanged content keeps the table");
+    uint64_t reg = g_reg_gen, uploads = g_pkg_reuploads;
+    memset(stream, 0xcc, ((tex_t *)&streamed)->L.size);
+    id<MTLBuffer> after = table();
+    CHECK(g_reg_gen == reg && g_pkg_reuploads == uploads + 1, "a CPU write re-uploads without re-registering the texture");
+    CHECK(after != before && ents(after)[1] != first && ents(after)[7] == ents(after)[1], "both IDs sample the new upload");
+    CHECK(ents(before)[1] == first && ents(before)[7] == first, "earlier draws keep the previous table and upload");
 
     printf("t_pool_replay: %d checks, %d failed\n", checks, failed);
     return failed != 0;

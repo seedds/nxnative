@@ -32,8 +32,9 @@ Update 1.23.55063 (v655360) over the base game, SDK 13.3.5. Unity 2019.4.36f1 IL
 
 ## Frame rate
 
-- 30 fps, as on the Switch: the game sets present interval 1 at its window and 2 once it runs. On the Mac (M-series) frame time p50 33.34 ms, p95 33.49 ms in the world. Long frames on the first run are pipeline compiles (30–45 ms each); GPU time is 4–18 ms a frame.
-- Not tried: `present_interval display` for 60 fps.
+The game requests 30 fps and two vblanks per frame. The profile defaults to 60 fps, and the launcher's **Frame rate** setting also offers 30 fps. The shared Unity frame-rate control finds `Application.targetFrameRate` and `QualitySettings.vSyncCount` from their registered internal calls in both base build 42575 and update 1.23.55063. At the new default, the host raises Unity's target from 30 to 60, sets the count from two to one, and paces presentation every vblank. `DM_FPS_TARGET=0` restores the game's original timing in a direct host run. [Unity frame pacing](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+On Apple M6 with macOS 27.2.1, both caps reached the crash site from a new Survival game. In a 19-second comparison standing still at the same reloaded checkpoint, stock averaged 26.9 displayed fps with a 33.29 ms median game frame time. The new default averaged 61.9 displayed fps with a 16.46 ms median. Both checkpoint runs exited cleanly with zero red diagnostics. The base executable was checked offline. Gameplay tests used update 1.23.55063.
 
 ## Audio
 

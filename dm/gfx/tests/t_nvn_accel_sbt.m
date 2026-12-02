@@ -169,10 +169,12 @@ static int sbt_run(void) { @autoreleasepool {
 
     h_nvnBufferFinalize(&top_buffer);h_nvnMemoryPoolFinalize(&top_pool);free(top_memory);res_remove(sbt_records);sbt_records=nil;
     mtl_queue_forget(910004);for(unsigned i=0;i<buffer_count;i++)h_nvnBufferFinalize(&buffers[i]);h_nvnCommandBufferFinalize(&commands);mtl_pool_del(memory);nvn_dirty_remove_range(memory);free(memory);
-    printf("t_nvn_accel_sbt: %d checks, %d failed (encoder thread %s)\n",checks,failed,getenv("DM_NVN_ENC_THREAD"));return failed!=0;
+    printf("t_nvn_accel_sbt: %d checks, %d failed (encoder thread %s, as %s)\n",checks,failed,getenv("DM_NVN_ENC_THREAD"),g_as_mtl3_force?"mtl3":"mtl4");return failed!=0;
 } }
 int main(int argc,char **argv) {
-    if(argc>1){setenv("DM_NVN_ENC_THREAD",argv[1],1);return sbt_run();}
+    if(argc>1){setenv("DM_NVN_ENC_THREAD",argv[1],1);if(argc>2)g_as_mtl3_force=atoi(argv[2]);return sbt_run();}
     extern char **environ;int result=0;
-    for(int mode=0;mode<2;mode++){char *args[]={argv[0],mode?"1":"0",NULL};pid_t pid;int status=0;if(posix_spawn(&pid,argv[0],NULL,NULL,args,environ)||waitpid(pid,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))result=1;}return result;
+    for(int mtl3=0;mtl3<2;mtl3++)
+        for(int mode=0;mode<2;mode++){char *args[]={argv[0],mode?"1":"0",mtl3?"1":"0",NULL};pid_t pid;int status=0;if(posix_spawn(&pid,argv[0],NULL,NULL,args,environ)||waitpid(pid,&status,0)<0||!WIFEXITED(status)||WEXITSTATUS(status))result=1;}
+    return result;
 }

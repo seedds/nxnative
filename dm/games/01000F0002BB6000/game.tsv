@@ -1,0 +1,26 @@
+# Wargroove (Switch, 2.1.7). Halley on SDK 9.3.0 with NVN.
+# Format: see dm/games/README.md
+
+title_id	01000F0002BB6000
+program_id	01000F0002BB6000
+name	Wargroove
+ipa	Wargroove.ipa
+app_category	public.app-category.strategy-games
+
+build	v917504	2.1.7	main=19a9436dc75ce18aa5f6c63d1c0fb165	subsdk0=7040311f0662e3519cf01fdaca364112	sdk=230994acc1eb0f13878dd155361beff3
+package	v917504
+shader_versions	v917504
+
+modules	main subsdk0 sdk
+romfs_marker	movie.dat
+zip_store	.dat:.metallib
+
+# The NPDM declares no system resource. The game uses the application pool for its heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/=romfs
+shader_note	Wargroove shaders

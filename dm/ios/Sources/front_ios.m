@@ -16,6 +16,7 @@
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
+#include "dm_lan_peers.h"
 #import "CloudSaves.h"
 
 void dm_gamepad_active(void);
@@ -157,6 +158,11 @@ static void launcher_done(void) { [g_root startGame]; }
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
     if (self.game) return;
+    const char *net = getenv("DM_NETWORK");
+    if (net && !strcmp(net, "lan")) {
+        dm_lan_apply_saved_peers();
+        dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
+    }
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
     const char *dev = front_ios_device_check();

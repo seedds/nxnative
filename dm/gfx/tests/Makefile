@@ -174,6 +174,12 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+t_aniso_replay: t_aniso_replay.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_aniso_replay.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_aniso_replay
+check_t_aniso_replay: t_aniso_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_aniso_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_aniso_replay
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
@@ -190,6 +196,8 @@ t_link_latch_cb: t_link_latch_cb.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_link_latch_cb.m $(MTL_T_SRC) $(FW)
 t_link_latch: t_link_latch.c ../nvn/nvn_link_latch.h
 	clang -O1 -Wall -o $@ t_link_latch.c
+t_gpu_keep: t_gpu_keep.c ../nvn/nvn_gpu_keep.h
+	clang -O1 -Wall -o $@ t_gpu_keep.c
 t_present_history: t_present_history.c ../nvn/nvn_present_history.h
 	clang -O2 -Wall -Wextra -Werror -o $@ t_present_history.c
 t_present_history_tsan: t_present_history.c ../nvn/nvn_present_history.h
@@ -1170,6 +1178,14 @@ t_depth_mode: t_depth_mode.m $(MTL_T_DEP)
 .PHONY: check_t_depth_mode
 check_t_depth_mode: t_depth_mode
 	./t_depth_mode
+
+# Indirect conversion cache across native task/mesh draws, sb_ro storage buffers, draw shader writes + barriers, and sparse aliases
+t_ixc_mesh: t_ixc_mesh.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ixc_mesh.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ixc_mesh
+check_t_ixc_mesh: t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

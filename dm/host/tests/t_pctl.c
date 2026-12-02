@@ -8,7 +8,8 @@ void dm_applet_leave(void) {}
 #include <sys/stat.h>
 #include <unistd.h>
 
-static int unexpected, checks, fails;
+static int unexpected, checks, fails, g_net_on;
+int dm_net_enabled(void) { return g_net_on; }
 void *guest_sym(const char *name) { (void)name; unexpected++; return NULL; }
 module_t *module_of(const void *p) { (void)p; unexpected++; return NULL; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; unexpected++; }
@@ -96,15 +97,27 @@ int main(void) {
     const uint64_t agc_uid[2] = {1, 2};
     CHECK(agc(agc_uid) == 0, "a user under the minimum age: not permitted, as the free communication queries answer");
     const unsigned args[] = {0, 1, 0x100, 0x101, ~0u};
-    if (available) CHECK(available() == 0, "communication unavailable before any permission query");
+    g_net_on = 0;
+    if (available) CHECK(available() == 0, "communication unavailable offline before any permission query");
     for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
-        if (check) CHECK(check(args[i]) == 0, "permission query denies communication, with or without UI");
-        if (begin) CHECK(begin(args[i]) == 0, "begin agrees with the permission query");
+        if (check) CHECK(check(args[i]) == 0, "permission query denies communication offline, with or without UI");
+        if (begin) CHECK(begin(args[i]) == 0, "begin agrees with the permission query offline");
         if (stereo) CHECK(stereo(args[i]) == 0, "stereoscopic 3D not permitted: no VR display, as pl::BeginVrMode answers");
         if (end) end();
-        if (check) CHECK(check(args[i]) == 0, "ending communication does not grant permission");
-        if (available) CHECK(available() == 0, "permission queries do not make communication available");
+        if (check) CHECK(check(args[i]) == 0, "ending communication does not grant permission offline");
+        if (available) CHECK(available() == 0, "permission queries do not make communication available offline");
     }
+    // With opt-in networking enabled (DM_NETWORK=lan / online), free communication is permitted without parental controls, while VR and AGC stay denied.
+    g_net_on = 1;
+    if (available) CHECK(available() == 1, "communication available when DM_NETWORK is enabled");
+    for (size_t i = 0; i < sizeof args / sizeof *args; i++) {
+        if (check) CHECK(check(args[i]) == 1, "permission query allows communication in network mode");
+        if (begin) CHECK(begin(args[i]) == 1, "begin allows communication in network mode");
+        if (stereo) CHECK(stereo(args[i]) == 0, "stereoscopic 3D stays denied in network mode");
+        if (end) end();
+    }
+    CHECK(agc(agc_uid) == 0, "under-minimum-age AGC stays denied in network mode");
+    g_net_on = 0;
     // GameChat's camera video storage with no camera: blank images of the size, their handles in the 0xe0-byte storage type, released at Finalize; the game's buffer needs a page
     size_t (*lsize)(int, int, int) = hook("_ZN2nn4chat35CalculateLocalCameraVideoBufferSizeEiii");
     void (*linit)(void *, int, int, int, void *, size_t) = hook("_ZN2nn4chat33InitializeLocalCameraVideoStorageEPNS0_20LocalCameraVideoTypeEiiiPvm");

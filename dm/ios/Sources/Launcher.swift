@@ -114,8 +114,10 @@ private struct LauncherView: View {
         // Rotation turns the screen as soon as it is picked, before Play (front_ios.m dm_rotation_set); the saved pick at once when the screen shows
         .onAppear {
             refreshCloudSaves()
+            LanPlay.follow(m)
             if let v = m.values["DM_ROTATION"] { dm_rotation_set(v) }
         }
+        .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
         .onChange(of: m.values["DM_ROTATION"]) { _, v in if let v { dm_rotation_set(v) } }
     }
 
@@ -148,7 +150,10 @@ private struct LauncherView: View {
                 let rows = m.rows(in: section)
                 if !rows.isEmpty {
                     Section(section) {
-                        ForEach(rows) { SettingRow(s: $0, m: m) }
+                        ForEach(rows) { row in
+                            SettingRow(s: row, m: m)
+                            if row.env == "DM_NETWORK", m.values["DM_NETWORK"] == "lan" { LanPeersField(m: m) }
+                        }
                     }
                 }
             }
@@ -263,8 +268,9 @@ public func dmShowLauncher(_ viewController: UnsafeMutableRawPointer, _ done: @c
     var host: UIViewController?
     let view = LauncherView(m: model) {
         guard let h = host else { return }
-        host = nil
         model.apply()
+        LanPlay.finish()
+        host = nil
         h.dismiss(animated: false) { done() }
     }
     let h = DmHostingController(rootView: view)

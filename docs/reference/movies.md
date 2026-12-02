@@ -56,6 +56,14 @@ The SDK's movie library (`movie::Decoder`, `movie::Extractor`), which the host t
 - **Fix:** the host now sets everything the SDK's `DecoderImpl::GetOutputBufferFormatFromDecoder` (SDK 19 `subsdk0+0x121f50`) does: also `nv12-uv-stride`, the luma (Y) stride as for any NV12 picture, `nv12-width` and `nv12-height` (`md_format` in `hle_movie.c`).
 - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (the grey picture); [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md) (SDK 8.2.1, CRI middleware; one boot: the crash).
 
+### Decoded output includes its media type
+
+- **Symptom:** The game throws `Invalid texture size` when it receives the first decoded video frame.
+- **Cause:** Halley reads `mime` from the decoder's output format before copying the width and height (`main+0x8764a0`). The SDK forwards the MediaCodec string to the client (`subsdk0+0x1136a8` in NintendoSDK_movie 9.3.0). The host omitted it, so Halley left both dimensions zero.
+- **Fix:** `md_format` sets the MIME type of the decoded data through the SDK's `MediaData::SetString`. The video output reports `video/raw` and PCM reports `audio/raw`.
+- **Check:** `t_movie_avc` checks both output types. Wargroove's intro writes 1920 × 1080 NVN textures, plays its AAC audio and proceeds to the menu.
+- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md).
+
 ### `nv12-colorspace` picks the game's YUV matrix
 
 - **Symptom:** a movie decodes and its sound plays, but the picture is black: `DM_MOVIE_TRACE=1` shows pictures coming out, the pass dump shows the two planes uploaded and one quad drawn, and the uniform block of the conversion shader (`DM_NVN_CBDUMP`) is all zeros.
@@ -253,6 +261,14 @@ A decoder hands out as many outputs as it has slots, and while every slot is tak
 - **Cause:** the player opens an AudioOut of its own (`main+0xe92c2c`), sizes its buffers by the audio decoder's `GetOutputBufferSize`, decodes straight into them (`SetDataAndCapacity` with that size) and appends each whole, advancing its audio clock by size / 4 samples (`main+0xe92a74`). The host answered 128 KB, a bound for any Vorbis packet, so every 4 KB AAC frame played as 0.68 s and the clock crawled (a temporary log of `AppendAudioOutBuffer` showed 131,072-byte buffers).
 - **Fix:** an AAC decoder now reports one frame: 1024 samples per channel, 2048 with SBR (object type 5 or 29 in the AudioSpecificConfig), which is what each output holds; Vorbis keeps the bound, its packets vary in length.
 - **Found on:** [Mario vs. Donkey Kong](../../dm/games/0100B99019412000/README.md) (1.0.1, the same movie as in [AAC decoders offer at most 32 outputs](#aac-decoders-offer-at-most-32-outputs)).
+
+### The AAC output capacity and the decoded frame
+
+- **Symptom:** The intro stalls after `movie: client audio output buffer is 2048 bytes, this packet needs 4096`.
+- **Cause:** Halley's player divides the SDK's output capacity by two to size its PCM16 buffer (`main+0x8756ec` in Wargroove 2.1.7). NintendoSDK_movie 9.3.0 reports 4096 bytes per channel (`subsdk0+0x123480`). The host had reported the size of one decoded LC frame, 2048 bytes per channel, so the client allocated half a frame. The same SDK capacity calculation is present in sampled movie modules from 4.4.1 through 20.5.22.
+- **Fix:** At the first AAC decoder, the host looks for Halley's `NXMoviePlayer` RTTI name and `Movie/NX` plugin name in the executable's read-only data. A match selects the SDK capacity. The decoded byte count stays the size of the packet. Other players keep the frame-sized answer used by [Mario vs. Donkey Kong](#aac-output-buffer-size-is-one-frame), whose player appends its full allocation to AudioOut.
+- **Check:** Both Wargroove games received 8,192 bytes for stereo AAC and played through their intro movies to the title menu with automatic detection. `t_movie_vpx` checks the Halley match, the 4,096-byte stereo AAC-LC reply for other players and the 8,192-byte SBR reply.
+- **Found on:** [Wargroove 2.1.7](../../dm/games/01000F0002BB6000/README.md) and [Wargroove 2, version 1.2.12](../../dm/games/0100AD401A2F0000/README.md).
 
 ## Native-texture output
 

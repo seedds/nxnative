@@ -1,4 +1,4 @@
-"""Ordinary and short version 8 paks, and version 1 shader archives, with synthetic data only."""
+"""Version 5 and version 8 paks, and version 1 shader archives, with synthetic data only."""
 from pathlib import Path
 import struct
 import sys
@@ -18,14 +18,14 @@ def fstr(s):
 
 
 def entry(off, size, raw, meth, blocks, bsz, short=False):
-    """FPakEntry as the index and the data header write it (version 8: block bounds from the entry's start)"""
+    """FPakEntry as the index and the data header write it, with entry-relative block bounds."""
     b = struct.pack('<qqqB' if short else '<qqqI', off, size, raw, meth) + bytes(20)
     if meth: b += struct.pack('<i', len(blocks)) + b''.join(struct.pack('<qq', s, e) for s, e in blocks)
     return b + struct.pack('<BI', 0, bsz)
 
 
-def pak(path, files, *, short=False, fifth_slot=False, codec=None):
-    """files: [(name, data, compress)] → a version 8 pak whose footer names codec (default Zlib) as method 1 or 5"""
+def pak(path, files, *, version=8, short=False, fifth_slot=False, codec=None):
+    """Write (name, data, compress) entries to a version 5 Zlib pak or a version 8 pak with named compression."""
     body, index = b'', b''
     method = 5 if fifth_slot else 1
     cname, compress = (codec[0].encode(), codec[1]) if codec else (b'Zlib', zlib.compress)
@@ -41,8 +41,10 @@ def pak(path, files, *, short=False, fifth_slot=False, codec=None):
             body += e + data
         index += fstr(name) + e
     index = fstr('../../../') + struct.pack('<i', len(files)) + index
-    names = bytes(32 * 4) + cname.ljust(28, b'\0') if fifth_slot else cname.ljust(32, b'\0') + bytes(32 * (3 if short else 4))
-    foot = bytes(16) + b'\0' + struct.pack('<IIQQ', uepak.PAK_MAGIC, 8, len(body), len(index)) + bytes(20) + names
+    foot = b'\0' + struct.pack('<IIQQ', uepak.PAK_MAGIC, version, len(body), len(index)) + bytes(20)
+    if version == 8:
+        names = bytes(32 * 4) + cname.ljust(28, b'\0') if fifth_slot else cname.ljust(32, b'\0') + bytes(32 * (3 if short else 4))
+        foot = bytes(16) + foot + names
     path.write_bytes(body + index + foot)
 
 
@@ -53,6 +55,30 @@ def v1_archive(records):
         entries.extend(sha + struct.pack('<QIIB', len(code), len(data), raw, freq))
         code.extend(data)
     return struct.pack('<II', 1, len(records)) + entries + code
+
+
+class Version5(unittest.TestCase):
+    def test_short_footer_relative_blocks_and_shared_archive(self):
+        shader = b'LSLG' + bytes(range(256)) * 8
+        material = 'game/material.uexp'
+        name = 'game/shaderarchive-global-glsl_switch.ushaderbytecode'
+        archive = v1_archive([(bytes(20), zlib.compress(shader), len(shader), 0)])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'game-Switch.pak'
+            pak(path, [(material, b'cooked package', False), (name, archive, True)], version=5)
+            parsed = uepak.Pak(str(path))
+            with parsed.f:
+                self.assertEqual(uepak.magic_back(parsed.f), (0x2c, 5))
+                offset = parsed.entry(name)['off']
+                assert isinstance(offset, int)
+                self.assertGreater(offset, 0)
+                self.assertEqual(parsed.read(name), archive)
+            self.assertEqual(uepak.pak_shader_sources(str(path)), (True, True))
+            jobs, _ = ss.ue_legacy_jobs([(str(path), path.name)])
+            self.assertEqual(jobs, [(str(path), path.name, (ss.UE_LEGACY, (material,)))])
+            listing, need_oodle = uepak.job(tmp, 'unused-main', str(Path(tmp) / 'work'))
+            self.assertEqual([(item['name'], item['shaders']) for item in listing], [(Path(name).name, 1)])
+            self.assertEqual(need_oodle, 0)
 
 
 class Version8(unittest.TestCase):

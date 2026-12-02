@@ -120,5 +120,11 @@ int main(void) {
     assert(h_sk_Recv(wildcard, data, sizeof data, SK_MSG_DONTWAIT) == -1 && h_sk_GetLastError() == SK_EAGAIN);
     int clash = h_nsk_Socket(2, 2, 0); assert(clash >= 0 && h_nsk_Bind(clash, b, 16) == -1 && h_sk_GetLastError() == SK_EADDRINUSE);
     assert(h_sk_Close(clash) == 0 && h_sk_Close(specific) == 0 && h_sk_Close(wildcard) == 0);
+    // Offline name resolution and cancel handles keep EAI_FAIL / ENETDOWN (50) and create no resolver queue.
+    void *ai_res = (void *)1;
+    assert(h_sk_GetAddrInfo("127.0.0.1", "80", NULL, &ai_res) == 4 && ai_res == NULL);
+    dm_sk_set_errno(0); assert(h_sk_GetHostEnt21("127.0.0.1") == NULL && dm_sk_errno() == SK_ENETDOWN);
+    dm_sk_set_errno(0); assert(h_sk_RequestCancel() == 0 && dm_sk_errno() == SK_ENETDOWN);
+    dm_sk_set_errno(0); assert(h_sk_Cancel(0) == -1 && dm_sk_errno() == SK_ENETDOWN);
     puts("ok t_net_loopback"); return 0;
 }

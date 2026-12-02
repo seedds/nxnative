@@ -255,9 +255,11 @@ static void check_loopback_room(void) {
     match.network_type = 3;   // NetworkType_All bitmask includes NetworkType_Ldn (2)
     match.ssid = ap_ni.common.ssid;
     match.flag = LDN_FILTER_LCID | LDN_FILTER_SCENE | LDN_FILTER_NETTYPE | LDN_FILTER_SSID;
-    CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &match) == RES_OK && nscan == 1 &&
-          scanned[0].ldn.adv_size == sizeof adv1 && !memcmp(scanned[0].ldn.adv, adv1, sizeof adv1),
-          "Scan discovers AP with matching filter and advertise data");
+    int found_ap = ldn_scan(&sta1, scanned, &nscan, 4, &match) == RES_OK && nscan == 1;
+    CHECK(found_ap, "Scan discovers exactly one AP with matching filter");
+    if (!found_ap) goto cleanup_sta1;
+    CHECK(scanned[0].ldn.adv_size == sizeof adv1 && !memcmp(scanned[0].ldn.adv, adv1, sizeof adv1),
+          "Scan returns the AP's advertise data");
 
     ldn_usercfg u1 = {.user_name = "Visitor1"};
     CHECK(ldn_connect(&sta1, &scanned[0], &u1, 3) == RES_OK && ldn_get_state(&sta1) == LDN_STA_CONNECTED,
@@ -327,6 +329,7 @@ static void check_loopback_room(void) {
     CHECK(ldn_close_ap(&ap) == RES_OK && ldn_get_state(&ap) == LDN_INIT, "CloseAccessPoint returns AP to LDN_INIT");
     CHECK(ldn_close_sta(&sta1) == RES_OK && ldn_close_sta(&sta2) == RES_OK, "CloseStation returns stations to LDN_INIT");
     destroy_ctx(&sta2);
+cleanup_sta1:
     destroy_ctx(&sta1);
     destroy_ctx(&ap);
     CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released");

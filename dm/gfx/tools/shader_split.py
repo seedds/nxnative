@@ -43,7 +43,7 @@
 #   · TT Games / Double Eleven .DATNX archives (LEGO Harry Potter Collection): hash-indexed raw or LZHAM (zlib-wrapped, 32 KiB dict) members probed with ttdat_programs (datnx.py, lzham.py)
 #   · SNVN (Retro Studios, Donkey Kong Country: Tropical Freeze, Metroid Prime Remastered): zlib program records in the SNVN chunks of MaterialArchive.arc, of the MTRL resources in its
 #       .pak archives and of the startup material archive LZSS-compressed in main, see rfrm_shaders and retro_main_forms
-#   · BERG (Snowdrop, Mario + Rabbids Sparks of Hope): shader objects in the individually zstd-compressed records of its SDF data slices, see snowdrop_shaders
+#   · BERG (Snowdrop): shader objects in compressed records of SDF data slices, see snowdrop_shaders
 #   · REDengine 3 (The Witcher 3): GLSLC outputs in RDHS material caches and FZLC static caches; REDengine 4: NVN2 stages in version 8 and 10 RDHS caches
 #   · shadercache.nx (Blind Squirrel's Unreal Engine 3 ports: BioShock Remastered v13, BioShock 2 Remastered v28): header {u32 version, u32 block count}, then per block
 #       {u32 stored length, [u32 raw length in v28,] one zlib stream}; the blocks are joined before scanning because records straddle block boundaries. A record = 16-byte header
@@ -848,8 +848,74 @@ def snowdrop_zlib(d, label):
     return out
 
 
+SNOWDROP_LZ4_MAGIC = b'\x91\xd9\xcd\xbb'
+SNOWDROP_LZ4_HEADER = struct.Struct('<4s4I')
+SNOWDROP_BLOCK = 0x10000
+
+
+def lz4_sequence_length(d, pos, n):
+    if n == 15:
+        while True:
+            extra = d[pos]; pos += 1; n += extra
+            if extra != 255: break
+    return n, pos
+
+
+def snowdrop_lz4_block(d, pos, size, *, prefix=False):
+    """Decode one raw LZ4 block and return its end, or decode just enough to check a cache header."""
+    out = bytearray()
+    while True:
+        token = d[pos]; pos += 1
+        literals, pos = lz4_sequence_length(d, pos, token >> 4)
+        remaining = size - len(out)
+        if pos + literals > len(d) or (literals > remaining and not prefix):
+            raise ValueError('literal run exceeds the block')
+        out.extend(d[pos:pos + min(literals, remaining)])
+        pos += literals
+        if len(out) == size: return pos, bytes(out)
+
+        distance = d[pos] | d[pos + 1] << 8; pos += 2
+        if not 0 < distance <= len(out): raise ValueError('invalid match distance')
+        length, pos = lz4_sequence_length(d, pos, token & 15)
+        length += 4
+        remaining = size - len(out)
+        if length >= remaining and not prefix: raise ValueError('block ends in a match')
+        length = min(length, remaining)
+        start = len(out) - distance
+        match = out[start:start + min(distance, length)]
+        out.extend(match * (length // len(match)))
+        out.extend(match[:length % len(match)])
+        if len(out) == size: return pos, bytes(out)
+
+
+def snowdrop_lz4_shaders(d, label):
+    """SDF v23 cache files are raw LZ4 blocks of at most 64 KiB decoded, with no lengths between blocks.
+    The first block puts the cache magic in its initial literal run. The decoded 20-byte header gives the full record length.
+    Decode the header before trusting its size, then continue one block at a time and skip candidates inside the stored record.
+    """
+    out, end = [], 8
+    for m in re.finditer(re.escape(SNOWDROP_LZ4_MAGIC), d):
+        start = m.start() - 1
+        if start < end or not 4 <= d[start] >> 4 < 15: continue
+        try: _, header = snowdrop_lz4_block(d, start, SNOWDROP_LZ4_HEADER.size, prefix=True)
+        except (IndexError, ValueError): continue   # a literal magic inside an unrelated asset
+        magic, _, zero, body, reserved = SNOWDROP_LZ4_HEADER.unpack(header)
+        if magic != SNOWDROP_LZ4_MAGIC or zero or reserved or body < 0x760: continue
+        where = f'{label}#SNOWDROP@{start:#x}'
+        size = body + SNOWDROP_LZ4_HEADER.size
+        if size > min(16 << 20, (len(d) - start) * 255): red(f'{where}: invalid LZ4 cache length {size}')
+        parts, end = [], start
+        try:
+            for offset in range(0, size, SNOWDROP_BLOCK):
+                end, block = snowdrop_lz4_block(d, end, min(SNOWDROP_BLOCK, size - offset))
+                parts.append(block)
+        except (IndexError, ValueError) as e: red(f'{where}: incomplete LZ4 cache block at {end:#x}: {e}')
+        out.extend(snowdrop_objects(b''.join(parts), where))
+    return out
+
+
 def snowdrop_shaders(d, label, wrapped=True):
-    """Snowdrop's BERG data slices (SDF version 22): compressed shader records have a 20-byte header {0xabcd00c5 / 0xabcd00c6, flags, 0, raw length, stored length}, then zlib / zstd data.
+    """Snowdrop's BERG data slices: compressed shader records have a 20-byte header {0xabcd00c5 / 0xabcd00c6, flags, 0, raw length, stored length}, then zlib / zstd data.
     Kingdom Battle uses c5 with zlib (0x838-byte controls, including headerless compute), sometimes inside another zstd chunk; Sparks of Hope uses c6 with zstd. Their shader section layout is the same.
     The shader object inside keeps each control section immediately before its code area; its own +0x20 and +0x704 give their lengths. Both sections are byte-packed, without alignment.
     Sparks of Hope's base shader slice has 17,931 records with 18,016 stages (85 hold a second stage), and its update slice adds 443 records. Other assets use bare zstd frames or
@@ -857,6 +923,7 @@ def snowdrop_shaders(d, label, wrapped=True):
     Scan by the record header and peek at decoded chunk headers, not by slice names: compressed bytes can contain a coincidental frame header, which is not another asset."""
     chunks = list(snowdrop_wrapped(d, label)) if wrapped else []
     out = [] if not wrapped else snowdrop_zlib(d, label); ci = 0
+    if wrapped and d[:8] == b'BERG\x17\0\0\0': out.extend(snowdrop_lz4_shaders(d, label))
     for m in re.finditer(SNOWDROP_RECORD, d):
         h = m.start()
         while ci < len(chunks) and h >= chunks[ci][1]: ci += 1

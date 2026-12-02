@@ -8,7 +8,7 @@ The NPDM declares 20 MiB of system resources. The shared Unreal allocator and en
 
 The renderer selects upper-left window origin and near-zero depth. The profile uses that depth mode to build offline pipeline bases. The shared Unreal shader reader decoded 72,193 Oodle records across 12 shader code archives from the paks without a decode failure. The split produced 48,657 unique shader stages.
 
-The host's existing offline path handles the game's attempt to load Epic Online Services. [Online SDKs in NROs](../../../docs/reference/services.md#online-sdks-in-nros-are-never-loaded)
+The host's existing offline path handles the game's attempt to load Epic Online Services. [Online SDKs in NROs](../../../docs/reference/services.md#online-sdks-in-nros)
 
 ## Found on this game
 

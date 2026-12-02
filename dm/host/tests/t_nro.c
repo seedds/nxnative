@@ -218,6 +218,20 @@ int main(void) {
     assert((uint64_t)guest_sym("shared") == second && images[0].slots[0] == second + 8);
     h_ro_UnloadModule(&handles[1]); assert(!g_mod[last].loaded && !guest_sym("shared"));
 
+    // Online SDK NROs (e.g. Epic Online Services exporting EOS_Platform_Create) load like any other registered NRO.
+    {
+        const char eos_names[] = "\0shared\0late\0EOS_Platform_Create\0";
+        Elf64_Sym eos_syms[4]; memcpy(eos_syms, images[1].sym, sizeof eos_syms);
+        eos_syms[3] = (Elf64_Sym){.st_name = 13, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = offsetof(image, value)};
+        module_t *eos = &g_mod[1];
+        const Elf64_Sym *saved_sym = eos->symtab; const char *saved_str = eos->strtab; uint32_t saved_nsym = eos->nsym;
+        eos->symtab = eos_syms; eos->strtab = eos_names; eos->nsym = 4; free(eos->symh); build_symhash(eos);
+        assert(h_ro_LoadModule(&handles[0], raw[0], NULL, 32, 1) == 0 && eos->loaded);
+        assert((uint64_t)guest_sym("EOS_Platform_Create") == (uint64_t)&images[1].value);
+        unload(1);
+        eos->symtab = saved_sym; eos->strtab = saved_str; eos->nsym = saved_nsym; free(eos->symh); build_symhash(eos);
+    }
+
     memcpy(g_refused[0], g_mod[1].sha256, 32); g_nrefused = 1;
     uint8_t nrr[0x380] = {0}; memcpy(nrr, "NRR0", 4); *(uint32_t *)(nrr + 0x340) = 0x350; *(uint32_t *)(nrr + 0x344) = 1;
     memcpy(nrr + 0x350, g_mod[1].sha256, 32);

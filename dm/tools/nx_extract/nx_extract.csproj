@@ -9,6 +9,7 @@
     <InvariantGlobalization>true</InvariantGlobalization>
     <!-- A native executable (NativeAOT), so running it needs no .NET (GitHub issue #1853): dm/tools/native_tools.sh publishes it for arm64 and x86_64 and joins them into dm/tools/nx_extract_bin/nx_extract -->
     <PublishAot>true</PublishAot>
+    <OptimizationPreference>Speed</OptimizationPreference>
   </PropertyGroup>
   <!-- Embeds its own source: the source-sha argument prints its hash, by which the NSP script checks that the committed executable was built from the in-repo source -->
   <ItemGroup>

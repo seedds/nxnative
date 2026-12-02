@@ -39,6 +39,8 @@
 "setting.DM_FPS_TARGET.option.30" = "30 fps";
 "setting.DM_FPS_TARGET.option.60" = "60 fps";
 "setting.DM_FPS_TARGET.option.120" = "120 fps";
+"setting.DM_FRAMEGEN.label" = "Frame generation";
+"setting.DM_FRAMEGEN.note" = "Shows 60 frames a second while the game draws 30 by synthesizing a frame between each two presents. Less work and heat than 60 fps, with more input delay than real 60; fast motion can smear.";
 "setting.DM_DYNAMIC_RESOLUTION.label" = "Dynamic resolution";
 "setting.DM_DYNAMIC_RESOLUTION.note" = "Lets the game lower its resolution under load. Turn off to keep full resolution for the selected console mode.";
 "setting.DM_RENDER_SCALE.label" = "Render scale";
@@ -84,6 +86,10 @@
 "setting.DM_PAD_PRESS_TO_JOIN.label" = "Press a button to join";
 "setting.DM_SW2.label" = "Switch 2 controllers";
 "setting.DM_SW2.note" = "Plays Joy-Con 2 and Pro Controller 2 over Bluetooth: hold Sync on one during the game to pair it (on iPhone and iPad, after each start). The system asks once for Bluetooth access.";
+"setting.DM_NETWORK.label" = "LAN play";
+"setting.DM_NETWORK.note" = "Finds other players on the same Wi-Fi. For Ethernet, enter peer addresses. The system asks for local network access when this is turned on. If a player does not appear, add their address.";
+"Players on this network" = "Players on this network";
+"Addresses of the other players, separated by commas, when they do not appear on their own. Each must be on this Wi-Fi or Ethernet." = "Addresses of the other players, separated by commas, when they do not appear on their own. Each must be on this Wi-Fi or Ethernet.";
 "setting.DM_PRESENT_SNAP.label" = "Frame buffering";
 "setting.DM_PRESENT_SNAP.note" = "Up to one frame more display latency.";
 "setting.DM_PSO_MTL4.label" = "Metal 4 pipelines";

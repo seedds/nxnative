@@ -418,6 +418,13 @@
 
 ## RomFS images
 
+### RomFS image paths and shader groups fail on Windows
+
+- **Symptom:** a Windows build cannot read a resource inside `RomFS.img`, or its shader sources have backslash-separated labels that do not match the profile's slash-separated groups.
+- **Cause:** the image reader splits host paths only on `/`, assumes `os.pread` exists, and opens descriptors without `os.O_BINARY`; Windows uses `\` and does not provide `os.pread`, and text-mode descriptors can alter binary bytes. Reusing a shared backing descriptor via `os.dup` would also share the OS file cursor across concurrent readers under a seek/read fallback. Shader source labels inherited the host's separator.
+- **Fix:** normalize host paths when finding the image while preserving native separators for host lookups, open image descriptors with `os.O_BINARY` when present, bypass shared backing descriptors when `os.pread` is absent so each reader keeps an independent cursor, and route both `read()` and `readinto()` through a single offset-read helper that falls back to `lseek` + `read`. Normalize `shader_split.py` source labels (base, updates, DLC, and sibling UE3 shader caches) to `/`. Synthetic tests cover binary bytes, no-`pread` cursor independence across both read APIs, Windows path resolution, and portable labels (`dm/tools/tests/test_romfs_read.py`).
+- **Found on:** a Windows-built [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) 1.0.0 IPA ([PR #591](https://github.com/seedds/nxnative/pull/591)), reported to run on an iPhone with separate Windows front-end fixes; the reworked integration was verified with simulated no-`pread` and Windows-separator tests on macOS (no Windows host was available locally).
+
 ### RomFS folder transfers fail or leave stale game files
 
 - **Symptom:** `devicectl` copying a large RomFS folder fails with POSIX error 24 (`EMFILE`) or spends most of its time on small files; deleting an old folder during iOS startup hits the launch watchdog. A push after changing extracted files can also keep sending old assets if an image is reused solely because it exists.

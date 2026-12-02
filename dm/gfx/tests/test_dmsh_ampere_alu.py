@@ -495,5 +495,26 @@ class SingleInstructionSemantics(Alu):
         self.assertEqual(self.stored(self.MOV_R5_3, imad), '10u')
 
 
+class NarrowFmulRz(Alu):
+    """Narrowed PR #2051 directed f32 rounding: FMUL.RZ by 1/(2pi) feeding only MUFU.SIN/COS skips software .RZ
+    emulation, while ordinary FMUL.RZ (including 1/(2pi) when stored) keeps directed .RZ rounding."""
+    FMUL_TRIG_IMM_RZ = (0x000fe2000041c000, 0x3e22f98307067820)  # FMUL.FTZ.RZ R6, R7, 0x3e22f983
+    FMUL_REG_RZ = (0x000fe2000041c000, 0x0000000807067220)       # FMUL.FTZ.RZ R6, R7, R8
+    MUFU_SIN_R6 = (0x000fe20000000400, 0x0000000600067308)       # MUFU.SIN R6, R6
+
+    def test_trig_premul_skips_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
+        self.assertIn('sin(', msl)
+        self.assertNotIn('2139095039u', msl)
+
+    def test_trig_literal_stored_keeps_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, srcs=(7,))
+        self.assertIn('2139095039u', msl)
+
+    def test_general_fmul_rz_keeps_software_rz(self):
+        msl = self.kept(self.FMUL_REG_RZ, srcs=(7, 8))
+        self.assertIn('2139095039u', msl)
+
+
 if __name__ == '__main__':
     unittest.main()

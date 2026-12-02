@@ -10,6 +10,10 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
 
         public bool ForcePrecise { get; set; }
 
+        // nxnative: deferred unscaled f32 FMUL.RZ flags resolved in SSA (Optimizer.NarrowDirectedFmulRz):
+        // bit 0 = deferred RZ, bit 1 = .FTZ, bit 2 = .FMZ
+        public byte FmulRzFlags { get; set; }
+
         // nxnative: the words of one 64- or 128-bit global load (LDG.64 / LDG.128), which the emitters split into 32-bit loads: the access's word count (2 or 4) on each of
         // them and the word's index, 0 on none other. GlobalToStorage reads such an access through the pool table as one vector load (TryGenerateRawStorageOp)
         public int GlobalVectorCount { get; set; }

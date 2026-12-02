@@ -1,7 +1,10 @@
+using Ryujinx.Graphics.Shader.Instructions;
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
+using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
 namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 {
@@ -9,6 +12,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         public static void RunPass(TransformContext context, bool hasGlobalWrite)
         {
+            NarrowDirectedFmulRz(context.Blocks, context.Stage);
+
             for (int blkIndex = 0; blkIndex < context.Blocks.Length; blkIndex++)
             {
                 XmadOptimizer.RunPass(context.Blocks[blkIndex]);
@@ -387,6 +392,305 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
             // If everything matches, we can replace the operation with the input load result.
             operation.TurnIntoCopy(attrMulLhs);
+        }
+
+        // Resolve deferred unscaled f32 FMUL.RZ ops in SSA: skip software .RZ emulation (keeping hardware .RN)
+        // for two compiler-boilerplate idioms:
+        //  1. IPA perspective divide: (attr * gl_FragCoord.w) * (1.0 / gl_FragCoord.w) in fragment shaders.
+        //  2. MUFU.SIN/COS 1/(2pi) pre-multiply: FMUL.RZ by 0x3e22f983 whose result feeds only trig ops.
+        // All other FMUL.RZ sites expand to the exact directed .RZ rounding sequence.
+        private static void NarrowDirectedFmulRz(BasicBlock[] blocks, ShaderStage stage)
+        {
+            for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
+            {
+                BasicBlock block = blocks[blkIndex];
+
+                for (LinkedListNode<INode> node = block.Operations.First; node != null; node = node.Next)
+                {
+                    if (node.Value is not Operation op || op.FmulRzFlags == 0)
+                    {
+                        continue;
+                    }
+
+                    byte flags = op.FmulRzFlags;
+                    op.FmulRzFlags = 0;
+
+                    Operand lhs = op.GetSource(0);
+                    Operand rhs = op.GetSource(1);
+
+                    bool skipRz = (stage == ShaderStage.Fragment && IsIpaPerspectiveDivide(lhs, rhs)) ||
+                                  IsTrigRecipTwoPiPreMul(op, lhs, rhs);
+
+                    if (skipRz)
+                    {
+                        if ((flags & 4) != 0)
+                        {
+                            Operand EmitSkip(Instruction inst, params Operand[] srcs)
+                            {
+                                Operand dst = Local();
+                                node.List.AddBefore(node, new Operation(inst, dst, srcs));
+                                return dst;
+                            }
+                            Operand r = EmitSkip(Instruction.FP32 | Instruction.Multiply, lhs, rhs);
+                            Operand z = EmitSkip(Instruction.BitwiseOr,
+                                EmitSkip(Instruction.FP32 | Instruction.CompareEqual, lhs, ConstF(0)),
+                                EmitSkip(Instruction.FP32 | Instruction.CompareEqual, rhs, ConstF(0)));
+                            op.TurnIntoCopy(EmitSkip(Instruction.ConditionalSelect, z, ConstF(0), r));
+                        }
+                        continue;
+                    }
+
+                    ExpandFmulRz(node, op, (flags & 2) != 0, (flags & 4) != 0);
+                }
+            }
+        }
+
+        private static Operand UnwrapCopy(Operand op)
+        {
+            for (int depth = 0; depth < 16 && op is { Type: OperandType.LocalVariable, AsgOp: Operation asg } && asg.Inst == Instruction.Copy; depth++)
+            {
+                op = asg.GetSource(0);
+            }
+            return op;
+        }
+
+        private static bool IsFragCoordW(Operand op)
+        {
+            op = UnwrapCopy(op);
+            if (Utils.IsInputLoad(op.AsgOp, IoVariable.FragmentCoord, 3))
+            {
+                return true;
+            }
+            // Ampere IPA at a pixel offset adds (ddx * ox + ddy * oy) to the centre load.
+            if (op.AsgOp is Operation addOp && addOp.Inst == (Instruction.FP32 | Instruction.Add))
+            {
+                return Utils.IsInputLoad(UnwrapCopy(addOp.GetSource(0)).AsgOp, IoVariable.FragmentCoord, 3);
+            }
+            return false;
+        }
+
+        private static bool IsRcpFragCoordW(Operand op)
+        {
+            op = UnwrapCopy(op);
+            if (op.AsgOp is not Operation divOp || divOp.Inst != (Instruction.FP32 | Instruction.Divide))
+            {
+                return false;
+            }
+            Operand num = UnwrapCopy(divOp.GetSource(0));
+            return num.Type == OperandType.Constant && num.AsFloat() == 1.0f && IsFragCoordW(divOp.GetSource(1));
+        }
+
+        private static bool IsIpaPerspectiveValue(Operand op)
+        {
+            for (int depth = 0; depth < 16; depth++)
+            {
+                op = UnwrapCopy(op);
+                if (op.AsgOp is not Operation asg)
+                {
+                    return false;
+                }
+                if (asg.Inst == (Instruction.FP32 | Instruction.Negate) ||
+                    asg.Inst == (Instruction.FP32 | Instruction.Absolute))
+                {
+                    op = asg.GetSource(0);
+                    continue;
+                }
+                if (asg.Inst == (Instruction.FP32 | Instruction.Add))
+                {
+                    op = asg.GetSource(0);
+                    continue;
+                }
+                if (asg.Inst == (Instruction.FP32 | Instruction.Multiply))
+                {
+                    Operand a = UnwrapCopy(asg.GetSource(0));
+                    Operand b = UnwrapCopy(asg.GetSource(1));
+                    return (Utils.IsInputLoad(a.AsgOp) && Utils.IsInputLoad(b.AsgOp, IoVariable.FragmentCoord, 3)) ||
+                           (Utils.IsInputLoad(b.AsgOp) && Utils.IsInputLoad(a.AsgOp, IoVariable.FragmentCoord, 3));
+                }
+                return false;
+            }
+            return false;
+        }
+
+        private static bool IsIpaPerspectiveDivide(Operand lhs, Operand rhs)
+        {
+            return (IsIpaPerspectiveValue(lhs) && IsRcpFragCoordW(rhs)) ||
+                   (IsIpaPerspectiveValue(rhs) && IsRcpFragCoordW(lhs));
+        }
+
+        private static bool IsRecipTwoPiConst(Operand op)
+        {
+            return InstEmitAluHelper.TryGetConstF32Bits(op, out int bits) && (bits & 0x7fffffff) == 0x3e22f983;
+        }
+
+        private static bool IsTrigRecipTwoPiPreMul(Operation op, Operand lhs, Operand rhs)
+        {
+            if (!IsRecipTwoPiConst(lhs) && !IsRecipTwoPiConst(rhs))
+            {
+                return false;
+            }
+            return op.Dest != null && FeedsOnlyTrig(op.Dest, 0);
+        }
+
+        private static bool FeedsOnlyTrig(Operand val, int depth)
+        {
+            if (depth > 8 || val.Type != OperandType.LocalVariable || val.UseOps.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (INode use in val.UseOps)
+            {
+                if (use is not Operation useOp)
+                {
+                    return false;
+                }
+
+                if (useOp.Inst == (Instruction.FP32 | Instruction.Sine) ||
+                    useOp.Inst == (Instruction.FP32 | Instruction.Cosine))
+                {
+                    continue;
+                }
+
+                if (useOp.Inst == Instruction.Copy ||
+                    useOp.Inst == (Instruction.FP32 | Instruction.Negate) ||
+                    useOp.Inst == (Instruction.FP32 | Instruction.Absolute))
+                {
+                    if (useOp.Dest == null || !FeedsOnlyTrig(useOp.Dest, depth + 1))
+                    {
+                        return false;
+                    }
+                    continue;
+                }
+
+                // Ampere ATurnsToRadians: turns -> (turns - rint(turns)) * (2 * pi) -> sin / cos
+                if (useOp.Inst == (Instruction.FP32 | Instruction.Round) && useOp.Dest != null && useOp.Dest.UseOps.Count > 0)
+                {
+                    bool allSubToTrig = true;
+                    foreach (INode rndUse in useOp.Dest.UseOps)
+                    {
+                        if (rndUse is not Operation subOp ||
+                            subOp.Inst != (Instruction.FP32 | Instruction.Subtract) ||
+                            subOp.GetSource(0) != val ||
+                            subOp.GetSource(1) != useOp.Dest ||
+                            !FeedsOnlyTurnsToTrig(subOp.Dest))
+                        {
+                            allSubToTrig = false;
+                            break;
+                        }
+                    }
+                    if (allSubToTrig)
+                    {
+                        continue;
+                    }
+                }
+
+                if (useOp.Inst == (Instruction.FP32 | Instruction.Subtract) &&
+                    useOp.GetSource(0) == val &&
+                    useOp.GetSource(1).AsgOp is Operation rndOp &&
+                    rndOp.Inst == (Instruction.FP32 | Instruction.Round) &&
+                    rndOp.GetSource(0) == val &&
+                    FeedsOnlyTurnsToTrig(useOp.Dest))
+                {
+                    continue;
+                }
+
+                return false;
+            }
+
+            return true;
+        }
+
+        private static bool FeedsOnlyTurnsToTrig(Operand fracTurns)
+        {
+            if (fracTurns == null || fracTurns.Type != OperandType.LocalVariable || fracTurns.UseOps.Count == 0)
+            {
+                return false;
+            }
+
+            int twoPiBits = BitConverter.SingleToInt32Bits(2f * MathF.PI);
+            foreach (INode use in fracTurns.UseOps)
+            {
+                if (use is not Operation mulOp || mulOp.Inst != (Instruction.FP32 | Instruction.Multiply) || mulOp.Dest == null || mulOp.Dest.UseOps.Count == 0)
+                {
+                    return false;
+                }
+
+                Operand other = mulOp.GetSource(0) == fracTurns ? mulOp.GetSource(1) : mulOp.GetSource(0);
+                if (!InstEmitAluHelper.TryGetConstF32Bits(other, out int bits) || bits != twoPiBits)
+                {
+                    return false;
+                }
+
+                foreach (INode trigUse in mulOp.Dest.UseOps)
+                {
+                    if (trigUse is not Operation trigOp ||
+                        (trigOp.Inst != (Instruction.FP32 | Instruction.Sine) &&
+                         trigOp.Inst != (Instruction.FP32 | Instruction.Cosine)))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static void ExpandFmulRz(LinkedListNode<INode> node, Operation op, bool ftz, bool fmz)
+        {
+            Operand Emit(Instruction inst, params Operand[] srcs)
+            {
+                Operand dst = Local();
+                node.List.AddBefore(node, new Operation(inst, dst, srcs));
+                return dst;
+            }
+
+            Operand FlushSigned(Operand v)
+            {
+                if (!ftz)
+                {
+                    return v;
+                }
+                Operand abs = Emit(Instruction.BitwiseAnd, v, Const(0x7fffffff));
+                Operand sub = Emit(Instruction.CompareLessU32, abs, Const(0x00800000));
+                Operand sign = Emit(Instruction.BitwiseAnd, v, Const(int.MinValue));
+                return Emit(Instruction.ConditionalSelect, sub, sign, v);
+            }
+
+            Operand fa = FlushSigned(op.GetSource(0));
+            Operand fb = FlushSigned(op.GetSource(1));
+
+            Operand r = Emit(Instruction.FP32 | Instruction.Multiply, fa, fb);
+            Operand a1 = Emit(Instruction.BitwiseOr, Emit(Instruction.BitwiseAnd, fa, Const(unchecked((int)0x807fffff))), Const(0x3f800000));
+            Operand b1 = Emit(Instruction.BitwiseOr, Emit(Instruction.BitwiseAnd, fb, Const(unchecked((int)0x807fffff))), Const(0x3f800000));
+            Operand prod1 = Emit(Instruction.FP32 | Instruction.Multiply, a1, b1);
+            Operand err = Emit(Instruction.FP32 | Instruction.FusedMultiplyAdd, a1, b1, Emit(Instruction.FP32 | Instruction.Negate, prod1));
+
+            Operand aFin = Emit(Instruction.CompareNotEqual, Emit(Instruction.BitwiseAnd, fa, Const(0x7f800000)), Const(0x7f800000));
+            Operand bFin = Emit(Instruction.CompareNotEqual, Emit(Instruction.BitwiseAnd, fb, Const(0x7f800000)), Const(0x7f800000));
+            Operand allFinite = Emit(Instruction.BitwiseAnd, aFin, bFin);
+
+            Operand rAbs = Emit(Instruction.BitwiseAnd, r, Const(0x7fffffff));
+            Operand errAbs = Emit(Instruction.BitwiseAnd, err, Const(0x7fffffff));
+            Operand ok = Emit(Instruction.BitwiseAnd,
+                Emit(Instruction.CompareLessU32, Emit(Instruction.Subtract, rAbs, Const(1)), Const(0x7f7fffff)),
+                Emit(Instruction.CompareLessU32, Emit(Instruction.Subtract, errAbs, Const(1)), Const(0x7f7fffff)));
+            Operand differ = Emit(Instruction.CompareLess, Emit(Instruction.BitwiseExclusiveOr, r, err), Const(0));
+            Operand overflow = Emit(Instruction.BitwiseAnd, Emit(Instruction.CompareEqual, rAbs, Const(0x7f800000)), allFinite);
+            Operand toZero = Emit(Instruction.BitwiseOr, Emit(Instruction.BitwiseAnd, ok, differ), overflow);
+            Operand down = Emit(Instruction.Subtract, r, Const(1));
+            Operand res = Emit(Instruction.ConditionalSelect, toZero, down, r);
+
+            if (fmz)
+            {
+                Operand zeroFactor = Emit(Instruction.BitwiseOr,
+                    Emit(Instruction.FP32 | Instruction.CompareEqual, fa, ConstF(0)),
+                    Emit(Instruction.FP32 | Instruction.CompareEqual, fb, ConstF(0)));
+                res = Emit(Instruction.ConditionalSelect, zeroFactor, ConstF(0), res);
+            }
+
+            res = FlushSigned(res);
+            op.TurnIntoCopy(res);
         }
 
         public static void RemoveNode(BasicBlock block, LinkedListNode<INode> llNode)

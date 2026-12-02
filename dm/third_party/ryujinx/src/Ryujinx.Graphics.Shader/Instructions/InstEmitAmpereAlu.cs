@@ -148,6 +148,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     res = context.FPMultiply(res, scaleF);
                 }
             }
+            else if (mode == RoundMode.Rz && scaleF == null)
+            {
+                // Defer unscaled FMUL.RZ until SSA so compiler-boilerplate IPA perspective divides and
+                // 1/(2pi) MUFU.SIN/COS pre-multiplies can use hardware RN without software RZ emulation.
+                res = context.FPMultiply(fa, fb);
+                if (res.AsgOp is Operation mulOp)
+                {
+                    mulOp.FmulRzFlags = (byte)(1 | (x.Bit(80) ? 2 : 0) | (x.Bit(76) ? 4 : 0));
+                }
+            }
             else
             {
                 bool ftz = x.Bit(80);

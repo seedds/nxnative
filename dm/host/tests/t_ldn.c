@@ -245,7 +245,7 @@ static void check_loopback_room(void) {
     ldn_filter miss = {0};
     miss.id.intent.lcid = 0xdeadbeefull;
     miss.flag = LDN_FILTER_LCID;
-    ldn_netinfo scanned[4] = {0};
+    ldn_netinfo scanned[4];
     int nscan = -1;
     CHECK(ldn_scan(&sta1, scanned, &nscan, 4, &miss) == RES_OK && nscan == 0, "ScanFilter excludes non-matching lcid");
 

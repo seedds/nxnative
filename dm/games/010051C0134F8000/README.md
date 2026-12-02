@@ -8,6 +8,14 @@ On Apple M6 with macOS 27.2.1 and Xcode 27.2, a fresh save reached the language 
 
 Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` for a Finder app, or `--platform mac` for the host and run command. From a fresh save, choose a language, review the first-run agreement, and select New Game. On the Mac keyboard J is A, Return is Plus, WASD moves, and Shift plus arrow keys move the right stick.
 
+## Frame rate
+
+The profile defaults to 60 fps through Unreal's existing frame-rate controls. Kakarot's Switch device profile sets `rhi.SyncInterval` to 2, and the game config leaves `bUseFixedFrameRate` off. At 60 fps the host sets Unreal's present interval to one refresh so the engine requests it directly. The rewriter resolves `rhi.SyncInterval`, `t.MaxFPS` and the fixed-rate controls in both 1.00 and 1.70. Select **30 fps** in the launcher or use `DM_FPS_TARGET=30` with the Mac host. [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2, Kakarot 1.70), the median host frame time on the first-run agreement screen went from 33.41 ms at the stock rate to 16.70 ms with the profile default. Unreal's simulation clock advanced one second per second in both runs. In the opening Piccolo fight, the corrected 60 fps run displayed 505 frames at an average of 59.88 fps, with a median and 95th-percentile display interval of 16.67 ms. The engine clock still tracked real time, and the player confirmed that combat speed felt right. The host also logged Unreal's fixed rate changing from 30 to 60 during the opening sequence. iPhone performance at 60 fps remains open.
+
+The first 60 fps test used a partial shader library and drew the battle mostly black under a working HUD. Compiling the 75 missing shader keys it reported restored the arena, Goku and the battle effects on a replay at the same frame rate. The combat measurements used the expanded library. Further play requested additional shaders. Use the full shader build for complete coverage.
+
 ## iPhone verification of the base executable
 
 @dag294-alt independently identified the slot-17 allocator layout and tested their patch on an iPhone 18 Pro with iOS 27.2.1, Cartouche 0.13.1 and Increased Memory Limit enabled. The unpatched game crashed during allocator startup. With the host allocator active, the game ran for about 11.5 minutes through the opening tutorial. At frame 20,400, median frame time over the preceding 300 frames was 33.46 ms and the memory footprint was 2,262 MiB. The log ended with a graceful exit. [PR #3104](https://github.com/seedds/nxnative/pull/3104) · [iPhone log](https://gist.github.com/dag294-alt/7484f97dfe798ec679661c635ab4ac0f#file-kakarot-iphone-after-txt)

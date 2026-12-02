@@ -4,6 +4,16 @@ Update 3.0.3 (v2228224) over the base game, with the Happy Home Paradise add-on 
 
 On the Mac: a new game through Tom Nook's counter (name entry on the game's own keyboard, birthday, look, hemisphere, island choice), the in-flight movie with its sound, the island's creation and the arrival (Timmy's welcome, the player at the dock under control); no red line but the ones below. 1.85 GB resident and 1.15 GB of Metal allocations at the dock.
 
+## 60 fps on the Mac
+
+Park advances many systems once per rendered frame. On 3.0.3, model animation defaults to one animation frame per update (`main+0x374f700`), dialogue has its own rates (`main+0x1afcc1c` and following), and the autosave icon counts 60 updates (`main+0x2e0bbb8`). Player movement and other systems also use per-update amounts in RomFS. Forcing every present onto one refresh by itself changes the speed of these systems. tmouh's SpeedFix v1.4.6 rescales the code and parameter data for 60 updates a second, with timing measurements for movement, dialogue, fishing and other actions. [SpeedFix source](https://github.com/tmouh/acnh-60fps/tree/bf46149834d8aac38052af17ca5431a15714a2ea), [timing measurements](https://github.com/tmouh/acnh-60fps/blob/bf46149834d8aac38052af17ca5431a15714a2ea/docs/measured.md).
+
+Build for the Mac with `scripts/build_ipa_from_nsp.py --platform mac`. Check out the linked SpeedFix revision separately, then run `scripts/prepare_acnh_60.py` with the `<title ID>_build` folder and the SpeedFix checkout as its two arguments. Open `Play Animal Crossing at 60 FPS.command` from the output folder. It loads the matching code and RomFS files and uses the same local save as the stock Mac build. To play at 30 fps, use the original Mac build command. [Preparation script](../../../scripts/prepare_acnh_60.py).
+
+Presentation uses the host's existing display mode at 60 Hz. This replaces the mod's SDK edit (`sdk+0x19cff0`), which changes a swap request in Nintendo's NVN implementation. The main-module changes are selected by build ID. The upstream mod supplies them for 3.0.0 through 3.0.3. The preparation script checks the mod files and the original `StaticParam.pack` before publishing the variant. The timing changes compensate for the closed-source game's fixed update rate. Sustained drops below 60 fps make the game run slower in proportion.
+
+On an Apple M6 Mac mini running macOS 27.2.1 at 1920×1080, 3.0.3 ran at 30.0 fps stock (33.33 ms median) and 59.9 fps with SpeedFix (16.67 ms median) in 15-second windows at the opening counter. The 60 fps route completed the 30-picture-per-second flight movie and reached the island dock. A 20-second dock sample held 59.9 fps (16.67 ms median, 16.87 ms p99). Both builds logged two texture-type diagnostics in the opening. The 60 fps route logged one more from the same NVN path during character setup. Later island gameplay and iOS are open.
+
 ## What it needs
 
 | Setting | Where | Why |

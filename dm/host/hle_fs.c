@@ -1283,10 +1283,19 @@ static Result commit_mount_locked(int i, int *notify_error) {
     }
     char neu[1100]; snprintf(neu, sizeof neu, "%s.new", g_mnt[i].commit);
     Result r = RES_OK;
-    if (!access(neu, F_OK) && rm_tree(neu)) { LOG("[RED] save commit: cannot clear the %s left over errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
-    else if (clonefile(g_mnt[i].dir, neu, 0)) { LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, errno); r = RES_FAIL; }
-    else if (renamex_np(neu, g_mnt[i].commit, RENAME_SWAP)) { LOG("[RED] save commit: atomic swap failed errno=%d (committed version unchanged)", errno); rm_tree(neu); r = RES_FAIL; }
-    else rm_tree(neu);                                                  // the old version that was swapped out
+    if (!access(neu, F_OK) && rm_tree(neu)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: cannot clear the %s left over errno=%d (committed version unchanged)", neu, err);
+        *notify_error = err; r = RES_FAIL;
+    } else if (clonefile(g_mnt[i].dir, neu, 0)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: clonefile %s failed errno=%d (committed version unchanged)", neu, err);
+        rm_tree(neu); *notify_error = err; r = RES_FAIL;
+    } else if (renamex_np(neu, g_mnt[i].commit, RENAME_SWAP)) {
+        int err = errno ? errno : EIO;
+        LOG("[RED] save commit: atomic swap failed errno=%d (committed version unchanged)", err);
+        rm_tree(neu); *notify_error = err; r = RES_FAIL;
+    } else rm_tree(neu);                                                  // the old version that was swapped out
     // Timing readouts (integer microseconds, no floating point): how long the clone + atomic swap took; how long in total from this transaction's first save write to the end of the commit (the game writing files + the commit; 0 = no save write in this transaction)
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),

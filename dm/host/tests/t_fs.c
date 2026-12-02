@@ -23,9 +23,10 @@ static int fake_clonefile(const char *src, const char *dst, uint32_t flags);
 #undef pwrite
 #undef clonefile
 ssize_t pwrite(int, const void *, size_t, off_t);
-static int g_clone_enotsup;                   // 1: clonefile fails as on HFS+ and exFAT (ENOTSUP), checked on disk images of both
+static int g_clone_enotsup, g_clone_err;      // g_clone_enotsup: clonefile fails as on HFS+ and exFAT (ENOTSUP); g_clone_err: injected clonefile errno
 static int fake_clonefile(const char *src, const char *dst, uint32_t flags) {
     if (g_clone_enotsup) { errno = ENOTSUP; return -1; }
+    if (g_clone_err) { errno = g_clone_err; return -1; }
     return clonefile(src, dst, flags);
 }
 
@@ -749,6 +750,47 @@ int main(void) {
         CHECK(h_fs_SetFileSize(h_new, 8) == RES_OK && h_fs_WriteFile(h_new, 0, "replaced", 8, NULL) == RES_OK, "reopened handle writes replacement bytes");
         h_fs_CloseFile(h_new);
         CHECK(h_fs_Commit("save") == RES_OK && same(f1, "replaced"), "commit succeeds and on-disk save:/stale equals replaced");
+        g_nmnt = 0;
+    }
+
+    printf("⑪ final save publication failure notifies the front end and stays retryable\n");
+    {   char s3[1100], w3[1200], f3[1200], wf3[1200], neu[1200], tgt[1200];
+        snprintf(s3, sizeof s3, "%s/pubfail", root); snprintf(w3, sizeof w3, "%s.work", s3);
+        snprintf(f3, sizeof f3, "%s/slot", s3); snprintf(wf3, sizeof wf3, "%s/slot", w3);
+        snprintf(neu, sizeof neu, "%s.new", s3); snprintf(tgt, sizeof tgt, "%s/pubtarget", root);
+        mkdir(s3, 0755); mkdir(tgt, 0755);
+        unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+        setenv("DM_SAVE", s3, 1); g_nmnt = 0;
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK, "mount transactional save for final-publish test");
+        CHECK(h_fs_CreateFile("save:/slot", 0) == RES_OK && write_save("save:/slot", "base") == RES_OK && h_fs_Commit("save") == RES_OK, "commit initial base bytes");
+        // Single-mount Commit: final clone ENOSPC notifies once with ENOSPC, preserves committed bytes and clean work tree, and retry publishes without another alert.
+        CHECK(write_save("save:/slot", "edit1") == RES_OK, "write edit1 to working save");
+        int nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "Commit returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "base") && same(wf3, "edit1") && access(neu, F_OK) != 0,
+              "Commit failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit1"),
+              "clearing fault and retrying Commit publishes edit1 without another alert");
+        // Mount-list Commit: same contract through h_fs_CommitList.
+        const char *list[] = {"save"};
+        CHECK(write_save("save:/slot", "edit2") == RES_OK, "write edit2 to working save");
+        nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_CommitList(list, 1) == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "CommitList returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "edit1") && same(wf3, "edit2") && access(neu, F_OK) != 0,
+              "CommitList failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_CommitList(list, 1) == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit2"),
+              "clearing fault and retrying CommitList publishes edit2 without another alert");
+        // Stale .new cleanup failure (rm_tree refuses symlink to directory with ENOTDIR) also notifies with original errno and stays retryable.
+        CHECK(write_save("save:/slot", "edit3") == RES_OK && symlink(tgt, neu) == 0, "stage edit3 with unremovable stale .new symlink");
+        nf0 = g_nfail; g_lasterr = 0;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOTDIR && same(f3, "edit2") && same(wf3, "edit3"),
+              "Commit notifies once with ENOTDIR when clearing stale .new fails and preserves committed/work saves");
+        CHECK(unlink(neu) == 0 && h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit3"),
+              "removing stale .new and retrying Commit publishes edit3 without another alert");
         g_nmnt = 0;
     }
 

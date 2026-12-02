@@ -3054,6 +3054,13 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Check:** `test_profile_guess.py`, `test_gl_shaders.py`, and `test_nsp_incremental.py`.
 - **Found on:** Darkest Dungeon Complete (`01008F1008DA6000`, [issue #3021](https://github.com/seedds/nxnative/issues/3021)).
 
+### An EGL game also links a Vulkan loader
+
+- **Symptom:** the NSP packer starts Vulkan shader capture and collects zero shaders while the boot log shows an EGL context and OpenGL frames.
+- **Cause:** calls to Vulkan through `vkGetInstanceProcAddr` and names of Vulkan draw commands can belong to an unused renderer. An EGL import can belong to an unused renderer too, so those signals alone leave the choice ambiguous.
+- **Fix:** when an EGL game has a profile with captured GLSL, the packer uses that observation to resolve a name-only Vulkan match. Static Vulkan commands, packaged SPIR-V and a Vulkan capture retain their precedence. NVN detection and mixed NVN/GL packing keep their existing rules.
+- **Found on:** [Unrailed!](../../dm/games/010042C011476000/README.md#found-on-this-game), which produced 55 GLSL stages and zero SPIR-V modules at boot.
+
 ### GL capture compiles missing shaders
 
 - **Symptom:** a GL capture stops with `vs_flip_loc != -1` in `MOJOSHADER_glProgramViewportFlip`.

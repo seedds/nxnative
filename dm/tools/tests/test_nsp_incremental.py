@@ -1862,7 +1862,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods): self.calls.append((exefs, romfs, list(mods))); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1870,7 +1870,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'])])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1883,6 +1883,12 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 7)   # the modules the profile loads
         st = (self.game / 'RomFS.img').stat(); os.utime(self.game / 'RomFS.img', ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))   # the image written again, the same size
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 8)
+
+    def test_capture_evidence_invalidates_the_memo(self):
+        self.sources()
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
+        self.assertEqual([call[-1] for call in self.calls], [False, True])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()

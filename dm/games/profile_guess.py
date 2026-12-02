@@ -311,8 +311,8 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
             if m not in modules and want & e['exports'] and kind(e) not in GPU_DRIVERS}
 
 
-# ---- Shader sources: decided from the game files at every build, not kept in the profile (scripts/build_ipa_from_nsp.py; shader_split.py reads what those steps write) ----
-def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0):
+# ---- Shader sources: decided at each build from the game files and any recorded runtime capture ----
+def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, *, captured_gl=False):
     """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro or vkGetInstanceProcAddr with render commands, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
     gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (a Vulkan game without SPIR-V files generates its shaders at run time), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
@@ -329,15 +329,18 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
     nro_nvn = 'nvnBootstrapLoader' in nro_imports
     vk = len(_vk_imports(imports) - {'vkGetInstanceProcAddr'})
     # Re:ZERO loads Vulkan through this function and ships SPIR-V. Balatro imports the same loader through SDL and draws through EGL.
-    vk_loader = 'vkGetInstanceProcAddr' in imports and bool(spirv) and 'eglCreateWindowSurface' not in imports and not nro_nvn
-    vulkan = bool(vk or vk_loader or (vk_named and not nro_nvn)) and 'nvnBootstrapLoader' not in imports
+    has_egl = 'eglCreateWindowSurface' in imports
+    vk_loader = 'vkGetInstanceProcAddr' in imports and bool(spirv) and not has_egl and not nro_nvn
+    # A build can link both renderer loaders (Unrailed!). Captured GLSL resolves a name-only Vulkan match when there is no SPIR-V evidence.
+    gl_observed = vk_named and captured_gl and has_egl and not (vk or spirv or nro_nvn or 'nvnBootstrapLoader' in imports)
+    vulkan = bool(vk or vk_loader or (vk_named and not nro_nvn and not gl_observed)) and 'nvnBootstrapLoader' not in imports
     # A main that imports nvnBootstrapLoader and compiles its own GLSL with GLSLC draws with NVN even when it also imports EGL and names glShaderSource: Rayman 30th Anniversary
     # Edition (Digital Eclipse, SDK 20) links both paths, never calls EGL on the Mac, and compiles the GLSL in its .shader files with subsdk2's glslcCompile; taken for OpenGL, it
     # got no GLSLC capture and drew nothing (black screen, sound and input working)
     own_glslc = 'nvnBootstrapLoader' in imports and 'glslcCompile' in imports and bool(glsl_src) and bool(glslc_mods)
-    egl = not vulkan and not nro_nvn and 'eglCreateWindowSurface' in imports
+    egl = not vulkan and not nro_nvn and has_egl
     legacy_gl = egl and gl_fixed_calls and 'nvnBootstrapLoader' not in imports
-    shader_gl = bool(gl_names or (legacy_gl and (gl_src or gl_files or 'glShaderSource' in nro_imports)))
+    shader_gl = bool(gl_names or gl_observed or (legacy_gl and (gl_src or gl_files or 'glShaderSource' in nro_imports)))
     # DOOM + DOOM II links EGL, Vulkan and NVN. It draws with NVN and loads GLSLC binaries from its Switch archive.
     packaged_nvn = egl and 'nvnBootstrapLoader' in imports and packaged_glslc and not (gl_src or gl_files)
     gl_fixed = legacy_gl and not shader_gl
@@ -348,6 +351,7 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                  'main looks up Vulkan through nn::ro::LookupSymbol' if vk_named else
                  f'main imports only vkGetInstanceProcAddr, no EGL or NVN loader, and the RomFS holds {spirv} SPIR-V files')
     return {'graphics': ('vulkan', vk_reason + ": the host's Vulkan layer (dm/gfx/vk/hle_vk.m)") if vulkan else
+                        ('gl', 'the profile records GLSL captured at run time through EGL') if gl_observed else
                         ('gl', 'main imports EGL and names OpenGL fixed-function calls, with no GLSL found') if gl_fixed else
                         ('gl', 'EGL and GLSL evidence select the host\'s OpenGL shader path (dm/gfx/gl/hle_gl.m)') if gl else
                         ('nvn', 'the NROs the game loads import nvnBootstrapLoader' if nro_nvn and 'nvnBootstrapLoader' not in imports else
@@ -501,7 +505,7 @@ def decoder_sources(roots, mains=()):
     return {'oodle_packs': sources['oodle_packs'], 'ue_legacy': sources['ue_legacy']}
 
 
-def build_sources(exefs, romfs, modules):
+def build_sources(exefs, romfs, modules, *, captured_gl=False):
     """shader_sources from an extraction (its ExeFS and RomFS folders) and the modules the profile loads"""
     exefs = Path(exefs); main = nso(exefs / 'main')[0]
     imports = {s for s, defined, _ in nso_syms.dynsyms(main) if not defined}; glsl_src = glsl_sources(main); gl_names = gl_name_count(main, imports); gl_src = gl_sources(main)
@@ -537,7 +541,7 @@ def build_sources(exefs, romfs, modules):
     return shader_sources(imports, glsl_src, glslc_mods, spirv, shared,
                           gl_names=gl_names, gl_src=gl_src, gl_files=gl_files, nro_imports=nro_imp,
                           romfs_glsl=romfs_glsl, gl_fixed_calls=fixed_calls, vk_named=vk_named,
-                          packaged_glslc=bool(ambiguous_gl and has_packaged_glslc(romfs)), **dec)
+                          packaged_glslc=bool(ambiguous_gl and has_packaged_glslc(romfs)), captured_gl=captured_gl, **dec)
 
 
 def va_heap(sysres, imports):   # virtual address memory (an NPDM system resource) and a heap: the alias / heap split is a starting point the heap check corrects (Wonder, Tears of the Kingdom; Engage's pool is its own measurement)

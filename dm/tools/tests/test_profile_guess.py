@@ -165,6 +165,16 @@ class GlslSources(unittest.TestCase):
         self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True, nro_imports=frozenset({'nvnBootstrapLoader'}))['graphics'][0], 'nvn')
         self.assertEqual(pg.shader_sources(egl_loader | {'nvnBootstrapLoader'}, 0, [], 0, 0, gl_names=2, vk_named=True)['graphics'][0], 'gl')
 
+    def test_observed_gl_shaders_resolve_a_name_only_vulkan_match(self):
+        imports = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        src = pg.shader_sources(imports, 0, [], 0, 0, captured_gl=True, gl_names=2, vk_named=True)
+        self.assertEqual(src['graphics'][0], 'gl')
+        self.assertTrue(src['gl_capture'][0])
+        self.assertFalse(src['vk_capture'][0])
+        for imp, spirv in ((imports | {'vkQueueSubmit'}, 0), (imports, 1)):
+            src = pg.shader_sources(imp, 0, [], spirv, 0, captured_gl=True, gl_names=2, vk_named=True)
+            self.assertEqual(src['graphics'][0], 'vulkan')
+
     def test_build_sources_skips_vk_scan_when_nvn_is_imported(self):
         img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0glShaderSource\0'
         imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]

@@ -32,7 +32,7 @@ static tex_t frame(int i) {
     serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
 }
 static void bright_d(id<MTLTexture> t, int d, int *lo, int *hi, int *still) {
-    id<MTLBuffer> out = [g_dev newBufferWithLength:W * 4 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [g_dev newBufferWithLength:W * 4 options:MTLResourceStorageModeShared]; if (!out) abort();
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, (Y0 + SQ / 2) / d, 0) sourceSize:MTLSizeMake(W / d, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:W * 4 destinationBytesPerImage:W * 4];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -58,7 +58,7 @@ static uint64_t tick(void) {
     TUpdate *u = [TUpdate new]; u.drawable = [g_test_layer nextDrawable]; u.targetPresentationTimestamp = g_t; g_t += 1 / 60.0;
     uint64_t n = g_present_n; g_present_ser = 0;
     uint64_t t0 = now_ns();
-    id dummy_link = nil;
+    id dummy_link = [NSObject new]; // the delegate ignores the link; nil trips the nonnull parameter
     [[NvMetalDisplayLinkDelegate new] metalDisplayLink:dummy_link needsUpdate:(CAMetalDisplayLinkUpdate *)u];
     g_tick_ms = (now_ns() - t0) / 1e6;
     return g_present_n != n ? g_present_ser : 0;
@@ -123,7 +123,7 @@ static tex_t sb_tex(float ox, int i) {
 }
 static uint8_t *sb_read(id<MTLTexture> t) {
     size_t nb = (size_t)g_sw * g_sh * 4;
-    id<MTLBuffer> out = [g_dev newBufferWithLength:nb options:MTLResourceStorageModeShared];
+    id<MTLBuffer> out = [g_dev newBufferWithLength:nb options:MTLResourceStorageModeShared]; if (!out) abort();
     id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake((NSUInteger)g_sw, (NSUInteger)g_sh, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:(NSUInteger)g_sw * 4 destinationBytesPerImage:nb];
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -219,7 +219,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc > 1 && !strcmp(argv[1], "size")) return size_case();
     if (argc > 1 && !strcmp(argv[1], "stab")) return stab_case();
     if (argc > 1 && !strcmp(argv[1], "bench")) return bench_case();
-    alarm(90); setbuf(stdout, NULL);
+    alarm(90); setvbuf(stdout, NULL, _IONBF, 0);
     setenv("DM_FRAMEGEN", "1", 1); setenv("DM_PRESENT_SNAP", "1", 1); setenv("DM_PRESENT_HZ", "0", 1); setenv("DM_PRESENT_LINK", "0", 1);
     mtl_init();
     g_test_layer = [CAMetalLayer layer]; g_test_layer.device = g_dev; g_test_layer.drawableSize = CGSizeMake(W, H); g_test_layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
@@ -341,7 +341,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i = 26; i < 28; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, right, 0, 0, NULL); copied(); tick(); tick(); }
     {
         int k6 = last_slot(); id<MTLTexture> c = g_snap[k6].tex;
-        id<MTLBuffer> out = [g_dev newBufferWithLength:c.width * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [g_dev newBufferWithLength:c.width * 4 options:MTLResourceStorageModeShared]; if (!out) abort();
         id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
         [b copyFromTexture:c sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, (Y0 + SQ / 2) * c.height / H, 0) sourceSize:MTLSizeMake(c.width, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:c.width * 4 destinationBytesPerImage:c.width * 4];
         [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
@@ -354,7 +354,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i = 28; i < 32; i++) { tex_t t = frame(i); present_enqueue(&t, 1 / 30.0, right, 0, 0, NULL); copied(); tick(); tick(); }
     {
         int k7 = last_slot(); id<MTLTexture> c = g_snap[k7].tex;
-        id<MTLBuffer> out = [g_dev newBufferWithLength:c.width * 4 options:MTLResourceStorageModeShared];
+        id<MTLBuffer> out = [g_dev newBufferWithLength:c.width * 4 options:MTLResourceStorageModeShared]; if (!out) abort();
         id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
         [b copyFromTexture:c sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, Y0 + SQ / 2, 0) sourceSize:MTLSizeMake(c.width, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:c.width * 4 destinationBytesPerImage:c.width * 4];
         [b endEncoding]; [cb commit]; [cb waitUntilCompleted];

@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Foundation Engine Tiger shader libraries
+
+- **Symptom:** Tomb Raider: Definitive Edition reaches NVN presents with a black picture and reports `shader … is not in the shader map`. The shader split finds only programs in `main` and the NROs.
+- **Cause:** The TAFS v3 index in part zero lists the engine's resource collections. Their type 9 entries point to shader libraries in the numbered Tiger parts. CDRM wraps these libraries in stored or zlib-compressed blocks. Each stage record ends with its NVN code and control sections. Version 2 adds an offset table with four slots per variant and variable vertex metadata before the code. [Tiger archive layout](https://cdcengine.re/docs/files/tiger/), [CDRM block layout](https://github.com/Gh0stBlade/cdcEngineTools/blob/master/CDRM/CDRM.cpp).
+- **Fix:** `tiger.py` follows the index and reads each referenced shader library once. It joins the CDRM blocks and uses the record's size and section lengths to locate the GPU bytes. `shader_split.py` validates the resulting NVN stages and uses the standard pixel covers for independently bound vertex programs.
+- **Check:** `test_split_tiger.py` exercises split archives, mixed compression, variable metadata, and malformed ranges. The real archive adds 15,846 keys and supplies all eight missing keys from the baseline boot.
+- **Found on:** [Tomb Raider: Definitive Edition](../../dm/games/0100092021C80000/README.md).
+
 ### id Tech render programs in IDCL archives
 
 - **Symptom:** the shader split finds no shaders. The game reaches its first NVN present and reports missing vertex and pixel keys.

@@ -1612,7 +1612,7 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # ---- Stubs (the modules whose patch file has STUBS of their build) ----
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
 # its sites, with the frame step's ctx (here / emit / site / put / address, above) and no state page, so the host's pacing does not change (FRAME_STEP would also make the host take
-# the main for one with a frame step). ctx.unity_qs carries the existing Unity QualitySettings discovery, or None. A stub's code must hold nothing the rewriter would rewrite
+# the main for one with a frame step). ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None. A stub's code must hold nothing the rewriter would rewrite
 # (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
@@ -1622,7 +1622,7 @@ if BUILD_ID in STUBS or STUB_MATCH:
                               put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'),
                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                               base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {},
-                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
+                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
 for rule, base, others, found in SHARED_STUB_MATCHES:
@@ -1630,7 +1630,7 @@ for rule, base, others, found in SHARED_STUB_MATCHES:
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
                                put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
                                address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'))
+                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 

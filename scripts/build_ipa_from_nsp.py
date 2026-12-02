@@ -1913,7 +1913,7 @@ def _nrr_files(romfs):
     return sorted(out)
 
 
-def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec=''):
+def resolve_exefs_patches(cli_dirs, setting_spec='', env_spec: str | None = None):
     """Resolve and validate ExeFS code patch folders in priority order (CLI > setting > DM_EXEFS_PATCHES).
 
     Returns a colon-separated string of resolved folder paths, or '' when none are configured."""

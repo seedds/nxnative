@@ -746,12 +746,23 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
 NVN_HASHES = 3   # how nvn_manifest hashes; a reused manifest of another number is hashed again from its outputs (2: variant reflections without the chain stamps; 3: each shader's losses)
 
 
-def refl_canon(p):
-    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+def refl_load(p):
+    """Parse a reflection's JSON dict, or None when it does not read or is malformed"""
     try: j = json.loads(rfs.Path(p).read_bytes())
     except (OSError, ValueError): return None
-    for k in ('chain', 'chain_metal', 'chain_compiler'): j.pop(k, None)
-    return json.dumps(j, sort_keys=True).encode()
+    return j if isinstance(j, dict) else None
+
+
+def refl_canon_obj(j):
+    """Canonical JSON bytes of a parsed reflection dict without the chain stamps (chain, chain_metal, chain_compiler)"""
+    if j is None: return None
+    clean = {k: v for k, v in j.items() if k not in ('chain', 'chain_metal', 'chain_compiler')}
+    return json.dumps(clean, sort_keys=True).encode()
+
+
+def refl_canon(p):
+    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+    return refl_canon_obj(refl_load(p))
 
 
 def refl_hash(p):
@@ -759,11 +770,15 @@ def refl_hash(p):
     return j and hashlib.sha256(j).hexdigest()[:16]
 
 
-def refl_losses(p):
+def refl_losses_obj(j):
     """{deleted: {type: the accesses the translator deleted}, lost: {name: 1 for each entry point the library built without}}, each only when there are some (shader_regressions.losses)"""
-    try: deleted, lost = shader_regressions.losses(json.loads(rfs.Path(p).read_bytes()))
-    except (OSError, ValueError): return {}
+    if j is None: return {}
+    deleted, lost = shader_regressions.losses(j)
     return {**({'deleted': dict(deleted)} if deleted else {}), **({'lost': dict(lost)} if lost else {})}
+
+
+def refl_losses(p):
+    return refl_losses_obj(refl_load(p))
 
 
 def nvn_manifest(lib, jobs):
@@ -777,7 +792,11 @@ def nvn_manifest(lib, jobs):
         k = r['key']; names = sorted(files.get(k, ()))
         e = {'st': r['st'], **({'err': r['err'][:160]} if r['st'] != 'ok' else {})}
         if (lib / f'{k}_b.metal').is_file(): e['msl'] = sha256_file(lib / f'{k}_b.metal').hexdigest()[:16]
-        if (lib / f'{k}_b.json').is_file(): e.update(refl=refl_hash(lib / f'{k}_b.json'), **refl_losses(lib / f'{k}_b.json'))
+        base_refl = lib / f'{k}_b.json'
+        if base_refl.is_file():
+            j = refl_load(base_refl)
+            canon = refl_canon_obj(j)
+            e.update(refl=canon and hashlib.sha256(canon).hexdigest()[:16], **refl_losses_obj(j))
         var = [n for n in names if n not in (f'{k}_b.metal', f'{k}_b.json', f'{k}_b.metallib')]
         if var:
             h = hashlib.sha256()

@@ -386,6 +386,45 @@ class Regress(unittest.TestCase):
         self.assertEqual((m[k]['deleted'], m[k]['lost']), ({'texture2D': 2}, {'layer': 1}))
         self.assertNotIn('deleted', m['f' * 16]); self.assertNotIn('lost', m['f' * 16])
 
+    def test_nvn_manifest_decodes_each_base_reflection_once_and_preserves_edge_cases(self):
+        k_ok, k_bad, k_missing = '0123456789abcdef', '1111111111111111', '2222222222222222'
+        handle = 'translator: Failed to find handle source for bindless access of type "texture2D".'
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / '_b_build.json').write_text(json.dumps([
+                {'key': k_ok, 'st': 'ok'},
+                {'key': k_bad, 'st': 'ok'},
+                {'key': k_missing, 'st': 'ok'},
+            ]))
+            (d / f'{k_ok}_b.json').write_text(json.dumps({
+                'key': k_ok + '_b', 'chain': 'c1', 'chain_metal': 'mac', 'chain_compiler': 'x1',
+                'entries_lost': ['layer'], 'notes': [handle],
+            }))
+            (d / f'{k_ok}_bg0.json').write_text('{not valid json')   # variant raw-byte fallback
+            (d / f'{k_bad}_b.json').write_text('{broken')
+            real_loads = regress.json.loads
+            decode_count = 0
+            def counting_loads(*a, **kw):
+                nonlocal decode_count
+                decode_count += 1
+                return real_loads(*a, **kw)
+            with patch.object(regress.json, 'loads', side_effect=counting_loads):
+                m = regress.nvn_manifest(d, 1)
+            # 1 for _b_build.json + 1 for k_ok_b.json + 1 for k_ok_bg0.json + 1 for k_bad_b.json = 4 total (each base decoded once).
+            self.assertEqual(decode_count, 4)
+            self.assertEqual((m[k_ok]['deleted'], m[k_ok]['lost']), ({'texture2D': 1}, {'layer': 1}))
+            self.assertEqual(m[k_ok]['refl'], regress.refl_hash(d / f'{k_ok}_b.json'))
+            self.assertIn('var', m[k_ok])
+            # Malformed base reflection keeps refl=None with no loss keys; absent base reflection omits refl entirely.
+            self.assertIn('refl', m[k_bad]); self.assertIsNone(m[k_bad]['refl'])
+            self.assertNotIn('deleted', m[k_bad]); self.assertNotIn('lost', m[k_bad])
+            self.assertNotIn('refl', m[k_missing])
+            self.assertNotIn('deleted', m[k_missing]); self.assertNotIn('lost', m[k_missing])
+            # Malformed variant JSON still hashes raw bytes (changing bytes changes var).
+            var_before = m[k_ok]['var']
+            (d / f'{k_ok}_bg0.json').write_text('{still broken!')
+            self.assertNotEqual(regress.nvn_manifest(d, 1)[k_ok]['var'], var_before)
+
     def loss(self, base, cand):
         return regress.chain_diff({'shaders': {k: {'st': 'ok', **e} for k, e in base.items()}}, {'shaders': {k: {'st': 'ok', **e} for k, e in cand.items()}})['losses']
 

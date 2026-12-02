@@ -2187,6 +2187,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Open:** reporter retest on 4.04d (`01003D100E9C6000`) to confirm whether its `ClearBuffer`/`Barrier0x21` match the 4.04b fingerprints.
 - **Found on:** [The Witcher 3: Wild Hunt — Complete Edition](../../dm/games/0100A0800E9C4000/README.md), [The Witcher 3: Wild Hunt](../../dm/games/0100E67012924000/README.md), [issue #3048](https://github.com/seedds/nxnative/issues/3048).
 
+### Indirect instance count clear races terrain culling
+
+- **Symptom:** near terrain disappears and water covers the same area. The terrain draw's instance count drops to zero in the wet frames.
+- **Cause:** Anvil dispatches `31f233eeb98fea35` to clear indirect instance counts through an R32F buffer image, then `c221fd01f1212d68` atomically adds visible instances through an R32UI view of the same words. The first existing barrier is after both dispatches. The GPU can execute a clear after the atomic adds and erase the count. The terrain draw would otherwise write closer depth than the water.
+- **Fix:** `anvil_indirect_count_barrier` in `dm/tools/engine_patches.py` matches the culling pass and both binders. The stub calls the original clear and records an NVN barrier (primitive ordering and texture invalidation) on its command buffer before continuing. The shared binder also serves unrelated programs, so the stub is in the culling pass that calls it. Other dispatches continue to follow the game's original barriers.
+- **Found on:** [Immortals Fenyx Rising](../../dm/games/01004A600EC0A000/README.md#shore-profiling).
+- **Check:** per-draw Metal captures identify the 98,304-index terrain grid and its depth writes. Alternating the producer barrier in one run switches the stationary beach dry, wet, and dry. The 1.3.4 wrapper and NVN entry points were checked against the original instructions.
+
 ### Compute bindings prepare texture copies before the dispatch encoder
 
 - **Symptom:** with each dispatch in an encoder of its own (`DM_NVN_DISPATCH_OWN=1` and `DM_NVN_PASSGPU`, both since removed) the host crashes in the Metal driver (`CRASH sig=11 addr=0x98` in `AGX::ComputeContext<…>::prepareForEnqueue(bool)`) at a compute shader's first read through a texture view of another format; by default (dispatches sharing the copy encoder) that read can see the texture's old pixels. Metal validation reports `Command buffer already has an open command encoder` for the first.

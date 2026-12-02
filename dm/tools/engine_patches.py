@@ -322,7 +322,49 @@ def redengine_histogram_clear_barrier_37(ctx):
             'REDengine 3 histogram: wait for luminance histogram clear before dispatching fill')
 
 
+# Anvil's indirect culling initializer clears the instance counts through an R32F buffer image.
+# The next dispatch uses R32UI atomics on the same words. The pass records its first barrier
+# after both dispatches, so a late clear can erase the entries the culling pass appended.
+# The clear binder serves other shaders too. Patch its caller in the culling pass,
+# reusing the engine's own NVN barrier entry and command buffer immediately after the clear.
+def anvil_indirect_count_barrier(ctx):
+    clear = ctx.others['clear']
+    cull = ctx.others['cull']
+    if clear is None or cull is None:
+        return
+    clear_call = ctx.base + 0x4c
+    cull_call = ctx.base + 0x7c
+    barrier_path = clear + 0x7a0
+    ctx.site(clear_call - 0x10, 'e10313aae5031faae6031faaf70300aa')  # x19 holds the clear binder's second argument
+    ctx.site(clear_call, nso_asm.BL(clear_call, clear).to_bytes(4, 'little').hex())
+    ctx.site(cull_call, nso_asm.BL(cull_call, cull).to_bytes(4, 'little').hex())
+    ctx.site(clear + 0x590, '682e41f9150140f9')  # the binder takes x21 from *[x19 + 0x258]
+    ctx.site(barrier_path + 4, 'a00e40f908cd47f900013fd6')  # x0 = [x21 + 0x18], then load and call the barrier entry
+    barrier = ctx.address(barrier_path, barrier_path + 8)
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(31, 30, 31, -16))
+    ctx.emit(nso_asm.BL(ctx.here(), clear))
+    ctx.emit(nso_asm.LDRX(8, 19, 0x258 // 8))
+    ctx.emit(nso_asm.LDRX(8, 8))
+    ctx.emit(nso_asm.LDRX(0, 8, 0x18 // 8))
+    ctx.emit(0x52800221)  # mov w1, #0x11 (ORDER_PRIMITIVES | INVALIDATE_TEXTURE)
+    ctx.emit(nso_asm.ADRP(8, ctx.here(), barrier))
+    ctx.emit(nso_asm.LDRX(8, 8, (barrier & 0xfff) // 8))
+    ctx.emit(nso_asm.BLR(8))
+    ctx.emit(nso_asm.LDP_POST(31, 30, 31, 16))
+    ctx.emit(nso_asm.BR(30))
+    ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'Anvil indirect culling count barrier',
+     'size': 0x184,
+     'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],
+     'stub': anvil_indirect_count_barrier,
+     'others': {
+         'clear': {'size': 0xba0, 'fingerprints': ['0a537a1205bc70d5bd9701778ee0b03935d24db8434c40e7f8b6b94ae603c5f4']},
+         'cull': {'size': 0xdd8, 'fingerprints': ['58e0b10bebc2b59cfe1b78381ecb87aa306b8d34fdc3098d964181a2ed669ba7']},
+     }},
     {'name': 'REDengine 3 luminance histogram clear barrier',
      'size': 0xbc,
      'fingerprints': ['2180401065dc03ef72323e0503097ece2383ccd168dea21ab0a6c351805b5fa6'],

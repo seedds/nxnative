@@ -36,9 +36,13 @@ With all draws enabled at the 60 fps cap on the same M6 Mac, the sea-facing chec
 
 The [sparse storage binding fix](../../../docs/reference/shaders.md#sized-storage-bindings-across-holes-in-sparse-pools) restored Fenyx's skinning throughout the game's rotating buffer. Fenyx stayed visible in 64 captures across the cliff- and sea-facing views. The sea-facing sample averaged 60.1 fps on the M6. A separate 14-second cliff-facing comparison with warmed pipelines averaged 55.2 fps before the fix and 56.0 after, with median GPU time falling from 11.88 to 11.02 ms.
 
+The [Anvil culling barrier](../../../docs/reference/rendering.md#indirect-instance-count-clear-races-terrain-culling) keeps the beach's terrain grid from disappearing under the water. In dry frames, the 98,304-index draw (`b918bcbcc6fe24b7` / `30f5724bd487a333`) drew four instances and changed the scene depth at (400, 600) from 0.01055 to 0.01447. The same near-water geometry was at 0.01175, so reversed-Z correctly rejected it. Skipping the terrain draw reproduced the wet frame. With the single producer barrier alternating on and off, the beach went dry, wet, and dry at the same camera angle.
+
+The rewritten 1.3.4 module kept the ground and Fenyx visible in all 64 cliff- and sea-facing captures. In separate stationary samples without captures, the M6 averaged 60.0 fps facing the cliff and 59.9 facing the sea. In the diagnostic A/B run's steady cliff view, nine phases per setting averaged 60.0 fps without the barrier and 59.7 with it. The median of the phases' median GPU times was 10.01 and 10.05 ms, respectively.
+
 ## Open
 
-- Reloading **A Stranger Shore** showed stretched geometry in the original 30 fps mode. At 60 fps after the skinning fix, the wet foreground still switches to flat terrain in the stationary cliff-facing view. The near-water mesh covers the same pixels at the same depth in adjacent wet and dry frames. At (400, 600) the water depth is 0.01175 and the earlier scene depth changes from 0.01055 to 0.01447, rejecting the water under reversed-Z in the dry frame. A pass starting with `8f597019f0c5f508` and `90b3dcc0f380eef4` writes 0.01447. Which draw introduces the depth and why it changes remain open. Resolving indirect counts at the draw and extending uniform snapshots to cover the near-water shader's largest uniform binding still reproduced the defect. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
+- Reloading **A Stranger Shore** showed stretched geometry in the original 30 fps mode. The earlier 30 fps observation has yet to be repeated with the shore fixes. [Earlier bring-up](https://github.com/seedds/nxnative/pull/3126)
 - Both visible logs report unregistered sampler 315. The fresh run also reports that Metal kept eight of the ten requested levels of a 128×128×8 texture. The translation log reports unsupported `PIXLD.COVMASK` instructions in 2,677 shaders. The visual effect of these diagnostics remains unverified.
 - Core Audio reported underruns during startup (9 in the fresh run and 1,087 on reload), then reported zero in each subsequent sample.
 - DLC gameplay and iOS remain unverified. Final Mac app and iOS builds were skipped.
@@ -49,3 +53,4 @@ The [sparse storage binding fix](../../../docs/reference/shaders.md#sized-storag
 - [Reads past a storage buffer's bound address](../../../docs/reference/shaders.md#reads-past-a-storage-buffer-bound-by-address).
 - [Sized storage bindings across holes in sparse pools](../../../docs/reference/shaders.md#sized-storage-bindings-across-holes-in-sparse-pools).
 - [Buffer image writes and CPU reads of indirect draw arguments](../../../docs/reference/nvn-objects.md#buffer-image-writes-and-cpu-reads-of-indirect-draw-arguments).
+- [Indirect instance count clear races terrain culling](../../../docs/reference/rendering.md#indirect-instance-count-clear-races-terrain-culling).

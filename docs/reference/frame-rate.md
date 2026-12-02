@@ -11,6 +11,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Fix:** the controller can use a zero-time callback as evidence of a miss after it has seen a positive timestamp for the current screen. Before then, queue drops, measured frame intervals and CPU and GPU cost still inform its decisions. A window or screen transition starts a new observation period. Presentation diagnostics retain the raw outcome.
 - **Found on:** [Breath of the Wild 1.9.0](../../dm/games/01007EF00011E000/README.md) on an M6 Mac mini. Changing only presentation feedback in the baseline host raised the same save to 60.0 game fps with a 17.21 ms p95. The rewritten guest, whole-vsync clock and GPU fences were identical.
 
+### Fractional game time between whole-vsync holds
+
+- **Symptom:** at the 60 fps target, sustained frames taking 18.7 ms can move the integer controller to a two-vsync hold and 30 fps. The scene has time to draw about 53.5 frames per second.
+- **Cause:** the host communicates game time as an integer number of 60 Hz refreshes. Avoiding long holds still leaves game updates alternating between discrete step sizes.
+- **Fix:** the rewriter marks an elapsed-time build with `FRAME_STEP_VARIABLE`. When `DM_VARIABLE_STEP=1` at the 60 fps target, the first acquire of each frame supplies a monotonic start. The host publishes the interval in 30 Hz units and the whole 60 Hz ticks it spans together. Carrying the fractional remainder gives integer readers 60 ticks over 50 frames at 50 fps. The guest latches both values once per update and counts the seconds it used. The display link paces light frames at 60 Hz and releases an overdue acquire immediately. When it cannot supply 60 Hz, one timer deadline serves all swap images. Time the kernel sleeps past that deadline is taken out of the following wait. GPU and screen receipts are honored in both cases. A pause, window transition or gap of at least 250 ms starts with one nominal frame. An individual update is bounded to 50 ms. Movie playback, an explicit game interval, the thermal cap and the deterministic clock use integer timing.
+- **Found on:** [Breath of the Wild 1.9.0](../../dm/games/01007EF00011E000/README.md). The frame-step and NVN tests exercise a sustained 18.7 ms scene and transitions to and from the integer clock.
+
 ### Invalid GPU completion times inflate frame diagnostics
 
 - **Symptom:** after a GPU address fault, a frame's diagnostic GPU time is trillions of milliseconds while adjacent frames report ordinary timings.

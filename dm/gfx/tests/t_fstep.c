@@ -40,6 +40,22 @@ static void gpu_frame_at(sim *m, nvn_fgpu *g, double gpu, double w, int kmin, in
 static void gpu_frame(sim *m, nvn_fgpu *g, double gpu, double w) { gpu_frame_at(m, g, gpu, w, 1, 3); }
 
 int main(void) {
+    {
+        const uint64_t frames[] = {18700000, 22000000, 16500000, 16833333, 21000000, 33000000};
+        double game = 0, wall = 0, remainder = 0;
+        int step, whole = 0;
+        for (int n = 0; n < 600; ++n) {
+            uint64_t ns = frames[n % 6];
+            game += nvn_fstep_elapsed(ns, 0, &remainder, &step) / 30.0;
+            wall += ns / 1e9; whole += step;
+        }
+        check(fabs(game - wall) < 1e-6, "elapsed clock conserves time through sustained overload and jitter");
+        check(fabs(whole - wall * 60) < 0.5, "integer consumers get the nearest cumulative number of elapsed vsyncs");
+        check(fabs(nvn_fstep_elapsed(18700000, 0, &remainder, &step) - 0.561) < 1e-6, "18.7 ms at the 60 cap advances 0.561 of a 30 Hz game tick");
+        check(nvn_fstep_elapsed(80000000, 0, &remainder, &step) == 1.5, "a single long physics step is bounded to 50 ms");
+        check(nvn_fstep_elapsed(2000000000, 0, &remainder, &step) == 0.5 && step == 1 && remainder == 0 &&
+              nvn_fstep_elapsed(20000000, 1, &remainder, &step) == 0.5, "a pause or clock transition starts with one nominal interval");
+    }
     {   // 120 fps (hle_nvn.c fps_high): kmin 1, kmax 2, in ticks of 1/120 s. The target follows the hold, so a hold above what frames take is the game at the right speed
         sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1;
         run(&m, 120, 0.7, 1, 2, 0); check(m.s.k == 1, "120 fps: frames of 5.8 ms hold 120");

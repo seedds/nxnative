@@ -1,7 +1,7 @@
 # The Legend of Zelda: Breath of the Wild (01007EF00011E000): the rewriter's patches of this game's own builds. dm/tools/patch_nso.py loads every profile's patches.py and applies those of a module's NSO build ID;
 # CUTS, OBS and FRAME_STEP as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import struct
-from nso_asm import ADDI, ADRP, B, LDRX
+from nso_asm import ADDI, ADRP, B, BEQ, BL, CBNZW, LDRX
 CUTS = {
   # The Legend of Zelda: Breath of the Wild 1.9.0 (v1114112) main: 60 fps. The main loop of sead::GameFrameworkNx (main+0x112660c) runs a dynamic interval (framework +0x267 = 1):
   # every frame it computes how many vsyncs the last frame needed (rounded up), clamped to [2, max 3] (the max comes from the interval controller +0xc, constructed at main+0x1126c04); it steps up after 3 overrunning frames in a row,
@@ -25,47 +25,169 @@ CUTS = {
   ],
 }
 
-# Breath of the Wild: the framework's interval controller (the 60 fps cuts above) hands its interval to setWaitVsyncInterval (main+0x11269b8), which the main loop calls once a frame
-# (main+0x11267c0); the framework keeps it at fw+0x244 (getter vtable +0x138, read by both callers of VFR::updateInterval and directly in 43 places) and passes it on to
-# nvnWindowSetPresentInterval. The stub at the setter's entry replaces it with the host's step, read once a frame: ksys::VFR::updateInterval (main+0x151d3d0, x0 = the VFR at
-# [main+0x1e93890]; called from GameScene::calc and the per-frame delegate main+0x1280f80) takes the framework's interval in the next frame (ratio = step / 2, base interval 2, and the
-# int interval that 16 pieces of logic read), so the time step and everything else that reads the interval agree. The step is not written into the VFR call itself: the game presents
-# on its own thread, so the host's step can change between the two VFR calls of a frame. The VFR's own override (+0x29 flag, +0x2c interval: 2 at main+0xc3b588 and main+0xc5ebf8,
-# 1 at main+0xc609d8, set and cleared by game scenes) wins in the VFR:
-# a stub there publishes it at state +0x24 so the host holds frames that long, and the setter stub leaves the framework's interval to the game while it is set. x16 / x17 are free
-# at both entries
+# The setter is called once per frame. The two VFR updates can land on opposite sides
+# of a host present, so neither may take a second sample from the host.
+def fractional_clock(ctx):
+    here, emit, state = ctx.here, ctx.emit, ctx.state
+    def words(site, *values):
+        ctx.site(site, struct.pack(f'<{len(values)}I', *values).hex())
+
+    def if_zero(reg, to, wide=False):
+        # CBNZW and CBZ have the same immediate encoding. sf selects the X register.
+        emit((CBNZW(reg, here(), to) ^ (1 << 24)) | (int(wide) << 31))
+
+    # Both displaced instructions push the same frame. Rejoin the original
+    # function with its original arguments when no host step is available.
+    def entry(site):
+        words(site, 0xa9be7bfd)
+        original = here(); emit(0xa9be7bfd); emit(B(here(), site + 4))
+        clear = here(); emit(0xb9030e1f); emit(0xb9030a1f); emit(B(here(), original))   # clear the latch and pending sample
+        return original, clear
+
+    site = 0x11269b8
+    original, clear = entry(site)
+    deliver = here(); if_zero(17, clear)
+    for w in (0x2a1103e1, 0xf9401a11, 0x8b214231, 0xf9001a11):   # w1 = step; count the whole units at +0x30
+        emit(w)
+    emit(0xb9030e09); emit(0xb9030a09)   # latch the float bits at +0x30c and mark that sample unconsumed at +0x308
+    emit(B(here(), original))
+    legacy = here(); emit(0x2a1f03e9); emit(0xb9402211); emit(B(here(), deliver))   # zero ratio; the step at +0x20
+    start = here(); emit(ADRP(16, here(), state)); emit(0xb9400211)   # target
+    if_zero(17, clear)
+    emit(ADRP(17, here(), 0x1e93890)); emit(LDRX(17, 17, 0x890 // 8))
+    if_zero(17, clear, wide=True)
+    emit(0x3940a631); emit(CBNZW(17, here(), clear))    # the game fixes its interval
+    emit(0xb9400611); emit(CBNZW(17, here(), legacy))   # movie already started
+    emit(0xf9418209); if_zero(9, legacy, wide=True)      # the aligned ratio/ticks pair is one host publication
+    emit(0xd360fd31); emit(B(here(), deliver))           # high word = conserved whole ticks; low word = measured ratio
+    ctx.put(site, [B(site, start)], 'setWaitVsyncInterval: latch one clock sample per frame and deliver the whole-vsync interval')
+
+    site = 0x151d3d0
+    original, clear = entry(site)
+    fixed = here(); emit(0xb9402c11); emit(0xb9002611); emit(B(here(), clear))   # publish VFR +0x2c for the host
+    start = here(); emit(ADRP(16, here(), state)); emit(0xb9400211)
+    if_zero(17, clear)
+    emit(0x3940a411); emit(CBNZW(17, here(), fixed))   # override can start before the next setter call
+    emit(0xb900261f)                                   # no game-fixed interval
+    emit(0xb9400611); emit(CBNZW(17, here(), clear))   # discard a stale sample on movie entry
+    emit(0xb9430211); if_zero(17, clear)               # host returned to whole-vsync timing
+    emit(B(here(), original))
+    ctx.put(site, [B(site, start)], 'VFR::updateInterval: publish its own fixed step and retire the latched ratio on override or movie entry')
+
+    # The VFR recomputes +0x30 only when its integer interval changes, compares it to
+    # the previous frame's +0x3c, and updates +0x3c. Inject the ratio before the
+    # comparison so the existing per-core getters and time multipliers all see it.
+    # x9 is reloaded at +0x151d4a4 before it is next read.
+    words(0x151d484, 0x1e202020, 0x3900a268, 0x54000040, 0xbd003e61)
+    compare = here(); emit(0x1e202020); emit(B(here(), 0x151d488))   # original fcmp s1,s0
+    start = here(); emit(ADRP(16, here(), state)); emit(0xb9430e09)    # ldr w9,[x16,#0x30c]
+    if_zero(9, compare)
+    emit(0x1e270121)   # fmov s1,w9
+    # Count this sample when it actually reaches the VFR. An override may discard
+    # it between setter and update, and either of two updates may consume it first.
+    emit(ADDI(17, 16, 0x308))
+    for w in (0x885f7e29, 0x880a7e3f, 0x35ffffca):   # ldxr w9,[x17]; stxr w10,wzr,[x17]; retry on contention
+        emit(w)
+    if_zero(9, compare)
+    for w in (0x1e22c030, 0x1e67d011, 0x1e711a10,    # fcvt d16,s1; fmov d17,#30; ratio / 30
+              0xfd400e11, 0x1e712a10, 0xfd000e10):   # add the consumed seconds to +0x18
+        emit(w)
+    emit(B(here(), compare))
+    ctx.put(0x151d484, [B(0x151d484, start)], 'VFR::calc: the latched frame duration in 1/30 s ticks')
+
+    # Each site has a caller-saved x16 available (the call sites and surrounding
+    # instructions were checked on the registered build). CBZ preserves NZCV.
+    def with_ratio(site, original_word, instructions, why):
+        words(site, original_word)
+        start = here(); emit(original_word); emit(ADRP(16, here(), state)); emit(0xb9430e10)   # w16 = latched float bits
+        if_zero(16, here() + (len(instructions) + 1) * 4)
+        for w in instructions: emit(w)
+        emit(B(here(), site + 4))
+        ctx.put(site, [B(site, start)], why)
+
+    # At interval 1 the game alternately updates and skips each active time
+    # multiplier according to its counter (+0xc). A variable host interval needs
+    # a per-multiplier fraction of a 30 Hz tick. VFR initializes seven 16-byte
+    # entries. Their counters start at zero and are reset on each target change.
+    # Keep seven separate Q24 remainders (+1 so zero means inactive) on our page
+    # and leave the full native counter and its common increment in the game.
+    # At one console frame or longer the native path already scales by elapsed s8.
+    words(0x127e740, 0x52800041, 0x528000e2, 0xf9400100, 0xaa1703e3, 0x940a7ae0)
+    words(0x151d4a4, 0xf9404269, 0x6b14011f, 0x1a9f8288, 0xbd403e60, 0x8b285120, 0x94000018)
+    words(0x151dd58, 0xb9000d5f); words(0x151d9b0, 0xb9000d9f); words(0x151dac8, 0xb9000d1f)
+    words(0x151d568, 0xd0004ba8, 0xf9444900)                 # same singleton that the interval getter uses
+    words(0x151d570, 0x97c196ea, 0x7100041f, 0x54000241, 0xb9400e68, 0x370001a8)
+    words(0x151d5b4, 0x11000508, 0xb9000e68)
+    original = here(); emit(0x7100041f); emit(B(here(), 0x151d578))     # cmp w0,#1
+    clear = here(); emit(0xb900015f); emit(B(here(), original))         # str wzr,[x10]
+    slow = here(); emit(B(here(), 0x151d5c0))
+    start = here(); emit(ADRP(9, here(), 0x1e93890)); emit(LDRX(9, 9, 0x890 // 8)); if_zero(9, original, wide=True)
+    emit(LDRX(9, 9, 0x80 // 8)); emit(0xcb090269)                       # byte offset of this entry = x19 - array
+    emit(0xf101c13f); emit(BEQ(here(), original) | 2)                    # cmp x9,#7*16; b.hs original
+    emit(0xf2400d3f); emit(BEQ(here(), original) | 1)                    # only whole entries
+    emit(ADRP(16, here(), state)); emit(ADDI(10, 16, 0x320)); emit(0x8b49094a)   # x10 = private phase at index*4
+    emit(0xb9430e10); if_zero(16, clear)
+    for w in (0x1e270210, 0x1e2e1011, 0x1e312200): emit(w)            # fcmp ratio,1.0
+    emit(BEQ(here(), slow) | 2)
+    for w in (0xb9400e68, 0x1e19a211, 0xb9400149,                      # native counter; ratio in Q24; private phase
+              0x34000088, 0x34000069, 0x51000529, 0x14000004,          # re-seed on native reset or no phase, else decode
+              0x7200011f, 0x52a01009, 0x1a9f0129,                     # even starts half a tick ahead, odd at zero
+              0x0b090231, 0x12005e29, 0x11000529, 0xb9000149,          # add duration, encode and store the remainder
+              0x37c00051): emit(w)                                    # bit 24 set: one native step is due
+    emit(B(here(), 0x151d5b4)); emit(B(here(), 0x151d584))    # skip / apply a native 30 Hz update
+    ctx.put(0x151d574, [B(0x151d574, start)], 'VFR time multipliers: advance each active ramp at its native 30 Hz')
+
+    # Both original readers compute max(interval,1) * 0.5. Use the same fractional
+    # time as the VFR, before the fade's 0.2 multiplier and the UI layout store.
+    words(0x125f114, 0x97cc9001, 0x1e230000, 0x1e2c1001, 0xd0002208, 0xbd42d662, 0x1e210800, 0xbd417101, 0x1e210801)
+    words(0x1280ed8, 0x1e2c1001, 0x2a1f03e0, 0xf9400268, 0x1e210800, 0xbd0b2100)
+    for site, why in ((0x125f128, 'screen fade'), (0x1280ee4, 'layout animation')):
+        with_ratio(site, 0x1e210800, (0x1e270200,), why + ': take the VFR frame duration')   # fmov s0,w16
+
+    # The sound timer floors a scaled delta at half a console frame during slow
+    # motion. Its minimum per update must scale with the frame too. s0 (delta)
+    # and the original compare/select are intact. s2 is dead through the next BL.
+    words(0x1551000, 0x97c12de2, 0x1e2c1001, 0x1e212000, 0x1e204c28, 0x97e6e0f8)
+    with_ratio(0x1551004, 0x1e2c1001, (0x1e270202, 0x1e220821),   # fmov s2,w16; fmul s1,s1,s2
+               'sound frame: floor the scaled delta at half of this frame in console ticks')
+
+    # Use the original elapsed-time argument for simulation. Only the subdivision
+    # count needs its tested 60 fps minimum (three), to keep ragdolls stable.
+    # The ratio is separately stored in the physics system at +0x6c: change only
+    # the intermediate round(6 * ratio) at the solver, not the engine's saved ratio.
+    words(0x156f920, 0x1e231002, 0x1e3c1004, 0xf9401a68, 0x1e2c1009, 0x1e220822, 0xf9400108, 0x1e202048)
+    with_ratio(0x156f930, 0x1e220822, (0x1e211010, 0x1e304842),   # fmov s16,#3.0; fmax s2,s2,s16
+               'Havok solver: keep three substeps at high frame rates and preserve the true frame duration')
+
+    # Arrow fall adds a console-frame acceleration to the direction each update.
+    # s3 is dead after the preceding add. The body still receives metres/second.
+    words(0x5ee730, 0x1e232828, 0xbd410a81, 0x1e212849)
+    with_ratio(0x5ee734, 0xbd410a81, (0x1e270203, 0x1e230821),   # fmov s3,w16; fmul s1,s1,s3
+               'falling arrows: scale the vertical acceleration by the console frames elapsed')
+
+    # Quaternion calculation adapted from Enzo Ferronha's b87be2a6. The MIT notice is listed in dm/third_party/README.md.
+    # A keyframed body turns by 2*acos(abs(w)). Below a milliradian a unit
+    # quaternion's w rounds to 1.0f, and the floor of Vah Medoh stops turning until
+    # the omitted movement accumulates. Use the vector part as well as w at this
+    # call site. The normal entry and the game's atan2f both obey its existing ABI.
+    site = 0x12d57fc
+    words(site - 4, 0x3c9983a0, 0x97b76bb6, 0x3cd883a6, 0x1e2008c0)
+    words(0xb06d4, 0x3dc00000); words(0xb06f8, 0x9453bdf6)
+    words(0x159ff10, 0xb0003ed0, 0xf9402a11)
+    fallback = here(); emit(B(here(), 0xb06d4))
+    start = here(); emit(ADRP(16, here(), state)); emit(0xb9430e10); if_zero(16, fallback)
+    for w in (0x3dc00000, 0x6e20dc01, 0x7e30d822, 0x5e140423, 0x1e232842,   # |xyz|²
+              0x5e1c0401, 0x1e20c021, 0x1e21c040, 0xa9bf7bfd, 0x910003fd):             # |w|; |xyz|; save LR
+        emit(w)
+    emit(BL(here(), 0x159ff10))   # atan2f(|xyz|,|w|)
+    for w in (0xa8c17bfd, 0x1e202800, 0xd65f03c0): emit(w)   # restore LR; return twice the angle
+    ctx.put(site, [BL(site, start)], 'keyframed-body rotation: use the vector part to retain small angles between frames')
+    ctx.capabilities.add('FRAME_STEP_VARIABLE')
+
+
 def frame_step(ctx):
     here, emit, fs_site, fs_put, FS_STATE_OFF = ctx.here, ctx.emit, ctx.site, ctx.put, ctx.state
-    fs_site(0x11269b8, 'fd7bbea9'); fs_site(0x151d3d0, 'fd7bbea9')
-    start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
-    for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
-              0x34000191):  # cbz w17,orig (+12)
-        emit(w)
-    emit(ADRP(17, here(), 0x1e93890)); emit(LDRX(17, 17, 0x890 // 8))   # the VFR
-    for w in (0xb4000131,   # cbz x17,orig (+9)
-              0x3940a631,   # ldrb w17,[x17,#0x29]   the VFR's override
-              0x350000f1,   # cbnz w17,orig (+7)     the framework keeps the game's interval
-              0xb9402211,   # ldr w17,[x16,#0x20]    step in vsyncs
-              0x340000b1,   # cbz w17,orig (+5)      not decided yet
-              0x2a1103e1,   # mov w1,w17
-              0xf9401a11,   # ldr x17,[x16,#0x30]
-              0x8b214231,   # add x17,x17,w1,uxtw
-              0xf9001a11,   # str x17,[x16,#0x30]    vsyncs stepped
-              0xa9be7bfd):  # orig: stp x29,x30,[sp,#-0x20]!
-        emit(w)
-    emit(B(here(), 0x11269bc))
-    fs_put(0x11269b8, [B(0x11269b8, start)], 'setWaitVsyncInterval: the host\'s step unless the VFR override is set (state page target fps; 0 = the game\'s interval)')
-    start = here(); emit(ADRP(16, here(), FS_STATE_OFF))
-    for w in (0xb9400211,   # ldr w17,[x16]          target fps (0 = off)
-              0x340000b1,   # cbz w17,orig (+5)
-              0x3940a411,   # ldrb w17,[x0,#0x29]    the VFR's override
-              0x34000051,   # cbz w17,pub (+2)       none: 0
-              0xb9402c11,   # ldr w17,[x0,#0x2c]
-              0xb9002611,   # pub: str w17,[x16,#0x24]  the game's own step: the host holds frames that long
-              0xa9be7bfd):  # orig: stp x29,x30,[sp,#-0x20]!
-        emit(w)
-    emit(B(here(), 0x151d3d4))
-    fs_put(0x151d3d0, [B(0x151d3d0, start)], 'VFR::updateInterval: its own override published for the host (state page target fps; 0 = original)')
+    fractional_clock(ctx)
     # Held buttons: sead::ControllerBase::updateDerivativeParams_ (main+0xeb0ef0) adds s8 to each held button's count, a constant 1.0 (main+0xeb0f78..88), and raises the repeat bit
     # when fmod(count - delay, pulse) < s8: delays and pulses are counted in frames, so at 60 fps menus repeated twice as fast as at 30 (MacNativeGames 866beb9). s8 is now the VFR's
     # ratio (+0x3c: interval / base interval 2), 0.5 at a one-vsync step, 1.0 at two as shipped; the constant stays when there is no VFR yet or the ratio is not positive.
@@ -480,10 +602,10 @@ FRAME_STEP = {'cd57b23fa4bbad65803d9788c01821ee': frame_step}
 BINDING = [
     {'what': 'interval controller: the lower bound and the GPU-time path', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
      'why': "sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code"},
-    {'what': '60 fps frame step and render scale (ksys::VFR)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
-     'why': "the game's own frame code; the frame-step state page is general. No engine sibling shares it: none of its 34 functions has an exact match in Tears of the "
+    {'what': 'whole-vsync and fractional frame step, render scale (ksys::VFR)', 'now': 'build', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "the game's own frame code; the frame-step state page is general. No engine sibling shares it: none of the 34 functions in the original frame-step and render-scale audit has an exact match in Tears of the "
             'Kingdom, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread or Origami King (only the widescreen stubs\' sead::PerspectiveProjection '
             'functions recur)',
-     'checked': 'nso_fnmap of its 44 sites into those 13 mains (2026-11-09)',
-     'kept': '44 sites in 34 functions to fingerprint for an update that may not come (1.9.0, the Switch 2 Edition release); convert when a new build appears'},
+     'checked': 'nso_fnmap of the original 44 sites into those 13 mains (2026-11-09); the fractional VFR writer, UI, audio and physics consumers checked in 1.9.0',
+     'kept': 'the timing and render writers are registered on 1.9.0 (the Switch 2 Edition release); compare the writers and their consumers on the next build'},
 ]

@@ -457,6 +457,46 @@ int main(void) {
       dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       atomic_store(&g_test_focus_in, 0); g_fs_start = g_fs_wait = 0;
     }
+    {
+        _Alignas(8) uint8_t state[FSTEP_LATCHED_OFF + sizeof(float)] = {0};
+        win_t w = {.interval = 2};
+        uint64_t start = now_ns();
+        nvn_fstep_target_put(state, 60);
+        dm_fps_state = state; dm_fps_variable = 1;
+        g_fs_start = start;
+        fstep_tick(&w, 60);
+        EXPECT("variable: first ratio is one nominal frame", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        unsigned ticks = 0;
+        for (int i = 1; i <= 40; ++i) {
+            g_fs_start = start + i * 18700000ull;
+            fstep_tick(&w, 60);
+            uint64_t pair = __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE);
+            ticks += (unsigned)(pair >> 32);
+        }
+        EXPECT("variable: packed steps conserve 44.88 vsyncs over 40 frames", 45, ticks);
+        EXPECT("variable: 18.7 ms frames retain their fractional step", 561, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        EXPECT("variable: no integer 30 fps hold", 16666666, present_period(&w));
+        uint64_t due = atomic_load(&g_variable_due);
+        EXPECT("variable: deadline uses the frame start", start + 40 * 18700000ull + 16666666ull, due);
+        EXPECT("variable: early acquire poll is not ready", 0, acq_pace_ready(&w, 0));
+        int waited = 0;
+        EXPECT("variable: timeout retains outstanding acquire", 0, acq_pace_do(&w, 0, 0, now_ns(), &waited));
+        EXPECT("variable: polling does not advance the deadline", due, atomic_load(&g_variable_due));
+        g_fs_start = due + 2000000; g_fs_timer_slip = 2000000; fstep_tick(&w, 60);
+        EXPECT("variable: a 2 ms timer overshoot does not shift the following deadline", due + 16666666, atomic_load(&g_variable_due));
+        g_fs_start = due + 36000000; g_fs_timer_slip = 19000000; fstep_tick(&w, 60);
+        EXPECT("variable: missing a period starts a fresh timer", due + 36000000 + 16666666, atomic_load(&g_variable_due));
+        state[0x24] = 2; fstep_tick(&w, 60);
+        EXPECT("variable: game override takes the integer path", 0, atomic_load(&g_variable_due));
+        EXPECT("variable: fixed step clears both published clocks", 0, __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE));
+        state[0x24] = 0; state[4] = 1; fstep_tick(&w, 60);
+        EXPECT("variable: a 60-picture movie keeps its own clock", 0, atomic_load(&g_variable_due));
+        state[4] = 0; fstep_tick(&w, 60);
+        EXPECT("variable: normal play resumes without catch-up", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        fstep_tick(&w, 30);
+        EXPECT("variable: a thermal or movie cap keeps integer pacing", 0, atomic_load(&g_variable_due));
+        dm_fps_state = NULL; dm_fps_variable = 0; atomic_store(&g_fs_k, 0);
+    }
     crash_install();   // the same SIGSEGV / SIGBUS handling as production (the page-fault hook is dispatched from within it)
     // 1. Bootstrap address lookup: bootstrap gets GetProcAddress, then uses it to get all the names
     PFNNVNBOOTSTRAPLOADERPROC boot = (PFNNVNBOOTSTRAPLOADERPROC)h_nvnBootstrapLoader;

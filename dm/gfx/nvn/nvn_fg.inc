@@ -23,10 +23,10 @@ static int fg_on(void) {
     return g_fg_mode = v;
 }
 
-// Formats compute shaders can write directly (shader write; excludes sRGB formats).
+// Formats compute shaders can write directly (shader write; sRGB swapchains are normalized to their non-sRGB storage format in snap_take via present_raw_src).
 static int fg_write_fmt(MTLPixelFormat f) {
     return f == MTLPixelFormatRGBA8Unorm || f == MTLPixelFormatBGRA8Unorm || f == MTLPixelFormatRGBA16Float ||
-           f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA32Float;
+           f == MTLPixelFormatRGB10A2Unorm || f == MTLPixelFormatBGR10A2Unorm || f == MTLPixelFormatRG11B10Float || f == MTLPixelFormatRGBA32Float;
 }
 
 // Optional fixed scale factor (0.5..1.0) applied to snapshot and generated picture size (0 = use shown size).
@@ -169,7 +169,11 @@ static id<MTLTexture> fgw_tex(MTLPixelFormat f, NSUInteger w, NSUInteger h) {
 }
 
 static int fgw_for(id<MTLTexture> col) {
-    if (!fgw_init() || !fg_write_fmt(col.pixelFormat)) return 0;
+    if (!fgw_init()) return 0;
+    if (!fg_write_fmt(col.pixelFormat)) {
+        RED_ONCE(188, "frame generation: snapshot format %lu is not supported for synthesis; frames are shown as the game draws them", (unsigned long)col.pixelFormat);
+        return 0;
+    }
     NSUInteger key[3] = {col.pixelFormat, col.width, col.height};
     if (!memcmp(key, g_fgw_key, sizeof key)) return g_fgw_msel != nil;
     memcpy(g_fgw_key, key, sizeof key); g_fgw_msel = nil; g_fg_warm = 0;

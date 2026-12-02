@@ -1776,6 +1776,14 @@ int mtl_addr_known(uint64_t addr, uint64_t len) {
     pthread_mutex_lock(&g_mu); int b = big_of(addr), ok = b >= 0 ? addr + len <= g_big[b].hi : pool_find(addr, len) >= 0; pthread_mutex_unlock(&g_mu);
     return ok;
 }
+int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {   // The guest range [lo, hi) of the pool holding addr, from any thread, making no buffer or chunk
+    pthread_mutex_lock(&g_mu);
+    int ok = 0;
+    if (g_nbig) { int b = big_of(addr); if (b >= 0) { *lo = g_big[b].lo; *hi = g_big[b].hi; ok = 1; } }
+    if (!ok) { int i = pool_held(addr, 1); if (i >= 0) { *lo = g_pools[i].lo; *hi = g_pools[i].hi; ok = 1; } }
+    pthread_mutex_unlock(&g_mu);
+    return ok;
+}
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off) {
     const pc_ent *c = pc_get(addr, len);
     if (c) { *buf = (__bridge void *)c->buf; *off = addr - c->base; return 1; }
@@ -2126,9 +2134,13 @@ static uint32_t g_sbw_gen;   // bumped by every write noted that this submission
 static void drw_note(uint64_t lo, uint64_t n);   // the writes since the last drain (below g_wr_epoch)
 static void vk_gpu_write(uint64_t dst, uint64_t n);   // kept vertex conversions of the written range are dropped (vk_get); n = 0: a write anywhere
 static void post_shadow_wb(uint64_t a, uint64_t n);   // sparse pool shadow writeback (hle_nvn.c nvn_shadow_arm / nvn_shadow_writeback)
+static void ubd_dirty(uint64_t lo, uint64_t hi);   // invalidate cached argument blocks whose bound UBOs overlap a GPU write
 static void sbw_note_inner(uint64_t lo, uint64_t n, int src, int shadow) {
     if (src==SBW_GPU) rc_gpu_write(lo,n);
-    if (src == SBW_GPU) { g_sbw_gen++; drw_note(lo, n); vk_gpu_write(lo, n); if (n && shadow) post_shadow_wb(lo, n); }
+    if (src == SBW_GPU) {
+        g_sbw_gen++; drw_note(lo, n); vk_gpu_write(lo, n); if (n && shadow) post_shadow_wb(lo, n);
+        if (mtl_ub_snap_mode()) ubd_dirty(n ? lo : 0, n ? (n > UINT64_MAX - lo ? UINT64_MAX : lo + n) : UINT64_MAX);
+    }
     if (!n) { if (src == SBW_GPU) g_sbw_over = 1; return; }
     uint64_t hi = lo + n;
     if (src == SBW_GPU && ((hi - 1) >> 12) - (lo >> 12) >= SBW_WPAGES) {   // a report is 16 bytes, never wide
@@ -2968,8 +2980,282 @@ static void gww_put(uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
     if (free_slot >= 0) { g_gww[free_slot].lo = lo; g_gww[free_slot].hi = hi; g_gww[free_slot].fence = fence; }
     else if (fence > g_gw_all) g_gw_all = fence;
 }
+// ---------- Submit-time uniform snapshots (DM_NVN_UB_SNAP) ----------
+// On the Switch the GPU starts a submission immediately at QueueSubmitCommands; here nq_worker takes several milliseconds to translate and encode draws before Metal runs,
+// so a game worker that compacts/reuses per-object uniform slots right after submit (Tears of the Kingdom's world-matrix pool, ~8-10 ms after submit, issue #678) overwrites
+// guest memory before the GPU reads it. Mode 2 (default) copies each bound uniform range up to 4 KB once at submit (nq_flatten) directly into pooled StorageModeShared MTLBuffer
+// slabs so replay binds its GPU address with no second copy. Mode 1 copies at encode only; 0 turns snapshots off.
+int mtl_ub_snap_mode(void) {
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("DM_NVN_UB_SNAP");
+        v = e ? atoi(e) : 2;
+        if (v < 0) v = 0; else if (v > 2) v = 2;
+        if (v != 2) MLOG("DM_NVN_UB_SNAP=%d: %s", v, v ? "uniform ranges the CPU wrote are copied from memory when their draw is encoded, not when the game submitted" : "uniform ranges are read from memory when the GPU runs the draw");
+    }
+    return v;
+}
+int nvn_host_readable(uint64_t a, uint64_t n);
+int nvn_sparse_alias(uint64_t lo, uint64_t hi);
+enum { UBQ_SLAB_BYTES = 2u << 20, UBQ_SLAB_KEEP = 4, UBQ_TAB_INIT = 512, UBQ_TAB_POOL = 8, UBQ_MAX = 4096, UBWP_WIDE = 512 };
+typedef struct ubq_slab {
+    struct ubq_slab *pool_next;
+    uint8_t *cpu;
+    uint64_t gpu, fence;
+    void *buf;     // (__bridge_retained void *)id<MTLBuffer>
+    size_t len, used;
+    unsigned refs;
+} ubq_slab;
+typedef struct {
+    uint64_t addr, gpu;
+    uint8_t *cpu;
+    void *buf;     // unretained (__bridge void *)id<MTLBuffer>
+    uint32_t len, copy_len, gen;
+    uint8_t state; // replay thread only: 0 unchecked, 1 clean, 2 gpu-written since done
+} ubq_slot;
+struct mtl_ubq {
+    struct mtl_ubq *active_next, *free_next;
+    uint64_t done, plo, phi;
+    uint32_t gen, cap, n;
+    ubq_slot *slot;
+    ubq_slab *cur_slab;
+    ubq_slab **slabs;
+    uint32_t nslabs, cap_slabs;
+};
+static pthread_mutex_t g_ubq_mu = PTHREAD_MUTEX_INITIALIZER;
+static ubq_slab *g_ubq_pool, *g_ubq_cur;
+static unsigned g_ubq_slabs_live;
+static mtl_ubq *g_ubq_active, *g_ubq_free;
+static unsigned g_ubq_nfree;
+static mtl_ubq *g_ubq_cur_tab;   // replay thread only: node being encoded
+static uint64_t g_ubq_slabs_made;
+
+static inline uint32_t ubq_hash(uint64_t a, uint32_t mask) { return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> 32) & mask; }
+static uint64_t ubwp_watermark(void) {
+    pthread_mutex_lock(&g_ubq_mu);
+    uint64_t wm = atomic_load_explicit(&g_done, memory_order_acquire);
+    for (mtl_ubq *t = g_ubq_active; t; t = t->active_next) if (t->done < wm) wm = t->done;
+    pthread_mutex_unlock(&g_ubq_mu);
+    return wm;
+}
+mtl_ubq *mtl_ubq_begin(void) {
+    pthread_mutex_lock(&g_ubq_mu);
+    mtl_ubq *t = g_ubq_free;
+    if (t) { g_ubq_free = t->free_next; t->free_next = NULL; g_ubq_nfree--; }
+    else {
+        t = calloc(1, sizeof *t);
+        if (t) {
+            t->slot = calloc(UBQ_TAB_INIT, sizeof *t->slot);
+            if (!t->slot) { free(t); t = NULL; }
+            else t->cap = UBQ_TAB_INIT;
+        }
+    }
+    if (t) {
+        t->done = atomic_load_explicit(&g_done, memory_order_acquire);   // taken under g_ubq_mu before linking into g_ubq_active so ubwp_watermark never passes t->done
+        t->plo = t->phi = 0; t->n = 0; t->cur_slab = NULL; t->nslabs = 0;
+        if (!++t->gen) { memset(t->slot, 0, (size_t)t->cap * sizeof *t->slot); t->gen = 1; }
+        t->active_next = g_ubq_active; g_ubq_active = t;
+    }
+    pthread_mutex_unlock(&g_ubq_mu);
+    return t;
+}
+static int ubq_attach_slab(mtl_ubq *t, ubq_slab *s) {
+    if (t->nslabs == t->cap_slabs) {
+        uint32_t nc = t->cap_slabs ? t->cap_slabs * 2 : 4;
+        ubq_slab **ns = realloc(t->slabs, (size_t)nc * sizeof *ns);
+        if (!ns) return 0;
+        t->slabs = ns; t->cap_slabs = nc;
+    }
+    t->slabs[t->nslabs++] = s;
+    t->cur_slab = s;
+    return 1;
+}
+static ubq_slab *ubq_slab_take(mtl_ubq *t, size_t need) {
+    pthread_mutex_lock(&g_ubq_mu);
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    ubq_slab *pick = NULL;
+    if (g_ubq_cur) {
+        if (g_ubq_cur->refs == 0 && g_ubq_cur->fence <= done) { g_ubq_cur->used = 0; g_ubq_cur->fence = 0; }
+        if (g_ubq_cur->used + need <= g_ubq_cur->len) { pick = g_ubq_cur; g_ubq_cur = NULL; pick->refs++; }
+        else g_ubq_cur = NULL;
+    }
+    if (!pick) {
+        for (ubq_slab *s = g_ubq_pool; s; s = s->pool_next)
+            if (s->refs == 0 && s->fence <= done && s->len >= need && (!pick || s->fence > pick->fence)) pick = s;
+        if (pick) { pick->used = 0; pick->fence = 0; pick->refs = 1; }
+    }
+    pthread_mutex_unlock(&g_ubq_mu);
+    if (!pick) {
+        @autoreleasepool {
+            if (!g_dev) mtl_init();
+            size_t len = MAX(need, (size_t)UBQ_SLAB_BYTES);
+            id<MTLBuffer> b = [g_dev newBufferWithLength:len options:MTLResourceStorageModeShared];
+            if (!b) return NULL;
+            pick = calloc(1, sizeof *pick);
+            if (!pick) return NULL;
+            res_add(b);
+            pick->cpu = b.contents; pick->gpu = b.gpuAddress; pick->len = b.length;
+            pick->buf = (__bridge_retained void *)b; pick->refs = 1;
+        }
+        pthread_mutex_lock(&g_ubq_mu);
+        pick->pool_next = g_ubq_pool; g_ubq_pool = pick; g_ubq_slabs_live++; g_ubq_slabs_made++;
+        pthread_mutex_unlock(&g_ubq_mu);
+    }
+    if (!ubq_attach_slab(t, pick)) {
+        pthread_mutex_lock(&g_ubq_mu); pick->refs--; pthread_mutex_unlock(&g_ubq_mu);
+        return NULL;
+    }
+    return pick;
+}
+static int ubq_grow(mtl_ubq *t) {
+    uint32_t nc = t->cap * 2;
+    ubq_slot *ns = calloc(nc, sizeof *ns);
+    if (!ns) return 0;
+    uint32_t nmask = nc - 1;
+    for (uint32_t i = 0; i < t->cap; i++) {
+        if (t->slot[i].gen != t->gen) continue;
+        uint32_t h = ubq_hash(t->slot[i].addr, nmask);
+        while (ns[h].gen == t->gen) h = (h + 1) & nmask;
+        ns[h] = t->slot[i];
+    }
+    free(t->slot); t->slot = ns; t->cap = nc;
+    return 1;
+}
+void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size) {
+    if (!t || !addr || !size || size > UBQ_MAX) return;
+    uint64_t len = (size + 255ull) & ~UINT64_C(255);
+    if (len > UBQ_MAX) return;
+    if (t->n * 2 >= t->cap && !ubq_grow(t)) return;
+    uint32_t mask = t->cap - 1, h = ubq_hash(addr, mask);
+    for (;; h = (h + 1) & mask) {
+        if (t->slot[h].gen != t->gen) break;
+        if (t->slot[h].addr == addr) { if (len <= t->slot[h].len) return; break; }
+    }
+    if (addr < t->plo || addr + size > t->phi) {
+        if (!mtl_pool_span(addr, &t->plo, &t->phi) || addr + size > t->phi) { t->plo = t->phi = 0; return; }
+    }
+    uint64_t copy_len = addr + len <= t->phi ? len : t->phi - addr;
+    if (nvn_sparse_alias(addr, addr + copy_len) || !nvn_host_readable(addr, copy_len)) return;
+    ubq_slab *s = t->cur_slab;
+    if (!s || s->used + len > s->len) { s = ubq_slab_take(t, (size_t)len); if (!s) return; }
+    size_t off = s->used; s->used += (size_t)len;
+    uint8_t *dst = s->cpu + off;
+    memcpy(dst, (const void *)(uintptr_t)addr, (size_t)copy_len);
+    if (copy_len < len) memset(dst + copy_len, 0, (size_t)(len - copy_len));
+    if (t->slot[h].gen != t->gen) t->n++;
+    t->slot[h] = (ubq_slot){ addr, s->gpu + off, dst, s->buf, (uint32_t)len, (uint32_t)copy_len, t->gen, 0 };
+}
+void mtl_ubq_seal(mtl_ubq *t) {
+    if (!t || !t->cur_slab) return;
+    pthread_mutex_lock(&g_ubq_mu);
+    if (!g_ubq_cur && t->cur_slab->len - t->cur_slab->used >= UBQ_MAX) g_ubq_cur = t->cur_slab;
+    t->cur_slab = NULL;
+    pthread_mutex_unlock(&g_ubq_mu);
+}
+void mtl_ubq_set(mtl_ubq *t) { g_ubq_cur_tab = t; }
+void mtl_ubq_release(mtl_ubq *t, uint64_t fence) {
+    if (!t) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_ubq_mu);
+    for (mtl_ubq **pp = &g_ubq_active; *pp; pp = &(*pp)->active_next) if (*pp == t) { *pp = t->active_next; break; }
+    t->active_next = NULL;
+    for (uint32_t i = 0; i < t->nslabs; i++) {
+        ubq_slab *s = t->slabs[i];
+        if (fence > s->fence) s->fence = fence;
+        if (s->refs) s->refs--;
+    }
+    t->nslabs = 0; t->cur_slab = NULL;
+    if (g_ubq_nfree < UBQ_TAB_POOL && t->cap <= 16384) { t->free_next = g_ubq_free; g_ubq_free = t; g_ubq_nfree++; }
+    else free_it = 1;
+    pthread_mutex_unlock(&g_ubq_mu);
+    if (free_it) { free(t->slot); free(t->slabs); free(t); }
+}
+static uint64_t ubq_trim(uint64_t idle, unsigned *n_out) {
+    ubq_slab *drop = NULL;
+    pthread_mutex_lock(&g_ubq_mu);
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    uint64_t cur_fence = atomic_load_explicit(&g_fence, memory_order_relaxed);
+    unsigned keep = idle ? UBQ_SLAB_KEEP : 0;
+    for (ubq_slab **pp = &g_ubq_pool; *pp && g_ubq_slabs_live > keep; ) {
+        ubq_slab *s = *pp;
+        if (s->refs == 0 && s->fence <= done && (!idle || (s->fence && cur_fence >= s->fence + idle))) {
+            if (s == g_ubq_cur) g_ubq_cur = NULL;
+            *pp = s->pool_next; g_ubq_slabs_live--;
+            s->pool_next = drop; drop = s;
+        } else pp = &s->pool_next;
+    }
+    pthread_mutex_unlock(&g_ubq_mu);
+    uint64_t freed = 0; unsigned n = 0;
+    @autoreleasepool {
+        for (ubq_slab *s = drop, *nx; s; s = nx) {
+            nx = s->pool_next;
+            id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)s->buf;
+            res_remove(b);
+            freed += s->len; n++;
+            free(s);
+        }
+    }
+    if (n_out) *n_out = n;
+    return freed;
+}
+
+// For submit-time uniform copies (ub_snap): newest fence that wrote each 4 KB page (wide ranges whole), evicted once past ubwp_watermark() so memory stays bounded and
+// g_ubwp_wide never permanently poisons. Fed from gw_put_in and um_put (replay thread only).
+static struct { uint64_t page, fence; } *g_ubwp; static uint64_t g_ubwp_cap, g_ubwp_n, g_ubwp_all;
+static struct { uint64_t lo, hi, fence; } g_ubwp_wide[UBWP_WIDE]; static int g_ubwp_nwide;
+static inline uint64_t ubwp_slot(uint64_t pg, uint64_t cap) { return ((pg * 0x9E3779B97F4A7C15ull) >> 20) & (cap - 1); }
+static void ubwp_page(uint64_t pg, uint64_t fence) {
+    if (g_ubwp_n * 2 >= g_ubwp_cap) {
+        uint64_t wm = g_ubwp_cap ? ubwp_watermark() : 0, live = 0;
+        for (uint64_t i = 0; i < g_ubwp_cap; i++) if (g_ubwp[i].fence > wm) live++;
+        uint64_t nc = !g_ubwp_cap ? (1ull << 14) : (live * 2 >= g_ubwp_cap ? g_ubwp_cap * 2 : g_ubwp_cap);
+        __typeof__(g_ubwp) t = calloc(nc, sizeof *t);
+        if (!t) { if (fence > g_ubwp_all) g_ubwp_all = fence; return; }
+        uint64_t nn = 0;
+        for (uint64_t i = 0; i < g_ubwp_cap; i++) if (g_ubwp[i].fence > wm) {
+            uint64_t s = ubwp_slot(g_ubwp[i].page, nc);
+            while (t[s].fence) s = (s + 1) & (nc - 1);
+            t[s] = g_ubwp[i]; nn++;
+        }
+        free(g_ubwp); g_ubwp = t; g_ubwp_cap = nc; g_ubwp_n = nn;
+    }
+    uint64_t s = ubwp_slot(pg, g_ubwp_cap);
+    while (g_ubwp[s].fence && g_ubwp[s].page != pg) s = (s + 1) & (g_ubwp_cap - 1);
+    if (!g_ubwp[s].fence) { g_ubwp[s].page = pg; g_ubwp_n++; }
+    if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
+}
+static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
+    if (hi <= lo || mtl_ub_snap_mode() < 2) return;
+    uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
+    if (p1 - p0 >= GW_PAGES) {
+        for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].lo == lo && g_ubwp_wide[i].hi == hi) { if (fence > g_ubwp_wide[i].fence) g_ubwp_wide[i].fence = fence; return; }
+        if (g_ubwp_nwide == UBWP_WIDE) {
+            uint64_t wm = ubwp_watermark(); int k = 0;
+            for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > wm) g_ubwp_wide[k++] = g_ubwp_wide[i];
+            g_ubwp_nwide = k;
+        }
+        if (g_ubwp_nwide < UBWP_WIDE) { g_ubwp_wide[g_ubwp_nwide].lo = lo; g_ubwp_wide[g_ubwp_nwide].hi = hi; g_ubwp_wide[g_ubwp_nwide++].fence = fence; }
+        else if (fence > g_ubwp_all) g_ubwp_all = fence;
+        return;
+    }
+    for (uint64_t pg = p0; pg <= p1; pg++) ubwp_page(pg, fence);
+}
+static int ubwp_since(uint64_t lo, uint64_t hi, uint64_t done) {
+    if (g_gw_all > done || g_ubwp_all > done) return 1;
+    for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].fence > done && lo < g_ubwp_wide[i].hi && g_ubwp_wide[i].lo < hi) return 1;
+    if (!g_ubwp_n || hi <= lo) return 0;
+    for (uint64_t pg = lo >> 12; pg <= (hi - 1) >> 12; pg++) {
+        uint64_t s = ubwp_slot(pg, g_ubwp_cap);
+        while (g_ubwp[s].fence) {
+            if (g_ubwp[s].page == pg) { if (g_ubwp[s].fence > done) return 1; break; }
+            s = (s + 1) & (g_ubwp_cap - 1);
+        }
+    }
+    return 0;
+}
 static void gw_put_in(gw_set *t, unsigned bits, uint64_t lo, uint64_t hi, uint64_t fence, uint64_t done) {
     if (hi <= lo) return;
+    ubwp_mark(lo, hi, fence);
     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
     if (p1 - p0 >= GW_PAGES) { gww_put(lo, hi, fence, done); return; }
     for (uint64_t pg = p0; pg <= p1; pg++) {
@@ -3042,6 +3328,7 @@ static int um_page_live(uint64_t lo, uint64_t hi, uint64_t done) {
     return 0;
 }
 static void um_put(uint64_t lo, uint64_t hi, const uint8_t *src, uint64_t fence, uint64_t done) {
+    ubwp_mark(lo, hi, fence);
     if (!g_um) g_um = calloc(UM_N, sizeof *g_um);   // about 13 MB of address space; only the pages a game updates are touched
     if (!g_um) { gw_put_in(g_gwx, GW_BITS, lo, hi, fence, done); return; }
     for (uint64_t at = lo, end; at < hi; at = end) { uint64_t pg = at >> 12; end = MIN((pg + 1) << 12, hi); um_ent *m = &g_um[um_slot(pg)];
@@ -4803,6 +5090,7 @@ static void mem_trim(void) {
     unsigned en = 0; uint64_t eb = pkg_evict_idle(&en);   // uploaded textures nothing used for 30 s
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
     unsigned gn = 0; uint64_t gb = geo_big_trim(0, &gn);   // completed geometry scratch blocks waiting in the pool
+    unsigned qn = 0; uint64_t qb = ubq_trim(0, &qn); (void)qn; (void)qb;   // idle submit-time uniform snapshot slabs
     unsigned un = 0; uint64_t ub = 0;
     for (unsigned s = 0; s < 3; s++) {
         if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;   // a batch open in this slot or still on the GPU
@@ -11004,6 +11292,7 @@ void arena_begin(void) {
     if (!g_arenas) { g_arenas = [NSMutableArray array]; g_sub_arenas = [NSMutableArray array]; }
     g_cur_arena = nil;
     arena_trim(ARENA_IDLE);
+    ubq_trim(ARENA_IDLE, NULL);
     if (g_arena_next) { NvArena *a = g_arena_next; g_arena_next = nil; [g_arenas removeObjectIdenticalTo:a]; [g_sub_arenas addObject:a]; g_cur_arena = a; }
 }
 void arena_commit(uint64_t fence) {
@@ -11129,7 +11418,7 @@ static void ubd_dirty(uint64_t lo, uint64_t hi) {
         uint64_t seq = 0;
         for (int r = 0; r < 16; r++) {
             const p_bind_buf *u = &S.ubo[st][r];
-            uint64_t sz = u->size ? u->size : 1ull;
+            uint64_t sz = u->size ? (u->size + 255ull) & ~UINT64_C(255) : 1ull;
             if (u->addr && (sz > UINT64_MAX - u->addr || (lo < u->addr + sz && u->addr < hi))) {
                 if (!seq) { seq = ++g_args_seq; g_args_ugen[st] = seq; g_args_ubd_ugen[st] = seq; }
                 g_ubo_sgen[st][r] = seq;
@@ -17679,6 +17968,25 @@ static uint64_t gml_take(id<MTLBuffer> map) {
 }
 static id<MTLBuffer> zero_bank(void) { static __strong id<MTLBuffer> b; if (!b) { b = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; res_add(b); } return b; }
 static uint64_t zero_bank_gpu(void) { static uint64_t gpu; if (!gpu) gpu = zero_bank().gpuAddress; return gpu; }
+static uint64_t g_ubs_made, g_ubs_bytes, g_ubs_reused, g_ubs_direct, g_ubs_sub, g_ubs_sub_gpu;
+static inline ubq_slot *ubq_find_clean(uint64_t addr, uint64_t need_len) {
+    mtl_ubq *t = g_ubq_cur_tab;
+    if (!t || !t->n) return NULL;
+    uint32_t mask = t->cap - 1;
+    for (uint32_t h = ubq_hash(addr, mask); ; h = (h + 1) & mask) {
+        ubq_slot *s = &t->slot[h];
+        if (s->gen != t->gen) return NULL;
+        if (s->addr == addr) {
+            if (need_len > s->len) return NULL;
+            if (s->state == 0) {
+                if (ubwp_since(addr, addr + s->copy_len, t->done)) { s->state = 2; g_ubs_sub_gpu++; return NULL; }
+                s->state = 1;
+                if (g_gml_on) { pthread_mutex_lock(&g_gsr_mu); uint64_t i = g_gsr_n++ % GSR_N; g_gsr[i].fence = g_fence + 1; g_gsr[i].lo = addr; g_gsr[i].hi = addr + s->copy_len; pthread_mutex_unlock(&g_gsr_mu); }
+            }
+            return s->state == 1 ? s : NULL;
+        }
+    }
+}
 // Bindless handle (TEXU / SAMPU): the 32-bit word at byte offset off of uniform slot reg = the low 32 bits of the NVN handle the game wrote there (low 20 bits texture ID, high 12 bits sampler ID).
 // Read on the CPU side at replay time (the memory at the same moment a real GPU would read it at execution); slot unbound / out of range / unreadable = 0 (empty slot: dummy texture / dummy sampler).
 // A location with a GPU-side write queued in this submit (pend_hits) is still read at its current value; the first case is reported red.
@@ -17693,6 +18001,10 @@ static int ubo_read(int stage, int reg, int off, size_t n, void *out) {
     if (pend_hits(u->addr + off, n)) { int kind; if (pend_read(u->addr + off, n, out, &kind)) return 1;   // written by an inline update queued in this submission: its data
         RED_ONCE(47, "the uniform buffer holding bindless handles (stage %d slot %d +%#x) has GPU-side writes in this submission (%s): the current value is read", stage, reg, off,
                  kind == 2 ? "a buffer copy" : kind == 3 ? "a fill" : kind == 1 ? "an inline update covering part of it" : "more writes than the host tracks"); }
+    else if (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && u->size <= UBQ_MAX && !g_sbw_over && !sbw_hits(u->addr + off, u->addr + off + n)) {
+        ubq_slot *qs = ubq_find_clean(u->addr, (uint64_t)off + n);
+        if (qs) { memcpy(out, qs->cpu + off, n); return 1; }
+    }
     // A pool's buffer wraps guest memory without a copy (mtl_pool_add), so its contents at mo are the guest bytes at the address itself: read there, once a pool is found to hold
     // them. Asking the buffer for its contents cost a message, and, contents being an inner pointer, a retain and autorelease of the buffer at every handle read (Fire Emblem:
     // Fortune's Weave: about 4% of the submit thread's samples, and as much again draining the autorelease pool at commit)
@@ -18060,10 +18372,15 @@ static uint64_t ub_padded(NvShader *sh, int st, int reg, const p_bind_buf *u, ui
     if (!mem) mem = (const uint8_t *)(uintptr_t)lo;
     if (g_nubd && ubd_hits(lo, hi) && ubd_covers(lo, hi)) {   // as ubd_shadow_: the updates in order
         for (int i = 0; i < g_nubd; i++) { const ubd_ent *e = &g_ubd[i]; uint64_t a = e->lo > lo ? e->lo : lo, b = e->hi < hi ? e->hi : hi;
-            if (a < b) memcpy(d + (a - lo), (const uint8_t *)e->buf.contents + e->off + (a - e->lo), (size_t)(b - a)); } }
-    else if (g_nubd && ubd_hits(lo, hi) && ubp_get(lo, hi, &g, &c)) { ubc_wait(g_ubp_ready); memcpy(d, c, (size_t)u->size); }
-    else memcpy(d, mem, (size_t)u->size);
-    if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size));   // the rest of the last 256 bytes, which no deferred update of the binding covers
+            if (a < b) memcpy(d + (a - lo), (const uint8_t *)e->buf.contents + e->off + (a - e->lo), (size_t)(b - a)); }
+        if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
+    else if (g_nubd && ubd_hits(lo, hi) && ubp_get(lo, hi, &g, &c)) { ubc_wait(g_ubp_ready); memcpy(d, c, (size_t)u->size);
+        if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
+    else {
+        ubq_slot *qs = (g_ubq_cur_tab && mtl_ub_snap_mode() >= 2 && live <= UBQ_MAX && !g_sbw_over && !pend_hits(lo, live) && !sbw_hits(lo, lo + live)) ? ubq_find_clean(lo, live) : NULL;
+        if (qs) memcpy(d, qs->cpu, (size_t)live);
+        else { memcpy(d, mem, (size_t)u->size); if (live > u->size) memcpy(d + u->size, mem + u->size, (size_t)(live - u->size)); }
+    }
     memset(d + live, 0, need - (size_t)live);
     uint64_t n = ++g_ub_short;
     if (!(sh->logged & 16)) { sh->logged |= 16; static int nlog; if (nlog++ < 16) MLOG("uniform slot %d of shader %s (stage %d) is bound with %llu bytes (%llu readable, a multiple of 256) and read up to byte %u at fixed offsets: it is encoded with zeros past those (%llu such encodes so far)", reg, sh->key, st, (unsigned long long)u->size, (unsigned long long)live, need, (unsigned long long)n); }
@@ -18094,13 +18411,48 @@ static inline __attribute__((always_inline)) int cb_gpu_addr(int st, int reg, ui
     }
     return cb_gpu_addr_miss(st, reg, addr, len, gen, 1, mb, gpu);
 }
+// Encode-time uniform snapshot fallback (DM_NVN_UB_SNAP=1, or a range not in g_ubq_cur_tab): small CPU-written uniform ranges copied into the submission arena.
+// When g_ubq_cur_tab holds a clean submit-time GPU-slab copy (mode 2), ub_snap returns its GPU address directly with no second copy or arena allocation.
+enum { UBS_N = 4096, UBS_MAX = UBQ_MAX };
+static struct { uint64_t addr, len, copy_len, sub, epoch, gpu; __unsafe_unretained id<MTLBuffer> buf; } g_ubs[UBS_N];
+static __attribute__((noinline)) uint64_t ub_snap(uint64_t addr, uint64_t len, uint64_t u_size, uint64_t direct, __unsafe_unretained id<MTLBuffer> *use) {
+    uint64_t need = len < u_size ? len : ub_bound(u_size);
+    if (!len || need > UBS_MAX || g_sbw_over) { g_ubs_direct++; return direct; }
+    ubq_slot *qs = ubq_find_clean(addr, need);
+    if (qs) {
+        if (pend_hits(addr, qs->copy_len) || sbw_hits(addr, addr + qs->copy_len)) { g_ubs_direct++; return direct; }
+        g_ubs_sub++; *use = (__bridge id<MTLBuffer>)qs->buf; return qs->gpu;
+    }
+    uint64_t copy_len = need;
+    if (need > u_size) {
+        uint64_t plo, phi;
+        if (mtl_pool_span(addr, &plo, &phi) && addr < phi) copy_len = MIN(need, phi - addr);
+        else copy_len = u_size;
+    }
+    if (pend_hits(addr, copy_len) || sbw_hits(addr, addr + copy_len) || gw_live(addr, addr + copy_len) || nvn_sparse_alias(addr, addr + copy_len) || !nvn_host_readable(addr, copy_len)) {
+        g_ubs_direct++; return direct;
+    }
+    unsigned h = (unsigned)((addr >> 8) ^ (addr >> 21) ^ (need << 3)) & (UBS_N - 1);
+    if (g_ubs[h].addr == addr && g_ubs[h].len == need && g_ubs[h].copy_len == copy_len && g_ubs[h].sub == g_sub_serial && g_ubs[h].epoch == g_arena_epoch) {
+        g_ubs_reused++; *use = g_ubs[h].buf; return g_ubs[h].gpu;
+    }
+    __unsafe_unretained id<MTLBuffer> b; arena_at at = arena_take_u((size_t)need, &b);
+    memcpy(at.cpu, (const void *)(uintptr_t)addr, (size_t)copy_len);
+    if (copy_len < need) memset(at.cpu + copy_len, 0, (size_t)(need - copy_len));
+    if (g_gml_on) { pthread_mutex_lock(&g_gsr_mu); uint64_t i = g_gsr_n++ % GSR_N; g_gsr[i].fence = g_fence + 1; g_gsr[i].lo = addr; g_gsr[i].hi = addr + copy_len; pthread_mutex_unlock(&g_gsr_mu); }
+    g_ubs[h].addr = addr; g_ubs[h].len = need; g_ubs[h].copy_len = copy_len; g_ubs[h].sub = g_sub_serial; g_ubs[h].epoch = g_arena_epoch; g_ubs[h].gpu = at.gpu; g_ubs[h].buf = b;
+    g_ubs_made++; g_ubs_bytes += copy_len; *use = b; return at.gpu;
+}
 static __attribute__((noinline)) uint64_t cbuf_slot_u_slow(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> *use) {
     return cbuf_slot(sh, nvn_stage, b, use);
 }
 static inline __attribute__((always_inline)) uint64_t cbuf_slot_u(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, uint64_t pgen, __unsafe_unretained id<MTLBuffer> *use) {
     int reg = b->reg; const p_bind_buf *u = reg < 16 ? &S.ubo[nvn_stage][reg] : NULL; void *mb; uint64_t gpu;
     if (u && u->addr && __builtin_expect(ub_bound(u->size) >= 4u * b->fixw, 1) && cb_gpu_addr(nvn_stage, reg, u->addr, u->size ? u->size : 1, pgen, &mb, &gpu)
-        && (!g_nubd || !ubd_hits(u->addr, u->addr + cb_len(sh, reg, u->size)))) { *use = (__bridge id<MTLBuffer>)mb; return gpu; }
+        && (!g_nubd || !ubd_hits(u->addr, u->addr + cb_len(sh, reg, u->size)))) {
+        *use = (__bridge id<MTLBuffer>)mb;
+        return __builtin_expect(mtl_ub_snap_mode() != 0, 1) ? ub_snap(u->addr, cb_len(sh, reg, u->size), u->size, gpu, use) : gpu;
+    }
     return cbuf_slot_u_slow(sh, nvn_stage, b, use);
 }
 static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const nvn_rbind *b, __unsafe_unretained id<MTLBuffer> *use) {   // *use is not retained (a pool's buffer, the zero bank or an arena block, each held by its table): a retain and a release a uniform slot otherwise
@@ -18125,7 +18477,9 @@ static uint64_t cbuf_slot(__unsafe_unretained NvShader *sh, int nvn_stage, const
     if (g_nubd && ubd_hits(u->addr, u->addr + ul)) {   // inline updates deferred in this pass (see mtl_sub_update); ubd_conflict made sure they cover the binding or the rest can be read from memory
         uint64_t g; const uint8_t *c; if (ubd_covers(u->addr, u->addr + ul)) gpu = ubd_shadow(u->addr, u->addr + ul);
         else if (ubp_get(u->addr, u->addr + ul, &g, &c)) gpu = g;
-        else RED_ONCE(92, "a uniform update deferred inside the pass covers only part of the binding (stage %d cb%d): the content before the update is read", nvn_stage, reg); }
+        else RED_ONCE(92, "a uniform update deferred inside the pass covers only part of the binding (stage %d cb%d): the content before the update is read", nvn_stage, reg);
+        return gpu; }
+    if (__builtin_expect(mtl_ub_snap_mode() != 0, 1)) return ub_snap(u->addr, ul, u->size, gpu, use);
     return gpu;
 }
 // The uniform slots' bound sizes (DMSH_CBSIZE_BANK), which the translator's reads at computed offsets compare with: one past its slot's size, rounded up to 256 bytes (ub_bound), gives 0, as on Maxwell. 0 for an unbound slot,

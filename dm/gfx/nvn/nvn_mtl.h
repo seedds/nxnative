@@ -26,6 +26,16 @@ void mtl_alias_drop_pool(const void *pool);
 void mtl_sp_phys_gone(const void *mem, uint64_t size);
 int mtl_addr(uint64_t addr, uint64_t len, void **buf, uint64_t *off);   // 1 on success; buf is a (__bridge) id<MTLBuffer>
 int mtl_addr_known(uint64_t addr, uint64_t len);   // 1 when the range lies in one memory pool (as mtl_addr finds it); does not make the pool resident
+int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi);   // guest range [lo, hi) of the pool holding addr, making no buffer or chunk
+
+// Submit-time uniform snapshots (DM_NVN_UB_SNAP): small CPU-written uniform ranges copied once at submit into pooled GPU buffers.
+int mtl_ub_snap_mode(void);
+typedef struct mtl_ubq mtl_ubq;
+mtl_ubq *mtl_ubq_begin(void);
+void mtl_ubq_take(mtl_ubq *t, uint64_t addr, uint64_t size);
+void mtl_ubq_seal(mtl_ubq *t);
+void mtl_ubq_set(mtl_ubq *t);
+void mtl_ubq_release(mtl_ubq *t, uint64_t fence);
 
 typedef struct {
     uint32_t pso, cps, shaders, dss;

@@ -32,3 +32,8 @@ sys_resource	0xc00000
 depth_mode	zero
 shader_groups	/onward/=onward
 shader_note	Starlink: Battle for Atlas shaders
+
+# ---- Frame rate ----
+# Snowdrop's default frame limit comes from the NVN present interval.
+fps_target	60
+present_interval	display

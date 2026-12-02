@@ -380,6 +380,13 @@
 
 ## IPA archives
 
+### Code variants in iOS builds
+
+- **Symptom:** a fixed-rate game patch can run at the wrong speed if it starts with the stock RomFS files or a different present rate.
+- **Cause:** iOS embeds rewritten executable pages in the app. The timing data and frame pacing must agree with those pages even when the base RomFS is supplied separately.
+- **Fix:** pass the variant's own `patched/` as `PATCHED` and its directory as `DM_IOS_VARIANT`. The iOS packer carries `env.txt` and `romfs/` in `dm/variant/`. Startup applies those environment values before diagnostics and launcher choices, and places the bundled overlay first in `DM_ROMFS_OVERLAY`. A variant missing its settings or overlay stops at startup. Both bundled and separate base RomFS use the same overlay.
+- **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#ios).
+
 ### iOS embedding rejects an alias cut in the fixups table
 
 - **Symptom:** the IPA's `gen_embed` step stops with `ValueError: dictionary update sequence element ... has length 4; 2 is required`.

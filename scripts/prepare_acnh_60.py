@@ -19,6 +19,7 @@ import romfs
 
 GAME = '01006F8002326000'
 LAUNCHER = 'Play Animal Crossing at 60 FPS.command'
+PACING = dict(DM_FPS_TARGET=0, DM_PRESENT_INTERVAL='display', DM_PRESENT_HZ=60, DM_FRAMEGEN=0)
 # The patch data stays in the upstream checkout (CC BY-NC 4.0). Select it by the game module's build ID.
 MAIN_PATCHES = {
     '5D913CF71EB24CB22C5105B1FA3EFD97': '4a0a2f19627cbca40a4617ba5f05a4fe5ccbc6708e045501d7b509ade85c982e',
@@ -99,17 +100,14 @@ def write_launcher(path, build, extracted, out):
                DM_SAVE=run / 'save', DM_TEMP=run / 'temp', DM_SAVE_SYNC=0, DM_OBSOLETE=build / 'obsolete',
                DM_MSL_DIR=build / 'shader/cache', DM_FONT_DIR=build / 'font', DM_AOC_DIR=build / 'aoc',
                DM_NVN_SHMAP=shader_map, DM_LANG='en-US', DM_WINDOW=1, DM_AUDIO=1, DM_METAL_HUD=1,
-               DM_FPS_TARGET=0, DM_PRESENT_INTERVAL='display', DM_PRESENT_HZ=60, DM_FRAMEGEN=0)
+               **PACING)
     command = shlex.join(['env', *(f'{key}={value}' for key, value in env.items()), str(host), str(out / 'patched')])
     path.write_text(f'#!/bin/sh\ncd {shlex.quote(str(run))} || exit 1\nexec {command}\n')
     path.chmod(0o755)
 
 
-def prepare(build, package, speedfix, out):
-    if out.exists():
-        raise FileExistsError(f'{out} already exists. Choose a new --out directory.')
-    extracted = build / 'extract' / package
-    stock = build / f'patched_{package}'
+def prepare_payload(extracted, stock, speedfix, stage, env):
+    """Prepare matching code and data in a private staging directory for either packer."""
     source = extracted / 'ExeFS/main'
     original = source.read_bytes()
     module = nso.load(original, str(source))
@@ -139,27 +137,36 @@ def prepare(build, package, speedfix, out):
         if not (stock / f'{name}.patched.bin').is_file():
             raise FileNotFoundError(stock / f'{name}.patched.bin')
 
-    with TemporaryDirectory(dir=out.parent, prefix=f'.{out.name}-') as scratch:
-        stage = Path(scratch) / 'variant'
-        patched = stage / 'patched'
-        patched.mkdir(parents=True)
-        write_launcher(stage / LAUNCHER, build, extracted, out)
-        for file in stock.iterdir():
-            if file.is_file() and not file.name.startswith('main.'):
-                shutil.copy2(file, patched / file.name)
-        for name, data in overlay.items():
-            dst = stage / 'romfs' / name
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(data)
+    patched = stage / 'patched'
+    patched.mkdir(parents=True)
+    for file in stock.iterdir():
+        if file.is_file() and not file.name.startswith('main.'):
+            shutil.copy2(file, patched / file.name)
+    for name, data in overlay.items():
+        dst = stage / 'romfs' / name
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        dst.write_bytes(data)
+    with TemporaryDirectory(dir=stage, prefix='.main-') as scratch:
         main = Path(scratch) / 'main'
         patch_main(bytearray(original[:0x100]), module, patch, main)
         subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(main), str(patched), 'main'],
-                       env=dict(os.environ, DM_GAME=GAME), check=True)
-        with (patched / 'main.patched.bin').open('rb') as rewritten:
-            for offset, data in records(patch, b'IPS32', b'EEOF'):
-                rewritten.seek(offset - 0x100)
-                if rewritten.read(len(data)) != data:
-                    raise ValueError(f'the rewriter changed a SpeedFix record at {offset - 0x100:#x}')
+                       env=dict(env, DM_GAME=GAME), check=True)
+    with (patched / 'main.patched.bin').open('rb') as rewritten:
+        for offset, data in records(patch, b'IPS32', b'EEOF'):
+            rewritten.seek(offset - 0x100)
+            if rewritten.read(len(data)) != data:
+                raise ValueError(f'the rewriter changed a SpeedFix record at {offset - 0x100:#x}')
+
+
+def prepare(build, package, speedfix, out):
+    if out.exists():
+        raise FileExistsError(f'{out} already exists. Choose a new --out directory.')
+    extracted = build / 'extract' / package
+    with TemporaryDirectory(dir=out.parent, prefix=f'.{out.name}-') as scratch:
+        stage = Path(scratch) / 'variant'
+        stage.mkdir()
+        write_launcher(stage / LAUNCHER, build, extracted, out)
+        prepare_payload(extracted, build / f'patched_{package}', speedfix, stage, os.environ)
         stage.rename(out)
 
 

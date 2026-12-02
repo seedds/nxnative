@@ -166,8 +166,8 @@ def sh(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], **kw)
 
 
-def git(*a, cwd=REPO):
-    r = sh(['git', *a], cwd=cwd)
+def git(*a, cwd=None):
+    r = sh(['git', *a], cwd=REPO if cwd is None else cwd)
     if r.returncode: raise HarnessError(f'git {" ".join(a)}: {r.stderr.strip()[-300:]}')
     return r.stdout.strip()
 
@@ -213,24 +213,50 @@ def check_disk(min_gb, clean=False):
 class Tree:
     """One revision checked out into <root>/trees/<id>: a commit, or this checkout's working tree (a stash commit of its tracked changes, its untracked files copied over)"""
     def __init__(self, rev):
-        self.rev, self.dirty, untracked = rev, False, []
+        self.rev, self.dirty, untracked, udigest = rev, False, [], ''
         if rev == 'worktree':
             head = git('rev-parse', 'HEAD')
             status = git('status', '--porcelain', '--untracked-files=all')
             self.sha = (git('stash', 'create') or head) if status else head
             untracked = [u for u in git('ls-files', '--others', '--exclude-standard', '-z').split('\0') if u]
             self.dirty = bool(status)
-            self.id = self.sha[:12] + ('-u' + digest([REPO / u for u in untracked], root=REPO)[:8] if untracked else '')
+            udigest = digest([REPO / u for u in untracked], root=REPO) if untracked else ''
+            self.id = self.sha[:12] + (f'-u{udigest[:8]}' if udigest else '')
             self.commit = head
         else:
             self.sha = git('rev-parse', '--verify', rev + '^{commit}'); self.id = self.sha[:12]; self.commit = self.sha
         self.path = ROOT / 'trees' / self.id
-        if not (self.path / '.git').exists():
-            shutil.rmtree(self.path, ignore_errors=True); self.path.parent.mkdir(parents=True, exist_ok=True)
-            sh(['git', 'worktree', 'prune'], cwd=REPO)
-            git('worktree', 'add', '--detach', str(self.path), self.sha)
-            for u in untracked:
-                (self.path / u).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(REPO / u, self.path / u)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f'{self.id}.lock'
+        marker = self.path.parent / f'{self.id}.ready'
+        with open(lock_path, 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ready = (self.path / '.git').exists()
+            if ready and untracked:
+                try: ready = marker.read_text().strip() == udigest
+                except OSError: ready = False
+            if not ready:
+                marker.unlink(missing_ok=True)
+                tmp = marker.with_name(marker.name + '.part')
+                try:
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    git('worktree', 'add', '--detach', str(self.path), self.sha)
+                    for u in untracked:
+                        dst = self.path / u
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO / u, dst)
+                    if untracked:
+                        got = digest([self.path / u for u in untracked], root=self.path)
+                        if got != udigest:
+                            raise HarnessError(f'{self.id}: untracked snapshot changed while copying ({got[:8]} != {udigest[:8]})')
+                        tmp.write_text(udigest + '\n')
+                        os.replace(tmp, marker)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    raise
 
     def py(self, code, env=None, stdin=None):   # a Python snippet run in the tree (its own modules)
         r = sh([sys.executable, '-c', code], cwd=self.path, env=env, input=stdin)

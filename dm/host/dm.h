@@ -95,6 +95,7 @@ typedef struct {
     struct { char name[32]; uint64_t off; } ue_cvar[8];   // Unreal console variables found by their registered names (patch_nso.py, ue_cvar.py; UE_CVAR:<name>): each one's TAutoConsoleVariable
     int n_ue_cvar;
     uint64_t fps_target_ptr;   // target rate at [main + fps_target_ptr] + fps_target_field (fps_target.py); 0 = none
+    uint64_t lanoire_render_skip;   // native render-skip flag; the target field then holds L.A. Noire's clock in ticks/s
     uint64_t fps_interval_u8;   // live frame interval byte in main's writable data (fps_target.py); 0 = none
     uint32_t fps_target_field;
     int fps_target_f32;       // RE Engine MaxFps is float; earlier fixups name an int32 frame rate

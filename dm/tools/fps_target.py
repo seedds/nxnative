@@ -216,6 +216,62 @@ def find_float(img, text_end, data_off, data_end):
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
 
 
+def lanoire_clock(img, text_end, data_off, data_end):
+    """Find the paired L.A. Noire render-skip flag and NTSC clock field."""
+    import nso_syms
+
+    skip_name = 'g_LANoireEnableRenderSkip'
+    clock_name = '_ZN9SingletonI9I3DEngineE10m_InstanceE'
+    if skip_name.encode() + b'\0' not in img or clock_name.encode() + b'\0' not in img:
+        return None, ''
+    symbols = nso_syms.defined(img)
+    skip, skip_size = symbols.get(skip_name, (0, 0))
+    clock, clock_size = symbols.get(clock_name, (0, 0))
+    if (skip_size != 1 or not data_off <= skip < data_end or clock_size != 8
+            or clock % 8 or not data_off <= clock <= data_end - 8):
+        return None, '[RED] L.A. Noire timing globals do not have the reviewed layout'
+
+    rel = relocated(img)
+
+    def x8_address(at, load, scale):
+        page, lo = struct.unpack_from('<2I', img, at)
+        if page & 0x9f00001f == 0x90000008 and lo & 0xffc003ff == load:
+            return adrp_page(page, at) + (lo >> 10 & 0xfff) * scale
+        return None
+
+    # In the render-debt check, a false flag bypasses the compare. If enabled,
+    # compare the accumulated debt against the clock period for this render.
+    check = struct.pack('<6I', 0x39400108, 0x340001a8, 0x39406668, 0x35000168, 0xbd40a268, 0xaa1303e0)
+    rates = []
+    for at in _sites(img, check, text_end):
+        if at < 8 or at + 32 > text_end or rel.get(x8_address(at - 8, 0xf9400108, 8)) != skip:
+            continue
+        call = at + len(check)
+        branch, compare = struct.unpack_from('<2I', img, call)
+        if branch & 0xfc000000 != 0x94000000 or compare != 0x1e202100:  # bl getter; fcmp s8,s0
+            continue
+        getter = call + 4 * ((branch & 0x1ffffff) - (branch & 0x2000000))
+        if not 0 <= getter <= text_end - 56 or rel.get(x8_address(getter, 0xf9400108, 8)) != clock:
+            continue
+        # The getter multiplies the tick count by 1 / clock Hz. Its pre-init
+        # default is one 59.94 Hz tick, verifying the time unit as well.
+        deref, null, load, one, div, done = struct.unpack_from('<6I', img, getter + 8)
+        if ((deref, null, one, div, done) != (0xf9400108, 0xb40000a8, 0x1e2e1001, 0x1e201820, 0x14000003)
+                or load & 0xffc003ff != 0xbd400100):  # ldr s0,[x8,#rate]
+            continue
+        fallback = x8_address(getter + 32, 0xbd400100, 4)
+        if fallback is None or not text_end <= fallback <= data_off - 4:
+            continue
+        if struct.unpack_from('<I', img, fallback)[0] != 0x3c88ab86:  # 0.016683351 s
+            continue
+        if struct.unpack_from('<4I', img, getter + 40) == (0xbd400801, 0x7e21d821, 0x1e210800, 0xd65f03c0):
+            rates.append((load >> 10 & 0xfff) * 4)
+    if len(rates) != 1:
+        return None, f'[RED] L.A. Noire timing: {len(rates)} matching render-debt checks (need exactly one)'
+    field, = rates
+    return (clock, field, skip), f'L.A. Noire clock at [{clock:#x}]+{field:#x}, render skip at {skip:#x}'
+
+
 def liquid_render_limit(img, text_end):
     """Find Liquid Engine's two immediate loads of the same pre-present period."""
     import nso_match

@@ -1419,13 +1419,14 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     [menu removeAllItems];
     char name[128]; int have = dm_amiibo_name(name, sizeof name);
     char dir[1024]; static char names[64][AMIIBO_DIR_MAX];
-    int n = amiibo_dir_path(dir, sizeof dir) ? amiibo_dir_list(dir, names, 64) : 0;
+    int total = 0, n = amiibo_dir_path(dir, sizeof dir) ? amiibo_dir_list(dir, names, 64, &total) : 0;
     for (int i = 0; i < n; i++) {
         NSString *file = @(names[i]), *title = file.stringByDeletingPathExtension;
         NSMenuItem *it = [menu addItemWithTitle:title action:@selector(scanListed:) keyEquivalent:@""];
         it.target = self; it.representedObject = [@(dir) stringByAppendingPathComponent:file];
         it.state = have && [title isEqualToString:@(name)] ? NSControlStateValueOn : NSControlStateValueOff;
     }
+    if (total > n) { NSMenuItem *more = [menu addItemWithTitle:[NSString stringWithFormat:@"%d more in the folder: Scan Amiibo… lists them all", total - n] action:nil keyEquivalent:@""]; more.enabled = NO; }
     if (n) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *scan = [menu addItemWithTitle:@"Scan Amiibo…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
     scan.target = self; scan.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
@@ -1439,7 +1440,7 @@ static void amiibo_scan_path(NSString *path) {
     NSAlert *a = [NSAlert new];
     a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
     a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
-                               : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
+                               : @"The file is not a raw amiibo image (a .bin of 520 to 4096 bytes).";
     [a runModal];
 }
 - (void)scanListed:(NSMenuItem *)it { if ([it.representedObject isKindOfClass:NSString.class]) amiibo_scan_path(it.representedObject); }

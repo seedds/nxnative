@@ -309,7 +309,7 @@ int dm_amiibo_scan(const char *path) {
     size_t n = f ? fread(raw, 1, sizeof raw, f) : 0; long size = 0;
     if (f) { fseek(f, 0, SEEK_END); size = ftell(f); fclose(f); }
     if (n != sizeof raw || size < 520 || size > 4096 || raw[0x0C] != 0xF1 || raw[0x0D] != 0x10 || raw[0x0E] != 0xFF || raw[0x0F] != 0xEE || raw[0x5B] != 0x02) {
-        LOG("[RED] nfp: %s is not an amiibo dump (a raw NTAG215 image of 520 to 572 bytes)", path); return 0;
+        LOG("[RED] nfp: %s is not an amiibo dump (a raw NTAG215 image of 520 to 4096 bytes)", path); return 0;
     }
     uint64_t ev = 0;
     pthread_mutex_lock(&g_nfp_mu);

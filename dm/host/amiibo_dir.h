@@ -12,12 +12,14 @@
 
 #define AMIIBO_DIR_MAX 256
 
-// The collection's folder into out; 0 when there is none to name (no DM_AMIIBO_DIR and no HOME)
+// The collection's folder into out; 0 when there is none to name (no DM_AMIIBO_DIR and no HOME) or it does not fit in cap
 static inline int amiibo_dir_path(char *out, size_t cap) {
     const char *e = getenv("DM_AMIIBO_DIR"), *home = getenv("HOME");
-    if (e && *e) { snprintf(out, cap, "%s", e); return 1; }
-    if (home && *home) { snprintf(out, cap, "%s/Library/Application Support/nxnative/amiibo", home); return 1; }
-    if (cap) out[0] = 0;
+    int w = -1;
+    if (e && *e) w = snprintf(out, cap, "%s", e);
+    else if (home && *home) w = snprintf(out, cap, "%s/Library/Application Support/nxnative/amiibo", home);
+    if (w >= 0 && (size_t)w < cap) return 1;
+    if (cap) out[0] = 0;   // none to name, or a path that does not fit: a cut path would name another folder
     return 0;
 }
 
@@ -31,19 +33,29 @@ static inline int amiibo_dir_valid(const char *path) {
 
 static int amiibo_dir_cmp(const void *a, const void *b) { return strcasecmp((const char *)a, (const char *)b); }
 
-// The dumps in dir, file names (with .bin) sorted case-insensitively into names; returns how many (at most max), 0 for a missing or empty folder.
-// Hidden files and anything the reader would not take are left out
-static inline int amiibo_dir_list(const char *dir, char (*names)[AMIIBO_DIR_MAX], int max) {
+// The dumps in dir, file names (with .bin) sorted case-insensitively: the first max of them into names; returns how many it wrote, and the folder's whole
+// count into *total when total is given (more than max when the folder holds more). Sorted before the cut, so a big collection shows its first max by name,
+// not whichever the volume lists first. 0 for a missing or empty folder. Hidden files and anything the reader would not take are left out
+static inline int amiibo_dir_list(const char *dir, char (*names)[AMIIBO_DIR_MAX], int max, int *total) {
+    if (total) *total = 0;
     DIR *d = opendir(dir); if (!d) return 0;
-    int n = 0; struct dirent *e; char p[1024];
-    while (n < max && (e = readdir(d))) {
+    char (*all)[AMIIBO_DIR_MAX] = NULL; int n = 0, cap = 0; struct dirent *e; char p[1024];
+    while ((e = readdir(d))) {
         size_t l = strlen(e->d_name);
         if (e->d_name[0] == '.' || l < 5 || l >= AMIIBO_DIR_MAX || strcasecmp(e->d_name + l - 4, ".bin")) continue;
-        snprintf(p, sizeof p, "%s/%s", dir, e->d_name);
-        if (!amiibo_dir_valid(p)) continue;
-        memcpy(names[n++], e->d_name, l + 1);
+        if (snprintf(p, sizeof p, "%s/%s", dir, e->d_name) >= (int)sizeof p || !amiibo_dir_valid(p)) continue;
+        if (n == cap) {
+            int nc = cap ? cap * 2 : 64; void *g = realloc(all, (size_t)nc * sizeof all[0]);
+            if (!g) break;
+            all = g; cap = nc;
+        }
+        memcpy(all[n++], e->d_name, l + 1);
     }
     closedir(d);
-    qsort(names, (size_t)n, sizeof names[0], amiibo_dir_cmp);
-    return n;
+    if (all) qsort(all, (size_t)n, sizeof all[0], amiibo_dir_cmp);
+    int k = n < max ? n : (max > 0 ? max : 0);
+    if (k) memcpy(names, all, (size_t)k * sizeof all[0]);
+    free(all);
+    if (total) *total = n;
+    return k;
 }

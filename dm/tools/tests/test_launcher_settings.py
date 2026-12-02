@@ -97,7 +97,7 @@ class LauncherSettingsTests(unittest.TestCase):
 
     def test_rumble_strength_stops_at_the_hosts_ceiling(self):   # settings.tsv's slider and haptics_apple.m's RUMBLE_GAIN_MAX (issue #2148)
         host = re.search(r'#define RUMBLE_GAIN_MAX (\d+(?:\.\d+)?)f', (ROOT / 'dm/host/haptics_apple.m').read_text(encoding='utf-8'))
-        self.assertIsNotNone(host)
+        if host is None: self.fail('haptics_apple.m defines no RUMBLE_GAIN_MAX')
         row = next(line.split('\t') for line in (ROOT / 'dm/games/settings.tsv').read_text(encoding='utf-8').splitlines() if line.startswith('DM_RUMBLE_GAIN\t'))
         low, high, _ = (float(v) for v in row[2].split(':'))
         self.assertEqual((row[1], low, high), ('range', 0, float(host.group(1))))

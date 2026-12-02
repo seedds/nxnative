@@ -16,6 +16,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent / 'tools')); import npdm as _npdm, nso_syms   # NPDM reader; dynamic symbols, the host's hooks
 from romfs import Path, os, open, is_image, source, reuse_descriptors
 from romfs_image import ARTIFACTS   # a dump tool's files in a RomFS folder, not game files
+sys.path.insert(0, str(HERE.parent / 'gfx/tools'))
+from shader_binary import UE3_TAG, ue3_chunk_start, ue3_package
 
 MAGICS = [(b'UnityFS\0', 'UnityFS'), (b'UnityWeb', 'UnityWeb'), (b'UnityRaw', 'UnityRaw'), (b'BNSH', 'BNSH'), (b'BAHS', 'BAHS'), (b'SARC', 'SARC'), (b'Yaz0', 'Yaz0'),
           (bytes.fromhex('28b52ffd'), 'zstd'), (b'FRES', 'bfres'), (b'BNTX', 'BNTX'), (b'BWAV', 'BWAV'), (b'FSAR', 'BFSAR'), (b'CPK ', 'CRI CPK'), (b'CRID', 'CRI USM'),
@@ -389,14 +391,11 @@ def romfs_nro_imports(romfs):   # the names the loose NROs in a RomFS import (th
     return out
 
 
-UE3_TAG = bytes.fromhex('c1832a9e')   # an Unreal package's tag (shader_split.py ue3_package)
-
-
-def ue3_oodle_package(h):
+def ue3_oodle_package(h, ext=''):
     """True when the prefix of a UE3 package (shader_split.py ue3_package) starts its first compressed chunk with an Oodle block (0x8c), for 32-bit or 64-bit chunk headers"""
-    if h[:4] != UE3_TAG or len(h) < 6 or not 0 < struct.unpack_from('<H', h, 4)[0] < 0x8000: return False
-    i = h.find(UE3_TAG, 4)
-    if i <= 0 or i + 16 > len(h): return False
+    if not ue3_package(h, ext): return False
+    i = ue3_chunk_start(h)
+    if i < 0 or i + 16 > len(h): return False
     word, fmt = (8, '<QQQ') if h[i:i + 8] == UE3_TAG + bytes(4) else (4, '<III')
     if i + 4 * word > len(h): return False
     bs, _, us = struct.unpack_from(fmt, h, i + word)
@@ -485,7 +484,7 @@ def decoder_archives(roots, mains=()) -> DecoderArchives:
                             has_pak = True
                         if head[:4] == UE3_TAG:
                             if len(head) == 0x20: head += _read_exact(f, 0x1000 - len(head))
-                            oodle_ue3 += ue3_oodle_package(head)
+                            oodle_ue3 += ue3_oodle_package(head, os.path.splitext(n)[1])
                     if head.startswith(idcl.MAGIC):
                         oodle_idcl += idcl.needs_oodle(path)
                     if n.lower().endswith('.dat'):

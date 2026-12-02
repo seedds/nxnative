@@ -569,6 +569,12 @@ class Ue3OodlePackages(unittest.TestCase):
         wide = self.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=True)
         self.assertFalse(pg.ue3_oodle_package(wide[:28]))
 
+    def test_detects_oodle_in_whole_file_compressed_package(self):
+        package = self.pkg([(b'\x8c\x06' + b'x' * 10, 0x40)], block=0x20000)
+        wrapped = package[16:]   # no package summary before the outer chunk
+        self.assertTrue(pg.ue3_oodle_package(wrapped, '.xxx'))
+        self.assertFalse(pg.ue3_oodle_package(wrapped[:24], '.xxx'))
+
 
 class ManifestProvenance(unittest.TestCase):
     """Multi-program NUP manifests tag sibling rows in an optional fourth column: combined inventory stays whole, while biggest (romfs_marker) stays in the packed program."""

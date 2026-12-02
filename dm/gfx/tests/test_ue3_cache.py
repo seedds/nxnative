@@ -57,6 +57,18 @@ class Ue3CacheTests(unittest.TestCase):
             if oodle_calls is not None: self.assertEqual(len(self.calls), oodle_calls)
             else: self.assertTrue(self.calls)
 
+    def test_whole_file_compressed_package(self):
+        code, ctl = shader(1)
+        body = shader_split.UE3_TAG + struct.pack('<HH', 805, 101) + record(code, ctl)
+        wrapped, summary = package(body, block=0x20000, compress=lambda b: b'\x8c\x0a' + b)
+        wrapped = wrapped[len(summary):]
+        self.assertTrue(shader_split.ue3_package(wrapped[:16], '.xxx'))
+        self.assertFalse(shader_split.ue3_package(wrapped[:16], '.tfc'))
+        decoded = shader_split.ue3_body(wrapped, 'BmGame.xxx')
+        self.assertEqual(decoded, body)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual([(st, c, k) for _, st, c, k in shader_split.ue3_shaders(decoded, 'BmGame.xxx')], [('ps', ctl, code)])
+
     def test_zlib_window_headers(self):
         # Valid zlib headers vary with the window: MK11 uses 0x28 0x15.
         body = b'TweakvarMap' * 30
@@ -233,6 +245,41 @@ class Ue3CompactRecordTests(unittest.TestCase):
         ctl = got[0][2]
         self.assertEqual(struct.unpack_from('<I', ctl, 0x794)[0], 0)
         self.assertEqual(ctl[0x7d0:0x7e8], bytes(0x18))
+
+    def test_v2_metadata_fields_and_second_module(self):
+        region = self.vs_a + self.c1_large + self.vs_b
+        meta = bytearray(0x50)
+        struct.pack_into('<6I', meta, 0, 2, len(self.vs_a), len(self.c1_large), 0x11, 0x33, 0x54)
+        meta[0x18:0x1c] = bytes((2, 1, 3, 4))
+        struct.pack_into('<7I', meta, 0x1c, 0x44, 0x1234, 0x5678, 0x40, len(self.vs_b), 0x22, 8)
+        info = bytes(range(0x18))
+        meta[0x38:] = info
+        rec = struct.pack('<III', len(region), len(meta), 0) + region + meta
+        got = shader_split.ue3_shaders(bytes(rec), 'v2.xxx')
+        self.assertEqual([(w, st) for w, st, _, _ in got], [('v2.xxx#UE3@0', 'vs')])
+        _, _, ctl, code = got[0]
+        self.assertEqual(struct.unpack_from('<11I', ctl, 0x70c),
+                         (0x11, 0x33, 2, 0x10000, 0x54, 0, 0x44, 0, 0x1234, 0x5678, 3))
+        self.assertEqual(struct.unpack_from('<6I', ctl, 0x748), (0x40, len(self.vs_a), 0x11, 0x340, len(self.vs_b), 0x22))
+        self.assertEqual(struct.unpack_from('<I', ctl, 0x794)[0], 8)
+        self.assertEqual(ctl[0x7d0:0x7e8], info)
+        self.assertEqual(ctl[0x828], 4)
+        self.assertEqual(len(code), 0x400)
+        self.assertEqual(code[0x100:0x240], self.c1_large)
+        self.assertEqual(code[0x340:0x3b0], self.vs_b)
+
+    def test_short_v2_metadata_and_unknown_version(self):
+        meta = bytearray(0x38)
+        struct.pack_into('<4I', meta, 0, 2, len(self.ps), 0, 8)
+        struct.pack_into('<I', meta, 0x34, 12)
+        prefix = struct.pack('<III', len(self.ps), len(meta), 0) + self.ps
+        got = shader_split.ue3_shaders(prefix + meta, 'v2.bin')
+        self.assertEqual(len(got), 1)
+        ctl = got[0][2]
+        self.assertEqual(struct.unpack_from('<I', ctl, 0x794)[0], 12)
+        self.assertEqual(ctl[0x7d0:0x7e8], bytes(0x18))
+        struct.pack_into('<I', meta, 0, 3)
+        self.assertEqual(shader_split.ue3_shaders(prefix + meta, 'unknown.bin'), [])
 
     def test_rejects_lookalikes_and_misaligned_code_lengths(self):
         # Bad SPH stage (stage nibble 7 is not a Maxwell graphics stage)

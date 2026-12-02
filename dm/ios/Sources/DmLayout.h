@@ -40,7 +40,9 @@ static inline CGRect dm_aspect_fill(CGRect b, CGFloat aspect) {
     return CGRectMake(CGRectGetMidX(b) - w / 2, CGRectGetMidY(b) - h / 2, w, h);
 }
 
-static inline BOOL dm_picture_fill(const char *_Nullable value) { return value && !strcmp(value, "fill"); }   // DM_PICTURE_FIT: fit (default) or fill
+static inline BOOL dm_picture_fill(const char *_Nullable value) { return value && !strcmp(value, "fill"); }   // DM_PICTURE_FIT: fit (default), fill or stretch
+// Picture "Stretch" (DM_PICTURE_FIT=stretch): the fitted picture scaled, unevenly, to cover the whole view. Nothing is cropped; the picture takes the screen's shape.
+static inline BOOL dm_picture_stretch(const char *_Nullable value) { return value && !strcmp(value, "stretch"); }
 
 static inline CGRect dm_horizontal_division(CGRect b, CGRect division) {
     if (CGRectIsNull(division) || division.size.width <= division.size.height) return CGRectNull;
@@ -78,6 +80,12 @@ static inline DmLayout dm_layout_pad_only(CGRect b) { return (DmLayout){ CGRectZ
 // area above the controls, where cropping a small picture would cost more than the bars.
 static inline DmLayout dm_layout_picture(DmLayout l, CGRect b, BOOL fill, CGFloat aspect) {
     if (fill && !l.separated && !CGRectIsEmpty(b)) l.game = dm_aspect_fill(b, aspect);
+    return l;
+}
+// Stretch, like Fill, only in the overlay layout: the game rectangle is the whole view, so a touch anywhere maps across the whole picture. The game view keeps the fitted
+// size (its drawable keeps the picture's shape) and front_ios.m scales it to this rectangle.
+static inline DmLayout dm_layout_picture_stretch(DmLayout l, CGRect b, BOOL stretch) {
+    if (stretch && !l.separated && !CGRectIsEmpty(b) && !CGRectIsEmpty(l.game)) l.game = b;
     return l;
 }
 

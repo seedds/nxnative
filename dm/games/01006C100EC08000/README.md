@@ -14,6 +14,14 @@ The two version 1 shared shader archives held 14,287 game and 1,309 global recor
 
 The host reported and mounted all seven supplied add-on entries in the compact boot. The add-on NSPs are licenses for content in the game files.
 
+## Frame rate
+
+The profile targets 60 fps through the shared Unreal limiter. The rewriter finds `t.MaxFPS` and `rhi.SyncInterval` by their registered names. The Mac run changed both copies of `rhi.SyncInterval` from two refreshes per frame to one. Set `DM_FPS_TARGET=0` in a direct host run to restore stock timing. [Unreal's frame limit and present interval](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+
+On Apple M6 with macOS 27.2.1, 10-second standing samples in Squid Coast showed 30.0 fps at stock and 60.0 fps after the 60 fps run settled. Median render time fell from 33.33 ms to 16.69 ms. After the same 0.65-second stick hold from the dock, the barrel moved 233 pixels down the 1080p frame at stock and 232 pixels in the steady 60 fps repeat. Both runs advanced the movement tutorial.
+
+The 60 fps runs also had intermittent stalls, and the first logged three audio underruns. Other games were running on the Mac during the repeat. The cause of the stalls is unconfirmed. The repeat reached steady 60 fps and had zero audio underruns. Later gameplay and iOS at 60 fps remain untested.
+
 ## Mac verification
 
 On Apple M6 with macOS 27.2.1 and Xcode 27.2, the development host ran in a window with the Metal HUD and the profile's 4.375 GiB alias region. A fresh save passed the title screen and setup, skipped Microsoft sign-in, and entered Squid Coast through **Offline Game**. The opening rendered and the host started stereo audio. The run had zero red lines, crashes or audio underruns and exited cleanly.

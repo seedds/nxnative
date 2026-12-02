@@ -12,7 +12,11 @@ The Mac development host passed a fresh-save boot through both legal pages. The 
 
 ## Frame rate
 
-On an Apple M6 Mac mini (16 GB, macOS 27.2.1, Xcode 27.2), the opening boat sequence held 30.0 fps over a 15-second sample at 1920×1080 presentation. The median and 95th-percentile on-screen frame intervals were both 33.33 ms. The game requests two refreshes on a 60 Hz display link, and the profile uses that timing.
+The game requests two refreshes on a 60 Hz display link. The profile uses the shared NVN display pacer to present once per refresh at 60 fps, leaving the game clock to the engine. The launcher’s 30 fps option (`DM_FPS_TARGET=30`) restores the two-refresh interval. [Shared display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+At 1920×1080 on an Apple M6 Mac mini (16 GB, macOS 27.2.1), two eight-second windows of the opening boat sequence averaged 59.9 fps in the frame loop and 60.0 fps on screen. The median and 95th-percentile on-screen intervals were both 16.67 ms. The shared 30 fps setting averaged 29.9 fps in the same frame-loop windows while macOS reported the window covered. The earlier stock run displayed 30.0 fps with a 33.33 ms median interval.
+
+The two runs used the same checkpoint and menu inputs. From the fade into the boat scene to the return from the box close-up, the draw trace put the sequence at 48.0 seconds at 30 fps and 47.4 seconds at 60 fps. Screenshots showed the same animation sequence through the approach to the pier. The host applied both caps through the present interval alone and logged no `[RED]` lines.
 
 ## Mac controls
 

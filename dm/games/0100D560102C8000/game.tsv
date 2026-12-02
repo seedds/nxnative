@@ -31,6 +31,9 @@ sys_resource	0x0
 # ---- Graphics ----
 # The game selects near-zero depth at boot. Use the matching vertex entry points when prebuilding pipelines.
 depth_mode	zero
+# The game uses its own clock. The shared display cap presents once per refresh at 60 fps.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/DLC/=dlc /XGame/=xgame

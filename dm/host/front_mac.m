@@ -2087,6 +2087,13 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+// A window placed by DM_WINDOW_POS may sit with its title bar off the display; AppKit's
+// keep-the-title-bar-visible rule would move it back, so this window keeps the frame it is given.
+@interface DmPlacedWindow : NSWindow @end
+@implementation DmPlacedWindow
+- (NSRect)constrainFrameRect:(NSRect)rect toScreen:(NSScreen *)screen { (void)screen; return rect; }
+@end
+
 void front_run(void (*guest)(void)) {
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
@@ -2110,7 +2117,15 @@ void front_run(void (*guest)(void)) {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
         NSRect r = NSMakeRect(0, 0, 1280, 720);
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:r
+        // DM_WINDOW_SIZE=WIDTHxHEIGHT (points): a run nobody watches needs little of the screen. The window's drawable follows
+        // it (and with it the cost of presenting), while the game's own render and the present-frame screenshots do not: both
+        // stayed 2560x1440 at 420x240, with the same detail as at 1280x720, so a corner tile costs nothing in the picture.
+        const char *dm_wsize = getenv("DM_WINDOW_SIZE");
+        int dm_ww = 0, dm_wh = 0;
+        if (dm_wsize && sscanf(dm_wsize, "%dx%d", &dm_ww, &dm_wh) == 2 && dm_ww >= 160 && dm_wh >= 90)
+            r.size = NSMakeSize(dm_ww, dm_wh);
+        else if (dm_wsize) LOG("[RED] DM_WINDOW_SIZE wants WIDTHxHEIGHT in points (at least 160x90): %s", dm_wsize);
+        NSWindow *win = [[DmPlacedWindow alloc] initWithContentRect:r
                                                     styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
                                                       backing:NSBackingStoreBuffered defer:NO];
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
@@ -2131,7 +2146,19 @@ void front_run(void (*guest)(void)) {
         // stay unset: mode=default forces this layer's HUD on, so the Metal HUD menu's Hide HUD left it on screen
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
-        [win center];
+        // DM_WINDOW_POS=X,Y (points from the main display's top left, off-display values honoured): part of the window
+        // is enough for it to count as visible, so a tile may hang off the edge of the display.
+        const char *dm_wpos = getenv("DM_WINDOW_POS");
+        int dm_wx = 0, dm_wy = 0;
+        if (dm_wpos && sscanf(dm_wpos, "%d,%d", &dm_wx, &dm_wy) == 2) {
+            NSRect f = (win.screen ?: NSScreen.mainScreen).frame;   // AppKit counts from the bottom left
+            [win setFrameOrigin:NSMakePoint(f.origin.x + dm_wx, f.origin.y + f.size.height - dm_wy - r.size.height)];
+            LOG("front end: window %dx%d at %d,%d from the top left (DM_WINDOW_SIZE/DM_WINDOW_POS)",
+                (int)r.size.width, (int)r.size.height, dm_wx, dm_wy);
+        } else {
+            if (dm_wpos) LOG("[RED] DM_WINDOW_POS wants X,Y in points: %s", dm_wpos);
+            [win center];
+        }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
@@ -2140,7 +2167,14 @@ void front_run(void (*guest)(void)) {
         // A host another process starts (scripts/regress.py) is not activated (its focus state stays 2), so its window opened wherever it landed in the window order, and behind
         // another app's window macOS fires its display link about once a second: Breath of the Wild stepped up to 3 vsyncs at boot and never came back (20 fps runs).
         // DM_WINDOW_TOP=1 orders it in front without activation and keeps it above other apps' windows; the log names every change of the window's visibility either way
-        if (getenv("DM_WINDOW_TOP") && atoi(getenv("DM_WINDOW_TOP"))) { win.level = NSFloatingWindowLevel; [win orderFrontRegardless]; LOG("front end: window kept in front (DM_WINDOW_TOP)"); }
+        if (getenv("DM_WINDOW_TOP") && atoi(getenv("DM_WINDOW_TOP"))) {
+            // A floating window still belongs to one Space, and a window off the active Space is not drawn: its display link falls to
+            // ~5 Hz, which the host reads as a covered window. Joining every Space keeps a corner tile at full rate while the player
+            // works in another app; that wants FullScreenAuxiliary, so it replaces FullScreenPrimary rather than adding to it.
+            win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
+            win.level = NSFloatingWindowLevel; [win orderFrontRegardless];
+            LOG("front end: window kept in front, on every Space (DM_WINDOW_TOP)");
+        }
         // Covered, the display link would pace the game at that rate (Star Fox: 333 ms frames while the player typed in another app), so the present thread paces presents by the
         // host's clock until the window is visible again (nvn_mtl.m link_sync). The state is read once more a second after opening: a window that opens behind another and stays
         // there may send no change (a second, not at once, to leave the window server time to place it)

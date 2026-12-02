@@ -4,11 +4,15 @@
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <unistd.h>
 #include "front.h"
 #include "session_events.h"
 #import "front_hdr_apple.h"
@@ -611,6 +615,151 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+// Screenshots: the in-game menu's Take Screenshot, or a controller's Capture / Share button, captures the next presented frame asynchronously at the game's cropped presented
+// resolution (before screen scaling and without touch/menu overlays; SDR games skip the inverse tone map and PQ HDR games decode to SDR through present_route into BGRA8Unorm).
+// Saves directly to the Photos library (add-only permission requested on first use), falling back to DM_ALBUM_DIR (Documents/album/, visible in Files) if Photos is unavailable or denied.
+static UIView *g_shot_toast;
+static uint64_t g_shot_seq;
+static NSString *shot_fallback_dir(void) {
+    const char *env = getenv("DM_ALBUM_DIR");
+    if (env && *env) return @(env);
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return docs.length ? [docs stringByAppendingPathComponent:@"album"] : nil;
+}
+static void shot_flash(void) {
+    UIView *host = g_root.view; if (!host) return;
+    UIView *f = [[UIView alloc] initWithFrame:host.bounds];
+    f.backgroundColor = UIColor.whiteColor; f.alpha = 0.55f; f.userInteractionEnabled = NO;
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host addSubview:f];
+    [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0.0f; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
+}
+static void shot_toast(NSString *text, int flash) {
+    UIView *host = g_root.view; if (!host) return;
+    if (flash) shot_flash();
+    [g_shot_toast removeFromSuperview];
+    UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"camera.fill"]]; icon.tintColor = UIColor.whiteColor;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]]; row.spacing = 8; row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20;
+    pill.userInteractionEnabled = NO; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:row]; [host addSubview:pill];
+    UILayoutGuide *safe = host.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16], [row.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+        [row.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor], [pill.heightAnchor constraintEqualToConstant:40],
+        [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
+    g_shot_toast = pill; pill.alpha = 0.0f;
+    [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_shot_toast != pill) return;
+        [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
+    });
+}
+static void shot_toast_main(NSString *text, int flash) {
+    if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
+}
+static NSString *shot_save_fallback(NSString *tmp) {
+    NSFileManager *fm = [NSFileManager new];
+    NSString *dir = shot_fallback_dir();
+    if (!dir.length || ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        unlink(tmp.fileSystemRepresentation);
+        return nil;
+    }
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *stamp = [df stringFromDate:NSDate.date];
+    const char *src = tmp.fileSystemRepresentation;
+    for (int n = 1; n <= 999; n++) {
+        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
+        NSString *dst = [dir stringByAppendingPathComponent:name];
+        if (link(src, dst.fileSystemRepresentation) == 0) { unlink(src); return dst; }
+        if (errno == EEXIST) continue;
+        if (errno == EXDEV) {
+            if ([fm copyItemAtPath:tmp toPath:dst error:nil]) { unlink(src); return dst; }
+            if ([fm fileExistsAtPath:dst]) continue;
+        }
+        break;
+    }
+    unlink(src);
+    return nil;
+}
+static void shot_finish_fallback(NSString *tmp, const char *why, int is_error) {
+    NSString *saved = shot_save_fallback(tmp);
+    if (saved) LOG("%sfront end: screenshot saved to Files (%s): %s", is_error ? "[RED] " : "", why, saved.fileSystemRepresentation);
+    else LOG("[RED] front end: screenshot not saved (%s; fallback write failed)", why);
+    shot_toast_main(saved ? @"Screenshot saved to Files" : @"Screenshot not saved", 0);
+}
+static void shot_import_photos(CGImageRef img) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%@.png", NSUUID.UUID.UUIDString];
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
+    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    if (dst) CGImageDestinationAddImage(dst, img, NULL);
+    BOOL wrote = dst && CGImageDestinationFinalize(dst);
+    if (dst) CFRelease(dst); if (url) CFRelease(url);
+    if (!wrote) {
+        unlink(tmp.fileSystemRepresentation);
+        LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
+        shot_toast_main(@"Screenshot not saved", 0);
+        return;
+    }
+    // Guard against TCC SIGABRT in custom front ends or harnesses that omit NSPhotoLibraryAddUsageDescription
+    id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
+    if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+        shot_finish_fallback(tmp, "NSPhotoLibraryAddUsageDescription missing from Info.plist", 0);
+        return;
+    }
+    void (^commit)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+        if (st != PHAuthorizationStatusAuthorized && st != PHAuthorizationStatusLimited) {
+            shot_finish_fallback(tmp, "Photos add permission not granted", 0);
+            return;
+        }
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:[NSURL fileURLWithPath:tmp]];
+        } completionHandler:^(BOOL success, NSError *error) {
+            if (success) {
+                unlink(tmp.fileSystemRepresentation);
+                LOG("front end: screenshot saved to Photos (%zux%zu)", w, h);
+                shot_toast_main(@"Screenshot saved to Photos", 0);
+            } else {
+                shot_finish_fallback(tmp, error.localizedDescription.UTF8String ?: "Photos import failed", 1);
+            }
+        }];
+    };
+    PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
+    if (st == PHAuthorizationStatusNotDetermined) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:commit];
+    else commit(st);
+}
+static void shot_capture_cb(void *cgimage, void *ctx) {
+    uint64_t seq = (uint64_t)(uintptr_t)ctx;
+    if (!cgimage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
+        });
+        return;
+    }
+    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        shot_import_photos(img);
+        CGImageRelease(img);
+    });
+}
+void front_screenshot_take(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
+    if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    uint64_t seq = ++g_shot_seq;
+    shot_toast(@"Saving screenshot…", 1);
+    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
+    // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
+    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dm_gfx_capture_cancel(cap);
+    });
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;

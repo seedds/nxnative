@@ -633,10 +633,17 @@ static void read_pad(GCController *c) {
     pad_report(c, m, g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value);
 }
 // Returns YES on first registration, so a controller waiting to join is logged once.
+static int s2pad_blocked(void);
 static BOOL pad_listen(GCController *c) {
     GCExtendedGamepad *g = c.extendedGamepad;
     if (g) {
         for (NSString *b in @[GCInputButtonHome, GCInputButtonShare]) c.physicalInputProfile.buttons[b].preferredSystemGestureState = GCSystemGestureStateDisabled;
+        // Capture / Share takes a clean in-game screenshot (front_ios.m front_screenshot_take) in place of the system gesture
+        GCControllerButtonInput *share = c.physicalInputProfile.buttons[GCInputButtonShare];
+        if (share && !share.pressedChangedHandler) share.pressedChangedHandler = ^(GCControllerButtonInput *b, float v, BOOL down) {
+            (void)b; (void)v;
+            if (down) dispatch_async(dispatch_get_main_queue(), ^{ if (!s2pad_blocked()) front_screenshot_take(); });
+        };
         if (g.valueChangedHandler) return NO;
         g.valueChangedHandler = ^(GCExtendedGamepad *profile, GCControllerElement *el) {
             (void)el;
@@ -656,8 +663,10 @@ static BOOL pad_listen(GCController *c) {
     return YES;
 }
 static void pad_unlisten(GCController *c) {
-    if (c.extendedGamepad) c.extendedGamepad.valueChangedHandler = nil;
-    else pad_live_input(c).elementValueDidChangeHandler = nil;
+    if (c.extendedGamepad) {
+        c.extendedGamepad.valueChangedHandler = nil;
+        c.physicalInputProfile.buttons[GCInputButtonShare].pressedChangedHandler = nil;
+    } else pad_live_input(c).elementValueDidChangeHandler = nil;
 }
 static const char *pad_name(GCController *c) { return c.vendorName.UTF8String ?: "?"; }
 // Player lights of player p (pad_apple.h), and a log line when it has a player
@@ -862,9 +871,17 @@ static void merge_rumble_to_s2(int on) {
     if (!g_merge || g_merge_s2_rumble == on) return;
     g_merge_s2_rumble = on; dm_haptics_apple_set_sink(0, on ? dm_switch2_rumble : NULL);
 }
+static int g_s2_cap_held;
+static int s2_capture_down(void) {
+    for (s2_pad *x = dm_switch2_pads(); x; x = x->next) if (s2_pad_capture(&x->st)) return 1;
+    return 0;
+}
 static int s2pad_blocked(void) { return g_s2_off || cp_blocks_input(g_cp.phase); }   // no input to the game (in the background, or the controller prompt up)
 static void s2pad_read(s2_pad *d) {
     if (g_s2_off) return;
+    int cap = s2_capture_down();
+    if (cap && !g_s2_cap_held && !cp_blocks_input(g_cp.phase)) front_screenshot_take();
+    g_s2_cap_held = cap;
     int p = s2pad_player(d);
     uint64_t m; int32_t st[4]; if (!s2_pad_input(&d->st, &m, st)) return;
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button, as a GameController one does (pad_report)
@@ -890,6 +907,7 @@ static int s2pad_attach(s2_pad *d) {   // 1: kept (a player, or waiting for its 
     return 1;
 }
 static void s2pad_detach(s2_pad *d) {   // d is already off the transport's list
+    g_s2_cap_held = s2_capture_down();
     if (g_merge) {
         LOG("controller '%s' (Bluetooth) disconnected", d->name);
         if (!dm_switch2_pads()) merge_rumble_to_s2(0);
@@ -922,7 +940,7 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
     });
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
-    dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; dm_switch2_active(0); [g_view reset]; pads_release(); });
+    dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
     pthread_mutex_lock(&g_mu); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)

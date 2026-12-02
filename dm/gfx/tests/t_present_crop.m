@@ -445,6 +445,24 @@ static void check_external_screenshots(void) {
 }
 #endif
 
+typedef struct { dispatch_semaphore_t sem; int calls; int w, h; uint8_t rgb[3]; } cap_box;
+static void cap_test_cb(void *cgimage, void *ctx) {
+    cap_box *b = (cap_box *)ctx;
+    b->calls++;
+    CGImageRef img = (CGImageRef)cgimage;
+    if (img) {
+        b->w = (int)CGImageGetWidth(img);
+        b->h = (int)CGImageGetHeight(img);
+        uint8_t px[4] = {0};
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGContextDrawImage(cx, CGRectMake(-(b->w / 2), -(b->h / 2), b->w, b->h), img);
+        CGContextRelease(cx); CGColorSpaceRelease(cs);
+        b->rgb[0] = px[0]; b->rgb[1] = px[1]; b->rgb[2] = px[2];
+    }
+    if (b->sem) dispatch_semaphore_signal(b->sem);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
 #ifndef CROP_LEGACY_HEADER
@@ -861,6 +879,47 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         mtl_present_layer(0, 0);
         res_remove(zsrc);
+    }
+    {   // Clean native-resolution capture (dm_gfx_capture_next): cropped portrait backing texture produces the cropped landscape dimensions without letterboxing, anamorphic crops
+        // expand along one axis to the presented aspect, and replacement / cancellation deliver NULL exactly once.
+        MTLTextureDescriptor *ud=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:128 mipmapped:NO];
+        ud.storageMode=MTLStorageModeShared; ud.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> union_tex=[g_dev newTextureWithDescriptor:ud];
+        uint8_t upx[64*128*4];
+        for(int y=0;y<128;y++) for(int x=0;x<64;x++){
+            int in_crop = x>=8 && x<40 && y>=20 && y<38;
+            int idx=(y*64+x)*4;
+            upx[idx+0]=in_crop?180:10; upx[idx+1]=in_crop?90:220; upx[idx+2]=in_crop?45:30; upx[idx+3]=255;
+        }
+        [union_tex replaceRegion:MTLRegionMake2D(0,0,64,128) mipmapLevel:0 withBytes:upx bytesPerRow:64*4];
+        res_add(union_tex); res_commit();
+        const int crop_ls[4]={8,20,32,18};   // 16:9 landscape crop inside a 64x128 portrait union texture
+        size_t cw=0, ch=0;
+        EXPECT("native capture size of cropped union texture succeeds",1,present_capture_size(union_tex,crop_ls,&cw,&ch));
+        EXPECT("native capture width matches crop (not backing texture)",32,(int)cw);
+        EXPECT("native capture height matches crop (not backing texture)",18,(int)ch);
+        const int crop_ana[4]={0,0,20,16};   // 5:4 anamorphic crop presented in a 16:9 layer
+        EXPECT("native capture size of anamorphic crop succeeds",1,present_capture_size(union_tex,crop_ana,&cw,&ch));
+        EXPECT("anamorphic crop expands width to 16:9",28,(int)cw);
+        EXPECT("anamorphic crop keeps vertical resolution",16,(int)ch);
+        cap_box box = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        // Capture callback defined at file scope (cap_test_cb)
+        uint64_t id1 = dm_gfx_capture_next(cap_test_cb, &box);
+        cap_box box2 = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        uint64_t id2 = dm_gfx_capture_next(cap_test_cb, &box2);
+        EXPECT("replacing a pending capture notifies the superseded request with NULL",1,box.calls==1 && box.w==0);
+        dm_gfx_capture_cancel(id1);   // stale id must not cancel id2
+        EXPECT("cancelling a stale capture id leaves the active request intact",0,box2.calls);
+        dm_gfx_capture_cancel(id2);
+        EXPECT("cancelling the active capture id notifies it with NULL",1,box2.calls==1 && box2.w==0);
+        cap_box box3 = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        (void)dm_gfx_capture_next(cap_test_cb, &box3);
+        grab_capture(union_tex, crop_ls);
+        EXPECT("native capture completes asynchronously",0,(int)dispatch_semaphore_wait(box3.sem,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+        EXPECT("native capture image width",32,box3.w);
+        EXPECT("native capture image height",18,box3.h);
+        EXPECT("native capture reads the cropped landscape pixels, not outside",1,abs((int)box3.rgb[0]-180)<=2 && abs((int)box3.rgb[1]-90)<=2 && abs((int)box3.rgb[2]-45)<=2);
+        res_remove(union_tex);
     }
 #endif
     h_nvnQueueFinalize(&queue);

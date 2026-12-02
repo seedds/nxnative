@@ -64,9 +64,9 @@ A Mac game quits when the player holds a controller's Home button for 2 seconds 
 
 Settings a player chose in a front end and wants kept, also for a start from Finder or the Dock, go in the app's saved choices ([Saved choices](#saved-choices)), not in its environment.
 
-**An IPA** is installed by the player (sideloading); its own settings screen starts the game. Lines in the app's `Documents/env.txt` win over that screen ([Settings in a file](settings.md#settings-in-a-file)). The save, `log.txt` and exported album PNGs (`Documents/album/`, overridable with `DM_ALBUM_DIR`) are in the app's Documents folder.
+**An IPA** is installed by the player (sideloading); its own settings screen starts the game. Lines in the app's `Documents/env.txt` win over that screen ([Settings in a file](settings.md#settings-in-a-file)). The save, `log.txt` and album PNGs (`Documents/album/`, overridable with `DM_ALBUM_DIR`) are in the app's Documents folder. In-game screenshots (**Take Screenshot** in the gear menu or a controller's Capture/Share button) save to the Photos library (packed IPAs include `NSPhotoLibraryAddUsageDescription`; custom front ends or container hosts must declare it to save to Photos) and fall back to `DM_ALBUM_DIR` when Photos is denied or unavailable.
 
-An iOS front end can localize the in-game gear menu with `DM_GAME_MENU_TEXT`. Pass four lines in order: "More settings on the start screen", "Controller layout", "Tap", and "Set in env.txt". For a packaged IPA, join the labels with literal `\n` in the app's `dm/env.txt` so the variable takes one line. A missing or blank label keeps its English text without shifting later labels.
+An iOS front end can localize the in-game gear menu with `DM_GAME_MENU_TEXT`. Pass five lines in order: "More settings on the start screen", "Controller layout", "Tap", "Set in env.txt", and "Take Screenshot". For a packaged IPA, join the labels with literal `\n` in the app's `dm/env.txt` so the variable takes one line. A missing or blank label (including older four-line payloads) keeps its English text without shifting later labels.
 
 ## Session events
 

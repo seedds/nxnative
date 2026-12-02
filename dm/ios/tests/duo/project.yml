@@ -23,6 +23,9 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: Metal.framework
       - sdk: AVFAudio.framework
+      - sdk: Photos.framework
+      - sdk: ImageIO.framework
+      - sdk: UniformTypeIdentifiers.framework
     info:
       path: Info.plist
       properties:

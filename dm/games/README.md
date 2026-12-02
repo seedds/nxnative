@@ -92,6 +92,7 @@ One row per profile. Entries marked provisional have a successful Mac playtest. 
 | [Bluey: The Videogame](01008C2019598000/README.md) | `01008C2019598000` | 1.0.13 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
 | [Boomerang Fu](010081A00EE62000/README.md) | `010081A00EE62000` | 1.3.7 | 18.3.5 | Unity 2022.3.54f1 IL2CPP, FMOD | NVN | — |
 | [Borderlands: Game of the Year Edition](010064800F66A000/README.md) | `010064800F66A000` | 1.0.2 | 9.3.0 | Unreal Engine 3 (package version 595), FMOD | NVN | 60 fps target |
+| [BOXBOY! + BOXGIRL!](010018300D006000/README.md) | `010018300D006000` | 1.0.1 (provisional Mac profile) | 6.4.2 | Unity 2017.4.16f1 IL2CPP, FMOD | NVN | — |
 | [Brain Memory Training Academy](0100F5D01DA3A000/README.md) | `0100F5D01DA3A000` | 1.0.0 (base) | 16.2.4 | Unity 2022.3.5f1 IL2CPP | NVN | — |
 | [BRAVELY DEFAULT Ⅱ](01006DC010326000/README.md) | `01006DC010326000` | 1.0.0 (base) | 10.4.0 | Unreal Engine 4.23, CRIWARE | NVN | [60 fps target](01006DC010326000/README.md#frame-rate) |
 | [Bridge Constructor Portal](010016E004796000/README.md) | `010016E004796000` | 1.1 | 8.3.2 | Unity 2019.1.14f1 IL2CPP, FMOD | NVN | — |

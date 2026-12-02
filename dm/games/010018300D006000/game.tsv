@@ -1,0 +1,35 @@
+# BOXBOY! + BOXGIRL! 1.0.1 (v65536), Nintendo SDK 6.4.2, Unity 2017.4.16f1 IL2CPP, FMOD and NVN.
+# This profile keeps the survey values tested on the Mac. See README.md for the playtest.
+
+# ---- Identity ----
+title_id	010018300D006000
+program_id	010018300D006000
+
+# ---- App ----
+name	BOXBOY! + BOXGIRL!
+ipa	BoxboyBoxgirl.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=ce2d875565895b4ba607a73d9c32b878	subsdk0=16577266bb9797abf6029f85025f6d35	sdk=184751379007f9c50fc96ba4d26a5dca
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/sound/bgm
+zip_store	.dat:.ress:.metallib
+
+# ---- Memory ----
+# 3328 MiB heap region for the observed guest heap request.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	BOXBOY! + BOXGIRL! shaders

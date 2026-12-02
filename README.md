@@ -14,11 +14,13 @@ The full [tested games table](dm/games/README.md#games) includes original Switch
 
 These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup` file or a dump folder](#switch-2-games):
 
+- [Cyberpunk 2077](dm/games/0400DDB020648000/README.md)
 - [Donkey Kong Bananza](dm/games/040074A01BF12000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)
+- [Kirby and the Forgotten Land – Nintendo Switch 2 Edition + Star-Crossed World](dm/games/04004D300C5AE001/README.md)
 - [Mario Kart World](dm/games/0400C3F00006E000/README.md)
 - [Mario Tennis Fever](dm/games/0400D4201C6EA000/README.md)
 - [Nintendo Switch 2 Welcome Tour](dm/games/040057C02159A000/README.md) — Area A tested; exhibits need further testing
@@ -30,6 +32,9 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [Star Fox](dm/games/0400E88025B1A000/README.md)
 - [Super Mario Bros. Wonder – Nintendo Switch 2 Edition + Meetup in Bellabel Park](dm/games/040015100B514001/README.md)
 - [The Legend of Zelda: Ocarina of Time](dm/games/0400486024DEC000/README.md)
+- [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
+- [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
+- [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
 - [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 
 ## Community front ends

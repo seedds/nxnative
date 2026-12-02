@@ -102,7 +102,7 @@ static void fixture(int i) {
     snprintf(m->name, sizeof m->name, "test%d", i);
     memcpy(im->names, "\0shared\0late\0absent\0", 20);
     m->symtab = im->sym; m->strtab = im->names; m->nsym = 4; m->dyn = im->dyn;
-    im->sym[1] = (Elf64_Sym){.st_name = 1, .st_info = 1 << 4, .st_shndx = i ? 1 : 0, .st_value = offsetof(image, value)};
+    im->sym[1] = (Elf64_Sym){.st_name = 1, .st_info = STB_GLOBAL << 4, .st_shndx = i ? 1 : 0, .st_value = offsetof(image, value)};
     im->sym[2] = (Elf64_Sym){.st_name = 8, .st_info = STB_WEAK << 4, .st_shndx = i == 1 ? 1 : 0, .st_value = offsetof(image, value)};
     im->sym[3] = (Elf64_Sym){.st_name = 13, .st_info = STB_WEAK << 4};
     im->dyn[0] = (Elf64_Dyn){.d_tag = DT_RELA, .d_un.d_ptr = offsetof(image, rel)};
@@ -119,9 +119,24 @@ static void fixture(int i) {
 static void load(int i) { assert(h_ro_LoadModule(&handles[i - 1], raw[i - 1], NULL, 32, 1) == 0); }
 static void unload(int i) { h_ro_UnloadModule(&handles[i - 1]); assert(!g_mod[i].loaded); }
 
+static void rtld_manual_lookup(void) {
+    const char names[] = "\0_ZN2nn2ro6detail36g_pLookupGlobalManualFunctionPointerE";
+    const Elf64_Sym syms[] = {{0}, {.st_name = 1, .st_info = STB_GLOBAL << 4, .st_shndx = 1}};
+    void **first = NULL, **second = NULL;
+    module_t m = {.base = (uint8_t *)&first, .key_page_off = sizeof first, .symtab = syms, .strtab = names, .nsym = 2};
+    init_rtld_manual_lookup(&m);
+    m.base = (uint8_t *)&second;
+    init_rtld_manual_lookup(&m);
+    assert(first && first == second && !*first);
+    *first = &m;
+    assert(*second == &m);
+    *first = NULL;
+}
+
 int main(void) {
     fps_40();
     alias_cuts();
+    rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);
     fputs("# NRO manifest\n\nrefused 00 128\n", manifest);
     for (int i = 0; i < 1432; i++) fprintf(manifest, "nro%d 00 128\n", i);
@@ -157,6 +172,18 @@ int main(void) {
     assert(lookup_at_base(&found, nro_base + 1, "shared") == 0xa16 && found == first);
     assert(lookup_at_base(&found, main_base, "shared") == 0xa16 && found == first);
     assert((uint64_t)guest_sym("shared") == second);
+    uintptr_t next = 0;
+    assert(ro_lookup_next(&next, "shared", images[0].slots) == 0 && next == second);
+    assert(ro_lookup_next(&next, "shared", images[2].slots) == 0 && next == first);
+    assert(ro_lookup_next(&next, "shared", images[1].slots) == RO_SYMBOL_NOT_FOUND && next == first);
+    assert(ro_lookup_next(&next, "shared", &missing) == RO_SYMBOL_NOT_FOUND && next == first);
+    images[2].sym[1].st_info = STB_LOCAL << 4;
+    assert(ro_lookup_next(&next, "shared", images[0].slots) == 0 && next == first);
+    Elf64_Sym absent = images[2].sym[3];
+    images[2].sym[3] = images[2].sym[1]; images[2].sym[3].st_info = STB_GLOBAL << 4;
+    assert(ro_lookup_next(&next, "shared", images[0].slots) == 0 && next == second);
+    images[2].sym[3] = absent;
+    images[2].sym[1].st_info = STB_GLOBAL << 4;
     assert(images[0].slots[0] == second + 8 && images[1].slots[0] == second + 8);
     assert(images[0].slots[1] == first && images[2].slots[1] == first);
     assert(images[0].slots[2] == 0);
@@ -190,6 +217,20 @@ int main(void) {
     assert(nro_find(g_mod[last].sha256) == &g_mod[last]);
     assert((uint64_t)guest_sym("shared") == second && images[0].slots[0] == second + 8);
     h_ro_UnloadModule(&handles[1]); assert(!g_mod[last].loaded && !guest_sym("shared"));
+
+    // Online SDK NROs (e.g. Epic Online Services exporting EOS_Platform_Create) load like any other registered NRO.
+    {
+        const char eos_names[] = "\0shared\0late\0EOS_Platform_Create\0";
+        Elf64_Sym eos_syms[4]; memcpy(eos_syms, images[1].sym, sizeof eos_syms);
+        eos_syms[3] = (Elf64_Sym){.st_name = 13, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = offsetof(image, value)};
+        module_t *eos = &g_mod[1];
+        const Elf64_Sym *saved_sym = eos->symtab; const char *saved_str = eos->strtab; uint32_t saved_nsym = eos->nsym;
+        eos->symtab = eos_syms; eos->strtab = eos_names; eos->nsym = 4; free(eos->symh); build_symhash(eos);
+        assert(h_ro_LoadModule(&handles[0], raw[0], NULL, 32, 1) == 0 && eos->loaded);
+        assert((uint64_t)guest_sym("EOS_Platform_Create") == (uint64_t)&images[1].value);
+        unload(1);
+        eos->symtab = saved_sym; eos->strtab = saved_str; eos->nsym = saved_nsym; free(eos->symh); build_symhash(eos);
+    }
 
     memcpy(g_refused[0], g_mod[1].sha256, 32); g_nrefused = 1;
     uint8_t nrr[0x380] = {0}; memcpy(nrr, "NRR0", 4); *(uint32_t *)(nrr + 0x340) = 0x350; *(uint32_t *)(nrr + 0x344) = 1;

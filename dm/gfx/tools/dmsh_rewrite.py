@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), first stores and shared-memory stores (first_store, shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -110,18 +110,40 @@ FLOAT_ADD = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=
 # Same loop on a storage buffer guarded by TranslationFlags.MetalStorageBounds: out of bounds, the load yields 0.0f and the swap returns 0u, so the loop exits without writing
 FLOAT_ADD_BOUND = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
                              r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond1>[^;\n]+);\n'
-                             r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=c1) \? (?P<buf1>\(\*\w+\.\w+\)\._m0)\[(?P=c1) \? (?P<idx1>[^:\n]+) : 0\] : 0u\);\n'
+                             r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=c1) \? (?P<buf1>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx1>[^:\n]+) : 0|(?P<bi1>int\((?P=c1)\)))\] : 0u\);\n'
                              r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
                              r'(?P=ind)    bool (?P<c2>_\d+) = (?P<cond2>[^;\n]+);\n'
                              r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
                              r'(?P=ind)    uint (?P<res>_\d+);\n'
                              r'(?P=ind)    if \((?P=c2)\)\n(?P=ind)    \{\n'
                              r'(?P=ind)        uint (?P<seen>_\d+);\n(?P=ind)        do\n(?P=ind)        \{\n(?P=ind)            (?P=seen) = (?P=want);\n'
-                             r'(?P=ind)        \} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)\[(?P=c2) \? (?P<idx2>[^:\n]+) : 0\], &(?P=seen), as_type<uint>\((?P=sum)\), '
+                             r'(?P=ind)        \} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), as_type<uint>\((?P=sum)\), '
                              r'memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\n'
                              r'(?P=ind)        (?P=res) = (?P=seen);\n'
                              r'(?P=ind)    \}\n(?P=ind)    else\n(?P=ind)    \{\n(?P=ind)        (?P=res) = 0u;\n(?P=ind)    \}\n'
                              r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
+# Sized storage bindings add a fallback load and compare-and-swap through the same page table.
+FLOAT_ADD_SPARSE = re.compile(
+    r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
+    r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n'
+    r'(?P=ind)    ulong (?P<a1>_\d+) = dmsh_sparse_storage_address\((?P=c1), (?P<page>[^;\n]+)\);\n'
+    r'(?P=ind)    uint (?P<load>_\d+);\n'
+    r'(?P=ind)    if \((?P=a1) != 0ul\)\s*\{\s*(?P=load) = \*\(reinterpret_cast<device uint\*>\((?P=a1)\)\);\s*\}\s*else\s*\{\s*'
+    r'(?P=load) = (?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u;\s*\}\n'
+    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=load)\);\n'
+    r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
+    r'(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n'
+    r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
+    r'(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n'
+    r'(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)'
+    r'\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
+    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*(?P=res) = 0u;\s*\}\n'
+    r'(?P=ind)    ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=c2), (?P=page)\);\n'
+    r'(?P=ind)    uint (?P<result>_\d+);\n(?P=ind)    if \((?P=a2) != 0ul\)\s*\{\s*'
+    r'uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), '
+    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = (?P=res);\s*\}\n'
+    r'(?P=ind)    uint (?P<found>_\d+) = (?P=result);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
 # Workaround for Apple's AGX3 GPU compiler defect (AIR-NT 32023.922, GitHub issue #2825): on M5 / M5 Pro (applegpu_g17g / g17s, macOS 26.x) and M5 iPad Pro / iPhone 17 (applegpu_g17g /
 # g18p, iOS 26.x), an inline atomic_fetch_add_explicit on a dispatch-uniform device atomic_float* hoists @llvm.agx3.disable.smashing.float into agc.main.constant_program, where GlobalISel
 # aborts MTLCompilerService with "cannot select". Calling atomic_fetch_add_explicit through a noinline leaf helper keeps the intrinsic out of the constant program while keeping hardware float atomics.
@@ -133,10 +155,24 @@ def float_add_msl(msl):
     out = FLOAT_ADD.sub(lambda m: m.group(0) if m.group('addr') != m.group('addr2') else
                         f"{m.group('ind')}dm_atomic_add_f32((device atomic_float*)&{m.group('addr')}, {m.group('val') or m.group('valp')});\n"
                         f"{m.group('ind')}bool {m.group('again')} = false;\n", msl)
-    out = FLOAT_ADD_BOUND.sub(lambda m: m.group(0) if (m.group('cond1') != m.group('cond2') or m.group('buf1') != m.group('buf2') or m.group('idx1') != m.group('idx2')) else
-                              f"{m.group('ind')}if ({m.group('cond1')})\n{m.group('ind')}{{\n"
-                              f"{m.group('ind')}    dm_atomic_add_f32((device atomic_float*)&{m.group('buf1')}[{m.group('idx1')}], {m.group('val') or m.group('valp')});\n"
-                              f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n", out)
+    def bound_sub(m):
+        idx1 = '1' if m.group('bi1') else m.group('idx1')
+        idx2 = '1' if m.group('bi2') else m.group('idx2')
+        if m.group('cond1') != m.group('cond2') or m.group('buf1') != m.group('buf2') or idx1 != idx2:
+            return m.group(0)
+        return (f"{m.group('ind')}if ({m.group('cond1')})\n{m.group('ind')}{{\n"
+                f"{m.group('ind')}    dm_atomic_add_f32((device atomic_float*)&{m.group('buf1')}[{idx1}], {m.group('val') or m.group('valp')});\n"
+                f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n")
+    out = FLOAT_ADD_BOUND.sub(bound_sub, out)
+    def sparse_sub(m):
+        idx = '1' if m['bi'] else m['idx']
+        if idx != ('1' if m['bi2'] else m['idx2']): return m[0]
+        i, v = m['ind'], m['val'] or m['valp']
+        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{m['buf']}[{idx}], {v});\n{i}}}\n"
+                f"{i}else\n{i}{{\n{i}    ulong {m['a1']} = dmsh_sparse_storage_address(false, {m['page']});\n"
+                f"{i}    if ({m['a1']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a1']}), {v});\n{i}}}\n"
+                f"{i}bool {m['again']} = false;\n")
+    if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)
     if out == msl or '#define DM_ATOMIC_ADD_F32' in out: return out
     head = re.search(r'^using namespace metal;\n', out, re.M)
     if not head: raise ValueError('float_add_msl: no "using namespace metal;" to put dm_atomic_add_f32 after')
@@ -275,24 +311,44 @@ def uniform_tests(msl):
 # call's A loads none (FlagAReuse), C = 0 is a multiply (FlagCZero), and A an LDSM read is loaded from shared memory where it read it (FlagADirect: row 0 of matrix i at lane 0's
 # row address + offset i, rows stride bytes apart, transposed for .MT88), which leaves the LDSM's own per-lane code unused. That needs the caller's shared memory array: the
 # one threadgroup array the calling functions declare besides the scratch, passed as one more argument; with no such array FlagADirect is ignored and A goes through the block.
+# Where the LDSM's rows are not strided (agl's NDSR reads their addresses from a table), FlagAGather: each lane copies the 16-byte row whose address it holds into the block,
+# where A's register holding that matrix lies, which also leaves the LDSM's per-lane code (four shuffles) unused; on an M4 Pro a chain of such HMMAs took 3.1 ns an HMMA and
+# SIMD-group against 6.0, with the same bits (the same array; ignored without it). A that is the D of two earlier calls (a network's next layer, FlagAFromD) is taken from
+# the keep slots (dk, 24 pairs) those calls left their D in (FlagDKeep), with no trip through the block; a D used only that way is not written to the registers (FlagDKeepOnly).
+# B that is MOVM.MT88 of two registers (FlagBMovm: a layer's activations, transposed for the next) is those registers stored where B goes and loaded without the transpose:
+# the same matrix, and the MOVM's per-lane code (two shuffles a lane) goes unused.
 # On the NDVE networks of Ocarina of Time's movies (14 dispatches a frame) the frame's compute went from 26.7 to 18.9 ms on an M4 (8 GPU cores)
 # (shaders.md, HMMA chains keep their matrices in the SIMD-group)
 HMMA_BODY = '''{
     threadgroup uint* s = &%(scr)s[uint(%(blk)s)];
     threadgroup half* h = (threadgroup half*)s;
-    const int f = int(%(fl)s), k = (f >> 8) * 2;
-    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s;
+    const int f = int(%(fl)s), k = ((f >> 8) & 7) * 2, xs = ((f >> 12) & 31) * 2, ys = ((f >> 17) & 31) * 2, ks = ((f >> 22) & 31) * 2;
+    const bool areuse = f & 1, cslot = f & 2, dslot = f & 4, czero = f & 8, adirect = %(adirect)s, agather = %(agather)s, afromd = f & 128, dkeep = f & 2048, donly = f & (1 << 27), bmovm = f & (1 << 28);
     const bool btake = bmode >= 0 && (bmode & 1), bfill = bmode >= 0 && !(bmode & 1); const int bk = (bmode >> 1) * 2;
     uint g = uint(%(lane)s) >> 2, t = uint(%(lane)s) & 3;
-    if (!areuse && !adirect) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
-    if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
+    if (!areuse && agather) {
+        // The row of LDSM matrix lane / 8 whose address this lane holds, 16 bytes, to where A's register that holds that matrix lies (q: A0..A3, rows 8 (q & 1), words 4 (q >> 1))
+        const int m = int(uint(%(lane)s) >> 3), r = int(uint(%(lane)s) & 7);
+        const int q = int(%(ao0)s) == m ? 0 : int(%(ao1)s) == m ? 1 : int(%(ao2)s) == m ? 2 : 3;
+        threadgroup uint* src = %(shm_words)s + (uint(%(aaddr)s) >> 2); threadgroup uint* dst = s + (r + 8 * (q & 1)) * 8 + 4 * (q >> 1);
+        const uint w0 = src[0], w1 = src[1], w2 = src[2], w3 = src[3];
+        dst[0] = w0; dst[1] = w1; dst[2] = w2; dst[3] = w3;
+    } else if (!areuse && !adirect && !afromd) { s[g * 8 + t] = uint(%(a0)s); s[(g + 8) * 8 + t] = uint(%(a1)s); s[g * 8 + 4 + t] = uint(%(a2)s); s[(g + 8) * 8 + 4 + t] = uint(%(a3)s); }
+    if (!btake && bmovm) { s[128 + g * 8 + t] = uint(%(bx0)s); s[128 + g * 8 + 4 + t] = uint(%(bx1)s); }   // B = the matrices before MOVM.MT88 as they lie (loaded untransposed below)
+    else if (!btake) { s[128 + g * 8 + t] = uint(%(b0)s); s[128 + g * 8 + 4 + t] = uint(%(b1)s); }
     if (!cslot && !czero) { s[192 + g * 4 + t] = uint(%(acc0)s); s[192 + (g + 8) * 4 + t] = uint(%(acc1)s); }
-    if (!btake || (!areuse && !adirect) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
+    if (!btake || (!areuse && !adirect && !afromd) || (!cslot && !czero)) simdgroup_barrier(mem_flags::mem_threadgroup);
     if (!areuse && adirect) {
         threadgroup half* x = %(shm_base)s + (int(simd_broadcast(uint(%(aaddr)s), ushort(0))) >> 1);
         const ulong st = ulong(uint(%(astr)s) >> 1); const bool tr = f & 32;
         simdgroup_load(am[0], x + (int(%(ao0)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[1], x + (int(%(ao2)s) >> 1), st, ulong2(0, 0), tr);
         simdgroup_load(am[2], x + (int(%(ao1)s) >> 1), st, ulong2(0, 0), tr); simdgroup_load(am[3], x + (int(%(ao3)s) >> 1), st, ulong2(0, 0), tr);
+    } else if (!areuse && afromd) {   // A's rows 0-15 at k 0-7 are call x's D, at k 8-15 call y's
+        am[0] = dk[xs]; am[2] = dk[xs + 1]; am[1] = dk[ys]; am[3] = dk[ys + 1];
+    } else if (!areuse && agather) {   // each 8 x 8 block holds an LDSM matrix as it lies in memory: transposed for .MT88
+        const bool tr = f & 32;
+        simdgroup_load(am[0], h, 16, ulong2(0, 0), tr); simdgroup_load(am[1], h + 8, 16, ulong2(0, 0), tr);
+        simdgroup_load(am[2], h + 128, 16, ulong2(0, 0), tr); simdgroup_load(am[3], h + 136, 16, ulong2(0, 0), tr);
     } else if (!areuse) {
         simdgroup_load(am[0], h, 16, ulong2(0, 0)); simdgroup_load(am[1], h, 16, ulong2(8, 0)); simdgroup_load(am[2], h, 16, ulong2(0, 8)); simdgroup_load(am[3], h, 16, ulong2(8, 8));
     }
@@ -308,7 +364,7 @@ HMMA_BODY = '''{
     simdgroup_half8x8 b0, b1, c0, c1;
     simdgroup_float8x8 f0, f1;
     if (btake) { b0 = bm[bk]; b1 = bm[bk + 1]; }
-    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), true); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), true); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
+    else { simdgroup_load(b0, h + 256, 16, ulong2(0, 0), !bmovm); simdgroup_load(b1, h + 256, 16, ulong2(8, 0), !bmovm); if (bfill) { bm[bk] = b0; bm[bk + 1] = b1; } }
     if (czero) { c0 = make_filled_simdgroup_matrix<half, 8, 8>(0.0h); c1 = c0; }
     else if (cslot) { c0 = acc[k]; c1 = acc[k + 1]; }
     else { simdgroup_load(c0, h + 384, 8, ulong2(0, 0)); simdgroup_load(c1, h + 384, 8, ulong2(0, 8)); }
@@ -317,6 +373,8 @@ HMMA_BODY = '''{
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
     for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
     if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
+    if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
+    if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     simdgroup_store(c0, h + 384, 8, ulong2(0, 0)); simdgroup_store(c1, h + 384, 8, ulong2(0, 8));
     simdgroup_barrier(mem_flags::mem_threadgroup);
     uint d0 = s[192 + g * 4 + t], d1 = s[192 + (g + 8) * 4 + t];
@@ -325,7 +383,7 @@ HMMA_BODY = '''{
     return as_type<%(rt)s>(d0);
 }'''
 
-HMMA_ARGS = ['lane', 'blk', 'a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'acc0', 'acc1', 'fl', 'aaddr', 'ao0', 'ao1', 'ao2', 'ao3', 'astr', 'd1']
+HMMA_ARGS = ['lane', 'blk', 'a0', 'a1', 'a2', 'a3', 'b0', 'b1', 'acc0', 'acc1', 'fl', 'aaddr', 'ao0', 'ao1', 'ao2', 'ao3', 'astr', 'bx0', 'bx1', 'd1']
 
 HMMA_CALL = re.compile(r'\bdmsh_hmma16816_f16\(([^()]*)\)')
 
@@ -575,13 +633,14 @@ def hmma_msl(msl):
     for open_at in callers:
         modes.update(hmma_bslots(msl, open_at, ends[open_at], [(c, split_params(c.group(1))) for c, o in calls if o == open_at], writers))
     nb = max([2] + [(v // 2 + 1) * 2 for v in modes.values()])
-    extra = (', thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[%d], const int bmode' % nb
+    extra = (', thread simdgroup_half8x8 (&acc)[16], thread simdgroup_half8x8 (&am)[4], thread simdgroup_half8x8 (&bm)[%d], thread simdgroup_half8x8 (&dk)[48], const int bmode' % nb
              + (', threadgroup %s& dm_shm' % next(iter(shared))[0] if direct else ''))
-    v.update(adirect='(f & 16) != 0' if direct else 'false', shm_base='(threadgroup half*)&dm_shm[0]' if direct else '(threadgroup half*)nullptr')
+    v.update(adirect='(f & 16) != 0' if direct else 'false', agather='(f & 64) != 0' if direct else 'false',
+             shm_base='(threadgroup half*)&dm_shm[0]' if direct else '(threadgroup half*)nullptr', shm_words='(threadgroup uint*)&dm_shm[0]' if direct else '(threadgroup uint*)nullptr')
     # Edits of the original text, applied from its end: the helper itself, each call's added arguments (the caller's matrices and shared memory), each caller's matrices
     edits = [(m.start(), body_end + 1, '\n%s dmsh_hmma16816_f16(%s%s)\n%s' % (m.group(1), m.group(2), extra, HMMA_BODY % v))]   # spirv-cross has it inlined (always_inline, the line before)
-    edits += [(c.end() - 1, c.end() - 1, ', dm_acc, dm_am, dm_bm, %d' % modes.get(c.start(), -1) + (', ' + callers[open_at][1] if direct else '')) for c, open_at in calls]
-    edits += [(open_at + 2, open_at + 2, '    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[%d];\n' % nb) for open_at in callers]
+    edits += [(c.end() - 1, c.end() - 1, ', dm_acc, dm_am, dm_bm, dm_dk, %d' % modes.get(c.start(), -1) + (', ' + callers[open_at][1] if direct else '')) for c, open_at in calls]
+    edits += [(open_at + 2, open_at + 2, '    simdgroup_half8x8 dm_acc[16], dm_am[4], dm_bm[%d], dm_dk[48];\n' % nb) for open_at in callers]
     for a, b, text in sorted(edits, key=lambda e: e[0], reverse=True):
         msl = msl[:a] + text + msl[b:]
     return msl
@@ -613,23 +672,44 @@ def first_store(msl, local):
         if not m or 1 << int(m.group(7)) != local[1] or 1 << int(m.group(12)) != local[0]: return msl, []
         guard = r'!' + re.escape(m.group(20)) if m.group(20) else re.escape(m.group(19))
     held = re.compile(r'int (\w+) = \w+;\s*if \(%s\)\s*\{\s*\1 = (\d+);\s*\}\s*int (\w+) = \1;\s*' % guard)   # a local that holds a constant in the first invocation
-    # A plain store, or one guarded by TranslationFlags.MetalStorageBounds (c[27] length table): both hoist to the host's pre-dispatch write
-    s_plain = r'\(\*\w+\.\w+\)\._m0\[\d+\] = (?:\d+u|uint\(\w+\));\s*'
-    s_bound = r'bool \w+ = [^;{}]+ < \(\*\w+\.\w+\)\._m0\[\d+\]\.[xyzw];\s*if \(\w+\)\s*\{\s*\(\*\w+\.\w+\)\._m0\[(?:\w+ \? \d+ : 0|\d+)\] = (?:\d+u|uint\(\w+\));\s*\}\s*'
-    block = re.compile(r'if \(%s\)\s*\{\s*((?:(?:%s|%s))+)\}\s*' % (guard, s_plain, s_bound))
+    # A plain store, or one guarded by TranslationFlags.MetalStorageBounds (c[27] length table): both hoist to the host's pre-dispatch write.
+    # For constant word 1, SPIRV-Cross simplifies OpSelect(c, 1, 0) to int(c); tying c to the bounds-check bool guarantees int(c) == 1 inside if (c).
+    s_plain = r'\(\*\w+\.(?P<pn>\w+)\)\._m0\[(?P<pw>\d+)\] = (?P<pv>\d+u|uint\(\w+\));\s*'
+    s_bound = (r'bool (?P<c>\w+) = [^;{}]+ < \(\*\w+\.\w+\)\._m0\[\d+\]\.[xyzw];\s*'
+               r'if \((?P=c)\)\s*\{\s*\(\*\w+\.(?P<bn>\w+)\)\._m0\[(?:(?P=c) \? (?P<bw>\d+) : 0|(?P<bi>int\((?P=c)\))|(?P<bd>\d+))\] = (?P<bv>\d+u|uint\(\w+\));\s*\}\s*')
+    stmt = re.compile(f'(?:{s_plain}|{s_bound})')
+    block_head = re.compile(r'if \(%s\)\s*\{\s*' % guard)
+    block_tail = re.compile(r'\}\s*')
     plain = re.compile(r'int \w+ = [^;{}]*;\s*')   # arithmetic the compiler left between them
     at, out, stores, values = m.end(), msl[:m.end()], [], {}
     while True:
         h = held.match(msl, at)
         if h: values[h.group(3)] = int(h.group(2)); out += msl[at:h.end()]; at = h.end(); continue
-        b = block.match(msl, at)
-        if b:
-            for m2 in re.finditer(r'\(\*\w+\.(\w+)\)\._m0\[(?:\w+ \? (\d+) : 0|(\d+))\] = (\d+u|uint\(\w+\));', b.group(1)):
-                n, w, v = m2.group(1), int(m2.group(2) or m2.group(3)), m2.group(4)
-                if v.endswith('u'): stores.append((n, w, int(v[:-1])))
-                elif v[5:-1] in values: stores.append((n, w, values[v[5:-1]]))
+        bh = block_head.match(msl, at)
+        if bh:
+            pos, bstores = bh.end(), []
+            while True:
+                sm = stmt.match(msl, pos)
+                if not sm: break
+                n = sm.group('pn') or sm.group('bn')
+                w = 1 if sm.group('bi') else int(sm.group('pw') or sm.group('bw') or sm.group('bd'))
+                v = sm.group('pv') or sm.group('bv')
+                if v.endswith('u'): bstores.append((n, w, int(v[:-1])))
+                elif v[5:-1] in values: bstores.append((n, w, values[v[5:-1]]))
                 else: return msl, []
-            at = b.end(); continue
+                pos = sm.end()
+                # The sparse branch is the same store through a later page. The host's pre-dispatch fill already resolves the final address.
+                if sm.group('c') and (slot := re.fullmatch(r'cp_s(\d+)', n)):
+                    row = abi.SBLEN_SLOTS // 2 + int(slot[1])
+                    sparse = re.compile(
+                        r'ulong (?P<addr>_\d+) = dmsh_sparse_storage_address\(%s, uint\(%d\), \(\*spvDescriptorSet0\.cp_c%d\)\._m0\[%d\]\);\s*'
+                        r'if \((?P=addr) != 0ul\)\s*\{\s*\*\(reinterpret_cast<device uint\*>\((?P=addr)\)\) = %s;\s*\}\s*'
+                        r'(?:else\s*\{\s*\}\s*)?' % (sm.group('c'), w, abi.SBLEN_BANK, row, re.escape(v)))
+                    if fallback := sparse.match(msl, pos): pos = fallback.end()
+            bt = block_tail.match(msl, pos)
+            if bstores and bt:
+                stores.extend(bstores); at = bt.end(); continue
+            return msl, []
         p = plain.match(msl, at)
         if not p or held.match(msl, p.start()): break
         out += msl[at:p.end()]; at = p.end()
@@ -949,6 +1029,12 @@ def frag_z_snap(msl):
 # (0.2607843279838562): exactly 66.5 once multiplied in float32, so 66 on the Switch, but 66.5000036 exactly, so 67 on the Mac, whose bit 0 sends the lighting to an ambient
 # the G-buffer leaves black. Here the colour becomes rint(float32(saturate(c) * scale)) / scale, which Apple's conversion stores as that integer. Only where the stored value is the
 # conversion of the shader's colour: blending off, MIN or MAX (they pick one of two stored values) or a logic operation; a blended sum is rounded after the blend, which a shader cannot reach.
+# A 16-bit float target (ROUND_F16) takes the float converted toward zero: NVIDIA's colour unit converts a float into a narrower float that way (Direct3D's conversion rule, which the
+# hardware implements for every API). macOS M4 Pro / M5 Pro do the same, while iPad Pro M4 / iPhone 17 Pro Max round to nearest even, half an ulp either way. Super Mario Bros. Wonder
+# draws the player behind the course's back layer with its own linear depth in an RG16F target, and later compares that half against the scene's linear depth plus 1e-5 (a fraction of
+# the half ulp at that depth): where the nearest-even half lay above the float, the player showed as the silhouette colour. Here the float is truncated by its bits to what a half holds:
+# the top 10 mantissa bits in the normal range, fewer below it (the half denormal grid), a signed zero below that grid, the largest finite half for an overflow (the conversion rule
+# clamps), NaN and Inf kept; the result is a half's exact value, which Apple's conversion stores as it is.
 BLEND_ZERO = '''struct dm_blend_state { uint zero; uint round; };   // see dmsh_rewrite.py blend_zero
 static inline __attribute__((always_inline)) float4 dm_bz(float4 c, uint m)
 {
@@ -960,6 +1046,13 @@ static inline __attribute__((always_inline)) float4 dm_rop(float4 c, uint m)
 {
     m &= %du;
     if (m == 0u) return c;
+    if (m == %du) {   // a 16-bit float target: the float truncated to a half's bits (toward zero), by the float32 exponent e
+        uint4 u = as_type<uint4>(c), e = (u >> 23u) & 0xffu, sg = u & 0x80000000u;
+        uint4 t = u & ~((uint4(1u) << (126u - clamp(e, 103u, 113u))) - 1u);   // 10 mantissa bits from e = 113 (2^-14, the smallest normal half), one fewer per exponent below
+        t = select(t, sg, e < 103u);   // below the half denormal grid (2^-24): a signed zero
+        t = select(t, sg | 0x477fe000u, e > 142u);   // past 65504: the largest finite half
+        return as_type<float4>(select(t, u, e == 255u));   // NaN and Inf as they are
+    }
     float4 s = m == %du ? float4(255.0f) : (m == %du ? float4(65535.0f) : float4(1023.0f, 1023.0f, 1023.0f, 3.0f));
     return rint(precise::clamp(c, 0.0f, 1.0f) * s) / s;   // precise: NaN goes to 0, as both store it; the product is float32's, rint rounds it to nearest even
 }
@@ -972,6 +1065,165 @@ static inline __attribute__((always_inline)) void dm_blend0(thread main0_out& dm
 %s}
 '''
 BLEND_ZERO_PARAM = f'constant dm_blend_state& dm_blend [[buffer({abi.BLEND_BUFFER})]]'
+
+
+# A discarded path writes no outputs. Maxwell's KIL marks a fragment discarded without ending the program; games follow it with a branch to the end (EXIT), and the translator
+# writes that as `if (c) { discard_fragment(); }` followed later by `if (c) { out.<member> = ...; return out; }` (or an unconditional `discard_fragment(); ... return out;`),
+# onto which blend_zero also inserts `dm_blend0(out, dm_blend);`. Nothing a discarded fragment returns is ever written, yet on an M2 Pro (applegpu_g14s, macOS 27.2) Mario + Rabbids
+# Sparks of Hope's wet-ground box decal (5a384a75f082fbf0, three such box tests) painted blocks of green and black around its box at -O1 (0/12 at -O0 and 0/12 once the discarded
+# returns drop their output writes and blend guard, while --force-zero-initialized-variables, safe math and dropping dm_blend0 alone still corrupted 7-9/12: docs/reference/shaders.md,
+# A discarded path that writes its outputs). We track lexical block dominance across main0's body with a scope stack: an immutable-bool `if (c) { discard_fragment(); }` marks `c`
+# discarded for the remainder of its enclosing block (and nested blocks, reset at switch case/default labels), and an unconditional `discard_fragment();` marks the remainder of its
+# block discarded. Immediately before `return out;` in any discarded block, contiguous preceding pure `out.<member> = ...;` assignments and `dm_blend0(out, dm_blend);` calls are
+# dropped in place. Control flow is untouched in MSL so convergent ops (derivatives, implicit-LOD samples) keep their helper lanes; metal -O1 can then drop dead phis/selects and
+# fold pure intervening code into direct exits where no convergent op sits between.
+_DISCARD_COMMENT = re.compile(r'//[^\n]*|/\*.*?\*/', re.S)
+_DISCARD_COND = re.compile(r'^([ \t]*)if \((!?_\d+)\)$')
+_DISCARD_CASE = re.compile(r'^[ \t]*(?:case\b[^:]*:|default\s*:)')
+_OUT_WRITE = re.compile(r'^out\.\w+(?:\.[xyzw]{1,4})? = ([^;\n]+);$')
+_PURE_OUT_CALLS = frozenset({
+    'as_type', 'static_cast',
+    'float', 'float2', 'float3', 'float4', 'half', 'half2', 'half3', 'half4',
+    'int', 'int2', 'int3', 'int4', 'uint', 'uint2', 'uint3', 'uint4',
+    'short', 'short2', 'short3', 'short4', 'ushort', 'ushort2', 'ushort3', 'ushort4',
+    'bool', 'bool2', 'bool3', 'bool4',
+})
+
+
+def _pure_out_rhs(rhs):
+    """True when the RHS of an `out.<member> = rhs;` assignment has no side effects (no assignments, increments, or non-cast/constructor calls)."""
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', rhs): return False
+    return all(m.group(1) in _PURE_OUT_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', rhs))
+
+
+def _is_dead_output_stmt(s):
+    if s == 'dm_blend0(out, dm_blend);': return True
+    m = _OUT_WRITE.match(s)
+    return bool(m and _pure_out_rhs(m.group(1)))
+
+
+def _immutable_bools(masked_body, full_msl):
+    """Set of `_N` boolean temporaries in main0's body declared with an initializer, assigned exactly once, and never aliased by address or mutable reference."""
+    if re.search(r'\bthread\s+bool\s*[&*]', full_msl): return set()
+    decls = set(re.findall(r'\bbool\s+(_\d+)\s*=', masked_body))
+    if not decls: return set()
+    writes = collections.Counter(re.findall(r'\b(_\d+)\s*(?:[+\-*/%&|^]?=(?!=)|\+\+|--)', masked_body))
+    addr = set(re.findall(r'(?<![&\w])&\s*(_\d+)\b', masked_body))
+    return {v for v in decls if writes[v] == 1 and v not in addr}
+
+
+def _prev_nonempty_line(m_lines, idx):
+    for j in range(idx - 1, -1, -1):
+        s = m_lines[j].strip()
+        if s: return s
+    return '{'
+
+
+def _discard_outputs(body, full_msl):   # main0's body (with outer braces) → (rewritten body, count of cleaned returns)
+    masked = _DISCARD_COMMENT.sub(lambda m: re.sub(r'[^\n]', ' ', m.group(0)), body)
+    if re.search(r'\bgoto\b', masked): return body, 0
+    immut = _immutable_bools(masked, full_msl)
+    raw_lines = body.splitlines(True)
+    m_lines = masked.splitlines()
+    # Each scope frame: [killed_all, killed_conds, blk_indent, stmt_floor]
+    # stmt_floor is the earliest line index in this block that backward stripping before `return out;` may examine.
+    stack = [[False, set(), None, 0]]
+    drop, k = set(), 0
+    prev_nonempty = '{'
+    i, n = 0, len(m_lines)
+    while i < n:
+        ml = m_lines[i]
+        mlr = ml.rstrip()
+        ms = mlr.strip()
+        # 4-line `if (c)\n{\n    discard_fragment();\n}`: marks immutable `c` discarded in the current block and its descendants
+        dm = _DISCARD_COND.match(mlr)
+        if dm and i + 3 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if (m_lines[i + 1].rstrip() == ind + '{' and
+                    m_lines[i + 2].rstrip() == ind + '    discard_fragment();' and
+                    m_lines[i + 3].rstrip() == ind + '}'):
+                if cond.lstrip('!') in immut: stack[-1][1].add(cond)
+                stack[-1][3] = i + 4
+                prev_nonempty = '}'
+                i += 4
+                continue
+        # 2-line `if (c)\n{`: if `c` is already discarded in this scope, the entire `if` block is discarded
+        if dm and i + 1 < n:
+            ind, cond = dm.group(1), dm.group(2)
+            if m_lines[i + 1].rstrip() == ind + '{':
+                killed = stack[-1][0] or (cond in stack[-1][1])
+                stack.append([killed, set(stack[-1][1]), ind + '    ', i + 2])
+                prev_nonempty = '{'
+                i += 2
+                continue
+        # Switch case/default label can be entered without passing earlier cases: reset current block's kill state to its parent
+        if _DISCARD_CASE.match(mlr) and len(stack) >= 2:
+            parent = stack[-2]
+            stack[-1][0], stack[-1][1], stack[-1][2], stack[-1][3] = parent[0], set(parent[1]), None, i + 1
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Unconditional `discard_fragment();` directly in the current block (not under an unbraced if/else/loop)
+        if ms == 'discard_fragment();' and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][2] is None or cur_ind == stack[-1][2]:
+                stack[-1][0] = True
+                stack[-1][3] = i + 1
+                prev_nonempty = ms
+                i += 1
+                continue
+        # `return out;` in a discarded block: drop immediately preceding pure `out.<member> = ...;` and `dm_blend0(out, dm_blend);` lines
+        if ms == 'return out;' and stack[-1][0] and prev_nonempty[-1] in ';{}:':
+            cur_ind = ml[:len(ml) - len(ml.lstrip(' \t'))]
+            if stack[-1][2] is None or cur_ind == stack[-1][2]:
+                j, stripped = i - 1, []
+                while j >= stack[-1][3]:
+                    jm = m_lines[j]
+                    js = jm.strip()
+                    if not js: break
+                    j_ind = jm[:len(jm) - len(jm.lstrip(' \t'))]
+                    if j_ind != cur_ind or '/*' in raw_lines[j] or '*/' in raw_lines[j] or not _is_dead_output_stmt(js): break
+                    if _prev_nonempty_line(m_lines, j)[-1] not in ';{}:': break   # never strip the single-statement body of an unbraced if/else/loop
+                    stripped.append(j)
+                    j -= 1
+                if stripped:
+                    drop.update(stripped)
+                    k += 1
+            stack[-1][3] = i + 1
+            prev_nonempty = ms
+            i += 1
+            continue
+        # Track all other braces on the line; fail closed on unbalanced braces
+        if '{' in ml or '}' in ml:
+            for ch in ml:
+                if ch == '{':
+                    blk_ind = (ml[:len(ml) - len(ml.lstrip(' \t'))] + '    ') if ms == '{' else None
+                    stack.append([stack[-1][0], set(stack[-1][1]), blk_ind, i + 1])
+                elif ch == '}':
+                    if len(stack) == 1: return body, 0
+                    stack.pop()
+                    stack[-1][3] = i + 1
+        elif ms and stack[-1][2] is None:
+            stack[-1][2] = ml[:len(ml) - len(ml.lstrip(' \t'))]
+        if ms: prev_nonempty = ms
+        i += 1
+    if len(stack) != 1 or not k: return body, 0
+    return ''.join(ln for idx, ln in enumerate(raw_lines) if idx not in drop), k
+
+
+def discard_outputs(msl):
+    """→ (msl whose returns on already-discarded paths drop dead output writes and blend guards, the number of returns cleaned).
+    Tracks lexical block dominance across main0: `if (c) { discard_fragment(); }` (immutable bool `c`) marks `c` discarded for the
+    rest of its block (and nested blocks, reset at switch `case:`/`default:`), and an unconditional `discard_fragment();` marks
+    the rest of its block discarded. Contiguous pure `out.<member> = ...;` writes and `dm_blend0(out, dm_blend);` calls directly
+    before `return out;` in any discarded block are dropped in place without moving control flow. Unchanged (0) when main0 has no
+    `discard_fragment();`, does not return `main0_out`, has its body shared already, uses `goto`, or has unbalanced braces."""
+    if 'discard_fragment();' not in msl or dmsh_side.body(msl): return msl, 0
+    try: e = dmsh_side.entry(msl, 'main0')
+    except ValueError: return msl, 0
+    if not e or e['ret'] != 'main0_out': return msl, 0
+    body, k = _discard_outputs(msl[e['head']:e['end']], msl)
+    return (msl[:e['head']] + body + msl[e['end']:], k) if k else (msl, 0)
 
 
 def blend_zero(msl):
@@ -988,6 +1240,6 @@ def blend_zero(msl):
     body, k = re.subn(r'^([ \t]*)return out;$', lambda m: f'{m.group(1)}dm_blend0(out, dm_blend);\n{m.group(1)}return out;', body, flags=re.M)
     if not k or k != n: return msl, 0
     bits, rb = abi.BLEND_ZERO_BITS, abi.BLEND_ROUND_BITS
-    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
+    helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k

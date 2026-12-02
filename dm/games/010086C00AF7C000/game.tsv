@@ -1,0 +1,37 @@
+# Yo-kai Watch 4 PuraPura 2.2.0 (v917504), Nintendo SDK 7.3.2, NVN.
+
+# ---- Identity ----
+title_id	010086C00AF7C000
+program_id	010086C00AF7C000
+
+# ---- App ----
+name	Yo-kai Watch 4 PuraPura
+ipa	YoKaiWatch4PuraPura.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v917504	2.2.0	main=c7dab27f22acd2edfa334aeec30e5786	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v917504
+shader_versions	v917504
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data/nx/shader/shader.cpk
+zip_store	.awb:.cpk:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_groups	/data/=data
+shader_note	Yo-kai Watch 4 PuraPura shaders
+depth_mode	zero
+
+# ---- Frame rate ----
+# The engine caches the native interval at startup for its wait and present.
+fps_target	60

@@ -1,0 +1,36 @@
+# Voice of Cards: The Beasts of Burden 1.0.1 (v65536), Nintendo SDK 13.3.5, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010022D016030000
+program_id	010022D016030000
+
+# ---- App ----
+name	Voice of Cards: The Beasts of Burden
+ipa	VoiceOfCardsTheBeastsOfBurden.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=6ee7e934540c81499b0c3ecbe43bad77	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.acb:.assets:.bundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reached alias +3.59 GiB within the 4.375 GiB region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near depth to zero. The pipeline prebuild uses the same vertex entry as live draws.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Voice of Cards: The Beasts of Burden shaders

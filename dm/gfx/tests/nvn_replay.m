@@ -2,7 +2,7 @@
 // the one the live run took. Built like the gfx tests, which include nvn_mtl.m (and hle_nvn.c) in one translation unit: the replayer reaches the replay layer's own tables
 // and the host's pool / program / descriptor-pool side tables without any entry point added to them for it.
 //   make -C dm/gfx/tests GAME=<id> nvn_replay
-//   ./nvn_replay <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made]
+//   ./nvn_replay <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made] [--uses serial]
 // --repeat n: n replays, each in a fresh process; --warm n: n replays in one process, each after the one before (the replay layer keeps its state; see docs/development.md)
 // --max-pixels n: a replay whose frame differs from the live one in at most n pixels still counts as a match (the replay noise of the game's frame; default 0, bit for bit)
 // Exit status: 0 the replayed frame equals the live one (within --max-pixels), 1 it differs, 2 the capture cannot be replayed by this build (another game, record layout or shader
@@ -14,8 +14,13 @@
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
 #define g_ft g_ft_hle
+#define dm_sdk_ounce dm_sdk_ounce_hle   // hle_nvn.c's weak default (0): the replayer answers from the capture, below
+int dm_sdk_ounce_hle(void);
 #include "../nvn/hle_nvn.c"
+#undef dm_sdk_ounce
 #undef g_ft
+static int rp_ounce;   // the live run's sdk was built for the Switch 2 (NVN2): the capture's sdk_ounce
+int dm_sdk_ounce(void) { return rp_ounce; }   // read by nvn_mtl.m (NVN2 compute c0, implicit image usage, MSAA sample rows); loader.c answers it in the host
 uint64_t g_t0_ns;
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -27,7 +32,7 @@ void crash_install(void);   // host crash.c: the fault handler that also takes t
 #define RFAIL(...) do { fprintf(stderr, "[RED] nvn_replay: " __VA_ARGS__); fputc('\n', stderr); exit(2); } while (0)
 typedef struct { cap_chunk c; uint8_t *d; } chunk;
 static chunk *rp_ch; static size_t rp_nch;
-typedef struct { uint64_t old_lo, size; uint32_t kind; uint8_t *mem, *orig; } region;   // mem: the fresh mapping; orig: its bytes at capture (for --repeat)
+typedef struct { uint64_t old_lo, size; uint32_t kind, sparse; uint8_t *mem, *orig; uint64_t *h0; } region;   // mem: fresh mapping; orig: dense bytes (for --warm); h0: initial 4 KiB block hashes (for CAP_PHSH)
 static region *rp_rg; static uint32_t rp_nrg;
 static pool_t *rp_po; static uint32_t rp_npo;
 static tex_t *rp_to; static uint32_t rp_nto;
@@ -73,6 +78,18 @@ static void raw_walk(const uint8_t *seg, uint32_t len, const uint8_t **segs, con
         g_raw_write = 1; cap_rec_fields(h.op, b + o + 8, h.size, &g_raw, NULL); g_raw_write = 0;
         o += h.size; }
     free(b);
+}
+// --uses: which records name a texture serial (a copy or clear destination, a target)
+static uint64_t g_use_serial; static uint32_t g_use_hits;
+static int use_addr(void *ctx, uint64_t *field, uint64_t len, int writable) { (void)ctx; (void)field; (void)len; (void)writable; return 1; }
+static int use_obj(void *ctx, int kind, uint64_t *field, uint8_t *payload, uint32_t size);
+static const cap_ops g_use = {use_addr, use_obj};
+static int use_obj(void *ctx, int kind, uint64_t *field, uint8_t *payload, uint32_t size) {
+    (void)ctx; uint64_t v = *field; if (kind != CAP_K_TEX || !v) return 1;
+    uint64_t ser = 0; if (cap_obj_kind(v) == CAP_K_TEXIN) { if (payload && cap_obj_index(v) + sizeof(tex_t) <= size) memcpy(&ser, payload + cap_obj_index(v) + offsetof(tex_t, serial), 8); }
+    else if (cap_obj_index(v) < rp_nto) ser = rp_to[cap_obj_index(v)].serial;
+    if (ser == g_use_serial) g_use_hits++;
+    return 1;
 }
 static int dec_addr(void *ctx, uint64_t *field, uint64_t len, int writable) {
     (void)ctx; (void)writable;
@@ -129,8 +146,25 @@ static void map_region(uint32_t idx, const cap_regn *h, const uint8_t *bytes) { 
     uint8_t *m = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
     if (m == MAP_FAILED) RFAIL("cannot map region %u (%llu bytes)", idx, (unsigned long long)h->size);
     uint8_t *base = (uint8_t *)(((uintptr_t)m + 0xffff) & ~(uintptr_t)0xffff) + lead;
-    memcpy(base, bytes, (size_t)h->size);
-    rp_rg[idx] = (region){h->old_lo, h->size, h->kind, base, (uint8_t *)bytes};
+    if (bytes) memcpy(base, bytes, (size_t)h->size);
+    rp_rg[idx] = (region){h->old_lo, h->size, h->kind, bytes == NULL, base, (uint8_t *)bytes, NULL};
+}
+static void apply_spans(const uint8_t *d, size_t raw, const char *what) {
+    size_t o = 0;
+    while (o + sizeof(cap_span) <= raw) {
+        cap_span sp; memcpy(&sp, d + o, sizeof sp);
+        if (sp.region >= rp_nrg || !rp_rg[sp.region].mem || sp.off > rp_rg[sp.region].size || sp.len > rp_rg[sp.region].size - sp.off || sp.len > raw - o - sizeof sp)
+            RFAIL("%s outside its region", what);
+        memcpy(rp_rg[sp.region].mem + sp.off, d + o + sizeof sp, (size_t)sp.len);
+        o += sizeof sp + (size_t)sp.len;
+    }
+    if (o != raw) RFAIL("truncated %s chunk", what);
+}
+static void zero_nonzero(uint8_t *p, uint64_t size) {   // reset a sparse region in place without dirtying untouched zero pages or breaking existing no-copy Metal buffers
+    for (uint64_t o = 0; o < size; o += 4096) {
+        size_t len = (size_t)MIN(4096, size - o);
+        if (!cap_block_zero(p + o, len)) memset(p + o, 0, len);
+    }
 }
 
 static int rp_pools_added;
@@ -144,7 +178,7 @@ static void add_pools(const uint8_t *d, size_t n) {   // the replay layer's pool
 }
 
 // Fill a texture from a TPIX chunk: made as the replay layer makes it (tex_mtl), then each level and slice copied in from the captured bytes
-static int opt_writes, opt_made;   // --writes: GPU writes and the reads after them in each submission; --made: list the textures the frame made itself
+static int opt_writes, opt_made; static uint64_t opt_uses;   // --writes: GPU writes and the reads after them in each submission; --made: list the textures the frame made itself; --uses: records naming a texture serial
 static nvn_hmap g_filled = {.klen = 8};   // host textures the capture's contents filled
 static void fill_tex(const uint8_t *d, size_t n) {
     cap_tpix h; if (n < sizeof h) RFAIL("short texture chunk");
@@ -194,12 +228,13 @@ int main(int argc, char **argv) { @autoreleasepool {
         else if (!strcmp(argv[i], "--texdump") && i + 1 < argc) tdir = argv[++i];   // every colour target of each replay as <dir>/r<n>_<serial*100+level>.png (DM_NVN_TEXDUMP), to compare replays target by target
         else if (!strcmp(argv[i], "--warm") && i + 1 < argc) warm = MAX(1, atoi(argv[++i]));
         else if (!strcmp(argv[i], "--index") && i + 1 < argc) index = MAX(1, atoi(argv[++i]));   // (the n-th fresh replay of --repeat)
+        else if (!strcmp(argv[i], "--uses") && i + 1 < argc) opt_uses = strtoull(argv[++i], NULL, 10);   // the records of each submission that name this texture serial (and its registry entries)
         else if (!strcmp(argv[i], "--writes")) opt_writes = 1;
         else if (!strcmp(argv[i], "--made")) opt_made = 1;
         else if (argv[i][0] != '-' && !path) path = argv[i];
-        else { fprintf(stderr, "usage: %s <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made]\n", argv[0]); return 2; }
+        else { fprintf(stderr, "usage: %s <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made] [--uses serial]\n", argv[0]); return 2; }
     }
-    if (!path) { fprintf(stderr, "usage: %s <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made]\n", argv[0]); return 2; }
+    if (!path) { fprintf(stderr, "usage: %s <capture> [--repeat n] [--max-pixels n] [--warm n] [--png path] [--texdump dir] [--writes] [--made] [--uses serial]\n", argv[0]); return 2; }
     uint64_t maxpx = strtoull(maxpx_arg, NULL, 10);
     if (repeat > 1) {   // each replay in a fresh process: a replay in the same process starts from the replay layer's state the one before left (--warm), which changes the frame
         int ok = 0, worst = 0;
@@ -262,12 +297,24 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (head_get(stat, sn, "origin_ll", v, sizeof v)) mtl_set_origin_lower_left(atoi(v));
     if (head_get(stat, sn, "depth_zero", v, sizeof v)) mtl_set_depth_zero(atoi(v));
     int qll = head_get(stat, sn, "queue_origin_ll", v, sizeof v) ? atoi(v) : 1;
+    // The Switch 2 NVN2 state set by the loader and nvnDeviceInitialize, which the replayer does not run:
+    // dm_sdk_ounce() (implicit image usage, NVN2 compute c0, MSAA sample rows) and nvn_timestamp_ns (counter report units).
+    if (head_get(stat, sn, "sdk_ounce", v, sizeof v)) rp_ounce = atoi(v) != 0;
+    nvn_timestamp_ns = rp_ounce;
+    if (dm_sdk_ounce()) printf("the live run's sdk was built for the Switch 2 (NVN2, timestamp_ns=%d)\n", nvn_timestamp_ns);
     // regions first (every later decode needs them), then the object tables, sized before any is filled (objects point at each other)
     uint32_t nsub = 0; const cap_pres *pres = NULL;
+    int have_phsh = 0;
 #define GROW(tab, n, idx) do { if ((idx) >= (n)) n = (idx) + 1; } while (0)
     for (size_t i = 0; i < rp_nch; i++) {
         cap_chunk *c = &rp_ch[i].c; const uint8_t *d = rp_ch[i].d; uint32_t idx;
-        if (c->tag == CAP_REGN) { cap_regn h; if (c->raw < sizeof h) RFAIL("short region chunk"); memcpy(&h, d, sizeof h); if (h.size != c->raw - sizeof h) RFAIL("region %u: size mismatch", h.index); map_region(h.index, &h, d + sizeof h); }
+        if (c->tag == CAP_REGN) {
+            cap_regn h; if (c->raw < sizeof h) RFAIL("short region chunk");
+            memcpy(&h, d, sizeof h);
+            if (c->raw != sizeof h && h.size != c->raw - sizeof h) RFAIL("region %u: size mismatch", h.index);
+            map_region(h.index, &h, c->raw == sizeof h ? NULL : d + sizeof h);
+        }
+        if (c->tag == CAP_PHSH) have_phsh = 1;
         if (c->tag == CAP_SUBM) nsub = MAX(nsub, c->submit);
         if (c->tag == CAP_PRES && c->raw == sizeof *pres) pres = (const cap_pres *)d;
         if (c->tag == CAP_POBJ) for (size_t o = 0; o + sizeof(cap_pobj) <= c->raw; o += sizeof(cap_pobj)) { memcpy(&idx, d + o, 4); GROW(rp_po, rp_npo, idx); }
@@ -277,6 +324,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         if (c->tag == CAP_SYNC && c->raw >= 4) { memcpy(&idx, d, 4); rp_nsy = MAX(rp_nsy, idx); }
     }
 #undef GROW
+    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_RSPA) apply_spans(rp_ch[i].d, rp_ch[i].c.raw, "a sparse region span");
     if (!pres) RFAIL("%s: no present (the capture did not finish)", path);
     rp_po = calloc(rp_npo + 1, sizeof *rp_po); rp_to = calloc(rp_nto + 1, sizeof *rp_to); rp_pr = calloc(rp_npr + 1, sizeof *rp_pr); rp_prc = calloc(rp_npr + 1, sizeof *rp_prc);
     rp_dp = calloc(rp_ndp + 1, sizeof *rp_dp); rp_sy = calloc(rp_nsy + 1, sizeof *rp_sy);
@@ -289,16 +337,15 @@ int main(int argc, char **argv) { @autoreleasepool {
         cap_chunk *c = &rp_ch[i].c; const uint8_t *d = rp_ch[i].d;
         if (c->tag == CAP_TOBJ) for (size_t o = 0; o + 8 + sizeof(tex_t) <= c->raw; o += 8 + sizeof(tex_t)) { uint32_t idx; memcpy(&idx, d + o, 4); memcpy(&rp_to[idx], d + o + 8, sizeof(tex_t)); }
         if (c->tag == CAP_PROG) for (size_t o = 0; o + sizeof(cap_prog) <= c->raw; o += sizeof(cap_prog)) { cap_prog p; memcpy(&p, d + o, sizeof p);
-            rp_prc[p.index] = p; prog_t *pr = &rp_pr[p.index]; pr->magic = MAGIC('P', 'R', 'O', 'G'); pr->nstage = p.nstage; pr->serial = p.serial; }
+            rp_prc[p.index] = p; prog_t *pr = &rp_pr[p.index]; pr->magic = MAGIC('P', 'R', 'O', 'G'); pr->nstage = p.nstage; pr->serial = p.serial; pr->depth = p.depth; }
         if (c->tag == CAP_DPOL) for (size_t o = 0; o + sizeof(cap_dpol) <= c->raw; o += sizeof(cap_dpol)) { cap_dpol p; memcpy(&p, d + o, sizeof p);
-            uint64_t po = p.pool; dec_obj(NULL, CAP_K_POOL, &po, NULL, 0); rp_dp[p.index] = (dpool_t){(const pool_t *)(uintptr_t)po, p.off, p.n}; }
+            uint64_t po = p.pool; dec_obj(NULL, CAP_K_POOL, &po, NULL, 0);
+            rp_dp[p.index] = (dpool_t){(const pool_t *)(uintptr_t)po, p.off, p.n, p.samp_base ? ~p.samp_base : p.tex_base}; }
     }
-    // pointers into the tables are fixed now (no more realloc): decode the texture objects, install the program keys and descriptor-pool bases in hle_nvn.c's side tables
+    // Pointers into the tables are fixed now. Decode the texture objects and install the program keys.
     for (uint32_t i = 0; i < rp_nto; i++) cap_tex_fields(&rp_to[i], &rp_dec, NULL);
     for (uint32_t i = 0; i < rp_npr; i++) if (rp_pr[i].serial) { prog_keys_t *k = pk_get(rp_pr[i].serial);   // keyed by serial, as SetShaders keys them
         memcpy(k->key, rp_prc[i].key, sizeof k->key); k->ok = rp_prc[i].ok; }
-    for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_DPOL) for (size_t o = 0; o + sizeof(cap_dpol) <= rp_ch[i].c.raw; o += sizeof(cap_dpol)) { cap_dpol p; memcpy(&p, rp_ch[i].d + o, sizeof p);
-        if (g_ntpb < NDPOOL) g_tpb[g_ntpb++] = (struct dpool_base){&rp_dp[p.index], p.tex_base}; if (g_nspb < NDPOOL) g_spb[g_nspb++] = (struct dpool_base){&rp_dp[p.index], p.samp_base}; }
     // how the replay layer held each texture: live ones are initialized (kept in the serial table, not the small ghost ring), CPU-written ones uploaded from their pools
     uint64_t nlive = 0, ncpu = 0;
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_TKND) for (size_t o = 0; o + sizeof(cap_tknd) <= rp_ch[i].c.raw; o += sizeof(cap_tknd)) {
@@ -315,6 +362,23 @@ int main(int argc, char **argv) { @autoreleasepool {
     printf("loaded in %.0f ms: %u regions, %d pools, %u textures, %u programs, %u descriptor pools, %u submits; %llu live and %llu CPU-written textures marked\n",
            load_ms, rp_nrg, rp_pools_added, rp_nto, rp_npr, rp_ndp, nsub, (unsigned long long)nlive, (unsigned long long)ncpu);
 
+    if (opt_uses) {
+        g_use_serial = opt_uses;
+        for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_TREG) for (size_t o = 0; o + sizeof(cap_treg) <= rp_ch[i].c.raw; o += sizeof(cap_treg)) { cap_treg *e = (cap_treg *)(rp_ch[i].d + o);
+            if (e->ok && e->t.serial == opt_uses) { uint64_t m = (uint64_t)(uintptr_t)e->t.mem, nz = 0, sz = e->t.L.size; uint32_t rg = 0; int have = 0;   // its storage in the captured pools (decoded: an address in a replay mapping; the first submit's bytes): how much of it is not zero
+                for (uint32_t r = 0; r < rp_nrg && !have; r++) { uint64_t base = (uint64_t)(uintptr_t)rp_rg[r].mem;
+                    if (rp_rg[r].mem && m >= base && sz <= rp_rg[r].size && m - base <= rp_rg[r].size - sz) { rg = r; have = 1;
+                        const uint8_t *src = rp_rg[r].mem + (m - base); for (uint64_t k = 0; k < sz; k++) nz += src[k] != 0; } }
+                printf("--uses %llu: submit %u: registered as texture ID %d (%ux%ux%u format %#x target %d levels %u flags %#x, storage %llu bytes at pool offset %lld%s%s)", (unsigned long long)opt_uses, rp_ch[i].c.submit, e->tid,
+                    e->t.d.width, e->t.d.height, e->t.d.depth, e->t.d.format, e->t.d.target, e->t.d.levels, e->t.d.flags, (unsigned long long)sz, (long long)e->t.off, e->t.has_layout ? ", packaged" : "", e->t.pool ? "" : ", no pool");
+                if (have) printf("; %llu of its bytes are not zero in the captured pool (region %u)", (unsigned long long)nz, rg); printf("\n"); } }
+        for (size_t i = 0; i < rp_nch; i++) { if (rp_ch[i].c.tag != CAP_SEGM) continue; uint32_t len; memcpy(&len, rp_ch[i].d + 4, 4); uint8_t *b = malloc(len); memcpy(b, rp_ch[i].d + 8, len);
+            uint64_t hits[OP_COUNT_] = {0};
+            for (uint32_t o = 0; o + 8 <= len;) { op_hdr h; memcpy(&h, b + o, 8); if (h.size < 8 || o + h.size > len) break; g_use_hits = 0; if (h.op < OP_COUNT_) { cap_rec_fields(h.op, b + o + 8, h.size, &g_use, NULL); hits[h.op] += g_use_hits; } o += h.size; }
+            int any = 0; for (int op = 0; op < OP_COUNT_; op++) any |= hits[op] != 0;
+            if (any) { printf("--uses %llu: submit %u segment: records by op:", (unsigned long long)opt_uses, rp_ch[i].c.submit); for (int op = 0; op < OP_COUNT_; op++) if (hits[op]) printf(" %d×%llu", op, (unsigned long long)hits[op]); printf("\n"); }
+            free(b); }
+    }
     if (opt_writes) for (uint32_t sub = 1; sub <= nsub; sub++) {
         const uint8_t *segs[65536]; uint32_t lens[65536], nseg = 0, nh = 0; const uint32_t *top = NULL;
         for (size_t i = 0; i < rp_nch; i++) { if (rp_ch[i].c.submit != sub) continue;
@@ -327,18 +391,32 @@ int main(int argc, char **argv) { @autoreleasepool {
     }
     const uint8_t *lpix = NULL; uint64_t lpixn = 0;   // the live frame's pixels (captures made before LPIX have only its digest)
     for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_LPIX) { lpix = rp_ch[i].d; lpixn = rp_ch[i].c.raw; }
+    if (have_phsh) for (uint32_t r = 0; r < rp_nrg; r++) {   // initial 4 KiB block hashes before replay mutates rp_rg[r].mem (for CAP_PHSH, without retaining dense orig copies)
+        if (!rp_rg[r].mem) continue;
+        size_t nb = (size_t)((rp_rg[r].size + 4095) / 4096); rp_rg[r].h0 = malloc(MAX(nb, 1u) * 8);
+        for (size_t k = 0; k < nb; k++) { uint64_t off = (uint64_t)k * 4096; rp_rg[r].h0[k] = cap_hash_page(rp_rg[r].mem + off, (size_t)MIN(4096, rp_rg[r].size - off)); }
+    }
+    if (warm == 1) {   // single replay: release initial region payload copies once mapped and hashed
+        for (uint32_t r = 0; r < rp_nrg; r++) rp_rg[r].orig = NULL;
+        for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_REGN || rp_ch[i].c.tag == CAP_RSPA) { free(rp_ch[i].d); rp_ch[i].d = NULL; }
+    }
     char live[65]; cap_hex(pres->sha256, live); int same_all = 1, ok_all = 1; uint64_t worst_px = 0;
     for (int rep = 0; rep < warm; rep++) {
         uint64_t exec_ns = 0, setup_ns = 0, pass0 = 0, draw0 = 0, frame_no = rep == 0 && mtl_frame ? mtl_frame : 1000000 + (uint64_t)rep;   // the first replay takes the live frame number (frame-keyed diagnostics)
         if (tdir) { char tp[1200]; snprintf(tp, sizeof tp, "%s/r%d_%%d.png", tdir, index + rep); dm_gfx_texdump_next(tp); g_td_frame = (long)frame_no; }
-        if (rep) for (uint32_t r = 0; r < rp_nrg; r++) if (rp_rg[r].mem) memcpy(rp_rg[r].mem, rp_rg[r].orig, (size_t)rp_rg[r].size);   // back to the state at the first submit
+        if (rep) {   // back to the state at the first submit
+            for (uint32_t r = 0; r < rp_nrg; r++) if (rp_rg[r].mem) {
+                if (rp_rg[r].sparse) zero_nonzero(rp_rg[r].mem, rp_rg[r].size);
+                else memcpy(rp_rg[r].mem, rp_rg[r].orig, (size_t)rp_rg[r].size);
+            }
+            for (size_t i = 0; i < rp_nch; i++) if (rp_ch[i].c.tag == CAP_RSPA) apply_spans(rp_ch[i].d, rp_ch[i].c.raw, "a sparse region span");
+        }
         for (uint32_t s = 1; s <= nsub; s++) {
             uint64_t t0 = now_ns();
             for (size_t i = 0; i < rp_nch; i++) {   // what changed before this submit, in the order it was captured
                 cap_chunk *c = &rp_ch[i].c; uint8_t *d = rp_ch[i].d; if (c->submit != s) continue;
                 if (c->tag == CAP_PADD && s > 1) add_pools(d, c->raw);
-                else if (c->tag == CAP_PDIF) for (size_t o = 0; o + 24 <= c->raw;) { uint32_t r; uint64_t off, len; memcpy(&r, d + o, 4); memcpy(&off, d + o + 8, 8); memcpy(&len, d + o + 16, 8);
-                    if (r >= rp_nrg || off + len > rp_rg[r].size || o + 24 + len > c->raw) RFAIL("a pool change outside its region"); memcpy(rp_rg[r].mem + off, d + o + 24, (size_t)len); o += 24 + (size_t)len; }
+                else if (c->tag == CAP_PDIF) apply_spans(d, c->raw, "a pool change");
                 else if (c->tag == CAP_TREG) for (size_t o = 0; o + sizeof(cap_treg) <= c->raw; o += sizeof(cap_treg)) { cap_treg *e = (cap_treg *)(d + o); mtl_reg_tex(e->tid, e->ok ? &e->t : NULL, e->has_v ? &e->v : NULL); if (e->gone) mtl_reg_tex_gone(e->tid); }
                 else if (c->tag == CAP_SREG) for (size_t o = 0; o + sizeof(cap_sreg) <= c->raw; o += sizeof(cap_sreg)) { cap_sreg e; memcpy(&e, d + o, sizeof e); mtl_reg_samp(e.sid, &e.p); }
                 else if (c->tag == CAP_TPIX) fill_tex(d, c->raw);
@@ -391,14 +469,14 @@ int main(int argc, char **argv) { @autoreleasepool {
             printf("render targets and images the frame made without captured content: %llu (%.1f MB)\n", (unsigned long long)n, bytes / 1048576.0);
         }
         if (1) {   // pool blocks after the frame against the live run's: written live but not here = the CPU wrote them while the frame ran (or a GPU write the replay missed)
-            uint64_t live_only = 0, rep_only = 0, both = 0, blocks = 0; uint32_t worst = 0, worst_n = 0; nvn_hm_clear(&g_diffblk, NULL);
+            uint64_t live_only = 0, rep_only = 0, both = 0, blocks = 0, diff_sum = 0; uint32_t worst = 0, worst_n = 0; nvn_hm_clear(&g_diffblk, NULL);
             for (size_t i = 0; i < rp_nch; i++) { if (rp_ch[i].c.tag != CAP_PHSH) continue; const uint8_t *d = rp_ch[i].d;
                 for (size_t o = 0; o + 8 <= rp_ch[i].c.raw;) { uint32_t r, nb; memcpy(&r, d + o, 4); memcpy(&nb, d + o + 4, 4); o += 8; uint32_t rn = 0;
                     for (uint32_t k = 0; k < nb && o + 8 <= rp_ch[i].c.raw; k++, o += 8) {
-                        if (r >= rp_nrg || !rp_rg[r].mem) continue; uint64_t off = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, rp_rg[r].size - off); uint64_t lh; memcpy(&lh, d + o, 8);
-                        uint64_t h0 = cap_hash_block(rp_rg[r].orig + off, len), h1 = cap_hash_block(rp_rg[r].mem + off, len); blocks++;
+                        if (r >= rp_nrg || !rp_rg[r].mem || (uint64_t)k * 4096 >= rp_rg[r].size) continue; uint64_t off = (uint64_t)k * 4096; size_t len = (size_t)MIN(4096, rp_rg[r].size - off); uint64_t lh; memcpy(&lh, d + o, 8);
+                        uint64_t h0 = rp_rg[r].h0 ? rp_rg[r].h0[k] : cap_hash_page(rp_rg[r].mem + off, len), h1 = cap_hash_page(rp_rg[r].mem + off, len); blocks++;
                         if (h1 == lh) continue;
-                        rn++; if (lh != h0 && h1 == h0) live_only++; else if (lh == h0) rep_only++; else both++; uint64_t key = (uint64_t)r << 32 | k; nvn_hm_put(&g_diffblk, &key, (void *)1); }
+                        rn++; if (lh != h0 && h1 == h0) live_only++; else if (lh == h0) rep_only++; else both++; uint64_t key = (uint64_t)r << 32 | k; nvn_hm_put(&g_diffblk, &key, (void *)1); diff_sum += h1; }
                     if (rn > worst_n) { worst_n = rn; worst = r; } } }
             if (g_diffblk.n && rep == 0) {   // which records touch them (unbounded buffer bindings are taken as their first 4 KiB)
                 cap_ops sc = {scan_addr, scan_obj};
@@ -409,6 +487,7 @@ int main(int argc, char **argv) { @autoreleasepool {
             }
             printf("pool blocks after the frame: %llu of %llu differ from the live run (%llu written only live, %llu written only in the replay, %llu written in both with other bytes; most in region %u, %u blocks)\n",
                    (unsigned long long)(live_only + rep_only + both), (unsigned long long)blocks, (unsigned long long)live_only, (unsigned long long)rep_only, (unsigned long long)both, worst, worst_n);
+            if (g_diffblk.n) printf("sum of the differing blocks' hashes %016llx (the same in two fresh replays when the GPU wrote the same bytes: when it differs, the GPU's own writes vary from run to run)\n", (unsigned long long)diff_sum);
         }   // DM_NVN_TEXDUMP of the live frame: the replay has no next frame to trigger it
         double gpu = mtl_gpu_ms(frame_no);
         uint64_t pass1, draw1; mtl_stats(&pass1, &draw1);

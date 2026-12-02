@@ -157,6 +157,72 @@ static void invalid_descriptors(NvProg *p) {
         CHECK(!pso_build_ex(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), 0, &error, compile), "invalid descriptor is rejected before either Metal compiler path");
         CHECK(error.code == 1 && [error.domain isEqual:@"nxnative.NVN.Pipeline"], "invalid descriptor reports an explicit input error");
     }
+    // Non-color-renderable colour attachments (e.g. Depth32Float from #3462) must be rejected before either Metal compiler path can abort or silently specialize.
+    const uint32_t bad_color[] = {PSO_D32, PSO_D16, PSO_S8, PSO_D32S8, PSO_X32S8, 130, 1, 0xffffffffu};
+    const int slots[] = {0, 3};
+    for (unsigned s = 0; s < sizeof slots / sizeof *slots; s++)
+        for (unsigned i = 0; i < sizeof bad_color / sizeof *bad_color; i++)
+            for (int compile = 0; compile <= 1; compile++) {
+                pso_key k = {.samples = 1}; k.cfmt[slots[s]] = bad_color[i];
+                NSError *error = nil;
+                CHECK(!pso_build_ex(pso_desc(&k, p->sh[0], p->sh[1], nil, 0), 0, &error, compile), "non-color-renderable attachment is rejected before either Metal compiler path");
+                CHECK(error.code == 1 && [error.domain isEqual:@"nxnative.NVN.Pipeline"], "non-color-renderable attachment reports an explicit input error");
+            }
+}
+
+// #3462: a depth texture on a colour slot is shadowed only through a matching colour view; without one it is omitted from the pass and prediction instead of producing cfmt=Depth32Float.
+// Prewarm parsing also drops any historical row whose colour or depth/stencil formats are not renderable.
+static void depth_as_color_and_prewarm(NvProg *p) {
+    tex_t d32 = texture(NVN_FORMAT_DEPTH32F), color = texture(NVN_FORMAT_RGBA8);
+    id<MTLTexture> mt_d32 = tex_mtl(&d32);
+    CHECK(mt_d32 != nil && mt_d32.pixelFormat == MTLPixelFormatDepth32Float, "Depth32Float test texture allocates");
+    if (!mt_d32) return;
+    // Prediction agrees with attach(): unshadowed depth on a colour slot resolves to Invalid (0); R32F colour view resolves to R32Float (55).
+    view_t r32v = {.set_format = 1, .format = NVN_FORMAT_R32F};
+    view_t d32v = {.set_format = 1, .format = NVN_FORMAT_DEPTH32F};
+    CHECK(rt_view_fmt_predict(&d32, mt_d32, NULL, 0) == MTLPixelFormatInvalid, "prediction omits unshadowed depth texture on a colour slot");
+    CHECK(rt_view_fmt_predict(&d32, mt_d32, &d32v, 1) == MTLPixelFormatInvalid, "prediction omits depth-viewed depth texture on a colour slot");
+    CHECK(rt_view_fmt_predict(&d32, mt_d32, &r32v, 1) == MTLPixelFormatR32Float, "prediction keeps R32Float shadow format for colour-viewed Depth32Float");
+
+    // Live pass with Depth32Float in color slot 0 (no colour view) beside a valid colour slot 1: slot 0 is dropped, g_pass.cfmt[0] stays 0.
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0, 0, 8, 8}; R.rt.n = 2;
+    R.rt.color[0] = &d32; R.rt.color[1] = &color;
+    mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(0);
+    CHECK(e != nil, "pass opens with valid sibling colour target when unshadowed depth colour slot is omitted");
+    CHECK(g_pass.cfmt[0] == 0 && g_pass.cfmt[1] == MTLPixelFormatRGBA8Unorm, "unshadowed Depth32Float never enters g_pass.cfmt");
+    mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "omitted depth-as-colour pass completes cleanly");
+
+    // Live pass with Depth32Float in color slot 0 through an R32F view: shadowed to R32Float (55).
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0, 0, 8, 8}; R.rt.n = 1;
+    R.rt.color[0] = &d32; R.rt.has_cview[0] = 1; R.rt.cview[0] = r32v;
+    mtl_sub_begin(); e = rp_begin_ex(0);
+    CHECK(e != nil, "colour-viewed Depth32Float opens through shadow");
+    CHECK(g_pass.cfmt[0] == MTLPixelFormatR32Float, "colour-viewed Depth32Float records R32Float in g_pass.cfmt");
+    mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "shadowed Depth32Float pass completes cleanly");
+
+    // warm_parse skips R rows with non-color-renderable cfmt (such as historical Depth32Float) while retaining valid rows.
+    char tmp[] = "/tmp/t_pso_ds_warm.XXXXXX"; int fd = mkstemp(tmp);
+    CHECK(fd >= 0, "temporary prewarm list creates");
+    if (fd >= 0) {
+        pso_key bad = {.samples = 1}, good = {.samples = 1}; bad.cfmt[0] = PSO_D32; good.cfmt[0] = MTLPixelFormatR32Float;
+        pso_skey sbad, sgood; char hbad[sizeof sbad * 2 + 1], hgood[sizeof sgood * 2 + 1];
+        pso_skey_from(&bad, p->sh[0], p->sh[1], 0, NULL, &sbad); pso_skey_hex(&sbad, hbad);
+        pso_skey_from(&good, p->sh[0], p->sh[1], 0, NULL, &sgood); pso_skey_hex(&sgood, hgood);
+        dprintf(fd, "R\t%s\nR\t%s\n", hbad, hgood); close(fd);
+        NSMutableDictionary<NSString *, NSString *> *saved_map = g_shmap;
+        g_shmap = [@{@"ds-vs": @"vertex", @"ds-fs": @"pixel"} mutableCopy];
+        long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[@(tmp)], &lines);
+        g_shmap = saved_map;
+        unlink(tmp);
+        CHECK(lines == 1 && tasks.count == 1 && tasks[0]->rs.count == 1, "warm_parse drops Depth32Float colour row and keeps valid R32Float row");
+        if (tasks.count == 1 && tasks[0]->rs.count == 1) {
+            pso_skey got; [tasks[0]->rs[0] getBytes:&got length:sizeof got];
+            CHECK(got.k.cfmt[0] == MTLPixelFormatR32Float, "retained warm_parse row has the valid colour format");
+        }
+    }
+    mtl_tex_release(&d32); mtl_tex_release(&color);
 }
 
 static void prediction(id<MTLLibrary> lib) {
@@ -229,6 +295,96 @@ static void prediction_standin(id<MTLLibrary> lib, id<MTLLibrary> other) {
     CHECK(pso_pend_take(&alt) != nil, "and can be claimed");
 }
 
+// #3506: a fragment shader writing [[depth(any)]] drawn into a pass without a depth attachment. Metal 4 names no depth format and keeps main0; classic MTLDevice rejects
+// depthAttachmentPixelFormat=Invalid when the fragment writes depth, so pso_desc specializes main0_u with DMSH_TYPED_DEPTH_FC=false. Both paths draw colour cleanly in a
+// depthless pass and preserve depth writes when a depth attachment is present (including a depth-only fragment shader).
+static void depth_writer_without_depth_attachment(void) {
+    NSError *error = nil;
+    NSString *src = [NSString stringWithFormat:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant bool dm_ui0 [[function_constant(%d)]];\n"
+        "constant bool dm_si0 [[function_constant(%d)]];\n"
+        "constant bool dm_uf0 = !dm_ui0 && !dm_si0;\n"
+        "constant bool dm_wd [[function_constant(%d)]];\n"
+        "vertex float4 v(uint n[[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[n],.25,1); }\n"
+        "struct OutCD { float4 m_0 [[color(0)]]; float gl_FragDepth [[depth(any)]]; };\n"
+        "static OutCD body_cd() { return { float4(0, 1, 0, 1), 0.375f }; }\n"
+        "fragment OutCD f_cd() { return body_cd(); }\n"
+        "struct OutCD_u { float4 m_0 [[color(0), function_constant(dm_uf0)]]; uint4 m_0_ui [[color(0), function_constant(dm_ui0)]]; int4 m_0_si [[color(0), function_constant(dm_si0)]]; float gl_FragDepth [[depth(any), function_constant(dm_wd)]]; };\n"
+        "fragment OutCD_u f_cd_u() { OutCD out = body_cd(); OutCD_u r = {}; if (dm_ui0) r.m_0_ui = as_type<uint4>(out.m_0); else if (dm_si0) r.m_0_si = as_type<int4>(out.m_0); else r.m_0 = out.m_0; if (dm_wd) r.gl_FragDepth = out.gl_FragDepth; return r; }\n"
+        "struct OutDO { float gl_FragDepth [[depth(any)]]; };\n"
+        "fragment OutDO f_do() { return { 0.375f }; }\n"
+        "struct OutDO_u { float gl_FragDepth [[depth(any), function_constant(dm_wd)]]; };\n"
+        "fragment OutDO_u f_do_u() { OutDO_u r = {}; if (dm_wd) r.gl_FragDepth = 0.375f; return r; }\n",
+        DMSH_UINT_FC, DMSH_SINT_FC, DMSH_TYPED_DEPTH_FC];
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error];
+    CHECK(lib != nil, "depth-writer synthetic library compiles"); if (!lib) return;
+
+    NvProg *p = [NvProg new]; p->sh[0] = [NvShader new]; p->sh[1] = [NvShader new];
+    strcpy(p->sh[0]->key, "dw-vs"); strcpy(p->sh[1]->key, "dw-fs"); p->sh[1]->stage = 1;
+    p->sh[0]->fn = fn4_note([lib newFunctionWithName:@"v"], lib, @"v", nil);
+    p->sh[1]->fn = fn4_note([lib newFunctionWithName:@"f_cd"], lib, @"f_cd", nil);
+    p->sh[1]->u_name = @"f_cd_u"; p->sh[1]->u_depth = 1; p->sh[1]->ulib = lib; p->sh[1]->ulib_state = 1;
+    p->sh[1]->rf.color_known = 1; p->sh[1]->rf.color_mask = 1; p->sh[1]->rf.fcols_known = 1; p->sh[1]->rf.fcols = 1;
+
+    // 1. Colour + depth shader into a pass with NO depth attachment: succeeds on both MTLDevice and Metal 4, draws green.
+    tex_t color = texture(NVN_FORMAT_RGBA8);
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0,0,8,8}; R.rt.n = 1; R.rt.color[0] = &color; R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1,0,0,1);
+    mtl_sub_begin(); id<MTL4RenderCommandEncoder> e = rp_begin_ex(0);
+    CHECK(e != nil && g_pass.dfmt == 0, "depthless pass opens for depth-writing fragment shader");
+    pso_key dk; pso_key_fill(&dk, p->sh[0], p->sh[1], g_pass.cfmt, 0, 0, 1, 0);
+    MTLRenderPipelineDescriptor *dd = pso_desc(&dk, p->sh[0], p->sh[1], nil, 0);
+    CHECK(g_comp4 ? (dd.fragmentFunction == p->sh[1]->fn) : (dd.fragmentFunction != p->sh[1]->fn),
+          "MTLDevice strips depth through main0_u while Metal 4 keeps main0");
+    id<MTLRenderPipelineState> ps = pso_get(p, nil);
+    CHECK(ps != nil, "depth-writing fragment shader builds pipeline without a depth attachment");
+    if (e && ps) {
+        enc_r_pso(e, ps); enc_r_dss(e, dss_get(0, 0));
+        enc_r_viewport(e, (MTLViewport){0,0,8,8,0,1}); enc_r_scissor(e, (MTLScissorRect){0,0,8,8});
+        enc_r_cull(e, MTLCullModeNone); enc_r_draw(e, MTLPrimitiveTypeTriangle, 0, 3);
+    }
+    mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "depthless draw completes without Metal errors");
+    NSData *rgba = read_plane(&color, 4, MTLBlitOptionNone);
+    const uint32_t *px = rgba.bytes; int green = 1;
+    for (int i = 0; i < 64; i++) if (px[i] != 0xff00ff00u) green = 0;
+    CHECK(green, "depthless draw of depth-writing fragment shader renders colour attachment");
+
+    // 2. Same shader into a pass WITH a depth attachment: writes both colour and custom depth 0.375.
+    tex_t ds = texture(NVN_FORMAT_DEPTH32F); seed(&ds);
+    state_reset(); memset(&R, 0, sizeof R);
+    S.ds = (ds_st){.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_ALWAYS};
+    R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0,0,8,8}; R.rt.n = 1; R.rt.color[0] = &color; R.rt.depth = &ds;
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(1,0,0,1);
+    mtl_sub_begin(); e = rp_begin_ex(0);
+    ps = pso_get(p, nil);
+    CHECK(ps != nil, "depth-writing fragment shader builds pipeline with a depth attachment");
+    if (e && ps) {
+        enc_r_pso(e, ps); enc_r_dss(e, dss_get(1, 0));
+        enc_r_viewport(e, (MTLViewport){0,0,8,8,0,1}); enc_r_scissor(e, (MTLScissorRect){0,0,8,8});
+        enc_r_cull(e, MTLCullModeNone); enc_r_draw(e, MTLPrimitiveTypeTriangle, 0, 3);
+    }
+    mtl_sub_commit(); mtl_drain(); CHECK(!mtl_last_commit_error(), "depth draw completes without Metal errors");
+    NSData *zdata = read_plane(&ds, 4, MTLBlitOptionNone);
+    const float *zf = zdata.bytes; int zok = 1;
+    for (int i = 0; i < 64; i++) if (fabsf(zf[i] - 0.375f) > 1e-5f) zok = 0;
+    CHECK(zok, "depth-writing fragment shader writes custom gl_FragDepth when depth attachment is present");
+
+    // 3. Depth-only fragment shader into a pass with NO depth attachment: builds cleanly on both paths.
+    NvProg *pdo = [NvProg new]; pdo->sh[0] = p->sh[0]; pdo->sh[1] = [NvShader new];
+    strcpy(pdo->sh[1]->key, "do-fs"); pdo->sh[1]->stage = 1;
+    pdo->sh[1]->fn = fn4_note([lib newFunctionWithName:@"f_do"], lib, @"f_do", nil);
+    pdo->sh[1]->u_name = @"f_do_u"; pdo->sh[1]->u_depth = 1; pdo->sh[1]->ulib = lib; pdo->sh[1]->ulib_state = 1;
+    pdo->sh[1]->rf.color_known = 1; pdo->sh[1]->rf.color_mask = 0;
+    state_reset(); memset(&R, 0, sizeof R);
+    R.has_rt = R.has_sc = 1; R.sc = (p_scissor){0,0,8,8}; R.rt.n = 1; R.rt.color[0] = &color;
+    mtl_sub_begin(); e = rp_begin_ex(0);
+    ps = pso_get(pdo, nil);
+    CHECK(ps != nil, "depth-only fragment shader builds pipeline without a depth attachment");
+    mtl_sub_commit(); mtl_drain();
+    mtl_tex_release(&ds); mtl_tex_release(&color);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     keys();
     if (argc == 2 && !strcmp(argv[1], "--keys-only")) { printf("depth/stencil keys: %d checks, %d failed\n", checks, failed); return failed != 0; }
@@ -247,7 +403,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         "vertex float4 v(uint n[[vertex_id]]) { float2 p[3]={float2(-1,-1),float2(3,-1),float2(-1,3)}; return float4(p[n],.75,1); }\n"
         "fragment float4 f() { return float4(0,0,1,1); }\n" options:nil error:&error];   // no base made from it either, for the stand-in case
     CHECK(cold != nil, "third synthetic library compiles"); if (!cold) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
-    NvProg *p = program(lib); draws(p); invalid_descriptors(p); prediction(fresh); prediction_made_base(lib); prediction_standin(cold, lib);
+    NvProg *p = program(lib); draws(p); invalid_descriptors(p); depth_as_color_and_prewarm(p); prediction(fresh); prediction_made_base(lib); prediction_standin(cold, lib); depth_writer_without_depth_attachment();
     const char *mode = getenv("DM_PSO_MTL4");
     CHECK((g_comp4 != nil) == (!mode || strcmp(mode, "0") != 0), "requested pipeline compiler path is exercised");
     printf("depth/stencil pipelines: %d checks, %d failed (%s)\n", checks, failed, g_comp4 ? "Metal 4" : "MTLDevice");

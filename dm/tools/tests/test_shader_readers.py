@@ -1,4 +1,4 @@
-"""Regression tests for MGFX v10 and raw-DEFLATE .zxnb shader readers using synthetic inputs."""
+"""Regression tests for shader readers using synthetic inputs."""
 import contextlib
 import io
 from pathlib import Path
@@ -198,6 +198,48 @@ class MgfxV10Readers(unittest.TestCase):
         self.assertIsInstance(extra, tuple)
         self.assertEqual(extra[0], 'unreadable')
         self.assertIn('[RED]', log.getvalue())
+
+
+class RenderDragonNVNReaders(unittest.TestCase):
+    @staticmethod
+    def record(tag, shader, padding=0):
+        ctl, code = shader
+        return tag + b'hash' + bytes(2) + b'reflection' + struct.pack('<II', len(ctl) + padding, len(code)) + ctl + bytes(padding) + code
+
+    def test_material_keeps_padded_control_and_pairs_its_stages(self):
+        vs = self.record(b'VSH\x05', fz.VS, padding=0x80)
+        ps = self.record(b'FSH\x05', fz.PS)
+        material = ss.RENDERDRAGON_MATERIAL + struct.pack('<I', len(vs)) + vs + struct.pack('<I', len(ps)) + ps
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / 'Effect.material.bin'
+            path.write_bytes(material)
+            _, shaders, pairs, extra = ss.scan_file((str(path), path.name))
+
+        vs_key = ss.skey(*fz.VS)
+        ps_key = ss.skey(*fz.PS)
+        self.assertEqual(shaders[vs_key][2:], (fz.VS[0] + bytes(0x80), fz.VS[1]))
+        self.assertEqual(shaders[ps_key][2:], fz.PS)
+        self.assertEqual(pairs, {(vs_key, ps_key)})
+        self.assertEqual(extra, {})
+
+    def test_embedded_tag_inside_shader_bytes_is_ignored(self):
+        shader = (fz.VS[0], fz.VS[1][:-4] + b'FSH\x05')
+        vs = self.record(b'VSH\x05', shader)
+        ps = self.record(b'FSH\x05', fz.PS)
+        material = ss.RENDERDRAGON_MATERIAL + struct.pack('<I', len(vs)) + vs + struct.pack('<I', len(ps)) + ps
+        rows = ss.renderdragon_nvn_material(material, 'effect.material.bin')
+        self.assertEqual([row[2:] for row in rows], [shader, fz.PS])
+
+    def test_corrupt_material_entry_is_rejected(self):
+        vs = self.record(b'VSH\x05', fz.VS)
+        material = ss.RENDERDRAGON_MATERIAL + struct.pack('<I', len(vs)) + vs[:-4]
+        with self.assertRaisesRegex(SystemExit, 'NVN sections exceed the bgfx entry'):
+            ss.renderdragon_nvn_material(material, 'broken.material.bin')
+
+    def test_non_nvn_material_entries_are_ignored(self):
+        payload = b'VSH\x05' + b'hash' + bytes(2) + struct.pack('<I', 4) + b'\x03\x02\x23\x07'
+        material = ss.RENDERDRAGON_MATERIAL + struct.pack('<I', len(payload)) + payload
+        self.assertEqual(ss.renderdragon_nvn_material(material, 'vulkan.material.bin'), [])
 
 
 if __name__ == '__main__':

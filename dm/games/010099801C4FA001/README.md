@@ -24,7 +24,7 @@ The renderer manager drives a dedicated `RenderThread` (core 2, priority 58, `ma
 1. **Premature kick before `set_resolve` (`SIGSEGV` at `main+0xf28c`, `addr=0x20`).** `kick_render` (`main+0x8ba40`) signals `+0x470` at `+0x1c..+0x20`, waking `RenderThread` on core 2 ~90 instructions before calling `set_resolve` (`main+0x9dcc1c` at `+0x18c`) to populate the non-double-buffered MSAA resolve target `[renderer + 0x1210..0x1224]`, which `EndFrame` (`main+0x9dc694`) clears to `NULL` after every frame. Because producer (core 0) and `RenderThread` (core 2) run on different cores, `DM_PREEMPT=1` does not prevent this.
 2. **Unwaited startup kick (`[RED] BeginRecording re-entered` / concurrent `WindowAcquireTexture`).** Startup calls `kick_render` twice (`main+0x1f4ae8`, then `main+0x1f4858`) with no `wait_render` between them while `+0x480` is already signaled (1). The first `wait_render` (`main+0x1f4864`) consumes the stale signal immediately, shifting `+0x480` one frame ahead so `main+0x1f5e28` returns while `RenderThread` is still inside frame 4; `main thread` then enters `BeginFrame`/`EndFrame` (`main+0x1f863c..+0x1f866c`) concurrently with `RenderThread`.
 
-[`patches.py`](patches.py) restores happens-before ordering via `MATCH_STUBS` (`game`-bound, matched on `kick_render`, `wait_render`, `RenderThread`, and the three `nn::os` event PLT thunks):
+[`patches.py`](patches.py) imports the shared `MATCH_STUBS` fix from `dm/tools/engine_patches.py` (also used by [Japanese Program 1 (`0100C6F01C4F8001`)](../0100C6F01C4F8001/README.md)) to restore happens-before ordering (`game`-bound, matched on `kick_render`, `wait_render`, `RenderThread`, and the three `nn::os` event PLT thunks):
 
 - `wait_render` (`+0x60..+0x68`) returns after `WaitEvent(+0x480)` without clearing `+0x480`, maintaining the invariant `+0x480 == 1` iff `RenderThread` is idle.
 - `kick_render` (`+0x18`) waits for `+0x480`, clears `+0x480`, stores `[mgr + 0x454]`, and skips the early `SignalEvent(+0x470)`.
@@ -40,5 +40,5 @@ With `DM_CTL`: wait ~29 s for the title screen fade-in (`PRESS (+) BUTTON`), the
 
 ## Open
 
-- Full in-game campaign / gameplay testing past player-name entry (`swkbd`) and iOS device testing remain to be done.
+- Western release campaign gameplay past player-name entry (`swkbd`) and iOS device testing have not been run locally (the identical `bca1a793…` build passed 11,700+ campaign frames on M1 Max and played on iPhone 15 Pro Max A17 Pro on the [Japanese release](../0100C6F01C4F8001/README.md) in [#3212](https://github.com/seedds/nxnative/issues/3212)).
 - Initial boot loading (~0.9 s during shader/asset setup) incurs ~185 audio underruns in the first 2,000 callbacks before settling to 0 underruns in steady state.

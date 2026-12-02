@@ -92,33 +92,10 @@ static class P {
             Console.WriteLine($"[RED] no Program NCA {tid:x16} in the supplied NSPs");
             return 4;
         }
-        if (html) {   // an update's NCA is read alone, or over a base game's NCA when its header marks the data section a patch (a relocation table); which base NCA it patches the
-                      // header does not say: the one it reads with passes the hash check
-            int k = 0; var bases = basePkg.FindAll(n => n.Header.ContentType == NcaContentType.Manual && n.Header.TitleId == tid);
-            bool Try(Func<IFileSystem> open, string dst) {   // a read over the wrong base does not throw: each file fails the hash check, which Copy lists and goes on; such a read is undone
-                int damaged = g_damaged.Count;
-                try { Copy(open, dst, null); if (g_damaged.Count == damaged) return true; }
-                catch (Exception e) when (e is not KeysMissing) { }
-                g_damaged.RemoveRange(damaged, g_damaged.Count - damaged);
-                if (Directory.Exists(dst)) Directory.Delete(dst, true);
-                return false;
-            }
-            foreach (Nca u in updPkg ?? new List<Nca>()) {
-                if (u.Header.ContentType != NcaContentType.Manual || u.Header.TitleId != tid) continue;
-                string dst = Path.Combine(a[3], $"html{k}");
-                bool patch = u.Header.GetFsHeader(Nca.GetSectionIndexFromType(NcaSectionType.Data, u.Header.ContentType)).IsPatchSection();
-                if (!patch) { Copy(() => u.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid), dst, null); k++; }   // a full NCA: its damage is the NSP's
-                else if (bases.Exists(b => Try(() => b.OpenFileSystemWithPatch(u, NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid), dst))) { Console.WriteLine($"{dst}: a patch of the base game's NCA"); k++; }
-                else Console.WriteLine($"[RED] an HtmlDocument NCA of the update patches none of the base game's: read over each, it fails the hash check");
-            }
-            foreach (Nca b in bases) {
-                // Horizon mounts a sparse NCA only through its patch; read alone, the left-out ranges fail the hash check while its tables open (exit code 3, "the NSP is damaged").
-                // Minecraft Dungeons II's base has one (16 KB, the HtmlDocument its update patches), beside its sparse Program NCA
-                if (Sparse(b)) { Console.WriteLine($"a sparse HtmlDocument NCA of the base game ({b.Header.NcaSize} bytes): read only through the update's patch, not alone"); continue; }
-                Copy(() => b.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid), Path.Combine(a[3], $"html{k++}"), null);
-            }
-            Console.WriteLine($"{k} HtmlDocument NCAs");
-            return Damaged();
+        if (html) {
+            var bases = basePkg.FindAll(n => n.Header.ContentType == NcaContentType.Manual && n.Header.TitleId == tid);
+            var updates = (updPkg ?? new List<Nca>()).FindAll(n => n.Header.ContentType == NcaContentType.Manual && n.Header.TitleId == tid);
+            return ExtractHtml(bases, updates, a[3]);
         }
         if (updPkg != null && updProg == null) throw new Exception("no Program NCA of the base game's program in the update NSP");
         // An update can add a program (XCOM 2 Collection: War of the Chosen). Its RomFS can be a BKTR even when every relocation names the update's own storage.
@@ -161,13 +138,74 @@ static class P {
             Console.WriteLine("program has no data section: empty RomFS");
             return Damaged();
         }
-        IFileSystem Romfs(IntegrityCheckLevel level) => new RomFsFileSystem(updProg != null ? source.OpenStorageWithPatch(updProg, NcaSectionType.Data, level) : source.OpenStorage(NcaSectionType.Data, level));
+        // An update that changes only code can carry a data section that is a patch with an empty AES-CTR-Ex table (Pokémon Legends: Z-A 1.0.1: one relocation entry, no
+        // encryption entries); LibHac 0.19 refuses to open it (ResultFsInvalidArgument, 2002-6001, from Aes128CtrExStorage). When its IVFC hash data is also the base's,
+        // the patched RomFS is the base RomFS byte for byte, so read that.
+        bool sameData = baseProg != null && updProg != null && PatchKeepsData(baseProg, updProg);
+        if (sameData) Console.WriteLine("the update's data section is a patch that changes nothing (empty AES-CTR-Ex table, the base's IVFC hash): the base game's RomFS is read");
+        IFileSystem Romfs(IntegrityCheckLevel level) => new RomFsFileSystem(updProg != null && !sameData ? source.OpenStorageWithPatch(updProg, NcaSectionType.Data, level) : source.OpenStorage(NcaSectionType.Data, level));
         Func<IFileSystem> romfs = () => Romfs(IntegrityCheckLevel.ErrorOnInvalid);
         // the same RomFS without hash checks, for reading damaged files as they are (--allow-damaged)
         g_lenient = () => Romfs(IntegrityCheckLevel.IgnoreOnInvalid);
         if (manifest) Manifest(romfs, Path.Combine(outDir, "romfs_manifest.tsv"));
         else if (image) WriteImage(romfs, Path.Combine(outDir, "RomFS.img"));
         else Copy(romfs, Path.Combine(outDir, "RomFS"), cmpDir);
+        return Damaged();
+    }
+
+    // Offline HTML pages (--html): an update's Manual NCA is read alone, or over a base game's Manual NCA when its data section is a patch (a relocation table);
+    // which base NCA it patches the header does not say, so the one it reads cleanly with passes the hash check. A sparse base Manual NCA is skipped only when an
+    // update patch actually read through that exact base NCA; otherwise stop with exit code 4 (as for a sparse base Program NCA without its update) instead of
+    // silently writing an incomplete HTML set.
+    // typeOf: an NCA's content type from its content meta (HtmlDocument or LegalInformation), null when not known (renamed NCA files, a package read without its content meta)
+    internal static int ExtractHtml(List<Nca> bases, List<Nca> updates, string outDir,
+        Func<Nca, Func<IFileSystem>> openFull = null, Func<Nca, Nca, Func<IFileSystem>> openPatch = null, Func<Nca, LibHac.Ncm.ContentType?> typeOf = null) {
+        typeOf ??= n => g_metaType.TryGetValue(n, out LibHac.Ncm.ContentType t) ? t : null;
+        openFull ??= n => () => n.OpenFileSystem(NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
+        openPatch ??= (b, u) => () => b.OpenFileSystemWithPatch(u, NcaSectionType.Data, IntegrityCheckLevel.ErrorOnInvalid);
+        int k = 0, damagedBefore = g_damaged.Count;
+        var patched = new HashSet<Nca>();
+        var created = new List<string>();
+        bool Try(Func<IFileSystem> open, string dst) {   // a read over the wrong base does not throw: each file fails the hash check, which Copy lists and goes on; such a read is undone
+            int damaged = g_damaged.Count;
+            try { Copy(open, dst, null); if (g_damaged.Count == damaged) return true; }
+            catch (Exception e) when (e is not KeysMissing) { }
+            g_damaged.RemoveRange(damaged, g_damaged.Count - damaged);
+            if (Directory.Exists(dst)) Directory.Delete(dst, true);
+            return false;
+        }
+        foreach (Nca u in updates ?? new List<Nca>()) {
+            string dst = Path.Combine(outDir, $"html{k}");
+            bool patch = u.Header.GetFsHeader(Nca.GetSectionIndexFromType(NcaSectionType.Data, u.Header.ContentType)).IsPatchSection();
+            if (!patch) { Copy(openFull(u), dst, null); created.Add(dst); k++; }   // a full NCA: its damage is the NSP's
+            else {
+                // A patch is read over the base NCA of its own content type. Read by trial over every base, a patch whose pages all come from the update reads without a hash
+                // failure over any of them (Minecraft Dungeons II 1.1.3.0: its HtmlDocument patch over the base's LegalInformation NCA), and the first in the package's order won
+                LibHac.Ncm.ContentType? ut = typeOf(u);
+                var candidates = ut == null ? bases : bases.FindAll(b => typeOf(b) is not LibHac.Ncm.ContentType bt || bt == ut);
+                Nca matched = candidates.Find(b => Try(openPatch(b, u), dst));
+                if (matched != null) { Console.WriteLine($"{dst}: a patch of the base game's NCA"); patched.Add(matched); created.Add(dst); k++; }
+                else Console.WriteLine("[RED] an HtmlDocument NCA of the update patches none of the base game's: read over each, it fails the hash check");
+            }
+        }
+        bool missing = false;
+        foreach (Nca b in bases) {
+            // Horizon mounts a sparse NCA only through its patch; read alone, the left-out ranges fail the hash check while its tables open (exit code 3, "the NSP is damaged").
+            // Minecraft Dungeons II's base has one (16 KB, the HtmlDocument its update patches), beside its sparse Program NCA.
+            if (!Sparse(b) || patched.Contains(b)) continue;
+            Console.WriteLine($"[RED] a sparse HtmlDocument NCA of the base game ({b.Header.NcaSize} bytes) has no update patch to read it through: its pages are missing; pack the base game with its update NSP");
+            missing = true;
+        }
+        if (missing) {
+            g_damaged.RemoveRange(damagedBefore, g_damaged.Count - damagedBefore);
+            foreach (string dst in created) if (Directory.Exists(dst)) Directory.Delete(dst, true);
+            return 4;
+        }
+        foreach (Nca b in bases) {
+            if (Sparse(b)) { Console.WriteLine($"a sparse HtmlDocument NCA of the base game ({b.Header.NcaSize} bytes): read only through the update's patch, not alone"); continue; }
+            Copy(openFull(b), Path.Combine(outDir, $"html{k++}"), null);
+        }
+        Console.WriteLine($"{k} HtmlDocument NCAs");
         return Damaged();
     }
 
@@ -261,12 +299,34 @@ static class P {
                               $"dump prod.keys again from a console on {fw}{(rev < Firmware.Length ? " or later" : "")}");
     }
 
+    // The update's data section is a RomFS AesCtrEx patch whose AES-CTR-Ex table is empty and whose IVFC hash data (header, levels, salt, master hash) is the base data section's.
+    internal static bool PatchKeepsData(Nca baseNca, Nca upd) {
+        int bi = Nca.GetSectionIndexFromType(NcaSectionType.Data, baseNca.Header.ContentType), ui = Nca.GetSectionIndexFromType(NcaSectionType.Data, upd.Header.ContentType);
+        if (!baseNca.SectionExists(bi) || !upd.SectionExists(ui)) return false;
+        // GetFsHeader verifies each FS header's SHA-256 hash against the NCA header.
+        var bf = baseNca.GetFsHeader(bi); var uf = upd.GetFsHeader(ui);
+        if (!uf.IsPatchSection() || bf.FormatType != NcaFormatType.Romfs || uf.FormatType != NcaFormatType.Romfs) return false;
+        if (bf.HashType != NcaHashType.Ivfc || uf.HashType != NcaHashType.Ivfc || uf.EncryptionType != NcaEncryptionType.AesCtrEx) return false;
+        if (bf.ExistsSparseLayer() || uf.ExistsSparseLayer() || bf.ExistsCompressionLayer() || uf.ExistsCompressionLayer()) return false;
+        ReadOnlySpan<byte> enc = uf.GetPatchInfo().EncryptionTreeHeader;
+        if (!enc[..4].SequenceEqual("BKTR"u8) || BinaryPrimitives.ReadInt32LittleEndian(enc[8..12]) != 0) return false;
+        if (baseNca.Header.FormatVersion != NcaVersion.Nca3 && baseNca.Header.FormatVersion != NcaVersion.Nca2) return false;
+        if (upd.Header.FormatVersion != NcaVersion.Nca3 && upd.Header.FormatVersion != NcaVersion.Nca2) return false;
+        Span<byte> bh = stackalloc byte[0x200], uh = stackalloc byte[0x200];
+        using (var s = baseNca.OpenDecryptedHeaderStorage()) s.Read(0x400 + 0x200 * bi, bh).ThrowIfFailure();
+        using (var s = upd.OpenDecryptedHeaderStorage()) s.Read(0x400 + 0x200 * ui, uh).ThrowIfFailure();
+        return bh.Slice(0x08, 4).SequenceEqual("IVFC"u8) && bh.Slice(0x08, 0xF8).SequenceEqual(uh.Slice(0x08, 0xF8));
+    }
+
     static bool Sparse(Nca n) {
         for (int i = 0; i < 4; i++) if (n.Header.IsSectionEnabled(i) && n.Header.GetFsHeader(i).ExistsSparseLayer()) return true;
         return false;
     }
 
     // Files whose data failed the hash check: listed at the end; exit code 3 unless --allow-damaged
+    // Each NCA's content type as its package's content meta lists it (OpenNsp with a content meta type): HtmlDocument and LegalInformation are both NcaContentType.Manual in the NCA
+    // header, and an update's patch of one is matched to the base NCA of the same type, as Horizon mounts a patch over the base content of its type (ExtractHtml)
+    static readonly Dictionary<Nca, LibHac.Ncm.ContentType> g_metaType = new Dictionary<Nca, LibHac.Ncm.ContentType>(ReferenceEqualityComparer.Instance);
     static readonly List<string> g_damaged = new List<string>(); static bool g_allow; static Func<IFileSystem> g_lenient; static IFileSystem g_lenientFs;
     static bool HashError(HorizonResultException e) => e.ResultValue.Module == 2 && e.ResultValue.Description >= 4600 && e.ResultValue.Description < 4700;   // fs: integrity verification failures (2002-46xx)
     // Lists a file that failed the hash check and returns a new checked filesystem to read on with. LibHac's CachedStorage takes a block off its list before reading into it and
@@ -372,17 +432,17 @@ static class P {
         }
         if (only == null) return ncas;
         Fit(new[] { MissingKey(ks, ncas.FindAll(n => n.Header.ContentType == NcaContentType.Meta), path) });   // the content metas are read first, with the same keys
-        var listed = new HashSet<string>(); var titles = new List<ulong>();   // titles: every content meta of that type, to name them when none is the one asked for
+        var listed = new HashSet<string>(); var titles = new List<ulong>(); var types = new Dictionary<string, LibHac.Ncm.ContentType>();   // titles: every content meta of that type, to name them when none is the one asked for
         foreach (Cnmt cnmt in Metas(ncas)) {
             if (cnmt.Type != only) continue;
             titles.Add(cnmt.TitleId);
-            if (id == null || cnmt.TitleId == id) foreach (CnmtContentEntry c in cnmt.ContentEntries) listed.Add(Convert.ToHexString(c.NcaId).ToLowerInvariant());
+            if (id == null || cnmt.TitleId == id) foreach (CnmtContentEntry c in cnmt.ContentEntries) { string cid = Convert.ToHexString(c.NcaId).ToLowerInvariant(); listed.Add(cid); types[cid] = c.Type; }
         }
         if (id != null && titles.Count > 0 && !titles.Contains(id.Value))
             throw new Exception($"{Path.GetFileName(path)} has no {only} content meta of title {id:x16}; it has {string.Join(", ", titles.ConvertAll(t => t.ToString("x16")))}");
         if (listed.Count == 0) return ncas;
         var kept = new List<Nca>(); int other = 0;   // the meta NCAs list the others, not themselves
-        for (int i = 0; i < ncas.Count; i++) if (listed.Contains(ids[i])) kept.Add(ncas[i]); else if (ncas[i].Header.ContentType != NcaContentType.Meta) other++;
+        for (int i = 0; i < ncas.Count; i++) if (listed.Contains(ids[i])) { kept.Add(ncas[i]); g_metaType[ncas[i]] = types[ids[i]]; } else if (ncas[i].Header.ContentType != NcaContentType.Meta) other++;
         if (!kept.Exists(n => n.Header.ContentType == NcaContentType.Program)) {   // file names that are not content IDs (renamed NCAs): nothing matches, so read every NCA as before
             Console.WriteLine($"[RED] no NCA of {Path.GetFileName(path)} matches its {only} content meta by name (renamed NCA files?); reading all {ncas.Count}");
             return ncas;

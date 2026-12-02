@@ -1,0 +1,30 @@
+# Rune Factory 3 Special 1.0.4 (v131072), Unity 2020.3.40f1 IL2CPP and Nintendo SDK 14.3.0.
+title_id	0100E000191B4000
+program_id	0100E000191B4000
+name	Rune Factory 3 Special
+ipa	RuneFactory3Special.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.4	main=d76aa4fa0ff920daf0fbf42df2f69e24	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v131072
+shader_versions	v131072
+
+# subsdk0 is NintendoSDK_movie. The shared NRO collector handles Plugins/SanDLL.nro.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/CriStreamingData/MOV_RUNE3_01.usmdf0404dae3cb9213b0e682320bcb6f2c
+zip_store	.bundle:.dat:.ress:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity uses virtual address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The uncapped boot reached +4.29 GiB of the 4.375 GiB alias region. Cap the
+# StandardAllocator reservation at 1 GiB to leave room for Unity's later regions.
+stdalloc_cap	0x40000000
+
+# The game sets NVN near depth to zero at startup.
+depth_mode	zero
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Rune Factory 3 Special shaders

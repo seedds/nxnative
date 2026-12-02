@@ -1,0 +1,38 @@
+# Minecraft Legends, Switch update 1.18.19068.0 (v720896).
+# RenderDragon on NVN, Nintendo SDK 14.3.0, FMOD and Bink 2.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	01007C6012CC8000
+program_id	01007C6012CC8000
+
+# ---- App ----
+name	Minecraft Legends
+ipa	MinecraftLegends.ipa
+app_category	public.app-category.strategy-games
+
+# ---- Versions ----
+build	v720896	1.18.19068.0	main=1269c1762052808d3f51637fcc614435	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	resource_packs/badger/sounds/banks/nx/core_units_bank.assets.bank
+zip_store	.bank:.bk2:.maw:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares 8 MiB of system resource. Startup reaches +1.42 GiB of the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x800000
+
+# ---- Graphics ----
+# The game selects near depth zero at startup. Prebuilds use the same vertex entry point as live draws.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/renderer/=renderer
+shader_note	Minecraft Legends shaders

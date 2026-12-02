@@ -14,7 +14,10 @@ Update 1.0.6.1267 (v3080192) over the base game, SDK 20.5.29. Unity 6000.0.52f1 
 
 ## Frame rate
 
-- 30 fps, as the game asks: `present interval set by the game 2`, and frames stay at 33.3 ms from the title through the sushi bar. A windowless run's p99 frame interval is 33.5 to 38 ms. Running at 60 fps (`DM_PRESENT_INTERVAL=display`) was not tried.
+- The game requests two refreshes per frame at stock settings. The profile selects `fps_target 60` through [Unity's frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table). The rewriter locates `Application.targetFrameRate` and `QualitySettings.vSyncCount` through Unity's internal-call table. The host uses those settings and paces NVN at one refresh per frame. Set `DM_FPS_TARGET=30` for the 30 fps option.
+- The rewriter recognizes both settings in the base executable (1.0.0.209) and update 1.0.6.1267 despite the different quality level layouts. The base game was checked offline only.
+- On an M6 Mac mini (macOS 27.2.1, Xcode 27.2, chain `7518ccea37ba`), update 1.0.6.1267 at 1920×1080 produced 240 frames in 8 s on the boat at the stock rate and 480 at the 60 fps default. Median frame time went from 33.34 to 16.66 ms, with p95 going from 33.64 to 16.85 ms. At the opening of the first dive it produced 120 versus 239 frames in 4 s, with the same medians. The host timed both runs. The visible 60 fps run also had a 16.67 ms median on-screen interval in both scenes. A 0.40 s stick hold moved Dave about 52 and 56 pixels on the boat at 30 and 60 fps, respectively.
+- The explicit 30 fps option gave a 33.33 ms median on-screen interval on the boat after continuing from the same save as the 60 fps run.
 
 ## Memory
 

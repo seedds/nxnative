@@ -5,6 +5,7 @@ import ast
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -50,6 +51,31 @@ class TessText(unittest.TestCase):
         k = host_kernel()
         for name in ('kernel void dm_tess_expand', 'dm_tcount', 'dm_tvert', 'dm_tcull'):
             self.assertIn(name, k)
+
+    def test_domain_without_patch_attributes_uses_generated_coordinates(self):
+        src = HEAD + '''
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+[[ patch(triangle, 0) ]] vertex main0_out main0(float3 gl_TessCoord [[position_in_patch]])
+{
+    main0_out out;
+    out.gl_Position = float4(gl_TessCoord, 1.0);
+    return out;
+}
+'''
+        mode = {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'}
+        with tempfile.TemporaryDirectory() as scratch:
+            spv = Path(scratch, 'domain.spv')
+            spv.write_bytes(struct.pack('<5I', 0x07230203, 0x10000, 0, 1, 0))
+            rewritten, facts = dmsh_tess.domain(src, spv, mode)
+        self.assertEqual(facts['mode'], 'quads')
+        self.assertIn('float3 gl_TessCoord = dm_tvert(', rewritten)
+        self.assertIn('out.gl_Position = float4(gl_TessCoord, 1.0);', rewritten)
+        self.assertNotIn('[[position_in_patch]]', rewritten)
+        self.assertNotIn('patchIn', rewritten)
 
 
 @unittest.skipUnless(os.environ.get('DM_TEST_TESS'), 'set DM_TEST_TESS to the t_tess executable (make check_t_tess)')

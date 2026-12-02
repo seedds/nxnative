@@ -1,0 +1,29 @@
+# Grand Theft Auto: San Andreas – The Definitive Edition 1.0.8, Unreal Engine 4.26, Nintendo SDK 10.4.1, NVN 53.313.
+title_id	010065A014024000
+program_id	010065A014024000
+name	Grand Theft Auto: San Andreas – The Definitive Edition
+ipa	GrandTheftAutoSanAndreasTheDefinitiveEdition.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+build	v524288	1.0.8	main=b898981d361d0201a88e084895209fe7	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v524288
+shader_versions	v524288
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Gameface/Content/Paks/pakchunk0-Switch.pak
+zip_store	.dat:.mp4:.pak:.ttf:.metallib
+
+# The NPDM declares 80 MiB of system resources. The shared Unreal region and allocator handling fits the 5 GiB layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# The shared Unreal timing code finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+depth_mode	zero
+shader_groups	#Engine/=engine #Gameface/=game
+shader_note	Grand Theft Auto: San Andreas – The Definitive Edition shaders

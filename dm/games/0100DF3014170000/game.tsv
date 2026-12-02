@@ -1,0 +1,38 @@
+# Danganronpa S: Ultimate Summer Camp, Switch update 1.0.3 (v196608).
+# Unity 2020.1.17f1 IL2CPP with FMOD and NintendoSDK_movie, SDK 10.4.1, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100DF3014170000
+program_id	0100DF3014170000
+
+# ---- App ----
+name	Danganronpa S: Ultimate Summer Camp
+ipa	DanganronpaSUltimateSummerCamp.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=ae447162b398e86db8d6d252749eba94	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.ab:.assets:.mp4:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reach +3.84 GiB of the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The startup device sets near depth to zero. The pipeline prebuild uses its depth mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Danganronpa S: Ultimate Summer Camp shaders

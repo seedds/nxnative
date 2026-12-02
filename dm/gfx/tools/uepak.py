@@ -150,7 +150,8 @@ class R:
         if n < 0: return self.raw(-2 * n).decode('utf-16-le')[:-1]
         return self.raw(n)[:-1].decode('utf-8', 'replace') if n else ''
 
-LEGACY = (4, 8, 9)   # per-file entries; version 9 may freeze them into a memory image. Version 8 (DRAGON BALL Z: KAKAROT, UE 4.2x) keeps version 4's index with the FPakEntry
+LEGACY_FOOTER = (4, 5)   # version 5 keeps the short footer and makes compressed block bounds relative to their entry
+LEGACY = (*LEGACY_FOOTER, 8, 9)   # per-file entries; version 9 may freeze them into a memory image. Version 8 (DRAGON BALL Z: KAKAROT, UE 4.2x) keeps version 4's index with the FPakEntry
 #   compression method as an index (from 1) into the footer's method names, and version 11's footer: key GUID, encrypted flag, magic 0xcc from the end, five 32-byte names after the SHA-1
 LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a legacy pak (3: DRAGON QUEST XI S's engine, see the header)
 SHORT_V8_MAGIC_BACK = 0xac   # four compression method slots, with a one-byte method in each FPakEntry
@@ -178,11 +179,11 @@ def frozen_index(f, ver):
 def footer(f):
     """(encrypted index, index offset, index size, compression method names by number from 1, version); ValueError when the index does not lie inside the file"""
     back, ver = magic_back(f)
-    if ver in (4, 11, 12) and (ver == 4) != (back == 0x2c) or ver == 8 and back == 0x2c or (ver == 9) != (back == 0xcd): raise ValueError(f'a version {ver} pak footer with its magic {back:#x} bytes from the end, where that version has none')
-    if ver == 4:
+    if ver not in (*LEGACY, 11, 12): raise ValueError(f'pak version {ver}, only {", ".join(map(str, LEGACY))}, 11 and 12 are read')
+    if (ver in LEGACY_FOOTER) != (back == 0x2c) or (ver == 9) != (back == 0xcd): raise ValueError(f'a version {ver} pak footer with its magic {back:#x} bytes from the end, where that version has none')
+    if ver in LEGACY_FOOTER:
         f.seek(-0x2d, 2); ft = f.read(0x2d); ioff, isz = struct.unpack_from('<QQ', ft, 9)
         enc, methods = ft[0], [LEGACY_METHODS.get(i, f'flags {i}') for i in range(1, 8)]
-    elif ver not in (8, 9, 11, 12): raise ValueError(f'pak version {ver}, only {", ".join(map(str, LEGACY))}, 11 and 12 are read')
     else:
         f.seek(-(back + 21), 2); ft = f.read(back + 21); k = 21
         ioff, isz = struct.unpack_from('<QQ', ft, k + 8)
@@ -385,6 +386,9 @@ class Pak:
         """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib, LZ4 and Zstd blocks are decoded here (OCTOPATH TRAVELER II: Zlib, BRAVELY DEFAULT II: Zstd); any other
         method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
+        raw = cast(int, e['raw'])
+        # The result must fit in one Python bytes object. Zstd also needs a representable one-byte overrun check.
+        if not 0 <= raw < sys.maxsize: raise ValueError(f'{self.path}: {path} has an out-of-range raw size {raw:#x}')
         if not e['method']: return self.read_at(cast(int, e['off']) + self.stored_header, e['size'], e['encrypted'])
         import zlib
         bad = (zlib.error,)   # a block its decoder refuses
@@ -394,8 +398,7 @@ class Pak:
             decode = zstd_block; bad = (zstd.ZstdError,)
         elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=lz4_raw(b, k, path)); bad = (lz4.block.LZ4BlockError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
-        raw = cast(int, e['raw']); out, left = [], raw
-        if left < 0: raise ValueError(f'{self.path}: {path} has negative raw size {left:#x}')
+        out, left = [], raw
         bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])
         if len(e['blocks']) > 1 and bsz <= 0: raise ValueError(f'{self.path}: {path} has non-positive block size {bsz:#x}')
         for i, (s, n) in enumerate(e['blocks']):
@@ -510,6 +513,22 @@ def lz4_shaders(b, a):
 TOC_MAGIC, IO_SHADER_LIBRARY, IO_SHADER_CODE = b'-==--==--==--==-', 8, 9   # EIoChunkType in Unreal Engine 5 (TOC version 4 and later; 4.27 numbers its chunk types otherwise)
 IO_EXPORT_BUNDLE, IO_EXPORT_BUNDLE_427 = 1, 2   # a cooked package's exports: EIoChunkType in Unreal Engine 5 (TOC version 4 and later), in Unreal Engine 4.27 (TOC version 3)
 
+def _ucas_paths(path, parts):
+    base = path[:-5] if path.endswith('.utoc') else path
+    return [base + ('.ucas' if not k else f'_s{k}.ucas') for k in range(max(parts, 1))]
+
+def toc_ucas_paths(path):
+    """Partition .ucas paths referenced by an IoStore .utoc, reading only the 144-byte TOC header."""
+    try:
+        with open(path, 'rb') as f:
+            head = f.read(144)
+        if len(head) >= 56 and head[:16] == TOC_MAGIC:
+            nparts = struct.unpack_from('<I', head, 52)[0]
+            return _ucas_paths(os.fspath(path), nparts)
+    except OSError:
+        pass
+    return _ucas_paths(os.fspath(path), 1)
+
 class Toc:
     """An IoStore container: the .utoc's chunk table and compression blocks, the data in the .ucas beside it (<name>_s<n>.ucas for partitions after the first). A chunk is a range of the
     container's uncompressed stream, which is cut into blocks of one size, each stored or compressed on its own (method index 0 = stored, else the TOC's method names from 1).
@@ -548,7 +567,7 @@ class Toc:
         t = IO_EXPORT_BUNDLE if self.version >= 4 else IO_EXPORT_BUNDLE_427
         return [i for i, c in enumerate(self.ids) if c[11] == t]
     def ucas_paths(self):
-        return [self.path[:-5] + ('.ucas' if not k else f'_s{k}.ucas') for k in range(max(self.parts, 1))]
+        return _ucas_paths(self.path, self.parts)
     def names(self):
         """{chunk index: file path} from the directory index (FIoDirectoryIndexResource: mount point, directories {name, first child, next sibling, first file}, files {name, next file,
         chunk index}, string table; 0xffffffff ends a list), joined to the mount point with its leading ../ removed, as shader_split.py labels a pak's files (DRAGON BALL Sparking! ZERO's
@@ -692,12 +711,13 @@ def inline_in_containers(path):
 
 def pak_shader_sources(path, key=None):
     """(scan inline packages or adjacent IoStore bundles, try extracting shader archives).
-    Version 4 uses the inline scan. Versions 8 and 9 can supply both sources: .ushaderbytecode for extraction, and .uexp, a global shader cache or adjacent inline export bundles.
-    Version 11 uses the inline scan when its directory names no .ushaderbytecode and names either .uexp or a global shader cache beside inline export bundles. An empty v11 index supplies neither.
+    Version 4 uses the inline scan. Versions 5, 8 and 9 can supply both sources: .ushaderbytecode for extraction, and .uexp, a global shader cache or adjacent inline export bundles.
+    Versions 11 and 12 select archives by name and select inline shaders from .uexp or a global cache beside inline export bundles. Content-only paks supply neither.
+    A global cache without those bundles still requests archive preparation, which reports the missing material shaders if there are no shared archives.
     Encrypted paks with no key that can hold shared archives are sent for extraction so it can report the missing key."""
     with open(path, 'rb') as f:
         enc, ioff, isz, _, ver = footer(f)
-        if ver in (8, 9):
+        if ver in (5, 8, 9):
             if enc and not key: return False, True
             pak = Pak(path, key)
             with pak.f:
@@ -714,8 +734,14 @@ def pak_shader_sources(path, key=None):
         if r.take('<i'): r.take('<QQ'); r.raw(20)
         if not r.take('<i'): return False, True
         doff, dsz = r.take('<QQ'); d = at(doff, dsz)
-    inline = b'.ushaderbytecode\0' not in d and (b'.uexp\0' in d or (b'GlobalShaderCache-' in d and inline_in_containers(path)))
-    return inline, not inline
+    def indexed(marker):
+        return marker.encode('ascii') in d or marker.encode('utf-16-le') in d
+    if indexed('.ushaderbytecode\0'): return False, True
+    if indexed('.uexp\0'): return True, False
+    if indexed('GlobalShaderCache-'):
+        inline = inline_in_containers(path)
+        return inline, not inline
+    return False, False
 
 def inline_shaders(path, key=None):
     """True when the split should scan inline shaders, False for archive extraction alone, None for neither."""

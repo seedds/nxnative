@@ -1,0 +1,37 @@
+# Xenoblade Chronicles 2: Torna - The Golden Country 2.0.1 (SDK 3.5.0, Monolith engine, NVN).
+
+# ---- Identity ----
+title_id	0100C9F009F7A000
+program_id	0100C9F009F7A000
+
+# ---- App ----
+name	Xenoblade Chronicles 2: Torna - The Golden Country
+ipa	XenobladeChronicles2TornaTheGoldenCountry.ipa
+app_category	public.app-category.role-playing-games
+pad_layout	full
+
+# ---- Versions ----
+build	v262144	2.0.1	main=55987ab2fd92b7ed0f8d838973b7eb45	subsdk0=2201bb705408ef610e9aac23195011d1	sdk=867b345248124ef3d70e3202e221e978
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	ira.ard
+zip_store	.ard:.webm:.metallib
+
+# ---- Memory ----
+# Startup opens a 3.14 GiB heap in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource, so virtual address memory is disabled.
+sys_resource	0x0
+
+# The engine uses the same interval for its frame wait and nominal simulation step.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/stream/=stream
+shader_note	Xenoblade Chronicles 2: Torna - The Golden Country shaders

@@ -12,6 +12,7 @@ void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
+void crash_install(void);
 uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
@@ -44,6 +45,7 @@ static void same_as_whole(id<MTLBuffer> patched, const char *label) {
 
 int main(void) { @autoreleasepool {
     setenv("DM_NVN_RT_RECYCLE", "0", 1);
+    crash_install();
     mtl_init();
     uint8_t *ma = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (ma == MAP_FAILED) abort();
     pool_t a = {0}; pool_builder_t pb = {.mem = ma, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
@@ -119,6 +121,108 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < 6; i++) { TOGGLE(i & 1); table(); }
     CHECK(g_pool_spare_bytes == spare_sum() && g_pool_spare_bytes <= g_pool_spare_cap && g_npool_spare <= 2, "with a cap of two tables, two spares at most");
     g_pool_spare_cap = cap0;
+
+    // The same bindless registration must read new CPU writes at the next submission.
+    uint8_t *stream = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (stream == MAP_FAILED) abort();
+    pool_t streamed_pool = {0};
+    pb = (pool_builder_t){.mem = stream, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&streamed_pool, (const NVNmemoryPoolBuilder *)&pb), "streamed pool initialized");
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&streamed_pool, 0);
+    NVNtexture streamed = {0};
+    CHECK(h_nvnTextureInitialize(&streamed, &tb), "streamed texture initialized");
+    memset(stream, 0x55, ((tex_t *)&streamed)->L.size);
+    mtl_reg_tex(1, (const tex_t *)&streamed, NULL);
+    mtl_reg_tex(7, (const tex_t *)&streamed, NULL);
+    id<MTLBuffer> before = table();
+    uint64_t first = ents(before)[1];
+    CHECK(first != ents(before)[count(before)] && ents(before)[7] == first, "both IDs sample the first upload");
+    CHECK(table() == before, "unchanged content keeps the table");
+    uint64_t reg = g_reg_gen, uploads = g_pkg_reuploads;
+    memset(stream, 0xcc, ((tex_t *)&streamed)->L.size);
+    id<MTLBuffer> after = table();
+    CHECK(g_reg_gen == reg && g_pkg_reuploads == uploads + 1, "a CPU write re-uploads without re-registering the texture");
+    CHECK(after != before && ents(after)[1] != first && ents(after)[7] == ents(after)[1], "both IDs sample the new upload");
+    CHECK(ents(before)[1] == first && ents(before)[7] == first, "earlier draws keep the previous table and upload");
+
+    // Injected pool_table_take allocation failures on both the full rebuild path and the patch path
+    // must not dereference nil, corrupt snapshot lists, advance generation stamps, or hand out a
+    // stale-submission table; recovery must succeed once allocation works again.
+    {
+        size_t saved_cap = g_pool_spare_cap;
+        g_pool_spare_cap = 0;
+        os_unfair_lock_lock(&g_rmu);
+        while (g_npool_spare) defer_obj_release(spare_out(0));
+        os_unfair_lock_unlock(&g_rmu);
+
+        // 1. First-ever rebuild allocation failure (no previous snapshot): returns valid 0-entry fallback table.
+        mtl_sub_begin();
+        uint64_t builds0 = g_stat_pool_builds;
+        __unsafe_unretained id<MTLBuffer> fb = nil;
+        os_unfair_lock_lock(&g_rmu);
+        g_pool_table_fail = -1;
+        uint64_t fb_gpu = pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &fb);
+        g_pool_table_fail = 0;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(fb == g_pool_fallback_buf && fb_gpu >= fb.gpuAddress, "initial rebuild failure returns the pre-allocated fallback buffer");
+        const uint8_t *fc = (const uint8_t *)fb.contents + (fb_gpu - fb.gpuAddress);
+        CHECK(*(const uint32_t *)(const void *)fc == 0, "fallback texture-buffer table has bound n = 0");
+        CHECK(*(const uint32_t *)(const void *)(fc + DMSH_POOL_BIAS) == DMSH_POOL_HEAD + 8u, "fallback texture-buffer table sets bias offset");
+        CHECK(*(const uint64_t *)(const void *)(fc + 8) == pool_seen_gpu_t(MTLTextureTypeTextureBuffer) && *(const uint64_t *)(const void *)(fc + 8) != 0, "fallback texture-buffer table carries valid seen bitmap address");
+        CHECK(*(const uint64_t *)(const void *)(fc + DMSH_POOL_HEAD) == g_dummy_tbuf_rid[NVN_DPF_FLOAT] && g_dummy_tbuf_rid[NVN_DPF_FLOAT] != 0, "fallback texture-buffer table holds the dummy buffer texture ID at e[0]");
+        CHECK(*(const uint32_t *)(const void *)(fc + DMSH_POOL_HEAD + 8u) == 0xffffffffu, "fallback texture-buffer table sets lead[0] to 0xffffffff");
+        CHECK(g_red_once[186] > 0 && g_stat_pool_builds == builds0, "initial rebuild failure logs RED_ONCE 186 without counting a build");
+        __unsafe_unretained id<MTLBuffer> tbuf_ok = nil;
+        os_unfair_lock_lock(&g_rmu);
+        pool_gpu(0, MTLTextureTypeTextureBuffer, NVN_DPF_FLOAT, 0, &tbuf_ok);
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(tbuf_ok && tbuf_ok != g_pool_fallback_buf && g_stat_pool_builds == builds0 + 1, "subsequent lookup builds the table once allocation recovers");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "fallback-and-recovery submission completed");
+
+        // 2. Patch failure in the same submission: keeps the resident table untouched and retries once allocation recovers.
+        mtl_sub_begin();
+        id<MTLBuffer> resident = lookup();
+        pool_snap *sp = snap();
+        uint64_t reg_before = sp->reg, nop5 = g_stat_pool_nopatch[5], patched0 = g_stat_pool_patched;
+        TOGGLE(0);
+        os_unfair_lock_lock(&g_rmu);
+        g_pool_table_fail = -1;
+        __unsafe_unretained id<MTLBuffer> kept = nil;
+        uint64_t kept_gpu = pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &kept);
+        g_pool_table_fail = 0;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_pool_nopatch[5] == nop5 + 1, "patch failure increments g_stat_pool_nopatch[5]");
+        CHECK(kept == resident && kept_gpu == resident.gpuAddress, "same-submission patch+rebuild failure reuses the resident snapshot");
+        CHECK(sp->buf == resident && sp->reg == reg_before && g_stat_pool_patched == patched0, "failed patch leaves snapshot buffer and generation untouched");
+        id<MTLBuffer> patched_ok = lookup();
+        CHECK(patched_ok && patched_ok != resident && g_stat_pool_patched == patched0 + 1 && sp->reg == g_reg_gen, "next lookup patches cleanly once allocation recovers");
+        CHECK(ents(patched_ok)[2] == ents(patched_ok)[count(patched_ok)], "recovered patch updates the toggled entry");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "same-submission patch recovery submission completed");
+
+        // 3. Patch + rebuild failure in a new submission with unapplied changes: must NOT reuse the earlier-submission snapshot.
+        TOGGLE(1);
+        mtl_sub_begin();
+        nop5 = g_stat_pool_nopatch[5];
+        reg_before = sp->reg;
+        id<MTLBuffer> prev_sub_buf = sp->buf;
+        os_unfair_lock_lock(&g_rmu);
+        g_pool_table_fail = -1;
+        __unsafe_unretained id<MTLBuffer> fb2 = nil;
+        uint64_t fb2_gpu = pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &fb2);
+        g_pool_table_fail = 0;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(g_stat_pool_nopatch[5] == nop5 + 1, "new-submission patch failure increments g_stat_pool_nopatch[5]");
+        CHECK(fb2 == g_pool_fallback_buf && fb2 != prev_sub_buf, "new-submission failure with unapplied changes serves fallback instead of earlier-submission table");
+        const uint8_t *fc2 = (const uint8_t *)fb2.contents + (fb2_gpu - fb2.gpuAddress);
+        CHECK(*(const uint32_t *)(const void *)fc2 == 0 && *(const uint64_t *)(const void *)(fc2 + 8) == pool_seen_gpu_t(MTLTextureType2D), "2D fallback table has n = 0 and valid seen address");
+        CHECK(*(const uint64_t *)(const void *)(fc2 + DMSH_POOL_HEAD) == g_dummy_tex_rid[MTLTextureType2D][NVN_DPF_FLOAT], "2D fallback table holds the 2D float dummy texture ID at e[0]");
+        CHECK(sp->buf == prev_sub_buf && sp->reg == reg_before, "failed new-submission lookup leaves snapshot untouched");
+        id<MTLBuffer> patched_new = lookup();
+        CHECK(patched_new && patched_new != prev_sub_buf && patched_new != g_pool_fallback_buf && sp->reg == g_reg_gen, "new-submission lookup recovers once allocation succeeds");
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "new-submission fallback recovery submission completed");
+
+        g_pool_spare_cap = saved_cap;
+    }
 
     printf("t_pool_replay: %d checks, %d failed\n", checks, failed);
     return failed != 0;

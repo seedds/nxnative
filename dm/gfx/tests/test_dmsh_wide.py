@@ -105,6 +105,21 @@ BOUNDED = bounded(LIGHT)
 
 
 class WideLoads(unittest.TestCase):
+    def test_sparse_reads_keep_the_packed_load(self):
+        src = BOUNDED
+        for lane, index in enumerate((3499, 3505, 3511, 3517)):
+            read = f'select(0u, (*spvDescriptorSet0.fp_s3)._m0[_{index}_b ? _{index}_i : 0], _{index}_b)'
+            line = next(line for line in src.splitlines() if read in line)
+            a, v = f'_{3600 + lane}', f'_{3610 + lane}'
+            branch = (f'    ulong {a} = dmsh_sparse_storage_address(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19]);\n'
+                      f'    uint {v};\n    if ({a} != 0ul)\n    {{\n        {v} = *(reinterpret_cast<const device uint*>({a}));\n    }}\n'
+                      f'    else\n    {{\n        {v} = {read};\n    }}\n')
+            src = src.replace(line, branch + line.replace(read, v))
+        out = wide_loads(src)
+        self.assertIn('packed_uint4 _dmw0 = _dmw0_in ?', out)
+        for lane, elem in enumerate('xyzw'):
+            self.assertIn(f'_{3610 + lane} = dmsh_sparse_word(_{3600 + lane}, _dmw0.{elem});', out)
+
     def test_bounded_words(self):
         out = wide_loads(BOUNDED)
         # read whole when the run's first and last words are inside the bound memory, else each word bounded as the translator bounds it
@@ -217,6 +232,15 @@ class ConstantReads(unittest.TestCase):
         src = 'uint ref(const device uint& word) { return word; }\n' + self.SRC
         src += '    uint _11 = ref((*spvDescriptorSet0.fp_s0)._m0[0]);\n'
         self.assertEqual(constant_reads(src, {0}), src)
+
+    def test_non_element_device_refs_do_not_block_unrelated_buffers(self):
+        src = ('struct dm_loop_state { uint c; };\n'
+               'template<typename T, size_t N> struct spvUnsafeArray { device T& operator [] (size_t pos) device { return elements[pos]; } T elements[N]; };\n'
+               'static inline void raw(const device _40& fp_s2) {}\n'
+               'kernel void main0(device dm_loop_state& dm_loop [[buffer(28)]]) {}\n' + self.SRC)
+        out = constant_reads(src, {0, 2})
+        self.assertIn('constant _40* fp_s0 [[id(3)]];', out)
+        self.assertIn('const device _40* fp_s2 [[id(6)]];', out)
 
 if __name__ == '__main__':
     unittest.main()

@@ -3,15 +3,17 @@
 Usage: nro_collect.py <RomFS> <out dir> [<nrr name>] [--missing-ok]
 Writes <out dir>/<name>.nro for each registered NRO found and <out dir>/nro.tsv (name, SHA-256, size, NRR, where it was found); exits 1 when a registered hash is not found.
 With --missing-ok such a hash goes to <out dir>/missing.tsv (SHA-256, NRR) instead: a game may decode its NRO at run time, so that no file holds it (Mario Tennis Fever), and the NSP script then captures it from a boot.
-An online SDK (ONLINE_SDKS: Epic Online Services, by its export EOS_Platform_Create) is listed with the name 'refused' and not written: the host refuses to load it.
+Every registered NRO found is written, including online SDKs such as Epic Online Services: on an offline Switch ldr:ro still loads them, and the host's offline network/SSL/account boundary keeps them offline.
 <nrr name> picks one NRR (default: every NRR; Super Smash Bros. Ultimate 13.0.5 ships 14, one per release, cross2_130004.nrr the newest, with the 98 current hashes).
 The game passes nn::ro::LoadModule the NRO's bytes; the host finds the rewritten copy by that SHA-256 (hle_ro.c), so the names here are only labels: nro<index> in hash order.
 Where: a loose file whose bytes at +0x10 are NRO0 (Hades and Hades II ship their EOS SDK so); the .nro files among the current files of an archive with an index (Super Smash Bros. Ultimate's data.arc,
 read by dm/gfx/tools/smash_arc.py: 98 NROs, while the NRRs of every older release also register 666 superseded copies the archive still holds, which are left out); else a scan of the
 other RomFS files for stored NROs and zstd frames that inflate to one (on data.arc: all 764 registered hashes in 7 minutes); and NERD's Hagi .nrolz files, an NRO compressed with
-LZ4 (the uncompressed size as a big-endian u32, then one LZ4 block), which Hagi unpacks and loads (Super Mario 3D All-Stars' Super Mario Sunshine: its statically recompiled game)."""
+LZ4 (the uncompressed size as a big-endian u32, then one LZ4 block), which Hagi unpacks and loads (Super Mario 3D All-Stars' Super Mario Sunshine: its statically recompiled game).
+Nintendo 64 – Nintendo Classics embeds its per-title NROs in zlib-compressed .dtz archives."""
 import hashlib, struct, sys
 from multiprocessing import Pool
+from hovercraft import read_dtz
 from romfs import os, open, mmap
 
 ZMAGIC = b'\x28\xb5\x2f\xfd'
@@ -50,19 +52,26 @@ def frame(mm, p, zstd):
     return b''.join(parts)
 
 
+def stored_nros(data, start, end, want):
+    p = data.find(b'NRO0', start, end)
+    while p != -1:
+        off = p - 0x10
+        size = nro_size(data[off:p + 0x30]) if off >= 0 else 0
+        if size and off + size <= len(data):
+            view = memoryview(data)[off:off + size]
+            h = hashlib.sha256(view).digest()
+            if h in want: yield h, off, bytes(view)
+        p = data.find(b'NRO0', p + 4, end)
+
+
 def scan(job):
     """NROs in [a, b) of one file: stored ones (NRO0 at +0x10) and zstd frames whose first block inflates to an NRO header. Returns [(sha256, path, offset, how, bytes)] of wanted ones"""
     path, a, b, want = job
     zstd = zstd_mod(); out = []
     with open(path, 'rb') as f:
         mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
-        p = mm.find(b'NRO0', a, b)
-        while p != -1:
-            s = p - 0x10; n = nro_size(mm[s:s + 0x40]) if s >= 0 else 0
-            if n and s + n <= len(mm):
-                body = mm[s:s + n]; h = hashlib.sha256(body).digest()
-                if h in want: out.append((h, path, s, 'stored', body))
-            p = mm.find(b'NRO0', p + 4, b)
+        for h, off, body in stored_nros(mm, a, b, want):
+            out.append((h, path, off, 'stored', body))
         p = mm.find(ZMAGIC, a, b)
         while p != -1:
             try:
@@ -77,20 +86,6 @@ def scan(job):
     return out
 
 
-# Online SDKs the host never loads, by what the module exports, whatever the game: Epic Online Services (Hades and Hades II load rom:/nro/EOSSDK-Switch-Shipping.nro; Hades' main
-# imports only EOS Auth, Connect and PlayerDataStorage, Epic-account cross-save the host cannot serve). Running it would at best fail its login, at worst wait on time-outs or contact
-# Epic's servers with a console identity the host makes up; refused, the game plays offline with local saves, as before the host loaded NROs
-ONLINE_SDKS = {'EOS_Platform_Create': 'Epic Online Services SDK'}
-
-
-def online_sdk(body):   # the online SDK an NRO is (by its exports), or None
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    import nso_syms
-    try: names = {n for n, defined, _ in nso_syms.dynsyms(body) if defined}
-    except Exception: return None
-    return next((what for sym, what in ONLINE_SDKS.items() if sym in names), None)
-
-
 def main():
     args = [a for a in sys.argv[1:] if a != '--missing-ok']; missing_ok = len(args) != len(sys.argv) - 1
     romfs, out = args[0], args[1]
@@ -103,7 +98,12 @@ def main():
     for dp, _, fs in os.walk(romfs):
         for f in sorted(fs):
             p = os.path.join(dp, f); sz = os.path.getsize(p)
-            if f.endswith('.nrr') or sz < 0x40: continue
+            if f.endswith('.nrr'): continue
+            if f.lower().endswith('.dtz') and want.keys() - found.keys():
+                data = read_dtz(p)
+                for h, off, body in stored_nros(data, 0, len(data), want.keys() - found.keys()):
+                    found[h] = (f'{os.path.relpath(p, romfs)}+{off:#x}', 'zlib', body)
+            if sz < 0x40: continue
             with open(p, 'rb') as fh: head = fh.read(0x40)
             if f.lower().endswith('.nrolz'):   # NERD's Hagi: LZ4 block behind its big-endian uncompressed size
                 import lz4.block
@@ -142,16 +142,12 @@ def main():
             for r in pool.imap_unordered(scan, jobs):
                 for h, path, off, how, body in r:
                     found.setdefault(h, (f'{os.path.relpath(path, romfs)}+{off:#x}', how, body))
-    rows, i, refused = [], 0, 0
-    for h in sorted(found):
+    rows = []
+    for i, h in enumerate(sorted(found)):
         where, how, body = found[h]
-        what = online_sdk(body)
-        if what:   # listed, not written: the host refuses to load it (hle_ro.c)
-            rows.append(f'refused\t{h.hex()}\t{len(body)}\t{want[h]}\t{how} {where} ({what})'); refused += 1; continue
-        name = f'nro{i}'; i += 1
+        name = f'nro{i}'
         open(os.path.join(out, name + '.nro'), 'wb').write(body)
         rows.append(f'{name}\t{h.hex()}\t{len(body)}\t{want[h]}\t{how} {where}')
-    if refused: print(f'{refused} NRO(s) of an online SDK refused, not rewritten (listed as refused in nro.tsv)')
     open(os.path.join(out, 'nro.tsv'), 'w').write('# name\tsha256\tsize\tnrr\twhere\n' + '\n'.join(rows) + '\n')
     miss = [h.hex() for h in want if h not in found]
     print(f'{len(found)} of {len(want)} registered NROs found ({sum(len(found[h][2]) for h in found) / 2**20:.1f} MB) → {out}')

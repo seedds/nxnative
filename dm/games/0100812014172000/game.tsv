@@ -1,0 +1,38 @@
+# Danganronpa: Trigger Happy Havoc Anniversary Edition, Switch update 1.0.1 (v65536).
+# Unity 2020.1.17f1 IL2CPP with FMOD and NintendoSDK_movie, SDK 10.4.1, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100812014172000
+program_id	0100812014172000
+
+# ---- App ----
+name	Danganronpa: Trigger Happy Havoc Anniversary Edition
+ipa	DanganronpaTriggerHappyHavocAnniversaryEdition.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=7d420713882ddb2ae2bc95c51822bc98	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Initialpack/switch-dr1-all.tp
+zip_store	.assets:.dat:.mp4:.resource:.ress:.tp:.wad:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reach +3.59 GiB of the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near depth to zero. The pipeline prebuild uses the same depth mode as live draws.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Danganronpa: Trigger Happy Havoc Anniversary Edition shaders

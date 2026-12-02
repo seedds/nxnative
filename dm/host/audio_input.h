@@ -7,6 +7,7 @@
 typedef struct dm_audio_input_stream dm_audio_input_stream;
 
 enum { DM_AUDIO_INPUT_PCM16 = 2, DM_AUDIO_INPUT_CHANNELS = 1, DM_AUDIO_INPUT_RATE = 48000, DM_AUDIO_INPUT_NAME_SIZE = 0x100 };
+enum { DM_AUDIO_INPUT_CLOSED = 0, DM_AUDIO_INPUT_STOPPED = 1, DM_AUDIO_INPUT_STARTED = 2 };
 
 #define DM_AUDIO_INPUT_DEVICE "AudioVirtualInput"
 
@@ -45,6 +46,11 @@ int dm_audio_input_free(const dm_audio_input_stream *stream);
 int dm_audio_input_read(dm_audio_input_stream *stream, void *dst, int frames);
 float dm_audio_input_gain(const dm_audio_input_stream *stream);
 void dm_audio_input_set_gain(dm_audio_input_stream *stream, float gain);
+
+// Optional lock-free wakeup invoked once per capture callback after new frames are published to stream.
+// Passing NULL detaches and waits for any in-flight callback to finish before returning.
+typedef void (*dm_audio_input_notify_fn)(void *ctx);
+void dm_audio_input_set_notify(dm_audio_input_stream *stream, dm_audio_input_notify_fn fn, void *ctx);
 
 // The platform callback supplies planar Float32 samples at the device sample rate.
 // Conversion and fan-out use preallocated queues and do not take locks.

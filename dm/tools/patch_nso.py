@@ -23,7 +23,7 @@ if capstone.cs_version()[0] != 5:   # the rewriter uses Capstone 5's names (CS_A
     sys.exit(f'[RED] Capstone {capstone.__version__} is unsupported; the rewriter requires Capstone 5.x. Run: {shlex.join([sys.executable, "-m", "pip", "install", "capstone>=5,<6"])}')
 from capstone import *
 from capstone.arm64 import ARM64_OP_IMM, ARM64_OP_MEM, ARM64_OP_REG
-import mod_layout, nso, nso_asm, nso_syms
+import exefs_patch, fps_target, mod_layout, nso, nso_asm, nso_code, nso_syms
 from nso_asm import *   # the instruction encoders (B, ADRP, LDRX, ...), shared with the per-build patch files
 
 # The NSP script terminates a failed or cancelled rewrite with SIGTERM. Exit through the pool's context manager so it reaps the workers too.
@@ -36,16 +36,37 @@ src, outdir, NAME = sys.argv[1], sys.argv[2], sys.argv[3]
 # An NSO, or an NRO (a module the game loads at run time with nn::ro, Super Smash Bros. Ultimate's fighter code), rewritten as an NSO of the same layout would be. nso.py checks the file
 # against its header before anything is allocated (a damaged module stops here with a [RED] line)
 MOD = nso.cli_read(src)
-ORIG_TEXT = bytes(MOD.image[:MOD.text_end])   # the text as the file has it, before any relayout, cut or site: <name>.changed.tsv compares against it
+# ---- Code patches of mods (DM_EXEFS_PATCHES; exefs_patch.py, docs/reference/rewriter.md "Code patches of mods rewritten with the module") ----
+# Applied to the raw NSO image before relayout and rewriting so mod .data writes and PC-relative references into .data move with mod_layout.py,
+# and mod code gets every Apple-platform rewrite (x18, system calls, timers, stack alignment, exclusive ordering). Words written in .text that
+# mod code does not reach join DATA_BLOCKS so relayout and the rewriter leave inline data intact.
+EXEFS_BAKED, EXEFS_WRITTEN, EXEFS_DATA_RANGES = [], set(), []
+if os.environ.get('DM_EXEFS_PATCHES'):
+    try:
+        _ex_files = exefs_patch.files_for(exefs_patch.split_dirs(os.environ['DM_EXEFS_PATCHES']), MOD.build_id.hex())
+        if _ex_files:
+            _ex_before = bytes(MOD.image)
+            EXEFS_BAKED, EXEFS_WRITTEN = exefs_patch.apply(MOD.image, len(MOD.image), _ex_files)
+            _ex_code, _ex_data = exefs_patch.code_words(MOD.image, _ex_before, EXEFS_WRITTEN, MOD.text_end, Cs(CS_ARCH_ARM64, CS_MODE_ARM))
+            EXEFS_DATA_RANGES = exefs_patch.data_ranges(_ex_data)
+            print(f'{NAME}: ExeFS code patches baked in: {len(EXEFS_BAKED)} file(s), {len(EXEFS_WRITTEN)} bytes; in text {len(_ex_code)} code words, {len(_ex_data)} data words left intact')
+    except exefs_patch.Error as e:
+        sys.exit(f'[RED] {NAME}: {e}')
+ORIG_TEXT = bytes(MOD.image[:MOD.text_end])   # the text as the file has it (with any baked ExeFS patches), before any relayout, cut or site: <name>.changed.tsv compares against it
 # Horizon maps modules at 4 KB, Apple hosts at 16 KB (W^X / signed __TEXT): move writable data up by whole 4 KB pages when it would share the code's 16 KB page (mod_layout.py)
-try: MOD, _relayout_D, _relayout_notes = mod_layout.relayout_module(MOD)
+_orig_data_off = MOD.segments[2][0]
+try: MOD, _relayout_D, _relayout_notes = mod_layout.relayout_module(MOD, extra_data_blocks=EXEFS_DATA_RANGES)
 except mod_layout.Error as e: sys.exit(f'[RED] {NAME}: {e}')
-if _relayout_D: print(f'{NAME}: ' + '; '.join(_relayout_notes))
+if _relayout_D:
+    print(f'{NAME}: ' + '; '.join(_relayout_notes))
+    if EXEFS_WRITTEN:
+        EXEFS_WRITTEN = {o + _relayout_D if o >= _orig_data_off else o for o in EXEFS_WRITTEN}
 bss = MOD.bss
+DATA_END = len(MOD.image) + bss
 # Every jump between the patch area and the code is a B (±128 MB). A patch area appended after the image (with bss) cannot reach the code when it would start beyond 112 MB (leaving 16 MB for the patch area): Metroid Dread's main has about 1.8 GB of bss (the engine's static heap); Engage's main starts its patch area at about 103 MB and keeps it after the image.
 # The patch area then sits FRONT bytes before the module base (PATCH_OFF is negative), and the output file holds only text + ro + data (FILE_IMAGE_LEN) followed by the patch area; the loader supplies zero pages for bss and the key page (IMAGE_SIZE is the whole image).
 # The key page stays after bss (the patch area reaches it through ADRP, ±4 GB). Modules below the limit produce output byte-identical to before
-NEAR_PATCH_OFF = ((((len(MOD.image) + bss + 0x3FFF) & ~0x3FFF) + 0x4000 + 0xFFFF) & ~0xFFFF)   # where an appended patch area would start (as in the else branch below)
+NEAR_PATCH_OFF = ((((DATA_END + 0x3FFF) & ~0x3FFF) + 0x4000 + 0xFFFF) & ~0xFFFF)   # where an appended patch area would start (as in the else branch below)
 FAR, FRONT = NEAR_PATCH_OFF > 0x7000000, 0x2000000
 # A text segment that ends within 32 MB of the ±128 MB reach (Monster Hunter Rise: 125.3 MB of text) puts the patch area right before the base instead. Its stubs follow the sites in address
 # order, so the last site's stub ends up about as far from it as the text is long. The first pass tries the gap that keeps every site in reach; when the patch area does not fit there
@@ -106,13 +127,14 @@ else:
 #     the repository's rules, an external-only provisional profile its own. Missing or ambiguous matches are reported and skipped; known builds retain their exact CUTS.
 #     A rule of several functions applies whole or not at all. For such a module <name>.match.tsv lists the cuts of the profile's registered builds of it and each patch's result,
 #     which the NSP script reports with the build (what an unregistered build lost)
+#     A function rule may also check relocated data through check(module, start), raising MatchError when the data differs from the patch's assumptions.
 #   sdk_patches.py's MATCH_CUTS are SDK-wide: every game's module of that name whose build has no CUTS, whatever the profile (a build that must keep Nintendo's code registers an
 #     empty CUTS list). They are fixes of Nintendo's code that hold for any game on a platform with a small address space; a build without a reviewed implementation of one keeps
 #     the original code, logged but not red (games without virtual address memory never reach it). engine_patches.py's MATCH_CUTS are engine-wide in the same way: fixes of
 #     middleware code (Unity, Unreal, ...) for every game's module that ships it, logged but not red where nothing matches
 #   CAPABILITIES = {build ID: (name,...)}: verified main-build features exposed by fixups metadata to the launcher
 #   BINDING = [{what, now, goal, purpose, why[, blocked or kept][, checked]}]: not read here; each patch's binding now and the loosest it could have (dm/tools/docs_patches.py "Binding", docs/agents/game-patches.md)
-SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS, keyed by module name)
+SHARED = ('sdk_patches.py', 'engine_patches.py')   # rules for every game's module of a kind: Nintendo's SDK, and engine code (their MATCH_CUTS and MATCH_STUBS, keyed by module name)
 PATCH_FILES = [os.path.join(os.path.dirname(os.path.abspath(__file__)), f) for f in SHARED] + sorted(glob.glob(os.path.join(glob.escape(os.path.dirname(os.path.abspath(__file__))), '../games/*/patches.py')))
 # Every folder given to glob is escaped: brackets in a parent folder (`Game [0400486024DEC000][v131072]`) are a character class to glob, and the search would find nothing
 # Profiles outside the repository (DM_GAMES_DIR, folders separated by os.pathsep, which is ':' as in dm/games/game.py: the NSP script's provisional profile of a game being brought up) may have a
@@ -122,13 +144,13 @@ patch_paths = {}
 for path in PATCH_FILES: patch_paths.setdefault(os.path.realpath(path), path)   # repeated roots and symlinks name the same file, not competing build claims
 PATCH_FILES = list(patch_paths.values())
 def load_patches():
-    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'CAPABILITIES': {}}, {}
+    tables, where = {'CUTS': {}, 'ALIAS_CUTS': {}, 'OBS': {}, 'FRAME_STEP': {}, 'STUBS': {}, 'MATCH_CUTS': {}, 'MATCH_FRAME_STEP': {}, 'MATCH_STUBS': {}, 'SDK_MATCH_CUTS': {}, 'SDK_MATCH_STUBS': {}, 'CAPABILITIES': {}}, {}
     for n, path in enumerate(PATCH_FILES):
         spec = importlib.util.spec_from_file_location(f'patches_{n}', path); m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
         for kind, table in tables.items():
-            if kind == 'SDK_MATCH_CUTS': continue
-            if kind == 'MATCH_CUTS' and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
-                for mod, rules in getattr(m, kind, {}).items(): tables['SDK_MATCH_CUTS'].setdefault(mod, []).extend(rules)
+            if kind in ('SDK_MATCH_CUTS', 'SDK_MATCH_STUBS'): continue
+            if kind in ('MATCH_CUTS', 'MATCH_STUBS') and os.path.basename(path) in SHARED:   # SDK-wide and engine-wide
+                for mod, rules in getattr(m, kind, {}).items(): tables['SDK_' + kind].setdefault(mod, []).extend(rules)
                 continue
             if kind in ('MATCH_CUTS', 'MATCH_FRAME_STEP', 'MATCH_STUBS'):
                 if os.path.basename(path) in SHARED: continue
@@ -186,15 +208,36 @@ STUB_MATCH = None
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
     from nso_match import locate_stub
     STUB_MATCH = locate_stub(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
-# The frame step state page is the page after the key page. An appended patch area starts on the first 64 KB boundary after the key page, which is that page itself when the key
-# page ends on such a boundary (Hades II's v0 main): a main that gets the state page then starts its patch area 64 KB later. Nothing has been written to the patch area yet, and
-# every other module keeps its layout
-if (BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH) and NAME == 'main' and not FAR and PATCH_OFF < KEY_PAGE_OFF + 0x4000 + 0x1000:
-    PATCH_OFF += 0x10000
+SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(NAME, [])
+SHARED_STUB_MATCHES = []
+if SHARED_STUB_RULES:
+    from nso_match import locate_stubs
+    SHARED_STUB_MATCHES = locate_stubs(IMG, TEXT_END, SHARED_STUB_RULES, red=False)
+# Keep the timing data on the writable page just after the key page. When that
+# is also the start of the appended patch area, move the executable area up.
+HAS_FRAME_STEP = NAME == 'main' and bool(BUILD_ID in PATCHES['FRAME_STEP'] or FS_MATCH)
+LIQUID_SITES = fps_target.liquid_render_limit(IMG, TEXT_END) if NAME == 'main' and not HAS_FRAME_STEP else ()
+LEVEL5_STARTUP = (fps_target.level5_startup_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+                  if NAME == 'main' and not HAS_FRAME_STEP and not LIQUID_SITES else None)
+TIMING_PAGE = KEY_PAGE_OFF + 0x4000
+if LIQUID_SITES and TIMING_PAGE >= 1 << 32:
+    print(f'[RED] {NAME}: Liquid Engine render period is out of range; keeping the original wait')
+    LIQUID_SITES = ()
+if LEVEL5_STARTUP and TIMING_PAGE >= 1 << 32:
+    print(f'[RED] {NAME}: Level-5 startup interval is out of range; keeping the original timing')
+    LEVEL5_STARTUP = None
+if HAS_FRAME_STEP or LIQUID_SITES or LEVEL5_STARTUP:
+    if FAR: IMAGE_SIZE = TIMING_PAGE + 0x4000
+    elif PATCH_OFF == TIMING_PAGE: PATCH_OFF += 0x10000
 ALIAS_APPLIED = [c for c in cuts if c[0] in ALIAS_OFFS]
 assert len(ALIAS_APPLIED) <= 32, f'too many ALIAS_CUTS ({len(ALIAS_APPLIED)} > 32)'
+def check_exefs_conflict(off, length, what):
+    w = globals().get('EXEFS_WRITTEN')
+    if w and any(o in w for o in range(off, off + length)):
+        sys.exit(f'[RED] {NAME}: ExeFS code patch conflicts with {what} at {off:#x}')
 for off, ob, nb, why in cuts:
     ob, nb = bytes.fromhex(ob), bytes.fromhex(nb)
+    check_exefs_conflict(off, len(ob), f'rewriter cut ({why})')
     assert len(ob) == len(nb) and IMG[off:off + len(ob)] == ob, f'cut original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     if off in ALIAS_OFFS: assert len(ob) <= 16 and off + len(ob) <= TEXT_END, f'ALIAS_CUT at {off:#x} exceeds loader bounds'
     IMG[off:off + len(nb)] = nb
@@ -212,13 +255,20 @@ for w in ue_cvar_why:
 
 # ---- A target frame rate the game steps by (main: dm/tools/fps_target.py finds it by the code that reads and sets it, without a build ID) ----
 # The fixups table names the global pointer and the field (FPS_TARGET_PTR, FPS_TARGET_FIELD); the host writes the profile's fps_target there (hle_fpslock.c)
-import fps_target
-FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_re_engine(bytes(IMG), TEXT_END, DATA_OFF) if NAME == 'main' else (None, None, '')
+LANOIRE_CLOCK, lanoire_why = fps_target.lanoire_clock(IMG, TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, '')
+if lanoire_why:
+    FPS_TARGET_PTR, FPS_TARGET_FIELD = LANOIRE_CLOCK[:2] if LANOIRE_CLOCK else (None, None)
+    fps_target_why = lanoire_why
+else:
+    FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find_float(bytes(IMG), TEXT_END, DATA_OFF, DATA_END) if NAME == 'main' else (None, None, '')
 FPS_TARGET_F32 = FPS_TARGET_PTR is not None
 if NAME == 'main' and not fps_target_why:
     FPS_TARGET_PTR, FPS_TARGET_FIELD, fps_target_why = fps_target.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
 if FPS_TARGET_PTR is not None: print(f'{NAME}: {fps_target_why} (fps_target.py)')
 elif fps_target_why.startswith('[RED] '): print(f'[RED] {NAME}: {fps_target_why[6:]}: the host cannot write it')
+FPS_INTERVAL_U8 = (fps_target.level5_live_interval(IMG, TEXT_END, RO_OFF, DATA_OFF, DATA_END)
+                   if NAME == 'main' and not HAS_FRAME_STEP and not LEVEL5_STARTUP else None)
+if FPS_INTERVAL_U8 is not None: print(f'{NAME}: Level-5 live frame interval at main+{FPS_INTERVAL_U8:#x} (fps_target.py)')
 
 # ---- Monolith's native interval (the wait and simulation step share it; no game/build offsets) ----
 import monolith_fps
@@ -233,8 +283,8 @@ UE_FIXED_PTR, UE_FIXED_FIELD, UE_FIXED_FLAG, ue_fixed_why = ue_fixed_rate.find(b
 if UE_FIXED_PTR is not None: print(f'{NAME}: {ue_fixed_why} (ue_fixed_rate.py)')
 elif ue_fixed_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_fixed_why[6:]}: the host cannot write it')
 
-# ---- Unity's frame rate (main: dm/tools/unity_fps.py finds Application.targetFrameRate and QualitySettings' vSyncCount through the engine's internal-call table, without a build ID) ----
-# The fixups table names their places (UNITY_TARGET_FPS; UNITY_QS_PTR, _IDX, _ARR, _SIZE, _VSYNC); the host writes the profile's fps_target there (hle_fpslock.c)
+# ---- Unity's frame rate (main: dm/tools/unity_fps.py) ----
+# The fixups name the internal-call settings and the NVN device's count and wait period. The host applies the profile's fps_target (hle_fpslock.c).
 import unity_fps
 UNITY_FPS, unity_why = unity_fps.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else ({}, '')
 if UNITY_FPS: print(f'{NAME}: {unity_why} (unity_fps.py)')
@@ -244,8 +294,9 @@ if '[RED] ' in unity_why: print(f'[RED] {NAME}: {unity_why}: the host cannot wri
 # Its constructor reserves 37 GB of address space for its pools. Its calls are cut, and observation gate OBS_UE_MALLOC goes on each (below), where x0 holds the object: the host gives
 # the object its own allocator's vtable there (dm/host/hle_uemalloc.c), whose place and slot layout the fixups table names (UE_MALLOC_VT, UE_MALLOC_SLOT)
 import ue_malloc
-UE_CALLS, UE_VT, UE_SLOT, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF)
+UE_CALLS, UE_VT, UE_SLOT, UE_PUBLISH, ue_why = ue_malloc.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF, DATA_END)
 for _c in UE_CALLS or ():
+    check_exefs_conflict(_c, 4, f'FMallocBinned3 cut ({ue_why})')
     cuts.append((_c, bytes(IMG[_c:_c + 4]).hex(), struct.pack('<I', NOP).hex(), f'{ue_why}: the constructor call → nop, gate OBS_UE_MALLOC on it (ue_malloc.py)'))
     struct.pack_into('<I', IMG, _c, NOP)
 if UE_CALLS: print(f'{NAME}: {ue_why}')
@@ -256,6 +307,7 @@ elif ue_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_why[6:]}: Unreal\'s 
 import unity_bucket
 UB_CUT, ub_why = unity_bucket.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, '')
 if UB_CUT:
+    check_exefs_conflict(UB_CUT[0], 4, f'Unity bucket cut ({ub_why})')
     cuts.append(UB_CUT); IMG[UB_CUT[0]:UB_CUT[0] + 4] = bytes.fromhex(UB_CUT[2])
     print(f'{NAME}: {ub_why}')
 elif ub_why.startswith('[RED] '): print(f'[RED] {NAME}: {ub_why[6:]}: its whole reservation stays')
@@ -267,6 +319,7 @@ sd_sites, sd_why = snowdrop_pools.find(bytes(IMG), TEXT_END) if NAME == 'main' e
 if sd_sites is not None:
     sd_sizes, sd_from = snowdrop_pools.profile_sizes()
     for off, ob, nb, why in snowdrop_pools.cuts(IMG, sd_sites, sd_sizes):
+        check_exefs_conflict(off, 4, f'Snowdrop pool cut ({why})')
         cuts.append((off, ob, nb, why))
         IMG[off:off + 4] = bytes.fromhex(nb)
     print(f'{NAME}: {sd_why}: large {sd_sizes[0]} MB, 512 KB pages {sd_sizes[1]} MB, 64 KB pages {sd_sizes[2]} MB ({sd_from})')
@@ -276,7 +329,7 @@ elif sd_why.startswith('[RED] '): print(f'[RED] {NAME}: {sd_why[6:]}: its 12 GB 
 # Observation gate OBS_UE_REGION goes on that store (below), the size register in the gate number's upper bits: the host gives the region what the alias region has room for there
 # (dm/host/hle_svc.c "Unreal's engine region"), where the engine would ask for 62 GB (16 GB in Unreal Engine 4.18)
 import ue_region
-UE_REGION, UE_REGION_REG, UE_REGION_X1, ue_region_why = ue_region.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, None, None, '')
+UE_REGION, UE_REGION_REG, UE_REGION_X1, UE_REGION_CALL, ue_region_why = ue_region.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, None, None, None, '')
 if UE_REGION is not None: print(f'{NAME}: {ue_region_why}')
 elif ue_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_region_why[6:]}: the engine asks for its whole default region')
 
@@ -285,6 +338,7 @@ elif ue_region_why.startswith('[RED] '): print(f'[RED] {NAME}: {ue_region_why[6:
 import ue_ring
 UE_RING, UE_RING_OLD, UE_RING_NEW, ue_ring_why = ue_ring.find(bytes(IMG), TEXT_END, RO_OFF, DATA_OFF) if NAME == 'main' else (None, None, None, '')
 if UE_RING is not None:
+    check_exefs_conflict(UE_RING, 4, f'Unreal ring cut ({ue_ring_why})')
     cuts.append((UE_RING, struct.pack('<I', UE_RING_OLD).hex(), struct.pack('<I', UE_RING_NEW).hex(), f'{ue_ring_why} (ue_ring.py)'))
     struct.pack_into('<I', IMG, UE_RING, UE_RING_NEW)
     print(f'{NAME}: {ue_ring_why}')
@@ -616,10 +670,10 @@ def site_gate(ins, kind, arg):
     gates.append((ret, kind, arg, ins.address))
     return start
 
-def site_obs(off, oid, word):
+def site_obs(off, oid, word, replay=None):
     """Observation gate: original entry instruction → enter the host gate (arg = observation number) → restore x29/x30 → execute the original instruction → jump back to off+4.
         The first half of the gate block is word-for-word isomorphic with site_gate; dm_gate saves x0–x28 and the flags in its frame and restores them, so a register keeps its value unless the callback writes it
-        (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). Any instruction that can be relocated takes one"""
+        (OBS_STDALLOC_INIT's x2, OBS_UE_REGION's size). A cut call can supply its own replay in place of the original instruction."""
     ins = dis(word, off)
     assert ins.mnemonic not in ('adr', 'adrp', 'b', 'bl', 'br', 'blr', 'ret', 'cbz', 'cbnz', 'tbz', 'tbnz') and not ins.mnemonic.startswith('b.') \
         and not (ins.mnemonic.startswith('ldr') and '[' not in ins.op_str) and not has18(ins), f'observation gate original instruction cannot be relocated {off:#x} {ins.mnemonic} {ins.op_str}'
@@ -629,10 +683,19 @@ def site_obs(off, oid, word):
     emit(BLR(30))
     ret = here()
     emit(LDP_POST(29, 30, 31, 16))
-    emit(word)
+    if replay is None: emit(word)
+    else: replay()
     emit(BX(here(), off + 4))
     gates.append((ret, 'obs', oid, off))
     return start
+
+def emit_ue_malloc_publication():
+    # The skipped BL may clobber x16/x17. Publish the host-initialized object in x0, then the address of its slot through the guest's relocated GOT entry.
+    allocator, got = UE_PUBLISH
+    emit(ADRP(16, here(), allocator)); emit(STRX(0, 16, (allocator & 0xfff) // 8))
+    emit(ADDI(16, 16, allocator & 0xfff))
+    emit(ADRP(17, here(), got)); emit(LDRX(17, 17, (got & 0xfff) // 8))
+    emit(STRX(16, 17))
 
 # ---- Exclusive windows ----
 EXCL_LD = ('ldxr', 'ldaxr', 'ldxp', 'ldaxp', 'ldxrb', 'ldaxrb', 'ldxrh', 'ldaxrh')
@@ -769,68 +832,19 @@ def site_retry_window(parts):
         emit(STRX(S, T)); emit(LDP(S, T, 31, -16)); emit(BX(here(), t)); emit(NOP)
     return start
 
-# ---- Function boundaries (eh_frame_hdr, or .eh_frame when a module has no .eh_frame_hdr) ----
-m0 = struct.unpack_from('<I', IMG, 4)[0]
-assert IMG[m0:m0 + 4] == b'MOD0'
-ehs_rel, ehe_rel = struct.unpack_from('<ii', IMG, m0 + 16)
-ehs, ehe = m0 + ehs_rel, m0 + ehe_rel
-def rd(o, enc):
-    fmt, app = enc & 0xF, enc & 0x70
-    spec, sz = {0x0: ('<Q', 8), 0x2: ('<H', 2), 0x3: ('<I', 4), 0x4: ('<Q', 8),
-                0xA: ('<h', 2), 0xB: ('<i', 4), 0xC: ('<q', 8)}[fmt]
-    v = struct.unpack_from(spec, IMG, o)[0]
-    if app == 0x10: v += o
-    if app == 0x30: v += ehs
-    return v, sz
-starts = set()
-if ehe > ehs:
-    _, penc, cenc, tenc = IMG[ehs:ehs + 4]
-    o = ehs + 4
-    _, s = rd(o, penc); o += s
-    nfde, s = rd(o, cenc); o += s
-    for _ in range(nfde):
-        a, s = rd(o, tenc); o += s
-        _, s = rd(o, tenc); o += s
-        starts.add(a)
-elif ehs_rel != 0:
-    # No .eh_frame_hdr (empty range in MOD0): devkitA64-linked modules (exlaunch plugins) point both ends at .eh_frame itself.
-    # Walk CIE/FDE records up to the zero terminator, indexing each CIE's 'R' pointer encoding by its offset.
-    cies, o = {}, ehs
-    while o + 8 <= len(IMG):
-        ln = struct.unpack_from('<I', IMG, o)[0]
-        if ln in (0, 0xFFFFFFFF) or ln < 4 or o + 4 + ln > len(IMG): break
-        cid = struct.unpack_from('<I', IMG, o + 4)[0]
-        if cid == 0:
-            ver = IMG[o + 8]
-            p = o + 9; aug = IMG[p:IMG.index(b'\0', p)].decode('latin1'); p += len(aug) + 1
-            if ver >= 4: p += 2   # address_size, segment_selector_size
-            for _ in range(2):    # code_alignment_factor (uleb), data_alignment_factor (sleb)
-                while IMG[p] & 0x80: p += 1
-                p += 1
-            if ver == 1: p += 1   # return_address_register
-            else:
-                while IMG[p] & 0x80: p += 1
-                p += 1
-            fenc = 0x00
-            if aug.startswith('z'):
-                while IMG[p] & 0x80: p += 1
-                p += 1
-                for c in aug[1:]:
-                    if c == 'R': fenc = IMG[p]; p += 1
-                    elif c == 'P': pe = IMG[p]; p += 1 + rd(p + 1, pe)[1]
-                    elif c == 'L': p += 1
-            cies[o] = fenc
-        else:
-            fenc = cies.get(o + 4 - cid)
-            if fenc is not None and fenc != 0xFF: starts.add(rd(o + 8, fenc)[0])
-        o += 4 + ln
-starts = sorted(x for x in starts if x < TEXT_END)
+# ---- Function boundaries ----
+starts = sorted({pc for pc, _ in nso_code.fde_table(IMG) if pc < TEXT_END})
 
 # ---- Linear scan to find all rewrite points (not relying on register read/write reports) ----
 # Data blocks in the text (nso_code.py: Absolum's main starts with 1.7 MB of them) are not code: words there that read as rewrite sites are left alone
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-import nso_code
 DATA_BLOCKS = nso_code.data_blocks(IMG, TEXT_END, md)
+if EXEFS_DATA_RANGES:   # inline data a baked ExeFS mod keeps between functions (exefs_patch.code_words), merged in address order
+    _db = sorted([list(r) for r in DATA_BLOCKS] + [list(r) for r in EXEFS_DATA_RANGES])
+    DATA_BLOCKS = []
+    for s_, e_ in _db:
+        if DATA_BLOCKS and s_ <= DATA_BLOCKS[-1][1]: DATA_BLOCKS[-1][1] = max(DATA_BLOCKS[-1][1], e_)
+        else: DATA_BLOCKS.append([s_, e_])
+    DATA_BLOCKS = [tuple(r) for r in DATA_BLOCKS]
 CODE_RANGES = list(zip([0] + [e for _, e in DATA_BLOCKS], [s for s, _ in DATA_BLOCKS] + [TEXT_END]))
 
 # ---- Hops: branches beyond a b's reach (GAP above) ----
@@ -1268,6 +1282,7 @@ def branch_entries(ranges):
     return out
 def code_ok(a): return any(s_ <= a < e_ for s_, e_ in CODE_RANGES)
 solved, entries_in, pad_starts, pads_at = {}, {}, [], {}
+callees = jump_solver.CalleeAnalyzer(IMG, code_ok)
 fde_starts = set(starts)
 def solve_fn(fa, fb, insl, outside=()):
     global pad_starts
@@ -1277,7 +1292,7 @@ def solve_fn(fa, fb, insl, outside=()):
     i, j = bisect.bisect_left(pad_starts, fa), bisect.bisect_left(pad_starts, fb)
     landing = {a: pads_at[a] for a in pad_starts[i:j]}
     unwound = (fa, fb) == func_of(fa) and fa in fde_starts   # a function its FDE describes, not a piece of text without unwind entries
-    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound)
+    solved[(fa, fb)] = jump_solver.solve(insl, IMG, code_ok, entries_in.get((fa, fb), ()), outside, landing, unwound, callees)
     return solved[(fa, fb)]
 def table_at(fa, fb, insl, at):
     """(targets, None) for the table the br at at reads, or (None, why)"""
@@ -1443,6 +1458,7 @@ for a in sorted(kinds):
 
 obs = list(PATCHES['OBS'].get(BUILD_ID, []))
 for off, oid, ow, why in obs:
+    check_exefs_conflict(off, 4, f'observation gate ({why})')
     w = struct.unpack_from('<I', IMG, off)[0]
     assert f'{w:08x}' == ow, f'observation gate original instruction mismatch {off:#x}: {w:08x}'
     # Any instruction site_obs can relocate: the gate frame saves x0–x28 and the flags and restores them (dm/host/entry.S), so the code around it sees its registers as they were
@@ -1495,13 +1511,18 @@ for _c in UE_CALLS or ():
 # Unreal's engine region (above): the gate on the store of its size, which the callback changes in that register and x1, the size the call asks for
 if UE_REGION is not None:
     assert UE_REGION_REG is not None, 'engine region gate has no size register'
+    check_exefs_conflict(UE_REGION, 4, f'engine region gate ({ue_region_why})')
     assert UE_REGION not in kinds and not any(lo <= UE_REGION < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region gate conflicts with a rewrite site {UE_REGION:#x}'
     region_obs.append((UE_REGION, OBS_UE_REGION | UE_REGION_REG << 8, f'{struct.unpack_from("<I", IMG, UE_REGION)[0]:08x}',
                        f'Unreal\'s engine region: its size in x{UE_REGION_REG}, stored before nninitStartup reserves it; the host gives what the alias region has room for (hle_svc.c)'))
     if UE_REGION_X1 is not None:   # the request's size set again after the store (TRIANGLE STRATEGY): mov x1, xS, so it takes what the gate gave S
+        check_exefs_conflict(UE_REGION_X1, 4, f'engine region size ({ue_region_why})')
         assert UE_REGION_X1 not in kinds and not any(lo <= UE_REGION_X1 < hi for wseg in windows for lo, hi in [(wseg[0].address, wseg[-1].address + 4)]), f'engine region size conflicts with a rewrite site {UE_REGION_X1:#x}'
         struct.pack_into('<I', IMG, UE_REGION_X1, 0xAA0003E1 | UE_REGION_REG << 16)
-for off, oid, ow, why in region_obs: use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16))); stat('obs')
+for off, oid, ow, why in region_obs:
+    check_exefs_conflict(off, 4, f'observation gate ({why})')
+    replay = emit_ue_malloc_publication if oid == OBS_UE_MALLOC and UE_PUBLISH else None
+    use_area(off); put_branch(off, site_obs(off, oid, int(ow, 16), replay)); stat('obs')
 obs += region_obs
 
 # ---- Frame step in whole vsyncs (the mains whose patch file has FRAME_STEP: The Legend of Zelda: Tears of the Kingdom 1.4.3, Breath of the Wild 1.9.0, Hyrule Warriors: Age of Calamity 1.3.0,
@@ -1527,17 +1548,14 @@ FS_STATE_OFF = 0
 STEP_MAX = 0   # n = the stubs give the game steps of at most n vsyncs (ctx.step_max): the fixups table says so (STEP_MAX n), and the host holds frames at most n vsyncs (nvn_fstep.h smax)
 RENDER_SCALE = 0   # n = the build has a render-scale stub (state +0x10) that takes scales up to n: the fixups table says so (RENDER_SCALE n), the loader holds DM_RENDER_SCALE to it and the launcher offers the setting up to it (dm/games/settings.tsv)
 FS_CAPABILITIES = set()   # capabilities the frame step stubs declare (ctx.capabilities)
-if (BUILD_ID in FRAME_STEP or FS_MATCH) and NAME == 'main':
-    FS_STATE_OFF = KEY_PAGE_OFF + 0x4000
-    if FAR:
-        # The loader supplies zero-filled BSS/key pages for a front patch area.
-        # Reserve the frame state after the key page there too; stubs reach it by ADRP.
-        IMAGE_SIZE = FS_STATE_OFF + 0x4000
+if HAS_FRAME_STEP:
+    FS_STATE_OFF = TIMING_PAGE
     assert FS_STATE_OFF % 0x1000 == 0 and (FAR or FS_STATE_OFF + 0x40 <= PATCH_OFF) and not any(IMG[FS_STATE_OFF:]), 'frame step state page'
 # What frame step and stub code (STUBS below) may write: a site whose original bytes match and that holds no rewrite site, the cuts list (<name>.cuts.tsv) that names it, and
 # data addresses read from the original text
 def stub_site(off, orig, what):
     ob = bytes.fromhex(orig)
+    check_exefs_conflict(off, len(ob), f'{what} site')
     assert IMG[off:off + len(ob)] == ob, f'{what} original bytes mismatch {off:#x}: {bytes(IMG[off:off + len(ob)]).hex()}'
     for o in range(off, off + len(ob), 4):
         assert o not in kinds and not any(seg[0].address <= o < seg[-1].address + 4 for seg in windows), f'{what} site is a rewrite site {o:#x}'
@@ -1545,6 +1563,30 @@ def stub_put(off, words, why, kind):
     old = bytes(IMG[off:off + 4 * len(words)])
     for i, w in enumerate(words): struct.pack_into('<I', IMG, off + 4 * i, w)
     cuts.append((off, old.hex(), bytes(IMG[off:off + 4 * len(words)]).hex(), why)); stat(kind)
+
+# Both paths use the same period from writable data. Keep the native wait,
+# tick accounting and Present call, and leave the simulation clock independent.
+for off, reg in zip(LIQUID_SITES, (8, 9)):
+    stub_site(off, struct.pack('<II', 0x528aaaa0 | reg, 0x72a840a0 | reg).hex(), 'Liquid Engine render limit')
+    stub_put(off, [ADRP(reg, off, TIMING_PAGE), 0xb9400000 | (reg << 5) | reg],
+             'Liquid Engine: read the render period in milliseconds', 'liquid_render_limit')
+
+if LEVEL5_STARTUP:
+    off, interval = LEVEL5_STARTUP
+    stub_site(off, ORIG_TEXT[off:off + 8].hex(), 'Level-5 startup interval')
+    use_area(off)
+    entry = here()
+    # Load the requested interval first. Zero executes the original read.
+    # The checked instruction after this site overwrites x8.
+    emit(ADRP(8, here(), TIMING_PAGE))
+    emit(0x39400114)  # ldrb w20,[x8]
+    emit(CBNZW(20, here(), entry + 20))
+    emit(ADRP(8, here(), interval))
+    emit(0x39400114 | ((interval & 0xfff) << 10))
+    emit(B(here(), off + 8))
+    stub_put(off, [B(off, entry), NOP], 'Level-5: select interval before the engine caches it', 'level5_startup_interval')
+    print(f'{NAME}: Level-5 startup frame interval read at main+{off:#x} (fps_target.py)')
+
 def stub_address(off, what, lo_off=None):   # ADRP and its low instruction (adjacent unless explicitly supplied), read from the original text
     lo_off = off + 4 if lo_off is None else lo_off
     assert lo_off > off and not (off | lo_off) & 3, f'{what}: invalid address instruction offsets'
@@ -1561,12 +1603,17 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
                                             put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if FS_MATCH else ''), 'frame_step'),
                                             state=FS_STATE_OFF, render_scale=0, step_max=0, base=FS_MATCH[1] if FS_MATCH else 0, others=FS_MATCH[2] if FS_MATCH else {},
                                             found=FS_MATCH[3] if FS_MATCH else None, capabilities=set(), address=lambda off, lo_off=None: stub_address(off, 'frame step', lo_off))
-    (FS_MATCH[0]['stub'] if FS_MATCH else FRAME_STEP[BUILD_ID])(fs); RENDER_SCALE = fs.render_scale; STEP_MAX = fs.step_max; FS_CAPABILITIES = fs.capabilities
+    (FS_MATCH[0]['stub'] if FS_MATCH else FRAME_STEP[BUILD_ID])(fs)
+    if stats.get('frame_step'):
+        RENDER_SCALE = fs.render_scale; STEP_MAX = fs.step_max; FS_CAPABILITIES = fs.capabilities
+    else:   # an all-or-nothing matched stub left everything out (a missing other): publish no state page, or the host would present at fps_target without stubs
+        FS_STATE_OFF = 0
 
 # ---- Stubs (the modules whose patch file has STUBS of their build) ----
 # A fix of the game's own code that needs more instructions than its sites hold: STUBS[build ID](ctx) in its patches.py assembles them into the patch area and branches there from
 # its sites, with the frame step's ctx (here / emit / site / put / address, above) and no state page, so the host's pacing does not change (FRAME_STEP would also make the host take
-# the main for one with a frame step). A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
+# the main for one with a frame step). ctx.unity_qs and ctx.unity_target carry the discovered Unity quality settings and targetFrameRate field, or None. A stub's code must hold nothing the rewriter would rewrite
+# (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
 if BUILD_ID in STUBS or STUB_MATCH:
@@ -1575,9 +1622,16 @@ if BUILD_ID in STUBS or STUB_MATCH:
                               put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'),
                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
                               base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {},
-                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False)
+                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
     (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
+for rule, base, others, found in SHARED_STUB_MATCHES:
+    use_area(base)
+    st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                               put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'))
+    rule['stub'](st)
 if NATIVE_FPS_BLOCKED: print(f'[RED] {NAME}: native frame target disabled: a required timing correction did not match')
 
 # ---- Spin waits (every module) ----
@@ -1955,7 +2009,13 @@ def movie_native_color_keys():
     return RO_OFF <= target < DATA_OFF and IMG[target:target + len(key)] == key
 
 with open(os.path.join(outdir, 'build_src.sha256'), 'w') as f:   # the same for every module: the rewriter and every patch file, by path from dm/tools
-    for src_ in (os.path.abspath(__file__), nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+    for src_ in (os.path.abspath(__file__), exefs_patch.__file__, mod_layout.__file__, nso.__file__, nso_code.__file__, nso_asm.__file__, nso_syms.__file__, ue_cvar.__file__, ue_malloc.__file__, fps_target.__file__, monolith_fps.__file__, ue_fixed_rate.__file__, unity_fps.__file__, unity_bucket.__file__, ue_region.__file__, ue_ring.__file__, snowdrop_pools.__file__, os.path.join(os.path.dirname(ue_malloc.__file__), 'loader_census.py'), *PATCH_FILES): f.write(hashlib.sha256(open(src_, 'rb').read()).hexdigest() + f'  {os.path.relpath(os.path.abspath(src_), os.path.dirname(os.path.abspath(__file__)))}\n')
+if EXEFS_BAKED:
+    with open(P('exefs.tsv'), 'w') as f:
+        f.write(f'# {NAME} {MOD.build_id.hex()[:32]}: ExeFS code patches baked in by patch_nso.py (exefs_patch.py): fnv64 of the file, its name, its path\n')
+        for p_, h_, _r in EXEFS_BAKED: f.write(f'{h_}\t{os.path.basename(p_)}\t{p_}\n')
+elif os.path.exists(P('exefs.tsv')):
+    os.unlink(P('exefs.tsv'))
 with open(P('fixups.tsv'), 'w') as f:
     f.write(f'# PATCH_OFF\t{PATCH_OFF:#x}\n# KEY_PAGE_OFF\t{KEY_PAGE_OFF:#x}\n# KEY_PAGE_SIZE\t0x4000\n# TEXT_END\t{TEXT_END:#x}\n# RO_OFF\t{RO_OFF:#x}\n# DATA_OFF\t{DATA_OFF:#x}\n')
     if FAR: f.write(f'# IMAGE_SIZE\t{IMAGE_SIZE:#x}\n# FILE_IMAGE_LEN\t{FILE_IMAGE_LEN:#x}\n')   # patch area before the base (negative PATCH_OFF): whole image size, length of the image part of the file
@@ -1963,13 +2023,22 @@ with open(P('fixups.tsv'), 'w') as f:
     for k in KEY_INDEX: f.write(f'# KEY_{k}_IDX\t{KEY_INDEX[k]}\n')
     if FS_STATE_OFF: f.write(f'# FPS_STATE_OFF\t{FS_STATE_OFF:#x}\n')   # frame step state page (FRAME_STEP): the loader writes the target fps there
     if UE_CALLS: f.write(f'# UE_MALLOC_VT\t{UE_VT:#x}\n# UE_MALLOC_SLOT\t{UE_SLOT:#x}\n')   # Unreal's FMallocBinned3 (ue_malloc.py): its vtable and the slot of its name getter, which names the slot layout
+    if UE_REGION_CALL is not None: f.write(f'# UE_REGION_RET\t{UE_REGION_CALL + 4:#x}\n')   # Unreal's engine region (ue_region.py): return address of its AllocateAddressRegion call (profile_guess.py unreal_region_sites)
     if FPS_TARGET_PTR is not None: f.write(f'# FPS_TARGET_PTR\t{FPS_TARGET_PTR:#x}\n# FPS_TARGET_FIELD\t{FPS_TARGET_FIELD:#x}\n')   # a target frame rate the game steps by (fps_target.py)
     if FPS_TARGET_F32: f.write('# FPS_TARGET_F32\t0x1\n')
+    if LANOIRE_CLOCK: f.write(f'# LANOIRE_RENDER_SKIP\t{LANOIRE_CLOCK[2]:#x}\n')
+    if FPS_INTERVAL_U8 is not None: f.write(f'# FPS_INTERVAL_U8\t{FPS_INTERVAL_U8:#x}\n')
+    if LEVEL5_STARTUP: f.write(f'# FPS_STARTUP_INTERVAL\t{TIMING_PAGE:#x}\n')
+    if LIQUID_SITES: f.write(f'# LIQUID_RENDER_PERIOD\t{TIMING_PAGE:#x}\n')
     if MONOLITH_INTERVAL is not None: f.write(f'# MONOLITH_INTERVAL\t{MONOLITH_INTERVAL:#x}\n')   # native wait and simulation interval (monolith_fps.py)
     if NATIVE_FPS_BLOCKED: f.write('# NATIVE_FPS_BLOCKED\t0x1\n')   # a required matched timing correction was not installed
     if UE_FIXED_PTR is not None: f.write(f'# UE_FIXED_RATE_PTR\t{UE_FIXED_PTR:#x}\n# UE_FIXED_RATE_FIELD\t{UE_FIXED_FIELD:#x}\n# UE_FIXED_RATE_FLAG\t{UE_FIXED_FLAG:#x}\n')   # Unreal's GEngine, UEngine::FixedFrameRate and bUseFixedFrameRate (ue_fixed_rate.py)
     if 'target' in UNITY_FPS: f.write(f"# UNITY_TARGET_FPS\t{UNITY_FPS['target']:#x}\n")   # Unity's Application.targetFrameRate (unity_fps.py)
     if 'qs' in UNITY_FPS: f.write(''.join(f'# UNITY_QS_{k}\t{v:#x}\n' for k, v in zip(('PTR', 'IDX', 'ARR', 'SIZE', 'VSYNC'), UNITY_FPS['qs'])))   # its QualitySettings' vSyncCount (unity_fps.py)
+    if 'nvn' in UNITY_FPS:
+        count, period = UNITY_FPS['nvn']
+        f.write(f'# UNITY_NVN_COUNT\t{count:#x}\n# UNITY_NVN_PERIOD\t{period:#x}\n')
+        if UNITY_FPS.get('nvn_single_vblank'): f.write('# UNITY_NVN_SINGLE_VBLANK\t0x1\n')
     if movie_native_color_keys(): f.write('# MOVIE_NATIVE_COLOR_KEYS\t0x1\n')
     for n, o in UE_CVARS.items(): f.write(f'# UE_CVAR:{n}\t{o:#x}\n')   # Unreal console variables (ue_cvar.py): the TAutoConsoleVariable registered under each name
     if RENDER_SCALE:   # a render-scale stub reads state +0x10, up to this scale (the loader holds DM_RENDER_SCALE to it; dm/games/settings.py offers the setting up to it)

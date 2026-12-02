@@ -1,0 +1,39 @@
+# Minecraft Dungeons 1.17.0.0, Unreal Engine 4.22, Nintendo SDK 7.7.0, NVN 53.311.
+
+# ---- Identity ----
+title_id	01006C100EC08000
+program_id	01006C100EC08000
+
+# ---- App ----
+name	Minecraft Dungeons
+ipa	MinecraftDungeons.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1769472	1.17.0.0	main=13f573e3017996e41e3018a128ea6944	subsdk0=53b869228939cca9485d8d758b153cf4	sdk=430702781e271d4efb48530edff83534
+package	v1769472
+shader_versions	v1769472
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Dungeons/Content/Paks/pakchunk4-Switch.pak
+zip_store	.mp4:.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resources. The existing slot-17 FMallocBinned3 replacement fits the 5 GiB layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+
+# ---- Shaders ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Minecraft Dungeons shaders
+# The game sets the NVN near plane to zero in startup.
+depth_mode	zero

@@ -1,0 +1,35 @@
+# Rune Factory: Guardians of Azuma 1.1.4, Unreal Engine 5.4.4, Nintendo SDK 18.3.1, NVN.
+title_id	01003AF0200B0000
+program_id	01003AF0200B0000
+name	Rune Factory: Guardians of Azuma
+ipa	RuneFactoryGuardiansOfAzuma.ipa
+app_category	public.app-category.games
+
+build	v589824	1.1.4	main=a91a871f86de1a9355dd19f61c7ba74a	subsdk0=98be7d979f987d444eed189dee9c3b4e	sdk=ad9ee4518b1d8ca811fbdf35fc4f26d5
+package	v589824
+shader_versions	v589824
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Game/Content/Paks/Game-Switch.ucas
+zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# The NPDM declares 32 MiB of system resources. The shared Unreal
+# engine-region and allocator rules fit startup into the compact layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+# Use the game's NVN depth mode for offline pipeline bases.
+depth_mode	zero
+
+# Use the existing Unreal frame-rate controls found through console-variable registration.
+fps_target	60
+
+# The vertex shaders select buffer textures at runtime through NVN's c2 tables.
+tex_dyn_slots	on
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Rune Factory: Guardians of Azuma shaders

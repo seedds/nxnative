@@ -1,0 +1,41 @@
+# PARANORMASIGHT: The Seven Mysteries of Honjo 1.2, Nintendo SDK 14.3.0, Unity 2021.3.8f1 IL2CPP on NVN.
+
+# ---- Identity ----
+title_id	01006E5019C5A000
+program_id	01006E5019C5A000
+
+# ---- App ----
+name	PARANORMASIGHT: The Seven Mysteries of Honjo
+ipa	ParanormasightTheSevenMysteriesOfHonjo.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.2	main=bf6466fea06bea4e1f31e90bdd78bd3c	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The uncapped allocator reserves 3.14 GiB and startup reaches +4.31 GiB of the 4.375 GiB alias region.
+stdalloc_cap	0x40000000
+
+# ---- NVN ----
+# Match the game's near plane for offline pipelines.
+depth_mode	zero
+# The shared Unity matcher finds vSyncCount and targetFrameRate from internal calls.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	PARANORMASIGHT: The Seven Mysteries of Honjo shaders

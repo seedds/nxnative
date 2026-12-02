@@ -9301,8 +9301,8 @@ static NSString *pso_manifest_downloaded_path(void) {
     const char *save = getenv("DM_SAVE");
     return save && *save ? [[@(save) stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"pso_manifest.tsv.gz"] : nil;
 }
-// Read a prewarm list (plain UTF-8 or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported).
-static NSString *pso_manifest_read(NSString *path) {
+// Read a prewarm list as raw UTF-8 bytes (plain or gzip-compressed, detected by the gzip magic 1f 8b; multi-member streams supported).
+static NSData *pso_manifest_read_data(NSString *path) {
     NSData *raw = [NSData dataWithContentsOfFile:path];
     if (!raw) return nil;
     const uint8_t *b = raw.bytes;
@@ -9331,9 +9331,13 @@ static NSString *pso_manifest_read(NSString *path) {
         }
         inflateEnd(&zs);
         if (rc != Z_STREAM_END) return nil;
-        return [[NSString alloc] initWithData:out encoding:NSUTF8StringEncoding];
+        return out;
     }
-    return [[NSString alloc] initWithData:raw encoding:NSUTF8StringEncoding];
+    return raw;
+}
+static NSString *pso_manifest_read(NSString *path) {
+    NSData *d = pso_manifest_read_data(path);
+    return d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
 }
 static _Atomic int g_warm_capped;   // warm_parse hit the row cap (skip arch_sweep; pso_user_record records skipped rows that a draw builds)
 static _Atomic int g_warm_budget_stop;   // 1 = OS memory pressure, 2 = low memory headroom (stops prewarm early)
@@ -15620,33 +15624,47 @@ static void warm_enqueue(WarmItem *item) {
     os_unfair_lock_unlock(&g_warm_lock);
 }
 // The lists' lines as tasks; *lines: the lines they hold. max_lines > 0 caps total accepted rows (recording skipped count in *skipped and g_warm_capped).
+// Scans the raw UTF-8 buffer in one pass so large manifests avoid allocating NSString/NSArray copies of every line (especially rows skipped past the cap).
 static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_lines, long *lines, long *skipped) {
     NSMutableArray<WarmTask *> *tasks = [NSMutableArray array]; NSMutableDictionary<NSString *, WarmTask *> *pairs = [NSMutableDictionary dictionary];
-    NSMutableSet<NSString *> *seen = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
+    NSMutableSet<NSString *> *seen_c = [NSMutableSet set], *stale = [NSMutableSet set]; long n = 0, drop = 0;
     NSMutableSet<NSData *> *seen_k = [NSMutableSet set];   // rows recorded before pso_key_norm that are one pipeline now
     NSMutableDictionary<NSString *, NSMutableSet<NSData *> *> *seen_mesh = [NSMutableDictionary dictionary];
     int capped = 0;
+    char hex[sizeof(pso_skey) * 2 + 1];
     for (NSString *path in paths) {
         if (capped) break;
         @autoreleasepool {
-            NSString *txt = pso_manifest_read(path);
-            if (!txt) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
-            { unsigned long nl = 0; for (NSString *l in [txt componentsSeparatedByString:@"\n"]) nl += l.length && ![l hasPrefix:@"#"];
-              MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl); }   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
-            for (NSString *line in [txt componentsSeparatedByString:@"\n"]) {
-                if (!line.length || [line hasPrefix:@"#"]) continue;
+            NSData *data = pso_manifest_read_data(path);
+            if (!data) { MLOG("[RED] cannot read prewarm list: %s", path.UTF8String); continue; }
+            const char *p = (const char *)data.bytes, *end = p + data.length;
+            unsigned long nl = 0;
+            while (p < end) {
+                const char *line = p;
+                const char *eol = memchr(p, '\n', (size_t)(end - p));
+                const char *le = eol ? eol : end;
+                p = eol ? eol + 1 : end;
+                size_t len = (size_t)(le - line);
+                if (!len || line[0] == '#') continue;
+                nl++;
                 if (capped) { drop++; continue; }
-                if ([seen containsObject:line]) continue;
-                [seen addObject:line];
-                NSArray<NSString *> *c = [line componentsSeparatedByString:@"\t"];
+                if (len < 2 || line[1] != '\t') continue;
+                const char *c1 = line + 2;
+                const char *tab2 = memchr(c1, '\t', (size_t)(le - c1));
+                size_t c1_len = (size_t)((tab2 ? tab2 : le) - c1);
                 WarmTask *t = nil;
-                if ([c[0] isEqualToString:@"C"] && c.count >= 2) {
-                    if (!c[1].length || warm_stale(c[1], stale)) continue;
-                    if (stage_of(warm_map_stage(c[1])) != 5) continue;
+                if (line[0] == 'C') {
+                    if (!c1_len) continue;
+                    NSString *ckey = [[NSString alloc] initWithBytes:c1 length:c1_len encoding:NSUTF8StringEncoding];
+                    if (!ckey || [seen_c containsObject:ckey]) continue;
+                    [seen_c addObject:ckey];
+                    if (warm_stale(ckey, stale) || stage_of(warm_map_stage(ckey)) != 5) continue;
                     if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
-                    t = [WarmTask new]; t->kind = 2; t->key = c[1]; t->stage = 5; [tasks addObject:t];
-                } else if ([c[0] isEqualToString:@"R"] && c.count >= 2) {
-                    pso_skey sk; if (pso_skey_parse(c[1].UTF8String, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt)) continue;
+                    t = [WarmTask new]; t->kind = 2; t->key = ckey; t->stage = 5; [tasks addObject:t];
+                } else if (line[0] == 'R') {
+                    if (!c1_len || c1_len > sizeof(pso_skey) * 2) continue;
+                    memcpy(hex, c1, c1_len); hex[c1_len] = 0;
+                    pso_skey sk; if (pso_skey_parse(hex, &sk) || !pso_formats_valid(sk.k.cfmt, sk.k.dfmt, sk.k.sfmt)) continue;
                     NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk]; if ([seen_k containsObject:kd]) continue;
                     [seen_k addObject:kd];
                     NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
@@ -15656,10 +15674,17 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                     t = pairs[pk];
                     if (!t) { t = [WarmTask new]; t->kind = 1; t->vkey = vkey; t->fkey = fkey; t->rs = [NSMutableArray array]; pairs[pk] = t; [tasks addObject:t]; }
                     [t->rs addObject:kd];
-                } else if ([c[0] isEqualToString:@"M"] && c.count == 3) {
-                    pso_skey sk; if (pso_mesh_skey_parse(c[2].UTF8String, &sk)) continue;
+                } else if (line[0] == 'M' && tab2) {
+                    const char *c2 = tab2 + 1;
+                    if (memchr(c2, '\t', (size_t)(le - c2))) continue;   // M rows have exactly 3 columns
+                    size_t c2_len = (size_t)(le - c2);
+                    if (!c2_len || c2_len > sizeof(pso_skey) * 2) continue;
+                    memcpy(hex, c2, c2_len); hex[c2_len] = 0;
+                    pso_skey sk; if (pso_mesh_skey_parse(hex, &sk)) continue;
+                    NSString *c1s = [[NSString alloc] initWithBytes:c1 length:c1_len encoding:NSUTF8StringEncoding];
+                    if (!c1s) continue;
                     NSString *vkey = warm_key(sk.vs, sizeof sk.vs), *fkey = warm_key(sk.fs, sizeof sk.fs);
-                    NSString *tkey = [c[1] isEqualToString:@"-"] ? nil : c[1];
+                    NSString *tkey = [c1s isEqualToString:@"-"] ? nil : c1s;
                     if (!vkey.length || warm_stale(vkey, stale) || (fkey.length && warm_stale(fkey, stale)) ||
                         (tkey && (!tkey.length || warm_stale(tkey, stale)))) continue;
                     // warm_shader caches by name, so reject a mismatched stage before it can publish a shader.
@@ -15667,8 +15692,8 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                         (fkey.length && ![warm_map_stage(fkey) isEqualToString:@"pixel"]) ||
                         (tkey && ![warm_map_stage(tkey) isEqualToString:@"task"])) continue;
                     NSData *kd = [NSData dataWithBytes:&sk length:sizeof sk];
-                    NSMutableSet<NSData *> *seen_for_task = seen_mesh[c[1]];   // The same mesh state with a different task shader is a different pipeline.
-                    if (!seen_for_task) { seen_for_task = [NSMutableSet set]; seen_mesh[c[1]] = seen_for_task; }
+                    NSMutableSet<NSData *> *seen_for_task = seen_mesh[c1s];   // The same mesh state with a different task shader is a different pipeline.
+                    if (!seen_for_task) { seen_for_task = [NSMutableSet set]; seen_mesh[c1s] = seen_for_task; }
                     if ([seen_for_task containsObject:kd]) continue;
                     [seen_for_task addObject:kd];
                     if (max_lines > 0 && n >= max_lines) { capped = 1; drop++; continue; }
@@ -15678,6 +15703,7 @@ static NSArray<WarmTask *> *warm_parse_cap(NSArray<NSString *> *paths, long max_
                 } else continue;
                 n++;
             }
+            MLOG("pipeline prewarm list %s: %lu lines", path.UTF8String, nl);   // Diagnostics: how many lines each manifest gave (when a device warms up 0, shows which one was missing)
         }
     }
     atomic_store(&g_warm_capped, capped);

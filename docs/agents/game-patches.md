@@ -90,6 +90,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
 | [Kirby's Dream Buffet](#kirbys-dream-buffet) | 0 | 0 | 1 | 0 | 0 | `game` ×2 |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` |
 | [Mario + Rabbids® Sparks of Hope](#mario--rabbids-sparks-of-hope) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` |
@@ -466,6 +467,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, race, at goal, checked: the complete callback and its slot accessor in 1.0.0 and 1.0.1, with the failure traced on 1.0.1: first-run auto-load selects gameplay slots only. The game's first-run callback treats its settings slot as a gameplay save, and that late load failure clears the slot the player chose
 
 - **function-matched** (`main` of builds without CUTS): first-run auto-load selects gameplay slots only: 1 function, 1 cut
+
+### Library Of Ruina
+
+[Library Of Ruina](../../dm/games/0100E7A019246000/README.md), `0100E7A019246000`, [patches.py](../../dm/games/0100E7A019246000/patches.py).
+
+- **`game`**, runtime, at goal, checked: Switch 1.03 title controller and option layout: Use initialized game options when the title controller runs before the splash ends. The game's EntryScene reads its own options before its splash callback assigns them; the global game manager has already loaded the options that govern this transition
+
+- **function-matched stub** (`main` of builds without STUBS): Use initialized game options when the title controller runs before the splash ends: a function of 0x1b4 bytes, `+0xdc` in it
 
 ### Luigi's Mansion 3
 

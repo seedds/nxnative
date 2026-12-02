@@ -768,6 +768,22 @@ class Bounds(Solver):
         t = [40, 44, 48]; self.table(t)
         self.assertEqual(self.site(w), t)
 
+    def test_masked_loop_with_its_base_set_after_the_dispatch(self):
+        # Sayonara Wild Hearts 1.3.3 main+0x3c60b0 (issue #594): and w13,w13,#7; cmp w13,#7; b.eq; ldrsw x13,[x16,x13,lsl #2]; add x18,x13,x16; mov w13,w9; br x18,
+        # x16 set in a block after the dispatch that branches back, another loop's base in x16 further on: 7 entries
+        t = [4, 12, 40, 48, 64, 68, 72]; self.table(t)
+        w = [B(0, 48), NOP, NOP, and_w(13, 13, 3), cmp_w(13, 7), bcond(EQ, 20, 72), ldrsw(13, 16, 13), ADDR(18, 13, 16), mov_w(13, 9), BR(18), NOP, B(44, 4),
+             ADRP(16, 48, self.TABLE), ADDI(16, 16, 0), B(56, 4), ADRP(16, 60, 0x5000), NOP, NOP, RET]
+        self.assertEqual(self.site(w), t)
+        for change in ({3: NOP},                                     # no mask: the index is unbounded
+                       {4: cmp_w(13, 6)},                            # 7 stays in: the eighth entry is no instruction
+                       {11: B(44, 24)},                              # a target that loops back past the guard
+                       {16: ADRP(16, 64, 0x5000), 17: B(68, 4)}):    # a target that sets another base and loops back
+            with self.subTest(change=sorted(change)):
+                v = list(w)
+                for k, word in change.items(): v[k] = word
+                self.assertIsNone(self.site(v))
+
     def test_page_zero_numbers_are_no_base(self):
         # Cuphead 1.3.7 main+0x59dc90: x12 is one loop's base and another's constant 1 (mov w12,#1); a path with a number in page zero never reaches a table load
         t = [48, 52, 56]; self.table(t)

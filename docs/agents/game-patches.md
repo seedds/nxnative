@@ -74,7 +74,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 |---|---|---|---|---|---|---|
 | [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `build` → `game` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` |
-| [Avatar Legends™: The Fighting Game](#avatar-legends-the-fighting-game) | 1 | 0 | 0 | 0 | 0 | `build` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
 | [Catherine: Full Body](#catherine-full-body) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
@@ -293,15 +292,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
   </details>
 
-
-### Avatar Legends™: The Fighting Game
-
-[Avatar Legends™: The Fighting Game](../../dm/games/0100CBB027BA4000/README.md), `0100CBB027BA4000`, [patches.py](../../dm/games/0100CBB027BA4000/patches.py).
-
-- **`build`**, runtime, at goal, checked: 1.0.5: Main.nrr registers only EOS; the startup load loop excludes all four Kitt modules: skip EOS module loading during offline startup. The cut relies on the game startup code and the NRO and NRR contents of this update
-
-- **1.0.5 `main`** `111d0adc…` ([patches.py:7](../../dm/games/0100CBB027BA4000/patches.py#L7))
-  - cut `+0x1e5780`: take the empty NRO list branch during offline startup
 
 ### Batman: Arkham Knight
 

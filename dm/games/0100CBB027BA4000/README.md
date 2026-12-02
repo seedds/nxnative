@@ -4,7 +4,7 @@ The [profile](game.tsv) registers the Switch update 1.0.5 (`v327680`, game build
 
 ## Offline startup
 
-The game scans `rom:/nro/` and aborts if NRR registration or NRO loading fails. In this update, `Main.nrr` registers only Epic Online Services (EOS), which the host refuses, and the load loop already excludes the four Kitt modules. The failure from `RegisterModuleInfo` at `main+0x1e5894` produced abort result `0x216` with return address `main+0x1e5ac0`. The [build-bound patch](patches.py) takes the game's existing empty-list branch at `main+0x1e5780`. This works around the game's assumption that EOS must load at startup on an offline host. The loaded game build and its NRO contents must be checked again for an update. [Online SDK handling](../../../docs/reference/services.md#online-sdks-in-nros-are-never-loaded)
+The game scans `rom:/nro/` and aborts (`Result 0x216`) if NRR registration or NRO loading fails. In 1.0.5, `Main.nrr` registers `nro/EOSSDK-Switch-Shipping.nro` (the load loop excludes the four Kitt modules). The host now collects and loads registered online SDK NROs while keeping them offline through the network/SSL/account stubs, so 1.0.5 loads `EOSSDK-Switch-Shipping.nro` (53 imports bound) and boots without any game patch (retiring the previous build-bound cut). [Online SDKs in NROs](../../../docs/reference/services.md#online-sdks-in-nros)
 
 ## Memory and shaders
 

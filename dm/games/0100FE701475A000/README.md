@@ -22,7 +22,7 @@ Build the base NSP plus update with the NSP script's `--platform mac` and run it
 
 ## Found on this game
 
-- **EOS initialization.** The generic unresolved-import stub reported success and the game dereferenced a null platform. The host now supplies `EOS_NotImplemented` for the unresolved import. [Online SDKs in NROs are never loaded](../../../docs/reference/services.md#online-sdks-in-nros-are-never-loaded)
+- **EOS initialization.** The generic unresolved-import stub reported success and the game dereferenced a null platform. The host now supplies `EOS_NotImplemented` as a fallback when no EOS NRO is loaded (and otherwise loads the NRO). [Online SDKs in NROs](../../../docs/reference/services.md#online-sdks-in-nros)
 - **EOS lobby calls in local character selection.** The game still called two lobby helpers after initialization failed. The calls at `main+0xa33e54` and `main+0xa33eac` pass through `main+0x75ae00` to query the lobby interface and dereference the null wrapper at `main+0x6d1b4c`. A function-matched patch omits those calls and leaves the local player state updates in the same routine. [Rewriter patch](patches.py)
 
 ## Open

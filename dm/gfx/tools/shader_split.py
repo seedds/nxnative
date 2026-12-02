@@ -667,6 +667,41 @@ def glslc_stage(ctl, code):
     return 'cs' if code[:4] == CS_MAGIC or headerless_cs else sph_stage(code) if code[:4] == GFX_MAGIC and len(code) >= 0x34 else None
 
 
+def glslcobj_shaders(data, label):
+    """Read the paired graphics stages from a loose .glslcobj (Monster Boy).
+
+    The header holds a stage count, a name length including the terminator,
+    and one absolute u64 offset per stage. A stage record holds four u32s
+    (stage ID, code size, control size, absolute control offset), then code.
+    """
+    if len(data) < 24:
+        red(f'{label}: truncated GLSLCOBJ header')
+    count, name_size, first, second = struct.unpack_from('<IIQQ', data)
+    if count != 2 or not name_size or 24 + name_size > first or not first < second < len(data):
+        red(f'{label}: invalid GLSLCOBJ stage table')
+    if data[24 + name_size - 1] != 0:
+        red(f'{label}: unterminated GLSLCOBJ program name')
+
+    found = []
+    for start, end in ((first, second), (second, len(data))):
+        code_start = start + 16
+        if code_start > end:
+            red(f'{label}: truncated GLSLCOBJ stage header at {start:#x}')
+        stage_id, code_size, ctl_size, ctl_start = struct.unpack_from('<4I', data, start)
+        code_end = code_start + code_size
+        ctl_end = ctl_start + ctl_size
+        if code_end > ctl_start or ctl_end > end:
+            red(f'{label}: invalid GLSLCOBJ stage bounds at {start:#x}')
+        code, ctl = data[code_start:code_end], data[ctl_start:ctl_end]
+        stage = glslc_stage(ctl, code)
+        if stage is None or {'vs': 0, 'ps': 1}.get(stage) != stage_id or any(row[1] == stage for row in found):
+            red(f'{label}: invalid GLSLCOBJ stage at {start:#x}')
+        if why := check(label, stage, ctl, code):
+            red(f'{label}: GLSLCOBJ {stage}: {why}')
+        found.append((f'{label}#var', stage, ctl, code))
+    return found
+
+
 HBH1 = b'HBH1'
 
 
@@ -5828,6 +5863,10 @@ def scan_file_in(args):
     import idcl, kpka
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
+    if ext.lower() == '.glslcobj':
+        with open(path, 'rb') as f:
+            found = glslcobj_shaders(f.read(), '/' + rel)
+        return rel, uniq_keys(found), var_pairs(found), {}
     if ext.lower() == '.tiger':
         from tiger import shader_sections
         sections = shader_sections(path, '/' + rel)

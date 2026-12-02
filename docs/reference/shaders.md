@@ -399,6 +399,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** such an output is read by its section headers (+0x4c section count, section *i*'s header at +0x90 + 0x90 *i*, type 0 = GPU code; `glslc_program`; the same headers SDK 4's outputs are read through, [GLSLC outputs read through their section headers](#glslc-outputs-read-through-their-section-headers)), and its stages are paired with each other, not as single-stage programs. The NSP script now stops at the split when it finds none.
 - **Found on:** [Baba Is You](../../dm/games/01002CD00A51C000/README.md#shaders).
 
+### Paired NVN stages in GLSLCOBJ files
+
+- **Symptom:** the shader split finds zero shaders even though RomFS contains loose `.glslcobj` files.
+- **Cause:** each file stores a program name and an offset table followed by raw vertex and pixel code and control sections. It has no whole-output GLSLC header for the generic scanner to find.
+- **Fix:** `glslcobj_shaders` checks the indexed stage bounds and verifies each stage ID against its code header. It passes both stages to the existing NVN shader readers and preserves their pairing for pipeline prebuild.
+- **Found on:** [Monster Boy and the Cursed Kingdom](../../dm/games/01006F7001D10000/README.md) 1.0.5. The 202 files under `glsl/compiled/` yield 398 unique stages and 199 pairs.
+
 ### GLSLC outputs in a zip archive, and those NROs compile at run time
 
 - **Symptom:** an NVN game's split finds none of its shipped shaders, and the ones it compiles at run time were not captured: the game's renderer is in NROs that call `glslcCompile`, and its whole RomFS is one zip.

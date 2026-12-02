@@ -105,6 +105,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 case Instruction.FindMSBU32:
                 case Instruction.Floor:
                 case Instruction.FusedMultiplyAdd:
+                case Instruction.HyperbolicTangent:
                 case Instruction.IsNan:
                 case Instruction.LogarithmB2:
                 case Instruction.LogicalAnd:

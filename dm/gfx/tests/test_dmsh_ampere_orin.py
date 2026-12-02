@@ -51,13 +51,12 @@ KNOWN = {
     'imma_16832_s8': 'IMMA is not implemented', 'i2i_s8_sat': 'I2I .SAT is not implemented', 'i2i_u16_sat': '(as i2i_s8_sat)',
     'iadd_sat': 'PLOP3 with .SIGN register sources (0x21f) is not implemented', 'isub_sat': '(as iadd_sat)',
     'prmt': 'PRMT modes other than the index form (.F4E .B4E .RC8 .ECL .ECR .RC16) are not implemented',
-    'mufu_tanh': 'MUFU.TANH is not implemented', 'mufu_tanh_f16x2': '(as mufu_tanh)',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
 }
 # Ops that run Metal's own approximation (MUFU, and the divisions built on it): compared and reported, never failed
 APPROX = {'mufu_ex2', 'mufu_ex2_ftz', 'mufu_lg2', 'mufu_lg2_ftz', 'mufu_rcp', 'mufu_rcp_ftz', 'mufu_rsqrt', 'mufu_rsqrt_ftz', 'mufu_sqrt', 'mufu_sqrt_ftz', 'mufu_sin',
-          'mufu_cos', 'mufu_ex2_f16x2', 'fdiv_full', 'fdiv_approx',
+          'mufu_cos', 'mufu_ex2_f16x2', 'mufu_tanh', 'mufu_tanh_f16x2', 'fdiv_full', 'fdiv_approx',
           # HMMA with an f16 accumulator: one block of 8 rounded once (PR #1897) matches 99.97 %; the rest are 1-2 ULP where the sum nearly cancels
           'hmma_16816_f16', 'hmma_1688_f16'}
 
@@ -96,6 +95,7 @@ def load_fixture():
     doc['ops'].extend(f2fp_boundaries(doc['ops']))
     doc['ops'].extend(idp_constant_buffer_cases(doc['ops']))
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
+    doc['ops'].extend(mufu_tanh_cases(doc['ops']))
     return doc
 
 
@@ -491,6 +491,35 @@ def vabsdiff_cases(ops):
             row[1 if source == 'b' else 2] = value
         program = alu_cbuf_variant(template, 0x014, source, bank, offset, modifiers=signed_bit if signed else 0)
         yield case('cbuf_' + source, program, signed, resolved, cbuf=(bank, offset, value))
+
+
+def mufu_tanh_cases(ops):
+    """Exact special-value contracts for MUFU.TANH and MUFU.TANH.F16, since the recorded ops sit in APPROX."""
+    by_name = {op['name']: op for op in ops}
+    f32_pairs = [
+        (0x00000000, 0x00000000),   # +0 -> +0
+        (0x80000000, 0x80000000),   # -0 -> -0
+        (0x41800000, 0x3f800000),   # +16 -> +1
+        (0xc1800000, 0xbf800000),   # -16 -> -1
+        (0x7f800000, 0x3f800000),   # +inf -> +1
+        (0xff800000, 0xbf800000),   # -inf -> -1
+        (0x7fc00001, 0x7fffffff),   # NaN -> NaN (nan-bits allowed)
+        (0x38800000, 0x38800000),   # 2^-14 -> 2^-14
+    ]
+    yield dict(by_name['mufu_tanh'], name='mufu_tanh_specials', cases=len(f32_pairs),
+               rows_in=[[a] for a, _ in f32_pairs], rows_gpu=[[b] for _, b in f32_pairs],
+               derived_from='mufu_tanh', oracle='synthetic MUFU.TANH special-value contract')
+    f16_pairs = [
+        (0x80000000, 0x80000000),   # (+0, -0) -> (+0, -0)
+        (0x80010001, 0x80010001),   # (+subnormal, -subnormal) preserved without flush
+        (0x83ff03ff, 0x83ff03ff),   # (+/- largest f16 subnormal) preserved
+        (0xcc004c00, 0xbc003c00),   # (+16, -16) -> (+1, -1)
+        (0xfc007c00, 0xbc003c00),   # (+inf, -inf) -> (+1, -1)
+        (0x7e01fc00, 0x7fffbc00),   # (-inf, NaN) -> (-1, NaN)
+    ]
+    yield dict(by_name['mufu_tanh_f16x2'], name='mufu_tanh_f16x2_specials', cases=len(f16_pairs),
+               rows_in=[[a] for a, _ in f16_pairs], rows_gpu=[[b] for _, b in f16_pairs],
+               derived_from='mufu_tanh_f16x2', oracle='synthetic MUFU.TANH.F16 special-value contract')
 
 
 def chain_rewrites():

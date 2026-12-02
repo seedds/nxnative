@@ -2269,6 +2269,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_dmsh_ampere_orin.py` on M4 Pro, macOS 27.2.1, Metal 32023.922. The previously refused unsigned register program now matches all 1,024 recorded lanes, including 416 wrapping additions. All 64 synthetic lanes match, including signed extrema, immediate and uniform-register sources, and 16 lanes using nonzero constants at `c[3][5]` in slots B and C. Separate probes confirm that a non-PT `Pu` and an unrecognized modifier fail translation. Nine supported shaders validate as SPIR-V and compile and link offline for iOS.
 - **Found on:** the Jetson Orin sm_87 probes from [PR #2053](https://github.com/seedds/nxnative/pull/2053). Signed and non-register cases use synthetic references. No affected game is documented. No games or iOS device ran.
 
+### MUFU.TANH
+
+- **Symptom:** an Ampere shader taking a hyperbolic tangent (PTX `tanh.approx.f32`, or `tanh.approx.f16x2` as two `MUFU.TANH.F16` and a `PRMT`) fails translation with `Ampere 308 at ...: MUFU op 9`.
+- **Cause:** `AMufu` in `InstEmitAmpereAlu.cs` had no case for MUFU op 9 (`TANH`), and the translator IR had no hyperbolic tangent instruction.
+- **Fix:** add `Instruction.HyperbolicTangent` (`GLSL.std.450 Tanh` in SPIR-V, `tanh` in GLSL, lowered by spirv-cross to `precise::tanh` in MSL) and handle op 9 in `AMufu`. Both f32 and `.F16` share `AMufu`'s existing path (`PackHalf2x16(res, 0)` for `.F16`, as `MUFU.EX2.F16` and the other `MUFU.F16` ops do), keeping special values (`±0`, f16 subnormals, `±inf` → `±1`, `NaN`) and staying within 1 ULP of the Orin on `.F16` without emulating sm_87's hardware LUT truncation.
+- **Check:** `test_dmsh_ampere_orin.py` on M4 Pro, macOS 27.2.1 (26B131), Metal 32023.922. Previously refused `mufu_tanh` and `mufu_tanh_f16x2` now translate and move from `KNOWN` to `APPROX`: `mufu_tanh` differs in 523 of 1,024 lanes (496 approximation up to 116 ULP, 27 NaN bits) and `mufu_tanh_f16x2` in 747 of 2,048 halves (632 at 1 ULP, 115 NaN bits; `mufu_ex2_f16x2` is 728 of 2,048 with 623 at 1 ULP). Synthetic special-value contracts (`mufu_tanh_specials`, `mufu_tanh_f16x2_specials`) match all 20 lanes on Metal (`±0`, f16 subnormals, `±16`, `±inf`, `NaN`). Both programs validate with `spirv-val` and compile offline for iOS (with both `debug=True` and `debug=False`).
+- **Found on:** the Jetson Orin sm_87 probes from [PR #2058](https://github.com/seedds/nxnative/pull/2058). No affected game is documented. No games or iOS device ran.
+
 ### A guarded load whose destination is its address
 
 - **Symptom:** none in the log: everything drawn with an engine's scene data lands on the first instance's transform, or at nothing. In the MSL, a bounds-checked read has a constant index (`vp_s2._m0[0]`) just after a comparison of the register it should use.

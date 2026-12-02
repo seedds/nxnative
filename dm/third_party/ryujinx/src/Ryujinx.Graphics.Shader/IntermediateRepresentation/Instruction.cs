@@ -138,6 +138,8 @@ namespace Ryujinx.Graphics.Shader.IntermediateRepresentation
         RayQueryTrace,
         Sam,
         Ram,
+        // nxnative: Ampere MUFU.TANH (InstEmitAmpereAlu.AMufu)
+        HyperbolicTangent,
 
         Count,
 

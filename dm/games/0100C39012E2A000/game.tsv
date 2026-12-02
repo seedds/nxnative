@@ -1,0 +1,36 @@
+# Voice of Cards: The Forsaken Maiden 1.0.3 (v196608), Nintendo SDK 12.3.9, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100C39012E2A000
+program_id	0100C39012E2A000
+
+# ---- App ----
+name	Voice of Cards: The Forsaken Maiden
+ipa	VoiceOfCardsTheForsakenMaiden.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=5c3cd5fc284045409b05e4b1a36db1ae	subsdk0=be1ee79a9968a35a6b63fc8f1036a6d4	sdk=e8cdceb1e77a8465fe20f21928e8d296
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.acb:.assets:.bundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The live startup regions reached alias +3.62 GiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero. Prebuild uses the same vertex entry as live draws.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Voice of Cards: The Forsaken Maiden shaders

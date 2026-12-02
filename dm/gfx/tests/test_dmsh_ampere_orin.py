@@ -15,6 +15,7 @@ Small synthetic contracts are labelled separately from hardware recordings."""
 import ast
 import collections
 import concurrent.futures
+from fractions import Fraction
 import gzip
 import importlib
 import json
@@ -44,7 +45,6 @@ KNOWN = {
     'hmma_16816_f32': 'HMMA.16816.F32: the f32 accumulator does not add the products as the tensor core does (about 1 ULP)',
     # the translator refuses these
     'fdiv_rn': 'FCHK (0x302) is not implemented; its slow path calls the CUDA driver',
-    'f2i_s64': 'F2I.S64 (0x311) is not implemented',
     'dadd': 'DADD (0x229) is not implemented', 'dmul': 'DMUL (0x228) is not implemented',
     'hmin2_nan': 'HMNMX2.NAN is not implemented', 'bmin2': 'HMNMX2.BF16_V2 is not implemented', 'bmax2_nan': '(as bmin2)',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
@@ -91,6 +91,7 @@ def load_fixture():
     doc['ops'].extend(minmax_boundaries(doc['ops']))
     doc['ops'].extend(directed_rounding_boundaries(doc['ops']))
     doc['ops'].extend(i2f64_boundaries(doc['ops']))
+    doc['ops'].extend(f2i64_boundaries(doc['ops']))
     doc['ops'].extend(f2fp_boundaries(doc['ops']))
     doc['ops'].extend(idp_constant_buffer_cases(doc['ops']))
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
@@ -364,6 +365,100 @@ def i2f64_boundaries(ops):
             yield dict(template, name=f'i2f_{kind}_boundary_{suffix}', program=bytes(program), cases=len(rows),
                        rows_in=inputs, rows_gpu=[[row[mode + 1]] for row in rows], exact_bits=True,
                        oracle='synthetic integer-to-binary32 contract', derived_from=template['name'])
+
+
+def f2i64_boundaries(ops):
+    """Exact 64-bit integer outputs for rounding modes, FTZ, NTZ, Abs/Neg, saturation, NaNs, and cbuf/imm forms."""
+    template = next(op for op in ops if op['name'] == 'f2i_s64')
+    ((offset, base_lo, base_hi),) = [
+        (i * 16, lo, hi) for i, (lo, hi) in enumerate(struct.iter_unpack('<QQ', template['program']))
+        if lo & 0xfff == 0x311
+    ]
+    inputs = [
+        0x00000000, 0x80000000, 0x00000001, 0x807fffff,
+        0x3e800000, 0xbe800000, 0x3f000000, 0xbf000000,
+        0x3f000001, 0xbf800000, 0x3fc00000, 0xbfc00000,
+        0x4b7fffff, 0xcb7fffff, 0x4b800000, 0x4f7fffff,
+        0x5a7fffff, 0x5b000000, 0x5e7fffff, 0xde7fffff,
+        0x5f000000, 0xdf000000, 0x5f7fffff, 0x5f800000,
+        0x7f800000, 0xff800000, 0x7fc00000, 0x7f800001, 0xffc00000,
+    ]
+
+    def expected(bits, *, signed, mode, ftz=False, ntz=False, src_abs=False, src_neg=False):
+        if src_abs:
+            bits &= 0x7fffffff
+        if src_neg:
+            bits ^= 0x80000000
+        sign = (bits >> 31) & 1
+        e = (bits >> 23) & 0xff
+        m = bits & 0x7fffff
+        if e == 0xff:
+            if m != 0:
+                val = 0 if ntz else (1 << 63)
+            elif signed:
+                val = (1 << 63) if sign else ((1 << 63) - 1)
+            else:
+                val = 0 if sign else ((1 << 64) - 1)
+            return [val & 0xffffffff, (val >> 32) & 0xffffffff]
+        if e == 0:
+            x = Fraction(0) if (ftz or m == 0) else Fraction(-m if sign else m, 1 << 149)
+        else:
+            sig = m | 0x800000
+            exp = e - 150
+            mag = Fraction(sig << exp) if exp >= 0 else Fraction(sig, 1 << -exp)
+            x = -mag if sign else mag
+        if mode == 0:
+            q, r = divmod(x.numerator, x.denominator)
+            twice = 2 * r
+            iv = q + 1 if twice > x.denominator else q if twice < x.denominator else q + (q & 1)
+        elif mode == 1:
+            iv = x.numerator // x.denominator
+        elif mode == 2:
+            iv = -((-x.numerator) // x.denominator)
+        else:
+            iv = int(x)
+        lo_lim, hi_lim = (-(1 << 63), (1 << 63) - 1) if signed else (0, (1 << 64) - 1)
+        val = max(lo_lim, min(hi_lim, iv)) & 0xffffffffffffffff
+        return [val & 0xffffffff, (val >> 32) & 0xffffffff]
+
+    def emit(name, *, signed, mode, ftz=False, ntz=False, src_abs=False, src_neg=False, cbuf=None, imm=None):
+        program = bytearray(template['program'])
+        lo, hi = base_lo, base_hi
+        if imm is not None:
+            lo = (lo & 0xffffffff & ~(7 << 9)) | (4 << 9) | (imm << 32)
+        elif cbuf is not None:
+            bank, off, _ = cbuf
+            lo = (lo & 0xffffffff & ~(7 << 9)) | (5 << 9) | (bank << 54) | (off << 38)
+        if imm is None:
+            lo = (lo & ~(3 << 62)) | (int(src_abs) << 62) | (int(src_neg) << 63)
+        hi = (hi & ~((1 << 8) | (1 << 13) | (3 << 14) | (1 << 16))) | (int(signed) << 8) | (int(ntz) << 13) | (mode << 14) | (int(ftz) << 16)
+        struct.pack_into('<QQ', program, offset, lo, hi)
+        if imm is not None:
+            rows = [[0]]
+            outs = [expected(imm, signed=signed, mode=mode, ftz=ftz, ntz=ntz)]
+        elif cbuf is not None:
+            rows = [[0]]
+            outs = [expected(cbuf[2], signed=signed, mode=mode, ftz=ftz, ntz=ntz, src_abs=src_abs, src_neg=src_neg)]
+        else:
+            rows = [[b] for b in inputs]
+            outs = [expected(b, signed=signed, mode=mode, ftz=ftz, ntz=ntz, src_abs=src_abs, src_neg=src_neg) for b in inputs]
+        extra = {'cbuf': cbuf} if cbuf is not None else {}
+        return dict(template, name=name, program=bytes(program), cases=len(rows), rows_in=rows, rows_gpu=outs,
+                    exact_bits=True, oracle='synthetic binary32-to-64-bit-integer contract', derived_from=template['name'], **extra)
+
+    for signed, kind in ((True, 's64'), (False, 'u64')):
+        for mode, suffix in enumerate(('rn', 'rm', 'rp', 'rz')):
+            yield emit(f'f2i_{kind}_boundary_{suffix}', signed=signed, mode=mode)
+    yield emit('f2i_s64_ftz_rm', signed=True, mode=1, ftz=True)
+    yield emit('f2i_u64_ftz_rp', signed=False, mode=2, ftz=True)
+    yield emit('f2i_s64_ntz_rz', signed=True, mode=3, ntz=True)
+    yield emit('f2i_u64_ntz_rz', signed=False, mode=3, ntz=True)
+    yield emit('f2i_s64_abs_rz', signed=True, mode=3, src_abs=True)
+    yield emit('f2i_s64_neg_rm', signed=True, mode=1, src_neg=True)
+    yield emit('f2i_s64_abs_neg_rp', signed=True, mode=2, src_abs=True, src_neg=True)
+    yield emit('f2i_s64_cbuf', signed=True, mode=1, cbuf=(3, 20, 0xbfc00000))
+    yield emit('f2i_u64_cbuf', signed=False, mode=3, cbuf=(3, 20, 0x5f000000))
+    yield emit('f2i_s64_imm', signed=True, mode=0, imm=0xbfc00000)
 
 
 def f2fp_boundaries(ops):

@@ -437,6 +437,88 @@ int main(void) { @autoreleasepool {
     CHECK(img_pool_gpu(&atomic_pool, 0, &write_table) != atomic_table.gpuAddress, "ordinary and atomic pools with matching type and class use different tables");
     os_unfair_lock_unlock(&g_rmu);
 
+    // 6. Injected pool_table_take allocation failures in img_pool_gpu (rebuild path, same-submission
+    // patch path, and new-submission patch+rebuild fallback with live GPU execution under Metal validation).
+    {
+        P(nvnQueueFinish)(&queue);
+        size_t saved_cap = g_pool_spare_cap;
+        g_pool_spare_cap = 0;
+        os_unfair_lock_lock(&g_rmu);
+        while (g_npool_spare) defer_obj_release(spare_out(0));
+
+        // 6a. First-ever rebuild allocation failure (no existing img_pool slot for this kind).
+        nvn_rbind fresh_pool = {.kind = NVN_RB_IMGP, .rw = 1, .dtt = MTLTextureType2DArray, .dpf = NVN_DPF_UINT};
+        uint64_t builds0 = g_stat_ipool_builds;
+        __unsafe_unretained id<MTLBuffer> fb = nil;
+        g_pool_table_fail = -1;
+        uint64_t fb_gpu = img_pool_gpu(&fresh_pool, 0, &fb);
+        g_pool_table_fail = 0;
+        CHECK(g_pool_walk == 0, "image-pool rebuild failure leaves g_pool_walk cleared");
+        CHECK(fb == g_pool_fallback_buf && fb_gpu >= fb.gpuAddress, "initial image-pool rebuild failure returns the pre-allocated fallback buffer");
+        const uint8_t *fc = (const uint8_t *)fb.contents + (fb_gpu - fb.gpuAddress);
+        CHECK(*(const uint32_t *)(const void *)fc == 0, "image-pool fallback table has bound n = 0");
+        CHECK(*(const uint64_t *)(const void *)(fc + DMSH_POOL_HEAD) == dummy_img(fresh_pool.dtt, fresh_pool.dpf).gpuResourceID._impl, "image-pool fallback table holds the matching write sink at e[0]");
+        CHECK(g_red_once[187] > 0 && g_stat_ipool_builds == builds0, "initial image-pool rebuild failure logs RED_ONCE 187 without counting a build");
+        __unsafe_unretained id<MTLBuffer> built_ok = nil;
+        img_pool_gpu(&fresh_pool, 0, &built_ok);
+        CHECK(built_ok && built_ok != g_pool_fallback_buf && g_stat_ipool_builds == builds0 + 1, "subsequent image-pool lookup builds cleanly once allocation recovers");
+
+        // 6b. Patch failure in the same submission: keeps the resident table untouched and recovers on the next lookup.
+        __unsafe_unretained id<MTLBuffer> prev_buf = nil;
+        uint64_t prev_gpu = img_pool_gpu(&float_pool, 0, &prev_buf);
+        img_pool *ip = NULL;
+        for (int i = 0; i < IMG_POOLS; i++) if (g_ipool[i].buf == prev_buf) { ip = &g_ipool[i]; break; }
+        require(ip != NULL, "matched float image pool entry");
+        os_unfair_lock_unlock(&g_rmu);
+
+        P(nvnTexturePoolRegisterImage)(&textures, 343, &glyph, NULL);
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t rg_before = ip->rg, patched0 = g_stat_ipool_patched, ibuilds0 = g_stat_ipool_builds;
+        g_pool_table_fail = -1;
+        __unsafe_unretained id<MTLBuffer> kept = nil;
+        uint64_t kept_gpu = img_pool_gpu(&float_pool, 0, &kept);
+        g_pool_table_fail = 0;
+        CHECK(g_pool_walk == 0, "image-pool patch failure restores g_pool_walk = 0");
+        CHECK(kept == prev_buf && kept_gpu == prev_gpu, "same-submission image-pool patch+rebuild failure reuses the resident table");
+        CHECK(ip->buf == prev_buf && ip->rg == rg_before && g_stat_ipool_patched == patched0 && g_stat_ipool_builds == ibuilds0, "failed image-pool patch leaves table metadata and lists untouched");
+        __unsafe_unretained id<MTLBuffer> patched_ok = nil;
+        img_pool_gpu(&float_pool, 0, &patched_ok);
+        CHECK(patched_ok && patched_ok != prev_buf && g_stat_ipool_patched == patched0 + 1 && ip->rg == atomic_load(&g_reg_gen), "image-pool patch succeeds once allocation recovers");
+        while (g_npool_spare) defer_obj_release(spare_out(0));
+        os_unfair_lock_unlock(&g_rmu);
+
+        // 6c. New-submission patch+rebuild failure on a live atomic buffer-image dispatch:
+        // earlier-submission table must NOT be reused, and the GPU must execute safely against the atomic fallback table.
+        P(nvnTexturePoolRegisterImage)(&textures, 344, &texbuf, NULL);
+        uint32_t before_word1 = buf_words[1];
+        ssbo_words[0] = 320; ssbo_words[1] = 344;
+        P(nvnMemoryPoolFlushMappedRange)(&pool, SSBO_OFF, 64);
+        os_unfair_lock_lock(&g_rmu);
+        g_pool_table_fail = -1;
+        os_unfair_lock_unlock(&g_rmu);
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetTexturePool)(&command, &textures);
+        P(nvnCommandBufferBindProgram)(&command, &prog_atomic, NVN_SHADER_STAGE_COMPUTE_BIT);
+        P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
+        P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
+        submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
+        P(nvnQueueFinish)(&queue);
+        os_unfair_lock_lock(&g_rmu);
+        g_pool_table_fail = 0;
+        g_pool_spare_cap = saved_cap;
+        os_unfair_lock_unlock(&g_rmu);
+        CHECK(buf_words[1] == before_word1, "fallback atomic dispatch writes to the atomic sink without mutating guest buffer");
+
+        // Recovery dispatch after allocation is re-enabled must apply the atomic increment to texbuf again.
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetTexturePool)(&command, &textures);
+        P(nvnCommandBufferBindProgram)(&command, &prog_atomic, NVN_SHADER_STAGE_COMPUTE_BIT);
+        P(nvnCommandBufferBindStorageBuffer)(&command, NVN_SHADER_STAGE_COMPUTE, 0, base + SSBO_OFF, 64);
+        P(nvnCommandBufferDispatchCompute)(&command, 1, 1, 1);
+        submit_and_wait(P(nvnCommandBufferEndRecording)(&command));
+        CHECK(buf_words[1] == before_word1 + 8u, "atomic image pool recovers cleanly after allocation failure and updates both registered IDs");
+    }
+
     P(nvnQueueFinish)(&queue);
     P(nvnProgramFinalize)(&prog3d); P(nvnProgramFinalize)(&prog2d); P(nvnProgramFinalize)(&progbuf);
     P(nvnProgramFinalize)(&prog_r8); P(nvnProgramFinalize)(&prog_atomic);

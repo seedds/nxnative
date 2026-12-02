@@ -378,6 +378,19 @@ static inline void ws_put(int site, uint64_t t0, int blocked) {
     atomic_fetch_add_explicit(&g_ws_n[site], 1, memory_order_relaxed);
     if (blocked) { atomic_fetch_add_explicit(&g_ws_blk[site], 1, memory_order_relaxed); atomic_fetch_add_explicit(&g_ws_ns[site], ws_t0() - t0, memory_order_relaxed); }
 }
+// A wait with no time limit says what it waits for once it passes the warning point, so a freeze names the wait it is stuck in
+// in the log of a run nobody is watching (issue #2886). DM_WAIT_WARN=<ms>, 10 s by default, 0 says nothing. Each wait says it
+// once, and four lines name a freeze; the waits that ask are all woken to poll anyway, except the copy hand-off, whose sleep
+// the warning point cuts short (ubc_sleep).
+static _Atomic int g_ws_warn_ms = -1;   // DM_WAIT_WARN=<ms>, read on the first wait (a test sets it directly), 0 says nothing
+static _Atomic int g_ws_warn_n;         // lines said so far: four name a freeze, more only flood its log
+static int ws_warn_ms(void) { int v = atomic_load(&g_ws_warn_ms); if (v < 0) { const char *e = getenv("DM_WAIT_WARN"); v = e ? atoi(e) : 10000; if (v < 0) v = 0; atomic_store(&g_ws_warn_ms, v); } return v; }
+static uint64_t ws_warn_ns(void) { return (uint64_t)ws_warn_ms() * 1000000ull; }   // 0: no warning point, wait as before
+static int ws_past(uint64_t t0) { uint64_t w = ws_warn_ns(); return w && ws_t0() - t0 >= w; }
+static void ws_warn(uint64_t t0, const char *site, const char *detail) {
+    if (atomic_fetch_add(&g_ws_warn_n, 1) >= 4) return;
+    MLOG("[RED] the host has waited %.1f s at %s with no time limit: %s", (double)(ws_t0() - t0) / 1e9, site, detail);
+}
 // For the game's waits: when each fence's command buffer ended on the GPU and when its feedback handler ran (CACurrentMediaTime), so a wait that blocked tells its wake-up delay
 static struct { _Atomic uint64_t fence, wfence; double gpu_end, fb, wake; _Atomic int done; } g_fend[64];
 static _Atomic uint64_t g_ws_wake_n, g_ws_wake_ns, g_ws_fb_ns;
@@ -4786,9 +4799,12 @@ static dispatch_queue_t res_commit_q(void) {
 }
 static void up_wait_zero(_Atomic int *v, int site) {
     if (!atomic_load(v)) { if (ws_on()) ws_put(site, 0, 0); return; }
-    uint64_t w0 = ws_t0();
+    uint64_t w0 = ws_t0(); int told = 0;
     pthread_mutex_lock(&g_up_wmu);
-    while (atomic_load(v)) { struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 10000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } pthread_cond_timedwait(&g_up_wcv, &g_up_wmu, &dl); }
+    while (atomic_load(v)) {
+        if (!told && ws_past(w0)) { told = 1; ws_warn(w0, ws_name[site], "upload batches still to run on the GPU"); }
+        struct timespec dl; clock_gettime(CLOCK_REALTIME, &dl); dl.tv_nsec += 10000000; if (dl.tv_nsec >= 1000000000) { dl.tv_sec++; dl.tv_nsec -= 1000000000; } pthread_cond_timedwait(&g_up_wcv, &g_up_wmu, &dl);
+    }
     pthread_mutex_unlock(&g_up_wmu);
     if (ws_on()) ws_put(site, w0, 1);
 }
@@ -29138,6 +29154,7 @@ int mtl_present_texture_ready(uint64_t tk, uint64_t ev) {
 }
 static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
     uint64_t start = timeout_ns == UINT64_MAX ? 0 : now_ns();
+    uint64_t w0 = ws_t0(); int told = 0;   // an unbounded wait says so past its warning point (ws_warn)
     uint64_t dl = timeout_ns == UINT64_MAX || timeout_ns > UINT64_MAX - start ? UINT64_MAX : start + timeout_ns;
     pthread_mutex_lock(&g_pq_mu);
     while (g_pq_done < tk && !atomic_load(&g_present_discard)) {
@@ -29149,7 +29166,12 @@ static int present_wait_timeout(uint64_t tk, uint64_t timeout_ns, int taken) {
             left = dl - now0;
         }
         if (!g_link_owns_layer || g_pq_read >= tk) {   // without link, or already taken by display link: wait until handed to GPU
-            if (left == UINT64_MAX) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+            if (left == UINT64_MAX) {
+                if (!told && ws_past(w0)) { told = 1; ws_warn(w0, "the present queue", "a frame the display link has not taken"); }
+                uint64_t wn = ws_warn_ns();   // the warning point cuts the sleep short; with no warning point this waits for ever, as before
+                if (!wn) pthread_cond_wait(&g_pq_cv, &g_pq_mu);
+                else { struct timespec rel = {(time_t)(wn / 1000000000ull), (long)(wn % 1000000000ull)}; pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel); }
+            }
             else { struct timespec rel = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)}; pthread_cond_timedwait_relative_np(&g_pq_cv, &g_pq_mu, &rel); }
             continue;
         }

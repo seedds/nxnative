@@ -2,6 +2,7 @@
 // its spin sleeps and is woken once, and no push is lost (each one is made without a waiter calling in). Before, ubc_wait locked the copy mutex and signalled on every spin
 // while the thread slept, and the woken thread could not get that mutex back: Ocarina of Time's replay thread spent half its busy time in ubc_wait on one build (170-330k
 // instructions a draw against 32-48k). No GPU work (CPU-only list in tests.yml).
+// Case 6 also checks the point of the warning point: a wait with no time limit says once what it waits for (DM_WAIT_WARN, issue #2886).
 static _Atomic int g_late;   // case 5: the copy thread is held on its way to sleep (flag set, word read), where a late wake call can land
 #define UBC_T_SLEEPING() do { if (atomic_load(&g_late)) usleep(20000); } while (0)
 #include "../nvn/nvn_mtl.m"
@@ -24,8 +25,18 @@ static int cmp64(const void *a, const void *b) { uint64_t x = *(const uint64_t *
 static _Atomic int g_stop; static _Atomic uint64_t g_side_waits;
 static void *side_waiter(void *arg) { (void)arg; while (!atomic_load(&g_stop)) { ubc_wait(ubc_head()); atomic_fetch_add(&g_side_waits, 1); } return NULL; }
 
+// Case 6: a waiter for a copy nobody has queued, so its wait has no end until the test queues one
+static void *wait_one_more(void *arg) { ubc_wait((uint64_t)(uintptr_t)arg); return NULL; }
+static int count_lines(const char *path, const char *needle) {
+    FILE *f = fopen(path, "r"); if (!f) return -1;
+    static char buf[8192]; int n = 0; size_t got;
+    while ((got = fread(buf, 1, sizeof buf - 1, f)) > 0) { buf[got] = 0; for (char *p = strstr(buf, needle); p; p = strstr(p + 1, needle)) n++; }
+    fclose(f); return n;
+}
+
 int main(void) { @autoreleasepool {
     alarm(60);   // a lost wake-up hangs: the alarm ends the test as a failure
+    atomic_store(&g_ws_warn_ms, 0);   // the cases below last milliseconds: none of them is to warn (case 6 sets its own point)
     uint64_t a = 7, b = 0; ubc_wait(ubc_push(&b, &a, sizeof a));   // starts the copy thread
     CHECK(b == 7, "the first copy was not made");
 
@@ -98,6 +109,24 @@ int main(void) { @autoreleasepool {
         CHECK(!late_lost && d1 == 11 && d2 == 22, "a late wake call took the copy thread's flag: the next push was not made within 2 s (round %d)", i);
         if (late_lost) { fprintf(stderr, "t_ubc_wait: %d checks, %d failed (the copy thread is lost asleep)\n", checks, failed); _exit(1); }
     }
+
+    // 6. A wait with no time limit names itself (issue #2886): past the warning point it says once which wait it is stuck
+    // in, and says nothing more when it finally wakes. The warning point is 60 ms here, five times within the capture.
+    atomic_store(&g_ws_warn_ms, 60); atomic_store(&g_ws_warn_n, 0);   // the warning point, in ms: five of them fall inside the capture
+    char cap[] = "/tmp/t_ubc_wait_warn.XXXXXX"; int cfd = mkstemp(cap);
+    CHECK(cfd >= 0, "case 6: no file to capture the log (errno %d)", errno);
+    uint64_t seq_more = ubc_head() + 1; pthread_t wth;
+    fflush(stderr); int saved2 = dup(STDERR_FILENO); dup2(cfd, STDERR_FILENO);
+    pthread_create(&wth, NULL, wait_one_more, (void *)(uintptr_t)seq_more);
+    usleep(300000); uint64_t vs = 99, vd = 0; ubc_push(&vd, &vs, sizeof vs);   // the copy that ends the wait
+    pthread_join(wth, NULL); usleep(50000); fflush(stderr);
+    dup2(saved2, STDERR_FILENO); close(saved2); close(cfd);
+    int said = count_lines(cap, "with no time limit");
+    CHECK(said == 1, "a wait with no time limit said itself %d times in 300 ms (want 1)", said);
+    char *nbuf = NULL; FILE *cf = fopen(cap, "r"); if (cf) { fseek(cf, 0, SEEK_END); long cl = ftell(cf); fseek(cf, 0, SEEK_SET); nbuf = malloc((size_t)cl + 1); if (nbuf && fread(nbuf, 1, (size_t)cl, cf) > 0) nbuf[cl] = 0; fclose(cf); }
+    CHECK(nbuf && strstr(nbuf, "uniform copy worker"), "the line did not name the wait it is stuck in: %s", nbuf ? nbuf : "(no log)");
+    free(nbuf); unlink(cap);
+    atomic_store(&g_ws_warn_ms, 0);   // off again: the four lines are for a frozen run, not for a test
 
     printf("t_ubc_wait: sleeping-thread wait p50 %.1f us p99 %.1f us, %.2f wake calls a wait (max %d); 64 MB copy %.1f ms, %d wakes; stress %d pushes %llu+%llu waits %.0f ms, %llu wake calls; %d checks, %d failed\n",
            n1 ? lat[n1 / 2] / 1e3 : 0, n1 ? lat[n1 * 99 / 100] / 1e3 : 0, n1 ? (double)sumw / n1 : 0, maxw, big_ns / 1e6, bigw, NS * ROUNDS, (unsigned long long)waits, (unsigned long long)side, stress_ns / 1e6, (unsigned long long)sw, checks, failed);

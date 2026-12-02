@@ -56,16 +56,24 @@ static void *ubc_thread(void *arg) {
     }
     return NULL;
 }
+// One sleep on the copy counter. The warning point cuts it short, so a wait that never wakes says so (ws_warn);
+// with no warning point it sleeps for ever, as before. The timeout is in nanoseconds on the mach clock (measured).
+static void ubc_sleep(uint64_t d) {
+    uint64_t w = ws_warn_ns();
+    if (!w) { os_sync_wait_on_address(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE); return; }
+    os_sync_wait_on_address_with_timeout(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE, OS_CLOCK_MACH_ABSOLUTE_TIME, w);
+}
 // Wait until the first seq ops are made (the replay thread, or the encode thread at a commit): spin a moment, then sleep on g_ubc_done
 static void ubc_wait(uint64_t seq) {
     if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) return;
-    uint64_t w0 = ws_t0();
+    uint64_t w0 = ws_t0(); int told = 0;
     for (int spin = 0;; spin++) {   // the copies are queued, so the copy thread is awake or woken by their push
         if (spin < UBC_SPIN) { __builtin_arm_yield(); if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break; continue; }
         atomic_fetch_add(&g_ubc_waiting, 1);   // counted first, then the word (as the copy thread's store and count load): it sees this waiter or this sees its store
         uint64_t d = atomic_load(&g_ubc_done);
-        if (d < seq) os_sync_wait_on_address(&g_ubc_done, d, sizeof g_ubc_done, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+        if (d < seq) ubc_sleep(d);
         atomic_fetch_sub(&g_ubc_waiting, 1);
+        if (!told && ws_past(w0)) { told = 1; ws_warn(w0, ws_name[WS_UBC], "copies the copy thread has not made"); }
         if (atomic_load_explicit(&g_ubc_done, memory_order_acquire) >= seq) break;
     }
     if (ws_on()) ws_put(WS_UBC, w0, 1);
@@ -406,10 +414,14 @@ static inline rec_t *rec_put(uint32_t op, uint32_t nobj) {
 static void rec_drain(void) {
     if (!g_rb_started) return;
     rec_publish();
-    uint64_t w0 = ws_t0(); int blocked = 0;
+    uint64_t w0 = ws_t0(); int blocked = 0, told = 0;
     pthread_mutex_lock(&g_rb_mu);
     atomic_fetch_add(&g_rx_drain, 1); if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);   // held commits go now (DM_NVN_SUB_MERGE)
-    while (g_rb_head || g_rb_busy || atomic_load(&g_rx_held)) { blocked = 1; struct timespec ts = {0, 2000000}; pthread_cond_timedwait_relative_np(&g_rb_idle, &g_rb_mu, &ts); if (g_rb_sleeping) pthread_cond_signal(&g_rb_work); }
+    while (g_rb_head || g_rb_busy || atomic_load(&g_rx_held)) {
+        blocked = 1;
+        if (!told && ws_past(w0)) { told = 1; ws_warn(w0, ws_name[WS_DRAIN], "submissions the encode thread has not made"); }
+        struct timespec ts = {0, 2000000}; pthread_cond_timedwait_relative_np(&g_rb_idle, &g_rb_mu, &ts); if (g_rb_sleeping) pthread_cond_signal(&g_rb_work);
+    }
     atomic_fetch_sub(&g_rx_drain, 1);
     pthread_mutex_unlock(&g_rb_mu);
     if (ws_on()) ws_put(WS_DRAIN, w0, blocked);

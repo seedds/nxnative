@@ -1,0 +1,3 @@
+# Cooked config archives, followed by INI name, section, setting, original value and default.
+BmGame/CookedSwitch/Coalesced_*.bin
+Switch-BmEngine.ini	Engine.GameEngine	MaxSmoothedFrameRate	30	60

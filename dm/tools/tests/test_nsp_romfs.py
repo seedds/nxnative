@@ -222,5 +222,57 @@ class BasilDefaults(unittest.TestCase):
             say.assert_not_called()
 
 
+class UE3Defaults(unittest.TestCase):
+    title = 0x0100E870163CA000
+    directory = 'BmGame/CookedSwitch'
+
+    @staticmethod
+    def archive(rate, *, wide=False, duplicate=False):
+        def count(n): return struct.pack('<i', n)
+
+        def string(value):
+            encoded = (value + '\0').encode('utf-16-le' if wide else 'latin-1')
+            return count(-len(encoded) // 2 if wide else len(encoded)) + encoded
+
+        field = string('MaxSmoothedFrameRate') + string(rate)
+        return (count(1) + string(r'..\BmGame\Config\Switch-BmEngine.ini') + count(2)
+                + string('Engine.Unrelated') + count(1) + string('MaxSmoothedFrameRate') + string('30')
+                + string('Engine.GameEngine') + count(2 if duplicate else 1) + field * (2 if duplicate else 1))
+
+    def image(self, root, english):
+        source = root / 'source'
+        directory = source / self.directory
+        directory.mkdir(parents=True)
+        (directory / 'Coalesced_DEU.bin').write_bytes(self.archive('30', wide=True))
+        (directory / 'Coalesced_INT.bin').write_bytes(english)
+        (directory / 'other.bin').write_bytes(b'other')
+        romfs_image.pack(source, root / 'RomFS.img')
+
+    def test_pack_all_localizations_and_reuse_the_result(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self.image(root, self.archive('30'))
+            image = nsp.packed_romfs(REPO, root, self.title)
+            stock = nsp.rfs.source(root)
+            self.assertNotEqual(image, stock)
+            for language, wide in (('DEU', True), ('INT', False)):
+                path = f'{self.directory}/Coalesced_{language}.bin'
+                self.assertEqual((image / path).read_bytes(), self.archive('60', wide=wide))
+                self.assertEqual((stock / path).read_bytes(), self.archive('30', wide=wide))
+            self.assertEqual((image / self.directory / 'other.bin').read_bytes(), b'other')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), image)
+
+    def test_unknown_or_malformed_localization_keeps_the_original_image(self):
+        for english in (self.archive('28'), self.archive('30', duplicate=True), self.archive('30')[:-1]):
+            with self.subTest(english=english), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                self.image(root, english)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Coalesced_INT.bin', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
 if __name__ == '__main__':
     unittest.main()

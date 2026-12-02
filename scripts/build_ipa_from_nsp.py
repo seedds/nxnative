@@ -43,6 +43,7 @@ from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outp
 import basil_defaults
 import feral_defaults
 import kt_defaults
+import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
 import nso   # the code module loader: nso.Error is a damaged module (its file cut short or not what its header says)
@@ -1722,7 +1723,8 @@ def packed_romfs(repo, game, app):
     profile = repo / 'dm/games' / f'{app:016X}'
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
-                                ('basil_defaults.tsv', basil_defaults, None)):
+                                ('basil_defaults.tsv', basil_defaults, None),
+                                ('ue3_defaults.tsv', ue3_defaults, None)):
         rules = profile / name
         if rules.is_file():
             break
@@ -1739,31 +1741,38 @@ def packed_romfs(repo, game, app):
     inputs = fingerprint(source_id, ('files', [rules, Path(adapter_src), Path(romfs_image.__file__)]))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
-    count = len(settings)
+    count = len(settings) - (path is None)
     try:
-        if path is None:
-            path = basil_defaults.archive_path(settings)
-            count -= 1   # the first row identifies the unit
+        if adapter is ue3_defaults:
+            paths = ue3_defaults.archive_paths(source, settings)
+        else:
+            paths = [path if path is not None else basil_defaults.archive_path(settings)]
         image = rfs.Image(source)
-        key = image.find(path)
-        if image.entry(key)[-2:] != (1, 0):
-            raise ValueError('the game specification is not an intact file')
-        data = (source / path).read_bytes()
-        updated = adapter.apply(data, settings)
+        changes = []
+        for path in paths:
+            key = image.find(path)
+            if image.entry(key)[-2:] != (1, 0):
+                raise ValueError('the game specification is not an intact file')
+            data = (source / path).read_bytes()
+            updated = adapter.apply(data, settings)
+            if updated != data:
+                changes.append((key, updated))
     except (FileNotFoundError, NotADirectoryError, ValueError) as error:
         say(f'[RED] Cannot set native defaults in {path or rules.name} ({error}). Using the original game image.')
         return source
-    if updated == data:
+    if not changes:
         return source
     with tempfile.TemporaryDirectory(prefix='romfs-defaults-', dir=game) as tmp:
         staged = Path(tmp) / dst.name
         pack_dump.clone(source, staged)
         if romfs_image.file_identity(source) != source_id:
             raise BuildError(f'RomFS changed while preparing game defaults: {source}')
-        romfs_image.replace_file(rfs.Image(staged), key, updated)
+        for key, updated in changes:
+            romfs_image.replace_file(rfs.Image(staged), key, updated)
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
-    say(f'game defaults: applied {count} native settings in {path}')
+    location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
+    say(f'game defaults: applied {count} native settings in {location}')
     return rfs.Path(dst)
 
 

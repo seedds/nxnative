@@ -1,4 +1,4 @@
-# Kirby's Dream Buffet 1.0.0 (SDK 13.3.0, HAL Laboratory, NVN).
+# Kirby's Dream Buffet 1.0.0 and 1.0.0a (SDK 13.3.0, HAL Laboratory, NVN).
 # Initialization ordering: patches.py and README.md.
 
 # ---- Identity ----
@@ -12,8 +12,10 @@ app_category	public.app-category.games
 
 # ---- Versions ----
 build	v0	1.0.0	main=82af4e16bbc0bec8df70cd03e99bfc8c	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
-package	v0
+build	v65536	1.0.0a	main=82af4e16bbc0bec8df70cd03e99bfc8c	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v65536
 shader_versions	v0
+shader_covers	v65536
 
 # ---- Files ----
 # every module main imports from

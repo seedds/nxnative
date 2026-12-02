@@ -86,7 +86,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `build` → `game` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
-| [Kirby's Dream Buffet](#kirbys-dream-buffet) | 0 | 0 | 1 | 0 | 0 | `game` |
+| [Kirby's Dream Buffet](#kirbys-dream-buffet) | 0 | 0 | 1 | 0 | 0 | `game` ×2 |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` |
 | [Mario + Rabbids® Sparks of Hope](#mario--rabbids-sparks-of-hope) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -435,6 +435,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 [Kirby's Dream Buffet](../../dm/games/0100A8E016236000/README.md), `0100A8E016236000`, [patches.py](../../dm/games/0100A8E016236000/patches.py).
 
+- **`game`**, frame rate, at goal, checked: 1.0.0 and 1.0.0a have the same compiled controller. Its native timing paths were traced, and the title, hub and offline minigame clock were measured on Mac: 60 fps scene defaults in basil_defaults.tsv. Dream Buffet selects two timing modes in its Basil scene controller. NVN already presents at interval 1 and Forgotten Land uses a different policy
 - **`game`**, race, at goal, checked: Dream Buffet 1.0.0: complete Add/ExecuteAndWait/task-runner functions, Basil initialization call graph, and null-cache-before-source-write runtime trace: BaseSystem initialization before dependent Info setup. Scn.Step.Modules queues BaseSystem and Info setup together, but RewardGet.OnSetup caches the GamePauseManager that BaseSystem creates
 
 - **function-matched stub** (`main` of builds without STUBS): BaseSystem initialization precedes Info setup: a function of 0xf8 bytes, `+0x0` in it

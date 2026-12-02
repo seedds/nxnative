@@ -40,6 +40,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/tools"))
 import romfs as rfs
 import romfs_image
 from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outputs_complete, shader_split_files
+import basil_defaults
 import feral_defaults
 import kt_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
@@ -1719,7 +1720,9 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
 def packed_romfs(repo, game, app):
     source = rfs.source(game)
     profile = repo / 'dm/games' / f'{app:016X}'
-    for name, adapter in (('feral_defaults.tsv', feral_defaults), ('kt_defaults.tsv', kt_defaults)):
+    for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
+                                ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
+                                ('basil_defaults.tsv', basil_defaults, None)):
         rules = profile / name
         if rules.is_file():
             break
@@ -1736,15 +1739,19 @@ def packed_romfs(repo, game, app):
     inputs = fingerprint(source_id, ('files', [rules, Path(adapter_src), Path(romfs_image.__file__)]))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
+    count = len(settings)
     try:
+        if path is None:
+            path = basil_defaults.archive_path(settings)
+            count -= 1   # the first row identifies the unit
         image = rfs.Image(source)
-        key = image.find(adapter.PATH)
+        key = image.find(path)
         if image.entry(key)[-2:] != (1, 0):
             raise ValueError('the game specification is not an intact file')
-        data = (source / adapter.PATH).read_bytes()
+        data = (source / path).read_bytes()
         updated = adapter.apply(data, settings)
-    except (FileNotFoundError, ValueError) as error:
-        say(f'[RED] Cannot set native defaults in {adapter.PATH} ({error}). Using the original game image.')
+    except (FileNotFoundError, NotADirectoryError, ValueError) as error:
+        say(f'[RED] Cannot set native defaults in {path or rules.name} ({error}). Using the original game image.')
         return source
     if updated == data:
         return source
@@ -1756,7 +1763,7 @@ def packed_romfs(repo, game, app):
         romfs_image.replace_file(rfs.Image(staged), key, updated)
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
-    say(f'game defaults: applied {len(settings)} native settings in {adapter.PATH}')
+    say(f'game defaults: applied {count} native settings in {path}')
     return rfs.Path(dst)
 
 

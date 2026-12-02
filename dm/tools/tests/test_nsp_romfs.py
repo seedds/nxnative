@@ -1,6 +1,8 @@
 """NSP script --romfs bundle|separate (scripts/build_ipa_from_nsp.py): the option and setting, and the push_romfs.sh command printed for a separate build. No game files or Xcode needed."""
+import hashlib
 import importlib.util
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -148,6 +150,76 @@ Engine.Renderer =
                 make_image(root, self.path, config)
                 self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
                 self.assertIn('expected one Switch VSyncMode', say.call_args.args[0])
+
+
+class BasilDefaults(unittest.TestCase):
+    title = 1
+    path = 'basil/Scenes.bin'
+    name = b'Scene.Performance'
+
+    def archive(self, *, padding=0, duplicate=False):
+        # A unit can move when a different compiled scene grows.
+        header = nsp.basil_defaults.XBIN
+        unit = bytearray(40)
+        unit[:8] = header
+        struct.pack_into('<I', unit, 8, len(unit))
+        unit[32:40] = bytes.fromhex('0b010400 1e000000')
+        count = 2 if duplicate else 1
+        label = 36 + 8 * count
+        start = (label + 4 + len(self.name) + 4) & ~3
+        start += padding
+        data = bytearray(start + len(unit))
+        data[:8] = header
+        struct.pack_into('<I', data, 8, len(data))
+        data[16:20] = bytes.fromhex('07000600')
+        struct.pack_into('<II', data, 28, count, 36)
+        for i in range(count):
+            struct.pack_into('<II', data, 36 + 8 * i, label, start)
+        struct.pack_into('<I', data, label, len(self.name))
+        data[label + 4:label + 4 + len(self.name)] = self.name
+        data[start:] = unit
+        return bytes(data), hashlib.sha256(unit).hexdigest()
+
+    def rules(self, root, digest):
+        profile = root / 'dm/games' / f'{self.title:016X}'
+        profile.mkdir(parents=True)
+        (profile / 'basil_defaults.tsv').write_text(
+            f'{self.path}\t{self.name.decode()}\t{digest}\n'
+            '0x20\t0b010400\t0b010c00\n0x24\t1e000000\t3c000000\n')
+
+    def test_selects_the_named_unit_after_relocation(self):
+        for padding in (0, 128):
+            with self.subTest(padding=padding), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stock, digest = self.archive(padding=padding)
+                self.rules(root, digest)
+                make_image(root, self.path, stock)
+                packed = nsp.packed_romfs(root, root, self.title)
+                self.assertEqual((packed / self.path).read_bytes(), stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+                self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), stock)
+
+    def test_unrecognized_or_ambiguous_unit_keeps_original(self):
+        stock, digest = self.archive()
+        duplicate, _ = self.archive(duplicate=True)
+        for data in (stock[:-1], stock[:-12] + b'edit' + stock[-8:], stock[:-4] + b'edit', duplicate):
+            with self.subTest(size=len(data)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.rules(root, digest)
+                make_image(root, self.path, data)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Using the original game image', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+    def test_already_patched_dump_reuses_its_source_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock, digest = self.archive()
+            self.rules(root, digest)
+            make_image(root, self.path, stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+            say.assert_not_called()
 
 
 if __name__ == '__main__':

@@ -123,11 +123,13 @@ final class LauncherModel: ObservableObject {
         case raw(String)
     }
 
-    private func formattedRangeLabel(_ s: Setting, _ v: Double) -> String? {
+    var handheld: Bool { (values["DM_OPMODE"] ?? "1") == "0" }   // the chosen console mode
+
+    private static func formattedRangeLabel(_ s: Setting, _ v: Double, handheld: Bool) -> String? {
         guard v.isFinite, let pct = Int(exactly: (v * 100).rounded()) else { return nil }
         let p = "\(pct) %"
         guard let b = s.base else { return p }
-        let size = (values["DM_OPMODE"] ?? "1") == "0" ? b.handheld : b.docked
+        let size = handheld ? b.handheld : b.docked
         guard size.count == 2 else { return p }
         guard let w = Int(exactly: (Double(size[0]) * v).rounded()),
               let h = Int(exactly: (Double(size[1]) * v).rounded()) else { return nil }
@@ -135,18 +137,23 @@ final class LauncherModel: ObservableObject {
     }
 
     // A range's label: its percentage, with the size in pixels for the chosen console mode when the list has the base size (the render scale)
+    static func rangeLabel(_ s: Setting, _ v: Double, handheld: Bool) -> String {
+        formattedRangeLabel(s, v, handheld: handheld) ?? String(v)
+    }
     func rangeLabel(_ s: Setting, _ v: Double) -> String {
-        formattedRangeLabel(s, v) ?? String(v)
+        Self.rangeLabel(s, v, handheld: handheld)
     }
 
     // Safe display state for a range row: only finite in-range values with valid bounds construct a Slider and formatted label;
     // out-of-range, nonfinite or unparseable locked overrides render verbatim without a Slider.
-    func rangeDisplay(_ s: Setting) -> RangeDisplay {
-        let raw = values[s.env] ?? s.def
+    static func rangeDisplay(_ s: Setting, raw: String, handheld: Bool) -> RangeDisplay {
         guard let spec = s.rangeSpec,
               let n = s.validRangeValue(raw),
-              let label = formattedRangeLabel(s, n) else { return .raw(raw) }
+              let label = formattedRangeLabel(s, n, handheld: handheld) else { return .raw(raw) }
         return .slider(value: n, bounds: spec.bounds, step: spec.step, label: label)
+    }
+    func rangeDisplay(_ s: Setting) -> RangeDisplay {
+        Self.rangeDisplay(s, raw: values[s.env] ?? s.def, handheld: handheld)
     }
     var changed: Bool { settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } }
 

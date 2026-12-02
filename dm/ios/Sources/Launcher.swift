@@ -1,7 +1,8 @@
-// Launcher: the settings screen shown before the game starts (front_ios.m dm_show_launcher). Its settings come from the app's dm/launcher.json (an app of several programs: dm/p<N>/launcher.json), which build_ipa.sh writes for this game
-// from dm/games/settings.tsv (dm/games/settings.py): each sets an environment variable the host reads when the game starts. A variable an env file set (Documents/env.txt, the bundle's
-// dm/env.txt; main.m lists them in DM_ENV_FILE_KEYS) is shown but kept. All settings share one screen, grouped by section (rows: LauncherRow.swift). Choices that differ from the game's default are kept
-// in UserDefaults; Reset to tested defaults shows the defaults, and Play then forgets them. DM_LAUNCHER=0 in Documents/env.txt starts the game at once with the saved choices; DM_SAVED_CHOICES=0 ignores them (and keeps them)
+// Launcher: the settings screen shown before the game starts (front_ios.m dm_show_launcher). Its settings come from the app's dm/launcher.json (an app of several programs: dm/p<N>/launcher.json),
+// which build_ipa.sh writes for this game from dm/games/settings.tsv (dm/games/settings.py): each sets an environment variable the host reads when the game starts. A variable an env file set
+// (Documents/env.txt, the bundle's dm/env.txt; main.m lists them in DM_ENV_FILE_KEYS) is shown but kept. Shares the Switch-style card/row system and Basic/Advanced split with the Mac settings
+// window (LauncherRow.swift). Choices that differ from the game's default are kept in UserDefaults; Reset to Tested Defaults shows the defaults, and Play then forgets them. DM_LAUNCHER=0 in
+// Documents/env.txt starts the game at once with the saved choices; DM_SAVED_CHOICES=0 ignores them (and keeps them).
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -9,11 +10,10 @@ import os
 
 private func info(_ key: String) -> Any? { Bundle.main.object(forInfoDictionaryKey: key) }
 
-
 /// Cloud saves: an iCloud Drive folder shared with the Mac app (chosen in its settings window's
-/// Cloud saves too). The host brings the save in from there when the game starts and
+/// Cloud saves row too). The host brings the save in from there when the game starts and
 /// sends it there after each save (dm/host/save_sync.h); the folder is a bookmark (CloudSaves.m).
-private struct CloudSavesSection: View {
+private struct IOSCloudSavesRow: View {
     let checking: Bool
     let folder: String
     let note: String
@@ -21,23 +21,32 @@ private struct CloudSavesSection: View {
     let clear: () -> Void
 
     var body: some View {
-        Section {
-            HStack {
-                Text("Cloud saves")
-                Spacer()
-                Text(folder.isEmpty ? "Off" : (folder as NSString).lastPathComponent)
-                    .foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+        HStack(spacing: 12) {
+            RowLabel(icon: "icloud", changed: !folder.isEmpty, changedHelp: "Cloud saves enabled") {
+                HStack(spacing: 6) {
+                    Text("Cloud saves")
+                    InfoButton(title: "Cloud saves",
+                               text: "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.")
+                }
+                if !folder.isEmpty {
+                    Text((folder as NSString).lastPathComponent)
+                        .font(.footnote).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
+                }
+                if !note.isEmpty {
+                    Text(note).font(.footnote).foregroundStyle(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
             }
-            Button(folder.isEmpty ? "Choose a folder in iCloud Drive…" : "Choose a different folder…", action: choose)
+            Spacer(minLength: 8)
+            if folder.isEmpty {
+                Button("Choose Folder…", action: choose).disabled(checking)
+            } else {
+                Menu("Change…") {
+                    Button("Choose Another Folder…", action: choose)
+                    Button("Turn Off Cloud Saves", role: .destructive, action: clear)
+                }
                 .disabled(checking)
-            if !folder.isEmpty {
-                Button("Turn off cloud saves", role: .destructive, action: clear)
-                    .disabled(checking)
+                .fixedSize()
             }
-        } footer: {
-            Text(note.isEmpty
-                 ? "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups."
-                 : note)
         }
     }
 }
@@ -46,6 +55,7 @@ private struct LauncherView: View {
     @ObservedObject var m: LauncherModel
     let play: () -> Void
     @State private var memory = os_proc_available_memory()
+    @State private var inAdvanced = false
     @State private var checking = false
     @State private var check = 0   // which Play the running check is for: one the player went on from without it is dropped
     @State private var report: SaveSyncReport?
@@ -53,24 +63,40 @@ private struct LauncherView: View {
     @State private var pickingCloudFolder = false
     @State private var cloudFolder = ""
     @State private var cloudNote = ""
+    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+
+    private static let publisher: String? = LauncherPublisher.read()
+
+    private var advancedChangedCount: Int {
+        m.settings.filter { !$0.basic && !m.fixed.contains($0.env) && !$0.isDefault(m.values[$0.env] ?? $0.def) }.count
+    }
+
+    private func openAdvanced() {
+        if reduceMotion { inAdvanced = true } else { withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { inAdvanced = true } }
+    }
+
+    private func closeAdvanced() {
+        if reduceMotion { inAdvanced = false } else { withAnimation(.snappy(duration: 0.24, extraBounce: 0)) { inAdvanced = false } }
+    }
 
     var body: some View {
         GeometryReader { geometry in
-            // Landscape: the game's name and Play on the left third, the settings beside them; upright (Rotation, an iPad turned), the name and Play above the settings
+            // Landscape: the game's tile, name and Play on the left third, the settings beside them; upright (Rotation, an iPad turned), the header above the settings
             if geometry.size.width >= geometry.size.height {
                 HStack(spacing: 0) {
                     header(icon: 96)
                         .padding(16)
                         .frame(width: geometry.size.width / 3, height: geometry.size.height)
-                    settingsList.frame(width: geometry.size.width * 2 / 3)
+                    settingsPane.frame(width: geometry.size.width * 2 / 3)
                 }
             } else {
                 VStack(spacing: 0) {
-                    header(icon: 64).padding(.horizontal, 16).padding(.vertical, 12)
-                    settingsList
+                    header(icon: 72).padding(.horizontal, 16).padding(.vertical, 12)
+                    settingsPane
                 }
             }
         }
+        .background(Surface.ground.ignoresSafeArea())
         .preferredColorScheme(.dark)
         // Native fileImporter above the landscape/portrait split: presents UIDocumentPickerViewController directly (not embedded as a child of a SwiftUI sheet host), avoids per-row Section modifiers (LNPANDY/NX2Apple#315), and keeps picker identity across orientation changes (seedds/nxnative#3278).
         .fileImporter(isPresented: $pickingCloudFolder, allowedContentTypes: [.folder]) { result in
@@ -130,67 +156,89 @@ private struct LauncherView: View {
     }
 
     private func header(icon size: CGFloat) -> some View {
-        VStack(spacing: size > 64 ? 16 : 8) {
-            if let icon = appIcon() {
-                Image(uiImage: icon).resizable().frame(width: size, height: size)
-                    .clipShape(RoundedRectangle(cornerRadius: size * 22 / 96))
-                    .accessibilityHidden(true)
-            }
+        VStack(spacing: size > 72 ? 14 : 8) {
+            GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
             Text((info("CFBundleDisplayName") as? String) ?? "Game")
-                .font(.title.weight(.bold)).multilineTextAlignment(.center)
-            Text("Version \((info("CFBundleShortVersionString") as? String) ?? "")")
-                .font(.callout).foregroundStyle(.secondary)
+                .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
+            Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
+                .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
         }
     }
 
-    private var settingsList: some View {
-        List {
-            ForEach(m.sections, id: \.self) { section in
-                let rows = m.rows(in: section)
-                if !rows.isEmpty {
-                    Section(section) {
-                        ForEach(rows) { row in
-                            SettingRow(s: row, m: m)
-                            if row.env == "DM_NETWORK", m.values["DM_NETWORK"] == "lan" { LanPeersField(m: m) }
-                        }
+    private var settingsPane: some View {
+        ZStack {
+            if inAdvanced {
+                advancedPage
+                    .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .trailing), removal: .move(edge: .trailing)))
+            } else {
+                mainPage
+                    .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .leading), removal: .move(edge: .leading)))
+            }
+        }
+        .clipped()
+    }
+
+    private var mainPage: some View {
+        ScrollView {
+            VStack(spacing: 12) {
+                Box {
+                    ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
+                    IOSCloudSavesRow(
+                        checking: checking,
+                        folder: cloudFolder,
+                        note: cloudNote,
+                        choose: { pickingCloudFolder = true },
+                        clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
+                    )
+                }
+                if PrewarmManifestUpdate.available || PrewarmUpload.available {
+                    Box {
+                        if PrewarmManifestUpdate.available { PrewarmManifestRow() }
+                        if PrewarmUpload.available { PrewarmUploadRow() }
+                    }
+                }
+                Box(inset: false) {
+                    AdvancedNavRow(changed: advancedChangedCount, open: openAdvanced)
+                }
+                Box {
+                    HStack(spacing: 12) {
+                        RowLabel(icon: "memorychip") { Text("Memory available") }
+                        Spacer(minLength: 8)
+                        Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
+                            .monospacedDigit().foregroundStyle(.secondary)
                     }
                 }
             }
-            Section {
-                Button("Reset to tested defaults") { m.reset() }
-                    .disabled(!m.changed)
-            } footer: {
-                Text("Brings back all settings this game was tested with.")
-            }
-            // The background save check reads the selected folder until it returns.
-            CloudSavesSection(
-                checking: checking,
-                folder: cloudFolder,
-                note: cloudNote,
-                choose: { pickingCloudFolder = true },
-                clear: { dm_clear_cloud_saves(); refreshCloudSaves(); cloudNote = "" }
-            )
-            if PrewarmManifestUpdate.available || PrewarmUpload.available {
-                Section {
-                    if PrewarmManifestUpdate.available { PrewarmManifestSetting() }
-                    if PrewarmUpload.available { PrewarmUploadSetting() }
-                }
-            }
-            Section {
-                HStack {
-                    Text("Memory available")
-                    Spacer()
-                    Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory)).monospacedDigit().foregroundStyle(.secondary)
-                }
-            }
+            .padding(.horizontal, 16).padding(.vertical, 16)
         }
-        .listStyle(.insetGrouped)
-        .contentMargins(.horizontal, 12, for: .scrollContent)
+        .scrollBounceBehavior(.basedOnSize)
+    }
+
+    private var advancedPage: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 10) {
+                Button(action: closeAdvanced) {
+                    Label("Back", systemImage: "chevron.left")
+                }
+                .accessibilityLabel("Back to game settings")
+                Text("Advanced settings").font(.headline).lineLimit(1)
+                Spacer(minLength: 8)
+            }
+            .padding(.horizontal, 16).padding(.vertical, 12)
+            .background(Surface.ground)
+            .overlay(alignment: .bottom) { Divider() }
+            ScrollView {
+                AdvancedSettingsContent(m: m)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+        }
     }
 
     @ViewBuilder var playButton: some View {
-        let button = Button(action: start) { Text("Play").font(.title3.weight(.semibold)).frame(maxWidth: 220) }.controlSize(.large).disabled(checking)
+        let button = Button(action: start) {
+            Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).frame(maxWidth: 220)
+        }.controlSize(.large).disabled(checking)
         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
         if checking {
             VStack(spacing: 6) {

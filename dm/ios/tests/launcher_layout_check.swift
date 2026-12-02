@@ -1,4 +1,5 @@
-// The Mac settings window (dm/mac/Launcher.swift), run by test_launcher_storage.py: measure the real grouped Form without creating or showing a window.
+// The Mac settings window (dm/mac/Launcher.swift), run by test_launcher_storage.py: the height its main page reports for the window, measured on the real view
+// without creating or showing a window, the secondary Advanced page layout, the frame the window takes for a height, row symbols, and cloud-folder path shortening.
 import AppKit
 import SwiftUI
 
@@ -6,83 +7,100 @@ func checkLauncherLayout(_ model: LauncherModel, defaults: UserDefaults) -> Int 
     NSApplication.shared.setActivationPolicy(.prohibited)
     var failed = 0
     func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
-    func measure(_ advanced: Bool, width: CGFloat) -> CGFloat {
-        defaults.set(advanced, forKey: "window.advanced")
-        var form: LauncherWindowLayout.FormHeight?
-        let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { form = $0 }).defaultAppStorage(defaults))
+    func measureMain(width: CGFloat) -> CGFloat {
+        var wanted: CGFloat?, reports = 0
+        let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { wanted = $0; reports += 1 }).defaultAppStorage(defaults))
         view.sizingOptions = []
-        // SwiftUI reports the Form's scroll geometry on a later pass, an estimate first and the measured rows a few ms after it, later still on a slow runner (issue #445): run the
-        // loop until the report meets the step's expectation and has held for 0.2 s; after 5 s the check sees whatever was reported last
-        func settle(_ want: (LauncherWindowLayout.FormHeight) -> Bool) {
+        // The content reports its height on a pass after it is laid out, later on a slow runner (issue #445): run the loop until the report meets the step's
+        // expectation and has held for 0.2 s; after 5 s the check sees whatever was reported last
+        func settle(_ want: (CGFloat) -> Bool) {
             let limit = Date().addingTimeInterval(5)
-            var held = form, since = Date()
+            var held = wanted, since = Date()
             while Date() < limit {
                 view.layoutSubtreeIfNeeded()
                 RunLoop.current.run(until: Date().addingTimeInterval(0.01))
-                if form != held { held = form; since = Date() } else if let f = form, want(f), Date().timeIntervalSince(since) >= 0.2 { return }
+                if wanted != held { held = wanted; since = Date() } else if let h = wanted, want(h), Date().timeIntervalSince(since) >= 0.2 { return }
             }
         }
-        view.frame = NSRect(x: 0, y: 0, width: width, height: 660)
+        view.frame = NSRect(x: 0, y: 0, width: width, height: LauncherWindowLayout.minHeight)
         settle { _ in true }
-        guard let initialForm = form else { expect(false, "native Form reports its scroll content size"); return 0 }
-        let height = 660 + initialForm.extra
-        view.frame.size.height = height
-        settle { abs($0.extra) < 1 }
-        expect(abs(form?.extra ?? .infinity) < 1, "native Form fits its measured height (advanced=\(advanced), width=\(width), height=\(height))")
-        // Simulate an external resize (tiling window manager or manual drag): container height changes, content height does not, so fittedIfContentChanged leaves the window alone.
-        var lastContent: CGFloat? = form?.content
-        view.frame.size.height = height + 200
-        settle { abs($0.extra + 200) < 2 }
-        if let tiledForm = form {
-            let tiledFrame = NSRect(x: 0, y: 0, width: width, height: height + 200)
-            expect(LauncherWindowLayout.fittedIfContentChanged(tiledFrame, form: tiledForm, lastContent: &lastContent, visible: NSRect(x: 0, y: 0, width: 1920, height: 1200)) == nil,
-                   "external height resize leaves native Form content height unchanged (advanced=\(advanced), width=\(width))")
-        } else {
-            expect(false, "native Form reports geometry after external resize")
-        }
-        view.frame.size.height = height
-        settle { abs($0.extra) < 1 }
-        defaults.set(!advanced, forKey: "window.advanced")
-        settle { advanced ? $0.extra < 0 : $0.extra > 0 }
-        expect(advanced ? (form?.extra ?? 0) < 0 : (form?.extra ?? 0) > 0, "the same Form reports expansion and collapse after its saved state changes")
-        view.frame.size.height += form?.extra ?? 0
-        settle { abs($0.extra) < 1 }
-        expect(abs(form?.extra ?? .infinity) < 1, "the same Form fits after its saved state changes")
+        guard let height = wanted else { expect(false, "the main page reports its height"); return 0 }
+        expect(height > 300 && height < 2000, "the main page reports a height a window can take (width=\(width), height=\(height))")
+        // The height is the main page's own: resizing the hosting view (or capping to a shorter screen) changes nothing
+        let before = reports
+        view.frame.size.height = max(height + 52, LauncherWindowLayout.minHeight)
+        settle { _ in true }
+        view.frame.size.height = 400
+        settle { _ in true }
+        expect(wanted == height && reports == before, "the reported height does not follow the window's (\(reports - before) more reports, \(wanted ?? 0) after \(height))")
         return height
     }
+    var basic: CGFloat = 0
     for width: CGFloat in [520, 560] {
-        // each measurement in its own pool: a hosting view left autoreleased stays alive and lays out its Form again on every later change of window.advanced
-        let closed = autoreleasepool { measure(false, width: width) }, open = autoreleasepool { measure(true, width: width) }
-        expect(closed > 0 && open > closed, "Advanced expands the measured native content")
+        // each measurement in its own pool: a hosting view left autoreleased stays alive on later UserDefaults changes
+        basic = autoreleasepool { measureMain(width: width) }
     }
-    let visible = NSRect(x: -1920, y: 40, width: 1920, height: 900)
-    let initial = NSRect(x: -1500, y: 540, width: 560, height: 400)
-    let expanded = LauncherWindowLayout.fitted(initial, extraHeight: 300, visible: visible)
-    let capped = LauncherWindowLayout.fitted(initial, extraHeight: 1200, visible: visible)
-    let collapsed = LauncherWindowLayout.fitted(expanded, extraHeight: -300, visible: visible)
-    expect(expanded.maxY == initial.maxY && expanded.height == 700, "expansion preserves the top edge")
-    expect(capped == NSRect(x: -1500, y: 40, width: 560, height: 900), "tall content stops at the visible screen frame")
-    expect(collapsed == initial, "collapse restores the content height and top edge")
+    // Show this window at launch, the window's last line, says how to see the window again only while it is switched off: one more line, which the window makes room for
+    defaults.set(false, forKey: "window.show")
+    let hinted = autoreleasepool { measureMain(width: 560) }
+    defaults.removeObject(forKey: "window.show")
+    expect(hinted > basic + 4 && hinted < basic + 35, "switched off, Show this window at launch adds its one line to the reported height (\(hinted) after \(basic))")
 
-    var fittedContent: CGFloat?
-    let firstFit = LauncherWindowLayout.fittedIfContentChanged(initial, form: .init(content: 300, extra: 100), lastContent: &fittedContent, visible: visible)
-    expect(firstFit == NSRect(x: -1500, y: 440, width: 560, height: 500), "first scroll geometry fits the window")
-    let tiledTaller = NSRect(x: -1500, y: 40, width: 560, height: 900)
-    expect(LauncherWindowLayout.fittedIfContentChanged(tiledTaller, form: .init(content: 300, extra: -400), lastContent: &fittedContent, visible: visible) == nil,
-           "external taller resize is left alone when content height is unchanged")
-    let tiledShorter = NSRect(x: -1500, y: 640, width: 560, height: 300)
-    expect(LauncherWindowLayout.fittedIfContentChanged(tiledShorter, form: .init(content: 300, extra: 200), lastContent: &fittedContent, visible: visible) == nil,
-           "external shorter resize is left alone when content height is unchanged")
-    let afterExpand = LauncherWindowLayout.fittedIfContentChanged(tiledTaller, form: .init(content: 600, extra: -100), lastContent: &fittedContent, visible: visible)
-    expect(afterExpand == NSRect(x: -1500, y: 140, width: 560, height: 800), "content height change refits after an external resize")
-    expect(LauncherWindowLayout.fittedIfContentChanged(tiledTaller, form: .init(content: 600, extra: -100), lastContent: &fittedContent, visible: visible) == nil,
-           "re-tiling back to the same content height does not refit again")
-    let afterCap = LauncherWindowLayout.fittedIfContentChanged(initial, form: .init(content: 1500, extra: 1200), lastContent: &fittedContent, visible: visible)
-    expect(afterCap == NSRect(x: -1500, y: 40, width: 560, height: 900), "tall content caps at visible screen frame")
-    expect(LauncherWindowLayout.fittedIfContentChanged(afterCap!, form: .init(content: 1500, extra: 700), lastContent: &fittedContent, visible: visible) == nil,
-           "capped content does not refit again at the same content height")
-    let afterCollapse = LauncherWindowLayout.fittedIfContentChanged(afterCap!, form: .init(content: 300, extra: -500), lastContent: &fittedContent, visible: visible)
-    expect(afterCollapse == initial, "collapsing capped content shrinks back")
+    // The secondary Advanced navigation page lays out cleanly inside the fixed window without requesting a window resize
+    let advancedReports = autoreleasepool { () -> Int in
+        var reports = 0
+        let prevNet = model.values["DM_NETWORK"]
+        model.values["DM_NETWORK"] = "lan"
+        defer { model.values["DM_NETWORK"] = prevNet }
+        let view = NSHostingView(rootView: LauncherView(m: model, initialAdvanced: true, done: { _ in }, fit: { _ in reports += 1 }).defaultAppStorage(defaults))
+        view.sizingOptions = []
+        view.frame = NSRect(x: 0, y: 0, width: 560, height: LauncherWindowLayout.minHeight)
+        for _ in 0..<10 {
+            view.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        return reports
+    }
+    expect(advancedReports == 0, "secondary Advanced page lays out inside the fixed window without triggering fit()")
+
+    // Every row's symbol (and auxiliary UI symbols) is a symbol of this system or one drawn here, in rows of one length
+    let extraSymbols = ["gearshape", "slider.horizontal.3", "icloud", "waveform.badge.mic", "person.2", "arrow.down.circle", "arrow.up.circle", "memorychip"]
+    let missing = (Array(Symbols.rows.values) + extraSymbols).filter { Symbols.drawn[$0] == nil && NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }
+    expect(missing.isEmpty, "every row's symbol is one this system has, or is drawn (missing: \(missing))")
+    let squares = Symbols.drawn.values.compactMap { drawn -> [String]? in if case .squares(let rows) = drawn { return rows }; return nil }
+    expect(!squares.isEmpty && squares.allSatisfy { rows in !rows.isEmpty && rows.allSatisfy { $0.count == rows[0].count && $0.allSatisfy { "#.".contains($0) } } } && Symbols.drawn.keys.allSatisfy { Symbols.rows.values.contains($0) },
+           "a symbol drawn from squares is a rectangle of them, and every drawn symbol has a row")
+
+    // The cloud folder's path is shortened by whole folders (CloudSavesRow.fitting), under iCloud Drive and outside it
+    expect(CloudSavesRow.fitting(CloudSavesRow.drive + "/Games/Switch Saves/Zelda") == ["iCloud Drive › Games › Switch Saves › Zelda", "… › Games › Switch Saves › Zelda", "… › Switch Saves › Zelda", "… › Zelda"],
+           "a cloud folder's path leaves out leading folders, whole ones")
+    expect(CloudSavesRow.fitting("/Volumes/SSD/saves") == ["/Volumes/SSD/saves", "…/SSD/saves", "…/saves"] && CloudSavesRow.fitting("/saves") == ["/saves"] && CloudSavesRow.fitting(CloudSavesRow.drive) == ["iCloud Drive"],
+           "so does a path outside iCloud Drive; a single folder is shown whole")
+
+    // The window keeps a margin to the screen's top and bottom edges, by the screen's height (LauncherWindowLayout.margin): 56 pt on this one
+    let visible = NSRect(x: -1920, y: 40, width: 1920, height: 900)
+    func screen(_ height: CGFloat) -> NSRect { NSRect(x: 0, y: 0, width: 1800, height: height) }
+    expect(LauncherWindowLayout.margin(visible) == 56 && LauncherWindowLayout.margin(screen(1046)) == 64 && LauncherWindowLayout.margin(screen(1410)) == 64
+           && LauncherWindowLayout.margin(screen(730)) == 25 && LauncherWindowLayout.margin(screen(600)) == 20, "the margin grows with the screen, from 20 to 64 pt")
+    let topEdge = NSRect(x: -1500, y: 484, width: 560, height: 400)   // top edge at visible.maxY - margin (884)
+    let expanded = LauncherWindowLayout.fitted(topEdge, height: 700, visible: visible)
+    let capped = LauncherWindowLayout.fitted(topEdge, height: 1600, visible: visible)
+    let collapsed = LauncherWindowLayout.fitted(expanded, height: 400, visible: visible)
+    expect(expanded.maxY == topEdge.maxY && expanded.height == 700, "growth preserves the top edge within the top margin")
+    expect(capped == NSRect(x: -1500, y: 96, width: 560, height: 788), "tall content stops inside top and bottom screen margins")
+    expect(collapsed == topEdge, "shrinking restores the height and top edge")
+    let aboveMargin = NSRect(x: -1500, y: 540, width: 560, height: 400)   // top edge right at visible.maxY (940)
+    expect(LauncherWindowLayout.fitted(aboveMargin, height: 1600, visible: visible) == NSRect(x: -1500, y: 96, width: 560, height: 788),
+           "a window flush with the menu bar is clamped inside the top and bottom margins")
+    let centred = NSRect(x: -1500, y: 300, width: 560, height: 400)   // top edge 240 pt below top of screen
+    expect(LauncherWindowLayout.fitted(centred, height: 900, visible: visible) == NSRect(x: -1500, y: 96, width: 560, height: 604),
+           "a window lower on the screen keeps its top edge and stops a margin above the screen's bottom")
+    let low = NSRect(x: -1500, y: 40, width: 560, height: 100)   // dragged to the screen's bottom edge
+    expect(LauncherWindowLayout.fitted(low, height: 900, visible: visible) == NSRect(x: -1500, y: -180, width: 560, height: 320),
+           "a window at the screen's bottom edge is not closed to a strip")
+    let small = screen(730), smallTop = NSRect(x: 100, y: 305, width: 560, height: 400)
+    expect(LauncherWindowLayout.fitted(smallTop, height: 672, visible: small).height == 672 && LauncherWindowLayout.fitted(smallTop, height: 1490, visible: small).height == 680,
+           "a small laptop's screen fits the main settings and caps tall content with margins")
     return failed
 }
 
@@ -91,18 +109,17 @@ func checkLockedRangeLayout(_ model: LauncherModel, defaults: UserDefaults, labe
     var failed = 0
     func expect(_ c: Bool, _ what: String) { print((c ? "PASS " : "FAIL ") + what); if !c { failed += 1 } }
     let ok = autoreleasepool { () -> Bool in
-        defaults.set(false, forKey: "window.advanced")
-        var extra: CGFloat?
-        let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { extra = $0.extra }).defaultAppStorage(defaults))
+        var measured: CGFloat?
+        let view = NSHostingView(rootView: LauncherView(m: model, done: { _ in }, fit: { measured = $0 }).defaultAppStorage(defaults))
         view.sizingOptions = []
-        view.frame = NSRect(x: 0, y: 0, width: 520, height: 660)
+        view.frame = NSRect(x: 0, y: 0, width: 520, height: LauncherWindowLayout.minHeight)
         let limit = Date().addingTimeInterval(2)
-        while extra == nil && Date() < limit {
+        while measured == nil && Date() < limit {
             view.layoutSubtreeIfNeeded()
             RunLoop.current.run(until: Date().addingTimeInterval(0.01))
         }
-        return extra != nil
+        return measured != nil
     }
-    expect(ok, "SettingRow/LauncherView renders locked range override (\(label)) without trapping")
+    expect(ok, "LauncherView renders locked range override (\(label)) without trapping")
     return failed
 }

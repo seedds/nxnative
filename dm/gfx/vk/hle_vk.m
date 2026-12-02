@@ -245,16 +245,18 @@ static int sh_read_resources(shinfo *s, char *res) {
     s->res = entries; return 1;
 }
 static void sh_read_table(FILE *f) {
-    char *line = NULL; size_t length = 0; int cap = 0;
-    while (getline(&line, &length, f) >= 0) {
-        if (line[0] == '#' || line[0] == '\n') continue;
-        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t\n");   // strsep keeps the empty resource field of a shader without resources
+    char *line = NULL; size_t length = 0; int cap = g_nsh;
+    ssize_t n;
+    while ((n = getline(&line, &length, f)) >= 0) {
+        if (n && line[n - 1] == '\n') { line[--n] = 0; if (n && line[n - 1] == '\r') line[--n] = 0; }
+        if (!n || line[0] == '#') continue;
+        char *rest = line, *key = strsep(&rest, "\t"), *stage = strsep(&rest, "\t"), *res = strsep(&rest, "\t");   // strsep keeps the empty resource field of a shader without resources
         if (!key || !stage || !res || strlen(key) != 16) { LOG("[vk] [RED] malformed shader table row; shader refused"); continue; }
         shinfo s = {0}; memcpy(s.key, key, 16); s.frag = !strcmp(stage, "frag");
         if (rest) {
-            strsep(&rest, "\t\n");   // source path, present in both table formats
-            const char *entry = strsep(&rest, "\t\n"), *metal = strsep(&rest, "\t\r\n");
-            if (entry && metal && strlen(entry) == 16 && strlen(metal) < sizeof s.metal) {
+            strsep(&rest, "\t");   // source path, present in both table formats
+            const char *entry = strsep(&rest, "\t"), *metal = strsep(&rest, "\t");
+            if (entry && metal && strlen(entry) == 16 && metal[0] && strlen(metal) < sizeof s.metal) {
                 strlcpy(s.entry, entry, sizeof s.entry); strlcpy(s.metal, metal, sizeof s.metal);
             }
         }

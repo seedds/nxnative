@@ -611,6 +611,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Valkyria Chronicles 4, Japanese release `0100C11009378000`, version 1.0.1: `FENRIR_SHADER_NEW_NX64_.HSG` in `FEN_0000.CPK`, 6,712 NSGZ records (3,356 vertex and 3,356 pixel shaders), plus 158 records embedded in main. All 33 shaders captured during startup match the decoded main records byte for byte. A 30-second windowless startup reached frame 600 without missing shader captures. Gameplay and profile bring-up remain separate.
 - **Check:** `dm/tools/tests/test_split_nsgz.py` uses synthetic BNSH records for loose files, nested archives, embedded `main` records (including literal magic strings), high-ratio packages, distinct source labels, truncated records, invalid or incomplete gzip streams, trailing bytes, invalid BNSH payloads and top-level/nested expansion bounds.
 
+### Level-5 HBH1 shader files
+
+- **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` even though a CPK archive and loose RomFS files contain shader stages.
+- **Cause:** The stages use Level-5's `HBH1` format. Its little-endian words at +0x24 and +0x28 give the offset and size of an `NXGL` block. The version 1 block gives the code offset, code size, control offset and control size in four words starting at +0x08. Offsets are relative to the block. The compute stages can have no code header.
+- **Fix:** The splitter recognizes the container in loose files and decoded archive members, checks both ranges and the NVN headers, and gives its single-stage vertex shaders the existing pixel input cover.
+- **Check:** `test_split_hbh1.py` exercises loose and CPK-contained stages, headerless compute, and invalid ranges and headers.
+- **Found on:** [Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu](../../dm/games/010051D010FC2000/README.md#shaders).
+
 ### CRI CPK archives with the table of contents at the end
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` on a game whose RomFS is CRI CPK archives, with many `[RED] /<archive>.cpk/<file>: not CRILAYLA; not scanned` lines; entries the TOC lists as stored start with another file's bytes (`CRILAYLA`, `DXBC`, path or name text).

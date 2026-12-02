@@ -384,6 +384,9 @@ int main(void) { @autoreleasepool {
     dispatch_queue_set_specific(queue, &queue, &queue, NULL);
     timers = [NSMutableArray new];
     dm_haptics_init(apply, 1); drain();
+    // DM_RUMBLE_GAIN as dm_haptics_apple_init reads it: up to RUMBLE_GAIN_MAX, no longer 3 (issue #2148); as before, nan keeps the gain, a number's leading digits are read and an empty value is 0
+    assert(rumble_gain("12", 1) == 12 && rumble_gain("16", 1) == RUMBLE_GAIN_MAX && rumble_gain("40", 1) == RUMBLE_GAIN_MAX && rumble_gain("-1", 1) == 0);
+    assert(rumble_gain("nan", 2) == 2 && rumble_gain(NULL, 2) == 2 && rumble_gain("0.5", 1) == 0.5f && rumble_gain("12abc", 1) == 12 && rumble_gain("", 1) == 0);
     TestEngine *left = [TestEngine new], *right = [TestEngine new];
     dispatch_sync(queue, ^{
         channels[0] = [NSMutableArray new];

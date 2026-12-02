@@ -6,7 +6,8 @@
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_signal_system_event(void *g) { (void)g; }
 extern const struct mach_header_64 _mh_execute_header;
-static int checks, fails;
+static int checks, fails, g_net_on;
+int dm_net_enabled(void) { return g_net_on; }
 #define CHECK(c, s) do { checks++; int ok = !!(c); fails += !ok; printf("%s %s\n", ok ? "✓" : "✗", s); } while (0)
 static void *hook(const char *name) {
     unsigned long bytes = 0;
@@ -31,21 +32,42 @@ int main(void) {
     // Resolve the actual takeovers: a missing or misspelled overload would run the SDK's friends client instead (PR #2162, issue #3177).
     Result (*key_uid)(void *, const void *, int) = hook("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb");
     Result (*key_no_uid)(void *, int) = hook("_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyEb");
+    Result (*add_ph)(const void *, const void *, const void *) =
+        hook("_ZN2nn7friends14AddPlayHistoryERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameES6_");
     uint8_t key[0x100], before[sizeof key];
     memset(before, 0xa5, sizeof before);
     const int local_args[] = {0, 1, 0x100, 0x101};   // guest bools may leave the upper register bits set (hle.h)
+    g_net_on = 0;
     for (size_t i = 0; i < sizeof local_args / sizeof *local_args; i++) {
         if (key_uid) {
             memcpy(key, before, sizeof key);
-            CHECK(key_uid(key, uid, local_args[i]) == RES_FAIL, "play history key with Uid is unavailable");
+            CHECK(key_uid(key, uid, local_args[i]) == RES_FAIL, "play history key with Uid is unavailable offline");
             CHECK(!memcmp(key, before, sizeof key), "failed key query with Uid leaves output untouched");
         }
         if (key_no_uid) {
             memcpy(key, before, sizeof key);
-            CHECK(key_no_uid(key, local_args[i]) == RES_FAIL, "play history key without Uid is unavailable");
+            CHECK(key_no_uid(key, local_args[i]) == RES_FAIL, "play history key without Uid is unavailable offline");
             CHECK(!memcmp(key, before, sizeof key), "failed key query without Uid leaves output untouched");
         }
     }
+    if (add_ph) CHECK(add_ph(key, key, key) == RES_FAIL, "AddPlayHistory fails offline");
+
+    // In network mode (DM_NETWORK=lan / online), GetPlayHistoryRegistrationKey builds a 0x40-byte key with a blank HMAC and AddPlayHistory succeeds.
+    g_net_on = 1;
+    uint8_t uid2[16] = {2}, key_a[0x40 + 16], key_a2[0x40], key_b[0x40], key_no[0x40], zeros[32] = {0};
+    memset(key_a, 0xa5, sizeof key_a);
+    if (key_uid && key_no_uid) {
+        CHECK(key_uid(key_a, uid, 0x101) == RES_OK, "play history key with Uid succeeds in network mode");
+        CHECK(key_a[0] == 0x01 && key_a[1] == 0x01 && key_a[2] <= 7 && key_a[3] == 0 && key_a[4] == 1, "play history key header and low-byte local flag");
+        CHECK(!memcmp(key_a + 5, zeros, 11) && !memcmp(key_a + 0x20, zeros, 32), "reserved bytes and blank HMAC are zero");
+        for (size_t i = 0x40; i < sizeof key_a; i++) CHECK(key_a[i] == 0xa5, "play history key writes only 0x40 bytes");
+        CHECK(key_uid(key_a2, uid, 0x100) == RES_OK && key_a2[4] == 0 && !memcmp(key_a + 0x10, key_a2 + 0x10, 16), "same Uid keeps stable UUID and truncates local bool");
+        CHECK(key_uid(key_b, uid2, 1) == RES_OK && memcmp(key_a + 0x10, key_b + 0x10, 16) != 0, "distinct Uid gets distinct UUID");
+        CHECK(key_no_uid(key_no, 1) == RES_OK && key_no[0] == 0x01 && key_no[1] == 0x01 && key_no[4] == 1, "no-Uid play history key succeeds in network mode");
+        CHECK(key_uid(NULL, uid, 1) == RES_FAIL && key_no_uid(NULL, 1) == RES_FAIL, "null key output rejected in network mode");
+    }
+    if (add_ph) CHECK(add_ph(key_a, key_a, key_a) == RES_OK, "AddPlayHistory succeeds in network mode");
+    g_net_on = 0;
     // Blocked-user list availability, no-Uid forms, and methods on cut objects (issue #3177).
     uint8_t ctx[0x40], obj[0x40], ids[16] = {2};
     memset(ctx, 0x5a, sizeof ctx);

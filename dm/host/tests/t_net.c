@@ -68,6 +68,11 @@ static int mock_lan_wifi_ipconfig(uint32_t *addr, uint32_t *mask) {
     if (mask) *mask = htonl(0xffffff00u);   // 255.255.255.0
     return 0;
 }
+static size_t mock_ldn_peers(uint32_t *out, size_t cap) {
+    if (!out || !cap) return 0;
+    out[0] = htonl(0x7f000001u);
+    return 1;
+}
 static const dm_lan_hooks_t g_mock_hooks = {
     .start = mock_lan_start,
     .peer_interface = mock_lan_peer_if,
@@ -316,6 +321,11 @@ int main(int argc, char **argv) {
         CHECK(h_sk_Recv(v, data, sizeof data, 0) == 3 && !memcmp(data, "bc2", 3), "connected fanout delivers datagram to peer");
         h_sk_Close(bc_conn);
         atomic_store(&g_lan_fanout_loopback, 0);
+        dm_net_set_ldn_peers(mock_ldn_peers);
+        CHECK(h_nsk_SendTo(u, "ldn", 3, 0, bcast, 16) == 3, "broadcast fans out to LDN room peers");
+        memset(data, 0, sizeof data);
+        CHECK(h_sk_Recv(v, data, sizeof data, 0) == 3 && !memcmp(data, "ldn", 3), "LDN room peer receives broadcast datagram");
+        dm_net_set_ldn_peers(NULL);
     } else {
         // online mode applies IP_TTL directly and skips LAN-specific wifi_ipconfig
         int ttl = 32, got_ttl = 0; unsigned ttln = sizeof got_ttl;
@@ -338,6 +348,10 @@ int main(int argc, char **argv) {
           "dm_nifm_config fills address and mask and clears gateway/DNS");
     h_nifm_Cancel();
     CHECK(!h_nifm_Available(), "a cancelled request is unavailable");
+    dm_nifm_set_local_mode(1);
+    CHECK(h_nifm_Available() == have, "SetLocalNetworkMode(true) makes nifm available in network mode");
+    dm_nifm_set_local_mode(0);
+    CHECK(!h_nifm_Available(), "SetLocalNetworkMode(false) clears local network availability");
     dm_nifm_submit_wait();
     CHECK(!h_nifm_OnHold() && h_nifm_Available() == have, "SubmitNetworkRequestAndWait settles before returning");
     h_nifm_Cancel();

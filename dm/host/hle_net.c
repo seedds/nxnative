@@ -21,6 +21,7 @@ HLE_FORCE("_ZN2nn4nifm10InitializeEv", "connects to the nifm network management 
 // as settled at once whenever the next query came within the same 42 ns clock tick (30% of Hades' submissions)
 static _Atomic int g_nifm_hold;   // queries the pending request still answers "on hold" (0 = none, or settled)
 static _Atomic int g_nifm_submitted;   // a request is pending; in network mode it settles as accepted when the host has an interface
+static _Atomic int g_nifm_local_mode;   // SetLocalNetworkMode(true): local wireless / LAN local mode active in network mode
 HLE_FORCE("_ZN2nn4nifm20SubmitNetworkRequestEv", "the request is on hold for the first query, then settles: unavailable offline, the interface's state in network mode", void, h_nifm_Submit, void) {
     if (dm_net_enabled()) atomic_store(&g_nifm_submitted, 1);
     atomic_store(&g_nifm_hold, 1);
@@ -34,8 +35,13 @@ HLE_FORCE("_ZN2nn4nifm22IsNetworkRequestOnHoldEv", "offline: on hold for the fir
     while (h > 0 && !atomic_compare_exchange_weak(&g_nifm_hold, &h, h - 1)) {}
     return h > 0;
 }
-// Network mode answers from the host interface only once the submitted request has settled, so the on-hold sequence above stays the same in both modes
-static int nifm_ready(void) { return dm_net_enabled() && atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold); }
+void dm_nifm_set_local_mode(int on) {
+    if (dm_net_enabled()) atomic_store(&g_nifm_local_mode, !!on);
+}
+// Network mode answers from the host interface once a submitted request has settled or local network mode is active, so the on-hold sequence above stays the same in both modes
+static int nifm_ready(void) {
+    return dm_net_enabled() && ((atomic_load(&g_nifm_submitted) && !atomic_load(&g_nifm_hold)) || atomic_load(&g_nifm_local_mode));
+}
 static int nifm_available(void) { return nifm_ready() && !dm_net_ipconfig(NULL, NULL); }
 void dm_nifm_submit_wait(void) {
     if (!dm_net_enabled()) return;

@@ -62,9 +62,13 @@ static dm_net_mode_t g_net_mode;
 static _Atomic int g_net_known;
 static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
 static _Atomic(const dm_lan_hooks_t *) g_lan_hooks;
+static _Atomic(dm_ldn_peers_fn) g_ldn_peers;
 
 void dm_net_set_lan_hooks(const dm_lan_hooks_t *hooks) {
     atomic_store_explicit(&g_lan_hooks, hooks, memory_order_release);
+}
+void dm_net_set_ldn_peers(dm_ldn_peers_fn fn) {
+    atomic_store_explicit(&g_ldn_peers, fn, memory_order_release);
 }
 static const dm_lan_hooks_t *net_lan_hooks(void) {
     return atomic_load_explicit(&g_lan_hooks, memory_order_acquire);
@@ -224,6 +228,24 @@ static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
     const dm_lan_hooks_t *h = net_lan_hooks();
     return h && h->peer_addresses ? h->peer_addresses(out, capacity) : 0;
 }
+// Merge discovered/manual LAN peers with active LDN room members (deduplicated) for UDP broadcast fanout.
+static size_t net_fanout_peers(uint32_t *out, size_t capacity) {
+    size_t n = net_peer_addresses(out, capacity);
+    dm_ldn_peers_fn fn = atomic_load_explicit(&g_ldn_peers, memory_order_acquire);
+    if (!fn || n >= capacity) return n;
+    uint32_t extra[DM_NET_LAN_PEER_CAP];
+    size_t m = fn(extra, DM_NET_LAN_PEER_CAP);
+    for (size_t i = 0; i < m && n < capacity; i++) {
+        uint32_t ip = extra[i];
+        if (!ip) continue;
+        int dup = 0;
+        for (size_t j = 0; j < n; j++) if (out[j] == ip) { dup = 1; break; }
+        if (!dup) out[n++] = ip;
+    }
+    return n;
+}
+unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_peer_interface(network_order_addr); }
+size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
@@ -775,7 +797,7 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     size_t npeers = 0;
     long result = -1;
     for (;;) {
-        if (want && !fetched) { npeers = net_peer_addresses(peers, DM_NET_LAN_PEER_CAP); fetched = 1; }
+        if (want && !fetched) { npeers = net_fanout_peers(peers, DM_NET_LAN_PEER_CAP); fetched = 1; }
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         if (!addr && s->connection == NET_BROADCAST_PEER && !fetched) {

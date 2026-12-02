@@ -2080,8 +2080,9 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction u64 = context.TypeInt(64, 0);
             SpvInstruction address = context.FunctionCall(u64, context.SparseStorageLookup, inBounds, sparse.Index, sparse.Metadata);
             SpvInstruction hit = context.Label(), miss = context.Label(), merge = context.Label();
+            SpvInstruction mapped = context.INotEqual(context.TypeBool(), address, context.Constant(u64, 0UL));
             context.SelectionMerge(merge, SelectionControlMask.MaskNone);
-            context.BranchConditional(context.INotEqual(context.TypeBool(), address, context.Constant(u64, 0UL)), hit, miss);
+            context.BranchConditional(mapped, hit, miss);
             context.AddLabel(hit);
             SpvInstruction result = access(context.ConvertUToPtr(context.TypePointer(StorageClass.PhysicalStorageBuffer, type), address));
             context.Branch(merge);

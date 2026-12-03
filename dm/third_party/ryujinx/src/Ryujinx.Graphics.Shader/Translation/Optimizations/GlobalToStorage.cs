@@ -269,6 +269,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             public Operand H1Hi;
             public Operand Split;
             public Operand R1;
+            public Operand StartLo;
+            public Operand StartHi;
 
             public RawCoalesceGroup(Operand baseLo, Operand baseHi, Operand dynOff, int minOff, int maxOff, int maxEnd, Operation anchor)
             {
@@ -2120,7 +2122,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         // Zero-call inline load helper for coalesced raw loads: checks entry 0 (fast path), else entry 1 (4 KiB boundary straddle), else 0.
         // Takes no gmem_map binding and makes no noinline calls, so Metal/LLVM keeps all struct loads straight-line with zero register clobbers.
-        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, StorageKind kind, int vectorCount)
+        private static int GetRawOffLoadFunction(GtsContext gtsContext, ResourceManager resourceManager, StorageKind kind, int vectorCount, int mapBinding)
         {
             var key = (kind, vectorCount);
             if (gtsContext.RawOffFunctions.TryGetValue(key, out int id))
@@ -2132,6 +2134,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int accessBytes = RawAccessBytes(kind, vectorCount);
             EmitterContext context = new();
 
+            Operand MapWord(Operand entry, int word)
+            {
+                return context.Load(StorageKind.StorageBuffer, mapBinding, Const(0), context.IAdd(entry, Const(word)));
+            }
+
             Operand h0Lo = Argument(0);
             Operand h0Hi = Argument(1);
             Operand r0 = Argument(2);
@@ -2140,6 +2147,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand split = Argument(5);
             Operand r1 = Argument(6);
             Operand delta = Argument(7);
+            Operand startLo = Argument(8);
+            Operand startHi = Argument(9);
 
             Operand need = context.IAdd(delta, Const(accessBytes));
             Operand in0 = context.ICompareLessOrEqualUnsigned(need, r0);
@@ -2171,6 +2180,33 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             context.Return(res);
 
             context.MarkLabel(lblZero);
+            if (vectorCount == 1)
+            {
+                // The two entries the base resolved do not cover this member. A group window crosses at most one 4 KiB
+                // boundary, but the table holds mappings, not pages, and mappings end anywhere: an access can reach a
+                // third mapping, which the base never looks for. Search for the member's own address, as this load did
+                // before it was coalesced, and read through the mapping found - only an unmapped address answers zero.
+                Operand memLo = context.IAdd(startLo, delta);
+                Operand memCarry = context.ConditionalSelect(context.ICompareLessUnsigned(memLo, startLo), Const(1), Const(0));
+                Operand memHi = context.IAdd(startHi, memCarry);
+                Operand idx = context.Call(GetRawFindFunction(gtsContext, mapBinding), true, memLo, memHi);
+                Operand lblNone = Label();
+                context.BranchIfFalse(lblNone, context.ICompareNotEqual(idx, Const(0)));
+                Operand found = context.IMultiply(idx, Const(GmemMapEntryWords));
+                Operand dLo = MapWord(found, 4);
+                Operand dHi = MapWord(found, 5);
+                Operand lo = context.IAdd(memLo, dLo);
+                Operand carry = context.ConditionalSelect(context.ICompareLessUnsigned(lo, memLo), Const(1), Const(0));
+                Operand hi = context.IAdd(context.IAdd(memHi, dHi), carry);
+                if (isSmall)
+                {
+                    Operand word = context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), lo, hi, Const(0), Const(1));
+                    context.Return(EmitSmallIntExtract(context, kind, word, lo));
+                }
+                context.Return(context.Add(Instruction.Load, StorageKind.GlobalMemory, Local(), lo, hi, Const(0)));
+
+                context.MarkLabel(lblNone);
+            }
             for (int k = 0; k < vectorCount - 1; k++)
             {
                 context.Store(StorageKind.LocalMemory, resourceManager.GetRawVectorMemory(), Const(k), Const(0));
@@ -2178,7 +2214,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             context.Return(Const(0));
 
             string name = "LoadRawOff" + RawKindSuffix(kind, vectorCount);
-            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, 8, 0);
+            Function function = new(ControlFlowGraph.Create(context.GetOperations()).Blocks, name, true, 10, 0);
             id = gtsContext.AddRawHelperFunction(function);
             gtsContext.RawOffFunctions[key] = id;
             return id;
@@ -2245,6 +2281,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
                     node.List.AddBefore(node, new Operation(Instruction.Add, startHi, g.BaseHi, carry));
                 }
 
+                g.StartLo = startLo;
+                g.StartHi = startHi;
                 int maxNeed = g.MaxEnd - g.MinOff;
                 int baseFn = GetRawBaseFunction(gtsContext, resourceManager, mapBinding);
                 int[] baseMem = resourceManager.GetRawBaseMemory();
@@ -2291,10 +2329,10 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             int vectorCount = (operation.StorageKind == StorageKind.GlobalMemory && operation.GlobalVectorCount > 1 && operation.GlobalVectorWord == 0)
                 ? operation.GlobalVectorCount
                 : 1;
-            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, operation.StorageKind, vectorCount);
+            int offFn = GetRawOffLoadFunction(gtsContext, resourceManager, operation.StorageKind, vectorCount, mapBinding);
 
             Operand ret = Local();
-            Operation callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta));
+            Operation callOp = new(Instruction.Call, ret, Const(offFn), g.H0Lo, g.H0Hi, g.R0, g.H1Lo, g.H1Hi, g.Split, g.R1, Const(member.Delta), g.StartLo, g.StartHi);
 
             node.List.AddBefore(node, callOp);
             operation.TurnIntoCopy(ret);

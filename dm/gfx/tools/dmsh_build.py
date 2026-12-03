@@ -142,7 +142,8 @@ def shader_key(key, name, rec):
     payload = (b'record\0' + rec + b'\0map\0' + map_row + b'\0pc\0' + pc +
                b'\0tools\0' + TOOL_FP + b'\0code\0' + CODE_FP.encode() +
                b'\0rule\0' + shader_rule_source(name) + b'\0profile\0' + PROFILE_ROWS + b'\0pairs\0' + ','.join(sorted(PAIRS.get(key, ()))).encode() +
-               b'\0mesh_fed\0' + (b'1' if mesh_fed(key) else b'0'))   # dmsh_prefix.consumer narrows only pixel shaders mesh_fed is false for; the cache must track that choice
+               b'\0mesh_fed\0' + (b'1' if mesh_fed(key) else b'0') +   # dmsh_prefix.consumer narrows only pixel shaders mesh_fed is false for; the cache must track that choice
+               b'\0mesh_part\0' + (b'1' if dmsh_rewrite.trunc_skipped(key, False, MESH_PARTS) else b'0'))   # a part of a geometry mesh keeps its truncs (trunc_skipped); so must its cache entry
     return hashlib.sha256(payload).hexdigest()
 def pair_keyed(digest, pixel_digests):   # a vertex shader's key with its pixel shaders' keys (vs_pad)
     return hashlib.sha256((digest + '\0' + ','.join(pixel_digests)).encode()).hexdigest()
@@ -691,7 +692,8 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_prefix, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode()
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()
-                         + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()).hexdigest()
+                         + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()
+                         + b'\0trunc_conv\0' + str(int(dmsh_rewrite.TRUNC_CONV)).encode()).hexdigest()   # DMSH_TRUNC_CONV=0: trunc_conversion off
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.
@@ -726,6 +728,8 @@ def manifest_mesh_pixels(path):
     except FileNotFoundError: pass
     return out
 MESH_PIXELS = manifest_mesh_pixels(str(GAME.table('pso_manifest.tsv')).removesuffix('.gz'))
+MESH_PAIRS = dmsh_chain.mesh_pairs(GAME, dm_dir)   # the (vertex, geometry) pairs mesh_finish composes
+MESH_PARTS = dmsh_rewrite.mesh_parts(MESH_PAIRS)   # their vertex and geometry shaders, which keep their truncs (dmsh_rewrite.trunc_skipped)
 
 def mesh_fed(key):
     """Whether a pixel shader keeps its float4 inputs (dmsh_prefix.consumer not applied): a mesh stage may feed it (a mesh partner in the pair tables or the pipeline record), or no
@@ -886,7 +890,7 @@ def geometry_finish(key, w, j, c1):
         dmsh_geometry.flatten_sets(spv)
         r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
         if r.returncode: return 'geometry MSL failed', r.stderr.strip()[:160], None
-        try: selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.bit0_mask(dmsh_rewrite.trunc_conversion(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout)))))))[0], 'gs')   # precise, bit0_mask, select_guards, uniform_tests, Metal compiler workarounds (dmsh_metalwa), and sparse storage inline control, as finish makes them
+        try: selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.bit0_mask(dmsh_rewrite.trunc_conversion(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout)), dmsh_rewrite.trunc_skipped(key, False, MESH_PARTS))))))[0], 'gs')   # precise, bit0_mask, select_guards, uniform_tests, Metal compiler workarounds (dmsh_metalwa), and sparse storage inline control, as finish makes them; the kernel a geometry mesh's lean one is cut from keeps its truncs (trunc_skipped)
         except ValueError as e: return 'geometry MSL failed', str(e)[:160], None
         plain = dmsh_geometry.topology_pointer(dmsh_reflect.pool_arrays(selected))
         src = dmsh_geometry.capture_input(plain)
@@ -973,7 +977,7 @@ def finish(key, w, j, c1):
         try: src = dmsh_rewrite.per_vertex(src)   # LDTRAM's per-vertex attribute reads as vertex_value (see per_vertex)
         except ValueError as e: return 'per-vertex input rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.precise(src)   # min / max / clamp with Maxwell's NaN results (see precise)
-    if not j.get('mesh_stage'): src = dmsh_rewrite.trunc_conversion(src)   # a trunc before a truncating conversion dropped; not in mesh / object shaders: see trunc_conversion (an Apple compiler crash, not semantics)
+    if not dmsh_rewrite.trunc_skipped(key, j.get('mesh_stage'), MESH_PARTS): src = dmsh_rewrite.trunc_conversion(src)   # a trunc before a truncating conversion dropped; not in mesh / object shaders nor the parts of a geometry mesh: see trunc_conversion (an Apple compiler crash, not semantics)
     src = dmsh_rewrite.bit0_mask(src)   # a tested bit 0's 0 / -1 mask without the compare, which Apple's GPU compiler can fail to encode a jump on (see bit0_mask)
     try: src = dmsh_rewrite.select_guards(src)   # bounded uniform reads as a load and a select, as the translator means them, not a branch for each (see dmsh_rewrite.select_guards)
     except ValueError as e: return 'uniform bounds rewrite failed', str(e)[:160], None
@@ -1419,7 +1423,7 @@ def mesh_finish(pair):
         try: os.unlink(path)
         except FileNotFoundError: pass
         commit(names=[name])
-_mesh = sorted(dmsh_chain.mesh_pairs(GAME, dm_dir)); _mesh_asked = dmsh_chain.asked_mesh_pairs(GAME)
+_mesh = sorted(MESH_PAIRS); _mesh_asked = dmsh_chain.asked_mesh_pairs(GAME)
 if _mesh:
     progress('compiling mesh libraries', 0, len(_mesh), force=True, unit='pairs')
     with cf.ThreadPoolExecutor(NJ) as ex:

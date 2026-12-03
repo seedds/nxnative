@@ -13,15 +13,19 @@ import dmsh_abi as abi, dmsh_side
 # GX lighting takes max(0, NaN) from light directions left at zero, and the half of Mario its fill light faces came out white on the iPhone (GitHub issue 72; vk_shaders.py PRECISE)
 def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
 
-def trunc_conversion(msl):   # Metal's float -> int conversion rounds toward zero, so a trunc() whose every use converts drops
+TRUNC_CONV = os.environ.get('DMSH_TRUNC_CONV', '1') != '0'   # DMSH_TRUNC_CONV=0 turns trunc_conversion off (in dmsh_build.CODE_FP)
+def trunc_conversion(msl, skip=False):   # Metal's float -> int conversion rounds toward zero, so a trunc() whose every use converts drops
     """float _A = trunc(X); whose other uses are only int(_A) / uint(_A) (and swizzles of them), or max(_A, 0.0) read only by uint(), becomes float _A = X;. The same result for every
     input: NaN, inf and out-of-range values saturate the same way with or without the trunc (checked against a model of Maxwell's F2I: T-200 bench v3).
-    Not applied to mesh or object (task) stage shaders (dmsh_build.py finish, j['mesh_stage']): a workaround for a platform limit, not a semantic exception. On the M2
+    Not applied to mesh or object (task) stage shaders, nor to the vertex shaders and geometry kernels dmsh_mesh.compose joins into a geometry mesh (the parts are rewritten before
+    they are joined, so the skip is on the parts: trunc_skipped): a workaround for a platform limit, not a semantic exception (docs/reference/shaders.md, open). On the M2
     (AGXMetalG14G), OoT's foliage mesh pipeline (object a7f22b4a795ff4d1, mesh f85bb2e8d78b864c, fragment 72fba2ec8558f6d4) kills the GPU compiler service
     (XPC_ERROR_CONNECTION_INTERRUPTED) when this pass removes any one of three of the mesh shader's four int(trunc(x)) truncs (_1132, _1138 or _1142 alone is enough;
     _378 alone is not: t200o12sub); the same pipeline crashed the service in older
     chains without this pass (T-200, nutmeg/t200/o12crash). Unknown: why those three and not the fourth (what the compiler trips on), whether other GPU
-    families or later compilers do the same, and whether other games' mesh shaders hit it. Mesh / object shaders are few and the measured gain is in fragment shaders."""
+    families or later compilers do the same, and whether other games' mesh shaders hit it. Mesh / object shaders are few and the measured gain is in fragment shaders.
+    DMSH_TRUNC_CONV=0 (TRUNC_CONV), or skip (trunc_skipped), returns the source as it is."""
+    if skip or not TRUNC_CONV: return msl
     L = msl.split('\n')
     def uses(v): return [l for l in L if re.search(r'\b%s\b' % v, l) and not re.match(r'\s*(?:float\d?|half\d?) %s = ' % v, l)]
     for i, l in enumerate(L):
@@ -38,6 +42,13 @@ def trunc_conversion(msl):   # Metal's float -> int conversion rounds toward zer
                 if not W or any(len(re.findall(r'\b%s\b' % w, x)) != len(re.findall(r'\buint\d?\(%s(?:\.[xyzw])?\)' % w, x)) for x in W): ok = False; break
         if ok: L[i] = f'{m.group(1)}{m.group(2)} {v} = {m.group(4)};'
     return '\n'.join(L)
+
+def mesh_parts(mesh_pairs): return {k for p in mesh_pairs for k in p}   # the vertex and geometry keys of the (vertex, geometry) pairs composed into meshes, for trunc_skipped
+def trunc_skipped(key, mesh_stage, parts):
+    """Whether dmsh_build.py leaves trunc_conversion out of shader key: a mesh or object stage shader (mesh_stage), or a part (mesh_parts) of a (vertex, geometry) pair dmsh_build.py
+    composes into a mesh (dmsh_chain.mesh_pairs; dmsh_mesh.compose joins the vertex shader's finished source with the geometry shader's lean kernel, both rewritten before they are
+    joined). Those parts also serve their non-mesh pipelines, which keep their truncs too: a few shaders, the same output."""
+    return bool(mesh_stage) or key in parts
 
 PER_VERTEX_BASE = 64   # the translator's Declarations.PerVertexLocationBase: dm_pv<L>_<v> is at user(locn<64 + 3L + v>), past every attribute's own location
 PER_VERTEX_IN = re.compile(r'\n    float4 dm_pv(\d+)_([012]) \[\[user\(locn(\d+)\)(?:, flat)?\]\];')

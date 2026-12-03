@@ -12,8 +12,8 @@
 # Environment IOSOUT=dir: the same MSL also goes through dm/ios/tools/ios_metal.compile to produce an iphoneos metallib + reflection (chain_metal records the iOS compile convention)
 # Final summary: success / failure counts and the distribution of reasons; distribution of driver segment read offsets (those outside the range the replay layer can fill are listed separately);
 # a [RED] line per shader that built but lost something (shader_regressions.report_losses), which does not change the exit status
-import atexit, errno, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
-import dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
+import atexit, errno, gzip, inspect, multiprocessing, os, re, sys, json, mmap, struct, hashlib, shutil, subprocess, tempfile, time, collections, threading, concurrent.futures as cf
+import dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_prefix, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, dmsh_abi as abi   # abi: the driver segment layout and the binding kinds the host shares (dm/gfx/nvn/dmsh_abi.h)
 DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Workspace root (game files, build outputs and run artifacts are all under it)
 HOME = os.path.expanduser('~')
 dm_dir, out = sys.argv[1:3]; want = set(sys.argv[3:]); cache_root = out
@@ -85,7 +85,8 @@ class SourceOutputs:
 
     @staticmethod
     def compile(target, msl, lib):
-        shutil.copyfile(msl, lib.removesuffix('.metallib') + '.runtime.metal')
+        src = open(msl).read()
+        with open(lib.removesuffix('.metallib') + '.runtime.metal', 'w') as f: f.write(dmsh_prefix.producer(src))   # vertex functions write the prefix variants their narrowed pixel shaders read, as dmsh_mtlcache.Cache's rewrite does (dmsh_prefix.py)
 
     def compile_split(self, target, msl, libs, split):
         # Reflection names the exact entry points. Each side can use the whole unit.
@@ -140,7 +141,8 @@ def shader_key(key, name, rec):
     map_row = MAP_ROWS.get(key, 'missing'.encode()) + MAP_CONFLICT_ROWS.get(key, b'')
     payload = (b'record\0' + rec + b'\0map\0' + map_row + b'\0pc\0' + pc +
                b'\0tools\0' + TOOL_FP + b'\0code\0' + CODE_FP.encode() +
-               b'\0rule\0' + shader_rule_source(name) + b'\0profile\0' + PROFILE_ROWS + b'\0pairs\0' + ','.join(sorted(PAIRS.get(key, ()))).encode())
+               b'\0rule\0' + shader_rule_source(name) + b'\0profile\0' + PROFILE_ROWS + b'\0pairs\0' + ','.join(sorted(PAIRS.get(key, ()))).encode() +
+               b'\0mesh_fed\0' + (b'1' if mesh_fed(key) else b'0'))   # dmsh_prefix.consumer narrows only pixel shaders mesh_fed is false for; the cache must track that choice
     return hashlib.sha256(payload).hexdigest()
 def pair_keyed(digest, pixel_digests):   # a vertex shader's key with its pixel shaders' keys (vs_pad)
     return hashlib.sha256((digest + '\0' + ','.join(pixel_digests)).encode()).hexdigest()
@@ -686,7 +688,7 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # dmsh_side.py is in it: dmsh_entry's fs_uint writes main0's shared body (shared_body).
 # dmsh_fetch.py is not, but for screen_varyings (raster_facts), nor are the other side libraries' modules: they are made again from the restored MSL on every build (ps_libraries;
 # test_dmsh_code_fp.py checks this list).
-CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
+CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_prefix, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode()
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
@@ -705,6 +707,32 @@ def load_pairs(game, package):
     return pairs
 
 PAIRS = load_pairs(GAME, dm_dir)
+PRODUCERS = collections.defaultdict(set)   # pixel key → the vertex and mesh keys paired with it
+for _v, _ps in PAIRS.items():
+    for _p in _ps: PRODUCERS[_p].add(_v)
+
+def manifest_mesh_pixels(path):
+    """The pixel keys of the task / mesh pipelines the pipeline record holds (pso_manifest.tsv M rows: the hex of a pso_skey whose first two 24-byte fields are the mesh and pixel
+    keys, '<key>_b', NUL-padded). The pair tables miss some: Ocarina of Time's 066f5daf12e43c71 + 5ad65c0eefd09c7f is only here"""
+    out = set()
+    try:
+        for ln in (gzip.open(path + '.gz', 'rt') if not os.path.exists(path) and os.path.exists(path + '.gz') else open(path)):   # repository manifests are gzipped
+            c = ln.rstrip('\n').split('\t')
+            if c[0] != 'M' or len(c) < 3: continue
+            try: k = bytes.fromhex(c[2].strip())[24:40].decode('ascii')
+            except (ValueError, UnicodeDecodeError): continue
+            if re.fullmatch(r'[0-9a-f]{16}', k): out.add(k)
+    except FileNotFoundError: pass
+    return out
+MESH_PIXELS = manifest_mesh_pixels(str(GAME.table('pso_manifest.tsv')).removesuffix('.gz'))
+
+def mesh_fed(key):
+    """Whether a pixel shader keeps its float4 inputs (dmsh_prefix.consumer not applied): a mesh stage may feed it (a mesh partner in the pair tables or the pipeline record), or no
+    vertex shader is known to (no pair at all). A mesh stage declares no prefix variants (Metal counts a mesh's declared outputs against its 32 KB), and a mismatched mesh pipeline
+    does not fail cleanly: the compiler service dies under it (XPC_ERROR_CONNECTION_INTERRUPTED; T-189's first A/B, Ocarina's 066f5daf12e43c71 + 5ad65c0eefd09c7f, a pair no table
+    held). Narrowed are only pixel shaders with a known vertex partner and no known mesh one. Part of the pixel shader's cache key"""
+    prod = [loc[v][0][:2] for v in PRODUCERS.get(key, ()) if v in loc]
+    return key in MESH_PIXELS or any(s in ('ms', 'ts') for s in prod) or not any(s in ('vs', 'ds') for s in prod)
 
 def build_keys(want, locations, pairs):
     """A partial vertex build needs its available paired pixel shaders before padding; a full build keeps every shader."""
@@ -715,7 +743,7 @@ def partner_inputs(key):
     want = set()
     for ps in PAIRS.get(key, ()):
         data = output('mac', ps + '_b.metal')   # finished before this shader (fin's phases), so staged in the cache by now
-        if data is not None: want |= {int(x) for x in re.findall(r'\[\[user\(locn(\d+)\)', data.decode())}
+        if data is not None: want |= {n for n, _ in dmsh_prefix.declared(data.decode())}   # user(locnN) and its prefixes (dmsh_prefix.consumer)
     return want
 
 def partner_reads(key):
@@ -729,7 +757,7 @@ def partner_reads(key):
             rec = rec_of(ps)[1]; ci = rec.find(bytes.fromhex('34127698'), 0x38); code = rec[0x38:ci]
             got = dmsh_meshstage.pixel_reads(code[:0x80] if dmsh_ampere.is_nvn2(rec[ci:]) else code[0x30:0x80])   # an Ampere SPH leads the code, a Maxwell one follows its 0x30 header
         data = output('mac', ps + '_b.metal')
-        for n in ({int(x) for x in re.findall(r'\[\[user\(locn(\d+)\)', data.decode())} if data is not None else set()) - got.keys(): got[n] = 0xf
+        for n in ({n for n, _ in dmsh_prefix.declared(data.decode())} if data is not None else set()) - got.keys(): got[n] = 0xf
         for n, m in got.items(): reads[n] |= m
     return dict(reads)
 
@@ -975,6 +1003,7 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)
+    if j['stage'] == 'ps' and not mesh_fed(key): src = dmsh_prefix.consumer(src)[0]   # each input as the prefix it reads; vertex functions write every prefix (dmsh_prefix.py)
     open(msl, 'w').write(src)
     spill, loop_sites = 0, []
     mesh = j.get('mesh_stage')
@@ -1141,7 +1170,8 @@ for _label in ('mac', 'ios'):
 if SOURCE_ONLY:
     MTL = SourceOutputs()
 else:
-    MTL = dmsh_mtlcache.Cache(STORE, {'mac': ('macosx', MAC_RECORD, mac_compile), **({'ios': ('iphoneos', ios_metal.RECORD, ios_metal.compile)} if IOSOUT else {})}, w)
+    MTL = dmsh_mtlcache.Cache(STORE, {'mac': ('macosx', MAC_RECORD, mac_compile), **({'ios': ('iphoneos', ios_metal.RECORD, ios_metal.compile)} if IOSOUT else {})}, w,
+                              rewrite=dmsh_prefix.producer)   # every vertex function compiled writes the prefix variants of its outputs (dmsh_prefix.py)
     # First take libraries earlier chain versions left on disk, beside the output and in the roots DMSH_PREFILL lists.
     for _spec in [cache_root + ('=' + os.path.dirname(IOSOUT) if IOSOUT else '')] + [x for x in os.environ.get('DMSH_PREFILL', '').split(os.pathsep) if x]:
         _mac, _, _ios = _spec.partition('=')
@@ -1372,7 +1402,8 @@ def mesh_finish(pair):
     libs = [os.path.join(stage_dir('mac'), name)] + ([os.path.join(stage_dir('ios'), name)] if IOSOUT else [])
     if gs is None or gj is None: MESH_STATS['no lean geometry kernel'] += 1; return   # not a lean passthrough (or not built in this build)
     if vs is None: MESH_STATS['missing a library'] += 1; return
-    try: msl = dmsh_mesh.compose(vs.decode(), gs.decode(), json.loads(gj)['geometry']['capture_reads'])
+    keep = set().union(*(dmsh_prefix.declared(d.decode()) for d in (output('mac', p + '_b.metal') for p in PAIRS.get(vk, ())) if d is not None))
+    try: msl = dmsh_mesh.compose(dmsh_prefix.restrict(vs.decode(), keep), gs.decode(), json.loads(gj)['geometry']['capture_reads'])   # Metal counts a mesh's declared outputs: only the prefixes its pixel shaders read
     except ValueError as e: mesh_failed(pair, 'not composed', str(e)); return
     msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms')), 'ms')   # final mesh code: undo noinline/plain static inherited from the vertex/geometry libraries (see raw_noinline, raw_cache_by_value, sparse_storage_inline)
     path = os.path.join(w, f'{vk}_{gk}_m3.metal'); open(path, 'w').write(msl)

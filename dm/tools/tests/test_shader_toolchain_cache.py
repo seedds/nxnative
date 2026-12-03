@@ -464,6 +464,52 @@ class StageCache(unittest.TestCase):
         self.assertNotEqual(first, self.key(env, version=version('em8TI5', '32023.950')))
 
 
+def metal_version(target='air64-apple-darwin27.0.0', installed='/private/var/run/com.apple.security.cryptexd/mnt/Metal-A/usr/metal/current/bin', version='32023.922 (metalfe-32023.922.4)'):
+    return f'Apple metal version {version}\nTarget: {target}\nThread model: posix\nInstalledDir: {installed}\n'
+
+
+class CompilerIdentity(unittest.TestCase):
+    """compiler_id (the per-shader keys' Metal fingerprint and the compile cache's ident) is the compiler and SDK, not the machine: Target names the build Mac's macOS (the default
+    triple, which no compile here uses: each names its deployment target) and InstalledDir the toolchain's mount. Another Metal, linker or SDK must still key apart"""
+    def ident(self, **kw):
+        tool = {'metal': metal_version(**{k: v for k, v in kw.items() if k in ('target', 'installed', 'version')}), 'metallib': kw.get('linker', 'AIR-LLD 32023.922 (metalfe-32023.922.4)\n'),
+                '--show-sdk-version': kw.get('sdk', '27.2\n'), '--show-sdk-build-version': kw.get('sdk_build', '26B118\n')}
+        def run(cmd, **_):
+            return subprocess.CompletedProcess(cmd, 0, tool[next(a for a in cmd[3:] if a in tool)], '')
+        with mock.patch.object(dmsh_mtlcache.subprocess, 'run', side_effect=run):
+            return dmsh_mtlcache.compiler_id('macosx')
+
+    def test_another_host_macos_or_mount_keeps_the_identity(self):   # the iMac shader builder (macOS 26.6, its kit's toolchain) against an M2 Air (macOS 27.0, the cryptex mount)
+        self.assertEqual(self.ident(), self.ident(target='air64-apple-darwin25.6.0', installed='/Users/someone/kit/toolchain/Metal.xctoolchain/usr/metal/current/bin'))
+        self.assertNotIn('Target', self.ident()); self.assertNotIn('InstalledDir', self.ident())
+
+    def test_another_toolchain_or_sdk_changes_the_identity(self):
+        base = self.ident()
+        for kw in ({'version': '32023.930 (metalfe-32023.930.1)'}, {'linker': 'AIR-LLD 32023.930 (metalfe-32023.930.1)\n'}, {'sdk': '27.3\n'}, {'sdk_build': '26C55\n'}):
+            with self.subTest(**kw): self.assertNotEqual(base, self.ident(**kw))
+
+
+class StageKeyHost(unittest.TestCase):
+    """The NSP script's shader step key (toolchain()) takes the Metal tools' version text as compiler_id does: another macOS or a remount keeps the step's reuse, another Metal does not"""
+    def key(self, **kw):
+        def run(cmd, **_):
+            return subprocess.CompletedProcess(cmd, 0, metal_version(**kw) if 'metal' in cmd else 'unchanged tool', '')
+        with mock.patch.object(nsp.subprocess, 'run', side_effect=run):
+            return nsp.fingerprint(*nsp.toolchain(REPO), env=dict(os.environ))
+
+    def test_host_lines_do_not_change_the_step_key(self):
+        self.assertEqual(self.key(), self.key(target='air64-apple-darwin25.6.0', installed='/elsewhere/Metal.xctoolchain/usr/metal/current/bin'))
+
+    def test_another_metal_changes_the_step_key(self):
+        self.assertNotEqual(self.key(), self.key(version='32023.930 (metalfe-32023.930.1)'))
+
+    def test_cmd_items_keep_their_target_line(self):   # 'cmd' (clang for the host build) still keys its Target: only the Metal tools' text drops it
+        def fp(target):
+            with mock.patch.object(nsp.subprocess, 'run', return_value=subprocess.CompletedProcess([], 0, f'clang\nTarget: {target}\n', '')):
+                return nsp.fingerprint(('cmd', ['clang', '--version']))
+        self.assertNotEqual(fp('arm64-apple-darwin27.0.0'), fp('arm64-apple-darwin25.6.0'))
+
+
 class MetalPrefill(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)

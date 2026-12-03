@@ -33,7 +33,16 @@ def clone(src, dst):
 def compiler_id(sdk):
     def run(*a): return subprocess.run(['xcrun', '-sdk', sdk, *a], capture_output=True, text=True).stdout
     tools = ''.join(run(t, '--version') for t in ('metal', 'metallib'))
-    return re.sub(r'(?m)^InstalledDir:.*\n?', '', tools) + run('--show-sdk-version') + run('--show-sdk-build-version')   # the install path changes with each toolchain mount
+    return drop_host_lines(tools) + run('--show-sdk-version') + run('--show-sdk-build-version')
+
+
+def drop_host_lines(version_text):
+    """A Metal tool's `--version` text without the lines that describe the machine rather than the compiler: InstalledDir (the toolchain's mount; Xcode 26 and later mount a cryptex
+    at a path with a random suffix at each boot) and Target (the default triple, air64-apple-darwin<the build Mac's own macOS>). Every compile here names its deployment target
+    (-mmacosx-version-min, -mios-version-min: dmsh_chain.MAC_METAL, ios_metal.METAL), which is in the key through the compile record, so the default triple selects nothing: the same
+    Metal and SDK on macOS 26.6 and 27.0 gave byte-identical .air and .metallib files (47 of 47 Ocarina of Time shaders, two Macs). With the line in the key, every shader cache missed
+    on another Mac's macOS and after a macOS update. The compiler's and linker's version lines and the SDK's version and build stay, so another toolchain or SDK still keys apart"""
+    return re.sub(r'(?m)^(InstalledDir|Target):.*\n?', '', version_text)
 
 
 class Cache:

@@ -1,7 +1,40 @@
 // Walk the real HLE, libc, Vulkan, GL/EGL, NVN and service registrations without a GPU.
 // Build under ASan without a global ignorelist: every producer must preserve its section's array layout.
+#ifdef DM_REGISTRATION_HOST
+// Separate launcher executable for libt_registration.dylib: carries competing decoy sections in the
+// process executable (with no ObjC classes of its own) so any lookup still reading _mh_execute_header fails.
+#include "../../host/registration.h"
+#include <assert.h>
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+
+typedef struct { const char *name; void *fn; } decoy_ent2;
+typedef struct { const char *name; void *fn; const char *why; const char *to; } decoy_ent4;
+typedef struct { const char *name; uint64_t value; void *ctx; } decoy_odd;
+static void decoy_fn(void) {}
+DM_REGISTER("swhle", decoy_ent2, decoy_hle, {"decoy_exe_hle", (void *)decoy_fn});
+DM_REGISTER("swforce", decoy_ent4, decoy_force, {"decoy_exe_force", (void *)decoy_fn, "decoy", NULL});
+DM_REGISTER("swnvn", decoy_ent2, decoy_nvn, {"decoy_exe_nvn", (void *)decoy_fn});
+DM_REGISTER("swsf", decoy_ent2, decoy_sf, {"decoy:exe", (void *)decoy_fn});
+DM_REGISTER("swtest", decoy_odd, decoy_test, {"decoy", 999, NULL});
+
+int main(int argc, char **argv) {
+    assert(argc == 2);
+    void *lib = dlopen(argv[1], RTLD_NOW | RTLD_LOCAL);
+    assert(lib != NULL);
+    const void *(*lib_image)(void) = (const void *(*)(void))dlsym(lib, "dm_registration_image");
+    int (*lib_check)(const void *) = (int (*)(const void *))dlsym(lib, "dm_registration_check");
+    assert(lib_image && lib_check);
+    assert(lib_image() != DM_HOST_IMAGE);
+    assert(lib_check(DM_HOST_IMAGE) == 0);
+    dlclose(lib);
+    return 0;
+}
+#else
 #include "../vk/hle_vk.m"
 #include <assert.h>
+#include <dlfcn.h>
 #if __has_feature(address_sanitizer)
 #include <sanitizer/asan_interface.h>
 static const char instrumented[1] __attribute__((used)) = {0};
@@ -46,29 +79,41 @@ DM_REGISTER("swtest", odd_entry, odd_b, {"b", 47, NULL});
 
 static const void *section(const char *name, size_t size, size_t align, unsigned long *count) {
     unsigned long bytes = 0;
-    const void *p = getsectiondata(&_mh_execute_header, "__DATA", name, &bytes);
+    const void *p = getsectiondata(DM_HOST_IMAGE, "__DATA", name, &bytes);
     assert(p && bytes && bytes % size == 0 && (uintptr_t)p % align == 0);
     *count = bytes / size; return p;
 }
 #define SECTION(name, type, count) section(name, sizeof(type), _Alignof(type), count)
 
-int main(void) {
+static void assert_in_image(const void *p, const void *image) {
+    Dl_info di = {0};
+    assert(dladdr(p, &di) && di.dli_fbase == image);
+}
+
+const void *dm_registration_image(void) { return DM_HOST_IMAGE; }
+
+int dm_registration_check(const void *avoid_image) {
 #if __has_feature(address_sanitizer)
     assert(!__asan_address_is_poisoned(instrumented));
     assert(__asan_address_is_poisoned(instrumented + sizeof instrumented));
 #endif
+    const void *image = DM_HOST_IMAGE;
+    assert(image && image != avoid_image);
     unsigned long nhle, nforce, nnvn, nsf, nodd;
     const hle_ent *hle = SECTION("swhle", hle_ent, &nhle);
     void *(*gl_lookup)(const char *) = (void *)resolve_import(NULL, "eglGetProcAddress");
+    assert_in_image((const void *)gl_lookup, image);
     unsigned nvk = 0, ngl = 0;
     for (unsigned long i = 0; i < nhle; i++) {
         assert(hle[i].name && hle[i].fn && hle_implements(hle[i].name));
         assert((void *)resolve_import(NULL, hle[i].name) == hle[i].fn);
-        if (!strncmp(hle[i].name, "vk", 2)) { assert(vk_lookup(hle[i].name) == hle[i].fn); nvk++; }
-        if (!strncmp(hle[i].name, "gl", 2) || !strncmp(hle[i].name, "egl", 3)) { assert(gl_lookup(hle[i].name) == hle[i].fn); ngl++; }
+        if (!strncmp(hle[i].name, "vk", 2)) { assert(vk_lookup(hle[i].name) == hle[i].fn); assert_in_image(hle[i].fn, image); nvk++; }
+        if (!strncmp(hle[i].name, "gl", 2) || !strncmp(hle[i].name, "egl", 3)) { assert(gl_lookup(hle[i].name) == hle[i].fn); assert_in_image(hle[i].fn, image); ngl++; }
     }
     assert(nvk > 100 && ngl > 100);
-    assert(((int (*)(void))resolve_import(NULL, "registration_hle"))() == 41);
+    void *reg_hle = (void *)resolve_import(NULL, "registration_hle");
+    assert_in_image(reg_hle, image);
+    assert(((int (*)(void))reg_hle)() == 41);
     void *(*copy)(void *, const void *, size_t) = (void *)resolve_import(NULL, "memcpy");
     char dest[4]; assert(copy(dest, "abc", 4) == dest && !strcmp(dest, "abc"));
 
@@ -80,6 +125,7 @@ int main(void) {
     for (unsigned long i = 0; i < nforce; i++) {
         const hle_force_ent *e = force + i;
         assert(e->name && e->why && (!!e->fn != !!e->to));
+        if (e->fn) assert_in_image(e->fn, image);
         if (!strcmp(e->name, "registration_force")) { assert(((int (*)(void))e->fn)() == 42); found++; }
         if (!strcmp(e->name, "registration_direct")) { assert(((int (*)(void))e->fn)() == 43); found++; }
         if (!strcmp(e->name, "registration_alias")) { assert(!strcmp(e->to, "registration_hle")); found++; }
@@ -94,18 +140,27 @@ int main(void) {
     for (unsigned long i = 0; i < nnvn; i++) {
         hle_ent entry; memcpy(&entry, nvn + i * sizeof entry, sizeof entry);
         assert(entry.name && entry.fn && bootstrap(entry.name));
+        assert_in_image(entry.fn, image);
     }
     const sf_service_ent *sf = SECTION("swsf", sf_service_ent, &nsf);
     assert(nsf == 2);
     for (unsigned long i = 0; i < nsf; i++) {
         uint32_t handle = 0;
         assert(connect(&handle, sf[i].name) == RES_OK && handle);
+        assert_in_image((const void *)sf[i].answer, image);
         assert(sf[i].answer(NULL) == (!strcmp(sf[i].name, "reg:a") ? 44 : 45));
         close_session(handle);
     }
     const odd_entry *odd = SECTION("swtest", odd_entry, &nodd);
     assert(nodd == 2 && odd[0].value + odd[1].value == 93);
-    printf("registrations: %lu HLE (%u Vulkan, %u GL/EGL), %lu forced, %lu NVN, %lu services, %lu 24-byte entries: OK\n",
-           nhle, nvk, ngl, nforce, nnvn, nsf, nodd);
+    printf("registrations (%s): %lu HLE (%u Vulkan, %u GL/EGL), %lu forced, %lu NVN, %lu services, %lu 24-byte entries: OK\n",
+           avoid_image ? "dylib" : "exe", nhle, nvk, ngl, nforce, nnvn, nsf, nodd);
     return 0;
 }
+
+#ifndef DM_REGISTRATION_DYLIB
+int main(void) {
+    return dm_registration_check(NULL);
+}
+#endif
+#endif

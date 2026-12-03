@@ -1,4 +1,5 @@
 """Packer/cache round trips and the index validator shared by host mounts and iOS startup; synthetic files only."""
+import errno
 import importlib.util
 import os
 from pathlib import Path
@@ -6,12 +7,16 @@ import shutil
 import shlex
 import struct
 import subprocess
+import sys
 import tempfile
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
 REPO = Path(__file__).resolve().parents[3]
+sys.path.insert(0, str(REPO / 'dm/tools'))
+import romfs
+
 spec = importlib.util.spec_from_file_location('romfs_image', REPO / 'dm/tools/romfs_image.py')
 assert spec is not None and spec.loader is not None
 image = importlib.util.module_from_spec(spec); spec.loader.exec_module(image)
@@ -56,6 +61,29 @@ class Images(unittest.TestCase):
         self.assertTrue(self.valid()); self.assertEqual(self.content('data/a'), b'hello')
         self.assertEqual(self.content('data/z'), b'')
         self.assertTrue(image.read_index(self.dst)['data/empty'][0])
+
+    def test_add_file_adjusts_child_ranges_and_keeps_file_entries(self):
+        (self.src / 'a/empty').mkdir(parents=True)
+        (self.src / 'a/first').write_bytes(b'first')
+        (self.src / 'b/nested').mkdir(parents=True)
+        (self.src / 'b/nested/last').write_bytes(b'last')
+        image.pack(self.src, self.dst)
+        before = romfs.Image(self.dst)
+        last = before.find('b/nested/last')
+        with self.dst.open('r+b') as out:
+            out.seek(before.stat.st_size - len(before.index) + (last + 1) * image.ENT.size - 1)
+            out.write(b'\x01')  # already damaged in the input image
+        before = romfs.Image(self.dst)
+
+        image.add_file(before, before.find('a'), 'boot.xml', b'config')
+        after = romfs.Image(self.dst)
+        image.add_file(after, after.find('a/empty'), 'data', b'new')
+        after = romfs.Image(self.dst)
+        self.assertTrue(self.valid())
+        self.assertEqual(self.content('a/boot.xml'), b'config')
+        self.assertEqual(self.content('a/empty/data'), b'new')
+        self.assertEqual(self.content('a/first'), b'first')
+        self.assertEqual(after.entry(after.find('b/nested/last')), before.entry(last))
 
     def test_format_mismatches_name_zs_files_that_are_not_zstd(self):
         tex = self.src / 'Tex'; tex.mkdir()
@@ -125,6 +153,43 @@ class Images(unittest.TestCase):
             image.pack(self.src, self.dst)
         self.assertEqual(self.dst.read_bytes(), original)
         self.assertFalse(Path(str(self.dst) + '.part').exists())
+
+    def test_failed_or_cancelled_pack_removes_part_and_preserves_previous_image_and_stamp(self):
+        (self.src / 'a_first.bin').write_bytes(b'A' * (2 << 20))
+        (self.src / 'b_second.bin').write_bytes(b'B' * 4096)
+        image.pack(self.src, self.dst, reuse=True)
+        original = self.dst.read_bytes()
+        old_id = image.file_identity(self.dst)
+        stamp_path = Path(str(self.dst) + '.inputs.json')
+        original_stamp = stamp_path.read_text()
+        part_path = Path(str(self.dst) + '.part')
+        real_copy = image.copy_file
+        for label, err in (
+            ('cancelled', KeyboardInterrupt('cancelled')),
+            ('enospc', OSError(errno.ENOSPC, 'No space left on device')),
+        ):
+            with self.subTest(case=label):
+                calls = 0
+                def fail_after_first(path, out, failure=err):
+                    nonlocal calls
+                    calls += 1
+                    if calls == 2:
+                        self.assertTrue(part_path.is_file())
+                        self.assertGreaterEqual(part_path.stat().st_size, 2 << 20)
+                        raise failure
+                    return real_copy(path, out)
+                with patch.object(image, 'copy_file', side_effect=fail_after_first), self.assertRaises(type(err)) as cm:
+                    image.pack(self.src, self.dst, reuse=False)
+                if isinstance(cm.exception, OSError):
+                    self.assertEqual(cm.exception.errno, errno.ENOSPC)
+                self.assertFalse(part_path.exists())
+                self.assertEqual(self.dst.read_bytes(), original)
+                self.assertEqual(stamp_path.read_text(), original_stamp)
+                self.assertTrue(self.valid())
+                # Previous image and stamp remain directly reusable without repacking.
+                with patch.object(image, 'copy_file', side_effect=AssertionError('should reuse previous image')):
+                    image.pack(self.src, self.dst, reuse=True)
+                self.assertEqual(image.file_identity(self.dst), old_id)
 
     def test_push_helper_refreshes_cache_and_propagates_copy_failure(self):
         resources = self.root / 'resources.env'

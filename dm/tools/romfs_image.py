@@ -131,17 +131,56 @@ def replace_file(image, key, data):
         out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count))
 
 
+def add_file(image, parent, name, data):
+    """Insert a new file in an existing directory of a private RomFS image copy."""
+    name = os.fsencode(name)
+    if not name or len(name) > 0x300 or b'/' in name or b'\0' in name or name in (b'.', b'..'):
+        raise ValueError('invalid name for a RomFS file')
+    first, count, _, _, kind, _ = image.entry(parent)
+    if kind:
+        raise NotADirectoryError(image.path)
+    position = first
+    while position < first + count and image.name(position) < name:
+        position += 1
+    if position < first + count and image.name(position) == name:
+        raise FileExistsError(os.fsdecode(name))
+
+    end = image.stat.st_size - len(image.index)
+    pool = image.index[image.pool:]
+    index = bytearray(image.index[:image.pool])
+    # Child ranges follow their parents' breadth-first order. Later directories
+    # start one entry later, even when their original child range was empty.
+    for key in range(image.count):
+        a, b, offset, size, kind, flags = image.entry(key)
+        if not kind and key >= parent:
+            if key == parent:
+                b += 1
+            else:
+                a += 1
+            ENT.pack_into(index, key * ENT.size, a, b, offset, size, kind, flags)
+    index[position * ENT.size:position * ENT.size] = ENT.pack(end, len(data), len(pool), len(name), 1, 0)
+    index += pool + name
+    with open(image.path, 'r+b') as out:
+        out.seek(end); out.write(data); out.write(index)
+        out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count + 1))
+
+
 def pack(src, dst, reuse=False):
     src, dst = os.fspath(src), os.fspath(dst)
     ents = entries(src)
     digest = source_digest(src, ents)
     if reuse and reusable(dst, digest): return len(ents)
-    part = write(ents, dst, copy_file)
-    # A changing source must not publish a mixed image or a reuse stamp for stale data.
-    if source_digest(src, entries(src)) != digest:
-        os.unlink(part)
-        raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
-    publish(part, dst, digest)
+    part = dst + '.part'
+    try:
+        write(ents, dst, copy_file)
+        # A changing source must not publish a mixed image or a reuse stamp for stale data.
+        if source_digest(src, entries(src)) != digest:
+            raise RuntimeError('RomFS changed while packing; run the packer again when its files are stable')
+        publish(part, dst, digest)
+    except BaseException:
+        try: Path(part).unlink(missing_ok=True)
+        except OSError: pass
+        raise
     return len(ents)
 
 

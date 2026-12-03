@@ -277,7 +277,7 @@ static void cross_size_read(void) {
     mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
 }
 // A pool ID re-registered repeatedly with a new texture over one family's storage (each re-initialization gets a new serial), and a transient burst of live IDs later unregistered:
-// fam_track_pool_serial drops unregistered serials on each new-serial miss so the list keeps only live pool serials and fam_set_valid does not flood own_note past SER_NOTES.
+// fam_track_pool_serial drops unregistered serials on each new-serial miss so the list keeps only live pool serials and fam_set_valid does not flood own_note past SER_LOG.
 static void pool_serials(void) {
     if (fam_nocomp()) return;
     void *mem=NULL; posix_memalign(&mem,16384,32<<20); memset(mem,0,32<<20);

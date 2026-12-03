@@ -122,6 +122,51 @@ class CloneProbe(unittest.TestCase):
             self.assertEqual(sorted(p.name for p in (t / 'app').iterdir()), [])   # no probe left behind
 
 
+@unittest.skipUnless(sys.platform == 'darwin' and shutil.which('sips') and shutil.which('iconutil'), 'needs macOS (sips, iconutil)')
+class Icon(unittest.TestCase):
+    """make_icns with the real sips and iconutil: an icon sips cannot convert stops the pack naming that icon, with what sips said, whether sips fails (a file that is not an image),
+    exits 0 without writing anything (an empty file), or cannot be started."""
+    def setUp(self):
+        TEST_ROOT.mkdir(parents=True, exist_ok=True)
+        self.tmp = Path(tempfile.mkdtemp(dir=TEST_ROOT)); self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.out = self.tmp / 'AppIcon.icns'
+
+    def refused(self, icon, said):
+        with self.assertRaises(SystemExit) as e: pack_app.make_icns(str(icon), self.out)
+        self.assertIn(f'sips: cannot convert the icon {icon} ({said}', str(e.exception))
+        self.assertIn('--icon', str(e.exception))   # what the user can do
+        self.assertFalse(self.out.exists())
+        self.assertEqual([p.name for p in self.tmp.iterdir()], [icon.name])   # no iconset left behind
+
+    def test_not_an_image(self):   # sips exits 13
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        self.refused(bad, 'Error: Cannot extract image from file.')
+
+    def test_empty(self):   # sips warns and exits 0 without an output; iconutil then failed on the temporary iconset, which named neither the icon nor sips
+        empty = self.tmp / 'icon.jpg'; empty.write_bytes(b'')
+        self.refused(empty, f'Warning: {empty} not a valid file - skipping')
+
+    def test_sips_cannot_start(self):
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        with mock.patch.object(pack_app.subprocess, 'run', side_effect=FileNotFoundError(errno.ENOENT, 'No such file or directory', 'sips')):
+            self.refused(bad, "[Errno 2] No such file or directory: 'sips'")
+
+    def test_empty_output_and_stdout_fallback(self):
+        bad = self.tmp / 'icon.jpg'; bad.write_text('not an image')
+        def empty_out(cmd, **kw):
+            Path(cmd[cmd.index('--out') + 1]).write_bytes(b'')
+            return subprocess.CompletedProcess(cmd, 0, stdout='Warning: wrote empty file\n', stderr='   \n')
+        with mock.patch.object(pack_app.subprocess, 'run', side_effect=empty_out):
+            self.refused(bad, 'Warning: wrote empty file')
+
+    def test_image(self):
+        icon = self.tmp / 'icon.jpg'
+        subprocess.run(['sips', '-s', 'format', 'jpeg', '-z', '256', '256', '/System/Library/CoreServices/CoreTypes.bundle/Contents/Resources/GenericApplicationIcon.icns',
+                        '--out', icon], check=True, capture_output=True)
+        pack_app.make_icns(str(icon), self.out)
+        self.assertEqual(self.out.read_bytes()[:4], b'icns')
+
+
 class PackReuse(unittest.TestCase):
     """Call the real pack entry point; only external compiler, icon and signing tools are faked. No host is run."""
     def setUp(self):
@@ -140,11 +185,16 @@ class PackReuse(unittest.TestCase):
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher',
             'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
-            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/SaveSyncReport.swift': b'report',
+            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
         for n, content in files.items(): (t / n).write_bytes(content)
+        # launcher_sources() is the reuse key's list. A name this fixture already wrote keeps that local stub; anything else is copied from the checkout, including a unit or header added later.
+        dm = pack_app.HERE.parent
+        for src in pack_app.launcher_sources():
+            dest = t / 'source' / src.relative_to(pack_app.HERE) if src.is_relative_to(pack_app.HERE) else t / src.relative_to(dm)
+            if not dest.exists(): dest.parent.mkdir(parents=True, exist_ok=True); dest.write_bytes(src.read_bytes())
         for tool in ('clang', 'swiftc', 'codesign', 'other-codesign'):
             (t / 'bin' / tool).write_text('fake ' + tool); (t / 'bin' / tool).chmod(0o755)
         self.args = pack_app.parse([str(t / 'Game.app'), '--host', str(t / 'dmhost'), '--patched', str(t / 'patched'),
@@ -175,7 +225,8 @@ class PackReuse(unittest.TestCase):
             if name == 'iconutil': Path(cmd[cmd.index('-o') + 1]).write_bytes(b'icns'); return ''
             return real_run(cmd)
         def which(name): return str(self.codesign) if name == 'codesign' else real_which(name)
-        for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'HERE', t / 'source'),
+        def icon_png(jpg, size, png): fake_run(['sips', '-s', 'format', 'png', '-z', size, size, jpg, '--out', png])
+        for patch in (mock.patch.object(pack_app, 'run', fake_run), mock.patch.object(pack_app, 'icon_png', icon_png), mock.patch.object(pack_app, 'HERE', t / 'source'),
                       mock.patch.object(pack_app, 'can_clone', return_value=False), mock.patch.object(shutil, 'which', which)):
             patch.start(); self.addCleanup(patch.stop)
         self.clone = pack_app.can_clone
@@ -270,8 +321,8 @@ class PackReuse(unittest.TestCase):
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
                  'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'pso/gpu-prewarm-00.mtl4a', 'pso/gpu-prewarm-00.keys', 'pso/prewarm.tsv', 'env.txt', 'icon.jpg', 'source/launcher.c',
-                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
-                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m']   # the cloud-save code the launcher links (its send after the host exits)
+                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m', 'host/hle_account_users.c', 'host/account_users.h']   # the cloud-save and local-account code the launcher links
         names += ['profile/' + n for n in pack_app.TABLES]
         for name in names:
             with self.subTest(name=name):
@@ -337,7 +388,7 @@ class PackReuse(unittest.TestCase):
         events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
         self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
-            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
+            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -495,6 +546,11 @@ class PackReuse(unittest.TestCase):
             ('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi', False, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, True, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, False, True),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', True, False),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE', False, True),
+            ('_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE', False, True),
         )
         for name, defined, supported in cases:
             with self.subTest(name=name, defined=defined):
@@ -624,6 +680,11 @@ class PackReuse(unittest.TestCase):
                 self.assertEqual((Path(self.args.out) / 'Contents/Info.plist').read_bytes(), before)
                 self.failed_tool = None
         self.assert_repacked()
+
+    def test_failed_icon_stops_before_build_and_copies(self):
+        self.failed_tool = 'sips'
+        with self.assertRaisesRegex(SystemExit, 'fixture sips failed'): self.pack()
+        self.assertFalse(any('-o' in c or '--sign' in c or c[0] == '/bin/cp' for c in self.commands))
 
     def test_failed_atomic_replacement_drops_key_and_keeps_old_app(self):
         self.pack(); before = (Path(self.args.out) / 'Contents/Info.plist').read_bytes()
@@ -921,6 +982,57 @@ class App(unittest.TestCase):
             r = run(pack('Rebuilt', listed))
             self.assertEqual((r['DM_FPS_TARGET'], r['DM_LANG']), ('60', 'ja'))   # falls back to the new build's tested default; the other saved choices still hold
             self.assertIn('saved choice DM_FPS_TARGET=30 ignored', (self.tmp / f'home/Library/Logs/nxnative/{TID}.log').read_text())
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_local_users_and_per_user_post_exit_sync(self):
+        """Mac launcher reads account.user from app preferences, validates against <DM_SAVE>.users, respects DM_USER and DM_SAVE overrides,
+        keeps DM_SAVE on the title's save root (so pso_user.tsv stays shared), and uploads user N's save_userN to save_userN.dmsync on exit."""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'
+        app = self.tmp / 'Users.app'; shutil.rmtree(app, ignore_errors=True)
+        args = argparse.Namespace(**{**vars(self.args), 'out': str(app), 'bundle_id': domain})
+        with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(args)
+        home = self.tmp / 'home-users'; sup = home / f'Library/Application Support/nxnative/{TID}'
+        cloud = self.tmp / 'cloud-users'; custom_save = self.tmp / 'custom-save/save'
+        (sup / 'save').mkdir(parents=True, exist_ok=True)
+        (sup / 'save_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'save/p1.bin').write_bytes(b'user1-data')
+        (sup / 'save_user2/p2.bin').write_bytes(b'user2-data')
+        (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
+        custom_save.mkdir(parents=True, exist_ok=True)
+        (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
+
+        def run(**extra):
+            env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 7, p.stderr)
+            return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
+
+        try:
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '2'], check=True)
+            subprocess.run(['defaults', 'write', domain, 'cloudSaves.folder', '-string', str(cloud)], check=True)
+            r = run()
+            self.assertEqual(r.get('DM_USER'), '2')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'save'))
+            self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
+            self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
+            self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
+            r = run(DM_USER='1')
+            self.assertEqual(r.get('DM_USER'), '1')
+            self.assertTrue((cloud / TID / 'save.dmsync').is_file())
+            # Unregistered saved slot (3) or invalid slot (9) falls back to User 1 (DM_USER unset)
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '3'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
+            # DM_SAVE override reads its own <DM_SAVE>.users registry (where slot 3 IS registered)
+            r = run(DM_SAVE=str(custom_save), DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(custom_save))
+            self.assertEqual(r.get('DM_USER'), '3')
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '9'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)

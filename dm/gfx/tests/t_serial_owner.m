@@ -622,6 +622,30 @@ int main(void) { @autoreleasepool {
         }
     }
 
+    {   // own_alias_has_any and own_alias_overlaps: exact/twin presence and cell-indexed byte-range overlap queries
+        enum { P = 0x9000, Q = 0xa000 };
+        alias_key ka = akey(P, 0, NVN_FORMAT_RGBA8);
+        alias_key ksrgb = akey(P, 0, NVN_FORMAT_RGBA8_SRGB);
+        alias_key kother = akey(P, 0, NVN_FORMAT_R32F);
+        alias_key kdisjoint = akey(P, 0x40000, NVN_FORMAT_R32F);
+        alias_key kother_pool = akey(Q, 0, NVN_FORMAT_R32F);
+        const uint8_t rgba8_twins[5] = {NVN_FORMAT_RGBA8, 0};
+        const uint8_t srgb_twins[5] = {NVN_FORMAT_RGBA8_SRGB, 0};
+        id oa = [NSObject new];
+        tex_t sa = texture(98501); tex_live(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "empty sharing table reports neither presence nor overlap");
+        own_alias_publish(sa.serial, &ka, oa);
+        CHECK(own_alias_has_any(&ka, NULL) && own_alias_has_any(&ksrgb, rgba8_twins), "own_alias_has_any finds both exact keys and listed sRGB/linear twins");
+        CHECK(!own_alias_has_any(&kother, NULL) && !own_alias_has_any(&kother_pool, rgba8_twins), "own_alias_has_any rejects unrelated format or pool");
+        CHECK(!own_alias_overlaps(&ka), "own_alias_overlaps ignores the key's own entry");
+        CHECK(own_alias_overlaps(&kother), "own_alias_overlaps detects another description overlapping the same byte range");
+        CHECK(!own_alias_overlaps(&kdisjoint) && !own_alias_overlaps(&kother_pool), "own_alias_overlaps ignores disjoint offsets and other pools");
+        pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
+        tex_end(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "pool finalize clears both presence and overlap");
+        step("own_alias_has_any and own_alias_overlaps");
+    }
+
     printf("serial owner: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

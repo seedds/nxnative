@@ -155,10 +155,28 @@ dm/host/romfs_identity.h	*:*	RomFS identity checks at iOS startup for every game
 dm/host/hle_fs.c	hle:*fs*	filesystem mounts, paths and file operations
 dm/host/hle_audio.c:(notify_release|event_notify)	hle:*AudioOutE*	guest AudioOut buffer-release notifications; the host renderer uses rel_sem
 dm/host/audio_input.*	hle:*InputStream*	SDK polling microphone queues, format conversion and device lifecycle
+dm/host/audio_input.*	hle:*AudioIn*	legacy AudioIn capture queue backed by the shared microphone core
 dm/host/audio_input_mac.m	hle:*InputStream*	Mac microphone capture and hot-plug recovery
+dm/host/audio_input_mac.m	hle:*AudioIn*	Mac microphone capture and hot-plug recovery for legacy AudioIn
 dm/host/audio_input_dualsense*	hle:*InputStream*	A DualSense on USB: its matching HID controller selected and unmuted when capture opens
+dm/host/audio_input_dualsense*	hle:*AudioIn*	A DualSense on USB: its matching HID controller selected and unmuted when legacy AudioIn opens
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher
+dm/host/dualsense_mic*	hle:*AudioIn*	The DualSense SetState report and USB audio-to-HID matcher for legacy AudioIn
 dm/host/save_sync.*	hle:*fs*	cloud saves: the first save mount and every Commit (hle_fs.c)
+dm/host/hle_net.h	hle:_ZN2nn6socket*	the socket service's descriptor calls, offline and in network mode
+dm/host/hle_net.h	hle:_ZN2nn4nifm*	nifm's network request and address answers
+dm/host/net_socket.h	hle:_ZN2nn6socket*	the network-mode socket transport's interface (DM_NETWORK=lan or online)
+dm/host/net_socket.h	hle:_ZN2nn4nifm*	the network-mode host address nifm reports (dm_net_ipconfig)
+dm/host/hle_net_backend.c:dm_net_ipconfig|net_ip_scan	hle:_ZN2nn4nifm*	the network-mode host address nifm reports
+dm/host/hle_net_backend.c	hle:_ZN2nn6socket*	network-mode IPv4 sockets, on-link LAN isolation, additive broadcast, and event descriptors on Darwin
+dm/host/hle_net_resolve.c	hle:_ZN2nn6socket*	network-mode IPv4 name resolution and cancellable host lookups (DM_NETWORK=online; literals only in lan)
+dm/host/ssl_backend.h	hle:_ZN2nn3ssl*	online-mode nn::ssl TLS client interface (DM_NETWORK=online; offline and lan stay cut)
+dm/host/hle_ssl.c	hle:_ZN2nn3ssl*	nn::ssl C++ and C entry points (DM_NETWORK=online TLS; offline and lan keep offline answers)
+dm/host/hle_ssl_apple.m	hle:_ZN2nn3ssl*	SecureTransport / SecTrust TLS backend over guest network sockets (DM_NETWORK=online)
+dm/host/dm_lan_peers.h	hle:_ZN2nn6socket*	LAN peers: the addresses network-mode sockets send to and accept from
+dm/host/dm_lan_peers.h	hle:_ZN2nn4nifm*	LAN peers: the Wi-Fi address nifm reports
+dm/host/lan_discovery.m	hle:_ZN2nn6socket*	LAN peer discovery: the addresses network-mode sockets send to and accept from
+dm/host/lan_discovery.m	hle:_ZN2nn4nifm*	LAN peer discovery: the Wi-Fi address nifm reports
 dm/host/Makefile	*:*	the shared host build
 dm/host/hle_thread.c	svc:*	threads and synchronization
 dm/host/hle_svc.c	svc:*	SVCs

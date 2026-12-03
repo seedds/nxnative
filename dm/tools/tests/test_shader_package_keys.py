@@ -2,6 +2,8 @@
 than the map translated every row after a dropped one from its neighbour's bytes; Ocarina of Time's present pass ran a terrain pixel shader and showed black). shader_split.py writes the
 key at record +0x08; dmsh_build.py's record_index indexes a package by it and rec_of stops on a key the package does not hold. No game files."""
 import ast
+import builtins
+import collections
 import os
 from pathlib import Path
 import re
@@ -12,6 +14,7 @@ import tempfile
 import threading
 from typing import Any
 import unittest
+from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 TOOLS = REPO / 'dm/gfx/tools'
@@ -91,6 +94,82 @@ class Split(unittest.TestCase):
                 rec = recs[int(k)]
                 self.assertEqual(rec[8:16].hex(), key)
                 self.assertEqual(rec.find(fz.ss.CTL_MAGIC, 0x38), 0x38 + struct.unpack_from('<I', rec, 0x2c)[0])   # the control section right after the code area, as before
+
+    def test_write_packages_streams_per_group_and_cleans_up_on_error(self):
+        ss = fz.ss
+        def make_ctl(cs_local=None, shared=0):
+            ctl = bytearray(0x880)
+            ctl[:len(ss.CTL_MAGIC)] = ss.CTL_MAGIC
+            if cs_local is not None:
+                struct.pack_into('<3I', ctl, 0x748, *cs_local)
+                struct.pack_into('<I', ctl, 0x754, shared)
+            return bytes(ctl)
+
+        k1, k2, k3, k4 = '11' * 8, '22' * 8, '33' * 8, '44' * 8
+        keys = {
+            k1: ('/Alpha/a.bfsha#BNSH@0', 'vs', make_ctl(), b'\x01' * 32),
+            k2: ('/Alpha/b.bfsha#BNSH@0', 'vs', make_ctl(), b'\x02' * 48),
+            k3: ('/Alpha/a.bfsha#BNSH@0', 'ps', make_ctl(), b'\x03' * 40),
+            k4: ('main#BNSH@0', 'cs', make_ctl((8, 4, 1), 20), b'\x04' * 24),
+        }
+        self.assertEqual({ss.group(v[0]) for v in keys.values()}, {'other', 'main'})
+        with tempfile.TemporaryDirectory() as t:
+            pkg = Path(t) / 'pkg'
+            pkg.mkdir(); (pkg / 'stale.bin').write_bytes(b'old')
+            real_open = builtins.open
+            open_now = set(); max_open = 0
+
+            class TrackedFile:
+                def __init__(self, path, fh):
+                    self._path = path; self._fh = fh
+                def write(self, data): return self._fh.write(data)
+                def close(self):
+                    open_now.discard(self._path)
+                    return self._fh.close()
+
+            def tracked_open(path, mode='r', *a, **kw):
+                nonlocal max_open
+                fh = real_open(path, mode, *a, **kw)
+                if 'w' in mode and str(path).endswith('.bin'):
+                    open_now.add(str(path))
+                    max_open = max(max_open, len(open_now))
+                    return TrackedFile(str(path), fh)
+                return fh
+
+            with mock.patch.object(builtins, 'open', side_effect=tracked_open):
+                rows, facts, stat = ss.write_packages(str(pkg), keys)
+
+            self.assertFalse(open_now, 'all package writers closed')
+            self.assertLessEqual(max_open, 2, 'only active source group stages are open simultaneously')
+            self.assertFalse((pkg / 'stale.bin').exists())
+            self.assertEqual(stat, collections.Counter({'vs': 2, 'ps': 1, 'cs': 1}))
+            self.assertEqual(facts, {k4: {'local': [8, 4, 1], 'shared': 32}})
+
+            # Verify exact byte layout and ordinals for every emitted package.
+            expected = collections.defaultdict(bytearray)
+            expected_rows = []
+            counts = collections.Counter()
+            for key in sorted(keys, key=lambda k: (ss.group(keys[k][0]), keys[k][0], k)):
+                where, st, ctl, code = keys[key]
+                name = f'{st}_{ss.group(where)}.bin'
+                rec = bytearray(b'BTCDBTCD' + bytes.fromhex(key) + bytes(0x28))
+                struct.pack_into('<2I', rec, 0x28, len(ctl), len(code))
+                rec += code + ctl
+                expected[name] += rec
+                expected_rows.append((name, counts[name], ss.STAGE_NAME[st], key, where))
+                counts[name] += 1
+            self.assertEqual(rows, expected_rows)
+            self.assertEqual({p.name for p in pkg.glob('*.bin')}, set(expected))
+            for name, want in expected.items():
+                self.assertEqual((pkg / name).read_bytes(), bytes(want), name)
+
+            # A bad record in a later group must abort via red() and remove all partial .bin outputs.
+            bad_keys = dict(keys)
+            bad_keys['55' * 8] = ('/Gamma/bad.bfsha#BNSH@0', 'cs', make_ctl((0, 1, 1)), b'\x05' * 16)
+            with self.assertRaises(SystemExit) as cm:
+                ss.write_packages(str(pkg), bad_keys)
+            self.assertIn('thread group is 0', str(cm.exception.code))
+            self.assertEqual(list(pkg.glob('*.bin')), [], 'partial package files must be removed on failure')
 
 
 if __name__ == '__main__':

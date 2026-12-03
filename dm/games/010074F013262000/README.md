@@ -149,6 +149,37 @@ iPad gameplay and DLC content beyond those menus remain unvalidated.
   corrected compact gameplay (`boot33compact512`) confirms bump `0xf6070000`,
   a 512 MB + 128 KB first-arena capacity and about 225 MB committed there.
 
+## Frame rate
+
+The profile selects 60 fps through [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval).
+The launcher offers 30 and 60 fps. `DM_FPS_TARGET=30` requests the original
+two-vsync interval, and `DM_FPS_TARGET=0` leaves the interval to the game. The
+existing engine matcher finds the interval in the 1.0.0 base and 2.2.1 update.
+The world update uses that same interval to compute its nominal step and clamp
+its elapsed time. The host continues to use the game's engine clock.
+
+The game's event player checks completion in two places, both against the
+authored timeline end plus a fixed 1/30 s margin. At the one-vsync step the
+clamped timeline can stop short of that margin and leave an event waiting
+forever. The [matched correction](patches.py) uses 1/60 s in one-vsync mode
+and keeps 1/30 s otherwise. Both complete functions and the engine interval
+setter must match before the rewriter installs either site or enables native
+frame targets. Both builds resolve without fixed offsets. The two check
+sequences are absent from Xenoblade Chronicles 2 2.1.0 and Xenoblade Chronicles:
+Definitive Edition 1.1.2, so this correction belongs to XC3's event player.
+The event diagnosis comes from [imforever89-create and the XC3 Recomp verification](https://github.com/jmars125/xc3-recomp/pull/116).
+
+On an Apple M6 (macOS 27.2.1, docked at 1920×1080), the median displayed
+frame interval at the startup notice went from 33.33 ms at 30 fps to 16.67 ms
+at 60. Both opening movies completed at their original 30 pictures per second.
+The following event moved into the auto-attack tutorial and the first battle.
+Standing in that battle after closing the tutorial gave 16.67 ms median and
+95th-percentile displayed intervals, with about 58 game frames per second
+over 20 seconds including hitches. The playtest used the full shader library
+and disabled the pipeline archive after Apple's Metal serializer stalled on
+startup. The base executable was checked offline. Later gameplay and iOS
+remain untested at 60 fps.
+
 ## Mac validation and remaining work
 
 `boot33compact512` uses the complete shader set, the corrected compact modules
@@ -209,6 +240,7 @@ During a movie, Plus then a held X skips it. The diagnostic watchdog is off when
 
 ## Found on this game
 
+- [Archive members of mod folders](../../../docs/reference/services.md#archive-members-of-mod-folders): its file mods replace members of `bf3.arh` and of each add-on's archive.
 - [Same-pass feedback through a read-only image](../../../docs/reference/rendering.md#same-pass-feedback-read-through-a-snapshot): lighting shader `15816d836842bfb5` reads its R32Uint zone mask between barriers. Reading the previous frame’s mask made the Colony Sigma cutscene alternate in brightness. Resolved ([#1009](https://github.com/seedds/nxnative/issues/1009)): measured on an Apple M2 in Events Theater chapter 1's Colony Sigma battle, 8 of 10 bursts flipped brightness every frame before (sign-flip fraction 0.83–1.00), at most 0.28 of 11 after. The extra snapshots cost GPU time there: p50 50.4 → 53.0 ms, 18.3 → 17.2 fps. Open: if the shader loads the mask at its own pixel, a tile read (as sampled textures have) would avoid that cost; it needs the translator to record image loads' coordinates.
 - [Monolith ARH1, XBC1 and HCPS/SLCT shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers).
 - [Subgroup operations rewritten for a one-lane subgroup](../../../docs/reference/shaders.md#subgroup-operations-rewritten-for-a-one-lane-subgroup).

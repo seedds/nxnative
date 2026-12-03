@@ -13,9 +13,15 @@ static int waiting;
 void dm_thread_native_wait(int entering) { waiting += entering ? 1 : -1; assert(waiting >= 0); }
 static int choice, calls, can_create, can_skip, shown;
 static unsigned choices, shown_open;
+static char shown_nicks[8][33];
 int front_user_select(const front_user *users, int n, int create, int skip) {
     assert(waiting == 1); calls++; can_create = create; can_skip = skip; shown = n; choices = shown_open = 0;
-    for (int i = 0; i < n; i++) { choices |= 1u << users[i].slot; if (users[i].open) shown_open |= 1u << users[i].slot; }
+    memset(shown_nicks, 0, sizeof shown_nicks);
+    for (int i = 0; i < n; i++) {
+        choices |= 1u << users[i].slot;
+        if (users[i].open) shown_open |= 1u << users[i].slot;
+        strlcpy(shown_nicks[users[i].slot], users[i].nickname, sizeof shown_nicks[0]);
+    }
     return choice;
 }
 static void *session_thread(void *unused) {
@@ -91,6 +97,34 @@ int main(int argc, char **argv) {
         } else if (!strcmp(argv[1], "--corrupt")) {
             assert(h_acc_ListAll(&n, list, 8) == RES_FAIL && n == 0);
             choice = FRONT_USER_CREATE; assert(h_acc_ShowCreator() == RES_FAIL && calls == 0);
+        } else if (!strcmp(argv[1], "--preselect")) {
+            // Fresh process with DM_USER=2 and persisted UTF-8 nicknames in nxnative-users-2
+            char nick[33];
+            UserHandle h;
+            assert(h_acc_LastOpened(&out) == RES_OK && !memcmp(&out, &u2, 16));
+            assert(h_acc_TryOpenPre(&h) == 1 && dm_uid_user(&h) == 1);
+            h_acc_CloseUser(&h);
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 1);
+            h_acc_CloseUser(&h);
+            assert(h_acc_GetNick(nick, &k_uid) == RES_OK && !strcmp(nick, "Hero"));
+            assert(h_acc_GetNick(nick, &u2) == RES_OK && !strcmp(nick, "Jos\xc3\xa9"));
+            Uid u4 = user_uid(3);
+            assert(h_acc_GetNick(nick, &u4) == RES_OK && !strcmp(nick, "\xe7\x8e\xa9\xe5\xae\xb6""1"));
+            // DM_NICK overrides slot 0 while keeping slot 1's stored nickname
+            setenv("DM_NICK", "EnvHero", 1);
+            assert(h_acc_GetNick(nick, &k_uid) == RES_OK && !strcmp(nick, "EnvHero"));
+            assert(h_acc_GetNick(nick, &u2) == RES_OK && !strcmp(nick, "Jos\xc3\xa9"));
+            unsetenv("DM_NICK");
+            // Unregistered and invalid DM_USER fall back to user 1
+            setenv("DM_USER", "6", 1);
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 0);
+            h_acc_CloseUser(&h);
+            setenv("DM_USER", "9", 1);
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 0);
+            h_acc_CloseUser(&h);
+            setenv("DM_USER", " 2", 1);
+            assert(h_acc_OpenPre(&h) == RES_OK && dm_uid_user(&h) == 0);
+            h_acc_CloseUser(&h);
         } else {
             choice = FRONT_USER_CREATE;
             assert(h_acc_ShowCreator() == RES_FAIL); // missing parent, never publish an unpersisted user
@@ -189,11 +223,54 @@ int main(int argc, char **argv) {
     child_env(argv[0], "--handoff-bounded", save, "ff");
     child_env(argv[0], "--handoff-unreg", save, "84");
     h_acc_PushOpen(); assert(dm_account_pushed_users() == 0);
-    snprintf(path, sizeof path, "%s.users", save); FILE *f = fopen(path, "w"); assert(f); fputs("broken registry\n", f); fclose(f);
+    // Custom UTF-8 nicknames, validation, selector presentation, and DM_USER preselection across restarts
+    assert(!dm_account_nick_valid(NULL) && !dm_account_nick_valid("") && !dm_account_nick_valid(" lead") && !dm_account_nick_valid("trail "));
+    assert(!dm_account_nick_valid("bad\nline") && !dm_account_nick_valid("bad\ttab") && !dm_account_nick_valid("\xff"));
+    assert(!dm_account_nick_valid("123456789012345678901234567890123"));
+    assert(dm_account_nick_valid("12345678901234567890123456789012") && dm_account_nick_valid("Jos\xc3\xa9") && dm_account_nick_valid("\xe7\x8e\xa9\xe5\xae\xb6""1"));
+    assert(dm_account_set_nickname(0, "Hero") == 0);
+    assert(dm_account_set_nickname(1, "Jos\xc3\xa9") == 0);
+    assert(dm_account_set_nickname(5, "Unreg") == -1);
+    assert(dm_account_add_user("\xe7\x8e\xa9\xe5\xae\xb6""1") == 3);
+    assert(dm_account_add_user("bad\nname") == -1);
+    memset(settings, 0, sizeof settings); choice = 1;
+    assert(h_acc_ShowSel(&out, settings) == RES_OK && !strcmp(shown_nicks[0], "Hero") && !strcmp(shown_nicks[1], "Jos\xc3\xa9") && !strcmp(shown_nicks[3], "\xe7\x8e\xa9\xe5\xae\xb6""1"));
+    {
+        pid_t pid = fork(); assert(pid >= 0);
+        if (!pid) { setenv("DM_USER", "2", 1); execl(argv[0], argv[0], "--preselect", save, NULL); _exit(127); }
+        int st; assert(waitpid(pid, &st, 0) == pid && WIFEXITED(st) && WEXITSTATUS(st) == 0);
+    }
+    // Clearing all custom nicknames restores default names and writes v1 registry
+    assert(dm_account_set_nickname(0, NULL) == 0 && dm_account_set_nickname(1, "") == 0 && dm_account_set_nickname(3, NULL) == 0);
+    assert(h_acc_GetNick(nick, &k_uid) == RES_OK && !strcmp(nick, "Player"));
+    assert(h_acc_GetNick(nick, &u2) == RES_OK && !strcmp(nick, "Player 2"));
+    snprintf(path, sizeof path, "%s.users", save);
+    {
+        FILE *rf = fopen(path, "r"); char hdr[64] = ""; assert(rf && fgets(hdr, sizeof hdr, rf)); fclose(rf);
+        assert(!strncmp(hdr, "nxnative-users-1 ", 17));
+    }
+    // Malformed nxnative-users-2 lines fail closed
+    {
+        FILE *f = fopen(path, "w"); assert(f); fputs("nxnative-users-2 03\nname 5 Ghost\n", f); fclose(f);
+        child(argv[0], "--corrupt", save);
+    }
+    FILE *f = fopen(path, "w"); assert(f); fputs("broken registry\n", f); fclose(f);
     child(argv[0], "--corrupt", save);
     unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
     rmdir(root);
+    // Picker default selection prefers the first user not already open, falling back to 0 when all are open.
+    {
+        const front_user all_closed[] = {{0, 0, "Player"}, {1, 0, "Player 2"}};
+        const front_user first_open[] = {{0, 1, "Player"}, {1, 0, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user two_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user all_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}};
+        assert(front_user_default_index(NULL, 0) == -1 && front_user_default_index(all_closed, 0) == -1);
+        assert(front_user_default_index(all_closed, 2) == 0);
+        assert(front_user_default_index(first_open, 3) == 1);
+        assert(front_user_default_index(two_open, 3) == 2);
+        assert(front_user_default_index(all_open, 2) == 0);
+    }
     puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
     return 0;
 }

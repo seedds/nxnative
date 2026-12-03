@@ -187,9 +187,13 @@ static ssize_t test_getxattr(const char *path, const char *name, void *value, si
     if (fail_xattr_suffix && ends(path, fail_xattr_suffix)) { errno = fail_xattr_errno; return -1; }
     return getxattr(path, name, value, size, position, options);
 }
+static const char *fail_snap_clone_suffix;
 static int test_clonefile(const char *src, const char *dst, uint32_t flags) {
     if (fail_start_clone && strstr(dst, "/.start-stage.")) {
         fail_start_clone = 0; errno = ENOSPC; return -1;
+    }
+    if (fail_snap_clone_suffix && ends(dst, fail_snap_clone_suffix)) {
+        fail_snap_clone_suffix = NULL; errno = ENOSPC; return -1;
     }
     return clonefile(src, dst, flags);
 }
@@ -1244,6 +1248,70 @@ static void read_error_preservation_cases(const char *folder) {
     free(mut); free(valid);
     rm_tree(root);
 }
+static void snapshot_failure_cases(const char *folder) {
+    const char *name = "snapshot clone failure";
+    const char *TID = "0100000000010000";
+    char root[PATH_MAX], local[PATH_MAX], dev[PATH_MAX], cloud_dir[PATH_MAX], cf[PATH_MAX], p[PATH_MAX], snap_dir[PATH_MAX], snap_base[PATH_MAX], base[SS_HASH + 1];
+    snprintf(root, sizeof root, "%s/snap-fail", folder);
+    snprintf(local, sizeof local, "%s/local/save", root);
+    snprintf(dev, sizeof dev, "%s_device", local);
+    snprintf(cloud_dir, sizeof cloud_dir, "%s/cloud", root);
+    snprintf(cf, sizeof cf, "%s/%s/save.dmsync", cloud_dir, TID);
+    snprintf(snap_dir, sizeof snap_dir, "%s/direct-snap", root);
+    snprintf(snap_base, sizeof snap_base, "%s/s", snap_dir);
+    mkdirs(local); mkdirs(dev); mkdirs(cloud_dir); mkdirs(snap_dir);
+
+    // Initial synced v1 across all 4 components (save, save_device, save.size, save_device.size)
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v1-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v1-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "67108864 2097152\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "33554432 2097152\n");
+    CHECK(send_save(local, TID, cf) == 1, "initial v1 send succeeds");
+    ss_meta mv1;
+    CHECK(ss_read(cf, NULL, &mv1) == SS_READ_OK && mv1.files == 2, "cloud holds valid v1 bundle");
+    read_base(local, base);
+    CHECK(!strcmp(base, mv1.hash), "sync base matches v1");
+
+    // Advance local save to v2 across all 4 components
+    snprintf(p, sizeof p, "%s/progress.dat", local); put(p, "v2-acc");
+    snprintf(p, sizeof p, "%s/dev.dat", dev); put(p, "v2-dev");
+    snprintf(p, sizeof p, "%s.size", local); put(p, "83886080 4194304\n");
+    snprintf(p, sizeof p, "%s_device.size", local); put(p, "50331648 4194304\n");
+
+    // Direct dm_fs_snapshot_committed failure on component 2/3/4 must discard already-cloned earlier components
+    const char *suffixes[] = { "/s_device", "/s.size", "/s_device.size" };
+    for (size_t i = 0; i < sizeof suffixes / sizeof *suffixes; i++) {
+        fail_snap_clone_suffix = suffixes[i];
+        errno = 0;
+        CHECK(dm_fs_snapshot_committed(local, snap_base) == -1 && errno == ENOSPC,
+              "direct snapshot returns -1/ENOSPC when component clone fails");
+        char c0[PATH_MAX], c1[PATH_MAX], c2[PATH_MAX], c3[PATH_MAX];
+        snprintf(c0, sizeof c0, "%s", snap_base);
+        snprintf(c1, sizeof c1, "%s_device", snap_base);
+        snprintf(c2, sizeof c2, "%s.size", snap_base);
+        snprintf(c3, sizeof c3, "%s_device.size", snap_base);
+        CHECK(access(c0, F_OK) != 0 && access(c1, F_OK) != 0 && access(c2, F_OK) != 0 && access(c3, F_OK) != 0,
+              "direct snapshot discards all partial components on failure");
+
+        // Through send_save: returns 0, leaves previous cloud archive and sync base intact, cleans up .sync-tmp
+        fail_snap_clone_suffix = suffixes[i];
+        CHECK(send_save(local, TID, cf) == 0, "send_save fails cleanly on injected snapshot clone error");
+        ss_meta cur;
+        CHECK(ss_read(cf, NULL, &cur) == SS_READ_OK && !strcmp(cur.hash, mv1.hash),
+              "previous cloud archive stays intact after snapshot clone failure");
+        read_base(local, base);
+        CHECK(!strcmp(base, mv1.hash), "sync base stays at v1 after snapshot clone failure");
+        snprintf(p, sizeof p, "%s.sync-tmp", local);
+        CHECK(access(p, F_OK) != 0, "sync-tmp is cleaned up after snapshot clone failure");
+    }
+
+    // Without fault injection, send_save publishes v2 cleanly
+    CHECK(send_save(local, TID, cf) == 1, "send_save succeeds once snapshot fault clears");
+    ss_meta mv2;
+    CHECK(ss_read(cf, NULL, &mv2) == SS_READ_OK && strcmp(mv2.hash, mv1.hash) != 0 && mv2.files == 2,
+          "cloud archive advances to v2 after recovery");
+    rm_tree(root);
+}
 int main(void) {
     char folder[] = "/tmp/dm-save-sync-metadata-XXXXXX", save[PATH_MAX], path[PATH_MAX];
     if (!mkdtemp(folder)) return 1;
@@ -1282,6 +1350,7 @@ int main(void) {
     start_backup_cases(folder);
     size_record_recovery_cases(folder);
     read_error_preservation_cases(folder);
+    snapshot_failure_cases(folder);
     rmdir(folder);
     printf("save-sync metadata: %d checks, %d failed\n", checks, failures);
     return failures != 0;

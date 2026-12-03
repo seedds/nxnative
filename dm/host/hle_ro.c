@@ -20,9 +20,9 @@ int hle_implements(const char *name);
 
 HLE_FORCE("_ZN2nn2ro10InitializeEv", "connect to the ldr:ro service; the host has none, symbol lookups search the loaded modules directly", Result, h_ro_Initialize, void) { LOG("init takeover: ro::Initialize (no-op)"); dm_thread_service_connect(); return 0; }
 
-// The offline host refuses the EOS NRO. An unresolved import would return zero (EOS_Success),
-// so Shredder's Revenge proceeds to create a platform and dereferences the null result.
-// Report the missing implementation so the game takes its own initialization failure path.
+// Fallback when no EOS NRO is loaded (e.g. an older manifest that still has a legacy "refused" row):
+// an unresolved import would return zero (EOS_Success), causing Shredder's Revenge to dereference a null platform.
+// HLE (not HLE_FORCE) yields to the loaded NRO's own EOS_Initialize once ro::LoadModule loads it.
 HLE("EOS_Initialize", int32_t, h_eos_Initialize, const void *options) {
     (void)options;
     LOG("EOS_Initialize: offline, returning EOS_NotImplemented");
@@ -115,15 +115,13 @@ HLE_FORCE_DIRECT("_ZN2nn2ro10LoadModuleEPNS0_6ModuleEPKvPvmi", "load an NRO rewr
     uint32_t n = *(const uint32_t *)(h + 0x18);
     uint8_t sha[32]; CC_SHA256(h, n, sha);
     char hx[17]; for (int k = 0; k < 8; k++) snprintf(hx + 2 * k, 3, "%02x", sha[k]);
-    // Online SDKs are never loaded, whatever the game (dm/tools/nro_collect.py ONLINE_SDKS: Epic Online Services, known by its export EOS_Platform_Create). Hades and Hades II load
-    // rom:/nro/EOSSDK-Switch-Shipping.nro for Epic-account cross-save (Auth, Connect, PlayerDataStorage), which the host cannot serve; the real SDK would at best fail its login and at
-    // worst wait on time-outs or contact Epic's servers. Refused, the game's EOS_Platform_Create stays a stub, it logs "[EOS] Failed to create platform" and plays offline with local
-    // saves, as before the host loaded NROs. The pack leaves such an NRO out (a "refused" row in nro.tsv); an older nro.tsv that has it is caught by the export below
-    if (nro_refused(sha)) { LOG("ro::LoadModule: refused %s… (%u bytes): an online SDK (Epic Online Services), not loaded; the game plays offline", hx, n); return RO_FAIL; }
+    // Older nro.tsv manifests written before online SDK NROs were packed may still carry a legacy "refused" row (no rewritten .nro file):
+    // keep failing those hashes cleanly rather than logging a missing-NRO red line. Newly packed builds collect and load all registered NROs
+    // (including Epic Online Services), matching offline Horizon ldr:ro while the host's offline network/SSL/account boundary keeps them offline.
+    if (nro_refused(sha)) { LOG("ro::LoadModule: refused %s… (%u bytes): legacy refused row in nro.tsv, not loaded; repack to load", hx, n); return RO_FAIL; }
     pthread_mutex_lock(&g_ro_mu);
     module_t *m = nro_find(sha);
     if (!m) { capture_nro(h, n, sha); pthread_mutex_unlock(&g_ro_mu); LOG("[RED] ro::LoadModule: no rewritten NRO with SHA-256 %s… (%u bytes): it is not in the patched modules' nro.tsv", hx, n); return RO_FAIL; }
-    if (module_sym(m, "EOS_Platform_Create")) { pthread_mutex_unlock(&g_ro_mu); LOG("ro::LoadModule: refused %s (%s…): an online SDK (Epic Online Services), not loaded; the game plays offline", m->name, hx); return RO_FAIL; }
     if (m->loaded) { pthread_mutex_unlock(&g_ro_mu); LOG("[RED] ro::LoadModule: %s (%s…) is loaded already", m->name, hx); return RO_FAIL; }
     if (m->nro_size != n) LOG("[RED] ro::LoadModule: %s is %u bytes, nro.tsv says %u", m->name, n, m->nro_size);
     nro_load(m);
@@ -160,9 +158,9 @@ HLE_FORCE("_ZN2nn2ro18RegisterModuleInfoEPNS0_16RegistrationInfoEPKv", "register
     // Version 1 (the byte at +5; the Switch 2's: Mario Tennis Fever) has a header 0x180 bytes longer, the same fields after it: program ID +0x4b0, size +0x4b8, hash table +0x4c0, count +0x4c4
     size_t hdr = r[5] == 1 ? 0x4c0 : 0x340; uint32_t off = *(const uint32_t *)(r + hdr), cnt = *(const uint32_t *)(r + hdr + 4), refused = 0;
     for (uint32_t i = 0; i < cnt; i++) refused += nro_refused(r + off + 32 * i);
-    // An NRR that registers only online SDKs the host refuses (Hades and Hades II: game.nrr with the one EOS SDK hash) fails as every registration did before the host loaded NROs,
-    // so such a game takes the path it took then (it never asked for the module)
-    if (cnt && refused == cnt) { LOG("ro::RegisterModuleInfo: refused an NRR that registers only online SDKs (%u hashes), as before NROs were loaded; the game plays offline", cnt); return RO_FAIL; }
+    // Older nro.tsv manifests may still carry legacy "refused" rows from before online SDK NROs were packed:
+    // keep failing an NRR whose hashes are all legacy-refused so un-repacked builds keep their old offline path.
+    if (cnt && refused == cnt) { LOG("ro::RegisterModuleInfo: refused an NRR whose %u hash(es) are legacy refused rows in nro.tsv; repack to load", cnt); return RO_FAIL; }
     static int n; if (n++ < 20) LOG("ro::RegisterModuleInfo: NRR with %u hashes", cnt);
     (void)info;
     return 0;

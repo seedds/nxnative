@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/regress.py: the parts that need no game, GPU or git revision: the MSL interface reader (GitHub issue #283), the [RED] normalization, the routes, and the comparisons
-import concurrent.futures as cf, fcntl, importlib.util, json, os, shutil, subprocess, sys, tempfile, textwrap, time, unittest
+import concurrent.futures as cf, fcntl, importlib.util, json, os, shutil, subprocess, sys, tempfile, textwrap, threading, time, unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -251,6 +251,100 @@ class Regress(unittest.TestCase):
             self.assertIsNone(r['hang_at_s'])
             self.assertGreaterEqual(r['max_frame'], 1200)
 
+    def _run_synthetic_watched(self, first_at, limit, start_limit=None, shots=(1,), kind='nvn', hang=30):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            now = [0.0]; log = Path(td) / 'log.txt'; ctl = Path(td) / 'ctl'; frames = Path(td) / 'frames.tsv'
+            stopped = [False]
+            def stop(_): stopped[0] = True
+            child = NS(pid=4242, returncode=0, poll=lambda: 0 if stopped[0] else None, send_signal=stop, wait=lambda _: None)
+            cafe = NS(poll=lambda: 0)
+            first_shot = []
+
+            def popen(cmd, **kw):
+                return cafe if cmd[0] == 'caffeinate' else child
+
+            def sleep(secs):
+                now[0] += secs
+                if kind == 'prebuild':
+                    with log.open('a') as f: f.write(f'tick {now[0]}\n')
+                elif first_at is not None and now[0] >= first_at:
+                    if not frames.exists(): frames.write_text(f'frame\tname\tvalue\n100\t@t_s\t{now[0]}\n')
+                    else:
+                        with frames.open('a') as f: f.write(f'{100 + int((now[0] - first_at) * 60)}\t@t_s\t{now[0]}\n')
+                if not first_shot and ctl.exists() and 'shot ' in ctl.read_text(): first_shot.append(now[0])
+            for name, value in (('check_disk', None), ('wait_idle', True), ('take_lock', None), ('footprint', None), ('hang_evidence', None)):
+                stack.enter_context(patch.object(regress, name, return_value=value))
+            stack.enter_context(patch.object(regress.subprocess, 'Popen', side_effect=popen))
+            stack.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: now[0]))
+            stack.enter_context(patch.object(regress.time, 'sleep', side_effect=sleep))
+            r = regress.run_watched(['host'], {}, Path(td), log, NS(min_free_gb=0, wait_idle=0, lock=None), limit=limit, hang=hang,
+                                    kind=kind, what='synthetic', shots=list(shots), frames=frames if kind == 'nvn' else None, start_limit=start_limit)
+            return r, first_shot, ctl.read_text()
+
+    def test_shots_count_from_the_first_frame(self):   # GitHub issue #3513: a cold start prepares pipelines for minutes before frame 1
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=10.0, limit=12, start_limit=30, shots=(1,))
+        self.assertEqual(len(first_shot), 1, 'the shot was never requested')
+        self.assertGreaterEqual(first_shot[0], 11.0, 'a shot timed from the process start, not from the first frame')
+        self.assertIn('shot_1s.png', ctl_text)
+        self.assertGreaterEqual(r['wall'], 22.0, 'the run stopped early, charging the cold start to the play time')
+        self.assertEqual(r['frame_at'](0), 100, 'a reach deadline charged for the time before the first frame')
+
+    def test_cold_startup_exceeding_limit_waits_for_first_frame(self):   # GitHub issue #3513: startup longer than the play route (e.g. 933 s cold prepare vs 400 s route)
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=25.0, limit=12, start_limit=30, shots=(1,))
+        self.assertEqual(r['first_frame_s'], 25.0)
+        self.assertEqual(len(first_shot), 1, 'exited before frame 1 when startup exceeded limit')
+        self.assertGreaterEqual(first_shot[0], 26.0)
+        self.assertIn('shot_1s.png', ctl_text)
+        self.assertGreaterEqual(r['wall'], 37.0)
+        self.assertEqual(r['frame_at'](0), 100)
+
+    def test_wedged_boot_without_first_frame_stops_at_start_limit(self):   # a broken boot that never presents a frame still times out cleanly
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=None, limit=12, start_limit=30, shots=(1,))
+        self.assertIsNone(r['first_frame_s'])
+        self.assertEqual(r['max_frame'], -1)
+        self.assertEqual(r['frame_at'](10), -1)
+        self.assertIsNone(r['exit'])
+        self.assertEqual(r['wall'], 30.0)
+        self.assertEqual(first_shot, [])
+        self.assertEqual(ctl_text, '')
+
+    def test_prebuild_uses_wall_limit(self):   # prebuild never sets first_frame_s and stays bounded by its own wall limit
+        r, _, _ = self._run_synthetic_watched(first_at=None, limit=5, start_limit=30, shots=(), kind='prebuild')
+        self.assertIsNone(r['first_frame_s'])
+        self.assertEqual(r['wall'], 5.0)
+
+    def test_smoke_run_shifts_window_and_bounds_nvn_startup(self):
+        route = dict(secs=10, quick=10, prebuild='off', keys='', reach=None, window=(4.0, 4.0), shots=[], hang=20)
+        art = dict(host='host', modules='modules', host_key='h', modules_key='m')
+        a = NS(prebuild_limit=1200)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td); seen = {}
+            def watched_nvn(cmd, env, cwd, log, *args, **kw):
+                seen['nvn'] = kw.get('start_limit')
+                log.write_text('')
+                rows = ['frame\tname\tvalue']
+                for i in range(1, 540):
+                    t = 25.0 + i / 60.0
+                    rows += [f'{i}\t@t_s\t{t:.3f}', f'{i}\t@frame_ms\t16.667', f'{i}\t@present_ms\t16.667']
+                (cwd / 'frames.tsv').write_text('\n'.join(rows) + '\n')
+                return dict(exit=None, hang_at_s=None, hang_sample=None, first_frame_s=25.0, max_frame=539, peak_mb=100, busy=False, presents=[], t0=0)
+            with patch.object(regress, 'run_env', return_value=({}, None)), patch.object(regress, 'run_watched', watched_nvn):
+                run = regress.smoke_run(NS(kind='nvn', id='game', get_depth_zero=False), None, art, route, True, out, a)
+            self.assertEqual(seen['nvn'], 1200)
+            self.assertEqual(run['window'], [29.0, 33.0])
+            self.assertAlmostEqual(run['fps'], 60.0, delta=1.0)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td); seen = {}
+            def watched_gl(cmd, env, cwd, log, *args, **kw):
+                seen['gl'] = kw.get('start_limit')
+                log.write_text('')
+                return dict(exit=None, hang_at_s=None, hang_sample=None, first_frame_s=25.0, max_frame=400, peak_mb=100, busy=False,
+                            presents=[(29.0, 100), (33.0, 340)], t0=0)
+            with patch.object(regress, 'run_env', return_value=({}, None)), patch.object(regress, 'run_watched', watched_gl):
+                run = regress.smoke_run(NS(kind='gl', id='game', get_depth_zero=False), None, art, route, True, out, a)
+            self.assertEqual(seen['gl'], 10)
+            self.assertEqual(run['fps'], 60.0)
+
     def test_routes(self):   # every profile's smoke.tsv reads
         for f in (REPO / 'dm/games').glob('*/smoke.tsv'):
             r = regress.read_route(f)
@@ -291,6 +385,45 @@ class Regress(unittest.TestCase):
             m = regress.nvn_manifest(d, 1)
         self.assertEqual((m[k]['deleted'], m[k]['lost']), ({'texture2D': 2}, {'layer': 1}))
         self.assertNotIn('deleted', m['f' * 16]); self.assertNotIn('lost', m['f' * 16])
+
+    def test_nvn_manifest_decodes_each_base_reflection_once_and_preserves_edge_cases(self):
+        k_ok, k_bad, k_missing = '0123456789abcdef', '1111111111111111', '2222222222222222'
+        handle = 'translator: Failed to find handle source for bindless access of type "texture2D".'
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / '_b_build.json').write_text(json.dumps([
+                {'key': k_ok, 'st': 'ok'},
+                {'key': k_bad, 'st': 'ok'},
+                {'key': k_missing, 'st': 'ok'},
+            ]))
+            (d / f'{k_ok}_b.json').write_text(json.dumps({
+                'key': k_ok + '_b', 'chain': 'c1', 'chain_metal': 'mac', 'chain_compiler': 'x1',
+                'entries_lost': ['layer'], 'notes': [handle],
+            }))
+            (d / f'{k_ok}_bg0.json').write_text('{not valid json')   # variant raw-byte fallback
+            (d / f'{k_bad}_b.json').write_text('{broken')
+            real_loads = regress.json.loads
+            decode_count = 0
+            def counting_loads(*a, **kw):
+                nonlocal decode_count
+                decode_count += 1
+                return real_loads(*a, **kw)
+            with patch.object(regress.json, 'loads', side_effect=counting_loads):
+                m = regress.nvn_manifest(d, 1)
+            # 1 for _b_build.json + 1 for k_ok_b.json + 1 for k_ok_bg0.json + 1 for k_bad_b.json = 4 total (each base decoded once).
+            self.assertEqual(decode_count, 4)
+            self.assertEqual((m[k_ok]['deleted'], m[k_ok]['lost']), ({'texture2D': 1}, {'layer': 1}))
+            self.assertEqual(m[k_ok]['refl'], regress.refl_hash(d / f'{k_ok}_b.json'))
+            self.assertIn('var', m[k_ok])
+            # Malformed base reflection keeps refl=None with no loss keys; absent base reflection omits refl entirely.
+            self.assertIn('refl', m[k_bad]); self.assertIsNone(m[k_bad]['refl'])
+            self.assertNotIn('deleted', m[k_bad]); self.assertNotIn('lost', m[k_bad])
+            self.assertNotIn('refl', m[k_missing])
+            self.assertNotIn('deleted', m[k_missing]); self.assertNotIn('lost', m[k_missing])
+            # Malformed variant JSON still hashes raw bytes (changing bytes changes var).
+            var_before = m[k_ok]['var']
+            (d / f'{k_ok}_bg0.json').write_text('{still broken!')
+            self.assertNotEqual(regress.nvn_manifest(d, 1)[k_ok]['var'], var_before)
 
     def loss(self, base, cand):
         return regress.chain_diff({'shaders': {k: {'st': 'ok', **e} for k, e in base.items()}}, {'shaders': {k: {'st': 'ok', **e} for k, e in cand.items()}})['losses']
@@ -761,6 +894,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             route = {'save': 'run', 'keys': '', 'secs': 90, 'quick': 60, 'shots': [40]}
             with patch.object(regress, 'save_source', return_value=save):
                 original = regress.smoke_context(NS(), art, route, a, {})
+                self.assertEqual(original['checks'], 3)
                 self.assertNotEqual(original, regress.smoke_context(NS(), art, dict(route, shots=[45]), a, {}))
                 self.assertNotEqual(original, regress.smoke_context(NS(), dict(art, host_key='other'), route, a, {}))
                 a.env = ['DM_RENDER_SCALE=0.5']
@@ -925,9 +1059,14 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                     g = NS(id='game', folder=root / str(derived), build=root / 'build', ver='v0',
                            patched=root / 'patched_v0', derived=derived, env=lambda tree, config=env: dict(config))
                     tree = NS(id='tree', path=root, py=lambda code, e: 'main')
-                    group = NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+                    def fake_rewrite(cmd, **kw):
+                        out, mod = Path(cmd[3]), cmd[4]
+                        (out / f'{mod}.patched.bin').write_bytes(b'patched')
+                        (out / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                        (out / f'{mod}.gates.tsv').write_text('')
+                        return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
                     with patch.object(regress, 'rewriter_key', return_value='key'), patch.object(regress, 'say'), \
-                         patch.object(regress.proc_group, 'Group', return_value=group) as spawn, patch.object(regress.time, 'sleep'):
+                         patch.object(regress.proc_group, 'Group', side_effect=fake_rewrite) as spawn, patch.object(regress.time, 'sleep'):
                         dst, _ = regress.modules_for(tree, g, True, 1)
                     selected = spawn.call_args.kwargs['env']
                     self.assertEqual(selected.get('DM_GAMES_DIR'), env['DM_GAMES_DIR'] if derived else None)
@@ -1010,6 +1149,17 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
+
+            # A rewriter exiting 0 without writing all products must fail without publishing .done.
+            (exefs / 'main').write_bytes(b'main-v3')
+            def incomplete_rewrite(cmd, **kw):
+                out, mod = Path(cmd[3]), cmd[4]
+                (out / f'{mod}.patched.bin').write_bytes(b'only-bin')
+                return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+            with patch.object(regress, 'rewriter_key', return_value='rev1'), patch.object(regress, 'say'), \
+                 patch.object(regress.proc_group, 'Group', side_effect=incomplete_rewrite), patch.object(regress.time, 'sleep'):
+                with self.assertRaisesRegex(regress.HarnessError, 'main.fixups.tsv'):
+                    regress.modules_for(tree, g, True, 1)
 
     def test_modules_for_without_rewrite_tracks_build_bytes_and_rewriter_tracks_nso_syms(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1550,6 +1700,108 @@ class HostAndGL(unittest.TestCase):
                 self.assertEqual([x['key'] for x in gr['chain']['newly_failing']], ['gl:aaaabbbbccccdddd_vert'])
                 md = regress.report_md({'baseline': None, 'candidate': None, 'command': 'chain', 'mode': 'static', 'status': 'NEW-FAIL', 'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {g.id: {'secs': {}, **gr}}})
                 self.assertIn('`gl:aaaabbbbccccdddd_vert`', md)
+
+    def _init_disposable_repo(self, td):
+        repo = Path(td) / 'repo'; root = Path(td) / 'root'
+        repo.mkdir(); root.mkdir()
+        def g(*args):
+            subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True)
+        g('init')
+        g('config', 'user.name', 'test')
+        g('config', 'user.email', 'test@example.com')
+        (repo / 'tracked.txt').write_text('base\n')
+        g('add', 'tracked.txt')
+        g('commit', '-m', 'init')
+        return repo, root
+
+    def test_tree_interrupted_copy_legacy_overlay_and_clean_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'first untracked payload\n' * 32, b'second untracked payload\n' * 64
+            (repo / 'extra').mkdir()
+            (repo / 'extra/a.bin').write_bytes(u1)
+            (repo / 'extra/b.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            copied = []
+            def fail_second(src, dst, *a, **kw):
+                copied.append(Path(src).name)
+                if len(copied) == 2:
+                    Path(dst).write_bytes(u2[:5])
+                    raise RuntimeError('interrupted second copy')
+                return real_copy2(src, dst, *a, **kw)
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root):
+                with patch.object(regress.shutil, 'copy2', side_effect=fail_second), self.assertRaisesRegex(RuntimeError, 'interrupted second copy'):
+                    regress.Tree('worktree')
+                # Retry publishes both untracked files intact and stamps completion marker.
+                t = regress.Tree('worktree')
+                self.assertEqual((t.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t.path / 'extra/b.bin').read_bytes(), u2)
+                marker = root / 'trees' / f'{t.id}.ready'
+                self.assertTrue(marker.is_file())
+                # Completed snapshot is reused without recopying.
+                with patch.object(regress.shutil, 'copy2', side_effect=AssertionError('should not recopy')):
+                    t_reuse = regress.Tree('worktree')
+                self.assertEqual(t_reuse.id, t.id)
+                self.assertEqual(t_reuse.path, t.path)
+                # Unmarked legacy overlay with a truncated file is repaired on first reuse and marked ready.
+                marker.unlink()
+                (t.path / 'extra/b.bin').write_bytes(u2[:7])
+                t_repaired = regress.Tree('worktree')
+                self.assertEqual(t_repaired.id, t.id)
+                self.assertEqual((t_repaired.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t_repaired.path / 'extra/b.bin').read_bytes(), u2)
+                self.assertTrue(marker.is_file())
+                # Clean revision preserves <sha12> ID and unmarked clean cache reuse.
+                head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+                clean = regress.Tree('HEAD')
+                self.assertEqual(clean.id, head_sha[:12])
+                self.assertFalse((root / 'trees' / f'{clean.id}.ready').exists())
+                with patch.object(regress, 'git', wraps=regress.git) as wrapped_git:
+                    clean2 = regress.Tree('HEAD')
+                self.assertEqual(clean2.id, clean.id)
+                self.assertFalse(any(call.args[:2] == ('worktree', 'add') for call in wrapped_git.call_args_list))
+
+    def test_tree_concurrent_caller_waits_for_complete_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'alpha-bytes\n' * 16, b'beta-bytes\n' * 48
+            (repo / 'sub').mkdir()
+            (repo / 'sub/one.bin').write_bytes(u1)
+            (repo / 'sub/two.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            first_copied = threading.Event()
+            release_second = threading.Event()
+            copy_calls = []
+            def gated_copy2(src, dst, *a, **kw):
+                copy_calls.append(Path(src).name)
+                if len(copy_calls) == 1:
+                    res = real_copy2(src, dst, *a, **kw)
+                    first_copied.set()
+                    self.assertTrue(release_second.wait(timeout=10), 'writer was not released')
+                    return res
+                return real_copy2(src, dst, *a, **kw)
+            results, errors = {}, []
+            def run_tree(slot):
+                try: results[slot] = regress.Tree('worktree')
+                except BaseException as e: errors.append((slot, e))
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root), patch.object(regress.shutil, 'copy2', side_effect=gated_copy2):
+                writer = threading.Thread(target=run_tree, args=('writer',))
+                writer.start()
+                self.assertTrue(first_copied.wait(timeout=10), 'writer never copied first file')
+                reader = threading.Thread(target=run_tree, args=('reader',))
+                reader.start()
+                # Reader must remain blocked while writer holds the snapshot lock mid-copy.
+                reader.join(timeout=0.2)
+                self.assertTrue(reader.is_alive(), 'concurrent caller returned before snapshot publication completed')
+                release_second.set()
+                writer.join(timeout=10); reader.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(results['writer'].id, results['reader'].id)
+            self.assertEqual(copy_calls, ['one.bin', 'two.bin'])   # reader reused the published snapshot without recopying
+            for slot in ('writer', 'reader'):
+                p = results[slot].path
+                self.assertEqual((p / 'sub/one.bin').read_bytes(), u1)
+                self.assertEqual((p / 'sub/two.bin').read_bytes(), u2)
 
 
 if __name__ == '__main__':

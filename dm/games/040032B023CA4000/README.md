@@ -12,6 +12,7 @@ A Switch 2 game: the Deluxe Edition, update v327680 (1.1.2.0-178968 on the title
 | `sys_resource 0x1400000` | `game.tsv` | the NPDM declares 20 MB, so virtual address memory is on |
 | `depth_mode zero` | `game.tsv` | the game sets near = 0 (`nvnDeviceSetDepthMode`), so pipeline bases made offline use `main0_z` |
 | `pad_layout full` | `game.tsv` | a 3D field, both sticks in use |
+| `fps_target 60` | `game.tsv` | selects a 60 fps target through Unreal's native frame controls. See [Frame rate](#frame-rate). |
 
 There is no game-specific patch: the `sdk`'s node area is the SDK-wide rule's cut ([The SDK's address-region node area](../../../docs/reference/memory.md#the-sdks-address-region-node-area)), and Unreal's allocator and engine region are the rewriter's engine-wide rules ([Unreal's FMallocBinned3 replaced by the host allocator](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator)). Everything else it needed is general: see [Found on this game](#found-on-this-game).
 
@@ -33,8 +34,9 @@ Orbitals cannot be played alone: Play Local waits for a second player to join, a
 
 ## Frame rate
 
-- Current: 30 fps, the game's own: it sets present interval 2 at the title (`the game sets present interval 1 → 2`). In the first area: frame time p50 33.3 ms, p95 34.2 ms, an occasional long frame of 200 ms; CPU 113% of one core, 4.7 W.
-- Not tried: 60 fps (`fps_target`).
+- Orbitals' `Switch2DeviceProfiles.ini` sets `rhi.SyncInterval=2` and `t.MaxFPS=0`. Its `DefaultEngine.ini` disables fixed-rate simulation. The stock game therefore targets 30 fps through the present interval. In the 2026-11-14 first-area run, frame time was 33.3 ms p50 and 34.2 ms p95, with an occasional 200 ms frame. CPU use was 113% of one core at 4.7 W.
+- `fps_target 60` uses the host's existing Unreal support to set `rhi.SyncInterval` to 1. The rewriter locates it by its registered name in both the supplied v65536 base and v327680 update, at a different address in each. [Unreal frame controls](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name)
+- **Verified on the M6 Mac mini (16 GB, macOS 27.2.1, 2026-12-03).** Orbitals 1.1.2.0 in console mode at 1920×1080 reached the first settlement after playing the opening movie at both targets. With both players idle at the same spawn for 20 seconds, game cadence went from 29.86 fps at `DM_FPS_TARGET=0` to 59.75 fps at the profile default. Frame time went from 33.35 to 16.68 ms p50 and from 35.08 to 18.36 ms p95. CPU use went from 104% to 214% of one core. The host wrote the one-vsync interval to both Unreal threads, and equal one-second stick inputs moved both characters comparable distances at each rate. The drawable callbacks supplied no positive timestamps, so the frame rates are from the game's frame loop.
 - Host pass continuation ([#2806](https://github.com/seedds/nxnative/issues/2806)): the reporter retested on an M4 Mac mini with 16 GB and macOS 26, both players idle in the first story area at fixed 100% screen percentage. Against main `87422462`, the depth/stencil-plane, depth-only and vertex-handle rules together took passes per frame from 283 to 150, GPU p50 from 57 to 38 ms and p95 from 59 to 40 ms. Two 60-second windows per variant agreed within 1 ms and screenshots matched. Disabling empty-target deferral on the same main gave 560 passes and GPU p50 141 ms. See [render-pass continuation](../../../docs/reference/rendering.md#empty-target-bindings-between-draws-broke-continuation) for the host rules and replay checks. A same-scene measurement on the final host and iOS validation remain open.
 - Original unbind fix validation: [NieR Automata](../010056B015FE8000/README.md#status-on-the-mac) covered feedback and postprocessing, including a captured-frame comparison. [Octopath Traveler II](../0100A3501946E000/README.md#mac-routes) covered Unreal. Their notes record the results and the existing limitations.
 
@@ -69,5 +71,5 @@ On a first start the language, gamma and terms screens come before the title: `A
 
 ## Open
 
-- 60 fps, later chapters (and the engine region's room on an iPhone there: [Memory](#memory)), online play (Gameshare, Play Online), the sound (Wwise opens with no red line; not listened to).
+- Later chapters (and the engine region's room on an iPhone there: [Memory](#memory)), online play (Gameshare, Play Online), the sound (Wwise opens with no red line; not listened to).
 - An IPA (none built yet) and an iPhone or iPad run.

@@ -30,6 +30,20 @@ int main(void) { @autoreleasepool {
         NSMutableArray *many = [NSMutableArray array]; for (int i = 0; i <= DMSH_GPTR_MAX; i++) [many addObject:@[@0, @(8 * i)]];
         b[@"pointers"] = many; check("raw pointers: too many rejected", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
     }
+    {   // A direct texture handle in the sampler table binds one argument.
+        NSMutableDictionary *b = [@{@"kind": @"tex_c2a", @"off": @(DMSH_C2_SAMP + DMSH_C2_ROW),
+            @"msl_name": @"fp_t_tcb_15C", @"msl_type": @"texture2d<float>"} mutableCopy];
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[b]};
+        check("sampler-table texture: conversion", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("sampler-table texture: replay kind", NVN_RB_TEXA, r.b[0].kind);
+        check("sampler-table texture: one element", 1, r.b[0].n);
+        check("sampler-table texture: c2 offset", DMSH_C2_SAMP + DMSH_C2_ROW, r.b[0].off);
+        check("sampler-table texture: Metal type", MTLTextureType2D, r.b[0].dtt);
+        for (NSNumber *offset in @[@(DMSH_C2_SAMP - DMSH_C2_ROW), @(DMSH_C2_SAMP + 1), @(DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS)]) {
+            b[@"off"] = offset;
+            check("sampler-table texture: invalid offset", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
+        }
+    }
     {   // A row-wrapped BUFFER binding has a lead group followed by logical widths.
         NSArray *forms = @[
             @{@"kind": @"tex", @"reg": @0, @"msl_name": @"cp_t_tcb_8", @"msl_type": @"texture2d<uint>"},
@@ -125,6 +139,7 @@ int main(void) { @autoreleasepool {
         uint32_t c1w; memcpy(&c1w, r.c1, 4); check("B fragment: first c1 word = −√1.5 (0xbf9cc471)", 0xbf9cc471u, c1w);
         memcpy(&c1w, r.c1 + 252, 4); check("B fragment: last c1 word zero", 0, c1w);
         check("B fragment: reads driver bank c0", 1, r.drv_read[0]); check("B fragment: reads driver bank c2", 1, r.drv_read[2]);
+        check("B fragment: SAMP pairs with TEX", 8, r.b[8].ptex);
         struct { int i, kind, reg, aid, rw, dtt, dpf; } w[] = {
             {0, NVN_RB_SUPPORT, 0, 0, 0, -1, -1}, {1, C, 10, 1, 0, -1, -1}, {2, NVN_RB_C1, 0, 4, 0, -1, -1}, {3, NVN_RB_DRV0, 0, 7, 0, -1, -1},
             {4, NVN_RB_DRV2, 0, 8, 0, -1, -1}, {5, NVN_RB_SBUFP, 4, 11, 0, -1, -1}, {6, TB, 8, 13, 0, -1, -1}, {7, T, 41, 14, 0, 2, F},
@@ -164,6 +179,8 @@ int main(void) { @autoreleasepool {
         check("B handle array: single texture n", 0, r.b[0].n); check("B handle array: single texture offset", 16, r.b[0].off); check("B handle array: single sampler n", 0, r.b[1].n);
         check("B handle array: texture kind", NVN_RB_TEXU, r.b[2].kind); check("B handle array: texture n", 32, r.b[2].n); check("B handle array: texture dummy type 2D", 2, r.b[2].dtt); check("B handle array: texture slot", 11, r.b[2].reg);
         check("B handle array: sampler kind", NVN_RB_SAMPU, r.b[3].kind); check("B handle array: sampler n", 32, r.b[3].n); check("B handle array: bindless", 1, r.bindless);
+        check("B handle array: single SAMPU pairs with single TEXU", 1, r.b[1].ptex);
+        check("B handle array: array SAMPU pairs with array TEXU", 3, r.b[3].ptex);
         printf("%-60s %s\n", "B array of 32 handles in uniform slot 11 (texture + sampler)", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;   // a SeparateSamplerId (handle type 2, The Witcher 3): the texture from c2, the sampler ID itself in word 0 of uniform slot 7
@@ -173,8 +190,30 @@ int main(void) { @autoreleasepool {
             @{@"kind": @"samp_ubo", @"reg": @11, @"off": @16, @"arg_id": @2, @"msl_name": @"fp_t_cb14_4Smplr", @"msl_type": @"sampler"}]};
         check("B sampler ID: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
         check("B sampler ID: kind", NVN_RB_SAMPU, r.b[1].kind); check("B sampler ID: uniform slot", 7, r.b[1].reg); check("B sampler ID: raw_id", 1, r.b[1].raw_id);
+        check("B sampler ID: raw_id SAMPU pairs with TEX", 1, r.b[1].ptex);
+        check("B sampler ID: unpaired SAMPU has ptex 0", 0, r.b[2].ptex);
         check("B sampler ID: a handle's sampler has no raw_id", 0, r.b[2].raw_id);
         printf("%-60s %s\n", "B separate sampler ID in uniform slot 7 (raw_id)", fail == f1 ? "✓" : "✗");
+    }
+    {   int f1 = fail;   // sampler-to-texture pairing across border twins, constant sampler IDs (SAMPI), and single-element sampler-table textures (Frostpunk)
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @"tex", @"reg": @128, @"arg_id": @0, @"msl_name": @"fp_t_cb196610_105800AC", @"msl_type": @"texture2d<float>"},
+            @{@"kind": @"samp", @"reg": @2, @"arg_id": @1, @"msl_name": @"fp_t_cb196610_105800ACSmplr", @"msl_type": @"sampler"},
+            @{@"kind": @"samp", @"reg": @2, @"arg_id": @2, @"border_bit": @0, @"msl_name": @"fp_t_cb196610_105800ACSmplr_w", @"msl_type": @"sampler"},
+            @{@"kind": @"tex_ubo", @"reg": @2, @"off": @32, @"arg_id": @3, @"msl_name": @"fp_t_cb5_8", @"msl_type": @"texture2d<float>"},
+            @{@"kind": @"samp_id", @"reg": @260, @"arg_id": @4, @"msl_name": @"fp_t_cb5_8Smplr", @"msl_type": @"sampler"},
+            @{@"kind": @"samp_id", @"reg": @260, @"arg_id": @5, @"border_bit": @1, @"msl_name": @"fp_t_cb5_8Smplr_w", @"msl_type": @"sampler"},
+            @{@"kind": @"tex_c2a", @"off": @(DMSH_C2_SAMP + DMSH_C2_ROW), @"arg_id": @6, @"msl_name": @"fp_t_tcb_15C", @"msl_type": @"texture2d<float>"},
+            @{@"kind": @"samp", @"reg": @1, @"arg_id": @7, @"msl_name": @"fp_t_tcb_15CSmplr", @"msl_type": @"sampler"},
+            @{@"kind": @"samp", @"reg": @1, @"arg_id": @8, @"border_bit": @2, @"msl_name": @"fp_t_tcb_15CSmplr_w", @"msl_type": @"sampler"}]};
+        check("B sampler pairing: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("B sampler pairing: SAMP -> TEX", 1, r.b[1].ptex);
+        check("B sampler pairing: SAMP border twin -> TEX", 1, r.b[2].ptex);
+        check("B sampler pairing: SAMPI -> TEXU", 4, r.b[4].ptex);
+        check("B sampler pairing: SAMPI border twin -> TEXU", 4, r.b[5].ptex);
+        check("B sampler pairing: SAMP -> single TEXA", 7, r.b[7].ptex);
+        check("B sampler pairing: SAMP border twin -> single TEXA", 7, r.b[8].ptex);
+        printf("%-60s %s\n", "B sampler-texture pairing (SAMP/SAMPI/TEXA + border twins)", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;   // handles in a uniform buffer beyond textures: Unreal Engine 5.4 on the Switch 2 keeps images and buffer textures there, and ORs a texture and a sampler word in either order
         NSDictionary *j = @{@"route": @"B", @"bindings": @[
@@ -196,12 +235,27 @@ int main(void) { @autoreleasepool {
             @{@"kind": @"img_pool", @"arg_id": @2, @"msl_name": @"cp_ib_cb0_40000000_", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_*", @"elem": @"texture_buffer<int, access::write>"},
             @{@"kind": @"img_pool", @"arg_id": @3, @"msl_name": @"cp_ib_cb0_40000000_r32ui", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_r32ui*", @"elem": @"texture_buffer<uint, access::read_write>", @"atomic": @YES}]};
         check("B image pool: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
-        check("B image pool: pool flag", 1, r.pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
+        check("B image pool: pool flag", 1, r.pool); check("B image pool: tex_pool stays 0", 0, r.tex_pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
         check("B image pool[0]: kind", NVN_RB_IMGP, r.b[0].kind); check("B image pool[0]: 3D", MTLTextureType3D, r.b[0].dtt); check("B image pool[0]: float", NVN_DPF_FLOAT, r.b[0].dpf); check("B image pool[0]: rw", 1, r.b[0].rw);
         check("B image pool[1]: kind", NVN_RB_IMGP, r.b[1].kind); check("B image pool[1]: 2D", MTLTextureType2D, r.b[1].dtt); check("B image pool[1]: uint", NVN_DPF_UINT, r.b[1].dpf); check("B image pool[1]: read-only", 0, r.b[1].rw);
         check("B image pool[2]: kind", NVN_RB_IMGP, r.b[2].kind); check("B image pool[2]: buffer", MTLTextureTypeTextureBuffer, r.b[2].dtt); check("B image pool[2]: sint", NVN_DPF_SINT, r.b[2].dpf); check("B image pool[2]: rw", 1, r.b[2].rw);
         check("B image pool[2]: plain write", 0, r.b[2].atom); check("B image pool[3]: atomic", 1, r.b[3].atom); check("B image pool[3]: rw", 1, r.b[3].rw);
         printf("%-60s %s\n", "B image pools: 3D rw, 2D read-only, buffer writes and atomics", fail == f1 ? "✓" : "✗");
+    }
+    {   int f1 = fail;   // tex_pool vs samp_pool, plus raster early_z / writes_depth flags
+        NSDictionary *tp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"tex_pool", @"arg_id": @0, @"msl_name": @"fp_t2d_cb0_40000000", @"msl_type": @"constant spvPool_fp_t2d_cb0_40000000*", @"elem": @"texture2d<float>"}],
+            @"raster": @{@"early_z": @1, @"writes_depth": @0}};
+        check("tex_pool + early_z: conversion succeeds", 0, nvn_refl_from_json(tp, &r, err, sizeof err));
+        check("tex_pool + early_z: pool flag", 1, r.pool); check("tex_pool + early_z: tex_pool flag", 1, r.tex_pool);
+        check("tex_pool + early_z: early_z flag", 1, r.early_z); check("tex_pool + early_z: writes_depth 0", 0, r.writes_depth);
+        NSDictionary *sp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"samp_pool", @"arg_id": @0, @"msl_name": @"fp_s_cb0_40000000", @"msl_type": @"constant spvPool_fp_s_cb0_40000000*", @"elem": @"sampler"}],
+            @"raster": @{@"early_z": @0, @"writes_depth": @1}};
+        check("samp_pool + writes_depth: conversion succeeds", 0, nvn_refl_from_json(sp, &r, err, sizeof err));
+        check("samp_pool + writes_depth: pool flag", 1, r.pool); check("samp_pool + writes_depth: tex_pool stays 0", 0, r.tex_pool);
+        check("samp_pool + writes_depth: early_z 0", 0, r.early_z); check("samp_pool + writes_depth: writes_depth 1", 1, r.writes_depth);
+        printf("%-60s %s\n", "B tex_pool / samp_pool and raster early_z / writes_depth", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;
         NSDictionary *b1 = @{@"route": @"B", @"bindings": @[@{@"kind": @"foo", @"arg_id": @0, @"msl_name": @"x", @"msl_type": @"constant _16*"}]};

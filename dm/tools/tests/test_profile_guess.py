@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 import zlib
 from unittest import mock
 
@@ -133,6 +134,80 @@ class GlslSources(unittest.TestCase):
             other = pg.shader_sources(imports, 0, [], 0, 0, gl_fixed_calls=True)
             self.assertEqual(other['graphics'][0], api)
             self.assertFalse(other['gl_fixed'][0])
+
+    def test_direct_vulkan_loader_with_egl_is_vulkan_not_gl(self):
+        egl_loader = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        base = b'\0vkCreateInstance\0vkCreateDevice\0'
+        for draw in pg.VK_DRAW_CMDS:
+            with self.subTest(draw=draw):
+                img = base + b'vkCreateGraphicsPipelines\0' + draw
+                self.assertTrue(pg.named_vulkan(img, egl_loader))
+                self.assertTrue(pg.named_vulkan(img, egl_loader | {pg.RO_LOOKUP}))
+        # MARVEL Cosmic Invasion: imports vkGetInstanceProcAddr, EGL, and nn::ro::LookupSymbol (for its EOS NRO).
+        mci_imports = egl_loader | {pg.RO_LOOKUP}
+        mci_src = pg.shader_sources(mci_imports, 0, [], 0, 0, gl_names=2, vk_named=True)
+        self.assertEqual(mci_src['graphics'][0], 'vulkan')
+        self.assertIn('vkGetInstanceProcAddr', mci_src['graphics'][1])
+        self.assertNotIn('nn::ro', mci_src['graphics'][1])
+        self.assertTrue(mci_src['vk_capture'][0])
+        # Balatro control: unused SDL loader with EGL names no pipeline+draw pair and stays on OpenGL.
+        for non_renderer in (b'\0vkGetInstanceProcAddr\0', base, base + b'vkCreateGraphicsPipelines\0', base + b'vkCmdDraw\0'):
+            with self.subTest(non_renderer=non_renderer):
+                self.assertFalse(pg.named_vulkan(non_renderer, egl_loader))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=False)['graphics'][0], 'gl')
+        # RenderDragon through nn::ro (Minecraft) still requires the vkGetInstanceProcAddr string and reports nn::ro.
+        self.assertTrue(pg.named_vulkan(b'\0vkGetInstanceProcAddr' + base, {pg.RO_LOOKUP}))
+        self.assertFalse(pg.named_vulkan(base, {pg.RO_LOOKUP}))
+        self.assertIn('nn::ro::LookupSymbol', pg.shader_sources({pg.RO_LOOKUP}, 0, [], 1, 0, vk_named=True)['graphics'][1])
+        # Static Vulkan imports stay on the vk-count path, and NVN in main or NROs keeps precedence over named Vulkan.
+        full = base + b'vkCreateGraphicsPipelines\0vkCmdDrawIndexed\0'
+        self.assertFalse(pg.named_vulkan(full, egl_loader | {'vkQueueSubmit'}))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True, nro_imports=frozenset({'nvnBootstrapLoader'}))['graphics'][0], 'nvn')
+        self.assertEqual(pg.shader_sources(egl_loader | {'nvnBootstrapLoader'}, 0, [], 0, 0, gl_names=2, vk_named=True)['graphics'][0], 'gl')
+
+    def test_observed_gl_shaders_resolve_a_name_only_vulkan_match(self):
+        imports = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        src = pg.shader_sources(imports, 0, [], 0, 0, captured_gl=True, gl_names=2, vk_named=True)
+        self.assertEqual(src['graphics'][0], 'gl')
+        self.assertTrue(src['gl_capture'][0])
+        self.assertFalse(src['vk_capture'][0])
+        for imp, spirv in ((imports | {'vkQueueSubmit'}, 0), (imports, 1)):
+            src = pg.shader_sources(imp, 0, [], spirv, 0, captured_gl=True, gl_names=2, vk_named=True)
+            self.assertEqual(src['graphics'][0], 'vulkan')
+
+    def test_build_sources_skips_vk_scan_when_nvn_is_imported(self):
+        img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0glShaderSource\0'
+        imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(img, '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports),
+                  mock.patch.dict(sys.modules, {'vk_shaders': None})):
+                src = pg.build_sources(exefs, romfs, ['main'])
+            self.assertEqual(src['graphics'][0], 'gl')
+
+    def test_build_sources_prefers_packaged_nvn_shaders_over_gl_names(self):
+        imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface', 'vkCreateInstance')]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(b'\0glShaderSource\0', '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports)):
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/first.glslc', b'not compiled')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'a', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/second.glslc', pg.GLSLC_MAGIC + bytes(0x900))
+                src = pg.build_sources(exefs, romfs, ['main'])
+                self.assertEqual(src['graphics'][0], 'nvn')
+                self.assertFalse(src['gl_capture'][0])
+                (romfs / 'shader.vert').write_text('#version 330\nvoid main() { gl_Position = vec4(0); }\n')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
 
     def test_survey_detects_a_managed_gl_loader(self):
         managed = 'glShaderSource'.encode('utf-16-le')
@@ -494,6 +569,12 @@ class Ue3OodlePackages(unittest.TestCase):
         wide = self.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=True)
         self.assertFalse(pg.ue3_oodle_package(wide[:28]))
 
+    def test_detects_oodle_in_whole_file_compressed_package(self):
+        package = self.pkg([(b'\x8c\x06' + b'x' * 10, 0x40)], block=0x20000)
+        wrapped = package[16:]   # no package summary before the outer chunk
+        self.assertTrue(pg.ue3_oodle_package(wrapped, '.xxx'))
+        self.assertFalse(pg.ue3_oodle_package(wrapped[:24], '.xxx'))
+
 
 class ManifestProvenance(unittest.TestCase):
     """Multi-program NUP manifests tag sibling rows in an optional fourth column: combined inventory stays whole, while biggest (romfs_marker) stays in the packed program."""
@@ -596,6 +677,35 @@ class DecoderSources(unittest.TestCase):
         (_, forge_dir), (_, forge_img) = self._roots({'ACB/a.forge': self._forge(25)})
         counts = pg.decoder_archives([empty_dir, empty_img, forge_dir, forge_img])
         self.assertEqual(counts['anvil_forges'], 2)
+
+    def test_header_scans_read_only_header_bytes_and_handle_short_reads(self):
+        import romfs
+        (_, big_dir), (_, big_img) = self._roots({'assets/big.bin': b'A' * 65536, 'assets/small.bin': b'tiny'})
+        # Warm the image index cache before spying on os.pread for file header reads.
+        romfs.Image(big_img)
+        pread_sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            pread_sizes.append(n)
+            return real_pread(fd, n, off)
+        with mock.patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            self.assertEqual(pg.decoder_archives([big_img]), pg.decoder_archives([big_dir]))
+            img_entries = list(pg.romfs_files(big_img))
+            dir_entries = list(pg.romfs_files(big_dir))
+        self.assertEqual(sorted(img_entries), sorted(dir_entries))
+        self.assertTrue(pread_sizes)
+        self.assertTrue(all(n <= 32 for n in pread_sizes), pread_sizes)
+
+        # _read_exact assembles multi-chunk short reads cleanly without losing bytes.
+        class ShortStream:
+            def __init__(self, data): self._d = data; self._i = 0
+            def read(self, n):
+                chunk = self._d[self._i:self._i + min(n, 3)]
+                self._i += len(chunk)
+                return chunk
+        self.assertEqual(pg._read_exact(ShortStream(b'0123456789abcdef'), 10), b'0123456789')
+        self.assertEqual(pg._read_exact(ShortStream(b'short'), 32), b'short')
+        self.assertEqual(pg._read_exact(ShortStream(b''), 32), b'')
 
 
 if __name__ == '__main__':

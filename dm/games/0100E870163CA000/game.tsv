@@ -37,6 +37,10 @@ sys_resource	0x0
 # The game selects near-zero NVN depth (nvnDeviceSetDepthMode near = 0 at boot); offline pipeline bases use main0_z.
 depth_mode	zero
 
+# ---- Frame rate ----
+# ue3_defaults.tsv raises the engine ceiling. The port's NVN window starts at interval 2.
+present_interval	display
+
 # ---- Shader split ----
 shader_groups	/BmGame/=bmgame
 shader_note	Batman: Arkham Asylum shaders

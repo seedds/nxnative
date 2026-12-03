@@ -46,7 +46,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             context.AddCapability(Capability.Shader);
 
             // nxnative: raw global memory goes through physical storage buffer pointers (ShaderProperties.UsesPhysicalPointers), which take 64-bit physical addressing
-            if (context.Properties.UsesPhysicalPointers)
+            if (context.Properties.UsesPhysicalPointers || context.Properties.SparseStorageBuffers.Count != 0)
             {
                 context.AddCapability(Capability.PhysicalStorageBufferAddresses);
                 context.AddCapability(Capability.Int64);
@@ -146,6 +146,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             }
 
             Declarations.DeclareAll(context, info);
+
+            if (context.Properties.SparseStorageBuffers.Count != 0)
+            {
+                context.SparseStorageLookup = Instructions.GenerateSparseStorageLookup(context);
+            }
 
             for (int funcIndex = 0; funcIndex < info.Functions.Count; funcIndex++)
             {

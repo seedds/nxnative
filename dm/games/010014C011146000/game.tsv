@@ -3,7 +3,6 @@
 # Unity 2019.4.36f1 (IL2CPP) with FMOD, SDK 13.3.5 (its sdk and movie module are AI: THE SOMNIUM FILES - nirvanA Initiative's builds, which already carry the node-area cut).
 # The shaders are Unity's Shader and ComputeShader objects in the player's serialized files and the 14,633 bundles in StreamingAssets/aa/Switch, read by unityfs.py with
 # Unity 2019.4's layouts (10,840 shaders, 11 of them the player's GLSLC outputs in main)
-# The game sets present interval 2 in play and runs at 30 fps as on the Switch
 
 # ---- Identity ----
 title_id	010014C011146000
@@ -39,6 +38,9 @@ mem_stack	0x10000000
 # Switch hardware pool with a 1 GB StandardAllocator cap (docs/reference/memory.md, The heap check's 1 GB pool picked a game's low graphics)
 app_pool	0xCD500000
 stdalloc_cap	0x40000000
+
+# Use the shared Unity frame-rate controls found through internal-call registration.
+fps_target	60
 
 # ---- Shader split ----
 # The registered build selects near-zero NVN depth; offline pipeline bases use main0_z.

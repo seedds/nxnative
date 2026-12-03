@@ -147,6 +147,160 @@ class PaneGuard(Arm64ScreenShape):
 
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
+class ShapeAnchorRules(Arm64ScreenShape):
+    def run_pane(self, *, title: bytes = b'ShortCutBG_00', index: int = 3, name: bytes = b'C_CaptureBG_00',
+                 kind: int = 5, authored_kind: int | None = None, height: float = 2160.0, width: float = 3840.0,
+                 live_width: float | None = None, live_height: float | None = None,
+                 oh: int = 1200, sy: float = 1.0, tx: float = 0.0, ty: float = 0.0, tz: float = 0.0,
+                 count: int = 8, res_count: int | None = None):
+        # Synthetic pane array with one indexed pane (up to 128 nodes); global matrix rides in q0-q3 (columns).
+        area = 0xb000000
+        if not hasattr(self, 'pane_area'):
+            self.u.mem_map(area, 0x8000)
+            self.pane_area = area
+        layout, res, nodes = area, area + 0x180, area + 0x1000
+        records, names, record = area + 0x200, area + 0x600, area + 0xc00
+        pane = nodes + index * 0xb0
+        title_addr, node_name = area + 0xd00, area + 0xd40
+        akind = kind if authored_kind is None else authored_kind
+        lw = width if live_width is None else live_width
+        lh = height if live_height is None else live_height
+        rcount = count if res_count is None else res_count
+        for addr, fmt, value in (
+            (self.state + 0x48, 'I', oh), (self.state + 0x5c, 'f', (16 / 9) / (1920 / oh) if oh else 1.0),
+            (pane + 0x18, 'Q', layout), (pane + 0xa8, 'I', kind << 22),
+            (pane + 0x58, 'f', lw), (pane + 0x5c, 'f', lh),
+            (layout + 0x10, 'Q', res), (layout + 0x100, 'Q', nodes), (layout + 0x13c, 'H', count),
+            (res, 'I', 0x004c4955), (res + 0x18, 'Q', title_addr), (res + 0x20, 'Q', names), (res + 0x28, 'Q', records), (res + 0x38, 'I', rcount),
+            (records + index * 8, 'Q', record), (names + index * 8, 'Q', node_name),
+            (record + 0x38, 'I', akind << 7), (record + 0x30, 'f', height), (record + 0x2c, 'f', width),
+        ):
+            self.u.mem_write(addr, struct.pack('<' + fmt, value))
+        self.u.mem_write(title_addr, title + b'\0')
+        self.u.mem_write(node_name, name + b'\0')
+
+        def pack_q(*vals: float) -> int:
+            return int.from_bytes(struct.pack('<4f', *vals), 'little')
+
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q0, pack_q(1.0, 0.0, 0.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q1, pack_q(0.0, sy, 0.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q2, pack_q(0.0, 0.0, 1.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q3, pack_q(tx, ty, tz, 1.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_X19, pane)
+        self.u.reg_write(self.arm.UC_ARM64_REG_SP, self.frame + 0xf00 if oh else 0)
+        site = self.base + FUNCTIONS['pane global matrix'] + 0x3b0
+        self.u.emu_start(site, site + 4, count=2000)
+        self.assertEqual(self.u.reg_read(self.arm.UC_ARM64_REG_PC), site + 4)
+        y_col = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q1).to_bytes(16, 'little'))
+        t_col = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q3).to_bytes(16, 'little'))
+        out_h = struct.unpack('<f', self.u.mem_read(pane + 0x5c, 4))[0]
+        return y_col[1], t_col[:3], out_h
+
+    def test_fullscreen_capture_scales_for_any_3840x2160_capture(self):
+        for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+            with self.subTest(oh=oh):
+                sy, t, _ = self.run_pane(oh=oh)
+                self.assertAlmostEqual(sy, want, places=5)
+                self.assertEqual(t, (0.0, 0.0, 0.0))
+        for title, index, name in (
+            (b'ShortCutBG_00', 2, b'C_CaptureClearBG_00'),
+            (b'MenuBG_00', 2, b'C_Capture_00'),
+            (b'SystemBG_00', 3, b'C_Capture_00'),
+            (b'MessageLog_01', 1, b'C_Capture_00'),
+            (b'GameOver_00', 1, b'C_CaptureBG_00'),
+            (b'StaffRollEnd_00', 2, b'C_Capture_00'),
+            (b'TitleMenuBG_00', 3, b'C_Capture_00'),
+        ):
+            with self.subTest(title=title):
+                sy, _, _ = self.run_pane(title=title, index=index, name=name)
+                self.assertAlmostEqual(sy, 10 / 9, places=5)
+        # Non-3840x2160 captures, non-CAPTURE panes, and count mismatches stay at 1.0.
+        self.assertEqual(self.run_pane(kind=1)[0], 1.0)
+        self.assertEqual(self.run_pane(authored_kind=1)[0], 1.0)
+        self.assertEqual(self.run_pane(width=1240.0, height=700.0)[0], 1.0)
+        self.assertEqual(self.run_pane(width=1646.0, height=2160.0)[0], 1.0)
+        self.assertEqual(self.run_pane(height=2000.0)[0], 1.0)
+        self.assertEqual(self.run_pane(res_count=7)[0], 1.0)
+
+    def test_item_select_shade_and_back_prompt_move_to_bottom_edge(self):
+        for oh, y in ((1200, -1200.0), (1344, -1344.0), (1440, -1440.0), (1080, -1080.0), (0, -1080.0)):
+            with self.subTest(pane='P_Bg_00', oh=oh):
+                sy, t, _ = self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Bg_00', kind=1,
+                                         width=3840.0, height=1362.0, ty=-1080.0, count=14, oh=oh)
+                self.assertEqual(sy, 1.0)
+                self.assertAlmostEqual(t[1], y, places=3)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Bg_00', kind=1,
+                                       width=3840.0, height=1360.0, ty=-1080.0, count=14)[1][1], -1080.0)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Other_00', kind=1,
+                                       width=3840.0, height=1362.0, ty=-1080.0, count=14)[1][1], -1080.0)
+        for oh, y in ((1200, -1137.0), (1440, -1377.0), (1080, -1017.0), (0, -1017.0)):
+            with self.subTest(pane='Pa_Guide_02', oh=oh):
+                _, t, _ = self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_02', kind=6,
+                                        width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14, oh=oh)
+                self.assertAlmostEqual(t[1], y, places=3)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_02', kind=1,
+                                       width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14)[1][1], -1017.0)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_01', kind=6,
+                                       width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14)[1][1], -1017.0)
+
+    def test_loading_icon_moves_to_bottom_edge(self):
+        for oh, y in ((1200, -1056.0), (1440, -1296.0), (1080, -936.0), (0, -936.0)):
+            with self.subTest(oh=oh):
+                _, t, _ = self.run_pane(title=b'LoadingFade_00', index=3, name=b'N_IconIn_00', kind=0,
+                                        width=200.0, height=200.0, tx=1778.0, ty=-936.0, count=12, oh=oh)
+                self.assertAlmostEqual(t[1], y, places=3)
+                if oh == 0:
+                    self.assertEqual(t[2], 0.0)
+                elif oh > 1080:
+                    self.assertAlmostEqual(t[2], -5 / 1024, places=6)
+        self.assertEqual(self.run_pane(title=b'LoadingFade_00', index=2, name=b'P_Fade_00', kind=1,
+                                       width=3840.0, height=2160.0, count=12)[1][1], 0.0)
+        self.assertEqual(self.run_pane(title=b'LoadingOther_00', index=3, name=b'N_IconIn_00', kind=0,
+                                       width=200.0, height=200.0, tx=1778.0, ty=-936.0, count=12)[1][1], -936.0)
+
+    def test_dungeon_minimap_icons_move_with_minimap(self):
+        for oh, y, z in ((1200, -810.0, -5 / 1024), (1440, -1050.0, -5 / 1024), (1080, -690.0, -3 / 1024), (0, -690.0, -3 / 1024)):
+            with self.subTest(oh=oh):
+                _, t, _ = self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                        width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024, oh=oh)
+                self.assertAlmostEqual(t[0], 1536.0, places=3)
+                self.assertAlmostEqual(t[1], y, places=3)
+                self.assertAlmostEqual(t[2], z, places=6)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=0.0, ty=0.0, tz=-3 / 1024)[1][1], 0.0)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-5 / 1024)[1][1], -690.0)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeon_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024)[1][1], -690.0)
+        self.assertAlmostEqual(self.run_pane(title=b'MapMenu_00', index=82, name=b'N_MapIcon_00', kind=0,
+                                             width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024)[1][1], -810.0, places=3)
+
+    def test_options_backdrop_extends_scissor_symmetrically_and_anchors_bg_up(self):
+        for oh in (0, 1080, 1200, 1344, 1440):
+            extra = max(0.0, float(oh - 1080)) if oh else 0.0
+            with self.subTest(oh=oh):
+                sy, t, h = self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                         width=2200.0, height=2160.0, count=17, oh=oh)
+                self.assertEqual(sy, 1.0)
+                self.assertEqual(t[1], 0.0)
+                self.assertAlmostEqual(h, 2160.0 + 2.0 * extra, places=3)
+                # Idempotent on repeated frames with the expanded live height.
+                _, t2, h2 = self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                          width=2200.0, height=2160.0, live_height=h, count=17, oh=oh)
+                self.assertEqual((t2[1], h2), (0.0, h))
+                # Top-origin P_OptionBg_00 moves UP by extra so its top stays above the header at 4:3 while its bottom stays below -1080 - extra.
+                _, bg_t, bg_h = self.run_pane(title=b'SystemOption_00', index=5, name=b'P_OptionBg_00', kind=1,
+                                              width=2240.0, height=5000.0, ty=1240.0, tz=t[2], count=17, oh=oh)
+                self.assertAlmostEqual(bg_t[1], 1240.0 + extra, places=3)
+                self.assertEqual(bg_h, 5000.0)
+        # Wrong name or animated live width leaves S_Scissor_00 untouched.
+        self.assertEqual(self.run_pane(title=b'SystemOption_00', index=4, name=b'Other_00', kind=4,
+                                       width=2200.0, height=2160.0, count=17, oh=1440)[2], 2160.0)
+        self.assertEqual(self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                       width=2200.0, height=2160.0, live_width=2199.0, count=17, oh=1440)[2], 2160.0)
+
+
+@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
 class ProjectionFields(Arm64ScreenShape):
     def set_fovy(self, proj, fovy, aspect):
         # sead's setFovy and its inlined copies write the angle, sin, cos and tan of its half together

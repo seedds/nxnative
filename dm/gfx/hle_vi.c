@@ -146,12 +146,27 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
 HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE", "built-in panel identity; the host has no panel: all zero", Result, h_vi_PanelId, void *out) {
     memset(out, 0, 0x18); return RES_OK;
 }
-// Switch 2 BufferMaxResolution tiers. Handheld and an unknown docked display report 1080p; a known docked display gets the largest tier it holds.
+// Switch 2 BufferMaxResolution tiers. Handheld reports 1080p; docked takes DM_DISPLAY_RES (720, 1080, 1440 or 2160), else the largest tier the host display holds (1080p when unknown).
+#ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
+#endif
 static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-static uint32_t buf_max_res(int *w, int *h) {
+static int display_res_override(void) {   // DM_DISPLAY_RES's tier in k_buf_max_res; -1 for auto, unset or an unknown value
+    const char *e = getenv("DM_DISPLAY_RES");
+    if (!e || !*e || !strcmp(e, "auto")) return -1;
+    static const char *const k_names[4] = {"720", "1080", "1440", "2160"};
+    for (int i = 0; i < 4; i++) if (!strcmp(e, k_names[i])) return i;
+    static atomic_int bad;
+    if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_DISPLAY_RES=%s is not 720, 1080, 1440, 2160 or auto: using display size", e);
+    return -1;
+}
+static uint32_t buf_max_res(int *w, int *h, int *fixed) {
     *w = *h = 0;
-    if (dm_opmode() != 1 || !front_display_pixels(w, h)) return 1;
+    if (fixed) *fixed = 0;
+    if (dm_opmode() != 1) return 1;
+    int ov = display_res_override();
+    if (ov >= 0) { if (fixed) *fixed = 1; return (uint32_t)ov; }
+    if (!front_display_pixels(w, h)) return 1;
     if (*w < *h) { int t = *w; *w = *h; *h = t; }
     uint32_t r = 0;
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
@@ -162,11 +177,12 @@ static uint32_t buf_max_res(int *w, int *h) {
 // Star Fox sizes its docked window from the largest layer and clamps it to QueryDisplayBufferMaxResolution. Both replies use the same tier for Switch 2.
 HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default display and its largest layer", int, h_vi_ListDisp, void *out, int n) {
     if (n <= 0 || !out) return 0;
-    int w, h;
-    uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h) : 1;
+    int w, h, fixed = 0;
+    uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h, &fixed) : 1;
     uint8_t *p = out; memset(p, 0, 0x60); strcpy((char *)p, "Default");
     p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]}; memcpy(p + 0x48, lim, sizeof lim);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", k_buf_max_res[r][0], k_buf_max_res[r][1], fixed ? " (DM_DISPLAY_RES)" : "");
     return 1;
 }
 HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }
@@ -194,17 +210,33 @@ HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7Di
     if (on) *on = (uint8_t)hdr; if (fmt) *fmt = (uint32_t)hdr; if (peak) *peak = p; return RES_OK; }
 HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408), read when HDR is reported on", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
     (void)disp; if (nits) *nits = MTL_HDR_PAPER_WHITE; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: not supported (fixed refresh rate)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
-    (void)disp; if (on) *on = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: the host has no VRR", Result, h_vi_SetVrr, void *disp, unsigned on) {
-    (void)disp; (void)on; return RES_OK; }
+// VRR (DM_VRR=1 / auto / force; off by default): answered on the Mac when the window's screen is in a variable-refresh mode of at least 120 Hz (front_screen_variable_refresh && front_screen_max_fps >= 120),
+// docked too (the Switch 2 has VRR handheld only); never on iOS (untested). When supported, vi::SetLayerExtendedSwapInterval(layer, 1, fps) paces presentation in place of NVN's present interval (hle_nvn.c).
+#ifndef DM_TEST_VI_FRONT
+__attribute__((weak)) int nvn_vrr_available(void) { return 0; }   // hle_nvn.c; builds without NVN have no VRR
+__attribute__((weak)) void nvn_vrr_set(int fps) { (void)fps; }
+#endif
+HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: supported when DM_VRR is enabled on a >=120 Hz VRR Mac screen (or DM_VRR=force)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
+    (void)disp;
+    int v = nvn_vrr_available();
+    static atomic_int was = -1;
+    if (atomic_exchange(&was, v) != v) LOG("vi::QueryDisplayVrrSupported: %s", v ? "yes (DM_VRR)" : "no (fixed refresh rate)");
+    if (on) *on = (uint8_t)v;
+    return RES_OK; }
+HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: off clears the extended swap interval rate", Result, h_vi_SetVrr, void *disp, unsigned on) {
+    (void)disp; if (!(on & 0xff)) nvn_vrr_set(0);
+    return RES_OK; }
 // The largest display buffer (vi2 through the SDK, sdk+0x5e10c0, which the host does not serve: Result 0x272 and the output left as the game set it). BufferMaxResolution is
 // 0 1280x720, 1 1920x1080, 2 2560x1440, 3 3840x2160 (Fire Emblem Fortune's Weave's own table, main+0x1abc2c0 / +0x1abc050). Fire Emblem Fortune's Weave sets 0 first, so the failed call
 // told it 720p: it chose its 1280x720 DLSS network and rendered at 640x360, and the host scaled that to the window.
-HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: the Switch 2's screen handheld, the host display's docked",
+HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: the Switch 2's screen handheld, DM_DISPLAY_RES or the host display's docked",
           Result, h_vi_BufMaxRes, uint32_t *out, const void *disp) {
-    (void)disp; int w, h; uint32_t r = buf_max_res(&w, &h);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    (void)disp; int w, h, fixed = 0; uint32_t r = buf_max_res(&w, &h, &fixed);
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) {
+        if (fixed) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (docked, DM_DISPLAY_RES)", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+        else LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    }
     if (out) *out = r; return RES_OK;
 }
 // The SDK only accepts its own default display (SDK 20.5.3, sdk+0x55dbd0). Answer for the display OpenDefaultDisplay returns here,
@@ -216,11 +248,18 @@ HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7D
     if (out) *out = (uint32_t)nvn_vsync_hz();
     return RES_OK;
 }
-// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); without VRR the swap interval NVN sets stays in effect
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: needs VRR, which the host has not; NVN's swap interval stays", Result, h_vi_ExtSwap,
+// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR). Donkey Kong Bananza passes (1, fps) for 40 to 60 fps (main+0x2049a8, main+0x2038d0).
+// When VRR is supported that rate paces presentation (hle_nvn.c); otherwise, or with another first argument, NVN's swap interval stays in effect.
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces presentation while VRR is enabled", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
-    (void)layer; static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: no VRR on the host, the NVN swap interval stays", a, b); return RES_OK; }
-HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared", Result, h_vi_ExtSwapClear, void *layer) { (void)layer; return RES_OK; }
+    (void)layer;
+    int avail = nvn_vrr_available(), use = avail && a == 1 && b > 0 && b <= 120;
+    static atomic_int once;
+    if (!use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    nvn_vrr_set(use ? b : 0);
+    return RES_OK; }
+HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
+    (void)layer; nvn_vrr_set(0); return RES_OK; }
 // With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
 // the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
 // Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are

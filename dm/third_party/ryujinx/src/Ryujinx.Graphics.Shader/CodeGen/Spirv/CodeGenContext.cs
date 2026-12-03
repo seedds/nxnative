@@ -89,6 +89,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         public AstBlock CurrentBlock { get; private set; }
 
         public SpirvDelegates Delegates { get; }
+        public Instruction SparseStorageLookup { get; set; }
 
         public bool IsMainFunction { get; private set; }
         public bool MayHaveReturned { get; set; }

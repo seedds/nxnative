@@ -134,6 +134,101 @@ static void check_sdk_modules(void) {
     g_mod = NULL; g_nmod = 0;
 }
 
+static uint32_t insn_str_w(unsigned rt, unsigned rn, size_t off) {
+    return 0xB9000000u | ((uint32_t)(off / 4) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+static uint32_t insn_ldr_x(unsigned rt, unsigned rn, size_t off) {
+    return 0xF9400000u | ((uint32_t)(off / 8) << 10) | ((uint32_t)rn << 5) | (uint32_t)rt;
+}
+
+static void check_swkbd_workbuf_offset(void) {
+    static const char k_u16[] = "_ZN2nn5swkbd14SetInitialTextEPNS0_15ShowKeyboardArgEPKDs";
+    static const char k_u8[] = "_ZN2nn5swkbd18SetInitialTextUtf8EPNS0_15ShowKeyboardArgEPKc";
+    char names[1 + sizeof k_u16 + sizeof k_u8];
+    names[0] = '\0';
+    memcpy(names + 1, k_u16, sizeof k_u16);
+    memcpy(names + 1 + sizeof k_u16, k_u8, sizeof k_u8);
+    const uint32_t u16_name = 1, u8_name = 1 + (uint32_t)sizeof k_u16;
+
+    _Alignas(4) uint8_t img[0x200];
+    Elf64_Sym syms[3] = {0};
+    module_t sdk = {.name = "sdk", .base = img, .size = sizeof img, .text_end = sizeof img,
+                    .symtab = syms, .strtab = names, .nsym = 3};
+    g_mod = &sdk; g_nmod = 1;
+
+    // 1. Agreeing SetInitialText (x0) and SetInitialTextUtf8 (x20) across all real offsets and a future one (+0x560).
+    // Include SDK 3.5.3's +0x3c0 64-bit decoy load and SDK 7+'s repeated workBuf load.
+    const size_t offsets[] = {0x3e0, 0x400, 0x4d0, 0x518, 0x560};
+    for (size_t i = 0; i < sizeof offsets / sizeof *offsets; i++) {
+        memset(img, 0, sizeof img);
+        uint32_t fn16[6] = {
+            insn_str_w(8, 0, 0x3c4), insn_str_w(9, 0, 0x3c0),
+            insn_ldr_x(10, 0, 0x3c0),             // < 0x3c8 decoy (SDK 3.5.3)
+            insn_ldr_x(10, 0, offsets[i]),        // workBuf load #1
+            insn_ldr_x(11, 0, offsets[i]),        // repeated workBuf load #2
+            0xD65F03C0u,                          // ret
+        };
+        uint32_t fn8[5] = {
+            insn_str_w(8, 20, 0x3c4), insn_str_w(9, 20, 0x3c0),
+            insn_ldr_x(8, 31, 0x518),             // sp load must be ignored
+            insn_ldr_x(9, 20, offsets[i]),
+            0xD65F03C0u,
+        };
+        memcpy(img + 0x00, fn16, sizeof fn16);
+        memcpy(img + 0x80, fn8, sizeof fn8);
+        syms[1] = (Elf64_Sym){.st_name = u16_name, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x00, .st_size = sizeof fn16};
+        syms[2] = (Elf64_Sym){.st_name = u8_name,  .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x80, .st_size = sizeof fn8};
+        assert(dm_sdk_swkbd_workbuf_offset() == offsets[i]);
+    }
+
+    // 2. Single symbol exported (SetInitialText alone, then SetInitialTextUtf8 alone) succeeds.
+    sdk.nsym = 2;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0x560);
+    syms[1] = syms[2];
+    assert(dm_sdk_swkbd_workbuf_offset() == 0x560);
+
+    // 3. Disagreement between SetInitialText and SetInitialTextUtf8 fails closed (0).
+    sdk.nsym = 3;
+    uint32_t fn16_4d0[4] = {insn_str_w(8, 0, 0x3c4), insn_str_w(9, 0, 0x3c0), insn_ldr_x(10, 0, 0x4d0), 0xD65F03C0u};
+    uint32_t fn8_518[4]  = {insn_str_w(8, 20, 0x3c4), insn_str_w(9, 20, 0x3c0), insn_ldr_x(10, 20, 0x518), 0xD65F03C0u};
+    memcpy(img + 0x00, fn16_4d0, sizeof fn16_4d0);
+    memcpy(img + 0x80, fn8_518, sizeof fn8_518);
+    syms[1] = (Elf64_Sym){.st_name = u16_name, .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x00, .st_size = sizeof fn16_4d0};
+    syms[2] = (Elf64_Sym){.st_name = u8_name,  .st_info = STB_GLOBAL << 4, .st_shndx = 1, .st_value = 0x80, .st_size = sizeof fn8_518};
+    assert(dm_sdk_swkbd_workbuf_offset() == 0);
+
+    // 4. Ambiguous loads (>= 0x3c8 with two different offsets) in one function fail closed.
+    uint32_t fn_ambig[5] = {insn_str_w(8, 0, 0x3c4), insn_str_w(9, 0, 0x3c0), insn_ldr_x(10, 0, 0x518), insn_ldr_x(11, 0, 0x520), 0xD65F03C0u};
+    memcpy(img + 0x00, fn_ambig, sizeof fn_ambig);
+    syms[1].st_size = sizeof fn_ambig; sdk.nsym = 2;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0);
+
+    // 5. Missing +0x3c0 store or mismatched base register fails closed.
+    uint32_t fn_badreg[4] = {insn_str_w(8, 0, 0x3c4), insn_str_w(9, 1, 0x3c0), insn_ldr_x(10, 0, 0x518), 0xD65F03C0u};
+    memcpy(img + 0x00, fn_badreg, sizeof fn_badreg);
+    syms[1].st_size = sizeof fn_badreg;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0);
+
+    // 6. Out-of-bounds or unaligned symbol fails closed.
+    memcpy(img + 0x00, fn16_4d0, sizeof fn16_4d0);
+    syms[1].st_size = sizeof fn16_4d0;
+    syms[1].st_value = sizeof img - 4;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0);
+    syms[1].st_value = 2;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0);
+
+    // 7. Falls through from an sdk without swkbd symbols to subsdk0 that exports them.
+    syms[1].st_value = 0;
+    module_t mods[2] = {
+        {.name = "sdk"},
+        {.name = "subsdk0", .base = img, .size = sizeof img, .text_end = sizeof img, .symtab = syms, .strtab = names, .nsym = 2},
+    };
+    g_mod = mods; g_nmod = 2;
+    assert(dm_sdk_swkbd_workbuf_offset() == 0x4d0);
+
+    g_mod = NULL; g_nmod = 0;
+}
+
 static int run_check_tables_capture(char *buf, size_t cap) {
     fflush(stderr);
     int pfd[2];
@@ -270,7 +365,9 @@ int main(void) {
     reset_sections();
     check_language_bindings();
     check_sdk_modules();
+    check_swkbd_workbuf_offset();
     check_tables_selfcheck();
+    puts("swkbd work-buffer locator: decodes SDK 1/3-5/6-16/18+/future offsets and fails closed on mismatch/ambiguity/bounds: OK");
     puts("Build-time table self-check: valid table accepted; empty, duplicate, bad alias, malformed and misaligned rejected: OK");
     puts("Language list and count: verified SDK exports and paired host fallback: OK");
     puts("Guest aliases: bound to the loaded definition over the module's own, orphan left as bound, alias to a taken-over name rejected: OK");

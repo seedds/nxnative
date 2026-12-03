@@ -247,6 +247,12 @@ int main(void) { @autoreleasepool {
     CHECK(conc_ok, "concurrent own_prog_record across threads preserves exact immutable descriptors");
     free(conc);
 
+    // Padding in a guest program is irrelevant to descriptor identity.
+    prog_t empty = {.magic = MAGIC('P', 'R', 'O', 'G')}, padded = empty;
+    size_t padding = offsetof(prog_t, depth) + sizeof padded.depth;
+    memset((unsigned char *)&padded + padding, 0xa5, offsetof(prog_t, sd) - padding);
+    CHECK(own_prog_record(&empty) == own_prog_record(&padded), "empty program descriptors ignore guest padding");
+
     h_nvnCommandBufferFinalize(&cb);
     printf("t_prog_bind_identity: %d checks, %d failed\n", checks, failed);
     return failed != 0;

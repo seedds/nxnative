@@ -62,7 +62,7 @@ extern pthread_mutex_t g_smu;
 enum { NGHOST = 512,             // ghost entries kept once idle
        GHOST_IDLE = 16,          // frames without a use that make a ghost entry idle (frames: a game makes many submissions a frame, Ocarina of Time about 25)
        GHOST_IDLE_SUBS = 1024,   // or submissions without one, so a stretch with no present (the frame stands still) does not keep every entry
-       GHOST_TRIM = 32 };        // idle entries evicted at most per commit (each one a note: under SER_NOTES)
+       GHOST_TRIM = 32 };        // idle entries evicted at most per commit (each one a note: well under SER_LOG)
 
 // ---- What the replay layer calls
 
@@ -91,6 +91,8 @@ id own_alias_publish(uint64_t serial, const alias_key *k, id o);        // regis
                                                                         // live entry or a pin holds them or a lookup found them lately), goes in under k and is published under serial.
                                                                         // → what serial resolves to now: o, or the texture another thread registered under k first (o is then the caller's to retire)
 id own_alias_peek(const alias_key *k);                                  // k's shared texture (not marked looked up)
+int own_alias_has_any(const alias_key *k, const uint8_t *twins);        // whether k or any of its sRGB/linear twin formats (up to 4, zero-terminated) has a shared texture
+int own_alias_overlaps(const alias_key *k);                             // whether another description in the sharing table overlaps k's byte range in k->pool (uses g_alias_cells)
 // sRGB / linear views of a shared texture (tex_mtl_'s twins). A view is valid while its parent is in the sharing table or it or its parent is pinned; each decision is taken in the
 // same hold of g_smu as the entry it changes (docs/reference/nvn-objects.md, A finalized twin view left in the ghost ring)
 int own_view_put(uint64_t k, const alias_key *pk, id<MTLTexture> view);   // tex_put of the view only while its parent is pk's shared texture (pk marked looked up): 1 published, 0 nothing changed
@@ -142,12 +144,10 @@ int own_tex_end_locked(tex_t *t);   // a finalize: -1 when t is a copy and the o
 void own_prog_pin(uint64_t serial);
 
 // The change generation. g_ser_gen is read directly (an atomic load on the hot paths); only the owner's functions change it
-enum { SER_NOTES = 64,     // notes kept between two takes
-       SER_LOG = 4096 };   // notes kept by generation: a cache further behind rebuilds whole
+enum { SER_LOG = 4096 };   // notes kept by generation: a cache further behind rebuilds whole
 extern _Atomic uint64_t g_ser_gen;
 void own_note(uint64_t serial);                                  // what serial stands for changed (the replay layer: a packaged texture's upload replaced); +1
 void own_epoch(void);                                            // a change no one serial names (an upload lost); +1
-unsigned own_notes_take(uint64_t out[SER_NOTES], uint64_t *gen); // the serials noted since the last take (SER_NOTES of them at most: then as many as were noted), and the generation they reach
 int own_note_at(uint64_t gen, uint64_t *serial);                 // the serial noted at generation gen (0 for a change that touches no one serial's texture, a takeover): 1; 0 when that
                                                                  // change made no note (own_epoch) or the log has been overwritten since: the reader rebuilds whole
 

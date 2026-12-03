@@ -494,6 +494,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 _sbSlotBounded |= 1u << slot;
                 Properties.AddBoundedStorageBuffer(setAndBinding.Binding, slot);
+                // NVN's storage slots carry the size needed to build a per-binding page table. Other pointers have no size.
+                if (sbCbSlot == 0)
+                {
+                    Properties.SparseStorageBuffers.Add(setAndBinding.Binding);
+                }
                 Properties.StorageLengthsBinding = GetStorageLengthsBinding();
             }
 
@@ -501,7 +506,7 @@ namespace Ryujinx.Graphics.Shader.Translation
             return true;
         }
 
-        // nxnative: the length table, bank Constants.NxStorageLengthsBank: two u32 a storage buffer slot, in uint4 data[16]. Declared with the first bounded storage buffer
+        // nxnative: bank 27 holds the contiguous bounds followed by one uint4 of sparse page metadata per storage slot (dmsh_abi.h).
         private int GetStorageLengthsBinding()
         {
             int slot = Constants.NxStorageLengthsBank;
@@ -514,7 +519,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                 StructureType type = new(new[]
                 {
-                    new StructureField(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "data", Constants.NxStorageLengthSlots * 2 / 4),
+                    new StructureField(AggregateType.Array | AggregateType.Vector4 | AggregateType.U32, "data", Constants.NxStorageLengthSlots * 6 / 4),
                 });
 
                 Properties.AddOrUpdateConstantBuffer(new(BufferLayout.Std140, setAndBinding.SetIndex, setAndBinding.Binding, $"{_stagePrefix}_c{slot.ToString(CultureInfo.InvariantCulture)}", type));

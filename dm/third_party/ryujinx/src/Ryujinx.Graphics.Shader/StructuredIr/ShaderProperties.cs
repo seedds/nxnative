@@ -47,6 +47,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
         // of the table (Constants.NxStorageLengthsBank), -1 when the shader has none
         private readonly Dictionary<int, int> _boundedStorageBuffers = new();
         public IReadOnlyDictionary<int, int> BoundedStorageBuffers => _boundedStorageBuffers;
+        public HashSet<int> SparseStorageBuffers { get; } = new();
         public int StorageLengthsBinding { get; set; } = -1;
 
         public void AddBoundedStorageBuffer(int binding, int lengthIndex)

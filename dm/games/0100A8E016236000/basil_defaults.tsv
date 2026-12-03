@@ -1,0 +1,7 @@
+# Archive, unit, SHA-256 of the compiled unit in 1.0.0 and 1.0.0a.
+basil/ScnCommon.bin	Scn.Step.PerformanceCtrl	5aa03655d8ce9d7b47fd4bf48169f409a08dab60fd2cfa15def3e30326e216ab
+# Unit offset, original word, replacement word (little-endian).
+# ResetCurrentMode loads CfrDrop60 (constant +0xc) for the default assignment.
+0x158	0b010400	0b010c00
+# ResetVfr's SetTargetFps argument is the only use of this local 30.
+0x3c	1e000000	3c000000

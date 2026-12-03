@@ -23,7 +23,7 @@
 // frame for two, so a shorter time showed some frames for one (30.4 fps); 30 writes the game's own 33.333 ms
 // Also: a frame time in ticks as a uint32 (scale / frame rate: 19,200,000 for the Switch's 19.2 MHz system tick), a frame step in seconds as a float (1 / frame rate), and a mode
 // switch an engine reads before it takes those fields at all (written 1 at any target)
-enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32 };
+enum { FPS_F32, VSYNCS_I32, MS_F32, FPS_I32, TICKS_U32, SECS_F32, MODE_U32, FPS_F64, VSYNCS_DEFAULT2_I32, SINGLE_VBLANK_SECS_F32, VSYNCS_U8 };
 #define MS_MARGIN 0.5f
 static float ms_want(int fps) { return 1000.0f / (float)fps - (fps == 60 ? MS_MARGIN : 0); }
 typedef struct { const char *build, *what; uint64_t ptr_off; uint32_t field; uint8_t kind, copies; uint32_t scale; uint32_t flag; } lock_t;   // flag: byte offset << 8 | bit mask the object must have set for the write (0: none)
@@ -235,11 +235,19 @@ static void fb_tick(int target, const char *src) {
     }
 }
 
-// The rewriter found either the integer rate the game steps by or RE Engine's
-// floating-point MaxFps. RE Engine keeps its separate base rate as a time unit.
+// The rewriter supplies a period, a live interval in vblanks, or a rate in fps.
 static int target_row(const module_t *m, lock_t *out) {
+    if (m->liquid_render_period) {
+        *out = (lock_t){ "", "Liquid Engine render period", 0, (uint32_t)m->liquid_render_period, MS_F32, 1 };
+        return 1;
+    }
+    uint64_t interval = m->fps_interval_u8;
+    if (interval && interval >= m->data_off && interval < m->guest_size && interval <= UINT32_MAX) {
+        *out = (lock_t){ "", "native frame interval", 0, (uint32_t)interval, VSYNCS_U8, 1 };
+        return 1;
+    }
     if (!m->fps_target_ptr) return 0;
-    *out = (lock_t){ "", m->fps_target_f32 ? "RE Engine MaxFps" : "target frame rate", m->fps_target_ptr, m->fps_target_field,
+    *out = (lock_t){ "", "target frame rate", m->fps_target_ptr, m->fps_target_field,
         m->fps_target_f32 ? FPS_F32 : FPS_I32, 1, 0 };
     return 1;
 }
@@ -275,15 +283,55 @@ static void unity_vsync_tick(int target, const char *src) {
     uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
     if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
 }
+// L.A. Noire advances two NTSC ticks per update. Its render-debt check can
+// skip a render to catch up after a late frame. At 30 use the stock clock and
+// render policy. The rewriter only publishes the pair after checking its readers.
+static struct { uint8_t *base; uint64_t clock, skip; uint32_t field; } lanoire;
+static void lanoire_tick(int target, const char *src) {
+    if (target != 60) return;
+    uint64_t obj;
+    if (!rd((uint64_t)(uintptr_t)(lanoire.base + lanoire.clock), &obj, sizeof obj) || !obj) return;
+
+    float hz, want = (float)(120.0 / 1.001);
+    uint8_t skip;
+    uint64_t rate = obj + lanoire.field, flag = (uint64_t)(uintptr_t)(lanoire.base + lanoire.skip);
+    if (!rd(rate, &hz, sizeof hz) || !(hz >= 50.0f && hz <= 120.0f) || !rd(flag, &skip, sizeof skip) || skip > 1) return;
+    if (hz != want) {
+        uint32_t bits, *p = (uint32_t *)(uintptr_t)rate;
+        memcpy(&bits, &want, sizeof bits);
+        dm_guest_write_prepare(p, sizeof *p);
+        __atomic_store_n(p, bits, __ATOMIC_RELAXED);
+    }
+    if (!skip) {
+        uint8_t *p = (uint8_t *)(uintptr_t)flag;
+        dm_guest_write_prepare(p, sizeof *p);
+        __atomic_store_n(p, 1, __ATOMIC_RELAXED);
+    }
+    static int nlog;
+    if ((hz != want || !skip) && nlog < 8) {
+        nlog++;
+        LOG("main: L.A. Noire clock %.3f → %.3f ticks/s, render skip enabled (%s)", hz, want, src);
+    }
+}
+
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
+static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         if (g_mod[i].native_fps_blocked) { LOG("[RED] main: native frame target disabled: a required timing correction did not match"); continue; }
         for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
         for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) { rows[nrow++] = &k_locks[k]; base = g_mod[i].base; }
-        if (target_row(&g_mod[i], &target_lock)) { rows[nrow++] = &target_lock; base = g_mod[i].base; }
+        const module_t *m = &g_mod[i];
+        if (m->fps_startup_interval) startup_interval = m->base[m->fps_startup_interval];
+        if (m->lanoire_render_skip) {
+            if (m->fps_target_f32 && m->fps_target_ptr && m->guest_size >= 8 &&
+                m->fps_target_ptr >= m->data_off && m->fps_target_ptr <= m->guest_size - 8 &&
+                m->lanoire_render_skip >= m->data_off && m->lanoire_render_skip < m->guest_size) {
+                lanoire.base = m->base; lanoire.clock = m->fps_target_ptr;
+                lanoire.field = m->fps_target_field; lanoire.skip = m->lanoire_render_skip;
+            }
+        } else if (target_row(m, &target_lock)) { rows[nrow++] = &target_lock; base = m->base; }
         if (g_mod[i].monolith_interval) {
             monolith_lock = (lock_t){ "", "Monolith frame interval", 0, (uint32_t)g_mod[i].monolith_interval, VSYNCS_DEFAULT2_I32, 1, 0 };
             rows[nrow++] = &monolith_lock; base = g_mod[i].base;
@@ -298,7 +346,8 @@ static void lock_find(void) {
         if (g_mod[i].unity_nvn_count && g_mod[i].unity_nvn_period) {
             // The NVN device caches both values in SetVSyncCount. The main thread uses the period to wait for the next vblank.
             unity_nvn[0] = (lock_t){ "", "Unity NVN vSyncCount", 0, g_mod[i].unity_nvn_count, VSYNCS_I32, 1, 0 };
-            unity_nvn[1] = (lock_t){ "", "Unity NVN vblank wait", 0, g_mod[i].unity_nvn_period, SECS_F32, 1, 0 };
+            unity_nvn[1] = (lock_t){ "", "Unity NVN vblank wait", 0, g_mod[i].unity_nvn_period,
+                                    g_mod[i].unity_nvn_single_vblank ? SINGLE_VBLANK_SECS_F32 : SECS_F32, 1, 0 };
             rows[nrow++] = &unity_nvn[0]; rows[nrow++] = &unity_nvn[1]; base = g_mod[i].base;
         }
         if (g_mod[i].unity_qs_ptr && g_mod[i].unity_qs_size) {
@@ -312,11 +361,10 @@ static void lock_find(void) {
         rows[nrow++] = &fb_reg_lock; base = fb.base;
     }
 }
-// Whether the host writes fps_target into an engine limiter of this main (a row for its build, NieR's frame interval, a target frame rate found by its readers, Unreal's variables or
-// Frostbite's simulation rate, found by name).
+// Whether fps_target reaches this main's own timing, through its startup interval or a live engine limiter.
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
-int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base; }
+int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || lanoire.base || startup_interval; }
 int nvn_fps_high_now(void);   // hle_nvn.c
 void dm_fps_lock_tick(void) {
     dynamic_resolution_tick();   // separate from the FPS cap
@@ -324,13 +372,13 @@ void dm_fps_lock_tick(void) {
     if (state == -1) return;
     if (state == -2) {
         state = -1; pthread_once(&g_found, lock_find);
-        if (!nrow && !nier && !fb.n && !uq.base && !ue_missing) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !ue_missing) return;
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET; src = e ? "DM_FPS_TARGET" : "game profile fps_target";
         if (t != 0 && t != 30 && t != 60 && t != 120) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30, 60 or 120; leaving the game's frame limit", e); t = 0; }
         if (t == 120 && DM_GAME_FPS_MAX < 120) { LOG("[RED] DM_FPS_TARGET=120: this game's speed at 120 fps is not checked (profile fps_max); running at 60"); t = 60; }
         high = t == 120;
         if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
-        if (!nrow && !nier && !fb.n && !uq.base) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base) return;
         if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", rows[r]->what, src); if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
                   if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src); return; }
         target = t; state = 0;
@@ -360,10 +408,20 @@ void dm_fps_lock_tick(void) {
     }
     if (fb.n) fb_tick(target, src);
     if (uq.base) unity_vsync_tick(target, src);
+    if (lanoire.base) lanoire_tick(target, src);
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet
         if (L->flag) { uint8_t b; if (!rd(obj + (L->flag >> 8), &b, 1) || !(b & (L->flag & 0xff))) continue; }   // the object's flag is off (Unreal: no fixed frame rate in use)
+        if (L->kind == VSYNCS_U8) {
+            uint64_t a = obj + L->field;
+            uint8_t cur, want = target >= 60 ? 1 : 2;
+            if (!rd(a, &cur, sizeof cur) || cur == want || (cur != 1 && cur != 2)) continue;
+            uint8_t *p = (uint8_t *)(uintptr_t)a;
+            dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
+            if (nlog[r] < 8) { nlog[r]++; LOG("main: %s %u → %u vsyncs (%d fps; %s)", L->what, cur, want, target, src); }
+            continue;
+        }
         if (L->kind == FPS_F64) {
             for (int c = 0; c < L->copies; c++) {
                 uint64_t a = obj + L->field + 8 * (uint64_t)c; double cur, want = target;
@@ -382,8 +440,11 @@ void dm_fps_lock_tick(void) {
                 int ms = L->kind == MS_F32; float f, w = ms ? ms_want(target) : (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(ms ? f >= 8 && f <= 100 : f >= 10 && f <= 120)) continue;   // already set, or not set yet (RE Engine: 6000 at boot; Unreal: 0 = no limit until the config sets it)
                 snprintf(was, sizeof was, ms ? "%.3f ms" : "%g", f);
-            } else if (L->kind == SECS_F32) {
-                float f, w = 1.0f / (float)target; memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
+            } else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+                // A verified fresh-stamp wait already waits once. At one vblank
+                // per frame, the elapsed-time test can only reject an early wake.
+                float f, w = L->kind == SINGLE_VBLANK_SECS_F32 && target >= 60 ? 0.0f : 1.0f / (float)target;
+                memcpy(&f, &cur, sizeof f); memcpy(&want, &w, sizeof want);
                 if (cur == want || !(f >= 1.0f / 120 && f <= 0.1f)) continue;   // not set yet (0 before the game's first frame)
                 snprintf(was, sizeof was, "%.5f s", f);
             } else if (L->kind == TICKS_U32) {
@@ -405,7 +466,11 @@ void dm_fps_lock_tick(void) {
             dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
             if (nlog[r] < 8) { nlog[r]++; char now[24];
                 if (L->kind == MS_F32) snprintf(now, sizeof now, "%.3f ms (%d fps)", ms_want(target), target);
-                else if (L->kind == SECS_F32) snprintf(now, sizeof now, "%.5f s (%d fps)", 1.0 / target, target);
+                else if (L->kind == SECS_F32 || L->kind == SINGLE_VBLANK_SECS_F32) {
+                    float secs; memcpy(&secs, &want, sizeof secs);
+                    if (secs == 0) snprintf(now, sizeof now, "one vblank (%d fps)", target);
+                    else snprintf(now, sizeof now, "%.5f s (%d fps)", secs, target);
+                }
                 else if (L->kind == TICKS_U32) snprintf(now, sizeof now, "%u (%d fps)", want, target);
                 else if (L->kind == MODE_U32) snprintf(now, sizeof now, "1 (%d fps)", target);
                 else snprintf(now, sizeof now, "%u%s", L->kind == FPS_F32 ? (unsigned)target : want, L->kind == FPS_F32 || L->kind == FPS_I32 ? " fps" : " vsyncs");

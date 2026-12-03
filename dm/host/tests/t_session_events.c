@@ -100,7 +100,7 @@ static void child_sigsegv_locked_stderr(const char *path, const char *dir) {
     pthread_t th;
     pthread_create(&th, NULL, hold_stderr, NULL);
     usleep(20000);
-    *(volatile int *)0 = 1;
+    raise(SIGSEGV);
 }
 
 // 5. Pre-start SIGABRT emits standalone crash with metadata (no start line).

@@ -225,12 +225,11 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
     return variable_offsets(t, stage)
 
 # All GLSL texture functions taking a texel offset: {name: {arg_count: offset_arg_index}}.
-# texelFetchOffset takes 4 args normally (s, P, lod, offset) and 3 on desktop sampler2DRect (s, P, offset).
 OFFSET_ARGS = {
     'textureOffset': {3: 2, 4: 2},
     'textureLodOffset': {4: 3},
     'textureGradOffset': {5: 4},
-    'texelFetchOffset': {3: 2, 4: 3},
+    'texelFetchOffset': {4: 3},
     'textureProjOffset': {3: 2, 4: 2},
     'textureProjLodOffset': {4: 3},
     'textureProjGradOffset': {5: 4},
@@ -286,7 +285,7 @@ def const_names(decls):
 
 def offset_helpers(used, stage, desktop, prefix):
     """Generate overloaded GLSL helper functions for the offset families in `used`. Letting glslang resolve overloads covers every sampler declaration shape (arrays, structs,
-    comma lists, parameters), projective vec3/vec4 variants, desktop 1D/Rect samplers, and single-evaluation of P/lod/offset without regex type inference."""
+    comma lists, parameters), projective vec3/vec4 variants, desktop 1D samplers, and single-evaluation of P/lod/offset without regex type inference."""
     lines = []
     def add(sig, body): lines.append(f'{sig} {{ return {body}; }}')
     tri = (('', 'vec4'), ('i', 'ivec4'), ('u', 'uvec4'))
@@ -311,7 +310,7 @@ def offset_helpers(used, stage, desktop, prefix):
         ('sampler2DArrayShadow', 'float', 'vec4', 'ivec2', 'vec2', None,
          lambda sz: f'vec4(p.xy + vec2(o) / vec2({sz}.xy), p.zw)', None, (), False, False, 'ivec3(1)'),
     ]
-    if desktop:
+    if desktop:   # Vulkan SPIR-V excludes rectangle samplers, including in unused overloads (enforced by glslang 16.7)
         for sp, rt in tri:
             specs += [
                 (f'{sp}sampler1D', rt, 'float', 'int', 'float', 'int',
@@ -320,10 +319,6 @@ def offset_helpers(used, stage, desktop, prefix):
                   ('vec4', lambda sz: f'p.x / p.w + float(o) / float({sz})')), True, True, '1'),
                 (f'{sp}sampler1DArray', rt, 'vec2', 'int', 'float', 'ivec2',
                  lambda sz: f'vec2(p.x + float(o) / float({sz}.x), p.y)', 'p + ivec2(o, 0)', (), True, True, 'ivec2(1)'),
-                (f'{sp}sampler2DRect', rt, 'vec2', 'ivec2', 'vec2', 'ivec2',
-                 lambda _sz: 'p + vec2(o)', 'p + o',
-                 (('vec3', lambda _sz: 'p.xy / p.z + vec2(o)'),
-                  ('vec4', lambda _sz: 'p.xy / p.w + vec2(o)')), False, False, None),
             ]
         specs += [
             ('sampler1DShadow', 'float', 'vec3', 'int', 'float', None,
@@ -331,13 +326,10 @@ def offset_helpers(used, stage, desktop, prefix):
              (('vec4', lambda sz: f'vec3(p.x / p.w + float(o) / float({sz}), p.y / p.w, p.z / p.w)'),), True, True, '1'),
             ('sampler1DArrayShadow', 'float', 'vec3', 'int', 'float', None,
              lambda sz: f'vec3(p.x + float(o) / float({sz}.x), p.yz)', None, (), True, True, 'ivec2(1)'),
-            ('sampler2DRectShadow', 'float', 'vec3', 'ivec2', 'vec2', None,
-             lambda _sz: 'vec3(p.xy + vec2(o), p.z)', None,
-             (('vec4', lambda _sz: 'vec3(p.xy / p.w + vec2(o), p.z / p.w)'),), False, False, None),
         ]
     for sam, rt, pt, ot, gt, ft, coord, fexpr, projs, has_lod, has_bias, lod_one in specs:
         sz0 = 'textureSize(s, 0)'
-        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})' if lod_one else sz0
+        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})'
         if 'textureOffset' in used:
             add(f'highp {rt} {prefix}textureOffset(highp {sam} s, highp {pt} p, highp {ot} o)', f'texture(s, {coord(sz0)})')
             if stage == 'frag' and has_bias:
@@ -347,10 +339,7 @@ def offset_helpers(used, stage, desktop, prefix):
         if 'textureGradOffset' in used:
             add(f'highp {rt} {prefix}textureGradOffset(highp {sam} s, highp {pt} p, highp {gt} dx, highp {gt} dy, highp {ot} o)', f'textureGrad(s, {coord(sz0)}, dx, dy)')
         if 'texelFetchOffset' in used and ft is not None:
-            if '2DRect' in sam:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp {ot} o)', f'texelFetch(s, {fexpr})')
-            else:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
+            add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
         for ppt, pcoord in projs:
             if 'textureProjOffset' in used:
                 add(f'highp {rt} {prefix}textureProjOffset(highp {sam} s, highp {ppt} p, highp {ot} o)', f'texture(s, {pcoord(sz0)})')

@@ -73,6 +73,16 @@ static CHHapticPattern *simple_pattern(dm_haptic_level level, NSError **error) {
 // low band at 0.1-0.4 all race long: 0.45 leaves crashes and drifts). The mapping stays linear by default: the opposite need, low levels that
 // rotating motors do not render at all (Breath of the Wild's charged attack on an Xbox controller), is open (docs/reference/services.md)
 static float rumble_min;
+// DM_RUMBLE_GAIN (0 to RUMBLE_GAIN_MAX, default 1) scales the game's amplitudes before each route clamps to [0, 1] (controller_level or
+// dm_haptics_level). A game written for the Switch 2's actuators authors quiet, short effects: Ocarina of Time's hits and swings are 0.02-0.07 over
+// about 60 ms and its charged spin attack 0.23, which a genuine Switch Pro Controller on its rumble report renders 2-3 times too weak at 3 and right
+// at 12 (issue #2148). 16 leaves a third more than that for weaker controllers or quieter games. dm/games/settings.tsv's slider stops at the same value (test_launcher_settings)
+#define RUMBLE_GAIN_MAX 16.0f
+static float rumble_gain(const char *e, float current) {
+    if (!e) return current;
+    float v = strtof(e, NULL);
+    return isfinite(v) ? fmaxf(0, fminf(RUMBLE_GAIN_MAX, v)) : current;
+}
 static float controller_level(float x) {
     x = isfinite(x) ? fmaxf(0, fminf(1, x)) : 0;
     return x <= rumble_min ? 0 : (x - rumble_min) / (1 - rumble_min);
@@ -914,9 +924,8 @@ void dm_haptics_apple_init(void) {
     dispatch_once(&once, ^{
         queue = dispatch_queue_create("dm.rumble", DISPATCH_QUEUE_SERIAL);
         dispatch_queue_set_specific(queue, &queue, &queue, NULL);
-        const char *e = getenv("DM_RUMBLE_GAIN");
-        if (e) { float v = strtof(e, NULL); if (isfinite(v)) gain = fmaxf(0, fminf(3, v)); }
-        e = getenv("DM_RUMBLE_MIN");
+        gain = rumble_gain(getenv("DM_RUMBLE_GAIN"), gain);
+        const char *e = getenv("DM_RUMBLE_MIN");
         if (e) { float v = strtof(e, NULL); if (isfinite(v)) rumble_min = fmaxf(0, fminf(0.9f, v)); }
         e = getenv("DM_RUMBLE");
         dm_haptics_init(apply, !e || atoi(e) != 0);

@@ -2,12 +2,18 @@
 // frame the present queue handed on with a present tick (one the Mac dropped too: a Switch shows every frame it is handed), 1 for one still queued, the frame numbers of GetLatestFrameNumber.
 // Unreal's RHI takes the first status-2 entry as its latest flip (Minecraft Dungeons II main+0x142b0b0), so the newest shown frame has to come first. Without a Metal presented time,
 // a frame with a pacer grid is shown at the vsync a display would give it (the first grid tick at or after its present and its GPU work's end, latched once reached), not first-seen time.
-// Also nn::vi::QueryDisplayHdrStatus and QueryDisplayHdrPaperWhite from the present's answer
+// Also nn::vi::QueryDisplayHdrStatus, QueryDisplayHdrPaperWhite, QueryDisplayBufferMaxResolution and ListDisplays (including DM_DISPLAY_RES)
+#define DM_TEST_VI_FRONT
+int front_display_pixels(int *w, int *h);
+int nvn_vrr_available(void);
+void nvn_vrr_set(int fps);
 #include "../../gfx/hle_vi.c"
 #include <assert.h>
 
 static uint64_t g_count, g_in, g_done, g_gns = 5000000000ull, g_hns = 9000000000ull;
-static int g_vsync_hz = 60;
+static int g_vsync_hz = 60, g_ounce = 0, g_opmode = 0, g_disp_w = 0, g_disp_h = 0, g_vrr_avail = 0, g_vrr_rate = -1;
+int nvn_vrr_available(void) { return g_vrr_avail; }
+void nvn_vrr_set(int fps) { g_vrr_rate = fps; }
 static double g_pt[64];   // presented time per ticket (seconds on the now_ns clock), 0 not yet, -1 dropped
 static int g_gd[64]; static uint64_t g_gde[64];   // mtl_gpu_done per GPU frame: state (-1 no record, 0 running, 1 done) and end time
 uint64_t dm_nvn_frame_count(void) { return g_count; }
@@ -20,9 +26,13 @@ int mtl_hdr_vi(uint16_t *peak) { *peak = g_hdr_on ? g_hdr_peak : 0; return g_hdr
 int mtl_hdr_requested(void) { return g_hdr_req; }
 uint64_t guest_ns(void) { return g_gns; }
 uint64_t now_ns(void) { return g_hns; }
-int dm_sdk_ounce(void) { return 0; }
-int dm_opmode(void) { return 0; }
+int dm_sdk_ounce(void) { return g_ounce; }
+int dm_opmode(void) { return g_opmode; }
 int nvn_vsync_hz(void) { return g_vsync_hz; }
+int front_display_pixels(int *w, int *h) {
+    if (g_disp_w <= 0 || g_disp_h <= 0) return 0;
+    *w = g_disp_w; *h = g_disp_h; return 1;
+}
 
 static void present(void) { g_in++; g_count++; dm_vi_frame_queued(g_count, 0, 0, 0); dm_vi_frame_ticket(g_count, g_in); }   // no pacer grid (DM_DETCLOCK, display-link follow, unpaced): first-seen stays
 static uint64_t g_at, g_grid;   // the present time and the pacer grid a paced present is queued with
@@ -142,5 +152,84 @@ int main(void) {
     assert(h_vi_HdrStatus(NULL, NULL, NULL, NULL) == RES_OK);   // null outputs are skipped
     assert(h_vi_PaperWhite(&white, NULL) == RES_OK && white == 203);
     puts("vi HDR status: SDR by default; format 1, on and the peak for Game's HDR on an EDR screen; paper white 203 nits");
+
+    // QueryDisplayBufferMaxResolution and ListDisplays: Switch 2 tiers and DM_DISPLAY_RES override
+    uint32_t tier = 99; uint8_t dinfo[0x60]; uint64_t lim[3];
+    unsetenv("DM_DISPLAY_RES");
+    g_opmode = 0; g_ounce = 1; g_disp_w = 3840; g_disp_h = 2160;
+    assert(h_vi_BufMaxRes(&tier, display) == RES_OK && tier == 1);   // handheld: 1080p regardless of host display
+    assert(h_vi_ListDisp(dinfo, 1) == 1); memcpy(lim, dinfo + 0x48, sizeof lim);
+    assert(lim[1] == 1920 && lim[2] == 1080);
+    setenv("DM_DISPLAY_RES", "720", 1);
+    assert(h_vi_BufMaxRes(&tier, display) == RES_OK && tier == 1);   // handheld ignores DM_DISPLAY_RES
+    unsetenv("DM_DISPLAY_RES");
+
+    g_opmode = 1;
+    struct { int dw, dh; uint32_t want; uint64_t lw, lh; } auto_cases[] = {
+        {0, 0, 1, 1920, 1080},
+        {1280, 720, 0, 1280, 720},
+        {2868, 1320, 1, 1920, 1080},
+        {2560, 1664, 2, 2560, 1440},
+        {1440, 2560, 2, 2560, 1440},
+        {3840, 2160, 3, 3840, 2160},
+    };
+    for (size_t i = 0; i < sizeof auto_cases / sizeof auto_cases[0]; i++) {
+        g_disp_w = auto_cases[i].dw; g_disp_h = auto_cases[i].dh;
+        assert(h_vi_BufMaxRes(&tier, display) == RES_OK && tier == auto_cases[i].want);
+        assert(h_vi_ListDisp(dinfo, 1) == 1); memcpy(lim, dinfo + 0x48, sizeof lim);
+        assert(lim[1] == auto_cases[i].lw && lim[2] == auto_cases[i].lh);
+    }
+
+    // DM_DISPLAY_RES fixes both QueryDisplayBufferMaxResolution and Switch 2 ListDisplays while docked; Switch 1 ListDisplays stays 1080p
+    g_disp_w = 3840; g_disp_h = 2160;
+    struct { const char *val; uint32_t want; uint64_t lw, lh; } fixed_cases[] = {
+        {"720", 0, 1280, 720},
+        {"1080", 1, 1920, 1080},
+        {"1440", 2, 2560, 1440},
+        {"2160", 3, 3840, 2160},
+    };
+    for (size_t i = 0; i < sizeof fixed_cases / sizeof fixed_cases[0]; i++) {
+        setenv("DM_DISPLAY_RES", fixed_cases[i].val, 1);
+        g_ounce = 1;
+        assert(h_vi_BufMaxRes(&tier, display) == RES_OK && tier == fixed_cases[i].want);
+        assert(h_vi_ListDisp(dinfo, 1) == 1); memcpy(lim, dinfo + 0x48, sizeof lim);
+        assert(lim[1] == fixed_cases[i].lw && lim[2] == fixed_cases[i].lh);
+        g_ounce = 0;
+        assert(h_vi_ListDisp(dinfo, 1) == 1); memcpy(lim, dinfo + 0x48, sizeof lim);
+        assert(lim[1] == 1920 && lim[2] == 1080);
+    }
+
+    // auto and invalid tokens (including numeric prefixes like "1080p") fall back to display size
+    g_ounce = 1; g_disp_w = 2560; g_disp_h = 1664;
+    const char *fallback_cases[] = {"auto", "", "1080p", "4k", "0"};
+    for (size_t i = 0; i < sizeof fallback_cases / sizeof fallback_cases[0]; i++) {
+        setenv("DM_DISPLAY_RES", fallback_cases[i], 1);
+        assert(h_vi_BufMaxRes(&tier, display) == RES_OK && tier == 2);
+        assert(h_vi_ListDisp(dinfo, 1) == 1); memcpy(lim, dinfo + 0x48, sizeof lim);
+        assert(lim[1] == 2560 && lim[2] == 1440);
+    }
+    assert(h_vi_BufMaxRes(NULL, display) == RES_OK);
+    unsetenv("DM_DISPLAY_RES");
+    puts("vi display resolution: handheld 1080p, docked auto tiers, DM_DISPLAY_RES override shared with Switch 2 ListDisplays, strict token check");
+
+    // --- VRR capability and extended swap interval ---
+    uint8_t vrr_on = 9;
+    g_vrr_avail = 0; g_vrr_rate = -1;
+    assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 0);
+    assert(h_vi_ExtSwap(NULL, 1, 50) == RES_OK && g_vrr_rate == 0);   // unavailable: cleared/ignored
+    g_vrr_avail = 1;
+    assert(h_vi_VrrSupported(&vrr_on, display) == RES_OK && vrr_on == 1);
+    assert(h_vi_VrrSupported(NULL, display) == RES_OK);
+    assert(h_vi_ExtSwap(NULL, 1, 52) == RES_OK && g_vrr_rate == 52);
+    assert(h_vi_ExtSwap(NULL, 2, 52) == RES_OK && g_vrr_rate == 0);   // unknown first argument
+    assert(h_vi_ExtSwap(NULL, 1, 0) == RES_OK && g_vrr_rate == 0);    // out-of-range rate
+    assert(h_vi_ExtSwap(NULL, 1, 121) == RES_OK && g_vrr_rate == 0);  // above 120
+    assert(h_vi_ExtSwap(NULL, 1, 48) == RES_OK && g_vrr_rate == 48);
+    assert(h_vi_SetVrr(display, 1) == RES_OK && g_vrr_rate == 48);    // capability on keeps active rate
+    assert(h_vi_SetVrr(display, 0) == RES_OK && g_vrr_rate == 0);     // capability off clears rate
+    assert(h_vi_ExtSwap(NULL, 1, 44) == RES_OK && g_vrr_rate == 44);
+    assert(h_vi_ExtSwapClear(NULL) == RES_OK && g_vrr_rate == 0);     // explicit clear
+    g_vrr_avail = 0;
+    puts("vi VRR: QueryDisplayVrrSupported, SetDisplayVrrCapability, SetLayerExtendedSwapInterval and ClearLayerExtendedSwapInterval");
     return 0;
 }

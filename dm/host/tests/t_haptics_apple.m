@@ -266,7 +266,8 @@ static IOReturn test_device_report(IOHIDDeviceRef d, IOHIDReportType t, CFIndex 
     [h.reports addObject:h.report];
     return kIOReturnSuccess;
 }
-static void test_sink(const dm_haptic_state *s) { (void)s; }
+static dm_haptic_state recordedSink;
+static void test_sink(const dm_haptic_state *s) { recordedSink = *s; }
 static void drain(void) {
     for (;;) {
         dispatch_sync(queue, ^{});
@@ -384,6 +385,10 @@ int main(void) { @autoreleasepool {
     dispatch_queue_set_specific(queue, &queue, &queue, NULL);
     timers = [NSMutableArray new];
     dm_haptics_init(apply, 1); drain();
+    // DM_RUMBLE_GAIN as dm_haptics_apple_init reads it: up to RUMBLE_GAIN_MAX, no longer 3 (issue #2148); as before, nan/inf keep the gain, leading digits are read and empty is 0
+    assert(rumble_gain("12", 1) == 12 && rumble_gain("16", 1) == RUMBLE_GAIN_MAX && rumble_gain("40", 1) == RUMBLE_GAIN_MAX && rumble_gain("-1", 1) == 0);
+    assert(rumble_gain("nan", 2) == 2 && rumble_gain("inf", 2) == 2 && rumble_gain("-inf", 2) == 2 && rumble_gain(NULL, 2) == 2);
+    assert(rumble_gain("0.5", 1) == 0.5f && rumble_gain("12abc", 1) == 12 && rumble_gain("", 1) == 0);
     TestEngine *left = [TestEngine new], *right = [TestEngine new];
     dispatch_sync(queue, ^{
         channels[0] = [NSMutableArray new];
@@ -1123,6 +1128,166 @@ int main(void) { @autoreleasepool {
     dispatch_sync(queue, ^{ erm_hid_timed_out = 0; });
     assert(objects == 0);
     [registry removeAllObjects];
+
+    // Default (1), high (12), and capped (16, from >RUMBLE_GAIN_MAX) gain output across Core Haptics and physical motor routes (issue #2148)
+    {
+        float gDef = rumble_gain(NULL, 1), g12 = rumble_gain("12", 1), gCap = rumble_gain("40", 1);
+        assert(gDef == 1.0f && g12 == 12.0f && gCap == RUMBLE_GAIN_MAX);
+        // Core Haptics: controller engine (with and without DM_RUMBLE_MIN) and phone engine (unaffected by DM_RUMBLE_MIN, still saturates at 1)
+        TestController *chCtrl = [TestController new]; chCtrl.haptics = [TestHaptics new];
+        dm_haptics_apple_controller(0, (id)chCtrl); drain();
+        dispatch_sync(queue, ^{ gain = gDef; rumble_min = 0; });
+        send_pair(0.06f, 0);
+        TestEngine *chEng = chCtrl.haptics.engines.lastObject;
+        assert(fabsf(chEng.testPlayer.levels.lastObject.floatValue - 0.06f) < 1e-5f);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0);
+        assert(fabsf(chEng.testPlayer.levels.lastObject.floatValue - 0.60f) < 1e-5f);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        send_pair(0.06f, 0);
+        assert(fabsf(chEng.testPlayer.levels.lastObject.floatValue - 0.96f) < 1e-5f);
+        send_pair(0.23f, 0);   // 0.23 * 16 = 3.68 -> clamped to 1
+        assert(chEng.testPlayer.levels.lastObject.floatValue == 1.0f);
+        dispatch_sync(queue, ^{ rumble_min = 0.5f; });
+        send_pair(0.03f, 0);   // 0.03 * 16 = 0.48 <= 0.5 -> silent
+        assert(chEng.testPlayer.levels.lastObject.floatValue == 0.0f);
+        send_pair(0.05f, 0);   // 0.05 * 16 = 0.80 -> (0.80 - 0.5) / 0.5 = 0.60
+        assert(fabsf(chEng.testPlayer.levels.lastObject.floatValue - 0.60f) < 1e-5f);
+        send_pair(0, 0);
+        dm_haptics_apple_controller(0, nil); drain();
+        TestEngine *phone = [TestEngine new];
+        dispatch_sync(queue, ^{
+            channels[0] = [NSMutableArray new];
+            add_engine(0, -1, @"phone", ^CHHapticEngine *(NSError **e) { (void)e; return (id)phone; });
+            dm_haptics_route(0, 1);
+            gain = gDef; rumble_min = 0.5f;   // phone ignores DM_RUMBLE_MIN
+        }); drain();
+        send_pair(0.06f, 0);
+        assert(fabsf(phone.testPlayer.levels.lastObject.floatValue - 0.06f) < 1e-5f);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0);
+        assert(fabsf(phone.testPlayer.levels.lastObject.floatValue - 0.60f) < 1e-5f);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        send_pair(0.23f, 0);   // 0.23 * 16 -> clamped to 1 on phone too
+        assert(phone.testPlayer.levels.lastObject.floatValue == 1.0f);
+        send_pair(0, 0);
+        dispatch_sync(queue, ^{ gain = 1; rumble_min = 0; });
+
+        // Physical motors — Switch Pro Controller report 0x10 (default, 12x, and capped 16x saturation to max code 100)
+        TestHid *gPro = hid_add_vp(0x057E, 0x2009);
+        TestController *gProCtrl = [TestController new]; gProCtrl.haptics = [TestHaptics new]; gProCtrl.productCategory = @"Switch Pro Controller"; gProCtrl.vendorName = @"Pro Controller";
+        dm_haptics_apple_controller(0, (id)gProCtrl); drain();
+        assert(pro_of(0) == gPro);
+        uint8_t wantPro[4];
+        dm_vibration vProDef = {0.06f, 160, 0, 320}, vPro12 = {0.60f, 160, 0, 320}, vProSat = {1.0f, 160, 1.0f, 320};
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.06f, 0);
+        jc1_rumble_encode(&vProDef, wantPro);
+        assert(!memcmp((const uint8_t *)gPro.report.bytes + 2, wantPro, 4));
+        advance(0.020);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0);   // 0.05 * 12 = 0.60
+        jc1_rumble_encode(&vPro12, wantPro);
+        assert(!memcmp((const uint8_t *)gPro.report.bytes + 2, wantPro, 4));
+        advance(0.020);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update proSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0, 160, 0, 320}}};
+        dm_haptics_send(proSat, 2); drain();
+        jc1_rumble_encode(&vProSat, wantPro);
+        assert(!memcmp((const uint8_t *)gPro.report.bytes + 2, wantPro, 4));
+        dm_haptics_apple_controller(0, nil); drain();
+
+        // Physical motors — DualShock 4 HID effects report (default, 12x, and capped 16x saturation to 255)
+        TestHid *gDs4 = hid_add(0x05C4);
+        TestController *gDs4Ctrl = [TestController new]; gDs4Ctrl.haptics = [TestHaptics new]; gDs4Ctrl.productCategory = GCProductCategoryDualShock4;
+        dm_haptics_apple_controller(0, (id)gDs4Ctrl); drain();
+        assert(hid_of(0) == gDs4);
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.06f, 0.06f);
+        assert(((const uint8_t *)gDs4.report.bytes)[7] == 15 && ((const uint8_t *)gDs4.report.bytes)[6] == 0);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0.05f);   // 0.05 * 12 = 0.60 -> 153
+        assert(((const uint8_t *)gDs4.report.bytes)[7] == 153 && ((const uint8_t *)gDs4.report.bytes)[6] == 0);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update dsSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
+        dm_haptics_send(dsSat, 2); drain();
+        assert(((const uint8_t *)gDs4.report.bytes)[7] == 255 && ((const uint8_t *)gDs4.report.bytes)[6] == 255);
+        dm_haptics_apple_controller(0, nil); drain();
+
+        // Physical motors — dual-ERM HID reports (8BitDo 0..255, Stadia 0..65535, Luna 0..100) at default, 12x, and capped 16x saturation
+        TestHid *gEb = hid_add_vp(0x2DC8, 0x6012);
+        TestController *gEbCtrl = [TestController new]; gEbCtrl.haptics = [TestHaptics new]; gEbCtrl.haptics.supportedLocalities = [NSSet set]; gEbCtrl.vendorName = @"8BitDo Ultimate 2 Wireless";
+        dm_haptics_apple_controller(0, (id)gEbCtrl); drain();
+        assert(erm_hid_of(0) == gEb);
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.06f, 0.06f);   // 0.06 * 255 = 15
+        assert(((const uint8_t *)gEb.report.bytes)[1] == 15 && ((const uint8_t *)gEb.report.bytes)[2] == 0);
+        advance(0.025);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0.05f);   // 0.60 * 255 = 153
+        assert(((const uint8_t *)gEb.report.bytes)[1] == 153 && ((const uint8_t *)gEb.report.bytes)[2] == 0);
+        advance(0.025);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update ebSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
+        dm_haptics_send(ebSat, 2); drain();
+        assert(((const uint8_t *)gEb.report.bytes)[1] == 255 && ((const uint8_t *)gEb.report.bytes)[2] == 255);
+        dm_haptics_apple_controller(0, nil); drain();
+
+        TestHid *gStadia = hid_add_vp(0x18D1, 0x9400); gStadia.bluetooth = NO; gStadia.transport = @"USB";
+        TestController *gStadiaCtrl = [TestController new]; gStadiaCtrl.haptics = [TestHaptics new]; gStadiaCtrl.haptics.supportedLocalities = [NSSet set]; gStadiaCtrl.vendorName = @"Stadia Controller rev. A";
+        dm_haptics_apple_controller(0, (id)gStadiaCtrl); drain();
+        assert(erm_hid_of(0) == gStadia);
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.05f, 0.05f);   // 0.05 * 65535 = 3277 = 0x0CCD
+        b = gStadia.report.bytes;
+        assert(b[1] == 0xCD && b[2] == 0x0C && b[3] == 0 && b[4] == 0);
+        advance(0.025);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.06f, 0.06f);   // 0.72 * 65535 = 47185 = 0xB851
+        b = gStadia.report.bytes;
+        assert(b[1] == 0x51 && b[2] == 0xB8 && b[3] == 0 && b[4] == 0);
+        advance(0.025);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update stSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
+        dm_haptics_send(stSat, 2); drain();
+        b = gStadia.report.bytes;
+        assert(b[1] == 0xFF && b[2] == 0xFF && b[3] == 0xFF && b[4] == 0xFF);
+        dm_haptics_apple_controller(0, nil); drain();
+
+        TestHid *gLuna = hid_add_vp(0x0171, 0x0419); gLuna.transport = @"Bluetooth Low Energy";
+        TestController *gLunaCtrl = [TestController new]; gLunaCtrl.haptics = [TestHaptics new]; gLunaCtrl.haptics.supportedLocalities = [NSSet set]; gLunaCtrl.vendorName = @"Luna Gamepad";
+        dm_haptics_apple_controller(0, (id)gLunaCtrl); drain();
+        assert(erm_hid_of(0) == gLuna);
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.06f, 0.06f);   // 0.06 * 100 = 6
+        assert(((const uint8_t *)gLuna.report.bytes)[4] == 6 && ((const uint8_t *)gLuna.report.bytes)[5] == 0);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0.05f);   // 0.60 * 100 = 60
+        assert(((const uint8_t *)gLuna.report.bytes)[4] == 60 && ((const uint8_t *)gLuna.report.bytes)[5] == 0);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update lnSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0.23f, 160, 0.23f, 320}}};
+        dm_haptics_send(lnSat, 2); drain();
+        assert(((const uint8_t *)gLuna.report.bytes)[4] == 100 && ((const uint8_t *)gLuna.report.bytes)[5] == 100);
+        dm_haptics_apple_controller(0, nil); drain();
+
+        // Physical motors — custom sink (Joy-Con 1 / raw HID / Switch 2): default, 12x, and capped 16x saturation to 1.0
+        dm_haptics_apple_set_sink(0, test_sink); drain();
+        dispatch_sync(queue, ^{ gain = gDef; });
+        send_pair(0.06f, 0);
+        assert(fabsf(recordedSink.motor[0].amplitude_low - 0.06f) < 1e-5f && recordedSink.motor[0].amplitude_high == 0);
+        dispatch_sync(queue, ^{ gain = g12; });
+        send_pair(0.05f, 0);
+        assert(fabsf(recordedSink.motor[0].amplitude_low - 0.60f) < 1e-5f);
+        dispatch_sync(queue, ^{ gain = gCap; });
+        dm_vibration_update skSat[] = {{0, 0, {0.23f, 160, 0.23f, 320}}, {0, 1, {0, 160, 0, 320}}};
+        dm_haptics_send(skSat, 2); drain();
+        assert(recordedSink.motor[0].amplitude_low == 1.0f && recordedSink.motor[0].amplitude_high == 1.0f);
+        dm_haptics_apple_set_sink(0, NULL); drain();
+
+        dispatch_sync(queue, ^{ gain = 1; rumble_min = 0; });
+        assert(objects == 0);
+        [registry removeAllObjects];
+    }
 
     dm_haptics_apple_shutdown();
     puts("Apple haptics: channels, pulses, idle release, startup handlers, engine replacement, backoff, stale callbacks, plain players, Joy-Con recovery and lifetime, the DualSense's handles, level cutoff, DualShock 4, Pro Controller, 8BitDo, Stadia and Luna report routes passed");

@@ -48,6 +48,32 @@ static NSUInteger gDuoHarnessProbeViewClassSerial;
 - (CGPoint)locationInView:(UIView *)view { (void)view; return self.point; }
 @end
 
+@interface UIView (DuoMenuDragTest)
+- (void)dragMenu:(UIPanGestureRecognizer *)pan;
+- (void)fadeMenu;
+- (void)menuOpen:(BOOL)open;
+@end
+
+@interface DuoMenuPan : UIPanGestureRecognizer
+@property (nonatomic) CGPoint delta;
+@property (nonatomic) UIGestureRecognizerState phase;
+@end
+
+@implementation DuoMenuPan
+- (UIGestureRecognizerState)state { return self.phase; }
+- (CGPoint)translationInView:(UIView *)view { (void)view; return self.delta; }
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view { (void)view; self.delta = translation; }
+@end
+
+@interface DuoFakeTouchEvent : UIEvent
+@property (nonatomic) NSTimeInterval fakeTime;
+@end
+
+@implementation DuoFakeTouchEvent
+- (UIEventType)type { return UIEventTypeTouches; }
+- (NSTimeInterval)timestamp { return self.fakeTime; }
+@end
+
 @interface DuoLiveButton : NSObject
 @property (nonatomic, getter=isPressed) BOOL pressed;
 - (DuoLiveButton *)pressedInput;
@@ -173,9 +199,11 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
 @interface DuoHarnessTests : XCTestCase
 @property (nonatomic, strong) id savedLayout;
+@property (nonatomic, strong) id savedMenuPosition;
 @property (nonatomic) BOOL controllerListOverridden;
 - (void)setHarnessControllers:(NSArray<GCController *> * _Nullable)controllers notification:(NSNotificationName _Nullable)notification;
 - (UIViewController *)harnessRootViewController;
+- (CGPoint)faceAIn:(DmLayout)layout bounds:(CGRect)bounds;
 - (void)waitForView:(UIView *)view hidden:(BOOL)hidden;
 @end
 
@@ -184,6 +212,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [super setUp];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     self.savedLayout = [defaults objectForKey:@"DmPadLayout"];
+    self.savedMenuPosition = [defaults objectForKey:@"DmMenuPosition"];
+    [defaults removeObjectForKey:@"DmMenuPosition"];
     [defaults setObject:@1 forKey:@"DmPadLayout"];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
     duo_harness_clear();
@@ -193,6 +223,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (self.savedLayout) [defaults setObject:self.savedLayout forKey:@"DmPadLayout"];
     else [defaults removeObjectForKey:@"DmPadLayout"];
+    if (self.savedMenuPosition) [defaults setObject:self.savedMenuPosition forKey:@"DmMenuPosition"];
+    else [defaults removeObjectForKey:@"DmMenuPosition"];
     if (self.controllerListOverridden) {
         @synchronized (GCController.class) {
             Method original = class_getClassMethod(GCController.class, @selector(controllers));
@@ -463,84 +495,64 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(input.touch_count, 0);
 }
 
-- (void)testPictureFillCoversTheLandscapeViewWithoutStretching {
-    XCTAssertTrue(dm_picture_fill("fill"));
-    XCTAssertFalse(dm_picture_fill("fit"));
-    XCTAssertFalse(dm_picture_fill(NULL), @"Unset keeps Fit, today's picture");
-    XCTAssertFalse(dm_picture_fill(""));
-    const CGRect sizes[] = {CGRectMake(0, 0, 844, 390), CGRectMake(0, 0, 932, 430), CGRectMake(0, 0, 1024, 768), CGRectMake(0, 0, 1280, 720)};
-    for (NSUInteger i = 0; i < 4; i++) {
-        CGRect bounds = sizes[i];
-        DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
-        DmLayout fill = dm_layout_picture(fit, bounds, YES, DM_PICTURE_16_9);
-        XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(fit, bounds, NO, DM_PICTURE_16_9).game, fit.game), @"Fit leaves the layout as it was");
-        XCTAssertFalse(fill.separated);
-        XCTAssertTrue(CGRectEqualToRect(fill.controls, bounds), @"The touch controls keep the full view");
-        XCTAssertEqualWithAccuracy(fill.game.size.width / fill.game.size.height, 16.0 / 9.0, 0.0001, @"Fill scales, never stretches");
-        XCTAssertTrue(CGRectContainsRect(CGRectInset(fill.game, -0.001, -0.001), bounds), @"Fill covers the whole view");
-        XCTAssertEqualWithAccuracy(CGRectGetMidX(fill.game), CGRectGetMidX(bounds), 0.001);
-        XCTAssertEqualWithAccuracy(CGRectGetMidY(fill.game), CGRectGetMidY(bounds), 0.001);
-        XCTAssertTrue(fill.game.size.width == bounds.size.width || fill.game.size.height == bounds.size.height,
-                      @"The smallest cover: one side matches the view");
-    }
-    CGRect wide = dm_aspect_fill(CGRectMake(0, 0, 844, 390), DM_PICTURE_16_9);
-    XCTAssertEqualWithAccuracy(wide.size.height, 474.75, 0.001);
-    XCTAssertEqualWithAccuracy(CGRectGetMinY(wide), -42.375, 0.001, @"A wide iPhone crops the top and the bottom");
-    CGRect pad = dm_aspect_fill(CGRectMake(0, 0, 1024, 768), DM_PICTURE_16_9);
-    XCTAssertEqualWithAccuracy(CGRectGetMinX(pad), -170.667, 0.001, @"A 4:3 iPad crops the sides");
-    XCTAssertTrue(CGRectIsEmpty(dm_aspect_fill(CGRectZero, DM_PICTURE_16_9)));
-}
-
-- (void)testPictureFillKeepsPortraitAndTabletopSplitsFitted {
-    CGRect portrait = CGRectMake(0, 0, 390, 844);
-    DmLayout split = dm_layout(portrait, UIEdgeInsetsMake(59, 0, 34, 0), NO, CGRectNull, DM_PICTURE_16_9);
-    DmLayout filled = dm_layout_picture(split, portrait, YES, DM_PICTURE_16_9);
-    XCTAssertTrue(filled.separated);
-    XCTAssertTrue(CGRectEqualToRect(filled.game, split.game), @"Portrait keeps the picture fitted above the controls");
-    CGRect landscape = CGRectMake(0, 0, 844, 390);
-    DmLayout tabletop = dm_layout(landscape, UIEdgeInsetsZero, YES, CGRectMake(0, 180, 844, 24), DM_PICTURE_16_9);
-    XCTAssertTrue(tabletop.separated);
-    XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(tabletop, landscape, YES, DM_PICTURE_16_9).game, tabletop.game), @"Tabletop keeps the picture fitted in its half");
-}
-
-- (void)testPictureFillTouchesFollowTheCroppedPicture {
-    CGRect bounds = CGRectMake(0, 0, 844, 390);
-    DmLayout layout = dm_layout_picture(dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9), bounds, YES, DM_PICTURE_16_9);
-    CGPoint top = dm_game_touch_point(layout.game, CGPointMake(422, 0));
-    XCTAssertEqualWithAccuracy(top.x, 0.5, 0.001);
-    XCTAssertEqualWithAccuracy(top.y, 42.375 / 474.75, 0.001, @"The view's top edge is below the cropped top of the picture");
-    CGPoint bottom = dm_game_touch_point(layout.game, CGPointMake(0, 390));
-    XCTAssertEqualWithAccuracy(bottom.x, 0, 0.001);
-    XCTAssertEqualWithAccuracy(bottom.y, (390 + 42.375) / 474.75, 0.001);
-    CGPoint outside = dm_game_touch_point(layout.game, CGPointMake(-50, 900));
-    XCTAssertEqualWithAccuracy(outside.x, 0, 0.0001);
-    XCTAssertEqualWithAccuracy(outside.y, 0.999, 0.0001);
-
-    UIView *pad = [self padForLayout:layout bounds:bounds];
-    DuoFakeTouch *game = [self touchAt:CGPointMake(300, 150) time:1];
-    [self beginTouches:@[game] onPad:pad];
-    DuoHarnessInput input = duo_harness_input();
-    XCTAssertEqual(input.touch_count, 1, @"A touch on no control goes to the game");
-    XCTAssertEqualWithAccuracy(input.touches[0].x, 300 / 844.0, 0.001);
-    XCTAssertEqualWithAccuracy(input.touches[0].y, (150 + 42.375) / 474.75, 0.001, @"Normalized on the scaled picture, not the view");
-    [self endTouches:@[game] onPad:pad cancelled:NO];
-    XCTAssertEqual(duo_harness_input().touch_count, 0);
-}
-
 - (void)testTallerPictureFillsAScreenOfItsShape {
     // DM_SCREEN_ASPECT=1.43: the game presents 1920x1344, and an unfolded iPhone Duo's landscape view has that shape
     CGFloat tall = 1920.0 / 1344.0;
     CGRect bounds = CGRectMake(0, 0, 1000, 700);
     DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, tall);
     XCTAssertTrue(CGRectEqualToRect(fit.game, bounds), @"Fit fills the screen with the picture of its shape: %@", NSStringFromCGRect(fit.game));
-    XCTAssertTrue(CGRectEqualToRect(dm_layout_picture(fit, bounds, YES, tall).game, bounds), @"Fill crops nothing");
     XCTAssertEqualWithAccuracy(dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9).game.size.height, 562.5, 0.001, @"A 16:9 picture leaves bars");
     CGPoint top = dm_game_touch_point(fit.game, CGPointMake(500, 0));
     XCTAssertEqualWithAccuracy(top.y, 0, 0.0001, @"The view's top edge is the picture's top edge");
+    CGPoint outside = dm_game_touch_point(fit.game, CGPointMake(-50, 900));
+    XCTAssertEqualWithAccuracy(outside.x, 0, 0.0001);
+    XCTAssertEqualWithAccuracy(outside.y, 0.999, 0.0001);
     CGRect phone = CGRectMake(0, 0, 844, 390);
     CGRect wide = dm_layout(phone, UIEdgeInsetsZero, NO, CGRectNull, tall).game;
     XCTAssertEqualWithAccuracy(wide.size.height, 390, 0.001, @"A wider screen fits the taller picture by its height");
     XCTAssertEqualWithAccuracy(wide.size.width / wide.size.height, tall, 0.01, @"Never stretched");
+}
+
+- (void)testCustomPictureKeepsAspectAndControlsAndBoundsItsTravel {
+    CGRect bounds = CGRectMake(12, 20, 1133, 744);
+    CGFloat aspect = 1920.0 / 1344.0;
+    DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, aspect);
+    DmLayout custom = dm_layout_custom_picture(fit, bounds, 0.2, -2, 2);
+    XCTAssertTrue(custom.customPicture);
+    XCTAssertTrue(CGRectEqualToRect(custom.controls, fit.controls));
+    XCTAssertEqualWithAccuracy(custom.game.size.width, fit.game.size.width * 0.6, 0.001);
+    XCTAssertEqualWithAccuracy(custom.game.size.width / custom.game.size.height, aspect, 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMinX(custom.game), CGRectGetMinX(bounds), 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMaxY(custom.game), CGRectGetMaxY(bounds), 0.001);
+    DmLayout centered = dm_layout_custom_picture(fit, bounds, NAN, NAN, INFINITY);
+    XCTAssertTrue(CGSizeEqualToSize(centered.game.size, fit.game.size));
+    XCTAssertEqualWithAccuracy(CGRectGetMidX(centered.game), CGRectGetMidX(bounds), 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMidY(centered.game), CGRectGetMidY(bounds), 0.001);
+
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout split = dm_layout(portrait, UIEdgeInsetsZero, NO, CGRectNull, aspect);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_custom_picture(split, portrait, 0.6, 1, 1).game, split.game));
+    DmLayout tabletop = dm_layout(bounds, UIEdgeInsetsZero, YES, CGRectMake(12, 320, 1133, 24), aspect);
+    XCTAssertTrue(tabletop.separated);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_custom_picture(tabletop, bounds, 0.6, 1, 1).game, tabletop.game));
+}
+
+- (void)testCustomPictureTouchesFollowTheOffsetViewport {
+    CGRect bounds = CGRectMake(0, 0, 1133, 744);
+    DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    DmLayout custom = dm_layout_custom_picture(fit, bounds, 0.6, -0.25, 0.5);
+    XCTAssertTrue(CGPointEqualToPoint([self faceAIn:custom bounds:bounds], [self faceAIn:fit bounds:bounds]));
+    UIView *pad = [self padForLayout:custom bounds:bounds];
+    CGRect rect = custom.game;
+    DuoFakeTouch *bar = [self touchAt:CGPointMake(CGRectGetMidX(rect), CGRectGetMinY(rect) - 40) time:1];
+    DuoFakeTouch *game = [self touchAt:CGPointMake(CGRectGetMinX(rect) + rect.size.width * 0.25, CGRectGetMidY(rect)) time:1];
+    [self beginTouches:@[bar, game] onPad:pad];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1);
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 0.25, 0.001);
+    XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+    [self endTouches:@[bar, game] onPad:pad cancelled:NO];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
 }
 
 - (void)testProductionRootFollowsThePresentedPictureShape {
@@ -722,6 +734,226 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().buttons, 0);
 }
 
+- (void)testMenuButtonModesDimFadeAndOff {
+    const char *mode = getenv("DM_MENU_BUTTON");
+    NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
+    [self addTeardownBlock:^{
+        if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
+        else unsetenv("DM_MENU_BUTTON");
+    }];
+    unsetenv("DM_MENU_BUTTON");
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+
+    // Dimmed (default): dims to 25%, stays hit-testable, brightens on gear touch/menu/drag, ignores pad touches.
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    XCTAssertFalse(menu.hidden);
+    XCTAssertEqual(menu.alpha, 1);
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 0.25);
+    XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu, @"The dimmed gear stays hit-testable");
+    DuoFakeTouch *touch = [self touchAt:[self faceDiamondCenterInPad:pad] time:1];
+    [self beginTouches:@[touch] onPad:pad];
+    [self endTouches:@[touch] onPad:pad cancelled:NO];
+    XCTAssertEqual(menu.alpha, 0.25, @"A gamepad touch leaves the dimmed gear at 25%%");
+    [menu sendActionsForControlEvents:UIControlEventTouchDown];
+    XCTAssertEqual(menu.alpha, 1);
+    [pad menuOpen:YES];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 1, @"The gear stays visible while its menu is open");
+    [pad menuOpen:NO];
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateBegan;
+    [pad dragMenu:pan];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 1, @"The gear stays visible during a drag");
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(100, 110);
+    [pad dragMenu:pan];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 0.25, @"The gear dims again once the drag ends");
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"DmMenuPosition"];
+
+    // Auto-hide (fade): fades to 0%, gives up hit-testing, reveals on any touch without consuming that touch.
+    setenv("DM_MENU_BUTTON", "fade", 1);
+    UIView *fadePad = [self padForLayout:layout bounds:bounds];
+    UIButton *fadeMenu = [self menuButtonInPad:fadePad];
+    XCTAssertFalse(fadeMenu.hidden);
+    XCTAssertEqual(fadeMenu.alpha, 1);
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 0);
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:nil], fadePad, @"An auto-hidden gear takes no hit");
+    DuoFakeTouchEvent *revealEvent = [DuoFakeTouchEvent new];
+    revealEvent.fakeTime = 42.5;
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:revealEvent], fadePad, @"The revealing touch does not open the menu");
+    XCTAssertEqual(fadeMenu.alpha, 1, @"A touch brings an auto-hidden gear back");
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:revealEvent], fadePad, @"Repeated hit-tests for the same revealing event still skip the menu");
+    DuoFakeTouchEvent *nextEvent = [DuoFakeTouchEvent new];
+    nextEvent.fakeTime = 43.0;
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:nextEvent], fadeMenu, @"The next tap opens the revealed gear");
+    [fadePad menuOpen:YES];
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 1);
+    [fadePad menuOpen:NO];
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 0);
+
+    // Off: hidden completely, takes no touch, stays hidden after a touch.
+    setenv("DM_MENU_BUTTON", "off", 1);
+    UIView *hidden = [self padForLayout:layout bounds:bounds];
+    UIButton *hiddenMenu = [self menuButtonInPad:hidden];
+    XCTAssertTrue(hiddenMenu.hidden);
+    XCTAssertEqual([hidden hitTest:hiddenMenu.center withEvent:nil], hidden);
+    DuoFakeTouch *offTouch = [self touchAt:[self faceDiamondCenterInPad:hidden] time:2];
+    [self beginTouches:@[offTouch] onPad:hidden];
+    [self endTouches:@[offTouch] onPad:hidden cancelled:NO];
+    XCTAssertTrue(hiddenMenu.hidden, @"Off stays hidden after a touch");
+}
+
+- (void)testMenuButtonDragGeometryOverlapSnapAndPersistence {
+    const char *mode = getenv("DM_MENU_BUTTON");
+    NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
+    const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
+    NSString *savedIgnore = ignoreSaved ? [NSString stringWithUTF8String:ignoreSaved] : nil;
+    [self addTeardownBlock:^{
+        if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
+        else unsetenv("DM_MENU_BUTTON");
+        if (savedIgnore) setenv("DM_SAVED_CHOICES", savedIgnore.UTF8String, 1);
+        else unsetenv("DM_SAVED_CHOICES");
+    }];
+    unsetenv("DM_MENU_BUTTON");
+    unsetenv("DM_SAVED_CHOICES");
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint start = menu.center;
+    XCTAssertTrue(menu.showsMenuAsPrimaryAction);
+    XCTAssertEqual([pad hitTest:start withEvent:nil], menu);
+
+    // Valid drag to open space moves the gear and persists.
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(100, 110);
+    [pad dragMenu:pan];
+    CGPoint moved = menu.center;
+    XCTAssertEqualWithAccuracy(moved.x, start.x + 100, 0.01);
+    XCTAssertEqualWithAccuracy(moved.y, start.y + 110, 0.01);
+    XCTAssertEqual([pad hitTest:moved withEvent:nil], menu);
+    XCTAssertEqual([pad hitTest:start withEvent:nil], pad);
+
+    // Reject dropping over face buttons, inside the face diamond, inside the left stick ring, on shoulders, or on − / +.
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *saved = [defaults stringForKey:@"DmMenuPosition"];
+    CGPoint diamondCenter = [self faceDiamondCenterInPad:pad];
+    CGPoint stickRingEdge = CGPointMake(73.5 + 50, 315.6);
+    CGPoint minus = [self controlCenterNamed:@"−" inPad:pad];
+    CGPoint minusEdge = CGPointMake(minus.x - 24, minus.y);
+    CGPoint zl = [self controlCenterNamed:@"ZL" inPad:pad];
+    CGPoint zlEdge = CGPointMake(zl.x + 28, zl.y);
+    CGPoint blockedPoints[] = { [self faceAIn:layout bounds:bounds], diamondCenter, stickRingEdge, minusEdge, zlEdge };
+    for (size_t i = 0; i < sizeof blockedPoints / sizeof *blockedPoints; i++) {
+        CGPoint target = blockedPoints[i];
+        pan.phase = UIGestureRecognizerStateChanged;
+        pan.delta = CGPointMake(target.x - moved.x, target.y - moved.y);
+        [pad dragMenu:pan];
+        XCTAssertEqual([pad hitTest:target withEvent:nil], pad, @"A drag preview does not claim another finger's press");
+        pan.phase = UIGestureRecognizerStateEnded;
+        [pad dragMenu:pan];
+        XCTAssertTrue(CGPointEqualToPoint(menu.center, moved), @"A blocked destination (%zu) keeps the previous position", i);
+        XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+    }
+
+    // Drag preview survives an intervening layout pass and rolls back on cancel.
+    pan.phase = UIGestureRecognizerStateChanged;
+    pan.delta = CGPointMake(-100, 50);
+    [pad dragMenu:pan];
+    CGPoint preview = menu.center;
+    [pad setNeedsLayout]; [pad layoutIfNeeded];
+    XCTAssertEqualWithAccuracy(menu.center.x, preview.x, 0.01, @"Layout during drag preserves the preview position");
+    XCTAssertEqualWithAccuracy(menu.center.y, preview.y, 0.01);
+    pan.phase = UIGestureRecognizerStateCancelled;
+    [pad dragMenu:pan];
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, moved), @"Cancelling rolls back the preview");
+    XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+
+    // Persisted position restores on next launch and ignores DM_SAVED_CHOICES=0 without erasing defaults.
+    UIView *reopened = [self padForLayout:layout bounds:bounds];
+    UIButton *reopenedMenu = [self menuButtonInPad:reopened];
+    XCTAssertEqualWithAccuracy(reopenedMenu.center.x, moved.x, 0.01);
+    XCTAssertEqualWithAccuracy(reopenedMenu.center.y, moved.y, 0.01);
+    setenv("DM_SAVED_CHOICES", "0", 1);
+    UIView *plain = [self padForLayout:layout bounds:bounds];
+    XCTAssertTrue(CGPointEqualToPoint([self menuButtonInPad:plain].center, start), @"DM_SAVED_CHOICES=0 starts at default top-centre");
+    XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+    unsetenv("DM_SAVED_CHOICES");
+
+    // Dragging back near top-centre snaps to default and clears DmMenuPosition.
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(start.x - moved.x + 3, start.y - moved.y + 3);
+    [reopened dragMenu:pan];
+    XCTAssertTrue(CGPointEqualToPoint(reopenedMenu.center, start), @"Dropping near top-centre snaps back to default");
+    XCTAssertNil([defaults objectForKey:@"DmMenuPosition"]);
+
+    // Clamping to travel area keeps the drawn frame inside bounds and portrait separated controls.
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(2000, 2000);
+    [reopened dragMenu:pan];
+    XCTAssertTrue(CGRectContainsRect(bounds, reopenedMenu.frame));
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout split = [self separatedLayout:portrait];
+    UIView *rotated = [self padForLayout:split bounds:portrait];
+    UIButton *rotatedMenu = [self menuButtonInPad:rotated];
+    XCTAssertTrue(CGRectContainsRect(split.controls, rotatedMenu.frame));
+    XCTAssertEqual([rotated hitTest:rotatedMenu.center withEvent:nil], rotatedMenu);
+
+    // Malformed or out-of-range saved DmMenuPosition is ignored.
+    for (NSString *bad in @[@"garbage", @"{garbage}", @"{1.5, 0.5}", @"{-0.1, 0.5}", @"{nan, 0.5}"]) {
+        [defaults setObject:bad forKey:@"DmMenuPosition"];
+        UIView *sanitized = [self padForLayout:layout bounds:bounds];
+        XCTAssertTrue(CGPointEqualToPoint([self menuButtonInPad:sanitized].center, start), @"Malformed position %@ falls back to default", bad);
+    }
+    [defaults removeObjectForKey:@"DmMenuPosition"];
+}
+
+- (void)testControllerOnlyMenuPositionIsUsedAgainWhenTouchControlsHide {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint start = menu.center, a = [self faceAIn:layout bounds:bounds];
+    GCController *controller = [GCController controllerWithExtendedGamepad];
+    [self setHarnessControllers:@[controller] notification:GCControllerDidConnectNotification];
+    XCTestExpectation *connected = [self expectationWithDescription:@"Layout after connecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [connected fulfill]; });
+    [self waitForExpectations:@[connected] timeout:5];
+
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(a.x - start.x, a.y - start.y);
+    [pad dragMenu:pan];
+    XCTAssertEqualWithAccuracy(menu.center.x, a.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, a.y, 0.01);
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"DmMenuPosition"];
+    XCTAssertNotNil(saved);
+
+    [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    XCTestExpectation *disconnected = [self expectationWithDescription:@"Layout after disconnecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [disconnected fulfill]; });
+    [self waitForExpectations:@[disconnected] timeout:5];
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, start));
+    XCTAssertEqual([pad hitTest:a withEvent:nil], pad);
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults stringForKey:@"DmMenuPosition"], saved);
+
+    [self setHarnessControllers:@[controller] notification:GCControllerDidConnectNotification];
+    XCTestExpectation *reconnected = [self expectationWithDescription:@"Layout after reconnecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [reconnected fulfill]; });
+    [self waitForExpectations:@[reconnected] timeout:5];
+    XCTAssertEqualWithAccuracy(menu.center.x, a.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, a.y, 0.01);
+}
+
 - (void)testMenuLayoutPickReleasesHeldKeysAndIsSaved {
     dm_set_opmode(0);
     CGRect bounds = CGRectMake(0, 0, 844, 390);
@@ -762,19 +994,71 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     UIViewController *root = [self harnessRootViewController];
     XCTAssertNotNil(root);
     [root.view layoutIfNeeded];
-    UIView *game = [root valueForKey:@"game"];
-    XCTAssertTrue(dm_setting_live("DM_PICTURE_FIT", NULL) && dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
-                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL));
+    XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
+                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
+                  && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
+                  && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
+    XCTAssertFalse(dm_setting_live("DM_MENU_BUTTON", NULL), @"The gear opens the menu, so the menu cannot offer to hide it");
     XCTAssertFalse(dm_setting_live("DM_LANG", NULL), @"A setting the game reads once at start is not offered");
     XCTAssertFalse(dm_setting_live("DM_FPS_TARGET", NULL));
 
-    CGRect b = root.view.bounds;
-    BOOL duo = [[root valueForKey:@"hingeStatus"] integerValue] != 0;
-    DmLayout fit = dm_layout(b, dm_game_safe_insets(b, root.view.safeAreaInsets, duo), [[root valueForKey:@"partiallyOpen"] boolValue], CGRectNull, DM_PICTURE_16_9);
-    dm_setting_live("DM_PICTURE_FIT", "fill"); [root.view layoutIfNeeded];
-    XCTAssertTrue(CGRectEqualToRect(game.frame, dm_layout_picture(fit, b, YES, DM_PICTURE_16_9).game), @"Fill applies at once: %@", NSStringFromCGRect(game.frame));
-    dm_setting_live("DM_PICTURE_FIT", "fit"); [root.view layoutIfNeeded];
-    XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game), @"and Fit brings the bars back: %@", NSStringFromCGRect(game.frame));
+    UIView *game = [root valueForKey:@"game"];
+    UIView *pad = [root valueForKey:@"pad"];
+    NSPredicate *touchControlsActive = [NSPredicate predicateWithFormat:@"padOff == NO"];
+    XCTNSPredicateExpectation *ready = [[XCTNSPredicateExpectation alloc] initWithPredicate:touchControlsActive object:pad];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[ready] timeout:5.0], XCTWaiterResultCompleted);
+    CGRect originalFrame = root.view.frame;
+    UIViewAutoresizing originalMask = root.view.autoresizingMask;
+    root.view.autoresizingMask = UIViewAutoresizingNone;
+    @try {
+        CGRect landscape = CGRectMake(0, 0, 1133, 744);
+        root.view.frame = landscape;
+        [root.view setNeedsLayout]; [root.view layoutIfNeeded];
+        DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+
+        dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
+        dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
+        dm_setting_live("DM_VIEWPORT_X", "1.00");
+        dm_setting_live("DM_VIEWPORT_Y", "-1.00");
+        [root.view layoutIfNeeded];
+        DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+
+        // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
+        [pad setValue:@YES forKey:@"tap"];
+        DuoFakeTouch *margin = [self touchAt:CGPointMake(CGRectGetMinX(custom.game) - 40, CGRectGetMidY(custom.game)) time:1];
+        DuoFakeTouch *inside = [self touchAt:CGPointMake(CGRectGetMinX(custom.game) + custom.game.size.width * 0.25, CGRectGetMidY(custom.game)) time:1];
+        [self beginTouches:@[margin, inside] onPad:pad];
+        DuoHarnessInput input = duo_harness_input();
+        XCTAssertEqual(input.touch_count, 1);
+        XCTAssertEqualWithAccuracy(input.touches[0].x, 0.25, 0.001);
+        XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+
+        // Adjusting position mid-game releases held touches and remaps subsequent touches to the new rect.
+        dm_setting_live("DM_VIEWPORT_X", "-1.00");
+        [root.view layoutIfNeeded];
+        DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
+        DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
+        [self beginTouches:@[after] onPad:pad];
+        input = duo_harness_input();
+        XCTAssertEqual(input.touch_count, 1);
+        XCTAssertEqualWithAccuracy(input.touches[0].x, 0.75, 0.001);
+        XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+        [self endTouches:@[after] onPad:pad cancelled:NO];
+        [pad setValue:@NO forKey:@"tap"];
+    } @finally {
+        dm_setting_live("DM_VIEWPORT_CUSTOM", "0");
+        dm_setting_live("DM_VIEWPORT_SCALE", "1.00");
+        dm_setting_live("DM_VIEWPORT_X", "0");
+        dm_setting_live("DM_VIEWPORT_Y", "0");
+        root.view.frame = originalFrame;
+        root.view.autoresizingMask = originalMask;
+        [root.view setNeedsLayout];
+        [root.view layoutIfNeeded];
+    }
 
     dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
     dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);

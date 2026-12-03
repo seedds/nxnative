@@ -44,6 +44,7 @@ jobs:
       - name: Run each harness
         env:
           SECONDS_EACH: ${{ github.event.inputs.seconds || '60' }}
+          DM_YAZ0_NATIVE: '0'   # keep the Python fuzzer on the pure-Python Yaz0 fallback; yaz0.c is tested under ASan/UBSan in tests.yml
         run: |
           mkdir -p findings logs
           failed=0

@@ -1,0 +1,9 @@
+# Fresh save: skip the opening movie, choose Start Single Player and accept the tutorial.
+save	new
+keys	12:A,13:A,17:A,21:A,23:A
+secs	38
+quick	34
+reach	1200@32
+shots	29,34
+window	28	10
+prebuild	off

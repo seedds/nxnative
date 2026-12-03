@@ -27,7 +27,7 @@ _Noreturn static void die(const char *format,...) {
     fprintf(stderr,"unexpected fatal\n");exit(90);
 }
 
-static int initialized, raster_calls, backend_calls, init_result=1, backend_result=1;
+static int initialized, raster_calls, backend_calls, device_untracks, init_result=1, backend_result=1;
 static int count_seen;
 static uint32_t trace_seen, callable_seen, flags_seen;
 static uint64_t serial_to_assign=123;
@@ -51,6 +51,10 @@ static NVNboolean h_nvnProgramInitialize(NVNprogram *program,NVNdevice *device) 
 }
 static NVNboolean h_nvnProgramSetShaders(NVNprogram *program,int n,const NVNshaderData *shaders) {
     (void)program;raster_calls++;count_seen=n;modules_seen=shaders;return 1;
+}
+static void program_track_device(const NVNprogram *program, const NVNdevice *device) {
+    CHECK((const prog_t *)program == program_seen && device == NULL);
+    device_untracks++;
 }
 int mtl_rt_program_set(prog_t *program,int n,const NVNshaderData *modules,uint32_t trace,uint32_t callable,uint32_t flags) {
     require_submit_lock();
@@ -122,8 +126,10 @@ static void builder(void) {
     CHECK(program_records == 1 && recorded_program.serial == 123);
     backend_result=0;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && ((prog_t *)&program)->serial==0);
+    CHECK(device_untracks == 1);
     backend_result=1;serial_to_assign=0;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0); // No fake success from a backend without a serial.
+    CHECK(device_untracks == 2);
     serial_to_assign=123;init_result=0;
     int before=backend_calls;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && backend_calls==before);

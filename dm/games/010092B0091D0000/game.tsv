@@ -1,5 +1,5 @@
 # Team Sonic Racing (Sumo Digital's engine), SDK 5.6.0, NVN, Wwise.
-# Started from the NSP script's provisional profile; brought up on the Mac with no change to it beyond its comments and app category (README.md).
+# Started from the NSP script's provisional Mac profile (README.md).
 
 # ---- Identity ----
 title_id	010092B0091D0000
@@ -29,6 +29,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 # the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
 sys_resource	0x0
+
+# ---- Frame rate ----
+# The race clock follows elapsed time. Present each frame on one refresh by default.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/data/=data

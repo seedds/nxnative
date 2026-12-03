@@ -1058,6 +1058,49 @@ static void merge_case(void) {
     rec_drain();
     atomic_fetch_sub(&g_rx_busy_hold, hold_lim);
     CHECK(g_rx_merged - merged0 == 2 && g_rx_cbs == cbs0 + 1 && atomic_load(&g_rx_need_fence) >= fw, "blocking waiter keeps queued submissions merged in one commit and wakes flush");
+    CHECK(atomic_load(&g_rx_queued) == 0, "merged commits clear g_rx_queued");
+}
+
+// Under Metal encoding on its own thread, pass_split_try() must count main command buffers already queued to the encode thread
+// (g_rx_queued), not only commits that have reached g_q4 (rx_inflight()): otherwise draw 512 sees rx_inflight() == 0 before
+// the encode thread has committed split #1 and blindly triggers a second pass split.
+static void pass_split_queued_case(void) {
+    if (!rec_on()) return;
+    tex_t colour; target(&colour, 99830);
+    rec_drain();
+    for (int i = 0; i < 20000 && (atomic_load(&g_seg_inflight) || atomic_load(&g_rx_fly)); i++) usleep(100);
+    for (int i = 0; i < 20000 && rx_work_pending(); i++) usleep(100);
+    CHECK(atomic_load(&g_rx_queued) == 0, "pass split: no main commits queued at start");
+    uint64_t splits0 = g_pass_splits;
+    int step = pass_split_draws();
+    if (step < cut_draws()) step = cut_draws();
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    g_setrt_n++;
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &colour;
+    // Gate the encode thread inside the first segment so RO_COMMIT stays queued in the ring buffer with rx_inflight() == 0.
+    dispatch_semaphore_t gate = dispatch_semaphore_create(0);
+    rec_cb_block(g_cb, ^(id<MTL4CommandBuffer> cb) { (void)cb; dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); });
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    g_stat_draw += (uint64_t)step;
+    pass_split_try();
+    CHECK(g_pass_splits == splits0 + 1 && g_split_n == 1 && !g_enc, "pass split: first split fires while GPU is idle");
+    CHECK(atomic_load(&g_rx_queued) == 1 && rx_inflight() == 0 && rx_work_pending(), "pass split: first split stays counted as queued before encode thread commits it");
+    // Reopen the same NVN pass (g_setrt_n unchanged) and reach the next split threshold while split #1 is still queued on the encode thread.
+    clear(MTLClearColorMake(0, 1, 0, 1));
+    g_stat_draw += (uint64_t)step;
+    pass_split_try();
+    CHECK(g_pass_splits == splits0 + 1 && g_split_n == 1 && g_enc != nil, "pass split: second split does not fire while split #1 is still queued on the encode thread");
+    // Release split #1, wait for it to commit and complete on the GPU, then verify a second split fires once the GPU is genuinely idle again.
+    dispatch_semaphore_signal(gate);
+    for (int i = 0; i < 50000 && rx_work_pending(); i++) usleep(100);
+    CHECK(!rx_work_pending() && atomic_load(&g_rx_queued) == 0, "pass split: queued count clears once split #1 commits and completes");
+    pass_split_try();
+    CHECK(g_pass_splits == splits0 + 2 && g_split_n == 2 && !g_enc, "pass split: second split fires once split #1 has drained and GPU is idle again");
+    clear(MTLClearColorMake(0, 0, 1, 1)); rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "pass split: submission completes");
+    rec_drain();
+    CHECK(atomic_load(&g_rx_queued) == 0, "pass split: queued count returns to zero after submission");
+    mtl_tex_release(&colour);
 }
 
 // Output-mapping-only fixture (no rewritable sample): main0 writes magenta to color(0); main0_f remaps
@@ -1437,6 +1480,44 @@ static void read_only_depth_case(void) {
     g_vis_counting = saved_counting;
     g_vis_need = saved_need;
 }
+static void probe_split_depth_case(id<MTLLibrary> lib) {
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    __typeof__(S.ds) saved_ds = S.ds;
+    __typeof__(S.ms) saved_ms = S.ms;
+    __typeof__(S.color) saved_color = S.color;
+    __typeof__(g_pass) saved_pass = g_pass;
+    g_pass.hd = 1; g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm;
+    S.ds.dt = 1; S.ds.dw = 1; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
+    S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_COPY; S.color.blend_en = 0;
+    fs->rf.pool = 1; fs->rf.tex_pool = 0;
+    CHECK(!pm_depth_late(pr, 0), "sampler/image-only pool shader does not split");
+    fs->rf.tex_pool = 1; fs->rf.early_z = 1; fs->has_alpha = 1; fs->has_logic = 1;
+    CHECK(!pm_depth_late(pr, 0), "main0 with baked [[early_fragment_tests]] never splits even with has_alpha/has_logic");
+    fs->rf.early_z = 0; fs->rf.writes_depth = 1;
+    CHECK(!pm_depth_late(pr, 0), "shader writing custom [[depth(...)]] does not split");
+    fs->rf.writes_depth = 0; fs->early_fn = [lib newFunctionWithName:@"f"]; fs->early_read_only = 0;
+    CHECK(!pm_depth_late(pr, 0), "opaque early_fn shader does not split when alpha/logic/a2c are off");
+    S.ms.a2c = 1;
+    CHECK(pm_depth_late(pr, 0), "alpha-to-coverage disables early_fn so probe splits");
+    S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_GREATER;
+    CHECK(pm_depth_late(pr, 0), "active alpha test disables early_fn so probe splits");
+    S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_XOR;
+    CHECK(pm_depth_late(pr, 0), "active logic op disables early_fn so probe splits");
+    S.color.logic_op = NVN_LOGIC_OP_COPY;
+    // Discarding pool shader (early_read_only = 1): OoT Lens wall writes depth -> must split.
+    fs->early_read_only = 1;
+    CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "discarding depth-writing pool draw splits");
+    // Read-only EQUAL redraw: uses early_fn when stencil/occlusion are off (no split), splits when stencil blocks early_fn.
+    S.ds.dw = 0; S.ds.df = NVN_DEPTH_FUNC_EQUAL;
+    CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw with early_fn active does not split");
+    S.ds.st = 1;
+    CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw blocked from early_fn by stencil splits");
+    S.ds.df = NVN_DEPTH_FUNC_ALWAYS;
+    CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only ALWAYS depth draw does not split");
+    S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.dw = 1; g_pass.hd = 0;
+    CHECK(!pm_depth_late(pr, 0), "depthless render pass does not split");
+    S.ds = saved_ds; S.ms = saved_ms; S.color = saved_color; g_pass = saved_pass;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -1459,6 +1540,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         options:nil error:&error];
     CHECK(lib != nil, "synthetic shader compiles");
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
+    probe_split_depth_case(lib);
     NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
     fs->stage = 1; strcpy(fs->key, "0123456789abcdef"); fs->fn = [lib newFunctionWithName:@"f"];
     fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
@@ -1501,6 +1583,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     pool_depth_snapshot_case();
     cut_boundary_case();
     merge_case();
+    pass_split_queued_case();
     printf("feedback snapshot: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 } }

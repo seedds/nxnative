@@ -4,6 +4,9 @@
 #include "../tex/nvn_deswizzle.h"
 #include <time.h>
 void *front_metal_layer(void) { return NULL; }   // no window in unit tests: present only counts
+static int g_test_screen_hz, g_test_screen_vrr;
+int front_screen_max_fps(void) { return g_test_screen_hz; }
+int front_screen_variable_refresh(void) { return g_test_screen_vrr; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // no guest modules in unit tests
 module_t *g_mod; int g_nmod;                            // host symbols that crash.c depends on
 void svc_thread_dump(void) {}
@@ -392,6 +395,73 @@ int main(void) {
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
     }
+    // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
+    // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
+    // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.
+    { win_t w={.interval=2};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      unsetenv("DM_VRR");unsetenv("DM_PRESENT_LINK");g_test_screen_hz=120;g_test_screen_vrr=1;
+      EXPECT("VRR default off even on 120 Hz VRR screen",0,nvn_vrr_available());
+      setenv("DM_VRR","0",1);
+      EXPECT("DM_VRR=0: off",0,nvn_vrr_available());
+      setenv("DM_VRR","off",1);
+      EXPECT("DM_VRR=off: off",0,nvn_vrr_available());
+      setenv("DM_VRR","1",1);
+      EXPECT("DM_VRR=1 on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_vrr=0;
+      EXPECT("DM_VRR=1 on fixed 120 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=144;
+      EXPECT("DM_VRR=1 on fixed 144 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_vrr=1;g_test_screen_hz=60;
+      EXPECT("DM_VRR=1 on 60 Hz VRR screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=120;setenv("DM_PRESENT_LINK","1",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=1: not available",0,nvn_vrr_available());
+      setenv("DM_PRESENT_LINK","2",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=2: available",1,nvn_vrr_available());
+      unsetenv("DM_PRESENT_LINK");setenv("DM_VRR","auto",1);
+      EXPECT("DM_VRR=auto on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_hz=60;g_test_screen_vrr=0;setenv("DM_VRR","force",1);
+      EXPECT("DM_VRR=force without VRR screen: available",1,nvn_vrr_available());
+      present_period(&w);g_itv2_since=(now_ns()-2000000000ull)|1;
+      EXPECT("interval 2 held a second before VRR: 30 Hz link",30,nvn_game_fps());
+      nvn_vrr_set(45);
+      EXPECT("VRR 45: active rate",45,nvn_vrr_fps());
+      EXPECT("VRR 45: period ns",22222222,present_period(&w));
+      EXPECT("VRR 45: one vsync, interval 2 not held",1,present_itv(&w));
+      EXPECT("VRR 45: no 30 Hz link",60,nvn_game_fps());
+      EXPECT("VRR 45: link target Hz for ready/wait",45,link_target_hz());
+      w.interval=0;
+      EXPECT("VRR 45 with interval 0: still paced",0,present_unpaced(&w));
+      w.interval=2;
+      nvn_vrr_set(40);
+      EXPECT("VRR 40: period ns",25000000,present_period(&w));
+      g_hold_ring[3]=1;g_hold_ring[4]=1;g_vrr_ms_ring[3]=25.0;g_vrr_ms_ring[4]=25.0;
+      EXPECT("VRR 40: pres_expect_ms is 25 ms",25,(int)(pres_expect_ms(4)+0.5));
+      g_vrr_ms_ring[3]=0;g_vrr_ms_ring[4]=0;
+      nvn_vrr_set(60);
+      EXPECT("VRR 60: period ns",16666666,present_period(&w));
+      nvn_vrr_set(500);
+      EXPECT("VRR above 120 clamped to 120",8333333,present_period(&w));
+      setenv("DM_VRR","1",1);g_test_screen_vrr=0;g_test_screen_hz=120;
+      EXPECT("losing VRR screen deactivates active rate",0,nvn_vrr_fps());
+      EXPECT("losing VRR screen restores interval 2",2,present_itv(&w));
+      setenv("DM_VRR","force",1);nvn_vrr_set(0);
+      EXPECT("VRR cleared: interval 2 again",2,present_itv(&w));
+      EXPECT("VRR cleared: interval 2 period",33333333,present_period(&w));
+      EXPECT("VRR cleared: link_target_hz is 0",0,link_target_hz());
+      // Precedence: frame step page, engine present cap, and elapsed-time pacing suppress VRR
+      nvn_vrr_set(45);
+      _Alignas(8) uint8_t state[64]={0};float cap=60;memcpy(state,&cap,4);dm_fps_state=state;
+      EXPECT("frame step page: no VRR",0,nvn_vrr_available());
+      EXPECT("frame step page: own period, not VRR rate",16666666,present_period(&w));
+      dm_fps_state=NULL;setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
+      EXPECT("engine 30 cap: no VRR",0,nvn_vrr_available());
+      EXPECT("engine 30 cap: 30 fps period, not VRR rate",33333333,present_period(&w));
+      setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;atomic_store(&g_variable_due,1);
+      EXPECT("elapsed-time pacing: no VRR",0,nvn_vrr_available());
+      atomic_store(&g_variable_due,0);nvn_vrr_set(0);
+      unsetenv("DM_VRR");unsetenv("DM_FPS_TARGET");unsetenv("DM_PRESENT_LINK");
+      g_test_screen_hz=0;g_test_screen_vrr=0;g_present_cap=-1;nvn_present_config(0,0);
+    }
     // No frame step page and no engine limiter the host writes (a main the profile's
     // stubs or limiter rows do not know): nothing makes the game follow the cap, so
     // presentation keeps the game's own interval (Tears of the Kingdom 1.4.2 at 2x).
@@ -425,7 +495,7 @@ int main(void) {
     // [prev, st] span actually crosses the pause (paying back 0 vsyncs), and back-to-back window events across Acquire/Present each land on their own frame
     {
       win_t w = {.interval = 1}; _Alignas(8) uint8_t state[64] = {0}; float cap = 60; memcpy(state, &cap, 4);
-      dm_fps_state = state; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; atomic_store(&g_fs_k, 0);
+      dm_fps_state = state; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       const uint64_t vs = 16666667ull; uint64_t t = 1000000000ull;
       // Startup events before frame 1's acquire are absorbed without triggering a stall
       atomic_store(&g_test_focus_in, t - 5000000ull); dm_fstep_settle();
@@ -454,8 +524,48 @@ int main(void) {
       t += vs; g_fs_start = t; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq);
       w.presents = 6; fstep_tick(&w, 60);
       EXPECT("fstep settle: event after acquire lands on frame 6", 3, g_fs.stalls);
-      dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; atomic_store(&g_fs_k, 0);
+      dm_fps_state = NULL; g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0}; atomic_store(&g_fs_k, 0);
       atomic_store(&g_test_focus_in, 0); g_fs_start = g_fs_wait = 0;
+    }
+    {
+        _Alignas(8) uint8_t state[FSTEP_LATCHED_OFF + sizeof(float)] = {0};
+        win_t w = {.interval = 2};
+        uint64_t start = now_ns();
+        nvn_fstep_target_put(state, 60);
+        dm_fps_state = state; dm_fps_variable = 1;
+        g_fs_start = start;
+        fstep_tick(&w, 60);
+        EXPECT("variable: first ratio is one nominal frame", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        unsigned ticks = 0;
+        for (int i = 1; i <= 40; ++i) {
+            g_fs_start = start + i * 18700000ull;
+            fstep_tick(&w, 60);
+            uint64_t pair = __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE);
+            ticks += (unsigned)(pair >> 32);
+        }
+        EXPECT("variable: packed steps conserve 44.88 vsyncs over 40 frames", 45, ticks);
+        EXPECT("variable: 18.7 ms frames retain their fractional step", 561, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        EXPECT("variable: no integer 30 fps hold", 16666666, present_period(&w));
+        uint64_t due = atomic_load(&g_variable_due);
+        EXPECT("variable: deadline uses the frame start", start + 40 * 18700000ull + 16666666ull, due);
+        EXPECT("variable: early acquire poll is not ready", 0, acq_pace_ready(&w, 0));
+        int waited = 0;
+        EXPECT("variable: timeout retains outstanding acquire", 0, acq_pace_do(&w, 0, 0, now_ns(), &waited));
+        EXPECT("variable: polling does not advance the deadline", due, atomic_load(&g_variable_due));
+        g_fs_start = due + 2000000; g_fs_timer_slip = 2000000; fstep_tick(&w, 60);
+        EXPECT("variable: a 2 ms timer overshoot does not shift the following deadline", due + 16666666, atomic_load(&g_variable_due));
+        g_fs_start = due + 36000000; g_fs_timer_slip = 19000000; fstep_tick(&w, 60);
+        EXPECT("variable: missing a period starts a fresh timer", due + 36000000 + 16666666, atomic_load(&g_variable_due));
+        state[0x24] = 2; fstep_tick(&w, 60);
+        EXPECT("variable: game override takes the integer path", 0, atomic_load(&g_variable_due));
+        EXPECT("variable: fixed step clears both published clocks", 0, __atomic_load_n((uint64_t *)(state + FSTEP_RATIO_OFF), __ATOMIC_ACQUIRE));
+        state[0x24] = 0; state[4] = 1; fstep_tick(&w, 60);
+        EXPECT("variable: a 60-picture movie keeps its own clock", 0, atomic_load(&g_variable_due));
+        state[4] = 0; fstep_tick(&w, 60);
+        EXPECT("variable: normal play resumes without catch-up", 500, lroundf(nvn_fstep_target(state + FSTEP_RATIO_OFF) * 1000));
+        fstep_tick(&w, 30);
+        EXPECT("variable: a thermal or movie cap keeps integer pacing", 0, atomic_load(&g_variable_due));
+        dm_fps_state = NULL; dm_fps_variable = 0; atomic_store(&g_fs_k, 0);
     }
     crash_install();   // the same SIGSEGV / SIGBUS handling as production (the page-fault hook is dispatched from within it)
     // 1. Bootstrap address lookup: bootstrap gets GetProcAddress, then uses it to get all the names

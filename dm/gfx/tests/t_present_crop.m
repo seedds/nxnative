@@ -445,6 +445,24 @@ static void check_external_screenshots(void) {
 }
 #endif
 
+typedef struct { dispatch_semaphore_t sem; int calls; int w, h; uint8_t rgb[3]; } cap_box;
+static void cap_test_cb(void *cgimage, void *ctx) {
+    cap_box *b = (cap_box *)ctx;
+    b->calls++;
+    CGImageRef img = (CGImageRef)cgimage;
+    if (img) {
+        b->w = (int)CGImageGetWidth(img);
+        b->h = (int)CGImageGetHeight(img);
+        uint8_t px[4] = {0};
+        CGColorSpaceRef cs = CGColorSpaceCreateWithName(kCGColorSpaceSRGB);
+        CGContextRef cx = CGBitmapContextCreate(px, 1, 1, 8, 4, cs, (CGBitmapInfo)kCGImageAlphaNoneSkipLast);
+        CGContextDrawImage(cx, CGRectMake(-(b->w / 2), -(b->h / 2), b->w, b->h), img);
+        CGContextRelease(cx); CGColorSpaceRelease(cs);
+        b->rgb[0] = px[0]; b->rgb[1] = px[1]; b->rgb[2] = px[2];
+    }
+    if (b->sem) dispatch_semaphore_signal(b->sem);
+}
+
 int main(int argc, char **argv) { @autoreleasepool {
     mtl_init();
 #ifndef CROP_LEGACY_HEADER
@@ -767,38 +785,6 @@ int main(int argc, char **argv) { @autoreleasepool {
             EXPECT(m4?"Metal 4: 5:4 crop fills a 5:4 canvas with no bars":"classic: 5:4 crop fills a 5:4 canvas with no bars",0,bad);free(o);res_remove(ot);
         }
         mtl_present_screen(0,0);
-        // Picture Fill on the Mac (present_cover + present_fit): crops sides on 16:10, crops top/bottom on 21:9, leaves equal shapes whole, and clamps extreme ratios.
-        {
-            NSUInteger r[4]={0,0,3840,2160}; present_cover(1920,1080,r,3456,2160);
-            EXPECT("Fill 16:10: left edge",192,(int)r[0]); EXPECT("Fill 16:10: width",3456,(int)r[2]); EXPECT("Fill 16:10: full height",2160,(int)r[3]);
-            NSUInteger t[4]={0,0,3840,2160}; present_cover(1920,1080,t,21,9);
-            EXPECT("Fill 21:9: full width",3840,(int)t[2]); EXPECT("Fill 21:9: height",1646,(int)t[3]); EXPECT("Fill 21:9: top edge",257,(int)t[1]);
-            NSUInteger e[4]={10,20,1920,1080}; present_cover(1920,1080,e,3840,2160);
-            EXPECT("Fill 16:9 on 16:9: unchanged x",10,(int)e[0]); EXPECT("Fill 16:9 on 16:9: unchanged width",1920,(int)e[2]);
-            NSUInteger thin[4]={0,0,10,10}; present_cover(1920,1080,thin,1,10000);
-            EXPECT("Fill extreme narrow: width clamped to at least 1",1,(int)thin[2]);
-            // Real GPU render in both Metal 3 and Metal 4: 320x180 (16:9) with red side bands [0..15] and [304..319] into 288x180 (16:10) with Fill enabled.
-            MTLTextureDescriptor *fd=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:320 height:180 mipmapped:NO];
-            fd.storageMode=MTLStorageModeShared; fd.usage=MTLTextureUsageShaderRead;
-            id<MTLTexture> fsrc=[g_dev newTextureWithDescriptor:fd];
-            uint8_t *fp=calloc(320*180,4);
-            for(int y=0;y<180;y++) for(int x=0;x<320;x++) memcpy(fp+4*(y*320+x), (x<16||x>=304)?colors[0]:colors[1], 4);
-            [fsrc replaceRegion:MTLRegionMake2D(0,0,320,180) mipmapLevel:0 withBytes:fp bytesPerRow:320*4]; free(fp);
-            res_add(fsrc); res_commit();
-            int prev_fill=g_present_fill; g_present_fill=1;
-            for(int m4=0;m4<2;m4++) {
-                MTLTextureDescriptor *od=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:288 height:180 mipmapped:NO];
-                od.storageMode=MTLStorageModeShared; od.usage=MTLTextureUsageRenderTarget;
-                id<MTLTexture> ot=[g_dev newTextureWithDescriptor:od]; res_add(ot); res_commit();
-                if(m4) EXPECT("Metal 4 Fill present",PRESENT_STANDARD,present_offscreen_wait(fsrc,NULL,ot));
-                else { id<MTLCommandBuffer> cb=[g_q commandBuffer]; EXPECT("classic Fill present",1,present_encode(cb,fsrc,ot,NULL)); [cb commit]; [cb waitUntilCompleted]; }
-                uint8_t *o=malloc(288*180*4); [ot getBytes:o bytesPerRow:288*4 fromRegion:MTLRegionMake2D(0,0,288,180) mipmapLevel:0];
-                int bad=0; for(int i=0;i<288*180;i++) bad+=memcmp(o+4*i,colors[1],4)!=0;
-                EXPECT(m4?"Metal 4 Fill 16:9 on 16:10: side bands cropped, full green":"classic Fill 16:9 on 16:10: side bands cropped, full green",0,bad);
-                free(o); res_remove(ot);
-            }
-            g_present_fill=prev_fill; res_remove(fsrc);
-        }
         // The front end's layout and the mouse follow the same shape, not the crop's (front_picture_shape): a real present of the 5:4 crop
         tex_t st={.magic=MAGIC('T', 'E', 'X', 0), .serial =10002};st.d.width=TW;st.d.height=TH;st.d.depth=st.d.levels=1;st.d.format=NVN_FORMAT_RGBA8;st.d.target=NVN_TEXTURE_TARGET_2D;serial_put(st.serial,sw);
         win_t w3={.ntex=1};w3.tex[0]=(NVNtexture *)&st;set((NVNwindow *)&w3,crop54[0],crop54[1],crop54[2],crop54[3]);
@@ -861,6 +847,47 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
         mtl_present_layer(0, 0);
         res_remove(zsrc);
+    }
+    {   // Clean native-resolution capture (dm_gfx_capture_next): cropped portrait backing texture produces the cropped landscape dimensions without letterboxing, anamorphic crops
+        // expand along one axis to the presented aspect, and replacement / cancellation deliver NULL exactly once.
+        MTLTextureDescriptor *ud=[MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:64 height:128 mipmapped:NO];
+        ud.storageMode=MTLStorageModeShared; ud.usage=MTLTextureUsageShaderRead;
+        id<MTLTexture> union_tex=[g_dev newTextureWithDescriptor:ud];
+        uint8_t upx[64*128*4];
+        for(int y=0;y<128;y++) for(int x=0;x<64;x++){
+            int in_crop = x>=8 && x<40 && y>=20 && y<38;
+            int idx=(y*64+x)*4;
+            upx[idx+0]=in_crop?180:10; upx[idx+1]=in_crop?90:220; upx[idx+2]=in_crop?45:30; upx[idx+3]=255;
+        }
+        [union_tex replaceRegion:MTLRegionMake2D(0,0,64,128) mipmapLevel:0 withBytes:upx bytesPerRow:64*4];
+        res_add(union_tex); res_commit();
+        const int crop_ls[4]={8,20,32,18};   // 16:9 landscape crop inside a 64x128 portrait union texture
+        size_t cw=0, ch=0;
+        EXPECT("native capture size of cropped union texture succeeds",1,present_capture_size(union_tex,crop_ls,&cw,&ch));
+        EXPECT("native capture width matches crop (not backing texture)",32,(int)cw);
+        EXPECT("native capture height matches crop (not backing texture)",18,(int)ch);
+        const int crop_ana[4]={0,0,20,16};   // 5:4 anamorphic crop presented in a 16:9 layer
+        EXPECT("native capture size of anamorphic crop succeeds",1,present_capture_size(union_tex,crop_ana,&cw,&ch));
+        EXPECT("anamorphic crop expands width to 16:9",28,(int)cw);
+        EXPECT("anamorphic crop keeps vertical resolution",16,(int)ch);
+        cap_box box = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        // Capture callback defined at file scope (cap_test_cb)
+        uint64_t id1 = dm_gfx_capture_next(cap_test_cb, &box);
+        cap_box box2 = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        uint64_t id2 = dm_gfx_capture_next(cap_test_cb, &box2);
+        EXPECT("replacing a pending capture notifies the superseded request with NULL",1,box.calls==1 && box.w==0);
+        dm_gfx_capture_cancel(id1);   // stale id must not cancel id2
+        EXPECT("cancelling a stale capture id leaves the active request intact",0,box2.calls);
+        dm_gfx_capture_cancel(id2);
+        EXPECT("cancelling the active capture id notifies it with NULL",1,box2.calls==1 && box2.w==0);
+        cap_box box3 = { dispatch_semaphore_create(0), 0, 0, 0, {0,0,0} };
+        (void)dm_gfx_capture_next(cap_test_cb, &box3);
+        grab_capture(union_tex, crop_ls);
+        EXPECT("native capture completes asynchronously",0,(int)dispatch_semaphore_wait(box3.sem,dispatch_time(DISPATCH_TIME_NOW,10*NSEC_PER_SEC)));
+        EXPECT("native capture image width",32,box3.w);
+        EXPECT("native capture image height",18,box3.h);
+        EXPECT("native capture reads the cropped landscape pixels, not outside",1,abs((int)box3.rgb[0]-180)<=2 && abs((int)box3.rgb[1]-90)<=2 && abs((int)box3.rgb[2]-45)<=2);
+        res_remove(union_tex);
     }
 #endif
     h_nvnQueueFinalize(&queue);

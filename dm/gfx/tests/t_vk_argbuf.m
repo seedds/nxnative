@@ -503,6 +503,32 @@ static void test_resource_table(void) {
     const shinfo *compute = sh_find("3000000000000008"), *geometry = sh_find("3000000000000009");
     CHECK(compute && compute->comp && compute->wg[0] == 8 && compute->wg[1] == 4 && compute->wg[2] == 1 && geometry && geometry->geom_vp == 2,
           "complete compute and geometry stage metadata survives loading");
+    FILE *crlf = tmpfile(); CHECK(crlf != NULL, "CRLF shader table created");
+    if (crlf) {
+        fputs("# CRLF table\r\n\r\n"
+              "3000000000000010\tfrag\tu:0.0=0 t:0.1=0\r\n"
+              "3000000000000011\tvert\t\r\n"
+              "3000000000000012\tfrag\tu:0.0=0\t/crlf.frag\r\n"
+              "3000000000000013\tfrag\tu:0.0=0\t/multi.frag\t1111222233334444\t3000000000000013_4_1111222233334444\r\n"
+              "3000000000000014\tfrag\tu:0.0=0\t/multi.frag\t1111222233334444\r\n"
+              "3000000000000015\tfrag\tu:0.0=0\t/multi.frag\t1111222233334444\t\r\n"
+              "3000000000000018\tfrag\tu:0.0=0\t/multi.frag\t1111222233334444\n"
+              "3000000000000016\tvert\r\n"
+              "\r3000000000000017\tvert\t\r\n", crlf);
+        CHECK(fseek(crlf, 0, SEEK_SET) == 0, "CRLF shader table rewound for loading");
+        sh_read_table(crlf); fclose(crlf);   // appends onto non-empty g_sh, exercising cap = g_nsh
+        const shinfo *c3 = sh_find("3000000000000010"), *ce = sh_find("3000000000000011"), *c4 = sh_find("3000000000000012"),
+                     *c6 = sh_find("3000000000000013"), *c5 = sh_find("3000000000000014"), *c5e = sh_find("3000000000000015"),
+                     *l5 = sh_find("3000000000000018");
+        CHECK(g_nsh == 11 && !sh_find("3000000000000016") && !sh_find("3000000000000017"),
+              "CRLF rows load alongside existing entries while malformed 2-column and CR-prefixed rows are refused");
+        CHECK(c3 && c3->nres == 2 && ce && ce->nres == 0 && c4 && c4->nres == 1 && !c4->entry[0] && !c4->metal[0],
+              "3- and 4-column CRLF rows parse resources cleanly without trailing CR");
+        CHECK(c6 && !strcmp(c6->entry, "1111222233334444") && !strcmp(c6->metal, "3000000000000013_4_1111222233334444"),
+              "6-column CRLF rows preserve entry and Metal function names without trailing CR");
+        CHECK(c5 && !c5->entry[0] && !c5->metal[0] && c5e && !c5e->entry[0] && !c5e->metal[0] && l5 && !l5->entry[0] && !l5->metal[0],
+              "missing or empty Metal function name never leaves a populated entry key");
+    }
     for (int i = 0; i < g_nsh; i++) free(g_sh[i].res);
     free(g_sh); g_sh = previous; g_nsh = previous_count;
 }

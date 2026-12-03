@@ -1,0 +1,36 @@
+# Voice of Cards: The Isle Dragon Roars 1.0.3 (v196608), Nintendo SDK 10.4.1, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010071400F836000
+program_id	010071400F836000
+
+# ---- App ----
+name	Voice of Cards: The Isle Dragon Roars
+ipa	VoiceOfCardsTheIsleDragonRoars.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=e7b04016085aa0478c02ec0acb797830	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.acb:.assets:.bundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Startup regions reached alias +3.30 GiB.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero. Prebuild uses the same vertex entry as live draws.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Voice of Cards: The Isle Dragon Roars shaders

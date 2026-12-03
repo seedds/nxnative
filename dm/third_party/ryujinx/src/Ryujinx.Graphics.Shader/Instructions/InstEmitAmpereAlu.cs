@@ -63,6 +63,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x017, InstName.Imnmx, AImnmx);
             alu(0x085, InstName.Imnmx, AImnmx, uniform: true);
             alu(0x013, InstName.I2i, AIabs);
+            alu(0x038, InstName.I2i, AI2i);
             alu(0x016, InstName.Prmt, APrmt);
             alu(0x096, InstName.Prmt, APrmt, uniform: true);
             alu(0x109, InstName.Popc, APopc);
@@ -95,6 +96,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x203, InstName.P2r, AP2r, N);
             x(0x81c, InstName.Psetp, APlop3, N, writesRd: false);
             x(0x89c, InstName.Psetp, APlop3, N, uniform: true, writesRd: false);
+            x(0x21f, InstName.Psetp, APlop3Sign, N, writesRd: false);
             x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
             x(0x806, InstName.Vote, AVote, N);
             x(0x886, InstName.Vote, AVote, N);
@@ -148,6 +150,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
                     res = context.FPMultiply(res, scaleF);
                 }
             }
+            else if (mode == RoundMode.Rz && scaleF == null)
+            {
+                // Defer unscaled f32 FMUL.RZ until SSA so compiler-boilerplate IPA perspective divides and
+                // 1/(2pi) MUFU.SIN/COS pre-multiplies can drop software .RZ emulation without affecting general sites.
+                res = context.FPMultiply(fa, fb);
+                if (res.AsgOp is Operation mulOp)
+                {
+                    mulOp.FmulRzFlags = FmulRzFlags.Deferred
+                        | (x.Bit(80) ? FmulRzFlags.Ftz : FmulRzFlags.None)
+                        | (x.Bit(76) ? FmulRzFlags.Fmz : FmulRzFlags.None);
+                }
+            }
             else
             {
                 bool ftz = x.Bit(80);
@@ -176,21 +190,12 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, context.FPSaturate(res, x.Bit(77)));
         }
 
-        // FADD, FMUL, FFMA and 64-bit I2F use bits 78..79 for RN, RM, RP and RZ.
+        // FADD, FMUL, FFMA and 64-bit F2I / I2F use bits 78..79 for RN, RM, RP and RZ.
         private static RoundMode ARound(AmpereOp x) => (RoundMode)x.Bits(78, 80);
 
         // .FMZ (bit 76 of FMUL and FFMA, NAK's dnz): a product with a zero factor is zero, whatever the other factor (Direct3D 9's rule; Inf or NaN times 0 is 0, not NaN)
-        private static Operand AFmz(EmitterContext context, AmpereOp x, Operand a, Operand b, Operand res, Operand zeroProduct)
-        {
-            if (!x.Bit(76))
-            {
-                return res;
-            }
-
-            Operand zero = context.BitwiseOr(context.FPCompareEqual(a, ConstF(0)), context.FPCompareEqual(b, ConstF(0)));
-
-            return context.ConditionalSelect(zero, zeroProduct, res);
-        }
+        private static Operand AFmz(EmitterContext context, AmpereOp x, Operand a, Operand b, Operand res, Operand zeroProduct) =>
+            FPApplyFmz(context, x.Bit(76), a, b, res, zeroProduct);
 
         public static void AFmnmx(EmitterContext context)
         {
@@ -273,6 +278,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 6 => context.UnpackDouble2x32High(context.FPReciprocal(context.PackDouble2x32(Const(0), res), Instruction.FP64)),
                 7 => context.UnpackDouble2x32High(context.FPReciprocalSquareRoot(context.PackDouble2x32(Const(0), res), Instruction.FP64)),
                 8 => context.FPSquareRoot(res),
+                9 => context.FPHyperbolicTangent(res),
                 int op => throw AFail(context, $"MUFU op {op}"),
             };
 
@@ -401,22 +407,106 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return r;
         }
 
-        // F2I.U64 Rd:Rd+1, b (F32): the layout of F2I. The compiler's 32-bit division takes its reciprocal this way: I2F, RCP, IADD 0x1ffffffe (2^64 and two ulps down), F2I.U64, then the high word
-        // (Fire Emblem Fortune's Weave's Lighting compute shaders). The translator has 32-bit integers, so the two words are taken apart in float: a float's value has at most 24 significant
-        // bits, so the high word and the rest are exact, and the result is exact for every value in range
+        // F2I.S64 / .U64 Rd:Rd+1, b (F32): signed at 72, destination size at 75..76 (3 = 64-bit), .NTZ (NaN -> 0) at 77,
+        // rounding at 78..79 (RN, RM, RP, RZ), .FTZ at 80, source size at 84..85 (2 = F32).
+        // The compiler's 32-bit division takes its reciprocal through F2I.U64.TRUNC (Fire Emblem Fortune's Weave's
+        // Lighting compute shaders), and cvt.rzi.s64.f32 emits F2I.S64.TRUNC. The IR has 32-bit integers and Metal's
+        // fast math assumes no NaN or infinity, so build both result words from the float's bits: shift the 24-bit
+        // significand into {hi, lo} for e >= 150, or round the dropped fraction below 2^23 per the encoded mode.
+        // Out-of-range values (including +/-inf) saturate; NaN gives 0 with .NTZ and 0x8000000000000000 otherwise
+        // (NVIDIA PTX ISA cvt rule, matching the Orin on F2I.S64.TRUNC).
         public static void AF2i64(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             ASrc s = AOne(context, x);
 
-            if (x.Bits(84, 86) != 2 || x.Bits(75, 77) != 3 || x.Bit(72) || x.Bits(78, 80) != 3)
+            if (x.Bits(84, 86) != 2 || x.Bits(75, 77) != 3)
             {
-                throw AFail(context, "F2I to 64 bits other than an unsigned truncation of an F32");
+                throw AFail(context, "F2I to 64 bits other than from an F32 to a 64-bit integer");
             }
 
-            Operand f = AFloat(context, s);
-            Operand hi = context.FP32ConvertToU32(context.FPMultiply(f, ConstF(1.0f / 4294967296.0f)));
-            Operand lo = context.FP32ConvertToU32(context.FPSubtract(f, context.FPMultiply(context.IConvertU32ToFP32(hi), ConstF(4294967296.0f))));
+            bool signed = x.Bit(72);
+            bool ntz = x.Bit(77);
+            bool ftz = x.Bit(80);
+            RoundMode mode = ARound(x);
+            Operand Sel(Operand c, Operand t, Operand f) => context.ConditionalSelect(c, t, f);
+
+            Operand bits = AGet(context, s);
+            if (s.Abs)
+            {
+                bits = context.BitwiseAnd(bits, Const(0x7fffffff));
+            }
+
+            if (s.Neg)
+            {
+                bits = context.BitwiseExclusiveOr(bits, Const(int.MinValue));
+            }
+
+            Operand neg = context.ICompareLess(bits, Const(0));
+            Operand e = context.BitwiseAnd(context.ShiftRightU32(bits, Const(23)), Const(0xff));
+            Operand m = context.BitwiseAnd(bits, Const(0x7fffff));
+            Operand zeroExp = context.ICompareEqual(e, Const(0));
+            Operand nan = context.BitwiseAnd(context.ICompareEqual(e, Const(0xff)), context.ICompareNotEqual(m, Const(0)));
+            Operand sig = Sel(zeroExp, ftz ? Const(0) : m, context.BitwiseOr(m, Const(0x800000)));
+
+            // Magnitude is sig * 2^(max(e, 1) - 150). For e >= 150 it is an exact integer: shift sig left by
+            // clamp(e - 150, 0, 40) across the two words while keeping every shift count in [0, 31].
+            Operand left = context.IMinimumS32(context.IMaximumS32(context.ISubtract(e, Const(150)), Const(0)), Const(40));
+            Operand leftLo = context.IMinimumS32(left, Const(31));
+            Operand wide = context.ICompareGreaterOrEqual(left, Const(32));
+            Operand bigLo = Sel(wide, Const(0), context.ShiftLeft(sig, leftLo));
+            Operand bigHi = Sel(wide, context.ShiftLeft(sig, context.BitwiseAnd(left, Const(31))),
+                context.ShiftRightU32(context.ShiftRightU32(sig, Const(1)), context.ISubtract(Const(31), leftLo)));
+
+            // For e < 150, right = clamp(150 - e, 1, 31) splits sig into integer part ip and remainder rem of 2^right.
+            // When 150 - e > 31 (including subnormals at e == 0), ip is 0 and rem == sig < 2^24 < half (2^30).
+            Operand right = context.IMinimumS32(context.IMaximumS32(context.ISubtract(Const(150), e), Const(1)), Const(31));
+            Operand ip = context.ShiftRightU32(sig, right);
+            Operand smallLo = ip;
+            if (mode != RoundMode.Rz)
+            {
+                Operand rem = context.ISubtract(sig, context.ShiftLeft(ip, right));
+                Operand up;
+                if (mode == RoundMode.Rn)
+                {
+                    Operand half = context.ShiftLeft(Const(1), context.ISubtract(right, Const(1)));
+                    up = context.BitwiseOr(
+                        context.ICompareGreaterUnsigned(rem, half),
+                        context.BitwiseAnd(context.ICompareEqual(rem, half), context.ICompareNotEqual(context.BitwiseAnd(ip, Const(1)), Const(0))));
+                }
+                else
+                {
+                    Operand inexact = context.ICompareNotEqual(rem, Const(0));
+                    up = context.BitwiseAnd(inexact, mode == RoundMode.Rm ? neg : context.BitwiseNot(neg));
+                }
+
+                smallLo = context.IAdd(ip, Sel(up, Const(1), Const(0)));
+            }
+
+            Operand big = context.ICompareGreaterOrEqual(e, Const(150));
+            Operand lo = Sel(big, bigLo, smallLo);
+            Operand hi = Sel(big, bigHi, Const(0));
+
+            if (signed)
+            {
+                // Two's-complement negation of {hi, lo}; |x| >= 2^63 (e >= 190) saturates
+                // (-2^63 itself equals the saturated minimum 0x8000000000000000).
+                Operand nlo = context.INegate(lo);
+                Operand nhi = Sel(context.ICompareEqual(lo, Const(0)), context.INegate(hi), context.BitwiseNot(hi));
+                Operand over = context.ICompareGreaterOrEqual(e, Const(190));
+                lo = Sel(over, Sel(neg, Const(0), Const(-1)), Sel(neg, nlo, lo));
+                hi = Sel(over, Sel(neg, Const(int.MinValue), Const(int.MaxValue)), Sel(neg, nhi, hi));
+            }
+            else
+            {
+                // Negatives saturate to 0; >= 2^64 (e >= 191) saturates to all ones.
+                Operand over = context.ICompareGreaterOrEqual(e, Const(191));
+                lo = Sel(neg, Const(0), Sel(over, Const(-1), lo));
+                hi = Sel(neg, Const(0), Sel(over, Const(-1), hi));
+            }
+
+            lo = Sel(nan, Const(0), lo);
+            hi = Sel(nan, ntz ? Const(0) : Const(int.MinValue), hi);
 
             if (x.Rd < RegisterConsts.RegisterZeroIndex)
             {
@@ -731,28 +821,62 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // ---- packed halves ----
 
         // A half-pair operand's two lanes after its swizzle (0 as is, 1 .F32: the 32-bit float itself in both lanes, 2 low twice, 3 high twice), abs / neg applied.
-        // A constant has its swizzle too (bits 60..61 in the 32 slot, nvdisasm: c[0x0] [0x168].H0_H0); only an immediate has none (those bits are its own)
-        private static Operand[] AHalfLanes(EmitterContext context, ASrc s, int swizzle)
+        // A constant has its swizzle too (bits 60..61 in the 32 slot, nvdisasm: c[0x0] [0x168].H0_H0); only an immediate has none (those bits are its own).
+        // A bf16 lane (.BF16_V2) is the high half of an f32, so it unpacks with a shift (low) or a mask (high), and applies abs / neg on integer bits so Metal cannot flush subnormals.
+        private static Operand[] AHalfLanes(EmitterContext context, ASrc s, int swizzle, bool bf16 = false)
         {
             Operand v = AGet(context, s);
             Operand lo, hi;
 
+            Operand Low() => bf16 ? context.ShiftLeft(v, Const(16)) : context.UnpackHalf2x16Low(v);
+            Operand High() => bf16 ? context.BitwiseAnd(v, Const(unchecked((int)0xffff0000))) : context.UnpackHalf2x16High(v);
+
             if (s.Kind == AKind.Imm || swizzle == 0)
             {
-                lo = context.UnpackHalf2x16Low(v);
-                hi = context.UnpackHalf2x16High(v);
+                lo = Low();
+                hi = High();
             }
             else if (swizzle == 1)
             {
+                if (bf16)
+                {
+                    throw AFail(context, "BF16 .F32 source swizzle");
+                }
+
                 lo = hi = v;
             }
             else if (swizzle == 3)
             {
-                lo = hi = context.UnpackHalf2x16High(v);
+                lo = hi = High();
             }
             else
             {
-                lo = hi = context.UnpackHalf2x16Low(v);
+                lo = hi = Low();
+            }
+
+            if (bf16)
+            {
+                Operand AbsNeg(Operand lane)
+                {
+                    if (s.Abs && s.Neg)
+                    {
+                        return context.BitwiseOr(lane, Const(unchecked((int)0x80000000)));
+                    }
+
+                    if (s.Abs)
+                    {
+                        return context.BitwiseAnd(lane, Const(0x7fffffff));
+                    }
+
+                    if (s.Neg)
+                    {
+                        return context.BitwiseExclusiveOr(lane, Const(unchecked((int)0x80000000)));
+                    }
+
+                    return lane;
+                }
+
+                return [AbsNeg(lo), AbsNeg(hi)];
             }
 
             return [context.FPAbsNeg(lo, s.Abs, s.Neg), context.FPAbsNeg(hi, s.Abs, s.Neg)];
@@ -783,12 +907,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // The sources of a two-source half-pair operation, as ASecond: the second is B in forms 1, 4, 5, 6 and C in forms 2, 3, 7, where B would be the unused register field at 64.
+        // Decode only A and the 32-bit slot so unused bits 81..83 (which HMNMX2 uses for .NAN / .XORSIGN) are not read as a third-operand swizzle.
         // Pokemon Pokopia's bilateral blur steps its loop with HADD2 Rd, Rd, imm: reading that field instead stepped by the bits of whatever R0 held, and hung the GPU
-        private static (Operand[] A, Operand[] B) AHalfSecond(EmitterContext context, AmpereOp x)
+        private static (Operand[] A, Operand[] B) AHalfSecond(EmitterContext context, AmpereOp x, bool bf16 = false)
         {
-            (Operand[] a, Operand[] b, Operand[] c, _) = AHalfSrcs(context, x);
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
 
-            return (a, x.Form is 1 or 4 or 5 or 6 ? b : c);
+            a = a.WithMods(x.Bit(72), x.Bit(73));
+            ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? b : c;
+            slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+
+            return (AHalfLanes(context, a, x.Bits(74, 76), bf16), AHalfLanes(context, slot32, x.Bits(60, 62), bf16));
         }
 
         // .FTZ (80) of the half-pair arithmetic (HADD2, HMUL2, HFMA2), compares (HSETP2, HSET2) and HMNMX2: a subnormal half reads as a zero of its own sign. The lanes are unpacked to 32 bits,
@@ -1722,51 +1851,48 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, context.IAbsolute(AGet(context, AOne(context, x, neg: false, abs: false))));
         }
 
-        // PRMT Rd, a, sel, c: byte i of the result is byte (s & 7) of {c:a}, or that byte's sign repeated when s & 8, s = sel's nibble i (mode 72..75: index)
+        // I2I.<dst>.S32.SAT: signed 32-bit source clamped to the destination's range, destination type in bits 76..77 (0 U8, 1 S8, 2 U16, 3 S16);
+        // signed results come out sign-extended in the 32-bit register and unsigned results zero-extended. NVIDIA's compiler emits it only with an
+        // S32 source and .SAT, with all other modifier bits zero; reject non-B-slot forms and any nonzero modifier field rather than guessing.
+        public static void AI2i(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Form is not (1 or 4 or 5 or 6))
+            {
+                throw AFail(context, $"I2I form {x.Form}");
+            }
+
+            if (x.Bits(72, 76) != 0 || x.Bits(78, 91) != 0 || (x.Form != 4 && x.Bits(60, 64) != 0))
+            {
+                throw AFail(context, $"I2I with fields 60..63 = {(x.Form != 4 ? x.Bits(60, 64) : 0)}, 72..75 = {x.Bits(72, 76)}, 78..90 = {x.Bits(78, 91)}");
+            }
+
+            Operand src = AGet(context, AOne(context, x, neg: false, abs: false));
+
+            ASet(context, x, x.Bits(76, 78) switch
+            {
+                0 => context.IClampS32(src, Const(0), Const(byte.MaxValue)),
+                1 => context.IClampS32(src, Const(sbyte.MinValue), Const(sbyte.MaxValue)),
+                2 => context.IClampS32(src, Const(0), Const(ushort.MaxValue)),
+                _ => context.IClampS32(src, Const(short.MinValue), Const(short.MaxValue)),
+            });
+        }
+
+        // PRMT Rd, a, sel, c: byte permutation over {c:a}; mode in bits 72..74 (0 index, 1 F4E, 2 B4E, 3 RC8, 4 ECL, 5 ECR, 6 RC16; shared with Maxwell in InstEmitPermute.cs)
         public static void APrmt(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
             bool u = AUniform(context);
             (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, u, neg: false, abs: false);
+            int mode = x.Bits(72, 75);
 
-            if (x.Bits(72, 75) != 0)
+            if ((uint)mode > (uint)PMode.Rc16)
             {
-                throw AFail(context, $"PRMT mode {x.Bits(72, 75)}");
+                throw AFail(context, $"PRMT mode {mode}");
             }
 
-            Operand srcA = AGet(context, a);
-            Operand sel = AGet(context, b);
-            Operand srcC = AGet(context, c);
-            Operand res = Const(0);
-
-            for (int i = 0; i < 4; i++)
-            {
-                Operand byteValue;
-
-                if (sel.Type == OperandType.Constant)
-                {
-                    int s = (sel.Value >> (i * 4)) & 0xf;
-                    Operand src = (s & 4) != 0 ? srcC : srcA;
-                    byteValue = context.BitfieldExtractU32(src, Const((s & 3) * 8), Const(8));
-
-                    if ((s & 8) != 0)
-                    {
-                        byteValue = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
-                    }
-                }
-                else
-                {
-                    Operand s = context.BitfieldExtractU32(sel, Const(i * 4), Const(4));
-                    Operand src = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(4)), Const(0)), srcC, srcA);
-                    byteValue = context.BitfieldExtractU32(src, context.ShiftLeft(context.BitwiseAnd(s, Const(3)), Const(3)), Const(8));
-                    Operand sign = context.ShiftRightS32(context.ShiftLeft(byteValue, Const(24)), Const(31));
-                    byteValue = context.ConditionalSelect(context.ICompareNotEqual(context.BitwiseAnd(s, Const(8)), Const(0)), sign, byteValue);
-                }
-
-                res = context.BitwiseOr(res, context.ShiftLeft(context.BitwiseAnd(byteValue, Const(0xff)), Const(i * 8)));
-            }
-
-            ASet(context, x, res, u);
+            ASet(context, x, EmitPrmtValue(context, AGet(context, a), AGet(context, b), AGet(context, c), (PMode)mode), u);
         }
 
         // POPC Rd, b: bit count (63: of the bitwise not)
@@ -1958,6 +2084,37 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand r1 = APredLut(context, a, b, c, lut1);
             ASetPred(context, x.Bits(81, 84), r0, u);
             ASetPred(context, x.Bits(84, 87), r1, u);
+        }
+
+        // PLOP3.LUT Pd0, PT, Ra.SIGN, Rb.SIGN, Rc.SIGN, lut0 (72..79), 0x0 (opcode 0x21f): PLOP3 on the sign bits
+        // of three general registers, a (24..31), b (32..39), c (64..71), writing Pd0 (81..83). ptxas emits it for
+        // add.sat.s32 / sub.sat.s32 overflow detection. Mesa NAK has no encoding for this form, and every observed
+        // Orin encoding has Pd1 = PT (84..86 = 7) and bits 16..23, 40..63, 80, 87..90 zero; reject other values
+        // rather than guessing unverified modifier or second-LUT fields.
+        public static void APlop3Sign(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Bits(16, 24) != 0 || x.Bits(40, 64) != 0 || x.Bit(80)
+                || x.Bits(84, 87) != RegisterConsts.PredicateTrueIndex || x.Bits(87, 91) != 0)
+            {
+                throw AFail(context, $"PLOP3.SIGN with fields 16..23 = 0x{x.Bits(16, 24):x}, 40..63 = 0x{x.Bits(40, 64):x}, 80 = {(x.Bit(80) ? 1 : 0)}, pd1 = {x.Bits(84, 87)}, 87..90 = 0x{x.Bits(87, 91):x}");
+            }
+
+            int pd0 = x.Bits(81, 84);
+
+            if (pd0 == RegisterConsts.PredicateTrueIndex)
+            {
+                return;
+            }
+
+            (ASrc ra, ASrc rb, ASrc rc) = AAluSrcs(context, x, neg: false, abs: false);
+
+            Operand a = context.ICompareLess(AGet(context, ra), Const(0));
+            Operand b = context.ICompareLess(AGet(context, rb), Const(0));
+            Operand c = context.ICompareLess(AGet(context, rc), Const(0));
+
+            ASetPred(context, pd0, APredLut(context, a, b, c, x.Bits(72, 80)));
         }
 
         // A three-input boolean function by its truth table (bit (a << 2 | b << 1 | c) ... as LOP3: a = 0xf0, b = 0xcc, c = 0xaa)

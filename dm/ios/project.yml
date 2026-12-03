@@ -22,6 +22,8 @@ targets:
       - path: Gen/src         # Source files from the compile commands of dm/host/Makefile (linked in by tools/gen_build.py)
       - path: Gen/main/main.c
         compilerFlags: "-Dmain=dm_main"
+    dependencies:
+      - sdk: Photos.framework
     postBuildScripts:
       - name: Copy game resources
         script: /bin/bash "${SRCROOT}/tools/stage_resources.sh"
@@ -51,6 +53,10 @@ targets:
         LSSupportsGameMode: true
         GCSupportsControllerUserInteraction: true   # Physical controllers (GameController)
         NSBluetoothAlwaysUsageDescription: "Plays Nintendo Switch 2 controllers over Bluetooth while you hold Sync on one."   # pad_switch2_apple.m (DM_SW2); without it the transport stays off
+        NSLocalNetworkUsageDescription: "Finds other players on this Wi-Fi for local play."
+        NSBonjourServices:
+          - _http._tcp   # dm/host/lan_discovery.m: HTTP discovery on Wi-Fi (dm_lan_peers.h). TN3179 enforces the running host app's NSBonjourServices; stock LiveContainer lists _http._tcp too, so a guest there discovers the same way.
+        NSPhotoLibraryAddUsageDescription: "Saves the screenshots you take in the game to your photo library."   # front_ios.m front_screenshot_take (in-game menu and controller Capture / Share button)
         GCSupportedGameControllers:
           - ProfileName: ExtendedGamepad
         CADisableMinimumFrameDurationOnPhone: true

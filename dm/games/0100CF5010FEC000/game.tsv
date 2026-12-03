@@ -1,6 +1,6 @@
 # Game profile of Bayonetta Origins: Cereza and the Lost Demon (Switch, base game v0 = 1.0.0; English, Japanese, French, German, Spanish, Italian, Russian, Korean, Traditional and
 # Simplified Chinese). The NSP script's provisional profile plus depth_mode zero. On the Mac from the boot through the title, a new game, the storybook prologue and the first 3D
-# scene with control, at the game's own 30 fps
+# scene with control. patches.py selects the game's 60 fps timing mode by default.
 # Format: see dm/games/README.md
 # PlatinumGames' own engine on NVN, SDK 13.3.2 (the sdk build of Bayonetta 3, 01004A4010FEA000). Modules main + sdk; Wwise sound. The movies are Bink 2 files (.bk2), played by
 # code in main: no movie module.

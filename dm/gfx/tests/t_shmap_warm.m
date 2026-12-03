@@ -191,21 +191,25 @@ int main(void) { @autoreleasepool {
     g_shmap[@"7777777777777777"] = @"compute";
     g_shmap[@"8888888888888888"] = @"compute";
     unsetenv("DM_PSO_WARM_MAX");
-    EXPECT_EQ("warm_max_lines defaults unbounded on macOS", 0, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines defaults to no limit", 0, warm_max_lines());
     setenv("DM_PSO_WARM_MAX", "3", 1);
-    EXPECT_EQ("warm_max_lines reads DM_PSO_WARM_MAX", 3, warm_max_lines(NULL));
-    EXPECT_EQ("warm_max_lines respects explicit DM_PSO_WARM_MAX with explicit manifest", 3, warm_max_lines("/tmp/explicit.tsv"));
+    EXPECT_EQ("warm_max_lines reads DM_PSO_WARM_MAX", 3, warm_max_lines());
     g_pre_tool = 1;
-    EXPECT_EQ("warm_max_lines stays unbounded for offline prebuild tool", 0, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines stays unbounded for offline prebuild tool", 0, warm_max_lines());
     g_pre_tool = 0;
     setenv("DM_PSO_WARM_MAX", "0", 1);
-    EXPECT_EQ("warm_max_lines=0 disables cap", 0, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines=0 disables cap", 0, warm_max_lines());
+    setenv("DM_PSO_WARM_MAX", "-10", 1);
+    EXPECT_EQ("warm_max_lines ignores negative values", 0, warm_max_lines());
     setenv("DM_PSO_WARM_MAX", "bogus", 1);
-    EXPECT_EQ("warm_max_lines ignores non-numeric values", 0, warm_max_lines(NULL));
+    EXPECT_EQ("warm_max_lines ignores non-numeric values", 0, warm_max_lines());
 
     put(dir, @"pso_manifest.tsv", @"# seed\nC\t3333333333333333_b\nC\t5555555555555555_b\nC\t7777777777777777_b\nC\t8888888888888888_b\n");
     put(dir, @"pso_user.tsv", @"C\t4444444444444444_b\nC\t6666666666666666_b\n");
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
+    unsetenv("DM_PSO_WARM_MAX");
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths keeps seed first when unbounded", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
     setenv("DM_PSO_WARM_MAX", "3", 1);
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
@@ -236,6 +240,52 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_parse_cap exact fit keeps all 3 rows", 3, cap_lines);
     EXPECT_EQ("warm_parse_cap exact fit skips 0 rows", 0, cap_skipped);
     EXPECT_EQ("warm_parse_cap exact fit clears g_warm_capped", 0, atomic_load(&g_warm_capped));
+
+    // Diagnostic line count excludes blanks and comments, and counts duplicates, stale rows, and capped rows in one pass.
+    NSString *diag_tsv = [dir stringByAppendingPathComponent:@"pso_diag.tsv"];
+    put(dir, @"pso_diag.tsv",
+        @"# comment\n\n"
+         "C\t4444444444444444_b\n"
+         "C\t4444444444444444_b\n"
+         "C\tdeadbeefdeadbeef_b\n"
+         "C\t6666666666666666_b\n"
+         "C\t7777777777777777_b");
+    NSString *diag_log = [dir stringByAppendingPathComponent:@"diag_stderr.txt"];
+    int saved_err = dup(STDERR_FILENO);
+    int log_fd = open(diag_log.UTF8String, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    fflush(stderr); dup2(log_fd, STDERR_FILENO); close(log_fd);
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[diag_tsv], 2, &cap_lines, &cap_skipped);
+    fflush(stderr); dup2(saved_err, STDERR_FILENO); close(saved_err);
+    NSString *diag_out = [NSString stringWithContentsOfFile:diag_log encoding:NSUTF8StringEncoding error:nil] ?: @"";
+    NSString *want_diag = [NSString stringWithFormat:@"pipeline prewarm list %@: 5 lines", diag_tsv];
+    EXPECT_EQ("warm_parse_cap keeps 2 rows before cap with duplicates and stale entries", 2, cap_lines);
+    EXPECT_EQ("warm_parse_cap skips 1 row past cap", 1, cap_skipped);
+    EXPECT_EQ("warm_parse_cap logs exact per-file non-blank non-comment count", 1, [diag_out containsString:want_diag]);
+
+    // M rows: exact 3-column check, task shader deduplication, and exact fit followed by a duplicate row does not trip cap.
+    g_shmap[@"aaaaaaaaaaaaaaaa"] = @"task";
+    g_shmap[@"bbbbbbbbbbbbbbbb"] = @"mesh";
+    g_shmap[@"cccccccccccccccc"] = @"pixel";
+    pso_skey msk = {0};
+    strcpy(msk.vs, "bbbbbbbbbbbbbbbb_b"); msk.vs_stage = 4;
+    strcpy(msk.fs, "cccccccccccccccc_b"); msk.fs_stage = 1;
+    msk.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; msk.k.samples = 1;
+    char mhex[sizeof(pso_skey) * 2 + 1]; pso_skey_hex(&msk, mhex);
+    NSString *mesh_tsv = [dir stringByAppendingPathComponent:@"pso_mesh.tsv"];
+    put(dir, @"pso_mesh.tsv",
+        [NSString stringWithFormat:
+            @"M\t-\t%s\n"
+             "M\taaaaaaaaaaaaaaaa_b\t%s\n"
+             "M\taaaaaaaaaaaaaaaa_b\t%s\textra\n"
+             "M\t-\t%s", mhex, mhex, mhex, mhex]);
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[mesh_tsv], 2, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse_cap accepts both distinct M rows and rejects 4-col M row", 2, cap_lines);
+    EXPECT_EQ("warm_parse_cap trailing duplicate M row at exact fit skips 0 and stays uncapped", 1, cap_skipped == 0 && !atomic_load(&g_warm_capped));
+    EXPECT_EQ("warm_parse_cap preserves M task keys", 1,
+              cap_tasks.count == 2 && cap_tasks[0]->kind == 3 && cap_tasks[0]->tkey == nil &&
+              cap_tasks[1]->kind == 3 && [cap_tasks[1]->tkey isEqualToString:@"aaaaaaaaaaaaaaaa_b"]);
     unsetenv("DM_PSO_WARM_MAX");
 
     // Memory headroom and OS pressure budget checks
@@ -285,15 +335,15 @@ int main(void) { @autoreleasepool {
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
     unsetenv("DM_NVN_PREFETCH");
-    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("prefetch_on defaults on when borrowing file mappings", 1, prefetch_on());
-    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "1", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("prefetch_on defaults off when copying libraries into malloc", 0, prefetch_on());
     setenv("DM_NVN_PREFETCH", "1", 1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("DM_NVN_PREFETCH=1 overrides copy-mode default", 1, prefetch_on());
-    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
-    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_borrow, -1); atomic_store(&g_progpf_on, -1);
+    unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

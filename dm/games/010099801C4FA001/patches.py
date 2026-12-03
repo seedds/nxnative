@@ -1,5 +1,7 @@
-"""Render-thread synchronization for METAL GEAR SOLID: Peace Walker - Master Collection Version (Program 1, 010099801C4FA001)."""
-from engine_patches import peace_walker_render_thread_sync, peace_walker_render_thread_sync_binding
+"""Timing and render-thread synchronization for Peace Walker HD Edition."""
+from engine_patches import (peace_walker_60_fps, peace_walker_60_fps_binding,
+                            peace_walker_render_thread_sync, peace_walker_render_thread_sync_binding)
 
+MATCH_CUTS = {'main': [peace_walker_60_fps]}
 MATCH_STUBS = {'main': [peace_walker_render_thread_sync]}
-BINDING = peace_walker_render_thread_sync_binding
+BINDING = peace_walker_render_thread_sync_binding + peace_walker_60_fps_binding

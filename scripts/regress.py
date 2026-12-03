@@ -41,7 +41,7 @@
 #    and starts the game on its archive; --quick runs the chain checks and a 60 s boot without the prebuild (DM_PSO_PREBUILD=0).
 #    A route, dm/games/<id>/smoke.tsv, key <TAB> value lines: save (a folder relative to the NSP folder, `run` = <id>_build/run/save, `new` = empty), keys (DM_KEYS), secs (full run),
 #    quick (quick run, default 60), reach (<frame>@<seconds>: the frame number the game must have presented by then), window (<start> <TAB> <length>: the frame-time window),
-#    shots (comma-separated seconds), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
+#    shots (comma-separated seconds of play, counted from the first frame the game presents: a cold start prepares pipelines for minutes before frame 1, and a shot timed from the process start would land elsewhere on a moving title screen — GitHub issue #3513. `secs` / `quick`, a `reach` deadline and a `window` count the same way; startup before frame 1 is bounded by `max(secs, --prebuild-limit)` for NVN so cold prepares are not cut short and wedged boots still time out, and the pipeline prepare is reported on its own as prepare_s), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
 # 4. Replay (`replay`, an NVN game with a capture; GPU, no game run): the game's current capture (DM_NVN_CAPTURE, made by `capture` from the route's `capture` frame with the wall clock,
 #    DM_PSO_HYBRID=0 and no prebuild) replayed --repeat times by each revision's dm/gfx/tests/nvn_replay, with that revision's shader libraries (DM_MSL_DIR, DM_NVN_SHMAP on the replayer's
 #    command line, so a capture made on another chain still replays while every program's bindings match). `capture` stores the frame's noise beside it in
@@ -93,6 +93,7 @@ tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work fol
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
 tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
+dmsh_mtlcache = load_module('dmsh_mtlcache', REPO / 'dm/gfx/tools/dmsh_mtlcache.py')   # drop_host_lines: the Metal compiler's version text without the build Mac's lines (toolchain_fp)
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
@@ -166,8 +167,8 @@ def sh(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], **kw)
 
 
-def git(*a, cwd=REPO):
-    r = sh(['git', *a], cwd=cwd)
+def git(*a, cwd=None):
+    r = sh(['git', *a], cwd=REPO if cwd is None else cwd)
     if r.returncode: raise HarnessError(f'git {" ".join(a)}: {r.stderr.strip()[-300:]}')
     return r.stdout.strip()
 
@@ -213,24 +214,50 @@ def check_disk(min_gb, clean=False):
 class Tree:
     """One revision checked out into <root>/trees/<id>: a commit, or this checkout's working tree (a stash commit of its tracked changes, its untracked files copied over)"""
     def __init__(self, rev):
-        self.rev, self.dirty, untracked = rev, False, []
+        self.rev, self.dirty, untracked, udigest = rev, False, [], ''
         if rev == 'worktree':
             head = git('rev-parse', 'HEAD')
             status = git('status', '--porcelain', '--untracked-files=all')
             self.sha = (git('stash', 'create') or head) if status else head
             untracked = [u for u in git('ls-files', '--others', '--exclude-standard', '-z').split('\0') if u]
             self.dirty = bool(status)
-            self.id = self.sha[:12] + ('-u' + digest([REPO / u for u in untracked], root=REPO)[:8] if untracked else '')
+            udigest = digest([REPO / u for u in untracked], root=REPO) if untracked else ''
+            self.id = self.sha[:12] + (f'-u{udigest[:8]}' if udigest else '')
             self.commit = head
         else:
             self.sha = git('rev-parse', '--verify', rev + '^{commit}'); self.id = self.sha[:12]; self.commit = self.sha
         self.path = ROOT / 'trees' / self.id
-        if not (self.path / '.git').exists():
-            shutil.rmtree(self.path, ignore_errors=True); self.path.parent.mkdir(parents=True, exist_ok=True)
-            sh(['git', 'worktree', 'prune'], cwd=REPO)
-            git('worktree', 'add', '--detach', str(self.path), self.sha)
-            for u in untracked:
-                (self.path / u).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(REPO / u, self.path / u)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f'{self.id}.lock'
+        marker = self.path.parent / f'{self.id}.ready'
+        with open(lock_path, 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ready = (self.path / '.git').exists()
+            if ready and untracked:
+                try: ready = marker.read_text().strip() == udigest
+                except OSError: ready = False
+            if not ready:
+                marker.unlink(missing_ok=True)
+                tmp = marker.with_name(marker.name + '.part')
+                try:
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    git('worktree', 'add', '--detach', str(self.path), self.sha)
+                    for u in untracked:
+                        dst = self.path / u
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO / u, dst)
+                    if untracked:
+                        got = digest([self.path / u for u in untracked], root=self.path)
+                        if got != udigest:
+                            raise HarnessError(f'{self.id}: untracked snapshot changed while copying ({got[:8]} != {udigest[:8]})')
+                        tmp.write_text(udigest + '\n')
+                        os.replace(tmp, marker)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    raise
 
     def py(self, code, env=None, stdin=None):   # a Python snippet run in the tree (its own modules)
         r = sh([sys.executable, '-c', code], cwd=self.path, env=env, input=stdin)
@@ -425,11 +452,12 @@ def dotnet_env(env):   # for a revision before GitHub issue #1853, whose transla
 def toolchain_fp():
     out = []
     for cmd in (['spirv-cross', '--version'], ['xcrun', '-sdk', 'macosx', 'metal', '--version'], ['xcrun', '-sdk', 'macosx', '--show-sdk-build-version']):
-        try: r = sh(cmd); out.append(r.stdout + r.stderr)
-        except FileNotFoundError: out.append('missing')   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
-    # metal --version ends with InstalledDir:, the Metal toolchain's mount point (Xcode 26 and later: a cryptex under /private/var/run/com.apple.security.cryptexd/mnt/, named
-    # with a random suffix at each boot); the version, build and target lines name the compiler, so the chain keys stay the same across reboots (dmsh_mtlcache.compiler_id does the same)
-    return hashlib.sha256('\0'.join(re.sub(r'(?m)^InstalledDir:.*\n?', '', o) for o in out).encode()).hexdigest()
+        try: r = sh(cmd); o = r.stdout + r.stderr
+        except FileNotFoundError: o = 'missing'   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
+        # the Metal compiler's text without its InstalledDir (the toolchain's mount, a cryptex renamed at each boot) and Target (the build Mac's macOS) lines, as the compile cache keys
+        # it (dmsh_mtlcache.drop_host_lines): the chain keys stay the same across reboots and between Macs on different macOS with the same Metal and SDK; another tool's text stays whole
+        out.append(dmsh_mtlcache.drop_host_lines(o) if 'metal' in cmd else o)
+    return hashlib.sha256('\0'.join(out).encode()).hexdigest()
 
 
 def gl_fixed_mode(g):
@@ -720,12 +748,23 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
 NVN_HASHES = 3   # how nvn_manifest hashes; a reused manifest of another number is hashed again from its outputs (2: variant reflections without the chain stamps; 3: each shader's losses)
 
 
-def refl_canon(p):
-    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+def refl_load(p):
+    """Parse a reflection's JSON dict, or None when it does not read or is malformed"""
     try: j = json.loads(rfs.Path(p).read_bytes())
     except (OSError, ValueError): return None
-    for k in ('chain', 'chain_metal', 'chain_compiler'): j.pop(k, None)
-    return json.dumps(j, sort_keys=True).encode()
+    return j if isinstance(j, dict) else None
+
+
+def refl_canon_obj(j):
+    """Canonical JSON bytes of a parsed reflection dict without the chain stamps (chain, chain_metal, chain_compiler)"""
+    if j is None: return None
+    clean = {k: v for k, v in j.items() if k not in ('chain', 'chain_metal', 'chain_compiler')}
+    return json.dumps(clean, sort_keys=True).encode()
+
+
+def refl_canon(p):
+    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+    return refl_canon_obj(refl_load(p))
 
 
 def refl_hash(p):
@@ -733,11 +772,15 @@ def refl_hash(p):
     return j and hashlib.sha256(j).hexdigest()[:16]
 
 
-def refl_losses(p):
+def refl_losses_obj(j):
     """{deleted: {type: the accesses the translator deleted}, lost: {name: 1 for each entry point the library built without}}, each only when there are some (shader_regressions.losses)"""
-    try: deleted, lost = shader_regressions.losses(json.loads(rfs.Path(p).read_bytes()))
-    except (OSError, ValueError): return {}
+    if j is None: return {}
+    deleted, lost = shader_regressions.losses(j)
     return {**({'deleted': dict(deleted)} if deleted else {}), **({'lost': dict(lost)} if lost else {})}
+
+
+def refl_losses(p):
+    return refl_losses_obj(refl_load(p))
 
 
 def nvn_manifest(lib, jobs):
@@ -751,7 +794,11 @@ def nvn_manifest(lib, jobs):
         k = r['key']; names = sorted(files.get(k, ()))
         e = {'st': r['st'], **({'err': r['err'][:160]} if r['st'] != 'ok' else {})}
         if (lib / f'{k}_b.metal').is_file(): e['msl'] = sha256_file(lib / f'{k}_b.metal').hexdigest()[:16]
-        if (lib / f'{k}_b.json').is_file(): e.update(refl=refl_hash(lib / f'{k}_b.json'), **refl_losses(lib / f'{k}_b.json'))
+        base_refl = lib / f'{k}_b.json'
+        if base_refl.is_file():
+            j = refl_load(base_refl)
+            canon = refl_canon_obj(j)
+            e.update(refl=canon and hashlib.sha256(canon).hexdigest()[:16], **refl_losses_obj(j))
         var = [n for n in names if n not in (f'{k}_b.metal', f'{k}_b.json', f'{k}_b.metallib')]
         if var:
             h = hashlib.sha256()
@@ -958,9 +1005,7 @@ def build_modules_key(patched):
 
 
 def modules_complete(dst, names, has_nro):
-    if not (dst / '.done').is_file(): return False
-    if (dst / 'nro.tsv').is_file() != has_nro: return False
-    return all((dst / f'{m}.{ext}').is_file() for m in names for ext in ('patched.bin', 'fixups.tsv', 'gates.tsv'))
+    return (dst / '.done').is_file() and tool_inputs.rewrite_outputs_complete(dst, names, has_nro)
 
 
 def modules_for(tree, g, rewrite, jobs):
@@ -1013,6 +1058,10 @@ def modules_for(tree, g, rewrite, jobs):
         )
     except proc_group.ParallelError as e:
         raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {e.item} (see {e.log})') from None
+    missing = tool_inputs.missing_rewrite_outputs(tmp, src, has_nro)
+    if missing:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} finished without expected outputs: {", ".join(missing)}')
     (tmp / '.done').write_text('')
     if dst.exists():
         if modules_complete(dst, src, has_nro):
@@ -1240,8 +1289,8 @@ def save_digest(d):
 def smoke_context(g, art, route, a, hardware):
     """Reuse a baseline only for the same route, save bytes, build artifacts, machine and run settings. Old records without this context are recorded again."""
     env = {k: v for k, v in os.environ.items() if k.startswith(('DM_', 'DMSH_', 'XLATE_')) and not k.startswith('DM_SAVE_SYNC')}   # cloud saves are off in every run (run_env)
-    # Version 2 also records pipeline_status: older cached runs cannot establish whether the profile matched runtime depth.
-    return json.loads(json.dumps({'checks': 2, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
+    # Version 2 also records pipeline_status; version 3 counts route seconds (shots, reach, window, limit) from the first presented frame (#3513).
+    return json.loads(json.dumps({'checks': 3, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
                                  'profile': digest(sorted([*art['profile'].glob('*.tsv'), *art['profile'].glob('pso_manifest.tsv.gz')])), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
                                  'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang}))
 
@@ -1284,8 +1333,9 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
     env['DM_KEYS'] = route['keys']
     if not prebuild and g.kind == 'nvn': env['DM_PSO_PREBUILD'] = '0'
     shots = [t for t in route['shots'] if t < secs - 1]
+    start_limit = max(secs, getattr(a, 'prebuild_limit', 0) or 0) if g.kind == 'nvn' else secs
     r = run_watched([host, modules], env, outdir, outdir / 'log.txt', a, limit=secs, hang=route['hang'], kind=g.kind, what=f'{g.id} smoke', shots=shots,
-                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None)
+                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None, start_limit=start_limit)
     text = (outdir / 'log.txt').read_text(errors='replace')
     red, crash_line, prep, _ = read_log(text)
     if g.kind == 'nvn': res['pipeline'] = pipeline_status(text, g.get_depth_zero)
@@ -1298,14 +1348,17 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
         res['reached'] = (r['frame_at'](t) >= n) if t <= secs else None
     else: res['reached'] = r['max_frame'] > 0
     if g.kind == 'nvn' and (outdir / 'frames.tsv').is_file():
+        shift = r['first_frame_s'] or 0.0   # the frame log counts from the process start; a route counts play seconds (#3513)
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        w1 = min(w0 + wl, secs - 1)
+        w0 += shift
+        w1 = min(w0 + wl, shift + secs - 1)
         if w1 > w0:
             s = bench.summary(*bench.frames(outdir / 'frames.tsv', w0, w1), w1 - w0, 1000.0 / 60)
-            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[w0, w1])
+            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[round(w0, 1), round(w1, 1)])
     elif r['presents']:
+        shift = r['first_frame_s'] or 0.0
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        pts = [(t, n) for t, n in r['presents'] if w0 <= t <= w0 + wl]
+        pts = [(t, n) for t, n in r['presents'] if w0 + shift <= t <= w0 + shift + wl]
         if len(pts) >= 2: res['fps'] = round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 1)
     res['shots'] = {}
     for t in shots:
@@ -1326,8 +1379,8 @@ def hang_evidence(p, cwd):
     return out.name if r.returncode == 0 and out.is_file() else None
 
 
-def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None):
-    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops it after limit seconds, or once its log has a line matching until"""
+def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None, start_limit=None):
+    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops after limit seconds (play seconds from the first frame for games, with startup bounded by start_limit, default limit), or once its log has a line matching until"""
     check_disk(a.min_free_gb)
     busy = not wait_idle(a.wait_idle)
     take_lock(a.lock, what)
@@ -1338,16 +1391,23 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         with open(log, 'w') as lf: p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         caf = subprocess.Popen(['caffeinate', '-d', '-i', '-w', str(p.pid)])
         todo = list(shots); last_fp = 0
+        start_cap = limit if start_limit is None else start_limit
         while p.poll() is None:
             el = time.monotonic() - t0
-            if el >= limit: break
+            # `limit` is play seconds for a game run: a cold pipeline prepare runs before frame 1 (reported as
+            # prepare_s) and must not eat the route or kill it before frame 1, while `start_cap` still bounds a
+            # wedged boot that never presents a frame (#3513). `prebuild` never presents frames and uses wall time.
+            if kind == 'prebuild':
+                if el >= limit: break
+            elif st['first'] is None:
+                if el >= start_cap: break
+            elif el - st['first'] >= limit:
+                break
             if until and log.is_file():
                 with open(log, errors='replace') as fh:
                     fh.seek(st['upos']); chunk = fh.read(); cut = chunk.rfind('\n') + 1; st['upos'] += len(chunk[:cut].encode())
                 m = re.search(until, chunk[:cut])
                 if m: st['until'] = m.group(0); break
-            while todo and el >= todo[0]:
-                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             new = False
             if frames is not None and frames.is_file():
                 with open(frames, errors='replace') as fh:
@@ -1368,6 +1428,13 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
             if new:
                 st['last_new'] = el; st['frame_t'].append((el, st['max_frame']))
                 if st['first'] is None and kind != 'prebuild': st['first'] = el
+            # A shot's seconds count from the frame the game presents first, not from the process: a cold start
+            # that prepares pipelines for minutes before frame 1 would otherwise land every shot on a different
+            # point of a moving title screen, and check would report a regression that is not one (#3513).
+            # A run that presents no frame at all gets no shots; it fails on the frame it did not reach anyway.
+            base = 0.0 if kind == 'prebuild' else st['first']
+            while base is not None and todo and el - base >= todo[0]:
+                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             if (st['first'] is not None or kind == 'prebuild') and st['last_new'] is not None and el - st['last_new'] > hang:
                 st['hang'] = round(st['last_new'], 1); break
             if el - last_fp >= 1:
@@ -1389,10 +1456,11 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         if a.lock and bench.lock_holder(a.lock) == os.getpid(): a.lock.unlink(missing_ok=True)   # only a lock this process holds
     rc = None if stopped or p is None else p.returncode
     ft = st['frame_t']
+    t0f = st['first'] or 0.0   # play seconds, so a route's reach deadline is not charged for the cold start before frame 1
     def frame_at(t):
         best = -1
         for e, n in ft:
-            if e <= t: best = n
+            if e - t0f <= t: best = n
         return best
     return {'exit': rc, 'hang_at_s': st['hang'], 'first_frame_s': round(st['first'], 1) if st['first'] is not None else None, 'max_frame': st['max_frame'],
             'peak_mb': round(st['peak'] / 1048576) if st['peak'] else None, 'presents': st['presents'], 'frame_at': frame_at, 't0': t0w, 'wall': round(time.monotonic() - t0, 1), 'busy': busy,

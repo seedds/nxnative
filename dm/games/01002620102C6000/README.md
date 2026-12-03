@@ -7,8 +7,8 @@ in two caches of its own.
 
 **Plays on the Mac** (M1 Pro, 16 GB, macOS 26.6.2): the two legal pages of a fresh save, then the game past them at its
 own 30 fps with no `[RED]` line and no shader-map miss in headless runs. It was also played in a Mac window: the game
-loads, plays, and the first level is walked through. The memory split is the survey's, not measured against hardware
-([What is open](#what-is-open)). Nothing here was run on an iPhone.
+loads, plays, and the first level is walked through. The current profile targets [60 fps](#frame-rate). The memory split
+is the survey's, not measured against hardware ([What is open](#what-is-open)). Nothing here was run on an iPhone.
 
 ## What it needs
 
@@ -21,6 +21,17 @@ loads, plays, and the first level is walked through. The memory split is the sur
 | the web view's answer to `window.close()` | `dm/host/web_apple.m` | both legal pages end with the browser's `close()` ([The legal pages](#the-legal-pages)) |
 
 There is no `patches.py`: this build needs no rewriter cut, no frame-step stub and no allocator replacement.
+
+## Frame rate
+
+The Switch build asks NVN to present once every two refreshes in gameplay. The profile uses the shared NVN display
+pacing mode to present every refresh at 60 Hz. The launcher's 30 fps option (`DM_FPS_TARGET=30`) uses two refreshes.
+Both options use the game's own clock. [Shared display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2, 60 Hz display link), update 1.0.2 held 30.0 fps with stock pacing
+and 60.0 fps with display pacing over the same 16 seconds standing at the Adonis Luxury Resort spawn. The median and
+95th-percentile on-screen intervals fell from 33.33 ms to 16.67 ms. Both runs started with a fresh save, skipped the
+prologue at about 85 seconds, and were in the wake-up animation at 106 seconds before reaching the playable spawn.
 
 ## Files
 

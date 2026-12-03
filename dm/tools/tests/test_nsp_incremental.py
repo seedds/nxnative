@@ -1289,9 +1289,15 @@ class RewriteWorkers(Base):
             with self.subTest(value=value):
                 out = self.tmp / f'patched-{value or "auto"}'
                 env = {'DM_GAME': str(self.src), 'DM_REWRITE_J': value}
+                def fake_rewrite(cmd, **kw):
+                    dst, mod = Path(cmd[3]), cmd[4]
+                    (dst / f'{mod}.patched.bin').write_bytes(b'rewritten')
+                    (dst / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                    (dst / f'{mod}.gates.tsv').write_text('')
+                    return mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])
                 with mock.patch.object(nsp, 'collect_nros', return_value={}), mock.patch.object(nsp, 'patch_files', return_value=[]), \
                      mock.patch.object(nsp.os, 'cpu_count', return_value=14), mock.patch.object(nsp.time, 'sleep'), \
-                     mock.patch.object(nsp.proc_group, 'Group', return_value=mock.Mock(p=mock.Mock(returncode=0, poll=lambda: 0), finish=lambda: 0, stragglers=[])) as popen:
+                     mock.patch.object(nsp.proc_group, 'Group', side_effect=fake_rewrite) as popen:
                     nsp.rewrite(Path(sys.executable), REPO, self.ex / 'ExeFS', out, env, self.tmp / 'logs', g)
                 self.assertEqual(popen.call_args.kwargs['env']['DM_REWRITE_J'], expected)
                 self.assertEqual(env['DM_REWRITE_J'], value)
@@ -1856,7 +1862,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods): self.calls.append((exefs, romfs, list(mods))); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1864,7 +1870,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'])])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1877,6 +1883,12 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 7)   # the modules the profile loads
         st = (self.game / 'RomFS.img').stat(); os.utime(self.game / 'RomFS.img', ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))   # the image written again, the same size
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 8)
+
+    def test_capture_evidence_invalidates_the_memo(self):
+        self.sources()
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
+        self.assertEqual([call[-1] for call in self.calls], [False, True])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()
@@ -2080,6 +2092,156 @@ class StreamedFingerprints(unittest.TestCase):
             tracemalloc.stop()
         self.assertEqual(digest, self._ref_files_fp([big]))
         self.assertLess(peak, 3 << 20)
+
+
+class ExtractAocCleanup(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+        self.work = self.tmp / 'work'; self.work.mkdir()
+        self.logs = self.tmp / 'logs'; self.logs.mkdir()
+
+    def _make_img(self, dst):
+        import romfs_image
+        src = self.tmp / f'src_{dst.stem}_{len(list(self.tmp.iterdir()))}'
+        src.mkdir(parents=True)
+        (src / 'dlc.bin').write_bytes(b'dlc-data')
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        romfs_image.pack(src, dst)
+
+    def test_removed_dlc_retires_cached_aoc_and_keeps_external_dlc(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        dlc_nsp = self.tmp / 'dlc1.nsp'; dlc_nsp.write_bytes(b'nsp-dlc-1')
+        ext_dir = self.tmp / 'ext_dlc'; self._make_img(ext_dir / '1.img')
+
+        def fake_run(cmd, log, **kw):
+            self._make_img(Path(cmd[4]))
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'), \
+             mock.patch.object(nsp, 'run', side_effect=fake_run):
+            ext_out = nsp.stage_external_dlc(self.work, ext_dir)
+            self.assertEqual(ext_out, self.work / 'external-dlc/aoc')
+
+            out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': [(tid, 0, dlc_nsp)]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            self.assertTrue((self.work / 'aoc/1.img').is_file())
+            self.assertTrue((self.work / 'aoc.key').is_file())
+
+            # Seed leftover partials and decoder source memo alongside work/aoc.
+            (self.work / 'aoc.partial').mkdir()
+            (self.work / 'aoc.old.partial').mkdir()
+            (self.work / 'aoc.sources').write_text('stale\n')
+
+            # Source rebuild with 0 DLC removes all cached DLC artifacts and does not touch external-dlc.
+            res = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dlc': []}, self.logs)
+            self.assertIsNone(res)
+            for stale in ('aoc', 'aoc.key', 'aoc.partial', 'aoc.old.partial', 'aoc.sources'):
+                self.assertFalse((self.work / stale).exists(), stale)
+            self.assertTrue((self.work / 'external-dlc/aoc/1.img').is_file())
+
+            # Subsequent existing-build repack sees no ghost DLC.
+            repack = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'extracted': True, 'dlc': []}, self.logs)
+            self.assertIsNone(repack)
+
+    def test_nup_and_dump_pack_dlc_clear_stale_nsp_key(self):
+        app = 0x0100000000000000
+        tid = app + 0x1001
+        with mock.patch.object(nsp, 'PROG', mock.Mock()):
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_nup, 'pack_dlc') as pack_nup_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'nup': object(), 'dlc': [(tid, 0, 'k')]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_nup_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+            (self.work / 'aoc.key').write_text('stale-nsp-key\n')
+            with mock.patch.object(nsp.pack_dump, 'pack_dlc') as pack_dump_dlc:
+                out = nsp.extract_aoc(Path('nx'), Path('keys'), REPO, self.work, app, {'dump': True, 'dlc': [(tid, 0, [])]}, self.logs)
+            self.assertEqual(out, self.work / 'aoc')
+            pack_dump_dlc.assert_called_once()
+            self.assertFalse((self.work / 'aoc.key').exists())
+
+
+class CheckFormatsStamp(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _pack_zs(self, name, payload):
+        import romfs_image
+        src = self.tmp / f'src_{name}'; src.mkdir()
+        (src / 'a.zs').write_bytes(payload)
+        img = self.tmp / f'{name}.img'
+        romfs_image.pack(src, img)
+        return img
+
+    def test_same_size_and_mtime_replacement_invalidates_stamp(self):
+        import romfs_image
+        vdir = self.tmp / 'v0'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        good = self._pack_zs('good', b'\x28\xb5\x2f\xfd' + b'x' * 28)
+        bad = self._pack_zs('bad', b'\x00\x00\x00\x00' + b'x' * 28)
+        shutil.copyfile(good, img)
+        orig_st = img.stat()
+        stamp = vdir / 'RomFS.img.formats'
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False):
+            with mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text().splitlines()[0], json.dumps(romfs_image.file_identity(img)))
+                # Unchanged image reuses the stamp without rescanning.
+                nsp.check_formats({'v0': vdir})
+                self.assertEqual(fm.call_count, 1)
+
+            # Replace with damaged image of identical size and identical mtime_ns.
+            os.utime(bad, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+            os.replace(bad, img)
+            new_st = img.stat()
+            self.assertEqual(new_st.st_size, orig_st.st_size)
+            self.assertEqual(new_st.st_mtime_ns, orig_st.st_mtime_ns)
+            with self.assertRaisesRegex(nsp.BuildError, r'v0: 1 file'):
+                nsp.check_formats({'v0': vdir})
+
+    def test_legacy_and_malformed_stamps_trigger_rescan(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_malformed'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good2', b'\x28\xb5\x2f\xfd' + b'y' * 28), img)
+        st = img.stat()
+        ident = json.dumps(romfs_image.file_identity(img))
+        stamp = vdir / 'RomFS.img.formats'
+
+        for label, body in (
+            ('legacy', f'{st.st_size} {st.st_mtime_ns}\n'),
+            ('truncated_cols', f'{ident}\na.zs\t32\n'),
+            ('bad_size', f'{ident}\na.zs\tnotanint\t0000\n'),
+            ('bad_hex', f'{ident}\na.zs\t32\tzzzz\n'),
+        ):
+            with self.subTest(label=label):
+                stamp.write_text(body)
+                with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+                     mock.patch.object(romfs_image, 'format_mismatches', wraps=romfs_image.format_mismatches) as fm:
+                    nsp.check_formats({'v0': vdir})
+                    self.assertEqual(fm.call_count, 1)
+                self.assertEqual(stamp.read_text(), f'{ident}\n')
+
+    def test_image_changed_mid_scan_fails_without_stamping(self):
+        import romfs_image
+        vdir = self.tmp / 'v0_race'; vdir.mkdir()
+        img = vdir / 'RomFS.img'
+        shutil.copyfile(self._pack_zs('good3', b'\x28\xb5\x2f\xfd' + b'z' * 28), img)
+        replacement = self._pack_zs('rep3', b'\x00\x00\x00\x00' + b'z' * 28)
+        stamp = vdir / 'RomFS.img.formats'
+
+        def mutate_during_scan(path, cb=None):
+            os.replace(replacement, path)
+            return []
+
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'ALLOW_DAMAGED', False), \
+             mock.patch.object(romfs_image, 'format_mismatches', side_effect=mutate_during_scan):
+            with self.assertRaisesRegex(nsp.BuildError, 'changed while checking file formats'):
+                nsp.check_formats({'v0': vdir})
+        self.assertFalse(stamp.exists())
 
 
 if __name__ == '__main__': unittest.main()

@@ -1,6 +1,8 @@
 """NSP script --romfs bundle|separate (scripts/build_ipa_from_nsp.py): the option and setting, and the push_romfs.sh command printed for a separate build. No game files or Xcode needed."""
+import hashlib
 import importlib.util
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
@@ -77,6 +79,29 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
+    def test_pack_an_optional_boot_file_only_when_missing(self):
+        title = 0x01005CA01580E000
+        path = 'app_config/boot_config.xml'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_useu.txt', b'USEU')
+            source = nsp.rfs.source(root)
+            packed = nsp.packed_romfs(REPO, root, title)
+            self.assertNotEqual(packed, source)
+            self.assertEqual((packed / 'app_config/region_useu.txt').read_bytes(), b'USEU')
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertFalse((source / path).exists())
+            config = ET.fromstring((packed / path).read_bytes())
+            self.assertEqual(config.findtext("./params/param[@name='fps']"), '60')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
+
+            existing = root / 'another-build'
+            make_image(existing, path, b'<Application/>')
+            source = nsp.rfs.source(existing)
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
+            self.assertEqual((source / path).read_bytes(), b'<Application/>')
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -148,6 +173,129 @@ Engine.Renderer =
                 make_image(root, self.path, config)
                 self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
                 self.assertIn('expected one Switch VSyncMode', say.call_args.args[0])
+
+
+class BasilDefaults(unittest.TestCase):
+    title = 1
+    path = 'basil/Scenes.bin'
+    name = b'Scene.Performance'
+
+    def archive(self, *, padding=0, duplicate=False, kind=0x00060007):
+        # A unit can move when a different compiled scene grows.
+        header = nsp.basil_defaults.XBIN
+        unit = bytearray(40)
+        unit[:8] = header
+        struct.pack_into('<I', unit, 8, len(unit))
+        unit[32:40] = bytes.fromhex('0b010400 1e000000')
+        count = 2 if duplicate else 1
+        table = 100 if kind == 0x00020007 else 36
+        label = table + 8 * count
+        start = (label + 4 + len(self.name) + 4) & ~3
+        start += padding
+        data = bytearray(start + len(unit))
+        data[:8] = header
+        struct.pack_into('<I', data, 8, len(data))
+        struct.pack_into('<I', data, 16, kind)
+        struct.pack_into('<II', data, 28, count, table)
+        for i in range(count):
+            struct.pack_into('<II', data, table + 8 * i, label, start)
+        struct.pack_into('<I', data, label, len(self.name))
+        data[label + 4:label + 4 + len(self.name)] = self.name
+        data[start:] = unit
+        return bytes(data), hashlib.sha256(unit).hexdigest()
+
+    def rules(self, root, digest):
+        profile = root / 'dm/games' / f'{self.title:016X}'
+        profile.mkdir(parents=True)
+        (profile / 'basil_defaults.tsv').write_text(
+            f'{self.path}\t{self.name.decode()}\t{digest}\n'
+            '0x20\t0b010400\t0b010c00\n0x24\t1e000000\t3c000000\n')
+
+    def test_selects_the_named_unit_after_relocation(self):
+        for kind, padding in ((0x00060007, 0), (0x00020007, 128)):
+            with self.subTest(kind=kind, padding=padding), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stock, digest = self.archive(padding=padding, kind=kind)
+                self.rules(root, digest)
+                make_image(root, self.path, stock)
+                packed = nsp.packed_romfs(root, root, self.title)
+                self.assertEqual((packed / self.path).read_bytes(), stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+                self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), stock)
+
+    def test_unrecognized_or_ambiguous_unit_keeps_original(self):
+        stock, digest = self.archive()
+        duplicate, _ = self.archive(duplicate=True)
+        for data in (stock[:-1], stock[:-12] + b'edit' + stock[-8:], stock[:-4] + b'edit', duplicate):
+            with self.subTest(size=len(data)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.rules(root, digest)
+                make_image(root, self.path, data)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Using the original game image', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+    def test_already_patched_dump_reuses_its_source_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock, digest = self.archive()
+            self.rules(root, digest)
+            make_image(root, self.path, stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+            say.assert_not_called()
+
+
+class UE3Defaults(unittest.TestCase):
+    title = 0x0100E870163CA000
+    directory = 'BmGame/CookedSwitch'
+
+    @staticmethod
+    def archive(rate, *, wide=False, duplicate=False):
+        def count(n): return struct.pack('<i', n)
+
+        def string(value):
+            encoded = (value + '\0').encode('utf-16-le' if wide else 'latin-1')
+            return count(-len(encoded) // 2 if wide else len(encoded)) + encoded
+
+        field = string('MaxSmoothedFrameRate') + string(rate)
+        return (count(1) + string(r'..\BmGame\Config\Switch-BmEngine.ini') + count(2)
+                + string('Engine.Unrelated') + count(1) + string('MaxSmoothedFrameRate') + string('30')
+                + string('Engine.GameEngine') + count(2 if duplicate else 1) + field * (2 if duplicate else 1))
+
+    def image(self, root, english):
+        source = root / 'source'
+        directory = source / self.directory
+        directory.mkdir(parents=True)
+        (directory / 'Coalesced_DEU.bin').write_bytes(self.archive('30', wide=True))
+        (directory / 'Coalesced_INT.bin').write_bytes(english)
+        (directory / 'other.bin').write_bytes(b'other')
+        romfs_image.pack(source, root / 'RomFS.img')
+
+    def test_pack_all_localizations_and_reuse_the_result(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self.image(root, self.archive('30'))
+            image = nsp.packed_romfs(REPO, root, self.title)
+            stock = nsp.rfs.source(root)
+            self.assertNotEqual(image, stock)
+            for language, wide in (('DEU', True), ('INT', False)):
+                path = f'{self.directory}/Coalesced_{language}.bin'
+                self.assertEqual((image / path).read_bytes(), self.archive('60', wide=wide))
+                self.assertEqual((stock / path).read_bytes(), self.archive('30', wide=wide))
+            self.assertEqual((image / self.directory / 'other.bin').read_bytes(), b'other')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), image)
+
+    def test_unknown_or_malformed_localization_keeps_the_original_image(self):
+        for english in (self.archive('28'), self.archive('30', duplicate=True), self.archive('30')[:-1]):
+            with self.subTest(english=english), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                self.image(root, english)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Coalesced_INT.bin', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
 
 
 if __name__ == '__main__':

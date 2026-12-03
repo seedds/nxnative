@@ -1,6 +1,6 @@
 # Batman: Arkham Knight (`0100ACD0163D0000`)
 
-Update 1.0.5 (v327680) over the base game; the base NSP is a 7 MB stub and the update holds the game (26.9 GB). SDK 14.3.0. Rocksteady's Unreal Engine 3 (package version 864, licensee 0x80e3) on NVN, with Wwise for the sound, CRI Sofdec for the movies (`.usm`) and Scaleform for the menus. Modules `main` and `sdk`. Plays on the Mac at 30 fps, as on the Switch: the language screen, the health warning, the title, the save select, New Story, the opening cutscene and the cremation, then Pauli's Diner as Officer Owens. An unsigned IPA has not been built; iOS is untested.
+Update 1.0.5 (v327680) over the base game; the base NSP is a 7 MB stub and the update holds the game (26.9 GB). SDK 14.3.0. Rocksteady's Unreal Engine 3 (package version 864, licensee 0x80e3) on NVN, with Wwise for the sound, CRI Sofdec for the movies (`.usm`) and Scaleform for the menus. Modules `main` and `sdk`. Plays on the Mac, with a 60 fps target: the language screen, the health warning, the title, the save select, New Story, the opening cutscene and the cremation, then Pauli's Diner as Officer Owens. An unsigned IPA has not been built; iOS is untested.
 
 Two pull requests brought this game up before this profile, separately: [#339](https://github.com/seedds/nxnative/pull/339) / [#340](https://github.com/seedds/nxnative/pull/340) and [#384](https://github.com/seedds/nxnative/pull/384). This port was done on its own and then checked against them; what it takes from them is named below.
 
@@ -15,8 +15,7 @@ Two pull requests brought this game up before this profile, separately: [#339](h
 | A 2 GB block: `mem_reserve 0x80000000`, `mem_alias 0x58000000` | `game.tsv` | the host heap lies outside the block; see [Memory](#memory) |
 | `sys_resource 0x2000000` | `game.tsv` | the NPDM's 32 MB of system resource: virtual address memory |
 | `depth_mode zero` | `game.tsv` | the game selects near-zero NVN depth (the NSP script's region check on the registered build); offline pipeline bases must use the matching vertex entry |
-
-No frame-rate key: the game asks for present interval 2 and runs at 30 fps, as on the Switch.
+| `present_interval display`, `fps_target 60` | `game.tsv` | the host paces presentation at one refresh by default and two at the player's 30 fps setting |
 
 ## Files and shaders
 
@@ -39,7 +38,8 @@ No frame-rate key: the game asks for present interval 2 and runs at 30 fps, as o
 
 ## Frame rate
 
-- **Current:** 30 fps in the diner on the Mac (an Apple M6, headless): frame time p50 33.4 / p95 42.8 ms, GPU p50 9.7 ms, about a minute after it loaded; the first seconds there are slower while pipelines are built on first use (p50 41.8 ms), and there is no `pso_manifest.tsv` yet. #384 runs it at 60 with `present_interval display` (the engine's own cap is 62); not taken here.
+- The Switch build asks NVN for present interval 2. `Switch-BmEngine.ini` in `Coalesced_INT.bin` sets `MaxSmoothedFrameRate=62` in both engine sections. The profile uses the shared NVN display pacing mode, as #384 did. The launcher offers 30 and 60 fps (`DM_FPS_TARGET=30` selects two refreshes). The setting applies without executable addresses or a build ID. See [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode).
+- **Current (2026-12-02):** Apple M6 Mac mini, macOS 27.2.1, headless with audio. From fresh saves with the same inputs, the 22 seconds before the incineration hold measured 29.3 fps at p50 33.33 / p95 33.57 ms with stock pacing and 60.0 fps at p50 16.66 / p95 16.85 ms with the new default. Screenshots at the same wall-clock times showed the same cremation, street and diner scenes. A repeat at 60 measured 60.0 fps at p50 16.67 / p95 18.04 ms over 12 seconds in the diner after pipelines had warmed. A launch with the 30 fps option measured 30.0 fps at the language screen. The first diner load still compiles pipelines on demand.
 
 ## Mac routes
 
@@ -55,7 +55,7 @@ No frame-rate key: the game asks for present interval 2 and runs at 30 fps, as o
 ## Open
 
 - iOS: no IPA built yet; untested on a device (the 2 GB block comes from #384's iPad run).
-- 60 fps, picture settings (render scale, the engine's SMAA): #384 has both; not taken here.
+- Picture settings (render scale, the engine's SMAA): #384 has both.
 - Only update 1.0.5 is registered.
 
 ## Found on this game

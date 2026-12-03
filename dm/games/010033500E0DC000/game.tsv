@@ -1,0 +1,40 @@
+# Curious Expedition 2 3.3.2, Nintendo SDK 12.3.6, Unity 2020.3.14f1 IL2CPP on NVN.
+
+# ---- Identity ----
+title_id	010033500E0DC000
+program_id	010033500E0DC000
+
+# ---- App ----
+name	Curious Expedition 2
+ipa	CuriousExpedition2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v786432	3.3.2	main=c1f483cc4638abd8ac1762be49e1ee0e	subsdk0=c21e6cdb086c7734345cb677057749f0	sdk=26dfae95ca29ae3c49dfd84d69f8b7fd
+package	v786432
+shader_versions	v786432
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bank:.bundle:.dat:.png:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource memory, enabling virtual address memory.
+# A 1 GiB StandardAllocator cap leaves room in the alias region for Unity's other
+# reservations and preserves the hardware application pool reported to the game.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- NVN ----
+# Match the game's near-zero depth mode for offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Curious Expedition 2 shaders

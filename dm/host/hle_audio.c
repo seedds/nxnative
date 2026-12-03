@@ -33,6 +33,7 @@ typedef struct {
     _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
     aout_buf *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
     _Atomic uint32_t q_played;         // Playback head; trails q_head by one while a guest block's tail is staged
+    _Atomic uint64_t played_bytes;     // PCM handed to the active consumer since open
     aout_buf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side; q_head == rel_tail once release publication completes
     uint64_t pos;                      // Bytes already played of the current block
     uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
@@ -108,6 +109,7 @@ static void *event_notify(void *p) {
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
 static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     int released = 0;
+    uint64_t requested = n;
     int16_t *s16 = (int16_t *)dst; uint64_t ns = n / 2;
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
     if (a->staged_pos < a->staged_size && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
@@ -150,6 +152,8 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
             a->pos = 0; released = 1;
         }
     }
+    if (requested != n)
+        atomic_fetch_add_explicit(&a->played_bytes, requested - n, memory_order_relaxed);
     uint32_t vb = atomic_load_explicit(&a->vol, memory_order_relaxed);
     if (vb != 0x3f800000u) {   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
         float v; memcpy(&v, &vb, 4);
@@ -718,6 +722,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     a->allow_early_release = source == AU_GUEST_AUDIO_OUT;
     atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
     atomic_init(&a->q_head, 0); atomic_init(&a->q_tail, 0); atomic_init(&a->q_played, 0);
+    atomic_init(&a->played_bytes, 0);
     atomic_init(&a->rel_head, 0); atomic_init(&a->rel_tail, 0);
     atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 0);
     atomic_init(&a->notify_pending, 0); atomic_init(&a->notify_armed, 0);
@@ -857,6 +862,12 @@ HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "playback state", i
 HLE_FORCE("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", "buffers appended and not yet played to the end (the one playing included)", unsigned, h_au_BufCount, const void *g) {
     return queued_pcm_blocks(ao(g));
 }
+// The SDK looks up a service session that does not exist for host-owned outputs. Use the host
+// consumer's count, shared by CoreAudio and the silent sink, including staged PCM only as it plays.
+HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "played PCM sample frames", uint64_t, h_au_Played, const void *g) {
+    aout *a = ao(g);
+    return atomic_load_explicit(&a->played_bytes, memory_order_relaxed) / (sizeof(int16_t) * a->ch);
+}
 HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
 HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }
 HLE_FORCE("_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE", "device name; the host has only the default device", const char *, h_au_Name, const void *g) { (void)g; return "DeviceOut"; }
@@ -924,29 +935,284 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
     return b;
 }
 
-// Audio input (a microphone): the host has none. SDL3's Switch audio driver lists the input devices when its audio starts (Absolum); the SDK's versions reach the audin service.
-// No device is listed and an open fails, so the calls that need an open AudioIn are never reached; they still answer without touching the guest object, in case a game ignores the open's result.
-// The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) only fill and read the game's own struct and run in the sdk
-HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; the host has no microphone: 0 entries", int, h_ai_List, void *info, int n) { (void)info; (void)n; return 0; }
-static Result ai_open(const char *name, void *lr) {
-    static _Atomic int once; char sb[64];
-    if (!atomic_exchange(&once, 1)) LOG("audio input %s: the host has no microphone, the open fails (call site %s)", name ? name : "(default)", site(lr, sb, sizeof sb));
-    return RES_FAIL;
+// ---------- Legacy nn::audio::AudioIn (the audin service) ----------
+// Opt-in Mac microphone capture (DM_MIC=1, launcher-granted macOS consent) backed by the shared capture core in audio_input.c.
+// Off, denied, or on iOS: ListAudioIns returns 0 and every open fails without touching the guest object, matching the no-microphone path.
+// The buffer descriptor functions (SetAudioInBufferInfo, GetAudioInBufferDataPointer / Size) run in the sdk on the same 40-byte layout as AudioOutBuffer (aout_buf, hle.h).
+enum { AIN_QMAX = 32, AIN_STREAM_FRAMES = 8192 };
+typedef struct {
+    dm_audio_input_stream *stream;
+    void *event;
+    pthread_mutex_t m;
+    dispatch_semaphore_t wake_sem;
+    pthread_t th;
+    _Atomic int run, wake_pending, wake_armed, state;
+    aout_buf *pending[AIN_QMAX];
+    uint64_t pending_target[AIN_QMAX];   // whole-frame capture target in bytes (<= cap - offset)
+    uint32_t p_head, p_tail;
+    aout_buf *released[AIN_QMAX];
+    uint32_t r_head, r_tail;
+    uint64_t filled;                     // bytes written into pending[p_head]
+    int id, ch;
+} ain;
+
+static void ain_info(void *g, int ch, int state) {
+    uint32_t *f = g;
+    f[0] = RATE; f[1] = (uint32_t)ch; f[2] = FMT_PCM16; f[3] = (uint32_t)state;
 }
-HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE", "connect to the audin service; no microphone on the host: fails",
-          Result, h_ai_Open, void *g, void *ev, const char *name, const void *param) { (void)g; (void)ev; (void)param; return ai_open(name, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE", "connect to the audin service (no buffer event: Patrick's Parabox imports this one); no microphone on the host: fails",
-          Result, h_ai_OpenNoEv, void *g, const char *name, const void *param) { (void)g; (void)param; return ai_open(name, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE", "connect to the audin service (default device); no microphone on the host: fails",
-          Result, h_ai_OpenDef, void *g, void *ev, const void *param) { (void)g; (void)ev; (void)param; return ai_open(NULL, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio12StartAudioInEPNS0_7AudioInE", "start recording; never opened on the host: fails", Result, h_ai_Start, void *g) { (void)g; return RES_FAIL; }
-HLE_FORCE("_ZN2nn5audio11StopAudioInEPNS0_7AudioInE", "stop recording; never opened on the host", void, h_ai_Stop, void *g) { (void)g; }
-HLE_FORCE("_ZN2nn5audio12CloseAudioInEPNS0_7AudioInE", "close the audio input; never opened on the host", void, h_ai_Close, void *g) { (void)g; }
-HLE_FORCE("_ZN2nn5audio19AppendAudioInBufferEPNS0_7AudioInEPNS0_13AudioInBufferE", "append a recording buffer; never opened on the host: refused", unsigned, h_ai_Append, void *g, void *b) { (void)g; (void)b; return 0; }
-HLE_FORCE("_ZN2nn5audio24GetReleasedAudioInBufferEPNS0_7AudioInE", "get a recorded buffer; never opened on the host: none", void *, h_ai_Released, void *g) { (void)g; return NULL; }
+static void ain_wake(ain *a) {
+    atomic_store_explicit(&a->wake_pending, 1, memory_order_release);
+    if (atomic_exchange_explicit(&a->wake_armed, 1, memory_order_acq_rel) == 0)
+        dispatch_semaphore_signal(a->wake_sem);
+}
+static void ain_on_data(void *ctx) { ain_wake((ain *)ctx); }
+
+static bool ain_contains_locked(const ain *a, const aout_buf *b) {
+    for (uint32_t i = a->p_head; i != a->p_tail; i++)
+        if (a->pending[i & (AIN_QMAX - 1)] == b) return true;
+    for (uint32_t i = a->r_head; i != a->r_tail; i++)
+        if (a->released[i & (AIN_QMAX - 1)] == b) return true;
+    return false;
+}
+// Caller holds a->m. Total in-flight buffers (pending + released) are bounded by AIN_QMAX at append, so released never overflows.
+static void ain_release_head_locked(ain *a) {
+    aout_buf *b = a->pending[a->p_head & (AIN_QMAX - 1)];
+    b->size = a->filled;
+    a->released[a->r_tail & (AIN_QMAX - 1)] = b;
+    a->r_tail++;
+    a->p_head++;
+    a->filled = 0;
+}
+static int ain_flush_locked(ain *a) {
+    int n = 0;
+    while (a->p_head != a->p_tail) { ain_release_head_locked(a); n++; }
+    return n;
+}
+// Drain captured 48 kHz mono PCM16 into pending guest buffers; returns completed buffer count.
+static int ain_service(ain *a) {
+    int completed = 0;
+    pthread_mutex_lock(&a->m);
+    if (atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
+        uint64_t frame_bytes = (uint64_t)a->ch * sizeof(int16_t);
+        int16_t mono[512];
+        while (a->p_head != a->p_tail) {
+            uint32_t idx = a->p_head & (AIN_QMAX - 1);
+            aout_buf *b = a->pending[idx];
+            uint64_t target = a->pending_target[idx];
+            if (a->filled >= target) { ain_release_head_locked(a); completed++; continue; }
+            int avail = dm_audio_input_filled(a->stream);
+            if (avail <= 0) break;
+            uint64_t need = (target - a->filled) / frame_bytes;
+            uint64_t want = need < (uint64_t)avail ? need : (uint64_t)avail;
+            if (want > 512) want = 512;
+            int got = dm_audio_input_read(a->stream, mono, (int)want);
+            if (got <= 0) break;
+            int16_t *dst = (int16_t *)((uint8_t *)b->ptr + b->offset + a->filled);
+            if (a->ch == 1) {
+                memcpy(dst, mono, (size_t)got * sizeof *dst);
+            } else {
+                for (int i = 0; i < got; i++) {
+                    int16_t v = mono[i];
+                    dst[i * 2] = v;
+                    dst[i * 2 + 1] = v;
+                }
+            }
+            a->filled += (uint64_t)got * frame_bytes;
+            if (a->filled >= target) { ain_release_head_locked(a); completed++; }
+        }
+    }
+    pthread_mutex_unlock(&a->m);
+    return completed;
+}
+// Event-driven delivery worker: sleeps indefinitely until the capture callback publishes frames, a buffer is appended with data queued, or Close runs.
+static void *ain_worker(void *p) {
+    ain *a = p; dm_host_helper_qos(QOS_CLASS_USER_INTERACTIVE);
+    for (;;) {
+        dispatch_semaphore_wait(a->wake_sem, DISPATCH_TIME_FOREVER);
+        if (atomic_exchange_explicit(&a->wake_pending, 0, memory_order_acq_rel)) {
+            if (ain_service(a) && a->event) hle_signal_system_event(a->event);
+        }
+        atomic_exchange_explicit(&a->wake_armed, 0, memory_order_acq_rel);
+        if (!atomic_load_explicit(&a->run, memory_order_acquire)) break;
+        if (atomic_load_explicit(&a->wake_pending, memory_order_acquire) &&
+            atomic_exchange_explicit(&a->wake_armed, 1, memory_order_acq_rel) == 0)
+            dispatch_semaphore_signal(a->wake_sem);
+    }
+    return NULL;
+}
+static Result ai_open_at(void *g, void *ev, const char *name, const uint8_t *param, void *lr) {
+    if (!g || objmap_get(g)) return RES_FAIL;
+    if (name && *name && strncmp(name, DM_AUDIO_INPUT_DEVICE, DM_AUDIO_INPUT_NAME_SIZE)) return RES_FAIL;
+    int rate = param ? *(const int32_t *)param : 0;
+    int ch = param ? *(const uint16_t *)(param + 4) : 0;
+    if (!ch) ch = 2;
+    char sb[64];
+    if (rate && rate != RATE) {
+        LOG("[RED] AudioIn sample rate %d: audin takes 48 kHz only, the open fails with 0x699 (call site %s)", rate, site(lr, sb, sizeof sb));
+        return 0x699u;
+    }
+    if (ch < 1 || ch > 2) {
+        LOG("[RED] AudioIn channels %d: audin takes 1 or 2, the open fails (call site %s)", ch, site(lr, sb, sizeof sb));
+        return RES_FAIL;
+    }
+    dm_audio_input_stream *stream = dm_audio_input_open(DM_AUDIO_INPUT_PCM16, DM_AUDIO_INPUT_CHANNELS, RATE, AIN_STREAM_FRAMES);
+    if (!stream) {
+        static _Atomic int once;
+        if (!atomic_exchange(&once, 1))
+            LOG("audio input %s: unavailable (enable Microphone / DM_MIC=1), the open fails (call site %s)", name ? name : "(default)", site(lr, sb, sizeof sb));
+        return RES_FAIL;
+    }
+    ain *a = calloc(1, sizeof *a);
+    if (!a) { dm_audio_input_close(stream); return RES_FAIL; }
+    a->wake_sem = dispatch_semaphore_create(0);
+    if (!a->wake_sem) { dm_audio_input_close(stream); free(a); return RES_FAIL; }
+    pthread_mutex_init(&a->m, NULL);
+    a->stream = stream; a->event = ev; a->ch = ch;
+    atomic_init(&a->state, STATE_STOPPED);
+    atomic_init(&a->run, 1);
+    atomic_init(&a->wake_pending, 0);
+    atomic_init(&a->wake_armed, 0);
+    if (pthread_create(&a->th, NULL, ain_worker, a)) {
+        pthread_mutex_destroy(&a->m); dispatch_release(a->wake_sem); dm_audio_input_close(stream); free(a);
+        return RES_FAIL;
+    }
+    if (ev) hle_bind_system_event(ev, 1);
+    dm_audio_input_set_notify(stream, ain_on_data, a);
+    static _Atomic int nopen; a->id = atomic_fetch_add(&nopen, 1);
+    objmap_put(g, a);
+    ain_info(g, ch, STATE_STOPPED);
+    LOG("audio in #%d OpenAudioIn %s channels %d 48000 Hz PCM16%s (call site %s)", a->id, name ? name : "(default)", ch, ev ? "" : ", no release event (the game polls)", site(lr, sb, sizeof sb));
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio26InitializeAudioInParameterEPNS0_16AudioInParameterE", "audio input parameter defaults", void, h_ai_InitParam, uint8_t *p) { memset(p, 0, 8); }
+HLE_FORCE("_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi", "audio input device list; 1 when DM_MIC=1 and macOS granted access, else 0", int, h_ai_List, void *info, int n) {
+    if (!info || n <= 0 || !dm_audio_input_available()) return 0;
+    dm_audio_input_device_name(info);
+    LOG("audio input: ListAudioIns returns 1 virtual device");
+    return 1;
+}
+HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE", "connect to the audin service; opt-in host microphone",
+          Result, h_ai_Open, void *g, void *ev, const char *name, const uint8_t *param) { return ai_open_at(g, ev, name, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE", "connect to the audin service (no buffer event: Patrick's Parabox imports this one); opt-in host microphone",
+          Result, h_ai_OpenNoEv, void *g, const char *name, const uint8_t *param) { return ai_open_at(g, NULL, name, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInEPNS_2os11SystemEventERKNS0_16AudioInParameterE", "connect to the audin service (default device); opt-in host microphone",
+          Result, h_ai_OpenDef, void *g, void *ev, const uint8_t *param) { return ai_open_at(g, ev, NULL, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio18OpenDefaultAudioInEPNS0_7AudioInERKNS0_16AudioInParameterE", "connect to the audin service (default device, no event); opt-in host microphone",
+          Result, h_ai_OpenDefNoEv, void *g, const uint8_t *param) { return ai_open_at(g, NULL, NULL, param, dm_bigstack_caller(__builtin_return_address(0))); }
+HLE_FORCE("_ZN2nn5audio12StartAudioInEPNS0_7AudioInE", "start recording into appended buffers", Result, h_ai_Start, void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return RES_FAIL;
+    if (dm_audio_input_start(a->stream)) {
+        LOG("audio in #%d StartAudioIn failed; capture unavailable", a->id);
+        return RES_FAIL;
+    }
+    atomic_store_explicit(&a->state, STATE_STARTED, memory_order_release);
+    ain_info(g, a->ch, STATE_STARTED);
+    ain_wake(a);
+    LOG("audio in #%d StartAudioIn started", a->id);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio11StopAudioInEPNS0_7AudioInE", "stop recording and release pending buffers", void, h_ai_Stop, void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return;
+    int n = ain_service(a);
+    pthread_mutex_lock(&a->m);
+    atomic_store_explicit(&a->state, STATE_STOPPED, memory_order_release);
+    n += ain_flush_locked(a);
+    pthread_mutex_unlock(&a->m);
+    dm_audio_input_stop(a->stream);
+    ain_info(g, a->ch, STATE_STOPPED);
+    if (n && a->event) hle_signal_system_event(a->event);
+}
+HLE_FORCE("_ZN2nn5audio19FlushAudioInBuffersEPNS0_7AudioInE", "release pending recording buffers with captured data", bool, h_ai_Flush, void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return false;
+    int n = ain_service(a);
+    pthread_mutex_lock(&a->m);
+    n += ain_flush_locked(a);
+    pthread_mutex_unlock(&a->m);
+    if (n && a->event) hle_signal_system_event(a->event);
+    return n > 0;
+}
+HLE_FORCE("_ZN2nn5audio12CloseAudioInEPNS0_7AudioInE", "close the audio input", void, h_ai_Close, void *g) {
+    ain *a = objmap_del(g);
+    if (!a) return;
+    pthread_mutex_lock(&a->m);
+    atomic_store_explicit(&a->state, STATE_STOPPED, memory_order_release);
+    pthread_mutex_unlock(&a->m);
+    dm_audio_input_stop(a->stream);
+    dm_audio_input_set_notify(a->stream, NULL, NULL);
+    atomic_store_explicit(&a->run, 0, memory_order_release);
+    ain_wake(a);
+    pthread_join(a->th, NULL);
+    dm_audio_input_close(a->stream);
+    dispatch_release(a->wake_sem);
+    int ch = a->ch;
+    pthread_mutex_destroy(&a->m);
+    free(a);
+    ain_info(g, ch, STATE_STOPPED);
+}
+HLE_FORCE("_ZN2nn5audio19AppendAudioInBufferEPNS0_7AudioInEPNS0_13AudioInBufferE", "append a recording buffer; false when full or invalid", unsigned, h_ai_Append, void *g, aout_buf *b) {
+    ain *a = objmap_get(g);
+    if (!a || !b || !b->ptr || !b->cap || b->offset >= b->cap) return 0;
+    uint64_t frame_bytes = (uint64_t)a->ch * sizeof(int16_t);
+    uint64_t avail = b->cap - b->offset;
+    uint64_t req = b->size && b->size <= avail ? b->size : avail;
+    uint64_t target = (req / frame_bytes) * frame_bytes;
+    if (!target) return 0;
+    pthread_mutex_lock(&a->m);
+    int ok = (a->p_tail - a->p_head) + (a->r_tail - a->r_head) < AIN_QMAX && !ain_contains_locked(a, b);
+    if (ok) {
+        uint32_t slot = a->p_tail & (AIN_QMAX - 1);
+        a->pending[slot] = b;
+        a->pending_target[slot] = target;
+        a->p_tail++;
+    }
+    pthread_mutex_unlock(&a->m);
+    if (ok && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED && dm_audio_input_filled(a->stream) > 0)
+        ain_wake(a);
+    return (unsigned)ok;
+}
+HLE_FORCE("_ZN2nn5audio24GetReleasedAudioInBufferEPNS0_7AudioInE", "get a recorded buffer; NULL if none", aout_buf *, h_ai_Released, void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return NULL;
+    if (ain_service(a) && a->event) hle_signal_system_event(a->event);
+    aout_buf *b = NULL;
+    pthread_mutex_lock(&a->m);
+    if (a->r_head != a->r_tail) {
+        b = a->released[a->r_head & (AIN_QMAX - 1)];
+        a->r_head++;
+    }
+    pthread_mutex_unlock(&a->m);
+    return b;
+}
 HLE_FORCE("_ZN2nn5audio20GetAudioInSampleRateEPKNS0_7AudioInE", "recording sample rate", int, h_ai_Rate, const void *g) { (void)g; return RATE; }
-HLE_FORCE("_ZN2nn5audio22GetAudioInChannelCountEPKNS0_7AudioInE", "recording channel count", int, h_ai_Ch, const void *g) { (void)g; return 2; }
+HLE_FORCE("_ZN2nn5audio22GetAudioInChannelCountEPKNS0_7AudioInE", "recording channel count", int, h_ai_Ch, const void *g) { ain *a = objmap_get(g); return a ? a->ch : 2; }
 HLE_FORCE("_ZN2nn5audio22GetAudioInSampleFormatEPKNS0_7AudioInE", "recording sample format", int, h_ai_Fmt, const void *g) { (void)g; return FMT_PCM16; }
+HLE_FORCE("_ZN2nn5audio15GetAudioInStateEPKNS0_7AudioInE", "recording state: 0 started, 1 stopped", int, h_ai_State, const void *g) {
+    ain *a = objmap_get(g);
+    if (!a || atomic_load_explicit(&a->state, memory_order_acquire) != STATE_STARTED) return STATE_STOPPED;
+    return dm_audio_input_state(a->stream) == DM_AUDIO_INPUT_STARTED ? STATE_STARTED : STATE_STOPPED;
+}
+HLE_FORCE("_ZN2nn5audio14GetAudioInNameEPKNS0_7AudioInE", "recording device name", const char *, h_ai_Name, const void *g) { (void)g; return DM_AUDIO_INPUT_DEVICE; }
+HLE_FORCE("_ZN2nn5audio21GetAudioInBufferCountEPKNS0_7AudioInE", "buffers appended and not yet released", unsigned, h_ai_BufCount, const void *g) {
+    ain *a = objmap_get(g);
+    if (!a) return 0;
+    if (ain_service(a) && a->event) hle_signal_system_event(a->event);
+    pthread_mutex_lock(&a->m);
+    uint32_t n = a->p_tail - a->p_head;
+    pthread_mutex_unlock(&a->m);
+    return n;
+}
+HLE_FORCE("_ZN2nn5audio21ContainsAudioInBufferEPKNS0_7AudioInEPKNS0_13AudioInBufferE", "whether the buffer is in the audio input queues", bool, h_ai_Contains, const void *g, const aout_buf *b) {
+    ain *a = objmap_get(g);
+    if (!a || !b) return false;
+    if (ain_service(a) && a->event) hle_signal_system_event(a->event);
+    pthread_mutex_lock(&a->m);
+    bool found = ain_contains_locked(a, b);
+    pthread_mutex_unlock(&a->m);
+    return found;
+}
 
 // ---------- SDK 21's OutputStream (Xenoblade Chronicles 2's Switch 2 Edition, SDK 21.4.4) ----------
 // nn::audio::OpenOutputStream on a virtual output device (GetDefaultVirtualOutputDevice) takes a StreamFormat {sample format, channels, sample rate} and a capacity in frames; the game

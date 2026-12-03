@@ -38,6 +38,9 @@ sys_resource	0x2000000
 # ---- Graphics ----
 # The registered build selects near-zero NVN depth (the NSP script's region check, 2026-10-29: one nvnDeviceSetDepthMode call, near = 0); offline pipeline bases use main0_z.
 depth_mode	zero
+# The game advances by elapsed time. Pace the window at one refresh by default, with a two-refresh option at 30 fps.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/BmGame/=bmgame

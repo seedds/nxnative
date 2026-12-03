@@ -44,7 +44,7 @@ def tlv(recs):
     return b''.join(struct.pack('<HHI', t, 0, len(v)) + v for t, v in recs)
 
 
-def write_nup(path, packages, *, update_flags=0):
+def write_nup(path, packages, *, update_flags=0, raw_romfs=False):
     """packages: [(kind, title ID, version, {'exefs': {name: bytes}, 'romfs': {path: bytes}}, meta bytes)] → a NUP file, every file of 200 bytes or more zstd-compressed"""
     dirs, files, slots, pool = [], [], [], bytearray()
     def walk(name, tree):   # tree: {name: bytes or dict}; dirs pre-order, children contiguous and sorted
@@ -65,7 +65,7 @@ def write_nup(path, packages, *, update_flags=0):
         return t
     recs = []
     for kind, tid, ver, tree, meta in packages:
-        t = {k: v if k == 'exefs' else nest(v) for k, v in tree.items()}
+        t = {k: v if k == 'exefs' or raw_romfs else nest(v) for k, v in tree.items()}
         root = walk('', t)
         sub = {n: s[1] for n, s in zip(sorted(t), slots[dirs[root][1]:dirs[root][1] + dirs[root][2]])}
         recs.append([tid, root, sub.get('exefs', 0xFFFFFFFF), sub.get('romfs', 0xFFFFFFFF), ver, kind, meta])
@@ -133,8 +133,8 @@ class Base(unittest.TestCase):
         n = pack_nup.Nup(self.path); self.addCleanup(n.close); return n
 
 
-class ExeFSNames(unittest.TestCase):
-    def test_rejects_names_that_are_not_path_components(self):
+class ChildNames(unittest.TestCase):
+    def test_rejects_exefs_names_that_are_not_path_components(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td).resolve()
             target = root / 'sentinel'
@@ -145,13 +145,77 @@ class ExeFSNames(unittest.TestCase):
                 with self.subTest(name=name):
                     tree = {'exefs': {name: b'overwritten'}}
                     write_nup(archive, [(0, TID, 0, tree, b'')])
-                    try:
-                        with pack_nup.Nup(archive) as n:
-                            with self.assertRaisesRegex(pack_nup.Error, 'invalid ExeFS name'):
-                                pack_nup.exefs(n, n.packages[0], dst)
-                    finally:
-                        self.assertEqual(target.read_bytes(), b'original')
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid file name'):
+                        pack_nup.Nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+                    self.assertFalse(dst.exists())
                     self.assertFalse(dst.with_name('ExeFS.partial').exists())
+
+    def test_rejects_romfs_file_and_directory_names_before_extraction(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td).resolve()
+            target = root / 'sentinel.nro'
+            target.write_bytes(b'original')
+            archive = root / 'game.nup'
+            exefs = {'main': b'code', 'main.npdm': npdm(TID)}
+            for name in (str(target), '../sentinel.nro', 'nested/file.nro', '', '.', '..', 'bad\0name.nro'):
+                with self.subTest(kind='file', name=name):
+                    tree = {'exefs': exefs, 'romfs': {name: b'overwritten'}}
+                    write_nup(archive, [(0, TID, 0, tree, b'')], raw_romfs=True)
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid file name'):
+                        pack_nup.Nup(archive)
+                    with self.assertRaisesRegex(nsp.BuildError, 'invalid file name'):
+                        nsp.scan_nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+            for name in (str(target.parent), '../sentinel', 'nested/dir', '', '.', '..', 'bad\0dir'):
+                with self.subTest(kind='folder', name=name):
+                    tree = {'exefs': exefs, 'romfs': {name: {'sentinel.nro': b'overwritten'}}}
+                    write_nup(archive, [(0, TID, 0, tree, b'')], raw_romfs=True)
+                    with self.assertRaisesRegex(pack_nup.Error, 'invalid folder name'):
+                        pack_nup.Nup(archive)
+                    with self.assertRaisesRegex(nsp.BuildError, 'invalid folder name'):
+                        nsp.scan_nup(archive)
+                    self.assertEqual(target.read_bytes(), b'original')
+
+    def test_preserves_unnamed_package_root_with_padded_slot_table(self):
+        with tempfile.TemporaryDirectory() as td:
+            archive = Path(td) / 'padded.nup'
+            tree = {'exefs': {'main': b'code', 'main.npdm': npdm(TID)}, 'romfs': {'dir/file': b'ok'}}
+            write_nup(archive, [(0, TID, 0, tree, b'')])
+            raw = bytearray(archive.read_bytes())
+            # Insert 4 zero bytes of padding between the slot table and the string pool so slot table ends with 0 (dir 0, unnamed root).
+            toc_off, toc_size = struct.unpack_from('<QQ', raw, 0x08)
+            blob, fsize = struct.unpack_from('<QQ', raw, 0x38)
+            _, _, _, _, pool_off, pool_size, _ = pack_nup.TOC.unpack_from(raw, toc_off)
+            toc = bytearray(raw[toc_off:toc_off + toc_size])
+            new_pool_off = pool_off + 4
+            new_toc = toc[:pool_off] + b'\0' * 4 + toc[pool_off:pool_off + pool_size]
+            new_toc_size = (len(new_toc) + 15) // 16 * 16
+            new_toc += b'\0' * (new_toc_size - len(new_toc))
+            struct.pack_into('<Q', new_toc, 0x18, new_pool_off)
+            delta = new_toc_size - toc_size
+            out = bytearray(raw[:toc_off]) + new_toc + raw[toc_off + toc_size:]
+            # Adjust metadata and file extent offsets if toc_size grew.
+            if delta:
+                npkg = struct.unpack_from('<I', out, 0x48)[0]
+                tpkg, ndirs, nfiles = struct.unpack_from('<IQQ', new_toc, 4)
+                assert tpkg == npkg
+                p = pack_nup.TOC.size
+                for i in range(npkg):
+                    moff, msz = struct.unpack_from('<QI', new_toc, p + i * pack_nup.PKG.size + 28)
+                    if msz: struct.pack_into('<Q', new_toc, p + i * pack_nup.PKG.size + 28, moff + delta)
+                p += npkg * pack_nup.PKG.size + ndirs * pack_nup.DIR.size
+                for i in range(nfiles):
+                    sz, eoff = struct.unpack_from('<QQ', new_toc, p + i * pack_nup.FILE.size + 8)
+                    if sz or eoff: struct.pack_into('<Q', new_toc, p + i * pack_nup.FILE.size + 16, eoff + delta)
+                out[toc_off:toc_off + new_toc_size] = new_toc
+                struct.pack_into('<Q', out, 0x10, new_toc_size)
+                struct.pack_into('<QQ', out, 0x38, blob + delta, fsize + delta)
+            out[0x18:0x38] = hashlib.sha256(bytes(out[toc_off:toc_off + new_toc_size])).digest()
+            archive.write_bytes(out)
+            with pack_nup.Nup(archive) as n:
+                self.assertEqual(n.dirs[n.packages[0].root][0], b'')
+                self.assertEqual(n.read(n.child(n.packages[0].exefs, b'main')), b'code')
 
 
 class Read(Base):
@@ -911,6 +975,29 @@ class Programs(Base):
         pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
         self.assertFalse((self.out() / 'romfs_programs').exists())   # a sibling of an earlier pack goes
 
+    def test_switch_2_program_without_nacp_uses_switch_1_addon_base(self):
+        # No NACP (e.g. a Switch 2 Edition standalone update NUP with its Switch 1 upgrade add-on): accept Switch 1 add-ons in the counterpart's range, while still refusing unrelated or mixed add-ons and respecting an explicit NACP.
+        s2_prog = S1 + (3 << 56)
+        tree = {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(s2_prog)}, 'romfs': {'data/main': b'm'}}
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'data/upgrade': b'u'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, base, sorted(vers), n.aoc_base, sorted(dlc)), (s2_prog, None, [VER], S1 + 0x1000, [S1 + 0x1001]))
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertIn('data/upgrade', self.names(self.out() / 'aoc/1.img'))
+        # Native Switch 2 add-ons without a NACP still index from the Switch 2 application's own base.
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'data/s2dlc': b'd'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, _, _, dlc = pack_nup.scan(n)
+        self.assertEqual((n.aoc_base, sorted(dlc)), (s2_prog + 0x1000, [s2_prog + 0x1002]))
+        # Foreign Switch 1 add-ons, mixed Switch 1/Switch 2 add-ons, or an explicit NACP disagreeing with the add-on stay refused.
+        for label, pkgs in (
+            ('foreign s1', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x5001, 0, {'romfs': {'a': b'a'}}, b'')]),
+            ('mixed s1 and s2', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'b': b'b'}}, b'')]),
+            ('explicit nacp', [(1, s2_prog, VER, tree, program_nacp(owner=s2_prog, aoc=s2_prog + 0x1000)), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b'')]),
+        ):
+            with self.subTest(case=label):
+                write_nup(self.path, pkgs, update_flags=pack_nup.STANDALONE)
+                with pack_nup.Nup(self.path) as n, self.assertRaisesRegex(pack_nup.Error, 'is not a DLC of'): pack_nup.scan(n)
+
     def test_sidecar_cleanup_and_sibling_pruning_happen_only_on_success(self):
         write_nup(self.path, edition())
         n = self.open(); app, base, _, _ = pack_nup.scan(n)
@@ -1069,7 +1156,7 @@ class Programs(Base):
                          get=lambda k, d='': 'Game.ipa' if k == 'ipa' else d,
                          table=lambda n: self.dir / 'missing.tsv')
         gm = mock.Mock(load=lambda tid: prof if tid == f'{S2:016X}' else None, by_title=lambda *a, **k: prof, by_build=lambda *a, **k: None)
-        with mock.patch.dict(sys.modules, {'game': gm}), \
+        with mock.patch.dict(sys.modules, {'game': gm}), mock.patch.object(nsp, 'gamemod', gm), \
              mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
              mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \
@@ -1473,6 +1560,25 @@ class Verify(Base):
         with pack_nup.Nup(raw_only) as n, mock.patch.object(pack_nup, 'zstd', None):
             self.assertEqual(pack_nup.verify(n, say=said.append), 0)
         self.assertEqual(said, [])
+
+    def test_pack_reusable_skips_entries_enumeration(self):
+        img = self.dir / 'out/RomFS.img'
+        with pack_nup.Nup(self.path) as n:
+            d = n.packages[0].romfs
+            with mock.patch.object(pack_nup, 'entries', wraps=pack_nup.entries) as spy:
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'packed')
+                self.assertEqual(spy.call_count, 1)
+
+                # Cache hit returns 'kept' without enumerating the container tree.
+                spy.reset_mock()
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'kept')
+                self.assertEqual(spy.call_count, 0)
+
+                # Stale stamp with intact image enumerates once and verifies in place.
+                Path(str(img) + '.inputs.json').write_text('{"source": "stale", "image": []}\n')
+                spy.reset_mock()
+                self.assertEqual(pack_nup.pack(n, d, img, say=lambda _: None), 'verified')
+                self.assertEqual(spy.call_count, 1)
 
 
 if __name__ == '__main__':

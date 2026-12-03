@@ -1,0 +1,41 @@
+# Valkyria Chronicles 4, Western Switch release 1.0.0, Sega Fenrir, Nintendo SDK 4.5.0, NVN.
+
+# ---- Identity ----
+title_id	01005C600AC68000
+program_id	01005C600AC68000
+
+# ---- App ----
+name	Valkyria Chronicles 4
+ipa	ValkyriaChronicles4.ipa
+app_category	public.app-category.strategy-games
+# Command Mode uses the D-pad to select units.
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=3758602aa47add37a4a44b2ec770adce	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	FEN_0000.CPK
+zip_store	.cpk:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+# The function-matched Fenrir timing stubs in patches.py follow the host's frame step.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Valkyria Chronicles 4 shaders
+# The game calls nvnDeviceSetDepthMode with near = 0 at device initialization.
+depth_mode	zero

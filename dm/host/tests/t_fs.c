@@ -23,9 +23,10 @@ static int fake_clonefile(const char *src, const char *dst, uint32_t flags);
 #undef pwrite
 #undef clonefile
 ssize_t pwrite(int, const void *, size_t, off_t);
-static int g_clone_enotsup;                   // 1: clonefile fails as on HFS+ and exFAT (ENOTSUP), checked on disk images of both
+static int g_clone_enotsup, g_clone_err;      // g_clone_enotsup: clonefile fails as on HFS+ and exFAT (ENOTSUP); g_clone_err: injected clonefile errno
 static int fake_clonefile(const char *src, const char *dst, uint32_t flags) {
     if (g_clone_enotsup) { errno = ENOTSUP; return -1; }
+    if (g_clone_err) { errno = g_clone_err; return -1; }
     return clonefile(src, dst, flags);
 }
 
@@ -465,6 +466,45 @@ int main(void) {
             CHECK(h_fs_MountRom("rom", NULL, 0) == RES_OK, "mount the RomFS"); h_fs_Unmount("rom");
             CHECK(h_fs_IsMounted("rom") && read_fs("rom:/data/c", got, sizeof got) && !strcmp(got, "xy"), "Unmount leaves the RomFS mounted, as every non-releasable mount");
         }
+        {   // add-on content mod overlays (DM_AOC_OVERLAY_<n>): .img and folder DLC, multi-folder precedence, isolation, and Unmount/remount slot reuse
+            char aov1[1100], aov1d[1200], aov2[1100], aov2d[1200], aoc4[1100], aoc4d[1200], spec[2300];
+            snprintf(aov1, sizeof aov1, "%s/aov1", root); snprintf(aov1d, sizeof aov1d, "%s/data", aov1); mkdir(aov1, 0755); mkdir(aov1d, 0755);
+            snprintf(aov2, sizeof aov2, "%s/aov2", root); snprintf(aov2d, sizeof aov2d, "%s/data", aov2); mkdir(aov2, 0755); mkdir(aov2d, 0755);
+            snprintf(aoc4, sizeof aoc4, "%s/4", root); snprintf(aoc4d, sizeof aoc4d, "%s/data", aoc4); mkdir(aoc4, 0755); mkdir(aoc4d, 0755);
+            snprintf(fn, sizeof fn, "%s/a", aov1d); put(fn, "MOD1");
+            snprintf(fn, sizeof fn, "%s/a", aov2d); put(fn, "MOD2");
+            snprintf(fn, sizeof fn, "%s/only2", aov2d); put(fn, "TWO");
+            snprintf(fn, sizeof fn, "%s/a", aoc4d); put(fn, "BASE4");
+            snprintf(fn, sizeof fn, "%s/base", aoc4d); put(fn, "KEEP4");
+            snprintf(spec, sizeof spec, "%s:%s", aov1, aov2);
+            h_fs_Unmount("AVC");
+            int before_ov = g_nmnt;
+            setenv("DM_AOC_OVERLAY_2", spec, 1);
+            CHECK(h_fs_MountAoc("aoc2", 2, NULL, 0) == RES_OK && g_nmnt == before_ov, "DLC overlay reuses released slot without growing mount table");
+            CHECK(read_fs("aoc2:/data/a", got, sizeof got) && !strcmp(got, "MOD1"), "DLC overlay: first folder wins over second and .img (%s)", got);
+            CHECK(read_fs("aoc2:/data/only2", got, sizeof got) && !strcmp(got, "TWO"), "DLC overlay: second folder adds files");
+            CHECK(read_fs("aoc2:/data/c", got, sizeof got) && !strcmp(got, "xy"), "DLC overlay: falls back to .img base");
+            int32_t et = -1;
+            CHECK(h_fs_GetEntryType(&et, "aoc2:/data/only2") == RES_OK && et == ENT_FILE, "DLC overlay: GetEntryType sees overlay file");
+            h = 0; cnt = 0;
+            CHECK(h_fs_OpenDirectory(&h, "aoc2:/data", DIRMODE_DIR | DIRMODE_FILE) == RES_OK && h_fs_ReadDirectory(&cnt, de, h, 8) == RES_OK && cnt == 4, "DLC overlay: merged directory lists base + overlay (%lld)", (long long)cnt);
+            h_fs_CloseDirectory(h);
+            CHECK(h_fs_MountAoc("aoc3", 3, NULL, 0) == RES_OK && read_fs("aoc3:/data/a", got, sizeof got) && !strcmp(got, "HELLO"), "DLC overlay: other index without DM_AOC_OVERLAY_3 stays untouched");
+            CHECK(h_fs_GetEntryType(&et, "aoc3:/data/only2") == RES_PATH_NOT_FOUND, "DLC overlay: overlay files do not leak to another index");
+            h_fs_Unmount("aoc3");
+            h_fs_Unmount("aoc2");
+            setenv("DM_AOC_OVERLAY_2", aov2, 1);
+            CHECK(h_fs_MountAoc("aoc2", 2, NULL, 0) == RES_OK && g_nmnt == before_ov && read_fs("aoc2:/data/a", got, sizeof got) && !strcmp(got, "MOD2"), "DLC overlay: remount updates overlay on reused slot");
+            h_fs_Unmount("aoc2");
+            unsetenv("DM_AOC_OVERLAY_2");
+            CHECK(h_fs_MountAoc("aoc2", 2, NULL, 0) == RES_OK && g_nmnt == before_ov && read_fs("aoc2:/data/a", got, sizeof got) && !strcmp(got, "hello"), "DLC overlay: remount after unset clears stale overlay");
+            h_fs_Unmount("aoc2");
+            setenv("DM_AOC_OVERLAY_4", spec, 1);
+            CHECK(h_fs_MountAoc("aoc4", 4, NULL, 0) == RES_OK && read_fs("aoc4:/data/a", got, sizeof got) && !strcmp(got, "MOD1"), "DLC overlay: folder-backed DLC uses first overlay folder");
+            CHECK(read_fs("aoc4:/data/only2", got, sizeof got) && !strcmp(got, "TWO") && read_fs("aoc4:/data/base", got, sizeof got) && !strcmp(got, "KEEP4"), "DLC overlay: folder-backed DLC merges second overlay and base");
+            h_fs_Unmount("aoc4");
+            unsetenv("DM_AOC_OVERLAY_4");
+        }
         unsetenv("DM_AOC_DIR"); g_nmnt = 0;
         {   // a file written as read from a damaged NSP (nx_extract --allow-damaged) still reads, and the mount counts it and the first open names it once
             romfs_img *clean = img_open(ip); CHECK(clean && !clean->damaged, "a clean image has no damaged files"); romfs_image_close(clean);
@@ -597,6 +637,22 @@ int main(void) {
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && g_mnt[0].ro && g_nfail == nf1 + 1, "clonefile ENOTSUP: the committed save mounts read-only and the front end is told once");
         CHECK(read_fs("save:/a", got, sizeof got) && !strcmp(got, "ok3"), "the committed save still reads (a = %s)", got);
         CHECK(write_save("save:/a", "lost") != RES_OK, "a write is refused");
+        {   // Repeated writes to a read-only mount keep failing, while their log lines are capped at 8 + 1 suppression notice
+            char logp[1200], line[1024]; snprintf(logp, sizeof logp, "%s/ro_log.txt", root);
+            int saved_err = dup(STDERR_FILENO), logfd = open(logp, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+            int all_fail = 1, nlines = 0, nsup = 0;
+            atomic_store(&g_ro_write_logs, 0);
+            fflush(stderr); dup2(logfd, STDERR_FILENO); close(logfd);
+            for (int k = 0; k < 20; k++) if (write_save("save:/a", "lost") != RES_FAIL) all_fail = 0;
+            fflush(stderr); dup2(saved_err, STDERR_FILENO); close(saved_err);
+            FILE *lf = fopen(logp, "r");
+            while (lf && fgets(line, sizeof line, lf)) {
+                if (strstr(line, "fs write to a read-only mount:")) nlines++;
+                if (strstr(line, "(suppressing further messages)")) nsup++;
+            }
+            if (lf) fclose(lf);
+            CHECK(all_fail && nlines == 9 && nsup == 1, "20 read-only writes all fail and emit 8 lines + 1 suppression notice (got %d lines, %d notice)", nlines, nsup);
+        }
         snprintf(p, sizeof p, "%s/a", save); CHECK(same(p, "ok3"), "committed a is still ok3");
         g_clone_enotsup = 0; g_nmnt = 0;
         CHECK(h_fs_MountSave("save", NULL) == RES_OK && !g_mnt[0].ro, "with cloning back, the save mounts writable");
@@ -733,6 +789,69 @@ int main(void) {
         CHECK(h_fs_SetFileSize(h_new, 8) == RES_OK && h_fs_WriteFile(h_new, 0, "replaced", 8, NULL) == RES_OK, "reopened handle writes replacement bytes");
         h_fs_CloseFile(h_new);
         CHECK(h_fs_Commit("save") == RES_OK && same(f1, "replaced"), "commit succeeds and on-disk save:/stale equals replaced");
+        g_nmnt = 0;
+    }
+
+    printf("⑪ final save publication failure notifies the front end and stays retryable\n");
+    {   char s3[1100], w3[1200], f3[1200], wf3[1200], neu[1200], tgt[1200];
+        snprintf(s3, sizeof s3, "%s/pubfail", root); snprintf(w3, sizeof w3, "%s.work", s3);
+        snprintf(f3, sizeof f3, "%s/slot", s3); snprintf(wf3, sizeof wf3, "%s/slot", w3);
+        snprintf(neu, sizeof neu, "%s.new", s3); snprintf(tgt, sizeof tgt, "%s/pubtarget", root);
+        mkdir(s3, 0755); mkdir(tgt, 0755);
+        unsetenv("DM_TEST_FS_FAIL"); unsetenv("DM_TEST_FS_FAILAT");
+        setenv("DM_SAVE", s3, 1); g_nmnt = 0;
+        CHECK(h_fs_MountSave("save", NULL) == RES_OK, "mount transactional save for final-publish test");
+        CHECK(h_fs_CreateFile("save:/slot", 0) == RES_OK && write_save("save:/slot", "base") == RES_OK && h_fs_Commit("save") == RES_OK, "commit initial base bytes");
+        // Single-mount Commit: final clone ENOSPC notifies once with ENOSPC, preserves committed bytes and clean work tree, and retry publishes without another alert.
+        CHECK(write_save("save:/slot", "edit1") == RES_OK, "write edit1 to working save");
+        int nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "Commit returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "base") && same(wf3, "edit1") && access(neu, F_OK) != 0,
+              "Commit failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit1"),
+              "clearing fault and retrying Commit publishes edit1 without another alert");
+        // Mount-list Commit: same contract through h_fs_CommitList.
+        const char *list[] = {"save"};
+        CHECK(write_save("save:/slot", "edit2") == RES_OK, "write edit2 to working save");
+        nf0 = g_nfail; g_lasterr = 0; g_clone_err = ENOSPC;
+        CHECK(h_fs_CommitList(list, 1) == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOSPC,
+              "CommitList returns failure and notifies once with ENOSPC on final clone failure (count=%d errno=%d)", g_nfail - nf0, g_lasterr);
+        CHECK(same(f3, "edit1") && same(wf3, "edit2") && access(neu, F_OK) != 0,
+              "CommitList failure keeps previous committed bytes, preserves clean work save, and leaves no .new");
+        g_clone_err = 0;
+        CHECK(h_fs_CommitList(list, 1) == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit2"),
+              "clearing fault and retrying CommitList publishes edit2 without another alert");
+        // Stale .new cleanup failure (rm_tree refuses symlink to directory with ENOTDIR) also notifies with original errno and stays retryable.
+        CHECK(write_save("save:/slot", "edit3") == RES_OK && symlink(tgt, neu) == 0, "stage edit3 with unremovable stale .new symlink");
+        nf0 = g_nfail; g_lasterr = 0;
+        CHECK(h_fs_Commit("save") == RES_FAIL && g_nfail == nf0 + 1 && g_lasterr == ENOTDIR && same(f3, "edit2") && same(wf3, "edit3"),
+              "Commit notifies once with ENOTDIR when clearing stale .new fails and preserves committed/work saves");
+        CHECK(unlink(neu) == 0 && h_fs_Commit("save") == RES_OK && g_nfail == nf0 + 1 && same(f3, "edit3"),
+              "removing stale .new and retrying Commit publishes edit3 without another alert");
+        g_nmnt = 0;
+    }
+
+    printf("⑫ SD card mount creates nested folder, serves read/write, and releases name on Unmount\n");
+    {   char sd[1100], sdfile[1200], blocker[1100], got[64] = {0};
+        snprintf(sd, sizeof sd, "%s/nested/sdmc", root);
+        snprintf(sdfile, sizeof sdfile, "%s/mod.txt", sd);
+        snprintf(blocker, sizeof blocker, "%s/sd_blocker", root);
+        put(blocker, "not-a-dir");
+        g_nmnt = 0;
+        CHECK(h_fs_IsSdCardInserted() == 1, "IsSdCardInserted reports inserted");
+        setenv("DM_SDCARD", blocker, 1);
+        CHECK(h_fs_MountSdCard("sdmc") == RES_FAIL && !h_fs_IsMounted("sdmc"), "MountSdCard fails when DM_SDCARD is a regular file");
+        setenv("DM_SDCARD", sd, 1);
+        CHECK(h_fs_MountSdCard("sdmc") == RES_OK && h_fs_IsMounted("sdmc"), "MountSdCard creates missing nested DM_SDCARD and mounts it");
+        CHECK(h_fs_CreateFile("sdmc:/mod.txt", 0) == RES_OK && write_save("sdmc:/mod.txt", "fast") == RES_OK, "write file on sdmc:");
+        CHECK(same(sdfile, "fast") && read_fs("sdmc:/mod.txt", got, sizeof got) && !strcmp(got, "fast"), "read file back from sdmc:");
+        h_fs_Unmount("sdmc");
+        CHECK(!h_fs_IsMounted("sdmc"), "Unmount releases SD card mount name");
+        CHECK(h_fs_MountSdCardDebug("sdmc") == RES_OK && h_fs_IsMounted("sdmc"), "MountSdCardForDebug remounts released name");
+        h_fs_Unmount("sdmc");
+        unsetenv("DM_SDCARD");
         g_nmnt = 0;
     }
 

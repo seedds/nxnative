@@ -123,6 +123,26 @@ static OSStatus aac_pcm(AudioConverterRef c, UInt32 *n, AudioBufferList *b, Audi
     b->mBuffers[0] = (AudioBuffer){s->ch, *n * s->ch * 2, s->samples + s->pos * s->ch};
     s->pos += *n; return 0;
 }
+static void aac_output_capacity(void) {
+    static uint8_t halley[] = "text\0Movie/NX\0N6Halley13NXMoviePlayerE";
+    static uint8_t other[] = "text\0Movie/NX\0OtherMoviePlayer";
+    module_t main = {.base = other, .size = sizeof other, .ro_off = 5, .data_off = sizeof other};
+    mdec_t d = {.type = MD_TYPE_AAC, .mode = MD_MODE_CPU, .ch = 2};
+    void *self[2] = {NULL, &d};
+    int size, mode;
+    d.aac_sdk_capacity = md_has_halley_nx_movie_player(&main);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 4096 && mode == MD_MODE_CPU);
+    main = (module_t){.base = halley, .size = sizeof halley, .ro_off = 5, .data_off = sizeof halley - 1};
+    assert(!md_has_halley_nx_movie_player(&main));  // the player name must be complete and in read-only data
+    main.data_off = sizeof halley;
+    d.aac_sdk_capacity = md_has_halley_nx_movie_player(&main);
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 8192 && mode == MD_MODE_CPU);
+    uint8_t sbr = 5 << 3;
+    d.aac_sdk_capacity = 0;
+    d.vhdr[0] = &sbr; d.vhdr_n[0] = 1;
+    assert(!h_movie_OutSize(self, &size, &mode) && size == 8192 && mode == MD_MODE_CPU);
+}
+
 static void aac_flush(unsigned ch) {
     aac_input *input = calloc(1, sizeof *input); assert(input); input->ch = ch;
     for (unsigned i = 0; i < 48000 * ch; i++) input->samples[i] = (int16_t)((i * 37u % 24000) - 12000);
@@ -231,6 +251,7 @@ int main(void) {
     movie_buffer_exports();
     playing();
     vorbis_flush();
+    aac_output_capacity();
     aac_flush(2); aac_flush(6);
     vorbis_window_change();
     vorbis_split();

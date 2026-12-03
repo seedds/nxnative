@@ -1,0 +1,38 @@
+# Ticket To Ride 1.10.0 (Switch, v655360), Unity 6000.0.60f1 IL2CPP, SDK 20.5.19, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010081D01E246000
+program_id	010081D01E246000
+
+# ---- App ----
+name	Ticket To Ride
+ipa	TicketToRide.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v655360	1.10.0	main=1bf9ab85a384e04e5fffaed8776f14e3	subsdk0=b1b31ebc17b9417164a4f5fea049367e	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/menus_assets_all_4223f19e09c437c259551e8880c8ebf2.bundle
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves and maps its own memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near = 0 before drawing. Use that depth mode for the offline pipeline bases.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Ticket To Ride shaders

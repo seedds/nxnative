@@ -7,6 +7,19 @@ from typing import NoReturn
 CTL_MAGIC, GFX_MAGIC, CS_MAGIC = bytes.fromhex('34127698'), bytes.fromhex('78563412'), bytes.fromhex('79563412')
 SPH_STAGE = {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}
 
+UE3_TAG = bytes.fromhex('c1832a9e')
+UE3_WRAPPED = UE3_TAG + struct.pack('<I', 0x20000)   # whole-file compression starts with the 128 KiB chunk size (Arkham City)
+
+
+def ue3_package(head, ext=''):
+    """A UE3 package starts with a positive 16-bit version. Wrapped packages share their header with compressed texture caches."""
+    if ext.lower() in ('.xxx', '.upk') and head.startswith(UE3_WRAPPED): return True
+    return head[:4] == UE3_TAG and len(head) >= 6 and 0 < struct.unpack_from('<H', head, 4)[0] < 0x8000
+
+
+def ue3_chunk_start(data):
+    return 0 if data.startswith(UE3_WRAPPED) else data.find(UE3_TAG, 4)
+
 
 def sph_stage(code):
     """A graphics code area's stage from its SPH word 0: shader type in bits 10..13. Catherine: Full Body's GLSLC (SDK 8.2.1, GPU code version 1.15) writes 0 there in every vertex shader

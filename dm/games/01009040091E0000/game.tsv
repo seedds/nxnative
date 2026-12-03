@@ -1,0 +1,29 @@
+# Wolfenstein II: The New Colossus 1.2 (Switch v131072), id Tech 6, Nintendo SDK 4.4.0, NVN.
+title_id	01009040091E0000
+program_id	01009040091E0000
+name	Wolfenstein II: The New Colossus
+ipa	WolfensteinIITheNewColossus.ipa
+app_category	public.app-category.games
+
+# Present at 60 Hz. Give the adaptive game clock room for frame intervals shorter than 1/60 s.
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
+
+build	v131072	1.2	main=f2fe5ef877839f4f9334388d278366b2	sdk=9de92bad67c4150268943ab4843ace65
+package	v131072
+shader_versions	v131072
+
+modules	main sdk
+romfs_marker	base/gameresources.texdb
+zip_store	.bk2:.pack:.pages:.resources:.texdb:.metallib
+
+# The NPDM declares no system resource. Startup requests a 3.14 GiB heap in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the game's near = 0 depth mode when building pipeline bases offline.
+depth_mode	zero
+shader_groups	/base/=base
+shader_note	Wolfenstein II: The New Colossus shaders

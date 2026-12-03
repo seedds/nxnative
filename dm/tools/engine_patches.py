@@ -7,6 +7,7 @@ import struct
 
 import nso_asm
 from loader_census import adrp, got_values, ldr64
+from monolith_fps import REVIEWED as monolith_intervals
 from nso_match import MatchError
 
 
@@ -269,6 +270,60 @@ peace_walker_render_thread_sync_binding = [{
     'checked': '1.3.0 (v131072) main bca1a793…: complete kick_render/wait_render/RenderThread disassembly, DM_PROBE happens-before trace, 10/10 Western CPU-loaded Mac runs (2026-11-23), and 6/6 JP Mac runs plus campaign and A17 Pro validation (2026-11-24)',
     'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
 }]
+
+
+def _bf2_camera_step(ctx):
+    """Keep the 30 Hz stick sensitivity at the native 60 Hz interval."""
+    setter = ctx.others['Monolith interval setter']
+    if setter is None:
+        return
+    interval = ctx.address(setter)  # GOT slot for the live interval
+    assert interval % 8 == 0
+    angular_step = ctx.base + 0x8b4
+    ctx.site(angular_step, '2909201e')  # fmul s9, s9, s0
+
+    # The camera still uses a 1/30 s step after applying its stick curve and gain.
+    # x9, s2 and the condition flags are dead here. x8 must keep its page.
+    step = ctx.here()
+    ctx.emit(0x1e200929)  # fmul s9, s9, s0
+    ctx.emit(nso_asm.ADRP(9, ctx.here(), interval))
+    ctx.emit(nso_asm.LDRX(9, 9, (interval & 0xfff) // 8))
+    ctx.emit(0xb9400129)  # ldr w9, [x9]
+    ctx.emit(0x7100053f)  # cmp w9, #1
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 16) | 1)  # b.ne to the return branch
+    ctx.emit(0x1e2c1002)  # fmov s2, #0.5
+    ctx.emit(0x1e220908)  # fmul s8, s8, s2
+    ctx.emit(0x1e220929)  # fmul s9, s9, s2
+    ctx.emit(nso_asm.B(ctx.here(), angular_step + 4))
+    ctx.put(angular_step, [nso_asm.B(angular_step, step)], 'player camera: scale yaw and pitch for a one-vsync interval')
+    ctx.fps_ready = True
+
+
+_bf2_interval_setter = next(impl.setter for impl in monolith_intervals if impl.name == 'Monolith 2')
+
+# The orbit routine has one direct caller in each reviewed build. The camera is BF2 game code,
+# so the Xenoblade Chronicles 2 and standalone Torna profiles opt in to this rule.
+bf2_camera_step = {
+    'name': 'player camera angular step follows the native interval', 'size': 0xa34,
+    'fingerprints': ['04a145b5853efe2040c4dcb9fb5c741ea10f6d10fbcbd398867e4c9568a8702e',
+                     'b47e67d45060ecbebb27a7153f59fcb0da35cca81684a7c0a0e8eb215447bd14',
+                     '758916545f0c04b13cc101de759bc20ef19bc5421a5475bbf7c5db34e107b001',
+                     '9717027db79c45a8bec9e2e7c9d7238bef4c7a70c76783df00c1339ec56a368f'],
+    'stub': _bf2_camera_step, 'fps_required': True,
+    'called_by': {'size': 0x984, 'call': 0x1b8,
+                  'fingerprints': ['e5a39964238bf0f62bac60f46fd528b2cd23df00d4b38e066da1a1aa2fcdd5b5',
+                                   '1c973ce2414271e2f8653713ca148fc801eea8337704259aa95c45540b98ce99',
+                                   'bb539f22f8095c1dbdf9f8f3a31627cd808abffe0a1043520307b1ae94467705',
+                                   '2f3f27cca5de3f79f0f863293700570ede9ff55fca500f8fa86a0c2147157330']},
+    'others': {'Monolith interval setter': {'size': _bf2_interval_setter.size,
+                                           'fingerprints': [_bf2_interval_setter.fingerprint]}},
+}
+bf2_camera_binding = [
+    {'what': 'player camera angular step follows the native interval', 'now': 'game', 'goal': 'game',
+     'purpose': 'frame rate',
+     'why': 'The BF2 player camera adds its stick turn once per update using a fixed 1/30 s step. Halve yaw and pitch at a one-vsync interval.',
+     'checked': 'unique camera call, angular updates and interval setter checked in Xenoblade Chronicles 2 1.0.0/2.1.0 and Torna 1.0.0/2.0.1'},
+]
 
 
 MATCH_CUTS = {'main': [

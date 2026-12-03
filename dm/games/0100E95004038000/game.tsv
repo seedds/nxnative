@@ -31,6 +31,9 @@ app_pool	0xCD500000
 # The NPDM declares no system resource; virtual address memory is disabled.
 sys_resource	0x0
 
+# The native engine interval controls both the frame wait and the nominal simulation step.
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/stream/=stream
 shader_note	Xenoblade Chronicles 2 shaders

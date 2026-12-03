@@ -25,8 +25,31 @@ the production path. The final fixed host also loads it and walks in Argentum.
 
 The NPDM declares no system resource. Startup sets a `0xC9400000`-byte heap
 inside the profile's 4 GB guest reservation. The application pool remains
-`0xCD500000`, with 256 MB each for alias memory and stacks. No game-specific
-rewriter cuts are used. `pad_layout full` supplies both sticks and the D-pad.
+`0xCD500000`, with 256 MB each for alias memory and stacks. `pad_layout full`
+supplies both sticks and the D-pad.
+
+## Frame rate
+
+The profile defaults to 60 fps. Select **30 fps** in the launcher or use
+`DM_FPS_TARGET=30` with the Mac host. `DM_FPS_TARGET=0` leaves the interval to
+the game. Monolith's native interval controls both the frame wait and the
+nominal simulation step. The shared matcher finds the wait, duration getter
+and setter at different addresses in 1.0.0 and 2.1.0. [Monolith's native frame interval](../../../docs/reference/frame-rate.md#monoliths-native-frame-interval)
+
+The player camera adds a fixed 1/30-second stick turn once per update. The
+same correction used by standalone Torna halves that turn at the engine's
+one-vsync interval, after the stick response curve and sensitivity. It
+matches the two camera functions and their direct call in both builds.
+The rewriter keeps stock timing when it cannot install the required
+correction. [Camera timing rule](patches.py)
+
+On an Apple M6 Mac running macOS 27.2.1, a 15-second window in the King
+Crustip tutorial on 2.1.0 went from 30.1 fps at stock timing to 59.9 fps at
+the profile default. Median frame time went from 33.24 ms to 16.63 ms.
+After the King Crustip fight, a full right-stick hold turned the camera
+3° per update at 30 fps and 1.5° at 60 fps, preserving the 90°/s turn rate.
+Both runs logged the existing title-screen texture type warning described
+below. The 1.0.0 base executable was checked offline.
 
 ## Files and shaders
 

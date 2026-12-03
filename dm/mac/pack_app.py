@@ -115,12 +115,23 @@ def build_launcher(out, minos, clang, swiftc, sdk):   # launcher.c's main, the h
              '-o', out, *swift_sources(), *objs, '-framework', 'CoreFoundation', '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'SwiftUI', '-framework', 'AVFAudio', '-framework', 'CoreAudio', '-framework', 'Network'])
 
 
+def icon_png(jpg, size, png):
+    """One size of the app icon, by sips. An icon it cannot convert stops the pack naming that icon, with sips' first message line. sips exits 0 without writing anything for a
+    file it does not take as an image (an empty one), so its output is checked too: iconutil would fail next, on the temporary iconset, naming neither the icon nor sips"""
+    try: r = subprocess.run(['sips', '-s', 'format', 'png', '-z', str(size), str(size), str(jpg), '--out', str(png)], capture_output=True, text=True)
+    except OSError as e: said = str(e)
+    else:
+        if not r.returncode and png.is_file() and png.stat().st_size > 0: return
+        said = next(iter(((r.stderr or '').strip() or (r.stdout or '').strip()).splitlines()), f'exit code {r.returncode}')
+    raise SystemExit(f'sips: cannot convert the icon {jpg} ({said}): --icon (the NSP script\'s --icon / ICON) names another image, a JPEG or PNG')
+
+
 def make_icns(jpg, out):   # the game's icon (256x256 JPEG) at every size an .icns holds
     with tempfile.TemporaryDirectory(dir=out.parent) as t:
         s = Path(t) / 'AppIcon.iconset'; s.mkdir()
         for n in ICON_SIZES:
             for k, suffix in ((1, ''), (2, '@2x')):
-                run(['sips', '-s', 'format', 'png', '-z', n * k, n * k, jpg, '--out', s / f'icon_{n}x{n}{suffix}.png'])
+                icon_png(jpg, n * k, s / f'icon_{n}x{n}{suffix}.png')
         run(['iconutil', '-c', 'icns', s, '-o', out])
 
 
@@ -522,6 +533,8 @@ def pack(a):
     if need:
         free = vol_space.free_bytes(res)
         if need + (1 << 30) > free: raise SystemExit(f'the app needs {need / 2**30:.1f} GB on the volume of {out.parent} (no APFS clones from the build there) and {free / 2**30:.1f} GB are free')
+    icon = bool(a.icon)
+    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')   # convert before compiling the launcher or copying multi-GB game files so an unreadable icon fails at once
     step(f'launcher and host ({"clones" if clone["romfs"] else "copies"} of the game files)')
     build_launcher(mac / EXE, minos, clang, swiftc, sdk)
     shutil.copy(a.host, mac / 'dmhost')   # data and mode, not the build's extended attributes (copy2 would carry them into the app)
@@ -582,8 +595,6 @@ def pack(a):
             if phtml.is_dir(): copy([phtml], res / f'p{n}/html', False)
             rows.append('\t'.join([n, 'exe=@C@/MacOS/dmhost', f'arg=@R@/dm/p{n}', 'cwd=@S@', f'DM_ROMFS=@R@/{ptop}', f'DM_MSL_DIR=@R@/msl/p{n}'] + ([f'DM_NVN_SHMAP=@R@/dm/p{n}/shader_map.tsv'] if (pdm / 'shader_map.tsv').is_file() else []) + [f'DM_PROGRAM={n}']))
         (dm / 'programs.tsv').write_text('\n'.join(rows) + '\n')
-    icon = bool(a.icon)
-    if icon: step('icon'); make_icns(a.icon, res / 'AppIcon.icns')
     info = info_plist(a, minos, icon)
     info['DMModuleFiles'] = [p.name for p in mods]
     if nso_syms.audio_input_capable(mods + [module for program in programs for module in program[4]]):

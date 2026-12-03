@@ -48,6 +48,7 @@ static void child_user(const char *exe, const char *mode, const char *save, cons
 }
 static void child(const char *exe, const char *mode, const char *save) { child_user(exe, mode, save, NULL); }
 int main(int argc, char **argv) {
+    setenv("DM_USER_AUTO", "0", 1); // these contracts script the dialog
     if (argc != 3) {
         char root[] = "/private/tmp/t_account_save.XXXXXX", save[1024], alt[1024]; assert(mkdtemp(root));
         snprintf(save, sizeof save, "%s/save", root);

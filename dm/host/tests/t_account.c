@@ -48,6 +48,33 @@ static void child_env(const char *exe, const char *mode, const char *save, const
 }
 static void child(const char *exe, const char *mode, const char *save) { child_env(exe, mode, save, NULL); }
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--auto")) {
+        // With a user already open, a selector is a player joining: the first user not open, no dialog.
+        // With no user open (a startup "who is playing" choice), the dialog is shown.
+        char root[] = "/private/tmp/t_account_auto.XXXXXX", save[1024]; assert(mkdtemp(root));
+        snprintf(save, sizeof save, "%s/save", root); setenv("DM_SAVE", save, 1);
+        unsetenv("DM_USER_AUTO"); unsetenv("DM_USER");
+        uint8_t settings[0x88] = {0}; Uid out; UserHandle p1, p2; int n; Uid list[8];
+        choice = FRONT_USER_CANCEL;
+        int before = calls;
+        assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == before + 1);
+        before = calls;
+        assert(h_acc_OpenPre(&p1) == RES_OK && dm_uid_user(&p1) == 0);
+        assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == before);
+        assert(h_acc_OpenUser(&p2, &out) == RES_OK);
+        assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 2 && calls == before);
+        assert(h_acc_ListAll(&n, list, 8) == RES_OK && n == 3);
+        h_acc_CloseUser(&p2);
+        assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 1 && calls == before);
+        Uid u2 = user_uid(1); memcpy(settings, &u2, 16);
+        assert(h_acc_ShowSel(&out, settings) == RES_OK && dm_uid_user(&out) == 2 && calls == before);
+        memset(settings, 0, sizeof settings); setenv("DM_USER_AUTO", "0", 1);
+        assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == before + 1);
+        unsetenv("DM_USER_AUTO"); h_acc_CloseUser(&p1); before = calls;
+        assert(h_acc_ShowSel(&out, settings) == RES_ACC_CANCELED && calls == before + 1);
+        return 0;
+    }
+    setenv("DM_USER_AUTO", "0", 1); // the contracts below are for the dialog
     if (argc == 3) {
         setenv("DM_SAVE", argv[2], 1);
         int n; Uid list[8], u2 = user_uid(1), out;
@@ -258,6 +285,7 @@ int main(int argc, char **argv) {
     child(argv[0], "--corrupt", save);
     unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
+    child(argv[0], "--auto", NULL);
     rmdir(root);
     puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
     return 0;

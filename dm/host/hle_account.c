@@ -94,6 +94,18 @@ static Result select_user(Uid *out, const uint8_t *settings, int creator) {
     for (int i = 0; i < DM_USERS; i++) if (eligible & (1u << i)) {
         choices[n].slot = i; choices[n].open = !!(opened & (1u << i)); user_nickname(choices[n].nickname, i); n++;
     }
+    // A selector shown while the game already has a user open is a player joining a game in
+    // progress (local co-op): give them the first eligible user that is not open, registering
+    // the next free slot if none is left, with no dialog. With no user open (a "who is playing"
+    // choice at startup) the dialog stays. This reads open sessions, never a controller count.
+    // DM_USER_AUTO=0 always shows the dialog.
+    const char *autoenv = getenv("DM_USER_AUTO");
+    if (!creator && opened && !(autoenv && !strcmp(autoenv, "0"))) {
+        int pick = -1;
+        for (int i = 0; i < DM_USERS; i++) if ((eligible & ~opened) & (1u << i)) { pick = i; break; }
+        if (pick < 0 && fresh >= 0) { if (dm_account_create_user(fresh)) return RES_FAIL; pick = fresh; }
+        if (pick >= 0) { *out = user_uid(pick); LOG("account user selector: user %d assigned to a joining player without a dialog (first user not open; DM_USER_AUTO=0 shows the dialog)", pick + 1); return RES_OK; }
+    }
     int skip = settings && settings[0x82];
     if (!n && fresh < 0 && !skip) return RES_ACC_CANCELED;
     int choice = front_user_select(choices, n, fresh >= 0, skip);

@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.IntermediateRepresentation;
+using Ryujinx.Graphics.Shader.Translation;
 using System.Collections.Generic;
 using System.Linq;
 
@@ -25,6 +26,17 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
     // region except the function's leading reset (false on entry the first time), the region has no loop, break or continue (it is left only through its end,
     // or a return that does not come back), and every path through it ends with each flag known false. By induction the flags are false whenever
     // the region is entered. A region that fails a check, sits outside any loop, or would grow past 5/4 of its statements, is left as it was.
+    //
+    // Guarded entry conditions (GotoElimination.GuardEntryCondition, which this pass leaves as it is): a goto moved into an if, or into its else, can skip the
+    // definition of the if's own condition C, so the elimination evaluates C only on the original entry path, into a fresh bool temp r:
+    //   either (into the then): r = E; if (!r) { r = C; } if (r) {...}        r = E || C
+    //   else   (into the else): r = E; if (r)  { r = C; } if (r) {...} else {...}   r = E && C   (E is the goto condition, inverted)
+    // r is not a goto flag, so on its own the pass learns nothing from r and a path that skips the goto target ends with its flag unknown. Such a triple, with
+    // E made only of flags and constants, C reading no flag and no r, and r referenced nowhere else in the function, is specialized as one unit with
+    // v = E's value on the path: when v alone decides r (true for either, false for else) the final if folds to the branch it takes and neither C nor r is
+    // emitted; otherwise r = C, and the final if becomes `if (C)` at the same place. Unknown v keeps the triple, and the final if's branch on which r tells E's
+    // value learns it when E is a single flag or its negation. C is so read only on paths where E's known value made the original evaluate it, which are
+    // paths where C is defined: nothing reads an undefined value. DMSH_NO_R2=1 (TranslationFlags.NoGotoFlagSpecialization) turns the whole pass off.
     static class GotoFlagSpecialization
     {
         private abstract class Node
@@ -41,6 +53,18 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             public IAstNode Cond;
             public List<Node> Then;
             public List<Node> Else;
+            public (AstOperand Flag, bool Value)? ThenKnows;   // a flag value Cond implies on a branch beyond Refine's (a guard's final if)
+            public (AstOperand Flag, bool Value)? ElseKnows;
+        }
+
+        // A guarded entry condition: Temp = E; if (Either ? !Temp : Temp) { Temp = C; } then Final, whose condition is Temp
+        private sealed class Guard : Node
+        {
+            public AstOperand Temp;
+            public IAstNode E;
+            public IAstNode C;
+            public bool Either;
+            public If Final;
         }
 
         private sealed class Bail : System.Exception
@@ -65,15 +89,20 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         public static void Apply(StructuredProgramContext context)
         {
-            AstBlock main = context.CurrentFunction.MainBlock;
-            HashSet<AstOperand> temps = context.GotoTemps.ToHashSet();
+            Apply(context.CurrentFunction.MainBlock, context.GotoTemps, context.CurrentFunction.Name);
+        }
+
+        internal static void Apply(AstBlock main, IEnumerable<AstOperand> gotoTemps, string name)
+        {
+            HashSet<AstOperand> temps = gotoTemps.ToHashSet();
 
             if (temps.Count == 0)
             {
                 return;
             }
 
-            Debug($"function {context.CurrentFunction.Name}: {temps.Count} goto temps");
+            Debug($"function {name}: {temps.Count} goto temps");
+
 
             // The function's leading resets: `temp = false` at the very start of the main block (StructuredProgramContext.AddGotoTempReset)
             HashSet<IAstNode> leading = [];
@@ -144,11 +173,19 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     continue;   // not loop-carried, or its first node is gone
                 }
 
-                TrySpecialize(block, first, flags);
+                // How often each local appears in the function now (an inner region's rewrite may have copied statements): a guard temp must appear only in its triple
+                Dictionary<AstOperand, int> uses = [];
+
+                foreach ((AstBlock _, IAstNode stmt) in Statements(main))
+                {
+                    CountLocals(stmt is AstBlock b ? b.Condition : stmt, uses);
+                }
+
+                TrySpecialize(block, first, flags, uses);
             }
         }
 
-        private static void TrySpecialize(AstBlock block, IAstNode first, HashSet<AstOperand> flags)
+        private static void TrySpecialize(AstBlock block, IAstNode first, HashSet<AstOperand> flags, Dictionary<AstOperand, int> uses)
         {
             List<IAstNode> region = [];
 
@@ -162,7 +199,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
             try
             {
-                tree = Parse(region);
+                tree = Parse(region, flags, uses);
 
                 Dictionary<AstOperand, bool?> entry = flags.ToDictionary(f => f, f => (bool?)false);
 
@@ -194,13 +231,23 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         // ---- the region as a tree of statements and ifs
 
-        private static List<Node> Parse(List<IAstNode> nodes)
+        private static List<Node> Parse(List<IAstNode> nodes, HashSet<AstOperand> flags, Dictionary<AstOperand, int> uses)
         {
             List<Node> output = [];
 
             for (int index = 0; index < nodes.Count; index++)
             {
                 IAstNode node = nodes[index];
+
+                if (AsGuard(nodes, index, flags, uses) is Guard guard)
+                {
+                    index += 2;
+                    guard.Final = ParseIf(nodes, ref index, flags, uses);
+                    output.Add(guard);
+
+                    Debug($"    guard {(guard.Either ? "either" : "else")}");
+                    continue;
+                }
 
                 if (node is AstBlock block)
                 {
@@ -209,25 +256,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                         throw new Bail($"block {block.Type} in the region");   // a loop, or an else / else-if without its if
                     }
 
-                    If branch = new() { Cond = block.Condition, Then = Parse(block.ToList()) };
-                    If tail = branch;
-
-                    while (index + 1 < nodes.Count && nodes[index + 1] is AstBlock { Type: AstBlockType.ElseIf or AstBlockType.Else } next)
-                    {
-                        index++;
-
-                        if (next.Type == AstBlockType.Else)
-                        {
-                            tail.Else = Parse(next.ToList());
-                            break;
-                        }
-
-                        If elseIf = new() { Cond = next.Condition, Then = Parse(next.ToList()) };
-                        tail.Else = [elseIf];
-                        tail = elseIf;
-                    }
-
-                    output.Add(branch);
+                    output.Add(ParseIf(nodes, ref index, flags, uses));
                 }
                 else
                 {
@@ -241,6 +270,112 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
 
             return output;
+        }
+
+        // The if at nodes[index] with its else-ifs and else; index ends on the last of them
+        private static If ParseIf(List<IAstNode> nodes, ref int index, HashSet<AstOperand> flags, Dictionary<AstOperand, int> uses)
+        {
+            AstBlock block = (AstBlock)nodes[index];
+            If branch = new() { Cond = block.Condition, Then = Parse(block.ToList(), flags, uses) };
+            If tail = branch;
+
+            while (index + 1 < nodes.Count && nodes[index + 1] is AstBlock { Type: AstBlockType.ElseIf or AstBlockType.Else } next)
+            {
+                index++;
+
+                if (next.Type == AstBlockType.Else)
+                {
+                    tail.Else = Parse(next.ToList(), flags, uses);
+                    break;
+                }
+
+                If elseIf = new() { Cond = next.Condition, Then = Parse(next.ToList(), flags, uses) };
+                tail.Else = [elseIf];
+                tail = elseIf;
+            }
+
+            return branch;
+        }
+
+        // A guarded entry condition starting at nodes[index] (its final if not parsed yet), or null. Only the exact shape GuardEntryCondition emits, three
+        // adjacent statements of one block, with r referenced nowhere else in the function (4 references: two writes, the inner and the final condition)
+        private static Guard AsGuard(List<IAstNode> nodes, int index, HashSet<AstOperand> flags, Dictionary<AstOperand, int> uses)
+        {
+            if (index + 2 >= nodes.Count ||
+                nodes[index] is not AstAssignment { Destination: AstOperand { Type: OperandType.LocalVariable, VarType: AggregateType.Bool } r, Source: IAstNode e } ||
+                flags.Contains(r) || !uses.TryGetValue(r, out int count) || count != 4 ||
+                nodes[index + 1] is not AstBlock { Type: AstBlockType.If } inner ||
+                nodes[index + 2] is not AstBlock { Type: AstBlockType.If } final || final.Condition != r ||
+                inner.First is not AstAssignment { Destination: AstOperand innerDest, Source: IAstNode c } || innerDest != r || Next(inner.First) != null)
+            {
+                return null;
+            }
+
+            bool either;
+
+            if (inner.Condition is AstOperation { Inst: Instruction.LogicalNot } not && not.GetSource(0) == r)
+            {
+                either = true;
+            }
+            else if (inner.Condition == r)
+            {
+                either = false;
+            }
+            else
+            {
+                return null;
+            }
+
+            if (!OnlyFlags(e, flags) || Reads(c, r, flags))
+            {
+                Debug($"    guard-shaped, left: E {(OnlyFlags(e, flags) ? "flags" : "reads a value")}, C {(Reads(c, r, flags) ? "reads a flag or r" : "ok")}");
+                return null;
+            }
+
+            return new Guard { Temp = r, E = e, C = c, Either = either };
+        }
+
+        // An expression of flags and constants only (Eval decides it whenever its flags are known)
+        private static bool OnlyFlags(IAstNode node, HashSet<AstOperand> flags)
+        {
+            return node switch
+            {
+                AstOperand { Type: OperandType.Constant } => true,
+                AstOperand o => flags.Contains(o),
+                AstOperation { Inst: Instruction.LogicalNot or Instruction.LogicalAnd or Instruction.LogicalOr } op =>
+                    Enumerable.Range(0, op.SourcesCount).All(i => OnlyFlags(op.GetSource(i), flags)),
+                _ => false,
+            };
+        }
+
+        private static bool Reads(IAstNode node, AstOperand r, HashSet<AstOperand> flags)
+        {
+            return node switch
+            {
+                AstOperand o => o == r || flags.Contains(o),
+                AstOperation op => Enumerable.Range(0, op.SourcesCount).Any(i => Reads(op.GetSource(i), r, flags)),
+                _ => true,   // anything else: not provably flag-free
+            };
+        }
+
+        private static void CountLocals(IAstNode node, Dictionary<AstOperand, int> uses)
+        {
+            switch (node)
+            {
+                case AstOperand { Type: OperandType.LocalVariable } o:
+                    uses[o] = uses.GetValueOrDefault(o) + 1;
+                    break;
+                case AstAssignment asg:
+                    CountLocals(asg.Destination, uses);
+                    CountLocals(asg.Source, uses);
+                    break;
+                case AstOperation op:
+                    for (int index = 0; index < op.SourcesCount; index++)
+                    {
+                        CountLocals(op.GetSource(index), uses);
+                    }
+                    break;
+            }
         }
 
         // ---- path specialization
@@ -280,6 +415,13 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     continue;
                 }
 
+                if (nodes[index] is Guard guard)
+                {
+                    output.AddRange(SpecializeGuard(guard, rest, env, flags, tail));
+
+                    return output;
+                }
+
                 If branch = (If)nodes[index];
                 bool? cond = Eval(branch.Cond, env);
 
@@ -292,6 +434,16 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 }
 
                 (Dictionary<AstOperand, bool?> envThen, Dictionary<AstOperand, bool?> envElse) = Refine(branch.Cond, env, flags);
+
+                if (branch.ThenKnows is (AstOperand thenFlag, bool thenValue))
+                {
+                    envThen[thenFlag] = thenValue;
+                }
+
+                if (branch.ElseKnows is (AstOperand elseFlag, bool elseValue))
+                {
+                    envElse[elseFlag] = elseValue;
+                }
 
                 if (Writes(branch.Then, flags) || (branch.Else != null && Writes(branch.Else, flags)))   // split: the rest follows each branch
                 {
@@ -325,6 +477,59 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                     output.Add(new Stmt { Ast = Assign(flag, Const(IrConsts.False)) });
                 }
             }
+
+            return output;
+        }
+
+        // A guarded entry condition and the rest of its list. v = E's value on this path:
+        //   v decides r (either: true, r = E || C; else: false, r = E && C): the final if folds to the branch r takes; C and r are not emitted
+        //   v is the other value: r = C, so the final if tests C itself, at the triple's place (C reads no flag: no Eval, no Refine)
+        //   v unknown: the triple is copied with known flags folded; on the branch where r gives E's value (either: else, E false; else: then, E true),
+        //   a single-flag E tells that flag
+        private static List<Node> SpecializeGuard(Guard guard, List<Node> rest, Dictionary<AstOperand, bool?> env, HashSet<AstOperand> flags, bool tail)
+        {
+            bool? v = Eval(guard.E, env);
+            If final = guard.Final;
+
+            if (v == guard.Either)
+            {
+                Debug($"    guard {(guard.Either ? "either" : "else")}: E {v}, folded to the {(guard.Either ? "then" : "else")}");
+
+                return Specialize([.. guard.Either ? final.Then : (final.Else ?? []), .. rest], env, flags, tail);
+            }
+
+            if (v != null)
+            {
+                Debug($"    guard {(guard.Either ? "either" : "else")}: E {v}, if (C)");
+
+                return Specialize([new If { Cond = guard.C, Then = final.Then, Else = final.Else }, .. rest], env, flags, tail);
+            }
+
+            Debug($"    guard {(guard.Either ? "either" : "else")}: E unknown, kept");
+
+            (AstOperand Flag, bool Value)? knows = guard.E switch
+            {
+                AstOperand f when flags.Contains(f) => (f, !guard.Either),
+                AstOperation { Inst: Instruction.LogicalNot } not when not.GetSource(0) is AstOperand g && flags.Contains(g) => (g, guard.Either),
+                _ => null,
+            };
+
+            List<Node> output =
+            [
+                new Stmt { Ast = Assign(guard.Temp, Fold(guard.E, env)) },
+                new If { Cond = guard.Either ? InverseCond(guard.Temp) : guard.Temp, Then = [new Stmt { Ast = Assign(guard.Temp, Copy(guard.C, env)) }] },
+            ];
+
+            If kept = new()
+            {
+                Cond = guard.Temp,
+                Then = final.Then,
+                Else = final.Else,
+                ThenKnows = guard.Either ? null : knows,
+                ElseKnows = guard.Either ? knows : null,
+            };
+
+            output.AddRange(Specialize([kept, .. rest], env, flags, tail));
 
             return output;
         }
@@ -435,6 +640,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 {
                     return true;
                 }
+
+                if (node is Guard guard && Writes([guard.Final], flags))
+                {
+                    return true;
+                }
             }
 
             return false;
@@ -442,7 +652,12 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         private static int CountStatements(List<Node> nodes)
         {
-            return nodes.Sum(n => n is If b ? 1 + CountStatements(b.Then) + (b.Else == null ? 0 : CountStatements(b.Else)) : 1);
+            return nodes.Sum(n => n switch
+            {
+                If b => 1 + CountStatements(b.Then) + (b.Else == null ? 0 : CountStatements(b.Else)),
+                Guard g => 3 + CountStatements(g.Final.Then) + (g.Final.Else == null ? 0 : CountStatements(g.Final.Else)),
+                _ => 1,
+            });
         }
 
         // ---- back to the AST

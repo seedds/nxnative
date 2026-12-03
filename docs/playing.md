@@ -53,7 +53,7 @@ Without them, Miis have no heads, and only the six default Miis are listed ([det
 
 ## On the Mac
 
-A Mac app shows the game's settings in a window before the game starts ([The Mac settings window](settings.md#the-mac-settings-window)). Its `env.txt` is `~/Library/Application Support/nxnative/<title ID>/env.txt`, and its log is `~/Library/Logs/nxnative/<title ID>.log`. [NX2Apple](https://github.com/LNPANDY/NX2Apple)'s library can also start it with the settings you pick there.
+A Mac app shows the game's settings in a window before the game starts ([The Mac settings window](settings.md#the-mac-settings-window)); A on a controller starts the game from it and B returns from **Advanced settings** or quits on the main page. Its `env.txt` is `~/Library/Application Support/nxnative/<title ID>/env.txt`, and its log is `~/Library/Logs/nxnative/<title ID>.log`. [NX2Apple](https://github.com/LNPANDY/NX2Apple)'s library can also start it with the settings you pick there.
 
 **Match the labels on an Xbox controller.** By default, the game uses Switch button positions, so the Xbox pad's right-hand B presses the game's A. To use the printed Xbox letters in play, connect the controller, open **System Settings → Game Controllers**, and select the controller. In its button settings, map **A to B**, **B to A**, **X to Y** and **Y to X**. Leave the other buttons on **Standard**. Changing the controller's default mapping can affect other apps. The Home quit prompt reads macOS's A and B directly, so its buttons may differ from the game's. [Apple's controller settings guide](https://support.apple.com/en-us/111099)
 

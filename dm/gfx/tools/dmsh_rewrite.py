@@ -5,7 +5,7 @@
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
-import bisect, collections, itertools, re
+import bisect, collections, itertools, os, re
 import dmsh_abi as abi, dmsh_side
 
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
@@ -1524,3 +1524,94 @@ def blend_zero(msl):
     helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k
+
+
+# SHFL with a constant lane as Metal's quad and up shuffles (T-204 W1, T-247 W1-D). The translator lowers SHFL to a spirv-cross helper that computes the source lane from the
+# Ampere operands (c[4:0] clamp, c[12:8] segment mask) and reads it with spvSubgroupShuffle, a per-lane dynamic index that Apple's GPU expands into several shuffles; the same
+# read with a lane relation the compiler can see is one shuffle. Exact against the helper (same lanes read, same result and predicate), applied call site by call site only when
+# the helper's whole decode is Ampere's (QUAD_DECODE) and the site's lane operand and c are single-assignment constants:
+#   R1 IDX with c = 0x1C03 (segment 0x1C: the lane's quad; clamp 3: every quad lane in range, so the predicate is always 1) and k in 0..3 -> quad_broadcast(v, k), predicate -1
+#   R2 BFLY with c = 0x1C03 and k in 1..3 -> quad_shuffle_xor(v, k), predicate -1
+#   R3 UP with c = 0 (no segment: the lowest lane is 0, all simd_shuffle_up reaches) and delta 1..16 -> a copy of the helper for that delta reading simd_shuffle_up(v, delta); its bounds test
+#      and predicate stay, so a lane below the delta keeps its own value with predicate 0. The delta is a literal, so it is uniform across the SIMD-group as Metal requires.
+# Metal's quad is SIMD lanes 4i..4i+3, the numbering spvSubgroupShuffle uses. Lanes read are the helper's, so inactive lanes are no new hazard; nothing here proves lanes active.
+# Quad functions only in fragment and kernel functions (stage ps / cs, not mesh); vertex and domain functions have no SIMD-group functions (dmsh_build.spv_single_lane).
+# DMSH_QUAD_SHFL=0 turns it off (in dmsh_build.CODE_FP).
+QUAD_SHFL = os.environ.get('DMSH_QUAD_SHFL', '1') != '0'
+QUAD_HEAD = ('int $CL = $C & 31;', 'uint $B = uint(int(uint($C) >> uint(8)));', 'int $M = int($B) & 31;', 'float $L = as_type<float>(gl_SubgroupInvocationID);',
+             'int $LO = as_type<int>($L) & $M;', 'int $N = ~$M;', 'int $X = $CL & $N;', 'int $HI = $X | $LO;')
+QUAD_TAIL = ('$P = $OK ? (-1) : 0;', 'float $S = spvSubgroupShuffle(as_type<float>($VAL), uint($SRC));', 'uint $R = uint($OK ? as_type<int>($S) : $VAL);', 'return int($R);')
+QUAD_DECODE = {
+    'IDX': QUAD_HEAD + ('int $N2 = ~$M;', 'int $Y = $K & $N2;', 'int $SRC = $Y | $LO;', 'bool $OK = uint($SRC) <= uint($HI);') + QUAD_TAIL,
+    'BFLY': QUAD_HEAD + ('int $SRC = as_type<int>($L) ^ $K;', 'bool $OK = uint($SRC) <= uint($HI);') + QUAD_TAIL,
+    'UP': QUAD_HEAD[1:5] + ('int $SRC = as_type<int>($L) - $K;', 'bool $OK = $SRC >= $LO;') + QUAD_TAIL}
+_QUAD_PARAMS = ('VAL', 'K', 'C', 'P')
+def _quad_pattern(lines):
+    seen, out = set(), []
+    for line in lines:
+        parts = re.split(r'\$([A-Z0-9]+)', line); rx = ''
+        for i, t in enumerate(parts):
+            if i % 2 == 0: rx += re.escape(t)
+            elif t in seen: rx += f'(?P={t})'
+            else: seen.add(t); rx += f'(?P<{t}>_\\d+)'
+        out.append(rx)
+    return re.compile(r'\{\n[ \t]*' + r'\n[ \t]*'.join(out) + r'\n\}')
+QUAD_DECODE_RE = {k: _quad_pattern(v) for k, v in QUAD_DECODE.items()}
+QUAD_HELPER = re.compile(r'^(?:static inline __attribute__\(\(always_inline\)\)\n)?int (?P<name>_\d+)\(thread const int& (?P<VAL>_\d+), thread const int& (?P<K>_\d+), '
+                         r'thread const int& (?P<C>_\d+), thread int& (?P<P>_\d+), thread uint& gl_SubgroupInvocationID\)\n(?P<body>\{\n.*?\n\})', re.M | re.S)
+QUAD_RULES = {'IDX': (0x1C03, range(0, 4)), 'BFLY': (0x1C03, range(1, 4)), 'UP': (0, range(1, 17))}   # kind -> (c, the lane operand's range)
+def _quad_consts(body, helpers):
+    """{name: value} of the function body's ints assigned once from a literal and otherwise only read as a shuffle helper's lane operand or c"""
+    out = {}
+    for m in re.finditer(r'\bint (_\d+) = (-?\d+);', body):
+        v = m.group(1)
+        uses = [u.start() for u in re.finditer(rf'(?<![\w.]){v}\b', body)]
+        args = {a.start(i) for a in re.finditer(rf'\b(?:{"|".join(helpers)})\(_\d+, (_\d+), (_\d+), _\d+, gl_SubgroupInvocationID\);', body)
+                for i in (1, 2) if a.group(i) == v} if helpers else set()
+        if all(u == m.start(1) or u in args for u in uses): out[v] = int(m.group(2))
+    return out
+def quad_shuffles(msl, stage):
+    """→ (msl, {'R1': n, 'R2': n, 'R3': n})"""
+    n = {'R1': 0, 'R2': 0, 'R3': 0}
+    if not QUAD_SHFL or stage in ('vs', 'ds') or 'spvSubgroupShuffle(' not in msl: return msl, n
+    quad = stage in ('ps', 'cs')
+    helpers = {}
+    for h in QUAD_HELPER.finditer(msl):
+        for kind, rx in QUAD_DECODE_RE.items():
+            d = rx.fullmatch(h.group('body'))
+            if d and all(d.group(p) == h.group(p) for p in _QUAD_PARAMS): helpers[h.group('name')] = (kind, h); break
+    if not helpers: return msl, n
+    call = re.compile(rf'^(?P<ind>[ \t]*)int (?P<r>_\d+) = (?P<h>{"|".join(helpers)})\((?P<v>_\d+), (?P<k>_\d+), (?P<c>_\d+), (?P<p>_\d+), gl_SubgroupInvocationID\);$', re.M)
+    edits, clones = [], {}
+    depth, start = 0, None
+    for b in BRACE.finditer(msl):   # top-level blocks: the functions whose constants a call site may use
+        if b.group() == '{':
+            if depth == 0: start = b.start()
+            depth += 1; continue
+        depth -= 1
+        if depth: continue
+        body = msl[start:b.end()]
+        if not call.search(body): continue
+        consts = _quad_consts(body, helpers)
+        for m in call.finditer(body):
+            kind, h = helpers[m['h']]
+            c, lanes = QUAD_RULES[kind]
+            k = consts.get(m['k'])
+            if consts.get(m['c']) != c or k not in lanes: continue
+            if kind == 'UP':
+                clone = f"{m['h']}_up{k}"
+                clones.setdefault(m['h'], {})[k] = clone
+                rep = f"{m['ind']}int {m['r']} = {clone}({m['v']}, {m['k']}, {m['c']}, {m['p']}, gl_SubgroupInvocationID);"; n['R3'] += 1
+            elif quad:
+                op = 'quad_broadcast' if kind == 'IDX' else 'quad_shuffle_xor'
+                rep = f"{m['ind']}{m['p']} = -1; int {m['r']} = as_type<int>({op}(as_type<float>({m['v']}), ushort({k})));"; n['R1' if kind == 'IDX' else 'R2'] += 1
+            else: continue
+            edits.append((start + m.start(), start + m.end(), rep))
+    for name, ks in clones.items():   # each delta's helper after the original one
+        _, h = helpers[name]
+        d = QUAD_DECODE_RE['UP'].fullmatch(h.group('body'))
+        read = f"spvSubgroupShuffle(as_type<float>({d['VAL']}), uint({d['SRC']}))"
+        text = ''.join('\n\n' + h.group(0).replace(f'int {name}(', f'int {ks[k]}(', 1).replace(read, f"simd_shuffle_up(as_type<float>({d['VAL']}), ushort({k}))", 1) for k in sorted(ks))
+        edits.append((h.end(), h.end(), text))
+    for s, e, rep in sorted(edits, reverse=True): msl = msl[:s] + rep + msl[e:]
+    return msl, n

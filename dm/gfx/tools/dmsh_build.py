@@ -690,7 +690,8 @@ RULES = []   # MSL rewrite rules attached by shader name (function, applicabilit
 # test_dmsh_code_fp.py checks this list).
 CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_chain.code_form(open(m.__file__, 'r').read()) for m in (dmsh_chain, dmsh_geometry, dmsh_tess, dmsh_atomic, dmsh_wide, dmsh_meshstage, dmsh_prefix, dmsh_rewrite, dmsh_reflect, dmsh_entry, dmsh_ampere, dmsh_side, dmsh_rt, dmsh_rt_build, dmsh_rt_compile, dmsh_metalwa, abi) + ((ios_metal,) if IOSOUT else ()))
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode()
-                         + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()).hexdigest()
+                         + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()
+                         + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.
@@ -979,6 +980,8 @@ def finish(key, w, j, c1):
     src = dmsh_rewrite.mul_extended(src)   # scalar extended products without the optnone wrapper (see mul_extended)
     try: src = dmsh_rewrite.float_add_msl(src)   # a float add's compare-and-swap loop as one native atomic add (see float_add_msl)
     except ValueError as e: return 'float atomic add rewrite failed', str(e)[:160], None
+    src, quad = dmsh_rewrite.quad_shuffles(src, 'mesh' if j.get('mesh_stage') else j['stage'])   # SHFL with a constant lane as one quad / up shuffle (see quad_shuffles); a mesh or object function takes no quad functions
+    if any(quad.values()): print(f"[quad_shfl] {key} R1 {quad['R1']} R2 {quad['R2']} R3 {quad['R3']}", flush=True)
     try: src = dmsh_rewrite.gather_offsets(src)   # four gathers instead of a wrapper's loop over their offsets (see gather_offsets)
     except ValueError as e: return 'gather offsets rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.ldsm_barriers(src)   # LDSM's brackets order device memory as well: the barrier after the reads waits for them (see ldsm_barriers); before hmma_msl, whose helper has barriers of its own

@@ -3935,6 +3935,49 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** Cyberpunk 2077 (`0400DDB020648000`, Switch 2 v262144, Apple M6, macOS 27.2.1, provisional local profile): standing Nomad gameplay at matched native 1920×1080 cut G-buffer `c3` from 11.83 to 6.76 ms (-43%), `c4` from 3.87 to 2.19 ms (-43%), total render from 24.27 to 15.78 ms (-8.49 ms / -35%), and total render+compute from 36.70 to 26.29 ms (-10.41 ms / -28%). In steady-state runs (frames 4850–5400, Quality mode), `DM_NVN_POOL_MARK_SKIP=1` locked at native 1920×1080 with 28.0 FPS mean, GPU p50 32.04 ms / p90 37.76 ms / max 52.5 ms, and 0 residency/memory-pressure stalls (vs `DM_NVN_POOL_MARK_SKIP=0` dropping to 910×512–1707×960 with 13.9 FPS mean and GPU p90 64.58 ms due to dynamic-resolution target churn).
 - **Check:** `DMSH_TEST_GPU=1 python3 -m unittest dm/tools/tests/test_dmsh_pool_arrays.py dm/tools/tests/test_pso_offline.py dm/tools/tests/test_nsp_chain.py dm/tools/tests/test_docs.py` (134/134 pass, including GPU verification that `dm_pool_mark_off = true` leaves `seen` untouched while returning exact texels and `dm_pool_mark_off = false` sets `seen` bits as before).
 
+
+### Read marks changed the picture of probe frames
+
+- **Symptom:** surfaces the Lens of Truth reveals in Ocarina of Time took a grid of white dots (a wooden block) or diagonal dashes (walls) in single frames: every 30th frame, and about every 1.5–2.5 s between. With `DM_NVN_POOL_MARK_SKIP=0` the pattern was there in every frame. A steady pattern at 24–28 fps, as [GitHub issue #2788](https://github.com/seedds/nxnative/issues/2788) first described it, is the same flicker.
+- **Cause:** two things together.
+  - **What Apple's GPU does.** A fragment function with a store to device memory, even one that never runs, has its depth written after it runs, as the position it interpolates. A standalone Metal test on an M3 Pro shows:
+    - the depth buffer is byte for byte the one a function writing `[[depth(any)]] = position.z` leaves;
+    - it differs from the rasterizer's depth at about 1% of the pixels of a sloped, perspective mesh: 10,091 of 901,279, 94% of them by 1 ULP, 92% above (another mesh: 9,069 pixels, all 1 ULP above);
+    - a later draw of the same mesh with an `EQUAL` depth test fails at exactly those pixels, in rows of dots and short diagonal dashes;
+    - a function with only a `discard` writes the rasterizer's depth, and so does one with the store and `[[early_fragment_tests]]`.
+
+    The probe frames of `pool_mark_off()` draw with `dm_pool_mark` compiled in, which is such a store. A fragment that never discards takes its early entry (`dmsh_reflect.py` `pool_early_variant`), and so keeps the rasterizer's depth. One that may discard takes its early entry only when its depth is read-only.
+  - **What Ocarina of Time draws.** The game draws each scene mesh with `LESS` and a depth write, then again in a later pass with `EQUAL` and no write. The block and the walls are drawn first by `af57d2bc90b7c0ce`, which reads a texture pool, may discard and writes depth. In a probe frame their depth was off at those pixels, and their second draw (`1e4d2630d24846d0`) missed them. Lens-revealed objects whose shaders read no pool (chests) did not flicker.
+  - **Checked live** on the walls, a copy of `af57d2bc90b7c0ce`'s own MSL swapped in for every frame:
+    - the marks compiled out: clean;
+    - the marks with a plain store in place of the atomic: the pattern;
+    - the store behind a condition never true at run time: the pattern;
+    - the store first in the function, outside any branch: the pattern;
+    - the shader's own screen-door `discard` removed: the pattern;
+    - the store with the `[[early_fragment_tests]]` entry: clean.
+
+    `DM_NVN_DEPTHOVR=1e4d2630` (the second draw's test made `ALWAYS`) took the pattern away, and `DM_NVN_DEPTHOVR=af57d2bc` did not.
+- **Fix:** general, in `nvn_mtl.m` (`DM_NVN_POOL_MARK_SPLIT`, default 1). In a probe frame, a draw whose marks would change its depth (`pm_depth_late`) takes the steady frame's pipeline (`draw_body`: `pm_split`, `g_pm_force`), so its depth and picture are the steady frames'. That is a draw whose fragment reads a pool, writes depth, and keeps the plain entry: it may discard, or takes the alpha test, alpha-to-coverage or a logic operation. `pm_mark_draw` then draws the same geometry again to set the marks, with:
+  - the marks compiled in;
+  - no colour, depth or stencil write;
+  - no depth or stencil test, so it marks every read the draw could make, as the marked pipeline did;
+  - no occlusion counting.
+
+  `draw_issue` (the old tail of `draw_body`) issues both, and a probe frame's multi-draw is not chained (`mdx_chain`), so each of its draws comes back for its own marks. `pm_split_ok` limits the split to the plain draw path. These keep the marks in their own pipeline:
+  - task / mesh draws, emulated geometry and tessellation, wide lines, face-split, slice-merged and tile-feedback draws;
+  - draws that write storage or images or capture transform feedback, which a second run would repeat.
+- **Cost:** GPU time per frame (p50) in the Shadow Temple with every frame a probe frame:
+
+  | Frames | GPU time |
+  |---|---|
+  | steady | 14.1 ms |
+  | marks in the draws' own pipelines (before) | 14.7 ms |
+  | only the draws above split (this fix) | 15.0 ms |
+  | every pool-reading draw split | 25.7 ms (a stutter on every probe frame at 60 fps) |
+
+  The second draw could also test depth with the draw's own function, equality added and read-only, through the early entry. It then shades exactly the fragments the draw's test passed, discarded ones included (checked in a standalone test), and none behind. That saves at most the 0.3 ms, and marks no reads of hidden fragments.
+- **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md) (`0400486024DEC000`, v131072), Shadow Temple: B3's wooden block and a room's lens-revealed walls, Apple M3 Pro, macOS 27.2.1.
+
 ### A discarded path that writes its outputs
 
 - **Symptom:** blocks of bright green and black on the ground around a decal, which bloom spreads into a flickering glow; in cutscenes a mosaic of scene pieces over the same area. The G-buffer is clean, the garbage is in the lit scene target, and it goes when the decal's pixel shader is skipped (`DM_NVN_SKIP_FS`). No `[RED]` line.

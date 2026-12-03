@@ -382,6 +382,28 @@ static void cursor_hide_for_input(void) {
     NSView *v = g_win.contentView;
     if (NSPointInRect([v convertPoint:g_win.mouseLocationOutsideOfEventStream fromView:nil], v.bounds)) [NSCursor setHiddenUntilMouseMoves:YES];
 }
+// In fullscreen the pointer also hides once it has rested CURSOR_IDLE_S over the picture, as a video player's does: a game played with the mouse alone (it is the touch screen) or one
+// left on a cutscene otherwise keeps it in the middle of the screen. The timer runs in fullscreen only (cursor_idle_start / _stop from the fullscreen notifications) and polls the pointer's
+// place rather than taking mouse-moved events, which DmGameView does not ask for. A held button (a touch) or another window under the pointer (the settings panel, a prompt) keeps it shown
+#define CURSOR_IDLE_S 2.0
+static NSTimer *g_idle_timer;
+static NSPoint g_idle_at;
+static NSTimeInterval g_idle_since;
+static int g_idle_hid;   // hidden by this timer since the pointer last moved: no further calls until it moves
+static void cursor_idle_poll(void) {
+    NSPoint p = NSEvent.mouseLocation; NSTimeInterval now = NSProcessInfo.processInfo.systemUptime;
+    if (!NSEqualPoints(p, g_idle_at) || NSEvent.pressedMouseButtons) { g_idle_at = p; g_idle_since = now; g_idle_hid = 0; return; }
+    if (g_idle_hid || now - g_idle_since < CURSOR_IDLE_S) return;
+    if ([NSWindow windowNumberAtPoint:p belowWindowWithWindowNumber:0] != g_win.windowNumber) return;
+    g_idle_hid = 1; cursor_hide_for_input();
+}
+static void cursor_idle_start(void) {
+    if (g_idle_timer) return;
+    g_idle_at = NSEvent.mouseLocation; g_idle_since = NSProcessInfo.processInfo.systemUptime; g_idle_hid = 0;
+    g_idle_timer = [NSTimer scheduledTimerWithTimeInterval:0.25 repeats:YES block:^(NSTimer *t) { (void)t; cursor_idle_poll(); }];
+    g_idle_timer.tolerance = 0.1;
+}
+static void cursor_idle_stop(void) { [g_idle_timer invalidate]; g_idle_timer = nil; }
 static void push(void) {
     int32_t lx = (g_d - g_a) * 32767, ly = (g_w - g_s) * 32767;
     int32_t rx = (g_rr - g_rl) * 32767, ry = (g_ru - g_rd) * 32767;
@@ -2261,8 +2283,8 @@ void front_run(void (*guest)(void)) {
         // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
         [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); cursor_idle_start(); }];   // the switch first: front_screen_settling holds the link until it settles
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; cursor_idle_stop(); screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
         // Scripted controller input reaches the game independently of the Mac key window. Keep the guest in focus during scripted play so a desktop focus change
         // cannot pause its world while a script drives the menus. DM_FOCUS_KEEP=0 allows testing desktop focus changes with the same scripts.
         g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"));

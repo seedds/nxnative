@@ -1183,6 +1183,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) (4.0.0 and 4.0.1; GitHub issue #550).
 - **Check:** `t_oe` and `t_hid` (`dm/host/tests`). On the Mac, from a save past the Mii pick: L+R at the title, Down, A (2P), A (Grand Prix), A (50cc). The log shows `oe library applet: controller support`, then `oe focus state → 2 (library applet open)` and `→ 1 (library applet closed)`, and the character select takes input. With one controller and no window (or under `DM_CTL`) the applet logs `too few, closed as the player would (canceled)` once and the engine class menu comes back; with a window its prompt waits for a second player ([The controller applet waits for players](#the-controller-applet-waits-for-players)).
 
+### Scripted input can confirm a class while the game is paused
+
+- **Symptom:** in a windowed Mac test, the full intro ends and the class menu accepts confirmation, but the player stays on the ready screen without a pawn.
+- **Cause:** the Mac key window could lose focus while `DM_KEYS` or `DM_CTL` kept delivering virtual controller input. Borderlands 2's `SwitchApp::OnFocusChanged` reports OutOfFocus as external UI. `CheckCanPauseFromExternalUINow` defers the game's pause until Bink finishes. When the pause takes effect, the world's actor timers stop and Scaleform still accepts class confirmation. In a controlled unskipped run the Bink event signalled, the confirmed player was counted, and the game stayed in `SGS_WaitingForPawns` with a world pauser and no pawn. Setting `bPauseOnLossOfFocus` to false reproduced the stall through the external-UI path. In a separate control, changing only guest focus to InFocus resumed the timers and spawned the pawn.
+- **Fix:** the Mac front end uses its existing keep-focus behavior by default when a key script or control file is configured. This keeps desktop key-window changes from interrupting scripted gameplay. `DM_FOCUS_KEEP=0` makes scripted runs follow desktop focus for lifecycle tests. Minimizing still reports Background, and the applet layer still reports its own focus changes.
+- **Found on:** [Borderlands 2: Game of the Year Edition](../../dm/games/010096F00FF22000/README.md).
+- **Check:** `t_front_input` covers the script defaults and explicit overrides. On the rebuilt Mac development host, Finder took desktop focus during the unskipped intro and remained active through class selection. Confirmation reached `SGS_Started` with a pawn. The strap guide still reported its applet open and close. `t_oe` passed its applet focus checks.
+
 ### A foreground applet leaves an AlwaysSuspend game running
 
 - **Symptom:** the profile selector is still open when the game crashes with a watchdog timeout. Cyberpunk 2077's watchdog reaches an undefined instruction at `main+0xd22624` after counting 120 seconds of `SleepThread` intervals.

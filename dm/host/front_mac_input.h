@@ -28,6 +28,11 @@ static inline int front_mac_pad_background(const char *env) {
     return env && atoi(env) != 0;
 }
 
+static inline int front_mac_keep_focus(const char *setting, const char *keys, const char *ctl) {
+    if (setting) return atoi(setting) != 0;
+    return (keys && *keys) || (ctl && *ctl);
+}
+
 static inline void front_mac_input_init(front_mac_input *s, int pad_bg, int key, int miniaturized) {
     s->pad_bg = pad_bg ? 1 : 0;
     s->key = key ? 1 : 0;

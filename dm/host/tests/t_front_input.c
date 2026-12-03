@@ -55,6 +55,12 @@ int main(void) {
     CHECK(front_mac_pad_background("1") == 1, "1 -> on");
     CHECK(front_mac_pad_background("2") == 1, "nonzero -> on");
     CHECK(front_mac_pad_background("bogus") == 0, "non-numeric -> off");
+    CHECK(front_mac_keep_focus(NULL, NULL, NULL) == 0, "interactive play follows window focus");
+    CHECK(front_mac_keep_focus(NULL, "", "") == 0, "empty input settings follow window focus");
+    CHECK(front_mac_keep_focus(NULL, "24:A", NULL) == 1, "a key script keeps guest focus");
+    CHECK(front_mac_keep_focus(NULL, NULL, "/tmp/input") == 1, "a control file keeps guest focus");
+    CHECK(front_mac_keep_focus("0", "24:A", "/tmp/input") == 0, "explicit zero tests real window focus");
+    CHECK(front_mac_keep_focus("1", NULL, NULL) == 1, "explicit one keeps focus without scripted input");
 
     // 1. Default mode (DM_PAD_BACKGROUND=0): focus loss releases both keyboard/mouse and controllers (issue #128)
     {

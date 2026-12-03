@@ -1,0 +1,36 @@
+# NINJA GAIDEN 3: Razor's Edge 1.0.1, Team Ninja's KTGL, Nintendo SDK 10.4.1.
+
+# ---- Identity ----
+title_id	01002AF014F4C000
+program_id	01002AF014F4C000
+
+# ---- App ----
+name	NINJA GAIDEN 3: Razor's Edge
+ipa	NinjaGaiden3RazorsEdge.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=f20fdc280af01cbe4397ffec8c491bec	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	databin/databin
+zip_store	.mp4:.xws:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup requests a 3.06 GiB heap in a 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/databin/=databin /patchbin/=patchbin
+shader_note	NINJA GAIDEN 3: Razor's Edge shaders

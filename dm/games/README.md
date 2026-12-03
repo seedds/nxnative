@@ -249,6 +249,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target` or `fps_max` or
 | [NieR:Automata The End of YoRHa Edition, Asian release](0100B8E016F76000/README.md) | `0100B8E016F76000` | 1.0.3 | 12.3.9 | PlatinumGames' engine | NVN | 60 fps target |
 | [Night in the Woods](0100921006A04000/README.md) | `0100921006A04000` | 1.0.2 | 3.5.2 | Unity 5.6.4p1 IL2CPP, FMOD | NVN | — |
 | [Ni no Kuni II: Revenant Kingdom PRINCE’S EDITION](0100BE7013E06000/README.md) | `0100BE7013E06000` | 1.10 (Mac tested) | 11.4.3 | Level-5's engine, CRIWARE | NVN | <!-- frame-rate-note --> [59.8 fps in the opening castle](0100BE7013E06000/README.md#frame-rate) |
+| [NINJA GAIDEN 3: Razor's Edge](01002AF014F4C000/README.md) | `01002AF014F4C000` | 1.0.1 (Mac opening verified) | 10.4.1 | Team Ninja's KTGL, KTSL | NVN | <!-- frame-rate-note --> [59.8 fps on the Day 1 rooftop](01002AF014F4C000/README.md#frame-rate) |
 | [NINJA GAIDEN Σ](0100E2F014F46000/README.md) | `0100E2F014F46000` | 1.0.4 (Mac opening verified) | 10.9.0 | Team Ninja's KTGL, KTSL | NVN | <!-- frame-rate-note --> [60 fps in Chapter 1 on Mac](0100E2F014F46000/README.md#frame-rate) |
 | [NINJA GAIDEN Σ2](0100696014F4A000/README.md) | `0100696014F4A000` | 1.0.2 (Mac opening verified) | 10.9.0 | Team Ninja's KTGL, KTSL | NVN | <!-- frame-rate-note --> [60 fps in Chapter 1 on Mac](0100696014F4A000/README.md#frame-rate) |
 | [NINJA GAIDEN: Ragebound](0100781020710000/README.md) | `0100781020710000` | 1.0.7 | 19.3.15 | Unity 2022.3.62f3 IL2CPP | NVN | — |

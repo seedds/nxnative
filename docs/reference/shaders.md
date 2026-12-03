@@ -200,6 +200,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Oceanhorn: Monster of Uncharted Seas](../../dm/games/01007D7001D0E000/README.md) (`01007D7001D0E000` 1.0.1; originally reported in [PR #2906](https://github.com/seedds/nxnative/pull/2906)): `data.vfs` (172.6 MB, 1,041 indexed entries) yields 362 GLSLC records (172 unique shaders: 57 vertex, 115 pixel) in ~180 ms via `mmap`, matching a full-file zlib scan with zero `[RED]` lines.
 - **Check:** `dm/tools/tests/test_split_vfs2.py` covers mode 0 (raw), mode 1 (bitwise-inverted), and mode 2 (zlib) entries, nested directory paths, nameless (`names_off = 0`) containers via `scan_file` (`mmap`), and fail-loud `[RED]` rejection on truncated headers, oversized counts, out-of-range offsets, corrupt zlib, length mismatches, inflated-size bombs, unsupported modes, and parent cycles; fuzz seed `vfs2` in `dm/tools/fuzz/fuzz_shader_split.py`.
 
+### NVN graphics records in VPAK archives
+
+- **Symptom:** the split finds no shaders while `common/shaders/vfp_Switch.*.pak` contain NVN control sections.
+- **Cause:** MGS4's `VPAK` archives (`VPAK 03 00 01 00`) store unaligned GPU code immediately before its control section (the same record layout read by `phyre_shaders`), so `scan_file_in`'s prefilter dropped them before `scan_blob`.
+- **Fix:** `scan_file_in` and `scan_blob` recognize `VPAK\x03\x00\x01\x00` and delegate to `phyre_shaders`, preserving its control/code validation and shader keys. Unaligned adjacent records in `main` are already extracted by `raw_shaders`'s `adjacent` rule.
+- **Found on:** METAL GEAR SOLID 4: Guns of the Patriots (`0100D0B01C4F4002`, update `393216`, originally reported in [PR #2665](https://github.com/seedds/nxnative/pull/2665)): 101,510 control records in the two VPAK archives decode to 983 unique shaders (plus 15 in `main`, 998 total).
+- **Check:** `dm/tools/tests/test_split_vpak.py` covers `scan_file`, `scan_blob`, unaligned vertex/pixel records, truncated records, unknown archive versions, and unaligned embedded records in `main` via `raw_shaders`.
+
 ### Diablo III's console packages
 
 - **Symptom:** the split finds no shaders (`[RED] the shader split found no shaders in main or the RomFS`), the RomFS holds only `.cpk` files, and `cpk.py` refuses them (`not a CPK`); the run prints `[RED] shader … is not in the shader map` for every program.

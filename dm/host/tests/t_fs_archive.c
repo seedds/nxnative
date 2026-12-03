@@ -97,7 +97,9 @@ int main(void) {
 
     // 2. core archive virtualization (plain, no-match overlay, multi-folder overlay with trailing slash)
     char ov_spec[2400]; snprintf(ov_spec, sizeof ov_spec, "%s/:%s/", ov1, ov2);   // trailing slashes must still match "/ab"
-    CHECK(mount_impl("plain", base, 1, 0, 0, 1, NULL) == RES_OK && mount_impl("mod", base, 1, 0, 0, 1, ov_spec) == RES_OK && mount_impl("none", base, 1, 0, 0, 1, ov3) == RES_OK, "mount base three times");
+    CHECK(mount_impl("plain", base, 1, 0, 0, 1, NULL, -1) == RES_OK &&
+          mount_impl("mod", base, 1, 0, 0, 1, ov_spec, -1) == RES_OK &&
+          mount_impl("none", base, 1, 0, 0, 1, ov3, -1) == RES_OK, "mount base three times");
 
     static uint8_t buf[32768]; int64_t size = 0;
     CHECK(read_all("plain:/bf.arh", buf, sizeof buf, &size) == an && !memcmp(buf, arh, an), "without mod folders the index is the game's");
@@ -134,12 +136,12 @@ int main(void) {
         snprintf(ovsym, sizeof ovsym, "%s/ovsym", root); mkdir(ovsym, 0755);
         snprintf(target, sizeof target, "%s/symtarget", root); put(root, "symtarget", "SYMLINK!", 8);
         snprintf(linkp, sizeof linkp, "%s/ab", ovsym); CHECK(!symlink(target, linkp), "create mod symlink");
-        CHECK(mount_impl("sym", base, 1, 0, 0, 1, ovsym) == RES_OK, "mount with symlink overlay");
+        CHECK(mount_impl("sym", base, 1, 0, 0, 1, ovsym, -1) == RES_OK, "mount with symlink overlay");
         CHECK(read_all("sym:/bf.ard", buf, sizeof buf, &size) == 40 && !memcmp(buf + 32, "SYMLINK!", 8), "symlinked mod file is packed into archive");
 
         snprintf(ovwhole, sizeof ovwhole, "%s/ovwhole", root); mkdir(ovwhole, 0755);
         put(ovwhole, "bf.arh", "WHOLE-ARH", 9); put(ovwhole, "ab", "IGNORED", 7);
-        CHECK(mount_impl("whole", base, 1, 0, 0, 1, ovwhole) == RES_OK, "mount with whole-file .arh override");
+        CHECK(mount_impl("whole", base, 1, 0, 0, 1, ovwhole, -1) == RES_OK, "mount with whole-file .arh override");
         CHECK(read_all("whole:/bf.arh", buf, sizeof buf, &size) == 9 && !memcmp(buf, "WHOLE-ARH", 9), "whole-file .arh comes from overlay");
         CHECK(read_all("whole:/bf.ard", buf, sizeof buf, &size) == (int64_t)sizeof ard && !memcmp(buf, ard, sizeof ard), "partner .ard stays unvirtualized when .arh is overridden whole");
     }
@@ -180,7 +182,7 @@ int main(void) {
             put(flood, na, "NOT-AN-ARH1-FILE-WITH-MORE-THAN-48-BYTES-OF-PADDING-DATA", 56);
             put(flood, nd, "DATA", 4);
         }
-        CHECK(mount_impl("flood", flood, 1, 0, 1, 1, ov1) == RES_OK, "mount flood directory");
+        CHECK(mount_impl("flood", flood, 1, 0, 1, 1, ov1, -1) == RES_OK, "mount flood directory");
         for (int i = 0; i < 110; i++) {
             char p[128]; uint64_t h = 0;
             snprintf(p, sizeof p, "flood:/missing%03d.arh", i);
@@ -210,7 +212,7 @@ int main(void) {
             snprintf(payload, sizeof payload, "MOD-%04d", i);
             put(subov, "ab", payload, 8);
         }
-        CHECK(mount_impl("many", many, 1, 0, 1, 1, manyov) == RES_OK, "mount 24 modded archives");
+        CHECK(mount_impl("many", many, 1, 0, 1, 1, manyov, -1) == RES_OK, "mount 24 modded archives");
         uint64_t hs[NARC] = { 0 };
         for (int i = 0; i < NARC; i++) {
             char p[128]; snprintf(p, sizeof p, "many:/a%02d/bf.ard", i);

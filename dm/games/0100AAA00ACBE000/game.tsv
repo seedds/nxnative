@@ -1,0 +1,33 @@
+# Risk of Rain 1.0.3 for Switch, Nintendo SDK 4.5.0 and NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100AAA00ACBE000
+program_id	0100AAA00ACBE000
+
+# ---- App ----
+name	Risk of Rain
+ipa	RiskOfRain.ipa
+app_category	public.app-category.action-games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=33595a329f26e3c69fc83baa3d2d1e20	subsdk0=d6fb65924348116bb5525ddd09f51aa9	sdk=d95547528dcd684e2813ec83d338a472
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	nx/quadShader.nvn
+zip_store	.ogg:.png:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The SDK takes a 3.14 GB heap in a 3.25 GB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/nx/=nx
+shader_note	Risk of Rain shaders

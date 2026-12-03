@@ -1137,7 +1137,7 @@ static void test_shared_buffer_lifetime(void) {
 
 static PFNNVNDEVICEGETPROCADDRESSPROC nvn_loader(void) {
     unsigned long bytes;
-    const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    const hle_force_ent *hooks = (const hle_force_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swforce", &bytes);
     for (unsigned long i = 0; i < bytes / sizeof *hooks; i++)
         if (!strcmp(hooks[i].name, "nvnBootstrapLoader"))
             return (PFNNVNDEVICEGETPROCADDRESSPROC)((PFNNVNBOOTSTRAPLOADERPROC)hooks[i].fn)("nvnDeviceGetProcAddress");
@@ -3074,7 +3074,7 @@ int main(int argc, char **argv) {
     if (fixture) test_argument_buffers(fixture);
 
     unsigned long sz;
-    const hle_ent *sec = (const hle_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swhle", &sz);
+    const hle_ent *sec = (const hle_ent *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swhle", &sz);
     unsigned count = 0;
     for (unsigned long i = 0; i < sz / sizeof *sec; i++)
         if (!strncmp(sec[i].name, "gl", 2)) {

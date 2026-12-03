@@ -276,7 +276,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target` or `fps_max` or
 | [Pentiment](010036F01AE9E000/README.md) | `010036F01AE9E000` | 1.3.2 | 16.2.0 | Unity 2021.3.23f1 IL2CPP, FMOD | NVN | — |
 | [Persona 3 Portable](0100DCD01525A000/README.md) | `0100DCD01525A000` | 1.0.2 | 14.3.0 | Atlus in-house (CRI middleware) | NVN | — |
 | [Persona 4 Golden](010062B01525C000/README.md) | `010062B01525C000` | 1.0.2 | 14.3.0 | Atlus in-house (CRI middleware) | NVN | — |
-| [Persona 5 Royal](01005CA01580E000/README.md) | `01005CA01580E000` | 1.0.2 | 13.3.2 | Atlus GFD / Needle (CRI middleware) | NVN | — |
+| [Persona 5 Royal](01005CA01580E000/README.md) | `01005CA01580E000` | 1.0.2 | 13.3.2 | Atlus GFD / Needle (CRI middleware) | NVN | <!-- frame-rate-note --> [60 fps target](01005CA01580E000/README.md#frame-rate) |
 | [Persona 5 Strikers](0100801011C3E000/README.md) | `0100801011C3E000` | 1.0.0 (base) | 8.3.2 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](0100801011C3E000/README.md#frame-rate) |
 | [Persona 5 Tactica](010087701B092000/README.md) | `010087701B092000` | 1.1.0 | 16.2.0 | Unity 2021.3.23f1 IL2CPP, CRIWARE, FMOD | NVN | [60 fps target](010087701B092000/README.md#frame-rate) |
 | [Phoenix Wright: Ace Attorney Trilogy](0100CB000A142000/README.md) | `0100CB000A142000` | 1.1.0 | 5.5.0 | Unity 2017.4.8f1 IL2CPP, FMOD | NVN | — |
@@ -526,6 +526,8 @@ These are not profile keys: the tools read them from the game files each time, b
 ## Adding a game
 
 The packer can apply a title's native settings in a staged RomFS, including for provisional profiles. The defaults live in the title's repository directory. `feral_defaults.tsv` selects entries in Feral's `specifications.xml`, `kt_defaults.tsv` selects settings in the KT Engine Switch device table, and `basil_defaults.tsv` identifies a compiled Basil script by archive, name and SHA-256 with word edits relative to that script. `ue3_defaults.tsv` selects localized Unreal Engine 3 config archives with a glob, then specifies each INI name, section, setting, original value and new value. [Hitman: Absolution](010037C022390000/README.md#frame-rate), [WRC Generations](0100041018810000/README.md#frame-rate), [Kirby's Dream Buffet](0100A8E016236000/README.md#frame-rate), [Batman: Arkham Asylum](0100E870163CA000/README.md#frame-rate)
+
+Place a native configuration file that the game optionally reads under `romfs_defaults/`, mirroring its RomFS path. The packer adds it to the staged image when the parent directory exists and the file is absent. A dump that provides its own file keeps that file. [Persona 5 Royal](01005CA01580E000/README.md#frame-rate)
 
 1. **Survey.** Run `scripts/build_ipa_from_nsp.py` on the game's NSP folder. Without a profile it extracts only the code modules and a RomFS list, then writes `<NSP folder>/<title ID>_survey/survey.md`. The survey covers modules and build IDs, SDK, engine and graphics API markers, RomFS containers, the rewrite-site census, and imports compared with the host hooks.
    Unless told `--survey-only`, the script then writes a **provisional profile** to `<NSP folder>/<title ID>_build/profile/<title ID>/` (outside the repository) and carries on to a best-effort IPA. `dm/games/profile_guess.py` fills its `game.tsv` from the game files, each key under the reason for it (the survey lists them too):

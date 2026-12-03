@@ -79,6 +79,29 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
+    def test_pack_an_optional_boot_file_only_when_missing(self):
+        title = 0x01005CA01580E000
+        path = 'app_config/boot_config.xml'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_useu.txt', b'USEU')
+            source = nsp.rfs.source(root)
+            packed = nsp.packed_romfs(REPO, root, title)
+            self.assertNotEqual(packed, source)
+            self.assertEqual((packed / 'app_config/region_useu.txt').read_bytes(), b'USEU')
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertFalse((source / path).exists())
+            config = ET.fromstring((packed / path).read_bytes())
+            self.assertEqual(config.findtext("./params/param[@name='fps']"), '60')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
+
+            existing = root / 'another-build'
+            make_image(existing, path, b'<Application/>')
+            source = nsp.rfs.source(existing)
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
+            self.assertEqual((source / path).read_bytes(), b'<Application/>')
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)

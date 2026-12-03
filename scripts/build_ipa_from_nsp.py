@@ -1737,6 +1737,8 @@ def extract_dump(ex, name, src, app, total=None):   # one version of a dump fold
 def packed_romfs(repo, game, app):
     source = rfs.source(game)
     profile = repo / 'dm/games' / f'{app:016X}'
+    defaults = profile / 'romfs_defaults'
+    files = sorted(p for p in defaults.rglob('*') if p.is_file())
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('basil_defaults.tsv', basil_defaults, None),
@@ -1745,38 +1747,51 @@ def packed_romfs(repo, game, app):
         if rules.is_file():
             break
     else:
-        return source
+        if not files:
+            return source
+        adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
-    settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
     dst = game / 'RomFS.defaults.img'
     stamp = dst.with_suffix('.key')
     source_id = romfs_image.file_identity(source)
-    adapter_src = adapter.__file__
-    if adapter_src is None:
-        raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
-    inputs = fingerprint(source_id, ('files', [rules, Path(adapter_src), Path(romfs_image.__file__)]))
+    relpaths = [p.relative_to(defaults) for p in files]
+    input_files = [Path(romfs_image.__file__), *files]
+    if adapter is not None:
+        if adapter.__file__ is None:
+            raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
+        input_files.extend((rules, Path(adapter.__file__)))
+    inputs = fingerprint(source_id, [p.as_posix() for p in relpaths], ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
-    count = len(settings) - (path is None)
+
+    count, paths, changes, additions = 0, [], [], []
     try:
-        if adapter is ue3_defaults:
-            paths = ue3_defaults.archive_paths(source, settings)
-        else:
-            paths = [path if path is not None else basil_defaults.archive_path(settings)]
         image = rfs.Image(source)
-        changes = []
-        for path in paths:
-            key = image.find(path)
-            if image.entry(key)[-2:] != (1, 0):
-                raise ValueError('the game specification is not an intact file')
-            data = (source / path).read_bytes()
-            updated = adapter.apply(data, settings)
-            if updated != data:
-                changes.append((key, updated))
+        if adapter is not None:
+            settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
+            count = len(settings) - (path is None)
+            if adapter is ue3_defaults:
+                paths = ue3_defaults.archive_paths(source, settings)
+            else:
+                paths = [path if path is not None else basil_defaults.archive_path(settings)]
+            for path in paths:
+                key = image.find(path)
+                if image.entry(key)[-2:] != (1, 0):
+                    raise ValueError('the game specification is not an intact file')
+                data = (source / path).read_bytes()
+                updated = adapter.apply(data, settings)
+                if updated != data:
+                    changes.append((key, updated))
+        for file, relative in zip(files, relpaths):
+            try:
+                image.find(relative.as_posix())
+            except FileNotFoundError:
+                image.find(relative.parent.as_posix())
+                additions.append((relative, file.read_bytes()))
     except (FileNotFoundError, NotADirectoryError, ValueError) as error:
-        say(f'[RED] Cannot set native defaults in {path or rules.name} ({error}). Using the original game image.')
+        say(f'[RED] Cannot set native defaults in {path or profile.name} ({error}). Using the original game image.')
         return source
-    if not changes:
+    if not changes and not additions:
         return source
     with tempfile.TemporaryDirectory(prefix='romfs-defaults-', dir=game) as tmp:
         staged = Path(tmp) / dst.name
@@ -1785,10 +1800,17 @@ def packed_romfs(repo, game, app):
             raise BuildError(f'RomFS changed while preparing game defaults: {source}')
         for key, updated in changes:
             romfs_image.replace_file(rfs.Image(staged), key, updated)
+        for relative, data in additions:
+            image = rfs.Image(staged)
+            parent = image.find(relative.parent.as_posix())
+            romfs_image.add_file(image, parent, relative.name, data)
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
-    location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
-    say(f'game defaults: applied {count} native settings in {location}')
+    if changes:
+        location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
+        say(f'game defaults: applied {count} native settings in {location}')
+    for relative, _ in additions:
+        say(f'game defaults: added {relative.as_posix()}')
     return rfs.Path(dst)
 
 

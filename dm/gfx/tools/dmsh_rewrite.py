@@ -1652,8 +1652,9 @@ def quad_shuffles(msl, stage):
 # the binding's "direct" slot (nvn_mtl.m). Only scalar textures the host binds from a fixed slot (kind tex) and each one's own sampler (<name>Smplr) take part: no arrays,
 # pools, handle tables, buffer textures, images or border twins (_w). The plan is made once per shader from its plain source and applied to every unit cut from it (the alpha
 # test and logic operation entries, the readable-tile version), so a slot means one binding in all of them; a texture a unit no longer reads keeps its unused parameter.
-# DMSH_DIRECT_BIND=0 turns it off (in dmsh_build.CODE_FP): direct_plan gives [], no binding gets a "direct" slot, and the host binds nothing extra (its argument buffer is complete)
-DIRECT_BIND = os.environ.get('DMSH_DIRECT_BIND', '1') != '0'
+# Off by default (DMSH_DIRECT_BIND=1 turns it on; in dmsh_build.CODE_FP): the host side that binds the direct slots is not on main yet (T-230 host redesign,
+# notes/.specs/t230-direct-bind-main.md), and a direct parameter nothing binds reads an unbound texture. Off, direct_plan gives [] and no binding gets a "direct" slot
+DIRECT_BIND = os.environ.get('DMSH_DIRECT_BIND', '0') == '1'
 DIRECT_MAX_TEX, DIRECT_MAX_SAMP = 31, 16   # Metal 4 argument tables: 16 samplers; the host's fragment table takes 32 textures
 _DIRECT_ENTRY = 'constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]'
 

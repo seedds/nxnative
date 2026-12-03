@@ -1419,7 +1419,7 @@ def _discard_unify(body, full_msl):
     ret_by_start = {a: b for a, b in disc_returns}
     last_ret_start = disc_returns[-1][0] if exit_kind == 'early' else -1
     insert_end_at = None
-    if exit_kind == 'end':
+    if final_ret is not None:   # Case 2 (exit_kind 'end'), the only case that sets it
         insert_end_at = final_ret
         if final_ret > 0 and m_lines[final_ret - 1].rstrip() == '    dm_blend0(out, dm_blend);':
             insert_end_at = final_ret - 1

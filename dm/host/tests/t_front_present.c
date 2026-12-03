@@ -72,6 +72,13 @@ int main(void) {
     CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
     CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
 
+    CHECK(front_mac_window_hold(0, 0, 0, 0) == FRONT_MAC_WINDOW_RUNNING, "disabling focus pause resumes an unfocused window");
+    CHECK(front_mac_window_hold(1, 0, 0, 0) == FRONT_MAC_WINDOW_PAUSED, "enabling focus pause holds an unfocused window");
+    CHECK(front_mac_window_hold(1, 1, 0, 0) == FRONT_MAC_WINDOW_RUNNING, "a key window plays even with focus pause enabled");
+    CHECK(front_mac_window_hold(1, 0, 0, 1) == FRONT_MAC_WINDOW_RUNNING, "the game's own modal does not trigger a focus pause");
+    CHECK(front_mac_window_hold(0, 0, 1, 0) == FRONT_MAC_WINDOW_MINIMIZED, "disabling focus pause still holds a minimized window");
+    CHECK(front_mac_window_hold(1, 0, 1, 0) == FRONT_MAC_WINDOW_PAUSED, "enabling focus pause also stops the minimized audio sink");
+
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

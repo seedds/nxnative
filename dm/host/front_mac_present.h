@@ -67,3 +67,10 @@ static inline int front_mac_window_top(const char *env) {
 static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
     return !window_top && fs_env && strcmp(fs_env, "0") != 0;
 }
+
+// Minimizing alone keeps the silent audio sink running. The optional focus pause stops it too.
+enum { FRONT_MAC_WINDOW_RUNNING, FRONT_MAC_WINDOW_MINIMIZED, FRONT_MAC_WINDOW_PAUSED };
+static inline int front_mac_window_hold(int pause_unfocused, int key, int minimized, int modal) {
+    if (pause_unfocused && (minimized || (!key && !modal))) return FRONT_MAC_WINDOW_PAUSED;
+    return minimized ? FRONT_MAC_WINDOW_MINIMIZED : FRONT_MAC_WINDOW_RUNNING;
+}

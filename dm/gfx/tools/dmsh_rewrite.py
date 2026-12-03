@@ -1391,11 +1391,11 @@ def _discard_unify(body, full_msl):
     first_disc = discards[0][0]
     last_disc_end = discards[-1][1]
     ret_lines = {idx for a, b in disc_returns for idx in range(a, b)}
+    insert_end_at = None
     if disc_returns[-1][0] >= last_disc_end:
         # Case 1: last discard has a matching discarded early-return block; replace it with the single structured exit
         exit_kind = 'early'
         check_end = disc_returns[-1][1]
-        final_ret = None
     else:
         # Case 2: last discard has no early return of its own; place single discard before the final top-level `return out;`
         exit_kind = 'end'
@@ -1404,8 +1404,10 @@ def _discard_unify(body, full_msl):
         j -= 1
         while j >= 0 and not m_lines[j].strip(): j -= 1
         if j < last_disc_end or m_lines[j].rstrip() != '    return out;': return body, 0
-        final_ret = j
-        check_end = final_ret
+        check_end = j
+        insert_end_at = j
+        if j > 0 and m_lines[j - 1].rstrip() == '    dm_blend0(out, dm_blend);':
+            insert_end_at = j - 1
     # Soundness check across the collapsed region: no loops, no memory writes/atomics/raw pointers/barriers,
     # no live `return`s, and no `out.` accesses before `last_disc_end` (or anywhere in Case 1) outside matched discarded returns
     for idx in range(first_disc, check_end):
@@ -1418,11 +1420,6 @@ def _discard_unify(body, full_msl):
     disc_by_start = {a: (b, cond) for a, b, cond in discards}
     ret_by_start = {a: b for a, b in disc_returns}
     last_ret_start = disc_returns[-1][0] if exit_kind == 'early' else -1
-    insert_end_at = None
-    if exit_kind == 'end':
-        insert_end_at = final_ret
-        if final_ret > 0 and m_lines[final_ret - 1].rstrip() == '    dm_blend0(out, dm_blend);':
-            insert_end_at = final_ret - 1
     out_parts = []
     i = 0
     while i < n:

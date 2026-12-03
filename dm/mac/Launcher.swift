@@ -997,7 +997,6 @@ struct PadMotion: Equatable { var tilt = 0.0, yaw = 0.0, idle = 0.0 }
 /// fixed there, and the button that opens the sheet (KeyMapSheet)
 struct ControllerMappingRow: View {
     @AppStorage("launcher.DM_KEYMAP") private var saved = ""
-    @State private var editing = false
     private let fixed: String? = {
         let env = ProcessInfo.processInfo.environment
         let keys = ((env["DM_ENV_FILE_KEYS"] ?? "") + " " + (env["DM_ENV_LAUNCH_KEYS"] ?? "")).split(separator: " ")
@@ -1014,10 +1013,38 @@ struct ControllerMappingRow: View {
                 if fixed != nil { Text("Set by an env file").font(.footnote).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 8)
-            Button("Customize…") { editing = true }.disabled(fixed != nil)
+            Button("Customize…") { KeyMapWindow.show() }.disabled(fixed != nil)
         }
-        .sheet(isPresented: $editing) { KeyMapSheet(saved: $saved) }
     }
+}
+
+/// The map in a window of its own, not a sheet: the settings window keeps one narrow width, and a sheet takes its parent's, so the map was one column with the players' tabs
+/// squeezed. This one is sized from the screen and can be resized. It has no full screen, like the settings window, so tiling window managers (AeroSpace floats a window
+/// without a full-screen button) leave it floating; the green button zooms it. Done or closing it ends it, the next Customize… opens a new one
+enum KeyMapWindow {
+    private static var window: NSWindow?
+    static func show() {
+        if let w = window { w.makeKeyAndOrderFront(nil); return }
+        let screen = (NSApp.keyWindow?.screen ?? NSScreen.main)?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1280, height: 800)
+        let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: min(1060, screen.width - 80), height: min(780, screen.height - 80)),
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable], backing: .buffered, defer: false)
+        let host = NSHostingController(rootView: KeyMapWindowContent { w.close() })
+        host.sizingOptions = []   // the window's size is the player's, not the view's ideal one
+        w.contentViewController = host
+        w.title = "Controller Mapping"; w.isReleasedWhenClosed = false; w.contentMinSize = NSSize(width: 460, height: 460)   // the header's narrow layout (KeyMapSheet: ViewThatFits)
+        w.collectionBehavior.insert(.fullScreenNone)
+        w.setContentSize(NSSize(width: min(1060, screen.width - 80), height: min(780, screen.height - 80)))
+        w.center()
+        NotificationCenter.default.addObserver(forName: NSWindow.willCloseNotification, object: w, queue: .main) { _ in window = nil }
+        window = w
+        w.makeKeyAndOrderFront(nil)
+    }
+}
+
+private struct KeyMapWindowContent: View {
+    @AppStorage("launcher.DM_KEYMAP") private var saved = ""
+    let close: () -> Void
+    var body: some View { KeyMapSheet(saved: $saved, onDone: close) }
 }
 
 /// The map: a tab per player, the device (player 1: the keyboard and mouse or the controller), then a card per group of targets, each with its inputs on a button; click one,
@@ -1034,53 +1061,62 @@ struct KeyMapSheet: View {
     @State private var monitor: Any?
     @State private var padTimer: Timer?   // while waiting: the controllers read (PadInputs)
     @State private var presets: [String] = []
-    @State private var size = KeyMapSheet.fit()
+    var onDone: (() -> Void)? = nil   // in a window of its own (KeyMapWindow): Done closes it
+    @State private var width: CGFloat = 900   // the window's, as it is resized: the cards' columns follow it
     @State private var testing = false   // the controller test (ControllerTest.swift)
 
-    /// The sheet's size from the settings window's, when it opens (a sheet keeps one size): three columns of cards in a wide window, two or one in a narrow
-    private static func fit() -> CGSize {
-        let w = NSApp.mainWindow?.contentLayoutRect.size ?? CGSize(width: 760, height: 800)
-        return CGSize(width: min(1060, max(380, w.width - 40)), height: min(760, max(460, w.height - 60)))
+    private var playersPicker: some View {
+        Picker("", selection: Binding(get: { player }, set: { select($0) })) {
+            ForEach(0..<KeyMap.players, id: \.self) { Text("Player \($0 + 1)").tag($0) }
+        }
+    }
+    @ViewBuilder private var devicePicker: some View {
+        if player == 0 {
+            Picker("", selection: Binding(get: { device }, set: { device = $0; stop(); status = ""; presets = KeyMap.presets(view) })) {
+                Text("Keyboard & mouse").tag(InputDevice.keyboard)
+                Text("Controller").tag(InputDevice.controller)
+            }
+            .pickerStyle(.segmented).labelsHidden().fixedSize()
+        } else {
+            Text("Controller").foregroundStyle(.secondary)
+        }
+    }
+    private var testButton: some View {
+        Button("Test Player \(player + 1)…") { stop(); testing = true }.fixedSize()   // the player, whichever device the view shows: player 1's keyboard, mouse and controllers together
+            .help(player == 0 ? "See what the game gets from Player 1: the keyboard, the mouse and any connected controller" : "See what the game gets from Player \(player + 1)'s controller")
+    }
+    @ViewBuilder private var presetMenu: some View {
+        Text("Preset:")
+        Menu(activePreset) {
+            ForEach(presets.indices, id: \.self) { i in
+                Toggle(presets[i], isOn: Binding(get: { map.isPreset(i, view, player) }, set: { _ in stop(); map.apply(preset: i, view, player); save("\(presets[i]) \(view == .keyboard ? "keyboard" : "controller") layout.") }))
+            }
+            Divider()
+            Button("Save as Preset…") { savePreset() }
+            Button("Show Presets Folder") {
+                try? FileManager.default.createDirectory(at: KeyMap.presetsFolder, withIntermediateDirectories: true)
+                NSWorkspace.shared.open(KeyMap.presetsFolder)
+            }
+        }
+        .fixedSize()
     }
     private var view: InputDevice { player == 0 ? device : .controller }   // players 2 to 8: a controller only
 
     var body: some View {
         VStack(spacing: 0) {
-            Picker("", selection: Binding(get: { player }, set: { select($0) })) {   // the players, one tab each
-                ForEach(0..<KeyMap.players, id: \.self) { Text("Player \($0 + 1)").tag($0) }
+            ViewThatFits(in: .horizontal) {   // the players and the device: wide, a tab per player above the device; narrow, the players as a menu beside it
+                VStack(spacing: 10) {
+                    playersPicker.pickerStyle(.segmented).labelsHidden()
+                    HStack(spacing: 12) { devicePicker; Spacer(minLength: 12); testButton; presetMenu }
+                }
+                VStack(spacing: 10) {
+                    HStack(spacing: 12) { playersPicker.pickerStyle(.menu).labelsHidden().fixedSize(); devicePicker; Spacer(minLength: 0) }
+                    HStack(spacing: 12) { testButton; Spacer(minLength: 12); presetMenu }
+                }
             }
-            .pickerStyle(.segmented).labelsHidden()
             .padding(.horizontal, 20).padding(.top, 16)
-            HStack(spacing: 12) {   // the device, and its presets (the preset this view is, always shown, as emulators show their profile)
-                if player == 0 {
-                    Picker("", selection: Binding(get: { device }, set: { device = $0; stop(); status = ""; presets = KeyMap.presets(view) })) {
-                        Text("Keyboard & mouse").tag(InputDevice.keyboard)
-                        Text("Controller").tag(InputDevice.controller)
-                    }
-                    .pickerStyle(.segmented).labelsHidden().fixedSize()
-                } else {
-                    Text("Controller").foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Test Player \(player + 1)…") { stop(); testing = true }   // the player, whichever device the view shows: player 1's keyboard, mouse and controllers together
-                    .help(player == 0 ? "See what the game gets from Player 1: the keyboard, the mouse and any connected controller" : "See what the game gets from Player \(player + 1)'s controller")
-                Text("Preset:")
-                Menu(activePreset) {
-                    ForEach(presets.indices, id: \.self) { i in
-                        Toggle(presets[i], isOn: Binding(get: { map.isPreset(i, view, player) }, set: { _ in stop(); map.apply(preset: i, view, player); save("\(presets[i]) \(view == .keyboard ? "keyboard" : "controller") layout.") }))
-                    }
-                    Divider()
-                    Button("Save as Preset…") { savePreset() }
-                    Button("Show Presets Folder") {
-                        try? FileManager.default.createDirectory(at: KeyMap.presetsFolder, withIntermediateDirectories: true)
-                        NSWorkspace.shared.open(KeyMap.presetsFolder)
-                    }
-                }
-                .fixedSize()
-            }
-            .padding(.horizontal, 20).padding(.top, 10)
             ScrollView {   // one scroll; the cards in as many columns as the width takes, each column filled top down
-                let split = KeyMapSheet.columns(size.width, view)
+                let split = KeyMapSheet.columns(width, view)
                 HStack(alignment: .top, spacing: 16) {
                     ForEach(split.indices, id: \.self) { c in
                         VStack(spacing: 16) {
@@ -1100,11 +1136,12 @@ struct KeyMapSheet: View {
                 .frame(maxWidth: .infinity, alignment: .leading).padding(.horizontal, 20).padding(.top, 8)
             HStack {
                 Spacer()
-                Button("Done") { stop(); dismiss() }.keyboardShortcut(.defaultAction).disabled(capturing != nil)
+                Button("Done") { stop(); if let onDone { onDone() } else { dismiss() } }.keyboardShortcut(.defaultAction).disabled(capturing != nil)
             }
             .padding(20)
         }
-        .frame(width: size.width, height: size.height)
+        .frame(minWidth: 460, maxWidth: .infinity, minHeight: 460, maxHeight: .infinity)
+        .onGeometryChange(for: CGFloat.self) { $0.size.width } action: { width = $0 }
         .background(Surface.ground)
         .sheet(isPresented: $testing) { ControllerTestSheet(map: map, player: player) }
         .onAppear { map = KeyMap(saved); presets = KeyMap.presets(view) }

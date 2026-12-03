@@ -1703,12 +1703,23 @@ def check_formats(dirs):
         say(f'[RED] {msg}\npacked as they are (--allow-damaged)')
 
 
-def scan_dump(dump, want=None):   # a dump folder as scan_nsps gives a folder of NSPs, with folders for the packages: (title ID, {'base', 'updates', 'dlc', 'dump': True, 'aoc_base'})
-    try: app, vers, dlc = pack_dump.scan(dump)
+def scan_dump(dump, want=None, package=''):
+    """Select the program of the version to pack; the dump's DLC belongs to the base application."""
+    try:
+        app, vers, dlc = pack_dump.scan(dump)
+        base = pack_dump.base_of(dump)
+        versions = {f'v{v}': src for v, src in vers.items()}
+        if base is not None: versions.setdefault('v0', base)
+        selected = package or max(versions, key=vnum)
+        if selected not in versions: raise BuildError(f'the version to pack (-p / PACKAGE) is not in the folder, which holds {", ".join(sorted(versions, key=vnum))}')
+        pid = pack_dump.version_program_id(versions[selected], app)
+        _, aoc_base = pack_dump.identities(dump, app, vers)
+        if base is not None and pid != app: base = None
+        updates = [(v, src) for v, src in sorted(vers.items())
+                   if not pack_dump.has_code(src) or pack_dump.version_program_id(src, app) == pid]
     except pack_dump.Error as e: raise BuildError(str(e)) from e
-    if want is not None and want != app: raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {app:016X}')
-    _, aoc_base = pack_dump.identities(dump, app, vers)
-    return app, {'base': pack_dump.base_of(dump), 'updates': sorted(vers.items()), 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
+    if want is not None and want not in (app, pid): raise BuildError(f'no game {want:016X} (--title-id / TITLE_ID) in {dump}, which holds {pid:016X}')
+    return pid, {'base': base, 'updates': updates, 'dlc': [(tid, None, roms) for tid, roms in dlc.items()], 'dump': True, 'aoc_base': aoc_base}
 
 
 def extract_dump(ex, name, src, app, total=None):   # one version of a dump folder (src: base/ or updates/<version>/) into the layout extract makes; the code modules and the image are kept while unchanged
@@ -4107,7 +4118,7 @@ def _main(args, cleanup):
                     + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(fam['nup'].siblings.items())) + f' go beside its own ({pack_nup.PROGRAMS}/), --program picks another')
         if fam['base'] is None: say(pack_nup.NO_BASE)
     elif dump:
-        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None)
+        app, fam = scan_dump(nsp_dir, int(want, 16) if want else None, args.package or PACKAGE)
         say(f'a dump folder: {app:016X}, {len(fam["updates"])} update(s), {len(fam["dlc"])} DLC')
     elif existing:
         app, fam = scan_existing_build(nsp_dir, int(want, 16) if want else None)

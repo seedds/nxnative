@@ -31,6 +31,14 @@ def program_id(npdm):   # the ACI0 program ID of main.npdm
     try: return _npdm.program_id(npdm.read_bytes())
     except _npdm.Error as e: raise Error(f'{npdm}: {e}') from None
 
+def version_program_id(src, app):
+    """A whole update can target the Ounce counterpart of the base program."""
+    if not has_code(src): raise Error(f'{src}: no exefs/main.npdm')
+    pid = program_id(src / 'exefs/main.npdm')
+    if pid == app or (app >> 56 == 1 and pid == app + (3 << 56)):
+        return pid
+    raise Error(f'{src}: program ID {pid:016X}, the base is {app:016X}')
+
 
 def clone(src, dst):   # an APFS clone on the same volume, else a copy
     if subprocess.run(['cp', '-c', src, dst], capture_output=True).returncode != 0: shutil.copy2(src, dst)
@@ -177,11 +185,12 @@ def main():
         if not ver and not base: raise Error(f'{dump}: no base game (base/), only updates {", ".join(map(str, sorted(vers)))}')
         src = vers[ver] if ver else base
         _, aoc_base = identities(dump, app, vers)
-        work = (a.work_dir or dump / f'{app:016X}_build').resolve()
+        pid = version_program_id(src, app)
+        work = (a.work_dir or dump / f'{pid:016X}_build').resolve()
         out = work / 'extract' / f'v{ver}'
-        print(f'{app:016X} version {ver}: {src}', flush=True)
+        print(f'{pid:016X} version {ver}: {src}', flush=True)
         say = lambda s: print(s, flush=True)
-        pack_version(src, app, out, say)
+        pack_version(src, pid, out, say)
         pack_dlc(app, dlc, work / 'aoc', say, aoc_base=aoc_base)
     except Error as e: sys.exit(f'[RED] {e}')
     print(f'done: {out}' + (f', {len(dlc)} DLC in {work / "aoc"}' if dlc else ''))

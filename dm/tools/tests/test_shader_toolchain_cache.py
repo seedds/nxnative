@@ -510,6 +510,33 @@ class StageKeyHost(unittest.TestCase):
         self.assertNotEqual(fp('arm64-apple-darwin27.0.0'), fp('arm64-apple-darwin25.6.0'))
 
 
+class RegressToolchainHost(unittest.TestCase):
+    """regress.py's toolchain_fp (in every chain key of a regression run) takes the Metal compiler's text as compiler_id does: the Air and the iMac on another macOS, or a remount,
+    share their chain builds; another Metal, SDK build or spirv-cross does not, and another tool's text stays whole"""
+    @classmethod
+    def setUpClass(cls):
+        spec = importlib.util.spec_from_file_location('regress_toolchain_host', REPO / 'scripts/regress.py')
+        assert spec and spec.loader
+        cls.regress = importlib.util.module_from_spec(spec); spec.loader.exec_module(cls.regress)
+
+    def fp(self, spirv='spirv-cross version 2024-01\n', sdk_build='26B118\n', **kw):
+        def sh(cmd, **_):
+            return subprocess.CompletedProcess(cmd, 0, metal_version(**kw) if 'metal' in cmd else spirv if cmd[0] == 'spirv-cross' else sdk_build, '')
+        with mock.patch.object(self.regress, 'sh', side_effect=sh):
+            return self.regress.toolchain_fp()
+
+    def test_host_lines_do_not_change_the_fingerprint(self):   # the iMac (macOS 26.6, its kit's toolchain) against the Air (macOS 27.0, the cryptex mount)
+        self.assertEqual(self.fp(), self.fp(target='air64-apple-darwin25.6.0', installed='/Users/someone/kit/toolchain/Metal.xctoolchain/usr/metal/current/bin'))
+
+    def test_another_toolchain_changes_the_fingerprint(self):
+        base = self.fp()
+        for kw in ({'version': '32023.930 (metalfe-32023.930.1)'}, {'sdk_build': '26C55\n'}, {'spirv': 'spirv-cross version 2025-02\n'}):
+            with self.subTest(**kw): self.assertNotEqual(base, self.fp(**kw))
+
+    def test_other_tools_keep_their_target_line(self):   # only the Metal compiler's text drops host lines
+        self.assertNotEqual(self.fp(spirv='spirv-cross\nTarget: a\n'), self.fp(spirv='spirv-cross\nTarget: b\n'))
+
+
 class MetalPrefill(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(); self.addCleanup(self.tmp.cleanup)

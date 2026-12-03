@@ -3515,7 +3515,7 @@ static void fstep_tick(const win_t *o, int c) {
     static uint64_t screen_since = 1;
     if (settled) screen_since = o->presents;
     int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
-    if (dm_fps_variable) {
+    if (dm_fps_variable && dm_fps_state) {   // loader.c sets dm_fps_variable only with a state page; the check keeps that visible here
         int movie = __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED);
         static double remainder;
         int elapsed = c == 60 && !fixed && !movie && !dm_detclock_enabled();

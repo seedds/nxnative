@@ -1252,6 +1252,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     @try {
         // The TV scene moves the same game view into its own view hierarchy.
         [tv addSubview:game]; [root.view setNeedsLayout]; [root.view layoutIfNeeded];
+        // setUp's controller reset reaches the pad asynchronously; the Simulator may start with a Mac controller.
+        [self waitForView:menu hidden:NO];
         XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu, @"A touch-only player still has the menu on TV");
         [self setHarnessControllers:@[controller] notification:GCControllerDidConnectNotification];
         [self waitForView:menu hidden:YES];

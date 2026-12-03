@@ -93,6 +93,7 @@ tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work fol
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
 tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
+dmsh_mtlcache = load_module('dmsh_mtlcache', REPO / 'dm/gfx/tools/dmsh_mtlcache.py')   # drop_host_lines: the Metal compiler's version text without the build Mac's lines (toolchain_fp)
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
@@ -451,11 +452,12 @@ def dotnet_env(env):   # for a revision before GitHub issue #1853, whose transla
 def toolchain_fp():
     out = []
     for cmd in (['spirv-cross', '--version'], ['xcrun', '-sdk', 'macosx', 'metal', '--version'], ['xcrun', '-sdk', 'macosx', '--show-sdk-build-version']):
-        try: r = sh(cmd); out.append(r.stdout + r.stderr)
-        except FileNotFoundError: out.append('missing')   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
-    # metal --version ends with InstalledDir:, the Metal toolchain's mount point (Xcode 26 and later: a cryptex under /private/var/run/com.apple.security.cryptexd/mnt/, named
-    # with a random suffix at each boot); the version, build and target lines name the compiler, so the chain keys stay the same across reboots (dmsh_mtlcache.compiler_id does the same)
-    return hashlib.sha256('\0'.join(re.sub(r'(?m)^InstalledDir:.*\n?', '', o) for o in out).encode()).hexdigest()
+        try: r = sh(cmd); o = r.stdout + r.stderr
+        except FileNotFoundError: o = 'missing'   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
+        # the Metal compiler's text without its InstalledDir (the toolchain's mount, a cryptex renamed at each boot) and Target (the build Mac's macOS) lines, as the compile cache keys
+        # it (dmsh_mtlcache.drop_host_lines): the chain keys stay the same across reboots and between Macs on different macOS with the same Metal and SDK; another tool's text stays whole
+        out.append(dmsh_mtlcache.drop_host_lines(o) if 'metal' in cmd else o)
+    return hashlib.sha256('\0'.join(out).encode()).hexdigest()
 
 
 def gl_fixed_mode(g):

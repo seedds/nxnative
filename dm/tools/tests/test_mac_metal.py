@@ -19,11 +19,11 @@ class MacMetal(unittest.TestCase):
             f'-mmacosx-version-min={mac_min.group(1)}', '-fpreserve-invariance', '-fwrapv', '-fmetal-math-mode=relaxed',
         ])
 
-    def test_build_uses_it(self):   # dmsh_build.py has no copy: its record names this command, and its direct run drops the xcrun prefix (the first four words)
+    def test_build_uses_it(self):   # dmsh_build.py has no copy: its record names this command, and its direct run drops the xcrun prefix and passes -isysroot
         src = (REPO / 'dm/gfx/tools/dmsh_build.py').read_text()
         self.assertNotRegex(src, r'(?m)^MAC_METAL\s*=')
         self.assertIn("MAC_RECORD = ' '.join(dmsh_chain.MAC_METAL)", src)
-        self.assertIn('*dmsh_chain.MAC_METAL[4:]]', src)
+        self.assertIn("'-isysroot', xcrun_out('--show-sdk-path'), *dmsh_chain.MAC_METAL[4:]]", src)
         self.assertEqual(dmsh_chain.MAC_METAL[:4], ['xcrun', '-sdk', 'macosx', 'metal'])
 
     def test_the_inventory_imports_without_min_os_mk(self):   # pr_areas.py and the tests need FILES only: an import reads nothing; the flags read min_os.mk when used

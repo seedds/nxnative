@@ -47,7 +47,6 @@ KNOWN = {
     'fdiv_rn': 'FCHK (0x302) is not implemented; its slow path calls the CUDA driver',
     'dadd': 'DADD (0x229) is not implemented', 'dmul': 'DMUL (0x228) is not implemented',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
-    'imma_16832_s8': 'IMMA is not implemented',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
 }
@@ -98,6 +97,7 @@ def load_fixture():
     doc['ops'].extend(i2i_cases(doc['ops']))
     doc['ops'].extend(plop3_sign_cases(doc['ops']))
     doc['ops'].extend(hmnmx2_bf16_nan_cases(doc['ops']))
+    doc['ops'].extend(imma_cases(doc['ops']))
     return doc
 
 
@@ -973,6 +973,118 @@ def hmnmx2_bf16_nan_cases(ops):
                cases=len(bf16_rows), rows_in=bf16_rows,
                rows_gpu=[[pack_minmax(a, imm, is_min=True, nan_wins=False, bf16=True)] for a, _ in bf16_rows],
                exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 immediate contract')
+
+
+def imma_cases(ops):
+    """Exercise 8-bit IMMA (0x237) across shapes (m16n8k32, m16n8k16, m8n8k16), signedness pairs (S8/U8),
+    saturation (.SAT) wrap/clamp boundaries, Rc = RZ, and Rd = RZ against the PTX fragment-layout reference."""
+    import random
+    template = next(op for op in ops if op['name'] == 'imma_16832_s8')
+    ((offset, base_lo, base_hi),) = [
+        (i * 16, lo, hi) for i, (lo, hi) in enumerate(struct.iter_unpack('<QQ', template['program']))
+        if lo & 0xfff == 0x237
+    ]
+
+    # Two warps (64 lanes): warp 0 uses deterministic extreme bytes & saturation-boundary accumulators;
+    # warp 1 uses seeded pseudo-random bytes & mixed boundary/random accumulators.
+    rng = random.Random(2056)
+    byte_pool = (0x00, 0x01, 0x02, 0x7e, 0x7f, 0x80, 0x81, 0xfe, 0xff)
+    acc_edges = (0x7fffffff, 0x7ffff000, 0x7ffe0000, 0x80000000, 0x80001000, 0x80020000, 0x00000000, 0xffffffff)
+    def pack_bytes(lane, seed):
+        return sum(byte_pool[(seed + lane * 3 + i * 5) % len(byte_pool)] << (8 * i) for i in range(4))
+
+    rows = []
+    for warp in range(2):
+        for lane in range(32):
+            if warp == 0:
+                a_words = [pack_bytes(lane, r * 7 + 1) for r in range(4)]
+                b_words = [pack_bytes(lane, r * 11 + 3) for r in range(2)]
+                c_words = [acc_edges[(lane + i * 3) % len(acc_edges)] for i in range(4)]
+            else:
+                a_words = [rng.getrandbits(32) for _ in range(4)]
+                b_words = [rng.getrandbits(32) for _ in range(2)]
+                c_words = [
+                    rng.choice((0x7fffffff - rng.randrange(0x40000), 0x80000000 + rng.randrange(0x40000), rng.getrandbits(32)))
+                    for _ in range(4)
+                ]
+            rows.append(a_words + b_words + c_words)
+
+    def unpack_bytes(word, signed):
+        return struct.unpack('<4b' if signed else '<4B', struct.pack('<I', word))
+
+    def expected_rows(size, a_signed, b_signed, sat, *, rc_rz=False, rd_rz=False):
+        rows_cnt = 1 if size == 0 else 2
+        chunks = 2 if size == 5 else 1
+        k_dim = chunks * 16
+        out = []
+        for w in range(0, len(rows), 32):
+            warp_in = rows[w:w + 32]
+            mat_a = [[0] * k_dim for _ in range(rows_cnt * 8)]
+            mat_b = [[0] * 8 for _ in range(k_dim)]
+            for lane, row in enumerate(warp_in):
+                g, t = lane >> 2, lane & 3
+                for chunk in range(chunks):
+                    for r in range(rows_cnt):
+                        vals = unpack_bytes(row[chunk * rows_cnt + r], a_signed)
+                        for i in range(4):
+                            mat_a[g + 8 * r][chunk * 16 + 4 * t + i] = vals[i]
+                    bvals = unpack_bytes(row[4 + chunk], b_signed)
+                    for i in range(4):
+                        mat_b[chunk * 16 + 4 * t + i][g] = bvals[i]
+            for lane, row in enumerate(warp_in):
+                if rd_rz:
+                    out.append(list(row[0:4]))
+                    continue
+                g, t = lane >> 2, lane & 3
+                d_words = list(row[0:4])   # untouched registers (e.g. R10..R11 for m8n8k16) retain their prior values
+                for idx in range(rows_cnt * 2):
+                    r_idx = g + 8 * (idx >> 1)
+                    c_idx = 2 * t + (idx & 1)
+                    dot = sum(mat_a[r_idx][kk] * mat_b[kk][c_idx] for kk in range(k_dim))
+                    acc = 0 if rc_rz else struct.unpack('<i', struct.pack('<I', row[6 + idx]))[0]
+                    total = acc + dot
+                    if sat:
+                        total = max(-0x80000000, min(0x7fffffff, total))
+                    d_words[idx] = total & 0xffffffff
+                out.append(d_words)
+        return out
+
+    def patch_imma(size, a_signed, b_signed, sat, *, rc_rz=False, rd_rz=False):
+        program = bytearray(template['program'])
+        lo, hi = base_lo, base_hi
+        if rd_rz:
+            lo = (lo & ~(0xff << 16)) | (255 << 16)
+        if rc_rz:
+            hi = (hi & ~0xff) | 255
+        # Clear size (75, 85..86), signedness (76, 78), and sat (82), then set requested fields.
+        clear_mask = (1 << (75 - 64)) | (1 << (76 - 64)) | (1 << (78 - 64)) | (1 << (82 - 64)) | (3 << (85 - 64))
+        set_bits = (((size & 1) << (75 - 64))
+                    | ((size >> 1) << (85 - 64))
+                    | (int(a_signed) << (76 - 64))
+                    | (int(b_signed) << (78 - 64))
+                    | (int(sat) << (82 - 64)))
+        hi = (hi & ~clear_mask) | set_bits
+        struct.pack_into('<QQ', program, offset, lo, hi)
+        return bytes(program)
+
+    def case(suffix, size, a_signed, b_signed, sat, *, rc_rz=False, rd_rz=False):
+        return dict(template, name='imma_' + suffix, program=patch_imma(size, a_signed, b_signed, sat, rc_rz=rc_rz, rd_rz=rd_rz),
+                    cases=len(rows), rows_in=rows,
+                    rows_gpu=expected_rows(size, a_signed, b_signed, sat, rc_rz=rc_rz, rd_rz=rd_rz),
+                    exact_bits=True, derived_from=template['name'], oracle='synthetic IMMA contract')
+
+    yield case('16832_u8_u8', 5, False, False, False)
+    yield case('16832_s8_u8', 5, True, False, False)
+    yield case('16832_u8_s8', 5, False, True, False)
+    yield case('16832_s8_sat', 5, True, True, True)
+    yield case('16832_u8_u8_sat', 5, False, False, True)
+    yield case('16832_rc_rz_sat', 5, True, True, True, rc_rz=True)
+    yield case('16832_rd_rz', 5, True, True, False, rd_rz=True)
+    yield case('16816_s8_s8', 4, True, True, False)
+    yield case('16816_u8_u8', 4, False, False, False)
+    yield case('16816_s8_u8_sat', 4, True, False, True)
+    yield case('8816_s8_s8', 0, True, True, False)
+    yield case('8816_u8_s8_sat', 0, False, True, True)
 
 
 def chain_rewrites():

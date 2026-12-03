@@ -7,10 +7,10 @@ using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
 namespace Ryujinx.Graphics.Shader.Instructions
 {
-    // Ampere warp-cooperative matrix instructions (HMMA, LDSM, MOVM) and packed-half compares, translated per thread. A matrix fragment is spread over the warp's 32
-    // lanes in NVIDIA's documented layouts (PTX mma.m16n8k16 / ldmatrix / movmatrix): lane L holds rows L / 4 (and L / 4 + 8) at columns 2 (L % 4) and + 1. Each lane
+    // Ampere warp-cooperative matrix instructions (HMMA, IMMA, LDSM, MOVM) and packed-half compares, translated per thread. A matrix fragment is spread over the warp's 32
+    // lanes in NVIDIA's documented layouts (PTX mma.m16n8k16 / mma.m16n8k32 / ldmatrix / movmatrix): lane L holds rows L / 4 (and L / 4 + 8) at columns 2 (L % 4) and + 1. Each lane
     // gathers what it needs from the lanes that hold it with subgroup shuffles (Metal SIMD-groups are 32 wide, as the warp), and computes its own part. Field
-    // positions: Mesa NAK sm70_encode.rs (OpHmma, OpLdsm, OpMovm, OpHSetP2, OpHSet2, OpHMnMx2).
+    // positions: Mesa NAK sm70_encode.rs (OpHmma, OpImma, OpLdsm, OpMovm, OpHSetP2, OpHSet2, OpHMnMx2).
     static partial class InstEmit
     {
         public static void RegisterAmpereTensor(AmpereRegistrar x)
@@ -18,6 +18,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             const InstProps N = InstProps.None;
 
             x(0x23c, InstName.Hfma2, AHmma, N);
+            x(0x237, InstName.Imad, AImma, N);
             x(0x83b, InstName.Lds, ALdsm, N);
             x(0x23a, InstName.Mov, AMovm, N);
             x(0x3a1, InstName.Vote, AMatch, N);
@@ -245,6 +246,128 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 {
                     context.Copy(Register(x.Rd + row, RegisterType.Gpr), context.PackHalf2x16(acc[row * 2], acc[row * 2 + 1]));
                 }
+            }
+        }
+
+        // nxnative: IMMA.16832 / .16816 / .8816 Rd, Ra.ROW, Rb.COL, Rc (opcode 0x237, PTX mma.sync with 8-bit integer sources and 32-bit accumulator):
+        // D = A * B + C in 32-bit integers, wrapping or saturating (.SAT).
+        // Encoding (Mesa NAK sm70_encode.rs OpImma and CuAssembler sm_75/sm_80/sm_86):
+        //   size = bit 75 | (bits 85..86 << 1): 0 = m8n8k16, 4 = m16n8k16, 5 = m16n8k32 (2 m8n8k32 and 6 m16n8k64 are 4-bit only);
+        //   bit 72 = sparse (.SP, metadata in 40..63), bit 73 = A.COL, bit 74 = B.COL (must be 1), bit 76 = A signed, bit 78 = B signed,
+        //   bit 82 = .SAT, bits 83..84 = 4-bit A / B sources. Fail closed on sparse, 4-bit, non-ROW/COL layouts, and nonzero reserved fields.
+        // Fragment layout (lane L, g = L / 4, t = L % 4): each A register packs 4 bytes along k (4t..4t+3, + 16 in chunk 1; odd registers hold row g + 8
+        // for m16); each B register packs 4 bytes of column g along k; C / D hold (row g, then g + 8 for m16) x (col 2t, 2t + 1). The dot product of at
+        // most 32 products of 8-bit integers lies in [-1,044,480, +2,080,800], so it never overflows int32; only adding C can wrap (or clamp with .SAT).
+        public static void AImma(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            int size = x.Bits(75, 76) | (x.Bits(85, 87) << 1);
+
+            if ((size != 0 && size != 4 && size != 5) || x.Bit(83) || x.Bit(84))
+            {
+                throw AFail(context, $"IMMA size {size} 4-bit sources {x.Bits(83, 85)}");
+            }
+
+            if (x.Bits(40, 64) != 0 || x.Bit(72) || x.Bit(73) || !x.Bit(74) || x.Bit(77) || x.Bits(79, 82) != 0 || x.Bits(87, 92) != 0)
+            {
+                throw AFail(context, $"IMMA with fields 40..63 = 0x{x.Bits(40, 64):x}, 72..74 = {x.Bits(72, 75)}, 77 = {(x.Bit(77) ? 1 : 0)}, 79..81 = {x.Bits(79, 82)}, 87..91 = 0x{x.Bits(87, 92):x}");
+            }
+
+            if (x.Rd >= RegisterConsts.RegisterZeroIndex)
+            {
+                return;
+            }
+
+            bool aSigned = x.Bit(76), bSigned = x.Bit(78), sat = x.Bit(82);
+            int rows = size == 0 ? 1 : 2;
+            int chunks = size == 5 ? 2 : 1;
+            int k = chunks * 16;
+
+            Operand lane = ALaneId(context);
+            Operand gBase = context.BitwiseAnd(lane, Const(~3));
+            Operand colBase = context.ShiftLeft(context.BitwiseAnd(lane, Const(3)), Const(3));   // 4 * (2 * t) = 8 * t
+
+            Operand Byte(Operand word, int i, bool signed) => signed ? context.BitfieldExtractS32(word, Const(8 * i), Const(8))
+                                                                     : context.BitfieldExtractU32(word, Const(8 * i), Const(8));
+
+            // A rows g (and g + 8), k = 0..k-1: lanes 4g + j hold k = 4j..4j+3 (+ 16 for chunk 1).
+            Operand[,] a = new Operand[rows, k];
+
+            for (int j = 0; j < 4; j++)
+            {
+                Operand src = context.BitwiseOr(gBase, Const(j));
+
+                for (int chunk = 0; chunk < chunks; chunk++)
+                {
+                    for (int row = 0; row < rows; row++)
+                    {
+                        Operand v = context.Shuffle(AGpr(x.Ra + chunk * rows + row), src);
+
+                        for (int i = 0; i < 4; i++)
+                        {
+                            a[row, chunk * 16 + 4 * j + i] = Byte(v, i, aSigned);
+                        }
+                    }
+                }
+            }
+
+            // B columns 2t and 2t + 1, k = 0..k-1: lanes 4*(2t + c) + j = 8t + 4c + j hold k = 4j..4j+3 (+ 16 for chunk 1).
+            Operand[,] b = new Operand[2, k];
+
+            for (int c = 0; c < 2; c++)
+            {
+                for (int j = 0; j < 4; j++)
+                {
+                    Operand src = context.BitwiseOr(colBase, Const(4 * c + j));
+
+                    for (int chunk = 0; chunk < chunks; chunk++)
+                    {
+                        Operand v = context.Shuffle(AGpr(x.Rb + chunk), src);
+
+                        for (int i = 0; i < 4; i++)
+                        {
+                            b[c, chunk * 16 + 4 * j + i] = Byte(v, i, bSigned);
+                        }
+                    }
+                }
+            }
+
+            Operand[] res = new Operand[rows * 2];
+
+            for (int i = 0; i < res.Length; i++)
+            {
+                int row = i >> 1, c = i & 1;
+                Operand sum = context.IMultiply(a[row, 0], b[c, 0]);
+
+                for (int kk = 1; kk < k; kk++)
+                {
+                    sum = context.IAdd(sum, context.IMultiply(a[row, kk], b[c, kk]));
+                }
+
+                if (x.Rc + i >= RegisterConsts.RegisterZeroIndex)
+                {
+                    res[i] = sum;
+                }
+                else
+                {
+                    Operand acc = Register(x.Rc + i, RegisterType.Gpr);
+                    Operand d = context.IAdd(acc, sum);
+
+                    if (sat)
+                    {
+                        // Signed 32-bit overflow occurs iff acc and sum share a sign that differs from d's.
+                        Operand over = context.ICompareLess(context.BitwiseAnd(context.BitwiseNot(context.BitwiseExclusiveOr(acc, sum)), context.BitwiseExclusiveOr(acc, d)), Const(0));
+                        Operand clamp = context.ConditionalSelect(context.ICompareLess(acc, Const(0)), Const(int.MinValue), Const(int.MaxValue));
+                        d = context.ConditionalSelect(over, clamp, d);
+                    }
+
+                    res[i] = d;
+                }
+            }
+
+            for (int i = 0; i < res.Length && x.Rd + i < RegisterConsts.RegisterZeroIndex; i++)
+            {
+                context.Copy(Register(x.Rd + i, RegisterType.Gpr), res[i]);
             }
         }
 

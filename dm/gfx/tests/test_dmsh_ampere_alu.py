@@ -621,6 +621,54 @@ class Hmnmx2Modifiers(Alu):
         self.assertNotIn('32767', msl)
 
 
+class Imma(Alu):
+    """IMMA (0x237): rejects unsupported shapes, 4-bit sources, sparse/layout/reserved fields (even with Rd = RZ), and non-register forms."""
+    # IMMA.16832.S8.S8 R6, R8.ROW, R12.COL, R16
+    BASE_HI = 0x000fe20000405c10
+    BASE_LO = 0x0000000c08067237
+
+    def test_unsupported_shapes_and_4bit_sources_are_rejected(self):
+        cases = []
+        for size in (1, 2, 3, 6, 7):
+            hi = (self.BASE_HI & ~((1 << (75 - 64)) | (3 << (85 - 64)))) | ((size & 1) << (75 - 64)) | ((size >> 1) << (85 - 64))
+            cases.append((f'size_{size}', (hi, self.BASE_LO)))
+        cases.append(('a_4bit', (self.BASE_HI | (1 << (83 - 64)), self.BASE_LO)))
+        cases.append(('b_4bit', (self.BASE_HI | (1 << (84 - 64)), self.BASE_LO)))
+        for name, op in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(8, 9, 10, 11, 12, 13, 16, 17, 18, 19))
+                self.assertIn('IMMA size', str(ctx.exception))
+
+    def test_unverified_fields_are_rejected(self):
+        cases = (
+            ('bits_40_63', (self.BASE_HI, self.BASE_LO | (0x08 << 40))),
+            ('sparse_bit_72', (self.BASE_HI | (1 << (72 - 64)), self.BASE_LO)),
+            ('a_col_bit_73', (self.BASE_HI | (1 << (73 - 64)), self.BASE_LO)),
+            ('b_row_bit_74_clear', (self.BASE_HI & ~(1 << (74 - 64)), self.BASE_LO)),
+            ('bit_77', (self.BASE_HI | (1 << (77 - 64)), self.BASE_LO)),
+            ('bit_79', (self.BASE_HI | (1 << (79 - 64)), self.BASE_LO)),
+            ('bit_80', (self.BASE_HI | (1 << (80 - 64)), self.BASE_LO)),
+            ('bit_81', (self.BASE_HI | (1 << (81 - 64)), self.BASE_LO)),
+            ('bit_87', (self.BASE_HI | (1 << (87 - 64)), self.BASE_LO)),
+            ('bit_91', (self.BASE_HI | (1 << (91 - 64)), self.BASE_LO)),
+            ('rd_rz_with_sparse', (self.BASE_HI | (1 << (72 - 64)), (self.BASE_LO & ~(0xff << 16)) | (255 << 16))),
+        )
+        for name, op in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(8, 9, 10, 11, 12, 13, 16, 17, 18, 19))
+                self.assertIn('IMMA with fields', str(ctx.exception))
+
+    def test_non_register_forms_are_rejected(self):
+        for form in (0, 2, 3, 4, 5, 6, 7):
+            with self.subTest(form=form):
+                lo = (self.BASE_LO & ~(7 << 9)) | (form << 9)
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept((self.BASE_HI, lo), srcs=(8, 9, 10, 11, 12, 13, 16, 17, 18, 19))
+                self.assertIn('is not implemented', str(ctx.exception))
+
+
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
     (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ

@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A whole Switch 2 update in a Switch 1 dump
+
+- **Symptom:** packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`.
+- **Cause:** the packer used the base program's identity for the update. The complete update declares its Switch 2 counterpart in its own `main.npdm`, while the add-on content belongs to the base application.
+- **Fix:** `scan_dump` and `pack_dump.py` select the program declared by the requested version. A whole update may change the leading platform byte from `01` to `04` with the rest of the ID equal. Profile selection and shader inputs follow that program, and the DLC indices still use the base application's add-on content ID. Selecting `-p v0` keeps the base program.
+- **Found on:** [Red Dead Redemption: Nintendo Switch 2 Edition](../../dm/games/040000B0196AA000/README.md). The dump built with the complete update and one DLC image. `test_nsp_dump.py` covers both version selections, DLC ownership and rejection of an unrelated program ID.
+
 ### An iOS build stops when the profile has no prewarm seed list
 
 - **Symptom:** after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build.

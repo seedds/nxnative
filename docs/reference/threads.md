@@ -4,6 +4,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 
 ## Thread creation and cores
 
+### Application core masks on Switch 2
+
+- **Symptom:** `SaveDataManager` spins at `main+0xda20` and the startup watchdog fires before the game presents a frame.
+- **Cause:** the game intersects its thread affinity with `nn::os::GetThreadAvailableCoreMask()` before choosing a core. The SDK reads `GetInfo(CoreMask)` and the host supplied `0x7`, leaving the intersection empty. The Switch 2 executable's NPDM allows cores 0–5.
+- **Fix:** `hle_svc.c` reports `0x3f` for applications using the Switch 2 SDK and `0x7` for applications using the Switch SDK. The SDK choice follows its build spec through `dm_sdk_ounce()`.
+- **Check:** the memory SVC fixtures exercise both SDK answers. The same Mac build advanced from the startup stall to the language selection after changing this response.
+- **Found on:** [Red Dead Redemption: Nintendo Switch 2 Edition](../../dm/games/040000B0196AA000/README.md).
+
 ### Concurrent first use of scheduler settings
 
 - **Symptom:** TSan reports races when guest threads first yield, sleep briefly, or enter rewritten spin waits together; a concurrent caller could also see `DM_YIELD_BACKOFF`'s default cap before its configured cap and start threshold were parsed.

@@ -4,6 +4,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Packing
 
+- packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`. → [A whole Switch 2 update in a Switch 1 dump](../reference/packing.md#a-whole-switch-2-update-in-a-switch-1-dump)
 - after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build. → [An iOS build stops when the profile has no prewarm seed list](../reference/packing.md#an-ios-build-stops-when-the-profile-has-no-prewarm-seed-list)
 - `nx_extract --aoc` aborts with an unhandled `ResultFsOutOfRange (2002-3005)` when a package's file table declares bytes that are not present. → [PFS0 files extend beyond a truncated package](../reference/packing.md#pfs0-files-extend-beyond-a-truncated-package)
 - `nx_extract --aoc --romfs-image` stops with `ResultFsInvalidCharacter (2002-6004)` after selecting the add-on's data NCA. → [DLC extraction rejects an archived filename](../reference/packing.md#dlc-extraction-rejects-an-archived-filename)
@@ -311,6 +312,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Threads
 
+- `SaveDataManager` spins at `main+0xda20` and the startup watchdog fires before the game presents a frame. → [Application core masks on Switch 2](../reference/threads.md#application-core-masks-on-switch-2)
 - TSan reports races when guest threads first yield, sleep briefly, or enter rewritten spin waits together; a concurrent caller could also see `DM_YIELD_BACKOFF`'s default cap before its configured cap and start threshold were parsed. → [Concurrent first use of scheduler settings](../reference/threads.md#concurrent-first-use-of-scheduler-settings)
 - a malformed `DM_YIELD_BACKOFF` value can overflow signed multiplication (UBSan abort), silently disable back-off, or classify long positive `SleepThread` calls as polling waits; a valid cap of 1 s or longer passes `tv_nsec >= 1,000,000,000` to `nanosleep` (`EINVAL`), leaving a busy loop instead of sleeping. → [Validating yield back-off durations](../reference/threads.md#validating-yield-back-off-durations)
 - TSan reports `thread_main` writing `host_work` while `thr_runnable` reads it during a same-core yield (`t_notify_sched`, issue #411). → [Publishing a new thread's scheduler fields](../reference/threads.md#publishing-a-new-threads-scheduler-fields)

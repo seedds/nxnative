@@ -9,6 +9,7 @@
 #   sub sp, sp, xN      → xN rounded up to 16 first (Apple's kernel faults on a misaligned sp, Horizon does not; site_sp_align)
 #   sub sp, sp, #imm … add sp, sp, #imm with imm not a multiple of 16 → both rounded up to 16, when nothing between them reaches past the frame (odd_sp_frames)
 #   ldxr* / ldxp → ldaxr* / ldaxp, stxr* / stxp → stlxr* / stlxp: every exclusive access gets acquire or release ordering (exclusive_order_sites; the games ran on the Switch's Cortex-A57 without it, Apple cores need it)
+#   ldaxr*; str/stur [sp|x29,#imm]; stlxr*; cbnz → swpal*; str/stur; mov Ws,wzr; nop: removes compiler stack spills from atomic-exchange loops (exclusive_swap_spill_sites; a spill in the same 64-byte ERG clears Apple Silicon's exclusive monitor)
 #   the completer of Trinity's per-frame rendezvous: dmb ish between its flag store and its load of the state word (trinity_completer_sites; exactly one such function in a module, or no change)
 #   spin wait loops     → a copy whose back-edges pass a spin gate (the host yields there; a busy poll costs nothing on the Switch, see "Spin waits")
 #   Registered cuts (CUTS of the patch files, restricted by NSO build ID, see "Registered patches"): before rewriting, the original bytes are asserted one by one and any mismatch aborts; results are listed in <name>.cuts.tsv
@@ -903,6 +904,51 @@ ORDERED = set(exclusive_order_sites(IMG, CODE_RANGES))   # changed_runs leaves t
 for o in ORDERED:
     struct.pack_into('<I', IMG, o, struct.unpack_from('<I', IMG, o)[0] | 0x8000)   # ldxr → ldaxr, stxr → stlxr, ldxp → ldaxp, stxp → stlxp
 if ORDERED: stats['exclusive_ordered'] = len(ORDERED)
+def exclusive_swap_spill_sites(img, ranges):
+    """(offset, swpal, store, mov_zero) of 4-instruction atomic-exchange loops with a frame-local stack spill between ldaxr* and stlxr*:
+      L: ldaxr[b|h] Rt, [Rn]
+         str/stur   Rt, [sp|x29, #imm]   (non-writeback spill of Rt)
+         stlxr[b|h] Ws, Rv, [Rn]         (same width and Rn)
+         cbnz       Ws/Xs, L
+    Armv8 forbids stores between Load-Exclusive and Store-Exclusive (B2.9.5). On Apple Silicon the exclusive reservation granule is 64 bytes: when [Rn] is a stack-local
+    atomic and the spill slot lies in the same 64-byte line, the spill clears the local monitor and stlxr fails forever (Pokémon Legends: Arceus 1.1.1 main+0x1e916b8,
+    sp+0xa0 vs sp+0xc8, permanent stall after the Arceus dialogue on iOS where sp % 64 == 0x30). Lowered in place to ARMv8.1-A LSE (swpal[b|h]; <spill>; mov Ws, wzr; nop).
+    Candidates whose interior words (+4, +8, +12) are targeted by a direct branch in ranges are left alone."""
+    cands = []
+    for s, e in ranges:
+        for m in re.finditer(rb'[\x08\x48\x88\xC8]', img[s:e]):
+            o = s + m.start() - 3
+            if o & 3 or o < s or o + 16 > e: continue
+            w0, w1, w2, w3 = struct.unpack_from('<4I', img, o)
+            if w0 & 0x3FFFFC00 != 0x085FFC00: continue                                     # ldaxr[b|h] Rt, [Rn]
+            sz, rn, rt = w0 >> 30 & 3, w0 >> 5 & 31, w0 & 31
+            if rt == 31 or rt == rn: continue
+            if w1 & 0x3FC00000 != 0x39000000 and w1 & 0x3FE00C00 != 0x38000000: continue   # str[b|h] unsigned imm or stur[b|h] unscaled (no writeback)
+            rb = w1 >> 5 & 31
+            if rb not in (29, 31) or (w1 & 31) != rt: continue                             # frame-local spill of Rt through x29 or sp
+            if w2 & 0x3FE0FC00 != 0x0800FC00 or (w2 >> 30 & 3) != sz: continue             # stlxr[b|h] Ws, Rv, [Rn] of the same width
+            ws, rn2, rv = w2 >> 16 & 31, w2 >> 5 & 31, w2 & 31
+            if rn2 != rn or ws == 31 or ws == rn or ws == rv or ws == rb or rv == rt: continue
+            if 18 in (rn, rt, rv, ws): continue                                            # Capstone 5 regs_access omits Rs/Rt on swpal
+            if w3 & 0x7FFFFFFF != (0x35FFFFA0 | ws): continue                              # cbnz Ws/Xs, #-12 (back to L)
+            swpal = sz << 30 | 0x38E08000 | rv << 16 | rn << 5 | rt                        # swpal[b|h] Rv, Rt, [Rn]
+            cands.append((o, swpal, w1, 0x2A1F03E0 | ws))                                  # mov Ws, wzr
+    if not cands: return []
+    mids = {o + k for o, _, _, _ in cands for k in (4, 8, 12)}
+    hit = set()
+    for s, e in ranges:
+        for at in range(s, e, 4):
+            w = struct.unpack_from('<I', img, at)[0]; t = w >> 24
+            if t == 0x54 and not w & 0x10 or t & 0x7E == 0x34: d = (w >> 5) & 0x7FFFF; d -= (d & 0x40000) << 1
+            elif t & 0x7E == 0x36: d = (w >> 5) & 0x3FFF; d -= (d & 0x2000) << 1
+            elif t & 0x7C == 0x14: d = w & 0x3FFFFFF; d -= (d & 0x2000000) << 1
+            else: continue
+            dest = at + 4 * d
+            if dest in mids: hit.add(dest)
+    return [c for c in cands if not any(c[0] + k in hit for k in (4, 8, 12))]
+for o, swpal, st, clr in exclusive_swap_spill_sites(IMG, CODE_RANGES):
+    struct.pack_into('<4I', IMG, o, swpal, st, clr, 0xD503201F)   # swpal[b|h]; <spill>; mov Ws, wzr; nop
+    stat('exclusive_swap_spill')
 def odd_sp_frames(img, ranges, md):
     """(sub offset, add offset, size) of stack frames whose size is not a multiple of 16: sub sp, sp, #imm, then within 64 instructions add sp, sp, #imm with the same imm. Horizon leaves stack
     alignment checking off for user code, Apple's kernel does not, so the first sp-based access in such a frame faults (SIGBUS, addr=0). Civilization VII's main has four hand-written blocks

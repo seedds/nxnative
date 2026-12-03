@@ -395,18 +395,38 @@ namespace Ryujinx.Graphics.Shader.Instructions
             ASet(context, x, res);
         }
 
-        // HMNMX2 Rd, a, b, P: each half's minimum where P (87..90) holds, else maximum
+        // HMNMX2 Rd, a, b, P: each half's minimum where P (87..90) holds, else maximum.
+        // .NAN (81): a NaN in a lane gives canonical NaN (0x7fff) there, not the other operand.
+        // .BF16_V2 (85): bf16 lanes, compared as ordered integers (ABf16MinMax) so Metal cannot flush subnormals or reorder -0 / +0.
         public static void AHmnmx2(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            bool nan = x.Bit(81);
+            bool bf16 = x.Bit(85);
 
-            if (x.Bit(78) || x.Bit(81) || x.Bit(82) || x.Bit(85))
+            if (x.Bit(78) || x.Bit(82))
             {
-                throw AFail(context, "HMNMX2 .F32 / .NAN / .XORSIGN / .BF16");
+                throw AFail(context, "HMNMX2 .F32 / .XORSIGN");
+            }
+
+            if (bf16 && x.Bit(80))
+            {
+                throw AFail(context, "HMNMX2 .BF16 .FTZ");
+            }
+
+            Operand p = APred(context, x, 87, 90);
+
+            if (bf16)
+            {
+                (Operand[] fa, Operand[] fb) = AHalfSecond(context, x, bf16: true);
+                Operand lo = ABf16MinMax(context, fa[0], fb[0], p, nan);
+                Operand hi = ABf16MinMax(context, fa[1], fb[1], p, nan);
+
+                ASet(context, x, context.BitwiseOr(context.ShiftRightU32(lo, Const(16)), context.BitwiseAnd(hi, Const(unchecked((int)0xffff0000)))));
+                return;
             }
 
             (Operand[] a, Operand[] b) = AHalfFtz(context, x, AHalfSecond(context, x));
-            Operand p = APred(context, x, 87, 90);
             Operand[] r = new Operand[2];
 
             for (int i = 0; i < 2; i++)
@@ -414,7 +434,48 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 r[i] = FPMinMax(context, p, a[i], b[i]);
             }
 
-            ASet(context, x, context.PackHalf2x16(r[0], r[1]));
+            Operand res = context.PackHalf2x16(r[0], r[1]);
+
+            if (nan)
+            {
+                // isnan survives Metal's relaxed math; set the lane's bits as integers so PackHalf2x16 does not rewrite 0x7fff to Metal's 0x7e00.
+                for (int i = 0; i < 2; i++)
+                {
+                    Operand any = context.BitwiseOr(context.IsNan(a[i]), context.IsNan(b[i]));
+                    Operand keep = Const(i == 0 ? unchecked((int)0xffff0000) : 0xffff);
+                    res = context.ConditionalSelect(any, context.BitwiseOr(context.BitwiseAnd(res, keep), Const(0x7fff << (16 * i))), res);
+                }
+            }
+
+            ASet(context, x, res);
+        }
+
+        // Minimum (P) or maximum of two bf16 lanes held as f32 bits (low half zero), in integer arithmetic so Metal cannot flush subnormals or reorder signed zeros:
+        // flipping the magnitude bits of negative values orders all non-NaN floats as signed 32-bit integers, with -0 below +0 as on Orin.
+        // Without .NAN a NaN operand gives the other operand and two give 0x7fff; with .NAN any NaN gives 0x7fff.
+        private static Operand ABf16MinMax(EmitterContext context, Operand a, Operand b, Operand p, bool nanWins)
+        {
+            Operand Key(Operand v) => context.BitwiseExclusiveOr(v, context.ShiftRightU32(context.ShiftRightS32(v, Const(31)), Const(1)));
+            Operand IsNan(Operand v) => context.ICompareGreaterUnsigned(context.BitwiseAnd(v, Const(0x7fffffff)), Const(0x7f800000));
+
+            Operand ka = Key(a);
+            Operand kb = Key(b);
+            Operand pickA = p.Type == OperandType.Constant
+                ? (p.Value != 0 ? context.ICompareLess(ka, kb) : context.ICompareGreater(ka, kb))
+                : context.BitwiseExclusiveOr(context.ICompareLess(ka, kb), context.BitwiseNot(p));
+            Operand r = context.ConditionalSelect(pickA, a, b);
+            Operand aNan = IsNan(a);
+            Operand bNan = IsNan(b);
+            Operand canon = Const(0x7fff0000);
+
+            if (nanWins)
+            {
+                return context.ConditionalSelect(context.BitwiseOr(aNan, bNan), canon, r);
+            }
+
+            r = context.ConditionalSelect(aNan, b, context.ConditionalSelect(bNan, a, r));
+
+            return context.ConditionalSelect(context.BitwiseAnd(aNan, bNan), canon, r);
         }
     }
 }

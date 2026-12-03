@@ -578,6 +578,49 @@ class Plop3Sign(Alu):
                 self.assertIn('is not implemented', str(ctx.exception))
 
 
+class Hmnmx2Modifiers(Alu):
+    """HMNMX2.NAN / .BF16_V2 modifier guards: unsupported .F32 / .XORSIGN, bf16 .FTZ, bf16 .F32 source swizzles,
+    and HFMA2.BF16_V2 stay refused while form-4 bf16 immediates with bits 60..61 == 1 and plain f16 HMNMX2 translate."""
+    # HMNMX2 R6, R19, R20, PT
+    BASE_HI = 0x000fe20003800000
+    BASE_LO = 0x0000001413067240
+    BF16 = 1 << 21  # bit 85
+
+    def test_unsupported_hmnmx2_modifiers_are_rejected(self):
+        cases = (
+            ('f16_f32_dst', (self.BASE_HI | (1 << 14), self.BASE_LO), 'HMNMX2 .F32 / .XORSIGN'),
+            ('f16_xorsign', (self.BASE_HI | (1 << 18), self.BASE_LO), 'HMNMX2 .F32 / .XORSIGN'),
+            ('bf16_f32_dst', (self.BASE_HI | self.BF16 | (1 << 14), self.BASE_LO), 'HMNMX2 .F32 / .XORSIGN'),
+            ('bf16_xorsign', (self.BASE_HI | self.BF16 | (1 << 18), self.BASE_LO), 'HMNMX2 .F32 / .XORSIGN'),
+            ('bf16_ftz', (self.BASE_HI | self.BF16 | (1 << 16), self.BASE_LO), 'HMNMX2 .BF16 .FTZ'),
+            ('bf16_swizzle_a_f32', (self.BASE_HI | self.BF16 | (1 << 10), self.BASE_LO), 'BF16 .F32 source swizzle'),
+            ('bf16_swizzle_b_f32', (self.BASE_HI | self.BF16, self.BASE_LO | (1 << 60)), 'BF16 .F32 source swizzle'),
+        )
+        for name, op, expected in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19, 20))
+                self.assertIn(expected, str(ctx.exception))
+
+    def test_bf16_immediate_bits_60_61_are_not_rejected(self):
+        # Form 4 immediate 0x1f800001 has bits 60..61 == 1 and must translate as a bf16 pair (0x00010000 / 0x1f800000), not .F32 swizzle.
+        lo = (self.BASE_LO & ~(7 << 9) & ~(0xffffffff << 32)) | (4 << 9) | (0x1f800001 << 32)
+        msl = self.kept((self.BASE_HI | self.BF16, lo), srcs=(19,))
+        self.assertIn('65536', msl)
+        self.assertIn('528482304', msl)
+
+    def test_hfma2_bf16_stays_rejected(self):
+        op = (0x000fe20000200006, 0x0000001413067231)  # HFMA2.BF16_V2 R6, R19, R20, R6
+        with self.assertRaises(AssertionError) as ctx:
+            self.kept(op, srcs=(19, 20, 6))
+        self.assertIn('BF16 half pair', str(ctx.exception))
+
+    def test_plain_f16_hmnmx2_emits_no_nan_override(self):
+        msl = self.kept((self.BASE_HI, self.BASE_LO), srcs=(19, 20))
+        self.assertNotIn('isnan(', msl)
+        self.assertNotIn('32767', msl)
+
+
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
     (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ

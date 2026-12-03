@@ -46,7 +46,6 @@ KNOWN = {
     # the translator refuses these
     'fdiv_rn': 'FCHK (0x302) is not implemented; its slow path calls the CUDA driver',
     'dadd': 'DADD (0x229) is not implemented', 'dmul': 'DMUL (0x228) is not implemented',
-    'hmin2_nan': 'HMNMX2.NAN is not implemented', 'bmin2': 'HMNMX2.BF16_V2 is not implemented', 'bmax2_nan': '(as bmin2)',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
     'imma_16832_s8': 'IMMA is not implemented',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
@@ -74,7 +73,7 @@ def load_fixture():
         w = len(o['ins']) + len(o['outs'])
         o['rows_in'] = [list(words[i:i + len(o['ins'])]) for i in range(0, len(words), w)]
         o['rows_gpu'] = [list(words[i + len(o['ins']):i + w]) for i in range(0, len(words), w)]
-        if o['name'] in ('f2fp_pack_bf16x2', 'f2fp_pack_f16x2_relu'):
+        if o['name'] in ('f2fp_pack_bf16x2', 'f2fp_pack_f16x2_relu', 'hmin2_nan', 'bmin2', 'bmax2_nan'):
             o['exact_bits'] = True
     # The recorded FMA uses the tensor-pipe opcode. Exercise the ordinary ALU
     # emitter too, independently of HFMA2.MMA support, retaining the Orin oracle.
@@ -98,6 +97,7 @@ def load_fixture():
     doc['ops'].extend(prmt_cases(doc['ops']))
     doc['ops'].extend(i2i_cases(doc['ops']))
     doc['ops'].extend(plop3_sign_cases(doc['ops']))
+    doc['ops'].extend(hmnmx2_bf16_nan_cases(doc['ops']))
     return doc
 
 
@@ -829,6 +829,150 @@ def plop3_sign_cases(ops):
     yield case('lut_00_ff', 0x00, 0xff)
     yield case('rz_src', 0x96, 0x00, rb_rz=True)
     yield case('pd0_pt', 0x96, 0xff, second_pt=True)
+
+
+def hmnmx2_bf16_nan_cases(ops):
+    """Synthetic contracts for HMNMX2.NAN (max, FTZ) and HMNMX2.BF16_V2 (max without .NAN, min with .NAN,
+    integer abs/neg on subnormals, H0_H0/H1_H1 swizzles, dynamic predicate P0, and form-4 immediate)."""
+    by_name = {op['name']: op for op in ops}
+
+    def minmax16(a, b, *, is_min, nan_wins, bf16, ftz=False):
+        exp_mask, man_mask = (0x7f80, 0x007f) if bf16 else (0x7c00, 0x03ff)
+        if ftz:
+            if (a & exp_mask) == 0 and (a & man_mask) != 0:
+                a &= 0x8000
+            if (b & exp_mask) == 0 and (b & man_mask) != 0:
+                b &= 0x8000
+        a_nan = (a & exp_mask) == exp_mask and (a & man_mask) != 0
+        b_nan = (b & exp_mask) == exp_mask and (b & man_mask) != 0
+        if nan_wins and (a_nan or b_nan):
+            return 0x7fff
+        if a_nan and b_nan:
+            return 0x7fff
+        if a_nan:
+            return b
+        if b_nan:
+            return a
+        ka = ((a ^ 0x7fff) - 0x10000) if (a & 0x8000) else a
+        kb = ((b ^ 0x7fff) - 0x10000) if (b & 0x8000) else b
+        return a if (ka < kb if is_min else ka > kb) else b
+
+    def pack_minmax(wa, wb, *, is_min, nan_wins, bf16, ftz=False, abs_a=False, neg_b=False, swz_a=0, swz_b=0):
+        def lanes16(w, swz):
+            lo, hi = w & 0xffff, (w >> 16) & 0xffff
+            if swz == 2:
+                return lo, lo
+            if swz == 3:
+                return hi, hi
+            return lo, hi
+        a0, a1 = lanes16(wa, swz_a)
+        b0, b1 = lanes16(wb, swz_b)
+        if abs_a:
+            a0, a1 = a0 & 0x7fff, a1 & 0x7fff
+        if neg_b:
+            b0, b1 = b0 ^ 0x8000, b1 ^ 0x8000
+        r0 = minmax16(a0, b0, is_min=is_min, nan_wins=nan_wins, bf16=bf16, ftz=ftz)
+        r1 = minmax16(a1, b1, is_min=is_min, nan_wins=nan_wins, bf16=bf16, ftz=ftz)
+        return r0 | (r1 << 16)
+
+    def patch_hmnmx2(template, *, set_hi=0, clear_hi=0, set_lo=0, clear_lo=0, before_op=None):
+        out = bytearray()
+        patched = 0
+        raw = list(struct.iter_unpack('<QQ', template['program']))
+        for idx, (lo, hi) in enumerate(raw):
+            if before_op is not None and idx + 1 < len(raw) and (raw[idx + 1][0] & 0x1ff) == 0x040:
+                lo, hi = before_op
+            elif (lo & 0x1ff) == 0x040:
+                lo = (lo & ~clear_lo) | set_lo
+                hi = (hi & ~clear_hi) | set_hi
+                patched += 1
+            out += struct.pack('<QQ', lo, hi)
+        if patched != 1:
+            raise ValueError(f"expected one HMNMX2 in {template['name']}, got {patched}")
+        return bytes(out)
+
+    f16_rows = [
+        [0x00008000, 0x80000000],  # (+0, -0) vs (-0, +0)
+        [0x7e003c00, 0x3c007e01],  # NaN in high lane / NaN in low lane
+        [0xfe017e02, 0x80000000],  # negative/positive NaN vs signed zero
+        [0x7e00fc00, 0x7c007e00],  # NaN vs inf
+        [0x00018001, 0x80000000],  # subnormals vs signed zeros
+        [0x03ff83ff, 0x04008400],  # largest subnormals vs smallest normals
+        [0xbc003c00, 0x3c00bc00],  # -1 vs +1
+        [0x7c00fc00, 0xfc007c00],  # +inf vs -inf
+    ]
+    hmin2_nan = by_name['hmin2_nan']
+    # HMNMX2.NAN max (!PT: bit 90 = hi bit 26).
+    yield dict(hmin2_nan, name='hmax2_nan_boundary',
+               program=patch_hmnmx2(hmin2_nan, set_hi=1 << 26),
+               cases=len(f16_rows), rows_in=f16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=False, nan_wins=True, bf16=False)] for a, b in f16_rows],
+               exact_bits=True, derived_from='hmin2_nan', oracle='synthetic HMNMX2.NAN contract')
+    # HMNMX2.NAN.FTZ min (PT + bit 80 = hi bit 16).
+    yield dict(hmin2_nan, name='hmin2_nan_ftz_boundary',
+               program=patch_hmnmx2(hmin2_nan, set_hi=1 << 16),
+               cases=len(f16_rows), rows_in=f16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=True, nan_wins=True, bf16=False, ftz=True)] for a, b in f16_rows],
+               exact_bits=True, derived_from='hmin2_nan', oracle='synthetic HMNMX2.NAN.FTZ contract')
+
+    bf16_rows = [
+        [0x00008000, 0x80000000],  # (+0, -0) vs (-0, +0)
+        [0x7fc03f80, 0x3f807f81],  # quiet/signaling NaN vs 1.0
+        [0xffc17fff, 0x7fc0ff81],  # both NaN (mixed signs/payloads)
+        [0x00018001, 0x80000000],  # smallest subnormals vs signed zeros
+        [0x007f807f, 0x00808080],  # largest subnormals vs smallest normals
+        [0x8001007f, 0x807f0001],  # subnormal vs subnormal
+        [0xbf803f80, 0x3f80bf80],  # -1.0 vs +1.0
+        [0x7f80ff80, 0xff807f80],  # +inf vs -inf
+        [0x7f7fff7f, 0xff7f7f7f],  # max finite vs -max finite
+        [0xff810001, 0x0001ff81],  # NaN vs subnormal (must preserve subnormal without .NAN)
+        [0x80018000, 0x00000001],  # signed subnormals vs opposite zeros
+        [0xbf808001, 0x3f800001],  # negative normal/subnormal vs positive
+        [0x4049c049, 0xc0494049],  # pi vs -pi
+        [0x80008000, 0x80008000],  # -0 vs -0
+        [0x00000000, 0x00000000],  # +0 vs +0
+        [0x7f807fc0, 0x8001ff80],  # inf/NaN mixed with subnormal/-inf
+    ]
+    bmin2 = by_name['bmin2']
+    # HMNMX2.BF16_V2 max (!PT: hi bit 26) without .NAN.
+    yield dict(bmin2, name='bmax2_boundary',
+               program=patch_hmnmx2(bmin2, set_hi=1 << 26),
+               cases=len(bf16_rows), rows_in=bf16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=False, nan_wins=False, bf16=True)] for a, b in bf16_rows],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 contract')
+    # HMNMX2.BF16_V2.NAN min (PT + bit 81 = hi bit 17).
+    yield dict(bmin2, name='bmin2_nan_boundary',
+               program=patch_hmnmx2(bmin2, set_hi=1 << 17),
+               cases=len(bf16_rows), rows_in=bf16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=True, nan_wins=True, bf16=True)] for a, b in bf16_rows],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2.NAN contract')
+    # HMNMX2.BF16_V2 with |A| (bit 73 = hi bit 9) and -B (bit 63 = lo bit 63) on subnormals/zeros/NaNs.
+    yield dict(bmin2, name='bmin2_abs_neg_boundary',
+               program=patch_hmnmx2(bmin2, set_hi=1 << 9, set_lo=1 << 63),
+               cases=len(bf16_rows), rows_in=bf16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=True, nan_wins=False, bf16=True, abs_a=True, neg_b=True)] for a, b in bf16_rows],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 abs/neg contract')
+    # HMNMX2.BF16_V2 with A.H0_H0 (bits 74..75 = 2 -> hi bits 10..11) and B.H1_H1 (bits 60..61 = 3 -> lo bits 60..61).
+    yield dict(bmin2, name='bmin2_swizzle_boundary',
+               program=patch_hmnmx2(bmin2, set_hi=2 << 10, set_lo=3 << 60),
+               cases=len(bf16_rows), rows_in=bf16_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=True, nan_wins=False, bf16=True, swz_a=2, swz_b=3)] for a, b in bf16_rows],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 swizzle contract')
+    # HMNMX2.BF16_V2 with dynamic register predicate P0 (ISETP.GE.U32.AND P0, PT, R4, 16, PT: rows 0..15 max, 16..31 min).
+    isetp_p0 = ((16 << 32) | (4 << 24) | 0x780c, 0x000fe20003f06070)
+    dyn_rows = bf16_rows + bf16_rows
+    yield dict(bmin2, name='bmin2_dyn_pred_boundary',
+               program=patch_hmnmx2(bmin2, clear_hi=0xf << 23, before_op=isetp_p0),
+               cases=len(dyn_rows), rows_in=dyn_rows,
+               rows_gpu=[[pack_minmax(a, b, is_min=(i >= 16), nan_wins=False, bf16=True)] for i, (a, b) in enumerate(dyn_rows)],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 dynamic-predicate contract')
+    # HMNMX2.BF16_V2 form 4 with immediate 0xdf808001 (bits 60..63 = 0xd: swizzle bits = 1 and top bit = 1 must not be treated as .F32 or neg).
+    imm = 0xdf808001
+    yield dict(bmin2, name='bmin2_imm_boundary',
+               program=patch_hmnmx2(bmin2, clear_lo=(7 << 9) | (0xffffffff << 32), set_lo=(4 << 9) | (imm << 32)),
+               cases=len(bf16_rows), rows_in=bf16_rows,
+               rows_gpu=[[pack_minmax(a, imm, is_min=True, nan_wins=False, bf16=True)] for a, _ in bf16_rows],
+               exact_bits=True, derived_from='bmin2', oracle='synthetic HMNMX2.BF16_V2 immediate contract')
 
 
 def chain_rewrites():

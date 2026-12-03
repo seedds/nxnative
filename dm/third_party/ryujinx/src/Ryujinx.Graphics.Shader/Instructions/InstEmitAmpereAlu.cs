@@ -821,28 +821,62 @@ namespace Ryujinx.Graphics.Shader.Instructions
         // ---- packed halves ----
 
         // A half-pair operand's two lanes after its swizzle (0 as is, 1 .F32: the 32-bit float itself in both lanes, 2 low twice, 3 high twice), abs / neg applied.
-        // A constant has its swizzle too (bits 60..61 in the 32 slot, nvdisasm: c[0x0] [0x168].H0_H0); only an immediate has none (those bits are its own)
-        private static Operand[] AHalfLanes(EmitterContext context, ASrc s, int swizzle)
+        // A constant has its swizzle too (bits 60..61 in the 32 slot, nvdisasm: c[0x0] [0x168].H0_H0); only an immediate has none (those bits are its own).
+        // A bf16 lane (.BF16_V2) is the high half of an f32, so it unpacks with a shift (low) or a mask (high), and applies abs / neg on integer bits so Metal cannot flush subnormals.
+        private static Operand[] AHalfLanes(EmitterContext context, ASrc s, int swizzle, bool bf16 = false)
         {
             Operand v = AGet(context, s);
             Operand lo, hi;
 
+            Operand Low() => bf16 ? context.ShiftLeft(v, Const(16)) : context.UnpackHalf2x16Low(v);
+            Operand High() => bf16 ? context.BitwiseAnd(v, Const(unchecked((int)0xffff0000))) : context.UnpackHalf2x16High(v);
+
             if (s.Kind == AKind.Imm || swizzle == 0)
             {
-                lo = context.UnpackHalf2x16Low(v);
-                hi = context.UnpackHalf2x16High(v);
+                lo = Low();
+                hi = High();
             }
             else if (swizzle == 1)
             {
+                if (bf16)
+                {
+                    throw AFail(context, "BF16 .F32 source swizzle");
+                }
+
                 lo = hi = v;
             }
             else if (swizzle == 3)
             {
-                lo = hi = context.UnpackHalf2x16High(v);
+                lo = hi = High();
             }
             else
             {
-                lo = hi = context.UnpackHalf2x16Low(v);
+                lo = hi = Low();
+            }
+
+            if (bf16)
+            {
+                Operand AbsNeg(Operand lane)
+                {
+                    if (s.Abs && s.Neg)
+                    {
+                        return context.BitwiseOr(lane, Const(unchecked((int)0x80000000)));
+                    }
+
+                    if (s.Abs)
+                    {
+                        return context.BitwiseAnd(lane, Const(0x7fffffff));
+                    }
+
+                    if (s.Neg)
+                    {
+                        return context.BitwiseExclusiveOr(lane, Const(unchecked((int)0x80000000)));
+                    }
+
+                    return lane;
+                }
+
+                return [AbsNeg(lo), AbsNeg(hi)];
             }
 
             return [context.FPAbsNeg(lo, s.Abs, s.Neg), context.FPAbsNeg(hi, s.Abs, s.Neg)];
@@ -873,12 +907,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // The sources of a two-source half-pair operation, as ASecond: the second is B in forms 1, 4, 5, 6 and C in forms 2, 3, 7, where B would be the unused register field at 64.
+        // Decode only A and the 32-bit slot so unused bits 81..83 (which HMNMX2 uses for .NAN / .XORSIGN) are not read as a third-operand swizzle.
         // Pokemon Pokopia's bilateral blur steps its loop with HADD2 Rd, Rd, imm: reading that field instead stepped by the bits of whatever R0 held, and hung the GPU
-        private static (Operand[] A, Operand[] B) AHalfSecond(EmitterContext context, AmpereOp x)
+        private static (Operand[] A, Operand[] B) AHalfSecond(EmitterContext context, AmpereOp x, bool bf16 = false)
         {
-            (Operand[] a, Operand[] b, Operand[] c, _) = AHalfSrcs(context, x);
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x, abs: false, neg: false);
 
-            return (a, x.Form is 1 or 4 or 5 or 6 ? b : c);
+            a = a.WithMods(x.Bit(72), x.Bit(73));
+            ASrc slot32 = x.Form is 1 or 4 or 5 or 6 ? b : c;
+            slot32 = slot32.Kind == AKind.Imm ? slot32 : slot32.WithMods(x.Bit(63), x.Bit(62));
+
+            return (AHalfLanes(context, a, x.Bits(74, 76), bf16), AHalfLanes(context, slot32, x.Bits(60, 62), bf16));
         }
 
         // .FTZ (80) of the half-pair arithmetic (HADD2, HMUL2, HFMA2), compares (HSETP2, HSET2) and HMNMX2: a subnormal half reads as a zero of its own sign. The lanes are unpacked to 32 bits,

@@ -151,7 +151,7 @@ The game's vibration, on the phone or on a connected controller.
 
 ### Rumble strength
 
-How strong the game's vibration is, from 0 to 300 %.
+How strong the game's vibration is, from 0 to 1600 %, in steps of 50 %. A game written for the Switch 2's controllers can send very quiet vibration: Ocarina of Time feels right at about 1200 % on a Switch Pro Controller. At these levels a Switch game's ordinary rumble is at full strength all the time.
 
 ### Rumble cutoff
 
@@ -343,7 +343,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
-| Rumble strength | `DM_RUMBLE_GAIN` | `0` to `3` |
+| Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
 | Press a button to join | `DM_PAD_PRESS_TO_JOIN` | `1`, `0` |
 | LAN play | `DM_NETWORK` | `lan`, `off` |

@@ -48,6 +48,12 @@ int main(void) {
     assert(l.intensity == h.intensity && l.sharpness < h.sharpness);
     assert(dm_haptics_level(&low, 1, 0).intensity == 0);
     assert(fabsf(dm_haptics_level(&low, 1, 2).intensity - 2 * l.intensity) < 0.0001f);
+    dm_vibration quiet = {0.06f, 80, 0, 320}, spin = {0.23f, 80, 0, 320};
+    dm_haptic_level q1 = dm_haptics_level(&quiet, 1, 1), q12 = dm_haptics_level(&quiet, 1, 12), q16 = dm_haptics_level(&quiet, 1, 16);
+    dm_haptic_level s1 = dm_haptics_level(&spin, 1, 1), s12 = dm_haptics_level(&spin, 1, 12), s16 = dm_haptics_level(&spin, 1, 16);
+    assert(fabsf(q1.intensity - 0.06f) < 1e-5f && fabsf(q12.intensity - 0.72f) < 1e-5f && fabsf(q16.intensity - 0.96f) < 1e-5f);
+    assert(q12.sharpness == q1.sharpness && q16.sharpness == q1.sharpness);
+    assert(s12.intensity == 1.0f && s16.intensity == 1.0f && s16.sharpness == s1.sharpness);
     dm_haptics_init(record, 0); dm_haptics_route(0, 1); send(0, 0, 1);
     assert(!dm_haptics_available() && dm_haptics_actual(0, 0).amplitude_low == 0);
     dm_haptics_set_enabled(1); send(0, 0, 1);   // turned on while the game runs (the iOS in-game menu)

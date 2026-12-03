@@ -9,8 +9,9 @@ The game's simulation derives its elapsed-time step from this interval too.
 Whole unwind-function fingerprints retain constants, registers, branches and
 direct callees (nso_match). Addresses come from relative relocations, never a
 build or title ID. A missing or ambiguous part leaves the engine untouched.
-Reviewed: Xenoblade Chronicles X DE 1.0.0/1.0.1, Xenoblade Chronicles 2 2.1.0,
-and Xenoblade Chronicles 3 2.2.1. Their different code generation is explicit.
+Reviewed: Xenoblade Chronicles DE 1.0.0/1.1.2, Xenoblade Chronicles X DE
+1.0.0/1.0.1, Xenoblade Chronicles 2 2.1.0, and Xenoblade Chronicles 3 2.2.1.
+Their different code generation is explicit.
 """
 from dataclasses import dataclass
 import struct
@@ -48,6 +49,11 @@ REVIEWED = (
         Signature(292, '12c6abb0e0a13b604256f1d30b2d32c3f1f54d064e2d26112cf249e363af4a5f'),
         Signature(100, 'e71a92e3001a7622d9e715d446c065457ebfd2c4b0463b1894a65274c323c2e8'),
         Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac')),
+    Implementation('Monolith DE',
+        Signature(428, 'e0d37c751d4f997615ee46e7a6644f5485197f3fb1bcf0b4a6446be59709bf29'),
+        Signature(96, 'e2ceb8f33ec4239eb1d9db1bf89e7b2488a80cf6fa64b883b17b8b7fa4f5975b'),
+        Signature(32, '87d85cb2e136e4dd79434e7199db92e401b96aacce8ed6cb5dfa5fb816962dac'),
+        (0x58, 0x64)),
 )
 RET, PERIOD, MARGIN = 0xd65f03c0, 0x3c888889, 0x3f7f3b64
 

@@ -78,6 +78,8 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 // nxnative: SPIR-V has no else-if construct; keep nested Else { If } blocks instead of flattening to ElseIf for GLSL syntax.
                 AstOptimizer.Optimize(context, flattenElseIf: targetLanguage != TargetLanguage.Spirv);
 
+                GotoFlagSpecialization.Apply(context);
+
                 context.LeaveFunction();
             }
 

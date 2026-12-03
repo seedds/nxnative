@@ -36,6 +36,18 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             SamplerBinding = samplerBinding;
         }
 
+        public override AstOperation Clone(System.Func<IAstNode, IAstNode> map)
+        {
+            IAstNode[] sources = new IAstNode[SourcesCount];
+
+            for (int index = 0; index < sources.Length; index++)
+            {
+                sources[index] = map(GetSource(index));
+            }
+
+            return new AstTextureOperation(Inst, Type, Format, Flags, Set, Binding, SamplerSet, SamplerBinding, Index, sources);
+        }
+
         public SetBindingPair GetTextureSetAndBinding()
         {
             return new SetBindingPair(Set, Binding);

@@ -73,6 +73,33 @@ class GlslcSectionTest(unittest.TestCase):
                     self.assertEqual((stage, code), ('cs', shader[SEC + 0x880:]))
                     self.assertEqual(pairs, set())
 
+    def test_compact_databin_with_external_path(self):
+        shader = output(0x880, 0x880)
+        tdpack = ss.KTGL_TDPACK + shader
+        stored = zlib.compress(tdpack)
+        texture_pack = ss.KTGL_TDPACK + bytes(64)
+        alias = 0x60
+        texture_member = alias + 24
+        shader_member = texture_member + 24
+        external = shader_member + 24
+        path = b'rom:/databin/stage/room/model.bin\0'
+        index_end = external + 24 + len(path)
+        index = bytearray(index_end)
+        index[:16] = ss.KTGL_DATABIN
+        struct.pack_into('<2I', index, 0x10, 0x20, index_end - 0x20)
+        struct.pack_into('<3I', index, 0x20, 4, 32, 4)
+        # The external pointer lands eight bytes into a name whose descriptor has no payload offset.
+        struct.pack_into('<4I', index, 0x30, alias, texture_member, shader_member, external + 24 + 8)
+        struct.pack_into('<Q2I', index, texture_member + 8, 0, len(texture_pack), len(texture_pack))
+        struct.pack_into('<Q2I', index, shader_member + 8, len(texture_pack), len(tdpack), len(stored))
+        struct.pack_into('<Q', index, external, 0xffffffffffffffff)
+        index[external + 24:] = path
+        with tempfile.TemporaryDirectory() as temp:
+            archive = Path(temp) / 'databin'
+            archive.write_bytes(index + texture_pack + stored)
+            _, keys, _, _ = ss.scan_file_in((str(archive), 'databin'))
+            self.assertEqual(list(keys.values()), ss.glslc_shaders(tdpack, '/databin#2'))
+
     def test_unreal_pak_member_can_be_a_whole_glslc_output(self):
         shader = output(0x880, 0x880)
         out = []

@@ -520,10 +520,10 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Team Ninja's indexed databin archives
 
-- **Symptom:** the shader split finds only 13 shaders in `main`. The Mac window draws black during boot and the host reports `[RED] shader … is not in the shader map`.
-- **Cause:** the game also reads GLSLC outputs from zlib-compressed `tdpack` members in the indexed RomFS `databin` archive. Some contain extra control magic in the output's metadata, so counting control signatures hides valid single-stage shaders.
-- **Fix:** the splitter reads the base and update archive indexes, accounts for the update's payload alignment, and inflates only members with the shader container header. GLSLC uses the GPU section table before falling back to signatures.
-- **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md). The base archive in 1.0.4 contributes 1,283 distinct stages. The update archive contributes zero.
+- **Symptom:** the split finds only the shaders in `main`. NINJA GAIDEN Σ draws a black window and reports `[RED] shader … is not in the shader map`. NINJA GAIDEN Σ2 reports `invalid databin member range` for both archive indexes.
+- **Cause:** the games also read GLSLC outputs from zlib-compressed `tdpack` members in RomFS. Some outputs contain extra control magic in their metadata. The 32-byte databin layout points directly to the offset and lengths. The 24-byte layout puts those fields eight bytes past the pointer and can point inside a `rom:/` name for an external file. Texture-only `tdpack` members are valid and contain no GLSLC.
+- **Fix:** the splitter reads both layouts from the spacing of the initial records. It recognizes compact external names by their terminated path and the all-ones offset in the descriptor before it. It accounts for the update's payload alignment and scans `tdpack` members that contain GLSLC magic. GLSLC uses the GPU section table before falling back to signatures.
+- **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md) 1.0.4 and [NINJA GAIDEN Σ2](../../dm/games/0100696014F4A000/README.md) 1.0.2. The base archives contribute 1,283 and 260 distinct stages respectively. Neither update archive adds shaders.
 
 ### Team Ninja's sized chunked zlib `.ZL_` files
 

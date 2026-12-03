@@ -5880,6 +5880,13 @@ def ktgl_databin_shaders(path, label):
         if not count or count != count_again or map_offset != 16 + count * 4 or map_offset > length:
             red(f'{label}: invalid databin record table')
         table_end = start + map_offset
+        # The index starts with an alias record and the first member. Their spacing identifies the compact 24-byte layout,
+        # which stores two words before the offset. In the 32-byte layout the record pointer already names the offset.
+        field_offset = 0
+        if count > 1:
+            first, second = field(data, '<2I', start + 16, label)
+            if second - first == 24:
+                field_offset = 8
         # The base puts the payload after the index. The update pads it to a 64 KiB boundary.
         aligned = (end + 0xffff) & ~0xffff
         payload = aligned if aligned <= len(data) and not any(data[end:aligned]) else end
@@ -5887,16 +5894,22 @@ def ktgl_databin_shaders(path, label):
         for i in range(1, count):   # record zero is the alias table
             record, = field(data, '<I', start + 16 + i * 4, label)
             where = f'{label}#{i}'
-            if not table_end <= record <= end - 16:
+            if not table_end <= record <= end - field_offset - 16:
                 red(f'{where}: invalid databin record offset')
-            # An external path entry points 40 bytes past a descriptor with all-ones offset and size.
-            if record >= table_end + 40 and data[record - 40:record - 28] == b'\xff' * 12:
+            # The wide layout's external path pointer sits 40 bytes past its sentinel offset and size.
+            if not field_offset and record >= table_end + 40 and data[record - 40:record - 28] == b'\xff' * 12:
                 continue
-            offset, raw_size, stored_size = field(data, '<Q2I', record, where)
+            offset, raw_size, stored_size = field(data, '<Q2I', record + field_offset, where)
             if not raw_size:
                 continue
             at = payload + offset
             if not stored_size or at + stored_size > len(data):
+                if field_offset:
+                    # A compact external record can point into the name. The name starts after a descriptor with no payload offset.
+                    name = data.rfind(b'rom:/', table_end + 24, record + 5)
+                    if (name >= 0 and data[name - 24:name - 16] == b'\xff' * 8
+                            and data.find(b'\0', name, record) < 0 <= data.find(b'\0', record, end)):
+                        continue
                 red(f'{where}: invalid databin member range')
             member = (at, raw_size, stored_size)
             if member in seen:
@@ -5914,7 +5927,8 @@ def ktgl_databin_shaders(path, label):
                 body = z.decompress(data[at:at + stored_size], raw_size + 1)
                 if not z.eof or z.unused_data or len(body) != raw_size:
                     red(f'{where}: invalid tdpack inflated size')
-            found.extend(glslc_shaders(body, where))
+            if GLSLC_MAGIC in body:   # tdpack also holds texture-only packages
+                found.extend(glslc_shaders(body, where))
     return found
 
 

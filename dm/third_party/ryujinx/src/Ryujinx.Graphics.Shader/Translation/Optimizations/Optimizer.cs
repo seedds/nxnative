@@ -339,12 +339,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
         {
             // We're looking for the pattern:
             //  y = x * gl_FragCoord.w
-            //  v = y * (1.0 / gl_FragCoord.w)   (in either operand order)
+            //  v = y * (1.0 / gl_FragCoord.w)
             // Then we transform it into:
             //  v = x
             // This pattern is common on fragment shaders due to the way how perspective correction is done.
+            // nxnative: only in this operand order, as upstream Ryujinx: the reciprocal-first form was never rewritten, in any game (#3524: matching it too, in
+            // e381c5b6, turned Foliage.Product.110's IPA divides into bare input loads, and its foliage drew flat on G16, #3524). A precise multiply (a narrowed
+            // FMUL.RZ, InstEmitAluHelper.ExpandDeferredFmulRn) is computed as written.
 
-            if (operation.Inst != (Instruction.FP32 | Instruction.Multiply))
+            if (operation.Inst != (Instruction.FP32 | Instruction.Multiply) || operation.ForcePrecise)
             {
                 return;
             }
@@ -352,8 +355,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             Operand lhs = operation.GetSource(0);
             Operand rhs = operation.GetSource(1);
 
-            if (TryMatchMultiplyByFragmentCoordW(lhs, rhs, out Operand attr) ||
-                TryMatchMultiplyByFragmentCoordW(rhs, lhs, out attr))
+            if (TryMatchMultiplyByFragmentCoordW(lhs, rhs, out Operand attr))
             {
                 operation.TurnIntoCopy(attr);
             }
@@ -429,11 +431,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (skipRz)
                     {
-                        if ((flags & FmulRzFlags.Fmz) != 0)
-                        {
-                            InstEmitAluHelper.ExpandDeferredFmulFmz(node, op);
-                        }
-
+                        InstEmitAluHelper.ExpandDeferredFmulRn(node, op, (flags & FmulRzFlags.Ftz) != 0, (flags & FmulRzFlags.Fmz) != 0);
                         continue;
                     }
 

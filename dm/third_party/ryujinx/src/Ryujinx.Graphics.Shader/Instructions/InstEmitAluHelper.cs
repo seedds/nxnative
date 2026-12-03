@@ -298,14 +298,20 @@ namespace Ryujinx.Graphics.Shader.Instructions
             op.TurnIntoCopy(res);
         }
 
-        // Preserve .FMZ when a deferred FMUL.RZ drops software .RZ emulation in SSA.
-        public static void ExpandDeferredFmulFmz(LinkedListNode<INode> node, Operation op)
+        // A deferred FMUL.RZ whose .RZ emulation Optimizer.NarrowDirectedFmulRz drops: the product rounded to nearest, keeping .FTZ and .FMZ. The narrowing is exact to one ULP only
+        // for one separately rounded multiply, which is what the hardware's FMUL is, so the multiply is marked precise (NoContraction: spirv-cross's spvFMul): under
+        // -fmetal-math-mode=relaxed the Metal compiler may otherwise fuse or reassociate it with its neighbours, and how it does differs by GPU family (the .RZ expansion's
+        // integer steps had kept every such site exact; #3524: once they were plain multiplies, OoT's foliage drew flat on G16 only). A precise multiply is also never
+        // rewritten algebraically (Optimizer.EliminateMultiplyByFragmentCoordW skips it).
+        public static void ExpandDeferredFmulRn(LinkedListNode<INode> node, Operation op, bool ftz, bool fmz)
         {
             OpEmitter emit = new(node);
-            Operand fa = op.GetSource(0);
-            Operand fb = op.GetSource(1);
-            Operand r = emit.Emit(Instruction.FP32 | Instruction.Multiply, fa, fb);
-            op.TurnIntoCopy(FPApplyFmz(emit, true, fa, fb, r, ConstF(0)));
+            Operand fa = FPFlushSigned(emit, op.GetSource(0), ftz);
+            Operand fb = FPFlushSigned(emit, op.GetSource(1), ftz);
+            Operand res = FPPrecise(emit.Emit(Instruction.FP32 | Instruction.Multiply, fa, fb));
+            res = FPApplyFmz(emit, fmz, fa, fb, res, ConstF(0));
+            res = FPFlushSigned(emit, res, ftz);
+            op.TurnIntoCopy(res);
         }
 
         // FFMA with a directed mode: a * b + c, rounded per mode. The error is Boldo and Muller's ErrFma (2011): the product split into its rounded value and its error, then two TwoSums;

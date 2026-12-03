@@ -706,6 +706,7 @@ class NarrowFmulRz(Alu):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
         self.assertIn('sin(', msl)
         self.assertNotIn('2139095039u', msl)
+        self.assertIn('spvFMul(', msl)
 
     def test_trig_premul_shared_sin_cos_skips_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R8_R6, self.MUFU_COS_R9_R6, self.FADD_R6_R8_R9, srcs=(7,))
@@ -726,15 +727,18 @@ class NarrowFmulRz(Alu):
         msl = self.kept(self.FMUL_REG_RZ, srcs=(7, 8))
         self.assertIn('2139095039u', msl)
 
-    def test_ipa_centre_perspective_divide_skips_rz_and_cancels(self):
+    # The narrowed divide is one precise multiply rounded to nearest (spvFMul), in either operand order, and is not cancelled back to the bare input (#3524)
+    def test_ipa_centre_perspective_divide_skips_rz_keeps_precise_divide(self):
         msl = self.ps_msl(self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)
         self.assertNotIn('2139095039u', msl)
-        self.assertNotIn('gl_FragCoord.w', msl)
+        self.assertIn('gl_FragCoord.w', msl)
+        self.assertIn('spvFMul(', msl)
 
-    def test_ipa_centre_perspective_divide_swapped_skips_rz_and_cancels(self):
+    def test_ipa_centre_perspective_divide_swapped_skips_rz_keeps_precise_divide(self):
         msl = self.ps_msl(self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R10_R0)
         self.assertNotIn('2139095039u', msl)
-        self.assertNotIn('gl_FragCoord.w', msl)
+        self.assertIn('gl_FragCoord.w', msl)
+        self.assertIn('spvFMul(', msl)
 
     def test_ipa_offset_perspective_divide_skips_rz(self):
         msl = self.ps_msl(self.SAMPLE_R5, self.IPA_W_OFF_R10, self.MUFU_RCP_R10, self.IPA_A0_OFF_R0, self.FMUL_RZ_R0_R0_R10)

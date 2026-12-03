@@ -10,6 +10,7 @@ import tempfile
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'tools'))
+import json
 import dmsh_prefix as px
 
 VS = """#include <metal_stdlib>
@@ -107,6 +108,17 @@ class Producer(unittest.TestCase):
 
     def test_switch_enters_the_key(self):
         self.assertIn("b'\\0prefix\\0' + str(int(dmsh_prefix.PREFIX)).encode()", (Path(__file__).resolve().parents[1] / 'tools' / 'dmsh_build.py').read_text())
+
+    def test_reflection_records_narrowed_inputs(self):   # the host refuses such a pixel shader in a mesh pipeline (nvn_geometry.inc mtk_refused)
+        tools = Path(__file__).resolve().parents[1] / 'tools'
+        build = (tools / 'dmsh_build.py').read_text()
+        self.assertIn("src, prefix_in = dmsh_prefix.consumer(src)", build)
+        self.assertIn("**({'prefix_in': {str(n): w for n, w in prefix_in.items()}} if prefix_in else {})", build)
+        done = px.consumer(FS)[1]
+        self.assertEqual(json.loads(json.dumps({'prefix_in': {str(n): w for n, w in done.items()}})), {'prefix_in': {'1': 3, '2': 1, '3': 2}})
+        host = (tools.parent / 'nvn' / 'nvn_mtl.m').read_text()
+        self.assertIn('j[@"prefix_in"]', host)
+        self.assertIn('mtk_refused(fs)', (tools.parent / 'nvn' / 'nvn_geometry.inc').read_text())
 
     def test_mesh_and_fragment_sources_unchanged(self):
         self.assertEqual(px.producer(FS), FS)

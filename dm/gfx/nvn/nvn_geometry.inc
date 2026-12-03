@@ -706,9 +706,16 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
 // Metal 4 compiler compiles it again into the current flush period in the background (arch_harvest), so the next start takes it from the file that period writes; the capture
 // compiles it whole, which the draw or the prewarm does not wait for. A pipeline written with other pipelines may sit in a plain file, which a compacting prewarm replaces, so one
 // taken from such a file then is captured again. Without the compiler, or for a function with no Metal 4 descriptor, only the MTLDevice build. *archived: taken from the archive
+// A pixel shader whose inputs the build narrowed (reflection prefix_in, dmsh_prefix.py consumer) reads its user(locnN_x|xy|xyz) prefixes, which a mesh stage does not write (a mesh
+// declares only the outputs its known pixel shaders read: dmsh_prefix.restrict). Such a mesh pipeline does not fail cleanly: Apple's compiler service dies under it
+// (XPC_ERROR_CONNECTION_INTERRUPTED; T-189's first A/B, Ocarina of Time). The build keeps a pixel shader wide when a pair table or the profile's pso_manifest names it with a mesh
+// (dmsh_build.py mesh_fed), but a pairing only a run finds reaches it later. Workaround, platform limit (the compiler service's crash; the pairing is unknown at build time): such a
+// pipeline is never built, its draws are skipped, and mtk_pso records its M row, which merge_prewarm_seeds.py brings into the profile, so the next shader build keeps that pixel
+// shader wide (docs/reference/shaders.md, "A narrowed pixel shader in a mesh pipeline"; open). DMSH_PREFIX=0 builds no narrowed shader.
+static int mtk_refused(const NvShader *fs) { return fs && fs->prefix_in; }
 static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
     if (archived) *archived = 0;
-    if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj)) return nil;
+    if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj) || mtk_refused(fs)) return nil;
     MTLRenderPipelineDescriptor *d = pso_desc(k, nil, fs, nil, 0);
     if (!pso_desc_formats_valid(d, NULL, NULL)) return nil;
     id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
@@ -763,10 +770,19 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     id ps = hm_get_id(&g_pso_mtk, &k);
     if (ps) return ps == NSNull.null ? nil : ps;
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
+    const char *task = ts ? ts->key : "-";
+    pso_skey sk; char hex[sizeof sk * 2 + 1];
+    if (mtk_refused(fs)) {   // the draws are skipped until a shader build after merge_prewarm_seeds.py keeps fs wide (mtk_refused)
+        if (!(fs->logged & 128)) { fs->logged |= 128;
+            MLOG("[RED] task / mesh pipeline: fragment %s reads prefix varyings no mesh writes (task %s mesh %s): skipped; rebuild shaders after merging pso_user.tsv", fs->key, task, ms->key); }
+        hm_put_id(&g_pso_mtk, &k, NSNull.null);
+        k.fsfn = NULL; pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+        pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+        return nil;
+    }
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;
     g_bp_pso_n++; g_bp_pso_ns += elapsed;
-    const char *task = ts ? ts->key : "-";
     if (!ps) {
         MLOG("[RED] task / mesh pipeline failed: task %s mesh %s fragment %s: %s", task, ms->key, fs ? fs->key : "-",
              error ? error.localizedDescription.UTF8String : "invalid depth/stencil formats");
@@ -774,7 +790,6 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     }
     hm_put_id(&g_pso_mtk, &k, ps);
     k.fsfn = NULL;   // The third function has its own key column; this is not a specialized fragment.
-    pso_skey sk; char hex[sizeof sk * 2 + 1];
     pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
     pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
     MLOG("task / mesh pipeline: task %s mesh %s fragment %s, %.1f ms%s required at frame %llu", task, ms->key, fs ? fs->key : "-",

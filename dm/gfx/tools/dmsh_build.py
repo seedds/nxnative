@@ -1011,7 +1011,8 @@ def finish(key, w, j, c1):
     if j['stage'] == 'ps': src, blend0 = dmsh_rewrite.blend_zero(src)   # a zero blend weight makes 0 of a NaN colour, as NVIDIA's blender does; before the entry points that share main0's body (see blend_zero)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_outputs(src)[0]   # a return on an already-discarded path writes no outputs; after blend_zero, whose guard on those returns goes with them (see discard_outputs)
     if j['stage'] == 'ps': src = dmsh_rewrite.discard_unify(src)[0]   # multiple top-level conditional discards unified into one non-short-circuit branch (see discard_unify)
-    if j['stage'] == 'ps' and not mesh_fed(key): src = dmsh_prefix.consumer(src)[0]   # each input as the prefix it reads; vertex functions write every prefix (dmsh_prefix.py)
+    prefix_in = {}   # {location: width} of the inputs consumer narrowed: the reflection's prefix_in, which the host reads to refuse such a shader in a mesh pipeline (nvn_geometry.inc mtk_refused)
+    if j['stage'] == 'ps' and not mesh_fed(key): src, prefix_in = dmsh_prefix.consumer(src)   # each input as the prefix it reads; vertex functions write every prefix (dmsh_prefix.py)
     open(msl, 'w').write(src)
     spill, loop_sites = 0, []
     mesh = j.get('mesh_stage')
@@ -1108,7 +1109,7 @@ def finish(key, w, j, c1):
             **({'layer_out': True} if j['stage'] == 'vs' and dmsh_entry.layer_out(src) else {}),   # main0 writes the layer (see layer_out)
             **({'entry_discard': 'main0_discard'} if discard else {}),
             **({'entry_tf': 'main0_tf', 'tf_strides': [e['stride'] if e else 0 for e in j['tf']]} if j.get('tf') else {}),
-            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'blend_zero': True} if blend0 else {}), **({'entries_lost': lost} if lost else {}),
+            **({'entry_layer': 'main0_l', 'entry_layer_z': 'main0_lz', 'layer_from': lay} if lay else {}), **({'entry_u': 'main0_u', **{f'entry_u_{k}': True for k, v in dmsh_entry.typed_ops(fu).items() if v}} if fu else {}), **({'blend_zero': True} if blend0 else {}), **({'prefix_in': {str(n): w for n, w in prefix_in.items()}} if prefix_in else {}), **({'entries_lost': lost} if lost else {}),
             **({'first_store': res['first_store']} if res.get('first_store') else {}),
             **({'tg_spill': spill} if spill else {}),
             **({'loop_sites': loop_sites} if j['stage'] == 'cs' and loop_sites else {}),

@@ -85,6 +85,24 @@ private func gzipTest(_ text: String) -> Data {
         expect(!m.rows(in: "Controls").contains { $0.env == "DM_RUMBLE_GAIN" }, "a sub-setting is hidden while its setting is off")
         expect(m.rows(in: "Controls").contains { $0.env == "DM_RUMBLE" }, "the setting it depends on stays drawn")
         m.values["DM_RUMBLE"] = "1"
+        let viewportPicks = ["DM_VIEWPORT_CUSTOM": "1", "DM_VIEWPORT_SCALE": "0.60", "DM_VIEWPORT_X": "-1.00", "DM_VIEWPORT_Y": "0.50"]
+        for (key, value) in viewportPicks {
+            m.choose(file.settings.first { $0.env == key }!, value)
+        }
+        let reopened = LauncherModel(file.settings, defaults: d)
+        for (key, value) in viewportPicks {
+            expect(reopened.values[key] == value, "Custom viewport choices survive reopening")
+        }
+        expect(reopened.values["DM_RENDER_SCALE"] == scale.def, "Custom viewport keeps render scale independent")
+        let customToggle = file.settings.first { $0.env == "DM_VIEWPORT_CUSTOM" }!
+        reopened.choose(customToggle, "0")
+        expect(!reopened.rows(in: "Game").contains { $0.env.hasPrefix("DM_VIEWPORT_") && $0.env != "DM_VIEWPORT_CUSTOM" }, "turning off Custom viewport hides its three ranges")
+        reopened.choose(customToggle, "1")
+        expect(reopened.rows(in: "Game").filter { $0.env.hasPrefix("DM_VIEWPORT_") && $0.env != "DM_VIEWPORT_CUSTOM" }.count == 3, "turning on Custom viewport restores its three ranges")
+        for key in viewportPicks.keys {
+            d.removeObject(forKey: "launcher." + key)
+            unsetenv(key)
+        }
         // DM_LAUNCHER=0 skips the screen, applying saved choices and launcher.json defaults without writing UserDefaults; DM_SAVED_CHOICES=0 ignores saved choices and leaves them stored
         let fps = file.settings.first { $0.env == "DM_FPS_TARGET" }!
         let snap = file.settings.first { $0.env == "DM_PRESENT_SNAP" }!

@@ -176,6 +176,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 @property (nonatomic) BOOL controllerListOverridden;
 - (void)setHarnessControllers:(NSArray<GCController *> * _Nullable)controllers notification:(NSNotificationName _Nullable)notification;
 - (UIViewController *)harnessRootViewController;
+- (CGPoint)faceAIn:(DmLayout)layout bounds:(CGRect)bounds;
 - (void)waitForView:(UIView *)view hidden:(BOOL)hidden;
 @end
 
@@ -481,6 +482,48 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqualWithAccuracy(wide.size.width / wide.size.height, tall, 0.01, @"Never stretched");
 }
 
+- (void)testCustomPictureKeepsAspectAndControlsAndBoundsItsTravel {
+    CGRect bounds = CGRectMake(12, 20, 1133, 744);
+    CGFloat aspect = 1920.0 / 1344.0;
+    DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, aspect);
+    DmLayout custom = dm_layout_custom_picture(fit, bounds, 0.2, -2, 2);
+    XCTAssertTrue(custom.customPicture);
+    XCTAssertTrue(CGRectEqualToRect(custom.controls, fit.controls));
+    XCTAssertEqualWithAccuracy(custom.game.size.width, fit.game.size.width * 0.6, 0.001);
+    XCTAssertEqualWithAccuracy(custom.game.size.width / custom.game.size.height, aspect, 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMinX(custom.game), CGRectGetMinX(bounds), 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMaxY(custom.game), CGRectGetMaxY(bounds), 0.001);
+    DmLayout centered = dm_layout_custom_picture(fit, bounds, NAN, NAN, INFINITY);
+    XCTAssertTrue(CGSizeEqualToSize(centered.game.size, fit.game.size));
+    XCTAssertEqualWithAccuracy(CGRectGetMidX(centered.game), CGRectGetMidX(bounds), 0.001);
+    XCTAssertEqualWithAccuracy(CGRectGetMidY(centered.game), CGRectGetMidY(bounds), 0.001);
+
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout split = dm_layout(portrait, UIEdgeInsetsZero, NO, CGRectNull, aspect);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_custom_picture(split, portrait, 0.6, 1, 1).game, split.game));
+    DmLayout tabletop = dm_layout(bounds, UIEdgeInsetsZero, YES, CGRectMake(12, 320, 1133, 24), aspect);
+    XCTAssertTrue(tabletop.separated);
+    XCTAssertTrue(CGRectEqualToRect(dm_layout_custom_picture(tabletop, bounds, 0.6, 1, 1).game, tabletop.game));
+}
+
+- (void)testCustomPictureTouchesFollowTheOffsetViewport {
+    CGRect bounds = CGRectMake(0, 0, 1133, 744);
+    DmLayout fit = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    DmLayout custom = dm_layout_custom_picture(fit, bounds, 0.6, -0.25, 0.5);
+    XCTAssertTrue(CGPointEqualToPoint([self faceAIn:custom bounds:bounds], [self faceAIn:fit bounds:bounds]));
+    UIView *pad = [self padForLayout:custom bounds:bounds];
+    CGRect rect = custom.game;
+    DuoFakeTouch *bar = [self touchAt:CGPointMake(CGRectGetMidX(rect), CGRectGetMinY(rect) - 40) time:1];
+    DuoFakeTouch *game = [self touchAt:CGPointMake(CGRectGetMinX(rect) + rect.size.width * 0.25, CGRectGetMidY(rect)) time:1];
+    [self beginTouches:@[bar, game] onPad:pad];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.touch_count, 1);
+    XCTAssertEqualWithAccuracy(input.touches[0].x, 0.25, 0.001);
+    XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+    [self endTouches:@[bar, game] onPad:pad cancelled:NO];
+    XCTAssertEqual(duo_harness_input().touch_count, 0);
+}
+
 - (void)testProductionRootFollowsThePresentedPictureShape {
     UIViewController *root = [self harnessRootViewController];
     UIView *game = [root valueForKey:@"game"];
@@ -701,9 +744,69 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertNotNil(root);
     [root.view layoutIfNeeded];
     XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
-                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL));
+                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
+                  && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
+                  && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
     XCTAssertFalse(dm_setting_live("DM_LANG", NULL), @"A setting the game reads once at start is not offered");
     XCTAssertFalse(dm_setting_live("DM_FPS_TARGET", NULL));
+
+    UIView *game = [root valueForKey:@"game"];
+    UIView *pad = [root valueForKey:@"pad"];
+    NSPredicate *touchControlsActive = [NSPredicate predicateWithFormat:@"padOff == NO"];
+    XCTNSPredicateExpectation *ready = [[XCTNSPredicateExpectation alloc] initWithPredicate:touchControlsActive object:pad];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[ready] timeout:5.0], XCTWaiterResultCompleted);
+    CGRect originalFrame = root.view.frame;
+    UIViewAutoresizing originalMask = root.view.autoresizingMask;
+    root.view.autoresizingMask = UIViewAutoresizingNone;
+    @try {
+        CGRect landscape = CGRectMake(0, 0, 1133, 744);
+        root.view.frame = landscape;
+        [root.view setNeedsLayout]; [root.view layoutIfNeeded];
+        DmLayout fit = dm_layout(landscape, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, fit.game));
+
+        dm_setting_live("DM_VIEWPORT_CUSTOM", "1");
+        dm_setting_live("DM_VIEWPORT_SCALE", "0.60");
+        dm_setting_live("DM_VIEWPORT_X", "1.00");
+        dm_setting_live("DM_VIEWPORT_Y", "-1.00");
+        [root.view layoutIfNeeded];
+        DmLayout custom = dm_layout_custom_picture(fit, landscape, 0.6, 1, -1);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, custom.game));
+
+        // Verify touch mapping updates to the live-adjusted viewport and ignores the surrounding margin.
+        [pad setValue:@YES forKey:@"tap"];
+        DuoFakeTouch *margin = [self touchAt:CGPointMake(CGRectGetMinX(custom.game) - 40, CGRectGetMidY(custom.game)) time:1];
+        DuoFakeTouch *inside = [self touchAt:CGPointMake(CGRectGetMinX(custom.game) + custom.game.size.width * 0.25, CGRectGetMidY(custom.game)) time:1];
+        [self beginTouches:@[margin, inside] onPad:pad];
+        DuoHarnessInput input = duo_harness_input();
+        XCTAssertEqual(input.touch_count, 1);
+        XCTAssertEqualWithAccuracy(input.touches[0].x, 0.25, 0.001);
+        XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+
+        // Adjusting position mid-game releases held touches and remaps subsequent touches to the new rect.
+        dm_setting_live("DM_VIEWPORT_X", "-1.00");
+        [root.view layoutIfNeeded];
+        DmLayout moved = dm_layout_custom_picture(fit, landscape, 0.6, -1, -1);
+        XCTAssertTrue(CGRectEqualToRect(game.frame, moved.game));
+        XCTAssertEqual(duo_harness_input().touch_count, 0, @"Live viewport changes release active touches");
+        DuoFakeTouch *after = [self touchAt:CGPointMake(CGRectGetMinX(moved.game) + moved.game.size.width * 0.75, CGRectGetMidY(moved.game)) time:2];
+        [self beginTouches:@[after] onPad:pad];
+        input = duo_harness_input();
+        XCTAssertEqual(input.touch_count, 1);
+        XCTAssertEqualWithAccuracy(input.touches[0].x, 0.75, 0.001);
+        XCTAssertEqualWithAccuracy(input.touches[0].y, 0.5, 0.001);
+        [self endTouches:@[after] onPad:pad cancelled:NO];
+        [pad setValue:@NO forKey:@"tap"];
+    } @finally {
+        dm_setting_live("DM_VIEWPORT_CUSTOM", "0");
+        dm_setting_live("DM_VIEWPORT_SCALE", "1.00");
+        dm_setting_live("DM_VIEWPORT_X", "0");
+        dm_setting_live("DM_VIEWPORT_Y", "0");
+        root.view.frame = originalFrame;
+        root.view.autoresizingMask = originalMask;
+        [root.view setNeedsLayout];
+        [root.view layoutIfNeeded];
+    }
 
     dm_setting_live("DM_RUMBLE", "0"); XCTAssertEqual(duo_harness_rumble(), 0);
     dm_setting_live("DM_RUMBLE", "1"); XCTAssertEqual(duo_harness_rumble(), 1);

@@ -100,6 +100,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
+@property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
+@property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
@@ -110,6 +112,12 @@ static void tv_attach(void);
 - (void)showFPS:(BOOL)on;
 @end
 static DmRootVC *g_root;
+static CGFloat picture_number(const char *value, CGFloat fallback) {
+    if (!value || !*value) return fallback;
+    char *end;
+    double n = strtod(value, &end);
+    return end != value && !*end && isfinite(n) ? n : fallback;
+}
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
@@ -181,6 +189,11 @@ static void launcher_done(void) { [g_root startGame]; }
         }
     }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
+    const char *custom = getenv("DM_VIEWPORT_CUSTOM");
+    self.customPicture = custom && atoi(custom) != 0;
+    self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
+    self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
+    self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
     dm_prewarm_upload_schedule();
@@ -217,9 +230,11 @@ static void launcher_done(void) { [g_root startGame]; }
     UIEdgeInsets gameInsets = dm_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
     BOOL onTV = self.game.superview != self.view;   // the TV's view lays the picture out; the phone is all pad
     DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
+    if (!onTV && self.customPicture)
+        layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
-    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : @"overlay",
+    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
@@ -327,6 +342,22 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
+    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
+        if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_SCALE")) {
+        if (value) { g_root.pictureScale = picture_number(value, 1); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_X")) {
+        if (value) { g_root.pictureX = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_Y")) {
+        if (value) { g_root.pictureY = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
     if (!strcmp(env, "DM_OPMODE")) {
         if (!value) return true;
         int m = atoi(value) ? 1 : 0;

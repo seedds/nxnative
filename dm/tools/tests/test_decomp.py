@@ -124,6 +124,20 @@ class Lz4BlockTests(unittest.TestCase):
             with self.assertRaises(FakeOversized):
                 decomp.lz4_block(b'\x00' * 8, 8)
 
+    def test_uepak_lz4_error_keeps_pak_context(self):
+        gfx_tools = str(REPO / 'dm/gfx/tools')
+        if gfx_tools not in sys.path:
+            sys.path.insert(0, gfx_tools)
+        import uepak
+
+        pak = object.__new__(uepak.Pak)
+        pak.path = 'test.pak'
+        entry = dict(off=0, raw=64, size=3, method='LZ4', encrypted=False, block_size=64, blocks=[(0, 3)])
+        with mock.patch.object(pak, 'entry', return_value=entry), \
+             mock.patch.object(pak, 'read_at', return_value=b'\xff\xff\xff'):
+            with self.assertRaisesRegex(ValueError, r'test\.pak: a/b\.bin block 0 does not decode'):
+                pak.read('a/b.bin')
+
 
 if __name__ == '__main__':
     unittest.main()

@@ -397,7 +397,7 @@ class Pak:
         elif e['method'] == 'Zstd':
             zstd = zstd_mod()
             decode = zstd_block; bad = (zstd.ZstdError,)
-        elif e['method'] == 'LZ4': decode = lambda b, k: lz4_block(b, k, where=path)
+        elif e['method'] == 'LZ4': decode = lambda b, k: lz4_block(b, k, where=path); bad = (ValueError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         out, left = [], raw
         bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])

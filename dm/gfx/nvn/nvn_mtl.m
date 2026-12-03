@@ -12752,11 +12752,11 @@ static const char *pso_fout_hint(NvShader *fs, const uint32_t cfmt[8], char *b, 
 // its target whatever the shader computed, so the pipeline's formats say what the outputs are: Luigi's Mansion 3's G-buffer is all integer (R32Uint, RGBA8Uint), Pokémon Sword's has colour
 // 1 RGBA16Uint between two float targets, Kirby and the Forgotten Land's colour 5 is R8Uint beside float ones (GitHub issue #2760). Not for a merged pass (its fragment is the
 // readable-tile version, bf_fn)
-static int pso_cls(const pso_key *k, NvShader *fs, uint32_t *cls) {
+static int pso_cls_cfmt(const uint32_t cfmt[8], NvShader *fs, uint32_t *cls) {
     int need = 0; *cls = 0;
     for (int i = 0; i < 8; i++) {
-        if (!k->cfmt[i]) continue;
-        int kind = pf_int_kind((MTLPixelFormat)k->cfmt[i]), decl;
+        if (!cfmt[i]) continue;
+        int kind = pf_int_kind((MTLPixelFormat)cfmt[i]), decl;
         if (fs->rf.fcols_known) {   // what main0 declares it as; an output it does not declare takes no constant
             decl = fs->rf.ucols >> i & 1 ? 1 : fs->rf.scols >> i & 1 ? 2 : fs->rf.fcols >> i & 1 ? 0 : -1;
             if (decl < 0) continue;
@@ -12766,6 +12766,7 @@ static int pso_cls(const pso_key *k, NvShader *fs, uint32_t *cls) {
     }
     return need;
 }
+static int pso_cls(const pso_key *k, NvShader *fs, uint32_t *cls) { return pso_cls_cfmt(k->cfmt, fs, cls); }
 // name of lib specialized for the target classes cls (pso_cls: DMSH_UINT_FC + n and DMSH_SINT_FC + n, dmsh_entry.py fs_uint), the alpha test (at: DMSH_TYPED_ALPHA_FC), the logic
 // operation (lo: DMSH_TYPED_LOGIC_FC), dual-source blending (du: DMSH_TYPED_DUAL_FC), depth-output stripping (nd: DMSH_TYPED_DEPTH_FC = !nd), and attachment n read where bit n of targets is set (DMSH_LOGIC_FC + n: dmsh_logic.py);
 // every constant set, those the function does not declare left aside by Metal: the typed-output entry point's (typed_fn) and fn's logic operation entry point's (lo_fn). A function object of its own per set
@@ -15400,7 +15401,7 @@ static void pso_prebuild_bg(void) {   // after the prewarm, in the app without a
     int pc = 0; size_t sz = sizeof pc; if (sysctlbyname("hw.perflevel0.physicalcpu", &pc, &sz, NULL, 0) || pc <= 1) pc = 4;
     pso_prebuild(pc > 4 ? pc / 2 : 2, 0, QOS_CLASS_UTILITY);
 }
-static void *pso_get_(__unsafe_unretained NvProg *pr, MTLRenderPassDescriptor *unused);
+static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override);
 static int ms_on(void);
 static id<MTLFunction> ms_fs_override(NvShader *fs);   // DM_NVN_MAGSCAN (defined before draw)
 static int pf_int_kind(MTLPixelFormat f);
@@ -15418,8 +15419,11 @@ static const char *pso_fout_hint(NvShader *fs, const uint32_t cfmt[8], char *b, 
     return b;
 }
 // As prog_get: a plain pointer, with no retained-and-autoreleased hand-over at the draw (the pipeline tables hold every pipeline pso_get_ returns)
-static void *pso_get_ref(NvProg *pr, MTLRenderPassDescriptor *unused) { AP_B; void *r = pso_get_(pr, unused); AP_E(2); return r; }
+// pm_override: -1 = as pool_mark_off() says; 0 = force marks on; 1 = force marks off (a probe frame's split draw keeps the steady pipeline)
+static void *pso_get_ref_pm(NvProg *pr, int pm_override) { AP_B; void *r = pso_get_(pr, pm_override); AP_E(2); return r; }
+static void *pso_get_ref(NvProg *pr, MTLRenderPassDescriptor *unused) { (void)unused; return pso_get_ref_pm(pr, -1); }
 #define pso_get(pr, unused) ((__bridge id<MTLRenderPipelineState>)pso_get_ref(pr, unused))
+#define pso_get_pm(pr, pm) ((__bridge id<MTLRenderPipelineState>)pso_get_ref_pm(pr, pm))
 // The pipelines of slice-merged passes (g_sm_plan): the draw's pipeline built with maxVertexAmplificationCount 2, keyed with AMP_MARK. Built in the background on first use; until it is
 // there the draw gets nil and goes to a pass of its own (sm_plan does not merge, draw splits a merged pass), so no frame waits for the compiler. A failed build is not tried again.
 // Face-split draws' pipelines (FSP_MARK, one per colour output: fsp_plan) are built and kept here the same way
@@ -15439,12 +15443,12 @@ static __unsafe_unretained id<MTLRenderPipelineState> sm_amp_get(const pso_key *
         os_unfair_lock_lock(&g_sm_amp_lock); g_sm_amp[i].ps = ps; g_sm_amp[i].done = 1; os_unfair_lock_unlock(&g_sm_amp_lock); } });
     return nil;
 }
-static void *pso_get_(__unsafe_unretained NvProg *pr, MTLRenderPassDescriptor *unused) {
-    (void)unused;
+static void *pso_get_(__unsafe_unretained NvProg *pr, int pm_override) {
     g_pso_pull = 0;   // set again only where a pulling pipeline is returned: a stale 1 made the next draw, whose pipeline came from the cache, bind the layout block instead of its streams
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!vs) { RED_ONCE(13, "program has no vertex shader (or it is not mapped)"); return NULL; }
     pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, g_pso_lmap != NULL);
+    if (pm_override >= 0) k.pool_mark_off = ((vs && vs->rf.pool) || (fs && fs->rf.pool)) && pm_override;
     if (S.rast_discard) {
         k.fsfn = DISCARD_MARK;
         void *cached = nvn_hm_get(&g_pso, &k);
@@ -22912,6 +22916,153 @@ static void draw_(const p_draw *dw, const p_draw_idx *di) {
     draw_body(dw, di);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
 }
+// The draw itself, once its pass, pipeline and state are set: draw_body, and pm_mark_draw for a probe frame's read marks.
+// chain = 0: a multi-draw indirect is not chained past this draw (mdx_chain), so its next draw returns to draw_body.
+static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim, const p_draw *dw, const p_draw_idx *di, uint64_t mdx, int chain) {
+    if (!dw && !di) return;
+    // A draw with 0 primitives (the game does send count=0) draws no pixels, so skip encoding; Metal requires the count to be non-zero, otherwise the validation layer aborts on the spot (measured on the camp / wilderness / combat pages)
+    if ((dw && dw->ind) || (di && di->ind)) {   // DrawArraysIndirect / DrawElementsIndirect: NVN's argument records {count, instances, first, base instance} and {count, instances, first index,
+        // base vertex, base instance} have the layouts of MTLDrawPrimitivesIndirectArguments and MTLDrawIndexedPrimitivesIndirectArguments; quads, fans and 8-bit indices use the converted ones (ixc_run)
+        const ixc_ent *e = ixc_wanted(dw, di) ? ixc_find(dw, di) : NULL; void *ab; uint64_t ao, ag = 0, ig, il = 0;
+        uint64_t ind = dw ? dw->ind : di->ind;
+        if (ixc_wanted(dw, di)) { if (e && e->args) enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, e->ixb, e->ixlen, e->args); else RED_ONCE(88, "indirect draw skipped: the arguments for primitive %d were not converted (argument address %#llx is in no memory pool, or the conversion pipeline was not created)", prim, (unsigned long long)ind); }
+        else if (!mdx && !mtl_gpu_addr(ind, dw ? 16 : 20, &ab, &ao, &ag)) RED_ONCE(88, "indirect draw skipped: argument address %#llx is in no memory pool", (unsigned long long)ind);
+        else if (dw) { enc_r_draw_indirect(en, mp, mdx ? mdx : ag); if (mdx && chain) mdx_chain(dw->mdi_cnt, dw->mdi_i, mp, MTLIndexTypeUInt32, 0, 0); }
+        else if (!ib_gpu_addr(di->ibuf, 1, &ig, &il)) { void nvn_vpool_note(uint64_t, char *, size_t); char nb[256] = ""; nvn_vpool_note(di->ibuf, nb, sizeof nb);
+            RED_ONCE(22, "indirect indexed draw skipped: index buffer %#llx is in no memory pool (pass %llu)%s", (unsigned long long)di->ibuf, (unsigned long long)g_stat_pass, nb); }
+        else { MTLIndexType ty = di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
+            enc_r_draw_indexed_indirect(en, mp, ty, ig, il, mdx ? mdx : ag); if (mdx && chain) mdx_chain(di->mdi_cnt, di->mdi_i, mp, ty, ig, il); }
+    } else if (dw && prim == 7) {   // Quads: shared indices 0,1,2,0,2,3
+        quad_ib_make();
+        if (dw->count >= 4) enc_r_draw_indexed(en, mp, (dw->count / 4) * 6, MTLIndexTypeUInt32, g_quad_gpu, g_quad_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
+    } else if (dw && prim == 6) {   // triangle fans (13 Sentinels): shared indices (0, i, i+1), first as the base vertex
+        fan_ib_make();
+        if (dw->count >= 3) enc_r_draw_indexed(en, mp, (dw->count - 2) * 3, MTLIndexTypeUInt32, g_fan_gpu, g_fan_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
+    } else if (dw) {
+        if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);
+        else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);
+    } else if (di) {
+        if (prim == 6 || prim == 7) {
+                                        // indexed triangle fans / quads (13 Sentinels): at replay the indices are read from guest memory and expanded into a 32-bit triangle list in this frame's arena (as for 8-bit indices)
+            int isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4;
+            uint32_t nt = prim == 7 ? (uint32_t)(di->count / 4) * 2 : di->count >= 3 ? (uint32_t)di->count - 2 : 0;
+            if (!nt) return;
+            void *mb; uint64_t mo; const uint8_t *src;
+            if (!mtl_addr(di->ibuf, (uint64_t)di->count * isz, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
+            if (pend_hits(di->ibuf, (uint64_t)di->count * isz)) RED_ONCE(73, "triangle fan / quad index buffer has GPU-side writes in this submission: expanded from the current content");
+            src += mo;
+            __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)nt * 12 + 15) & ~(size_t)15, &ab); (void)ab;
+            uint32_t *d = (uint32_t *)(void *)at.cpu;
+            // With primitive restart on, the restart index (compared before the base vertex is added) ends a fan or quad and the next one starts after it: they were joined across it,
+            // and the extra triangles cleared parts of Luigi's Mansion 3's cached shadow depth (straight light edges on the garage floor, PR #110). At most nt triangles come out
+            uint32_t count = nvn_expand_primitive(d, src, (uint32_t)di->count, (unsigned)isz, (unsigned)prim, S.restart.on, S.restart.index);
+            if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, at.gpu, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+            return;
+        }
+        if (di->itype == 0) {
+                                // 8-bit indices: Metal only has 16 / 32-bit. At replay they are read from guest memory and widened to 16-bit in this frame's arena (SMBW's full-screen passes and the final copy into the window all use 8-bit indices; without this the whole screen is black)
+            if (!di->count) return;
+            if (prim == 3 || prim == 5 || prim == 11 || prim == 13) { static int once; if (!once++) MLOG("8-bit indices in a strip (primitive %d, first case pass %llu): a primitive restart index 0xff stays 0x00ff when widened, which Metal does not restart on", prim, g_stat_pass); }
+            const wide_ent *w = wide_wanted(di) ? wide_find(di) : NULL;
+            if (w && w->gpu) {   // written earlier in this submission: widened on the GPU before this pass (wide_run)
+                enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, w->gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+                return;
+            }
+            void *mb; uint64_t mo; const uint8_t *src;
+            if (!mtl_addr(di->ibuf, di->count, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
+            if (pend_hits(di->ibuf, di->count)) RED_ONCE(48, "8-bit index buffer has GPU-side writes in this submission and the GPU expansion failed: expanded from the current content");
+            __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
+            uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
+            for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
+            enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, at.gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+            return;
+        }
+        uint64_t gpu, rem = 0;
+        if (!ib_gpu_addr(di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), &gpu, &rem)) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
+        if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, rem,
+                di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+    }
+}
+// Read marks in a probe frame without changing its picture (DM_NVN_POOL_MARK_SPLIT, default 1; docs/reference/shaders.md, "Read marks changed the picture of probe frames").
+// On Apple GPUs a fragment function with a device/texture store and no [[early_fragment_tests]] writes and tests depth as interpolated position.z instead of rasterizer depth (~1% of pixels
+// off by 1+ ULP, breaking EQUAL passes). A probe frame's draw whose marks would hit that path (pm_depth_late) draws with the unmarked steady pipeline, then issues a non-writing marking
+// draw of the same geometry (dm_pool_mark compiled in, zero colour write mask, no blend/a2c/atest/logic, no depth/stencil test or write, no occlusion counting) without mutating S or
+// recording/predicting synthetic marking pipelines.
+static unsigned long long g_pm_split_draws, g_pm_split_skipped;
+static id<MTLDepthStencilState> pm_nop_dss(void) {
+    static id<MTLDepthStencilState> s; static id<MTLDevice> dev;
+    if (!s || dev != g_dev) { dev = g_dev; s = [g_dev newDepthStencilStateWithDescriptor:[MTLDepthStencilDescriptor new]]; }
+    return s;
+}
+static id<MTLRenderPipelineState> pm_mark_pso(NvProg *pr, int use_pull) {
+    __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+    if (!vs || !fs) return nil;
+    pso_key k; pso_key_fill(&k, vs, fs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+    k.chmask = 0; k.blend_en = 0; memset(k.blend, 0, sizeof k.blend);
+    k.a2c = 0; k.atest = 0; k.logic = 0; k.early_read_only = 0; k.pool_mark_off = 0;
+    pso_key_norm(&k, 0);
+    if (use_pull) {
+        if (!pull_conversion(vs, &k)) return nil;   // a hybrid_get stand-in already ran with dm_pool_mark_off = false
+        __unsafe_unretained id<MTLRenderPipelineState> h = hm_get_id(&g_pso_hy, &k);
+        if (h) return h;
+        if (hm_get_id(&g_pso_pull_fail, &k)) return nil;
+        MTLRenderPipelineDescriptor *d = pso_desc_pull(&k, vs, fs);
+        NSError *e = nil; id<MTLRenderPipelineState> ps = d ? pso_build(d, pso_off(&k, fs, 0), &e) : nil;
+        if (!ps) { hm_put_id(&g_pso_pull_fail, &k, NSNull.null); return nil; }
+        hm_put_id(&g_pso_hy, &k, ps);
+        return hm_get_id(&g_pso_hy, &k);
+    }
+    __unsafe_unretained id<MTLRenderPipelineState> c = hm_get_id(&g_pso, &k);
+    if (c) return c;
+    if (hm_get_id(&g_pso_fail, &k)) return nil;
+    NSError *e = nil;
+    id<MTLRenderPipelineState> ps = pso_build(pso_desc(&k, vs, fs, nil, 0), pso_off(&k, fs, 0), &e);
+    if (!ps) { hm_put_id(&g_pso_fail, &k, NSNull.null); return nil; }
+    hm_put_id(&g_pso, &k, ps);
+    return hm_get_id(&g_pso, &k);
+}
+static void pm_mark_draw(__unsafe_unretained id en, NvProg *pr, int use_pull, MTLPrimitiveType mp, int prim, const p_draw *dw, const p_draw_idx *di, uint64_t mdx, __unsafe_unretained id<MTLRenderPipelineState> ps) {
+    __unsafe_unretained id<MTLRenderPipelineState> mps = pm_mark_pso(pr, use_pull);
+    if (!mps) {
+        if (!use_pull && !g_pm_split_skipped++)
+            MLOG("pool read marks: no marking pipeline for vertex %s fragment %s: this draw's reads are not marked in this probe frame",
+                 pr->sh[0] ? pr->sh[0]->key : "-", pr->sh[1] ? pr->sh[1]->key : "-");
+        return;
+    }
+    int vis = g_enc_vis;
+    if (vis) enc_r_visibility(en, MTLVisibilityResultModeDisabled, 0);
+    enc_r_pso(en, mps); enc_r_dss(en, pm_nop_dss());
+    draw_issue(en, mp, prim, dw, di, mdx, 0);
+    enc_r_pso(en, ps); g_enc_pso = ps;
+    if (g_enc_dss) enc_r_dss(en, g_enc_dss);
+    if (vis) enc_r_visibility(en, MTLVisibilityResultModeCounting, (NSUInteger)(vis - 1) * 8);
+    if (!g_pm_split_draws++) MLOG("pool read marks: probe frames split late-depth draws so steady depth is preserved (DM_NVN_POOL_MARK_SPLIT)");
+}
+static int pm_split_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NVN_POOL_MARK_SPLIT", 1); return m; }
+// True when compiling dm_pool_mark into pr's fragment shader would move depth testing or depth writing onto Apple Silicon's late interpolated-position.z path.
+// Covers both depth-writing draws and read-only depth-testing draws whose selected entry lacks [[early_fragment_tests]].
+static int pm_depth_late(NvProg *pr, int early_read_only) {
+    __unsafe_unretained NvShader *fs = pr->sh[1];
+    if (!fs || !fs->rf.tex_pool || fs->rf.writes_depth || !g_pass.hd || !S.ds.dt) return 0;
+    if (!S.ds.dw && S.ds.df == NVN_DEPTH_FUNC_ALWAYS) return 0;
+    if (fs->rf.early_z) return 0;
+    if (fs->early_fn && (!fs->early_read_only || early_read_only) && !S.ms.a2c &&
+        !atest_key(fs, g_pass.cfmt, NULL) && !lop_on()) {
+        uint32_t cls = 0;
+        int dual = 0;
+        if (fs->rf.color_known && (fs->rf.color_mask & 2) && g_pass.cfmt[0] && (S.color.blend_en & 1) && !pf_int_kind((MTLPixelFormat)g_pass.cfmt[0])) {
+            blend_st b = adv_blend(S.blend[0]);
+            dual = blend_is_src1(b.src_rgb) || blend_is_src1(b.dst_rgb) || blend_is_src1(b.src_a) || blend_is_src1(b.dst_a);
+        }
+        if (!dual && !pso_cls_cfmt(g_pass.cfmt, fs, &cls)) return 0;
+    }
+    return 1;
+}
+// Plain draw path only, and only when issuing the geometry a second time repeats nothing except read marks (no storage/image writes, no transform feedback).
+static int pm_split_ok(NvProg *pr) {
+    return sw_on(pm_split_mode()) && !g_mtk.on && !g_geo_mesh.on && !g_wl.on && !g_fsp_pass && !g_geo_program && !g_sm_pass && !g_pso_lmap && !(g_fb_tseq == g_draw_seq && g_fb_tfn) &&
+        !S.rast_discard && !S.tf_on && !ms_on() && !prog_swrites(pr);
+}
 static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!dw && !di) return;
     g_draw_binst = (uint32_t)(dw ? dw->base_instance : di->base_instance);   // c0 + 0x644 of the stages that read the driver segment (encode_args)
@@ -23036,7 +23187,10 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     // … and on whether a sampler the draw binds has a border colour twin (pso_key.border), early-depth read-only eligibility, or pool read-mark elision.
     int border = prog_border(pr);
     int early_read_only = pso_early_read_only(pr->sh[1]);
-    int pm_off = ((pr->sh[0] && pr->sh[0]->rf.pool) || (pr->sh[1] && pr->sh[1]->rf.pool)) && pool_mark_off();
+    int pool_rd = (pr->sh[0] && pr->sh[0]->rf.pool) || (pr->sh[1] && pr->sh[1]->rf.pool);
+    int pm_off = pool_rd && pool_mark_off();
+    int pm_split = pool_rd && !pm_off && pm_depth_late(pr, early_read_only) && pm_split_ok(pr);
+    if (pm_split) pm_off = 1;
     uint8_t pso_flags = (uint8_t)((border != 0) | ((early_read_only != 0) << 1) | ((pm_off != 0) << 2));
     static uint8_t cur_pso_flags;
     static __unsafe_unretained id<MTLRenderPipelineState> cur_ps; static NvProg *cur_pr; static uint64_t cur_ps_pass; static int cur_pull;   // cur_pull: a hybrid (pulling) pipeline, asked for again at the next draw
@@ -23057,7 +23211,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
                              pr->pso_c_ps && pr->pso_c_stgen == g_pso_st_sgen && pr->pso_c_pass == g_pass.serial && pr->pso_c_flags == pso_flags, 1)) {
             cur_ps = (__bridge id<MTLRenderPipelineState>)pr->pso_c_ps; cur_pull = 0; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = 0;
         } else {
-            g_pso_amp = g_sm_pass; cur_ps = pso_get(pr, nil); g_pso_amp = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
+            g_pso_amp = g_sm_pass; cur_ps = pso_get_pm(pr, pm_split ? 1 : -1); g_pso_amp = 0; cur_pull = g_pso_pull; cur_pr = pr; cur_ps_pass = g_pass.serial; cur_pso_flags = pso_flags; g_pso_dirty = !cur_ps || cur_pull;
             if (cur_ps && !cur_pull && !S.rast_discard && !g_sm_pass && !g_pso_lmap && !ms_on() && pc_tp() == g_pc_rep_tp) {
                 pr->pso_c_ps = (__bridge void *)cur_ps; pr->pso_c_stgen = g_pso_st_sgen; pr->pso_c_pass = g_pass.serial; pr->pso_c_flags = pso_flags;
             }
@@ -23241,68 +23395,8 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         else enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, g_geo_indices, g_geo_index_bytes, g_geo_args);
         return;
     }
-    // A draw with 0 primitives (the game does send count=0) draws no pixels, so skip encoding; Metal requires the count to be non-zero, otherwise the validation layer aborts on the spot (measured on the camp / wilderness / combat pages)
-    if ((dw && dw->ind) || (di && di->ind)) {   // DrawArraysIndirect / DrawElementsIndirect: NVN's argument records {count, instances, first, base instance} and {count, instances, first index,
-        // base vertex, base instance} have the layouts of MTLDrawPrimitivesIndirectArguments and MTLDrawIndexedPrimitivesIndirectArguments; quads, fans and 8-bit indices use the converted ones (ixc_run)
-        const ixc_ent *e = ixc_wanted(dw, di) ? ixc_find(dw, di) : NULL; void *ab; uint64_t ao, ag = 0, ig, il = 0;
-        uint64_t ind = dw ? dw->ind : di->ind;
-        if (ixc_wanted(dw, di)) { if (e && e->args) enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, e->ixb, e->ixlen, e->args); else RED_ONCE(88, "indirect draw skipped: the arguments for primitive %d were not converted (argument address %#llx is in no memory pool, or the conversion pipeline was not created)", prim, (unsigned long long)ind); }
-        else if (!mdx && !mtl_gpu_addr(ind, dw ? 16 : 20, &ab, &ao, &ag)) RED_ONCE(88, "indirect draw skipped: argument address %#llx is in no memory pool", (unsigned long long)ind);
-        else if (dw) { enc_r_draw_indirect(en, mp, mdx ? mdx : ag); if (mdx) mdx_chain(dw->mdi_cnt, dw->mdi_i, mp, MTLIndexTypeUInt32, 0, 0); }
-        else if (!ib_gpu_addr(di->ibuf, 1, &ig, &il)) { void nvn_vpool_note(uint64_t, char *, size_t); char nb[256] = ""; nvn_vpool_note(di->ibuf, nb, sizeof nb);
-            RED_ONCE(22, "indirect indexed draw skipped: index buffer %#llx is in no memory pool (pass %llu)%s", (unsigned long long)di->ibuf, (unsigned long long)g_stat_pass, nb); }
-        else { MTLIndexType ty = di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32;
-            enc_r_draw_indexed_indirect(en, mp, ty, ig, il, mdx ? mdx : ag); if (mdx) mdx_chain(di->mdi_cnt, di->mdi_i, mp, ty, ig, il); }
-    } else if (dw && prim == 7) {   // Quads: shared indices 0,1,2,0,2,3
-        quad_ib_make();
-        if (dw->count >= 4) enc_r_draw_indexed(en, mp, (dw->count / 4) * 6, MTLIndexTypeUInt32, g_quad_gpu, g_quad_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
-    } else if (dw && prim == 6) {   // triangle fans (13 Sentinels): shared indices (0, i, i+1), first as the base vertex
-        fan_ib_make();
-        if (dw->count >= 3) enc_r_draw_indexed(en, mp, (dw->count - 2) * 3, MTLIndexTypeUInt32, g_fan_gpu, g_fan_ib.length, dw->instances > 0 ? dw->instances : 1, dw->first, dw->base_instance);
-    } else if (dw) {
-        if (dw->count && (dw->instances > 1 || dw->base_instance)) enc_r_draw_instanced(en, mp, dw->first, dw->count, dw->instances > 0 ? dw->instances : 1, dw->base_instance);
-        else if (dw->count) enc_r_draw(en, mp, dw->first, dw->count);
-    } else {
-        if (prim == 6 || prim == 7) {
-                                        // indexed triangle fans / quads (13 Sentinels): at replay the indices are read from guest memory and expanded into a 32-bit triangle list in this frame's arena (as for 8-bit indices)
-            int isz = di->itype == 0 ? 1 : di->itype == 1 ? 2 : 4;
-            uint32_t nt = prim == 7 ? (uint32_t)(di->count / 4) * 2 : di->count >= 3 ? (uint32_t)di->count - 2 : 0;
-            if (!nt) return;
-            void *mb; uint64_t mo; const uint8_t *src;
-            if (!mtl_addr(di->ibuf, (uint64_t)di->count * isz, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
-            if (pend_hits(di->ibuf, (uint64_t)di->count * isz)) RED_ONCE(73, "triangle fan / quad index buffer has GPU-side writes in this submission: expanded from the current content");
-            src += mo;
-            __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)nt * 12 + 15) & ~(size_t)15, &ab); (void)ab;
-            uint32_t *d = (uint32_t *)(void *)at.cpu;
-            // With primitive restart on, the restart index (compared before the base vertex is added) ends a fan or quad and the next one starts after it: they were joined across it,
-            // and the extra triangles cleared parts of Luigi's Mansion 3's cached shadow depth (straight light edges on the garage floor, PR #110). At most nt triangles come out
-            uint32_t count = nvn_expand_primitive(d, src, (uint32_t)di->count, (unsigned)isz, (unsigned)prim, S.restart.on, S.restart.index);
-            if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, at.gpu, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
-            return;
-        }
-        if (di->itype == 0) {
-                                // 8-bit indices: Metal only has 16 / 32-bit. At replay they are read from guest memory and widened to 16-bit in this frame's arena (SMBW's full-screen passes and the final copy into the window all use 8-bit indices; without this the whole screen is black)
-            if (!di->count) return;
-            if (prim == 3 || prim == 5 || prim == 11 || prim == 13) { static int once; if (!once++) MLOG("8-bit indices in a strip (primitive %d, first case pass %llu): a primitive restart index 0xff stays 0x00ff when widened, which Metal does not restart on", prim, g_stat_pass); }
-            const wide_ent *w = wide_wanted(di) ? wide_find(di) : NULL;
-            if (w && w->gpu) {   // written earlier in this submission: widened on the GPU before this pass (wide_run)
-                enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, w->gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
-                return;
-            }
-            void *mb; uint64_t mo; const uint8_t *src;
-            if (!mtl_addr(di->ibuf, di->count, &mb, &mo) || !(src = [(__bridge id<MTLBuffer>)mb contents])) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
-            if (pend_hits(di->ibuf, di->count)) RED_ONCE(48, "8-bit index buffer has GPU-side writes in this submission and the GPU expansion failed: expanded from the current content");
-            __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 2 + 15) & ~(size_t)15, &ab); (void)ab;
-            uint16_t *d = (uint16_t *)(void *)at.cpu; src += mo;
-            for (int32_t i = 0; i < di->count; i++) d[i] = src[i];
-            enc_r_draw_indexed(en, mp, di->count, MTLIndexTypeUInt16, at.gpu, (NSUInteger)di->count * 2, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
-            return;
-        }
-        uint64_t gpu, rem = 0;
-        if (!ib_gpu_addr(di->ibuf, (uint64_t)di->count * (di->itype == 1 ? 2 : 4), &gpu, &rem)) { RED_ONCE(22, "index buffer is in no memory pool"); return; }
-        if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, rem,
-                di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
-    }
+    draw_issue(en, mp, prim, dw, di, mdx, !pm_split);   // a probe frame's split draw is not chained: the next draw of a multi-draw comes back here for its own marks
+    if (pm_split) pm_mark_draw(en, pr, cur_pull, mp, prim, dw, di, mdx, ps);
 }
 // Compute pipelines by shader and whether the pipeline is without the border corrections: a dispatch takes that function unless a sampler it binds needs them (border_need, cps_new_b),
 // as a draw does, and the prewarm builds the common one

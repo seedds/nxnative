@@ -64,6 +64,8 @@ def raster_facts(stage, src):
         out = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
         mem = out.group(1) if out else ''
         return {'discard': int('discard_fragment' in src), 'sample_mask': int('sample_mask' in mem), 'primitive_id': int('[[primitive_id]]' in src),
+                'early_z': int(bool(re.search(r'^\s*\[\[\s*early_fragment_tests\s*\]\]\s+fragment\b', src, re.M))),
+                'writes_depth': int(bool(re.search(r'\[\[\s*depth\(', src))),
                 'colors': sorted({int(x) for x in re.findall(r'\[\[color\((\d+)\)\]\]', mem)}),
                 # the colour outputs main0 declares float, unsigned and signed (bitmaps): a pipeline whose target takes another class takes the typed-output entry point (nvn_mtl.m pso_desc)
                 **{k: sum(1 << int(c) for ty, c in re.findall(r'^\s*(\w+)\s+\w+\s*\[\[color\((\d+)\)[^\]]*\]\];', mem, re.M) if ty.startswith(p))

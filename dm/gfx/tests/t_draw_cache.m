@@ -401,6 +401,142 @@ static void test_pso_dyn_vbuf_border_udc(uint8_t *pool) {
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "render cache sub completed");
 }
 
+static id<MTLTexture> make_tex_sz(tex_t *t, uint64_t serial, int fmt, int w, int h, MTLStorageMode mode) {
+    *t = (tex_t){.magic = MAGIC('T', 'E', 'X', 0), .serial = serial};
+    t->d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = fmt, .width = (uint32_t)w, .height = (uint32_t)h, .depth = 1, .levels = 1, .samples = 1};
+    MTLTextureDescriptor *d = tex_desc(t, 0); d.storageMode = mode;
+    id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
+    CHECK(mt != nil, "created sized Metal texture");
+    res_add(mt); mtl_tex_init(t); serial_put(serial, mt);
+    return mt;
+}
+
+static void test_probe_split_depth(void) {
+    NSError *err = nil;
+    MTLCompileOptions *opt = [MTLCompileOptions new];
+    opt.preserveInvariance = YES;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+        "constant bool dm_pool_mark_off [[function_constant(218)]];\n"
+        "template<typename P> static inline __attribute__((always_inline)) uint dm_pool_mark(constant P* p, uint i) {\n"
+        "    if (!is_function_constant_defined(dm_pool_mark_off) || !dm_pool_mark_off) {\n"
+        "        device uint* w = reinterpret_cast<device uint*>(p->seen) + (i >> 5);\n"
+        "        uint b = 1u << (i & 31u);\n"
+        "        if (!(*w & b)) atomic_fetch_or_explicit(reinterpret_cast<device atomic_uint*>(w), b, memory_order_relaxed);\n"
+        "    }\n"
+        "    return i;\n"
+        "}\n"
+        "struct spvPool_t { uint n; ulong seen; array<texture2d<float>, 1> e; };\n"
+        "struct Args { constant spvPool_t* t [[id(0)]]; };\n"
+        "struct VO { float4 p [[position, invariant]]; };\n"
+        "static inline float4 slope_v(uint i, uint j) {\n"
+        "    float x = -0.95f + 1.9f * float(i) / 16.0f + 0.015f * sin(float(i * 7 + j * 3));\n"
+        "    float y = -0.95f + 1.9f * float(j) / 16.0f + 0.015f * cos(float(i * 5 + j * 11));\n"
+        "    float z = 0.3f + 0.25f * x + 0.17f * y + 0.05f * sin(7.0f * x) * cos(5.0f * y);\n"
+        "    float w = 1.0f + 0.6f * (x + 1.0f);\n"
+        "    return float4(x * w, y * w, z * w, w);\n"
+        "}\n"
+        "vertex VO vs_slope(uint vid [[vertex_id]]) {\n"
+        "    uint q = vid / 6u, c = vid % 6u, i = q / 16u, j = q % 16u;\n"
+        "    uint di[6] = {0, 1, 0, 1, 1, 0}, dj[6] = {0, 0, 1, 0, 1, 1};\n"
+        "    return {slope_v(i + di[c], j + dj[c])};\n"
+        "}\n"
+        "fragment float4 fs_pool_discard(VO in [[stage_in]], constant Args& a [[buffer(0)]]) {\n"
+        "    uint idx = dm_pool_mark(a.t, min(7u, a.t->n));\n"
+        "    float4 s = (&a.t->e[0])[idx].read(uint2(0, 0), 0);\n"
+        "    if (in.p.x < -10.0f) discard_fragment();\n"
+        "    return float4(0.2f, s.g, 0.2f, 1.0f);\n"
+        "}\n"
+        "fragment float4 fs_eq_red(VO in [[stage_in]]) { (void)in; return float4(1.0f, 0.0f, 0.0f, 1.0f); }\n"
+        options:opt error:&err];
+    CHECK(lib != nil, "compiled probe split depth test shaders");
+    if (!lib) { fprintf(stderr, "%s\n", err.localizedDescription.UTF8String); return; }
+
+    NvShader *vs = [NvShader new]; vs->stage = 0; vs->fn = fn_load(lib, @"vs_slope", &err); snprintf(vs->key, sizeof vs->key, "8800000000000020_b");
+    NvShader *fsp = [NvShader new]; fsp->stage = 1; fsp->fn = fn_load(lib, @"fs_pool_discard", &err); snprintf(fsp->key, sizeof fsp->key, "8800000000000021_b");
+    fsp->rf.color_known = 1; fsp->rf.color_mask = 1; fsp->rf.may_discard = 1;
+    fsp->rf.bindless = 1; fsp->rf.pool = 1; fsp->rf.tex_pool = 1; fsp->rf.nb = 1;
+    fsp->rf.b[0] = (nvn_rbind){.kind = NVN_RB_TEXP, .aid = 0, .dtt = MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+    fsp->ae = [fsp->fn newArgumentEncoderWithBufferIndex:0]; fsp->arg_len = fsp->ae.encodedLength;
+    NvShader *fsr = [NvShader new]; fsr->stage = 1; fsr->fn = fn_load(lib, @"fs_eq_red", &err); snprintf(fsr->key, sizeof fsr->key, "8800000000000022_b");
+    fsr->rf.color_known = 1; fsr->rf.color_mask = 1;
+
+    NvProg *prP = [NvProg new]; prP->sh[0] = vs; prP->sh[1] = fsp;
+    NvProg *prR = [NvProg new]; prR->sh[0] = vs; prR->sh[1] = fsr;
+    prog_t pP = {.magic = MAGIC('P','R','O','G'), .serial = 94001}; serial_put(pP.serial, prP);
+    prog_t pR = {.magic = MAGIC('P','R','O','G'), .serial = 94002}; serial_put(pR.serial, prR);
+
+    const int W = 256, H = 256;
+    tex_t ctex, dtex, sampled;
+    id<MTLTexture> ct = make_tex_sz(&ctex, 94010, NVN_FORMAT_RGBA8, W, H, MTLStorageModeShared);
+    make_tex_sz(&dtex, 94011, NVN_FORMAT_DEPTH32F, W, H, MTLStorageModePrivate);
+    make_tex_sz(&sampled, 94012, NVN_FORMAT_RGBA8, 4, 4, MTLStorageModeShared);
+    mtl_reg_tex(7, &sampled, NULL);
+    (void)pool_seen_gpu_t(MTLTextureType2D);   // ensure g_seen_buf exists so pool_mark_off() is active
+    pool_seen_clear(7);
+
+    // Force a probe frame (f % 30 == 0 -> pool_mark_off() == 0).
+    uint64_t saved_frame = atomic_load(&g_cur_frame);
+    atomic_store(&g_cur_frame, 30);
+    CHECK(pool_mark_off() == 0, "frame 30 is a probe frame (pool_mark_off == 0)");
+
+    mtl_sub_begin(); state_reset();
+    memset(&R, 0, sizeof R);
+    R.rt.n = 1; R.rt.color[0] = &ctex; R.rt.depth = &dtex; R.has_rt = 1; g_setrt_n++;
+    R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake(0, 0, 0, 0);
+    R.clear_d = 1; R.cd = 1.0;
+
+    p_viewports vp = {.first = 0, .n = 1, .v = {{0, 0, (float)W, (float)H}}};
+    state_op(OP_VIEWPORTS, &vp);
+    p_depth_range dr = {.n = 0.0f, .f = 1.0f};
+    state_op(OP_DEPTH_RANGE, &dr);
+    p_scissor sc = {.x = 0, .y = 0, .w = W, .h = H};
+    state_op(OP_SCISSOR, &sc);
+    p_bind_state st_col = {.kind = 1}; color_st col_plain = {.alpha_func = NVN_ALPHA_FUNC_ALWAYS, .logic_op = NVN_LOGIC_OP_COPY}; memcpy(st_col.bytes, &col_plain, sizeof col_plain);
+    state_op(OP_BIND_STATE, &st_col);
+    p_bind_state st_ch = {.kind = 2}; chmask_st cm_all = {.mask = 0xfu}; memcpy(st_ch.bytes, &cm_all, sizeof cm_all);
+    state_op(OP_BIND_STATE, &st_ch);
+    p_bind_state st_ms = {.kind = 3}; ms_st ms_plain = {0}; memcpy(st_ms.bytes, &ms_plain, sizeof ms_plain);
+    state_op(OP_BIND_STATE, &st_ms);
+    p_bind_state st_ds1 = {.kind = 5};
+    ds_st ds1 = {.dt = 1, .dw = 1, .df = NVN_DEPTH_FUNC_LESS, .st = 0, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1};
+    memcpy(st_ds1.bytes, &ds1, sizeof ds1);
+    state_op(OP_BIND_STATE, &st_ds1);
+
+    // Pass 1: discarding depth-writing pool draw on a probe frame -> must split cleanly.
+    p_bind_program bpP = {.prog = &pP, .stages = 3}, bpR = {.prog = &pR, .stages = 3};
+    state_op(OP_BIND_PROGRAM, &bpP);
+    unsigned long long splits0 = g_pm_split_draws;
+    p_draw mesh_draw = {.prim = 4, .first = 0, .count = 16 * 16 * 6, .instances = 1};
+    draw_(&mesh_draw, NULL);
+    CHECK(g_pm_split_draws == splits0 + 1, "probe-frame discarding depth-writing pool draw split into steady + mark draws");
+    CHECK(S.chmask.mask == 0xfu && S.ds.dt == 1 && S.ds.dw == 1 && g_pso_dirty == 0 && g_dss_dirty == 0,
+          "pm_mark_draw preserved S and did not dirty PSO/DSS caches");
+    rp_end();
+
+    // Pass 2: EQUAL depth redraw (loaded depth) must match every single covered pixel (0 1-ULP misses).
+    p_bind_state st_ds2 = {.kind = 5};
+    ds_st ds2 = {.dt = 1, .dw = 0, .df = NVN_DEPTH_FUNC_EQUAL, .st = 0, .sf_f = NVN_STENCIL_FUNC_ALWAYS, .sf_b = NVN_STENCIL_FUNC_ALWAYS, .fail_f = 1, .zfail_f = 1, .zpass_f = 1, .fail_b = 1, .zfail_b = 1, .zpass_b = 1};
+    memcpy(st_ds2.bytes, &ds2, sizeof ds2);
+    state_op(OP_BIND_STATE, &st_ds2);
+    state_op(OP_BIND_PROGRAM, &bpR);
+    draw_(&mesh_draw, NULL);
+    rp_end();
+
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "probe split depth sub completed");
+
+    uint8_t *px = calloc((size_t)W * H * 4, 1);
+    [ct getBytes:px bytesPerRow:(NSUInteger)W * 4 fromRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0];
+    int covered = 0, eq_fail = 0;
+    for (int i = 0; i < W * H * 4; i += 4) if (px[i + 3]) { covered++; if (px[i] != 255) eq_fail++; }
+    free(px);
+    CHECK(covered > 40000, "sloped perspective mesh rasterized over target");
+    CHECK(eq_fail == 0, "probe-frame split preserved rasterizer depth (0 Pass-2 EQUAL failures)");
+    uint32_t seen0 = g_seen_buf ? ((const uint32_t *)g_seen_buf.contents)[0] : 0;
+    CHECK((seen0 & (1u << 7)) != 0, "marking draw recorded texture ID 7 in g_seen_buf");
+    atomic_store(&g_cur_frame, saved_frame);
+}
+
 int main(void) {
     @autoreleasepool {
         mtl_init();
@@ -412,6 +548,7 @@ int main(void) {
             mtl_pool_add(pool, plen);
             test_cbsize_and_arg_patch(pool);
             test_pso_dyn_vbuf_border_udc(pool);
+            test_probe_split_depth();
             mtl_drain();
             mtl_pool_del(pool);
             munmap(pool, plen);

@@ -140,6 +140,7 @@ struct GameIcon: View {
 enum Symbols {
     static let rows: [String: String] = [
         "DM_FPS_TARGET": "fps.bitmap",
+        "DM_VARIABLE_STEP": "speedometer",
         "DM_FRAMEGEN": "film.stack",
         "DM_DYNAMIC_RESOLUTION": "square.resize",
         "DM_RENDER_SCALE": "arrow.up.left.and.arrow.down.right",

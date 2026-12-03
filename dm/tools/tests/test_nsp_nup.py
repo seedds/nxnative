@@ -1156,7 +1156,7 @@ class Programs(Base):
                          get=lambda k, d='': 'Game.ipa' if k == 'ipa' else d,
                          table=lambda n: self.dir / 'missing.tsv')
         gm = mock.Mock(load=lambda tid: prof if tid == f'{S2:016X}' else None, by_title=lambda *a, **k: prof, by_build=lambda *a, **k: None)
-        with mock.patch.dict(sys.modules, {'game': gm}), \
+        with mock.patch.dict(sys.modules, {'game': gm}), mock.patch.object(nsp, 'gamemod', gm), \
              mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
              mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \

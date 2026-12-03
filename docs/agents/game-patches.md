@@ -79,6 +79,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Cyberpunk 2077](#cyberpunk-2077) | 0 | 0 | 4 | 0 | 0 | `build` → `engine` |
 | [DARK SOULS: REMASTERED](#dark-souls-remastered) | 2 | 0 | 4 | 0 | 0 | `build` → `game`, `game` |
 | [Diablo II: Resurrected](#diablo-ii-resurrected) | 2 | 0 | 0 | 1 | 0 | `game` |
+| [Digimon Story Cyber Sleuth: Complete Edition](#digimon-story-cyber-sleuth-complete-edition) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Digimon Story Time Stranger](#digimon-story-time-stranger) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 |
 | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` |
@@ -375,6 +376,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x1979bc`: offline allowed (last online within 30 days): cset w8,lt → mov w8,#1
   - cut `+0x1979c4`: offline allowed (no "User Last Online" setting): mov w8,wzr → mov w8,#1
 - **function-matched** (`main` of builds without CUTS): offline allowed without a recent Battle.net login: 1 function, 2 cuts
+
+### Digimon Story Cyber Sleuth: Complete Edition
+
+[Digimon Story Cyber Sleuth: Complete Edition](../../dm/games/010014E00DB56000/README.md), `010014E00DB56000`, [patches.py](../../dm/games/010014E00DB56000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: the SetFPS wrapper and its engine timing path match on v0 and 1.0.3: Cyber Sleuth scripted 60 fps. The game scripts choose 30 fps through SetFPS. Its native movie players select their rates through separate calls
+
+- **function-matched stub** (`main` of builds without STUBS): Cyber Sleuth scripted 60 fps: a function of 0x28 bytes, `+0x1c` in it
 
 ### Digimon Story Time Stranger
 

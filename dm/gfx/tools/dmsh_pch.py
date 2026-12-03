@@ -7,6 +7,7 @@
 # (dmsh_build.py MAC_RECORD, ios_metal.RECORD), and like dmsh_mtlcache.py this file is not part of the chain version: it never changes the code in an output, it only makes one faster and keeps the source's name out of it (_run).
 # One header per compile convention, made at the first compile of a process (about 2 s) and removed when it ends. Environment: DMSH_PCH=0 compiles without it.
 import atexit, os, shutil, subprocess, sys, tempfile, threading
+from typing import cast
 
 SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturecube_array', 'depth2d', 'depth2d_array', 'depthcube', 'depthcube_array')
 WRITTEN = ('texture2d', 'texture2d_array', 'texture3d')
@@ -105,9 +106,9 @@ def compile(metal, msl, air):
     """metal (the command up to its source, with -c) on msl → air. A compile that fails with the header runs again without it, so what a failure reports and raises (CalledProcessError) is the plain compile's"""
     pch = header(metal)
     if pch:
-        r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True)
+        r = _run([*metal, '-include-pch', pch], msl, air, capture_output=True, text=False)
         if not r.returncode:
-            sys.stderr.buffer.write(r.stderr); sys.stderr.flush()
+            sys.stderr.buffer.write(cast(bytes, r.stderr)); sys.stderr.flush()
             return
     try: _run(metal, msl, air, check=True)
     except subprocess.CalledProcessError: print(f'{msl}: does not compile (the messages above say <stdin>)', file=sys.stderr, flush=True); raise

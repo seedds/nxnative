@@ -17,6 +17,10 @@ On an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), the development build drew i
 
 In the Mac window, use J (A) to confirm and WASD to move. Skip the intro, choose **Start Single Player**, then accept the tutorial to reach Ground Zero. [The smoke route](smoke.tsv) repeats those steps from a fresh save. Declining the tutorial also reached the regular single-player survivor selection.
 
+## Found on this game
+
+- [GL window surfaces zero-initialized at creation](../../../docs/reference/rendering.md#gl-window-surfaces-zero-initialized-at-creation)
+
 ## Open
 
 - Two startup warnings had no observed gameplay effect. The runner calls `glDisable(GL_DITHER)`, which matches how the Metal GL backend already draws. The host also discarded a signal for an unbound system event. [Service-event producers follow the binding lifetime](../../../docs/reference/threads.md#service-event-producers-follow-the-binding-lifetime)

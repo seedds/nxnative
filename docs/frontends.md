@@ -62,7 +62,7 @@ Both launchers use the same Apple string table, [dm/ios/Sources/Resources/en.lpr
 
 The launcher follows the app's preferred system language. **Game language** (`DM_LANG`) still selects only the language of the game. The English strings stay available when a locale, key or optional JSON field is missing; older front ends can continue rendering the existing English text. Game names, version values, folder names and environment values are not translation keys.
 
-- Launcher buttons, status text and menus, including the cloud-save retry and pending-check controls, use their English text as keys. Preserve the `%@` placeholder in formatted text such as `Version %@` and `Quit %@`; a translator can reposition it with `%1$@`.
+- Launcher buttons, status text and menus, including the cloud-save retry and pending-check controls, use their English text as keys. Preserve the `%@` placeholder in formatted text such as `Ver. %@` and `Quit %@`; a translator can reposition it with `%1$@`.
 - Settings use stable keys: `setting.<env>.label`, `setting.<env>.note` (only for a nonempty note), `section.<section>`, and `setting.<env>.option.<value>`. For example, `setting.DM_OPMODE.option.0` translates **Handheld**; the stored value remains `"0"`. Adding a setting also adds its English entries to the shared table; the catalog test checks them against `settings.tsv` and the language list.
 - Third-party front ends can read the same tables or map these keys to their own localization system. They must keep raw option values, section identities, defaults and persistence keys unchanged.
 

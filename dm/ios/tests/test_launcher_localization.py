@@ -55,7 +55,7 @@ class LauncherLocalizationTests(unittest.TestCase):
                 'CFBundleExecutable': 'check', 'CFBundleDevelopmentRegion': 'en', 'CFBundlePackageType': 'APPL'}))
             translated = resources / 'fr.lproj'
             translated.mkdir()
-            strings = {'Play': 'Translated play', 'Try Again': 'Translated retry', 'Version %@': '%1$@ translated version',
+            strings = {'Play': 'Translated play', 'Try Again': 'Translated retry', 'Ver. %@': '%1$@ translated version',
                 'setting.DM_OPMODE.label': 'Translated console mode', 'setting.DM_OPMODE.option.0': 'Translated handheld',
                 'setting.DM_PRESENT_UPSCALE.note': 'Translated GPU note', 'setting.DM_LANG.option.ja': 'Translated Japanese',
                 'section.Game': 'Translated section', 'section.Controls': 'Translated section'}

@@ -10420,8 +10420,26 @@ static os_unfair_lock g_fn_dev_lock = OS_UNFAIR_LOCK_INIT;
 @interface FnDev : NSObject { @public id<MTLFunction> fn; } @end
 @implementation FnDev @end
 static NSMapTable *g_fn_dev;   // a function fn_spec left unspecialized → its stable specialization record (fn filled by fn_dev)
+// RS1 (T-204; the chain's side: the render-scale pass, its function constant dm_rscale_one at DMSH_RSCALE_FC in dmsh_abi.h): Ryujinx's scaled texel fetch reads
+// support_buffer.render_scale[i], compares it with 1.0 and otherwise rescales the coordinate. The host fills all 73 entries with DM_RSCALE_FILL once (support_buf) and never writes
+// them again, so every fetch takes the 1.0 path. A function that declares the bool constant dm_rscale_one is specialized with it true while the fill is 1.0 (rs1_on), which compiles the
+// helper out; one library either way. If the host ever scales (writes another value into the table), rs1_on must turn false: the constant is then left undefined and every fetch runs
+// the helper as before. pso_offline.py HOST_CONSTANTS sets it as here, so the bundled archive's keys match. A chain built with DMSH_RS1=0 declares no such constant, so nothing
+// is set; with no DMSH_RSCALE_FC in dmsh_abi.h (a chain without the pass), nothing changes either
+#define DM_RSCALE_FILL 1.0f   // the render scale support_buf writes into every entry: RS1's invariant (rs1_on)
+static int rs1_on(void) { return DM_RSCALE_FILL == 1.0f; }
+// cv gains dm_rscale_one = true when the entry declares it (decl: the entry's own function constants, from its unspecialized function); other functions' constant sets, and so their
+// archive keys, are unchanged
+static void rs1_cv(NSDictionary *decl, MTLFunctionConstantValues *cv) {
+#ifdef DMSH_RSCALE_FC
+    if (cv && rs1_on() && decl[@"dm_rscale_one"]) fc_set_bool(cv, DMSH_RSCALE_FC, YES);
+#else
+    (void)decl; (void)cv;
+#endif
+}
 static id<MTLFunction> fn_lib_spec(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
     if (!lib || !name || !cv) return nil;
+    rs1_cv([lib newFunctionWithName:name].functionConstantsDictionary, cv);
     return fn4_note(dev_fn(lib, name, cv, e), lib, name, cv);
 }
 static id<MTLFunction> fn_spec(id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv, NSError **e) {
@@ -10430,6 +10448,7 @@ static id<MTLFunction> fn_spec(id<MTLLibrary> lib, NSString *name, MTLFunctionCo
     id<MTLFunction> f = [lib newFunctionWithName:name];
     if (!f) { if (e) *e = [NSError errorWithDomain:@"dm" code:1 userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"no function %@ in the library", name]}]; return nil; }
     if (!f.functionConstantsDictionary.count) return fn4_note(f, lib, name, nil);
+    rs1_cv(f.functionConstantsDictionary, cv);
     os_unfair_lock_lock(&g_fn_dev_lock);
     if (!g_fn_dev) g_fn_dev = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];
     if (![g_fn_dev objectForKey:f]) [g_fn_dev setObject:[FnDev new] forKey:f];
@@ -10527,7 +10546,7 @@ static FnOff *fn_off(id<MTLFunction> f, int mask) {
         NSDictionary *fc = ld ? [ld.library newFunctionWithName:ld.name].functionConstantsDictionary : nil;   // the entry's, not f's: a specialized f lists no constants
         int border = (mask & FN_OFF_BORDER) && fc[@"dm_border_off"], blend = (mask & FN_OFF_BLEND) && fc[@"dm_blend_off"], pmark = (mask & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (mask & FN_OFF_SPARSE) && fc[@"dm_sparse_off"];
         if (!border && !blend && !pmark && !sparse) { o->none = 1; return nil; }
-        if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
+        if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); rs1_cv(fc, cv); }
         if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
         if (blend) fc_set_bool(cv, DMSH_BLEND_OFF_FC, YES);
         if (pmark) fc_set_bool(cv, DMSH_POOL_MARK_FC, YES);
@@ -16548,6 +16567,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
     if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
     fc_set_mwa(cv, fc);
+    rs1_cv(fc, cv);   // as fn_spec: the render-scale helper compiled out while the fill is 1.0
     return fn4_spec_desc(ld, cv);
 }
 static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
@@ -19833,7 +19853,8 @@ static id<MTLBuffer> support_buf(void) {
     static __strong id<MTLBuffer> b; if (b) return b;
     b = [g_dev newBufferWithLength:65536 options:MTLResourceStorageModeShared]; res_add(b);   // All 0 when newly created
     const int render_scale_off = 192;   // Measured MSL layout: alpha_test 0, is_bgra[8] 16, viewport_inverse 144, viewport_size 160, frag_scale_count 176, render_scale float4[73] 192 (take .x)
-    for (int i = 0; i < 73; i++) *(float *)((uint8_t *)b.contents + render_scale_off + 16 * i) = 1.0f;
+    // RS1's invariant: the only write of the table, the same value everywhere; while it is 1.0, the shaders' render-scale helper is compiled out (rs1_on, rs1_cv; pso_offline.py)
+    for (int i = 0; i < 73; i++) *(float *)((uint8_t *)b.contents + render_scale_off + 16 * i) = DM_RSCALE_FILL;
     return b;
 }
 static uint64_t support_gpu(void) { static uint64_t gpu; if (!gpu) gpu = support_buf().gpuAddress; return gpu; }
@@ -22383,6 +22404,7 @@ static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const 
     for (int q = 0; q < 8; q++) fc_set_bool(cv, 32u + (NSUInteger)q, (fbmask >> q & 1) != 0);
     for (int j = 0; j < fs->rf.nfo; j++) for (int q = 0; q < 8; q++) fc_set_bool(cv, 64u + 8u * (NSUInteger)j + (NSUInteger)q, lmap[q] == fs->rf.fo_color[j]);
     fc_set_mwa(cv, [lib newFunctionWithName:@"main0_f"].functionConstantsDictionary);
+    rs1_cv([lib newFunctionWithName:@"main0_f"].functionConstantsDictionary, cv);   // as fn_spec (RS1)
     NSError *e = nil; id<MTLFunction> f = fn4_note(dev_fn(lib, @"main0_f", cv, &e), lib, @"main0_f", cv);
     if (!f) MLOG("[RED] readable-tile version specialization failed %s (mask %02x): %s", fs->key, fbmask, e.localizedDescription.UTF8String);
     NvBfFn *s = [NvBfFn new]; s->k = k; s->fn = f;

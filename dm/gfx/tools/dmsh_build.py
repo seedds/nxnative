@@ -694,7 +694,8 @@ CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_ch
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()
                          + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()
                          + b'\0trunc_conv\0' + str(int(dmsh_rewrite.TRUNC_CONV)).encode()   # DMSH_TRUNC_CONV=0: trunc_conversion off
-                         + b'\0prefix\0' + str(int(dmsh_prefix.PREFIX)).encode()).hexdigest()   # DMSH_PREFIX=0: prefix varyings off
+                         + b'\0prefix\0' + str(int(dmsh_prefix.PREFIX)).encode()   # DMSH_PREFIX=0: prefix varyings off
+                         + b'\0rs1\0' + str(int(dmsh_rewrite.RS1)).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.
@@ -1004,6 +1005,7 @@ def finish(key, w, j, c1):
     src = dmsh_wide.constant_reads(src, read_only, dmsh_chain.storage_constant_mode())
     src = dmsh_rewrite.tg_fence(src)   # warp-synchronous shared memory: the translator's dmsh_tg_fence() as a simdgroup-scope fence (see tg_fence)
     src = dmsh_rewrite.border_emu(src)   # border colours Metal lacks (see border_emu)
+    src = dmsh_rewrite.render_scale_one(src)   # the render-scale table's reads as 1.0 under the host's dm_rscale_one (see render_scale_one; T-204 RS1)
     if j['stage'] == 'ps': src = dmsh_rewrite.frag_z_snap(src)[0]   # gl_FragCoord.z against a depth of its own surface (see frag_z_snap)
     try: src = dmsh_rewrite.uniform_tests(src)   # a uniform word tested against constants read by a volatile load per test, so the front end folds no switch (see uniform_tests)
     except ValueError as e: return 'uniform tests rewrite failed', str(e)[:160], None

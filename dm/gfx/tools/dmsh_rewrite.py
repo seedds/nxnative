@@ -977,6 +977,24 @@ template<typename V, typename T, typename... A> static inline __attribute__((alw
 BORDER_LIVE_FC = (f'constant bool dm_border_off [[function_constant({abi.BORDER_FC})]];\n'
                   'constant bool dm_border_live = !is_function_constant_defined(dm_border_off) || !dm_border_off;\n#define DM_BORDER_LIVE dm_border_live\n')
 
+# T-204 RS1 (Cardamom's family review; Nutmeg, chain side; Paprika, host side). Ryujinx's render scaling reads the support buffer's table _m5[i].x: the scaled texelFetch helper
+# compares |scale| with 1.0 and returns the coordinate unscaled when equal, and fragment shaders divide gl_FragCoord by _m5[0].x. This host never scales: nvn_mtl.m's support-buffer
+# fill writes 1.0 into all 73 entries (render_scale_off), and nothing else writes them (dmsh_fetch.py relies on it too). Under the function constant abi.RSCALE_FC, which the host
+# sets beside that fill, each read becomes the constant 1.0, so the helper returns its coordinate and x / 1.0 is x: exact by the host's invariant. Undefined (a host that does not
+# set it, or one that scales), every read loads the table as before
+RSCALE_FC_DECL = (f'constant bool dm_rscale_one [[function_constant({abi.RSCALE_FC})]];\n'
+                  'constant bool dm_rs1 = is_function_constant_defined(dm_rscale_one) && dm_rscale_one;\n')
+# DMSH_RS1=0 turns it off (in dmsh_build.CODE_FP)
+RS1 = os.environ.get('DMSH_RS1', '1') != '0'
+_RSCALE_READ = re.compile(r'^(\s*float (_\d+) = )((?:\(\*spvDescriptorSet0\.support_buffer\)|support_buffer)\._m5\[[^\]]+\]\.x);$', re.M)
+
+def render_scale_one(msl):
+    """float S = <support_buffer>._m5[I].x; → float S = dm_rs1 ? 1.0 : <support_buffer>._m5[I].x; with the function constant declared once (see RSCALE_FC_DECL)"""
+    if not RS1: return msl
+    out, n = _RSCALE_READ.subn(lambda m: f'{m.group(1)}dm_rs1 ? 1.0 : {m.group(3)};', msl)
+    if not n: return msl
+    return out.replace('using namespace metal;\n', 'using namespace metal;\n' + RSCALE_FC_DECL, 1)
+
 def border_emu(msl):
     """The samples of the argument buffer's textures through its sampler members, T.sample(S, args) → dm_bs(T.sample(S, args), block, bit, T, S_w, args) (see BORDER_HELPERS);
     the source unchanged when it samples through none. Only samples of float textures: an integer texture is not filtered, and its border colour is Maxwell's integer one, which

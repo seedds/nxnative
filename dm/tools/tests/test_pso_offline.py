@@ -97,6 +97,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('ios', '27.0')['dm_mwa3_fc'], (220, False))
+            self.assertEqual(po.HOST_CONSTANTS['dm_rscale_one'], (222, True))   # dmsh_abi.h DMSH_RSCALE_FC: RS1, as nvn_mtl.m rs1_cv sets it
 
     @unittest.skipUnless(shutil.which('xcrun'), 'needs the Metal compiler')
     def test_a_real_library(self):

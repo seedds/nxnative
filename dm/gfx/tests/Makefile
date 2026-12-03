@@ -457,6 +457,14 @@ t_dispatch_barrier: t_dispatch_barrier.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_dispatch_barrier.m $(MTL_T_SRC) $(FW)
 t_compute_loops: t_compute_loops.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_compute_loops.m $(MTL_T_SRC) $(FW)
+# Compute loop hit readback under DM_NVN_FAST_WAKE arena reuse, and deferred OP_UPDATE_UB ordering before NVN_RB_SBUFQ / NVN_RB_SBUFU dispatches
+t_loop_state: t_loop_state.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_loop_state.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_loop_state
+check_t_loop_state: t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_ARENA_SHARE=0 ./t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_ARENA_SHARE=0 ./t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_loop_state
 .PHONY: check_t_dispatch_barrier
 check_t_dispatch_barrier: t_dispatch_barrier
 	@set -e; for mode in full game; do for enc in 0 1; do \

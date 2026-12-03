@@ -202,6 +202,42 @@ static void alias_put(const alias_key *k, id o, uint64_t seen) {   // an entry k
 }
 id own_alias_get_locked(const alias_key *k) { return hm_get_id(&g_alias, k); }
 id own_alias_peek(const alias_key *k) { pthread_mutex_lock(&g_smu); id o = hm_get_id(&g_alias, k); pthread_mutex_unlock(&g_smu); return o; }
+int own_alias_has_any(const alias_key *k, const uint8_t *twins) {
+    if (!k || !k->pool) return 0;
+    pthread_mutex_lock(&g_smu);
+    int ok = nvn_hm_get(&g_alias, k) != NULL;
+    if (!ok && twins) {
+        alias_key tk; memcpy(&tk, k, sizeof tk);
+        for (int j = 0; j < 4 && twins[j] && !ok; j++) {
+            tk.d.format = twins[j];
+            ok = nvn_hm_get(&g_alias, &tk) != NULL;
+        }
+    }
+    pthread_mutex_unlock(&g_smu);
+    return ok;
+}
+int own_alias_overlaps(const alias_key *nk) {
+    if (!nk || !nk->pool || nk->off < 0) return 0;
+    nvn_texlayout L; nvn_tex_layout(&nk->d, &L);
+    if (!L.size) return 0;
+    int64_t lo = nk->off, hi = nk->off + (int64_t)L.size;
+    if (hi <= lo) return 0;
+    pthread_mutex_lock(&g_smu);
+    int hit = 0;
+    for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !hit; c++) {
+        uint64_t ck[2] = {nk->pool, (uint64_t)c};
+        const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
+        for (uint32_t i = 0; v && i < v->n; i++) {
+            const alias_key *k = &v->e[i].k;
+            if (k->off >= hi || v->e[i].end <= lo) continue;
+            if (c != (k->off > lo ? k->off : lo) >> ALIAS_CELL) continue;
+            if (!memcmp(k, nk, sizeof *k)) continue;
+            if (nvn_hm_get(&g_alias, k)) { hit = 1; break; }
+        }
+    }
+    pthread_mutex_unlock(&g_smu);
+    return hit;
+}
 void own_alias_put_locked(const alias_key *k, id o, uint64_t seen) { alias_put(k, o, seen); }
 int own_alias_del_locked(const alias_key *k) { return alias_del(k); }
 // A new shared texture takes over storage: entries of the same pool whose storage overlaps the new texture's under another description go, unless a live texture object still resolves

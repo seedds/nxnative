@@ -222,6 +222,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 for (int kk = 0; kk < k; kk++)
                 {
                     acc[i] = context.FPFusedMultiplyAdd(a[row, kk], b[c, kk], acc[i]);
+
+                    // nxnative: Ampere's f16-accumulator HMMA rounds after each block of 8 products (matching compute's simdgroup_matrix path in dmsh_rewrite.py).
+                    // Mask the packed half so Optimizer.PropagatePack does not fold UnpackHalf2x16(PackHalf2x16(x)) back to the unrounded f32 (as InstEmitAmpereAlu.AF2f does)
+                    if (!f32 && kk == 7 && k == 16)
+                    {
+                        acc[i] = context.UnpackHalf2x16Low(context.BitwiseAnd(context.PackHalf2x16(acc[i], ConstF(0f)), Const(0xffff)));
+                    }
                 }
             }
 

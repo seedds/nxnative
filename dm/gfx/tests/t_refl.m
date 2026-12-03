@@ -235,12 +235,27 @@ int main(void) { @autoreleasepool {
             @{@"kind": @"img_pool", @"arg_id": @2, @"msl_name": @"cp_ib_cb0_40000000_", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_*", @"elem": @"texture_buffer<int, access::write>"},
             @{@"kind": @"img_pool", @"arg_id": @3, @"msl_name": @"cp_ib_cb0_40000000_r32ui", @"msl_type": @"constant spvPool_cp_ib_cb0_40000000_r32ui*", @"elem": @"texture_buffer<uint, access::read_write>", @"atomic": @YES}]};
         check("B image pool: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
-        check("B image pool: pool flag", 1, r.pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
+        check("B image pool: pool flag", 1, r.pool); check("B image pool: tex_pool stays 0", 0, r.tex_pool); check("B image pool: bindless flag", 1, r.bindless); check("B image pool: dyn stays 0", 0, r.dyn);
         check("B image pool[0]: kind", NVN_RB_IMGP, r.b[0].kind); check("B image pool[0]: 3D", MTLTextureType3D, r.b[0].dtt); check("B image pool[0]: float", NVN_DPF_FLOAT, r.b[0].dpf); check("B image pool[0]: rw", 1, r.b[0].rw);
         check("B image pool[1]: kind", NVN_RB_IMGP, r.b[1].kind); check("B image pool[1]: 2D", MTLTextureType2D, r.b[1].dtt); check("B image pool[1]: uint", NVN_DPF_UINT, r.b[1].dpf); check("B image pool[1]: read-only", 0, r.b[1].rw);
         check("B image pool[2]: kind", NVN_RB_IMGP, r.b[2].kind); check("B image pool[2]: buffer", MTLTextureTypeTextureBuffer, r.b[2].dtt); check("B image pool[2]: sint", NVN_DPF_SINT, r.b[2].dpf); check("B image pool[2]: rw", 1, r.b[2].rw);
         check("B image pool[2]: plain write", 0, r.b[2].atom); check("B image pool[3]: atomic", 1, r.b[3].atom); check("B image pool[3]: rw", 1, r.b[3].rw);
         printf("%-60s %s\n", "B image pools: 3D rw, 2D read-only, buffer writes and atomics", fail == f1 ? "✓" : "✗");
+    }
+    {   int f1 = fail;   // tex_pool vs samp_pool, plus raster early_z / writes_depth flags
+        NSDictionary *tp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"tex_pool", @"arg_id": @0, @"msl_name": @"fp_t2d_cb0_40000000", @"msl_type": @"constant spvPool_fp_t2d_cb0_40000000*", @"elem": @"texture2d<float>"}],
+            @"raster": @{@"early_z": @1, @"writes_depth": @0}};
+        check("tex_pool + early_z: conversion succeeds", 0, nvn_refl_from_json(tp, &r, err, sizeof err));
+        check("tex_pool + early_z: pool flag", 1, r.pool); check("tex_pool + early_z: tex_pool flag", 1, r.tex_pool);
+        check("tex_pool + early_z: early_z flag", 1, r.early_z); check("tex_pool + early_z: writes_depth 0", 0, r.writes_depth);
+        NSDictionary *sp = @{@"route": @"B", @"stage": @"ps",
+            @"bindings": @[@{@"kind": @"samp_pool", @"arg_id": @0, @"msl_name": @"fp_s_cb0_40000000", @"msl_type": @"constant spvPool_fp_s_cb0_40000000*", @"elem": @"sampler"}],
+            @"raster": @{@"early_z": @0, @"writes_depth": @1}};
+        check("samp_pool + writes_depth: conversion succeeds", 0, nvn_refl_from_json(sp, &r, err, sizeof err));
+        check("samp_pool + writes_depth: pool flag", 1, r.pool); check("samp_pool + writes_depth: tex_pool stays 0", 0, r.tex_pool);
+        check("samp_pool + writes_depth: early_z 0", 0, r.early_z); check("samp_pool + writes_depth: writes_depth 1", 1, r.writes_depth);
+        printf("%-60s %s\n", "B tex_pool / samp_pool and raster early_z / writes_depth", fail == f1 ? "✓" : "✗");
     }
     {   int f1 = fail;
         NSDictionary *b1 = @{@"route": @"B", @"bindings": @[@{@"kind": @"foo", @"arg_id": @0, @"msl_name": @"x", @"msl_type": @"constant _16*"}]};

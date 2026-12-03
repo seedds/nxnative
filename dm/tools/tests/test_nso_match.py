@@ -249,6 +249,34 @@ class Matching(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stub'): locate_stub(moved, 0x2000, [dict(stub, stub=None)], messages.append)
         with self.assertRaisesRegex(ValueError, 'name, size'): locate_stub(moved, 0x2000, [dict(stub, cuts=[])], messages.append)
 
+    def test_fingerprinted_finder_rechecks_relocated_data(self):
+        from loader_census import addimm, adrp
+        from nso_match import locate_stub, locate_stubs
+
+        def find(fn):
+            page = adrp(fn.words[0], fn.start)
+            low = addimm(fn.words[1])
+            if page is None or low is None:
+                raise MatchError('different clock access')
+            data = page[1] + low[2]
+            if fn.module.image[data] != 7:
+                raise MatchError('different clock layout')
+            return data
+
+        rule = dict(name='clock', size=self.rule['size'], fingerprints=self.rule['fingerprints'],
+                    find=find, stub=lambda ctx: None, reviewed=[0x2200])
+        for start, target, data in ((0x100, 0x500, 0x2200), (0x800, 0x1200, 0x2980)):
+            with self.subTest(start=start):
+                img = image({start: caller(start, target, data), target: [0xd2800020, RET]})
+                img[data] = 7
+                log = []
+                expected = (rule, start, {}, data)
+                self.assertEqual(locate_stub(img, 0x2000, [rule], log.append), expected)
+                self.assertEqual(locate_stubs(img, 0x2000, [rule], log.append), [expected])
+                img[data] = 6
+                self.assertIsNone(locate_stub(img, 0x2000, [rule], log.append))
+                self.assertIn('different clock layout', log[-1])
+
     def test_frame_step_alternative_implementations_resolve_only_their_own_others(self):
         # Multiple same-name implementations (e.g. two game builds): only the matched one's others are located, with no red lines for the other build's extras; none or two matches fail closed
         from nso_match import locate_stub
@@ -496,7 +524,8 @@ class Matching(unittest.TestCase):
             struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)   # ro: file_off, mem_off, size
             struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)        # data
             struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)        # file sizes
-            nso_hdr[0x40:0x50] = bytes.fromhex('aa' * 16)
+            build_id = 'aa' * 16
+            nso_hdr[0x40:0x50] = bytes.fromhex(build_id)
             nso_path = root / 'main'
             nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
             gid = '0100000000000099'
@@ -507,6 +536,11 @@ class Matching(unittest.TestCase):
                 '    ctx.render_scale = 1\n'
                 f'MATCH_FRAME_STEP = {{"main": [{{"name": "partial", "size": 8, "fingerprints": ["{fp}"], "stub": stub, '
                 '"others": {"missing": {"size": 12, "fingerprints": ["' + '0' * 64 + '"]}}}]}\n'
+                'def renderer(ctx):\n'
+                '    if ctx.state:\n'
+                '        ctx.render_scale = 1\n'
+                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                f'STUBS = {{{build_id!r}: renderer}}\n'
             )
             out = root / 'out'; out.mkdir()
             env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
@@ -515,6 +549,7 @@ class Matching(unittest.TestCase):
             fixups = (out / 'main.fixups.tsv').read_text()
             self.assertNotIn('FPS_STATE_OFF', fixups)
             self.assertNotIn('RENDER_SCALE', fixups)
+            self.assertNotIn('SCREEN_ASPECT', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
     def test_overlapping_rules_are_rejected(self):

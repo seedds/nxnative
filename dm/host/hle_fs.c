@@ -19,6 +19,9 @@
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include "romfs_image.h"
+#include "arh1.h"
+#include <ctype.h>
+#include <fts.h>
 #include "save_sync.h"
 
 #define RES_PATH_NOT_FOUND 0x202u      // fs module 2, description 1
@@ -47,6 +50,11 @@ _Static_assert(sizeof(DirectoryEntry) == 0x310, "DirectoryEntry layout");
 #define IMG_H(h) (((h) >> 58) == 1)
 #define IMG_M(h) ((int)(((h) >> 32) & 0x3ffffff))
 #define IMG_K(h) ((uint32_t)(h))
+// An ARH1 index or archive that mod folders change (vf_open, "Archive members of mod folders"): bit 57 (bit 61 after FH_OUT), slot in bits 0..23, generation in bits 24..56
+#define VF_HANDLE(slot, gen) ((1ull << 57) | (((uint64_t)(gen) & 0x1ffffffffull) << 24) | ((uint64_t)(slot) & 0xffffffu))
+#define VF_H(h) (((h) >> 57) == 1)
+#define VF_SLOT(h) ((uint32_t)((h) & 0xffffffu))
+#define VF_GEN(h) ((uint64_t)(((h) >> 24) & 0x1ffffffffull))
 // On Horizon a FileHandle is a pointer to the SDK's FileAccessor, a heap object, so its low bits are clear, and a game may use them: Metroid Prime 4's file device masks
 // them off (handle & ~7) before ReadFile, which read image entry 7 as entry 0 (another file, then a null pointer at boot). The guest sees the host's handle shifted
 // left by 4, 16-byte aligned as AArch64 heap blocks are (the image flag then lands on bit 62, as before): FH_OUT where a handle goes to the guest, FH_IN in each call that takes one
@@ -61,6 +69,7 @@ typedef struct {
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t work_gen;       // bumped when rollback swaps out the working tree, invalidating prior writable handles
+    _Atomic uint64_t mount_gen;      // bumped on mount/reuse/unmount to invalidate stale archive cache entries
     _Atomic uint64_t first_write_ns;
 } mount_t;
 static mount_t g_mnt[MAX_MOUNT];   // commit non-empty = transactional save mount
@@ -213,7 +222,9 @@ static int img_path(const char *p, int *mi, int64_t *k) {
     return 0;
 }
 static void save_old_names(const char *from, const char *to);
-static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable) {
+static void vf_invalidate_mount(int mi);
+static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay) {
+    const char *ov = overlay && *overlay ? overlay : "";
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
     int back = -1, root = -1;
@@ -237,19 +248,21 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     }
     if (!txn && back >= 0) {
         strlcpy(g_mnt[back].name, name, sizeof g_mnt[0].name);
+        strlcpy(g_mnt[back].overlay, ov, sizeof g_mnt[0].overlay);
         g_mnt[back].released = 0;
+        atomic_fetch_add(&g_mnt[back].mount_gen, 1);
         pthread_mutex_unlock(&g_lock);
         if (!ro) mkdir(dir, 0755);
-        LOG("fs mount %s: → %s (%sthe entry it had before its unmount)", name, dir, ro ? "read-only, " : "");
+        LOG("fs mount %s: → %s (%s%sthe entry it had before its unmount)", name, dir, ro ? "read-only, " : "", ov[0] ? "overlay first, " : "");
         return RES_OK;
     }
     if (back < 0 && g_nmnt >= MAX_MOUNT) die("mount table full");
     int slot = back >= 0 ? back : g_nmnt++;
     mount_t *m = &g_mnt[slot];
     strlcpy(m->name, name, sizeof m->name);
-    m->ro = ro; m->immutable = immutable; m->releasable = releasable; m->released = 0; m->overlay[0] = 0;
-    const char *overlay = !strcmp(name, "rom") ? getenv("DM_ROMFS_OVERLAY") : NULL;
-    if (overlay) strlcpy(m->overlay, overlay, sizeof m->overlay);
+    m->ro = ro; m->immutable = immutable; m->releasable = releasable; m->released = 0;
+    strlcpy(m->overlay, ov, sizeof m->overlay);
+    atomic_fetch_add(&m->mount_gen, 1);
     // The transaction directory cannot be set up (leftovers cannot be cleared / clone failed, which really happens on a full disk): do not exit; mount the committed directory read-only -- saves still read, every write fails, commits are no-ops, the committed version is untouched, and the front end is told
     // (each of these three failures used to call die: with the phone's storage full the game exited as soon as it mounted its saves)
     int txn_err = 0;
@@ -291,20 +304,20 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
     return RES_OK;
 }
-static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0); }
-static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro); }
+static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL); }
+static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL); }
 
 // Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
 // AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
 // storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file names its entry by index (IMG_HANDLE): Unmount
 // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
 // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
-static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro); }
+static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL); }
 // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
 // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
 static int host_unmount(const char *name) {
     char released_dir[sizeof g_mnt[0].dir] = "";
-    int found = 0;
+    int found = 0, released_mi = -1;
     {
         PATH_LOCK(); pthread_mutex_lock(&g_lock);
         for (int i = 0; i < g_nmnt; i++)
@@ -312,6 +325,8 @@ static int host_unmount(const char *name) {
                 found = 1;
                 if (g_mnt[i].releasable) {
                     g_mnt[i].released = 1;
+                    atomic_fetch_add(&g_mnt[i].mount_gen, 1);
+                    released_mi = i;
                     strlcpy(released_dir, g_mnt[i].dir, sizeof released_dir);
                     int txn = g_mnt[i].txn_root;
                     if (txn >= 0) {
@@ -329,6 +344,7 @@ static int host_unmount(const char *name) {
             }
         pthread_mutex_unlock(&g_lock);
     }
+    if (released_mi >= 0) vf_invalidate_mount(released_mi);
     if (released_dir[0]) LOG("fs unmount %s: released (%s)", name, released_dir);
     return found;
 }
@@ -613,15 +629,7 @@ static void log_ro_write(const char *path) {
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
-    Result r = mount(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1);
-    const char *overlay = getenv("DM_ROMFS_OVERLAY");
-    if (r == RES_OK && overlay) {
-        PATH_LOCK();
-        for (int i = 0; i < g_nmnt; i++) if (mnt_named(&g_mnt[i], name)) {
-            strlcpy(g_mnt[i].overlay, overlay, sizeof g_mnt[i].overlay); break;
-        }
-    }
-    return r;
+    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"));
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
 // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -673,13 +681,19 @@ HLE_FORCE("_ZN2nn2fs31QueryMountAddOnContentCacheSizeEPmi", "fsp-srv; add-on con
     *out = aoc_dir(dir, sizeof dir, index) ? romfs_work_size(dir) : 0x1000;   // an index the host does not have: the earlier minimum; the mount then fails
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → DM_AOC_DIR/<index> (read-only)", Result, h_fs_MountAoc, const char *name, int index, void *cache, size_t sz) {
+// Add-on content mod folders: DM_AOC_OVERLAY_<index>=<dir>[:<dir>…] searched before DM_AOC_DIR/<index>, as DM_ROMFS_OVERLAY is for the base RomFS.
+static const char *aoc_overlay_env(int index) {
+    if (index < 0) return NULL;
+    char key[40]; snprintf(key, sizeof key, "DM_AOC_OVERLAY_%d", index);
+    return getenv(key);
+}
+HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → DM_AOC_DIR/<index> (read-only), with DM_AOC_OVERLAY_<index> first when set", Result, h_fs_MountAoc, const char *name, int index, void *cache, size_t sz) {
     (void)cache; (void)sz; char dir[1024];
     if (!aoc_dir(dir, sizeof dir, index)) {
         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
         return RES_TARGET_NOT_FOUND;
     }
-    return mount_releasable(name, dir, 1);
+    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index));
 }
 // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
 // RomFS files, mounted read-only. Without it, the two Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
@@ -1395,10 +1409,609 @@ HLE_FORCE("_ZN2nn2fs7UnmountEPKc", "fsp-srv; releases save, add-on content and c
     sdk_unmount(name);
 }
 
+// ---------- Archive members of mod folders ----------
+// Monolith's games (Xenoblade Chronicles 2, Definitive Edition and 3, and their Switch 2 Editions) read nearly all their files from one archive, bf2.ard / bf3.ard, through its
+// index, bf2.arh / bf3.arh (arh1.h); the RomFS holds no loose bdat/, chr/ or menu/ for an overlay folder to replace, so a mod's files were never read. When mod folders are set
+// (DM_ROMFS_OVERLAY, DM_AOC_OVERLAY_<index>), opening an ARH1 index or its archive builds both on demand: each file of a mod folder that the RomFS does not have loose but the index
+// names (its path relative to the index's folder) is appended past the archive's end, 16-byte aligned, and its member pointed there, stored as is. The first folder wins, as for loose
+// files; a mount with no matching mod file keeps its archive as it was. Archives are cached in a bounded refcounted LRU cache (evicted without aborting, invalidated on Unmount),
+// negative lookups use a bounded ring cache, and mod-file descriptors use a small bounded LRU cache so large mod packs never exhaust open file limits (docs/reference/services.md).
+typedef struct {
+    uint64_t at, n, src;
+    int fd;               // base ARD fd (borrowed if base_is_img, owned by pair->base_fd if !base_is_img), or -1 for mod segments
+    char *path;           // mod file host path (owned; NULL for base segment)
+} vf_seg;
+
+typedef struct vf_pair {
+    struct vf_pair *next, *prev;
+    int mount;
+    uint64_t mount_gen, roots_hash;
+    char mnt_name[32];
+    char stem[512];
+    uint8_t *idx;
+    uint64_t idx_size;
+    vf_seg *ard_seg;
+    int nard_seg;
+    uint64_t ard_size;
+    int base_fd, base_is_img;
+    int refs, in_cache;
+} vf_pair_t;
+
+typedef struct {
+    int mount;
+    uint64_t mount_gen, roots_hash;
+    char stem[512];
+} vf_neg_t;
+
+typedef struct {
+    vf_pair_t *pair;
+    int is_arh;
+    uint64_t gen;
+} vf_handle_t;
+
+typedef struct {
+    char *path;
+    int fd, refs;
+    uint64_t use;
+} vf_mod_fd_t;
+
+#define VF_CACHE_MAX 16
+#define VF_NEG_MAX 64
+#define VF_MOD_FD_MAX 16
+static pthread_mutex_t g_vf_lock = PTHREAD_MUTEX_INITIALIZER;
+static vf_pair_t *g_vf_head, *g_vf_tail;
+static int g_vf_ncache;
+static vf_neg_t g_vf_neg[VF_NEG_MAX];
+static int g_vf_nneg, g_vf_neg_next;
+static vf_handle_t *g_vf_handles;
+static uint32_t g_vf_hcap;
+static uint64_t g_vf_hgen = 1;
+static pthread_mutex_t g_vf_fd_lock = PTHREAD_MUTEX_INITIALIZER;
+static vf_mod_fd_t g_vf_fds[VF_MOD_FD_MAX];
+static uint64_t g_vf_fd_use;
+static int g_vf_fds_init;
+
+static void vf_mod_fd_ensure_init(void) {
+    if (!g_vf_fds_init) {
+        for (int i = 0; i < VF_MOD_FD_MAX; i++) { g_vf_fds[i].fd = -1; g_vf_fds[i].path = NULL; g_vf_fds[i].refs = 0; g_vf_fds[i].use = 0; }
+        g_vf_fds_init = 1;
+    }
+}
+static int vf_mod_fd_get(const char *path, int *slot_out) {
+    *slot_out = -1;
+    pthread_mutex_lock(&g_vf_fd_lock);
+    vf_mod_fd_ensure_init();
+    for (int i = 0; i < VF_MOD_FD_MAX; i++) {
+        if (g_vf_fds[i].fd >= 0 && g_vf_fds[i].path && !strcmp(g_vf_fds[i].path, path)) {
+            g_vf_fds[i].refs++; g_vf_fds[i].use = ++g_vf_fd_use;
+            int fd = g_vf_fds[i].fd; *slot_out = i;
+            pthread_mutex_unlock(&g_vf_fd_lock);
+            return fd;
+        }
+    }
+    pthread_mutex_unlock(&g_vf_fd_lock);
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) return -1;
+    char *copy = strdup(path);
+    if (!copy) return fd;   // fall back to uncached fd (closed by vf_mod_fd_put)
+    pthread_mutex_lock(&g_vf_fd_lock);
+    vf_mod_fd_ensure_init();
+    int pick = -1; uint64_t best = UINT64_MAX;
+    for (int i = 0; i < VF_MOD_FD_MAX; i++) {
+        if (g_vf_fds[i].fd < 0) { pick = i; break; }
+        if (g_vf_fds[i].refs == 0 && g_vf_fds[i].use < best) { best = g_vf_fds[i].use; pick = i; }
+    }
+    int old_fd = -1; char *old_path = NULL;
+    if (pick >= 0) {
+        old_fd = g_vf_fds[pick].fd; old_path = g_vf_fds[pick].path;
+        g_vf_fds[pick].fd = fd; g_vf_fds[pick].path = copy; g_vf_fds[pick].refs = 1; g_vf_fds[pick].use = ++g_vf_fd_use;
+        *slot_out = pick; copy = NULL;
+    }
+    pthread_mutex_unlock(&g_vf_fd_lock);
+    free(copy);
+    if (old_fd >= 0) close(old_fd);
+    free(old_path);
+    return fd;
+}
+static void vf_mod_fd_put(int fd, int slot) {
+    if (slot < 0) { if (fd >= 0) close(fd); return; }
+    pthread_mutex_lock(&g_vf_fd_lock);
+    if (slot < VF_MOD_FD_MAX && g_vf_fds[slot].refs > 0) g_vf_fds[slot].refs--;
+    pthread_mutex_unlock(&g_vf_fd_lock);
+}
+static void vf_mod_fd_flush_idle(void) {
+    int to_close[VF_MOD_FD_MAX]; char *to_free[VF_MOD_FD_MAX]; int n = 0;
+    pthread_mutex_lock(&g_vf_fd_lock);
+    if (g_vf_fds_init) {
+        for (int i = 0; i < VF_MOD_FD_MAX; i++) {
+            if (g_vf_fds[i].fd >= 0 && g_vf_fds[i].refs == 0) {
+                to_close[n] = g_vf_fds[i].fd; to_free[n] = g_vf_fds[i].path; n++;
+                g_vf_fds[i].fd = -1; g_vf_fds[i].path = NULL; g_vf_fds[i].use = 0;
+            }
+        }
+    }
+    pthread_mutex_unlock(&g_vf_fd_lock);
+    for (int i = 0; i < n; i++) { close(to_close[i]); free(to_free[i]); }
+}
+
+static void vf_pair_free(vf_pair_t *p) {
+    if (!p) return;
+    free(p->idx);
+    if (p->ard_seg) {
+        for (int i = 0; i < p->nard_seg; i++) free(p->ard_seg[i].path);
+        free(p->ard_seg);
+    }
+    if (p->base_fd >= 0) close(p->base_fd);
+    free(p);
+}
+static void vf_pair_unref(vf_pair_t *p) {
+    if (!p) return;
+    int dead = 0;
+    pthread_mutex_lock(&g_vf_lock);
+    if (--p->refs == 0) dead = 1;
+    pthread_mutex_unlock(&g_vf_lock);
+    if (dead) vf_pair_free(p);
+}
+// Unlink p from g_vf_head/tail under g_vf_lock. Returns p if its refcount reached 0 (caller frees after unlocking).
+static vf_pair_t *vf_cache_unlink_locked(vf_pair_t *p) {
+    if (!p->in_cache) return NULL;
+    if (p->prev) p->prev->next = p->next; else g_vf_head = p->next;
+    if (p->next) p->next->prev = p->prev; else g_vf_tail = p->prev;
+    p->prev = p->next = NULL; p->in_cache = 0; g_vf_ncache--;
+    return --p->refs == 0 ? p : NULL;
+}
+static void vf_cache_touch_locked(vf_pair_t *p) {
+    if (!p->in_cache || g_vf_head == p) return;
+    if (p->prev) p->prev->next = p->next;
+    if (p->next) p->next->prev = p->prev; else g_vf_tail = p->prev;
+    p->prev = NULL; p->next = g_vf_head;
+    if (g_vf_head) g_vf_head->prev = p; else g_vf_tail = p;
+    g_vf_head = p;
+}
+static vf_pair_t *vf_cache_insert_locked(vf_pair_t *p) {
+    vf_pair_t *evicted = NULL;
+    if (g_vf_ncache >= VF_CACHE_MAX) {
+        vf_pair_t *victim = NULL;
+        for (vf_pair_t *cur = g_vf_tail; cur; cur = cur->prev) if (cur->refs == 1) { victim = cur; break; }
+        if (!victim) victim = g_vf_tail;   // even if all cached entries have open handles, detach LRU cleanly; handles keep it alive
+        if (victim) evicted = vf_cache_unlink_locked(victim);
+    }
+    p->prev = NULL; p->next = g_vf_head;
+    if (g_vf_head) g_vf_head->prev = p; else g_vf_tail = p;
+    g_vf_head = p; p->in_cache = 1; p->refs++; g_vf_ncache++;
+    return evicted;
+}
+static void vf_neg_add_locked(int mi, uint64_t mount_gen, const char *stem, uint64_t roots_hash) {
+    for (int i = 0; i < g_vf_nneg; i++) {
+        if (g_vf_neg[i].mount == mi && g_vf_neg[i].mount_gen == mount_gen && g_vf_neg[i].roots_hash == roots_hash && !strcmp(g_vf_neg[i].stem, stem)) return;
+    }
+    int slot = g_vf_nneg < VF_NEG_MAX ? g_vf_nneg++ : g_vf_neg_next;
+    g_vf_neg_next = (slot + 1) % VF_NEG_MAX;
+    g_vf_neg[slot].mount = mi; g_vf_neg[slot].mount_gen = mount_gen; g_vf_neg[slot].roots_hash = roots_hash;
+    strlcpy(g_vf_neg[slot].stem, stem, sizeof g_vf_neg[slot].stem);
+}
+static int vf_neg_has_locked(int mi, uint64_t mount_gen, const char *stem, uint64_t roots_hash) {
+    for (int i = 0; i < g_vf_nneg; i++) {
+        if (g_vf_neg[i].mount == mi && g_vf_neg[i].mount_gen == mount_gen && g_vf_neg[i].roots_hash == roots_hash && !strcmp(g_vf_neg[i].stem, stem)) return 1;
+    }
+    return 0;
+}
+static void vf_invalidate_mount(int mi) {
+    vf_pair_t *dead[VF_CACHE_MAX]; int ndead = 0;
+    pthread_mutex_lock(&g_vf_lock);
+    for (vf_pair_t *cur = g_vf_head, *nxt; cur; cur = nxt) {
+        nxt = cur->next;
+        if (cur->mount == mi) {
+            vf_pair_t *d = vf_cache_unlink_locked(cur);
+            if (d && ndead < VF_CACHE_MAX) dead[ndead++] = d;
+        }
+    }
+    for (int i = 0; i < g_vf_nneg; i++) if (g_vf_neg[i].mount == mi) g_vf_neg[i].mount = -1;
+    pthread_mutex_unlock(&g_vf_lock);
+    for (int i = 0; i < ndead; i++) vf_pair_free(dead[i]);
+    vf_mod_fd_flush_idle();
+}
+static int vf_handle_open_locked(vf_pair_t *p, int is_arh, uint64_t *out) {
+    uint32_t slot = g_vf_hcap;
+    for (uint32_t i = 0; i < g_vf_hcap; i++) if (!g_vf_handles[i].pair) { slot = i; break; }
+    if (slot == g_vf_hcap) {
+        uint32_t ncap = g_vf_hcap ? g_vf_hcap * 2 : 32;
+        if (ncap > 0x1000000u) return 0;
+        vf_handle_t *grown = realloc(g_vf_handles, (size_t)ncap * sizeof *grown);
+        if (!grown) return 0;
+        memset(grown + g_vf_hcap, 0, (size_t)(ncap - g_vf_hcap) * sizeof *grown);
+        g_vf_handles = grown; g_vf_hcap = ncap;
+    }
+    uint64_t gen = (++g_vf_hgen) & 0x1ffffffffull;
+    if (!gen) gen = (++g_vf_hgen) & 0x1ffffffffull;
+    g_vf_handles[slot] = (vf_handle_t){ .pair = p, .is_arh = is_arh, .gen = gen };
+    p->refs++;
+    *out = FH_OUT(VF_HANDLE(slot, gen));
+    return 1;
+}
+static int vf_handle_pin(uint64_t h, vf_pair_t **pair_out, int *is_arh_out) {
+    uint32_t slot = VF_SLOT(h); uint64_t gen = VF_GEN(h);
+    pthread_mutex_lock(&g_vf_lock);
+    if (slot >= g_vf_hcap || !g_vf_handles[slot].pair || g_vf_handles[slot].gen != gen) {
+        pthread_mutex_unlock(&g_vf_lock);
+        return 0;
+    }
+    vf_pair_t *p = g_vf_handles[slot].pair;
+    p->refs++;
+    *pair_out = p; *is_arh_out = g_vf_handles[slot].is_arh;
+    pthread_mutex_unlock(&g_vf_lock);
+    return 1;
+}
+static void vf_handle_close(uint64_t h) {
+    uint32_t slot = VF_SLOT(h); uint64_t gen = VF_GEN(h);
+    vf_pair_t *p = NULL;
+    pthread_mutex_lock(&g_vf_lock);
+    if (slot < g_vf_hcap && g_vf_handles[slot].pair && g_vf_handles[slot].gen == gen) {
+        p = g_vf_handles[slot].pair;
+        g_vf_handles[slot].pair = NULL;
+        g_vf_handles[slot].gen = 0;
+    }
+    pthread_mutex_unlock(&g_vf_lock);
+    vf_pair_unref(p);
+}
+// Diagnostic/test snapshot of archive cache and handle state
+static void vf_stats(int *ncache, int *nneg, int *nopen, int *nmod_fds) {
+    pthread_mutex_lock(&g_vf_lock);
+    if (ncache) *ncache = g_vf_ncache;
+    if (nneg) { int c = 0; for (int i = 0; i < g_vf_nneg; i++) if (g_vf_neg[i].mount >= 0) c++; *nneg = c; }
+    if (nopen) { int c = 0; for (uint32_t i = 0; i < g_vf_hcap; i++) if (g_vf_handles[i].pair) c++; *nopen = c; }
+    pthread_mutex_unlock(&g_vf_lock);
+    if (nmod_fds) {
+        int c = 0;
+        pthread_mutex_lock(&g_vf_fd_lock);
+        if (g_vf_fds_init) for (int i = 0; i < VF_MOD_FD_MAX; i++) if (g_vf_fds[i].fd >= 0) c++;
+        pthread_mutex_unlock(&g_vf_fd_lock);
+        *nmod_fds = c;
+    }
+}
+
+// Deterministic, deduplicated list of overlay directories searched for ARH1 archive members:
+// the mount's own overlay first, then DM_ROMFS_OVERLAY, then DM_AOC_OVERLAY_<index> sorted numerically by index.
+// Trailing slashes are stripped so fts_open paths always yield a clean "/..." relative member path.
+extern char **environ;
+typedef struct { char **dirs; size_t n, cap; uint64_t hash; } vf_root_list;
+typedef struct { long idx; const char *val; } vf_aoc_env;
+static int vf_aoc_env_cmp(const void *a, const void *b) {
+    long x = ((const vf_aoc_env *)a)->idx, y = ((const vf_aoc_env *)b)->idx;
+    return (x > y) - (x < y);
+}
+static void vf_roots_free(vf_root_list *l) {
+    for (size_t i = 0; i < l->n; i++) free(l->dirs[i]);
+    free(l->dirs); memset(l, 0, sizeof *l);
+}
+static int vf_roots_add_spec(vf_root_list *l, const char *spec) {
+    if (!spec || !*spec) return 1;
+    const char *p = spec;
+    while (*p) {
+        const char *col = strchr(p, ':');
+        size_t len = col ? (size_t)(col - p) : strlen(p);
+        while (len > 1 && p[len - 1] == '/') len--;
+        if (len > 0) {
+            int dup = 0;
+            for (size_t i = 0; i < l->n; i++) if (strlen(l->dirs[i]) == len && !memcmp(l->dirs[i], p, len)) { dup = 1; break; }
+            if (!dup) {
+                if (l->n == l->cap) {
+                    size_t ncap = l->cap ? l->cap * 2 : 8;
+                    char **grown = realloc(l->dirs, ncap * sizeof *grown);
+                    if (!grown) return 0;
+                    l->dirs = grown; l->cap = ncap;
+                }
+                char *copy = malloc(len + 1);
+                if (!copy) return 0;
+                memcpy(copy, p, len); copy[len] = 0;
+                l->dirs[l->n++] = copy;
+                for (size_t k = 0; k <= len; k++) { l->hash ^= (uint8_t)copy[k]; l->hash *= 1099511628211ull; }
+            }
+        }
+        p = col ? col + 1 : p + strlen(p);
+    }
+    return 1;
+}
+static int vf_roots_collect(const char *mnt_overlay, vf_root_list *l) {
+    memset(l, 0, sizeof *l); l->hash = 1469598103934665603ull;
+    if (!vf_roots_add_spec(l, mnt_overlay)) { vf_roots_free(l); return 0; }
+    if (!vf_roots_add_spec(l, getenv("DM_ROMFS_OVERLAY"))) { vf_roots_free(l); return 0; }
+    vf_aoc_env *aocs = NULL; int naoc = 0, caoc = 0;
+    for (char **e = environ; e && *e; e++) {
+        if (strncmp(*e, "DM_AOC_OVERLAY_", 15)) continue;
+        const char *num = *e + 15; char *end = NULL;
+        if (!isdigit((unsigned char)*num)) continue;
+        long idx = strtol(num, &end, 10);
+        if (!end || *end != '=' || idx < 0 || !end[1]) continue;
+        if (naoc == caoc) {
+            int ncap = caoc ? caoc * 2 : 8;
+            vf_aoc_env *grown = realloc(aocs, (size_t)ncap * sizeof *grown);
+            if (!grown) { free(aocs); vf_roots_free(l); return 0; }
+            aocs = grown; caoc = ncap;
+        }
+        aocs[naoc++] = (vf_aoc_env){ idx, end + 1 };
+    }
+    if (naoc > 1) qsort(aocs, (size_t)naoc, sizeof *aocs, vf_aoc_env_cmp);
+    int ok = 1;
+    for (int i = 0; i < naoc && ok; i++) ok = vf_roots_add_spec(l, aocs[i].val);
+    free(aocs);
+    if (!ok || !l->n) { vf_roots_free(l); return 0; }
+    return 1;
+}
+static int vf_overlay_has(const mount_t *m, const char *rest) {
+    if (!m->overlay[0]) return 0;
+    char *roots = strdup(m->overlay), *save = NULL, hp[1024]; int found = 0;
+    if (!roots) return 0;
+    for (char *root = strtok_r(roots, ":", &save); root && !found; root = strtok_r(NULL, ":", &save))
+        found = root_path(root, rest, hp, sizeof hp) && !access(hp, F_OK);
+    free(roots); return found;
+}
+static int vf_base_has_loose(const romfs_img *img, const char *mnt_dir, const char *full) {
+    if (img) return img_find(img, full) >= 0;
+    PATH_LOCK(); char hp[1024];
+    return root_path(mnt_dir, full, hp, sizeof hp) && !access(hp, F_OK);
+}
+typedef struct { uint32_t eidx; char *path; uint64_t n; } vf_member;
+static void vf_members_free(vf_member *mem, int nmem) {
+    for (int i = 0; i < nmem; i++) free(mem[i].path);
+    free(mem);
+}
+// Build a refcounted virtual archive pair off g_path_lock and g_vf_lock. Returns NULL when the archive is not ARH1, has no matching mod files, or fails validation.
+static vf_pair_t *vf_build_pair(int mi, uint64_t mount_gen, const char *mnt_name, const char *mnt_dir, const romfs_img *img,
+                                const char *stem, const char *arh_rest, const char *ard_rest,
+                                const char *arh_hp, uint64_t asrc, uint64_t an,
+                                const char *ard_hp, uint64_t dsrc, uint64_t dn,
+                                const vf_root_list *roots) {
+    int afd = -1;
+    if (img) afd = img->fd;
+    else {
+        struct stat ast, dst;
+        if ((afd = open(arh_hp, O_RDONLY)) < 0) return NULL;
+        if (fstat(afd, &ast) || !S_ISREG(ast.st_mode) || stat(ard_hp, &dst) || !S_ISREG(dst.st_mode)) { close(afd); return NULL; }
+        asrc = 0; an = (uint64_t)ast.st_size; dsrc = 0; dn = (uint64_t)dst.st_size;
+    }
+    // Check magic before allocating the full index buffer: non-ARH1 .arh files exit quietly without a large read
+    uint8_t hdr[4];
+    if (an < ARH1_HEADER || an > (1u << 30) || !romfs_image_read(afd, hdr, 4, (off_t)asrc) || memcmp(hdr, "arh1", 4)) {
+        if (!img) close(afd);
+        return NULL;
+    }
+    uint8_t *idx = malloc(an); arh1_t a;
+    if (!idx) {
+        LOG("[RED] fs archive %s:%s: out of memory reading index (%llu bytes)", mnt_name, arh_rest, (unsigned long long)an);
+        if (!img) close(afd);
+        return NULL;
+    }
+    if (!romfs_image_read(afd, idx, an, (off_t)asrc) || arh1_open(idx, an, &a)) {
+        LOG("[RED] fs archive %s:%s: not an ARH1 index the host can read; its mod folders' files are not packed in", mnt_name, arh_rest);
+        free(idx); if (!img) close(afd);
+        return NULL;
+    }
+    if (!img) close(afd);
+
+    char dir[512]; strlcpy(dir, stem, sizeof dir);
+    char *sl = strrchr(dir, '/'); if (sl) *sl = 0; else dir[0] = 0;
+    uint8_t *taken = calloc(a.nfiles ? a.nfiles : 1, 1);
+    if (!taken) { arh1_free(&a); free(idx); return NULL; }
+    vf_member *mem = NULL; int nmem = 0, nloose = 0, oom = 0; char first_loose[512] = "";
+    for (size_t ri = 0; ri < roots->n && !oom; ri++) {
+        char top[1024];
+        {
+            PATH_LOCK();
+            if (!root_path(roots->dirs[ri], dir, top, sizeof top)) continue;
+        }
+        size_t tl = strlen(top);
+        while (tl > 1 && top[tl - 1] == '/') top[--tl] = 0;
+        char *argv[] = { top, NULL };
+        FTS *f = fts_open(argv, FTS_LOGICAL | FTS_NOCHDIR, NULL); FTSENT *e;
+        if (!f) continue;
+        while ((e = fts_read(f))) {
+            if (e->fts_info == FTS_D && e->fts_level > 0 && e->fts_name[0] == '.') { fts_set(f, e, FTS_SKIP); continue; }
+            if (e->fts_info != FTS_F || e->fts_name[0] == '.' || strlen(e->fts_path) <= tl) continue;
+            const char *raw_rel = e->fts_path + tl;
+            char rel_buf[1024]; const char *rel = raw_rel;
+            if (raw_rel[0] != '/') { snprintf(rel_buf, sizeof rel_buf, "/%s", raw_rel); rel = rel_buf; }
+            char full[1024]; snprintf(full, sizeof full, "%s%s", dir, rel);
+            if (!strcmp(full, arh_rest) || !strcmp(full, ard_rest)) continue;
+            int64_t fid = arh1_find(&a, rel);
+            if (fid < 0) {
+                char low[1024] = ""; size_t i = 0;
+                for (; rel[i] && i + 1 < sizeof low; i++) low[i] = (char)tolower((unsigned char)rel[i]);
+                low[i] = 0; fid = arh1_find(&a, low);
+            }
+            if (fid < 0) { if (!nloose++) strlcpy(first_loose, rel, sizeof first_loose); continue; }
+            int64_t eidx = arh1_entry_index(&a, idx, (uint32_t)fid);
+            if (eidx < 0 || (uint64_t)eidx >= a.nfiles) { if (!nloose++) strlcpy(first_loose, rel, sizeof first_loose); continue; }
+            if (taken[eidx]) continue;   // a folder before this one has it
+            if (vf_base_has_loose(img, mnt_dir, full)) continue;   // a loose RomFS file: the overlay itself serves it
+            struct stat st = { 0 };
+            int sres = stat(e->fts_path, &st);
+            if (sres || !S_ISREG(st.st_mode) || st.st_size < 0 || (uint64_t)st.st_size > UINT32_MAX) {
+                LOG("[RED] fs archive %s:%s: cannot read %s (%s)", mnt_name, arh_rest, e->fts_path, !sres && st.st_size > (off_t)UINT32_MAX ? "over 4 GB" : strerror(errno));
+                continue;
+            }
+            // An empty file is what an archive tool leaves when it cannot unpack an entry (7-Zip and RAR 7's compression: XC3's Ultimate Rebalance mod came out as nine
+            // 0-byte bdat files, and the game, given empty tables, stayed on a black screen). No game file is empty where a mod replaces one: it is left out, named in red
+            if (!st.st_size) {
+                LOG("[RED] fs archive %s:%s: %s is empty (a mod download that did not unpack?); the game's own %s is kept", mnt_name, arh_rest, e->fts_path, rel);
+                continue;
+            }
+            char *pcopy = strdup(e->fts_path);
+            vf_member *grown = pcopy ? realloc(mem, ((size_t)nmem + 1) * sizeof *mem) : NULL;
+            if (!pcopy || !grown) { free(pcopy); oom = 1; break; }
+            mem = grown;
+            taken[eidx] = 1; mem[nmem++] = (vf_member){ (uint32_t)eidx, pcopy, (uint64_t)st.st_size };
+            if (g_flag.fs) LOG("fs archive %s:%s: %s from %s (%lld bytes)", mnt_name, arh_rest, rel, e->fts_path, (long long)st.st_size);
+        }
+        fts_close(f);
+    }
+    free(taken);
+    if (nloose && g_flag.fs) LOG("fs archive %s:%s: %d file%s of the mod folders not in this archive (first: %s; another archive or the RomFS may have %s)",
+                                 mnt_name, arh_rest, nloose, nloose == 1 ? "" : "s", first_loose, nloose == 1 ? "it" : "them");
+    if (oom || !nmem) {
+        if (oom) LOG("[RED] fs archive %s:%s: out of memory building mod member list", mnt_name, arh_rest);
+        vf_members_free(mem, nmem); arh1_free(&a); free(idx);
+        return NULL;
+    }
+    int base_fd = -1;
+    if (!img) {
+        base_fd = open(ard_hp, O_RDONLY);
+        struct stat dst;
+        if (base_fd < 0 || fstat(base_fd, &dst) || !S_ISREG(dst.st_mode)) {
+            if (base_fd >= 0) close(base_fd);
+            vf_members_free(mem, nmem); arh1_free(&a); free(idx);
+            return NULL;
+        }
+        dn = (uint64_t)dst.st_size;
+    }
+    vf_pair_t *p = calloc(1, sizeof *p);
+    vf_seg *segs = calloc((size_t)nmem + 1, sizeof *segs);
+    if (!p || !segs) {
+        free(p); free(segs);
+        if (base_fd >= 0) close(base_fd);
+        vf_members_free(mem, nmem); arh1_free(&a); free(idx);
+        return NULL;
+    }
+    p->mount = mi; p->mount_gen = mount_gen; p->roots_hash = roots->hash;
+    strlcpy(p->mnt_name, mnt_name, sizeof p->mnt_name);
+    strlcpy(p->stem, stem, sizeof p->stem);
+    p->idx = idx; p->idx_size = an;
+    p->ard_seg = segs; p->nard_seg = nmem + 1;
+    p->base_fd = base_fd; p->base_is_img = img != NULL;
+    segs[0] = (vf_seg){ .at = 0, .n = dn, .src = dsrc, .fd = img ? img->fd : base_fd, .path = NULL };
+    uint64_t at = (dn + 15) & ~15ull, added = 0;
+    p->ard_size = dn;
+    for (int i = 0; i < nmem; i++) {
+        if (arh1_redirect_index(&a, idx, mem[i].eidx, at, (uint32_t)mem[i].n)) {
+            // Unreachable since eidx was validated against a.nfiles; fail closed instead of aborting
+            for (int j = i; j < nmem; j++) free(mem[j].path);
+            free(mem); arh1_free(&a); vf_pair_free(p);
+            return NULL;
+        }
+        segs[i + 1] = (vf_seg){ .at = at, .n = mem[i].n, .src = 0, .fd = -1, .path = mem[i].path };
+        if (at + mem[i].n > p->ard_size) p->ard_size = at + mem[i].n;
+        added += mem[i].n; at = (at + mem[i].n + 15) & ~15ull;
+    }
+    free(mem); arh1_free(&a);
+    LOG("fs archive %s:%s: %d member%s replaced by files of the mod folders (%.1f MB, read past the archive's %.2f GB)", mnt_name, arh_rest, nmem, nmem == 1 ? "" : "s", added / 1e6, dn / 1e9);
+    return p;
+}
+// 1 with *out a handle when path is an ARH1 index or archive the mod folders change; 0 to open it as usual
+static int vf_open(const char *path, int mode, uint64_t *out) {
+    if (!path || (mode & (MODE_WRITE | MODE_APPEND))) return 0;
+    size_t pl = strlen(path);
+    if (pl < 5 || (strcmp(path + pl - 4, ".arh") && strcmp(path + pl - 4, ".ard"))) return 0;
+    char fwd[1024]; path = fwd_slashes(path, fwd, sizeof fwd);
+    const char *c = strchr(path, ':'); if (!c) return 0;
+
+    int mi = -1, is_arh = 0;
+    uint64_t mount_gen = 0, asrc = 0, an = 0, dsrc = 0, dn = 0;
+    const romfs_img *img = NULL;
+    char stem[512], arh_rest[512], ard_rest[512], mnt_name[32], mnt_dir[1024], mnt_overlay[4096];
+    char arh_hp[1024] = "", ard_hp[1024] = "";
+    {
+        PATH_LOCK();
+        for (int i = 0; i < g_nmnt; i++) if (mnt_is(&g_mnt[i], path, (size_t)(c - path))) { mi = i; break; }
+        if (mi < 0 || g_mnt[mi].commit[0] || !g_mnt[mi].ro) return 0;   // archives live on read-only mounts
+        char normed[1024]; const char *rest = normalize_rest(c + 1, normed, sizeof normed);
+        if (!rest) return 0;
+        size_t rl = strlen(rest);
+        if (rl < 5 || rl - 4 >= sizeof stem - 4) return 0;
+        if (strcmp(rest + rl - 4, ".arh") && strcmp(rest + rl - 4, ".ard")) return 0;
+        is_arh = rest[rl - 1] == 'h';
+        char norm_stem[512];
+        if (rest[0] != '/') {
+            if (rl - 4 + 1 >= sizeof stem - 4) return 0;
+            norm_stem[0] = '/'; memcpy(norm_stem + 1, rest, rl - 4); norm_stem[rl - 3] = 0;
+        } else {
+            memcpy(norm_stem, rest, rl - 4); norm_stem[rl - 4] = 0;
+        }
+        strlcpy(stem, norm_stem, sizeof stem);
+        snprintf(arh_rest, sizeof arh_rest, "%s.arh", stem);
+        snprintf(ard_rest, sizeof ard_rest, "%s.ard", stem);
+        const mount_t *m = &g_mnt[mi];
+        if (vf_overlay_has(m, arh_rest) || vf_overlay_has(m, ard_rest)) return 0;   // a mod folder replaces either file whole
+        if (m->img) {
+            int64_t ak = img_find(m->img, arh_rest), dk = img_find(m->img, ard_rest);
+            if (ak < 0 || !m->img->e[ak].type || dk < 0 || !m->img->e[dk].type) return 0;
+            img = m->img;
+            asrc = m->img->e[ak].a; an = m->img->e[ak].b;
+            dsrc = m->img->e[dk].a; dn = m->img->e[dk].b;
+        } else {
+            if (!root_path(m->dir, arh_rest, arh_hp, sizeof arh_hp) || !root_path(m->dir, ard_rest, ard_hp, sizeof ard_hp)) return 0;
+        }
+        mount_gen = atomic_load(&m->mount_gen);
+        strlcpy(mnt_name, m->name, sizeof mnt_name);
+        strlcpy(mnt_dir, m->dir, sizeof mnt_dir);
+        strlcpy(mnt_overlay, m->overlay, sizeof mnt_overlay);
+    }
+
+    vf_root_list roots;
+    if (!vf_roots_collect(mnt_overlay, &roots)) return 0;
+
+    // Fast path: check cached pair or negative cache
+    pthread_mutex_lock(&g_vf_lock);
+    for (vf_pair_t *cur = g_vf_head; cur; cur = cur->next) {
+        if (cur->mount == mi && cur->mount_gen == mount_gen && cur->roots_hash == roots.hash && !strcmp(cur->stem, stem)) {
+            vf_cache_touch_locked(cur);
+            int ok = vf_handle_open_locked(cur, is_arh, out);
+            pthread_mutex_unlock(&g_vf_lock);
+            vf_roots_free(&roots);
+            if (ok) {
+                fslog_init();
+                if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files (cached)", (now_ns() - g_t0_ns) / 1e9, path, mode);
+            }
+            return ok;
+        }
+    }
+    if (vf_neg_has_locked(mi, mount_gen, stem, roots.hash)) {
+        pthread_mutex_unlock(&g_vf_lock);
+        vf_roots_free(&roots);
+        return 0;
+    }
+    pthread_mutex_unlock(&g_vf_lock);
+
+    vf_pair_t *built = vf_build_pair(mi, mount_gen, mnt_name, mnt_dir, img, stem, arh_rest, ard_rest, arh_hp, asrc, an, ard_hp, dsrc, dn, &roots);
+    vf_pair_t *to_free_a = NULL, *to_free_b = NULL;
+    int opened = 0;
+
+    pthread_mutex_lock(&g_vf_lock);
+    int still_valid = atomic_load(&g_mnt[mi].mount_gen) == mount_gen && !g_mnt[mi].released;
+    if (!built) {
+        if (still_valid) vf_neg_add_locked(mi, mount_gen, stem, roots.hash);
+    } else if (!still_valid) {
+        to_free_a = built;
+    } else {
+        vf_pair_t *existing = NULL;
+        for (vf_pair_t *cur = g_vf_head; cur; cur = cur->next) {
+            if (cur->mount == mi && cur->mount_gen == mount_gen && cur->roots_hash == roots.hash && !strcmp(cur->stem, stem)) { existing = cur; break; }
+        }
+        if (existing) {
+            vf_cache_touch_locked(existing);
+            opened = vf_handle_open_locked(existing, is_arh, out);
+            to_free_a = built;
+        } else {
+            to_free_b = vf_cache_insert_locked(built);
+            opened = vf_handle_open_locked(built, is_arh, out);
+        }
+    }
+    pthread_mutex_unlock(&g_vf_lock);
+
+    vf_pair_free(to_free_a);
+    vf_pair_free(to_free_b);
+    vf_roots_free(&roots);
+    if (opened) {
+        fslog_init();
+        if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → archive with mod files", (now_ns() - g_t0_ns) / 1e9, path, mode);
+    }
+    return opened;
+}
+
 // ---------- Files ----------
 HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Result, h_fs_OpenFile, uint64_t *out, const char *path, int mode) { dm_thread_service_request();
     Result (*sdk_open)(uint64_t *, const char *, int) = sdk_path_call(path, "_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci");
     if (sdk_open) return sdk_opened(sdk_open(out, path, mode), out, "_ZN2nn2fs9CloseFileENS0_10FileHandleE");
+    if (vf_open(path, mode, out)) return RES_OK;
     int mi; int64_t k;
     if (img_path(path, &mi, &k)) {
         if (k < 0) return err_res("open", path);
@@ -1429,24 +2042,16 @@ HLE_FORCE("_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci", "fsp-srv → open(2)", Re
     if (g_flag.fs) LOG("fs open [%.2fs] %s mode=%d → fd %d", (now_ns() - g_t0_ns) / 1e9, path, mode, fd);
     return RES_OK;
 }
-HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request();
-    SDK_HANDLE(h, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", Result (*)(size_t *, uint64_t, int64_t, void *, size_t), RES_FAIL, out, h, off, buf, sz);
-    h = FH_IN(h);
-    if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
-    size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
-    if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
-        const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
-        fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
-        sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
-    }
-    dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+// sz bytes of fd at pos into the guest's buf (prepared by the caller); *got_out: how many came before the end of the file
+static Result read_at(int fd, int64_t pos, void *buf, size_t sz, size_t *got_out, int *reprep) {
+    size_t got = 0;
     while (got < sz) {
-        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, base + off + got);
+        ssize_t r = pread(fd, (uint8_t *)buf + got, sz - got, pos + got);
         if (r < 0) { if (errno == EINTR) continue;
             // The graphics layer write-protects tracked pages again after each upload (nvn_dirty.c), so a page made writable above can be read-only again by the time pread
             // writes it: a plain write would fault into the tracker's handler, a system call gets EFAULT. Prepare the rest again (unprotect, mark dirty) and read on. Monster Train 2
             // at 60 fps lost one read this way in two of three runs on the Mac (0x2c000 bytes of pool pages, protection read-only), never at 30 fps, where uploads come half as often
-            if (errno == EFAULT && reprep++ < 8) {
+            if (errno == EFAULT && (*reprep)++ < 8) {
                 static _Atomic int once; if (!once++) LOG("[fs] ReadFile into %p+%#zx: the destination was write-protected again during the read, prepared again at +%#zx (first case)", buf, sz, got);
                 dm_guest_write_prepare((uint8_t *)buf + got, sz - got); continue; }
             if (errno == EFAULT) {   // the destination is not writable host memory: say where, with the protection of its VM region
@@ -1458,12 +2063,66 @@ HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", 
         if (r == 0) break;
         got += r;
     }
+    *got_out = got; return RES_OK;
+}
+// sz bytes at off of a virtualized ARD archive: its segments, and zeros between them
+static Result vf_read_ard(const vf_pair_t *p, int64_t off, void *buf, size_t sz, size_t *got_out) {
+    size_t got = 0; int reprep = 0;
+    while (got < sz) {
+        uint64_t pos = (uint64_t)off + got; int lo = 0, hi = p->nard_seg;   // the first segment that ends past pos
+        while (lo < hi) { int mid = (lo + hi) / 2; if (p->ard_seg[mid].at + p->ard_seg[mid].n <= pos) lo = mid + 1; else hi = mid; }
+        if (lo == p->nard_seg) break;
+        const vf_seg *g = &p->ard_seg[lo];
+        if (pos < g->at) { size_t z = g->at - pos < sz - got ? (size_t)(g->at - pos) : sz - got; memset((uint8_t *)buf + got, 0, z); got += z; continue; }
+        size_t n = g->at + g->n - pos < sz - got ? (size_t)(g->at + g->n - pos) : sz - got, r = 0;
+        if (g->path) {
+            int fd_slot = -1, mfd = vf_mod_fd_get(g->path, &fd_slot);
+            if (mfd < 0) return err_res("open", g->path);
+            Result e = read_at(mfd, (int64_t)(pos - g->at), (uint8_t *)buf + got, n, &r, &reprep);
+            vf_mod_fd_put(mfd, fd_slot);
+            if (e != RES_OK) return e;
+        } else {
+            Result e = read_at(g->fd, (int64_t)(g->src + (pos - g->at)), (uint8_t *)buf + got, n, &r, &reprep);
+            if (e != RES_OK) return e;
+        }
+        got += r;
+        if (r < n) break;   // the file under the segment got shorter
+    }
+    *got_out = got; return RES_OK;
+}
+HLE_FORCE("_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", "fsp-srv → pread(2)", Result, h_fs_ReadFile, size_t *out, uint64_t h, int64_t off, void *buf, size_t sz) { dm_thread_service_request();
+    SDK_HANDLE(h, "_ZN2nn2fs8ReadFileEPmNS0_10FileHandleElPvm", Result (*)(size_t *, uint64_t, int64_t, void *, size_t), RES_FAIL, out, h, off, buf, sz);
+    h = FH_IN(h);
+    if (!h) { *out = 0; return RES_FAIL; }   // a file handle is an fd; 0 is stdin and never a file the game opened: the null handle the game keeps using after a failed open
+    size_t got = 0; int reprep = 0, fd = (int)h; int64_t base = 0;
+    vf_pair_t *vfp = NULL; int vf_is_arh = 0; char vf_lpath[600] = "";
+    if (IMG_H(h)) {   // an image entry: read the image's descriptor at the entry's offset, never past its end
+        const img_ent *x = &g_mnt[IMG_M(h)].img->e[IMG_K(h)];
+        fd = g_mnt[IMG_M(h)].img->fd; base = (int64_t)x->a;
+        sz = off < 0 || (uint64_t)off >= x->b ? 0 : (size_t)(x->b - off) < sz ? (size_t)(x->b - off) : sz;
+    } else if (VF_H(h)) {
+        if (!vf_handle_pin(h, &vfp, &vf_is_arh)) { *out = 0; return RES_FAIL; }
+        uint64_t vlen = vf_is_arh ? vfp->idx_size : vfp->ard_size;
+        sz = off < 0 || (uint64_t)off >= vlen ? 0 : (size_t)(vlen - (uint64_t)off) < sz ? (size_t)(vlen - (uint64_t)off) : sz;
+        if (g_fslog) snprintf(vf_lpath, sizeof vf_lpath, "%s:%s.%s", vfp->mnt_name, vfp->stem, vf_is_arh ? "arh" : "ard");
+    }
+    dm_guest_write_prepare(buf, sz);   // The destination may be a texture pool page write-protected by the graphics layer: a kernel write to a read-only page returns EFAULT instead of page-faulting, so unprotect and mark dirty first
+    Result rr;
+    if (vfp) {
+        if (vf_is_arh) { if (sz) memcpy(buf, vfp->idx + (uint64_t)off, sz); got = sz; rr = RES_OK; }
+        else rr = vf_read_ard(vfp, off, buf, sz, &got);
+        vf_pair_unref(vfp);
+    } else {
+        rr = read_at(fd, base + off, buf, sz, &got, &reprep);
+    }
+    if (rr != RES_OK) return rr;
     *out = got;
     if (g_fslog) { pthread_mutex_lock(&g_fslog_lock);
         static int hash_on = -1; if (hash_on < 0) hash_on = getenv("DM_FSLOG_HASH") != NULL;   // DM_FSLOG_HASH=1: append a column with the FNV-1a 64 of the content read (to compare whether the bytes read from two resource packs match)
         uint64_t fh = 0xcbf29ce484222325ull; if (hash_on) for (size_t i = 0; i < got; i++) fh = (fh ^ ((uint8_t *)buf)[i]) * 0x100000001b3ull;
-        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf, (unsigned long long)fh);
-        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, fslog_path(h), (long long)off, got, buf);
+        const char *lp = vf_lpath[0] ? vf_lpath : fslog_path(h);
+        if (hash_on) fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\t%016llx\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf, (unsigned long long)fh);
+        else fprintf(g_fslog, "%.4f\t%s\t%lld\t%zu\t%p\n", (now_ns() - g_t0_ns) / 1e9, lp, (long long)off, got, buf);
         pthread_mutex_unlock(&g_fslog_lock); }
     if (g_flag.fs) {   // Read metering: print a line every 64 MiB accumulated or every 1000 reads
         static uint64_t n, bytes, next_b = 64 << 20; static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
@@ -1493,7 +2152,7 @@ static int txn_write_enter(int fd, const char *op, pthread_rwlock_t **guard, int
 HLE_FORCE("_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", "fsp-srv → pwrite(2)", Result, h_fs_WriteFile, uint64_t h, int64_t off, const void *buf, size_t sz, const void *opt) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE", Result (*)(uint64_t, int64_t, const void *, size_t, const void *), RES_FAIL, h, off, buf, sz, opt);
     h = FH_IN(h);
-    if (!h || IMG_H(h)) return RES_FAIL;
+    if (!h || IMG_H(h) || VF_H(h)) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     int stale = 0, txn = txn_write_enter((int)h & 0xffff, "WriteFile", &txn_guard, &stale);
     if (stale) return RES_FAIL;
@@ -1518,13 +2177,20 @@ HLE_FORCE("_ZN2nn2fs11GetFileSizeEPlNS0_10FileHandleE", "fsp-srv → fstat(2)", 
     h = FH_IN(h);
     if (!h) return RES_FAIL;
     if (IMG_H(h)) { *out = (int64_t)g_mnt[IMG_M(h)].img->e[IMG_K(h)].b; return RES_OK; }
+    if (VF_H(h)) {
+        vf_pair_t *p = NULL; int is_arh = 0;
+        if (!vf_handle_pin(h, &p, &is_arh)) return RES_FAIL;
+        *out = (int64_t)(is_arh ? p->idx_size : p->ard_size);
+        vf_pair_unref(p);
+        return RES_OK;
+    }
     struct stat st; if (fstat((int)h, &st)) return err_res("fstat", "fd");
     *out = st.st_size; return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", "fsp-srv → ftruncate(2)", Result, h_fs_SetFileSize, uint64_t h, int64_t sz) { dm_thread_service_request();
     SDK_HANDLE(h, "_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl", Result (*)(uint64_t, int64_t), RES_FAIL, h, sz);
     h = FH_IN(h);
-    if (!h || IMG_H(h)) return RES_FAIL;
+    if (!h || IMG_H(h) || VF_H(h)) return RES_FAIL;
     pthread_rwlock_t *txn_guard __attribute__((cleanup(txn_unlock))) = NULL;
     int stale = 0, txn = txn_write_enter((int)h & 0xffff, "SetFileSize", &txn_guard, &stale);
     if (stale) return RES_FAIL;
@@ -1544,11 +2210,15 @@ HLE_FORCE("_ZN2nn2fs9CloseFileENS0_10FileHandleE", "fsp-srv → close(2)", void,
     }
     h = FH_IN(h);
     if (!h || IMG_H(h)) return;   // the null handle after a failed open (see ReadFile): do not touch fd 0; an image entry holds no descriptor
+    if (VF_H(h)) { vf_handle_close(h); return; }
     g_fmode[(int)h & 0xffff] = 0; atomic_store(&g_ftxn[(int)h & 0xffff], 0); atomic_store(&g_fgen[(int)h & 0xffff], 0);
     close((int)h); }
 HLE_FORCE("_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", "fsp-srv; the open mode is recorded by the host", int, h_fs_GetFileOpenMode, uint64_t h) {
     SDK_HANDLE(h, "_ZN2nn2fs15GetFileOpenModeENS0_10FileHandleE", int (*)(uint64_t), 0, h);
-    h = FH_IN(h); return IMG_H(h) ? MODE_READ : g_fmode[(int)h & 0xffff]; }
+    h = FH_IN(h);
+    if (IMG_H(h)) return MODE_READ;
+    if (VF_H(h)) { vf_pair_t *p = NULL; int is_arh = 0; if (!vf_handle_pin(h, &p, &is_arh)) return 0; vf_pair_unref(p); return MODE_READ; }
+    return g_fmode[(int)h & 0xffff]; }
 
 // ---------- Path operations ----------
 HLE_FORCE("_ZN2nn2fs10CreateFileEPKcl", "fsp-srv → open(O_CREAT|O_EXCL)+ftruncate", Result, h_fs_CreateFile, const char *path, int64_t sz) { dm_thread_service_request();

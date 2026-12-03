@@ -35,6 +35,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Graphics ----
+# Gameplay reaches 60 fps with one refresh per present and the stock game clock.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/sounds_nx/=soundsnx /flashmovies/=flashmovies /binkmovies/=binkmovies /maps/=maps /system/=system /bulkcontent/=bulkcontent
 shader_note	BioShock 2 Remastered shaders (the RomFS caches shadercache.nx and startupshadercache.nx, container version 28)

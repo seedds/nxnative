@@ -1480,6 +1480,44 @@ static void read_only_depth_case(void) {
     g_vis_counting = saved_counting;
     g_vis_need = saved_need;
 }
+static void probe_split_depth_case(id<MTLLibrary> lib) {
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    __typeof__(S.ds) saved_ds = S.ds;
+    __typeof__(S.ms) saved_ms = S.ms;
+    __typeof__(S.color) saved_color = S.color;
+    __typeof__(g_pass) saved_pass = g_pass;
+    g_pass.hd = 1; g_pass.cfmt[0] = MTLPixelFormatRGBA8Unorm;
+    S.ds.dt = 1; S.ds.dw = 1; S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.st = 0;
+    S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_COPY; S.color.blend_en = 0;
+    fs->rf.pool = 1; fs->rf.tex_pool = 0;
+    CHECK(!pm_depth_late(pr, 0), "sampler/image-only pool shader does not split");
+    fs->rf.tex_pool = 1; fs->rf.early_z = 1; fs->has_alpha = 1; fs->has_logic = 1;
+    CHECK(!pm_depth_late(pr, 0), "main0 with baked [[early_fragment_tests]] never splits even with has_alpha/has_logic");
+    fs->rf.early_z = 0; fs->rf.writes_depth = 1;
+    CHECK(!pm_depth_late(pr, 0), "shader writing custom [[depth(...)]] does not split");
+    fs->rf.writes_depth = 0; fs->early_fn = [lib newFunctionWithName:@"f"]; fs->early_read_only = 0;
+    CHECK(!pm_depth_late(pr, 0), "opaque early_fn shader does not split when alpha/logic/a2c are off");
+    S.ms.a2c = 1;
+    CHECK(pm_depth_late(pr, 0), "alpha-to-coverage disables early_fn so probe splits");
+    S.ms.a2c = 0; S.color.alpha_func = NVN_ALPHA_FUNC_GREATER;
+    CHECK(pm_depth_late(pr, 0), "active alpha test disables early_fn so probe splits");
+    S.color.alpha_func = NVN_ALPHA_FUNC_ALWAYS; S.color.logic_op = NVN_LOGIC_OP_XOR;
+    CHECK(pm_depth_late(pr, 0), "active logic op disables early_fn so probe splits");
+    S.color.logic_op = NVN_LOGIC_OP_COPY;
+    // Discarding pool shader (early_read_only = 1): OoT Lens wall writes depth -> must split.
+    fs->early_read_only = 1;
+    CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "discarding depth-writing pool draw splits");
+    // Read-only EQUAL redraw: uses early_fn when stencil/occlusion are off (no split), splits when stencil blocks early_fn.
+    S.ds.dw = 0; S.ds.df = NVN_DEPTH_FUNC_EQUAL;
+    CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw with early_fn active does not split");
+    S.ds.st = 1;
+    CHECK(pm_depth_late(pr, pso_early_read_only(fs)), "read-only EQUAL draw blocked from early_fn by stencil splits");
+    S.ds.df = NVN_DEPTH_FUNC_ALWAYS;
+    CHECK(!pm_depth_late(pr, pso_early_read_only(fs)), "read-only ALWAYS depth draw does not split");
+    S.ds.df = NVN_DEPTH_FUNC_LESS; S.ds.dw = 1; g_pass.hd = 0;
+    CHECK(!pm_depth_late(pr, 0), "depthless render pass does not split");
+    S.ds = saved_ds; S.ms = saved_ms; S.color = saved_color; g_pass = saved_pass;
+}
 int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_NVN_GPU_TS", "segment", 1);
     mtl_init(); NSError *error = nil;
@@ -1502,6 +1540,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         options:nil error:&error];
     CHECK(lib != nil, "synthetic shader compiles");
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 1; }
+    probe_split_depth_case(lib);
     NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
     fs->stage = 1; strcpy(fs->key, "0123456789abcdef"); fs->fn = [lib newFunctionWithName:@"f"];
     fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;

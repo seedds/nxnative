@@ -1,6 +1,6 @@
 # Pokémon Sword (`0100ABF008968000`)
 
-Update 1.3.2 (`v458752`) over the base game, SDK 7.3.2. Game Freak's engine before Trinity, on NVN, with Wwise sound (a 6-channel `AudioOut`), Pia / NEX networking and Silicon Studio's YEBIS post effects. Modules `main`, `subsdk0` (the movie module), `subsdk1` (GLSLC, which `main` imports but never calls) and `sdk`; `sdk` and `subsdk0` are the same builds as Super Mario Odyssey 1.4.1's ([0100000000010000](../0100000000010000/README.md)). Started from the provisional profile the NSP script wrote from its survey (`dm/games/profile_guess.py`). Plays on the iPhone (IPA 12.4 GB) at 30 fps, as on the Switch. Pokémon Shield ([01008DB008C2C000](../01008DB008C2C000/README.md)) has the same modules but `main` and the same shaders.
+Update 1.3.2 (`v458752`) over the base game, SDK 7.3.2. Game Freak's engine before Trinity, on NVN, with Wwise sound (a 6-channel `AudioOut`), Pia / NEX networking and Silicon Studio's YEBIS post effects. Modules `main`, `subsdk0` (the movie module), `subsdk1` (GLSLC, which `main` imports but never calls) and `sdk`; `sdk` and `subsdk0` are the same builds as Super Mario Odyssey 1.4.1's ([0100000000010000](../0100000000010000/README.md)). Started from the provisional profile the NSP script wrote from its survey (`dm/games/profile_guess.py`). The original 30 fps build played on iPhone (IPA 12.4 GB). Pokémon Shield ([01008DB008C2C000](../01008DB008C2C000/README.md)) has the same modules but `main` and the same shaders.
 
 ## What it needs
 
@@ -11,11 +11,17 @@ Update 1.3.2 (`v458752`) over the base game, SDK 7.3.2. Game Freak's engine befo
 | `pad_layout full` | `game.tsv` | the 3D gamepad layout: the camera is on the right stick |
 | Node area cut and 2 MB alignment of large regions (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `fcf93a41…` | DRAGON QUEST XI S's build, cut by the SDK-wide rules; this game has no virtual address memory |
 
-No `patches.py`.
+## Frame rate
+
+The native scheduler targets 60 fps with [the function-matched patch](patches.py). The game initializes two periods to 33,333,334 ns and its app selects the same period from a table. The graphics loop converts the first period to an NVN present interval. The second is the update step used by animation code, which divides it by the animation's nominal period.
+
+The patch initializes both periods to 16,666,667 ns and selects the existing 60 Hz table entry in both setters. NVN then presents on one refresh, while a 30 Hz animation advances by half a tick per update. All three functions and their original instructions must match. The same fingerprints matched Sword 1.0.0 and 1.3.2 and Shield 1.3.2. The patch is enabled in Sword's profile. Pokémon: Let's Go, Pikachu! 1.0.2 uses different app setters and a different present routine.
+
+On an Apple M6 Mac mini with macOS 27.2.1, Sword 1.3.2 reached Postwick from a fresh save at 60 fps. Reloading copies of the same save with stock and patched executables placed the player near the foot of the same table after a half-second stick input. In the living room at 1920×1080, median frame time was 33.33 ms stock and 16.66 ms patched (p95 33.57 and 16.89 ms), with GPU time about 5.9 ms per frame in both runs. The comparison used the playtest shaders. The full shader build also held 60 fps after reloading the save and detected both DLC packages. The game uses a fixed update step and can slow down when it misses its target. Battles and iPhone play at 60 fps are unchecked.
 
 ## Performance and memory
 
-- On the Mac: 30 fps as on the Switch (frame time p50 33.3 ms, p95 35–36 ms; GPU 4–9 ms a frame on an M6; CPU 42% of a core, 0.15 W), with sound. Resident memory 1.8 GB after the title, 2.4 GB after 17 minutes of new areas, 1.9 GB of Metal allocations. No red line on the route below. The prewarm list covers it (3,273 lines).
+- On the Mac at the original 30 fps target, frame time p50 was 33.3 ms and p95 was 35–36 ms. With sound, GPU time was 4–9 ms a frame on an M6 and CPU use was 42% of a core at 0.15 W. Resident memory was 1.8 GB after the title and 2.4 GB after 17 minutes of new areas, with 1.9 GB of Metal allocations. No red line on the route below. The prewarm list covers it (3,273 lines).
 
 ## Services
 

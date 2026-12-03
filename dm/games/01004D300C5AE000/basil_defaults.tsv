@@ -1,0 +1,4 @@
+# Archive, unit, SHA-256 of the compiled unit.
+basil/Scn.bin	Scn.Step.PerformanceCtrl	f41e4d199548ecf008dd21bd674736b630a5909b4c8f9f3a2b5550ce3887e0c8
+# The constructor initializes _currentMode. Load Fps60 (1 at constant +0) instead of Fps30 (0 at +8).
+0x180	0b020800	0b020000

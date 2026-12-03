@@ -186,10 +186,24 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
     at = {label: OTHER_BASE + i * OTHER_STEP for i, label in enumerate(others)}
     ctx = types.SimpleNamespace(here=lambda: pos[0], emit=emit, site=lambda off, orig: None, put=lambda off, words, why: puts.append((off, why)), state=0x9000000, render_scale=0, step_max=0, base=base,
                                 others=at, found=found, capabilities=set(), fps_ready=False, address=lambda off, lo_off=None: 0,
-                                unity_qs=(0, 0, 0, 4, 0))
+                                unity_qs=(0, 0, 0, 4, 0), unity_target=0)
     fn(ctx)
     in_others = {label: sorted((off - a, why) for off, why in puts if a <= off < a + OTHER_STEP) for label, a in at.items()}
     return sorted((off, why) for off, why in puts if off < OTHER_BASE), ctx.render_scale, in_others, sorted(ctx.capabilities)
+
+
+def anchor_description(rule):
+    if 'calls' in rule:
+        return f'the one function that calls `{rule["calls"]}`'
+    return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
+
+
+def reviewed_sites(record):
+    sites, _, others, _ = record
+    head = ', '.join(f'`{off:+#x}`' for off, _ in sites)
+    head += ' from the anchor' if any(off < 0 for off, _ in sites) else ' in it'
+    tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in items) for label, items in others.items() if items)
+    return f'{head} ({tail})' if tail else head
 
 
 def host_files():   # the host's tracked sources without its tests: what the build-ID scan below and the title-ID check (test_architecture.py) read
@@ -303,17 +317,17 @@ def page():
             lines.append(f'- **{version(builds, bid, g)}** {short(bid)}' + (f' ({link(files[g.id], lineno(text, repr(bid)))})' if bid in text else ''))
             for off, ob, nb, why in cuts.get(bid, []): lines.append(f'  - cut `+{off:#x}`: {why}')
             for off, gate, word, why in obs.get(bid, []): lines.append(f'  - gate {gate} at `+{off:#x}`: {why}')
-            if bid in fs:
-                sites, scale, _, fs_caps = frame_step_sites(fs[bid]); n_fs += len(sites)
-                fold = len(sites) > 12   # a long list (ASTRAL CHAIN's) folds
-                if fold: lines += [f'  <details><summary>{len(sites)} frame-step sites</summary>', '']
-                for off, why in sites: lines.append(f'  - frame step `+{off:#x}`: {why}')
+            build_caps = set(caps.get(bid, ()))
+            for table, label in ((fs, 'frame step'), (st, 'stub')):
+                if bid not in table: continue
+                sites, scale, _, controls = frame_step_sites(table[bid]); n_fs += len(sites)
+                build_caps.update(controls)
+                fold = len(sites) > 12
+                if fold: lines += [f'  <details><summary>{len(sites)} {label.replace(" ", "-")} sites</summary>', '']
+                for off, why in sites: lines.append(f'  - {label} `+{off:#x}`: {why}')
                 if fold: lines += ['', '  </details>', '']
                 if scale: lines.append('  - render scale stub (the launcher offers DM_RENDER_SCALE)')
-            if bid in st:
-                st_sites = frame_step_sites(st[bid])[0]; n_fs += len(st_sites)
-                for off, why in st_sites: lines.append(f'  - stub `+{off:#x}`: {why}')
-            if caps.get(bid) or (bid in fs and fs_caps): lines.append(f'  - launcher capabilities: {", ".join(sorted(set(caps.get(bid, ())) | set(fs_caps if bid in fs else ())))}')
+            if build_caps: lines.append(f'  - launcher capabilities: {", ".join(sorted(build_caps))}')
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
@@ -321,17 +335,15 @@ def page():
                 lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
-                if 'calls' in r:   # anchored: its sites on the reviewed builds
+                if 'find' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
-                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0); caps_a = got[0][3]
-                    def _fmt_anchored(g):
-                        head = ', '.join(f'`+{off:#x}`' for off, _ in g[0]) + ' in it'
-                        tail = '; '.join(f'{label}: ' + ', '.join(f'`+{off:#x}`' for off, _ in sites) for label, sites in g[2].items() if sites)
-                        return f'{head} ({tail})' if tail else head
-                    shown = list(dict.fromkeys(_fmt_anchored(g) for g in got))
-                    lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: the one function that calls `{r["calls"]}`, its sites checked in each build\'s code; '
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    caps_a = sorted({cap for g in got for cap in g[3]})
+                    cap_label = 'launcher capabilities on matching builds' if any(g[3] != caps_a for g in got) else 'launcher capabilities'
+                    shown = list(dict.fromkeys(reviewed_sites(g) for g in got))
+                    lines.append(f'- **anchored frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: {anchor_description(r)}, its sites checked in each build\'s code; '
                                  + 'on the reviewed builds ' + '; '.join(shown)
-                                 + (f'; launcher capabilities: {", ".join(caps_a)}' if caps_a else ''))
+                                 + (f'; {cap_label}: {", ".join(caps_a)}' if caps_a else ''))
                     continue
                 sites, _, in_others, fs_caps = frame_step_sites(r['stub'], others=r.get('others', {})); n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)
                 lines.append(f'- **function-matched frame step** (`{module}` of builds without FRAME_STEP): {r["name"]}: a function of {r["size"]:#x} bytes, '
@@ -341,11 +353,11 @@ def page():
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():
             for i, r in enumerate(rules):
-                if 'calls' in r:
-                    got = [frame_step_sites(r['stub'], found=f) for f in r['reviewed']]
-                    n_fs += len(got[0][0]) * (i == 0)
-                    lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: the one function that calls `{r["calls"]}`, '
-                                 + 'on the reviewed builds ' + '; '.join(', '.join(f'`+{off:#x}`' for off, _ in g[0]) for g in got) + ' in it')
+                if 'find' in r:
+                    got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
+                    n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
+                    lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '
+                                 + 'on the reviewed builds ' + '; '.join(dict.fromkeys(reviewed_sites(g) for g in got)))
                     continue
                 sites, _, in_others, _ = frame_step_sites(r['stub'], others=r.get('others', {}))
                 n_fs += (len(sites) + sum(map(len, in_others.values()))) * (i == 0)

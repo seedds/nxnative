@@ -283,15 +283,55 @@ static void unity_vsync_tick(int target, const char *src) {
     uint32_t *p = (uint32_t *)(uintptr_t)a; dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, want, __ATOMIC_RELAXED);
     if (nlog < 8) { nlog++; LOG("main: Unity QualitySettings.vSyncCount (level %d) %u → %u vsyncs (%d fps; %s)", lvl, cur, want, target, src); }
 }
+// L.A. Noire advances two NTSC ticks per update. Its render-debt check can
+// skip a render to catch up after a late frame. At 30 use the stock clock and
+// render policy. The rewriter only publishes the pair after checking its readers.
+static struct { uint8_t *base; uint64_t clock, skip; uint32_t field; } lanoire;
+static void lanoire_tick(int target, const char *src) {
+    if (target != 60) return;
+    uint64_t obj;
+    if (!rd((uint64_t)(uintptr_t)(lanoire.base + lanoire.clock), &obj, sizeof obj) || !obj) return;
+
+    float hz, want = (float)(120.0 / 1.001);
+    uint8_t skip;
+    uint64_t rate = obj + lanoire.field, flag = (uint64_t)(uintptr_t)(lanoire.base + lanoire.skip);
+    if (!rd(rate, &hz, sizeof hz) || !(hz >= 50.0f && hz <= 120.0f) || !rd(flag, &skip, sizeof skip) || skip > 1) return;
+    if (hz != want) {
+        uint32_t bits, *p = (uint32_t *)(uintptr_t)rate;
+        memcpy(&bits, &want, sizeof bits);
+        dm_guest_write_prepare(p, sizeof *p);
+        __atomic_store_n(p, bits, __ATOMIC_RELAXED);
+    }
+    if (!skip) {
+        uint8_t *p = (uint8_t *)(uintptr_t)flag;
+        dm_guest_write_prepare(p, sizeof *p);
+        __atomic_store_n(p, 1, __ATOMIC_RELAXED);
+    }
+    static int nlog;
+    if ((hz != want || !skip) && nlog < 8) {
+        nlog++;
+        LOG("main: L.A. Noire clock %.3f → %.3f ticks/s, render skip enabled (%s)", hz, want, src);
+    }
+}
+
 // The running main's engine limiters, found once: by the first present (dm_fps_lock_tick) or by the graphics layer's present cap, which may ask first (dm_fps_lock_engine, from the acquire)
-static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing; static uint8_t *base; static uint32_t display;
+static lock_t ue[4], target_lock, monolith_lock, unity_tfr, unity_nvn[2], fb_reg_lock; static const lock_t *rows[MAX_LOCKS]; static int nrow, nier, ue_missing, startup_interval; static uint8_t *base; static uint32_t display;
 static pthread_once_t g_found = PTHREAD_ONCE_INIT;
 static void lock_find(void) {
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) {
         if (g_mod[i].native_fps_blocked) { LOG("[RED] main: native frame target disabled: a required timing correction did not match"); continue; }
         for (int k = 0; k < (int)(sizeof k_nier_dr / sizeof *k_nier_dr); k++) if (!strcmp(g_mod[i].build_id, k_nier_dr[k].build)) { base = g_mod[i].base; nier = 1; display = k_nier_dr[k].display; }
         for (int k = 0; k < NLOCKS; k++) if (!strcmp(g_mod[i].build_id, k_locks[k].build)) { rows[nrow++] = &k_locks[k]; base = g_mod[i].base; }
-        if (target_row(&g_mod[i], &target_lock)) { rows[nrow++] = &target_lock; base = g_mod[i].base; }
+        const module_t *m = &g_mod[i];
+        if (m->fps_startup_interval) startup_interval = m->base[m->fps_startup_interval];
+        if (m->lanoire_render_skip) {
+            if (m->fps_target_f32 && m->fps_target_ptr && m->guest_size >= 8 &&
+                m->fps_target_ptr >= m->data_off && m->fps_target_ptr <= m->guest_size - 8 &&
+                m->lanoire_render_skip >= m->data_off && m->lanoire_render_skip < m->guest_size) {
+                lanoire.base = m->base; lanoire.clock = m->fps_target_ptr;
+                lanoire.field = m->fps_target_field; lanoire.skip = m->lanoire_render_skip;
+            }
+        } else if (target_row(m, &target_lock)) { rows[nrow++] = &target_lock; base = m->base; }
         if (g_mod[i].monolith_interval) {
             monolith_lock = (lock_t){ "", "Monolith frame interval", 0, (uint32_t)g_mod[i].monolith_interval, VSYNCS_DEFAULT2_I32, 1, 0 };
             rows[nrow++] = &monolith_lock; base = g_mod[i].base;
@@ -321,11 +361,10 @@ static void lock_find(void) {
         rows[nrow++] = &fb_reg_lock; base = fb.base;
     }
 }
-// Whether the host writes fps_target into an engine limiter of this main (a row for its build, NieR's frame interval, a target frame rate found by its readers, Unreal's variables or
-// Frostbite's simulation rate, found by name).
+// Whether fps_target reaches this main's own timing, through its startup interval or a live engine limiter.
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
-int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base; }
+int dm_fps_lock_engine(void) { pthread_once(&g_found, lock_find); return nrow || nier || fb.n || uq.base || lanoire.base || startup_interval; }
 int nvn_fps_high_now(void);   // hle_nvn.c
 void dm_fps_lock_tick(void) {
     dynamic_resolution_tick();   // separate from the FPS cap
@@ -333,13 +372,13 @@ void dm_fps_lock_tick(void) {
     if (state == -1) return;
     if (state == -2) {
         state = -1; pthread_once(&g_found, lock_find);
-        if (!nrow && !nier && !fb.n && !uq.base && !ue_missing) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !ue_missing) return;
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET; src = e ? "DM_FPS_TARGET" : "game profile fps_target";
         if (t != 0 && t != 30 && t != 60 && t != 120) { LOG("[RED] DM_FPS_TARGET=%s: must be 0, 30, 60 or 120; leaving the game's frame limit", e); t = 0; }
         if (t == 120 && DM_GAME_FPS_MAX < 120) { LOG("[RED] DM_FPS_TARGET=120: this game's speed at 120 fps is not checked (profile fps_max); running at 60"); t = 60; }
         high = t == 120;
         if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
-        if (!nrow && !nier && !fb.n && !uq.base) return;
+        if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base) return;
         if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", rows[r]->what, src); if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
                   if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src); return; }
         target = t; state = 0;
@@ -369,6 +408,7 @@ void dm_fps_lock_tick(void) {
     }
     if (fb.n) fb_tick(target, src);
     if (uq.base) unity_vsync_tick(target, src);
+    if (lanoire.base) lanoire_tick(target, src);
     for (int r = 0; r < nrow; r++) {
         const lock_t *L = rows[r]; uint64_t obj = (uint64_t)(uintptr_t)base;
         if (L->ptr_off && (!rd((uint64_t)(uintptr_t)(base + L->ptr_off), &obj, sizeof obj) || !obj)) continue;   // not created yet

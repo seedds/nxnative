@@ -48,7 +48,7 @@ KNOWN = {
     'dadd': 'DADD (0x229) is not implemented', 'dmul': 'DMUL (0x228) is not implemented',
     'hmin2_nan': 'HMNMX2.NAN is not implemented', 'bmin2': 'HMNMX2.BF16_V2 is not implemented', 'bmax2_nan': '(as bmin2)',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
-    'imma_16832_s8': 'IMMA is not implemented', 'i2i_s8_sat': 'I2I .SAT is not implemented', 'i2i_u16_sat': '(as i2i_s8_sat)',
+    'imma_16832_s8': 'IMMA is not implemented',
     'iadd_sat': 'PLOP3 with .SIGN register sources (0x21f) is not implemented', 'isub_sat': '(as iadd_sat)',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
@@ -97,6 +97,7 @@ def load_fixture():
     doc['ops'].extend(vabsdiff_cases(doc['ops']))
     doc['ops'].extend(mufu_tanh_cases(doc['ops']))
     doc['ops'].extend(prmt_cases(doc['ops']))
+    doc['ops'].extend(i2i_cases(doc['ops']))
     return doc
 
 
@@ -708,6 +709,65 @@ def prmt_cases(ops):
         yield case(suffix, bytes(out),
                    (lambda row, _m: (row[0], row[1], row[2])) if imm_s is None
                    else (lambda row, mode, s=imm_s: (row[0], row[1], 0xffffba98 if mode == 0 else (0xfffffffc | s))))
+
+
+def i2i_cases(ops):
+    """Exercise I2I.<dst>.S32.SAT directly without the fixture's post-masking PRMT/LOP3 across all four
+    destinations (U8, S8, U16, S16) and all supported B-slot operand forms (Reg, Imm, Cbuf, UReg)."""
+    template = next(op for op in ops if op['name'] == 'i2i_s8_sat')
+    edges = [0x80000000, -65536, -32769, -32768, -32767, -256, -129, -128, -127, -1,
+             0, 1, 127, 128, 255, 256, 32767, 32768, 65535, 65536, 0x7fffffff]
+    rows = [[v & 0xffffffff] for v in edges]
+    limits = ((0, 'u8', 0, 255), (1, 's8', -128, 127), (2, 'u16', 0, 65535), (3, 's16', -32768, 32767))
+    nop = struct.pack('<QQ', 0x0000000000007918, 0x000fe20000000000)
+
+    def clamp_s32(v, lo_v, hi_v):
+        s = struct.unpack('<i', struct.pack('<I', v & 0xffffffff))[0]
+        return max(lo_v, min(hi_v, s)) & 0xffffffff
+
+    def build_unmasked(dst, *, form=1, imm=0, bank=0, offset=0, ureg=False):
+        out = bytearray()
+        for lo, hi in struct.iter_unpack('<QQ', template['program']):
+            if lo & 0x1ff == 0x038:
+                hi = (hi & ~(3 << 12)) | (dst << 12)
+                base_lo = (lo & 0xffffffff & ~(7 << 9) & ~(0xff << 16)) | (7 << 16)
+                if ureg:
+                    # Wait on all scoreboards (bits 116..121) so R2UR reads the committed LDS value from R2.
+                    out += struct.pack('<QQ', 0x73c2 | (4 << 16) | (2 << 24), 0x000fe20000000000 | (0x3f << 52))
+                    out += struct.pack('<QQ', base_lo | (6 << 9) | (4 << 32), hi)
+                elif form == 4:
+                    out += struct.pack('<QQ', base_lo | (4 << 9) | ((imm & 0xffffffff) << 32), hi)
+                elif form == 5:
+                    out += struct.pack('<QQ', base_lo | (5 << 9) | (bank << 54) | (offset << 38), hi)
+                else:
+                    out += struct.pack('<QQ', (lo & ~(0xff << 16)) | (7 << 16), hi)
+            elif lo & 0x1ff == 0x016:
+                out += nop
+            else:
+                out += struct.pack('<QQ', lo, hi)
+        return bytes(out)
+
+    def case(suffix, program, expected_rows, **extra):
+        return dict(template, name='i2i_' + suffix, program=program, cases=len(rows), rows_in=rows,
+                    rows_gpu=expected_rows, exact_bits=True, derived_from=template['name'],
+                    oracle='synthetic I2I.SAT contract', **extra)
+
+    # All four destination types, unmasked: checks clamped values and raw 32-bit upper bits (zero/sign extension).
+    for dst, tag, lo_v, hi_v in limits:
+        yield case(f'{tag}_unmasked', build_unmasked(dst), [[clamp_s32(r[0], lo_v, hi_v)] for r in rows])
+
+    # Form 4 (immediate) with negative immediates whose top bits 60..63 are set (must not be rejected as modifiers).
+    for dst, tag, lo_v, hi_v, imm in ((0, 'u8', 0, 255, -1000), (1, 's8', -128, 127, -1000), (3, 's16', -32768, 32767, 70000)):
+        yield case(f'{tag}_imm', build_unmasked(dst, form=4, imm=imm), [[clamp_s32(imm, lo_v, hi_v)]] * len(rows))
+
+    # Form 5 (constant buffer) at c[3][5] with negative and positive out-of-range values.
+    bank, offset = 3, 20
+    for dst, tag, lo_v, hi_v, val in ((2, 'u16', 0, 65535, 0xfffffe00), (3, 's16', -32768, 32767, 0x00012345)):
+        yield case(f'{tag}_cbuf', build_unmasked(dst, form=5, bank=bank, offset=offset),
+                   [[clamp_s32(val, lo_v, hi_v)]] * len(rows), cbuf=(bank, offset, val))
+
+    # Form 6 (uniform register) across all 21 edge inputs.
+    yield case('s16_ureg', build_unmasked(3, ureg=True), [[clamp_s32(r[0], -32768, 32767)] for r in rows])
 
 
 def chain_rewrites():

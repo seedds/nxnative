@@ -1,4 +1,4 @@
-# Game profile of Paper Mario: The Origami King (Switch, update 1.0.1 = v65536). Plays on the Mac at 30 fps, as on the Switch (the title, a new game, the opening drive into Toad Town and Peach's castle, with sound)
+# Game profile of Paper Mario: The Origami King (Switch, update 1.0.1 = v65536).
 # Format: see dm/games/README.md
 # Intelligent Systems' engine on NintendoWare (G3d, Vfx, Atk), NVN, SDK 8.3.1. Nearly every RomFS file is zstd (named .zst), the music is Opus, and the movies are WebM through the SDK's movie
 # library (subsdk0). The shaders are BNSH: 3,763 in shaders/*.bfsha.zst and 5,675 in the particle effects (effect/*.ptcl.zst)
@@ -39,6 +39,8 @@ sys_resource	0x800000
 # ---- Graphics ----
 # The registered build selects near-zero NVN depth (the NSP script's region check, 2026-10-28: one nvnDeviceSetDepthMode call, near = 0); offline pipeline bases use main0_z.
 depth_mode	zero
+# The matched base clock takes the host's frame step. With the frame target off it uses the original two-vsync floor.
+fps_target	60
 
 # ---- Shader split (shader_split.py: BNSH in the zstd .bfsha and .ptcl files) ----
 shader_groups	/shaders/=shaders /effect/=effect

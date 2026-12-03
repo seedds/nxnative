@@ -975,6 +975,29 @@ class Programs(Base):
         pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)
         self.assertFalse((self.out() / 'romfs_programs').exists())   # a sibling of an earlier pack goes
 
+    def test_switch_2_program_without_nacp_uses_switch_1_addon_base(self):
+        # No NACP (e.g. a Switch 2 Edition standalone update NUP with its Switch 1 upgrade add-on): accept Switch 1 add-ons in the counterpart's range, while still refusing unrelated or mixed add-ons and respecting an explicit NACP.
+        s2_prog = S1 + (3 << 56)
+        tree = {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(s2_prog)}, 'romfs': {'data/main': b'm'}}
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'data/upgrade': b'u'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, base, vers, dlc = pack_nup.scan(n)
+        self.assertEqual((app, base, sorted(vers), n.aoc_base, sorted(dlc)), (s2_prog, None, [VER], S1 + 0x1000, [S1 + 0x1001]))
+        pack_nup.pack_dlc(n, app, dlc, self.out() / 'aoc', say=lambda s: None)
+        self.assertIn('data/upgrade', self.names(self.out() / 'aoc/1.img'))
+        # Native Switch 2 add-ons without a NACP still index from the Switch 2 application's own base.
+        write_nup(self.path, [(1, s2_prog, VER, tree, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'data/s2dlc': b'd'}}, b'')], update_flags=pack_nup.STANDALONE)
+        n = self.open(); app, _, _, dlc = pack_nup.scan(n)
+        self.assertEqual((n.aoc_base, sorted(dlc)), (s2_prog + 0x1000, [s2_prog + 0x1002]))
+        # Foreign Switch 1 add-ons, mixed Switch 1/Switch 2 add-ons, or an explicit NACP disagreeing with the add-on stay refused.
+        for label, pkgs in (
+            ('foreign s1', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x5001, 0, {'romfs': {'a': b'a'}}, b'')]),
+            ('mixed s1 and s2', [(1, s2_prog, VER, tree, b''), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b''), (2, s2_prog + 0x1002, 0, {'romfs': {'b': b'b'}}, b'')]),
+            ('explicit nacp', [(1, s2_prog, VER, tree, program_nacp(owner=s2_prog, aoc=s2_prog + 0x1000)), (2, S1 + 0x1001, 0, {'romfs': {'a': b'a'}}, b'')]),
+        ):
+            with self.subTest(case=label):
+                write_nup(self.path, pkgs, update_flags=pack_nup.STANDALONE)
+                with pack_nup.Nup(self.path) as n, self.assertRaisesRegex(pack_nup.Error, 'is not a DLC of'): pack_nup.scan(n)
+
     def test_sidecar_cleanup_and_sibling_pruning_happen_only_on_success(self):
         write_nup(self.path, edition())
         n = self.open(); app, base, _, _ = pack_nup.scan(n)
@@ -1133,7 +1156,7 @@ class Programs(Base):
                          get=lambda k, d='': 'Game.ipa' if k == 'ipa' else d,
                          table=lambda n: self.dir / 'missing.tsv')
         gm = mock.Mock(load=lambda tid: prof if tid == f'{S2:016X}' else None, by_title=lambda *a, **k: prof, by_build=lambda *a, **k: None)
-        with mock.patch.dict(sys.modules, {'game': gm}), \
+        with mock.patch.dict(sys.modules, {'game': gm}), mock.patch.object(nsp, 'gamemod', gm), \
              mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'WORK_DIR', ''), \
              mock.patch.object(nsp, 'PROD_KEYS', ''), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'free_gb', return_value=100.0), \

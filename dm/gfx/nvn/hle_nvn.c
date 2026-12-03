@@ -2373,6 +2373,8 @@ extern uint32_t mtl_present_qos(void);
 static _Atomic uint64_t g_frame;
 static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
+static _Atomic uint64_t g_variable_due;  // earliest next frame start on the elapsed-time clock, shared by all acquires of that frame
+static uint64_t g_fs_timer_slip;          // how far that acquire's deadline sleep overshot, excluding any later GPU or screen wait
 // Host-known pauses and window transitions (nvn_fstep.h settle): focus regained (hle_oe.c dm_focus_in_since; weak 0 in nvn_mtl.m for graphics unit tests), graphics resumed,
 // or front-end window size/visibility/screen/fullscreen changes (dm_fstep_settle). Snapshotted at g_fs_start alongside the frame's start time so a pause between AcquireTexture
 // and Present lands on the frame whose [prev, st] span actually covers it instead of being consumed on the prior on-time frame
@@ -2460,10 +2462,17 @@ static void acq_wait_unref(acq_wait_t *aw) {
     if (tk) nvn_queue_present_release(tk);
     if (nx) nvn_queue_present_release(nx);
 }
+// A running link already paces light frames on the display's cadence and lets a late
+// frame through immediately. Use the per-frame timer when it cannot supply 60 Hz.
+static int variable_timer(uint64_t due) {
+    return due && (!mtl_link_active() || mtl_link_stalled() || mtl_link_rate() < 60);
+}
 static int acq_pace_ready(const win_t *o, uint64_t at) {
     if (!dm_detclock_enabled()) {
         int snap = mtl_snap_on();
-        if (present_unpaced(o)) {}
+        uint64_t due = atomic_load(&g_variable_due);
+        if (variable_timer(due)) { if (now_ns() < due) return 0; }
+        else if (present_unpaced(o)) {}
         else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
         else if (mtl_link_active()) { if (!link_ready(o)) return 0; }
         else { if (at > now_ns()) return 0; }
@@ -2482,10 +2491,23 @@ static inline uint64_t acq_rem_ns(uint64_t timeout_ns, uint64_t deadline) {
 }
 static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t deadline, int *waited) {
     uint64_t now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0, drain_ns = 0;
+    uint64_t timer_slip = 0;
     int follow = 1;
     if (!dm_detclock_enabled()) {
         uint64_t period = present_period(o), p0 = now_ns(); int snap = mtl_snap_on();
-        if (present_unpaced(o)) {}   // present interval 0: no vsync wait (below); only the free texture the ticket wait below gives
+        uint64_t due = atomic_load(&g_variable_due);
+        if (due) { at = due; wait = at > p0 ? at - p0 : 0; }
+        if (variable_timer(due)) {
+            // The cap limits successive frame starts, irrespective of which texture is acquired.
+            // The snap, screen, and GPU receipt waits still protect this texture below.
+            if (wait) {
+                *waited = 1;
+                if (deadline < at) { if (timeout_ns) sleep_until_ns(deadline); return 0; }
+                sleep_until_ns(at);
+                uint64_t woke = now_ns();
+                if (woke > at) timer_slip = woke - at;
+            }
+        } else if (present_unpaced(o)) {}   // present interval 0: no vsync wait (below); only the free texture the ticket wait below gives
         else if (snap && mtl_link_active() && mtl_link_stalled()) {   // present snapshots (nvn_mtl.m) while the display link is silent (the window in the background or covered):
             // frames are dropped as fast as they come and nothing frees a ring slot later, so the texture's slot time paces the game: unpaced, Breath of the Wild ran 3 to 4.5 times real time there.
             // Otherwise snapshots take the display link's wait below like any present. The wait for a free ring slot (mtl_snap_acquire_wait) alone did not pace: the link takes frames in
@@ -2538,7 +2560,7 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
     trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);   // a display-link tick can wake the acquire before the slot
     pthread_mutex_lock(&acq_mu);
     o->follow = follow;   // the beat paces this frame only where the branches above waited for the slot time (nvn_pace_follow)
-    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
+    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_timer_slip = timer_slip; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
     else g_fs_drain_late += drain_ns;
     pthread_mutex_unlock(&acq_mu);
     return 1;
@@ -2767,15 +2789,19 @@ counts_done:
 static double g_tw[6][TWIN]; static unsigned g_tn[6];
 static double g_pres_iv[TWIN]; static unsigned g_presn;   // Present interval (ms; -1 = dropped by the system, 0 = no reading)
 static double g_pres_exp[TWIN], g_pres_exp_last;   // how long that frame should have stayed on screen (ms, pres_expect_ms); the last one for slow_emit
-// The hold (60 Hz vsyncs) each present was given, by present number. On-screen intervals are read 8 presents late, so each is judged against the holds of its own presents:
-// with the frame step at 2 vsyncs every frame stays 33.3 ms, which is not a dropped frame
+// The hold (60 Hz vsyncs) each present was given, by present number, and the VRR expected period in ms when set by vi::SetLayerExtendedSwapInterval (0 = none).
+// On-screen intervals are read 8 presents late, so each is judged against the holds/periods of its own presents:
+// with the frame step at 2 vsyncs every frame stays 33.3 ms, and at 40 fps VRR 25.0 ms, neither of which is a dropped frame
 static uint8_t g_hold_ring[16];
+static double g_vrr_ms_ring[16];
 static _Atomic int g_fs_fine;   // nvn_fstep.fine (fstep_tick): frames late at hold 2, the longest a 30 fps cap allows, each shown at the next vsync after its hold (nvn_game_fps)
 static int fstep_hz(void);
 static double pres_expect_ms(uint64_t n) {   // the interval between presents n - 1 and n shows frame n - 1: the display link holds it for its own present's hold, the Mac pacer spaces present n by n's, so the larger of the two
     int k = g_hold_ring[n % 16] > g_hold_ring[(n - 1) % 16] ? g_hold_ring[n % 16] : g_hold_ring[(n - 1) % 16];
     double held = (k ? k : 1) * 1000.0 / fstep_hz(), tgt = 1000.0 / mtl_fps_target();   // at least one frame period of the target (33.3 ms when the game itself asks for 30)
-    return held > tgt ? held : tgt;
+    double vrr = g_vrr_ms_ring[n % 16] > g_vrr_ms_ring[(n - 1) % 16] ? g_vrr_ms_ring[n % 16] : g_vrr_ms_ring[(n - 1) % 16];
+    double exp = held > tgt ? held : tgt;
+    return vrr > exp ? vrr : exp;
 }
 __attribute__((weak)) double dm_brightness_now(void) { return -1; }
 __attribute__((weak)) void dm_perf_present(double iv_ms) { (void)iv_ms; }   // Default (unit tests); strong definition in the host's diag.c: always-on performance record perf.txt
@@ -3150,6 +3176,7 @@ static _Atomic uint64_t g_itv2_since;   // start of the game's current run of ev
 // (fstep_tick, nvn_fstep.h) and presents follow the hold k it decides with it
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_fps_step_max;   // loader.c: the largest step the stubs give the game (0 = FSTEP_MAX)
+__attribute__((weak)) int dm_fps_variable;
 __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine frame limits in game memory (Monster Hunter Rise); graphics unit tests have no host
 static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
 __attribute__((weak)) int dm_fps_lock_engine(void) { return g_engine_stub; }   // hle_fpslock.c: the host writes fps_target into an engine limiter of this main
@@ -3280,7 +3307,59 @@ int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   //
 // waits for the next vblank each frame is held to the event's rate whatever the present cap: Unity's NVN device waits until its vblank time (set from the event) passes
 // (The Rogue Prince of Persia: main+0x14f65f0), so at 120 every frame came two ticks late and the hold fell back to 60. The hold's trial at 120 must already have the event at 120
 int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomic_load(&g_high_cap) == 120 ? 120 : 60; }
-int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
+// Host VRR (DM_VRR=0/off, 1/auto, force; off by default): a Switch 2 game told that the display supports variable refresh (vi::QueryDisplayVrrSupported, hle_vi.c) asks for a
+// presentation rate between whole vsyncs with vi::SetLayerExtendedSwapInterval(layer, 1, fps) and may leave NVN's present interval at 2 when stepping up out of 30 fps.
+// While a rate is set it replaces the present interval: present_period is 1 / fps, nvn_game_fps stays 60 (no 30 Hz link), and link_ready / link_wait pace acquires in fractional ticks
+// of the 120 Hz display link (40 and 60 fps are exact at 3 and 2 ticks of 8.33 ms; 42-58 fps, including 48, alternate 2 and 3 ticks). Link selection lives in nvn_mtl.m link_sync()
+// so g_dm_present_link and fullscreen front_screen_match are undisturbed. Answered on the Mac only when the current screen mode is variable-refresh and >= 120 Hz (unless DM_VRR=force),
+// docked too (Switch 2 VRR is handheld only); never on iOS (untested); suppressed whenever a frame step, 120 fps mode, present cap or elapsed-time pacer owns the frame rate.
+static _Atomic int g_vrr_fps;   // rate set by vi::SetLayerExtendedSwapInterval (1..120), 0 = none (cleared or VRR capability off)
+#if TARGET_OS_OSX
+static int vrr_env(void) {   // 0 = off (default), 1 = auto (true >= 120 Hz VRR display), 2 = force (any display / headless)
+    const char *e = getenv("DM_VRR");
+    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) return 0;
+    if (!strcmp(e, "1") || !strcmp(e, "auto")) return 1;
+    if (!strcmp(e, "force")) return 2;
+    static atomic_int bad;
+    if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_VRR=%s: 0, 1, auto, off or force; using off", e);
+    return 0;
+}
+static int vrr_link_pinned_below_120(void) {
+    const char *e = getenv("DM_PRESENT_LINK");
+    if (!e || !*e) return 0;
+    int m = atoi(e);
+    return m != 0 && m != 2;
+}
+#endif
+int nvn_vrr_available(void) {   // hle_vi.c: what vi::QueryDisplayVrrSupported answers
+#if TARGET_OS_OSX
+    int m = vrr_env();
+    if (!m || dm_fps_state || fps_high() || fps_present_cap() || atomic_load(&g_variable_due)) return 0;
+    if (m == 2) return 1;
+    if (vrr_link_pinned_below_120()) return 0;
+    return front_screen_variable_refresh() && front_screen_max_fps() >= 120;
+#else
+    return 0;   // iOS: VRR untested there, so the game keeps its whole present intervals
+#endif
+}
+int nvn_vrr_fps(void) {   // active VRR rate (also synced to nvn_mtl.m link_sync / gpu_keep); off path is relaxed loads only
+    int v = atomic_load_explicit(&g_vrr_fps, memory_order_relaxed);
+    int active = v > 0 && nvn_vrr_available() ? v : 0;
+    mtl_set_vrr_fps(active);
+    return active;
+}
+void nvn_vrr_set(int fps) {   // hle_vi.c: the extended swap interval's rate, 0 to clear it
+    if (fps < 0) fps = 0;
+    if (fps > 120) fps = 120;
+    int was = atomic_exchange(&g_vrr_fps, fps);
+    if (was != fps) {
+        static _Atomic unsigned changes;
+        unsigned n = atomic_fetch_add(&changes, 1) + 1;
+        if (n <= 40 || n % 200 == 0) LOG("[nvn] VRR: %d → %d fps (change %u)%s", was, fps, n, fps ? "" : ": the present interval paces again");
+    }
+    (void)nvn_vrr_fps();   // push state change to nvn_mtl.m immediately
+}
+int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c; if (nvn_vrr_fps()) return 60; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
     // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.
@@ -3295,26 +3374,27 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the
 // prewarm draws shaders until a per-frame time budget runs out and waits 15 frames whenever it drew 2 or fewer, and each draw waits for the graphics worker, which sat in that tick
 // wait, so the loading screen took about 5 minutes. Presentation keeps one frame per display tick (the display link drops the older frames waiting, nvn_mtl.m: there Ori made
 // 446 frames in 315 ticks, 146 dropped), and the acquire's ticket wait still holds a texture until the frame it showed is taken or dropped. A host frame cap (fps_target, the
-// frame step) or display mode decides the pacing itself and keeps it
-static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !g_display_mode && !fps_present_cap(); }
+// frame step), display mode or an active VRR rate decides the pacing itself and keeps it
+static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
 // The present interval the game reads back (nvnWindowGetPresentInterval): the one it set, except in display mode, where the window presents at the interval above (1, or the cap's)
 // whatever the game set, and answering the game's own let it pace for that interval itself. Luigi's Mansion 3 (30 fps on the Switch, interval 2) reads the newest frame-history entry
 // and the interval before each present (main+0xb7a4b8): while that frame is not shown it sleeps 16.67 ms per vsync of the interval, and once shown it waits until (interval - 1)
 // vsyncs after its present time. At 60 fps (fps_target 60, present_interval display) that held it at about 25 fps once vi::ListFrameHistory listed the presents (issue #1705)
 static int window_interval(const win_t *o) { present_cfg(o); return g_display_mode ? present_itv(o) : o->interval; }
-// The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
+// The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with VRR / present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
 static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by acq_mu
+static int link_target_hz(void) { int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0; }
 static int link_ready(const win_t *o) {
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_ready_ticks(t < 1 ? 1 : t); }
-    int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
+    int hz = link_target_hz(), rate = mtl_link_rate();
     if (hz) {
         pthread_mutex_lock(&acq_mu);
         int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
@@ -3327,7 +3407,7 @@ static int link_ready(const win_t *o) {
 static int link_wait(const win_t *o, uint64_t timeout_ns) {
     // the hold, in ticks of 1/120 s, on a link at 120 or 60 Hz (or 30 at a 30 fps cap): rounded up, so a hold the link cannot show (3 ticks on a 60 Hz link while it changes to 120) stays longer, not shorter
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }
-    int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
+    int hz = link_target_hz(), rate = mtl_link_rate();
     if (hz) {
         pthread_mutex_lock(&acq_mu);
         int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
@@ -3347,7 +3427,13 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
-    int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
+    if (atomic_load(&g_variable_due)) return 1000000000ull / 60;
+    int v = nvn_vrr_fps(), was = atomic_load(&g_game_itv);
+    if (v && g_hz > 0) {
+        if (was != 1) { atomic_store(&g_game_itv, 1); atomic_store(&g_itv2_since, 0); }   // VRR: the interval the game left set does not count (no 30 Hz link)
+        return 1000000000ull / (uint64_t)v;
+    }
+    int want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20
@@ -3406,34 +3492,75 @@ static int fstep_kmax(int c, const char **why) {
     if (kmin >= 2 * kv) { *why = "the 30 fps cap's display link runs at 30 Hz, where a hold of 3 would take 66.7 ms; late frames are shown at the next vsync of a 60 Hz link instead"; return 2 * kv; }
     *why = "the games' own interval logic uses 1-3"; return FSTEP_MAX * kv;
 }
-// Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
-// Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs (ticks of 1/120 s at 120 fps and with t120)
+// Once per present, before this frame's period is taken. Integer steps use max(CPU work, GPU work) to decide the hold.
+// An elapsed-time step uses the interval between frame starts, including pacing and GPU waits.
 static void fstep_tick(const win_t *o, int c) {
     static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_HOLD_TOP + 1], seen_focus, seen_settle; static int nlog;
     const double v = 1e9 / fstep_hz();
     const int t120 = fstep_t120(), kv = t120 ? 2 : 1;   // ticks per 1/60 s vsync
     pthread_mutex_lock(&acq_mu);
     uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait;
+    uint64_t timer_slip = g_fs_timer_slip;
     uint64_t f_at = g_fs_start ? g_fs_focus_at : dm_focus_in_since();
     uint64_t s_at = g_fs_start ? g_fs_settle_at : atomic_load(&g_fs_settle_seq);
     uint64_t fs_drain = g_fs_drain, fs_drain_late = g_fs_drain_late;
-    g_fs_start = g_fs_wait = g_fs_drain = g_fs_drain_late = 0;
+    g_fs_start = g_fs_wait = g_fs_timer_slip = g_fs_drain = g_fs_drain_late = 0;
     pthread_mutex_unlock(&acq_mu);
     // A drain of standing frames (g_fs_drain) comes out of the frame's time as far as it made the frame longer than its hold (nvn_fstep_drain_cut)
     static uint64_t drain_before;   // a drain in a later acquire of the previous frame: in this frame's time since that start, not in its pacing wait
     static uint64_t drain_n, drain_cut;   // frames a drain shortened and the time cut (ns), for the 1800-present line
     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
+    int settled = prev && (f_at != seen_focus || s_at != seen_settle);
+    seen_focus = f_at; seen_settle = s_at;
+    static uint64_t screen_since = 1;
+    if (settled) screen_since = o->presents;
+    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
+    if (dm_fps_variable) {
+        int movie = __atomic_load_n((uint32_t *)(dm_fps_state + 4), __ATOMIC_RELAXED);
+        static double remainder;
+        int elapsed = c == 60 && !fixed && !movie && !dm_detclock_enabled();
+        int was = atomic_load(&g_variable_due) != 0;
+        if (elapsed != was)
+            LOG("[nvn] frame step: %s at present %llu", elapsed ? "measured frame intervals, cap 60 fps" : "integer steps", (unsigned long long)o->presents);
+        if (elapsed) {
+            int step;
+            float ratio = nvn_fstep_elapsed(span, settled || !was, &remainder, &step);
+            __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)(step * kv), __ATOMIC_RELAXED);
+            nvn_fstep_publish(dm_fps_state, ratio, (uint32_t)step);
+            atomic_store(&g_fs_k, kv);
+            if (atomic_exchange(&g_fs_fine, 0)) mtl_set_fstep_fine(0);
+            const uint64_t period = 1000000000ull / 60;
+            // Keep the timer on its cadence. macOS woke the 60 Hz sleep 2 ms late
+            // on the Great Plateau. Rebasing every deadline on that wake capped a light scene at 54 fps.
+            // Work and receipt waits advance the deadline in full. A missed period starts afresh.
+            uint64_t slip = was && !settled && timer_slip < period ? timer_slip : 0;
+            atomic_store(&g_variable_due, st + period - slip);
+            if (frame_rec()) {
+                uint64_t bits = __atomic_load_n((uint64_t *)(dm_fps_state + 0x18), __ATOMIC_RELAXED);
+                double seconds;
+                memcpy(&seconds, &bits, sizeof seconds);
+                trow(g_frame, "@game_seconds", seconds);   // accumulated by the guest when it consumes a step
+            }
+            prev = st;
+            return;
+        }
+        if (was) {
+            settled = 0;
+            nvn_fstep_publish(dm_fps_state, 0, 0);
+            atomic_store(&g_variable_due, 0);
+            g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0};
+            prev = t0 = span = raw = fixed_sum = drain_n = drain_cut = drain_before = 0;
+            memset(held, 0, sizeof held);
+        }
+    }
     span = nvn_fstep_drain_cut(span, (uint64_t)((g_fs.k ? g_fs.k : fstep_hz() / c) * v), fs_drain, drain_before, &pw);
     if (span < raw) { drain_n++; drain_cut += raw - span; }
     drain_before = fs_drain_late;
-    int settled = prev && (f_at != seen_focus || s_at != seen_settle);
-    seen_focus = f_at; seen_settle = s_at;
     double shown = prev ? span / v : 0, gpu = 0; prev = st; int gpu_on = 0;
     for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; gpu_on = 1; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
     const char *kwhy; int kmin = fstep_hz() / c, kmax = fstep_kmax(c, &kwhy), k0 = g_fs.k;   // at 120 fps a late frame steps down to 60 while fps_hold allows it, and no further (fstep_kmax)
     int kmin0 = g_fs.kmin, probe0 = g_fs.probe;
-    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
     uint64_t probes0 = g_fs.probes, failed0 = g_fs.failed;
     // A screen whose rate is not a multiple of 60 (144, 165 Hz) shows the link's 1/60 s ticks on their nearest refreshes (nvn_mtl.m link_range), so a frame on time can show for one
     // refresh more than its hold: a cheap 50 ms frame shows 54.5 ms at 165 Hz, which counted as late kept the hold at 20 fps for good
@@ -3451,7 +3578,9 @@ static void fstep_tick(const win_t *o, int c) {
     // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
     if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
         uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
-        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, mtl_presented_time(pn), mtl_presented_time(pn - 1), pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
+        double current, previous;
+        mtl_frame_pacing_times(pn, screen_since, &current, &previous);
+        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
     }
     // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
     // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
@@ -3542,7 +3671,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     int c = fps_step_cap();
     if (dm_fps_state) { static int was; if (c != was) { char why[64] = ""; if (movie) snprintf(why, sizeof why, " (a movie of %d pictures a second)", movie); else if (c == 30 && was > 30 && thermal_capped()) snprintf(why, sizeof why, " (thermal state serious)");
         else if (c == 30 && was > 30 && nvn_fstep_target(dm_fps_state) > 30) snprintf(why, sizeof why, " (40 fps not shown here: the line above)");
-        char kw[256] = ""; const char *kwhy; if (c) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);   // the cap and why the hold may not rise above it, so a log shows both at once
+        char kw[256] = ""; const char *kwhy; if (c && (!dm_fps_variable || c != 60 || movie)) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);
         LOG("[nvn] frame step cap %d → %d fps at present %llu%s%s", was, c, (unsigned long long)o->presents, why, kw); was = c; } }
     if (c) fstep_tick(o, c);
     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
@@ -3680,6 +3809,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
     g_hold_ring[o->presents % 16] = (uint8_t)present_itv(o);
+    g_vrr_ms_ring[o->presents % 16] = nvn_vrr_fps() ? period / 1e6 : 0;
     nvn_pacer pc = {o->pace};
     // The screen wait released this frame's acquire (g_screen_at): the frame's phase is the screen's, so the pacer starts from the release, not from its own earlier slot.
     // Kept on its own phase, the pacer counted the wait as lateness and paid it back with short frames: frame starts of 25, 25, 48 ms at a 30 fps cap without the display link

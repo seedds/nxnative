@@ -288,6 +288,51 @@ static void test_ubd_caches(void) {
     CHECK(ubd_conflict(pr, NULL, &di_ok) == 0, "non-overlapping index buffer hits fast path");
     CHECK(ubd_conflict(pr, NULL, &di_hit) == 1, "overlapping index buffer bypasses fast path and conflicts");
 
+    // 3. Address-bound storage buffers (NVN_RB_SBUFQ push constants and NVN_RB_SBUFU UBO pointers).
+    NvShader *cs_sbufq = [NvShader new]; cs_sbufq->stage = 5; cs_sbufq->rf.nb = 1;
+    cs_sbufq->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0x20, .rw = 1};
+    _Alignas(p_push_const) uint8_t pc_raw[sizeof(p_push_const) + 8];
+    p_push_const *pc = (p_push_const *)pc_raw;
+    *pc = (p_push_const){.compute = 1, .offset = 0x20, .size = 8};
+    memcpy(pc->data, &other_lo, 8);
+    state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_cs(cs_sbufq, 0) == 0 && cs_sbufq->ubsc_ver == g_ubd_ver, "non-overlapping compute NVN_RB_SBUFQ has no conflict and caches");
+    memcpy(pc->data, &base, 8);   // [base, base + pool_sz) covers upd_lo
+    state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_cs(cs_sbufq, 0) == 1 && cs_sbufq->ubsc_ver == 0, "OP_PUSH_CONST pointing NVN_RB_SBUFQ over upd_lo invalidates cache and conflicts");
+    memcpy(pc->data, &other_lo, 8);
+    state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_cs(cs_sbufq, 0) == 0 && cs_sbufq->ubsc_ver == g_ubd_ver, "restoring non-overlapping NVN_RB_SBUFQ clears conflict");
+
+    NvShader *fs_sbufq = [NvShader new]; fs_sbufq->stage = 1; fs_sbufq->rf.nb = 1;
+    fs_sbufq->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFQ, .off = 0x10, .rw = 0};
+    *pc = (p_push_const){.compute = 0, .offset = 0x10, .size = 8};
+    memcpy(pc->data, &other_lo, 8);
+    state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_sh(fs_sbufq, 1) == 0, "non-overlapping graphics NVN_RB_SBUFQ has no conflict");
+    memcpy(pc->data, &upd_lo, 8);
+    state_op(OP_PUSH_CONST, pc);
+    CHECK(ubd_conflict_sh(fs_sbufq, 1) == 1, "overlapping graphics NVN_RB_SBUFQ conflicts");
+
+    // NVN_RB_SBUFU: UBO slot itself is outside upd_lo, but the pointed-to storage buffer overlaps upd_lo.
+    NvShader *cs_sbufu = [NvShader new]; cs_sbufu->stage = 5; cs_sbufu->rf.nb = 1;
+    cs_sbufu->rf.b[0] = (nvn_rbind){.kind = NVN_RB_SBUFU, .reg = 0, .off = 0, .rw = 1};
+    *(uint64_t *)(uintptr_t)other_lo = tbuf2_lo;
+    *(uint64_t *)(uintptr_t)other2_lo = upd_lo;
+    bind_ubo_slot(5, 0, other_lo, 256);
+    CHECK(ubd_conflict_cs(cs_sbufu, 0) == 0 && cs_sbufu->ubsc_ver == g_ubd_ver, "NVN_RB_SBUFU pointing outside upd_lo has no conflict");
+    bind_ubo_slot(5, 0, other2_lo, 256);
+    CHECK(ubd_conflict_cs(cs_sbufu, 0) == 1 && cs_sbufu->ubsc_ver == 0, "NVN_RB_SBUFU pointing over upd_lo conflicts even when UBO slot does not");
+    bind_ubo_slot(5, 0, other_lo, 256);
+    CHECK(ubd_conflict_cs(cs_sbufu, 0) == 0, "rebinding NVN_RB_SBUFU to non-overlapping target clears conflict");
+    // Deferred OP_UPDATE_UB writing the pointer inside a dedicated UBO slot so it now points to upd_lo.
+    uint64_t ptr_lo = base + 40960;
+    *(uint64_t *)(uintptr_t)ptr_lo = tbuf2_lo;
+    uint64_t ptr_payload[2] = {upd_lo, 0};
+    mtl_sub_update(ptr_payload, ptr_lo, sizeof ptr_payload);
+    bind_ubo_slot(5, 0, ptr_lo, 256);
+    CHECK(ubd_conflict_cs(cs_sbufu, 0) == 1, "NVN_RB_SBUFU sees deferred pointer update and conflicts on its target");
+
     // ubd_flush bumps g_ubd_ver, invalidating g_vbuf_ubd_ver and ubsc_ver.
     uint64_t ver0 = g_ubd_ver;
     ubd_flush();

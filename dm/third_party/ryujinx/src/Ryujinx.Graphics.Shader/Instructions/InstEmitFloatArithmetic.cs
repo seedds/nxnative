@@ -462,6 +462,24 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             srcB = context.FPNegate(srcB, negateB, fpType);
 
+            if (roundMode == RoundMode.Rz && scale == MultiplyScale.NoScale && !isFP64)
+            {
+                Operand rzRes = context.FPMultiply(srcA, srcB, fpType);
+                if (rzRes.AsgOp is Operation mulOp)
+                {
+                    mulOp.FmulRzFlags = FmulRzFlags.Deferred
+                        | (ftz ? FmulRzFlags.Ftz : FmulRzFlags.None)
+                        | (fmz ? FmulRzFlags.Fmz : FmulRzFlags.None);
+                }
+
+                rzRes = context.FPSaturate(rzRes, saturate, fpType);
+
+                SetDest(context, rzRes, rd, isFP64);
+
+                SetFPZnFlags(context, rzRes, writeCC, fpType);
+                return;
+            }
+
             ftz &= roundMode != RoundMode.Rn;
             srcA = FPFlushSigned(context, srcA, ftz);
             srcB = FPFlushSigned(context, srcB, ftz);

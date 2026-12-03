@@ -12,10 +12,11 @@ Playable on the Mac: language, look and name selection, the academy settings,
 the opening, the Paldea flyover, getting up in the bedroom, walking, camera
 control, the main menu and autosave, and reloading that save. iPhone testing
 is pending; no IPA has been built yet.
-Only 1.0.0 is registered. The NSP folder also holds update 4.0.0
-(`v786432`), so build with `scripts/build_ipa_from_nsp.py <NSP folder> -k
-<prod.keys> -p v0` (add `--platform mac` for a Mac build); without `-p` the
-builder takes the newest version and derives a profile without these checks.
+The registered build is 1.0.0. Select it with
+`scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> -p v0` (add
+`--platform mac` for a Mac build). The supplied 4.0.0 update (`v786432`)
+uses a derived profile with shaders split from its own files. The
+frame-rate rule matches both releases.
 
 ## What it needs
 
@@ -27,13 +28,15 @@ near = 0 depth mode, and `pad_layout full`. The 62 MB node-area cut and the
 alignment of large regions come with the `sdk` build (`dm/tools/sdk_patches.py`
 and the SDK-wide rule). No host code is keyed to either game's `main`.
 
-No `patches.py`.
-
 ## Files and shaders
 
 - The base NSP extracts cleanly: 24 RomFS files, 6,369.2 MB, with the same
   layout as Scarlet's (`arc/data.trpfs` is the `romfs_marker`). The supplied
   DLC is a licence-only NSP, as for Scarlet.
+- The supplied 4.0.0 update also extracts cleanly. Its merged image has
+  30 RomFS files, 9,465.4 MB. The shader splitter found 35,937 shaders and
+  28,299 vertex/pixel variation pairs. All 35,937 compiled for macOS on
+  chain `e6de4023e1e4`.
 - **Resolved lookup failure; base hash cause open:** [PR #2701](https://github.com/seedds/nxnative/pull/2701)
   reports a Rev 4 base whose ExeFS hash check fails when read alone, although
   its 4.0.0 update supplies readable code. The reporter verified that the
@@ -54,9 +57,43 @@ No `patches.py`.
   The offline pipeline prebuild built 24,481 bases from 24,487 pairs
   (6 left to the draws, 0 failed) in 28 minutes.
 
+## Frame rate
+
+The profile selects 60 fps through Trinity's `refreshRate` default. The
+rewriter matches the configuration reader by its function and callees. Its
+fallback value feeds both the initial NVN present interval and the engine's
+clock slots. A configuration value read successfully by the game takes
+precedence. The two reader implementations match Violet 1.0.0 and 4.0.0.
+Scarlet 4.0.0 has the same reader as Violet 4.0.0.
+
+A watch on Violet 4.0.0's setting traced its startup write to
+`main+0x1473acc`. The stock fallback at `main+0x1473db8` selects two
+refreshes and 33,333,334 ns. Selecting the native one-refresh mode gives
+16,666,667 ns in the frame loop from the second update. The stock game
+looks for `data:/config/trinity_config/data.trowc` at startup. A supplied
+FlexBuffers file only took effect in a diagnostic build that addressed the
+reader's extra trailing byte when it locates the FlexBuffers footer. The
+profile changes the fallback directly.
+
+The 1.0.0 base reached 600 presents with p50/p95 16.67/16.68 ms in a
+headless timing run with an empty shader library.
+
+On an M6 Mac mini (macOS 27.2.1), the 4.0.0 language selection screen at
+1920×1080 measured 33.33/33.35 ms p50/p95 stock and 16.67/16.70 ms with
+the new default. Both runs used the same Metal libraries. A visible run
+through the academy opening to getting up in the bedroom held a 16.67 ms
+median. A bedroom sample after getting up measured
+16.67/16.74 ms p50/p95. There were occasional long frames while preparing
+new pipelines during the opening.
+
+The 4.0.0 Lua bytecode also initializes a script frame-time value to 1/30
+second. Ride jump timing at 60 fps still needs a gameplay comparison in
+nxnative. A separate 60 fps implementation reported a shorter jump before
+adjusting the script's frame-time value. [PokeV-Recomp #48](https://github.com/didslima/PokeV-Recomp/pull/48)
+
 ## Performance
 
-- On the Mac, with the build's pipeline archive: 30 fps as on the Switch
+- On the Mac, with the build's pipeline archive and stock 1.0.0 timing: 30 fps
   (frame time p50 33.33 ms, p95 under 34 ms) through character selection, the
   opening and the bedroom; resident memory up to 4.7 GB, GPU allocations about
   1.6 GB. The only red line is the conservative-raster dilation diagnostic,
@@ -98,13 +135,11 @@ No `patches.py`.
   been built. Build its iOS shaders with Scarlet's iOS libraries as prefill
   (`DMSH_PREFILL=<Scarlet Mac root>=<Scarlet iOS root>`) when they are on
   disk.
-- Update 4.0.0 (`v786432`) is in the NSP folder but not registered. Scarlet's
-  4.0.0 copy was damaged ([Scarlet, Files and builds](../0100A3D008C5C000/README.md#files-and-builds));
-  whether Violet's is intact has not been checked.
 - Outdoor exploration and battles have not been validated, as on Scarlet.
 - [The freeze in Trinity's rendezvous](../../../docs/reference/threads.md#trinitys-rendezvous-loses-its-release-on-apple-cores)
-  was reported here too, by its return addresses only. No main of this game is
-  on the drive, so whether its completer matches the rewriter's rule is unchecked.
+  was reported here too, by its return addresses only. The rewriter finds one
+  matching completer in each supplied build. A longer playtest of the fix is
+  still open.
 - [Conservative rasterization](../../../docs/reference/rendering.md#conservative-rasterization-remains-unimplemented)
   is unimplemented, as on Scarlet.
 

@@ -7,7 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from nso_asm import ADRP, ADDI, BL, LDRX
+from nso_asm import ADRP, ADDI, B, BL, LDRX
 import fps_target
 
 RET = 0xd65f03c0
@@ -160,6 +160,62 @@ class Level5Test(unittest.TestCase):
                     put(sleep, BL(sleep, 0x500))
                     put(present - 0x38, 0xb9408be8)
                     self.assertIsNone(find_interval())
+
+    def test_startup_interval_checks_the_wait_and_present_use_the_cached_setting(self):
+        for start, interval, slot, budget, present_reg in (
+                (0x1000, GLOBAL, 0x34, 11, 23), (0x2800, END + 0x29a, 0x3c, 12, 22)):
+            with self.subTest(start=start, interval=interval):
+                img = image()
+
+                def put(at, *words, img=img):
+                    struct.pack_into(f'<{len(words)}I', img, at, *words)
+
+                first, calc, cache = start + 0x4c, start + 0x6c, start + 0x134
+                loop, present, wait = start + 0x19c, start + 0x300, start + 0x420
+                sleep, back = wait + 0x3c, wait + 0x84
+                tick_import, sleep_import = 0x700, 0x500
+                ldrb = 0x39400114 | ((interval & 0xfff) << 10)
+                reload = 0xb94003e0 | (slot // 4 << 10) | present_reg
+                put(first - 12, BL(first - 12, tick_import))
+                put(first, ADRP(8, first, interval), ldrb, ADRP(8, first + 8, GLOBAL),
+                    LDRX(0, 8, (GLOBAL & 0xfff) // 8), 0xf9400008, 0xf9402508, 0xd63f0100)
+                put(calc, 0x51000688, 0x1e230100, 0, ADRP(9, calc + 12, RO),
+                    0x340000b4, 0x1e230281, ldr_s(2, 9, 0), 0x1e211841,
+                    0x14000002, ldr_s(1, 9, 0))
+                put(calc + 48, ADRP(8, calc + 48, RO), 0, 0, ADRP(9, calc + 60, RO),
+                    ldr_s(8, 8, 4), 0, 0x1e280800, 0, ldr_s(1, 9, 8), 0x1e212800 | budget)
+                put(RO, fps_target.SIXTY, 0x3c888889, 0x3c75c290)
+                put(cache, str_w(20, 31, slot), B(cache + 4, loop))
+                put(loop, reload)
+                put(present - 36, BL(present - 36, tick_import))
+                put(present, 0xf9400008, 0xfd003800, 0xf9404508,
+                    0x2a0003e1 | (present_reg << 16), 0xd63f0100)
+                put(wait - 20, 0x340003c0 | present_reg, ADRP(8, wait - 16, interval + 1),
+                    0x39400108 | (((interval + 1) & 0xfff) << 10))
+                put(wait, 0x1e2d3900, 0x1e202000 | (budget << 16))
+                put(wait + 16, 0x1e203800 | (budget << 5))
+                put(sleep - 20, 0x52884809, 0x72a001e9, 0x9ba97d00)
+                put(sleep, BL(sleep, sleep_import), BL(sleep + 4, tick_import))
+                put(back, 0x37000000 | ((((loop - back) // 4) & 0x3fff) << 5))
+                imports = {tick_import: '_ZN2nn2os13GetSystemTickEv',
+                           sleep_import: '_ZN2nn2os11SleepThreadENS_8TimeSpanE'}
+                with patch('nso_syms.defined', return_value={'nnMain': (start, 0x500)}), \
+                     patch('nso_code.fde_ranges', return_value=[]), \
+                     patch('nso_match.Image._plt_import', side_effect=imports.get):
+                    def locate(img=img):
+                        return fps_target.level5_startup_interval(img, TEXT, RO, DATA, END + 0x400)
+
+                    self.assertEqual(locate(), (first, interval))
+                    put(loop, reload ^ (1 << 10))
+                    self.assertIsNone(locate())
+                    put(loop, reload, str_w(9, 31, slot))
+                    self.assertIsNone(locate())
+                    put(loop + 4, 0)
+                    put(sleep, BL(sleep, tick_import))
+                    self.assertIsNone(locate())
+                    put(sleep, BL(sleep, sleep_import))
+                    put(RO + 8, 0x3c888889)
+                    self.assertIsNone(locate())
 
 
 class REEngineTest(unittest.TestCase):

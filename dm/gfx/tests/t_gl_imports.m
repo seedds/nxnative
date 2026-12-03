@@ -1253,6 +1253,59 @@ static void test_program_validation(void) {
     assert(sh_read_row(row_junk, &parsed) && parsed.nt == 0);
     sh_free(&parsed);
 
+    // GL shader manifest ABI and row parsing: accept LF, CRLF, and EOF headers, reject malformed terminators and rows.
+    const char *good_abis[] = {
+        "# GL shader ABI 2\n", "# GL shader ABI 2\r\n",
+        "# GL shader ABI 3\n", "# GL shader ABI 3\r\n", "# GL shader ABI 3",
+    };
+    for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
+        FILE *f = tmpfile(); assert(f);
+        assert(fputs(good_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
+        assert(sh_read_abi(f));
+        fclose(f);
+    }
+    const char *bad_abis[] = {
+        "", "# GL shader ABI 1\n", "# GL shader ABI 4\n", "# GL shader ABI 3\r",
+        "# GL shader ABI 3\rgarbage\n", "# GL shader ABI 3\r\r\n", "# GL shader ABI 30\n", "# GL shader ABI 3 \n",
+        "# GL shader ABI 3                                                                \n",
+    };
+    for (size_t i = 0; i < sizeof bad_abis / sizeof *bad_abis; i++) {
+        FILE *f = tmpfile(); assert(f);
+        assert(fputs(bad_abis[i], f) != EOF);
+        assert(fseek(f, 0, SEEK_SET) == 0);
+        assert(!sh_read_abi(f));
+        fclose(f);
+    }
+    FILE *crlf_table = tmpfile(); assert(crlf_table);
+    assert(fputs("# GL shader ABI 3\r\n\r\n# comment\r\n"
+                 "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D\r\n"
+                 "fedcba9876543210\tfrag\tr:0:4 t:u_uv=2:3:sampler2D:1 m:blk.x=0:0:vec4:0:0:0:1\r\n", crlf_table) != EOF);
+    assert(fseek(crlf_table, 0, SEEK_SET) == 0);
+    assert(sh_read_abi(crlf_table));
+    char tline[256];
+    assert(fgets(tline, sizeof tline, crlf_table) && !sh_chomp(tline));
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_chomp(tline) && tline[0] == '#');
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_read_row(tline, &parsed) && parsed.nt == 1 && parsed.t[0].type == T_SAMP2D);
+    sh_free(&parsed);
+    assert(fgets(tline, sizeof tline, crlf_table) && sh_read_row(tline, &parsed) &&
+           parsed.nt == 1 && parsed.t[0].unit == 1 && parsed.nm == 1 && parsed.m[0].row_major == 1);
+    sh_free(&parsed);
+    fclose(crlf_table);
+    char row_crlf4[] = "0123456789abcdef\tfrag\tr:0:4 t:u_y=0:1:sampler2D t:u_uv=2:3:sampler2D:1\tmain#0\r\n";
+    assert(sh_read_row(row_crlf4, &parsed) && parsed.nt == 2 && parsed.t[0].type == T_SAMP2D && parsed.t[1].unit == 1);
+    sh_free(&parsed);
+    char row_short_crlf[] = "0123456789abcdef\tfrag\r\n";
+    assert(!sh_read_row(row_short_crlf, &parsed));
+    char row_cr_prefix[] = "\r0123456789abcdef\tfrag\tr:-1:0\r\n";
+    assert(sh_chomp(row_cr_prefix) > 0 && !sh_read_row(row_cr_prefix, &parsed));
+    char row_bare_cr[] = "0123456789abcdef\tfrag\tr:0:2 t:u_uv=0:1:sampler2D:1\r";
+    assert(sh_read_row(row_bare_cr, &parsed) && parsed.nt == 0);
+    sh_free(&parsed);
+    char row_embed_cr[] = "0123456789abcdef\tfrag\tr:0:2 t:u_y=0:1:sampler2D\rbad\tmain#0\n";
+    assert(sh_read_row(row_embed_cr, &parsed) && parsed.nt == 1 && parsed.t[0].type == T_OTHER);
+    sh_free(&parsed);
+
     // GL_TEXTURE_SWIZZLE_RGBA sets all four channels via glTexParameteriv and glTexParameterfv.
     GLuint swz_tex = 0;
     h_glGenTextures(1, &swz_tex);

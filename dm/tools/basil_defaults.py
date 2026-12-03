@@ -22,9 +22,10 @@ def _u32(data, offset):
 
 
 def _unit(data, name):
-    # Both XBIN headers store their byte length at +8. Archive fields +0x1c/+0x20
-    # give the directory count and offset. Each entry points to a counted name and a unit.
-    if not data.startswith(XBIN) or _u32(data, 8) != len(data) or data[16:20] != b'\x07\x00\x06\x00':
+    # Both XBIN headers store their byte length at +8. The two archive layouts
+    # store the directory count and offset at +0x1c/+0x20. Each entry points to
+    # a counted name and a unit.
+    if not data.startswith(XBIN) or _u32(data, 8) != len(data) or _u32(data, 16) not in (0x00020007, 0x00060007):
         raise ValueError('unrecognized Basil archive')
     count, table = _u32(data, 28), _u32(data, 32)
     if table < 36 or table + count * 8 > len(data):

@@ -63,6 +63,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x017, InstName.Imnmx, AImnmx);
             alu(0x085, InstName.Imnmx, AImnmx, uniform: true);
             alu(0x013, InstName.I2i, AIabs);
+            alu(0x038, InstName.I2i, AI2i);
             alu(0x016, InstName.Prmt, APrmt);
             alu(0x096, InstName.Prmt, APrmt, uniform: true);
             alu(0x109, InstName.Popc, APopc);
@@ -146,6 +147,18 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 if (scaleF != null)
                 {
                     res = context.FPMultiply(res, scaleF);
+                }
+            }
+            else if (mode == RoundMode.Rz && scaleF == null)
+            {
+                // Defer unscaled f32 FMUL.RZ until SSA so compiler-boilerplate IPA perspective divides and
+                // 1/(2pi) MUFU.SIN/COS pre-multiplies can drop software .RZ emulation without affecting general sites.
+                res = context.FPMultiply(fa, fb);
+                if (res.AsgOp is Operation mulOp)
+                {
+                    mulOp.FmulRzFlags = FmulRzFlags.Deferred
+                        | (x.Bit(80) ? FmulRzFlags.Ftz : FmulRzFlags.None)
+                        | (x.Bit(76) ? FmulRzFlags.Fmz : FmulRzFlags.None);
                 }
             }
             else
@@ -1796,6 +1809,34 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
 
             ASet(context, x, context.IAbsolute(AGet(context, AOne(context, x, neg: false, abs: false))));
+        }
+
+        // I2I.<dst>.S32.SAT: signed 32-bit source clamped to the destination's range, destination type in bits 76..77 (0 U8, 1 S8, 2 U16, 3 S16);
+        // signed results come out sign-extended in the 32-bit register and unsigned results zero-extended. NVIDIA's compiler emits it only with an
+        // S32 source and .SAT, with all other modifier bits zero; reject non-B-slot forms and any nonzero modifier field rather than guessing.
+        public static void AI2i(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Form is not (1 or 4 or 5 or 6))
+            {
+                throw AFail(context, $"I2I form {x.Form}");
+            }
+
+            if (x.Bits(72, 76) != 0 || x.Bits(78, 91) != 0 || (x.Form != 4 && x.Bits(60, 64) != 0))
+            {
+                throw AFail(context, $"I2I with fields 60..63 = {(x.Form != 4 ? x.Bits(60, 64) : 0)}, 72..75 = {x.Bits(72, 76)}, 78..90 = {x.Bits(78, 91)}");
+            }
+
+            Operand src = AGet(context, AOne(context, x, neg: false, abs: false));
+
+            ASet(context, x, x.Bits(76, 78) switch
+            {
+                0 => context.IClampS32(src, Const(0), Const(byte.MaxValue)),
+                1 => context.IClampS32(src, Const(sbyte.MinValue), Const(sbyte.MaxValue)),
+                2 => context.IClampS32(src, Const(0), Const(ushort.MaxValue)),
+                _ => context.IClampS32(src, Const(short.MinValue), Const(short.MaxValue)),
+            });
         }
 
         // PRMT Rd, a, sel, c: byte permutation over {c:a}; mode in bits 72..74 (0 index, 1 F4E, 2 B4E, 3 RC8, 4 ECL, 5 ECR, 6 RC16; shared with Maxwell in InstEmitPermute.cs)

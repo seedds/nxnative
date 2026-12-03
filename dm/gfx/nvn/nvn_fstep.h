@@ -429,9 +429,36 @@ static inline int nvn_fgpu_between(const nvn_fgpu *g, const nvn_fstep *s) {
 // The frame step state page's target (+0 float fps, 0 = every stub runs the game's own instructions) and step unit (+0x38 u32: 120 = ticks of 1/120 s for FRAME_STEP_120 stubs,
 // 0 = vsyncs of 1/60 s; written by loader.c dm_fps_state_apply and fixed for the run)
 #define FSTEP_UNIT_OFF 0x38
+#define FSTEP_RATIO_OFF 0x300     // u64: low word is elapsed seconds × 30 as f32, high word is elapsed whole vsyncs
+#define FSTEP_PHASE_OFF 0x308     // guest-owned accounting for its latched step
+#define FSTEP_LATCHED_OFF 0x30c   // guest copies the ratio once per simulation update for its other clocks
+#define FSTEP_VARIABLE_SIZE 0x33c // includes seven guest-owned phase words at +0x320 for independently updated ramps
 static inline float nvn_fstep_target(const uint8_t *page) { uint32_t b = __atomic_load_n((const uint32_t *)page, __ATOMIC_RELAXED); float t; memcpy(&t, &b, sizeof t); return t; }
 static inline void nvn_fstep_target_put(uint8_t *page, float t) { uint32_t b; memcpy(&b, &t, sizeof b); __atomic_store_n((uint32_t *)page, b, __ATOMIC_RELAXED); }
+// A present and a simulation update can run on different threads. One aligned store/load
+// keeps the floating-point time and its integer consumers on the same frame.
+static inline void nvn_fstep_publish(uint8_t *page, float ratio, uint32_t vsyncs) {
+    uint32_t bits;
+    memcpy(&bits, &ratio, sizeof bits);
+    __atomic_store_n((uint64_t *)(page + FSTEP_RATIO_OFF), ((uint64_t)vsyncs << 32) | bits, __ATOMIC_RELEASE);
+}
 static inline int nvn_fstep_t120(const uint8_t *page) { return page && __atomic_load_n((const uint32_t *)(page + FSTEP_UNIT_OFF), __ATOMIC_RELAXED) == 120; }
+// The simulation consumes a real frame interval. A new clock epoch starts with one nominal
+// frame. Limit a single physics update to the same largest interval as the integer stubs.
+static inline float nvn_fstep_elapsed(uint64_t elapsed_ns, int reset, double *remainder, int *step) {
+    if (reset || !elapsed_ns || elapsed_ns >= 250000000ull) {
+        *step = 1; *remainder = 0;
+        return 0.5f;
+    }
+    double ticks = fmin(elapsed_ns * 6.0e-8, FSTEP_MAX);
+    // Integer-only consumers receive the nearest cumulative number of vsyncs.
+    // Rounding each frame independently loses one tick every five frames at 50 fps.
+    double due = ticks + *remainder;
+    int whole = (int)floor(due + 0.5);
+    *step = whole < 1 ? 1 : whole > FSTEP_MAX ? FSTEP_MAX : whole;
+    *remainder = fmax(-1, due - *step);
+    return (float)(ticks * 0.5);
+}
 // The cap the frame step holds for a target: 0 (off) for target 0; during a movie its picture rate decides (60 for 50+ fps, else 30, thermal cap aside);
 // otherwise 30 for target <= 30 or under the thermal cap, 40 for target <= 40 (caller still checks FRAME_STEP_120 and screen rate), else 60
 static inline int nvn_fstep_cap(float target, int movie_hz, int thermal) {

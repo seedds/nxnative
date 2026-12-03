@@ -2,6 +2,7 @@
 # Game profiles: dm/games/<base game title ID>/game.tsv (key <TAB> values..., lines starting with # are comments) + the shader tables (and patches.py, the rewriter's patches of the game's builds) in the same folder. The shader tools, the host build, iOS packaging and the NSP script take each game's constants from here.
 # Usage: game.py list (list all profiles); game.py <id> <key> [<default>] (print that key's value, for shell; without a default a missing key is an error); game.py header <id> <out.h> (generate the host's game_profile.h);
 #   game.py modules <id> <folder of rewritten modules> (the modules to load from it: the build row of its main's build, else the profile's modules);
+#   game.py pso-gpus <id> (resolve iOS offline pipeline archive GPU architectures from DM_PSO_GPUS, DM_PSO_DEFAULT_GPU and the profile's pso_mtl4 / pso_gpu keys);
 #   game.py dir <id> (print the profile folder); game.py link <id> <link> (point a symlink at the profile folder: make cannot take paths with spaces)
 #   From Python: import game; g = game.load() (takes DM_GAME; there is no default game: unset is an error that lists the profiles); game.by_title(title ID); g.get / g.words / g.int / g.builds() / g.table(file name)
 # DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
@@ -13,6 +14,46 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GZIP_MAGIC = b'\x1f\x8b'
 MANIFEST_NAMES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')
+GPU_ARCH_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+')
+GPU_LIST_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+(,(applegpu_)?g[A-Za-z0-9]+)*')
+
+
+def valid_gpu_list(value, *, allow_none=False):
+    """Whether value is a comma-separated list of Apple GPU architectures (e.g. g19p or applegpu_g18p,g19p), optionally 'none'."""
+    if allow_none and value == 'none': return True
+    return bool(GPU_LIST_RE.fullmatch(value))
+
+
+def ios_pso_gpus(g, explicit=None, default_gpu='', *, warn=None, explicit_name='--gpu / PSO_GPUS', default_name='--default-gpu / PSO_DEFAULT_GPU'):
+    """Resolve the iOS offline pipeline archive GPU list for profile g.
+
+    Precedence: explicit (--gpu / PSO_GPUS / DM_PSO_GPUS when set, including '' or 'none') >
+    pso_mtl4 != 'on' -> 'none' > default_gpu (--default-gpu / PSO_DEFAULT_GPU / DM_PSO_DEFAULT_GPU,
+    cannot be 'none') > profile pso_gpu (1-4 whitespace-separated GPU architectures) > 'g18p'.
+    """
+    dg = (default_gpu or '').strip()
+    if dg and not valid_gpu_list(dg):
+        raise ValueError(f'{default_name} takes GPU architectures such as g19p or g18p,g19p (not none): {dg}')
+    if explicit is not None:
+        ex = explicit.strip()
+        if ex and not valid_gpu_list(ex, allow_none=True):
+            raise ValueError(f'{explicit_name} takes GPU architectures such as g18p,g17p, or none: {ex}')
+        return ex
+    if g.get('pso_mtl4', 'off') != 'on':
+        return 'none'
+    if dg:
+        return dg
+    raw_pg = g.get('pso_gpu', '')
+    pg = raw_pg.split()
+    if not pg:
+        return 'g18p'
+    if 1 <= len(pg) <= 4 and all(GPU_ARCH_RE.fullmatch(w) for w in pg):
+        return ','.join(pg)
+    if warn:
+        who = getattr(g, 'dir', getattr(g, 'id', '<profile>'))
+        warn(f"profile {who}: pso_gpu '{raw_pg}' is not 1-4 whitespace-separated GPU architectures "
+             "(each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: without the key the archive defaults follow pso_mtl4) - taking g18p")
+    return 'g18p'
 
 
 def gzip_bytes(data):
@@ -193,8 +234,8 @@ def header_one(g):
     p4 = g.get('pso_mtl4', 'off')   # render pipelines through MTL4Compiler on iOS by default, with the pipeline archive and hybrid pipelines (on by default on the Mac; DM_PSO_MTL4 overrides): on / off
     if p4 not in ('on', 'off'): sys.exit(f'{g.id}: pso_mtl4 must be on or off: {p4}')
     pg = g.words('pso_gpu', '')   # GPU architectures the app gets the pipeline archive made offline for (the NSP script's --gpu, build_ipa.sh): when pso_mtl4 is on the app gets these instead of the default g18p, the A19 / A19 Pro of the iPhone 17 family (e.g. 'applegpu_g19p' for a device of the family after it); unset → the default. Whitespace-separated tokens, with or without the applegpu_ prefix
-    if pg and (len(pg) > 4 or any(w == 'none' or not re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w) for w in pg)):
-        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then an alphanumeric token; there is no none: omit the key for g18p with pso_mtl4 on, or no archive with pso_mtl4 off): {pg}")
+    if pg and (len(pg) > 4 or any(not GPU_ARCH_RE.fullmatch(w) for w in pg)):
+        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then a GPU name like g18p; there is no none: omit the key for g18p with pso_mtl4 on, or no archive with pso_mtl4 off): {pg}")
     if g.get('enc_thread', ''): print(f'{g.id}: enc_thread is ignored: Metal encoding runs on its own thread for every game (DM_NVN_ENC_THREAD=0 turns it off)', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     cp = g.get('core_preempt', 'off')   # same-core preemption approximation (hle_thread.c): on / off
     if cp not in ('on', 'off'): sys.exit(f'{g.id}: core_preempt must be on or off: {cp}')
@@ -305,6 +346,13 @@ if __name__ == '__main__':
     elif len(a) == 3 and a[0] == 'modules':   # the modules to load from a folder of rewritten modules: its main build's row, else all the profile's (main.c profile_modules)
         g, bid = load(a[1]), re.search(r'^# BUILD_ID\s+(\w+)', (Path(a[2]) / 'main.fixups.tsv').read_text(errors='replace'), re.M)
         print(' '.join(g.build_modules().get(bid.group(1) if bid else '', g.words('modules'))))
+    elif len(a) == 2 and a[0] == 'pso-gpus':   # iOS offline pipeline archive GPU architectures (build_ipa.sh)
+        try:
+            print(ios_pso_gpus(load(a[1]), os.environ['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in os.environ else None,
+                               os.environ.get('DM_PSO_DEFAULT_GPU', ''), warn=lambda m: print(m, file=sys.stderr),
+                               explicit_name='DM_PSO_GPUS', default_name='DM_PSO_DEFAULT_GPU'))
+        except ValueError as e:
+            sys.exit(str(e))
     elif len(a) == 2 and a[0] == 'dir':
         print(load(a[1]).dir)
     elif len(a) == 3 and a[0] == 'link':   # link → the profile folder (replaced when it points elsewhere)
@@ -315,4 +363,4 @@ if __name__ == '__main__':
     elif len(a) in (2, 3):
         print(load(a[0]).get(*a[1:]))
     else:
-        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py dir <id> | game.py link <id> <link>')
+        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py pso-gpus <id> | game.py dir <id> | game.py link <id> <link>')

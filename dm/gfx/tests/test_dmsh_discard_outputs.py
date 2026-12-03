@@ -272,6 +272,58 @@ fragment main0_out main0(float4 gl_FragCoord [[position]])
         with_goto = DECAL.replace('    int _358 = _354;\n', '    int _358 = _354;\n    if (false) goto done;\ndone:\n')
         self.assertEqual(discard_outputs(with_goto), (with_goto, 0))
 
+    def test_conjunction_discard_cleans_nested_recomputed_return(self):
+        src = HEAD + '''struct main0_out
+{
+    float4 m_46 [[color(0)]];
+};
+
+struct main0_in
+{
+    float4 m_39 [[user(locn19), flat]];
+};
+
+fragment main0_out main0(main0_in in [[stage_in]], float4 gl_FragCoord [[position]])
+{
+    main0_out out = {};
+    float _75 = in.m_39.x;
+    bool _132 = gl_FragCoord.x < 0.5;
+    bool _134 = !_132;
+    float _136 = abs(_75);
+    bool _138 = _136 < 1.1754943508222875079687365372222e-38;
+    float _140 = _138 ? 0.0 : _75;
+    bool _142 = _140 > 0.0;
+    bool _144 = !_134;
+    bool _146 = _142 && _144;
+    if (_146)
+    {
+        discard_fragment();
+    }
+    float _172 = abs(_75);
+    bool _174 = _172 < 1.1754943508222875079687365372222e-38;
+    float _176 = _174 ? 0.0 : _75;
+    bool _178 = _176 > 0.0;
+    if (!_134)
+    {
+        if (_178)
+        {
+            out.m_46.x = 0.0;
+            out.m_46.y = 0.0;
+            return out;
+        }
+    }
+    out.m_46 = float4(1.0);
+    return out;
+}
+'''
+        guarded, _ = dmsh_rewrite.blend_zero(src)
+        out, k = discard_outputs(guarded)
+        self.assertEqual(k, 1)
+        self.assertNotIn('out.m_46.x = 0.0;', out)
+        self.assertEqual(out.count('dm_blend0(out, dm_blend);\n'), 1)
+        ok = metal_ok(out)
+        if ok is not None: self.assertTrue(ok)
+
 
 if __name__ == '__main__':
     unittest.main()

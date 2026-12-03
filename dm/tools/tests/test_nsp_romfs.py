@@ -79,6 +79,29 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
+    def test_pack_an_optional_boot_file_only_when_missing(self):
+        title = 0x01005CA01580E000
+        path = 'app_config/boot_config.xml'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_useu.txt', b'USEU')
+            source = nsp.rfs.source(root)
+            packed = nsp.packed_romfs(REPO, root, title)
+            self.assertNotEqual(packed, source)
+            self.assertEqual((packed / 'app_config/region_useu.txt').read_bytes(), b'USEU')
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertFalse((source / path).exists())
+            config = ET.fromstring((packed / path).read_bytes())
+            self.assertEqual(config.findtext("./params/param[@name='fps']"), '60')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
+
+            existing = root / 'another-build'
+            make_image(existing, path, b'<Application/>')
+            source = nsp.rfs.source(existing)
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
+            self.assertEqual((source / path).read_bytes(), b'<Application/>')
+
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -157,7 +180,7 @@ class BasilDefaults(unittest.TestCase):
     path = 'basil/Scenes.bin'
     name = b'Scene.Performance'
 
-    def archive(self, *, padding=0, duplicate=False):
+    def archive(self, *, padding=0, duplicate=False, kind=0x00060007):
         # A unit can move when a different compiled scene grows.
         header = nsp.basil_defaults.XBIN
         unit = bytearray(40)
@@ -165,16 +188,17 @@ class BasilDefaults(unittest.TestCase):
         struct.pack_into('<I', unit, 8, len(unit))
         unit[32:40] = bytes.fromhex('0b010400 1e000000')
         count = 2 if duplicate else 1
-        label = 36 + 8 * count
+        table = 100 if kind == 0x00020007 else 36
+        label = table + 8 * count
         start = (label + 4 + len(self.name) + 4) & ~3
         start += padding
         data = bytearray(start + len(unit))
         data[:8] = header
         struct.pack_into('<I', data, 8, len(data))
-        data[16:20] = bytes.fromhex('07000600')
-        struct.pack_into('<II', data, 28, count, 36)
+        struct.pack_into('<I', data, 16, kind)
+        struct.pack_into('<II', data, 28, count, table)
         for i in range(count):
-            struct.pack_into('<II', data, 36 + 8 * i, label, start)
+            struct.pack_into('<II', data, table + 8 * i, label, start)
         struct.pack_into('<I', data, label, len(self.name))
         data[label + 4:label + 4 + len(self.name)] = self.name
         data[start:] = unit
@@ -188,10 +212,10 @@ class BasilDefaults(unittest.TestCase):
             '0x20\t0b010400\t0b010c00\n0x24\t1e000000\t3c000000\n')
 
     def test_selects_the_named_unit_after_relocation(self):
-        for padding in (0, 128):
-            with self.subTest(padding=padding), tempfile.TemporaryDirectory() as tmp:
+        for kind, padding in ((0x00060007, 0), (0x00020007, 128)):
+            with self.subTest(kind=kind, padding=padding), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
-                stock, digest = self.archive(padding=padding)
+                stock, digest = self.archive(padding=padding, kind=kind)
                 self.rules(root, digest)
                 make_image(root, self.path, stock)
                 packed = nsp.packed_romfs(root, root, self.title)

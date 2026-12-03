@@ -21,6 +21,17 @@ class ResolutionSetting(unittest.TestCase):
                 self.assertEqual(fps['options'],[['30','30 fps'],['60','60 fps']])
 
 class FrameRateOption(unittest.TestCase):
+    def test_variable_rate_requires_verified_clocks(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']):
+            table = Path(tmp) / 'main.fixups.tsv'
+            for variable in (False, True):
+                table.write_text('# FRAME_STEP_VARIABLE\t1\n' if variable else '')
+                rows = {s['env']: s for s in settings.build('01007EF00011E000', tmp, 'unused')['settings']}
+                self.assertEqual('DM_VARIABLE_STEP' in rows, variable)
+                if variable:
+                    self.assertEqual(rows['DM_VARIABLE_STEP']['default'], '0')
+                self.assertEqual(rows['DM_FPS_TARGET']['options'], [['30', '30 fps'], ['60', '60 fps']])
+
     def test_120_for_a_game_checked_at_that_speed_on_either_platform(self):
         with tempfile.TemporaryDirectory() as tmp,patch.object(settings.nacp,'languages',return_value=['en-US']):
             (Path(tmp)/'main.fixups.tsv').write_text('')

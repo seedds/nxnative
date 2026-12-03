@@ -32,6 +32,24 @@ static void fps_40(void) {
     puts("40 fps only for a stub in ticks of 1/120 s (FRAME_STEP_120), the step's unit in the state page: OK");
 }
 
+static void fps_variable(void) {
+    _Alignas(8) uint8_t page[FSTEP_VARIABLE_SIZE] = {0};
+    module_t m = {.base = page, .size = sizeof page, .fstep_variable = 1};
+    strcpy(m.name, "main");
+    install_fps_state(&m);
+    setenv("DM_FPS_TARGET", "60", 1); unsetenv("DM_VARIABLE_STEP"); dm_fps_state_apply();
+    assert(!dm_fps_variable && page_target(page) == 60);
+    memset(page + FSTEP_RATIO_OFF, 0xff, sizeof page - FSTEP_RATIO_OFF);
+    setenv("DM_VARIABLE_STEP", "1", 1); dm_fps_state_apply();
+    assert(dm_fps_variable && !page_target(page + FSTEP_RATIO_OFF) && !page_target(page + FSTEP_LATCHED_OFF));
+    assert(!page[FSTEP_VARIABLE_SIZE - 1]);
+    setenv("DM_FPS_TARGET", "30", 1); dm_fps_state_apply(); assert(!dm_fps_variable);
+    m.fstep_variable = 0; install_fps_state(&m);
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply(); assert(!dm_fps_variable);
+    unsetenv("DM_VARIABLE_STEP"); unsetenv("DM_FPS_TARGET"); dm_fps_state = NULL; g_fps_mod = NULL;
+    puts("elapsed-time clock requires a matching build and explicit opt-in at 60 fps: OK");
+}
+
 // ALIAS_CUT rows in fixups.tsv: restored at load on a 64 GB Mac alias region, kept under a smaller DM_ALIAS_SIZE or DM_KEEP_ALIAS_CUTS=1, and fail-closed on byte mismatch.
 static void alias_cuts(void) {
     char dir[] = "/tmp/dm_alias_cut_XXXXXX";
@@ -135,6 +153,7 @@ static void rtld_manual_lookup(void) {
 
 int main(void) {
     fps_40();
+    fps_variable();
     alias_cuts();
     rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);

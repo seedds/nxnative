@@ -28,6 +28,8 @@ zip_store	.bk2:.pak:.ttf:.txt:.ucas:.utoc:.metallib
 # ---- Graphics ----
 # The game sets near-zero NVN depth (nvnDeviceSetDepthMode); offline pipeline bases use main0_z.
 depth_mode	zero
+# Orbitals sets rhi.SyncInterval to 2. The host uses Unreal's named setting to select one vsync per frame.
+fps_target	60
 
 # ---- Memory ----
 # Unreal Engine 5.6: nninitStartup reserves one 62 GB region for the engine; the rewriter's engine-wide rules cut the FMallocBinned3 constructor call (the host runs Unreal's heap on a malloc zone,

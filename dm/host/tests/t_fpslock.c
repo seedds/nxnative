@@ -75,7 +75,30 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
-    if (which >= 50) {
+    if (which >= 58) {
+        uint8_t *skip = base + 0x6010;
+        skip[-1] = 0x91; skip[1] = 0x37;
+        g_mod[0].data_off = 0x6000; g_mod[0].guest_size = len;
+        g_mod[0].fps_target_ptr = 0x6000; g_mod[0].fps_target_field = 0xa0;
+        g_mod[0].fps_target_f32 = 1;
+        g_mod[0].lanoire_render_skip = which == 60 ? len : 0x6010;
+        if (which == 59) setenv("DM_FPS_TARGET", "30", 1);
+        if (which == 61) setenv("DM_FPS_TARGET", "0", 1);
+        f = (float *)(object + 0xa0); *f = 59.94f;
+        assert(dm_fps_lock_engine() == (which != 60));
+        dm_fps_lock_tick();
+        assert(*f == 59.94f && *skip == 0 && writes == 0);   // no engine object yet
+        *(uintptr_t *)(base + 0x6000) = (uintptr_t)object;
+        dm_fps_lock_tick(); dm_fps_lock_tick();
+        if (which == 58) {
+            assert(fabsf(*f - 119.88f) < 0.001f && *skip == 1 && writes == 2);
+            *f = 59.94f; *skip = 0;
+            dm_fps_lock_tick();
+            assert(fabsf(*f - 119.88f) < 0.001f && *skip == 1 && writes == 4);
+        } else assert(*f == 59.94f && *skip == 0 && writes == 0);
+        assert(skip[-1] == 0x91 && skip[1] == 0x37);
+        munmap(base, len); return;
+    } else if (which >= 50) {
         uint8_t *interval = base + 0x6001;
         interval[-1] = 0x91; interval[1] = 0x37;
         *interval = which == 51 ? 1 : which == 53 ? 0 : which == 54 ? 3 : 2;
@@ -318,7 +341,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 58; i++) {
+    for (int i = 0; i < 62; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

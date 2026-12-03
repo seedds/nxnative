@@ -41,9 +41,11 @@ fps_target	60
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
-# Switch hardware pool with a 2.5 GB StandardAllocator cap (docs/reference/memory.md, The heap check's 1 GB pool picked a game's low graphics)
+# Switch hardware pool with a 1.5 GB StandardAllocator cap (docs/reference/memory.md, The heap check's 1 GB pool picked a game's low graphics).
+# StandardAllocator commits ~628 MiB through late-game Somniel and skirmishes, while Unity's own regions take ~1.76 GiB plus ~321 MiB of 2 MiB-alignment gaps;
+# 1.5 GB leaves ~2.81 GiB of the 4.375 GB alias region for Unity (2.5 GB left only 1.81 GiB and crashed at main+0x9a4664 entering Somniel, issue #658).
 app_pool	0xCD500000
-stdalloc_cap	0xA0000000
+stdalloc_cap	0x60000000
 
 # ---- Shader split (shader_split.py; Unity Shader objects, read by unityfs.py) ----
 # engine built-ins (data.unity3d, Resources/unity default resources) go to engine, the Addressables bundles to assets

@@ -76,6 +76,25 @@ class Scan(Base):
         d = self.dump.parent / 'alone'; version(d / 'base')
         self.assertEqual(pack_dump.scan(d), (TID, {}, {}))
 
+    def test_whole_switch_2_update_uses_its_program_and_the_base_dlc(self):
+        d = self.dump.parent / 'edition'
+        owner = TID - (3 << 56)
+        update = d / f'updates/{VER}'
+        version(d / 'base', tid=owner)
+        version(update, tid=TID)
+        dlc = owner + 0x1001
+        content = d / f'dlc/{dlc:016x}/romfs'
+        content.mkdir(parents=True)
+        pid, family = nsp.scan_dump(d)
+        self.assertEqual(pid, TID)
+        self.assertEqual(nsp.nsp_versions(family), {f'v{VER}': update})
+        self.assertEqual(family['aoc_base'], owner + 0x1000)
+        self.assertEqual(family['dlc'], [(dlc, None, content)])
+        pid, family = nsp.scan_dump(d, package='v0')
+        self.assertEqual((pid, nsp.nsp_versions(family)), (owner, {'v0': None}))
+        (update / 'exefs/main.npdm').write_bytes(npdm(TID + 0x2000))
+        with self.assertRaisesRegex(nsp.BuildError, 'the base is'): nsp.scan_dump(d)
+
     def test_update_romfs_alone(self):   # the update's RomFS is whole, so a dump may leave the base's out; only packing the base itself then fails
         d = self.dump.parent / 'slim'; version(d / 'base'); version(d / f'updates/{VER}', main=b'new code', marker='new')
         shutil.rmtree(d / 'base/romfs')

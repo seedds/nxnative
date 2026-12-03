@@ -1,5 +1,5 @@
 """The repository's own Markdown stays navigable: every relative link and #anchor resolves (GitHub's heading anchors), every game profile has its note
-(dm/games/<id>/README.md) and a row in the games table of dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
+(dm/games/<id>/README.md) and a row with current frame-rate labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
 docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 1,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
 reference, not into these). Third-party trees are left out. No game files needed."""
 from pathlib import Path
@@ -11,6 +11,7 @@ from urllib.parse import unquote
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
+import docs_games   # noqa: E402
 import docs_symptoms   # noqa: E402
 import docs_patches   # noqa: E402
 
@@ -79,6 +80,10 @@ class GameNotes(unittest.TestCase):
             self.assertIn((g, g), rows, f'dm/games/{g} has no row in the games table of dm/games/README.md')
         for g, _ in rows:
             self.assertIn(g, profiles, f'the games table lists {g}, which has no profile')
+
+    def test_frame_rate_column_is_current(self):
+        text = docs_games.OUT.read_text()
+        self.assertTrue(text == docs_games.refresh(text), 'Frame rate column is out of date: run python3 dm/tools/docs_games.py')
 
 
 class SymptomIndex(unittest.TestCase):

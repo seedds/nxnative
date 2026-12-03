@@ -17,25 +17,68 @@ static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 enum { W = 256, H = 128, SQ = 32, Y0 = 48, STILL = 200 };
 static int square_x(int i) { return 20 + 16 * (i % 8); }
-static tex_t frame(int i) {
+static tex_t frame_fmt(int i, MTLPixelFormat pf, uint8_t bg_r, uint8_t bg_g, uint8_t bg_b) {
     static uint32_t px[W * H];
+    static uint16_t px16[W * H * 4];
+    int bgra = pf == MTLPixelFormatBGRA8Unorm || pf == MTLPixelFormatBGRA8Unorm_sRGB;
+    int p10 = pf == MTLPixelFormatRGB10A2Unorm || pf == MTLPixelFormatBGR10A2Unorm;
+    int p16 = pf == MTLPixelFormatRGBA16Unorm;
     for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
         int in = y >= Y0 && y < Y0 + SQ && ((x >= square_x(i) && x < square_x(i) + SQ) || (x >= STILL && x < STILL + SQ));
-        px[y * W + x] = in ? 0xffffffff : 0xff303030;
+        uint8_t r = in ? 255 : bg_r, g = in ? 255 : bg_g, b = in ? 255 : bg_b;
+        if (p16) {
+            size_t o = 4 * ((size_t)y * W + x);
+            px16[o] = (uint16_t)r * 257u; px16[o + 1] = (uint16_t)g * 257u; px16[o + 2] = (uint16_t)b * 257u; px16[o + 3] = 65535u;
+        } else if (p10) {
+            uint32_t r10 = ((uint32_t)r * 1023u + 127u) / 255u, g10 = ((uint32_t)g * 1023u + 127u) / 255u, b10 = ((uint32_t)b * 1023u + 127u) / 255u;
+            px[y * W + x] = (3u << 30) | (b10 << 20) | (g10 << 10) | r10;
+        } else {
+            uint32_t c0 = bgra ? b : r, c2 = bgra ? r : b;
+            px[y * W + x] = (255u << 24) | (c2 << 16) | ((uint32_t)g << 8) | c0;
+        }
     }
-    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA8Unorm width:W height:H mipmapped:NO];
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:pf width:W height:H mipmapped:NO];
     d.storageMode = MTLStorageModeShared; d.usage = MTLTextureUsageShaderRead;
     id<MTLTexture> mt = [g_dev newTextureWithDescriptor:d];
-    [mt replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:px bytesPerRow:W * 4];
-    tex_t t = {.magic=MAGIC('T','E','X',0), .serial=91001+(uint64_t)i};
+    [mt replaceRegion:MTLRegionMake2D(0, 0, W, H) mipmapLevel:0 withBytes:p16 ? (const void *)px16 : (const void *)px bytesPerRow:W * (p16 ? 8 : 4)];
+    static uint64_t next_ser = 91001;
+    tex_t t = {.magic=MAGIC('T','E','X',0), .serial=next_ser++};
     t.d.width = W; t.d.height = H; t.d.depth = t.d.levels = t.d.samples = 1;
-    t.d.target = NVN_TEXTURE_TARGET_2D; t.d.format = NVN_FORMAT_RGBA8;
+    t.d.target = NVN_TEXTURE_TARGET_2D;
+    t.d.format = pf == MTLPixelFormatRGBA8Unorm_sRGB ? NVN_FORMAT_RGBA8_SRGB : pf == MTLPixelFormatBGRA8Unorm_sRGB ? NVN_FORMAT_BGRA8_SRGB :
+                 pf == MTLPixelFormatRGB10A2Unorm ? NVN_FORMAT_RGB10A2 : NVN_FORMAT_RGBA8;
     serial_put(t.serial, mt); res_add(mt); res_commit(); return t;
 }
+static tex_t frame(int i) { return frame_fmt(i, MTLPixelFormatRGBA8Unorm, 0x30, 0x30, 0x30); }
 static id<MTLBuffer> readback_buffer(size_t size) {
     id<MTLBuffer> out = [g_dev newBufferWithLength:size options:MTLResourceStorageModeShared];
     if (!out) die("frame generation test: could not allocate %zu readback bytes", size);
     return out;
+}
+static void read_px_rgb(id<MTLTexture> t, NSUInteger x, NSUInteger y, uint8_t rgb[3]) {
+    id<MTLBuffer> out = readback_buffer(4);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:out destinationOffset:0 destinationBytesPerRow:4 destinationBytesPerImage:4];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const uint8_t *p = out.contents;
+    int bgra = t.pixelFormat == MTLPixelFormatBGRA8Unorm || t.pixelFormat == MTLPixelFormatBGRA8Unorm_sRGB;
+    rgb[0] = bgra ? p[2] : p[0]; rgb[1] = p[1]; rgb[2] = bgra ? p[0] : p[2];
+}
+static int present_read_rgb(id<MTLTexture> src, MTLPixelFormat out_pf, NSUInteger ow, NSUInteger oh, NSUInteger x, NSUInteger y, double rgb[3]) {
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:out_pf width:ow height:oh mipmapped:NO];
+    d.storageMode = MTLStorageModePrivate; d.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> out = [g_dev newTextureWithDescriptor:d];
+    if (!out) die("frame generation test: could not allocate %zux%zu output texture", ow, oh);
+    int bpp = out_pf == MTLPixelFormatRGBA16Float ? 8 : 4;
+    int kind = present_offscreen_wait(src, NULL, out);
+    id<MTLBuffer> rb = readback_buffer((size_t)bpp);
+    id<MTLCommandBuffer> cb = [g_q commandBuffer]; id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromTexture:out sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(x, y, 0) sourceSize:MTLSizeMake(1, 1, 1) toBuffer:rb destinationOffset:0 destinationBytesPerRow:(NSUInteger)bpp destinationBytesPerImage:(NSUInteger)bpp];
+    [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    const uint8_t *p = rb.contents;
+    if (bpp == 8) { const __fp16 *h = (const __fp16 *)p; for (int c = 0; c < 3; c++) rgb[c] = h[c]; }
+    else { int bgra = out_pf == MTLPixelFormatBGRA8Unorm; rgb[0] = bgra ? p[2] : p[0]; rgb[1] = p[1]; rgb[2] = bgra ? p[0] : p[2]; }
+    return kind;
 }
 static void bright_d(id<MTLTexture> t, int d, int *lo, int *hi, int *still) {
     id<MTLBuffer> out = readback_buffer(W * 4);
@@ -368,6 +411,107 @@ int main(int argc, char **argv) { @autoreleasepool {
         [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
         const uint8_t *p = out.contents; int a0 = -1, z0 = -1; for (int x = 0; x < (int)c.width; x++) if (p[4 * x + 1] > 128) { if (a0 < 0) a0 = x; z0 = x; }
         CHECK("crop shown at its size is copied 1:1 and shown whole", c.width == W / 2 && c.height == H && a0 == square_x(31) - W / 2 && z0 == STILL + SQ - W / 2 - 1 && g_snap[k7].gen_ok && !g_pq[(g_pq_in - 1) % PQ].crop[2]);
+    }
+    // sRGB swapchains (#3622): 1:1 copy, downscaled fg_scale, SDR/MetalFX/HDR presentation transfer function, format transition, and unsupported-format RED_ONCE
+    g_test_layer.drawableSize = CGSizeMake(W, H);
+    {
+        const uint8_t bg[3] = {128, 96, 64};   // non-trivial sRGB codes: hardware decode without re-encode would drop them to ~(55, 30, 13)
+        for (int i = 0; i < 4; i++) tick();
+        // Warm-up transition matching #3622: RGB10A2Unorm (90) -> RGBA8Unorm_sRGB (71)
+        {
+            tex_t t90 = frame_fmt(0, MTLPixelFormatRGB10A2Unorm, bg[0], bg[1], bg[2]);
+            present_enqueue(&t90, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+            tex_t t71a = frame_fmt(1, MTLPixelFormatRGBA8Unorm_sRGB, bg[0], bg[1], bg[2]);
+            present_enqueue(&t71a, 1 / 30.0, NULL, 0, 0, NULL); copied();
+            int ok_first = g_snap[last_slot()].gen_ok;
+            tick(); tick();
+            tex_t t71b = frame_fmt(2, MTLPixelFormatRGBA8Unorm_sRGB, bg[0], bg[1], bg[2]);
+            present_enqueue(&t71b, 1 / 30.0, NULL, 0, 0, NULL); copied();
+            int k = last_slot();
+            CHECK("sRGB: format 90 -> 71 skips mismatch frame then synthesizes on next sRGB frame",
+                  !ok_first && g_snap[k].tex.pixelFormat == MTLPixelFormatRGBA8Unorm && g_snap[k].gen_ok && g_snap[k].gen.pixelFormat == MTLPixelFormatRGBA8Unorm);
+            tick(); tick();
+        }
+        // Steady RGBA8Unorm_sRGB 1:1 synthesis + transfer-function preservation across snapshot, generated frame, SDR, MetalFX, and HDR BT.2446
+        for (int i = 3; i < 6; i++) {
+            tex_t t = frame_fmt(i, MTLPixelFormatRGBA8Unorm_sRGB, bg[0], bg[1], bg[2]);
+            present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        }
+        int ks = last_slot();
+        CHECK("sRGB RGBA8: normalized to RGBA8Unorm and generates halfway frame",
+              g_snap[ks].tex.pixelFormat == MTLPixelFormatRGBA8Unorm && g_snap[ks].gen_ok && g_snap[ks].gen.pixelFormat == MTLPixelFormatRGBA8Unorm);
+        if (g_snap[ks].gen_ok) {
+            int lo, hi, still; bright(g_snap[ks].gen, &lo, &hi, &still); int want = (square_x(4) + square_x(5)) / 2;
+            CHECK("sRGB RGBA8: moving square is halfway and still square stays", abs(lo - want) <= 2 && abs(hi - (want + SQ - 1)) <= 2 && still);
+            uint8_t st[3], sg[3]; read_px_rgb(g_snap[ks].tex, 8, 8, st); read_px_rgb(g_snap[ks].gen, 8, 8, sg);
+            CHECK("sRGB RGBA8: 1:1 snapshot and generated frame preserve sRGB codes",
+                  abs(st[0] - bg[0]) <= 1 && abs(st[1] - bg[1]) <= 1 && abs(st[2] - bg[2]) <= 1 &&
+                  abs(sg[0] - bg[0]) <= 1 && abs(sg[1] - bg[1]) <= 1 && abs(sg[2] - bg[2]) <= 1);
+            double sdr_t[3], sdr_g[3];
+            int kt = present_read_rgb(g_snap[ks].tex, MTLPixelFormatBGRA8Unorm, W, H, 8, 8, sdr_t);
+            int kg = present_read_rgb(g_snap[ks].gen, MTLPixelFormatBGRA8Unorm, W, H, 8, 8, sdr_g);
+            CHECK("sRGB RGBA8: SDR presentation matches sRGB codes for snapshot and generated frame",
+                  kt && kg &&
+                  fabs(sdr_t[0] - bg[0]) <= 2 && fabs(sdr_t[1] - bg[1]) <= 2 && fabs(sdr_t[2] - bg[2]) <= 2 &&
+                  fabs(sdr_g[0] - bg[0]) <= 2 && fabs(sdr_g[1] - bg[1]) <= 2 && fabs(sdr_g[2] - bg[2]) <= 2);
+            if ([MTLFXSpatialScalerDescriptor supportsMetal4FX:g_dev]) {
+                int old_fx = g_fx_mode; g_fx_mode = 1;
+                double fx_g[3]; int kfx = present_read_rgb(g_snap[ks].gen, MTLPixelFormatBGRA8Unorm, W * 2, H * 2, 16, 16, fx_g);
+                g_fx_mode = old_fx;
+                CHECK("sRGB RGBA8: MetalFX upscaled presentation of generated frame preserves sRGB codes",
+                      kfx == PRESENT_METALFX && fabs(fx_g[0] - bg[0]) <= 2 && fabs(fx_g[1] - bg[1]) <= 2 && fabs(fx_g[2] - bg[2]) <= 2);
+            }
+            // HDR BT.2446 at headroom 1.0 reduces to srgb_eotf: (128, 96, 64)/255 -> linear (0.21586, 0.11697, 0.05127)
+            double old_peak = g_hdr_test_peak; g_hdr_test_peak = 1.0;
+            double hdr_t[3], hdr_g[3];
+            int ht = present_read_rgb(g_snap[ks].tex, MTLPixelFormatRGBA16Float, W, H, 8, 8, hdr_t);
+            int hg = present_read_rgb(g_snap[ks].gen, MTLPixelFormatRGBA16Float, W, H, 8, 8, hdr_g);
+            g_hdr_test_peak = old_peak;
+            CHECK("sRGB RGBA8: HDR ROUTE_ITM decodes snapshot and generated frame identically",
+                  ht && hg &&
+                  fabs(hdr_t[0] - 0.21586) <= 0.004 && fabs(hdr_t[1] - 0.11697) <= 0.004 && fabs(hdr_t[2] - 0.05127) <= 0.004 &&
+                  fabs(hdr_g[0] - hdr_t[0]) <= 0.004 && fabs(hdr_g[1] - hdr_t[1]) <= 0.004 && fabs(hdr_g[2] - hdr_t[2]) <= 0.004);
+        }
+        // BGRA8Unorm_sRGB: normalized to BGRA8Unorm with channel order and transfer function preserved
+        for (int i = 0; i < 4; i++) {
+            tex_t t = frame_fmt(i, MTLPixelFormatBGRA8Unorm_sRGB, bg[0], bg[1], bg[2]);
+            present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        }
+        int kb = last_slot();
+        CHECK("sRGB BGRA8: normalized to BGRA8Unorm and generates halfway frame",
+              g_snap[kb].tex.pixelFormat == MTLPixelFormatBGRA8Unorm && g_snap[kb].gen_ok && g_snap[kb].gen.pixelFormat == MTLPixelFormatBGRA8Unorm);
+        if (g_snap[kb].gen_ok) {
+            int lo, hi, still; bright(g_snap[kb].gen, &lo, &hi, &still); int want = (square_x(2) + square_x(3)) / 2;
+            double sdr_b[3]; int kbs = present_read_rgb(g_snap[kb].gen, MTLPixelFormatBGRA8Unorm, W, H, 8, 8, sdr_b);
+            CHECK("sRGB BGRA8: moving square halfway and SDR channels match (no R/B swap or gamma shift)",
+                  abs(lo - want) <= 2 && abs(hi - (want + SQ - 1)) <= 2 && still && kbs &&
+                  fabs(sdr_b[0] - bg[0]) <= 2 && fabs(sdr_b[1] - bg[1]) <= 2 && fabs(sdr_b[2] - bg[2]) <= 2);
+        }
+        // Downscaled RGBA8Unorm_sRGB through fg_scale: must sample raw sRGB bytes, not hardware-decoded linear
+        g_test_layer.drawableSize = CGSizeMake(W / 2, H / 2);
+        for (int i = 0; i < 4; i++) {
+            tex_t t = frame_fmt(i, MTLPixelFormatRGBA8Unorm_sRGB, bg[0], bg[1], bg[2]);
+            present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        }
+        int kd = last_slot();
+        CHECK("sRGB downscaled: fg_scale produces half-size RGBA8Unorm snapshot and generated frame",
+              g_snap[kd].tex.width == W / 2 && g_snap[kd].tex.pixelFormat == MTLPixelFormatRGBA8Unorm && g_snap[kd].gen_ok && g_snap[kd].gen.width == W / 2);
+        if (g_snap[kd].gen_ok) {
+            int lo, hi, still; bright_d(g_snap[kd].gen, 2, &lo, &hi, &still); int want = (square_x(2) + square_x(3)) / 4;
+            uint8_t st[3], sg[3]; read_px_rgb(g_snap[kd].tex, 4, 4, st); read_px_rgb(g_snap[kd].gen, 4, 4, sg);
+            CHECK("sRGB downscaled: halfway square and sRGB codes preserved without double-gamma darkening",
+                  abs(lo - want) <= 2 && abs(hi - (want + SQ / 2 - 1)) <= 2 && still &&
+                  abs(st[0] - bg[0]) <= 1 && abs(st[1] - bg[1]) <= 1 && abs(st[2] - bg[2]) <= 1 &&
+                  abs(sg[0] - bg[0]) <= 1 && abs(sg[1] - bg[1]) <= 1 && abs(sg[2] - bg[2]) <= 1);
+        }
+        // Unsupported non-sRGB format (RGBA16Unorm): logs RED_ONCE(188) instead of failing silently
+        g_test_layer.drawableSize = CGSizeMake(W, H);
+        int red_before = g_red_once[188];
+        for (int i = 0; i < 2; i++) {
+            tex_t t = frame_fmt(i, MTLPixelFormatRGBA16Unorm, bg[0], bg[1], bg[2]);
+            present_enqueue(&t, 1 / 30.0, NULL, 0, 0, NULL); copied(); tick(); tick();
+        }
+        CHECK("unsupported format: skips synthesis and logs RED_ONCE(188)", !g_snap[last_slot()].gen_ok && g_red_once[188] > red_before);
     }
     present_drop_for_suspend(); mtl_drain();
     printf("frame generation: %d checks, %d failed\n", checks, failed);

@@ -2,10 +2,10 @@
 """Ampere ALU instructions through the offline translator (dmsh_xlate, arch sm86), on registers the translator cannot fold, their result stored to shared memory so
 that it is kept: BREV, and HADD2 / HMUL2 with an immediate (test_dmsh_ampere_mem.py's Pokopia class has those two on constants, a negative immediate's sign, F2FP.MERGE_C,
 F2I from a half, UP2UR, MEMBAR and ERRBAR). Needs DMSH_TEST_XLATE (the translator) like the other translator tests."""
-import re, shutil, sys, unittest
+import math, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_ampere_mem import EXIT, Translated, inst
+from test_dmsh_ampere_mem import EXIT, PixelCovered, Translated, inst
 
 STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
 
@@ -510,6 +510,210 @@ class PrmtModes(Alu):
                 with self.assertRaises(AssertionError) as ctx:
                     self.kept(op, srcs=(19, 20, 21))
                 self.assertIn('PRMT mode 7', str(ctx.exception))
+
+
+class I2iSat(Alu):
+    """I2I.<dst>.S32.SAT (0x038): rejects non-B-slot forms and unrecognized modifier fields; allows form-4 negative immediates."""
+    CTRL = 0x000fe20000000000
+
+    def test_unsupported_forms_are_rejected(self):
+        for form in (0, 2, 3, 7):
+            with self.subTest(form=form):
+                op = (self.CTRL | (1 << 12), 0x0000001300067038 | (form << 9))
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19,))
+                self.assertIn(f'I2I form {form}', str(ctx.exception))
+
+    def test_nonzero_modifier_fields_are_rejected(self):
+        cases = (
+            ('bits_72_75', (self.CTRL | (1 << 8) | (1 << 12), 0x0000001300067238)),
+            ('bits_78_90', (self.CTRL | (1 << 14) | (1 << 12), 0x0000001300067238)),
+            ('reg_bit_62', (self.CTRL | (1 << 12), 0x4000001300067238)),
+            ('reg_bit_63', (self.CTRL | (1 << 12), 0x8000001300067238)),
+            ('cbuf_bit_63', (self.CTRL | (1 << 12), 0x8000000000067a38 | (3 << 54) | (20 << 38))),
+            ('ureg_bit_60', (self.CTRL | (1 << 12), 0x1000000400067c38)),
+        )
+        for name, op in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, srcs=(19,))
+                self.assertIn('I2I with fields', str(ctx.exception))
+
+    def test_negative_immediate_top_bits_are_not_rejected(self):
+        # I2I.S8.S32.SAT R6, -1000 (0xfffffc18): bits 60..63 are 0xf and must clamp to -128 (0xffffff80 = 4294967168u).
+        op = (self.CTRL | (1 << 12), 0xfffffc1800067838)
+        m = re.findall(r'\] = (\w+);', self.kept(op))
+        self.assertEqual(m[-1] if m else None, '4294967168u')
+
+
+class NarrowFmulRz(Alu):
+    """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
+    (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ
+    for general multiplies, arbitrary FADD chains, mismatched IPA forms, and stored 1/(2pi) products."""
+    FMUL_TRIG_IMM_RZ = (0x000fe2000041c000, 0x3e22f98307067820)  # FMUL.FTZ.RZ R6, R7, 0x3e22f983
+    FMUL_REG_RZ = (0x000fe2000041c000, 0x0000000807067220)       # FMUL.FTZ.RZ R6, R7, R8
+    MUFU_SIN_R6 = (0x000fe20000000400, 0x0000000600067308)       # MUFU.SIN R6, R6
+    MUFU_SIN_R8_R6 = (0x000fe20000000400, 0x0000000600087308)    # MUFU.SIN R8, R6
+    MUFU_COS_R9_R6 = (0x000fe20000000000, 0x0000000600097308)    # MUFU.COS R9, R6
+    FADD_R6_R8_R9 = (0x000fe20000010000, 0x0000000908067221)     # FADD.FTZ R6, R8, R9
+    STORE_R8 = (STORE[0], 0x0000080809008388)                    # STS.U32 [R9 * 16 + 8], R8
+
+    # Fragment shader helpers (loc0 perspective, color0 RGBA in R0..R3)
+    PS_SPH = struct.pack('<32I', *([0x000c5482] + [0] * 5 + [0x000000aa] + [0] * 11 + [0xf] + [0] * 13))
+    SAMPLE_R5 = (0x040e0200000ec000, 0x0000000000057925)         # PIXLD sample index -> R5 (non-constant offset)
+    IPA_W_R10 = (0x000fe20000000000 | (0x7c >> 2), 0x000000ff000a7326)
+    IPA_W_OFF_R10 = (0x000fe20000002000 | (0x7c >> 2), 0x00000005000a7326)
+    IPA_A0_R0 = (0x000fe20000000000 | (0x80 >> 2), 0x000000ff00007326)
+    IPA_A0_OFF_R0 = (0x000fe20000002000 | (0x80 >> 2), 0x0000000500007326)
+    MUFU_RCP_R10 = (0x000fe20000001000, 0x0000000a000a7308)
+    FMUL_RZ_R0_R0_R10 = (0x000fe2000041c000, 0x0000000a00007220)
+    FMUL_RZ_R0_R10_R0 = (0x000fe2000041c000, 0x000000000a007220)
+    FADD_R0_1 = (0x000fe20000010000, 0x3f80000000007821)         # FADD.FTZ R0, R0, 1.0
+    FADD_R10_1 = (0x000fe20000010000, 0x3f8000000a0a7821)        # FADD.FTZ R10, R10, 1.0
+
+    def ps_msl(self, *ops):
+        class _Runner:
+            SPH = self.PS_SPH
+            assertEqual = self.assertEqual
+        msl, log = PixelCovered.run_job(_Runner(), *(waiting(op) for op in ops))
+        self.assertIsNotNone(msl, log)
+        return msl
+
+    def test_trig_premul_skips_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
+        self.assertIn('sin(', msl)
+        self.assertNotIn('2139095039u', msl)
+
+    def test_trig_premul_shared_sin_cos_skips_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R8_R6, self.MUFU_COS_R9_R6, self.FADD_R6_R8_R9, srcs=(7,))
+        self.assertIn('sin(', msl)
+        self.assertIn('cos(', msl)
+        self.assertNotIn('2139095039u', msl)
+
+    def test_trig_literal_stored_keeps_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, srcs=(7,))
+        self.assertIn('2139095039u', msl)
+
+    def test_trig_literal_mixed_use_keeps_software_rz(self):
+        msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R8_R6, self.STORE_R8, srcs=(7,))
+        self.assertIn('sin(', msl)
+        self.assertIn('2139095039u', msl)
+
+    def test_general_fmul_rz_keeps_software_rz(self):
+        msl = self.kept(self.FMUL_REG_RZ, srcs=(7, 8))
+        self.assertIn('2139095039u', msl)
+
+    def test_ipa_centre_perspective_divide_skips_rz_and_cancels(self):
+        msl = self.ps_msl(self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)
+        self.assertNotIn('2139095039u', msl)
+        self.assertNotIn('gl_FragCoord.w', msl)
+
+    def test_ipa_centre_perspective_divide_swapped_skips_rz_and_cancels(self):
+        msl = self.ps_msl(self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R10_R0)
+        self.assertNotIn('2139095039u', msl)
+        self.assertNotIn('gl_FragCoord.w', msl)
+
+    def test_ipa_offset_perspective_divide_skips_rz(self):
+        msl = self.ps_msl(self.SAMPLE_R5, self.IPA_W_OFF_R10, self.MUFU_RCP_R10, self.IPA_A0_OFF_R0, self.FMUL_RZ_R0_R0_R10)
+        self.assertIn('dfdx(', msl)
+        self.assertNotIn('2139095039u', msl)
+
+    def test_ipa_plus_fadd_keeps_rz(self):
+        msl = self.ps_msl(self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FADD_R0_1, self.FMUL_RZ_R0_R0_R10)
+        self.assertIn('2139095039u', msl)
+
+    def test_ipa_w_plus_fadd_keeps_rz(self):
+        msl = self.ps_msl(self.IPA_W_R10, self.FADD_R10_1, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)
+        self.assertIn('2139095039u', msl)
+
+    def test_ipa_mismatched_centre_and_offset_keeps_rz(self):
+        msl = self.ps_msl(self.SAMPLE_R5, self.IPA_W_OFF_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)
+        self.assertIn('2139095039u', msl)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_trig_premul_finite_on_gpu(self):
+        import metal_kernel
+        ldg_r7 = (0x000fe2200c1e1900, 0x0000043f08077981)   # LDG.E R7, [R8.64 + 4]
+        stg_r6 = (0x000fe2200c101900, 0x0000000608ff7986)   # STG.E [R8.64], R6
+        code = (b''.join(inst(*i) for i in (ULDC_SB0, MOV_R8_UR4, MOV_R9_UR5, ldg_r7))
+                + b''.join(inst(*waiting(i)) for i in (self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, stg_r6))
+                + inst(*EXIT))
+        msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
+        self.assertNotIn('2139095039u', msl)
+        x = 1.25
+        x_bits = struct.unpack('<I', struct.pack('<f', x))[0]
+        out_bits = metal_kernel.run(msl, 'main0', [0, x_bits], 1, argument_buffer=True)[0]
+        got = struct.unpack('<f', struct.pack('<I', out_bits))[0]
+        self.assertTrue(math.isfinite(got), f'non-finite trig output: {got!r}')
+        self.assertAlmostEqual(got, math.sin(x), places=4)
+
+    @unittest.skipUnless(sys.platform == 'darwin' and shutil.which('xcrun'), 'needs Metal')
+    def test_ipa_perspective_divide_finite_pixels_on_gpu(self):
+        """Render translated centre and offset IPA FMUL.RZ fragment shaders on a varying-w triangle and verify finite perspective-interpolated pixels."""
+        import dmsh_chain
+        vs_msl = (
+            '#include <metal_stdlib>\nusing namespace metal;\n'
+            'struct vs_out { float4 pos [[position]]; float4 loc0 [[user(locn0)]]; };\n'
+            'vertex vs_out test_vs(uint vid [[vertex_id]]) {\n'
+            '  const float2 ndc[3] = { float2(-1, -1), float2(3, -1), float2(-1, 3) };\n'
+            '  const float ws[3] = { 1.0, 4.0, 2.0 };\n'
+            '  const float gs[3] = { 0.0, 1.0, 0.0 };\n'
+            '  float w = ws[vid];\n'
+            '  return { float4(ndc[vid] * w, 0.0, w), float4(gs[vid], 0.0, 0.0, 1.0) };\n'
+            '}\n'
+        )
+        runner_m = (
+            '#import <Foundation/Foundation.h>\n#import <Metal/Metal.h>\n#include <stdio.h>\n'
+            'int main(int ac, char **av) { @autoreleasepool {\n'
+            '  id<MTLDevice> d = MTLCreateSystemDefaultDevice(); NSError *e = nil;\n'
+            '  id<MTLLibrary> vl = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[1])] error:&e];\n'
+            '  id<MTLLibrary> fl = [d newLibraryWithURL:[NSURL fileURLWithPath:@(av[2])] error:&e];\n'
+            '  MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];\n'
+            '  pd.vertexFunction = [vl newFunctionWithName:@"test_vs"];\n'
+            '  pd.fragmentFunction = [fl newFunctionWithName:@"main0"];\n'
+            '  pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA32Float;\n'
+            '  id<MTLRenderPipelineState> pso = [d newRenderPipelineStateWithDescriptor:pd error:&e];\n'
+            '  if (!pso) { fprintf(stderr, "%s\\n", e.description.UTF8String); return 1; }\n'
+            '  MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA32Float width:16 height:16 mipmapped:NO];\n'
+            '  td.usage = MTLTextureUsageRenderTarget; td.storageMode = MTLResourceStorageModeShared;\n'
+            '  id<MTLTexture> tex = [d newTextureWithDescriptor:td];\n'
+            '  MTLRenderPassDescriptor *rpd = [MTLRenderPassDescriptor renderPassDescriptor];\n'
+            '  rpd.colorAttachments[0].texture = tex; rpd.colorAttachments[0].loadAction = MTLLoadActionClear;\n'
+            '  rpd.colorAttachments[0].storeAction = MTLStoreActionStore; rpd.colorAttachments[0].clearColor = MTLClearColorMake(-1, -1, -1, -1);\n'
+            '  id<MTLCommandQueue> q = [d newCommandQueue]; id<MTLCommandBuffer> cb = [q commandBuffer];\n'
+            '  id<MTLRenderCommandEncoder> enc = [cb renderCommandEncoderWithDescriptor:rpd];\n'
+            '  [enc setRenderPipelineState:pso]; [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];\n'
+            '  [enc endEncoding]; [cb commit]; [cb waitUntilCompleted];\n'
+            '  float px[16 * 16 * 4]; [tex getBytes:px bytesPerRow:16 * 16 fromRegion:MTLRegionMake2D(0, 0, 16, 16) mipmapLevel:0];\n'
+            '  for (int i = 0; i < 16 * 16; i++) printf("%.6f%c", px[i * 4], i + 1 < 256 ? \' \' : \'\\n\');\n'
+            '  return 0;\n} }\n'
+        )
+        # Pixel (8, 8) -> ndc (0.0625, -0.0625) -> screen bary (0.5, 0.265625, 0.234375); perspective loc0.x = (b1/w1) / (b0/w0 + b1/w1 + b2/w2)
+        b0, b1, b2 = 0.5, 0.265625, 0.234375
+        expected = (b1 / 4.0) / (b0 / 1.0 + b1 / 4.0 + b2 / 2.0)
+        cases = (
+            ('centre', (self.IPA_W_R10, self.MUFU_RCP_R10, self.IPA_A0_R0, self.FMUL_RZ_R0_R0_R10)),
+            ('offset', (self.SAMPLE_R5, self.IPA_W_OFF_R10, self.MUFU_RCP_R10, self.IPA_A0_OFF_R0, self.FMUL_RZ_R0_R0_R10)),
+        )
+        with tempfile.TemporaryDirectory(prefix='ipa_gpu_') as td:
+            w = Path(td)
+            (w / 'vs.metal').write_text(vs_msl)
+            (w / 'r.m').write_text(runner_m)
+            subprocess.run([*dmsh_chain.mac_metal(), str(w / 'vs.metal'), '-o', str(w / 'vs.air')], check=True, capture_output=True)
+            subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / 'vs.air'), '-o', str(w / 'vs.metallib')], check=True, capture_output=True)
+            subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
+            for name, ops in cases:
+                with self.subTest(case=name):
+                    msl = self.ps_msl(*ops)
+                    self.assertNotIn('2139095039u', msl)
+                    (w / f'{name}.metal').write_text(msl)
+                    subprocess.run([*dmsh_chain.mac_metal(), str(w / f'{name}.metal'), '-o', str(w / f'{name}.air')], check=True, capture_output=True)
+                    subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(w / f'{name}.air'), '-o', str(w / f'{name}.metallib')], check=True, capture_output=True)
+                    out = subprocess.run([str(w / 'r'), str(w / 'vs.metallib'), str(w / f'{name}.metallib')], check=True, capture_output=True, text=True)
+                    vals = [float(v) for v in out.stdout.split()]
+                    self.assertEqual(len(vals), 256)
+                    self.assertTrue(all(math.isfinite(v) for v in vals), f'non-finite pixel in {name}')
+                    self.assertAlmostEqual(vals[8 * 16 + 8], expected, places=3)
 
 
 if __name__ == '__main__':

@@ -216,6 +216,62 @@ def find_float(img, text_end, data_off, data_end):
     return (ptr, field, why) if why else find_hedgehog_engine(img, text_end, data_off, data_end)
 
 
+def lanoire_clock(img, text_end, data_off, data_end):
+    """Find the paired L.A. Noire render-skip flag and NTSC clock field."""
+    import nso_syms
+
+    skip_name = 'g_LANoireEnableRenderSkip'
+    clock_name = '_ZN9SingletonI9I3DEngineE10m_InstanceE'
+    if skip_name.encode() + b'\0' not in img or clock_name.encode() + b'\0' not in img:
+        return None, ''
+    symbols = nso_syms.defined(img)
+    skip, skip_size = symbols.get(skip_name, (0, 0))
+    clock, clock_size = symbols.get(clock_name, (0, 0))
+    if (skip_size != 1 or not data_off <= skip < data_end or clock_size != 8
+            or clock % 8 or not data_off <= clock <= data_end - 8):
+        return None, '[RED] L.A. Noire timing globals do not have the reviewed layout'
+
+    rel = relocated(img)
+
+    def x8_address(at, load, scale):
+        page, lo = struct.unpack_from('<2I', img, at)
+        if page & 0x9f00001f == 0x90000008 and lo & 0xffc003ff == load:
+            return adrp_page(page, at) + (lo >> 10 & 0xfff) * scale
+        return None
+
+    # In the render-debt check, a false flag bypasses the compare. If enabled,
+    # compare the accumulated debt against the clock period for this render.
+    check = struct.pack('<6I', 0x39400108, 0x340001a8, 0x39406668, 0x35000168, 0xbd40a268, 0xaa1303e0)
+    rates = []
+    for at in _sites(img, check, text_end):
+        if at < 8 or at + 32 > text_end or rel.get(x8_address(at - 8, 0xf9400108, 8)) != skip:
+            continue
+        call = at + len(check)
+        branch, compare = struct.unpack_from('<2I', img, call)
+        if branch & 0xfc000000 != 0x94000000 or compare != 0x1e202100:  # bl getter; fcmp s8,s0
+            continue
+        getter = call + 4 * ((branch & 0x1ffffff) - (branch & 0x2000000))
+        if not 0 <= getter <= text_end - 56 or rel.get(x8_address(getter, 0xf9400108, 8)) != clock:
+            continue
+        # The getter multiplies the tick count by 1 / clock Hz. Its pre-init
+        # default is one 59.94 Hz tick, verifying the time unit as well.
+        deref, null, load, one, div, done = struct.unpack_from('<6I', img, getter + 8)
+        if ((deref, null, one, div, done) != (0xf9400108, 0xb40000a8, 0x1e2e1001, 0x1e201820, 0x14000003)
+                or load & 0xffc003ff != 0xbd400100):  # ldr s0,[x8,#rate]
+            continue
+        fallback = x8_address(getter + 32, 0xbd400100, 4)
+        if fallback is None or not text_end <= fallback <= data_off - 4:
+            continue
+        if struct.unpack_from('<I', img, fallback)[0] != 0x3c88ab86:  # 0.016683351 s
+            continue
+        if struct.unpack_from('<4I', img, getter + 40) == (0xbd400801, 0x7e21d821, 0x1e210800, 0xd65f03c0):
+            rates.append((load >> 10 & 0xfff) * 4)
+    if len(rates) != 1:
+        return None, f'[RED] L.A. Noire timing: {len(rates)} matching render-debt checks (need exactly one)'
+    field, = rates
+    return (clock, field, skip), f'L.A. Noire clock at [{clock:#x}]+{field:#x}, render skip at {skip:#x}'
+
+
 def liquid_render_limit(img, text_end):
     """Find Liquid Engine's two immediate loads of the same pre-present period."""
     import nso_match
@@ -356,6 +412,123 @@ def level5_live_interval(img, text_end, ro_off, data_off, image_end):
     except nso_match.MatchError:
         return None
     return interval
+
+
+def level5_startup_interval(img, text_end, ro_off, data_off, image_end):
+    """Locate the startup read for Level-5 loops that cache their interval.
+
+    The same byte feeds the nominal rate, the sleep budget and the slot
+    loaded for the present call. Later Level-5 loops reload it every frame.
+    """
+    import nso_match
+    import nso_syms
+
+    start, size = nso_syms.defined(img).get('nnMain', (0, 0))
+    end = start + size
+    if not 0 < start < end <= text_end:
+        return None
+
+    def word(at):
+        return struct.unpack_from('<I', img, at)[0]
+
+    def addr(at, reg, load_at, opcode, scale):
+        hi, lo = word(at), word(load_at)
+        if hi & 0x9f00001f != 0x90000000 | reg or lo & 0xffc003ff != opcode:
+            return None
+        return adrp_page(hi, at) + ((lo >> 10) & 0xfff) * scale
+
+    def target(at, bits, shift=0):
+        imm = (word(at) >> shift) & ((1 << bits) - 1)
+        return at + 4 * (imm - ((imm << 1) & (1 << bits)))
+
+    def sites(words, lo=start, hi=end):
+        pattern = struct.pack(f'<{len(words)}I', *words)
+        return [lo + at for at in _sites(img[lo:hi], pattern, hi - lo)]
+
+    def literal(adrp, reg, load, opcode, value):
+        at = addr(adrp, reg, load, opcode, 4)
+        return at is not None and ro_off <= at <= data_off - 4 and word(at) == value
+
+    # (interval - 1) / 60 + 0.015 seconds, and 60 / interval for
+    # the nominal rate. The two known layouts differ in stack slots and
+    # the register that holds the sleep budget.
+    arith = sites((0x51000688, 0x1e230100))  # sub w8,w20,#1; ucvtf s0,w8
+    if len(arith) != 1:
+        return None
+    calc, = arith
+    load = calc - 0x20
+    cache = calc + 0xc8
+    if load - 12 < start or cache + 8 > end:
+        return None
+    interval = addr(load, 8, load + 4, 0x39400114, 1)  # ldrb w20,[x8,#imm]
+    if interval is None or not data_off <= interval < image_end - 1:
+        return None
+    # x8 is overwritten immediately after the load, so the startup stub can
+    # use it. Check the virtual call and the rate computation after it.
+    if (word(load + 8) & 0x9f00001f != 0x90000008
+            or word(load + 12) & 0xffc003ff != 0xf9400100
+            or struct.unpack_from('<3I', img, load + 16) != (0xf9400008, 0xf9402508, 0xd63f0100)
+            or struct.unpack_from('<2I', img, calc + 16) != (0x340000b4, 0x1e230281)
+            or struct.unpack_from('<2I', img, calc + 28) != (0x1e211841, 0x14000002)
+            or not literal(calc + 12, 9, calc + 24, 0xbd400122, SIXTY)
+            or not literal(calc + 12, 9, calc + 36, 0xbd400121, SIXTY)
+            or not literal(calc + 48, 8, calc + 64, 0xbd400108, 0x3c888889)
+            or not literal(calc + 60, 9, calc + 80, 0xbd400121, 0x3c75c290)
+            or word(calc + 72) != 0x1e280800):
+        return None
+    add, store, jump = word(calc + 84), word(cache), word(cache + 4)
+    budget = add & 31
+    if (add & 0xffffffe0 != 0x1e212800 or budget not in (11, 12)
+            or store & 0xffc003ff != 0xb90003f4 or jump & 0xfc000000 != 0x14000000):
+        return None
+    loop = target(cache + 4, 26)
+    if not cache + 8 <= loop < end:
+        return None
+
+    # The wait uses the cached budget and the engine's adjacent enable byte.
+    # SleepThread takes the remaining nanoseconds. The loop measures elapsed
+    # time with GetSystemTick and jumps back to the same body.
+    waits = sites((0x1e2d3900, 0x1e202000 | (budget << 16)), loop)
+    if len(waits) != 1:
+        return None
+    wait, = waits
+    sleep = wait + 0x3c
+    if (wait - 0x14 < loop or sleep + 8 > end
+            or addr(wait - 16, 8, wait - 12, 0x39400108, 1) != interval + 1
+            or word(wait - 20) & 0xff000000 != 0x34000000
+            or word(wait + 16) != 0x1e203800 | (budget << 5)
+            or struct.unpack_from('<3I', img, sleep - 20) != (0x52884809, 0x72a001e9, 0x9ba97d00)):
+        return None
+    backs = [at for at in range(sleep + 8, end, 4)
+             if word(at) & 0xfff8001f == 0x37000000 and target(at, 14, 5) == loop]
+    if len(backs) != 1:
+        return None
+
+    # The sole elapsed-time virtual present takes the cached stack slot in
+    # w1. The two builds reload the slot into different callee-saved regs.
+    present = sites((0xf9400008, 0xfd003800, 0xf9404508), loop, wait)
+    if len(present) != 1:
+        return None
+    call, = present
+    move = word(call + 12)
+    reg = (move >> 16) & 31
+    stack_load = 0xb9400000 | (store & 0x003fffe0)
+    wait_reg = word(wait - 20) & 31
+    if (call - 36 < loop or move & 0xffe0ffff != 0x2a0003e1 or not 19 <= reg <= 28
+            or word(call + 16) != 0xd63f0100 or not sites((stack_load | reg,), loop, call)
+            or (wait_reg != reg and not sites((stack_load | wait_reg,), call, wait - 20))
+            or any(word(at) & ~31 == store & ~31 for at in range(loop, end, 4))):
+        return None
+    get_tick = '_ZN2nn2os13GetSystemTickEv'
+    try:
+        module = nso_match.Image(img, text_end)
+        for at, name in ((load - 12, get_tick), (call - 36, get_tick),
+                         (sleep, '_ZN2nn2os11SleepThreadENS_8TimeSpanE'), (sleep + 4, get_tick)):
+            if word(at) & 0xfc000000 != 0x94000000 or module._plt_import(target(at, 26)) != name:
+                return None
+    except nso_match.MatchError:
+        return None
+    return load, interval
 
 
 def _sites(img, pattern, end):

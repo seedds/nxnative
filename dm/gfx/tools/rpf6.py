@@ -20,8 +20,10 @@
 # Update 1.0.4 (v262144) has the same key, but not as 32 bytes in a row: its key setup (main+0x145d8c) loads the eight key words, each a big-endian u32 zero-extended to 64 bits,
 # from four 16-byte constants in the read-only segment (key_from_setup). Update 1.0.7 (v458752) has 1.0.4's main. find_key tries those candidates first: on 1.0.4 / 1.0.7 the window search
 # finds nothing after millions of tries.
+# The Switch 2 update (v458752) constructs the same words with immediate instructions (key_from_immediates).
 # Usage: rpf6.py <main NSO> <file.rpf> [--extract <dir>] lists (or extracts) the files.
 import os, struct, sys, re
+from itertools import chain
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import open
 from uepak import aes_decrypt
@@ -61,7 +63,7 @@ def find_key(nso_path, rpf):
     with open(nso_path, 'rb') as f: m = nso.load(f.read(), nso_path)
     img = bytes(m.image)
     with open(rpf, 'rb') as f: f.seek(16); blk = f.read(16)
-    for k in key_from_setup(img, m.segments[0]):
+    for k in chain(key_from_setup(img, m.segments[0]), key_from_immediates(img, m.segments[0])):
         if is_root(decrypt(k, blk)): return k
     for mo, sz in m.segments[1:]:   # read-only, data
         for a in range(mo, mo + sz - 32, 4):
@@ -71,6 +73,8 @@ def find_key(nso_path, rpf):
 
 # The key setup's first instructions (1.0.0: main+0x21ec0c, 1.0.4: main+0x145d8c): cmp w1, #0; mov w8, #-3; csel w8, w8, w1, eq; cmn w8, #3; str w8, [x0]
 SETUP = struct.pack('<5I', 0x7100003f, 0x12800048, 0x1a810108, 0x31000d1f, 0xb9000008)
+# Ounce v458752 stores the tag before the comparison and traps on an unsupported tag.
+SETUP_OUNCE = struct.pack('<7I', 0x7100003f, 0x12800048, 0x1a810108, 0xb9000008, 0x31000d1f, 0x54000040, 0x00008002)
 
 def key_from_setup(img, text):
     """Candidate keys from each key setup in main's code: after its b.ne, the function stores 64 bytes of 16-byte constants (adrp, then ldr q) at x0+8 (str q / stp q, through
@@ -102,6 +106,31 @@ def key_from_setup(img, text):
             words = struct.unpack('<8Q', b''.join(mem[o] for o in range(8, 0x48, 16)))
             if all(v >> 32 == 0 for v in words): yield struct.pack('>8I', *words)
         at = img.find(SETUP, at + 4, ts + tl)
+
+def key_from_immediates(img, text):
+    """The Ounce setup builds the eight key words with MOVZ/MOVK into W registers and stores them as X pairs at x0+8 before expanding the AES round keys."""
+    start, length = text
+    end = start + length
+    at = img.find(SETUP_OUNCE, start, end)
+    key_offsets = (8, 24, 40, 56)
+    while at >= 0:
+        words, pairs = {}, {}
+        for a in range(at + len(SETUP_OUNCE), min(at + 0x80, end) - 3, 4):
+            insn = struct.unpack_from('<I', img, a)[0]
+            op, rd = insn & 0xff800000, insn & 31
+            if op in (0x52800000, 0x72800000):   # movz / movk wD, imm16, lsl 0 or 16
+                shift = ((insn >> 21) & 1) * 16
+                imm = ((insn >> 5) & 0xffff) << shift
+                if op == 0x52800000: words[rd] = imm
+                elif rd in words: words[rd] = (words[rd] & ~(0xffff << shift)) | imm
+            elif insn & 0xffc003e0 == 0xa9000000:   # stp xD, x2, [x0, #offset]
+                offset, rt2 = ((insn >> 15) & 0x7f) * 8, (insn >> 10) & 31
+                if offset not in key_offsets or rd not in words or rt2 not in words: continue
+                pairs[offset] = struct.pack('>2I', words[rd], words[rt2])
+                if len(pairs) == len(key_offsets):
+                    yield b''.join(pairs[o] for o in key_offsets)
+                    break
+        at = img.find(SETUP_OUNCE, at + 4, end)
 
 class Rpf:
     def __init__(self, path, key):

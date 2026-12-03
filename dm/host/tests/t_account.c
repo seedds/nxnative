@@ -259,6 +259,18 @@ int main(int argc, char **argv) {
     unlink(path);
     snprintf(path, sizeof path, "%s/missing/save", root); child(argv[0], "--unwritable", path);
     rmdir(root);
+    // Picker default selection prefers the first user not already open, falling back to 0 when all are open.
+    {
+        const front_user all_closed[] = {{0, 0, "Player"}, {1, 0, "Player 2"}};
+        const front_user first_open[] = {{0, 1, "Player"}, {1, 0, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user two_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}, {2, 0, "Player 3"}};
+        const front_user all_open[] = {{0, 1, "Player"}, {1, 1, "Player 2"}};
+        assert(front_user_default_index(NULL, 0) == -1 && front_user_default_index(all_closed, 0) == -1);
+        assert(front_user_default_index(all_closed, 2) == 0);
+        assert(front_user_default_index(first_open, 3) == 1);
+        assert(front_user_default_index(two_open, 3) == 2);
+        assert(front_user_default_index(all_open, 2) == 0);
+    }
     puts("t_account: OK (selection, sessions, concurrent closes, fresh-process persistence)");
     return 0;
 }

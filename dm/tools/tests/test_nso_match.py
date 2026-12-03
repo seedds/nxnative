@@ -779,4 +779,26 @@ class Patches(unittest.TestCase):
         self.assertEqual(said[2], "sdk: function patches applied: 'node area'")
 
 
+    def test_image_anchored_stub_rule(self):
+        # Image-anchored rules locate functions without .eh_frame FDEs, fail closed on bad bounds or MatchError, and reject malformed specs.
+        from nso_match import locate_stub, locate_stubs
+        img = image({0x100: [MOV, RET]})
+        rule = dict(name='no-fde', anchor='by reflection', locate=lambda m: (0x300, {'off': 4}), stub=lambda ctx: None, reviewed=[{'off': 4}])
+        messages = []
+        self.assertEqual(locate_stub(img, 0x2000, [rule], messages.append), (rule, 0x300, {}, {'off': 4}))
+        self.assertIn('(by reflection)', messages[0])
+        self.assertEqual(locate_stubs(img, 0x2000, [rule], lambda _: None), [(rule, 0x300, {}, {'off': 4})])
+        for bad_loc, why in (
+            (lambda m: (_ for _ in ()).throw(MatchError('missing class')), 'missing class'),
+            (lambda m: 0x300, 'must return'),
+            (lambda m: (0x302, {}), 'outside text'),
+            (lambda m: (0x2000, {}), 'outside text'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [dict(rule, locate=bad_loc)], messages.append))
+            self.assertIn(why, messages[0]); self.assertTrue(messages[0].startswith('[RED] '), messages)
+        for bad in (dict(rule, reviewed=[]), dict(rule, locate=None), dict(rule, anchor=''), {k: v for k, v in rule.items() if k != 'reviewed'}):
+            with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], lambda _: None)
+
+
 if __name__ == '__main__': unittest.main()

@@ -254,6 +254,12 @@ static void emit_lv_seg(chain *c, const tex_t *t, int lv, int sl) {
     r.cview[0]=(view_t){.set_levels=1,.set_layers=1,.base_level=(uint8_t)lv,.nlevels=1,.min_layer=(uint16_t)sl,.nlayers=1};
     emit(c,OP_SET_RT,&r,sizeof r); triangle(c);
 }
+// The op a level-grouped copy jumps back to when it ends (rg_plan's `end`): the copy is the segments, the tail, then one OP_JUMP. back: 0 the most recent copy, 1 the one before it
+static const uint8_t *rg_end(int back) {
+    const uint8_t *p=g_rg_buf[(g_rg_next-1-back+RG_BUFS)%RG_BUFS]; if(!p) return NULL;
+    for(int guard=0;guard<4096;guard++) { op_hdr h; memcpy(&h,p,8); if(h.op==OP_JUMP) { const uint8_t *t; memcpy(&t,p+8,8); return t; } p+=h.size; }
+    return NULL;
+}
 static void level_group(id<MTLLibrary> lib) {
     const uint8_t red[4]={255,0,0,255};
     tex_t t=texture_lv(NVN_TEXTURE_TARGET_2D_ARRAY,NVN_FORMAT_RGBA8,6,3);
@@ -315,6 +321,44 @@ static void level_group(id<MTLLibrary> lib) {
     }
     r0=g_rg_runs; execute(&c3);
     CHECK("3D texture targets refuse level grouping",g_rg_runs==r0);
+
+    // Occlusion queries open (Xenoblade Chronicles DE resets samples-passed at the head of every frame and reports at its tail): the run between the two still regroups, and the reported
+    // samples passed is the same as without the regrouping: the report sums every pass's visibility slot, and all the run's draws stay between the same reset and report. A samples-passed
+    // reset inside the chain ends the scan there, so the draws before it and the draws after it regroup as two runs.
+    if(want) {
+        int saved_vis=g_rg_vis, saved_counting=g_vis_counting, saved_need=g_vis_need, saved_on=g_vis_on;
+        g_vis_on=1; g_vis_counting=1; g_vis_need=1;   // as after a samples-passed reset: every pass opens with a visibility buffer and the first draw counts
+        uint64_t reported[2][2];
+        for(int off=0;off<2;off++) {
+            g_rg_vis=off;   // 1: the switch on; 0: the old refusal of every run while a query is open
+            chain cv={0}; bind(&cv,&pg,3);
+            uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED; emit(&cv,OP_RESET_COUNTER,&type,sizeof type);   // the frame-head reset: counting begins here
+            for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) emit_lv_seg(&cv,&t,lorder[i],sl);
+            emit(&cv,OP_REPORT_COUNTER,&(uint64_t[2]){type,(uint64_t)(uintptr_t)&reported[off][0]},16);
+            memset(reported[off],0,sizeof reported[off]); layers_zero(&t,3,6);
+            r0=g_rg_runs; uint64_t c0v=g_sm_ncont; execute(&cv);
+            wait_sm_amp();
+            CHECK(off?"the open-query run regroups once with DM_NVN_RG_VIS on":"the open-query run does not regroup with DM_NVN_RG_VIS=0",g_rg_runs-r0==(uint64_t)off && g_sm_ncont-c0v==(uint64_t)(off?15:0));
+            if(off) CHECK("the open-query run's copy jumps back to the report",rg_end(0) && *(const uint32_t*)rg_end(0)==OP_REPORT_COUNTER);
+            CHECK(off?"every pixel of all 3 levels and 6 layers is red with the query open and the regrouping":"every pixel of all 3 levels and 6 layers is red with the query open and no regrouping",
+                !check_solid_2d_layers(&t,0,0,5,red) && !check_solid_2d_layers(&t,1,0,5,red) && !check_solid_2d_layers(&t,2,0,5,red));
+            layers_zero(&t,3,6);
+        }
+        CHECK("samples passed with the regrouping equals samples passed without it",reported[1][0]==reported[0][0] && reported[0][0]>0);
+
+        chain cq={0}; bind(&cq,&pg,3);
+        for(int sl=0;sl<6;sl++) for(int i=0;i<3;i++) {
+            if(sl==3 && i==0) { uint64_t type=NVN_COUNTER_TYPE_SAMPLES_PASSED; emit(&cq,OP_RESET_COUNTER,&type,sizeof type); }
+            emit_lv_seg(&cq,&t,lorder[i],sl);
+        }
+        r0=g_rg_runs; execute(&cq);
+        CHECK("a samples-passed reset inside the chain ends the scan there: the draws before it and after it regroup as two runs",g_rg_runs-r0==2);
+        CHECK("the first of the two copies ends at the reset",rg_end(1) && *(const uint32_t*)rg_end(1)==OP_RESET_COUNTER);
+        CHECK("every pixel of all 3 levels and 6 layers is red across the reset",
+            !check_solid_2d_layers(&t,0,0,5,red) && !check_solid_2d_layers(&t,1,0,5,red) && !check_solid_2d_layers(&t,2,0,5,red));
+        layers_zero(&t,3,6);
+        g_rg_vis=saved_vis; g_vis_counting=saved_counting; g_vis_need=saved_need; g_vis_on=saved_on;
+    }
 }
 // A draw into six layers of one level, a colour target per layer (fsp_plan): split into one draw per layer with one output each, every layer gets its own output.
 // Target i is layer 5 - i, so the layer each output goes to is the attachment's, not the output's number. A fragment that may discard keeps its targets and gives the same pixels

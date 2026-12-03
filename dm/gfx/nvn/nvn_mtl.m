@@ -20236,13 +20236,18 @@ enum { RG_SEGS = 192, RG_BUFS = 32, RG_OPS = 64 };
 static uint8_t *g_rg_buf[RG_BUFS]; static size_t g_rg_cap[RG_BUFS]; static int g_rg_next;
 static const uint8_t *g_rg_redirect;   // mtl_exec continues here after the draw that planned it
 static uint64_t g_rg_runs, g_rg_segs;
+static int g_rg_vis = -1;   // DM_NVN_RG_VIS's mode (-1: not read yet); a file-scope variable so a test can set it
 static int rg_in_buf(const uint8_t *p) {
     for (int i = 0; i < RG_BUFS; i++) if (g_rg_buf[i] && p >= g_rg_buf[i] && p < g_rg_buf[i] + g_rg_cap[i]) return 1;
     return 0;
 }
 // From the op after the opening draw (p): the run's segments, each from the op after the previous draw through its own draw. Returns the regrouped copy, or NULL
 static const uint8_t *rg_plan(const uint8_t *p, NvProg *pr) {
-    if (!rg_on() || !p || rg_in_buf(p) || g_vis_counting || S.tf_on || S.rast_discard || !rg_prog_ok(pr)) return NULL;
+    if (!rg_on() || !p || rg_in_buf(p) || S.tf_on || S.rast_discard || !rg_prog_ok(pr)) return NULL;
+    // Occlusion queries: the scan stops at any samples-passed reset or report (default below), so a regrouped run lies between two of them, and the report sums every pass's
+    // visibility slot: a run's draws move between passes, but all of them stay between the same reset and report, so the sum is the same. DM_NVN_RG_VIS=0 keeps the old refusal of
+    // every run while a query is open (ab alternates with DM_AB).
+    if (g_rg_vis < 0) g_rg_vis = sw_mode("DM_NVN_RG_VIS", 1); if (g_vis_counting && !sw_on(g_rg_vis)) return NULL;
     int lv0, sl0; if (!rg_rt(&R.rt, &R.rt, &lv0, &sl0)) return NULL;
     const tex_t *t0 = R.rt.color[0]; uint64_t tser = t0->serial;
     struct { const uint8_t *op[RG_OPS]; uint64_t sig[RG_OPS]; int nop, lv; } *seg = calloc(RG_SEGS, sizeof *seg); if (!seg) return NULL;

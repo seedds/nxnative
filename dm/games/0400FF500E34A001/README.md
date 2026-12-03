@@ -75,6 +75,9 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
   synchronous scaler init avoids the M2 Pro async ANE swap abort and descriptor-keyed caching removes ~88 ms dynamic-resolution stalls.
 - [An upscaler's colour read from its code](../../../docs/reference/rendering.md#an-upscalers-colour-read-from-its-code):
   `f809de4b7aab2c96` (no-curve NDSR variant, `RGBA8Unorm` → `RGBA8Unorm`, 1920x1080 → 3840x2160 docked) drawn by MetalFX as `UP_COLOR_SAME` ([PR #3399](https://github.com/seedds/nxnative/pull/3399), M2 Pro: GPU 24 → 14.2 ms, 25 → 16.62 ms locked 60 fps).
+- [Slice merge over several targets and 3D depth planes](../../../docs/reference/rendering.md#slice-merge-over-several-targets-and-3d-depth-planes):
+  the X menu's character-card lighting chains (six 6-layer × 6-level 64x64 arrays, 36 one-draw passes each) never regrouped while the frame's occlusion queries were open; with the
+  regrouping the menu holds 60 fps docked (GPU p50 16.3 → 12.8 ms, passes 466 → 286 a frame) and the field draws 167 → 107 passes.
 
 ## Open
 

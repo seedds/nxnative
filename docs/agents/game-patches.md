@@ -71,6 +71,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 | Game | Cuts | Gates | Frame-step and stub sites | Function-matched rules | Host rows | Binding |
 |---|---|---|---|---|---|---|
+| [Advance Wars 1+2: Re-Boot Camp](#advance-wars-12-re-boot-camp) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Animal Crossing: New Horizons](#animal-crossing-new-horizons) | 0 | 0 | 14 | 0 | 0 | `build` → `game` |
 | [ASTRAL CHAIN](#astral-chain) | 0 | 0 | 112 | 0 | 0 | `build` → `game` |
 | [Batman: Arkham Knight](#batman-arkham-knight) | 8 | 0 | 0 | 0 | 1 | `build` → `game` ×2 |
@@ -154,6 +155,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` |
 
 ## Games
+
+### Advance Wars 1+2: Re-Boot Camp
+
+[Advance Wars 1+2: Re-Boot Camp](../../dm/games/0100300012F2A000/README.md), `0100300012F2A000`, [patches.py](../../dm/games/0100300012F2A000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: 1.0.0 selector disassembly, stock and patched Troop Orders on Mac, rewrite with a synthetic build ID: Advance Wars battle map renders at 60 fps. Advance Wars chooses to render every second Unity update in its map mode. The host sees a one-refresh present interval, and Unity honors the requested render interval.
+
+- **function-matched** (`main` of builds without CUTS): Advance Wars battle map renders at 60 fps: 1 function, 1 cut
 
 ### Animal Crossing: New Horizons
 

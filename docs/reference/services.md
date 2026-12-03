@@ -1124,6 +1124,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** while the game window is key, `front_mac.m` holds a second activity with `NSActivityIdleDisplaySleepDisabled` (`display_awake`; `pmset -g assertions` shows `PreventUserIdleDisplaySleep` "NxNative active game window"). `input_release` lets go of it when the window loses focus or is minimized, `input_resume` takes it again, and startup takes it if the window became key before the focus observers were installed. Windowless runs never hold it. An explicit lock or sleep still works, and no input is synthesized.
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) on the Mac, controller play; every game on the Mac (general); [PR #741](https://github.com/seedds/nxnative/pull/741).
 
+### Mac audio keeps the game active out of focus
+
+- **Symptom:** after switching away from a game, the picture can stop while the game still uses CPU.
+- **Cause:** losing focus normally tells the game about the window change. Even where the game stops presenting, Core Audio continues to consume buffers. Ordinary audio suspension replaces the device with a silent sink that keeps its real-time pace.
+- **Fix:** enable [Pause when the game window loses focus](../settings.md#pause-when-the-game-window-loses-focus). The Mac host drains graphics work, holds the guest clock, stops both audio consumers without clearing the queue, and releases its system idle-sleep assertion. It resumes these services when the game window is key again.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md).
+
 ### Mac menu bar over the fullscreen game
 
 - **Symptom:** in fullscreen, the menu bar shows at the top of the game's screen whenever the game is the active app (a click on it, a controller in use), and goes away when another app on another screen is active. The system setting is "In Full Screen Only".

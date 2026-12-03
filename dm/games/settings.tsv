@@ -30,6 +30,7 @@ DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter pic
 DM_NVN_ANISO	choice	0=Game default,2=2x,4=4x,8=8x,16=16x	0	platform:mac&gfxapi:nvn	Game	Texture filtering	Sharper ground and walls seen at an angle. 16x costs little on a Mac.
 DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
 DM_FULLSCREEN	choice	0=Window,1=Fullscreen	0	platform:mac	Game	Display mode		level=basic
+DM_PAUSE_ON_FOCUS_LOSS	toggle	-	0	platform:mac	Game	Pause when the game window loses focus	Suspends the game, graphics, and audio until its window is active again.
 DM_VIEWPORT_CUSTOM	toggle	-	0	platform:ios	Game	Custom viewport	Sizes and moves the landscape picture while keeping its shape and the touch controls in place.
 DM_VIEWPORT_SCALE	range	0.60:1.00:0.05	1.00	platform:ios	Game	Picture size	Relative to Fit, in landscape.	needs=DM_VIEWPORT_CUSTOM=1
 DM_VIEWPORT_X	range	-1.00:1.00:0.25	0	platform:ios	Game	Horizontal position	Negative moves left; positive moves right.	needs=DM_VIEWPORT_CUSTOM=1

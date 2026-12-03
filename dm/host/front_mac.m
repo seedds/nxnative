@@ -2267,10 +2267,58 @@ void front_run(void (*guest)(void)) {
         // cannot pause its world while a script drives the menus. DM_FOCUS_KEEP=0 allows testing desktop focus changes with the same scripts.
         g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"));
         if (g_focus_keep) LOG("front end: keeping guest focus while the game window is up");
-        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); input_sync(0, win.miniaturized, g_text_box); if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2); }];
-        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; if (!g_text_box) display_awake(1); input_sync(1, win.miniaturized, g_text_box); dm_focus_set(1); }];
-        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); input_sync(win.isKeyWindow, 1, g_text_box); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
-        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_gfx_suspend(0); dm_audio_suspend(0); dm_focus_set(g_focus_keep ? 1 : 2); input_sync(win.isKeyWindow, 0, g_text_box); }];
+        const char *pause_env = getenv("DM_PAUSE_ON_FOCUS_LOSS");
+        BOOL pause_on_focus_loss = !g_focus_keep && pause_env && !strcmp(pause_env, "1");
+        __block BOOL paused = NO;
+        void (^set_paused)(BOOL) = ^(BOOL on) {
+            if (!pause_on_focus_loss || paused == on) return;
+            paused = on;
+            if (on) {
+                dm_gfx_suspend(1);
+                guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 1);
+                dm_audio_pause(1);
+                [NSProcessInfo.processInfo endActivity:game_activity];
+                game_activity = nil;
+            } else {
+                game_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+                dm_gfx_suspend(0);
+                dm_audio_pause(0);
+                guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 0);
+            }
+            LOG("Mac focus pause: %s", on ? "paused" : "resumed");
+        };
+        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(0, win.miniaturized, g_text_box);
+            if (!win.miniaturized && !g_text_box && !g_focus_keep) { dm_focus_set(2); set_paused(YES); }
+        }];
+        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (!g_text_box) display_awake(1);
+            input_sync(1, win.miniaturized, g_text_box);
+            if (!win.miniaturized) set_paused(NO);
+            dm_focus_set(1);
+        }];
+        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(win.isKeyWindow, 1, g_text_box);
+            dm_focus_set(3);
+            if (pause_on_focus_loss) set_paused(YES);
+            else { dm_audio_suspend(1); dm_gfx_suspend(1); }
+        }];
+        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (pause_on_focus_loss) set_paused(!win.isKeyWindow);
+            else { dm_gfx_suspend(0); dm_audio_suspend(0); }
+            dm_focus_set(g_focus_keep || (pause_on_focus_loss && win.isKeyWindow) ? 1 : 2);
+            input_sync(win.isKeyWindow, 0, g_text_box);
+        }];
+        if (pause_on_focus_loss && !win.isKeyWindow) {
+            dm_focus_set(win.miniaturized ? 3 : 2);
+            set_paused(YES);
+        }
         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
         input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)

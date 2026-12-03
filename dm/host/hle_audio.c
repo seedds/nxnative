@@ -33,6 +33,7 @@ typedef struct {
     _Atomic uint32_t vol;              // SetAudioOutVolume gain as float bits (1.0 at open), applied to the samples as they are pulled
     aout_buf *q[QMAX]; _Atomic uint32_t q_head, q_tail;       // Pending: written by the game side, read by the output side
     _Atomic uint32_t q_played;         // Playback head; trails q_head by one while a guest block's tail is staged
+    _Atomic uint64_t played_bytes;     // PCM handed to the active consumer since open
     aout_buf *rel[RELMAX]; _Atomic uint32_t rel_head, rel_tail; // Released: written by the output side, read by the game side; q_head == rel_tail once release publication completes
     uint64_t pos;                      // Bytes already played of the current block
     uint8_t staged[STAGED_FRAMES * sizeof(int16_t) * 8]; // Up to 10 ms of PCM for at most eight channels
@@ -108,6 +109,7 @@ static void *event_notify(void *p) {
 // Copy PCM to the active consumer and return buffers once the host no longer needs their memory.
 static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
     int released = 0;
+    uint64_t requested = n;
     int16_t *s16 = (int16_t *)dst; uint64_t ns = n / 2;
     uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_relaxed);
     if (a->staged_pos < a->staged_size && atomic_load_explicit(&a->state, memory_order_acquire) == STATE_STARTED) {
@@ -150,6 +152,8 @@ static void pull_pcm(aout *a, uint8_t *dst, uint64_t n, int stage_tail) {
             a->pos = 0; released = 1;
         }
     }
+    if (requested != n)
+        atomic_fetch_add_explicit(&a->played_bytes, requested - n, memory_order_relaxed);
     uint32_t vb = atomic_load_explicit(&a->vol, memory_order_relaxed);
     if (vb != 0x3f800000u) {   // the output's volume (SetAudioOutVolume), as the audout session applies it to the PCM16 it plays; saturating
         float v; memcpy(&v, &vb, 4);
@@ -718,6 +722,7 @@ static Result au_open_at(void *g, void *ev, const char *name, const uint8_t *par
     a->allow_early_release = source == AU_GUEST_AUDIO_OUT;
     atomic_init(&a->state, STATE_STOPPED); atomic_init(&a->vol, 0x3f800000u);
     atomic_init(&a->q_head, 0); atomic_init(&a->q_tail, 0); atomic_init(&a->q_played, 0);
+    atomic_init(&a->played_bytes, 0);
     atomic_init(&a->rel_head, 0); atomic_init(&a->rel_tail, 0);
     atomic_init(&a->null_run, 0); atomic_init(&a->notify_run, 0);
     atomic_init(&a->notify_pending, 0); atomic_init(&a->notify_armed, 0);
@@ -856,6 +861,12 @@ HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "playback state", i
 // Pokémon Legends: Z-A (SDK 19): Wwise's sink wakeup thread (main+0x30faae8) asks after every release event and marks the sink starved at 0; the SDK's own version read the audout session the host never made
 HLE_FORCE("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", "buffers appended and not yet played to the end (the one playing included)", unsigned, h_au_BufCount, const void *g) {
     return queued_pcm_blocks(ao(g));
+}
+// The SDK looks up a service session that does not exist for host-owned outputs. Use the host
+// consumer's count, shared by CoreAudio and the silent sink, including staged PCM only as it plays.
+HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "played PCM sample frames", uint64_t, h_au_Played, const void *g) {
+    aout *a = ao(g);
+    return atomic_load_explicit(&a->played_bytes, memory_order_relaxed) / (sizeof(int16_t) * a->ch);
 }
 HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
 HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }

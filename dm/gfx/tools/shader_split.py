@@ -784,15 +784,15 @@ def glslc_shaders(d, label, need=True, skip=(), ranges=None, offsets=None):
             continue
         c = d.find(CTL_MAGIC, h, h + size) if 0x760 < size <= len(d) - h else -1
         if c < 0: continue
-        if d.find(CTL_MAGIC, c + 4, h + size) >= 0:
-            accept(h, size, glslc_program(d, h, size, label)); continue
         # The output's own section header says where its control section and code area are (glslc_section), and is read first. A control section can be followed by more than
         # its +0x20 length says: SDK 21's GLSLC (Trails in the Sky 2nd Chapter's main, 1.0.4: the compute shader at main+0x7774a8) puts its NVcp5.0 assembly listing there, 0x1be48
         # bytes from control +0x878, and the code area 0x180 bytes past its +0x20 length (section header +0x34), so the rule below took 0x180 bytes before the code area. SDK 4's
         # GLSLC (output version 0x20.4, Dark Souls Remastered: 44 of main's 72 outputs and the pixel shaders in its archives) writes control sections whose +0x20 is 12 bytes short of
-        # their length, the same mismatch the other way
+        # their length, the same mismatch the other way. Extra CTL magic in Team Ninja's GLSLC metadata does not add a GPU section.
         sec = glslc_section(d, h, size)
         if sec and len(sec) == 1 and (st := glslc_stage(*sec[0])) and not check(label, st, *sec[0]): accept(h, size, [(f'{label}#GLSLC@{h:#x}', st, *sec[0])]); continue
+        if (sec and len(sec) > 1) or d.find(CTL_MAGIC, c + 4, h + size) >= 0:
+            accept(h, size, glslc_program(d, h, size, label)); continue
         # Without a usable section header: the code area right after the control section's +0x20 length
         nctl, ncode = (struct.unpack_from('<I', d, c + 0x20)[0], struct.unpack_from('<I', d, c + 0x704)[0]) if c + 0x708 <= h + size else (0, 0)   # 0: a control section the output does not hold
         ctl, code = d[c:c + nctl], d[c + nctl:c + nctl + ncode]
@@ -5862,6 +5862,62 @@ def ppkg_shaders(path, label):
     return found
 
 
+KTGL_DATABIN = struct.pack('<4I', 1, 0x18, 1, 0)
+KTGL_TDPACK = b'tdpack\0\0'
+
+
+def ktgl_databin_shaders(path, label):
+    """Read indexed Team Ninja streams. Only tdpack members contain GLSLC outputs."""
+    from romfs import mmap
+
+    found = []
+    with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        start, length = field(data, '<2I', 0x10, label)
+        end = start + length
+        if start != 0x20 or end > len(data) or length < 16:
+            red(f'{label}: invalid databin index range')
+        count, map_offset, count_again = field(data, '<3I', start, label)
+        if not count or count != count_again or map_offset != 16 + count * 4 or map_offset > length:
+            red(f'{label}: invalid databin record table')
+        table_end = start + map_offset
+        # The base puts the payload after the index. The update pads it to a 64 KiB boundary.
+        aligned = (end + 0xffff) & ~0xffff
+        payload = aligned if aligned <= len(data) and not any(data[end:aligned]) else end
+        seen = set()
+        for i in range(1, count):   # record zero is the alias table
+            record, = field(data, '<I', start + 16 + i * 4, label)
+            where = f'{label}#{i}'
+            if not table_end <= record <= end - 16:
+                red(f'{where}: invalid databin record offset')
+            # An external path entry points 40 bytes past a descriptor with all-ones offset and size.
+            if record >= table_end + 40 and data[record - 40:record - 28] == b'\xff' * 12:
+                continue
+            offset, raw_size, stored_size = field(data, '<Q2I', record, where)
+            if not raw_size:
+                continue
+            at = payload + offset
+            if not stored_size or at + stored_size > len(data):
+                red(f'{where}: invalid databin member range')
+            member = (at, raw_size, stored_size)
+            if member in seen:
+                continue
+            seen.add(member)
+            if raw_size == stored_size:
+                if data[at:at + min(stored_size, 8)] != KTGL_TDPACK:
+                    continue
+                body = data[at:at + stored_size]
+            else:
+                probe = data[at:at + min(stored_size, 256)]
+                if zlib.decompressobj().decompress(probe, 8) != KTGL_TDPACK:
+                    continue
+                z = zlib.decompressobj()
+                body = z.decompress(data[at:at + stored_size], raw_size + 1)
+                if not z.eof or z.unused_data or len(body) != raw_size:
+                    red(f'{where}: invalid tdpack inflated size')
+            found.extend(glslc_shaders(body, where))
+    return found
+
+
 def scan_file_in(args):
     import idcl, kpka
     path, rel = args[:2]
@@ -5958,6 +6014,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == VU_APF:   # a Vector Unit APF package (apf_shaders): every entry decoded and scanned, without reading the package whole
         apf_shaders(path, rel, found)
+        return rel, uniq_keys(found), var_pairs(found), trees
+    if head == KTGL_DATABIN and rel.rsplit('/', 1)[-1] in ('databin', 'patchbin'):
+        found = ktgl_databin_shaders(path, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
     if head[:8] in (IDRK, PDRK):
         idrk_shaders(path, '/' + rel, found)

@@ -518,6 +518,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` inflates a `.gz` file in that form (`gust_gz`: every chunk must be one whole zlib stream and the zero length must end the file, so another format is left alone) and scans it as a loose file. Atelier Ryza DX: 921 → 1,049 shaders, every key of the opening, title, story and field runs.
 - **Found on:** [Atelier Ryza: Ever Darkness & the Secret Hideout DX](../../dm/games/0100199023B2E000/README.md) (Gust's engine on KTGL): 156 of its 4,112 `.gz` files are chunked zlib.
 
+### Team Ninja's indexed databin archives
+
+- **Symptom:** the shader split finds only 13 shaders in `main`. The Mac window draws black during boot and the host reports `[RED] shader … is not in the shader map`.
+- **Cause:** the game also reads GLSLC outputs from zlib-compressed `tdpack` members in the indexed RomFS `databin` archive. Some contain extra control magic in the output's metadata, so counting control signatures hides valid single-stage shaders.
+- **Fix:** the splitter reads the base and update archive indexes, accounts for the update's payload alignment, and inflates only members with the shader container header. GLSLC uses the GPU section table before falling back to signatures.
+- **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md). The base archive in 1.0.4 contributes 1,283 distinct stages. The update archive contributes zero.
+
 ### Team Ninja's sized chunked zlib `.ZL_` files
 
 - **Symptom:** `[RED] shader … is not in the shader map` for a handful of keys (4 in the first level) that appear only once a level loads, after a clean title screen and menus; players reported some levels' floors drawing wrong.

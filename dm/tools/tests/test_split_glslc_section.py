@@ -8,6 +8,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zlib
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]
@@ -45,6 +46,33 @@ def output(own, code_off, ncode=0x200, header=True):
 
 
 class GlslcSectionTest(unittest.TestCase):
+    def test_databin_with_extra_control_magic(self):
+        shader = bytearray(output(0x880, 0x880))
+        shader[0x240:0x244] = ss.CTL_MAGIC  # extra magic outside the GPU section
+        tdpack = ss.KTGL_TDPACK + shader
+        junk = zlib.compress(b'not a shader' * 20)
+        stored = zlib.compress(tdpack)
+        count, index_end, first_record = 4, 0xb0, 0x70
+        index = bytearray(index_end)
+        index[:16] = ss.KTGL_DATABIN
+        struct.pack_into('<2I', index, 0x10, 0x20, index_end - 0x20)
+        struct.pack_into('<3I', index, 0x20, count, 16 + count * 4, count)
+        # Two indices refer to the same shader member. Record zero is the alias table.
+        struct.pack_into('<4I', index, 0x30, 0x50, first_record, first_record, first_record + 0x20)
+        struct.pack_into('<Q2I', index, first_record, 0, len(tdpack), len(stored))
+        with tempfile.TemporaryDirectory() as temp:
+            for archive, alignment in [('databin', index_end), ('patchbin', 0x10000)]:
+                with self.subTest(archive=archive):
+                    path = Path(temp) / archive
+                    junk_at = len(stored) if archive == 'databin' else 0x10000
+                    struct.pack_into('<Q2I', index, first_record + 0x20, junk_at, 240, len(junk))
+                    path.write_bytes(index + bytes(alignment - index_end) + stored + bytes(junk_at - len(stored)) + junk)
+                    _, keys, pairs, _ = ss.scan_file_in((str(path), archive))
+                    (key, (source, stage, _, code)), = keys.items()
+                    self.assertEqual(source, f'/{archive}#1#GLSLC@0x8')
+                    self.assertEqual((stage, code), ('cs', shader[SEC + 0x880:]))
+                    self.assertEqual(pairs, set())
+
     def test_unreal_pak_member_can_be_a_whole_glslc_output(self):
         shader = output(0x880, 0x880)
         out = []

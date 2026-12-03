@@ -254,6 +254,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Found on:** [Devil May Cry 3 Special Edition 1.0.1](../../dm/games/01007B600D5BC000/README.md), SDK 8.2.0. The movie teardown calls Stop, Flush, then Close.
 - **Check:** `t_audio_spsc` verifies the return value, release order and signal, staged PCM, and the playback state. The Mac build reaches the title menu with the fix.
 
+### AudioOut played samples come from the host output
+
+- **Symptom:** `nn::audio::GetAudioOutPlayedSampleCount` reads a null pointer during an opening movie.
+- **Cause:** the SDK looks up the AudioOut in its service-session table. The host opened the output, so the SDK table has no entry for it. NINJA GAIDEN Σ 1.0.4 calls the getter at `main+0x9250e4`. SDK 10.9.0 dereferences the empty lookup result at `sdk+0x56c44`.
+- **Fix:** implement the getter on the host output. CoreAudio and the silent sink share a count of PCM bytes supplied to playback. The getter converts the count to sample frames using the source channel count. Staged tails count as the consumer plays them. Underrun padding and discarded buffers contribute zero.
+- **Found on:** [NINJA GAIDEN Σ](../../dm/games/0100E2F014F46000/README.md).
+- **Check:** `t_audio_spsc` covers underruns, partial playback, staged tails and discarded PCM. The Mac development host passed the opening movie and reached the first chapter.
+
 ### RemoteIO's default I/O buffer duration
 
 - **Symptom:** crackling on iOS only.

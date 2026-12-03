@@ -286,7 +286,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target` or `fps_max` or
 | [Pokémon Friends](010008C01E742000/README.md) | `010008C01E742000` | 1.1.5 | 19.3.11 | Unity 2022.3.62f1 IL2CPP, FMOD | NVN | — |
 | [Pokémon LeafGreen Version](010034D02340E000/README.md) | `010034D02340E000` | 1.0.0 | 20.5.19 | Game Boy Advance emulator | NVN | — |
 | [Pokémon Legends: Arceus](01001F5010DFA000/README.md) | `01001F5010DFA000` | 1.1.1 | 11.4.0 | Game Freak's engine (between Sword's and Trinity) | NVN | — |
-| [Pokémon Legends: Z-A](0100F43008C44000/README.md) | `0100F43008C44000` | 2.0.2 | 19.3.11 | Game Freak's Trinity engine | NVN | — |
+| [Pokémon Legends: Z-A](0100F43008C44000/README.md) | `0100F43008C44000` | 2.0.2 | 19.3.11 | Game Freak's Trinity engine | NVN | <!-- frame-rate-note --> [60 fps mode](0100F43008C44000/README.md#frame-rate) |
 | [Pokémon: Let's Go, Eevee!](0100187003A36000/README.md) | `0100187003A36000` | 1.0.2 | 5.4.151 | Game Freak's engine | NVN | <!-- frame-rate-note --> [60 fps target on matching builds](0100187003A36000/README.md#frame-rate) |
 | [Pokémon: Let's Go, Pikachu!](010003F003A34000/README.md) | `010003F003A34000` | 1.0.2 (provisional Mac profile) | 5.4.151 | Game Freak's engine | NVN | <!-- frame-rate-note --> [60 fps target on matching builds](010003F003A34000/README.md#frame-rate) |
 | [Pokémon Pokopia](0400A3A01EE4C000/README.md) | `0400A3A01EE4C000` | v655360 (Switch 2) | 20.5.25 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |

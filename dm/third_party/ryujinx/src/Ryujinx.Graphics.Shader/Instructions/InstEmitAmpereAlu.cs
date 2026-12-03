@@ -96,6 +96,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
             x(0x203, InstName.P2r, AP2r, N);
             x(0x81c, InstName.Psetp, APlop3, N, writesRd: false);
             x(0x89c, InstName.Psetp, APlop3, N, uniform: true, writesRd: false);
+            x(0x21f, InstName.Psetp, APlop3Sign, N, writesRd: false);
             x(0x80d, InstName.Isetp, AGuardCull, N, writesRd: false);
             x(0x806, InstName.Vote, AVote, N);
             x(0x886, InstName.Vote, AVote, N);
@@ -2044,6 +2045,37 @@ namespace Ryujinx.Graphics.Shader.Instructions
             Operand r1 = APredLut(context, a, b, c, lut1);
             ASetPred(context, x.Bits(81, 84), r0, u);
             ASetPred(context, x.Bits(84, 87), r1, u);
+        }
+
+        // PLOP3.LUT Pd0, PT, Ra.SIGN, Rb.SIGN, Rc.SIGN, lut0 (72..79), 0x0 (opcode 0x21f): PLOP3 on the sign bits
+        // of three general registers, a (24..31), b (32..39), c (64..71), writing Pd0 (81..83). ptxas emits it for
+        // add.sat.s32 / sub.sat.s32 overflow detection. Mesa NAK has no encoding for this form, and every observed
+        // Orin encoding has Pd1 = PT (84..86 = 7) and bits 16..23, 40..63, 80, 87..90 zero; reject other values
+        // rather than guessing unverified modifier or second-LUT fields.
+        public static void APlop3Sign(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+
+            if (x.Bits(16, 24) != 0 || x.Bits(40, 64) != 0 || x.Bit(80)
+                || x.Bits(84, 87) != RegisterConsts.PredicateTrueIndex || x.Bits(87, 91) != 0)
+            {
+                throw AFail(context, $"PLOP3.SIGN with fields 16..23 = 0x{x.Bits(16, 24):x}, 40..63 = 0x{x.Bits(40, 64):x}, 80 = {(x.Bit(80) ? 1 : 0)}, pd1 = {x.Bits(84, 87)}, 87..90 = 0x{x.Bits(87, 91):x}");
+            }
+
+            int pd0 = x.Bits(81, 84);
+
+            if (pd0 == RegisterConsts.PredicateTrueIndex)
+            {
+                return;
+            }
+
+            (ASrc ra, ASrc rb, ASrc rc) = AAluSrcs(context, x, neg: false, abs: false);
+
+            Operand a = context.ICompareLess(AGet(context, ra), Const(0));
+            Operand b = context.ICompareLess(AGet(context, rb), Const(0));
+            Operand c = context.ICompareLess(AGet(context, rc), Const(0));
+
+            ASetPred(context, pd0, APredLut(context, a, b, c, x.Bits(72, 80)));
         }
 
         // A three-input boolean function by its truth table (bit (a << 2 | b << 1 | c) ... as LOP3: a = 0xf0, b = 0xcc, c = 0xaa)

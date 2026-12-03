@@ -49,7 +49,6 @@ KNOWN = {
     'hmin2_nan': 'HMNMX2.NAN is not implemented', 'bmin2': 'HMNMX2.BF16_V2 is not implemented', 'bmax2_nan': '(as bmin2)',
     'bfma2': 'HFMA2.BF16_V2 is not implemented', 'hmma_16816_bf16': 'HMMA .BF16 is not implemented', 'hmma_1688_tf32': 'HMMA .TF32 is not implemented',
     'imma_16832_s8': 'IMMA is not implemented',
-    'iadd_sat': 'PLOP3 with .SIGN register sources (0x21f) is not implemented', 'isub_sat': '(as iadd_sat)',
     # the program calls a routine of the CUDA driver's own (CALL.ABS to a relocation the JIT resolves at load), which a game's shader never does
     'frcp_rn': 'not testable: CALL.ABS into the CUDA driver', 'fsqrt_rn': '(as frcp_rn)',
 }
@@ -98,6 +97,7 @@ def load_fixture():
     doc['ops'].extend(mufu_tanh_cases(doc['ops']))
     doc['ops'].extend(prmt_cases(doc['ops']))
     doc['ops'].extend(i2i_cases(doc['ops']))
+    doc['ops'].extend(plop3_sign_cases(doc['ops']))
     return doc
 
 
@@ -768,6 +768,67 @@ def i2i_cases(ops):
 
     # Form 6 (uniform register) across all 21 edge inputs.
     yield case('s16_ureg', build_unmasked(3, ureg=True), [[clamp_s32(r[0], -32768, 32767)] for r in rows])
+
+
+def plop3_sign_cases(ops):
+    """Exercise PLOP3.LUT on register sign bits (0x21f) across all 8 sign triples, edge LUTs (0x00, 0xff,
+    multi-term 0x96/0xe8), RZ source, and PT destination (no-op)."""
+    template = next(op for op in ops if op['name'] == 'iadd_sat')
+    # Inputs (R0, R5) whose sum R6 = R0 + R5 covers all 8 (R0.SIGN, R5.SIGN, R6.SIGN) triples plus boundary values.
+    rows = [
+        [0x00000000, 0x00000000],   # (0, 0, 0)
+        [0x00000000, 0x00000001],   # (0, 0, 0)
+        [0x7fffffff, 0x00000000],   # (0, 0, 0)
+        [0x7fffffff, 0x00000001],   # (0, 0, 1)
+        [0x00000001, 0xffffffff],   # (0, 1, 0)
+        [0x00000000, 0xffffffff],   # (0, 1, 1)
+        [0xffffffff, 0x00000001],   # (1, 0, 0)
+        [0xffffffff, 0x00000000],   # (1, 0, 1)
+        [0x80000000, 0x00000000],   # (1, 0, 1)
+        [0x80000000, 0xffffffff],   # (1, 1, 0)
+        [0x80000000, 0x80000000],   # (1, 1, 0)
+        [0xffffffff, 0xffffffff],   # (1, 1, 1)
+    ]
+
+    def eval_lut(lut, sa, sb, sc):
+        return bool((lut >> ((sa << 2) | (sb << 1) | sc)) & 1)
+
+    def expected_word(r0, r5, lut0, lut1, *, rb_rz=False, second_pt=False):
+        r6 = (r0 + r5) & 0xffffffff
+        sa, sb, sc = r0 >> 31, (0 if rb_rz else r5 >> 31), r6 >> 31
+        p0 = eval_lut(lut0, sa, sb, sc)
+        p1 = False if second_pt else eval_lut(lut1, sa, sb, sc)
+        out = 0x7fffffff if p0 else r6
+        return 0x80000000 if p1 else out
+
+    def patch_plop3(lut0, lut1, *, rb_rz=False, second_pt=False):
+        out = bytearray()
+        seen = 0
+        for lo, hi in struct.iter_unpack('<QQ', template['program']):
+            if lo & 0xfff == 0x21f:
+                lut = lut0 if seen == 0 else lut1
+                if rb_rz:
+                    lo = (lo & ~(0xff << 32)) | (255 << 32)
+                hi = (hi & ~(0xff << 8)) | (lut << 8)
+                if seen == 1 and second_pt:
+                    hi = (hi & ~(7 << 17)) | (7 << 17)
+                seen += 1
+            out += struct.pack('<QQ', lo, hi)
+        if seen != 2:
+            raise ValueError(f'expected two 0x21f instructions in iadd_sat, got {seen}')
+        return bytes(out)
+
+    def case(suffix, lut0, lut1, *, rb_rz=False, second_pt=False):
+        return dict(template, name='plop3_sign_' + suffix, program=patch_plop3(lut0, lut1, rb_rz=rb_rz, second_pt=second_pt),
+                    cases=len(rows), rows_in=rows,
+                    rows_gpu=[[expected_word(r0, r5, lut0, lut1, rb_rz=rb_rz, second_pt=second_pt)] for r0, r5 in rows],
+                    exact_bits=True, derived_from=template['name'], oracle='synthetic PLOP3.SIGN contract')
+
+    yield case('lut_96_e8', 0x96, 0xe8)
+    yield case('lut_ff_00', 0xff, 0x00)
+    yield case('lut_00_ff', 0x00, 0xff)
+    yield case('rz_src', 0x96, 0x00, rb_rz=True)
+    yield case('pd0_pt', 0x96, 0xff, second_pt=True)
 
 
 def chain_rewrites():

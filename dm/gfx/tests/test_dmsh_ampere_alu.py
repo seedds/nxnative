@@ -546,6 +546,38 @@ class I2iSat(Alu):
         self.assertEqual(m[-1] if m else None, '4294967168u')
 
 
+class Plop3Sign(Alu):
+    """PLOP3.LUT on register sign bits (0x21f): rejects non-register forms and unverified modifier, Pd1, and lut1 fields."""
+    # PLOP3.LUT P0, PT, R19.SIGN, R20.SIGN, R21.SIGN, 0x2, 0x0
+    BASE_HI = 0x000fe20000700215
+    BASE_LO = 0x000000141300721f
+    SEL_P0 = CarriesAndModifiers.SEL_P0
+
+    def test_unverified_fields_are_rejected(self):
+        cases = (
+            ('bits_16_23', (self.BASE_HI, self.BASE_LO | (0x40 << 16))),
+            ('bit_40', (self.BASE_HI, self.BASE_LO | (1 << 40))),
+            ('bit_63', (self.BASE_HI, self.BASE_LO | (1 << 63))),
+            ('bit_80', (self.BASE_HI | (1 << 16), self.BASE_LO)),
+            ('pd1_p1', ((self.BASE_HI & ~(7 << 20)) | (1 << 20), self.BASE_LO)),
+            ('bits_87_90', (self.BASE_HI | (1 << 23), self.BASE_LO)),
+            ('pd0_pt_with_lut1', (self.BASE_HI | (7 << 17), self.BASE_LO | (0x02 << 16))),
+        )
+        for name, op in cases:
+            with self.subTest(case=name):
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept(op, self.SEL_P0, srcs=(19, 20, 21))
+                self.assertIn('PLOP3.SIGN with fields', str(ctx.exception))
+
+    def test_non_register_forms_are_rejected(self):
+        for form in (0, 2, 3, 4, 5, 6, 7):
+            with self.subTest(form=form):
+                lo = (self.BASE_LO & ~(7 << 9)) | (form << 9)
+                with self.assertRaises(AssertionError) as ctx:
+                    self.kept((self.BASE_HI, lo), self.SEL_P0, srcs=(19, 20, 21))
+                self.assertIn('is not implemented', str(ctx.exception))
+
+
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
     (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ

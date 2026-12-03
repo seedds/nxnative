@@ -14,7 +14,7 @@ Original Switch release with updates 1.0.2 (`v131072`, main `a1efe1b6…`) and 1
 
 The profile targets 60 fps. The game normally asks NVN to present every two refreshes, and its update clock advances by the same two ticks. Forcing one refresh only at NVN doubled game speed. Lowering the game's own minimum gave 60 fps at normal speed on the test Mac, but the native controller kept advancing one tick under injected present delays because it measured CPU time before present.
 
-The game's interval controller now takes the [host's frame step](../../../docs/reference/frame-rate.md#a-fixed-frame-step-plays-in-slow-motion-on-a-slow-mac) and applies it through its existing interval store. The same value reaches the game's update clock, including when the host falls back to longer intervals. `DM_FPS_TARGET=0` selects the game's original controller. The rewrite finds the same function in 1.0.0 and 1.0.2 without a build ID or fixed module offset. Builds without a match keep the original pacing. The 1.0.4 profile keeps `fps_target 60`; its frame-step match and frame rate are not yet verified.
+The game's interval controller now takes the [host's frame step](../../../docs/reference/frame-rate.md#a-fixed-frame-step-plays-in-slow-motion-on-a-slow-mac) and applies it through its existing interval store. The same value reaches the game's update clock, including when the host falls back to longer intervals. `DM_FPS_TARGET=0` selects the game's original controller. The rewrite finds the same function in 1.0.0 and 1.0.2 without a build ID or fixed module offset. Builds without a match keep the original pacing. The 1.0.4 profile keeps `fps_target 60`; its frame-step function does not match the patch, and three 300-frame island samples ran at 30.0 fps (frame time p50 34.70 ms, every interval two refreshes). A new match is needed for 60.
 
 On the M4 Pro, version 1.0.2 held 59.7 fps over ten settled seconds on the island tutorial, up from 30.0 fps at the stock cap. Median on-screen intervals went from 33.33 to 16.67 ms. The signed Mac app advanced 30.00 s of game time in 30.00 s of wall time over 1,800 settled frames. An injected 25 ms delay before each present brought the output to 30.0 fps and the update clock took two ticks per frame, keeping pace with wall time. The 1.0.0 match was verified offline.
 
@@ -28,7 +28,7 @@ The initial port rendered the first-run clock and region screens and the interac
 
 The ad-hoc-signed Mac app passed signature verification, loaded its bundled shader library and M4 Pro pipeline archive, and reached the island in the same setup route. The app logged an initial audio underrun burst during concurrent IPA packing. The next three 2,000-callback samples recorded zero underruns, including on the island.
 
-On the M4, the rebuilt 1.0.0 app (current 14,469-shader map) with the existing 1.0.0 save renders LSTR-512's saved face paint and the re-saved food and cloth items; its save writes `UgcFacePaint000.ugctex.zs` as 4303 bytes. The 1.0.4 app built from the base and the 1.0.4 update boots with a fresh save; loading the existing 1.0.0 save crashes in the 1.0.4 update's save migration (open).
+On the M4, the rebuilt 1.0.0 app (current 14,469-shader map) with the existing 1.0.0 save renders LSTR-512's saved face paint and the re-saved food and cloth items; its save writes `UgcFacePaint000.ugctex.zs` as 4303 bytes. The 1.0.4 app built from the base and the 1.0.4 update loads a native 1.0.4 save (the pre-work backup) through the island and resident screens; re-saving LSTR-512's face paint in that app wrote `UgcFacePaint000.ugctex.zs` as 4303 bytes (was 28) and the 3D Mii shows it. A save written by the 1.0.0 app crashes in the 1.0.4 update's save migration (open).
 
 J confirms a selection on the Mac keyboard and K goes back. WASD moves the cursor and Shift with the arrow keys moves the camera, equivalent to the controller's left and right sticks.
 
@@ -47,5 +47,5 @@ The unsigned IPA targets arm64 devices running iOS 26.0 or later. It includes th
 
 ## Open
 
-- The 1.0.4 update's save migration from a 1.0.0 save crashes on load; the 1.0.4 app boots with a fresh save. The 1.0.4 frame rate and iOS build remain to be verified.
+- The 1.0.4 update's save migration from a save written by the 1.0.0 app crashes on load; a native 1.0.4 save loads. The 1.0.4 frame-step match (30 fps today) and iOS build remain open.
 - Standalone 1.0.0 startup, Mii creation and later gameplay, and iOS device validation remain open.

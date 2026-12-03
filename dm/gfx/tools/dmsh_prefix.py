@@ -14,8 +14,12 @@ declares, per pipeline, with no pair table. On the M2, Ocarina of Time's hot pai
 Producers are made through the Metal compile (dmsh_mtlcache.Cache rewrite), so that every vertex function compiled, the side libraries made from a vertex shader too
 (pulling, shadow input, geometry reader, domain), gets the variants: a variant left unwritten would read 0, not fail. Mesh functions are left out (Metal counts a mesh's
 declared outputs against its 32 KB): pixel shaders a mesh stage feeds keep their float4 inputs (dmsh_build.py mesh_fed), and a geometry mesh (dmsh_mesh.py) keeps only the
-variants its vertex shader's pixel shaders declare (restrict)."""
-import re
+variants its vertex shader's pixel shaders declare (restrict).
+
+DMSH_PREFIX=0 (PREFIX, in dmsh_build.CODE_FP) turns it off: producer and consumer return their source as it is, so no variant is written or read (restrict then finds none)."""
+import os, re
+
+PREFIX = os.environ.get('DMSH_PREFIX', '1') != '0'
 
 SUFFIX = {1: 'x', 2: 'xy', 3: 'xyz'}
 WIDTH = {s: w for w, s in SUFFIX.items()}
@@ -57,7 +61,7 @@ def _bodies(src, kind, ret):
 def producer(src):
     """Every vertex function's output struct with the x, xy and xyz variants of each float4 user(locnN) output, written from it before each return. Idempotent; a source
     without vertex functions, or with mesh functions (dmsh_mesh.py's geometry mesh holds its vertex shader as a namespace of it), is returned as it is."""
-    if 'vertex ' not in src or '[[mesh]]' in src or 'metal::mesh<' in src: return src
+    if not PREFIX or 'vertex ' not in src or '[[mesh]]' in src or 'metal::mesh<' in src: return src
     rets = set(re.findall(r'\bvertex\s+(\w+)\s+\w+\s*\(', src)) - {'void'}
     for ret in sorted(rets):
         st = next((m for m in _STRUCT.finditer(src) if m.group(1) == ret), None)
@@ -98,7 +102,7 @@ def reads(src, name):
 def consumer(src):
     """A pixel shader's float4 user(locnN) inputs (main0_in) declared as the prefix covering its reads: floatW at user(locnN_<x|xy|xyz>). Inputs read at w, or used other than
     through a swizzle, stay float4; so do inputs it never reads (the linker drops their outputs already). → (source, {location: width} of the narrowed inputs)"""
-    st = re.search(r'\bstruct main0_in\s*\n?\{\n(.*?)\n\};', src, re.S)
+    st = re.search(r'\bstruct main0_in\s*\n?\{\n(.*?)\n\};', src, re.S) if PREFIX else None
     if not st: return src, {}
     body, done = st.group(1), {}
     head, rest = src[:st.start()], src[st.end():]

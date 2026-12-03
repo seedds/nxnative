@@ -95,6 +95,19 @@ class Producer(unittest.TestCase):
         s = px.producer(VS)
         self.assertEqual(px.producer(s), s)
 
+    def test_switch_off_gives_the_input(self):   # DMSH_PREFIX=0
+        self.assertNotEqual(px.producer(VS), VS)
+        self.assertNotEqual(px.consumer(FS)[0], FS)
+        old = px.PREFIX
+        try:
+            px.PREFIX = False
+            self.assertEqual(px.producer(VS), VS)
+            self.assertEqual(px.consumer(FS), (FS, {}))
+        finally: px.PREFIX = old
+
+    def test_switch_enters_the_key(self):
+        self.assertIn("b'\\0prefix\\0' + str(int(dmsh_prefix.PREFIX)).encode()", (Path(__file__).resolve().parents[1] / 'tools' / 'dmsh_build.py').read_text())
+
     def test_mesh_and_fragment_sources_unchanged(self):
         self.assertEqual(px.producer(FS), FS)
         mesh = VS + '\n[[mesh]] void m(int x) {}\n'

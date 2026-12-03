@@ -693,7 +693,8 @@ CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_ch
                          + b'\0' + inspect.getsource(dmsh_fetch.screen_varyings).encode()
                          + b'\0abi\0' + repr(sorted(abi.VALUES.items())).encode()
                          + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()
-                         + b'\0trunc_conv\0' + str(int(dmsh_rewrite.TRUNC_CONV)).encode()).hexdigest()   # DMSH_TRUNC_CONV=0: trunc_conversion off
+                         + b'\0trunc_conv\0' + str(int(dmsh_rewrite.TRUNC_CONV)).encode()   # DMSH_TRUNC_CONV=0: trunc_conversion off
+                         + b'\0prefix\0' + str(int(dmsh_prefix.PREFIX)).encode()).hexdigest()   # DMSH_PREFIX=0: prefix varyings off
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.

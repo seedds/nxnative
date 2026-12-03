@@ -185,7 +185,7 @@ class PackReuse(unittest.TestCase):
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher',
             'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
-            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/SaveSyncReport.swift': b'report',
+            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
@@ -321,8 +321,8 @@ class PackReuse(unittest.TestCase):
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
                  'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'pso/gpu-prewarm-00.mtl4a', 'pso/gpu-prewarm-00.keys', 'pso/prewarm.tsv', 'env.txt', 'icon.jpg', 'source/launcher.c',
-                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
-                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m']   # the cloud-save code the launcher links (its send after the host exits)
+                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m', 'host/hle_account_users.c', 'host/account_users.h']   # the cloud-save and local-account code the launcher links
         names += ['profile/' + n for n in pack_app.TABLES]
         for name in names:
             with self.subTest(name=name):
@@ -388,7 +388,7 @@ class PackReuse(unittest.TestCase):
         events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
         self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
-            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
+            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -982,6 +982,57 @@ class App(unittest.TestCase):
             r = run(pack('Rebuilt', listed))
             self.assertEqual((r['DM_FPS_TARGET'], r['DM_LANG']), ('60', 'ja'))   # falls back to the new build's tested default; the other saved choices still hold
             self.assertIn('saved choice DM_FPS_TARGET=30 ignored', (self.tmp / f'home/Library/Logs/nxnative/{TID}.log').read_text())
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_local_users_and_per_user_post_exit_sync(self):
+        """Mac launcher reads account.user from app preferences, validates against <DM_SAVE>.users, respects DM_USER and DM_SAVE overrides,
+        keeps DM_SAVE on the title's save root (so pso_user.tsv stays shared), and uploads user N's save_userN to save_userN.dmsync on exit."""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'
+        app = self.tmp / 'Users.app'; shutil.rmtree(app, ignore_errors=True)
+        args = argparse.Namespace(**{**vars(self.args), 'out': str(app), 'bundle_id': domain})
+        with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(args)
+        home = self.tmp / 'home-users'; sup = home / f'Library/Application Support/nxnative/{TID}'
+        cloud = self.tmp / 'cloud-users'; custom_save = self.tmp / 'custom-save/save'
+        (sup / 'save').mkdir(parents=True, exist_ok=True)
+        (sup / 'save_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'save/p1.bin').write_bytes(b'user1-data')
+        (sup / 'save_user2/p2.bin').write_bytes(b'user2-data')
+        (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
+        custom_save.mkdir(parents=True, exist_ok=True)
+        (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
+
+        def run(**extra):
+            env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 7, p.stderr)
+            return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
+
+        try:
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '2'], check=True)
+            subprocess.run(['defaults', 'write', domain, 'cloudSaves.folder', '-string', str(cloud)], check=True)
+            r = run()
+            self.assertEqual(r.get('DM_USER'), '2')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'save'))
+            self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
+            self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
+            self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
+            r = run(DM_USER='1')
+            self.assertEqual(r.get('DM_USER'), '1')
+            self.assertTrue((cloud / TID / 'save.dmsync').is_file())
+            # Unregistered saved slot (3) or invalid slot (9) falls back to User 1 (DM_USER unset)
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '3'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
+            # DM_SAVE override reads its own <DM_SAVE>.users registry (where slot 3 IS registered)
+            r = run(DM_SAVE=str(custom_save), DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(custom_save))
+            self.assertEqual(r.get('DM_USER'), '3')
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '9'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)

@@ -1379,6 +1379,144 @@ int main(int argc, char **argv) {
         }
         unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_CONTROL_NACP");
     }
+    printf("(23) per-user cloud sync: user 1 (save.dmsync + device) and user 2 (save_user2.dmsync) stay isolated\n");
+    {
+        char uroot[1024], devA[1200], devB[1200], ucloud[1200], cf1[1200], cf2[1200], f1[1200], f2[1200], fd[1200], bdir[1200], rep[1024];
+        const uint64_t uid1[2] = {DM_UID0, DM_UID1};
+        const uint64_t uid2[2] = {DM_UID0 + 1, DM_UID1};
+        snprintf(uroot, sizeof uroot, "%s/per_user", root);
+        snprintf(devA, sizeof devA, "%s/devA/save", uroot);
+        snprintf(devB, sizeof devB, "%s/devB/save", uroot);
+        snprintf(ucloud, sizeof ucloud, "%s/cloud", uroot);
+        snprintf(cf1, sizeof cf1, "%s/%s/save.dmsync", ucloud, DM_GAME_ID);
+        snprintf(cf2, sizeof cf2, "%s/%s/save_user2.dmsync", ucloud, DM_GAME_ID);
+        mkd(devA); mkd(devB); mkd(ucloud);
+        setenv("DM_SAVE", devA, 1);
+        CHECK(dm_account_add_user("Alice") == 1, "per-user: register user 2 on device A");
+        setenv("DM_SAVE", devB, 1);
+        CHECK(dm_account_add_user("Alice") == 1, "per-user: register user 2 on device B");
+
+        // Device A writes user 1 + device save AND user 2 in one session, flushes both to distinct cloud archives
+        fflush(stdout); fflush(stderr);
+        pid_t p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", devA, 1); setenv("DM_SAVE_SYNC", ucloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_USER");
+            if (h_fs_MountDeviceSave("CommonSave") != RES_OK || h_fs_MountSave("u1", uid1) != RES_OK || h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("CommonSave:/dev.txt", "shared-dev") || stage_ver("u1:/slot.txt", "user1-v1") || stage_ver("u2:/slot.txt", "user2-v1")) _exit(2);
+            if (h_fs_Commit("CommonSave") != RES_OK || h_fs_Commit("u1") != RES_OK || h_fs_Commit("u2") != RES_OK) _exit(3);
+            if (save_sync_flush(10000) != 1) _exit(4);
+            _exit(0);
+        }
+        int st = 0; waitpid(p, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && !access(cf1, F_OK) && !access(cf2, F_OK),
+              "per-user: user 1 -> save.dmsync and user 2 -> save_user2.dmsync in the same cloud folder");
+
+        // Verify save_user2.dmsync contains user2-v1 and NO save_device/
+        {
+            char unpack[1200]; ss_meta m2;
+            snprintf(unpack, sizeof unpack, "%s/unpack2", uroot);
+            CHECK(ss_read(cf2, unpack, &m2) == SS_READ_OK && m2.files == 1, "per-user: save_user2.dmsync verifies cleanly");
+            snprintf(f2, sizeof f2, "%s/save/slot.txt", unpack);
+            snprintf(fd, sizeof fd, "%s/save_device", unpack);
+            CHECK(same(f2, "user2-v1") && access(fd, F_OK) == -1, "per-user: save_user2.dmsync holds user 2 save only, no save_device");
+        }
+
+        // Device B starts as DM_USER=2: pulls user2-v1 into save_user2 without touching user 1 or save_device
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", devB, 1); setenv("DM_SAVE_SYNC", ucloud, 1); setenv("DM_USER", "2", 1); setenv("DM_SAVE_SYNC_CHOICE", "ask", 1);
+            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        snprintf(f1, sizeof f1, "%s/slot.txt", devB);
+        snprintf(f2, sizeof f2, "%s_user2/slot.txt", devB);
+        snprintf(fd, sizeof fd, "%s_device/dev.txt", devB);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(f2, "user2-v1") && access(f1, F_OK) == -1 && access(fd, F_OK) == -1,
+              "per-user: device B pulls user 2 without pulling user 1 or save_device");
+
+        // Conflict on user 2 only: Device A updates user 2 to A2, Device B updates user 2 offline to B2
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            setenv("DM_SAVE", devA, 1); setenv("DM_SAVE_SYNC", ucloud, 1); setenv("DM_USER", "2", 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("u2:/slot.txt", "user2-A2") || h_fs_Commit("u2") != RES_OK) _exit(2);
+            if (save_sync_flush(10000) != 1) _exit(3);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0, "per-user: device A uploads user2-A2");
+
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            setenv("DM_SAVE", devB, 1); unsetenv("DM_SAVE_SYNC"); setenv("DM_USER", "2", 1);
+            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("u2:/slot.txt", "user2-B2") || h_fs_Commit("u2") != RES_OK) _exit(2);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(f2, "user2-B2"), "per-user: device B saves user2-B2 offline");
+
+        // save_sync_report_user detects user 2 conflict while user 1 shows no conflict
+        char devB_u2[1200];
+        snprintf(devB_u2, sizeof devB_u2, "%s_user2", devB);
+        CHECK(!save_sync_report_user(devB_u2, DM_GAME_ID, ucloud, 1, 2000, rep, sizeof rep) && strstr(rep, "conflict=1"),
+              "per-user: save_sync_report_user detects conflict on user 2");
+        char chash[SS_HASH + 1] = "";
+        const char *cp = strstr(rep, "chash=");
+        if (cp) { memcpy(chash, cp + 6, SS_HASH); chash[SS_HASH] = 0; }
+        CHECK(strlen(chash) == SS_HASH, "per-user: report provides cloud hash for user 2");
+        CHECK(!save_sync_report_user(devB, DM_GAME_ID, ucloud, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"),
+              "per-user: user 1 report is independent of user 2 conflict");
+
+        // Resolve user 2 conflict choosing local:chash while ALSO mounting shared device save (slot 0) in the same process:
+        // slot 0 must NOT apply user 2's DM_SAVE_SYNC_CHOICE hash; slot 1 pushes user2-B2 via save_sync_after_exit_user
+        char choice_env[64]; snprintf(choice_env, sizeof choice_env, "local:%s", chash);
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            t_game_imports = dual_save_imports;
+            setenv("DM_SAVE", devB, 1); setenv("DM_SAVE_SYNC", ucloud, 1); setenv("DM_USER", "2", 1); setenv("DM_SAVE_SYNC_CHOICE", choice_env, 1);
+            if (h_fs_MountDeviceSave("CommonSave") != RES_OK || h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (save_sync_flush(10000) != 1) _exit(2);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        snprintf(bdir, sizeof bdir, "%s_user2-backups", devB);
+        CHECK(WIFEXITED(st) && WEXITSTATUS(st) == 0 && same(fd, "shared-dev") && same(f2, "user2-B2") && !access(bdir, F_OK),
+              "per-user: local choice resolves user 2 conflict, keeps user 2 backup, and pulls shared device save cleanly");
+
+        // Post-exit upload for user 2 (Mac launcher path) uploads uncommitted-to-cloud user2-B3 to save_user2.dmsync
+        fflush(stdout); fflush(stderr);
+        p = fork();
+        if (!p) {
+            setenv("DM_SAVE", devB, 1); unsetenv("DM_SAVE_SYNC"); setenv("DM_USER", "2", 1);
+            if (h_fs_MountSave("u2", uid2) != RES_OK) _exit(1);
+            if (stage_ver("u2:/slot.txt", "user2-B3") || h_fs_Commit("u2") != RES_OK) _exit(2);
+            _exit(0);
+        }
+        waitpid(p, &st, 0);
+        setenv("DM_SAVE_SYNC", ucloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
+        CHECK(save_sync_after_exit_user(devB_u2, DM_GAME_ID, 1) == 1, "per-user: save_sync_after_exit_user uploads user 2");
+        {
+            char unpack[1200]; ss_meta m2;
+            snprintf(unpack, sizeof unpack, "%s/unpack3", uroot);
+            CHECK(ss_read(cf2, unpack, &m2) == SS_READ_OK, "per-user: save_user2.dmsync readable after post-exit send");
+            snprintf(f2, sizeof f2, "%s/save/slot.txt", unpack);
+            CHECK(same(f2, "user2-B3"), "per-user: save_user2.dmsync holds user2-B3");
+            // User 1's save.dmsync still untouched (user1-v1)
+            snprintf(unpack, sizeof unpack, "%s/unpack1", uroot);
+            CHECK(ss_read(cf1, unpack, &m2) == SS_READ_OK, "per-user: user 1 save.dmsync still readable");
+            snprintf(f1, sizeof f1, "%s/save/slot.txt", unpack);
+            CHECK(same(f1, "user1-v1"), "per-user: user 1 save.dmsync untouched by user 2 post-exit upload");
+        }
+        unsetenv("DM_SAVE"); unsetenv("DM_SAVE_SYNC"); unsetenv("DM_USER"); unsetenv("DM_SAVE_SYNC_CHOICE");
+    }
     printf("== save sync: %d checks, %d failed ==\n", checks, fails);
     if (!fails) rm_tree(root);
     return fails != 0;

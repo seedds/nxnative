@@ -15,9 +15,9 @@ private func info(_ key: String) -> String? { Bundle.main.object(forInfoDictiona
 
 /// The host's comparison of the two saves (dm/host/save_sync.c). This launcher links save_sync.o but imports no C header (pack_app.py builds it with swiftc and no bridging
 /// header), so the symbol is declared here.
-@_silgen_name("save_sync_report")
-private func save_sync_report(_ save: UnsafePointer<CChar>, _ title: UnsafePointer<CChar>, _ folder: UnsafePointer<CChar>?, _ waitMs: Int32,
-                              _ out: UnsafeMutablePointer<CChar>, _ n: Int) -> Int32
+@_silgen_name("save_sync_report_user")
+private func save_sync_report_user(_ save: UnsafePointer<CChar>, _ title: UnsafePointer<CChar>, _ folder: UnsafePointer<CChar>?, _ user: Int32, _ waitMs: Int32,
+                                   _ out: UnsafeMutablePointer<CChar>, _ n: Int) -> Int32
 
 /// Cloud saves before Play: this Mac's save against the cloud's (SaveSyncReport, shared with the iPhone launcher), and the question it needs, as alerts.
 /// It runs with the window's Play and, with the window off, before dmMacLauncher returns; DM_LAUNCHER=0 asks nothing (the host takes the newer save).
@@ -30,15 +30,18 @@ enum SaveCheck {
     }
 
     /// Blocks while the cloud's file comes (SaveSyncReport.waitMs at most): call it off the main thread. nil: no report (sync is then left to the host as before)
-    static func report(folder: String? = nil) -> SaveSyncReport? {
+    static func report(folder: String? = nil, defaults: UserDefaults = .standard) -> SaveSyncReport? {
         // getenv, not ProcessInfo.environment: launcher.c sets DM_SAVE and applies the env files in this process before the window
-        guard let save = getenv("DM_SAVE") else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
+        let slot = AccountUsers.effectiveSlot(defaults: defaults)
+        guard let save = AccountUsers.saveDir(slot: slot) else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
         guard let id = info("DMTitleID"), !id.isEmpty else { fputs("launcher: save sync: no DMTitleID\n", stderr); return nil }
-        let folder = folder ?? effectiveFolder()
+        let folder = folder ?? effectiveFolder(defaults: defaults)
         var buf = [CChar](repeating: 0, count: 1024)
-        let r = (folder.isEmpty ? "0" : folder).withCString { save_sync_report(save, id, $0, SaveSyncReport.waitMs, &buf, buf.count) }
+        let r = save.withCString { savePtr in
+            (folder.isEmpty ? "0" : folder).withCString { save_sync_report_user(savePtr, id, $0, Int32(slot), SaveSyncReport.waitMs, &buf, buf.count) }
+        }
         let line = String(cString: buf)
-        guard r == 0 else { fputs("launcher: save sync: no report on \(String(cString: save))\n", stderr); return nil }
+        guard r == 0 else { fputs("launcher: save sync: no report on \(save)\n", stderr); return nil }
         fputs("launcher: save sync: \(line)\n", stderr)
         return SaveSyncReport(line: line)
     }
@@ -113,7 +116,7 @@ enum SaveCheck {
         while true {
             let box = Box(), sem = DispatchSemaphore(value: 0)
             DispatchQueue.global(qos: .userInitiated).async {
-                let r = report(folder: folder)
+                let r = report(folder: folder, defaults: defaults)
                 box.lock.lock(); box.report = r; box.lock.unlock()
                 sem.signal()
                 DispatchQueue.main.async { if box.waiting { app.abortModal() } }   // runs inside the waiting alert's modal loop, if there is one
@@ -308,6 +311,7 @@ struct LauncherView: View {
             Box {
                 ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
                 if m.values["DM_MIC"] == "1" { MicrophoneDeviceRow() }
+                AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
@@ -758,6 +762,7 @@ public func dmMacRecordLaunchKeys() {
     let settings = launcherSettings() ?? []
     var keys = settings.map(\.env).filter { getenv($0) != nil }
     if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
+    if getenv("DM_USER") != nil && !keys.contains("DM_USER") { keys.append("DM_USER") }
     setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
 }
 

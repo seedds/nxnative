@@ -299,6 +299,41 @@ private func gzipTest(_ text: String) -> Data {
         }
         expect(runUpdate() == .updated(pipelines: 2) && seenETag == nil, "missing local file drops stale If-None-Match and re-downloads")
         d.removeObject(forKey: "prewarm.manifest.etag"); d.removeObject(forKey: "prewarm.manifest.rows")
+        // Local account picker (AccountUsers): durable <DM_SAVE>.users, UTF-8 nicknames, DM_USER precedence, and per-user saveDir
+        let uTmp = FileManager.default.temporaryDirectory.appendingPathComponent("launcher-users-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: uTmp) }
+        try! FileManager.default.createDirectory(at: uTmp.appendingPathComponent("save"), withIntermediateDirectories: true)
+        let uSave = uTmp.appendingPathComponent("save").path
+        setenv("DM_SAVE", uSave, 1); unsetenv("DM_USER"); unsetenv("DM_NICK")
+        d.removeObject(forKey: AccountUsers.prefKey)
+        let initial = AccountUsers.list()
+        expect(!initial.corrupt && initial.users.count == 1 && initial.users[0].name == "Player" && AccountUsers.effectiveSlot(defaults: d) == 0,
+               "AccountUsers starts with User 1 (Player) and slot 0")
+        expect(!AccountUsers.isValidNickname("") && !AccountUsers.isValidNickname("bad\nname") && AccountUsers.isValidNickname("Jos\u{00e9}"),
+               "AccountUsers shares C UTF-8 nickname validation")
+        let s2 = AccountUsers.addUser(name: "Jos\u{00e9}")
+        let s3 = AccountUsers.addUser(name: "Jos\u{00e9}")
+        expect(s2 == 1 && s3 == 2, "AccountUsers registers sequential slots 2 and 3")
+        let listed = AccountUsers.list()
+        expect(listed.users.count == 3 && listed.users[1].name == "Jos\u{00e9}" && AccountUsers.displayLabel(listed.users[1], among: listed.users) == "Jos\u{00e9} (User 2)",
+               "AccountUsers disambiguates duplicate nicknames with user numbers")
+        expect(AccountUsers.rename(slot: 2, name: "Bob") && AccountUsers.nickname(slot: 2) == "Bob", "AccountUsers renames user in place")
+        expect(AccountUsers.displayLabel(AccountUsers.list().users[1], among: AccountUsers.list().users) == "Jos\u{00e9}",
+               "AccountUsers drops disambiguator once nicknames are unique")
+        AccountUsers.select(1, defaults: d)
+        expect(d.string(forKey: AccountUsers.prefKey) == "2" && AccountUsers.effectiveSlot(defaults: d) == 1 && AccountUsers.saveDir(slot: 1) == uSave + "_user2",
+               "AccountUsers persists account.user=2 and resolves save_user2")
+        setenv("DM_USER", "3", 1)
+        expect(AccountUsers.fixedEnvValue() == "3" && AccountUsers.effectiveSlot(defaults: d) == 2, "DM_USER env overrides saved account.user")
+        setenv("DM_USER", "8", 1)
+        expect(AccountUsers.effectiveSlot(defaults: d) == 0, "unregistered DM_USER falls back to User 1")
+        unsetenv("DM_USER")
+        expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv sets DM_USER from saved account.user")
+        unsetenv("DM_USER")
+        AccountUsers.select(0, defaults: d)
+        expect(d.object(forKey: AccountUsers.prefKey) == nil && AccountUsers.effectiveSlot(defaults: d) == 0 && AccountUsers.saveDir(slot: 0) == uSave,
+               "selecting User 1 clears account.user preference")
+        unsetenv("DM_SAVE")
         failed += checkLauncherLayout(LauncherModel(mac.settings, defaults: d), defaults: d)
         print("launcher storage: \(failed) failed")
         exit(failed == 0 ? 0 : 1)

@@ -4153,7 +4153,7 @@ static BOOL obj_is_tex(id object) {
     return is_texture;
 }
 
-static int g_red_once[189];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
+static int g_red_once[190];   // one past the highest key: a new key raises this, and the macro refuses to compile otherwise
 #define RED_ONCE(k, ...) do { _Static_assert((k) < sizeof g_red_once / sizeof *g_red_once, "a RED_ONCE key past g_red_once: raise its size"); if (!g_red_once[k]++) MLOG("[RED] " __VA_ARGS__); } while (0)
 // NVN vertex streams 0–15 → Metal vertex buffer slots: 0–13 go to 16–29 (30 is the constant fallback buffer), 14 and 15 to 14 and 15. Metal has only the 31 slots 0–30; translated shaders use only buffer(0) (the argument buffer),
 // and the host's own vertex functions read no vertex buffers. 13 Sentinels uses stream 15, and the old 16 + stream went out of range (Metal assertion: buffer index (31) must be < 31)
@@ -11605,19 +11605,25 @@ static inline __attribute__((always_inline)) void vbuf_prepare(const nvn_refl *r
     vbuf_prepare_slow(rf, dw, di);
 }
 static void ix_minmax(const void *p, int isz, int32_t count, uint32_t *mn, uint32_t *mx);
-// A failed full-stream lookup can recover a prefix for a direct indexed draw when the CPU can see the same indices the GPU will read.
-static int vbuf_index_last(const p_draw_idx *di, uint64_t *last) {
-    if (!di || di->ind || di->mdi_cnt || di->count <= 0 || !di->ibuf || (unsigned)di->itype > 2) return 0;
+// A direct indexed draw's indices as the CPU sees them, when that is what the GPU will read (no queued or running write over them and no sparse alias); NULL otherwise.
+static const uint8_t *index_cpu_view(const p_draw_idx *di) {
+    if (!di || di->ind || di->mdi_cnt || di->count <= 0 || !di->ibuf || (unsigned)di->itype > 2) return NULL;
     int isz = 1 << di->itype;
     uint64_t addr = di->ibuf, bytes = (uint64_t)di->count * isz, end = addr + bytes;
-    if (end < addr || (addr & (isz - 1)) || nvn_sparse_gen()) return 0;
+    if (end < addr || (addr & (isz - 1)) || nvn_sparse_gen()) return NULL;
     void *mb; uint64_t mo;
-    if (!mtl_addr(addr, bytes, &mb, &mo) || !nvn_host_readable(addr, bytes)) return 0;
-    if (pend_hits(addr, bytes) || g_sbw_over || sbw_hits(addr, end) || hw_sub_hits(addr, end) || gw_live(addr, end)) return 0;
+    if (!mtl_addr(addr, bytes, &mb, &mo) || !nvn_host_readable(addr, bytes)) return NULL;
+    if (pend_hits(addr, bytes) || g_sbw_over || sbw_hits(addr, end) || hw_sub_hits(addr, end) || gw_live(addr, end)) return NULL;
     const uint8_t *src = [(__bridge id<MTLBuffer>)mb contents];
+    return src ? src + mo : NULL;
+}
+// A failed full-stream lookup can recover a prefix for a direct indexed draw when the CPU can see the same indices the GPU will read.
+static int vbuf_index_last(const p_draw_idx *di, uint64_t *last) {
+    const uint8_t *src = index_cpu_view(di);
     if (!src) return 0;
+    int isz = 1 << di->itype;
     uint32_t mn, mx;
-    ix_minmax(src + mo, isz, di->count, &mn, &mx);   // Including restart indices can only make this proof more conservative.
+    ix_minmax(src, isz, di->count, &mn, &mx);   // Including restart indices can only make this proof more conservative.
     int64_t hi = (int64_t)mx + di->base_vertex;
     if ((int64_t)mn + di->base_vertex < 0 || hi > UINT32_MAX) return 0;
     *last = (uint64_t)hi;
@@ -20230,7 +20236,7 @@ static void fsp_plan(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     if (S.rast_discard || S.tf_on || S.ms.a2c || S.color.blend_en || R.clear_d || R.clear_s || g_pso_lmap) return;
     for (int i = 0; i < 8; i++) if (R.clear_c[i]) return;
     if (dw ? dw->ind || dw->mdi_cnt || dw->base_instance || dw->count < 3 || dw->count > 6 || dw->instances > 1 || (dw->prim != 4 && dw->prim != 5)
-           : di->ind || di->mdi_cnt || di->count < 3 || di->count > 6 || di->instances > 1 || (di->prim != 4 && di->prim != 5)) return;
+           : di->ind || di->mdi_cnt || di->count < 3 || di->count > 6 || di->instances > 1 || (di->prim != 4 && di->prim != 5) || (di->prim == 4 && S.restart.on)) return;
     __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
     if (!fs->rf.color_known || fs->rf.may_discard || fs->rf.writes_smask) return;
     for (int st = 0; st < 2; st++) for (int i = 0; i < pr->sh[st]->rf.nb; i++) if (pr->sh[st]->rf.b[i].rw) return;
@@ -21795,7 +21801,7 @@ static void ixc_run(const p_draw *dw, const p_draw_idx *di) {
 typedef struct { uint64_t ibuf; int32_t count; uint64_t gpu; } wide_ent;   // gpu: the 16-bit indices in the frame arena (0: not widened)
 static wide_ent g_wide[WIDE_MAX]; static int g_wide_n; static uint64_t g_wide_epoch, g_wide_sub, g_wide_runs, g_wide_draws, g_wide_splits, g_wide_wr = ~0ull;
 // The kernel wide_u8: dm/gfx/msl/wide.metal
-static int wide_wanted(const p_draw_idx *di) { return !di->ind && di->itype == 0 && di->prim != 6 && di->prim != 7 && di->count > 0 && pend_hits(di->ibuf, (uint64_t)di->count); }
+static int wide_wanted(const p_draw_idx *di) { return !di->ind && di->itype == 0 && di->prim != 6 && di->prim != 7 && di->count > 0 && !(di->prim == 4 && S.restart.on && S.restart.index < 256u) && pend_hits(di->ibuf, (uint64_t)di->count); }
 static const wide_ent *wide_find(const p_draw_idx *di) {
     if (g_wide_epoch != g_wr_epoch || g_wide_sub != g_sub_serial) return NULL;
     for (int i = 0; i < g_wide_n; i++) if (g_wide[i].ibuf == di->ibuf && g_wide[i].count == di->count) return &g_wide[i];
@@ -22158,6 +22164,109 @@ static void wide_run(const p_draw_idx *di) {
     g_wide_draws += (uint64_t)n; if (g_wide_wr == ~0ull) g_wide_wr = g_vbuf_write_epoch;
     if (!g_wide_runs++) MLOG("8-bit index GPU expansion: first time, %d draws (the indices have GPU-side writes in this submission; a compute pass expands them to 16 bits before the render pass)", n);
     else if (g_wide_runs % 3600 == 0) MLOG("8-bit index GPU expansion: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_wide_runs, (unsigned long long)g_wide_draws, (unsigned long long)g_wide_splits);
+}
+// ---------- Direct triangle lists with NVN primitive restart ----------
+// Metal only restarts strip topologies (and only at fixed all-ones values), so restart markers in direct triangle lists shift triangle grouping and read the marker as a vertex index
+// (MGS4's Virtual Range). When the CPU sees the same indices the GPU will read (index_cpu_view), a cached range check (ix_range) or short-circuit scan skips lists without any marker,
+// and lists with markers are compacted into one 32-bit triangle list in the frame arena via nvn_expand_primitive (preserving primitive IDs, base vertex and instancing).
+// When indices have queued/in-flight GPU writes, sparse aliases, unaligned addresses or non-host-readable storage, a batched compute pass ahead of the render pass (prim_restart.metal)
+// compacts them on the GPU and writes indirect draw arguments into the frame arena — no CPU wait, and no draw skipped.
+#define TRST_MAX 256
+typedef struct { uint64_t ibuf; int32_t count; int itype; uint32_t restart, inst; int32_t base; uint32_t binst; uint64_t gpu, args; } trst_ent;
+static trst_ent g_trst[TRST_MAX]; static int g_trst_n; static uint64_t g_trst_epoch, g_trst_sub, g_trst_runs, g_trst_draws, g_trst_splits, g_trst_wr = ~0ull;
+static inline int tri_restart_active_for(const p_draw_idx *di, p_prim_restart rst) {
+    if (!di || di->ind || di->mdi_cnt || di->prim != 4 || !rst.on || di->count <= 0 || (unsigned)di->itype > 2) return 0;
+    unsigned isz = 1u << di->itype;
+    return (uint64_t)rst.index < (1ull << (8u * isz));
+}
+static inline int tri_restart_active(const p_draw_idx *di) { return tri_restart_active_for(di, S.restart); }
+static inline int trst_gpu_wanted(const p_draw_idx *di, p_prim_restart rst) {
+    return tri_restart_active_for(di, rst) && !index_cpu_view(di);
+}
+static const trst_ent *trst_find(const p_draw_idx *di, uint32_t restart) {
+    if (g_trst_epoch != g_wr_epoch || g_trst_sub != g_sub_serial) return NULL;
+    uint32_t inst = di->instances > 0 ? (uint32_t)di->instances : 1u, binst = (uint32_t)di->base_instance;
+    for (int i = 0; i < g_trst_n; i++)
+        if (g_trst[i].ibuf == di->ibuf && g_trst[i].count == di->count && g_trst[i].itype == di->itype && g_trst[i].restart == restart
+            && g_trst[i].inst == inst && g_trst[i].base == di->base_vertex && g_trst[i].binst == binst) return &g_trst[i];
+    return NULL;
+}
+static void trst_take(const p_draw_idx *di, uint32_t restart) {
+    if (g_trst_n < TRST_MAX && !trst_find(di, restart)) {
+        uint32_t inst = di->instances > 0 ? (uint32_t)di->instances : 1u;
+        g_trst[g_trst_n++] = (trst_ent){di->ibuf, di->count, di->itype, restart, inst, di->base_vertex, (uint32_t)di->base_instance, 0, 0};
+    }
+}
+static inline int ix_has_index(const uint8_t *src, int isz, int32_t count, uint32_t target) {
+    if (isz == 1) return memchr(src, (int)target, (size_t)count) != NULL;
+    if (isz == 2) {
+        const uint16_t *p = (const uint16_t *)(const void *)src; uint16_t t = (uint16_t)target;
+        for (int32_t i = 0; i < count; i++) if (p[i] == t) return 1;
+        return 0;
+    }
+    const uint32_t *p = (const uint32_t *)(const void *)src;
+    for (int32_t i = 0; i < count; i++) if (p[i] == target) return 1;
+    return 0;
+}
+static int tri_restart_present(const p_draw_idx *di, const uint8_t *src, int isz, uint32_t restart) {
+    uint32_t mn, mx;
+    if (src == (const uint8_t *)(uintptr_t)di->ibuf && ix_range(di, &mn, &mx) && (restart < mn || restart > mx)) return 0;
+    return ix_has_index(src, isz, di->count, restart);
+}
+static void trst_run(const p_draw_idx *di) {
+    static id<MTLComputePipelineState> ps; static id<MTL4ArgumentTable> at; static int failed;
+    if (failed) return;
+    if (!at) { NSError *e = nil; id<MTLLibrary> lib = host_lib("prim_restart", &e); id<MTLFunction> f = lib ? [lib newFunctionWithName:@"prim_restart_tri"] : nil;
+        ps = f ? dev_cps(f, &e) : nil;
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount = 1; at = ps ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
+        if (!at) { failed = 1; MLOG("[RED] triangle-list restart GPU compaction: cannot create the compute pipeline %s", e.localizedDescription.UTF8String); return; } }
+    if (g_trst_epoch != g_wr_epoch || g_trst_sub != g_sub_serial || g_trst_n > TRST_MAX - 8) { g_trst_n = 0; g_trst_epoch = g_wr_epoch; g_trst_sub = g_sub_serial; g_trst_wr = ~0ull; }
+    int n0 = g_trst_n; trst_take(di, S.restart.index);
+    if (g_exec_next && g_ret_n <= 8) {   // Later draws in replay order up to the next buffer write, tracking OP_PRIM_RESTART changes along the way
+        op_cursor cur = {.p = g_exec_next, .ret_n = g_ret_n}; memcpy(cur.ret, g_ret, sizeof(*g_ret) * (size_t)g_ret_n);
+        p_prim_restart rst = S.restart;
+        const uint8_t *q; op_hdr h; const void *a;
+        for (int guard = 0; guard < 200000 && g_trst_n < TRST_MAX && op_next(&cur, &q, &h, &a); guard++) {
+            if (h.op == OP_DISPATCH || h.op == OP_RT_DISPATCH || h.op == OP_AS_BUILD || h.op == OP_AS_COPY || h.op == OP_COPY_B2B || h.op == OP_UPDATE_UB || h.op == OP_CLEAR_BUF || h.op == OP_COPY_T2B) break;
+            if (h.op == OP_BARRIER && h.size >= 12) { uint32_t bits; memcpy(&bits, a, sizeof bits); if (bits & GAME_BARRIER_FULL) break; continue; }
+            if (h.op == OP_PRIM_RESTART && h.size >= 8 + sizeof(p_prim_restart)) { memcpy(&rst, a, sizeof rst); continue; }
+            if (h.op == OP_DRAW_IDX) {
+                p_draw_idx it; const p_draw_idx *x = draw_idx_rec(a, h.size, &it);
+                if (x && trst_gpu_wanted(x, rst)) trst_take(x, rst.index);
+            }
+        }
+    }
+    int n = g_trst_n - n0; if (n <= 0) return;
+    typedef struct { uint64_t src, dst, args; uint32_t count, shift, isz, restart, inst; int32_t base; uint32_t binst, pad; } rjob;
+    _Static_assert(sizeof(rjob) == 56, "rjob must match prim_restart.metal");
+    int idx[TRST_MAX]; uint64_t srcs[TRST_MAX]; int nj = 0;
+    for (int i = 0; i < n; i++) {
+        trst_ent *e = &g_trst[n0 + i]; e->gpu = 0; e->args = 0;
+        if (e->count <= 0 || (unsigned)e->itype > 2 || (uint64_t)e->count > (UINT32_MAX / 4u)) continue;
+        uint64_t bytes = (uint64_t)e->count << e->itype, src = 0;
+        if (!ib_gpu_addr(e->ibuf, bytes, &src, NULL)) continue;
+        idx[nj] = n0 + i; srcs[nj] = src; nj++;
+    }
+    if (!nj) return;
+    if (g_enc) { g_trst_splits++; PD("M %llu triangle-list restart GPU compaction: render pass split here", g_stat_pass); rp_end(); }
+    if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    id<MTLBuffer> jb; size_t jo = arena_alloc((size_t)nj * sizeof(rjob), &jb); rjob *jp = (rjob *)((uint8_t *)jb.contents + jo);
+    for (int k = 0; k < nj; k++) {
+        trst_ent *e = &g_trst[idx[k]]; uint64_t src = srcs[k];
+        size_t ib_bytes = ((size_t)e->count * 4 + 15) & ~(size_t)15;
+        id<MTLBuffer> ob; size_t oo = arena_alloc(ib_bytes + 32, &ob);
+        uint64_t dst = ob.gpuAddress + oo, args = dst + ib_bytes;
+        jp[k] = (rjob){src & ~15ull, dst, args, (uint32_t)e->count, (uint32_t)(src & 15ull), 1u << e->itype, e->restart, e->inst, e->base, e->binst, 0};
+        e->gpu = dst; e->args = args;
+    }
+    id<MTL4ComputeCommandEncoder> ce = enc_c_begin(); [ce setArgumentTable:at]; [ce setComputePipelineState:ps];
+    at_addr(at, jb.gpuAddress + jo, 0, "triangle-list restart table slot", 0);
+    [ce dispatchThreadgroups:MTLSizeMake((NSUInteger)nj, 1, 1) threadsPerThreadgroup:MTLSizeMake(256, 1, 1)];
+    enc_c_end(ce);
+    args_dirty_all();
+    g_trst_draws += (uint64_t)nj; if (g_trst_wr == ~0ull) g_trst_wr = g_vbuf_write_epoch;
+    if (!g_trst_runs++) MLOG("triangle-list restart GPU compaction: first time, %d draws (direct triangle lists with primitive restart compacted before the render pass)", nj);
+    else if (g_trst_runs % 3600 == 0) MLOG("triangle-list restart GPU compaction: %llu times, %llu draws, render pass split %llu times", (unsigned long long)g_trst_runs, (unsigned long long)g_trst_draws, (unsigned long long)g_trst_splits);
 }
 // Diagnostic DM_NVN_UBP_CHECK=1: each shadow made from memory (ubp_get) is checked against the GPU. The pass ends, the deferred updates land, the replay waits for the GPU (as an indirect-count
 // multi-draw does), and the bytes the draw would have read from the shadow are compared with memory, which now holds exactly what the GPU reads. The draw then goes on as without the shadows
@@ -22959,6 +23068,25 @@ static void draw_issue(__unsafe_unretained id en, MTLPrimitiveType mp, int prim,
             if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, at.gpu, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
             return;
         }
+        if (tri_restart_active(di)) {
+            const trst_ent *tr = trst_find(di, S.restart.index);
+            if (tr && tr->args) {
+                enc_r_draw_indexed_indirect(en, mp, MTLIndexTypeUInt32, tr->gpu, (NSUInteger)di->count * 4, tr->args);
+                return;
+            }
+            const uint8_t *src = index_cpu_view(di);
+            if (src) {
+                int isz = 1 << di->itype;
+                if (tri_restart_present(di, src, isz, S.restart.index)) {
+                    __unsafe_unretained id<MTLBuffer> ab; arena_at at = arena_take_u(((size_t)di->count * 4 + 15) & ~(size_t)15, &ab); (void)ab;
+                    uint32_t count = nvn_expand_primitive((uint32_t *)(void *)at.cpu, src, (uint32_t)di->count, (unsigned)isz, 4, 1, S.restart.index);
+                    if (count) enc_r_draw_indexed(en, mp, count, MTLIndexTypeUInt32, at.gpu, (NSUInteger)count * 4, di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+                    return;
+                }
+            } else {
+                RED_ONCE(189, "triangle-list primitive restart: GPU compaction unavailable for %#llx (%d indices); drawing indices as-is", (unsigned long long)di->ibuf, di->count);
+            }
+        }
         if (di->itype == 0) {
                                 // 8-bit indices: Metal only has 16 / 32-bit. At replay they are read from guest memory and widened to 16-bit in this frame's arena (SMBW's full-screen passes and the final copy into the window all use 8-bit indices; without this the whole screen is black)
             if (!di->count) return;
@@ -23149,6 +23277,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
             PD("Z %llu draw skipped (before the pass begins): depth bounds %g..%g pass nothing", g_stat_pass + !g_enc, S.dbnd.lo, S.dbnd.hi); return;
         }
     }
+    if (di && !g_geo_program && !g_geo_mesh.on && !g_wl.on && trst_gpu_wanted(di, S.restart) && !trst_find(di, S.restart.index)) trst_run(di);
     g_samples_fb_left = 1;
     int rt_sampled = g_rt_merged && draw_samples_rt(pr); g_samples_fb_left = 0;
     if (!rt_sampled) rt_sub_check(pr);
@@ -26567,6 +26696,7 @@ void mtl_exec(const uint8_t *p) {
                     if (g_mdx_wr != ~0ull && g_mdx_wr != g_vbuf_write_epoch) g_mdx_epoch++;   // a draw may have written a record or count that was copied before it (g_mdx_wr)
                     if (g_ixc_wr != ~0ull && g_ixc_wr != g_vbuf_write_epoch) { g_ixc_n = 0; g_ixc_wr = ~0ull; }   // indirect quad / fan / 8-bit conversions read GPU-written records and index buffers
                     if (g_wide_wr != ~0ull && g_wide_wr != g_vbuf_write_epoch) { g_wide_n = 0; g_wide_wr = ~0ull; }
+                    if (g_trst_wr != ~0ull && g_trst_wr != g_vbuf_write_epoch) { g_trst_n = 0; g_trst_wr = ~0ull; }
                     if (g_mdi_wr != ~0ull && g_mdi_wr != g_vbuf_write_epoch) { g_mdi_epoch = ~0ull; g_mdi_wr = ~0ull; }
                 }
                 if (bits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_PRIMITIVES_BIT)) g_fb_tiled_bar = 0;   // full fragment/primitive barrier permits cross-pixel reads

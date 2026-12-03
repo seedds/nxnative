@@ -1593,6 +1593,15 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** non-indexed fans draw through a shared `(0, i, i+1)` index buffer with `first` as the base vertex; indexed fans and quads are expanded on the CPU into a 32-bit triangle list in the frame arena at replay (`nvn_mtl.m`, as for 8-bit indices).
 - **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md).
 
+### Restart markers in direct triangle lists
+
+- **Symptom:** bright cyan streaks across the ground and sky in MGS4’s Virtual Range, while normal distance markings and models render correctly.
+- **Cause:** Metal only supports primitive restart on strip topologies (at fixed all-ones values), not on `MTLPrimitiveTypeTriangle`. Passing restart markers through shifts modulo-3 triangle grouping after each separator and reads the marker value as a vertex index. MGS4’s Virtual Range draw supplies 18,442 16-bit indices with ten `0xffff` markers uploaded via a queued copy in the same submission.
+- **Fix:** direct triangle lists with `S.restart.on` and an in-range restart value are compacted into one 32-bit triangle list, discarding leading, consecutive, trailing, and incomplete (`< 3`-vertex) groups while preserving `gl_PrimitiveID`, `base_vertex`, and instancing. When `index_cpu_view` confirms the CPU sees the same indices the GPU will read, a dirty-tracked `ix_range` check or short-circuit scan skips draws without any restart marker, and draws with markers compact on the CPU via `nvn_expand_primitive` (`nvn_primitive.h`). When indices have queued/in-flight GPU writes, sparse aliases, unaligned addresses, or non-host-readable storage, `trst_run` batches a GPU compute pass (`dm/gfx/msl/prim_restart.metal`) ahead of the render pass and writes `MTLDrawIndexedPrimitivesIndirectArguments` into the frame arena — no CPU-blocking GPU wait and no skipped draws. Face-split passes exclude restart-enabled triangle lists.
+- **Found on:** METAL GEAR SOLID 4: Guns of the Patriots (`0100D0B01C4F4002`, update `393216`, originally reported in [PR #2665](https://github.com/seedds/nxnative/pull/2665)).
+- **Check:** `dm/gfx/tests/t_primitive_restart.m` verifies 8-, 16-, and 32-bit indices, standard and custom restart markers, CPU-readable draws, queued `CopyBufferToBuffer` uploads, overwritten upload sources, multi-chunk (> 256-index) chunk-carry compaction, zero-triangle draws, `base_vertex` application after restart comparison, and zero `mdi_wait` stalls on the real GPU under Metal validation.
+- **Open:** indirect triangle lists and non-triangle list/custom-strip topologies remain outside this change; MGS4 gameplay retest on `main` awaits confirmation from the reporter.
+
 ### Indirect draws and dispatches read by the GPU
 
 - **Symptom:** indirect draws whose record the GPU writes earlier in the frame cannot be read on the CPU at replay; GPU-driven effects drawn as indirect quads, which Metal has no primitive for.

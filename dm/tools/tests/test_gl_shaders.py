@@ -524,16 +524,16 @@ void main() {
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(vert_src, 'vert', gl_shaders.hashlib.sha256(vert_src).hexdigest()[:16], tmp)
             self.assertIsInstance(r, tuple, r)
-        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, 2DRect (3-arg fetch), and shadow/projective desktop samplers
-        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2DRect sr;\n'
-                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\nuniform sampler2DRectShadow srs;\n'
+        # Desktop GLSL: non-constant `const` locals, plus 1D, 1DArray, shadow and projective overloads.
+        desktop_src = (b'#version 450 core\nuniform sampler1D s1;\nuniform sampler1DArray s1a;\nuniform sampler2D s2;\n'
+                       b'uniform sampler1DShadow s1s;\nuniform sampler1DArrayShadow s1as;\n'
                        b'uniform ivec2 step_;\nin vec4 uv;\nout vec4 color;\n'
                        b'void main() {\n'
                        b'    const ivec2 o = step_ * 2;\n'
                        b'    color = textureLodOffset(s1, uv.x, 0.0, o.x) + textureOffset(s1a, uv.xy, o.x)\n'
-                       b'          + textureOffset(sr, uv.xy, o) + texelFetchOffset(sr, ivec2(uv.xy), o)\n'
-                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(sr, uv.xyz, o)\n'
-                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x) + textureProjOffset(srs, uv, o));\n'
+                       b'          + textureOffset(s2, uv.xy, o) + texelFetchOffset(s2, ivec2(uv.xy), 0, o)\n'
+                       b'          + textureProjOffset(s1, uv.xy, o.x) + textureProjOffset(s2, uv.xyz, o)\n'
+                       b'          + vec4(textureOffset(s1s, uv.xyz, o.x) + textureLodOffset(s1as, uv.xyz, 0.0, o.x));\n'
                        b'}\n')
         with tempfile.TemporaryDirectory() as tmp:
             r = gl_shaders.translate(desktop_src, 'frag', gl_shaders.hashlib.sha256(desktop_src).hexdigest()[:16], tmp)

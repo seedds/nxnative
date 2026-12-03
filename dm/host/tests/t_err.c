@@ -85,8 +85,17 @@ static void *concurrent_worker(void *arg) {
     return NULL;
 }
 
+static void write_nacp(const char *path, const void *cat, size_t n) {
+    uint8_t buf[0x4000]; memset(buf, 0, sizeof buf);
+    if (cat && n) memcpy(buf + 0x30a8, cat, n > 8 ? 8 : n);
+    FILE *f = fopen(path, "wb");
+    CHECK(f != NULL, "create temp control.nacp");
+    if (f) { fwrite(buf, 1, sizeof buf, f); fclose(f); }
+}
+
 int main(void) {
     unsetenv("DM_KEYS"); unsetenv("DM_CTL");
+    setenv("DM_CONTROL_NACP", "/nonexistent/t_err/control.nacp", 1);
     show_result = hook("_ZN2nn3err9ShowErrorENS_6ResultE");
     show_code = hook("_ZN2nn3err9ShowErrorENS0_9ErrorCodeE");
     show_variant = hook("_ZN2nn3err9ShowErrorERKNS0_18ErrorResultVariantE");
@@ -120,11 +129,11 @@ int main(void) {
     log_begin(); show_variant(NULL); log_end();
     CHECK(atomic_load(&calls) == 0 && strstr(logbuf, "[RED]") && atomic_load(&native_waiting) == 0 && atomic_load(&applets) == 0, "null variant: no dialog, red line");
 
-    printf("4 version errors: SDK Results and Switch 2 upgrade add-on mismatch\n");
+    printf("4 version errors: SDK Results (2162-0100, 2162-0101, 2162-0102)\n");
     log_begin(); aoc_version(); log_end(); expect_dialog("add-on content version", "Error code 2162-0101", NULL);
     log_begin(); app_version(); log_end(); expect_dialog("game version", "Error code 2162-0100", NULL);
     log_begin(); aoc_upgrade_version(); log_end();
-    expect_dialog("upgrade add-on version", "Upgrade add-on version error", "The upgrade add-on content is older than this version of the game needs. Pack the add-on of the same version as the game.");
+    expect_dialog("upgrade add-on version", "Error code 2162-0102", "The upgrade add-on content is older than this version of the game needs. Pack the add-on of the same version as the game.");
     CHECK(strstr(logbuf, "[RED]") != NULL, "upgrade add-on version keeps its [RED] diagnostic log");
 
     printf("5 ShowApplicationError: code number, messages, UTF-8, bounds, unknown version, null\n");
@@ -155,6 +164,21 @@ int main(void) {
     log_begin(); show_app(NULL); log_end();
     expect_dialog("null ApplicationErrorArg", "Error", "The game reported an error.");
     CHECK(strstr(logbuf, "[RED]") != NULL, "null ApplicationErrorArg: red line");
+
+    printf("5b ShowApplicationError with control.nacp ApplicationErrorCodeCategory (+0x30A8)\n");
+    char nacp_path[128]; snprintf(nacp_path, sizeof nacp_path, "/tmp/t_err_nacp_%d.nacp", (int)getpid());
+    write_nacp(nacp_path, "AW7KA", 5);
+    setenv("DM_CONTROL_NACP", nacp_path, 1);
+    app_arg(2, 7, "Dialog.", NULL); app_case("category + code 7", "Error code 2-AW7KA-0007", "Dialog.");
+    app_arg(2, 9999, "Max.", NULL); app_case("category + code 9999", "Error code 2-AW7KA-9999", "Max.");
+    app_arg(2, 0, "Zero.", NULL); app_case("category + code 0 falls back", "Error code 0", "Zero.");
+    app_arg(2, 10000, "Large.", NULL); app_case("category + code > 9999 falls back", "Error code 10000", "Large.");
+    write_nacp(nacp_path, "", 0);
+    app_arg(2, 7, "Empty cat.", NULL); app_case("empty category falls back", "Error code 7", "Empty cat.");
+    write_nacp(nacp_path, "AB\x01""CD", 5);
+    app_arg(2, 7, "Bad cat.", NULL); app_case("non-printable category falls back", "Error code 7", "Bad cat.");
+    unlink(nacp_path);
+    setenv("DM_CONTROL_NACP", "/nonexistent/t_err/control.nacp", 1);
 
     printf("6 scripted input or no window: no dialog, log preserved, state balanced\n");
     setenv("DM_KEYS", "1:A", 1);

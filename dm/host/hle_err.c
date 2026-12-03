@@ -65,6 +65,22 @@ static const char *app_message(const uint8_t *arg, size_t off, char out[APP_ARG_
 }
 
 // Pure formatter: reads ApplicationErrorArg into caller-provided buffers (safe on HLE_FORCE's 512 KB host stack, no shared mutable state).
+// control.nacp +0x30A8 holds ApplicationErrorCodeCategory (char[8], e.g. "AW7KA"): on Horizon, application errors with a category and code 1..9999 format as "2-<Category>-%04u".
+#define NACP_APP_ERR_CATEGORY 0x30a8
+static int app_error_category(char out[9]) {
+    uint8_t raw[8] = {0};
+    if (dm_control_read(NACP_APP_ERR_CATEGORY, raw, sizeof raw, NULL, 0) != 0) return 0;
+    size_t n = 0;
+    while (n < sizeof raw && raw[n]) {
+        if (raw[n] < 0x21 || raw[n] > 0x7e) return 0;
+        out[n] = (char)raw[n];
+        n++;
+    }
+    if (!n) return 0;
+    out[n] = 0;
+    return 1;
+}
+
 void err_app_dialog(const void *arg_, char *title, size_t title_cap, char *text, size_t text_cap) {
     if (!arg_) {
         LOG("[RED] err: ShowApplicationError called with a null argument; shown without its code number and messages");
@@ -78,8 +94,11 @@ void err_app_dialog(const void *arg_, char *title, size_t title_cap, char *text,
         return;
     }
     uint32_t number; memcpy(&number, arg + APP_ARG_NUMBER, 4);
-    // Open: how Horizon's error applet formats an application error code number on screen is not in the game's SDK code; shown as the raw number set by the game.
-    snprintf(title, title_cap, "Error code %u", number);
+    char cat[9];
+    if (number >= 1 && number <= ERR_NUMBER_MAX && app_error_category(cat))
+        snprintf(title, title_cap, "Error code 2-%s-%04u", cat, number);
+    else
+        snprintf(title, title_cap, "Error code %u", number);
     char dialog[APP_ARG_MESSAGE_CAP], full[APP_ARG_MESSAGE_CAP];
     const char *d = app_message(arg, APP_ARG_DIALOG, dialog), *f = app_message(arg, APP_ARG_FULL_SCREEN, full);
     if (d && f && strcmp(d, f)) snprintf(text, text_cap, "%s\n\n%s", d, f);
@@ -91,7 +110,7 @@ void err_app_dialog(const void *arg_, char *title, size_t title_cap, char *text,
 static pthread_mutex_t g_show = PTHREAD_MUTEX_INITIALIZER;
 static int scripted_input(void) { const char *keys = getenv("DM_KEYS"), *ctl = getenv("DM_CTL"); return (keys && *keys) || (ctl && *ctl); }
 
-int err_show_text(const char *title, const char *text) {
+static int err_show_text(const char *title, const char *text) {
     dm_thread_native_wait(1);
     pthread_mutex_lock(&g_show);
     LOG("err: the game shows an error: %s: %s", title, text);
@@ -129,9 +148,10 @@ int err_show_variant(const void *v_) {
     return 0;
 }
 
-// Version error Results handed to the applet by the SDK: 0xc8a2 (sdk+0x404058) and 0xcaa2 (sdk+0x4040c8), module 162, descriptions 100 and 101.
+// Version error Results handed to the applet by the SDK: 0xc8a2 (2162-0100), 0xcaa2 (2162-0101), and 0xcca2 (2162-0102; verified across six Switch 2 SDKs, module 162, descriptions 100..102).
 #define RES_APP_VERSION 0xc8a2u
 #define RES_AOC_VERSION 0xcaa2u
+#define RES_AOC_UPGRADE_VERSION 0xcca2u
 
 HLE_FORCE("_ZN2nn3err9ShowErrorENS_6ResultE", "error applet: a dialog with the Result's code (front_message)", void, h_err_ShowError, Result r) {
     DM_APPLET("error");
@@ -151,11 +171,11 @@ HLE_FORCE("_ZN2nn3err40ShowUnacceptableAddOnContentVersionErrorEv", "add-on cont
     err_show_code(err_code_of_result(RES_AOC_VERSION), "The add-on content cannot be used with this version of the game.");
 }
 // A Switch 2 Edition's program calls this when its upgrade add-on is older than it needs: Super Mario Bros. Wonder's Switch 2 program 1.2.1 reads aocup:/System/AocUpgradeVersion.txt
-// and stops below 3 (main+0x132b9b4). Keep the [RED] diagnostic line and show the actionable message in the dialog (its SDK Result code is not yet verified from disassembly).
-HLE_FORCE("_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv", "upgrade add-on too old error applet: a dialog with the mismatch notice (front_message)", void, h_err_AocUpgVer, void) {
+// and stops below 3 (main+0x132b9b4). Keep the [RED] diagnostic line and show the SDK's Result code (0xcca2 -> 2162-0102) with the actionable message.
+HLE_FORCE("_ZN2nn3err50ShowUnacceptableAddOnContentForUpgradeVersionErrorEv", "upgrade add-on too old error applet: a dialog with its code (front_message)", void, h_err_AocUpgVer, void) {
     DM_APPLET("error");
     LOG("[RED] game asks to show an error: its upgrade add-on content is older than this program needs (pack the add-on of the same version as the game)");
-    err_show_text("Upgrade add-on version error", "The upgrade add-on content is older than this version of the game needs. Pack the add-on of the same version as the game.");
+    err_show_code(err_code_of_result(RES_AOC_UPGRADE_VERSION), "The upgrade add-on content is older than this version of the game needs. Pack the add-on of the same version as the game.");
 }
 HLE_FORCE("_ZN2nn3err39ShowUnacceptableApplicationVersionErrorEv", "game version error applet: a dialog with its code (front_message)", void, h_err_AppVer, void) {
     DM_APPLET("error");

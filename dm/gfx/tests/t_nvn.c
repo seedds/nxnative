@@ -4,6 +4,9 @@
 #include "../tex/nvn_deswizzle.h"
 #include <time.h>
 void *front_metal_layer(void) { return NULL; }   // no window in unit tests: present only counts
+static int g_test_screen_hz, g_test_screen_vrr;
+int front_screen_max_fps(void) { return g_test_screen_hz; }
+int front_screen_variable_refresh(void) { return g_test_screen_vrr; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // no guest modules in unit tests
 module_t *g_mod; int g_nmod;                            // host symbols that crash.c depends on
 void svc_thread_dump(void) {}
@@ -391,6 +394,73 @@ int main(void) {
       EXPECT("ticks 30: four ticks a frame",4,present_itv(&w));
       EXPECT("ticks 30: graphics layer's target",30,mtl_fps_target());
       dm_fps_state=NULL;unsetenv("DM_FPS_TARGET");g_present_cap=-1;nvn_present_config(0,0);
+    }
+    // Host VRR (DM_VRR=0/off, 1/auto, force): off by default; 1/auto requires a true >= 120 Hz variable-refresh screen and no DM_PRESENT_LINK pinning below 120 Hz.
+    // While active, the vi::SetLayerExtendedSwapInterval rate replaces the present interval the game left set (e.g. interval 2 when stepping up out of 30 fps)
+    // and updates link_target_hz() and pres_expect_ms(); clearing it or losing VRR screen capability restores the interval.
+    { win_t w={.interval=2};nvn_present_config(60,0);dm_fps_state=NULL;setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;
+      unsetenv("DM_VRR");unsetenv("DM_PRESENT_LINK");g_test_screen_hz=120;g_test_screen_vrr=1;
+      EXPECT("VRR default off even on 120 Hz VRR screen",0,nvn_vrr_available());
+      setenv("DM_VRR","0",1);
+      EXPECT("DM_VRR=0: off",0,nvn_vrr_available());
+      setenv("DM_VRR","off",1);
+      EXPECT("DM_VRR=off: off",0,nvn_vrr_available());
+      setenv("DM_VRR","1",1);
+      EXPECT("DM_VRR=1 on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_vrr=0;
+      EXPECT("DM_VRR=1 on fixed 120 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=144;
+      EXPECT("DM_VRR=1 on fixed 144 Hz screen: not available",0,nvn_vrr_available());
+      g_test_screen_vrr=1;g_test_screen_hz=60;
+      EXPECT("DM_VRR=1 on 60 Hz VRR screen: not available",0,nvn_vrr_available());
+      g_test_screen_hz=120;setenv("DM_PRESENT_LINK","1",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=1: not available",0,nvn_vrr_available());
+      setenv("DM_PRESENT_LINK","2",1);
+      EXPECT("DM_VRR=1 with DM_PRESENT_LINK=2: available",1,nvn_vrr_available());
+      unsetenv("DM_PRESENT_LINK");setenv("DM_VRR","auto",1);
+      EXPECT("DM_VRR=auto on 120 Hz VRR screen: available",1,nvn_vrr_available());
+      g_test_screen_hz=60;g_test_screen_vrr=0;setenv("DM_VRR","force",1);
+      EXPECT("DM_VRR=force without VRR screen: available",1,nvn_vrr_available());
+      present_period(&w);g_itv2_since=(now_ns()-2000000000ull)|1;
+      EXPECT("interval 2 held a second before VRR: 30 Hz link",30,nvn_game_fps());
+      nvn_vrr_set(45);
+      EXPECT("VRR 45: active rate",45,nvn_vrr_fps());
+      EXPECT("VRR 45: period ns",22222222,present_period(&w));
+      EXPECT("VRR 45: one vsync, interval 2 not held",1,present_itv(&w));
+      EXPECT("VRR 45: no 30 Hz link",60,nvn_game_fps());
+      EXPECT("VRR 45: link target Hz for ready/wait",45,link_target_hz());
+      w.interval=0;
+      EXPECT("VRR 45 with interval 0: still paced",0,present_unpaced(&w));
+      w.interval=2;
+      nvn_vrr_set(40);
+      EXPECT("VRR 40: period ns",25000000,present_period(&w));
+      g_hold_ring[3]=1;g_hold_ring[4]=1;g_vrr_ms_ring[3]=25.0;g_vrr_ms_ring[4]=25.0;
+      EXPECT("VRR 40: pres_expect_ms is 25 ms",25,(int)(pres_expect_ms(4)+0.5));
+      g_vrr_ms_ring[3]=0;g_vrr_ms_ring[4]=0;
+      nvn_vrr_set(60);
+      EXPECT("VRR 60: period ns",16666666,present_period(&w));
+      nvn_vrr_set(500);
+      EXPECT("VRR above 120 clamped to 120",8333333,present_period(&w));
+      setenv("DM_VRR","1",1);g_test_screen_vrr=0;g_test_screen_hz=120;
+      EXPECT("losing VRR screen deactivates active rate",0,nvn_vrr_fps());
+      EXPECT("losing VRR screen restores interval 2",2,present_itv(&w));
+      setenv("DM_VRR","force",1);nvn_vrr_set(0);
+      EXPECT("VRR cleared: interval 2 again",2,present_itv(&w));
+      EXPECT("VRR cleared: interval 2 period",33333333,present_period(&w));
+      EXPECT("VRR cleared: link_target_hz is 0",0,link_target_hz());
+      // Precedence: frame step page, engine present cap, and elapsed-time pacing suppress VRR
+      nvn_vrr_set(45);
+      _Alignas(8) uint8_t state[64]={0};float cap=60;memcpy(state,&cap,4);dm_fps_state=state;
+      EXPECT("frame step page: no VRR",0,nvn_vrr_available());
+      EXPECT("frame step page: own period, not VRR rate",16666666,present_period(&w));
+      dm_fps_state=NULL;setenv("DM_FPS_TARGET","30",1);g_present_cap=-1;
+      EXPECT("engine 30 cap: no VRR",0,nvn_vrr_available());
+      EXPECT("engine 30 cap: 30 fps period, not VRR rate",33333333,present_period(&w));
+      setenv("DM_FPS_TARGET","0",1);g_present_cap=-1;atomic_store(&g_variable_due,1);
+      EXPECT("elapsed-time pacing: no VRR",0,nvn_vrr_available());
+      atomic_store(&g_variable_due,0);nvn_vrr_set(0);
+      unsetenv("DM_VRR");unsetenv("DM_FPS_TARGET");unsetenv("DM_PRESENT_LINK");
+      g_test_screen_hz=0;g_test_screen_vrr=0;g_present_cap=-1;nvn_present_config(0,0);
     }
     // No frame step page and no engine limiter the host writes (a main the profile's
     // stubs or limiter rows do not know): nothing makes the game follow the cap, so

@@ -28309,6 +28309,13 @@ __attribute__((weak)) int front_screen_variable_refresh(void) { return 0; }   //
 // apart. Latency 2 is the 33 ms lead the 30 Hz link has at latency 1, so the input lag is that of the cap's own link. An explicit DM_PRESENT_LINK keeps its own latency policy.
 static _Atomic int g_fstep_fine;
 void mtl_set_fstep_fine(int on) { atomic_store(&g_fstep_fine, on != 0); }
+static _Atomic int g_vrr_active_fps;   // active Switch 2 VRR rate from hle_nvn.c (0 = none)
+void mtl_set_vrr_fps(int fps) {
+    int v = fps > 0 ? fps : 0;
+    if (atomic_load_explicit(&g_vrr_active_fps, memory_order_relaxed) != v)
+        atomic_store_explicit(&g_vrr_active_fps, v, memory_order_relaxed);
+}
+static int mtl_vrr_fps(void) { return atomic_load_explicit(&g_vrr_active_fps, memory_order_relaxed); }
 static int link_fine_lat(void) { return !g_present_link_env && atomic_load(&g_fstep_fine); }
 // CAMetalDisplayLink accepts only 1 or 2. Compare its readback with the supported request, or an oversized override rewrites and logs every frame.
 static int link_latency(void) { return g_present_latency > 0 ? MIN(g_present_latency, 2) : (front_fullscreen() && front_screen_variable_refresh()) || link_fine_lat() ? 2 : 1; }
@@ -28390,6 +28397,10 @@ static void link_sync(void) {   // Called every frame by the game's present thre
     static int vrr_was; int vrr = want == 1 && vrr120;   // variable-refresh fullscreen that kept its mode: the 120 Hz link paces 60 and 30 fps (link_vrr_120)
     if (vrr != vrr_was) { vrr_was = vrr; MLOG("display link: %s (frame %llu)", vrr ? "120 Hz in fullscreen on a variable-refresh screen (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (window, fixed-rate screen or another frame rate)", (unsigned long long)atomic_load(&g_cur_frame)); }
     if (vrr) want = 2;
+    // Active Switch 2 VRR rate in a window (in fullscreen on ProMotion, link_vrr_120 above already holds the 120 Hz link): run the 120 Hz link without touching g_dm_present_link or front_screen_match
+    static int gvrr_was; int gvrr = !g_present_link_env && want == 1 && mtl_vrr_fps() > 0 && front_screen_max_fps() >= 120;
+    if (gvrr != gvrr_was) { gvrr_was = gvrr; MLOG("display link: %s (frame %llu)", gvrr ? "120 Hz for the game's VRR rate (DM_PRESENT_LINK=1 keeps 60 Hz)" : "60 Hz again (game VRR cleared or screen below 120 Hz)", (unsigned long long)atomic_load(&g_cur_frame)); }
+    if (gvrr) want = 2;
     // The screen's rate changed (switched by front_screen_match, or another screen): the range again, virtual ticks or none. Taken only once the link object exists, so a change
     // while its thread starts (after link_main read the rate) is not lost
     static int hz_was; int hz = front_screen_max_fps(); CAMetalDisplayLink *lk = g_link;
@@ -28543,10 +28554,13 @@ static void gpu_keep_note(double period) {   // present_now, each present
     if (!atomic_load_explicit(&g_gk_on, memory_order_relaxed)) return;
     uint64_t now = now_ns();
     atomic_store_explicit(&g_gk_present_ns, now, memory_order_relaxed);
+    int vrr = mtl_vrr_fps() != 0;
     pthread_mutex_lock(&g_gk_mu);
+    static int vrr_was;
     int was = nvn_gpu_keep_longer(&g_gk); nvn_gpu_keep_period(&g_gk, period, now); int now_longer = nvn_gpu_keep_longer(&g_gk);
-    int wake = was != now_longer;
-    if (now_longer && !g_gk_started && !atomic_load(&g_gk_stop)) {
+    int wake = was != now_longer || (now_longer && !vrr && vrr_was);
+    vrr_was = vrr;
+    if (now_longer && !vrr && !g_gk_started && !atomic_load(&g_gk_stop)) {
         g_gk_done = dispatch_semaphore_create(0);
         pthread_t th;
         if (!pthread_create(&th, NULL, gpu_keep_main, NULL)) {
@@ -28582,6 +28596,7 @@ static const char *gk_pressure_name(int p) {
 }
 static const char GK_WHY_HEAVY[] = "the thermal pressure is heavy or worse", GK_WHY_SERIOUS[] = "the thermal state is serious", GK_WHY_LOW_POWER[] = "Low Power Mode is on";   // compared by address (gk_why_held)
 static const char *gk_allowed(uint64_t now, int pressure) {   // NULL when the keeper may run, else why not
+    if (mtl_vrr_fps()) return "VRR pacing is active";
     if (dm_focus_now() != 1) return "the window is not focused";
     if (front_window_covered()) return "the window is covered";
     if (atomic_load(&g_present_suspended)) return "graphics are suspended";

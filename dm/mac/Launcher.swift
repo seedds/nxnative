@@ -196,10 +196,9 @@ struct LauncherView: View {
                     .transition(reduceMotion ? .opacity : .asymmetric(insertion: .move(edge: .leading), removal: .move(edge: .leading)))
             }
         }
-        .ignoresSafeArea(edges: .top)
-        .clipped()
+        .ignoresSafeArea(edges: .top)   // no .clipped() after this: it clipped to the safe area, so the Advanced bar under the title bar was laid out but not drawn
         .background(Surface.ground.ignoresSafeArea())
-        .frame(minWidth: 520, idealWidth: LauncherWindowLayout.width)
+        .frame(minWidth: LauncherWindowLayout.minWidth, idealWidth: LauncherWindowLayout.width)
         .onChange(of: mainHeight, initial: true) {
             if mainHeight > 0 { fit(mainHeight) }
         }
@@ -226,14 +225,14 @@ struct LauncherView: View {
         }
     }
 
+    /// The bar is the scroll view's top bar (safeAreaBar), not a view stacked above it: on macOS 26 the ScrollView reaches up under the title bar for its scroll edge
+    /// effect and lies over a bar above it, which then took no clicks
     private var advancedPage: some View {
-        VStack(spacing: 0) {
-            advancedBar
-            ScrollView {
-                AdvancedSettingsContent(m: m)
-            }
-            .scrollBounceBehavior(.basedOnSize)
+        ScrollView {
+            AdvancedSettingsContent(m: m)
         }
+        .scrollBounceBehavior(.basedOnSize)
+        .safeAreaBar(edge: .top, spacing: 0) { advancedBar }
     }
 
     /// Top navigation bar on the secondary Advanced page, aligned with the 52 pt title bar and traffic lights
@@ -565,6 +564,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
     var content: CGFloat = 0   // the main page's height below the title bar
     var placed = false   // the window has its measured height and its place on the screen; until then it is transparent (place)
     private var dragged = false
+    private var sized = false   // the player resized or zoomed the window: its size is theirs, and the main page's height no longer changes it
     private var screenWork: DispatchWorkItem?
 
     init(_ model: LauncherModel) { self.model = model }
@@ -579,9 +579,12 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         app.addItem(.separator())
         app.addItem(withTitle: "Quit \(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.submenu = app; menu.addItem(item); NSApp.mainMenu = menu
-        // Fixed width and non-resizable so tiling window managers leave the settings panel floating; height fits the main page once and stays fixed when navigating into Advanced
+        // Resizable, without full screen: tiling window managers float a window without a full-screen button (AeroSpace), so the settings panel stays floating, and the green
+        // button zooms it. Its height fits the main page and stays when navigating into Advanced, until the player sizes or zooms the window (sized)
         let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: LauncherWindowLayout.width, height: LauncherWindowLayout.minHeight),
-                         styleMask: [.titled, .closable, .miniaturizable, .fullSizeContentView], backing: .buffered, defer: false)
+                         styleMask: [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView], backing: .buffered, defer: false)
+        w.collectionBehavior.insert(.fullScreenNone)
+        w.minSize = NSSize(width: LauncherWindowLayout.minWidth, height: LauncherWindowLayout.least)
         w.title = name; w.isReleasedWhenClosed = false; w.delegate = self
         w.backgroundColor = Surface.groundColor
         w.titleVisibility = .hidden; w.titlebarAppearsTransparent = true
@@ -608,6 +611,8 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return .terminateNow   // not terminateCancel, which a logout or restart takes as a refusal and stops
     }
     func windowWillClose(_ n: Notification) { finish(false) }
+    func windowDidEndLiveResize(_ n: Notification) { sized = true }
+    func windowShouldZoom(_ window: NSWindow, toFrame newFrame: NSRect) -> Bool { sized = true; return true }
 
     /// The window moved onto another display (a window manager moved it, or the player dragged it): clamp its height to that display's visible height minus margin.
     /// During a live mouse drag, wait via one cancellable work item until the button is released so setFrame never fights the window server or double-fires.
@@ -637,7 +642,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         let wasDragged = dragged
         dragged = false
         let chrome = w.frame.height - w.contentLayoutRect.height
-        let target = max(content + chrome, LauncherWindowLayout.minHeight)
+        let target = sized ? w.frame.height : max(content + chrome, LauncherWindowLayout.minHeight)
         let visible = screen.visibleFrame
         if wasDragged {
             let next = LauncherWindowLayout.fitted(w.frame, height: target, visible: visible)
@@ -661,7 +666,7 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
         if !placed {
             w.setFrame(next, display: true)
             place()
-        } else if abs(next.height - w.frame.height) > 0.5 {
+        } else if !sized && abs(next.height - w.frame.height) > 0.5 {
             w.setFrame(next, display: true, animate: !NSWorkspace.shared.accessibilityDisplayShouldReduceMotion)
         }
     }
@@ -697,6 +702,7 @@ final class SettingsHost<Content: View>: NSHostingView<Content> {
 
 enum LauncherWindowLayout {
     static let width: CGFloat = 560
+    static let minWidth: CGFloat = 520   // LauncherView's minWidth
     static let minHeight: CGFloat = 640   // single comfortable height so the secondary Advanced list scrolls cleanly without resizing the window
     static let least: CGFloat = 320       // a window dragged near the screen's bottom edge is never squashed below this
 

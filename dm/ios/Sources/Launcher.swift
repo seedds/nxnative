@@ -22,11 +22,11 @@ private struct IOSCloudSavesRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RowLabel(icon: "icloud", changed: !folder.isEmpty, changedHelp: "Cloud saves enabled") {
+            RowLabel(icon: "icloud", changed: !folder.isEmpty, changedHelp: launcherString("Cloud saves enabled")) {
                 HStack(spacing: 6) {
-                    Text("Cloud saves")
-                    InfoButton(title: "Cloud saves",
-                               text: "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.")
+                    Text(launcherString("Cloud saves"))
+                    InfoButton(title: launcherString("Cloud saves"),
+                               text: launcherString("Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups."))
                 }
                 if !folder.isEmpty {
                     Text((folder as NSString).lastPathComponent)
@@ -38,11 +38,11 @@ private struct IOSCloudSavesRow: View {
             }
             Spacer(minLength: 8)
             if folder.isEmpty {
-                Button("Choose Folder…", action: choose).disabled(checking)
+                Button(launcherString("Choose Folder…"), action: choose).disabled(checking)
             } else {
-                Menu("Change…") {
-                    Button("Choose Another Folder…", action: choose)
-                    Button("Turn Off Cloud Saves", role: .destructive, action: clear)
+                Menu(launcherString("Change…")) {
+                    Button(launcherString("Choose Another Folder…"), action: choose)
+                    Button(launcherString("Turn Off Cloud Saves"), role: .destructive, action: clear)
                 }
                 .disabled(checking)
                 .fixedSize()
@@ -103,33 +103,33 @@ private struct LauncherView: View {
             switch result {
             case .success(let url):
                 if dm_store_cloud_saves(url) {
-                    cloudNote = "Saved. The game uses this folder when you press Play."
+                    cloudNote = launcherString("Saved. The game uses this folder when you press Play.")
                     refreshCloudSaves()
                 } else {
-                    cloudNote = "That folder could not be remembered — try a different one."
+                    cloudNote = launcherString("That folder could not be remembered — try a different one.")
                 }
             case .failure(let error):
                 let ns = error as NSError
                 if error is CancellationError || (ns.domain == NSCocoaErrorDomain && ns.code == NSUserCancelledError) { return }
                 fputs("launcher: cloud-save folder picker failed: \(error.localizedDescription)\n", stderr)
-                cloudNote = "That folder could not be opened — try a different one."
+                cloudNote = launcherString("That folder could not be opened — try a different one.")
             }
         }
         .confirmationDialog(SaveSyncReport.chooseTitle, isPresented: isAsking(.choose), titleVisibility: .visible, presenting: report) { r in
             Button(r.localLabel(here: "iPhone")) { go(r.localChoice) }
             Button(r.cloudLabel) { go(r.cloudChoice) }
-            Button("Cancel", role: .cancel) {}
+            Button(launcherString("Cancel"), role: .cancel) {}
         } message: { r in Text(r.chooseMessage(here: "iPhone")) }
         .confirmationDialog(SaveSyncReport.unreadableTitle, isPresented: isAsking(.unreadable), titleVisibility: .visible, presenting: report) { r in
-            Button("Play This iPhone's Save") { go("offline") }   // the mount does not wait for the cloud again
-            Button("Try Again") { DispatchQueue.main.async { start() } }
-            Button("Cancel", role: .cancel) {}
+            Button(launcherString("Play This iPhone's Save")) { go("offline") }   // the mount does not wait for the cloud again
+            Button(launcherString("Try Again")) { DispatchQueue.main.async { start() } }
+            Button(launcherString("Cancel"), role: .cancel) {}
         } message: { r in Text(r.unreadableMessage(here: "iPhone")) }
         .confirmationDialog(SaveSyncReport.missingTitle, isPresented: isAsking(.missing), titleVisibility: .visible, presenting: report) { r in
-            Button("Try Again") { DispatchQueue.main.async { start() } }
-            Button("Play Without Sending") { go("offline") }   // this iPhone's save, not sent: the next start compares again
+            Button(launcherString("Try Again")) { DispatchQueue.main.async { start() } }
+            Button(launcherString("Play Without Sending")) { go("offline") }   // this iPhone's save, not sent: the next start compares again
             Button(r.sendLabel(here: "iPhone"), role: .destructive) { go(r.localChoice) }   // local:none
-            Button("Cancel", role: .cancel) {}
+            Button(launcherString("Cancel"), role: .cancel) {}
         } message: { r in Text(r.missingMessage(here: "iPhone")) }
         .task {
             while !Task.isCancelled {
@@ -151,16 +151,16 @@ private struct LauncherView: View {
         var stale: ObjCBool = false
         cloudFolder = dm_cloud_saves_path(&stale) ?? ""
         if stale.boolValue && cloudFolder.isEmpty {
-            cloudNote = "The folder you chose before is no longer readable. Please choose it again."
+            cloudNote = launcherString("The folder you chose before is no longer readable. Please choose it again.")
         }
     }
 
     private func header(icon size: CGFloat) -> some View {
         VStack(spacing: size > 72 ? 14 : 8) {
             GameIcon(art: appIcon().map { Image(uiImage: $0) }, side: size)
-            Text((info("CFBundleDisplayName") as? String) ?? "Game")
+            Text((info("CFBundleDisplayName") as? String) ?? launcherString("Game"))
                 .font(.system(.title, design: .rounded).weight(.bold)).multilineTextAlignment(.center).lineLimit(3)
-            Text(([Self.publisher] + ["Ver. \((info("CFBundleShortVersionString") as? String) ?? "1.0")"]).compactMap { $0 }.joined(separator: " · "))
+            Text(([Self.publisher] + [String(format: launcherString("Ver. %@"), (info("CFBundleShortVersionString") as? String) ?? "1.0")]).compactMap { $0 }.joined(separator: " · "))
                 .font(.callout).foregroundStyle(.secondary).lineLimit(1)
             playButton
         }
@@ -204,7 +204,7 @@ private struct LauncherView: View {
                 }
                 Box {
                     HStack(spacing: 12) {
-                        RowLabel(icon: "memorychip") { Text("Memory available") }
+                        RowLabel(icon: "memorychip") { Text(launcherString("Memory available")) }
                         Spacer(minLength: 8)
                         Text(ByteCountFormatter.string(fromByteCount: Int64(memory), countStyle: .memory))
                             .monospacedDigit().foregroundStyle(.secondary)
@@ -220,10 +220,10 @@ private struct LauncherView: View {
         VStack(spacing: 0) {
             HStack(spacing: 10) {
                 Button(action: closeAdvanced) {
-                    Label("Back", systemImage: "chevron.left")
+                    Label(launcherString("Back"), systemImage: "chevron.left")
                 }
-                .accessibilityLabel("Back to game settings")
-                Text("Advanced settings").font(.headline).lineLimit(1)
+                .accessibilityLabel(launcherString("Back to game settings"))
+                Text(launcherString("Advanced settings")).font(.headline).lineLimit(1)
                 Spacer(minLength: 8)
             }
             .padding(.horizontal, 16).padding(.vertical, 12)
@@ -238,13 +238,13 @@ private struct LauncherView: View {
 
     @ViewBuilder var playButton: some View {
         let button = Button(action: start) {
-            Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).frame(maxWidth: 220)
+            Label(launcherString("Play"), systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).frame(maxWidth: 220)
         }.controlSize(.large).disabled(checking)
         if #available(iOS 26.0, *) { button.buttonStyle(.glassProminent) } else { button.buttonStyle(.borderedProminent) }
         if checking {
             VStack(spacing: 6) {
-                HStack(spacing: 6) { ProgressView(); Text("Checking the cloud save…").font(.callout).foregroundStyle(.secondary) }
-                Button("Play Without It") { check += 1; go("offline") }.font(.callout)
+                HStack(spacing: 6) { ProgressView(); Text(launcherString("Checking the cloud save…")).font(.callout).foregroundStyle(.secondary) }
+                Button(launcherString("Play Without It")) { check += 1; go("offline") }.font(.callout)
             }
         }
     }

@@ -1,14 +1,9 @@
 // Shared iOS and Mac launcher text. Translate values, preserving keys and %@ placeholders.
 // settings.tsv remains the English fallback for generated settings; see docs/frontends.md.
 "Game" = "Game";
-"Reset to tested defaults" = "Reset to tested defaults";
-"Brings back all settings this game was tested with." = "Brings back all settings this game was tested with.";
 "Play" = "Play";
 "Cloud saves" = "Cloud saves";
 "Off" = "Off";
-"Choose a different folder…" = "Choose a different folder…";
-"Choose a folder in iCloud Drive…" = "Choose a folder in iCloud Drive…";
-"Turn off cloud saves" = "Turn off cloud saves";
 "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups." = "Choose a folder in iCloud Drive, and the same one in the Mac app's Cloud saves. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in save-backups.";
 "Saved. The game uses this folder when you press Play." = "Saved. The game uses this folder when you press Play.";
 "That folder could not be remembered — try a different one." = "That folder could not be remembered — try a different one.";
@@ -16,22 +11,15 @@
 "The folder you chose before is no longer readable. Please choose it again." = "The folder you chose before is no longer readable. Please choose it again.";
 "Memory available" = "Memory available";
 "Advanced settings" = "Advanced settings";
-"Expanded" = "Expanded";
-"Collapsed" = "Collapsed";
 "Show this window at launch" = "Show this window at launch";
 "Quit" = "Quit";
-"Choose a folder…" = "Choose a folder…";
-"Turn off" = "Turn off";
-"Choose the iCloud Drive folder the iPhone app uses for this game. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in the save's -backups folder." = "Choose the iCloud Drive folder the iPhone app uses for this game. The save comes in when the game starts and goes out after each save; a save that is replaced is kept in the save's -backups folder.";
 "Use for Cloud Saves" = "Use for Cloud Saves";
 "The folder the iPhone app chose in its launcher's Cloud saves" = "The folder the iPhone app chose in its launcher's Cloud saves";
 "iCloud Drive" = "iCloud Drive";
 "Close Window" = "Close Window";
 "Set at launch" = "Set at launch";
 "Set by an env file" = "Set by an env file";
-"Version %@" = "Version %@";
 "Quit %@" = "Quit %@";
-"%@ (env.txt)" = "%@ (env.txt)";
 "section.Game" = "Game";
 "section.Controls" = "Controls";
 "section.Performance" = "Performance";
@@ -125,6 +113,46 @@
 "setting.DM_SCREEN_ASPECT.option.1.43" = "iPhone Duo screen (1.43:1)";
 "setting.DM_SCREEN_ASPECT.option.0" = "16:9 (Switch)";
 
+// Launcher pages, rows and menus.
+"Ver. %@" = "Ver. %@";
+"Hide %@" = "Hide %@";
+"Minimize" = "Minimize";
+"On" = "On";
+"Back" = "Back";
+"Back to game settings" = "Back to game settings";
+"Opens advanced settings" = "Opens advanced settings";
+"1 changed" = "1 changed";
+"%@ changed" = "%@ changed";
+"Reset" = "Reset";
+"Changed. Tested default: %@" = "Changed. Tested default: %@";
+"Tested default: %@" = "Tested default: %@";
+"Reset %1$@ to its tested default, %2$@" = "Reset %1$@ to its tested default, %2$@";
+"About %@" = "About %@";
+"Reset to Tested Defaults" = "Reset to Tested Defaults";
+"Every setting goes back to what this game was tested with. Your choices are forgotten when you press Play." = "Every setting goes back to what this game was tested with. Your choices are forgotten when you press Play.";
+"Network" = "Network";
+"Custom LAN peer addresses set" = "Custom LAN peer addresses set";
+"Env file" = "Env file";
+"Env files" = "Env files";
+"Packed into the app (%@)" = "Packed into the app (%@)";
+"Show in Finder" = "Show in Finder";
+"Hold Option (⌥) while opening the app to see it again." = "Hold Option (⌥) while opening the app to see it again.";
+"Microphone input" = "Microphone input";
+"System Default" = "System Default";
+"Selected device unavailable" = "Selected device unavailable";
+"Set at launch or by an env file" = "Set at launch or by an env file";
+"Update prewarm list" = "Update prewarm list";
+"Download the latest community prewarm list from GitHub." = "Download the latest community prewarm list from GitHub.";
+"Update" = "Update";
+"Checking GitHub…" = "Checking GitHub…";
+"Updated (%@ pipelines). New pipelines prepare on next launch." = "Updated (%@ pipelines). New pipelines prepare on next launch.";
+"Already up to date (%@ pipelines)." = "Already up to date (%@ pipelines).";
+"Already up to date." = "Already up to date.";
+"No online prewarm list for this game yet." = "No online prewarm list for this game yet.";
+"Update failed: %@" = "Update failed: %@";
+"Contribute prewarm lists automatically" = "Contribute prewarm lists automatically";
+"Sends pso_user.tsv, the game title ID, and version to the nxnative inbox." = "Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.";
+
 // Cloud-save controls added by the shared launcher flow.
 "Cancel" = "Cancel";
 "Checking the cloud save…" = "Checking the cloud save…";
@@ -133,6 +161,14 @@
 "Play Without It" = "Play Without It";
 "Play Without Sending" = "Play Without Sending";
 "Try Again" = "Try Again";
+"Cloud saves enabled" = "Cloud saves enabled";
+"Choose Folder…" = "Choose Folder…";
+"Change…" = "Change…";
+"Choose Another Folder…" = "Choose Another Folder…";
+"Turn Off Cloud Saves" = "Turn Off Cloud Saves";
+"Shares this game's save with the iPhone app through a folder in iCloud Drive: choose the folder the iPhone app uses. A save that is replaced is kept in the save's backups folder." = "Shares this game's save with the iPhone app through a folder in iCloud Drive: choose the folder the iPhone app uses. A save that is replaced is kept in the save's backups folder.";
+" (env.txt)" = " (env.txt)";
+"Waiting for iCloud to deliver this game's save." = "Waiting for iCloud to deliver this game's save.";
 
 // Settings added to the shared table.
 "setting.DM_LANG.option.pl" = "Polish";

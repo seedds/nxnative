@@ -19,7 +19,7 @@ import Foundation
         precondition(launcherString("Try Again") == "Translated retry")
         precondition(launcherString("Checking the cloud save…") == "Checking the cloud save…")
         precondition(launcherString("Unknown button") == "Unknown button")
-        precondition(String(format: launcherString("Version %@"), "1.2.3") == "1.2.3 translated version")
+        precondition(String(format: launcherString("Ver. %@"), "1.2.3") == "1.2.3 translated version")
         let mode = env["DM_OPMODE"]!
         precondition(mode.displayLabel() == "Translated console mode")
         precondition(mode.displaySection() == "Translated section")

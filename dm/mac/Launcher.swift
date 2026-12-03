@@ -72,8 +72,8 @@ enum SaveCheck {
             a.messageText = SaveSyncReport.missingTitle
             a.informativeText = r.missingMessage(here: "Mac")
             a.alertStyle = .warning
-            a.addButton(withTitle: "Try Again")
-            a.addButton(withTitle: "Play Without Sending")
+            a.addButton(withTitle: launcherString("Try Again"))
+            a.addButton(withTitle: launcherString("Play Without Sending"))
             a.addButton(withTitle: r.sendLabel(here: "Mac"))
             a.addButton(withTitle: cancel)
             a.buttons[2].hasDestructiveAction = true
@@ -88,8 +88,8 @@ enum SaveCheck {
             let a = NSAlert()
             a.messageText = SaveSyncReport.unreadableTitle
             a.informativeText = r?.unreadableMessage(here: "Mac") ?? ""
-            a.addButton(withTitle: "Play This Mac's Save")
-            a.addButton(withTitle: "Try Again")
+            a.addButton(withTitle: launcherString("Play This Mac's Save"))
+            a.addButton(withTitle: launcherString("Try Again"))
             a.addButton(withTitle: cancel)
             a.buttons[2].keyEquivalent = "\u{1b}"
             switch a.runModal() {
@@ -124,10 +124,10 @@ enum SaveCheck {
             if sem.wait(timeout: .now() + 0.5) == .timedOut {   // a cloud file to download: say so, and let the player go on without it
                 app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
                 let a = NSAlert()
-                a.messageText = "Checking the cloud save…"
-                a.informativeText = "Waiting for iCloud to deliver this game's save."
-                a.addButton(withTitle: "Play Without It")
-                a.addButton(withTitle: "Quit")
+                a.messageText = launcherString("Checking the cloud save…")
+                a.informativeText = launcherString("Waiting for iCloud to deliver this game's save.")
+                a.addButton(withTitle: launcherString("Play Without It"))
+                a.addButton(withTitle: launcherString("Quit"))
                 box.waiting = true
                 let answer = a.runModal()
                 box.waiting = false
@@ -138,7 +138,7 @@ enum SaveCheck {
             box.lock.lock(); let r = box.report; box.lock.unlock()
             if case .play(let choice) = SaveSyncReport.step(r) { apply(choice); return true }
             app.setActivationPolicy(.regular); app.activate(ignoringOtherApps: true)
-            switch ask(r, cancel: "Quit") {
+            switch ask(r, cancel: launcherString("Quit")) {
             case .play(let choice): apply(choice); return true
             case .retry: continue
             case .cancel: return false
@@ -240,17 +240,17 @@ struct LauncherView: View {
     private var advancedBar: some View {
         HStack(spacing: 10) {
             Button(action: closeAdvanced) {
-                Label("Back", systemImage: "chevron.left")
+                Label(launcherString("Back"), systemImage: "chevron.left")
             }
             .keyboardShortcut(.cancelAction)
-            .accessibilityLabel("Back to game settings")
+            .accessibilityLabel(launcherString("Back to game settings"))
             Button("") { closeAdvanced() }
                 .keyboardShortcut("[", modifiers: .command)
                 .opacity(0).frame(width: 0, height: 0).accessibilityHidden(true)
-            Text("Advanced settings").font(.headline).lineLimit(1)
+            Text(launcherString("Advanced settings")).font(.headline).lineLimit(1)
             Spacer(minLength: 12)
             Button(action: start) {
-                Label("Play", systemImage: "play.fill").font(.system(.body, design: .rounded).weight(.semibold)).padding(.horizontal, 8)
+                Label(launcherString("Play"), systemImage: "play.fill").font(.system(.body, design: .rounded).weight(.semibold)).padding(.horizontal, 8)
             }
             .buttonStyle(.glassProminent).buttonBorderShape(.capsule).controlSize(.regular)
             .keyboardShortcut(.defaultAction)
@@ -269,21 +269,21 @@ struct LauncherView: View {
         HStack(alignment: .center, spacing: 20) {
             GameIcon(art: Self.art, side: Self.icon)
             VStack(alignment: .leading, spacing: 0) {
-                Text(info("CFBundleName") ?? "Game").font(.system(.title, design: .rounded).weight(.bold)).lineLimit(3)
+                Text(info("CFBundleName") ?? launcherString("Game")).font(.system(.title, design: .rounded).weight(.bold)).lineLimit(3)
                     .fixedSize(horizontal: false, vertical: true)
                     .help(info("CFBundleName") ?? "")
                 Group {
                     if checkingShown {
                         HStack(spacing: 6) {
                             ProgressView().controlSize(.small)
-                            Text("Checking the cloud save…").foregroundStyle(.secondary)
-                            Button("Play Without It") { checking = false; checkingShown = false; SaveCheck.apply("offline"); done(true) }
+                            Text(launcherString("Checking the cloud save…")).foregroundStyle(.secondary)
+                            Button(launcherString("Play Without It")) { checking = false; checkingShown = false; SaveCheck.apply("offline"); done(true) }
                                 .buttonStyle(.link)
                         }
                         .lineLimit(1)
                         .transition(.opacity)
                     } else {
-                        Text(([Self.publisher] + ["Ver. \(info("CFBundleShortVersionString") ?? "1.0")"]).compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
+                        Text(([Self.publisher] + [String(format: launcherString("Ver. %@"), info("CFBundleShortVersionString") ?? "1.0")]).compactMap { $0 }.joined(separator: " · ")).foregroundStyle(.secondary)
                             .lineLimit(1)
                             .transition(.opacity)
                     }
@@ -291,7 +291,7 @@ struct LauncherView: View {
                 .font(.callout)
                 .padding(.top, 3)
                 Button { start() } label: {
-                    Label("Play", systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).padding(.horizontal, 30)
+                    Label(launcherString("Play"), systemImage: "play.fill").font(.system(.title3, design: .rounded).weight(.semibold)).padding(.horizontal, 30)
                 }
                 .buttonStyle(.glassProminent)
                 .controlSize(.extraLarge)
@@ -331,8 +331,8 @@ struct LauncherView: View {
     /// Whether this window shows at all, as a welcome window asks it: a checkbox on its last line, not a row among the game's settings.
     private var lastLine: some View {
         VStack(spacing: 5) {
-            Toggle("Show this window at launch", isOn: $show).toggleStyle(.checkbox)
-            if !show { Text("Hold Option (⌥) while opening the app to see it again.").font(.footnote) }
+            Toggle(launcherString("Show this window at launch"), isOn: $show).toggleStyle(.checkbox)
+            if !show { Text(launcherString("Hold Option (⌥) while opening the app to see it again.")).font(.footnote) }
         }
         .foregroundStyle(.secondary)
         .frame(maxWidth: .infinity)
@@ -355,7 +355,7 @@ struct LauncherView: View {
             DispatchQueue.main.async {
                 guard checking, check == mine else { return }   // the player played without it
                 checking = false; checkingShown = false
-                switch SaveCheck.ask(r, cancel: "Cancel") {
+                switch SaveCheck.ask(r, cancel: launcherString("Cancel")) {
                 case .play(let choice): SaveCheck.apply(choice); done(true)
                 case .retry: start()
                 case .cancel: break   // back to the window, nothing chosen
@@ -381,19 +381,19 @@ private struct MicrophoneDeviceRow: View {
 
     private var options: [[String]] {
         let value = fixed ?? savedDevice
-        return [["default", "System Default"]]
-            + (value != "default" && !devices.contains { $0.uid == value } ? [[value, "Selected device unavailable"]] : [])
+        return [["default", launcherString("System Default")]]
+            + (value != "default" && !devices.contains { $0.uid == value } ? [[value, launcherString("Selected device unavailable")]] : [])
             + devices.map { [$0.uid, $0.name] }
     }
 
     var body: some View {
         HStack(spacing: 12) {
             RowLabel(icon: "waveform.badge.mic") {
-                Text("Microphone input").opacity(fixed == nil ? 1 : 0.5)
-                if fixed != nil { Text("Set at launch or by an env file").font(.footnote).foregroundStyle(.secondary) }
+                Text(launcherString("Microphone input")).opacity(fixed == nil ? 1 : 0.5)
+                if fixed != nil { Text(launcherString("Set at launch or by an env file")).font(.footnote).foregroundStyle(.secondary) }
             }
             Spacer(minLength: 8)
-            MenuChoice(title: "Microphone input", options: options, value: fixed ?? savedDevice, set: { savedDevice = $0 })
+            MenuChoice(title: launcherString("Microphone input"), options: options, value: fixed ?? savedDevice, set: { savedDevice = $0 })
                 .disabled(fixed != nil)
         }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
@@ -485,14 +485,14 @@ struct CloudSavesRow: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            RowLabel(icon: "icloud", changed: fixed == nil && !folder.isEmpty, changedHelp: "Cloud saves enabled") {
+            RowLabel(icon: "icloud", changed: fixed == nil && !folder.isEmpty, changedHelp: launcherString("Cloud saves enabled")) {
                 HStack(spacing: 6) {
-                    Text("Cloud saves")
-                    InfoButton(title: "Cloud saves", text: "Shares this game's save with the iPhone app through a folder in iCloud Drive: choose the folder the iPhone app uses. A save that is replaced is kept in the save's backups folder.")
+                    Text(launcherString("Cloud saves"))
+                    InfoButton(title: launcherString("Cloud saves"), text: launcherString("Shares this game's save with the iPhone app through a folder in iCloud Drive: choose the folder the iPhone app uses. A save that is replaced is kept in the save's backups folder."))
                 }
                 Group {
                     if let fixed {
-                        FolderPath(path: fixed, suffix: " (env.txt)")
+                        FolderPath(path: fixed, suffix: launcherString(" (env.txt)"))
                     } else if !folder.isEmpty {
                         FolderPath(path: folder)
                     }
@@ -502,13 +502,13 @@ struct CloudSavesRow: View {
             Spacer(minLength: 8)
             if fixed == nil {
                 if folder.isEmpty {
-                    Button("Choose Folder…", action: choose)
+                    Button(launcherString("Choose Folder…"), action: choose)
                 } else {
-                    Menu("Change…") {
-                        Button("Choose Another Folder…", action: choose)
-                        Button("Show in Finder") { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder) }
+                    Menu(launcherString("Change…")) {
+                        Button(launcherString("Choose Another Folder…"), action: choose)
+                        Button(launcherString("Show in Finder")) { NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: folder) }
                         Divider()
-                        Button("Turn Off Cloud Saves") { folder = "" }
+                        Button(launcherString("Turn Off Cloud Saves")) { folder = "" }
                     }
                     .fixedSize()
                 }
@@ -519,8 +519,8 @@ struct CloudSavesRow: View {
     private func choose() {
         let panel = NSOpenPanel()
         panel.canChooseDirectories = true; panel.canChooseFiles = false; panel.allowsMultipleSelection = false; panel.canCreateDirectories = true
-        panel.prompt = "Use for Cloud Saves"
-        panel.message = "The folder the iPhone app chose in its launcher's Cloud saves"
+        panel.prompt = launcherString("Use for Cloud Saves")
+        panel.message = launcherString("The folder the iPhone app chose in its launcher's Cloud saves")
         panel.directoryURL = URL(fileURLWithPath: folder.isEmpty ? Self.drive : folder)
         if panel.runModal() == .OK, let url = panel.url { folder = url.path }
     }
@@ -538,7 +538,7 @@ struct CloudSavesRow: View {
     /// A path under iCloud Drive as the Finder and the Files app name it: iCloud Drive › Documents › dev › Zelda; any other path as it is
     static func shown(_ path: String) -> String {
         guard path == drive || path.hasPrefix(drive + "/") else { return path }
-        return (["iCloud Drive"] + path.dropFirst(drive.count).split(separator: "/").map(String.init)).joined(separator: " › ")
+        return ([launcherString("iCloud Drive")] + path.dropFirst(drive.count).split(separator: "/").map(String.init)).joined(separator: " › ")
     }
 }
 
@@ -572,14 +572,14 @@ private final class Launcher: NSObject, NSApplicationDelegate, NSWindowDelegate 
     init(_ model: LauncherModel) { self.model = model }
 
     func applicationDidFinishLaunching(_ n: Notification) {
-        let name = info("CFBundleName") ?? "Game"
+        let name = info("CFBundleName") ?? launcherString("Game")
         let menu = NSMenu(), item = NSMenuItem(), app = NSMenu()
-        app.addItem(withTitle: "Hide \(name)", action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
+        app.addItem(withTitle: String(format: launcherString("Hide %@"), name), action: #selector(NSApplication.hide(_:)), keyEquivalent: "h")
         app.addItem(.separator())
-        app.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
-        app.addItem(withTitle: "Close Window", action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
+        app.addItem(withTitle: launcherString("Minimize"), action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
+        app.addItem(withTitle: launcherString("Close Window"), action: #selector(NSWindow.performClose(_:)), keyEquivalent: "w")
         app.addItem(.separator())
-        app.addItem(withTitle: "Quit \(name)", action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
+        app.addItem(withTitle: String(format: launcherString("Quit %@"), name), action: #selector(NSApplication.terminate(_:)), keyEquivalent: "q")
         item.submenu = app; menu.addItem(item); NSApp.mainMenu = menu
         let w = LauncherWindowLayout.makeWindow(title: name)
         w.delegate = self

@@ -90,6 +90,20 @@ lets_go_frame_period_binding = [{
 }]
 
 
+# Trinity's refreshRate default is FPS30 (1) when the configuration has no
+# value. Select FPS60 (0) on that path. The game uses the same setting for the
+# initial NVN interval and its frame clocks. Explicit config values take the
+# other branch. Both parser layouts have the same fallback instruction.
+trinity_refresh_rate = [
+    {'name': 'Trinity 60 fps refresh rate', 'size': size, 'fingerprints': [fingerprint],
+     'cuts': [(0x3e0, '28008052', '08008052', 'default refreshRate to FPS60')]}
+    for size, fingerprint in (
+        (2824, '895e8ea3bfca304a45d6c32dc8fa6e0d3fa7a89e4cc5d1f3fe6401675f863eaa'),
+        (2768, 'acc4988bc1d3552528238b5c3054e43d41a968f151b2841067c7f807e3d43637'),
+    )
+]
+
+
 # Both SONIC FORCES profiles opt in. Select divisor 1 at startup and on the
 # loading event to render after each 1/60 s update. Keep the engine's clock
 # and its scene rate setter.

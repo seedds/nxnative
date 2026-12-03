@@ -112,6 +112,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine` |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
@@ -709,6 +710,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: Unique matches in Sword 1.0.0 and 1.3.2 and Shield 1.3.2. Let’s Go, Pikachu! 1.0.2 has different app setters and a different presentation routine: Pokémon Sword 60 Hz scheduler. The game’s app selects both periods before the engine paces presentation and scales updates. The three changes apply together and the engine keeps its duration table.
 
 - **function-matched** (`main` of builds without CUTS): Pokémon Sword 60 Hz scheduler: 3 functions, 3 cuts
+
+### Pokémon Violet
+
+[Pokémon Violet](../../dm/games/01008F6008C5E000/README.md), `01008F6008C5E000`, [patches.py](../../dm/games/01008F6008C5E000/patches.py).
+
+- **`engine`**, frame rate, at goal, checked: the refreshRate parser matches Violet 1.0.0 and 4.0.0 and Scarlet 4.0.0. Violet 4.0.0 selects a one-refresh interval and a 16.67 ms engine step on Mac: Trinity 60 fps refresh rate. Violet opts into Trinity's FPS60 default. The host already honors the interval the engine requests
+
+- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
 
 ### Pokémon: Let's Go, Eevee!
 

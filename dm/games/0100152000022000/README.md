@@ -2,7 +2,7 @@
 
 Updates 4.0.0 (v1441792) and 4.0.1 (v1507328) over the base game, SDK 4.4.0, the oldest SDK until [Bayonetta 2](../01007960049A0000/README.md)'s 3.6.0. Nintendo's sead / agl / gsys engine with NintendoWare (G3d, Ui2d, Vfx, Atk) and Pia networking, on NVN. Modules `main`, `subsdk0` (the SDK's movie library: the menus' H.264 previews) and `sdk`. RomFS is mostly Yaz0-compressed SARC (`.szs`), BFRES models and BNTX textures, which the game reads itself. Plays on the iPhone (A20 Pro): 60 fps docked with about 6 ms of GPU time a frame, a 2.4 GB footprint with 3.7 GB of headroom, no audio underruns. Mii heads draw nothing (no firmware); see [Miis](#miis).
 
-The 4.0.1 build has the same `subsdk0` and `sdk` build IDs as 4.0.0 and a different `main` build ID. This profile has no build-specific function patches. [A 4.0.1 iPhone report](https://github.com/seedds/nxnative/issues/281) covers the title, menus and a complete three-lap Grand Prix race after the shared notification-wait fix. A second 4.0.1 build from current upstream, with Booster Course DLC and a derived profile, completed a full race on an iPhone 15 Pro Max (iOS 27.0.1) and on a Mac. The registered profile's combined shader tables and Mac build passed shader and pipeline prebuild checks; gameplay on a build made from this registered profile has not yet been tested. A build from the registered profile needs both update NSPs in the input folder.
+The 4.0.1 build has the same `subsdk0` and `sdk` build IDs as 4.0.0 and a different `main` build ID. Only the 4.0.1 main module has the [widescreen patch](#wider-screen). [A 4.0.1 iPhone report](https://github.com/seedds/nxnative/issues/281) covers the title, menus and a complete three-lap Grand Prix race after the shared notification-wait fix. A second 4.0.1 build from current upstream, with Booster Course DLC and a derived profile, completed a full race on an iPhone 15 Pro Max (iOS 27.0.1) and on a Mac. The registered profile's combined shader tables and Mac build passed shader and pipeline prebuild checks; gameplay on a build made from this registered profile has not yet been tested. A build from the registered profile needs both update NSPs in the input folder.
 
 Brought up on the Mac from 4.0.0: boot, the title with its demo race, the Mii pick, the menus (their movie previews play), a 50cc Grand Prix race at Mario Kart Stadium to its results, and a second boot that loads the save. 60 fps (p50 16.7 ms), sound; about 2.4 GB resident and 1.26 GB of Metal allocations in the race, flat over minutes.
 
@@ -43,6 +43,14 @@ The game builds Mii heads from the console's MiiModel system data, starting at b
 
 - **Resolved: a 2D array in a cube slot.** As a race loads, the game binds a one-layer 2D array (format 0x44) at slot 10 of two pixel shaders that declare a cube there, and it was bound as is (`texture type mismatch … declares slot 10 as Metal type 5, texture … is type 3`). The zero cube is now bound for a 2D array of fewer than six layers in a cube slot (`tex_fit`).
 - The race records conditional rendering as a course loads; the host evaluates it at replay.
+
+### Wider screen
+
+Update 4.0.1 can render a wider horizontal field of view. Select **Match screen** on an iPhone, a fixed **19.5:9** or **21:9**, or **16:9** for the original picture. The 1080-pixel output height and 720-unit logical height stay fixed. For example, 19.5:9 renders at 2340×1080 with a 1560×720 layout. The patch checks the main module build ID. Update 4.0.0 keeps the original dimensions.
+
+The output getter at `main+0x87de00` and the logical-size pair at `main+0xf73cf4` feed the renderer, viewport and cameras. Widening only the output left stale pixels beside the race. The original 88 MiB render-target pool also ran out of space on pause. Its allocation at `main+0x3c735c` now scales with pixel area and rounds up to 64 KiB. Expanding the UI camera bounds at `main+0x3cebf4` keeps text and HUD elements in proportion. The pane helper widens full-screen backdrops and scales the decorative menu background to cover the screen.
+
+Mario Kart 8 Deluxe 4.0.1 with the Booster Course Pass passed a widescreen playtest on a physical iPhone 17. On Mac, a 19.5:9 run completed all three laps of Mario Kart Stadium, including pause and resume. Two brief transitions remain imperfect. The initial white overlay ends at the original frame edge, and the loading screen can briefly appear squeezed as a race starts.
 
 ## Files and shaders
 
@@ -86,6 +94,8 @@ When the other game quits, it logs `lan: http removed 192.0.2.11 reason=gone`. I
 The Mac launcher only asks for access, so it never logs `discovery http`, and nothing is advertised under its name.
 
 ## Found on this game
+
+- [Build-gated wider screen dimensions](../../../docs/reference/rendering.md#build-gated-wider-screen-dimensions) let the launcher expose the wider ratios supported by 4.0.1.
 
 - [LAN rooms across nxnative devices](../../../docs/reference/services.md#lan-rooms-across-nxnative-devices).
 

@@ -16,6 +16,8 @@ program_id	0100152000022000
 name	Mario Kart 8 Deluxe
 ipa	MarioKart8Deluxe.ipa
 app_category	public.app-category.racing-games
+# Horizontal screen-shape stubs in patches.py (4.0.1 only); the launcher checks the rewritten build's SCREEN_WIDE capability.
+screen_aspect	wide
 
 # ---- Versions ----
 # both merged update copies are extracted; the base game's own build IDs are added when needed

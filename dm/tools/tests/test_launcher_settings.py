@@ -32,6 +32,23 @@ def rows_with_languages(listed):   # the settings rows, by variable, of a game w
 
 
 class LauncherSettingsTests(unittest.TestCase):
+    def test_wider_picture_requires_the_loaded_build_capability(self):
+        gid = '0100152000022000'
+        self.assertNotIn('DM_SCREEN_ASPECT', build(gid, 'nvn'))
+        for platform, default in (('ios', 'auto'), ('mac', '0')):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                    patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                (Path(tmp) / 'main.fixups.tsv').write_text('# SCREEN_WIDE\t1\n')
+                rows = [s for s in settings.build(gid, tmp, Path(tmp) / 'control.nacp')['settings']
+                        if s['env'] == 'DM_SCREEN_ASPECT']
+                self.assertEqual(len(rows), 1)
+                self.assertEqual(rows[0]['default'], default)
+                options = dict(rows[0]['options'])
+                self.assertEqual('auto' in options, platform == 'ios')
+                self.assertIn('0', options)
+                self.assertNotIn('1.43', options)
+
     def test_game_language_row_offers_the_games_own_or_every_language_when_unknown(self):
         self.assertNotIn('DM_LANG', rows_with_languages(['ja']))   # one language: nothing to pick
         s = rows_with_languages(['en-US', 'ja'])['DM_LANG']

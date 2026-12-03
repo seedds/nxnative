@@ -523,6 +523,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
+        else if (!strcmp(key, "SCREEN_WIDE")) m->screen_wide = v == 1;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
@@ -591,11 +592,13 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+static int g_screen_wide;
 static void install_fps_state(module_t *m) {
-    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
+    size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : (m->screen_wide ? 0xac : 0x40);
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
     if (m->fps_state_off > m->size || m->size - m->fps_state_off < need || m->fps_state_off < m->key_page_off + m->key_page_size) die("%s: frame step state page out of range", m->name);
     dm_fps_state = m->base + m->fps_state_off; g_fps_mod = m->name; dm_fps_step_max = (int)m->step_max;
+    g_screen_wide = m->screen_wide != 0;
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
@@ -638,13 +641,27 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
-    // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
+    // Screen shape: DM_SCREEN_ASPECT, the screen's width / height. Taller ratios between 1.3 and 1.77 make builds with screen-shape stubs
     // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
-    // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
+    // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9.
+    // SCREEN_WIDE builds instead keep the heights and expand the widths (+0xa0 output, +0xa4 layout), for ratios above 16:9 up to 2.5.
     const char *as = getenv("DM_SCREEN_ASPECT");
     if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
         char *end; float a = strtof(as, &end);
-        if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
+        if (end != as && !*end && g_screen_wide && a > 16.0f / 9.0f && a <= 2.5f) {
+            // Horizontal expansion has separate fields: taller-screen stubs must
+            // never interpret a wider screen as a reduced vertical field of view.
+            uint32_t lw = (uint32_t)(720.0f * a / 8.0f + 0.5f) * 8;
+            uint32_t ow = lw * 3 / 2;
+            memcpy(dm_fps_state + 0xa0, &ow, 4);
+            memcpy(dm_fps_state + 0xa4, &lw, 4);
+            uint32_t lh = 720;
+            memcpy(dm_fps_state + 0xa8, &lh, 4);
+            extern void mtl_present_screen(uint32_t w, uint32_t h);
+            mtl_present_screen(ow, 1080);
+            LOG("%s: horizontal screen shape %.3f: output %ux1080, layout %ux720 (requires wider-screen stubs)", g_fps_mod, a, ow, lw);
+        }
+        else if (end == as || *end || g_screen_wide || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: unsupported width / height; keeping 16:9", as);
         else {
             uint32_t oh = (uint32_t)(1920.0f / a / 48.0f + 0.5f) * 48, lh = oh * 2 / 3; float lf = (float)lh;
             memcpy(dm_fps_state + 0x48, &oh, 4); memcpy(dm_fps_state + 0x4c, &lh, 4); memcpy(dm_fps_state + 0x50, &lf, 4);

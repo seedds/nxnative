@@ -16,7 +16,7 @@ settings = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(settings)
 
 BOTW, WONDER = '01007EF00011E000', '010015100B514000'
-PERFORMANCE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_MTL4', 'DM_PSO_PREBUILD', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD']
+PERFORMANCE_NVN = ['DM_PRESENT_SNAP', 'DM_PSO_MTL4', 'DM_PSO_PREBUILD', 'DM_PSO_WARM_MAX', 'DM_NVN_ENC_THREAD', 'DM_FPS_HOLD', 'DM_METAL_HUD']
 
 
 def build(gid, api, platform=None):
@@ -169,7 +169,11 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual([e for e, s in botw.items() if s['section'] == 'Performance'], PERFORMANCE_NVN)
         self.assertEqual(botw['DM_PSO_MTL4']['default'], '1')   # pso_mtl4 on
         self.assertEqual((wonder['DM_PRESENT_SNAP']['default'], wonder['DM_PSO_MTL4']['default']), ('0', '0'))
-        self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '1', '0'))   # the host's iOS defaults
+        self.assertEqual((botw['DM_PSO_PREBUILD']['default'], botw['DM_PSO_WARM_MAX']['default'], botw['DM_NVN_ENC_THREAD']['default'], botw['DM_METAL_HUD']['default']), ('1', '0', '1', '0'))   # the host's iOS defaults
+        self.assertEqual((botw['DM_PSO_WARM_MAX']['kind'], botw['DM_PSO_WARM_MAX']['section']), ('choice', 'Performance'))
+        self.assertEqual(botw['DM_PSO_WARM_MAX']['options'], [['0', 'No limit'], ['3000', '3000'], ['6000', '6000'], ['12000', '12000'], ['20000', '20000'], ['30000', '30000']])
+        self.assertNotIn('DM_PSO_WARM_MAX', build('0100535012974000', 'vulkan'))
+        self.assertNotIn('DM_PSO_WARM_MAX', build('010014E00DB56000', 'gl'))
         self.assertEqual(list(dict.fromkeys(s['section'] for s in botw.values())), ['Game', 'Controls', 'Performance'])
         self.assertNotIn('DM_FPS_HOLD', wonder)   # no frame step, as the Frame rate row
         self.assertIn('first start', botw['DM_PSO_PREBUILD']['note'])   # it runs once in the prepare step, before the first frame

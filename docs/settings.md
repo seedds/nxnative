@@ -227,6 +227,13 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 - **When to change it:** turn it off if you don't want to wait at that first start.
 - **Cost:** on, a wait of a few minutes once. Off, no wait, but a pipeline seen for the first time makes the game stall briefly while it is built, until the archive holds it.
 
+### Startup shader limit
+
+Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Choosing a limit (such as `6000`) prepares your device's own list (`pso_user.tsv`) first, stops early under OS memory pressure or low memory headroom, and promotes shaders built during play into your device's list for the next launch. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
+
+- **When to change it:** set a limit (for example `6000`) on tighter-memory devices when a large community prewarm list makes startup slow or pushes the app into out-of-memory crashes.
+- **Cost:** lowering the limit shortens startup and uses less upfront memory, at the cost of compiling skipped shaders while playing (stutters until your device's list grows).
+
 ### Encode thread
 
 The app turns the game's graphics commands into Metal commands on a thread of its own instead of the game's submitting thread, so the game's thread can go on sooner (in Breath of the Wild about 4 ms per frame instead of 8; in Donkey Kong Bananza's heavy checkpoint save on M1 Max, 49.85 → 56.75 fps). Frame buffering needs it for games that present their frames from another thread than the one that draws them. It is on by default on both iPhone and Mac.
@@ -339,6 +346,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Frame buffering | `DM_PRESENT_SNAP` | `1`, `0` |
 | Metal 4 pipelines | `DM_PSO_MTL4` | `1`, `0` |
 | Pipeline prebuild | `DM_PSO_PREBUILD` | `1`, `0` |
+| Startup shader limit | `DM_PSO_WARM_MAX` | `0` no limit (default), or a positive row cap (launcher offers `3000` to `30000`) |
 | Encode thread | `DM_NVN_ENC_THREAD` | `1`, `0` |
 | Hold frames when late | `DM_FPS_HOLD` | `on`, `off` |
 | Performance HUD | `DM_METAL_HUD` | `1`, `0` |

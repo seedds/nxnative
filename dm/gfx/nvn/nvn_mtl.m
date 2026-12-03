@@ -15544,25 +15544,19 @@ static uint64_t warm_avail_bytes(void) {
     return 0;
 #endif
 }
-// Maximum manifest rows to prewarm upfront (0 = unbounded). On iOS, community manifests can hold 30,000+ whole-game
-// pipelines whose upfront MTLDevice compilation exceeds AGX's compiled-variants footprint limit and copies gigabytes of
-// .metallib data into malloc before frame 1 (#3494, #3561). Default to 6,000 rows on iOS (prioritizing pso_user.tsv
-// first) and unbounded on macOS, offline prebuild (g_pre_tool), or explicit DM_PSO_MANIFEST=<path>. DM_PSO_WARM_MAX=<n>
-// overrides (0 = unbounded).
-#define DM_IOS_WARM_MAX_DEFAULT 6000L
-static long warm_max_lines(const char *manifest_env) {
+// Maximum manifest rows to prewarm upfront (0 = no limit). Defaults to 0 (no limit) on both macOS and iOS and for
+// offline prebuild (g_pre_tool). DM_PSO_WARM_MAX=<n> (> 0) caps upfront prewarm (prioritizing pso_user.tsv first) and
+// stops workers early on OS memory pressure or low headroom — exposed as the launcher's "Startup shader limit" setting
+// for tighter-memory devices (#3494, #3561, #3625).
+static long warm_max_lines(void) {
     if (g_pre_tool) return 0;
     const char *e = getenv("DM_PSO_WARM_MAX");
     if (e && *e) {
+        errno = 0;
         char *end = NULL; long v = strtol(e, &end, 10);
-        if (end != e && *end == '\0' && v >= 0) return v;
+        if (errno == 0 && end != e && *end == '\0' && v >= 0) return v;
     }
-    if (manifest_env && *manifest_env) return 0;
-#if TARGET_OS_OSX
     return 0;
-#else
-    return DM_IOS_WARM_MAX_DEFAULT;
-#endif
 }
 static void warm_budget_begin(int bounded) {
     atomic_store(&g_warm_budget_stop, 0);
@@ -16024,9 +16018,9 @@ static NSArray<NSString *> *warm_paths(const char *e) {
     int has_dl = dl && (!seed || ![dl isEqualToString:seed]) && [NSFileManager.defaultManager fileExistsAtPath:dl];
     NSString *user = pso_user_path();
     int has_user = user && [NSFileManager.defaultManager fileExistsAtPath:user];
-    // When prewarm is bounded (iOS default or DM_PSO_WARM_MAX > 0), prioritize this device's pso_user.tsv before
+    // When prewarm is bounded (DM_PSO_WARM_MAX > 0), prioritize this device's pso_user.tsv before
     // whole-game community manifests so the player's active areas warm first within the budget.
-    int user_first = !TARGET_OS_OSX || warm_max_lines(e) > 0;
+    int user_first = warm_max_lines() > 0;
     if (user_first && has_user) [all addObject:user];
     if (has_seed) [all addObject:seed];
     if (has_dl) [all addObject:dl];
@@ -16167,7 +16161,7 @@ static void warm_start(void) {
     warm_load_begin();
     pso4_init();   // the pipeline archive opens before the prewarm builds from it
     g_warm_t0 = bp_now();
-    long cap = warm_max_lines(manifest_env);
+    long cap = warm_max_lines();
     warm_budget_begin(cap > 0);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {

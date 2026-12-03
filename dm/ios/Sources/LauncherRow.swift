@@ -166,6 +166,7 @@ enum Symbols {
         "DM_PRESENT_SNAP": "square.3.layers.3d",
         "DM_PSO_MTL4": "bolt",
         "DM_PSO_PREBUILD": "hammer",
+        "DM_PSO_WARM_MAX": "flame",
         "DM_NVN_ENC_THREAD": "cpu",
         "DM_FPS_HOLD": "timer",
         "DM_METAL_HUD": "chart.xyaxis.line",

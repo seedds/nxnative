@@ -182,3 +182,13 @@
 "setting.DM_ROTATION.option.landscape" = "Landscape";
 "setting.DM_ROTATION.option.portrait" = "Portrait";
 "setting.DM_SCREEN_ASPECT.option.1.6" = "MacBook (16:10)";
+"setting.DM_VARIABLE_STEP.label" = "Variable frame rate";
+"setting.DM_VARIABLE_STEP.note" = "Advances the game by the time each frame took. Heavy scenes can run between 30 and 60 fps.";
+"setting.DM_PSO_WARM_MAX.label" = "Startup shader limit";
+"setting.DM_PSO_WARM_MAX.note" = "Caps how many shaders prepare before the first frame, warming your device's list first and stopping early under memory pressure. Lower values save startup time and memory, with more shader compilation during play.";
+"setting.DM_PSO_WARM_MAX.option.0" = "No limit";
+"setting.DM_PSO_WARM_MAX.option.3000" = "3000";
+"setting.DM_PSO_WARM_MAX.option.6000" = "6000";
+"setting.DM_PSO_WARM_MAX.option.12000" = "12000";
+"setting.DM_PSO_WARM_MAX.option.20000" = "20000";
+"setting.DM_PSO_WARM_MAX.option.30000" = "30000";

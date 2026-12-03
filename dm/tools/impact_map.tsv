@@ -170,6 +170,9 @@ dm/host/net_socket.h	hle:_ZN2nn4nifm*	the network-mode host address nifm reports
 dm/host/hle_net_backend.c:dm_net_ipconfig|net_ip_scan	hle:_ZN2nn4nifm*	the network-mode host address nifm reports
 dm/host/hle_net_backend.c	hle:_ZN2nn6socket*	network-mode IPv4 sockets, on-link LAN isolation, additive broadcast, and event descriptors on Darwin
 dm/host/hle_net_resolve.c	hle:_ZN2nn6socket*	network-mode IPv4 name resolution and cancellable host lookups (DM_NETWORK=online; literals only in lan)
+dm/host/ssl_backend.h	hle:_ZN2nn3ssl*	online-mode nn::ssl TLS client interface (DM_NETWORK=online; offline and lan stay cut)
+dm/host/hle_ssl.c	hle:_ZN2nn3ssl*	nn::ssl C++ and C entry points (DM_NETWORK=online TLS; offline and lan keep offline answers)
+dm/host/hle_ssl_apple.m	hle:_ZN2nn3ssl*	SecureTransport / SecTrust TLS backend over guest network sockets (DM_NETWORK=online)
 dm/host/dm_lan_peers.h	hle:_ZN2nn6socket*	LAN peers: the addresses network-mode sockets send to and accept from
 dm/host/dm_lan_peers.h	hle:_ZN2nn4nifm*	LAN peers: the Wi-Fi address nifm reports
 dm/host/lan_discovery.m	hle:_ZN2nn6socket*	LAN peer discovery: the addresses network-mode sockets send to and accept from

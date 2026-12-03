@@ -333,6 +333,15 @@ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 run: $(B)/t_net_resolve
 $(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
+# Online-mode TLS (DM_NETWORK=online, hle_ssl.c, hle_ssl_apple.m) against a local test server (test_ssl_transport.py); `offline` and `lan` check offline answers
+run: ssl
+.PHONY: ssl
+ssl: $(B)/t_ssl
+	$(B)/t_ssl offline $(QUIET)
+	$(B)/t_ssl lan $(QUIET)
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
+$(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
 run: $(B)/t_ldn
 $(B)/t_ldn: t_ldn.c ../hle_ldn.c ../net_socket.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ldn.c
@@ -588,7 +597,7 @@ asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
 TSAN_T = t_audio t_audio_in t_audio_stats t_audio_device t_thread_leak t_oe t_fs_commit_list t_fs_case t_save_sync t_condvar t_condvar_old t_preempt t_system_event t_notify_sched t_handoff_wait t_altstack t_sync_wait t_arbitrate_lock t_ue_heap_span
-TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ldn t_account t_nfc
+TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account t_nfc
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
@@ -600,6 +609,9 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net
 	$(B)/t_net --online
 	$(B)/t_net_resolve
+	$(B)/t_ssl offline
+	$(B)/t_ssl lan
+	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_ldn
 	$(B)/t_audio
 	$(B)/t_audio_in

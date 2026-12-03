@@ -506,7 +506,9 @@ class OodleTables(unittest.TestCase):
     def stop(self):
         if ss._OODLE:
             p = ss._OODLE[0]; assert p.stdin
-            p.stdin.close(); p.wait(); ss._OODLE = None
+            with contextlib.suppress(BrokenPipeError):   # a stand-in that exits at once (gone=True) can do so before oodle_ask's request is written, leaving it buffered; close still closes the pipe
+                p.stdin.close()
+            p.wait(); ss._OODLE = None
 
     def host(self, say='', gone=False):
         self.stop()

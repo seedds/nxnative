@@ -1,11 +1,26 @@
 """Shared DM_NVN_PASSDUMP parsing and attachment byte-size helpers for the tbdr_* analysis tools."""
 import re
 
+# Attachment bytes/pixel keyed by MTLPixelFormat raw value.
+# Combined Depth32Float_Stencil8 (260) is 5 bytes total (4B depth + 1B stencil);
+# tbdr_budget.py splits d/s rows 4/1.
 BPP = {
+    10: 1, 20: 2, 25: 2, 30: 2,
+    53: 4, 55: 4, 60: 4, 65: 4,
     70: 4, 71: 4, 80: 4, 81: 4, 90: 4, 92: 4, 93: 4,
-    115: 8, 125: 16, 55: 4, 25: 2, 65: 4, 105: 4, 103: 4,
-    252: 4, 250: 2, 260: 5, 255: 4, 10: 1, 20: 2, 30: 2,
-    60: 4, 53: 4,
+    103: 8, 105: 8, 115: 8, 125: 16,
+    250: 2, 252: 4, 255: 4, 260: 5,
+}
+
+# Sampled texture bytes/texel: shares BPP for uncompressed formats, adds BC1–BC7
+# compressed formats (130–153), and overrides Depth32Float_Stencil8 (260) to 4
+# because texture sampling reads only the 32-bit float depth plane, not stencil.
+TBPP = {
+    **BPP,
+    130: 0.5, 131: 0.5, 132: 1, 133: 1, 134: 1, 135: 1,
+    140: 0.5, 141: 0.5, 142: 1, 143: 1,
+    150: 1, 151: 1, 152: 1, 153: 1,
+    260: 4,
 }
 
 _P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?:.*? lv(\d+))?(?:.*? sl(\d+))?.*?\b(clear|load|dontcare)')

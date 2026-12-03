@@ -7979,6 +7979,7 @@ static struct {
     uint8_t clear_c[8]; MTLClearColor cc[8]; uint64_t clear_c_bar[8];   // clear_c_bar[i]: g_fb_bar + 1 when OP_CLEAR_COLOR ran (0 = unset -> current g_fb_bar)
     uint8_t clear_d, clear_s; double cd; uint32_t cs;
     p_scissor sc; int has_sc;
+    uint8_t dup_prefer;   // preferred attached slots when R.rt aliases one subresource at several colour slots (rt_dup_omit)
 } R;
 
 static id<MTL4RenderCommandEncoder> g_enc;
@@ -8013,7 +8014,7 @@ static void ts_boundary(void) {   // the end of a segment and the start of the n
 static int enc_open(void) { return g_enc != nil; }
 // Target info of the current render pass: determined once from the attachments at rp_begin and shared by all draws in the pass (pipeline key, depth-stencil, viewport / scissor all depend only on it)
 static struct { uint32_t cfmt[8], dfmt, sfmt, samples; int hd, hs; NSUInteger tw, th; uint64_t serial; int layered;
-    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; } g_pass;
+    const void *dsrc, *dheap; int dlv, dsl; NSUInteger dw, dh; uint8_t dup_omit; } g_pass;
 static int g_rp_layered;   // the pass about to open is for a vertex shader that writes the layer (draw → rp_begin_ex)
 // Slice-merged passes (DM_NVN_SLICE_MERGE, on by default; 0 off): consecutive passes that each draw into another layer of one level of the same array or cube texture,
 // with nothing between them but state, uniform updates and draws (no game barrier, clear, copy or dispatch: sm_scan), run as one layered pass. Each draw reaches its layer through a vertex
@@ -8454,7 +8455,7 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
     if (g_nua_pend) ua_flush(1);
     AP_E(0);
 }
-    if (g_unb) { g_unb = 0; R.rt = g_unb_rt; }   // finalize the old attachments and queued mesh draws before applying the unbind
+    if (g_unb) { g_unb = 0; R.rt = g_unb_rt; R.dup_prefer = 0; }   // finalize the old attachments and queued mesh draws before applying the unbind
 }
 // The format an attachment is actually attached with: the view's format if the view changes the format and can be attached, otherwise the base texture's. Shared by attaching (attach) and pipeline prediction (pso_predict_rest) so both agree --
 // prediction used the base format, so for a pass written through an sRGB view (Mario's last pass) the predicted pipeline had the wrong format and the real one was compiled at the first draw (from d2r-mobile e2a0c9a9b)
@@ -8538,19 +8539,78 @@ static MTLPixelFormat rt_view_fmt(id<MTLTexture> base, const view_t *v, int has_
     if (tex_need_pfv(base.pixelFormat, (MTLPixelFormat)pf) && !(base.usage & MTLTextureUsagePixelFormatView)) return base.pixelFormat;
     return (MTLPixelFormat)pf;
 }
-// The same texture level / layer attached at more than one colour slot: only the first is attached, later ones are not (their writes are dropped). The G-buffer passes of The Legend of Zelda: Breath of the Wild attach the albedo and another buffer twice each
-// (c1 = c2, c3 = c4), and the channel write masks of c2 / c4 are always 0 (cmask 0x00f0f0ff). The Switch's ROP writes only the masked channels and the two slots do not interfere;
-// on Apple's TBDR each attachment has its own tile memory and the whole tile is stored back at the end of the pass, so the copy stored later (loaded, never written) overwrites the writes of the earlier one -- the order differs per 32x32 tile,
-// the albedo kept only scattered squares, and the whole 3D picture went black. A red line is printed when a dropped slot is used with a non-zero write mask (those writes are really lost)
+// The same texture level / layer attached at more than one colour slot: Apple TBDR gives each colour attachment its own tile memory and stores the whole tile back at pass end, so attaching the same
+// subresource at two slots in one render pass lets the unwritten slot overwrite the other's writes per 32x32 tile (Breath of the Wild G-buffer c1 = c2, c3 = c4 with write mask 0 on c2 / c4).
+// Each duplicate group therefore attaches at most one slot per pass: the earliest slot by default, or whichever sibling a draw actively writes when it writes only an omitted slot (Tomodachi Life binds
+// a 256x256 RGBA8 target at c0 and c1 and draws 25+ meshes with mask 0x80 / 0x10 into c1 alone before sampling it and drawing to c0). A red line is printed only when a single draw writes an omitted slot
+// simultaneously with its attached sibling (those writes cannot be represented in one pass without a merge).
+static int rt_slot_same(const p_set_rt *r, int a, int b) {
+    if (!r->color[a] || !r->color[b] || r->color[a]->serial != r->color[b]->serial) return 0;   // compare serials: records hold copies of the texture objects (tex_snap), so the pointers differ
+    uint8_t la = r->has_cview[a] && r->cview[a].set_levels ? r->cview[a].base_level : 0;
+    uint8_t lb = r->has_cview[b] && r->cview[b].set_levels ? r->cview[b].base_level : 0;
+    uint16_t ya = r->has_cview[a] && r->cview[a].set_layers ? r->cview[a].min_layer : 0;
+    uint16_t yb = r->has_cview[b] && r->cview[b].set_layers ? r->cview[b].min_layer : 0;
+    return la == lb && ya == yb;
+}
+static int rt_slot_same_fmt(const p_set_rt *r, int a, int b) {
+    if (!r->color[a] || !r->color[b]) return 0;
+    uint32_t fa = r->has_cview[a] && r->cview[a].set_format ? r->cview[a].format : r->color[a]->d.format;
+    uint32_t fb = r->has_cview[b] && r->cview[b].set_format ? r->cview[b].format : r->color[b]->d.format;
+    return fa == fb;
+}
 static int rt_dup_slot(const p_set_rt *r, int i) {
     if (!r->color[i]) return 0;
-    uint8_t lv = r->has_cview[i] && r->cview[i].set_levels ? r->cview[i].base_level : 0; uint16_t ly = r->has_cview[i] && r->cview[i].set_layers ? r->cview[i].min_layer : 0;
-    for (int j = 0; j < i; j++) {
-        if (!r->color[j] || r->color[j]->serial != r->color[i]->serial) continue;   // compare serials: records hold copies of the texture objects (tex_snap), so the pointers differ
-        uint8_t lj = r->has_cview[j] && r->cview[j].set_levels ? r->cview[j].base_level : 0; uint16_t yj = r->has_cview[j] && r->cview[j].set_layers ? r->cview[j].min_layer : 0;
-        if (lj == lv && yj == ly) return 1;
-    }
+    for (int j = 0; j < i; j++) if (rt_slot_same(r, j, i)) return 1;
     return 0;
+}
+// Bitmask of colour slots omitted because another slot in their duplicate group owns the attachment.
+// Each group of slots naming the same (serial, level, layer) attaches one owner: the earliest slot in (grp & prefer), or the earliest slot in grp.
+static uint8_t rt_dup_omit(const p_set_rt *r, uint8_t prefer) {
+    uint8_t omit = 0, seen = 0;
+    for (int i = 0; i < r->n && i < 8; i++) {
+        if (!r->color[i] || (seen >> i & 1)) continue;
+        uint8_t grp = (uint8_t)(1u << i);
+        for (int j = i + 1; j < r->n && j < 8; j++) if (rt_slot_same(r, i, j)) grp |= (uint8_t)(1u << j);
+        seen |= grp;
+        if (grp == (uint8_t)(1u << i)) continue;
+        uint8_t pick = (uint8_t)(grp & prefer);
+        int owner = pick ? __builtin_ctz(pick) : i;
+        omit |= (uint8_t)(grp & ~(1u << owner));
+    }
+    return omit;
+}
+static int rt_dup_has(const p_set_rt *r) { return r->n > 1 && rt_dup_omit(r, 0) != 0; }
+// Given the current omitted mask cur_omit and the slots want that a draw writes, pick the next omitted mask:
+// keep each group's current owner if the draw still writes it (or writes none of its group); switch owner only when the draw writes an omitted sibling without writing the current owner.
+static uint8_t rt_dup_next_omit(const p_set_rt *r, uint8_t cur_omit, uint8_t want) {
+    if (!(want & cur_omit)) return cur_omit;
+    uint8_t prefer = 0, seen = 0;
+    for (int i = 0; i < r->n && i < 8; i++) {
+        if (!r->color[i] || (seen >> i & 1)) continue;
+        uint8_t grp = (uint8_t)(1u << i);
+        for (int j = i + 1; j < r->n && j < 8; j++) if (rt_slot_same(r, i, j)) grp |= (uint8_t)(1u << j);
+        seen |= grp;
+        if (grp == (uint8_t)(1u << i)) continue;
+        uint8_t cur_own = (uint8_t)(grp & ~cur_omit);
+        if ((want & cur_own) || !(want & grp)) prefer |= cur_own;
+        else prefer |= (uint8_t)(1u << __builtin_ctz(want & grp));
+    }
+    return rt_dup_omit(r, prefer);
+}
+// Transfer pending colour clears recorded on an omitted duplicate slot to its attached sibling (same subresource and effective format; newer clear_c_bar wins).
+static void rt_dup_clear_transfer(uint8_t dup_omit) {
+    if (!dup_omit) return;
+    for (int k = 0; k < R.rt.n && k < 8; k++) {
+        if (!(dup_omit >> k & 1) || !R.clear_c[k]) continue;
+        for (int o = 0; o < R.rt.n && o < 8; o++) {
+            if ((dup_omit >> o & 1) || !rt_slot_same(&R.rt, k, o)) continue;
+            if (!R.clear_c[o] || R.clear_c_bar[k] >= R.clear_c_bar[o]) {
+                R.clear_c[o] = 1; R.cc[o] = R.cc[k]; R.clear_c_bar[o] = R.clear_c_bar[k];
+            }
+            R.clear_c[k] = 0; R.clear_c_bar[k] = 0;
+            break;
+        }
+    }
 }
 // The layers an attached render target view covers from its attached slice (3D: depth plane) on: the view's layer count (0: the rest), else every layer the texture has from there
 static NSUInteger att_layers(MTLRenderPassAttachmentDescriptor *a, const view_t *v, int has_v) {
@@ -8596,9 +8656,9 @@ static id<MTLTexture> rt_view_upgrade(const tex_t *t, id<MTLTexture> base, const
 // Every colour slot of the pass that will be attached through such a view, upgraded before any slot is attached: an upgrade moves every serial sharing the texture's storage to the new
 // texture (tex_upgrade), so a slot attached earlier in the loop (another serial over the same storage, or the sRGB / linear view's holder) would keep the retired one. Upgrades copy, so
 // this runs before the pass's descriptor and outside any encoder
-static void rt_view_upgrade_all(int clear_only) {
+static void rt_view_upgrade_all(int clear_only, uint8_t dup_omit) {
     for (int i = 0; i < R.rt.n && i < 8; i++) {
-        if (!R.rt.color[i] || !R.rt.has_cview[i] || !R.rt.cview[i].set_format || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i]) || rt_dup_slot(&R.rt, i)) continue;
+        if (!R.rt.color[i] || !R.rt.has_cview[i] || !R.rt.cview[i].set_format || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i]) || (dup_omit >> i & 1)) continue;
         rt_view_upgrade(R.rt.color[i], tex_mtl_replay(R.rt.color[i]), &R.rt.cview[i]);
     }
 }
@@ -8656,14 +8716,18 @@ static void *rp_begin_ex_(int clear_only) {
     if (g_nlc) lc_take_rt();   // waiting lazy clears: this pass's load actions, or landed before it, so none waits past a pass that opens (see lc_take_rt)
     g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_pass_swrite = g_pass_swst = g_pass_vbar = g_pass_order = g_pass_late_res = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0;
     if (!R.has_rt) { RED_ONCE(3, "no render target set before the draw"); return NULL; }
+    uint8_t dup_prefer = R.dup_prefer;
+    if (clear_only == 1) { dup_prefer = 0; for (int i = 0; i < R.rt.n && i < 8; i++) if (R.clear_c[i]) dup_prefer |= (uint8_t)(1u << i); }
+    uint8_t dup_omit = rt_dup_omit(&R.rt, dup_prefer);
+    rt_dup_clear_transfer(dup_omit);
     if (g_imfit_npend) img_fit_upgrade();   // no pass is open here: the upgrade's copy may run (img_fit)
-    rt_view_upgrade_all(clear_only);   // as above: before any slot is attached (rt_view_upgrade_all)
+    rt_view_upgrade_all(clear_only, dup_omit);   // as above: before any slot is attached (rt_view_upgrade_all)
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     MTL4RenderPassDescriptor *pd = [MTL4RenderPassDescriptor new];
     int any = 0;
     for (int i = 0; i < R.rt.n; i++) {
         if (!R.rt.color[i] || (clear_only == 1 && !R.clear_c[i]) || (g_geo_omit_colors && !R.clear_c[i])) continue;
-        if (rt_dup_slot(&R.rt, i)) continue;   // a slot attached twice is not attached (see rt_dup_slot)
+        if (dup_omit >> i & 1) continue;   // a duplicate slot omitted in favour of its active sibling (see rt_dup_omit)
         attach(pd.colorAttachments[i], R.rt.color[i], &R.rt.cview[i], R.rt.has_cview[i], 1);
         if (!pd.colorAttachments[i].texture) continue;
         any = 1;
@@ -8857,9 +8921,8 @@ static void *rp_begin_ex_(int clear_only) {
                    (unsigned long)stt.width, (unsigned long)stt.height, pd.stencilAttachment.loadAction == MTLLoadActionClear ? "clear" : "load");
     }
     if (natt && nload == natt) g_pass_full_rw++;
-    g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = 0;
+    g_nsd = 0; g_sd_pend = 0; g_sd_dup_mask = dup_omit;
     {
-        for (int i = 1; i < R.rt.n && i < 8; i++) if (rt_dup_slot(&R.rt, i)) g_sd_dup_mask |= (uint8_t)(1u << i);
         // A standalone clear has already stored before this pass; only a clear load action here writes this pass's tiles.
         for (int i = 0; i < R.rt.n && i < 8; i++) { MTLRenderPassColorAttachmentDescriptor *c = pd.colorAttachments[i]; if (!c.texture || bcrt_is(c.texture)) continue;
             g_sd[g_nsd] = (sd_att){0}; g_sd[g_nsd].ser = R.rt.color[i]->serial; g_sd[g_nsd].bytes = att_bytes(c.texture, c.level); g_sd[g_nsd].lv = (uint32_t)c.level; g_sd[g_nsd].sl = (uint32_t)(c.texture.textureType == MTLTextureType3D ? c.depthPlane : c.slice); g_sd[g_nsd].idx = i; g_sd[g_nsd].load = c.loadAction == MTLLoadActionLoad || fam_san_c[i]; g_sd[g_nsd].wrote = R.clear_c[i] != 0; g_sd[g_nsd].rast = c.loadAction == MTLLoadActionClear && !fam_san_c[i]; g_sd[g_nsd].fam_san = fam_san_c[i]; g_sd[g_nsd].fam_tex = (__bridge void *)c.texture;
@@ -8885,7 +8948,7 @@ static void *rp_begin_ex_(int clear_only) {
                         (R.clear_s && pd.stencilAttachment.texture ? FB_DS_STENCIL : 0);
     memset(R.clear_c, 0, sizeof R.clear_c); memset(R.clear_c_bar, 0, sizeof R.clear_c_bar); R.clear_d = R.clear_s = 0;
     {   // Pass info (same convention as the former per-draw fetch: colors take each attachment's base texture format; sample count takes the last color attachment, or depth if there is depth)
-        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser;
+        uint64_t ser = g_pass.serial + 1; memset(&g_pass, 0, sizeof g_pass); g_pass.serial = ser; g_pass.dup_omit = dup_omit;
         for (int i = 0; i < R.rt.n && i < 8; i++) { id<MTLTexture> t = R.rt.color[i] ? pd.colorAttachments[i].texture : nil;
             if (t) { g_pass.cfmt[i] = (uint32_t)t.pixelFormat; g_pass.samples = (uint32_t)t.sampleCount; } }
         id<MTLTexture> dt = R.rt.depth ? pd.depthAttachment.texture : nil, stt = R.rt.depth ? pd.stencilAttachment.texture : nil;   // Depth / stencil attachments are fetched separately (possibly only one of them is attached)
@@ -11896,6 +11959,20 @@ static void swrite_note(NvProg *pr) {
     int w = prog_swrites(pr); g_pass_swst |= w;
     if (w) { g_pass_swrite = 1; g_vbuf_write_epoch++; }
 }
+static int blend_is_src1(int f);
+// Active colour slots a draw writes into r (respecting shader output mask, output map, channel write masks, and dual-source blending on slot 0).
+static uint8_t rt_draw_write_slots(const p_set_rt *r, __unsafe_unretained NvShader *fs) {
+    if (!fs || S.rast_discard) return 0;
+    uint32_t sm = fs->rf.color_known ? fs->rf.color_mask : UINT32_MAX;
+    uint32_t om = fs->rf.omap_known ? fs->rf.omap : UINT32_MAX;
+    int dual0 = (S.color.blend_en & 1) && (blend_is_src1(S.blend[0].src_rgb) || blend_is_src1(S.blend[0].dst_rgb) || blend_is_src1(S.blend[0].src_a) || blend_is_src1(S.blend[0].dst_a));
+    uint8_t m = 0;
+    for (int i = 0; i < r->n && i < 8; i++) {
+        if (!r->color[i] || (dual0 && i == 1)) continue;
+        if ((sm >> i & 1) && (((S.chmask.mask & om) >> (4 * i)) & 0xf)) m |= (uint8_t)(1u << i);
+    }
+    return m;
+}
 static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvProg *pr, uint32_t raster_mask) {
     int image_write = pr && pr->c_iw ? pr->c_iw - 1 : 0;
     if (pr && !pr->c_iw) {
@@ -11909,9 +11986,9 @@ static __attribute__((noinline)) void udc_note_draw_slow(__unsafe_unretained NvP
     }
     if (R.has_rt && __builtin_expect(g_sd_dup_mask != 0, 0)) {
         __unsafe_unretained NvShader *fs = pr ? pr->sh[1] : nil;
-        uint32_t shader_color_mask = fs ? (fs->rf.color_known ? fs->rf.color_mask : UINT32_MAX) : 0;
-        for (int i = 1; i < R.rt.n && i < 8; i++)   // a slot attached twice (left unattached) really written: the writes are lost (see rt_dup_slot)
-            if ((shader_color_mask >> i & 1) && ((S.chmask.mask >> (4 * i)) & 0xf) && rt_dup_slot(&R.rt, i))
+        uint8_t written = rt_draw_write_slots(&R.rt, fs);
+        for (int i = 0; i < R.rt.n && i < 8; i++)   // an omitted duplicate slot really written simultaneously with its attached sibling: those writes are lost (see rt_dup_omit)
+            if ((g_sd_dup_mask >> i & 1) && (written >> i & 1))
                 RED_ONCE(79, "color slot %d holds the same texture as an earlier slot (ser=%llu) and this draw writes it (mask %#x): these writes are lost", i, (unsigned long long)R.rt.color[i]->serial, (S.chmask.mask >> (4 * i)) & 0xf);
     }
     {
@@ -19873,7 +19950,17 @@ static void pso_predict_rest_(void) {
     // Prediction replays OP_SCISSOR into R as well as the pipeline state in S.
     typeof(R.sc) sc0 = R.sc; int has_sc0 = R.has_sc;
     int pso_dirty = g_pso_dirty, dss_dirty = g_dss_dirty;
-    uint32_t cf[8]; memcpy(cf, g_pass.cfmt, sizeof cf); uint32_t df = g_pass.dfmt, sf = g_pass.sfmt, samples = g_pass.samples, dfull = df, sfull = sf; int kicked0 = (int)g_pp_kicked, draws = 0;
+    uint32_t cf[8], cf_all[8]; memcpy(cf, g_pass.cfmt, sizeof cf); memcpy(cf_all, g_pass.cfmt, sizeof cf_all);
+    p_set_rt pred_rt = R.rt; int pred_has_dup = R.has_rt && rt_dup_has(&R.rt); uint8_t pred_omit = g_pass.dup_omit;
+    if (pred_has_dup) {
+        for (int i = 0; i < pred_rt.n && i < 8; i++) {
+            const tex_t *color = pred_rt.color[i];
+            if (!color || nvn_fmt_bc(color->d.format)) continue;
+            id<MTLTexture> t = tex_made(color);
+            if (t) { uint32_t cpf = (uint32_t)rt_view_fmt_predict(color, t, &pred_rt.cview[i], pred_rt.has_cview[i]); if (cpf) cf_all[i] = cpf; }
+        }
+    }
+    uint32_t df = g_pass.dfmt, sf = g_pass.sfmt, samples = g_pass.samples, dfull = df, sfull = sf; int kicked0 = (int)g_pp_kicked, draws = 0;
     int targets_known = 1;
     op_cursor cur = {.p = g_exec_next};
     // Collect likely attachment keys before alternatives, then admit only a small batch. Global dispatch and Metal do not promise compile order.
@@ -19882,15 +19969,16 @@ static void pso_predict_rest_(void) {
         const uint8_t *q; op_hdr hq; const void *aq;
         if (!op_next(&cur, &q, &hq, &aq)) break;
         if (hq.op == OP_SET_RT) {
-            const p_set_rt *r = aq; memset(cf, 0, sizeof cf); dfull = sfull = 0; samples = 1; targets_known = 1;
+            const p_set_rt *r = aq; memset(cf, 0, sizeof cf); memset(cf_all, 0, sizeof cf_all); dfull = sfull = 0; samples = 1; targets_known = 1;
+            pred_rt = *r; pred_has_dup = rt_dup_has(r); pred_omit = rt_dup_omit(r, 0);
             // Only inspect textures already made. Resolving a future attachment can upload it and wait for the GPU, ending the encoder of the draw asking for a pipeline.
             for (int i = 0; i < r->n && i < 8; i++) {
                 const tex_t *color = r->color[i];
-                if (!color || rt_dup_slot(r, i) || nvn_fmt_bc(color->d.format)) continue;   // BC targets are never attached directly (see attach)
+                if (!color || nvn_fmt_bc(color->d.format)) continue;   // BC targets are never attached directly (see attach)
                 id<MTLTexture> t = tex_made(color);
                 if (!t) { targets_known = 0; break; }
                 uint32_t cpf = (uint32_t)rt_view_fmt_predict(color, t, &r->cview[i], r->has_cview[i]);
-                if (cpf) { cf[i] = cpf; samples = (uint32_t)t.sampleCount; }
+                if (cpf) { cf_all[i] = cpf; if (!(pred_omit >> i & 1)) cf[i] = cpf; samples = (uint32_t)t.sampleCount; }
             }
             id<MTLTexture> dt = r->depth ? tex_made(r->depth) : nil;
             if (r->depth && !dt) targets_known = 0;
@@ -19903,11 +19991,18 @@ static void pso_predict_rest_(void) {
             draws++;
             __unsafe_unretained NvProg *pr = S.prog ? prog_get(S.prog) : nil; if (!pr || !pr->sh[0]) continue;
             __unsafe_unretained NvShader *vs = pr->sh[0], *fs = pr->sh[1];
+            const uint32_t *cf_use = cf;
+            uint32_t cf_dup[8];
+            if (pred_has_dup) {
+                pred_omit = rt_dup_next_omit(&pred_rt, pred_omit, rt_draw_write_slots(&pred_rt, fs));
+                for (int i = 0; i < 8; i++) cf_dup[i] = (pred_omit >> i & 1) ? 0 : cf_all[i];
+                cf_use = cf_dup;
+            }
             const uint32_t dv[4] = {dfull, 0, 0, dfull}, sv[4] = {sfull, 0, sfull, 0};
             for (int v = 0; v < 4; v++) {
                 if (v && dv[v] == dv[0] && sv[v] == sv[0]) continue;
                 if (v == 2 && !sfull) continue; if (v == 3 && (!dfull || !sfull)) continue;
-                pso_key k; pso_key_fill(&k, vs, fs, cf, dv[v], sv[v], samples, 0);
+                pso_key k; pso_key_fill(&k, vs, fs, cf_use, dv[v], sv[v], samples, 0);
                 // A key with a stand-in already drew with it and asked for its own build then (pso_pend_demand): it is no candidate. Without this a prediction proposed
                 // each such key again until its build landed, a pso_base_made descriptor on the submit thread each (issue #2438)
                 if (hm_get_id(&g_pso, &k) || hm_get_id(&g_pp_easy, &k) || hm_get_id(&g_pso_hy, &k)) continue;
@@ -21511,17 +21606,19 @@ static struct {
     uint64_t agen, fgen, pass, setrt_n, dser, cser[8];
     int n;
     uint32_t cmask;
+    uint8_t dup_omit;
 } g_fbsc;
-static inline int fbc_rt_same(uint64_t fgen) {
+static inline int fbc_rt_same(uint64_t fgen, uint8_t dup_omit) {
+    if (g_fbsc.dup_omit != dup_omit) return 0;
     if (g_fbsc.fgen == fgen && g_fbsc.pass == g_pass.serial && g_fbsc.setrt_n == g_setrt_n && g_setrt_n) return 1;
     if (R.rt.n != g_fbsc.n || (R.rt.depth ? R.rt.depth->serial : UINT64_MAX) != g_fbsc.dser) return 0;
     for (int k = 0; k < R.rt.n && k < 8; k++) if ((R.rt.color[k] ? R.rt.color[k]->serial : UINT64_MAX) != g_fbsc.cser[k]) return 0;
     return 1;
 }
-static void fbc_keep(__unsafe_unretained NvShader *fs, uint64_t fgen, uint32_t cmask) {
+static void fbc_keep(__unsafe_unretained NvShader *fs, uint64_t fgen, uint32_t cmask, uint8_t dup_omit) {
     g_fbsc.fs = fs; g_fbsc.agen = g_args_gen[1]; g_fbsc.fgen = fgen;
     g_fbsc.pass = g_pass.serial; g_fbsc.setrt_n = g_setrt_n;
-    g_fbsc.n = R.rt.n; g_fbsc.cmask = cmask; g_fbsc.dser = R.rt.depth ? R.rt.depth->serial : UINT64_MAX;
+    g_fbsc.n = R.rt.n; g_fbsc.cmask = cmask; g_fbsc.dup_omit = dup_omit; g_fbsc.dser = R.rt.depth ? R.rt.depth->serial : UINT64_MAX;
     for (int k = 0; k < R.rt.n && k < 8; k++) g_fbsc.cser[k] = R.rt.color[k] ? R.rt.color[k]->serial : UINT64_MAX;
 }
 // Called before the draw opens its render pass: if a snapshot is needed, end the current render pass, copy the snapshot (or reuse a valid one) and register the substitution (used by this draw's argument encoding)
@@ -21568,10 +21665,11 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
     }
     if (!fs) { if (pool_was_active) args_dirty(1); fb_ds_before_write(dsw); g_fb_dwrote |= dsw; return; }   // vertex-only draws can still write either plane
     uint64_t fgen = fbc_gen_load();
-    int rt_same = g_fbsc.fs && fbc_rt_same(fgen);
+    uint8_t fb_omit = g_enc ? g_pass.dup_omit : rt_dup_omit(&R.rt, R.dup_prefer);
+    int rt_same = g_fbsc.fs && fbc_rt_same(fgen, fb_omit);
     uint32_t rt_cmask;
     if (rt_same) rt_cmask = g_fbsc.cmask;
-    else { rt_cmask = 0; for (int k = 0; k < R.rt.n && k < 8; k++) if (R.rt.color[k]) rt_cmask |= 1u << k; }
+    else { rt_cmask = 0; for (int k = 0; k < R.rt.n && k < 8; k++) if (R.rt.color[k] && !(fb_omit >> k & 1)) rt_cmask |= 1u << k; }
     uint32_t chm = S.chmask.mask;
     chm = (chm | (chm >> 1)) & 0x55555555u; chm = (chm | (chm >> 2)) & 0x11111111u;
     chm = (chm | (chm >> 3)) & 0x03030303u; chm = (chm | (chm >> 6)) & 0x000f000fu;
@@ -21607,7 +21705,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
         uint64_t handle = image ? bound_img(1, b->reg) : texu ? ubo_bind_handle(1, b) : bound_tex(1, b->reg);
         int tid = texu ? ubo_tex_id((uint32_t)handle) : bound_tex_id(handle); if (tid < 0) continue; uint64_t ser = tid_ser(tid); if (!ser) continue;
         if (R.rt.depth && R.rt.depth->serial == ser) continue;   // fb_depth_rule
-        for (int k = 0; k < R.rt.n && k < 8 && g_fb_n < 4; k++) { if (!R.rt.color[k] || R.rt.color[k]->serial != ser) continue;
+        for (int k = 0; k < R.rt.n && k < 8 && g_fb_n < 4; k++) { if (!R.rt.color[k] || (fb_omit >> k & 1) || R.rt.color[k]->serial != ser) continue;
             fbc_keepable = 0;
             if (!image && !texu && (tile[b->reg >> 6] >> (b->reg & 63) & 1)) { PD("N %llu same-pass feedback sampling: slot %d reads attachment %d ser=%llu from the tile", g_stat_pass + !g_enc, b->reg, k, (unsigned long long)ser); continue; }   // fb_tile_plan
             uint64_t aser; int lv, sl; rt_sub(&R.rt, k, &aser, &lv, &sl);
@@ -21708,7 +21806,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                 if (!has_call) bf_want_note(fs->key);   // a tile read after the tiled barrier once bf_want.tsv lists it (DM_NVN_BF_WANT)
             }
         } }
-    if (!fbc_hit) { if (fbc_keepable) fbc_keep(fs, fgen, rt_cmask); else g_fbsc.fs = NULL; }
+    if (!fbc_hit) { if (fbc_keepable) fbc_keep(fs, fgen, rt_cmask, fb_omit); else g_fbsc.fs = NULL; }
     g_fb_wmask |= wm; g_fb_dwrote |= dsw;
     if (g_fb_n) { g_fb_seq = g_draw_seq; args_dirty_all(); g_fb_rebind = 1; }
     if (!g_fb_rebind && !pool_was_active && g_fb_pool_seq != g_draw_seq && g_enc && g_fb_mode == 1 && !(g_fb_rmask | g_fb_dread) &&
@@ -22671,7 +22769,7 @@ static void lc_land(void) {
     typeof(R) save = R;
     for (int gi = 0; gi < n; gi++) { const lc_group *g = &g_lc[gi]; int any = g->clear_d || g->clear_s; for (int i = 0; i < 8; i++) any |= g->clear_c[i];
         if (!any || !g_cb) continue;
-        R.rt = g->rt; R.has_rt = 1; memcpy(R.clear_c, g->clear_c, sizeof R.clear_c); memcpy(R.cc, g->cc, sizeof R.cc);
+        R.rt = g->rt; R.has_rt = 1; R.dup_prefer = 0; memcpy(R.clear_c, g->clear_c, sizeof R.clear_c); memcpy(R.cc, g->cc, sizeof R.cc);
         for (int i = 0; i < 8; i++) R.clear_c_bar[i] = g->clear_c[i] ? (g->clear_c_bar[i] ? g->clear_c_bar[i] : g->bar + 1) : 0;
         R.clear_d = g->clear_d; R.clear_s = g->clear_s; R.cd = g->cd; R.cs = g->cs;
         rp_begin_ex(1); rp_end(); g_lc_landed++; }
@@ -22716,9 +22814,10 @@ static int lc_sampled(NvProg *pr) {
 }
 // A pass about to open: its attachments take the waiting clears of the same subresources (the newest one; the pass's own pending clear is newer still), the rest land first
 static void lc_take_rt(void) {
+    uint8_t dup_omit = rt_dup_omit(&R.rt, R.dup_prefer);
     for (int gi = g_nlc - 1; gi >= 0; gi--) { lc_group *g = &g_lc[gi];
         for (int i = 0; i < 8; i++) if (g->clear_c[i])
-            for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && !rt_dup_slot(&R.rt, j) && !nvn_fmt_bc(R.rt.color[j]->d.format) && lc_same(&g->rt, i, &R.rt, j)) {
+            for (int j = 0; j < R.rt.n && j < 8; j++) if (R.rt.color[j] && !(dup_omit >> j & 1) && !nvn_fmt_bc(R.rt.color[j]->d.format) && lc_same(&g->rt, i, &R.rt, j)) {
                 if (!R.clear_c[j]) { R.clear_c[j] = 1; R.cc[j] = g->cc[i]; R.clear_c_bar[j] = g->clear_c_bar[i] ? g->clear_c_bar[i] : g->bar + 1; }
                 g->clear_c[i] = 0; g_lc_taken++; break; }
         if ((g->clear_d || g->clear_s) && R.rt.depth && lc_same(&g->rt, 8, &R.rt, 8)) {
@@ -23303,6 +23402,25 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (__builtin_expect(g_enc && g_pass_order, 0)) order_draw(pr, g_sm_pass);   // a write after an ordering barrier in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
+    if (R.has_rt && __builtin_expect(g_enc ? g_pass.dup_omit != 0 : rt_dup_has(&R.rt), 0)) {
+        uint8_t cur_omit = g_enc ? g_pass.dup_omit : rt_dup_omit(&R.rt, R.dup_prefer);
+        uint8_t want = rt_draw_write_slots(&R.rt, pr->sh[1]);
+        uint8_t new_omit = rt_dup_next_omit(&R.rt, cur_omit, want);
+        if (new_omit != cur_omit) {
+            if (g_enc) {
+                PD("M %llu duplicate colour slot active owner switched (omit %#x -> %#x); pass split here", g_stat_pass, cur_omit, new_omit);
+                rp_end();
+            } else {
+                int conflict = 0;
+                for (int k = 0; k < R.rt.n && k < 8 && !conflict; k++)
+                    if ((new_omit >> k & 1) && R.clear_c[k])
+                        for (int o = 0; o < R.rt.n && o < 8; o++)
+                            if (!(new_omit >> o & 1) && rt_slot_same(&R.rt, k, o)) { if (!rt_slot_same_fmt(&R.rt, k, o)) conflict = 1; break; }
+                if (conflict) { rp_begin_ex(1); rp_end(); }
+            }
+            R.dup_prefer = (uint8_t)~new_omit;
+        }
+    }
     fb_prepare(pr);   // same-pass feedback sampling: copy the snapshot first (see fb_prepare)
     if (R.has_sc && !g_enc && !S.rast_discard) {
         NSUInteger tw0 = 0, th0 = 0; rt_dims(&tw0, &th0);
@@ -26237,10 +26355,8 @@ static void clear_color_tri(const p_clear_color *c) {
     if (en && !g_pass.cfmt[slot] && g_enc_mode) { rp_end(); en = rp_begin(); }   // opened without this attachment (a clear-only pass): reopen with all of them
     if (!en) return;
     int at = slot;
-    if (!g_pass.cfmt[at] && rt_dup_slot(&R.rt, slot))   // a slot attached twice is attached only once (rt_dup_slot): clear the first one
-        for (int j = 0; j < slot; j++) { const tex_t *a = R.rt.color[j], *b = R.rt.color[slot]; if (!a || a->serial != b->serial || !g_pass.cfmt[j]) continue;
-            const view_t *va = &R.rt.cview[j], *vb = &R.rt.cview[slot]; int ha = R.rt.has_cview[j], hb = R.rt.has_cview[slot];
-            if ((ha && va->set_levels ? va->base_level : 0) == (hb && vb->set_levels ? vb->base_level : 0) && (ha && va->set_layers ? va->min_layer : 0) == (hb && vb->set_layers ? vb->min_layer : 0)) { at = j; break; } }
+    if (!g_pass.cfmt[at] && (g_pass.dup_omit >> slot & 1))   // a slot attached twice is attached only once (rt_dup_omit): clear whichever sibling is attached
+        for (int j = 0; j < R.rt.n && j < 8; j++) if (g_pass.cfmt[j] && rt_slot_same(&R.rt, j, slot)) { at = j; break; }
     if (!g_pass.cfmt[at]) { PD("c %llu color-clear triangle skipped: slot %d is not in this pass", g_stat_pass, slot); return; }
     MTLScissorRect sc; if (!clr_scissor(&sc)) { PD("c %llu color-clear triangle skipped: empty scissor slot %d", g_stat_pass, slot); return; }
     int kind = pf_int_kind((MTLPixelFormat)g_pass.cfmt[at]);
@@ -26568,7 +26684,7 @@ void mtl_exec(const uint8_t *p) {
                         else { g_rt_merged = 1; if (!g_rt_merge_n++) MLOG("same-target continuation: first case pass %llu", g_stat_pass); PD("M %llu same-target continuation pass", g_stat_pass); }
                         R.rt = *r; break;
                     }
-                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && rt_prefix(cur_rt, r)) {
+                    if (!same && can_continue && rtsub_on() && !g_sm_pass && !g_fsp_pass && !g_nbcrt && !g_pass.dup_omit && rt_prefix(cur_rt, r)) {
                         if (!g_rt_sub) g_rt_super = R.rt;
                         g_rt_sub = 1; g_rt_sub_ever = 1; g_rt_merged = 1; R.rt = *r; g_rt_sub_n++;
                         if (g_rt_sub_n == 1) MLOG("leading-target continuation: the game's targets are the first %d of the open pass's; it goes on (first case pass %llu)", rt_ncolor(r), g_stat_pass);
@@ -26584,7 +26700,7 @@ void mtl_exec(const uint8_t *p) {
                               td_note_layer(tex_mtl_replay(r->color[k]), r->color[k]->serial, r->cview[k].set_levels ? r->cview[k].base_level : 0, (NSUInteger)sl); }
                         PD("M %llu slice-merged pass goes on in layer %d", g_stat_pass, sl); break; } }
                 if (pend && !g_enc && g_cb && lc_on()) lc_push(); else rp_flush();   // clears with no draw wait for the next pass that attaches their targets (lc_push)
-                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; break;
+                g_fb_tiled_bar = 0; sub_cut(); R.rt = *r; R.has_rt = 1; R.dup_prefer = 0; break;
             }
             case OP_CLEAR_COLOR: {
                 const p_clear_color *c = a;

@@ -1644,3 +1644,45 @@ def quad_shuffles(msl, stage):
         edits.append((h.end(), h.end(), text))
     for s, e, rep in sorted(edits, reverse=True): msl = msl[:s] + rep + msl[e:]
     return msl, n
+
+# ---------- Direct binding (T-230): a pixel shader's fixed-slot textures and their samplers as [[texture(n)]] / [[sampler(n)]] parameters ----------
+# Each sample through the argument buffer first loads the texture's and the sampler's descriptors from it. Bound to the fragment stage's own slots, the shader reads them
+# directly: on Ocarina of Time's 70 hottest pixel shaders, 3.3 % less fragment time (median), bit-exact (nutmeg T-230 bench, @spec pipelines). The argument buffer struct keeps
+# every member, so its layout, the reflection's arg_ids and every other binding are unchanged; the host writes each member as before and also binds the same resource ID to
+# the binding's "direct" slot (nvn_mtl.m). Only scalar textures the host binds from a fixed slot (kind tex) and each one's own sampler (<name>Smplr) take part: no arrays,
+# pools, handle tables, buffer textures, images or border twins (_w). The plan is made once per shader from its plain source and applied to every unit cut from it (the alpha
+# test and logic operation entries, the readable-tile version), so a slot means one binding in all of them; a texture a unit no longer reads keeps its unused parameter.
+# DMSH_DIRECT_BIND=0 turns it off (in dmsh_build.CODE_FP): direct_plan gives [], no binding gets a "direct" slot, and the host binds nothing extra (its argument buffer is complete)
+DIRECT_BIND = os.environ.get('DMSH_DIRECT_BIND', '1') != '0'
+DIRECT_MAX_TEX, DIRECT_MAX_SAMP = 31, 16   # Metal 4 argument tables: 16 samplers; the host's fragment table takes 32 textures
+_DIRECT_ENTRY = 'constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]'
+
+def direct_plan(msl, bindings):
+    """→ [(member name, 'tex' | 'samp', msl type, slot)] for a pixel shader's plain source and reflection; [] when nothing qualifies or the source has no fragment entry"""
+    if not DIRECT_BIND or _DIRECT_ENTRY not in msl: return []
+    by = {b['msl_name']: b for b in bindings}
+    def uses(nm): return len(re.findall(r'\bspvDescriptorSet0\.%s\b' % re.escape(nm), msl))
+    tex = [b for b in bindings if b.get('kind') == abi.KIND_TEX and re.match(r'(texture|depth)\w*<', b['msl_type']) and uses(b['msl_name'])]
+    samp_kinds = (abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_SAMP_ID, abi.KIND_SAMP_UBO)
+    keep_t, keep_s = [], []
+    for b in sorted(tex, key=lambda b: (-uses(b['msl_name']), b['arg_id'])):   # the most-read first, within the table's limits
+        s = by.get(b['msl_name'] + 'Smplr')
+        s = s if s and s['msl_type'] == 'sampler' and s.get('kind') in samp_kinds and 'border_bit' not in s and uses(s['msl_name']) else None
+        if len(keep_t) >= DIRECT_MAX_TEX or (s and len(keep_s) >= DIRECT_MAX_SAMP): continue
+        keep_t.append(b)
+        if s: keep_s.append(s)
+    plan = [(b['msl_name'], 'tex', b['msl_type'], i) for i, b in enumerate(sorted(keep_t, key=lambda b: b['arg_id']))]
+    return plan + [(b['msl_name'], 'samp', 'sampler', i) for i, b in enumerate(sorted(keep_s, key=lambda b: b['arg_id']))]
+
+def direct_apply(msl, plan):
+    """The plan on one source: entry points declare the parameters at their slots, every helper that takes the argument buffer takes them too and every call passes them on,
+    and the members' reads use them. Raises ValueError when the source has no fragment entry to give them"""
+    if not plan or f' d_{plan[0][0]} [[' in msl: return msl   # nothing to do, or done already (the plain source after ps_libraries' fallback)
+    if _DIRECT_ENTRY not in msl: raise ValueError('direct binding: no fragment entry with the argument buffer')
+    decl = ', '.join(f'{ty} d_{nm} [[{"texture" if k == "tex" else "sampler"}({slot})]]' for nm, k, ty, slot in plan)
+    plain = ', '.join(f'{ty} d_{nm}' for nm, k, ty, slot in plan); args = ', '.join(f'd_{nm}' for nm, *_ in plan)
+    out = msl.replace(_DIRECT_ENTRY, _DIRECT_ENTRY + ', ' + decl)   # every fragment entry point
+    out = re.sub(r'constant spvDescriptorSetBuffer0& spvDescriptorSet0(?! \[\[)(?=\s*[,)])', lambda m: m.group(0) + ', ' + plain, out)   # helpers that take it
+    out = re.sub(r'(?<!& )(?<![\w&.])spvDescriptorSet0(?=\s*[,)])', 'spvDescriptorSet0, ' + args, out)   # calls that pass it (not a parameter: '& spvDescriptorSet0')
+    for nm, *_ in plan: out = re.sub(r'\bspvDescriptorSet0\.%s\b' % re.escape(nm), f'd_{nm}', out)
+    return out

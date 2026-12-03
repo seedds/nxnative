@@ -93,7 +93,7 @@ class Coverage(unittest.TestCase):
 
     def test_rollback_switches_in_the_shader_key(self):   # DMSH_RS1=0 / DMSH_DIRECT_BIND=0 change the output, so they change every shader's key
         attrs = {n.attr for n in ast.walk(self.code_fp) if isinstance(n, ast.Attribute)}
-        for sw in ('RS1',): self.assertIn(sw, attrs)
+        for sw in ('RS1', 'DIRECT_BIND'): self.assertIn(sw, attrs)
 
     def test_screen_varyings_in_the_shader_key(self):   # raster_facts takes it when a shader misses the cache, and a hit restores what it gave from the reflection
         self.assertIn('screen_varyings', {n.attr for n in ast.walk(self.code_fp) if isinstance(n, ast.Attribute)})

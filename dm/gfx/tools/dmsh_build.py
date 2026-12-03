@@ -348,6 +348,8 @@ VIN_STATS = collections.Counter()
 PULL_STATS = collections.Counter()
 SIDE_STATS = collections.Counter()
 BF_STATS = collections.Counter()
+DIRECT_STATS = collections.Counter()   # direct binding (T-230): pixel shaders with a plan, and those that fell back to the argument buffer alone
+DIRECT_FALLBACK_MAX = int(os.environ.get('DMSH_DIRECT_FALLBACK_MAX', '8'))   # more fallbacks than this fail the build: a broken rule must not pass as a few red lines (the 833641dfa44c build: 22,053)
 
 def pull_finish(key, full, refl):
     """The pulling library <key>_bp of a vertex shader with stage inputs (dmsh_pull.py: no [[stage_in]], the inputs read through the per-draw layout block), compiled through the
@@ -447,7 +449,7 @@ def vs_libraries(key, msl, full):
     refl = pull_finish(key, full, vin_finish(key, full, {'stage': 'vs'}))
     return {k: refl[k] for k in ('pull', 'vin') if k in refl}, set()
 
-def ps_libraries(key, msl, full, bindings):
+def ps_libraries(key, msl, full, bindings, dplan=()):
     """A pixel shader's libraries, cut from one compile through the MSL-keyed Metal cache (dmsh_side.cut): <key>_b with its own entry points, <key>_bx with its alpha test and logic
     operation ones (dmsh_side.unit) and its typed-output entry point main0_u (dmsh_entry.fs_uint, which every pixel shader of a known shape has and few pipelines take, with its own alpha
     test and logic operation), <key>_bf with its readable-tile version main0_f (dmsh_fetch.fold; a shader without a rewritable sample only when bf_want.tsv lists it). The readable-tile
@@ -468,6 +470,9 @@ def ps_libraries(key, msl, full, bindings):
     for unit, fetch in ([(folded, fmeta)] if folded else []) + ([(src or full, None)] if src or typed else []):
         names = ['_b'] + (['_bx'] if side else []) + (['_bf'] if fetch else [])
         groups = ([side] if side else []) + ([{'main0_f'}] if fetch else [])
+        try: unit = dmsh_rewrite.direct_apply(unit, dplan)   # direct binding after the cut and the fold, which read the members by name (T-230)
+        except ValueError as e:   # a unit with no entry to take the parameters: the shader goes without direct binding (dplan cleared: finish drops the reflection's marks)
+            print(f'[RED] {key}: {e} in a unit; built without direct binding', flush=True); dplan.clear()
         u = os.path.join(w, key + '_bu.metal'); open(u, 'w').write(unit)
         try:
             for t, d in targets: MTL.compile_split(t, u, [os.path.join(d, key + n + '.metallib') for n in names], lambda lib, groups=groups: dmsh_side.cut(lib, *groups))
@@ -483,6 +488,9 @@ def ps_libraries(key, msl, full, bindings):
         return {**{f: {'entries': info[f]} for f in ('alpha', 'logic') if src and side and info[f]}, **({'fetch': fetch} if fetch else {}), **({'entry_u_side': True} if typed else {})}
     SIDE_STATS['not generated'] += not src
     drop('_bx', '_bf')
+    if dplan:   # the plain source, with direct binding (T-230)
+        try: open(msl, 'w').write(dmsh_rewrite.direct_apply(full, dplan))
+        except ValueError as e: print(f'[RED] {key}: {e}; built without direct binding', flush=True); dplan.clear()
     for t, d in targets: MTL.compile(t, msl, os.path.join(d, key + '_b.metallib'))
     return {}
 
@@ -695,7 +703,8 @@ CODE_FP = hashlib.sha256(source_without_rule_bodies() + b''.join(b'\0' + dmsh_ch
                          + b'\0quad_shfl\0' + str(int(dmsh_rewrite.QUAD_SHFL)).encode()
                          + b'\0trunc_conv\0' + str(int(dmsh_rewrite.TRUNC_CONV)).encode()   # DMSH_TRUNC_CONV=0: trunc_conversion off
                          + b'\0prefix\0' + str(int(dmsh_prefix.PREFIX)).encode()   # DMSH_PREFIX=0: prefix varyings off
-                         + b'\0rs1\0' + str(int(dmsh_rewrite.RS1)).encode()).hexdigest()
+                         + b'\0rs1\0' + str(int(dmsh_rewrite.RS1)).encode()
+                         + b'\0direct\0' + str(int(dmsh_rewrite.DIRECT_BIND)).encode()).hexdigest()
 TOOL_FP = tool_fingerprint().encode()
 
 # Both pair tables feed pipelines, so both must feed padding, build order and shader cache keys.
@@ -1085,9 +1094,12 @@ def finish(key, w, j, c1):
     else: fu = None
     try: binds = dmsh_reflect.reflect(key, mesh['kind'] if mesh else j['stage'], src, res)   # before the compile: a pixel shader's readable-tile version needs its texture slots (ps_libraries)
     except ValueError as e: return 'reflection failed', str(e)[:160], None
+    dplan = dmsh_rewrite.direct_plan(open(msl).read(), binds) if j['stage'] == 'ps' and not mesh else []   # direct binding (T-230; see direct_plan): applied to each unit in ps_libraries
+    for nm, kd, ty, slot in dplan: next(b for b in binds if b['msl_name'] == nm)['direct'] = slot   # the host binds the member's resource ID to this slot too
+    DIRECT_STATS['planned'] += bool(dplan)
     lost = []
     def compile_targets():   # the selected targets from the same MSL (MSL identical to one compiled before takes that library, dmsh_mtlcache.py)
-        if j['stage'] == 'ps': return ps_libraries(key, msl, open(msl).read(), binds), set()
+        if j['stage'] == 'ps': return ps_libraries(key, msl, open(msl).read(), binds, dplan), set()
         if j['stage'] == 'vs': return vs_libraries(key, msl, open(msl).read())
         if 'mac' in TARGETS: MTL.compile('mac', msl, lib)
         if 'ios' in TARGETS and IOSOUT: MTL.compile('ios', msl, os.path.join(stage_dir('ios'), key + '_b.metallib'))
@@ -1099,6 +1111,16 @@ def finish(key, w, j, c1):
         open(msl, 'w').write(plain); lay = fu = None; early_src = ''
         try: side, cut_targets = compile_targets()
         except subprocess.CalledProcessError as e: return 'metal failed', str(e)[:160], None
+    if not dplan:
+        DIRECT_STATS['fallback'] += any('direct' in b for b in binds)   # planned, then cleared by ps_libraries
+        for b in binds: b.pop('direct', None)   # a unit went without direct binding (ps_libraries cleared the plan): the reflection claims no slots
+    else:   # the source kept beside the library is the one it was built from (direct binding)
+        kept = open(msl).read()   # read before opening it for writing: open(msl, 'w') truncates, and the 833641dfa44c build read an empty file there for every pixel shader
+        try: kept = dmsh_rewrite.direct_apply(kept, dplan)
+        except ValueError as e:   # its final source has no entry to take the parameters: no direct binding for this shader (the host then binds nothing extra; its argument buffer is complete)
+            print(f'[RED] {key}: {e}; built without direct binding (source starts {kept[:80]!r})', flush=True); DIRECT_STATS['fallback'] += 1
+            for b in binds: b.pop('direct', None)
+        open(msl, 'w').write(kept)
     clone(msl, os.path.join(stage_dir('mac'), key + '_b.metal'))
     entry = re.search(r'(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(', src)
     dr = dmsh_reflect.drv_reads(src)
@@ -1298,7 +1320,7 @@ def finished(*_):   # one more shader finished, for the progress
 # in the batch's order, so the results, the summary and every file written are those of the threads (DMSH_PROCS=0). The precompiled Metal headers (dmsh_pch.py) are made here before the
 # fork: a worker would make its own (three compiles for each target in each worker) in a folder that nothing removes, as a worker process ends without atexit. A worker that dies
 # (killed, out of memory) stops the build with one line
-COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, SIDE_STATS, BF_STATS, MTL.stats)
+COUNTERS = (PRE_STATS, VIN_STATS, PULL_STATS, SIDE_STATS, BF_STATS, DIRECT_STATS, MTL.stats)
 def worker_start():
     global PROGRESS, STORE
     assert SERVED is not None and isinstance(MTL, dmsh_mtlcache.Cache)
@@ -1467,7 +1489,11 @@ for e, n in nt.most_common(8): print(f'  queries without an answer {n:5d}  {e}')
 tm = collections.Counter(nn[len('translator: '):] for x in ok for nn in x['notes'] if nn.startswith('translator: '))   # the translator's own messages (dmsh_xlate Log): bindless reads resolved or removed, invalid encodings
 for e, n in tm.most_common(12): print(f'  translator {n:6d} in {sum(e in [nn[len("translator: "):] for nn in x["notes"]] for x in ok):5d} shaders  {e}')
 shader_regressions.report_losses(ok)
+print(f'direct binding (T-230, dmsh_rewrite.direct_plan): {DIRECT_STATS["planned"]} pixel shaders planned, {DIRECT_STATS["fallback"]} fell back to the argument buffer alone')
 json.dump([{'key': r[0], 'st': r[1], 'err': r[2]} for r in res], open(os.path.join(stage_dir('mac'), '_b_build.json'), 'w'), ensure_ascii=False)
+if DIRECT_STATS['fallback'] > DIRECT_FALLBACK_MAX:   # before the stamp and the images: a library where the rule broke wholesale is not published
+    sys.exit(f'[RED] direct binding fell back on {DIRECT_STATS["fallback"]} of {DIRECT_STATS["planned"]} planned pixel shaders, more than DMSH_DIRECT_FALLBACK_MAX={DIRECT_FALLBACK_MAX}: '
+             'the rule does not fit this chain\'s sources (see their [RED] lines); fix it rather than ship the fallback')
 if not want:   # a full build: the stamp, then the c1 guard and uniform read extent tables from these Mac outputs, into the profile folder (the host takes them only beside this stamp)
     # The per-shader cache entries this build used (cas/shader/<digest>), which the NSP script keeps when it prunes the others (prune_shader_cache). Only beside the Mac outputs:
     # every full build writes them, and the iOS folder goes whole into the IPA. Before the stamp, so a stamped folder always has its list

@@ -11,7 +11,23 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(TOOLS))
-fractional_clock = run_path(str(TOOLS.parent / 'games/01007EF00011E000/patches.py'))['fractional_clock']
+PROFILE = run_path(str(TOOLS.parent / 'games/01007EF00011E000/patches.py'))
+CLOCK, = PROFILE['MATCH_FRAME_STEP']['main']
+# Verified test placement of the functions in 1.9.0. Production obtains their
+# addresses from the unwind functions, the global references and the import.
+UPDATE = 0x151d3d0
+OWNERS = dict(setter=0x11269b8, ramp=0x151d518, fade=0x125eee8, layout=0x1280e40, sound=0x1550fcc,
+              solver=0x156f8e8, arrow=0x5ee668, platform=0x12d5598, angle=0xb06d4, menu=0xeb0ef0,
+              interval_floor=0x112660c, interval_gpu=0x11267d8)
+
+
+class ClockReferences(unittest.TestCase):
+    def test_direct_call_stays_in_text(self):
+        module = SimpleNamespace(image=struct.pack('<4I', 0x97ffffff, 0x94000002, 0x97ffffff, 0), text_end=12)
+        branch = PROFILE['_clock_branch']
+        for pc in (0, 4):   # targets -4 and +12, where Python could still index the image
+            with self.assertRaisesRegex(ValueError, 'leaves the text segment'): branch(module, pc)
+        self.assertEqual(branch(module, 8), 4)
 
 
 @unittest.skipUnless(find_spec('unicorn'), 'optional ARM64 execution dependency: unicorn')
@@ -26,22 +42,23 @@ class FractionalClock(unittest.TestCase):
     def setUp(self):
         self.vm = self.unicorn.Uc(self.unicorn.UC_ARCH_ARM64, self.unicorn.UC_MODE_ARM)
         self.vm.mem_map(0, 0x2130000)
-        cursor = 0x1ea0000
+        self.install(UPDATE, OWNERS, CLOCK['reviewed'][0], 0x1ea0000)
+        self.put(0x1e93890, 'Q', self.vfr)
+        self.put(self.state, 'f', 60)
+        self.reg('SP', self.stack + 0x8000)
+        self.reg('X19', self.vfr)
 
+    def install(self, base, owners, found, cursor):
         def emit(word):
             nonlocal cursor
             self.put(cursor, 'I', word)
             cursor += 4
 
-        ctx = SimpleNamespace(here=lambda: cursor, emit=emit, state=self.state, capabilities=set(),
+        ctx = SimpleNamespace(here=lambda: cursor, emit=emit, state=self.state, capabilities=set(), base=base, others=owners, found=found,
                               site=lambda a, orig: self.vm.mem_write(a, bytes.fromhex(orig)),
                               put=lambda a, ws, why: self.put(a, f'{len(ws)}I', *ws))
-        fractional_clock(ctx)
+        CLOCK['stub'](ctx)
         self.assertEqual(ctx.capabilities, {'FRAME_STEP_VARIABLE'})
-        self.put(0x1e93890, 'Q', self.vfr)
-        self.put(self.state, 'f', 60)
-        self.reg('SP', self.stack + 0x8000)
-        self.reg('X19', self.vfr)
 
     def put(self, addr, fmt, *values):
         self.vm.mem_write(addr, struct.pack('<' + fmt, *values))
@@ -101,6 +118,40 @@ class FractionalClock(unittest.TestCase):
         self.put(self.state + 4, 'I', 1)
         self.assertEqual(self.latch(0.25, step=1, legacy=2), 0)
         self.assertEqual(self.reg('W1'), 2)
+
+    def test_independently_relocated_owners_global_and_import(self):
+        # Move functions independently, change the singleton's page offset and
+        # poison its old slot. Exercise the users of all three relocated operands.
+        base = UPDATE + 0x8010
+        owners = {name: addr + 0x1000 * (i + 1) for i, (name, addr) in enumerate(OWNERS.items())}
+        singleton, atan2 = 0x1e8b7b8, 0x1598120
+        self.install(base, owners, {'vfr': singleton - base, 'atan2': atan2 - base}, 0x1ed4000)
+        for offset, word in ((0x50, 0x52800058), (0x100, 0x1e204140), (0x104, 0x7100077f),
+                             (0x13c, 0x7100091f), (0x188, 0x7100093f)):
+            self.assertEqual(self.get(owners['interval_floor'] + offset, 'I'), word)
+        for offset in (0x144, 0x19c):
+            self.assertEqual(self.get(owners['interval_gpu'] + offset, 'I'), 0x14000003)
+        self.put(0x1e93890, 'Q', 0)
+        self.put(singleton, 'Q', self.vfr)
+        self.put(self.state + 0x300, 'fI', 0.75, 2)
+        self.execute(owners['setter'], owners['setter'] + 4)
+        self.assertEqual(self.reg('W1'), 2)
+        self.reg('X0', self.vfr)
+        self.execute(base, base + 4)
+        self.fp('S0', 0); self.fp('S1', 1)
+        self.execute(base + 0xb4, base + 0xc4)
+        self.assertEqual(self.get(self.vfr + 0x3c, 'f'), 0.75)
+        self.put(self.vfr + 0x208, 'f', 1)
+        self.reg('X8', self.vfr + 0x208)
+        self.execute(owners['menu'] + 0x98, owners['menu'] + 0x9c)
+        self.assertEqual(self.fp('S8'), 0.75)
+        site = owners['platform'] + 0x264
+        self.put(self.vfr, '4f', 0, 0, 0, 1)
+        self.reg('X0', self.vfr)
+        self.execute(site, atan2)
+        self.fp('S0', 0); self.execute(self.reg('X30'), site + 4)
+        self.put(self.state + 0x30c, 'f', 0)
+        self.execute(site, owners['angle'])
 
     def test_override_movie_and_disabled_restore_native_step(self):
         for field, value, fmt in ((self.vfr + 0x29, 1, 'B'), (self.state + 4, 1, 'I'),

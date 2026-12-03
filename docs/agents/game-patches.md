@@ -39,7 +39,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | frame limiter 30 → 60 fps and the 1/60 update step | frame rate | gap | judgement | 1 | [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) | the game's own limiter constant and fixed step |
 | `build` → `game` | frame limiter spin: its branch back cut | frame rate | gap | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the engine's own spin limiter; a function-matched rule could carry it over the game's updates |
 | `build` → `game` | frame step floor 2 → 1 vsync, and its frame step | frame rate | gap | judgement | 1 | [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) | the game's own clock floor and step; MATCH_CUTS and MATCH_FRAME_STEP could carry the cut and the stub, both near the step's function (main+0x2e7750; one function not checked yet) |
-| `build` → `game` | interval controller: the lower bound and the GPU-time path | frame rate | gap | judgement | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code |
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
@@ -66,7 +65,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `engine` | Halley audio output readiness | race | kept: the base game has a different implementation. This cut covers the verified update | checked: Wargroove 2.1.7: failing and successful starts traced through both sides of StartAudioOut | 1 | [Wargroove](../../dm/games/01000F0002BB6000/README.md) | the audio worker relies on its engine-owned started flag. A host audio API cannot publish that flag for the engine |
 | `build` → `game` | 60 fps frame step (112 sites) | frame rate | kept: 1.0.1 (2019) is the last update; a function match would serve no other build of this game | checked: nso_fnmap of its 112 sites into those four mains (2026-11-09) | 1 | [ASTRAL CHAIN](../../dm/games/01007300020FA000/README.md) | the game's own clock and timers (a community 60 fps mod on the host's frame step). PlatinumGames' other games do not share them: none of its 15 functions has an exact match in Bayonetta, Bayonetta 2, Bayonetta 3 or NieR:Automata |
 | `build` → `game` | Hagi coroutine stack region 1 GB → 64 MB | memory | kept: 1.1.4 is the last update; a match over Hagi would serve no other build of this game | checked: the final build 1.1.4 (the only one the profile packs), 2026-11-04 | 1 | [Super Mario 3D All-Stars: Super Mario Sunshine](../../dm/games/010049900F546002/README.md) | a size inside Hagi's own code: nothing the host sees tells a 1 GB reservation it can shrink from one it cannot |
-| `build` → `game` | whole-vsync and fractional frame step, render scale (ksys::VFR) | frame rate | kept: the timing and render writers are registered on 1.9.0 (the Switch 2 Edition release); compare the writers and their consumers on the next build | checked: nso_fnmap of the original 44 sites into those 13 mains (2026-11-09); the fractional VFR writer, UI, audio and physics consumers checked in 1.9.0 | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | the game's own frame code; the frame-step state page is general. No engine sibling shares it: none of the 34 functions in the original frame-step and render-scale audit has an exact match in Tears of the Kingdom, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread or Origami King (only the widescreen stubs' sead::PerspectiveProjection functions recur) |
+| `build` → `game` | render scale, screen aspect, HUD and captures | rendering | kept: the render sites and vtables have only been verified at their 1.9.0 addresses | checked: 40 graphics sites in the 1.9.0 executable | 1 | [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | these stubs use the game's render passes, layout methods and vtables |
 
 ## Summary
 
@@ -129,7 +128,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 7 | 0 | 51 | 0 | 0 | `build` → `game` ×2 |
+| [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 58 | 0 | 0 | `game`, `build` → `game` |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
@@ -863,75 +862,58 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md), `01007EF00011E000`, [patches.py](../../dm/games/01007EF00011E000/patches.py).
 
-- **`build` → `game`**, frame rate, gap, judgement: interval controller: the lower bound and the GPU-time path. Sead::GameFrameworkNx's interval controller in this build; Tears of the Kingdom shares sead but not this code
-- **`build` → `game`**, frame rate, kept: the timing and render writers are registered on 1.9.0 (the Switch 2 Edition release); compare the writers and their consumers on the next build, checked: nso_fnmap of the original 44 sites into those 13 mains (2026-11-09); the fractional VFR writer, UI, audio and physics consumers checked in 1.9.0: whole-vsync and fractional frame step, render scale (ksys::VFR). The game's own frame code; the frame-step state page is general. No engine sibling shares it: none of the 34 functions in the original frame-step and render-scale audit has an exact match in Tears of the Kingdom, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread or Origami King (only the widescreen stubs' sead::PerspectiveProjection functions recur)
+- **`game`**, frame rate, at goal, checked: 1.9.0 matches all 18 timing edits, including with a different build ID. The 1.0.0 setter clamps at two vsyncs and its multiplier records have a different layout: native interval controller, whole-vsync and fractional frame step. The native interval floor, ksys::VFR, and its UI, audio and physics consumers are game code. The host supplies elapsed time through the shared state page
+- **`build` → `game`**, rendering, kept: the render sites and vtables have only been verified at their 1.9.0 addresses, checked: 40 graphics sites in the 1.9.0 executable: render scale, screen aspect, HUD and captures. These stubs use the game's render passes, layout methods and vtables
 
-- **1.9.0 `main`** `cd57b23f…` ([patches.py:14](../../dm/games/01007EF00011E000/patches.py#L14))
-  - cut `+0x112670c`: lower bound of the candidate interval: fmov s0,s11 (2.0) → fmov s0,s10 (1.0)
-  - cut `+0x1126710`: lower bound of the candidate interval: cmp w27,#2 → cmp w27,#1
-  - cut `+0x112665c`: step-down target recorded when stepping up, max(candidate, w24) − 1: mov w24,#3 → mov w24,#2
-  - cut `+0x1126748`: step-down target recorded when stepping up: cmp w8,#3 → cmp w8,#2
-  - cut `+0x1126794`: stepping down stops at < 3 → at < 2: cmp w9,#3 → cmp w9,#2
-  - cut `+0x112691c`: interval controller always takes the GPU time path (CPU span timing): cbz x0,#0x1126934 → b #0x1126928
-  - cut `+0x1126974`: interval controller always takes the GPU time path (takes max(CPU span, GPU time)): cbz x0,#0x112698c → b #0x1126980
-  <details><summary>51 frame-step sites</summary>
+- **1.9.0 `main`** `cd57b23f…` ([patches.py:803](../../dm/games/01007EF00011E000/patches.py#L803))
+  <details><summary>40 stub sites</summary>
 
-  - frame step `+0x27ae0`: Pane::Calculate: a HUD widget at the edge moved to the taller screen's edge with its children, full-screen backgrounds stretched (duo_anchor.c)
-  - frame step `+0x2df28`: projected texture fitted to the layout: a pane as tall as the taller screen maps its whole height
-  - frame step `+0x5ee734`: falling arrows: scale the vertical acceleration by the console frames elapsed
-  - frame step `+0xc61ef4`: output size static, nnMain: 1920x1080 → the host's height
-  - frame step `+0xc61f28`: output size static, nnMain (second path)
-  - frame step `+0xc61f5c`: layout size static, nnMain: 1280x720 → the host's layout height
-  - frame step `+0xde85dc`: 720.0 with 1280.0 (screen position in layout space)
-  - frame step `+0xdea070`: 720.0 with 1280.0 (screen position / layout size)
-  - frame step `+0xdea678`: 720.0 with 1280.0
-  - frame step `+0xdf19ac`: 720.0: output size / layout size (the layout scale)
-  - frame step `+0xe27b44`: 720.0 stored with 1280.0
-  - frame step `+0xeb0f88`: held-button counts step by the VFR ratio (menu repeat in game time at any frame step)
-  - frame step `+0xeb48b8`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
-  - frame step `+0xeb4968`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
-  - frame step `+0xeb49d0`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
-  - frame step `+0xeb4a50`: PerspectiveProjection matrix: the HUD camera (16:9, near 1, far 10000) takes the screen's ratio and a widened vertical angle
-  - frame step `+0xef1388`: 1280x720 in a descriptor
-  - frame step `+0xf59b2c`: capture pane Calculate: a full-screen capture made as tall as the screen (duo_anchor.c)
-  - frame step `+0xf5a0dc`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
-  - frame step `+0xf5a4b8`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
-  - frame step `+0xf60cc0`: capture pane Calculate: a full-screen capture made as tall as the screen (duo_anchor.c)
-  - frame step `+0xf66118`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
-  - frame step `+0xf66334`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
-  - frame step `+0xf6e798`: 720.0 with 1280.0 (screen position)
-  - frame step `+0xf75ba4`: screen copy into a 16:9 picture (camera photo): the screen's middle 16:9 band, not the whole taller screen squashed into it
-  - frame step `+0x100817c`: 720.0 with 1280.0 passed as a layout size
-  - frame step `+0x1059730`: 1280x720 layout size of an object
-  - frame step `+0x106bb6c`: 1280x720 default sizes of a layer
-  - frame step `+0x10ee094`: main camera fovy getter: widened like the projection (culling tests)
-  - frame step `+0x10ee0cc`: main camera fovy getter in degrees: widened like the projection
-  - frame step `+0x11269b8`: setWaitVsyncInterval: latch one clock sample per frame and deliver the whole-vsync interval
-  - frame step `+0x125f128`: screen fade: take the VFR frame duration
-  - frame step `+0x12618c4`: output size static, its getter
-  - frame step `+0x1261920`: layout size static, its getter
-  - frame step `+0x12660d4`: docked display size 1920x1080
-  - frame step `+0x12660f0`: docked viewport height 1080
-  - frame step `+0x1266124`: handheld display size 1280x720
-  - frame step `+0x1266134`: scaled display height 720.0
-  - frame step `+0x1266188`: handheld viewport height 720
-  - frame step `+0x126686c`: scale apply block taken every frame when the host render scale is not 1.0
-  - frame step `+0x1266880`: 3D view scale = the host render scale (1.0 = the game's dynamic resolution)
-  - frame step `+0x127a2f8`: map footprint trail: its viewport and projection at the 720 pane's half-height, not the taller frame's
-  - frame step `+0x1280ee4`: layout animation: take the VFR frame duration
-  - frame step `+0x12d57fc`: keyframed-body rotation: use the vector part to retain small angles between frames
-  - frame step `+0x13f9704`: 1280x720 passed as a size
-  - frame step `+0x151d3d0`: VFR::updateInterval: publish its own fixed step and retire the latched ratio on override or movie entry
-  - frame step `+0x151d484`: VFR::calc: the latched frame duration in 1/30 s ticks
-  - frame step `+0x151d574`: VFR time multipliers: advance each active ramp at its native 30 Hz
-  - frame step `+0x1544644`: 720.0 with 1280.0
-  - frame step `+0x1551004`: sound frame: floor the scaled delta at half of this frame in console ticks
-  - frame step `+0x156f930`: Havok solver: keep three substeps at high frame rates and preserve the true frame duration
+  - stub `+0x27ae0`: Pane::Calculate: a HUD widget at the edge moved to the taller screen's edge with its children, full-screen backgrounds stretched (duo_anchor.c)
+  - stub `+0x2df28`: projected texture fitted to the layout: a pane as tall as the taller screen maps its whole height
+  - stub `+0xc61ef4`: output size static, nnMain: 1920x1080 → the host's height
+  - stub `+0xc61f28`: output size static, nnMain (second path)
+  - stub `+0xc61f5c`: layout size static, nnMain: 1280x720 → the host's layout height
+  - stub `+0xde85dc`: 720.0 with 1280.0 (screen position in layout space)
+  - stub `+0xdea070`: 720.0 with 1280.0 (screen position / layout size)
+  - stub `+0xdea678`: 720.0 with 1280.0
+  - stub `+0xdf19ac`: 720.0: output size / layout size (the layout scale)
+  - stub `+0xe27b44`: 720.0 stored with 1280.0
+  - stub `+0xeb48b8`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
+  - stub `+0xeb4968`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
+  - stub `+0xeb49d0`: sead::PerspectiveProjection fovy widened for a view of the screen's ratio (more above and below, 16:9 sides), stored widened
+  - stub `+0xeb4a50`: PerspectiveProjection matrix: the HUD camera (16:9, near 1, far 10000) takes the screen's ratio and a widened vertical angle
+  - stub `+0xef1388`: 1280x720 in a descriptor
+  - stub `+0xf59b2c`: capture pane Calculate: a full-screen capture made as tall as the screen (duo_anchor.c)
+  - stub `+0xf5a0dc`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
+  - stub `+0xf5a4b8`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
+  - stub `+0xf60cc0`: capture pane Calculate: a full-screen capture made as tall as the screen (duo_anchor.c)
+  - stub `+0xf66118`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
+  - stub `+0xf66334`: capture: the screen's layout height instead of the layout file's 720 (texture size, copied rect)
+  - stub `+0xf6e798`: 720.0 with 1280.0 (screen position)
+  - stub `+0xf75ba4`: screen copy into a 16:9 picture (camera photo): the screen's middle 16:9 band, not the whole taller screen squashed into it
+  - stub `+0x100817c`: 720.0 with 1280.0 passed as a layout size
+  - stub `+0x1059730`: 1280x720 layout size of an object
+  - stub `+0x106bb6c`: 1280x720 default sizes of a layer
+  - stub `+0x10ee094`: main camera fovy getter: widened like the projection (culling tests)
+  - stub `+0x10ee0cc`: main camera fovy getter in degrees: widened like the projection
+  - stub `+0x12618c4`: output size static, its getter
+  - stub `+0x1261920`: layout size static, its getter
+  - stub `+0x12660d4`: docked display size 1920x1080
+  - stub `+0x12660f0`: docked viewport height 1080
+  - stub `+0x1266124`: handheld display size 1280x720
+  - stub `+0x1266134`: scaled display height 720.0
+  - stub `+0x1266188`: handheld viewport height 720
+  - stub `+0x126686c`: scale apply block taken every frame when the host render scale is not 1.0
+  - stub `+0x1266880`: 3D view scale = the host render scale (1.0 = the game's dynamic resolution)
+  - stub `+0x127a2f8`: map footprint trail: its viewport and projection at the 720 pane's half-height, not the taller frame's
+  - stub `+0x13f9704`: 1280x720 passed as a size
+  - stub `+0x1544644`: 720.0 with 1280.0
 
   </details>
 
   - render scale stub (the launcher offers DM_RENDER_SCALE)
-  - launcher capabilities: FRAME_STEP_VARIABLE, SCREEN_ASPECT
+  - launcher capabilities: SCREEN_ASPECT
+- **anchored frame step** (`main` of builds without FRAME_STEP): VFR frame step: the unique 0x148-byte function with the reviewed fingerprint, its sites checked in each build's code; on the reviewed builds `+0x0`, `+0xb4` in it (interval_floor: `+0x50`, `+0x100`, `+0x104`, `+0x13c`, `+0x188`; interval_gpu: `+0x144`, `+0x19c`; setter: `+0x0`; ramp: `+0x5c`; fade: `+0x240`; layout: `+0xa4`; sound: `+0x38`; solver: `+0x48`; arrow: `+0xcc`; platform: `+0x264`; menu: `+0x98`); launcher capabilities: FRAME_STEP_VARIABLE
 
 ### The Legend of Zelda: Link's Awakening
 

@@ -48,6 +48,32 @@ static NSUInteger gDuoHarnessProbeViewClassSerial;
 - (CGPoint)locationInView:(UIView *)view { (void)view; return self.point; }
 @end
 
+@interface UIView (DuoMenuDragTest)
+- (void)dragMenu:(UIPanGestureRecognizer *)pan;
+- (void)fadeMenu;
+- (void)menuOpen:(BOOL)open;
+@end
+
+@interface DuoMenuPan : UIPanGestureRecognizer
+@property (nonatomic) CGPoint delta;
+@property (nonatomic) UIGestureRecognizerState phase;
+@end
+
+@implementation DuoMenuPan
+- (UIGestureRecognizerState)state { return self.phase; }
+- (CGPoint)translationInView:(UIView *)view { (void)view; return self.delta; }
+- (void)setTranslation:(CGPoint)translation inView:(UIView *)view { (void)view; self.delta = translation; }
+@end
+
+@interface DuoFakeTouchEvent : UIEvent
+@property (nonatomic) NSTimeInterval fakeTime;
+@end
+
+@implementation DuoFakeTouchEvent
+- (UIEventType)type { return UIEventTypeTouches; }
+- (NSTimeInterval)timestamp { return self.fakeTime; }
+@end
+
 @interface DuoLiveButton : NSObject
 @property (nonatomic, getter=isPressed) BOOL pressed;
 - (DuoLiveButton *)pressedInput;
@@ -173,6 +199,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 
 @interface DuoHarnessTests : XCTestCase
 @property (nonatomic, strong) id savedLayout;
+@property (nonatomic, strong) id savedMenuPosition;
 @property (nonatomic) BOOL controllerListOverridden;
 - (void)setHarnessControllers:(NSArray<GCController *> * _Nullable)controllers notification:(NSNotificationName _Nullable)notification;
 - (UIViewController *)harnessRootViewController;
@@ -185,6 +212,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [super setUp];
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     self.savedLayout = [defaults objectForKey:@"DmPadLayout"];
+    self.savedMenuPosition = [defaults objectForKey:@"DmMenuPosition"];
+    [defaults removeObjectForKey:@"DmMenuPosition"];
     [defaults setObject:@1 forKey:@"DmPadLayout"];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
     duo_harness_clear();
@@ -194,6 +223,8 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
     if (self.savedLayout) [defaults setObject:self.savedLayout forKey:@"DmPadLayout"];
     else [defaults removeObjectForKey:@"DmPadLayout"];
+    if (self.savedMenuPosition) [defaults setObject:self.savedMenuPosition forKey:@"DmMenuPosition"];
+    else [defaults removeObjectForKey:@"DmMenuPosition"];
     if (self.controllerListOverridden) {
         @synchronized (GCController.class) {
             Method original = class_getClassMethod(GCController.class, @selector(controllers));
@@ -703,6 +734,226 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(duo_harness_input().buttons, 0);
 }
 
+- (void)testMenuButtonModesDimFadeAndOff {
+    const char *mode = getenv("DM_MENU_BUTTON");
+    NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
+    [self addTeardownBlock:^{
+        if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
+        else unsetenv("DM_MENU_BUTTON");
+    }];
+    unsetenv("DM_MENU_BUTTON");
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+
+    // Dimmed (default): dims to 25%, stays hit-testable, brightens on gear touch/menu/drag, ignores pad touches.
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    XCTAssertFalse(menu.hidden);
+    XCTAssertEqual(menu.alpha, 1);
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 0.25);
+    XCTAssertEqual([pad hitTest:menu.center withEvent:nil], menu, @"The dimmed gear stays hit-testable");
+    DuoFakeTouch *touch = [self touchAt:[self faceDiamondCenterInPad:pad] time:1];
+    [self beginTouches:@[touch] onPad:pad];
+    [self endTouches:@[touch] onPad:pad cancelled:NO];
+    XCTAssertEqual(menu.alpha, 0.25, @"A gamepad touch leaves the dimmed gear at 25%%");
+    [menu sendActionsForControlEvents:UIControlEventTouchDown];
+    XCTAssertEqual(menu.alpha, 1);
+    [pad menuOpen:YES];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 1, @"The gear stays visible while its menu is open");
+    [pad menuOpen:NO];
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateBegan;
+    [pad dragMenu:pan];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 1, @"The gear stays visible during a drag");
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(100, 110);
+    [pad dragMenu:pan];
+    [pad fadeMenu];
+    XCTAssertEqual(menu.alpha, 0.25, @"The gear dims again once the drag ends");
+    [NSUserDefaults.standardUserDefaults removeObjectForKey:@"DmMenuPosition"];
+
+    // Auto-hide (fade): fades to 0%, gives up hit-testing, reveals on any touch without consuming that touch.
+    setenv("DM_MENU_BUTTON", "fade", 1);
+    UIView *fadePad = [self padForLayout:layout bounds:bounds];
+    UIButton *fadeMenu = [self menuButtonInPad:fadePad];
+    XCTAssertFalse(fadeMenu.hidden);
+    XCTAssertEqual(fadeMenu.alpha, 1);
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 0);
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:nil], fadePad, @"An auto-hidden gear takes no hit");
+    DuoFakeTouchEvent *revealEvent = [DuoFakeTouchEvent new];
+    revealEvent.fakeTime = 42.5;
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:revealEvent], fadePad, @"The revealing touch does not open the menu");
+    XCTAssertEqual(fadeMenu.alpha, 1, @"A touch brings an auto-hidden gear back");
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:revealEvent], fadePad, @"Repeated hit-tests for the same revealing event still skip the menu");
+    DuoFakeTouchEvent *nextEvent = [DuoFakeTouchEvent new];
+    nextEvent.fakeTime = 43.0;
+    XCTAssertEqual([fadePad hitTest:fadeMenu.center withEvent:nextEvent], fadeMenu, @"The next tap opens the revealed gear");
+    [fadePad menuOpen:YES];
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 1);
+    [fadePad menuOpen:NO];
+    [fadePad fadeMenu];
+    XCTAssertEqual(fadeMenu.alpha, 0);
+
+    // Off: hidden completely, takes no touch, stays hidden after a touch.
+    setenv("DM_MENU_BUTTON", "off", 1);
+    UIView *hidden = [self padForLayout:layout bounds:bounds];
+    UIButton *hiddenMenu = [self menuButtonInPad:hidden];
+    XCTAssertTrue(hiddenMenu.hidden);
+    XCTAssertEqual([hidden hitTest:hiddenMenu.center withEvent:nil], hidden);
+    DuoFakeTouch *offTouch = [self touchAt:[self faceDiamondCenterInPad:hidden] time:2];
+    [self beginTouches:@[offTouch] onPad:hidden];
+    [self endTouches:@[offTouch] onPad:hidden cancelled:NO];
+    XCTAssertTrue(hiddenMenu.hidden, @"Off stays hidden after a touch");
+}
+
+- (void)testMenuButtonDragGeometryOverlapSnapAndPersistence {
+    const char *mode = getenv("DM_MENU_BUTTON");
+    NSString *savedMode = mode ? [NSString stringWithUTF8String:mode] : nil;
+    const char *ignoreSaved = getenv("DM_SAVED_CHOICES");
+    NSString *savedIgnore = ignoreSaved ? [NSString stringWithUTF8String:ignoreSaved] : nil;
+    [self addTeardownBlock:^{
+        if (savedMode) setenv("DM_MENU_BUTTON", savedMode.UTF8String, 1);
+        else unsetenv("DM_MENU_BUTTON");
+        if (savedIgnore) setenv("DM_SAVED_CHOICES", savedIgnore.UTF8String, 1);
+        else unsetenv("DM_SAVED_CHOICES");
+    }];
+    unsetenv("DM_MENU_BUTTON");
+    unsetenv("DM_SAVED_CHOICES");
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint start = menu.center;
+    XCTAssertTrue(menu.showsMenuAsPrimaryAction);
+    XCTAssertEqual([pad hitTest:start withEvent:nil], menu);
+
+    // Valid drag to open space moves the gear and persists.
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(100, 110);
+    [pad dragMenu:pan];
+    CGPoint moved = menu.center;
+    XCTAssertEqualWithAccuracy(moved.x, start.x + 100, 0.01);
+    XCTAssertEqualWithAccuracy(moved.y, start.y + 110, 0.01);
+    XCTAssertEqual([pad hitTest:moved withEvent:nil], menu);
+    XCTAssertEqual([pad hitTest:start withEvent:nil], pad);
+
+    // Reject dropping over face buttons, inside the face diamond, inside the left stick ring, on shoulders, or on − / +.
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *saved = [defaults stringForKey:@"DmMenuPosition"];
+    CGPoint diamondCenter = [self faceDiamondCenterInPad:pad];
+    CGPoint stickRingEdge = CGPointMake(73.5 + 50, 315.6);
+    CGPoint minus = [self controlCenterNamed:@"−" inPad:pad];
+    CGPoint minusEdge = CGPointMake(minus.x - 24, minus.y);
+    CGPoint zl = [self controlCenterNamed:@"ZL" inPad:pad];
+    CGPoint zlEdge = CGPointMake(zl.x + 28, zl.y);
+    CGPoint blockedPoints[] = { [self faceAIn:layout bounds:bounds], diamondCenter, stickRingEdge, minusEdge, zlEdge };
+    for (size_t i = 0; i < sizeof blockedPoints / sizeof *blockedPoints; i++) {
+        CGPoint target = blockedPoints[i];
+        pan.phase = UIGestureRecognizerStateChanged;
+        pan.delta = CGPointMake(target.x - moved.x, target.y - moved.y);
+        [pad dragMenu:pan];
+        XCTAssertEqual([pad hitTest:target withEvent:nil], pad, @"A drag preview does not claim another finger's press");
+        pan.phase = UIGestureRecognizerStateEnded;
+        [pad dragMenu:pan];
+        XCTAssertTrue(CGPointEqualToPoint(menu.center, moved), @"A blocked destination (%zu) keeps the previous position", i);
+        XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+    }
+
+    // Drag preview survives an intervening layout pass and rolls back on cancel.
+    pan.phase = UIGestureRecognizerStateChanged;
+    pan.delta = CGPointMake(-100, 50);
+    [pad dragMenu:pan];
+    CGPoint preview = menu.center;
+    [pad setNeedsLayout]; [pad layoutIfNeeded];
+    XCTAssertEqualWithAccuracy(menu.center.x, preview.x, 0.01, @"Layout during drag preserves the preview position");
+    XCTAssertEqualWithAccuracy(menu.center.y, preview.y, 0.01);
+    pan.phase = UIGestureRecognizerStateCancelled;
+    [pad dragMenu:pan];
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, moved), @"Cancelling rolls back the preview");
+    XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+
+    // Persisted position restores on next launch and ignores DM_SAVED_CHOICES=0 without erasing defaults.
+    UIView *reopened = [self padForLayout:layout bounds:bounds];
+    UIButton *reopenedMenu = [self menuButtonInPad:reopened];
+    XCTAssertEqualWithAccuracy(reopenedMenu.center.x, moved.x, 0.01);
+    XCTAssertEqualWithAccuracy(reopenedMenu.center.y, moved.y, 0.01);
+    setenv("DM_SAVED_CHOICES", "0", 1);
+    UIView *plain = [self padForLayout:layout bounds:bounds];
+    XCTAssertTrue(CGPointEqualToPoint([self menuButtonInPad:plain].center, start), @"DM_SAVED_CHOICES=0 starts at default top-centre");
+    XCTAssertEqualObjects([defaults stringForKey:@"DmMenuPosition"], saved);
+    unsetenv("DM_SAVED_CHOICES");
+
+    // Dragging back near top-centre snaps to default and clears DmMenuPosition.
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(start.x - moved.x + 3, start.y - moved.y + 3);
+    [reopened dragMenu:pan];
+    XCTAssertTrue(CGPointEqualToPoint(reopenedMenu.center, start), @"Dropping near top-centre snaps back to default");
+    XCTAssertNil([defaults objectForKey:@"DmMenuPosition"]);
+
+    // Clamping to travel area keeps the drawn frame inside bounds and portrait separated controls.
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(2000, 2000);
+    [reopened dragMenu:pan];
+    XCTAssertTrue(CGRectContainsRect(bounds, reopenedMenu.frame));
+    CGRect portrait = CGRectMake(0, 0, 390, 844);
+    DmLayout split = [self separatedLayout:portrait];
+    UIView *rotated = [self padForLayout:split bounds:portrait];
+    UIButton *rotatedMenu = [self menuButtonInPad:rotated];
+    XCTAssertTrue(CGRectContainsRect(split.controls, rotatedMenu.frame));
+    XCTAssertEqual([rotated hitTest:rotatedMenu.center withEvent:nil], rotatedMenu);
+
+    // Malformed or out-of-range saved DmMenuPosition is ignored.
+    for (NSString *bad in @[@"garbage", @"{garbage}", @"{1.5, 0.5}", @"{-0.1, 0.5}", @"{nan, 0.5}"]) {
+        [defaults setObject:bad forKey:@"DmMenuPosition"];
+        UIView *sanitized = [self padForLayout:layout bounds:bounds];
+        XCTAssertTrue(CGPointEqualToPoint([self menuButtonInPad:sanitized].center, start), @"Malformed position %@ falls back to default", bad);
+    }
+    [defaults removeObjectForKey:@"DmMenuPosition"];
+}
+
+- (void)testControllerOnlyMenuPositionIsUsedAgainWhenTouchControlsHide {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint start = menu.center, a = [self faceAIn:layout bounds:bounds];
+    GCController *controller = [GCController controllerWithExtendedGamepad];
+    [self setHarnessControllers:@[controller] notification:GCControllerDidConnectNotification];
+    XCTestExpectation *connected = [self expectationWithDescription:@"Layout after connecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [connected fulfill]; });
+    [self waitForExpectations:@[connected] timeout:5];
+
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(a.x - start.x, a.y - start.y);
+    [pad dragMenu:pan];
+    XCTAssertEqualWithAccuracy(menu.center.x, a.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, a.y, 0.01);
+    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"DmMenuPosition"];
+    XCTAssertNotNil(saved);
+
+    [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    XCTestExpectation *disconnected = [self expectationWithDescription:@"Layout after disconnecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [disconnected fulfill]; });
+    [self waitForExpectations:@[disconnected] timeout:5];
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, start));
+    XCTAssertEqual([pad hitTest:a withEvent:nil], pad);
+    XCTAssertEqualObjects([NSUserDefaults.standardUserDefaults stringForKey:@"DmMenuPosition"], saved);
+
+    [self setHarnessControllers:@[controller] notification:GCControllerDidConnectNotification];
+    XCTestExpectation *reconnected = [self expectationWithDescription:@"Layout after reconnecting controller"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [pad layoutIfNeeded]; [reconnected fulfill]; });
+    [self waitForExpectations:@[reconnected] timeout:5];
+    XCTAssertEqualWithAccuracy(menu.center.x, a.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, a.y, 0.01);
+}
+
 - (void)testMenuLayoutPickReleasesHeldKeysAndIsSaved {
     dm_set_opmode(0);
     CGRect bounds = CGRectMake(0, 0, 844, 390);
@@ -747,6 +998,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
                   && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
                   && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
+    XCTAssertFalse(dm_setting_live("DM_MENU_BUTTON", NULL), @"The gear opens the menu, so the menu cannot offer to hide it");
     XCTAssertFalse(dm_setting_live("DM_LANG", NULL), @"A setting the game reads once at start is not offered");
     XCTAssertFalse(dm_setting_live("DM_FPS_TARGET", NULL));
 

@@ -4,7 +4,7 @@ The screen before the game starts shows the settings the game supports. A settin
 
 - [Tested defaults](#tested-defaults)
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
-- [Controls](#controls): [Touch feedback](#touch-feedback), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
+- [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
 - [In-game menu](#in-game-menu)
@@ -144,6 +144,10 @@ If another nxnative player is missing, enter their local IPv4 address under **Pl
 ### Touch feedback
 
 A light tap from the phone when you press an on-screen button.
+
+### Menu button
+
+iPhone and iPad. Controls the gear that opens the [in-game menu](#in-game-menu). **Dimmed** (default) dims the gear to 25% opacity after three idle seconds; touching the gear restores full opacity, which stays while its menu is open or while you drag it. **Auto-hide** fades the gear completely out after three idle seconds (ideal when playing with a controller): touch the screen anywhere to bring it back without opening the menu, then tap it. **Off** hides the gear completely and gives its touch area back to the game or controls. The setting is only on the start screen so you cannot lock yourself out during play; to change it, fully close the app and use **Menu button** in **Controls** on the start screen. **Reset to tested defaults** also returns a moved gear to the top centre when you tap **Play**.
 
 ### Game rumble
 
@@ -308,7 +312,9 @@ Each time the game starts, with or without cloud saves, the save it starts from 
 
 ## In-game menu
 
-On the iPhone and iPad the gear at the top centre of the touch controls opens a menu while the game runs; it stays when a controller hides the other controls. It holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
+On the iPhone and iPad the gear starts at the top centre of the touch controls. Tap it to open the menu or drag it within the safe area; dropping it near the top centre snaps it back to the default slot, and dropping it where it would overlap a touch control returns it to its previous position. The app remembers the position per game and temporarily uses the top centre if that spot would overlap a control in the current layout. [Menu button](#menu-button) controls its visibility, including when a controller is connected.
+
+The menu holds **Console mode**, **Custom viewport** (with **Picture size**, **Horizontal position** and **Vertical position** while on), **Rotation** and the **Frame-rate counter**, then **Controller layout** (**2D**, **3D**, and **Tap**, no controls and every touch to the game, in handheld mode), **Touch feedback** and **Game rumble**: the settings that take effect at once. A choice or range opens to show its options, the current one ticked. The menu's text keeps one size whatever the system text size, so it stays short over the game. A change is remembered as on the settings screen, which shows it at the next start; a setting `Documents/env.txt` fixes is shown, not changed. The other settings need the game to start again, so they are only on the settings screen: close the app fully and open it again.
 
 Console mode changes as on a Switch put in or taken out of its dock. While a TV shows the game it stays **Docked**, and the mode you pick applies when the TV is disconnected. **Docked** removes the Tap layout, as a docked Switch reads no touch screen.
 
@@ -342,6 +348,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |
+| Menu button (iPhone and iPad) | `DM_MENU_BUTTON` | `dim` (default), `fade` hidden until a touch, `off` |
 | Game rumble | `DM_RUMBLE` | `1`, `0` |
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |

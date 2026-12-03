@@ -63,8 +63,11 @@ final class LauncherModel: ObservableObject {
     let fromLaunch: Set<String>   // of those, the ones the launch environment set (a front end's launch overrides, Xcode; DM_ENV_LAUNCH_KEYS from launcher.c or main.m)
     let ignoreSaved: Bool   // DM_SAVED_CHOICES=0: start from the defaults, and leave the saved choices as they are
     @Published var values: [String: String] = [:]
+    @Published private(set) var menuPositionChanged = false
 
+    private static let menuPositionKey = "DmMenuPosition"
     private let defaults: UserDefaults
+    private var clearMenuPositionOnApply = false
 
     init(_ settings: [Setting], defaults: UserDefaults = .standard) {
         self.defaults = defaults
@@ -73,6 +76,7 @@ final class LauncherModel: ObservableObject {
         fromLaunch = Set((env["DM_ENV_LAUNCH_KEYS"] ?? "").split(separator: " ").map(String.init))
         fixed = fromLaunch.union((env["DM_ENV_FILE_KEYS"] ?? "").split(separator: " ").map(String.init))
         ignoreSaved = env["DM_SAVED_CHOICES"] == "0"
+        menuPositionChanged = !ignoreSaved && settings.contains { $0.env == "DM_MENU_BUTTON" } && defaults.object(forKey: Self.menuPositionKey) != nil
         if ignoreSaved { fputs("launcher: saved choices ignored (DM_SAVED_CHOICES=0)\n", stderr) }
         for s in settings {
             if fixed.contains(s.env), let v = env[s.env] {
@@ -155,12 +159,15 @@ final class LauncherModel: ObservableObject {
     func rangeDisplay(_ s: Setting) -> RangeDisplay {
         Self.rangeDisplay(s, raw: values[s.env] ?? s.def, handheld: handheld)
     }
-    var changed: Bool { settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } }
+    var changed: Bool {
+        settings.contains { !fixed.contains($0.env) && !$0.isDefault(values[$0.env] ?? $0.def) } || menuPositionChanged
+    }
 
     // Reset every launcher choice to the game's defaults on the screen; values fixed by an env file or at launch stay. The saved choices are forgotten when Play applies
     // the defaults (apply() keeps no default), so Quit after Reset keeps them, and a choice a launch override hides is kept
     func reset() {
         for s in settings where !fixed.contains(s.env) { values[s.env] = s.def }
+        if menuPositionChanged { menuPositionChanged = false; clearMenuPositionOnApply = true }
         fputs("launcher: settings reset to the game's defaults\n", stderr)
     }
 
@@ -169,6 +176,10 @@ final class LauncherModel: ObservableObject {
     // With persist=false (no window: DM_LAUNCHER=0, --no-launcher, or "Show this window at launch" off), the same resolved values (saved choices, else launcher.json defaults) go into the
     // environment without writing UserDefaults.
     func apply(persist: Bool = true) {
+        if persist && !ignoreSaved && clearMenuPositionOnApply {
+            defaults.removeObject(forKey: Self.menuPositionKey)
+            clearMenuPositionOnApply = false
+        }
         for s in settings {
             let v = values[s.env] ?? s.def
             if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(v) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }

@@ -90,6 +90,71 @@ lets_go_frame_period_binding = [{
 }]
 
 
+def check_sword_shield_period_table(module, start):
+    image = module.image
+    pointers = got_values(image)
+
+    def relocated_load(pc, register):
+        page_word, load_word = struct.unpack_from('<II', image, pc)
+        page = adrp(page_word, pc)
+        load = ldr64(load_word)
+        if page is None or load is None or page[0] != register or load[:2] != (register, register):
+            return 0
+        return pointers.get(page[1] + load[2], 0)
+
+    # The constructor installs the scheduler vtable at +0x118, and both app
+    # selectors dispatch through its second entry. Code fingerprints alone
+    # cannot check indirect callees or the relocated table they read.
+    vtable = relocated_load(start + 0x140, 9)
+    setter = pointers.get(vtable + 0x18, 0)
+    store = pointers.get(vtable + 0x20, 0)
+    # The setter indexes the table by w2 and dispatches to the store, which
+    # writes x2 into the slot selected by w1 (16-byte stride).
+    if (not module.text_end <= vtable <= len(image) - 0x28
+            or not 0 < setter <= module.text_end - 24
+            or not 0 < store <= module.text_end - 12
+            or image[setter + 8:setter + 24] != bytes.fromhex('02d962f8 080040f9 030940f9 60001fd6')
+            or image[store:store + 12] != bytes.fromhex('08d0218b 020900f9 c0035fd6')):
+        raise MatchError('the scheduler period setter or its store does not match')
+    table = relocated_load(setter, 8)
+    periods = struct.pack('<QQ', 16_666_667, 33_333_334)
+    if table < module.text_end or image[table:table + len(periods)] != periods:
+        raise MatchError('the first two scheduler periods are not 16,666,667 and 33,333,334 ns')
+
+
+# Both profiles opt in. Initialize both periods before the app can select
+# them again, then select the existing 60 Hz entry for each slot.
+sword_shield_scheduler = {
+    'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'functions': [
+        {
+            'size': 0x3d8,
+            'fingerprints': ['bba2a1a33bbf5132b3399a5af36ff789bae05dc21b802bb57fb4320c06235460'],
+            'check': check_sword_shield_period_table,
+            'cuts': [(0x104, 'c90a9452893fa072', '69058a52c91fa072', 'initialize both scheduler periods to 16,666,667 ns')],
+        },
+        {
+            # Slot 0 determines the requested NVN present interval.
+            'size': 0x18,
+            'fingerprints': ['17049856cc31953040a4ccaa7b9b1748f10c1bc2ad398056b5e876c873b7a23d'],
+            'cuts': [(0xc, 'e2030032', '02008052', 'select the 60 Hz period for presentation')],
+        },
+        {
+            # Slot 1 supplies the update period in the existing 30 Hz animation units.
+            'size': 0x18,
+            'fingerprints': ['d7d4852003ea66eec39133cff3488bc94c596299dea9741185c9ad59d9b57515'],
+            'cuts': [(0x10, 'e2030032', '02008052', 'select the 60 Hz period for updates')],
+        },
+    ],
+}
+
+sword_shield_scheduler_binding = [{
+    'what': sword_shield_scheduler['name'], 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'checked': 'Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine',
+    'why': 'The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.',
+}]
+
+
 # Trinity's refreshRate default is FPS30 (1) when the configuration has no
 # value. Select FPS60 (0) on that path. The game uses the same setting for the
 # initial NVN interval and its frame clocks. Explicit config values take the

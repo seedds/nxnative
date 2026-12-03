@@ -112,6 +112,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine` |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -713,13 +714,21 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): Legends Z-A native 60 fps mode: 1 function, 1 cut
 
+### Pokémon Shield
+
+[Pokémon Shield](../../dm/games/01008DB008C2C000/README.md), `01008DB008C2C000`, [patches.py](../../dm/games/01008DB008C2C000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
+
+- **function-matched** (`main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
+
 ### Pokémon Sword
 
 [Pokémon Sword](../../dm/games/0100ABF008968000/README.md), `0100ABF008968000`, [patches.py](../../dm/games/0100ABF008968000/patches.py).
 
-- **`game`**, frame rate, at goal, checked: Unique matches in Sword 1.0.0 and 1.3.2 and Shield 1.3.2. Let’s Go, Pikachu! 1.0.2 has different app setters and a different presentation routine: Pokémon Sword 60 Hz scheduler. The game’s app selects both periods before the engine paces presentation and scales updates. The three changes apply together and the engine keeps its duration table.
+- **`game`**, frame rate, at goal, checked: Sword and Shield 1.0.0 and 1.3.2 match all three functions and both period table entries. Let’s Go, Pikachu! 1.0.2 has different app selectors and a different presentation routine: Pokémon Sword and Shield 60 Hz scheduler. The two games select both periods in their application code. Their engine uses the existing table to pace presentation and scale updates. The three changes apply together.
 
-- **function-matched** (`main` of builds without CUTS): Pokémon Sword 60 Hz scheduler: 3 functions, 3 cuts
+- **function-matched** (`main` of builds without CUTS): Pokémon Sword and Shield 60 Hz scheduler: 3 functions, 3 cuts
 
 ### Pokémon Violet
 

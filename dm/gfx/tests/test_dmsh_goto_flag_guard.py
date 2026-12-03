@@ -38,11 +38,12 @@ class GotoFlagGuard(unittest.TestCase):
         cls.output = cls.run_checked([cls.dotnet, str(work / 'bin/GotoFlagGuard.dll')])
 
     def test_folded_shapes(self):
-        for name in ('g1-decided', 'g1-unknown', 'g2-decided', 'g2-unknown', 'g1-in-g2'):
+        for name in ('g1-decided', 'g1-unknown', 'g2-decided', 'g2-unknown', 'g1-in-g2', 'c-flag-true', 'c-flag-false', 'c-reads-flag',
+                     'p-c-true', 'p-c-false', 'g2-p-kept', 'e-mixed', 'e-two-flags-unknown'):
             self.assertIn(f'{name}: folded, same outputs', self.output)
 
     def test_refused_shapes(self):
-        for name in ('r-read-outside', 'e-reads-value', 'c-reads-flag', 'statement-between', 'split-across-blocks', 'e-two-flags-unknown'):
+        for name in ('r-read-outside', 'statement-between', 'split-across-blocks', 'p-unknown-flag'):
             self.assertIn(f'{name}: left, same outputs', self.output)
 
     def test_no_undefined_reads(self):

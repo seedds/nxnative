@@ -27,6 +27,7 @@ static class Program
 
     static IAstNode Not(IAstNode a) => new AstOperation(Instruction.LogicalNot, a);
     static IAstNode Or(IAstNode a, IAstNode b) => new AstOperation(Instruction.LogicalOr, a, b);
+    static IAstNode And(IAstNode a, IAstNode b) => new AstOperation(Instruction.LogicalAnd, a, b);
     static AstBlock If(IAstNode cond, params IAstNode[] body) { AstBlock b = new(AstBlockType.If, cond); foreach (IAstNode n in body) b.Add(n); return b; }
     static AstBlock Else(params IAstNode[] body) { AstBlock b = new(AstBlockType.Else); foreach (IAstNode n in body) b.Add(n); return b; }
     static AstAssignment Set(AstOperand o, int v) => Assign(o, Const(v));
@@ -161,18 +162,31 @@ static class Program
                     Else(Assign(r2, f), If(Not(r2), Assign(r2, d)), If(r2, Assign(f, Const(IrConsts.False)), Set(o, 2)), Else(Set(o, 3))));
                 return k;
             }, true);
-            // Left alone (the region then bails as before): r read again, E reading a value, C reading a flag, a statement inside the triple,
-            // the triple split across blocks, E of two flags with f unknown
+            // v2.1, C reads a flag: folded with the flags known at r = C (E false there): to true (then), to false (if (E)), unknown (kept, C folded)
+            Check("c-flag-true", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, f), If(Not(r), Assign(r, Or(c, Not(f)))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }, split: false), true);
+            Check("c-flag-false", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, f), If(Not(r), Assign(r, And(c, f))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }, split: false), true);
+            Check("c-reads-flag", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, f), If(Not(r), Assign(r, Or(c, f))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }, split: false), true);
+            // v2.2, E = p (the goto's predicate x, f = x on the goto path): C folds to true (then), to false (if (p)); G2 with C unknown kept; mixed E (f || y)
+            Check("p-c-true", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, k.Inputs[0]), If(Not(r), Assign(r, Or(c, f))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }), true);
+            Check("p-c-false", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, k.Inputs[0]), If(Not(r), Assign(r, And(c, Not(f)))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Assign(f, Const(IrConsts.False)), Set(o, 2))]; }), true);
+            Check("g2-p-kept", () => Either((k, f, c, o, _) => { AstOperand r = B();
+                return [Assign(r, Not(k.Inputs[0])), If(r, Assign(r, Or(c, f))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Assign(f, Const(IrConsts.False)), Set(o, 2))]; }), true);
+            Check("e-mixed", () => Either((k, f, c, o, _) => G1(k, f, c, o, Or(f, k.Inputs[1])), split: false), true);
+            Check("e-two-flags-unknown", () => Either((k, f, c, o, g) => G1(k, f, c, o, Or(f, g)), split: false, twoFlags: true), true);
+            // Left alone (the region then bails as before): r read again, a statement inside the triple, the triple split across blocks,
+            // E = p and C unknown with f unknown (r false does not tell f)
             Check("r-read-outside", () => Either((k, f, c, o, _) => { AstOperand o2 = k.Output(); AstOperand r = B();
                 return [Assign(r, f), If(Not(r), Assign(r, c)), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2)), Assign(o2, r)]; }, split: false), false);
-            Check("e-reads-value", () => Either((k, f, c, o, _) => G1(k, f, c, o, Or(f, k.Inputs[1])), split: false), false);
-            Check("c-reads-flag", () => Either((k, f, c, o, _) => { AstOperand r = B();
-                return [Assign(r, f), If(Not(r), Assign(r, Or(c, f))), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }, split: false), false);
             Check("statement-between", () => Either((k, f, c, o, _) => { AstOperand r = B(), o2 = k.Output();
                 return [Assign(r, f), Set(o2, 5), If(Not(r), Assign(r, c)), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2))]; }, split: false), false);
             Check("split-across-blocks", () => Either((k, f, c, o, _) => { AstOperand r = B();
                 return [Assign(r, f), If(Const(IrConsts.True), If(Not(r), Assign(r, c)), If(r, Assign(f, Const(IrConsts.False)), Set(o, 1)), Else(Set(o, 2)))]; }, split: false), false);
-            Check("e-two-flags-unknown", () => Either((k, f, c, o, g) => G1(k, f, c, o, Or(f, g)), split: false, twoFlags: true), false);
+            Check("p-unknown-flag", () => Either((k, f, c, o, _) => G1(k, f, c, o, k.Inputs[0]), split: false), false);
             Console.WriteLine($"Goto-flag guard: {checks} output checks passed; no undefined reads.");
             return 0;
         }

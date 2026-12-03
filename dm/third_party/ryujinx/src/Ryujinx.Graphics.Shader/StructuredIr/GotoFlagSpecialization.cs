@@ -31,12 +31,17 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
     // definition of the if's own condition C, so the elimination evaluates C only on the original entry path, into a fresh bool temp r:
     //   either (into the then): r = E; if (!r) { r = C; } if (r) {...}        r = E || C
     //   else   (into the else): r = E; if (r)  { r = C; } if (r) {...} else {...}   r = E && C   (E is the goto condition, inverted)
-    // r is not a goto flag, so on its own the pass learns nothing from r and a path that skips the goto target ends with its flag unknown. Such a triple, with
-    // E made only of flags and constants, C reading no flag and no r, and r referenced nowhere else in the function, is specialized as one unit with
-    // v = E's value on the path: when v alone decides r (true for either, false for else) the final if folds to the branch it takes and neither C nor r is
-    // emitted; otherwise r = C, and the final if becomes `if (C)` at the same place. Unknown v keeps the triple, and the final if's branch on which r tells E's
-    // value learns it when E is a single flag or its negation. C is so read only on paths where E's known value made the original evaluate it, which are
-    // paths where C is defined: nothing reads an undefined value. DMSH_NO_R2=1 (TranslationFlags.NoGotoFlagSpecialization) turns the whole pass off.
+    // r is not a goto flag, so on its own the pass learns nothing from r and a path that skips the goto target ends with its flag unknown. Such a triple, its
+    // three statements adjacent, C not reading r and r referenced nowhere else in the function, is specialized as one unit. E is the moved goto's condition:
+    // the original branch predicate p, a flag expression once the goto has been moved outward, or both. Folding E or C only puts constants for known flags
+    // and simplifies (x || true, x && false), which can drop a read but never adds one; C is folded with the flags known where `r = C` runs (E's value there
+    // refines them), since nothing between the triple's start and `r = C` writes a flag. With v = E's value and c = C's folded value on the path:
+    //   v decides r (true for either, false for else): the final if folds to the branch it takes; neither C nor r is emitted;
+    //   v is the other value: r = C, so the final if becomes `if (C)` at the same place;
+    //   v unknown and c decides r: the final if folds to that branch; c is the other value: r = E, so the final if becomes `if (E)` at the same place;
+    //   both unknown: the triple is kept, and for the flags its final if tells each branch it stands for the eager `E || C` (either) or `E && C` (else),
+    //   never emitted: C is read only where the triple read it, on paths where it is defined, so nothing reads an undefined value.
+    // DMSH_NO_R2=1 (TranslationFlags.NoGotoFlagSpecialization) turns the whole pass off.
     static class GotoFlagSpecialization
     {
         private abstract class Node
@@ -53,8 +58,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             public IAstNode Cond;
             public List<Node> Then;
             public List<Node> Else;
-            public (AstOperand Flag, bool Value)? ThenKnows;   // a flag value Cond implies on a branch beyond Refine's (a guard's final if)
-            public (AstOperand Flag, bool Value)? ElseKnows;
+            public (IAstNode E, IAstNode C, bool Or)? RefineAs;   // a kept guard's final if: Refine reads the branches' flag values from the eager E || C (Or) or E && C, not Cond
         }
 
         // A guarded entry condition: Temp = E; if (Either ? !Temp : Temp) { Temp = C; } then Final, whose condition is Temp
@@ -326,34 +330,21 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 return null;
             }
 
-            if (!OnlyFlags(e, flags) || Reads(c, r, flags))
+            if (Reads(c, r))
             {
-                Debug($"    guard-shaped, left: E {(OnlyFlags(e, flags) ? "flags" : "reads a value")}, C {(Reads(c, r, flags) ? "reads a flag or r" : "ok")}");
+                Debug("    guard-shaped, left: C reads r");
                 return null;
             }
 
             return new Guard { Temp = r, E = e, C = c, Either = either };
         }
 
-        // An expression of flags and constants only (Eval decides it whenever its flags are known)
-        private static bool OnlyFlags(IAstNode node, HashSet<AstOperand> flags)
+        private static bool Reads(IAstNode node, AstOperand r)
         {
             return node switch
             {
-                AstOperand { Type: OperandType.Constant } => true,
-                AstOperand o => flags.Contains(o),
-                AstOperation { Inst: Instruction.LogicalNot or Instruction.LogicalAnd or Instruction.LogicalOr } op =>
-                    Enumerable.Range(0, op.SourcesCount).All(i => OnlyFlags(op.GetSource(i), flags)),
-                _ => false,
-            };
-        }
-
-        private static bool Reads(IAstNode node, AstOperand r, HashSet<AstOperand> flags)
-        {
-            return node switch
-            {
-                AstOperand o => o == r || flags.Contains(o),
-                AstOperation op => Enumerable.Range(0, op.SourcesCount).Any(i => Reads(op.GetSource(i), r, flags)),
+                AstOperand o => o == r,
+                AstOperation op => Enumerable.Range(0, op.SourcesCount).Any(i => Reads(op.GetSource(i), r)),
                 _ => true,   // anything else: not provably flag-free
             };
         }
@@ -435,14 +426,11 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
                 (Dictionary<AstOperand, bool?> envThen, Dictionary<AstOperand, bool?> envElse) = Refine(branch.Cond, env, flags);
 
-                if (branch.ThenKnows is (AstOperand thenFlag, bool thenValue))
+                if (branch.RefineAs is (IAstNode re, IAstNode rc, bool isOr))   // r is no flag: either's else learns E and C false, else's then E and C true
                 {
-                    envThen[thenFlag] = thenValue;
-                }
-
-                if (branch.ElseKnows is (AstOperand elseFlag, bool elseValue))
-                {
-                    envElse[elseFlag] = elseValue;
+                    (envThen, envElse) = (new(env), new(env));
+                    RefineInto(re, !isOr, isOr ? envElse : envThen, flags);
+                    RefineInto(rc, !isOr, isOr ? envElse : envThen, flags);
                 }
 
                 if (Writes(branch.Then, flags) || (branch.Else != null && Writes(branch.Else, flags)))   // split: the rest follows each branch
@@ -481,43 +469,57 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             return output;
         }
 
-        // A guarded entry condition and the rest of its list. v = E's value on this path:
-        //   v decides r (either: true, r = E || C; else: false, r = E && C): the final if folds to the branch r takes; C and r are not emitted
-        //   v is the other value: r = C, so the final if tests C itself, at the triple's place (C reads no flag: no Eval, no Refine)
-        //   v unknown: the triple is copied with known flags folded; on the branch where r gives E's value (either: else, E false; else: then, E true),
-        //   a single-flag E tells that flag
+        // A guarded entry condition and the rest of its list (the cases in the comment at the top)
         private static List<Node> SpecializeGuard(Guard guard, List<Node> rest, Dictionary<AstOperand, bool?> env, HashSet<AstOperand> flags, bool tail)
         {
+            string kind = guard.Either ? "either" : "else";
             bool? v = Eval(guard.E, env);
             If final = guard.Final;
+            List<Node> taken = guard.Either ? final.Then : (final.Else ?? []);
+            List<Node> other = guard.Either ? (final.Else ?? []) : final.Then;
 
             if (v == guard.Either)
             {
-                Debug($"    guard {(guard.Either ? "either" : "else")}: E {v}, folded to the {(guard.Either ? "then" : "else")}");
+                Debug($"    guard {kind}: E {v}, folded");
 
-                return Specialize([.. guard.Either ? final.Then : (final.Else ?? []), .. rest], env, flags, tail);
+                return Specialize([.. taken, .. rest], env, flags, tail);
             }
 
             if (v != null)
             {
-                Debug($"    guard {(guard.Either ? "either" : "else")}: E {v}, if (C)");
+                Debug($"    guard {kind}: E {v}, if (C)");
 
                 return Specialize([new If { Cond = guard.C, Then = final.Then, Else = final.Else }, .. rest], env, flags, tail);
             }
 
-            Debug($"    guard {(guard.Either ? "either" : "else")}: E unknown, kept");
+            // `r = C` runs where E has the value that does not decide r: the flags that implies hold there
+            Dictionary<AstOperand, bool?> envC = new(env);
+            RefineInto(guard.E, !guard.Either, envC, flags);
+            bool? c = Eval(guard.C, envC);
 
-            (AstOperand Flag, bool Value)? knows = guard.E switch
+            if (c == guard.Either)
             {
-                AstOperand f when flags.Contains(f) => (f, !guard.Either),
-                AstOperation { Inst: Instruction.LogicalNot } not when not.GetSource(0) is AstOperand g && flags.Contains(g) => (g, guard.Either),
-                _ => null,
-            };
+                Debug($"    guard {kind}: E unknown, C {c}, folded");
+
+                return Specialize([.. taken, .. rest], env, flags, tail);
+            }
+
+            if (c != null)
+            {
+                Debug($"    guard {kind}: E unknown, C {c}, if (E)");
+
+                return Specialize([new If { Cond = guard.E, Then = final.Then, Else = final.Else }, .. rest], env, flags, tail);
+            }
+
+            Debug($"    guard {kind}: E and C unknown, kept");
+
+            IAstNode e = Fold(guard.E, env);
+            IAstNode cFolded = Fold(guard.C, envC);
 
             List<Node> output =
             [
-                new Stmt { Ast = Assign(guard.Temp, Fold(guard.E, env)) },
-                new If { Cond = guard.Either ? InverseCond(guard.Temp) : guard.Temp, Then = [new Stmt { Ast = Assign(guard.Temp, Copy(guard.C, env)) }] },
+                new Stmt { Ast = Assign(guard.Temp, e) },
+                new If { Cond = guard.Either ? InverseCond(guard.Temp) : guard.Temp, Then = [new Stmt { Ast = Assign(guard.Temp, cFolded) }] },
             ];
 
             If kept = new()
@@ -525,8 +527,7 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
                 Cond = guard.Temp,
                 Then = final.Then,
                 Else = final.Else,
-                ThenKnows = guard.Either ? null : knows,
-                ElseKnows = guard.Either ? knows : null,
+                RefineAs = (e, cFolded, guard.Either),
             };
 
             output.AddRange(Specialize([kept, .. rest], env, flags, tail));
@@ -534,24 +535,38 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             return output;
         }
 
-        // A condition that is a flag, or its negation, tells each branch that flag's value
+        // The flag values each branch of an if learns from its condition (a flag, a negation, a conjunction on the then, a disjunction on the else)
         private static (Dictionary<AstOperand, bool?>, Dictionary<AstOperand, bool?>) Refine(IAstNode cond, Dictionary<AstOperand, bool?> env, HashSet<AstOperand> flags)
         {
             Dictionary<AstOperand, bool?> envThen = new(env);
             Dictionary<AstOperand, bool?> envElse = new(env);
 
-            if (cond is AstOperand f && flags.Contains(f))
-            {
-                envThen[f] = true;
-                envElse[f] = false;
-            }
-            else if (cond is AstOperation { Inst: Instruction.LogicalNot } not && not.GetSource(0) is AstOperand g && flags.Contains(g))
-            {
-                envThen[g] = false;
-                envElse[g] = true;
-            }
+            RefineInto(cond, true, envThen, flags);
+            RefineInto(cond, false, envElse, flags);
 
             return (envThen, envElse);
+        }
+
+        // Records in env the flag values implied by cond having value
+        private static void RefineInto(IAstNode cond, bool value, Dictionary<AstOperand, bool?> env, HashSet<AstOperand> flags)
+        {
+            switch (cond)
+            {
+                case AstOperand f when flags.Contains(f):
+                    env[f] = value;
+                    break;
+                case AstOperation { Inst: Instruction.LogicalNot } not:
+                    RefineInto(not.GetSource(0), !value, env, flags);
+                    break;
+                case AstOperation { Inst: Instruction.LogicalAnd } conj when value:
+                    RefineInto(conj.GetSource(0), true, env, flags);
+                    RefineInto(conj.GetSource(1), true, env, flags);
+                    break;
+                case AstOperation { Inst: Instruction.LogicalOr } disj when !value:
+                    RefineInto(disj.GetSource(0), false, env, flags);
+                    RefineInto(disj.GetSource(1), false, env, flags);
+                    break;
+            }
         }
 
         private static bool? Eval(IAstNode node, Dictionary<AstOperand, bool?> env)

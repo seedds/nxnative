@@ -271,6 +271,24 @@ peace_walker_render_thread_sync_binding = [{
     'why': "two data races in the game's own render-thread handshake (premature SignalEvent before set_resolve and unwaited startup kick leaving the done event stale), not a host or SDK bug; function-matched (MATCH_STUBS) across updates",
 }]
 
+peace_walker_60_fps = {
+    'name': 'Peace Walker native 60 Hz timing',
+    # Mode 0 waits one display VBlank and advances the game clock by one 60 Hz tick.
+    # Use it for the ordinary frame path. Explicit scene rates still come from w8.
+    'size': 0x570,
+    'fingerprints': [
+        '2e0fa526f37d582172896856ec47952c63ff38bd8288b3864d4f7558c46f6f96',  # 1.3.0
+        '970495664cab082e26d582c9a0109642841c130e06a62b12e87a0125d93d9832',  # base
+    ],
+    'cuts': [(0xb8, '13159f1a', '13119f1a', 'select one VBlank for ordinary game frames')],  # csinc → csel w19, w8, wzr, ne
+}
+
+peace_walker_60_fps_binding = [{
+    'what': 'Peace Walker native 60 Hz timing', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+    'checked': 'base and 1.3.0 timing selector disassembly and 1.3.0 stock and patched Mac campaign runs',
+    'why': "Peace Walker selects its display VBlank count and simulation step together. NVN already accepts one refresh per present, and the SDK supplies each VBlank.",
+}]
+
 
 def _bf2_camera_step(ctx):
     """Keep the 30 Hz stick sensitivity at the native 60 Hz interval."""

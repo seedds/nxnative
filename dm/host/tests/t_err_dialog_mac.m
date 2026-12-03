@@ -48,6 +48,7 @@ static void *modal_worker(void *arg) {
         [NSApp stop:nil];
         NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
                                           timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        if (!wake) { fprintf(stderr, "FAIL: no wake event for the stopped run loop\n"); exit(1); }   // [NSApp run] would not return
         [NSApp postEvent:wake atStart:YES];
     });
     return NULL;

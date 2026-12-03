@@ -315,7 +315,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target` or `fps_max` or
 | [Risk of Rain Returns](0100D1801A0F4000/README.md) | `0100D1801A0F4000` | 1.0.5 | 15.3.2 | GameMaker Studio 2 | OpenGL ES | — |
 | [RIVE: Ultimate Edition](010069C00401A000/README.md) | `010069C00401A000` | 1.22 | 8.2.0 | — | NVN | — |
 | [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](0100C2A01A730000/README.md) | `0100C2A01A730000` | 1.1.3 | 17.5.3 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](0100C2A01A730000/README.md#frame-rate) |
-| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](0100ED7012DB2000/README.md) | `0100ED7012DB2000` | 1.0.10 | 10.4.1 | Koei Tecmo's KTGL | NVN | — |
+| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](0100ED7012DB2000/README.md) | `0100ED7012DB2000` | 1.0.10 | 10.4.1 | Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [60 fps mode](0100ED7012DB2000/README.md#frame-rate) |
 | [ROMANCE OF THE THREE KINGDOMS XIV with Power-Up Kit (Asia)](0100CD4012DCA000/README.md) | `0100CD4012DCA000` | 1.1.1 | 10.4.1 | Koei Tecmo's KTGL | NVN | — |
 | [Romancing SaGa 2: Revenge of the Seven](010045301B86C000/README.md) | `010045301B86C000` | 1.1.0 | 16.2.6 | Unreal Engine 4.27, Bink 2 | NVN | [60 fps target](010045301B86C000/README.md#frame-rate) |
 | [Romancing SaGa 3](0100D0400D27A000/README.md) | `0100D0400D27A000` | 1.0.2 (provisional Mac profile) | 7.3.0 | Unity 2017.4.20f2 IL2CPP, FMOD | NVN | [30 fps target](0100D0400D27A000/README.md#frame-rate), <!-- frame-rate-note --> [60 fps option (experimental)](0100D0400D27A000/README.md#frame-rate) |

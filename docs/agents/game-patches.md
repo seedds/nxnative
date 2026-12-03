@@ -118,6 +118,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` |
+| [ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](#romance-of-the-three-kingdoms-xiv-diplomacy-and-strategy-expansion-pack) | 0 | 0 | 4 | 0 | 0 | `game` |
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
 | [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -764,6 +765,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
 - **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
+
+### ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack
+
+[ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack](../../dm/games/0100ED7012DB2000/README.md), `0100ED7012DB2000`, [patches.py](../../dm/games/0100ED7012DB2000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: base and 1.0.10 startup, display setup, clock and map cursor traced by disassembly. Romance VIII Remake 1.1.3 has no matching startup: Romance XIV 60 fps startup. The title sets its own timing mode and KTGL present interval and advances the clock and map cursor by fixed steps
+
+- **function-matched stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: a function of 0x2dbc bytes, `+0x2d98` in it
+- **function-matched stub** (`main` of builds without STUBS): Romance XIV 60 fps startup: a function of 0x2fc4 bytes, `+0x2fa0` in it
 
 ### Romancing SaGa 3
 

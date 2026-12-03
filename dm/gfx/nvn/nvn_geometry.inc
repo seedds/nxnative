@@ -485,9 +485,29 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!g_geo_mesh_last.f) g_geo_why = GCP_NOLIB;
     return g_geo_mesh_last.f;
 }
+// A pixel shader whose inputs the build narrowed (reflection prefix_in, dmsh_prefix.py consumer) reads its user(locnN_x|xy|xyz) prefixes, which a mesh stage does not write (a mesh
+// declares only the outputs its known pixel shaders read: dmsh_prefix.restrict). Such a mesh pipeline does not fail cleanly: Apple's compiler service dies under it
+// (XPC_ERROR_CONNECTION_INTERRUPTED; T-189's first A/B, Ocarina of Time). The build keeps a pixel shader wide when a pair table or the profile's pso_manifest names it with a mesh
+// (dmsh_build.py mesh_fed), but a pairing only a run finds reaches it later; a geometry mesh (mesh_finish, a vertex + geometry pair) also declares only its pair's known pixel
+// shaders' outputs. Workaround, platform limit (the compiler service's crash; the pairing is unknown at build time): such a pipeline is never built, its mesh draws are skipped (a
+// geometry mesh pair's draws with it take the compute path), and mtk_refuse records its M row (the pixel key the build reads), which merge_prewarm_seeds.py brings into the
+// profile, so the next shader build keeps that pixel
+// shader wide (docs/reference/shaders.md, "A narrowed pixel shader in a mesh pipeline"; open). DMSH_PREFIX=0 builds no narrowed shader.
+static int mtk_refused(const NvShader *fs) { return fs && fs->prefix_in; }
+// mtk_refused's [RED] line (once per pixel shader: logged bit 128) and M row (task column, mesh or the geometry pair's vertex shader, fragment) for a pipeline it refuses; 1 when refused.
+// what: the pipeline's kind; a, b: its other stages, labelled
+static int mtk_refuse(const pso_key *k, const char *what, const char *task, NvShader *ms, NvShader *fs, const char *la, const char *a, const char *lb, const char *b) {
+    if (!mtk_refused(fs)) return 0;
+    if (!(fs->logged & 128)) { fs->logged |= 128;
+        MLOG("[RED] %s pipeline: fragment %s reads prefix varyings no mesh writes (%s %s %s %s): skipped; rebuild shaders after merging pso_user.tsv", what, fs->key, la, a, lb, b); }
+    pso_key kk = *k; kk.fsfn = NULL; pso_skey sk; char hex[sizeof sk * 2 + 1];
+    pso_skey_from(&kk, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
+    pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
+    return 1;
+}
 static nvn_hmap g_pso_mesh = {.klen = sizeof(pso_key)}; static os_unfair_lock g_pso_mesh_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLFunction> mtk_nop_fragment(void);
-static NSObject *g_pso_mesh_building;
+static NSObject *g_pso_mesh_building, *g_pso_mesh_refused;   // g_pso_mesh_refused: a narrowed pixel shader (mtk_refuse); only its draws take the compute path, not the pair's
 // The draw's mesh pipeline for mesh function fn (the draw's own, or its run twin), or nil while it is built in the background (or when it failed)
 static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> fn, int run) {
     NvShader *vs = pr->sh[0], *fs = pr->sh[1];
@@ -500,6 +520,10 @@ static id<MTLRenderPipelineState> geo_mesh_pso_for(NvProg *pr, id<MTLFunction> f
     os_unfair_lock_lock(&g_pso_mesh_lock); id ps = hm_get_id(&g_pso_mesh, &k);
     if (!ps) { if (!g_pso_mesh_building) g_pso_mesh_building = [NSObject new]; hm_put_id(&g_pso_mesh, &k, g_pso_mesh_building); }
     os_unfair_lock_unlock(&g_pso_mesh_lock);
+    if (ps == g_pso_mesh_refused && ps) return nil;
+    if (!ps && mtk_refuse(&k, "geometry mesh", "-", vs, fs, "vertex", vs->key, "kernel", g_geo_mesh.lean ? g_geo_mesh.lean->key : "-")) {   // never sent to the compiler service
+        os_unfair_lock_lock(&g_pso_mesh_lock); if (!g_pso_mesh_refused) g_pso_mesh_refused = [NSObject new]; hm_put_id(&g_pso_mesh, &k, g_pso_mesh_refused); os_unfair_lock_unlock(&g_pso_mesh_lock);
+        return nil; }   // the draw goes to the compute path; the pair stays a mesh pair for its other pixel shaders (no NSNull: that sends the pair back for good)
     if (!ps) {
         MTLRenderPipelineDescriptor *d = pso_desc(&k, vs, fs, nil, 0);
         MTLMeshRenderPipelineDescriptor *m = [MTLMeshRenderPipelineDescriptor new];
@@ -706,13 +730,6 @@ static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *
 // Metal 4 compiler compiles it again into the current flush period in the background (arch_harvest), so the next start takes it from the file that period writes; the capture
 // compiles it whole, which the draw or the prewarm does not wait for. A pipeline written with other pipelines may sit in a plain file, which a compacting prewarm replaces, so one
 // taken from such a file then is captured again. Without the compiler, or for a function with no Metal 4 descriptor, only the MTLDevice build. *archived: taken from the archive
-// A pixel shader whose inputs the build narrowed (reflection prefix_in, dmsh_prefix.py consumer) reads its user(locnN_x|xy|xyz) prefixes, which a mesh stage does not write (a mesh
-// declares only the outputs its known pixel shaders read: dmsh_prefix.restrict). Such a mesh pipeline does not fail cleanly: Apple's compiler service dies under it
-// (XPC_ERROR_CONNECTION_INTERRUPTED; T-189's first A/B, Ocarina of Time). The build keeps a pixel shader wide when a pair table or the profile's pso_manifest names it with a mesh
-// (dmsh_build.py mesh_fed), but a pairing only a run finds reaches it later. Workaround, platform limit (the compiler service's crash; the pairing is unknown at build time): such a
-// pipeline is never built, its draws are skipped, and mtk_pso records its M row, which merge_prewarm_seeds.py brings into the profile, so the next shader build keeps that pixel
-// shader wide (docs/reference/shaders.md, "A narrowed pixel shader in a mesh pipeline"; open). DMSH_PREFIX=0 builds no narrowed shader.
-static int mtk_refused(const NvShader *fs) { return fs && fs->prefix_in; }
 static id<MTLRenderPipelineState> mtk_build(const pso_key *k, NvShader *ts, NvShader *ms, NvShader *fs, NSError **error, int *archived) {
     if (archived) *archived = 0;
     if (!k || !ms || !ms->fn || (!ts && !ms->mesh_obj) || mtk_refused(fs)) return nil;
@@ -772,14 +789,7 @@ static id<MTLRenderPipelineState> mtk_pso(NvProg *raster) {
     NSError *error = nil; uint64_t start = bp_now(); int archived = 0;
     const char *task = ts ? ts->key : "-";
     pso_skey sk; char hex[sizeof sk * 2 + 1];
-    if (mtk_refused(fs)) {   // the draws are skipped until a shader build after merge_prewarm_seeds.py keeps fs wide (mtk_refused)
-        if (!(fs->logged & 128)) { fs->logged |= 128;
-            MLOG("[RED] task / mesh pipeline: fragment %s reads prefix varyings no mesh writes (task %s mesh %s): skipped; rebuild shaders after merging pso_user.tsv", fs->key, task, ms->key); }
-        hm_put_id(&g_pso_mtk, &k, NSNull.null);
-        k.fsfn = NULL; pso_skey_from(&k, ms, fs, 0, NULL, &sk); pso_skey_hex(&sk, hex);
-        pso_record("M\t%s\t%s\n", task, hex); pso_user_record("M\t%s\t%s\n", task, hex);
-        return nil;
-    }
+    if (mtk_refuse(&k, "task / mesh", task, ms, fs, "task", task, "mesh", ms->key)) { hm_put_id(&g_pso_mtk, &k, NSNull.null); return nil; }   // skipped until a shader build after merge_prewarm_seeds.py keeps fs wide
     ps = mtk_build(&k, ts, ms, fs, &error, &archived);
     uint64_t elapsed = bp_now() - start;
     g_bp_pso_n++; g_bp_pso_ns += elapsed;

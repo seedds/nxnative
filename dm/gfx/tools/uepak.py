@@ -703,8 +703,9 @@ def paks(romfs):
 def inline_in_containers(path):
     """Whether the containers in a pak's folder hold its cooked packages with their shaders inline: export bundles, the only part shader_split.py ue_legacy_jobs reads and only from this folder, and
     no shader libraries, which every Unreal Engine 5 container with shared shader code has beside its export bundles (FINAL FANTASY RESONANCE)"""
-    folder = os.path.dirname(os.path.abspath(path))
-    tocs = [t for t in io_tocs(folder) if os.path.dirname(t.path) == folder]
+    folder = os.path.dirname(os.path.abspath(path)).replace('\\', '/').rstrip('/')
+    tocs = [t for t in io_tocs(folder)
+            if os.path.dirname(t.path).replace('\\', '/').rstrip('/').lower() == folder.lower()]
     return any(t.export_bundles() for t in tocs) and not any(t.of_type(IO_SHADER_LIBRARY) for t in tocs)
 
 def pak_shader_sources(path, key=None):

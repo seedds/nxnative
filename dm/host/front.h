@@ -68,6 +68,11 @@ int front_ctrl_support(int min, int max);
 typedef struct { int slot, open; char nickname[33]; } front_user;
 enum { FRONT_USER_CANCEL = -1, FRONT_USER_CREATE = -2, FRONT_USER_SKIP = -3 };
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip);
+// Error applet (hle_err.c: nn::err Show calls): the main thread shows a native dialog with title (the error code or heading) and text (the game's message, or a short fallback),
+// both valid UTF-8 taken as literal text, and blocks the calling guest thread until the player dismisses it. Returns 1 when closed, or -1 with no window / unable to present.
+// On macOS a Quit button also ends the game (like the console's Home button over an error applet, so a repeated error cannot trap the player). A front end that does not implement
+// this gets hle_err.c's weak default (-1: nothing shown, log line only)
+int front_message(const char *title, const char *text);
 
 // Early start of host loading (main.c): reading the NSO / relocation / forced takeover / prefetch start are moved to a background thread, in parallel with the front end (UIKit launch chain, Metal view);
 // the dm_main / main called afterwards waits for it to finish. For call timing and preconditions see the comments in main.c (set DM_ROMFS and the other environment variables and the cwd first; arguments identical item by item to those of the later main).

@@ -133,6 +133,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
+| [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 58 | 0 | 0 | `game`, `build` → `game` |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -906,6 +907,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x360 bytes, `+0x0` in it
 - **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x358 bytes, `+0x0` in it
+
+### The Great Ace Attorney Chronicles
+
+[The Great Ace Attorney Chronicles](../../dm/games/010036E00FB20000/README.md), `010036E00FB20000`, [patches.py](../../dm/games/010036E00FB20000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: 1.0.0 startup, frame limiter and Examine cursor matches: The Great Ace Attorney Chronicles 60 fps. Title startup sets the cap behind a one-refresh NVN window. The game cursor needs elapsed time to keep its original speed.
+
+- **function-matched** (`main` of builds without CUTS): The Great Ace Attorney Chronicles 60 fps: 2 functions, 3 cuts
 
 ### The Legend of Heroes: Trails into Reverie
 

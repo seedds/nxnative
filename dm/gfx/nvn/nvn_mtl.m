@@ -2660,7 +2660,7 @@ static id<MTL4ComputeCommandEncoder> blit(void) {
 }
 
 static void post(post_op o);
-enum { POST_BUFFER_COPY = 4, POST_SHADOW_WB = 5 };   // POST_SHADOW_WB: GPU write into a shadowed sparse mapping, put back into physical pages at completion (hle_nvn.c nvn_shadow_writeback)
+enum { POST_BUFFER_COPY = 4, POST_SHADOW_WB = 5, POST_LOOP_HIT = 6 };   // POST_SHADOW_WB: GPU write into a shadowed sparse mapping, put back into physical pages at completion (hle_nvn.c nvn_shadow_writeback); POST_LOOP_HIT: compute loop cap hit record read before g_done unlocks arena reuse
 int nvn_shadow_arm(uint64_t a, uint64_t n); void nvn_shadow_writeback(uint64_t a, uint64_t n);
 static void post_shadow_wb(uint64_t a, uint64_t n) {
     if (!n || !nvn_shadow_arm(a, n)) return;
@@ -3839,6 +3839,7 @@ enum { POST_RING = SUB_FLIGHT_MAX };
 static post_rec g_postr[POST_RING];
 static pthread_mutex_t g_post_mu = PTHREAD_MUTEX_INITIALIZER;
 static void gml_writeback(NSArray<NvGmlLog *> *logs, uint64_t fence);
+static void loop_hit_complete(void *shader, const volatile uint32_t *slot, uint64_t fence);
 // A successful claim holds the lock until post_run finishes. Ownership alone
 // cannot publish completion: another waiter must see the actual writes first.
 static int post_claim(post_rec *r, uint64_t fence) {
@@ -3881,6 +3882,7 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
             nvn_shadow_writeback(ops[i].addr, ops[i].copy_end - ops[i].addr);
         }
         else if (ops[i].kind == POST_SHADOW_WB) nvn_shadow_writeback(ops[i].addr, ops[i].copy_end - ops[i].addr);
+        else if (ops[i].kind == POST_LOOP_HIT) loop_hit_complete(ops[i].vis, ops[i].val, r->fence);
         else if (ops[i].kind == 3) {   // Samples passed: the running total, in submission order
             if (ops[i].mode == VIS_ZERO) { g_vis_acc = 0; continue; }
             vis_list *l = ops[i].vis;
@@ -3976,7 +3978,7 @@ uint64_t mtl_sub_commit(void) {
     // CPU-visible effects after completion: copy the op table into the callback
     post_shadow_coalesce();
     size_t n = g_npost; post_op *ops = n ? malloc(n * sizeof *ops) : NULL; post_rec *pr = &g_postr[fence % POST_RING];
-    if (ws_on()) for (size_t i = 0; i < n; i++) { if (g_post[i].kind == POST_BUFFER_COPY || g_post[i].kind == POST_SHADOW_WB) continue; int k = g_post[i].kind == 2 ? (g_post[i].type == 0 || g_post[i].type == 0x10 ? 3 : 4) : g_post[i].kind == 3 ? (g_post[i].mode == VIS_REPORT ? 2 : 0) : 1; atomic_fetch_add(&g_ws_post[k], 1); }   // 1 event, 2 samples passed, 3 timestamp, 4 other counter
+    if (ws_on()) for (size_t i = 0; i < n; i++) { if (g_post[i].kind == POST_BUFFER_COPY || g_post[i].kind == POST_SHADOW_WB || g_post[i].kind == POST_LOOP_HIT) continue; int k = g_post[i].kind == 2 ? (g_post[i].type == 0 || g_post[i].type == 0x10 ? 3 : 4) : g_post[i].kind == 3 ? (g_post[i].mode == VIS_REPORT ? 2 : 0) : 1; atomic_fetch_add(&g_ws_post[k], 1); }   // 1 event, 2 samples passed, 3 timestamp, 4 other counter
     if (n) memcpy(ops, g_post, n * sizeof *ops);
     NSArray<dispatch_block_t> *commit_blocks = [g_commit_blocks copy];
     DmCommitFB *o = [DmCommitFB new];
@@ -20916,7 +20918,7 @@ static __attribute__((noinline)) void sh_lists_make(NvShader *sh) {
         }
         switch (sh->rf.b[i].kind) {   // what ubd_conflict_sh looks at beside the textures: a buffer by slot or by address, global memory, a handle or an address kept in a uniform buffer
             case NVN_RB_CBUF: case NVN_RB_SBUFP: case NVN_RB_UBOP: case NVN_RB_GMEM:
-            case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: case NVN_RB_IMGU: case NVN_RB_TBUFU: sh->buf_idx[m++] = (uint8_t)i; break;
+            case NVN_RB_TEXU: case NVN_RB_SAMPU: case NVN_RB_SBUFU: case NVN_RB_SBUFQ: case NVN_RB_IMGU: case NVN_RB_TBUFU: sh->buf_idx[m++] = (uint8_t)i; break;
             default: break;
         }
     }
@@ -22223,8 +22225,24 @@ static int ubd_conflict_textures(__unsafe_unretained NvShader *sh, int st) {
     else sh->ubdt_agen = 0;
     return hit;
 }
+// Whether a storage buffer bound by address alone (NVN_RB_SBUFQ / NVN_RB_SBUFU) overlaps any deferred OP_UPDATE_UB.
+// Matches encode_args' bound extent (addr to the end of its Metal buffer); a sparse alias may name the same physical pages through another VA.
+static int ubd_sbuf_addr_hit(uint64_t addr) {
+    if (!addr) return 0;
+    void *mb; uint64_t mo, gpu, blen = 0;
+    if (!mtl_gpu_addr_len(addr, 1, &mb, &mo, &gpu, &blen)) return 0;
+    uint64_t rem = blen > mo ? blen - mo : 0;
+    if (!rem) return 0;
+    uint64_t hi = rem > UINT64_MAX - addr ? UINT64_MAX : addr + rem;
+    return nvn_sparse_alias(addr, hi) ? ubd_hits(0, UINT64_MAX) : ubd_hits(addr, hi);
+}
 static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretained NvShader *sh, int st, const nvn_rbind *b) {   // one binding of ubd_conflict_sh_
     if (b->kind == NVN_RB_GMEM) { if (ubd_hits(0, UINT64_MAX)) return 1; return 0; }   // reads any pool
+    if (b->kind == NVN_RB_SBUFQ) {
+        uint64_t addr = 0; const uint8_t *pb = S.push[st == 5 ? 1 : 0];
+        if (b->off + 8u <= sizeof S.push[0]) memcpy(&addr, pb + b->off, 8);
+        return ubd_sbuf_addr_hit(ucb_handle_addr(addr));
+    }
     if (b->reg >= 16) return 0;
     const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[st][b->reg] : &S.ubo[st][b->reg];
     if (!u->addr) return 0;
@@ -22234,7 +22252,11 @@ static inline __attribute__((always_inline)) int ubd_conflict_b(__unsafe_unretai
             if (ubp_check_on()) { ubp_check(u->addr, u->addr + ul, c); return 1; } } }
     else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU || b->kind == NVN_RB_SBUFU || b->kind == NVN_RB_IMGU || b->kind == NVN_RB_TBUFU) { uint64_t h = u->addr + (b->n ? 0 : b->off), n = b->n ? 8ull * b->n : b->kind == NVN_RB_SBUFU ? 8 : 4; uint64_t g; const uint8_t *c;   // an array: its handles at 8k
         if (ubd_hits(h, h + n) && !ubd_covers(h, h + n) && !ubp_get(h, h + n, &g, &c)) { g_ubp_refused++; return 1; }
-        if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } } }
+        if (b->soff && b->sreg < 16) { uint64_t h2 = S.ubo[st][b->sreg].addr + (b->soff - 1u); if (ubd_hits(h2, h2 + 4) && !ubd_covers(h2, h2 + 4) && !ubp_get(h2, h2 + 4, &g, &c)) { g_ubp_refused++; return 1; } }
+        if (b->kind == NVN_RB_SBUFU) {
+            if (b->n) { if (ubd_hits(0, UINT64_MAX)) return 1; }
+            else { uint64_t addr; ubo_read(st, b->reg, b->off, 8, &addr); if (ubd_sbuf_addr_hit(ucb_handle_addr(addr))) return 1; }
+        } }
     else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { if (ubd_hits(u->addr, u->addr + (u->size ? u->size : 1))) return 1; }
     return 0;
 }
@@ -23515,29 +23537,32 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc_cs(NvShader *cs, uint64_t ind)
     args_dirty_all();
     return e;
 }
-// GPU-only compute containment (#2664), with one abort word per submission and one hit record per kernel in it. The captured arena buffer and shader survive until
-// completion, before the arena can be reused (g_commit_blocks runs before post_complete). The hit records are separate from the shared abort: a kernel shortened by
-// another's runaway must not be blamed. A recorded site is the lowest numbered site that exhausted its function budget, not proof that this loop caused the original bug.
+// GPU-only compute containment (#2664), with one abort word per submission and one hit record per kernel in it. Reading the hit record in post_run (POST_LOOP_HIT) runs before
+// post_complete raises g_done, so DM_NVN_FAST_WAKE cannot recycle and overwrite the arena slot before the hit is checked. The hit records are separate from the shared abort: a
+// kernel shortened by another's runaway must not be blamed. A recorded site is the lowest numbered site that exhausted its function budget, not proof that this loop caused the original bug.
+static void loop_hit_complete(void *shader, const volatile uint32_t *slot, uint64_t fence) {
+    NvShader *cs = CFBridgingRelease(shader);
+    uint32_t site = *slot;
+    if (site != UINT32_MAX && !atomic_exchange(&cs->loop_reported, 1))
+        MLOG("[RED] loop cap hit: submission %llu, kernel %s, loop site %u (loop_sites in its reflection; cause open)",
+             (unsigned long long)fence, cs->key, site);
+}
 static uint64_t loop_state(NvShader *cs) {
     if (!cs->rf.loop_sites) return 0;
     static uint64_t sub, abort_gpu;
     uint64_t fence = atomic_load(&g_fence) + 1;
     if (sub != fence) {
-        __strong id<MTLBuffer> ab = nil; size_t off = arena_alloc(4, &ab);
-        *(uint32_t *)((uint8_t *)ab.contents + off) = 0;
-        abort_gpu = ab.gpuAddress + off; sub = fence;
+        __unsafe_unretained id<MTLBuffer> ab = nil; arena_at at = arena_take_u(4, &ab);
+        *(uint32_t *)at.cpu = 0;
+        abort_gpu = at.gpu; sub = fence;
     }
     if (cs->loop_sub != fence) {
-        __strong id<MTLBuffer> b = nil; size_t off = arena_alloc(DMSH_LOOP_BYTES, &b);
-        uint8_t *state = (uint8_t *)b.contents + off; uint32_t hit = UINT32_MAX;
-        memcpy(state, &abort_gpu, sizeof abort_gpu); memcpy(state + DMSH_LOOP_HIT, &hit, sizeof hit);
+        __unsafe_unretained id<MTLBuffer> b = nil; arena_at at = arena_take_u(DMSH_LOOP_BYTES, &b);
+        uint32_t hit = UINT32_MAX;
+        memcpy(at.cpu, &abort_gpu, sizeof abort_gpu); memcpy(at.cpu + DMSH_LOOP_HIT, &hit, sizeof hit);
         if (!cs->loop_sub) MLOG("compute loop containment: kernel %s, %u loop sites (including helpers)", cs->key, cs->rf.loop_sites);
-        cs->loop_sub = fence; cs->loop_gpu = b.gpuAddress + off;
-        [g_commit_blocks addObject:^{
-            uint32_t site; memcpy(&site, (const uint8_t *)b.contents + off + DMSH_LOOP_HIT, sizeof site);
-            if (site != UINT32_MAX && !atomic_exchange(&cs->loop_reported, 1))
-                MLOG("[RED] loop cap hit: submission %llu, kernel %s, loop site %u (loop_sites in its reflection; cause open)", (unsigned long long)fence, cs->key, site);
-        }];
+        cs->loop_sub = fence; cs->loop_gpu = at.gpu;
+        post((post_op){.kind = POST_LOOP_HIT, .val = (volatile uint32_t *)(at.cpu + DMSH_LOOP_HIT), .vis = (void *)CFBridgingRetain(cs)});
     }
     return cs->loop_gpu;
 }

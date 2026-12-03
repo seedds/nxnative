@@ -116,6 +116,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine` |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Romancing SaGa 3](#romancing-saga-3) | 0 | 0 | 17 | 0 | 0 | `game` |
 | [SONIC FORCES (0100111004460000)](#sonic-forces-0100111004460000) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [SONIC FORCES (01001270012B6000)](#sonic-forces-01001270012b6000) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -744,6 +745,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: Pikachu and Eevee 1.0.0 and 1.0.2 match both functions and the period table offline: one-tick render and simulation periods. The profiles choose a faster default and the game's application override sets the simulation period. Both functions and the relocated period table must match
 
 - **function-matched** (`main` of builds without CUTS): one-tick render and simulation periods: 2 functions, 2 cuts
+
+### ROMANCE OF THE THREE KINGDOMS 8 REMAKE
+
+[ROMANCE OF THE THREE KINGDOMS 8 REMAKE](../../dm/games/0100C2A01A730000/README.md), `0100C2A01A730000`, [patches.py](../../dm/games/0100C2A01A730000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: the base 1.0.0 and update 1.1.3 startup functions and their 30/60 timing table: native 60 fps timing. The title selects its own timing mode and NVN startup interval. Both functions must match before either changes.
+
+- **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
+- **function-matched** (`main` of builds without CUTS): native 60 fps timing: 2 functions, 3 cuts
 
 ### Romancing SaGa 3
 

@@ -2,9 +2,9 @@
 // vector drawing: shoulders, two sticks, the D-pad, A B X Y, + and −) that shows what the game would get from one player (the tab open), through that player's mapping: a
 // button lit while its Switch input is pressed, each stick's dot where the stick is pushed, the shake and the motion turns as chips below. Player 1 gets the keyboard, the
 // mouse and the controllers together, as the game merges them (hle_hid.c: buttons ORed, each stick axis the further over); players 2 to 8 the controllers only. The
-// keyboard: the keys held (a chord as the game resolves it, keymap.h km_resolve), the mouse's buttons clicked on the window and its movement over the drawing (its speed as a
+// keyboard: the keys held (a chord as the game resolves it, input_map.h km_resolve), the mouse's buttons clicked on the window and its movement over the drawing (its speed as a
 // stick's deflection, at the output's sensitivity, as mouselook_mac.h measures it). The controllers: every connected controller (GameController, read as the host's default
-// mapping reads it: PadInputs) through that player's remap (pad_map.h pm_apply), since no controller is a player before the game starts. Mouse movement goes through the game's own mouse look (keymap.h
+// mapping reads it: PadInputs) through that player's remap (pad_map.h pm_apply), since no controller is a player before the game starts. Mouse movement goes through the game's own mouse look (input_map.h
 // km_mouse_step, ticked at the game's 120 Hz), so what the drawing shows is what the game gets. The motion controls are analog: the turn and the tilt they hold, as two dials, from the mouse bound to them or from a controller's own motion sensor (pad_bridge.m: turned into an
 // orientation as the host does; the one that moved last shows).
 // Keys pressed while the test is open reach nothing else (Return is not Done).
@@ -145,13 +145,13 @@ final class ControllerTestInput: ObservableObject {
         if player == 0 {   // the keyboard and the mouse
             var held = [Int](repeating: 0, count: KeyMap.targetCount)
             for k in keys { if let t = map.target(key: k, mods: (56...62).contains(k) ? 0 : mods), t < held.count { held[t] += 1 } }   // a key as the game resolves it (a chord with a modifier held)
-            for t in held.indices where held[t] > 0 { s.buttons |= KeyMap.pressBits(t) }   // buttons, SL / SR, the shake (keymap.h km_buttons)
+            for t in held.indices where held[t] > 0 { s.buttons |= KeyMap.pressBits(t) }   // buttons, SL / SR, the shake (input_map.h km_buttons)
             func dir(_ t: Int) -> Int32 { held[t] > 0 ? 32767 : 0 }   // 17.. the sticks' left, up, right, down
             s.sticks = [dir(19) - dir(17), dir(18) - dir(20), dir(23) - dir(21), dir(22) - dir(24)]
             mouseIdle = dx != 0 || dy != 0 ? 0 : mouseIdle + dt
-            let m = map.mouseStep(&mouse, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look (keymap.h km_mouse_step)
+            let m = map.mouseStep(&mouse, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look (input_map.h km_mouse_step)
             s.buttons |= m.press
-            for i in 0..<4 where abs(m.sticks[i]) > abs(s.sticks[i]) { s.sticks[i] = m.sticks[i] }   // the further over wins, as keymap.h km_sticks
+            for i in 0..<4 where abs(m.sticks[i]) > abs(s.sticks[i]) { s.sticks[i] = m.sticks[i] }   // the further over wins, as input_map.h km_sticks
             if let mo = m.motion { s.motion = true; s.tilt = mo.tilt; s.yaw = mo.yaw }
         }
         let (b, a) = padState ?? PadInputs.state()   // the controllers, through the player's remap, merged in as hle_hid.c merges player 1's sources

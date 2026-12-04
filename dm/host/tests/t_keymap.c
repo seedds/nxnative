@@ -1,8 +1,8 @@
-// The Mac controller mapping (keymap.h, pad_map.h, keymap_mouse.h, keymap_presets.h): the default map, DM_KEYMAP over it (keys moved, a target left with none, errors skipped), the full form the settings window saves read back
+// The Mac controller mapping (input_map.h, pad_map.h, keymap_mouse.h, keymap_presets.h): the default map, DM_KEYMAP over it (keys moved, a target left with none, errors skipped), the full form the settings window saves read back
 // as the same map, chords (Shift + arrows the right stick by default, any modifier either side, a plain key's own binding while no chord is bound), several keys on
 // one target, a key released as it went down, repeats; mouse buttons as keys; controller inputs remapped (pm_apply) and kept apart from the keys an entry names;
 // mouse movement's directions as inputs, the mouse look's filter (and a late tick), each player's controller, a device's presets and their files
-#include "../keymap.h"
+#include "../input_map.h"
 #include "../keymap_mouse.h"
 #include "../keymap_presets.h"
 #include "../dm_input.h"

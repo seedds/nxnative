@@ -5,7 +5,7 @@
 // A source bound to a button presses it; a stick direction bound to a stick direction deflects it as far (one stick may take the other's, or turn round); a button bound to a
 // stick direction deflects it fully; a stick direction bound to a button presses it past half (PM_HALF). Opposite directions of one stick subtract, each the most deflected of
 // its sources. The motion turns (KM_TLEFT..) take mouse movement only, so no table holds them. The Joy-Con rail buttons (bits 24..27) and the shake (DM_BTN_SHAKE) pass
-// through. Pure: keymap.h includes it, tests/t_keymap.c checks it.
+// through. Pure: input_map.h includes it, tests/t_keymap.c checks it.
 #pragma once
 #include <stdint.h>
 

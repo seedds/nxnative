@@ -10,7 +10,7 @@
 #include <string.h>
 #include "ctrl_prompt.h"
 #include "dm_input.h"
-#include "keymap.h"
+#include "input_map.h"
 
 // Front-end callbacks (all required, invoked on the main run loop).
 typedef struct {
@@ -39,7 +39,7 @@ static kbd_hid_dev *g_kbd_hid_devs;
 static kbd_hid_front g_kbd_front;
 
 // USB HID Keyboard/Keypad usage (Page 0x07) -> macOS virtual key code (0..127), or -1 if unmapped.
-// Covers all non-modifier keys keymap.h names; modifier usages (0xE0..0xE7)
+// Covers all non-modifier keys input_map.h names; modifier usages (0xE0..0xE7)
 // are handled separately (kbd_hid_modifier_code) and Caps Lock (0x39), PrintScreen/ScrollLock/Pause (0x46..0x48), and Insert (0x49)
 // stay unmapped. Both 0x31 (US \) and 0x32 (ISO #/~) map to kVK_ANSI_Backslash (42) as on macOS.
 static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
@@ -64,7 +64,7 @@ static inline int kbd_hid_usage_to_keycode(uint32_t usage) {
 }
 
 // The modifier usages 0xE0..0xE7 (left Control, Shift, Option, Command, then the right ones) -> macOS virtual key code, or -1 if not one.
-// Shift, Control and Option are keys of the map like any other when bound, and chords' modifiers (keymap.h km_mods_held reads them from st.down)
+// Shift, Control and Option are keys of the map like any other when bound, and chords' modifiers (input_map.h km_mods_held reads them from st.down)
 static inline int kbd_hid_modifier_code(uint32_t usage) {
     static const int8_t code[8] = {59, 56, 58, 55, 62, 60, 61, 54};
     return usage >= 0xE0 && usage <= 0xE7 ? code[usage - 0xE0] : -1;

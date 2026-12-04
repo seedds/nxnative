@@ -1,4 +1,4 @@
-// Mouse look and mouse buttons on the Mac, through keyboard_mac.h's event monitor (ml_event, ML_EVENTS). With a mouse direction bound (keymap.h mouse:left …), a left click on
+// Mouse look and mouse buttons on the Mac, through keyboard_mac.h's event monitor (ml_event, ML_EVENTS). With a mouse direction bound (input_map.h mouse:left …), a left click on
 // the game captures the pointer: it is hidden and held in place, and its movement (a mouse's or the trackpad's) goes through keymap_mouse.h's km_mouse_step 120 times a
 // second, to player 1's sticks (km_state mrx / mry, mlx / mly, which km_sticks takes where the keys push less) and buttons. Directions on the motion turns (TURNLEFT …) turn
 // player 1's motion sensor as a controller turned in the hands: a turn about the world's vertical and a tilt up and down, its gravity following the tilt. At rest it is held

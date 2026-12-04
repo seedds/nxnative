@@ -1,5 +1,5 @@
 """Build and run the Mac settings window's controller test check (controller_test_check.swift): synthetic keys, mouse movement and controller states through the real
-mapping (keymap.h via keymap_bridge.c, the game's mouse look) and the real drawing, read back as values and pixels. macOS only; no window, keyboard or controller needed."""
+mapping (input_map.h via keymap_bridge.c, the game's mouse look) and the real drawing, read back as values and pixels. macOS only; no window, keyboard or controller needed."""
 from pathlib import Path
 import shutil
 import subprocess

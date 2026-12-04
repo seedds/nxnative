@@ -1,5 +1,5 @@
 // The Mac keyboard and mouse as player 1's controller (DM_KBD_PLAYER=separate: a player of their own, joined at the first key the game takes; each: kbd_hid_mac.h reads every
-// keyboard as a player of its own, and the mouse stays player 1's), and the controllers' remap, through the controls (keymap.h: DM_KEYMAP over the default, the settings window's saved
+// keyboard as a player of its own, and the mouse stays player 1's), and the controllers' remap, through the controls (input_map.h: DM_KEYMAP over the default, the settings window's saved
 // choice), their in-game panel (keymap_panel_mac.h) and mouse movement (mouselook_mac.h: its directions on the sticks, the motion controls or buttons, once a click captures
 // the pointer); each player's controller inputs go to the host as that player's controllers' remap (kb_pad_sync). Included by front_mac.m after the
 // controller applet's prompt state (g_cp): its key monitor hands every key of the game window that is no menu shortcut to kb_key; kb_start (after pads_start) reads DM_KEYMAP,
@@ -8,7 +8,7 @@
 // controller applet's prompt, the text box).
 #pragma once
 #import <Cocoa/Cocoa.h>
-#include "keymap.h"
+#include "input_map.h"
 
 static keymap g_km;      // the controls (DM_KEYMAP over the default, read in kb_start)
 static km_state g_ks;    // the keys held and what each pressed (a key goes back up as it went down, whatever Shift does meanwhile)

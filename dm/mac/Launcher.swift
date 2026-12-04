@@ -827,8 +827,8 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
 // The controller mappings in the Mac settings window: the Controller mapping row under Controls (the preset the map is, and a button that opens it) and the map's sheet: a tab per player,
 // and for player 1 a choice of device, the keyboard and mouse or the controller (players 2 to 8 have a controller only), each listing every button, stick direction (and for
 // the mouse, motion turn) with its inputs; click one and press a key (or hold Shift, Control or Option and press a key for a chord) or click a mouse button, or press a
-// controller's button or push its stick (Esc stops without a change). Each device has its own presets. The map itself is the host's (dm/host/keymap.h, reached through
-// keymap_bridge.c's dm_km_* functions: this launcher imports no C header), kept here as opaque bytes. It is the saved choice launcher.DM_KEYMAP in keymap.h's full form,
+// controller's button or push its stick (Esc stops without a change). Each device has its own presets. The map itself is the host's (dm/host/input_map.h, reached through
+// keymap_bridge.c's dm_km_* functions: this launcher imports no C header), kept here as opaque bytes. It is the saved choice launcher.DM_KEYMAP in input_map.h's full form,
 // absent while it is the default (docs/frontends.md, Saved choices); launcher.c checks it with the host's parser and makes it DM_KEYMAP before the host starts, with or without
 // this window. A DM_KEYMAP the launch environment or an env file set wins, and is shown here as fixed.
 
@@ -875,20 +875,20 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
 @_silgen_name("dm_km_mouse_step") private func dm_km_mouse_step(_ m: UnsafeRawPointer, _ st: UnsafeMutableRawPointer, _ dx: Double, _ dy: Double, _ dt: Double, _ sticks: UnsafeMutablePointer<Int32>, _ press: UnsafeMutablePointer<UInt64>, _ motion: UnsafeMutablePointer<Double>) -> Int32
 @_silgen_name("dm_km_pad_apply") private func dm_km_pad_apply(_ m: UnsafeRawPointer, _ player: Int32, _ buttons: UnsafeMutablePointer<UInt64>, _ axes: UnsafeMutablePointer<Int32>)
 
-/// What a view of the map shows: the keyboard and mouse (player 1's), or one player's controller (keymap.h KM_DEV_*)
+/// What a view of the map shows: the keyboard and mouse (player 1's), or one player's controller (input_map.h KM_DEV_*)
 enum InputDevice: Int32 { case keyboard = 0, controller = 1 }
 
-/// The controller mapping: keymap.h's keymap, kept as its bytes; every read and change goes through keymap_bridge.c, one view (a device, a player) at a time
+/// The controller mapping: input_map.h's keymap, kept as its bytes; every read and change goes through keymap_bridge.c, one view (a device, a player) at a time
 struct KeyMap: Equatable {
     static let players = Int(dm_km_players())
     static let outs = Int(dm_km_outs())
-    static let outputs = (0..<dm_km_outs()).map { String(cString: dm_km_out_label($0)) }   // keymap.h KM_OUT_*: what the mouse moves
+    static let outputs = (0..<dm_km_outs()).map { String(cString: dm_km_out_label($0)) }   // input_map.h KM_OUT_*: what the mouse moves
     static func mouseKey(_ button: Int) -> Int? { let k = dm_km_mouse_key(Int32(button)); return k < 0 ? nil : Int(k) }   // a mouse button's key code
     static func padSlot(_ source: Int) -> Int { Int(dm_km_pad_slot(Int32(source))) }   // a controller's input (pad_map.h pad source) as a binding
     static let mouseDirs = (0..<4).map { Int(dm_km_maxis_slot(Int32($0))) }   // mouse movement left, up, right, down as bindings
     private var bytes = [UInt8](repeating: 0, count: Int(dm_km_size()))
 
-    /// keymap.h's DM_KEYMAP over the default map (an empty string: the default)
+    /// input_map.h's DM_KEYMAP over the default map (an empty string: the default)
     init(_ map: String = "") { _ = map.withCString { s in bytes.withUnsafeMutableBytes { dm_km_read(s, $0.baseAddress!) } } }
     static func == (a: KeyMap, b: KeyMap) -> Bool { a.bytes.withUnsafeBytes { x in b.bytes.withUnsafeBytes { y in dm_km_same(x.baseAddress!, y.baseAddress!) != 0 } } }
     private func read<T>(_ f: (UnsafeRawPointer) -> T) -> T { bytes.withUnsafeBytes { f($0.baseAddress!) } }
@@ -922,7 +922,7 @@ struct KeyMap: Equatable {
     mutating func invert(_ o: Int, _ on: Bool) { change { dm_km_mouse_invert($0, Int32(o), on ? 1 : 0) } }
 
     static let standard = KeyMap()
-    /// A device's presets, the in-game panel's too: Default and the keymap files of that device in the presets folder (keymap.h), read now; the last read are the ones
+    /// A device's presets, the in-game panel's too: Default and the keymap files of that device in the presets folder (input_map.h), read now; the last read are the ones
     /// apply and isPreset name by index
     static func presets(_ d: InputDevice) -> [String] { (0..<dm_km_presets_load(d.rawValue)).map { String(cString: dm_km_preset_name($0)) } }
     mutating func apply(preset i: Int, _ d: InputDevice, _ player: Int) { change { dm_km_preset_apply($0, Int32(i), d.rawValue, Int32(player)) } }
@@ -960,13 +960,13 @@ struct KeyMap: Equatable {
     static let targetCount = Int(dm_km_targets())
     static func pressBits(_ target: Int) -> UInt64 { dm_km_press_bits(Int32(target)) }   // what a held target sets in the game's buttons (0 for a stick or a motion turn)
 
-    /// The sheet's groups: keymap.h's (km_groups), the panel's and the keymap files' order
+    /// The sheet's groups: input_map.h's (km_groups), the panel's and the keymap files' order
     static let groups: [(String, [Int])] = (0..<dm_km_groups()).map { g in
         var t = [Int32](repeating: 0, count: 32), n: Int32 = 0
         let title = String(cString: dm_km_group(g, &t, Int32(t.count), &n))
         return (title, t.prefix(Int(n)).map(Int.init))
     }
-    /// A key pressed with the event's modifiers as a binding: the chord of a modifier held (keymap.h km_layer), else the key
+    /// A key pressed with the event's modifiers as a binding: the chord of a modifier held (input_map.h km_layer), else the key
     static func slot(_ code: Int, _ f: NSEvent.ModifierFlags) -> Int {
         Int(dm_km_slot(Int32(code), (f.contains(.shift) ? 1 : 0) | (f.contains(.control) ? 2 : 0) | (f.contains(.option) ? 4 : 0)))
     }

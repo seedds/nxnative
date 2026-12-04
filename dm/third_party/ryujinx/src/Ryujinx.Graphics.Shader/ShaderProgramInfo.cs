@@ -3,12 +3,27 @@ using System.Collections.ObjectModel;
 
 namespace Ryujinx.Graphics.Shader
 {
+    public readonly struct ShaderFirstStore
+    {
+        public int Reg { get; }
+        public int Word { get; }
+        public uint Value { get; }
+
+        public ShaderFirstStore(int reg, int word, uint value)
+        {
+            Reg = reg;
+            Word = word;
+            Value = value;
+        }
+    }
+
     public class ShaderProgramInfo
     {
         public ReadOnlyCollection<BufferDescriptor> CBuffers { get; }
         public ReadOnlyCollection<BufferDescriptor> SBuffers { get; }
         public ReadOnlyCollection<TextureDescriptor> Textures { get; }
         public ReadOnlyCollection<TextureDescriptor> Images { get; }
+        public ReadOnlyCollection<ShaderFirstStore> FirstStores { get; }
 
         public ShaderStage Stage { get; }
         public int GeometryVerticesPerPrimitive { get; }
@@ -35,12 +50,14 @@ namespace Ryujinx.Graphics.Shader
             bool usesDrawParameters,
             bool usesRtLayer,
             byte clipDistancesWritten,
-            int fragmentOutputMap)
+            int fragmentOutputMap,
+            ShaderFirstStore[] firstStores = null)
         {
             CBuffers = Array.AsReadOnly(cBuffers);
             SBuffers = Array.AsReadOnly(sBuffers);
             Textures = Array.AsReadOnly(textures);
             Images = Array.AsReadOnly(images);
+            FirstStores = Array.AsReadOnly(firstStores ?? Array.Empty<ShaderFirstStore>());
 
             Stage = stage;
             GeometryVerticesPerPrimitive = geometryVerticesPerPrimitive;

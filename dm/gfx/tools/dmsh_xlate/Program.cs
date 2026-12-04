@@ -222,6 +222,7 @@ static partial class SwshXlate
                     (job["rt"] != null ? 0 : TranslationFlags.MetalUniformBounds | TranslationFlags.MetalBufferImageBias | TranslationFlags.MetalStorageBounds) |
                     (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) |
                     ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0) |
+                    ((string)job["stage"] == "cs" && job["mesh_stage"] == null && job["rt"] == null && job["geometry_topology"] == null && job["local"] is JsonArray ? TranslationFlags.MetalFirstStore : 0) |
                     ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
                 RayTracingProgram rt = ReadRayTracingProgram(job["rt"] as JsonObject);
                 TranslatorContext Context(Accessor accessor) => rt == null
@@ -288,6 +289,13 @@ static partial class SwshXlate
                         res[name].AsArray().Add((JsonNode)o);
                     }
                 if (acc.Fetch1D.Count > 0) { var f1 = new JsonArray(); foreach (int h in acc.Fetch1D) f1.Add((JsonNode)JsonValue.Create(h)); res["fetch1d"] = f1; }
+                if (p.Info.FirstStores.Count > 0)
+                {
+                    var fs = new JsonArray();
+                    foreach (var s in p.Info.FirstStores)
+                        fs.Add((JsonNode)new JsonObject { ["reg"] = s.Reg, ["word"] = s.Word, ["value"] = s.Value });
+                    res["first_store"] = fs;
+                }
                 File.WriteAllText(Path.Combine(outDir, key + ".res.json"), res.ToJsonString(new JsonSerializerOptions { WriteIndented = true }));
                 ok++;
             }

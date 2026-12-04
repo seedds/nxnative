@@ -17,9 +17,13 @@
 #include <math.h>
 #include <stdio.h>
 void front_picture_shape(int w, int h);   // front_ios.m (dm/host/front.h)
+void dm_gamepad_inactive(void);           // DmGamepad.m
 
 static NSArray<GCController *> *gDuoHarnessControllers;
 static BOOL gDuoHarnessControllerSwizzleInstalled;
+static GCKeyboard *gDuoHarnessKeyboard;
+static BOOL gDuoHarnessKeyboardOverride;
+static BOOL gDuoHarnessKeyboardSwizzleInstalled;
 static UIView *gDuoHarnessReservedRegionView;
 static id gDuoHarnessReservedRegion;
 static BOOL gDuoHarnessSawIncludeInactiveDivisionQuery;
@@ -35,6 +39,64 @@ static NSUInteger gDuoHarnessProbeViewClassSerial;
         if (gDuoHarnessControllers) return gDuoHarnessControllers;
     }
     return [self duo_harness_controllers];
+}
+@end
+
+@interface GCKeyboard (DuoHarnessKeyboard)
++ (GCKeyboard * _Nullable)duo_harness_coalescedKeyboard;
+@end
+
+@implementation GCKeyboard (DuoHarnessKeyboard)
++ (GCKeyboard * _Nullable)duo_harness_coalescedKeyboard {
+    @synchronized (GCKeyboard.class) {
+        if (gDuoHarnessKeyboardOverride) return gDuoHarnessKeyboard;
+    }
+    return [self duo_harness_coalescedKeyboard];
+}
+@end
+
+@interface DuoFakeKeyButton : NSObject
+@property (nonatomic, getter=isPressed) BOOL pressed;
+@end
+@implementation DuoFakeKeyButton
+@end
+
+@interface DuoFakeKeyboardInput : NSObject
+@property (nonatomic, copy, nullable) GCKeyboardValueChangedHandler keyChangedHandler;
+@property (nonatomic, strong) NSMutableDictionary<NSNumber *, DuoFakeKeyButton *> *buttons;
+- (DuoFakeKeyButton *)buttonForKeyCode:(GCKeyCode)code;
+- (void)setKey:(GCKeyCode)code pressed:(BOOL)pressed;
+@end
+@implementation DuoFakeKeyboardInput
+- (instancetype)init {
+    if ((self = [super init])) _buttons = [NSMutableDictionary dictionary];
+    return self;
+}
+- (DuoFakeKeyButton *)buttonForKeyCode:(GCKeyCode)code {
+    DuoFakeKeyButton *button = _buttons[@(code)];
+    if (!button) { button = [DuoFakeKeyButton new]; _buttons[@(code)] = button; }
+    return button;
+}
+- (void)setKey:(GCKeyCode)code pressed:(BOOL)pressed {
+    DuoFakeKeyButton *button = [self buttonForKeyCode:code];
+    button.pressed = pressed;
+    GCKeyboardValueChangedHandler handler = self.keyChangedHandler;
+    if (handler) handler((GCKeyboardInput *)self, (GCDeviceButtonInput *)button, code, pressed);
+}
+@end
+
+@interface DuoFakeKeyboard : NSObject
+@property (nonatomic, strong) dispatch_queue_t handlerQueue;
+@property (nonatomic, strong) DuoFakeKeyboardInput *keyboardInput;
+@property (nonatomic, copy) NSString *vendorName;
+@end
+@implementation DuoFakeKeyboard
+- (instancetype)init {
+    if ((self = [super init])) {
+        _keyboardInput = [DuoFakeKeyboardInput new];
+        _vendorName = @"Magic Keyboard";
+    }
+    return self;
 }
 @end
 
@@ -201,7 +263,9 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
 @property (nonatomic, strong) id savedLayout;
 @property (nonatomic, strong) id savedMenuPosition;
 @property (nonatomic) BOOL controllerListOverridden;
+@property (nonatomic) BOOL keyboardOverridden;
 - (void)setHarnessControllers:(NSArray<GCController *> * _Nullable)controllers notification:(NSNotificationName _Nullable)notification;
+- (void)setHarnessKeyboard:(DuoFakeKeyboard * _Nullable)keyboard notification:(NSNotificationName _Nullable)notification object:(id _Nullable)object;
 - (UIViewController *)harnessRootViewController;
 - (CGPoint)faceAIn:(DmLayout)layout bounds:(CGRect)bounds;
 - (void)waitForView:(UIView *)view hidden:(BOOL)hidden;
@@ -216,6 +280,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     [defaults removeObjectForKey:@"DmMenuPosition"];
     [defaults setObject:@1 forKey:@"DmPadLayout"];
     [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:nil];
     duo_harness_clear();
 }
 
@@ -225,6 +290,17 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     else [defaults removeObjectForKey:@"DmPadLayout"];
     if (self.savedMenuPosition) [defaults setObject:self.savedMenuPosition forKey:@"DmMenuPosition"];
     else [defaults removeObjectForKey:@"DmMenuPosition"];
+    if (self.keyboardOverridden) {
+        @synchronized (GCKeyboard.class) {
+            Method original = class_getClassMethod(GCKeyboard.class, @selector(coalescedKeyboard));
+            Method replacement = class_getClassMethod(GCKeyboard.class, @selector(duo_harness_coalescedKeyboard));
+            method_exchangeImplementations(original, replacement);
+            gDuoHarnessKeyboard = nil;
+            gDuoHarnessKeyboardOverride = NO;
+            gDuoHarnessKeyboardSwizzleInstalled = NO;
+        }
+        self.keyboardOverridden = NO;
+    }
     if (self.controllerListOverridden) {
         @synchronized (GCController.class) {
             Method original = class_getClassMethod(GCController.class, @selector(controllers));
@@ -250,6 +326,21 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
         gDuoHarnessControllers = [controllers copy];
     }
     if (notification) [[NSNotificationCenter defaultCenter] postNotificationName:notification object:nil];
+}
+
+- (void)setHarnessKeyboard:(DuoFakeKeyboard * _Nullable)keyboard notification:(NSNotificationName _Nullable)notification object:(id _Nullable)object {
+    @synchronized (GCKeyboard.class) {
+        if (!gDuoHarnessKeyboardSwizzleInstalled) {
+            Method original = class_getClassMethod(GCKeyboard.class, @selector(coalescedKeyboard));
+            Method replacement = class_getClassMethod(GCKeyboard.class, @selector(duo_harness_coalescedKeyboard));
+            method_exchangeImplementations(original, replacement);
+            gDuoHarnessKeyboardSwizzleInstalled = YES;
+            self.keyboardOverridden = YES;
+        }
+        gDuoHarnessKeyboard = (GCKeyboard *)keyboard;
+        gDuoHarnessKeyboardOverride = YES;
+    }
+    if (notification) [[NSNotificationCenter defaultCenter] postNotificationName:notification object:object];
 }
 
 - (void)waitForView:(UIView *)view hidden:(BOOL)hidden {
@@ -1851,6 +1942,320 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertEqual(root.supportedInterfaceOrientations, all);
     XCTAssertEqual(front_ios_app_orientations(), pad ? all : land);
     unsetenv("DM_ROTATION");
+}
+
+- (UIView *)attachedPadForBounds:(CGRect)bounds layout:(DmLayout)layout {
+    UIViewController *root = [self harnessRootViewController];
+    XCTAssertNotNil(root);
+    UIView *pad = [self padForLayout:layout bounds:bounds];
+    [root.view addSubview:pad];
+    [pad layoutIfNeeded];
+    [self addTeardownBlock:^{ [pad removeFromSuperview]; }];
+    return pad;
+}
+
+- (void)flushMainQueue {
+    XCTestExpectation *flushed = [self expectationWithDescription:@"flush main queue"];
+    dispatch_async(dispatch_get_main_queue(), ^{ [flushed fulfill]; });
+    [self waitForExpectations:@[flushed] timeout:5];
+}
+
+- (void)testPhysicalKeyboardMapsMacButtonsSticksShiftRightStickAndIgnoresCommand {
+    DuoFakeKeyboard *keyboard = [DuoFakeKeyboard new];
+    [self setHarnessKeyboard:keyboard notification:nil object:nil];
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self attachedPadForBounds:bounds layout:layout];
+    XCTAssertNotNil(keyboard.keyboardInput.keyChangedHandler, @"Startup discovers an already-connected physical keyboard");
+    XCTAssertEqual(keyboard.handlerQueue, dispatch_get_main_queue());
+    XCTAssertTrue([self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer.hidden, @"Connected keyboard hides virtual controls");
+
+    const struct { GCKeyCode code; uint64_t bit; } buttons[] = {
+        {GCKeyCodeKeyJ, DM_BTN_A}, {GCKeyCodeKeyK, DM_BTN_B}, {GCKeyCodeKeyU, DM_BTN_X}, {GCKeyCodeKeyI, DM_BTN_Y},
+        {GCKeyCodeKeyF, DM_BTN_LS}, {GCKeyCodeKeyG, DM_BTN_RS},
+        {GCKeyCodeKeyQ, DM_BTN_L}, {GCKeyCodeKeyE, DM_BTN_R}, {GCKeyCodeKeyZ, DM_BTN_ZL}, {GCKeyCodeKeyC, DM_BTN_ZR},
+        {GCKeyCodeReturnOrEnter, DM_BTN_PLUS}, {GCKeyCodeTab, DM_BTN_MINUS},
+        {GCKeyCodeLeftArrow, DM_BTN_LEFT}, {GCKeyCodeUpArrow, DM_BTN_UP},
+        {GCKeyCodeRightArrow, DM_BTN_RIGHT}, {GCKeyCodeDownArrow, DM_BTN_DOWN},
+        {GCKeyCodeOpenBracket, DM_BTN_RSL}, {GCKeyCodeCloseBracket, DM_BTN_RSR},
+        {GCKeyCodeSpacebar, DM_BTN_SHAKE},
+    };
+    for (size_t i = 0; i < sizeof buttons / sizeof *buttons; i++) {
+        [keyboard.keyboardInput setKey:buttons[i].code pressed:YES];
+        XCTAssertEqual(duo_harness_input().buttons, buttons[i].bit);
+        [keyboard.keyboardInput setKey:buttons[i].code pressed:NO];
+        XCTAssertEqual(duo_harness_input().buttons, 0u);
+    }
+
+    // Left stick (WASD), diagonal and opposing cancellation.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyD pressed:YES];
+    DuoHarnessInput input = duo_harness_input();
+    XCTAssertEqual(input.lx, DM_STICK_MAX);
+    XCTAssertEqual(input.ly, DM_STICK_MAX);
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyS pressed:YES];
+    XCTAssertEqual(duo_harness_input().ly, 0, @"Opposing W and S cancel on the vertical axis");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:NO];
+    XCTAssertEqual(duo_harness_input().ly, -DM_STICK_MAX);
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyS pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyD pressed:NO];
+    XCTAssertEqual(duo_harness_input().lx, 0);
+    XCTAssertEqual(duo_harness_input().ly, 0);
+
+    // Shift + arrows drive the right stick and release cleanly even if Shift is released first.
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftShift pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeRightArrow pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeUpArrow pressed:YES];
+    input = duo_harness_input();
+    XCTAssertEqual(input.buttons, 0u);
+    XCTAssertEqual(input.rx, DM_STICK_MAX);
+    XCTAssertEqual(input.ry, DM_STICK_MAX);
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftShift pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeRightArrow pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeUpArrow pressed:NO];
+    input = duo_harness_input();
+    XCTAssertEqual(input.buttons, 0u);
+    XCTAssertEqual(input.rx, 0);
+    XCTAssertEqual(input.ry, 0);
+
+    // D-pad arrow pressed without Shift still releases cleanly if Shift is held at release.
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftArrow pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_LEFT);
+    [keyboard.keyboardInput setKey:GCKeyCodeRightShift pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftArrow pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeRightShift pressed:NO];
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    XCTAssertEqual(duo_harness_input().rx, 0);
+
+    // Command shortcuts are ignored on press while held game keys stay active and still release cleanly.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftGUI pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    input = duo_harness_input();
+    XCTAssertEqual(input.buttons, 0u, @"Command+J must not reach the game");
+    XCTAssertEqual(input.ly, DM_STICK_MAX, @"Pressing Command does not drop unrelated held movement");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:NO];
+    XCTAssertEqual(duo_harness_input().ly, 0, @"Releasing a key while Command is held still releases it");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeLeftGUI pressed:NO];
+
+    // Unmapped key produces no input.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyP pressed:YES];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyP pressed:NO];
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+}
+
+- (void)testPhysicalKeyboardHotplugStaleCallbacksAndVisibilityWithControllersAndMenuGear {
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self attachedPadForBounds:bounds layout:layout];
+    [self flushMainQueue];
+    CALayer *controls = [self textLayerNamed:@"A" inLayer:pad.layer].superlayer.superlayer;
+    UIButton *menu = [self menuButtonInPad:pad];
+    CGPoint start = menu.center, faceA = [self faceAIn:layout bounds:bounds];
+    XCTAssertFalse(controls.hidden);
+
+    // Hold virtual touch A, then connect a physical keyboard: controls hide, touch A releases, game touches stay active.
+    DuoFakeTouch *touchA = [self touchAt:faceA time:1];
+    [self beginTouches:@[touchA] onPad:pad];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+
+    DuoFakeKeyboard *keyboard1 = [DuoFakeKeyboard new];
+    [self setHarnessKeyboard:keyboard1 notification:GCKeyboardDidConnectNotification object:keyboard1];
+    [pad layoutIfNeeded];
+    XCTAssertTrue(controls.hidden);
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Connecting a keyboard clears held virtual controls");
+
+    DuoFakeTouch *gameTouch = [self touchAt:CGPointMake(CGRectGetMidX(layout.game), CGRectGetMidY(layout.game)) time:2];
+    [self beginTouches:@[gameTouch] onPad:pad];
+    XCTAssertEqual(duo_harness_input().touch_count, 1, @"Game touches continue to route while keyboard hides virtual controls");
+    [self endTouches:@[gameTouch] onPad:pad cancelled:NO];
+
+    // Drag menu gear onto the hidden face-A area (allowed while virtual controls are hidden).
+    DuoMenuPan *pan = [DuoMenuPan new];
+    pan.phase = UIGestureRecognizerStateEnded;
+    pan.delta = CGPointMake(faceA.x - start.x, faceA.y - start.y);
+    [pad dragMenu:pan];
+    XCTAssertEqualWithAccuracy(menu.center.x, faceA.x, 0.01);
+    XCTAssertEqualWithAccuracy(menu.center.y, faceA.y, 0.01);
+
+    // Connect two controllers alongside the keyboard: both stay independent and keyboard still feeds dm_input_set.
+    GCController *first = [GCController controllerWithExtendedGamepad];
+    GCController *second = [GCController controllerWithExtendedGamepad];
+    [self setHarnessControllers:@[first, second] notification:GCControllerDidConnectNotification];
+    [self flushMainQueue];
+    [keyboard1.keyboardInput setKey:GCKeyCodeKeyU pressed:YES];
+    [self deliverSnapshotChangeFor:first button:first.extendedGamepad.buttonB value:1];
+    [self deliverSnapshotChangeFor:second button:second.extendedGamepad.buttonA value:1];
+    DuoHarnessState state = duo_harness_state();
+    XCTAssertEqual(__builtin_popcount(state.connected_players), 2);
+    uint32_t secondMask = state.connected_players & ~1u;
+    XCTAssertEqual(__builtin_popcount(secondMask), 1);
+    int secondSlot = secondMask ? __builtin_ctz(secondMask) : 1;
+    XCTAssertEqual(state.input.buttons, DM_BTN_X);
+    XCTAssertEqual(state.players[0].buttons, DM_BTN_A);
+    XCTAssertEqual(state.players[secondSlot].buttons, DM_BTN_B);
+
+    // Disconnect keyboard while controllers remain: keyboard clears, stale callback ignored, controllers & hidden controls stay intact.
+    GCKeyboardValueChangedHandler staleHandler = keyboard1.keyboardInput.keyChangedHandler;
+    [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:keyboard1];
+    XCTAssertNil(keyboard1.keyboardInput.keyChangedHandler);
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    XCTAssertTrue(controls.hidden, @"Virtual controls stay hidden while controllers remain connected");
+    XCTAssertEqual(duo_harness_state().players[0].buttons, DM_BTN_A);
+    XCTAssertEqual(duo_harness_state().players[secondSlot].buttons, DM_BTN_B);
+    if (staleHandler) staleHandler((GCKeyboardInput *)keyboard1.keyboardInput, (GCDeviceButtonInput *)[keyboard1.keyboardInput buttonForKeyCode:GCKeyCodeKeyJ], GCKeyCodeKeyJ, YES);
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Stale callback from a disconnected keyboard is ignored");
+
+    // Reconnect a new keyboard, disconnect both controllers: controls stay hidden and keyboard works.
+    DuoFakeKeyboard *keyboard2 = [DuoFakeKeyboard new];
+    [self setHarnessKeyboard:keyboard2 notification:GCKeyboardDidConnectNotification object:keyboard2];
+    [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    [self flushMainQueue];
+    XCTAssertTrue(controls.hidden, @"Virtual controls stay hidden after controllers disconnect while keyboard remains");
+    [keyboard2.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+
+    // A stale background disconnect notification for keyboard1 must not drop keyboard2.
+    XCTestExpectation *staleDisconnect = [self expectationWithDescription:@"background disconnect posted"];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        [[NSNotificationCenter defaultCenter] postNotificationName:GCKeyboardDidDisconnectNotification object:keyboard1];
+        [staleDisconnect fulfill];
+    });
+    [self waitForExpectations:@[staleDisconnect] timeout:5];
+    [self flushMainQueue];
+    XCTAssertTrue(controls.hidden, @"Stale disconnect of an older keyboard must not drop the active keyboard");
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A, @"Stale disconnect must not clear held keys on the active keyboard");
+    [keyboard2.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A | DM_BTN_B);
+
+    // Disconnect keyboard2 (neither controller nor keyboard remains): controls return and gear moves off face A.
+    [self setHarnessKeyboard:nil notification:GCKeyboardDidDisconnectNotification object:keyboard2];
+    [pad layoutIfNeeded];
+    XCTAssertFalse(controls.hidden);
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    XCTAssertTrue(CGPointEqualToPoint(menu.center, start), @"Menu gear returns to default position when virtual controls reappear");
+}
+
+- (void)testPhysicalKeyboardGuardsFocusTextEditingMenuAlertAndControllerPrompt {
+    DuoFakeKeyboard *keyboard = [DuoFakeKeyboard new];
+    [self setHarnessKeyboard:keyboard notification:nil object:nil];
+    CGRect bounds = CGRectMake(0, 0, 844, 390);
+    DmLayout layout = dm_layout(bounds, UIEdgeInsetsZero, NO, CGRectNull, DM_PICTURE_16_9);
+    UIView *pad = [self attachedPadForBounds:bounds layout:layout];
+    UIViewController *root = [self harnessRootViewController];
+    UIWindow *window = root.view.window;
+    XCTAssertTrue(window && front_metal_layer());
+
+    // In-game menu open releases and blocks keyboard input.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    [pad menuOpen:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Keys are blocked while the in-game menu is open");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyK pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    [pad menuOpen:NO];
+
+    // Overlapping text fields (Begin A -> Begin B -> End A) keep keyboard blocked until End B.
+    UITextField *fieldA = [UITextField new], *fieldB = [UITextField new];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
+    XCTAssertEqual(duo_harness_input().ly, DM_STICK_MAX);
+    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidBeginEditingNotification object:fieldA];
+    XCTAssertEqual(duo_harness_input().ly, 0);
+    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidBeginEditingNotification object:fieldB];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidEndEditingNotification object:fieldA];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Ending an earlier text field must not unblock while another is still editing");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    [[NSNotificationCenter defaultCenter] postNotificationName:UITextFieldTextDidEndEditingNotification object:fieldB];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+
+    // Resign key window, inactive, and reset release held keyboard state.
+    [[NSNotificationCenter defaultCenter] postNotificationName:UIWindowDidResignKeyNotification object:window];
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    dm_gamepad_inactive();
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    dm_gamepad_reset();
+    XCTAssertEqual(duo_harness_input().buttons, 0u);
+    [self flushMainQueue];
+
+    // Modal presentedViewController blocks keyboard input until dismissed.
+    UIViewController *modal = [UIViewController new];
+    XCTestExpectation *presented = [self expectationWithDescription:@"modal presented"];
+    [root presentViewController:modal animated:NO completion:^{ [presented fulfill]; }];
+    [self waitForExpectations:@[presented] timeout:5];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Keys are blocked while a modal view controller is presented");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    XCTestExpectation *dismissed = [self expectationWithDescription:@"modal dismissed"];
+    [root dismissViewControllerAnimated:NO completion:^{ [dismissed fulfill]; }];
+    [self waitForExpectations:@[dismissed] timeout:5];
+
+    // Controller applet prompt releases held keyboard keys, blocks game input, and lets Escape cancel.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:YES];
+    XCTAssertEqual(duo_harness_input().ly, DM_STICK_MAX);
+    NSUInteger originalSubviews = window.subviews.count;
+    XCTestExpectation *closed = [self expectationWithDescription:@"controller prompt closed by keyboard"];
+    __block int promptResult = -1;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        promptResult = front_ctrl_support(2, 2);
+        [closed fulfill];
+    });
+    NSPredicate *shown = [NSPredicate predicateWithBlock:^BOOL(UIWindow *candidate, NSDictionary *bindings) {
+        (void)bindings; return candidate.subviews.count > originalSubviews;
+    }];
+    XCTNSPredicateExpectation *open = [[XCTNSPredicateExpectation alloc] initWithPredicate:shown object:window];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[open] timeout:5], XCTWaiterResultCompleted);
+    XCTAssertEqual(duo_harness_input().ly, 0, @"Opening the controller prompt releases held keyboard keys");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Keys do not reach the game while the controller prompt is open");
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeEscape pressed:YES];
+    [self waitForExpectations:@[closed] timeout:5];
+    XCTAssertEqual(promptResult, 0, @"Escape cancels the controller prompt");
+    [keyboard.keyboardInput setKey:GCKeyCodeEscape pressed:NO];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyW pressed:NO];
+
+    // Controller applet prompt lets Return confirm when minimum players are met, without leaking DM_BTN_PLUS.
+    XCTestExpectation *confirmed = [self expectationWithDescription:@"controller prompt confirmed by Return"];
+    __block int confirmResult = -1;
+    GCController *waitingPad = [GCController controllerWithExtendedGamepad];
+    const char *savedJoin = getenv("DM_PAD_PRESS_TO_JOIN");
+    NSString *savedJoinCopy = savedJoin ? @(savedJoin) : nil;
+    setenv("DM_PAD_PRESS_TO_JOIN", "1", 1);
+    UIView *promptPad = [self attachedPadForBounds:bounds layout:layout];
+    (void)promptPad;
+    if (savedJoinCopy) setenv("DM_PAD_PRESS_TO_JOIN", savedJoinCopy.UTF8String, 1);
+    else unsetenv("DM_PAD_PRESS_TO_JOIN");
+    [self setHarnessControllers:@[waitingPad] notification:GCControllerDidConnectNotification];
+    [self flushMainQueue];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        confirmResult = front_ctrl_support(1, 2);
+        [confirmed fulfill];
+    });
+    XCTNSPredicateExpectation *openConfirm = [[XCTNSPredicateExpectation alloc] initWithPredicate:shown object:window];
+    XCTAssertEqual([XCTWaiter waitForExpectations:@[openConfirm] timeout:5], XCTWaiterResultCompleted);
+    [keyboard.keyboardInput setKey:GCKeyCodeReturnOrEnter pressed:YES];
+    [self waitForExpectations:@[confirmed] timeout:5];
+    XCTAssertEqual(confirmResult, 1, @"Return confirms the controller prompt when minimum players are met");
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Confirming Return must not leak Plus into the game");
+    [keyboard.keyboardInput setKey:GCKeyCodeReturnOrEnter pressed:NO];
+    [self setHarnessControllers:@[] notification:GCControllerDidDisconnectNotification];
+    [self flushMainQueue];
+
+    // Keyboard input works again once prompt is closed, and detaching the pad blocks input.
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyJ pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, DM_BTN_A);
+    [promptPad removeFromSuperview];
+    [keyboard.keyboardInput setKey:GCKeyCodeKeyK pressed:YES];
+    XCTAssertEqual(duo_harness_input().buttons, 0u, @"Detached pad releases and blocks keyboard input");
 }
 
 @end

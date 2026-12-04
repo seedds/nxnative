@@ -1,0 +1,35 @@
+# Snipperclips 1.1.0 (v65536), Nintendo SDK 1.7.0, Unity IL2CPP and NVN.
+# The Mac playtest used these settings. See README.md.
+
+# ---- Identity ----
+title_id	0100704000B3A000
+program_id	0100704000B3A000
+
+# ---- App ----
+name	Snipperclips
+ipa	Snipperclips.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.1.0	main=f8bd16f83b79b9de1dd39cb9dfb9244b	subsdk0=85368bf46af9812d7bee7ff0484185be	subsdk1=ee4059d22a241707c0688e8999d6ac48	subsdk2=a84a504a1a7409fb109d8f40c5d2cc1a	subsdk3=8afe48042b1ba5cf62586413753086c5	subsdk4=417c83b5f604c1d75761a6bc8a8a0040	sdk=e8486fb9dff8295a557e6039279cc507
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# every module main imports from
+modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assets:.dat:.resource:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Snipperclips shaders

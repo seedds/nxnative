@@ -314,9 +314,9 @@ def modules_supplying(exefs, want, modules, hooks=None):   # the modules left ou
 
 
 # ---- Shader sources: decided at each build from the game files and any recorded runtime capture ----
-def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, *, captured_gl=False):
+def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_packs=0, legacy_paks=0, gl_names=0, gl_src=0, gl_files=0, oodle_pkz=0, nro_imports=frozenset(), oodle_gfpak=0, oodle_ue3=0, frostbite=False, romfs_glsl=0, oodle_ttdat=0, gl_fixed_calls=False, vk_named=False, anvil_forges=0, visual_concepts=False, packaged_glslc=False, oodle_idcl=0, *, captured_gl=False, vk_gro_cache=False):
     """{name: (value, reason)}: graphics (vulkan when main names Vulkan through nn::ro or vkGetInstanceProcAddr with render commands, or imports Vulkan without nvnBootstrapLoader, including loader-only games with SPIR-V and no EGL or NVN NROs;
-    gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (a Vulkan game without SPIR-V files generates its shaders at run time), gl_capture (an OpenGL game with no
+    gl when main imports eglCreateWindowSurface and has GLSL or fixed-function evidence; else nvn), vk_capture (collects shaders from games with no packaged SPIR-V or with a Serious Engine cache), gl_capture (an OpenGL game with no
     GLSL source where gl_shaders.py looks, gl_src strings in main and gl_files files in the RomFS: it puts its shaders together at run time, LÖVE from its Lua), glslc_capture (main holds GLSL sources and calls glslcCompile in a module the game loads: it compiles some shaders at run time), ue_decode (prepare shared Unreal shader code
     archives for the split), oodle_packs (Trinity packs, oodle_pkz PlatinumGames PKZ archives, oodle_gfpak Game Freak GFPAK archives with Oodle Kraken entries, oodle_ue3 Unreal Engine 3 packages with Oodle chunks
     or frostbite Frostbite superbundles, whose cas files are Oodle Leviathan, or oodle_ttdat TT Games CC4 DAT archives, or anvil_forges Anvil forges:
@@ -360,7 +360,9 @@ def shader_sources(imports, glsl_src, glslc_mods, spirv, unreal_paks, trinity_pa
                                 'main imports nvnBootstrapLoader and the RomFS ships compiled GLSLC shaders' if packaged_nvn else
                                 'main imports nvnBootstrapLoader and compiles its GLSL with GLSLC; its EGL and glShaderSource are left unused (Rayman 30th Anniversary Edition)' if own_glslc and 'eglCreateWindowSurface' in imports and gl_names else
                                 'main imports nvnBootstrapLoader'),
-            'vk_capture': (vulkan and not spirv, 'no SPIR-V file in the RomFS: the game generates its shaders at run time (Super Mario Galaxy), captured by booting it on the Mac'),
+            'vk_capture': (vulkan and (not spirv or vk_gro_cache),
+                           'the Serious Engine cache is supplemented by SPIR-V captured at boot' if vk_gro_cache else
+                           'no SPIR-V file in the RomFS: the game generates its shaders at run time (Super Mario Galaxy), captured by booting it on the Mac'),
             'gl_fixed': (gl_fixed, 'the host provides the fixed pipeline and the GL shader table is empty'),
             'gl_capture': (gl and not gl_fixed and not gl_files, 'no standalone GLSL shader files in the RomFS: the game may assemble its shaders at run time (LÖVE: Balatro), captured by booting it on the Mac'),
             'glslc_capture': (not vulkan and not gl and bool(glsl_src or romfs_glsl) and 'glslcCompile' in imports and bool(glslc_mods) or nro_glslc,
@@ -516,13 +518,15 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False):
     glslc_mods = [m for m in modules if m != 'main' and (glsl_src or romfs_glsl) and 'glslcCompile' in imports and defines(m)]
     if 'glslcCompile' in nro_imp:   # an NRO compiles (Portal's materialsystem.nro): the GLSLC module is one nro_modules adds to a provisional profile, so any of the ExeFS's counts
         glslc_mods = sorted({*glslc_mods, *(p.name for p in exefs.iterdir() if p.name.startswith('subsdk') and defines(p.name))}, key=load_order)
-    spirv, vk_named = 0, named_vulkan(main, imports)
+    spirv, vk_gro_cache, vk_named = 0, False, named_vulkan(main, imports)
     gfx_tools = str(HERE.parent / 'gfx/tools')
     if gfx_tools not in sys.path: sys.path.insert(0, gfx_tools)
     import uepak
     if 'nvnBootstrapLoader' not in imports and (vk_named or _vk_imports(imports)):
         import vk_shaders
-        spirv = sum(1 for _ in vk_shaders.spirv_files(str(romfs)))
+        kinds = collections.Counter(kind for _, kind in vk_shaders.spirv_inputs(str(romfs)))
+        spirv = sum(kinds.values())
+        vk_gro_cache = bool(kinds['gro'])
         if not spirv and vk_named: spirv = int(next(vk_shaders.bgfx_modules(main), None) is not None)
     gl_files = 0
     if gl_names or fixed_calls:
@@ -540,7 +544,8 @@ def build_sources(exefs, romfs, modules, *, captured_gl=False):
     return shader_sources(imports, glsl_src, glslc_mods, spirv, shared,
                           gl_names=gl_names, gl_src=gl_src, gl_files=gl_files, nro_imports=nro_imp,
                           romfs_glsl=romfs_glsl, gl_fixed_calls=fixed_calls, vk_named=vk_named,
-                          packaged_glslc=bool(ambiguous_gl and has_packaged_glslc(romfs)), captured_gl=captured_gl, **dec)
+                          packaged_glslc=bool(ambiguous_gl and has_packaged_glslc(romfs)), captured_gl=captured_gl,
+                          vk_gro_cache=vk_gro_cache, **dec)
 
 
 def va_heap(sysres, imports):   # virtual address memory (an NPDM system resource) and a heap: the alias / heap split is a starting point the heap check corrects (Wonder, Tears of the Kingdom; Engage's pool is its own measurement)

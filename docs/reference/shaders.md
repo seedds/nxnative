@@ -4,6 +4,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Serious Engine SPIR-V cache in GRO archives
+
+- **Symptom:** the Vulkan scan finds no SPIR-V in the RomFS and depends on the boot capture. The capture leaves out shader modules the game did not create during that boot.
+- **Cause:** the engine stores its SPIR-V in ZIP-backed GRO archives. Members under `ShaderCache/VLK-SPV/` hold SMOL-V streams with a four-byte engine footer. The driver pipeline cache uses a different payload under the same directory.
+- **Fix:** `vk_gro.py` recognizes the member path and SMOL-V header, then decodes each distinct stream with the upstream SMOL-V decoder. The Vulkan shader build verifies the decoded module boundaries, hashes the original SPIR-V words and merges in the engine's boot-generated modules using the existing capture path. [SMOL-V source](https://github.com/aras-p/smol-v/tree/6303e979b59153ee7007fd14e06d3fed8687b64c).
+- **Found on:** [The Talos Principle](../../dm/games/010092A00D43C000/README.md).
+
 ### Foundation Engine Tiger shader libraries
 
 - **Symptom:** Tomb Raider: Definitive Edition reaches NVN presents with a black picture and reports `shader … is not in the shader map`. The shader split finds only programs in `main` and the NROs.

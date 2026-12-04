@@ -1372,6 +1372,24 @@ class CollectNrosDiscovery(Base):
 
 
 class LayerShaders(Base):
+    def test_loose_vulkan_gro_digest_tracks_shader_content(self):
+        import zipfile
+
+        root = self.tmp / 'gro'; root.mkdir()
+        cache = root / 'shaders.gro'
+
+        def write(path, member, data):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(member, data)
+
+        member = 'ShaderCache/VLK-SPV/shader.shc'
+        write(cache, member, b'LOMS' + bytes(30))
+        initial = nsp.layer_shader_content(root, 'vk')
+        write(root / 'pipelines.gro', member, b'ZIPO' + bytes(30))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        write(cache, member, b'LOMS' + bytes(29) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
@@ -1644,6 +1662,8 @@ class LayerShaders(Base):
         gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
         self.assertIn('dm/mac/min_os.mk', vk_rels)
         self.assertIn('dm/mac/min_os.mk', gl_rels)
+        for name in ('decode.cpp', 'smolv.cpp', 'smolv.h'):
+            self.assertIn(f'dm/gfx/tools/smolv/{name}', vk_rels)
         self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
         self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
         for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):

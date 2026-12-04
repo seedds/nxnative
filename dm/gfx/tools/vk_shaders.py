@@ -22,13 +22,14 @@
 # searched for SPIR-V files by their magic
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
+# Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
 #   o maps a dynamic buffer's set.binding to an offset index, and q gives that offset buffer's Metal slot
 # RenderDragon material bone-index inputs are repaired in SPIR-V before translation; keys still identify the game's original words.
 # Usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>]
-import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
+import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
@@ -36,6 +37,7 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
 
 MAGIC = 0x07230203
@@ -130,9 +132,16 @@ def shader_inputs(root):
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
+            elif vk_gro.is_shader_archive(p, head): yield p, 'gro'
 
 
 def embedded_modules(path, kind):
+    if kind == 'gro':
+        for member, data in vk_gro.shader_modules(path):
+            if not whole_module(data, 0, len(data)):
+                raise ValueError(f'{path}!{member}: decoded SMOL-V is not a complete SPIR-V module')
+            yield member, data
+        return
     if kind == 'dtz':
         data = read_dtz(path)
         for name, start, end in records(data):
@@ -148,9 +157,13 @@ def embedded_modules(path, kind):
     yield from bgfx_modules(data)
 
 
-def spirv_files(root):
+def spirv_inputs(root):
     for path, kind in shader_inputs(root):
-        if kind == 'spirv' or next(embedded_modules(path, kind), None) is not None: yield path
+        if kind in ('spirv', 'gro') or next(embedded_modules(path, kind), None) is not None: yield path, kind
+
+
+def spirv_files(root):
+    for path, _ in spirv_inputs(root): yield path
 
 
 def spirv_sources(roots):
@@ -167,7 +180,10 @@ def spirv_sources(roots):
                 key = hashlib.sha256(data).hexdigest()[:16]   # of the game's words, which the host hashes
                 if key in seen: continue
                 seen.add(key)
-                yield key, name if offset is None else f'{name}@{offset:#x}', data
+                source = name
+                if isinstance(offset, str): source += f'!{offset}'   # an archive member
+                elif offset is not None: source += f'@{offset:#x}'
+                yield key, source, data
 
 def decorations(words):
     """variable id → {'set': n, 'binding': n, 'binding_at': word index of the binding value}"""
@@ -701,4 +717,4 @@ def main():
 
 if __name__ == '__main__':
     try: main()
-    except nso.Error as e: red(str(e))
+    except (nso.Error, ValueError, zipfile.BadZipFile) as e: red(str(e))

@@ -1525,6 +1525,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 
 ## Shaders
 
+- the Vulkan scan finds no SPIR-V in the RomFS and depends on the boot capture. The capture leaves out shader modules the game did not create during that boot. → [Serious Engine SPIR-V cache in GRO archives](../reference/shaders.md#serious-engine-spir-v-cache-in-gro-archives)
 - Tomb Raider: Definitive Edition reaches NVN presents with a black picture and reports `shader … is not in the shader map`. The shader split finds only programs in `main` and the NROs. → [Foundation Engine Tiger shader libraries](../reference/shaders.md#foundation-engine-tiger-shader-libraries)
 - the shader split finds no shaders. The game reaches its first NVN present and reports missing vertex and pixel keys. → [id Tech render programs in IDCL archives](../reference/shaders.md#id-tech-render-programs-in-idcl-archives)
 - the intro and HUD draw. The 3D scene is black, and the host reports `shader … is not in the shader map` when it starts drawing the world. The split finds only shaders in `main`. → [Super Evil Megacorp PAK2 shader resources](../reference/shaders.md#super-evil-megacorp-pak2-shader-resources)

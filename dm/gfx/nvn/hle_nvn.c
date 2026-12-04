@@ -376,15 +376,25 @@ typedef struct { dpool_range *ranges; size_t count, cap; int next, end; } dpool_
 static dpool_table g_tpb, g_spb;
 static pthread_mutex_t g_dpool_mu = PTHREAD_MUTEX_INITIALIZER;
 static NVNboolean dpool_init(dpool_t *pool, const pool_t *storage, ptrdiff_t off, int n, int tex) {
-    const int limit = (1 << 20) - 1;   // Keep the all-ones texture ID outside the host table.
-    if (n <= 0 || n > limit) return 0;
+    // Write an empty pool up front: guest storage is not zeroed, so any refusal path must not leave a stale host base behind
+    // (Pokémon FireRed ignored a refused pool and its first registration ID 256 became ID 0x684b6909, growing g_treg past 100 GB).
+    *pool = (dpool_t){storage, off, 0, tex ? 0 : ~0};
+    // Keep the all-ones texture ID (0xfffff) outside multi-pool ranges because bound_handle clamps overflow to 0xfffff.
+    // A single texture pool at base 0 cannot overflow 20 bits, so it accepts the full 2^20 entries that MAX_TEXTURE_POOL_SIZE (0x24) reports.
+    const int limit = (1 << 20) - 1, max_n = tex ? (1 << 20) : limit;
+    if (n <= 0 || n > max_n) {
+        LOG("[RED] %s pool of %d entries refused", tex ? "texture" : "sampler", n);
+        return 0;
+    }
     int size = (n + 255) & ~255;
     dpool_table *t = tex ? &g_tpb : &g_spb;
     pthread_mutex_lock(&g_dpool_mu);
     size_t i = 0;
-    while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size)) i++;
+    while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size ||
+                            (t->ranges[i].base && n > limit - t->ranges[i].base))) i++;
     if (i == t->count) {
-        if (n > limit - t->next) {
+        const int max_host = (tex && !t->next) ? (1 << 20) : limit;
+        if (n > max_host - t->next) {
             pthread_mutex_unlock(&g_dpool_mu);
             LOG("[RED] %s descriptor table has no range for %d entries", tex ? "texture" : "sampler", n);
             return 0;
@@ -409,6 +419,17 @@ int nvn_dpool_base(const void *pool, int tex) {   // bound pools at replay, and 
     int base = pool ? ((const dpool_t *)pool)->base : 0;
     return tex ? (base >= 0 ? base : 0) : (base < 0 ? ~base : 0);
 }
+static int dpool_slot(const void *pool, int id, int tex) {
+    const dpool_t *p = (const dpool_t *)pool;
+    if (!p || !p->n || id < 0 || id >= p->n) {
+        static _Atomic int once[2];
+        if (!atomic_fetch_add(&once[tex != 0], 1))
+            LOG("[RED] %s ID %d registered into %s (pool size %d): dropped",
+                tex ? "texture" : "sampler", id, !p || !p->n ? "a refused pool" : "an out-of-range slot", p ? p->n : 0);
+        return -1;
+    }
+    return nvn_dpool_base(p, tex) + id;
+}
 static void dpool_finalize(dpool_t *pool, int tex) {
     if (!pool->n) return;
     int b = nvn_dpool_base(pool, tex);
@@ -428,20 +449,28 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize((dpool_t *)tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_tex(nvn_dpool_base(tp, 1) + id, (const tex_t *)t, (const view_t *)v);
+    int slot = dpool_slot(tp, id, 1);
+    if (slot >= 0) mtl_reg_tex(slot, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_image(nvn_dpool_base(tp, 1) + id, (const tex_t *)t, (const view_t *)v);
+    int slot = dpool_slot(tp, id, 1);
+    if (slot >= 0) mtl_reg_image(slot, (const tex_t *)t, (const view_t *)v);
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     return dpool_init((dpool_t *)sp, (const pool_t *)p, off, n, 0);
 }
 NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize((dpool_t *)sp, 0); }
-NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { mtl_reg_samp(nvn_dpool_base(sp, 0) + id, &((const samp_t *)s)->p); }
+NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) {
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_t *)s)->p);
+}
 // straight from a builder, without a sampler object (FINAL FANTASY TACTICS - The Ivalice Chronicles registers its samplers this way)
-NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { mtl_reg_samp(nvn_dpool_base(sp, 0) + id, &((const samp_builder_t *)b)->p); }
+NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) {
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_builder_t *)b)->p);
+}
 // Unreal Engine reads a descriptor pool's size back at device setup (Octopath Traveler 0)
 NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
 NVN(nvnTexturePoolGetMemoryOffset, ptrdiff_t, const NVNtexturePool *tp) { return (ptrdiff_t)((const dpool_t *)tp)->off; }

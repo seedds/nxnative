@@ -221,6 +221,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `check_t_descriptor_pools` initializes 20 pools of each kind, registers beyond the former limit, then checks that a reused range starts empty.
 - **Found on:** [Wargroove](../../dm/games/01000F0002BB6000/README.md#mac-checks).
 
+### A texture pool of the device's maximum size
+
+- **Symptom:** black window and silence from the start, no frame presented, and the host's memory growing past 100 GB. The main thread spends its time in `__bzero` under `mtl_reg_tex` (the `realloc_or_die` / `memset` growth of `g_treg`). FireRed's first texture registration arrived as ID `0x684b6909`.
+- **Cause:** `dpool_init` accepted at most `2^20 - 1` entries, but `nvnDeviceGetInteger` reports `2^20` as `MAX_TEXTURE_POOL_SIZE` (item `0x24`). Pokémon FireRed creates its only texture pool with that size in unzeroed storage and ignores the return value. Because a refused pool was not written, `nvn_dpool_base` read garbage from the game's storage and added it to ID 256 (from the game's free list at `main+0x624f4`).
+- **Fix:** `dpool_init` writes an empty pool (`n = 0`, base `0`) up front so no refusal path (invalid size or full table) can leave guest bytes behind, and accepts a full `2^20`-entry texture pool at base `0` truthfully while keeping `0xfffff` outside multi-pool ranges (`base > 0`) so `bound_handle`'s 20-bit clamp cannot alias a live slot. All four descriptor registration entry points (`RegisterTexture`, `RegisterImage`, `RegisterSampler`, `RegisterSamplerBuilder`) validate `0 <= id < pool->n` through `dpool_slot` and drop refused or out-of-range registrations with one red line.
+- **Check:** `make -C dm/gfx/tests GAME=0100554023408000 check_t_descriptor_pools` (`full_size_pool`: a `2^20` texture pool in garbage-filled storage initializes at base `0` with `GetSize == 2^20`, resolves and clears slot `0xfffff`, refuses a second pool with zeroed storage, keeps `0xfffff` out of non-zero-base multi-pool allocations and reuse, and drops refused/out-of-range texture, image and sampler registrations). Reported and reproduced on Pokémon FireRed in [PR #3703](https://github.com/seedds/nxnative/pull/3703).
+- **Found on:** [Pokémon FireRed Version](../../dm/games/0100554023408000/README.md), after `8f33ecac`.
+
 ### The sparse tile layout of a texture
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnTextureBuilderGetSparseTileLayout`, then an out-of-memory abort in Unreal's allocator (`Failed to allocate 1879113728 bytes from Standard Allocator`, on `DM_DBG=1`).

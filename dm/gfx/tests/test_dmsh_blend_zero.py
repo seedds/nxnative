@@ -314,7 +314,7 @@ def rop_values():   # t_rop_round.m's colours by column: half steps of each widt
     v += [f32((round(i * 1022 / 59) + 0.5) / 1023) for i in range(60)]
     v += [f32((k + 0.5) / 3) for k in range(3)]
     v += [0.0, 1.0, -0.5, 1.5, float('nan'), float('inf'), -float('inf'), 0.5, f32(1 / 3), f32(66 / 255), f32(67 / 255), f32(66.5 / 255), 1e-30]
-    v += [f32(3.0517578125e-05), f32_bits(0x387ff000), f32_bits(0x33400000), 70000.0, -70000.0]
+    v += [f32(3.0517578125e-05), f32_bits(0x387ff000), f32_bits(0x33400000), 500000.0, -500000.0]
     assert len(v) == 256
     return v
 
@@ -336,15 +336,23 @@ fragment main0_out main0(float4 gl_FragCoord [[position]])
 '''
 
 
-def rop_fixture(out):
+def rop_fixture(out, nearest=False):
     out = Path(out); out.mkdir(parents=True, exist_ok=True)
     bits = [struct.unpack('<I', struct.pack('<f', v))[0] for v in rop_values()]
     src, n = blend_zero(ROP_SHADER % ', '.join(f'0x{b:08x}u' for b in bits))
     if n != 1: raise SystemExit('the replay shader took no guard')
     (out / 'rop.metal').write_text(src + VERTEX)
     (out / 'rop.bin').write_bytes(struct.pack('<256I', *bits))
+    if nearest:
+        # Reproduce a nearest-rounding device on a Mac whose native ROP truncates.
+        # Change the texture write only: explicit float -> half conversions retain their own rule.
+        subprocess.run([*dmsh_chain.MAC_METAL, '-ftexture-write-rounding-mode=rte',
+                        str(out / 'rop.metal'), '-o', str(out / 'rop-rte.air')], check=True)
+        subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', str(out / 'rop-rte.air'),
+                        '-o', str(out / 'rop-rte.metallib')], check=True)
 
 if __name__ == '__main__':
     if len(sys.argv) == 3 and sys.argv[1] == '--fixture': fixture(sys.argv[2])
     elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-rop': rop_fixture(sys.argv[2])
+    elif len(sys.argv) == 3 and sys.argv[1] == '--fixture-rop-rte': rop_fixture(sys.argv[2], nearest=True)
     else: unittest.main()

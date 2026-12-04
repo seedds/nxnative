@@ -5,7 +5,8 @@
 // overflow to +-65504) via hardware when rop_f16_probe detects RTZ or via dm_rop (DMSH_ROUND_F16) when not (or under DM_NVN_ROP_F16=1). The ADD row, and every row with
 // DM_NVN_ROP_ROUND=0, show Apple's conversion as it is: the exact product rounded to nearest for normalized targets (Sonic Frontiers' flags 66.5 / 255: 66 against 67) and the GPU's own
 // half conversion for RGBA16F. rop_word's cases and FN_OFF_BLEND specialization are checked on the state alone. A merged pass's draw (output 0 drawn to attachment 1) is drawn and read
-// back too, with the words bz_bind bound.
+// back too, with the words bz_bind bound. R16F / RG16F are read back as well. DM_TEST_ROP_RTE=1 loads the fixture compiled with explicit nearest-even texture writes, so a Mac
+// with a native truncating ROP still exercises the iPhone's finite-overflow failure (500000 -> Inf without the guard, 65504 with it). This changes no production compiler flag.
 // make GAME=<id> check_t_rop_round (./t_rop_round <dir>)
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
@@ -33,6 +34,8 @@ static const struct { int nvn; MTLPixelFormat mtl; unsigned bpp; uint32_t cls; }
     {NVN_FORMAT_RGBA16, MTLPixelFormatRGBA16Unorm, 8, DMSH_ROUND_16},
     {NVN_FORMAT_RGB10A2, MTLPixelFormatRGB10A2Unorm, 4, DMSH_ROUND_10_2},
     {NVN_FORMAT_RGBA16F, MTLPixelFormatRGBA16Float, 8, DMSH_ROUND_F16},
+    {NVN_FORMAT_R16F, MTLPixelFormatR16Float, 2, DMSH_ROUND_F16},
+    {NVN_FORMAT_RG16F, MTLPixelFormatRG16Float, 4, DMSH_ROUND_F16},
 };
 enum { NFMT = sizeof fmts / sizeof *fmts };
 static void stored(int f, const uint8_t *px, unsigned out[4], unsigned sc[4]) {
@@ -92,13 +95,15 @@ int main(int argc, char **argv) { @autoreleasepool {
     setenv("DM_MSL_DIR", argv[1], 1);
     mtl_init(); g_msl_dir = @(argv[1]);
     int on = rop_on(), f16 = rop_f16_need();
+    int nearest = getenv("DM_TEST_ROP_RTE") && !strcmp(getenv("DM_TEST_ROP_RTE"), "1");
     uint32_t f16_cls = f16 ? DMSH_ROUND_F16 : 0u;
     NSError *error = nil; NSString *source = [NSString stringWithContentsOfFile:[g_msl_dir stringByAppendingString:@"/rop.metal"] encoding:NSUTF8StringEncoding error:&error];
     if (!source) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
     NSData *vals = [NSData dataWithContentsOfFile:[g_msl_dir stringByAppendingString:@"/rop.bin"]];
     if (vals.length != W * 4) { fprintf(stderr, "rop.bin: %lu bytes\n", (unsigned long)vals.length); abort(); }
     const float *v = vals.bytes;
-    id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&error];
+    id<MTLLibrary> lib = nearest ? [g_dev newLibraryWithURL:[NSURL fileURLWithPath:[g_msl_dir stringByAppendingPathComponent:@"rop-rte.metallib"]] error:&error]
+                                : [g_dev newLibraryWithSource:source options:nil error:&error];
     if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
     NvProg *pr = [NvProg new];
     pr->sh[0] = [NvShader new]; pr->sh[0]->fn = [lib newFunctionWithName:@"vertex_main"]; pr->sh[0]->stage = 0; snprintf(pr->sh[0]->key, sizeof pr->sh[0]->key, "vrop_b");
@@ -143,17 +148,17 @@ int main(int argc, char **argv) { @autoreleasepool {
         int differ = 0, flags_seen = 0, f16_edge_seen = 0;
         for (int r = 0; r < NROWS; r++) for (int x = 0; x < W; x++) {
             if (fmts[f].cls == DMSH_ROUND_F16) {   // NVIDIA's RTZ where guarded (or on RTZ hardware); the GPU's own otherwise
-                uint16_t h[4]; memcpy(h, (const uint8_t *)pixels[f].contents + (r * W + x) * fmts[f].bpp, 8);
+                uint16_t h[4] = {0}; memcpy(h, (const uint8_t *)pixels[f].contents + (r * W + x) * fmts[f].bpp, fmts[f].bpp);
                 uint16_t z = half_rtz(v[x]), n = half_rtne(v[x]);
                 if (r == 0) differ += z != n;
                 if (rows[r].on && rows[r].eq == MAX && !(v[x] > 0.f)) z = n = 0;   // MAX over the clear's 0 keeps 0 for a negative, -Inf or NaN colour
-                int must_rtz = (on && f16 && rows[r].rounds) || g_rop_f16_hw_rtz;
-                for (int c = 0; c < 4; c++) {
-                    int ok = must_rtz ? h[c] == z : (h[c] == z || h[c] == n);
-                    if (!ok) fprintf(stderr, "RGBA16F row %d x %d (%.9g) channel %d: got %#x, want %#x (toward zero) or %#x (nearest)\n", r, x, v[x], c, h[c], z, n);
+                int must_rtz = (on && f16 && rows[r].rounds) || (!nearest && g_rop_f16_hw_rtz);
+                for (int c = 0; c < fmts[f].bpp / 2; c++) {
+                    int ok = must_rtz ? h[c] == z : nearest ? h[c] == n : (h[c] == z || h[c] == n);
+                    if (!ok) fprintf(stderr, "F16 format %lu row %d x %d (%.9g) channel %d: got %#x, want %#x (toward zero) or %#x (nearest)\n", (unsigned long)fmts[f].mtl, r, x, v[x], c, h[c], z, n);
                     CHECK(ok);
                 }
-                if (r == 0 && (v[x] == 70000.0f || v[x] == -70000.0f || v[x] == 3.0517578125e-05f)) f16_edge_seen++;
+                if (r == 0 && (v[x] == 500000.0f || v[x] == -500000.0f || v[x] == 3.0517578125e-05f)) f16_edge_seen++;
                 continue;
             }
             unsigned got[4], sc[4]; stored(f, (const uint8_t *)pixels[f].contents + (r * W + x) * fmts[f].bpp, got, sc);
@@ -224,6 +229,6 @@ int main(int argc, char **argv) { @autoreleasepool {
         }
     }
     mtl_pool_del(commands); mtl_drain(); free(commands);
-    printf("normalized colour rounding replay (%s): %d checks, %d failed\n", on ? "NVIDIA's rule" : "DM_NVN_ROP_ROUND=0, Apple's conversion", checks, failed);
+    printf("colour rounding replay (%s, texture writes %s): %d checks, %d failed\n", on ? "NVIDIA's rule" : "DM_NVN_ROP_ROUND=0, Apple's conversion", nearest ? "nearest even" : "native", checks, failed);
     return failed != 0;
 } }

@@ -996,6 +996,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Found on:** Deathsmiles II's `NvnVideoRenderer`, reported by hada0127 in [issue #593](https://github.com/seedds/nxnative/issues/593#issuecomment-6628114255). Its movie device keeps the default lower-left origin while submitting to the game's upper-left device queue.
 - **Open:** Deathsmiles has no repository profile; its current-build movie and iOS confirmation remain open. The issue's separate idle VideoToolbox session failure and the remaining game bring-up are not resolved by this change.
 
+### Steam overlay on a Metal 4 present
+
+- **Symptom:** on macOS, Steam's overlay library loads into a game but Shift+Tab draws no overlay. Steam's overlay log repeatedly says `The game hasn't rendered a frame from us in over 10 seconds`.
+- **Cause:** the installed Steam renderer hooks classic `MTLCommandBuffer` presentation. The Metal 4 path presents the drawable directly, so those hooks never see a frame. This is a compatibility workaround for Steam's presentation hook, not a change to the game's rendering.
+- **Fix:** on macOS, when Steam's `IsOverlayEnabled` export is loaded, present through a classic command buffer. A shared event orders that queue after the Metal 4 work. Preserve the existing immediate versus minimum-duration choice and the presented handler. Without Steam, keep direct presentation. `DM_STEAM_OVERLAY_PRESENT=0` disables the workaround, and `1` forces it for diagnostics. iOS and the simulator keep their existing path.
+- **Found on:** [Super Mario Party Jamboree](../../dm/games/0100965017338000/README.md), base application v0 through NX2Apple's derived profile on an M4 Mac. The backported change displayed the Steam overlay and its Remote Play Together panel over the running opening movie. Guest invitation, controller mapping and streamed audio remain unverified by this rendering test. Steam must still launch or otherwise load its overlay into the app.
+
 ### Window origin belongs to the presented frame
 
 - **Symptom:** the startup movie displays upright, then the entire title screen and menu are vertically flipped after another NVN device initializes.

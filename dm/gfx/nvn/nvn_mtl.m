@@ -28876,6 +28876,32 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         pres_seen(pn, tt);
     }];
     // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
+#if TARGET_OS_OSX
+    // Compatibility with Steam: its overlay hooks MTLCommandBuffer presentation,
+    // not Metal 4's direct drawable presentation. Order its overlay work after
+    // the Metal 4 rendering with a shared event; keep the normal path unchanged.
+    static int steam_present = -1;
+    static id<MTLCommandQueue> steam_queue;
+    static id<MTLSharedEvent> steam_event;
+    if (steam_present < 0) {
+        const char *enabled = getenv("DM_STEAM_OVERLAY_PRESENT");
+        steam_present = enabled ? atoi(enabled) != 0 : dlsym(RTLD_DEFAULT, "IsOverlayEnabled") != NULL;
+        if (steam_present) {
+            steam_queue = [g_dev newCommandQueue];
+            steam_event = [g_dev newSharedEvent];
+            if (!steam_queue || !steam_event) MDIE("cannot create Steam overlay presentation queue");
+            MLOG("Steam overlay: presenting through a classic Metal command buffer");
+        }
+    }
+    if (steam_present) {
+        [q signalEvent:steam_event value:ticket];
+        id<MTLCommandBuffer> steam_cb = [steam_queue commandBuffer];
+        [steam_cb encodeWaitForEvent:steam_event value:ticket];
+        if (target_ts <= 0 && period > 0) [steam_cb presentDrawable:dr afterMinimumDuration:period];
+        else [steam_cb presentDrawable:dr];
+        [steam_cb commit];
+    } else
+#endif
     if (target_ts > 0) [dr present];
     else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
 #endif

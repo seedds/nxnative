@@ -463,6 +463,7 @@ DM_SPIN_LIST	diagnostic	`=1` makes `patch_nso.py` print every guest poll loop it
 DM_SPIN_POLL	switch	`=<µs>`: how long a spin-gate wait polls before it sleeps with the yield back-off (default 2000; `0` yields on every pass)
 DM_SPLIT_REGISTERED_MAP	path	Registered `shader_map.tsv` used by the splitter to keep a known source label when the same shader is found in several places
 DM_STALL_LOG	diagnostic	`=<s>`: when no frame is presented for that long while the app is focused and not host-paused (default 10; `0` off), logs a red line and dumps guest/host thread stacks and graphics wait state without exiting
+DM_STEAM_OVERLAY_PRESENT	diagnostic	macOS Steam overlay presentation: unset detects the loaded Steam renderer, `0` keeps direct Metal 4 presentation, `1` forces a classic command buffer ordered after rendering by a shared event
 DM_STICK_MOTION	player	`1` starts with Right Stick Motion enabled: player 1 uses the right stick to turn the virtual six-axis sensor. Off by default; toggle it during play from the Mac Controls menu.
 DM_SVC	diagnostic	`=1` logs memory SVCs (`SetHeapSize`, `MapMemory`, `Map`/`UnmapPhysicalMemory`) with their addresses and sizes
 DM_SW2	player	`=1` turns on Switch 2 controllers over Bluetooth LE (Joy-Con 2, Pro Controller 2): the settings window's Switch 2 controllers. Off, no Bluetooth client is created and macOS asks nothing. The host also stays off when the app's Info.plist has no NSBluetoothAlwaysUsageDescription, without which macOS ends the process at the first Bluetooth scan

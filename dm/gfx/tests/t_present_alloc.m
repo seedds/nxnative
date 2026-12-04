@@ -1,6 +1,7 @@
 // Display-link presents with the GPU held back: a present must not reset a command allocator whose own present has not run yet. Real Metal 4 queue and offscreen
 // drawables; the link's callback is called by hand (no window, no game files). Two cases: a dropped frame (two presents in flight) and one frame per tick (three in flight).
 #include "../nvn/nvn_mtl.m"
+#include <objc/runtime.h>
 @interface FakeLinkUpdate : NSObject
 @property id<CAMetalDrawable> drawable;
 @property CFTimeInterval targetPresentationTimestamp;
@@ -14,6 +15,26 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
+// Observe the same command-buffer selectors Steam hooks. The direct Metal 4
+// path must not reach them; the compatibility path must. Forward to Metal so
+// the allocator and pixel checks still exercise actual GPU presentation.
+static _Atomic unsigned classic_presents;
+static void (*original_present)(id, SEL, id<MTLDrawable>);
+static void (*original_timed_present)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+static void count_present(id self, SEL cmd, id<MTLDrawable> dr) {
+    atomic_fetch_add(&classic_presents, 1); original_present(self, cmd, dr);
+}
+static void count_timed_present(id self, SEL cmd, id<MTLDrawable> dr, CFTimeInterval seconds) {
+    atomic_fetch_add(&classic_presents, 1); original_timed_present(self, cmd, dr, seconds);
+}
+static void observe_classic_presents(void) {
+    Class cls = [[g_q commandBuffer] class];
+    Method plain = class_getInstanceMethod(cls, @selector(presentDrawable:));
+    Method timed = class_getInstanceMethod(cls, @selector(presentDrawable:afterMinimumDuration:));
+    assert(plain && timed);
+    original_present = (void *)method_setImplementation(plain, (IMP)count_present);
+    original_timed_present = (void *)method_setImplementation(timed, (IMP)count_timed_present);
+}
 static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static tex_t source(unsigned serial, uint8_t left, uint8_t right) {   // 8x8 grey, the left four columns one value and the right four another
@@ -77,6 +98,7 @@ int main(void) { @autoreleasepool {
     alarm(30); setbuf(stdout, NULL);
     setenv("DM_PRESENT_HZ", "0", 1);
     mtl_init();
+    observe_classic_presents();
     g_test_layer = offscreen_layer(); g_layers = [NSMutableArray new];
     mtl_present_layer(8, 8);   // a layer of the drawables' shape, so the picture fills them: left to the default, the display's 16:9, it has bars in a square drawable (present_shape)
     // Display-link mode without a link thread: link_sync sees a started link that is not there yet, the present thread leaves the queue to the callback
@@ -111,5 +133,7 @@ int main(void) { @autoreleasepool {
     CHECK("no frame dropped after ticket 2", g_link_dropped == 1);
     bad = bad_pixels(fifth.texture, 50, 150); printf("ticket 5 drawable: %d of 64 pixels wrong\n", bad);
     CHECK("ticket 5 shows its own picture", bad == 0);
+    const char *steam = getenv("DM_STEAM_OVERLAY_PRESENT");
+    if (steam) CHECK("classic present hooks match the selected mode", (atomic_load(&classic_presents) > 0) == (atoi(steam) != 0));
     printf("present allocators: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

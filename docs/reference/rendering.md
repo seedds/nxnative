@@ -3097,7 +3097,23 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Cause:** `profile_guess.py` turned `gl_capture` off whenever `main` contained any embedded GLSL string (`gl_src > 0`) or the RomFS contained any `.glsl` filename by extension alone, and `build_ipa_from_nsp.py` did not fall back to capture when offline `.glsl` files failed to translate standalone or when a profile provided `gl_capture.tsv`.
 - **Fix:** `profile_guess.py` only suppresses `gl_capture` when standalone RomFS shader files are present (ignoring `gl_src` alone and requiring `.glsl` files to define `void main()`), and `build_ipa_from_nsp.py` honors `gl_capture.tsv` and falls back to Mac `DM_GL_CAPTURE` when offline translation yields only `main`'s embedded shaders or fails with no translated RomFS shaders.
 - **Check:** `test_profile_guess.py`, `test_gl_shaders.py`, and `test_nsp_incremental.py`.
-- **Found on:** Darkest Dungeon Complete (`01008F1008DA6000`, [issue #3021](https://github.com/seedds/nxnative/issues/3021)).
+- **Found on:** Darkest Dungeon Complete (`01008F1008DA6000`, [issue #3021](https://github.com/seedds/nxnative/issues/3021)) and [Yoku's Island Express](../../dm/games/010002D00632E000/README.md#build-and-boot), which rewrites the version of its packaged GLSL before submitting it.
+
+### GLSL uniform blocks with explicit bindings
+
+- **Symptom:** OpenGL draws are submitted and the menu labels appear, but the title art and level render black.
+- **Cause:** `glLinkProgram` initialized every named uniform block's binding to zero. Shaders with an explicit `layout(binding=1)` read the data bound for a different block at point zero.
+- **Fix:** `gl_shaders.py` records the explicitly declared GLSL binding in the shader table separately from the Metal argument ID. `glLinkProgram` applies it across the linked stages. An unqualified block starts at zero, and `glUniformBlockBinding` can change the binding after link. [OpenGL 4.6 GLSL specification](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.60.html)
+- **Check:** The GL translation and host tests check declaration, link, override and relink. The Metal fixture reads the declared binding in a draw.
+- **Found on:** [Yoku's Island Express](../../dm/games/010002D00632E000/README.md#found-on-this-game), where `GlobalBuffer` uses point zero and `CUniformStruct` uses point one. The title art and island appeared after the binding fix.
+
+### OpenGL shader clip-distance enables
+
+- **Symptom:** The log reports `glEnable(0x3000) not implemented` for a vertex shader that writes `gl_ClipDistance`.
+- **Cause:** GL enables each shader-written plane per context, and Metal clips against each distance the vertex shader exports. The GL host discarded the enable state.
+- **Fix:** Track each plane's enable state and pass the mask to translated vertex shaders with clip distances. Before returning to Metal the shader gives disabled planes a positive distance, preserving clipping on enabled planes. GL shader table ABI 5 identifies the extra vertex buffer argument. [OpenGL primitive clipping](https://registry.khronos.org/OpenGL/specs/gl/glspec43.core.pdf#page=403) and [Metal vertex outputs](https://developer.apple.com/metal/Metal-Shading-Language-Specification.pdf#page=143)
+- **Check:** The Metal fixture draws the same triangle with its negative clip distance disabled and enabled, and reads back the resulting pixels.
+- **Found on:** [Yoku's Island Express](../../dm/games/010002D00632E000/README.md#found-on-this-game), which enables planes zero through three.
 
 ### An EGL game also links a Vulkan loader
 

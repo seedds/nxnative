@@ -4,9 +4,10 @@ on:
   workflow_dispatch:
     inputs:
       dropbox_url:
-        description: "Dropbox shared link to .zip, .xci, .nsp, .nsz, .xcz or .nup"
+        description: "Jump Force Dropbox folder link (contains Base NSP + Update NSP)"
         required: true
         type: string
+        default: "https://www.dropbox.com/scl/fo/1lbd8yphfogs3p1hm6c6a/AAVSkU_13MF4VB5FaQ1y7RQ?rlkey=rfq4pvdu5i073yzd53xfv7ldp&st=xg2ckzi6&dl=0"
       app_name:
         description: "Optional iOS app display name"
         required: false
@@ -139,7 +140,39 @@ jobs:
 
             mkdir -p "$GAME_DIR/unpacked"
             ditto -x -k "$DOWNLOAD" "$GAME_DIR/unpacked"
-            INPUT_PATH="$GAME_DIR/unpacked"
+
+            # A Dropbox shared-folder download is a ZIP and usually contains
+            # one enclosing folder. The packer expects NSP/XCI files directly
+            # inside its input directory, so resolve that directory safely.
+            INPUT_PATH="$(python3 - "$GAME_DIR/unpacked" <<'PY'
+          import sys
+          from pathlib import Path
+
+          root = Path(sys.argv[1])
+          suffixes = {".nsp", ".xci", ".nsz", ".xcz"}
+          files = sorted(
+              p for p in root.rglob("*")
+              if p.is_file() and p.suffix.lower() in suffixes
+              and not p.name.startswith("._")
+          )
+          if not files:
+              raise SystemExit("No NSP/XCI/NSZ/XCZ packages found in the Dropbox folder ZIP")
+
+          parents = {p.parent for p in files}
+          if len(parents) != 1:
+              raise SystemExit(
+                  "Game packages are spread across multiple directories; "
+                  "place the Base and Update packages together in one folder"
+              )
+
+          for package in files:
+              print(f"Found game package: {package.name}", file=sys.stderr)
+          print(next(iter(parents)))
+          PY
+          )"
+            test -d "$INPUT_PATH"
+            test -n "$(find "$INPUT_PATH" -maxdepth 1 -type f \\( -iname '*.nsp' -o -iname '*.xci' -o -iname '*.nsz' -o -iname '*.xcz' \\) -print -quit)"
+            echo "Resolved game package directory: $INPUT_PATH"
           else
             case "$EXT" in
               .xci|.nsp|.nsz|.xcz)

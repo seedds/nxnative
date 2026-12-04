@@ -151,7 +151,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 ops.Add(operation);
             }
 
-            output[0] = new FunctionCode(ops.ToArray());
+            output[0] = new FunctionCode(ops.ToArray(), Math.Max(a[0].ShadowRegisters, b[0].ShadowRegisters));
 
             for (int i = 1; i < a.Length; i++)
             {
@@ -292,11 +292,11 @@ namespace Ryujinx.Graphics.Shader.Translation
             {
                 // Typed current-hit provenance needs every successor's original
                 // SSA graph. No per-function optimizer runs before this proof.
-                foreach (ControlFlowGraph cfg in cfgs)
+                for (int i = 0; i < cfgs.Length; i++)
                 {
-                    Dominance.FindDominators(cfg);
-                    Dominance.FindDominanceFrontiers(cfg.Blocks);
-                    Ssa.Rename(cfg.Blocks);
+                    Dominance.FindDominators(cfgs[i]);
+                    Dominance.FindDominanceFrontiers(cfgs[i].Blocks);
+                    Ssa.Rename(cfgs[i].Blocks, functions[i].ShadowRegisters);
                 }
                 var nativeFunctions = Enumerable.Range(1, cfgs.Length - 1).ToDictionary(i => i,
                     i => new RayTracingHitContext.FunctionCfg(i, cfgs[i].Blocks));
@@ -342,7 +342,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                         RegisterUsage.FixupCalls(cfg.Blocks, frus);
                         Dominance.FindDominators(cfg);
                         Dominance.FindDominanceFrontiers(cfg.Blocks);
-                        Ssa.Rename(cfg.Blocks);
+                        Ssa.Rename(cfg.Blocks, functions[i].ShadowRegisters);
                     }
 
                     TransformContext context = new(

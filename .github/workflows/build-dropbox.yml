@@ -106,7 +106,7 @@ jobs:
           if [ -n "${APP_NAME:-}" ]; then ARGS+=(--app-name "$APP_NAME"); fi
           if [ -f "$RUNNER_TEMP/prod.keys" ]; then ARGS+=(--keys "$RUNNER_TEMP/prod.keys"); fi
           set -o pipefail
-          python3 scripts/build_ipa_from_nsp.py "${ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/debug/build.log"
+          "$RUNNER_TEMP/nxnative-venv/bin/python" scripts/build_ipa_from_nsp.py "${ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/debug/build.log"
 
       - name: Collect RomFS and build diagnostics
         if: always()
@@ -145,6 +145,6 @@ jobs:
           ditto "$RUNNER_TEMP/debug" "$RUNNER_TEMP/dropbox-upload/Debug"
           find "$RUNNER_TEMP/nxnative-work" -type f -name 'RomFS.img' -exec cp -n {} "$RUNNER_TEMP/dropbox-upload/" \;
           export RCLONE_CONFIG_NX_TYPE=dropbox
-          export RCLONE_CONFIG_NX_TOKEN="$DROPBOX_TOKEN"
+          export RCLONE_CONFIG_NX_TOKEN="$(python3 -c 'import json,os; print(json.dumps({"access_token":os.environ["DROPBOX_TOKEN"],"token_type":"bearer"}))')"
           rclone copy "$RUNNER_TEMP/dropbox-upload" "nx:/NXNative/Builds/${GITHUB_RUN_NUMBER}" --progress --transfers 2 --checkers 4
           echo "Dropbox upload complete: /NXNative/Builds/${GITHUB_RUN_NUMBER}"

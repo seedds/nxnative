@@ -592,7 +592,11 @@ static void res_remove(id<MTLAllocation> r) { @autoreleasepool {
 // added (resource_vis). Heaps idle for RH_IDLE_NS, and the oldest past
 // RH_CAP bytes waiting, leave the residency set when a submission begins (rh_trim). DM_NVN_RT_RECYCLE=0 makes each texture its own allocation and each family heap exact and freed
 // with its last texture, as before; ab alternates it with the DM_AB phases
-enum { RH_CAP = 256u << 20 }; static const uint64_t RH_IDLE_NS = 3000000000ull;
+// Small devices (Metal recommended working set under 6 GB: 8 GB iPhones, M1 iPads, 8 GB Macs) keep tighter idle GPU caches
+// and avoid hydrating whole-game archived community pipeline manifests into live RAM.
+static int small_working_set(uint64_t working_set) { return working_set && working_set < (6ull << 30); }
+enum { RH_CAP = 256u << 20, RH_CAP_SMALL = 64u << 20 }; static const uint64_t RH_IDLE_NS = 3000000000ull;
+static uint64_t rh_cap_bytes(uint64_t working_set) { return small_working_set(working_set) ? RH_CAP_SMALL : RH_CAP; }
 typedef struct { void *heap; uint64_t size, t; } rh_ent;   // heap: retained (CFBridgingRetain); t: when it began to wait
 static os_unfair_lock g_rh_lk = OS_UNFAIR_LOCK_INIT; static rh_ent *g_rh; static unsigned g_rh_n, g_rh_cap; static uint64_t g_rh_bytes;
 static _Atomic uint64_t g_rh_made, g_rh_reused, g_rh_trimmed;   // for the memory readout
@@ -784,12 +788,13 @@ static void tu_register(id<MTLTexture> t, uint64_t serial) {
 static uint64_t rh_trim_n(int all, unsigned *n_out) {
     if (!g_rh_n) { if (n_out) *n_out = 0; return 0; }
     uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC), bytes = 0; unsigned n = 0;
+    uint64_t cap = rh_cap_bytes(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
     for (;;) {
         void *drop[64]; unsigned nd = 0;
         os_unfair_lock_lock(&g_rh_lk);
         while (g_rh_n && nd < 64) {
             unsigned old = 0; for (unsigned i = 1; i < g_rh_n; i++) if (g_rh[i].t < g_rh[old].t) old = i;
-            if (!all && now - g_rh[old].t < RH_IDLE_NS && g_rh_bytes <= RH_CAP) break;
+            if (!all && now - g_rh[old].t < RH_IDLE_NS && g_rh_bytes <= cap) break;
             drop[nd++] = g_rh[old].heap; bytes += g_rh[old].size; g_rh_bytes -= g_rh[old].size; g_rh[old] = g_rh[--g_rh_n];
         }
         int more = all && g_rh_n;
@@ -4886,16 +4891,24 @@ static size_t up_slot_block_size(size_t demand) {
     return want;
 }
 
-// Idle trimming is opt-in. An explicit 0 still reports the cache for A/B runs.
+// Idle trimming defaults to 2000 ms on small working-set devices (< 6 GB: 8 GB Macs/iPhones, M1 iPads) and 0 elsewhere.
+// An explicit DM_NVN_UPLOAD_IDLE_MS overrides the default; an explicit 0 disables trimming while still reporting the cache for A/B runs.
+static uint64_t up_idle_default_ms(uint64_t working_set) { return small_working_set(working_set) ? 2000ull : 0ull; }
 static int g_up_idle_report;
 static uint64_t up_idle_period(void) {
     static int64_t ns = -1;
     if (ns < 0) {
         const char *e = getenv("DM_NVN_UPLOAD_IDLE_MS");
-        g_up_idle_report = e && *e;
-        char *end;
-        int64_t ms = g_up_idle_report ? strtoll(e, &end, 10) : 0;
-        ns = ms > 0 && ms <= INT64_MAX / 1000000 && !*end ? ms * 1000000 : 0;
+        if (e && *e) {
+            g_up_idle_report = 1;
+            char *end;
+            int64_t ms = strtoll(e, &end, 10);
+            ns = ms > 0 && ms <= INT64_MAX / 1000000 && !*end ? ms * 1000000 : 0;
+        } else {
+            uint64_t ms = up_idle_default_ms(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0);
+            g_up_idle_report = ms > 0;
+            ns = (int64_t)(ms * 1000000ull);
+        }
     }
     return (uint64_t)ns;
 }
@@ -13768,6 +13781,7 @@ static _Atomic uint64_t g_pb_built, g_pb_archived, g_pb_reused, g_pb_spec, g_pb_
 static _Atomic uint64_t g_pt_hit_n, g_pt_hit_ns, g_pt_miss_n, g_pt_miss_ns, g_pt_spec_ns, g_pt_comp_ns, g_pt_pred_n, g_pt_pred_ns, g_pp_done_n;   // bases compiled / taken from the archive / reused, specializations, MTLDevice builds
 typedef struct { const void *vf, *ff; uint32_t samples, a2c, rast, topo, amp, off; uint32_t va[31][3], vl[31][3]; } pbase_key;   // off: its functions without the border corrections (fn_off);   // what a base depends on: pso_desc's descriptor less the colour attachments
 static nvn_hmap g_pbase = {.klen = sizeof(pbase_key)};
+static nvn_hmap g_pbase_arch = {.klen = sizeof(pbase_key)};   // archived bases added during synchronous startup prepare (releasable on small working-set devices)
 // Bases the archives do not have. After the prepare step nothing adds to the open archives in a run (arch_adopt_prebuilt clears this map before the first frame when it opens
 // newly prebuilt files), so a miss holds for the rest of the process: a later call for the base skips the search
 // (a compile 0 one returns nil, a compiling one goes straight to the compiler), and g_pbase, looked at first, takes the base once it is built. Without it every draw of a pipeline
@@ -15058,6 +15072,7 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, i
         int vd = 0; for (int i = 0; i < 31 && !vd; i++) vd = bk.va[i][0] != 0;   // a vertex layout (MTLVertexFormatInvalid is 0)
         int from_run = 0; base = known ? nil : arch_lookup(b, vd, &from_run);
         uint64_t t1 = bp_now();
+        int from_arch = base != nil;
         if (base) { g_pb_archived++; g_pt_hit_n++; g_pt_hit_ns += t1 - t0; }
         job->found = base; dispatch_group_leave(job->looked);   // before the compaction's capture below, which compiles
         if (base && from_run && g_compact_enabled && atomic_load(&g_warm_running)) {
@@ -15079,7 +15094,14 @@ static id<MTLRenderPipelineState> pso_build_ex(MTLRenderPipelineDescriptor *d, i
         if (base || compile) g_pb_base_ns += bp_now() - t0;
         os_unfair_lock_lock(&g_pbase_lock);
         job->ps = base;
-        if (base) hm_put_id(&g_pbase, &bk, base);
+        if (base) {
+            hm_put_id(&g_pbase, &bk, base);
+            if (from_arch && !(from_run && g_compact_enabled) &&
+                atomic_load_explicit(&g_warm_running, memory_order_relaxed) &&
+                !atomic_load_explicit(&g_warm_bg, memory_order_relaxed) &&
+                small_working_set(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0))
+                nvn_hm_put(&g_pbase_arch, &bk, (void *)1);
+        }
         else if (!known) hm_put_id(&g_pbase_miss, &bk, NSNull.null);   // searched and not there, compiled or not
         hm_rel(nvn_hm_del(&g_pbase_pending, &bk)); dispatch_group_leave(job->done);
         os_unfair_lock_unlock(&g_pbase_lock);
@@ -15835,16 +15857,74 @@ static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock 
 @implementation WarmLoad @end
 static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
 static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
-static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0;
+static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0, g_warm_avail_next_ns;
 static _Atomic int g_warm_budget_active, g_warm_mp_level;
-static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS
+static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS or working-set headroom on macOS
+// On macOS there is no os_proc_available_memory() jetsam API and DISPATCH_SOURCE_TYPE_MEMORYPRESSURE often never fires
+// while SSD swap is available (#3689). Estimate remaining headroom as Metal's recommended working set (fallback 2/3 of RAM)
+// minus the larger of task phys_footprint and GPU allocated; returns 1 when over limit so warm_budget_exceeded() trips.
+static uint64_t warm_mac_avail_bytes(uint64_t limit, uint64_t footprint, uint64_t gpu_alloc) {
+    if (!limit) return 0;
+    uint64_t used = footprint > gpu_alloc ? footprint : gpu_alloc;
+    return limit > used ? limit - used : 1;
+}
 static uint64_t warm_avail_bytes(void) {
     if (g_warm_avail_fn) return g_warm_avail_fn();
 #if TARGET_OS_IPHONE
     return (uint64_t)os_proc_available_memory();
 #else
-    return 0;
+    uint64_t limit = g_dev ? (uint64_t)g_dev.recommendedMaxWorkingSetSize : 0;
+    if (!limit) {
+        uint64_t mem = 0; size_t sz = sizeof mem;
+        if (!sysctlbyname("hw.memsize", &mem, &sz, NULL, 0) && mem) limit = (mem / 3) * 2;
+    }
+    if (!limit) return 0;
+    task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
+    uint64_t fp = (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS) ? (uint64_t)vi.phys_footprint : 0;
+    uint64_t gpu = g_dev ? (uint64_t)g_dev.currentAllocatedSize : 0;
+    return warm_mac_avail_bytes(limit, fp, gpu);
 #endif
+}
+// On small working-set devices (< 6 GB: 8 GB Macs/iPhones, M1 iPads), skip hydrating whole-game community manifests
+// into live Metal memory when an indexed Metal 4 pipeline archive is already present on disk (g_arch_ix) and either
+// pso_user.tsv already tracks the player's active areas or the app bundles prewarm archives. Skipped community rows
+// stay on disk in the archive (~1 ms lookup, 0 compiles on first draw) and promote into pso_user.tsv when drawn.
+static int warm_skip_community(uint64_t working_set, int comp4, uint32_t arch_ix_n, int has_user, NSUInteger prewarm_files,
+                               int pre_tool, int compacting, int explicit_max, int explicit_manifest) {
+    if (pre_tool || compacting || explicit_max || explicit_manifest) return 0;
+    if (!small_working_set(working_set) || !comp4 || !arch_ix_n) return 0;
+    return has_user || prewarm_files > 0;
+}
+static NSArray<NSString *> *warm_filter_paths(NSArray<NSString *> *paths, NSString *user_path, int skip_community, int *skipped_out) {
+    if (skipped_out) *skipped_out = 0;
+    if (!skip_community || !paths.count) return paths;
+    NSMutableArray<NSString *> *kept = [NSMutableArray array];
+    int dropped = 0;
+    for (NSString *p in paths) {
+        if (user_path && [p isEqualToString:user_path]) [kept addObject:p];
+        else dropped = 1;
+    }
+    if (skipped_out) *skipped_out = dropped;
+    return dropped ? kept : paths;
+}
+// Release unspecialized base pipelines loaded from an on-disk archive during synchronous startup prepare:
+// the specialized render pipelines stay hot in g_pso, freshly compiled bases stay in g_pbase, and archived bases
+// re-read from the archive in ~1 ms if a new color-state variant ever needs them.
+static uint64_t pbase_trim_archived(void) {
+    uint64_t n = 0;
+    NSMutableArray *drop = [NSMutableArray array];
+    os_unfair_lock_lock(&g_pbase_lock);
+    for (uint32_t i = 0; i < g_pbase_arch.cap; i++) {
+        if (!g_pbase_arch.vals[i]) continue;
+        pbase_key bk;
+        memcpy(&bk, g_pbase_arch.keys + (size_t)i * sizeof bk, sizeof bk);
+        void *v = nvn_hm_del(&g_pbase, &bk);
+        if (v) { [drop addObject:CFBridgingRelease(v)]; n++; }
+    }
+    nvn_hm_clear(&g_pbase_arch, NULL);
+    os_unfair_lock_unlock(&g_pbase_lock);
+    @autoreleasepool { [drop removeAllObjects]; }
+    return n;
 }
 // Maximum manifest rows to prewarm upfront (0 = no row cap). Defaults to 0 on both macOS and iOS and for offline
 // prebuild (g_pre_tool). DM_PSO_WARM_MAX=<n> (> 0) caps upfront rows — exposed as the launcher's "Startup shader limit"
@@ -15890,6 +15970,7 @@ static void warm_budget_begin(int active) {
         }
     }
     atomic_store(&g_warm_avail_floor, floor);
+    atomic_store(&g_warm_avail_next_ns, 0);
 }
 static int warm_budget_exceeded(void) {
     if (atomic_load_explicit(&g_warm_budget_stop, memory_order_relaxed)) return 1;
@@ -15903,13 +15984,20 @@ static int warm_budget_exceeded(void) {
     }
     uint64_t floor = atomic_load_explicit(&g_warm_avail_floor, memory_order_relaxed);
     if (floor) {
-        uint64_t avail = warm_avail_bytes();
-        if (avail && avail < floor) {
-            int expected = 0;
-            if (atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 2))
-                MLOG("pipeline prewarm: stopping early at %llu MB memory headroom (floor %llu MB, %ld lines done)",
-                     (unsigned long long)(avail >> 20), (unsigned long long)(floor >> 20), (long)atomic_load(&g_warm_done));
-            return 1;
+        int sample = 1;
+        if (!g_warm_avail_fn) {
+            uint64_t now = bp_now(), next = atomic_load_explicit(&g_warm_avail_next_ns, memory_order_relaxed);
+            sample = now >= next && atomic_compare_exchange_strong(&g_warm_avail_next_ns, &next, now + 50000000ull);
+        }
+        if (sample) {
+            uint64_t avail = warm_avail_bytes();
+            if (avail && avail < floor) {
+                int expected = 0;
+                if (atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 2))
+                    MLOG("pipeline prewarm: stopping early at %llu MB memory headroom (floor %llu MB, %ld lines done)",
+                         (unsigned long long)(avail >> 20), (unsigned long long)(floor >> 20), (long)atomic_load(&g_warm_done));
+                return 1;
+            }
         }
     }
     return 0;
@@ -15919,6 +16007,8 @@ static void warm_load_begin(void) {
     atomic_store(&g_warm_done, 0);
     atomic_store(&g_warm_capped, 0); atomic_store(&g_warm_budget_stop, 0);
     atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_mp_level, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
+    atomic_store(&g_warm_avail_next_ns, 0);
+    os_unfair_lock_lock(&g_pbase_lock); nvn_hm_clear(&g_pbase_arch, NULL); os_unfair_lock_unlock(&g_pbase_lock);
 }
 // A prewarm list may name shaders of another version of the game: the bundled list of the version the profile was brought up on, packed with another version (the NSP script's
 // derived profile: Hollow Knight: Silksong's 1.0.30000 list named 16 shaders its base game 1.0.27776 does not have), or a device's pso_user.tsv kept across a game update.
@@ -16139,6 +16229,10 @@ static void warm_finish(void) {
     // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
     // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.
     g_warm_dict = nil; g_warm_loads = nil;
+    if (!g_pre_tool && !atomic_load(&g_warm_bg)) {
+        uint64_t trimmed_bases = pbase_trim_archived();
+        if (trimmed_bases) MLOG("pipeline prewarm: released %llu archived base pipelines after specialization (Metal's working set under 6 GB)", (unsigned long long)trimmed_bases);
+    }
     atomic_store(&g_warm_running, 0);
     arch_flush();   // the period of the recaptured bases (compaction finishes once it is written), after the prewarm stops recapturing them; recaptures still queued close it (arch_harvest)
     @autoreleasepool { pso_prebuild_bg(); }   // then, once, the bases every shader pair's hybrid draws need
@@ -16482,11 +16576,22 @@ static void warm_start(void) {
     pso4_init();   // the pipeline archive opens before the prewarm builds from it
     g_warm_t0 = bp_now();
     long cap = warm_max_lines();
+    int explicit_manifest = manifest_env && *manifest_env;
+    NSString *user_path = pso_user_path();
+    int has_user = user_path && [paths containsObject:user_path];
+    int skip_comm = warm_skip_community(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0, g_comp4 != nil, g_arch_ix.n,
+                                        has_user, g_prewarm_files, g_pre_tool, g_compact_enabled, cap > 0, explicit_manifest);
+    int skipped_community = 0;
+    paths = warm_filter_paths(paths, user_path, skip_comm, &skipped_community);
+    if (skipped_community)
+        MLOG("pipeline prewarm: skipping whole-game community manifest (%u archived bases on disk; Metal's working set under 6 GB); warming %s (DM_PSO_WARM_MAX>0 overrides)",
+             g_arch_ix.n, paths.count ? "pso_user.tsv only" : "on demand from archive");
     warm_budget_begin(!g_pre_tool);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
         long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
-        if (skipped || atomic_load(&g_warm_capped))
+        if (skipped_community) atomic_store(&g_warm_capped, 1);
+        if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         if (lines) warm_prepare(tasks, lines);
         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
@@ -16500,7 +16605,8 @@ static void warm_start(void) {
     atomic_store(&g_warm_bg, 1);
     dispatch_async(q, ^{ @autoreleasepool {
         long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
-        if (skipped || atomic_load(&g_warm_capped))
+        if (skipped_community) atomic_store(&g_warm_capped, 1);
+        if (skipped || (atomic_load(&g_warm_capped) && !skipped_community))
             MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         for (WarmTask *t in tasks) { if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
@@ -17305,7 +17411,6 @@ static uint64_t pkg_evict_idle(unsigned *n_out) { @autoreleasepool {
 // an area's copies leave once the game has left it (docs/reference/memory.md). On larger devices, the same 10 s sweep runs while OS memory pressure remains at or above mp_act_level()
 // (DISPATCH_SOURCE_TYPE_MEMORYPRESSURE notifies on state transitions, so textures that were still fresh during the initial load-time trim are evicted once they age past PKG_IDLE_DS
 // without flushing recycled render-target heaps). DM_NVN_TEX_EVICT_IDLE=0 / 1 forces the non-pressure sweep off / on; DM_NVN_MEM_PRESSURE=0 disables pressure trims and sweeps.
-static int small_working_set(uint64_t working_set) { return working_set && working_set < (6ull << 30); }
 static int g_sweep_on = -1;
 static void pkg_sweep(void) {
     if (g_sweep_on < 0) {

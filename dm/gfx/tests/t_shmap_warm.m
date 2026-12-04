@@ -368,6 +368,65 @@ int main(void) { @autoreleasepool {
     g_pre_tool = 0;
     g_warm_avail_fn = NULL;
 
+    // macOS working-set headroom helper, live macOS prewarm budget floor, small-working-set archived community skip, and archived g_pbase trim.
+    EXPECT_EQ("warm_mac_avail_bytes returns 0 when limit is 0", 0, (long long)warm_mac_avail_bytes(0, 100 << 20, 200 << 20));
+    EXPECT_EQ("warm_mac_avail_bytes uses max(footprint, gpu_alloc)", (long long)(3ull << 30), (long long)warm_mac_avail_bytes(5ull << 30, 1ull << 30, 2ull << 30));
+    EXPECT_EQ("warm_mac_avail_bytes uses footprint when larger than gpu_alloc", (long long)(2ull << 30), (long long)warm_mac_avail_bytes(5ull << 30, 3ull << 30, 1ull << 30));
+    EXPECT_EQ("warm_mac_avail_bytes clamps to 1 when over limit so budget trips", 1, (long long)warm_mac_avail_bytes(5ull << 30, 6ull << 30, 1ull << 30));
+    EXPECT_EQ("live macOS warm_avail_bytes reports non-zero headroom", 1, warm_avail_bytes() > 0);
+    warm_budget_begin(1);
+    EXPECT_EQ("live macOS warm_budget_begin sets non-zero headroom floor", 1, atomic_load(&g_warm_avail_floor) > 0);
+    warm_load_begin();
+
+    EXPECT_EQ("warm_skip_community triggers on <6 GiB with user list and indexed archive", 1,
+              warm_skip_community(5ull << 30, 1, 100, 1, 0, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community triggers on <6 GiB with bundled prewarm archive and no user list", 1,
+              warm_skip_community(5ull << 30, 1, 100, 0, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off on >=6 GiB working set", 0,
+              warm_skip_community(6ull << 30, 1, 100, 1, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off without Metal 4 or indexed archive", 0,
+              warm_skip_community(5ull << 30, 0, 100, 1, 2, 0, 0, 0, 0) || warm_skip_community(5ull << 30, 1, 0, 1, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off on cold device without user list or bundled prewarm", 0,
+              warm_skip_community(5ull << 30, 1, 100, 0, 0, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community respects pre_tool, compacting, explicit DM_PSO_WARM_MAX, and explicit DM_PSO_MANIFEST", 0,
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 1, 0, 0, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 1, 0, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 0, 1, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 0, 0, 1));
+    {
+        int skipped_comm = 0;
+        NSArray<NSString *> *both = @[user_tsv, [dir stringByAppendingPathComponent:@"pso_manifest.tsv"]];
+        NSArray<NSString *> *f1 = warm_filter_paths(both, user_tsv, 1, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths keeps only pso_user.tsv when skipping community manifests", 1,
+                  skipped_comm == 1 && f1.count == 1 && [f1[0] isEqualToString:user_tsv]);
+        NSArray<NSString *> *seed_only = @[[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]];
+        NSArray<NSString *> *f2 = warm_filter_paths(seed_only, user_tsv, 1, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths drops community manifest when no pso_user.tsv exists yet", 1,
+                  skipped_comm == 1 && f2.count == 0);
+        NSArray<NSString *> *f3 = warm_filter_paths(both, user_tsv, 0, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths leaves paths untouched when skip_community is 0", 1,
+                  skipped_comm == 0 && f3.count == 2);
+    }
+    {
+        pbase_key bk_arch = {0}, bk_comp = {0};
+        bk_arch.samples = 1; bk_comp.samples = 2;
+        NSObject *o_arch = [NSObject new], *o_comp = [NSObject new];
+        os_unfair_lock_lock(&g_pbase_lock);
+        hm_put_id(&g_pbase, &bk_arch, o_arch);
+        hm_put_id(&g_pbase, &bk_comp, o_comp);
+        nvn_hm_put(&g_pbase_arch, &bk_arch, (void *)1);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        uint64_t trimmed = pbase_trim_archived();
+        os_unfair_lock_lock(&g_pbase_lock);
+        int arch_gone = hm_get_id(&g_pbase, &bk_arch) == nil;
+        int comp_kept = hm_get_id(&g_pbase, &bk_comp) == o_comp;
+        uint32_t arch_left = g_pbase_arch.n;
+        hm_rel(nvn_hm_del(&g_pbase, &bk_comp));
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("pbase_trim_archived drops archived base and keeps freshly compiled base", 1,
+                  trimmed == 1 && arch_gone && comp_kept && arch_left == 0);
+    }
+
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
     unsetenv("DM_NVN_PREFETCH");
     setenv("DM_MSL_LIB_COPY", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);

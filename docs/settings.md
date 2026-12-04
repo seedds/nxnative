@@ -239,7 +239,7 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 
 ### Startup shader limit
 
-Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Choosing a limit (such as `6000`) prepares your device's own list (`pso_user.tsv`) first, stops early under OS memory pressure or low memory headroom, and promotes shaders built during play into your device's list for the next launch. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
+Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Even with **No limit**, live launches prepare your device's own list (`pso_user.tsv`) first, stop early under OS memory pressure or low iOS memory headroom, and promote skipped shaders built during play into your device's list for the next launch. Choosing a lower limit (such as `6000`) adds a fixed row cap on top of that guard. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
 
 - **When to change it:** set a limit (for example `6000`) on tighter-memory devices when a large community prewarm list makes startup slow or pushes the app into out-of-memory crashes.
 - **Cost:** lowering the limit shortens startup and uses less upfront memory, at the cost of compiling skipped shaders while playing (stutters until your device's list grows).

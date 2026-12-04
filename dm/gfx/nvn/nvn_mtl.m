@@ -15626,7 +15626,7 @@ static NSMutableDictionary *g_warm_dict; static os_unfair_lock g_warm_dict_lock 
 static NSMutableDictionary<NSString *, WarmLoad *> *g_warm_loads;
 static _Atomic long g_warm_done;   // lines done (the prepare screen's count)
 static _Atomic uint64_t g_warm_avail_floor, g_warm_mp0;
-static _Atomic int g_warm_budget_active;
+static _Atomic int g_warm_budget_active, g_warm_mp_level;
 static uint64_t (*g_warm_avail_fn)(void);   // test hook; NULL reads os_proc_available_memory() on iOS
 static uint64_t warm_avail_bytes(void) {
     if (g_warm_avail_fn) return g_warm_avail_fn();
@@ -15636,10 +15636,10 @@ static uint64_t warm_avail_bytes(void) {
     return 0;
 #endif
 }
-// Maximum manifest rows to prewarm upfront (0 = no limit). Defaults to 0 (no limit) on both macOS and iOS and for
-// offline prebuild (g_pre_tool). DM_PSO_WARM_MAX=<n> (> 0) caps upfront prewarm (prioritizing pso_user.tsv first) and
-// stops workers early on OS memory pressure or low headroom — exposed as the launcher's "Startup shader limit" setting
-// for tighter-memory devices (#3494, #3561, #3625).
+// Maximum manifest rows to prewarm upfront (0 = no row cap). Defaults to 0 on both macOS and iOS and for offline
+// prebuild (g_pre_tool). DM_PSO_WARM_MAX=<n> (> 0) caps upfront rows — exposed as the launcher's "Startup shader limit"
+// setting. The memory guard (warm_budget_begin) and pso_user.tsv-first ordering run independently for all live launches
+// (!g_pre_tool) so DM_PSO_WARM_MAX=0 still stops early on OS memory pressure or low iOS headroom (#3494, #3561, #3625).
 static long warm_max_lines(void) {
     if (g_pre_tool) return 0;
     const char *e = getenv("DM_PSO_WARM_MAX");
@@ -15650,12 +15650,29 @@ static long warm_max_lines(void) {
     }
     return 0;
 }
-static void warm_budget_begin(int bounded) {
+static uint64_t warm_mp_count(int level) {
+    if (level <= 0) return 0;
+    uint64_t n = atomic_load(&g_mp_n[2]);
+    if (level == 1) n += atomic_load(&g_mp_n[1]);
+    return n;
+}
+static int warm_mp_level(void) {
+    const char *e = getenv("DM_NVN_MEM_PRESSURE");
+    if (e && *e) {
+        int lv = atoi(e);
+        return (lv >= 0 && lv <= 2) ? lv : 2;
+    }
+    return TARGET_OS_IPHONE ? 1 : 2;   // matches mp_act_level(): warn+critical on iOS, critical-only on macOS (swaps)
+}
+static void warm_budget_begin(int active) {
     atomic_store(&g_warm_budget_stop, 0);
-    atomic_store(&g_warm_budget_active, bounded ? 1 : 0);
-    atomic_store(&g_warm_mp0, atomic_load(&g_mp_n[1]) + atomic_load(&g_mp_n[2]));
+    int on = active && !g_pre_tool;
+    atomic_store(&g_warm_budget_active, on);
+    int lv = on ? warm_mp_level() : 0;
+    atomic_store(&g_warm_mp_level, lv);
+    atomic_store(&g_warm_mp0, warm_mp_count(lv));
     uint64_t floor = 0;
-    if (bounded && !g_pre_tool) {
+    if (on) {
         uint64_t avail0 = warm_avail_bytes();
         if (avail0 > 0) {
             floor = avail0 - avail0 / 4;   // spend at most 25% of starting headroom on upfront prewarm
@@ -15667,7 +15684,8 @@ static void warm_budget_begin(int bounded) {
 static int warm_budget_exceeded(void) {
     if (atomic_load_explicit(&g_warm_budget_stop, memory_order_relaxed)) return 1;
     if (!atomic_load_explicit(&g_warm_budget_active, memory_order_relaxed)) return 0;
-    if (atomic_load(&g_mp_n[1]) + atomic_load(&g_mp_n[2]) > atomic_load(&g_warm_mp0)) {
+    int lv = atomic_load_explicit(&g_warm_mp_level, memory_order_relaxed);
+    if (lv > 0 && warm_mp_count(lv) > atomic_load(&g_warm_mp0)) {
         int expected = 0;
         if (atomic_compare_exchange_strong(&g_warm_budget_stop, &expected, 1))
             MLOG("pipeline prewarm: stopping early on OS memory pressure (%ld lines done)", (long)atomic_load(&g_warm_done));
@@ -15690,7 +15708,7 @@ static void warm_load_begin(void) {
     g_warm_dict = [NSMutableDictionary dictionary]; g_warm_loads = [NSMutableDictionary dictionary];
     atomic_store(&g_warm_done, 0);
     atomic_store(&g_warm_capped, 0); atomic_store(&g_warm_budget_stop, 0);
-    atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
+    atomic_store(&g_warm_budget_active, 0); atomic_store(&g_warm_mp_level, 0); atomic_store(&g_warm_avail_floor, 0); atomic_store(&g_warm_mp0, 0);
 }
 // A prewarm list may name shaders of another version of the game: the bundled list of the version the profile was brought up on, packed with another version (the NSP script's
 // derived profile: Hollow Knight: Silksong's 1.0.30000 list named 16 shaders its base game 1.0.27776 does not have), or a device's pso_user.tsv kept across a game update.
@@ -16110,9 +16128,9 @@ static NSArray<NSString *> *warm_paths(const char *e) {
     int has_dl = dl && (!seed || ![dl isEqualToString:seed]) && [NSFileManager.defaultManager fileExistsAtPath:dl];
     NSString *user = pso_user_path();
     int has_user = user && [NSFileManager.defaultManager fileExistsAtPath:user];
-    // When prewarm is bounded (DM_PSO_WARM_MAX > 0), prioritize this device's pso_user.tsv before
-    // whole-game community manifests so the player's active areas warm first within the budget.
-    int user_first = warm_max_lines() > 0;
+    // For live launches (!g_pre_tool), prioritize this device's pso_user.tsv before whole-game community manifests so
+    // the player's active areas warm first if either the memory guard or DM_PSO_WARM_MAX stops prewarm early.
+    int user_first = !g_pre_tool;
     if (user_first && has_user) [all addObject:user];
     if (has_seed) [all addObject:seed];
     if (has_dl) [all addObject:dl];
@@ -16254,12 +16272,12 @@ static void warm_start(void) {
     pso4_init();   // the pipeline archive opens before the prewarm builds from it
     g_warm_t0 = bp_now();
     long cap = warm_max_lines();
-    warm_budget_begin(cap > 0);
+    warm_budget_begin(!g_pre_tool);
     atomic_store(&g_warm_running, 1);
     if (prepare_on()) {
         long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
         if (skipped || atomic_load(&g_warm_capped))
-            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables)", lines, skipped);
+            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         if (lines) warm_prepare(tasks, lines);
         else MLOG("pipeline prepare: the prewarm lists hold nothing to build");
         if (atomic_load(&g_warm_stop)) return;   // the process is ending: what is left is built at the next start
@@ -16273,7 +16291,7 @@ static void warm_start(void) {
     dispatch_async(q, ^{ @autoreleasepool {
         long lines = 0, skipped = 0; NSArray<WarmTask *> *tasks = warm_parse_cap(paths, cap, &lines, &skipped);
         if (skipped || atomic_load(&g_warm_capped))
-            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables)", lines, skipped);
+            MLOG("pipeline prewarm: capped at %ld rows (%ld more skipped; user list prioritized; DM_PSO_WARM_MAX=0 disables row cap)", lines, skipped);
         for (WarmTask *t in tasks) { if (atomic_load(&g_warm_stop) || warm_budget_exceeded()) break; warm_task(t); }
         if (!atomic_load(&g_warm_stop)) warm_finish();   // the process is ending: what is left is built at the next start
     } });

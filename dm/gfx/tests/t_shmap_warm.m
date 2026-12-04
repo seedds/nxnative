@@ -156,7 +156,7 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("pso_user_record deduplicates against pso_manifest.tsv.gz", 1, [user_out isEqualToString:@"C\t4444444444444444_b\n"]);
     [NSFileManager.defaultManager removeItemAtPath:gz_path error:nil];
     wp = warm_paths(NULL);
-    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
 
     // Downloaded manifest beside DM_SAVE's parent: merged additively after bundled seed and deduplicated by pso_user_record
     NSString *dl_root = [dir stringByAppendingPathComponent:@"docs"];
@@ -209,7 +209,11 @@ int main(void) { @autoreleasepool {
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
     unsetenv("DM_PSO_WARM_MAX");
     wp = warm_paths(NULL);
-    EXPECT_EQ("warm_paths keeps seed first when unbounded", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    EXPECT_EQ("warm_paths puts pso_user.tsv first on live launch even when unbounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
+    g_pre_tool = 1;
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths keeps seed first for offline prebuild tool", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    g_pre_tool = 0;
     setenv("DM_PSO_WARM_MAX", "3", 1);
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
@@ -288,10 +292,13 @@ int main(void) { @autoreleasepool {
               cap_tasks[1]->kind == 3 && [cap_tasks[1]->tkey isEqualToString:@"aaaaaaaaaaaaaaaa_b"]);
     unsetenv("DM_PSO_WARM_MAX");
 
-    // Memory headroom and OS pressure budget checks
+    // Memory headroom and OS pressure budget checks (independent of DM_PSO_WARM_MAX)
+    unsetenv("DM_PSO_WARM_MAX");
+    unsetenv("DM_NVN_MEM_PRESSURE");
     g_warm_avail_fn = test_avail_bytes;
     g_test_avail_bytes = 4ull << 30;
-    warm_budget_begin(1);
+    warm_budget_begin(!g_pre_tool);
+    EXPECT_EQ("warm_budget_begin active even with DM_PSO_WARM_MAX=0", 1, atomic_load(&g_warm_budget_active));
     EXPECT_EQ("warm_budget_begin reserves 75% headroom floor for 4 GiB", (long long)(3ull << 30), (long long)atomic_load(&g_warm_avail_floor));
     g_test_avail_bytes = (3ull << 30) + (64ull << 20);
     EXPECT_EQ("warm_budget_exceeded allows above floor", 0, warm_budget_exceeded());
@@ -306,14 +313,36 @@ int main(void) { @autoreleasepool {
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
 
+    // macOS default pressure level (2 = critical only) ignores warn and trips on critical.
     g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("macOS default pressure level is critical-only", 2, atomic_load(&g_warm_mp_level));
+    atomic_fetch_add(&g_mp_n[1], 1);
+    EXPECT_EQ("macOS default ignores OS memory pressure warn", 0, warm_budget_exceeded());
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("macOS default trips on OS memory pressure critical", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure critical records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // iOS pressure level (DM_NVN_MEM_PRESSURE=1) trips on warn too.
+    setenv("DM_NVN_MEM_PRESSURE", "1", 1);
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_exceeded clear before pressure event", 0, warm_budget_exceeded());
     atomic_fetch_add(&g_mp_n[1], 1);
-    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn", 1, warm_budget_exceeded());
-    EXPECT_EQ("OS memory pressure records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn at level 1", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure warn records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // DM_NVN_MEM_PRESSURE=0 disables pressure stop while keeping headroom floor active.
+    setenv("DM_NVN_MEM_PRESSURE", "0", 1);
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("DM_NVN_MEM_PRESSURE=0 ignores pressure event while above floor", 0, warm_budget_exceeded());
+    g_test_avail_bytes = (3ull << 30) - (1ull << 20);
+    EXPECT_EQ("DM_NVN_MEM_PRESSURE=0 still trips on headroom floor", 1, warm_budget_exceeded());
+    EXPECT_EQ("headroom stop reason remains 2 with DM_NVN_MEM_PRESSURE=0", 2, atomic_load(&g_warm_budget_stop));
 
     // Real warm_prepare + warm_finish with memory pressure active: stops before building and skips arch_sweep.
+    setenv("DM_NVN_MEM_PRESSURE", "1", 1);
     warm_load_begin();
     g_warm_rps = g_warm_cps = g_warm_mps = 0; atomic_store(&g_sweep_warm, 0);
     cap_lines = cap_skipped = 0;
@@ -327,10 +356,14 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
     EXPECT_EQ("warm_finish does not trigger arch_sweep after budget stop", 0, atomic_load(&g_sweep_warm));
 
-    warm_budget_begin(0);
+    // Offline prebuild tool disables the memory guard completely.
+    unsetenv("DM_NVN_MEM_PRESSURE");
+    g_pre_tool = 1;
+    warm_budget_begin(1);
     g_test_avail_bytes = 16ull << 20;
     atomic_fetch_add(&g_mp_n[2], 1);
-    EXPECT_EQ("unbounded prewarm ignores headroom and pressure stop", 0, warm_budget_exceeded());
+    EXPECT_EQ("offline prebuild tool disables memory guard", 0, warm_budget_exceeded());
+    g_pre_tool = 0;
     g_warm_avail_fn = NULL;
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.

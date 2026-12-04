@@ -63,6 +63,51 @@ func checkLauncherLayout(_ model: LauncherModel, defaults: UserDefaults) -> Int 
     }
     expect(advancedReports == 0, "secondary Advanced page lays out inside the fixed window without triggering fit()")
 
+    // Real NSWindow check: resizable + .fullScreenNone (floats in tiling WMs without AXFullScreenButton, keeps Zoom and minSize),
+    // and Advanced bar is unclipped and receives clicks in the top titlebar safe area (issue #3665)
+    autoreleasepool {
+        let w = LauncherWindowLayout.makeWindow(title: "Test")
+        w.alphaValue = 0
+        let barHeight = w.frame.height - w.contentLayoutRect.height
+        let host = SettingsHost(rootView: LauncherView(m: model, bar: barHeight, initialAdvanced: true, done: { _ in }, fit: { _ in }).defaultAppStorage(defaults))
+        host.sizingOptions = [.minSize]
+        w.contentView = host
+        w.orderBack(nil)
+        defer { w.orderOut(nil) }
+        for _ in 0..<25 {
+            host.layoutSubtreeIfNeeded()
+            RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+        }
+        expect(w.styleMask.contains(.resizable) && w.collectionBehavior.contains(.fullScreenNone)
+               && w.accessibilityFullScreenButton() == nil && (w.standardWindowButton(.zoomButton)?.isEnabled ?? false),
+               "launcher window is resizable with .fullScreenNone (no AXFullScreenButton, zoom enabled)")
+        expect(w.minSize.width >= LauncherWindowLayout.minWidth && w.minSize.height >= LauncherWindowLayout.least,
+               "launcher window keeps its minimum size after SwiftUI layout (\(w.minSize))")
+        let clippedTop = host.subviews.contains { $0.clipsToBounds && $0.frame.maxY < w.frame.height - 1 }
+        expect(!clippedTop, "Advanced page is not clipped below the top titlebar safe area")
+        if let themeFrame = w.contentView?.superview {
+            let topY = w.frame.height - barHeight / 2
+            let backHit = themeFrame.hitTest(NSPoint(x: 115, y: topY))
+            let dragHit = themeFrame.hitTest(NSPoint(x: 340, y: topY))
+            let playHit = themeFrame.hitTest(NSPoint(x: w.frame.width - 55, y: topY))
+            expect(backHit === host && playHit === host,
+                   "Advanced bar Back and Play buttons receive clicks in the titlebar area (back=\(backHit.map { NSStringFromClass(type(of: $0)) } ?? "nil"), play=\(playHit.map { NSStringFromClass(type(of: $0)) } ?? "nil"))")
+            expect((dragHit?.mouseDownCanMoveWindow ?? false) && dragHit.map { !NSStringFromClass(type(of: $0)).contains("ScrollView") } == true,
+                   "Advanced bar empty area drags the window (drag=\(dragHit.map { NSStringFromClass(type(of: $0)) } ?? "nil"))")
+            // Resizing wider keeps the Play button anchored to the trailing edge and preserves minSize
+            w.setFrame(NSRect(origin: w.frame.origin, size: NSSize(width: 760, height: 740)), display: false)
+            for _ in 0..<15 {
+                host.layoutSubtreeIfNeeded()
+                RunLoop.current.run(until: Date().addingTimeInterval(0.01))
+            }
+            let widePlayHit = themeFrame.hitTest(NSPoint(x: w.frame.width - 55, y: w.frame.height - barHeight / 2))
+            expect(widePlayHit === host && w.minSize.width >= LauncherWindowLayout.minWidth && w.minSize.height >= LauncherWindowLayout.least,
+                   "widened launcher window keeps Advanced bar Play hit-testing and minSize (\(w.minSize))")
+        } else {
+            expect(false, "launcher NSWindow has an NSThemeFrame superview")
+        }
+    }
+
     // Every row's symbol (and auxiliary UI symbols) is a symbol of this system or one drawn here, in rows of one length
     let extraSymbols = ["gearshape", "slider.horizontal.3", "icloud", "waveform.badge.mic", "person.2", "arrow.down.circle", "arrow.up.circle", "memorychip"]
     let missing = (Array(Symbols.rows.values) + extraSymbols).filter { Symbols.drawn[$0] == nil && NSImage(systemSymbolName: $0, accessibilityDescription: nil) == nil }

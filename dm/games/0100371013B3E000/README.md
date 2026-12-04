@@ -10,9 +10,15 @@ Shadowrun Returns 1.3.0 is Switch update `v196608` over the base game. It uses U
 
 ## Mac check
 
-On 2026-12-04, the development host on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2) reached character creation, wrote an autosave, and loaded the opening apartment in **Down and Out**. With the Metal HUD enabled and the game's native two-refresh present interval, the display link took 240 frames in eight seconds in each of two samples, **30.0 FPS** at the main menu and **30.0 FPS** standing in the apartment. Both matched the uncapped StandardAllocator baseline with the normal Mac alias region. The game presented a 1920×1080 image to a 1280×720 drawable. Metal supplied no actual display timestamps for the samples.
+On 2026-12-04, the development host on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2) reached character creation, wrote an autosave, and loaded the opening apartment in **Down and Out**. The game presented a 1920×1080 image to a 1280×720 drawable.
 
-The capped run exited cleanly with zero red diagnostics and zero Core Audio underruns in the reported callback windows. Combat, later missions and iOS device validation remain open. Final Mac and iOS builds were skipped.
+The initial run exited cleanly with zero red diagnostics and zero Core Audio underruns in the reported callback windows. Combat, later missions and iOS device validation remain open. Final Mac and iOS builds were skipped.
+
+## Frame rate
+
+The profile defaults to 60 FPS. The shared Unity limiter finds `QualitySettings.vSyncCount` and `Application.targetFrameRate` through the engine's internal-call table in the supplied base game (1.0.0) and update (1.3.0). On 1.3.0 the host changes the quality level's count from two to one and presents every display tick. [Unity frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table).
+
+On the same M6 Mac mini, the display link took **60.0 FPS** at the main menu (1.3 seconds) and in the opening apartment (7 seconds), against **30.0 FPS** in both scenes with `DM_FPS_TARGET=0`. The median display-link interval went from 33.33 to 16.67 ms. From copies of the same save, a 0.65-second left-stick hold ended at the same spot relative to three room landmarks at both rates. Both runs used the 4.375 GiB alias layout and exited cleanly. Metal supplied no actual display timestamps for the samples. The base release was checked offline for limiter recognition.
 
 ## Running on the Mac
 

@@ -28,3 +28,6 @@ stdalloc_cap	0xA0000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	Shadowrun Returns shaders
+
+# The shared Unity limiter finds vSyncCount through the engine's internal calls.
+fps_target	60

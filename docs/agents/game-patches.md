@@ -35,6 +35,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `game` → `host` | draw passes ordered by the game's own barriers | frame rate | gap | judgement | 1 | `draw_barriers`: [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) | what NVN specifies: a default for every game after `regress.py check` on the games |
 | `game` → `host` | MTL4Compiler pipelines on iOS | rendering | gap | judgement | 1 | `pso_mtl4`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with on an iPhone: a default for every game after `regress.py check` on the games |
 | `game` → `host` | present snapshots | rendering | gap | judgement | 1 | `present_snap`: [The Legend of Zelda: Breath of the Wild](../../dm/games/01007EF00011E000/README.md) | a setting the game was tested with: a default for every game after `regress.py check` on the games |
+| `build` → `engine` | DXVK D3D11 feature-level predicates | runtime | gap | checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8 | 1 | [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md) | DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; the fixed branches apply only to this main build |
 | `build` → `game` | First-run license loads before the inactive menu scene | runtime | gap | checked: fresh-save Mac boot through the agreement and title, and saved-acceptance boot with parallel scene loading | 1 | [GRIME II](../../dm/games/010003402954C000/README.md) | GRIME II's startup coroutines can each wait for the other; future builds could carry the patch via a verified function match of that state machine |
 | `build` → `game` | frame limiter 30 → 60 fps and the 1/60 update step | frame rate | gap | judgement | 1 | [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md) | the game's own limiter constant and fixed step |
 | `build` → `game` | frame limiter spin: its branch back cut | frame rate | gap | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the engine's own spin limiter; a function-matched rule could carry it over the game's updates |
@@ -139,6 +140,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 9 | 0 | 0 | 0 | 0 | `build` → `engine` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [The Legend of Zelda: Breath of the Wild](#the-legend-of-zelda-breath-of-the-wild) | 0 | 0 | 58 | 0 | 0 | `game`, `build` → `game` |
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
@@ -965,6 +967,23 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.0 startup, frame limiter and Examine cursor matches: The Great Ace Attorney Chronicles 60 fps. Title startup sets the cap behind a one-refresh NVN window. The game cursor needs elapsed time to keep its original speed.
 
 - **function-matched** (`main` of builds without CUTS): The Great Ace Attorney Chronicles 60 fps: 2 functions, 3 cuts
+
+### The Legend of Heroes: Trails from Zero
+
+[The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md), `01001920156C2000`, [patches.py](../../dm/games/01001920156C2000/patches.py).
+
+- **`build` → `engine`**, runtime, gap, checked: disassembled the DXVK 1.9.1 feature checker and compared its requested and reported features for 1.5.8: DXVK D3D11 feature-level predicates. DXVK requests whole feature levels, including features absent from the Metal backend and unused on the checked route; the fixed branches apply only to this main build
+
+- **1.5.8 `main`** `98e40ed2…` ([patches.py:5](../../dm/games/01001920156C2000/patches.py#L5))
+  - cut `+0x14acc0`: DXVK feature check: geometryShader
+  - cut `+0x14acd0`: DXVK feature check: tessellationShader
+  - cut `+0x14ad00`: DXVK feature check: logicOp
+  - cut `+0x14ae10`: DXVK feature check: vertexPipelineStoresAndAtomics
+  - cut `+0x14ae80`: DXVK feature check: shaderStorageImageWriteWithoutFormat
+  - cut `+0x14aee0`: DXVK feature check: shaderCullDistance
+  - cut `+0x14afd0`: DXVK feature check: variableMultisampleRate
+  - cut `+0x14aff0`: DXVK feature check: shaderDrawParameters
+  - cut `+0x14b0b0`: DXVK feature check: transformFeedback
 
 ### The Legend of Heroes: Trails into Reverie
 

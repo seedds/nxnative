@@ -2653,6 +2653,13 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_vk_1d`, under the validation layer: a 512-texel, 3-level, 2-layer 1D colour image cleared to red, then drawn into at level 1 of layer 1 through a 1D view in a pass that clears it to green, reads back green there and red everywhere else; a 1D depth image cleared to 0.25 keeps it through a pass that loads it. With 1D textures the layer aborted at the first image.
 - **Found on:** [Hades](../../dm/games/0100535012974000/README.md): it draws into a 512x1 colour target about 30 s into play, and under validation the iPhone and the Mac stopped there; `LightAndShadow.frag` samples a 1D shadow map (`ShadowMap`, the only 1D image of its 74 shaders) ([PR 1977](https://github.com/seedds/nxnative/pull/1977)).
 
+### Vulkan tessellation patch draws
+
+- **Symptom:** the Vulkan title menu draws over black and the opening scene has missing floors. The host reports `shader stage 0x2 not implemented` and `primitive topology 10 not implemented`.
+- **Cause:** the game uses patch lists with tessellation control and evaluation stages. The offline translator omitted both stages and replay had no patch draw. Treating the patch list as triangles drops the required subdivision and evaluation.
+- **Fix:** compile a vertex-capture kernel, a control kernel, and an evaluation vertex function. Validate the buffers passed between stages by the location, type, and byte offset of each field. Replay direct and indexed patch draws through Metal's tessellator, with clip-space Y flipped in the evaluation shader and the generated winding reversed to preserve Vulkan culling. The draw's compute work splits the current render encoder and the patch draw resumes it. The current shader path takes domain and spacing modes declared by the control stage. Indirect patch draws and other unsupported variants are reported when encountered.
+- **Found on:** [The Legend of Heroes: Trails from Zero](../../dm/games/01001920156C2000/README.md#found-on-this-game) (v1.5.8). Both the railway scene behind the title menu and the stone floor in the opening render when the patch order accounts for the Y flip.
+
 ### Not translated in the Vulkan layer: geometry shaders
 
 - **Symptom:** GX points and lines drawn as one-pixel points and lines.

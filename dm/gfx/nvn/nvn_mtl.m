@@ -2614,8 +2614,34 @@ static void gp_end(id e) {   // right before that encoder ends
     if (g_gp_lab[k].kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g_gp_heap atIndex:2 * k + 1];
     else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * k + 1];
 }
+// DM_NVN_GPUPROF_DISPATCH=1 (with DM_NVN_GPUPROF=every:<n>; diagnostic): a timestamp after every dispatch of the profiled frames, in a counter heap of its own, and one "[gpuprof] … dispatch" line per
+// dispatch in the report: the shader key, the threadgroups and their threads, and the GPU time since the stamp before it in its encoder (its first: since the encoder's start). The encoder lines are
+// as before. For a chain of dispatches the frame's time hides in (Tears of the Kingdom Switch 2 Edition's movie network: 15 in one compute encoder, 84 ms of the 86)
+enum { GPD_MAX = GP_MAX };   // a timestamp heap cannot be larger than this on any device (Metal refuses 8,192: "Requested Heap size is too large (requested 8192 max is 4096)")
+typedef struct { uint32_t enc, fr; uint16_t g[3], t[3]; char key[24]; } gpd_lab;   // fr: the frame's low word (a frame range reports its dispatches together)
+static id<MTL4CounterHeap> g_gpd_heap; static gpd_lab g_gpd_lab[GPD_MAX]; static int g_gpd_n, g_gpd_fail;
+static int gpd_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_GPUPROF_DISPATCH"); v = e && atoi(e); if (v && !getenv("DM_NVN_GPUPROF")) MLOG("[RED] DM_NVN_GPUPROF_DISPATCH=1 needs DM_NVN_GPUPROF: no frame is profiled"); }
+    return v;
+}
+static void gp_dispatch_stamp(id e, const char *key, const uint32_t g[3], const uint32_t t[3]) {
+    if (__builtin_expect(g_gp_state != 1 || g_gp_cur < 0 || (__bridge const void *)e != g_gp_e, 1)) return;   // no frame being profiled, or another encoder than the one profiled
+    if (g_gpd_n >= GPD_MAX || (!g_gpd_heap && (!gpd_on() || g_gpd_fail))) return;
+    if (!g_gpd_heap) {
+        MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = GPD_MAX; NSError *er = nil;
+        g_gpd_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er];
+        if (!g_gpd_heap) { MLOG("[RED] GPUPROF: no counter heap for the dispatches: %s", er.description.UTF8String); g_gpd_fail = 1; return; } }
+    gpd_lab *l = &g_gpd_lab[g_gpd_n];
+    l->enc = (uint32_t)g_gp_cur; l->fr = (uint32_t)g_gp_frame;
+    for (int i = 0; i < 3; i++) { l->g[i] = (uint16_t)g[i]; l->t[i] = (uint16_t)t[i]; }
+    snprintf(l->key, sizeof l->key, "%s", key);
+    // Precise: each stamp a sync point. Relaxed ones after dispatches were resolved for only the first four of a movie's fifteen, all with the encoder's end time, and the rest never
+    [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_gpd_heap atIndex:(NSUInteger)g_gpd_n];
+    g_gpd_n++;
+}
 static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's last command buffer has completed
-    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { free(lab); atomic_store(&g_gp_busy, 0); return; }
+    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { g_gpd_n = 0; free(lab); atomic_store(&g_gp_busy, 0); return; }
     double tick_ns = 1e9 / (double)[g_dev queryTimestampFrequency], tot[2] = {0}, span = 0; uint64_t t0 = 0, t1 = 0, ld = 0, st = 0; int np = 0;
     // DM_NVN_GPUPROF_MIN=<ms> (with every:<n>): report only frames whose encoders took at least that long in all, and one frame in 600 below it for comparison
     static double min_ms = -1; static uint64_t quiet; if (min_ms < 0) { const char *e = getenv("DM_NVN_GPUPROF_MIN"); min_ms = e ? atof(e) : 0; if (min_ms > 0) MLOG("DM_NVN_GPUPROF_MIN: frames under %.1f ms of encoder time are not reported (one in 600 is)", min_ms); }
@@ -2629,6 +2655,21 @@ static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's las
         else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, (a - t[0]) * tick_ns / 1e3, l->seg, l->draws, l->h, l->w); }
     span = (t1 - t0) * tick_ns / 1e3;
     MLOG("[gpuprof] frame %llu: render %.2f ms, compute / copy %.2f ms over %d encoders (%d render passes, attachments load %.1f MB store %.1f MB), first start to last end %.2f ms", (unsigned long long)frame, tot[0] / 1e3, tot[1] / 1e3, n, np, ld / 1024.0, st / 1024.0, span / 1e3);
+    // the dispatches' stamps (DM_NVN_GPUPROF_DISPATCH), each since the stamp before it in its encoder; those of another frame of a range than the encoders resolved above have no start to count from
+    int nd = g_gpd_n; g_gpd_n = 0;
+    if (nd && g_gpd_heap) {
+        const uint64_t *d = [g_gpd_heap resolveCounterRange:NSMakeRange(0, (NSUInteger)nd)].bytes;
+        [g_gpd_heap invalidateCounterRange:NSMakeRange(0, GPD_MAX)];
+        uint64_t last[GP_MAX / 2]; uint32_t lastfr[GP_MAX / 2];
+        for (int k = 0; k < n; k++) { last[k] = t[2 * k]; lastfr[k] = (uint32_t)frame; }
+        if (d) for (int i = 0; i < nd; i++) {
+            const gpd_lab *l = &g_gpd_lab[i]; if (l->enc >= (uint32_t)n) continue;
+            if (lastfr[l->enc] != l->fr) { last[l->enc] = 0; lastfr[l->enc] = l->fr; }
+            if (!d[i] || (last[l->enc] && d[i] < last[l->enc])) continue;
+            if (last[l->enc]) MLOG("[gpuprof] F%llu dispatch %4d %8.1f us %s %ux%ux%u x %ux%ux%u (encoder %d)", (unsigned long long)frame, i, (d[i] - last[l->enc]) * tick_ns / 1e3, l->key, l->g[0], l->g[1], l->g[2], l->t[0], l->t[1], l->t[2], l->enc);
+            last[l->enc] = d[i];
+        }
+    }
     free(lab); atomic_store(&g_gp_busy, 0);
 }
 static void fbd_written(id t);   // DM_NVN_FB_DEPTH_RECT: a GPU write into texture t not bounded by depth snapshot rectangles
@@ -25943,6 +25984,9 @@ static void dispatch_(const p_dispatch *dp) {
             [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()]; }
         enc_c_dispatch_indirect(ce, ig, MTLSizeMake(tg[0], tg[1], tg[2]));
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
+    { uint32_t gs[3] = {(uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z}, ts[3] = {tg[0], tg[1], tg[2]};   // the profile's dispatch stamp (DM_NVN_GPUPROF_DISPATCH)
+      if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(gs, (const void *)(uintptr_t)dp->ind, 12);
+      gp_dispatch_stamp(ce, cs->key, gs, ts); }
     bufsnap_after(cs, ce);
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over

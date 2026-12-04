@@ -618,7 +618,7 @@ class OodleTables(unittest.TestCase):
             return p
         with patch.object(ss.subprocess, 'Popen', side_effect=exited) as spawn:
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
-            assert ss._OODLE
+            assert ss._OODLE is not None
             self.assertIsNone(ss._OODLE[0])
             self.assertEqual(self.scan(bytes(16) + self.export()), [])
             self.assertEqual(spawn.call_count, 1)

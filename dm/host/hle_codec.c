@@ -9,6 +9,7 @@
 // and stores the host decoder under (char *)this + 8 (the embedded HardwareOpusDecoderType / HardwareOpusMultiStreamDecoderType) so games that mix C++ Initialize with C DecodeInterleavedWithHardware
 // (Just Dance 2022) share the exact same objmap entry.
 #include "hle.h"
+#include <limits.h>
 #include <opus.h>
 #include <opus_multistream.h>
 
@@ -104,6 +105,7 @@ static int hw_opus_single_decode(hw_opus_single *d, size_t *consumed, int *sampl
     const uint8_t *payload = NULL; uint32_t psz = 0; int max_frame = 0;
     int pr = hw_opus_parse_packet(in, in_size, d->rate, d->ch, out ? out_size : 0, &payload, &psz, &max_frame);
     if (pr) return pr;
+    if (!out) return OPUS_RES_INSUFFICIENT_BUFFER;
     int n = opus_decode(d->dec, payload, (opus_int32)psz, out, max_frame, 0);
     if (n < 0) return opus_map_err(n);
     if (consumed) *consumed = (size_t)psz + 8;
@@ -155,6 +157,7 @@ static int hw_opus_ms_decode(hw_opus_ms *d, size_t *consumed, int *samples, int1
     const uint8_t *payload = NULL; uint32_t psz = 0; int max_frame = 0;
     int pr = hw_opus_parse_packet(in, in_size, d->rate, d->ch, out ? out_size : 0, &payload, &psz, &max_frame);
     if (pr) return pr;
+    if (!out) return OPUS_RES_INSUFFICIENT_BUFFER;
     int n = opus_multistream_decode(d->dec, payload, (opus_int32)psz, out, max_frame, 0);
     if (n < 0) return opus_map_err(n);
     if (consumed) *consumed = (size_t)psz + 8;

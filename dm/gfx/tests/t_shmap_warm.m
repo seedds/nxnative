@@ -35,12 +35,14 @@ static void put(NSString *dir, NSString *name, NSString *text) {
     if (![text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]) { printf("cannot write %s\n", name.UTF8String); exit(2); }
 }
 
-static NSData *gzip_utf8(NSString *text) {
+static NSData * _Nonnull gzip_utf8(NSString *text) {
     NSData *src = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!src) abort();
     z_stream zs = {0};
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) abort();
     zs.next_in = (Bytef *)src.bytes; zs.avail_in = (uInt)src.length;
     NSMutableData *out = [NSMutableData dataWithCapacity:src.length + 64];
+    if (!out) abort();
     uint8_t chunk[4096];
     int rc;
     do {

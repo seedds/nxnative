@@ -17,6 +17,7 @@ enum { W = 4 };
 
 static uint32_t read_pixel(id<MTLCommandQueue> queue, id<MTLTexture> tex) {
     id<MTLBuffer> buf = [g_dev newBufferWithLength:W * W * 4 options:MTLResourceStorageModeShared];
+    if (!buf) abort();
     id<MTLCommandBuffer> cb = [queue commandBuffer];
     id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     [b copyFromTexture:tex sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(W, W, 1)

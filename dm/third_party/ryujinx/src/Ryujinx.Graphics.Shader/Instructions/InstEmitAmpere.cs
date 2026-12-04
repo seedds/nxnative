@@ -428,6 +428,17 @@ namespace Ryujinx.Graphics.Shader.Instructions
             return context.FPAbsNeg(AGet(context, s), s.Abs, s.Neg, fpType);
         }
 
+        // A 64-bit float operand (F64): a 32-bit immediate supplies the high word with the low word zero (as on Maxwell);
+        // registers, uniform registers and constant buffers supply the 64-bit pair low word first.
+        private static Operand ADouble(EmitterContext context, ASrc s)
+        {
+            Operand raw = s.Kind == AKind.Imm
+                ? context.PackDouble2x32(Const(0), Const(s.Value))
+                : context.PackDouble2x32(AGet(context, s), AGetHigh(context, s));
+
+            return context.FPAbsNeg(raw, s.Abs, s.Neg, Instruction.FP64);
+        }
+
         private static Operand AInt(EmitterContext context, ASrc s)
         {
             if (s.Abs)

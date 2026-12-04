@@ -22,6 +22,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x021, InstName.Fadd, AFadd);
             alu(0x020, InstName.Fmul, AFmul);
             alu(0x023, InstName.Ffma, AFfma);
+            alu(0x029, InstName.Dadd, ADadd);
+            alu(0x028, InstName.Dmul, ADmul);
+            alu(0x02b, InstName.Dfma, ADfma);
+            alu(0x02a, InstName.Dsetp, ADsetp, writesRd: false);
             alu(0x009, InstName.Fmnmx, AFmnmx);
             alu(0x00a, InstName.Fset, AFset);
             alu(0x00b, InstName.Fsetp, AFsetp, writesRd: false);
@@ -33,7 +37,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x112, InstName.I2f, AI2f64);
             alu(0x045, InstName.I2f, AI2fp);
             alu(0x107, InstName.F2f, AFrnd);
+            alu(0x113, InstName.F2f, AFrnd);
             alu(0x104, InstName.F2f, AF2f);
+            alu(0x110, InstName.F2f, AF2f);
             alu(0x03e, InstName.F2f, AF2fp);
             alu(0x043, InstName.F2i, AF2ip);
             alu(0x030, InstName.Hadd2, AHadd2);
@@ -188,6 +194,49 @@ namespace Ryujinx.Graphics.Shader.Instructions
             res = FPFlushSigned(context, res, ftz);
 
             ASet(context, x, context.FPSaturate(res, x.Bit(77)));
+        }
+
+        // ---- double ----
+        // SM70+ FP64 ALU (Mesa NAK sm70_encode.rs: OpDMul 0x028, OpDAdd 0x029, OpDSetP 0x02a, OpDFma 0x02b).
+        // Emits FP64 IR as Maxwell's Dadd / Dmul / Dfma / Dsetp do; dmsh_xlate lowers shaders declaring OpTypeFloat 64 to FP32 via DoubleToFloat for Metal.
+
+        // DADD Rd, a, c: on SM70+ the second addend sits in slot C (Rc in form 1, imm/cbuf/ureg in forms 2/3/7; forms 4/5/6 use slot B if emitted).
+        public static void ADadd(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x);
+            ASrc rhs = x.Form is 4 or 5 or 6 ? b : c;
+
+            SetDest(context, context.FPAdd(ADouble(context, a), ADouble(context, rhs), Instruction.FP64), x.Rd, isFP64: true);
+        }
+
+        public static void ADmul(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            (ASrc a, ASrc b) = ASecond(context, x);
+
+            SetDest(context, context.FPMultiply(ADouble(context, a), ADouble(context, b), Instruction.FP64), x.Rd, isFP64: true);
+        }
+
+        public static void ADfma(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            (ASrc a, ASrc b, ASrc c) = AAluSrcs(context, x);
+
+            SetDest(context, context.FPFusedMultiplyAdd(ADouble(context, a), ADouble(context, b), ADouble(context, c), Instruction.FP64), x.Rd, isFP64: true);
+        }
+
+        // DSETP Pd0, Pd1, a, b, P: Pd0 = (a cmp b) bop P, Pd1 = !(a cmp b) bop P (bits 74..75 BoolOp, 76..79 FComp, 81..86 dest preds, 87..90 accum pred).
+        public static void ADsetp(EmitterContext context)
+        {
+            AmpereOp x = new(context.CurrOp);
+            (ASrc a, ASrc b) = ASecond(context, x);
+
+            Operand cmp = GetFPComparison(context, (FComp)x.Bits(76, 80), ADouble(context, a), ADouble(context, b), Instruction.FP64);
+            Operand p = APred(context, x, 87, 90);
+            BoolOp bop = (BoolOp)x.Bits(74, 76);
+
+            ASetPredPair(context, x, GetPredLogicalOp(context, bop, cmp, p), GetPredLogicalOp(context, bop, context.BitwiseNot(cmp), p));
         }
 
         // FADD, FMUL, FFMA and 64-bit F2I / I2F use bits 78..79 for RN, RM, RP and RZ.
@@ -419,27 +468,52 @@ namespace Ryujinx.Graphics.Shader.Instructions
         {
             AmpereOp x = new(context.CurrOp);
             ASrc s = AOne(context, x);
+            int srcSize = x.Bits(84, 86);
+            int dstSize = x.Bits(75, 77);
 
-            if (x.Bits(84, 86) != 2 || x.Bits(75, 77) != 3)
+            if (srcSize == 3 && dstSize <= 2)
             {
-                throw AFail(context, "F2I to 64 bits other than from an F32 to a 64-bit integer");
+                bool dstSigned = x.Bit(72);
+                IDstFmt dst = (IDstFmt)((dstSigned ? 4 : 0) | System.Math.Max(dstSize, 1));
+                EmitF2I(context, DstFmt.F64, dst, (RoundMode2)x.Bits(78, 80), ADouble(context, s), x.Rd, false, false);
+
+                if (dstSize == 0 && x.Rd != RegisterConsts.RegisterZeroIndex)
+                {
+                    Operand r = Register(x.Rd, RegisterType.Gpr);
+                    context.Copy(r, dstSigned ? context.IClampS32(r, Const(-128), Const(127)) : context.IClampU32(r, Const(0), Const(255)));
+                }
+
+                return;
+            }
+
+            if (srcSize is not (2 or 3) || dstSize != 3)
+            {
+                throw AFail(context, "F2I 64-bit size");
             }
 
             bool signed = x.Bit(72);
             bool ntz = x.Bit(77);
-            bool ftz = x.Bit(80);
+            bool ftz = srcSize == 2 && x.Bit(80);
             RoundMode mode = ARound(x);
             Operand Sel(Operand c, Operand t, Operand f) => context.ConditionalSelect(c, t, f);
 
-            Operand bits = AGet(context, s);
-            if (s.Abs)
+            Operand bits;
+            if (srcSize == 3)
             {
-                bits = context.BitwiseAnd(bits, Const(0x7fffffff));
+                bits = context.FP64ConvertToFP32(ADouble(context, s));
             }
-
-            if (s.Neg)
+            else
             {
-                bits = context.BitwiseExclusiveOr(bits, Const(int.MinValue));
+                bits = AGet(context, s);
+                if (s.Abs)
+                {
+                    bits = context.BitwiseAnd(bits, Const(0x7fffffff));
+                }
+
+                if (s.Neg)
+                {
+                    bits = context.BitwiseExclusiveOr(bits, Const(int.MinValue));
+                }
             }
 
             Operand neg = context.ICompareLess(bits, Const(0));
@@ -526,11 +600,28 @@ namespace Ryujinx.Graphics.Shader.Instructions
         public static void AI2f64(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
+            int srcSize = x.Bits(84, 86);
+            int dstSize = x.Bits(75, 77);
+
+            if (srcSize <= 2 && dstSize == 3)
+            {
+                int select = x.Form == 4 ? 0 : x.Bits(60, 62);
+
+                if (select != 0 && srcSize == 2)
+                {
+                    throw AFail(context, "I2F byte select of a 32-bit source");
+                }
+
+                ISrcFmt src = (ISrcFmt)((x.Bit(74) ? 4 : 0) | srcSize);
+                EmitI2F(context, src, DstFmt.F64, AGet(context, AOne(context, x, neg: false, abs: false)), (ByteSel)(select * (srcSize == 1 ? 2 : 1)), x.Rd, false, false);
+                return;
+            }
+
             RoundMode mode = ARound(x);
 
-            if (x.Bits(84, 86) != 3 || x.Bits(75, 77) != 2 || x.Opcode != 0x312)
+            if (srcSize != 3 || dstSize is not (2 or 3) || x.Opcode != 0x312)
             {
-                throw AFail(context, "I2F from 64 bits other than a register pair to an F32");
+                throw AFail(context, "I2F from 64 bits other than a register pair to an F32 or F64");
             }
 
             Operand lo = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
@@ -595,7 +686,16 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
 
             // Zero has no leading one and must bypass the assembled exponent.
-            ASet(context, x, context.ConditionalSelect(context.ICompareEqual(top, Const(0)), Const(0), bits));
+            Operand result = context.ConditionalSelect(context.ICompareEqual(top, Const(0)), Const(0), bits);
+
+            if (dstSize == 3)
+            {
+                SetDest(context, context.FP32ConvertToFP64(result), x.Rd, isFP64: true);
+            }
+            else
+            {
+                ASet(context, x, result);
+            }
         }
 
         // I2FP.F32.S32 / .U32: signed at 74
@@ -608,6 +708,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
         }
 
         // FRND: a float rounded to an integer value (78..80: nearest even, floor, ceiling, truncation).
+        // SM70+ uses 0x107 for <= 32-bit and 0x113 for 64-bit (Mesa NAK OpFRnd).
         // FRND.F16 (both sizes 1): the half 60..62 selects, as F2F's, and the result in the low 16 bits. The rounding is done in 32 bits and packed: an integer value of a half's
         // range is a half (every half from 2^10 up is an integer, and an integer below 2^11 has 11 significant bits), so the pack is exact (PRAGMATA: 65 shaders)
         public static void AFrnd(EmitterContext context)
@@ -615,18 +716,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
             AmpereOp x = new(context.CurrOp);
             int size = x.Bits(84, 86);
 
-            if (size is not (1 or 2) || x.Bits(75, 77) != size)
+            if (size is not (1 or 2 or 3) || x.Bits(75, 77) != size)
             {
-                throw AFail(context, "FRND of a float that is neither 16-bit nor 32-bit, or to another size");
+                throw AFail(context, "FRND of a float that is not 16-bit, 32-bit or 64-bit, or to another size");
             }
 
             ASrc s = AOne(context, x);
             Operand src;
+            Instruction fpType = size == 3 ? Instruction.FP64 : Instruction.FP32;
 
             if (size == 1)
             {
                 src = AGet(context, s);
                 src = context.FPAbsNeg(x.Bits(60, 62) is 1 or 3 ? context.UnpackHalf2x16High(src) : context.UnpackHalf2x16Low(src), s.Abs, s.Neg);
+            }
+            else if (size == 3)
+            {
+                src = ADouble(context, s);
             }
             else
             {
@@ -635,16 +741,24 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             Operand res = x.Bits(78, 80) switch
             {
-                0 => context.FPRound(src),
-                1 => context.FPFloor(src),
-                2 => context.FPCeiling(src),
-                _ => context.FPTruncate(src),
+                0 => context.FPRound(src, fpType),
+                1 => context.FPFloor(src, fpType),
+                2 => context.FPCeiling(src, fpType),
+                _ => context.FPTruncate(src, fpType),
             };
 
-            ASet(context, x, size == 1 ? context.PackHalf2x16(res, ConstF(0f)) : res);
+            if (size == 3)
+            {
+                SetDest(context, res, x.Rd, isFP64: true);
+            }
+            else
+            {
+                ASet(context, x, size == 1 ? context.PackHalf2x16(res, ConstF(0f)) : res);
+            }
         }
 
-        // F2F: between half, single and double precision (sizes as F2I); a half lands in the low 16 bits
+        // F2F: between half, single and double precision (sizes as F2I); a half lands in the low 16 bits.
+        // SM70+ uses 0x104 when both sizes are <= 32-bit and 0x110 when either is 64-bit (Mesa NAK OpF2F; TotK Switch 2 Edition 0400F2C0115B6001: 185 shaders).
         public static void AF2f(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -657,19 +771,33 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, "F2F size");
             }
 
-            Operand src = AGet(context, s);
+            Operand src;
+            bool abs = s.Abs, neg = s.Neg;
 
             if (srcSize == 1)
             {
+                src = AGet(context, s);
                 src = x.Bits(60, 62) is 1 or 3 ? context.UnpackHalf2x16High(src) : context.UnpackHalf2x16Low(src);
                 srcSize = 2;
             }
             else if (srcSize == 3)
             {
-                src = context.PackDouble2x32(src, AGetHigh(context, s));
+                src = ADouble(context, s);
+                abs = false;
+                neg = false;
+
+                if (dstSize == 1)
+                {
+                    src = context.FP64ConvertToFP32(src);
+                    srcSize = 2;
+                }
+            }
+            else
+            {
+                src = AGet(context, s);
             }
 
-            EmitF2F(context, (DstFmt)srcSize, (DstFmt)dstSize, IntegerRound.Pass, src, x.Rd, s.Abs, s.Neg, false);
+            EmitF2F(context, (DstFmt)srcSize, (DstFmt)dstSize, IntegerRound.Pass, src, x.Rd, abs, neg, false);
 
             // F2F.F16.F32 .RM / .RP / .RZ (78..79): the pack rounds to nearest; the half read back (exact in 32 bits) tells which side of the float it fell.
             // The read goes through a mask: the optimizer takes an unpack of a pack for the packed float itself (PropagatePack), which would skip the rounding
@@ -677,7 +805,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             if (srcSize == 2 && dstSize == 1 && rnd != 0 && x.Rd != RegisterConsts.RegisterZeroIndex)
             {
-                Operand f = context.FPAbsNeg(src, s.Abs, s.Neg);
+                Operand f = context.FPAbsNeg(src, abs, neg);
                 Operand rd = Register(x.Rd, RegisterType.Gpr);
                 Operand back = context.UnpackHalf2x16Low(context.BitwiseAnd(rd, Const(0xffff)));
                 Operand res = ADirected(context, rnd, rd, context.FPCompareLess(f, back), context.FPCompareLess(back, f), context.FPCompareLess(f, ConstF(0f)));

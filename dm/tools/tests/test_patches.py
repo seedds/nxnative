@@ -241,11 +241,11 @@ class Registry(unittest.TestCase):
             return img
 
         # Both 1st-Chapter (x24/d0) and 2nd-Chapter-style (x25/d1, shifted offset) layouts match with alias_only.
-        for kwargs, want_off, want_old, want_new in (
-            (dict(cap_reg=20, size_reg=24, mul_fp=0, pad_before=0), 0x104, '0090641e', '00d0601e'),
-            (dict(cap_reg=22, size_reg=25, mul_fp=1, pad_before=3), 0x110, '0190641e', '01d0601e'),
+        for words, want_off, want_old, want_new in (
+            (sora_words(0x100, 0x1800, cap_reg=20, size_reg=24, mul_fp=0, pad_before=0), 0x104, '0090641e', '00d0601e'),
+            (sora_words(0x100, 0x1800, cap_reg=22, size_reg=25, mul_fp=1, pad_before=3), 0x110, '0190641e', '01d0601e'),
         ):
-            img = make_image({0x100: sora_words(0x100, 0x1800, **kwargs), 0x500: [0xd65f03c0]})
+            img = make_image({0x100: words, 0x500: [0xd65f03c0]})
             alias, msgs = set(), []
             cuts = resolve(img, 0x2000, [rule], msgs.append, alias_only=alias)
             self.assertEqual(len(cuts), 1, msgs)
@@ -254,17 +254,17 @@ class Registry(unittest.TestCase):
 
         # Fail closed on mutated multiplier, alignment, post-call usage, capacity clobber, missing call, or two callers.
         bad_cases = [
-            dict(fmov_word=0x1e641000),                                    # fmov d0, #8.0
-            dict(align_word=0x9270be18),                                   # 64 KiB align instead of 2 MiB
-            dict(extra_post=(0xaa1803e3,)),                                # extra read of x24 after sub
-            dict(clobber_cap_on_ok=True),                                  # x20 clobbered on success path
-            dict(ok_ldr_word=0xf9400bf5),                                  # wrong stack slot [sp, #0x10]
-            dict(keep_bl_after_sub=False),                                 # x2 does not feed a call
-            dict(cbz_word=NOP),                                            # missing cbz w0
+            ('fmov #8.0', sora_words(0x100, 0x1800, fmov_word=0x1e641000)),
+            ('64 KiB align', sora_words(0x100, 0x1800, align_word=0x9270be18)),
+            ('extra xSize read', sora_words(0x100, 0x1800, extra_post=(0xaa1803e3,))),
+            ('cap clobber on ok', sora_words(0x100, 0x1800, clobber_cap_on_ok=True)),
+            ('wrong out_slot', sora_words(0x100, 0x1800, ok_ldr_word=0xf9400bf5)),
+            ('no bl after sub', sora_words(0x100, 0x1800, keep_bl_after_sub=False)),
+            ('missing cbz w0', sora_words(0x100, 0x1800, cbz_word=NOP)),
         ]
-        for bad in bad_cases:
-            with self.subTest(bad=bad):
-                img = make_image({0x100: sora_words(0x100, 0x1800, **bad), 0x500: [0xd65f03c0]})
+        for label, words in bad_cases:
+            with self.subTest(bad=label):
+                img = make_image({0x100: words, 0x500: [0xd65f03c0]})
                 alias, msgs = set(), []
                 self.assertEqual(resolve(img, 0x2000, [rule], msgs.append, alias_only=alias), [])
                 self.assertEqual(alias, set())

@@ -4541,13 +4541,14 @@ def ue_inline_shaders(d, label, out):
         if why: red(f'{label}: shader at {at:#x} ({st}): {why}')
         out.append((f'{label}#UE{at:x}', st, bytes(ctl), bytes(code)))
     # UE4 also stores Oodle records in {u64 raw size, u32 stored size, code} frames (Borderlands 3).
-    # A stream may encode LSLG without literal bytes. Its framing only nominates a candidate.
+    # Its framing only nominates a candidate. Require room for an LSLG record before calling
+    # the decoder: ordinary asset data in Dispatch resembles a frame that claims 217 raw bytes.
     if _OODLE is not None or (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES')):
         for m in uepak.OODLE_BLOCK.finditer(d):
             at = m.start()
             if at < 12: continue
             raw, n = struct.unpack_from('<QI', d, at - 12)
-            if not 8 <= n < raw <= 1 << 26 or n > len(d) - at: continue
+            if raw < uepak.LSLG_MIN_SIZE or not 8 <= n < raw <= 1 << 26 or n > len(d) - at: continue
             s = oodle_supposed(d[at:at + n], raw)
             if s: take(s, at, probe=True)
 

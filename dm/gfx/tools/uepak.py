@@ -915,9 +915,11 @@ def finish(work, out):
 
 CTL_MAGIC = b'\x34\x12\x76\x98'
 CTL_NVN2 = CTL_MAGIC + b'\xc9\0\0\0'
+MAXWELL_SECTION_MIN = 0x708
+LSLG_MIN_SIZE = 8 + MAXWELL_SECTION_MIN  # the two length words before the control section and the last word read from it
 
 def _maxwell_sections(s, k, control_size=None):
-    if k < 8 or k + 0x708 > len(s): return None
+    if k < 8 or k + MAXWELL_SECTION_MIN > len(s): return None
     nctl, ncode = struct.unpack_from('<I', s, k - 4)[0], struct.unpack_from('<I', s, k + 0x704)[0]
     if control_size is not None and nctl != control_size: return None
     c = k - 4 - ncode

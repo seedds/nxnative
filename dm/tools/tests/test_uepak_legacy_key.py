@@ -80,13 +80,22 @@ class InlineShaderOodle(unittest.TestCase):
         record = b'LSLGSV' + struct.pack('<I', len(code)) + code + struct.pack('<I', len(control)) + control
         stream = b'\x8c\x0c' + b'encoded header'
         false_stream = b'\x8c\x0c' + b'not a shader'
-        false_frame = struct.pack('<QI', 1024, len(false_stream)) + false_stream
+        false_frame = struct.pack('<QI', len(record), len(false_stream)) + false_stream
         frame = struct.pack('<QI', len(record), len(stream)) + stream
         out = []
         with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed', side_effect=[None, record]) as decode:
             ss.ue_inline_shaders(false_frame + frame, '/Game.pak#M', out)
         self.assertEqual(decode.call_count, 2)
         self.assertEqual(out, [(f'/Game.pak#M#UE{len(false_frame) + 12:x}', 'vs', bytes(control), code)])
+
+    def test_frame_too_short_for_lslg_never_reaches_the_decoder(self):
+        stream = b'\x8c\x06' + bytes(6)
+        frame = struct.pack('<QI', 217, len(stream)) + stream
+        with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed') as decode:
+            out = []
+            ss.ue_inline_shaders(frame, '/Game.pak#M', out)
+        decode.assert_not_called()
+        self.assertEqual(out, [])
 
     def test_literal_inside_compressed_data_is_not_a_stored_shader(self):
         control = bytearray(0x880)

@@ -958,6 +958,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `shader_split.py` finds bounded frames by the stream header, then validates the decoded `LSLG` record's stage, control section and code. It also validates stored candidates before accepting them. A rejected candidate leaves subsequent shader records eligible for discovery.
 - **Found on:** [Borderlands 3](../../dm/games/01009970122E4000/README.md).
 
+### Undersized Oodle frame candidates abort the shader scanner's decoder
+
+- **Symptom:** `the game's decoder in the Mac host failed on a 8 → 217 byte stream` in the Unreal shader split. The worker loses its decoder and reports subsequent pak entries as unreadable.
+- **Cause:** Ordinary cooked package bytes matched the framed Oodle search. Its declared decoded size could never hold an `LSLG` record. Dispatch's Oodle entered its error logger, which reached the SDK's stdio path and aborted in the decoder process.
+- **Fix:** `ue_inline_shaders` checks the minimum decoded size required by the `LSLG` parser before probing a framed stream. Real pak blocks take the archive reader's separate decode path.
+- **Found on:** [Dispatch](../../dm/games/01008BA02525A000/README.md#found-on-this-game).
+
 ### Unreal inline shader scan stalls on large pak entries
 
 - **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.

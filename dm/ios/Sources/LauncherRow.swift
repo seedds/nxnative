@@ -165,6 +165,7 @@ enum Symbols {
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
         "DM_PAD_PRESS_TO_JOIN": "person.badge.plus",
+        "DM_KBD_PLAYER": "keyboard",
         "DM_PAD_BACKGROUND": "macwindow.on.rectangle",
         "DM_STICK_DEADZONE_L": "l.joystick",
         "DM_STICK_DEADZONE_R": "r.joystick",

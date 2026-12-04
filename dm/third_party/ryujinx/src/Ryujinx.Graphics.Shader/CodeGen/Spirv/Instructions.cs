@@ -2112,6 +2112,11 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
         // which triggers a severe LICMPass / MemorySSAUpdater compile-time blowup in Apple's Metal frontend (issue #3661).
         internal static void EmitSparseStorageHelpers(CodeGenContext context)
         {
+            if (context.SparseStorageLookup == null && context.SparseStorageLoad == null && context.SparseStorageStore == null)
+            {
+                return;
+            }
+
             SpvInstruction u32 = context.TypeU32(), u64 = context.TypeInt(64, 0), boolean = context.TypeBool();
             SpvInstruction uvec4 = context.TypeVector(u32, 4), zero64 = context.Constant(u64, 0UL);
 

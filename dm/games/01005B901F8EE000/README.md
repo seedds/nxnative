@@ -12,6 +12,6 @@ Switch update 1.1.0 (`v262144`), Nintendo SDK 18.3.2, Unity 2022.3.52f1 IL2CPP, 
 
 ## Mac playtest
 
-Completed Chapter 1 on Apple M6 and macOS 27.0.1 with game networking off. The provisional Mac package used `230a4668aaf6` and shader chain `c530e37ad90e`. The host detected two DualSense controllers, reported the Full Version Unlocker, and loaded the [Epic Online Services NRO offline](../../../docs/reference/services.md#online-sdks-in-nros).
+Completed Chapter 1 in two-player local co-op with two DualSense controllers on Apple M6 and macOS 27.0.1. Game networking was off. The provisional Mac package used `230a4668aaf6` and shader chain `c530e37ad90e`. The host reported the Full Version Unlocker and loaded the [Epic Online Services NRO offline](../../../docs/reference/services.md#online-sdks-in-nros).
 
 The session lasted about seven and a half minutes. The host logged about 25,200 presented frames, a median window p50 of 16.68 ms and p95 of 17.12 ms, 15 save commits, and exit status 0 after quitting from the Home prompt. The log recorded a 5.22-second frame and one thread-suspend warning early in the session. Audio reported 132 underruns in the first callback window and zero in later windows. The host saved 54 pipeline bases on exit. Later chapters, online play and iPhone gameplay remain unverified.

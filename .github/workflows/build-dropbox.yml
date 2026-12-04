@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       dropbox_url:
-        description: "Dropbox shared link to a .zip (NSP/dump) or .nup file"
+        description: "Dropbox shared link to .zip, .xci, .nsp, .nsz, .xcz or .nup"
         required: true
         type: string
       app_name:
@@ -56,15 +56,20 @@ jobs:
           mkdir -p "$RUNNER_TEMP/game-input" "$RUNNER_TEMP/nxnative-work" "$RUNNER_TEMP/output" "$RUNNER_TEMP/debug"
           python3 - "$DROPBOX_URL" "$RUNNER_TEMP/game-input/download" <<'PY'
           import sys
-          from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+          from pathlib import PurePosixPath
+          from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse, unquote
           u = urlparse(sys.argv[1].strip())
           if u.scheme != "https" or u.hostname not in {"dropbox.com", "www.dropbox.com"}:
               raise SystemExit("Input must be an HTTPS Dropbox shared link")
           q = dict(parse_qsl(u.query, keep_blank_values=True))
           q["dl"] = "1"
-          print(urlunparse(u._replace(query=urlencode(q))), file=open(sys.argv[2] + ".url", "w"))
+          with open(sys.argv[2] + ".url", "w") as f:
+              f.write(urlunparse(u._replace(query=urlencode(q))))
+          with open(sys.argv[2] + ".ext", "w") as f:
+              f.write(PurePosixPath(unquote(u.path)).suffix.lower())
           PY
           URL="$(cat "$RUNNER_TEMP/game-input/download.url")"
+          EXT="$(cat "$RUNNER_TEMP/game-input/download.ext")"
           curl --fail --location --retry 5 --retry-all-errors --connect-timeout 30 "$URL" -o "$RUNNER_TEMP/game-input/download"
           file "$RUNNER_TEMP/game-input/download"
           if unzip -tq "$RUNNER_TEMP/game-input/download" >/dev/null 2>&1; then
@@ -72,10 +77,20 @@ jobs:
             ditto -x -k "$RUNNER_TEMP/game-input/download" "$RUNNER_TEMP/game-input/unpacked"
             INPUT_PATH="$RUNNER_TEMP/game-input/unpacked"
           else
-            INPUT_PATH="$RUNNER_TEMP/game-input/download"
-            case "$URL" in
-              *.nup*) mv "$INPUT_PATH" "$RUNNER_TEMP/game-input/game.nup"; INPUT_PATH="$RUNNER_TEMP/game-input/game.nup" ;;
-              *) echo "Dropbox download is not a ZIP or NUP container. Provide a ZIP of an NSP/dump folder or a .nup shared link." >&2; exit 1 ;;
+            case "$EXT" in
+              .xci|.nsp|.nsz|.xcz)
+                mkdir -p "$RUNNER_TEMP/game-input/packages"
+                mv "$RUNNER_TEMP/game-input/download" "$RUNNER_TEMP/game-input/packages/game$EXT"
+                INPUT_PATH="$RUNNER_TEMP/game-input/packages"
+                ;;
+              .nup)
+                mv "$RUNNER_TEMP/game-input/download" "$RUNNER_TEMP/game-input/game.nup"
+                INPUT_PATH="$RUNNER_TEMP/game-input/game.nup"
+                ;;
+              *)
+                echo "Unsupported Dropbox file. Use a ZIP of an NSP/XCI/dump folder, or a direct .xci, .nsp, .nsz, .xcz or .nup link whose shared URL path includes the file extension." >&2
+                exit 1
+                ;;
             esac
           fi
           echo "GAME_INPUT=$INPUT_PATH" >> "$GITHUB_ENV"

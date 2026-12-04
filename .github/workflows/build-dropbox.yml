@@ -21,7 +21,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 360
     steps:
       - name: Checkout

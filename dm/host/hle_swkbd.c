@@ -18,6 +18,7 @@
 // No window and DM_KBD unset: return as cancel (no popup, no hang). DM_KBD="text": no popup, return that text directly as OK (windowless testing / lockstep comparison).
 #include "hle.h"
 #include <stddef.h>
+#include <time.h>
 #include <unistd.h>
 #include "front.h"
 
@@ -144,8 +145,12 @@ _Static_assert(offsetof(ikb_str_arg, length) == 0x3ec && offsetof(ikb_str_arg, c
 typedef void (*ikb_cb1)(const ikb_str_arg *);
 // state: what Calc returns (nn::swkbd::State as Monster Hunter Rise reads it at main+0x6fb3e6c: it finishes an entered name only when Calc returns 1 after a non-zero value):
 // 0 until initialization has finished, 1 ready / hidden, 3 shown. The hook used to return nothing, leaving w0 as whatever the host last held
-static struct { const void *kb; ikb_cb0 cancel, fin_init, released, finished; ikb_cb1 enter, changed; int pending, fin_init_due, released_due, finished_due, max_len, state; } g_ikb[4];   // finished: called on the Calc after Disappear (the keyboard has closed)
+static struct { const void *kb; ikb_cb0 cancel, fin_init, released, finished; ikb_cb1 enter, changed; int pending, fin_init_due, released_due, finished_due, max_len, state, deliver, deliver_kind, close_due, last_ret; ikb_cb1 d_enter, d_changed; ikb_cb0 d_cancel; uint64_t appear_ns; } g_ikb[4];   // finished: called on the Calc after Disappear (the keyboard has closed)
 static pthread_mutex_t g_ikb_mu = PTHREAD_MUTEX_INITIALIZER;
+// The input box waits DM_SWKBD_DELAY_MS (default 500) after Appear: the game keeps running with the keyboard shown, so the screen it opens the keyboard on (GRID Autosport's
+// "ENTER SURNAME", faded in) is drawn before the box, which stops the game while it is up, comes over it. 0 asks on the first Calc, as before
+static uint64_t ikb_now_ns(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return (uint64_t)t.tv_sec * 1000000000ull + (uint64_t)t.tv_nsec; }
+static uint64_t ikb_delay_ns(void) { const char *e = getenv("DM_SWKBD_DELAY_MS"); long ms = e ? strtol(e, NULL, 10) : 500; return ms > 0 ? (uint64_t)ms * 1000000ull : 0; }
 static int ikb_slot(const void *kb) {   // the caller holds the lock
     for (int i = 0; i < 4; i++) if (g_ikb[i].kb == kb) return i;
     for (int i = 0; i < 4; i++) if (!g_ikb[i].kb) { g_ikb[i].kb = kb; return i; }
@@ -177,23 +182,54 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard27SetFinishedKeyboardCallbackEPFvvE", "in
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE", "inline keyboard appears: the next Calc asks for the text (DM_KBD or the front end's input box)", void, h_ikb_Appear, void *kb, const void *arg) {
     int32_t max = 0; if (arg) memcpy(&max, (const uint8_t *)arg + 0x20, 4);
-    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].pending = 1; g_ikb[i].state = 3; g_ikb[i].max_len = max > 0 && max <= 500 ? max : 0; } pthread_mutex_unlock(&g_ikb_mu);
-    LOG("swkbd: inline keyboard Appear %p (at most %d characters) → text asked for on the next tick", kb, max);
+    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].pending = 1; g_ikb[i].appear_ns = ikb_now_ns(); g_ikb[i].state = 3; g_ikb[i].max_len = max > 0 && max <= 500 ? max : 0; } pthread_mutex_unlock(&g_ikb_mu);
+    LOG("swkbd: inline keyboard Appear %p (at most %d characters) → text asked for on the next tick; callbacks enter %p changed %p cancel %p finished %p", kb, max,
+        i >= 0 ? (void *)g_ikb[i].enter : NULL, i >= 0 ? (void *)g_ikb[i].changed : NULL, i >= 0 ? (void *)g_ikb[i].cancel : NULL, i >= 0 ? (void *)g_ikb[i].finished : NULL);
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard9DisappearEv", "inline keyboard hidden: the finished callback follows on the next Calc", void, h_ikb_Disappear, void *kb) {
     pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].pending = 0; g_ikb[i].finished_due = 1; if (g_ikb[i].state) g_ikb[i].state = 1; } pthread_mutex_unlock(&g_ikb_mu);
+    LOG("swkbd: inline keyboard Disappear %p (finished callback on the next Calc)", kb);
 }
-HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame update: a pending Appear gets the text and the game's callbacks; returns the keyboard state", int, h_ikb_Calc, void *kb) {
+// The echo: on hardware the keyboard answers Appear (and SetInputText) with a changed-string callback holding the text it starts from, before anything is typed.
+// GRID Autosport (SDK 8, Feral's CFeralVirtualKeyboard) sets a flag when it opens the keyboard (main+0x23c554, [kb+0x6b] = 1) that drops the first changed-string callback
+// as that echo (main+0x23c930), and builds the name only from later ones, one key event per character between its count and the cursor at +0x3f8; its enter and cancel
+// callbacks are empty (main+0x23ca60, main+0x23ca70) and A confirms. Without the echo the typed name was the one dropped, the box
+// stayed empty and A asked again. DM_SWKBD_ECHO=0 leaves it out
+static void ikb_changed_with_echo(ikb_cb1 changed, const ikb_str_arg *a) {
+    if (!changed) return;
+    const char *e = getenv("DM_SWKBD_ECHO");
+    if (!(e && *e == '0')) { static ikb_str_arg empty; memset(&empty, 0, sizeof empty); changed(&empty); }
+    changed(a);
+}
+static int ikb_calc_inner(void *kb) {
     ikb_cb0 fn = NULL, init = NULL, rel = NULL, fin = NULL; ikb_cb1 enter = NULL, changed = NULL; int ask = 0, max = 0;
     pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb);
     if (i >= 0 && g_ikb[i].fin_init_due) { if (!g_ikb[i].state) g_ikb[i].state = 1; if (g_ikb[i].fin_init) { g_ikb[i].fin_init_due = 0; init = g_ikb[i].fin_init; } }
     if (i >= 0 && g_ikb[i].released_due && g_ikb[i].released) { g_ikb[i].released_due = 0; rel = g_ikb[i].released; }
     if (i >= 0 && g_ikb[i].finished_due) { g_ikb[i].finished_due = 0; fin = g_ikb[i].finished; }
-    if (i >= 0 && g_ikb[i].pending) { g_ikb[i].pending = 0; ask = 1; fn = g_ikb[i].cancel; enter = g_ikb[i].enter; changed = g_ikb[i].changed; max = g_ikb[i].max_len; }
+    // staged close (DM_SWKBD_STAGED, on by default): as on hardware the game sees the keyboard shown (3) on the Calc that asked for the text, gets the callbacks (or the
+    // cancel) on the next Calc while it is still shown, and sees it closed (1) only on the one after; before, the Calc that asked returned 1 at once, so a game never saw
+    // the keyboard shown. Not measured on its own: GRID Autosport's name entry worked with this and the echo below together (DM_SWKBD_STAGED=0 gives the old order)
+    int deliver = 0; ikb_cb1 d_enter = NULL, d_changed = NULL; ikb_cb0 d_cancel = NULL;
+    if (i >= 0 && g_ikb[i].close_due) { g_ikb[i].close_due = 0; g_ikb[i].state = 1; }
+    if (i >= 0 && g_ikb[i].deliver) { g_ikb[i].deliver = 0; g_ikb[i].close_due = 1; deliver = g_ikb[i].deliver_kind; d_enter = g_ikb[i].d_enter; d_changed = g_ikb[i].d_changed; d_cancel = g_ikb[i].d_cancel; }
+    if (i >= 0 && g_ikb[i].pending && ikb_now_ns() - g_ikb[i].appear_ns >= ikb_delay_ns()) { g_ikb[i].pending = 0; ask = 1; fn = g_ikb[i].cancel; enter = g_ikb[i].enter; changed = g_ikb[i].changed; max = g_ikb[i].max_len; }
     pthread_mutex_unlock(&g_ikb_mu);
     if (init) init();   // guest code, called on the guest thread that called Calc (as on hardware)
     if (rel) rel();
-    if (fin) fin();
+    if (fin) { LOG("swkbd: inline keyboard %p finished callback", kb); fin(); }
+    static ikb_str_arg a;   // one keyboard request at a time; static keeps 1 KB off the guest stack, and keeps the text for a staged delivery
+    if (deliver == 2) {   // a staged cancel: the cancel callback while the keyboard is still shown, closed on the next Calc (leaving the name screen with B stayed stuck otherwise)
+        LOG("swkbd: inline keyboard %p staged delivery: cancel callback (keyboard still shown)", kb);
+        if (d_cancel) d_cancel();
+        return 3;
+    }
+    if (deliver) {
+        LOG("swkbd: inline keyboard %p staged delivery: changed-string and enter callbacks (keyboard still shown)", kb);
+        ikb_changed_with_echo(d_changed, &a);
+        if (d_enter) d_enter(&a);
+        return 3;
+    }
     if (!ask) return i >= 0 ? g_ikb[i].state : 0;
     char text[502 * 3 + 1]; int r = 0;
     if (enter) {   // as swkbd_show: DM_KBD answers without a box; the guest clock stands still while the box is up
@@ -202,14 +238,30 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
         else { guest_clock_freeze_for(2, 1); r = front_text_input("", "", "", "", max, text, sizeof text); guest_clock_freeze_for(2, 0); }
     }
     LOG("swkbd: inline keyboard %p → %s%s%s", kb, r > 0 ? "OK '" : enter ? "cancel" : "no enter callback, cancel", r > 0 ? text : "", r > 0 ? "'" : "");
-    pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) g_ikb[i].state = 1; pthread_mutex_unlock(&g_ikb_mu);   // the keyboard closes once the text is decided or cancelled
+    const char *st = getenv("DM_SWKBD_STAGED"); int staged = !(st && *st == '0');
+    if (r <= 0 || !staged) { pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) g_ikb[i].state = 1; pthread_mutex_unlock(&g_ikb_mu); }   // unstaged: the keyboard closes once the text is decided or cancelled
+    if (r <= 0 && staged) {
+        pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) { g_ikb[i].deliver = 1; g_ikb[i].deliver_kind = 2; g_ikb[i].d_cancel = fn; g_ikb[i].state = 3; } pthread_mutex_unlock(&g_ikb_mu);
+        return 3;
+    }
     if (r <= 0) { if (fn) fn(); return 1; }
-    static ikb_str_arg a; memset(&a, 0, sizeof a);   // one keyboard request at a time; static keeps 1 KB off the guest stack
+    memset(&a, 0, sizeof a);
     size_t n = swkbd_u8_to_u16(text, max > 0 ? (size_t)max : 500, a.str, 502);
     a.length = (int32_t)n; a.cursor = (int32_t)n;
-    if (changed) changed(&a);
+    LOG("swkbd: inline keyboard %p text handed over, %zu characters%s", kb, n, staged ? " (staged: callbacks on the next Calc)" : "");
+    if (staged) {
+        pthread_mutex_lock(&g_ikb_mu); if (g_ikb[i].kb == kb) { g_ikb[i].deliver = 1; g_ikb[i].deliver_kind = 1; g_ikb[i].d_enter = enter; g_ikb[i].d_changed = changed; g_ikb[i].state = 3; } pthread_mutex_unlock(&g_ikb_mu);
+        return 3;
+    }
+    ikb_changed_with_echo(changed, &a);
     enter(&a);
     return 1;
+}
+HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame update: a pending Appear gets the text and the game's callbacks; returns the keyboard state", int, h_ikb_Calc, void *kb) {
+    int r = ikb_calc_inner(kb);
+    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); int prev = i >= 0 ? g_ikb[i].last_ret : -1; if (i >= 0) g_ikb[i].last_ret = r; pthread_mutex_unlock(&g_ikb_mu);
+    if (i >= 0 && prev != r) LOG("swkbd: inline keyboard %p Calc returns %d (was %d)", kb, r, prev);   // state changes only
+    return r;
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard29SetFinishedInitializeCallbackEPFvvE", "inline keyboard: records the finished-initialize callback, called on the next Calc after Initialize", void, h_ikb_SetFinInit, void *kb, ikb_cb0 fn) {
     pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) g_ikb[i].fin_init = fn; pthread_mutex_unlock(&g_ikb_mu);

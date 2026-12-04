@@ -97,6 +97,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_pad_hid_mac
 	$(B)/t_pad_gip_mac
 	$(B)/t_pad_pro
+	$(B)/t_stick_deadzone
 	$(B)/t_switch2
 	$(B)/t_haptics
 	$(B)/t_haptics_apple
@@ -414,13 +415,13 @@ run: $(B)/t_ctrl_prompt
 $(B)/t_ctrl_prompt: t_ctrl_prompt.c ../ctrl_prompt.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -I.. -o $@ t_ctrl_prompt.c
 run: $(B)/t_motion_pro $(B)/t_motion_pro_mac $(B)/t_pad_hid_mac $(B)/t_jc1
-$(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../hle_haptics.h ../dm_input.h | $(B)
+$(B)/t_jc1: t_jc1.c ../pad_jc1.h ../pad_pro.h ../stick_deadzone.h ../hle_haptics.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_jc1.c
 $(B)/t_motion_pro: t_motion_pro.c ../motion_pro.h ../motion_fusion.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -fsanitize=address,undefined -o $@ t_motion_pro.c
-$(B)/t_pad_hid_mac: t_pad_hid_mac.m ../pad_hid_mac.h ../pad_hid.h ../pad_steam.h ../pad_pro.h ../pad_jc1.h ../hle_haptics.h ../motion_pro.h ../motion_fusion.h ../dm_input.h | $(B)
+$(B)/t_pad_hid_mac: t_pad_hid_mac.m ../pad_hid_mac.h ../pad_hid.h ../pad_steam.h ../pad_pro.h ../pad_jc1.h ../stick_deadzone.h ../hle_haptics.h ../motion_pro.h ../motion_fusion.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid_mac.m -framework Foundation -framework GameController -framework IOKit
-$(B)/t_motion_pro_mac: t_motion_pro_mac.m ../motion_pro_mac.h ../motion_pro.h ../motion_fusion.h ../pad_pro.h ../dm_input.h | $(B)
+$(B)/t_motion_pro_mac: t_motion_pro_mac.m ../motion_pro_mac.h ../motion_pro.h ../motion_fusion.h ../pad_pro.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_motion_pro_mac.m -framework Foundation -framework GameController -framework IOKit
 $(B)/t_hid: t_hid.c ../hle_hid.c ../motion_fusion.h ../hle_haptics.c ../hle_haptics.h ../pad_slots.h ../dm_input.h ../hle_bigstack.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_hid.c ../hle_haptics.c ../hle_bigstack.c
@@ -651,22 +652,24 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
-$(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../dm_input.h | $(B)
+$(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid.c
 run: $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_gip_mac
-$(B)/t_pad_gip: t_pad_gip.c ../pad_gip.h ../pad_hid.h ../dm_input.h | $(B)
+$(B)/t_pad_gip: t_pad_gip.c ../pad_gip.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_gip.c
-$(B)/t_pad_xusb: t_pad_xusb.c ../pad_xusb.h ../pad_hid.h ../dm_input.h | $(B)
+$(B)/t_pad_xusb: t_pad_xusb.c ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_xusb.c
-$(B)/t_pad_gip_mac: t_pad_gip_mac.m ../pad_gip_mac.h ../pad_gip.h ../pad_xusb.h ../pad_hid.h ../pad_slots.h ../dm_input.h | $(B)
+$(B)/t_pad_gip_mac: t_pad_gip_mac.m ../pad_gip_mac.h ../pad_gip.h ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../pad_slots.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_gip_mac.m -framework Foundation -framework IOKit -framework IOUSBHost
 run: $(B)/t_pad_steam
-$(B)/t_pad_steam: t_pad_steam.c ../pad_steam.h ../pad_hid.h ../dm_input.h | $(B)
+$(B)/t_pad_steam: t_pad_steam.c ../pad_steam.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_steam.c
-run: $(B)/t_pad_pro
-$(B)/t_pad_pro: t_pad_pro.c ../pad_pro.h ../dm_input.h | $(B)
+run: $(B)/t_pad_pro $(B)/t_stick_deadzone
+$(B)/t_pad_pro: t_pad_pro.c ../pad_pro.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_pro.c
-$(B)/t_switch2: t_switch2.c ../switch2_proto.h ../dm_input.h | $(B)
+$(B)/t_stick_deadzone: t_stick_deadzone.c ../stick_deadzone.h ../pad_hid.h ../pad_gip.h ../pad_xusb.h ../pad_pro.h ../pad_jc1.h ../switch2_proto.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_stick_deadzone.c
+$(B)/t_switch2: t_switch2.c ../switch2_proto.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_switch2.c
 
 # Line coverage (../../sanitizers/coverage.mk): make coverage builds every test of run into $(B)/cov with COV_FLAGS, runs them and writes $(B)/cov/coverage.lcov.

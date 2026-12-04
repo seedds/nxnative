@@ -23,6 +23,7 @@
 #include <pthread.h>
 #include "dm.h"
 #include "dm_input.h"
+#include "stick_deadzone.h"
 #include "front.h"
 #include "game_profile.h"
 #include "haptics_apple.h"
@@ -877,7 +878,6 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge, g_press_to_join;
-static int32_t axis(float v) { return (int32_t)(fmaxf(-1.f, fminf(1.f, v)) * 32767); }
 static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
 static void npad_name(int p, char *out, size_t cap);
@@ -898,7 +898,11 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
     dm_haptics_apple_controller(p, c);
-    dm_pad_set_player(p, m, axis(lx), axis(ly), axis(rx), axis(ry));
+    int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+    int32_t st[4];
+    stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+    stick_deadzone_stick_f(rx, ry, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
+    dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
 }
 // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
 // Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
@@ -995,6 +999,8 @@ static void pads_start(void) {
     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
     if (g_press_to_join) LOG("front end: a controller becomes a player at its first button press, the lowest player free (DM_PAD_PRESS_TO_JOIN)");
+    { int dzl = stick_deadzone_env(0), dzr = stick_deadzone_env(1);
+      if (dzl >= 0 || dzr >= 0) LOG("front end: controller stick deadzone override: L=%d%% R=%d%% (-1 keeps backend default)", dzl, dzr); }
     if (dm_switch2_start(&g_s2front)) LOG("front end: Switch 2 controllers: hold Sync on one to use it (no bonding on iOS: again after each start)");
 }
 static BOOL merge_pads_left(GCController *gone) {

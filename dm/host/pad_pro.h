@@ -9,6 +9,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include "dm_input.h"
+#include "stick_deadzone.h"
 
 enum { PAD_PRO_MIDDLE = 2048, PAD_PRO_REST_MAX = 500, PAD_PRO_REACH_MIN = 1200, PAD_PRO_DEAD_PCT = 7 };
 typedef struct { int seen, cal[2], rest[4], reach[4][2]; } pad_pro;   // cal: the stick's calibration came from the pad (1 factory, 2 user); reach: below, above the rest
@@ -67,6 +68,11 @@ static inline uint64_t pad_pro_buttons(const uint8_t *r) {
     for (size_t i = 0; i < sizeof map / sizeof *map; i++) if (r[map[i].at] & map[i].bit) m |= map[i].btn;
     return m;
 }
+static inline float pad_pro_axis_norm(pad_pro *s, int a, int raw) {
+    int v = raw - s->rest[a], mag = abs(v), *reach = &s->reach[a][v > 0];
+    if (mag > *reach && !s->cal[a / 2]) *reach = mag;   // a calibrated reach stays, and past it reads full
+    return *reach > 0 ? (float)v / (float)*reach : 0.f;
+}
 static inline int32_t pad_pro_axis(pad_pro *s, int a, int raw) {
     int v = raw - s->rest[a], mag = abs(v), *reach = &s->reach[a][v > 0];
     if (mag > *reach && !s->cal[a / 2]) *reach = mag;   // a calibrated reach stays, and past it reads full
@@ -84,6 +90,16 @@ static inline int pad_pro_decode(pad_pro *s, const uint8_t *r, size_t len, uint6
         for (int a = 0; a < 4; a++) { s->rest[a] = abs(raw[a] - PAD_PRO_MIDDLE) <= PAD_PRO_REST_MAX ? raw[a] : PAD_PRO_MIDDLE; s->reach[a][0] = s->reach[a][1] = PAD_PRO_REACH_MIN; }
     }
     *m = pad_pro_buttons(r);
-    for (int a = 0; a < 4; a++) st[a] = pad_pro_axis(s, a, raw[a]);
+    for (int stick = 0; stick < 2; stick++) {
+        int pct = stick_deadzone_env(stick);
+        if (pct >= 0) {
+            float nx = pad_pro_axis_norm(s, 2 * stick, raw[2 * stick]);
+            float ny = pad_pro_axis_norm(s, 2 * stick + 1, raw[2 * stick + 1]);
+            stick_deadzone_stick_f(nx, ny, pct / 100.0f, &st[2 * stick], &st[2 * stick + 1]);
+        } else {
+            st[2 * stick] = pad_pro_axis(s, 2 * stick, raw[2 * stick]);
+            st[2 * stick + 1] = pad_pro_axis(s, 2 * stick + 1, raw[2 * stick + 1]);
+        }
+    }
     return 1;
 }

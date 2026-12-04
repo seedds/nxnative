@@ -14,6 +14,7 @@
 #include <string.h>
 #include <math.h>
 #include "dm_input.h"
+#include "stick_deadzone.h"
 
 #define S2_COMPANY_ID 0x0553
 #define S2_VENDOR_ID  0x057E
@@ -177,19 +178,24 @@ static inline float s2_cal_dead_own(const s2_cal *c) {
     return share >= S2_DEAD_MIN && share <= S2_DEAD_MAX ? share : 0;
 }
 static inline float s2_cal_dead_share(const s2_cal *c) { float own = s2_cal_dead_own(c); return own > 0 ? own : S2_DEAD_SHARE; }
-// A stick in -1..1 (x right, y up): each axis over its travel on that side of the centre, then a round dead zone (the stick's own, s2_cal_dead_share), and past it the deflection
-// scaled back to start at 0, as pad_hid_stick does. A stick that comes to rest a little off its centre reads 0, and the output grows from 0 at the dead zone's edge instead of
-// jumping to it, and a small movement keeps both axes (a dead zone per axis would zero the smaller one). Each axis is clamped after the scale.
+static inline float s2_cal_default_dead(const s2_cal *c) {
+    s2_cal d; if (!c || !c->valid) { s2_cal_default(&d); if (c) d.dead = c->dead; c = &d; }
+    return s2_cal_dead_share(c);
+}
+// A stick in -1..1 (x right, y up): each axis over its travel on that side of the centre, then a round dead zone (the stick's own, s2_cal_dead_share, or DM_STICK_DEADZONE_L / _R),
+// and past it the deflection scaled back to start at 0, as pad_hid_stick does. A stick that comes to rest a little off its centre reads 0, and the output grows from 0 at the dead zone's
+// edge instead of jumping to it, and a small movement keeps both axes (a dead zone per axis would zero the smaller one). Each axis is clamped after the scale.
 // Before (2026-11), each axis had its own dead zone of 40 raw counts with no scale: a Pro Controller 2's right stick comes to rest 0 to 60 counts off its centre, so it read 0 or
 // a constant 3 to 5 % after a release, and Breath of the Wild, which decides at the start of an aim whether the right stick is in use, left motion aiming off about half the time.
-static inline void s2_cal_apply(const s2_cal *c, uint16_t rawx, uint16_t rawy, float *x, float *y) {
+static inline void s2_cal_apply_dead(const s2_cal *c, uint16_t rawx, uint16_t rawy, float dead, float *x, float *y) {
     s2_cal d; if (!c || !c->valid) { s2_cal_default(&d); if (c) d.dead = c->dead; c = &d; }
     float sx = (float)rawx - c->cx, sy = (float)rawy - c->cy;
     float tx = sx >= 0 ? c->maxx : c->minx, ty = sy >= 0 ? c->maxy : c->miny;
-    float nx = tx > 0 ? sx / tx : 0, ny = ty > 0 ? sy / ty : 0, r = sqrtf(nx * nx + ny * ny), dead = s2_cal_dead_share(c);
-    if (r <= dead) { *x = *y = 0; return; }
-    float k = (r - dead) / (1 - dead) / r; nx *= k; ny *= k;
-    *x = fminf(fmaxf(nx, -1.f), 1.f); *y = fminf(fmaxf(ny, -1.f), 1.f);
+    float nx = tx > 0 ? sx / tx : 0, ny = ty > 0 ? sy / ty : 0;
+    stick_deadzone_apply_f(nx, ny, dead, x, y);
+}
+static inline void s2_cal_apply(const s2_cal *c, uint16_t rawx, uint16_t rawy, float *x, float *y) {
+    s2_cal_apply_dead(c, rawx, rawy, s2_cal_default_dead(c), x, y);
 }
 
 // Player LED patterns of the console for players 1..8
@@ -218,17 +224,21 @@ static inline uint64_t s2_buttons(uint32_t b, int joycon, int alone) {
 // right's the right stick); one Joy-Con alone is used sideways. Returns 0 when the pad holds no controller.
 static inline int s2_pad_input(const s2_pad_state *p, uint64_t *buttons, int32_t st[4]) {
     float x, y; uint64_t m = 0; st[0] = st[1] = st[2] = st[3] = 0;
-#define STICK(i, dev, c, rx_, ry_) do { s2_cal_apply(&(dev)->cal[c], rx_, ry_, &x, &y); st[i] = (int32_t)lrintf(x * DM_STICK_MAX); st[(i) + 1] = (int32_t)lrintf(y * DM_STICK_MAX); } while (0)
+#define STICK(i, side, dev, c, rx_, ry_) do { \
+    const s2_cal *cal_ = &(dev)->cal[c]; \
+    s2_cal_apply_dead(cal_, rx_, ry_, stick_deadzone_for(side, s2_cal_default_dead(cal_)), &x, &y); \
+    st[i] = (int32_t)lrintf(x * DM_STICK_MAX); st[(i) + 1] = (int32_t)lrintf(y * DM_STICK_MAX); \
+} while (0)
     if (p->pro.have) {
         m = s2_buttons(p->pro.r.buttons, 0, 0);
-        STICK(0, &p->pro, 0, p->pro.r.lx, p->pro.r.ly); STICK(2, &p->pro, 1, p->pro.r.rx, p->pro.r.ry);
+        STICK(0, 0, &p->pro, 0, p->pro.r.lx, p->pro.r.ly); STICK(2, 1, &p->pro, 1, p->pro.r.rx, p->pro.r.ry);
     } else if (p->left.have && p->right.have) {
         m = s2_buttons(p->left.r.buttons, 1, 0) | s2_buttons(p->right.r.buttons, 1, 0);
-        STICK(0, &p->left, 0, p->left.r.lx, p->left.r.ly); STICK(2, &p->right, 0, p->right.r.rx, p->right.r.ry);
+        STICK(0, 0, &p->left, 0, p->left.r.lx, p->left.r.ly); STICK(2, 1, &p->right, 0, p->right.r.rx, p->right.r.ry);
     } else if (p->left.have) {
-        m = s2_buttons(p->left.r.buttons, 1, 1); STICK(0, &p->left, 0, p->left.r.lx, p->left.r.ly);
+        m = s2_buttons(p->left.r.buttons, 1, 1); STICK(0, 0, &p->left, 0, p->left.r.lx, p->left.r.ly);
     } else if (p->right.have) {
-        m = s2_buttons(p->right.r.buttons, 1, 1); STICK(0, &p->right, 0, p->right.r.rx, p->right.r.ry);   // sideways, its stick is the left stick
+        m = s2_buttons(p->right.r.buttons, 1, 1); STICK(0, 1, &p->right, 0, p->right.r.rx, p->right.r.ry);   // sideways, its stick is the left stick
     } else return 0;
 #undef STICK
     *buttons = m;
@@ -425,7 +435,9 @@ static inline uint64_t s2_joy_buttons(uint32_t b, int right) {
     return m;
 }
 static inline void s2_joy_stick(const s2_dev *d, int right, int32_t out[2]) {
-    float x, y; s2_cal_apply(&d->cal[0], right ? d->r.rx : d->r.lx, right ? d->r.ry : d->r.ly, &x, &y);
+    float x, y;
+    s2_cal_apply_dead(&d->cal[0], right ? d->r.rx : d->r.lx, right ? d->r.ry : d->r.ly,
+                      stick_deadzone_for(right, s2_cal_default_dead(&d->cal[0])), &x, &y);
     out[0] = (int32_t)lrintf(x * DM_STICK_MAX); out[1] = (int32_t)lrintf(y * DM_STICK_MAX);
 }
 

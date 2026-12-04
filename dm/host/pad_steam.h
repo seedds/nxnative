@@ -88,8 +88,8 @@ static void pad_steam_switch(const pad_steam *p, uint32_t b, uint64_t *m, int32_
         if (b & PAD_STEAM_LPAD_RIGHT) o |= DM_BTN_RIGHT;
     }
     *m = o;
-    pad_hid_stick(pad_steam_axis(p->stick[0]), pad_steam_axis(p->stick[1]), &s[0], &s[1]);
-    if (b & PAD_STEAM_RPAD_TOUCH) pad_hid_stick(pad_steam_axis(p->rpad[0]), pad_steam_axis(p->rpad[1]), &s[2], &s[3]);
+    pad_hid_stick_dz(pad_steam_axis(p->stick[0]), pad_steam_axis(p->stick[1]), stick_deadzone_for(0, PAD_HID_DEAD), &s[0], &s[1]);
+    if (b & PAD_STEAM_RPAD_TOUCH) pad_hid_stick_dz(pad_steam_axis(p->rpad[0]), pad_steam_axis(p->rpad[1]), stick_deadzone_for(1, PAD_HID_DEAD), &s[2], &s[3]);
     else s[2] = s[3] = 0;   // the thumb off the right pad: the right stick at rest
 }
 // A state report (USB, a receiver) as Switch buttons and sticks; 0 for any other report

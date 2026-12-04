@@ -192,6 +192,19 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn')['DM_SHOW_FPS']
         self.assertEqual((s['on'], s['off']), ('1', '0'))
 
+    def test_stick_deadzones_are_choice_rows_on_both_platforms(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        want_opts = [['default', 'Default'], ['0', 'Off'], ['5', '5%'], ['10', '10%'], ['15', '15%'], ['20', '20%'], ['25', '25%'], ['30', '30%'], ['40', '40%'], ['50', '50%']]
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                rows = {r['env']: r for r in listed['settings']}
+                for env in ('DM_STICK_DEADZONE_L', 'DM_STICK_DEADZONE_R'):
+                    s = rows[env]
+                    self.assertEqual((s['kind'], s['section'], s['default'], s['options']), ('choice', 'Controls', 'default', want_opts))
+                self.assertEqual(conforms(listed, schema, schema), [])
+
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset

@@ -1,0 +1,33 @@
+# FINAL FANTASY VII, BaseEngine, Nintendo SDK 7.3.2
+
+# ---- Identity ----
+title_id	0100A5B00BDC6000
+program_id	0100A5B00BDC6000
+
+# ---- App ----
+name	FINAL FANTASY VII
+ipa	FinalFantasyVII.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.0.3_5	main=8caad5a4e142d2b8ebc1811b5af05125	subsdk2=95501e203c3f39918fcc7c25fee7cc84	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# The host supplies EGL/GL. The game keeps its NintendoSDK_movie module (subsdk2).
+modules	main subsdk2 sdk
+romfs_marker	ff7/workingdir/data/movies/credits.mp4
+zip_store	.bot:.dat:.lgp:.map:.mp4:.ogg:.png:.sf2:.zip:.metallib
+
+# ---- Memory ----
+# Main sets a 3328 MiB heap. The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/ff7/=ff7 /be_loc/=beloc
+shader_note	FINAL FANTASY VII shaders

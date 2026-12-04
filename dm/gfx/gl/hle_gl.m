@@ -243,7 +243,8 @@ static int is_intt(int t) { return t >= T_INT && t <= T_BOOL; }
 typedef struct { char name[48]; uint8_t slot, type; } shattr;                         // a vertex input
 typedef struct { char name[48]; uint16_t off, count, stride; uint8_t type; } shuni;   // a default block member (count 0 = not an array)
 typedef struct { char name[48]; uint16_t slot, count; uint8_t type; int sampler, unit; } shsamp;   // combined sampler, count 0 for scalar, unit -1 for implicit binding
-typedef struct { char name[48]; uint16_t slot; uint32_t size; } shblk;               // a named uniform block: its argument ID and size
+#define NUBO 72   // uniform buffer binding points, GL 4.5's minimum GL_MAX_UNIFORM_BUFFER_BINDINGS
+typedef struct { char name[48]; uint16_t slot; uint32_t size; int binding; } shblk; // a named uniform block: argument ID, size and GLSL binding (-1 if omitted)
 typedef struct { char name[96]; uint16_t slot, count, stride, mstride; uint32_t off; uint8_t type, row_major; } shbm;   // a named block's member: its block argument ID, offset and reflected layout
 typedef struct { char key[17]; int frag, depth_output, ub_slot, ub_size, arg_slot, nargs, na, nu, nt, nb, nm; shattr *a; shuni *u; shsamp *t; shblk *b; shbm *m; } shinfo;
 static shinfo *g_sh; static int g_nsh;
@@ -300,9 +301,13 @@ static int sh_read_row(char *line, shinfo *s) {
             }
         } else if (t[0] == 'b' && sscanf(t, "b:%u:%u", &a1, &a2) == 2) {
             if (a1 >= (unsigned)s->nargs) { bad = 1; continue; } s->ub_slot = a1; s->ub_size = a2;
-        } else if (t[0] == 'n' && (unsigned)s->nb < (unsigned)nb && sscanf(t, "n:%63[^=]=%u:%u", nm, &a1, &a2) == 3) {
-            if (a1 >= (unsigned)s->nargs) { bad = 1; continue; }
-            shblk *x = &s->b[s->nb++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->size = a2;
+        } else if (t[0] == 'n' && (unsigned)s->nb < (unsigned)nb) {
+            int binding = -1, end3 = 0, end4 = 0;
+            int n = sscanf(t, "n:%63[^=]=%u:%u%n:%d%n", nm, &a1, &a2, &end3, &binding, &end4);
+            if (!((n == 3 && !t[end3]) || (n == 4 && !t[end4] && binding >= 0 && binding < NUBO)) || a1 >= (unsigned)s->nargs) {
+                bad = 1; continue;
+            }
+            shblk *x = &s->b[s->nb++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->size = a2; x->binding = binding;
         } else if (t[0] == 'm' && (unsigned)s->nm < (unsigned)nmem) {
             unsigned a4, a5, a6; int end = 0;
             if (sscanf(t, "m:%95[^=]=%u:%u:%31[^:]:%u:%u:%u:%u%n", nm, &a1, &a2, ty, &a3, &a4, &a5, &a6, &end) != 8 || t[end]) continue;
@@ -564,8 +569,8 @@ typedef struct { pkey_t k; void *pso; } pent_t;   // pso: a retained id<MTLRende
 // amap: the game's attribute index of each Metal vertex input (glBindAttribLocation before the link, else the input's own number, which glGetAttribLocation returns);
 // LÖVE binds VertexPosition, VertexTexCoord, VertexColor and ConstantColor to 0–3 in every program
 typedef struct { char name[48]; int index; } abind_t;
-// A named uniform block of a program: its slot in each stage (−1 = not in that stage), its size, and the binding point glUniformBlockBinding gave it (0 by default)
-typedef struct { char name[48]; int slot[2]; uint32_t size, binding; } pblk_t;
+// A linked uniform block: argument slot per stage (−1 if absent), size and the GL binding point (declared in GLSL or set by glUniformBlockBinding).
+typedef struct { char name[48]; int slot[2]; uint32_t size; int binding; } pblk_t;
 // A member of a named block, as GL lists it after the default uniforms (glGetActiveUniform, glGetActiveUniformsiv): its block index in blk, offset and reflected layout
 typedef struct { char name[96]; int blk; uint32_t off; uint16_t count, stride, mstride; uint8_t type, row_major; } pbm_t;
 // vs, fs: the attached shaders, each counted in its refs; deleted: glDeleteProgram flagged it while current (it goes at the next glUseProgram of another);
@@ -608,7 +613,6 @@ static int sp_check(GLuint n, int prog, const char *fn) {
 // A face's stencil state: GL keeps one for front faces and one for back faces (glStencilFuncSeparate, glStencilOpSeparate, glStencilMaskSeparate); glStencilFunc / Op / Mask set both
 typedef struct { GLenum func, fail, zfail, pass; GLint ref; GLuint mask, wmask; } stface_t;
 #define STFACE0 {0x207 /* ALWAYS */, GL_KEEP, GL_KEEP, GL_KEEP, 0, 0xffffffff, 0xffffffff}
-#define NUBO 72   // uniform buffer binding points, GL 4.5's minimum GL_MAX_UNIFORM_BUFFER_BINDINGS
 typedef struct {
     buf_bind_t array_buf, uniform_buf, texture_buf, unpack_buf;
     GLuint rb, fb, read_fb, prog, vao; int unit;
@@ -1581,7 +1585,7 @@ static id<MTLBuffer> blk_buffer(const pblk_t *b, size_t *mo) {
     if (x && x->mb && off < x->size) len = S.ubo[b->binding].size ? ((size_t)S.ubo[b->binding].size < x->size - off ? (size_t)S.ubo[b->binding].size : x->size - off) : x->size - off;
     if (x) x->use = g_serial;
     if (x && x->mb && len >= b->size) { *mo = off; return x->mb; }
-    if (!x || !x->mb) RED1("uniform block %s: no buffer at binding point %u (zeros)", b->name, b->binding);
+    if (!x || !x->mb) RED1("uniform block %s: no buffer at binding point %d (zeros)", b->name, b->binding);
     id<MTLBuffer> mb = arena_alloc(b->size, mo); memset((uint8_t *)mb.contents + *mo, 0, b->size);
     if (len) memcpy((uint8_t *)mb.contents + *mo, (const uint8_t *)x->mb.contents + off, len);
     return mb;
@@ -4227,14 +4231,19 @@ GLB(glLinkProgram, void, GLuint pr) {
         int g = vi->a[i].slot; for (int n = 0; n < 16 && (taken >> g & 1); n++) g = (g + 1) % 16;
         p->amap[vi->a[i].slot] = (int8_t)g; taken |= 1u << g;
     }
-    // named uniform blocks, merged by name over both stages as GL links them; each starts at binding point 0
+    // A GLSL layout(binding=...) defines the linked block's initial binding across stages. Unqualified blocks start at zero.
     p->blk = zalloc((size_t)(p->si[0]->nb + p->si[1]->nb + 1) * sizeof *p->blk);
     for (int st = 0; st < 2; st++) for (int i = 0; i < p->si[st]->nb; i++) {
         const shblk *b = &p->si[st]->b[i]; pblk_t *x = NULL;
         for (int j = 0; j < p->nblk; j++) if (!strcmp(p->blk[j].name, b->name)) x = &p->blk[j];
-        if (!x) { x = &p->blk[p->nblk++]; strlcpy(x->name, b->name, sizeof x->name); x->slot[0] = x->slot[1] = -1; }
+        if (!x) { x = &p->blk[p->nblk++]; strlcpy(x->name, b->name, sizeof x->name); x->slot[0] = x->slot[1] = x->binding = -1; }
+        if (b->binding >= 0) {
+            if (x->binding >= 0 && x->binding != b->binding) { RED1("uniform block %s: conflicting bindings across stages", b->name); return; }
+            x->binding = b->binding;
+        }
         x->slot[st] = b->slot; x->size = umax(x->size, b->size);
     }
+    for (int i = 0; i < p->nblk; i++) if (p->blk[i].binding < 0) p->blk[i].binding = 0;
     // their members, merged per block by (block, name): a member's block is the one whose argument ID it names in that stage
     p->bm = zalloc((size_t)(p->si[0]->nm + p->si[1]->nm + 1) * sizeof *p->bm);
     for (int st = 0; st < 2; st++) for (int i = 0; i < p->si[st]->nm; i++) {

@@ -1503,7 +1503,7 @@ static void test_uniform_block_reflection(void) {
                   "n:VertCB=2:64 m:common=2:0:mat2:0:0:8:0 "
                   "n:InstA=3:64 m:InstA.m=3:0:mat3x4:0:0:16:1\ttest";
     char frow[] = "2222222222222222\tfrag\tr:0:3 "
-                  "n:SharedCB=0:128 m:mtxPVW=0:0:mat4:0:0:16:0 "
+                  "n:SharedCB=0:128:5 m:mtxPVW=0:0:mat4:0:0:16:0 "
                   "n:FragCB=1:64 m:common=1:16:vec4:2:16:0:0 "
                   "n:InstB=2:64 m:InstB.m=2:0:mat4:0:0:16:0\ttest";
     shinfo vsi = {0}, fsi = {0};
@@ -1560,6 +1560,12 @@ static void test_uniform_block_reflection(void) {
 
     // glGetActiveUniformBlockiv: name length, active uniforms/indices, stage references
     GLint bval = -1, bindices[4] = {-1, -1, -1, -1};
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 5);
+    h_glGetActiveUniformBlockiv(pr, 1, 0x8a3f, &bval); assert(bval == 0);
+    h_glUniformBlockBinding(pr, 0, 7);
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 7);
+    h_glLinkProgram(pr);
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 5);
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a41, &bval); assert(bval == (GLint)sizeof "SharedCB");
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a42, &bval); assert(bval == 2);
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a43, bindices); assert(bindices[0] == 2 && bindices[1] == 3);
@@ -1693,7 +1699,7 @@ static void test_argument_buffers(const char *dir) {
     h_glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, 0); h_glVertexAttribPointer(15, 4, GL_FLOAT, 0, 16, NULL); h_glEnableVertexAttribArray(15);
     float blocks[128] = {0}; blocks[0] = blocks[64] = -0.25f; blocks[1] = 1; blocks[65] = 0.5f; blocks[2] = blocks[66] = 0.125f;
     h_glGenBuffers(1, &ub); h_glBindBuffer(GL_UNIFORM_BUFFER, ub); h_glBufferData(GL_UNIFORM_BUFFER, sizeof blocks, blocks, 0);
-    h_glUniformBlockBinding(pr, h_glGetUniformBlockIndex(pr, "Block"), 5); h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 0, 16);
+    h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 0, 16);
     h_glUniform4f(h_glGetUniformLocation(pr, "shift"), 0.25f, 0.25f, 0, 0);
     GLint weight = h_glGetUniformLocation(pr, "weight"), last = h_glGetUniformLocation(pr, "tex16"); assert(weight >= 0 && last >= 0);
     h_glActiveTexture(0x84c0 + 31); h_glGenTextures(1, &target); h_glBindTexture(GL_TEXTURE_2D, target);
@@ -1733,7 +1739,7 @@ static void test_argument_buffers(const char *dir) {
     h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &target); h_glDeleteTextures(17, textures); h_glDeleteSamplers(17, samplers);
     h_glDeleteRenderbuffers(1, &depth);
     h_glDeleteBuffers(1, &vb); h_glDeleteBuffers(1, &ub); h_glDeleteVertexArrays(1, &vao); S = was;
-    puts("GL argument buffers: 17 samplers, both stages, uniforms and block ranges: OK");
+    puts("GL argument buffers and explicit block binding: OK");
 }
 
 static void test_rg_texture_uploads(void) {

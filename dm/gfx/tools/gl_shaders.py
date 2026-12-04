@@ -509,6 +509,14 @@ def explicit_sampler_bindings(text):
             if nm: out[nm.group(1)] = unit
     return out
 
+
+def explicitly_bound_blocks(text):
+    """The block names with a GLSL binding, before glslang assigns the implicit bindings."""
+    pattern = (r'(?:\blayout\s*\(([^;{}]*?)\)\s*uniform\b|\buniform\s+layout\s*\(([^;{}]*?)\))'
+               r'\s+(\w+)\s*\{')
+    return {name for before, after, name in re.findall(pattern, text) if re.search(r'\bbinding\s*=', before or after)}
+
+
 # The game's names that the rewrite renames (es100, fixups): the table rows give them back as the game wrote them, since the host finds attributes, uniforms and samplers by the
 # game's name (glGetAttribLocation, glGetUniformLocation); the key is the hash of the game's own source
 def game_names(f, renamed):
@@ -616,12 +624,14 @@ def translate(src, stage, key, tmp):
         if depth: f.append('d:1')
     # a bool uniform is a uint in the SPIR-V block (it has no bool members), but the game asks GL for its declared type: LÖVE's Shader:send takes only a boolean for a GLSL bool
     bools = {n for n in re.findall(r'\buniform\s+(?:(?:lowp|mediump|highp)\s+)?bool\s+(\w+)\s*;', pre)} | active_bools
+    bound_blocks = explicitly_bound_blocks(fixed)
     for u in refl.get('ubos', []):
         aid = ids.get(buffers[u['type']])
         if aid is None: continue
         t = refl['types'][u['type']]
         if t['name'] != 'gl_DefaultUniformBlock':   # a named block: the buffer the game binds to its binding point (glUniformBlockBinding, glBindBufferRange)
-            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}')
+            binding = f':{u["binding"]}' if t['name'] in bound_blocks else ''
+            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}{binding}')
             prefix = f'{t["name"]}.' if u['type'] in instanced else ''
             block_members(refl, t['members'], prefix, 0, aid, f, active_bools)
             continue

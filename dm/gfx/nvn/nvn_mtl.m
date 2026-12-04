@@ -181,7 +181,7 @@ static struct { id<MTLTexture> tex, view; id<MTL4CommandBuffer> cb; } g_pring[3]
 static id<MTLSharedEvent> g_pring_ev, g_pres_ev;
 static id<MTL4ArgumentTable> g_vt, g_ft, g_ct, g_up_ct, g_ot;   // g_ot: the object stage of a task / mesh draw (mesh_tasks_draw)
 static int g_vbuf_cache = 1;   // DM_NVN_VBUF_CACHE=0 restores the uncached path for A/B measurements
-static uint64_t g_vt_addr[31]; static uint32_t g_vt_valid;
+static uint64_t g_vt_addr[31]; static uint32_t g_vt_stride[31], g_vt_valid, g_vt_stride_valid;
 static uint64_t g_ft_addr[31]; static uint32_t g_ft_valid;   // the fragment table's addresses as last set (enc_r_args): a waiting run of mesh draws is drawn before one changes
 static unsigned g_vbuf_dirty = 0xffffu;   // vertex stream slots whose vertex-table slot may be stale (bind_vbufs / enc_r_vbuf)
 static void geo_mesh_ft_change(void);   // nvn_geometry.inc
@@ -1335,8 +1335,10 @@ static void mtl_init_once(void) {
     MTL4ArgumentTableDescriptor *atd = [MTL4ArgumentTableDescriptor new];
     atd.maxBufferBindCount = 31; atd.maxTextureBindCount = 1;
     NSError *ate = nil;
+    atd.supportAttributeStrides = YES;
     g_vt = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_vt) MDIE("failed to create the vertex argument table: %s", ate.localizedDescription.UTF8String);
-    g_vt_valid = 0; g_ft_valid = 0; g_vbuf_dirty = 0xffffu;
+    atd.supportAttributeStrides = NO;
+    g_vt_valid = 0; g_vt_stride_valid = 0; g_ft_valid = 0; g_vbuf_dirty = 0xffffu;
     g_ft = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ft) MDIE("failed to create the fragment argument table: %s", ate.localizedDescription.UTF8String);
     g_ct = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ct) MDIE("failed to create the compute argument table: %s", ate.localizedDescription.UTF8String);
     g_ot = rec_table([g_dev newArgumentTableWithDescriptor:atd error:&ate]); if (!g_ot) MDIE("failed to create the object argument table: %s", ate.localizedDescription.UTF8String);
@@ -2568,7 +2570,13 @@ static inline void enc_r_vbuf_vb(id<MTL4RenderCommandEncoder> e, NSUInteger i, u
     (void)e; uint32_t bit = 1u << i; za_check(gpu, "vertex table slot", (long)i);
     if (g_vbuf_cache && (g_vt_valid & bit) && g_vt_addr[i] == gpu) { g_vbuf_skip++; return; }
     if (rec_on()) rec_table_op(RO_T_ADDR, g_vt, gpu, i); else [g_vt setAddress:gpu atIndex:i];
-    g_vt_addr[i] = gpu; g_vt_valid |= bit; g_vbuf_set++;
+    g_vt_addr[i] = gpu; g_vt_valid |= bit; g_vt_stride_valid &= ~bit; g_vbuf_set++;
+}
+static inline void enc_r_vbuf_vb_s(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu, uint32_t stride) {
+    (void)e; uint32_t bit = 1u << i; za_check(gpu, "vertex table slot", (long)i);
+    if (g_vbuf_cache && (g_vt_valid & bit) && (g_vt_stride_valid & bit) && g_vt_addr[i] == gpu && g_vt_stride[i] == stride) { g_vbuf_skip++; return; }
+    if (rec_on()) rec_table_addr_stride(g_vt, gpu, stride, i); else [g_vt setAddress:gpu attributeStride:stride atIndex:i];
+    g_vt_addr[i] = gpu; g_vt_stride[i] = stride; g_vt_valid |= bit; g_vt_stride_valid |= bit; g_vbuf_set++;
 }
 static inline void enc_r_vbuf(id<MTL4RenderCommandEncoder> e, NSUInteger i, uint64_t gpu) {
     if (i >= 14 && i <= 29) g_vbuf_dirty |= 1u << (i < 16 ? i : i - 16);
@@ -11981,7 +11989,7 @@ static int bind_vbufs(__unsafe_unretained id<MTL4RenderCommandEncoder> en, const
         int s = __builtin_ctz(wm);
         uint64_t addr = S.vbuf[s].address, gpu;
         if (!addr) { if (rng) g_vbuf_dirty &= ~(1u << s); continue; }
-        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { g_vbm[s].addr = 0; enc_r_vbuf_vb(en, VB_SLOT(s), c); continue; } }   // not cached: the copy is per submission
+        if (((addr & 3) && S.vbuf[s].size) || g_vbuf_need[s]) { uint64_t c = vbuf_unaligned(addr, S.vbuf[s].size, g_vbuf_need[s], 0); if (c) { g_vbm[s].addr = 0; enc_r_vbuf_vb_s(en, VB_SLOT(s), c, S.stream[s].stride); continue; } }   // not cached: the copy is per submission
         uint64_t size = S.vbuf[s].size ? S.vbuf[s].size : 1;
         __typeof__(g_vbm[0]) *m = &g_vbm[s];
         if (g_vbuf_cache && m->addr == addr && m->size == size && m->gen == gen) { gpu = m->gpu; g_vbuf_reuse++; }
@@ -11999,7 +12007,7 @@ static int bind_vbufs(__unsafe_unretained id<MTL4RenderCommandEncoder> en, const
                     g_vbuf_prefix_bytes[s] = bytes;
                     PD("v %llu stream %d at %#llx: mapped %llu of %llu declared bytes for this draw", g_stat_pass, s,
                        (unsigned long long)addr, (unsigned long long)bytes, (unsigned long long)size);
-                    enc_r_vbuf_vb(en, VB_SLOT(s), gpu);   // this lookup only proved the current draw's range
+                    enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);   // this lookup only proved the current draw's range
                     continue;
                 }
                 if (bad < 0 && used >> s & 1) bad = s;   // a stale stream no input reads is no matter
@@ -12008,7 +12016,7 @@ static int bind_vbufs(__unsafe_unretained id<MTL4RenderCommandEncoder> en, const
             m->addr = addr; m->size = size; m->gpu = gpu; m->gen = gen;
             if (rng) { const pc_ent *c = pc_get(addr, size); if (c && c->buf == (__bridge id<MTLBuffer>)mb) { m->pc = *c; vbp_insert(gen, c); } else m->pc.hi = 0; }
         }
-        enc_r_vbuf_vb(en, VB_SLOT(s), gpu);
+        enc_r_vbuf_vb_s(en, VB_SLOT(s), gpu, S.stream[s].stride);
         if (rng) g_vbuf_dirty &= ~(1u << s);
     }
     if (__builtin_expect(!zero_gpu, 0)) zero_gpu = vertex_constants().gpuAddress;
@@ -13446,9 +13454,29 @@ static MTLRenderPipelineDescriptor *pso_desc(const pso_key *k, NvShader *vs, NvS
         }
         vf = vfmt_for_ct(vf, ct, ka.fmt);
         vd.attributes[at].format = vf; vd.attributes[at].offset = ka.offset; vd.attributes[at].bufferIndex = VB_SLOT(st);
-        vd.layouts[VB_SLOT(st)].stride = k->stream[st].stride ? k->stream[st].stride : 4;
-        vd.layouts[VB_SLOT(st)].stepFunction = k->stream[st].stride == 0 ? MTLVertexStepFunctionConstant : k->stream[st].divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
-        vd.layouts[VB_SLOT(st)].stepRate = k->stream[st].stride == 0 ? 0 : k->stream[st].divisor ? k->stream[st].divisor : 1;
+        uint32_t sd = k->stream[st].stride, sz = (uint32_t)vattr_bytes(ka.fmt);
+        if (!sz) sz = 4;
+        NSUInteger cur = vd.layouts[VB_SLOT(st)].stride;
+        if (!sd) {
+            // A constant stream (stride 0): the step moves no read, so the layout's stride only has to hold every attribute of the stream,
+            // as metal-tt checks offset + size <= stride (a stride of 4 refused Float3 and offset > 0, as slot 30's 16 did: ZERO_ATTR).
+            NSUInteger ls = ((NSUInteger)ka.offset + sz + 3u) & ~(NSUInteger)3u;
+            if (cur > ls) ls = cur;
+            vd.layouts[VB_SLOT(st)].stride = ls;
+        } else if (cur != MTLBufferLayoutStrideDynamic) {
+            // metal-tt (applegpu-nt) rejects static-stride layouts where offset + size > stride, though NVN/Maxwell and Metal's runtime and
+            // validation layer accept them (e.g. Tears of the Kingdom's RGBA16F in 6-byte vertices, Portal / BioShock 2 / Xenoblade / Persona /
+            // Dark Souls / Fast Fusion / Splatoon Raiders with offset >= stride or wide formats). Dynamic stride passes metal-tt while preserving
+            // exact Maxwell fetch semantics; bind_vbufs supplies S.stream[st].stride on g_vt.
+            if ((uint64_t)ka.offset + sz > sd) {
+                static int noted; if (!noted) { noted = 1; MLOG("vertex attribute (format %#x, %u bytes) at offset %u of a %u-byte vertex: dynamic stride (metal-tt refuses offset + size past a static stride)", ka.fmt, sz, ka.offset, sd); }
+                vd.layouts[VB_SLOT(st)].stride = MTLBufferLayoutStrideDynamic;
+            } else {
+                vd.layouts[VB_SLOT(st)].stride = sd;
+            }
+        }
+        vd.layouts[VB_SLOT(st)].stepFunction = sd == 0 ? MTLVertexStepFunctionConstant : k->stream[st].divisor ? MTLVertexStepFunctionPerInstance : MTLVertexStepFunctionPerVertex;
+        vd.layouts[VB_SLOT(st)].stepRate = sd == 0 ? 0 : k->stream[st].divisor ? k->stream[st].divisor : 1;
     }
     #undef ZERO_ATTR
     d.vertexDescriptor = vd;
@@ -19890,7 +19918,10 @@ static inline void state_bind_vattr(const void *a) {
 }
 static inline void state_bind_vstream(const void *a) {
     const p_bind_vstream *b = a;
-    if (S.nstream != b->n || memcmp(S.stream, b->st, 8 * (size_t)b->n)) { memcpy(S.stream, b->st, 8 * (size_t)b->n); S.nstream = b->n; g_vstream_gen++; PSO_DIRTY_V(); }
+    if (S.nstream != b->n || memcmp(S.stream, b->st, 8 * (size_t)b->n)) {
+        for (int i = 0; i < (int)b->n && i < 16; i++) if (S.stream[i].stride != b->st[i].stride) g_vbuf_dirty |= 1u << i;
+        memcpy(S.stream, b->st, 8 * (size_t)b->n); S.nstream = b->n; g_vstream_gen++; PSO_DIRTY_V();
+    }
 }
 static inline void state_vbuf_range(unsigned slot, NVNbufferRange range) {
     if (S.vbuf[slot].address == range.address && S.vbuf[slot].size == range.size) return;

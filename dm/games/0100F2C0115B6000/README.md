@@ -121,6 +121,8 @@ Game-specific findings. The general host changes they led to are listed under [F
 
 General host changes first needed here; each applies to every game:
 
+- **Offline prewarm vertex layouts past stride (#3690):** [Prewarm groups refused for an attribute past the end of its vertex](../../../docs/reference/rendering.md#prewarm-groups-refused-for-an-attribute-past-the-end-of-its-vertex). Covered by `t_vertex_fit` and `metal-tt` checks (`applegpu_g16s` / `applegpu_g18p`); TotK M4 Pro end-to-end rebuild/gameplay retest remains open.
+
 - **Submit-time GPU-slab uniform snapshots (#678):** [Uniform ranges overwritten by the CPU after `QueueSubmitCommands`](../../../docs/reference/rendering.md#uniform-ranges-overwritten-by-the-cpu-after-queuesubmitcommands). Covered by `t_ub_snap` and Cuphead / Kirby's Dream Buffet regression checks; TotK retest on the single-copy implementation remains open.
 - **Packaged-texture edge snapshot OOM fallback and crash/VA diagnostics (#3240):** [Packaged-texture edge snapshot copied into a null allocation](../../../docs/reference/memory.md#packaged-texture-edge-snapshot-copied-into-a-null-allocation). Covered by `t_pkg_edges_oom`, `t_library_data`, `t_crash_diag`, `t_nvn`, and `t_readback`; iPhone VA-exhaustion root cause remains open.
 - **Shader library input ownership (#2965):** [Shader library mappings exhaust a restricted task map](../../../docs/reference/memory.md#shader-library-mappings-exhaust-a-restricted-task-map). Covered by synthetic resource tests and Mac ownership probes; phone validation remains open.

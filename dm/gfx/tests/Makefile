@@ -1012,6 +1012,13 @@ check_t_float_pad: RUN_ENV = MTL_DEBUG_LAYER=1
 t_default_attrib: t_default_attrib.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_default_attrib.m $(MTL_T_SRC) $(FW)
 check_t_default_attrib: RUN_ENV = MTL_DEBUG_LAYER=1
+# Attributes past their layout's stride (metal-tt's rule): overflowing strided streams use MTLBufferLayoutStrideDynamic, constant streams cover all their attributes.
+t_vertex_fit: t_vertex_fit.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_vertex_fit.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_vertex_fit
+check_t_vertex_fit: t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_vertex_fit
 # Kept vertex conversions: kept from the second submission, equal to vconv_elem, dropped by a write to the source (game, host or GPU), left by a write beside it.
 t_vconv_keep: t_vconv_keep.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_vconv_keep.m $(MTL_T_SRC) $(FW)

@@ -130,6 +130,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [SONIC X SHADOW GENERATIONS](#sonic-x-shadow-generations) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Fractured But Whole](#south-park-the-fractured-but-whole) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [South Park: The Stick of Truth](#south-park-the-stick-of-truth) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [STAR OCEAN First Departure R](#star-ocean-first-departure-r) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Super Mario 3D All-Stars: Super Mario Sunshine](#super-mario-3d-all-stars-super-mario-sunshine) | 2 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Super Mario Bros. 35](#super-mario-bros-35) | 2 | 0 | 0 | 1 | 0 | `game` |
 | [Super Smash Bros. Ultimate](#super-smash-bros-ultimate) | 11 | 0 | 0 | 1 | 0 | `game` |
@@ -872,6 +873,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.0 and 1.01 match the complete caller and setter: South Park 60 fps target. The title passes 30 to its own Onyx frame-rate setter while requesting NVN present interval 1. The matched caller selects 60 through the same setter.
 
 - **function-matched** (`main` of builds without CUTS): South Park 60 fps target: 1 function, 1 cut
+
+### STAR OCEAN First Departure R
+
+[STAR OCEAN First Departure R](../../dm/games/0100EBF00E702000/README.md), `0100EBF00E702000`, [patches.py](../../dm/games/0100EBF00E702000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: paired rate writes and animation step readers in the 1.0.0 main: 60 Hz update and present modes. The game selects a simulation rate and a matching present interval in its own mode code
+
+- **function-matched** (`main` of builds without CUTS): 60 Hz update and present modes: 2 functions, 3 cuts
 
 ### Super Mario 3D All-Stars: Super Mario Sunshine
 

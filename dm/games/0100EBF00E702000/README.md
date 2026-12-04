@@ -10,7 +10,11 @@ The Mac development host reached the title, portrait and voice options, name ent
 
 ## Frame rate
 
-Roddick's first room averaged 60.0 fps over 10 seconds (165–175 seconds from host startup) while standing still. The Mac development host recorded 600 frames with a 16.67 ms median and a 16.99 ms 95th percentile. The Apple M6 Mac ran macOS 27.2.1 and Xcode 27.2, with 1920 × 1080 game output in a 1280 × 720 window drawable. The profile uses the game's original present interval of one tick at 60 Hz.
+The opening already uses 60 Hz updates and one display tick per present. Two paths in `main` select a 30 Hz update rate and a two-tick present interval together. Animation code at `main+0xd5774` divides 30 by the selected update rate to compute its per-frame step. Forcing the NVN present interval alone would leave that step at its 30 Hz value.
+
+The profile's function-matched patch changes the temporary 30 Hz selection to 60 Hz and one tick, and takes the existing 60 Hz branch at the second selector. The matcher requires both functions to match uniquely before either is patched. Rewriting a copy of 1.0.0 with a different build ID produced identical code. An ARM64 instruction test exercised both selectors, both values of the second selector's mode flag, and restoration after the temporary selection. The tested animation advanced 30 units over 60 display ticks both with stock pacing and with the patch.
+
+The stock and patched Mac development builds each averaged 60.0 fps over 10 seconds standing still in Defense Force HQ. Both had a 16.7 ms median and a 17.0 ms 95th percentile on the Apple M6 Mac (macOS 27.2.1, Xcode 27.2, 1920 × 1080 game output in a 1280 × 720 window drawable).
 
 ## Input
 
@@ -22,4 +26,4 @@ Press A for New Game, move down twice to Confirm the portrait and voice selectio
 
 ## Open
 
-- Later gameplay and iPhone validation remain open. The final Mac app and iOS builds were skipped.
+- Later gameplay, including a live comparison in scenes that select 30 Hz, and iPhone validation remain open. The final Mac app and iOS builds were skipped.

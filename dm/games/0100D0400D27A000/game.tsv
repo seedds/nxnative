@@ -30,8 +30,8 @@ sys_resource	0x0
 depth_mode	zero
 
 # ---- Frame rate ----
-# Keep the stock default. The launcher also offers the experimental 60 fps mode described in README.md.
-fps_target	30
+# Use the function-matched 60 fps mode. The launcher also offers the original 30 fps.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/Data/=data

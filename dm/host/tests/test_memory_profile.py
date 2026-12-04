@@ -24,8 +24,9 @@ class MemoryProfileTests(unittest.TestCase):
         self.assertNotIn('mem_used', signals)   # the host charges the used memory it reports: no module size to make up for
 
     def test_alias_size_override(self):   # the probe asserts the 256 MB alias region and the layout around it
-        subprocess.run([str(HERE / os.environ.get('DM_TEST_BUILD', 'build') / 't_svc_memory'), '--alias-probe'],
-                       env=dict(os.environ, DM_ALIAS_SIZE='0x10000000'), capture_output=True, check=True)
+        result = subprocess.run([str(HERE / os.environ.get('DM_TEST_BUILD', 'build') / 't_svc_memory'), '--alias-probe'],
+                                env=dict(os.environ, DM_ALIAS_SIZE='0x10000000'), capture_output=True, text=True, check=True)
+        self.assertIn('+0x10000000 (0.25 GB)', result.stderr)
 
 
 if __name__ == '__main__':

@@ -122,6 +122,7 @@ void dm_guest_write_prepare(void *addr, size_t size) {
 }
 
 static int fail_protect, fail_mmap;
+static size_t mmap_size_limit;
 static uint64_t *failure_regs, failure_input[3];
 static int64_t failure_mapped;
 static size_t failure_heap;
@@ -135,7 +136,7 @@ static int memory_mprotect(void *addr, size_t size, int prot) {
     return mprotect(addr, size, prot);
 }
 static void *memory_mmap(void *addr, size_t size, int prot, int flags, int fd, off_t offset) {
-    if (fail_mmap) { errno = ENOMEM; return MAP_FAILED; }
+    if (fail_mmap || (mmap_size_limit && size > mmap_size_limit)) { errno = ENOMEM; return MAP_FAILED; }
     return mmap(addr, size, prot, flags, fd, offset);
 }
 static _Noreturn void memory_abort(void) {
@@ -857,6 +858,62 @@ static void layout_order(void) {
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
 }
+static void ios_alias_expansion(void) {
+    // Policy predicate: only VAM profiles (sys_resource != 0 and mem_alias > 256 MB) under 16 GiB with DM_ALIAS_SIZE unset.
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("", 0x1800000, 0x98000000) == 1);
+    assert(ios_alias_expand_allowed("0x98000000", 0x1800000, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0, 0x98000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x2000000, 0x10000000) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS) == 0);
+    assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS + 0x10000000) == 0);
+
+    // TotK's iOS layout: alias_offset = 2.625 GiB (256 MB front + 2.125 GiB heap + 256 MB stack), base_alias = 2.375 GiB.
+    const size_t off = 0xa8000000ull, base = 0x98000000ull;
+    size_t got = 0;
+
+    // Entitled iOS task (64 GiB single-mmap ceiling): probe of 34.625 GiB succeeds, trims 16 GiB headroom, keeps 18.625 GiB.
+    mmap_size_limit = (size_t)64 << 30;
+    uint8_t *p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
+    assert(!munmap(p, off + got));
+
+    // Alignment padding is included in the probe and preserved in the returned mapping.
+    size_t pad = (size_t)0x100000000ull - (size_t)memory_getpagesize();
+    p = reserve_guest_as(off, base, pad, 1, &got);
+    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
+    assert(!munmap(p, off + got + pad));
+
+    // Unentitled iOS task (6 GiB ceiling): probe fails cleanly and falls back to the 5.0 GiB profile block.
+    mmap_size_limit = (size_t)6 << 30;
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Borderline VA (enough for 18.625 GiB alone, not enough for +16 GiB headroom): falls back to preserve headroom.
+    mmap_size_limit = off + IOS_PROBE_ALIAS + ((size_t)4 << 30);
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Expansion disabled (DM_ALIAS_SIZE override or non-VAM profile): keeps base even with 64 GiB VA.
+    mmap_size_limit = (size_t)64 << 30;
+    p = reserve_guest_as(off, base, 0, 0, &got);
+    assert(p != MAP_FAILED && got == base);
+    assert(!munmap(p, off + got));
+
+    // Profile already >= 16 GiB: keeps base untouched.
+    const size_t wide = (size_t)20 << 30;
+    p = reserve_guest_as(off, wide, 0, 1, &got);
+    assert(p != MAP_FAILED && got == wide);
+    assert(!munmap(p, off + got));
+
+    // When even the base reservation exceeds the task limit, return MAP_FAILED with base recorded.
+    mmap_size_limit = (size_t)1 << 30;
+    p = reserve_guest_as(off, base, 0, 1, &got);
+    assert(p == MAP_FAILED && got == base && errno == ENOMEM);
+    mmap_size_limit = 0;
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
         mem_init();
@@ -915,6 +972,7 @@ int main(int argc, char **argv) {
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
+    ios_alias_expansion();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

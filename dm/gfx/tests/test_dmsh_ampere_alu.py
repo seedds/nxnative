@@ -671,8 +671,10 @@ class Imma(Alu):
 
 class NarrowFmulRz(Alu):
     """Narrowed directed f32 FMUL.RZ: skip software .RZ emulation for compiler-boilerplate IPA perspective divides
-    (centre or exact EmitIpa pixel-offset form) and 1/(2pi) MUFU.SIN/COS pre-multiplies, while keeping directed .RZ
-    for general multiplies, arbitrary FADD chains, mismatched IPA forms, and stored 1/(2pi) products."""
+    (centre or exact EmitIpa pixel-offset form), while keeping directed .RZ for general multiplies, arbitrary FADD chains,
+    mismatched IPA forms and every 1/(2pi) product, the MUFU.SIN/COS pre-multiply included: games draw the same geometry with
+    several shaders and need the same rounding in each (OoT's debris pebbles drew white when a depth pre-pass kept .RZ and
+    its EQUAL colour pass did not)."""
     FMUL_TRIG_IMM_RZ = (0x000fe2000041c000, 0x3e22f98307067820)  # FMUL.FTZ.RZ R6, R7, 0x3e22f983
     FMUL_REG_RZ = (0x000fe2000041c000, 0x0000000807067220)       # FMUL.FTZ.RZ R6, R7, R8
     MUFU_SIN_R6 = (0x000fe20000000400, 0x0000000600067308)       # MUFU.SIN R6, R6
@@ -680,6 +682,7 @@ class NarrowFmulRz(Alu):
     MUFU_COS_R9_R6 = (0x000fe20000000000, 0x0000000600097308)    # MUFU.COS R9, R6
     FADD_R6_R8_R9 = (0x000fe20000010000, 0x0000000908067221)     # FADD.FTZ R6, R8, R9
     STORE_R8 = (STORE[0], 0x0000080809008388)                    # STS.U32 [R9 * 16 + 8], R8
+    MOV_R10_R6 = (0x000fe20000000f00, 0x00000006000a7202)        # MOV R10, R6: a copy nothing reads (dead until a later pass)
 
     # Fragment shader helpers (loc0 perspective, color0 RGBA in R0..R3)
     PS_SPH = struct.pack('<32I', *([0x000c5482] + [0] * 5 + [0x000000aa] + [0] * 11 + [0xf] + [0] * 13))
@@ -702,16 +705,24 @@ class NarrowFmulRz(Alu):
         self.assertIsNotNone(msl, log)
         return msl
 
-    def test_trig_premul_skips_software_rz(self):
+    def test_trig_premul_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
         self.assertIn('sin(', msl)
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
 
-    def test_trig_premul_shared_sin_cos_skips_software_rz(self):
+    def test_trig_premul_shared_sin_cos_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R8_R6, self.MUFU_COS_R9_R6, self.FADD_R6_R8_R9, srcs=(7,))
         self.assertIn('sin(', msl)
         self.assertIn('cos(', msl)
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
+
+    def test_trig_premul_rounds_the_same_with_a_dead_copy(self):
+        # the narrowing this replaced looked at the product's uses before dead code was removed: a leftover register copy made the same
+        # FMUL.RZ round toward zero in one shader and to nearest in another (OoT's debris, mesh shaders e6df2f14 and bc9d26e2)
+        plain = self.kept(self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, srcs=(7,))
+        copied = self.kept(self.FMUL_TRIG_IMM_RZ, self.MOV_R10_R6, self.MUFU_SIN_R6, srcs=(7,))
+        self.assertIn('2139095039u', plain)
+        self.assertIn('2139095039u', copied)
 
     def test_trig_literal_stored_keeps_software_rz(self):
         msl = self.kept(self.FMUL_TRIG_IMM_RZ, srcs=(7,))
@@ -762,7 +773,7 @@ class NarrowFmulRz(Alu):
                 + b''.join(inst(*waiting(i)) for i in (self.FMUL_TRIG_IMM_RZ, self.MUFU_SIN_R6, stg_r6))
                 + inst(*EXIT))
         msl = self.translate(code, nvn2_cs=[0, 1, 0, 0x20, 0])
-        self.assertNotIn('2139095039u', msl)
+        self.assertIn('2139095039u', msl)
         x = 1.25
         x_bits = struct.unpack('<I', struct.pack('<f', x))[0]
         out_bits = metal_kernel.run(msl, 'main0', [0, x_bits], 1, argument_buffer=True)[0]

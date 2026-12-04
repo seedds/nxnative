@@ -642,6 +642,13 @@
 - **Fix:** `build_folder` in `scripts/build_ipa_from_nsp.py` gives a program packed with the first `<work dir>/programs/<id>_build` under `--work-dir`; the first program, a game of one program and `--program N` alone keep the folder as named. Test: `test_nsp_build_folder.py`.
 - **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md#found-on-this-game), 1.1.4, built by NX2Apple 1.2.1 as one IPA.
 
+### A shader capture cannot mount the launcher's RomFS
+
+- **Symptom:** A shader capture stops with `[RED] fs::MountRom(rom0, program index 0): no RomFS of program 0`, followed by a crash before the first frame.
+- **Cause:** The capture boots a child program before the packer writes the final `programs.tsv`. The child loads shared files from the launcher's RomFS. With no table, the host mounts the child's own RomFS at `rom0:` and the files are missing.
+- **Fix:** `build_ipa_from_nsp.py` gives a child program's build-time boots a temporary `DM_PROGRAMS` table with the path to program 0's packed RomFS. The same host lookup serves the capture and the final collection. `test_nsp_multi_program.py` verifies the capture sees the launcher path.
+- **Found on:** [Kingdom Hearts HD 1.5 + 2.5 ReMIX](../../dm/games/010090C022978000/README.md#found-on-this-game), 1.0.0.
+
 ### A dump tool's `.listing` files in the game's folders
 
 - **Symptom:** a game built from a dump folder crashes in its own code while it loads, where builds from other dumps of the same version play: Nintendo Switch Sports Resort at `main+0x9d7c60`, listing its `Parameter` folders.

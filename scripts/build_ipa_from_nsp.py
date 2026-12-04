@@ -3630,7 +3630,7 @@ def finalize_provisional_programs(g, runs, provisional):
     return g
 
 
-def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0):
+def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None):
     """A game of several programs (the profile's key programs, Super Mario 3D All-Stars, or sibling programs discovered for a provisional profile) is one package: its first program's
     build packs each of the others, each from its own profile into its own build folder (main with in_programs: it stops where the package would be made, and returns what the package takes).
     {program index: that}, empty for a game of one program"""
@@ -3649,6 +3649,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub = types.SimpleNamespace(**vars(args))
             sub.program = n
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
+            sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
             if provisional: sub.profile_out = str(g.dir.parent)   # share program 0's profile root so one DM_GAMES_DIR reaches all provisional profiles
             if auto and info and info.get('in_base') and not info.get('in_update'):
@@ -4230,6 +4231,13 @@ def _main(args, cleanup):
     nup_label = pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ''
 
     ex = work / 'extract'; ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
+    parent_romfs = getattr(args, 'parent_romfs', None)
+    if parent_romfs is not None:
+        # Capture and other build-time boots run before the combined app's programs.tsv exists.
+        # A child can already mount program 0's RomFS through the host's standard lookup.
+        programs_file = work_tmp / 'programs.tsv'
+        programs_file.write_text(f'0\tDM_ROMFS={parent_romfs}\n', encoding='utf-8')
+        env['DM_PROGRAMS'] = str(programs_file)
     romfs_sizes = ({} if existing else {ver: pack_nup.romfs_bytes(fam['nup'], u or b, b) for ver, (b, u) in picks.items()} if nup else
                    {ver: tree_size((u or b) / 'romfs')[1] for ver, (b, u) in picks.items()} if dump else {})
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
@@ -4412,7 +4420,7 @@ def _main(args, cleanup):
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': ios / (f'b-{chain_of(repo)}' if gfx == 'nvn' else 'vk' if gfx == 'vulkan' else 'gl'), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
-        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4431,7 +4439,7 @@ def _main(args, cleanup):
             rmtree(work / 'tmp')
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
                     'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders, 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
-        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, child_runs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in child_runs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4454,7 +4462,7 @@ def _main(args, cleanup):
 
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
         rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'row': (PROGRAM_INDEX, g.id, patched, romfs, ios, gfx), 'ex': ex, 'keep': keep}
-    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')

@@ -1,0 +1,26 @@
+# KINGDOM HEARTS Theater, program 5 of KINGDOM HEARTS HD 1.5 + 2.5 ReMIX. Switch v0 (1.0.0), Nintendo SDK 20.5.24, Vulkan.
+
+title_id	010090C022978005
+program_id	010090C022978005
+program_of	010090C022978000
+name	KINGDOM HEARTS Theater
+ipa	KingdomHeartsTheater.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=419eb80db414f3be641343ae47247bdd	subsdk1=99e21f98a397434b534c1459fc38a2b8	sdk=bc204aae7319bab274894f1cc3f5da92
+package	v0
+shader_versions	v0
+
+# The host supplies Vulkan; subsdk1 is NintendoSDK_movie.
+modules	main subsdk1 sdk
+romfs_marker	Theater.pkg
+zip_store	.mp4:.pkg:.metallib
+
+# Heap bounds follow the pool and the main NSO footprint. The NPDM has no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_note	Vulkan shaders go through vk_shaders.py

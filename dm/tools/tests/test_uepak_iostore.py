@@ -406,6 +406,67 @@ class IoStore(unittest.TestCase):
         container(self.romfs, 'Game.utoc', [(chunk_id(4, 5), b's')], version=8)
         self.assertFalse(uepak.inline_shaders(pak))   # one without export bundles
 
+    def test_inline_container_matches_windows_and_virtual_path_separators(self):
+        class FakeToc:
+            def __init__(self, path, libs=()):
+                self.path, self._libs = path, libs
+            def export_bundles(self): return [0]
+            def of_type(self, kind): return list(self._libs) if kind == uepak.IO_SHADER_LIBRARY else []
+
+        pak = r'C:\Games\Test\Content\Paks\Game.pak'
+        windows_folder = r'C:\Games\Test\Content\Paks'
+        virtual_folder = 'C:/Games/Test/Content/Paks'
+        walked_sub = False
+        opened = []
+
+        def fake_walk(top):
+            nonlocal walked_sub
+            self.assertEqual(top, windows_folder)
+            yield virtual_folder, ['Other'], ['Game.pak', 'PJ045-Sage.utoc']
+            walked_sub = True
+            yield virtual_folder + '/Other', [], ['Other.utoc']
+
+        def open_toc(path, libs=()):
+            opened.append(path)
+            return FakeToc(path, libs=libs)
+
+        class FakePath:
+            abspath = staticmethod(lambda p: pak)
+            dirname = staticmethod(lambda p: windows_folder)
+            join = staticmethod(lambda a, b: f'{a}/{b}')
+
+        class FakeOS:
+            path = FakePath()
+            walk = staticmethod(fake_walk)
+
+        with patch.object(uepak, 'os', FakeOS()):
+            with patch.object(uepak, 'Toc', side_effect=open_toc):
+                self.assertTrue(uepak.inline_in_containers(pak))
+            self.assertFalse(walked_sub)
+            self.assertEqual(opened, [virtual_folder + '/PJ045-Sage.utoc'])
+            opened.clear()
+            with patch.object(uepak, 'Toc', side_effect=lambda p: open_toc(p, libs=(1,))):
+                self.assertFalse(uepak.inline_in_containers(pak))
+            self.assertEqual(opened, [virtual_folder + '/PJ045-Sage.utoc'])
+
+    def test_inline_container_preserves_case_sensitive_romfs_lookup(self):
+        import romfs_image
+        toc_path = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE), b'b')], version=6)
+        toc_bytes = toc_path.read_bytes()
+        # Case-sensitive RomFS image with Paks/Game.pak (no container) and paks/Game.utoc (export bundles).
+        ents = [
+            [b'', None, True, 1, 2],
+            [b'Paks', None, True, 3, 1],
+            [b'paks', None, True, 4, 2],
+            [b'Game.pak', b'', False, 0, 0],
+            [b'Game.pak', b'', False, 0, 0],
+            [b'Game.utoc', toc_bytes, False, 0, 0],
+        ]
+        img = self.root / 'RomFS.img'
+        Path(romfs_image.write(ents, str(img), lambda data, out: out.write(data))).replace(img)
+        self.assertFalse(uepak.inline_in_containers(str(img / 'Paks/Game.pak')))
+        self.assertTrue(uepak.inline_in_containers(str(img / 'paks/Game.pak')))
+
     def test_a_pak_with_an_archive_is_not_inline(self):
         self.assertFalse(uepak.inline_shaders(self.inline_pak(('Engine/GlobalShaderCache-X.bin', 'ShaderArchive-Global-X.ushaderbytecode'))))
 

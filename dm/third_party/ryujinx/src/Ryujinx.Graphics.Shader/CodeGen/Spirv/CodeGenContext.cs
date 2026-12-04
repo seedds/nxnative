@@ -90,6 +90,8 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
         public SpirvDelegates Delegates { get; }
         public Instruction SparseStorageLookup { get; set; }
+        public Instruction SparseStorageLoad { get; set; }
+        public Instruction SparseStorageStore { get; set; }
 
         public bool IsMainFunction { get; private set; }
         public bool MayHaveReturned { get; set; }

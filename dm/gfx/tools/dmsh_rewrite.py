@@ -126,24 +126,23 @@ FLOAT_ADD_BOUND = re.compile(r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do
 FLOAT_ADD_SPARSE = re.compile(
     r'(?m)^(?P<ind> *)bool (?P<again>_\d+);\n(?P=ind)do\n(?P=ind)\{\n'
     r'(?P=ind)    bool (?P<c1>_\d+) = (?P<cond>[^;\n]+);\n'
-    r'(?P=ind)    ulong (?P<a1>_\d+) = dmsh_sparse_storage_address\((?P=c1), (?P<page>[^;\n]+)\);\n'
-    r'(?P=ind)    uint (?P<load>_\d+);\n'
-    r'(?P=ind)    if \((?P=a1) != 0ul\)\s*\{\s*(?P=load) = \*\(reinterpret_cast<device uint\*>\((?P=a1)\)\);\s*\}\s*else\s*\{\s*'
-    r'(?P=load) = (?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u;\s*\}\n'
-    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\((?P=load)\);\n'
+    r'(?P=ind)    float (?P<old>_\d+) = as_type<float>\(dmsh_sparse_storage_load\((?P=c1), (?P<page>[^,\n]+, [^,\n]+), '
+    r'(?:(?P=c1) \? (?P<buf>\(\*\w+\.\w+\)\._m0)\[(?:(?P=c1) \? (?P<idx>[^:\n]+) : 0|(?P<bi>int\((?P=c1)\)))\] : 0u'
+    r'|select\(0u, (?P<bufs>\(\*\w+\.\w+\)\._m0)\[(?P=c1) \? (?P<idxs>[^:\n]+) : 0\], (?P=c1)\))\)\);\n'
     r'(?P=ind)    float (?P<sum>_\d+) = (?:(?P=old) \+ (?P<val>[^;\n]+)|spvFAdd\((?P=old), (?P<valp>[^;\n]+)\));\n'
     r'(?P=ind)    bool (?P<c2>_\d+) = (?P=cond);\n'
     r'(?P=ind)    uint (?P<want>_\d+) = as_type<uint>\((?P=old)\);\n'
     r'(?P=ind)    uint (?P<new>_\d+) = as_type<uint>\((?P=sum)\);\n'
     r'(?P=ind)    uint (?P<res>_\d+);\n(?P=ind)    if \((?P=c2)\)\s*\{\s*'
-    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P=buf)'
+    r'uint (?P<seen>_\d+);\s*do\s*\{\s*(?P=seen) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)&(?P<buf2>\(\*\w+\.\w+\)\._m0)'
     r'\[(?:(?P=c2) \? (?P<idx2>[^:\n]+) : 0|(?P<bi2>int\((?P=c2)\)))\], &(?P=seen), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen) == (?P=want)\);\s*'
-    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*(?P=res) = 0u;\s*\}\n'
-    r'(?P=ind)    ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=c2), (?P=page)\);\n'
-    r'(?P=ind)    uint (?P<result>_\d+);\n(?P=ind)    if \((?P=a2) != 0ul\)\s*\{\s*'
+    r'(?P=res) = (?P=seen);\s*\}\s*else\s*\{\s*'
+    r'ulong (?P<a2>_\d+) = dmsh_sparse_storage_address\((?P=page)\);\s*'
+    r'uint (?P<result>_\d+);\s*if \((?P=a2) != 0ul\)\s*\{\s*'
     r'uint (?P<seen2>_\d+);\s*do\s*\{\s*(?P=seen2) = (?P=want);\s*\} while \(!atomic_compare_exchange_weak_explicit\(\(device atomic_uint\*\)\(reinterpret_cast<device uint\*>\((?P=a2)\)\), '
-    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = (?P=res);\s*\}\n'
-    r'(?P=ind)    uint (?P<found>_\d+) = (?P=result);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
+    r'&(?P=seen2), (?P=new), memory_order_relaxed, memory_order_relaxed\) && (?P=seen2) == (?P=want)\);\s*(?P=result) = (?P=seen2);\s*\}\s*else\s*\{\s*(?P=result) = 0u;\s*\}\s*'
+    r'(?P=res) = (?P=result);\s*\}\n'
+    r'(?P=ind)    uint (?P<found>_\d+) = (?P=res);\n(?P=ind)    (?P=again) = int\((?P=found)\) != as_type<int>\((?P=old)\);\n(?P=ind)\} while \((?P=again)\);\n')
 # Workaround for Apple's AGX3 GPU compiler defect (AIR-NT 32023.922, GitHub issue #2825): on M5 / M5 Pro (applegpu_g17g / g17s, macOS 26.x) and M5 iPad Pro / iPhone 17 (applegpu_g17g /
 # g18p, iOS 26.x), an inline atomic_fetch_add_explicit on a dispatch-uniform device atomic_float* hoists @llvm.agx3.disable.smashing.float into agc.main.constant_program, where GlobalISel
 # aborts MTLCompilerService with "cannot select". Calling atomic_fetch_add_explicit through a noinline leaf helper keeps the intrinsic out of the constant program while keeping hardware float atomics.
@@ -165,12 +164,13 @@ def float_add_msl(msl):
                 f"{m.group('ind')}}}\n{m.group('ind')}bool {m.group('again')} = false;\n")
     out = FLOAT_ADD_BOUND.sub(bound_sub, out)
     def sparse_sub(m):
-        idx = '1' if m['bi'] else m['idx']
-        if idx != ('1' if m['bi2'] else m['idx2']): return m[0]
+        buf = m['buf'] or m['bufs']
+        idx = '1' if m['bi'] else (m['idx'] or m['idxs'])
+        if buf != m['buf2'] or idx != ('1' if m['bi2'] else m['idx2']): return m[0]
         i, v = m['ind'], m['val'] or m['valp']
-        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{m['buf']}[{idx}], {v});\n{i}}}\n"
-                f"{i}else\n{i}{{\n{i}    ulong {m['a1']} = dmsh_sparse_storage_address(false, {m['page']});\n"
-                f"{i}    if ({m['a1']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a1']}), {v});\n{i}}}\n"
+        return (f"{i}if ({m['cond']})\n{i}{{\n{i}    dm_atomic_add_f32((device atomic_float*)&{buf}[{idx}], {v});\n{i}}}\n"
+                f"{i}else\n{i}{{\n{i}    ulong {m['a2']} = dmsh_sparse_storage_address({m['page']});\n"
+                f"{i}    if ({m['a2']} != 0ul) dm_atomic_add_f32(reinterpret_cast<device atomic_float*>({m['a2']}), {v});\n{i}}}\n"
                 f"{i}bool {m['again']} = false;\n")
     if 'dmsh_sparse_storage_address' in out: out = FLOAT_ADD_SPARSE.sub(sparse_sub, out)
     if out == msl or '#define DM_ATOMIC_ADD_F32' in out: return out
@@ -702,9 +702,8 @@ def first_store(msl, local):
                 if sm.group('c') and (slot := re.fullmatch(r'cp_s(\d+)', n)):
                     row = abi.SBLEN_SLOTS // 2 + int(slot[1])
                     sparse = re.compile(
-                        r'ulong (?P<addr>_\d+) = dmsh_sparse_storage_address\(%s, uint\(%d\), \(\*spvDescriptorSet0\.cp_c%d\)\._m0\[%d\]\);\s*'
-                        r'if \((?P=addr) != 0ul\)\s*\{\s*\*\(reinterpret_cast<device uint\*>\((?P=addr)\)\) = %s;\s*\}\s*'
-                        r'(?:else\s*\{\s*\}\s*)?' % (sm.group('c'), w, abi.SBLEN_BANK, row, re.escape(v)))
+                        r'else\s*\{\s*dmsh_sparse_storage_store\(uint\(%d\), \(\*spvDescriptorSet0\.cp_c%d\)\._m0\[%d\], %s\);\s*\}\s*'
+                        % (w, abi.SBLEN_BANK, row, re.escape(v)))
                     if fallback := sparse.match(msl, pos): pos = fallback.end()
             bt = block_tail.match(msl, pos)
             if bstores and bt:
@@ -850,6 +849,15 @@ RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__
 def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
     return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+
+# Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
+# Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
+# Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline
+# the helper on normal shaders while keeping giant shaders outlined. Keep always_inline on mesh shaders to avoid Apple's M1/M2 MachineOperand::setReg crash (same as raw_noinline).
+SPARSE_STORAGE_HELPER = re.compile(r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n(\w+ dmsh_sparse_storage_(?:load|store|address)\()')
+def sparse_storage_inline(msl, stage='cs'):
+    attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
+    return SPARSE_STORAGE_HELPER.sub(lambda m: '\nstatic' + attr + '\n' + m.group(1), msl) if 'dmsh_sparse_storage_' in msl else msl
 
 # Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
 # Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.

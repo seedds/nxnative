@@ -161,6 +161,8 @@ def rewrite(source: str) -> str:
         source = transform(source)
     if 'dmsh_raw_find' in source:
         source = dmsh_rewrite.raw_noinline(source)
+    if 'dmsh_sparse_storage_' in source:
+        source = dmsh_rewrite.sparse_storage_inline(source)
     return dmsh_rewrite.max_threads(source, list(LOCAL))
 
 

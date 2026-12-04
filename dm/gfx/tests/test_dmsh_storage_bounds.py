@@ -58,7 +58,13 @@ class StorageBounds(unittest.TestCase):
         self.assertRegex(msl, r'(_\d+) \? \(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[\1 \? _\d+ : 0\] : 0u')
         self.assertRegex(msl, r'if \(_\d+\)\s*\{\s*\(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[_\d+ \? _\d+ : 0\] = ')
         self.assertEqual(len(re.findall(r'< %s' % t, msl)), 3, msl)   # uniform load + uniform store + c[0] load
-        self.assertEqual(msl.count('dmsh_sparse_storage_address('), 2, msl)  # helper plus the sized c[0] load
+        self.assertEqual(msl.count('dmsh_sparse_storage_load('), 2, msl)  # helper plus the sized c[0] load
+        self.assertNotIn('dmsh_sparse_storage_store(', msl)
+        self.assertNotIn('dmsh_sparse_storage_address(', msl)
+        import dmsh_rewrite
+        plain = dmsh_rewrite.sparse_storage_inline(msl, 'cs')
+        self.assertIn('\nstatic\nuint dmsh_sparse_storage_load(', plain)
+        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(plain, 'ms'))
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]
@@ -118,9 +124,12 @@ class StorageBounds(unittest.TestCase):
                 body = (inst(*pointer) + inst(*S2R_R5) + inst(*waiting(LDG_R8_R5_UR4)) + inst(*MOV_R20_UR4) + inst(*MOV_R21_UR5) + inst(*ATOMG_ADD) +
                         inst(*waiting(suatom(8))) + inst(*waiting(suatom(6))) + inst(*A_EXIT))
                 _, msl, _ = self.translate(dict(stage='cs', arch='sm86', nvn2_cs=[1, 0, 0, 0x40, 0, 0, 0, 0x10]), body)
+                self.assertEqual('dmsh_sparse_storage_load(' in msl, sparse)
                 self.assertEqual('dmsh_sparse_storage_address(' in msl, sparse)
                 if sparse:
                     self.assertRegex(msl, r'atomic_fetch_add_explicit\(\(device atomic_uint\*\)&?\*?\(?reinterpret_cast<device uint\*>')
+                import dmsh_rewrite
+                msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.select_guards(msl), 'cs')
                 p = Path(d) / 'k.metal'; p.write_text(msl)
                 r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.1', '-c', str(p), '-o', str(Path(d) / 'k.air')], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)

@@ -18,7 +18,7 @@ package	v0
 shader_versions	v0
 
 # ---- Files ----
-# every module main imports from; subsdk0 is the movie library. main also loads one NRO at boot, which no file holds: the NSP script captures it.
+# every module main imports from; subsdk0 is the movie library. main also loads one NRO at boot (.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs), which the NSP script collects and rewrites.
 modules	main subsdk0 sdk
 romfs_marker	Event/Movie/Dm_ZN_0033_PreRender.webm
 zip_store	.bwav:.png:.webm:.zs:.metallib

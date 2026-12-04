@@ -1,0 +1,35 @@
+# Beyond Good & Evil - 20th Anniversary Edition 1.0.1, Nintendo SDK 16.2.0.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100E0A01DD20000
+program_id	0100E0A01DD20000
+
+# ---- App ----
+name	Beyond Good & Evil - 20th Anniversary Edition
+ipa	BeyondGoodEvil20thAnniversaryEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=ac7fd7804398393da2d2d4b126fa3170	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/Paks/Resources.pak
+zip_store	.bk2:.pak:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no virtual-address memory resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/Paks/Shaders.pak=bpak
+shader_note	Beyond Good & Evil - 20th Anniversary Edition 1.0.1
+# The game sets NVN's near=0 depth mode before its first draw.
+depth_mode	zero

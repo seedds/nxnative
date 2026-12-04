@@ -71,6 +71,7 @@
 #   · SHADERS\0 (DrinkBox Studios, Guacamelee! STCE / Guacamelee! 2): indexed whole-file shader container (shaders.dat.nx) with string table, uniform descriptors, per-shader {header, uniforms, code area, control section} blobs and trailing 29-byte entry table; see dbx_shaders
 #   · BSA (Bethesda's Creation Engine, Skyrim): .fxp packs with separate vertex, pixel and compute records, each holding NVN control and code sections; see bsa_shaders
 #   · PPKG (Kylotonn's KT Engine, WRC Generations): LZ4-compressed .PFX effects containing NVN code areas followed by their control sections; see ppkg_shaders
+#   · BPAK (Jade, Beyond Good & Evil - 20th Anniversary Edition): LZ4-compressed .sbc records with separate NVN stages; see bpak_shaders
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
@@ -5433,7 +5434,7 @@ def pixel_input_cover(shaders):
         k = min(ins, key=lambda k: (-len(ins[k] & left), k)); cover.append(k); left -= ins[k]
     return cover
 
-SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#SDC@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
+SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#NLG', '#PGSO', '#RAW@', '#TFXO@', '#NEEDLE@', '#SNOWDROP@', '#PHYRE@', '#SUMO@', '#NVNSH@', '#D3@', '#SHAD@', '#NXSHADER@', '#NXSD@', '#NXSH@', '#SHDR#', '#TIGER@', '#SCIMITAR:', '#RDHS4@', '#FXP@', '#PFX@', '#LIQUID@', '#HBH1@', '#SDC@', '#BPAK@')   # sources whose every shader is a program of one stage: GLSLC outputs, Unreal's shader records, MT Framework's shader package (BNSH variations, Unity programs, MSHD and SDF pair theirs);
 # Unreal Engine 3's shader caches (ue3_shaders, '#UE3@'); MonoGame's effects, whose passes may name no vertex shader and keep the one bound (Celeste: 10 of its 13 effects draw through SpriteBatch's vertex shader, which is in main); Next Level Games'
 # archives (Luigi's Mansion 3 makes 5,317 programs of one stage each at boot); PlatinumGames' shader objects (Bayonetta 3: one stage each, pg_shader); control sections loose in main
 # (Advance Wars 1+2: Re-Boot Camp's Bink shaders, raw_shaders), which no file pairs; YEBIS's effect file (tfxo_shaders); and Sumo's Ninty_NX descriptors and NVNsh records, one stage
@@ -6075,6 +6076,64 @@ def ppkg_shaders(path, label):
     return found
 
 
+BPAK_SHADER = struct.pack('<4s3I', b'BPAK', 1, 2, 1)
+
+
+def bpak_shaders(path, label):
+    """Read Jade's BPAK shader archive. Index offsets are relative to the 24-byte header.
+
+    Each index row has a name kind byte (0 for a string), a length-prefixed name,
+    then the unpacked and packed lengths, eight reserved bytes and a 64-bit offset.
+    The 16-byte SBC header starts with the NVN stage, control length and code
+    length. The code area and control section follow in that order.
+    """
+    import lz4.block
+
+    found = []
+    with open(path, 'rb') as archive:
+        size = archive.seek(0, 2)
+        archive.seek(0)
+        header = archive.read(24)
+        count, index_size = field(header, '<2I', 16, label)
+        index_start = size - index_size
+        if header[:16] != BPAK_SHADER or index_start < len(header) or not 0 < count <= index_size // 30:
+            red(f'{label}: invalid BPAK shader archive header or index bounds')
+        archive.seek(index_start)
+        index = archive.read(index_size)
+        pos = 0
+        for _ in range(count):
+            kind, name_size = field(index, '<BI', pos, label)
+            if kind != 0 or not name_size:
+                red(f'{label}: invalid BPAK shader member name at index offset {pos:#x}')
+            pos += 5
+            name = span(index, pos, name_size, label).decode('utf-8', errors='replace')
+            pos += name_size
+            where = f'{label}#BPAK@{name}'
+            raw, stored, offset = field(index, '<2I8xQ', pos, where)
+            pos += 24
+            offset += len(header)
+            if not 0 < stored <= index_start - offset or not 16 <= raw <= 255 * stored:
+                red(f'{where}: invalid BPAK shader member range or length')
+            archive.seek(offset)
+            try:
+                data = lz4.block.decompress(archive.read(stored), uncompressed_size=raw)
+            except lz4.block.LZ4BlockError as error:
+                red(f'{where}: invalid BPAK LZ4 block: {error}')
+            stage_id, control_size, code_size = field(data, '<3I', 0, where)
+            if len(data) != raw or 16 + code_size + control_size != raw:
+                red(f'{where}: invalid SBC member length')
+            code, control = data[16:16 + code_size], data[16 + code_size:]
+            stage = ('vs', 'ps', 'gs', 'hs', 'ds', 'cs')[stage_id] if stage_id < 6 else None
+            if stage is None or stage != glslc_stage(control, code) or code[:4] not in (GFX_MAGIC, CS_MAGIC):
+                red(f'{where}: invalid SBC shader stage {stage_id}')
+            if why := check(where, stage, control, code):
+                red(f'{where}: {why}')
+            found.append((where, stage, control, code))
+        if pos != len(index):
+            red(f'{label}: BPAK entry count does not match its index length')
+    return found
+
+
 KTGL_DATABIN = struct.pack('<4I', 1, 0x18, 1, 0)
 KTGL_TDPACK = b'tdpack\0\0'
 
@@ -6192,6 +6251,9 @@ def scan_file_in(args):
         return rel, uniq_keys(found), set(), {}
     if head[:8] == PPKG2:
         found = ppkg_shaders(path, '/' + rel)
+        return rel, uniq_keys(found), set(), {}
+    if head == BPAK_SHADER:
+        found = bpak_shaders(path, '/' + rel)
         return rel, uniq_keys(found), set(), {}
     if ext == '.archive' and head[:8] == b'RDAR\x0c\0\0\0':   # REDengine 4 cooked assets; its Switch 2 GPU programs are kept in the separate RDHS caches.
         return rel, {}, set(), {}

@@ -4,6 +4,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ## Containers by engine
 
+### Jade BPAK shader archives
+
+- **Symptom:** The shader split reports that it found no shaders in `main` or the RomFS. The game's dedicated shader archive begins with `BPAK`.
+- **Cause:** The shader archive's trailing index gives each stage's name, decoded and stored lengths, and an offset relative to the end of the 24-byte header. Raw LZ4 blocks hide the NVN code and control sections. Each decoded SBC member starts with a stage ID and section lengths, followed by the code and control bytes.
+- **Fix:** `bpak_shaders` recognizes the shader archive's header, checks the index and member bounds, and decompresses each stage. It verifies the NVN stage and section lengths and passes the original sections to the shader pipeline. The vertex stages use the existing pixel-input cover.
+- **Check:** Synthetic archives exercise graphics and compute extraction, stable shader keys, and rejection of malformed member ranges and section lengths.
+- **Found on:** [Beyond Good & Evil - 20th Anniversary Edition](../../dm/games/0100E0A01DD20000/README.md).
+
 ### Serious Engine SPIR-V cache in GRO archives
 
 - **Symptom:** the Vulkan scan finds no SPIR-V in the RomFS and depends on the boot capture. The capture leaves out shader modules the game did not create during that boot.

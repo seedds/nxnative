@@ -172,6 +172,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](010038B015560000/README.md) | `010038B015560000` | 1.4.0 | 19.3.9 | Square Enix's engine | NVN | — |
 | [FINAL FANTASY V](0100AA201415C000/README.md) | `0100AA201415C000` | 1.2.0_5 | 14.3.0 | Unity 2020.3.37f1 IL2CPP | NVN | — |
 | [FINAL FANTASY VI](0100AA001415E000/README.md) | `0100AA001415E000` | 1.2.1_5 | 14.3.0 | Unity 2020.3.37f1 IL2CPP | NVN | — |
+| [FINAL FANTASY VII](0100A5B00BDC6000/README.md) | `0100A5B00BDC6000` | 1.0.3_5 (Mac opening verified) | 7.3.2 | BaseEngine | OpenGL | — |
 | [FINAL FANTASY VIII Remastered](01008B900DC0A000/README.md) | `01008B900DC0A000` | 1.0.1_5 | 7.4.0 | BaseEngine | OpenGL | — |
 | [FINAL FANTASY X/X-2 HD Remaster](0100BC300CB48000/README.md) | `0100BC300CB48000` | 1.0.0 (base) | 5.4.0 | PhyreEngine (Virtuos) | NVN | — |
 | [FINAL FANTASY XII THE ZODIAC AGE](0100EB100AB42000/README.md) | `0100EB100AB42000` | 1.1.0 | 6.4.0 | PhyreEngine | NVN | <!-- frame-rate-note --> [60 fps mode](0100EB100AB42000/README.md#frame-rate) |

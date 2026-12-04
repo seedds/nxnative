@@ -1258,6 +1258,7 @@ static void test_program_validation(void) {
     const char *good_abis[] = {
         "# GL shader ABI 2\n", "# GL shader ABI 2\r\n",
         "# GL shader ABI 3\n", "# GL shader ABI 3\r\n", "# GL shader ABI 3",
+        "# GL shader ABI 4\n", "# GL shader ABI 4\r\n", "# GL shader ABI 4",
     };
     for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
         FILE *f = tmpfile(); assert(f);
@@ -1267,7 +1268,7 @@ static void test_program_validation(void) {
         fclose(f);
     }
     const char *bad_abis[] = {
-        "", "# GL shader ABI 1\n", "# GL shader ABI 4\n", "# GL shader ABI 3\r",
+        "", "# GL shader ABI 1\n", "# GL shader ABI 5\n", "# GL shader ABI 3\r",
         "# GL shader ABI 3\rgarbage\n", "# GL shader ABI 3\r\r\n", "# GL shader ABI 30\n", "# GL shader ABI 3 \n",
         "# GL shader ABI 3                                                                \n",
     };
@@ -1711,10 +1712,26 @@ static void test_argument_buffers(const char *dir) {
         expected /= draw == 2 ? 4 : draw == 1 ? 2 : 1;
         assert(abs((int)got[4 * (17 * draw + i)] - expected) <= 1);
         assert(abs((int)got[4 * (17 * draw + i) + 1] - (draw == 2 ? 48 : 96)) <= 1);   // vertex default and named uniforms both contribute
+        assert(abs((int)got[4 * (17 * draw + i) + 2] - 64) <= 1);   // the shader reads its depth result even without a depth attachment
     }
+    GLuint depth;
+    h_glGenRenderbuffers(1, &depth); h_glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 51, 1);
+    h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    h_glEnable(GL_DEPTH_TEST); h_glDepthFunc(0x0201 /* GL_LESS */); h_glDepthMask(1);
+    h_glClearColor(0, 0, 0, 0); h_glClearDepth(0.375); h_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    uint8_t pixel[4];
+    h_glReadPixels(34, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    assert(pixel[2] == 64);   // shader depth 0.25 passes against 0.375; interpolated depth 0.5 would fail
+    h_glClear(GL_COLOR_BUFFER_BIT);
+    h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glReadPixels(34, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    assert(pixel[2] == 0);    // the first draw wrote 0.25; an equal depth fails GL_LESS
     assert(h_glGetError() == GL_NO_ERROR);
     h_glUseProgram(0); h_glDeleteProgram(pr); h_glDeleteShader(shaders[0]); h_glDeleteShader(shaders[1]);
     h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &target); h_glDeleteTextures(17, textures); h_glDeleteSamplers(17, samplers);
+    h_glDeleteRenderbuffers(1, &depth);
     h_glDeleteBuffers(1, &vb); h_glDeleteBuffers(1, &ub); h_glDeleteVertexArrays(1, &vao); S = was;
     puts("GL argument buffers: 17 samplers, both stages, uniforms and block ranges: OK");
 }

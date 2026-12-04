@@ -85,6 +85,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [DRAGON BALL XENOVERSE 2 FOR NINTENDO SWITCH](#dragon-ball-xenoverse-2-for-nintendo-switch) | 0 | 0 | 0 | 3 | 0 | `game` ×2 |
 | [FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition](#final-fantasy-crystal-chronicles-remastered-edition) | 0 | 0 | 3 | 0 | 0 | `game` |
 | [FINAL FANTASY TACTICS - The Ivalice Chronicles](#final-fantasy-tactics---the-ivalice-chronicles) | 0 | 0 | 1 | 0 | 0 | `game` |
+| [FINAL FANTASY VII](#final-fantasy-vii) | 1 | 0 | 0 | 1 | 0 | `game` |
 | [FINAL FANTASY XII THE ZODIAC AGE](#final-fantasy-xii-the-zodiac-age) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Fire Emblem: Three Houses](#fire-emblem-three-houses) | 7 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `build` → `game` |
@@ -433,6 +434,16 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, race, at goal, checked: 1.0.0 (v0) and 1.4.0 (v393216) mains: complete signal wrapper, submit caller, queue push and wait wrapper verified by disassembly, rewrite and instruction replay (2026-11-23): job pool wake-up. A lost wake-up in the game's own job pool, not a host or SDK difference; function-matched (MATCH_STUBS) across updates via its submit caller and wait wrapper
 
 - **function-matched stub** (`main` of builds without STUBS): job pool wake-up: a function of 0x8 bytes, `+0x0` in it
+
+### FINAL FANTASY VII
+
+[FINAL FANTASY VII](../../dm/games/0100A5B00BDC6000/README.md), `0100A5B00BDC6000`, [patches.py](../../dm/games/0100A5B00BDC6000/patches.py).
+
+- **`game`**, runtime, at goal, checked: 1.0.3_5 file-open trace and Mac boot; 1.0.0 and 1.0.3_5 RomFS manifests and normalizer disassembly: Preserve path case in BaseEngine file opens. The game packages mixed-case resources while its path helper lowercases them before a case-sensitive RomFS lookup
+
+- **1.0.3_5 `main`** `8caad5a4…` ([patches.py:7](../../dm/games/0100A5B00BDC6000/patches.py#L7))
+  - cut `+0x1118d84`: Preserve path case in BaseEngine file opens
+- **function-matched** (`main` of builds without CUTS): Preserve path case in BaseEngine file opens: 1 function, 1 cut
 
 ### FINAL FANTASY XII THE ZODIAC AGE
 

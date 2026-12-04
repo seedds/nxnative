@@ -245,7 +245,7 @@ typedef struct { char name[48]; uint16_t off, count, stride; uint8_t type; } shu
 typedef struct { char name[48]; uint16_t slot, count; uint8_t type; int sampler, unit; } shsamp;   // combined sampler, count 0 for scalar, unit -1 for implicit binding
 typedef struct { char name[48]; uint16_t slot; uint32_t size; } shblk;               // a named uniform block: its argument ID and size
 typedef struct { char name[96]; uint16_t slot, count, stride, mstride; uint32_t off; uint8_t type, row_major; } shbm;   // a named block's member: its block argument ID, offset and reflected layout
-typedef struct { char key[17]; int frag, ub_slot, ub_size, arg_slot, nargs, na, nu, nt, nb, nm; shattr *a; shuni *u; shsamp *t; shblk *b; shbm *m; } shinfo;
+typedef struct { char key[17]; int frag, depth_output, ub_slot, ub_size, arg_slot, nargs, na, nu, nt, nb, nm; shattr *a; shuni *u; shsamp *t; shblk *b; shbm *m; } shinfo;
 static shinfo *g_sh; static int g_nsh;
 static int sh_cmp(const void *a, const void *b) { int c = memcmp(((const shinfo *)a)->key, ((const shinfo *)b)->key, 16); return c ? c : ((const shinfo *)a)->frag - ((const shinfo *)b)->frag; }
 static size_t sh_chomp(char *line) {
@@ -260,7 +260,7 @@ static int sh_read_abi(FILE *f) {
         return 0;
     }
     sh_chomp(line);
-    return !strcmp(line, "# GL shader ABI 2") || !strcmp(line, "# GL shader ABI 3");
+    return !strcmp(line, "# GL shader ABI 2") || !strcmp(line, "# GL shader ABI 3") || !strcmp(line, "# GL shader ABI 4");
 }
 static void sh_free(shinfo *s) { free(s->a); free(s->u); free(s->t); free(s->b); free(s->m); }
 static int sh_read_row(char *line, shinfo *s) {
@@ -281,7 +281,9 @@ static int sh_read_row(char *line, shinfo *s) {
     char *save;
     for (char *t = strtok_r(res, " ", &save); t; t = strtok_r(NULL, " ", &save)) {
         char nm[96], ty[32]; unsigned a1, a2, a3; int sa;
-        if (t[0] == 'a' && (unsigned)s->na < (unsigned)na && sscanf(t, "a:%63[^=]=%u:%31s", nm, &a1, ty) == 3 && a1 < 16) {
+        if (!strcmp(t, "d:1")) {
+            s->depth_output = s->frag;
+        } else if (t[0] == 'a' && (unsigned)s->na < (unsigned)na && sscanf(t, "a:%63[^=]=%u:%31s", nm, &a1, ty) == 3 && a1 < 16) {
             shattr *x = &s->a[s->na++]; strlcpy(x->name, nm, sizeof x->name); x->slot = a1; x->type = tcode(ty);
         } else if (t[0] == 'u' && (unsigned)s->nu < (unsigned)nu && sscanf(t, "u:%63[^=]=%u:%31[^:]:%u:%u", nm, &a1, ty, &a2, &a3) == 5) {
             shuni *x = &s->u[s->nu++]; strlcpy(x->name, nm, sizeof x->name); x->off = a1; x->type = tcode(ty); x->count = a2; x->stride = a3;
@@ -318,8 +320,22 @@ static id<MTLLibrary> sh_library(const char *path) {
     if (!lib) GLOG("[RED] shader library failed to load %s: %s", path, err.localizedDescription.UTF8String);
     return lib;
 }
-static id<MTLFunction> sh_function(id<MTLLibrary> lib, const shinfo *s) {
-    return [lib newFunctionWithName:[NSString stringWithFormat:@"gl_%s_%c", s->key, s->frag ? 'f' : 'v']];
+static id<MTLFunction> sh_function(id<MTLLibrary> lib, const shinfo *s, id<MTLFunction> __strong *no_depth) {
+    NSString *name = [NSString stringWithFormat:@"gl_%s_%c", s->key, s->frag ? 'f' : 'v'];
+    if (!s->depth_output) return [lib newFunctionWithName:name];
+    MTLFunctionConstantValues *constants = [MTLFunctionConstantValues new];
+    bool write_depth = false;
+    NSError *err = nil;
+    [constants setConstantValue:&write_depth type:MTLDataTypeBool atIndex:0];
+    *no_depth = [lib newFunctionWithName:name constantValues:constants error:&err];
+    if (*no_depth) {
+        write_depth = true;
+        [constants setConstantValue:&write_depth type:MTLDataTypeBool atIndex:0];
+        id<MTLFunction> fn = [lib newFunctionWithName:name constantValues:constants error:&err];
+        if (fn) return fn;
+    }
+    GLOG("[RED] cannot specialize depth output of %s: %s", s->key, err.localizedDescription.UTF8String ?: "Metal function unavailable");
+    return nil;
 }
 static void sh_load(void) {
     const char *d = getenv("DM_MSL_DIR"); char p[1024];
@@ -534,7 +550,7 @@ NAMES(vao_t, g_vaos, g_nvaos, g_capvaos)
 static vao_t g_vao0;   // the default vertex array (GL core has none, the compatibility profile does)
 
 // refs: the programs it is attached to; deleted: glDeleteShader flagged it while attached (it keeps its name and goes with its last attachment, as in GL)
-typedef struct { GLenum type; char *src; size_t len; char key[17]; const shinfo *si; __strong id<MTLFunction> fn; int compiled, refs, deleted; } shader_t;
+typedef struct { GLenum type; char *src; size_t len; char key[17]; const shinfo *si; __strong id<MTLFunction> fn, no_depth; int compiled, refs, deleted; } shader_t;
 typedef struct {
     char name[48]; uint8_t type; uint16_t count; int32_t off[2]; uint16_t stride[2];
     int slot[2], sampler[2]; uint16_t samp_count[2]; GLint unit, *array_units;
@@ -555,7 +571,7 @@ typedef struct { char name[96]; int blk; uint32_t off; uint16_t count, stride, m
 // vs, fs: the attached shaders, each counted in its refs; deleted: glDeleteProgram flagged it while current (it goes at the next glUseProgram of another);
 // what the link took from them (si, fn, the uniform table) is the program's own, so attaching, detaching or deleting a shader later leaves the linked program as it is
 typedef struct {
-    GLuint vs, fs; int linked, deleted, validated; char validation_log[160]; const shinfo *si[2]; __strong id<MTLFunction> fn[2];
+    GLuint vs, fs; int linked, deleted, validated; char validation_log[160]; const shinfo *si[2]; __strong id<MTLFunction> fn[2], no_depth;
     int nu; puni_t *u; uint8_t *ub[2]; uint64_t ub_gen[2]; uint32_t serial;
     __strong id<MTLArgumentEncoder> ae[2]; __strong id<MTLBuffer> ub_buf[2]; size_t ub_off[2]; uint64_t ub_serial[2], ub_written_gen[2];
     pent_t *pc; int npc, cappc;
@@ -1331,7 +1347,8 @@ static id<MTLRenderPipelineState> pso_get(prog_t *p, const pkey_t *k) {
     id<MTLRenderPipelineState> pso = nil;
     @autoreleasepool {
         MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
-        pd.vertexFunction = p->fn[0]; pd.fragmentFunction = p->fn[1];
+        pd.vertexFunction = p->fn[0];
+        pd.fragmentFunction = !k->dpf && p->no_depth ? p->no_depth : p->fn[1];
         MTLVertexDescriptor *vd = [MTLVertexDescriptor vertexDescriptor];
         const shinfo *vs = p->si[0];
         for (int i = 0; i < vs->na; i++) {
@@ -3969,7 +3986,7 @@ static int g_compiles;   // glCompileShader calls so far (renderprogs_job runs a
 // Each captured stage has a stable address and is shared by every later use of the same key and stage.
 typedef struct capture_stage {
     shinfo info;
-    __strong id<MTLFunction> fn;
+    __strong id<MTLFunction> fn, no_depth;
     struct capture_stage *next;
 } capture_stage;
 static capture_stage *g_capture_stages;
@@ -4000,7 +4017,7 @@ static int sh_run_compiler(const char *stage, const char *src, const char *out) 
 static void sh_compile_capture(shader_t *s, const char *stage, const char *source) {
     int frag = s->type == GL_FRAGMENT_SHADER;
     for (capture_stage *c = g_capture_stages; c; c = c->next) {
-        if (c->info.frag == frag && !strcmp(c->info.key, s->key)) { s->si = &c->info; s->fn = c->fn; return; }
+        if (c->info.frag == frag && !strcmp(c->info.key, s->key)) { s->si = &c->info; s->fn = c->fn; s->no_depth = c->no_depth; return; }
     }
     const char *tmp = getenv("DM_TEMP");
     if (!tmp || !tmp[0]) tmp = NSTemporaryDirectory().fileSystemRepresentation;
@@ -4017,11 +4034,12 @@ static void sh_compile_capture(shader_t *s, const char *stage, const char *sourc
         static char line[65536];
         shinfo info;
         if (f && sh_read_abi(f) && fgets(line, sizeof line, f) && sh_read_row(line, &info)) {
-            id<MTLFunction> fn = info.frag == frag && !strcmp(info.key, s->key) ? sh_function(sh_library(library), &info) : nil;
+            id<MTLFunction> no_depth = nil;
+            id<MTLFunction> fn = info.frag == frag && !strcmp(info.key, s->key) ? sh_function(sh_library(library), &info, &no_depth) : nil;
             if (fn) {
                 capture_stage *c = zalloc(sizeof *c);
-                c->info = info; c->fn = fn; c->next = g_capture_stages; g_capture_stages = c;
-                s->si = &c->info; s->fn = c->fn;
+                c->info = info; c->fn = fn; c->no_depth = no_depth; c->next = g_capture_stages; g_capture_stages = c;
+                s->si = &c->info; s->fn = c->fn; s->no_depth = c->no_depth;
                 GLOG("compiled capture shader %s.%s", s->key, stage);
             } else sh_free(&info);
         }
@@ -4082,7 +4100,8 @@ GLB(glCompileShader, void, GLuint sh) {
     int frag = s->type == GL_FRAGMENT_SHADER;
     s->si = sh_find(s->key, frag);
     @autoreleasepool {
-        s->fn = s->si && g_lib ? sh_function(g_lib, s->si) : nil;
+        s->no_depth = nil;
+        s->fn = s->si && g_lib ? sh_function(g_lib, s->si, &s->no_depth) : nil;
         if (g_capture_dir) sh_capture(s);
     }
     s->compiled = s->fn != nil;
@@ -4113,7 +4132,7 @@ GL(glGetShaderSource, void, GLuint sh, GLsizei size, GLsizei *len, GLchar *src) 
     memcpy(src, s->src, c); src[c] = 0;
     if (len) *len = (GLsizei)c;
 }
-static void shader_free(GLuint sh) { shader_t *s = &g_sps[sh]->s; free(s->src); s->fn = nil; free(g_sps[sh]); g_sps[sh] = NULL; }
+static void shader_free(GLuint sh) { shader_t *s = &g_sps[sh]->s; free(s->src); s->fn = nil; s->no_depth = nil; free(g_sps[sh]); g_sps[sh] = NULL; }
 static void shader_release(GLuint *slot) {   // a program lets go of the shader in one of its stages
     GLuint sh = *slot; shader_t *s = shader_of(sh); *slot = 0;
     if (s && --s->refs <= 0 && s->deleted) shader_free(sh);
@@ -4146,7 +4165,7 @@ static void prog_clear(prog_t *p) {
     for (int i = 0; i < p->npc; i++) if (p->pc[i].pso) CFRelease(p->pc[i].pso);
     free(p->pc); p->pc = NULL; p->npc = p->cappc = 0;
     free(p->u); p->u = NULL; p->nu = 0; free(p->blk); p->blk = NULL; p->nblk = 0; free(p->bm); p->bm = NULL; p->nbm = 0;
-    free(p->ub[0]); free(p->ub[1]); p->ub[0] = p->ub[1] = NULL; p->fn[0] = p->fn[1] = nil; p->linked = 0;
+    free(p->ub[0]); free(p->ub[1]); p->ub[0] = p->ub[1] = NULL; p->fn[0] = p->fn[1] = p->no_depth = nil; p->linked = 0;
     for (int st = 0; st < 2; st++) { p->ae[st] = nil; p->ub_buf[st] = nil; p->ub_serial[st] = p->ub_written_gen[st] = 0; }
 }
 // Uniforms are merged by name over both stages, as GL links them; a location is (uniform index + 1) × 4096 + array element (uni_loc, uni_of)
@@ -4164,6 +4183,7 @@ GLB(glLinkProgram, void, GLuint pr) {
     }
     static const shinfo nofrag = {.key = "none", .frag = 1, .ub_slot = -1, .arg_slot = -1};
     p->si[0] = vs->si; p->si[1] = fs ? fs->si : &nofrag; p->fn[0] = vs->fn; p->fn[1] = fs ? fs->fn : nil;
+    p->no_depth = fs ? fs->no_depth : nil;
     int cap = p->si[0]->nu + p->si[0]->nt + p->si[1]->nu + p->si[1]->nt; p->u = zalloc((cap + 1) * sizeof *p->u);
     for (int st = 0; st < 2; st++) {
         const shinfo *si = p->si[st];

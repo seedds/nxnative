@@ -682,7 +682,8 @@ def gpu_fixture(out):
     frag = ('#version 320 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform vec4 weight;\nuniform Block { vec4 factors; };\n'
             + ''.join(f'uniform sampler2D tex{i};\n' for i in range(17))
             + 'void main() { int i = int(gl_FragCoord.x) % 17; color = vec4(0);\n'
-            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17)) + 'color.g = uv.y * factors.y; }\n')
+            + ''.join(f'if (i == {i}) color = texture(tex{i}, uv) * weight * factors.y;\n' for i in range(17))
+            + 'gl_FragDepth = 0.25; color.g = uv.y * factors.y; color.b = gl_FragDepth; }\n')
     (out / 'resource.vert').write_text(vert); (out / 'resource.frag').write_text(frag)
     sys.argv = ['gl_shaders.py', str(out), str(out)]; gl_shaders.main()
 

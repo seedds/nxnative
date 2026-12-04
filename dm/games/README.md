@@ -244,7 +244,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Minecraft Legends](01007C6012CC8000/README.md) | `01007C6012CC8000` | 1.18.19068.0 (Mac campaign intro checked) | 14.3.0 | RenderDragon, FMOD, Bink 2 | NVN | — |
 | [Minecraft: Nintendo Switch Edition](01006BD001E06000/README.md) | `01006BD001E06000` | 1.0.17 | 4.4.1 | 4J Studios' engine | NVN | — |
 | [Mini Motorways](01000D3015088000/README.md) | `01000D3015088000` | 1.22 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |
-| [MIO: Memories in Orbit](01000A001E978000/README.md) | `01000A001E978000` | 1.2.0.0 (Mac opening checked) | 20.5.17 | Douze Dixièmes’ Tonic, FMOD | NVN | — |
+| [MIO: Memories in Orbit](01000A001E978000/README.md) | `01000A001E978000` | 1.2.0.0 (Mac opening checked) | 20.5.17 | Douze Dixièmes’ Tonic, FMOD | NVN | [60 fps target](01000A001E978000/README.md#frame-rate) |
 | [Monster Boy and the Cursed Kingdom](01006F7001D10000/README.md) | `01006F7001D10000` | 1.0.5 | 8.3.1 | Game Atelier's engine, NintendoSDK_movie | NVN | — |
 | [Monster Hunter Rise](0100B04011742000/README.md) | `0100B04011742000` | 16.0.2 | 11.4.3 | Capcom's RE Engine | NVN | [60 fps target](0100B04011742000/README.md#frame-rate) |
 | [Monster Train 2](010051701FB46000/README.md) | `010051701FB46000` | 1.1.1 | 18.3.5 | Unity 2022.3.54f1 IL2CPP | NVN | <!-- frame-rate-note --> [60 fps mode](010051701FB46000/README.md#frame-rate) |

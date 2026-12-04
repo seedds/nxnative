@@ -21,6 +21,12 @@ The flat shading reported in #941 did not reproduce in the operating-table room 
 
 The base release and iOS remain unverified. Final Mac and iOS packages were skipped.
 
+## Frame rate
+
+The profile defaults to **60 FPS** through shared NVN display pacing. The game asks for a two-refresh present interval and the host presents once per refresh at the 60 FPS target. The opening gameplay advances with elapsed time. A 0.32-second left-stick hold from copies of the same autosave stopped Mio at the same part of the operating table at both rates. [Shared display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+In matched runs standing at the operating table on the M6 Mac mini at 1632×918, the launcher-equivalent 30 FPS setting averaged 29.3 FPS and the 60 FPS setting averaged 59.5 FPS over 10 seconds each. The 95th-percentile display interval fell from 33.3 to 16.7 ms. A rebuilt development host using the profile defaults averaged 60.0 FPS over a 10-second sample in the opening area. Select **30 fps** in the launcher's **Frame rate** setting or set `DM_FPS_TARGET=30` for a direct development run.
+
 ## Running on the Mac
 
 Use `--platform mac` with the NSP build script and run the command it prints. Add `DM_METAL_HUD=1` for the HUD. The game shows its license screen on a fresh save. After the intro, move right through the prologue. On the default Mac keyboard map, **A** and **D** move and **K** jumps. Press **K** again in the air to double-jump. [NSP build script](../../../scripts/build_ipa_from_nsp.py)

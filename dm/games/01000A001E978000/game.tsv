@@ -32,6 +32,9 @@ sys_resource	0x2000000
 # ---- Graphics ----
 # Match the near-zero depth mode the game selects at startup.
 depth_mode	zero
+# The game requests two refreshes per frame. The shared display pacing selects one for 60 FPS.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/flamby/=flamby /tonic/=tonic

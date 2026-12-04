@@ -419,7 +419,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** an NVN game's split finds none of its shipped shaders, and the ones it compiles at run time were not captured: the game's renderer is in NROs that call `glslcCompile`, and its whole RomFS is one zip.
 - **Cause:** Portal keeps all its files in `game.zip` (41,416 members, Deflate or stored). The Source engine's D3D9 layer (`materialsystem.nro`) links each vertex and pixel shader combination into one program; the programs of the game's precache list (`portal/glbaseshaders.cfg`, 219 entries) ship compiled as `nxcontent/nvsb/<hash>.nvsb` (`NVSB`, version 0x65, the file's length at +8, a 0x60-byte header, then one GLSLC output holding a vertex and a pixel shader). A deflated member hides the GLSLC magic from the loose-file scan. The game compiles the rest with `glslcCompile` (its movie shaders and its own blits: 10 outputs within 30 s of boot), and the capture rule looked only for `main` holding GLSL sources and importing `glslcCompile`.
 - **Fix:** `shader_split.py` reads zip archives member by member in parallel ranges (`zip_jobs` / `zip_shaders`; `zipfile`), each member scanned like a loose file, whole GLSLC outputs included. `profile_guess.py` `shader_sources` asks for the run-time GLSLC capture when an NRO the game loads imports `glslcCompile` and a subsdk defines it (`glslc_capture`). Portal's map: 242 keys from the `.nvsb` files and 13 from the capture, 229 vertex and pixel pairs.
-- **Found on:** [Portal](../../dm/games/01007BB017812000/README.md). No other profile's RomFS has a zip archive holding shaders.
+- **Found on:** [Portal](../../dm/games/01007BB017812000/README.md).
+
+### Saber's shader caches in padded ZIP archives
+
+- **Symptom:** The shader split reports LZ4 chunk errors for ordinary `.pak` members and finds zero NVN stages, even with `paks/shader.pak` in RomFS.
+- **Cause:** Saber's stored ZIP members include zero alignment padding in their stored size. The directory's original size and CRC cover the payload. Shader members use two SDC layouts. The `common_nx64_*.sdc` files have an index of per-block compressed sizes and hashes followed by zlib streams. The combined `shadercachenx.sdc` has a version and the compressed and decoded sizes for a single zlib stream. Both contain byte-packed stages with four 64-bit fields giving the control offset, control length, code length and code offset.
+- **Fix:** Use the ZIP reader's payload length and CRC for ordinary ZIP members. Select Star Fox's chained LZ4 reader only for its `VZIP` container. The SDC reader checks the compressed block boundaries, then validates the NVN stages against their control and code lengths. The caches store stages individually, so the split supplies the fragment input cover for pipeline building.
+- **Found on:** [SnowRunner](../../dm/games/0100FBD013AB6000/README.md), update 1.0.42. The split found 4,956 unique stages. All 51 keys captured during the initial boot probe matched the offline split.
 
 ### Visual Concepts ZIP shader records
 
@@ -1350,6 +1357,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the composite-program path ([Programs bound per stage](rendering.md#programs-bound-per-stage)) does all the pairing at replay. When every pixel shader input is a plain `float4` at fixed locations, `shader_split.py` pairs every vertex shader with a *cover*: the fewest pixel shaders whose inputs together are every input any pixel shader reads. `vs_pad` then gives each vertex shader all of them, and any vertex / pixel combination links.
 - **Found on:** [13 Sentinels: Aegis Rim](../../dm/games/01003FC01670C000/README.md): 838 `ProgramSetShaders` at startup; every pixel shader input is a plain `float4` at locations 1–9 (the SPH input map, words 6–13, matches the translated MSL inputs for all 375 pixel shaders), so the cover is one shader.
 - **Also found on:** Assassin's Creed: The Ezio Collection's AC2: its Scimitar material templates (`.forge`) bind vertex and pixel programs apart, so its `#SCIMITAR:` sources are single-stage too. Before, 8 pairs failed to link (`Fragment input(s) user(locn2),user(locn3) … not written by vertex shader`), among them the Ubisoft logo movie's draw (`7136662acd210955` with main's `fb9bddefd9b309ba`): a black screen with the logo's sound.
+- **Also found on:** SnowRunner's SDC sources hold individual stages. In the Michigan tutorial, five fragment pipelines required `user(locn3)` from vertex shaders that did not write it. Two pixel shaders cover the inputs for the cache's 898 vertex shaders. [SnowRunner](../../dm/games/0100FBD013AB6000/README.md)
 
 ### Unwritten components of a written output start as (0, 0, 0, 1)
 
@@ -3200,10 +3208,10 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### More than 64 bindings in one shader
 
-- **Symptom:** `[RED] shader … reflection conversion failed: 66 bindings, over the limit 64`, then `failed to load`, and the draws with it are dropped (a black map).
-- **Cause:** the reflection is converted into fixed arrays of `NVN_REFL_MAXB` bindings (`nvn_refl.h`), which was 64. NVN gives a stage 32 textures and 32 samplers beside its uniform and storage buffers and images, so a shader can have more.
-- **Fix:** `NVN_REFL_MAXB` is 128; the argument buffer entries keep their own limit (`NVN_REFL_MAXARG`, 768, see [Arrays of c2 handles cover the whole table](#arrays-of-c2-handles-cover-the-whole-table-with-a-separate-sampler-word)). It was raised from 96 when every sampled sampler got a twin binding ([Border colours Metal has no sampler state for](rendering.md#border-colours-metal-has-no-sampler-state-for)): that shader then has 97 bindings.
-- **Found on:** [OCTOPATH TRAVELER II](../../dm/games/0100A3501946E000/README.md): the 3D world map of the traveler selection (`UiMM_WorldMap3D`, pixel shader `f7c8373b7323687d`: 30 textures, 30 samplers, 3 uniform buffers and the c1 / support / driver segments).
+- **Symptom:** `[RED] shader … reflection conversion failed: 66 bindings, over the limit 64` or `164 bindings, over the limit 128`, followed by `failed to load` and dropped draws.
+- **Cause:** The host converts reflection into fixed arrays of `NVN_REFL_MAXB` bindings. A shader can use many handles from uniform buffers, and Metal border-colour emulation adds a twin binding to each eligible sampler.
+- **Fix:** The reflection table and replay's binding lists use the full capacity of their byte counts and one-based indices, 255 bindings. Argument-buffer entries have their own limit of 768. See [Arrays of c2 handles cover the whole table](#arrays-of-c2-handles-cover-the-whole-table-with-a-separate-sampler-word).
+- **Found on:** OCTOPATH TRAVELER II's traveler-selection map (`UiMM_WorldMap3D`, pixel shader `f7c8373b7323687d`) had 66 bindings and grew to 97 with border emulation. Four of SnowRunner's pixel shaders have 162–164 bindings, including 64 texture and 96 sampler entries each. [OCTOPATH TRAVELER II](../../dm/games/0100A3501946E000/README.md) · [SnowRunner](../../dm/games/0100FBD013AB6000/README.md)
 
 ### Argument buffer members with attributes after their id
 

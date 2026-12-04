@@ -18,6 +18,19 @@ static void check(const char *what, long want, long got) {
 
 int main(void) { @autoreleasepool {
     nvn_refl r; char err[160] = "";
+    {
+        NSMutableArray *bindings = [NSMutableArray array];
+        [bindings addObject:@{@"kind": @"samp", @"reg": @0, @"arg_id": @0, @"msl_name": @"lateTexSmplr", @"msl_type": @"sampler"}];
+        for (int i = 1; i < NVN_REFL_MAXB - 1; i++)
+            [bindings addObject:@{@"kind": @"support", @"arg_id": @(i)}];
+        [bindings addObject:@{@"kind": @"tex", @"reg": @0, @"arg_id": @(NVN_REFL_MAXB - 1), @"msl_name": @"lateTex", @"msl_type": @"texture2d<float>"}];
+        NSDictionary *j = @{@"route": @"B", @"bindings": bindings};
+        check("binding capacity: conversion", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("binding capacity: count", 255, r.nb);
+        check("binding capacity: one-based texture index", 255, r.b[0].ptex);
+        [bindings addObject:@{@"kind": @"support", @"arg_id": @(NVN_REFL_MAXB)}];
+        check("binding capacity: excess rejected", 1, nvn_refl_from_json(j, &r, err, sizeof err) != 0);
+    }
     {   // Pointer discovery is metadata on the existing pool-table binding; there is no new GPU argument.
         NSMutableDictionary *b = [@{@"kind": @"gmem_map", @"arg_id": @0, @"msl_name": @"cp_s0", @"pointers": @[@[@1, @8], @[@0, @0]]} mutableCopy];
         NSDictionary *j = @{@"route": @"B", @"bindings": @[b]};

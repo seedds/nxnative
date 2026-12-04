@@ -1120,6 +1120,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Open:** a reader that looks only at the newest state misses an edge made more than 4 ms before its read, as on hardware; a reader polling faster than every 4 ms sees no new sample.
 - **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md) 3.0.3, the name entry in handheld mode ([issue #2567](https://github.com/seedds/nxnative/issues/2567), [PR #2603](https://github.com/seedds/nxnative/pull/2603)); [Pokémon Friends](../../dm/games/010008C01E742000/README.md) 1.1.5, dragging furniture on the Mac and on an iPhone.
 
+### Touch history starts at initialization
+
+- **Symptom:** presents stop after the splash screens and the guest main thread spins in the touch reader.
+- **Cause:** the host started filling its touch history on the first read, even after enough time had passed since initialization to fill it. Brotato ignores the return count from `GetTouchScreenStates<16>` at `main+0x1ed10` and walks all 16 entries from oldest to newest. An unwritten entry supplied a large touch count, and the game spent the frame searching for those phantom fingers.
+- **Fix:** both initialization overloads record when touch sampling started. At the first read, the host fills the available 4 ms startup slots with empty samples and reports any latched finger in the new sample. The history retains at most 16 states.
+- **Check:** `t_hid` checks early and delayed first reads, one-time initialization, state ordering, and the Start edge on the newest sample.
+- **Found on:** [Brotato](../../dm/games/01002EF01A316000/README.md).
+
 ### Mac pointer stays over the game
 
 - **Symptom:** on the Mac, the mouse pointer stays over the game picture while playing with a controller or the keyboard, in a window and in fullscreen ([issue #675](https://github.com/seedds/nxnative/issues/675)).

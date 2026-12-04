@@ -983,7 +983,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 - **Symptom:** geometry appears inside out and almost black; a fullscreen indirect-lighting triangle is entirely culled even though its vertex data and polygon state match the game.
 - **Cause:** NVN emits `SET_WINDOW_ORIGIN.FLIP_Y` into a queue's initial GPU state. `DeviceSetWindowOriginMode` only changes the device field that later viewport construction reads; it does not rewrite an existing queue's raster flip. Deriving Metal winding from the current device origin loses this distinction when the game creates a queue before changing the origin. Reversing winding globally fixes that sequence but breaks games that set their origin first.
-- **Fix:** `queue_t.origin_ll` captures the device origin in `nvnQueueInitialize`. Each submission selects that queue's raster origin under the submission lock. Metal winding uses this captured origin; viewport direction uses the [origin recorded with the viewport](#viewport-origin-belongs-to-the-recording-device), while presentation keeps using the device origin.
+- **Fix:** `queue_t.origin_ll` captures the device origin in `nvnQueueInitialize`. Each submission selects that queue's raster origin under the submission lock. Metal winding uses this captured origin. Viewport direction uses the [origin recorded with the viewport](#viewport-origin-belongs-to-the-recording-device) and presentation uses the [window's creation origin](#window-origin-belongs-to-the-presented-frame).
 - **Original validation:** `t_queue_origin` alternated two queues created with different origins on one device: 389 checks passed with direct and deferred Metal encoding; restoring the previous winding expression failed 48. The complete Metal suite and Mario Wonder's full smoke route passed then. The current fixture also checks the [recording device's viewport origin](#viewport-origin-belongs-to-the-recording-device).
 - **Found on:** [Xenoblade Chronicles 2](../../dm/games/0100E95004038000/README.md#rendering), with native SDK initialization evidence and the comparison with Mario Wonder recorded there.
 
@@ -998,11 +998,11 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 
 ### Window origin belongs to the presented frame
 
-- **Symptom:** the startup movie displays upright, then the entire title screen and menu are vertically flipped after another NVN device initializes.
-- **Cause:** initializing a device set the host's global origin to NVN's lower-left default. The presenter took that value from the most recently initialized device, although the window still belonged to the first device with upper-left origin.
-- **Fix:** retain the device from the window builder and record its origin with each queued frame. The display and screenshot encoders use that frame's value through both queue stages. OpenGL supplies lower-left origin and Vulkan supplies upper-left origin for their external swapchain images.
-- **Check:** `t_present_crop` holds replay while a second device initializes and the first device's origin and crop change. It checks the queued frame and the next frame, plus lower-left image output on Metal.
-- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md). See also [Depth mode belongs to the program's device](shaders.md#depth-mode-belongs-to-the-programs-device).
+- **Symptom:** the whole picture flips vertically after another NVN device initializes or after the window's own device changes origin.
+- **Cause:** the host read the current device origin at present time, initially from the most recently initialized device and later from the window's own device. The SDK captures the transform once. SDK 20.5.17's `WindowInitialize` reads the builder device's origin and passes a lower-left flag in `w4` to `NvWsiWindowCreate` at `sdk+0x4d3e10`. `QueuePresentTexture` submits through the created WSI window without rereading the device origin.
+- **Fix:** capture the builder device's origin in `nvnWindowInitialize` and record that value with each queued frame. The display and screenshot encoders use it through both queue stages. OpenGL supplies lower-left origin and Vulkan supplies upper-left origin for their external swapchain images.
+- **Check:** `t_present_crop` holds replay while a second device initializes and the first device's origin and crop change. It checks the queued frame, later frames, a new window created after the change, and lower-left image output on Metal.
+- **Found on:** [Danganronpa V3: Killing Harmony Anniversary Edition](../../dm/games/010063F014176000/README.md) (another device) and [Brotato](../../dm/games/01002EF01A316000/README.md) (the same device).
 
 ### The residency set committed before a present
 

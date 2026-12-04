@@ -503,6 +503,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Pokémon Pokopia](../../dm/games/0400A3A01EE4C000/README.md): 131,426 shaders on update v655360.
 - **Note:** nine more shaders exist only at run time ([Built-in shaders compiled with the game's own GLSLC](#built-in-shaders-compiled-with-the-games-own-glslc)).
 
+### NVN effects in LZO1X-compressed HVP archives
+
+- **Symptom:** the game boots with the shaders shipped in `main`, then reports missing shader keys when it loads custom effects.
+- **Cause:** the Godot Switch port packs its effects into version 6 HVP archives. The archive has an index of 28-byte entries with names in a separate string table. Compressed effect entries use LZO1X. A serialized Switch `.zfx` effect stores each stage's code and control lengths followed by the adjacent NVN code and control areas.
+- **Fix:** the shader split reads the indexed `.zfx` members, uses the existing LZO1X decoder for compressed entries, and takes only stages with validated NVN code and control sections. Other files stay compressed in the archive.
+- **Found on:** [Brotato](../../dm/games/01002EF01A316000/README.md), where `boot.hvp` supplied 29 additional unique stages, including all four a boot had requested outside the original map.
+
 ### GLSLC outputs in base64 in Heaps' shader cache
 
 - **Symptom:** the NSP script stops at `the shader split found no shaders in main or the RomFS` on a game whose `main` imports `glslcCompile` and whose RomFS is one or two `.pak` files.

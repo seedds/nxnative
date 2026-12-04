@@ -114,7 +114,7 @@ def blocks(d, off, size, what='entry', version=31):
 
 @functools.cache
 def lzo1x_decoder():
-    """Resolve the checked LZO1X decoder only for a compressed v27 chunk."""
+    """Resolve the checked LZO1X decoder on first use."""
     name = ctypes.util.find_library('lzo2')
     brew = '/opt/homebrew/lib/liblzo2.dylib'
     if not name and sys.platform == 'darwin' and os.path.isfile(brew):
@@ -123,7 +123,7 @@ def lzo1x_decoder():
         if not name: raise OSError('liblzo2 was not found')
         decode = ctypes.CDLL(name).lzo1x_decompress_safe
     except (OSError, AttributeError) as e:
-        raise ValueError(f'forge version 27 needs liblzo2 (brew install lzo on macOS): {e}') from e
+        raise ValueError(f'LZO1X decoding needs liblzo2 (brew install lzo on macOS): {e}') from e
     decode.argtypes = (ctypes.c_char_p, ctypes.c_size_t, ctypes.c_void_p, ctypes.POINTER(ctypes.c_size_t), ctypes.c_void_p)
     decode.restype = ctypes.c_int
     return decode

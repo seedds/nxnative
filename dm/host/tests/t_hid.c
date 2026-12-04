@@ -919,7 +919,7 @@ static void t_motion_hid(void) {
 // touch points asked for only in handheld mode. Numbered apart (docked from the npad counter, 65536; handheld from 1), a game started docked dropped every touch after
 // leaving the dock: Unity's touch reader (Aokana main+0xd2bde0) takes a state only if its sampling number is above the last one it took, empty states included.
 // A read makes a sample only 4 ms after the newest one (or on a mode change) and keeps the last 16, newest first (the touch resource's 4 ms LIFO); the clock only moves forward here.
-static void touch_hist_clear(void) { g_touch_kept = 0; }
+static void touch_hist_clear(void) { g_touch_kept = 0; g_touch_started = 0; }
 static int64_t touch_num(const uint8_t *p) { int64_t v; memcpy(&v, p, 8); return v; }
 static int32_t touch_cnt(const uint8_t *p) { int32_t v; memcpy(&v, p + 8, 4); return v; }
 static int touch_guard(const uint8_t *buf, size_t from, size_t to) { for (size_t i = from; i < to; i++) if (buf[i] != 0xA5) return 0; return 1; }
@@ -967,6 +967,24 @@ static void t_touch_sampling(void) {
         CHECK(ok, "touch: states are the newest samples, newest first, the oldest dropped after 16");
     }
     CHECK(touch_guard(h, 0x290 * 16, sizeof h), "touch: a read for 20 states writes 16 and leaves the rest");
+    // The LIFO fills after initialization even if the game waits before reading it.
+    touch_hist_clear();
+    h_hid_InitTouch2(0, 0);
+    motion_now += 2 * TOUCH_GRID_NS;
+    memset(h, 0xA5, sizeof h);
+    CHECK(h_hid_TouchN_16(h, 16) == 3 && touch_guard(h, 3 * 0x290, sizeof h), "touch: a first read during startup only writes the elapsed samples");
+    touch_hist_clear();
+    h_hid_InitTouch();
+    motion_now += TOUCH_HIST * TOUCH_GRID_NS;
+    h_hid_InitTouch();   // reinitializing must not restart sampling
+    touch_stub_n = 1; touch_stub_attr[0] = 1;
+    memset(h, 0xA5, sizeof h);
+    CHECK(h_hid_TouchN_16(h, 16) == 16 && touch_cnt(h) == 1, "touch: the first read after startup has a full history and reports the current finger");
+    int startup_ok = touch_guard(h, 16 * 0x290, sizeof h);
+    for (int i = 1; i < 16; i++) startup_ok &= touch_num(h + i * 0x290) == touch_num(h) - i && touch_cnt(h + i * 0x290) == 0;
+    int32_t first_attr; memcpy(&first_attr, h + 0x10 + 8, 4);
+    CHECK(startup_ok && first_attr == 1, "touch: startup history is numbered, idle, and leaves the Start for the newest sample");
+    touch_stub_attr[0] = 0;
     // A smaller reader: n below the samples kept returns n, each state at the reader's own stride with its count clamped to N
     touch_stub_n = 3; motion_now += TOUCH_GRID_NS; h_hid_TouchN_16(h, 1);   // one sample with 3 fingers, then more
     for (int k = 0; k < 4; k++) { motion_now += TOUCH_GRID_NS; h_hid_TouchN_16(h, 1); }

@@ -85,7 +85,7 @@
 #   Unity type trees need Unity's common string table, which is taken from the first main
 # Pair table: (vertex key, pixel key) of every BNSH variation (every Unity program); dmsh_build uses it to give vertex shaders the outputs their pixel shaders read but they do not write (see dmsh_build.py vs_pad)
 import base64, collections, concurrent.futures as cf, ctypes, functools, glob, hashlib, json, lzma, os, re, struct, subprocess, sys, time, zlib
-from contextlib import ExitStack
+from contextlib import ExitStack, suppress
 from multiprocessing.util import Finalize
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
@@ -4023,24 +4023,48 @@ def smash_arc_shaders(path, rel, ents, out):
             if len(out) == n and b'\x91\x68\x86\x19' in b: out.extend(glslc_shaders(b, label, need=False))
 
 _OODLE = None
+_OODLE_FIN = None
+def _oodle_close(p):
+    """Close a DM_OODLE_SERVE host's pipes and reap it; a host that died before flush() leaves the request in stdin's buffer, so closing stdin can raise BrokenPipeError while still closing the pipe."""
+    for f in (p.stdin, p.stdout):
+        if f and not f.closed:
+            with suppress(BrokenPipeError): f.close()
+    p.wait()
+
+def oodle_stop():
+    global _OODLE, _OODLE_FIN
+    if _OODLE_FIN is not None: _OODLE_FIN.cancel(); _OODLE_FIN = None
+    if _OODLE is None: return
+    p, err = _OODLE; _OODLE = None
+    if p is not None: _oodle_close(p)
+    err.close()
+
 def oodle_ask(comp, n, *, legacy_lzna=False):
     """The game's own decoder: OodleLZ_Decompress (Trinity's packs are Oodle Mermaid, Pokémon Legends: Arceus's GFPAK entries Oodle Kraken, and Oodle is linked into main), or LZ5_decompress_safe (DRAGON QUEST XI S's legacy Unreal paks):
     one Mac host per worker process in its tool mode (dm/host/hle_oodle.c, DM_OODLE_SERVE), fed over a pipe. DM_OODLE_HOST = the host, DM_OODLE_MODULES = the rewritten modules it loads
     (the NSP script sets both for a game with Trinity packs, Oodle PKZ or GFPAK entries, Anvil / Scimitar forges, or legacy Unreal paks, profile_guess.py shader_sources). → (the decoded bytes or None, the host is gone)"""
-    global _OODLE
+    global _OODLE, _OODLE_FIN
     if _OODLE is None:
         import tempfile
         host, mods = os.environ.get('DM_OODLE_HOST'), os.environ.get('DM_OODLE_MODULES')
         if not host or not mods: red('Oodle- or LZ5-compressed game files: set DM_OODLE_HOST (the Mac host, make -C dm/host GAME=<id> dmhost) and DM_OODLE_MODULES (the rewritten modules) to decode them with the game\'s own decoder')
         err = tempfile.TemporaryFile()
         _OODLE = (subprocess.Popen([host, mods], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=dict(os.environ, DM_OODLE_SERVE='1')), err)
+        _OODLE_FIN = Finalize(None, oodle_stop, exitpriority=0)
     p, err = _OODLE
+    if p is None: return None, True
     try:
         request = n | (1 << 63) if legacy_lzna else n   # hle_oodle.c DM_OODLE_SERVE
         p.stdin.write(struct.pack('<QQ', len(comp), request)); p.stdin.write(comp); p.stdin.flush()
         got = struct.unpack('<Q', p.stdout.read(8))[0]
-    except (BrokenPipeError, struct.error): got = None
-    if got == n: return p.stdout.read(n), False
+    except (BrokenPipeError, struct.error):
+        _oodle_close(p); _OODLE = (None, err)
+        return None, True
+    if got == n:
+        body = p.stdout.read(n)
+        if len(body) == n: return body, False
+        _oodle_close(p); _OODLE = (None, err)
+        return None, True
     return None, got != 0   # 0: the decoder refused the stream, and the host goes on
 
 def oodle_said():   # what the host wrote so far

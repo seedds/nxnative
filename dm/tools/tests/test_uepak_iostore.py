@@ -521,9 +521,7 @@ class OodleTables(unittest.TestCase):
         self.host()
 
     def stop(self):
-        if ss._OODLE:
-            p = ss._OODLE[0]; assert p.stdin
-            p.stdin.close(); p.wait(); ss._OODLE = None
+        ss.oodle_stop()
 
     def host(self, say='', gone=False):
         self.stop()
@@ -611,6 +609,20 @@ class OodleTables(unittest.TestCase):
     def test_a_game_with_no_decoder_has_no_table(self):
         self.host(say='DM_OODLE_JOB: main has no "OodleLZ_Decompress" name and no streaming decoder to find (0 functions)', gone=True)
         self.assertEqual(self.scan(bytes(16) + self.export()), [])
+
+    def test_a_host_that_exits_before_the_request_is_cleaned_up(self):
+        self.host(say='DM_OODLE_JOB: main has no "OodleLZ_Decompress" name and no streaming decoder to find (0 functions)', gone=True)
+        popen = ss.subprocess.Popen
+        def exited(*a, **kw):
+            p = popen(*a, **kw); p.wait()
+            return p
+        with patch.object(ss.subprocess, 'Popen', side_effect=exited) as spawn:
+            self.assertEqual(self.scan(bytes(16) + self.export()), [])
+            assert ss._OODLE
+            self.assertIsNone(ss._OODLE[0])
+            self.assertEqual(self.scan(bytes(16) + self.export()), [])
+            self.assertEqual(spawn.call_count, 1)
+        self.stop()
 
     def test_a_package_that_does_not_read_costs_only_itself(self):
         bad = bytes(16) + self.table([self.real(), (struct.pack('<q', 0xb8c), 30650, 0)])

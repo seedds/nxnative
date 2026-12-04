@@ -1216,6 +1216,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `dm/tools/tests/test_split_ndve.py`.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md).
 
+### roulibr networks without the NDVE wrapper
+
+- **Symptom:** the pre-rendered cutscene is black while its movie decodes at full speed, and its start prints `[RED] shader <key> is not in the shader map` for 13 shaders and `[RED] the dispatched program has no compute shader`.
+- **Cause:** the movie shaders are in `Lib/Rouleau/rouleau_resource-legacy.Nin_Ounce_NVN2.sarc.zs`. Of the cutscene's 13, 4 are in its member `rouleau.ndsr`, an NDSR pack, and 9 in `roulibr_nvn.dat`, a roulibr network file without the `NDVE` wrapper of [`nn::ndve`'s movie enhancement file](#nnndves-movie-enhancement-file): 7 networks addressed relative to its first table, then 12 shaders in another form. The per-file prefilter dropped the SARC, because it has control sections but no BNSH, BAHS or compressed member, and no reader recognized a bare roulibr file.
+- **Fix:** `shader_split.py` moves the NDVE network walk into `roulibr_networks(d, start, label, tag)`. A new `roulibr_table(d)` recognizes a bare network file by its first table, and `scan_blob` walks such a file from 0, with `ROULIBR` labels (Ocarina of Time keeps its `#NDVE@` labels). The prefilter also passes a SARC that contains `CTL_MAGIC`. On the archive, `scan_file` finds 74 keys, all compute (6 in `rouleau.ndsr`, 68 in `roulibr_nvn.dat`), the cutscene's 13 among them. From [PR #3691](https://github.com/seedds/nxnative/pull/3691).
+- **Check:** `dm/tools/tests/test_split_ndve.py` `test_bare_networks_in_sarc` covers a bare table, a damaged one rejected, `scan_blob`, and `scan_file` on a SARC with both members. The pull request reports identical split tables with and without the change for Ocarina of Time, Star Fox and Donkey Kong Bananza (its add-on included).
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md): 74 compute shaders, of which 5 fail to translate (`more deferred register writes pending at once than shadow registers`).
+
 ### The NDSR pack's record start
 
 - **Symptom:** `draw skipped: no render pipeline (vertex - fragment -)` in a game's final passes; shaders "not in the shader map", all from `agl_ndsr.pck`. A short synthetic pack found by fuzzing raised `struct.error: iterative unpacking requires a buffer of a multiple of 16 bytes` while choosing the record start.

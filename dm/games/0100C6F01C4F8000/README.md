@@ -5,7 +5,7 @@ Update 1.3.0 (v131072), Japanese release. One game of two programs, packed as on
 | Program | What it is | Here |
 |---|---|---|
 | 0, the launcher (this profile) | Master Collection launcher (Game Selection, Master Book, Screenplay Book, Options): Unity 6000.1.2f1 IL2CPP, FMOD, `subsdk0` (`NintendoSDK_movie`) on NVN, SDK 19.3.11 | runs (60 fps; contributor-verified) |
-| 1, [Peace Walker HD Edition](../0100C6F01C4F8001/README.md) | Konami's ported PSP/HD Edition engine on NVN, `subsdk0` (`NintendoSDK_movie`), explicit CPU / manual `nn::audio` AudioRenderer, SDK 19.3.11 | runs (30 fps; contributor-verified on Mac and A17 Pro) |
+| 1, [Peace Walker HD Edition](../0100C6F01C4F8001/README.md) | Konami's ported PSP/HD Edition engine on NVN, `subsdk0` (`NintendoSDK_movie`), explicit CPU / manual `nn::audio` AudioRenderer, SDK 19.3.11 | targets 60 fps in gameplay (contributor tested stock timing on Mac and A17 Pro) |
 
 **Status (reported in [#3212](https://github.com/seedds/nxnative/issues/3212)):** DamienDrash verified Program 0 (752 shaders, `main` `9995809d…`, with the Multilingual Pack `0100C6F01C4F9001` and Pre-Order Bonus `0100C6F01C4F9002` DLCs) on an M1 Max (macOS 27.0.1) at 60.0 fps with 0 crashes, 0 `[RED]` lines, and 0 steady-state audio underruns (callbacks 2000–8000), including `oe::ExecuteProgram(1)` handoff into Program 1 campaign gameplay (11,700+ frames at 30.0 fps). Japanese NSP files are not local here; only the Western release was run locally.
 
@@ -24,7 +24,7 @@ Update 1.3.0 (v131072), Japanese release. One game of two programs, packed as on
 | `depth_mode zero` | [`game.tsv`](game.tsv) | calls `nvnDeviceSetDepthMode` with near = 0 |
 | `programs 1=0100C6F01C4F8001` | [`game.tsv`](game.tsv) | packs Program 1 with the launcher |
 
-No rewriter patch for Program 0. Program 1 imports the shared function-matched synchronization stub ([0100C6F01C4F8001/patches.py](../0100C6F01C4F8001/patches.py)).
+Program 1 shares the [function-matched timing and synchronization patches](../0100C6F01C4F8001/patches.py) with the Western release.
 
 ## Open
 

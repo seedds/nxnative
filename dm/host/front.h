@@ -68,6 +68,17 @@ int front_ctrl_support(int min, int max);
 typedef struct { int slot, open; char nickname[33]; } front_user;
 enum { FRONT_USER_CANCEL = -1, FRONT_USER_CREATE = -2, FRONT_USER_SKIP = -3 };
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip);
+// Default item index for pickers with an initial selection (e.g. macOS popup, where indices
+// 0..count-1 are users and index count is "Add user" when allow_create is non-zero):
+// prefer the first listed user who is not already open; if every listed user is open,
+// prefer "Add user" (index count) when allowed, else fall back to 0 (-1 if nothing is listed).
+static inline int front_user_default_index(const front_user *users, int count, int allow_create) {
+    if (count < 0) return -1;
+    if (count == 0) return allow_create ? 0 : -1;
+    if (!users) return -1;
+    for (int i = 0; i < count; i++) if (!users[i].open) return i;
+    return allow_create ? count : 0;
+}
 // Error applet (hle_err.c: nn::err Show calls): the main thread shows a native dialog with title (the error code or heading) and text (the game's message, or a short fallback),
 // both valid UTF-8 taken as literal text, and blocks the calling guest thread until the player dismisses it. Returns 1 when closed, or -1 with no window / unable to present.
 // On macOS a Quit button also ends the game (like the console's Home button over an error applet, so a repeated error cannot trap the player). A front end that does not implement

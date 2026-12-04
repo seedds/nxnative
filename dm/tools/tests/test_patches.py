@@ -168,6 +168,111 @@ class Registry(unittest.TestCase):
         with self.assertRaises(MatchError):
             check(make_module('_ZN2nn2os21AllocateAddressRegionEPmm', valid_plt=False), 0x200)
 
+    def test_sora_allocator_multiplier_finder(self):
+        # sora_allocator_reservation anchors on the sole AllocateAddressRegion caller, survives register
+        # reallocation and offset shifts (as between 1st Chapter SDK 19 and 2nd Chapter SDK 21), and fails
+        # closed if any part of the multiplier computation or post-call tail-range usage changes.
+        import struct
+        from nso_asm import ADDI, ADRP, BL, NOP
+        from nso_match import resolve
+        m = runpy.run_path(str(REPO / 'dm/tools/engine_patches.py'))
+        rule = m['sora_allocator_reservation']
+
+        def sora_words(start, plt, *, cap_reg=20, size_reg=24, mul_fp=0, fmov_word=None,
+                       align_word=None, tail_sub_word=None, ok_ldr_word=None, extra_post=(),
+                       keep_bl_after_sub=True, clobber_cap_on_ok=False, cbz_word=None, pad_before=0):
+            if fmov_word is None: fmov_word = 0x1e649000 | mul_fp          # fmov d<mul_fp>, #10.0
+            if align_word is None: align_word = 0x926ba900 | size_reg      # and x<size_reg>, x8, #~0x1fffff
+            if tail_sub_word is None: tail_sub_word = 0xcb000002 | (cap_reg << 16) | (size_reg << 5)  # sub x2, x<size>, x<cap>
+            if ok_ldr_word is None: ok_ldr_word = 0xf94007f5               # ldr x21, [sp, #8]
+            pre = [NOP] * pad_before + [
+                0x9270be00 | (cap_reg << 5) | cap_reg,                     # and x<cap>, x<cap>, #~0xffff
+                fmov_word,                                                 # fmov d<mul_fp>, #10.0
+                0x12bffc09,                                                # mov w9, #0x1fffff
+                0x9e630008 | (cap_reg << 5),                               # ucvtf d8, x<cap>
+                0x910023e0,                                                # add x0, sp, #8
+                0x1e600900 | (mul_fp << 16) | mul_fp,                      # fmul d<mul_fp>, d8, d<mul_fp>
+                0x9e790008 | (mul_fp << 5),                                # fcvtzu x8, d<mul_fp>
+                0x8b090108,                                                # add x8, x8, x9
+                align_word,                                                # and x<size>, x8, #~0x1fffff
+                0xaa0003e1 | (size_reg << 16),                             # mov x1, x<size>
+            ]
+            call_pc = start + 4 * len(pre)
+            err = [
+                0x2a1f03e0 | cap_reg,                                      # mov w<cap>, wzr (error path clobber is allowed)
+                0xf94023e0 | size_reg,                                     # ldr x<size>, [sp, #0x40] (epilogue restore)
+                0xd65f03c0,                                                # ret
+            ]
+            ok_off = 4 * (len(pre) + 2 + len(err))
+            cbz = cbz_word if cbz_word is not None else (0x34000000 | (((ok_off - 4 * (len(pre) + 1)) // 4) << 5))
+            ok = [
+                ok_ldr_word,
+                *([0xd2800000 | cap_reg] if clobber_cap_on_ok else []),    # optional bad clobber of x<cap>
+                tail_sub_word,
+                *extra_post,
+                BL(start + ok_off + 4 * (2 + int(clobber_cap_on_ok) + len(extra_post)), start + 0x400) if keep_bl_after_sub else NOP,
+                0xd65f03c0,
+            ]
+            return pre + [BL(call_pc, plt), cbz] + err + ok
+
+        def make_image(functions, sym='_ZN2nn2os21AllocateAddressRegionEPmm', plt=0x1800, slot=0x2500):
+            img = bytearray(0x4000)
+            struct.pack_into('<I', img, 4, 0x20)
+            img[0x20:0x24] = b'MOD0'
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            struct.pack_into('<ii', img, 0x30, 0x3000 - 0x20, 0x300c + len(functions) * 8 - 0x20)
+            img[0x3000:0x3004] = bytes((1, 0x1b, 3, 0x3b))
+            struct.pack_into('<iI', img, 0x3004, 0x3200 - 0x3004, len(functions))
+            struct.pack_into('<II', img, 0x3200, 16, 0)
+            img[0x3208:0x3211] = b'\x01zR\0\x04\x78\x1e\x01\x1b'
+            for i, (start, words) in enumerate(sorted(functions.items())):
+                struct.pack_into('<' + 'I' * len(words), img, start, *words)
+                fde = 0x3240 + i * 24
+                struct.pack_into('<ii', img, 0x300c + i * 8, start - 0x3000, fde - 0x3000)
+                struct.pack_into('<IIiI', img, fde, 16, fde + 4 - 0x3200, start - (fde + 8), len(words) * 4)
+            for i, (tag, val) in enumerate(((20, 7), (23, 0x2200), (2, 24), (6, 0x2300), (5, 0x2400), (0, 0))):
+                struct.pack_into('<qQ', img, 0x2100 + i * 16, tag, val)
+            struct.pack_into('<QQq', img, 0x2200, slot, (1 << 32) | 1026, 0)
+            struct.pack_into('<I', img, 0x2318, 1)
+            raw = b'\0' + sym.encode() + b'\0'
+            img[0x2400:0x2400 + len(raw)] = raw
+            lo = slot & 0xfff
+            struct.pack_into('<4I', img, plt, ADRP(16, plt, slot), 0xf9400211 | (lo // 8) << 10, ADDI(16, 16, lo), 0xd61f0220)
+            return img
+
+        # Both 1st-Chapter (x24/d0) and 2nd-Chapter-style (x25/d1, shifted offset) layouts match with alias_only.
+        for words, want_off, want_old, want_new in (
+            (sora_words(0x100, 0x1800, cap_reg=20, size_reg=24, mul_fp=0, pad_before=0), 0x104, '0090641e', '00d0601e'),
+            (sora_words(0x100, 0x1800, cap_reg=22, size_reg=25, mul_fp=1, pad_before=3), 0x110, '0190641e', '01d0601e'),
+        ):
+            img = make_image({0x100: words, 0x500: [0xd65f03c0]})
+            alias, msgs = set(), []
+            cuts = resolve(img, 0x2000, [rule], msgs.append, alias_only=alias)
+            self.assertEqual(len(cuts), 1, msgs)
+            self.assertEqual(cuts[0][:3], (want_off, want_old, want_new))
+            self.assertEqual(alias, {want_off})
+
+        # Fail closed on mutated multiplier, alignment, post-call usage, capacity clobber, missing call, or two callers.
+        bad_cases = [
+            ('fmov #8.0', sora_words(0x100, 0x1800, fmov_word=0x1e641000)),
+            ('64 KiB align', sora_words(0x100, 0x1800, align_word=0x9270be18)),
+            ('extra xSize read', sora_words(0x100, 0x1800, extra_post=(0xaa1803e3,))),
+            ('cap clobber on ok', sora_words(0x100, 0x1800, clobber_cap_on_ok=True)),
+            ('wrong out_slot', sora_words(0x100, 0x1800, ok_ldr_word=0xf9400bf5)),
+            ('no bl after sub', sora_words(0x100, 0x1800, keep_bl_after_sub=False)),
+            ('missing cbz w0', sora_words(0x100, 0x1800, cbz_word=NOP)),
+        ]
+        for label, words in bad_cases:
+            with self.subTest(bad=label):
+                img = make_image({0x100: words, 0x500: [0xd65f03c0]})
+                alias, msgs = set(), []
+                self.assertEqual(resolve(img, 0x2000, [rule], msgs.append, alias_only=alias), [])
+                self.assertEqual(alias, set())
+                self.assertTrue(msgs[0].startswith('[RED]'), msgs)
+
+        two = make_image({0x100: sora_words(0x100, 0x1800), 0x600: sora_words(0x600, 0x1800), 0x500: [0xd65f03c0]})
+        self.assertEqual(resolve(two, 0x2000, [rule], lambda _: None), [])
+
     def test_function_matched_frame_steps(self):
         # one frame step per main, in a game's own patches.py; its stub writes only inside the function it was matched by and the other functions it names (docs_patches.frame_step_sites
         # with that base), and writes no site in another function it could not find (ctx.others[label] None)
@@ -180,7 +285,7 @@ class Registry(unittest.TestCase):
                     if 'fps_required' in rule:
                         self.assertEqual(kind, 'MATCH_STUBS'); self.assertIsInstance(rule['fps_required'], bool)
                     validate_stub({k: v for k, v in rule.items() if k != 'fps_required'})
-                    if 'find' in rule:   # the finder locates the anchor and any companion functions together
+                    if 'find' in rule or 'locate' in rule:   # the finder/locator resolves the anchor and any companion functions together
                         for found in rule['reviewed']:
                             sites, _, in_others, _ = docs_patches.frame_step_sites(rule['stub'], base=0x100000, others=rule.get('others', ()), found=found)
                             self.assertTrue(sites or any(in_others.values()), f'{p}: {rule["name"]} writes no site')

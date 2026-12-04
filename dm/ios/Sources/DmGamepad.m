@@ -1,4 +1,4 @@
-// Virtual gamepad (Nintendo button positions) + physical controllers (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
+// Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
 //   Two layouts, three in handheld mode, picked in the in-game menu (GameMenu.swift); the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
 //   The menu button starts at the top centre and can be dragged within the safe area (saved per game; dropping near top centre snaps back to default). DM_MENU_BUTTON selects its idle behaviour (startup-only):
 //     dim (default) dims to 25% after three idle seconds and brightens when touched; fade hides to 0% after three idle seconds until any touch reveals it (without opening the menu); off hides it completely.
@@ -12,8 +12,9 @@
 //     then in 3D the right stick for a touch in the right third.
 //   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
 //   Touches no control takes (in 3D, those outside the right third) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
-//   The virtual gamepad (all but the menu button) hides while a physical controller is connected and comes back when it is removed; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
-//   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad, the next player 2, and so on up to 8; see "Physical controllers" below.
+//   The virtual gamepad (all but the menu button) hides while a physical controller or keyboard is connected and comes back when neither remains; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
+//   Physical keyboards (GCKeyboard) use the Mac key map (front_mac.m): WASD left stick, arrow keys D-pad (with Shift held: right stick), J=A K=B U=X I=Y, F/G stick presses, Q/E/Z/C = L/R/ZL/ZR, Return=+ Tab=−, [ / ] = SL/SR on a single Joy-Con, Space=shake.
+//   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad and physical keyboard, the next player 2, and so on up to 8; see "Physical controllers" below.
 //   Shaking the phone shakes the controller (DM_BTN_SHAKE: its six-axis sensor, hle_hid.c), whichever controls are in use; see "Shaking the phone" below.
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
@@ -22,6 +23,7 @@
 #include <pthread.h>
 #include "dm.h"
 #include "dm_input.h"
+#include "stick_deadzone.h"
 #include "front.h"
 #include "game_profile.h"
 #include "haptics_apple.h"
@@ -39,12 +41,86 @@ enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS
 enum { C_NONE = 0, C_STICK, C_DPAD, C_FACE, C_BTN, C_GAME };   // which control a touch holds; C_GAME: none, the touch goes to the game's touch screen (finger slot << 8)
 
 static pthread_mutex_t g_mu = PTHREAD_MUTEX_INITIALIZER;
-static uint64_t g_touch_btn, g_shake_btn;
+static uint64_t g_touch_btn, g_shake_btn, g_kbd_btn;
+static int g_kbd_w, g_kbd_a, g_kbd_s, g_kbd_d;
+static int g_kbd_rl, g_kbd_ru, g_kbd_rr, g_kbd_rd;   // arrow keys pressed with Shift held: right stick (released as right stick regardless of Shift state)
 static int32_t g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry;
-static void publish(void) {   // the touch gamepad and the shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
+static int32_t axis_pick(int32_t a, int32_t b) { return abs(b) > abs(a) ? b : a; }
+static void publish(void) {   // touch gamepad, physical keyboard and shake; the host ORs them with player 1's controller and takes whichever stick is deflected more (hle_hid.c)
     pthread_mutex_lock(&g_mu);
-    dm_input_set(g_touch_btn | g_shake_btn, g_touch_lx, g_touch_ly, g_touch_rx, g_touch_ry);
+    int32_t klx = (g_kbd_d - g_kbd_a) * DM_STICK_MAX, kly = (g_kbd_w - g_kbd_s) * DM_STICK_MAX;
+    int32_t krx = (g_kbd_rr - g_kbd_rl) * DM_STICK_MAX, kry = (g_kbd_ru - g_kbd_rd) * DM_STICK_MAX;
+    dm_input_set(g_touch_btn | g_shake_btn | g_kbd_btn,
+                 axis_pick(g_touch_lx, klx), axis_pick(g_touch_ly, kly),
+                 axis_pick(g_touch_rx, krx), axis_pick(g_touch_ry, kry));
     pthread_mutex_unlock(&g_mu);
+}
+
+// ---- Physical keyboard (GCKeyboard, Mac key map from front_mac.m) ----
+static uint64_t kbd_button(GCKeyCode code) {
+    if (code == GCKeyCodeKeyJ) return DM_BTN_A;
+    if (code == GCKeyCodeKeyK) return DM_BTN_B;
+    if (code == GCKeyCodeKeyU) return DM_BTN_X;
+    if (code == GCKeyCodeKeyI) return DM_BTN_Y;
+    if (code == GCKeyCodeKeyF) return DM_BTN_LS;
+    if (code == GCKeyCodeKeyG) return DM_BTN_RS;
+    if (code == GCKeyCodeKeyQ) return DM_BTN_L;
+    if (code == GCKeyCodeKeyE) return DM_BTN_R;
+    if (code == GCKeyCodeKeyZ) return DM_BTN_ZL;
+    if (code == GCKeyCodeKeyC) return DM_BTN_ZR;
+    if (code == GCKeyCodeReturnOrEnter) return DM_BTN_PLUS;
+    if (code == GCKeyCodeTab) return DM_BTN_MINUS;
+    if (code == GCKeyCodeLeftArrow) return DM_BTN_LEFT;
+    if (code == GCKeyCodeUpArrow) return DM_BTN_UP;
+    if (code == GCKeyCodeRightArrow) return DM_BTN_RIGHT;
+    if (code == GCKeyCodeDownArrow) return DM_BTN_DOWN;
+    if (code == GCKeyCodeOpenBracket) return DM_BTN_RSL;
+    if (code == GCKeyCodeCloseBracket) return DM_BTN_RSR;
+    if (code == GCKeyCodeSpacebar) return DM_BTN_SHAKE;
+    return 0;
+}
+static int *kbd_rstick_axis(GCKeyCode code) {
+    if (code == GCKeyCodeLeftArrow) return &g_kbd_rl;
+    if (code == GCKeyCodeUpArrow) return &g_kbd_ru;
+    if (code == GCKeyCodeRightArrow) return &g_kbd_rr;
+    if (code == GCKeyCodeDownArrow) return &g_kbd_rd;
+    return NULL;
+}
+static void kbd_key(GCKeyCode code, BOOL pressed, BOOL shift) {
+    int down = pressed ? 1 : 0;
+    uint64_t button = kbd_button(code);
+    int *rs = kbd_rstick_axis(code);
+    pthread_mutex_lock(&g_mu);
+    if (code == GCKeyCodeKeyW) g_kbd_w = down;
+    else if (code == GCKeyCodeKeyA) g_kbd_a = down;
+    else if (code == GCKeyCodeKeyS) g_kbd_s = down;
+    else if (code == GCKeyCodeKeyD) g_kbd_d = down;
+    else if (rs) {
+        // Shift + arrow drives the right stick; releasing an arrow clears both right stick and D-pad so modifier transitions never leave either stuck.
+        if (down && shift) { *rs = 1; g_kbd_btn &= ~button; }
+        else if (down) { *rs = 0; g_kbd_btn |= button; }
+        else { *rs = 0; g_kbd_btn &= ~button; }
+    } else if (button) {
+        g_kbd_btn = down ? (g_kbd_btn | button) : (g_kbd_btn & ~button);
+    } else {
+        pthread_mutex_unlock(&g_mu);
+        return;
+    }
+    pthread_mutex_unlock(&g_mu);
+    publish();
+}
+static BOOL kbd_clear_locked(void) {
+    BOOL had = g_kbd_btn || g_kbd_w || g_kbd_a || g_kbd_s || g_kbd_d || g_kbd_rl || g_kbd_ru || g_kbd_rr || g_kbd_rd;
+    g_kbd_btn = 0;
+    g_kbd_w = g_kbd_a = g_kbd_s = g_kbd_d = 0;
+    g_kbd_rl = g_kbd_ru = g_kbd_rr = g_kbd_rd = 0;
+    return had;
+}
+static void kbd_reset(void) {
+    pthread_mutex_lock(&g_mu);
+    BOOL had = kbd_clear_locked();
+    pthread_mutex_unlock(&g_mu);
+    if (had) publish();
 }
 
 // ---- Shaking the phone ----
@@ -160,7 +236,9 @@ int dm_opmode(void);   // hle_oe.c: 0 = handheld
 }
 @end
 static __weak DmGamepad *g_view;
+static __weak DmGamepad *g_kbd_owner;
 static void pads_start(void);   // Physical controllers, below
+static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet prompt, below
 
 @implementation DmGamepad {
     NSMapTable<UITouch *, NSNumber *> *_owner;     // touch → control (with the key for C_BTN or the stick for C_STICK, << 8)
@@ -180,8 +258,11 @@ static void pads_start(void);   // Physical controllers, below
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
     BOOL _full, _tap;                              // the 3D layout / the Tap layout is current
-    CALayer *_controls;                            // holds every control layer: hidden while a physical controller is connected (the view itself stays, for game touches)
-    BOOL _padOff;                                  // a physical controller is connected: every touch goes to the game
+    CALayer *_controls;                            // holds every control layer: hidden while a physical controller or keyboard is connected (the view itself stays, for game touches)
+    BOOL _padOff;                                  // a physical controller or keyboard is connected: every touch goes to the game
+    BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
+    GCKeyboard *_keyboard;                         // coalesced physical keyboard (GameController)
+    NSHashTable<id> *_textEditing;                 // active UITextField / UITextView editors; weak so a deallocated field never sticks editing on
     DmLayout _layout;
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
 }
@@ -221,6 +302,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
             [_touchFeedback prepare];
         }
         _owner = [NSMapTable strongToStrongObjectsMapTable]; _faceOf = [NSMapTable strongToStrongObjectsMapTable];
+        _textEditing = [NSHashTable weakObjectsHashTable];
         static dispatch_once_t once;
         dispatch_once(&once, ^{
             // each colour carries its own low opacity instead of lowering the whole view's alpha (that would add an off-screen pass for the full-screen layer)
@@ -253,7 +335,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [_menu addGestureRecognizer:pan];
         __weak DmGamepad *weakSelf = self;
         [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf showMenu]; }] forControlEvents:UIControlEventTouchDown];
-        [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
+        [_menu addAction:[UIAction actionWithHandler:^(UIAction *a) { (void)a; [weakSelf reset]; kbd_reset(); }] forControlEvents:UIControlEventMenuActionTriggered];   // the menu opens: release every key and touch first
         [self addSubview:_menu];
         const char *menuMode = getenv("DM_MENU_BUTTON");
         if (menuMode && !strcmp(menuMode, "off")) _menuMode = DmMenuModeOff;
@@ -269,12 +351,27 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidConnectNotification object:nil];
         [nc addObserver:self selector:@selector(padsChanged:) name:GCControllerDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(keyboardChanged:) name:GCKeyboardDidConnectNotification object:nil];
+        [nc addObserver:self selector:@selector(keyboardChanged:) name:GCKeyboardDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(windowResignedKey:) name:UIWindowDidResignKeyNotification object:nil];
+        for (NSNotificationName name in @[UITextFieldTextDidBeginEditingNotification, UITextFieldTextDidEndEditingNotification,
+                                           UITextViewTextDidBeginEditingNotification, UITextViewTextDidEndEditingNotification])
+            [nc addObserver:self selector:@selector(keyboardTextChanged:) name:name object:nil];
+        g_view = self;
         pads_start();
         [self padsChanged:nil];
+        [self keyboardChanged:nil];
         motion_start();
         phone_motion_start(self);
     }
     return self;
+}
+- (void)dealloc {
+    if (g_kbd_owner == self) {
+        _keyboard.keyboardInput.keyChangedHandler = nil;
+        g_kbd_owner = nil;
+    }
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 - (void)applyLayout {   // show / hide the controls for the current layout
     [CATransaction begin]; [CATransaction setDisableActions:YES];
@@ -312,7 +409,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
                      animations:^{ self->_menu.alpha = target; } completion:nil];
 }
 - (BOOL)menuRevealedBy:(UIEvent *)e { return e && _menuRevealedAt > 0 && e.timestamp == _menuRevealedAt; }
-- (void)menuOpen:(BOOL)open { _menuIsOpen = open; [self showMenu]; }
+- (void)menuOpen:(BOOL)open { _menuIsOpen = open; if (open) kbd_reset(); [self showMenu]; }
 - (void)setTouchFeedback:(BOOL)on {
     if (!on) { _touchFeedback = nil; return; }
     if (!_touchFeedback) { _touchFeedback = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight]; [_touchFeedback prepare]; }
@@ -699,6 +796,79 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
     [CATransaction commit];
 }
 
+- (void)updateControlsVisibility {
+    BOOL hidden = _padConnected || _keyboard != nil;
+    if (_padOff == hidden) return;
+    _padOff = hidden;
+    _controls.hidden = hidden;
+    [self reset];
+    [self setNeedsLayout];   // recheck the movable gear against visible/hidden controls
+}
+- (BOOL)keyboardAllowed {
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return NO;
+    UIWindow *window = self.window;
+    if (!window || !window.isKeyWindow) return NO;
+    UIWindowScene *scene = window.windowScene;
+    if (!scene || scene.activationState != UISceneActivationStateForegroundActive) return NO;
+    if (window.rootViewController.presentedViewController) return NO;
+    if (_menuIsOpen || _textEditing.anyObject != nil) return NO;
+    return YES;
+}
+- (void)handleKeyboard:(GCKeyboardInput *)keyboard keyCode:(GCKeyCode)keyCode pressed:(BOOL)pressed {
+    if (![self keyboardAllowed]) { kbd_reset(); return; }
+    if (cp_handle_key(keyCode, pressed)) return;
+    BOOL cmd = [keyboard buttonForKeyCode:GCKeyCodeLeftGUI].isPressed || [keyboard buttonForKeyCode:GCKeyCodeRightGUI].isPressed;
+    if (pressed && (cmd || keyCode == GCKeyCodeLeftGUI || keyCode == GCKeyCodeRightGUI)) return;
+    BOOL shift = [keyboard buttonForKeyCode:GCKeyCodeLeftShift].isPressed || [keyboard buttonForKeyCode:GCKeyCodeRightShift].isPressed;
+    kbd_key(keyCode, pressed, shift);
+}
+- (void)keyboardChanged:(NSNotification *)note {
+    if (!NSThread.isMainThread) {
+        dispatch_async(dispatch_get_main_queue(), ^{ [self keyboardChanged:note]; });
+        return;
+    }
+    if (g_view != self) return;
+    GCKeyboard *gone = [note.name isEqualToString:GCKeyboardDidDisconnectNotification] ? note.object : nil;
+    GCKeyboard *now = GCKeyboard.coalescedKeyboard;
+    if (gone && now == gone) now = nil;
+    GCKeyboard *was = _keyboard;
+    if (gone && was && gone != was && now == was) return;   // stale disconnect for an earlier keyboard
+    if (was && was != now && g_kbd_owner == self) was.keyboardInput.keyChangedHandler = nil;
+    _keyboard = now;
+    kbd_reset();
+    if (now != was) {
+        if (now) LOG("front end: physical keyboard connected (%s)", now.vendorName.UTF8String ?: "keyboard");
+        else LOG("front end: physical keyboard disconnected");
+    }
+    if (now) {
+        now.handlerQueue = dispatch_get_main_queue();
+        g_kbd_owner = self;
+        __weak DmGamepad *weakSelf = self;
+        now.keyboardInput.keyChangedHandler = ^(GCKeyboardInput *keyboard, GCDeviceButtonInput *key, GCKeyCode keyCode, BOOL pressed) {
+            (void)key;
+            DmGamepad *view = weakSelf;
+            if (!view || g_view != view || keyboard != view->_keyboard.keyboardInput) return;
+            [view handleKeyboard:keyboard keyCode:keyCode pressed:pressed];
+        };
+    } else if (g_kbd_owner == self) {
+        g_kbd_owner = nil;
+    }
+    [self updateControlsVisibility];
+}
+- (void)keyboardTextChanged:(NSNotification *)note {
+    if (g_view != self) return;
+    id obj = note.object ?: self;
+    BOOL began = [note.name isEqualToString:UITextFieldTextDidBeginEditingNotification] ||
+                 [note.name isEqualToString:UITextViewTextDidBeginEditingNotification];
+    if (began) [_textEditing addObject:obj];
+    else [_textEditing removeObject:obj];
+    kbd_reset();
+}
+- (void)windowResignedKey:(NSNotification *)note {
+    if (g_view != self) return;
+    if (!note.object || note.object == self.window) kbd_reset();
+}
+
 // ---- Physical controllers ----
 // Each supported controller is a player of its own, as on the Mac (front_mac.m): it holds a slot (pad_slots.h: player 1 first, a reconnected controller
 // gets its player back) and goes to dm_pad_set_player, and hle_hid.c reports player n on its own npad while the slot is held (dm_pad_players). Player 1's controller is ORed
@@ -708,7 +878,6 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
 static pad_slots g_slots;
 static GCController *g_held[DM_PLAYERS];   // the controller of each slot, kept alive while it holds it (the slot table keys on its pointer)
 static int g_merge, g_press_to_join;
-static int32_t axis(float v) { return (int32_t)(fmaxf(-1.f, fminf(1.f, v)) * 32767); }
 static const char *pad_name(GCController *c);
 static void pad_lights(GCController *c, int p);
 static void npad_name(int p, char *out, size_t cap);
@@ -729,7 +898,11 @@ static void pad_report(GCController *c, uint64_t m, float lx, float ly, float rx
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (g_merge_s2_rumble && m) merge_rumble_to_s2(0);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad
     dm_haptics_apple_controller(p, c);
-    dm_pad_set_player(p, m, axis(lx), axis(ly), axis(rx), axis(ry));
+    int left_side = !c.extendedGamepad && [c.productCategory isEqualToString:@"Nintendo Switch Joy-Con (R)"] ? 1 : 0;
+    int32_t st[4];
+    stick_deadzone_stick_f(lx, ly, stick_deadzone_for(left_side, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
+    stick_deadzone_stick_f(rx, ry, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
+    dm_pad_set_player(p, m, st[0], st[1], st[2], st[3]);
 }
 // iOS presents a lone Joy-Con sideways through live input, with no extended gamepad (#2971).
 // Its direction pad is the stick and the face buttons go by position, as in SDL's Apple mapping.
@@ -826,6 +999,8 @@ static void pads_start(void) {
     e = getenv("DM_PAD_PRESS_TO_JOIN"); g_press_to_join = !g_merge && e && atoi(e);
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : "each controller is a player of its own, the touch gamepad plays with player 1");
     if (g_press_to_join) LOG("front end: a controller becomes a player at its first button press, the lowest player free (DM_PAD_PRESS_TO_JOIN)");
+    { int dzl = stick_deadzone_env(0), dzr = stick_deadzone_env(1);
+      if (dzl >= 0 || dzr >= 0) LOG("front end: controller stick deadzone override: L=%d%% R=%d%% (-1 keeps backend default)", dzl, dzr); }
     if (dm_switch2_start(&g_s2front)) LOG("front end: Switch 2 controllers: hold Sync on one to use it (no bonding on iOS: again after each start)");
 }
 static BOOL merge_pads_left(GCController *gone) {
@@ -904,7 +1079,7 @@ static void pads_reread(void) {
         if (!usable || g_merge) LOG("controller %s: %s%s", gone ? "disconnected" : "connected", pad_name(c), usable ? "" : " (no supported gamepad profile: not used)");
     }
     BOOL any = g_merge ? pads_merged(gone) : pads_slotted(gone);
-    dispatch_async(dispatch_get_main_queue(), ^{ self->_padOff = any; self->_controls.hidden = any; [self reset]; [self setNeedsLayout]; });   // the touch gamepad hides while any controller is in use; recheck the gear when controls return
+    dispatch_async(dispatch_get_main_queue(), ^{ self->_padConnected = any; [self updateControlsVisibility]; });   // the touch gamepad hides while any controller or keyboard is in use; recheck the gear when controls return
 }
 @end
 
@@ -993,11 +1168,20 @@ static int cp_poll(void) {
     if (ph == CP_IDLE) { pads_reread(); return 0; }   // each controller read as it is now
     return 1;
 }
+static int cp_handle_key(GCKeyCode code, BOOL pressed) {
+    if (!cp_blocks_input(g_cp.phase)) return 0;
+    kbd_reset();
+    if (pressed && g_cp.phase == CP_OPEN) {
+        if (code == GCKeyCodeEscape || code == GCKeyCodeKeyK) { g_cp_cancel = 1; cp_poll(); }
+        else if (code == GCKeyCodeReturnOrEnter || code == GCKeyCodeKeyJ) { g_cp_confirm = 1; cp_poll(); }
+    }
+    return 1;
+}
 int front_ctrl_support(int min, int max) {
     if (!front_metal_layer()) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
-        [g_view reset]; dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
+        [g_view reset]; kbd_reset(); dm_touch_set(NULL, 0);   // nothing the game held stays pressed while the prompt has the input
         pads_release();
         int a, b; cp_buttons(&a, &b);
         g_cp_done = done; cp_open(&g_cp, min, max, dm_players_reported(), a, b);
@@ -1083,9 +1267,9 @@ void dm_gamepad_active(void) {   // On become active: motion_apple.h, Switch 2 t
 }
 void dm_gamepad_inactive(void) {   // On resign active: pause Switch 2 input until become active, and release everything held
     dispatch_async(dispatch_get_main_queue(), ^{ g_s2_off = 1; g_s2_cap_held = 0; dm_switch2_active(0); [g_view reset]; pads_release(); });
-    pthread_mutex_lock(&g_mu); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }
 void dm_gamepad_reset(void) {   // Release everything held (e.g. an in-app alert such as front_user_select, which does not resign active)
     dispatch_async(dispatch_get_main_queue(), ^{ [g_view reset]; pads_release(); });
-    pthread_mutex_lock(&g_mu); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
+    pthread_mutex_lock(&g_mu); kbd_clear_locked(); g_shake_btn = 0; pthread_mutex_unlock(&g_mu); publish();
 }

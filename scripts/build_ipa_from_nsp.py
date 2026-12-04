@@ -44,6 +44,7 @@ import romfs_image
 from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outputs_complete, shader_split_files
 import basil_defaults
 import feral_defaults
+import gro_defaults
 import kt_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
@@ -54,6 +55,9 @@ import tree_tar   # one file in place of a build's folders of many small files
 import shader_lib   # the shader libraries as one file, read in place
 import shader_cache   # the compile cache as one file, read in place
 import vol_space   # the space a build may write, with what APFS frees on demand
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "dm/gfx/tools"))
+import dmsh_mtlcache   # drop_host_lines: the Metal tool version text without the build Mac's lines
+import vk_gro
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pack_dump   # a folder of a game's files instead of NSPs
 import pack_nup   # a game in a NUP container instead of NSPs
@@ -1350,10 +1354,11 @@ def files_under(d):   # (relative path, stat) of every file under d, sorted; [] 
 def fingerprint(*items, env=None):
     """sha256 over a stage's inputs. Items: ('files', paths) = names and content (a missing file counts too); ('tree', folder) = relative path and size of every file under it
     (a RomFS: check_build pins its version, so names and sizes stand for its content); ('stat', folder) = relative path, size and mtime of every file under it (extracted or provisional game files, too large to read for a key);
-    ('cmd', argv) = a tool's version output (run with env); anything else = its repr"""
+    ('cmd', argv) = a tool's version output (run with env), without InstalledDir; ('tool', argv) = a Metal tool's, without the lines that describe the machine, not the tool
+    (dmsh_mtlcache.drop_host_lines: InstalledDir and Target), so another macOS or another Mac with the same Metal and SDK keeps the key, as the per-shader keys do; anything else = its repr"""
     h = hashlib.sha256()
     for it in items:
-        kind, v = it if isinstance(it, tuple) and len(it) == 2 and it[0] in ('files', 'tree', 'stat', 'cmd') else ('repr', it)
+        kind, v = it if isinstance(it, tuple) and len(it) == 2 and it[0] in ('files', 'tree', 'stat', 'cmd', 'tool') else ('repr', it)
         h.update(f'\0{kind}\0'.encode())
         if kind == 'files':
             for p in map(rfs.Path, v):
@@ -1366,11 +1371,12 @@ def fingerprint(*items, env=None):
                 else: h.update(fh.digest())
         elif kind in ('tree', 'stat'):
             for rel, st in files_under(v): h.update(f'{rel}\0{st.st_size}\0{st.st_mtime_ns if kind == "stat" else ""}\n'.encode())
-        elif kind == 'cmd':
+        elif kind in ('cmd', 'tool'):
             try:
                 r = subprocess.run(v, env=env, capture_output=True, text=True, timeout=120)
-                # metal --version ends with InstalledDir:, the Metal toolchain cryptex mount whose suffix changes at each boot (dmsh_mtlcache.compiler_id strips it too)
-                h.update(re.sub(r'(?m)^InstalledDir:.*\n?', '', r.stdout + r.stderr).encode())
+                # metal --version ends with InstalledDir:, the Metal toolchain cryptex mount whose suffix changes at each boot; 'tool' drops Target too, as dmsh_mtlcache.compiler_id does
+                out = r.stdout + r.stderr
+                h.update((dmsh_mtlcache.drop_host_lines(out) if kind == 'tool' else re.sub(r'(?m)^InstalledDir:.*\n?', '', out)).encode())
             except (OSError, subprocess.TimeoutExpired): h.update(b'missing')
         else: h.update(repr(v).encode())
     return h.hexdigest()
@@ -1383,7 +1389,9 @@ def reused(keyfile, key):   # the note the stage's last successful run wrote bes
 
 
 def layer_tool_files(repo, api):   # transitive repo imports of dm/gfx/tools/<api>_shaders.py plus Mac min-OS flags read by dmsh_chain
-    return python_tool_files(repo, f'dm/gfx/tools/{api}_shaders.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/tools')) + [repo / 'dm/mac/min_os.mk']
+    files = python_tool_files(repo, f'dm/gfx/tools/{api}_shaders.py', ('dm/gfx/tools', 'dm/ios/tools', 'dm/tools')) + [repo / 'dm/mac/min_os.mk']
+    if api == 'vk': files.extend(sorted((repo / 'dm/gfx/tools/smolv').glob('*')))
+    return files
 
 
 def translator_key(xlate):   # the translator by its bytes alone: a checkout that rewrites the same bytes (a commit switched and back) gives them a new mtime, and each worktree has its own path; either rebuilt every shader
@@ -1742,7 +1750,8 @@ def packed_romfs(repo, game, app):
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('basil_defaults.tsv', basil_defaults, None),
-                                ('ue3_defaults.tsv', ue3_defaults, None)):
+                                ('ue3_defaults.tsv', ue3_defaults, None),
+                                ('gro_defaults.tsv', gro_defaults, None)):
         rules = profile / name
         if rules.is_file():
             break
@@ -1769,6 +1778,20 @@ def packed_romfs(repo, game, app):
         image = rfs.Image(source)
         if adapter is not None:
             settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
+        if adapter is gro_defaults:
+            relative, data = gro_defaults.build_overlay(source, settings)
+            if data:
+                path = relative.as_posix()
+                image.find(relative.parent.as_posix())
+                try:
+                    key = image.find(path)
+                except FileNotFoundError:
+                    additions.append((relative, data))
+                else:
+                    entry = image.entry(key)
+                    if entry[-2:] != (1, 0) or entry[1] != len(data) or (source / path).read_bytes() != data:
+                        raise ValueError(f'{path} already exists with different contents')
+        elif adapter is not None:
             count = len(settings) - (path is None)
             if adapter is ue3_defaults:
                 paths = ue3_defaults.archive_paths(source, settings)
@@ -2163,15 +2186,15 @@ def build_mac_host(repo, out, env, logs, g):
     and the macOS SDK) are as at the last build into out. The host runs the game's own arm64 code natively, so an Intel Mac stops here (GitHub issue #54)"""
     if not apple_silicon(): raise BuildError('this step boots the game in the Mac host, which runs the game\'s own arm64 code natively: it needs a Mac with Apple silicon, and this Mac has an Intel processor')
     host = repo / 'dm/host'
-    run(['make', '-s', f'GAME={g.id}', f'gen/{g.id}/game_profile.h', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'host_msl'], logs / 'mac_host_make.log', env=env, cwd=host)
+    run(['make', '-s', f'GAME={g.id}', f'gen/{g.id}/game_profile.h', 'gen/vpx/libvpx.a', 'gen/dav1d/libdav1d.a', 'gen/opus/libopus.a', 'host_msl'], logs / 'mac_host_make.log', env=env, cwd=host)
     built = host / f'gen/{g.id}/dmhost'
     dry = subprocess.run(['make', '-n', '-B', f'GAME={g.id}', f'gen/{g.id}/dmhost'], env=env, cwd=host, capture_output=True, text=True)
     cmd = [l for l in dry.stdout.splitlines() if l.startswith('clang') and f' -o gen/{g.id}/' in l]   # the host's compiles and its link, not the libraries'
     if not any(f' -o gen/{g.id}/dmhost ' in l for l in cmd): raise BuildError(f'make -n gave no link line for the Mac host: {dry.stderr.strip()[-500:]}')
     kf, tp = out.with_name(out.name + '.key'), repo / 'dm/third_party'
     srcs = [p for d in HOST_DIRS for p in sorted((repo / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
-    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', tp / 'stb_vorbis/stb_vorbis.c']),
-                         ('tree', tp / 'vulkan-headers/include'), ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
+    common = fingerprint(cmd, ('files', [host / f'gen/{g.id}/game_profile.h', host / 'gen/msl-macosx/host_msl_gen.h', host / 'gen/vpx/libvpx.a', host / 'gen/dav1d/libdav1d.a', host / 'gen/opus/libopus.a', tp / 'stb_vorbis/stb_vorbis.c']),
+                         ('tree', tp / 'vulkan-headers/include'), ('tree', tp / 'libvpx/vpx'), ('tree', tp / 'dav1d/include'), ('tree', tp / 'opus/include'), ('cmd', ['clang', '--version']), ('cmd', ['xcrun', '--show-sdk-build-version']), env=env)
     key = fingerprint(common, ('files', srcs))
     chain = repo / CHAIN_H
     # The decoder serves game bytes before rendering. DMSH_CHAIN selects translated shader libraries and appears in the startup log; it cannot change decompression.
@@ -3050,7 +3073,7 @@ def spirv_cross(repo, env=None):   # resolve the same selection the shader tools
 
 def toolchain(repo, env=None):   # Metal is a separate Xcode download: its version and SDK must invalidate reuse too
     return (('cmd', ['xcodebuild', '-version']), ('files', [spirv_cross(repo, env)]),
-            *(('cmd', ['xcrun', '-sdk', sdk, *args]) for sdk in ('macosx', 'iphoneos')
+            *(('tool', ['xcrun', '-sdk', sdk, *args]) for sdk in ('macosx', 'iphoneos')   # 'tool': without the machine's lines (InstalledDir, Target), as the per-shader keys take it
               for args in (['metal', '--version'], ['metallib', '--version'], ['--show-sdk-version'], ['--show-sdk-build-version'])))
 
 
@@ -3319,7 +3342,7 @@ def layer_shader_content(root, api, repo=None):
             try:
                 with open(p, 'rb') as f:
                     head = f.read(8)
-                    if not (head.startswith(SPIRV_MAGIC) or head == BGFX_MATERIAL_MAGIC): continue
+                    if not (head.startswith(SPIRV_MAGIC) or head == BGFX_MATERIAL_MAGIC or vk_gro.is_shader_archive(p, head)): continue
                     fh = hashlib.sha256(head)
                     while chunk := f.read(1 << 20): fh.update(chunk)
             except OSError:
@@ -3626,7 +3649,7 @@ def finalize_provisional_programs(g, runs, provisional):
     return g
 
 
-def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0):
+def other_programs(args, g, first=None, *, provisional=False, discovered=None, app=None, base_version=0, parent_romfs=None):
     """A game of several programs (the profile's key programs, Super Mario 3D All-Stars, or sibling programs discovered for a provisional profile) is one package: its first program's
     build packs each of the others, each from its own profile into its own build folder (main with in_programs: it stops where the package would be made, and returns what the package takes).
     {program index: that}, empty for a game of one program"""
@@ -3645,6 +3668,7 @@ def other_programs(args, g, first=None, *, provisional=False, discovered=None, a
             sub = types.SimpleNamespace(**vars(args))
             sub.program = n
             sub.in_programs = dict(first or {}, program_of=app if app is not None else g.title_id)
+            sub.parent_romfs = parent_romfs
             sub.glslc_play = None   # captures were supplied for the selected program
             if provisional: sub.profile_out = str(g.dir.parent)   # share program 0's profile root so one DM_GAMES_DIR reaches all provisional profiles
             if auto and info and info.get('in_base') and not info.get('in_update'):
@@ -4226,6 +4250,13 @@ def _main(args, cleanup):
     nup_label = pack_nup.display_label(picks[pkg_ver][1] or picks[pkg_ver][0]) if nup else ''
 
     ex = work / 'extract'; ex.mkdir(parents=True, exist_ok=True); (work / 'tmp').mkdir(exist_ok=True)
+    parent_romfs = getattr(args, 'parent_romfs', None)
+    if parent_romfs is not None:
+        # Capture and other build-time boots run before the combined app's programs.tsv exists.
+        # A child can already mount program 0's RomFS through the host's standard lookup.
+        programs_file = work_tmp / 'programs.tsv'
+        programs_file.write_text(f'0\tDM_ROMFS={parent_romfs}\n', encoding='utf-8')
+        env['DM_PROGRAMS'] = str(programs_file)
     romfs_sizes = ({} if existing else {ver: pack_nup.romfs_bytes(fam['nup'], u or b, b) for ver, (b, u) in picks.items()} if nup else
                    {ver: tree_size((u or b) / 'romfs')[1] for ver, (b, u) in picks.items()} if dump else {})
     gb = (0 if existing else sum(romfs_sizes.values()) if (nup or dump) else extract_bytes(picks, False)) / 2**30 + 6   # every merged image is complete, including on APFS; shader cache + slack
@@ -4408,7 +4439,7 @@ def _main(args, cleanup):
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
             rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': ios / (f'b-{chain_of(repo)}' if gfx == 'nvn' else 'vk' if gfx == 'vulkan' else 'gl'), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
-        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+        programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4427,7 +4458,7 @@ def _main(args, cleanup):
             rmtree(work / 'tmp')
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
                     'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders, 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
-        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+        child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, child_runs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in child_runs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
@@ -4450,7 +4481,7 @@ def _main(args, cleanup):
 
     if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
         rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'row': (PROGRAM_INDEX, g.id, patched, romfs, ios, gfx), 'ex': ex, 'keep': keep}
-    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0))
+    programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
     g = finalize_provisional_programs(g, programs, provisional)
     merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
     if programs and romfs_mode == 'separate': raise BuildError('a game of several programs keeps its files in the app (ROMFS / --romfs bundle): Documents holds one RomFS image, one program\'s')

@@ -5,7 +5,7 @@ The [profile](game.tsv) registers Switch update 4.2 (`v458752`) over the base NS
 ## Memory and shaders
 
 - The NPDM declares zero system resource memory. Startup requested a 3.14 GiB heap and fit in the profile's 3.25 GiB heap region.
-- The NSP script captures 36 GLSLC programs at startup. The [shader map](shader_map.tsv) and [program pairs](shader_pairs.tsv) describe 36 vertex and 36 pixel stages. Metal 32023.922 compiled all 72 stages on chain `cb83384d4e4b`, and the development prebuild made all 36 pipeline bases. The splitter reproduced the registered tables and the tested shader package.
+- The NSP script captures 36 GLSLC programs at startup. The generated shader map and program pairs describe 36 vertex and 36 pixel stages. Metal 32023.922 compiled all 72 stages on chain `cb83384d4e4b`, and the development prebuild made all 36 pipeline bases.
 
 ## On the Mac
 

@@ -1,0 +1,32 @@
+# SnowRunner 1.0.42 on Switch. Saber Interactive's engine, Nintendo SDK 10.4.1, NVN.
+
+title_id	0100FBD013AB6000
+program_id	0100FBD013AB6000
+name	SnowRunner
+ipa	SnowRunner.ipa
+app_category	public.app-category.games
+
+build	v2490368	1.0.42	main=8c7a99cbd1aea208b2f2930941da56e5	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v2490368
+shader_versions	v2490368
+
+modules	main sdk
+romfs_marker	paks/Diff/shared.pak
+zip_store	.bfsar:.bin:.load_list:.opus:.pak:.ttc:.metallib
+
+# The NPDM declares 8 MiB of system resource. The Mac heap check measured a 3.14 GiB request, which fits the 3.25 GiB heap region.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x800000
+
+# The game selects near = 0 during NVN device setup.
+depth_mode	zero
+
+# The engine advances by elapsed time. NVN's two-tick present interval sets the stock cap.
+fps_target	60
+present_interval	display
+
+shader_groups	/Media/=media /paks/=paks
+shader_note	SnowRunner shaders

@@ -19,6 +19,7 @@
 #include <sys/clonefile.h>
 #include <sys/xattr.h>
 #include "romfs_image.h"
+#include "programs_tsv.h"
 #include "arh1.h"
 #include <ctype.h>
 #include <fts.h>
@@ -67,6 +68,7 @@ typedef struct {
     int releasable;                  // save data, add-on content and cache storage release their names at Unmount
     int released;                    // a releasable entry after its Unmount: kept for open handles and a later mount of its target, matched by no name (mnt_is)
     int txn_root;                    // canonical mount entry for this backing transaction, or -1
+    int sync_user;                   // cloud-sync slot (0..DM_USERS-1) for save mounts, or -1
     _Atomic int poison;              // failure state belongs to this backing, not to the process
     _Atomic uint64_t work_gen;       // bumped when rollback swaps out the working tree, invalidating prior writable handles
     _Atomic uint64_t mount_gen;      // bumped on mount/reuse/unmount to invalidate stale archive cache entries
@@ -223,7 +225,7 @@ static int img_path(const char *p, int *mi, int64_t *k) {
 }
 static void save_old_names(const char *from, const char *to);
 static void vf_invalidate_mount(int mi);
-static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay) {
+static Result mount_impl(const char *name, const char *dir, int ro, int txn, int releasable, int immutable, const char *overlay, int sync_user) {
     const char *ov = overlay && *overlay ? overlay : "";
     pthread_once(&g_txn_lock_once, txn_locks_init);
     PATH_LOCK(); pthread_mutex_lock(&g_lock);
@@ -269,8 +271,9 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     if (root >= 0) {   // a second writable name shares the live transaction, including its pending writes
         if (slot != root) { strlcpy(m->commit, g_mnt[root].commit, sizeof m->commit); strlcpy(m->dir, g_mnt[root].dir, sizeof m->dir); }
         m->txn_root = root;
+        m->sync_user = g_mnt[root].sync_user;
     } else if (txn) {
-        m->commit[0] = 0; m->txn_root = -1;
+        m->commit[0] = 0; m->txn_root = -1; m->sync_user = -1;
         char work[1100], neu[1100]; snprintf(work, sizeof work, "%s.work", dir); snprintf(neu, sizeof neu, "%s.new", dir);
         mkdir(dir, 0755);
         save_old_names(dir, dir);   // after the cloud's save came in (it may hold such names too), and under the locks the cloud sender's snapshot takes (dm_fs_snapshot_committed)
@@ -284,11 +287,12 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
         else {
             strlcpy(m->commit, dir, sizeof m->commit);
             m->txn_root = slot;
+            m->sync_user = sync_user;
             atomic_store(&m->poison, 0);
             atomic_fetch_add(&m->work_gen, 1);
             atomic_store(&m->first_write_ns, 0);
             strlcpy(m->dir, work, sizeof m->dir); }
-    } else { m->commit[0] = 0; m->txn_root = -1; strlcpy(m->dir, dir, sizeof m->dir); }
+    } else { m->commit[0] = 0; m->txn_root = -1; m->sync_user = -1; strlcpy(m->dir, dir, sizeof m->dir); }
     m->img = NULL;
     struct stat ist;
     if (ro && !txn) {   // game files: a RomFS folder, or a RomFS image file in its place
@@ -304,15 +308,16 @@ static Result mount_impl(const char *name, const char *dir, int ro, int txn, int
     LOG("fs mount %s: → %s%s%s", name, m->dir, ro || txn_err ? " (read-only)" : txn ? " (transactional save: work directory, swapped in atomically on Commit)" : "", m->overlay[0] ? " (overlay first)" : "");
     return RES_OK;
 }
-static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL); }
-static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL); }
+static Result mount_save_ex(const char *name, const char *dir, int ro, int txn, int sync_user) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, sync_user); }
+static Result mount_ex(const char *name, const char *dir, int ro, int txn) { return mount_impl(name, dir, ro, txn, 1, 0, NULL, -1); }
+static Result mount(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 0, ro, NULL, -1); }
 
 // Add-on content and cache storage under a name the game gives back. On Horizon Unmount releases the name and the next mount under it gets the target it names: Pokémon Friends'
 // AocVersionCheker mounts each add-on as "AVCtitle", reads its AocVersion/AocVersion_<label>.json and unmounts it, and Taiko no Tatsujin: Rhythm Festival's plugin mounts cache
 // storage index 1, unmounts it, and mounts index 2 under the same name. The host's table keeps its entries, as an open image file names its entry by index (IMG_HANDLE): Unmount
 // marks a releasable entry released (host_unmount; it keeps its name for the log, and no name lookup matches it, mnt_is), and a later mount of the same target and mode takes that
 // entry back under the same lock, so cycling indices does not grow the table. A different target under a name still in use is refused with RES_PATH_EXISTS, as on Horizon.
-static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL); }
+static Result mount_releasable(const char *name, const char *dir, int ro) { return mount_impl(name, dir, ro, 0, 1, ro, NULL, -1); }
 // Unmount of a host mount: returns 1 if the host owns the name (releasing it when releasable; the entry and any open image stay so handles left open still read),
 // 0 when the name is not in the host's table (so h_fs_Unmount may release an SDK-owned mount with no host lock held)
 static int host_unmount(const char *name) {
@@ -629,7 +634,7 @@ static void log_ro_write(const char *path) {
 HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPm", "fsp-srv; rom reads the host directory directly, the cache gets only the minimum size", Result, h_fs_QueryRomCache, size_t *out) { *out = 0x1000; return RES_OK; }
 HLE_FORCE("_ZN2nn2fs8MountRomEPKcPvm", "fsp-srv; rom → host RomFS directory", Result, h_fs_MountRom, const char *name, void *cache, size_t sz) { dm_thread_service_request();
     (void)cache; (void)sz; char b[1024];
-    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"));
+    return mount_impl(name, envdir("DM_ROMFS", "romfs", b, sizeof b), 1, 0, 0, 1, getenv("DM_ROMFS_OVERLAY"), -1);
 }
 // Add-on content (DLC) RomFS: DM_AOC_DIR/<index>/, extracted from the player's DLC NSPs by the packing script; mounted read-only, using the directory index like rom.
 // The owned index list is reported by the aoc calls in hle_misc.c from the same directory; the game only mounts indices it was given, and a missing directory answers "target not found" (fs 2-1002, as on hardware without that DLC)
@@ -693,7 +698,7 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
         LOG("fs mount add-on content %s: index %d does not exist (DM_AOC_DIR=%s)", name, index, getenv("DM_AOC_DIR") ? getenv("DM_AOC_DIR") : "unset");
         return RES_TARGET_NOT_FOUND;
     }
-    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index));
+    return mount_impl(name, dir, 1, 0, 1, 1, aoc_overlay_env(index), -1);
 }
 // System data archives are firmware content, which the host does not ship. A player can supply their own console's: <DM_SYSTEM_DIR>/sysdata/<id as 16 hex digits>/ holds an archive's
 // RomFS files, mounted read-only. Without it, the two Mii model archives are the host's stand-in, one directory of files in their shared layout with every part blank (hle_mii.c
@@ -945,18 +950,10 @@ HLE_FORCE("_ZN2nn2fs18DeleteCacheStorageEi", "fsp-srv; cache storage → deletes
     char b[1100]; rm_tree(cache_dir(index, b, sizeof b)); unlink(cache_size_path(index, b, sizeof b)); return RES_OK;
 }
 HLE_FORCE("_ZN2nn2fs17MountCacheStorageEPKc", "fsp-srv; cache storage 0 → host directory (SDK 11 one-argument form, Monster Hunter Rise)", Result, h_fs_MountCache0, const char *name) { return h_fs_MountCache(name, 0); }
-// PR #2846's stable per-user paths. Unknown UIDs never fall back to player 1.
-// Additional users are local: the current cloud-sync format holds only the
-// primary account and device save. Each directory has its own existing transaction.
+// Stable per-user save paths (account_users.h). Unknown UIDs never fall back to user 1.
+// User 1 syncs account + device save through save.dmsync; users 2..8 sync their account save through save_userN.dmsync.
 static int user_save_dir(char *dd, size_t cap, const char *save, int user) {
-    size_t n = strlen(save); while (n > 1 && save[n - 1] == '/') n--;
-    if (!n || n >= cap) return -1;
-    memcpy(dd, save, n); dd[n] = 0;
-    if (user > 0) {
-        int len = snprintf(dd + n, cap - n, "_user%d", user + 1);
-        if (len < 0 || (size_t)len >= cap - n) return -1;
-    }
-    return 0;
+    return dm_account_save_dir(dd, cap, save, user);
 }
 // Default fallback when neither an ExtendSaveData record nor control.nacp names a save size:
 // 256 MB data and 16 MB journal (not equal: games such as Little Busters! Converted Edition compute
@@ -1117,7 +1114,7 @@ static Result save_size_extend(int device, int user, int64_t size, int64_t journ
     pthread_mutex_unlock(&g_lock);
     save_store_release(lock_tok);
     if (bad) return RES_FAIL;
-    if (device || user == 0) save_sync_committed();
+    save_sync_committed_user(device ? 0 : user);
     LOG("fs extend %s save data to %lld bytes (journal %lld)", device ? "device" : "account", (long long)new_s, (long long)new_j);
     return RES_OK;
 }
@@ -1199,8 +1196,8 @@ HLE_FORCE("_ZN2nn2fs18IsSaveDataExistingERKNS_7account3UidE", "fsp-srv; this gam
 // The save sync of the first mount (save_sync.h). A save that a pull of the cloud's left half replaced and could not put back is not mounted: the game would play on, and
 // commit and send, a save that is neither this device's nor the cloud's. What this device's save is made of stays where the log's [save-sync] lines say, and the next
 // start tries again
-static Result save_sync_or_stop(const char *dd) {
-    int r = save_sync_mount(dd, DM_GAME_ID);
+static Result save_sync_or_stop(const char *dd, int user) {
+    int r = save_sync_mount_user(dd, DM_GAME_ID, user, user == dm_account_preselected_user());
     if (r == SS_LOCK_BUSY) {
         LOG("[RED] save %s is in use by another process: not mounted", dd);
         return RES_TARGET_LOCKED;
@@ -1218,10 +1215,8 @@ static Result mount_own_save_ro(const char *name, int user) {
     int lr = save_store_acquire(dd);
     if (lr == SS_LOCK_BUSY) { LOG("[RED] fs read-only mount of this game's save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
     if (lr != SS_LOCK_OK) { LOG("[RED] fs read-only mount of this game's save data %s: cannot lock save %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
-    if (!user) {
-        Result sr = save_sync_or_stop(dd);   // sync the primary account before reading its committed save
-        if (sr != RES_OK) return sr;
-    }
+    Result sr = save_sync_or_stop(dd, user);   // sync this user's save before reading its committed copy
+    if (sr != RES_OK) return sr;
     if (mkdir(dd, 0755) && errno != EEXIST) { LOG("[RED] fs read-only mount of this game's save data %s: cannot create the save folder %s (errno=%d), answered as no save data", name, dd, errno); return RES_TARGET_NOT_FOUND; }
     if (stat(dd, &st) || !S_ISDIR(st.st_mode)) { LOG("[RED] fs read-only mount of this game's save data %s: the save folder %s is not a folder, answered as no save data", name, dd); return RES_TARGET_NOT_FOUND; }
     return mount_ex(name, dd, 1, 0);
@@ -1243,11 +1238,9 @@ HLE_FORCE("_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE", "fsp-srv; each regis
     int lr = save_store_acquire(dd);
     if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
     if (lr != SS_LOCK_OK) { LOG("[RED] fs mount save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
-    if (!user) {
-        Result sr = save_sync_or_stop(dd);   // sync the primary account before cloning its work directory
-        if (sr != RES_OK) return sr;
-    }
-    return mount_ex(name, dd, 0, 1);
+    Result sr = save_sync_or_stop(dd, user);   // sync this user's save before cloning its work directory
+    if (sr != RES_OK) return sr;
+    return mount_save_ex(name, dd, 0, 1, user);
 }
 // Device save data: one save for the console instead of one per user. Animal Crossing: New Horizons keeps its island there (3.0.3's main mounts no account save data at all); the host
 // has one player, so it is the host save directory with its transaction, as the account save. Its size and extension follow the account save's.
@@ -1262,10 +1255,10 @@ HLE_FORCE("_ZN2nn2fs19MountDeviceSaveDataEPKc", "fsp-srv; device save data → t
     int lr = save_store_acquire(dd);
     if (lr == SS_LOCK_BUSY) { LOG("[RED] fs mount device save data %s: save %s is in use by another process", name, dd); return RES_TARGET_LOCKED; }
     if (lr != SS_LOCK_OK) { LOG("[RED] fs mount device save data %s: cannot lock save %s (errno=%d)", name, dd, errno); return RES_FAIL; }
-    Result sr = save_sync_or_stop(dd);   // the cloud's save holds both, so it comes in at whichever of the two mounts first
+    Result sr = save_sync_or_stop(dd, 0);   // the primary cloud save holds both, so it comes in at whichever of the two mounts first
     if (sr != RES_OK) return sr;
     if (strlcat(dd, "_device", sizeof dd) >= sizeof dd) return RES_FAIL;
-    return mount_ex(name, dd, 0, 1);
+    return mount_save_ex(name, dd, 0, 1, 0);
 }
 HLE_FORCE("_ZN2nn2fs21GetDeviceSaveDataSizeEPlS1_", "fsp-srv; device save data size from ExtendDeviceSaveData record or control.nacp", Result, h_fs_DeviceSaveSize, int64_t *size, int64_t *journal) { return save_size_get(size, journal, 1, 0); }
 HLE_FORCE("_ZN2nn2fs20ExtendDeviceSaveDataEll", "fsp-srv; extend device save data: record the new size beside DM_SAVE", Result, h_fs_ExtendDeviceSave, int64_t size, int64_t journal) { return save_size_extend(1, 0, size, journal); }
@@ -1351,7 +1344,7 @@ static Result commit_mount_locked(int i, int *notify_error) {
     static int n; if (r == RES_OK) { uint64_t tc2 = clock_gettime_nsec_np(CLOCK_MONOTONIC);
         LOG("save commit #%d: %s swapped atomically into %s (%d save writes so far) (clone + swap %llu us, since this transaction's first write %llu us)", ++n, g_mnt[i].dir, g_mnt[i].commit, atomic_load(&g_save_writes),
             (unsigned long long)((tc2 - tc1) / 1000), (unsigned long long)(tw0 ? (tc2 - tw0) / 1000 : 0)); atomic_fetch_add(&g_save_commits, 1);
-        save_sync_committed();   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
+        if (g_mnt[txn].sync_user >= 0) save_sync_committed_user(g_mnt[txn].sync_user);   // wakes the cloud sender, which takes one consistent committed snapshot through dm_fs_snapshot_committed above (save_sync.h)
     }
     return r;
 }
@@ -2526,12 +2519,13 @@ HLE_FORCE("_ZN2nn2fs14CloseDirectoryENS0_15DirectoryHandleE", "fsp-srv → close
 
 // ---------- Overloads from newer SDKs (SDK 16: MountRom without a cache, ReadFile without the bytes-read output / with read options, directory entry count) ----------
 HLE_FORCE("_ZN2nn2fs8MountRomEPKc", "fsp-srv; rom → host RomFS directory (overload without the cache arguments)", Result, h_fs_MountRom1, const char *name) { return h_fs_MountRom(name, NULL, 0); }
-// SDK 19 (Metroid Prime 4: Beyond): MountRom and QueryMountRomCacheSize with an int after the first argument, the index of a program of the application (fsp-srv
-// OpenDataStorageByProgramIndex): any program can mount another's RomFS. A Switch 2 Edition of a Switch 1 game is one application of two programs, and the Switch 2 program's own
-// RomFS holds a few files: Super Mario Bros. Wonder's mounts the Switch 1 program's, index 0, as content: and its upgrade add-on as aocup: (issue/PR #2692).
-// The other programs' RomFS images are <index>.img in DM_ROMFS_PROGRAMS, by default the folder romfs_programs beside DM_ROMFS (scripts/pack_nup.py writes them, the app carries them
-// beside its RomFS). The current program's index uses DM_ROMFS directly. For other indices, keep the fallback for builds with only this program's image.
+// MountRom and QueryMountRomCacheSize with an int after the first argument, the index of a program of the application (fsp-srv OpenDataStorageWithProgramIndex, HOS 7.0.0+;
+// first hooked for Metroid Prime 4: Beyond on SDK 19, also used by SDK 17.5.3 ROMANCE OF THE THREE KINGDOMS 8 REMAKE program 1 mounting program 0 as "rom0"): any program can
+// mount another's RomFS. Single-program NUPs (Switch 2 Editions, scripts/pack_nup.py) place the other programs' images as <index>.img in DM_ROMFS_PROGRAMS (default romfs_programs
+// beside DM_ROMFS). Multi-program apps carry every program's RomFS in DM_PROGRAMS (programs.tsv on Mac and iOS), so a sibling index resolves directly to its DM_ROMFS without
+// duplicating multi-GB images. The current program's index uses DM_ROMFS directly. For other indices, keep the fallback for builds with only this program's image and always log red.
 static int program_romfs(int idx, char *out, size_t n) {
+    if (idx < 0) return 0;
     char b[1024], dir[1100]; const char *e = getenv("DM_ROMFS_PROGRAMS");
     if (e && *e) snprintf(dir, sizeof dir, "%s", e);
     else {
@@ -2541,16 +2535,18 @@ static int program_romfs(int idx, char *out, size_t n) {
         snprintf(dir, sizeof dir, "%.*sromfs_programs", k, rom);
     }
     struct stat st;
-    return idx >= 0 && snprintf(out, n, "%s/%d.img", dir, idx) < (int)n && !stat(out, &st) && S_ISREG(st.st_mode);
+    if (snprintf(out, n, "%s/%d.img", dir, idx) < (int)n && !stat(out, &st) && S_ISREG(st.st_mode)) return 1;
+    if (dm_programs_lookup(idx, "DM_ROMFS", out, n) && !stat(out, &st) && (S_ISREG(st.st_mode) || S_ISDIR(st.st_mode))) return 1;
+    return 0;
 }
-HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of the program with this index → its RomFS image (romfs_programs/<index>.img beside DM_ROMFS), else this program's", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
+HLE_FORCE("_ZN2nn2fs8MountRomEPKciPvm", "fsp-srv; rom of the program with this index → its RomFS (romfs_programs/<index>.img or DM_PROGRAMS), else this program's", Result, h_fs_MountRomIdx, const char *name, int idx, void *cache, size_t sz) {
     if (idx == (int)(DM_GAME_PROGRAM_ID & 0xfff)) return h_fs_MountRom(name, cache, sz);
     char img[1200];
     if (program_romfs(idx, img, sizeof img)) { dm_thread_service_request(); return mount(name, img, 1); }   // mount_ex logs it
-    if (idx) LOG("[RED] fs::MountRom(%s, program index %d): no RomFS image of program %d beside this program's (romfs_programs/%d.img): this program's own", name, idx, idx, idx);
+    LOG("[RED] fs::MountRom(%s, program index %d): no RomFS of program %d (romfs_programs/%d.img or DM_PROGRAMS): this program's own", name, idx, idx, idx);
     return h_fs_MountRom(name, cache, sz);
 }
-HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (SDK 19 overload with an index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
+HLE_FORCE("_ZN2nn2fs22QueryMountRomCacheSizeEPmi", "fsp-srv; the cache gets only the minimum size (overload with a program index)", Result, h_fs_QueryRomCacheIdx, size_t *out, int idx) { (void)idx; return h_fs_QueryRomCache(out); }
 // ReadFile without the bytes-read output: the read must be complete; a short read (past the end of file) is returned as a failure
 HLE_FORCE("_ZN2nn2fs8ReadFileENS0_10FileHandleElPvm", "fsp-srv → pread(2), must read in full", Result, h_fs_ReadFileExact, uint64_t h, int64_t off, void *buf, size_t sz) {
     size_t got = 0; Result r = h_fs_ReadFile(&got, h, off, buf, sz);

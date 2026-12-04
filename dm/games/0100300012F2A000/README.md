@@ -15,7 +15,9 @@ On the Mac: the boot, the Bink opening movie, the title, Nell's introduction, a 
 
 ## Frame rate
 
-- 60 fps in the menus, 30 fps in battle by the game's own limit (present interval 1, the frame's work 33 ms with the CPU and GPU mostly idle).
+- `AW.HelperMethods.SetFPSTarget` (`main+0x1fb4130` in 1.0.0) sets Unity's `Application.targetFrameRate` to 60 and `QualitySettings.vSyncCount` to 1 in both modes. In the battle map mode it sets `OnDemandRendering.renderFrameInterval` to 2, so Unity renders every second update and NVN still sees present interval 1. The existing host frame-cap controls cover the target rate and vSync count. Unity uses the render interval independently of those settings. [Unity 2020.2 scripting reference](https://docs.unity3d.com/2020.2/Documentation/ScriptReference/Rendering.OnDemandRendering-renderFrameInterval.html)
+- The [function-matched cut](patches.py) gives the battle map the game's existing full-rate render interval of 1. The helper's full fingerprint covers its body and direct callees, including the Unity setter, and the rewriter checks the original instruction before replacing it. Rewrites with the original build ID and a synthetic build ID produced identical code, with one instruction changed from stock.
+- **Mac check (2026-12-03).** In Field Training's Troop Orders opening on an Apple M6 (macOS 27.2.1, 1920×1080), a 12-second measurement went from 30.0 to 59.9 fps, with median frame time dropping from 33.32 to 16.67 ms. The Unity setter received 2 before the change and 1 after it. Unity ran 60 updates per second in both runs, and elapsed game time tracked wall time within 0.1%. Both runs reached the map through the opening movie and menus with no red lines. iPhone play is unchecked at 60 fps.
 
 ## Memory
 

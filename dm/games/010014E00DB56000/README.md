@@ -2,7 +2,13 @@
 
 Update 1.0.3 (v196608), SDK 6.4.0. Media.Vision's MVGL engine (the PC version's), rendering with **OpenGL**, not NVN: NVIDIA's desktop GL 4.5 core profile through EGL, which the host implements on Metal (`dm/gfx/gl/hle_gl.m`). CRI middleware plays the sound (one 6-channel AudioOut) and the USM movies. Modules `main`, `subsdk1` (the SDK's movie library) and `sdk`; `subsdk0` is NVIDIA's OpenGL driver and is never loaded. Plays on the iPhone.
 
-On the Mac: the logos, the title, the privacy policy, the DigiLab story choice, the EDEN chat opening (movies and real-time scenes), character creation and the login, into EDEN (the fly-in, then its entrance plaza in 3D with Taiga under control), with sound, at 60 fps in the menus and 30 from the story on (the game's own rates); no red line. About 0.95 GB resident (0.3 GB of Metal allocations in EDEN), flat over half an hour.
+On the Mac: the logos, the title, the privacy policy, the DigiLab story choice, the EDEN chat opening (movies and real-time scenes), character creation and the login, into EDEN (the fly-in, then its entrance plaza in 3D with Taiga under control), with sound and no red line. About 0.95 GB resident (0.3 GB of Metal allocations in EDEN), flat over half an hour in the original run.
+
+## Frame rate
+
+- The original game starts with a 60 fps target. Squirrel scripts in `DSDB` and `DSDBP` can change it using `SetFPS` (`main+0x93cf0` in both reviewed versions). MVGL passes `60 / target` to EGL at each swap and uses elapsed time for script-selected rates. Its native playback code can request a fixed time step and its own swap rate.
+- [The rewriter](patches.py) maps scripted requests of 30 fps to 60 at `SetFPS`. The renderer then asks EGL for one refresh per frame. The native playback calls use the cadence requested by the game. The same function fingerprint matches 1.0.0 and 1.0.3 and applies across builds that retain the function.
+- On an Apple M6 Mac mini running macOS 27.2.1, both 1.0.3 builds reached 60 fps in the EDEN entrance plaza by default. Calling `SetFPS(30)` in the same plaza through the debugger gave 30.0 fps on the original build and 60.0 fps on the patched build in steady 300-frame samples. Both used elapsed-time updates. Both builds requested swap interval 2 for the opening movie. The base game was checked through the rewriter. Later story scenes and iOS remain untested at the new rate.
 
 ## What it needs
 
@@ -25,7 +31,7 @@ No `pad_layout`: the virtual gamepad starts in the 2D layout (the default).
 - **Current: the GL layer.** One context; GL calls are encoded into Metal as they come, one command buffer per frame; GL's bottom-up orientation through the NVN layer's lower-left origin (`mtl_set_origin_lower_left`: flipped viewports, reversed winding, a flipped present); textures made on first use from the levels given (the loader defines them level by level); buffers orphaned on `glBufferData` (a new `MTLBuffer` when the GPU may still read the old one); the window surface (the size of the game's `vi::CreateLayer`, 1920x1080) presented through the NVN layer's present path, paced by the swap interval.
 - Without `glBindAttribLocation` the game's attribute index is the Metal one: `glGetAttribLocation` returns the shader's own attribute numbers.
 - **Resolved:** Metal refuses a swizzle on a texture that can be a render target (`Texture swizzling is not compatable with MTLTextureUsageRenderTarget`, in the first story scene), so only luminance / alpha formats get a swizzle; Metal reads a channel a format lacks as 0 (alpha 1), as GL does.
-- **Present:** three window textures through the NVN layer's present path (`mtl_ext_tex`). The game sets the swap interval to 60 ÷ its frame rate before each swap: 1 at the title and in the DigiLab, 2 from the story's opening on.
+- **Present:** three window textures through the NVN layer's present path (`mtl_ext_tex`). The game derives the swap interval from its current frame-rate target. See [Frame rate](#frame-rate).
 
 ## Shaders
 

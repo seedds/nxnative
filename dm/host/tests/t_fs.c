@@ -446,6 +446,45 @@ int main(void) {
             snprintf(fn, sizeof fn, "%s/%d.img", pd2, other); CHECK(!link(ip, fn), "stage a program image elsewhere"); setenv("DM_ROMFS_PROGRAMS", pd2, 1);
             CHECK(h_fs_MountRomIdx("content2", other, NULL, 0) == RES_OK && read_fs("content2:/data/a", got, sizeof got) && !strcmp(got, "hello"), "DM_ROMFS_PROGRAMS names the folder (the iOS app's, when its RomFS is in Documents)");
             unsetenv("DM_ROMFS_PROGRAMS"); g_nmnt = 0;
+
+            // Multi-program apps (DM_PROGRAMS, programs.tsv): resolve sibling RomFS image or folder without duplicating into romfs_programs/
+            char ptsv[1200], sib_img[1200], sib_dir[1200], sib_sub[1300], sib_file[1400], empty_pd[1200];
+            snprintf(empty_pd, sizeof empty_pd, "%s/no_progs", root); mkdir(empty_pd, 0755);
+            snprintf(sib_img, sizeof sib_img, "%s/sib_p.img", root);
+            memcpy(img + 32, "SIBLM", 5); f = fopen(sib_img, "wb"); fwrite(img, 1, sizeof img, f); fclose(f); memcpy(img + 32, "hello", 5);
+            snprintf(sib_dir, sizeof sib_dir, "%s/sib_dir", root); snprintf(sib_sub, sizeof sib_sub, "%s/data", sib_dir);
+            mkdir(sib_dir, 0755); mkdir(sib_sub, 0755);
+            snprintf(sib_file, sizeof sib_file, "%s/a", sib_sub); put(sib_file, "SIBDR");
+            int dir_prog = (own == 2 || other == 2) ? (own == 3 || other == 3 ? 4 : 3) : 2;
+            int absent_prog = dir_prog + 1;
+            snprintf(ptsv, sizeof ptsv, "%s/programs.tsv", root);
+            f = fopen(ptsv, "w");
+            fprintf(f, "# comment\r\n%d\tDM_ROMFS=%s\r\n%d\tDM_ROMFS=%s\tDM_MSL_DIR=%s\r\n%d\tDM_ROMFS=%s\n", own, sib_img, other, sib_img, root, dir_prog, sib_dir);
+            fclose(f);
+            setenv("DM_ROMFS_PROGRAMS", empty_pd, 1);   // isolate DM_PROGRAMS path from pd/romfs_programs above
+            setenv("DM_PROGRAMS", ptsv, 1);
+            CHECK(h_fs_MountRomIdx("sibimg", other, NULL, 0) == RES_OK && read_fs("sibimg:/data/a", got, sizeof got) && !strcmp(got, "SIBLM"), "DM_PROGRAMS resolves a sibling program's RomFS image (got %s)", got);
+            CHECK(h_fs_MountRomIdx("sibdir", dir_prog, NULL, 0) == RES_OK && read_fs("sibdir:/data/a", got, sizeof got) && !strcmp(got, "SIBDR"), "DM_PROGRAMS resolves a sibling program's RomFS folder (got %s)", got);
+            CHECK(h_fs_MountRomIdx("own2", own, NULL, 0) == RES_OK && read_fs("own2:/data/a", got, sizeof got) && !strcmp(got, "hello"), "the current index still uses DM_ROMFS even when DM_PROGRAMS lists another image for it (got %s)", got);
+            setenv("DM_ROMFS_PROGRAMS", pd, 1);
+            CHECK(h_fs_MountRomIdx("precedence", other, NULL, 0) == RES_OK && read_fs("precedence:/data/a", got, sizeof got) && !strcmp(got, "HELLO"), "romfs_programs/<idx>.img takes precedence over DM_PROGRAMS (got %s)", got);
+            setenv("DM_ROMFS_PROGRAMS", empty_pd, 1);
+            {   // missing non-self index (including index 0 when running a non-zero program) logs [RED] before falling back to DM_ROMFS
+                char red_log[1200]; snprintf(red_log, sizeof red_log, "%s/mount_red.txt", root);
+                fflush(NULL); pid_t pid = fork();
+                if (!pid) { freopen(red_log, "w", stderr); h_fs_MountRomIdx("miss", absent_prog, NULL, 0); fflush(stderr); _exit(0); }
+                int st = 0; waitpid(pid, &st, 0);
+                char line[512] = {0}; FILE *rf = fopen(red_log, "r"); if (rf) { fread(line, 1, sizeof line - 1, rf); fclose(rf); }
+                CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && strstr(line, "[RED] fs::MountRom(miss, program index"), "missing sibling program index logs [RED]");
+                if (own != 0) {
+                    fflush(NULL); pid = fork();
+                    if (!pid) { unsetenv("DM_PROGRAMS"); freopen(red_log, "w", stderr); h_fs_MountRomIdx("miss0", 0, NULL, 0); fflush(stderr); _exit(0); }
+                    st = 0; waitpid(pid, &st, 0);
+                    memset(line, 0, sizeof line); rf = fopen(red_log, "r"); if (rf) { fread(line, 1, sizeof line - 1, rf); fclose(rf); }
+                    CHECK(WIFEXITED(st) && !WEXITSTATUS(st) && strstr(line, "[RED] fs::MountRom(miss0, program index 0)"), "missing program index 0 from a non-zero program logs [RED]");
+                }
+            }
+            unsetenv("DM_PROGRAMS"); unsetenv("DM_ROMFS_PROGRAMS"); g_nmnt = 0;
         }
         snprintf(fn, sizeof fn, "%s/2.img", root); CHECK(!link(ip, fn), "stage a DLC image"); setenv("DM_AOC_DIR", root, 1);
         size_t cache = 0;

@@ -1,5 +1,5 @@
 """The repository's own Markdown stays navigable: every relative link and #anchor resolves (GitHub's heading anchors), every game profile has its note
-(dm/games/<id>/README.md) and a row with current frame-rate labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
+(dm/games/<id>/README.md) and a row with current frame-rate patch labels in dm/games/README.md, the symptom index (docs/agents/symptoms.md) is the one dm/tools/docs_symptoms.py writes from
 docs/reference, the patch index (docs/agents/game-patches.md) is the one dm/tools/docs_patches.py writes from the patch files, host tables and profiles, and the entry points stay short: AGENTS.md at most 1,500 words, each numbered guide in docs/agents at most 6,000 (a new finding goes into a game note or a
 reference, not into these). Third-party trees are left out. No game files needed."""
 from pathlib import Path
@@ -83,7 +83,38 @@ class GameNotes(unittest.TestCase):
 
     def test_frame_rate_column_is_current(self):
         text = docs_games.OUT.read_text()
-        self.assertTrue(text == docs_games.refresh(text), 'Frame rate column is out of date: run python3 dm/tools/docs_games.py')
+        self.assertTrue(text == docs_games.refresh(text), 'Frame rate patch column is out of date: run python3 dm/tools/docs_games.py')
+
+    def test_frame_rate_patch_column_guards(self):
+        text = docs_games.OUT.read_text()
+        with self.assertRaises(SystemExit) as cm:
+            docs_games.refresh(text.replace('| Frame rate patch |', '| Frame rate |', 1))
+        self.assertIn('Frame rate patch', str(cm.exception))
+
+        # A native game with no frame-rate patch may not carry a frame-rate-note measurement.
+        bad_note = text.replace(
+            '| [Borderlands 3](01009970122E4000/README.md) | `01009970122E4000` | 1.0.3 (Mac opening verified) | 16.2.3 | Unreal Engine 4.24, Wwise, Havok | NVN | — |',
+            '| [Borderlands 3](01009970122E4000/README.md) | `01009970122E4000` | 1.0.3 (Mac opening verified) | 16.2.3 | Unreal Engine 4.24, Wwise, Havok | NVN | <!-- frame-rate-note --> [59.7 fps in Chapter 1 on Mac](01009970122E4000/README.md#frame-rate) |',
+            1,
+        )
+        self.assertNotEqual(bad_note, text)
+        with self.assertRaises(SystemExit) as cm:
+            docs_games.refresh(bad_note)
+        self.assertIn('01009970122E4000', str(cm.exception))
+
+        # Staged RomFS defaults and game_args frame-rate patches still require a patch label.
+        for gid in ('0100041018810000', '01009040091E0000'):
+            missing = re.sub(
+                rf'^(\| \[[^\]]+\]\({gid}/README\.md\) \| `{gid}` \| .* \| )<!-- frame-rate-note --> .* \|$',
+                r'\1— |',
+                text,
+                count=1,
+                flags=re.M,
+            )
+            self.assertNotEqual(missing, text)
+            with self.assertRaises(SystemExit) as cm:
+                docs_games.refresh(missing)
+            self.assertIn(gid, str(cm.exception))
 
 
 class SymptomIndex(unittest.TestCase):

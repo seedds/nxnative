@@ -23,7 +23,7 @@ int dm_opmode(void) {
 // Message numbers the host sends: 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
 enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
-static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_mq_cond = PTHREAD_COND_INITIALIZER;   // cond: wakes the blocking PopNotificationMessage
+static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
 static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after the game turns it on with Set*NotificationEnabled
 // Notification event (Hades main+0x3ed18c polls it every frame and pops one message each time it fires): the SDK's version returns the event oe::Initialize would have
@@ -32,17 +32,12 @@ static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after t
 // which does not clear it, then pops until the queue is empty; when the event was only ever signalled, the first focus change on iOS left it set and the thread spun on a core
 // (995 ms/s, 5-6 W on an iPhone). The count is read and the event set or cleared under g_mq_lock, so a push racing a pop cannot leave it cleared over a queued notification
 // (lock order g_mq_lock → G → g_se_lock; nothing takes g_mq_lock while holding G)
-static uint8_t g_mq_ev[0x80] __attribute__((aligned(16)));
-static _Atomic int g_mq_ev_on;
-static void mq_ev_sync(void) {
-    if (!atomic_load(&g_mq_ev_on)) return;
-    pthread_mutex_lock(&g_mq_lock);
+static void *g_mq_ev;
+static void mq_ev_sync(void) {   // g_mq_lock held
+    if (!g_mq_ev) return;
     if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
-    pthread_mutex_unlock(&g_mq_lock);
 }
-static void mq_push_(uint32_t m);
-static void mq_push(uint32_t m) { mq_push_(m); mq_ev_sync(); }
-static void mq_push_(uint32_t m) {
+static void mq_push(uint32_t m) {
     pthread_mutex_lock(&g_mq_lock);
     // 15/30/31 are invalidation notifications meaning "query the current state", not events carrying historical values.
     // While one of the same type has not been taken yet, the first queue position is kept: a consumer loop only reads the latest state, repeated notifications write back the same thing, and with the same size there is no further resize.
@@ -51,10 +46,10 @@ static void mq_push_(uint32_t m) {
     // Per-occurrence messages (95, startup logo disappeared) keep a position each.
     if (m == MSG_FOCUS || m == MSG_OPMODE || m == MSG_PERFMODE)
         for (int i = 0; i < g_mqn; i++)
-            if (g_mq[(g_mqh + i) % MQ] == m) { pthread_mutex_unlock(&g_mq_lock); return; }
+            if (g_mq[(g_mqh + i) % MQ] == m) { mq_ev_sync(); pthread_mutex_unlock(&g_mq_lock); return; }
     if (g_mqn == MQ) die("oe notification queue overflow (is the game not popping?)");
     g_mq[(g_mqh + g_mqn++) % MQ] = m;
-    pthread_cond_broadcast(&g_mq_cond);
+    mq_ev_sync();
     pthread_mutex_unlock(&g_mq_lock);
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
@@ -96,6 +91,7 @@ static void focus_sync(int applets) {   // applets: +1 an applet opens, -1 one c
 void dm_applet_enter(const char *name) { LOG("oe library applet: %s", name); focus_sync(1); }
 void dm_applet_leave(void) { focus_sync(-1); }
 int dm_focus_now(void) { return atomic_load(&g_focus); }   // the front end's state, not an applet's: the display link follows the window
+int dm_focus_seen(void) { return atomic_load(&g_seen); }   // 1 only when focused and no library applet (keyboard, dialog, etc.) is open
 uint64_t dm_focus_in_since(void) { return atomic_load(&g_focus_in_ns); }   // graphics layer display link watchdog: stalls are only computed while active, counted from activation (nvn_mtl.m mtl_present_wait)
 void dm_focus_set(int st) {
     if (st < 1 || st > 3) die("dm_focus_set: invalid state %d", st);
@@ -452,31 +448,42 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue;
     pthread_mutex_lock(&g_mq_lock);
     int ok = g_mqn > 0;
     if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
+    mq_ev_sync();   // also clear a stale signal when a pop finds the queue empty
     pthread_mutex_unlock(&g_mq_lock);
     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
-    mq_ev_sync();   // signalled again while notifications remain, cleared when the queue is empty (also a signal left behind by a pop that found it empty)
     return ok;
-}
-// The blocking form (Link's Awakening pops on a thread of its own, main+0xfa1ff8): the SDK's version waits on the system event oe::Initialize would have created,
-// and the host's oe::Initialize is a no-op, so it aborted on an uninitialized event. Wait for the host queue instead, then take the message the Try path's way
-HLE_FORCE("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits on the host queue", uint32_t, h_oe_PopMsg, void) {
-    pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that only pop this way (Mario Kart 8 Deluxe): the wait below reaches the Try path only once a notification is queued
-    uint32_t m = 0;
-    for (;;) {
-        pthread_mutex_lock(&g_mq_lock);
-        while (!g_mqn) {
-            dm_thread_native_wait(1);
-            pthread_cond_wait(&g_mq_cond, &g_mq_lock);
-            dm_thread_native_wait(0);
-        }
-        pthread_mutex_unlock(&g_mq_lock);
-        if (h_oe_TryPopMsg(&m)) return m;   // another thread may have taken it in between: wait again
-    }
 }
 HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the host's auto-clear SystemEvent, signalled while the queue holds notifications", void *, h_oe_GetMsgEv, void) {
     pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
-    if (!atomic_load(&g_mq_ev_on)) { hle_bind_system_event(g_mq_ev, 1); atomic_store(&g_mq_ev_on, 1); mq_ev_sync(); }   // bound on the game's thread (it runs SDK code)
-    return g_mq_ev;
+    pthread_mutex_lock(&g_mq_lock);
+    void *event = g_mq_ev;
+    pthread_mutex_unlock(&g_mq_lock);
+    if (event) return event;
+
+    // Binding runs SDK code that can be paused in an SVC. Keep the queue lock out of that call and publish only a complete binding.
+    void *candidate = calloc(1, 0x80);
+    if (!candidate) die("oe notification event allocation failed");
+    hle_bind_system_event(candidate, 1);
+    pthread_mutex_lock(&g_mq_lock);
+    if (!g_mq_ev) { g_mq_ev = candidate; mq_ev_sync(); }
+    event = g_mq_ev;
+    pthread_mutex_unlock(&g_mq_lock);
+    if (event != candidate) { hle_destroy_system_event(candidate); free(candidate); }
+    return event;
+}
+// SDK 13.3.5 sdk+0x36d6e0 waits in nn::os::WaitSystemEvent before fetching each notification from am. Use that same guest wait on our queue's event.
+// The Dark Prince's IL2CPP collector could not suspend a waiter blocked in the former host condition variable. On the caller's stack the SDK wait enters the
+// normal SVC gate, which can suspend it and report its guest registers and stack. Event setup and queue access still use the big-stack entries above.
+HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits through the SDK on the queue's event", uint32_t, h_oe_PopMsg, void) {
+    unsigned (*try_pop)(uint32_t *) = (void *)h_oe_TryPopMsg_bs;
+    uint32_t message;
+    if (try_pop(&message)) return message;
+    void *(*get_event)(void) = (void *)h_oe_GetMsgEv_bs;
+    void *event = get_event();
+    void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
+    if (!wait) die("nn::os::WaitSystemEvent missing");
+    do { wait(event); } while (!try_pop(&message));
+    return message;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at
 HLE_FORCE("_ZN2nn2oe28SetResumeNotificationEnabledEb", "resume notification switch; the host expresses resume as focus notification 15", void, h_oe_SetResumeNtf, unsigned on) { (void)on; }

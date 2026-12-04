@@ -49,6 +49,7 @@ void *objmap_del(const void *k) { void *v = objmap_get(k); key = value = NULL; r
 static _Atomic int signals;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&signals, 1); dispatch_semaphore_signal(released_event); }
 void hle_bind_system_event(void *g, int c) { (void)g; (void)c; }
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 static int checks, failures;

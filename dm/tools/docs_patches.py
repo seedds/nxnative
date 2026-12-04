@@ -193,6 +193,8 @@ def frame_step_sites(fn, base=0, others=(), found=None):   # (offset, reason) of
 
 
 def anchor_description(rule):
+    if 'locate' in rule:
+        return rule.get('anchor', 'its image-anchored locator')
     if 'calls' in rule:
         return f'the one function that calls `{rule["calls"]}`'
     return f'the unique {rule["size"]:#x}-byte function with the reviewed fingerprint'
@@ -331,11 +333,14 @@ def page():
             for p, n, what, _ in host.get(bid, []): lines.append(f'  - host {link(p, n)}: {what}')
         for module, rules in mc.items():
             for r in rules:
+                if 'calls' in r:
+                    lines.append(f'- **anchored cut** (`{module}` of builds without CUTS): {r["name"]}: {anchor_description(r)}')
+                    continue
                 fns = r.get('functions', [r]); ncut = sum(len(f['cuts']) for f in fns)
                 lines.append(f'- **function-matched** (`{module}` of builds without CUTS): {r["name"]}: {len(fns)} function{"s" * (len(fns) > 1)}, {ncut} cut{"s" * (ncut > 1)}')
         for module, rules in mfs.items():
             for i, r in enumerate(rules):
-                if 'find' in r:
+                if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
                     n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
                     caps_a = sorted({cap for g in got for cap in g[3]})
@@ -353,7 +358,7 @@ def page():
                              + (f'; launcher capabilities: {", ".join(fs_caps)}' if fs_caps else ''))
         for module, rules in mst.items():
             for i, r in enumerate(rules):
-                if 'find' in r:
+                if 'find' in r or 'locate' in r:
                     got = [frame_step_sites(r['stub'], others=r.get('others', ()), found=f) for f in r['reviewed']]
                     n_fs += (len(got[0][0]) + sum(map(len, got[0][2].values()))) * (i == 0)
                     lines.append(f'- **anchored stub** (`{module}` of builds without STUBS): {r["name"]}: {anchor_description(r)}, '

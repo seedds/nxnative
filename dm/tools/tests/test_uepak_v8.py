@@ -18,15 +18,18 @@ def fstr(s):
     return struct.pack('<i', len(b)) + b
 
 
-def entry(off, size, raw, meth, blocks, bsz, short=False):
+def entry(off, size, raw, meth, blocks, bsz, short=False, compact=False):
     """FPakEntry as the index and the data header write it, with entry-relative block bounds."""
-    b = struct.pack('<qqqB' if short else '<qqqI', off, size, raw, meth) + bytes(20)
+    if compact:
+        b = struct.pack('<qIIB', off, size, raw, meth)
+    else:
+        b = struct.pack('<qqqB' if short else '<qqqI', off, size, raw, meth) + bytes(20)
     if meth: b += struct.pack('<i', len(blocks)) + b''.join(struct.pack('<qq', s, e) for s, e in blocks)
-    return b + struct.pack('<BI', 0, bsz)
+    return b + (b'\0' if compact else struct.pack('<BI', 0, bsz))
 
 
-def pak(path, files, *, version=8, short=False, fifth_slot=False, codec=None):
-    """Write (name, data, compress) entries to a version 5 Zlib pak or a version 8 pak with named compression."""
+def pak(path, files, *, version=8, short=False, fifth_slot=False, codec=None, compact=False):
+    """Write (name, data, compress) entries to a legacy pak."""
     body, index = b'', b''
     method = 5 if fifth_slot else 1
     cname, compress = (codec[0].encode(), codec[1]) if codec else (b'Zlib', zlib.compress)
@@ -34,11 +37,11 @@ def pak(path, files, *, version=8, short=False, fifth_slot=False, codec=None):
         off = len(body)
         if comp:
             z = compress(data)
-            head = len(entry(0, 0, 0, method, [(0, 0)], 0, short))
-            e = entry(off, len(z), len(data), method, [(head, head + len(z))], 0x10000, short)
+            head = len(entry(0, 0, 0, method, [(0, 0)], 0, short, compact))
+            e = entry(off, len(z), len(data), method, [(head, head + len(z))], 0x10000, short, compact)
             body += e + z
         else:
-            e = entry(off, len(data), len(data), 0, [], 0, short)
+            e = entry(off, len(data), len(data), 0, [], 0, short, compact)
             body += e + data
         index += fstr(name) + e
     index = fstr('../../../') + struct.pack('<i', len(files)) + index
@@ -80,6 +83,27 @@ class Version5(unittest.TestCase):
             listing, need_oodle = uepak.job(tmp, 'unused-main', str(Path(tmp) / 'work'))
             self.assertEqual([(item['name'], item['shaders']) for item in listing], [(Path(name).name, 1)])
             self.assertEqual(need_oodle, 0)
+
+
+class Version6(unittest.TestCase):
+    def test_standard_and_compact_indices(self):
+        material, raw = 'Material.uexp', b'cooked material' * 3
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'game-Switch.pak'
+            for compact in (False, True):
+                with self.subTest(compact=compact):
+                    pak(path, [(material, raw, True), ('name.bin', b'xyz', False)], version=6, compact=compact)
+                    parsed = uepak.Pak(str(path))
+                    with parsed.f:
+                        self.assertEqual(parsed.stored_header, 18 if compact else 53)
+                        self.assertEqual(parsed.read(material), raw)
+                        self.assertEqual(parsed.read('name.bin'), b'xyz')
+                    self.assertEqual(uepak.pak_shader_sources(str(path)), (True, False))
+
+    def test_rejects_data_inside_the_index(self):
+        index = fstr('bad') + entry(4096, 3, 3, 0, [], 0, compact=True)
+        with self.assertRaisesRegex(ValueError, 'out of range'):
+            uepak.pak6_entries(uepak.R(index), 1, 4096, True)
 
 
 class Version8(unittest.TestCase):

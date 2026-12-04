@@ -4,7 +4,7 @@ The screen before the game starts shows the settings the game supports. A settin
 
 - [Tested defaults](#tested-defaults)
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
-- [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join)
+- [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
 - [In-game menu](#in-game-menu)
@@ -167,6 +167,14 @@ A controller's vibration weaker than this stays off, and the rest is spread over
 
 Off by default: each controller is a player as soon as it connects, in the order the system lists them. On: a controller becomes a player only when you press one of its buttons, as the lowest player free, so the players choose their order and how many play. That press also reaches the game. When a game asks for more players than have joined, a prompt over the game waits for the others to press a button; B closes it.
 
+### Controllers in the background
+
+Mac only, off by default: when the game window is no longer in front (you click another app or a window on another screen), the game lets go of the controllers as well as the keyboard and the mouse, so nothing stays pressed. On: controllers keep playing the game while another window is in front, for a guide or a chat beside it, and the game stays in focus so it does not pause while you play (set `DM_FOCUS_KEEP=0` if you still want it to pause out of focus); the keyboard and the mouse still reach the game only while its window is in front. Minimizing the game or an open dialog (a name entry, the user picker) still lets go of the controllers. In an `env.txt`: `DM_PAD_BACKGROUND=1`.
+
+### Left / Right stick dead zone
+
+**Default** uses each controller's built-in dead zone (10 % for Apple GameController pads, 12 % for raw HID / USB Xbox / Steam Controller pads, 7 % for Switch 1 Pro / Joy-Con HID, and the controller's own calibrated dead zone for Switch 2 pads). Choose a percentage up to 50 % to stop a worn or drifting stick from moving at rest while rescaling the remaining travel to full tilt, or **Off** (`0`) to pass sticks without a host dead zone. Applies to physical controllers only (including Joy-Cons); keyboard, touch and scripted input are unchanged.
+
 ### Switch 2 controllers
 
 **Off** by default. On, the game takes Joy-Con 2 and Pro Controller 2 over Bluetooth: hold the small Sync button on one during the game, until its player lights sweep, to pair it. On the Mac it pairs with this Mac, and after that a press of any of its buttons connects it ([Switch 2 controllers](playing.md#switch-2-controllers-mac)); macOS asks for Bluetooth access the first time, and again after the app is packed again. On iPhone and iPad it is used without pairing, so hold Sync again after each start of the game ([on iPhone and iPad](playing.md#switch-2-controllers-iphone-and-ipad)); iOS asks for Bluetooth access the first time. In an `env.txt`: `DM_SW2=1`.
@@ -241,7 +249,7 @@ Built in the background while playing instead, the stand-ins took an iPhone 17 P
 
 ### Startup shader limit
 
-Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Choosing a limit (such as `6000`) prepares your device's own list (`pso_user.tsv`) first, stops early under OS memory pressure or low memory headroom, and promotes shaders built during play into your device's list for the next launch. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
+Caps how many shaders and pipelines from the prewarm lists are prepared before the first frame behind the **Preparing shaders** screen. Defaults to **No limit** (`0`). Even with **No limit**, live launches prepare your device's own list (`pso_user.tsv`) first, stop early under OS memory pressure or low iOS memory headroom, and promote skipped shaders built during play into your device's list for the next launch. Choosing a lower limit (such as `6000`) adds a fixed row cap on top of that guard. Any custom integer can also be set with `DM_PSO_WARM_MAX=<n>` in `env.txt`.
 
 - **When to change it:** set a limit (for example `6000`) on tighter-memory devices when a large community prewarm list makes startup slow or pushes the app into out-of-memory crashes.
 - **Cost:** lowering the limit shortens startup and uses less upfront memory, at the cost of compiling skipped shaders while playing (stutters until your device's list grows).
@@ -284,7 +292,7 @@ Sets every setting back to the game's tested default; **Play** then forgets your
 
 ## The Mac settings window
 
-A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a Switch-style window before the game starts, sharing its card layout, controls and defaults with the iPhone and iPad launcher. The main page shows the game's icon tile, name, publisher (from `control.nacp`), version and **Play** (`Return`) over the most used settings (**Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode**, **Game rumble**, **LAN play**, **Microphone** when the game uses it), **Cloud saves** and any prewarm controls. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). Choices of two or three short options sit side by side with a sliding thumb; longer choices use a menu, and a setting's explanation is behind an ⓘ button after its name. Every changed setting highlights its row symbol in the accent colour, and sliders and multi-option menus show a **Reset** link. Infrequent settings, LAN peer addresses, active `env.txt` overrides (with **Show in Finder**) and **Reset to Tested Defaults** live in a secondary **Advanced settings** navigation page (`Esc` or ⌘[ returns to the main page) whose row shows how many advanced settings differ from the tested defaults. **Frame-rate counter**, **Rotation** and **Touch feedback** are only on the iPhone and iPad.
+A Mac app ([A Mac app](development.md#a-mac-app)) shows its settings in a Switch-style window before the game starts, sharing its card layout, controls and defaults with the iPhone and iPad launcher. The main page shows the game's icon tile, name, publisher (from `control.nacp`), version and **Play** (`Return`) over the most used settings (**Frame rate**, **Render scale**, **Console mode**, **Game language**, **Display mode**, **Game rumble**, **LAN play**, **Microphone** when the game uses it), **User**, **Cloud saves** and any prewarm controls. **Render scale** shows the picture's size in pixels beside the percentage for the chosen **Console mode**, when the game's profile has it (Breath of the Wild: 1600 × 900 docked, 1280 × 720 handheld at 100 %). Choices of two or three short options sit side by side with a sliding thumb; longer choices use a menu, and a setting's explanation is behind an ⓘ button after its name. Every changed setting highlights its row symbol in the accent colour, and sliders and multi-option menus show a **Reset** link. Infrequent settings, LAN peer addresses, active `env.txt` overrides (with **Show in Finder**) and **Reset to Tested Defaults** live in a secondary **Advanced settings** navigation page (`Esc` or ⌘[ returns to the main page) whose row shows how many advanced settings differ from the tested defaults. **Frame-rate counter**, **Rotation** and **Touch feedback** are only on the iPhone and iPad.
 
 Click **Play** (or press Return) to start the game. ⌘Q or closing the window ends the app without the game; ⌘H hides the window and ⌘M minimizes it. The window opens centred with a fixed width, keeps a margin from the screen's top and bottom edges, refits to the display it moves to, and keeps one fixed height when navigating into **Advanced settings**. The app remembers your choices for that game, and a game started without the window, from a front end or with the window turned off, uses them too ([Saved choices](frontends.md#saved-choices)). A setting fixed by an `env.txt` or by the program that started the app is shown greyed out.
 
@@ -294,13 +302,17 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
 
+### User
+
+On both Mac and iPhone/iPad, **User** picks which local user plays when the game starts (up to 8 users, stored in `<DM_SAVE>.users`). Each user keeps separate account save data (`save/` for User 1, `save_user2/` through `save_user8/` beside it for Users 2–8), separate save backups, and separate cloud sync, while device saves stay console-wide just as on a Switch. **Add User…** registers a new local user with an optional nickname (up to 32 UTF-8 bytes) and **Rename…** updates the active user's nickname (leaving it blank restores `Player` / `Player N`); on the Mac, **Show Save in Finder** opens the active user's save folder. Users added or renamed here are the same Horizon accounts seen by in-game user pickers (`ShowUserSelector` / `ListAllUsers`), so two players can keep separate single-player saves and also join each other in local co-op. Quit the game before switching users. In an `env.txt`: `DM_USER=<1..8>` fixes the preselected user for that launch (and `DM_NICK=<name>` overrides User 1's nickname).
+
 ### Cloud saves folder
 
 **Choose Folder…** in the **Cloud saves** row picks the iCloud Drive folder the game's save is synced through, the one the iPhone app chose in its launcher's **Cloud saves**, or the game's own folder inside it, named after its title ID ([Cloud saves](#cloud-saves)); with a folder chosen, **Change…** opens a menu to pick another folder, show it in Finder, or **Turn Off Cloud Saves**. Off by default. macOS may ask once whether the app may open iCloud Drive; if the game log says `this app may not open iCloud Drive`, allow it in System Settings › Privacy & Security › Files and Folders. In an `env.txt`: `DM_SAVE_SYNC=<folder>`, or `DM_SAVE_SYNC=icloud` for iCloud Drive › nxnative Saves; the window then shows it fixed.
 
 ## Cloud saves
 
-The Mac app and the iPhone app of one game can share a save through iCloud Drive. Choose the same iCloud Drive folder on both: **Cloud saves** › **Choose Folder…** in the Mac settings window, and **Cloud saves** in the iPhone launcher (any folder, for instance one named **nxnative Saves**). Each game keeps one file there, `<title ID>/save.dmsync`, which holds the whole save.
+The Mac app and the iPhone app of one game can share a save through iCloud Drive. Choose the same iCloud Drive folder on both: **Cloud saves** › **Choose Folder…** in the Mac settings window, and **Cloud saves** in the iPhone launcher (any folder, for instance one named **nxnative Saves**). User 1 keeps `<title ID>/save.dmsync` there (holding User 1's account save and any shared device save); Users 2–8 each keep their own `<title ID>/save_user<N>.dmsync` (holding that user's account save), so switching users never overwrites another user's cloud save.
 
 When the game starts, it brings the save from iCloud Drive in if only that one changed since the last sync; a few seconds after the game saves, it sends its save if only this one changed. The iPhone app also sends when it goes to the background, and the Mac app once the game has quit. If you played on both without the save getting across in between, **Play** asks which save to keep: each with its date and size, since the newer one is not always the one with more progress (a new game saved a minute later is newer). The one you don't pick is kept, as below. Without the settings screen (the Mac's `DM_LAUNCHER=0`), the newer save wins.
 
@@ -355,6 +367,8 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Rumble strength | `DM_RUMBLE_GAIN` | `0` to `16` |
 | Rumble cutoff | `DM_RUMBLE_MIN` | `0` to `0.9` |
 | Press a button to join | `DM_PAD_PRESS_TO_JOIN` | `1`, `0` |
+| Controllers in the background (Mac) | `DM_PAD_BACKGROUND` | `1`, `0` |
+| Left / Right stick dead zone | `DM_STICK_DEADZONE_L`, `DM_STICK_DEADZONE_R` | `default` (backend default), `0` (off), or a whole percent `1` to `50` |
 | LAN play | `DM_NETWORK` | `lan`, `off` |
 | Players on this network | `DM_LAN_PEERS` | comma-separated IPv4 addresses on this LAN (`lan` only) |
 | Upscaling | `DM_PRESENT_UPSCALE` | `off`, `metalfx` |

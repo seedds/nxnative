@@ -237,6 +237,13 @@
 - **Fix:** interpret the DFLT block type before decoding with zlib. Require the decoder to consume the whole chunk and produce exactly its declared length within the indexed member size.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0. All 551 compressed chunks from 83 shader members in 15 DLC archives decode. The full split adds 984 shader keys to the 98,315 from the updated game and reports no unreadable files.
 
+### TT Games CC4 layout -11 shader archives are unreadable
+
+- **Symptom:** the shader split reports `unsupported CC4 version 2, layout -11` and leaves out the shaders in those DAT archives.
+- **Cause:** the reader only understood layout -13. Layout -11 uses a 32-bit path hash with multiplier `0x199933` and a full 64-bit member offset. Its compressed shader members use headerless RFPK streams inside the same 12-byte chunk framing as OODL and DFLT.
+- **Fix:** select the hash width, hash algorithm, and offset decoding from the index layout. Read the RFPK commands within the enclosing chunk's input and output lengths, including overlapping backreferences. The reader still decodes only named `.nnx_shaders` members.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) 1.0.2. [Wanneshey reported the format and diagnosed the missing shaders](https://github.com/seedds/nxnative/issues/3595). The Mac development build reproduced the increase from 331 to 24,063 unique stages, with all five DAT archives readable.
+
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
 - **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).
@@ -634,6 +641,13 @@
 - **Cause:** the first program's build packs each of the others from its own profile ([`oe::ExecuteProgram`](services.md#multi-program-applications-oeexecuteprogram)), each in its own build folder, `<NSP folder>/<id>_build`. `--work-dir` named one folder for all of them, so each program's `extract/<version>/RomFS.img` replaced the one before, and the package found Sunshine's image where the launcher's should be. Without `--work-dir` the folders were already apart.
 - **Fix:** `build_folder` in `scripts/build_ipa_from_nsp.py` gives a program packed with the first `<work dir>/programs/<id>_build` under `--work-dir`; the first program, a game of one program and `--program N` alone keep the folder as named. Test: `test_nsp_build_folder.py`.
 - **Found on:** [Super Mario 3D All-Stars](../../dm/games/010049900F546000/README.md#found-on-this-game), 1.1.4, built by NX2Apple 1.2.1 as one IPA.
+
+### A shader capture cannot mount the launcher's RomFS
+
+- **Symptom:** A shader capture stops with `[RED] fs::MountRom(rom0, program index 0): no RomFS of program 0`, followed by a crash before the first frame.
+- **Cause:** The capture boots a child program before the packer writes the final `programs.tsv`. The child loads shared files from the launcher's RomFS. With no table, the host mounts the child's own RomFS at `rom0:` and the files are missing.
+- **Fix:** `build_ipa_from_nsp.py` gives a child program's build-time boots a temporary `DM_PROGRAMS` table with the path to program 0's packed RomFS. The same host lookup serves the capture and the final collection. `test_nsp_multi_program.py` verifies the capture sees the launcher path.
+- **Found on:** [Kingdom Hearts HD 1.5 + 2.5 ReMIX](../../dm/games/010090C022978000/README.md#found-on-this-game), 1.0.0.
 
 ### A dump tool's `.listing` files in the game's folders
 

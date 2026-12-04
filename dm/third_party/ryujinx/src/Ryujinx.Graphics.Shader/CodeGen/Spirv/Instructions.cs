@@ -1921,9 +1921,7 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             SpvInstruction type = context.GetType(varType);
             SpvInstruction Emit(SpvInstruction ptr) => emitU(type, ptr, one, zero, value);
-            OperationResult direct = BoundedAtomic(context, varType, inBounds, () => Emit(elemPointer));
-            return sparse.Metadata == null ? direct : new OperationResult(varType,
-                SparseStorageAccess(context, type, inBounds, sparse, direct.Value, Emit));
+            return BoundedAtomic(context, varType, inBounds, sparse, Emit, elemPointer);
         }
 
         private static OperationResult GenerateAtomicMemoryCas(CodeGenContext context, AstOperation operation)
@@ -1943,19 +1941,26 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
 
             SpvInstruction type = context.GetType(varType);
             SpvInstruction Emit(SpvInstruction ptr) => context.AtomicCompareExchange(type, ptr, one, zero, zero, value1, value0);
-            OperationResult direct = BoundedAtomic(context, varType, inBounds, () => Emit(elemPointer));
-            return sparse.Metadata == null ? direct : new OperationResult(varType,
-                SparseStorageAccess(context, type, inBounds, sparse, direct.Value, Emit));
+            return BoundedAtomic(context, varType, inBounds, sparse, Emit, elemPointer);
         }
 
-        // nxnative: an atomic on a bounded storage buffer (TranslationFlags.MetalStorageBounds) runs only inside the memory the host bound, and outside it gives 0 and leaves
-        // memory alone, as an atomic on an unmapped page of the console's GPU does (its write is dropped). inBounds null: an ordinary atomic
-        private static OperationResult BoundedAtomic(CodeGenContext context, AggregateType varType, SpvInstruction inBounds, Func<SpvInstruction> emit)
+        // nxnative: an atomic on a bounded storage buffer (TranslationFlags.MetalStorageBounds) runs only inside the memory the host bound, and outside it consults the sparse
+        // page table when sized (giving 0 and leaving memory alone for unmapped holes). inBounds null: an ordinary atomic
+        private static OperationResult BoundedAtomic(
+            CodeGenContext context,
+            AggregateType varType,
+            SpvInstruction inBounds,
+            (SpvInstruction Metadata, SpvInstruction Index) sparse,
+            Func<SpvInstruction, SpvInstruction> emit,
+            SpvInstruction elemPointer)
         {
             if (inBounds == null)
             {
-                return new OperationResult(varType, emit());
+                return new OperationResult(varType, emit(elemPointer));
             }
+
+            SpvInstruction type = context.GetType(varType);
+            SpvInstruction zero = varType == AggregateType.S32 ? context.Constant(type, 0) : context.Constant(type, 0u);
 
             SpvInstruction valid = context.Label();
             SpvInstruction invalid = context.Label();
@@ -1963,16 +1968,32 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             context.SelectionMerge(merge, SelectionControlMask.MaskNone);
             context.BranchConditional(inBounds, valid, invalid);
             context.AddLabel(valid);
-            SpvInstruction result = emit();
+            SpvInstruction result = emit(elemPointer);
             context.Branch(merge);
             context.AddLabel(invalid);
+            SpvInstruction fallbackResult = zero;
+            SpvInstruction fallbackFrom = invalid;
+            if (sparse.Metadata != null)
+            {
+                SpvInstruction u64 = context.TypeInt(64, 0);
+                SpvInstruction address = context.FunctionCall(u64, GetSparseStorageLookup(context), sparse.Index, sparse.Metadata);
+                SpvInstruction mapped = context.INotEqual(context.TypeBool(), address, context.Constant(u64, 0UL));
+                SpvInstruction hit = context.Label(), miss = context.Label(), sparseMerge = context.Label();
+                context.SelectionMerge(sparseMerge, SelectionControlMask.MaskNone);
+                context.BranchConditional(mapped, hit, miss);
+                context.AddLabel(hit);
+                SpvInstruction sparseResult = emit(context.ConvertUToPtr(context.TypePointer(StorageClass.PhysicalStorageBuffer, type), address));
+                context.Branch(sparseMerge);
+                context.AddLabel(miss);
+                context.Branch(sparseMerge);
+                context.AddLabel(sparseMerge);
+                fallbackResult = context.Phi(type, sparseResult, hit, zero, miss);
+                fallbackFrom = sparseMerge;
+            }
             context.Branch(merge);
             context.AddLabel(merge);
 
-            SpvInstruction type = context.GetType(varType);
-            SpvInstruction zero = varType == AggregateType.S32 ? context.Constant(type, 0) : context.Constant(type, 0u);
-
-            return new OperationResult(varType, context.Phi(type, result, valid, zero, invalid));
+            return new OperationResult(varType, context.Phi(type, result, valid, fallbackResult, fallbackFrom));
         }
 
         // nxnative: a storage buffer whose address the shader takes from a game uniform slot or the push constants has no size (TranslationFlags.MetalStorageBounds). On the
@@ -2038,22 +2059,43 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             return true;
         }
 
-        // Access another 4 KiB page only when the ordinary buffer could not reach the word. The table has zero entries for holes.
-        internal static SpvInstruction GenerateSparseStorageLookup(CodeGenContext context)
+        private static SpvInstruction GetSparseStorageLookup(CodeGenContext context)
         {
-            SpvInstruction u32 = context.TypeU32(), u64 = context.TypeInt(64, 0), boolean = context.TypeBool();
-            SpvInstruction uvec4 = context.TypeVector(u32, 4), zero64 = context.Constant(u64, 0UL);
-            SpvInstruction function = context.Function(u64, FunctionControlMask.Inline, context.TypeFunction(u64, false, boolean, u32, uvec4));
-            context.Name(function, "dmsh_sparse_storage_address");
-            context.AddFunction(function);
-            SpvInstruction inBounds = context.FunctionParameter(boolean), index = context.FunctionParameter(u32), metadata = context.FunctionParameter(uvec4);
-            context.AddLabel(context.Label());
+            if (context.SparseStorageLookup == null)
+            {
+                SpvInstruction u32 = context.TypeU32(), u64 = context.TypeInt(64, 0), uvec4 = context.TypeVector(u32, 4);
+                context.SparseStorageLookup = context.Function(u64, FunctionControlMask.MaskNone, context.TypeFunction(u64, false, u32, uvec4));
+                context.Name(context.SparseStorageLookup, "dmsh_sparse_storage_address");
+            }
+            return context.SparseStorageLookup;
+        }
+
+        private static SpvInstruction GetSparseStorageLoad(CodeGenContext context)
+        {
+            if (context.SparseStorageLoad == null)
+            {
+                SpvInstruction u32 = context.TypeU32(), boolean = context.TypeBool(), uvec4 = context.TypeVector(u32, 4);
+                context.SparseStorageLoad = context.Function(u32, FunctionControlMask.MaskNone, context.TypeFunction(u32, false, boolean, u32, uvec4, u32));
+                context.Name(context.SparseStorageLoad, "dmsh_sparse_storage_load");
+            }
+            return context.SparseStorageLoad;
+        }
+
+        private static SpvInstruction GetSparseStorageStore(CodeGenContext context)
+        {
+            if (context.SparseStorageStore == null)
+            {
+                SpvInstruction u32 = context.TypeU32(), uvec4 = context.TypeVector(u32, 4), voidType = context.TypeVoid();
+                context.SparseStorageStore = context.Function(voidType, FunctionControlMask.MaskNone, context.TypeFunction(voidType, false, u32, uvec4, u32));
+                context.Name(context.SparseStorageStore, "dmsh_sparse_storage_store");
+            }
+            return context.SparseStorageStore;
+        }
+
+        private static (SpvInstruction Page, SpvInstruction ByteOffset) EmitSparsePageLookup(CodeGenContext context, SpvInstruction index, SpvInstruction metadata)
+        {
+            SpvInstruction u32 = context.TypeU32(), u64 = context.TypeInt(64, 0);
             SpvInstruction Field(int field) => context.CompositeExtract(u32, metadata, (SpvLiteralInteger)field);
-            SpvInstruction eligible = context.LogicalAnd(boolean, context.LogicalNot(boolean, inBounds), context.ULessThan(boolean, index, Field(3)));
-            SpvInstruction lookup = context.Label(), miss = context.Label();
-            context.SelectionMerge(miss, SelectionControlMask.MaskNone);
-            context.BranchConditional(eligible, lookup, miss);
-            context.AddLabel(lookup);
             SpvInstruction word = context.IAdd(u32, index, Field(2));
             SpvInstruction table = context.Bitcast(u64, context.CompositeConstruct(context.TypeVector(u32, 2), Field(0), Field(1)));
             SpvInstruction pageIndex = context.ShiftRightLogical(u32, word, context.Constant(u32, 10u));
@@ -2062,34 +2104,90 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
             SpvInstruction page = context.Load(u64, pagePointer, MemoryAccessMask.Aligned);
             page.AddOperand((SpvLiteralInteger)8);
             SpvInstruction byteOffset = context.ShiftLeftLogical(u32, context.BitwiseAnd(u32, word, context.Constant(u32, 1023u)), context.Constant(u32, 2u));
-            context.ReturnValue(context.Select(u64, context.INotEqual(boolean, page, zero64), context.IAdd(u64, page, context.UConvert(u64, byteOffset)), zero64));
-            context.AddLabel(miss);
-            context.ReturnValue(zero64);
-            context.FunctionEnd();
-            return function;
+            return (page, byteOffset);
         }
 
-        private static SpvInstruction SparseStorageAccess(CodeGenContext context, SpvInstruction type, SpvInstruction inBounds,
-            (SpvInstruction Metadata, SpvInstruction Index) sparse, SpvInstruction direct, Func<SpvInstruction, SpvInstruction> access)
+        // Access another 4 KiB page only when the ordinary buffer could not reach the word. The table has zero entries for holes.
+        // Keeping the fallback load/store inside dedicated helpers avoids emitting thousands of chained CFG diamonds in main0,
+        // which triggers a severe LICMPass / MemorySSAUpdater compile-time blowup in Apple's Metal frontend (issue #3661).
+        internal static void EmitSparseStorageHelpers(CodeGenContext context)
         {
-            if (sparse.Metadata == null)
+            if (context.SparseStorageLookup == null && context.SparseStorageLoad == null && context.SparseStorageStore == null)
             {
-                return direct;
+                return;
             }
 
-            SpvInstruction u64 = context.TypeInt(64, 0);
-            SpvInstruction address = context.FunctionCall(u64, context.SparseStorageLookup, inBounds, sparse.Index, sparse.Metadata);
-            SpvInstruction hit = context.Label(), miss = context.Label(), merge = context.Label();
-            SpvInstruction mapped = context.INotEqual(context.TypeBool(), address, context.Constant(u64, 0UL));
-            context.SelectionMerge(merge, SelectionControlMask.MaskNone);
-            context.BranchConditional(mapped, hit, miss);
-            context.AddLabel(hit);
-            SpvInstruction result = access(context.ConvertUToPtr(context.TypePointer(StorageClass.PhysicalStorageBuffer, type), address));
-            context.Branch(merge);
-            context.AddLabel(miss);
-            context.Branch(merge);
-            context.AddLabel(merge);
-            return direct == null ? null : context.Phi(type, result, hit, direct, miss);
+            SpvInstruction u32 = context.TypeU32(), u64 = context.TypeInt(64, 0), boolean = context.TypeBool();
+            SpvInstruction uvec4 = context.TypeVector(u32, 4), zero64 = context.Constant(u64, 0UL);
+
+            if (context.SparseStorageLookup != null)
+            {
+                context.AddFunction(context.SparseStorageLookup);
+                SpvInstruction index = context.FunctionParameter(u32), metadata = context.FunctionParameter(uvec4);
+                context.AddLabel(context.Label());
+                SpvInstruction eligible = context.ULessThan(boolean, index, context.CompositeExtract(u32, metadata, (SpvLiteralInteger)3));
+                SpvInstruction lookup = context.Label(), miss = context.Label();
+                context.SelectionMerge(miss, SelectionControlMask.MaskNone);
+                context.BranchConditional(eligible, lookup, miss);
+                context.AddLabel(lookup);
+                (SpvInstruction page, SpvInstruction byteOffset) = EmitSparsePageLookup(context, index, metadata);
+                context.ReturnValue(context.Select(u64, context.INotEqual(boolean, page, zero64), context.IAdd(u64, page, context.UConvert(u64, byteOffset)), zero64));
+                context.AddLabel(miss);
+                context.ReturnValue(zero64);
+                context.FunctionEnd();
+            }
+
+            if (context.SparseStorageLoad != null)
+            {
+                context.AddFunction(context.SparseStorageLoad);
+                SpvInstruction inBounds = context.FunctionParameter(boolean), index = context.FunctionParameter(u32), metadata = context.FunctionParameter(uvec4), direct = context.FunctionParameter(u32);
+                context.AddLabel(context.Label());
+                SpvInstruction eligible = context.LogicalAnd(boolean, context.LogicalNot(boolean, inBounds), context.ULessThan(boolean, index, context.CompositeExtract(u32, metadata, (SpvLiteralInteger)3)));
+                SpvInstruction lookup = context.Label(), hit = context.Label(), innerMerge = context.Label(), outerMerge = context.Label();
+                context.SelectionMerge(outerMerge, SelectionControlMask.MaskNone);
+                context.BranchConditional(eligible, lookup, outerMerge);
+                context.AddLabel(lookup);
+                (SpvInstruction page, SpvInstruction byteOffset) = EmitSparsePageLookup(context, index, metadata);
+                SpvInstruction mapped = context.INotEqual(boolean, page, zero64);
+                context.SelectionMerge(innerMerge, SelectionControlMask.MaskNone);
+                context.BranchConditional(mapped, hit, innerMerge);
+                context.AddLabel(hit);
+                SpvInstruction ptr = context.ConvertUToPtr(context.TypePointer(StorageClass.PhysicalStorageBuffer, u32), context.IAdd(u64, page, context.UConvert(u64, byteOffset)));
+                SpvInstruction loaded = context.Load(u32, ptr, MemoryAccessMask.Aligned);
+                loaded.AddOperand((SpvLiteralInteger)4);
+                context.ReturnValue(loaded);
+                context.AddLabel(innerMerge);
+                context.Branch(outerMerge);
+                context.AddLabel(outerMerge);
+                context.ReturnValue(direct);
+                context.FunctionEnd();
+            }
+
+            if (context.SparseStorageStore != null)
+            {
+                context.AddFunction(context.SparseStorageStore);
+                SpvInstruction index = context.FunctionParameter(u32), metadata = context.FunctionParameter(uvec4), value = context.FunctionParameter(u32);
+                context.AddLabel(context.Label());
+                SpvInstruction eligible = context.ULessThan(boolean, index, context.CompositeExtract(u32, metadata, (SpvLiteralInteger)3));
+                SpvInstruction lookup = context.Label(), hit = context.Label(), innerMerge = context.Label(), outerMerge = context.Label();
+                context.SelectionMerge(outerMerge, SelectionControlMask.MaskNone);
+                context.BranchConditional(eligible, lookup, outerMerge);
+                context.AddLabel(lookup);
+                (SpvInstruction page, SpvInstruction byteOffset) = EmitSparsePageLookup(context, index, metadata);
+                SpvInstruction mapped = context.INotEqual(boolean, page, zero64);
+                context.SelectionMerge(innerMerge, SelectionControlMask.MaskNone);
+                context.BranchConditional(mapped, hit, innerMerge);
+                context.AddLabel(hit);
+                SpvInstruction ptr = context.ConvertUToPtr(context.TypePointer(StorageClass.PhysicalStorageBuffer, u32), context.IAdd(u64, page, context.UConvert(u64, byteOffset)));
+                SpvInstruction store = context.Store(ptr, value, MemoryAccessMask.Aligned);
+                store.AddOperand((SpvLiteralInteger)4);
+                context.Branch(innerMerge);
+                context.AddLabel(innerMerge);
+                context.Branch(outerMerge);
+                context.AddLabel(outerMerge);
+                context.Return();
+                context.FunctionEnd();
+            }
         }
 
         private static OperationResult GenerateLoadOrStore(CodeGenContext context, AstOperation operation, bool isStore)
@@ -2112,19 +2210,29 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                     SpvInstruction value = context.Get(boundedType, operation.GetSource(operation.SourcesCount - 1));
                     SpvInstruction valid = context.Label();
                     SpvInstruction merge = context.Label();
-                    context.SelectionMerge(merge, SelectionControlMask.MaskNone);
-                    context.BranchConditional(inBounds, valid, merge);
-                    context.AddLabel(valid);
-                    context.Store(boundedPointer, value);
-                    context.Branch(merge);
-                    context.AddLabel(merge);
-
-                    SparseStorageAccess(context, boundedSpvType, inBounds, sparse, null, ptr =>
+                    if (sparse.Metadata != null)
                     {
-                        SpvInstruction store = context.Store(ptr, value, MemoryAccessMask.Aligned);
-                        store.AddOperand((SpvLiteralInteger)4);
-                        return null;
-                    });
+                        SpvInstruction fallback = context.Label();
+                        context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+                        context.BranchConditional(inBounds, valid, fallback);
+                        context.AddLabel(valid);
+                        context.Store(boundedPointer, value);
+                        context.Branch(merge);
+                        context.AddLabel(fallback);
+                        SpvInstruction bits = boundedType == AggregateType.U32 ? value : context.Bitcast(context.TypeU32(), value);
+                        context.FunctionCall(context.TypeVoid(), GetSparseStorageStore(context), sparse.Index, sparse.Metadata, bits);
+                        context.Branch(merge);
+                        context.AddLabel(merge);
+                    }
+                    else
+                    {
+                        context.SelectionMerge(merge, SelectionControlMask.MaskNone);
+                        context.BranchConditional(inBounds, valid, merge);
+                        context.AddLabel(valid);
+                        context.Store(boundedPointer, value);
+                        context.Branch(merge);
+                        context.AddLabel(merge);
+                    }
 
                     return OperationResult.Invalid;
                 }
@@ -2137,13 +2245,13 @@ namespace Ryujinx.Graphics.Shader.CodeGen.Spirv
                 };
 
                 SpvInstruction direct = context.Select(boundedSpvType, inBounds, context.Load(boundedSpvType, boundedPointer), boundedZero);
-                SpvInstruction result = SparseStorageAccess(context, boundedSpvType, inBounds, sparse, direct, ptr =>
+                if (sparse.Metadata != null)
                 {
-                    SpvInstruction load = context.Load(boundedSpvType, ptr, MemoryAccessMask.Aligned);
-                    load.AddOperand((SpvLiteralInteger)4);
-                    return load;
-                });
-                return new OperationResult(boundedType, result);
+                    SpvInstruction directBits = boundedType == AggregateType.U32 ? direct : context.Bitcast(context.TypeU32(), direct);
+                    SpvInstruction loadedBits = context.FunctionCall(context.TypeU32(), GetSparseStorageLoad(context), inBounds, sparse.Index, sparse.Metadata, directBits);
+                    direct = boundedType == AggregateType.U32 ? loadedBits : context.Bitcast(boundedSpvType, loadedBits);
+                }
+                return new OperationResult(boundedType, direct);
             }
 
             SpvInstruction pointer = GetStoragePointer(context, operation, out AggregateType varType);

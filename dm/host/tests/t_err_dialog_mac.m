@@ -48,6 +48,7 @@ static void *modal_worker(void *arg) {
         [NSApp stop:nil];
         NSEvent *wake = [NSEvent otherEventWithType:NSEventTypeApplicationDefined location:NSZeroPoint modifierFlags:0
                                           timestamp:0 windowNumber:0 context:nil subtype:0 data1:0 data2:0];
+        if (!wake) { fputs("t_err_dialog_mac: cannot create the wake event\n", stderr); exit(1); }
         [NSApp postEvent:wake atStart:YES];
     });
     return NULL;
@@ -72,10 +73,16 @@ int main(void) {
         NSAlert *b = err_dialog_alert(NULL, "\xC3\x28", @"Game");
         CHECK([b.messageText isEqualToString:@""] && [b.informativeText isEqualToString:@""], "missing title and invalid UTF-8 show as empty");
 
-        // Floating game window (mirrors DM_WINDOW_TOP=1) to verify the alert stays above it.
+        // Floating game window (mirrors DM_WINDOW_TOP=1) to verify Space collection behavior and alert layering above it.
         NSWindow *win = [[NSWindow alloc] initWithContentRect:NSMakeRect(-10000, -10000, 320, 180)
-                                                    styleMask:NSWindowStyleMaskTitled backing:NSBackingStoreBuffered defer:NO];
+                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
+                                                      backing:NSBackingStoreBuffered defer:NO];
+        win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
         win.level = NSFloatingWindowLevel;
+        CHECK((win.collectionBehavior & NSWindowCollectionBehaviorCanJoinAllSpaces) != 0 &&
+              (win.collectionBehavior & NSWindowCollectionBehaviorFullScreenAuxiliary) != 0 &&
+              (win.collectionBehavior & NSWindowCollectionBehaviorFullScreenPrimary) == 0,
+              "floating game window joins all Spaces as fullscreen auxiliary without FullScreenPrimary");
         front_mac_input in;
         front_mac_input_init(&in, 1, 1, 0);
 

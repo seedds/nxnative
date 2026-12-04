@@ -1,9 +1,9 @@
 // Mac input focus routing policy (front_mac.m, GitHub issue #3206).
 // Keyboard and mouse input reach the game only while the game window is key, not minimized, and not behind an in-app modal dialog.
 // Controllers follow the same rule by default (GitHub issue #128: release everything on focus loss so nothing stays pressed).
-// With DM_PAD_BACKGROUND=1, controllers stay active and GameController monitors background events when the window loses key focus
-// (so button-up events continue to arrive while another app is active), while minimizing or opening an in-app modal dialog still
-// releases controllers immediately and stops background GameController monitoring.
+// With DM_PAD_BACKGROUND=1, controllers stay active, GameController monitors background events when the window loses key focus
+// (so button-up events continue to arrive while another app is active), and guest focus stays InFocus by default unless DM_FOCUS_KEEP=0,
+// while minimizing or opening an in-app modal dialog still releases controllers immediately and stops background GameController monitoring.
 #pragma once
 #include <stdlib.h>
 
@@ -26,6 +26,11 @@ typedef struct {
 
 static inline int front_mac_pad_background(const char *env) {
     return env && atoi(env) != 0;
+}
+
+static inline int front_mac_keep_focus(const char *setting, const char *keys, const char *ctl, int pad_bg) {
+    if (setting) return atoi(setting) != 0;
+    return (keys && *keys) || (ctl && *ctl) || pad_bg != 0;
 }
 
 static inline void front_mac_input_init(front_mac_input *s, int pad_bg, int key, int miniaturized) {

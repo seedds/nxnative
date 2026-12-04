@@ -139,6 +139,7 @@ dm/tools/nx_extract_bin/*	*:*	fallback: the extractor binary, when its sources a
 dm/mac/launcher.c	*:*	Mac app resource discovery and host launch
 dm/mac/Launcher.swift	*:*	the Mac settings window, linked into every Mac app
 dm/mac/pack_app.py	*:*	Mac app packaging: every game's bundled resources
+dm/host/input_map.h	present:*	Mac front end keyboard and controller button map
 dm/gfx/tools/cpk.py	shader:stage:*	CRI archive input to shader scanning
 dm/gfx/tools/vbf.py	shader:stage:*	Virtuos archive input to shader scanning
 dm/gfx/tools/kit.py	shader:stage:*	KIT archive input to shader scanning
@@ -151,6 +152,7 @@ dm/gfx/tools/mvgl.py	shader:stage:*	MVGL archive input to NVN shader scanning
 dm/gfx/tools/smash_arc.py	*:*	Smash archive input to shader and NRO scanning
 dm/gfx/tools/uepak.py	shader:stage:*	Unreal archive input to shader scanning
 dm/host/romfs_image.h	hle:*fs*	RomFS image index validation shared by mounts and iOS startup
+dm/host/programs_tsv.h	hle:*fs*	multi-program table reader shared by cross-program MountRom and sibling NVN shader libraries
 dm/host/romfs_identity.h	*:*	RomFS identity checks at iOS startup for every game's separate deployment
 dm/host/hle_fs.c	hle:*fs*	filesystem mounts, paths and file operations
 dm/host/hle_audio.c:(notify_release|event_notify)	hle:*AudioOutE*	guest AudioOut buffer-release notifications; the host renderer uses rel_sem
@@ -191,6 +193,7 @@ dm/host/dm_input.h	hle:*hid*	the shared input interface
 dm/host/motion_apple.h	hle:*SixAxisSensor*	controller motion supplied by GameController
 dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from GameController
 dm/host/pad_hid_mac.h	hle:*hid*	raw HID gamepads on the Mac: discovery, reports, players
+dm/host/pad_steam.h	hle:*hid*	Valve's Steam Controller: its reports and commands over USB, its receiver and Bluetooth LE
 dm/host/motion_fusion.h	hle:*SixAxisSensor*	six-axis motion mapping and orientation
 dm/host/motion_pro.h	hle:*SixAxisSensor*	passive Switch Pro, DualShock 4 and 8BitDo Ultimate 2 Wireless IMU decoders
 dm/host/motion_pro_mac.h	hle:*SixAxisSensor*	Mac Switch Pro, DualShock 4 and 8BitDo Ultimate 2 Wireless raw motion transport and routing

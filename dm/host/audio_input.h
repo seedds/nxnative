@@ -13,6 +13,7 @@ enum { DM_AUDIO_INPUT_CLOSED = 0, DM_AUDIO_INPUT_STOPPED = 1, DM_AUDIO_INPUT_STA
 
 // Platform hooks. The iOS host intentionally keeps the existing no-input behavior.
 #if TARGET_OS_OSX
+void dm_audio_input_platform_listen(void);     // Starts observing host input device changes without prompting or opening capture.
 int dm_audio_input_platform_device_available(void); // Checks hardware and granted permission without prompting.
 int dm_audio_input_platform_prepare(void);     // Prepares capture only when launcher permission is granted; never prompts.
 int dm_audio_input_platform_start(void);
@@ -21,6 +22,7 @@ int dm_audio_input_platform_failed(void);
 int dm_audio_input_platform_route_changed(void);
 void dm_audio_input_platform_info(char name[0x100], char uid[0x100], double *sample_rate, int *channels);
 #else
+static inline void dm_audio_input_platform_listen(void) { }
 static inline int dm_audio_input_platform_device_available(void) { return 0; }
 static inline int dm_audio_input_platform_prepare(void) { return -1; }
 static inline int dm_audio_input_platform_start(void) { return -1; }
@@ -56,5 +58,7 @@ void dm_audio_input_set_notify(dm_audio_input_stream *stream, dm_audio_input_not
 // Conversion and fan-out use preallocated queues and do not take locks.
 void dm_audio_input_process(const float *const *channels, int channel_count, uint32_t frames, double sample_rate);
 void dm_audio_input_route_changed(void);
+void dm_audio_input_watch(void);
+void dm_audio_input_device_changed(void);
 
 #endif

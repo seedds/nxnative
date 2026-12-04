@@ -372,6 +372,48 @@ class Matching(unittest.TestCase):
         for bad in (dict(stub, reviewed=[]), dict(stub, size=8), {k: v for k, v in stub.items() if k != 'reviewed'}, dict(stub, find=None)):
             with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], messages.append)
 
+    def test_anchored_cut_finds_the_one_caller_and_marks_alias_only(self):
+        # An import-anchored MATCH_CUTS rule locates the sole caller of an import, runs find(fn),
+        # validates the returned cuts fail-closed, verifies original bytes, and propagates alias_only.
+        def find_mov(fn):
+            self.assertEqual(fn.calls, [12])
+            return [(8, 'e00317aa', 'e0124091', 'anchored cut')]
+
+        rule = dict(name='anchored', calls='allocate_region', find=find_mov, alias_only=True)
+        img = imported('allocate_region')
+        alias, messages = set(), []
+        cuts = resolve(img, 0x2000, [rule], messages.append, alias_only=alias)
+        self.assertEqual(cuts, [(0x108, 'e00317aa', 'e0124091', 'anchored cut [function match]')])
+        self.assertEqual(alias, {0x108})
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+
+        # Missing import, ambiguous callers, finder refusal, wrong original bytes, and invalid finder cuts all fail closed.
+        def refuse(fn): raise MatchError('pattern mismatch')
+        for bad_rule, target_img, why in (
+            (rule, imported('other_import'), '0 functions call'),
+            (rule, two_callers('allocate_region'), '2 functions call'),
+            (dict(rule, find=refuse), img, 'pattern mismatch'),
+            (dict(rule, find=lambda fn: [(8, '00000000', 'e0124091', 'wrong')]), img, 'original bytes differ'),
+            (dict(rule, find=lambda fn: []), img, 'no cuts'),
+            (dict(rule, find=lambda fn: [(0x200, 'e00317aa', 'e0124091', 'oob')]), img, 'invalid function-relative cut'),
+            (dict(rule, find=lambda fn: [(8, 'e00317aa', struct.pack('<I', B(0, 0x1000)).hex(), 'far')]), img, 'PC-relative'),
+        ):
+            alias, messages = set(), []
+            self.assertEqual(resolve(target_img, 0x2000, [bad_rule], messages.append, alias_only=alias), [])
+            self.assertEqual(alias, set())
+            self.assertTrue(messages[0].startswith('[RED] function patch'), messages)
+            self.assertIn(why, messages[0])
+
+        for bad in (
+            dict(name='', calls='allocate_region', find=find_mov),
+            dict(name='anchored', calls='', find=find_mov),
+            dict(name='anchored', calls='allocate_region', find=None),
+            dict(name='anchored', calls='allocate_region', find=find_mov, size=28),
+            dict(name='anchored', calls='allocate_region', find=find_mov, cuts=[]),
+            dict(name='multi', functions=[dict(calls='allocate_region', find=find_mov), dict(size=8, fingerprints=['0' * 64], cuts=[(0, '1f2003d5', '1f2003d5', 'nop')])]),
+        ):
+            with self.assertRaises(ValueError): validate(bad)
+
     def test_function_view_reads_registers_and_branches(self):
         from nso_match import Function
         img = image({0x100: [0xaa1003e0, 0x1e300a31, 0x54000040, NOP, RET]})   # mov x0,x16; fmul s17,s17,s16; b.eq +8
@@ -777,6 +819,28 @@ class Patches(unittest.TestCase):
         self.assertTrue(said[0].startswith('[RED] main: no function patch') and '13.0.5 (abababab…) has 11 cuts' in said[0], said[0])
         self.assertTrue(said[1].startswith('[RED] sdk: function patches not applied') and "'region' (function 1 of 4" in said[1], said[1])
         self.assertEqual(said[2], "sdk: function patches applied: 'node area'")
+
+
+    def test_image_anchored_stub_rule(self):
+        # Image-anchored rules locate functions without .eh_frame FDEs, fail closed on bad bounds or MatchError, and reject malformed specs.
+        from nso_match import locate_stub, locate_stubs
+        img = image({0x100: [MOV, RET]})
+        rule = dict(name='no-fde', anchor='by reflection', locate=lambda m: (0x300, {'off': 4}), stub=lambda ctx: None, reviewed=[{'off': 4}])
+        messages = []
+        self.assertEqual(locate_stub(img, 0x2000, [rule], messages.append), (rule, 0x300, {}, {'off': 4}))
+        self.assertIn('(by reflection)', messages[0])
+        self.assertEqual(locate_stubs(img, 0x2000, [rule], lambda _: None), [(rule, 0x300, {}, {'off': 4})])
+        for bad_loc, why in (
+            (lambda m: (_ for _ in ()).throw(MatchError('missing class')), 'missing class'),
+            (lambda m: 0x300, 'must return'),
+            (lambda m: (0x302, {}), 'outside text'),
+            (lambda m: (0x2000, {}), 'outside text'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [dict(rule, locate=bad_loc)], messages.append))
+            self.assertIn(why, messages[0]); self.assertTrue(messages[0].startswith('[RED] '), messages)
+        for bad in (dict(rule, reviewed=[]), dict(rule, locate=None), dict(rule, anchor=''), {k: v for k, v in rule.items() if k != 'reviewed'}):
+            with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], lambda _: None)
 
 
 if __name__ == '__main__': unittest.main()

@@ -57,6 +57,21 @@ int main(void) {
     CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 60, 60, 0) == 0, "no 120 Hz link (144 Hz or DM_PRESENT_LINK set) -> switches to fixed-rate mode");
     CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 0, 60, 1) == 0, "zero request -> not kept");
 
+    // DM_WINDOW_TOP parsing and startup DM_FULLSCREEN suppression
+    CHECK(front_mac_window_top(NULL) == 0, "DM_WINDOW_TOP unset -> off");
+    CHECK(front_mac_window_top("") == 0, "DM_WINDOW_TOP empty -> off");
+    CHECK(front_mac_window_top("0") == 0, "DM_WINDOW_TOP=0 -> off");
+    CHECK(front_mac_window_top("bogus") == 0, "DM_WINDOW_TOP non-numeric -> off");
+    CHECK(front_mac_window_top("1") == 1, "DM_WINDOW_TOP=1 -> on");
+    CHECK(front_mac_window_top("2") == 1, "DM_WINDOW_TOP nonzero -> on");
+
+    CHECK(front_mac_want_fullscreen(NULL, 0) == 0, "DM_FULLSCREEN unset -> window");
+    CHECK(front_mac_want_fullscreen("0", 0) == 0, "DM_FULLSCREEN=0 -> window");
+    CHECK(front_mac_want_fullscreen("1", 0) == 1, "DM_FULLSCREEN=1 without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("yes", 0) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
+    CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
+
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

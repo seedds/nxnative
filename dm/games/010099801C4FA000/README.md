@@ -5,7 +5,7 @@ Update 1.3.0 (v131072), Western/Global release. One game of two programs, packed
 | Program | What it is | Here |
 |---|---|---|
 | 0, the launcher (this profile) | Master Collection launcher (Game Selection, Master Book, Screenplay Book, Options): Unity 6000.1.2f1 IL2CPP, FMOD, `subsdk0` (`NintendoSDK_movie`) on NVN, SDK 19.3.11 | runs (60 fps) |
-| 1, [Peace Walker HD Edition](../010099801C4FA001/README.md) | Konami's ported PSP/HD Edition engine on NVN, `subsdk0` (`NintendoSDK_movie`), explicit CPU / manual `nn::audio` AudioRenderer, SDK 19.3.11 | runs (30 fps) |
+| 1, [Peace Walker HD Edition](../010099801C4FA001/README.md) | Konami's ported PSP/HD Edition engine on NVN, `subsdk0` (`NintendoSDK_movie`), explicit CPU / manual `nn::audio` AudioRenderer, SDK 19.3.11 | runs (60 fps gameplay) |
 
 Tested on the Mac: disclaimers, title screen, main menu, Language Selection, and launching Program 1 through `oe::ExecuteProgram(1, 74 bytes)` (60.0 fps, 0 `[RED]` lines, 0 audio underruns in steady-state `DM_AUDIO=1` callbacks). The iPhone path compiles and packs; it has not run on a device.
 
@@ -24,11 +24,11 @@ Tested on the Mac: disclaimers, title screen, main menu, Language Selection, and
 | `depth_mode zero` | [`game.tsv`](game.tsv) | calls `nvnDeviceSetDepthMode` with near = 0 |
 | `programs 1=010099801C4FA001` | [`game.tsv`](game.tsv) | packs Program 1 with the launcher |
 
-No rewriter patch for Program 0. Program 1 imports the shared function-matched synchronization stub ([010099801C4FA001/patches.py](../010099801C4FA001/patches.py)). See [0100C6F01C4F8000](../0100C6F01C4F8000/README.md) for the Japanese release.
+Program 1 shares the [function-matched timing and synchronization patches](../010099801C4FA001/patches.py) with the [Japanese release](../0100C6F01C4F8000/README.md).
 
 ## Mac input
 
-With `DM_CTL`: wait ~22 s past the two disclaimer screens, then `A` on the title artwork → main menu (`Game Selection` highlighted) → `A` → Language Selection (`English` highlighted) → `A` launches Program 1.
+With `DM_CTL`, wait about 22 s for the title artwork. Press `A` to open the main menu, then confirm Game Selection, English, and Start Game to launch Program 1.
 
 ## Open
 

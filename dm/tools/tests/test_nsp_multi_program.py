@@ -192,7 +192,7 @@ class EndToEndBuildOrder(unittest.TestCase):
         os.environ.pop('DM_GAMES_DIR', None)
         os.environ.pop('DM_GAMES_FIRST', None)
 
-    def run_provisional_collection(self, platform: str):
+    def run_provisional_collection(self, platform: str, *, capture=False):
         events = []
         fam = {'base': self.nsps / 'base.nsp', 'base_version': 0, 'updates': [], 'dlc': []}
         profile_root = self.nsps / f'{APP:016X}_build' / 'profile'
@@ -249,6 +249,12 @@ class EndToEndBuildOrder(unittest.TestCase):
             (sh / 'vk/k.metallib').write_bytes(b'lib')
             return sh
 
+        def fake_capture(repo, game, patched, work, env, logs, g, api):
+            programs = env.get('DM_PROGRAMS')
+            rows = Path(programs).read_text().splitlines() if programs else []
+            events.append(('capture', g.id, rows))
+            return game / 'vk_capture'
+
         args = nsp.parse_args([str(self.nsps), '-k', str(self.keys), '--platform', platform, '--no-heap-check', '--app-name', 'ACA Vol.9'])
         said = []
         with contextlib.ExitStack() as stack:
@@ -263,9 +269,9 @@ class EndToEndBuildOrder(unittest.TestCase):
                 ('check_prereqs', {}), ('find_nx_extract', {'return_value': Path('/bin/true')}),
                 ('extract', {'side_effect': fake_extract}), ('extract_html', {}), ('check_formats', {}),
                 ('check_versions_aarch64', {}), ('free_gb', {'return_value': 100}),
-                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (False, '')}}),
+                ('build_sources', {'return_value': {'graphics': ('vulkan', 'test'), 'vk_capture': (capture, '')}}),
                 ('rewrite', {'side_effect': fake_rewrite}), ('chain_header', {}), ('uses_jit', {'return_value': False}),
-                ('build_vk_shaders', {'side_effect': fake_vk_shaders}),
+                ('build_vk_shaders', {'side_effect': fake_vk_shaders}), ('capture_shaders', {'side_effect': fake_capture}),
                 ('discover_sibling_programs', {'side_effect': fake_discover}),
                 ('mac_host', {'side_effect': fake_mac_host}), ('mac_app', {'side_effect': fake_mac_app}),
                 ('run', {'side_effect': fake_build_ipa}), ('say', {'side_effect': said.append}),
@@ -312,6 +318,17 @@ class EndToEndBuildOrder(unittest.TestCase):
         self.assertIn(str(profile_root), ipa_event[3].split(os.pathsep))
         rows = [ln for ln in Path(ipa_event[2]).read_text().splitlines() if not ln.startswith('#')]
         self.assertEqual([r.split('\t')[:2] for r in rows], [['0', f'{APP:016X}'], ['6', f'{APP + 6:016X}']])
+
+    def test_child_shader_capture_can_mount_program_zero_romfs(self):
+        with mock.patch.dict(os.environ):
+            os.environ.pop('DM_PROGRAMS', None)
+            events, _, _ = self.run_provisional_collection('mac', capture=True)
+        root_romfs = self.nsps / f'{APP:016X}_build/extract/v0/RomFS'
+        captures = [event for event in events if event[0] == 'capture']
+        self.assertEqual(captures, [
+            ('capture', f'{APP:016X}', []),
+            ('capture', f'{APP + 6:016X}', [f'0\tDM_ROMFS={root_romfs}']),
+        ])
 
 
 class PackAppProgramsTsv(unittest.TestCase):

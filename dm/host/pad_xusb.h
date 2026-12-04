@@ -51,8 +51,8 @@ static int pad_xusb_decode(pad_xusb *x, const uint8_t *r, size_t n) {
     if (r[4] >= XUSB_TRIGGER_PRESS) m |= DM_BTN_ZL;
     if (r[5] >= XUSB_TRIGGER_PRESS) m |= DM_BTN_ZR;
     int32_t s[4];
-    pad_hid_stick(pad_xusb_axis(r + 6), pad_xusb_axis(r + 8), &s[0], &s[1]);
-    pad_hid_stick(pad_xusb_axis(r + 10), pad_xusb_axis(r + 12), &s[2], &s[3]);
+    pad_hid_stick_dz(pad_xusb_axis(r + 6), pad_xusb_axis(r + 8), stick_deadzone_for(0, PAD_HID_DEAD), &s[0], &s[1]);
+    pad_hid_stick_dz(pad_xusb_axis(r + 10), pad_xusb_axis(r + 12), stick_deadzone_for(1, PAD_HID_DEAD), &s[2], &s[3]);
     int changed = !x->heard || m != x->buttons || memcmp(s, x->s, sizeof s);
     x->buttons = m; memcpy(x->s, s, sizeof s); x->heard = 1;
     return changed;

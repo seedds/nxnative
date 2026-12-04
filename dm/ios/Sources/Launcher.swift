@@ -184,6 +184,7 @@ private struct LauncherView: View {
             VStack(spacing: 12) {
                 Box {
                     ForEach(m.settings.filter { $0.basic && m.visible($0) }) { SettingLine($0, m).equatable() }
+                    AccountUserRow(checking: checking)
                     IOSCloudSavesRow(
                         checking: checking,
                         folder: cloudFolder,
@@ -276,11 +277,14 @@ private struct LauncherView: View {
     /// Blocks while the cloud's file downloads (SaveSyncReport.waitMs at most). nil: no report (the host then decides as it always did)
     private static func compare(folder: String) -> SaveSyncReport? {
         // getenv, not ProcessInfo.environment: main.m sets DM_SAVE and applies env.txt after that snapshot
-        guard let save = getenv("DM_SAVE") else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
+        let slot = AccountUsers.effectiveSlot()
+        guard let save = AccountUsers.saveDir(slot: slot) else { fputs("launcher: save sync: no DM_SAVE\n", stderr); return nil }
         var buf = [CChar](repeating: 0, count: 1024)
-        let r = folder.withCString { save_sync_report(save, dm_save_title(), $0, SaveSyncReport.waitMs, &buf, buf.count) }
+        let r = save.withCString { savePtr in
+            folder.withCString { save_sync_report_user(savePtr, dm_save_title(), $0, Int32(slot), SaveSyncReport.waitMs, &buf, buf.count) }
+        }
         guard r == 0 else {
-            fputs("launcher: save sync: no report on \(String(cString: save))\n", stderr)
+            fputs("launcher: save sync: no report on \(save)\n", stderr)
             return nil
         }
         let line = String(cString: buf)
@@ -290,6 +294,7 @@ private struct LauncherView: View {
 
     private func go(_ choice: String?) {
         asking = nil
+        AccountUsers.applyToEnv()
         if let choice { setenv("DM_SAVE_SYNC_CHOICE", choice, 1); fputs("launcher: DM_SAVE_SYNC_CHOICE=\(choice)\n", stderr) }
         play()
     }

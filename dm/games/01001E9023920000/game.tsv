@@ -1,0 +1,28 @@
+# Trails in the Sky 1st Chapter, Asian release (Korean / Chinese), Switch update 1.0.6.1 (v393216), SDK 19.3.13 and NVN.
+# Shares Nihon Falcom's SORA engine and subsdk0 / sdk builds with the international release (01002C9022770000), under its own title ID and main build.
+title_id	01001E9023920000
+program_id	01001E9023920000
+name	Trails in the Sky 1st Chapter (Asia)
+ipa	TrailsInTheSky1stChapterAsia.ipa
+app_category	public.app-category.role-playing-games
+
+build	v393216	1.0.6.1	main=6656ba1b5b8ac30af10728f8b257a24c	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+package	v393216
+shader_versions	v393216
+modules	main subsdk0 sdk
+romfs_marker	movie_sc/mp4/sora_1st_ed.mp4
+zip_store	.bmp:.mp4:.otf:.png:.metallib
+
+# The game requests a 2.02 GiB heap. The iPhone layout keeps a 2.125 GiB heap region and gives the alias region 3.375 GiB of the 6 GiB block.
+# With the SDK's 62 MiB node area and the SORA allocator's smaller reservation (patches.py), the engine region ends at alias +3.16 GiB.
+# The Mac uses the Switch's 64 GiB alias region and restores the original SORA reservation.
+mem_reserve	0x180000000
+mem_alias	0xd8000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/asset/=asset /voice/=voice /se/=se /vfx/=vfx /scene/=scene /script_kr/=scriptkr /script_sc/=scriptsc /script_tc/=scripttc /table_kr/=tablekr /table_sc/=tablesc /table_tc/=tabletc /layout/=layout /asset_kr/=assetkr /asset_sc/=assetsc /asset_tc/=assettc /bgm1/=bgm1 /bgm2/=bgm2 /bgm3/=bgm3 /system/=system /movie_kr/=moviekr /movie_sc/=moviesc /movie_tc/=movietc /system_nx/=systemnx
+shader_note	Trails in the Sky 1st Chapter shaders
+# The game calls nvnDeviceSetDepthMode with near zero before rendering.
+depth_mode	zero

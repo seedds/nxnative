@@ -1,0 +1,47 @@
+# Two Point Campus 10.2.144623 (Switch, v1900544), Unity 2020.3.47f1 IL2CPP, SDK 16.2.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100D4A012FF2000
+program_id	0100D4A012FF2000
+
+# ---- App ----
+name	Two Point Campus
+ipa	TwoPointCampus.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1900544	10.2.144623	main=6b90f22cbd35f468dde17291f84e7dd3	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v1900544
+shader_versions	v1900544
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/aa/Switch/audio-sfx_assets_all.bundle
+zip_store	.bundle:.dat:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity maps memory in the guest alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Keep room in the iPhone-sized alias region for Unity's own reservations. StandardAllocator
+# asks for 3.14 GiB at boot and maps about 0.29 GiB in the first 15 seconds. See README.md.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The game's interval of 2 paces NVN at 30 fps. The shared display pacing mode
+# applies the selected target across builds. See README.md for the timing check.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Two Point Campus shaders

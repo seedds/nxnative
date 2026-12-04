@@ -152,8 +152,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
             else if (mode == RoundMode.Rz && scaleF == null)
             {
-                // Defer unscaled f32 FMUL.RZ until SSA so compiler-boilerplate IPA perspective divides and
-                // 1/(2pi) MUFU.SIN/COS pre-multiplies can drop software .RZ emulation without affecting general sites.
+                // Defer unscaled f32 FMUL.RZ until SSA so fragment-shader IPA perspective divides
+                // can drop software .RZ emulation without affecting general sites.
                 res = context.FPMultiply(fa, fb);
                 if (res.AsgOp is Operation mulOp)
                 {

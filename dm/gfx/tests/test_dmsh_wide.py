@@ -107,18 +107,14 @@ BOUNDED = bounded(LIGHT)
 class WideLoads(unittest.TestCase):
     def test_sparse_reads_keep_the_packed_load(self):
         src = BOUNDED
-        for lane, index in enumerate((3499, 3505, 3511, 3517)):
+        for index in (3499, 3505, 3511, 3517):
             read = f'select(0u, (*spvDescriptorSet0.fp_s3)._m0[_{index}_b ? _{index}_i : 0], _{index}_b)'
-            line = next(line for line in src.splitlines() if read in line)
-            a, v = f'_{3600 + lane}', f'_{3610 + lane}'
-            branch = (f'    ulong {a} = dmsh_sparse_storage_address(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19]);\n'
-                      f'    uint {v};\n    if ({a} != 0ul)\n    {{\n        {v} = *(reinterpret_cast<const device uint*>({a}));\n    }}\n'
-                      f'    else\n    {{\n        {v} = {read};\n    }}\n')
-            src = src.replace(line, branch + line.replace(read, v))
+            wrapped = f'dmsh_sparse_storage_load(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19], {read})'
+            src = src.replace(read, wrapped, 1)
         out = wide_loads(src)
         self.assertIn('packed_uint4 _dmw0 = _dmw0_in ?', out)
-        for lane, elem in enumerate('xyzw'):
-            self.assertIn(f'_{3610 + lane} = dmsh_sparse_word(_{3600 + lane}, _dmw0.{elem});', out)
+        for index, elem in zip((3499, 3505, 3511, 3517), 'xyzw'):
+            self.assertIn(f'dmsh_sparse_storage_load(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19], _dmw0.{elem})', out)
 
     def test_bounded_words(self):
         out = wide_loads(BOUNDED)

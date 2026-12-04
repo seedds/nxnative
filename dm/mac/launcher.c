@@ -7,6 +7,8 @@
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then dm/mac/Launcher.swift (sharing dm/ios/Sources/LauncherSettings.swift's LauncherModel)
 // resolves the app's settings from Resources/dm/launcher.json: saved choices (launcher.<VAR> strings in the app's preferences domain, checked against launcher.json; DM_SAVED_CHOICES=0
 // ignores them) and, for any unset setting, launcher.json's tested default.
+// DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: saved_controls() checks them with the host's own
+// parser (dm/host/input_map.h input_map_valid) on every launch (with or without the window), ignores any value the host would not take whole, and follows DM_SAVED_CHOICES=0.
 // So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
 // Before the host starts, dm_mac_launcher runs in this process and puts the resolved settings into the environment while keeping what the launch environment and env files set
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
@@ -24,7 +26,9 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#include "account_users.h"
 #include "dm_lan_peers.h"
+#include "input_map.h"
 #include "romfs_image.h"
 #include "save_sync.h"
 #include "session_events.h"
@@ -95,6 +99,75 @@ static void env_file(const char *path) {   // KEY=VALUE lines, # starts a commen
         if (!getenv(k)) { setenv(k, eq + 1, 0); add_key(&g_file_keys, k); fprintf(stderr, "launcher: env %s=%s (%s)\n", k, eq + 1, path); }
     }
     fclose(f);
+}
+
+// Saved control remaps (launcher.DM_KEYMAP, launcher.DM_PAD_MAP): validated whole by the host's parser (input_map.h), applied after launch env and env.txt on both windowed and no-window launches.
+static void saved_control(CFStringRef domain, const char *env, int pad) {
+    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("launcher.%s"), env);
+    if (!key) return;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key, domain); CFRelease(key);
+    if (!v) return;
+    char s[1024];
+    if (CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8))
+        fprintf(stderr, "launcher: saved choice for %s ignored: not a string of at most %zu bytes\n", env, sizeof s - 1);
+    else if (!input_map_valid(s, pad))
+        fprintf(stderr, "launcher: saved choice %s=%s ignored: the host does not take it\n", env, s);
+    else if (getenv(env))
+        fprintf(stderr, "launcher: saved choice %s=%s not used: %s=%s is set (environment or env.txt)\n", env, s, env, getenv(env));
+    else {
+        setenv(env, s, 0);
+        fprintf(stderr, "launcher: env %s=%s (saved choice)\n", env, s);
+    }
+    CFRelease(v);
+}
+
+static void saved_controls(void) {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef domain = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!domain) return;
+    const char *off = getenv("DM_SAVED_CHOICES");
+    if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: saved controls ignored (DM_SAVED_CHOICES=0)\n"); return; }
+    CFPreferencesAppSynchronize(domain);
+    saved_control(domain, "DM_KEYMAP", 0);
+    saved_control(domain, "DM_PAD_MAP", 1);
+}
+
+// Local account (LauncherUsers.swift AccountUserRow, account.user in the app's preferences): selects DM_USER (1..8) for
+// OpenPreselectedUser / TryOpenPreselectedUser and per-user cloud sync, with or without the window. A DM_USER set in the launch
+// environment or an env file wins; invalid or unregistered slots fall back to user 1 (0). Returns the active 0-based slot.
+static int account_user(void) {
+    unsigned mask = dm_account_users_reload();
+    const char *env = getenv("DM_USER");
+    if (env && *env) {
+        int slot = dm_account_parse_user_env(env);
+        if (slot >= 0 && (mask & (1u << slot))) {
+            char nick[64]; dm_account_nickname(slot, nick, sizeof nick);
+            fprintf(stderr, "launcher: user %d (%s, from environment/env.txt)\n", slot + 1, nick);
+            return slot;
+        }
+        fprintf(stderr, "launcher: DM_USER=%s ignored (%s); using user 1\n", env, slot < 0 ? "expected 1..8" : "not registered");
+        return 0;
+    }
+    CFStringRef domain = CFBundleGetIdentifier(CFBundleGetMainBundle());
+    if (!domain || !mask) return 0;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(CFSTR("account.user"), domain); char s[32];
+    int slot = 0;
+    if (v && CFGetTypeID(v) == CFStringGetTypeID() && CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8) && *s) {
+        int parsed = dm_account_parse_user_env(s);
+        if (parsed >= 0 && (mask & (1u << parsed))) {
+            slot = parsed;
+            if (slot > 0) {
+                char num[4], nick[64]; snprintf(num, sizeof num, "%d", slot + 1);
+                setenv("DM_USER", num, 1);
+                dm_account_nickname(slot, nick, sizeof nick);
+                fprintf(stderr, "launcher: user %d (%s)\n", slot + 1, nick);
+            }
+        } else {
+            fprintf(stderr, "launcher: saved account.user=%s ignored (%s); using user 1\n", s, parsed < 0 ? "expected 1..8" : "not registered");
+        }
+    }
+    if (v) CFRelease(v);
+    return slot;
 }
 
 // Cloud saves: the folder chosen in the settings window (Launcher.swift CloudSavesRow, cloudSaves.folder in the app's preferences) becomes DM_SAVE_SYNC
@@ -195,6 +268,8 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     if (!dm_mac_launcher(window)) return 0;   // Quit: no game
+    saved_controls();
+    int active_user = account_user();
     dm_prewarm_upload_schedule();
     cloud_saves_folder();
     microphone_at_launch();
@@ -228,8 +303,27 @@ int main(int argc, char **argv) {
     int status;
     while (waitpid(g_child, &status, 0) < 0) if (errno != EINTR) return 1;
     // Cloud saves (DM_SAVE_SYNC, dm/host/save_sync.h): what the host committed and had not sent yet goes now, after a crash too (the committed save is whole whatever the host was doing)
-    // DM_SAVE as the host had it: an env file or the launch environment may have set another folder than this app's own
-    if (!save_sync_after_exit(getenv("DM_SAVE"), id)) fprintf(stderr, "launcher: the save did not reach the cloud; it goes at the next start\n");
+    // DM_SAVE as the host had it: an env file or the launch environment may have set another folder than this app's own.
+    // Always check active_user; also check any other registered user that already has a <save>.sync baseline (e.g., edited via ShowUserSelector or MountDeviceSaveData during the session),
+    // without silently uploading an untouched, never-synced user's save.
+    const char *base_save = getenv("DM_SAVE");
+    if (base_save && *base_save) {
+        unsigned mask = dm_account_users_reload();
+        if (!mask) mask = 1u << active_user;
+        mask |= 1u << active_user;
+        int synced = 1;
+        int sync_on = getenv("DM_SAVE_SYNC") != NULL;
+        for (int u = 0; u < DM_USERS; u++) {
+            if (!(mask & (1u << u))) continue;
+            char user_save[PATH_MAX], sync_base[PATH_MAX];
+            if (dm_account_save_dir(user_save, sizeof user_save, base_save, u)) continue;
+            if (u != active_user) {
+                if (!sync_on || snprintf(sync_base, sizeof sync_base, "%s.sync", user_save) >= (int)sizeof sync_base || access(sync_base, F_OK)) continue;
+            }
+            if (!save_sync_after_exit_user(user_save, id, u)) synced = 0;
+        }
+        if (!synced) fprintf(stderr, "launcher: the save did not reach the cloud; it goes at the next start\n");
+    }
     if (WIFSIGNALED(status)) { fprintf(stderr, "launcher: the host stopped on signal %d\n", WTERMSIG(status)); return 128 + WTERMSIG(status); }
     fprintf(stderr, "launcher: the host exited with %d\n", WEXITSTATUS(status));
     return WEXITSTATUS(status);

@@ -1,0 +1,37 @@
+# Borderlands 3 1.0.3, Unreal Engine 4.24, Nintendo SDK 16.2.3.
+
+# ---- Identity ----
+title_id	01009970122E4000
+program_id	01009970122E4000
+
+# ---- App ----
+name	Borderlands 3
+ipa	Borderlands3.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=ae2768797e3337ee209d7eab9574d475	sdk=835c229763ce5c1816a70f875bd70ccd
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	OakGame/Content/Paks/pakchunk1-Switch.pak
+zip_store	.bk2:.pak:.metallib
+
+# ---- Memory ----
+# The existing UE 4.24 allocator and engine region gates support the 5 GiB guest layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0xc00000
+
+# ---- Graphics ----
+depth_mode	zero
+tex_flush_upload	on
+tex_dirty_upload	on
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Borderlands 3 shaders

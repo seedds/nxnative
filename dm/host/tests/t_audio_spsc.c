@@ -20,6 +20,7 @@ void hle_signal_system_event(void *g) {
     if (atomic_load_explicit(&g_last_pull, memory_order_seq_cst)) atomic_store(&g_after_last, 1);
 }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // call sites in the log: no guest modules in the unit test
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }   // hle_svc.c: no guest address space in the unit test, so the big-stack take-overs (Start / Stop / CloseAudioOut, hle_bigstack.c) run on the calling host stack
 void dm_host_helper_qos(qos_class_t q) { (void)q; }   // hle_thread.c: the helper threads keep the default class in the unit test
@@ -108,7 +109,7 @@ static int stop_pending(void) {
     pull(a,played,sizeof played);   // one released buffer followed by a partly played one
     a->rel_sem=dispatch_semaphore_create(0);
     h_au_Stop(out);
-    int failed = h_au_BufCount(out)!=0 || a->pos!=0 || dispatch_semaphore_wait(a->rel_sem,dispatch_time(DISPATCH_TIME_NOW,100000000))!=0;
+    int failed = h_au_BufCount(out)!=0 || a->pos!=0 || h_au_Played(out)!=3 || dispatch_semaphore_wait(a->rel_sem,dispatch_time(DISPATCH_TIME_NOW,100000000))!=0;
     for (int i=0; i<5; i++) failed |= h_au_Released(out)!=&buffers[i];
     h_au_Stop(out); failed |= h_au_Released(out)!=NULL;
     // Buffers queued while stopped belong to the next Start; a repeated Stop keeps them.
@@ -128,12 +129,20 @@ static int flush_pending(void) {
         buffers[i].ptr = bytes[i]; buffers[i].size = buffers[i].cap = sizeof bytes[i];
     }
     aout *a = ao(out);
-    int failed = !h_au_Append(out, &buffers[0]) || h_au_Flush(out) || h_au_BufCount(out) != 1;
+    atomic_store(&a->state, STATE_STARTED);   // drive the first callbacks explicitly
+    pull(a, played, sizeof played);   // an underrun contributes no samples
+    int failed = h_au_Played(out) != 0;
+    atomic_store(&a->state, STATE_STOPPED);
+    failed |= !h_au_Append(out, &buffers[0]) || h_au_Flush(out) || h_au_BufCount(out) != 1;
     atomic_store(&a->state, STATE_STARTED);   // drive the first callback explicitly
     pull_pcm(a, played, sizeof played, 1);   // release buffer 0, keeping its unplayed tail in the host
+    failed |= h_au_Played(out) != 2;
+    pull(a, played, 4);   // play one frame from the staged tail
+    failed |= h_au_Played(out) != 3;
     a->rel_sem = dispatch_semaphore_create(0);
     failed |= !h_au_Append(out, &buffers[1]) || !h_au_Append(out, &buffers[2]);
     failed |= !h_au_Flush(out) || h_au_State(out) != STATE_STARTED || h_au_BufCount(out) != 0 || h_au_Flush(out);
+    failed |= h_au_Played(out) != 3;
     failed |= dispatch_semaphore_wait(a->rel_sem, dispatch_time(DISPATCH_TIME_NOW, 100000000)) != 0;
     for (int i = 0; i < 3; i++) failed |= h_au_Released(out) != &buffers[i];
     failed |= h_au_Released(out) != NULL;

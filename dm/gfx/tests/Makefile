@@ -816,6 +816,13 @@ check_t_zero_colour: RUN_ENV = MTL_DEBUG_LAYER=1
 t_clear_layers: t_clear_layers.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_clear_layers.m $(MTL_T_SRC) $(FW)
 check_t_clear_layers: RUN_ENV = MTL_DEBUG_LAYER=1
+t_dup_slot: t_dup_slot.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_dup_slot.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_dup_slot
+check_t_dup_slot: t_dup_slot
+	@for compiler in 0 1; do for enc in 0 1; do \
+	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_dup_slot || exit $$?; \
+	done; done
 t_clear_tex: t_clear_tex.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_clear_tex.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_clear_tex
@@ -1005,6 +1012,13 @@ check_t_float_pad: RUN_ENV = MTL_DEBUG_LAYER=1
 t_default_attrib: t_default_attrib.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_default_attrib.m $(MTL_T_SRC) $(FW)
 check_t_default_attrib: RUN_ENV = MTL_DEBUG_LAYER=1
+# Attributes past their layout's stride (metal-tt's rule): overflowing strided streams use MTLBufferLayoutStrideDynamic, constant streams cover all their attributes.
+t_vertex_fit: t_vertex_fit.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_vertex_fit.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_vertex_fit
+check_t_vertex_fit: t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_vertex_fit
 # Kept vertex conversions: kept from the second submission, equal to vconv_elem, dropped by a write to the source (game, host or GPU), left by a write beside it.
 t_vconv_keep: t_vconv_keep.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_vconv_keep.m $(MTL_T_SRC) $(FW)

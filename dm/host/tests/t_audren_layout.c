@@ -131,6 +131,7 @@ void dm_pcmout_wait(void *k, int ms) {
     }
 }
 void hle_bind_system_event(void *ev, int ac) { (void)ev; (void)ac; }
+void dm_audio_input_watch(void) { }
 void hle_clear_system_event(void *ev) {
     pace.ev_clears++;
     pace.last_cleared_ev = ev;

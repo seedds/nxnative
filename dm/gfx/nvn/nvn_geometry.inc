@@ -446,8 +446,12 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
     NSString *k = @(lean->key); id f = vs->geo_mesh[k];
     if (!f) {
-        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", g_msl_dir, vs->key, lean->key];
+        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(vs->msl_lib), vs->key, lean->key];
         id<MTLLibrary> lib = lib_from_file(path, NULL);
+        if (!lib && lean->msl_lib != vs->msl_lib) {
+            path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(lean->msl_lib), vs->key, lean->key];
+            lib = lib_from_file(path, NULL);
+        }
         NSString *want = [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_mesh_z" : @"dm_mesh";
         f = lib ? geo_mesh_entry(lib, want) : nil;
         if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)
@@ -1340,6 +1344,7 @@ static int geo_run_walk(id<MTL4RenderCommandEncoder> re) {
         int why = g_geo_why;
         int r = geo_prep(pr, dw, di, &g_geo_run[n], 0, 0);
         if (r <= 0) break;
+        if (g_nlc && ((g_geo_run[n].capture_words && lc_stage_conflicts(g_geo_run[n].vs, 0)) || lc_stage_conflicts(g_geo_run[n].gs, 2))) break;
         g_geo_run[n].why = why;
         if (geo_run_conflict(&run, &g_geo_run[n].access)) { g_geo_dependency_splits++; break; }
         geo_run_note(&run, &g_geo_run[n].access);
@@ -1362,13 +1367,18 @@ static void geo_draw_(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p
 }
 static __attribute__((noinline)) void geo_draw_compute(__unsafe_unretained NvProg *pr, const p_draw *dw0, const p_draw_idx *di0, uint32_t primitive_base) {
     gcp_count(pr, g_geo_split_depth ? GCP_SPLIT : g_geo_why);
-    lc_land(); rp_flush(); rp_end(); ubd_land();
+    if (lc_sel_on()) { rp_end(); ubd_land(); lc_push(); }
+    else { lc_land(); rp_flush(); rp_end(); ubd_land(); }
     geo_big_reset();   // enc_r_begin ends transform feedback and opens behind MTLStageAll -> MTLStageAll: earlier geometry draws are done
     // This is already an encoder boundary. Start earlier GPU work before the
     // CPU prepares the next run; retain sub_cut's deferral/fence safety gates.
     if (geo_cut_on()) sub_cut();
     geo_job *j0 = &g_geo_run[0];
     if (geo_prep(pr, dw0, di0, j0, 1, primitive_base) <= 0) return;
+    if (g_nlc) {
+        if (j0->capture_words) lc_resolve_stage(j0->vs, 0);
+        if (g_nlc) lc_resolve_stage(j0->gs, 2);
+    }
     id<MTLComputePipelineState> __strong *pack = geo_pack_psos(); if (!pack) return;
     if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     if (g_geo_split_compute < 0) { const char *e = getenv("DM_NVN_GEOMETRY_COMPUTE"); g_geo_split_compute = e && !strcmp(e, "split"); }

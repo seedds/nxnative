@@ -209,6 +209,19 @@ class LauncherSettingsTests(unittest.TestCase):
         s = build(BOTW, 'nvn')['DM_SHOW_FPS']
         self.assertEqual((s['on'], s['off']), ('1', '0'))
 
+    def test_stick_deadzones_are_choice_rows_on_both_platforms(self):
+        schema = json.loads((ROOT / 'docs/launcher.schema.json').read_text(encoding='utf-8'))
+        want_opts = [['default', 'Default'], ['0', 'Off'], ['5', '5%'], ['10', '10%'], ['15', '15%'], ['20', '20%'], ['25', '25%'], ['30', '30%'], ['40', '40%'], ['50', '50%']]
+        for platform in ('ios', 'mac'):
+            with self.subTest(platform=platform), tempfile.TemporaryDirectory() as tmp, \
+                    patch.object(settings.nacp, 'languages', return_value=['en-US']), patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': platform}):
+                listed = settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')
+                rows = {r['env']: r for r in listed['settings']}
+                for env in ('DM_STICK_DEADZONE_L', 'DM_STICK_DEADZONE_R'):
+                    s = rows[env]
+                    self.assertEqual((s['kind'], s['section'], s['default'], s['options']), ('choice', 'Controls', 'default', want_opts))
+                self.assertEqual(conforms(listed, schema, schema), [])
+
     def test_iphone_switches_only_on_the_iphone(self):   # the frame-rate counter, touch feedback and menu button are the iOS front end's (front_ios.m, DmGamepad.m)
         ios, mac = build(BOTW, 'nvn'), build(BOTW, 'nvn', 'mac')
         self.assertEqual(build(BOTW, 'nvn', 'ios').keys(), ios.keys())   # ios when unset
@@ -217,7 +230,7 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertEqual((menu['section'], menu['kind'], menu['default']), ('Controls', 'choice', 'dim'))
         self.assertEqual(menu['options'], [['dim', 'Dimmed'], ['fade', 'Auto-hide'], ['off', 'Off']])
         self.assertIn('DM_RUMBLE', mac); self.assertIn('DM_METAL_HUD', mac)
-        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO'})   # Mac-only Display mode and NVN texture filtering
+        self.assertEqual(set(mac) - set(ios), {'DM_FULLSCREEN', 'DM_NVN_ANISO', 'DM_PAD_BACKGROUND'})   # Mac-only Display mode, NVN texture filtering and controllers in the background
         self.assertNotIn('DM_NVN_ANISO', build('0100535012974000', 'vulkan', 'mac'))
         self.assertNotIn('DM_NVN_ANISO', build('010014E00DB56000', 'gl', 'mac'))
         s = mac['DM_FULLSCREEN']
@@ -336,6 +349,13 @@ class LauncherSettingsTests(unittest.TestCase):
                 (Path(tmp) / 'main.fixups.tsv').write_text(f'# RENDER_SCALE\t{value}\n')
                 row = {s['env']: s for s in settings.build(BOTW, tmp, Path(tmp) / 'control.nacp')['settings']}['DM_RENDER_SCALE']
             self.assertEqual((row['min'], row['max']), (0.5, top))
+
+    def test_every_setting_is_a_player_switch(self):   # docs/env_switches.tsv lists each settings row's variable with class player
+        rows = [l.split('\t') for l in (ROOT / 'docs/env_switches.tsv').read_text(encoding='utf-8').splitlines()[1:] if l]
+        cls = {r[0]: r[1] for r in rows if len(r) > 1}
+        keys = {l.split('\t')[0] for l in (ROOT / 'dm/games/settings.tsv').read_text(encoding='utf-8').splitlines() if l and not l.startswith('#') and l.startswith('DM_')}
+        self.assertTrue(keys)
+        self.assertEqual({k: cls.get(k) for k in keys if cls.get(k) != 'player'}, {})
 
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'

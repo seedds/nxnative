@@ -34,6 +34,10 @@ static uint64_t notify_binding; static int notify_signals;
 static char switch_event[64]; static uint64_t switch_binding; static int switch_signals;
 static char notify_event[64];   // the output device notification's event (SDK 21+ names)
 static int notify_binds, notify_destroys;
+static char notify_in_event[64], notify_in_event2[64], notify_in_legacy[64];
+static uint64_t notify_in_binding, notify_in_binding2, notify_in_legacy_binding;
+static int notify_in_binds, notify_in_destroys, notify_in_signals, notify_in_signals2, notify_in_legacy_signals;
+static int input_watches, acquire_in_during_destroy;
 static void *map_key, *map_value;
 static size_t sdk_size(const uint8_t *param) {
     assert(*(int32_t *)(param + P_DEVICE) == 1 && *(int32_t *)(param + P_MODE) == 1);
@@ -72,6 +76,13 @@ static void sdk_destroy_event(void *ev) {
     if (ev == notify_event) {
         if (acquire_during_destroy) assert(h_ad_Notify21(notify_event) == 0x499);
         notify_destroys++; notify_binding = 0; return;
+    }
+    if (ev == notify_in_event) {
+        if (acquire_in_during_destroy) assert(h_ad_NotifyIn21(notify_in_event) == 0x499);
+        notify_in_destroys++; notify_in_binding = 0; return;
+    }
+    if (ev == notify_in_event2) {
+        notify_in_destroys++; notify_in_binding2 = 0; return;
     }
     assert(ev == sdk_event); event_destroys++;
 }
@@ -125,9 +136,13 @@ void dm_pcmout_start(void *k) { (void)k; }
 int dm_pcmout_append(void *k, void *b) { (void)k; (void)b; return 0; }
 void *dm_pcmout_released(void *k) { (void)k; return NULL; }
 void dm_pcmout_wait(void *k, int ms) { (void)k; (void)ms; }
+void dm_audio_input_watch(void) { input_watches++; }
 void hle_bind_system_event(void *ev, int ac) {
     if (ev == notify_event) { assert(ac == 0); notify_binds++; notify_binding = 0x7000 + (unsigned)notify_binds; return; }
     if (ev == switch_event) { assert(ac == 0); switch_binding++; return; }
+    if (ev == notify_in_event) { assert(ac == 1); notify_in_binds++; notify_in_binding = 0x9000 + (unsigned)notify_in_binds; return; }
+    if (ev == notify_in_event2) { assert(ac == 1); notify_in_binds++; notify_in_binding2 = 0xa000 + (unsigned)notify_in_binds; return; }
+    if (ev == notify_in_legacy) { assert(ac == 0); notify_in_binds++; notify_in_legacy_binding = 0xb000 + (unsigned)notify_in_binds; return; }
     assert(ev == sdk_event && ac == 1 && event_destroys == 2 * event_binds + 1);   // after the open destroys the SDK's local event (each earlier Close destroyed one more)
     event_binds++;
 }
@@ -282,14 +297,48 @@ int main(void) {
     dm_audio_device_changed(); assert(switch_signals == 1 && notify_signals == 2);
     h_ad_Notify7(switch_event);
     dm_audio_device_changed(); assert(switch_signals == 2);
+    // SDK 20+/21/22 input device notifications: multiple subscribers, duplicate rejection, release destroys and allows re-acquire, route change signals all active bindings.
+    assert(h_ad_NotifyIn21(NULL) == RES_FAIL);
+    h_ad_NotifyInRelease21(notify_in_event);   // never acquired: nothing to destroy
+    assert(notify_in_destroys == 0);
+    assert(h_ad_NotifyIn21(notify_in_event) == RES_OK && input_watches == 1);
+    assert(h_ad_NotifyIn21(notify_in_event) == 0x499);   // duplicate acquire of same event refused
+    assert(h_ad_NotifyIn21(notify_in_event2) == RES_OK && input_watches == 2);   // distinct second subscriber allowed
+    assert(h_ad_NotifyIn(notify_in_legacy) == RES_OK && input_watches == 3);
+    assert(h_ad_NotifyIn(notify_in_legacy) == 0x499);
+    dm_audio_input_device_changed();
+    assert(notify_in_signals == 1 && notify_in_signals2 == 1 && notify_in_legacy_signals == 1);
+    acquire_in_during_destroy = 1;
+    h_ad_NotifyInRelease21(notify_in_event);
+    acquire_in_during_destroy = 0;
+    assert(notify_in_destroys == 1);
+    dm_audio_input_device_changed();
+    assert(notify_in_signals == 1 && notify_in_signals2 == 2 && notify_in_legacy_signals == 2);
+    assert(h_ad_NotifyIn21(notify_in_event) == RES_OK);   // re-acquire after release succeeds (e.g. entering a second mic tech demo)
+    dm_audio_input_device_changed();
+    assert(notify_in_signals == 2 && notify_in_signals2 == 3 && notify_in_legacy_signals == 3);
+    h_ad_NotifyInRelease21(notify_in_event);
+    h_ad_NotifyInRelease21(notify_in_event2);
+    assert(notify_in_destroys == 3);
     puts("audren work buffer: Horizon sizing fixtures, both opens, nested open, failures and close lifetime passed");
     return 0;
 }
 
-uint64_t hle_system_event_binding(void *ev) { assert(ev == notify_event || ev == switch_event); return ev == notify_event ? notify_binding : switch_binding; }
+uint64_t hle_system_event_binding(void *ev) {
+    if (ev == notify_event) return notify_binding;
+    if (ev == switch_event) return switch_binding;
+    if (ev == notify_in_event) return notify_in_binding;
+    if (ev == notify_in_event2) return notify_in_binding2;
+    if (ev == notify_in_legacy) return notify_in_legacy_binding;
+    assert(0);
+    return 0;
+}
 int hle_signal_system_event_binding(uint64_t binding) {
     if (!binding) return 0;
     if (binding == notify_binding) { notify_signals++; return 1; }
     if (binding == switch_binding) { switch_signals++; return 1; }
+    if (binding == notify_in_binding) { notify_in_signals++; return 1; }
+    if (binding == notify_in_binding2) { notify_in_signals2++; return 1; }
+    if (binding == notify_in_legacy_binding) { notify_in_legacy_signals++; return 1; }
     return 0;
 }

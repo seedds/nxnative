@@ -35,12 +35,14 @@ static void put(NSString *dir, NSString *name, NSString *text) {
     if (![text writeToFile:[dir stringByAppendingPathComponent:name] atomically:YES encoding:NSUTF8StringEncoding error:nil]) { printf("cannot write %s\n", name.UTF8String); exit(2); }
 }
 
-static NSData *gzip_utf8(NSString *text) {
+static NSData * _Nonnull gzip_utf8(NSString *text) {
     NSData *src = [text dataUsingEncoding:NSUTF8StringEncoding];
+    if (!src) abort();
     z_stream zs = {0};
     if (deflateInit2(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY) != Z_OK) abort();
     zs.next_in = (Bytef *)src.bytes; zs.avail_in = (uInt)src.length;
     NSMutableData *out = [NSMutableData dataWithCapacity:src.length + 64];
+    if (!out) abort();
     uint8_t chunk[4096];
     int rc;
     do {
@@ -156,7 +158,7 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("pso_user_record deduplicates against pso_manifest.tsv.gz", 1, [user_out isEqualToString:@"C\t4444444444444444_b\n"]);
     [NSFileManager.defaultManager removeItemAtPath:gz_path error:nil];
     wp = warm_paths(NULL);
-    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    EXPECT_EQ("warm_paths falls back to pso_manifest.tsv when .gz is absent", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
 
     // Downloaded manifest beside DM_SAVE's parent: merged additively after bundled seed and deduplicated by pso_user_record
     NSString *dl_root = [dir stringByAppendingPathComponent:@"docs"];
@@ -209,7 +211,11 @@ int main(void) { @autoreleasepool {
     setenv("DM_PSO_USER", user_tsv.UTF8String, 1);
     unsetenv("DM_PSO_WARM_MAX");
     wp = warm_paths(NULL);
-    EXPECT_EQ("warm_paths keeps seed first when unbounded", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    EXPECT_EQ("warm_paths puts pso_user.tsv first on live launch even when unbounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
+    g_pre_tool = 1;
+    wp = warm_paths(NULL);
+    EXPECT_EQ("warm_paths keeps seed first for offline prebuild tool", 1, wp.count == 2 && [wp[0] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]] && [wp[1] isEqualToString:user_tsv]);
+    g_pre_tool = 0;
     setenv("DM_PSO_WARM_MAX", "3", 1);
     wp = warm_paths(NULL);
     EXPECT_EQ("warm_paths puts pso_user.tsv first when bounded", 1, wp.count == 2 && [wp[0] isEqualToString:user_tsv] && [wp[1] isEqualToString:[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]]);
@@ -288,10 +294,13 @@ int main(void) { @autoreleasepool {
               cap_tasks[1]->kind == 3 && [cap_tasks[1]->tkey isEqualToString:@"aaaaaaaaaaaaaaaa_b"]);
     unsetenv("DM_PSO_WARM_MAX");
 
-    // Memory headroom and OS pressure budget checks
+    // Memory headroom and OS pressure budget checks (independent of DM_PSO_WARM_MAX)
+    unsetenv("DM_PSO_WARM_MAX");
+    unsetenv("DM_NVN_MEM_PRESSURE");
     g_warm_avail_fn = test_avail_bytes;
     g_test_avail_bytes = 4ull << 30;
-    warm_budget_begin(1);
+    warm_budget_begin(!g_pre_tool);
+    EXPECT_EQ("warm_budget_begin active even with DM_PSO_WARM_MAX=0", 1, atomic_load(&g_warm_budget_active));
     EXPECT_EQ("warm_budget_begin reserves 75% headroom floor for 4 GiB", (long long)(3ull << 30), (long long)atomic_load(&g_warm_avail_floor));
     g_test_avail_bytes = (3ull << 30) + (64ull << 20);
     EXPECT_EQ("warm_budget_exceeded allows above floor", 0, warm_budget_exceeded());
@@ -306,14 +315,36 @@ int main(void) { @autoreleasepool {
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
 
+    // macOS default pressure level (2 = critical only) ignores warn and trips on critical.
     g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    EXPECT_EQ("macOS default pressure level is critical-only", 2, atomic_load(&g_warm_mp_level));
+    atomic_fetch_add(&g_mp_n[1], 1);
+    EXPECT_EQ("macOS default ignores OS memory pressure warn", 0, warm_budget_exceeded());
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("macOS default trips on OS memory pressure critical", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure critical records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // iOS pressure level (DM_NVN_MEM_PRESSURE=1) trips on warn too.
+    setenv("DM_NVN_MEM_PRESSURE", "1", 1);
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_exceeded clear before pressure event", 0, warm_budget_exceeded());
     atomic_fetch_add(&g_mp_n[1], 1);
-    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn", 1, warm_budget_exceeded());
-    EXPECT_EQ("OS memory pressure records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+    EXPECT_EQ("warm_budget_exceeded trips on OS memory pressure warn at level 1", 1, warm_budget_exceeded());
+    EXPECT_EQ("OS memory pressure warn records stop reason 1", 1, atomic_load(&g_warm_budget_stop));
+
+    // DM_NVN_MEM_PRESSURE=0 disables pressure stop while keeping headroom floor active.
+    setenv("DM_NVN_MEM_PRESSURE", "0", 1);
+    g_test_avail_bytes = 4ull << 30;
+    warm_budget_begin(1);
+    atomic_fetch_add(&g_mp_n[2], 1);
+    EXPECT_EQ("DM_NVN_MEM_PRESSURE=0 ignores pressure event while above floor", 0, warm_budget_exceeded());
+    g_test_avail_bytes = (3ull << 30) - (1ull << 20);
+    EXPECT_EQ("DM_NVN_MEM_PRESSURE=0 still trips on headroom floor", 1, warm_budget_exceeded());
+    EXPECT_EQ("headroom stop reason remains 2 with DM_NVN_MEM_PRESSURE=0", 2, atomic_load(&g_warm_budget_stop));
 
     // Real warm_prepare + warm_finish with memory pressure active: stops before building and skips arch_sweep.
+    setenv("DM_NVN_MEM_PRESSURE", "1", 1);
     warm_load_begin();
     g_warm_rps = g_warm_cps = g_warm_mps = 0; atomic_store(&g_sweep_warm, 0);
     cap_lines = cap_skipped = 0;
@@ -327,11 +358,74 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_finish clears g_warm_running after budget stop", 0, atomic_load(&g_warm_running));
     EXPECT_EQ("warm_finish does not trigger arch_sweep after budget stop", 0, atomic_load(&g_sweep_warm));
 
-    warm_budget_begin(0);
+    // Offline prebuild tool disables the memory guard completely.
+    unsetenv("DM_NVN_MEM_PRESSURE");
+    g_pre_tool = 1;
+    warm_budget_begin(1);
     g_test_avail_bytes = 16ull << 20;
     atomic_fetch_add(&g_mp_n[2], 1);
-    EXPECT_EQ("unbounded prewarm ignores headroom and pressure stop", 0, warm_budget_exceeded());
+    EXPECT_EQ("offline prebuild tool disables memory guard", 0, warm_budget_exceeded());
+    g_pre_tool = 0;
     g_warm_avail_fn = NULL;
+
+    // macOS working-set headroom helper, live macOS prewarm budget floor, small-working-set archived community skip, and archived g_pbase trim.
+    EXPECT_EQ("warm_mac_avail_bytes returns 0 when limit is 0", 0, (long long)warm_mac_avail_bytes(0, 100 << 20, 200 << 20));
+    EXPECT_EQ("warm_mac_avail_bytes uses max(footprint, gpu_alloc)", (long long)(3ull << 30), (long long)warm_mac_avail_bytes(5ull << 30, 1ull << 30, 2ull << 30));
+    EXPECT_EQ("warm_mac_avail_bytes uses footprint when larger than gpu_alloc", (long long)(2ull << 30), (long long)warm_mac_avail_bytes(5ull << 30, 3ull << 30, 1ull << 30));
+    EXPECT_EQ("warm_mac_avail_bytes clamps to 1 when over limit so budget trips", 1, (long long)warm_mac_avail_bytes(5ull << 30, 6ull << 30, 1ull << 30));
+    EXPECT_EQ("live macOS warm_avail_bytes reports non-zero headroom", 1, warm_avail_bytes() > 0);
+    warm_budget_begin(1);
+    EXPECT_EQ("live macOS warm_budget_begin sets non-zero headroom floor", 1, atomic_load(&g_warm_avail_floor) > 0);
+    warm_load_begin();
+
+    EXPECT_EQ("warm_skip_community triggers on <6 GiB with user list and indexed archive", 1,
+              warm_skip_community(5ull << 30, 1, 100, 1, 0, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community triggers on <6 GiB with bundled prewarm archive and no user list", 1,
+              warm_skip_community(5ull << 30, 1, 100, 0, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off on >=6 GiB working set", 0,
+              warm_skip_community(6ull << 30, 1, 100, 1, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off without Metal 4 or indexed archive", 0,
+              warm_skip_community(5ull << 30, 0, 100, 1, 2, 0, 0, 0, 0) || warm_skip_community(5ull << 30, 1, 0, 1, 2, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community stays off on cold device without user list or bundled prewarm", 0,
+              warm_skip_community(5ull << 30, 1, 100, 0, 0, 0, 0, 0, 0));
+    EXPECT_EQ("warm_skip_community respects pre_tool, compacting, explicit DM_PSO_WARM_MAX, and explicit DM_PSO_MANIFEST", 0,
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 1, 0, 0, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 1, 0, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 0, 1, 0) ||
+              warm_skip_community(5ull << 30, 1, 100, 1, 2, 0, 0, 0, 1));
+    {
+        int skipped_comm = 0;
+        NSArray<NSString *> *both = @[user_tsv, [dir stringByAppendingPathComponent:@"pso_manifest.tsv"]];
+        NSArray<NSString *> *f1 = warm_filter_paths(both, user_tsv, 1, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths keeps only pso_user.tsv when skipping community manifests", 1,
+                  skipped_comm == 1 && f1.count == 1 && [f1[0] isEqualToString:user_tsv]);
+        NSArray<NSString *> *seed_only = @[[dir stringByAppendingPathComponent:@"pso_manifest.tsv"]];
+        NSArray<NSString *> *f2 = warm_filter_paths(seed_only, user_tsv, 1, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths drops community manifest when no pso_user.tsv exists yet", 1,
+                  skipped_comm == 1 && f2.count == 0);
+        NSArray<NSString *> *f3 = warm_filter_paths(both, user_tsv, 0, &skipped_comm);
+        EXPECT_EQ("warm_filter_paths leaves paths untouched when skip_community is 0", 1,
+                  skipped_comm == 0 && f3.count == 2);
+    }
+    {
+        pbase_key bk_arch = {0}, bk_comp = {0};
+        bk_arch.samples = 1; bk_comp.samples = 2;
+        NSObject *o_arch = [NSObject new], *o_comp = [NSObject new];
+        os_unfair_lock_lock(&g_pbase_lock);
+        hm_put_id(&g_pbase, &bk_arch, o_arch);
+        hm_put_id(&g_pbase, &bk_comp, o_comp);
+        nvn_hm_put(&g_pbase_arch, &bk_arch, (void *)1);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        uint64_t trimmed = pbase_trim_archived();
+        os_unfair_lock_lock(&g_pbase_lock);
+        int arch_gone = hm_get_id(&g_pbase, &bk_arch) == nil;
+        int comp_kept = hm_get_id(&g_pbase, &bk_comp) == o_comp;
+        uint32_t arch_left = g_pbase_arch.n;
+        hm_rel(nvn_hm_del(&g_pbase, &bk_comp));
+        os_unfair_lock_unlock(&g_pbase_lock);
+        EXPECT_EQ("pbase_trim_archived drops archived base and keeps freshly compiled base", 1,
+                  trimmed == 1 && arch_gone && comp_kept && arch_left == 0);
+    }
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.
     unsetenv("DM_NVN_PREFETCH");
@@ -344,6 +438,107 @@ int main(void) { @autoreleasepool {
     setenv("DM_MSL_LIB_COPY", "0", 1); setenv("DM_NVN_PREFETCH", "0", 1); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
     EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
     unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
+
+    // Multi-program sibling NVN shader libraries (DM_PROGRAMS): primary keeps its own keys; sibling-only keys resolve from the sibling's
+    // folder or packed .img library, and sibling inputs.tsv / c1_full.tsv / cb_extent.tsv load lazily on first shader load without st_game false reds.
+    {
+        int own_idx = (int)(DM_GAME_PROGRAM_ID & 0xfff);
+        int sib1_idx = own_idx == 0 ? 1 : 0;
+        int sib2_idx = (own_idx == 2 || sib1_idx == 2) ? 3 : 2;
+        int vk_idx = sib2_idx + 1, dup_idx = sib2_idx + 2;
+        NSString *sib1 = [dir stringByAppendingPathComponent:@"sib1"];
+        NSString *sib1_lib = [sib1 stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s", DMSH_CHAIN]];
+        [NSFileManager.defaultManager createDirectoryAtPath:sib1_lib withIntermediateDirectories:YES attributes:nil error:nil];
+        put(sib1_lib, @"inputs.tsv", @"game\t010019D01D736000\ninputs\tbbbbbbbbbbbb\n");
+        NSString *s1head = [NSString stringWithFormat:@"# chain b-%s inputs bbbbbbbbbbbb", DMSH_CHAIN];
+        put(sib1, @"c1_full.tsv", [s1head stringByAppendingString:@"\ncccc000000000003\n"]);
+        put(sib1, @"cb_extent.tsv", [s1head stringByAppendingString:@"\ncccc000000000003\t1:128\n"]);
+        put(sib1, @"shader_map.tsv", @"package\tgroup\tstage\tkey\tnote\n"
+                                      "v0\tmain\tvertex\t00112233aabbccdd\tshared-with-primary\n"
+                                      "v0\trdb\tpixel\tcccc000000000003\tsibling-only\n");
+        put(sib1_lib, @"cccc000000000003_b.json", [NSString stringWithFormat:@"{\"chain\":\"%s\",\"entry\":\"main0\"}", DMSH_CHAIN]);
+
+        // Sibling 2: packed b-<chain>.img (no loose folder), verifying msl_data / msl_has / lazy tables on a sibling image
+        NSString *sib2 = [dir stringByAppendingPathComponent:@"sib2"];
+        [NSFileManager.defaultManager createDirectoryAtPath:sib2 withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *s2head = [NSString stringWithFormat:@"# chain b-%s inputs cccccccccccc", DMSH_CHAIN];
+        put(sib2, @"c1_full.tsv", [s2head stringByAppendingString:@"\ndddd000000000004\n"]);
+        put(sib2, @"cb_extent.tsv", [s2head stringByAppendingString:@"\ndddd000000000004\t2:256\n"]);
+        put(sib2, @"shader_map.tsv", @"package\tgroup\tstage\tkey\tnote\n"
+                                      "v0\trdb\tcompute\tdddd000000000004\tsibling-img#NDSR@0x10\n");
+        {
+            const char *in_txt = "game\t010019D01D736002\ninputs\tcccccccccccc\n";
+            char js_txt[128];
+            snprintf(js_txt, sizeof js_txt, "{\"chain\":\"%s\",\"entry\":\"main0\"}", DMSH_CHAIN);
+            size_t in_len = strlen(in_txt), js_len = strlen(js_txt);
+            const char *n0 = "dddd000000000004_b.json", *n1 = "inputs.tsv";   // sorted alphabetically as msl_image_find requires
+            size_t n0l = strlen(n0), n1l = strlen(n1);
+            uint64_t data_off = 32, js_off = data_off, in_off = js_off + js_len;
+            uint64_t idx_off = in_off + in_len, idx_sz = 3 * sizeof(img_ent) + n0l + n1l;
+            NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)(idx_off + idx_sz)];
+            uint8_t *p = buf.mutableBytes;
+            uint64_t hd[3] = {idx_off, idx_sz, 3};
+            memcpy(p, "DMROMFS1", 8); memcpy(p + 8, hd, sizeof hd);
+            memcpy(p + js_off, js_txt, js_len); memcpy(p + in_off, in_txt, in_len);
+            img_ent e[3] = {
+                {1, 2, 0, 0, 0, 0},
+                {js_off, js_len, 0, (uint16_t)n0l, 1, 0},
+                {in_off, in_len, (uint32_t)n0l, (uint16_t)n1l, 1, 0},
+            };
+            memcpy(p + idx_off, e, sizeof e);
+            memcpy(p + idx_off + sizeof e, n0, n0l);
+            memcpy(p + idx_off + sizeof e + n0l, n1, n1l);
+            NSString *img_path = [sib2 stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s.img", DMSH_CHAIN]];
+            [buf writeToFile:img_path atomically:YES];
+        }
+
+        // Seed primary with 00112233aabbccdd so we verify primary ownership wins over sibling 1
+        g_shmap[@"00112233aabbccdd"] = @"vertex";
+        g_sib_libs = nil; g_shlib = nil;
+        NSString *ptsv = [dir stringByAppendingPathComponent:@"programs.tsv"];
+        put(dir, @"programs.tsv", [NSString stringWithFormat:
+            @"# multi-program test\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n",
+            own_idx, dir, [dir stringByAppendingPathComponent:@"shader_map.tsv"],
+            sib1_idx, sib1, [sib1 stringByAppendingPathComponent:@"shader_map.tsv"],
+            sib2_idx, sib2, [sib2 stringByAppendingPathComponent:@"shader_map.tsv"],
+            vk_idx, sib1,
+            dup_idx, sib1, [sib1 stringByAppendingPathComponent:@"shader_map.tsv"]]);
+        setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+        dm_programs_each(shmap_add_sibling_cb, NULL);
+        unsetenv("DM_PROGRAMS");
+
+        EXPECT_EQ("exactly two distinct NVN sibling libraries registered", 2, (long long)g_sib_libs.count);
+        EXPECT_EQ("primary keeps ownership of shared key", 0, msl_lib_index(@"00112233aabbccdd_b"));
+        EXPECT_EQ("sibling 1 key merged into g_shmap", 1, [shader_stage(@"cccc000000000003") isEqualToString:@"pixel"]);
+        EXPECT_EQ("sibling 1 key maps to library 1", 1, msl_lib_index(@"cccc000000000003_b"));
+        EXPECT_EQ("sibling 2 key merged into g_shmap", 1, [shader_stage(@"dddd000000000004") isEqualToString:@"compute"]);
+        EXPECT_EQ("sibling 2 upscaler key recorded", 1, [g_up_keys containsObject:@"dddd000000000004"]);
+        EXPECT_EQ("sibling 2 key maps to library 2", 2, msl_lib_index(@"dddd000000000004_b"));
+        EXPECT_EQ("sibling 1 tables remain lazy until first load", 0, atomic_load(&g_sib_libs[0]->tables_loaded));
+        EXPECT_EQ("sibling 2 tables remain lazy until first load", 0, atomic_load(&g_sib_libs[1]->tables_loaded));
+
+        msl_sib_tables_load(g_sib_libs[0]);
+        EXPECT_EQ("sibling 1 c1_full loaded against its own stamp", 1, g_sib_libs[0]->c1_full_valid && [g_sib_libs[0]->c1_full containsObject:@"cccc000000000003"]);
+        EXPECT_EQ("sibling 1 cb_extent loaded against its own stamp", 1, [g_sib_libs[0]->cb_ext[@"cccc000000000003"] isEqualToString:@"1:128"]);
+        NSDictionary *j1 = pre_json(@"cccc000000000003");
+        EXPECT_EQ("pre_json reads sibling 1 folder reflection", 1, [j1[@"entry"] isEqualToString:@"main0"]);
+
+        msl_sib_tables_load(g_sib_libs[1]);
+        EXPECT_EQ("sibling 2 packed .img c1_full loaded against its own stamp", 1, g_sib_libs[1]->c1_full_valid && [g_sib_libs[1]->c1_full containsObject:@"dddd000000000004"]);
+        EXPECT_EQ("sibling 2 packed .img cb_extent loaded against its own stamp", 1, [g_sib_libs[1]->cb_ext[@"dddd000000000004"] isEqualToString:@"2:256"]);
+        NSDictionary *j2 = pre_json(@"dddd000000000004");
+        EXPECT_EQ("pre_json reads sibling 2 packed .img reflection", 1, [j2[@"entry"] isEqualToString:@"main0"]);
+        EXPECT_EQ("pre_lib_absent finds sibling 2 packed .img file", 0, pre_lib_absent(@"dddd000000000004", @"_b.json"));
+
+        msl_image_reset();
+        EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
+        g_sib_libs = nil; g_shlib = nil;
+    }
 
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);

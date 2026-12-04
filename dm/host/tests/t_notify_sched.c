@@ -1,28 +1,51 @@
-// A high-priority same-core notification thread must yield its guest core while
-// its HLE blocks on the host condition variable, then resume notification delivery.
+// A blocking notification thread yields its guest core and can be suspended
+// with its guest context available while it is waiting for a message.
 #include "../dm.h"
 #include <assert.h>
 #include <signal.h>
 #include <stdatomic.h>
 #include <unistd.h>
+static void *test_guest_sym(const char *name);
+#define guest_sym test_guest_sym
 #include "../hle_thread.c"
-static int observed_wait(pthread_cond_t *, pthread_mutex_t *);
-#define pthread_cond_wait observed_wait
 #ifndef HLE_OE_SOURCE
 #define HLE_OE_SOURCE "../hle_oe.c"
 #endif
 #include HLE_OE_SOURCE
+#undef guest_sym
 void dm_host_shutdown_then(const char *why, void (*then)(void *), void *arg) { (void)why; (void)then; (void)arg; }   // oe::ExecuteProgram: not exercised here
 void dm_host_shutdown(const char *why) { (void)why; }
 void dm_hid_opmode_changed(void) {}   // hle_hid.c: the npads follow the mode; not exercised here
 unsigned dm_account_pushed_users(void) { return 0; }
-#undef pthread_cond_wait
-static _Atomic int waiting, resumed, finish;
+static _Atomic int waiting, resumed;
 static uint32_t message;
 static thr_t *notifier;
-static int observed_wait(pthread_cond_t *cv, pthread_mutex_t *mu) {
-    if (cv == &g_mq_cond) atomic_fetch_add(&waiting, 1);
-    return pthread_cond_wait(cv, mu);
+typedef struct { uint32_t write, read; } test_event;
+static uint32_t create_event(void *p, int mode, int interprocess) {
+    assert(mode == 1 && interprocess);
+    uint64_t r[32] = {0};
+    assert(svc_thread(0x45, r) && !r[0]);
+    *(test_event *)p = (test_event){(uint32_t)r[1], (uint32_t)r[2]};
+    return 0;
+}
+static uint32_t writable_event(const void *p) { return ((const test_event *)p)->write; }
+static void wait_event(void *p) {
+    test_event *event = p;
+    uint64_t r[100] = {0, (uint64_t)&event->read, 1, (uint64_t)-1, [19] = 0x1234, [99] = 0x5678};
+    // The SDK's inter-process SystemEvent wait enters WaitSynchronization
+    // through a gate frame, then consumes the signal for an auto-clear event.
+    thr_svc_enter(r, 0x100);
+    atomic_fetch_add(&waiting, 1);
+    assert(svc_thread(0x18, r) && !r[0]);
+    thr_svc_leave();
+    r[0] = event->read;
+    assert(svc_thread(0x17, r));
+}
+static void *test_guest_sym(const char *name) {
+    if (!strcmp(name, "_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb")) return create_event;
+    if (!strcmp(name, "_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE")) return writable_event;
+    if (!strcmp(name, "_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE")) return wait_event;
+    return NULL;
 }
 void dm_audio_suspend(int on) { (void)on; }
 void guest_clock_freeze_for(int reason, int on) { (void)reason; (void)on; }
@@ -38,8 +61,10 @@ static void notify(uint64_t unused) {
     assert(!atomic_load(&cur()->qos_pending));
     g_unlock();
     message=h_oe_PopMsg();
+    g_lock();
+    assert(cur()->native_wait == 0 && thr_runnable(cur()));
+    g_unlock();
     atomic_store(&resumed, 1);
-    while (!atomic_load(&finish)) sched_yield();
 }
 // The real thread_main registers the pthread and waits for StartThread. Only
 // the assembly transition to a guest stack is replaced by this C entry point.
@@ -51,13 +76,14 @@ void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) {
 }
 static void until_waiting(int count) {
     while (atomic_load(&waiting) < count) sched_yield();
-    // observed_wait publishes while holding the queue mutex: acquiring it
-    // here guarantees the notifier has entered pthread_cond_wait.
-    pthread_mutex_lock(&g_mq_lock); pthread_mutex_unlock(&g_mq_lock);
-    g_lock();
-    assert(!thr_runnable(notifier));
-    assert(notifier->nhand == 0);
-    g_unlock();
+    for (;;) {
+        g_lock();
+        int blocked = notifier->wkind == 4;
+        if (blocked) assert(!thr_runnable(notifier) && !notifier->nhand);
+        g_unlock();
+        if (blocked) return;
+        sched_yield();
+    }
 }
 int main(int argc, char **argv) {
     (void)argv;
@@ -75,31 +101,30 @@ int main(int argc, char **argv) {
     r[1] = handle;
     assert(svc_thread(0x0C, r) && r[0] == 0 && r[1] == 26);
     r[0] = handle;
-    // Unpatched PopNotificationMessage strands this StartThread handoff: the
-    // notifier sleeps in the HLE while still counted as runnable on core 0.
+    // A notifier waiting on an empty queue must yield to its same-core starter.
     assert(svc_thread(0x09, r) && r[0] == 0);
     until_waiting(1);
     dm_yield_to_core_peers(0);
     dm_yield_to_core_peers(1);
-    // A wake without a message must wait again without leaking native-wait
-    // depth or restoring the handoff that ended at the first blocking boundary.
-    pthread_mutex_lock(&g_mq_lock);
-    pthread_cond_broadcast(&g_mq_cond);
-    pthread_mutex_unlock(&g_mq_lock);
+    // An event signal without a queued message must send the notifier back to sleep.
+    hle_signal_system_event(g_mq_ev);
     until_waiting(2);
     dm_yield_to_core_peers(0);
     dm_yield_to_core_peers(1);
+    r[0] = handle; r[1] = 1;
+    assert(svc_thread(0x32, r) && !r[0]);
+    hz_ctx_t context;
+    r[0] = (uint64_t)&context; r[1] = handle;
+    assert(svc_thread(0x33, r) && !r[0]);
+    assert(context.r[19] == 0x1234 && context.sp == 0x5678 && context.pc == 0x100);
     dm_focus_set(2);
-    while (!atomic_load(&resumed)) sched_yield();
-    g_lock();
-    assert(notifier->native_wait == 0 && thr_runnable(notifier));
-    assert(notifier->nhand == 0);
-    g_unlock();
-    atomic_store(&finish, 1);
+    assert(!atomic_load(&resumed));
+    r[0] = handle; r[1] = 0;
+    assert(svc_thread(0x32, r) && !r[0]);
     r[1] = (uint64_t)&handle; r[2] = 1; r[3] = (uint64_t)-1;
     assert(svc_thread(0x18, r) && r[0] == 0);
-    assert(message==15);
+    assert(atomic_load(&resumed) && message == 15);
     r[0] = handle; assert(svc_thread(0x16, r) && r[0] == 0);
-    puts("real thread registration, deferred QoS, start/exit, native wait and notification delivery passed");
+    puts("thread registration, deferred QoS, start/exit, notification wait, pause/context and delivery passed");
     return 0;
 }

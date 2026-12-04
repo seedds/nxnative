@@ -185,7 +185,7 @@ class PackReuse(unittest.TestCase):
             'pso/gpu-prewarm-00.mtl4a': b'bases', 'pso/gpu-prewarm-00.keys': b'DMPSOIX1', 'pso/prewarm.tsv': b'stamp',   # --prebake's files and their index
             'env.txt': b'DM_TEST=1', 'split.tsv': b'split', 'icon.jpg': b'jpeg', 'source/launcher.c': b'launcher',
             'host/romfs_image.h': b'validator', 'host/save_sync.c': b'sync', 'host/save_sync.h': b'sync api', 'host/save_sync_apple.m': b'apple sync', 'host/session_events.c': b'events', 'host/session_events.h': b'events api', 'tools/romfs.py': b'reader', 'tools/nso_syms.py': b'symbols',
-            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/SaveSyncReport.swift': b'report',
+            'source/Launcher.swift': b'window', 'ios/Sources/LauncherSettings.swift': b'model', 'ios/Sources/LauncherRow.swift': b'rows', 'ios/Sources/LauncherUsers.swift': b'users', 'ios/Sources/SaveSyncReport.swift': b'report',
             'ios/Sources/PrewarmUpload.swift': b'upload',
         }
         for n in pack_app.TABLES: files['profile/' + n] = n.encode()
@@ -321,8 +321,9 @@ class PackReuse(unittest.TestCase):
         names = ['dmhost', 'patched/main.patched.bin', 'patched/main.fixups.tsv', 'patched/main.gates.tsv', 'patched/main.cuts.tsv',
                  'patched/main.obs.tsv', 'patched/nro.tsv', 'msl/k.metallib', 'msl/k.json', 'msl/inputs.tsv', 'font/nintendo_ext.ttf',
                  'pso/gpu.mtl4a', 'pso/prebuilt.tsv', 'pso/rest_pairs.tsv', 'pso/archive.tsv', 'pso/gpu-prewarm-00.mtl4a', 'pso/gpu-prewarm-00.keys', 'pso/prewarm.tsv', 'env.txt', 'icon.jpg', 'source/launcher.c',
-                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
-                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m']   # the cloud-save code the launcher links (its send after the host exits)
+                 'tools/nso_syms.py', 'source/Launcher.swift', 'ios/Sources/LauncherSettings.swift', 'ios/Sources/LauncherRow.swift', 'ios/Sources/LauncherUsers.swift', 'ios/Sources/SaveSyncReport.swift',   # the settings window's sources
+                 'host/save_sync.c', 'host/save_sync.h', 'host/save_sync_apple.m', 'host/hle_account_users.c', 'host/account_users.h',   # the cloud-save and local-account code the launcher links
+                 'host/input_map.h', 'host/dm_input.h']   # the host's input-map parser shared with the launcher
         names += ['profile/' + n for n in pack_app.TABLES]
         for name in names:
             with self.subTest(name=name):
@@ -388,7 +389,7 @@ class PackReuse(unittest.TestCase):
         events = next(c for c in self.commands if Path(c[0]).name == 'clang' and '-o' in c and c[-1].endswith('session_events.c'))
         self.assertIn(events[events.index('-o') + 1], s)   # session_events.c's object: pre-spawn boot_failed events under DM_EVENTS
         self.assertEqual([Path(x).name for x in s if x.endswith('.swift')], [
-            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
+            'Launcher.swift', 'LauncherSettings.swift', 'LauncherRow.swift', 'LauncherUsers.swift', 'SaveSyncReport.swift', 'PrewarmUpload.swift',
         ])
 
     def test_selected_file_modes_and_file_additions_and_removals_invalidate(self):
@@ -546,6 +547,8 @@ class PackReuse(unittest.TestCase):
             ('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi', False, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, True, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, False, True),
+            (pack_app.nso_syms._INPUT_STREAM_OPEN_EVENT, True, False),
+            (pack_app.nso_syms._INPUT_STREAM_OPEN_EVENT, False, True),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', True, False),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', False, True),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE', False, True),
@@ -982,6 +985,133 @@ class App(unittest.TestCase):
             r = run(pack('Rebuilt', listed))
             self.assertEqual((r['DM_FPS_TARGET'], r['DM_LANG']), ('60', 'ja'))   # falls back to the new build's tested default; the other saved choices still hold
             self.assertIn('saved choice DM_FPS_TARGET=30 ignored', (self.tmp / f'home/Library/Logs/nxnative/{TID}.log').read_text())
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_saved_controls(self):
+        """launcher.DM_KEYMAP and launcher.DM_PAD_MAP: saved choices validated whole by input_map_valid() (input_map.h) across both
+        apps without launcher.json and apps with launcher.json; launch env > player env.txt > saved choices, and DM_SAVED_CHOICES=0 ignores them."""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'   # never a real game's domain
+        listed = {'schema': 1, 'game': TID, 'settings': [
+            {'env': 'DM_FPS_TARGET', 'kind': 'choice', 'section': 'Game', 'label': 'Frame rate', 'note': '', 'default': '60', 'options': [['30', '30 fps'], ['60', '60 fps']]},
+        ]}
+        (self.tmp / 'controls_settings.json').write_text(json.dumps(listed))
+        a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Controls.app'); a.icon = None; a.bundle_id = domain
+        with mock.patch.object(pack_app, 'sign', lambda *x: None), mock.patch('sys.stdout'): pack_app.pack(a)   # no launcher.json
+        b = types.SimpleNamespace(**vars(self.args)); b.out = str(self.tmp / 'ControlsWithSettings.app'); b.icon = None; b.bundle_id = domain; b.settings = str(self.tmp / 'controls_settings.json')
+        with mock.patch.object(pack_app, 'sign', lambda *x: None), mock.patch('sys.stdout'): pack_app.pack(b)   # with launcher.json (Swift LauncherModel runs too)
+        app, app_with_settings = Path(a.out), Path(b.out)
+        log = self.tmp / f'home/Library/Logs/nxnative/{TID}.log'
+
+        def run(target=app, **env):
+            p = self.launch(app=target, **env); out = p.communicate(timeout=30)[0].decode()
+            self.assertEqual(p.returncode, 7, out)
+            return self.host_run(), log.read_text()
+
+        def save(key, *value): subprocess.run(['defaults', 'write', domain, f'launcher.{key}', *value], check=True)
+        sup_env = self.tmp / f'home/Library/Application Support/nxnative/{TID}/env.txt'
+        try:
+            r, text = run()
+            self.assertEqual((r.get('DM_KEYMAP'), r.get('DM_PAD_MAP')), (None, None))
+            save('DM_KEYMAP', '-string', 'A=40,B=38,RUp=126,SL=18'); save('DM_PAD_MAP', '-string', 'A=B,B=A,X=Y,Y=X')
+            r, text = run()
+            self.assertEqual((r['DM_KEYMAP'], r['DM_PAD_MAP']), ('A=40,B=38,RUp=126,SL=18', 'A=B,B=A,X=Y,Y=X'))
+            self.assertIn('launcher: env DM_KEYMAP=A=40,B=38,RUp=126,SL=18 (saved choice)', text)
+            # Also verified through Swift LauncherModel (launcher.json present, --no-launcher and window.show=false)
+            save('DM_FPS_TARGET', '-string', '30')
+            r, text = run(app_with_settings, DM_LAUNCHER='0')
+            self.assertEqual((r['DM_FPS_TARGET'], r['DM_KEYMAP'], r['DM_PAD_MAP']), ('30', 'A=40,B=38,RUp=126,SL=18', 'A=B,B=A,X=Y,Y=X'))
+            subprocess.run(['defaults', 'write', domain, 'window.show', '-bool', 'false'], check=True)
+            r, text = run(app_with_settings, DM_LAUNCHER='1')
+            self.assertEqual((r['DM_FPS_TARGET'], r['DM_KEYMAP'], r['DM_PAD_MAP']), ('30', 'A=40,B=38,RUp=126,SL=18', 'A=B,B=A,X=Y,Y=X'))
+            subprocess.run(['defaults', 'delete', domain, 'window.show'], check=True)
+            # Launch override wins and is recorded in DM_ENV_LAUNCH_KEYS
+            r, text = run(app_with_settings, DM_KEYMAP='X=7')
+            self.assertEqual((r['DM_KEYMAP'], r['DM_PAD_MAP']), ('X=7', 'A=B,B=A,X=Y,Y=X'))
+            self.assertIn('DM_KEYMAP', r['DM_ENV_LAUNCH_KEYS'].split())
+            self.assertIn('saved choice DM_KEYMAP=A=40,B=38,RUp=126,SL=18 not used: DM_KEYMAP=X=7 is set', text)
+            # Player env.txt wins over saved choice
+            sup_env.parent.mkdir(parents=True, exist_ok=True); sup_env.write_text('DM_PAD_MAP=Y=X\n')
+            try:
+                r, text = run()
+                self.assertEqual((r['DM_KEYMAP'], r['DM_PAD_MAP']), ('A=40,B=38,RUp=126,SL=18', 'Y=X'))
+                self.assertIn('saved choice DM_PAD_MAP=A=B,B=A,X=Y,Y=X not used', text)
+            finally: sup_env.unlink()
+            # DM_SAVED_CHOICES=0 ignores saved controls while keeping them stored
+            r, text = run(DM_SAVED_CHOICES='0')
+            self.assertEqual((r.get('DM_KEYMAP'), r.get('DM_PAD_MAP')), (None, None))
+            self.assertIn('saved controls ignored (DM_SAVED_CHOICES=0)', text)
+            self.assertEqual(subprocess.run(['defaults', 'read', domain, 'launcher.DM_KEYMAP'], capture_output=True, text=True).stdout.strip(), 'A=40,B=38,RUp=126,SL=18')
+            # Invalid values (including modifier-only keycode 56) are ignored whole; valid peer still applies
+            for bad in ('Q=1', 'A=40,Q=1', 'A=128', 'A=56', 'A=63', 'A=abc', 'A=LUp'):
+                with self.subTest(bad=bad):
+                    save('DM_KEYMAP', '-string', bad)
+                    r, text = run()
+                    self.assertNotIn('DM_KEYMAP', r)
+                    self.assertEqual(r['DM_PAD_MAP'], 'A=B,B=A,X=Y,Y=X')
+                    self.assertIn(f'saved choice DM_KEYMAP={bad} ignored: the host does not take it', text)
+            for bad in ('A=40', 'A=LUp', 'SL=A', ''):
+                with self.subTest(bad_pad=bad):
+                    save('DM_PAD_MAP', '-string', bad)
+                    r, text = run()
+                    self.assertNotIn('DM_PAD_MAP', r)
+                    self.assertIn(f'saved choice DM_PAD_MAP={bad} ignored', text)
+            save('DM_PAD_MAP', '-float', '1.5')
+            r, text = run()
+            self.assertNotIn('DM_PAD_MAP', r)
+            self.assertIn('saved choice for DM_PAD_MAP ignored: not a string', text)
+        finally:
+            subprocess.run(['defaults', 'delete', domain], capture_output=True)
+            Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)
+
+    def test_local_users_and_per_user_post_exit_sync(self):
+        """Mac launcher reads account.user from app preferences, validates against <DM_SAVE>.users, respects DM_USER and DM_SAVE overrides,
+        keeps DM_SAVE on the title's save root (so pso_user.tsv stays shared), and uploads user N's save_userN to save_userN.dmsync on exit."""
+        domain = f'org.nxnative.test.{uuid.uuid4().hex}'
+        app = self.tmp / 'Users.app'; shutil.rmtree(app, ignore_errors=True)
+        args = argparse.Namespace(**{**vars(self.args), 'out': str(app), 'bundle_id': domain})
+        with contextlib.redirect_stdout(io.StringIO()): pack_app.pack(args)
+        home = self.tmp / 'home-users'; sup = home / f'Library/Application Support/nxnative/{TID}'
+        cloud = self.tmp / 'cloud-users'; custom_save = self.tmp / 'custom-save/save'
+        (sup / 'save').mkdir(parents=True, exist_ok=True)
+        (sup / 'save_user2').mkdir(parents=True, exist_ok=True)
+        (sup / 'save/p1.bin').write_bytes(b'user1-data')
+        (sup / 'save_user2/p2.bin').write_bytes(b'user2-data')
+        (sup / 'save.users').write_text('nxnative-users-2 03\nname 2 Alice\n')
+        custom_save.mkdir(parents=True, exist_ok=True)
+        (custom_save.parent / 'save.users').write_text('nxnative-users-2 05\nname 3 Carol\n')
+
+        def run(**extra):
+            env = dict(HOME=str(home), PATH='/usr/bin:/bin', DM_LAUNCHER='0', **extra)
+            p = subprocess.run([app / 'Contents/MacOS/nxnative'], env=env, capture_output=True, text=True, timeout=30)
+            self.assertEqual(p.returncode, 7, p.stderr)
+            return dict(line.split('=', 1) for line in (home / 'host_run.txt').read_text().splitlines() if '=' in line)
+
+        try:
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '2'], check=True)
+            subprocess.run(['defaults', 'write', domain, 'cloudSaves.folder', '-string', str(cloud)], check=True)
+            r = run()
+            self.assertEqual(r.get('DM_USER'), '2')
+            self.assertEqual(r.get('DM_SAVE'), str(sup / 'save'))
+            self.assertEqual(r.get('DM_SAVE_SYNC'), str(cloud))
+            self.assertTrue((cloud / TID / 'save_user2.dmsync').is_file())
+            self.assertFalse((cloud / TID / 'save.dmsync').exists())
+            # Launch DM_USER=1 overrides saved account.user=2 and uploads user 1 to save.dmsync
+            r = run(DM_USER='1')
+            self.assertEqual(r.get('DM_USER'), '1')
+            self.assertTrue((cloud / TID / 'save.dmsync').is_file())
+            # Unregistered saved slot (3) or invalid slot (9) falls back to User 1 (DM_USER unset)
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '3'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
+            # DM_SAVE override reads its own <DM_SAVE>.users registry (where slot 3 IS registered)
+            r = run(DM_SAVE=str(custom_save), DM_SAVE_SYNC='0')
+            self.assertEqual(r.get('DM_SAVE'), str(custom_save))
+            self.assertEqual(r.get('DM_USER'), '3')
+            subprocess.run(['defaults', 'write', domain, 'account.user', '-string', '9'], check=True)
+            r = run(DM_SAVE_SYNC='0')
+            self.assertNotIn('DM_USER', r)
         finally:
             subprocess.run(['defaults', 'delete', domain], capture_output=True)
             Path(os.path.expanduser(f'~/Library/Preferences/{domain}.plist')).unlink(missing_ok=True)

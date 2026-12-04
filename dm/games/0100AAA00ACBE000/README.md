@@ -5,7 +5,7 @@ Switch update 1.0.3 (`v196608`) uses Nintendo SDK 4.5.0 and NVN. The Mac develop
 ## What it needs
 
 - [`game.tsv`](game.tsv) registers the update and its three modules, `main`, the SDK's GLSLC module `subsdk0`, and `sdk`. The NPDM declares zero system resource, so the SDK took a 3.14 GB heap within the 3.25 GB heap region.
-- The four `nx/*.nvn` files supply [five shaders](shader_map.tsv), one vertex and four pixel. The standard splitter and Mac shader build handled all five, and the registered tables match the split byte for byte.
+- The four `nx/*.nvn` files supply five shaders, one vertex and four pixel. The standard splitter and Mac shader build handled all five.
 - The game uses the existing SDK 4 and NVN paths.
 
 ## Frame rate

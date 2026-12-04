@@ -154,10 +154,14 @@ static int input_start_capture_locked(void) {
 
 // The route listener runs on its own control queue. Preserve the streams and their start requests
 // through a missing device or failed reopen, so a later device event or Start can bring them back.
+void dm_audio_input_watch(void) { dm_audio_input_platform_listen(); }
+
 void dm_audio_input_route_changed(void) {
     pthread_mutex_lock(&input_lock);
     if (input_started_count && dm_audio_input_platform_route_changed()) input_start_capture_locked();
     pthread_mutex_unlock(&input_lock);
+    const char *enabled = getenv("DM_MIC");
+    if (enabled && !strcmp(enabled, "1")) dm_audio_input_device_changed();
 }
 
 static void input_stop_locked(dm_audio_input_stream *s) {

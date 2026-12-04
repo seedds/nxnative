@@ -33,6 +33,7 @@ The unsigned IPA targets arm64 devices running iOS 26.0 or later. It includes th
 ## Found on this game
 
 - [Control-first shader descriptors in main](../../../docs/reference/shaders.md#control-first-shader-descriptors-in-main).
+- [The same texture attached at two colour slots](../../../docs/reference/rendering.md#the-same-texture-attached-at-two-colour-slots) (active-owner switching for `c0` = `c1` passes writing `c1` alone).
 - Prior bring-up found a [jump-table register tracking error in 1.0.0](../../../docs/reference/rewriter.md#vector-registers-read-as-writes-of-the-jump-table-index) and an [adjustable clock snapshot crash](../../../docs/reference/services.md#steady-clock-clock-snapshots-and-user-clocks). Version 1.0.2 rewrites and reaches clock confirmation with the shared implementations.
 - The island tutorial reaches the existing [Metal texture mip limit](../../../docs/reference/rendering.md#texture-fields-metal-refuses). A 128 × 256 texture requests 15 levels and the host keeps the nine that Metal supports. The captured island frame renders, with no visual comparison against the console for this texture.
 

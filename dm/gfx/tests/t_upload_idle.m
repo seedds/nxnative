@@ -37,7 +37,10 @@ int main(void) { @autoreleasepool {
     mtl_init();
     uint64_t idle = up_idle_period();
     const char *env = getenv("DM_NVN_UPLOAD_IDLE_MS");
-    CHECK(idle == (env ? strtoull(env, NULL, 10) * 1000000 : 0), "idle period matches the setting, defaulting to zero");
+    uint64_t want_ms = env ? strtoull(env, NULL, 10) : up_idle_default_ms(g_dev.recommendedMaxWorkingSetSize);
+    CHECK(idle == want_ms * 1000000, "idle period matches the setting or working-set default");
+    CHECK(up_idle_default_ms(5ull << 30) == 2000 && up_idle_default_ms(6ull << 30) == 0 && up_idle_default_ms(0) == 0,
+          "default upload staging idle period is 2000 ms under 6 GiB working set and 0 otherwise");
     output = [g_dev newBufferWithLength:MAX_COPIES * EDGE options:MTLResourceStorageModeShared];
     memset(output.contents, 0, output.length);
     res_add(output);

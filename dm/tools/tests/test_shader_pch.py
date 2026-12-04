@@ -227,6 +227,26 @@ class SpawnAndIosTools(Tmp):
         with mock.patch.dict(ios_metal._tools, {}, clear=True), mock.patch.object(subprocess, 'run', side_effect=OSError('no xcrun')):
             self.assertEqual(ios_metal.tools(), (ios_metal.METAL, ios_metal.METALLIB))
 
+    @unittest.skipUnless(has_sdk('macosx'), 'no macOS Metal compiler')
+    def test_mac_direct_tools_match_xcrun_bytes_and_require_isysroot(self):
+        src = self.tmp / 's.metal'
+        src.write_text('#include <metal_stdlib>\n#include <simd/simd.h>\nusing namespace metal;\n' + SHADERS['fragment_many'])
+        metal = subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metal'], capture_output=True, text=True, check=True).stdout.strip()
+        sdk = subprocess.run(['xcrun', '-sdk', 'macosx', '--show-sdk-path'], capture_output=True, text=True, check=True).stdout.strip()
+        mlib = subprocess.run(['xcrun', '-sdk', 'macosx', '-f', 'metallib'], capture_output=True, text=True, check=True).stdout.strip()
+        a1, l1, a2, l2, a_nosdk = (self.tmp / n for n in ('xc.air', 'xc.metallib', 'dir.air', 'dir.metallib', 'nosdk.air'))
+        with open(src, 'rb') as f:
+            subprocess.run([*MAC, *ios_metal.DEPTH, '-x', 'metal', '-', '-o', a1], stdin=f, check=True, capture_output=True)
+        subprocess.run(['xcrun', '-sdk', 'macosx', 'metallib', a1, '-o', l1], check=True, capture_output=True)
+        dmsh_pch.compile([metal, '-isysroot', sdk, *MAC[4:], *ios_metal.DEPTH], str(src), str(a2))
+        dmsh_pch.spawn_run([mlib, str(a2), '-o', str(l2)], check=True)
+        self.assertEqual(a1.read_bytes(), a2.read_bytes())
+        self.assertEqual(l1.read_bytes(), l2.read_bytes())
+        env = {k: v for k, v in os.environ.items() if k != 'SDKROOT'}
+        with open(src, 'rb') as f:
+            subprocess.run([metal, *MAC[4:], *ios_metal.DEPTH, '-x', 'metal', '-', '-o', a_nosdk], stdin=f, env=env, check=True, capture_output=True)
+        self.assertNotEqual(a2.read_bytes(), a_nosdk.read_bytes())
+
     @unittest.skipUnless(has_sdk('iphoneos'), 'no iOS Metal compiler')
     def test_ios_direct_tools_match_xcrun_bytes(self):
         src = self.tmp / 's.metal'

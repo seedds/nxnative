@@ -58,7 +58,13 @@ class StorageBounds(unittest.TestCase):
         self.assertRegex(msl, r'(_\d+) \? \(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[\1 \? _\d+ : 0\] : 0u')
         self.assertRegex(msl, r'if \(_\d+\)\s*\{\s*\(\*spvDescriptorSet0\.cp_s\d+\)\._m0\[_\d+ \? _\d+ : 0\] = ')
         self.assertEqual(len(re.findall(r'< %s' % t, msl)), 3, msl)   # uniform load + uniform store + c[0] load
-        self.assertEqual(msl.count('dmsh_sparse_storage_address('), 2, msl)  # helper plus the sized c[0] load
+        self.assertEqual(msl.count('dmsh_sparse_storage_load('), 2, msl)  # helper plus the sized c[0] load
+        self.assertNotIn('dmsh_sparse_storage_store(', msl)
+        self.assertNotIn('dmsh_sparse_storage_address(', msl)
+        import dmsh_rewrite
+        plain = dmsh_rewrite.sparse_storage_inline(msl, 'cs')
+        self.assertIn('\nstatic\nuint dmsh_sparse_storage_load(', plain)
+        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(plain, 'ms'))
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]
@@ -81,21 +87,20 @@ class StorageBounds(unittest.TestCase):
         self.assertEqual([b.get('sbx') for b in push], [0])
 
     def test_first_store_hoists_real_bounded_words(self):
-        # Maxwell STG.E.32 [Ra + imm24], Rs at byte offsets 0, 4, 8 storing RZ (0u) into c[0][0x110]
-        def stg_off(a, rs, off): return 0xeed8 << 48 | 4 << 48 | 1 << 45 | (off & 0xffffff) << 20 | PT << 16 | a << 8 | rs
-        body = (iadd_c(2, RZ, 0, 0x110, cc=True), iadd_c(3, RZ, 0, 0x114, x=True),
-                stg_off(2, RZ, 0), stg_off(2, RZ, 4), stg_off(2, RZ, 8), EXIT)
-        _, msl, _ = self.translate(dict(stage='cs', shared=0x1000), code(*body))
+        # Maxwell STG.E.32 [Ra + imm24], Rs at byte offsets 0, 4, 8 storing RZ (0u) into c[0][0x310] under a first-invocation guard,
+        # plus an unconditional word-1 store that stays in the shader (verifying both IR-level first_store hoisting and bounded word-1 lowering).
+        def stg_off(a, rs, off, pred=PT): return 0xeed8 << 48 | 4 << 48 | 1 << 45 | (off & 0xffffff) << 20 | pred << 16 | a << 8 | rs
+        s2r_ctaid_x = 0xf0c8 << 48 | PT << 16 | 0x25 << 20 | 4
+        iadd_neg_tid = 0x5c10 << 48 | PT << 16 | 1 << 49 | RZ << 20 | 5 << 8 | 6
+        isetp_ne = 0x5b60 << 48 | 5 << 49 | PT << 39 | 7 << 20 | PT << 16 | 6 << 8 | 0 << 3 | PT
+        body = (s2r_ctaid_x, s2r_tid(5), shl_i(7, 4, 5), iadd_neg_tid, isetp_ne,
+                iadd_c(2, RZ, 0, 0x310, cc=True), iadd_c(3, RZ, 0, 0x314, x=True),
+                stg_off(2, RZ, 0, pred=8), stg_off(2, RZ, 4, pred=8), stg_off(2, RZ, 8, pred=8),
+                stg_off(2, RZ, 4), EXIT)
+        res, msl, _ = self.translate(dict(stage='cs', shared=0x1000), code(*body))
+        self.assertEqual(res.get('first_store'), [{'reg': 0, 'word': 0, 'value': 0}, {'reg': 0, 'word': 1, 'value': 0}, {'reg': 0, 'word': 2, 'value': 0}])
         self.assertRegex(msl, r'\(\*spvDescriptorSet0\.cp_s0\)\._m0\[int\(_\d+\)\] = 0u;')
-        m = re.search(r'kernel void main0\([^\n]*\)\n\{\n(.*?)\n\}', msl, re.S)
-        self.assertIsNotNone(m, msl)
-        sys.path.insert(0, str(Path(__file__).resolve().parent))
-        import test_dmsh_first_store
-        import dmsh_rewrite
-        src = (test_dmsh_first_store.BODY % (5, '!=')).replace('        (*spvDescriptorSet0.cp_s0)._m0[1] = 0u;\n', m.group(1) + '\n')
-        out, stores = dmsh_rewrite.first_store(src, [32, 1, 1])
-        self.assertEqual(stores, [('cp_s0', 0, 0), ('cp_s0', 1, 0), ('cp_s0', 2, 0)])
-        self.assertNotIn('if (!_71)', out)
+        self.assertEqual(msl.count('dmsh_sparse_storage_store('), 2, msl)   # definition + the unconditional word-1 store only
 
     def test_raw_load_caches_pool_index_for_a_store_in_a_subroutine(self):
         # CAL at 0x28 targets the STG at 0x48. Both functions use the same raw address.
@@ -118,9 +123,12 @@ class StorageBounds(unittest.TestCase):
                 body = (inst(*pointer) + inst(*S2R_R5) + inst(*waiting(LDG_R8_R5_UR4)) + inst(*MOV_R20_UR4) + inst(*MOV_R21_UR5) + inst(*ATOMG_ADD) +
                         inst(*waiting(suatom(8))) + inst(*waiting(suatom(6))) + inst(*A_EXIT))
                 _, msl, _ = self.translate(dict(stage='cs', arch='sm86', nvn2_cs=[1, 0, 0, 0x40, 0, 0, 0, 0x10]), body)
+                self.assertEqual('dmsh_sparse_storage_load(' in msl, sparse)
                 self.assertEqual('dmsh_sparse_storage_address(' in msl, sparse)
                 if sparse:
                     self.assertRegex(msl, r'atomic_fetch_add_explicit\(\(device atomic_uint\*\)&?\*?\(?reinterpret_cast<device uint\*>')
+                import dmsh_rewrite
+                msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.select_guards(msl), 'cs')
                 p = Path(d) / 'k.metal'; p.write_text(msl)
                 r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-std=metal3.1', '-c', str(p), '-o', str(Path(d) / 'k.air')], capture_output=True, text=True)
                 self.assertEqual(r.returncode, 0, r.stderr)

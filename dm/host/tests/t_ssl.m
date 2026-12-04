@@ -345,7 +345,9 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (argc == 2 && !strcmp(argv[1], "offline")) return offline_checks("offline", 0);
     if (argc == 2 && !strcmp(argv[1], "lan")) return offline_checks("lan", 1);
     if (argc != 3) { fprintf(stderr, "usage: t_ssl offline | t_ssl lan | t_ssl <ca.pem> <port> (test_ssl_transport.py)\n"); return 2; }
-    g_ca_pem = [NSData dataWithContentsOfFile:[NSString stringWithUTF8String:argv[1]]];
+    NSString *ca_path = [NSString stringWithUTF8String:argv[1]];
+    if (!ca_path) return 2;
+    g_ca_pem = [NSData dataWithContentsOfFile:ca_path];
     g_port = (unsigned)strtoul(argv[2], NULL, 10);
     if (!g_ca_pem.length || !g_port) return 2;
     setenv("DM_NETWORK", "online", 1);

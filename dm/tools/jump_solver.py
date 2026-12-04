@@ -1289,7 +1289,15 @@ class Function:
                             self.put(st, k, d1, v1 if v1 is not None else self.fresh(st, k, d1[0], d1[1]))
                             self.put(st, k, d2, v2 if v2 is not None else self.fresh(st, k, d2[0], d2[1]))
                             reloaded = True
-            if not reloaded: self.unknown(st, k)
+            if not reloaded:
+                if m in ('ldrb', 'ldrh') and dst not in (None, 'zr') and not p.writeback:
+                    # An ordinary byte or halfword load zero-extends just like a table load.
+                    size, _ = TABLE_LOADS[m]
+                    value = self.fresh(st, k, dst[0], dst[1])
+                    st.cons[value[1]] = _mk(0, (1 << 8 * size) - 1, FULL)
+                    self.put(st, k, dst, value)
+                else:
+                    self.unknown(st, k)
             if post_imm and base_is_sp: self._sp_shift(st, k, _imm(ops[-1]))
             if p.update_flags: st.flags = None
             return

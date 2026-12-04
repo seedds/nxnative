@@ -160,3 +160,5 @@ int dm_audio_route(void);             // cached route, initialized on the callin
 enum { DM_AUDIO_SINK_CHANNELS = 8 };
 void *dm_pcmout_open_sink(void);
 void dm_audio_device_changed(void);   // signal the game's bound output-device notifications (hle_audren.c)
+void dm_audio_input_device_changed(void);   // signal the game's bound input-device notifications (hle_audren.c)
+void dm_audio_input_watch(void);      // start observing host microphone device changes (audio_input.c)

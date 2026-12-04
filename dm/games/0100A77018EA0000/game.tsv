@@ -1,0 +1,40 @@
+# DRAGON QUEST MONSTERS: The Dark Prince, Switch update 1.0.6, Unity 2020.3.32f1 (IL2CPP), SDK 13.3.5, NVN, CRIWARE audio.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A77018EA0000
+program_id	0100A77018EA0000
+
+# ---- App ----
+name	DRAGON QUEST MONSTERS: The Dark Prince
+ipa	DragonQuestMonstersTheDarkPrince.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v393216	1.0.6	main=99c5deffa2a401ba93cc5da6bdd51659	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/sound/SeEvent.awb
+zip_store	.assets:.awb:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The SDK's StandardAllocator and Unity use the alias region; the game did not call SetHeapSize during boot.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+# Keep the hardware application pool. StandardAllocator mapped 0.46 GiB through Rosehill, where Unity's separate regions reached +5.95 GiB at the full reservation.
+app_pool	0xCD500000
+stdalloc_cap	0x60000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Use the shared Unity timing settings, located by their internal calls on both supplied builds.
+fps_target	60
+# The game sets NVN near depth to zero when it initializes its device.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	DRAGON QUEST MONSTERS: The Dark Prince shaders

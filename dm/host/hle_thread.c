@@ -1576,6 +1576,13 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     g_se[g_nse].ev = ev; g_se[g_nse].wh = wh; g_se[g_nse++].id = g_next_se_id++;
     pthread_mutex_unlock(&g_se_lock);
 }
+void hle_destroy_system_event(void *ev) {   // Must be called on a guest thread (it executes SDK nn::os::DestroySystemEvent, which closes/unbinds the handle)
+    if (!ev) return;
+    if (!pthread_getspecific(g_keythr)) die("hle_destroy_system_event must be called on a guest thread");
+    static void (*destroy)(void *);
+    if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");
+    destroy(ev);
+}
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end
     g_lock();
     event_t *e = h_get(h, O_EVENT_R); uint32_t r = 0;

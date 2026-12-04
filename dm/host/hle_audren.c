@@ -742,9 +742,67 @@ HLE_FORCE("_ZN2nn5audio36ReleaseAudioOutputDeviceNotificationEPNS_2os11SystemEve
 }
 // The input twin (Portal 2's main+0x19f37c, on its audio thread at start): the same shape with a flag of its own (SDK 13.3.0 sdk+0x56300: +0x851, the output's +0x852)
 static atomic_int g_ad_notify_in;
-HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: bound, never signaled (the host has no microphone)", Result, h_ad_NotifyIn, void *ev) {
+static _Atomic uint64_t g_ad_in_legacy_binding;
+enum { AD_IN_MAX = 8 };
+static pthread_mutex_t g_ad_in_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *ev; uint64_t binding; } g_ad_in[AD_IN_MAX];
+void dm_audio_input_device_changed(void) {
+    uint64_t bindings[AD_IN_MAX + 1];
+    int n = 0;
+    uint64_t legacy = atomic_load(&g_ad_in_legacy_binding);
+    if (legacy) bindings[n++] = legacy;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++)
+        if (g_ad_in[i].binding) bindings[n++] = g_ad_in[i].binding;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    for (int i = 0; i < n; i++) hle_signal_system_event_binding(bindings[i]);
+}
+HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: signaled when host input devices change (with DM_MIC=1)", Result, h_ad_NotifyIn, void *ev) {
     if (atomic_exchange(&g_ad_notify_in, 1)) return 0x499;
-    hle_bind_system_event(ev, 0); return RES_OK;
+    dm_audio_input_watch();
+    hle_bind_system_event(ev, 0);
+    atomic_store(&g_ad_in_legacy_binding, hle_system_event_binding(ev));
+    return RES_OK;
+}
+// SDK 20+/21/22 input device change notification (Nintendo Switch 2 Welcome Tour, Tech Demos 4 and 10, main+0x163cb4 -> sdk+0x1d6f00 -> aud:u):
+// mirrors AcquireAudioOutputDeviceNotification / ReleaseAudioOutputDeviceNotification. The SDK (20.5.26 sdk+0x1d6eb0 / 0x1d7030) keys each
+// subscription by the SystemEvent pointer on the server, attaches it AutoClear (1), and Release destroys the event via nn::os::DestroySystemEvent.
+HLE_FORCE("_ZN2nn5audio35AcquireAudioInputDeviceNotificationEPNS_2os11SystemEventE", "input device change notification (SDK 20+ name): signaled when host input devices change (with DM_MIC=1)",
+          Result, h_ad_NotifyIn21, void *ev) {
+    if (!ev) return RES_FAIL;
+    int slot = -1;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++) {
+        if (g_ad_in[i].ev == ev) { pthread_mutex_unlock(&g_ad_in_lock); return 0x499; }
+        if (slot < 0 && !g_ad_in[i].ev) slot = i;
+    }
+    if (slot < 0) { pthread_mutex_unlock(&g_ad_in_lock); return RES_FAIL; }
+    g_ad_in[slot].ev = ev;
+    g_ad_in[slot].binding = 0;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    dm_audio_input_watch();
+    hle_bind_system_event(ev, 1);
+    uint64_t binding = hle_system_event_binding(ev);
+    pthread_mutex_lock(&g_ad_in_lock);
+    g_ad_in[slot].binding = binding;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio35ReleaseAudioInputDeviceNotificationEPNS_2os11SystemEventE", "release the input device change notification (SDK 20+ name): the event is destroyed",
+          void, h_ad_NotifyInRelease21, void *ev) {
+    if (!ev) return;
+    int slot = -1;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++) {
+        if (g_ad_in[i].ev == ev && g_ad_in[i].binding) { slot = i; g_ad_in[i].binding = 0; break; }
+    }
+    pthread_mutex_unlock(&g_ad_in_lock);
+    if (slot < 0) return;
+    static void (*destroy)(void *); if (!destroy) destroy = gsym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+    destroy(ev);
+    pthread_mutex_lock(&g_ad_in_lock);
+    g_ad_in[slot].ev = NULL;
+    pthread_mutex_unlock(&g_ad_in_lock);
 }
 // SDK 7 names of the two above (Super Mario Odyssey): the device-switch event and the active channel count
 HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE", "output device switch notification (SDK 7 name): follows the host route", void, h_ad_Notify7, void *ev) {

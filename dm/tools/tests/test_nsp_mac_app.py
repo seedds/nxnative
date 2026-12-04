@@ -546,6 +546,8 @@ class PackReuse(unittest.TestCase):
             ('_ZN2nn5audio12ListAudioInsEPNS0_11AudioInInfoEi', False, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, True, False),
             (pack_app.nso_syms._INPUT_STREAM_OPEN, False, True),
+            (pack_app.nso_syms._INPUT_STREAM_OPEN_EVENT, True, False),
+            (pack_app.nso_syms._INPUT_STREAM_OPEN_EVENT, False, True),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', True, False),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPNS_2os11SystemEventEPKcRKNS0_16AudioInParameterE', False, True),
             ('_ZN2nn5audio11OpenAudioInEPNS0_7AudioInEPKcRKNS0_16AudioInParameterE', False, True),

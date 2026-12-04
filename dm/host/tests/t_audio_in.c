@@ -16,14 +16,23 @@ void *objmap_del(const void *k) { for (int i = 0; i < 16; i++) if (om[i].k == k)
 
 static _Atomic int g_sig;
 static _Atomic int g_bound;
+static _Atomic int g_destroyed;
+static _Atomic int g_last_autoclear;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
-void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; atomic_fetch_add_explicit(&g_bound, 1, memory_order_seq_cst); }
+void hle_bind_system_event(void *g, int autoclear) {
+    (void)g;
+    atomic_store_explicit(&g_last_autoclear, autoclear, memory_order_seq_cst);
+    atomic_fetch_add_explicit(&g_bound, 1, memory_order_seq_cst);
+}
+void hle_destroy_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_destroyed, 1, memory_order_seq_cst); }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 int dm_guest_as_contains(uintptr_t a) { (void)a; return 0; }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 void dm_audio_device_changed(void) { }
+void dm_audio_input_device_changed(void) { }
 
 static _Atomic int device_available = 1;
+void dm_audio_input_platform_listen(void) { }
 int dm_audio_input_platform_device_available(void) { return atomic_load_explicit(&device_available, memory_order_acquire); }
 int dm_audio_input_platform_prepare(void) { return dm_audio_input_platform_device_available() ? 0 : -1; }
 int dm_audio_input_platform_start(void) { return dm_audio_input_platform_device_available() ? 0 : -1; }
@@ -236,6 +245,120 @@ int main(void) {
         h_ai_Close(guest);
     }
 
-    puts("audio in: opt-in, opens, event-driven FIFO, offset/data_size, flush, stop and queue bounds: PASS");
+    // 10. SDK 20+/21/22 InputStream: virtual device helpers, event-based OpenInputStream (threshold, AutoClear, DestroySystemEvent on Close),
+    // PCM16/float + mono/stereo reads, and stream names.
+    char dev_name[DM_AUDIO_INPUT_NAME_SIZE];
+    vdev_props vprops;
+    os_format fmt_pcm16_1 = {OS_PCM16, 1, RATE};
+    os_format fmt_pcm16_2 = {OS_PCM16, 2, RATE};
+    os_format fmt_float_1 = {OS_FLOAT, 1, RATE};
+    os_format fmt_float_2 = {OS_FLOAT, 2, RATE};
+    os_format fmt_bad_rate = {OS_PCM16, 1, 44100};
+    os_format fmt_bad_ch = {OS_PCM16, 3, RATE};
+    os_format fmt_bad_fmt = {99, 1, RATE};
+    uint64_t is_g1[8] = {0}, is_g2[8] = {0}, is_g3[8] = {0}, is_g4[8] = {0};
+    char is_ev[64] = {0};
+
+    // Opt-in gating when DM_MIC is off.
+    assert(setenv("DM_MIC", "0", 1) == 0);
+    memset(dev_name, 0xaa, sizeof dev_name);
+    h_is_DefaultDev(dev_name);
+    if (dev_name[0] != '\0') FAIL("GetDefaultVirtualInputDevice non-empty with DM_MIC=0");
+    if (h_is_Props(&vprops, DM_AUDIO_INPUT_DEVICE) == RES_OK) FAIL("GetVirtualInputDeviceProperties succeeded with DM_MIC=0");
+    if (h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1)) FAIL("IsVirtualInputDeviceStreamFormatSupported true with DM_MIC=0");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) succeeded with DM_MIC=0");
+
+    // Enabled: virtual device discovery, properties, and format checks.
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    memset(dev_name, 0xaa, sizeof dev_name);
+    h_is_DefaultDev(dev_name);
+    if (strcmp(dev_name, DM_AUDIO_INPUT_DEVICE) || dev_name[0x40]) FAIL("GetDefaultVirtualInputDevice output");
+    memset(&vprops, 0xbb, sizeof vprops);
+    if (h_is_Props(&vprops, DM_AUDIO_INPUT_DEVICE) != RES_OK || strcmp(vprops.name, DM_AUDIO_INPUT_DEVICE) || vprops.min_ns != OS_MIN_NS || vprops.word_108 != 0)
+        FAIL("GetVirtualInputDeviceProperties output");
+    if (h_is_Props(&vprops, "OtherDevice") == RES_OK) FAIL("GetVirtualInputDeviceProperties accepted unknown device");
+    if (!h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1) ||
+        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_2) ||
+        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_float_1) ||
+        !h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_float_2))
+        FAIL("IsVirtualInputDeviceStreamFormatSupported rejected supported format");
+    if (h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_rate) ||
+        h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_ch) ||
+        h_is_FmtSupported(DM_AUDIO_INPUT_DEVICE, &fmt_bad_fmt) ||
+        h_is_FmtSupported("OtherDevice", &fmt_pcm16_1))
+        FAIL("IsVirtualInputDeviceStreamFormatSupported accepted invalid input");
+
+    // Event-based OpenInputStream validation and threshold signaling.
+    if (h_is_OpenEv(is_g1, NULL, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 4) == RES_OK) FAIL("OpenInputStream(event) accepted NULL event");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, -1) == RES_OK) FAIL("OpenInputStream(event) accepted negative threshold");
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 17) == RES_OK) FAIL("OpenInputStream(event) accepted threshold > capacity");
+
+    int b0 = atomic_load(&g_bound), d0 = atomic_load(&g_destroyed);
+    if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_1, 16, 6) != RES_OK) FAIL("OpenInputStream(event) mono PCM16");
+    if (atomic_load(&g_bound) != b0 + 1 || atomic_load(&g_last_autoclear) != 1) FAIL("OpenInputStream(event) did not bind AutoClear event");
+    if (h_is_Open(is_g2, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_pcm16_2, 16) != RES_OK) FAIL("OpenInputStream stereo PCM16");
+    if (h_is_Open(is_g3, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_1, 16) != RES_OK) FAIL("OpenInputStream mono float");
+    if (h_is_Open(is_g4, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_2, 16) != RES_OK) FAIL("OpenInputStream stereo float");
+
+    os_format got_f = h_is_Format(is_g4);
+    if (got_f.format != OS_FLOAT || got_f.channels != 2 || got_f.rate != RATE) FAIL("GetInputStreamFormat mismatch");
+
+    // Stream names (default empty, set/get, truncation at 63 chars).
+    char sname[ISTREAM_NAME];
+    memset(sname, 0x55, sizeof sname);
+    h_is_GetName(sname, is_g1);
+    if (sname[0] != '\0') FAIL("default InputStreamName not empty");
+    h_is_SetName(is_g1, "NoiseReductionMic");
+    h_is_GetName(sname, is_g1);
+    if (strcmp(sname, "NoiseReductionMic")) FAIL("GetInputStreamName mismatch: %s", sname);
+    char long_name[80];
+    memset(long_name, 'X', sizeof long_name);
+    h_is_SetName(is_g1, long_name);
+    h_is_GetName(sname, is_g1);
+    if (strlen(sname) != ISTREAM_NAME - 1 || sname[ISTREAM_NAME - 1] != '\0') FAIL("long InputStreamName not truncated");
+
+    if (h_is_Start(is_g1) != RES_OK || h_is_Start(is_g2) != RES_OK || h_is_Start(is_g3) != RES_OK || h_is_Start(is_g4) != RES_OK)
+        FAIL("StartInputStream failed");
+
+    // Feed 3 frames (< threshold 6): event must not fire yet.
+    int sig0 = atomic_load(&g_sig);
+    float f3[3] = {0.25f, -0.25f, 0.5f};
+    feed(f3, 3, 48000.0);
+    usleep(20000);
+    if (atomic_load(&g_sig) != sig0) FAIL("event fired below threshold (filled=3 < 6)");
+
+    // Feed 3 more frames (filled=6 >= threshold 6): event must fire.
+    float f3b[3] = {-0.5f, 0.125f, -0.125f};
+    feed(f3b, 3, 48000.0);
+    if (!wait_for_signals(sig0, 1000)) FAIL("event did not fire once filled >= threshold");
+
+    int16_t r_p1[8], r_p2[16];
+    float r_f1[8], r_f2[16];
+    memset(r_p1, 0x77, sizeof r_p1); memset(r_p2, 0x77, sizeof r_p2);
+    memset(r_f1, 0x77, sizeof r_f1); memset(r_f2, 0x77, sizeof r_f2);
+    if (h_is_Read(is_g1, r_p1, 8) != 6 || h_is_Read(is_g2, r_p2, 8) != 6 ||
+        h_is_Read(is_g3, r_f1, 8) != 6 || h_is_Read(is_g4, r_f2, 8) != 6)
+        FAIL("InputStream read frame count mismatch");
+    if (r_p1[0] != 8192 || r_p1[1] != -8192 || r_p1[2] != 16384 || r_p1[6] != 0 || r_p1[7] != 0) FAIL("mono PCM16 read mismatch");
+    if (r_p2[0] != 8192 || r_p2[1] != 8192 || r_p2[2] != -8192 || r_p2[3] != -8192 || r_p2[12] != 0 || r_p2[15] != 0) FAIL("stereo PCM16 read mismatch");
+    if (r_f1[0] != 0.25f || r_f1[1] != -0.25f || r_f1[2] != 0.5f || r_f1[6] != 0.0f || r_f1[7] != 0.0f) FAIL("mono float read mismatch");
+    if (r_f2[0] != 0.25f || r_f2[1] != 0.25f || r_f2[2] != -0.25f || r_f2[3] != -0.25f || r_f2[12] != 0.0f || r_f2[15] != 0.0f) FAIL("stereo float read mismatch");
+
+    // CloseInputStream destroys the event-based stream's SystemEvent, and leaves polling streams alone.
+    h_is_Close(is_g2); h_is_Close(is_g3); h_is_Close(is_g4);
+    if (atomic_load(&g_destroyed) != d0) FAIL("polling CloseInputStream destroyed an event");
+    h_is_Close(is_g1);
+    if (atomic_load(&g_destroyed) != d0 + 1) FAIL("event-based CloseInputStream did not destroy SystemEvent");
+
+    // Repeated event-based open/start/feed/close cycles (clean under ASan/TSan).
+    for (int i = 0; i < 8; i++) {
+        if (h_is_OpenEv(is_g1, is_ev, NULL, 0, DM_AUDIO_INPUT_DEVICE, &fmt_float_1, 16, 4) != RES_OK || h_is_Start(is_g1) != RES_OK)
+            FAIL("InputStream event cycle %d open/start", i);
+        feed(four, 4, 48000.0);
+        h_is_Close(is_g1);
+    }
+    if (atomic_load(&g_destroyed) != d0 + 9) FAIL("event-based cycle destroy count");
+
+    puts("audio in & input stream: opt-in, opens, event-driven FIFO/threshold, formats, names, flush, stop and queue bounds: PASS");
     return 0;
 }

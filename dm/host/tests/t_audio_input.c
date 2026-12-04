@@ -6,8 +6,10 @@
 #include <string.h>
 
 static int device_available = 1, prepare_result, start_result, route_changed, render_failed;
-static unsigned prepares, starts, closes;
+static unsigned prepares, starts, closes, listens, input_device_changes;
 
+void dm_audio_input_platform_listen(void) { listens++; }
+void dm_audio_input_device_changed(void) { input_device_changes++; }
 int dm_audio_input_platform_device_available(void) { return device_available; }
 int dm_audio_input_platform_prepare(void) { prepares++; return device_available ? prepare_result : -1; }
 int dm_audio_input_platform_start(void) { starts++; return start_result; }
@@ -209,6 +211,22 @@ static void test_notify_hook(void) {
     dm_audio_input_close(s);
 }
 
+static void test_watch_and_device_notifications(void) {
+    unsigned l0 = listens, c0 = input_device_changes;
+    dm_audio_input_watch();
+    assert(listens == l0 + 1);
+    assert(setenv("DM_MIC", "1", 1) == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(setenv("DM_MIC", "0", 1) == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(unsetenv("DM_MIC") == 0);
+    dm_audio_input_route_changed();
+    assert(input_device_changes == c0 + 1);
+    assert(setenv("DM_MIC", "1", 1) == 0);
+}
+
 int main(void) {
     assert(setenv("DM_MIC", "1", 1) == 0);
     assert(unsetenv("DM_MIC_GAIN") == 0);
@@ -219,6 +237,7 @@ int main(void) {
     test_opt_in_and_start_failure();
     test_route_recovery();
     test_notify_hook();
+    test_watch_and_device_notifications();
     puts("audio input queues, rollover, conversion, opt-in, notify and route recovery: PASS");
     return 0;
 }

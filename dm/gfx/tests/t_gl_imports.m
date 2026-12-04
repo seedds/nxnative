@@ -1259,6 +1259,7 @@ static void test_program_validation(void) {
         "# GL shader ABI 2\n", "# GL shader ABI 2\r\n",
         "# GL shader ABI 3\n", "# GL shader ABI 3\r\n", "# GL shader ABI 3",
         "# GL shader ABI 4\n", "# GL shader ABI 4\r\n", "# GL shader ABI 4",
+        "# GL shader ABI 5\n", "# GL shader ABI 5\r\n", "# GL shader ABI 5",
     };
     for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
         FILE *f = tmpfile(); assert(f);
@@ -1268,7 +1269,7 @@ static void test_program_validation(void) {
         fclose(f);
     }
     const char *bad_abis[] = {
-        "", "# GL shader ABI 1\n", "# GL shader ABI 5\n", "# GL shader ABI 3\r",
+        "", "# GL shader ABI 1\n", "# GL shader ABI 6\n", "# GL shader ABI 3\r",
         "# GL shader ABI 3\rgarbage\n", "# GL shader ABI 3\r\r\n", "# GL shader ABI 30\n", "# GL shader ABI 3 \n",
         "# GL shader ABI 3                                                                \n",
     };
@@ -1703,16 +1704,22 @@ static void test_argument_buffers(const char *dir) {
     h_glUniform4f(h_glGetUniformLocation(pr, "shift"), 0.25f, 0.25f, 0, 0);
     GLint weight = h_glGetUniformLocation(pr, "weight"), last = h_glGetUniformLocation(pr, "tex16"); assert(weight >= 0 && last >= 0);
     h_glActiveTexture(0x84c0 + 31); h_glGenTextures(1, &target); h_glBindTexture(GL_TEXTURE_2D, target);
-    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 51, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 68, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb); h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
     h_glDisable(GL_BLEND); h_glDisable(GL_DEPTH_TEST); h_glDisable(GL_STENCIL_TEST); h_glDisable(GL_CULL_FACE); h_glDisable(GL_SCISSOR_TEST); h_glColorMask(1, 1, 1, 1);
+    h_glClearColor(0, 0, 0, 0); h_glClear(GL_COLOR_BUFFER_BIT);
+    assert(!h_glIsEnabled(GL_CLIP_DISTANCE0));
     for (int draw = 0; draw < 3; draw++) {
         h_glViewport(17 * draw, 0, 17, 1); h_glUniform4f(weight, draw ? 0.5f : 1, 1, 1, 1);
         if (draw == 1) h_glUniform1i(last, 0);
         if (draw == 2) h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 256, 16);
         h_glDrawArrays(GL_TRIANGLES, 0, 3);
     }
-    uint8_t got[51 * 4]; h_glReadPixels(0, 0, 51, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    // The vertex shader writes a negative distance. Only this draw enables its plane.
+    h_glEnable(GL_CLIP_DISTANCE0); assert(h_glIsEnabled(GL_CLIP_DISTANCE0));
+    h_glViewport(51, 0, 17, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glDisable(GL_CLIP_DISTANCE0);
+    uint8_t got[68 * 4]; h_glReadPixels(0, 0, 68, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
     for (int draw = 0; draw < 3; draw++) for (int i = 0; i < 17; i++) {
         int unit = draw && i == 16 ? 0 : i, expected = (unit & 1 ? 128 : 32) + unit * 4;
         expected /= draw == 2 ? 4 : draw == 1 ? 2 : 1;
@@ -1720,10 +1727,12 @@ static void test_argument_buffers(const char *dir) {
         assert(abs((int)got[4 * (17 * draw + i) + 1] - (draw == 2 ? 48 : 96)) <= 1);   // vertex default and named uniforms both contribute
         assert(abs((int)got[4 * (17 * draw + i) + 2] - 64) <= 1);   // the shader reads its depth result even without a depth attachment
     }
+    for (int i = 51 * 4; i < 68 * 4; i++) assert(got[i] == 0);
     GLuint depth;
     h_glGenRenderbuffers(1, &depth); h_glBindRenderbuffer(GL_RENDERBUFFER, depth);
-    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 51, 1);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 68, 1);
     h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    h_glViewport(34, 0, 17, 1);
     h_glEnable(GL_DEPTH_TEST); h_glDepthFunc(0x0201 /* GL_LESS */); h_glDepthMask(1);
     h_glClearColor(0, 0, 0, 0); h_glClearDepth(0.375); h_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
     h_glDrawArrays(GL_TRIANGLES, 0, 3);
@@ -1739,7 +1748,7 @@ static void test_argument_buffers(const char *dir) {
     h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &target); h_glDeleteTextures(17, textures); h_glDeleteSamplers(17, samplers);
     h_glDeleteRenderbuffers(1, &depth);
     h_glDeleteBuffers(1, &vb); h_glDeleteBuffers(1, &ub); h_glDeleteVertexArrays(1, &vao); S = was;
-    puts("GL argument buffers and explicit block binding: OK");
+    puts("GL argument buffers, explicit block binding, clip distances and optional depth output: OK");
 }
 
 static void test_rg_texture_uploads(void) {

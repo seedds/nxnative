@@ -692,7 +692,7 @@ def gpu_fixture(out):
     out = Path(out); out.mkdir(exist_ok=True)
     vert = ('#version 450 core\nlayout(location=15) in vec4 position;\nout vec2 uv;\n'
             'uniform vec4 shift;\nuniform sampler2D tex0;\nlayout(binding=5) uniform Block { vec4 factors; };\n'
-            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0);\n'
+            'void main() { gl_Position = position + shift + vec4(factors.x, 0, 0, 0); gl_ClipDistance[0] = -1.0;\n'
             'uv = vec2(0.75 + texture(tex0, vec2(0.25, 0.5)).g, shift.y + factors.z); }\n')
     frag = ('#version 320 es\nprecision highp float;\nin vec2 uv;\nout vec4 color;\nuniform vec4 weight;\nuniform Block { vec4 factors; };\n'
             + ''.join(f'uniform sampler2D tex{i};\n' for i in range(17))

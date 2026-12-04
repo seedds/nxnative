@@ -39,7 +39,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../
 
 VEC_TYPES = {'float', 'vec2', 'vec3', 'vec4', 'int', 'ivec2', 'ivec3', 'ivec4', 'uint', 'uvec2', 'uvec3', 'uvec4', 'bool',
              'mat2', 'mat3', 'mat4', 'mat2x3', 'mat2x4', 'mat3x2', 'mat3x4', 'mat4x2', 'mat4x3'}
-TABLE_ABI = '# GL shader ABI 4'   # optional fragment depth output (d:1)
+TABLE_ABI = '# GL shader ABI 5'   # vertex shaders with clip distances take a mask in buffer 1
 DEPTH_OUTPUT = re.compile(r'\[\[depth\((any|greater|less)\)\]\]')
 
 def red(msg): sys.exit('[RED] ' + msg)
@@ -517,6 +517,31 @@ def explicitly_bound_blocks(text):
     return {name for before, after, name in re.findall(pattern, text) if re.search(r'\bbinding\s*=', before or after)}
 
 
+def mask_clip_distances(msl, entry):
+    """Keep Metal's user clipping but send a positive distance for each disabled GL plane."""
+    clip = re.search(r'\bfloat (\w+)(?:\s*\[\s*(\d+)\s*\])?\s*\[\[clip_distance\]\](?:\s*\[\s*(\d+)\s*\])?;', msl)
+    signature = re.search(rf'(?m)^vertex [^\n]*\b{entry}\((.*)\)$', msl)
+    if not clip or not signature:
+        return None
+    name, before, after = clip.groups()
+    count = int(before or after or 1)
+    mask = f'{entry}_clip_mask'
+
+    def guarded_return(match):
+        indent, result = match.groups()
+        value = f'{result}.{name}'
+        if before or after:
+            guard = (f'for (uint i = 0; i < {count}; ++i) '
+                     f'if (!({mask} & (1u << i))) {value}[i] = 1.0;')
+        else:
+            guard = f'if (!({mask} & 1u)) {value} = 1.0;'
+        return f'{indent}{guard}\n{match[0]}'
+
+    # Slot 0 holds shader arguments. Vertex attributes use slots 15 through 30.
+    args = signature[1] + (', ' if signature[1] else '') + f'constant uint& {mask} [[buffer(1)]]'
+    body, returns = re.subn(r'(?m)^([ \t]*)return (\w+);', guarded_return, msl[signature.end():])
+    return msl[:signature.start(1)] + args + ')' + body if returns else None
+
 # The game's names that the rewrite renames (es100, fixups): the table rows give them back as the game wrote them, since the host finds attributes, uniforms and samplers by the
 # game's name (glGetAttribLocation, glGetUniformLocation); the key is the hash of the game's own source
 def game_names(f, renamed):
@@ -613,12 +638,17 @@ def translate(src, stage, key, tmp):
         m = DEPTH_OUTPUT.sub(r'[[depth(\1), function_constant(_dm_gl_writes_depth)]]', m)
         m = m.replace('using namespace metal;\n', 'using namespace metal;\n'
                       'constant bool _dm_gl_writes_depth [[function_constant(0)]];\n', 1)
+    clip = stage == 'vert' and '[[clip_distance]]' in m
+    if clip:
+        m = mask_clip_distances(m, f'gl_{key}_v')
+        if m is None: return 'could not bind the OpenGL clip-distance mask'
     open(msl, 'w').write(m)
     ids = {n: int(i) for n, i in re.findall(r'\b(\w+)\s+\[\[id\((\d+)\)\]\]', m)}
     nargs = max(ids.values(), default=-1) + 1
     f = []
     if stage == 'vert':
         for v in refl.get('inputs', []): f.append(f'a:{v["name"]}={v["location"]}:{v["type"]}')
+        if clip: f.append('c:1')
     else:
         for v in refl.get('outputs', []): f.append(f'o:{v["name"]}={v["location"]}')
         if depth: f.append('d:1')

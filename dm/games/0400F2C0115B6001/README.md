@@ -4,7 +4,7 @@ Program ID `0400F2C0115B6001`, display version 1.4.3 (`v0` in the NUP), SDK 20.5
 
 ## Current status
 
-**Plays on the Mac (2026-12-03, Apple M2 Pro, 32 GB, macOS 27.0.0, the Mac app): the title screen, a new game and the opening cave beneath Hyrule Castle at 60 fps.** The app build translates the 28,128 shaders and builds the pipeline archive; the game presents 3840×2160 frames at interval 1 (300 in each 5 s window with at most one dropped; frame time p50 16.65 ms, GPU p50 12.6 ms; a footprint of 4.2 GB), and its only `[RED]` lines were the shaders the chain could not translate ([open](#open)).
+**Plays on the Mac (2026-12-03, Apple M2 Pro, 32 GB, macOS 27.0.0, the Mac app): the title screen, a new game and the opening cave beneath Hyrule Castle at 60 fps.** The app build translates the 28,128 shaders and builds the pipeline archive; the game presents 3840×2160 frames at interval 1 (300 in each 5 s window with at most one dropped; frame time p50 16.65 ms, GPU p50 12.6 ms; a footprint of 4.2 GB). The app of that day played the opening without the 185 shaders the chain then could not translate ([Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f)), since added.
 
 - Brings up NVN2 (API 231.30, upper-left window origin, depth mode `near=-w` GL; a 2-texture 3840×2160 swap chain cropped to 2560×1440 docked, `1920×1080` handheld with `DM_OPMODE=0`), `nn::audio` (48 kHz, SDK 20 layout) and `libPorterDll` through `nn::ro::LoadModule`, with no `UNIMPL` call and no crash through the opening.
 - Save transactions commit (`save commit #1`–`#9`, creating `album/`, `slot_00/`, `storage/`), and a later boot reloads the save to the title screen (`DM_HDR=2` calls `vi::QueryDisplayHdrStatus` cleanly).
@@ -44,10 +44,10 @@ No `patches.py` is included. `patch_nso.py` rewrites `main`, `subsdk0`, `sdk` an
 
 - [Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`](../../../docs/reference/packing.md#dictionary-compressed-nrozs-modules-are-missed-by-nro_collectpy): `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` is compressed with `zs.zsdic` from `Pack/ZsDic.pack.zs`; `nro_collect.py` now collects it offline in 2.2 s.
 - [Switch 2 Edition builds split unused Switch 1 Maxwell shaders](../../../docs/reference/shaders.md#switch-2-edition-builds-split-unused-switch-1-maxwell-shaders): the split skips the 1,614 `.Nin_NX_NVN.` graphics archives and keeps 28,128 of 56,760 shaders, the Phive physics files untouched.
+- [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f): 185 shaders hold 2,224 FP64 conversions (1,345 F64→F32 and 879 F32→F64) and 2,852 FP64 adds, multiplies and fused multiply-adds (DADD 1,187, DFMA 1,426, DMUL 239), every operand an even-aligned register pair or a constant-buffer double; `test_dmsh_ampere_f2f64.py` covers the constant-buffer forms.
 
 ## Open
 
-- 185 of the 28,128 shaders fail to translate (`NotSupportedException: Ampere instruction 310 … is not implemented`, the reasons at the end of the build's `logs/dmsh_build.log`); the opening played without them, and which scenes ask for them is not known.
 - The Great Sky Island after the prologue, the movies (`subsdk0`), HDR and dynamic resolution on the Mac.
 - `pso_manifest.tsv.gz` prewarm list and `smoke.tsv` regression route.
 - Whether a Switch 2 `patches.py` frame-step / render-scale rule is needed for slow-Mac real-time pacing or 30 fps mode.

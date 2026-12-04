@@ -351,6 +351,28 @@ class IoStore(unittest.TestCase):
         self.assertEqual(uepak.shader_map_entries(t[:-30]), [])   # its second entry runs past the end
         self.assertEqual(uepak.shader_map_entries(struct.pack('<I', 9) + t[4:]), [])   # the two counts differ
 
+     def test_inline_container_matches_windows_and_virtual_path_separators(self):
+      class Toc:
+       path = 'C:/Games/Test/Content/Paks/Game.utoc'
+    
+       def export_bundles(self):
+        return [0]
+    
+       def of_type(self, kind):
+        return []
+    
+      pak = r'C:\Games\Test\Content\Paks\Game.pak'
+      windows_folder = r'C:\Games\Test\Content\Paks'
+      virtual_folder = 'C:/Games/Test/Content/Paks'
+    
+      def dirname(path):
+       return virtual_folder if path.endswith('.utoc') else windows_folder
+    
+      with patch.object(uepak.os.path, 'abspath', return_value=pak), \
+           patch.object(uepak.os.path, 'dirname', side_effect=dirname), \
+           patch.object(uepak, 'io_tocs', return_value=[Toc()]):
+       self.assertTrue(uepak.inline_in_containers(pak))
+    
     def inline_pak(self, names=('Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin',)):
         pak11(self.romfs / 'Game.pak', names)
         (self.romfs / 'Game.ucas').write_bytes(b'')

@@ -5416,16 +5416,67 @@ def scan_blob(d, label, out, depth=0, left=None):
     if SUMO_NX in d or NVNSH in d: out.extend(sumo_shaders(d, label))
     if CTL_MAGIC in d and NXSH_RE.search(d): out.extend(nxsh_embedded(d, label))
 
-def merge_keys(results, registered: dict[tuple[str, str], str] | None = None):
+# NintendoWare graphics-shader archive suffixes (after stripping optional .zs / .szs).
+# Switch 2 Edition merged RomFS images keep Switch 1 .Nin_NX_NVN. graphics archives beside .Nin_Ounce_NVN2. ones,
+# while still opening .Nin_NX_NVN. Phive physics files (.bphsh / .bphsc / .bphnm): physics extensions are never skipped.
+NW_GFX_EXTS = ('.bfsha', '.esetb.byml', '.blarc', '.bfarc', '.release.sarc', '.debug.sarc', '.sarc', '.sharcb')
+NW_OPPOSITE_TARGET = {'nvn2': '.Nin_NX_NVN.', 'nvn1': '.Nin_Ounce_NVN2.'}
+_SDK_VER_RE = re.compile(rb'(?i)NintendoSDK_nnSdk-')
+
+
+def sdk_arch(main_path):
+    """Target GPU shader architecture from the sdk module beside main ('nvn2' for Switch 2 / Ounce, 'nvn1' for Switch 1 / Maxwell, or None when absent)."""
+    sdk = os.path.join(os.path.dirname(os.path.abspath(main_path)), 'sdk')
+    if not os.path.isfile(sdk): return None
+    try: img = nso_image(sdk)
+    except (OSError, ValueError): return None
+    if b'spec: Ounce' in img: return 'nvn2'
+    if _SDK_VER_RE.search(img): return 'nvn1'
+    return None
+
+
+def target_arch(main_v):
+    """Unanimous target shader architecture across all versions' ExeFS/sdk modules, or None if unavailable or mixed."""
+    archs = {sdk_arch(m) for m in main_v}
+    return next(iter(archs)) if len(archs) == 1 else None
+
+
+def skip_opposite_target(rel, arch):
+    """True when rel is a NintendoWare graphics archive tagged for the opposite Switch target. Physics files (.bphsh/.bphsc/.bphnm) return False."""
+    marker = NW_OPPOSITE_TARGET.get(arch)
+    if not marker or marker not in rel: return False
+    low = rel.lower()
+    for comp in ('.zs', '.szs'):
+        if low.endswith(comp): low = low[:-len(comp)]; break
+    return low.endswith(NW_GFX_EXTS)
+
+
+def nvn1_ctl(ctl):
+    """Positively identify an NVN (Switch 1 / Maxwell) control section: CTL_MAGIC, a non-NVN2 version at +4 (version 1 on Switch 1), and Maxwell control length (>= 0x760)."""
+    return len(ctl) >= 0x760 and ctl[:4] == CTL_MAGIC and ctl[4:8] != b'\xc9\0\0\0'
+
+
+def _arch_ok(ctl, arch):
+    """Drop only programs positively identified as the opposite NVN architecture; keep every other record."""
+    if arch == 'nvn2': return not nvn1_ctl(ctl)
+    if arch == 'nvn1': return not nvn2_ctl(ctl)
+    return True
+
+
+def merge_keys(results, registered: dict[tuple[str, str], str] | None = None, arch: str | None = None):
     """Merge checked copies, keeping a verified registered source when available.
 
     The game's copy takes precedence over DLC, and play captures cannot take an existing key.
     Otherwise keep the first copy unless the registered key, stage and source occur in the scan.
+    When arch ('nvn1' or 'nvn2') is set from ExeFS/sdk, drop programs compiled for the opposite GPU architecture and any pairs referencing them.
     """
-    keys, preferred, pairs = {}, {}, set()
+    keys, preferred, pairs, dropped = {}, {}, set(), 0
     for _, uniq, pr, _ in results:
         pairs |= pr
         for key, v in uniq.items():
+            if arch and not _arch_ok(v[2], arch):
+                dropped += 1
+                continue
             if key not in keys:
                 keys[key] = v
                 continue
@@ -5441,6 +5492,14 @@ def merge_keys(results, registered: dict[tuple[str, str], str] | None = None):
         old = keys[key]
         if v[1] == old[1] and not v[0].startswith('/glslc_play/') and v[0].startswith('/aoc/') == old[0].startswith('/aoc/'):
             keys[key] = v
+    if arch:
+        def _pair_ok(p):
+            if len(p) == 4 and p[3] == 'mesh':
+                return (p[0] == '-' or p[0] in keys) and p[1] in keys and (p[2] == '-' or p[2] in keys)
+            return p[0] in keys and p[1] in keys
+        pairs = {p for p in pairs if _pair_ok(p)}
+        if dropped:
+            print(f'target architecture {arch}: dropped {dropped} opposite-architecture shader record(s)', flush=True)
     per_src = collections.Counter(group(shader[0]) for shader in keys.values())
     return keys, pairs, per_src
 
@@ -6935,6 +6994,15 @@ def main():
         name = os.path.basename(os.path.normpath(romfs))
         tag = 'aoc/' + (name.removesuffix('.img') if is_image(romfs) else name)
         files += source_files(romfs, tag)
+    arch = target_arch(main_v)
+    if arch:
+        kept, skipped = [], []
+        for item in files:
+            if skip_opposite_target(item[1], arch): skipped.append(item[1])
+            else: kept.append(item)
+        if skipped:
+            print(f'target architecture {arch}: skipped {len(skipped)} opposite-target graphics archive(s) (first: /{skipped[0]})', flush=True)
+        files = kept
     zdicts = {k: v for r in romfs_v + dlc_v for k, v in zs_dicts(r).items()}   # Tears of the Kingdom's zstd dictionaries (zs_dicts)
     # First pass: every file; Unity bundles carry type trees, and the Shader trees are collected on the way. Second pass: Unity serialized files without type trees are scanned again with the borrowed trees
     J = int(os.environ.get('J', '8'))
@@ -6968,7 +7036,7 @@ def main():
     if len(args) > 8:
         played, play_pairs = glslc_play(args[8])
         results.append(('glslc_play', played, set(), {}))   # game files, boot captures and DLC retain ownership of any keys they share with play captures
-    keys, pairs, per_src = merge_keys(results, registered)
+    keys, pairs, per_src = merge_keys(results, registered, arch=arch)
     pairs.update(pair for pair in play_pairs if any(k in keys and keys[k][0].startswith('/glslc_play/') for k in pair[:3]))
     mesh = {(a, b, c) for a, b, *t in pairs if len(t) == 2 and t[1] == 'mesh' for c in (t[0],)}; pairs -= {(a, b, c, 'mesh') for a, b, c in mesh}
     geo = {(a, b) for a, b, *t in pairs if t == ['geo']}; pairs -= {(a, b, 'geo') for a, b in geo}

@@ -33,6 +33,8 @@ sys_resource	0x1400000
 depth_mode	zero
 # The 414 vertex shaders with buffer-texture slot arrays read only separate textures 0–10 and samplers 0–3 in c2.
 tex_dyn_slots	on
+# The shared Unreal frame limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

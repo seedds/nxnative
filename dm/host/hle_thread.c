@@ -1565,9 +1565,8 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
     pthread_mutex_lock(&g_se_lock); uint32_t wh = se_find(ev); pthread_mutex_unlock(&g_se_lock);
     if (wh) return;
     if (!pthread_getspecific(g_keythr)) die("hle_bind_system_event must be called on a guest thread");
-    static uint32_t (*create)(void *, int, int); static uint32_t (*getw)(const void *);
-    if (!create) { create = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
-                   getw = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE"); }
+    uint32_t (*create)(void *, int, int) = guest_sym("_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb");
+    uint32_t (*getw)(const void *) = guest_sym("_ZN2nn2os30GetWritableHandleOfSystemEventEPKNS0_15SystemEventTypeE");
     uint32_t r = create(ev, autoclear, 1);
     if (r) die("CreateSystemEvent failed %#x", r);
     wh = getw(ev);
@@ -1579,8 +1578,8 @@ void hle_bind_system_event(void *ev, int autoclear) {      // Must be called on 
 void hle_destroy_system_event(void *ev) {   // Must be called on a guest thread (it executes SDK nn::os::DestroySystemEvent, which closes/unbinds the handle)
     if (!ev) return;
     if (!pthread_getspecific(g_keythr)) die("hle_destroy_system_event must be called on a guest thread");
-    static void (*destroy)(void *);
-    if (!destroy && !(destroy = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE"))) die("nn::os::DestroySystemEvent missing");
+    void (*destroy)(void *) = guest_sym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+    if (!destroy) die("nn::os::DestroySystemEvent missing");
     destroy(ev);
 }
 uint32_t hle_dup_readable_handle(uint32_t h) {   // A second read end of the same kernel event, as a service's handle copied to its client: each end closes on its own (refs); 0 if h is no read end

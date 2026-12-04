@@ -11,6 +11,8 @@ Switch update 10.2.144623 (`v1900544`), Unity 2020.3.47f1 IL2CPP with FMOD, Nint
 
 On Apple M6 with macOS 27.2.1 and Xcode 27.2 (27B52), the development build booted with the 4.375 GiB alias region enforced. From a fresh save, it played the opening movie, loaded Freshleigh Meadows, and wrote the career and campus saves. The host reported all five supplied add-ons, and FMOD opened stereo output. The rendered run had no red diagnostics or crash. The checkout's lock listed the Metal compiler as missing, so the development build used `--allow-other-metal` with Xcode 27.2's compiler (32023.922).
 
+Stock pacing during bring-up used the game's requested present interval.
+
 | Scene | Sample | Mean FPS | Median frame time | p95 frame time |
 |---|---:|---:|---:|---:|
 | Title prompt | 20 s | 60.0 | 16.71 ms | 17.45 ms |
@@ -21,6 +23,14 @@ Frame times are measured between NVN presents at 1920 × 1080. The game requests
 
 On a controller, press A at the title prompt, then A for **New Game**. After the opening movie, press X through the advisor dialogue and A on the highlighted first campus.
 
+## Frame rate
+
+The profile defaults to 60 fps. The main menu and first campus ask NVN for two refreshes per present. Present pacing is the active frame limiter in those scenes. The shared `present_interval display` mode applies `fps_target 60` as one refresh per present and uses the same host pacing policy across builds. `DM_FPS_TARGET=30` selects two refreshes per present. [Display pacing when the present interval is the limit](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+On Apple M6 at 1920 × 1080, two runs reloaded the same Freshleigh Meadows save. Image traces of 26 seconds of opening camera movement matched at 1.00× speed after aligning the runs by 3.55 seconds. Over 37 aligned seconds the 30 fps option averaged 30.0 fps with a 33.7 ms p95 frame time. The default averaged 59.6 fps with a 17.4 ms p95. Process CPU time rose from 37% to 52% of one core over the same window.
+
+After dismissing **First Day of School**, a separate 16-second sample of the live campus averaged 59.9 fps with a 16.9 ms p95 frame time.
+
 ## Open
 
-- Longer gameplay, save reload, DLC gameplay, online features, the base-only package, and iOS remain untested. Final Mac and iOS packages were skipped.
+- Longer gameplay, DLC gameplay, online features, the base-only package, and iOS remain untested. Final Mac and iOS packages were skipped.

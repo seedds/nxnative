@@ -36,6 +36,12 @@ stdalloc_cap	0x40000000
 # Unity calls nvnDeviceSetDepthMode with near = 0 during startup.
 depth_mode	zero
 
+# ---- Frame rate ----
+# The game's interval of 2 paces NVN at 30 fps. The shared display pacing mode
+# applies the selected target across builds. See README.md for the timing check.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/Data/=data
 shader_note	Two Point Campus shaders

@@ -138,8 +138,10 @@ dm/tools/nx_extract/*	*:*	NSP extraction: every game's resource inputs
 dm/tools/nx_extract_bin/*	*:*	fallback: the extractor binary, when its sources are not in the range
 dm/mac/launcher.c	*:*	Mac app resource discovery and host launch
 dm/mac/Launcher.swift	*:*	the Mac settings window, linked into every Mac app
+dm/mac/ControllerTest.swift	*:*	the Mac settings window's controller test (the Controller mapping sheet's Test…), linked into every Mac app
+dm/mac/keymap_bridge.c	*:*	the controller mapping's calls from the Mac settings window, linked into every Mac app
+dm/mac/pad_bridge.m	*:*	the controllers as the Mac settings window reads them (pad_apple.h) and their motion for its controller test (motion_pro.h), linked into every Mac app
 dm/mac/pack_app.py	*:*	Mac app packaging: every game's bundled resources
-dm/host/input_map.h	present:*	Mac front end keyboard and controller button map
 dm/gfx/tools/cpk.py	shader:stage:*	CRI archive input to shader scanning
 dm/gfx/tools/vbf.py	shader:stage:*	Virtuos archive input to shader scanning
 dm/gfx/tools/kit.py	shader:stage:*	KIT archive input to shader scanning
@@ -200,6 +202,13 @@ dm/host/motion_pro_mac.h	hle:*SixAxisSensor*	Mac Switch Pro, DualShock 4 and 8Bi
 dm/host/switch2_proto.h	hle:*hid*	Switch 2 controller protocol: reports, sticks, buttons, motion maps
 dm/host/pad_switch2_apple.h	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
 dm/host/pad_switch2_apple.m	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
+dm/host/input_map.h	present:*	the Mac controller mapping: DM_KEYMAP and DM_PAD_MAP (keyboard_mac.h; the launcher checks saved ones)
+dm/host/keymap_mouse.h	present:*	mouse movement through the controller mapping (mouselook_mac.h, the settings window's test)
+dm/host/keymap_presets.h	present:*	the controller mapping's preset files (the settings window, the in-game panel)
+dm/host/keyboard_mac.h	present:*	the Mac keyboard as a controller
+dm/host/keymap_panel_mac.h	present:*	the Mac in-game Controller Mapping panel
+dm/host/pad_map.h	present:*	the controls' targets and the controller remap (hle_hid.c, input_map.h)
+dm/host/mouselook_mac.h	hle:*SixAxisSensor*	the Mac mouse as a stick or the motion controls (dm_motion_set_switch)
 dm/host/front.h	present:*	the front end
 dm/ios/*	*:*	the iOS app
 dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/ResourceReservations.cs	shader:stage:gs	geometry compute varying slots

@@ -12,30 +12,8 @@
 #include <stdlib.h>
 #include <string.h>
 
-// One row per model: its HID IDs, the report that carries its IMU, its minimum length, GameController's product category or vendorName for it (the pairing key),
-// whether to restrict matching to GamePad/Joystick interfaces, and the decoder.
-// Each model is paired on its own, so one pad of each model is paired even with another model connected
-typedef int (*pro_decoder)(pro_motion *, const uint8_t *, size_t, uint64_t, pro_motion_sample[3]);
-typedef struct { const char *name, *category, *vendor_name; int vendor, product[2]; uint8_t report; size_t min_len; int gamepad_only; pro_decoder decode; } pro_model;
-enum { PRO_MODEL_PRO, PRO_MODEL_DS4, PRO_MODEL_8BITDO_U2W, PRO_MODELS };
 enum { PRO_STICK_TRIG = DM_STICK_MAX / 2 };              // half deflection in report 0x30 before suspecting a zero-only GameController stick
 #define PRO_STICK_HOLD_NS 150000000ull                   // sustained deflection while GameController (mapped and unmapped) stays zero before latching HID
-static const pro_model g_pro_models[PRO_MODELS] = {
-    {"Pro Controller", "Switch Pro Controller", NULL, 0x057E, {0x2009}, 0x30, 49, 0, pro_motion_decode},
-    // Over USB a DualShock 4 sends report 0x01, never 0x11, so its entry never counts: GameController's motion works there (issue #1770)
-    {"DualShock 4", "DualShock 4", NULL, 0x054C, {0x05C4, 0x09CC}, 0x11, 78, 0, ds4_motion_decode},
-    // Bluetooth firmware 1.03+ streams 34-byte report 0x01 with IMU; firmware 1.02 sends 12-byte reports without sensors (issue #2997)
-    {"8BitDo Ultimate 2 Wireless", NULL, "8BitDo Ultimate 2 Wireless", 0x2DC8, {0x6012}, 0x01, 34, 1, abitdo_motion_decode},
-};
-static int pro_model_of(int vendor, int product) {
-    for (int m = 0; m < PRO_MODELS; m++) for (int i = 0; i < 2; i++) if (vendor == g_pro_models[m].vendor && product && product == g_pro_models[m].product[i]) return m;
-    return -1;
-}
-static int pro_model_of_controller(const char *category, const char *vendor_name) {   // GameController's controller of a model (front_mac.m)
-    for (int m = 0; m < PRO_MODELS; m++) if (g_pro_models[m].category && category && !strcmp(category, g_pro_models[m].category)) return m;
-    for (int m = 0; m < PRO_MODELS; m++) if (g_pro_models[m].vendor_name && vendor_name && !strcmp(vendor_name, g_pro_models[m].vendor_name)) return m;
-    return -1;
-}
 
 typedef struct pro_device {
     IOHIDDeviceRef hid; uint8_t report[512]; pro_motion motion; uint64_t heard; int model, short_logged;

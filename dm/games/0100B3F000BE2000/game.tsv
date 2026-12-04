@@ -1,0 +1,38 @@
+# Pokkén Tournament DX 1.3.3, Bandai Namco's engine, Nintendo SDK 4.4.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100B3F000BE2000
+program_id	0100B3F000BE2000
+
+# ---- App ----
+name	POKKÉN TOURNAMENT DX
+ipa	PokkenTournamentDX.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.3.3	main=49690ba2efdcd7a76a506749e1b4494c	subsdk0=d6fb65924348116bb5525ddd09f51aa9	subsdk1=a4604a0a8b8af7ae0eac1add42a8b978	sdk=af7348498c7759b0f3f0396a8a36014c
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# subsdk0 is GLSLC, subsdk1 is NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	NX/movie/master/opening02.webm
+zip_store	.drp:.mp4:.nus3bank:.webm:.metallib
+
+# ---- Memory ----
+# The game requests a 3.14 GiB heap. Its NPDM declares no virtual address memory.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/NX/=nx
+shader_note	POKKÉN TOURNAMENT DX shaders
+
+# ---- Graphics ----
+# The game sets near=0 at boot. Prebuild for the same depth mode.
+depth_mode	zero

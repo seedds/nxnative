@@ -472,6 +472,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Resource validation:** the reader believes no size in the file. The header and the entry table must lie inside the file, each block's data after the table and inside the file, and each block's declared size (alignment bits masked) must match what is stored; a block that declares a size and stores nothing is an error too. Inflation stops one byte past the declared size and needs a complete stream, so a size that lies cannot grow without bound. A bundle that fails is named in a red line and its shaders are left out, like any file no reader can read (`scan_file`). The platform field (+0x08) is not checked: nothing here reads it, and a big-endian bundle already fails on its version. Measured on the game: [What it needs](../../dm/games/010029B0118E8000/README.md#what-it-needs).
 - **Found on:** [Need for Speed: Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md); [Burnout Paradise Remastered](../../dm/games/0100DBF01000A000/README.md) (version 2).
 
+### GLSLC outputs in Bandai Namco DRP archives
+
+- **Symptom:** The game presents a black opening movie and a dialog without text. The host reports shader keys absent from the map even though the loose shaders and the executable split successfully.
+- **Cause:** Version 4 DRP archives store the precompiled shaders in NSNX members. A per-file seed drives a big-endian XOR word stream, and the member payloads are zlib-compressed. The stored bytes conceal the GLSLC headers from the loose-file scanner. [DRP format reference](https://github.com/TooTallNate/switch-tools/blob/main/packages/drp/src/index.ts).
+- **Fix:** `drp.py` checks the archive version and first entry type, then reads NSNX shader members of types `(0x1000, 0x02)` and `(0x1000, 0x18)`. It checks entry ranges and inflated sizes before handing the NSNX contents to the existing GLSLC reader.
+- **Check:** A census of the supplied RomFS found those types in three archives, each starting with a shader entry. The splitter added 47 shader keys, including all 18 recorded as missing. `test_split_drp.py` checks the word stream, member filtering, and malformed sizes with synthetic data.
+- **Found on:** [Pokkén Tournament DX](../../dm/games/0100B3F000BE2000/README.md).
+
 ### GLSLC outputs in UbiArt IPK archives
 
 - **Symptom:** an NVN game's split finds a handful of shaders (`shaders: 8 (pixel 5, vertex 3)`) and the screen stays black after boot, with `[RED] shader … is not in the shader map` (27 programs on the title screen); the RomFS holds `.ipk` files that start with `50 EC 12 BA`.

@@ -6127,6 +6127,15 @@ def scan_file_in(args):
     import idcl, kpka
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
+    if ext.lower() == '.drp':
+        from drp import shader_members
+
+        found = []
+        with open(path, 'rb') as f:
+            for name, data in shader_members(f):
+                found.extend(glslc_shaders(data, f'/{rel}#{name}'))
+        if found:
+            return rel, uniq_keys(found), var_pairs(found), {}
     if ext.lower() == '.glslcobj':
         with open(path, 'rb') as f:
             found = glslcobj_shaders(f.read(), '/' + rel)

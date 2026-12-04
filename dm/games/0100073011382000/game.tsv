@@ -1,0 +1,27 @@
+# Fitness Boxing 2: Rhythm & Exercise 1.2.0. Unity 2019.3.2f1 IL2CPP, SDK 9.4.1, NVN 53.313.
+title_id	0100073011382000
+program_id	0100073011382000
+name	Fitness Boxing 2: Rhythm & Exercise
+ipa	FitnessBoxing2RhythmExercise.ipa
+app_category	public.app-category.games
+
+build	v393216	1.2.0	main=66b179679a41454a8b1dc5d31f8be19a	subsdk0=fbb0b46fb4fdbf4be47b76f2285f53ed	sdk=290c9a04234847a176aa1c375c16af99
+package	v393216
+shader_versions	v393216
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.assets.resS
+zip_store	.assets:.dat:.ress:.metallib
+
+# NPDM declares 16 MiB of system resource. Startup reached alias +3.31 GiB in the 15-second region check.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+shader_groups	/Data/=data
+shader_note	Fitness Boxing 2: Rhythm & Exercise shaders
+# The game sets near depth to zero. Prebuild pipelines with the matching vertex shader entry point.
+depth_mode	zero

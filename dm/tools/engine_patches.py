@@ -732,7 +732,60 @@ def anvil_indirect_count_barrier(ctx):
     ctx.put(clear_call, [nso_asm.BL(clear_call, entry)], 'Anvil: order the indirect count clear before culling')
 
 
+def unity_wait_before_renderer_release(ctx):
+    render = ctx.others['render cameras']
+    release = ctx.others['release renderers']
+    cleanup = ctx.others['cleanup frame']
+    free_results = ctx.others['free cull results']
+    destroy = ctx.others['destroy cull state']
+    wait = ctx.others['wait for culling']
+    if None in (render, release, cleanup, free_results, destroy, wait):
+        return
+
+    site = ctx.base + 0x14
+    ctx.site(cleanup + 0x2c, '082780522800a0727402088b082980522800a0727602088bc80240f9')
+    for call, target in ((site, render), (ctx.base + 0x40, release), (cleanup + 0x7c, free_results),
+                         (free_results + 0x5c, destroy), (destroy + 0x1c, wait)):
+        ctx.site(call, nso_asm.BL(call, target).to_bytes(4, 'little').hex())
+
+    # Rendering queues culling jobs in this frame context. Drain the whole
+    # results array before the first camera trim can release their renderers.
+    entry = ctx.here()
+    ctx.emit(nso_asm.STP_PRE(21, 30, 31, -32))
+    ctx.emit(nso_asm.STP(22, 23, 31, 16))
+    ctx.emit(nso_asm.ADDI(21, 0, 0x10, sh=1))  # frame context + 0x10000
+    ctx.emit(nso_asm.BL(ctx.here(), render))
+    ctx.emit(nso_asm.LDRX(22, 21, 0x138 // 8))  # results array
+    ctx.emit(nso_asm.LDRX(23, 21, 0x148 // 8))  # results count
+    ctx.emit(nso_asm.MOVX(21, 0))              # preserve render call's return value
+    loop = ctx.here()
+    ctx.emit(nso_asm.CMPR(23, 31))
+    ctx.emit(nso_asm.BEQ(ctx.here(), ctx.here() + 0x18))  # skip the five loop-body instructions
+    ctx.emit(nso_asm.LDRX(0, 22))
+    ctx.emit(nso_asm.BL(ctx.here(), wait))
+    ctx.emit(nso_asm.ADDI(22, 22, 8))
+    ctx.emit(nso_asm.SUBI(23, 23, 1))
+    ctx.emit(nso_asm.B(ctx.here(), loop))
+    ctx.emit(nso_asm.MOVX(0, 21))
+    ctx.emit(nso_asm.LDP(22, 23, 31, 16))
+    ctx.emit(nso_asm.LDP_POST(21, 30, 31, 32))
+    ctx.emit(0xD65F03C0)  # ret
+    ctx.put(site, [nso_asm.BL(site, entry)], 'Unity: join camera culling jobs before releasing renderer caches')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'Unity renderer cleanup after culling',
+     'size': 0x5c,
+     'fingerprints': ['ff15e164b3e4e6ec40eec4a116e572808624e0f4dab9c1c4f8fa96a2dfcc4125'],
+     'stub': unity_wait_before_renderer_release,
+     'others': {
+         'render cameras': {'size': 0x168, 'fingerprints': ['060a0390990d451061d151c7c8a81c3ec8bf8dde5dc45190e61d584bf3f60a2c']},
+         'release renderers': {'size': 0x100, 'fingerprints': ['9b2118ad9c15b97b9ba78124d6e1448c81707a3d30c79ef4f9ffd7ffdf779c60']},
+         'cleanup frame': {'size': 0x194, 'fingerprints': ['3c3ba482be7d019822ea0fc69572989c991e359cceb76a6dd1fa821f3eaa4d45']},
+         'free cull results': {'size': 0x80, 'fingerprints': ['251ccc2a1ff8a3b2bc3959e6eb4741447ff944c5799ea7f3f70c9936c7d430eb']},
+         'destroy cull state': {'size': 0x2f4, 'fingerprints': ['88f284a83208e67dc6d47fda9d5c82046d63023435b41372814702eda5a6488e']},
+         'wait for culling': {'size': 0x148, 'fingerprints': ['494132dfe344420be44d328e041d028a4202361c79fb5e94d5dbccc41326896d']},
+     }},
     {'name': 'Anvil indirect culling count barrier',
      'size': 0x184,
      'fingerprints': ['fcb56ad3ad144d1872e7934bae9e844c402ff0c0bd318de2829bc5bf11cfca4c'],

@@ -23,5 +23,10 @@ sys_resource	0x800000
 
 # The game selects near = 0 during NVN device setup.
 depth_mode	zero
+
+# The engine advances by elapsed time. NVN's two-tick present interval sets the stock cap.
+fps_target	60
+present_interval	display
+
 shader_groups	/Media/=media /paks/=paks
 shader_note	SnowRunner shaders

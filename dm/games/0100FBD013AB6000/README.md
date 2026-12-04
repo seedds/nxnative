@@ -10,13 +10,16 @@ The NSP script's `--platform mac` mode builds the development host and shader li
 
 ## Frame rate
 
-The stationary truck in the opening Watchtower tutorial averaged 30.0 game fps over 10 steady seconds on the M6 Mac. The host counted 300 frames with a 33.37 ms median and 34.36 ms at the 95th percentile. An earlier 10-second sample in the same scene averaged 29.1 fps and included a 339 ms hitch. The game requested two display ticks per frame, with 1920 × 1080 game output and a 1280 × 720 Mac drawable. FPS comes from the host's game-frame counter. Metal returned no positive on-screen timestamps in the measured windows.
+The profile targets 60 fps through shared NVN display pacing. The 1.0.42 game requests two display ticks per frame during startup (`main+0x1a771b8`). Its engine clock (`main+0x194ba80`) computes the time since the previous update from `nn::os::GetSystemTick` and clamps the step to `Game.MaximumDeltaTime`. The 1.0.0 executable uses the same elapsed-time clock (`main+0x122d2d0`). The profile applies to derived builds without executable addresses. The launcher's **Frame rate** setting also offers 30 fps (`DM_FPS_TARGET=30`). [Shared NVN display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+With the truck stationary in the Watchtower tutorial on the M6 Mac, the 1.0.42 development host counted 300 frames at the stock interval and 600 at the new default over matching 10-second windows. Median game frame time went from 33.36 ms to 16.68 ms and the 95th percentile from 34.55 ms to 17.37 ms. The engine clock advanced 19.75 s in 19.95 s at 30 fps and 20.08 s in 20.10 s at 60 fps. The game rendered at 1920 × 1080 with a 1280 × 720 Mac drawable. Metal returned no positive on-screen timestamps in these windows.
 
 ## Found on this game
 
 - [Saber's shader caches in padded ZIP archives](../../../docs/reference/shaders.md#sabers-shader-caches-in-padded-zip-archives)
 - [More than 64 bindings in one shader](../../../docs/reference/shaders.md#more-than-64-bindings-in-one-shader)
 - [Single-stage programs paired with a cover](../../../docs/reference/shaders.md#single-stage-programs-paired-with-a-cover)
+- [A present interval that is the game's only limit](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
 
 ## Open
 

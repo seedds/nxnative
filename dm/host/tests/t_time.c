@@ -68,6 +68,30 @@ void *guest_sym(const char *name) {
 }
 static void put64(uint8_t *s, int off, int64_t v) { memcpy(s + off, &v, 8); }
 static int64_t get64(const uint8_t *s, int off) { int64_t v; memcpy(&v, s + off, 8); return v; }
+static void check_stored_context(void) {
+    char dir[1200]; snprintf(dir, sizeof dir, "%s/t_time_ctx.XXXXXX", getenv("TMPDIR") ?: "/tmp");
+    if (!mkdtemp(dir)) { CHECK(0, "temporary folder for the stored user clock context"); return; }
+    char path[1300]; snprintf(path, sizeof path, "%s/time-context", dir);
+    int64_t epochs[2] = {1794821231, 1794821999};
+    for (int i = 0; i < 2; i++) {
+        int64_t epoch = epochs[i];
+        FILE *f = fopen(path, "w");
+        if (f) { fprintf(f, "%lld\n", (long long)epoch); fclose(f); }
+        CHECK(f != NULL, "write the stored user clock context");
+        pid_t pid = fork();
+        if (pid == 0) {
+            setenv("DM_ROOT", dir, 1); unsetenv("DM_SAVE"); unsetenv("DM_FIXED_TIME");
+            test_steady_ns = 300000000000000ull;
+            test_wall_ns = test_steady_ns + epoch * 1000000000ull;
+            uint8_t s[0xd0]; h_time_Snapshot(s);
+            _exit(get64(s, 0) == epoch ? 0 : 1);
+        }
+        int status;
+        int ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+        CHECK(ok, "a stored user clock context sets the steady clock epoch");
+    }
+    unlink(path); rmdir(dir);
+}
 static void check_sample_phase(uint64_t phase) {
     const int64_t offset = 1794821231;
     pid_t pid = fork();
@@ -84,10 +108,10 @@ static void check_sample_phase(uint64_t phase) {
         int threshold = !memcmp(a, b, 0x20);
         test_wall_ns += 1000000000ull;
         h_time_Snapshot(b);
-        int forward = h_time_UserDiff(a, b) == 2000000000ll;
+        int forward = h_time_UserDiff(a, b) == 0;
         test_wall_ns -= 4000000000ull;
         h_time_Snapshot(b);
-        int backward = h_time_UserDiff(a, b) == -2000000000ll;
+        int backward = h_time_UserDiff(a, b) == 0;
         // Simulate an elapsed interval with frozen guest ticks.
         memcpy(a, b, sizeof a);
         test_steady_ns += 60000000000ull;
@@ -101,13 +125,14 @@ static void check_sample_phase(uint64_t phase) {
     int result = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 31;
     CHECK(!(result & 1), "same wall-to-steady separation gives one offset across fresh processes");
     CHECK(!(result & 2), "a one-second change keeps the existing context");
-    CHECK(!(result & 4), "a forward wall-clock adjustment beyond the threshold is reported");
-    CHECK(!(result & 8), "a backwards wall-clock adjustment beyond the threshold is reported");
+    CHECK(!(result & 4), "a forward wall-clock adjustment keeps the steady-locked user clock context");
+    CHECK(!(result & 8), "a backwards wall-clock adjustment keeps the steady-locked user clock context");
     CHECK(!(result & 16), "elapsed time with suspended guest ticks does not change the user clock");
 }
 int main(void) {
     check_sample_phase(250000000ull);
     check_sample_phase(750000000ull);
+    check_stored_context();
     Result (*snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_");
     Result (*adj_snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot31CreateWithAdjustableSystemClockEPS1_");
     unsigned (*span)(int64_t *, const uint8_t *, const uint8_t *) = hook("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_");

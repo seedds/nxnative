@@ -10,9 +10,17 @@ Cartridge `v0` displays version 1.1.1. The game uses Unity 2021.3.16f1 IL2CPP, F
 
 ## Mac testing
 
-On an Apple M6 Mac mini running macOS 27.2.1 with Xcode 27.2 (27B52), the development build reloaded the system save and started a single-player Main Mode game with one CPU player. With the 4.375 GiB alias limit enforced, the capped profile reached the first 3D intro, committed the game save, and stayed within +4.01 GiB. The run had zero red diagnostics or crashes. At a game render size of 1920×1080, the display link recorded **30.0 FPS** over 9.8 seconds in the intro and **30.0 FPS** over 12.0 seconds in the menus. The game requested a two-refresh present interval throughout both samples.
+On an Apple M6 Mac mini running macOS 27.2.1 with Xcode 27.2 (27B52), the initial development build reloaded the system save and started a single-player Main Mode game with one CPU player. With the 4.375 GiB alias limit enforced, the capped profile reached the first 3D intro, committed the game save, and stayed within +4.01 GiB. The run had zero red diagnostics or crashes. At the stock two-refresh interval, settled intro and menu samples averaged 30.0 fps.
 
 The checkout's compiler lock had no Metal fingerprint, so the development build used `--allow-other-metal`. The smoke test used the compiled shader library and built the pipelines it needed at runtime. Full matches, Board Game Mode, multiplayer, and iOS remain untested. Final Mac and iOS builds were skipped.
+
+## Frame rate
+
+The profile defaults to 60 fps. The rewriter finds `Application.targetFrameRate` and `QualitySettings.vSyncCount` through Unity's internal calls. The host sets the quality level to one refresh per frame and applies the matching NVN interval. `DM_FPS_TARGET=0` restores the game's own cadence. [Unity's frame-rate controls](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+On the same Mac and save, at 1920×1080, the display link averaged 28.1 fps at stock settings and 58.8 fps at the new default over the same 13-second intro window, including transitions. Median frame time went from 33.33 to 16.67 ms. The 60 fps run played the first turn, resolved a board event, and saved. It averaged 56.4 fps while entering the board and compiling pipelines on first use, then 59.75 fps over eight seconds during the first turn. Unity's scaled clock advanced 7.93 seconds in about 7.94 seconds of wall time. Both runs had zero red diagnostics, crashes, or reported audio underruns.
+
+A host-only display pacing check presented once per refresh while Unity still reported `vSyncCount = 2`. The shared Unity path reported 1 at the new default and 2 at the stock rate. The mechanism is engine-bound and the target is selected by the game profile. Only the Mac development build was tested for this change.
 
 ## Running on the Mac
 

@@ -34,6 +34,8 @@ stdalloc_cap	0x80000000
 # ---- Graphics ----
 # The game sets NVN near = 0. Build the offline pipeline bases for that depth mode.
 depth_mode	zero
+# The shared rewriter discovers Unity's frame-rate controls from the build's internal calls.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/Data/=data

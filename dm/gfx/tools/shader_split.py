@@ -5419,15 +5419,37 @@ SINGLE_STAGE = ('#GLSLC@', '#VIPER', '#CIVBSF@', '#UE', '#MTSPK@', '#MGFX@', '#N
 # each (Team Sonic Racing: 2,116 vertex and 2,399 pixel programs, sumo_shaders); Blizzard's: Diablo III's SNO assets (d3cpk_shaders) and Diablo II: Resurrected's SHAD containers, a file per stage
 # whose permutations the game binds per draw (shad_shaders); and Scimitar's material templates (forge_shaders v25/v27/v31): Assassin's Creed II binds its vertex and pixel
 # programs apart (BindProgram stage bits) and pairs them at draw time, so without the cover 8 pairs failed to link, the Ubisoft logo movie's among them (a black screen with its sound)
-def separable_pairs(keys):
+def separable_pairs(keys, paired=()):
     """Single-stage programs (13 Sentinels: each GLSLC output becomes a program with one stage, and BindProgram's stage bits combine vertex and pixel programs per draw; Unreal combines its shaders per draw
-    from the pipeline state) have their real pairs only at draw time. vs_pad uses only the union of the locations the paired pixel shaders read, so every single-stage vertex shader is paired with
-    a "cover": the fewest pixel shaders whose read locations together equal those of all pixel shaders (greedy, ties go to the smaller key); padded that way, a vertex shader links with any pixel shader.
-    All pairs would be 376 × 375 rows; the cover needs a few rows × 376. No single-stage vertex shader, no cover"""
+    from the pipeline state; Bayonetta 2 / Bayonetta / Hades II: single-stage BNSH files) have their real pairs only at draw time. vs_pad uses only the union of the locations the paired pixel shaders read,
+    so every single-stage vertex shader is paired with a "cover": the fewest pixel shaders whose read locations together equal those of all pixel shaders (greedy, ties go to the smaller key); padded that
+    way, a vertex shader links with any pixel shader.
+    All pairs would be 376 × 375 rows; the cover needs a few rows × 376.
+    For BNSH sources, an unpaired pixel shader cannot draw alone on NVN and proves separable BNSH binding, so unpaired BNSH vertex shaders take a cover of the unpaired BNSH pixel shaders; a multi-stage
+    BNSH game has no unpaired BNSH pixel shaders, leaving its depth-only vertex variations untouched. No single-stage vertex shader, no cover"""
     single = [v for v in keys if keys[v][1] == 'vs' and any(s in keys[v][0] for s in SINGLE_STAGE) and '#var' not in keys[v][0]]   # '#var': a GLSLC output of several stages (glslc_program)
-    if not single: return set(), []
-    cover = pixel_input_cover({k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps'})
-    return {(v, p) for v in single for p in cover}, cover
+    sp, cover = set(), []
+    if single:
+        cover = pixel_input_cover({k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps'})
+        sp = {(v, p) for v in single for p in cover}
+    paired_vs = {v for v, _ in paired}
+    paired_ps = {p for _, p in paired}
+    by_var = collections.defaultdict(set)
+    for k, v in keys.items():
+        if '#BNSH@' in v[0] and '#var' in v[0]: by_var[v[0]].add((v[1], k))
+    for st_keys in by_var.values():
+        stages = {st for st, _ in st_keys}
+        if 'ps' in stages and ('vs' in stages or 'ms' in stages):
+            paired_vs |= {k for st, k in st_keys if st == 'vs'}
+            paired_ps |= {k for st, k in st_keys if st == 'ps'}
+    single_set = set(single)
+    bnsh_vs = [k for k, v in keys.items() if v[1] == 'vs' and '#BNSH@' in v[0] and k not in paired_vs and k not in single_set]
+    bnsh_ps = {k: (v[2], v[3]) for k, v in keys.items() if v[1] == 'ps' and '#BNSH@' in v[0] and k not in paired_ps}
+    if bnsh_vs and bnsh_ps:
+        bnsh_cover = pixel_input_cover(bnsh_ps)
+        sp |= {(v, p) for v in bnsh_vs for p in bnsh_cover}
+        cover = list(dict.fromkeys([*cover, *bnsh_cover]))
+    return sp, cover
 
 SMASH_ARC = struct.pack('<Q', 0xABCDEF9876543210)   # smash_arc.MAGIC (scan_file reads only the first bytes, without importing the reader)
 BND2 = b'bnd2'
@@ -6760,7 +6782,7 @@ def main():
     pairs = {x for x in pairs if len(x) == 2}
     prog -= pairs
     pso_cover -= pairs | prog
-    sp, cover = separable_pairs(keys)
+    sp, cover = separable_pairs(keys, pairs | prog)
     sp_cover = sp - pairs   # synthetic single-stage covers stay separate from real variation pairs so pso_offline.py and pso_prebuild skip them while dmsh_build.py still pads outputs
     if cover: print(f'single-stage programs: {len({v for v, _ in sp}):,} vertex shaders are paired with a cover of {len(cover)} pixel shader(s) ({" ".join(cover)})')
     rows, facts, stat = write_packages(pkg, keys)

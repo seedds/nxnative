@@ -5,8 +5,8 @@
 // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
 // Window" (⌘⇧C, or DM_CHEATS_WINDOW=1 at launch) opens a Cheats panel beside the game: sections, search, the master switch,
 // safe mode, values, details and the import of cheat files (see the code below).
-// Key map (Nintendo layout, keymap.h KM_DEFAULT): WASD left stick, arrow keys D-pad (with Shift held: the right stick, for the camera), J=A K=B U=X I=Y, Q=L E=R, Z=ZL C=ZR, F=press left stick G=press right stick, Return=+ Tab=−, Space=shake the controller, [ ]=SL SR on a single Joy-Con.
-// DM_KEYMAP changes it (keyboard_mac.h, keymap.h), as do the settings window's Controller mapping and the in-game Window › Controller Mapping… panel; Shift, Control and Option can be keys of it too.
+// Key map (Nintendo layout, input_map.h KM_DEFAULT): WASD left stick, arrow keys D-pad (with Shift held: the right stick, for the camera), J=A K=B U=X I=Y, Q=L E=R, Z=ZL C=ZR, F=press left stick G=press right stick, Return=+ Tab=−, Space=shake the controller, [ ]=SL SR on a single Joy-Con.
+// DM_KEYMAP changes it (keyboard_mac.h, input_map.h), as do the settings window's Controller mapping and the in-game Window › Controller Mapping… panel; Shift, Control and Option can be keys of it too.
 // DM_PAD_MAP changes what a controller's buttons send (input_map.h), for every controller, before the mapping above.
 // Controllers: face buttons as on the iPhone, by position (right A, bottom B, top X, left Y) or on a Nintendo pad by its labels (pad_apple.h), shoulders L R, triggers ZL ZR, Menu + Options −, both sticks and their presses.
 // Each controller is a player of its own (local co-op): the first one connected is player 1, together with the keyboard, the next player 2, and so on up to 8 (pad_slots.h);
@@ -422,7 +422,7 @@ static int fn_shortcut(NSEvent *e) {
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
-#include "keyboard_mac.h"   // the keyboard: its map (keymap.h), the Controller Mapping panel; kb_key, kb_start, keys_release
+#include "keyboard_mac.h"   // the keyboard: its map (input_map.h), the Controller Mapping panel; kb_key, kb_start, keys_release
 
 // Physical controllers (GameController) go to dm_pad_set_player, mapped as the iPhone's (DmGamepad.m read_pad, same layout); player 1's is ORed with the keyboard, a stick takes
 // whichever is deflected more (hle_hid.c). DM_KEYS uses player 1's path, so player 1's controller touched during a script takes it over.
@@ -474,7 +474,6 @@ static void pad_read(GCExtendedGamepad *g) {
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
     if (m) merge_rumble_to(NULL);   // DM_PAD_MERGE: a button on this controller takes player 1's rumble back from a Switch 2 pad or Joy-Cons read from HID
     dm_haptics_apple_controller(p, g.controller);
-    int32_t st[4];
     stick_deadzone_stick_f(g.leftThumbstick.xAxis.value, g.leftThumbstick.yAxis.value, stick_deadzone_for(0, STICK_DEADZONE_GC_DEFAULT), &st[0], &st[1]);
     stick_deadzone_stick_f(g.rightThumbstick.xAxis.value, g.rightThumbstick.yAxis.value, stick_deadzone_for(1, STICK_DEADZONE_GC_DEFAULT), &st[2], &st[3]);
     if (g_pro_sticks && [g.controller.productCategory isEqualToString:@"Switch Pro Controller"] && !pad_gc_unread(g.controller)) {
@@ -1086,7 +1085,7 @@ static void pads_reassign(void) {
     LOG("front end: player slots cleared; press a button on each controller to reassign");
 }
 static void pads_start(void) {
-    pad_map_default(&g_padmap);   // DM_KEYMAP is read in kb_start (keyboard_mac.h, keymap.h: it takes #386's form too)
+    pad_map_default(&g_padmap);   // DM_KEYMAP is read in kb_start (keyboard_mac.h, input_map.h: it takes #386's form too)
     const char *pm = getenv("DM_PAD_MAP");
     if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);

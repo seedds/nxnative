@@ -10,7 +10,7 @@
 #include <string.h>
 #include "ctrl_prompt.h"
 #include "dm_input.h"
-#include "keymap.h"
+#include "input_map.h"
 
 // Front-end callbacks (all required, invoked on the main run loop).
 typedef struct {

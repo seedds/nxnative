@@ -1,5 +1,5 @@
 // The Mac keyboard and mouse as player 1's controller (DM_KBD_PLAYER=separate: a player of their own, joined at the first key the game takes; each: kbd_hid_mac.h reads every
-// keyboard as a player of its own, and the mouse stays player 1's), and the controllers' remap, through the controls (keymap.h: DM_KEYMAP over the default, the settings window's saved
+// keyboard as a player of its own, and the mouse stays player 1's), and the controllers' remap, through the controls (input_map.h: DM_KEYMAP over the default, the settings window's saved
 // choice), their in-game panel (keymap_panel_mac.h) and mouse movement (mouselook_mac.h: its directions on the sticks, the motion controls or buttons, once a click captures
 // the pointer); each player's controller inputs go to the host as that player's controllers' remap (kb_pad_sync). Included by front_mac.m after the
 // controller applet's prompt state (g_cp): its key monitor hands every key of the game window that is no menu shortcut to kb_key; kb_start (after pads_start) reads DM_KEYMAP,
@@ -8,7 +8,7 @@
 // controller applet's prompt, the text box).
 #pragma once
 #import <Cocoa/Cocoa.h>
-#include "keymap.h"
+#include "input_map.h"
 
 static keymap g_km;      // the controls (DM_KEYMAP over the default, read in kb_start)
 static km_state g_ks;    // the keys held and what each pressed (a key goes back up as it went down, whatever Shift does meanwhile)
@@ -52,15 +52,6 @@ static void kb_on_key(unsigned short c, int down, int mods) {
     if (took && down) cursor_hide_for_input();
     kb_push();
 }
-static int kb_modifier_down(NSEvent *e) {   // flagsChanged of a Shift, Control or Option key: whether that very key is down now (the device-dependent bits of NX_DEVICE*KEYMASK)
-    NSUInteger f = e.modifierFlags;
-    switch (e.keyCode) {
-        case 56: return (f & 0x2) != 0;   case 60: return (f & 0x4) != 0;     // left, right Shift
-        case 59: return (f & 0x1) != 0;   case 62: return (f & 0x2000) != 0;  // left, right Control
-        case 58: return (f & 0x20) != 0;  case 61: return (f & 0x40) != 0;    // left, right Option
-    }
-    return 0;
-}
 
 // front_mac.m's key monitor: a key down or up of the game window that is no menu shortcut. Esc while the pointer is captured lets it go
 static void kb_key(NSEvent *e) {
@@ -85,7 +76,7 @@ static void kb_start(NSWindow *win) {
     // Shift, Control and Option: a key of the map only when bound (km_is_modifier); the event goes on either way (menus track modifiers). The mouse: mouselook_mac.h
     [NSEvent addLocalMonitorForEventsMatchingMask:NSEventMaskFlagsChanged | ML_EVENTS handler:^NSEvent *(NSEvent *ev) {
         if (ev.type == NSEventTypeFlagsChanged) {
-            if (ev.window == win && km_is_modifier(ev.keyCode)) kb_on_key(ev.keyCode, kb_modifier_down(ev), 0);
+            if (ev.window == win && km_is_modifier(ev.keyCode)) kb_on_key(ev.keyCode, key_modifier_down(ev.keyCode, ev.modifierFlags), 0);
             return ev;
         }
         return ml_event(ev) == 1 ? nil : ev;

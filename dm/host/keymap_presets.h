@@ -1,5 +1,5 @@
 // Controller mapping presets: files in ~/Library/Application Support/nxnative/keymaps/ (every game's), listed after the built-in Default by name. A preset is one device's part
-// of a map: the keyboard and the mouse, or a controller (a controller preset is picked for any player's controller). Its file is DM_KEYMAP's own form (keymap.h), one entry a
+// of a map: the keyboard and the mouse, or a controller (a controller preset is picked for any player's controller). Its file is DM_KEYMAP's own form (input_map.h), one entry a
 // line, after two header lines; a line starting with # is a comment:
 //   name: WASD + IJKL        (shown in the Preset menu; the file's name without .txt when missing)
 //   device: keyboard         (or controller)
@@ -12,7 +12,7 @@
 #include <dirent.h>
 #include <errno.h>
 #include <sys/stat.h>
-#include "keymap.h"
+#include "input_map.h"
 
 #define KM_MAX_PRESETS 64
 typedef struct { char name[128], path[1024]; int device; keymap map; } km_preset;   // path "" for the built-in Default

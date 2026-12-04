@@ -1,100 +1,71 @@
-// Mac front end button/key maps and physical key state (input_map.h): default map, DM_KEYMAP, Shift / Control / Option as keys (⌘, Caps Lock and fn rejected),
-// per-key state tracking with Shift+arrow compatibility, DM_PAD_MAP, and silent launcher validation (input_map_valid).
+// The Mac controls' parser (input_map.h) in #386's form and DM_PAD_MAP: default map, DM_KEYMAP's key codes, which keys can be bound, per-key state with
+// Shift+arrow compatibility, DM_PAD_MAP, and the launcher's silent check (input_map_valid). tests/t_keymap.c checks the controller mapping's full form.
 #include "../input_map.h"
 
 static int checks, fails;
 #define CHECK(c, msg) do { checks++; if (!(c)) { fails++; fprintf(stderr, "FAIL: %s (line %d)\n", msg, __LINE__); } } while (0)
 
+// The key a target is on (plain layer), -1 none; a target's keys counted
+static int key_of(const keymap *m, int code) { int t = km_get(m, 0, code); return t == KM_NONE ? -1 : t; }
+static int keys_on(const keymap *m, int t) { int n = 0; for (int c = 0; c < KM_MOUSE; c++) n += km_get(m, 0, c) == t; return n; }
+// A key event, then the buttons and sticks the keyboard holds
+static uint64_t ev(const keymap *m, km_state *st, int code, int down, int shift, int32_t *rx, int32_t *ry) {
+    km_key(m, st, code, down, shift ? KM_MOD_SHIFT : 0);
+    int32_t lx, ly; km_sticks(st, &lx, &ly, rx, ry); return km_buttons(st);
+}
+
 int main(void) {
-    key_map k; key_map_default(&k);
-    CHECK(key_map_fn(&k, 38) == 0 && key_map_fn(&k, 40) == 1 && key_map_fn(&k, 32) == 2 && key_map_fn(&k, 34) == 3, "default: J K U I are A B X Y");
-    CHECK(key_map_fn(&k, 13) == IM_LUP && key_map_fn(&k, 0) == IM_LLEFT && key_map_fn(&k, 1) == IM_LDOWN && key_map_fn(&k, 2) == IM_LRIGHT, "default: W A S D are the left stick");
-    CHECK(key_map_fn(&k, 33) == IM_SL && key_map_fn(&k, 30) == IM_SR, "default: [ ] are single Joy-Con SL and SR");
-    CHECK(key_map_fn(&k, 49) == IM_SHAKE && key_map_fn(&k, 36) == 10 && key_map_fn(&k, 125) == 15, "default: Space shakes, Return is +, down arrow is Down");
-    int right = 0; for (int c = 0; c < IM_KEYS; c++) if (k.fn[c] >= IM_RUP && k.fn[c] <= IM_RRIGHT) right++;
-    CHECK(right == 0, "default: the right stick is on no dedicated key");
-    CHECK(key_map_fn(&k, 200) == -1 && key_map_fn(&k, 50) == -1, "a key code past the table or without a function holds none");
+    keymap k; km_default(&k);
+    CHECK(key_of(&k, 38) == KM_A && key_of(&k, 40) == KM_B && key_of(&k, 32) == KM_X && key_of(&k, 34) == KM_Y, "default: J K U I are A B X Y");
+    CHECK(key_of(&k, 13) == KM_LUP && key_of(&k, 0) == KM_LLEFT && key_of(&k, 1) == KM_LDOWN && key_of(&k, 2) == KM_LRIGHT, "default: WASD is the left stick");
+    CHECK(key_of(&k, 33) == KM_SL && key_of(&k, 30) == KM_SR, "default: [ ] are single Joy-Con SL and SR");
+    CHECK(key_of(&k, 49) == KM_SHAKE && key_of(&k, 36) == KM_PLUS && key_of(&k, 125) == KM_DDOWN, "default: Space shakes, Return is +, Down arrow D-pad down");
+    CHECK(km_get(&k, 0, KM_SHIFT * KM_KEYS + 126) == KM_RUP, "default: Shift+Up is the right stick");
+    CHECK(key_of(&k, 50) == -1, "a key without a function is unbound");
 
-    CHECK(key_map_parse(&k, "A=40,B=38") == 0, "a swap parses");
-    CHECK(key_map_fn(&k, 40) == 0 && key_map_fn(&k, 38) == 1, "A=40,B=38 swaps A and B");
-    key_map_default(&k);
-    CHECK(key_map_parse(&k, "a=49") == 0 && key_map_fn(&k, 49) == 0 && key_map_fn(&k, 38) == -1, "names are case-insensitive; A leaves J, Space leaves Shake");
-    int shake = 0; for (int c = 0; c < IM_KEYS; c++) if (k.fn[c] == IM_SHAKE) shake++;
-    CHECK(shake == 0, "the function a key held before is left unbound");
-    CHECK(key_map_parse(&k, "RUp=126,RLeft=123,Up=none,SL=18,SR=none") == 0, "right stick on arrows, Up/SR unbound, SL moved");
-    CHECK(key_map_fn(&k, 126) == IM_RUP && key_map_fn(&k, 123) == IM_RLEFT && key_map_fn(&k, 18) == IM_SL && key_map_fn(&k, 33) == -1 && key_map_fn(&k, 30) == -1, "remapped arrows and SL/SR apply");
-    int up = 0; for (int c = 0; c < IM_KEYS; c++) if (k.fn[c] == 13) up++;
-    CHECK(up == 0, "Up=none leaves Up on no key");
+    // #386's form: <name>=<key code>, in a list or alone
+    CHECK(km_parse(&k, "A=40,B=38", NULL, 0) == 0 && key_of(&k, 40) == KM_A && key_of(&k, 38) == KM_B, "A=40,B=38 swaps A and B");
+    CHECK(km_parse(&k, "A=40", NULL, 0) == 0 && key_of(&k, 40) == KM_A && keys_on(&k, KM_B) == 0, "a single #386 entry with a key code: A takes K, B is left unbound");
+    CHECK(km_parse(&k, "a=49", NULL, 0) == 0 && key_of(&k, 49) == KM_A && key_of(&k, 38) == -1 && keys_on(&k, KM_SHAKE) == 0, "names are case-blind; Shake loses Space");
+    CHECK(km_parse(&k, "RUp=126,RLeft=123,Up=none,SL=18,SR=none", NULL, 0) == 0, "right stick on arrows, Up/SR unbound");
+    CHECK(key_of(&k, 126) == KM_RUP && key_of(&k, 123) == KM_RLEFT && key_of(&k, 18) == KM_SL && keys_on(&k, KM_DUP) == 0 && keys_on(&k, KM_SR) == 0, "the #386 remaps apply");
+    CHECK(km_parse(&k, "A=0,B=53,X=64,Y=127", NULL, 0) == 0 && key_of(&k, 0) == KM_A && key_of(&k, 53) == KM_B && key_of(&k, 64) == KM_X && key_of(&k, 127) == KM_Y, "key codes 0..127");
+    CHECK(km_parse(&k, "A=128", NULL, 0) == 1 && key_of(&k, 38) == KM_A, "#386's key codes stop at 127 (128.. are mouse buttons in this map, named click, rclick, ...)");
+    // ⌘, Caps Lock and fn are never keys (the menus', and no key events); Shift, Option and Control are: this map reads them from flagsChanged (keyboard_mac.h), as #386's could not
+    int mod_bad = 0; for (int mc = 54; mc <= 63; mc++) { char spec[16]; snprintf(spec, sizeof spec, "A=%d", mc); if (!input_map_valid(spec, 0)) mod_bad++; }
+    CHECK(mod_bad == 4 && !input_map_valid("A=55", 0) && !input_map_valid("A=57", 0) && input_map_valid("A=56", 0), "⌘ (54, 55), Caps Lock (57) and fn (63) are rejected; Shift is a key");
+    CHECK(km_parse(&k, "Q=1,ZL=abc,=5,X=7,Y=99999", NULL, 0) == 4 && key_of(&k, 7) == KM_X && key_of(&k, 38) == KM_A, "malformed entries are counted, the valid one applies");
 
-    // Boundary key codes; Shift, Control and Option (either side) are keys, ⌘ (54, 55), Caps Lock (57) and fn (63) are not
-    key_map_default(&k);
-    CHECK(key_map_parse(&k, "A=0,B=53,X=64,Y=127") == 0 && key_map_fn(&k, 0) == 0 && key_map_fn(&k, 53) == 1 && key_map_fn(&k, 64) == 2 && key_map_fn(&k, 127) == 3, "boundary codes 0, 53, 64, 127 are accepted");
-    key_map_default(&k);
-    CHECK(key_map_parse(&k, "ZR=56,ZL=59,L=58,R=60,X=62,Y=61") == 0 && key_map_fn(&k, 56) == 9 && key_map_fn(&k, 59) == 8 && key_map_fn(&k, 58) == 6
-          && key_map_fn(&k, 60) == 7 && key_map_fn(&k, 62) == 2 && key_map_fn(&k, 61) == 3, "left and right Shift, Control and Option take a function");
-    CHECK(input_map_valid("ZR=56,ZL=59,L=58,R=60,X=62,Y=61", 0), "launcher: Shift, Control and Option are valid keys");
-    key_map_default(&k);
-    int mod_bad = 0;
-    static const int never[] = {54, 55, 57, 63};
-    for (int i = 0; i < 4; i++) {
-        char spec[16]; snprintf(spec, sizeof spec, "A=%d", never[i]);
-        if (key_map_parse(&k, spec) == 1 && !input_map_valid(spec, 0)) mod_bad++;
-    }
-    CHECK(mod_bad == 4 && key_map_fn(&k, 38) == 0, "Command (54, 55), Caps Lock (57) and fn (63) are rejected and leave A on J");
+    // Key state: repeats, Shift changing mid-hold, two keys on one function
+    km_state st; int32_t rx, ry; km_default(&k); km_release_all(&st);
+    CHECK(ev(&k, &st, 126, 1, 0, &rx, &ry) == DM_BTN_UP, "plain Up holds D-pad Up");
+    CHECK(ev(&k, &st, 126, 1, 1, &rx, &ry) == DM_BTN_UP && rx == 0 && ry == 0, "a repeat with Shift now held does not turn Up into the right stick");
+    CHECK(ev(&k, &st, 126, 0, 1, &rx, &ry) == 0, "releasing Up while Shift is held clears D-pad Up");
+    CHECK(ev(&k, &st, 126, 1, 1, &rx, &ry) == 0 && ry == PM_MAX, "Shift+Up drives the right stick, not D-pad Up");
+    CHECK(ev(&k, &st, 126, 1, 0, &rx, &ry) == 0 && ry == PM_MAX, "the right stick stays held across Shift's release");
+    CHECK(ev(&k, &st, 126, 0, 0, &rx, &ry) == 0 && ry == 0, "releasing Up after Shift clears the right stick");
+    km_parse(&k, "RUp=34", NULL, 0); km_release_all(&st);
+    ev(&k, &st, 126, 1, 1, &rx, &ry); ev(&k, &st, 34, 1, 0, &rx, &ry);
+    CHECK(ev(&k, &st, 126, 0, 0, &rx, &ry) == 0 && ry == PM_MAX, "two keys on RUp: releasing one keeps the other's");
+    CHECK(ev(&k, &st, 34, 0, 0, &rx, &ry) == 0 && ry == 0, "releasing the last key clears RUp");
 
-    key_map_default(&k);
-    CHECK(key_map_parse(&k, "Q=1,ZL=abc,A=128,A=55,B=,=5,X=7,Y=99999") == 7, "seven malformed entries are counted");
-    CHECK(key_map_fn(&k, 7) == 2 && key_map_fn(&k, 6) == 8 && key_map_fn(&k, 38) == 0 && key_map_fn(&k, 34) == 3, "valid entry applies, malformed entries change nothing");
-    CHECK(key_map_parse(&k, "") == 0 && key_map_parse(&k, NULL) == 0 && key_map_parse(&k, "L=12,") == 0, "empty lists and trailing comma are accepted by parser");
+    // #386's form: Shift + an arrow is the right stick only while the arrow is still its D-pad direction
+    km_parse(&k, "A=126,Up=18,Down=none,RLeft=123", NULL, 0); km_release_all(&st);
+    CHECK(ev(&k, &st, 126, 1, 1, &rx, &ry) == DM_BTN_A && ry == 0, "Shift + a remapped arrow sends its new A, not the right stick");
+    km_release_all(&st);
+    CHECK(ev(&k, &st, 18, 1, 1, &rx, &ry) == DM_BTN_UP, "Shift + a non-arrow key bound to Up sends Up");
+    km_release_all(&st);
+    CHECK(ev(&k, &st, 125, 1, 1, &rx, &ry) == 0 && ry == 0, "Shift + an unbound arrow stays unbound");
+    CHECK(ev(&k, &st, 123, 1, 0, &rx, &ry) == 0 && rx == -PM_MAX, "an arrow bound to RLeft drives the right stick without Shift");
 
-    // Per-physical-key state tracking and Shift+arrow camera handling
-    key_map_default(&k);
-    key_state st; key_state_clear(&st);
-    int32_t lx, ly, rx, ry;
-    CHECK(key_state_event(&st, &k, 126, 1, 0) == 1 && key_state_buttons(st.held) == DM_BTN_UP, "plain Up holds D-pad Up");
-    CHECK(key_state_event(&st, &k, 126, 1, 1) == 0 && key_state_buttons(st.held) == DM_BTN_UP, "repeat with Shift pressed does not rebind Up to RUp");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(rx == 0 && ry == 0, "repeat with Shift pressed adds no stuck right stick");
-    CHECK(key_state_event(&st, &k, 126, 0, 1) == 1 && st.held == 0, "releasing Up while Shift is held clears D-pad Up cleanly");
-
-    CHECK(key_state_event(&st, &k, 126, 1, 1) == 1, "Shift+Up engages right stick");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(key_state_buttons(st.held) == 0 && ry == DM_STICK_MAX, "Shift+Up drives RUp without D-pad Up");
-    CHECK(key_state_event(&st, &k, 126, 1, 0) == 0, "repeat after releasing Shift does not rebind to D-pad Up");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(key_state_buttons(st.held) == 0 && ry == DM_STICK_MAX, "RUp stays held across Shift release");
-    CHECK(key_state_event(&st, &k, 126, 0, 0) == 1 && st.held == 0, "releasing Up after Shift release clears RUp");
-
-    // Two physical keys driving the same function (Shift+Up and explicit RUp=34) must not collide on release
-    key_map_parse(&k, "RUp=34");
-    key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 126, 1, 1) == 1 && key_state_event(&st, &k, 34, 1, 0) == 1, "Shift+Up and explicit RUp key can both be held");
-    CHECK(key_state_event(&st, &k, 126, 0, 0) == 1, "releasing Shift+Up recomputes held from remaining keys");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(ry == DM_STICK_MAX, "explicit RUp key keeps RUp active after Shift+Up releases");
-    CHECK(key_state_event(&st, &k, 34, 0, 0) == 1 && st.held == 0, "releasing the last key clears RUp");
-
-    // Explicit arrow remaps take precedence over Shift+arrow
-    key_map_default(&k); key_map_parse(&k, "A=126,Up=18,Down=none,RLeft=123");
-    key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 126, 1, 1) == 1 && key_state_buttons(st.held) == DM_BTN_A, "Shift+remapped arrow sends explicit A, not RUp");
-    key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 18, 1, 1) == 1 && key_state_buttons(st.held) == DM_BTN_UP, "Shift+non-arrow key bound to Up sends Up, not RUp");
-    key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 125, 1, 1) == 0 && st.held == 0, "Shift+unbound arrow stays unbound");
-    CHECK(key_state_event(&st, &k, 123, 1, 0) == 1, "arrow explicitly bound to RLeft fires without Shift");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(rx == -DM_STICK_MAX && key_state_buttons(st.held) == 0, "RLeft drives negative rx");
-
-    // A modifier key as a key: it holds its function, and as Shift it still turns the arrows into the right stick
-    key_map_default(&k); key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 56, 1, 1) == 0 && st.held == 0, "default: left Shift holds nothing");
-    key_map_parse(&k, "ZR=56");
-    CHECK(key_state_event(&st, &k, 56, 1, 1) == 1 && key_state_buttons(st.held) == DM_BTN_ZR, "ZR=56: left Shift holds ZR");
-    CHECK(key_state_event(&st, &k, 126, 1, 1) == 1, "Up with the bound Shift held");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(key_state_buttons(st.held) == DM_BTN_ZR && ry == DM_STICK_MAX, "the bound Shift keeps ZR and still makes Up the right stick");
-    CHECK(key_state_event(&st, &k, 56, 0, 0) == 1 && key_state_buttons(st.held) == 0 && key_state_event(&st, &k, 126, 0, 0) == 1 && st.held == 0, "releasing Shift, then Up, clears both");
+    // A modifier key as a key (main's 5566510f2): it holds its function, and as Shift it still turns the arrows into the right stick
+    km_default(&k); km_release_all(&st);
+    CHECK(ev(&k, &st, 56, 1, 1, &rx, &ry) == 0, "default: left Shift holds nothing");
+    ev(&k, &st, 56, 0, 0, &rx, &ry);
+    km_parse(&k, "ZR=56", NULL, 0);
+    CHECK(ev(&k, &st, 56, 1, 1, &rx, &ry) == DM_BTN_ZR, "ZR=56: left Shift holds ZR");
+    CHECK(ev(&k, &st, 126, 1, 1, &rx, &ry) == DM_BTN_ZR && ry == PM_MAX, "the bound Shift keeps ZR and still makes Up the right stick");
+    CHECK(ev(&k, &st, 56, 0, 0, &rx, &ry) == 0 && ev(&k, &st, 126, 0, 0, &rx, &ry) == 0 && ry == 0, "releasing Shift, then Up, clears both");
 
     // flagsChanged: whether that very modifier key is down, from the event's device-dependent flags (left and right apart), with device-independent fallback
     CHECK(key_modifier_down(56, 0x20102) && !key_modifier_down(60, 0x20102) && key_modifier_down(60, 0x20104) && !key_modifier_down(56, 0x20104), "left and right Shift apart");
@@ -104,15 +75,12 @@ int main(void) {
           && key_modifier_down(58, 0x80000) && key_modifier_down(61, 0x80000), "synthetic/remapped events without side bits fall back to device-independent modifier flags");
     CHECK(!key_modifier_down(56, 0x100) && !key_modifier_down(55, 0x100108) && !key_modifier_down(0, 0x20102), "a release, ⌘ and a non-modifier key are not down");
 
-    // SL, SR, Shake, opposing stick cancel, clear, and out-of-range/unpressed releases
-    key_map_default(&k); key_state_clear(&st);
-    CHECK(key_state_event(&st, &k, 33, 1, 0) == 1 && key_state_event(&st, &k, 30, 1, 0) == 1 && key_state_event(&st, &k, 49, 1, 0) == 1, "SL, SR and Shake press");
-    CHECK(key_state_buttons(st.held) == (DM_BTN_RSL | DM_BTN_RSR | DM_BTN_SHAKE), "SL, SR and Shake map to RSL, RSR and SHAKE bits");
-    CHECK(key_state_event(&st, &k, 13, 1, 0) == 1 && key_state_event(&st, &k, 1, 1, 0) == 1, "opposing W+S left stick press");
-    key_state_sticks(st.held, &lx, &ly, &rx, &ry);
-    CHECK(lx == 0 && ly == 0, "opposing stick directions cancel to 0");
-    key_state_clear(&st);
-    CHECK(st.held == 0 && key_state_event(&st, &k, 38, 0, 0) == 0 && key_state_event(&st, &k, 200, 1, 0) == 0, "clear resets all keys; unpressed release and out-of-range keycode are no-ops");
+    // SL, SR, Shake, opposite directions
+    km_default(&k); km_release_all(&st);
+    ev(&k, &st, 33, 1, 0, &rx, &ry); ev(&k, &st, 30, 1, 0, &rx, &ry);
+    CHECK(ev(&k, &st, 49, 1, 0, &rx, &ry) == (DM_BTN_RSL | DM_BTN_RSR | DM_BTN_SHAKE), "SL, SR and Shake set RSL, RSR and the shake");
+    km_key(&k, &st, 13, 1, 0); km_key(&k, &st, 1, 1, 0); int32_t lx, ly; km_sticks(&st, &lx, &ly, &rx, &ry);
+    CHECK(lx == 0 && ly == 0, "opposite stick directions cancel");
 
     // DM_PAD_MAP
     pad_map m; pad_map_default(&m);
@@ -134,18 +102,19 @@ int main(void) {
     CHECK(pad_map_apply(&m, DM_BTN_GL | DM_BTN_GR) == 0 && pad_map_apply_back(&m, DM_BTN_LSL | DM_BTN_GL) == DM_BTN_LSL, "unassigned GL/GR are stripped on both apply paths");
     pad_map_default(&m);
     CHECK(pad_map_parse(&m, "A=LUp,LUp=A,Shake=B,SL=A,A=SR,A=GL,GL=GR,GR=GL,GL=LUp,Y=X") == 9 && m.to[3] == 2 && m.to[0] == 0 && m.to[IM_PAD_GL] == -1 && m.to[IM_PAD_GR] == -1, "sticks, rail buttons, Shake, and GL/GR targets are rejected in pad map; Y=X applies");
-    key_map_default(&k);
-    CHECK(key_map_parse(&k, "GL=40,GR=38,GL=none") == 3 && key_map_fn(&k, 40) == 1 && key_map_fn(&k, 38) == 0, "GL and GR are rejected in DM_KEYMAP");
+    CHECK(km_parse(&k, "GL=40,GR=38,GL=none", NULL, 0) == 3 && key_of(&k, 40) == KM_B && key_of(&k, 38) == KM_A, "GL and GR are rejected in DM_KEYMAP (no targets; K and J keep B and A)");
 
     // input_map_valid (strict whole-value launcher check)
     CHECK(input_map_valid("A=40,B=38", 0) && input_map_valid("RUp=126,Up=none,SL=33,SR=30,Shake=49", 0) && input_map_valid("a=49,", 0), "keymap: valid swaps, sticks, SL/SR, none, trailing comma");
     CHECK(input_map_valid("A=0,B=53,X=64,Y=127", 0), "keymap: boundary codes valid");
     CHECK(input_map_valid("A=B,B=A,X=Y,Y=X", 1) && input_map_valid("ZL=L,minus=none", 1) && input_map_valid("GL=B,GR=A", 1) && input_map_valid("gl=ZL,gr=none,A=B", 1), "pad map: swaps, GL/GR and none valid");
-    CHECK(!input_map_valid("Q=1", 0) && !input_map_valid("A=40,Q=1", 0) && !input_map_valid("GL=40", 0) && !input_map_valid("GR=none", 0), "keymap: unknown names and GL/GR invalid");
-    CHECK(!input_map_valid("A=128", 0) && !input_map_valid("A=abc", 0) && !input_map_valid("A=-1", 0) && !input_map_valid("A=+1", 0) && !input_map_valid("A= 40", 0) && !input_map_valid("A=", 0) && !input_map_valid("A", 0), "keymap: out-of-range, text, sign, space, empty value invalid");
+    CHECK(!input_map_valid("Q=1", 0) && !input_map_valid("A=40,Q=1", 0) && !input_map_valid("GL=40", 0) && !input_map_valid("GR=none", 0), "keymap: unknown names and GL/GR (no target) invalid");
+    CHECK(!input_map_valid("A=128", 0) && !input_map_valid("A=abc", 0) && !input_map_valid("A=-1", 0) && !input_map_valid("A=+1", 0) && !input_map_valid("A= 40", 0) && !input_map_valid("A", 0), "keymap: out-of-range, text, sign, space invalid");
+    CHECK(input_map_valid("A=", 0) && input_map_valid("A=none", 0), "keymap: A= and A=none both leave A with no key");
     CHECK(!input_map_valid("A=LUp", 1) && !input_map_valid("Shake=B", 1) && !input_map_valid("SL=A", 1) && !input_map_valid("A=SR", 1) && !input_map_valid("A=Q", 1) && !input_map_valid("A=40", 1), "pad map: sticks, rail buttons, Shake, unknown names and key codes invalid");
     CHECK(!input_map_valid("A=GL", 1) && !input_map_valid("A=GR", 1) && !input_map_valid("GL=GR", 1) && !input_map_valid("GR=GL", 1) && !input_map_valid("GL=40", 1) && !input_map_valid("GL=LUp", 1), "pad map: GL/GR invalid as targets or with non-button values");
-    CHECK(!input_map_valid("A=B", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "the two maps are not interchangeable");
+    CHECK(input_map_valid("A=B", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "DM_KEYMAP's A=B is A on the B key; DM_PAD_MAP takes no key codes");
+    CHECK(input_map_valid("A=space RUP=shift+up DUP=1 P2.A=pad:b MOUSERSTICKSPEED=2", 0) && input_map_valid("RUP=mouse:up,up", 0), "the controller mapping's full form");
     CHECK(!input_map_valid("", 0) && !input_map_valid("", 1) && !input_map_valid(NULL, 0) && !input_map_valid(NULL, 1), "empty and NULL invalid");
     CHECK(!input_map_valid(",", 0) && !input_map_valid("A=40,,B=38", 0) && !input_map_valid(",A=40", 0), "empty entries invalid");
 

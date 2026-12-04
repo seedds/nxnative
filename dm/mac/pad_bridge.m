@@ -145,7 +145,7 @@ void dm_launcher_motion_stop(void) {
     if (g_lm_hid) { IOHIDManagerUnscheduleFromRunLoop(g_lm_hid, CFRunLoopGetMain(), kCFRunLoopDefaultMode); IOHIDManagerClose(g_lm_hid, kIOHIDOptionsTypeNone); CFRelease(g_lm_hid); g_lm_hid = NULL; }
 }
 // 1 while a controller's motion is live: the stream that turned last (or, none having turned, the newest), its tilt (radians, up positive: its forward axis above the level),
-// its turn (radians since it began, right negative), as the drawing's dials show the mouse's (keymap.h km_mouse_step), and how long since it last turned (seconds; 1e9: never)
+// its turn (radians since it began, right negative), as the drawing's dials show the mouse's (input_map.h km_mouse_step), and how long since it last turned (seconds; 1e9: never)
 int dm_launcher_motion(double *tilt, double *yaw, double *idle) {
     if (!g_lm_on) return 0;
     for (GCController *c in GCController.controllers) lm_gc_attach(c);   // a controller connected since the test opened

@@ -1,4 +1,4 @@
-// Mouse movement through the controller mapping (keymap.h's mouse directions), one tick at a time: mouselook_mac.h ticks it at 120 Hz in the game, and the settings window's
+// Mouse movement through the controller mapping (input_map.h's mouse directions), one tick at a time: mouselook_mac.h ticks it at 120 Hz in the game, and the settings window's
 // controller test the same way. dx, dy are the pointer's movement since the last tick in points (y down), dt the tick's length. A game reads a stick as a rate (a camera
 // turning), not a position, so the movement's speed is the stick's deflection: each direction's speed on its target at the output's sensitivity (KM_ML_FULL points a second
 // full over at 1), lifted past a typical dead zone (KM_ML_DEAD) so slow movement still turns; a button target is pressed while the movement that way is fast (KM_ML_PRESS).
@@ -9,7 +9,7 @@
 // thread busy) carries the movement of its whole gap at its true speed; the tilt's integration takes at most KM_ML_DT_MAX of it. Pure: tests/t_keymap.c checks it.
 #pragma once
 #include <math.h>
-#include "keymap.h"
+#include "input_map.h"
 
 // The base rates, at sensitivity 1, the default: tuned on a MacBook trackpad in Ocarina of Time (the camera on the right stick, the bow and the hookshot by motion aiming),
 // where 0.5 felt slow and 2.5 too fast for the stick, and 1 about right for both

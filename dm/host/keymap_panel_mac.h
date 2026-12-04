@@ -1,4 +1,4 @@
-// The in-game Controller Mapping panel (Window › Controller Mapping…, ⌘⇧K): the key bindings (keymap.h) while the game runs, one view at a time: a player (the Player menu), and for player 1
+// The in-game Controller Mapping panel (Window › Controller Mapping…, ⌘⇧K): the key bindings (input_map.h) while the game runs, one view at a time: a player (the Player menu), and for player 1
 // the keyboard and mouse or the controller (players 2 to 8: a controller only), each button, stick direction and motion turn with its inputs; click one, then press a key (or
 // hold Shift, Control or Option and press a key for a chord) or click a mouse button, or press a button or push a stick on that player's controller (Esc stops). Each device
 // has its own presets. A
@@ -349,7 +349,7 @@ static int kp_fixed(void) {
     [NSWorkspace.sharedWorkspace openURL:[NSURL fileURLWithPath:@(dir)]];
 }
 
-- (void)bindKey:(int)slot {   // a key or a chord (keymap.h: layer * KM_KEYS + key code), or a controller's input (KM_PAD + source)
+- (void)bindKey:(int)slot {   // a key or a chord (input_map.h: layer * KM_KEYS + key code), or a controller's input (KM_PAD + source)
     int t = g_kp_capture, add = g_kp_add, v = kp_view(); [self stopCapture];
     int was = t < 0 ? -2 : km_view_bind(g_kp_map, v, g_kp_player, t, slot, add);
     if (was == -2) { NSBeep(); return; }

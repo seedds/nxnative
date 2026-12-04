@@ -1,12 +1,12 @@
-// The controller mapping (keymap.h, keymap_presets.h, keymap_mouse.h) for the settings window: Launcher.swift imports no C header, so it calls these by @_silgen_name. Its own
+// The controller mapping (input_map.h, keymap_presets.h, keymap_mouse.h) for the settings window: Launcher.swift imports no C header, so it calls these by @_silgen_name. Its own
 // file, linked beside launcher.c by pack_app.py, as save_sync.c is, so a test that builds the settings window without launcher.c's main (test_launcher_storage) links it too.
 // The window keeps a map as dm_km_size() opaque bytes (a keymap) and reads and changes it one view at a time: the keyboard and the mouse (device KM_DEV_KEYBOARD, player 1's)
-// or one player's controller (KM_DEV_CONTROLLER, player 0..7). An input is a slot (keymap.h): a key or chord, a mouse button from key code 128, a controller's input from
+// or one player's controller (KM_DEV_CONTROLLER, player 0..7). An input is a slot (input_map.h): a key or chord, a mouse button from key code 128, a controller's input from
 // dm_km_pad_slot(0), a mouse direction from dm_km_maxis_slot(0)
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
-#include "keymap.h"
+#include "input_map.h"
 #include "keymap_mouse.h"
 #include "keymap_presets.h"
 
@@ -32,7 +32,7 @@ int dm_km_maxis_slot(int dir) { return dir >= 0 && dir < KM_MAXIS_N ? KM_MAXIS +
 int dm_km_bindable(int slot) { return km_slot_bindable(slot); }
 int dm_km_fits(int target, int slot) { return km_fits(target, slot); }
 
-// A map: read (DM_KEYMAP over the default; NULL or "": the default), written in full, compared; one view's inputs, cleared, bound (keymap.h km_view_*)
+// A map: read (DM_KEYMAP over the default; NULL or "": the default), written in full, compared; one view's inputs, cleared, bound (input_map.h km_view_*)
 int dm_km_read(const char *map, keymap *m) { return km_parse(m, map ? map : "", NULL, 0); }
 int dm_km_format_max(void) { return KM_FORMAT_MAX; }
 int dm_km_write(const keymap *m, char *out, size_t n) { return km_format(m, out, n); }

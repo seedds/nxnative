@@ -1,6 +1,6 @@
 // The Mac settings window's controller test (dm/mac/ControllerTest.swift), driven without a keyboard, a mouse or a controller: inputs go in through ControllerTestInput as
 // the event monitor and the timer would put them (keys, the pointer's movement, a controller's state), each tick at the game's 120 Hz, and what the game would get comes out
-// (keymap.h through keymap_bridge.c: the map, the game's mouse look); then the drawing is rendered and the parts that should be lit are read back as pixels.
+// (input_map.h through keymap_bridge.c: the map, the game's mouse look); then the drawing is rendered and the parts that should be lit are read back as pixels.
 // Built by test_controller_test.py with the settings window's sources; prints "controller test: N checks, M failed"
 import AppKit
 import SwiftUI

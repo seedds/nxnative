@@ -99,7 +99,7 @@ def launcher_sources():   # units the launcher compiles, and the headers those u
     return [HERE / 'launcher.c', host / 'romfs_image.h', host / 'input_map.h', host / 'dm_input.h', host / 'save_sync.c', host / 'save_sync.h', host / 'save_sync_apple.m',
             host / 'hle_account_users.c', host / 'account_users.h',
             host / 'session_events.c', host / 'session_events.h', host / 'lan_discovery.m', host / 'dm_lan_peers.h', host / 'net_socket.h',
-            HERE / 'keymap_bridge.c', HERE / 'pad_bridge.m', host / 'keymap.h', host / 'keymap_mouse.h', host / 'keymap_presets.h', host / 'pad_map.h', host / 'pad_apple.h',
+            HERE / 'keymap_bridge.c', HERE / 'pad_bridge.m', host / 'keymap_mouse.h', host / 'keymap_presets.h', host / 'pad_map.h', host / 'pad_apple.h',
             host / 'motion_pro.h', host / 'motion_fusion.h']
 
 

@@ -131,6 +131,13 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_jump_solver.py` `test_masked_copy_wider_than_the_low_bits`, `test_masked_range_soundness`, and `test_widening_keeps_the_parts_that_held`.
 - **Found on:** DRAGON BALL FighterZ 1.50 (v1703936, SDK 4.5.0, Unreal Engine; [PR #3406](https://github.com/seedds/nxnative/pull/3406)) `main+0x252b78`, in the 34 MB of its `main` without unwind entries: 17 targets, matching the table the recognizers before the [jump solver](#jump-tables-proved-over-control-flow) (PR #2562) proved.
 
+### A jump-table index from the high nibble of a byte
+
+- **Symptom:** `jump table 30e4c0: the index reaches 0xfffffff` stops the rewrite.
+- **Cause:** An ordinary `ldrb w2, [x12, #1]` became an unconstrained 32-bit value in the solver. `lsr w18, w2, #4` therefore appeared to produce a 28-bit index. The subsequent `cmp w18, #0xf; b.eq` excludes only 15 and depends on the load having zero-extended the byte.
+- **Fix:** Carry the unsigned bounds of ordinary `ldrb` and `ldrh` without writeback. The shift and branch then prove the index is 0–14, and the existing solver checks all 15 target addresses.
+- **Found on:** [STAR OCEAN First Departure R](../../dm/games/0100EBF00E702000/README.md#found-on-this-game) 1.0.0, `main+0x30e4c0`.
+
 ### A 32-bit jump-table index spilled to the stack
 
 - **Symptom:** `jump table 726afc: the index reaches 0xffffffffffffffff` stops the rewrite.

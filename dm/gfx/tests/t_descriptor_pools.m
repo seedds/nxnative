@@ -401,6 +401,27 @@ static void many_pools(const tex_t *texture) {
     }
 }
 
+// Pokémon FireRed creates its only texture pool with the device's maximum size (MAX_TEXTURE_POOL_SIZE, 2^20) in storage that is not zeroed. A fresh descriptor table stands in for a
+// process with no other pool; the objects start filled with garbage as the game's do
+static void full_size_pool(const tex_t *texture) {
+    dpool_table saved = g_tpb; g_tpb = (dpool_table){0};
+    NVNtexturePool tp; memset(&tp, 0xa5, sizeof tp);
+    CHECK(h_nvnTexturePoolInitialize(&tp, NULL, 0, 1 << 20), "a pool of the device's maximum size initializes");
+    CHECK(h_nvnTexturePoolGetSize(&tp) == (1 << 20) - 1, "its all-ones ID stays outside the host table");
+    int b = nvn_dpool_base(&tp, 1);
+    h_nvnTexturePoolRegisterTexture(&tp, 256, (const NVNtexture *)texture, NULL);
+    CHECK(b == 0 && b + 256 < g_ntreg && g_treg[b + 256].ok, "its registrations land in its own range");
+    h_nvnTexturePoolFinalize(&tp);
+    NVNtexturePool bad; memset(&bad, 0xa5, sizeof bad);
+    int before = g_ntreg;
+    CHECK(!h_nvnTexturePoolInitialize(&bad, NULL, 0, (1 << 20) + 1), "a pool past the maximum is refused");
+    CHECK(h_nvnTexturePoolGetSize(&bad) == 0 && nvn_dpool_base(&bad, 1) == 0, "a refused pool is written empty, not left with the storage's bytes");
+    h_nvnTexturePoolRegisterTexture(&bad, 256, (const NVNtexture *)texture, NULL);
+    CHECK(g_ntreg == before, "a registration into a refused pool is dropped");
+    h_nvnTexturePoolFinalize(&bad);
+    free(g_tpb.ranges); g_tpb = saved;
+}
+
 int main(void) { @autoreleasepool {
     alarm(30); mtl_init();
     // Before any texture registration (g_ntreg == 0, g_treg == NULL), pool_gpu must not dereference g_treg[0].
@@ -454,5 +475,6 @@ int main(void) { @autoreleasepool {
     texture_zero(tp, sp, (uint32_t *)(images + 36864));
     sampler_lifetime(&sp[0]);
     many_pools(&tex[0]);
+    full_size_pool(&tex[0]);
     mtl_pool_del(images); h_nvnCommandBufferFinalize(&cb); printf("t_descriptor_pools: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

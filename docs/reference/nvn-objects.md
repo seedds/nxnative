@@ -221,6 +221,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `check_t_descriptor_pools` initializes 20 pools of each kind, registers beyond the former limit, then checks that a reused range starts empty.
 - **Found on:** [Wargroove](../../dm/games/01000F0002BB6000/README.md#mac-checks).
 
+### A texture pool of the device's maximum size
+
+- **Symptom:** black window and silence from the start, no frame presented, and the host's memory growing to over 100 GB. The main thread spends its time in `__bzero` under `mtl_reg_tex` (the `realloc_or_die` / `memset` growth of `g_treg`). FireRed's first texture registration arrived as ID `0x684b6909`.
+- **Cause:** `dpool_init` accepted at most 2^20 − 1 entries, but `nvnDeviceGetInteger` reports 2^20 as `MAX_TEXTURE_POOL_SIZE` (item `0x24`). Pokémon FireRed creates its only texture pool with exactly that size and ignores the result. The refused pool was not written, so its host base came from the game's unzeroed storage. ID 256 from the game's own free list (`main+0x624f4`, base `RESERVED_TEXTURE_DESCRIPTORS`) became a registration at that base plus 256.
+- **Fix:** `dpool_init` takes a pool of 2^20 entries as 2^20 − 1, which keeps the all-ones ID outside the host table, as before. A refused pool is written with zero entries and base 0, and `nvnTexturePoolRegisterTexture` drops registrations into such a pool with one red line.
+- **Check:** `make -C dm/gfx/tests GAME=0100554023408000 check_t_descriptor_pools` (`full_size_pool`: a 2^20 pool in garbage-filled storage initializes with 2^20 − 1 entries at base 0, and a pool of 2^20 + 1 is refused, written empty and takes no registration). The three new checks fail without the fix. On an M1 Mac the rebuilt FireRed app reached the opening animation headless (frame 1200).
+- **Found on:** [Pokémon FireRed Version](../../dm/games/0100554023408000/README.md), after `8f33ecac`.
+
 ### The sparse tile layout of a texture
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnTextureBuilderGetSparseTileLayout`, then an out-of-memory abort in Unreal's allocator (`Failed to allocate 1879113728 bytes from Standard Allocator`, on `DM_DBG=1`).

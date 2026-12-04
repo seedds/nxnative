@@ -377,7 +377,11 @@ static dpool_table g_tpb, g_spb;
 static pthread_mutex_t g_dpool_mu = PTHREAD_MUTEX_INITIALIZER;
 static NVNboolean dpool_init(dpool_t *pool, const pool_t *storage, ptrdiff_t off, int n, int tex) {
     const int limit = (1 << 20) - 1;   // Keep the all-ones texture ID outside the host table.
-    if (n <= 0 || n > limit) return 0;
+    // A pool of the full 2^20 entries the device reports (nvnDeviceGetInteger 0x24, MAX_TEXTURE_POOL_SIZE) is valid NVN: Pokémon FireRed (0100554023408000) creates its texture pool
+    // with exactly that size and ignores the result. Keep its top ID (the all-ones one) unused instead of refusing the pool.
+    if (n == limit + 1) n = limit;
+    // A refused pool is still written: the game's storage is not zeroed, and a base left from it turned FireRed's first registration (ID 256) into ID 0x684b6909, a 168 GB table and a hang
+    if (n <= 0 || n > limit) { *pool = (dpool_t){storage, off, 0, tex ? 0 : ~0}; LOG("[RED] %s pool of %d entries refused", tex ? "texture" : "sampler", n); return 0; }
     int size = (n + 255) & ~255;
     dpool_table *t = tex ? &g_tpb : &g_spb;
     pthread_mutex_lock(&g_dpool_mu);
@@ -428,6 +432,7 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize((dpool_t *)tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
+    if (!((const dpool_t *)tp)->n) { static int once; if (!once++) LOG("[RED] texture ID %d registered into a refused pool: dropped", id); return; }
     mtl_reg_tex(nvn_dpool_base(tp, 1) + id, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image

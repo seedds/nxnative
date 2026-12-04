@@ -15,6 +15,8 @@ A separate 31-second Mac run with `DM_ALIAS_SIZE=0x50000000` reached Professor O
 
 On the Mac keyboard, Return is Start, J is A and K is B. Press Start at the title, then A to start a new game and advance the opening text.
 
+On 2026-12-04 a Mac app built at `1603397c` on an Apple M1 (8 GB) with Xcode 27.1 (`--allow-other-metal`) showed a black window with no sound and never presented. The game's texture pool has the device's maximum size, which the host had refused since `8f33ecac`. [A texture pool of the device's maximum size](../../../docs/reference/nvn-objects.md#a-texture-pool-of-the-devices-maximum-size) With the fix, a headless run reached the opening animation at frame 1200.
+
 ## Open
 
 Later gameplay, save and reload, and link features remain untested. The final Mac app and iOS IPA were skipped. iOS gameplay remains untested.

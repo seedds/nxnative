@@ -4,11 +4,11 @@ Program ID `0400F2C0115B6001`, display version 1.4.3 (`v0` in the NUP), SDK 20.5
 
 ## Current status
 
-**Plays on the Mac (2026-12-03, Apple M2 Pro, 32 GB, macOS 27.0.0, the Mac app): the title screen, a new game and the opening cave beneath Hyrule Castle at 60 fps.** The app build translates the 28,128 shaders and builds the pipeline archive; the game presents 3840×2160 frames at interval 1 (300 in each 5 s window with at most one dropped; frame time p50 16.65 ms, GPU p50 12.6 ms; a footprint of 4.2 GB). The app of that day played the opening without the 185 shaders the chain then could not translate ([Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f)), since added.
+**Plays on the Mac (2026-12-03 and 2026-12-04, Apple M2 Pro, 32 GB, macOS 27.0.0, the Mac app): the title screen, a new game and the opening beneath Hyrule Castle into its temple corridor at 60 fps.** The app build translates all 28,128 shaders (the app of 2026-12-03 played the opening without the 185 the chain then could not translate, [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f), since added) and builds the pipeline archive; the game presents 3840×2160 frames at interval 1 (300 in each 5 s window with at most one dropped; frame time p50 16.65 ms, GPU p50 12.6 ms; a footprint of 4.2 GB), with no `[RED]` line.
 
-- Brings up NVN2 (API 231.30, upper-left window origin, depth mode `near=-w` GL; a 2-texture 3840×2160 swap chain cropped to 2560×1440 docked, `1920×1080` handheld with `DM_OPMODE=0`), `nn::audio` (48 kHz, SDK 20 layout) and `libPorterDll` through `nn::ro::LoadModule`, with no `UNIMPL` call and no crash through the opening.
+- Brings up NVN2 (API 231.30, upper-left window origin, depth mode `near=-w` GL; a 2-texture 3840×2160 swap chain cropped to 2560×1440 docked, `1920×1080` handheld with `DM_OPMODE=0`), `nn::audio` (48 kHz, SDK 20 layout) and `libPorterDll` through `nn::ro::LoadModule`, with no `UNIMPL` call and no crash.
 - Save transactions commit (`save commit #1`–`#9`, creating `album/`, `slot_00/`, `storage/`), and a later boot reloads the save to the title screen (`DM_HDR=2` calls `vi::QueryDisplayHdrStatus` cleanly).
-- **Not played yet:** the Great Sky Island after the prologue, the movies (`subsdk0`) watched for themselves, HDR and dynamic resolution, the iPhone.
+- **Not played yet:** the Great Sky Island after the prologue, anywhere but the opening's first minutes, the movies (`subsdk0`) watched for themselves, HDR and dynamic resolution, the iPhone.
 
 ## What it needs
 
@@ -48,7 +48,7 @@ No `patches.py` is included. `patch_nso.py` rewrites `main`, `subsdk0`, `sdk` an
 
 ## Open
 
-- The Great Sky Island after the prologue, the movies (`subsdk0`), HDR and dynamic resolution on the Mac.
+- The Great Sky Island after the prologue and the map beyond the opening's first minutes; the movies (`subsdk0`), HDR and dynamic resolution on the Mac.
 - `pso_manifest.tsv.gz` prewarm list and `smoke.tsv` regression route.
 - Whether a Switch 2 `patches.py` frame-step / render-scale rule is needed for slow-Mac real-time pacing or 30 fps mode.
 - iOS / iPhone build and memory validation (the 7.88 GB heap exceeds an iPhone's 5–6 GB contiguous reservation without extended virtual addressing).

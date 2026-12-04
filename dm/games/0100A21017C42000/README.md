@@ -12,14 +12,27 @@ Switch update 2.0.001.6 (`v655360`) uses Unity 2020.3.48f1 IL2CPP, FMOD, Nintend
 
 The development host reached the title, played the intro, wrote a save and reached player control beside the Loan Shark on the opening beach. The five-minute run exited cleanly with audio enabled and zero missing shaders or red diagnostics.
 
-The test ran on an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2 (27B52). The game used a 1280×720 NVN window crop, a 2560×1440 Mac drawable and its own two-refresh present interval on a 60 Hz display. FPS uses Metal's on-screen timestamps while the window was visible.
+The initial test ran on an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2 (27B52). The game used a 1280×720 NVN window crop, a 2560×1440 Mac drawable and its own two-refresh present interval on a 60 Hz display. FPS uses Metal's on-screen timestamps while the window was visible.
 
 | Scene | Sample | Average FPS | 95th-percentile display interval |
 | --- | ---: | ---: | ---: |
 | Title menu | 4.95 s | 29.7 | 41.67 ms |
 | Opening beach, standing still | 9.97 s | 30.0 | 33.33 ms |
 
-The supplied base release, later gameplay, save reload and iOS remain unverified. Final Mac and iOS packages were skipped.
+The supplied base release, later gameplay and iOS remain unverified. Final Mac and iOS packages were skipped.
+
+## Frame rate
+
+The profile defaults to **60 FPS** through shared NVN display pacing. The game requests two refreshes when creating its swapchain. The host targets one frame every 16.67 ms. This setting applies across builds and uses the host's presentation policy. Select 30 FPS with the launcher's **Frame rate** setting or `DM_FPS_TARGET=30`. In a direct Mac run, `DM_PRESENT_INTERVAL=game DM_FPS_TARGET=0` restores the game's original pacing. [Shared NVN display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+
+On the same M6 Mac mini at 1280×720, matched runs from copies of the opening autosave measured the following with warmed pipelines.
+
+| Scene | Original pacing | 60 FPS target |
+| --- | ---: | ---: |
+| Title menu, about 9 s | 30.0 FPS | 60.0 FPS |
+| Opening beach, about 10 s standing still | 30.0 FPS | 60.0 FPS |
+
+On the beach, the 95th-percentile on-screen interval fell from 41.67 to 16.67 ms. A 0.60 s right-stick turn from the same save began and ended at the same compass headings at both rates. Both runs reloaded the save and exited cleanly with zero red diagnostics.
 
 ## Running on the Mac
 

@@ -881,7 +881,7 @@ static uint64_t g_geo_mesh_n, g_geo_mesh_wait;   // mesh draws; draws the comput
 static int geo_mesh_draw(__unsafe_unretained NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
     __unsafe_unretained id<MTLFunction> fn = geo_mesh_fn(pr, dw, di); if (!fn) return 0;
     uint64_t ib = 0;
-    if (di && !ib_gpu_addr(di->ibuf, 1, &ib, NULL)) { g_geo_why = GCP_IB; return 0; }
+    if (di && !ib_gpu_addr(di->ibuf, di->count ? ((uint64_t)di->count << di->itype) : 1, &ib, NULL)) { g_geo_why = GCP_IB; return 0; }
     // The synthetic raster program below keeps only VS/FS and drops di, so draw_()'s ubd_conflict cannot see the lean GS's
     // stage-2 bindings or an indexed draw's index buffer. Land conflicting inline updates before encoding, as native task/mesh
     // draws do for their stages; shadowable uniform reads keep their deferral.

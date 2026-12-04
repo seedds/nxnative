@@ -64,6 +64,30 @@ static void download(VkImage im, uint32_t w, uint32_t h, uint8_t *px) {
 static int near(const uint8_t *p, int r, int g, int b, int a) { return abs(p[0] - r) <= 1 && abs(p[1] - g) <= 1 && abs(p[2] - b) <= 1 && abs(p[3] - a) <= 1; }
 static int all_near(const uint8_t *px, int n, int r, int g, int b, int a) { for (int i = 0; i < n; i++) if (!near(px + 4 * i, r, g, b, a)) return 0; return 1; }
 
+static void test_image_format_list(void) {
+    VkFormat formats[] = {VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_SRGB};
+    VkImageFormatListCreateInfo list = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_LIST_CREATE_INFO, .viewFormatCount = 2, .pViewFormats = formats};
+    VkPhysicalDeviceImageFormatInfo2 info = {.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_FORMAT_INFO_2, .pNext = &list,
+        .format = formats[0], .type = VK_IMAGE_TYPE_2D, .tiling = VK_IMAGE_TILING_OPTIMAL,
+        .usage = VK_IMAGE_USAGE_SAMPLED_BIT, .flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT};
+    VkImageFormatProperties2 properties = {.sType = VK_STRUCTURE_TYPE_IMAGE_FORMAT_PROPERTIES_2};
+    CHECK(h_vkGetPhysicalDeviceImageFormatProperties2(&g_pdev, &info, &properties) == VK_SUCCESS,
+          "compatible UNORM and sRGB views are supported");
+    VkImageCreateInfo create = {.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO, .pNext = &list, .imageType = info.type,
+        .format = info.format, .extent = {8, 8, 1}, .mipLevels = 1, .arrayLayers = 1, .samples = VK_SAMPLE_COUNT_1_BIT,
+        .tiling = info.tiling, .usage = info.usage, .flags = info.flags};
+    VkImage image = VK_NULL_HANDLE;
+    CHECK(h_vkCreateImage(dev, &create, NULL, &image) == VK_SUCCESS, "mutable image with both view formats is created");
+    if (image) h_vkDestroyImage(dev, image, NULL);
+    image = VK_NULL_HANDLE;
+    formats[1] = VK_FORMAT_R32G32B32_SFLOAT;   // vertex data, no Metal texture representation
+    CHECK(h_vkGetPhysicalDeviceImageFormatProperties2(&g_pdev, &info, &properties) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+          "the query rejects an unmapped view format");
+    CHECK(h_vkCreateImage(dev, &create, NULL, &image) == VK_ERROR_FORMAT_NOT_SUPPORTED,
+          "image creation rejects an unmapped view format");
+    if (image) h_vkDestroyImage(dev, image, NULL);
+}
+
 static void test_tight_upload_pitch(void) {
     // REI aligns its staging rows to the advertised hint and leaves bufferRowLength zero.
     enum { width = 7, height = 3, row = width * 4 };
@@ -761,6 +785,7 @@ int main(void) {
         test_geometry_viewports(crp, cfb, target);
         test_extended_dynamic_state(crp, cfb, target, fs);
         test_tight_upload_pitch();
+        test_image_format_list();
 
         // ---- Dynamic blend constants: the pipeline blends with CONSTANT_COLOR, the constants come from the command ----
         VkPipeline blended = make_pipe(crp, ok_st, 2, 1);

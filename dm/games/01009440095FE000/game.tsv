@@ -1,0 +1,35 @@
+# Pode 2.0.0 (v262144), Nintendo SDK 4.5.0, Unity 2017.4.1f1 IL2CPP and NVN.
+# The Mac playtest used these settings. See README.md.
+
+# ---- Identity ----
+title_id	01009440095FE000
+program_id	01009440095FE000
+
+# ---- App ----
+name	Pode
+ipa	Pode.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	2.0.0	main=1022c3cea1e0f5469e3710c71f898910	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/PodeIntro.mp4
+zip_store	.dat:.mp4:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The 3328 MiB heap region fits the game’s heap request.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Pode shaders

@@ -908,6 +908,20 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** Read version 5 with the legacy pak parser and inspect its index for shared archives and cooked packages. The existing version 1 archive decoder handles the Zlib-compressed shader records. A synthetic test checks archive routing and a compressed file at a nonzero offset.
 - **Found on:** [What Remains of Edith Finch](../../dm/games/010038900DFE0000/README.md).
 
+### Compact version 6 Unreal paks
+
+- **Symptom:** The shader split skips Unreal pak files with a version 6 footer and misses their cooked material shaders.
+- **Cause:** The short footer identifies version 6, which can serialize a compact `FPakEntry`. It uses a 64-bit offset, 32-bit stored and decoded sizes, an 8-bit compression method, relative compressed block ranges and an implicit 64 KiB block size. It omits the standard entry hash.
+- **Fix:** `uepak.py` tries the standard and compact layouts and selects the first whose entire index, payload ranges and padding validate. The shader split uses the existing legacy jobs to decode cooked packages and honors delete records when assembling the mounted file view.
+- **Found on:** [Borderlands 3](../../dm/games/01009970122E4000/README.md) 1.0.3 uses the compact layout in all 85 paks in the merged RomFS. Two hold audio content, and 83 contain cooked packages with inline shaders.
+
+### Inline Unreal shaders in framed Oodle streams
+
+- **Symptom:** The shader split misses some material shaders in cooked packages even after decoding the pak entries.
+- **Cause:** Some Unreal Engine 4 packages store each Oodle stream behind a 64-bit decoded size and a 32-bit stored size. Oodle can encode the `LSLG` signature without a literal copy. A signature that does appear inside compressed data can resemble a stored record, as in a DLC package where the apparent record had zero bytes of shader code.
+- **Fix:** `shader_split.py` finds bounded frames by the stream header, then validates the decoded `LSLG` record's stage, control section and code. It also validates stored candidates before accepting them. A rejected candidate leaves subsequent shader records eligible for discovery.
+- **Found on:** [Borderlands 3](../../dm/games/01009970122E4000/README.md).
+
 ### Unreal inline shader scan stalls on large pak entries
 
 - **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.

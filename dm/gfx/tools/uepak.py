@@ -150,7 +150,7 @@ class R:
         if n < 0: return self.raw(-2 * n).decode('utf-16-le')[:-1]
         return self.raw(n)[:-1].decode('utf-8', 'replace') if n else ''
 
-LEGACY_FOOTER = (4, 5)   # version 5 keeps the short footer and makes compressed block bounds relative to their entry
+LEGACY_FOOTER = (4, 5, 6)   # version 5 makes compressed block bounds relative to their entry
 LEGACY = (*LEGACY_FOOTER, 8, 9)   # per-file entries; version 9 may freeze them into a memory image. Version 8 (DRAGON BALL Z: KAKAROT, UE 4.2x) keeps version 4's index with the FPakEntry
 #   compression method as an index (from 1) into the footer's method names, and version 11's footer: key GUID, encrypted flag, magic 0xcc from the end, five 32-byte names after the SHA-1
 LEGACY_METHODS = {1: 'Zlib', 2: 'Gzip', 3: 'LZ5', 4: 'Custom'}   # compression flags of a legacy pak (3: DRAGON QUEST XI S's engine, see the header)
@@ -330,6 +330,48 @@ class Keys:
                 return k
         raise ValueError(f'{pak}: the index is encrypted and no key in main (a 32-byte window or two 16-byte literals its code stores together) decrypts it')
 
+
+def pak6_entries(r, count, data_end, compact):
+    """Version 6's standard FPakEntry or the compact layout used by Borderlands 3.
+    Both have relative block offsets. The compact layout omits the hash and uses 64 KiB blocks.
+    Validate the entire index before selecting a layout, since the footer is the same for both."""
+    entry_format, stored_header = ('<qIIB', 18) if compact else ('<qqqi', 53)
+    if not 0 <= count <= (len(r.b) - r.o) // (5 + stored_header): raise ValueError('invalid version 6 entry count')
+    files = {}
+    for _ in range(count):
+        name = r.fstr()
+        off, size, raw, method = r.take(entry_format)
+        if not compact: r.raw(20)
+        if not name or '\0' in name or min(size, raw) < 0 or not 0 <= method <= 7:
+            raise ValueError('invalid version 6 entry name, size or method')
+        n = r.count() if method else 0
+        if not 0 <= n <= (len(r.b) - r.o) // 16: raise ValueError('invalid version 6 block count')
+        bounds = [r.take('<qq') for _ in range(n)]
+        flags = r.take('<B')
+        block_size = 65536 if compact else r.take('<I')
+        if flags & ~3: raise ValueError('unknown version 6 entry flags')
+        encrypted, deleted = flags & 1, bool(flags & 2)
+        header = stored_header + (4 + 16 * n if method else 0)
+        if not deleted:
+            padded = (size + 15) & ~15 if encrypted else size
+            if off < 0 or off + header + padded > data_end: raise ValueError('version 6 file data out of range')
+            if method:
+                if not block_size or n != (raw + block_size - 1) // block_size:
+                    raise ValueError('version 6 blocks do not cover the raw size')
+                end = header
+                for a, b in bounds:
+                    next_end = a + ((b - a + 15) & ~15) if encrypted else b
+                    if not end <= a < b <= next_end <= header + padded: raise ValueError('version 6 compressed block out of range')
+                    end = next_end
+        files[name] = dict(off=off, size=size, raw=raw, method=LEGACY_METHODS.get(method, f'flags {method}') if method else '',
+                           encrypted=encrypted, deleted=deleted, block_size=block_size,
+                           blocks=[(a, b - a) for a, b in bounds])
+    padding = r.b[r.o:]
+    if len(padding) > 15 or (any(padding) and padding != r.b[:len(padding)]):
+        raise ValueError('unconsumed version 6 index bytes')
+    return stored_header, files
+
+
 class Pak:
     def __init__(self, path, key=None):
         self.path, self.key = path, key; self.f = open(path, 'rb')
@@ -343,6 +385,14 @@ class Pak:
             self.count = len(self.files)
             return
         self.mount = r.fstr(); self.count = r.take('<i')
+        if self.version == 6:
+            start, errors = r.o, []
+            for compact in (False, True):
+                r.o = start
+                try: self.stored_header, self.files = pak6_entries(r, self.count, ioff, compact)
+                except ValueError as e: errors.append(str(e)); continue
+                return
+            raise ValueError(f'{path}: neither version 6 index layout is valid: {"; ".join(errors)}')
         if self.version in LEGACY:   # one FPakEntry per file, kept as parsed
             self.files = {}
             for _ in range(self.count):
@@ -386,6 +436,7 @@ class Pak:
         """A file's bytes, block by block (each block holds block_size raw bytes, the last one the rest). Zlib, LZ4 and Zstd blocks are decoded here (OCTOPATH TRAVELER II: Zlib, BRAVELY DEFAULT II: Zstd); any other
         method needs decode(block bytes, raw length) → bytes: the game's own decoder in the Mac host (shader_split.py oodle); Octopath Traveler 0's archives go through the Oodle job instead"""
         e = self.entry(path)
+        if e.get('deleted'): raise ValueError(f'{self.path}: {path} is a deleted pak entry')
         raw = cast(int, e['raw'])
         # The result must fit in one Python bytes object. Zstd also needs a representable one-byte overrun check.
         if not 0 <= raw < sys.maxsize: raise ValueError(f'{self.path}: {path} has an out-of-range raw size {raw:#x}')
@@ -711,17 +762,17 @@ def inline_in_containers(path):
 
 def pak_shader_sources(path, key=None):
     """(scan inline packages or adjacent IoStore bundles, try extracting shader archives).
-    Version 4 uses the inline scan. Versions 5, 8 and 9 can supply both sources: .ushaderbytecode for extraction, and .uexp, a global shader cache or adjacent inline export bundles.
+    Version 4 uses the inline scan. Versions 5, 6, 8 and 9 can supply both sources: .ushaderbytecode for extraction, and .uexp, a global shader cache or adjacent inline export bundles.
     Versions 11 and 12 select archives by name and select inline shaders from .uexp or a global cache beside inline export bundles. Content-only paks supply neither.
     A global cache without those bundles still requests archive preparation, which reports the missing material shaders if there are no shared archives.
     Encrypted paks with no key that can hold shared archives are sent for extraction so it can report the missing key."""
     with open(path, 'rb') as f:
         enc, ioff, isz, _, ver = footer(f)
-        if ver in (5, 8, 9):
+        if ver in (5, 6, 8, 9):
             if enc and not key: return False, True
             pak = Pak(path, key)
             with pak.f:
-                archives = any(n.endswith('.ushaderbytecode') for n in pak.files)
+                archives = any(n.endswith('.ushaderbytecode') and not pak.entry(n).get('deleted') for n in pak.files)
                 members = any(n.endswith('.uexp') or os.path.basename(n).startswith('GlobalShaderCache-') for n in pak.files)
             return members or inline_in_containers(path), archives
         if ver in LEGACY: return True, False
@@ -785,7 +836,7 @@ def job(romfs, main_nso, work, decode=None):
             listing.append(dict(name=name, pak=os.path.relpath(t.path, romfs), path=f'chunk {t.ids[i].hex()}', shaders=len(archive(b)['shaders']), compressed=0, compression='IoStore, decoded'))
     for pak in unreal_paks(romfs, inline=False, mains=[main_nso]):
         p = Pak(pak, keys(pak))
-        for path in sorted(x for x in p.files if x.endswith('.ushaderbytecode')):
+        for path in sorted(x for x in p.files if x.endswith('.ushaderbytecode') and not p.entry(x).get('deleted')):
             b = p.read(path); what = f'{pak}: {path}'; name = os.path.basename(path)
             v1 = b.startswith(b'\x01\0\0\0')
             if v1: b = archive_v1_decoded(b, what)

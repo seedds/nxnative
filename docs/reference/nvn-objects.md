@@ -1006,6 +1006,14 @@ Games read this count as a position in their own command memory and size their h
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md): terrain tiles (260x260 R16 height, RG8 with 9 levels, RGBA8, R11G11B10F, and 68x68 RGBA16) in a `CPU_CACHED | GPU_CACHED` pool (flags 0x24), 50 to 90% of their bytes non-zero at first use and all zero on Metal, so every tile was a flat plane at its base height. Pull request #1109 found this on update 1.8.0.
 - **Check:** `make -C dm/gfx/tests GAME=<id> check_t_cpu_storage`.
 
+### CPU-filled sparse sampled textures reuse old GPU aliases
+
+- **Symptom:** Terrain stretches into tall walls behind the Borderlands 3 menu.
+- **Cause:** The game fills uncompressed sampled heightmaps in CPU-visible pools before texture initialization. Their sparse flag describes the layout of physical storage. The host's first-use check excluded that layout, so an older GPU texture over the same bytes could supply the sampled heights. The initial CPU write predates dirty tracking for the new texture.
+- **Fix:** With `tex_dirty_upload`, `tex_storage_ok` admits uncompressed sampled sparse layouts backed by ordinary CPU-visible pools. First use and later writes use the same ownership check as other uncompressed textures. Virtual pools still read their backing pages through the sparse mappings.
+- **Check:** `t_initial_uncached` verifies all three mips of a CPU-populated texture created over an earlier GPU alias. The menu terrain drew correctly in a repeat run on the Apple M6, and Continue reloaded Chapter 1.
+- **Found on:** [Borderlands 3](../../dm/games/01009970122E4000/README.md).
+
 ### Uncompressed storage beside storage the GPU writes
 
 - **Symptom:** after some walking, the ground opens in holes (black, or the water and sky below showing through) and the hole spreads to areas loaded later, including ones that were fine before; saving and loading the game makes it right again for a while. A diagnostic line at the GPU texture's creation shows uncompressed terrain textures in a `CPU_CACHED | GPU_CACHED` pool (flags 0x24) whose storage holds data, not flushed, made as GPU textures of zeros.

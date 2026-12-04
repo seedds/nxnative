@@ -44,6 +44,7 @@ import romfs_image
 from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outputs_complete, shader_split_files
 import basil_defaults
 import feral_defaults
+import gro_defaults
 import kt_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
@@ -1749,7 +1750,8 @@ def packed_romfs(repo, game, app):
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('basil_defaults.tsv', basil_defaults, None),
-                                ('ue3_defaults.tsv', ue3_defaults, None)):
+                                ('ue3_defaults.tsv', ue3_defaults, None),
+                                ('gro_defaults.tsv', gro_defaults, None)):
         rules = profile / name
         if rules.is_file():
             break
@@ -1776,6 +1778,20 @@ def packed_romfs(repo, game, app):
         image = rfs.Image(source)
         if adapter is not None:
             settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
+        if adapter is gro_defaults:
+            relative, data = gro_defaults.build_overlay(source, settings)
+            if data:
+                path = relative.as_posix()
+                image.find(relative.parent.as_posix())
+                try:
+                    key = image.find(path)
+                except FileNotFoundError:
+                    additions.append((relative, data))
+                else:
+                    entry = image.entry(key)
+                    if entry[-2:] != (1, 0) or entry[1] != len(data) or (source / path).read_bytes() != data:
+                        raise ValueError(f'{path} already exists with different contents')
+        elif adapter is not None:
             count = len(settings) - (path is None)
             if adapter is ue3_defaults:
                 paths = ue3_defaults.archive_paths(source, settings)

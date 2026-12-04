@@ -429,6 +429,13 @@ Frame pacing: the host's frame step, engine frame limiters, present intervals an
 - **Found on:** [The Rogue Prince of Persia](../../dm/games/01008D9022462000/README.md): 8.33 ms frames through the first level at 120 (60 while the intro movie plays), the speed right by the user's play test. DRAGON BALL: Sparking! ZERO and Pikmin 4 bind the event too and reached 120 before, so they do not wait for it each frame. A/B at 120 (2026-11-08, hosts of `4f47d211` without and with this change, headless, the same saves and presses): the same frame times in every window (8.37 ms, 16.6 while a movie plays) and their scripted scenes (Sparking! ZERO's tutorial battle start, Pikmin 4's prologue narration and first dialogue) at the same seconds, so neither counts the event as time.
 - **Check:** none of its own; the hold and the cap are `t_fstep`'s, and the frame times are in the run log (`timing up to frame`).
 
+### Serious Engine's menu frame limit
+
+- **Symptom:** the title screen and main menu draw at about 33 fps while the opening gameplay reaches 60 on the same Mac.
+- **Cause:** both Switch graphics presets set `men_iMaxAllowedFPS` to 33. The engine limits how often the menu draws before it submits a frame to Vulkan.
+- **Fix:** `gro_defaults.py` reads the active presets from the game's ZIP-backed GRO archives and sets the named integer in a small archive that loads later. The packer adds that archive to a staged RomFS. The engine reads both presets through its existing settings loader, including if the player switches presets.
+- **Found on:** [The Talos Principle](../../dm/games/010092A00D43C000/README.md#frame-rate).
+
 ### Unreal's frame limit and present interval, found by name
 
 - **Symptom:** an Unreal Engine game holds 30 fps with spare CPU and GPU time and asks for present interval 2; `present_interval display` alone does not help, as the engine's game thread sleeps out its own frame limit.

@@ -1,0 +1,5 @@
+# Overlay archive relative to the RomFS root.
+Content/Talos/99_NxNativeFrameRate.gro
+# Config member, integer setting, value. Both graphics presets can be selected by the game.
+Content/Talos/Config/NX-QL1.cfg	men_iMaxAllowedFPS	60
+Content/Talos/Config/NX-QL2.cfg	men_iMaxAllowedFPS	60

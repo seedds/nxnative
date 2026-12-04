@@ -1,12 +1,14 @@
 """NSP script --romfs bundle|separate (scripts/build_ipa_from_nsp.py): the option and setting, and the push_romfs.sh command printed for a separate build. No game files or Xcode needed."""
 import hashlib
 import importlib.util
+from io import BytesIO
 from pathlib import Path
 import struct
 import tempfile
 import unittest
 from unittest import mock
 from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
@@ -244,6 +246,56 @@ class BasilDefaults(unittest.TestCase):
             with mock.patch.object(nsp, 'say') as say:
                 self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
             say.assert_not_called()
+
+
+class GroDefaults(unittest.TestCase):
+    title = 0x010092A00D43C000
+    directory = 'Content/Talos'
+    preset = 'Content/Talos/Config/example.cfg'
+    overlay = 'Content/Talos/99_defaults.gro'
+
+    def image(self, root, configs):
+        source = root / 'source'
+        (source / self.directory).mkdir(parents=True)
+        for name, config in configs.items():
+            with ZipFile(source / self.directory / name, 'w') as archive:
+                archive.writestr(self.preset, config)
+                archive.writestr('other', b'unchanged')
+        image = root / 'RomFS.img'
+        romfs_image.pack(source, image)
+        profile = root / 'dm/games' / f'{self.title:016X}'
+        profile.mkdir(parents=True)
+        (profile / 'gro_defaults.tsv').write_text(f'{self.overlay}\n{self.preset}\tmen_iMaxAllowedFPS\t60\n')
+        return nsp.rfs.Path(image)
+
+    def test_uses_latest_preset_and_stages_only_the_named_assignment(self):
+        config = b'other = 33;\r\n men_iMaxAllowedFPS\t= 33; -- menu\r\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock = self.image(root, {'00_base.gro': b'men_iMaxAllowedFPS = 30;', '50_update.gro': config})
+            update = f'{self.directory}/50_update.gro'
+            original = (stock / update).read_bytes()
+            packed = nsp.packed_romfs(root, root, self.title)
+            self.assertEqual((stock / update).read_bytes(), original)
+            self.assertFalse((stock / self.overlay).exists())
+            with ZipFile(BytesIO((packed / self.overlay).read_bytes())) as archive:
+                self.assertEqual(archive.namelist(), [self.preset])
+                self.assertEqual(archive.read(self.preset), config.replace(b'= 33; -- menu', b'= 60; -- menu'))
+            identity = romfs_image.file_identity(packed)
+            self.assertEqual(nsp.packed_romfs(root, root, self.title), packed)
+            self.assertEqual(romfs_image.file_identity(packed), identity)
+
+    def test_ambiguous_assignment_or_higher_priority_archive_keeps_stock(self):
+        cfg = b'men_iMaxAllowedFPS = 33;\n'
+        cases = {'00_base.gro': cfg + cfg, 'zz_custom.gro': cfg}
+        for name, config in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stock = self.image(root, {name: config})
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(root, root, self.title), stock)
+                self.assertIn('Using the original game image', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
 
 
 class UE3Defaults(unittest.TestCase):

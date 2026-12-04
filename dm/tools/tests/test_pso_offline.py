@@ -911,6 +911,7 @@ class Prewarm(BuildCase):
         self.assertEqual(sorted(p.name for p in Path(env['DM_NVN_SHMAP']).parent.iterdir()), ['c1_full.tsv', 'shader_map.tsv'])   # no pair list: those are the archive's
         self.assertFalse(any(k in env for k in ('DM_SAVE', 'DM_PSO_USER')))
         self.assertEqual(env.get('DM_PSO_PREBUILD_THREADS'), '3')   # passed on: fewer workers on a small Mac
+        self.assertEqual(env.get('DM_NVN_ROP_F16'), '1')   # an iOS prewarm takes the iPhone's 16-bit float rounding, not the building Mac's probe (rop_f16_for)
         names = sorted(p.name for p in self.out.iterdir())
         for arch in ('applegpu_g17p', 'applegpu_g18p'):
             for k in range(2):
@@ -956,6 +957,11 @@ class Prewarm(BuildCase):
         lib.write_bytes(metallib([('main0', False), ('changed', False)]))
         os.utime(lib, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertNotEqual(po.prewarm_host_key(*args), key)
+
+    def test_ios_prewarm_takes_the_targets_rop_f16(self):
+        self.assertEqual((po.rop_f16_for('ios'), po.rop_f16_for('macos')), ('1', None))
+        args = (self.host, 'R\tr1\n', [self.prof / 'shader_map.tsv'], self.lib, False, 'OS', False)
+        self.assertNotEqual(po.prewarm_host_key(*args, rop_f16='1'), po.prewarm_host_key(*args, rop_f16=None))   # files made with the Mac's own answer are not reused
 
     def test_relative_host_and_child_paths(self):
         with contextlib.chdir(self.t):

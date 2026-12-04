@@ -267,6 +267,28 @@ static NSString *program_env(void) {
         setenv("DM_EXEC_OUT", rec.fileSystemRepresentation, 0);
         dmdir = [dmdir stringByAppendingPathComponent:prog]; msl = [msl stringByAppendingPathComponent:prog];
         setenv("DM_APP_DM", dmdir.fileSystemRepresentation, 1);   // the launcher's settings (Launcher.swift)
+        // Expose every bundled program's RomFS and NVN shader library in the same DM_PROGRAMS table the Mac uses (hle_fs.c cross-program MountRom, nvn_mtl.m sibling shaders)
+        NSMutableString *rows = [NSMutableString stringWithString:@"# The programs of this iOS app (main.m; hle_fs.c, nvn_mtl.m)\n"];
+        for (NSString *tok in have) {
+            if (!tok.length) continue;
+            char *end = NULL; long idx = strtol(tok.UTF8String, &end, 10);
+            if (!end || *end || idx < 0 || idx > 0xfff) continue;
+            NSString *pk = [NSString stringWithFormat:@"p%ld", idx];
+            NSString *pdir = [res stringByAppendingPathComponent:pk];
+            NSString *pimg = [pdir stringByAppendingPathComponent:@"romfs.img"];
+            NSString *pfold = [pdir stringByAppendingPathComponent:@"romfs"];
+            BOOL isDir = NO;
+            NSString *prom = [fm fileExistsAtPath:pimg] ? pimg : ([fm fileExistsAtPath:pfold isDirectory:&isDir] && isDir ? pfold : nil);
+            NSString *pmsl = [[res stringByAppendingPathComponent:@"msl"] stringByAppendingPathComponent:pk];
+            NSString *pshmap = [[[res stringByAppendingPathComponent:@"dm"] stringByAppendingPathComponent:pk] stringByAppendingPathComponent:@"shader_map.tsv"];
+            [rows appendFormat:@"%ld", idx];
+            if (prom) [rows appendFormat:@"\tDM_ROMFS=%@", prom];
+            if ([fm fileExistsAtPath:pmsl]) [rows appendFormat:@"\tDM_MSL_DIR=%@", pmsl];
+            if ([fm fileExistsAtPath:pshmap]) [rows appendFormat:@"\tDM_NVN_SHMAP=%@", pshmap];
+            [rows appendString:@"\n"];
+        }
+        NSString *ptsv = [doc stringByAppendingPathComponent:@"programs.tsv"];
+        if ([rows writeToFile:ptsv atomically:YES encoding:NSUTF8StringEncoding error:nil]) setenv("DM_PROGRAMS", ptsv.fileSystemRepresentation, 0);
         fprintf(stderr, "boot: program %d of %s (%zu bytes of launch parameter)\n", n, [[plist stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] stringByReplacingOccurrencesOfString:@"\n" withString:@" "].UTF8String, d.length > 4 ? (size_t)d.length - 4 : 0);
     }
     NSString *romfs = romfs_locate(prog);

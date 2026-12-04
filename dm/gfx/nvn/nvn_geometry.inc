@@ -446,8 +446,12 @@ static id<MTLFunction> geo_mesh_fn(NvProg *pr, const p_draw *dw, const p_draw_id
     if (!vs->geo_mesh) vs->geo_mesh = [NSMutableDictionary dictionary];
     NSString *k = @(lean->key); id f = vs->geo_mesh[k];
     if (!f) {
-        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", g_msl_dir, vs->key, lean->key];
+        NSString *path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(vs->msl_lib), vs->key, lean->key];
         id<MTLLibrary> lib = lib_from_file(path, NULL);
+        if (!lib && lean->msl_lib != vs->msl_lib) {
+            path = [NSString stringWithFormat:@"%@/%.16s_%.16s_m3.metallib", msl_dir_at(lean->msl_lib), vs->key, lean->key];
+            lib = lib_from_file(path, NULL);
+        }
         NSString *want = [vs->fn.name isEqualToString:@"main0_z"] ? @"dm_mesh_z" : @"dm_mesh";
         f = lib ? geo_mesh_entry(lib, want) : nil;
         if (lib && !f) for (NSString *nm in lib.functionNames) if ([nm hasPrefix:[want stringByAppendingString:@"_p"]]) { f = geo_mesh_entry(lib, nm); break; }   // fewer triangles a group (dm_mesh_p16)

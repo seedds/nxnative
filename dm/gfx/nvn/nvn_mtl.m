@@ -50,6 +50,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include "nvn_timestamp.h"
 #include "nvn_pso_ds.h"
 #include "msl_image.h"
+#include "../../host/programs_tsv.h"
 #include "dmsh_chain.h"   // DMSH_CHAIN: the translation chain version of the B shader library expected by this source tree, one for every game (beside this file, tools/dmsh_chain.py --header)
 #include "game_profile.h"   // game profile constants (profile id, the profile's switches)
 // Texture slot table per stage: 0-127 the combined handles (nvnCommandBufferBindTexture), 128-255 the separate texture binds (NVN_SEPTEX_SLOT0, nvn_obj.h)
@@ -7870,7 +7871,24 @@ static _Atomic uint64_t g_gptr_bindings, g_gptr_reads, g_gptr_added, g_gptr_byte
 static _Atomic uint64_t g_lib_data_n, g_lib_data_bytes, g_lib_data_fails, g_lib_data_fail_bytes;
 static _Atomic uint64_t g_ua_copies, g_ua_zero_fills, g_ua_copies_by[3];
 static int lib_borrow(void);
-static _Atomic int g_msl_img_whole_state;
+#define MSL_MAX_SIBS 15
+#define MSL_MAX_LIBS (1 + MSL_MAX_SIBS)
+typedef struct {
+    _Atomic(romfs_img *) img;
+    pthread_mutex_t lock;
+    _Atomic int whole_state;
+    const uint8_t *base;
+    size_t len;
+} msl_img_slot_t;
+#define MSL_SLOT_INIT { .lock = PTHREAD_MUTEX_INITIALIZER }
+static msl_img_slot_t g_msl_slots[MSL_MAX_LIBS] = {
+    MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT,
+    MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT,
+    MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT,
+    MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT, MSL_SLOT_INIT,
+};
+static dispatch_data_t g_msl_slot_data[MSL_MAX_LIBS];
+#define g_msl_img_whole_state (g_msl_slots[0].whole_state)
 void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     static unsigned long long last_rss, last_gpu, last_frame, last_wired; static int lines; unsigned long long gpu = (unsigned long long)(g_dev.currentAllocatedSize >> 20);
     sys_mem_t sm = sys_mem();
@@ -9072,39 +9090,82 @@ static os_unfair_lock g_rmu = OS_UNFAIR_LOCK_INIT;
 static NSMutableDictionary<NSString *, NSString *> *g_shmap;
 static NSMutableSet<NSString *> *g_up_keys;
 static NSString *g_shmap_path, *g_msl_dir;
+@interface MslSibLib : NSObject { @public
+    int program;
+    uint8_t slot_idx;
+    NSString *shmap_path, *msl_dir;
+    pthread_mutex_t tables_lock;
+    _Atomic int tables_loaded;
+    int c1_full_valid;
+    NSMutableSet<NSString *> *c1_full;
+    NSDictionary<NSString *, NSString *> *cb_ext;
+}
+@end
+@implementation MslSibLib
+- (instancetype)init { if ((self = [super init])) pthread_mutex_init(&tables_lock, NULL); return self; }
+- (void)dealloc { pthread_mutex_destroy(&tables_lock); }
+@end
+static NSMutableArray<MslSibLib *> *g_sib_libs;   // sibling NVN libraries from DM_PROGRAMS (indices 1..g_sib_libs.count)
+static NSMutableDictionary<NSString *, NSNumber *> *g_shlib;   // base shader key → 1-based index into g_sib_libs (absent = primary library 0)
+static NSString *msl_base_key(NSString *pc) {
+    NSRange u = [pc rangeOfString:@"_"];
+    return u.location == NSNotFound ? pc : [pc substringToIndex:u.location];
+}
+static uint8_t msl_lib_index(NSString *pc) {
+    if (!g_shlib || !pc) return 0;
+    NSNumber *n = g_shlib[pc] ?: g_shlib[msl_base_key(pc)];
+    return n ? (uint8_t)n.unsignedIntValue : 0;
+}
+static NSString *msl_dir_at(uint8_t idx) {
+    if (idx > 0 && g_sib_libs && idx <= g_sib_libs.count) return g_sib_libs[idx - 1]->msl_dir;
+    return g_msl_dir;
+}
 #include "nvn_live.inc"
 // The library may be one file beside its folder, b-<chain>.img (dm/tools/shader_lib.py, msl_image.h), read in place. Each file comes from the folder first: what a partial dmsh_build.py run rebuilt goes
 // over the image, a build folder from before the image works as it did, and a host running from a folder goes on when a build packs it (the image is whole before the folder goes). So the image is
 // opened at the first file the folder lacks, and tried again each time while it is not there. img: the image the entry is in
-static _Atomic(romfs_img *) g_msl_img;
-static pthread_mutex_t g_msl_img_lock = PTHREAD_MUTEX_INITIALIZER;
-static const uint8_t *g_msl_img_base;
-static size_t g_msl_img_len;
-static dispatch_data_t g_msl_img_data;
 static int arch_vm_room(uint64_t *free, uint64_t *largest);
 static int lib_copy_forced(void);
-static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
-    if (!g_msl_dir || path.length <= g_msl_dir.length || ![path hasPrefix:g_msl_dir]) return NULL;   // a .metallib from elsewhere (the tests' lib_from_file)
-    romfs_img *m = atomic_load_explicit(&g_msl_img, memory_order_acquire);
-    if (!m) {
-        pthread_mutex_lock(&g_msl_img_lock);
-        if (!(m = atomic_load_explicit(&g_msl_img, memory_order_acquire))) {
-            m = romfs_image_open([g_msl_dir stringByAppendingString:@".img"].fileSystemRepresentation);
-            if (m) atomic_store_explicit(&g_msl_img, m, memory_order_release);
+static int msl_path_in_dir(NSString *path, NSString *dir) {
+    return dir && path.length > dir.length && [path hasPrefix:dir] && [path characterAtIndex:dir.length] == '/';
+}
+static const img_ent *msl_image_file_slot(NSString *path, romfs_img **img, int *out_slot) {
+    int slot = -1;
+    NSString *dir = nil;
+    if (msl_path_in_dir(path, g_msl_dir)) { slot = 0; dir = g_msl_dir; }
+    else if (g_sib_libs) {
+        for (NSUInteger i = 0; i < g_sib_libs.count; i++) {
+            MslSibLib *s = g_sib_libs[i];
+            if (msl_path_in_dir(path, s->msl_dir)) { slot = s->slot_idx; dir = s->msl_dir; break; }
         }
-        pthread_mutex_unlock(&g_msl_img_lock);
     }
-    *img = m;
+    if (slot < 0) { if (img) *img = NULL; if (out_slot) *out_slot = -1; return NULL; }   // a .metallib from elsewhere (the tests' lib_from_file)
+    msl_img_slot_t *sl = &g_msl_slots[slot];
+    romfs_img *m = atomic_load_explicit(&sl->img, memory_order_acquire);
+    if (!m) {
+        pthread_mutex_lock(&sl->lock);
+        if (!(m = atomic_load_explicit(&sl->img, memory_order_acquire))) {
+            m = romfs_image_open([dir stringByAppendingString:@".img"].fileSystemRepresentation);
+            if (m) atomic_store_explicit(&sl->img, m, memory_order_release);
+        }
+        pthread_mutex_unlock(&sl->lock);
+    }
+    if (img) *img = m;
+    if (out_slot) *out_slot = slot;
     return m ? msl_image_find(m, path.lastPathComponent.UTF8String) : NULL;
+}
+static const img_ent *msl_image_file(NSString *path, romfs_img **img) {
+    return msl_image_file_slot(path, img, NULL);
 }
 // Map the packed shader image (b-<chain>.img) once when the task map has room for it plus the 2 GiB runtime reserve (as arch_admit uses), so every library in the image is handed
 // to Metal as a zero-copy dispatch_data subrange: one VM mapping and reclaimable clean file pages on both macOS and iOS, instead of thousands of per-library mappings (#2965) or
 // copying ~1.3-1.5 GB of libraries into dirty malloc on iOS. Deferred to the first library load (after pso4_init admits pipeline archives); falls back cleanly to per-entry mapping
 // when DM_MSL_LIB_COPY=1, when address space is tight (e.g. unentitled 6 GiB task map), or if mmap fails.
-static int msl_image_whole_init(const romfs_img *img) {
-    pthread_mutex_lock(&g_msl_img_lock);
-    int st = atomic_load_explicit(&g_msl_img_whole_state, memory_order_relaxed);
-    if (st != 0) { pthread_mutex_unlock(&g_msl_img_lock); return st; }
+static int msl_image_whole_init_slot(int slot, const romfs_img *img) {
+    msl_img_slot_t *sl = &g_msl_slots[slot];
+    pthread_mutex_lock(&sl->lock);
+    int st = atomic_load_explicit(&sl->whole_state, memory_order_relaxed);
+    if (st != 0) { pthread_mutex_unlock(&sl->lock); return st; }
     st = 2;
     struct stat fst;
     if (img && !lib_copy_forced() && !fstat(img->fd, &fst) && fst.st_size > 0 && (uint64_t)fst.st_size <= SIZE_MAX) {
@@ -9119,9 +9180,9 @@ static int msl_image_whole_init(const romfs_img *img) {
                 size_t mlen = (size_t)len;
                 dispatch_data_t d = dispatch_data_create(p, mlen, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{ munmap(p, mlen); });
                 if (d) {
-                    g_msl_img_base = (const uint8_t *)p;
-                    g_msl_img_len = mlen;
-                    g_msl_img_data = d;
+                    sl->base = (const uint8_t *)p;
+                    sl->len = mlen;
+                    g_msl_slot_data[slot] = d;
                     st = 1;
                     MLOG("shader library image: mapped whole (%.1f MiB; largest gap %.1f MiB, reserve %.1f MiB): libraries are slices of it",
                          len / 1048576.0, largest / 1048576.0, reserve / 1048576.0);
@@ -9137,19 +9198,22 @@ static int msl_image_whole_init(const romfs_img *img) {
                  len / 1048576.0, have_vm ? "largest gap" : "address-space bounds unavailable, gap", largest / 1048576.0, reserve / 1048576.0);
         }
     }
-    atomic_store_explicit(&g_msl_img_whole_state, st, memory_order_release);
-    pthread_mutex_unlock(&g_msl_img_lock);
+    atomic_store_explicit(&sl->whole_state, st, memory_order_release);
+    pthread_mutex_unlock(&sl->lock);
     return st;
 }
 static void msl_image_reset(void) {
-    pthread_mutex_lock(&g_msl_img_lock);
-    romfs_img *old = atomic_exchange_explicit(&g_msl_img, NULL, memory_order_acq_rel);
-    atomic_store_explicit(&g_msl_img_whole_state, 0, memory_order_release);
-    g_msl_img_base = NULL;
-    g_msl_img_len = 0;
-    g_msl_img_data = nil;
-    pthread_mutex_unlock(&g_msl_img_lock);
-    romfs_image_close(old);
+    for (int i = 0; i < MSL_MAX_LIBS; i++) {
+        msl_img_slot_t *sl = &g_msl_slots[i];
+        pthread_mutex_lock(&sl->lock);
+        romfs_img *old = atomic_exchange_explicit(&sl->img, NULL, memory_order_acq_rel);
+        atomic_store_explicit(&sl->whole_state, 0, memory_order_release);
+        sl->base = NULL;
+        sl->len = 0;
+        g_msl_slot_data[i] = nil;
+        pthread_mutex_unlock(&sl->lock);
+        romfs_image_close(old);
+    }
 }
 static NSData *msl_data(NSString *path) {   // a file of the library, nil when it has none
     NSData *d = [NSData dataWithContentsOfFile:path];
@@ -9182,6 +9246,101 @@ static BOOL table_head_ok(NSString *head, NSString *want) {
     NSString *h = [head hasSuffix:@"\r"] ? [head substringToIndex:head.length - 1] : head;
     return [h isEqualToString:want] || [h hasPrefix:[want stringByAppendingString:@" "]];
 }
+static NSUInteger shmap_parse_lines(NSString *txt, uint8_t lib_idx) {
+    NSUInteger added = 0;
+    for (NSString *ln in [txt componentsSeparatedByString:@"\n"]) {
+        if (!ln.length || [ln hasPrefix:@"#"] || [ln hasPrefix:@"package"]) continue;
+        NSArray *c = [ln componentsSeparatedByString:@"\t"];
+        if (c.count <= 3) continue;
+        NSString *key = c[3], *stage = c[2];
+        if (lib_idx && g_shmap[key]) continue;   // primary (or earlier sibling) owns this shader key
+        g_shmap[key] = stage;
+        if (lib_idx) {
+            if (!g_shlib) g_shlib = [NSMutableDictionary dictionary];
+            g_shlib[key] = @(lib_idx);
+        }
+        if (c.count > 4 && [stage isEqualToString:@"compute"] && [c[4] rangeOfString:@"#NDSR@0x"].location != NSNotFound) {
+            if (!g_up_keys) g_up_keys = [NSMutableSet set];
+            [g_up_keys addObject:key];
+        }
+        added++;
+    }
+    return added;
+}
+static void shmap_load_tables(NSString *shmap_path, NSString *msl_dir, NSString *want_game, int is_sib, int *c1_valid, NSMutableSet<NSString *> *__strong *c1_set, NSDictionary<NSString *, NSString *> *__strong *cb_ext) {
+    // The library's stamp (inputs.tsv, written by a full dmsh_build.py run): the game and the digest of the profile inputs it was built from. The chain version is the same for every
+    // game and every state of a profile's tables, so the stamp is what ties c1_full.tsv / cb_extent.tsv to these libraries: each names the inputs of the library it was made from
+    NSData *stamp_data = msl_data([NSString stringWithFormat:@"%@/inputs.tsv", msl_dir]);
+    NSString *stamp = stamp_data ? [[NSString alloc] initWithData:stamp_data encoding:NSUTF8StringEncoding] : nil, *st_game = nil, *st_inputs = nil;
+    for (NSString *ln in [stamp componentsSeparatedByString:@"\n"]) {
+        NSArray *c = [ln componentsSeparatedByString:@"\t"];
+        if (c.count == 2 && [c[0] isEqual:@"game"]) st_game = c[1]; else if (c.count == 2 && [c[0] isEqual:@"inputs"]) st_inputs = c[1];
+    }
+    if (!st_inputs) MLOG("[RED] %sshader library %s has no stamp (inputs.tsv): no full dmsh_build.py run made it as it is, so c1_full.tsv and cb_extent.tsv are not taken", is_sib ? "sibling " : "", msl_dir.UTF8String);
+    else if (st_game && want_game && ![st_game isEqual:want_game]) MLOG("[RED] %sshader library %s was built for game %s, not %s", is_sib ? "sibling " : "", msl_dir.UTF8String, st_game.UTF8String, want_game.UTF8String);
+    else MLOG("%sshader library stamp: game %s, inputs %s", is_sib ? "sibling " : "", st_game.UTF8String, st_inputs.UTF8String);
+    NSString *cp = [[shmap_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_full.tsv"];   // Same directory as the mapping table (Mac: dm/games/<id>; iOS: dm/ inside the App, copied along by build_ipa.sh)
+    NSString *ct = cp ? [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:nil] : nil;
+    NSString *head = ct ? [[ct componentsSeparatedByString:@"\n"] firstObject] : nil;
+    NSString *want = [NSString stringWithFormat:@"# chain b-%s inputs %@", DMSH_CHAIN, st_inputs ?: @"-"];   // a library without a stamp matches no table
+    if (!table_head_ok(head, want)) {
+        MLOG("[RED] %sc1_full.tsv is stale or missing (its header must name this library's chain and inputs; a full dmsh_build.py run makes it); every c1 gets its own 64 KiB", is_sib ? "sibling " : "");
+    } else {
+        *c1_valid = 1; NSMutableSet *s = [NSMutableSet set];
+        for (NSString *line in [ct componentsSeparatedByString:@"\n"]) if (line.length && ![line hasPrefix:@"#"]) [s addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]];
+        *c1_set = s;
+    }
+    {   // cb_extent.tsv (tools/cb_extent.py), beside c1_full.tsv: without it a uniform block updated in part inside a pass is copied whole, up to 64 KB (ubp_get)
+        NSString *xp = [[shmap_path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"cb_extent.tsv"];
+        NSString *xt = [NSString stringWithContentsOfFile:xp encoding:NSUTF8StringEncoding error:nil];
+        NSString *xh = xt ? [[xt componentsSeparatedByString:@"\n"] firstObject] : nil;
+        if (!table_head_ok(xh, want)) MLOG("%scb_extent.tsv is stale or missing: uniform reads are taken to reach the whole binding", is_sib ? "sibling " : "");
+        else { NSMutableDictionary *d = [NSMutableDictionary dictionary];
+            for (NSString *line in [xt componentsSeparatedByString:@"\n"]) { if (!line.length || [line hasPrefix:@"#"]) continue;
+                NSRange t = [line rangeOfString:@"\t"]; if (t.location != NSNotFound) d[[line substringToIndex:t.location]] = [line substringFromIndex:t.location + 1]; }
+            *cb_ext = d; MLOG("%suniform read extents: %lu shaders (cb_extent.tsv)", is_sib ? "sibling " : "", (unsigned long)d.count); }
+    }
+}
+static void msl_sib_tables_load(MslSibLib *s) {
+    if (!s || atomic_load_explicit(&s->tables_loaded, memory_order_acquire)) return;
+    pthread_mutex_lock(&s->tables_lock);
+    if (!atomic_load_explicit(&s->tables_loaded, memory_order_relaxed)) {
+        NSString *want_game = nil;
+#ifdef DM_GAME_MULTI
+        for (size_t i = 0; i < sizeof dm_games / sizeof *dm_games; i++)
+            if (dm_games[i].program == s->program) { want_game = @(dm_games[i].id); break; }
+#endif
+        shmap_load_tables(s->shmap_path, s->msl_dir, want_game, 1, &s->c1_full_valid, &s->c1_full, &s->cb_ext);
+        atomic_store_explicit(&s->tables_loaded, 1, memory_order_release);
+    }
+    pthread_mutex_unlock(&s->tables_lock);
+}
+static void shmap_add_sibling_cb(int idx, const char *row, void *ctx) {
+    (void)ctx;
+    if (idx == (int)(DM_GAME_PROGRAM_ID & 0xfff)) return;
+    if (g_sib_libs && g_sib_libs.count >= MSL_MAX_SIBS) return;
+    char shbuf[2048], mslbuf[2048];
+    if (!dm_programs_row_get(row, "DM_NVN_SHMAP", shbuf, sizeof shbuf) || !dm_programs_row_get(row, "DM_MSL_DIR", mslbuf, sizeof mslbuf)) return;
+    NSString *shpath = @(shbuf);
+    NSString *mdir = [NSString stringWithFormat:@"%s/b-%s", mslbuf, DMSH_CHAIN];
+    if ([mdir isEqualToString:g_msl_dir]) return;
+    for (MslSibLib *e in g_sib_libs) if ([e->msl_dir isEqualToString:mdir]) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:mdir] && ![fm fileExistsAtPath:[mdir stringByAppendingString:@".img"]]) return;
+    NSString *txt = [NSString stringWithContentsOfFile:shpath encoding:NSUTF8StringEncoding error:nil];
+    if (!txt) return;
+    if (!g_sib_libs) g_sib_libs = [NSMutableArray array];
+    uint8_t slot = (uint8_t)(g_sib_libs.count + 1);
+    MslSibLib *sib = [MslSibLib new];
+    sib->program = idx;
+    sib->slot_idx = slot;
+    sib->shmap_path = shpath;
+    sib->msl_dir = mdir;
+    NSUInteger added = shmap_parse_lines(txt, slot);
+    if (!added) return;
+    [g_sib_libs addObject:sib];
+    MLOG("sibling shader library (program %d): +%lu entries (%s), metallib directory %s", idx, (unsigned long)added, shpath.UTF8String, mdir.UTF8String);
+}
 static void shmap_read(void) {
     if (g_shmap) return;
     const char *e = getenv("DM_NVN_SHMAP");
@@ -9189,17 +9348,7 @@ static void shmap_read(void) {
     NSString *txt = [NSString stringWithContentsOfFile:path encoding:NSUTF8StringEncoding error:nil];
     if (!txt) MDIE("cannot read the shader map %s (DM_NVN_SHMAP can name another)", path.UTF8String);
     g_shmap = [NSMutableDictionary dictionary];
-    for (NSString *ln in [txt componentsSeparatedByString:@"\n"]) {
-        if (!ln.length || [ln hasPrefix:@"#"] || [ln hasPrefix:@"package"]) continue;
-        NSArray *c = [ln componentsSeparatedByString:@"\t"];
-        if (c.count > 3) {
-            g_shmap[c[3]] = c[2];
-            if (c.count > 4 && [c[2] isEqualToString:@"compute"] && [c[4] rangeOfString:@"#NDSR@0x"].location != NSNotFound) {
-                if (!g_up_keys) g_up_keys = [NSMutableSet set];
-                [g_up_keys addObject:c[3]];
-            }
-        }
-    }
+    shmap_parse_lines(txt, 0);
     g_shmap_path = path;
     const char *m = getenv("DM_MSL_DIR");
     // Library directory = <DM_MSL_DIR or default cache>/b-<translation chain version>: the version comes from dm/gfx/nvn/dmsh_chain.h (tools/dmsh_chain.py), one for every game; a host built from an old source tree only accepts libraries of the old version
@@ -9209,37 +9358,10 @@ static void shmap_read(void) {
         if ([NSFileManager.defaultManager fileExistsAtPath:image]) MLOG("shader libraries: one file, %s", image.UTF8String);
         else MLOG("[RED] shader library %s (a folder or a .img file) does not exist: translation chain version %s of this source tree has not been built yet (dm/gfx/tools/dmsh_build.py)", g_msl_dir.UTF8String, DMSH_CHAIN);
     }
-    // The library's stamp (inputs.tsv, written by a full dmsh_build.py run): the game and the digest of the profile inputs it was built from. The chain version is the same for every
-    // game and every state of a profile's tables, so the stamp is what ties c1_full.tsv / cb_extent.tsv to these libraries: each names the inputs of the library it was made from
-    NSData *stamp_data = msl_data([NSString stringWithFormat:@"%@/inputs.tsv", g_msl_dir]);
-    NSString *stamp = stamp_data ? [[NSString alloc] initWithData:stamp_data encoding:NSUTF8StringEncoding] : nil, *st_game = nil, *st_inputs = nil;
-    for (NSString *ln in [stamp componentsSeparatedByString:@"\n"]) {
-        NSArray *c = [ln componentsSeparatedByString:@"\t"];
-        if (c.count == 2 && [c[0] isEqual:@"game"]) st_game = c[1]; else if (c.count == 2 && [c[0] isEqual:@"inputs"]) st_inputs = c[1];
-    }
-    if (!st_inputs) MLOG("[RED] shader library %s has no stamp (inputs.tsv): no full dmsh_build.py run made it as it is, so c1_full.tsv and cb_extent.tsv are not taken", g_msl_dir.UTF8String);
-    else if (st_game && ![st_game isEqual:@(DM_GAME_ID)]) MLOG("[RED] shader library %s was built for game %s, not %s", g_msl_dir.UTF8String, st_game.UTF8String, DM_GAME_ID);
-    else MLOG("shader library stamp: game %s, inputs %s", st_game.UTF8String, st_inputs.UTF8String);
-    NSString *cp = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"c1_full.tsv"];   // Same directory as the mapping table (Mac: dm/games/<id>; iOS: dm/ inside the App, copied along by build_ipa.sh)
-    NSString *ct = cp ? [NSString stringWithContentsOfFile:cp encoding:NSUTF8StringEncoding error:nil] : nil;
-    NSString *head = ct ? [[ct componentsSeparatedByString:@"\n"] firstObject] : nil;
-    NSString *want = [NSString stringWithFormat:@"# chain b-%s inputs %@", DMSH_CHAIN, st_inputs ?: @"-"];   // a library without a stamp matches no table
-    if (!table_head_ok(head, want)) {
-        MLOG("[RED] c1_full.tsv is stale or missing (its header must name this library's chain and inputs; a full dmsh_build.py run makes it); every c1 gets its own 64 KiB");
-    } else {
-        g_c1_full_valid = 1; g_c1_full = [NSMutableSet set];
-        for (NSString *line in [ct componentsSeparatedByString:@"\n"]) if (line.length && ![line hasPrefix:@"#"]) [g_c1_full addObject:[line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]];
-    }
-    {   // cb_extent.tsv (tools/cb_extent.py), beside c1_full.tsv: without it a uniform block updated in part inside a pass is copied whole, up to 64 KB (ubp_get)
-        NSString *xp = [[path stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"cb_extent.tsv"];
-        NSString *xt = [NSString stringWithContentsOfFile:xp encoding:NSUTF8StringEncoding error:nil];
-        NSString *xh = xt ? [[xt componentsSeparatedByString:@"\n"] firstObject] : nil;
-        if (!table_head_ok(xh, want)) MLOG("cb_extent.tsv is stale or missing: uniform reads are taken to reach the whole binding");
-        else { NSMutableDictionary *d = [NSMutableDictionary dictionary];
-            for (NSString *line in [xt componentsSeparatedByString:@"\n"]) { if (!line.length || [line hasPrefix:@"#"]) continue;
-                NSRange t = [line rangeOfString:@"\t"]; if (t.location != NSNotFound) d[[line substringToIndex:t.location]] = [line substringFromIndex:t.location + 1]; }
-            g_cb_ext = d; MLOG("uniform read extents: %lu shaders (cb_extent.tsv)", (unsigned long)d.count); }
-    }
+    shmap_load_tables(path, g_msl_dir, @(DM_GAME_ID), 0, &g_c1_full_valid, &g_c1_full, &g_cb_ext);
+    // Multi-program applications (DM_PROGRAMS): a program that mounts another program's RomFS by index (e.g. ROMANCE OF THE THREE KINGDOMS 8 REMAKE program 1 mounting program 0)
+    // loads shaders from that sibling's RomFS. Merge any sibling NVN shader maps without overriding this program's own keys; sibling .img and c1/cb tables open lazily on first load.
+    dm_programs_each(shmap_add_sibling_cb, NULL);
     MLOG("shader route B (translated Switch originals): shader map %lu entries (%s), metallib directory %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
 }
 
@@ -9279,7 +9401,7 @@ static void shmap_read(void) {
     __unsafe_unretained id<MTLBuffer> ab_buf; uint8_t *ab_cpu; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass; uint32_t ab_binst; uint64_t ab_pgen, ab_gen, ab_ugen;   // ab_gen / ab_ugen: the stage's binding generations it was written at (g_args_gen); ab_pass: serial of the render pass that encoded this argument block - reused only within the same pass (the arena holding a block from another pass / another submission may already have been reclaimed and rewritten); ab_pgen: g_psnap_gen when it was encoded (pools, pool_gpu)
     id<MTLLibrary> bflib; int bflib_state; NSMutableArray *bffn;   // bflib: the readable-tile version <key>_bf (state as afn_state), bffn: its functions specialized by their numbers (NvBfFn, bf_fn)
     uint64_t mis[4];   // mis: texture slots 0-255 already reported for a type mismatch (tex_mis_note)
-    NSString *ventry; id<MTLFunction> vfn; int vfn_state; uint8_t depth_zero; uint32_t vs_dev_gen;
+    NSString *ventry; id<MTLFunction> vfn; int vfn_state; uint8_t depth_zero, msl_lib; uint32_t vs_dev_gen;
     NSString *pentry, *wlentry, *vinentry;   // a vertex shader's entry point in its pulling library, that library's wide-line one, and its entry point in the shadow-input library, as the reflection names them (side_entry); nil: ventry's name (a layer entry point)
     id<MTLFunction> pfn, wlfn; int pfn_state, has_pull;   // wlfn: the wide-line entry of the pulling library (wlentry, dmsh_pull.py; nvn_wline.inc), nil when it has none
     id<MTLLibrary> alib; id<MTLFunction> afn; int afn_state, has_alpha, has_bz;   // has_bz: its entry points read the blend weight word (bz_bind)
@@ -9328,7 +9450,10 @@ static void c1_store(NvShader *o) {
     // shader gets one, and one buffer each put about 10,000 allocations into the queue's residency set on Hyrule Warriors: Age of Imprisonment's way to its first field; every
     // commit then spent its time in the kernel (the Metal 4 submission queue busy about 75% of the time, almost all system time), command allocators stayed in flight while the
     // GPU sat idle, and the game ran at about 10 fps. Slices of 4 MiB banks are 64 to a buffer
-    int dedicated = o->geo_vertices || !g_c1_full_valid || [g_c1_full containsObject:guardKey];   // Geometry topology variants have independent control flow; only the base shader is in the guard table.
+    MslSibLib *sib = o->msl_lib > 0 && g_sib_libs && o->msl_lib <= g_sib_libs.count ? g_sib_libs[o->msl_lib - 1] : nil;
+    int c1_valid = sib ? sib->c1_full_valid : g_c1_full_valid;
+    NSMutableSet<NSString *> *c1_set = sib ? sib->c1_full : g_c1_full;
+    int dedicated = o->geo_vertices || !c1_valid || [c1_set containsObject:guardKey];   // Geometry topology variants have independent control flow; only the base shader is in the guard table.
     size_t need = (len + 255u) & ~((size_t)255u);
     id<MTLBuffer> b = c1_bank(dedicated ? C1_DECL_SIZE : need + 256u + C1_DECL_SIZE);
     if (!b) { os_unfair_lock_unlock(&g_c1_lock); MDIE("c1 buffer block allocation failed"); }
@@ -9535,12 +9660,13 @@ static id<MTLLibrary> lib_from_map(msl_map f, NSError **err) {
 static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
     int fd = open(path.fileSystemRepresentation, O_RDONLY); struct stat st;
     if (fd < 0) {   // not in the folder: the library's image, whose one descriptor is shared
-        int open_errno = errno; romfs_img *img; const img_ent *x = msl_image_file(path, &img); msl_map f;
-        if (x) {
-            int ws = atomic_load_explicit(&g_msl_img_whole_state, memory_order_acquire);
-            if (ws == 0) ws = msl_image_whole_init(img);
-            if (ws == 1 && x->b && x->a <= g_msl_img_len && x->b <= g_msl_img_len - x->a)
-                return lib_from_slice(g_msl_img_data, g_msl_img_base + x->a, (size_t)x->a, (size_t)x->b, err);
+        int open_errno = errno, slot = -1; romfs_img *img; const img_ent *x = msl_image_file_slot(path, &img, &slot); msl_map f;
+        if (x && slot >= 0) {
+            msl_img_slot_t *sl = &g_msl_slots[slot];
+            int ws = atomic_load_explicit(&sl->whole_state, memory_order_acquire);
+            if (ws == 0) ws = msl_image_whole_init_slot(slot, img);
+            if (ws == 1 && x->b && x->a <= sl->len && x->b <= sl->len - x->a)
+                return lib_from_slice(g_msl_slot_data[slot], sl->base + x->a, (size_t)x->a, (size_t)x->b, err);
             if (msl_image_map(img, x, &f)) return lib_from_map(f, err);
         }
         NSString *live = !x ? live_artifact(path.lastPathComponent) : nil;
@@ -9762,20 +9888,24 @@ static NSString *side_entry(id side, NSString *key, NSString *own) {
 // layer: a vertex shader's layer entry points (entry_layer / entry_layer_z, which also write the layer) instead of main0 / main0_z, for a program whose geometry shader is a slice writer (prog_fold_gs)
 static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uint32_t dev_gen) {
     NSError *e = nil;
-    NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", g_msl_dir, pc]);
+    uint8_t lib_idx = msl_lib_index(pc);
+    NSString *dir = msl_dir_at(lib_idx);
+    MslSibLib *sib = lib_idx > 0 && g_sib_libs && lib_idx <= g_sib_libs.count ? g_sib_libs[lib_idx - 1] : nil;
+    if (sib) msl_sib_tables_load(sib);
+    NSData *jd = msl_data([NSString stringWithFormat:@"%@/%@.json", dir, pc]);
     NSDictionary *j = jd ? [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil] : nil;
     if (j && stage == 2 && [j[@"gs_slice"] isKindOfClass:[NSDictionary class]] && [j[@"chain"] isEqual:@DMSH_CHAIN]) {   // a slice-writing geometry shader has no library: a stub prog_fold_gs replaces
-        NvShader *o = [NvShader new]; o->stage = 2; o->lay_loc = -1; strlcpy(o->key, pc.UTF8String, sizeof o->key);
+        NvShader *o = [NvShader new]; o->stage = 2; o->lay_loc = -1; o->msl_lib = lib_idx; strlcpy(o->key, pc.UTF8String, sizeof o->key);
         o->gs_loc = [j[@"gs_slice"][@"loc"] intValue]; o->gs_comp = [[j[@"gs_slice"][@"comp"] description] UTF8String][0];
         return o;
     }
     if (stage == 2 && !j) return nil;   // missing geometry translation: the caller's red line says so
-    NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", g_msl_dir, pc];
+    NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", dir, pc];
     id<MTLLibrary> lib = lib_from_file(lp, &e);
     if (!lib || !j) { MLOG("[RED] failed to load shader %s: %s", pc.UTF8String, e ? e.localizedDescription.UTF8String : "no reflection json"); shader_missing_note(pc.UTF8String); return nil; }
     if (![j[@"chain"] isEqual:@DMSH_CHAIN]) { MLOG("[RED] shader %s has translation chain version %s, but this host expects %s", pc.UTF8String, [[j[@"chain"] description] UTF8String], DMSH_CHAIN); return nil; }
     if (layer && !j[@"entry_layer"]) { MLOG("[RED] vertex shader %s has no layer entry points", pc.UTF8String); return nil; }
-    NvShader *o = [NvShader new]; o->gs_loc = o->lay_loc = -1;
+    NvShader *o = [NvShader new]; o->gs_loc = o->lay_loc = -1; o->msl_lib = lib_idx;
     if (stage == NVN_RT_RESOURCE_STAGE && [j[@"rt"] isKindOfClass:NSDictionary.class]) o->rtMetadata = [j[@"rt"] copy];
     if (stage == 0 && [j[@"layer_from"] isKindOfClass:[NSDictionary class]]) { o->lay_loc = [j[@"layer_from"][@"loc"] intValue]; o->lay_comp = [[j[@"layer_from"][@"comp"] description] UTF8String][0]; }
     char err[160];
@@ -9863,7 +9993,8 @@ static NvShader *shader_load_z(NSString *pc, int stage, int layer, int zero, uin
             early_error ? early_error.localizedDescription.UTF8String : "argument buffer layout");
     }
     if (o->rf.has_c1) c1_store(o);
-    NSString *ext = g_cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
+    NSDictionary<NSString *, NSString *> *cb_ext = sib ? sib->cb_ext : g_cb_ext;
+    NSString *ext = cb_ext[[pc hasSuffix:@"_b"] ? [pc substringToIndex:pc.length - 2] : pc];   // bytes each uniform slot can read (cb_len), storage slots never written (sb_ro)
     for (NSString *f in [ext componentsSeparatedByString:@" "]) { int r = 0, n = 0;
         if (sscanf(f.UTF8String, "%d:%d", &r, &n) == 2 && r >= 0 && r < 16 && n > 0) o->cb_ext[r] = (uint32_t)n;
         else if (sscanf(f.UTF8String, "s%d", &r) == 1 && r >= 0 && r < 32) o->sb_ro |= 1u << r; }
@@ -12334,7 +12465,7 @@ static id<MTLFunction> vin_fn(NvShader *vs) {   // the shadow-input entry point,
     os_unfair_lock_lock(&g_vin_lock);
     if (!vs->vfn_state) {
         vs->vfn_state = 2;
-        size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bv.metallib", g_msl_dir, (int)(kl > 2 ? kl - 2 : kl), vs->key];
+        size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bv.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
         NSString *name = vs->vinentry ?: vs->ventry;   // the reflection's name for it in this library (shader_load)
         NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
@@ -12353,7 +12484,7 @@ static os_unfair_lock g_pull_lock = OS_UNFAIR_LOCK_INIT;
 static void pull_load(NvShader *vs) {
     {
         vs->pfn_state = 2;
-        size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bp.metallib", g_msl_dir, (int)(kl > 2 ? kl - 2 : kl), vs->key];
+        size_t kl = strlen(vs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bp.metallib", msl_dir_at(vs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), vs->key];
         NSString *name = vs->pentry ?: vs->ventry;
         NSError *e = nil; id<MTLLibrary> lib = lib_from_file(path, &e); id<MTLFunction> f = fn_load(lib, name, &e);
         const char *why = !lib ? "no library" : !f ? "no entry point" : NULL;
@@ -12875,7 +13006,7 @@ static os_unfair_lock g_bx_lock = OS_UNFAIR_LOCK_INIT;
 static id<MTLLibrary> bx_lib(NvShader *fs, NSError **e) {
     os_unfair_lock_lock(&g_bx_lock);
     if (!fs->xlib_state) {
-        size_t kl = strlen(fs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bx.metallib", g_msl_dir, (int)(kl > 2 ? kl - 2 : kl), fs->key];
+        size_t kl = strlen(fs->key); NSString *path = [NSString stringWithFormat:@"%@/%.*s_bx.metallib", msl_dir_at(fs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), fs->key];
         fs->xlib = lib_from_file(path, e); fs->xlib_state = fs->xlib ? 1 : 2;
     }
     id<MTLLibrary> lib = fs->xlib; os_unfair_lock_unlock(&g_bx_lock);
@@ -15214,7 +15345,7 @@ static int msl_has(NSString *path) { romfs_img *m; return !access(path.fileSyste
 // 1 (and the file noted) when the library lacks <key><suffix>
 static int pre_lib_absent(NSString *key, NSString *suffix) {
     NSString *name = [key stringByAppendingString:suffix];
-    if (msl_has([g_msl_dir stringByAppendingPathComponent:name])) return 0;
+    if (msl_has([msl_dir_at(msl_lib_index(key)) stringByAppendingPathComponent:name])) return 0;
     g_pre_nolib++; os_unfair_lock_lock(&g_pre_fail_lock); if (!g_pre_nolib_file) g_pre_nolib_file = name; os_unfair_lock_unlock(&g_pre_fail_lock);
     return 1;
 }
@@ -15245,7 +15376,7 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     fc_set_mwa(cv, fc);
     MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; return sd;
 }
-static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", g_msl_dir, key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
+static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
 static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int zero) {
     NSDictionary *vj = pre_json(vk), *fj = pre_json(fk);
@@ -15260,9 +15391,9 @@ static MTL4RenderPipelineDescriptor *pre_desc(NSString *vk, NSString *fk, int ze
     NSDictionary *fr = fj[@"raster"]; if ([fr isKindOfClass:[NSDictionary class]] && [fr[@"primitive_id"] intValue]) return nil;   // reads the primitive ID: its pipelines are built whole (pso_build_ex), no base
     NSError *e = nil;
     if (pre_lib_absent(vk, pull ? @"_bp.metallib" : @"_b.metallib") || pre_lib_absent(fk, @"_b.metallib")) return nil;
-    id<MTLLibrary> vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", g_msl_dir, vk, pull ? @"_bp" : @"_b"], &e);
+    id<MTLLibrary> vl = lib_from_file([NSString stringWithFormat:@"%@/%@%@.metallib", msl_dir_at(msl_lib_index(vk)), vk, pull ? @"_bp" : @"_b"], &e);
     if (!vl) return nil;
-    id<MTLLibrary> fl = lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", g_msl_dir, fk], &e);
+    id<MTLLibrary> fl = lib_from_file([NSString stringWithFormat:@"%@/%@_b.metallib", msl_dir_at(msl_lib_index(fk)), fk], &e);
     MTL4FunctionDescriptor *vf = pre_fn(vl, ventry), *ff = fl ? pre_fn(fl, fentry) : nil;
     if (!vf || !ff) return nil;
     MTL4RenderPipelineDescriptor *m = [MTL4RenderPipelineDescriptor new];
@@ -15311,7 +15442,7 @@ static int pre_stamp_done(NSString *have, NSString *want) {
     if (![libs hasPrefix:head] || ![libs hasSuffix:@"\n"] || libs.length <= head.length + 1) return 0;
     NSString *name = [libs substringWithRange:NSMakeRange(head.length, libs.length - head.length - 1)];
     if ([name rangeOfCharacterFromSet:[NSCharacterSet characterSetWithCharactersInString:@"/\t\n"]].location != NSNotFound) return 0;
-    return !msl_has([g_msl_dir stringByAppendingPathComponent:name]);   // still absent: the same app, nothing more to build
+    return !msl_has([msl_dir_at(msl_lib_index(name)) stringByAppendingPathComponent:name]);   // still absent: the same app, nothing more to build
 }
 static NSString *pre_pair_key(NSString *vk, NSString *fk) { return [NSString stringWithFormat:@"%@\t%@", vk, fk]; }
 static void pre_parse_into(NSString *txt, NSMutableArray<NSArray<NSString *> *> *pairs, NSMutableSet<NSString *> *seen) {   // (vertex key, pixel key) per line, without empty lines, comments, # cover padding sections and repeated lines
@@ -20489,7 +20620,7 @@ static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const 
     for (NvBfFn *s in fs->bffn) if (!memcmp(&s->k, &k, sizeof k)) { id<MTLFunction> f = s->fn; os_unfair_lock_unlock(&g_bf_fn_lock); return f; }
     if (!fs->bflib_state) {   // loaded once (a failure too: not again for every draw)
         size_t kl = strlen(fs->key); NSError *e = nil;
-        NSString *path = [NSString stringWithFormat:@"%@/%.*s_bf.metallib", g_msl_dir, (int)(kl > 2 ? kl - 2 : kl), fs->key];
+        NSString *path = [NSString stringWithFormat:@"%@/%.*s_bf.metallib", msl_dir_at(fs->msl_lib), (int)(kl > 2 ? kl - 2 : kl), fs->key];
         fs->bflib = lib_from_file(path, &e); fs->bflib_state = fs->bflib ? 1 : 2;
         if (!fs->bflib) MLOG("[RED] failed to load the readable-tile version %s: %s", path.UTF8String, e.localizedDescription.UTF8String);
     }

@@ -378,6 +378,107 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("DM_NVN_PREFETCH=0 overrides borrow-mode default", 0, prefetch_on());
     unsetenv("DM_MSL_LIB_COPY"); unsetenv("DM_NVN_PREFETCH"); atomic_store(&g_lib_copy_mode, -1); atomic_store(&g_progpf_on, -1);
 
+    // Multi-program sibling NVN shader libraries (DM_PROGRAMS): primary keeps its own keys; sibling-only keys resolve from the sibling's
+    // folder or packed .img library, and sibling inputs.tsv / c1_full.tsv / cb_extent.tsv load lazily on first shader load without st_game false reds.
+    {
+        int own_idx = (int)(DM_GAME_PROGRAM_ID & 0xfff);
+        int sib1_idx = own_idx == 0 ? 1 : 0;
+        int sib2_idx = (own_idx == 2 || sib1_idx == 2) ? 3 : 2;
+        int vk_idx = sib2_idx + 1, dup_idx = sib2_idx + 2;
+        NSString *sib1 = [dir stringByAppendingPathComponent:@"sib1"];
+        NSString *sib1_lib = [sib1 stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s", DMSH_CHAIN]];
+        [NSFileManager.defaultManager createDirectoryAtPath:sib1_lib withIntermediateDirectories:YES attributes:nil error:nil];
+        put(sib1_lib, @"inputs.tsv", @"game\t010019D01D736000\ninputs\tbbbbbbbbbbbb\n");
+        NSString *s1head = [NSString stringWithFormat:@"# chain b-%s inputs bbbbbbbbbbbb", DMSH_CHAIN];
+        put(sib1, @"c1_full.tsv", [s1head stringByAppendingString:@"\ncccc000000000003\n"]);
+        put(sib1, @"cb_extent.tsv", [s1head stringByAppendingString:@"\ncccc000000000003\t1:128\n"]);
+        put(sib1, @"shader_map.tsv", @"package\tgroup\tstage\tkey\tnote\n"
+                                      "v0\tmain\tvertex\t00112233aabbccdd\tshared-with-primary\n"
+                                      "v0\trdb\tpixel\tcccc000000000003\tsibling-only\n");
+        put(sib1_lib, @"cccc000000000003_b.json", [NSString stringWithFormat:@"{\"chain\":\"%s\",\"entry\":\"main0\"}", DMSH_CHAIN]);
+
+        // Sibling 2: packed b-<chain>.img (no loose folder), verifying msl_data / msl_has / lazy tables on a sibling image
+        NSString *sib2 = [dir stringByAppendingPathComponent:@"sib2"];
+        [NSFileManager.defaultManager createDirectoryAtPath:sib2 withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *s2head = [NSString stringWithFormat:@"# chain b-%s inputs cccccccccccc", DMSH_CHAIN];
+        put(sib2, @"c1_full.tsv", [s2head stringByAppendingString:@"\ndddd000000000004\n"]);
+        put(sib2, @"cb_extent.tsv", [s2head stringByAppendingString:@"\ndddd000000000004\t2:256\n"]);
+        put(sib2, @"shader_map.tsv", @"package\tgroup\tstage\tkey\tnote\n"
+                                      "v0\trdb\tcompute\tdddd000000000004\tsibling-img#NDSR@0x10\n");
+        {
+            const char *in_txt = "game\t010019D01D736002\ninputs\tcccccccccccc\n";
+            char js_txt[128];
+            snprintf(js_txt, sizeof js_txt, "{\"chain\":\"%s\",\"entry\":\"main0\"}", DMSH_CHAIN);
+            size_t in_len = strlen(in_txt), js_len = strlen(js_txt);
+            const char *n0 = "dddd000000000004_b.json", *n1 = "inputs.tsv";   // sorted alphabetically as msl_image_find requires
+            size_t n0l = strlen(n0), n1l = strlen(n1);
+            uint64_t data_off = 32, js_off = data_off, in_off = js_off + js_len;
+            uint64_t idx_off = in_off + in_len, idx_sz = 3 * sizeof(img_ent) + n0l + n1l;
+            NSMutableData *buf = [NSMutableData dataWithLength:(NSUInteger)(idx_off + idx_sz)];
+            uint8_t *p = buf.mutableBytes;
+            uint64_t hd[3] = {idx_off, idx_sz, 3};
+            memcpy(p, "DMROMFS1", 8); memcpy(p + 8, hd, sizeof hd);
+            memcpy(p + js_off, js_txt, js_len); memcpy(p + in_off, in_txt, in_len);
+            img_ent e[3] = {
+                {1, 2, 0, 0, 0, 0},
+                {js_off, js_len, 0, (uint16_t)n0l, 1, 0},
+                {in_off, in_len, (uint32_t)n0l, (uint16_t)n1l, 1, 0},
+            };
+            memcpy(p + idx_off, e, sizeof e);
+            memcpy(p + idx_off + sizeof e, n0, n0l);
+            memcpy(p + idx_off + sizeof e + n0l, n1, n1l);
+            NSString *img_path = [sib2 stringByAppendingPathComponent:[NSString stringWithFormat:@"b-%s.img", DMSH_CHAIN]];
+            [buf writeToFile:img_path atomically:YES];
+        }
+
+        // Seed primary with 00112233aabbccdd so we verify primary ownership wins over sibling 1
+        g_shmap[@"00112233aabbccdd"] = @"vertex";
+        g_sib_libs = nil; g_shlib = nil;
+        NSString *ptsv = [dir stringByAppendingPathComponent:@"programs.tsv"];
+        put(dir, @"programs.tsv", [NSString stringWithFormat:
+            @"# multi-program test\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n"
+             "%d\tDM_MSL_DIR=%@\n"
+             "%d\tDM_MSL_DIR=%@\tDM_NVN_SHMAP=%@\n",
+            own_idx, dir, [dir stringByAppendingPathComponent:@"shader_map.tsv"],
+            sib1_idx, sib1, [sib1 stringByAppendingPathComponent:@"shader_map.tsv"],
+            sib2_idx, sib2, [sib2 stringByAppendingPathComponent:@"shader_map.tsv"],
+            vk_idx, sib1,
+            dup_idx, sib1, [sib1 stringByAppendingPathComponent:@"shader_map.tsv"]]);
+        setenv("DM_PROGRAMS", ptsv.UTF8String, 1);
+        dm_programs_each(shmap_add_sibling_cb, NULL);
+        unsetenv("DM_PROGRAMS");
+
+        EXPECT_EQ("exactly two distinct NVN sibling libraries registered", 2, (long long)g_sib_libs.count);
+        EXPECT_EQ("primary keeps ownership of shared key", 0, msl_lib_index(@"00112233aabbccdd_b"));
+        EXPECT_EQ("sibling 1 key merged into g_shmap", 1, [shader_stage(@"cccc000000000003") isEqualToString:@"pixel"]);
+        EXPECT_EQ("sibling 1 key maps to library 1", 1, msl_lib_index(@"cccc000000000003_b"));
+        EXPECT_EQ("sibling 2 key merged into g_shmap", 1, [shader_stage(@"dddd000000000004") isEqualToString:@"compute"]);
+        EXPECT_EQ("sibling 2 upscaler key recorded", 1, [g_up_keys containsObject:@"dddd000000000004"]);
+        EXPECT_EQ("sibling 2 key maps to library 2", 2, msl_lib_index(@"dddd000000000004_b"));
+        EXPECT_EQ("sibling 1 tables remain lazy until first load", 0, atomic_load(&g_sib_libs[0]->tables_loaded));
+        EXPECT_EQ("sibling 2 tables remain lazy until first load", 0, atomic_load(&g_sib_libs[1]->tables_loaded));
+
+        msl_sib_tables_load(g_sib_libs[0]);
+        EXPECT_EQ("sibling 1 c1_full loaded against its own stamp", 1, g_sib_libs[0]->c1_full_valid && [g_sib_libs[0]->c1_full containsObject:@"cccc000000000003"]);
+        EXPECT_EQ("sibling 1 cb_extent loaded against its own stamp", 1, [g_sib_libs[0]->cb_ext[@"cccc000000000003"] isEqualToString:@"1:128"]);
+        NSDictionary *j1 = pre_json(@"cccc000000000003");
+        EXPECT_EQ("pre_json reads sibling 1 folder reflection", 1, [j1[@"entry"] isEqualToString:@"main0"]);
+
+        msl_sib_tables_load(g_sib_libs[1]);
+        EXPECT_EQ("sibling 2 packed .img c1_full loaded against its own stamp", 1, g_sib_libs[1]->c1_full_valid && [g_sib_libs[1]->c1_full containsObject:@"dddd000000000004"]);
+        EXPECT_EQ("sibling 2 packed .img cb_extent loaded against its own stamp", 1, [g_sib_libs[1]->cb_ext[@"dddd000000000004"] isEqualToString:@"2:256"]);
+        NSDictionary *j2 = pre_json(@"dddd000000000004");
+        EXPECT_EQ("pre_json reads sibling 2 packed .img reflection", 1, [j2[@"entry"] isEqualToString:@"main0"]);
+        EXPECT_EQ("pre_lib_absent finds sibling 2 packed .img file", 0, pre_lib_absent(@"dddd000000000004", @"_b.json"));
+
+        msl_image_reset();
+        EXPECT_EQ("msl_image_reset closes sibling image slots", 1, atomic_load(&g_msl_slots[2].img) == NULL);
+        g_sib_libs = nil; g_shlib = nil;
+    }
+
     [NSFileManager.defaultManager removeItemAtPath:dir error:nil];
     printf("%d checks, %d failed\n", g_checks, g_failed);
     return g_failed != 0;

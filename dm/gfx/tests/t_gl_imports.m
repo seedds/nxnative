@@ -955,6 +955,7 @@ static void test_egl_client_api(void) {
     GLuint rb;
     h_glGenRenderbuffers(1, &rb);
     h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, &n); assert(n == GL_RGBA4);   // OpenGL ES's initial internal format
     rb_of(rb)->fmt = F_D32FS8;
     rb_of(rb)->w = 1;
     h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d55, &n); assert(n == 8);
@@ -1367,6 +1368,81 @@ static void test_fixed_function_caps(void) {
     assert(!S.blend && !F.atest);
     S.blend = blend;
     F.atest = atest;
+}
+
+// The blend, depth and stencil state reads back as it was set. FINAL FANTASY VII (#3499) queries it: a 0 for each would
+// restore blending as GL_ZERO / GL_ZERO, an invalid equation and depth function, and stencil operations that zero the buffer
+static void test_state_queries(void) {
+    dev_init();
+    const GLenum bsrc = S.bsrc, bdst = S.bdst, bsa = S.bsa, bda = S.bda, eqc = S.eqc, eqa = S.eqa, dfunc = S.dfunc;
+    const stface_t st[2] = {S.st[0], S.st[1]};
+    const GLuint bound_rb = S.rb;
+    GLint v[4];
+    static const struct { GLenum p; GLint initial; } initial[] = {
+        {0x80c9, 1}, {0x80c8, 0}, {0x80cb, 1}, {0x80ca, 0}, {0x0be1, 1}, {0x0be0, 0},   // BLEND_SRC_RGB / DST_RGB / SRC_ALPHA / DST_ALPHA, BLEND_SRC / DST
+        {0x8009, 0x8006}, {0x883d, 0x8006}, {0x0b74, 0x201},   // BLEND_EQUATION_RGB / ALPHA: FUNC_ADD; DEPTH_FUNC: LESS
+        {0x0b92, 0x207}, {0x8800, 0x207}, {0x0b97, 0}, {0x8ca3, 0}, {0x0b93, -1}, {0x8ca4, -1}, {0x0b98, -1}, {0x8ca5, -1},   // ALWAYS, ref 0, masks all ones
+        {0x0b94, 0x1e00}, {0x0b95, 0x1e00}, {0x0b96, 0x1e00}, {0x8801, 0x1e00}, {0x8802, 0x1e00}, {0x8803, 0x1e00},   // KEEP
+    };
+    for (size_t i = 0; i < sizeof initial / sizeof *initial; i++) {
+        v[0] = 12345; h_glGetIntegerv(initial[i].p, v);
+        if (v[0] != initial[i].initial) { fprintf(stderr, "glGetIntegerv(%#x) = %#x, want %#x\n", initial[i].p, v[0], initial[i].initial); assert(0); }
+    }
+    h_glBlendFuncSeparate(0x302, 0x303, 1, 0x304);   // SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, DST_ALPHA
+    h_glBlendEquationSeparate(0x800a, 0x8008);   // FUNC_SUBTRACT, MAX
+    h_glDepthFunc(0x203);   // LEQUAL
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 5, 0x0f);   // EQUAL
+    h_glStencilFuncSeparate(GL_BACK, 0x205, 7, 0xf0);    // NOTEQUAL
+    h_glStencilOpSeparate(GL_FRONT, 0x1e01, 0x1e02, 0x1e03);   // REPLACE, INCR, DECR
+    h_glStencilOpSeparate(GL_BACK, 0x150a, 0x8507, 0x8508);    // INVERT, INCR_WRAP, DECR_WRAP
+    h_glStencilMaskSeparate(GL_FRONT, 0x3c); h_glStencilMaskSeparate(GL_BACK, 0xc3);
+    static const GLenum names[] = {0x80c9, 0x80c8, 0x80cb, 0x80ca, 0x8009, 0x883d, 0x0b74,
+                                   0x0b92, 0x0b97, 0x0b93, 0x0b94, 0x0b95, 0x0b96, 0x0b98, 0x8800, 0x8ca3, 0x8ca4, 0x8801, 0x8802, 0x8803, 0x8ca5};
+    static const GLint want[] = {0x302, 0x303, 1, 0x304, 0x800a, 0x8008, 0x203,
+                                 0x202, 5, 0x0f, 0x1e01, 0x1e02, 0x1e03, 0x3c, 0x205, 7, 0xf0, 0x150a, 0x8507, 0x8508, 0xc3};
+    GLint got[sizeof names / sizeof *names];
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        h_glGetIntegerv(names[i], &got[i]);
+        if (got[i] != want[i]) { fprintf(stderr, "glGetIntegerv(%#x) = %#x, want %#x\n", names[i], got[i], want[i]); assert(0); }
+    }
+    h_glGetIntegerv(0x0be1, v); assert(v[0] == 0x302);   // BLEND_SRC
+    h_glGetIntegerv(0x0be0, v); assert(v[0] == 0x303);   // BLEND_DST
+    // A reference reads back clamped to the window's 8 stencil bits
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 300, 0x0f); h_glGetIntegerv(0x0b97, v); assert(v[0] == 255);
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, -3, 0x0f); h_glGetIntegerv(0x0b97, v); assert(v[0] == 0);
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 5, 0x0f);
+    uint8_t b = 0; h_glGetBooleanv(0x0b97, &b); assert(b == 1);   // STENCIL_REF through the integer queries
+    // A caller that saves the state, draws with its own, then restores what it read gets its state back
+    h_glBlendFunc(0, 0); h_glBlendEquation(0x8006); h_glDepthFunc(0x207);
+    h_glStencilFunc(0x207, 0, 0xff); h_glStencilOp(0x1e00, 0x1e00, 0x1e00); h_glStencilMask(0xff);
+    h_glBlendFuncSeparate((GLenum)got[0], (GLenum)got[1], (GLenum)got[2], (GLenum)got[3]);
+    h_glBlendEquationSeparate((GLenum)got[4], (GLenum)got[5]);
+    h_glDepthFunc((GLenum)got[6]);
+    h_glStencilFuncSeparate(GL_FRONT, (GLenum)got[7], got[8], (GLuint)got[9]);
+    h_glStencilOpSeparate(GL_FRONT, (GLenum)got[10], (GLenum)got[11], (GLenum)got[12]);
+    h_glStencilMaskSeparate(GL_FRONT, (GLuint)got[13]);
+    h_glStencilFuncSeparate(GL_BACK, (GLenum)got[14], got[15], (GLuint)got[16]);
+    h_glStencilOpSeparate(GL_BACK, (GLenum)got[17], (GLenum)got[18], (GLenum)got[19]);
+    h_glStencilMaskSeparate(GL_BACK, (GLuint)got[20]);
+    assert(S.bsrc == 0x302 && S.bdst == 0x303 && S.bsa == 1 && S.bda == 0x304 && S.eqc == 0x800a && S.eqa == 0x8008 && S.dfunc == 0x203);
+    assert(S.st[0].func == 0x202 && S.st[0].ref == 5 && S.st[0].mask == 0x0f && S.st[0].wmask == 0x3c);
+    assert(S.st[0].fail == 0x1e01 && S.st[0].zfail == 0x1e02 && S.st[0].pass == 0x1e03);
+    assert(S.st[1].func == 0x205 && S.st[1].ref == 7 && S.st[1].mask == 0xf0 && S.st[1].wmask == 0xc3);
+    assert(S.st[1].fail == 0x150a && S.st[1].zfail == 0x8507 && S.st[1].pass == 0x8508);
+    assert(h_glGetError() == GL_NO_ERROR);
+    // A renderbuffer reports the internal format its storage was given, GL_RGBA before any
+    GLuint rb; h_glGenRenderbuffers(1, &rb); h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 2, 2);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_DEPTH24_STENCIL8);
+    h_glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, 2, 2);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA8);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, 0x1234, 2, 2);   // a format the layer does not take keeps the storage it had
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA8);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, bound_rb); h_glDeleteRenderbuffers(1, &rb);
+    assert(h_glGetError() == GL_NO_ERROR);
+    S.bsrc = bsrc; S.bdst = bdst; S.bsa = bsa; S.bda = bda; S.eqc = eqc; S.eqa = eqa; S.dfunc = dfunc; S.st[0] = st[0]; S.st[1] = st[1];
+    puts("GL blend, depth and stencil state queries: OK");
 }
 
 static void test_active_attributes(void) {
@@ -3019,6 +3095,7 @@ int main(int argc, char **argv) {
     if (fixture) setenv("DM_MSL_DIR", fixture, 1);
     setenv("DM_GL_STUBS", stubs ? "1" : "0", 1);
     test_fixed_function_caps();
+    test_state_queries();
     test_rg_texture_uploads();
     test_sync_names();
     // The calls from the issue must bind without using a GL loader first.

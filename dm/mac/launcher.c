@@ -7,6 +7,8 @@
 // replaces a variable already set), as the iOS app reads Documents/env.txt and dm/env.txt. Then dm/mac/Launcher.swift (sharing dm/ios/Sources/LauncherSettings.swift's LauncherModel)
 // resolves the app's settings from Resources/dm/launcher.json: saved choices (launcher.<VAR> strings in the app's preferences domain, checked against launcher.json; DM_SAVED_CHOICES=0
 // ignores them) and, for any unset setting, launcher.json's tested default.
+// DM_KEYMAP and DM_PAD_MAP are saved choices too (launcher.DM_KEYMAP, launcher.DM_PAD_MAP) but have no launcher.json rows: saved_controls() checks them with the host's own
+// parser (dm/host/input_map.h input_map_valid) on every launch (with or without the window), ignores any value the host would not take whole, and follows DM_SAVED_CHOICES=0.
 // So the order is: the launch environment, the player's env.txt, the bundle's, saved choices, launcher.json's tested defaults, then the host's fallbacks (docs/frontends.md, Saved choices).
 // Before the host starts, dm_mac_launcher runs in this process and puts the resolved settings into the environment while keeping what the launch environment and env files set
 // (DM_ENV_LAUNCH_KEYS, DM_ENV_FILE_KEYS). DM_LAUNCHER=0 or --no-launcher (open <app> --args --no-launcher) starts the game without the window, applying the same resolved saved choices and
@@ -26,6 +28,7 @@
 #include <unistd.h>
 #include "account_users.h"
 #include "dm_lan_peers.h"
+#include "input_map.h"
 #include "romfs_image.h"
 #include "save_sync.h"
 #include "session_events.h"
@@ -96,6 +99,37 @@ static void env_file(const char *path) {   // KEY=VALUE lines, # starts a commen
         if (!getenv(k)) { setenv(k, eq + 1, 0); add_key(&g_file_keys, k); fprintf(stderr, "launcher: env %s=%s (%s)\n", k, eq + 1, path); }
     }
     fclose(f);
+}
+
+// Saved control remaps (launcher.DM_KEYMAP, launcher.DM_PAD_MAP): validated whole by the host's parser (input_map.h), applied after launch env and env.txt on both windowed and no-window launches.
+static void saved_control(CFStringRef domain, const char *env, int pad) {
+    CFStringRef key = CFStringCreateWithFormat(NULL, NULL, CFSTR("launcher.%s"), env);
+    if (!key) return;
+    CFPropertyListRef v = CFPreferencesCopyAppValue(key, domain); CFRelease(key);
+    if (!v) return;
+    char s[1024];
+    if (CFGetTypeID(v) != CFStringGetTypeID() || !CFStringGetCString(v, s, sizeof s, kCFStringEncodingUTF8))
+        fprintf(stderr, "launcher: saved choice for %s ignored: not a string of at most %zu bytes\n", env, sizeof s - 1);
+    else if (!input_map_valid(s, pad))
+        fprintf(stderr, "launcher: saved choice %s=%s ignored: the host does not take it\n", env, s);
+    else if (getenv(env))
+        fprintf(stderr, "launcher: saved choice %s=%s not used: %s=%s is set (environment or env.txt)\n", env, s, env, getenv(env));
+    else {
+        setenv(env, s, 0);
+        fprintf(stderr, "launcher: env %s=%s (saved choice)\n", env, s);
+    }
+    CFRelease(v);
+}
+
+static void saved_controls(void) {
+    CFBundleRef bundle = CFBundleGetMainBundle();
+    CFStringRef domain = bundle ? CFBundleGetIdentifier(bundle) : NULL;
+    if (!domain) return;
+    const char *off = getenv("DM_SAVED_CHOICES");
+    if (off && !strcmp(off, "0")) { fprintf(stderr, "launcher: saved controls ignored (DM_SAVED_CHOICES=0)\n"); return; }
+    CFPreferencesAppSynchronize(domain);
+    saved_control(domain, "DM_KEYMAP", 0);
+    saved_control(domain, "DM_PAD_MAP", 1);
 }
 
 // Local account (LauncherUsers.swift AccountUserRow, account.user in the app's preferences): selects DM_USER (1..8) for
@@ -234,6 +268,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--no-launcher")) window = 0;
     if (!window) fprintf(stderr, "launcher: no settings window (DM_LAUNCHER=0 or --no-launcher)\n");
     if (!dm_mac_launcher(window)) return 0;   // Quit: no game
+    saved_controls();
     int active_user = account_user();
     dm_prewarm_upload_schedule();
     cloud_saves_folder();

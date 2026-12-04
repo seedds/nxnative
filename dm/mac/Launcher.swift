@@ -790,6 +790,8 @@ public func dmMacRecordLaunchKeys() {
     var keys = settings.map(\.env).filter { getenv($0) != nil }
     if getenv("DM_LAN_PEERS") != nil && !keys.contains("DM_LAN_PEERS") { keys.append("DM_LAN_PEERS") }
     if getenv("DM_USER") != nil && !keys.contains("DM_USER") { keys.append("DM_USER") }
+    if getenv("DM_KEYMAP") != nil && !keys.contains("DM_KEYMAP") { keys.append("DM_KEYMAP") }
+    if getenv("DM_PAD_MAP") != nil && !keys.contains("DM_PAD_MAP") { keys.append("DM_PAD_MAP") }
     setenv("DM_ENV_LAUNCH_KEYS", keys.joined(separator: " "), 1)
 }
 

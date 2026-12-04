@@ -95,7 +95,7 @@ def min_os(host):   # the host's deployment target (LC_BUILD_VERSION minos): the
 
 def launcher_sources():   # units the launcher compiles, and the headers those units include from this tree. The reuse key takes this list, so a header cannot drop out of it while the link still uses the unit
     host = HERE.parent / 'host'
-    return [HERE / 'launcher.c', host / 'romfs_image.h', host / 'save_sync.c', host / 'save_sync.h', host / 'save_sync_apple.m',
+    return [HERE / 'launcher.c', host / 'romfs_image.h', host / 'input_map.h', host / 'dm_input.h', host / 'save_sync.c', host / 'save_sync.h', host / 'save_sync_apple.m',
             host / 'hle_account_users.c', host / 'account_users.h',
             host / 'session_events.c', host / 'session_events.h', host / 'lan_discovery.m', host / 'dm_lan_peers.h', host / 'net_socket.h']
 

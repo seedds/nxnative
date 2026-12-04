@@ -1,6 +1,6 @@
 # Beyond Good & Evil - 20th Anniversary Edition (`0100E0A01DD20000`)
 
-Switch update 1.0.1 (`v65536`) over the base NSP. Ubisoft's Jade engine uses NVN 55.15, Wwise and Bink movies. The profile loads `main` and Nintendo SDK 16.2.0. The ExeFS also carries GLSLC in `subsdk0`. The game config requests 30 FPS with present interval 2. [Game profile](game.tsv)
+Switch update 1.0.1 (`v65536`) over the base NSP. Ubisoft's Jade engine uses NVN 55.15, Wwise and Bink movies. The profile loads `main` and Nintendo SDK 16.2.0. The ExeFS also carries GLSLC in `subsdk0`. [Game profile](game.tsv)
 
 ## Shaders
 
@@ -12,9 +12,16 @@ On 2026-12-05, the development build reached the title menu, the opening cinemat
 
 The base version, later gameplay and iOS remain unverified. Final Mac and iOS packages were skipped.
 
+## Frame rate
+
+The packer stages Jade's native 60 FPS configuration in `Config/BGE.ini`. The stock Switch values are `RefreshRate_Switch=30` and `PresentationInterval_Switch=2`. The staged values are 60 and 1. Jade derives a frame budget in microseconds from the first value and sets its NVN present interval from the second. The host's display-interval override reached 60 FPS at startup while Jade still requested interval 2. With the staged settings, Jade itself requested interval 1. The rules apply by file and setting name, with known values checked, across builds with the same configuration. [INI defaults](ini_defaults.tsv)
+
+On Apple M6 with macOS 27.2.1, the staged image reached the playable lighthouse fight and recorded 600 game presents in 10 seconds at 1600×900. The stock build recorded 300 in 10 seconds in the same fight. In separate boot checks, the game clock advanced 9.97 seconds at 30 FPS and 10.05 seconds at 60 FPS over 10 seconds of wall time. The staged gameplay run logged no missing shaders, crashes, audio underruns or `[RED]` lines.
+
 ## Found on this game
 
 - [Jade BPAK shader archives](../../../docs/reference/shaders.md#jade-bpak-shader-archives) supply the NVN stages used by the renderer.
+- [Native frame-rate settings in a loose INI](../../../docs/reference/frame-rate.md#native-frame-rate-settings-in-a-loose-ini) select Jade's 60 FPS mode during packing.
 
 ## Running on the Mac
 

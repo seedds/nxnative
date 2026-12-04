@@ -132,6 +132,45 @@ class NativeDefaults(unittest.TestCase):
             self.assertFalse((root / 'RomFS.defaults.img').exists())
 
 
+class IniDefaults(unittest.TestCase):
+    title = 0x0100E0A01DD20000
+    path = 'Config/BGE.ini'
+    config = (b'# RefreshRate_Switch = 30\r\n'
+              b'RefreshRate_Switch = 30  # keep this comment\r\n'
+              b'PresentationInterval_Switch\t= 2\r\n'
+              b'RefreshRate_PC_Low=30\r\n')
+    expected = (b'# RefreshRate_Switch = 30\r\n'
+                b'RefreshRate_Switch = 60  # keep this comment\r\n'
+                b'PresentationInterval_Switch\t= 1\r\n'
+                b'RefreshRate_PC_Low=30\r\n')
+
+    def test_stage_named_values_and_reuse_image(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, self.path, self.config)
+            source = nsp.rfs.source(root)
+            staged = nsp.packed_romfs(REPO, root, self.title)
+            self.assertNotEqual(staged, source)
+            self.assertEqual((staged / self.path).read_bytes(), self.expected)
+            self.assertEqual((source / self.path).read_bytes(), self.config)
+            self.assertEqual((staged / 'other.bin').read_bytes(), b'other')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), staged)
+
+    def test_ambiguous_or_unknown_setting_keeps_both_original_values(self):
+        for config in (self.config + b'PresentationInterval_Switch=2\r\n',
+                       self.config.replace(b'= 2\r\n', b'= 3\r\n')):
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                make_image(root, self.path, config)
+                source = nsp.rfs.source(root)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(REPO, root, self.title), source)
+                self.assertIn('PresentationInterval_Switch', say.call_args.args[0])
+                self.assertEqual((source / self.path).read_bytes(), config)
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
 class KtDefaults(unittest.TestCase):
     title = 0x0100041018810000
     path = 'COMMON/SETTINGS/SETTINGS.CFG'

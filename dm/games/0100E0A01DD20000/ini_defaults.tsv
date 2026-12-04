@@ -1,0 +1,4 @@
+# Jade's loose configuration path, then setting, Switch value and native 60 FPS value.
+Config/BGE.ini
+RefreshRate_Switch	30	60
+PresentationInterval_Switch	2	1

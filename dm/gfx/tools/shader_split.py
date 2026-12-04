@@ -103,6 +103,9 @@ from shader_binary import (CS_MAGIC, CTL_MAGIC, GFX_MAGIC, NVN2_KEY_CTL, UE3_TAG
 GAME = _game.load()   # the current game profile (DM_GAME, required): source group rules and the table header note
 GROUPS, NOTE = GAME.pairs('shader_groups'), GAME.get('shader_note')
 KEY_SKIP = tuple(int(x, 0) for x in GAME.get('shader_key_skip', '0+0').split('+'))   # control bytes the keys hash as zeros (key_ctl); dm/games/game.py checks the form
+# The opposite target's archives are skipped only when the profile opts in (shader_skip_other_target on). Off by default: a game's data can name such an archive in full
+# (Tears of the Kingdom Switch 2 Edition's Preload/Resources_*.bstar.zs lists name .Nin_NX_NVN effect archives), which a look at the code's path builders does not show.
+SKIP_OTHER_TARGET = GAME.get('shader_skip_other_target', 'off') == 'on'
 # The sources are what the game files hold, with no profile switch: GLSLC outputs in main (glslc_shaders), the outputs the game compiles at run time when a capture is there (DM_GLSLC_CAPTURE,
 # hle_glslc.c), the shader code archives of Unreal paks once decoded on the Mac (uepak.py, DM_OODLE_JOB, hle_oodle.c); the NSP script decides from the files which of the last two to make
 
@@ -5454,7 +5457,9 @@ def sdk_arch(main_path):
 
 
 def target_arch(main_v):
-    """Unanimous target shader architecture across all versions' ExeFS/sdk modules, or None if unavailable or mixed."""
+    """Unanimous target shader architecture across all versions' ExeFS/sdk modules, or None if unavailable or mixed. None unless the profile opted in (SKIP_OTHER_TARGET):
+    with None, no archive is skipped (skip_opposite_target) and merge_keys keeps every program."""
+    if not SKIP_OTHER_TARGET: return None
     archs = {sdk_arch(m) for m in main_v}
     return next(iter(archs)) if len(archs) == 1 else None
 

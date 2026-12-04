@@ -1,9 +1,9 @@
 """Target GPU architecture filtering in shader_split.py: Switch 2 (Ounce / NVN2) vs Switch 1 (Maxwell / NVN1).
 
-Checks sdk_arch / target_arch detection from ExeFS/sdk, early skipping of opposite-target
-NintendoWare graphics archives without touching Phive physics files, and architecture
-filtering of merged shader records and pairs (including mixed-architecture assets such as
-Switch 2 Editions shipping Switch 1 Maxwell programs alongside NVN2 programs). Synthetic inputs only."""
+Checks sdk_arch / target_arch detection from ExeFS/sdk (the filtering runs only when the profile opts in with
+shader_skip_other_target on), early skipping of opposite-target NintendoWare graphics archives without touching
+Phive physics files, and architecture filtering of merged shader records and pairs (including mixed-architecture
+assets such as Switch 2 Editions shipping Switch 1 Maxwell programs alongside NVN2 programs). Synthetic inputs only."""
 import os
 from pathlib import Path
 import struct
@@ -70,20 +70,25 @@ class TargetArch(unittest.TestCase):
             (s2 / 'main').write_bytes(fake_nso(b'game'))
             (s2 / 'sdk').write_bytes(fake_nso(b'NintendoSDK_nnSdk-Generic_20_5_22 spec: Ounce\0'))
             self.assertEqual(ss.sdk_arch(str(s2 / 'main')), 'nvn2')
-            self.assertEqual(ss.target_arch([str(s2 / 'main')]), 'nvn2')
+            # Off by default: the profile opts in with shader_skip_other_target on, and without it target_arch is None, so nothing is skipped
+            self.assertIsNone(ss.target_arch([str(s2 / 'main')]))
+            saved, ss.SKIP_OTHER_TARGET = ss.SKIP_OTHER_TARGET, True
+            try:
+                self.assertEqual(ss.target_arch([str(s2 / 'main')]), 'nvn2')
 
-            s1 = root / 's1'; s1.mkdir()
-            (s1 / 'main').write_bytes(fake_nso(b'game'))
-            (s1 / 'sdk').write_bytes(fake_nso(b'NintendoSDK_nnSdk-20_5_22 spec: NX\0'))
-            self.assertEqual(ss.sdk_arch(str(s1 / 'main')), 'nvn1')
-            self.assertEqual(ss.target_arch([str(s1 / 'main')]), 'nvn1')
+                s1 = root / 's1'; s1.mkdir()
+                (s1 / 'main').write_bytes(fake_nso(b'game'))
+                (s1 / 'sdk').write_bytes(fake_nso(b'NintendoSDK_nnSdk-20_5_22 spec: NX\0'))
+                self.assertEqual(ss.sdk_arch(str(s1 / 'main')), 'nvn1')
+                self.assertEqual(ss.target_arch([str(s1 / 'main')]), 'nvn1')
 
-            # Mixed or missing sdk fails closed to None
-            self.assertIsNone(ss.target_arch([str(s1 / 'main'), str(s2 / 'main')]))
-            bare = root / 'bare'; bare.mkdir()
-            (bare / 'main').write_bytes(fake_nso(b'game'))
-            self.assertIsNone(ss.sdk_arch(str(bare / 'main')))
-            self.assertIsNone(ss.target_arch([str(bare / 'main')]))
+                # Mixed or missing sdk fails closed to None
+                self.assertIsNone(ss.target_arch([str(s1 / 'main'), str(s2 / 'main')]))
+                bare = root / 'bare'; bare.mkdir()
+                (bare / 'main').write_bytes(fake_nso(b'game'))
+                self.assertIsNone(ss.sdk_arch(str(bare / 'main')))
+                self.assertIsNone(ss.target_arch([str(bare / 'main')]))
+            finally: ss.SKIP_OTHER_TARGET = saved
 
     def test_skip_opposite_target_preserves_physics_and_switch1_layout(self):
         # Switch 2 (nvn2): skips Switch 1 graphics archives, keeps Switch 2 archives, untagged BNSH and all Phive physics

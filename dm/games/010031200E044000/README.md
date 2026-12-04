@@ -12,9 +12,15 @@ The [profile](game.tsv) registers Switch update 1.0.14 (`v917504`) over the base
 
 On 2026-12-04, the development build on an Apple M6 Mac mini running macOS 27.2.1 compiled all 27,071 shader stages with Xcode 27.2 (Metal 32023.922). The compiler lock in the checkout listed both Metal entries as `missing`, so the build used `--allow-other-metal`.
 
-The main menu held **30.0 fps** over 10 seconds. The Hogsport opening held **30.0 fps** over 12 seconds with the camera stationary at the welcome prompt. Both samples used stock game pacing, a 1280×720 Mac window and the Metal HUD. The game presented a 1920×1080 image. The opening rendered without shader or pipeline errors.
+At stock pacing, the main menu held **30.0 fps** over 10 seconds and the Hogsport welcome prompt held **30.0 fps** over 12 seconds with the camera stationary. Both samples used a 1280×720 Mac window and the Metal HUD. The game presented a 1920×1080 image. The opening rendered without shader or pipeline errors.
 
 The first boot paused for 37.1 seconds at frame 138 while Metal built the game's startup pipelines. The watchdog recorded a stall and the boot resumed on its own. With the same host and a populated local pipeline cache, the corresponding frame took 94 ms. Later hospitals, DLC gameplay and the iOS runtime remain untested. Final Mac app and iOS packaging were skipped.
+
+## Frame rate
+
+The profile defaults to **60 fps**. The shared Unity rewriter finds `Application.targetFrameRate` through its registered internal call, and the host applies that target to Unity and NVN presentation. The setting was found in both 1.0.0 and 1.0.14. Gameplay testing covers 1.0.14. A direct Mac host run with `DM_FPS_TARGET=0` restores the game's stock pacing. [Unity frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+On the same Mac, the rebuilt host logged Unity changing from 30 to 60 fps through the profile default. The display link measured **60.0 fps** over 6 seconds at the main menu and 12 seconds at the Hogsport welcome prompt. Another 12-second welcome sample averaged 57.9 fps and included a single 441 ms frame without new pipeline compilation. The camera tutorial rendered normally. There, Unity's elapsed time advanced within 0.4% of wall time at both targets, within sampling uncertainty. The fixed step stayed at 30 ms in both runs.
 
 ## Running on the Mac
 

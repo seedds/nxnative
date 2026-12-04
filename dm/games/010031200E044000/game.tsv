@@ -10,6 +10,9 @@ build	v917504	1.0.14	main=2e9e54a353a61742973f8afd06d6b20f	subsdk0=fbb0b46fb4fdb
 package	v917504
 shader_versions	v917504
 
+# The shared Unity frame limiter finds Application.targetFrameRate from its registered internal call.
+fps_target	60
+
 # subsdk0 is NintendoSDK_movie.
 modules	main subsdk0 sdk
 romfs_marker	Data/StreamingAssets/Videos~/LogoAndIntro/V_GameIntro_h264_English.mp4

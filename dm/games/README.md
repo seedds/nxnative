@@ -341,7 +341,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Sea of Stars](01008C0016544000/README.md) | `01008C0016544000` | 2.0.59001 | 16.2.0 | Unity 2021.3.25f1 IL2CPP | NVN | — |
 | [SEGA Genesis – Nintendo Switch Online](0100B3C014BDA000/README.md) | `0100B3C014BDA000` | 3.1.1 | 18.3.0 | Genesis emulator (Lua UI) | NVN | — |
 | [Sega Mega Drive Classics](0100F7300B24E000/README.md) | `0100F7300B24E000` | 1.0.2 | 4.5.0 | Unity 2017.4.4f1 IL2CPP | NVN | — |
-| [Shadowrun: Dragonfall - Director's Cut](01008310154C4000/README.md) | `01008310154C4000` | 1.3.0 (Mac opening verified) | 13.3.2 | Unity 2020.3.25f1 IL2CPP, FMOD | NVN | — |
+| [Shadowrun: Dragonfall - Director's Cut](01008310154C4000/README.md) | `01008310154C4000` | 1.3.0 (Mac opening verified) | 13.3.2 | Unity 2020.3.25f1 IL2CPP, FMOD | NVN | [60 fps target](01008310154C4000/README.md#frame-rate) |
 | [Shadowrun: Hong Kong - Extended Edition](0100C610154CA000/README.md) | `0100C610154CA000` | 1.3.0 (Mac opening verified) | 13.3.2 | Unity 2020.3.25f1 IL2CPP, FMOD | NVN | [60 fps target](0100C610154CA000/README.md#frame-rate) |
 | [Shadowrun Returns](0100371013B3E000/README.md) | `0100371013B3E000` | 1.3.0 | 13.3.2 | Unity 2020.3.25f1 IL2CPP, FMOD | NVN | [60 fps target](0100371013B3E000/README.md#frame-rate) |
 | [Shantae](0100430013120000/README.md) | `0100430013120000` | 1.0.1 | 10.4.1 | Limited Run Games' Carbon Engine | NVN / OpenGL | — |

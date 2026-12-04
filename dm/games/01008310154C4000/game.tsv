@@ -26,5 +26,7 @@ stdalloc_cap	0x40000000
 
 # The game selects near-zero depth. Use the same mode for prebuilt pipelines.
 depth_mode	zero
+# The shared Unity matcher finds the frame-rate settings through the internal-call table.
+fps_target	60
 shader_groups	/Data/=data
 shader_note	Shadowrun: Dragonfall - Director's Cut shaders

@@ -1,19 +1,34 @@
-// The controllers as the settings window sees them (Launcher.swift PadInputs: the Controller mapping sheet's press-to-bind and its controller test): every connected
-// controller read as the host reads it (pad_apple.h dm_pad_state), buttons ORed and each stick axis the most deflected. Linked beside launcher.c by pack_app.py
+// The controllers as the settings window sees them (Launcher.swift PadInputs: the Controller mapping sheet's device menu, press-to-bind and its controller test): the
+// connected controllers, every one or one kind, read as the host reads them (pad_apple.h dm_pad_state), buttons ORed and each stick axis the most deflected. Linked beside launcher.c by pack_app.py
 #import <GameController/GameController.h>
 #include <stdlib.h>
 #include "pad_apple.h"
-#include "pad_map.h"
+#include "input_map.h"
 
-void dm_launcher_pads(uint64_t *buttons, int32_t *axes) {
+// The connected controllers by kind (a controller map's key, input_map.h km_pad_key, of its name): key NULL or "" every one. dm_launcher_pad_name: the i-th connected
+// controller's name, NULL past the last
+static int lp_of(GCController *c, const char *key) {
+    char k[KM_PAD_NAME]; return c.extendedGamepad && (!key || !*key || !strcmp(km_pad_key(c.vendorName.UTF8String, k, sizeof k), key));
+}
+void dm_launcher_pads_of(const char *key, uint64_t *buttons, int32_t *axes) {
     *buttons = 0; for (int i = 0; i < 4; i++) axes[i] = 0;
     for (GCController *c in GCController.controllers) {
-        GCExtendedGamepad *g = c.extendedGamepad; if (!g) continue;
-        int32_t st[4]; *buttons |= dm_pad_state(g, st);
+        if (!lp_of(c, key)) continue;
+        int32_t st[4]; *buttons |= dm_pad_state(c.extendedGamepad, st);
         for (int i = 0; i < 4; i++) if (abs(st[i]) > abs(axes[i])) axes[i] = st[i];
     }
 }
-uint32_t dm_launcher_pad_sources(void) { uint64_t b; int32_t a[4]; dm_launcher_pads(&b, a); return pm_sources(b, a); }   // the pad sources held (pad_map.h), a stick past half
+// The window's Buttons by letter choice (Launcher.swift PadInputs.letters) before each read: the window puts its choices in the environment only at Play, so without it
+// a pad would be read by position here and by its letters in the game (dm_input.h dm_pad_letters), and a press-to-bind would take the other face button
+void dm_launcher_pad_letters(int on) {
+    if (on == dm_pad_letters()) return;
+    setenv("DM_PAD_LETTERS", on ? "1" : "0", 1); dm_pad_letters_reset();
+}
+uint32_t dm_launcher_pad_sources_of(const char *key) { uint64_t b; int32_t a[4]; dm_launcher_pads_of(key, &b, a); return pm_sources(b, a); }   // the pad sources held (pad_map.h), a stick past half
+const char *dm_launcher_pad_name(int i) {
+    for (GCController *c in GCController.controllers) if (c.extendedGamepad && !i--) return c.vendorName.UTF8String ?: "Controller";
+    return NULL;
+}
 
 // The controllers' motion for the controller test (ControllerTest.swift): each controller turned into an orientation as the host does (hle_hid.c motion_set_to,
 // motion_fusion.h), from GameController's GCMotion (motion_apple.h: its liveness check, its rest offset learned and taken off, Apple's axes as the default DM_MOTION_AXES) and

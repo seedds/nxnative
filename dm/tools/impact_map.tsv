@@ -215,12 +215,12 @@ dm/host/motion_pro_mac.h	hle:*SixAxisSensor*	Mac Switch Pro, DualShock 4 and 8Bi
 dm/host/switch2_proto.h	hle:*hid*	Switch 2 controller protocol: reports, sticks, buttons, motion maps
 dm/host/pad_switch2_apple.h	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
 dm/host/pad_switch2_apple.m	hle:*hid*	Switch 2 controllers over Bluetooth LE (off unless DM_SW2=1)
-dm/host/input_map.h	present:*	the Mac controller mapping: DM_KEYMAP and DM_PAD_MAP (keyboard_mac.h, front_mac.m; the launcher checks saved ones)
+dm/host/input_map.h	present:*	the Mac controller mapping: DM_KEYMAP and DM_PAD_MAP (keyboard_mac.h; the launcher checks saved ones)
 dm/host/keymap_mouse.h	present:*	mouse movement through the controller mapping (mouselook_mac.h, the settings window's test)
 dm/host/keymap_presets.h	present:*	the controller mapping's preset files (the settings window, the in-game panel)
-dm/host/keyboard_mac.h	present:*	the Mac keyboard as player 1's controller
+dm/host/keyboard_mac.h	present:*	the Mac keyboard as a controller
 dm/host/keymap_panel_mac.h	present:*	the Mac in-game Controller Mapping panel
-dm/host/pad_map.h	present:*	the controls' targets and each player's controller remap (hle_hid.c, input_map.h)
+dm/host/pad_map.h	present:*	the controls' targets and the controller remap (hle_hid.c, input_map.h)
 dm/host/mouselook_mac.h	hle:*SixAxisSensor*	the Mac mouse as a stick or the motion controls (dm_motion_set_switch)
 dm/host/front.h	present:*	the front end
 dm/ios/*	*:*	the iOS app

@@ -1,5 +1,5 @@
 // The Mac controls' parser (input_map.h) in #386's form and DM_PAD_MAP: default map, DM_KEYMAP's key codes, which keys can be bound, per-key state with
-// Shift+arrow compatibility, DM_PAD_MAP, and the launcher's silent check (input_map_valid). tests/t_keymap.c checks the controller mapping's full form.
+// Shift+arrow compatibility, DM_PAD_MAP (into a remap table), and the launcher's silent check (input_map_valid). tests/t_keymap.c checks the controller mapping's form.
 #include "../input_map.h"
 
 static int checks, fails;
@@ -82,7 +82,7 @@ int main(void) {
     km_key(&k, &st, 13, 1, 0); km_key(&k, &st, 1, 1, 0); int32_t lx, ly; km_sticks(&st, &lx, &ly, &rx, &ry);
     CHECK(lx == 0 && ly == 0, "opposite stick directions cancel");
 
-    // DM_PAD_MAP
+    // DM_PAD_MAP as a pad_map: the iOS front end's, and the Mac's Switch 2 paths (front_mac.m g_padmap)
     pad_map m; pad_map_default(&m);
     CHECK(pad_map_is_default(&m) && pad_map_apply(&m, DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE) == (DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE), "default: every button sends itself, rail and Shake bits pass through");
     CHECK(pad_map_apply(&m, DM_BTN_GL | DM_BTN_GR) == 0 && pad_map_apply(&m, DM_BTN_A | DM_BTN_GL | DM_BTN_RSL) == (DM_BTN_A | DM_BTN_RSL), "default: unassigned GL and GR send nothing");
@@ -104,6 +104,29 @@ int main(void) {
     CHECK(pad_map_parse(&m, "A=LUp,LUp=A,Shake=B,SL=A,A=SR,A=GL,GL=GR,GR=GL,GL=LUp,Y=X") == 9 && m.to[3] == 2 && m.to[0] == 0 && m.to[IM_PAD_GL] == -1 && m.to[IM_PAD_GR] == -1, "sticks, rail buttons, Shake, and GL/GR targets are rejected in pad map; Y=X applies");
     CHECK(km_parse(&k, "GL=40,GR=38,GL=none", NULL, 0) == 3 && key_of(&k, 40) == KM_B && key_of(&k, 38) == KM_A, "GL and GR are rejected in DM_KEYMAP (no targets; K and J keep B and A)");
 
+    // DM_PAD_MAP: into a remap table (the host's map 0, every controller's without a map of its own), applied as the controller maps are (pm_apply)
+    uint8_t to[PM_N]; pm_identity(to); int32_t ax[4] = {0};
+    #define PM_BTN(x) (pb = (x), pm_apply(to, &pb, ax), pb)
+    uint64_t pb;
+    CHECK(PM_BTN(DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE) == (DM_BTN_A | DM_BTN_ZR | DM_BTN_RSL | DM_BTN_SHAKE), "default: every button sends itself, rail and Shake bits pass through");
+    CHECK(pm_parse(to, "A=B,B=A,X=Y,Y=X") == 0 && !pm_is_identity(to), "four-face-button swap parses");
+    CHECK(PM_BTN(DM_BTN_A) == DM_BTN_B && PM_BTN(DM_BTN_B) == DM_BTN_A && PM_BTN(DM_BTN_X) == DM_BTN_Y && PM_BTN(DM_BTN_Y) == DM_BTN_X, "A/B and X/Y swap cleanly");
+    CHECK(PM_BTN(DM_BTN_A | DM_BTN_B | DM_BTN_DOWN) == (DM_BTN_A | DM_BTN_B | DM_BTN_DOWN), "combined buttons and unnamed buttons preserve expected bits");
+    CHECK(pm_parse(to, "ZL=L,minus=none") == 0, "two buttons on one and none parse");
+    CHECK(PM_BTN(DM_BTN_ZL) == DM_BTN_L && PM_BTN(DM_BTN_L | DM_BTN_ZL) == DM_BTN_L && PM_BTN(DM_BTN_MINUS) == 0, "ZL sends L, Minus sends nothing");
+    pm_identity(to);
+    CHECK(pm_parse(to, "A=LUp,LUp=A,Shake=B,SL=A,A=SR,Y=X") == 5 && to[3] == 2 && to[0] == 0, "sticks, rail buttons and Shake are rejected in pad map; Y=X applies");
+    pm_identity(to);
+    CHECK(PM_BTN(DM_BTN_GL | DM_BTN_GR | DM_BTN_A) == DM_BTN_A, "the remap table: unassigned GL and GR send nothing, even with no remap");
+    CHECK(pm_parse(to, "GL=ZL,gr=A,A=B") == 0 && to[PM_GL] == KM_ZL && to[PM_GR] == KM_A, "GL and GR into the remap table");
+    CHECK(PM_BTN(DM_BTN_GL) == DM_BTN_ZL && PM_BTN(DM_BTN_GR) == DM_BTN_A && PM_BTN(DM_BTN_A | DM_BTN_GR) == (DM_BTN_B | DM_BTN_A), "GL and GR press their buttons, without chaining through A=B");
+    { pad_map pm; pm_pad_map(to, &pm); CHECK(pm.to[IM_PAD_GL] == KM_ZL && pm.to[IM_PAD_GR] == KM_A && pm.to[0] == KM_B, "map 0 as a pad_map for the Switch 2 paths: the same buttons, GL and GR"); }
+    { uint32_t src = pm_sources(DM_BTN_GL | DM_BTN_A, ax); CHECK(src == ((1u << PM_GL) | 1u), "GL is a pad source to press-to-bind"); }
+    CHECK(pm_parse(to, "A=GL,GL=LUp") == 2, "GL and GR are no targets, and take no stick");
+    { keymap pk; km_default(&pk); char o[KM_FORMAT_MAX]; pm_parse(pk.pads[0], "A=B");
+      CHECK(km_pad_find(&pk, "Pro Controller") == 0 && pk.pads[0][0] == KM_B && km_format(&pk, o, sizeof o) == 0, "in map 0: a controller without its own plays by it; not saved as part of DM_KEYMAP"); }
+    #undef PM_BTN
+
     // input_map_valid (strict whole-value launcher check)
     CHECK(input_map_valid("A=40,B=38", 0) && input_map_valid("RUp=126,Up=none,SL=33,SR=30,Shake=49", 0) && input_map_valid("a=49,", 0), "keymap: valid swaps, sticks, SL/SR, none, trailing comma");
     CHECK(input_map_valid("A=0,B=53,X=64,Y=127", 0), "keymap: boundary codes valid");
@@ -114,7 +137,7 @@ int main(void) {
     CHECK(!input_map_valid("A=LUp", 1) && !input_map_valid("Shake=B", 1) && !input_map_valid("SL=A", 1) && !input_map_valid("A=SR", 1) && !input_map_valid("A=Q", 1) && !input_map_valid("A=40", 1), "pad map: sticks, rail buttons, Shake, unknown names and key codes invalid");
     CHECK(!input_map_valid("A=GL", 1) && !input_map_valid("A=GR", 1) && !input_map_valid("GL=GR", 1) && !input_map_valid("GR=GL", 1) && !input_map_valid("GL=40", 1) && !input_map_valid("GL=LUp", 1), "pad map: GL/GR invalid as targets or with non-button values");
     CHECK(input_map_valid("A=B", 0) && !input_map_valid("A=40", 1) && !input_map_valid("A=40,B=38", 1), "DM_KEYMAP's A=B is A on the B key; DM_PAD_MAP takes no key codes");
-    CHECK(input_map_valid("A=space RUP=shift+up DUP=1 P2.A=pad:b MOUSERSTICKSPEED=2", 0) && input_map_valid("RUP=mouse:up,up", 0), "the controller mapping's full form");
+    CHECK(input_map_valid("A=space RUP=shift+up DUP=1 pro-controller.A=pad:b MOUSERSTICKSPEED=2", 0) && input_map_valid("RUP=mouse:up,up", 0), "the controller mapping's full form");
     CHECK(!input_map_valid("", 0) && !input_map_valid("", 1) && !input_map_valid(NULL, 0) && !input_map_valid(NULL, 1), "empty and NULL invalid");
     CHECK(!input_map_valid(",", 0) && !input_map_valid("A=40,,B=38", 0) && !input_map_valid(",A=40", 0), "empty entries invalid");
 

@@ -1,7 +1,8 @@
 // The controller mapping's targets (what an input presses on a Switch controller: the buttons, the sticks' directions, the shake and the motion sensor's turns) and the
 // controller remap: what each input of a player's controller presses, applied by hle_hid.c (dm_pad_map_set) after the front end's default mapping (face buttons by position,
 // a Nintendo pad by its labels: pad_apple.h). A controller's input is named for what the default mapping makes of it: pad source s is NpadButton bit s (0..15: B is the bottom
-// face button on any pad) for s < PM_BUTTONS, then the sticks' directions (each stick left, up, right, down). The remap's table to[source] is a target (KM_*) or KM_NONE.
+// face button on any pad) for s < PM_BUTTONS, then the sticks' directions (each stick left, up, right, down), then the Switch 2 GL and GR back buttons (DM_BTN_GL / DM_BTN_GR,
+// which no game sees: unassigned by default, a target only through the remap). The remap's table to[source] is a target (KM_*) or KM_NONE.
 // A source bound to a button presses it; a stick direction bound to a stick direction deflects it as far (one stick may take the other's, or turn round); a button bound to a
 // stick direction deflects it fully; a stick direction bound to a button presses it past half (PM_HALF). Opposite directions of one stick subtract, each the most deflected of
 // its sources. The motion turns (KM_TLEFT..) take mouse movement only, so no table holds them. The Joy-Con rail buttons (bits 24..27) and the shake (DM_BTN_SHAKE) pass
@@ -19,7 +20,10 @@ enum {   // targets: 0..15 are the NpadButton bits (dm_input.h DM_BTN_*), then t
 #define KM_NONE 0xff
 #define PM_BUTTONS 16                 // pad sources 0..15: the buttons, which are their own targets' bits
 #define PM_STICKS 8                   // then the sticks' directions, in KM_LLEFT..KM_RDOWN's order
-#define PM_N (PM_BUTTONS + PM_STICKS)
+#define PM_GL (PM_BUTTONS + PM_STICKS)   // then GL and GR
+#define PM_GR (PM_GL + 1)
+#define PM_N (PM_GR + 1)
+#define PM_BACK ((1ull << 61) | (1ull << 62))   // dm_input.h DM_BTN_GL, DM_BTN_GR: never the game's
 #define PM_MAX 32767                  // a stick fully over
 #define PM_HALF 0x4000                // a stick direction past half: a button it is bound to is pressed (as hle_hid.c reads a stick as a button)
 #define PM_SHAKE (1ull << 63)         // dm_input.h DM_BTN_SHAKE
@@ -29,7 +33,7 @@ static inline int km_is_stick(int t) { return t >= KM_LLEFT && t <= KM_RDOWN; }
 static inline int km_is_motion(int t) { return t >= KM_TLEFT && t <= KM_TDOWN; }
 // What a pressed target sets in a controller's state: a button's NpadButton bit, SL / SR's DM_BTN_RSL / DM_BTN_RSR (bits 26 / 27), the shake's PM_SHAKE; 0 for a stick or a motion turn
 static inline uint64_t km_press_bits(int t) { return km_is_button(t) ? 1ull << t : t == KM_SL ? 1ull << 26 : t == KM_SR ? 1ull << 27 : t == KM_SHAKE ? PM_SHAKE : 0; }
-static inline int km_pad_default(int s) { return s < PM_BUTTONS ? s : KM_LLEFT + s - PM_BUTTONS; }   // a controller input's default target: itself
+static inline int km_pad_default(int s) { return s < PM_BUTTONS ? s : s < PM_GL ? KM_LLEFT + s - PM_BUTTONS : KM_NONE; }   // a controller input's default target: itself (GL, GR: none)
 static inline void pm_identity(uint8_t to[PM_N]) { for (int s = 0; s < PM_N; s++) to[s] = (uint8_t)km_pad_default(s); }
 static inline int pm_is_identity(const uint8_t to[PM_N]) { for (int s = 0; s < PM_N; s++) if (to[s] != km_pad_default(s)) return 0; return 1; }
 // The sticks (lx, ly, rx, ry; y up) as their eight directions' deflections (0..PM_MAX), in pad source order
@@ -41,13 +45,13 @@ static inline void pm_directions(const int32_t ax[4], int32_t dir[PM_STICKS]) {
 }
 // A controller's state through the remap: buttons (DM_BTN_* bits) and sticks (lx, ly, rx, ry), in place
 static inline void pm_apply(const uint8_t to[PM_N], uint64_t *buttons, int32_t ax[4]) {
-    if (pm_is_identity(to)) return;
+    if (pm_is_identity(to)) { *buttons &= ~PM_BACK; return; }
     int32_t in[PM_STICKS], dir[PM_STICKS] = {0}; pm_directions(ax, in);
-    uint64_t b = *buttons, out = b & ~((1ull << PM_BUTTONS) - 1);   // the rail buttons and the shake pass
+    uint64_t b = *buttons, out = b & ~(((1ull << PM_BUTTONS) - 1) | PM_BACK);   // the rail buttons and the shake pass
     for (int s = 0; s < PM_N; s++) {
-        int t = to[s]; int32_t v = s < PM_BUTTONS ? (b >> s & 1 ? PM_MAX : 0) : in[s - PM_BUTTONS];
+        int t = to[s]; int32_t v = s < PM_BUTTONS ? (b >> s & 1 ? PM_MAX : 0) : s < PM_GL ? in[s - PM_BUTTONS] : (b >> (61 + s - PM_GL) & 1 ? PM_MAX : 0);
         if (!v || t == KM_NONE) continue;
-        int pressed = s < PM_BUTTONS || v > PM_HALF;
+        int pressed = s < PM_BUTTONS || s >= PM_GL || v > PM_HALF;
         if (km_press_bits(t)) { if (pressed) out |= km_press_bits(t); }
         else if (km_is_stick(t)) { int d = t - KM_LLEFT; if (v > dir[d]) dir[d] = v > PM_MAX ? PM_MAX : v; }
     }
@@ -59,5 +63,7 @@ static inline uint32_t pm_sources(uint64_t buttons, const int32_t ax[4]) {
     int32_t dir[PM_STICKS]; pm_directions(ax, dir);
     uint32_t s = (uint32_t)(buttons & ((1u << PM_BUTTONS) - 1));
     for (int d = 0; d < PM_STICKS; d++) if (dir[d] > PM_HALF) s |= 1u << (PM_BUTTONS + d);
+    if (buttons & (1ull << 61)) s |= 1u << PM_GL;
+    if (buttons & (1ull << 62)) s |= 1u << PM_GR;
     return s;
 }

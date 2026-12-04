@@ -1,10 +1,8 @@
 // The controller test of the Mac settings window's Controller mapping sheet (Launcher.swift KeyMapSheet's Test…): a drawing of a Switch 2 Pro Controller's layout (our own
-// vector drawing: shoulders, two sticks, the D-pad, A B X Y, + and −) that shows what the game would get from one player (the tab open), through that player's mapping: a
-// button lit while its Switch input is pressed, each stick's dot where the stick is pushed, the shake and the motion turns as chips below. Player 1 gets the keyboard, the
-// mouse and the controllers together, as the game merges them (hle_hid.c: buttons ORed, each stick axis the further over); players 2 to 8 the controllers only. The
-// keyboard: the keys held (a chord as the game resolves it, input_map.h km_resolve), the mouse's buttons clicked on the window and its movement over the drawing (its speed as a
-// stick's deflection, at the output's sensitivity, as mouselook_mac.h measures it). The controllers: every connected controller (GameController, read as the host's default
-// mapping reads it: PadInputs) through that player's remap (pad_map.h pm_apply), since no controller is a player before the game starts. Mouse movement goes through the game's own mouse look (input_map.h
+// vector drawing: shoulders, two sticks, the D-pad, A B X Y, + and −) that shows what the game would get from the device shown (MapDevice), through its mapping: a
+// button lit while its Switch input is pressed, each stick's dot where the stick is pushed, the shake and the motion turns as chips below. The keyboard and mouse: the keys held (a chord as the game resolves it, input_map.h km_resolve), the mouse's buttons clicked on the window and its movement over the drawing (its speed as a
+// stick's deflection, at the output's sensitivity, as mouselook_mac.h measures it). A controller: the connected controllers of that kind
+// (GameController, read as the host's default mapping reads it: PadInputs), through the controller map they play by (pad_map.h pm_apply). Mouse movement goes through the game's own mouse look (input_map.h
 // km_mouse_step, ticked at the game's 120 Hz), so what the drawing shows is what the game gets. The motion controls are analog: the turn and the tilt they hold, as two dials, from the mouse bound to them or from a controller's own motion sensor (pad_bridge.m: turned into an
 // orientation as the host does; the one that moved last shows).
 // Keys pressed while the test is open reach nothing else (Return is not Done).
@@ -24,13 +22,13 @@ struct SwitchInput: Equatable {
 /// The sheet: the drawing, the shake and the motion dials, what to do, and Done
 struct ControllerTestSheet: View {
     let map: KeyMap
-    let player: Int
+    let device: MapDevice
     @Environment(\.dismiss) private var dismiss
     @StateObject private var input = ControllerTestInput()
 
     var body: some View {
         VStack(spacing: 14) {
-            Text(player == 0 ? "Player 1 · Keyboard, mouse & controllers" : "Player \(player + 1) · Controllers").font(.headline)
+            Text(device.name).font(.headline)
             VStack(spacing: 14) {   // on a card of the settings window's box colour and corners (Box in LauncherRow.swift)
                 ControllerDrawing(state: input.state)
                     .frame(width: 440, height: 440 / ControllerDrawing.aspect)
@@ -47,15 +45,15 @@ struct ControllerTestSheet: View {
             }
             .padding(16).frame(maxWidth: .infinity)
             .background(Surface.box, in: RoundedRectangle(cornerRadius: 14, style: .continuous))
-            Text(player == 0 ? "Press keys or click, move the mouse over the controller for the inputs bound to its movement, or use any connected controller. What lights up is what the game gets, through Player 1's mapping."
-                             : "Press buttons and push the sticks on any connected controller. What lights up is what the game gets, through Player \(player + 1)'s mapping.")
+            Text(device.key == nil ? "Press keys or click, and move the mouse over the controller for the inputs bound to its movement. What lights up is what the game gets."
+                 : "Press buttons and push the sticks on the \(device.name). What lights up is what the game gets from it.")
                 .font(.footnote).foregroundStyle(.secondary).multilineTextAlignment(.center).fixedSize(horizontal: false, vertical: true)
             HStack { Spacer(); Button("Done") { dismiss() }.keyboardShortcut(.defaultAction) }
         }
         .padding(20)
         .frame(width: 580)
         .background(Surface.ground)
-        .onAppear { input.start(map: map, player: player) }
+        .onAppear { input.start(map: map, device: device) }
         .onDisappear { input.stop() }
     }
 }
@@ -87,34 +85,30 @@ struct MotionDial: View {
 /// as the game reads the mouse. The pieces a check can drive without a keyboard, a mouse or a controller: key, move, padState and step
 final class ControllerTestInput: ObservableObject {
     @Published var state = SwitchInput()
-    private(set) var map = KeyMap(), player = 0   // player 0 also has the keyboard and the mouse
-    private var keys = Set<Int>(), mods = 0                 // the keys (and mouse buttons, 128 on) held; Shift 1, Control 2, Option 4
+    private(set) var map = KeyMap(), device = MapDevice.keyboard
+    private var keys = KeyMap.keyState()                    // the keys and mouse buttons held, as the game holds them (input_map.h km_state)
     private var dx = 0.0, dy = 0.0, last: CGPoint?          // the pointer's movement over the drawing since the last tick (y down), and where it was
     private var mouse = KeyMap.mouseState(), lastTick = 0.0
     var padState: ((UInt64, [Int32]))? = nil                // a check's stand-in for the controllers
     var padMotion: PadMotion?, padMotionStub = false        // and for their motion (with padMotionStub set)
-    private var mouseIdle = 1e9                             // seconds since the mouse last moved over the drawing
     private var timer: Timer?, monitor: Any?
 
-    func configure(map: KeyMap, player: Int) { self.map = map; self.player = player; mouse = KeyMap.mouseState() }
-    func start(map: KeyMap, player: Int) {
-        configure(map: map, player: player)
+    func configure(map: KeyMap, device: MapDevice) { self.map = map; self.device = device; mouse = KeyMap.mouseState(); keys = KeyMap.keyState() }
+    func start(map: KeyMap, device: MapDevice) {
+        configure(map: map, device: device)
         monitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .keyUp, .flagsChanged, .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .otherMouseDown, .otherMouseUp]) { [weak self] e in
             guard let self else { return e }
             switch e.type {
-            case .flagsChanged:
-                let f = e.modifierFlags
-                self.mods = (f.contains(.shift) ? 1 : 0) | (f.contains(.control) ? 2 : 0) | (f.contains(.option) ? 4 : 0)
-                let bits: [Int: UInt] = [56: 0x2, 60: 0x4, 59: 0x1, 62: 0x2000, 58: 0x20, 61: 0x40]   // that very modifier key, left or right (keyboard_mac.h kb_modifier_down)
-                if let bit = bits[Int(e.keyCode)] { self.key(Int(e.keyCode), down: f.rawValue & bit != 0) }
+            case .flagsChanged:   // Shift, Control or Option: a key of the map when bound, and a chord's modifier (keyboard_mac.h kb_start)
+                if let bit = KeyMap.modifierBits[Int(e.keyCode)] { self.key(Int(e.keyCode), down: e.modifierFlags.rawValue & bit != 0) }
                 return e
             case .keyDown, .keyUp:
                 if e.modifierFlags.contains(.command) { return e }   // ⌘ shortcuts stay the menus'
-                self.key(Int(e.keyCode), down: e.type == .keyDown)
+                self.key(Int(e.keyCode), down: e.type == .keyDown, mods: KeyMap.mods(e.modifierFlags))
                 return nil   // nothing else gets the key: Return is no Done, Esc no close
             default:
-                guard self.player == 0, let k = KeyMap.mouseKey(Int(e.buttonNumber)) else { return e }
-                self.key(k, down: e.type == .leftMouseDown || e.type == .rightMouseDown || e.type == .otherMouseDown)
+                guard self.device.key == nil, let k = KeyMap.mouseKey(Int(e.buttonNumber)) else { return e }
+                self.key(k, down: e.type == .leftMouseDown || e.type == .rightMouseDown || e.type == .otherMouseDown, mods: KeyMap.mods(e.modifierFlags))
                 return e
             }
         }
@@ -131,7 +125,7 @@ final class ControllerTestInput: ObservableObject {
         PadInputs.motionStop()
     }
 
-    func key(_ code: Int, down: Bool, mods: Int? = nil) { if let m = mods { self.mods = m }; if down { keys.insert(code) } else { keys.remove(code) } }
+    func key(_ code: Int, down: Bool, mods: Int = 0) { map.key(&keys, code, down: down, mods: mods) }   // as the game's kb_on_key: a chord resolved as the key goes down
     func move(dx: Double, dy: Double) { self.dx += dx; self.dy += dy }
     /// The pointer over the drawing (nil: it left): its movement since the last report
     func hover(_ p: CGPoint?) {
@@ -142,24 +136,17 @@ final class ControllerTestInput: ObservableObject {
     /// A tick: what the game would get now
     func step(dt: Double) {
         var s = SwitchInput()
-        if player == 0 {   // the keyboard and the mouse
-            var held = [Int](repeating: 0, count: KeyMap.targetCount)
-            for k in keys { if let t = map.target(key: k, mods: (56...62).contains(k) ? 0 : mods), t < held.count { held[t] += 1 } }   // a key as the game resolves it (a chord with a modifier held)
-            for t in held.indices where held[t] > 0 { s.buttons |= KeyMap.pressBits(t) }   // buttons, SL / SR, the shake (input_map.h km_buttons)
-            func dir(_ t: Int) -> Int32 { held[t] > 0 ? 32767 : 0 }   // 17.. the sticks' left, up, right, down
-            s.sticks = [dir(19) - dir(17), dir(18) - dir(20), dir(23) - dir(21), dir(22) - dir(24)]
-            mouseIdle = dx != 0 || dy != 0 ? 0 : mouseIdle + dt
+        if device.key == nil {   // the keyboard and the mouse
+            (s.buttons, s.sticks) = KeyMap.held(keys)   // the buttons, SL / SR, the shake and the sticks the keys hold (input_map.h km_buttons, km_sticks)
             let m = map.mouseStep(&mouse, dx: dx, dy: dy, dt: dt); dx = 0; dy = 0   // the game's mouse look (input_map.h km_mouse_step)
             s.buttons |= m.press
             for i in 0..<4 where abs(m.sticks[i]) > abs(s.sticks[i]) { s.sticks[i] = m.sticks[i] }   // the further over wins, as input_map.h km_sticks
             if let mo = m.motion { s.motion = true; s.tilt = mo.tilt; s.yaw = mo.yaw }
+        } else if let key = device.key {   // the controllers shown, through the map they play by
+            let (b, a) = padState ?? PadInputs.state(of: key)
+            (s.buttons, s.sticks) = map.remap(pad: map.padFind(key), b, a)
+            if let pm = padMotionStub ? padMotion : PadInputs.motion() { s.motion = true; s.tilt = pm.tilt; s.yaw = pm.yaw }   // a controller's motion on the dials
         }
-        let (b, a) = padState ?? PadInputs.state()   // the controllers, through the player's remap, merged in as hle_hid.c merges player 1's sources
-        let (rb, ra) = map.remap(player: player, b, a)
-        s.buttons |= rb
-        for i in 0..<4 where abs(ra[i]) > abs(s.sticks[i]) { s.sticks[i] = ra[i] }
-        // a controller's motion on the dials, when it turned more recently than the mouse moved (player 1's mouse can be bound to the motion controls)
-        if let pm = padMotionStub ? padMotion : PadInputs.motion(), !s.motion || pm.idle < mouseIdle { s.motion = true; s.tilt = pm.tilt; s.yaw = pm.yaw }
         if s != state { state = s }
     }
 }

@@ -28,7 +28,7 @@ import SwiftUI
 
         // the mouse on the right stick (sensitivity 2: 300 points/s full over): a steady 150 points/s right holds it about 59% right, as the game's mouse look puts it
         var map = KeyMap(); map.useMouse(0)
-        input.configure(map: map, player: 0)
+        input.configure(map: map, device: .keyboard)
         run(60, dx: 150)
         let want: Int32 = 19333
         check(abs(input.state.sticks[2] - want) < 200 && input.state.sticks[3] == 0 && input.state.sticks[0] == 0, "150 points/s right: the right stick about 59% right (\(input.state.sticks))")
@@ -42,11 +42,11 @@ import SwiftUI
         input.hover(CGPoint(x: 100, y: 100)); for i in 1...60 { input.hover(CGPoint(x: 100 + Double(i) * 150 * dt, y: 100)); input.step(dt: dt) }
         check(abs(input.state.sticks[2] - want) < 200, "hover positions: the same stick (\(input.state.sticks[2]))")
         input.hover(nil); run(15)
-        map.invert(0, true); input.configure(map: map, player: 0)
+        map.invert(0, true); input.configure(map: map, device: .keyboard)
         run(60, dy: -150); check(abs(input.state.sticks[3] + want) < 200, "Invert Y axis: up is the stick down (\(input.state.sticks[3]))")
 
         // keys: J is A, Shift + ↑ the right stick up (not the D-pad), a key held with the mouse the further over
-        map = KeyMap(); input.configure(map: map, player: 0)
+        map = KeyMap(); input.configure(map: map, device: .keyboard)
         input.key(38, down: true); input.step(dt: dt); check(input.state.buttons == 1, "J: A")
         input.key(38, down: false); input.key(126, down: true, mods: 1); input.step(dt: dt)
         check(input.state.sticks[3] == 32767 && !input.state.pressed(13), "Shift + ↑: the right stick up, no D-pad")
@@ -55,37 +55,37 @@ import SwiftUI
         input.key(33, down: true); input.step(dt: dt); check(input.state.buttons == 1 << 26, "[: SL (bit 26)")
         input.key(30, down: true); input.key(33, down: false); input.step(dt: dt); check(input.state.buttons == 1 << 27, "]: SR (bit 27)")
         input.key(30, down: false); input.step(dt: dt)
+        map = KeyMap("Y=shift+j"); input.configure(map: map, device: .keyboard)   // a key keeps what it pressed, as in the game: Shift after J is no Shift + J
+        input.key(38, down: true); input.key(56, down: true); input.step(dt: dt); check(input.state.buttons == 1, "J held, then Shift: still A (Shift + J is Y)")
+        input.key(56, down: false); input.key(38, down: false); input.key(38, down: true, mods: 1); input.step(dt: dt); check(input.state.buttons == 1 << 3, "Shift + J: Y")
+        input.key(38, down: false); input.step(dt: dt)
 
         // the motion controls: the mouse turns the controller, tilts it, held at 1.2 rad
-        map.useMouse(2); input.configure(map: map, player: 0)
+        map.useMouse(2); input.configure(map: map, device: .keyboard)
         run(120, dx: 200); check(input.state.motion && input.state.yaw < -0.4 && input.state.yaw > -0.5 && input.state.sticks == [0, 0, 0, 0], "right: turned right about 0.5 rad (\(input.state.yaw))")
         run(240, dy: -400); check(input.state.tilt > 1.19, "up: tilted up to 1.2 rad (\(input.state.tilt))")
 
-        // a controller: player 2's A and B swapped; any controller in the settings window, through player 2's mapping
-        map = KeyMap("P2.A=pad:b P2.B=pad:a"); input.configure(map: map, player: 1)
+        // a controller: the Pro Controller's own map, A and B swapped; another controller the default; the keyboard's view has no controller
+        let pro = MapDevice.controller("Pro Controller")
+        check(pro.key == "pro-controller" && MapDevice.name(key: "xbox-wireless-controller") == "Xbox Wireless Controller", "a controller's key, and a key's name")
+        map = KeyMap("pro-controller.A=pad:b pro-controller.B=pad:a"); input.configure(map: map, device: pro)
         input.padState = (1, [0, 0, 32767, 0]); input.step(dt: dt)
-        check(input.state.buttons == 2 && input.state.sticks == [0, 0, 32767, 0], "player 2's controller: A sends B, the right stick right")
-        input.configure(map: map, player: 0); input.step(dt: dt)
-        check(input.state.buttons == 1, "player 1's controller: A is A")
-        // player 1: the keyboard and the controllers together, buttons ORed, each stick axis the further over (hle_hid.c)
-        input.key(40, down: true); input.padState = (1, [0, 16000, 0, 0]); input.step(dt: dt)
-        check(input.state.buttons == 3 && input.state.sticks == [0, 16000, 0, 0], "player 1: K (B) and the controller's A, its left stick (\(input.state.buttons), \(input.state.sticks))")
-        input.key(13, down: true); input.step(dt: dt)
-        check(input.state.sticks[1] == 32767, "player 1: W fully up beats the controller's half (\(input.state.sticks))")
-        input.configure(map: map, player: 1); input.step(dt: dt)
-        check(input.state.buttons == 2 && input.state.sticks == [0, 16000, 0, 0], "player 2: the keyboard's keys are not theirs, only the controller (\(input.state.buttons))")
-        input.key(40, down: false); input.key(13, down: false); input.padState = nil
+        check(input.state.buttons == 2 && input.state.sticks == [0, 0, 32767, 0], "the Pro Controller: A sends B, the right stick right")
+        input.configure(map: map, device: MapDevice.controller("Xbox Wireless Controller")); input.step(dt: dt)
+        check(input.state.buttons == 1, "a controller without a map of its own: the default, A is A")
+        input.configure(map: map, device: .keyboard); input.step(dt: dt)
+        check(input.state.buttons == 0 && input.state.sticks == [0, 0, 0, 0], "the keyboard's view: no controller (\(input.state.buttons))")
+        input.padState = nil
+        // a controller map made in the window: the default, then its own; the form before controller maps (A=j,pad:a) reads, its controller inputs left out
+        map = KeyMap("A=j,pad:x"); check(map.string == KeyMap("A=j").string && map.padOwn("pro-controller") == nil && map.padAdd("pro-controller") == 1 && map.padKeys == ["pro-controller"], "a map of its own made")
+        check(map.inputs(.controller, 1, 0) == [KeyMap.padSlot(0)], "as the default: A is the pad's A")
+        map.padRemove("pro-controller"); check(map.padKeys.isEmpty && map.string == KeyMap("A=j").string, "and dropped")
 
-        // a controller's motion on the dials: shown while it is live; on player 1 the newer of it and the mouse bound to the motion controls
-        map = KeyMap(); input.configure(map: map, player: 1); input.padMotionStub = true
+        // a controller's motion on the dials: shown while it is live
+        map = KeyMap(); input.configure(map: map, device: pro); input.padMotionStub = true
         input.padMotion = nil; input.step(dt: dt); check(!input.state.motion, "no controller motion: the dials off")
         input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 0); input.step(dt: dt)
         check(input.state.motion && input.state.tilt == 0.3 && input.state.yaw == -0.2, "a controller tilted up and turned right: the dials show it")
-        map.useMouse(2); input.configure(map: map, player: 0)
-        input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 5); run(30, dx: 200)
-        check(input.state.motion && input.state.yaw < -0.05 && input.state.tilt == 0, "the mouse moved since the controller turned: the mouse's turn (\(input.state.yaw))")
-        input.padMotion = PadMotion(tilt: 0.3, yaw: -0.2, idle: 0); run(1)
-        check(input.state.tilt == 0.3, "the controller turned since: its tilt (\(input.state.tilt))")
         input.padMotionStub = false; input.padMotion = nil
 
         // the drawing (ControllerDrawing's grid): lit where the state says, not elsewhere. Right stick (685, 545) pushed right: its cap 28 right; A (919, 397), B (832, 484);
@@ -101,6 +101,15 @@ import SwiftUI
         s = SwitchInput(); s.buttons = 1 << 26   // SL's bar (424…544, 790…830) under the arch, SR's (556…676) beside it; samples off the lettering
         let l4 = lit(s, [(440, 810), (572, 810)])
         check(l4 == [true, false], "drawn: SL lit, SR not (\(l4))")
+
+        // Buttons by letter: the window's choice reaches the pad reader before a read (the window sets the environment only at Play), so a pad is read as in the game
+        let lettersWas = PadInputs.letters
+        unsetenv("DM_PAD_LETTERS")
+        PadInputs.letters = { true }; _ = PadInputs.state()
+        check(String(cString: getenv("DM_PAD_LETTERS")) == "1", "Buttons by letter on in the window: the pads are read by letter")
+        PadInputs.letters = { false }; _ = PadInputs.held()
+        check(String(cString: getenv("DM_PAD_LETTERS")) == "0", "Buttons by letter turned off again: read by position")
+        PadInputs.letters = lettersWas; unsetenv("DM_PAD_LETTERS")
 
         print("controller test: \(checks) checks, \(fails) failed")
         exit(fails == 0 ? 0 : 1)

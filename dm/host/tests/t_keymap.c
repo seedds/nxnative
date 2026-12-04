@@ -1,7 +1,7 @@
 // The Mac controller mapping (input_map.h, pad_map.h, keymap_mouse.h, keymap_presets.h): the default map, DM_KEYMAP over it (keys moved, a target left with none, errors skipped), the full form the settings window saves read back
 // as the same map, chords (Shift + arrows the right stick by default, any modifier either side, a plain key's own binding while no chord is bound), several keys on
 // one target, a key released as it went down, repeats; mouse buttons as keys; controller inputs remapped (pm_apply) and kept apart from the keys an entry names;
-// mouse movement's directions as inputs, the mouse look's filter (and a late tick), each player's controller, a device's presets and their files
+// mouse movement's directions as inputs, the mouse look's filter (and a late tick), the controller maps, a device's presets and their files
 #include "../input_map.h"
 #include "../keymap_mouse.h"
 #include "../keymap_presets.h"
@@ -64,9 +64,8 @@ int main(void) {
     // saved in full and read back: the same map
     CHECK(km_format(&m, out, sizeof out) < (int)sizeof out, "the full map fits");
     keymap m2; CHECK(km_parse(&m2, out, err, sizeof err) == 0 && !memcmp(m.key, m2.key, sizeof m.key), "the full form reads back as the same map");
-    CHECK(strstr(out, "A=space,pad:a ") && strstr(out, "SHAKE= ") && strstr(out, "RUP=up,pad:rup"), "the full form names every target, a key kept apart from the controller's");
-    keymap d; km_default(&d); km_format(&d, out, sizeof out); km_parse(&m2, out, NULL, 0);
-    CHECK(!memcmp(d.key, m2.key, sizeof d.key), "the default's full form is the default");
+    CHECK(strstr(out, "A=space ") && strstr(out, "SHAKE= ") && strstr(out, "RUP=up ") && strstr(out, "LUP=w ") && !strstr(out, "pad:"), "changed: the keys' part whole, every target (a controller keeps the default)");
+    keymap d; km_default(&d); CHECK(km_format(&d, out, sizeof out) == 0, "the default is \"\"");
 
     // several keys on one target, held together
     km_parse(&m, "A=j,space", NULL, 0);
@@ -132,14 +131,14 @@ int main(void) {
     km_release_all(&st); CHECK(km_key(&m, &st, KM_MOUSE, 1, 0) && km_buttons(&st) == 1u << KM_ZR, "a click presses ZR");
     km_key(&m, &st, KM_MOUSE, 0, 0); CHECK(!km_buttons(&st), "and lets it go");
     st.mbtn = DM_BTN_X; CHECK(km_buttons(&st) == DM_BTN_X, "a press the mouse movement holds"); km_release_all(&st);
-    km_format(&m, out, sizeof out); CHECK(strstr(out, "ZR=click,pad:zr ") && strstr(out, "RLEFT=shift+left,mouse:left,pad:rleft ") && strstr(out, "MOUSERSTICKSPEED=1.5 MOUSELSTICKSPEED=1 MOUSEMOTIONSPEED=1"), "the full form names them");
+    km_format(&m, out, sizeof out); CHECK(strstr(out, "ZR=click ") && strstr(out, "RLEFT=shift+left,mouse:left ") && strstr(out, "MOUSERSTICKSPEED=1.5 MOUSELSTICKSPEED=1 MOUSEMOTIONSPEED=1"), "the saved form names them");
     CHECK(km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "and reads back as the same map");
     km_preset_write(&m, KM_DEV_KEYBOARD, 0, "Mouse", file, sizeof file);
     CHECK(strstr(file, "ZR=click\n") && strstr(file, "RLEFT=shift+left,mouse:left\n") && strstr(file, "MOUSERSTICKSPEED=1.5\n") && strstr(file, "MOUSEMOTIONSPEED=1\n"), "the preset file names them");
     CHECK(km_preset_read(file, name, sizeof name, &dev, &m3, err, sizeof err) == 0 && km_same(&m, &m3), "and reads back as the same map");
     km_mouse_invert(&m, KM_OUT_RSTICK, 1);
     CHECK(km_mouse_inverted(&m, KM_OUT_RSTICK) && m.mouse[1] == KM_RDOWN && km_mouse_dest(&m) == KM_OUT_RSTICK, "Invert Y: mouse up is the stick's down");
-    km_format(&m, out, sizeof out); CHECK(strstr(out, "RDOWN=shift+down,mouse:up,pad:rdown ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "in the full form and back");
+    km_format(&m, out, sizeof out); CHECK(strstr(out, "RDOWN=shift+down,mouse:up ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "in the full form and back");
     km_mouse_use(&m, KM_OUT_MOTION);
     CHECK(km_mouse_dest(&m) == KM_OUT_MOTION && m.mouse[0] == KM_TLEFT && m.mouse[1] == KM_TUP && !km_mouse_moves(&m, KM_OUT_RSTICK), "the mouse on the motion controls instead");
     m.mouse[1] = KM_NONE; CHECK(km_mouse_dest(&m) == -2 && km_mouse_on(&m), "three directions bound: another arrangement");
@@ -163,30 +162,32 @@ int main(void) {
     CHECK(km_parse(&m, "ZR=shift+click", NULL, 0) == 0 && (km_key(&m, &st, KM_MOUSE, 1, KM_MOD_SHIFT), km_buttons(&st) == 1u << KM_ZR), "a chord of a mouse button: Shift + click");
     km_release_all(&st);
 
-    // a controller's inputs: every one itself by default; an entry replaces only the kinds it names; the remap they make (pm_apply)
+    // a controller's inputs: every one itself by default; a controller map's entry (pro.) replaces only the kinds it names; the remap they make (pm_apply); the form before
+    // controller maps (A=j,pad:a) reads, its controller inputs left out
     { uint8_t to[PM_N], id[PM_N]; pm_identity(id);
       km_default(&m); memcpy(to, m.pads[0], PM_N); CHECK(!memcmp(to, id, PM_N) && pm_is_identity(to), "default: every controller input is itself");
       CHECK(km_key_code("pad:b") == KM_PAD + 1 && km_key_code("PAD:RUP") == KM_PAD + PM_BUTTONS + 5 && km_key_code("pad:nope") < 0 && km_key_code("mouse:up") == KM_MAXIS + 1, "pad: and mouse: names");
       char lb2[64]; CHECK(!strcmp(km_slot_label(KM_PAD + 1, lb2, sizeof lb2), "Pad B (bottom)") && !strcmp(km_slot_label(KM_MAXIS, lb2, sizeof lb2), "Mouse \xE2\x86\x90"), "their labels");
-      CHECK(km_parse(&m, "A=pad:b B=pad:a", err, sizeof err) == 0 && m.key[38] == KM_A && m.key[40] == KM_B, "A=pad:b B=pad:a: the keys stay");
-      memcpy(to, m.pads[0], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && to[2] == KM_X, "the table: A and B swapped");
+      CHECK(km_parse(&m, "pro.A=pad:b pro.B=pad:a", err, sizeof err) == 0 && m.key[38] == KM_A && m.key[40] == KM_B, "pro.A=pad:b pro.B=pad:a: the keys stay");
+      memcpy(to, m.pads[1], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && to[2] == KM_X, "the table: A and B swapped");
       uint64_t b = DM_BTN_A | DM_BTN_X | DM_BTN_LSL | DM_BTN_SHAKE; int32_t a4[4] = {100, -200, 300, 400};
       pm_apply(to, &b, a4); CHECK(b == (DM_BTN_B | DM_BTN_X | DM_BTN_LSL | DM_BTN_SHAKE) && a4[0] == 100 && a4[1] == -200 && a4[2] == 300 && a4[3] == 400, "pm_apply: A sends B; X, the rail button, the shake and the sticks pass");
       CHECK(km_parse(&m, "A=space", NULL, 0) == 0 && m.key[49] == KM_A && m.pads[0][0] == KM_A && m.key[38] == KM_NONE, "A=space: the key moved, the controller's A kept");
-      CHECK(km_parse(&m, "A=space,pad:none", NULL, 0) == 0 && m.pads[0][0] == KM_NONE && m.key[49] == KM_A, "pad:none: A has no controller input");
-      km_format(&m, out, sizeof out); CHECK(strstr(out, "A=space,pad:none ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "pad:none in the full form, and back");
+      CHECK(km_parse(&m, "A=space pro.A=pad:none", NULL, 0) == 0 && m.pads[1][0] == KM_NONE && m.key[49] == KM_A, "pad:none: A has no controller input");
+      km_format(&m, out, sizeof out); CHECK(strstr(out, " pro.A=pad:none") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "pad:none in the full form, and back");
       CHECK(km_parse(&m, "A=pad:a", NULL, 0) == 0 && m.key[38] == KM_A, "A=pad:a: J kept");
       CHECK(km_parse(&m, "A=", NULL, 0) == 0 && m.key[38] == KM_NONE && m.pads[0][0] == KM_A, "A=: no key, the controller's A kept");
-      km_format(&m, out, sizeof out); CHECK(strstr(out, " ") && strstr(out, "A=none,pad:a ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "no key but a controller input: none,pad:a");
+      km_format(&m, out, sizeof out); CHECK(strstr(out, "A= ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "no key: A=");
+      km_default(&d); CHECK(km_parse(&m, "A=j,pad:x B=k,pad:none X=pad:a", err, sizeof err) == 0 && km_same(&m, &d), "the form before controller maps: its controller inputs left out");
       // a stick as buttons, a button as a stick, the sticks swapped, the motion controls refused
-      CHECK(km_parse(&m, "DLEFT=pad:lleft DRIGHT=pad:lright LLEFT=pad:dleft LRIGHT=pad:dright", err, sizeof err) == 0, "the left stick on the D-pad and back");
-      memcpy(to, m.pads[0], PM_N); b = 0; int32_t s1[4] = {-30000, 0, 0, 0}; pm_apply(to, &b, s1);
+      CHECK(km_parse(&m, "pro.DLEFT=pad:lleft pro.DRIGHT=pad:lright pro.LLEFT=pad:dleft pro.LRIGHT=pad:dright", err, sizeof err) == 0, "the left stick on the D-pad and back");
+      memcpy(to, m.pads[1], PM_N); b = 0; int32_t s1[4] = {-30000, 0, 0, 0}; pm_apply(to, &b, s1);
       CHECK(b == DM_BTN_LEFT && s1[0] == 0, "the stick pushed left: D-pad left, the stick at rest");
       b = DM_BTN_RIGHT; int32_t s2[4] = {-10000, 0, 0, 0}; pm_apply(to, &b, s2); CHECK(b == 0 && s2[0] == 32767, "D-pad right: the stick fully right; a stick short of half no press");
-      CHECK(km_parse(&m, "LLEFT=pad:rleft LUP=pad:rup LRIGHT=pad:rright LDOWN=pad:rdown RLEFT=pad:lleft RUP=pad:lup RRIGHT=pad:lright RDOWN=pad:ldown", NULL, 0) == 0, "the sticks swapped");
-      memcpy(to, m.pads[0], PM_N); b = 0; int32_t s3[4] = {1000, -2000, -3000, 4000}; pm_apply(to, &b, s3); CHECK(s3[0] == -3000 && s3[1] == 4000 && s3[2] == 1000 && s3[3] == -2000, "each takes the other's");
-      CHECK(km_parse(&m, "RUP=pad:lup,pad:rup", NULL, 0) == 0, "two sticks on one direction");
-      memcpy(to, m.pads[0], PM_N); b = 0; int32_t s4[4] = {0, 9000, 0, 20000}; pm_apply(to, &b, s4); CHECK(s4[3] == 20000 && s4[1] == 0, "the further wins; the left stick's up moved away");
+      CHECK(km_parse(&m, "pro.LLEFT=pad:rleft pro.LUP=pad:rup pro.LRIGHT=pad:rright pro.LDOWN=pad:rdown pro.RLEFT=pad:lleft pro.RUP=pad:lup pro.RRIGHT=pad:lright pro.RDOWN=pad:ldown", NULL, 0) == 0, "the sticks swapped");
+      memcpy(to, m.pads[1], PM_N); b = 0; int32_t s3[4] = {1000, -2000, -3000, 4000}; pm_apply(to, &b, s3); CHECK(s3[0] == -3000 && s3[1] == 4000 && s3[2] == 1000 && s3[3] == -2000, "each takes the other's");
+      CHECK(km_parse(&m, "pro.RUP=pad:lup,pad:rup", NULL, 0) == 0, "two sticks on one direction");
+      memcpy(to, m.pads[1], PM_N); b = 0; int32_t s4[4] = {0, 9000, 0, 20000}; pm_apply(to, &b, s4); CHECK(s4[3] == 20000 && s4[1] == 0, "the further wins; the left stick's up moved away");
       b = 0; int32_t s5[4] = {0, 0, 0, 0}; CHECK(pm_sources(DM_BTN_B, s5) == 2u && (s5[2] = 30000, pm_sources(0, s5) == 1u << (PM_BUTTONS + 6)), "pm_sources: a button, a stick past half");
     }
 
@@ -208,37 +209,44 @@ int main(void) {
     km_release_all(&st);
     CHECK(km_key_code("shift+lshift") < 0 && km_key_code("shift+") < 0 && km_key_code("cmd+j") < 0 && km_key_code("shift+#55") < 0, "no chord of a modifier, nothing, ⌘");
     char lb[64]; CHECK(!strcmp(km_slot_label(km_key_code("shift+up"), lb, sizeof lb), "\xE2\x87\xA7\xE2\x86\x91") && !strcmp(km_slot_label(km_key_code("opt+#4"), lb, sizeof lb), "\xE2\x8C\xA5H"), "labels: ⇧↑, ⌥H");
-    km_format(&m, out, sizeof out); CHECK(strstr(out, "Y=ctrl+j") && strstr(out, "X=opt+j") && strstr(out, "LS=opt+h") && strstr(out, "RUP=shift+up,pad:rup ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "in the full form and back");
+    km_format(&m, out, sizeof out); CHECK(strstr(out, "Y=ctrl+j") && strstr(out, "X=opt+j") && strstr(out, "LS=opt+h") && strstr(out, "RUP=shift+up ") && km_parse(&m2, out, NULL, 0) == 0 && km_same(&m, &m2), "in the full form and back");
     km_preset_write(&m, KM_DEV_KEYBOARD, 0, "C", file, sizeof file); CHECK(strstr(file, "Y=ctrl+j\n") && km_preset_read(file, name, sizeof name, &dev, &m3, NULL, 0) == 0 && km_same(&m, &m3), "in a preset file and back");
     CHECK(km_preset_read("RUP=shift+w\n", name, sizeof name, &dev, &m3, NULL, 0) == 0 && m3.key[KM_SHIFT * KM_KEYS + 13] == KM_RUP && m3.key[13] == KM_LUP, "a hand-written chord; W alone stays the left stick");
     km_default(&d); km_key(&d, &st, 126, 1, KM_MOD_SHIFT); km_key(&d, &st, 60, 0, 0); km_sticks(&st, &lx, &ly, &rx, &ry); CHECK(ry == 32767, "Shift let go before ↑: the right stick held");
     km_key(&d, &st, 126, 0, 0); km_sticks(&st, &lx, &ly, &rx, &ry); CHECK(ry == 0 && !km_buttons(&st), "↑ up: the right stick back, no D-pad");
 
-    // players 2..8: a controller's inputs each, P<n>.<target>= in the full form; presets of a device: a keyboard's leaves the controllers alone, a controller's is applied to one player
-    { uint8_t to[PM_N], id[PM_N]; pm_identity(id);
-      km_default(&m); for (int p = 0; p < KM_PLAYERS; p++) { memcpy(to, m.pads[p], PM_N); CHECK(!memcmp(to, id, PM_N), "default: every player's controller as itself"); }
-      km_format(&m, out, sizeof out); CHECK(!strstr(out, "P2."), "the default names no player's controller");
-      CHECK(km_parse(&m, "P1.A=pad:b", NULL, 0) == 0 && km_parse(&m2, "A=pad:b", NULL, 0) == 0 && km_same(&m, &m2) && m.pads[0][1] == KM_A && m.key[38] == KM_A, "P1. is player 1, as no prefix");
-      km_default(&m);
-      CHECK(km_parse(&m, "P2.A=pad:b P2.B=pad:a P3.ZR=pad:zr,pad:r P3.R=pad:none", err, sizeof err) == 0, "P2.A=pad:b P2.B=pad:a P3.ZR=pad:zr,pad:r P3.R=pad:none");
-      memcpy(to, m.pads[1], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && to[2] == KM_X, "player 2: A and B swapped");
-      memcpy(to, m.pads[2], PM_N); CHECK(to[KM_R] == KM_ZR && to[KM_ZR] == KM_ZR, "player 3: R presses ZR too");
-      memcpy(to, m.pads[0], PM_N); CHECK(!memcmp(to, id, PM_N), "player 1's controller unchanged");
-      km_format(&m, out, sizeof out); CHECK(strstr(out, " P2.A=pad:b") && strstr(out, " P3.R=pad:none") && km_parse(&m2, out, err, sizeof err) == 0 && km_same(&m, &m2), "in the full form and back");
-      CHECK(km_parse(&m2, "P2.A=space P9.A=pad:a P2.TURNLEFT=pad:a", err, sizeof err) == 3 && strstr(err, "no controller input") && strstr(err, "P9"), "a key on player 2, a player 9, a motion turn: named");
-      km_clear(&m, 1, KM_A, KM_CLASS_PAD); memcpy(to, m.pads[1], PM_N); CHECK(to[1] != KM_A && to[0] != KM_A, "km_clear: player 2's A has no controller input");
-      // a controller preset: its file, read back, applied to player 4 only; a keyboard preset leaves the controllers
-      km_parse(&m, "A=pad:b B=pad:a Y=space", NULL, 0);
-      km_preset_write(&m, KM_DEV_CONTROLLER, 0, "Swap", file, sizeof file);
+    // the controller maps: the default (map 0), a kind of controller's own by its name's key (<key>.<target>= in the full form), the one a controller plays by;
+    // presets of a device: a keyboard's leaves the controllers alone, a controller's is applied to one controller map
+    { uint8_t to[PM_N], id[PM_N]; pm_identity(id); char k[KM_PAD_NAME];
+      km_default(&m); for (int p = 0; p < KM_PADS; p++) { memcpy(to, m.pads[p], PM_N); CHECK(!memcmp(to, id, PM_N) && !m.pad_name[p][0], "default: every controller as itself, no controller map"); }
+      km_format(&m, out, sizeof out); CHECK(!strchr(out, '.'), "the default names no controller map");
+      CHECK(!strcmp(km_pad_key("Xbox Wireless Controller", k, sizeof k), "xbox-wireless-controller") && !strcmp(km_pad_key("  DualSense (R)  ", k, sizeof k), "dualsense-r") && !*km_pad_key(NULL, k, sizeof k), "a name's key");
+      CHECK(km_parse(&m, "xbox-wireless-controller.A=pad:b xbox-wireless-controller.B=pad:a pro-controller.ZR=pad:zr,pad:r pro-controller.R=pad:none", err, sizeof err) == 0, "two controller maps");
+      int xb = km_pad_find(&m, "Xbox Wireless Controller"), pro = km_pad_own(&m, "pro-controller");
+      CHECK(xb == 1 && pro == 2 && km_pad_find(&m, "DualSense Wireless Controller") == 0 && km_pad_own(&m, "DualSense Wireless Controller") == -1 && km_pad_find(&m, NULL) == 0, "found by name or key; another controller plays by the default");
+      memcpy(to, m.pads[xb], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && to[2] == KM_X, "the Xbox map: A and B swapped");
+      memcpy(to, m.pads[pro], PM_N); CHECK(to[KM_R] == KM_ZR && to[KM_ZR] == KM_ZR, "the Pro map: R presses ZR too");
+      memcpy(to, m.pads[0], PM_N); CHECK(!memcmp(to, id, PM_N), "the default unchanged");
+      km_format(&m, out, sizeof out); CHECK(strstr(out, "xbox-wireless-controller.A=pad:b") && strstr(out, " pro-controller.R=pad:none") && km_parse(&m2, out, err, sizeof err) == 0 && km_same(&m, &m2), "in the full form and back");
+      CHECK(km_parse(&m2, "xbox.A=space xbox.TURNLEFT=pad:a xbox.MOUSERSTICKSPEED=2", err, sizeof err) == 3 && strstr(err, "no controller input"), "a key, a motion turn, a speed on a controller map: named");
+      km_parse(&m2, "a.A=pad:a b.A=pad:a c.A=pad:a d.A=pad:a e.A=pad:a f.A=pad:a g.A=pad:a", NULL, 0);
+      CHECK(km_parse(&m2, "a.A=pad:a b.A=pad:a c.A=pad:a d.A=pad:a e.A=pad:a f.A=pad:a g.A=pad:a h.A=pad:b", err, sizeof err) == 1 && strstr(err, "no controller map for 'h'") && km_pad_add(&m2, "h", 0) == -1, "7 controller maps at most");
+      km_default(&m2); CHECK(km_pad_add(&m2, "Pro Controller", 0) == 1 && pm_is_identity(m2.pads[1]) && km_pad_add(&m2, "pro-controller", 0) == 1, "a new map is the default; made once");
+      km_format(&m2, out, sizeof out); CHECK(!*out && km_parse(&m3, out, NULL, 0) == 0 && km_pad_own(&m3, "pro-controller") == -1, "a map the same as the default is not kept");
+      km_pad_remove(&m, xb); CHECK(km_pad_own(&m, "pro-controller") == 1 && !m.pad_name[2][0] && km_pad_find(&m, "Xbox Wireless Controller") == 0, "one dropped: the rest move up");
+      km_clear(&m, 1, KM_ZR, KM_CLASS_PAD); memcpy(to, m.pads[1], PM_N); CHECK(to[KM_R] != KM_ZR && to[KM_ZR] != KM_ZR, "km_clear: the Pro map's ZR has no controller input");
+      // a controller preset: its file, read back, applied to one controller map only; a keyboard preset leaves the controllers
+      km_parse(&m, "pro.A=pad:b pro.B=pad:a Y=space", NULL, 0);
+      km_preset_write(&m, KM_DEV_CONTROLLER, 1, "Swap", file, sizeof file);
       CHECK(strstr(file, "device: controller\n") && strstr(file, "\nA=pad:b\n") && strstr(file, "SHAKE=pad:none\n") && !strstr(file, "space") && !strstr(file, "TURN"), "a controller preset's file: its inputs only");
       CHECK(km_preset_read(file, name, sizeof name, &dev, &m3, err, sizeof err) == 0 && dev == KM_DEV_CONTROLLER && m3.pads[0][0] == KM_B && m3.key[49] == KM_SHAKE, "read back: a controller's, the keys the default's");
       keymap g; km_default(&g); km_preset_apply(&g, &m3, KM_DEV_CONTROLLER, 3);
-      memcpy(to, g.pads[3], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && km_preset_is(&g, &m3, KM_DEV_CONTROLLER, 3) && !km_preset_is(&g, &m3, KM_DEV_CONTROLLER, 0), "applied to player 4 alone");
-      memcpy(to, g.pads[0], PM_N); CHECK(!memcmp(to, id, PM_N) && km_keys_same(&g, &d), "player 1 and the keys untouched");
+      memcpy(to, g.pads[3], PM_N); CHECK(to[0] == KM_B && to[1] == KM_A && km_preset_is(&g, &m3, KM_DEV_CONTROLLER, 3) && !km_preset_is(&g, &m3, KM_DEV_CONTROLLER, 0), "applied to one controller map alone");
+      memcpy(to, g.pads[0], PM_N); CHECK(!memcmp(to, id, PM_N) && km_keys_same(&g, &d), "the default and the keys untouched");
       km_preset_write(&m, KM_DEV_KEYBOARD, 0, "Mine", file, sizeof file);
       CHECK(strstr(file, "device: keyboard\n") && strstr(file, "\nY=space\n") && km_preset_read(file, name, sizeof name, &dev, &m3, NULL, 0) == 0 && dev == KM_DEV_KEYBOARD, "a keyboard preset's file");
       km_default(&g); km_bind(&g, 0, KM_A, KM_PAD + 5); km_preset_apply(&g, &m3, KM_DEV_KEYBOARD, 0);
-      CHECK(g.key[49] == KM_Y && g.pads[0][5] == KM_A && km_preset_is(&g, &m3, KM_DEV_KEYBOARD, 0), "applied: the keys, player 1's controller kept");
+      CHECK(g.key[49] == KM_Y && g.pads[0][5] == KM_A && km_preset_is(&g, &m3, KM_DEV_KEYBOARD, 0), "applied: the keys, the default kept");
       setenv("HOME", tmp, 1);
       CHECK(km_preset_save(&m, KM_DEV_CONTROLLER, 0, "Swap", path, sizeof path) == 0 && strstr(path, "/swap-controller.txt"), "a controller preset's file name");
       int nk = km_presets_load(list, KM_MAX_PRESETS, KM_DEV_KEYBOARD, err, sizeof err), nc = km_presets_load(list, KM_MAX_PRESETS, KM_DEV_CONTROLLER, err, sizeof err);
@@ -287,9 +295,10 @@ int main(void) {
 
     // the largest map (every binding on a target) fits the buffers sized for it; a save that fails before its path is known leaves the path empty
     { static keymap big; km_default(&big);
-      for (int p = 0; p < KM_PLAYERS; p++) for (int c = 0; c < KM_SLOTS; c++) km_bind(&big, p, km_fits(c % KM_N, c) ? c % KM_N : c % KM_TLEFT, c);
+      for (int p = 1; p < KM_PADS; p++) { char nm[16]; snprintf(nm, sizeof nm, "Controller %d", p); km_pad_add(&big, nm, 1);
+          for (int c = 0; c < KM_SLOTS; c++) km_bind(&big, p, km_fits(c % KM_N, c) ? c % KM_N : c % KM_TLEFT, c); }
       static char f1[KM_FORMAT_MAX], f2[KM_FORMAT_MAX];
-      CHECK(km_format(&big, f1, sizeof f1) < (int)sizeof f1 && km_preset_write(&big, KM_DEV_KEYBOARD, 0, "Every key", f2, sizeof f2) < (int)sizeof f2, "every input of every player: the full form and the file fit");
+      CHECK(km_format(&big, f1, sizeof f1) < (int)sizeof f1 && km_preset_write(&big, KM_DEV_KEYBOARD, 0, "Every key", f2, sizeof f2) < (int)sizeof f2, "every input of every controller map: the full form and the file fit");
       keymap back; CHECK(km_parse(&back, f1, NULL, 0) == 0 && km_same(&big, &back), "and read back"); }
     unsetenv("HOME"); path[0] = 'x'; CHECK(km_preset_save(&m, KM_DEV_KEYBOARD, 0, "No home", path, sizeof path) == -1 && !path[0], "no HOME: -1, no path");
     printf("t_keymap: %d checks, %d failed\n", checks, fails);

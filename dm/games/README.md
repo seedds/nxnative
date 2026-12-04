@@ -221,6 +221,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Mario + Rabbids Kingdom Battle](010067300059A000/README.md) | `010067300059A000` | 1.9.589692 | 4.4.0 | Ubisoft Snowdrop | NVN | [60 fps target](010067300059A000/README.md#frame-rate) |
 | [Mario + Rabbids Sparks of Hope](0100317013770000/README.md) | `0100317013770000` | 1.6.2225577 | 13.3.5 | Ubisoft Snowdrop | NVN | [60 fps target](0100317013770000/README.md#frame-rate) |
 | [Mario Party Superstars](01006FE013472000/README.md) | `01006FE013472000` | 1.1.1 | 11.4.3 | NintendoWare Bezel Engine 1.55 | NVN | — |
+| [Mario Strikers: Battle League](010019401051C000/README.md) | `010019401051C000` | 1.3.2 (Mac Quick Battle) | 13.3.0 | Next Level Games' engine, Havok, Wwise | NVN | — |
 | [Mario vs. Donkey Kong](0100B99019412000/README.md) | `0100B99019412000` | 1.0.1 (cartridge base) | 15.3.0 | Nintendo (sead / agl / gsys) | NVN | — |
 | [Mega Man Legacy Collection](01002D4007AE0000/README.md) | `01002D4007AE0000` | 1.0.3 | 3.7.0 | Digital Eclipse's NES emulation | OpenGL | — |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version](010099801C4FA000/README.md) | `010099801C4FA000` | 1.3.0 | 19.3.11 | a launcher (Unity 6000.1.2f1 IL2CPP, FMOD), [Peace Walker HD Edition](010099801C4FA001/README.md) (Konami's PSP/HD engine) | NVN | <!-- frame-rate-note --> [60 fps gameplay target](010099801C4FA001/README.md#frame-rate) |

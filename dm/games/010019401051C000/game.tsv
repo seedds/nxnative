@@ -1,0 +1,36 @@
+# Game profile of Mario Strikers: Battle League (Switch, update 1.3.2 = v393216).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010019401051C000
+program_id	010019401051C000
+
+# ---- App ----
+name	Mario Strikers: Battle League
+ipa	MarioStrikersBattleLeague.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.3.2	main=2e90f0815b1f92a1cbf013b3f4d358f4	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=7f7710633c020a32018c8715523ebee7
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	wwiseaudio/streamedfiles.pck
+zip_store	.data:.patch:.pck:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 32 MiB of system resources. The game maps its memory through virtual address regions.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+# ---- Shader split ----
+shader_groups	/ClubStadium/=clubstadium /ClubCustomization/=clubcustomizatio /Characters/=characters /GearSets/=gearsets /FrontEnd/=frontend /StadiumGlobal/=stadiumglobal /Movies/=movies /wwiseaudio/=wwiseaudio
+shader_note	Mario Strikers: Battle League shaders
+# The game sets near = 0. Offline pipeline bases need the same depth mode.
+depth_mode	zero

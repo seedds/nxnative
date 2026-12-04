@@ -1,0 +1,38 @@
+# Super Monkey Ball Banana Mania 1.0.4, Unity 2020.2.7f1 IL2CPP, Nintendo SDK 10.4.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010001701248C000
+program_id	010001701248C000
+
+# ---- App ----
+name	Super Monkey Ball Banana Mania
+ipa	SuperMonkeyBallBananaMania.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=e8905441279bd2a402c2a0e3818e8424	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/Switch/AssetBundles/partygame_golf_course
+zip_store	.awb:.dat:.unity3d:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects in NVN.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Super Monkey Ball Banana Mania shaders

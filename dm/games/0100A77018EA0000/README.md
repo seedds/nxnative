@@ -14,7 +14,9 @@ The development host reached the title, showed claimed add-ons, accepted the pla
 
 ## Frame rate
 
-The game uses a two-vsync present interval in Rosehill. On an Apple M6 Mac with 16 GiB RAM and macOS 27.2.1, the game produced 300 frames in each 10-second sample at the title screen and while standing in the first house in Rosehill. Median frame time was 33.33 ms in both samples, with a 95th percentile of 33.52 ms at the title and 33.41 ms in Rosehill. The game rendered at 1920 × 1080 with a 1280 × 720 Mac drawable. Drawable presentation timestamps were unavailable, so these measurements use the game's frame timings.
+The stock game uses a two-vsync present interval in Rosehill. The profile sets `fps_target 60` through Unity's shared frame-rate discovery. The matcher located `Application.targetFrameRate` and `QualitySettings.vSyncCount` at different addresses in the base game and update 1.0.6. The host sets the target and the NVN present cap to 60 fps and keeps the quality level at one vsync per frame. `DM_FPS_TARGET=0` restores the game's own settings. See [Unity's frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table).
+
+On an Apple M6 Mac with 16 GiB RAM and macOS 27.2.1, update 1.0.6 produced 597 frames in 10 seconds (59.7 fps) while standing in the first house in Rosehill with the game window in the foreground. Median frame time was 16.67 ms and the 95th percentile was 16.76 ms. The stock game produced 300 frames in 10 seconds (30.0 fps) in the same room, with a median of 33.33 ms and a 95th percentile of 33.41 ms. It also ran at 30.0 fps at the title screen. At the new default, Unity's game clock advanced 10.41 seconds over 10.42 seconds of wall time in the room. The game rendered at 1920 × 1080 with a 1280 × 720 Mac drawable. Drawable presentation timestamps were unavailable, so the fps and frame times measure game frames.
 
 The development build used shader chain `c530e37ad90e` and Xcode 27.2 (Metal 32023.922). The checkout's Metal fingerprint was missing, so the build used `--allow-other-metal`.
 

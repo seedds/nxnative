@@ -32,6 +32,8 @@ stdalloc_cap	0x60000000
 sys_resource	0x1000000
 
 # ---- Graphics ----
+# Use the shared Unity timing settings, located by their internal calls on both supplied builds.
+fps_target	60
 # The game sets NVN near depth to zero when it initializes its device.
 depth_mode	zero
 shader_groups	/Data/=data

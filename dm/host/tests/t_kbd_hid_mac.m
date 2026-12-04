@@ -385,13 +385,34 @@ int main(void) {
         assert(g_tbtn[1] == 0);
         g_tcan = 1;
 
-        // Disconnecting kb1 cleanly unschedules, closes, frees slot 1, and zeroes output
+        // In-focus reassign (⌘⇧P): kbd_hid_release_keys(0) clears held keys without wiping live Command/Shift modifiers
+        send_key(kb2, 0x1A, 1);   // kb2 holds W
+        assert(g_tax[0][1] == DM_STICK_MAX);
+        send_key(kb1, 0xE3, 1);   // kb1 holds Left Command + Left Shift for ⌘⇧P
+        send_key(kb1, 0xE1, 1);
+        kbd_hid_release_keys(0);
+        pad_slots_reset(&g_tslots);
+        assert(g_tax[0][1] == 0 && kbd_hid_waiting() == 2);
+        send_key(kb1, 0x0A, 1);   // mapped key G while ⌘ is still held (e.g. follow-up ⌘⇧G): must not join or leak
+        send_key(kb1, 0x0A, 0);
+        assert(kbd_hid_waiting() == 2 && g_tbtn[0] == 0);
+        send_key(kb1, 0xE1, 0);
+        send_key(kb1, 0xE3, 0);
+        send_key(kb2, 0x1A, 0);
+        send_key(kb1, 0x0D, 1);   // kb1 now joins as player 1 (swapped with kb2)
+        assert(kbd_hid_waiting() == 1 && g_tbtn[0] == DM_BTN_A);
+        send_key(kb1, 0x0D, 0);
+        send_key(kb2, 0x14, 1);   // kb2 joins as player 2
+        assert(kbd_hid_waiting() == 0 && g_tbtn[1] == DM_BTN_L);
+        send_key(kb2, 0x14, 0);
+
+        // Disconnecting kb1 cleanly unschedules, closes, frees slot 0, and zeroes output
         send_key(kb1, 0x0D, 1);
-        assert(g_tbtn[1] == DM_BTN_A);
+        assert(g_tbtn[0] == DM_BTN_A);
         g_test_remove_cb(g_test_remove_ctx, kIOReturnSuccess, NULL, (__bridge IOHIDDeviceRef)kb1);
         assert(kb1.opened == 0 && kb1.scheduled == 0 && kb1.valueCallback == NULL);
-        assert(g_tbtn[1] == 0);
-        assert(pad_slot_mask(&g_tslots) == 1u);
+        assert(g_tbtn[0] == 0);
+        assert(pad_slot_mask(&g_tslots) == 2u);
 
         g_test_remove_cb(g_test_remove_ctx, kIOReturnSuccess, NULL, (__bridge IOHIDDeviceRef)kb2);
         assert(kb2.opened == 0 && kb2.scheduled == 0 && kb2.valueCallback == NULL);

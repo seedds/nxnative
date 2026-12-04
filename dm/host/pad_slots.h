@@ -10,11 +10,28 @@
 #include <string.h>
 #include "dm_input.h"
 
-typedef struct { const void *owner[DM_PLAYERS]; char last[DM_PLAYERS][64]; } pad_slots;
+typedef struct {
+    const void *owner[DM_PLAYERS];
+    char last[DM_PLAYERS][64];
+    const void *held[DM_PLAYERS * 2];   // owners holding a button across pad_slots_reset: wait for buttons == 0 before rejoining
+} pad_slots;
 
 static int pad_slot_of(const pad_slots *s, const void *owner) {
     for (int i = 0; owner && i < DM_PLAYERS; i++) if (s->owner[i] == owner) return i;
     return -1;
+}
+static void pad_slots_reset(pad_slots *s) { memset(s, 0, sizeof *s); }
+static void pad_slot_hold_until_release(pad_slots *s, const void *owner) {
+    if (!owner) return;
+    for (size_t i = 0; i < sizeof s->held / sizeof s->held[0]; i++) if (s->held[i] == owner) return;
+    for (size_t i = 0; i < sizeof s->held / sizeof s->held[0]; i++) if (!s->held[i]) { s->held[i] = owner; return; }
+}
+static int pad_slot_ready(pad_slots *s, const void *owner, uint64_t buttons) {
+    for (size_t i = 0; owner && i < sizeof s->held / sizeof s->held[0]; i++) if (s->held[i] == owner) {
+        if (!buttons) s->held[i] = NULL;
+        return 0;
+    }
+    return buttons != 0;
 }
 static int pad_slot_take(pad_slots *s, const void *owner, const char *name) {
     int p = pad_slot_of(s, owner); if (p >= 0 || !owner) return p;
@@ -34,6 +51,7 @@ static int pad_slot_take_lowest(pad_slots *s, const void *owner, const char *nam
     return -1;
 }
 static int pad_slot_free(pad_slots *s, const void *owner) {
+    for (size_t i = 0; owner && i < sizeof s->held / sizeof s->held[0]; i++) if (s->held[i] == owner) s->held[i] = NULL;
     int p = pad_slot_of(s, owner); if (p >= 0) s->owner[p] = NULL;
     return p;
 }

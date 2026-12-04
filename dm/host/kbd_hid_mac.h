@@ -222,14 +222,16 @@ static void kbd_hid_reread(void) {
     }
 }
 
-static void kbd_hid_release(void) {
+static void kbd_hid_release_keys(int clear_mods) {
     for (kbd_hid_dev *d = g_kbd_hid_devs; d; d = d->next) {
         key_state_clear(&d->st);
-        d->shift_left = d->shift_right = d->cmd_left = d->cmd_right = 0;
+        if (clear_mods) d->shift_left = d->shift_right = d->cmd_left = d->cmd_right = 0;
         int p = g_kbd_front.slot_of(d);
         if (p >= 0) g_kbd_front.publish(p, 0, 0, 0, 0, 0);
     }
 }
+
+static void kbd_hid_release(void) { kbd_hid_release_keys(1); }
 
 static int kbd_hid_start(const kbd_hid_front *front) {
     if (g_kbd_hid_mgr) return 1;

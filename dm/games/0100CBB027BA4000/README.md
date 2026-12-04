@@ -9,7 +9,7 @@ The game scans `rom:/nro/` and aborts (`Result 0x216`) if NRR registration or NR
 ## Memory and shaders
 
 - `nninitStartup` requests a 60 GiB `StandardAllocator` region. The existing host gate reduced it to 4.06 GiB when booted on the Mac with the profile's 4.375 GiB alias region. The SDK's matched node-area cut leaves 64 MiB at the front of that region. [StandardAllocator sizing](../../../docs/reference/memory.md#standardallocators-over-12-to-62-gb-of-address-space)
-- The shared splitter reproduced the [shader map](shader_map.tsv) from 237 stages in `main` and 13 in the RomFS NROs. All 250 stages built with Metal 32023.922 on chain `cb83384d4e4b`, with zero unresolved binding slots. The 13 pairs in the [pair table](shader_pairs.tsv) provide vertex padding coverage.
+- The shared splitter generated the shader map from 237 stages in `main` and 13 in the RomFS NROs. All 250 stages built with Metal 32023.922 on chain `cb83384d4e4b`, with zero unresolved binding slots. The 13 pairs in the generated pair table provide vertex padding coverage.
 
 ## Mac verification
 

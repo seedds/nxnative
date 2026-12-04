@@ -185,5 +185,33 @@ class ShaderCovers(unittest.TestCase):
                 self.assertNotIn(v, sv, f'{g.id}: shader_covers repeats shader_versions {v}')
 
 
+class RepositoryProfileTables(unittest.TestCase):
+    GENERATED_SPLIT_TABLES = (
+        'shader_map.tsv',
+        'shader_map.tsv.conflicts.tsv',
+        'shader_facts.tsv',
+        'shader_pairs.tsv',
+        'pso_pairs.tsv',
+        'geo_pairs.tsv',
+        'mesh_pairs.tsv',
+        'bf_want.tsv',
+    )
+
+    def test_repository_profiles_omit_generated_shader_tables_and_plain_manifests(self):
+        forbidden = (*self.GENERATED_SPLIT_TABLES, 'pso_manifest.tsv')
+        found = []
+        for d in sorted((REPO / 'dm/games').iterdir()):
+            if not d.is_dir(): continue
+            for name in forbidden:
+                if (d / name).exists():
+                    found.append(f'dm/games/{d.name}/{name}')
+        self.assertEqual(
+            found,
+            [],
+            'generated shader split tables belong in <id>_build/profile/<id>/ and prewarm manifests must be pso_manifest.tsv.gz: '
+            + ', '.join(found),
+        )
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -11,9 +11,9 @@ uint64_t now_ns(void) { return bp_now(); }
 static int checks, failed;
 #define CHECK(c, label) do { checks++; if (!(c)) { failed++; fprintf(stderr, "FAIL: %s (line %d)\n", label, __LINE__); } } while (0)
 
-static char g_census_dh[1024], g_census_ss[1024], g_census_he[1024];
+static char g_census_sum[1024], g_census_dh[1024], g_census_ss[1024], g_census_he[1024], g_restop_line[1024];
 static int census_capture(const char *why, void (^action)(void)) {
-    g_census_dh[0] = g_census_ss[0] = g_census_he[0] = 0;
+    g_census_sum[0] = g_census_dh[0] = g_census_ss[0] = g_census_he[0] = g_restop_line[0] = 0;
     if (fflush(stderr)) return -1;
     int saved = dup(2); if (saved < 0) return -1;
     FILE *tmp = tmpfile(); if (!tmp) { close(saved); return -1; }
@@ -21,9 +21,15 @@ static int census_capture(const char *why, void (^action)(void)) {
     action();
     int flushed = fflush(stderr), restored = dup2(saved, 2); close(saved);
     if (flushed || restored < 0 || fseek(tmp, 0, SEEK_SET)) { fclose(tmp); return -1; }
-    char line[8192], tag[128]; snprintf(tag, sizeof tag, "] %s census: ", why); int n = 0;
+    char line[8192], tag[128], rtag[128];
+    snprintf(tag, sizeof tag, "] %s census: ", why);
+    snprintf(rtag, sizeof rtag, "] %s: the residency set holds ", why);
+    int n = 0;
     while (fgets(line, sizeof line, tmp)) {
+        const char *rt = strstr(line, rtag);
+        if (rt) snprintf(g_restop_line, sizeof g_restop_line, "%s", rt + strlen(rtag));
         const char *at = strstr(line, tag); if (!at) continue; n++;
+        const char *sm = strstr(at, "textures named by serials, sharing or live descriptors' views "); if (sm) snprintf(g_census_sum, sizeof g_census_sum, "%s", sm);
         const char *dh = strstr(at, "double-held textures (guest + Metal): "); if (dh) snprintf(g_census_dh, sizeof g_census_dh, "%s", dh + strlen("double-held textures (guest + Metal): "));
         const char *ss = strstr(at, "single-stored textures: "); if (ss) snprintf(g_census_ss, sizeof g_census_ss, "%s", ss + strlen("single-stored textures: "));
         const char *he = strstr(at, "host extras: "); if (he) snprintf(g_census_he, sizeof g_census_he, "%s", he + strlen("host extras: "));
@@ -79,6 +85,7 @@ int main(void) { @autoreleasepool {
 
     id<MTLTexture> t_nap = tex_mtl(&na_pkg), t_naf = tex_mtl(&na_fill), t_cv1 = tex_mtl(&cv_pkg1), t_cv2 = tex_mtl(&cv_pkg2), t_d24 = tex_mtl(&na_d24), t_lin = tex_mtl(&cv_lin);
     CHECK(t_nap && t_naf && t_cv1 && t_cv2 && t_d24 && t_lin && t_lin.buffer, "all six accounting textures resolve as expected");
+    CHECK(t_lin.allocatedSize >= (16 << 20) && res_bytes(t_lin) == 0, "buffer-backed linear texture reports 0 extra residency bytes");
 
     // Upgrade na_pkg to allow PixelFormatView and verify its metadata survives the upgrade
     id<MTLTexture> t_nap_up = tex_upgrade_pfv(&na_pkg, t_nap, MTLPixelFormatRGBA8Unorm_sRGB);
@@ -198,6 +205,58 @@ int main(void) { @autoreleasepool {
         &sp_n, &sp_meta, &sp_h, &sp_hb, &sp_live, &sp_sh,
         &zc_n, &zc_g, &d24_n);
     CHECK(nlines >= 7 && tot_n == 0 && go_na_n == 0 && zc_n == 0 && d24_n == 0, "all categories return to 0 after release");
+
+    // 5. Residency/census breakdowns: buffer-backed linear textures count 0 extra bytes and a shared resolution-family heap counts once
+    mtl_pool_add(na_mem, na_pool.size); nvn_dirty_add_range(na_mem, na_pool.size);
+    mtl_pool_add(cv_mem, cv_pool.size); nvn_dirty_add_range(cv_mem, cv_pool.size);
+    tex_t lin_a = {.magic = MAGIC('T','E','X',0), .serial = 96101, .pool = &cv_pool, .mem = (uint8_t *)cv_mem + (1 << 20), .off = 1 << 20};
+    lin_a.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_LINEAR, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1, .stride = 2048};
+    nvn_tex_layout(&lin_a.d, &lin_a.L); mtl_tex_init(&lin_a);
+    tex_t lin_b = {.magic = MAGIC('T','E','X',0), .serial = 96102, .pool = &cv_pool, .mem = (uint8_t *)cv_mem + (3 << 20), .off = 3 << 20};
+    lin_b.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_LINEAR, .width = 512, .height = 512, .depth = 1, .levels = 1, .samples = 1, .stride = 2048};
+    nvn_tex_layout(&lin_b.d, &lin_b.L); mtl_tex_init(&lin_b);
+    tex_t fam_a = {.magic = MAGIC('T','E','X',0), .serial = 96103, .pool = &na_pool, .mem = (uint8_t *)na_mem + (8 << 20), .off = 8 << 20};
+    fam_a.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = 1024, .height = 1024, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&fam_a.d, &fam_a.L); mtl_tex_init(&fam_a);
+    tex_t fam_b = {.magic = MAGIC('T','E','X',0), .serial = 96104, .pool = &na_pool, .mem = (uint8_t *)na_mem + (8 << 20), .off = 8 << 20};
+    fam_b.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE, .width = 768, .height = 768, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&fam_b.d, &fam_b.L); mtl_tex_init(&fam_b);
+    mtl_reg_tex(10, &fam_a, NULL); mtl_reg_tex(11, &fam_b, NULL);
+    id<MTLTexture> t_la = tex_mtl(&lin_a), t_lb = tex_mtl(&lin_b);
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> t_fa = tex_by_id(10), t_fb = tex_by_id(11);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(t_la && t_la.buffer && t_lb && t_lb.buffer && res_bytes(t_la) == 0 && res_bytes(t_lb) == 0, "multiple linear textures over one pool buffer count 0 extra residency bytes");
+    CHECK(t_fa && t_fb && t_fa.heap && t_fa.heap == t_fb.heap, "resolution family textures share one placement heap");
+    t_la = nil; t_lb = nil; t_fa = nil; t_fb = nil;
+    settle();
+
+    nlines = census_capture("t_breakdowns", ^{ res_top("t_breakdowns"); mem_census("t_breakdowns"); });
+    unsigned long long rt_objs = 0, rt_tot_mb = 0, rt_ws = 0, rt_gpu = 0, rt_tex_n = 0, rt_tex_mb = 0;
+    int parsed_rt = sscanf(g_restop_line, "%llu objects, %llu MB (Metal's recommended working set %llu MB, GPU allocated %llu MB): textures %llu, %llu MB;",
+                           &rt_objs, &rt_tot_mb, &rt_ws, &rt_gpu, &rt_tex_n, &rt_tex_mb);
+    CHECK(parsed_rt == 6 && rt_tex_mb < 16, "res_top does not double-count buffer-backed linear textures at the pool buffer's size");
+    unsigned long long c_n0 = 0, c_b0 = 0, c_n1 = 0, c_b1 = 0, c_n2 = 0, c_b2 = 0, c_n3 = 0, c_b3 = 0, c_nb = 0, c_bb = 0, c_dr = 0, c_dret = 0, d_addr = 0, d_tex = 0, d_mb = 0, d_naive = 0;
+    int parsed_sum = sscanf(g_census_sum,
+        "textures named by serials, sharing or live descriptors' views %llu, %llu MB; "
+        "only by retired descriptors' views %llu, %llu MB; "
+        "only in the deferred-release queue %llu, %llu MB; "
+        "named by nothing %llu, %llu MB; "
+        "buffers %llu, %llu MB; "
+        "descriptors %llu (%llu retired); "
+        "storage addresses with several Metal textures %llu (%llu extra textures, %llu MB beyond each address's largest allocation, a heap counted once; %llu MB by each texture's own size)",
+        &c_n0, &c_b0, &c_n1, &c_b1, &c_n2, &c_b2, &c_n3, &c_b3, &c_nb, &c_bb, &c_dr, &c_dret, &d_addr, &d_tex, &d_mb, &d_naive);
+    CHECK(nlines >= 7 && parsed_sum == 16, "summary census line parses with heap-deduped and naive figures");
+    CHECK(c_b0 < 16, "mem_census texture total excludes buffer-backed linear texture pool sizes");
+    CHECK(d_addr == 1 && d_tex == 1 && d_mb == 0 && d_naive >= 2, "resolution family sharing one placement heap counts 0 extra MB by allocation vs >=2 MB naively");
+    if (failed) { fprintf(stderr, "  rt: %s", g_restop_line); fprintf(stderr, "  sum: %s", g_census_sum); }
+
+    mtl_tex_release(&lin_a); mtl_tex_release(&lin_b); mtl_tex_release(&fam_a); mtl_tex_release(&fam_b);
+    mtl_alias_drop_pool(&na_pool); mtl_alias_drop_pool(&cv_pool);
+    nvn_dirty_remove_range(na_mem); mtl_pool_del(na_mem);
+    nvn_dirty_remove_range(cv_mem); mtl_pool_del(cv_mem);
+    settle();
+    rh_trim_n(1, NULL); settle();
 
     mtl_sub_commit(); mtl_drain(); free(na_mem); free(cv_mem);
     printf("t_mem_census: %d checks, %d failed\n", checks, failed);

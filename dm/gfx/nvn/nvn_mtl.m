@@ -18878,8 +18878,7 @@ static void ind_fly_put(const char *key, uint64_t ind, uint64_t off, void *buf) 
     g_ind_fly[i].fence = g_fence + 1; g_ind_fly[i].ind = ind; g_ind_fly[i].off = off; g_ind_fly[i].buf = buf; strlcpy(g_ind_fly[i].key, key, CBS_KEY);
     pthread_mutex_unlock(&g_cbs_mu);
 }
-static void cbs_fly_report(uint64_t fence) {
-    pthread_mutex_lock(&g_cbs_mu);
+static void cbs_fly_report_locked(uint64_t fence) {
     for (uint32_t i = 0; i < CBS_FLY; i++) if (g_cbs_fly[i].l && g_cbs_fly[i].fence == fence) {
         const cbs_list *l = g_cbs_fly[i].l; char b[CBS_SHOW * (CBS_KEY + 1) + 32], *e = b; *b = 0;
         for (uint32_t k = 0; k < l->n && k < CBS_SHOW; k++) e += snprintf(e, sizeof b - (size_t)(e - b), "%s%s", k ? " " : "", l->e[k].key);
@@ -18889,6 +18888,15 @@ static void cbs_fly_report(uint64_t fence) {
         const uint32_t *g = (const uint32_t *)((uint8_t *)[(__bridge id<MTLBuffer>)g_ind_fly[i].buf contents] + g_ind_fly[i].off);
         MLOG("[RED]   its indirect dispatch of %s: %u x %u x %u groups now at %#llx", g_ind_fly[i].key, g[0], g[1], g[2], (unsigned long long)g_ind_fly[i].ind);
     }
+}
+static void cbs_fly_report(uint64_t fence) {
+    pthread_mutex_lock(&g_cbs_mu);
+    cbs_fly_report_locked(fence);
+    pthread_mutex_unlock(&g_cbs_mu);
+}
+static void cbs_fly_report_trylock(uint64_t fence) {
+    if (pthread_mutex_trylock(&g_cbs_mu)) return;
+    cbs_fly_report_locked(fence);
     pthread_mutex_unlock(&g_cbs_mu);
 }
 typedef struct {
@@ -30084,10 +30092,22 @@ id<CAMetalDrawable> mtl_present_take_prefetched(void) { return g_prefetched_draw
 
 // Called by the watchdog (no progress): writes the state of all blocking wait points on the graphics side to the log -- who is waiting for whom is visible at a glance (after switching to the Metal 4 submit model there was once a case of "ran to 900 frames then stopped, no failure line")
 void mtl_wait_state_dump(void) {
-    MLOG("wait points: main fence submitted %llu / completed %llu; main allocator fences [%llu %llu %llu]; uploads pending %d, allocators busy [%d %d %d], seq %u, unflushed batch %d; present queue in %llu / done %llu; main command buffer encoding %d, submit thread set %d",
-         (unsigned long long)g_fence, (unsigned long long)g_done, (unsigned long long)g_alloc_fence[0], (unsigned long long)g_alloc_fence[1], (unsigned long long)g_alloc_fence[2],
+    uint64_t fence = atomic_load_explicit(&g_fence, memory_order_relaxed);
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_relaxed);
+    MLOG("wait points: main fence submitted %llu / completed %llu; main allocator fences [%llu %llu %llu]; uploads pending %d, allocators busy [%d %d %d], seq %u, unflushed batch %d; encode started %d head %d busy %d sleeping %d held %d drain %d queued %llu; ubc head %llu / done %llu sleeping %u waiting %u; present queue in %llu / read %llu / done %llu inflight %d link %d suspended %d discard %d; main command buffer encoding %d, submit thread set %d",
+         (unsigned long long)fence, (unsigned long long)done,
+         (unsigned long long)g_alloc_fence[0], (unsigned long long)g_alloc_fence[1], (unsigned long long)g_alloc_fence[2],
          atomic_load(&g_up_pending), atomic_load(&g_up_alloc_busy[0]), atomic_load(&g_up_alloc_busy[1]), atomic_load(&g_up_alloc_busy[2]), g_up_seq, g_up_cb != nil,
-         (unsigned long long)g_pq_in, (unsigned long long)g_pq_done, g_cb != nil, atomic_load(&g_sub_thread_set));
+         __atomic_load_n(&g_rb_started, __ATOMIC_RELAXED), __atomic_load_n(&g_rb_head, __ATOMIC_RELAXED) != NULL,
+         __atomic_load_n(&g_rb_busy, __ATOMIC_RELAXED), __atomic_load_n(&g_rb_sleeping, __ATOMIC_RELAXED),
+         atomic_load(&g_rx_held), atomic_load(&g_rx_drain), (unsigned long long)atomic_load(&g_rx_queued),
+         (unsigned long long)atomic_load(&g_ubc_head), (unsigned long long)atomic_load(&g_ubc_done),
+         atomic_load(&g_ubc_sleeping), atomic_load(&g_ubc_waiting),
+         (unsigned long long)__atomic_load_n(&g_pq_in, __ATOMIC_RELAXED), (unsigned long long)__atomic_load_n(&g_pq_read, __ATOMIC_RELAXED),
+         (unsigned long long)__atomic_load_n(&g_pq_done, __ATOMIC_RELAXED), __atomic_load_n(&g_pq_inflight, __ATOMIC_RELAXED),
+         __atomic_load_n(&g_link_owns_layer, __ATOMIC_RELAXED), atomic_load(&g_present_suspended), atomic_load(&g_present_discard),
+         g_cb != nil, atomic_load(&g_sub_thread_set));
+    if (done < fence) cbs_fly_report_trylock(done + 1);
 }
 uint64_t mtl_alloc_shares(void) { return g_alloc_shares; }   // main submissions that began in the allocator of the one before them
 void mtl_alloc_stats(uint64_t *waits, uint64_t *grown, int *n) { *waits = g_alloc_waits; *grown = g_alloc_grown; *n = g_alloc_n; }   // Main submit allocator pool: how many times it waited, how many times it grew, how many exist now

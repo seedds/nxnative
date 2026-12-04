@@ -190,6 +190,14 @@ Guest threads, their synchronization and how the host schedules them. Each entry
 - **Fix:** spawn `/usr/bin/sample` directly with the PID, one-second duration, `-f` and the unchanged path as separate arguments. Spawn file actions redirect stdout and stderr to `/dev/null`. Setup, spawn, wait, nonzero exit and signal failures retain the failure log; an interrupted wait resumes. The watchdog still exits with `128 + SIGALRM` after sampling.
 - **Found on:** the [static-analysis audit in issue #313](https://github.com/seedds/nxnative/issues/313#issuecomment-6543080671), reproduced with synthetic paths; no game-specific failure is claimed.
 
+### Focus-aware freeze observer dumps state without exiting
+
+- **Symptom:** the picture stops during a player run (especially on iOS, where there is no attached debugger) and `log.txt` has no `[RED]` line and no thread or graphics state dump, because `DM_WATCH` and `DM_WATCH_STALL` are off by default so they do not kill paused or loading games.
+- **Cause:** no non-killing progress observer ran in normal player launches; only `mtl_wait_at`'s non-fast-wake path and the display-link stall fallback logged on their own, missing `fast_wake` fence waits, encode/copy/upload/present waits, guest deadlocks, and kernel hangs.
+- **Fix:** `crash.c` tracks presented frames (`crash_watch_frame`, called across NVN, Vulkan and OpenGL via `dm_guest_frame_tick`) and starts the watchdog thread lazily on the first presented frame when `DM_STALL_LOG` is enabled (default 10 s, `0` off). While focused with no library applet open (`dm_focus_seen() == 1` in `hle_oe.c`) and not host-paused (`!guest_clock_frozen()` in `hle_os.c`, covering background, software keyboard, NVN prepare, archive init and `AlwaysSuspend` applets), if no frame is presented for the threshold it logs `[RED] freeze: no frame presented for …` and calls `crash_dump_now` (at most once per frozen frame and four times per run, without exiting). `thr_bt` and `svc_thread_dump` (`hle_thread.c`) now resume each suspended thread before calling `dladdr` or `fprintf(stderr)`, avoiding self-deadlock on live dumps. `mtl_wait_state_dump` (`nvn_mtl.m`) also reports the encode thread, uniform copy worker, present queue details and (via `pthread_mutex_trylock`) the oldest unfinished command buffer's shaders when `g_done < g_fence`.
+- **Check:** `make -C dm/host/tests GAME=<id> stall-log watch-sample`: verifies `DM_STALL_LOG` parsing, focus/pause hold-off and resume reset, per-frame deduplication, 4-dump cap, lazy thread start, and live non-killing dump invocation.
+- **Found on:** asked for in [issue #2886](https://github.com/seedds/nxnative/issues/2886) (from kencalx's NX18 iPhone freeze diagnostics) and seen in silent iPhone freezes such as [#2098](https://github.com/seedds/nxnative/issues/2098); host-level across all games.
+
 ## Synchronization and address arbitration
 
 ### Wakes signalled after the scheduler lock is let go

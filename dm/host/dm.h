@@ -196,6 +196,8 @@ uint64_t now_ns(void);
 uint64_t guest_ns(void);              // Guest clock (hle_os.c; does not advance while frozen, guest_clock_freeze)
 uint64_t guest_ns_at_host_time(uint64_t host_ns);  // Host Mach-absolute ns projected into the current guest clock
 int guest_clock_pinned(void);  // the guest clock is frozen or DM_DETCLOCK's: guest_ns_at_host_time maps every host time to one
+int guest_clock_frozen(void);  // frozen by guest_clock_freeze_for (background, keyboard, prepare, archive init, applet), not DM_DETCLOCK
+int dm_focus_seen(void);       // hle_oe.c: 1 in focus with no library applet open, 2 out of focus or applet open, 3 background
 uint64_t guest_ticks(void);           // The guest's system counter on that clock: 19.2 MHz, or 31.25 MHz for the Switch 2 (hle_os.c)
 int dm_detclock_enabled(void);
 void guest_clock_freeze(int on);

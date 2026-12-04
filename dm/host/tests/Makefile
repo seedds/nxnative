@@ -308,6 +308,12 @@ $(B)/t_watch_sample: t_watch_sample.c ../crash.c ../dm.h $(GAME_H) | $(B)
 .PHONY: watch-sample
 watch-sample: $(B)/t_watch_sample
 	$(B)/t_watch_sample
+run: stall-log
+$(B)/t_stall_log: t_stall_log.c ../crash.c ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_stall_log.c
+.PHONY: stall-log
+stall-log: $(B)/t_stall_log
+	$(B)/t_stall_log
 $(B)/t_altstack: t_altstack.c t_altstack_stub.c ../crash.c ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -Wno-unused-function -I.. $(GINC) -o $@ t_altstack.c t_altstack_stub.c ../crash.c
 $(B)/t_crash_diag: t_crash_diag.m t_altstack_stub.c ../crash.c ../memstat.m ../dm.h $(GAME_H) | $(B)

@@ -7,7 +7,7 @@
 # Usage: own_compilers.py <dmsh_build.py arguments>   (the environment as for dmsh_build.py)
 #        own_compilers.py --check-metal              only the Metal compiler check: exit 1 with the message when it would stop the build (the NSP script runs it before its shader steps)
 import os, re, sys, runpy, subprocess
-HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import dmsh_chain, tool_lock
+HERE = os.path.dirname(os.path.abspath(__file__)); sys.path.insert(0, HERE); import dmsh_chain, dmsh_pch, tool_lock
 OWN = re.compile(r'(metal_macosx|metal_iphoneos): lock (.*) / actual (?!missing$)(.*)')   # a missing compiler still stops the build
 ALLOW = 'DM_ALLOW_OTHER_METAL'
 XCODE_VERSION = '27.2'   # the Xcode whose Metal compiler dmsh_chain.lock records; README.md names it too
@@ -73,5 +73,6 @@ if __name__ == '__main__':
         if msg: print(msg)
         sys.exit(1 if msg else 0)
     tool_lock.check_tools = check_tools   # dmsh_build.py imports the same module object and calls it through the module
+    dmsh_pch.watch_children()   # a wall clock on the build's waits (GitHub issue #3661): dmsh_build.py is part of the chain version, this file and dmsh_pch.py are not, and a clock on a wait compiles the same code
     sys.argv = [os.path.join(HERE, 'dmsh_build.py'), *sys.argv[1:]]
     runpy.run_path(sys.argv[0], run_name='__main__')

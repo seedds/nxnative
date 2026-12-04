@@ -6,7 +6,7 @@
 # time. The output is byte-identical (checked on a shader of every kind in make(), so a compiler that behaves otherwise builds without the header), so -include-pch is not in the compile records
 # (dmsh_build.py MAC_RECORD, ios_metal.RECORD), and like dmsh_mtlcache.py this file is not part of the chain version: it never changes the code in an output, it only makes one faster and keeps the source's name out of it (_run).
 # One header per compile convention, made at the first compile of a process (about 2 s) and removed when it ends. Environment: DMSH_PCH=0 compiles without it.
-import atexit, os, shutil, subprocess, sys, tempfile, threading
+import atexit, collections, concurrent.futures, os, shutil, subprocess, sys, tempfile, threading
 from typing import cast
 
 SAMPLED = ('texture2d', 'texture2d_array', 'texture3d', 'texturecube', 'texturecube_array', 'depth2d', 'depth2d_array', 'depthcube', 'depthcube_array')
@@ -65,6 +65,69 @@ def spawn_run(args, *, input=None, capture_output=False, timeout=None, check=Fal
         if check and retcode:
             raise subprocess.CalledProcessError(retcode, proc.args, output=stdout, stderr=stderr)
     return subprocess.CompletedProcess(proc.args, retcode, stdout, stderr)
+
+
+CHILD_TIMEOUT = float(os.environ.get('DMSH_SHADER_TIMEOUT', '1800'))   # seconds one worker result may take; 0 leaves the waits as they were, without a clock
+
+
+def running_children(limit=6):
+    """This process's descendants as 'running <etime> <command>'. A Metal compile or a translator that has stopped
+    answering names the shader it is working on in its arguments, which is the one thing a wait that gives up cannot
+    say (GitHub issue #3661). The children that do the work are the leaves - the build hands its own command line to
+    every forked worker - so leaves are listed first, identical command lines are counted once, and a long one keeps
+    its head and its tail and loses the middle, because a Metal compile names its shader at the end of its arguments.
+    -axo, because a build run by the NSP script has no controlling terminal and the plain ps would name nothing"""
+    try:
+        p = subprocess.Popen(['ps', '-axo', 'pid=,ppid=,etime=,command='], stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL, text=True, errors='replace')
+        out = p.communicate()[0] or ''
+    except (OSError, subprocess.SubprocessError):
+        return []
+    kids, rows = collections.defaultdict(list), []
+    for line in out.splitlines():
+        p2 = line.strip().split(None, 3)
+        if len(p2) < 4:
+            continue
+        kids[p2[1]].append(p2[0])
+        if p2[0] != str(p.pid):   # the ps listing names itself
+            rows.append((p2[0], p2[2], p2[3]))
+    mine, seen = {str(os.getpid())}, set()
+    while mine:
+        pid = mine.pop()
+        for child in kids.get(pid, ()):
+            if child in seen:
+                continue
+            seen.add(child); mine.add(child)
+    leaf = {pid for pid in seen if not kids.get(pid)}
+    named = collections.OrderedDict()
+    for pid, etime, cmd in sorted((r for r in rows if r[0] in seen), key=lambda r: (r[0] not in leaf, -int(r[0]))):
+        text = cmd if len(cmd) <= 180 else cmd[:60] + ' … ' + cmd[-110:]
+        named.setdefault(f'running {etime} {text}', []).append(pid)
+    return [f'{len(pids)} × {text}' if len(pids) > 1 else text for text, pids in named.items()][:limit]
+
+
+def watch_children(timeout=CHILD_TIMEOUT):
+    """A wall clock on every future result the shader build waits for. One shader whose translator or Metal compile
+    never returned left the build at its last progress line with no message, no timeout and nothing to read (GitHub
+    issue #3661): the batches are read in the order they were handed out, so every shader behind it waits too. This
+    is installed by own_compilers.py, the wrapper the NSP script builds through, because dmsh_build.py is part of the
+    chain version and a clock on a wait cannot change what is compiled"""
+    if not timeout or getattr(concurrent.futures.Future.result, '_watched', False):
+        return
+    waited_timeout = timeout
+    waited = concurrent.futures.Future.result
+
+    def result(self, timeout=None):   # the name is the one the callers use: `future.result(timeout=...)`
+        try:
+            return waited(self, timeout or waited_timeout)   # a caller's own shorter timeout still stands
+        except concurrent.futures.TimeoutError:
+            still = running_children()
+            sys.exit(f'[RED] the shader build has had no result in {waited_timeout:g} s, so it stops here instead of waiting with no message'
+                     + ('; still running: ' + '; '.join(still) if still else '; no build process is running, so nothing was left to wait for')
+                     + '. DMSH_SHADER_TIMEOUT=0 waits longer; DMSH_PROCS=0 builds in this process, where the command it is stuck on is the last one it starts')
+
+    result._watched = True
+    concurrent.futures.Future.result = result
 
 
 def make(metal):

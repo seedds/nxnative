@@ -40,6 +40,10 @@ No `patches.py` is included. `patch_nso.py` rewrites `main`, `subsdk0`, `sdk` an
     - Before: `56,760` shaders (`465` compute, `27,319` pixel, `28,976` vertex; `39,885` variation pairs), of which `28,632` were unused Maxwell shaders from `.Nin_NX_NVN.` archives.
     - After the split skips the opposite target's graphics archives (`shader_split.py`): `1,614` `.Nin_NX_NVN.` graphics archives skipped upfront (11 `.bfsha.zs`, 1 `ApplicationPackage`, 3 `Lib/*.release.sarc.zs`, 3 `UI/*.blarc.zs`, 4 `Font/*.bfarc.zs`, 1,592 `Effect/*.esetb.byml.zs`; 0 Phive physics files touched), leaving **`28,128`** NVN2 Ampere shaders (`208` compute, `13,703` pixel, `14,217` vertex; `15,244` effect, `8,529` shader, `3,775` lib, `540` layout, `40` main; `19,915` variation pairs, `4,155` supplemental pairs, 0 dangling, 0 `Nin_NX_NVN` rows). Covers 527 / 527 (100%) of unique shader keys requested across all four headless boot logs.
 
+## Found on this game
+
+- [Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`](../../../docs/reference/packing.md#dictionary-compressed-nrozs-modules-are-missed-by-nro_collectpy): `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` is compressed with `zs.zsdic` from `Pack/ZsDic.pack.zs`; `nro_collect.py` now collects it offline in 2.2 s.
+
 ## Open
 
 - 185 of the 28,128 shaders fail to translate (`NotSupportedException: Ampere instruction 310 … is not implemented`, the reasons at the end of the build's `logs/dmsh_build.log`); the opening played without them, and which scenes ask for them is not known.

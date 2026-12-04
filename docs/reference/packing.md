@@ -237,6 +237,13 @@
 - **Fix:** interpret the DFLT block type before decoding with zlib. Require the decoder to consume the whole chunk and produce exactly its declared length within the indexed member size.
 - **Found on:** [LEGO Star Wars: The Skywalker Saga](../../dm/games/010042D00D900000/README.md) 1.10.0. All 551 compressed chunks from 83 shader members in 15 DLC archives decode. The full split adds 984 shader keys to the 98,315 from the updated game and reports no unreadable files.
 
+### TT Games CC4 layout -11 shader archives are unreadable
+
+- **Symptom:** the shader split reports `unsupported CC4 version 2, layout -11` and leaves out the shaders in those DAT archives.
+- **Cause:** the reader only understood layout -13. Layout -11 uses a 32-bit path hash with multiplier `0x199933` and a full 64-bit member offset. Its compressed shader members use headerless RFPK streams inside the same 12-byte chunk framing as OODL and DFLT.
+- **Fix:** select the hash width, hash algorithm, and offset decoding from the index layout. Read the RFPK commands within the enclosing chunk's input and output lengths, including overlapping backreferences. The reader still decodes only named `.nnx_shaders` members.
+- **Found on:** [LEGO CITY UNDERCOVER](../../dm/games/01003A30012C0000/README.md) 1.0.2. [Wanneshey reported the format and diagnosed the missing shaders](https://github.com/seedds/nxnative/issues/3595). The Mac development build reproduced the increase from 331 to 24,063 unique stages, with all five DAT archives readable.
+
 ### TT Games / Double Eleven .DATNX gameplay shaders are missing
 
 - **Symptom:** a provisional build of LEGO Harry Potter Collection renders the launcher and UI/HUD, but 3D characters and environments are invisible in gameplay with hundreds of `[RED] shader <key> is not in the shader map` lines (only 385 shaders extracted from the NROs and `launcher.pkdswitch`).

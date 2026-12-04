@@ -1,9 +1,11 @@
-"""TT Games' CC4 v2 DAT index and shader members (Skywalker Saga).
+"""TT Games' CC4 v2 DAT indices and shader members.
 
 The DAT's little-endian pointer names a big-endian .CC40TAD index. Name
-records form a folder tree, while FNV-1a hashes map full names to the sorted
-file records. Only requested members are read. Layout reference:
+records form a folder tree. Layout -11 uses 32-bit path hashes and full
+64-bit offsets. Layout -13 uses 64-bit FNV-1a hashes and stores packing
+flags in the high byte of the offset. Only shader members are read.
 https://github.com/linterniGamer/Tt-Games-quickbms-scripts/blob/main/files/ttgames_TSS.bms
+https://github.com/seedds/nxnative/issues/3595
 """
 import struct
 import zlib
@@ -49,10 +51,13 @@ def needs_oodle(path):
     return False
 
 
-def name_hash(name):
-    value = 0xcbf29ce484222325
+def name_hash(name, kind=-13):
+    if kind == -11:
+        value, prime, mask = 0x811c9dc5, 0x199933, 0xffffffff
+    else:
+        value, prime, mask = 0xcbf29ce484222325, 1099511628211, 0xffffffffffffffff
     for byte in name.replace('/', '\\').lstrip('\\').upper().encode('utf-8'):
-        value = ((value ^ byte) * 1099511628211) & 0xffffffffffffffff
+        value = ((value ^ byte) * prime) & mask
     return value
 
 
@@ -66,20 +71,22 @@ def entries(path):
         if header is None: return None
         offset, length, h = header
         hlen, _, kind, version, count, names, strings = struct.unpack('>I8si4I', h)
-        if version != 2 or kind != -13: raise ValueError(f'{path}: unsupported CC4 version {version}, layout {kind}')
+        if version != 2 or kind not in (-11, -13): raise ValueError(f'{path}: unsupported CC4 version {version}, layout {kind}')
         if hlen + 4 != length: raise ValueError(f'{path}: CC4 index length disagrees with its header')
+        hash_record = struct.Struct('>I' if kind == -11 else '>Q')
         names_at = 32 + strings + 4
         files_at = names_at + 12 * names + 8
         hashes_at = files_at + 16 * count
+        hashes_size = hash_record.size * count
         _range(32, strings, length, 'CC4 name strings')
         _range(names_at, 12 * names + 8, length, 'CC4 name records')
-        _range(files_at, 24 * count, length, 'CC4 files and hashes')
+        _range(files_at, 16 * count + hashes_size, length, 'CC4 files and hashes')
         f.seek(offset); data = f.read(length)
     if len(data) != length: raise ValueError(f'{path}: truncated CC4 index')
     if struct.unpack_from('>iI', data, files_at - 8) != (kind, count): raise ValueError(f'{path}: CC4 file counts disagree')
     hashes = {}
     for i in range(count):
-        key = struct.unpack_from('>Q', data, hashes_at + 8 * i)[0]
+        key = hash_record.unpack_from(data, hashes_at + hash_record.size * i)[0]
         if key in hashes: raise ValueError(f'{path}: duplicate CC4 file hash')
         hashes[key] = i
     folders, out = {0: ''}, []
@@ -96,10 +103,10 @@ def entries(path):
         if not file_id and i != names - 1:
             folders[i] = full + '/'; continue
         if not full.lower().endswith('.nnx_shaders'): continue
-        key = name_hash(full)
+        key = name_hash(full, kind)
         if key not in hashes: raise ValueError(f'{path}/{full}: no matching CC4 file hash')
         encoded, stored, raw = struct.unpack_from('>QII', data, files_at + 16 * hashes[key])
-        at = encoded & 0x00ffffffffffffff   # top byte carries the packing flags, not the file address
+        at = encoded if kind == -11 else encoded & 0x00ffffffffffffff
         raw &= 0x7fffffff
         _range(at, stored, offset, f'{path}/{full}')
         if not 0 < raw <= MAX_MEMBER: raise ValueError(f'{path}/{full}: invalid shader member length {raw}')
@@ -126,11 +133,60 @@ def _inflate_dflt(data, size, name):
     return out
 
 
+def _inflate_rfpk(data, size, name):
+    """Decode TT's headerless RFPK bytecode within the enclosing chunk lengths."""
+    out = bytearray()
+    pos = 0
+    while pos < len(data):
+        op = data[pos]
+        pos += 1
+        distance = match = 0
+        if op < 0x80:
+            if pos >= len(data): raise ValueError(f'{name}: truncated RFPK command')
+            literal = (op >> 2) & 3
+            match = (op >> 4) + 3
+            distance = ((op & 3) << 8) + data[pos] + 1
+            pos += 1
+        elif op < 0xc0:
+            if pos + 2 > len(data): raise ValueError(f'{name}: truncated RFPK command')
+            hi, lo = data[pos:pos + 2]
+            literal = hi >> 6
+            match = (op & 63) + 4
+            distance = ((hi & 63) << 8) + lo + 1
+            pos += 2
+        elif op < 0xe0:
+            if pos + 3 > len(data): raise ValueError(f'{name}: truncated RFPK command')
+            hi, lo, extra = data[pos:pos + 3]
+            literal = (op >> 3) & 3
+            match = ((op & 7) << 7) + extra + 5
+            distance = (hi << 8) + lo + 1
+            pos += 3
+        elif op < 0xfc:
+            literal = 4 * (op - 0xdf)
+        else:
+            literal = op & 3
+
+        if pos + literal > len(data): raise ValueError(f'{name}: truncated RFPK literals')
+        if len(out) + literal + match > size: raise ValueError(f'{name}: RFPK output exceeds chunk length')
+        out.extend(data[pos:pos + literal])
+        pos += literal
+        if match:
+            start = len(out) - distance
+            if start < 0: raise ValueError(f'{name}: invalid RFPK backreference')
+            # An overlapping copy repeats the bytes leading up to the write position.
+            seed = out[start:start + min(distance, match)]
+            repeats, tail = divmod(match, len(seed))
+            out.extend(seed * repeats)
+            out.extend(seed[:tail])
+    if len(out) != size: raise ValueError(f'{name}: RFPK output disagrees with chunk length')
+    return bytes(out)
+
+
 def read(f, entry, decode):
     """Decode a bounded member, using the game's own Oodle for OODL chunks."""
     name, offset, stored, size = entry
     f.seek(offset); tag = f.read(4); f.seek(offset)
-    if tag not in (b'OODL', b'DFLT'):
+    if tag not in (b'OODL', b'DFLT', b'RFPK'):
         if stored != size: raise ValueError(f'{name}: unsupported TT Games compression {tag!r}')
         data = f.read(size)
         if len(data) != size: raise ValueError(f'{name}: truncated stored member')
@@ -150,6 +206,8 @@ def read(f, entry, decode):
             chunk = data
         elif tag == b'DFLT':
             chunk = _inflate_dflt(data, raw, name)
+        elif tag == b'RFPK':
+            chunk = _inflate_rfpk(data, raw, name)
         else:
             chunk = decode(data, raw)
         if len(chunk) != raw: raise ValueError(f'{name}: Oodle returned the wrong length')

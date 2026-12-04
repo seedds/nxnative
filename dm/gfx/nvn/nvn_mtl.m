@@ -10997,12 +10997,14 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, in
     MTLTextureType have = t.textureType;
     // A one-layer 2D texture in a cube slot has no cube view (Pokémon Legends: Z-A binds one to a cube sampler on its character creation screen, a placeholder for an environment map): the zero cube,
     // a defined read, instead of a type mismatch whose reads are undefined. The same for a 2D array of fewer than 6 layers, which is how the host holds some 2D textures (Mario Kart 8 Deluxe binds
-    // an NVN 2D texture, format 0x44, at slot 10 of two pixel shaders that declare a cube there, as a race loads)
+    // an NVN 2D texture, format 0x44, at slot 10 of two pixel shaders that declare a cube there, as a race loads), or a 3D texture (The Game of Life 2's outfit shaders).
     int fallback = 0;
-    if ((want == MTLTextureTypeCube || want == MTLTextureTypeCubeArray) && (have == MTLTextureType2D || (have == MTLTextureType2DArray && t.arrayLength < 6))) {
-        // Uniform-controlled branches can leave unused cube inputs holding 2D descriptors (Echoes of Wisdom).
+    if ((want == MTLTextureTypeCube || want == MTLTextureTypeCubeArray) &&
+        (have == MTLTextureType2D || have == MTLTextureType3D || (have == MTLTextureType2DArray && t.arrayLength < 6))) {
+        // Uniform-controlled branches can leave unused cube inputs holding incompatible descriptors (Echoes of Wisdom).
         // Binding alone cannot establish that a mismatched input is sampled; this supported fallback is informational.
-        static int noted; if (!noted++) MLOG("cube binding fallback: texture ID %d has a 2D descriptor; zero cube bound (the shader may leave this input unused)", tid);
+        static int noted; if (!noted++) MLOG("cube binding fallback: texture ID %d has a %s descriptor; zero cube bound (the shader may leave this input unused)",
+                                             tid, have == MTLTextureType3D ? "3D" : "2D");
         fallback = 1;
     // The same for a 2D texture or 2D array in a 3D slot: Metal makes a 3D view only of a 3D texture. Batman: Arkham Knight's shaders sample a volume through separate texture slots where
     // the game has left 2D render targets bound (553c51835a24a36a samples separate slot 2 as 3D at world coordinates, the slot holding a 720x406 RGBA16F target), from the first frames of
@@ -11011,11 +11013,12 @@ static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, in
         static int noted; if (!noted++) MLOG("3D binding fallback: texture ID %d is %s %lux%lu (Metal format %lu); zero 3D texture bound", tid, have == MTLTextureType2D ? "2D" : "a 2D array",
                                              (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.pixelFormat);
         fallback = 1;
-    // The inverse: a 3D texture left bound in a 2D array slot (Ocarina of Time's UI merge shaders leave a volume bound in slot 7 while the active branch skips sampling it).
-    // Metal cannot view a 3D texture as a 2D array; bind a zero 2D array of the shader's declared pixel class. What the Switch reads if sampled is not known
-    } else if (want == MTLTextureType2DArray && have == MTLTextureType3D) {
-        static int noted; if (!noted++) MLOG("2D array binding fallback: texture ID %d is 3D %lux%lux%lu (Metal format %lu); zero 2D array bound (the shader may leave this input unused)", tid,
-                                             (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth, (unsigned long)t.pixelFormat);
+    // Metal cannot view a 3D texture as 2D or 2D array. The Game of Life 2's board water binds one as 2D. Ocarina of Time's UI merge shaders bind one as 2D array
+    // while the active branch skips sampling it. What the Switch reads if sampled is not known.
+    } else if ((want == MTLTextureType2D || want == MTLTextureType2DArray) && have == MTLTextureType3D) {
+        const char *type = want == MTLTextureType2D ? "2D" : "2D array";
+        static int noted; if (!noted++) MLOG("%s binding fallback: texture ID %d is 3D %lux%lux%lu (Metal format %lu); zero %s bound (the shader may leave this input unused)",
+                                             type, tid, (unsigned long)t.width, (unsigned long)t.height, (unsigned long)t.depth, (unsigned long)t.pixelFormat, type);
         fallback = 1;
     }
     if (!fallback) return nil;

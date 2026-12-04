@@ -468,6 +468,7 @@ class ShaderTable(unittest.TestCase):
         producer = 'struct hull {\n    float2 uv;\n    spvUnsafeArray<float4, 2> lighting;\n};'
         consumer = 'struct domain {\n    float2 texcoord;\n    spvUnsafeArray<float4, 2> inputs;\n};'
         out = vs.tess_layout(producer, 'hull', [{'name': 'uv', 'location': 0}, {'name': 'lighting', 'location': 1}])
+        assert out is not None
         self.assertEqual(out[0], 48)
         self.assertEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 1}]))
         self.assertNotEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 2}]))

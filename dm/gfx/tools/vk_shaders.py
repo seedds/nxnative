@@ -675,9 +675,9 @@ def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     scratch = {20, 22, 26, 27, 28, 29, 30}
     for token in res:
         if token[0] not in 'ubpUBTSq': continue
-        slot, _, count = token.split('=', 1)[1].split('@')[0].partition('*')
-        count = int(count) if count and token[0].islower() else 1
-        if scratch.intersection(range(int(slot), int(slot) + count)):
+        slot, _, span = token.split('=', 1)[1].split('@')[0].partition('*')
+        n_slots = int(span) if span and token[0].islower() else 1
+        if scratch.intersection(range(int(slot), int(slot) + n_slots)):
             scratch = None
             break
     if stage == 'tesc':

@@ -29,6 +29,10 @@
 // (allowed = 0), and when the frames step to a longer hold anyway. Arming lapses after GPU_KEEP_ARMED_NS at the shortest hold with no sustain, so the keeper sleeps again until the
 // next longer hold. A sustain the game still steps out of within GPU_KEEP_RELAPSE_NS did not hold the shortest hold: after GPU_KEEP_SUSTAIN_TRIES of those in a row, sustain is
 // disarmed and cannot be armed for GPU_KEEP_SUSTAIN_COOL_NS, doubled after each further such run. A game that never relapses after a won probe never sustains.
+//
+// A sustain does not need the GPU full, only busy enough that macOS keeps its clock: filling every idle gap held Tears of the Kingdom at 98% active and cost about 2.5 W of
+// GPU (6.7 W against 4.2 W, M3 Pro, PR #3613). So with busy set (0 < busy < 1; DM_GPU_KEEP_BUSY, GPU_KEEP_BUSY by default) a sustain spins at most until the frame's own GPU
+// time plus the spinning reaches that share of the shortest period, in each period (nvn_gpu_keep_budget_ns). A probe still fills every gap: the clock has to rise there.
 #pragma once
 #include <stdint.h>
 
@@ -46,6 +50,7 @@
 #define GPU_KEEP_ARMED_NS 60000000000ull    // sustain: armed this long at the shortest hold with no sustain lapses
 #define GPU_KEEP_SUSTAIN_TRIES 2            // sustain: sustains in a row the game steps out of within GPU_KEEP_RELAPSE_NS before it is disarmed
 #define GPU_KEEP_SUSTAIN_COOL_NS 60000000000ull // sustain: the wait before it can be armed again after that, doubled after each further such run
+#define GPU_KEEP_BUSY 0.8                   // sustain: the share of the shortest period the frame's GPU time and the spinning fill together, by default
 
 enum { GPU_KEEP_IDLE, GPU_KEEP_PROBE, GPU_KEEP_COOL, GPU_KEEP_DONE, GPU_KEEP_SUSTAIN };
 enum { GPU_KEEP_EV_NONE, GPU_KEEP_EV_START, GPU_KEEP_EV_WON, GPU_KEEP_EV_LOST, GPU_KEEP_EV_STOPPED, GPU_KEEP_EV_SCRIPTED, GPU_KEEP_EV_SUSTAIN, GPU_KEEP_EV_SUSTAIN_END };
@@ -73,6 +78,7 @@ typedef struct {
     uint64_t block_ns;  // sustain: the current wait after GPU_KEEP_SUSTAIN_TRIES failed sustains
     uint32_t relapses;  // sustain: times it was armed
     double relapse_s;   // sustain: seconds from the won probe to the longer hold that armed it last
+    double busy;        // sustain: the caller's share of each shortest period to keep the GPU busy (0 or 1 and above: every idle gap)
 } nvn_gpu_keep;
 
 static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period > k->p_min * GPU_KEEP_LONGER; }
@@ -80,6 +86,13 @@ static inline int nvn_gpu_keep_scripted(const nvn_gpu_keep *k) { return k->p_min
 static inline int nvn_gpu_keep_spin(const nvn_gpu_keep *k) { return k->state == GPU_KEEP_PROBE || k->state == GPU_KEEP_SUSTAIN; }
 static inline void nvn_gpu_keep_sustain_start(nvn_gpu_keep *k, uint64_t now) { k->state = GPU_KEEP_SUSTAIN; k->t_state = now; k->t_light = 0; k->t_armed = now; k->sustains++; }
 static inline void nvn_gpu_keep_sustain_end(nvn_gpu_keep *k, uint64_t now) { k->state = GPU_KEEP_IDLE; k->t_armed = now; }
+
+// The spinning a sustain may do in one shortest period (ns), given a frame's recent GPU time (< 0: not known); UINT64_MAX when not limited (a probe, or busy unset).
+static inline uint64_t nvn_gpu_keep_budget_ns(const nvn_gpu_keep *k, double gpu_ms) {
+    if (k->state != GPU_KEEP_SUSTAIN || !(k->busy > 0) || k->busy >= 1 || !(k->p_min > 0)) return UINT64_MAX;
+    double ms = k->busy * k->p_min * 1e3 - (gpu_ms > 0 ? gpu_ms : 0);
+    return ms > 0 ? (uint64_t)(ms * 1e6) : 0;
+}
 
 static inline void nvn_gpu_keep_try_clear(nvn_gpu_keep *k, uint64_t now) {
     if (k->short_n >= GPU_KEEP_SETTLE && now >= k->t_short && now - k->t_short >= GPU_KEEP_HOLD_NS) {

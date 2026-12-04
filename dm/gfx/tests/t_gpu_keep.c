@@ -213,6 +213,24 @@ int main(void) {
     CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && !k.armed, "GPU_KEEP_ARMED_NS with no sustain: lapses");
     CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "lapsed: a heavy GPU at the shortest hold does not sustain");
 
+    // A lighter sustain: with busy set, the spinning in each shortest period tops the frame's GPU time up to busy of the period
+    k = (nvn_gpu_keep){0}; k.sustain = 1; k.busy = 0.8; t = 0;
+    feed(&k, T1, 60, &t);
+    k.state = GPU_KEEP_PROBE;
+    CHECK(nvn_gpu_keep_budget_ns(&k, 8) == UINT64_MAX, "a probe is never limited: the clock has to rise");
+    k.state = GPU_KEEP_SUSTAIN;
+    uint64_t b = nvn_gpu_keep_budget_ns(&k, 8);
+    CHECK(b > 5320000 && b < 5350000, "sustaining, 8 ms of GPU at 60 fps and busy 0.8: about 5.33 ms of spinning a period");
+    CHECK(nvn_gpu_keep_budget_ns(&k, 14) == 0, "the frame alone over busy of the period: no spinning");
+    b = nvn_gpu_keep_budget_ns(&k, -1);
+    CHECK(b > 13320000 && b < 13350000, "GPU time not known: tops up from zero");
+    k.busy = 1;
+    CHECK(nvn_gpu_keep_budget_ns(&k, 8) == UINT64_MAX, "busy 1: every idle gap, as before");
+    k.busy = 0;
+    CHECK(nvn_gpu_keep_budget_ns(&k, 8) == UINT64_MAX, "busy unset: every idle gap");
+    k.busy = 0.8; k.state = GPU_KEEP_IDLE;
+    CHECK(nvn_gpu_keep_budget_ns(&k, 8) == UINT64_MAX, "not sustaining: not limited (nothing spins)");
+
     // Sustain off (the default of a zeroed keeper and of the Mac): a won probe stops at once, as before
     k = (nvn_gpu_keep){0}; t = 0;
     feed(&k, T1, 60, &t); feed(&k, T2, 1, &t);

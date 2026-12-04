@@ -26,3 +26,7 @@ sys_resource	0x0
 depth_mode	zero
 shader_groups	.DAT/=romfs
 shader_note	LEGO CITY UNDERCOVER shaders
+
+# The game advances by elapsed time. Use one display tick per frame at 60 Hz.
+fps_target	60
+present_interval	display

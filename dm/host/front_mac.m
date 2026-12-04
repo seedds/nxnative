@@ -462,11 +462,7 @@ static int pro_gc_stick_nonzero(GCController *c, int right) {
     id<GCDirectionPadElement> u = c.input.unmappedInput.dpads[right ? GCInputRightThumbstick : GCInputLeftThumbstick];
     return u && (u.xAxis.value != 0.f || u.yAxis.value != 0.f);
 }
-static void pad_read(GCExtendedGamepad *g) {
-    if (!g_in.pad_on) return;
-    hq_poll(); if (hq_blocks_input(g_hq.phase)) return;
-    int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller);
-    if (p < 0 && (!g_press_to_join || pad_gc_unread(g.controller))) return;   // a controller read from its HID reports: GameController's controller of it stays unread
+static uint64_t pad_gc_buttons(GCExtendedGamepad *g) {
     uint64_t m = dm_pad_face(g);   // by position, a Nintendo pad by its labels
     #define K(btn, bit) if (btn.isPressed) m |= bit
     K(g.leftShoulder, DM_BTN_L); K(g.rightShoulder, DM_BTN_R);
@@ -476,8 +472,16 @@ static void pad_read(GCExtendedGamepad *g) {
     K(g.buttonMenu, DM_BTN_PLUS); K(g.buttonOptions, DM_BTN_MINUS); K(g.leftThumbstickButton, DM_BTN_LS); K(g.rightThumbstickButton, DM_BTN_RS);   // nil on pads without them: not pressed
     K(g.dpad.left, DM_BTN_LEFT); K(g.dpad.up, DM_BTN_UP); K(g.dpad.right, DM_BTN_RIGHT); K(g.dpad.down, DM_BTN_DOWN);
     #undef K
+    return m;
+}
+static void pad_read(GCExtendedGamepad *g) {
+    if (!g_in.pad_on) return;
+    hq_poll(); if (hq_blocks_input(g_hq.phase)) return;
+    int p = g_merge ? 0 : pad_slot_of(&g_slots, (__bridge const void *)g.controller);
+    if (p < 0 && (!g_press_to_join || pad_gc_unread(g.controller))) return;   // a controller read from its HID reports: GameController's controller of it stays unread
+    uint64_t m = pad_gc_buttons(g);
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: it joins at its first button
-        GCController *c = g.controller; if (!m || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
+        GCController *c = g.controller; if (!pad_slot_ready(&g_slots, (__bridge const void *)c, m) || (p = pad_join((__bridge const void *)c, pad_name(c))) < 0) return;
         g_held[p] = c; pad_lights(c, p); dm_motion_attach(c, p); pads_motion_changed(nil);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers (front_ctrl_support)
@@ -711,7 +715,7 @@ static void hidpad_read(hid_pad *d) {
     if (!g_in.pad_on || hq_blocks_input(g_hq.phase)) return;
     int p = hidpad_player(d), full = hidpad_full(d);
     uint64_t m = full ? d->pro_m : pad_hid_buttons(&d->st);
-    if (p < 0 && (!hidpad_first_press(d) || !m || (p = pad_join(d, d->name)) < 0)) return;   // joins at its first button
+    if (p < 0 && (!hidpad_first_press(d) || !pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0)) return;   // joins at its first button
     hidpad_show_player(d, p, m);
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
     if (full) { pad_set(p, m, d->pro_s[0], d->pro_s[1], d->pro_s[2], d->pro_s[3]); return; }
@@ -754,7 +758,7 @@ static void gippad_read(gip_pad *d) {
     hq_poll();   // Home and the prompt's A and B come from these pads too
     if (hq_blocks_input(g_hq.phase)) return;
     int p = g_merge ? 0 : pad_slot_of(&g_slots, d);
-    if (p < 0 && (!g_press_to_join || !d->st.buttons || (p = pad_join(d, d->name)) < 0)) return;   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
+    if (p < 0 && (!g_press_to_join || !pad_slot_ready(&g_slots, d, d->st.buttons) || (p = pad_join(d, d->name)) < 0)) return;   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
     pad_set(p, d->st.buttons, d->st.s[0], d->st.s[1], d->st.s[2], d->st.s[3]);
 }
@@ -796,7 +800,7 @@ static void s2pad_read(s2_pad *d) {
     int p = s2pad_player(d);
     uint64_t m; int32_t s[4]; if (!s2_pad_input(&d->st, &m, s)) return;
     if (p < 0) {   // DM_PAD_PRESS_TO_JOIN=1: joins at its first button
-        if (!g_press_to_join || !m || (p = pad_join(d, d->name)) < 0) return;
+        if (!g_press_to_join || !pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_switch2_rumble);   // its rumble goes over Bluetooth, not to a Core Haptics engine
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
@@ -838,7 +842,7 @@ static void jc1pad_read(jc1_pad *d) {
     int p = jc1pad_player(d);
     uint64_t m; int32_t s[4]; if (!jc1_pad_state(d, &m, s)) return;
     if (p < 0) {   // joins at its first button
-        if (!m || (p = pad_join(d, d->name)) < 0) return;
+        if (!pad_slot_ready(&g_slots, d, m) || (p = pad_join(d, d->name)) < 0) return;
         dm_haptics_apple_set_sink(p, dm_jc1_rumble);
     }
     if (cp_poll()) return;   // the controller applet's prompt has the controllers
@@ -1053,6 +1057,42 @@ static int kbd_can_input(void) { return g_in.kbd_on; }
 static cp_phase kbd_prompt_phase(void) { return g_cp.phase; }
 static void kbd_prompt_key(int confirm, int cancel) { if (cancel) g_cp_cancel = 1; else if (confirm) g_cp_confirm = 1; cp_poll(); }
 static void kbd_publish(int p, uint64_t btn, int32_t lx, int32_t ly, int32_t rx, int32_t ry) { dm_pad_set_player(p, btn, lx, ly, rx, ry); }
+static void pads_reassign(void) {
+    if (g_merge) return;
+    key_state_clear(&g_key_state); push();
+    kbd_hid_release();
+    g_kbd_slot = -1;
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        if (g_held[p]) {
+            if (!jc1_gc_unread(g_held[p])) pad_lights(g_held[p], -1);
+            dm_motion_detach(g_held[p], p);
+            g_held[p] = nil;
+        }
+        dm_haptics_apple_controller(p, nil);
+        dm_haptics_apple_set_sink(p, NULL);
+        dm_motion_clear_hid(p);
+        dm_motion_clear_joy(p, 0); dm_motion_clear_joy(p, 1);
+        dm_joy_set(p, 0, 0, 0, 0); dm_joy_set(p, 1, 0, 0, 0);
+        dm_joy_attach(p, 0);
+        dm_pad_set_player(p, 0, 0, 0, 0, 0);
+    }
+    for (hid_pad *d = g_hidpads; d; d = d->next) { d->sink = 0; hidpad_lights(d, -1); }
+    pad_slots_reset(&g_slots);
+    for (GCController *c in GCController.controllers)
+        if (c.extendedGamepad && !pad_gc_unread(c) && pad_gc_buttons(c.extendedGamepad)) pad_slot_hold_until_release(&g_slots, (__bridge const void *)c);
+    for (hid_pad *d = g_hidpads; d; d = d->next)
+        if (hidpad_full(d) ? d->pro_m : pad_hid_buttons(&d->st)) pad_slot_hold_until_release(&g_slots, d);
+    for (gip_pad *d = g_gippads; d; d = d->next)
+        if (d->st.buttons) pad_slot_hold_until_release(&g_slots, d);
+    for (s2_pad *d = dm_switch2_pads(); d; d = d->next) { uint64_t m; int32_t s[4]; if (s2_pad_input(&d->st, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) { uint64_t m; int32_t s[4]; if (jc1_pad_state(d, &m, s) && m) pad_slot_hold_until_release(&g_slots, d); }
+    if (g_kbd_own) pad_slot_take(&g_slots, &g_kbd_owner, "keyboard");
+    g_press_to_join = 1;
+    for (jc1_pad *d = g_jc1_pads; d; d = d->next) jc1_pad_sync(d);
+    pads_changed(nil);
+    cp_poll();
+    LOG("front end: player slots cleared; press a button on each controller to reassign");
+}
 static void pads_start(void) {
     key_map_default(&g_keys); key_state_clear(&g_key_state); pad_map_default(&g_padmap);
     const char *km = getenv("DM_KEYMAP"), *pm = getenv("DM_PAD_MAP");
@@ -1072,8 +1112,7 @@ static void pads_start(void) {
         indep_kbd = kbd_hid_start(&kf);
     }
     g_kbd_sep = kbd_sep || (kbd_each && !indep_kbd);
-    static const char kbd = 0;
-    if (g_kbd_own) pad_slot_take(&g_slots, &kbd, "keyboard");   // holds player 1 for good
+    if (g_kbd_own) pad_slot_take(&g_slots, &g_kbd_owner, "keyboard");   // holds player 1 for good
     LOG("front end: %s", g_merge ? "every controller is player 1 (DM_PAD_MERGE)" : indep_kbd ? "each keyboard and each controller a player of its own (DM_KBD_PLAYER=each)"
                                                                            : g_kbd_sep ? "all keyboards share one separate player, joining on first mapped key press (DM_KBD_PLAYER=separate)"
                                                                            : g_kbd_own ? "the keyboard is player 1, each controller a player of its own from player 2 on (DM_KBD_PLAYER=own)"
@@ -1105,6 +1144,15 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     int enabled = !dm_stick_motion_enabled();
     dm_stick_motion_set(enabled);
     sender.state = enabled ? NSControlStateValueOn : NSControlStateValueOff;
+}
+- (void)reassignPlayers:(NSMenuItem *)sender {
+    (void)sender;
+    pads_reassign();
+}
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleStickMotion:)) item.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+    if (item.action == @selector(reassignPlayers:)) return !g_merge;
+    return YES;
 }
 - (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
 - (void)mouseDragged:(NSEvent *)e {
@@ -2247,6 +2295,9 @@ void front_run(void (*guest)(void)) {
         stickMotion.target = v;
         stickMotion.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         stickMotion.state = dm_stick_motion_enabled() ? NSControlStateValueOn : NSControlStateValueOff;
+        NSMenuItem *reassign = [controls addItemWithTitle:@"Reassign Players" action:@selector(reassignPlayers:) keyEquivalent:@"p"];
+        reassign.target = v;
+        reassign.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
         [[bar insertItemWithTitle:@"Controls" action:nil keyEquivalent:@"" atIndex:bar.numberOfItems - 1] setSubmenu:controls];
         g_shot_target = [DmShotTarget new];
         [wm addItem:NSMenuItem.separatorItem];

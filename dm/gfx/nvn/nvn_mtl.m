@@ -3898,6 +3898,21 @@ static uint64_t sub_place(const post_rec *r, uint64_t c0, uint64_t c1) {
     g_line_fence = fence;
     return off;
 }
+// Publish a 16-byte NVNcounterData {counter, timestamp} with counter stored before a release store of timestamp:
+// lockless pollers (such as Unreal Engine 4.27's RHIGetRenderQueryResult) spin on timestamp != 0 without nvnSyncWait
+// and immediately read counter, so ARM64 must not expose the new timestamp before the counter value lands.
+static inline void post_counter_publish(uint64_t addr, uint64_t counter, uint64_t ts) {
+    if (!(addr & 7)) {
+        _Atomic uint64_t *dst = (_Atomic uint64_t *)(uintptr_t)addr;
+        atomic_store_explicit(&dst[0], counter, memory_order_relaxed);
+        atomic_store_explicit(&dst[1], ts, memory_order_release);
+    } else {
+        memcpy((void *)(uintptr_t)addr, &counter, sizeof counter);
+        atomic_thread_fence(memory_order_release);
+        memcpy((void *)(uintptr_t)(addr + sizeof counter), &ts, sizeof ts);
+    }
+    nvn_shadow_writeback(addr, 16);
+}
 static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
     // A guest SyncWait may run completion on a thread whose outer pool never drains.
     // MTLBuffer.contents may autorelease its receiver; keep that lifetime inside the completed copy.
@@ -3921,9 +3936,9 @@ static void post_run(post_rec *r, uint64_t c0, uint64_t c1) {
             if (ops[i].mode == VIS_ZERO) { g_vis_acc = 0; continue; }
             vis_list *l = ops[i].vis;
             for (int k = 0; k < l->n; k++) { g_vis_acc += ((const uint64_t *)((__bridge id<MTLBuffer>)l->s[k].buf).contents)[l->s[k].slot]; CFRelease(l->s[k].buf); }
-            free(l); if (ops[i].mode == VIS_REPORT) { uint64_t rec[2] = {g_vis_acc, gpu_ticks()}; memcpy((void *)ops[i].addr, rec, sizeof rec); nvn_shadow_writeback(ops[i].addr, sizeof rec); }
+            free(l); if (ops[i].mode == VIS_REPORT) post_counter_publish(ops[i].addr, g_vis_acc, gpu_ticks());
         }
-        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off), rec[2] = {0, t}; memcpy((void *)ops[i].addr, rec, sizeof rec); nvn_shadow_writeback(ops[i].addr, sizeof rec); }   // a timestamp report's counter field is 0, as on the GPU (see rc_value)
+        else { uint64_t t = rep_ticks(&ops[i], sc, seg_last, c0, c1, off); post_counter_publish(ops[i].addr, 0, t); }   // a timestamp report's counter field is 0, as on the GPU (see rc_value)
     }
     // Forwarded counter values expire once their CPU-visible reports have landed.
     // This precedes event publication so a released CPU writer is never hidden by stale knowledge.

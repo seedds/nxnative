@@ -664,10 +664,10 @@ Most service calls can be found before they crash, before the first boot or the 
 
 ### Controls on an emulated single Joy-Con
 
-- **Symptom:** a game that asks for SL and SR together stays on its title screen when played with the Mac keyboard or scripted input.
+- **Symptom:** a game that asks for SL and SR together stays on its title screen when played with the Mac keyboard, scripted input, an extended gamepad, the iOS touch gamepad, or a lone Joy-Con on iOS.
 - **Symptom:** WASD moves the player a quarter turn off in a game that requests horizontal Joy-Con hold.
-- **Cause:** the whole controller's input carried no rail buttons, and `single_joy_fold` copied the stick axes into the chosen Joy-Con's upright coordinates. A real Joy-Con reports its axes in its own frame. The game rotates those coordinates based on how the player holds it.
-- **Fix:** `front_mac.m` sends SL and SR from **[** and **]**. `DM_KEYS` and `DM_CTL` accept `SL` and `SR`, and `DM_REC` writes them. `single_joy_fold` maps the rail buttons to the chosen side and converts whole-controller stick axes to that side's upright frame when the game has set horizontal hold. `fill_joy` continues to take real Joy-Con state directly. `t_hid` checks both sides, the default vertical mapping, FullKey filtering and the recording format.
+- **Cause:** the whole controller's input carried no rail buttons, and `single_joy_fold` kept buttons and stick axes in the chosen Joy-Con's upright coordinates. A real Joy-Con reports its buttons and stick in its own upright frame, and the game rotates them based on how the player holds it; in horizontal hold, the rail buttons SL and SR act as the left and right shoulders.
+- **Fix:** `front_mac.m` and `DmGamepad.m` send SL and SR from **[** and **]**. `DM_KEYS` and `DM_CTL` accept `SL` and `SR`, and `DM_REC` writes them. When the game sets horizontal hold (`SetNpadJoyHoldType(Horizontal)`), `single_joy_fold` maps whole-controller `L`/`R` shoulders (as well as explicit `SL`/`SR`) to the chosen side's `SL`/`SR`, inverse-rotates the four sideways diamond positions (`A`/`B`/`X`/`Y` and D-pad equivalents) to upright Joy-Con buttons, and converts stick axes to that side's upright frame—covering lone iOS Joy-Cons, the iOS touch gamepad, extended gamepads on Mac and iOS, and keyboards. Vertical hold keeps the upright mapping, and `fill_joy` continues to take real Joy-Con state directly. `t_hid` checks both sides, horizontal and vertical mappings, FullKey filtering and the recording format.
 - **Found on:** [Super Mario Party 1.1.0](../../dm/games/010036B0034E4000/README.md).
 
 ### Live controller motion

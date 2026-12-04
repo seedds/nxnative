@@ -1941,7 +1941,28 @@ static void t_single_joy_fallback(void) {
     st = npad_of(id, STYLE_JOYRIGHT);
     CHECK(st.buttons == (DM_BTN_RSL | DM_BTN_RSR), "both rail buttons reach the right Joy-Con");
     CHECK(!st.lx && !st.ly && st.rx == 9000 && st.ry == 12000, "sideways right Joy-Con receives the inverse stick rotation");
+    script_set(0, 0, 0, 0, 0);
+    // Horizontal hold maps whole-controller L/R shoulders to SL/SR and rotates the sideways diamond back to upright Joy-Con buttons (no spurious L/R).
+    static const struct { uint64_t in, left, right; } hcases[] = {
+        {DM_BTN_L, DM_BTN_LSL, DM_BTN_RSL}, {DM_BTN_R, DM_BTN_LSR, DM_BTN_RSR},
+        {DM_BTN_L | DM_BTN_R, DM_BTN_LSL | DM_BTN_LSR, DM_BTN_RSL | DM_BTN_RSR},
+        {DM_BTN_ZL, DM_BTN_ZL, DM_BTN_ZR}, {DM_BTN_ZR, DM_BTN_ZL, DM_BTN_ZR},
+        {DM_BTN_A, DM_BTN_DOWN, DM_BTN_X}, {DM_BTN_B, DM_BTN_LEFT, DM_BTN_A},
+        {DM_BTN_X, DM_BTN_RIGHT, DM_BTN_Y}, {DM_BTN_Y, DM_BTN_UP, DM_BTN_B},
+        {DM_BTN_RIGHT, DM_BTN_DOWN, DM_BTN_X}, {DM_BTN_DOWN, DM_BTN_LEFT, DM_BTN_A},
+        {DM_BTN_UP, DM_BTN_RIGHT, DM_BTN_Y}, {DM_BTN_LEFT, DM_BTN_UP, DM_BTN_B},
+        {DM_BTN_LS | DM_BTN_PLUS, DM_BTN_LS | DM_BTN_MINUS, DM_BTN_RS | DM_BTN_PLUS},
+    };
+    for (size_t i = 0; i < sizeof hcases / sizeof hcases[0]; i++) {
+        dm_pad_set_player(0, hcases[i].in, 0, 0, 0, 0);
+        h_hid_SetStyles(STYLE_JOYLEFT);
+        CHECK(npad_of(id, STYLE_JOYLEFT).buttons == hcases[i].left, "horizontal JoyLeft maps sideways shoulders and face buttons");
+        h_hid_SetStyles(STYLE_JOYRIGHT);
+        CHECK(npad_of(id, STYLE_JOYRIGHT).buttons == hcases[i].right, "horizontal JoyRight maps sideways shoulders and face buttons");
+    }
+    dm_pad_set_player(0, 0, 0, 0, 0, 0);
     h_hid_SetStyles(STYLE_FULLKEY);
+    script_set(rails.btn, 12000, -9000, 0, 0);
     st = npad_of(id, STYLE_FULLKEY);
     CHECK(!st.buttons && st.lx == 12000 && st.ly == -9000 && !st.rx && !st.ry, "full-key state keeps its axes and omits the rail buttons");
     h_hid_HoldType(0);

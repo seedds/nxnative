@@ -84,6 +84,12 @@ class Functions(unittest.TestCase):
             p.write_bytes(b'not a library'); self.assertRaises(ValueError, po.functions, p)
             p.write_bytes(metallib([('main0', False)])[:0x60]); self.assertRaises(ValueError, po.functions, p)
 
+    def test_host_compute_allowlist(self):   # nvn_mtl.m fd_host_fc looks up and captures compute kernels whose constants are all HOST_CONSTANTS; a name missing there recompiles every launch (T-269)
+        m = (REPO / 'dm/gfx/nvn/nvn_mtl.m').read_text()
+        sec = m[m.index('static int fd_host_fc('):]
+        sec = sec[:sec.index('\n}\n')]
+        self.assertEqual({w.split('"')[0] for w in sec.split('isEqualToString:@"')[1:]}, set(po.HOST_CONSTANTS))
+
     def test_constant_names(self):   # the CNST tag as the Metal compiler writes it (Ocarina of Time's border-off libraries: count 1, "dm_border_off", bool 0x35, index 216, 0)
         with tempfile.TemporaryDirectory() as t:
             p = Path(t, 'x.metallib'); p.write_bytes(metallib([('main0', ('dm_border_off',)), ('main0_u', ('dm_border_off', 'spvLinearTextureAlignmentOverride')), ('vs', False)]))

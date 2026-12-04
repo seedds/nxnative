@@ -38,3 +38,5 @@ shader_note	Shadowrun: Hong Kong - Extended Edition shaders
 # ---- Graphics ----
 # The game sets near=0 at boot. Use the same depth mode for prebuilt pipelines.
 depth_mode	zero
+# The shared Unity matcher finds vSyncCount and targetFrameRate through their internal calls.
+fps_target	60

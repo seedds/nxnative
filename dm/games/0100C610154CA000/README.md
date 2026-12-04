@@ -12,8 +12,14 @@ The Switch update `v196608` displays version 1.3.0. It uses Unity 2020.3.25f1 IL
 
 Tested on an Apple M6 Mac mini with macOS 27.2.1 and Xcode 27.2 (27B52), using a visible 1920×1080 window with the Metal HUD and the profile's 4.375 GiB alias limit. The game requested a two-refresh present interval on the 60 Hz display. The title averaged **30.0 FPS** over 37 seconds (1,110 frames, p95 display interval 33.42 ms). The opening cinematic averaged **30.0 FPS** over 20 seconds (600 frames, p95 33.58 ms).
 
-The run covered campaign selection, character creation and the opening cinematic. It finished without red host diagnostics. Audio output opened and startup underruns stopped once playback settled. Playable maps, combat, save and reload, the bonus campaign and iOS remain unverified. The final Mac and iOS packages were skipped.
+The initial port run covered campaign selection, character creation and the opening cinematic. It finished without red host diagnostics. Audio output opened and startup underruns stopped once playback settled. The final Mac and iOS packages were skipped.
+
+## Frame rate
+
+The profile defaults to **60 FPS**. The existing [Unity frame-rate matcher](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table) finds `QualitySettings.vSyncCount` and `Application.targetFrameRate` through their registered names in both the base game and update 1.3.0. The host changes the quality level from two refreshes to one per frame and applies the corresponding NVN present cap. `DM_FPS_TARGET=0` restores the game's original pacing in a direct Mac host run.
+
+On the same Mac at 1920×1080, the rebuilt host measured **30.0 → 60.0 FPS** at the title screen and during the opening dock dialogue in **Hard Landing**. Five-second dock samples from copies of the same autosave logged 150 → 300 frames, with p95 display intervals of 33.56 → 16.82 ms. The full nine-second dock sample at the new default averaged 59.9 FPS. The game wrote and reloaded the autosave without red host diagnostics. Base-game runtime, combat, later maps, the bonus campaign and iOS remain unverified.
 
 ## Running on the Mac
 
-Pass the game's NSP folder to [`scripts/build_ipa_from_nsp.py`](../../../scripts/build_ipa_from_nsp.py) with `--platform mac`. Add `DM_METAL_HUD=1` to its launch command to show the Metal HUD. Choose **New Game** and the main campaign, confirm the difficulty, and use the prompts to create a character and confirm its Karma screen.
+Pass the game's NSP folder to [`scripts/build_ipa_from_nsp.py`](../../../scripts/build_ipa_from_nsp.py) with `--platform mac`. Add `DM_METAL_HUD=1` to its launch command to show the Metal HUD. Choose **New Game** and the main campaign, create and name a character, then choose **Continue** at the **Hard Landing** introduction to reach the docks.

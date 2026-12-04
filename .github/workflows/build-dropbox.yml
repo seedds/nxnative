@@ -1,0 +1,150 @@
+name: NXNative - Dropbox Build
+
+on:
+  workflow_dispatch:
+    inputs:
+      dropbox_url:
+        description: "Dropbox shared link to a .zip (NSP/dump) or .nup file"
+        required: true
+        type: string
+      app_name:
+        description: "Optional iOS app display name"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nxnative-dropbox-build
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 360
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Show toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          sw_vers
+          xcodebuild -version
+          xcode-select -p
+          python3 --version
+          uname -m
+          test "$(uname -m)" = arm64
+
+      - name: Install build tools
+        shell: bash
+        run: |
+          set -euo pipefail
+          brew install xcodegen zstd glslang rclone
+          python3 -m venv "$RUNNER_TEMP/nxnative-venv"
+          "$RUNNER_TEMP/nxnative-venv/bin/python" -m pip install --upgrade pip
+          "$RUNNER_TEMP/nxnative-venv/bin/pip" install -r .github/requirements/tools.txt
+
+      - name: Download game from Dropbox
+        env:
+          DROPBOX_URL: ${{ inputs.dropbox_url }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/game-input" "$RUNNER_TEMP/nxnative-work" "$RUNNER_TEMP/output" "$RUNNER_TEMP/debug"
+          python3 - "$DROPBOX_URL" "$RUNNER_TEMP/game-input/download" <<'PY'
+          import sys
+          from urllib.parse import urlparse, parse_qsl, urlencode, urlunparse
+          u = urlparse(sys.argv[1].strip())
+          if u.scheme != "https" or u.hostname not in {"dropbox.com", "www.dropbox.com"}:
+              raise SystemExit("Input must be an HTTPS Dropbox shared link")
+          q = dict(parse_qsl(u.query, keep_blank_values=True))
+          q["dl"] = "1"
+          print(urlunparse(u._replace(query=urlencode(q))), file=open(sys.argv[2] + ".url", "w"))
+          PY
+          URL="$(cat "$RUNNER_TEMP/game-input/download.url")"
+          curl --fail --location --retry 5 --retry-all-errors --connect-timeout 30 "$URL" -o "$RUNNER_TEMP/game-input/download"
+          file "$RUNNER_TEMP/game-input/download"
+          if unzip -tq "$RUNNER_TEMP/game-input/download" >/dev/null 2>&1; then
+            mkdir -p "$RUNNER_TEMP/game-input/unpacked"
+            ditto -x -k "$RUNNER_TEMP/game-input/download" "$RUNNER_TEMP/game-input/unpacked"
+            INPUT_PATH="$RUNNER_TEMP/game-input/unpacked"
+          else
+            INPUT_PATH="$RUNNER_TEMP/game-input/download"
+            case "$URL" in
+              *.nup*) mv "$INPUT_PATH" "$RUNNER_TEMP/game-input/game.nup"; INPUT_PATH="$RUNNER_TEMP/game-input/game.nup" ;;
+              *) echo "Dropbox download is not a ZIP or NUP container. Provide a ZIP of an NSP/dump folder or a .nup shared link." >&2; exit 1 ;;
+            esac
+          fi
+          echo "GAME_INPUT=$INPUT_PATH" >> "$GITHUB_ENV"
+          find "$INPUT_PATH" -maxdepth 3 -type f | head -100 | tee "$RUNNER_TEMP/debug/input-files.txt"
+
+      - name: Prepare keys
+        env:
+          PROD_KEYS: ${{ secrets.PROD_KEYS }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -n "${PROD_KEYS:-}" ]; then
+            printf '%s\n' "$PROD_KEYS" > "$RUNNER_TEMP/prod.keys"
+            chmod 600 "$RUNNER_TEMP/prod.keys"
+            echo "KEYS_ARGS=-k $RUNNER_TEMP/prod.keys" >> "$GITHUB_ENV"
+          else
+            echo "KEYS_ARGS=" >> "$GITHUB_ENV"
+            echo "PROD_KEYS secret not set; this is valid only for a dump, NUP, or existing build-folder input."
+          fi
+
+      - name: Build unsigned iOS IPA
+        env:
+          APP_NAME: ${{ inputs.app_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARGS=("$GAME_INPUT" --platform ios --romfs separate --show-fps --keep-extracted --progress lines --work-dir "$RUNNER_TEMP/nxnative-work" --out "$RUNNER_TEMP/output/NXNative.ipa")
+          if [ -n "${APP_NAME:-}" ]; then ARGS+=(--app-name "$APP_NAME"); fi
+          if [ -f "$RUNNER_TEMP/prod.keys" ]; then ARGS+=(--keys "$RUNNER_TEMP/prod.keys"); fi
+          set -o pipefail
+          python3 scripts/build_ipa_from_nsp.py "${ARGS[@]}" 2>&1 | tee "$RUNNER_TEMP/debug/build.log"
+
+      - name: Collect RomFS and build diagnostics
+        if: always()
+        shell: bash
+        run: |
+          set +e
+          find "$RUNNER_TEMP/nxnative-work" -type f \( -name 'RomFS.img' -o -name '*.log' -o -name 'resources.env' \) -print 2>/dev/null | tee "$RUNNER_TEMP/debug/build-files.txt"
+          mkdir -p "$RUNNER_TEMP/debug/romfs"
+          find "$RUNNER_TEMP/nxnative-work" -type f -name 'RomFS.img' -exec cp -v {} "$RUNNER_TEMP/debug/romfs/" \; 2>/dev/null
+          find "$RUNNER_TEMP/nxnative-work" -type f -name '*.log' -exec cp -n {} "$RUNNER_TEMP/debug/" \; 2>/dev/null
+          xcodebuild -version > "$RUNNER_TEMP/debug/xcode-version.txt" 2>&1
+          python3 --version > "$RUNNER_TEMP/debug/python-version.txt" 2>&1
+
+      - name: Upload build artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: nxnative-debug-${{ github.run_number }}
+          path: |
+            ${{ runner.temp }}/debug
+            ${{ runner.temp }}/output
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Upload IPA, RomFS and logs to Dropbox
+        if: success()
+        env:
+          DROPBOX_TOKEN: ${{ secrets.DROPBOX_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "${DROPBOX_TOKEN:-}" ]; then echo "Missing repository secret DROPBOX_TOKEN" >&2; exit 1; fi
+          test -s "$RUNNER_TEMP/output/NXNative.ipa"
+          mkdir -p "$RUNNER_TEMP/dropbox-upload"
+          cp "$RUNNER_TEMP/output/NXNative.ipa" "$RUNNER_TEMP/dropbox-upload/"
+          ditto "$RUNNER_TEMP/debug" "$RUNNER_TEMP/dropbox-upload/Debug"
+          find "$RUNNER_TEMP/nxnative-work" -type f -name 'RomFS.img' -exec cp -n {} "$RUNNER_TEMP/dropbox-upload/" \;
+          export RCLONE_CONFIG_NX_TYPE=dropbox
+          export RCLONE_CONFIG_NX_TOKEN="$DROPBOX_TOKEN"
+          rclone copy "$RUNNER_TEMP/dropbox-upload" "nx:/NXNative/Builds/${GITHUB_RUN_NUMBER}" --progress --transfers 2 --checkers 4
+          echo "Dropbox upload complete: /NXNative/Builds/${GITHUB_RUN_NUMBER}"

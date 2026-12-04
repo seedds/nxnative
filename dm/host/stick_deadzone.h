@@ -5,7 +5,7 @@
 //   - 0 disables the host deadzone (0%);
 //   - 1..50 replaces the backend's built-in deadzone with a radial deadzone of that percent;
 //   - unset, empty, "default", or invalid keeps each backend's default (10% for GameController, 12% for raw HID / GIP / XUSB,
-//     7% for Switch 1 Pro / Joy-Con, and SPI-calibrated / 10% for Switch 2 controllers).
+//     10% for the Steam Controller (2026), 7% for Switch 1 Pro / Joy-Con, and SPI-calibrated / 10% for Switch 2 controllers).
 #pragma once
 #include <math.h>
 #include <stdatomic.h>

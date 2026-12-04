@@ -1,7 +1,7 @@
 // The controller mapping (input_map.h, keymap_presets.h, keymap_mouse.h) for the settings window: Launcher.swift imports no C header, so it calls these by @_silgen_name. Its own
 // file, linked beside launcher.c by pack_app.py, as save_sync.c is, so a test that builds the settings window without launcher.c's main (test_launcher_storage) links it too.
-// The window keeps a map as dm_km_size() opaque bytes (a keymap) and reads and changes it one view at a time: the keyboard and the mouse (device KM_DEV_KEYBOARD, player 1's)
-// or one player's controller (KM_DEV_CONTROLLER, player 0..7). An input is a slot (input_map.h): a key or chord, a mouse button from key code 128, a controller's input from
+// The window keeps a map as dm_km_size() opaque bytes (a keymap) and reads and changes it one view at a time: the keyboard and the mouse (device KM_DEV_KEYBOARD)
+// or a controller map (KM_DEV_CONTROLLER, pad: 0 the default, 1.. a kind of controller's own, dm_km_pad_*). An input is a slot (input_map.h): a key or chord, a mouse button from key code 128, a controller's input from
 // dm_km_pad_slot(0), a mouse direction from dm_km_maxis_slot(0)
 #include <stdint.h>
 #include <stdio.h>
@@ -13,7 +13,6 @@
 // The map's shape and names
 int dm_km_size(void) { return (int)sizeof(keymap); }
 int dm_km_slots(void) { return KM_SLOTS; }
-int dm_km_players(void) { return KM_PLAYERS; }
 int dm_km_outs(void) { return KM_OUTS; }
 int dm_km_groups(void) { return KM_NGROUPS; }
 const char *dm_km_group(int g, int *targets, int max, int *n) {   // the sheet's group g (km_groups: the panel's and the preset files' order): its title, its targets (n of them)
@@ -32,14 +31,21 @@ int dm_km_maxis_slot(int dir) { return dir >= 0 && dir < KM_MAXIS_N ? KM_MAXIS +
 int dm_km_bindable(int slot) { return km_slot_bindable(slot); }
 int dm_km_fits(int target, int slot) { return km_fits(target, slot); }
 
-// A map: read (DM_KEYMAP over the default; NULL or "": the default), written in full, compared; one view's inputs, cleared, bound (input_map.h km_view_*)
+// A map: read (DM_KEYMAP over the default; NULL or "": the default), written (km_format); one view's inputs, cleared, bound (input_map.h km_view_*)
 int dm_km_read(const char *map, keymap *m) { return km_parse(m, map ? map : "", NULL, 0); }
 int dm_km_format_max(void) { return KM_FORMAT_MAX; }
 int dm_km_write(const keymap *m, char *out, size_t n) { return km_format(m, out, n); }
-int dm_km_same(const keymap *a, const keymap *b) { return km_same(a, b); }
-int dm_km_inputs(const keymap *m, int device, int player, int target, int *out, int max) { return km_view_inputs(m, device, player, target, out, max); }
-void dm_km_clear(keymap *m, int device, int player, int target) { km_view_clear(m, device, player, target); }
-int dm_km_bind(keymap *m, int device, int player, int target, int slot, int add) { return km_view_bind(m, device, player, target, slot, add); }
+int dm_km_inputs(const keymap *m, int device, int pad, int target, int *out, int max) { return km_view_inputs(m, device, pad, target, out, max); }
+void dm_km_clear(keymap *m, int device, int pad, int target) { km_view_clear(m, device, pad, target); }
+int dm_km_bind(keymap *m, int device, int pad, int target, int slot, int add) { return km_view_bind(m, device, pad, target, slot, add); }
+// The controller maps (input_map.h km_pad_*): map i's key ("" past the last: 0 is the default), the one a controller of this name plays by, its own (-1 none), its own made
+// (a copy of the default; -1 all used), one dropped
+const char *dm_km_pad_name(const keymap *m, int i) { return i >= 0 && i < KM_PADS ? m->pad_name[i] : ""; }
+int dm_km_pad_find(const keymap *m, const char *name) { return km_pad_find(m, name); }
+int dm_km_pad_own(const keymap *m, const char *name) { return km_pad_own(m, name); }
+int dm_km_pad_add(keymap *m, const char *name) { return km_pad_add(m, name, 0); }
+void dm_km_pad_remove(keymap *m, int i) { km_pad_remove(m, i); }
+const char *dm_km_pad_key(const char *name) { static char k[KM_PAD_NAME]; return km_pad_key(name, k, sizeof k); }   // main thread only: one buffer
 
 // The mouse: on one output (km_mouse_use: -1 none), which output has it (km_mouse_dest: -1 none, -2 another arrangement), whether an output takes any, its Invert Y, sensitivity
 void dm_km_mouse_use(keymap *m, int out) { km_mouse_use(m, out); }
@@ -59,18 +65,18 @@ int dm_km_presets_load(int device) {
     return g_npresets;
 }
 const char *dm_km_preset_name(int i) { return i >= 0 && i < g_npresets ? g_presets[i].name : ""; }
-void dm_km_preset_apply(keymap *m, int i, int device, int player) { if (i >= 0 && i < g_npresets) km_preset_apply(m, &g_presets[i].map, device, player); }
-int dm_km_preset_is(const keymap *m, int i, int device, int player) { return i >= 0 && i < g_npresets && km_preset_is(m, &g_presets[i].map, device, player); }
-int dm_km_preset_save(const keymap *m, int device, int player, const char *name, char *path, size_t n) { return km_preset_save(m, device, player, name, path, n); }
+void dm_km_preset_apply(keymap *m, int i, int device, int pad) { if (i >= 0 && i < g_npresets) km_preset_apply(m, &g_presets[i].map, device, pad); }
+int dm_km_preset_is(const keymap *m, int i, int device, int pad) { return i >= 0 && i < g_npresets && km_preset_is(m, &g_presets[i].map, device, pad); }
+int dm_km_preset_save(const keymap *m, int device, int pad, const char *name, char *path, size_t n) { return km_preset_save(m, device, pad, name, path, n); }
 const char *dm_km_preset_dir(void) { static char d[1024]; return km_preset_dir(d, sizeof d) ? d : ""; }
 
-// The controller test (ControllerTest.swift): what an input presses through the map, as the game gets it. A key (or mouse button, 128 on) pressed with mods held (KM_MOD_*):
-// its target, -1 none; a controller's state through player's remap (pad_map.h pm_apply), in place; mouse movement a tick at a time (keymap_mouse.h, as the game's mouse look):
+// The controller test (ControllerTest.swift): what an input presses through the map, as the game gets it. The keyboard as the game holds it (km_state, dm_km_state_size()
+// bytes, zeroed to start): a key (or mouse button, 128 on) down or up with mods (KM_MOD_*: 1 Shift, 2 Control, 4 Option), and the buttons and sticks it holds; a controller's state through controller map pad's remap (pad_map.h pm_apply), in place; mouse movement a tick at a time (keymap_mouse.h, as the game's mouse look):
 // st is dm_km_mouse_state_size() bytes kept between ticks (zeroed to start), sticks lx, ly, rx, ry, motion tilt, turn rate, yaw; returns whether a direction turns the sensor
-int dm_km_targets(void) { return KM_N; }
-uint64_t dm_km_press_bits(int t) { return t >= 0 && t < KM_N ? km_press_bits(t) : 0; }   // what a held target sets in the state (pad_map.h): a button's bit, SL / SR's, the shake's bit 63
-int dm_km_key_target(const keymap *m, int code, int mods) { if (code < 0 || code >= KM_KEYS) return -1; int t = m->key[km_resolve(m, code, mods)]; return t == KM_NONE ? -1 : t; }
-void dm_km_pad_apply(const keymap *m, int player, uint64_t *buttons, int32_t *axes) { if (player >= 0 && player < KM_PLAYERS) pm_apply(m->pads[player], buttons, axes); }
+int dm_km_state_size(void) { return (int)sizeof(km_state); }
+void dm_km_key(const keymap *m, void *st, int code, int down, int mods) { km_key(m, (km_state *)st, code, down, mods); }
+uint64_t dm_km_held(const void *st, int32_t *sticks) { const km_state *s = st; km_sticks(s, sticks, sticks + 1, sticks + 2, sticks + 3); return km_buttons(s); }
+void dm_km_pad_apply(const keymap *m, int pad, uint64_t *buttons, int32_t *axes) { if (pad >= 0 && pad < KM_PADS) pm_apply(m->pads[pad], buttons, axes); }
 int dm_km_mouse_state_size(void) { return (int)sizeof(km_mouse); }
 int dm_km_mouse_step(const keymap *m, void *st, double dx, double dy, double dt, int32_t *sticks, uint64_t *press, double *motion) {
     km_mouse_out o; km_mouse_step(m, (km_mouse *)st, dx, dy, dt, &o);

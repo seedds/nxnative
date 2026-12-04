@@ -1,6 +1,6 @@
 // Mouse look and mouse buttons on the Mac, through keyboard_mac.h's event monitor (ml_event, ML_EVENTS). With a mouse direction bound (input_map.h mouse:left …), a left click on
 // the game captures the pointer: it is hidden and held in place, and its movement (a mouse's or the trackpad's) goes through keymap_mouse.h's km_mouse_step 120 times a
-// second, to player 1's sticks (km_state mrx / mry, mlx / mly, which km_sticks takes where the keys push less) and buttons. Directions on the motion turns (TURNLEFT …) turn
+// second, to the keyboard's sticks (keyboard_mac.h kb_push; km_state mrx / mry, mlx / mly, which km_sticks takes where the keys push less) and buttons. Directions on the motion turns (TURNLEFT …) turn
 // player 1's motion sensor as a controller turned in the hands: a turn about the world's vertical and a tilt up and down, its gravity following the tilt. At rest it is held
 // as the game's mode expects: in handheld mode (DM_OPMODE=0) the console stands upright facing the player, so turning is about its y axis (a game reads aim from that axis:
 // lying flat, OoT's turned barely at all); in console mode a controller lies flat, turning about z. It goes in as the Switch-frame stream the iPhone's own sensor uses

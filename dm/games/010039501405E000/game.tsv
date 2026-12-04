@@ -1,0 +1,42 @@
+# Blanc 1.1.2 (v131072), Nintendo SDK 13.3.5, Unity 2021.3.0f1 IL2CPP, FMOD and NVN.
+# Profile values verified in the Mac playtest. See README.md.
+
+# ---- Identity ----
+title_id	010039501405E000
+program_id	010039501405E000
+
+# ---- App ----
+name	Blanc
+ipa	Blanc.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.1.2	main=c0bb9c2a63dff68947ec1eafcc2ba8ac	subsdk0=d0f13015e5badf2243d60a2bc9b978dd	sdk=3644a6760469451cabc99f00c540acc2
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bank:.bundle:.dat:.json:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The game reserves its own address regions in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 16 MiB of system resource.
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Blanc shaders
+
+# The Mac heap check reached alias +4.25 GiB without a heap request.
+# Leave space for the game's reservations while reporting the hardware pool.
+stdalloc_cap	0x40000000
+
+# The game selects near=0. Build the offline pipeline bases for that depth mode.
+depth_mode	zero

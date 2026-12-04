@@ -194,6 +194,21 @@ def footer(f):
     if ioff + isz > f.seek(0, 2): raise ValueError(f'the index ({isz:#x} bytes at {ioff:#x}) runs past the end of the pak')
     return enc, ioff, isz, methods, ver
 
+def encrypted_pak_indexes(romfs):
+    """Map each encryption GUID to a pak index that can verify the game's key for it."""
+    sources = {}
+    for path in paks(romfs):
+        try:
+            with open(path, 'rb') as f:
+                encrypted, *_ = footer(f)
+                if not encrypted: continue
+                back, version = magic_back(f)
+                if version in LEGACY_FOOTER: continue
+                f.seek(-(back + 17), 2)   # 16-byte GUID, then encrypted-index flag and footer magic
+                sources.setdefault(f.read(16), path)
+        except (OSError, ValueError, struct.error): continue
+    return sources
+
 def read_range(f, off, n, what):
     """n bytes of the file at off, after checking that they lie inside it: a size from a damaged pak would otherwise be allocated by f.read first (up to 2^64)"""
     if off < 0 or n < 0 or off + n > f.seek(0, 2): raise ValueError(f'{what}: {n:#x} bytes at {off:#x} do not lie inside the file')
@@ -594,6 +609,7 @@ class Toc:
         hsz, n, nblk, bsz, nmeth, mlen, self.block_size, dsz, nparts = struct.unpack_from('<9I', b, 20)
         if bsz != 12: raise ValueError(f'{path}: compression block entries of {bsz} bytes')
         self.encrypted, self.parts = b[80] >> 1 & 1, nparts
+        self.key_guid = b[64:80]
         nseeds = struct.unpack_from('<I', b, 84)[0] if self.version >= 4 else 0
         self.part_size = struct.unpack_from('<Q', b, 88)[0] if self.version >= 3 and nparts > 1 else 1 << 64
         nover = struct.unpack_from('<I', b, 96)[0] if self.version >= 5 else 0
@@ -822,16 +838,33 @@ def job(romfs, main_nso, work, decode=None):
     libs = [t for t in tocs if t.of_type(IO_SHADER_LIBRARY)]
     if libs and not decode: raise ValueError(f'{libs[0].path}: IoStore shader libraries need the game\'s decoder (decode)')
     names = archive_names(romfs)
+    key_sources = encrypted_pak_indexes(romfs) if libs and any(t.encrypted for t in tocs) else {}
+    io_keys = {}
+    def keyed(toc):
+        if toc.encrypted and toc.key is None:
+            guid = toc.key_guid
+            if guid not in io_keys:
+                pak = key_sources.get(guid)
+                if pak is None: raise ValueError(f'{toc.path}: the container is encrypted and no key was given (no pak index with the same encryption GUID)')
+                io_keys[guid] = keys(pak)
+            toc.key = io_keys[guid]
+        return toc
+
     # Chunk ID → (container, index), newest container first: a patch container's library lists the shader groups it did not change with the base container's chunk IDs
     chunk = {}
     for t in reversed(tocs):
         for k, c in enumerate(t.ids): chunk.setdefault(c, (t, k))
+    def group_owner(cid):
+        if cid in chunk:
+            owner, index = chunk[cid]
+            return keyed(owner), index
+
     seen = set()
     for t in reversed(tocs):
         for i in t.of_type(IO_SHADER_LIBRARY):
             if t.ids[i] in seen: continue   # a library the patch container replaces: its chunk ID is the same, and its tables are the current ones
             seen.add(t.ids[i])
-            name = io_library_name(t, i, names) + '.ushaderbytecode'; b = io_archive(t, i, decode, chunk.get)
+            name = io_library_name(t, i, names) + '.ushaderbytecode'; b = io_archive(keyed(t), i, decode, group_owner)
             open(os.path.join(work, 'archives', name), 'wb').write(b)
             listing.append(dict(name=name, pak=os.path.relpath(t.path, romfs), path=f'chunk {t.ids[i].hex()}', shaders=len(archive(b)['shaders']), compressed=0, compression='IoStore, decoded'))
     for pak in unreal_paks(romfs, inline=False, mains=[main_nso]):

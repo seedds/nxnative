@@ -892,8 +892,15 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 - **Symptom:** `ValueError: …/Glow-Switch_0_P.utoc: shader group 0 has no chunk` from `uepak.py io_archive` while the NSP script decodes the shaders (`decode_ue_shaders`, after `[4/8] UE shader decode`).
 - **Cause:** an update's IoStore container is a patch: its shader libraries have the base game's chunk IDs (so they replace their tables), and an unchanged shader group is listed with the base container's chunk ID. `io_archive` looked every group up in the container the library chunk came from.
-- **Fix:** `uepak.py` reads every `.utoc` under the RomFS (`io_tocs`, in mount order: the base game's containers, then `_P` patches and numbered `_0_P`, `_1_P`, … patches, `mount_order`, case-insensitive `_P` marker) and resolves a group's chunk ID in any of them; a library chunk ID two containers share is taken from the later (patch) one, whose tables are the current set. TOC metadata is read without a key; `Toc.read` refuses encrypted data without a key only when the selected library or group needs it, so an encrypted group-only container is refused and a fully superseded encrypted library is never read.
+- **Fix:** `uepak.py` reads every `.utoc` under the RomFS in mount order and resolves group chunk IDs across containers. The base containers come first, followed by `_P` patches in numeric order. When containers share a library chunk ID, the later container supplies the current tables. The TOC metadata is read without a key. Only the selected library and groups need their data read, using [the container's key](#encrypted-iostore-shader-libraries) when required.
 - **Found on:** LEGO Horizon Adventures (update v262144, Unreal Engine 5; provisional profile): the update's `Glow/Content/Paks/Glow-Switch_0_P.utoc` over the base's `Glow-Switch.utoc`; 20,889 shaders in its two libraries, 20,880 unique after the split.
+
+### Encrypted IoStore shader libraries
+
+- **Symptom:** `[RED] …/pakchunk0-Switch.utoc: the container is encrypted and no key was given` during the NSP script's `UE shader decode` stage.
+- **Cause:** The shared shader archive reader could index the unencrypted TOC and locate the libraries, but sent no key to `Toc.read` for the encrypted data. The game's pak index and IoStore container share an encryption GUID. The key already read from `main` for the pak index also opened the container's directory index and shader libraries.
+- **Fix:** `uepak.py` selects a pak index by the container's encryption GUID and reuses the existing key resolver. The job resolves the key of the container that owns each selected library or group. This also covers a patch library that refers to groups in a base container with a different GUID. Keys stay in memory during extraction.
+- **Found on:** [DRAGON QUEST MONSTERS: The Withered World](../../dm/games/01000F1021FB0000/README.md).
 
 ### An Unreal pak key split into two 16-byte literals
 

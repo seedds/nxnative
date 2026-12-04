@@ -34,6 +34,9 @@ stdalloc_cap	0x40000000
 # ---- Graphics ----
 # Match the near-zero depth mode the game selects in NVN.
 depth_mode	zero
+# The opening camera follows elapsed time at 30 and 60 FPS.
+present_interval	display
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	/Data/=data

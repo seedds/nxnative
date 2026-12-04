@@ -1,0 +1,39 @@
+# SANABI 1.0.11, Unity 2019.4.41f1 IL2CPP, FMOD, Nintendo SDK 14.3.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01000AA018F24000
+program_id	01000AA018F24000
+
+# ---- App ----
+name	SANABI
+ipa	Sanabi.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v720896	1.0.11	main=8934d85c8be9fd42aff0456b2654a973	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/boot.config
+zip_store	.assets:.bundle:.dat:.json:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The Mac startup check reached
+# 3.92 GiB into the 4.38 GiB alias region in the first 15 seconds of nnMain.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	SANABI shaders
+
+# ---- Graphics ----
+# Match the game's near-zero NVN depth mode when prebuilding pipelines.
+depth_mode	zero

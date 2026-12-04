@@ -114,23 +114,33 @@ class BufferImageOffsets(unittest.TestCase):
         self.assertEqual((got[1]['tbx'], got[1]['fetch1d']), (0, True))
 
     def test_buffer_texture_arrays(self):
-        # An array of buffer textures (a dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first; an array of
-        # other textures with the same handle takes none, and the table is as long as the entries, in uint4s
+        # An array of buffer textures (a proven c2 dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first;
+        # an unproven cb0_40000000 array stays unresolved (tbuf with reg=None / '?') and is refused at load time
         source = ('struct spvDescriptorSetBuffer0\n{\n'
                   f'    constant _17* vp_c{dmsh_abi.TBIAS_BANK} [[id(0)]];\n'
                   '    array<texture_buffer<float>, 32> vp_tb_cb0_40000000 [[id(1)]];\n'
-                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(33)]];\n'
-                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(65)]];\n'
+                  '    array<sampler, 32> vp_s_cb0_40000000 [[id(33)]];\n'
+                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(65)]];\n'
+                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(97)]];\n'
                   '};\n')
         res = {'sbufs': [], 'images': [], 'textures': [
-            {'binding': 1, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
-            {'binding': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
-            {'binding': 3, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0, 'c2_slots': True},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'c2_slots': True},
+            {'binding': 65, 'type': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
+            {'binding': 97, 'type': 6, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
         got = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, res)}
         self.assertEqual(got[f'vp_c{dmsh_abi.TBIAS_BANK}']['n'], 336)   # 32 + 301 entries, to whole uint4s
-        self.assertEqual(got['vp_tb_cb0_40000000'].get('tbx'), 0)
+        self.assertEqual((got['vp_tb_cb0_40000000']['kind'], got['vp_tb_cb0_40000000'].get('tbx')), (dmsh_abi.KIND_TEX_C2D, 0))
+        self.assertEqual(got['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_SAMP_C2D)
         self.assertIsNone(got['vp_t2d_cb0_40000000'].get('tbx'))
         self.assertEqual((got['vp_tb_cb2_0']['kind'], got['vp_tb_cb2_0'].get('tbx')), (dmsh_abi.KIND_TEX_C2A, 32))
+        # Without c2_slots proof, cb0_40000000 stays unresolved so the host rejects it
+        unproven = {'sbufs': [], 'images': [], 'textures': [
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32}]}
+        got_u = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, unproven)}
+        self.assertEqual((got_u['vp_tb_cb0_40000000']['kind'], got_u['vp_tb_cb0_40000000'].get('reg')), (dmsh_abi.KIND_TBUF, None))
+        self.assertEqual(got_u['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_UNKNOWN)
 
 
 class PoolTable(unittest.TestCase):

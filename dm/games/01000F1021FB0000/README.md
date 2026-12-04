@@ -8,7 +8,7 @@ The game keeps its shaders in two encrypted IoStore libraries. The NSP script de
 
 The NPDM declares 20 MiB of system resource. The 15-second diagnostic boot saw the game map 0.47 GiB within the first 1.53 GiB of Unreal's 62 GiB region. With the profile's 4.375 GiB alias size, the shared Unreal region gate would give the engine 4.06 GiB. The game sets NVN near depth to zero.
 
-All 414 vertex shaders with dynamic buffer-texture arrays use the separate texture slots 0–10 and sampler slots 0–3 in c2. The profile enables the host's existing slot-array bindings. See [Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time).
+All 414 vertex shaders with dynamic buffer-texture arrays use the separate texture slots 0–10 and sampler slots 0–3 in c2, which the translator proves per shader for the host's slot-array bindings. See [Texture slots picked at run time](../../../docs/reference/shaders.md#texture-slots-picked-at-run-time).
 
 ## Mac playtest
 

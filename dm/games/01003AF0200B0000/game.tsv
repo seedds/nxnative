@@ -28,8 +28,5 @@ depth_mode	zero
 # Use the existing Unreal frame-rate controls found through console-variable registration.
 fps_target	60
 
-# The vertex shaders select buffer textures at runtime through NVN's c2 tables.
-tex_dyn_slots	on
-
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Rune Factory: Guardians of Azuma shaders

@@ -37,6 +37,3 @@ shader_note	ENDER MAGNOLIA: Bloom in the Mist shaders
 # ---- Graphics ----
 # The game selects near=0. Prebuild pipelines for the same depth mode.
 depth_mode	zero
-# All 350 vertex shaders that select buffer textures at runtime read
-# separate texture slots 0–10 and sampler slots 0–3 from c2.
-tex_dyn_slots	on

@@ -192,6 +192,23 @@ def pool_fallback(name):
     """Ryujinx's array for a handle it traced to no slot: <stage>_<t|s|i...>_cb0_40000000, an image's with a trailing format suffix (cp_i3d_cb0_40000000_)"""
     return re.fullmatch(r'\w+?_cb0_4000000[01](?:_\w*)?', name) is not None
 
+
+def c2_slot_array(name, ty, res):
+    """A non-pooled fallback array (<stage>_<tb|s>_cb0_40000000, array<element, n> with n <= 32) whose handle the translator proved comes solely from c2's tables within slots 0..31
+    (BindlessElimination.IsC2SlotHandle → Program.cs c2_slots). Returns KIND_SAMP_C2D or KIND_TEX_C2D, or None when unproven."""
+    if not name.endswith('_cb0_40000000'): return None
+    m = re.fullmatch(r'array<(.+), (\d+)>', ty)
+    if not m: return None
+    el, n = m.group(1), int(m.group(2))
+    if not 1 <= n <= 32: return None
+    if el == 'sampler': want_samp = True
+    elif el.startswith('texture_buffer'): want_samp = False
+    else: return None
+    if any(t.get('cbuf_slot') == 0 and t.get('handle') == 0x40000000 and t.get('array') == n and t.get('c2_slots') is True and ((t.get('type') == 0) == want_samp)
+           for t in res.get('textures', ())):
+        return abi.KIND_SAMP_C2D if want_samp else abi.KIND_TEX_C2D
+    return None
+
 def pool_row_fetch(name):
     return name.endswith('_cb0_40000001')
 
@@ -568,6 +585,9 @@ def reflect(key, stage, msl, res):
             e.update(kind=abi.KIND_IMG_UBO, reg=decode_ubo_img(nm)[0], off=decode_ubo_img(nm)[1])   # pyright: ignore[reportOptionalSubscript]  (not None: tested above)
             if (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x   # as KIND_IMG below
             if has_word(msl, nm + '.atomic_'): e['atomic'] = True   # as KIND_IMG below
+        elif c2d := c2_slot_array(nm, ty, res):   # proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
+            e.update(kind=c2d)
+            if c2d == abi.KIND_TEX_C2D and 'texture_buffer' in ty and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif c2_array(nm, ty) is not None:   # an array of the driver table's handles (c2_array): the replay fills element k from the slot whose c2 word is at off + 8k
             off, soff = c2_array(nm, ty)   # pyright: ignore[reportGeneralTypeIssues]  (not None: tested above)
             e.update(kind=abi.KIND_SAMP_C2A if nm.endswith('Smplr') else abi.KIND_TEX_C2A, off=off, **({'soff': soff} if soff is not None else {}))
@@ -592,7 +612,7 @@ def reflect(key, stage, msl, res):
             if e.get('kind') == abi.KIND_TEX and e.get('reg') in res.get('fetch1d', ()):
                 e['fetch1d'] = True
                 if has_word(msl, nm + '.get_width('): e['fetch1d_size'] = True   # also size-queried: a texture buffer of more than 16384 elements reports 16384 there
-        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A):
+        if e.get('kind') in (abi.KIND_TEX, abi.KIND_TEX_UBO, abi.KIND_TEX_C2A, abi.KIND_TEX_C2D):
             if (x := buffer_image_bias(nm, res)) is not None and any(t.get('row_bias') and t.get('tbx') == x for t in res.get('textures', ())):
                 e['tbx'] = x
                 e['fetch1d'] = True

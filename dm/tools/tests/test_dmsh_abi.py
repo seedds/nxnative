@@ -135,6 +135,9 @@ class Host(unittest.TestCase):
         assert m, 'Program.cs C2HandleWords line not found'
         self.assertEqual(int(m.group(1)), abi.C2_SEP_SLOTS)
         self.assertEqual(abi.C2_ROW, 8)
+        be = (REPO / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs').read_text()
+        be_vals = {n: int(v, 0) for n, v in re.findall(r'private const int (Nvn(?:HandleStride|CombinedTexBase|SeparateTexBase|SeparateSamplerBase)) = (\w+);', be)}
+        self.assertEqual(be_vals, {'NvnHandleStride': abi.C2_ROW, 'NvnCombinedTexBase': abi.C2_TEX, 'NvnSeparateTexBase': abi.C2_SEPTEX, 'NvnSeparateSamplerBase': abi.C2_SAMP})
 
     def test_uniform_bounds_agree(self):   # the translator's tables (Ryujinx Constants.cs) are the banks and the slots the host fills (nvn_mtl.m NVN_RB_CBSIZE, TBIAS, SBLEN)
         src = (REPO / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Constants.cs').read_text()

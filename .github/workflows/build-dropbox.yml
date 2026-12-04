@@ -171,7 +171,6 @@ jobs:
           PY
           )"
             test -d "$INPUT_PATH"
-            test -n "$(find "$INPUT_PATH" -maxdepth 1 -type f \\( -iname '*.nsp' -o -iname '*.xci' -o -iname '*.nsz' -o -iname '*.xcz' \\) -print -quit)"
             echo "Resolved game package directory: $INPUT_PATH"
           else
             case "$EXT" in

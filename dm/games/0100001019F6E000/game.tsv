@@ -34,6 +34,8 @@ game_args	-SwitchVirtualAddressSpaceSize=3584
 # ---- Graphics ----
 # Match the near-zero depth mode the game selects in NVN.
 depth_mode	zero
+# Use the shared Unreal frame-rate controls for the Switch profile's 30 fps cap.
+fps_target	60
 
 # ---- Shader split ----
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

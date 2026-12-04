@@ -20318,11 +20318,12 @@ static int sm_scan(const uint8_t *p, const p_set_rt *rt, int cur, int *lo, int *
 static int draw_samples_rt(NvProg *pr); static int fb_mode(void); static int fb_depth_on(void);
 // ---- Level-grouped runs (DM_NVN_LEVEL_GROUP, on by default; 0 off, ab alternates with DM_AB) ----
 // A run of one-draw passes into the levels and layers of one cube or array texture, face by face (level 0..n of layer a, then of layer b), with nothing between them but state and
-// direct draws of one pure-raster VS+FS program (no shader writes, no bindless/dynamic/pool/storage bindings, no draw sampling the texture or any storage alias of it, no occlusion
-// queries or transform feedback), is replayed grouped by level: every pass of one level, then the next level, ending with the last original segment's level so post-run state matches.
+// direct draws of one pure-raster VS+FS program (no shader writes, no bindless/dynamic/pool/storage bindings, no draw sampling the texture or any storage alias of it, no transform
+// feedback or rasterizer discard), is replayed grouped by level: every pass of one level, then the next level, ending with the last original segment's level so post-run state matches.
 // Every segment must write the exact same state slots/kinds/ranges (rg_op_sig), so reordering segments cannot leak state across slots or leave different state at the end of the run.
 // Each level's passes then become one layered pass (slice merge, sm_scan).
-static int rg_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_LEVEL_GROUP", 1); if (!m) MLOG("DM_NVN_LEVEL_GROUP=0: one-draw passes into the levels of a cube texture keep their order"); } return sw_on(m); }
+static int g_rg_mode = -1;   // DM_NVN_LEVEL_GROUP's mode (-1: not read yet); file-scope so a test can toggle it
+static int rg_on(void) { if (g_rg_mode < 0) { g_rg_mode = sw_mode("DM_NVN_LEVEL_GROUP", 1); if (!g_rg_mode) MLOG("DM_NVN_LEVEL_GROUP=0: one-draw passes into the levels of a cube texture keep their order"); } return sw_on(g_rg_mode); }
 // b names the same single non-3D colour target as a, the same texture and view except its first level and layer (*lv, *sl)
 static int rg_rt(const p_set_rt *a, const p_set_rt *b, int *lv, int *sl) {
     if (a->depth || b->depth || a->n < 1 || b->n < 1 || !a->color[0] || !b->color[0] || a->color[0]->serial != b->color[0]->serial
@@ -20379,7 +20380,9 @@ static int rg_in_buf(const uint8_t *p) {
 }
 // From the op after the opening draw (p): the run's segments, each from the op after the previous draw through its own draw. Returns the regrouped copy, or NULL
 static const uint8_t *rg_plan(const uint8_t *p, NvProg *pr) {
-    if (!rg_on() || !p || rg_in_buf(p) || g_vis_counting || S.tf_on || S.rast_discard || !rg_prog_ok(pr)) return NULL;
+    // Occlusion queries: the scan stops at any samples-passed reset or report (default below), so a regrouped run lies between two of them, and the report sums every pass's
+    // visibility slot: a run's draws move between passes, but all of them stay between the same reset and report, so the sum is the same.
+    if (!rg_on() || !p || rg_in_buf(p) || S.tf_on || S.rast_discard || !rg_prog_ok(pr)) return NULL;
     int lv0, sl0; if (!rg_rt(&R.rt, &R.rt, &lv0, &sl0)) return NULL;
     const tex_t *t0 = R.rt.color[0]; uint64_t tser = t0->serial;
     struct { const uint8_t *op[RG_OPS]; uint64_t sig[RG_OPS]; int nop, lv; } *seg = calloc(RG_SEGS, sizeof *seg); if (!seg) return NULL;

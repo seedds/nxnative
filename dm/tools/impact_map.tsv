@@ -125,6 +125,7 @@ dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
 dm/gfx/tools/kpka.py	shader:stage:*	RE Engine archive input to shader scanning
 dm/gfx/tools/shader_binary.py	shader:stage:*	NVN shader binary validation during scanning
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
+dm/gfx/tools/forge.py	shader:stage:*	AnvilNext / Scimitar .forge archive input to shader scanning (AC III Remastered, The Rebel Collection)
 dm/tools/patch_nso.py	*:*	the rewriter: every game's code
 dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter
 dm/tools/nso_*.py	*:*	the rewriter: every game's code

@@ -21,8 +21,9 @@ if _had is None: os.environ.pop('DM_GAME', None)
 else: os.environ['DM_GAME'] = _had
 
 
-def block(chunks, typ=6):   # a Scimitar compressed block: chunks [(raw size, stored bytes)], each after its u32 checksum
-    head = forge.BLOCK + struct.pack('<HBHHH', 1, typ, 0x8000, 0x8000, len(chunks)) + b''.join(struct.pack('<HH', raw, len(s)) for raw, s in chunks)
+def block(chunks, typ=6, version=1):   # a Scimitar compressed block: chunks [(raw size, stored bytes)], each after its u32 checksum; version 2 rows are {u32 raw, u32 stored}, version 1's {u16 raw, u16 stored}
+    row = '<HH' if version == 1 else '<II'
+    head = forge.BLOCK + struct.pack('<HBHHH', version, typ, 0x8000, 0x8000, len(chunks)) + b''.join(struct.pack(row, raw, len(s)) for raw, s in chunks)
     return head + b''.join(b'\xcc' * 4 + s for _, s in chunks)
 
 
@@ -114,6 +115,20 @@ class ForgeTests(unittest.TestCase):
         self.assertEqual(forge.read(e, 0, len(e), decode), [b'hi', b'helloend'])
         self.assertEqual(seen, [(b'\x8c\x0aXY', 5)])
         self.assertEqual(forge.read(entry('tiny', []), 0, forge.ENTRY_HEAD + 8, decode), [])
+
+    def test_v2_block_container_u32_chunk_rows_and_v3_rejected(self):   # version 2 keeps the 17-byte header but each chunk row is {u32 raw, u32 stored}: the stored chunk is taken as it is, the other goes to the decoder with its raw size
+        chunks = [(6, b'stored'), (11, b'\x8c\x0aXY')]
+        v2, v1 = block(chunks, typ=0, version=2), block(chunks, typ=0)
+        self.assertEqual(len(v2), len(v1) + 4 * len(chunks))   # two 8-byte rows where version 1 has two 4-byte ones
+        self.assertEqual(forge.blocks(v2, 0, len(v2), version=27), [(0, [(6, 6, 37), (11, 4, 47)])])
+        self.assertEqual(forge.blocks(v1, 0, len(v1), version=27), [(0, [(6, 6, 29), (11, 4, 39)])])
+        with mock.patch.object(forge, 'lzo1x', return_value=b'hello world') as decode:
+            self.assertEqual(forge.read(v2, 0, len(v2), None, version=27), [b'storedhello world'])
+        decode.assert_called_once_with(b'\x8c\x0aXY', 11)
+        v3 = block([(6, b'stored')], typ=0, version=3)
+        with self.assertRaises(ValueError) as e:
+            forge.blocks(v3, 0, len(v3), version=27)
+        self.assertEqual(str(e.exception), 'entry: a block at 0x0 of version 3, type 0 (known: versions 1 and 2, types [0])')
 
     def test_nvn_shaders(self):
         ctl, code = shader('vs', 1, 0xa0); ctl2, code2 = shader('ps', 2, 0xc0)

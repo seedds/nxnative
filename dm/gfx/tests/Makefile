@@ -390,7 +390,8 @@ t_present_alloc: t_present_alloc.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_alloc.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_alloc
 check_t_present_alloc: t_present_alloc
-	MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=0 MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=1 MTL_DEBUG_LAYER=1 ./t_present_alloc
 t_present_probes: t_present_probes.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_probes.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_probes

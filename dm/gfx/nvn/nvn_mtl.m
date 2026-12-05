@@ -29719,14 +29719,15 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
                  (unsigned long long)g_link_dropped, a[149], a[0], b[149], b[0], b[299], (unsigned long long)atomic_load(&g_link_drained), (unsigned long long)g_link_latched, (unsigned long long)g_link_latch_out);
         }
     }
-    [q signalDrawable:dr];
     if (pq_ev) [q signalEvent:g_pres_ev value:pq_ev];
     g_present_alloc_fence[alloc_i] = ticket;
     // A drawable made before the front end changed the layer's format (front_layer_hdr, on its main thread) would be shown with the layer's new colour space and EDR setting,
     // which its route did not write for: checked as the last step before the present, so only a change landing between here and the present can still show one such frame
     if (dr.texture.pixelFormat != layer.pixelFormat) {
+        [q signalDrawable:dr];
         MLOG("HDR: a drawable of format %lu after the layer changed to %lu: not presented", (unsigned long)dr.texture.pixelFormat, (unsigned long)layer.pixelFormat); return 0; }
 #if TARGET_OS_SIMULATOR   // The iOS simulator SDK has no presentation-time callback and no minimum display duration (used only for picture acceptance, display-link ticks are not counted)
+    [q signalDrawable:dr];
     (void)period; [dr present];
 #else
     uint64_t pn = ticket;   // Record the present time by the game's present sequence number (ticket number): hle's present statistics are taken by "the game's nth present"; in the display link path the actual present count != the game's present count (old frames get merged and dropped)
@@ -29736,8 +29737,40 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         pres_seen(pn, tt);
     }];
     // Each frame is displayed for at least one present period: when the GPU completion time jitters around a 120 Hz refresh boundary, the paired "25 ms + 8.33 ms" stutter no longer appears
-    if (target_ts > 0) [dr present];
-    else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
+#if TARGET_OS_OSX
+    // Compatibility with Steam: its overlay hooks MTLCommandBuffer presentation,
+    // not Metal 4's direct drawable presentation. Order its overlay work after
+    // the Metal 4 rendering with a shared event and let the classic present
+    // signal the drawable; keep the direct path unchanged without Steam.
+    static int steam_present = -1;
+    static id<MTLCommandQueue> steam_queue;
+    static id<MTLSharedEvent> steam_event;
+    static uint64_t steam_seq;
+    if (steam_present < 0) {
+        const char *enabled = getenv("DM_STEAM_OVERLAY_PRESENT");
+        steam_present = (enabled && *enabled) ? atoi(enabled) != 0 : dlsym(RTLD_DEFAULT, "IsOverlayEnabled") != NULL;
+        if (steam_present) {
+            steam_queue = [g_dev newCommandQueue];
+            steam_event = [g_dev newSharedEvent];
+            if (!steam_queue || !steam_event) MDIE("cannot create Steam overlay presentation queue");
+            MLOG("Steam overlay: presenting through a classic Metal command buffer");
+        }
+    }
+    id<MTLCommandBuffer> steam_cb = steam_present ? [steam_queue commandBuffer] : nil;
+    if (steam_cb) {
+        uint64_t ev = ++steam_seq;
+        [q signalEvent:steam_event value:ev];
+        [steam_cb encodeWaitForEvent:steam_event value:ev];
+        if (target_ts <= 0 && period > 0) [steam_cb presentDrawable:dr afterMinimumDuration:period];
+        else [steam_cb presentDrawable:dr];
+        [steam_cb commit];
+    } else
+#endif
+    {
+        [q signalDrawable:dr];
+        if (target_ts > 0) [dr present];
+        else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
+    }
 #endif
     (void)frame;
     return 1;

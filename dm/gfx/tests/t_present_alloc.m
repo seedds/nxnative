@@ -1,6 +1,7 @@
 // Display-link presents with the GPU held back: a present must not reset a command allocator whose own present has not run yet. Real Metal 4 queue and offscreen
 // drawables; the link's callback is called by hand (no window, no game files). Two cases: a dropped frame (two presents in flight) and one frame per tick (three in flight).
 #include "../nvn/nvn_mtl.m"
+#include <objc/runtime.h>
 @interface FakeLinkUpdate : NSObject
 @property id<CAMetalDrawable> drawable;
 @property CFTimeInterval targetPresentationTimestamp;
@@ -14,6 +15,50 @@ module_t *module_of(const void *p) { (void)p; return NULL; }
 module_t *g_mod; int g_nmod;
 void svc_thread_dump(void) {}
 uint64_t now_ns(void) { return bp_now(); }
+// Observe the same command-buffer selectors Steam hooks. The direct Metal 4 path must not reach them; the compatibility path must.
+// When g_overlay_draw is set, encode a classic render pass and right-half strip onto dr.texture before forwarding, matching Steam's overlay hook.
+static _Atomic unsigned classic_presents;
+static _Atomic int g_overlay_draw;
+static dispatch_semaphore_t g_overlay_done;
+static id<MTLBuffer> g_overlay_strip;
+static void (*original_present)(id, SEL, id<MTLDrawable>);
+static void (*original_timed_present)(id, SEL, id<MTLDrawable>, CFTimeInterval);
+static void maybe_draw_overlay(id<MTLCommandBuffer> cb, id<MTLDrawable> dr) {
+    if (!atomic_load(&g_overlay_draw)) return;
+    id<MTLTexture> t = ((id<CAMetalDrawable>)dr).texture;
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = t;
+    rp.colorAttachments[0].loadAction = MTLLoadActionLoad;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
+    id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
+    [b copyFromBuffer:g_overlay_strip sourceOffset:0 sourceBytesPerRow:16 sourceBytesPerImage:128
+           sourceSize:MTLSizeMake(4, 8, 1) toTexture:t destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(4, 0, 0)];
+    [b endEncoding];
+    dispatch_semaphore_t done = g_overlay_done;
+    if (done) [cb addCompletedHandler:^(id<MTLCommandBuffer> c) { (void)c; dispatch_semaphore_signal(done); }];
+}
+static void count_present(id self, SEL cmd, id<MTLDrawable> dr) {
+    atomic_fetch_add(&classic_presents, 1);
+    maybe_draw_overlay(self, dr);
+    original_present(self, cmd, dr);
+}
+static void count_timed_present(id self, SEL cmd, id<MTLDrawable> dr, CFTimeInterval seconds) {
+    atomic_fetch_add(&classic_presents, 1);
+    maybe_draw_overlay(self, dr);
+    original_timed_present(self, cmd, dr, seconds);
+}
+static void observe_classic_presents(void) {
+    Class cls = [[g_q commandBuffer] class];
+    Method plain = class_getInstanceMethod(cls, @selector(presentDrawable:));
+    Method timed = class_getInstanceMethod(cls, @selector(presentDrawable:afterMinimumDuration:));
+    assert(plain && timed);
+    original_present = (void *)method_setImplementation(plain, (IMP)count_present);
+    original_timed_present = (void *)method_setImplementation(timed, (IMP)count_timed_present);
+    g_overlay_strip = [g_dev newBufferWithLength:128 options:MTLResourceStorageModeShared];
+    uint8_t *p = g_overlay_strip.contents;
+    for (int i = 0; i < 32; i++) { p[4 * i] = p[4 * i + 1] = p[4 * i + 2] = 42; p[4 * i + 3] = 255; }
+}
 static int checks, failed;
 #define CHECK(name, ok) do { int pass = !!(ok); checks++; failed += !pass; printf("%s: %s\n", name, pass ? "PASS" : "FAIL"); } while (0)
 static tex_t source(unsigned serial, uint8_t left, uint8_t right) {   // 8x8 grey, the left four columns one value and the right four another
@@ -77,6 +122,7 @@ int main(void) { @autoreleasepool {
     alarm(30); setbuf(stdout, NULL);
     setenv("DM_PRESENT_HZ", "0", 1);
     mtl_init();
+    observe_classic_presents();
     g_test_layer = offscreen_layer(); g_layers = [NSMutableArray new];
     mtl_present_layer(8, 8);   // a layer of the drawables' shape, so the picture fills them: left to the default, the display's 16:9, it has bars in a square drawable (present_shape)
     // Display-link mode without a link thread: link_sync sees a started link that is not there yet, the present thread leaves the queue to the callback
@@ -111,5 +157,31 @@ int main(void) { @autoreleasepool {
     CHECK("no frame dropped after ticket 2", g_link_dropped == 1);
     bad = bad_pixels(fifth.texture, 50, 150); printf("ticket 5 drawable: %d of 64 pixels wrong\n", bad);
     CHECK("ticket 5 shows its own picture", bad == 0);
+    const char *steam = getenv("DM_STEAM_OVERLAY_PRESENT");
+    int steam_on = steam && *steam && atoi(steam) != 0;
+    if (steam && *steam) CHECK("classic present hooks match the selected mode", (atomic_load(&classic_presents) > 0) == steam_on);
+    if (steam_on) {
+        // Frame generation presents twice with the same ticket (g_fg_owing = 1 on the real picture). The Steam event must still wait for Metal 4 rendering
+        // before running the classic overlay pass onto the drawable, rather than reusing the already-signaled ticket value.
+        id<CAMetalDrawable> fg_dr = drawable();
+        g_overlay_done = dispatch_semaphore_create(0);
+        atomic_store(&g_overlay_draw, 1);
+        [g_q4 waitForEvent:gate value:3];
+        g_fg_owing = 1;
+        int ok = present_now(serial_get(c.serial), c.serial, 0, 0, 8, NULL, 0, 0, fg_dr, CACurrentMediaTime() + 0.016, 0, 0, 0, NULL);
+        g_fg_owing = 0;
+        CHECK("repeated-ticket framegen present submitted", ok == 1);
+        int early = dispatch_semaphore_wait(g_overlay_done, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC)) == 0;
+        CHECK("repeated-ticket classic overlay waits for Metal 4 render", !early);
+        gate.signaledValue = 3;
+        int done = early || dispatch_semaphore_wait(g_overlay_done, dispatch_time(DISPATCH_TIME_NOW, 5 * NSEC_PER_SEC)) == 0;
+        atomic_store(&g_overlay_draw, 0);
+        CHECK("repeated-ticket classic overlay completes after gate opens", done);
+        pthread_mutex_lock(&g_pq_mu); struct timespec ts; clock_gettime(CLOCK_REALTIME, &ts); ts.tv_sec += 5;
+        while (g_pq_inflight && pthread_cond_timedwait(&g_pq_cv, &g_pq_mu, &ts) != ETIMEDOUT) {}
+        pthread_mutex_unlock(&g_pq_mu);
+        bad = bad_pixels(fg_dr.texture, 200, 42); printf("repeated-ticket overlay drawable: %d of 64 pixels wrong\n", bad);
+        CHECK("repeated-ticket overlay composites after Metal 4 picture", bad == 0);
+    }
     printf("present allocators: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

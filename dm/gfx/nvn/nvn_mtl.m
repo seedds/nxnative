@@ -22021,6 +22021,21 @@ static inline int fb_live(const fb_cache_t *e) { return e->ser && e->bar == g_fb
 // An entry handed to the current draw is never taken for another key of that draw: its snapshot is bound already, and a copy into it would replace what the earlier binding reads. With
 // every entry live, a draw sampling two attachments of one format and size found the first one's entry the only one of that shape and copied the second over it (PR #813). A draw binds
 // at most four snapshots (g_fb_n), so four entries are left unless snapshot views fail to be made (the red line below)
+static fb_cache_t *fb_snap_live(uint64_t ser, int lv, int sl, const fb_shape_t *k) {
+    for (int i = 0; i < 8; i++) {
+        fb_cache_t *e = &g_fbc[i];
+        if (e->snap && e->ser == ser && e->lv == lv && e->sl == sl && fb_live(e) && fb_shape(e, k)) {
+            e->use = ++g_fbc_use; e->draw = g_draw_seq; return e;
+        }
+    }
+    return NULL;
+}
+static uint64_t g_fb_dsplit_ser, g_fb_dsplit_bar, g_fb_dsplit_sub;   // last (depth serial, barrier, submission) where fb_depth_rule ended a pass for a read-only draw
+static void fb_snap_invalidate(uint64_t ser) {
+    if (!ser) return;
+    for (int i = 0; i < 8; i++) if (g_fbc[i].ser == ser) g_fbc[i].bar = ~0ull;
+    if (g_fb_dsplit_ser == ser) g_fb_dsplit_ser = 0;
+}
 static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t *k, int force, int *fresh) {
     fb_cache_t *e = NULL;
     for (int i = 0; i < 8 && !e; i++) if (g_fbc[i].snap && g_fbc[i].ser == ser && g_fbc[i].lv == lv && g_fbc[i].sl == sl) e = &g_fbc[i];
@@ -22283,8 +22298,10 @@ static uint32_t fb_texu_reads(NvShader *fs, uint64_t ser, int texa) {
 //   (NVN makes rendering visible to texture reads only through one). Ocarina of Time's cave and cliff fixtures (25a8adc977ff813d, a full-screen triangle that samples the scene depth
 //   and writes it with LEQUAL, then its decals) painted black and sky-blue blocks over the rock; at Death Mountain Trail's cave entrance 1,000 such draws took about 190 copies, with
 //   the same picture as a copy for each (PR #1917);
-// - a draw that samples a plane an earlier draw or clear wrote, and does not write it itself, ends the pass first and reads the stored plane. Red Dead Redemption's
-//   cloud fog (c0ab3c051753e36d) samples it through a uniform-buffer handle after the billboards and terrain of its pass: 8x8 blocks of bare sky over the trees (PR #1866);
+// - a draw that samples a plane an earlier draw or clear wrote, and does not write it itself, reuses an already-live snapshot for that texture slot if one was taken since the last
+//   cache-invalidating barrier (and no clear invalidated it), keeping the pass open and avoiding a follow-up split on the next depth write (Pokémon Pokopia's soft particles); if no
+//   snapshot is live yet, it ends the pass first and reads the stored plane (Red Dead Redemption's cloud fog, c0ab3c051753e36d, PR #1866), and promotes to a live snapshot only if a
+//   second read-after-write split happens on the same target at the same barrier without cache invalidation (breaking repeated reader/writer ping-pong);
 // - a draw that samples it first in its pass reads it directly, and a later draw that writes the same plane ends the pass (g_fb_dread).
 // Reads it can name (a texture or image slot, a uniform-buffer handle by serial: fb_texu_reads), so it runs in depth-only passes too; there a handle table in c2 (TEXA), which it cannot
 // read, does not count, and pool shaders and dynamic tables are taken as possible readers only in colour passes, as before (shadow passes would otherwise end at every draw). A read
@@ -22407,17 +22424,19 @@ static void fbd_report(void) {
          (unsigned long long)g_fbd_snaps, (unsigned long long)g_fbd_rects, (unsigned long long)g_fbd_none, (unsigned long long)g_fbd_whole,
          g_fbd_bytes / 1048576.0, g_fbd_bytes_whole / 1048576.0);
 }
-// This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D view of it)
-static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser) {
+// This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D view of it).
+// reuse_only: only reuse a snapshot already live in g_fbc since the last cache-invalidating barrier (never allocate, evict, copy or end the pass).
+static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser, int reuse_only) {
     if (g_fb_n >= 4 || b->dtt != MTLTextureType2D) return 0;
+    if (reuse_only && (g_fb_mode != 1 || R.clear_d || R.clear_s || (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))))) return 0;
     uint64_t dser; int lv, sl; rt_sub(&R.rt, 8, &dser, &lv, &sl);
     os_unfair_lock_lock(&g_rmu); void *tv = NULL; tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
     if (!t || t.textureType != MTLTextureType2D || t.sampleCount != 1 || t.mipmapLevelCount != 1) return 0;
     for (int q = 0; q < g_fb_n; q++) if (g_fb_src[q] == t) return 1;
     id<MTLTexture> base = t.parentTexture ? t.parentTexture : t; NSUInteger tl = t.parentTexture ? t.parentRelativeLevel : 0, ts = t.parentTexture ? t.parentRelativeSlice : 0;
     if (base.parentTexture || tl != (NSUInteger)lv || ts != (NSUInteger)sl) return 0;
-    NSUInteger w = MAX(base.width >> lv, 1ul), h = MAX(base.height >> lv, 1ul); int fresh;
-    int rect_on = fbd_on();
+    NSUInteger w = MAX(base.width >> lv, 1ul), h = MAX(base.height >> lv, 1ul); int fresh = 0;
+    int rect_on = !reuse_only && fbd_on();
     int sparse = R.rt.depth && R.rt.depth->pool && nvn_sparse_pool(R.rt.depth->pool);
     fb_cache_t *p = NULL; __unsafe_unretained id<MTLTexture> psnap = nil; int pfull = 1, pnr = 0; uint32_t pr_[16][4];
     if (rect_on && !sparse) {
@@ -22431,11 +22450,18 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
         }
         if (R.clear_d || R.clear_s || (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))) || g_fb_mode == 2) pfull = 1;   // waiting clears on this depth target or DM_NVN_FB_SNAP=all always take a whole copy
     }
-    fb_cache_t *e = fb_snap(ser, lv, sl, base.pixelFormat, w, h, g_fb_mode == 2, &fresh); if (!e) return 0;
+    fb_cache_t *e;
+    if (reuse_only) {
+        fb_shape_t k = {base.pixelFormat, MTLTextureType2D, w, h, 1, 1};
+        e = fb_snap_live(ser, lv, sl, &k);
+    } else {
+        e = fb_snap(ser, lv, sl, base.pixelFormat, w, h, g_fb_mode == 2, &fresh);
+    }
+    if (!e) return 0;
     MTLTextureSwizzleChannels sw = t.swizzle;
     int same = t.pixelFormat == e->snap.pixelFormat && sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
     id<MTLTexture> use = same ? e->snap : [e->snap newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:sw];
-    if (!use) { e->ser = 0; RED_ONCE(163, "same-pass depth sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); return 0; }
+    if (!use) { if (!reuse_only) e->ser = 0; RED_ONCE(163, "same-pass depth sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); return 0; }
     int skipped_copy = 0;
     if (fresh) {
         int part = rect_on && !sparse && p && e == p && e->snap == psnap && !pfull;
@@ -22504,13 +22530,25 @@ static void fb_depth_rule(__unsafe_unretained NvShader *fs, uint32_t dsw) {
     }
     fs->fbd_dser = 0;
     if (!fb_depth_on()) { g_fb_dread |= FB_DS_BOTH; return; }
-    for (int q = 0; q < ns; q++) {
-        if (!(slot_planes[q] & dsw) || !fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser)) direct |= slot_planes[q];
-    }
     // Resolve a clear before sampling its plane, including a clear that has not reached an encoder yet.
     uint32_t earlier = g_enc ? g_fb_dwrote : (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
+    int repeat_split = g_fb_mode == 1 && g_fb_dsplit_ser == dser && g_fb_dsplit_bar == g_fb_bar && g_fb_dsplit_sub == g_sub_serial;
+    for (int q = 0; q < ns; q++) {
+        if (slot_planes[q] & dsw) {
+            if (!fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 0)) direct |= slot_planes[q];
+        } else if (g_enc && (slot_planes[q] & earlier) && !(direct & slot_planes[q]) &&
+                   (fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 1) ||
+                    (repeat_split && fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 0)))) {
+            // Either reuse an already-live snapshot (0 splits, 0 copies), or—on a repeated read-after-write split at the same
+            // cache-invalidating barrier—promote to a live snapshot once so interleaved depth writers and readers stop ping-ponging.
+        } else {
+            direct |= slot_planes[q];
+        }
+    }
+    earlier = g_enc ? g_fb_dwrote : (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
     if (direct & earlier & ~dsw) {
         g_fb_split++; g_fb_dsplit++; rp_flush(); fb_pass_sync();
+        g_fb_dsplit_ser = dser; g_fb_dsplit_bar = g_fb_bar; g_fb_dsplit_sub = g_sub_serial;
         if (g_fb_dsplit == 1 || g_fb_dsplit == 1000 || g_fb_dsplit % 100000 == 0)
             MLOG("same-pass depth sampling: pass end #%llu, shader %s samples the depth/stencil plane of ser=%llu written earlier (frame %llu pass %llu)", (unsigned long long)g_fb_dsplit,
                  fs->key, (unsigned long long)dser, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);
@@ -27997,6 +28035,7 @@ static void clear_ds_tri(const p_clear_ds *c) {
     const uint32_t v[4] = {0};
     clr_tri(en, ps, ds, sc, v, z, (uint32_t)c->stencil & 0xff, g_pass.tw, g_pass.th); clr_note(-1, dw, sm != 0);
     fbd_add((long)sc.x, (long)sc.y, (long)(sc.x + sc.width), (long)(sc.y + sc.height));
+    if (R.rt.depth) fb_snap_invalidate(R.rt.depth->serial);
     fb_ds_note_write((dw ? FB_DS_DEPTH : 0) | (sm ? FB_DS_STENCIL : 0));
     if (!g_clr_tri[1]++) MLOG("mid-pass scissored depth-stencil clear: drawn as a full-pass triangle (first case pass %llu depth %d stencil mask %#x scissor %lu,%lu %lux%lu)", g_stat_pass, dw, sm,
                               (unsigned long)sc.x, (unsigned long)sc.y, (unsigned long)sc.width, (unsigned long)sc.height);
@@ -28336,6 +28375,7 @@ void mtl_exec(const uint8_t *p) {
                 // A partial stencil mask with no pass open and a depth clear over the whole target: only the stencil needs the triangle, and the depth half is the pass's load action, so
                 // the depth plane is not loaded only to be cleared (Donkey Kong Bananza: 22.8 MB of depth and stencil loaded a frame for a stencil mask of 1, 4.6 MB this way)
                 if (R.rt.depth && !g_enc && c->depth_mask && sm && sm != 0xff && scissor_full(R.rt.depth, &R.rt.dview, R.rt.has_dview)) {
+                    fb_snap_invalidate(R.rt.depth->serial);
                     R.clear_d = 1; R.cd = c->depth; p_clear_ds s = *c; s.depth_mask = 0; clear_ds_tri(&s); break;
                 }
                 if (R.rt.depth && (!scissor_full(R.rt.depth, &R.rt.dview, R.rt.has_dview) || (sm && sm != 0xff))) { clear_ds_tri(c); break; }
@@ -28345,6 +28385,7 @@ void mtl_exec(const uint8_t *p) {
                     { static int once; if (!once++) MLOG("mid-pass depth-stencil clear: ending this pass; the clear moves to the start of the next pass (first case pass %llu)", g_stat_pass); }
                     rp_end();
                 }
+                if (R.rt.depth && (c->depth_mask || c->stencil_mask)) fb_snap_invalidate(R.rt.depth->serial);
                 if (c->depth_mask) { R.clear_d = 1; R.cd = c->depth; }
                 if (c->stencil_mask) { R.clear_s = 1; R.cs = (uint32_t)c->stencil; }
                 PD("c %llu depth-stencil clear recorded ser=%llu depth=%g depth_mask=%d stencil=%d stencil_mask=%#x", g_stat_pass, R.rt.depth ? (unsigned long long)R.rt.depth->serial : 0ull, c->depth, c->depth_mask, c->stencil, c->stencil_mask);

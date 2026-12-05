@@ -155,6 +155,11 @@ int main(void) {
     pthread_join(t[0], &r0); pthread_join(t[1], &r1);
     CHECK(!r0 && !r1 && listed("save:/", "Race", ENT_FILE) && listed("save:/", "race", ENT_FILE), "concurrent creates of both case variants each publish separately");
     rm_tree(root);
+    {   // dm_system_dir fills the caller's buffer with $DM_SYSTEM_DIR too (hle_sdk16.c / hle_amiibo.c build amiibo area paths from the buffer, not the return value)
+        char sb[64]; memset(sb, 'x', sizeof sb - 1); sb[sizeof sb - 1] = 0;
+        setenv("DM_SYSTEM_DIR", "/sys/dir", 1); const char *sd = dm_system_dir(sb, sizeof sb); unsetenv("DM_SYSTEM_DIR");
+        CHECK(!strcmp(sb, "/sys/dir") && !strcmp(sd, "/sys/dir"), "dm_system_dir puts $DM_SYSTEM_DIR into the caller's buffer");
+    }
     printf("== case: %d checks, %d failed ==\n", checks, fails); return fails != 0;
 }
 // the guest address space (hle_svc.c): the unit test has none, so every stack is a host stack (hle_bigstack.c)

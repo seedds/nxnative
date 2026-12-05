@@ -818,6 +818,13 @@
 - **Fix:** exclude `._` names when listing both external shader directories, including `DM_GLSLC_CAPTURE` and `DM_UE_SHADERS` overrides. Other dot-prefixed names remain valid inputs, and malformed real inputs still fail their normal validation.
 - **Found on:** an external-drive build reported in [issue #229's follow-up](https://github.com/seedds/nxnative/issues/229#issuecomment-6563450365). That commenter used a different, unnamed game; this fixes the sidecar failure, not the original Metroid Prime 4 port.
 
+### The shader steps spend their time in the file system on an exFAT drive
+
+- **Symptom:** with the build folder on an exFAT or FAT drive, the shader step runs far slower than on the internal disk, and Activity Monitor shows `fskitd`, `UVFSService`, `kernel_task` and `fseventsd` busy while it runs. Metroid Prime 4 Beyond's Mac shaders compiled about 1,200 a minute on an M1 Pro, with 37 % of the CPU's time in the system and about 1.4 of its 10 cores in those processes.
+- **Cause:** `dmsh_build.py` makes and deletes about 17 small files a shader in WORK (its job file, SPIR-V, MSL, AIR and libraries), as the Vulkan and GL steps do in their `TMPDIR`, and WORK was the build folder's `tmp/`. macOS drives exFAT and FAT in user space through FSKit (`mount` shows `fskit`), where a small file's life (create, write 40 KB, read, stat, delete) took 2.3 ms against 0.2 ms on the internal APFS disk (M1 Pro, macOS 27.2.1).
+- **Fix:** `scripts/build_ipa_from_nsp.py` `scratch_environ` gives `scratch_work` the system's temporary folder as the WORK root when the caller sets no WORK and `<id>_build/tmp` is on an `exfat` or `msdos` volume (`volume_fs` reads `mount`). `scratch_work` makes this run's `nxnative-work-<id>-…` folder there, says so (`scratch folder (WORK): …`), removes it at the end and sweeps what a killed build left. The folder needs at most about 700 MB (Metroid Prime 4 Beyond's 260,000 shaders); with less than `SCRATCH_GB` (4 GB) free there, tmp/ stays and the build says why. A WORK the caller sets is kept (`WORK=<id>_build/tmp` keeps the files on the drive). The shader outputs still pass through `shader/cache/b-<chain>/` in the build folder (about 5 files a shader), which only a change to `dmsh_build.py`, and so to the chain, would move. `dm/tools/tests/test_nsp_external_drive.py` covers the mount table (a volume whose name starts with another's or holds ` (`) and the choice. Not measured: the whole shader step before and after.
+- **Found on:** [Metroid Prime 4: Beyond](../../dm/games/010019A01E2F2000/README.md), built on an exFAT drive. Applies to every game built on one.
+
 ## Compressed inputs
 
 ### NSZ decompression rejects `--keys`

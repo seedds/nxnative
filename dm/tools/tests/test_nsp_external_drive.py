@@ -1,5 +1,5 @@
 """NSP script: a game folder on an exFAT / FAT external drive. macOS writes an AppleDouble `._<name>` beside every file there: scan_nsps must not read one as a game file, and rmtree
-must treat an entry that vanished between the listing and its unlink (the `._x` that goes with `x`) as removed. No game files or keys needed."""
+must treat an entry that vanished between the listing and its unlink (the `._x` that goes with `x`) as removed, and the shader steps' small files leave the drive. No game files or keys needed."""
 import errno
 import importlib.util
 import os
@@ -70,6 +70,40 @@ class ExternalDrive(unittest.TestCase):
         with mock.patch('os.unlink', unlink), mock.patch('os.remove', unlink):
             with self.assertRaises(PermissionError): nsp.rmtree(d)
         self.assertTrue(d.exists())
+
+    MOUNT = ('/dev/disk3s1s1 on / (apfs, sealed, local, read-only, journaled)\n'
+             '/dev/disk3s5 on /System/Volumes/Data (apfs, local, journaled, nobrowse, protect, root data)\n'
+             '/dev/disk6s1 on /Volumes/SSD (exfat, local, nodev, nosuid, noowners, noatime, fskit)\n'
+             '/dev/disk7s1 on /Volumes/SSD 2 (apfs, local, nodev, nosuid, journaled, noowners)\n'
+             '/dev/disk8s1 on /Volumes/USB (msdos, local, nodev, nosuid, noowners, fskit)\n'
+             '/dev/disk9s1 on /Volumes/Games (2) (exfat, local, nodev, nosuid, noowners, fskit)\n')
+
+    def fs_of(self, path):
+        with mock.patch.object(nsp.subprocess, 'run', return_value=mock.Mock(stdout=self.MOUNT)), mock.patch.object(nsp.os.path, 'realpath', str):
+            return nsp.volume_fs(path)
+
+    def test_volume_fs_takes_the_longest_mount_point(self):   # a volume whose name starts with another's is not that one; a name may hold " ("
+        for path, fs in (('/Volumes/SSD/Game/0100_build/tmp', 'exfat'), ('/Volumes/SSD', 'exfat'), ('/Volumes/SSD 2/Game/tmp', 'apfs'),
+                         ('/Volumes/SSDX/tmp', 'apfs'), ('/Volumes/USB/x', 'msdos'), ('/Volumes/Games (2)/x/tmp', 'exfat'), ('/Users/me/Games/tmp', 'apfs')):
+            with self.subTest(path=path): self.assertEqual(self.fs_of(path), fs)
+        with mock.patch.object(nsp.subprocess, 'run', side_effect=OSError('no mount')): self.assertEqual(nsp.volume_fs('/Volumes/SSD/x'), '')
+
+    def test_scratch_leaves_an_exfat_drive(self):   # the shader steps' small files go to a folder of this run's in the system's temporary folder, removed at the end
+        sys_tmp = self.tmp / 'T'; sys_tmp.mkdir(); tmp = self.tmp / '0100_build/tmp'
+        with mock.patch.object(nsp.tempfile, 'gettempdir', return_value=str(sys_tmp)), mock.patch.object(nsp, 'say') as say, \
+             mock.patch.object(nsp, 'free_gb', return_value=100.0):
+            with mock.patch.object(nsp, 'volume_fs', return_value='apfs'):
+                self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
+            with mock.patch.object(nsp, 'volume_fs', return_value='exfat'):
+                self.assertEqual(nsp.scratch_environ(tmp, {'WORK': '/elsewhere'}), {'WORK': '/elsewhere'})   # the caller's WORK wins
+                env = nsp.scratch_environ(tmp, {})
+                self.assertEqual(env['WORK'], str(sys_tmp))
+                with nsp.scratch_work(tmp, '0100', env) as own:
+                    self.assertEqual(own.parent, sys_tmp.resolve()); self.assertTrue(own.is_dir())
+                self.assertFalse(own.exists())
+                with mock.patch.object(nsp, 'free_gb', return_value=1.0):   # too little room there: tmp/ stays, and the build says why
+                    self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
+                    self.assertIn('less than', say.call_args.args[0])
 
 
 if __name__ == '__main__':

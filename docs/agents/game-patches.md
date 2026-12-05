@@ -157,6 +157,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 2 | 0 | 0 | `build` → `game`, `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
+| [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` |
 
 ## Games
@@ -1199,6 +1200,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0xbabf1c`: first arena stored capacity: 512 MB + 128 KB
 - **function-matched** (`main` of builds without CUTS): Monolith malloc region and first arena: 2 functions, 6 cuts
 - **function-matched stub** (`main` of builds without STUBS): camera angular integration uses elapsed time: a function of 0xadc bytes, `+0x1ec` in it; native frame targets require the complete correction
+
+### Yakuza Kiwami
+
+[Yakuza Kiwami](../../dm/games/0100C9801FEE6000/README.md), `0100C9801FEE6000`, [patches.py](../../dm/games/0100C9801FEE6000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: 1.00 and 1.01 initializer, interval stack and callback traced: Yakuza Kiwami 60 fps gameplay default. The title owns the default. Its normal pacing and explicit scene requests reach the SDK and host through the same NVN call.
+
+- **function-matched** (`main` of builds without CUTS): Yakuza Kiwami 60 fps gameplay default: 1 function, 2 cuts
 
 ### ŌKAMI HD
 

@@ -14502,7 +14502,9 @@ static NSString *pso_user_path(void);
 // what it lacks: a draw, the prewarm and the prebuild compile a base, and the serializer captures it, only after the bundle missed (it holds no base with a vertex layout). A system
 // that cannot open it (one older than the archive's minimum, or an OS update that changed the GPU compiler) or a GPU it was not built for gets an info line, and the device builds
 // the bases itself as before (the on-device prebuild is the fallback)
-static id<MTL4Archive> g_arch_bundle; static NSString *g_bundle_dir;
+// g_arch_bundles: every file of that archive, g_arch_bundle (<gpu>.mtl4a) first, then its parts (<gpu>-part-<NN>-of-<MM>.mtl4a, ArchPlan), each looked up in that order.
+// g_arch_bundle_whole: 0 when a part the names call for is missing, or one did not open: the probe (pso_bundle_covers) cannot see that, as its samples may all fall in the other files
+static id<MTL4Archive> g_arch_bundle; static NSArray<id<MTL4Archive>> *g_arch_bundles; static NSString *g_bundle_dir; static int g_arch_bundle_whole = 1;
 // The prewarm lists' pipelines (the R rows' bases with a vertex layout, and the mesh pipelines, which the archive above does not hold), made offline by the host itself (the prebuild
 // tool's bundle form, mtl_pso_prebuild_tool with DM_PSO_PREBUILD_OUT, the NSP script's --prebake) and bundled beside it as <GPU architecture>-prewarm-<NN>.mtl4a: Metal's serializer
 // store fills past about 2,000 captures (MDB_MAP_FULL, ARCH_PERIOD_MAX), so the tool writes one file per flush period, as a run does, with the index beside it (<file>.keys,
@@ -14614,7 +14616,9 @@ static id<MTL4Archive> arch_open(NSString *path, NSError **err) {
     return [g_dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
 }
 // Snapshot every source before admission and use that same set for the opens, including the parallel device opens. Files another run publishes later wait until next start.
-@interface ArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *prewarm, *run; } @end
+// parts: the bundled archive's further files, <gpu>-part-<NN>-of-<MM>.mtl4a (pso_offline.py PART_BYTES: Metal could not look up one merge of Metroid Prime 4 Beyond's 130,000 bases,
+// 16.7 GB), by number
+@interface ArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *parts, *prewarm, *run; } @end
 @implementation ArchPlan @end
 static ArchPlan *arch_plan(NSString *device) {
     ArchPlan *p = [ArchPlan new];
@@ -14622,9 +14626,12 @@ static ArchPlan *arch_plan(NSString *device) {
     if (e && *e && strcmp(e, "off")) {
         p->dir = @(e); p->gpu = [(id)g_dev respondsToSelector:@selector(architecture)] ? g_dev.architecture.name : nil;
         if (p->gpu) {
+            NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:p->dir error:nil];
             p->bundle = [p->dir stringByAppendingPathComponent:[p->gpu stringByAppendingPathExtension:@"mtl4a"]];
-            if (!g_pre_tool) p->prewarm = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:p->dir error:nil]
-                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-prewarm-"]]] sortedArrayUsingSelector:@selector(compare:)];
+            p->parts = [[names filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-part-"]]]
+                sortedArrayUsingSelector:@selector(compare:)];
+            if (!g_pre_tool) p->prewarm = [[names filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-prewarm-"]]]
+                sortedArrayUsingSelector:@selector(compare:)];
         }
     }
     if (device) p->run = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:device error:nil]
@@ -14657,6 +14664,7 @@ static int arch_vm_room(uint64_t *free, uint64_t *largest) {
 static int arch_admit(ArchPlan *plan, NSString *device) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     if (plan->bundle) [paths addObject:plan->bundle];
+    for (NSString *n in plan->parts) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
     for (NSString *n in plan->prewarm) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
     for (NSString *n in plan->run) {
         NSString *p = [device stringByAppendingPathComponent:n];
@@ -14696,8 +14704,39 @@ static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *pl
     if (!a && !ae) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
     if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
                    p.UTF8String, ae.localizedDescription.UTF8String); return; }
-    g_arch_bundle = a; g_bundle_dir = dir; [archp addObject:a];
-    MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
+    g_arch_bundle = a; g_bundle_dir = dir; [archp addObject:a]; g_arch_bundle_whole = 1;
+    NSMutableArray<id<MTL4Archive>> *all = [NSMutableArray arrayWithObject:a];
+    unsigned long long bytes = [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize];
+    // The parts' names say how many files the archive has: <gpu>-part-02-of-04.mtl4a ... -part-04-of-04. A missing or extra number, a name without its count or counts that disagree
+    // leave bases out that a probe of 16 samples may not reach (a last part with less than a sixteenth of the pairs gets none), so the device builds the bases (g_arch_bundle_whole)
+    NSString *pre = [gpu stringByAppendingString:@"-part-"]; NSMutableIndexSet *seen = [NSMutableIndexSet indexSet]; long of = -1;
+    for (NSString *name in plan->parts) {
+        NSArray<NSString *> *w = [[name substringWithRange:NSMakeRange(pre.length, name.length - pre.length - 6)] componentsSeparatedByString:@"-of-"];
+        long nn = w.count == 2 ? w[0].integerValue : 0, mm = w.count == 2 ? w[1].integerValue : 0;
+        if (nn < 2 || mm < nn || (of >= 0 && mm != of) || [seen containsIndex:(NSUInteger)nn]) { g_arch_bundle_whole = 0; MLOG("[RED] pipeline archive bundled with the app: %s does not fit the others' numbering", name.UTF8String); continue; }
+        of = mm; [seen addIndex:(NSUInteger)nn];
+    }
+    if (of >= 0 && (seen.count != (NSUInteger)(of - 1) || seen.firstIndex != 2 || seen.lastIndex != (NSUInteger)of)) {
+        g_arch_bundle_whole = 0; MLOG("[RED] pipeline archive bundled with the app: %lu of its %ld further files are here", (unsigned long)seen.count, of - 1);
+    }
+    for (NSString *name in plan->parts) {
+        NSString *pp = [dir stringByAppendingPathComponent:name]; NSError *pe = nil;
+        id<MTL4Archive> pa = arch_open(pp, &pe);
+        if (!pa) { g_arch_bundle_whole = 0; MLOG("[RED] pipeline archive bundled with the app: part %s not usable (%s)", pp.UTF8String, pe ? pe.localizedDescription.UTF8String : "not a pipeline archive"); continue; }
+        [all addObject:pa]; [archp addObject:pa]; bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:pp error:nil] fileSize];
+    }
+    g_arch_bundles = all;
+    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB, opened in %.1f ms", p.UTF8String,
+         all.count > 1 ? [NSString stringWithFormat:@" and %lu more file%s", (unsigned long)(all.count - 1), all.count > 2 ? "s" : ""].UTF8String : "", bytes / 1048576.0, (bp_now() - t0) / 1e6);
+}
+// A pipeline from a file of the bundled archive, or nil
+static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d) {
+    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLRenderPipelineState> ps = [a newRenderPipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    return nil;
+}
+static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) {
+    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    return nil;
 }
 // The prewarm files of the bundle (see g_prewarm_files). A file with a complete index is known to g_arch_ix by its keys; one without goes first among the files of bases with a vertex
 // layout. A file that is not an archive, or that this system cannot open, is left out with a line in the log: its bases are built on the device as before. Call between
@@ -15305,7 +15344,7 @@ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError
     MTL4FunctionDescriptor *fd = fn4_of_b(f, off); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
     if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd)) {   // a specialized one: fn_spec's or fn_off's, of a function with only host-specialized constants (pso_offline.py HOST_CONSTANTS)
         d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-        if (g_arch_bundle && (ps = [g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil])) atomic_fetch_add(&g_cps_arch, 1);
+        if (g_arch_bundle && (ps = bundle_compute(d))) atomic_fetch_add(&g_cps_arch, 1);
         else { int from_run = 0; if ((ps = arch_lookup(d, 1, &from_run))) {   // arch_capture_cs writes them to plain files only
             atomic_fetch_add(&g_cps_run, 1);
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
@@ -16292,6 +16331,10 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
              have && [have rangeOfString:zero ? @"depth\tnear=-w" : @"depth\tnear=0"].location != NSNotFound ? " (the game's depth mode is not the one built for: the profile key depth_mode)" : "");
         return 0;
     }
+    if (!g_arch_bundle_whole) {   // its bases are found where the files are here, but those of a missing file only where a sample happens to fall
+        MLOG("pipeline archive bundled with the app: one of its files is missing or did not open (above): the device builds the bases it does not hold");
+        return 0;
+    }
     NSMutableSet<NSString *> *left = [NSMutableSet set];
     if (rest.length) pre_parse_into(rest, nil, left);
     NSMutableArray<NSArray<NSString *> *> *cand = [NSMutableArray array];
@@ -16301,7 +16344,7 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
         NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
         MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
         if (!m) continue;
-        probed++; found += [g_arch_bundle newRenderPipelineStateWithDescriptor:m error:nil] != nil;
+        probed++; found += bundle_render(m) != nil;
     }
     int ok = probed > 0 && found == probed;   // skipped samples give no evidence that this system can take a base from the archive
     MLOG("pipeline archive bundled with the app: %s (%d of %d probed bases found, %.1f ms)%s", ok ? "holds the bases of every shader pair" : "this system does not take its bases",

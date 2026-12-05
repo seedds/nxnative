@@ -104,7 +104,7 @@ workflows:
                       names = []
                       for i in range(count):
                           off = struct.unpack_from("<I", entries, i * 0x18 + 0x10)[0]
-                          end = strings.find(b"\\0", off)
+                          end = strings.find(b"\0", off)
                           if end >= 0: names.append(strings[off:end].decode(errors="replace"))
                       return ".nsz" if any(n.lower().endswith(".ncz") for n in names) else ".nsp"
                   f.seek(0x100)

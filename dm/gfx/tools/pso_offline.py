@@ -418,6 +418,81 @@ def os_min_default(platform):
     v = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout.strip()
     return v.split('.')[0] + '.0'
 
+def compatible_os_min(platform, archs, work):
+    """Choose the newest major deployment target metal-tt accepts for all requested GPU architectures."""
+    default = os_min_default(platform)
+    if platform != 'ios':
+        return default
+
+    try:
+        major = int(default.split('.', 1)[0])
+    except ValueError:
+        return default
+
+    probe_dir = Path(work) / 'os-min-probe'
+    probe_dir.mkdir(parents=True, exist_ok=True)
+    probe_input = probe_dir / 'probe.mtl4-json'
+    probe_input.write_text('{}\n')
+
+    candidates = [
+        f'{version}.0'
+        for version in range(major, max(major - 4, 0), -1)
+    ]
+
+    try:
+        for candidate in candidates:
+            accepted = True
+
+            for arch in archs:
+                probe_output = probe_dir / f'{arch}-{candidate}.mtl4a'
+                probe_output.unlink(missing_ok=True)
+
+                cmd = [
+                    'xcrun', '-sdk', sdk(platform), 'metal-tt',
+                    '-arch', arch,
+                    '-ios-version-min', candidate,
+                    str(probe_input),
+                    '-o', str(probe_output),
+                ]
+
+                r = subprocess.run(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    env=dict(os.environ, TMPDIR=str(probe_dir)),
+                )
+
+                output = (r.stdout or '') + (r.stderr or '')
+                probe_output.unlink(missing_ok=True)
+
+                if r.returncode == 0:
+                    continue
+
+                if 'Architectures not supported for deployment target' in output:
+                    accepted = False
+                    break
+
+                raise SystemExit(
+                    f'[RED] pso_offline: cannot probe {arch} for iOS {candidate}: '
+                    f'{output.strip() or f"exit {r.returncode}"}'
+                )
+
+            if accepted:
+                if candidate != default:
+                    print(
+                        f'pso_offline: deployment target {default} is not compatible with '
+                        f'{", ".join(archs)}; using iOS {candidate}',
+                        flush=True,
+                    )
+                return candidate
+
+    finally:
+        shutil.rmtree(probe_dir, ignore_errors=True)
+
+    raise SystemExit(
+        f'[RED] pso_offline: metal-tt accepts none of the tested iOS deployment targets '
+        f'for {", ".join(archs)}: {", ".join(candidates)}'
+    )
 
 def compile_archive(js, part, work, arch, platform, osmin, count):
     """One compiler invocation, with its temporaries on the work volume. Never publish a failed output."""
@@ -934,7 +1009,7 @@ def main(argv=None):
     if not text: sys.exit(f'[RED] pso_offline: no pair list ({", ".join(a.pairs)})')
     zero = a.depth == 'zero'
     t0 = time.time()
-    osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else os_min_default(a.platform))
+    osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else compatible_os_min(a.platform, archs, work))
     quick = None if a.script_only else run_key(a, archs, text, osmin)
     if quick and (notes := run_reused(work, quick, out, archs)):
         print('\n'.join(notes))

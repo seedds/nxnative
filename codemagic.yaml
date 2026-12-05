@@ -14,25 +14,31 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          echo "Checking Apple's Metal Toolchain component..."
-          if ! METAL_BIN="$(xcrun --find metal 2>/dev/null)" || [[ ! -x "$METAL_BIN" ]]; then
-            echo "Metal compiler is missing; downloading Apple's Metal Toolchain component..."
-            xcodebuild -downloadComponent MetalToolchain
-            METAL_BIN="$(xcrun --find metal)"
+          echo "Checking Apple's Metal Toolchain through the macOS SDK..."
+          # Do not use xcrun --find metal without an SDK: on recent Xcode it can
+          # return the XcodeDefault stub, which exists but cannot execute.
+          if ! xcrun --sdk macosx metal --version; then
+            echo "Metal Toolchain is not usable; initializing Xcode components..."
+            xcodebuild -runFirstLaunch
+            echo "Downloading Apple's Metal Toolchain..."
+            xcodebuild -downloadComponent metalToolchain
           fi
-          if [[ ! -x "$METAL_BIN" ]]; then
-            echo "::error::Metal Toolchain is not available as an executable compiler."
+          echo "=== Verify Metal compiler for macOS SDK ==="
+          if ! xcrun --sdk macosx metal --version; then
+            echo "::error::Metal Toolchain is still unavailable for macOS SDK after installation."
             xcodebuild -version
             xcode-select -p
-            xcrun --find metal || true
+            xcodebuild -showComponent metalToolchain || true
             exit 1
           fi
-          METAL_DIR="$(dirname "$METAL_BIN")"
-          echo "Metal compiler: $METAL_BIN"
-          "$METAL_BIN" --version
-          # Codemagic runs each script in a separate shell; persist PATH for later steps.
-          echo "PATH=$METAL_DIR:$PATH" >> "$CM_ENV"
-          echo "METAL_COMPILER=$METAL_BIN" >> "$CM_ENV"
+          echo "=== Verify Metal compiler for iOS SDK ==="
+          if ! xcrun --sdk iphoneos metal --version; then
+            echo "::error::Metal Toolchain is still unavailable for iOS SDK."
+            xcodebuild -version
+            xcode-select -p
+            xcodebuild -showComponent metalToolchain || true
+            exit 1
+          fi
           brew install xcodegen zstd glslang unar python@3.13
           PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
           "$PYTHON" -m venv "$CM_BUILD_DIR/.venv"
@@ -122,10 +128,9 @@ workflows:
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
           xcodebuild -version
-          echo "=== Metal compiler preflight ==="
-          test -x "$METAL_COMPILER"
-          command -v metal
-          "$METAL_COMPILER" --version
+          echo "=== Metal compiler preflight (SDK-qualified; avoids Xcode stub) ==="
+          xcrun --sdk macosx metal --version
+          xcrun --sdk iphoneos metal --version
           python scripts/build_ipa_from_nsp.py "$CM_BUILD_DIR/GameFiles" \
             -k "$CM_BUILD_DIR/nxnative-work/prod.keys" \
             -o "$CM_BUILD_DIR/NxNative.ipa" --romfs separate

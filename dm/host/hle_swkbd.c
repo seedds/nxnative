@@ -145,15 +145,16 @@ typedef void (*ikb_cb1)(const ikb_str_arg *);
 // state: what Calc returns (nn::swkbd::State as Monster Hunter Rise reads it at main+0x6fb3e6c: it finishes an entered name only when Calc returns 1 after a non-zero value):
 // 0 until initialization has finished, 1 ready / hidden, 3 shown. The hook used to return nothing, leaving w0 as whatever the host last held
 enum ikb_request { IKB_IDLE, IKB_SHOW, IKB_ASK };
-static struct { const void *kb; ikb_cb0 cancel, fin_init, released, finished; ikb_cb1 enter, changed; enum ikb_request pending; int fin_init_due, released_due, finished_due, max_len, state; } g_ikb[4];   // finished: called on the Calc after Disappear (the keyboard has closed)
+static struct { const void *kb; ikb_cb0 cancel, fin_init, released, finished; ikb_cb1 enter, changed; enum ikb_request pending; int fin_init_due, released_due, finished_due, max_len, state, echo_due; } g_ikb[4];   // finished: called on the Calc after Disappear (the keyboard has closed)
 static pthread_mutex_t g_ikb_mu = PTHREAD_MUTEX_INITIALIZER;
+static ikb_str_arg g_ikb_echo[4];   // each keyboard's text as SetInputText last set it (empty after Initialize), which Appear's answer holds
 static int ikb_slot(const void *kb) {   // the caller holds the lock
     for (int i = 0; i < 4; i++) if (g_ikb[i].kb == kb) return i;
     for (int i = 0; i < 4; i++) if (!g_ikb[i].kb) { g_ikb[i].kb = kb; return i; }
     return -1;
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard10InitializeEPv", "inline keyboard: no applet started (the host has no applet proxy), reports success", unsigned, h_ikb_Init, void *kb, void *work) {
-    (void)work; pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) g_ikb[i].fin_init_due = 1; pthread_mutex_unlock(&g_ikb_mu);
+    (void)work; pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].fin_init_due = 1; memset(&g_ikb_echo[i], 0, sizeof g_ikb_echo[i]); } pthread_mutex_unlock(&g_ikb_mu);
     LOG("swkbd: inline keyboard Initialize %p (the host starts no applet; Appear asks for the text the way ShowKeyboard does)%s", kb, i < 0 ? "[RED] registration table full" : "");
     return 1;
 }
@@ -178,7 +179,7 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard27SetFinishedKeyboardCallbackEPFvvE", "in
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE", "inline keyboard appears: Calc reports it shown before asking for the text", void, h_ikb_Appear, void *kb, const void *arg) {
     int32_t max = 0; if (arg) memcpy(&max, (const uint8_t *)arg + 0x20, 4);
-    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].pending = IKB_SHOW; g_ikb[i].state = 3; g_ikb[i].max_len = max > 0 && max <= 500 ? max : 0; } pthread_mutex_unlock(&g_ikb_mu);
+    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb); if (i >= 0) { g_ikb[i].pending = IKB_SHOW; g_ikb[i].echo_due = 1; g_ikb[i].state = 3; g_ikb[i].max_len = max > 0 && max <= 500 ? max : 0; } pthread_mutex_unlock(&g_ikb_mu);
     LOG("swkbd: inline keyboard Appear %p (at most %d characters)", kb, max);
 }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard9DisappearEv", "inline keyboard hidden: the finished callback follows on the next Calc", void, h_ikb_Disappear, void *kb) {
@@ -197,10 +198,18 @@ HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard4CalcEv", "inline keyboard per-frame upda
         // GRID Autosport's keyboard loop posts its close event only after observing a visible Calc state.
         g_ikb[i].pending = IKB_ASK;
     }
+    // Appear's answer: on hardware the keyboard answers Appear with a changed-string callback holding the text it starts from (what SetInputText set, else empty) before
+    // anything is typed. GRID Autosport v0 (SDK 8.2.0, Feral's CFeralVirtualKeyboard) sets a flag when it opens the keyboard (main+0x23c554, [kb+0x6b] = 1), calls
+    // SetInputText only when the name it edits is not empty (main+0x23c5fc, main+0x23c638), then Appear (main+0x23c860); its changed-string callback (main+0x23c930) drops
+    // the first call while the flag is set and types the later ones into its name box one key event per character. Without the answer the typed name was the call dropped:
+    // the box stayed empty and the game went on with an empty name
+    ikb_cb1 echo = NULL; int ei = i;
+    if (i >= 0 && g_ikb[i].echo_due) { g_ikb[i].echo_due = 0; echo = g_ikb[i].changed; }
     pthread_mutex_unlock(&g_ikb_mu);
     if (init) init();   // guest code, called on the guest thread that called Calc (as on hardware)
     if (rel) rel();
     if (fin) fin();
+    if (echo) { LOG("swkbd: inline keyboard %p answers Appear (changed-string, %d characters)", kb, g_ikb_echo[ei].length); echo(&g_ikb_echo[ei]); }
     if (!ask) return i >= 0 ? g_ikb[i].state : 0;
     char text[502 * 3 + 1]; int r = 0;
     if (enter) {   // as swkbd_show: DM_KBD answers without a box; the guest clock stands still while the box is up
@@ -241,7 +250,17 @@ IKB_IGNORE("_ZN2nn5swkbd14InlineKeyboard15SetTouchEnabledEb", h_ikb_SetTouch, un
 IKB_IGNORE("_ZN2nn5swkbd14InlineKeyboard26SetHardwareKeyboardEnabledEb", h_ikb_SetHwKbd, unsigned on)
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard26IsUsedTouchPointByKeyboardEii", "inline keyboard touch hit test: the keyboard is never shown", unsigned, h_ikb_TouchHit, void *kb, int x, int y) { (void)kb; (void)x; (void)y; return 0; }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12GetMaxHeightEv", "inline keyboard height on screen: 400 of the 720 lines (the keyboard is never shown)", int, h_ikb_MaxH, void *kb) { (void)kb; return 400; }
-HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE", "inline keyboard: set text (the host does not show it, ignored)", void, h_ikb_SetText, void *kb, const void *t) { (void)kb; (void)t; }
+// InputText (InputText::Set, sdk 8.2.0 at sdk+0x38b360): the text inline, at most 500 UTF-16 units and a terminating 0; +0x3ec is cleared with it
+HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE", "inline keyboard: set text (not shown); Appear's changed-string answer holds it", void, h_ikb_SetText, void *kb, const void *t) {
+    pthread_mutex_lock(&g_ikb_mu); int i = ikb_slot(kb);
+    if (i >= 0) {
+        ikb_str_arg *e = &g_ikb_echo[i]; memset(e, 0, sizeof *e);
+        int n = 0;
+        if (t) { const uint16_t *src = (const uint16_t *)t; while (n < 500 && src[n]) { e->str[n] = src[n]; n++; } }
+        e->length = n; e->cursor = n;
+    }
+    pthread_mutex_unlock(&g_ikb_mu);
+}
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard12SetCursorPosEi", "inline keyboard: set cursor (the host does not show it, ignored)", void, h_ikb_SetCursor, void *kb, int pos) { (void)kb; (void)pos; }
 HLE_FORCE("_ZN2nn5swkbd14InlineKeyboard8GetImageEPvm", "inline keyboard image: none (returns false)", unsigned, h_ikb_GetImage, void *kb, void *buf, size_t n) { (void)kb; (void)buf; (void)n; return 0; }
 // The keyboard draws into a 1280 × 720 picture on hardware; Monster Hunter Rise makes three textures of this size for it (a 0 × 0 answer made its texture creation return null, then a null read at main+0x7713044)

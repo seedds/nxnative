@@ -25,6 +25,11 @@ static void inline_enter(const inline_enter_arg *arg) {
     ++inline_enters;
     CHECK(arg->length == 3 && arg->str[0] == 'K' && arg->str[1] == 'b' && arg->str[2] == 'd', "inline keyboard text differs");
 }
+// Changed-string calls as GRID Autosport reads them: the text inline, the length at +0x3ec and the cursor at +0x3f8
+typedef struct { uint16_t str[502]; int32_t length, dic_start, dic_end, cursor; } inline_changed_arg;
+static int inline_changes;
+static inline_changed_arg inline_changed_seen[4];
+static void inline_changed(const inline_changed_arg *arg) { if (inline_changes < 4) inline_changed_seen[inline_changes] = *arg; ++inline_changes; }
 
 static int sdk_major = 16;
 static size_t sdk_workbuf_offset = 0;
@@ -196,6 +201,33 @@ int main(void) {
     CHECK(calc(&keyboard) == 3 && inline_enters == 0, "first Calc must report shown before accepting text");
     CHECK(calc(&keyboard) == 1 && inline_enters == 1, "second Calc must accept text and return to ready");
     CHECK(calc(&keyboard) == 1 && inline_enters == 1, "inline keyboard must deliver the text once");
+    finalize(&keyboard);
+
+    printf("14 Appear is answered with a changed-string call holding the starting text before the typed text\n");
+    void (*set_changed)(void *, void (*)(const inline_changed_arg *)) = inline_hook("_ZN2nn5swkbd14InlineKeyboard24SetChangedStringCallbackEPFvPKNS0_16ChangedStringArgEE");
+    void (*set_text)(void *, const void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE");
+    CHECK(set_changed && set_text, "inline keyboard changed-string / SetInputText hooks are missing");
+    if (!set_changed || !set_text) return 1;
+    inline_enters = 0; inline_changes = 0;
+    init(&keyboard, NULL);
+    set_enter(&keyboard, inline_enter);
+    set_changed(&keyboard, inline_changed);
+    calc(&keyboard);
+    appear(&keyboard, NULL);   // no SetInputText: GRID Autosport v0 opens an empty name this way
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0 && inline_changed_seen[0].cursor == 0, "Appear's answer must be an empty changed-string call on the shown Calc");
+    CHECK(calc(&keyboard) == 1 && inline_changes == 2 && inline_changed_seen[1].length == 3 && inline_changed_seen[1].cursor == 3 && inline_enters == 1, "the typed text must follow in a second changed-string call");
+    CHECK(calc(&keyboard) == 1 && inline_changes == 2, "Appear must be answered once");
+    static const uint16_t hi[502] = {'H', 'i', 0};   // an InputText: the text inline
+    inline_changes = 0;
+    set_text(&keyboard, hi);
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 2 && inline_changed_seen[0].str[0] == 'H' && inline_changed_seen[0].str[1] == 'i', "Appear's answer must hold the text SetInputText set");
+    calc(&keyboard);
+    finalize(&keyboard);
+    init(&keyboard, NULL); set_changed(&keyboard, inline_changed); inline_changes = 0;
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0, "Initialize must clear the text SetInputText set");
+    calc(&keyboard);
     finalize(&keyboard);
     unsetenv("DM_KBD");
 

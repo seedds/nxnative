@@ -347,8 +347,8 @@ def selected_inputs(a):
     for p in mods:
         if p.name.endswith('.patched.bin') and not p.with_name(p.name.removesuffix('.patched.bin') + '.fixups.tsv').is_file():
             raise SystemExit(f'no rewriter fixups for {p}')
-    msls = msl_inputs(a.msl)
-    if not msls: raise SystemExit(f'no shader libraries at {a.msl}')
+    msls = msl_inputs(a.msl) if a.msl else []
+    if a.msl and not msls: raise SystemExit(f'no shader libraries at {a.msl}')
     pso = sorted({p for pat in PSO_FILES for p in Path(a.pso).glob(pat) if not detritus(p.name)}) if a.pso else []
     if a.pso and (not any(p.suffix == '.mtl4a' for p in pso) or not (Path(a.pso) / 'prebuilt.tsv').is_file()):
         raise SystemExit(f'no pipeline archive with its prebuilt.tsv in {a.pso}')
@@ -484,7 +484,7 @@ def pack(a):
             pa = argparse.Namespace(**{**vars(a), 'patched': patched, 'romfs': prom, 'msl': pmsl, 'tables': ptab, 'pso': None, 'pso_pairs': None, 'aoc': None, 'marker': None})
             pmods, pmsls, _, ptables, _, _, pfiles = selected_inputs(pa)
             pgls = supplemental_gl(pmsl, ptab)
-            programs.append((n, Path(prom), Path(pmsl), Path(phtml), pmods, pmsls, ptables, pgls)); files += pfiles + pgls
+            programs.append((n, Path(prom), pmsl, Path(phtml), pmods, pmsls, ptables, pgls)); files += pfiles + pgls
         clang = Path(run(['xcrun', '--find', 'clang']).strip()).resolve()
         swiftc = Path(run(['xcrun', '--find', 'swiftc']).strip())   # not resolved: the driver is a link to swift-frontend, which acts by its name
         sdk = Path(run(['xcrun', '--sdk', 'macosx', '--show-sdk-path']).strip()).resolve()
@@ -567,13 +567,14 @@ def pack(a):
     def fill_msl(d):   # the libraries of every program: msl/<library>, msl/p<N>/<library>
         with concurrent.futures.ThreadPoolExecutor(1) as pool:
             whole = pool.submit(digest, image) if image else None
-            d.mkdir(parents=True); copy_msl(msl, msls, d / msl_dst.name, clone['msl'])
+            d.mkdir(parents=True)
+            if msls: copy_msl(msl, msls, d / msl_dst.name, clone['msl'])
             if whole: read[str(image)] = whole.result()
         if gls: copy_msl(gls[0].parent, gls, d / 'gl', clone['gl'])
         for n, _, pmsl, _, _, pmsls, _, pgls in programs:
             program_dir = d / f'p{n}'
             program_dir.mkdir()
-            copy_msl(pmsl, pmsls, program_dir / shader_lib.name_of(pmsl), can_clone(pmsls[0], res))
+            if pmsls: copy_msl(pmsl, pmsls, program_dir / shader_lib.name_of(pmsl), can_clone(pmsls[0], res))
             if pgls: copy_msl(pgls[0].parent, pgls, program_dir / 'gl', can_clone(pgls[0], res))
     lib_code = [digest(Path(shader_lib.__file__)), digest(Path(rfs.__file__))]   # what writes a chain library's one file
     program_lib_keys = [(n, shader_lib.name_of(pmsl), [took[str(p)] for p in pmsls + pgls]) for n, _, pmsl, _, _, pmsls, _, pgls in programs]
@@ -632,7 +633,7 @@ def parse(argv):
     ap.add_argument('--host', required=True, help='the Mac host built for the profile')
     ap.add_argument('--patched', required=True, help='the rewritten modules (patch_nso.py output)')
     ap.add_argument('--romfs', required=True, help='the RomFS of the packed version')
-    ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, or a Vulkan or GL game\'s <shader>/vk or gl')
+    ap.add_argument('--msl', required=True, help='the Mac shader libraries: <shader>/cache/b-<chain>, <shader>/vk or gl, or an empty argument for a shaderless program')
     ap.add_argument('--msl-name', help='its folder name in the app (default: its own)')
     ap.add_argument('--tables', required=True, help='the game profile folder (shader_map.tsv and the tables beside it)')
     ap.add_argument('--runtime-python', help='bundle the NVN shader compiler with this relocatable Python installation')

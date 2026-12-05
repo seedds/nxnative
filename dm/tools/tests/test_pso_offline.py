@@ -739,6 +739,62 @@ class Build(BuildCase):
             self.main('--batch-size','2','--os-min','27.0')
         self.assertEqual(observed, [('merge',2)])
 
+    def test_parts_of(self):   # runs of pieces by bytes and pipelines, in group order; a piece larger than a part alone
+        d = self.t / 'pieces'; d.mkdir(); ps = []
+        for i, n in enumerate((3, 3, 3, 9, 1)): p = d / f'{i}.mtl4a'; p.write_bytes(b'x' * n); ps.append(p)
+        with mock.patch.object(po, 'PART_BYTES', 6), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [1] * 5)], [['0', '1'], ['2'], ['3'], ['4']])
+        with mock.patch.object(po, 'PART_BYTES', 100), mock.patch.object(po, 'PART_PIPELINES', 3):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [2, 1, 1, 1, 1])], [['0', '1'], ['2', '3', '4']])
+        self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a'); self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
+
+    def test_groups_past_a_part_make_more_files(self):   # Metroid Prime 4 Beyond: one merge of its 131 groups opened, but Metal looked up none of its bases
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual([x for x in observed if x[0] == 'merge'], [('merge', 1)] * 3)
+            files = sorted(f.name for f in self.out.glob('*.mtl4a'))
+            self.assertEqual(files, ['applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a', 'applegpu_g18p.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text().split()[0], '3')
+            self.assertIn('files\tapplegpu_g18p 3\n', (self.out / 'archive.tsv').read_text())
+            self.assertFalse(list(self.work.glob('*.partial')))
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused (a library folder has no run key: the archive key and every file)
+            (self.work / 'run.key').unlink(missing_ok=True); self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused: the archive key and every file
+            self.assertEqual(len(observed), n)
+            (self.out / 'applegpu_g18p-part-03-of-03.mtl4a').unlink(); (self.work / 'run.key').unlink(missing_ok=True)   # a file missing: merged again from the cached groups
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):   # the default limits: merged again, into one file
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 3)])
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            self.assertNotIn('files\t', (self.out / 'archive.tsv').read_text())
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # one file no larger than a part and no record (a build from before parts): kept
+            self.assertEqual(observed[n:], [])
+            with mock.patch.object(po, 'PART_BYTES', 1): self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # one file larger than a part and no record: merged again
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+
+    def test_a_failed_part_merge_publishes_no_file(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, _ = self.batched_runner()
+        merges = []
+        def run(cmd, **kw):
+            if 'metal-pack' in [str(c) for c in cmd]:
+                merges.append(cmd)
+                if len(merges) == 2: return subprocess.CompletedProcess(cmd, 1)   # the second file
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', run), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+        self.assertFalse((self.work / 'key.applegpu_g18p').exists())
+
     def test_groups_are_the_default_above_the_batch_size(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
         for size, want in ((2, [('merge', 2)]), (3, [])):   # more bases than a group: groups, merged; as many: one compiler run, no merge

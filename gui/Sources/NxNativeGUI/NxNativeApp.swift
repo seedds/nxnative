@@ -21,6 +21,10 @@ struct NxNativeApp: App {
         WindowGroup("nxnative") {
             ContentView(state: state)
                 .frame(minWidth: 740, minHeight: 560)
+                // a pull or a branch switch happens in another app: compare the library again on coming back
+                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+                    state.refreshFreshness()
+                }
         }
         .defaultSize(width: 900, height: 740)
         .commands {

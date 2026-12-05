@@ -380,14 +380,16 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Text("Output")
                     .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Default: beside input", text: $state.buildConfig.outputPath)
+                TextField(state.appsFolder.isEmpty ? "Default: beside the build folder" : "Default: Apps folder, \(state.appsFolder)",
+                          text: $state.buildConfig.outputPath)
                     .textFieldStyle(.roundedBorder)
                 Button("Choose…") { pickOutputPath() }
             }
             HStack(spacing: 8) {
                 Text("Work Dir")
                     .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Optional build cache folder (--work-dir)", text: $state.buildConfig.workDir)
+                TextField(state.buildsFolder.isEmpty ? "Optional build cache folder (--work-dir)" : "Default: Builds folder, \(state.buildsFolder)/<input name>",
+                          text: $state.buildConfig.workDir)
                     .textFieldStyle(.roundedBorder)
                 Button("Choose…") { pickFolderInto($state.buildConfig.workDir) }
             }
@@ -574,6 +576,7 @@ struct ContentView: View {
                         SimpleGameCard(
                             game: game,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            freshness: state.freshness[game.id],
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
@@ -698,6 +701,7 @@ struct ContentView: View {
 private struct SimpleGameCard: View {
     let game: GameBundle
     let isRunning: Bool
+    let freshness: AppFreshness?
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
@@ -710,6 +714,12 @@ private struct SimpleGameCard: View {
                 GameArtworkView(iconURL: game.iconURL, size: 96)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 12)
+
+                if let freshness, let badge = FreshnessBadge(freshness) {
+                    badge
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
 
                 HStack(spacing: 4) {
                     if isRunning {
@@ -781,6 +791,10 @@ private struct SimpleGameCard: View {
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button("Reveal .app in Finder", action: onReveal)
+            if let freshness {
+                Divider()
+                Text(freshness.summary)
+            }
         }
     }
 }

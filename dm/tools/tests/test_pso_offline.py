@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 import tracemalloc
 from unittest import mock
@@ -795,6 +796,21 @@ class Build(BuildCase):
         self.assertFalse(list(self.work.rglob('*.partial')))
         self.assertFalse((self.work / 'key.applegpu_g18p').exists())
 
+    def test_base_jobs_option(self):   # 1 by default; DM_PSO_BASE_JOBS, auto (--jobs) and --base-jobs; nothing else accepted
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner(); seen = []; real = po.compile_batches
+        def spy(*a, **kw): seen.append(kw.get('base_jobs')); return real(*a, **kw)
+        with (mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'compile_batches', spy),
+              mock.patch.object(po, 'base_room', lambda running, most: most - running)):
+            for extra, env in (((), {}), (('--jobs', '3'), {'DM_PSO_BASE_JOBS': 'auto'}), (('--base-jobs', '2'), {'DM_PSO_BASE_JOBS': '4'})):
+                shutil.rmtree(self.work, ignore_errors=True); shutil.rmtree(self.out, ignore_errors=True)
+                with mock.patch.dict(os.environ, env): self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute', *extra)
+        self.assertEqual(seen, [1, 3, 2])
+        self.assertEqual(sorted(names for kind, names in observed if kind == 'compile'), sorted([['vertex0', 'vertex1'], ['vertex2', 'vertex3'], ['vertex4']] * 3))
+        for bad in ('0', 'two'):
+            with self.subTest(bad=bad), self.assertRaises(SystemExit), contextlib.redirect_stderr(io.StringIO()): self.main('--base-jobs', bad)
+
+
     def test_groups_are_the_default_above_the_batch_size(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
         for size, want in ((2, [('merge', 2)]), (3, [])):   # more bases than a group: groups, merged; as many: one compiler run, no merge
@@ -890,6 +906,46 @@ class Build(BuildCase):
         text, left = self.failed_run(10 << 30)
         self.assertNotIn('out of disk space', text); self.assertIn('metal-tt failed', text)
         self.assertFalse({'translate-0001', 'a.airp'} & left)
+
+
+class BaseJobs(unittest.TestCase):   # groups of bases at a time, by the memory the system can give back
+    VM_STAT = ('Mach Virtual Memory Statistics: (page size of 16384 bytes)\nPages free:                                     3932.\nPages active:                                 187596.\n'
+               'Pages speculative:                              2648.\nPages purgeable:                                   2.\n"Translation faults":                     2190746091.\n'
+               'File-backed pages:                            134317.\n')
+
+    def test_reclaimable_memory_reads_vm_stat(self):
+        with mock.patch.object(po.subprocess, 'run', return_value=mock.Mock(stdout=self.VM_STAT)):
+            self.assertEqual(po.reclaimable_memory(), (3932 + 2648 + 2 + 134317) * 16384)
+        with mock.patch.object(po.subprocess, 'run', return_value=mock.Mock(stdout='Pages free: 3.\n')): self.assertIsNone(po.reclaimable_memory())
+        with mock.patch.object(po.subprocess, 'run', side_effect=OSError('no vm_stat')): self.assertIsNone(po.reclaimable_memory())
+
+    def test_base_room(self):   # one with none running; more only while BASE_GROUP_RAM fits above BASE_RESERVE, the pressure is normal and the system can say; at most most
+        def room(running, most, free, normal=True):
+            with mock.patch.object(po, 'reclaimable_memory', return_value=free), mock.patch.object(po, 'memory_pressure_normal', return_value=normal):
+                return po.base_room(running, most)
+        two = po.BASE_RESERVE + 2 * po.BASE_GROUP_RAM + (1 << 30)
+        self.assertEqual([room(r, 4, two) for r in range(5)], [1, 2, 2, 1, 0])
+        self.assertEqual(room(1, 4, two, normal=False), 0); self.assertEqual(room(0, 4, two, normal=False), 1)
+        self.assertEqual(room(1, 4, None), 0); self.assertEqual(room(1, 4, po.BASE_RESERVE - 1), 0)
+
+    def test_run_bases_keeps_group_order_and_stops_after_a_failure(self):
+        items = [(i, (f'{i:05d}', ['base'], [])) for i in (1, 2, 3, 4)]
+        first_done = threading.Event()
+        def one(i, name, group, cgroup):
+            if i == 1: first_done.wait(5)   # the first group ends last
+            if i == 2: first_done.set()
+            return (f'piece{i}', [f'b{i}'], [])
+        with mock.patch.object(po, 'base_room', lambda running, most: most - running):
+            self.assertEqual([r[0] for r in po.run_bases(one, items, 4)], ['piece1', 'piece2', 'piece3', 'piece4'])
+        started = []
+        def failing(i, *g):
+            started.append(i)
+            if i == 2: sys.exit('[RED] metal-tt failed')
+            return (f'piece{i}', [], [])
+        with mock.patch.object(po, 'base_room', lambda running, most: 1 if running < 2 else 0), self.assertRaises(SystemExit):
+            po.run_bases(failing, items, 2)
+        self.assertNotIn(4, started)
+        self.assertEqual(po.run_bases(lambda i, *g: (i, [], []), items, 1), [(1, [], []), (2, [], []), (3, [], []), (4, [], [])])   # one at a time: no memory asked
 
 
 class Prewarm(BuildCase):

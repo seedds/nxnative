@@ -2626,13 +2626,17 @@ static void gp_dispatch_stamp(id e, const char *key, const uint32_t g[3], const 
     [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_gpd_heap atIndex:(NSUInteger)g_gpd_n];
     g_gpd_n++;
 }
+static void gpd_drop(void) {   // a frame that is not reported (DM_NVN_GPUPROF_MIN) leaves its dispatch stamps unread: give their range back, or the heap fills and the stamps end
+    if (g_gpd_n && g_gpd_heap) [g_gpd_heap invalidateCounterRange:NSMakeRange(0, GPD_MAX)];
+    g_gpd_n = 0;
+}
 static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's last command buffer has completed
-    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { g_gpd_n = 0; free(lab); atomic_store(&g_gp_busy, 0); return; }
+    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { gpd_drop(); free(lab); atomic_store(&g_gp_busy, 0); return; }
     double tick_ns = 1e9 / (double)[g_dev queryTimestampFrequency], tot[2] = {0}, span = 0; uint64_t t0 = 0, t1 = 0, ld = 0, st = 0; int np = 0;
     // DM_NVN_GPUPROF_MIN=<ms> (with every:<n>): report only frames whose encoders took at least that long in all, and one frame in 600 below it for comparison
     static double min_ms = -1; static uint64_t quiet; if (min_ms < 0) { const char *e = getenv("DM_NVN_GPUPROF_MIN"); min_ms = e ? atof(e) : 0; if (min_ms > 0) MLOG("DM_NVN_GPUPROF_MIN: frames under %.1f ms of encoder time are not reported (one in 600 is)", min_ms); }
     if (min_ms > 0) { double sum = 0; for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (a && b && b >= a) sum += (b - a) * tick_ns / 1e6; }
-        if (sum < min_ms && quiet++ % 600) { free(lab); atomic_store(&g_gp_busy, 0); return; } }
+        if (sum < min_ms && quiet++ % 600) { gpd_drop(); free(lab); atomic_store(&g_gp_busy, 0); return; } }
     for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (!a || !b || b < a) continue;
         double us = (b - a) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
         if (!t0 || a < t0) t0 = a; if (b > t1) t1 = b;

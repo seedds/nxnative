@@ -77,6 +77,9 @@ dropped, 268 discarded), while the battle showed none dropped. Not looked into.
   `f809de4b7aab2c96` (no-curve NDSR variant, `RGBA8Unorm` → `RGBA8Unorm`, 1920x1080 → 3840x2160 docked) drawn by MetalFX as `UP_COLOR_SAME` ([PR #3399](https://github.com/seedds/nxnative/pull/3399), M2 Pro: GPU 24 → 14.2 ms, 25 → 16.62 ms locked 60 fps).
 - [Cube filter chains drawn face by face, level by level](../../../docs/reference/rendering.md#cube-filter-chains-drawn-face-by-face-level-by-level):
   the X menu's character-card lighting chains (six 6-layer × 6-level 64x64 arrays, 36 one-draw passes each) never regrouped while the frame's occlusion queries were open; lifting the refusal lets the menu hold 60 fps docked (M5, 54.42 → 59.94 fps, GPU p50 16.30 → 12.81 ms, passes 466 → 286 a frame) and drops field passes from 167 to 107 ([PR #3640](https://github.com/seedds/nxnative/pull/3640)).
+- [Projections through a computed clip w](../../../docs/reference/rendering.md#projections-through-a-computed-clip-w):
+  the map decals (`ps_map.bin`) divide by a clip w they compute, so their G-buffer samples were not read from the tile; Colony 9's field
+  ended about 220 passes a frame for them (462 passes, 35.6 fps at 2560x1440 on the M6), 142 passes and 60 fps after ([PR #3720](https://github.com/seedds/nxnative/pull/3720)).
 
 ## Open
 

@@ -127,6 +127,9 @@ class TiledSample(unittest.TestCase):
             ('emulated RTZ projective decal', FS_RTZ_PROJ),
             ('scaled reciprocal projective', FS_TILED),
             ('gl_FragCoord with offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);')),
+            # the clip w computed in the shader from varyings (Xenoblade Chronicles: Definitive Edition's map decals: a matrix product, then 1 / w)
+            ('reciprocal of a computed clip w', FS_RTZ_PROJ.replace('    float _57 = in.m_35.w;\n', '    float _56 = in.m_35.z * 0.5;\n    float _57 = fma(in.m_35.x, 0.25, _56);\n')),
+            ('direct division by varying component', FS.replace('    float _57 = in.m_35.w;\n', '').replace('1.0 / _57', '1.0 / in.m_35.z')),
         ):
             with self.subTest(why=why):
                 v, meta = dmsh_fetch.fold(src, BINDINGS)
@@ -146,6 +149,28 @@ class TiledSample(unittest.TestCase):
             '    float _43 = gl_FragCoord.x;\n    float _49 = gl_FragCoord.y;\n    bool _44 = (_43 + _49) > 1.0;\n    float _59 = _44 ? in.m_35.x : 0.25;\n',
         )
         self.assertEqual(dmsh_fetch.fold(dither, BINDINGS), (None, 'no rewritable sample'))
+
+    def test_constant_or_uniform_divisor_not_tainted(self):
+        const_div = FS.replace('float _57 = in.m_35.w;', 'float _57 = 4.0;')
+        self.assertEqual(dmsh_fetch.fold(const_div, BINDINGS), (None, 'no rewritable sample'))
+
+    def test_proven_proj_prioritized_above_32_tiled_slots(self):
+        extra_decls = ''.join(f'    texture2d<float> t_{k} [[id({2 + 2 * k})]];\n    sampler t_{k}Smplr [[id({3 + 2 * k})]];\n' for k in range(32))
+        extra_samples = (
+            '    float _900 = in.m_35.z * 0.5;\n    float _901 = 1.0 / _900;\n'
+            '    float _902 = in.m_35.x * _901;\n    float _903 = in.m_35.y * _901;\n'
+            '    float2 _904 = float2(_902, _903);\n'
+            + ''.join(f'    float4 _{910 + k} = spvDescriptorSet0.t_{k}.sample(spvDescriptorSet0.t_{k}Smplr, select(_904, float2(0.0), isnan(_904))).xyzw;\n' for k in range(32))
+        )
+        src = FS.replace('    sampler fp_t_tcb_8Smplr [[id(1)]];\n', '    sampler fp_t_tcb_8Smplr [[id(1)]];\n' + extra_decls).replace(
+            '    float _57 = in.m_35.w;\n', extra_samples + '    float _57 = in.m_35.w;\n'
+        )
+        bindings = BINDINGS + [{'kind': dmsh_abi.KIND_TEX, 'msl_name': f't_{k}', 'reg': k + 1} for k in range(32)]
+        v, meta = dmsh_fetch.fold(src, bindings)
+        self.assertIsNotNone(v, meta)
+        self.assertEqual(len(meta['calls']), 32)
+        self.assertEqual(meta['calls'][0], {'fc': 0, 'tex_reg': 0, 'varying_locn': 4, 'proj': 1})
+        self.assertEqual(meta['mixed_regs'], [32])
 
     def test_samples_of_one_slot_share_a_call(self):
         sample = 'float4 _84 = spvDescriptorSet0.fp_t_tcb_8.sample(spvDescriptorSet0.fp_t_tcb_8Smplr, select(_309, float2(0.0), isnan(_309))).xyzw;'
@@ -284,7 +309,8 @@ class ProjectiveSample(unittest.TestCase):
 
     def test_not_rewritten(self):
         for why, src, want in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309'), 'no rewritable sample'),
-                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), 'no rewritable sample'),
+                               # divided by a varying's .z: no proof, but a reciprocal of a value from varyings, so a 'tiled' call as the two below (read from the tile only after ORDER_FRAGMENTS_TILED)
+                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
                                ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
                                ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}])):
             with self.subTest(why=why):

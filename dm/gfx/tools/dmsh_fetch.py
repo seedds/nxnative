@@ -187,19 +187,20 @@ def screen_varyings(msl):
 
 _DECL_OR_ASSIGN = re.compile(r'^(?:(?:float[234]?|half[234]?|int[234]?|uint[234]?)\s+)?(_\d+)\s*=\s*(.+);$')
 _FLOAT2 = re.compile(r'^float2\(\s*(_\d+)\s*,\s*(_\d+)\s*\)$')
-_DIV_DEN = re.compile(r'/\s*(_\d+|in\.m_\d+\.w)\b')
+_DIV_DEN = re.compile(r'/\s*(_\d+|in\.m_\d+\.[xyzw])\b')
 _FCOORD = re.compile(r'\bgl_FragCoord\.([xyzw]+)\b')
 _VAR_REF = re.compile(r'\b_\d+\b')
 
 
 def _screen_uv_vars(text):
     """Variables in main0's body whose 2D value is derived from screen-space coordinates: either both gl_FragCoord.x and gl_FragCoord.y, or both components projected by a
-    reciprocal of an interpolated varying's .w (including through emulated round-toward-zero products, FTZ flushes, fma, clamps, or uniform scales/offsets). A single forward
+    reciprocal of an interpolated varying component or of a value the shader computes from interpolated varyings (e.g. a clip position's w from a matrix product: Xenoblade
+    Chronicles: Definitive Edition's map decals), including through emulated round-toward-zero products, FTZ flushes, fma, clamps, or uniform scales/offsets. A single forward
     pass over statements; bool declarations are skipped so screen-space dither/branch tests never taint unrelated mesh UVs. Used to emit 'tiled' fetch calls automatically
     without per-game bf_want.tsv opt-in (nvn_mtl.m fb_tile_plan reads them from the tile only after ORDER_FRAGMENTS_TILED)."""
     if 'gl_FragCoord.' not in text and '/' not in text: return set()
     # text starts with dm_body_main0's own '{', so start depth at -1 to put top-level body statements at depth 0
-    var_w, taint, depth = set(), {}, -1   # taint bits: 1 = gl_FragCoord.x, 2 = gl_FragCoord.y, 4 = varying .w reciprocal, 8 = confirmed 2D screen UV
+    var_dep, taint, depth = set(), {}, -1   # var_dep: values computed from interpolated varyings (in.m_X); taint bits: 1 = gl_FragCoord.x, 2 = gl_FragCoord.y, 4 = varying reciprocal, 8 = confirmed 2D screen UV
     for raw in text.splitlines():
         s = raw.strip()
         if not s: continue
@@ -210,12 +211,8 @@ def _screen_uv_vars(text):
         if not m: continue
         lhs, rhs = m.group(1), m.group(2)
         refs = _VAR_REF.findall(rhs)
-        if re.fullmatch(r'in\.m_\d+\.w', rhs):
-            var_w.add(lhs)
-        elif var_w and any(v in var_w for v in refs) and not any(op in rhs for op in ('*', '+', '-', '/', 'sqrt', 'rsqrt')):
-            var_w.add(lhs)
-        elif depth == 0:
-            var_w.discard(lhs)
+        if 'in.m_' in rhs or any(v in var_dep for v in refs): var_dep.add(lhs)
+        elif depth == 0: var_dep.discard(lhs)
         t = 0
         f2 = _FLOAT2.match(rhs)
         if f2:
@@ -232,7 +229,7 @@ def _screen_uv_vars(text):
             if '/' in rhs:
                 for dm in _DIV_DEN.finditer(rhs):
                     den = dm.group(1)
-                    if den in var_w or den.endswith('.w'): t |= 4
+                    if den in var_dep or den.startswith('in.m_'): t |= 4
             for v in refs:
                 t |= taint.get(v, 0)
         if t: taint[lhs] = (taint.get(lhs, 0) | t) if depth else t
@@ -260,14 +257,14 @@ def fold(msl, bindings, om_only_ok=False):
     pat = re.compile(r'(dm_bs\()?spvDescriptorSet0\.(\w+)\.sample\(spvDescriptorSet0\.(\w+)Smplr, select\((_\d+), float2\(0\.0\), isnan\(\4\)\)\)'
                      r'(?(1), spvDescriptorSet0\.%s, \d+u, spvDescriptorSet0\.\2, spvDescriptorSet0\.\3Smplr%s, select\(\4, float2\(0\.0\), isnan\(\4\)\)\))' % (abi.BORDER_MEMBER, abi.BORDER_TWIN))
     screen_uv = _screen_uv_vars(text)
-    raw = []   # (match, tex_reg, how, prio, share_key); prio 0 = proj/frag_pos/tiled before prio 1 = plain varying_locn so G-buffer reads never lose to 32+ mesh UV textures
+    raw = []   # (match, tex_reg, how, prio, share_key); prio 0 = proven proj/frag_pos, 1 = heuristic tiled, 2 = plain varying_locn under the 32-call cap
     for m in pat.finditer(text):
         member, var = m.group(2), m.group(4)
         if member not in tex or member != m.group(3) or member not in reg: continue
         d = re.search(r'float2 %s = float2\((_\d+), (_\d+)\);' % var, text)
         a = d and re.search(r'float %s = in\.(m_\d+)\.x;' % d.group(1), text); b = d and re.search(r'float %s = in\.(m_\d+)\.y;' % d.group(2), text)
         if a and b and a.group(1) == b.group(1) and a.group(1) in locn:
-            how, prio, sk = {'varying_locn': locn[a.group(1)]}, 1, ('uv', locn[a.group(1)])
+            how, prio, sk = {'varying_locn': locn[a.group(1)]}, 2, ('uv', locn[a.group(1)])
         else:
             pa, pb = (_proj(text, d.group(1), 'x', locn), _proj(text, d.group(2), 'y', locn)) if d else (None, None)
             fx, fy = (_frag_pos(text, d.group(1), 'x'), _frag_pos(text, d.group(2), 'y')) if d else (None, None)
@@ -275,12 +272,12 @@ def fold(msl, bindings, om_only_ok=False):
             elif fx and fy: how, prio, sk = {'frag_pos': [fx, fy]}, 0, ('fpos', tuple(map(tuple, [fx, fy])))
             # Screen-derived UV that the static proof cannot follow (emulated round-toward-zero products, viewport offsets, arbitrary gl_FragCoord or projective math),
             # or a shader explicitly listed in bf_want.tsv: read from the tile only after an ORDER_FRAGMENTS_TILED barrier (nvn_mtl.m fb_tile_plan)
-            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 0, ('tiled',)
+            elif var in screen_uv or om_only_ok: how, prio, sk = {'tiled': 1}, 1, ('tiled',)
             else: continue
         raw.append((m, reg[member], how, prio, sk))
-    # Assign up to 32 function constants, prioritizing proj/frag_pos/tiled over plain varying_locn; every site of one (tex_reg, share_key) shares one call
+    # Assign up to 32 function constants, prioritizing proven proj/frag_pos over heuristic tiled over plain varying_locn; every site of one (tex_reg, share_key) shares one call
     calls, slot_fc = [], {}
-    for p in (0, 1):
+    for p in (0, 1, 2):
         for _, r, how, prio, sk in raw:
             if prio != p or (r, sk) in slot_fc: continue
             if len(calls) >= 32: break

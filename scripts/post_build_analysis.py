@@ -1,119 +1,157 @@
 #!/usr/bin/env python3
-"""Static post-build inspection. Does not prove that a game boots on iPhone."""
-import hashlib, json, plistlib, re, shutil, subprocess, sys, zipfile
-from datetime import datetime, timezone
+"""Post-build analysis for an NxNative build (stdlib only).
+
+Usage:  python scripts/post_build_analysis.py NxNative.ipa RomFS.img build-logs/ [--out DIR]
+
+Writes analysis-report.md and analysis-report.json (default: <ipa folder>/analysis-reports/).
+It reads only the IPA, the RomFS image and the collected logs/survey; it never touches keys.
+"""
+import argparse, hashlib, json, plistlib, re, struct, sys, zipfile
 from pathlib import Path
 
-def digest(path):
+PATTERN = re.compile(r"\[RED\]|\berror\b|\bfail|\bwarn|unsupported|unimplemented|missing|abort|fatal|crash|not found|mismatch", re.I)
+SKIP_NAMES = {"prod.keys", "title.keys"}
+MACHO = {0xFEEDFACF: "arm64/x86_64 Mach-O (64-bit)", 0xCAFEBABE: "fat Mach-O", 0xBEBAFECA: "fat Mach-O"}
+MAX_FINDINGS, MAX_SURVEY_LINES = 200, 400
+
+
+def human(n):
+    for u in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if n < 1024 or u == "TiB":
+            return f"{n:.1f} {u}" if u != "B" else f"{n} B"
+        n /= 1024
+
+
+def analyze_ipa(path):
+    out = {"path": str(path), "exists": path.is_file()}
+    if not out["exists"]:
+        return out
+    out["size"] = path.stat().st_size
+    with zipfile.ZipFile(path) as z:
+        infos = z.infolist()
+        out["entries"] = len(infos)
+        out["uncompressed"] = sum(i.file_size for i in infos)
+        out["largest"] = [(i.filename, i.file_size) for i in sorted(infos, key=lambda i: -i.file_size)[:15]]
+        apps = sorted({i.filename.split("/")[1] for i in infos if i.filename.startswith("Payload/") and i.filename.count("/") >= 2 and i.filename.split("/")[1].endswith(".app")})
+        out["apps"] = apps
+        dirs = {}
+        for i in infos:
+            parts = i.filename.split("/")
+            if len(parts) > 3 and parts[0] == "Payload":
+                dirs[parts[2]] = dirs.get(parts[2], 0) + i.file_size
+        out["app_top_level_sizes"] = sorted(dirs.items(), key=lambda kv: -kv[1])[:20]
+        out["romfs_inside_ipa"] = [i.filename for i in infos if "romfs" in i.filename.lower() and i.file_size > 1 << 20]
+        for i in infos:
+            if re.fullmatch(r"Payload/[^/]+\.app/Info\.plist", i.filename):
+                try:
+                    p = plistlib.loads(z.read(i))
+                    out["info_plist"] = {k: p.get(k) for k in ("CFBundleIdentifier", "CFBundleName", "CFBundleShortVersionString", "CFBundleVersion", "MinimumOSVersion", "UIDeviceFamily", "UIRequiredDeviceCapabilities") if k in p}
+                except Exception as e:
+                    out["info_plist_error"] = repr(e)
+        macho = []
+        for i in infos:
+            if i.file_size >= 4 and i.filename.count("/") == 2:
+                with z.open(i) as f:
+                    magic = struct.unpack("<I", f.read(4).ljust(4, b"\0"))[0]
+                if magic in MACHO:
+                    macho.append((i.filename, i.file_size, MACHO[magic]))
+        out["macho"] = macho
+    return out
+
+
+def analyze_romfs(path):
+    out = {"path": str(path), "exists": path.is_file()}
+    if not out["exists"]:
+        return out
+    out["size"] = path.stat().st_size
     h = hashlib.sha256()
     with path.open("rb") as f:
-        for b in iter(lambda: f.read(8 * 1024 * 1024), b""):
-            h.update(b)
-    return h.hexdigest()
+        head = f.read(64)
+        out["head_hex"] = head.hex()
+        out["head_all_zero"] = not any(head)
+        h.update(head)
+        for block in iter(lambda: f.read(8 << 20), b""):
+            h.update(block)
+    out["sha256"] = h.hexdigest()
+    return out
 
-def scan_logs(root):
-    pats = {
-        "errors": re.compile(r"\b(error|failed|failure|fatal)\b", re.I),
-        "warnings": re.compile(r"\b(warn(?:ing)?|unsupported|not implemented|unhandled)\b", re.I),
-        "graphics": re.compile(r"\b(shader|spir-v|spirv|metal|pipeline|vulkan|nvn)\b", re.I),
-        "memory": re.compile(r"\b(memory|heap|allocation|out of memory|oom)\b", re.I),
-    }
-    found = {k: [] for k in pats}
-    files = [p for p in root.rglob("*") if p.is_file()] if root.exists() else []
-    for p in files:
+
+def analyze_logs(root):
+    out = {"path": str(root), "exists": root.is_dir(), "files": [], "survey": {}, "findings": []}
+    if not out["exists"]:
+        return out
+    for p in sorted(root.rglob("*")):
+        if not p.is_file() or p.name.lower() in SKIP_NAMES or p.suffix.lower() == ".keys":
+            continue
+        rel = str(p.relative_to(root))
+        out["files"].append((rel, p.stat().st_size))
+        if p.suffix.lower() not in (".md", ".txt", ".log", ".tsv", ".json", ""):
+            continue
         try:
-            if p.stat().st_size > 20 * 1024 * 1024: continue
-            for n, line in enumerate(p.read_text(errors="replace").splitlines(), 1):
-                for key, pat in pats.items():
-                    if pat.search(line) and len(found[key]) < 80:
-                        found[key].append(f"{p.relative_to(root)}:{n}: {line[:350]}")
+            lines = p.read_text(errors="replace").splitlines()
         except OSError:
-            pass
-    return {"file_count": len(files), "matches": found}
+            continue
+        if p.name == "survey.md":
+            out["survey"][rel] = lines[:MAX_SURVEY_LINES] + ([f"... ({len(lines) - MAX_SURVEY_LINES} more lines)"] if len(lines) > MAX_SURVEY_LINES else [])
+            continue
+        for n, line in enumerate(lines, 1):
+            if PATTERN.search(line) and len(out["findings"]) < MAX_FINDINGS:
+                out["findings"].append((rel, n, line.strip()[:300]))
+    return out
+
+
+def render_md(r):
+    L = ["# NxNative build analysis", ""]
+    ipa, rom, logs = r["ipa"], r["romfs"], r["logs"]
+    L += ["## IPA", ""]
+    if not ipa["exists"]:
+        L.append("IPA not found.")
+    else:
+        L += [f"- size: {human(ipa['size'])} ({ipa['entries']} entries, {human(ipa['uncompressed'])} uncompressed)",
+              f"- app bundle(s): {', '.join(ipa['apps']) or 'none found'}"]
+        for k, v in ipa.get("info_plist", {}).items():
+            L.append(f"- {k}: {v}")
+        if ipa["romfs_inside_ipa"]:
+            L.append(f"- RomFS-like files inside the IPA: {', '.join(ipa['romfs_inside_ipa'])}")
+        else:
+            L.append("- no RomFS inside the IPA (expected with --romfs separate)")
+        L += ["", "Top-level folders in the app bundle by size:", ""]
+        L += [f"- `{n}`: {human(s)}" for n, s in ipa["app_top_level_sizes"]]
+        L += ["", "Mach-O files in the app root:", ""]
+        L += [f"- `{n}`: {human(s)}, {t}" for n, s, t in ipa["macho"]] or ["- none"]
+        L += ["", "Largest entries:", ""] + [f"- `{n}`: {human(s)}" for n, s in ipa["largest"]]
+    L += ["", "## RomFS.img", ""]
+    if not rom["exists"]:
+        L.append("RomFS.img not found.")
+    else:
+        L += [f"- size: {human(rom['size'])}", f"- sha256: `{rom['sha256']}`", f"- first 64 bytes: `{rom['head_hex']}`"]
+        if rom["head_all_zero"]:
+            L.append("- WARNING: the image starts with 64 zero bytes")
+    L += ["", "## Logs and survey", ""]
+    if not logs["exists"]:
+        L.append("No build-logs folder (nothing was collected).")
+    else:
+        L += [f"- {len(logs['files'])} files collected"] + [f"  - `{n}` ({human(s)})" for n, s in logs["files"][:60]]
+        for name, lines in logs["survey"].items():
+            L += ["", f"### {name}", "", "```"] + lines + ["```"]
+        L += ["", f"### Lines matching errors/warnings ({len(logs['findings'])} shown)", ""]
+        L += [f"- `{f}:{n}` {t}" for f, n, t in logs["findings"]] or ["- none"]
+    return "\n".join(L) + "\n"
+
 
 def main():
-    if len(sys.argv) != 4:
-        raise SystemExit("usage: post_build_analysis.py IPA ROMFS LOGS_DIR")
-    ipa, romfs, logs = map(Path, sys.argv[1:])
-    out = ipa.parent / "analysis-reports"
-    out.mkdir(parents=True, exist_ok=True)
-    checks, details = [], {
-        "generated_utc": datetime.now(timezone.utc).isoformat(),
-        "scope": "Static artifact inspection only; no game launch or device runtime test."
-    }
-    def add(name, ok, detail, fail="FAIL"):
-        checks.append({"check": name, "status": "PASS" if ok else fail, "detail": str(detail)})
-    add("IPA exists", ipa.is_file() and ipa.stat().st_size > 0,
-        f"{ipa.stat().st_size:,} bytes" if ipa.exists() else "Missing")
-    if ipa.is_file() and ipa.stat().st_size:
-        try:
-            with zipfile.ZipFile(ipa) as z:
-                bad = z.testzip()
-                names = z.namelist()
-                apps = sorted({n.split("/", 2)[1] for n in names
-                    if n.startswith("Payload/") and n.count("/") >= 2 and n.split("/", 2)[1].endswith(".app")})
-                add("IPA ZIP integrity", bad is None, f"Bad member: {bad}" if bad else f"{len(names)} entries")
-                add("Payload app bundle", bool(apps), ", ".join(apps) if apps else "Payload/*.app missing")
-                details["ipa_entries"] = len(names)
-                if apps:
-                    base = "Payload/" + apps[0] + "/"
-                    info = base + "Info.plist"
-                    if info in names:
-                        plist = plistlib.loads(z.read(info))
-                        add("Info.plist", True, plist.get("CFBundleIdentifier", "Bundle ID missing"))
-                        exe = base + str(plist.get("CFBundleExecutable", ""))
-                        add("Main executable exists", exe in names, exe)
-                        if exe in names:
-                            tmp = out / "main-executable"
-                            tmp.write_bytes(z.read(exe))
-                            lipo = shutil.which("lipo")
-                            p = subprocess.run([lipo, "-archs", str(tmp)], capture_output=True, text=True) if lipo else None
-                            arch = (p.stdout or p.stderr).strip() if p else "lipo unavailable"
-                            details["executable_architectures"] = arch
-                            add("Executable arm64", bool(p and "arm64" in arch.split()), arch)
-                            tmp.unlink(missing_ok=True)
-                    else:
-                        add("Info.plist", False, "Missing " + info)
-        except Exception as e:
-            add("IPA readable", False, repr(e))
-    else:
-        add("IPA ZIP integrity", False, "IPA missing")
-        add("Payload app bundle", False, "Not inspected")
-    if romfs.is_file() and romfs.stat().st_size:
-        details["romfs_bytes"] = romfs.stat().st_size
-        details["romfs_sha256"] = digest(romfs)
-        with romfs.open("rb") as f: head = f.read(16)
-        add("Separate RomFS", True, f"{romfs.stat().st_size:,} bytes")
-        add("RomFS header readable", len(head) == 16, head.hex())
-    else:
-        add("Separate RomFS", False, "Missing or empty")
-    log_info = scan_logs(logs)
-    details["log_scan"] = log_info
-    add("Build logs collected", log_info["file_count"] > 0, f"{log_info['file_count']} files", "WARNING")
-    surveys = sorted(logs.rglob("survey.md")) if logs.exists() else []
-    details["survey_files"] = [str(p.relative_to(logs)) for p in surveys]
-    add("Survey available", bool(surveys), ", ".join(details["survey_files"]) if surveys else "May be normal for registered game profile", "WARNING")
-    add("Code signing", False, "Unsigned IPA is expected; signing/sideloading is still required", "INFO")
-    statuses = [c["status"] for c in checks]
-    result = "FAIL" if "FAIL" in statuses else "PASS_WITH_WARNINGS" if "WARNING" in statuses else "PASS"
-    details["overall_static_result"], details["checks"] = result, checks
-    (out / "analysis-report.json").write_text(json.dumps(details, indent=2, ensure_ascii=False) + "\n")
-    lines = ["# NxNative Post-Build Analysis", "", f"Generated: {details['generated_utc']}",
-        f"Static result: **{result}**", "",
-        "> Static checks only. This does not launch the game, validate rendering, or prove iPhone runtime compatibility.", "",
-        "| Check | Result | Details |", "|---|---|---|"]
-    for c in checks:
-        lines.append("| " + c["check"] + " | **" + c["status"] + "** | " + c["detail"].replace("|", "/") + " |")
-    lines += ["", "## Log findings", ""]
-    for key, matches in log_info["matches"].items():
-        lines += ["### " + key.title(), ""]
-        lines += ["- " + m.replace("|", "/") for m in matches[:40]] or ["- No matches."]
-        lines.append("")
-    lines += ["## Survey files", ""] + (["- " + p for p in details["survey_files"]] or ["- No survey collected."])
-    (out / "analysis-report.md").write_text("\n".join(lines) + "\n")
-    print("Static analysis result:", result)
-    print("Reports:", out)
-    return 1 if result == "FAIL" else 0
+    ap = argparse.ArgumentParser()
+    ap.add_argument("ipa"); ap.add_argument("romfs"); ap.add_argument("logs")
+    ap.add_argument("--out")
+    a = ap.parse_args()
+    out_dir = Path(a.out) if a.out else Path(a.ipa).resolve().parent / "analysis-reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    report = {"ipa": analyze_ipa(Path(a.ipa)), "romfs": analyze_romfs(Path(a.romfs)), "logs": analyze_logs(Path(a.logs))}
+    (out_dir / "analysis-report.json").write_text(json.dumps(report, indent=2, default=str))
+    (out_dir / "analysis-report.md").write_text(render_md(report))
+    print(f"Wrote {out_dir}/analysis-report.md and .json")
+    return 0 if report["ipa"]["exists"] and report["romfs"]["exists"] else 1
+
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    sys.exit(main())

@@ -212,6 +212,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Hyrule Warriors: Age of Calamity](01002B00111A2000/README.md) | `01002B00111A2000` | 1.3.0 | 9.6.0 | Koei Tecmo's KTGL | NVN | [60 fps target](01002B00111A2000/README.md#frame-rate) |
 | [Hyrule Warriors: Age of Imprisonment](04003F40232DE000/README.md) | `04003F40232DE000` | v196608 (Switch 2) | 20.5.15 (Ounce) | Koei Tecmo's KTGL | NVN2 | — |
 | [Hyrule Warriors: Definitive Edition](0100AE00096EA000/README.md) | `0100AE00096EA000` | 1.0.1 | 3.5.1 | Koei Tecmo's KTGL | NVN | — |
+| [ibb & obb](0100E09009600000/README.md) | `0100E09009600000` | 1.0.0 (base) | 9.3.0 | FMOD (audio) | NVN | — |
 | [Iconoclasts](0100BC60099FE000/README.md) | `0100BC60099FE000` | 1.15p | 5.3.0 | its own engine | NVN | — |
 | [Immortals Fenyx Rising](01004A600EC0A000/README.md) | `01004A600EC0A000` | 1.3.4 (Mac prologue verified) | 10.4.0 | Ubisoft Anvil, Havok, Wwise | NVN | [60 fps target](01004A600EC0A000/README.md#frame-rate) |
 | [INSIDE](0100D2D009028000/README.md) | `0100D2D009028000` | 1.0.3 (Mac opening verified) | 3.5.2 | Unity 5.6.4p2 IL2CPP, Wwise | NVN | [60 fps target](0100D2D009028000/README.md#frame-rate) |

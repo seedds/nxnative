@@ -1,0 +1,39 @@
+# Yakuza Kiwami 1.01, Nintendo SDK 18.3.2, NVN and CRIWARE.
+
+# ---- Identity ----
+title_id	0100C9801FEE6000
+program_id	0100C9801FEE6000
+
+# ---- App ----
+name	Yakuza Kiwami
+ipa	YakuzaKiwami.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.01	main=ae90fd64e7b2fe1e86ac87f8b3ee4592	subsdk0=14765b1d77b12d8654ea87a61c65e2b1	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	data/chara.par
+zip_store	.awb:.cpk:.hca:.nro:.par:.par_r:.pb:.usm:.metallib
+
+# ---- Memory ----
+# The game's 32 GiB reservation and the surrounding regions reach alias +33.65 GiB.
+# On iOS this layout requires a device with sufficient virtual address space.
+mem_reserve	0x928000000
+mem_alias	0x900000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 64 MB of system resource
+sys_resource	0x4000000
+
+# ---- Shader split ----
+shader_groups	/data/=data /.nrr/=nrr
+shader_note	Yakuza Kiwami shaders
+
+# ---- Graphics ----
+# The game selects near-zero NVN depth.
+depth_mode	zero

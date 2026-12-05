@@ -686,6 +686,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_vfs3.py` checks stored and dictionary-compressed shader assets through the splitter and rejects inconsistent sizes and invalid payloads.
 - **Found on:** [Ni no Kuni II: Revenant Kingdom PRINCE’S EDITION](../../dm/games/0100BE7013E06000/README.md#shaders).
 
+### SLLZ-compressed shaders in PARC archives and the executable
+
+- **Symptom:** the shader split finds zero stages, although the game submits NVN programs during boot.
+- **Cause:** the engine stores GLSLC outputs inside SLLZ v1 streams. Shader archives with the version 2 PARC header index their compressed `.fxo`, `.vso` and `.pso` members. The executable embeds standalone SLLZ streams with the same shader records.
+- **Fix:** `parc.py` reads version 2 PARC name and file tables, decodes SLLZ shader members and finds embedded streams whose decoded headers identify shaders. The splitter uses its existing GLSLC reader for the decoded bytes and keeps the graphics and geometry pairs indexed by GSFX4 effects. [PARC and SLLZ format reference](https://github.com/gibbed/Gibbed.Yakuza0)
+- **Check:** `test_split_parc.py` exercises both archive byte orders, overlapping copies over an SLLZ flag-byte boundary, invalid sizes and distances, and the pair table for a three-stage effect.
+- **Found on:** [Yakuza Kiwami 1.01](../../dm/games/0100C9801FEE6000/README.md). The four archives recover 2,399 unique stages, including 23 of the 31 keys submitted during the first boot. The executable provides the other eight boot keys.
+
 ### CRI CPK archives with the table of contents at the end
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` on a game whose RomFS is CRI CPK archives, with many `[RED] /<archive>.cpk/<file>: not CRILAYLA; not scanned` lines; entries the TOC lists as stored start with another file's bytes (`CRILAYLA`, `DXBC`, path or name text).

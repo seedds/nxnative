@@ -180,6 +180,23 @@ int main(void) {
         dm_amiibo_remove();
         CHECK(device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && tag_info(out, &h) == NFP_RES_TAG_NOT_FOUND, "taking the amiibo away signals deactivate and moves to removed");
         CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "scanning again after removal during detection finds the new tag");
+        atomic_store(&signal_count, 0);
+        CHECK(mount(&h, 0, 3) == RES_OK && mount(&h, 0, 3) == RES_OK && device_state(&h) == NFP_STATE_MOUNTED && atomic_load(&signal_count) == 0, "a second Mount at once is answered as before (a game that mounts twice in a row)");
+        usleep(1050000);
+        CHECK(mount(&h, 0, 3) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && !dm_amiibo_name(name, sizeof name), "mounting a tag mounted a second before again lifts it: deactivate, no tag (a game re-reading a figure left on the reader)");
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "a lifted amiibo can be scanned again in the same detection");
+        // Breath of the Wild's re-reads: Mount / Unmount pairs, and the area opened again in one Mount; the second counts from the first Mount since the tag was found
+        atomic_store(&signal_count, 0);
+        CHECK(mount(&h, 0, 3) == RES_OK && unmount(&h) == RES_OK && mount(&h, 0, 3) == RES_OK && unmount(&h) == RES_OK && atomic_load(&signal_count) == 0, "Mount / Unmount pairs within the second are answered as before");
+        usleep(1050000);
+        CHECK(mount(&h, 0, 3) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off, "a Mount after an Unmount a second after the first Mount lifts the tag");
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND && mount(&h, 0, 3) == RES_OK, "found again, the second starts again");
+        uint32_t aid = open_area(&h, 0x1019C800) == RES_OK ? 0x1019C800 : id2;
+        atomic_store(&signal_count, 0);
+        CHECK(open_area(&h, aid) == RES_OK && open_area(&h, aid) == RES_OK && atomic_load(&signal_count) == 0, "the area opened twice at once is answered as before");
+        usleep(1050000);
+        CHECK(open_area(&h, aid) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1, "the area opened again a second after the first Mount lifts the tag");
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "and it can be scanned again");
         // Finalize resets device state, clears active tag and event bindings
         nfp_fini();
         CHECK(device_state(&h) == NFP_STATE_INIT && !dm_amiibo_name(name, sizeof name), "finalize clears device state and active tag");

@@ -674,6 +674,7 @@ One line per symptom in the [subsystem references](../reference/): what you see 
 - Xenoblade Chronicles 2's Japanese release 2.0.2 (`0100F3400332C000`, main `e3938fa78579c1cab27fb0ecef1314e8`) hits its bounds assertion at `main+0x6979dc`, called from `main+0x6ae53c`, just after the first frames. → [Legacy settings language lists before SDK 4](../reference/services.md#legacy-settings-language-lists-before-sdk-4)
 - an in-game option to start another program does nothing, without calling `oe::ExecuteProgram`. The collection launcher can start either program directly. → [Open users handed over between programs](../reference/services.md#open-users-handed-over-between-programs)
 - a game's amiibo screen waits for a figure forever; nothing in the host can put one on the reader. → [A game that asks for an amiibo never finds one](../reference/services.md#a-game-that-asks-for-an-amiibo-never-finds-one)
+- after "This amiibo can't be used again today." (an amiibo used in the last 24 hours), Tears of the Kingdom keeps its amiibo column of light, flickering, with "Cancel B" on screen; B does not cancel; the host shows `GetTagInfo` and `GetModelInfo` thousands of times (`DM_HLECOUNT`). Breath of the Wild shows its column of light and plays its sound again and again after an amiibo is used, until B (Midna & Wolf Link: the log shows `OpenApplicationArea(0x1019c800) → opened` about every five frames for seconds). → [An amiibo left on the reader is read again and again](../reference/services.md#an-amiibo-left-on-the-reader-is-read-again-and-again)
 
 ## Movies
 

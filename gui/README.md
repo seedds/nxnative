@@ -25,7 +25,7 @@ open gui/dist/NxNative.app
 
 ## Automated GitHub Releases
 
-[`.github/workflows/gui-release.yml`](../.github/workflows/gui-release.yml) runs on every push to `main` (and `workflow_dispatch`), runs `swift test --package-path gui`, increments the build number (`gui-v1.0.<N>`), builds and publishes `NxNative-1.0.<N>.dmg`, and prunes older GUI releases so only the 10 most recent `.dmg` releases are kept.
+[`.github/workflows/gui-release.yml`](../.github/workflows/gui-release.yml) runs on every push to `main` (and `workflow_dispatch`), cancels any older in-progress release when a newer commit arrives, runs `swift test --package-path gui`, stamps a UTC datetime build number (`gui-v1.0.<YYYYMMDDHHMM>`), publishes `NxNative-1.0.<YYYYMMDDHHMM>.dmg`, and prunes older GUI releases so only the 10 most recent `.dmg` releases are kept.
 
 Run tests:
 

@@ -3142,7 +3142,7 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Cause:** `profile_guess.py` turned `gl_capture` off whenever `main` contained any embedded GLSL string (`gl_src > 0`) or the RomFS contained any `.glsl` filename by extension alone, and `build_ipa_from_nsp.py` did not fall back to capture when offline `.glsl` files failed to translate standalone or when a profile provided `gl_capture.tsv`.
 - **Fix:** `profile_guess.py` only suppresses `gl_capture` when standalone RomFS shader files are present (ignoring `gl_src` alone and requiring `.glsl` files to define `void main()`), and `build_ipa_from_nsp.py` honors `gl_capture.tsv` and falls back to Mac `DM_GL_CAPTURE` when offline translation yields only `main`'s embedded shaders or fails with no translated RomFS shaders.
 - **Check:** `test_profile_guess.py`, `test_gl_shaders.py`, and `test_nsp_incremental.py`.
-- **Found on:** Darkest Dungeon Complete (`01008F1008DA6000`, [issue #3021](https://github.com/seedds/nxnative/issues/3021)) and [Yoku's Island Express](../../dm/games/010002D00632E000/README.md#build-and-boot), which rewrites the version of its packaged GLSL before submitting it.
+- **Found on:** [Darkest Dungeon](../../dm/games/01008F1008DA6000/README.md#shaders) ([issue #3021](https://github.com/seedds/nxnative/issues/3021)) and [Yoku's Island Express](../../dm/games/010002D00632E000/README.md#build-and-boot), which rewrites the version of its packaged GLSL before submitting it.
 
 ### GLSL uniform blocks with explicit bindings
 

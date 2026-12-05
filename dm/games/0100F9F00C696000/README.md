@@ -12,6 +12,14 @@ Switch update 1.0.15 (`v983040`) uses Beenox's Alchemy engine, Havok, FMOD, Bink
 
 `archives/shaders_nx.pak` supplies 1,933 unique stages. The executable supplies 12 more, and the default title-screen capture supplies two. Together these sources cover all 104 keys submitted by the initial 30-second capture boot.
 
+## Frame rate
+
+Alchemy passes two refreshes per frame to `nvnWindowBuilderSetPresentInterval` at startup. `CClock::update` reads the system tick and advances the race clock by elapsed time. The [profile](game.tsv) uses the existing [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) at 60 FPS, with one refresh per frame. The Frame rate setting or `DM_FPS_TARGET=30` uses two. This requires no executable addresses or SDK patch.
+
+The retail Switch build still requested two refreshes with the `Insight/Window/@swapInterval` registry override. The published Switch mod changes the SDK swap-interval clamp at `sdk+0x26e90`. [Switch mod by StevensND](https://github.com/StevensND/switch-port-mods/blob/main/Crash%20Team%20Racing%20Nitro-Fueled/%5B0100F9F00C696000%5D/60fps/1.0.15.pchtxt)
+
+On the Apple M6 Mac mini at Crash Cove, a 10-second windowed sample with the kart parked on the starting line went from 30.0 on-screen FPS with the original profile to 60.0 with the rebuilt profile. Median and 95th-percentile display intervals fell from 33.33 to 16.67 ms, with zero dropped presents in either sample. The race clock advanced 10.99 seconds over 11.02 seconds of wall time at 60 FPS.
+
 ## Found on this game
 
 - [LZMA-compressed shaders in Alchemy IGA archives](../../../docs/reference/shaders.md#lzma-compressed-shaders-in-alchemy-iga-archives).

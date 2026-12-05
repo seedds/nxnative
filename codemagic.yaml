@@ -14,6 +14,11 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
+          echo "Installing Apple's Metal Toolchain component..."
+          xcodebuild -downloadComponent MetalToolchain
+          echo "Verifying Metal compiler..."
+          xcrun -f metal
+          metal --version
           brew install xcodegen zstd glslang unar python@3.13
           PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
           "$PYTHON" -m venv "$CM_BUILD_DIR/.venv"

@@ -25732,14 +25732,15 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
     args_dirty_all();
     return e;
 }
-// DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the next dispatch of a shader, copied in the same encoder behind a barrier and saved when the
-// submission completes. A read of guest memory at some later moment sees what later work of the frame, or the next frame's clear, left there (PRAGMATA's culling chain)
+// DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the n-th dispatch of a shader ("<key>#n", the first without), and the textures named by their serials beside
+// it, all copied in the same encoder behind a barrier and saved when the submission completes. A read of guest memory at some later moment sees what later work of the frame, or the next
+// frame's clear, left there (PRAGMATA's culling chain); a texture read when the submission completes already showed the next frame's picture in a movie that runs 86 ms a frame
 static pthread_mutex_t g_bs_mu = PTHREAD_MUTEX_INITIALIZER; static char g_bs_key[32], g_bs_path[512]; static uint64_t g_bs_addr; static size_t g_bs_n; static int g_bs_on;
-static uint64_t g_bs_sers[16]; static int g_bs_ns, g_bs_left;   // the textures to write raw beside the memory (texraw_write), and the dispatches of the shader still to pass
+static uint64_t g_bs_sers[16]; static int g_bs_ns, g_bs_left;   // the textures to copy beside the memory, and the dispatches of the shader still to pass
 typedef struct { uint64_t s[16]; int n; } bs_sers;   // the same for the completion block, which cannot capture an array
-static void texraw_write(uint64_t serial, const char *path);
-// sers: textures to write as the submission completes, beside the memory: the frame's own content, where a texraw of the control
-// channel 100 ms later already read the next frame's (Tears of the Kingdom Switch 2 Edition's movie network at 10 frames a second)
+typedef struct { uint64_t ser[16]; uint32_t w[16], h[16], fmt[16], row[16], ns[16]; int n; } bs_texs;   // the textures' layouts (texraw_params)
+static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo);
+static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo);
 void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left) {
     pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n;
     g_bs_ns = MIN(ns, 16); for (int i = 0; i < g_bs_ns; i++) g_bs_sers[i] = sers[i]; g_bs_left = MAX(left, 1); g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
@@ -25760,17 +25761,38 @@ static void bufsnap_after(NvShader *cs, id ce) {
         res_add(dst); res_commit();
         [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
         [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
-        g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
     }
+    bs_texs tx; memset(&tx, 0, sizeof tx); NSMutableArray *tb = [NSMutableArray array];   // the textures' buffers, in tx's order
+    if (sx.n) {
+        if (!n) [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
+        for (int i = 0; i < sx.n; i++) {   // as texraw lays them out, as the dispatch left them
+            __unsafe_unretained id o = tex_get(sx.s[i]);
+            if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
+            uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+            if (!o || ![o conformsToProtocol:@protocol(MTLTexture)] || !texraw_params(o, &w, &h, &fmt, &row, &ns, &bo)) { MLOG("[RED] bufsnap: texture %llu cannot be read raw", (unsigned long long)sx.s[i]); continue; }
+            id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)row * h * ns options:MTLResourceStorageModeShared];
+            if (!b) { MLOG("[RED] bufsnap: no buffer for texture %llu", (unsigned long long)sx.s[i]); continue; }
+            res_add(b); res_commit();
+            texraw_copies(ce, o, w, h, ns, b, bo);
+            tx.ser[tx.n] = sx.s[i]; tx.w[tx.n] = w; tx.h[tx.n] = h; tx.fmt[tx.n] = fmt; tx.row[tx.n] = row; tx.ns[tx.n] = ns; tx.n++;
+            [tb addObject:b];
+        }
+    }
+    if (n || sx.n) { g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; }   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what a copy still reads)
     [g_commit_blocks addObject:^{
         if (n) {
             BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
             res_remove(dst);   // only this snapshot owns the buffer; submission completion commits the removal if idle
             MLOG("bufsnap after %s: %zu bytes %s %s", key.UTF8String, n, ok ? "saved to" : "could not be written to", path.UTF8String);
         }
-        for (int i = 0; i < sx.n; i++) {   // as this submission completes: before the next frame's dispatches overwrite them
-            NSString *tp = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"tex%llu", (unsigned long long)sx.s[i]]];
-            texraw_write(sx.s[i], tp.UTF8String);
+        for (int i = 0; i < tx.n; i++) {   // texraw's file: a "width height format row [slices]" line, then the slices
+            id<MTLBuffer> b = tb[i]; NSString *tp = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"tex%llu", (unsigned long long)tx.ser[i]]];
+            NSString *hd = tx.ns[i] > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", tx.w[i], tx.h[i], tx.fmt[i], tx.row[i], tx.ns[i]] : [NSString stringWithFormat:@"%u %u %u %u\n", tx.w[i], tx.h[i], tx.fmt[i], tx.row[i]];
+            NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)tx.row[i] * tx.h[i] * tx.ns[i] + 64];
+            [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)tx.row[i] * tx.h[i] * tx.ns[i]];
+            BOOL ok = [md writeToFile:tp atomically:NO];
+            res_remove(b);
+            MLOG("[texraw] bufsnap: ser=%llu %ux%u format %u → %s%s", (unsigned long long)tx.ser[i], tx.w[i], tx.h[i], tx.fmt[i], tp.UTF8String, ok ? "" : " (could not be written)");
         }
     }];
 }
@@ -29190,23 +29212,37 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
-// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on. texraw_write does the copy in a command buffer of its own and waits for it: the caller has made sure the GPU has
-// finished what it wants to read (a bufsnap's commit block already runs as its submission completes)
+// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on. texraw_write does the copy in a command buffer of its own after the GPU finishes;
+// a bufsnap's textures are copied by the same helpers in the encoder of their dispatch (bufsnap_after), which reads the frame's own content
+static void texraw_write(uint64_t serial, const char *path);
 void dm_gfx_texraw(uint64_t serial, const char *path) { mtl_finish_gpu(); texraw_write(serial, path); }
+// Level 0 of a texture as texraw copies it: its size, Metal format, the row of 16 bytes a texel (a multiple of every uncompressed texel size), the slices one behind the other
+// (a cube's six faces, a 3D texture's depth slices) and the blit option; NO for a texture that cannot be read (memoryless, no format)
+static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo) {
+    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return NO;
+    *w = (uint32_t)t.width; *h = (uint32_t)t.height; *fmt = (uint32_t)t.pixelFormat; *row = *w * 16;
+    const int d3 = t.textureType == MTLTextureType3D;
+    *ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);
+    *bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+    return YES;
+}
+// texraw_params' layout copied into buf (row * h bytes a slice): en is a blit encoder or an MTL4 compute encoder
+static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo) {
+    const int d3 = t.textureType == MTLTextureType3D; const NSUInteger row = (NSUInteger)w * 16, sz = row * h;
+    for (NSUInteger s = 0; s < ns; s++)
+        [en copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+}
 static void texraw_write(uint64_t serial, const char *path) {
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
     id<MTLTexture> t = o;
-    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
-    int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
-    NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
+    uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+    if (!texraw_params(t, &w, &h, &fmt, &row, &ns, &bo)) return;
+    NSUInteger sz = (NSUInteger)row * h;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+    texraw_copies(b, t, w, h, ns, buf, bo);
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
     const uint8_t *p = buf.contents;

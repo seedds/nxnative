@@ -169,6 +169,7 @@ enum Symbols {
         "DM_PAD_LETTERS": "a.circle",
         "DM_KBD_PLAYER": "keyboard",
         "DM_PAD_BACKGROUND": "macwindow.on.rectangle",
+        "DM_MOUSE_STICK": "computermouse",
         "DM_STICK_DEADZONE_L": "l.joystick",
         "DM_STICK_DEADZONE_R": "r.joystick",
         "DM_SW2": "gamecontroller",

@@ -14,31 +14,43 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          echo "Checking Apple's Metal Toolchain through the macOS SDK..."
-          # Do not use xcrun --find metal without an SDK: on recent Xcode it can
-          # return the XcodeDefault stub, which exists but cannot execute.
-          if ! xcrun --sdk macosx metal --version; then
-            echo "Metal Toolchain is not usable; initializing Xcode components..."
+          xcode-select -p
+
+          # Xcode 26+ installs Metal as a separately mounted cryptex toolchain.
+          # xcrun's default lookup can miss it even when xcodebuild reports
+          # Status: installed. Resolve and select the exact installed toolchain.
+          metal_component_info() {
+            xcodebuild -showComponent metalToolchain 2>&1
+          }
+          component_info="$(metal_component_info || true)"
+          if ! printf '%s\n' "$component_info" | grep -q 'Status: installed'; then
+            echo "Metal Toolchain is not installed; initializing Xcode components..."
             xcodebuild -runFirstLaunch
-            echo "Downloading Apple's Metal Toolchain..."
             xcodebuild -downloadComponent metalToolchain
+            component_info="$(metal_component_info)"
           fi
-          echo "=== Verify Metal compiler for macOS SDK ==="
-          if ! xcrun --sdk macosx metal --version; then
-            echo "::error::Metal Toolchain is still unavailable for macOS SDK after installation."
-            xcodebuild -version
-            xcode-select -p
-            xcodebuild -showComponent metalToolchain || true
+
+          METAL_TOOLCHAIN_ID="$(printf '%s\n' "$component_info" | sed -n 's/^Toolchain Identifier: //p' | tail -n 1)"
+          METAL_TOOLCHAIN_PATH="$(printf '%s\n' "$component_info" | sed -n 's/^Toolchain Search Path: //p' | tail -n 1)"
+          if [[ -z "$METAL_TOOLCHAIN_ID" ]]; then
+            echo "::error::Metal Toolchain is installed but Xcode did not report its identifier."
+            printf '%s\n' "$component_info"
             exit 1
           fi
-          echo "=== Verify Metal compiler for iOS SDK ==="
-          if ! xcrun --sdk iphoneos metal --version; then
-            echo "::error::Metal Toolchain is still unavailable for iOS SDK."
-            xcodebuild -version
-            xcode-select -p
-            xcodebuild -showComponent metalToolchain || true
+          echo "Metal Toolchain identifier: $METAL_TOOLCHAIN_ID"
+          echo "Metal Toolchain search path: $METAL_TOOLCHAIN_PATH"
+          if [[ -n "$METAL_TOOLCHAIN_PATH" && ! -d "$METAL_TOOLCHAIN_PATH" ]]; then
+            echo "::error::Metal Toolchain mount path does not exist."
+            printf '%s\n' "$component_info"
             exit 1
           fi
+
+          export TOOLCHAINS="$METAL_TOOLCHAIN_ID"
+          echo "=== Verify selected Metal compiler with macOS SDK ==="
+          xcrun --no-cache --sdk macosx metal --version
+          echo "=== Verify selected Metal compiler with iOS SDK ==="
+          xcrun --no-cache --sdk iphoneos metal --version
+
           brew install xcodegen zstd glslang unar python@3.13
           PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
           "$PYTHON" -m venv "$CM_BUILD_DIR/.venv"
@@ -92,7 +104,7 @@ workflows:
                       names = []
                       for i in range(count):
                           off = struct.unpack_from("<I", entries, i * 0x18 + 0x10)[0]
-                          end = strings.find(b"\0", off)
+                          end = strings.find(b"\\0", off)
                           if end >= 0: names.append(strings[off:end].decode(errors="replace"))
                       return ".nsz" if any(n.lower().endswith(".ncz") for n in names) else ".nsp"
                   f.seek(0x100)
@@ -128,9 +140,21 @@ workflows:
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
           xcodebuild -version
-          echo "=== Metal compiler preflight (SDK-qualified; avoids Xcode stub) ==="
-          xcrun --sdk macosx metal --version
-          xcrun --sdk iphoneos metal --version
+
+          # Each Codemagic script runs in its own shell, so re-select the
+          # installed Metal cryptex toolchain before invoking the build script.
+          component_info="$(xcodebuild -showComponent metalToolchain 2>&1)"
+          METAL_TOOLCHAIN_ID="$(printf '%s\n' "$component_info" | sed -n 's/^Toolchain Identifier: //p' | tail -n 1)"
+          if [[ -z "$METAL_TOOLCHAIN_ID" ]]; then
+            echo "::error::Could not resolve the installed Metal Toolchain."
+            printf '%s\n' "$component_info"
+            exit 1
+          fi
+          export TOOLCHAINS="$METAL_TOOLCHAIN_ID"
+          echo "Using Metal Toolchain: $TOOLCHAINS"
+          xcrun --no-cache --sdk macosx metal --version
+          xcrun --no-cache --sdk iphoneos metal --version
+
           python scripts/build_ipa_from_nsp.py "$CM_BUILD_DIR/GameFiles" \
             -k "$CM_BUILD_DIR/nxnative-work/prod.keys" \
             -o "$CM_BUILD_DIR/NxNative.ipa" --romfs separate

@@ -1,6 +1,6 @@
-// swkbd unit test (takes seconds): lay out a ShowKeyboardArg by hand following the SDK layout, have swkbd_show write back the String, and all expected bytes are computed by hand.
-// Build and run: cd dm/host/tests && clang -O1 -I.. -o /tmp/t_swkbd t_swkbd.c ../hle_swkbd.c && /tmp/t_swkbd
+// Exercise the software keyboard's argument layout, text conversion and inline state transitions.
 #include "../hle.h"
+#include <mach-o/getsect.h>
 #include <stdio.h>
 
 Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, char *, int));
@@ -8,6 +8,23 @@ int front_text_input(const char *t, const char *s, const char *g, const char *i,
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+extern const struct mach_header_64 _mh_execute_header;
+static void *inline_hook(const char *name) {
+    unsigned long bytes = 0;
+    const hle_force_ent *entries = (const hle_force_ent *)getsectiondata(&_mh_execute_header, "__DATA", "swforce", &bytes);
+    for (size_t i = 0; entries && i < bytes / sizeof *entries; ++i) {
+        if (!strcmp(entries[i].name, name)) return entries[i].fn;
+    }
+    return NULL;
+}
+
+typedef struct { uint16_t str[502]; int32_t length; } inline_enter_arg;
+static int inline_enters;
+static void inline_enter(const inline_enter_arg *arg) {
+    ++inline_enters;
+    CHECK(arg->length == 3 && arg->str[0] == 'K' && arg->str[1] == 'b' && arg->str[2] == 'd', "inline keyboard text differs");
+}
 
 static int sdk_major = 16;
 static size_t sdk_workbuf_offset = 0;
@@ -161,6 +178,26 @@ int main(void) {
     CHECK(!strcmp(g_init, "Hero"), "decoded +0x560 initial text decoded as '%s', expected Hero", g_init);
     CHECK(r == 0 && bytes_eq(w12, sizeof w12), "decoded +0x560 write-back bytes differ");
     sdk_workbuf_offset = 0;
+
+    printf("13 inline keyboard shows before delivering text and returning to ready\n");
+    unsigned (*init)(void *, void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard10InitializeEPv");
+    void (*set_enter)(void *, void (*)(const inline_enter_arg *)) = inline_hook("_ZN2nn5swkbd14InlineKeyboard23SetDecidedEnterCallbackEPFvPKNS0_15DecidedEnterArgEE");
+    void (*appear)(void *, const void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard6AppearERKNS0_9AppearArgE");
+    int (*calc)(void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard4CalcEv");
+    void (*finalize)(void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard8FinalizeEv");
+    CHECK(init && set_enter && appear && calc && finalize, "inline keyboard hooks are missing");
+    if (!init || !set_enter || !appear || !calc || !finalize) return 1;
+    char keyboard;
+    init(&keyboard, NULL);
+    set_enter(&keyboard, inline_enter);
+    CHECK(calc(&keyboard) == 1, "inline keyboard did not initialize to ready");
+    setenv("DM_KBD", "Kbd", 1);
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_enters == 0, "first Calc must report shown before accepting text");
+    CHECK(calc(&keyboard) == 1 && inline_enters == 1, "second Calc must accept text and return to ready");
+    CHECK(calc(&keyboard) == 1 && inline_enters == 1, "inline keyboard must deliver the text once");
+    finalize(&keyboard);
+    unsetenv("DM_KBD");
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

@@ -1281,6 +1281,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the text arrives through the enter callback, whose argument is the text inline (`char16_t[502]`, the length at +0x3EC; the changed-string argument adds three cursor positions at +0x3F0..+0x3F8: `ikb_str_arg`, read off the game's callbacks at `main+0x6fb3910` / `main+0x6fb3afc`). `Calc` now returns 0 until initialization finishes, 3 while shown and 1 otherwise. `SetFinishedKeyboardCallback` is called on the `Calc` after `Disappear`. AppearArg's `textMaxLength` (+0x20) limits the text.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md).
 
+### Inline keyboard closing requires a visible state first
+
+- **Symptom:** GRID Autosport remains at the forename prompt after the Mac input box returns the entered text.
+- **Cause:** `Calc` returned ready as soon as it handled `Appear`, so the guest never saw a visible state. The game's keyboard update (`main+0x807c10` in 1.10.1_70328) latches a state in 2–5 and posts the `kbdF` close event only when a later state is below 2.
+- **Fix:** The first `Calc` after `Appear` returns state 3. The following `Calc` asks for text, delivers the existing callbacks and returns state 1. `t_swkbd` checks the shown-to-ready transition and one delivery of the entered text.
+- **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md).
+
 ### The Mac input box keeps the game's focus
 
 - **Symptom:** the name typed in the Mac input box is dropped and the game asks again; the log has `oe focus state → 2` and `→ 1` between `inline keyboard Appear` and `→ OK` (Monster Hunter Rise, character creation).

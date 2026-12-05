@@ -3392,6 +3392,8 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the capture run presses A every 4 s from 5 s on (`GLSLC_KEYS` in `build_ipa_from_nsp.py`, through `DM_KEYS`). The run keeps its own save and temporary storage, so whatever the presses choose is thrown away with them; a game that compiles at boot (Three Houses) is done before the first press.
 - **Found on:** Crash Team Racing Nitro-Fueled (`0100F9F00C696000`, update 1.0.15, no profile yet): both outputs within the 30 s run.
 
+Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../dm/games/README.md#keys). The packer runs the sequence on a disposable save and requires at least one complete GLSLC output. [GRID Autosport](../../dm/games/0100DC800A602000/README.md) uses it for its first-run name screens.
+
 ### Shaders compiled after boot
 
 - **Symptom:** a scene is missing geometry and logs `[RED] shader … is not in the shader map` when it first uses a material.

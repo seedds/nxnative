@@ -1,0 +1,30 @@
+# GRID Autosport, Switch update 1.10.1_70328. Nintendo SDK 15.3.2, NVN 55.15.
+title_id	0100DC800A602000
+program_id	0100DC800A602000
+name	GRID Autosport
+ipa	GridAutosport.ipa
+app_category	public.app-category.games
+
+build	v655360	1.10.1_70328	main=347a44223c9537a57b3938224174e509	subsdk0=368f01d5cb42f06cd125dc739d036719	subsdk1=1e3f59ac437a9dd4725b5107916ada7e	sdk=8618895246b420329b77746b960a66ab
+package	v655360
+shader_versions	v655360
+
+# subsdk0 is NintendoSDK_movie and subsdk1 is GLSLC.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	resources/nvn_shader_cache
+zip_store	.bdl:.bfttf:.dat:.db:.jpk:.nfs:.png:.vis:.webm:.metallib
+
+# The NPDM declares no system resource. The SDK asks for a 3.14 GB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the renderer's zero-to-one depth in pipeline prebuilds.
+depth_mode	zero
+shader_groups	/data/=data /resources/=resources
+shader_note	GRID Autosport shaders
+
+# Start the game and enter both first-run names to capture the menu shaders.
+glslc_capture_route	75	18:L+R~0.35*9/3,21:A~0.18*13/3	Racer

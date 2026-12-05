@@ -1785,6 +1785,18 @@ class GlslcCapture(Base):
         self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
         self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
 
+    def test_interactive_capture_uses_the_profile_route_and_requires_an_output(self):
+        with (self.src / 'game.tsv').open('a') as f:
+            f.write('glslc_capture_route\t75\t18:L+R,21:A\tRacer\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, env, rd, log, secs, done):
+            self.assertEqual((secs, env['DM_KEYS'], env['DM_KBD']), (75, '18:L+R,21:A', 'Racer'))
+            log.write_text('[RED] shader 0123456789abcdef is not in the shader map\n')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
+
 
 class GlslcCacheCoverage(Base):
     KEY = '0123456789abcdef'

@@ -1,11 +1,13 @@
 # Boot smoke route for scripts/regress.py (docs/development.md, The regression harness): key <TAB> value
-# An empty save: the title is up about 30 s after the start; A (News Update), A (menu), A (New Game), then the prologue's cutscenes with no input
-# Measured 2026-11-21 (full mode, M6): a cold first start hit GPU timeouts and exited; a warm one ran 56 fps, 6,600 frames by 120 s
-save	new
-keys	35:A~0.3,40:A~0.3,45:A~0.3
-secs	120
-quick	75
-reach	2400@110
-window	90	25
-shots	80,115
+# A Chapter One save in Colony 9's field (its auto-save, made just outside the colony; <NSP folder>/0400FF500E34A001-work/smoke-save, see README.md): the title is up about
+# 30 s after the start; A (News Update), A (to the load list), A (the auto-save), A (Yes), in the field by about 70 s. The field's map decals are the frame's heaviest work
+# (docs/reference/rendering.md, a sample divided by a computed clip w), which the earlier New Game route's prologue never reached.
+# Measured 2026-12-04 (full mode, M6): 60 fps from about 65 s, 6,900 frames by 125 s. The field's monsters wander, so a shot may hold one near the camera.
+save	0400FF500E34A001-work/smoke-save
+keys	35:A~0.3,40:A~0.3,45:A~0.3,48:A~0.3
+secs	150
+quick	90
+reach	5000@115
+window	90	50
+shots	95,135
 hang	30

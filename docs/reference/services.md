@@ -167,6 +167,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the guest gets the host's handle shifted left by 4, 16-byte aligned like an AArch64 heap block (`FH_OUT` / `FH_IN`). Each guest path resolver (`img_path`, `host_path_ex`, `set_guest_name`, `dir_snapshot`) turns backslashes into slashes first, so overlays, `..` and guest names see the same path (`hle_fs.c`; `dm/host/tests/t_fs.c`).
 - **Found on:** Metroid Prime 4: Beyond (SDK 19; bring-up in [issue #229](https://github.com/seedds/nxnative/issues/229), from [PR #513](https://github.com/seedds/nxnative/pull/513)); not in the games table yet.
 
+### A duplicate save mount loses its name during a write
+
+- **Symptom:** DOOM Eternal intermittently reports `Save Failed '16'` when a checkpoint and the player profile save at the same time. Renaming `save.dat.tmp` reports that the path is missing.
+- **Cause:** Two callers mounted `savedir` over the same transaction. The host returned success for both, so either caller could release the mount while the other still needed its paths.
+- **Fix:** A writable save mount whose name is already registered returns `ResultMountNameAlreadyExists` (`0x7802`). The first caller retains the mount and its transaction until it unmounts.
+- **Check:** `dm/host/tests/t_fs.c` checks a repeat mount on the same save. `t_fs_case.c` checks that a writable mount cannot replace the same read-only name. The Mac 60 fps run completed both campaign autosaves.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md).
+
 ### Saves named before backslash paths
 
 - **Symptom:** after a rebuild, a game shows every file of its file select as new, while its save folder holds names that start with a backslash (`\savedata0.bin`, `\screenshot0.bin`).

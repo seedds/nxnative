@@ -568,6 +568,7 @@ int main(void) {
     mkdir(save, 0755); snprintf(p, sizeof p, "%s/a", save); put(p, "old");
     setenv("DM_SAVE", save, 1); setenv("DM_TEST_FS_FAIL", "write:5:28", 1);   // the 5th save write fails, errno 28 = ENOSPC
     CHECK(h_fs_MountSave("save", NULL) == RES_OK, "mount the save");
+    CHECK(h_fs_MountSave("save", NULL) == RES_MOUNT_NAME_EXISTS, "a second caller cannot acquire an already-mounted save name");
 
     // Save write count: (1)=1st (2)=2nd (3)=3rd (4)=4th/5th/6th/7th (5)=8th
     printf("① pwrite returns 0\n");

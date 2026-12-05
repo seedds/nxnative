@@ -109,7 +109,7 @@ int main(void) {
     CHECK(h_fs_MountSaveRO("FileRO", DM_GAME_PROGRAM_ID, uid) == 0x7d402u, "a save path that is a file: TargetNotFound, no exit");
     snprintf(p, sizeof p, "%s/remount", root); setenv("DM_SAVE", p, 1);
     CHECK(h_fs_MountSaveRO("savedata", 0, uid) == RES_OK && h_fs_IsMounted("savedata"), "mount an account save read-only under the game's save name");
-    CHECK(h_fs_MountSave("savedata", uid) == RES_PATH_EXISTS, "a mounted read-only name cannot be replaced without unmounting");
+    CHECK(h_fs_MountSave("savedata", uid) == RES_MOUNT_NAME_EXISTS, "a mounted read-only name cannot be replaced without unmounting");
     h_fs_Unmount("savedata");
     CHECK(!h_fs_IsMounted("savedata"), "unmount releases the read-only save name");
     CHECK(h_fs_MountSave("savedata", uid) == RES_OK, "remount that name as a writable save transaction");

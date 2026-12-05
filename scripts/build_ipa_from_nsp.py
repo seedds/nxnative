@@ -2064,7 +2064,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)')
-        return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+        return g
     tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
     if manifest.is_file(): shutil.copyfile(manifest, tmp / 'nro.tsv')   # refused-only manifests preserve the game's offline registration path too
     PROG.set(step=', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''), done=0, total=len(names), unit='modules')
@@ -2092,10 +2092,17 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
         raise BuildError(f'patch_nso.py finished without expected outputs: {", ".join(missing)}')
     rmtree(kf); swap_in(tmp, out); kf.write_text(f'{key}\n')
     PROG.end(', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''))
-    return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+    return g
 
 
 NRO_CAPTURE_SECS = 120   # Mario Tennis Fever's boot stub decodes its 24.7 MB NRO in under a second, with a cold file cache far less than this
+
+
+def capture_shmap(g, rd):   # a readable shader map for a build-time Mac host boot: the profile's when present, else an empty map in the run folder (registered profiles without committed tables)
+    p = g.table('shader_map.tsv')
+    if p.is_file(): return p
+    p = rd / 'shader_map.tsv'; p.write_text(EMPTY_TABLES['shader_map.tsv'])
+    return p
 
 
 def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
@@ -2103,38 +2110,41 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     of the first LoadModule the host has no rewritten copy of, by its SHA-256, and ends the run. That image joins the collected NROs, kept for the next build as they are, and the rewrite runs again with it.
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
     missing = nro_dir / 'missing.tsv'
-    if not missing.is_file(): return g
-    missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
-    optional = set(g.words('nro_optional', ''))
-    want = {h: name for h, name in missing_hashes.items() if h not in optional}
-    for h in sorted(optional & missing_hashes.keys()):
-        say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
-    if not want: return g
-    PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
-    work = out.parent
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
-    cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
-    rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
-    for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
-    PROG.set(step='booting the game')
-    say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
-    henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NRO_CAPTURE=str(cap))
-    boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
-    got = sorted(cap.glob('*.nro'))
-    if not got or got[0].stem not in missing_hashes:
-        PROG.end(ok=False)
-        with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
-        PROG.say(f'---- last lines of {log} ----\n' + tail)
-        raise BuildError(f'the game loaded none of the {len(want)} NRO(s) its NRR registers and no file holds, first {next(iter(want))} (host output: {log})')
-    sha = got[0].stem; manifest = nro_dir / 'nro.tsv'
-    rows = [l for l in manifest.read_text().splitlines() if l]
-    name = f'nro{sum(1 for l in rows if not l.startswith(("#", "refused")))}'
-    shutil.move(got[0], nro_dir / f'{name}.nro')
-    manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{missing_hashes.pop(sha)}\tcapture']) + '\n')
-    missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
-    rmtree(cap); rmtree(rd)
-    PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
-    return rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+    noted = set()
+    while True:
+        if not missing.is_file(): return g
+        missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
+        optional = set(g.words('nro_optional', ''))
+        want = {h: name for h, name in missing_hashes.items() if h not in optional}
+        for h in sorted((optional & missing_hashes.keys()) - noted):
+            noted.add(h)
+            say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
+        if not want: return g
+        PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
+        work = out.parent
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+        cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
+        rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
+        for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
+        PROG.set(step='booting the game')
+        say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
+        henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_NRO_CAPTURE=str(cap))
+        boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
+        got = sorted(cap.glob('*.nro'))
+        if not got or got[0].stem not in missing_hashes:
+            PROG.end(ok=False)
+            with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
+            PROG.say(f'---- last lines of {log} ----\n' + tail)
+            raise BuildError(f'the game loaded none of the {len(want)} NRO(s) its NRR registers and no file holds, first {next(iter(want))} (host output: {log})')
+        sha = got[0].stem; manifest = nro_dir / 'nro.tsv'
+        rows = [l for l in manifest.read_text().splitlines() if l]
+        name = f'nro{sum(1 for l in rows if not l.startswith(("#", "refused")))}'
+        shutil.move(got[0], nro_dir / f'{name}.nro')
+        manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{missing_hashes.pop(sha)}\tcapture']) + '\n')
+        missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
+        rmtree(cap); rmtree(rd)
+        PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
+        g = rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
 
 
 def captured_nros(patched):   # the folder of the NROs of a build that captured some (capture_nro): the shader split reads them, as it reads main, and the file table of Camelot's archive is in one
@@ -2506,7 +2516,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
         part, rd, log = caps / f'{name}.partial', work / 'tmp/jit_run', logs / f'jit_{name}.log'
         rmtree(part); rmtree(rd); part.mkdir(parents=True)
         for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
-        henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(d.parent.parent / 'shader'), DM_JIT_CAPTURE=str(part))
+        henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(d.parent.parent / 'shader'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_JIT_CAPTURE=str(part))
         keys = route if name == 'route' else boot_route
         if keys: henv['DM_KEYS'] = keys
         PROG.set(step=f'booting the game ({name})')
@@ -4360,16 +4370,18 @@ def _main(args, cleanup):
 
     patched = work / f'patched_{pkg_ver}'
     g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
-    ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
-    if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     chain_header(py, repo, env, logs)   # before any host is built
-    if provisional or derived:   # (provisional) the heap check, then the region check (both only change keys the host is built with, not the rewrite or the shader steps)
+    if provisional or derived:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
         provisional_prep(py, repo, env, logs, g)
         if provisional and heapck and pg.heap_check_needed(game / 'ExeFS'):
             if apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
-        if HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
-            PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
+    nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+    g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional)
+    ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
+    if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
+    if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
+        PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
     sh = work / 'shader'

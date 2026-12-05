@@ -65,6 +65,7 @@ Regression level: moderate, because shared shader extraction and translation cha
 - [Subword task and mesh payload accesses](../../../docs/reference/shaders.md#subword-task-and-mesh-payload-accesses).
 - [Indexed texture handles in NVN2 compute c0](../../../docs/reference/shaders.md#indexed-texture-handles-in-nvn2-compute-c0).
 - [MetalFX's DLSS stand-in preserves alpha](../../../docs/reference/rendering.md#metalfxs-dlss-stand-in-preserves-alpha).
+- [Rectangle texture views and unnormalized coordinates](../../../docs/reference/rendering.md#rectangle-texture-views-and-unnormalized-coordinates): Guriin Paaku's skybox (`sky_aerial.w3d`) was solid black (and Vanilla Haze flickered to black in [#3723](https://github.com/seedds/nxnative/issues/3723)) because its depth/scene views use `NVN_TEXTURE_TARGET_RECTANGLE` with `gl_FragCoord.xy`; verified on Apple M4 Pro (macOS 27.2.1, 2026-12-05) across Guriin Paaku race frames 1600–3200 (`DM_HDR=2`, MetalFX) and `regress.py check --quick` (PASS, 58.8 → 58.7 fps, p99 17.02 → 17.24 ms, peak 4,860 → 4,801 MB, 0 new `[RED]` lines). Vanilla Haze itself awaits reporter retest.
 - [DLSS scalers released under their encoders](../../../docs/reference/rendering.md#dlss-scalers-released-under-their-encoders): already fixed before this bring-up; the earlier report reached its eighth network after about nine minutes.
 
 ## Open

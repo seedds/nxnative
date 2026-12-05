@@ -193,6 +193,12 @@ t_aniso_replay: t_aniso_replay.m $(MTL_T_DEP)
 check_t_aniso_replay: t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_aniso_replay
+t_rect_tex: t_rect_tex.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_rect_tex.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_rect_tex
+check_t_rect_tex: t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_rect_tex
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h

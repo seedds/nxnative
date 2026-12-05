@@ -6231,7 +6231,7 @@ def ktgl_databin_shaders(path, label):
 
 
 def scan_file_in(args):
-    import idcl, kpka
+    import idcl, iga, kpka
     path, rel = args[:2]
     stem, ext = os.path.splitext(path)
     if ext.lower() == '.drp':
@@ -6268,6 +6268,11 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), {}
     with open(path, 'rb') as f:
         head = f.read(16)
+        if head[:8] == iga.MAGIC:
+            found = []
+            for name, data in iga.shader_members(f, '/' + rel):
+                found.extend(glslc_shaders(data, f'/{rel}/{name}'))
+            return rel, uniq_keys(found), var_pairs(found), {}
         if head[:4] == b'NXSD':
             f.seek(0)
             found = nxsd_shaders(f.read(), '/' + rel)

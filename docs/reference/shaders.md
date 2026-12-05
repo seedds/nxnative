@@ -694,6 +694,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Check:** `test_split_parc.py` exercises both archive byte orders, overlapping copies over an SLLZ flag-byte boundary, invalid sizes and distances, and the pair table for a three-stage effect.
 - **Found on:** [Yakuza Kiwami 1.01](../../dm/games/0100C9801FEE6000/README.md). The four archives recover 2,399 unique stages, including 23 of the 31 keys submitted during the first boot. The executable provides the other eight boot keys.
 
+### LZMA-compressed shaders in Alchemy IGA archives
+
+- **Symptom:** the shader split finds only the executable's shaders and the boot captures. The game reports `[RED] shader … is not in the shader map`, and the RomFS contains `IGA\x1a` archives.
+- **Cause:** Alchemy's v13 name table pairs physical and virtual paths. Its shader IGZ members contain standard GLSLC outputs inside LZMA-compressed 32 KiB blocks. Block offsets are sector counts, with a high bit indicating compression. [IGA block layout](https://github.com/FrankHUN88453/CTR-NitroFueled-PC/blob/main/tools/iga.py)
+- **Fix:** `iga.py` indexes the v13 archive, reads the virtual `shaders/` IGZ members by their block tables, and passes the decoded bytes to the existing GLSLC reader. It reads the indexes of other Alchemy archives without inflating their assets.
+- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders).
+
 ### CRI CPK archives with the table of contents at the end
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS` on a game whose RomFS is CRI CPK archives, with many `[RED] /<archive>.cpk/<file>: not CRILAYLA; not scanned` lines; entries the TOC lists as stored start with another file's bytes (`CRILAYLA`, `DXBC`, path or name text).
@@ -3424,7 +3431,7 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Symptom:** the NSP script stops with `captured only 0 run-time shaders` while the capture run reaches the game's frame loop and runs to the end of its 30 s.
 - **Cause:** the game compiles its run-time programs only after its title screen has had a button press, and the capture run had no input: 0 outputs in 200 s without a press, both of them 3 s after the first A.
 - **Fix:** the capture run presses A every 4 s from 5 s on (`GLSLC_KEYS` in `build_ipa_from_nsp.py`, through `DM_KEYS`). The run keeps its own save and temporary storage, so whatever the presses choose is thrown away with them; a game that compiles at boot (Three Houses) is done before the first press.
-- **Found on:** Crash Team Racing Nitro-Fueled (`0100F9F00C696000`, update 1.0.15, no profile yet): both outputs within the 30 s run.
+- **Found on:** [Crash Team Racing Nitro-Fueled 1.0.15](../../dm/games/0100F9F00C696000/README.md#shaders): both outputs within the 30 s run.
 
 Profiles whose capture needs other inputs can set [`glslc_capture_route`](../../dm/games/README.md#keys). The packer runs the sequence on a disposable save and requires at least one complete GLSLC output. [GRID Autosport](../../dm/games/0100DC800A602000/README.md) uses it for its first-run name screens.
 

@@ -256,6 +256,7 @@ static _Atomic int g_nfp_lib;   // the library state GetState answers: 0 uniniti
 static struct {
     int present; char name[128]; uint8_t dump[0x60];
     int area_made, area_open, area_dirty; uint32_t area_id; uint8_t area[NFP_AREA_SIZE];
+    uint64_t mounted_ns;   // when the game first mounted it since it was found (0 not yet; nfp_mount, OpenApplicationArea: a read a second later lifts it)
 } g_tag;
 static uint64_t g_nfp_ev_on, g_nfp_ev_off;
 uint32_t hle_hid_connected_npad(void);
@@ -324,7 +325,7 @@ int dm_amiibo_scan(const char *path) {
     LOG("nfp: amiibo %s on the reader (model %02x%02x%02x%02x %02x%02x%02x%02x%s)", g_tag.name, raw[0x54], raw[0x55], raw[0x56], raw[0x57], raw[0x58], raw[0x59], raw[0x5A], raw[0x5B],
         g_tag.area_made ? ", with a saved application area" : "");
     if (g_nfp_state == NFP_STATE_SEARCH || g_nfp_state == NFP_STATE_REMOVED) {
-        g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on;
+        g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on; g_tag.mounted_ns = 0;
         LOG("nfp: amiibo %s found by the game", g_tag.name);
     }
     pthread_mutex_unlock(&g_nfp_mu);
@@ -391,7 +392,7 @@ HLE_FORCE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", "start tag detecti
     uint64_t ev = 0;
     pthread_mutex_lock(&g_nfp_mu);
     g_nfp_state = NFP_STATE_SEARCH; g_tag.area_open = 0;
-    if (g_tag.present) { g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on; LOG("nfp: amiibo %s found by the game", g_tag.name); }
+    if (g_tag.present) { g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on; g_tag.mounted_ns = 0; LOG("nfp: amiibo %s found by the game", g_tag.name); }
     pthread_mutex_unlock(&g_nfp_mu);
     if (ev) hle_signal_system_event_binding(ev);
     return RES_OK;
@@ -420,8 +421,29 @@ HLE_FORCE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", "mod
     memset(out, 0, 0x40); memcpy(out, m, 3); out[3] = m[6]; out[4] = m[5]; out[5] = m[4]; out[6] = m[3];
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
+// A read of the tag a second or more after the game first mounted it (since it was found) is a game reading it again, as with a figure left on the reader: the
+// virtual amiibo is lifted then, as a player lifts a figure once the game has read it (unflushed area writes dropped, the deactivate event signalled), and
+// the game finds no tag. Tears of the Kingdom mounts and reads an amiibo it rejected (one used today: "This amiibo can't be used again today.") again every
+// few frames while it stays on the reader, its column of light flickering and B not cancelling; lifted, the game waits for another amiibo and B cancels.
+// Breath of the Wild reads it every few frames after any use (Mac, 2026-12-05: Wolf Link's area opened 61 times in a few seconds, the column of light and its
+// sound again and again until B; in a village, where Wolf Link cannot come, too): a Mount after an Unmount and an area opened again count as well, so the
+// second is counted from the first Mount, not the last. Within the second it is answered as before, for a game that mounts or opens twice in a row
+#define NFP_LIFT_NS 1000000000ull
+// with the lock held: 1 when the tag was lifted (the lock released, deactivate signalled), the caller returns NFP_RES_TAG_NOT_FOUND
+static int nfp_lift_reread(const char *what) {
+    uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    if (!g_tag.mounted_ns || now - g_tag.mounted_ns < NFP_LIFT_NS) return 0;
+    uint64_t ev = g_nfp_ev_off;
+    g_tag.present = 0; g_tag.area_open = 0; g_tag.area_dirty = 0; g_tag.mounted_ns = 0; g_nfp_state = NFP_STATE_REMOVED;
+    LOG("nfp: amiibo %s taken off the reader: the game reads it again (%s) after reading it", g_tag.name, what);
+    pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
+    return 1;
+}
 static Result nfp_mount(void) {
     Result r = nfp_need("Mount", 0); if (r) return r;
+    if (nfp_lift_reread("Mount")) return NFP_RES_TAG_NOT_FOUND;
+    if (!g_tag.mounted_ns) g_tag.mounted_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     g_nfp_state = NFP_STATE_MOUNTED; g_tag.area_open = 0;
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
@@ -469,6 +491,7 @@ HLE_FORCE("_ZN2nn3nfp5FlushERKNS0_12DeviceHandleE", "flush: the application area
 }
 HLE_FORCE("_ZN2nn3nfp19OpenApplicationAreaERKNS0_12DeviceHandleEj", "open the amiibo's application area, if a game made one with this access ID", Result, h_nfp_OpenArea, const NfpDeviceHandle *h, uint32_t id) { (void)h;
     Result r = nfp_need("OpenApplicationArea", 1); if (r) return r;
+    if (g_tag.area_open && nfp_lift_reread("OpenApplicationArea")) return NFP_RES_TAG_NOT_FOUND;   // opened again in the same Mount
     r = !g_tag.area_made ? NFP_RES_AREA_NOT_CREATED : g_tag.area_id != id ? NFP_RES_WRONG_AREA_ID : RES_OK;
     g_tag.area_open = r == RES_OK;
     LOG("nfp: OpenApplicationArea(%#x) on %s → %s", id, g_tag.name, r == RES_OK ? "opened" : g_tag.area_made ? "another game's" : "none yet (a dump's own is encrypted, the host starts each amiibo empty)");

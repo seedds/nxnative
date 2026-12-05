@@ -68,17 +68,107 @@ void *guest_sym(const char *name) {
 }
 static void put64(uint8_t *s, int off, int64_t v) { memcpy(s + off, &v, 8); }
 static int64_t get64(const uint8_t *s, int off) { int64_t v; memcpy(&v, s + off, 8); return v; }
+static void snap_in_child(uint64_t mono_ns, uint64_t wall_ns, uint8_t out[0xd0]) {
+    int fd[2];
+    if (pipe(fd) != 0) { CHECK(0, "pipe for fresh-process snapshot"); return; }
+    pid_t pid = fork();
+    if (pid == 0) {
+        close(fd[0]);
+        unsetenv("DM_FIXED_TIME");
+        test_steady_ns = mono_ns;
+        test_guest_ns = mono_ns;
+        test_wall_ns = wall_ns;
+        uint8_t s[0xd0];
+        h_time_Snapshot(s);
+        ssize_t n = write(fd[1], s, sizeof s);
+        close(fd[1]);
+        _exit(n == (ssize_t)sizeof s ? 0 : 1);
+    }
+    close(fd[1]);
+    ssize_t got = 0;
+    while (got < 0xd0) {
+        ssize_t r = read(fd[0], out + got, (size_t)(0xd0 - got));
+        if (r <= 0) break;
+        got += r;
+    }
+    close(fd[0]);
+    int status = 0;
+    int ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0 && got == 0xd0;
+    CHECK(ok, "fresh process snapshot succeeds");
+}
+static void check_cross_reboot_and_monotonic(void) {
+    // Process 1: 500,000 s host uptime. Process 2: next day after a host reboot (300 s uptime) + 5 s NTP shift.
+    uint8_t s1[0xd0] = {0}, s2[0xd0] = {0};
+    snap_in_child(500000ull * 1000000000ull + 300000000ull, 1795000000ull * 1000000000ull + 700000000ull, s1);
+    snap_in_child(300ull * 1000000000ull + 900000000ull, 1795086405ull * 1000000000ull + 100000000ull, s2);
+    CHECK(!memcmp(s1, s2, 0x20), "all 0x20 bytes of SystemClockContext match across host reboot and NTP shift");
+    CHECK(get64(s1, 0) == steady_epoch_s && get64(s1, 8) == 0, "initial unadjusted context uses steady_epoch_s and epoch origin 0");
+    CHECK(!memcmp(s1 + 0x98, "dmhost-steady-02", 16), "steady clock uses bumped source ID dmhost-steady-02");
+    CHECK(h_time_UserDiff(s1, s2) == 0, "host reboot and NTP shift do not report a user clock change");
+    int64_t span_ns = -1;
+    CHECK(h_time_SpanBetween(&span_ns, s1, s2) == 1 && span_ns == 86405ll * 1000000000ll,
+          "steady span across host reboot follows real elapsed time");
+    // Upgrade from an older host save (dmhost-steady-01, boot-time offset + uptime steady):
+    // different steady source => zero user-clock diff, span falls back to network timestamps (+0x48).
+    uint8_t old_save[0xd0]; memcpy(old_save, s1, sizeof old_save);
+    put64(old_save, 0x00, 1794500000);
+    put64(old_save, 0x08, 500000);
+    memcpy(old_save + 0x10, "dmhost-steady-01", 16);
+    put64(old_save, 0x90, 500000);
+    memcpy(old_save + 0x98, "dmhost-steady-01", 16);
+    CHECK(h_time_UserDiff(old_save, s2) == 0, "upgrading a dmhost-steady-01 save does not report a user clock change");
+    span_ns = -1;
+    CHECK(h_time_SpanBetween(&span_ns, old_save, s2) == 1 && span_ns == 86405ll * 1000000000ll,
+          "upgrading a dmhost-steady-01 save takes elapsed span from network times");
+    // In-process monotonicity when wall clock jumps backwards, and non-negative timespec before steady_epoch_s.
+    pid_t pid = fork();
+    if (pid == 0) {
+        unsetenv("DM_FIXED_TIME");
+        test_steady_ns = 1000000000000ull;
+        test_wall_ns = 1795000000ull * 1000000000ull + 250000000ull;
+        int64_t t0[2] = {-1, -1}, t1[2] = {-1, -1};
+        h_time_mono_timespec(t0);
+        // Step wall clock backwards 10 hours while monotonic clock advances 500 ms.
+        test_wall_ns -= 36000ull * 1000000000ull;
+        test_steady_ns += 500000000ull;
+        h_time_mono_timespec(t1);
+        int64_t dt_ns = (t1[0] - t0[0]) * 1000000000ll + (t1[1] - t0[1]);
+        int mono_ok = t0[0] == 1795000000ll - steady_epoch_s && t0[1] == 250000000ll && dt_ns == 500000000ll;
+        uint8_t tp[24]; h_time_SteadyNow(tp);
+        int steady_ok = get64(tp, 0) == t1[0];
+        _exit((!mono_ok) | ((!steady_ok) << 1));
+    }
+    int status = 0;
+    int res = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) ? WEXITSTATUS(status) : 3;
+    CHECK(!(res & 1), "GetStandardSteadyClockCurrentTimespec stays strictly monotonic on backwards wall-clock jump");
+    CHECK(!(res & 2), "StandardSteadyClock agrees with GetStandardSteadyClockCurrentTimespec");
+    // Pre-epoch wall clock (1990): timespec remains non-negative and valid.
+    pid = fork();
+    if (pid == 0) {
+        unsetenv("DM_FIXED_TIME");
+        test_steady_ns = 500000000000ull;
+        test_wall_ns = 631152000ull * 1000000000ull;
+        int64_t ts[2] = {-1, -1};
+        h_time_mono_timespec(ts);
+        test_steady_ns += 123456789ull;
+        int64_t ts2[2] = {-1, -1};
+        h_time_mono_timespec(ts2);
+        int ok = ts[0] == 0 && ts[1] == 0 && ts2[0] == 0 && ts2[1] == 123456789ll;
+        _exit(ok ? 0 : 1);
+    }
+    int ok = pid > 0 && waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0;
+    CHECK(ok, "pre-epoch wall clock keeps steady timespec non-negative and monotonic");
+}
 static void check_sample_phase(uint64_t phase) {
-    const int64_t offset = 1794821231;
     pid_t pid = fork();
     if (pid == 0) {
         unsetenv("DM_FIXED_TIME");
         test_steady_ns = 300000000000000ull + phase;
         test_guest_ns = test_steady_ns;
-        test_wall_ns = test_steady_ns + offset * 1000000000ull + 400000000ull;
+        test_wall_ns = 1795121231ull * 1000000000ull + phase + 400000000ull;
         uint8_t a[0xd0], b[0xd0];
         h_time_Snapshot(a);
-        int phase_stable = get64(a, 0) == offset;
+        int phase_stable = get64(a, 0) == steady_epoch_s;
         test_wall_ns += 1000000000ull;
         h_time_Snapshot(b);
         int threshold = !memcmp(a, b, 0x20);
@@ -108,6 +198,7 @@ static void check_sample_phase(uint64_t phase) {
 int main(void) {
     check_sample_phase(250000000ull);
     check_sample_phase(750000000ull);
+    check_cross_reboot_and_monotonic();
     Result (*snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_");
     Result (*adj_snap)(uint8_t *) = hook("_ZN2nn4time13ClockSnapshot31CreateWithAdjustableSystemClockEPS1_");
     unsigned (*span)(int64_t *, const uint8_t *, const uint8_t *) = hook("_ZN2nn4time20CalculateSpanBetweenEPNS_8TimeSpanERKNS0_13ClockSnapshotES5_");

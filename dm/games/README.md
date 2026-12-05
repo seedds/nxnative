@@ -94,7 +94,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Bloodstained: Curse of the Moon](01004B800AF5A000/README.md) | `01004B800AF5A000` | 1.1.1 | 4.5.0 | Inti Creates' engine | NVN | — |
 | [Bloodstained: Curse of the Moon 2](01004680124E6000/README.md) | `01004680124E6000` | 1.3.2 | 10.6.0 | Inti Creates' engine | NVN | — |
 | [Bloodstained: Ritual of the Night](0100BF500207C000/README.md) | `0100BF500207C000` | 1.60 | 7.6.0 | Unreal Engine 4, CRIWARE | NVN | [60 fps target](0100BF500207C000/README.md#frame-rate) |
-| [BLUE REFLECTION Quartet](0100DBD024EF6000/README.md) | `0100DBD024EF6000` | 1.0.0 (cartridge) | 20.5.14 | Gust's engine on Koei Tecmo's KTGL | NVN | — |
+| [BLUE REFLECTION Quartet](0100DBD024EF6000/README.md) | `0100DBD024EF6000` | 1.0.0 (cartridge) | 20.5.14 | Gust's engine on Koei Tecmo's KTGL | NVN | <!-- frame-rate-note --> [Second Light 60 fps target](0100DBD024EF6002/README.md#frame-rate) |
 | [Bluey's Happy Snaps](01005970258FE000/README.md) | `01005970258FE000` | 1.0.6 | 20.5.17 | Unreal Engine 5.7.3, Wwise | NVN | [60 fps target](01005970258FE000/README.md#frame-rate) |
 | [Bluey's Quest For The Gold Pen](0100EF802631A000/README.md) | `0100EF802631A000` | 1.0.4 | 20.5.29 | Unity 6000.0.62f1 IL2CPP, FMOD | NVN | — |
 | [Bluey: The Videogame](01008C2019598000/README.md) | `01008C2019598000` | 1.0.13 | 19.3.14 | Unity 2022.3.62f2 IL2CPP, FMOD | NVN | — |

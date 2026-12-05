@@ -21,7 +21,7 @@ The 1.0.0 Switch cartridge (`v0`) has six AArch64 programs on Nintendo SDK 20.5.
 
 The Mac development build compiled all 3,601 shader entries across the five rendering programs with Xcode 27.2 and Metal 32023.922. The dispatcher started the collection menu, and selecting the original Blue Reflection from Start Game started program 5. All four game title screens rendered. Plus skips the opening movie, then A opens the menu.
 
-The Apple M6 test Mac ran macOS 27.2.1. These rates count actual display timestamps in short windowed samples with the Metal HUD and the game's own pacing.
+The Apple M6 test Mac ran macOS 27.2.1. These rates count actual display timestamps in short windowed samples with the Metal HUD and the game's original pacing. [Second Light now defaults to a 60 fps target](../0100DBD024EF6002/README.md#frame-rate).
 
 | Scene | Displayed fps |
 |---|---:|

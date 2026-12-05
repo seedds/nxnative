@@ -21,5 +21,7 @@ app_pool	0xCD500000
 sys_resource	0x0
 
 depth_mode	zero
+present_interval	display
+fps_target	60
 shader_groups	/Event/=event /Data/=data /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	BLUE REFLECTION Quartet shaders

@@ -712,7 +712,13 @@ HLE_FORCE("_ZN2nn2fs17MountAddOnContentEPKciPvm", "fsp-srv; add-on content → D
 #define SYSDATA_MIIMODEL_SW2 0x0400000000000849ull
 int dm_mii_standin(const char *dir);
 // The player's own console files: $DM_SYSTEM_DIR (default $DM_ROOT/run/platform/system), shared by every game: system data here, the Mii databases in hle_mii.c
-const char *dm_system_dir(char *buf, size_t n) { return envdir("DM_SYSTEM_DIR", "run/platform/system", buf, n); }
+// buf always holds the directory too: callers (hle_sdk16.c nfp_area_path, hle_amiibo.c area_path) use buf, and envdir returns $DM_SYSTEM_DIR without copying it, which
+// left buf uninitialised and every amiibo's application area at a garbage path (Mac, Breath of the Wild: Wolf Link's area "none yet" on every scan, so 3 hearts)
+const char *dm_system_dir(char *buf, size_t n) {
+    const char *v = getenv("DM_SYSTEM_DIR");
+    if (v) { snprintf(buf, n, "%s", v); return buf; }
+    return envdir("DM_SYSTEM_DIR", "run/platform/system", buf, n);   // the default, written into buf
+}
 static int sysdata_own(char *dir, size_t n, uint64_t id) {
     char t[1024]; const char *sys = dm_system_dir(t, sizeof t); struct stat st;
     return *sys && snprintf(dir, n, "%s/sysdata/%016llx", sys, (unsigned long long)id) < (int)n && !stat(dir, &st) && S_ISDIR(st.st_mode);

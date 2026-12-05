@@ -812,7 +812,24 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             HashSet<PhiNode> visited = [];
             List<uint> targetCbs = [];
             raw = false;
-            bool untraced = false;   // nxnative: a source of the address traced to no storage buffer (below)
+            bool untraced = false;   // nxnative: at least one source needs a raw pool lookup
+
+            void AddTarget(SearchResult result)
+            {
+                // A plain pointer in a game's uniform buffer has no size word by contract. Using the next
+                // word as its size can make this range claim an address from a different buffer.
+                if (!result.Handle && !IsAddressCb(result.SbCbSlot))
+                {
+                    untraced = true;
+                    return;
+                }
+
+                uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
+                if (!targetCbs.Contains(targetCb))
+                {
+                    targetCbs.Add(targetCb);
+                }
+            }
 
             Operand globalAddress = operation.GetSource(0);
 
@@ -841,7 +858,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                 if (result.Found)
                 {
-                    targetCbs.Add(PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle));
+                    AddTarget(result);
                 }
             }
 
@@ -856,12 +873,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
                     if (result.Found)
                     {
-                        uint targetCb = PackCbSlotAndOffset(result.SbCbSlot, result.SbCbOffset, result.Handle);
-
-                        if (!targetCbs.Contains(targetCb))
-                        {
-                            targetCbs.Add(targetCb);
-                        }
+                        AddTarget(result);
                     }
                     else if (phiSource.AsgOp is PhiNode phi2)
                     {

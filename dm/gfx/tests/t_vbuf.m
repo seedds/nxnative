@@ -41,6 +41,57 @@ static void finish(void) {
     EXPECT("submission completed", 1, mtl_wait(mtl_sub_commit(), 5000000000ull));
     EXPECT("no GPU error", 0, mtl_last_commit_error());
 }
+static void native_half3(id<MTLBuffer> out, uint8_t *dst, uint8_t *src) {
+    // Two six-byte vertices starting two bytes into the buffer. The copy
+    // shares the submission with the draw so the native fetch must see it.
+    const uint16_t data[] = {0xffff, 0x3c00, 0x4000, 0x4200, 0x4400, 0x4500, 0x4600, 0xffff};
+    memcpy(src, data, sizeof data);
+    nvn_refl rf = {.nv = 1};
+    S.nattr = 1;
+    S.attr[0] = (va_st){.fmt = 0x1d};
+    S.stream[0].stride = 6;
+    state_vbuf_range(0, (NVNbufferRange){(uint64_t)(dst + 2), 12});
+    p_draw draw = {.first = 0, .count = 2, .instances = 1};
+    mtl_sub_begin();
+    mtl_sub_copy((uint64_t)src, (uint64_t)dst, sizeof data);
+    uint64_t copies = g_vbuf_copies;
+    unsigned bias = vbuf_prepare_draw(&rf, &draw, NULL, 1);
+    EXPECT("the half3 stream can fetch from an aligned base", 1, bias);
+    EXPECT("the native fetch needs no second copy", copies, g_vbuf_copies);
+    pso_key key = {.attr = {{.fmt = 0x1d}}};
+    pso_key_vbuf_bias(&key, bias);
+    EXPECT("the attribute starts two bytes into the aligned base", 2, key.attr[0].offset);
+    NSError *error = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct In { half3 p [[attribute(0)]]; };\n"
+        "vertex void fetch(In in [[stage_in]], uint id [[vertex_id]], device uint4 *out [[buffer(8)]]) "
+        "{ out[id] = uint4(uint3(in.p), 0); }" options:nil error:&error];
+    if (!lib) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    MTLRenderPipelineDescriptor *desc = [MTLRenderPipelineDescriptor new];
+    desc.vertexFunction = [lib newFunctionWithName:@"fetch"];
+    desc.rasterizationEnabled = NO;
+    MTLVertexDescriptor *layout = [MTLVertexDescriptor vertexDescriptor];
+    layout.attributes[0].format = MTLVertexFormatHalf3;
+    layout.attributes[0].bufferIndex = VB_SLOT(0);
+    layout.attributes[0].offset = key.attr[0].offset;
+    layout.layouts[VB_SLOT(0)].stride = MTLBufferLayoutStrideDynamic;
+    desc.vertexDescriptor = layout;
+    id<MTLRenderPipelineState> ps = pso_build(desc, 0, &error);
+    if (!ps) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); abort(); }
+    id<MTL4RenderCommandEncoder> en = encoder_prepared(ps);
+    EXPECT("aligned stream binds", (uint64_t)-1, (uint64_t)bind_vbufs_(en, &rf, &draw, NULL, bias));
+    enc_r_vbuf(en, TF_SLOT, out.gpuAddress);
+    enc_r_draw(en, MTLPrimitiveTypePoint, 0, 2);
+    enc_r_end(en);
+    finish();
+    const uint32_t *values = out.contents;
+    for (unsigned i = 0; i < 6; i++) EXPECT("native half3 fetch sees the queued bytes", i + 1, values[(i / 3) * 4 + i % 3]);
+    mtl_sub_begin();
+    draw.count = 3;
+    EXPECT("a fetch past the bound size still uses a copy", 0, vbuf_prepare_draw(&rf, &draw, NULL, 1));
+    EXPECT("the copy still pads the last vertex", 18, g_vbuf_need[0]);
+    finish();
+}
 int main(void) { @autoreleasepool {
     mtl_init(); id<MTLRenderPipelineState> ps = pipeline(@"v"), tail = pipeline(@"w");
     size_t size = (size_t)getpagesize(); uint32_t *mem;
@@ -290,6 +341,7 @@ int main(void) { @autoreleasepool {
         enc_r_end(en); finish();
         memcpy(S.vbuf, keep, sizeof keep); S.attr[0] = S.attr[1] = (va_st){0}; S.nattr = 0; S.stream[0].stride = 0; S.stream[3].stride = 0; vbuf_prepare(NULL, NULL, NULL);
     }
+    native_half3(out, (uint8_t *)mem + 512, (uint8_t *)mem + 576);
     // CPU-only binding microbenchmark, after GPU validation; reports overhead, not game frame time.
     for (int mode = 0; mode < 2; mode++) {
         g_vbuf_cache = mode; bind_vbufs(nil, NULL, NULL, NULL); uint64_t start = bp_now(), r = g_vbuf_resolve, w = g_vbuf_set;

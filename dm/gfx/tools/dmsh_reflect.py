@@ -145,15 +145,18 @@ def decode_ubo_tex(name):
     return (tb - 3, o0 * 4), (('id', o1) if ty == 3 else ('c2', o1 * 4) if ty and sb == 2 else (sb - 3, o1 * 4) if ty else (tb - 3, o0 * 4))
 
 def decode_ubo_samp_id(name):
-    """Handle type 2 (Ryujinx's SeparateSamplerId: the shader ORs the texture word with a second word shifted left by 20) with the texture in the driver table c2 and the second word, the sampler ID
-    itself, in the game's own uniform buffer (its bank the high 16 bits of slots, less one). The Witcher 3: fp_t_cb720898_2000005A, texture at c2 word 0x5A, sampler ID at c[10] word 0.
-    Returns the sampler word's (uniform slot, byte offset), or None. A texture in a uniform buffer with such a sampler, and arrays of them (the handle tables, nvn_mtl.m htab_snap), are
-    not decoded: no game is known to have one"""
+    """Scalar handle type 2 (Ryujinx's SeparateSamplerId): texture word OR (sampler ID << 20).
+
+    Return the texture's (uniform slot, byte offset), or None for a texture in c2,
+    followed by the sampler ID's (uniform slot, byte offset).
+    """
     m = re.fullmatch(r'[a-z]+_t\w*?_cb(\d+)_([0-9A-F]+)', name)
     if not m: return None
     slots, h = int(m.group(1)), int(m.group(2), 16)
-    sb = (slots >> 16) - 1
-    return (sb - 3, ((h >> 14) & 0x3fff) * 4) if h >> 28 == 2 and slots & 0xffff == 2 and 3 <= sb <= 16 else None
+    tb, sb = slots & 0xffff, (slots >> 16) - 1
+    if h >> 28 != 2 or not 2 <= tb <= 16 or not 3 <= sb <= 16: return None
+    texture = (tb - 3, (h & 0x3fff) * 4) if tb != 2 else None
+    return texture, (sb - 3, ((h >> 14) & 0x3fff) * 4)
 
 def decode_ubo_img(name):
     """An image whose handle the game keeps in its own uniform buffer (<stage>_i_cb<n>_<word>_<format>: Unreal Engine 5.4 on the Switch 2 keeps every image in c[3]). Returns (uniform slot, byte offset)"""
@@ -570,8 +573,15 @@ def reflect(key, stage, msl, res):
             else: e.update(kind=abi.KIND_C1 if n == 1 else abi.KIND_DRVCB, bank=n)
         elif sb := re.fullmatch(r'[a-z]+_s(\d+)', nm):
             e.update(kind=abi.KIND_SBUF, index=int(sb.group(1)))
-        elif ty == 'sampler' and nm.endswith('Smplr') and (si := decode_ubo_samp_id(nm[:-5])):   # a sampler ID itself in a uniform buffer word (handle type 2): the replay shifts it into a handle
-            e.update(kind=abi.KIND_SAMP_UBO, reg=si[0], off=si[1], raw_id=True)
+        elif not ty.startswith('array<') and (sep := decode_ubo_samp_id(nm.removesuffix('Smplr'))) and (ty == 'sampler' or sep[0] is not None):
+            texture, sampler = sep
+            if ty == 'sampler':
+                e.update(kind=abi.KIND_SAMP_UBO, reg=sampler[0], off=sampler[1], raw_id=True)
+                if texture is not None: e.update(sreg=texture[0], soff=texture[1])
+            elif texture is not None:
+                kind = abi.KIND_TBUF_UBO if 'texture_buffer' in ty else abi.KIND_TEX_UBO
+                e.update(kind=kind, reg=texture[0], off=texture[1], sreg=sampler[0], soff=sampler[1], raw_id=True)
+                if kind == abi.KIND_TBUF_UBO and (x := buffer_image_bias(nm, res)) is not None: e['tbx'] = x
         elif u := decode_ubo_tex(nm[:-5] if nm.endswith('Smplr') else nm):   # bindless: the handle is in a uniform buffer (reg = uniform slot, off = byte offset)
             ut, us = u
             other = () if us[0] in ('id', 'c2') or us == ut else (ut, us)   # handle type 1: the word of the other half, which the host ORs in (the compiler puts texture and sampler words in either order)

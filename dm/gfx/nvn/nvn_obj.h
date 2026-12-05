@@ -420,5 +420,8 @@ typedef void (*nvn_buffer_range_fn)(uint64_t addr, uint64_t size);
 void nvn_buffer_write_ranges(uint64_t addr, uint64_t size, nvn_buffer_range_fn note);   // Snapshot physical destinations while a copy captures its storage
 typedef int (*nvn_buffer_range_test)(uint64_t addr, uint64_t size);
 int nvn_sparse_backing_hits(const void *pool, uint64_t addr, uint64_t size, nvn_buffer_range_test hits);
+int nvn_sparse_backing_address_hits(uint64_t addr, uint64_t size, nvn_buffer_range_test hits);
+uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size);
+int nvn_sparse_read_alias(uint64_t lo, uint64_t hi);
 // Serials handed out from now on are above s (dm/gfx/tests/nvn_replay.m: the objects of a capture keep the live run's serials)
 void nvn_serial_floor(uint64_t s);

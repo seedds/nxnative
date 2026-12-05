@@ -70,7 +70,7 @@ static void drain_contract(void) {
     EXPECT("only where it wrote",0,geo_cpu_hazard(0x20010,4));
     pend_add(0x30000, 8, 2);
     EXPECT("a copy after the drain counts",1,geo_cpu_hazard(0x30004,4));
-    g_wr_epoch++; g_wr_geo++;
+    g_wr_epoch++; g_wr_tracked++;
     EXPECT("a geometry kernel's epoch keeps the list",1,drw_valid());
     g_wr_epoch++;
     EXPECT("another epoch bump (feedback) drops it",0,drw_valid());

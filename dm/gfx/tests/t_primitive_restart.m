@@ -28,7 +28,60 @@ static void run_case(prog_t *pg, void *mem, size_t page, uint64_t serial, int pr
     }
     p_draw_idx di = {.prim = prim, .count = (int32_t)count, .itype = isz == 1 ? 0 : isz == 2 ? 1 : 2,
                      .base_vertex = base_vertex, .ibuf = (uint64_t)mem + (upload ? page : 0), .instances = 1};
+    if (upload == 3) {
+        // The restart helper ends this pass and lands the unrelated update.
+        // Its write must precede the compaction's write-epoch snapshot.
+        rp_begin_ex(0);
+        uint32_t uniform = 1;
+        mtl_sub_update(&uniform, (uint64_t)mem + 1024, sizeof uniform);
+        CHECK(g_nubd == 1, "the unrelated update waits in the open pass");
+    }
+    p_draw_idx later = di, changed = di;
+    later.ibuf += 256;
+    changed.ibuf += 512;
+    struct {
+        op_hdr update;
+        uint64_t dst, bytes;
+        uint32_t value, pad;
+        op_hdr draw_later;
+        p_draw_idx later;
+        op_hdr draw_changed;
+        p_draw_idx changed;
+        op_hdr end;
+    } next;
+    if (upload == 4) {
+        uint64_t bytes = (uint64_t)count * isz;
+        mtl_sub_copy((uint64_t)mem, later.ibuf, bytes);
+        mtl_sub_copy((uint64_t)mem, changed.ibuf, bytes);
+        next = (typeof(next)){
+            {OP_UPDATE_UB, 32}, changed.ibuf, 4, 0, 0,
+            {OP_DRAW_IDX, 8 + sizeof later}, later,
+            {OP_DRAW_IDX, 8 + sizeof changed}, changed, {OP_END, 8},
+        };
+        g_exec_next = (const uint8_t *)&next;
+    }
     draw(NULL, &di);
+    if (upload == 4) {
+        g_exec_next = NULL;
+        const trst_ent *e = trst_find(&later, restart);
+        CHECK(e && e->args, "a later draw with disjoint indices shares the compaction batch");
+        CHECK(!trst_find(&changed, restart), "a later draw whose indices change stays out of the batch");
+        uint64_t args = e ? e->args : 0, runs = g_trst_runs;
+        mtl_sub_update(&next.value, changed.ibuf, sizeof next.value);
+        ubd_land();
+        draw(NULL, &later);
+        e = trst_find(&later, restart);
+        CHECK(e && e->args == args && g_trst_runs == runs, "landing the unrelated inline update retains the prepared draw");
+        g_vbuf_write_epoch++;   // model a shader write before a copy orders it
+        mtl_sub_copy((uint64_t)mem, changed.ibuf, sizeof next.value);
+        CHECK(!trst_find(&later, restart), "a disjoint copy still invalidates compaction after an unknown shader write");
+    }
+    if (upload == 3) {
+        const trst_ent *tr = trst_find(&di, restart);
+        CHECK(tr && tr->args, "ending the pass retains the newly compacted indices");
+        atomic_fetch_add(&g_pool_gen, 1);
+        CHECK(!trst_find(&di, restart) && trst_prepared(tr), "an unrelated pool change preserves the resolved draw without reusing its cache entry later");
+    }
     uint64_t fence = mtl_sub_commit();
     CHECK(mtl_wait(fence, 5000000000ull), "restart draw completes");
     CHECK(!mtl_last_commit_error(), "restart draw has no GPU error");
@@ -50,6 +103,7 @@ static void run_case(prog_t *pg, void *mem, size_t page, uint64_t serial, int pr
 }
 
 int main(void) { @autoreleasepool {
+    setenv("DM_NVN_UB_LAZY", "1", 1);
     mtl_init(); NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal;\n"
         "vertex float4 v(uint i [[vertex_id]]){const float2 p[8]={float2(-.9,-.8),float2(-.3,-.8),float2(-.3,.8),float2(-.9,.8),float2(.3,-.8),float2(.9,-.8),float2(.9,.8),float2(.3,.8)};return float4(p[i%8],.5,1);}\n"
@@ -123,6 +177,13 @@ int main(void) { @autoreleasepool {
             char tag[96]; snprintf(tag, sizeof tag, "no_marker upload=%d", upload);
             run_case(&pg, mem, page, serial++, 4, 2, 65535, plain, (unsigned)(sizeof plain / 4), upload, 0, 1, tag);
         }
+    }
+    {
+        uint32_t triangles[] = {65535, 0, 1, 65535, 0, 1, 2, 0, 2, 3, 65535, 4, 5, 6, 4, 6, 7};
+        run_case(&pg, mem, page, serial++, 4, 2, 65535, triangles, (unsigned)(sizeof triangles / 4), 3, 0, 1,
+                 "compaction after an unrelated deferred update");
+        run_case(&pg, mem, page, serial++, 4, 2, 65535, triangles, (unsigned)(sizeof triangles / 4), 4, 0, 1,
+                 "compaction batches draws across a disjoint inline update");
     }
 
     CHECK(g_mdi_waits == 0, "triangle-list restart compaction never stalls on mdi_wait");

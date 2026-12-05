@@ -3975,6 +3975,29 @@ static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range
 static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+// Physical pages that have backed a sparse mapping. Retain them across unmaps,
+// since submitted work can still use the old Metal buffer. An overflow keeps
+// the conservative rule for CPU buffer reads.
+enum { VP_BACKING_N = 256 };
+static struct { uint64_t lo, hi; } g_vp_backing[VP_BACKING_N];
+static int g_vp_backing_n;
+static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
+    if (g_vp_backing_n < 0 || lo >= hi) return;
+    int first = 0;
+    while (first < g_vp_backing_n && g_vp_backing[first].hi < lo) first++;
+    int end = first;
+    while (end < g_vp_backing_n && g_vp_backing[end].lo <= hi) end++;
+    if (first < end) {
+        if (g_vp_backing[first].lo < lo) lo = g_vp_backing[first].lo;
+        if (g_vp_backing[end - 1].hi > hi) hi = g_vp_backing[end - 1].hi;
+    } else if (g_vp_backing_n == VP_BACKING_N) {
+        g_vp_backing_n = -1;
+        return;
+    }
+    memmove(g_vp_backing + first + 1, g_vp_backing + end, (size_t)(g_vp_backing_n - end) * sizeof *g_vp_backing);
+    g_vp_backing[first] = (typeof(*g_vp_backing)){lo, hi};
+    g_vp_backing_n += 1 - (end - first);
+}
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
 enum { VNOTE_N = 8192 };
 static struct { uint64_t gen, lo, hi; } g_vnote[VNOTE_N];   // under g_vp_mu
@@ -4081,6 +4104,7 @@ int nvn_vpool_unmapped(uint64_t a) {
     pthread_mutex_unlock(&g_vp_mu); return r;
 }
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
+    if (phys) vpool_note_backing((uint64_t)(uintptr_t)phys, (uint64_t)(uintptr_t)phys + size);
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
     if (phys && voff + size > v->page_top) v->page_top = voff + size;
     g_vnote[gen % VNOTE_N].gen = gen; g_vnote[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + voff; g_vnote[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + voff + size;
@@ -5026,14 +5050,63 @@ int nvn_host_readable(uint64_t a, uint64_t n) {
 }
 // Sparse virtual addresses alias physical pools, so guest ranges alone cannot
 // prove copy independence.
+static int vpool_virtual_overlap(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
+    for (int k = 0; k < g_nvp; k++) { const struct vpool *v = g_vp[k];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (lo < base + v->len && base < hi) return 1;
+    }
+    return 0;
+}
 int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
-    int r = 0; pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp && !r; k++) { const struct vpool *v = g_vp[k];
-        uint64_t base = (uint64_t)(uintptr_t)v->base;
-        r = lo < base + v->len && base < hi;
+    pthread_mutex_lock(&g_vp_mu);
+    int r = vpool_virtual_overlap(lo, hi);
+    pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Range-based GPU write tracking cannot prove a CPU read safe on either side
+// of a sparse alias. Ordinary buffer ranges still use the normal write checks.
+int nvn_sparse_read_alias(uint64_t lo, uint64_t hi) {
+    if (hi <= lo || !atomic_load(&g_vp_gen)) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int r = g_vp_backing_n < 0 || vpool_virtual_overlap(lo, hi);
+    if (!r) {
+        int first = 0, end = g_vp_backing_n;
+        while (first < end) {
+            int mid = first + (end - first) / 2;
+            if (g_vp_backing[mid].hi <= lo) first = mid + 1;
+            else end = mid;
+        }
+        r = first < g_vp_backing_n && g_vp_backing[first].lo < hi;
     }
     pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Normalize a range for byte-overlap checks. A split, unmapped or shadow
+// range has no single backing span the caller can safely compare.
+uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
+    if (!addr || !size || size > UINT64_MAX - addr) return 0;
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return addr;
+    uint64_t result = addr;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (addr >= base + v->len || addr + size <= base) continue;
+        result = 0;
+        if (addr < base || addr - base >= v->size || size > v->size - (addr - base)) break;
+        uint64_t off = addr - base, first = off & ~0xfffull;
+        const vpte *p = vpt_get(v, first);
+        if (!p || !p->phys || p->shadow) break;
+        uint64_t phys = (uint64_t)(uintptr_t)p->phys;
+        uint64_t page;
+        for (page = first + 0x1000; page < off + size; page += 0x1000) {
+            const vpte *q = vpt_get(v, page);
+            if (!q || q->shadow || (uint64_t)(uintptr_t)q->phys != phys + (page - first)) break;
+        }
+        if (page >= off + size) result = phys + (off - first);
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return result;
 }
 // Textures of a sparse pool, read through its page table (see the sparse pools above): whether a pool is one, a copy of a texture's bytes (unmapped pages read as 0; → bytes not mapped),
 // whether its content may have changed since an upload (a mapping in its range newer than gen, or a physical page behind it written after the dirty-page stamp), and the write
@@ -5097,6 +5170,30 @@ static int run_backing_hits(const uint8_t *p, uint64_t n, uint64_t arg) {
 int nvn_sparse_backing_hits(const void *pool, uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
     // The guest range covers shadow pages, which vpt_walk skips. The other pages may alias physical writes or writes through another virtual pool.
     return hits(a, n) || vpt_walk(pool, a, n, ~0ull, run_backing_hits, (uint64_t)(uintptr_t)&hits);
+}
+// A CPU read after a drain can compare its backing against the newer physical
+// writes. The caller rejects writes through virtual mappings, and a shadow
+// mapping retains the conservative wait.
+int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a < base) {
+            if (n <= base - a) continue;
+            found = 1; break;
+        }
+        if (a - base >= v->len) continue;
+        uint64_t lo = a - base;
+        size_t shadow = vshadow_first(v, lo);
+        found = n > v->len - lo || (shadow < v->nsh && v->sh[shadow].voff < lo + n) ||
+                vpt_walk_locked(v, a, n, ~0ull, run_backing_hits, (uint64_t)(uintptr_t)&hits);
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return found;
 }
 static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg) {
     nvn_buffer_range_fn note = *(nvn_buffer_range_fn *)(uintptr_t)arg;

@@ -924,6 +924,14 @@ Games read this count as a position in their own command memory and size their h
 - **Found on:** [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) (SDK 21.4.0): the sprite shader (`40adb3021c79b155`) computes texture × colour multiply + colour add and discards a fragment whose alpha is 0 (the `CBDUMP`: multiply 1, add 0); 245 pools by the first screens, each holding one texture at offset 0, 17 block-linear BC7 (flag `IMAGE`, no packaged layout) and 228 linear R8 (`IMAGE | LINEAR`).
 - **Check:** found by a census of every texture's pool flags, flags, format and whether its storage held data at creation (a temporary line under `DM_NVN_LOG`).
 
+### An image initialized from mapped virtual pages
+
+- **Symptom:** UI geometry draws, but its glyph atlas samples zero and the text disappears.
+- **Cause:** the game maps physical pages that already hold the pixels into a virtual pool. The ordinary Metal texture created for a shader-writable `IMAGE` starts empty because the first-use fill excluded virtual pool storage.
+- **Fix:** `tex_init_fill` reads mapped pages through `nvn_sparse_copy` for textures it initializes as ordinary Metal textures. The fill runs once, so later image writes still live in the Metal texture. Textures that Metal places directly on sparse storage use their existing mapping path.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md). Its 1152×1280 R8 atlas held 958,446 nonzero guest bytes at first use, while Metal readback held zeros. The title prompt and offline notice became legible with the fix.
+- **Check:** `t_sparse_copy` reads back a 128×128 writable RGBA8 image initialized from virtual pages.
+
 ### `COMPRESSIBLE` in a pool the CPU writes is only a hint
 
 - **Symptom:** a game draws its UI and text but every image is black; `packaged textures: first uploads 0` while `TextureInitialize` counts the textures the game created (SD GUNDAM G GENERATION CROSS RAYS: 74, of which the 10 BC3 ones hold data and none is uploaded). After the fill works, one overlay still comes up with its text over nothing: the panel's background is missing and the text of the next block sits on top of it.

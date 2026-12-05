@@ -1,0 +1,179 @@
+workflows:
+  nxnative-dropbox-build:
+    name: NxNative - Dropbox to IPA
+    instance_type: mac_mini_m2
+    max_build_duration: 120
+    environment:
+      xcode: 27.2
+      vars:
+        DROPBOX_FOLDER: /NxNative
+    scripts:
+      - name: Check Xcode and install build tools
+        script: |
+          set -euo pipefail
+          xcodebuild -version
+          brew install xcodegen zstd glslang unar python@3.13
+          PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
+          "$PYTHON" -m venv "$CM_BUILD_DIR/.venv"
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          python -m pip install --upgrade pip
+          python -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic dropbox "backports.zstd; python_version < '3.14'"
+          echo "$CM_BUILD_DIR/.venv/bin" >> "$CM_ENV"
+      - name: Download game, update, DLC and keys from Dropbox
+        script: |
+          set -euo pipefail
+          : "${GAME_URL:?Set GAME_URL in Codemagic environment variables}"
+          : "${KEYS_URL:?Set KEYS_URL in Codemagic environment variables}"
+          WORK="$CM_BUILD_DIR/nxnative-work"
+          GAME_DIR="$CM_BUILD_DIR/GameFiles"
+          mkdir -p "$WORK" "$GAME_DIR"
+          direct_url() {
+            local u="$1"
+            case "$u" in
+              *dropbox.com*|*dropboxusercontent.com*)
+                u="$(printf '%s' "$u" | sed -E 's/([?&])dl=[01]/\\1dl=1/')"
+                if [[ "$u" != *"dl=1"* ]]; then
+                  [[ "$u" == *\\?* ]] && u="$u&dl=1" || u="$u?dl=1"
+                fi
+                ;;
+            esac
+            printf '%s' "$u"
+          }
+          download_file() {
+            local url="$1" output="$2"
+            [[ -n "$url" ]] || { echo "Missing URL for $(basename "$output")"; exit 1; }
+            curl --location --fail --show-error --silent --retry 5 --retry-delay 10 "$(direct_url "$url")" --output "$output"
+            test -s "$output"
+            ls -lh "$output"
+          }
+          download_file "$GAME_URL" "$WORK/game.download"
+          download_file "$KEYS_URL" "$WORK/prod.keys"
+          [[ -z "${UPDATE_URL:-}" ]] || download_file "$UPDATE_URL" "$WORK/update.download"
+          [[ -z "${DLC_URL:-}" ]] || download_file "$DLC_URL" "$WORK/dlc.download"
+          chmod 600 "$WORK/prod.keys"
+          python - "$WORK" "$GAME_DIR" <<'PY'
+          import shutil, struct, subprocess, sys
+          from pathlib import Path
+          work, game_dir = map(Path, sys.argv[1:])
+          exts = {".nsp", ".xci", ".nsz", ".xcz"}
+          rar = (b"Rar!\\x1a\\x07\\x00", b"Rar!\\x1a\\x07\\x01\\x00")
+          def sniff(p):
+              with p.open("rb") as f:
+                  h = f.read(16)
+                  if h[:4] == b"PFS0":
+                      count, size = struct.unpack_from("<II", h, 4)
+                      entries, strings = f.read(count * 0x18), f.read(size)
+                      names = []
+                      for i in range(count):
+                          off = struct.unpack_from("<I", entries, i * 0x18 + 0x10)[0]
+                          end = strings.find(b"\\0", off)
+                          if end >= 0: names.append(strings[off:end].decode(errors="replace"))
+                      return ".nsz" if any(n.lower().endswith(".ncz") for n in names) else ".nsp"
+                  f.seek(0x100)
+                  return ".xci" if f.read(4) == b"HEAD" else None
+          for label in ("game", "update", "dlc"):
+              src = work / f"{label}.download"
+              if not src.exists(): continue
+              with src.open("rb") as f: sig = f.read(8)
+              if any(sig.startswith(x) for x in rar):
+                  out = work / f"unpacked-{label}"
+                  out.mkdir(exist_ok=True)
+                  subprocess.run(["unar", "-q", "-o", str(out), str(src)], check=True)
+                  src.unlink()
+                  files = sorted(p for p in out.rglob("*") if p.is_file() and p.suffix.lower() in exts)
+                  if not files: raise SystemExit(f"No NSP/XCI/NSZ/XCZ package in {label} archive")
+                  for p in files:
+                      target = game_dir / p.name
+                      if target.exists(): raise SystemExit(f"Duplicate package: {p.name}")
+                      shutil.move(str(p), target)
+                  shutil.rmtree(out, ignore_errors=True)
+              else:
+                  ext = sniff(src)
+                  if not ext: raise SystemExit(f"{label} is not a supported RAR or game package")
+                  shutil.move(str(src), game_dir / f"{label}{ext}")
+          if not any(p.is_file() and p.suffix.lower() in exts for p in game_dir.iterdir()):
+              raise SystemExit("No game package was prepared")
+          print("Prepared game packages:")
+          for p in game_dir.iterdir():
+              if p.is_file(): print(f"{p.name}: {p.stat().st_size:,} bytes")
+          PY
+      - name: Build unsigned IPA with separate RomFS
+        script: |
+          set -euo pipefail
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          xcodebuild -version
+          python scripts/build_ipa_from_nsp.py "$CM_BUILD_DIR/GameFiles" \
+            -k "$CM_BUILD_DIR/nxnative-work/prod.keys" \
+            -o "$CM_BUILD_DIR/NxNative.ipa" --romfs separate
+          test -s "$CM_BUILD_DIR/NxNative.ipa"
+          ls -lh "$CM_BUILD_DIR/NxNative.ipa"
+      - name: Collect separate RomFS and clean source files
+        script: |
+          set -euo pipefail
+          ROMFS="$(find "$CM_BUILD_DIR/GameFiles" -type f -name RomFS.img -print | sort -V | tail -n 1)"
+          test -n "$ROMFS" && test -s "$ROMFS"
+          mv "$ROMFS" "$CM_BUILD_DIR/RomFS.img"
+          test -s "$CM_BUILD_DIR/RomFS.img"
+          rm -rf "$CM_BUILD_DIR/GameFiles" "$CM_BUILD_DIR/nxnative-work"
+          ls -lh "$CM_BUILD_DIR/NxNative.ipa" "$CM_BUILD_DIR/RomFS.img"
+      - name: Upload IPA and RomFS to Dropbox
+        script: |
+          set -euo pipefail
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          if [[ -z "${DROPBOX_TOKEN:-}" && -z "${DROPBOX_REFRESH_TOKEN:-}" ]]; then
+            echo "Set DROPBOX_TOKEN or DROPBOX_REFRESH_TOKEN in Codemagic environment variables"
+            exit 1
+          fi
+          python - <<'PY'
+          import os, time
+          from pathlib import Path
+          import dropbox
+          from dropbox.files import CommitInfo, WriteMode, UploadSessionCursor
+          folder = os.environ.get("DROPBOX_FOLDER", "/NxNative").rstrip("/")
+          folder = folder if folder.startswith("/") else "/" + folder
+          folder += f"/codemagic-{os.environ.get('CM_BUILD_ID', 'build')}"
+          if os.environ.get("DROPBOX_REFRESH_TOKEN"):
+              dbx = dropbox.Dropbox(oauth2_refresh_token=os.environ["DROPBOX_REFRESH_TOKEN"],
+                  app_key=os.environ["DROPBOX_APP_KEY"], app_secret=os.environ["DROPBOX_APP_SECRET"], timeout=300)
+          else:
+              dbx = dropbox.Dropbox(os.environ["DROPBOX_TOKEN"], timeout=300)
+          dbx.users_get_current_account()
+          dbx.files_create_folder_v2(folder, autorename=True)
+          files = [Path(os.environ["CM_BUILD_DIR"]) / "NxNative.ipa",
+                   Path(os.environ["CM_BUILD_DIR"]) / "RomFS.img"]
+          def retry(fn, tries=6):
+              for i in range(tries):
+                  try: return fn()
+                  except Exception:
+                      if i == tries - 1: raise
+                      time.sleep(5 * (i + 1))
+          chunk_size = 64 * 1024 * 1024
+          for p in files:
+              if not p.is_file() or p.stat().st_size == 0: raise SystemExit(f"Missing output: {p}")
+              size = p.stat().st_size
+              remote = f"{folder}/{p.name}"
+              print(f"Uploading {p.name} ({size:,} bytes)", flush=True)
+              with p.open("rb") as f:
+                  if size <= 150 * 1024 * 1024:
+                      retry(lambda: dbx.files_upload(f.read(), remote, mode=WriteMode.overwrite, mute=True))
+                  else:
+                      first = f.read(chunk_size)
+                      started = retry(lambda: dbx.files_upload_session_start(first))
+                      cursor = UploadSessionCursor(session_id=started.session_id, offset=len(first))
+                      while cursor.offset + chunk_size < size:
+                          block = f.read(chunk_size)
+                          retry(lambda: dbx.files_upload_session_append_v2(block, cursor))
+                          cursor.offset += len(block)
+                      final = f.read()
+                      retry(lambda: dbx.files_upload_session_finish(final, cursor,
+                          CommitInfo(path=remote, mode=WriteMode.overwrite, mute=True)))
+              meta = dbx.files_get_metadata(remote)
+              if meta.size != size: raise SystemExit(f"Dropbox size mismatch: {remote}")
+              print(f"Verified {meta.path_display}: {meta.size:,} bytes", flush=True)
+          print("SUCCESS: IPA and RomFS uploaded and verified.")
+          PY
+    artifacts:
+      - $CM_BUILD_DIR/NxNative.ipa
+      - $CM_BUILD_DIR/RomFS.img
+      - $CM_BUILD_DIR/GameFiles/**/*_build/logs/**/*.log
+      - $CM_BUILD_DIR/GameFiles/**/*_survey/**/*

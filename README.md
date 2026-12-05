@@ -48,6 +48,8 @@ Community projects build on nxnative with tools to turn your games into apps for
 - [nxnative Easy](https://github.com/nalancer08/nxnative-easy) — Mac game library with guided builds, iPhone and iPad installation and signature renewal, and iCloud save sync.
 - [LumaNX](https://github.com/Xc1Ym/LumaNX) — Mac game builder with IPA export.
 - [GameCase](https://github.com/Tiaoge-tou/GameCase) — iOS game library based on LiveContainer.
+- [nxCompile](https://github.com/LowRezBandit/nxcompile) — Native Mac builder with batch builds, live logs, icon normalization, and `env.txt` editing.
+- [nxLaunch](https://github.com/LowRezBandit/nxlaunch) — Fullscreen TV-mode Mac launcher with controller navigation, custom themes, audio, and haptics.
 
 ## Requirements
 

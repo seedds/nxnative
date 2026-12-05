@@ -81,7 +81,7 @@ static struct {
     uint64_t wrs;        // GPU address of the resampler's weights this frame (storage buffer register 2 of 4f41ccf2)
     // DM_NDVE_ENGINE=check: the engine's network and resampler into images of their own beside the game's, compared texel by texel (ndve_compare)
     id<MTLTexture> shadow, shadow_rs, game_out, game_rs;   // the engine's network output and resampled picture; the game's, to compare once its dispatch has run
-    id<MTLBuffer> cnt;   // check, per picture: uint32 texels that differ, that differ by more than 1/255, their sum (1/256), the largest (1/1023)
+    id<MTLBuffer> cnt;   // check, per picture: uint32 texels that differ, that differ by more than 1/255, their sum (1/1024), the largest (1/1023)
     uint64_t chk_net, chk_rs;   // frames compared
     char dump[512];             // the Mac's DM_CTL "ndvedump <path>": at the network's next comparison, both images written raw (the path, and the path with ".game")
 } g_nd;
@@ -250,7 +250,7 @@ static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
     uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
     if (++*n % 300 == 0) {   // what the GPU has counted so far (this frame's comparison is still to run)
         uint32_t *c = (uint32_t *)g_nd.cnt.contents + 4 * slot;
-        MLOG("%sNDVE engine check, %s, %llu frames compared: of the last 300, %u texels of the engine's %lux%lu differ from the game's, %u by more than 1/255 (mean difference of those %u/256; the largest %u/1023)",
+        MLOG("%sNDVE engine check, %s, %llu frames compared: of the last 300, %u texels of the engine's %lux%lu differ from the game's, %u by more than 1/255 (mean difference of those %u/1024; the largest %u/1023)",
              c[1] ? "[RED] " : "", slot ? "resampler" : "network", (unsigned long long)*n, c[0], (unsigned long)a.width, (unsigned long)a.height, c[1], c[1] ? c[2] / c[1] : 0, c[3]);
         memset(c, 0, 16);
     }

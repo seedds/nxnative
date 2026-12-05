@@ -182,6 +182,16 @@ workflows:
           PY
           rm -rf "$CM_BUILD_DIR/GameFiles" "$CM_BUILD_DIR/nxnative-work"
           ls -lh "$CM_BUILD_DIR/NxNative.ipa" "$CM_BUILD_DIR/RomFS.img"
+      - name: Analyze IPA, RomFS and collected build diagnostics
+        script: |
+          set -euo pipefail
+          source "$CM_BUILD_DIR/.venv/bin/activate"
+          python scripts/post_build_analysis.py \
+            "$CM_BUILD_DIR/NxNative.ipa" \
+            "$CM_BUILD_DIR/RomFS.img" \
+            "$CM_BUILD_DIR/build-logs"
+          echo "=== Analysis report preview ==="
+          sed -n '1,220p' "$CM_BUILD_DIR/analysis-reports/analysis-report.md"
       - name: Upload IPA and RomFS to Dropbox
         script: |
           set -euo pipefail
@@ -205,8 +215,15 @@ workflows:
               dbx = dropbox.Dropbox(os.environ["DROPBOX_TOKEN"], timeout=300)
           dbx.users_get_current_account()
           dbx.files_create_folder_v2(folder, autorename=True)
-          files = [Path(os.environ["CM_BUILD_DIR"]) / "NxNative.ipa",
-                   Path(os.environ["CM_BUILD_DIR"]) / "RomFS.img"]
+          report_folder = folder + "/analysis-reports"
+          dbx.files_create_folder_v2(report_folder, autorename=True)
+          root = Path(os.environ["CM_BUILD_DIR"])
+          files = [
+              (root / "NxNative.ipa", folder),
+              (root / "RomFS.img", folder),
+              (root / "analysis-reports" / "analysis-report.md", report_folder),
+              (root / "analysis-reports" / "analysis-report.json", report_folder),
+          ]
           def retry(fn, tries=6):
               for i in range(tries):
                   try: return fn()
@@ -214,10 +231,10 @@ workflows:
                       if i == tries - 1: raise
                       time.sleep(5 * (i + 1))
           chunk_size = 64 * 1024 * 1024
-          for p in files:
+          for p, destination in files:
               if not p.is_file() or p.stat().st_size == 0: raise SystemExit(f"Missing output: {p}")
               size = p.stat().st_size
-              remote = f"{folder}/{p.name}"
+              remote = f"{destination}/{p.name}"
               print(f"Uploading {p.name} ({size:,} bytes)", flush=True)
               with p.open("rb") as f:
                   if size <= 150 * 1024 * 1024:

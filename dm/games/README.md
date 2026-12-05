@@ -221,6 +221,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [LEGO Harry Potter Collection](010052A00B5D2000/README.md) | `010052A00B5D2000` | 1.0.1 | 5.4.0 | Traveller's Tales / Double Eleven | NVN | — |
 | [LEGO MARVEL Super Heroes](01006F600FFC8000/README.md) | `01006F600FFC8000` | 1.0.1 | 9.3.1 | Traveller's Tales' engine, Havok | NVN | [60 fps target](01006F600FFC8000/README.md#frame-rate) |
 | [LEGO Star Wars: The Skywalker Saga](010042D00D900000/README.md) | `010042D00D900000` | 1.10.0 | 12.3.6 | Traveller's Tales' engine | NVN | [60 fps target](010042D00D900000/README.md#frame-rate) |
+| [LEGO Voyagers](01005B901F8EE000/README.md) | `01005B901F8EE000` | 1.1.0 (provisional Mac profile) | 18.3.2 | Unity 2022.3.52f1 IL2CPP, FMOD | NVN | — |
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
 | [Love Is All Around 2](0100D2C024D06000/README.md) | `0100D2C024D06000` | 1.16.0.223 (provisional Mac profile) | 19.3.14 | Unity 2022.3.62f1 IL2CPP, FMOD | NVN | — |
 | [Luigi's Mansion 3](0100DCA0064A6000/README.md) | `0100DCA0064A6000` | 1.4.0 | 7.3.2 | Next Level Games' engine | NVN | [60 fps target](0100DCA0064A6000/README.md#frame-rate) |

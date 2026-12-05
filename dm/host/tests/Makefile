@@ -105,6 +105,8 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_front_role
 	$(B)/t_front_input
 	$(B)/t_input_map
+	$(B)/t_mouse_stick
+	$(B)/t_controls_card_mac
 	$(B)/t_front_present
 	$(B)/t_front_hdr
 	TMPDIR="$(abspath $(B))" $(B)/t_cheats $(QUIET)
@@ -442,6 +444,11 @@ $(B)/t_front_input: t_front_input.c ../front_mac_input.h | $(B)
 run: $(B)/t_input_map
 $(B)/t_input_map: t_input_map.c ../input_map.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_input_map.c
+run: $(B)/t_mouse_stick $(B)/t_controls_card_mac
+$(B)/t_controls_card_mac: t_controls_card_mac.m ../controls_card_mac.h ../input_map.h ../mouse_stick.h ../home_quit_mac.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -I.. -o $@ t_controls_card_mac.m -framework Cocoa -framework Carbon -framework QuartzCore
+$(B)/t_mouse_stick: t_mouse_stick.c ../mouse_stick.h ../input_map.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -I.. -o $@ t_mouse_stick.c
 # Mac presentation layer opacity policy (mirrored fullscreen workaround, issue #1821).
 run: $(B)/t_front_present
 $(B)/t_front_present: t_front_present.c ../front_mac_present.h | $(B)

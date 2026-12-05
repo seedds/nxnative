@@ -328,6 +328,29 @@ public final class AppState {
         buildHistory.load(titleID: game.titleID)
     }
 
+    /// The game's build folder, when the GUI built it and it is there to delete.
+    public func cleanableBuildFolder(for game: GameBundle) -> URL? {
+        buildHistory.cleanableBuildFolder(titleID: game.titleID)
+    }
+
+    /// What the last Clean Build Folder did, for an alert.
+    public var cleanMessage: String?
+
+    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use).
+    public func cleanBuildFolder(titleID: String, name: String) {
+        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { return }
+        Task.detached(priority: .utility) { [weak self] in
+            let message: String
+            do {
+                try BuildFolderCleaner.delete(folder)
+                message = "\(name): build folder cleared."
+            } catch {
+                message = "Could not delete \(folder.path): \(error.localizedDescription)"
+            }
+            await MainActor.run { self?.cleanMessage = message }
+        }
+    }
+
     public func cancelBuild() {
         guard isBuilding else { return }
         appendBuildLog("Cancelling build (sending SIGTERM)…", isError: false, isStderr: false)
@@ -397,6 +420,12 @@ public final class AppState {
             buildFraction = 1.0
             if let tid = buildDetectedGame?.titleID, let config = configToRemember {
                 buildHistory.save(config, titleID: tid)
+                if let folder = buildDetectedGame?.buildPath {
+                    buildHistory.saveBuildFolder(folder, titleID: tid)
+                }
+                if config.cleanAfterBuild {
+                    cleanBuildFolder(titleID: tid, name: buildDetectedGame?.name ?? tid)
+                }
             }
             if let outPath = buildDetectedGame?.outPath {
                 let outURL = URL(fileURLWithPath: outPath)

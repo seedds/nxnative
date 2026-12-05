@@ -10,6 +10,7 @@ struct ContentView: View {
     @State private var showMoreBuildOptions = false
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
+    @State private var gameToClean: GameBundle?
 
     private var filteredGames: [GameBundle] {
         guard !searchText.isEmpty else { return state.games }
@@ -83,6 +84,25 @@ struct ContentView: View {
             Button("OK") { state.launchErrorMessage = nil }
         } message: {
             Text(state.launchErrorMessage ?? "")
+        }
+        .alert("Clean Build Folder", isPresented: Binding(
+            get: { state.cleanMessage != nil },
+            set: { if !$0 { state.cleanMessage = nil } }
+        )) {
+            Button("OK") { state.cleanMessage = nil }
+        } message: {
+            Text(state.cleanMessage ?? "")
+        }
+        .confirmationDialog("Delete the build folder of \(gameToClean?.name ?? "")?", isPresented: Binding(
+            get: { gameToClean != nil },
+            set: { if !$0 { gameToClean = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete Build Folder", role: .destructive) {
+                if let game = gameToClean { state.cleanBuildFolder(titleID: game.titleID, name: game.name) }
+                gameToClean = nil
+            }
+        } message: {
+            Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
         }
     }
 
@@ -433,6 +453,8 @@ struct ContentView: View {
                 Toggle("Prebake pipelines", isOn: $state.buildConfig.prebakePipelines)
                 Toggle("Motion", isOn: $state.buildConfig.enableMotion)
                 Toggle("Allow other Metal", isOn: $state.buildConfig.allowOtherMetal)
+                Toggle("Delete build folder after build", isOn: $state.buildConfig.cleanAfterBuild)
+                    .help("After a build that succeeded, delete the game's <title ID>_build folder. The app keeps working; the next build makes the folder again, from extraction on.")
             }
             .font(.caption)
         }
@@ -577,10 +599,12 @@ struct ContentView: View {
                             game: game,
                             isRunning: state.runningGameIDs.contains(game.id),
                             freshness: state.freshness[game.id],
+                            canClean: !state.isBuilding && state.cleanableBuildFolder(for: game) != nil,
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
-                            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) }
+                            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
+                            onClean: { gameToClean = game }
                         )
                     }
                 }
@@ -702,10 +726,12 @@ private struct SimpleGameCard: View {
     let game: GameBundle
     let isRunning: Bool
     let freshness: AppFreshness?
+    let canClean: Bool
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
     let onReveal: () -> Void
+    let onClean: () -> Void
     @State private var isHovering = false
 
     var body: some View {
@@ -791,6 +817,8 @@ private struct SimpleGameCard: View {
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button("Reveal .app in Finder", action: onReveal)
+            Button("Clean Build Folder…", action: onClean)
+                .disabled(!canClean)
             if let freshness {
                 Divider()
                 Text(freshness.summary)

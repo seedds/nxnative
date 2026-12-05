@@ -69,6 +69,8 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var allowOtherMetal: Bool = false
     public var allowShaderRegressions: Bool = false
     public var surveyOnly: Bool = false
+    /// GUI only (no script option): delete the game's build folder after a build that succeeded.
+    public var cleanAfterBuild: Bool = false
 
     public init() {}
 

@@ -68,6 +68,8 @@ public enum BuildEvent: Sendable, Equatable {
         public let bundleID: String
         public let outPath: String?
         public let iconPath: String?
+        /// The game's build folder (`build`), which may be deleted for space: the next build makes it again.
+        public let buildPath: String?
     }
 
     public struct SayInfo: Sendable, Equatable {
@@ -147,7 +149,8 @@ public enum BuildEvent: Sendable, Equatable {
                 version: obj["version"] as? String ?? "",
                 bundleID: obj["bundle_id"] as? String ?? "",
                 outPath: obj["out"] as? String,
-                iconPath: obj["icon"] as? String
+                iconPath: obj["icon"] as? String,
+                buildPath: obj["build"] as? String
             ))
         case "say":
             return .say(SayInfo(

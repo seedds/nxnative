@@ -174,30 +174,34 @@ static void alias_index(const alias_key *k, int add) {
         }
     }
 }
-static nvn_hmap g_alias_seen = {.klen = sizeof(alias_key)};         // key → the submission of its last lookup or creation (own_hook_submission; alias_take_over spares entries looked up lately)
-static nvn_hmap g_alias_seen_frame = {.klen = sizeof(alias_key)};   // key → frame + 1 of its last lookup or creation (own_hook_frame; +1 so frame 0 is non-NULL)
+static nvn_hmap g_alias_seen = {.klen = sizeof(alias_key)};   // key → packed (frame, sub) of its last lookup or creation (alias_seen_pack; alias_take_over spares entries looked up lately)
+_Static_assert(sizeof(uintptr_t) >= 8, "g_alias_seen packs (frame, sub) into a 64-bit value");
+static inline void *alias_seen_pack(uint64_t frame, uint64_t sub) {
+    return (void *)(uintptr_t)((1ull << 63) | ((frame & 0x7fffffffull) << 32) | (sub & 0xffffffffull));
+}
+static inline uint32_t alias_seen_sub(uintptr_t v) { return (uint32_t)v; }
+static inline uint32_t alias_seen_frame(uintptr_t v) { return (uint32_t)((v >> 32) & 0x7fffffffull); }
 static CFMutableSetRef g_alias_set;                           // the textures in the sharing table (non-owning; "is this shared")
 static uint64_t g_alias_evicted, g_alias_taken, g_alias_pool_entries, g_alias_looks;   // shared textures evicted on pool Finalize / when another texture took over their storage, serial entries that went with their pool, and entries takeovers looked at, in total (the memory report)
 int own_shared_locked(id o) { return g_alias_set && o && CFSetContainsValue(g_alias_set, (__bridge const void *)o); }
 int own_keeps_locked(id o) { return tex_object_pinned(o) || own_shared_locked(o); }
 static void obj_drop(id o) { own_hook_drop(o, own_keeps_locked(o)); }   // caller holds g_smu
 static void alias_seen(const alias_key *k, uint64_t frame, uint64_t sub) {
-    nvn_hm_put(&g_alias_seen, k, (void *)(uintptr_t)sub);
-    nvn_hm_put(&g_alias_seen_frame, k, (void *)(uintptr_t)(frame + 1));
+    nvn_hm_put(&g_alias_seen, k, alias_seen_pack(frame, sub));
 }
 static int alias_recent_locked(const alias_key *k, uint64_t frame, uint64_t sub) {
-    uint64_t ss = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, k);
-    if (!ss) return 0;
-    uint64_t sf1 = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen_frame, k);
-    if (!sf1) return sub - ss < ALIAS_IDLE_SUBS;
-    return frame - (sf1 - 1) < ALIAS_IDLE && sub - ss < ALIAS_IDLE_SUBS;
+    uintptr_t packed = (uintptr_t)nvn_hm_get(&g_alias_seen, k);
+    if (!packed) return 0;
+    uint32_t df = ((uint32_t)frame - alias_seen_frame(packed)) & 0x7fffffffu;
+    uint32_t ds = (uint32_t)sub - alias_seen_sub(packed);
+    return df < ALIAS_IDLE && ds < ALIAS_IDLE_SUBS;
 }
-// The sharing table's two writers: an entry goes in and out with its cells (alias_index), its place in g_alias_set and its last lookup (g_alias_seen / g_alias_seen_frame), so none of them can be left out.
+// The sharing table's two writers: an entry goes in and out with its cells (alias_index), its place in g_alias_set and its last lookup (g_alias_seen), so none of them can be left out.
 // A removed texture is retired (deferred release, own_hook_drop). Caller holds g_smu
 static int alias_del(const alias_key *k) {
     void *old = nvn_hm_del(&g_alias, k);
     if (!old) return 0;
-    alias_index(k, 0); nvn_hm_del(&g_alias_seen, k); nvn_hm_del(&g_alias_seen_frame, k);
+    alias_index(k, 0); nvn_hm_del(&g_alias_seen, k);
     id o = CFBridgingRelease(old);
     if (g_alias_set) CFSetRemoveValue(g_alias_set, (__bridge const void *)o);
     gone_note((__bridge const void *)o);
@@ -764,8 +768,11 @@ own_alias_unheld own_alias_unheld_locked(void) {
         if (!v || entry_holds(v) || tex_object_pinned(o)) continue;
         s.entries++;
         alias_key k; memcpy(&k, g_alias.keys + (size_t)i * g_alias.klen, sizeof k);
-        uint64_t seen = (uint64_t)(uintptr_t)nvn_hm_get(&g_alias_seen, &k);
-        if (seen && now > seen && now - seen > s.oldest_idle) s.oldest_idle = now - seen;
+        uintptr_t packed = (uintptr_t)nvn_hm_get(&g_alias_seen, &k);
+        if (packed) {
+            uint32_t idle = (uint32_t)now - alias_seen_sub(packed);
+            if (idle < 0x80000000u && idle > s.oldest_idle) s.oldest_idle = idle;
+        }
         if (CFSetContainsValue(sized, v) || ![o respondsToSelector:@selector(allocatedSize)]) continue;
         CFSetAddValue(sized, v);
         uint64_t b = ((id<MTLResource>)o).allocatedSize; s.bytes += b;
@@ -892,9 +899,6 @@ int own_check_locked(char *why, size_t n) {
     if (ok && nset != CFSetGetCount(vals)) { snprintf(why, n, "%ld textures in the set of shared textures, %ld in the table", (long)nset, (long)CFSetGetCount(vals)); ok = 0; }
     for (uint32_t i = 0; ok && i < g_alias_seen.cap; i++)
         if (g_alias_seen.vals[i] && !nvn_hm_get(&g_alias, g_alias_seen.keys + (size_t)i * g_alias_seen.klen)) { snprintf(why, n, "a last lookup kept for a key with no shared entry"); ok = 0; }
-    for (uint32_t i = 0; ok && i < g_alias_seen_frame.cap; i++)
-        if (g_alias_seen_frame.vals[i] && !nvn_hm_get(&g_alias, g_alias_seen_frame.keys + (size_t)i * g_alias_seen_frame.klen)) { snprintf(why, n, "a last lookup frame kept for a key with no shared entry"); ok = 0; }
-    if (ok && g_alias_seen.n != g_alias_seen_frame.n) { snprintf(why, n, "%u last-lookup submissions for %u last-lookup frames", g_alias_seen.n, g_alias_seen_frame.n); ok = 0; }
     CFRelease(vals);
     // A retired object waits only while an entry holds it: the last count going hands it back (retire_resume)
     for (uint32_t i = 0; ok && i < g_retire_wait.cap; i++)

@@ -10,8 +10,7 @@
 // kept as a case); own_view_put publishes only while the parent is shared, and own_view_drop_stale takes a stale view's live or ghost entry (with its place in the list) only while it still
 // names the view, in each order of finalize, publish, the parent leaving and resolution.
 // The sharing table (own_alias_*): a lookup publishes in its own hold, a registration takes the storage over, goes in and publishes in one hold (and a second registration under the
-// key takes the first), the takeover spares entries a live entry or pin holds or a lookup found within ALIAS_IDLE submissions and takes the rest (a ghost entry keeps its texture
-// resolving), a pool drop takes that pool's entries, an upgrade renames the sharing table with the serial tables and publishes the asking serial's view in the same hold; a pool drop
+// key takes the first), the takeover spares entries a live entry or pin holds or a lookup found within ALIAS_IDLE frames (and ALIAS_IDLE_SUBS submissions) and takes the rest (dropping finalized ghost entries naming them), a pool drop takes that pool's entries, an upgrade renames the sharing table with the serial tables and publishes the asking serial's view in the same hold; a pool drop
 // or an upgrade between a twin's lookup and its publication refuses it; own_check_locked also checks the sharing table's index, set and last lookups
 #import <Metal/Metal.h>
 #include "../nvn/nvn_owner.h"

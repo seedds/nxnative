@@ -96,6 +96,14 @@ To enroll a cut for any game's own module:
 - **Check:** `dm/tools/tests/test_exefs_patch.py` tests IPS/IPS32/pchtxt parsing, fail-closed validation, `code_words`, end-to-end `patch_nso.py` rewriting (mod `x18` rewritten, inline data preserved, `.data` writes and `adrp` shifted by `mod_layout`), and `build_ipa_from_nsp.py` option/fingerprint wiring.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md#found-on-this-game) (PR #3158, issue #2294).
 
+### A hand-emitted stub that calls must save x30, not only its argument registers
+
+- **Symptom:** the game freezes on its first frame after a site is hit, the picture stops while audio continues, and the crash report has `pc == lr` with a fault address equal to `sp` inside a mapped stack region. Under lldb `sp` rises 16 bytes per iteration and the faulting instruction is a `ret` branching to itself.
+- **Cause:** a stub emitted by hand saved the argument register it had to preserve with `str x0,[sp,#-16]!` and restored it with `ldr x0,[sp],#16` before its `ret`. The `bl` in between overwrites `x30` with its own return address, so the trailing `ret` returns to the instruction right after that `bl` — the restore — and the stub loops. Each pass pops 16 bytes without a matching push, so `sp` climbs until it reaches an unmapped page, and the store there faults. A stub that ends in a tail `b` instead of `bl` + `ret` has no such contract and needs nothing saved.
+- **Fix:** save and restore `x30` with the argument register in one pair: `stp x0,x30,[sp,#-16]!` … `ldp x0,x30,[sp],#16`, which keeps the frame at 16 bytes and leaves early returns that skip the `bl` unchanged. Any hand-emitted stub that calls and then returns must treat `x30` as live across the call; only a leaf stub may omit it.
+- **Found on:** [Animal Crossing: New Horizons](../../dm/games/01006F8002326000/README.md#adaptive-view-consistency-current), 3.0.3 `main+0x265140` (`nn::ui2d::DrawInfo::SetProjectionMtx`), the chained stub that runs the y-row division and then calls the adapter's `_dm_view_ui_projection`. The same site on the branch without the adapter chain is a bare `ret` and was never affected.
+- **Check:** disassemble the emitted stub for the `stp` / `ldp` pair around the `bl`; a rewrite of the same `main` from its original NSO is byte-identical to the one validated on the device.
+
 ## Thread registers
 
 ### System register accesses through x18

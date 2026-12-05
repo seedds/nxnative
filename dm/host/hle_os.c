@@ -5,6 +5,10 @@
 #include <mach/mach_time.h>
 #include <stdatomic.h>
 
+// loader.c defines the frame step page and the shape watch; a test that links this file alone has neither
+__attribute__((weak)) uint8_t *dm_fps_state;
+__attribute__((weak)) int dm_screen_shape_watch_tick(void) { return 0; }
+
 // ---------- Side table ----------
 // Guest object -> host state, linear probing with backward-shift deletion: no deleted markers, so every key sits once in the run of
 // occupied slots from its home slot, and an empty slot ends every search (t_objmap). Keys are guest pointers, never NULL.
@@ -78,8 +82,22 @@ __attribute__((weak)) void dm_cheats_present(void) {}   // strong definition in 
 int dm_detclock_enabled(void) { return detclock_cfg() && atomic_load(&g_gdet_on); }
 void dm_guest_frame_tick(void) {
     crash_watch_frame();
+#if DM_GAME_SCREEN_UNION
+    uint64_t f = atomic_fetch_add(&g_guest_frame, 1) + 1;
+#else
     atomic_fetch_add(&g_guest_frame, 1);
+#endif
     dm_cheats_present();   // apply enabled cheats once per presented guest frame across NVN, Vulkan, and OpenGL
+#if DM_GAME_SCREEN_UNION
+    // The frame stamps of a profile's adaptive-view adapter (Animal Crossing's view.s): the adapter keeps +0xa8 as this present
+    // counter and writes a stamp into +0xb0 / +0xb8 where the game draws the keyboard or a touch panel, so "the keyboard was
+    // rendered within the last two presents" is a subtraction. The slot is past every field the frame step stubs read (+0x9c and
+    // below). Only the profile with that adapter pays the store; another profile's state page ends at +0x9c.
+    if (dm_fps_state) __atomic_store_n((uint64_t *)(dm_fps_state + 0xa8), f, __ATOMIC_RELAXED);
+#endif
+#if DM_GAME_SCREEN_ASPECT
+    dm_screen_shape_watch_tick();
+#endif
     if (!detclock_cfg()) return;
     if (!atomic_load(&g_gdet_on)) {
         atomic_store(&g_gdet, wall_guest_ns()); atomic_store(&g_gdet_on, 1);

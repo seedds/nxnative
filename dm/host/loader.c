@@ -591,6 +591,8 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+// The page's fields end at +0x278 (the keyboard/language stamps), a runtime shape change's request block at +0x23c, so the whole page must be inside
+// the module. patch_nso.py reserves at least 0x280 for it: the gap from FS_STATE_OFF to PATCH_OFF, or 0x4000 behind a front patch area (FAR).
 static void install_fps_state(module_t *m) {
     size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
@@ -599,6 +601,174 @@ static void install_fps_state(module_t *m) {
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
+}
+// ---- Screen shape (DM_SCREEN_ASPECT; the profile's screen-shape stubs) ----
+// The range is main's (1.3 to 1.77, a screen taller than 16:9) plus one device's two shapes: a 19.5:9 phone, standing up (its upper half, 0.92:
+// 0.920 to 0.924 by screen resolution) and lying down (2.17: 2.164 to 2.174). Only the profile whose stubs read the window that holds every shape
+// (Animal Crossing's patches.py) follows them; every other shape is outside the range and keeps 16:9.
+#define DM_SCREEN_ASPECT_MIN 1.3f
+#define DM_SCREEN_ASPECT_MAX 1.77f
+#define DM_SCREEN_PORTRAIT_MIN 0.91f
+#define DM_SCREEN_PORTRAIT_MAX 0.93f
+#define DM_SCREEN_LANDSCAPE_MIN 2.15f
+#define DM_SCREEN_LANDSCAPE_MAX 2.19f
+#define DM_SCREEN_ASPECT_RANGE (DM_GAME_SCREEN_UNION ? "1.3 to 1.77, or a 19.5:9 phone's 0.91 to 0.93 standing and 2.15 to 2.19 lying down" : "1.3 to 1.77")
+static int shape_in_range(float a) {
+    if (a >= DM_SCREEN_ASPECT_MIN && a < DM_SCREEN_ASPECT_MAX) return 1;   // main's range
+    if (!DM_GAME_SCREEN_UNION) return 0;   // the phone's shapes need the profile whose stubs read the output's width (its union window)
+    return (a >= DM_SCREEN_PORTRAIT_MIN && a < DM_SCREEN_PORTRAIT_MAX) || (a >= DM_SCREEN_LANDSCAPE_MIN && a < DM_SCREEN_LANDSCAPE_MAX);
+}
+// The output a shape asks for. Main's shapes keep the game's 1920-wide values at their width and take the height that gives the ratio, a multiple of 48 so the
+// 2/3 layout space (1280 wide) stays whole. A profile whose stubs read the union window also follows a 19.5:9 phone: its height is a multiple of 8 and, below
+// 16:9, its width narrows when the height would pass the game's layout tables (2048): 0.92 asks for 2088 and gets 1880x2040
+static void shape_output(float a, uint32_t *w, uint32_t *h) {
+#if DM_GAME_SCREEN_UNION
+    uint32_t ow = 1920, oh = (uint32_t)(1920.0f / a / 8.0f + 0.5f) * 8;
+    if (oh > 2048) {
+        ow = (uint32_t)(2048.0f * a / 8.0f) * 8; oh = (uint32_t)((float)ow / a / 8.0f + 0.5f) * 8;
+        LOG("%s: screen shape %.3f: output %ux%u (the game's layout tables stop at a display height of 2048)", g_fps_mod, a, ow, oh);
+    }
+    *w = ow; *h = oh;
+#else
+    *w = 1920; *h = (uint32_t)(1920.0f / a / 48.0f + 0.5f) * 48;
+#endif
+}
+// The picture's output, capped to the front end's view pixels (DM_SCREEN_ASPECT_PX, dm_screen_shape_px): the 1920-wide shape is a coordinate space,
+// not a resolution, and a standing phone's 1880x2040 picture was drawn into a 1206x1311 view -- 2.4 times the pixels, which the GPU paid for and which
+// made a turn's frames 2.2 times heavier than the lying-down ones (the frame rate and the stutter while turning). The cap keeps the shape's ratio, on
+// the game's 8-pixel multiple. 0: none (the Mac, and a front end that has not measured its view yet)
+static uint32_t g_cap_w, g_cap_h;
+static int g_fps_applied;   // dm_fps_state_apply has run: the boot shape is in the page, so a shape call before it is that same boot shape
+static uint32_t g_shape_last_issued;   // the request sequence this host last wrote (+0x200); the watch compares it with the game's copy (+0x21c)
+static int g_shape_stall, g_shape_stall_said;
+static void shape_output_capped(float a, uint32_t *w, uint32_t *h) {
+    shape_output(a, w, h);
+    if (g_cap_w && *w > g_cap_w) { *w = g_cap_w / 8 * 8; *h = (uint32_t)(*w / a / 8.0f + 0.5f) * 8; }
+    if (g_cap_h && *h > g_cap_h) { *h = g_cap_h / 8 * 8; *w = (uint32_t)(*h * a / 8.0f + 0.5f) * 8; }
+}
+// The framebuffer holding every shape at once (DM_SCREEN_ASPECT_UNION, the iOS front end's Match screen): the game builds its window textures once,
+// at start, from the display size the platform config hands it (bits 0, 2 and 4 of the sites), and never rebuilds them while it runs -- a console mode
+// change only moves the picture's crop. A phone that turns asks for another shape than the one it started with, so the window is made large enough for
+// the whole accepted range (the widest and tallest output it can ask for), and the picture is the rectangle of it the state page names. 0: no union
+static uint32_t g_union_w, g_union_h;
+// Writes one shape into the state page (the stubs read it every frame: the size table's entry at +0x48 / +0x64, the layout at +0x4c, the scene's
+// projection at +0x58 and the HUD's edge parameters at +0x80) and tells the present where the picture is: the rectangle at the framebuffer's origin
+// under the union, the whole texture otherwise. A shape of 0 leaves the page zeroed (16:9: every stub runs the original instructions)
+// pending: a change while the game runs (dm_screen_shape): its fields go to the request record at +0x200 instead of the live ones, and the stub that
+// reads the state page first in each frame (patches.py, main+0x1527f00) copies them there, so no frame mixes two shapes. A change landing between the
+// reads of a frame cleared an old-width strip of a new-size target at a turn (1880x880 of 1920x880), and the present cut the new rectangle from the
+// frame rendered at the old one; the live fields, and so the present's rectangle (screen_picture, hle_nvn.c), follow at the game's next frame
+// Publishes a request record: the sequence is odd while its fields are written and even once they are complete (the release orders the fields before
+// the even sequence). The game's frame-first copy reads the sequence, copies the fields, reads it again, and applies the copy only when both reads
+// agree and are even (patches.py's _shape_commit), so a request in flight is never half-applied.
+static void shape_publish(const uint32_t fields[6]) {
+    uint32_t seq = g_shape_last_issued + 2;   // even: the published record's sequence
+    uint32_t odd = seq - 1;
+    memcpy(dm_fps_state + 0x200, &odd, 4);    // the host is writing: a reader keeps the live shape
+    memcpy(dm_fps_state + 0x204, fields, 6 * 4);
+    __atomic_thread_fence(__ATOMIC_RELEASE);
+    memcpy(dm_fps_state + 0x200, &seq, 4);
+    g_shape_last_issued = seq;
+}
+static void shape_apply(float a, int pending) {
+    extern void mtl_present_screen(uint32_t w, uint32_t h), mtl_present_picture(uint32_t w, uint32_t h);
+    if (!pending) {   // boot: the live fields are the shape; the request record starts empty, so the first frame copies nothing
+        memset(dm_fps_state + 0x200, 0, 0x20);
+        g_shape_last_issued = 0; g_shape_stall = 0; g_shape_stall_said = 0;
+    }
+    uint32_t ow, oh; shape_output_capped(a, &ow, &oh);
+#if DM_GAME_SCREEN_UNION
+    uint32_t lh = (uint32_t)((float)oh * 1280.0f / (float)ow + 0.5f); float lf = (float)lh;   // 1280 wide, the picture's own height
+#else
+    uint32_t lh = oh * 2 / 3; float lf = (float)lh;   // main's layout space: 2/3 of the output, whole for a multiple of 48
+#endif
+    // The field of view: views of the screen's ratio (the scene, the HUD's camera) keep 16:9's sides and show more above and below (patches.py's sead::PerspectiveProjection stubs)
+    // k is the vertical angle's factor. A taller screen (r < 16:9) widens it so the sides stay 16:9's. A wider screen (r > 16:9, a 19.5:9 phone in landscape) must not
+    // narrow it: the vertical angle stays, the projection's aspect takes r, and the scene shows more at the sides. Without the floor a wider screen narrowed the angle
+    // and cropped the top and bottom instead.
+    float r = (float)ow / (float)oh, k = (16.0f / 9.0f) / r, tol = 0.01f;
+    if (k < 1.0f) k = 1.0f;   // a wider screen keeps the vertical angle (see above); never narrows it
+    if (pending) {
+        // The single request record: width, height, the layout's height (integer and float), the picture's ratio, the field of view's factor
+        // (+0x204..+0x218); the game's frame-first copy marks +0x21c applied.
+        uint32_t req[6]; memcpy(req + 0, &ow, 4); memcpy(req + 1, &oh, 4); memcpy(req + 2, &lh, 4);
+        memcpy(req + 3, &lf, 4); memcpy(req + 4, &r, 4); memcpy(req + 5, &k, 4);
+        shape_publish(req);
+    } else {
+        memcpy(dm_fps_state + 0x48, &oh, 4); memcpy(dm_fps_state + 0x4c, &lh, 4); memcpy(dm_fps_state + 0x50, &lf, 4);
+        memcpy(dm_fps_state + 0x64, &ow, 4);   // the output's width, for the size stubs that scale the game's own 1920-wide values
+        memcpy(dm_fps_state + 0x58, &r, 4); memcpy(dm_fps_state + 0x5c, &k, 4);
+        if (g_union_w) mtl_present_picture(ow, oh); else mtl_present_screen(ow, oh);   // the picture's shape and rectangle for the present (nvn_mtl.m)
+    }
+    const char *fo = getenv("DM_SCREEN_FOV"); if (fo && !strcmp(fo, "off")) tol = -1.0f;   // trials: the scene keeps the game's vertical angle (no view matches); the HUD camera still widens
+    memcpy(dm_fps_state + 0x60, &tol, 4);
+    float wide = 16.0f / 9.0f, wtol = 0.001f, far = 10000.0f;   // the HUD camera's projection: 16:9, near 1, far 10000 (+0x74 / +0x78 / +0x7c)
+    memcpy(dm_fps_state + 0x74, &wide, 4); memcpy(dm_fps_state + 0x78, &wtol, 4); memcpy(dm_fps_state + 0x7c, &far, 4);
+    // The HUD at the taller edges (patches.py duo_anchor.c, +0x80..+0x98): the shift (half the layout height over 360), the stretch of full-screen panes, the edge rule's
+    // distance, the listed corner widgets' distance, a full-screen pane's width and height in the 1280x720 space, and the tallest one still stretched (a menu's
+    // background is about 720 tall, the weapon wheel's gradient 1280; the map's tiles are left alone anyway)
+    // DM_SCREEN_HUD=<edge>,<listed>,<full-screen width>,<full-screen height>[,<tallest>] overrides them for trials
+    float anc[7] = {(float)lh / 2 - 360.0f, (float)lh / 720.0f, 280.0f, 100.0f, 1270.0f, 710.0f, 1300.0f};
+#if DM_GAME_SCREEN_UNION
+    // A wider screen (oh < 1080, a 19.5:9 phone in landscape) has no room above or below: the vertical shift and the vertical stretch fall back to "do nothing"
+    // (0 and 1), so the HUD keeps its 16:9 rows and the layouts' y row is not scaled. The scene's extra width comes from the projection's aspect, not from these.
+    if (anc[0] < 0) anc[0] = 0;
+    if (anc[1] < 1.0f) anc[1] = 1.0f;
+    // A picture narrower than 16:9 keeps its layouts at 16:9 centred (view.s Lscreen_projection), so its edge
+    // widgets already lie inside the picture: moving them out as well puts them past it (seen on an iPhone
+    // standing up). A wider picture keeps the move.
+    if (r < 16.0f / 9.0f) anc[0] = 0.0f;
+#endif
+    const char *hv = getenv("DM_SCREEN_HUD");
+    if (hv && sscanf(hv, "%f,%f,%f,%f,%f", &anc[2], &anc[3], &anc[4], &anc[5], &anc[6]) < 4) LOG("[RED] DM_SCREEN_HUD=%s: <edge>,<listed>,<full width>,<full height>[,<tallest>]; keeping the rest", hv);
+    memcpy(dm_fps_state + 0x80, anc, sizeof anc);
+    LOG("%s: screen shape: HUD moves out by %.0f (edge %.0f, listed widgets %.0f), panes %.0fx%.0f or larger stretched %.3f", g_fps_mod, anc[0], anc[2], anc[3], anc[4], anc[5], anc[1]);
+    LOG("%s: screen shape %.4f %s: output %ux%u, layout 1280x%u, window %ux%u, cap %ux%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)",
+        g_fps_mod, a, pending ? "requested (the game's next frame applies it)" : "applied", ow, oh, lh, g_union_w, g_union_h, g_cap_w, g_cap_h);
+}
+// The picture's area changed shape while the game runs (the iOS front end, as the phone turns): the stubs read the state page every frame, so the
+// game's crop, the views' proportions and the HUD follow it. Needs the union framebuffer (DM_SCREEN_ASPECT_UNION): a window texture made for one
+// shape cannot hold another. a outside the profile's range: 16:9, the original instructions
+void dm_screen_shape(float a) {
+    if (!dm_fps_state) return;
+    if (!g_union_w) {
+        if (!g_fps_applied) return;   // the front end's first layout, before the host applies the boot shape (dm_fps_state_apply): that apply carries this shape and its pixels
+        static int once; if (!once++) LOG("[RED] %s: the picture's shape changed while the game runs, but its window holds one shape (no DM_SCREEN_ASPECT_UNION): keeping it", g_fps_mod); return;
+    }
+    if (!shape_in_range(a)) {   // 16:9: every field zeroed, as a game started without a shape has them
+        static const size_t off[] = {0x60, 0x74, 0x78, 0x7c};   // the constants outside the frame stub's copy: the tolerance and the HUD camera's
+        uint32_t z = 0;
+        for (unsigned i = 0; i < sizeof off / sizeof *off; i++) memcpy(dm_fps_state + off[i], &z, 4);
+        memset(dm_fps_state + 0x80, 0, 0x1c);   // the HUD's edge parameters (+0x80..+0x9c)
+        uint32_t zero6[6] = {0};
+        shape_publish(zero6);   // the frame copies the empty shape into the live fields at its next read
+        LOG("%s: screen shape 16:9 (the picture's area is outside %s)", g_fps_mod, DM_SCREEN_ASPECT_RANGE); return;
+    }
+    shape_apply(a, 1);
+}
+// The same, with the view's pixels the picture is shown in (the iOS front end, at each layout): the picture's output is capped to them, so the game draws
+// at the resolution the screen shows instead of the shape's 1920-wide coordinate space (shape_output_capped)
+void dm_screen_shape_px(float a, uint32_t px_w, uint32_t px_h) {
+    LOG("%s: screen shape %.4f from the view's %ux%u pixels (the picture's output is capped to them)", g_fps_mod, a, px_w, px_h);
+    g_cap_w = px_w; g_cap_h = px_h;
+    dm_screen_shape(a);
+}
+// The host's per-present watch of the request record: the game's frame-first copy writes +0x21c. The comparison is against the sequence the host
+// last completed (never the record's seq while it is being written), so a request in flight never counts as stalled. 30 frames without a copy is
+// a [RED] once per episode; the host's logger is the only place a stub cannot print.
+int dm_screen_shape_watch_tick(void) {
+    if (!dm_fps_state) return 0;
+    uint32_t done; memcpy(&done, dm_fps_state + 0x21c, 4);
+    if (g_shape_last_issued != done) {
+        if (++g_shape_stall >= 30 && !g_shape_stall_said) {
+            g_shape_stall_said = 1;
+            LOG("[RED] %s: shape request %u has waited 30 frames for the frame's copy (applied %u)", g_fps_mod, g_shape_last_issued, done);
+            return 1;
+        }
+    } else {
+        g_shape_stall = 0; g_shape_stall_said = 0;
+    }
+    return 0;
 }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
@@ -638,44 +808,52 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
-    // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
-    // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
-    // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
+    // The UI dock: the profile's adapter (ACNH's view.s) writes the fraction of the 16:9 layout band the
+    // interface moves down while the keyboard is up (+0x1c4), and the fraction its projection carries (+0x1c8);
+    // hle_touch.c subtracts it from a touch's band coordinate. A fresh page starts undocked
+    { uint32_t nodock[2] = {0, 0}; memcpy(dm_fps_state + 0x1c4, nodock, sizeof nodock); }
+    // Screen shape: DM_SCREEN_ASPECT, the picture's width / height (the profile's range below), makes the builds with screen-shape stubs render that
+    // shape: the output keeps the game's 1920-wide values at its width and takes the height that gives the ratio (1.43 → 1920x1344, 2.17 → 1920x888);
+    // a taller shape narrows the width to stay under the layout tables' 2048 (0.92 → 1880x2040). State +0x48 u32 output height, +0x4c u32 layout
+    // height, +0x50 its float, +0x64 u32 output width, +0x68 / +0x6c the window's size when it holds every shape (DM_SCREEN_ASPECT_UNION); 0 = 16:9
     const char *as = getenv("DM_SCREEN_ASPECT");
+    g_union_w = g_union_h = 0;
     if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
         char *end; float a = strtof(as, &end);
-        if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
+        if (end == as || *end || !shape_in_range(a)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from %s; keeping 16:9", as, DM_SCREEN_ASPECT_RANGE);
         else {
-            uint32_t oh = (uint32_t)(1920.0f / a / 48.0f + 0.5f) * 48, lh = oh * 2 / 3; float lf = (float)lh;
-            memcpy(dm_fps_state + 0x48, &oh, 4); memcpy(dm_fps_state + 0x4c, &lh, 4); memcpy(dm_fps_state + 0x50, &lf, 4);
-            extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(1920, oh);   // the picture's shape for a texture that follows it (nvn_mtl.m present_shape)
             const char *ms = getenv("DM_SCREEN_ASPECT_SITES"); uint32_t mask = ms ? (uint32_t)strtoul(ms, NULL, 0) : 0xffffffffu;   // the stubs of the game's own conversions, one bit each (+0x54)
             memcpy(dm_fps_state + 0x54, &mask, 4);
             if (ms) LOG("%s: screen shape: conversion sites %#x (DM_SCREEN_ASPECT_SITES)", g_fps_mod, mask);
-            // The field of view: views of the screen's ratio (the scene, the HUD's camera) keep 16:9's sides and show more above and below (patches.py's sead::PerspectiveProjection stubs)
-            float r = 1920.0f / (float)oh, k = (16.0f / 9.0f) / r, tol = 0.01f;
-            const char *fo = getenv("DM_SCREEN_FOV"); if (fo && !strcmp(fo, "off")) tol = -1.0f;   // trials: the scene keeps the game's vertical angle (no view matches); the HUD camera still widens
-            memcpy(dm_fps_state + 0x58, &r, 4); memcpy(dm_fps_state + 0x5c, &k, 4); memcpy(dm_fps_state + 0x60, &tol, 4);
-            float wide = 16.0f / 9.0f, wtol = 0.001f, far = 10000.0f;   // the HUD camera's projection: 16:9, near 1, far 10000 (+0x74 / +0x78 / +0x7c)
-            memcpy(dm_fps_state + 0x74, &wide, 4); memcpy(dm_fps_state + 0x78, &wtol, 4); memcpy(dm_fps_state + 0x7c, &far, 4);
-            // The HUD at the taller edges (patches.py duo_anchor.c, +0x80..+0x98): the shift (half the layout height over 360), the stretch of full-screen panes, the edge rule's
-            // distance, the listed corner widgets' distance, a full-screen pane's width and height in the 1280x720 space, and the tallest one still stretched (a menu's
-            // background is about 720 tall, the weapon wheel's gradient 1280; the map's tiles are left alone anyway)
-            // (Mac, a Master Mode save: an edge distance of 280 takes the menus' title bars (286 to 320), the map's frame pieces (284 to 360) and the bottom guides (-318) along
-            // as whole rows; 330 left the title bars and the rupee count in the middle while the hearts moved. Text moves with its widget since the rule runs where global
-            // matrices are computed. Only panes as wide and as tall as the screen are stretched: a width of 0 stretched the inventory's half-width side panel past its top
-            // and bottom bars). DM_SCREEN_HUD=<edge>,<listed>,<full-screen width>,<full-screen height>[,<tallest>]
-            // overrides them for trials
-            float anc[7] = {(float)lh / 2 - 360.0f, (float)lh / 720.0f, 280.0f, 100.0f, 1270.0f, 710.0f, 1300.0f};
-            const char *hv = getenv("DM_SCREEN_HUD");
-            if (hv && sscanf(hv, "%f,%f,%f,%f,%f", &anc[2], &anc[3], &anc[4], &anc[5], &anc[6]) < 4) LOG("[RED] DM_SCREEN_HUD=%s: <edge>,<listed>,<full width>,<full height>[,<tallest>]; keeping the rest", hv);
-            memcpy(dm_fps_state + 0x80, anc, sizeof anc);
-            LOG("%s: screen shape: HUD moves out by %.0f (edge %.0f, listed widgets %.0f), panes %.0fx%.0f or larger stretched %.3f", g_fps_mod, anc[0], anc[2], anc[3], anc[4], anc[5], anc[1]);
-            LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, oh, lh);
+            // The union framebuffer: its window textures cover every shape the range can ask for, so the picture can change shape while the game runs
+            // (dm_screen_shape below). The display size the game's platform config hands its window (bits 0, 2 and 4 of the sites) reads +0x68 / +0x6c,
+            // while the picture keeps the shape below. It needs the resolution table forced to the picture's mode (bit 10), which makes the table's entry
+            // the output rectangle itself: the picture is then the framebuffer's top-left rectangle of the output's size
+            const char *un = getenv("DM_SCREEN_ASPECT_UNION");
+            if (un && *un && strcmp(un, "0")) {
+                if (!DM_GAME_SCREEN_UNION) LOG("[RED] DM_SCREEN_ASPECT_UNION: this profile's screen-shape stubs do not read the window's union size; keeping one shape");
+                else if (mask & (1u << 10)) {
+                    uint32_t w0, h0, w1, h1; shape_output(DM_SCREEN_PORTRAIT_MIN, &w0, &h0); shape_output(DM_SCREEN_LANDSCAPE_MAX, &w1, &h1);   // the two shapes it holds: the tallest and the widest
+                    g_union_w = w0 > w1 ? w0 : w1; g_union_h = h0 > h1 ? h0 : h1;
+                    LOG("%s: screen shape: the window holds every shape (%ux%u, DM_SCREEN_ASPECT_UNION): the picture may change shape while the game runs", g_fps_mod, g_union_w, g_union_h);
+                } else LOG("[RED] DM_SCREEN_ASPECT_UNION needs the resolution table forced to the picture's mode (bit 10 of DM_SCREEN_ASPECT_SITES): keeping one shape");
+            }
+            { uint32_t u[2] = {g_union_w, g_union_h}; memcpy(dm_fps_state + 0x68, u, 8); }
+#if DM_GAME_SCREEN_UNION
+            {   // The front end's view pixels (DM_SCREEN_ASPECT_PX=1206x1311): the picture's output is capped to them (shape_output_capped)
+                const char *px = getenv("DM_SCREEN_ASPECT_PX");
+                if (px) { unsigned w, h; if (sscanf(px, "%ux%u", &w, &h) == 2) { g_cap_w = w; g_cap_h = h; LOG("%s: screen shape: the picture's output is capped to the view's %ux%u pixels (DM_SCREEN_ASPECT_PX)", g_fps_mod, w, h); } else LOG("[RED] DM_SCREEN_ASPECT_PX=%s: <width>x<height>; the picture keeps the shape's own 1920-wide size", px); }
+            }
+#endif
+            shape_apply(a, 0);   // the game has not started: the page is its live shape, as a build without a runtime change has it
         }
     }
+#if DM_GAME_SCREEN_ASPECT
+    if (!(as && *as && strcmp(as, "0") && strcmp(as, "auto"))) LOG("%s: screen shape 16:9 at start (DM_SCREEN_ASPECT %s)", g_fps_mod, as && *as ? as : "unset");
+#endif
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);
     LOG("%s: frame step %s%s (%s)", g_fps_mod, !t ? "as the game sets it" : dm_fps_variable ? "in measured frame intervals" : g_fstep_t120 ? "in ticks of 1/120 s decided by the host" : "in whole vsyncs decided by the host", t ? cap : "", e ? "DM_FPS_TARGET" : "game profile fps_target");
+    g_fps_applied = 1;
 }
 static void install_key_page(module_t *m) {
     if (m->key_page_off + m->key_page_size > m->size) die("%s: key page out of range", m->name);

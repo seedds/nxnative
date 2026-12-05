@@ -25735,28 +25735,43 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
 // DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the next dispatch of a shader, copied in the same encoder behind a barrier and saved when the
 // submission completes. A read of guest memory at some later moment sees what later work of the frame, or the next frame's clear, left there (PRAGMATA's culling chain)
 static pthread_mutex_t g_bs_mu = PTHREAD_MUTEX_INITIALIZER; static char g_bs_key[32], g_bs_path[512]; static uint64_t g_bs_addr; static size_t g_bs_n; static int g_bs_on;
-void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) {
-    pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n; g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
-    MLOG("DM_CTL: bufsnap of %#llx + %zu bytes after the next dispatch of %s → %s", (unsigned long long)a, n, key, path);
+static uint64_t g_bs_sers[16]; static int g_bs_ns, g_bs_left;   // the textures to write raw beside the memory (texraw_write), and the dispatches of the shader still to pass
+typedef struct { uint64_t s[16]; int n; } bs_sers;   // the same for the completion block, which cannot capture an array
+static void texraw_write(uint64_t serial, const char *path);
+// sers: textures to write as the submission completes, beside the memory: the frame's own content, where a texraw of the control
+// channel 100 ms later already read the next frame's (Tears of the Kingdom Switch 2 Edition's movie network at 10 frames a second)
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left) {
+    pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n;
+    g_bs_ns = MIN(ns, 16); for (int i = 0; i < g_bs_ns; i++) g_bs_sers[i] = sers[i]; g_bs_left = MAX(left, 1); g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
+    MLOG("DM_CTL: bufsnap of %#llx + %zu bytes after dispatch %d of %s → %s (%d textures)", (unsigned long long)a, n, left, key, path, g_bs_ns);
 }
 static void bufsnap_after(NvShader *cs, id ce) {
     if (!g_bs_on) return;
     pthread_mutex_lock(&g_bs_mu);
     if (!g_bs_on || strncmp(cs->key, g_bs_key, strlen(g_bs_key))) { pthread_mutex_unlock(&g_bs_mu); return; }
-    uint64_t a = g_bs_addr; size_t n = g_bs_n; NSString *path = @(g_bs_path); g_bs_on = 0; pthread_mutex_unlock(&g_bs_mu);
-    void *mb; uint64_t mo;
-    if (!n || !mtl_addr(a, n, &mb, &mo)) { MLOG("[RED] bufsnap: %#llx + %zu bytes is in no memory pool", (unsigned long long)a, n); return; }
-    id<MTLBuffer> dst = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
-    if (!dst) { MLOG("[RED] bufsnap: no buffer of %zu bytes", n); return; }
-    res_add(dst); res_commit();
-    [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
-    [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
-    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
+    if (g_bs_left > 1) { g_bs_left--; pthread_mutex_unlock(&g_bs_mu); return; }   // "bufsnap <key>#n": the n-th dispatch of the shader from the command
+    uint64_t a = g_bs_addr; size_t n = g_bs_n; NSString *path = @(g_bs_path); bs_sers sx; sx.n = g_bs_ns; memcpy(sx.s, g_bs_sers, sizeof sx.s); g_bs_on = 0; pthread_mutex_unlock(&g_bs_mu);
     NSString *key = @(cs->key);
+    id<MTLBuffer> dst = nil; void *mb; uint64_t mo;
+    if (n) {
+        if (!mtl_addr(a, n, &mb, &mo)) { MLOG("[RED] bufsnap: %#llx + %zu bytes is in no memory pool", (unsigned long long)a, n); return; }
+        dst = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+        if (!dst) { MLOG("[RED] bufsnap: no buffer of %zu bytes", n); return; }
+        res_add(dst); res_commit();
+        [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
+        [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
+        g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
+    }
     [g_commit_blocks addObject:^{
-        BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
-        res_remove(dst);   // only this snapshot owns the buffer; submission completion commits the removal if idle
-        MLOG("bufsnap after %s: %zu bytes %s %s", key.UTF8String, n, ok ? "saved to" : "could not be written to", path.UTF8String);
+        if (n) {
+            BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
+            res_remove(dst);   // only this snapshot owns the buffer; submission completion commits the removal if idle
+            MLOG("bufsnap after %s: %zu bytes %s %s", key.UTF8String, n, ok ? "saved to" : "could not be written to", path.UTF8String);
+        }
+        for (int i = 0; i < sx.n; i++) {   // as this submission completes: before the next frame's dispatches overwrite them
+            NSString *tp = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"tex%llu", (unsigned long long)sx.s[i]]];
+            texraw_write(sx.s[i], tp.UTF8String);
+        }
     }];
 }
 // Compute dispatches are ordered by the game's own barriers, as NVN orders them (DM_NVN_DISPATCH_BARRIER=full: each after everything before it in its encoder, as before; game, the
@@ -29175,12 +29190,14 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
-// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
+// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on. texraw_write does the copy in a command buffer of its own and waits for it: the caller has made sure the GPU has
+// finished what it wants to read (a bufsnap's commit block already runs as its submission completes)
+void dm_gfx_texraw(uint64_t serial, const char *path) { mtl_finish_gpu(); texraw_write(serial, path); }
+static void texraw_write(uint64_t serial, const char *path) {
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
-    id<MTLTexture> t = o; mtl_finish_gpu();
+    id<MTLTexture> t = o;
     if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
     NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
     int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices

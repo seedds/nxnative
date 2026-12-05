@@ -220,15 +220,16 @@ func renderIconPNG(pixels size: Int) -> Data {
     ctx.fillPath()
     ctx.restoreGState()
 
-    // "NX" monogram below console
+    // "nxnative" wordmark below console
+    let label = "nxnative"
     let attrs: [NSAttributedString.Key: Any] = [
-        .font: NSFont.systemFont(ofSize: 82, weight: .bold),
-        .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 0.88),
-        .kern: 10.0
+        .font: NSFont.systemFont(ofSize: 96, weight: .bold),
+        .foregroundColor: NSColor(calibratedWhite: 0.94, alpha: 0.88)
     ]
-    let title = NSAttributedString(string: "NX", attributes: attrs)
+    let title = NSMutableAttributedString(string: label, attributes: attrs)
+    title.addAttribute(.kern, value: 2.0, range: NSRange(location: 0, length: label.utf16.count - 1))
     let titleSize = title.size()
-    title.draw(at: NSPoint(x: (canvas - titleSize.width) / 2 + 4, y: bodyRect.minY + 66))
+    title.draw(at: NSPoint(x: (canvas - titleSize.width) / 2, y: bodyRect.minY + 80))
 
     // Inner specular rim highlight
     ctx.addPath(bodyPath)

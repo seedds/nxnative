@@ -22,7 +22,7 @@ NATIVE = ss.yaz0_native()
 GUARD = bytes(range(256)) * 2   # after the n bytes: longer than the longest copy (0x111), so one that passes n cannot jump it
 
 
-def python_only(): return mock.patch.object(ss, '_YAZ0_NATIVE', False)
+def python_only(): return mock.patch.dict(vars(ss), {'_YAZ0_NATIVE': False})
 
 
 def compiler():   # what native_c.load needs to build: Xcode's clang on a Mac, cc on Linux

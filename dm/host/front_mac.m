@@ -7,6 +7,7 @@
 // safe mode, values, details and the import of cheat files (see the code below).
 // Key map (Nintendo layout): WASD left stick, arrow keys D-pad (with Shift held: the right stick, for the camera), J=A K=B U=X I=Y, Q=L E=R, Z=ZL C=ZR, F=press left stick G=press right stick, Return=+ Tab=−, [ ]=SL SR, Space=shake the controller;
 // DM_KEYMAP moves a function to another key (the right stick too), DM_PAD_MAP changes what a controller's buttons send (input_map.h).
+// DM_MOUSE_STICK=right|left makes the mouse a stick while a click in the picture holds the pointer, Escape gives it back (mouse_stick.h); off, the mouse is the touch screen.
 // Controllers: face buttons as on the iPhone, by position (right A, bottom B, top X, left Y) or on a Nintendo pad by its labels (pad_apple.h), shoulders L R, triggers ZL ZR, Menu + Options −, both sticks and their presses.
 // Each controller is a player of its own (local co-op): the first one connected is player 1, together with the keyboard, the next player 2, and so on up to 8 (pad_slots.h);
 // DM_PAD_MERGE=1 merges every controller into player 1 instead, DM_KBD_PLAYER=own makes the keyboard player 1 on its own, with the controllers from player 2 on,
@@ -28,6 +29,7 @@
 #include "hle.h"
 #include "pad_slots.h"
 #include "input_map.h"
+#include "mouse_stick.h"
 #include "haptics_apple.h"
 #include "motion_apple.h"
 #include "motion_pro_mac.h"
@@ -389,10 +391,17 @@ static void cursor_hide_for_input(void) {
 static int g_merge, g_kbd_own, g_kbd_sep, g_kbd_slot = -1;
 static const char g_kbd_owner;
 static int kbd_slot_join(const void *owner, const char *name);
+static mouse_stick g_ms;     // DM_MOUSE_STICK and its options (mouse_stick.h)
+static int g_ms_captured;    // the picture holds the pointer: the mouse is a stick, not the touch screen
+static uint8_t g_ms_btn[3];  // its buttons held while captured (left, right, middle)
+static ms_tilt g_ms_tilt;    // its stick tilt
 static void push(void) {
     int32_t lx, ly, rx, ry;
     key_state_sticks(g_key_state.held, &lx, &ly, &rx, &ry);
     uint64_t btn = key_state_buttons(g_key_state.held);
+    for (int i = 0; i < 3; i++) if (g_ms_btn[i]) btn |= g_ms.btn[i];
+    if (g_ms.stick == MS_LEFT) { lx = ms_more(lx, g_ms_tilt.x); ly = ms_more(ly, g_ms_tilt.y); }
+    else if (g_ms.stick == MS_RIGHT) { rx = ms_more(rx, g_ms_tilt.x); ry = ms_more(ry, g_ms_tilt.y); }
     if (g_kbd_sep) {
         if (g_kbd_slot >= 0) dm_pad_set_player(g_kbd_slot, btn, lx, ly, rx, ry);
     } else {
@@ -406,9 +415,11 @@ static int fn_shortcut(NSEvent *e) {
 }
 static ctrl_prompt g_cp; static int g_cp_confirm, g_cp_cancel;   // the controller applet's prompt (front_ctrl_support) and a key pressed in it since its last step
 static int cp_poll(void);
+static void mouse_release(void);
 static void on_key(NSEvent *e, int down) {
     if (!g_in.kbd_on || kbd_hid_active()) return;
     unsigned short c = e.keyCode;
+    if (c == 53 && down && g_ms_captured) { mouse_release(); return; }   // Escape gives the pointer back
     if (cp_blocks_input(g_cp.phase)) {   // the prompt has the keyboard: Return or J (A) is done, Escape or K (B) closes it, no key reaches the game
         if (down && g_cp.phase == CP_OPEN) {
             if (c == 53) g_cp_cancel = 1;
@@ -657,6 +668,7 @@ static void pads_reread(void) {
 }
 static void hq_close(void);
 static void kbd_release(void) {
+    mouse_release();
     key_state_clear(&g_key_state); push();
     kbd_hid_release();
     if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
@@ -1034,6 +1046,7 @@ int front_ctrl_support(int min, int max) {
     if (!g_layer) return -1;
     dispatch_semaphore_t done = dispatch_semaphore_create(0);
     dispatch_async(dispatch_get_main_queue(), ^{
+        mouse_release();
         key_state_clear(&g_key_state); push();   // nothing the game held stays pressed while the prompt has the input
         kbd_hid_release();
         if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); }
@@ -1104,6 +1117,13 @@ static void pads_start(void) {
     const char *km = getenv("DM_KEYMAP"), *pm = getenv("DM_PAD_MAP");
     if (km && *km) { int bad = key_map_parse(&g_keys, km); LOG("front end: keyboard map from DM_KEYMAP (%s)%s", km, bad ? ", malformed entries left out" : ""); }
     if (pm && *pm) { int bad = pad_map_parse(&g_padmap, pm); LOG("front end: controller buttons from DM_PAD_MAP (%s)%s", pm, bad ? ", malformed entries left out" : ""); }
+    mouse_stick_default(&g_ms);
+    const char *ms = getenv("DM_MOUSE_STICK"), *msp = getenv("DM_MOUSE_SPEED"), *msb = getenv("DM_MOUSE_BUTTONS"), *msy = getenv("DM_MOUSE_INVERT_Y");
+    if (!mouse_stick_mode(&g_ms, ms)) LOG("[RED] front end: DM_MOUSE_STICK=%s not understood (right, left or off): the mouse stays the touch screen", ms);
+    if (!mouse_stick_speed(&g_ms, msp)) LOG("[RED] front end: DM_MOUSE_SPEED=%s not understood (0.1 to 10): speed 1", msp);
+    if (msb && *msb && mouse_stick_buttons(&g_ms, msb)) LOG("[RED] front end: DM_MOUSE_BUTTONS=%s: malformed entries left out", msb);
+    g_ms.invert_y = msy && atoi(msy);
+    if (g_ms.stick != MS_OFF) LOG("front end: the mouse is the %s stick once a click in the picture captures it (Escape gives it back)", g_ms.stick == MS_LEFT ? "left" : "right");
     const char *e = getenv("DM_PAD_MERGE"); g_merge = e && atoi(e);
     e = getenv("DM_KBD_PLAYER");
     g_kbd_own = !g_merge && e && !strcmp(e, "own");
@@ -1144,6 +1164,37 @@ static void pads_start(void) {
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
+// The mouse as a stick (DM_MOUSE_STICK, mouse_stick.h): a click in the picture captures the pointer (hidden and held still: CGAssociateMouseAndMouseCursorPosition), its
+// movement is summed and turned into a tilt MS_HZ times a second, and its buttons press DM_MOUSE_BUTTONS'; Escape, the keyboard and mouse going off (focus, minimize, a
+// modal: kbd_release) or the controller prompt give it back
+static NSTimer *g_ms_timer;
+static double g_ms_dx, g_ms_dy;   // movement since the last tick, in points (y down)
+static void mouse_tick(void) {
+    ms_tilt t = mouse_stick_tick(&g_ms, g_ms_dx, g_ms_dy, g_ms_tilt);
+    g_ms_dx = g_ms_dy = 0;
+    if (t.x != g_ms_tilt.x || t.y != g_ms_tilt.y) { g_ms_tilt = t; push(); }
+}
+static void mouse_capture(NSWindow *w) {
+    if (g_ms_captured || !g_in.kbd_on) return;
+    g_ms_captured = 1; g_ms_dx = g_ms_dy = 0;
+    w.acceptsMouseMovedEvents = YES;
+    CGAssociateMouseAndMouseCursorPosition(false); [NSCursor hide];
+    g_ms_timer = [NSTimer scheduledTimerWithTimeInterval:1.0 / MS_HZ repeats:YES block:^(NSTimer *t) { (void)t; mouse_tick(); }];
+    LOG("front end: the pointer is captured: the mouse is the %s stick (Escape gives it back)", g_ms.stick == MS_LEFT ? "left" : "right");
+}
+static void mouse_release(void) {
+    if (!g_ms_captured) return;
+    g_ms_captured = 0;
+    [g_ms_timer invalidate]; g_ms_timer = nil;
+    CGAssociateMouseAndMouseCursorPosition(true); [NSCursor unhide];
+    memset(g_ms_btn, 0, sizeof g_ms_btn); g_ms_tilt = (ms_tilt){0, 0}; push();
+}
+static int mouse_button(int i, int down) {   // 1: the captured mouse took it
+    if (!g_ms_captured) return 0;
+    if (i >= 0 && i < 3) { g_ms_btn[i] = (uint8_t)down; if (down) cursor_hide_for_input(); push(); }
+    return 1;
+}
+static int mouse_moved(NSEvent *e) { if (!g_ms_captured) return 0; g_ms_dx += e.deltaX; g_ms_dy += e.deltaY; return 1; }
 @interface DmGameView : NSView
 @property(nonatomic) BOOL pauseOnFocusLoss;
 @property(nonatomic, copy) void (^syncWindowHold)(BOOL, BOOL, BOOL);
@@ -1168,8 +1219,20 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     if (item.action == @selector(reassignPlayers:)) return !g_merge;
     return YES;
 }
-- (void)mouseDown:(NSEvent *)e { [self mouseDragged:e]; }
+- (void)mouseDown:(NSEvent *)e {
+    if (mouse_button(0, 1)) return;
+    if (g_ms.stick != MS_OFF && g_in.kbd_on && !cp_blocks_input(g_cp.phase)) { mouse_capture(self.window); return; }   // this click only captures
+    [self mouseDragged:e];
+}
+- (void)rightMouseDown:(NSEvent *)e { if (!mouse_button(1, 1)) [super rightMouseDown:e]; }
+- (void)rightMouseUp:(NSEvent *)e { if (!mouse_button(1, 0)) [super rightMouseUp:e]; }
+- (void)otherMouseDown:(NSEvent *)e { if (!mouse_button(e.buttonNumber == 2 ? 2 : -1, 1)) [super otherMouseDown:e]; }
+- (void)otherMouseUp:(NSEvent *)e { if (!mouse_button(e.buttonNumber == 2 ? 2 : -1, 0)) [super otherMouseUp:e]; }
+- (void)mouseMoved:(NSEvent *)e { if (!mouse_moved(e)) [super mouseMoved:e]; }
+- (void)rightMouseDragged:(NSEvent *)e { if (!mouse_moved(e)) [super rightMouseDragged:e]; }
+- (void)otherMouseDragged:(NSEvent *)e { if (!mouse_moved(e)) [super otherMouseDragged:e]; }
 - (void)mouseDragged:(NSEvent *)e {
+    if (mouse_moved(e)) return;
     if (!g_in.kbd_on) return;
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
     double w = b.width, h = b.height;
@@ -1180,7 +1243,7 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
     dm_touch_set(&t, 1); g_mouse_down = 1;
 }
-- (void)mouseUp:(NSEvent *)e { (void)e; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
+- (void)mouseUp:(NSEvent *)e { (void)e; if (mouse_button(0, 0)) return; if (g_mouse_down) { g_mouse_down = 0; dm_touch_set(NULL, 0); } }
 // The drawable follows the view in pixels: a layer assigned to a layer-backed view kept the drawable at the first window's 1280x720 in fullscreen too, so the game picture was
 // scaled down to it and up again by the compositor
 - (void)fitDrawable {

@@ -5,7 +5,7 @@ F2I from a half, UP2UR, MEMBAR and ERRBAR). Needs DMSH_TEST_XLATE (the translato
 import math, re, shutil, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from test_dmsh_ampere_mem import EXIT, PixelCovered, Translated, inst
+from test_dmsh_ampere_mem import EXIT, GuardedWrites, PixelCovered, Translated, inst
 
 STORE = (0x000fe8000000c800, 0x0000080609008388)   # STS.U32 [R9 * 16 + 8], R6 (Mario Kart World f94552a2a2bff505): the sink, R9 the thread index
 
@@ -944,6 +944,24 @@ class AmpereFloat64(Alu):
             with self.subTest(i2f=(src_sz, signed)):
                 msl = self.kept(self._i2f64(4, 10, src_sz=src_sz, dst_sz=3, signed=signed), to_f32, srcs=(10, 11))
                 self.assertNotIn('double', msl)
+
+
+class DeferredWrites(Alu):
+    """Scoreboard writes deferred to the first wait (Translator.EmitOpsAmpere): how many shadow registers a block holds at once is not fixed. A guarded write holds two,
+    its value and the guard as it was at issue. Tears of the Kingdom Switch 2 Edition's movie upscaler shaders 32a8e9fb72b6396c, 37263a996082ba77, 738a7ae40b71def4 and
+    ab432a6f2ceb2edb hold 362 in their first block, and the translator stopped each with "more deferred register writes pending at once than shadow registers\""""
+
+    @staticmethod
+    def guarded_s2r(rd):   # @P0 S2R Rd, SR_TID.X: write barrier 0, waits on nothing (s2r_tid under P0 instead of PT)
+        hi, lo = s2r_tid(rd)
+        return (hi, lo & ~(7 << 12))
+
+    def test_more_writes_at_once_than_the_first_shadow_registers(self):
+        regs = [r for r in range(160) if r not in (5, 9)][:150]   # 150 registers, R6 among them; not R5 (P0 reads it) nor R9 (the store's index)
+        msl = self.translate(inst(*GuardedWrites.MOV_R5) + inst(*GuardedWrites.P0) + b''.join(inst(*self.guarded_s2r(r)) for r in regs) + inst(*waiting(STORE)) + inst(*EXIT), shared=0x1000)
+        self.assertIn('held 300 shadow registers at once for deferred writes, past the 256', ' '.join(self.res.get('notes', [])))
+        self.assertEqual(msl.count('? 1065353216 : 0;'), 150)   # every deferred register keeps its guard as it was at issue
+        self.assertRegex(msl, r'\w+\[int\(\w+\)\] = uint\(')   # and the one the store reads is copied to its register at the wait under that guard
 
 
 if __name__ == '__main__':

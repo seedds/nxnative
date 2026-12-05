@@ -18,11 +18,11 @@ namespace Ryujinx.Graphics.Shader.Translation
 
             private readonly long[] _phiMasks;
 
-            public DefMap()
+            public DefMap(int keys)
             {
                 _map = new Dictionary<Register, Operand>();
 
-                _phiMasks = new long[(RegisterConsts.TotalCount + 63) / 64];
+                _phiMasks = new long[(keys + 63) / 64];
             }
 
             public bool TryAddOperand(Register reg, Operand operand)
@@ -71,10 +71,10 @@ namespace Ryujinx.Graphics.Shader.Translation
             private readonly int[] _uses;
             public int UseCount { get; private set; }
 
-            public LocalDefMap()
+            public LocalDefMap(int keys)
             {
-                _map = new Operand[RegisterConsts.TotalCount];
-                _uses = new int[RegisterConsts.TotalCount];
+                _map = new Operand[keys];
+                _uses = new int[keys];
             }
 
             public Operand Get(int key)
@@ -122,14 +122,16 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
         }
 
-        public static void Rename(BasicBlock[] blocks)
+        // shadowCount: the most shadow registers the translator allocated at once in a function (Translator.EmitOpsAmpere), which its maps must hold beside the fixed register files
+        public static void Rename(BasicBlock[] blocks, int shadowCount = 0)
         {
+            int keys = ShadowsBase + System.Math.Max(shadowCount, RegisterConsts.ShadowsCount);
             DefMap[] globalDefs = new DefMap[blocks.Length];
-            LocalDefMap localDefs = new();
+            LocalDefMap localDefs = new(keys);
 
             for (int blkIndex = 0; blkIndex < blocks.Length; blkIndex++)
             {
-                globalDefs[blkIndex] = new DefMap();
+                globalDefs[blkIndex] = new DefMap(keys);
             }
 
             Queue<BasicBlock> dfPhiBlocks = new();

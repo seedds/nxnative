@@ -17,9 +17,13 @@ namespace Ryujinx.Graphics.Shader.Translation
         {
             public Operation[] Code { get; }
 
-            public FunctionCode(Operation[] code)
+            // The most shadow registers one of its blocks held at once for deferred Ampere writes (EmitOpsAmpere); the SSA pass sizes its maps by it
+            public int ShadowRegisters { get; }
+
+            public FunctionCode(Operation[] code, int shadowRegisters = 0)
             {
                 Code = code;
+                ShadowRegisters = shadowRegisters;
             }
         }
 
@@ -209,6 +213,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                 }
 
                 DecodedFunction function = program.GetFunctionById(index);
+                int shadowRegisters = 0;
 
                 foreach (Block block in function.Blocks)
                 {
@@ -218,7 +223,7 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                     if (ampere)
                     {
-                        EmitOpsAmpere(context, block);
+                        shadowRegisters = Math.Max(shadowRegisters, EmitOpsAmpere(context, block));
                     }
                     else
                     {
@@ -226,7 +231,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                     }
                 }
 
-                functions[index] = new(context.GetOperations());
+                functions[index] = new(context.GetOperations(), shadowRegisters);
                 if (rayTracing) translatorContext.Continuations.RecordInputs(function.Address, functions[index].Code, translatorContext.RayTracingProgram);
             }
 
@@ -375,7 +380,10 @@ namespace Ryujinx.Graphics.Shader.Translation
         // copied to the registers before the first instruction that waits on the barrier, at DEPBAR, and at the end of the block. A guarded one whose guard is false at issue writes nothing, so the copy
         // keeps what was written meanwhile: Yoshi and the Mysterious Book's local lights take EXP2 R17 under P4 and write R17 themselves under !P4 before the wait, and the stale value's copy (a squared
         // distance, for the light's falloff) overexposed the scene.
-        private static void EmitOpsAmpere(EmitterContext context, Block block)
+        // How many shadow registers a block holds at once is not fixed: a guarded write takes two (its value and the guard as it was at issue) until the commit. The four movie
+        // upscaler shaders of Tears of the Kingdom Switch 2 Edition that translate since (32a8e9fb72b6396c, 37263a996082ba77, 738a7ae40b71def4, ab432a6f2ceb2edb) hold 362 in
+        // their first block, past the 256 a function's maps start with (RegisterConsts.ShadowsCount). So the count is returned, and the SSA pass sizes its maps by it (Ssa.Rename).
+        private static int EmitOpsAmpere(EmitterContext context, Block block)
         {
             List<(Register Reg, Operand Value, Operand Guard)>[] pending = new List<(Register, Operand, Operand)>[7];
             int shadows = 0;
@@ -498,6 +506,13 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             CommitAll();
+
+            if (shadows > RegisterConsts.ShadowsCount)
+            {
+                context.TranslatorContext.GpuAccessor.Log($"Ampere: the block at 0x{block.Address:x} held {shadows} shadow registers at once for deferred writes, past the {RegisterConsts.ShadowsCount} a function's maps start with");
+            }
+
+            return shadows;
         }
 
         // The registers written by the operations from opStart on become shadow registers (every use in the range too), each first set to the register's value
@@ -526,11 +541,6 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                     if (dest != null && dest.Type == OperandType.Register && !locals.ContainsKey(dest.GetRegister()))
                     {
-                        if (freeShadows.Count == 0 && shadows == RegisterConsts.ShadowsCount)
-                        {
-                            throw new InvalidOperationException("Ampere: more deferred register writes pending at once than shadow registers");
-                        }
-
                         locals[dest.GetRegister()] = Register(freeShadows.Count != 0 ? freeShadows.Pop() : shadows++, RegisterType.Shadow);
                     }
                 }
@@ -576,11 +586,6 @@ namespace Ryujinx.Graphics.Shader.Translation
 
                 if (guardPred != null)
                 {
-                    if (freeShadows.Count == 0 && shadows == RegisterConsts.ShadowsCount)
-                    {
-                        throw new InvalidOperationException("Ampere: more deferred register writes pending at once than shadow registers");
-                    }
-
                     // The guard as it is at issue, as a nonzero word (a float's bits, which the conditional select keeps), not 1: a denormal could be flushed
                     guard = Register(freeShadows.Count != 0 ? freeShadows.Pop() : shadows++, RegisterType.Shadow);
                     context.InsertOperation(at++, new Operation(Instruction.ConditionalSelect, guard, guardPred, Const(guardInv ? 0 : 0x3f800000), Const(guardInv ? 0x3f800000 : 0)));

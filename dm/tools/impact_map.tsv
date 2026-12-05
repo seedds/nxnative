@@ -25,6 +25,7 @@ dm/host/hle_movie_avc.*	hle:_ZN*5movie7Decoder*	H.264 decoding on the movie work
 dm/host/hle_movie_vt.h	hle:*Av1Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/host/hle_movie_vt.h	hle:*H264Decoder*	VideoToolbox reference history and lifecycle recovery
 dm/host/hle_movie_vt.h	hle:_ZN*5movie7Decoder*	VideoToolbox reference history and lifecycle recovery
+dm/host/hle_hid.c:ctl_main	-	DM_CTL: the thread that reads the control channel; no game calls it (a driver or the regression harness writes to it)
 dm/ios/tests/*	-	iOS tests
 .github/*	-	CI
 dm/games/*/README.md	-	a game's note
@@ -101,6 +102,7 @@ dm/gfx/tools/dmsh_chain.*	shader:stage:*	the chain version: every NVN game's lib
 dm/gfx/tools/dmsh_abi.py	shader:stage:*	the reader of the shader library ABI: every NVN game's libraries
 dm/gfx/tools/dmsh_ampere.py	shader:stage:*	the Switch 2 (NVN2) control section fields the build reads (code length, c1, early fragment tests): every NVN2 game's libraries
 dm/gfx/tools/dmsh_mtlcache.py	shader:stage:*	the Metal compile cache
+dm/gfx/tools/dmsh_rt_compile.py	shader:stage:*	the offline compile of the NVN2 ray-tracing library, a chain file: every NVN game's libraries are rebuilt
 dm/gfx/tools/own_compilers.py	shader:stage:*	the tested-compiler build guard
 dm/gfx/tools/tool_lock.py	shader:stage:*	the tool lock check every NVN shader build runs first (not part of the chain version)
 dm/gfx/tools/dmsh_dryrun.py	shader:stage:*	the standalone shader conversion check

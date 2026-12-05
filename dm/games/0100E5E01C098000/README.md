@@ -14,7 +14,9 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 
 ## Frame rate
 
-On an Apple M6 Mac mini, with a 1920 × 1080 game picture and a 2560 × 1440 drawable, the title menu averaged **30.0 fps** over 5 seconds and the stationary prologue stagecoach averaged **29.9 fps** over 15 seconds. In the stagecoach sample, the median and 95th-percentile intervals between displayed frames were both 33.33 ms. The game requests two display ticks per frame in these scenes and one during the opening movie.
+The game asks NVN for two display ticks per frame in the menu and prologue, and one during the opening movie. The profile uses `present_interval display` and `fps_target 60` so the host paces gameplay at one tick of a 60 Hz display. The settings apply to the game profile across builds and use the shared host present cap. [Frame-rate settings](../../../docs/settings.md#frame-rate)
+
+On an Apple M6 Mac mini, with a 1920 × 1080 game picture and a 2560 × 1440 drawable, a 15-second stationary stagecoach sample went from **29.8 to 59.9 displayed fps**. The median and 95th-percentile display intervals went from 33.33 to 16.67 ms. From the same saved prologue, a three-second forward input brought the coach to the same stretch of road at both rates, judged by the scenery in the captures.
 
 ## Mac validation
 

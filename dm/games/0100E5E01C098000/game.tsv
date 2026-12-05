@@ -27,3 +27,7 @@ stdalloc_cap	0x40000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	Darkest Dungeon II shaders
+
+# The game asks for two vblanks in play and advances by elapsed time.
+present_interval	display
+fps_target	60

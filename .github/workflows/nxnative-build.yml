@@ -73,23 +73,23 @@ jobs:
             xcodebuild -showComponent metalToolchain 2>&1
           }
           component_info="$(metal_component_info || true)"
-          if ! printf '%s\\n' "$component_info" | grep -q 'Status: installed'; then
+          if ! printf '%s\n' "$component_info" | grep -q 'Status: installed'; then
             echo "Metal Toolchain is not installed; initializing Xcode components..."
             xcodebuild -runFirstLaunch
             xcodebuild -downloadComponent metalToolchain
             component_info="$(metal_component_info)"
           fi
 
-          METAL_TOOLCHAIN_ID="$(printf '%s\\n' "$component_info" | sed -n 's/^Toolchain Identifier: //p' | tail -n 1)"
-          METAL_TOOLCHAIN_PATH="$(printf '%s\\n' "$component_info" | sed -n 's/^Toolchain Search Path: //p' | tail -n 1)"
+          METAL_TOOLCHAIN_ID="$(printf '%s\n' "$component_info" | sed -n 's/^Toolchain Identifier: //p' | tail -n 1)"
+          METAL_TOOLCHAIN_PATH="$(printf '%s\n' "$component_info" | sed -n 's/^Toolchain Search Path: //p' | tail -n 1)"
           if [[ -z "$METAL_TOOLCHAIN_ID" ]]; then
             echo "::error::Metal Toolchain is installed but Xcode did not report its identifier."
-            printf '%s\\n' "$component_info"
+            printf '%s\n' "$component_info"
             exit 1
           fi
           if [[ -n "$METAL_TOOLCHAIN_PATH" && ! -d "$METAL_TOOLCHAIN_PATH" ]]; then
             echo "::error::Metal Toolchain mount path does not exist."
-            printf '%s\\n' "$component_info"
+            printf '%s\n' "$component_info"
             exit 1
           fi
 

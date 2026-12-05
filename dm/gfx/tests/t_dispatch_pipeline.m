@@ -80,26 +80,44 @@ int main(void) { @autoreleasepool {
     method_setImplementation(method, original);
     CHECK(compile_attempts == 1 && refused->cps_failed, "a permanent refusal is cached");
 
-    // The reported failure occurs after the first three network dispatches have been consumed.
-    CHECK(ndve_offsets(), "model weight offsets are valid");
+    // The reported failure occurs after the first three network dispatches have been consumed. g_nd.pos counts the network's dispatches taken; the next one's key is
+    // k_ndve_m[m].first past that (1 for vid_seq5), its weights g_ndve_w[m][pos].
+    CHECK(ndve_offsets(0) && ndve_offsets(1), "both models' weight offsets are valid");
     g_nd.state = 2;
-    g_nd.pos = 4;
+    g_nd.pos = 3;
     g_nd.w0 = 0x100000;
     program->sh[5] = shader(function, k_ndve_keys[4]);
-    S.ssbo[5][2] = (p_bind_buf){.addr=g_nd.w0 + g_ndve_w[4], .size=1};
-    S.ssbo[5][3] = (p_bind_buf){.addr=g_nd.w0 + g_ndve_b[4], .size=1};
+    S.ssbo[5][2] = (p_bind_buf){.addr=g_nd.w0 + g_ndve_w[0][3], .size=1};
+    S.ssbo[5][3] = (p_bind_buf){.addr=g_nd.w0 + g_ndve_b[0][3], .size=1};
     compile_attempts = 0;
     compile_error = @"Compilation failed: XPC_ERROR_CONNECTION_INTERRUPTED";
     original = method_setImplementation(method, (IMP)fail_compute_pipeline);
     dispatch(&one);
     method_setImplementation(method, original);
-    CHECK(compile_attempts == 0 && g_nd.pos == 5, "NDVE consumes the layer without asking Metal for its fallback pipeline");
+    CHECK(compile_attempts == 0 && g_nd.pos == 4, "NDVE consumes the layer without asking Metal for its fallback pipeline");
 
     program->sh[5] = shader(function, k_ndve_keys[5]);
-    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[5];
-    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[5];
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[0][4];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[0][4];
     dispatch(&one);
-    CHECK(g_nd.pos == 6 && !g_nd.off, "the following layer continues the network in order");
+    CHECK(g_nd.pos == 5 && !g_nd.off, "the following layer continues the network in order");
+
+    // The second model, rouleau_resource-legacy (first is 0): its fourth and fifth dispatches the same way
+    g_nd.pos = 3;
+    program->sh[5] = shader(function, k_rl_keys[3]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[1][3];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[1][3];
+    compile_attempts = 0;
+    original = method_setImplementation(method, (IMP)fail_compute_pipeline);
+    dispatch(&one);
+    method_setImplementation(method, original);
+    CHECK(compile_attempts == 0 && g_nd.pos == 4 && !g_nd.off, "the second model's layer is consumed the same way");
+
+    program->sh[5] = shader(function, k_rl_keys[4]);
+    S.ssbo[5][2].addr = g_nd.w0 + g_ndve_w[1][4];
+    S.ssbo[5][3].addr = g_nd.w0 + g_ndve_b[1][4];
+    dispatch(&one);
+    CHECK(g_nd.pos == 5 && !g_nd.off, "the second model's following layer continues in order");
     fence = mtl_sub_commit();
     CHECK(mtl_wait(fence, 5000000000ull), "NDVE test submission completes");
     mtl_drain();

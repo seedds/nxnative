@@ -6,7 +6,13 @@ Switch update 1.10.1_70328 (`v655360`) uses Codemasters' EGO engine, Wwise and N
 
 - The NPDM declares zero system resource. The SDK requests a 3.14 GiB heap and the profile reserves a 3.25 GiB heap region.
 - The renderer selects zero-to-one depth. The prebuild uses the same vertex entry point as the live renderer.
-- The optional DLC from the NSP mounts read-only as index 1. The profile uses the game's own graphics and frame-rate settings.
+- The optional DLC from the NSP mounts read-only as index 1.
+
+## Frame rate
+
+The [build defaults](feral_defaults.tsv) set the Graphics preset's `gfxconfig_max_fps` to 60 in Feral's `resources/specifications.xml`. The NSP packer matches the registry path and preference name across versions. The game applies the default when it creates preferences and uses its own frame pacing. A test boot with existing preferences kept the saved 30 fps Graphics setting. Those saves can select the built-in Performance preset, which already targets 60 with reduced graphics detail. Power Saver keeps its 30 fps target. [Feral's description of the Switch presets](https://www.reddit.com/r/NintendoSwitch/comments/ifrj34/)
+
+At Red Bull Ring GP Circuit Reversed, the 16-car race started in a Chevrolet Cruze with the Graphics preset. Ten seconds on the starting straight with no driving input averaged 30.0 on-screen FPS on the stock specification and 59.6 FPS with the new default. A second 10-second sample averaged 59.9 FPS. Median and 95th-percentile intervals fell from 33.33 to 16.67 ms. The game requested two refreshes per frame at 30 FPS and one at 60 FPS. There were zero discarded presents. The first 60 FPS sample included an 83 ms display interval during first-use pipeline compilation. The race clock and wall time both advanced about 23.9 seconds between screenshots.
 
 ## Shader capture
 
@@ -23,8 +29,6 @@ Use the [NSP build script](../../../scripts/build_ipa_from_nsp.py) with `--platf
 
 ## Mac verification
 
-The development run used Xcode 27.2 (27B52), an Apple M6 Mac mini with macOS 27.2.1, a 2560×1440 drawable, audio and the Metal HUD. The game rendered its opening movies, completed new competitor setup and started a Custom Cup race with 16 cars at Red Bull Ring GP Circuit Reversed. The game rendered the race at 1920×1080 and requested a two-refresh present interval in its default graphics mode.
-
-A 10-second sample on the starting straight with no driving input averaged **30.0 on-screen FPS**. The median and 95th-percentile display intervals were both 33.33 ms, with zero discarded presents. A separate 10-second sample in the main menu averaged **59.65 FPS**, with a 16.67 ms median interval. The measured race used the offline shader libraries without compiling an additional shader.
+The development run used Xcode 27.2 (27B52), an Apple M6 Mac mini with macOS 27.2.1, a 2560×1440 drawable, audio and the Metal HUD. The game rendered its opening movies, completed new competitor setup and started a Custom Cup race. The frame-rate comparison reused this development host and shader library, with the race presented from a 1920×1080 game image. A separate 10-second sample in the stock main menu averaged 59.65 FPS with a 16.67 ms median interval.
 
 Final Mac and iOS packages were skipped. iOS gameplay, the standalone base version, the game's other graphics modes and later tracks remain unverified.

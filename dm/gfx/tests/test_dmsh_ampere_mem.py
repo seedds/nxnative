@@ -661,6 +661,17 @@ class Shared(Translated):
         self.assertEqual(len(barriers), 2, msl)
         self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1] < store, msl)
 
+    # ... and on macOS 27 (an M2 Pro) the second of them does not wait for the reads: the build's rewrite has both order device memory as well
+    # (dm/gfx/tests/test_dmsh_ldsm_barriers.py; Tears of the Kingdom - Switch 2 Edition's movie network wrote channels 10 and 11 of whole threadgroups wrong, elsewhere each run)
+    def test_the_build_s_rewrite_takes_both_brackets(self):
+        import dmsh_rewrite
+        msl = dmsh_rewrite.ldsm_barriers(self.msl(mov(3, 0x40), inst(*self.LDSM_MT88), sts(0x20, 20)))
+        barriers = [m.start() for m in re.finditer(re.escape(dmsh_rewrite.LDSM_BARRIER_DEVICE), msl)]
+        reads = [m.start() for m in re.finditer(r'spvSubgroupShuffle\(', msl)]
+        self.assertEqual(len(barriers), 2, msl)
+        self.assertNotIn(dmsh_rewrite.LDSM_BARRIER, msl)
+        self.assertTrue(reads and barriers[0] < reads[0] and reads[-1] < barriers[1], msl)
+
 
 class Pokopia(Translated):
     """Pokemon Pokopia's encodings, on the register the atomic reads: F2FP.MERGE_C (22,886 shaders), F2I from a half (1,067), MEMBAR with ERRBAR (144)"""

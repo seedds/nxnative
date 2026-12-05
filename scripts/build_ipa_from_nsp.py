@@ -1159,6 +1159,34 @@ def scratch_work(default_dir, gid, environ=None):
         except OSError: pass
 
 
+SLOW_SCRATCH_FS = ('exfat', 'msdos')   # file systems macOS drives in user space (FSKit): a small file's life (create, write 40 KB, read, stat, delete) took 2.3 ms on an exFAT drive, 0.2 ms on the internal APFS disk
+SCRATCH_GB = 4   # the free space the system's temporary folder needs to take WORK: Metroid Prime 4 Beyond's 260,000 shaders had at most about 700 MB there at once
+
+
+def volume_fs(path):   # the file system of the volume holding path, as mount names it ('apfs', 'exfat', ...); '' when mount does not say
+    try: table = subprocess.run(['/sbin/mount'], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError): return ''
+    p, best = os.path.realpath(path), ('', '')
+    for on, fs in re.findall(r'^\S+ on (.+) \(([^,)]+)[^()]*\)$', table, re.M):
+        if (p == on or p.startswith(on.rstrip('/') + '/')) and len(on) > len(best[0]): best = (on, fs)
+    return best[1]
+
+
+def scratch_environ(tmp, environ=None):
+    """The environment scratch_work reads for the build folder's tmp/: the caller's, or, when it sets no WORK and tmp/ is on a volume SLOW_SCRATCH_FS names, one with WORK at the system's
+    temporary folder, which scratch_work gives a folder of this run's that it removes at the end. The shader steps make and delete about 17 small files a shader there (dmsh_build.py's
+    jobs, SPIR-V, MSL, AIR; the Vulkan and GL steps' TMPDIR), which on an exFAT drive kept fskitd and the kernel busy. tmp/ stays when that folder has less than SCRATCH_GB free"""
+    environ = os.environ if environ is None else environ
+    if (environ.get('WORK') or '').strip(): return environ
+    fs = volume_fs(tmp)
+    if fs not in SLOW_SCRATCH_FS: return environ
+    root = Path(tempfile.gettempdir())
+    if free_gb(root) < SCRATCH_GB:
+        say(f'the build folder is on a {fs} drive, where the shader steps\' small files are slow, but {root} has less than {SCRATCH_GB} GB free: they stay in {tmp}')
+        return environ
+    return dict(environ, WORK=str(root))
+
+
 def own_profile_folders(args, nsp_dir, app):
     """The folders this script writes a game's provisional and derived profiles to (profile_folder's choices: <NSP folder>/<title ID>_build/profile, <work dir>/profile, --profile-out),
     found without copying anything. A profile there is this script's own output, never a registered one, also when DM_GAMES_DIR reaches it (the bring-up recipe the script prints,
@@ -3415,7 +3443,7 @@ def layer_shaders(py, repo, api, name, roots, sh, key, logs, env, mac, options=(
     Returns the folder the host (DM_MSL_DIR) or build_ipa.sh (MSL_IOS) takes the libraries from. key: the inputs' fingerprint (None never reuses). Each target checks only its own
     stamp and complete outputs (<api>_shaders.metallib and <api>_shaders.tsv; sh/<api>.key for the Mac, sh/ios/<api>.key for iOS), and a dual-target run verifies both expected
     target outputs before publishing each stamp.
-    Otherwise the old output is deleted first, so a failed run leaves nothing for build_ipa.sh or the host to pick up; the translator's temporary files go to WORK (on the NSP folder's volume)"""
+    Otherwise the old output is deleted first, so a failed run leaves nothing for build_ipa.sh or the host to pick up; the translator's temporary files go to WORK (the build folder's tmp/, or the system's temporary folder when that is on an exFAT or FAT drive: scratch_environ)"""
     mac_out = mac_out or sh
     ios = sh / 'ios'; out = mac_out if mac else ios
     kf, kmac, log = ios / f'{api}.key', mac_out / f'{api}.key', logs / f'{api}_shaders.log'
@@ -4272,8 +4300,9 @@ def _main(args, cleanup):
     say('Mac app: the Mac shaders and the Mac host, packed into a Mac app; no iOS shaders, Xcode project or IPA' if mac_pack else 'Mac-only build for development: the Mac shaders and the Mac host, no iOS shaders, Xcode project or IPA' if mac else f'Xcode project: {project}' if prepare_xcode else f'output IPA: {out_ipa}')
     say(f'work folder (extracted game files in extract/, {"kept for the next build" if keep else "deleted after the IPA is built"}): {work}')
     xlate = repo / 'dm/gfx/tools/dmsh_xlate_bin/dmsh_xlate'
-    # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere
-    work_tmp = cleanup.enter_context(scratch_work(work / 'tmp', g.id))
+    # DM_GAME picks the profile; DM_ROOT points at <id>_build and WORK defaults to <id>_build/tmp unless caller WORK directs scratch elsewhere, or the system's temporary folder when
+    # <id>_build is on an exFAT or FAT drive (scratch_environ)
+    work_tmp = cleanup.enter_context(scratch_work(work / 'tmp', g.id, scratch_environ(work / 'tmp')))
     env.update(DM_GAME=g.id, DM_ROOT=str(work), WORK=str(work_tmp))
     logs = work / 'logs'
     check_prereqs(env, xlate, mac)

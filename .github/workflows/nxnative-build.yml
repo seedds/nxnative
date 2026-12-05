@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label; macos-26 uses Xcode 26.6 (Metal override may be needed)"
+        description: "Runner label; xcode-27 matches the required Xcode 27.2 Metal compiler"
         type: string
-        default: "macos-26"
+        default: "xcode-27"
       allow_other_metal:
         description: "Allow another Metal compiler than the locked Xcode 27.2 (shaders may render wrong)"
         type: boolean

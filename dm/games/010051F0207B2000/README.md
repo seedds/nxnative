@@ -28,7 +28,7 @@ The initial port rendered the first-run clock and region screens and the interac
 
 The ad-hoc-signed Mac app passed signature verification, loaded its bundled shader library and M4 Pro pipeline archive, and reached the island in the same setup route. The app logged an initial audio underrun burst during concurrent IPA packing. The next three 2,000-callback samples recorded zero underruns, including on the island.
 
-On the M4, the rebuilt 1.0.0 app (current 14,469-shader map) with the existing 1.0.0 save renders LSTR-512's saved face paint and the re-saved food and cloth items; its save writes `UgcFacePaint000.ugctex.zs` as 4303 bytes. The 1.0.4 app built from the base and the 1.0.4 update loads a native 1.0.4 save (the pre-work backup) through the island and resident screens; re-saving LSTR-512's face paint in that app wrote `UgcFacePaint000.ugctex.zs` as 4303 bytes (was 28) and the 3D Mii shows it. A save written by the 1.0.0 app crashes in the 1.0.4 update's save migration (open).
+On the M4, the rebuilt 1.0.0 app (current 14,469-shader map) with the existing 1.0.0 save renders the saved face paint and the re-saved food and cloth items; its save writes `UgcFacePaint000.ugctex.zs` as 4303 bytes. The 1.0.4 app built from the base and the 1.0.4 update loads a native 1.0.4 save (the pre-work backup) through the island and resident screens; re-saving the face paint in that app wrote `UgcFacePaint000.ugctex.zs` as 4303 bytes (was 28) and the 3D Mii shows it. A save written by the 1.0.0 app does not load directly in 1.0.4: the loading screen hangs (1.0.1 hangs too); loading and saving it once in 1.0.2 makes a save that 1.0.4 loads, and 1.0.4 then writes the 1.0.4 `Player.sav` layout (1,325,368 bytes, header `+8` 0x7838; the 1.0.0 save is 1,325,148/0x7830).
 
 J confirms a selection on the Mac keyboard and K goes back. WASD moves the cursor and Shift with the arrow keys moves the camera, equivalent to the controller's left and right sticks.
 
@@ -47,5 +47,5 @@ The unsigned IPA targets arm64 devices running iOS 26.0 or later. It includes th
 
 ## Open
 
-- The 1.0.4 update's save migration from a save written by the 1.0.0 app crashes on load; a native 1.0.4 save loads. The 1.0.4 frame-step match (30 fps today) and iOS build remain open.
+- Direct 1.0.0 -> 1.0.4 save migration hangs on the loading screen; 1.0.2 is the working bridge (1.0.1 hangs at the same loader). The 1.0.4 frame-step match (30 fps today) and iOS build remain open.
 - Standalone 1.0.0 startup, Mii creation and later gameplay, and iOS device validation remain open.

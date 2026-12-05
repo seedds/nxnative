@@ -19,9 +19,9 @@ The game sets present interval 1 itself, so it presents at 60 Hz with no frame-s
 
 ## Files and shaders
 
-- The shader split finds 56,834 shaders. The build translated 56,644 and lost none without a failure. The 190 that fail:
-  - 185 contain Ampere opcode `0x310`, an FP64 conversion (`F2F.F64.F32` by its size fields), which the translator does not implement. All 37 shaders the game failed to load in play contain it, among them `Npc_Zelda_Torch`, `Demo910_Torch`, `DgnObj_IvyBurn`, `EftLoc_MiasmaAppearance` and six `material.Product.140` vertex shaders: torch and fire effects are missing. The same shaders also use opcodes `0x229`, `0x22b`, `0x228`, `0x629`, `0x62b`, `0xa28` and `0xa2b`, none registered; reading them as double-precision ALU operations is not yet confirmed against an sm_86 table.
-  - 5 are roulibr compute shaders without `0x310`. The log gives "more deferred register writes pending at once than shadow registers" for 4 of them. None of the movie's 13 shaders is among them.
+- The shader split finds 56,834 shaders. With chain `3d18ff34249f` the build translated 56,644 and lost none without a failure. 190 failed:
+  - Resolved: 185 effect shaders used double precision, which the translator lacked: F2F to and from F64 (`0x310`), and DADD, DMUL and DFMA in operand forms 1, 3 and 5 (`0x229`/`0x629`, `0x228`/`0xa28`, `0x22b`/`0x62b`/`0xa2b`). They read c1 constants as double pairs, and every instruction is RN, unguarded and without modifiers. All 37 shaders the game failed to load in play are among them, including `Npc_Zelda_Torch`, `Demo910_Torch`, `DgnObj_IvyBurn`, `EftLoc_MiasmaAppearance` and six `material.Product.140` vertex shaders, which were the missing torch, fire and miasma effects. Since [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696), they translate, lowered to FP32 as on Switch 1, and the effects render (2026-12-04, below).
+  - Current: 5 roulibr compute shaders from `roulibr_nvn.dat`. 4 of them (`738a7ae40b71def4`, `ab432a6f2ceb2edb`, `32a8e9fb72b6396c`, `37263a996082ba77`) fail with "more deferred register writes pending at once than shadow registers". The fifth, `f5aa4f8bf92f407b`, fails on `I2F.F32.U64.RP` from a constant buffer pair (c1[0]), because `AI2f64` takes only a register pair. None of the movie's 13 shaders is among them, and no game log has asked for them.
 - The pre-rendered cutscenes are VP9 1920×1080 movies. Their 13 upscaling shaders are in `Lib/Rouleau/rouleau_resource-legacy.Nin_Ounce_NVN2.sarc.zs`, which the split reads since [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper).
 - Most RomFS files are zstd with dictionaries (`Pack/ZsDic.pack.zs`), as on Switch 1.
 
@@ -32,16 +32,16 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 ## Testing
 
 - 2026-12-03, Apple M3 Max, macOS 27.2.1, provisional profile with the keys above. Played through the prologue. The opening pre-rendered cutscene plays (before the split fix it was black). In the cutscene run the game presented at 60 Hz (300-frame samples at p99 16.67 to 50 ms) with peak memory 5,960 MiB. Fire and torch effects were missing (the FP64 shaders above). That run printed 40 `[RED]` lines: 39 for shaders that failed to translate, and one `program has no vertex shader`.
+- 2026-12-04, same Mac, built on main `0dfd81e44` with #3696 (chain `b30997c1d3d3`). Torches, fire and miasma render. A clean run from a new file played the prologue to the opening cutscene. The game kept 60 Hz throughout, at 300-frame samples: frame time p50 16.66 ms (at most 16.71), p95 17.42 ms (at most 26.47), interval p99 17.86 ms (20.31 at the 90th percentile, one sample at 51.95). Peak memory was 5,898 MiB in play and 6,379 MiB in the cutscene. The cutscene runs at 30 Hz, its movie's rate: the decoder kept real time (20.00 s of pictures in 20.00 s). The run printed no `[RED]` lines in about 36,000 frames. The sword-hit and enemy sounds, which seemed missing in the first run, play. Its input was recorded with `DM_REC` for the regress route.
 - The iPhone and iPad are untested. The 12.9 GB reservation (`mem_reserve`) needs an entitlement that raises iOS's address-space limit, as [Kirby and the Forgotten Land's Switch 2 Edition](../04004D300C5AE001/README.md) describes.
 
 ## Open
 
-- FP64 Ampere instructions (`0x310` and the double ALU opcodes above): the missing fire, torch and miasma effects.
 - The 5 roulibr compute shaders that fail, and whether any movie or resolution uses them.
-- Sword-hit and enemy sounds may be missing. The log shows no `[RED]`, no unimplemented call and no underrun. Not compared with the Switch 1 version.
-- Whether the scene before the opening cutscene is too dark because of the missing effect shaders. Not checked.
+- Whether the scene before the opening cutscene was too dark only because of the missing effect shaders. Not rechecked since they render.
 
 ## Found on this game
 
 - [The NRO capture booted before the heap check](../../../docs/reference/memory.md#the-nro-capture-booted-before-the-heap-check): the NSP script now runs a provisional profile's heap check before the NRO capture boot.
 - [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper): the movie shaders in the Rouleau archive.
+- [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696): the FP64 effect shaders.

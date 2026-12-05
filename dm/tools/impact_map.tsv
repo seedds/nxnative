@@ -146,7 +146,14 @@ dm/gfx/tools/kit.py	shader:stage:*	KIT archive input to shader scanning
 dm/gfx/tools/dmsh_mesh.py	shader:stage:gs	passthrough geometry composed into a mesh shader
 dm/host/hle_fpslock.c	present:*	build-gated engine frame limits and dynamic resolution
 dm/host/hle_uecvar.c	present:*	Unreal console variables found by name; the texture pool (profile ue_texture_pool)
+dm/tools/loader_census.py	*:*	shared ARM64 ADRP and relocation helpers used by NSO scanners
+dm/tools/fps_target.py	present:*	target frame-rate fixups for Intelligent Systems and RE Engine games
 dm/tools/ue_cvar.py	present:*	Unreal console-variable fixups for frame limits, present intervals and texture pools
+dm/tools/ue_fixed_rate.py	present:*	Unreal UEngine::FixedFrameRate fixups for frame limits
+dm/tools/ue_malloc.py	*:*	Unreal FMallocBinned3 constructor cuts in the rewriter
+dm/tools/ue_ring.py	api:nvn	Unreal NVN dynamic buffer ring-size cuts in the rewriter
+dm/tools/unity_bucket.py	*:*	Unity ALLOC_BUCKET reservation-limit cuts in the rewriter
+dm/tools/unity_fps.py	present:*	Unity targetFrameRate, vSyncCount and NVN vblank fixups
 dm/gfx/tools/mvgl.py	api:gl	MVGL archive input to OpenGL shader scanning
 dm/gfx/tools/mvgl.py	shader:stage:*	MVGL archive input to NVN shader scanning
 dm/gfx/tools/smash_arc.py	*:*	Smash archive input to shader and NRO scanning

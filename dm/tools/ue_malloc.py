@@ -19,22 +19,13 @@ registered cuts. Unreal Engine 3 (Batman: Arkham Knight) inlines the constructor
 Usage on its own: ue_malloc.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loader_census import adrp_page, got_values, is_adrp
+
 LAYOUTS = {17: 'Unreal Engine 4.24', 19: 'Unreal Engine 4.26 / 4.27', 22: 'Unreal Engine 5',
            23: 'Unreal Engine 4.27 with async trim', 26: 'Unreal Engine 5.5 / 5.6'}   # the getter's slot → the slot layouts of hle_uemalloc.c
 TYPE_NAME = b'14FMallocBinned3\0'
 RET, NOP = 0xD65F03C0, 0xD503201F
-
-def relocated(img):
-    """{offset: value} of the image's relative relocations (RELA R_AARCH64_RELATIVE and RELR, whose addend is in place); a word not in it holds its value in place"""
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from loader_census import got_values
-    return got_values(img)
-
-def adrp_page(w, pc):
-    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
-    if imm & (1 << 32): imm -= 1 << 33
-    return (pc & ~0xFFF) + imm
-def is_adrp(w, rd=None): return (w & 0x9F000000) == 0x90000000 and (rd is None or w & 31 == rd)
 
 def publication(word, ctor, text_end, data_off, data_end, rel):
     """Match the constructor's final stores: global = this; **got_slot = &global."""
@@ -82,7 +73,7 @@ def find(img, text_end, ro_off, data_off, data_end=None):
         if a % 4 == 0 and a >= 4 and is_adrp(word(a - 4), 0) and adrp_page(word(a - 4), a - 4) == s & ~0xFFF: getters.append(a - 4)
     if len(getters) != 1: return None, None, None, None, f'[RED] FMallocBinned3 name at {s:#x}: {len(getters)} getters'
     g = getters[0]
-    rel = relocated(img)
+    rel = got_values(img)
     value = lambda a: rel.get(a, struct.unpack_from('<Q', img, a)[0])
     slots = [o for o, v in rel.items() if v == g and o >= data_off]
     a = data_off - 8

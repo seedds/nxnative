@@ -19,22 +19,15 @@ ROBOT WARS Y, Super Monkey Ball Banana Rumble, Monster Train 2) keeps no table a
 Usage on its own: unity_fps.py <module>... (what it finds in each)"""
 import os, re, struct, sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from loader_census import adrp_page, got_values, is_adrp
+
 TFR, VSYNC = 'UnityEngine.Application::set_targetFrameRate', 'UnityEngine.QualitySettings::get_vSyncCount'
 RET = 0xD65F03C0
 
-def adrp_page(w, pc):
-    imm = ((((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)) << 12
-    if imm & (1 << 32): imm -= 1 << 33
-    return (pc & ~0xFFF) + imm
-def is_adrp(w): return (w & 0x9F000000) == 0x90000000
 def branch(w, pc):   # the target of b / bl at pc
     off = (w & 0x3FFFFFF) << 2
     return pc + (off - (1 << 28) if off & (1 << 27) else off)
-
-def relocated(img):
-    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    from loader_census import got_values
-    return got_values(img)
 
 def icall_table(img, rel, ro_off, data_off):
     """{internal call name: native function offset} from the name table and the function table right after it, or {} when main has neither (not Unity, or another layout)"""
@@ -273,7 +266,7 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
 
 def find(img, text_end, ro_off, data_off):
     """Return the recognized frame-rate settings and a reason. A known internal call with an unread setter or getter gives a red reason."""
-    rel = relocated(img)
+    rel = got_values(img)
     calls = icall_table(img, rel, ro_off, data_off) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
     out, why = {}, []
     if TFR in calls:

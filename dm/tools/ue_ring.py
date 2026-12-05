@@ -18,27 +18,26 @@ TRIANGLE STRATEGY.
 Usage on its own: ue_ring.py <module>... (what the chain finds in each)"""
 import re, struct, sys, os
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import loader_census
+
 NAME = 'nvn.NumBufferedFrames'
 COPIES = 4
 BACK = 0x200   # how far before the load the constructor's start of the object can be
-
-def adrp_page(w, pc):
-    if w & 0x9F000000 != 0x90000000: return None
-    imm = (((w >> 5) & 0x7FFFF) << 2) | ((w >> 29) & 3)
-    if imm & (1 << 20): imm -= 1 << 21
-    return (pc & ~0xFFF) + (imm << 12)
 
 def registered(img, text_end, name):
     """The address of the int registered under the name at offset `name` of the image, or None: adrp + add x1 of the name, then adrp + add x2 within 8 instructions"""
     add = struct.pack('<I', 0x91000021 | (name & 0xFFF) << 10)
     found, a = set(), -1
     while (a := img.find(add, a + 1, text_end)) >= 0:
-        if a % 4 or a < 4 or adrp_page(struct.unpack_from('<I', img, a - 4)[0], a - 4) != name & ~0xFFF: continue
+        if a % 4 or a < 4: continue
+        r = loader_census.adrp(struct.unpack_from('<I', img, a - 4)[0], a - 4)
+        if r is None or r[1] != name & ~0xFFF: continue
         for k in range(a + 4, min(a + 36, text_end - 4), 4):
             w, x = struct.unpack_from('<2I', img, k)
-            page = adrp_page(w, k)
-            if page is not None and w & 31 == 2 and x & 0xFFC003FF == 0x91000042:
-                found.add(page + ((x >> 10) & 0xFFF))
+            r = loader_census.adrp(w, k)
+            if r is not None and r[0] == 2 and x & 0xFFC003FF == 0x91000042:
+                found.add(r[1] + ((x >> 10) & 0xFFF))
                 break
     return found.pop() if len(found) == 1 else None
 
@@ -77,17 +76,15 @@ def loads(img, text_end, var):
         a = m.start()
         if a % 4 or a + 20 > text_end: continue
         adrp, w2, w3, w4 = struct.unpack_from('<4I', img, a + 4)
-        page = adrp_page(adrp, a + 4)
-        if page is None: continue
-        n = adrp & 31
+        r = loader_census.adrp(adrp, a + 4)
+        if r is None: continue
+        n, page = r
         if w2 & 0xFFC00000 == 0xB9400000 and (w2 >> 5) & 31 == n:   # ldr wM, [xN, #lo]
             if page + ((w2 >> 10) & 0xFFF) * 4 != var: continue
             load, st = a + 8, w3
         elif w2 & 0xFFC00000 == 0xF9400000 and (w2 >> 5) & 31 == n and w2 & 31 == n and w3 & 0xFFFFFC00 == 0xB9400000 and (w3 >> 5) & 31 == n:   # ldr xN, [xN, #got]; ldr wM, [xN]
             if got is None:
-                sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-                from loader_census import got_values
-                got = got_values(img)
+                got = loader_census.got_values(img)
             if got.get(page + ((w2 >> 10) & 0xFFF) * 8) != var: continue
             load, st = a + 12, w4
         else: continue

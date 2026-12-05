@@ -382,6 +382,8 @@ struct InfoButton: View {
                     .padding(14)
             }
             .scrollBounceBehavior(.basedOnSize)
+            // The popover has a minimum height; a one-line note is centred in it rather than pinned to the top.
+            .defaultScrollAnchor(.center, for: .alignment)
             .presentationCompactAdaptation(.popover)
         }
         #endif

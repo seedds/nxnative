@@ -102,9 +102,16 @@ class RawLast(Translated):
         self.assertTrue(find_sig and 'thread uint&' not in find_sig.group(1), msl[:1500])
         find = msl[msl.index('dmsh_raw_find('):msl.index(name + '(')]
         self.assertIn('>> uint(21)', find)
-        # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written
+        # Miss path shifts Slot A -> Slot B and refreshes Slot A; all 10 register cache words are written.
+        # Slot B (cw[0..4]) is allocated before Slot A (cw[5..9]) so LLVM SROA emits Slot B PHIs first,
+        # avoiding a write-before-read parallel-copy hazard on Apple's G13/G14 backend (#3524).
+        miss = helper[helper.index('dmsh_raw_find('):]
         for w in cw:
-            self.assertRegex(helper, re.escape(w) + r' = ')
+            self.assertRegex(miss, re.escape(w) + r' = ')
+        self.assertRegex(miss, re.escape(cw[5]) + r' = as_type<uint>\(_\d+\);')
+        self.assertLess(miss.index(f'{cw[0]} = '), miss.index(f'{cw[5]} = '), miss)
+        self.assertIn(f'as_type<float>({cw[5]})', fast)   # fast path checks Slot A (cw[5..7]) before Slot B (cw[0..2])
+        self.assertLess(fast.index(f'as_type<float>({cw[5]})'), fast.index(f'as_type<float>({cw[0]})'), fast)
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_reads_on_gpu(self):
@@ -380,6 +387,18 @@ class RawCoalesced(Translated):
         body = msl[off_fn.end():msl.index('\n}\n', off_fn.end())]
         self.assertNotIn('dmsh_raw_find(', body)
         self.assertEqual(len(re.findall(rf'\b{off_fn.group(1)}\(', main)), 4, main)
+
+    def test_ampere_task_mesh_stage_skips_coalescing(self):
+        # Native Ampere task/mesh stages carry stage_memory (QueryAmpereStageMemory() != null) and skip
+        # BuildRawCoalesceGroups to avoid Apple's G13/G14 mesh backend miscompilation of dmsh_raw_base (#3524).
+        def ldg_off(rd, off):
+            return (LDG_PT[0], (LDG_PT[1] & ~(0xff << 16) & ~(0xffffff << 40)) | rd << 16 | off << 40)
+        code = (s2r_tid(9), s2r_tid(5),
+                ldg_off(6, 0), ldg_off(7, 4), ldg_off(8, 16), ldg_off(10, 32),
+                sts(6, 0), sts(7, 4), sts(8, 8), sts(10, 12))
+        msl = self.translate(b''.join(inst(*waiting(i)) for i in code) + inst(*EXIT), shared=0x1000, stage_memory=[0, 0, 0, 0, 0])
+        self.assertNotIn('dmsh_raw_base(', msl)
+        self.assertTrue(HELPER2.search(msl), msl[:3000])
 
     @unittest.skipUnless(shutil.which('xcrun') and sys.platform == 'darwin', 'needs Metal')
     def test_coalesced_reads_and_boundary_straddles_on_gpu(self):

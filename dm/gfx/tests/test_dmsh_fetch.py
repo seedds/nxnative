@@ -127,6 +127,8 @@ class TiledSample(unittest.TestCase):
             ('emulated RTZ projective decal', FS_RTZ_PROJ),
             ('scaled reciprocal projective', FS_TILED),
             ('gl_FragCoord with offset', FS_POS.replace('float2 _286 = float2(_55, _57);', 'float _58 = _55 + 0.5;\n    float2 _286 = float2(_58, _57);')),
+            # the clip w computed in the shader from varyings (Xenoblade Chronicles: Definitive Edition's map decals: a matrix product, then 1 / w)
+            ('reciprocal of a computed clip w', FS_RTZ_PROJ.replace('    float _57 = in.m_35.w;\n', '    float _56 = in.m_35.z * 0.5;\n    float _57 = fma(in.m_35.x, 0.25, _56);\n')),
         ):
             with self.subTest(why=why):
                 v, meta = dmsh_fetch.fold(src, BINDINGS)
@@ -284,7 +286,8 @@ class ProjectiveSample(unittest.TestCase):
 
     def test_not_rewritten(self):
         for why, src, want in (('a name assigned twice', FS.replace('    float2 _309', '    _69 = 0.5;\n    float2 _309'), 'no rewritable sample'),
-                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), 'no rewritable sample'),
+                               # divided by a varying's .z: no proof, but a reciprocal of a value from varyings, so a 'tiled' call as the two below (read from the tile only after ORDER_FRAGMENTS_TILED)
+                               ('w from another output', FS.replace('float _57 = in.m_35.w;', 'float _57 = in.m_35.z;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
                                ('x from another output', FS.replace('float4 m_35 [[user(locn4)]];', 'float4 m_35 [[user(locn4)]];\n    float4 m_36 [[user(locn5)]];').replace('float _59 = in.m_35.x;', 'float _59 = in.m_36.x;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}]),
                                ('not divided by w', FS.replace('float _67 = 1.0 / _57;', 'float _67 = 2.0 / _57;'), [{'fc': 0, 'tex_reg': 0, 'tiled': 1}])):
             with self.subTest(why=why):

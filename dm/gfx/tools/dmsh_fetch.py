@@ -194,12 +194,14 @@ _VAR_REF = re.compile(r'\b_\d+\b')
 
 def _screen_uv_vars(text):
     """Variables in main0's body whose 2D value is derived from screen-space coordinates: either both gl_FragCoord.x and gl_FragCoord.y, or both components projected by a
-    reciprocal of an interpolated varying's .w (including through emulated round-toward-zero products, FTZ flushes, fma, clamps, or uniform scales/offsets). A single forward
+    reciprocal of an interpolated varying's .w, or of a value the shader computes from interpolated varyings (a clip position's w from a matrix product: Xenoblade Chronicles:
+    Definitive Edition's map decals), including through emulated round-toward-zero products, FTZ flushes, fma, clamps, or uniform scales/offsets. A single forward
     pass over statements; bool declarations are skipped so screen-space dither/branch tests never taint unrelated mesh UVs. Used to emit 'tiled' fetch calls automatically
     without per-game bf_want.tsv opt-in (nvn_mtl.m fb_tile_plan reads them from the tile only after ORDER_FRAGMENTS_TILED)."""
     if 'gl_FragCoord.' not in text and '/' not in text: return set()
     # text starts with dm_body_main0's own '{', so start depth at -1 to put top-level body statements at depth 0
-    var_w, taint, depth = set(), {}, -1   # taint bits: 1 = gl_FragCoord.x, 2 = gl_FragCoord.y, 4 = varying .w reciprocal, 8 = confirmed 2D screen UV
+    var_w, var_dep, taint, depth = set(), set(), {}, -1   # taint bits: 1 = gl_FragCoord.x, 2 = gl_FragCoord.y, 4 = varying .w reciprocal, 8 = confirmed 2D screen UV
+    # var_dep: values computed from interpolated varyings (in.m_X), whose reciprocal projects as a varying .w's does
     for raw in text.splitlines():
         s = raw.strip()
         if not s: continue
@@ -216,6 +218,8 @@ def _screen_uv_vars(text):
             var_w.add(lhs)
         elif depth == 0:
             var_w.discard(lhs)
+        if 'in.m_' in rhs or any(v in var_dep for v in refs): var_dep.add(lhs)
+        elif depth == 0: var_dep.discard(lhs)
         t = 0
         f2 = _FLOAT2.match(rhs)
         if f2:
@@ -232,7 +236,7 @@ def _screen_uv_vars(text):
             if '/' in rhs:
                 for dm in _DIV_DEN.finditer(rhs):
                     den = dm.group(1)
-                    if den in var_w or den.endswith('.w'): t |= 4
+                    if den in var_w or den in var_dep or den.endswith('.w'): t |= 4
             for v in refs:
                 t |= taint.get(v, 0)
         if t: taint[lhs] = (taint.get(lhs, 0) | t) if depth else t

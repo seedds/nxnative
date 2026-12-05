@@ -1,0 +1,153 @@
+# Builds one game from a file at a Dropbox link, with the IPA and RomFS.img apart (--romfs separate), and uploads both to Dropbox.
+# Put this file at .github/workflows/build-game.yml in a PRIVATE repository.
+# Manual only (workflow_dispatch): never on pull requests, so a PR can never read the secrets.
+# Secrets: GAME_URL (Dropbox share link of a .nup file, a dump folder as .zip, or a folder of NSPs as .zip), and for the upload either
+#          DROPBOX_REFRESH_TOKEN + DROPBOX_APP_KEY + DROPBOX_APP_SECRET (lasts), or DROPBOX_TOKEN (an access token: Dropbox ends it about 4 hours after it was made).
+# NSP packages also need prod.keys; a NUP or a dump does not (README). Ask for the keys step if you use NSPs.
+# Untested: GitHub's runners are virtual Macs without Metal 4 (see tests.yml), so a step that needs the GPU may fail.
+name: build-game
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-game
+  cancel-in-progress: false
+
+env:
+  DEVELOPER_DIR: /Applications/Xcode_27.2.app/Contents/Developer   # as in tests.yml
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 300
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.14'
+          cache: pip
+          cache-dependency-path: .github/requirements/tools.txt
+      - name: Install the Python packages and the Metal toolchain
+        run: |
+          python -m pip install -r .github/requirements/tools.txt
+          xcodebuild -downloadComponent MetalToolchain
+      - name: Download the game from the Dropbox link
+        env:
+          GAME_URL: ${{ secrets.GAME_URL }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/game"
+          cd "$RUNNER_TEMP/game"
+          url="${GAME_URL/dl=0/dl=1}"          # dl=1 gives the file itself, not the preview page
+          curl -fsSL --retry 3 -OJ "$url"       # -J keeps the file name Dropbox sends
+          for z in *.zip; do [ -e "$z" ] && unzip -q "$z" && rm "$z"; done || true
+          ls -lh                                 # names and sizes only
+          df -h "$RUNNER_TEMP"                   # the build writes the RomFS image beside the game: watch the free space
+      - name: Build (IPA without the game files, RomFS.img kept beside it)
+        run: python3 scripts/build_ipa_from_nsp.py "$RUNNER_TEMP/game" --platform ios --romfs separate
+      - name: Collect the IPA and RomFS.img
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP/game"
+          ipa=$(ls -t ./*.ipa | sed -n 1p)
+          img=$(ls -t ./*_build/extract/*/RomFS.img | sed -n 1p)   # the newest extraction
+          # Move, not copy: no second full-size image on the runner's disk.
+          mv "$ipa" "$RUNNER_TEMP/NxNative.ipa"
+          mv "$img" "$RUNNER_TEMP/RomFS.img"
+          cd "$RUNNER_TEMP"
+          rm -rf game                                              # the game files are not needed for the upload
+          ls -lh NxNative.ipa RomFS.img
+          df -h "$RUNNER_TEMP"
+      - name: Upload IPA and RomFS to Dropbox
+        env:
+          DROPBOX_REFRESH_TOKEN: ${{ secrets.DROPBOX_REFRESH_TOKEN }}
+          DROPBOX_APP_KEY: ${{ secrets.DROPBOX_APP_KEY }}
+          DROPBOX_APP_SECRET: ${{ secrets.DROPBOX_APP_SECRET }}
+          DROPBOX_TOKEN: ${{ secrets.DROPBOX_TOKEN }}
+          DROPBOX_FOLDER: /NxNative/${{ github.run_number }}-${{ github.run_id }}
+          IPA_PATH: ${{ runner.temp }}/NxNative.ipa
+          ROMFS_PATH: ${{ runner.temp }}/RomFS.img
+        run: |
+          set -euo pipefail
+          python -m pip install --disable-pip-version-check dropbox
+
+          python - <<'PY'
+          import os
+          import time
+          from pathlib import Path
+          import dropbox
+          from dropbox.files import CommitInfo, UploadSessionCursor, WriteMode
+
+          if os.environ.get("DROPBOX_REFRESH_TOKEN"):
+              dbx = dropbox.Dropbox(
+                  oauth2_refresh_token=os.environ["DROPBOX_REFRESH_TOKEN"],
+                  app_key=os.environ["DROPBOX_APP_KEY"],
+                  app_secret=os.environ["DROPBOX_APP_SECRET"],
+              )   # renews its own access token, however long the build took
+          elif os.environ.get("DROPBOX_TOKEN"):
+              dbx = dropbox.Dropbox(os.environ["DROPBOX_TOKEN"])
+          else:
+              raise SystemExit("Missing Dropbox secrets: DROPBOX_REFRESH_TOKEN with DROPBOX_APP_KEY and DROPBOX_APP_SECRET, or DROPBOX_TOKEN")
+
+          # Verify the secrets before the upload, not after it.
+          dbx.users_get_current_account()
+
+          files = [Path(os.environ["IPA_PATH"]), Path(os.environ["ROMFS_PATH"])]
+          folder = dbx.files_create_folder_v2(os.environ["DROPBOX_FOLDER"].rstrip("/"), autorename=True).metadata.path_display
+
+          CHUNK = 64 * 1024 * 1024   # a multiple of 4 MiB, under Dropbox's 150 MB limit per request
+
+          def retry(fn, tries=4):
+              for n in range(tries):
+                  try:
+                      return fn()
+                  except Exception as e:
+                      if n == tries - 1:
+                          raise
+                      print(f"  retry after {type(e).__name__}", flush=True)
+                      time.sleep(5 * (n + 1))
+
+          for local_path in files:
+              if not local_path.is_file() or local_path.stat().st_size == 0:
+                  raise SystemExit(f"Missing or empty output file: {local_path}")
+              size = local_path.stat().st_size
+              remote_path = f"{folder}/{local_path.name}"
+              print(f"Uploading {local_path.name} ({size:,} bytes)...", flush=True)
+
+              with local_path.open("rb") as f:
+                  first = f.read(CHUNK)
+                  session = retry(lambda: dbx.files_upload_session_start(first))
+                  cursor = UploadSessionCursor(session_id=session.session_id, offset=len(first))
+                  while size - cursor.offset > CHUNK:
+                      chunk = f.read(CHUNK)
+                      retry(lambda: dbx.files_upload_session_append_v2(chunk, cursor))
+                      cursor.offset += len(chunk)
+                      print(f"  {cursor.offset * 100 // size}%", flush=True)
+                  last = f.read()
+                  retry(lambda: dbx.files_upload_session_finish(
+                      last, cursor, CommitInfo(path=remote_path, mode=WriteMode.overwrite, mute=True)))
+              print(f"Uploaded: {remote_path}")
+
+          # Verify both files exist remotely, with the size they have here.
+          for local_path in files:
+              remote_path = f"{folder}/{local_path.name}"
+              metadata = dbx.files_get_metadata(remote_path)
+              if metadata.size != local_path.stat().st_size:
+                  raise SystemExit(f"Size mismatch for {remote_path}: {metadata.size:,} in Dropbox, {local_path.stat().st_size:,} here")
+              print(f"Verified: {metadata.path_display} ({metadata.size:,} bytes)")
+
+          print("SUCCESS: NxNative.ipa and RomFS.img uploaded and verified.")
+          PY
+      - name: Clean up
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/game" "$RUNNER_TEMP/NxNative.ipa" "$RUNNER_TEMP/RomFS.img"

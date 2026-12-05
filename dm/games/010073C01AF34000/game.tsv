@@ -1,0 +1,40 @@
+# LEGO Horizon Adventures 1.4.0 (v262144), Nintendo SDK 16.2.0, Unreal Engine 5 and NVN.
+# These settings were used for the Mac prologue playtest.
+
+# ---- Identity ----
+title_id	010073C01AF34000
+program_id	010073C01AF34000
+
+# ---- App ----
+name	LEGO® Horizon Adventures™
+ipa	LegoHorizonAdventures.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.4.0	main=c6f56735e3837278923ce2bde4ce275a	subsdk0=ff0149d0b5e882b87c2f06a981302b13	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Glow/Content/Paks/Glow-Switch.pak
+zip_store	.bk2:.pak:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The game uses virtual address memory with a 4.375 GiB profile alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 20 MiB of system resource.
+sys_resource	0x1400000
+
+# ---- Shader split ----
+# the decoded shader code archives: the engine's global shaders and the game's material shaders
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	LEGO® Horizon Adventures™ shaders
+
+# ---- Address region check ----
+# The game sets NVN near depth to zero during startup.
+depth_mode	zero

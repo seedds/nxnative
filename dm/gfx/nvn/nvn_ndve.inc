@@ -81,8 +81,9 @@ static struct {
     uint64_t wrs;        // GPU address of the resampler's weights this frame (storage buffer register 2 of 4f41ccf2)
     // DM_NDVE_ENGINE=check: the engine's network and resampler into images of their own beside the game's, compared texel by texel (ndve_compare)
     id<MTLTexture> shadow, shadow_rs, game_out, game_rs;   // the engine's network output and resampled picture; the game's, to compare once its dispatch has run
-    id<MTLBuffer> cnt;   // uint32: network texels that differ, the largest difference; the same for the resampler
+    id<MTLBuffer> cnt;   // check, per picture: uint32 texels that differ, that differ by more than 1/255, their sum (1/256), the largest (1/1023)
     uint64_t chk_net, chk_rs;   // frames compared
+    char dump[512];             // the Mac's DM_CTL "ndvedump <path>": at the network's next comparison, both images written raw (the path, and the path with ".game")
 } g_nd;
 static int ndve_mode(void) { static int m = -1; if (m < 0) m = sw_mode("DM_NDVE_ENGINE", 1); return m; }   // on by default; 0 off, ab (DM_AB phases)
 // DM_NDVE_ENGINE=check: the game's dispatches run, and the engine computes the same frame beside them into images of its own, compared with the game's (logged every 300 frames)
@@ -209,23 +210,56 @@ static id<MTLTexture> ndve_shadow(id<MTLTexture> like) {
     d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite; d.storageMode = MTLStorageModePrivate;
     id<MTLTexture> t = [g_dev newTextureWithDescriptor:d]; res_add(t); return t;
 }
-// DM_NDVE_ENGINE=check: the game's image a against the engine's b, into counters slot (0 network, 1 resampler); every 300 frames the totals so far
+// DM_NDVE_ENGINE=check: the game's image a against the engine's b, into counters slot (0 network, 1 resampler); every 300 frames a line with the window's numbers, then
+// the counters start over: the texels that differ at all (an f16 image differs in the low bits wherever the translated shaders round another way), those that
+// differ by more than 1/255 in a component (a line is red when there are any), the mean of those differences and the largest
 static void ndve_compare(id<MTLTexture> a, id<MTLTexture> b, int slot) {
-    if (!g_nd.cnt) { g_nd.cnt = [g_dev newBufferWithLength:16 options:MTLResourceStorageModeShared]; memset(g_nd.cnt.contents, 0, 16); res_add(g_nd.cnt); }
+    if (!g_nd.cnt) { g_nd.cnt = [g_dev newBufferWithLength:64 options:MTLResourceStorageModeShared]; memset(g_nd.cnt.contents, 0, 64); res_add(g_nd.cnt); }
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = (id<MTL4ComputeCommandEncoder>)enc_c_begin();
     id<MTL4ArgumentTable> at = g_nd.at; [ce setArgumentTable:at];
-    [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1]; at_addr(at, g_nd.cnt.gpuAddress + 8 * slot, 1, "NDVE compare table slot", 0);
+    [ce setComputePipelineState:g_nd.ps[NK_CMP]]; [at setTexture:a.gpuResourceID atIndex:0]; [at setTexture:b.gpuResourceID atIndex:1];
+    at_addr(at, g_nd.cnt.gpuAddress + 16 * slot, 1, "NDVE compare table slot", 0); at_addr(at, g_nd.cnt.gpuAddress + 16 * slot + 12, 2, "NDVE compare table slot", 0);
     [ce dispatchThreadgroups:MTLSizeMake((a.width + 15) / 16, (a.height + 15) / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [ce barrierAfterStages:MTLStageDispatch beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
+    bs_texs dx; memset(&dx, 0, sizeof dx); NSMutableArray *db = [NSMutableArray array], *dp = [NSMutableArray array];   // ndvedump: the images' buffers and files
+    if (!slot && g_nd.dump[0]) {
+        char dpath[512]; snprintf(dpath, sizeof dpath, "%s", g_nd.dump); g_nd.dump[0] = 0;
+        id<MTLTexture> imgs[2] = {b, a};
+        for (int i = 0; i < 2; i++) {
+            uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+            if (!texraw_params(imgs[i], &w, &h, &fmt, &row, &ns, &bo)) continue;
+            id<MTLBuffer> bf = [g_dev newBufferWithLength:(NSUInteger)row * h * ns options:MTLResourceStorageModeShared];
+            if (!bf) continue;
+            res_add(bf); res_commit(); texraw_copies(ce, imgs[i], w, h, ns, bf, bo);
+            dx.w[dx.n] = w; dx.h[dx.n] = h; dx.fmt[dx.n] = fmt; dx.row[dx.n] = row; dx.ns[dx.n] = ns; dx.n++;
+            [db addObject:bf]; [dp addObject:[NSString stringWithFormat:@"%s%s", dpath, i ? ".game" : ""]];
+        }
+    }
+    [ce barrierAfterStages:MTLStageDispatch | MTLStageBlit beforeQueueStages:MTLStageAll visibilityOptions:resource_vis()];
     enc_c_end(ce);
     args_dirty_all();
-    uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
-    if (++*n % 300 == 0) {
-        const uint32_t *c = (const uint32_t *)g_nd.cnt.contents;
-        MLOG("%sNDVE engine check, %s, %llu frames compared: %u texels of the engine's %lux%lu differ from the game's (largest difference %u/1023)", c[2 * slot] ? "[RED] " : "",
-             slot ? "resampler" : "network", (unsigned long long)*n, c[2 * slot], (unsigned long)a.width, (unsigned long)a.height, c[2 * slot + 1]);
+    if (dx.n) {
+        bs_texs cdx = dx; NSMutableArray *cdb = [db copy], *cdp = [dp copy];
+        [g_commit_blocks addObject:^{   // as the submission completes: both hold the frame compared
+            for (int i = 0; i < cdx.n; i++) {
+                BOOL ok = texraw_file(cdb[i], cdx.w[i], cdx.h[i], cdx.fmt[i], cdx.row[i], cdx.ns[i], cdp[i]); res_remove(cdb[i]);
+                MLOG("[texraw] ndvedump: %ux%u format %u → %s%s", cdx.w[i], cdx.h[i], cdx.fmt[i], ((NSString *)cdp[i]).UTF8String, ok ? "" : " (could not be written)");
+            }
+        }];
     }
+    uint64_t *n = slot ? &g_nd.chk_rs : &g_nd.chk_net;
+    if (++*n % 300 == 0) {   // what the GPU has counted so far (this frame's comparison is still to run)
+        uint32_t *c = (uint32_t *)g_nd.cnt.contents + 4 * slot;
+        MLOG("%sNDVE engine check, %s, %llu frames compared: of the last 300, %u texels of the engine's %lux%lu differ from the game's, %u by more than 1/255 (mean difference of those %u/256; the largest %u/1023)",
+             c[1] ? "[RED] " : "", slot ? "resampler" : "network", (unsigned long long)*n, c[0], (unsigned long)a.width, (unsigned long)a.height, c[1], c[1] ? c[2] / c[1] : 0, c[3]);
+        memset(c, 0, 16);
+    }
+}
+// The Mac's DM_CTL "ndvedump <path>" (hle_hid.c), under DM_NDVE_ENGINE=check: the next network comparison also writes both images it compares, raw
+void dm_gfx_ndvedump(const char *path) {
+    if (!ndve_check() || g_nd.off) { MLOG("DM_CTL: ndvedump needs DM_NDVE_ENGINE=check and the engine running"); return; }
+    snprintf(g_nd.dump, sizeof g_nd.dump, "%s", path);
+    MLOG("DM_CTL: the next movie frame's images, the engine's → %s, the game's → %s.game", path, path);
 }
 // The model and the position among its keys of a dispatch the engine looks at, as model * 16 + position; -1 for any other shader
 static int ndve_dispatch_index(NvShader *cs) {

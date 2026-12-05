@@ -279,6 +279,8 @@ static void *ctl_main(void *arg) {
                         for (const char *p = line + 8 + used; ns < 16 && sscanf(p, "%llu%n", &sers[ns], &used) == 1; p += used) ns++;
                         dm_gfx_bufsnap(key, a, (size_t)n, path, sers, ns, left);
                     } else LOG("DM_CTL: bufsnap <shader key>[#n] <hex address> <bytes> <path> [<texture serial> ...]"); continue; }
+                if (!strncmp(line, "ndvedump ", 9)) {   // ndvedump <path>: under DM_NDVE_ENGINE=check, the engine's next movie image → <path> and the game's → <path>.game, raw
+                    void dm_gfx_ndvedump(const char *path); dm_gfx_ndvedump(line + 9); continue; }
                 if (!strncmp(line, "peek ", 5)) { void dm_ctl_peek(uint64_t a, int n); char *e2; uint64_t a = strtoull(line + 5, &e2, 16); dm_ctl_peek(a, (int)strtol(e2, NULL, 0)); continue; }
                 if (!strncmp(line, "memdump ", 8)) { void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path); char *e2, *e3; uint64_t a = strtoull(line + 8, &e2, 16), n = strtoull(e2, &e3, 0);
                                                      while (*e3 == ' ') e3++; dm_ctl_memdump(a, n, e3); continue; }

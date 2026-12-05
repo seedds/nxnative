@@ -53,6 +53,9 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include <math.h>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <IOKit/ps/IOPowerSources.h>
+#include <IOKit/ps/IOPSKeys.h>
+#include "battery_fit.h"
 
 static CAMetalLayer *g_layer;
 static key_map g_keys;         // keyboard bindings (DM_KEYMAP, input_map.h)
@@ -1486,6 +1489,103 @@ static void shot_toast(NSString *text, int flash) {
     g_shot_toast = pill; hq_fade(pill, 1);
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{ if (g_shot_toast == pill) { hq_fade(pill, 0); g_shot_toast = nil; } });
 }
+// Battery readout (DM_SHOW_BATTERY, on unless 0; battery_fit.h): on a Mac running on its battery, the charge and the time it lasts at this rate once the drain fits well, at
+// the window's top left (the iPhone shows it beside its frame-rate counter). The internal battery's charge (IOKit power sources, whole percents) is read every minute and on
+// each change macOS sends; plugged in, or on a Mac without a battery, it hides, and unplugging starts the fit again. Red and flashing under DM_BATTERY_CRITICAL minutes
+// left (20; 0 never) or at 5 %. The log lines carry macOS's own estimate beside the fit's, to compare them
+static bfit g_bfit;
+static double g_battery_critical = 20;
+static NSView *g_battery_pill;
+static NSTextField *g_battery_text;
+static int g_battery_on_power = -1, g_battery_ok = -1;
+static double g_battery_logged;
+static int battery_read(double *level, int *discharging, int *macos_minutes) {   // the internal battery: 0 when the Mac has none
+    CFTypeRef info = IOPSCopyPowerSourcesInfo();
+    if (!info) return 0;
+    CFArrayRef list = IOPSCopyPowerSourcesList(info);
+    int found = 0;
+    for (CFIndex i = 0; list && !found && i < CFArrayGetCount(list); i++) {
+        CFDictionaryRef d = IOPSGetPowerSourceDescription(info, CFArrayGetValueAtIndex(list, i));
+        CFStringRef type = d ? CFDictionaryGetValue(d, CFSTR(kIOPSTypeKey)) : NULL;
+        if (!type || !CFEqual(type, CFSTR(kIOPSInternalBatteryType))) continue;
+        CFNumberRef cur = CFDictionaryGetValue(d, CFSTR(kIOPSCurrentCapacityKey)), max = CFDictionaryGetValue(d, CFSTR(kIOPSMaxCapacityKey));
+        CFNumberRef left = CFDictionaryGetValue(d, CFSTR(kIOPSTimeToEmptyKey));
+        CFStringRef state = CFDictionaryGetValue(d, CFSTR(kIOPSPowerSourceStateKey));
+        int c = -1, m = 0, e = -1;
+        if (cur) CFNumberGetValue(cur, kCFNumberIntType, &c);
+        if (max) CFNumberGetValue(max, kCFNumberIntType, &m);
+        if (left) CFNumberGetValue(left, kCFNumberIntType, &e);
+        if (c < 0 || m <= 0) continue;
+        *level = (double)c / m; *macos_minutes = e;   // -1 while macOS is still working it out
+        *discharging = state && CFEqual(state, CFSTR(kIOPSBatteryPowerValue));
+        found = 1;
+    }
+    if (list) CFRelease(list);
+    CFRelease(info);
+    return found;
+}
+static void battery_alarm(int on) {
+    CALayer *l = g_battery_pill.layer;
+    if (on == ([l animationForKey:@"dm.critical"] != nil)) return;
+    g_battery_text.textColor = on ? NSColor.systemRedColor : NSColor.whiteColor;
+    if (!on) { [l removeAnimationForKey:@"dm.critical"]; return; }
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    a.fromValue = @1; a.toValue = @0.25; a.duration = 0.5; a.autoreverses = YES; a.repeatCount = HUGE_VALF; a.removedOnCompletion = NO;
+    [l addAnimation:a forKey:@"dm.critical"];
+}
+static void battery_tick(void) {
+    double level = -1; int discharging = 0, macos = -1;
+    int have = battery_read(&level, &discharging, &macos), on_power = !have || !discharging;
+    if (on_power != g_battery_on_power) {
+        if (have) LOG("front end: battery %s at %.0f%%: the readout %s", discharging ? "in use" : "on power", level * 100, discharging ? "shows" : "hides");
+        else LOG("front end: no battery: the readout stays hidden");
+        g_battery_on_power = on_power; g_battery_ok = -1;
+        bfit_reset(&g_bfit);
+    }
+    if (on_power) { g_battery_pill.hidden = YES; battery_alarm(0); return; }
+    double now = clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9;   // runs on while the Mac sleeps, so a sleep is a gap that starts the fit again
+    if (bfit_sample(&g_bfit, now, level)) LOG("front end: battery fit starts again (a gap in the readings or a rising charge)");
+    bfit_est r = bfit_estimate(&g_bfit, now);
+    char text[48]; bfit_text(&r, text, sizeof text);
+    if (r.ok != g_battery_ok || now - g_battery_logged >= 600) {   // a line when a time shows or goes, and every 10 minutes
+        g_battery_ok = r.ok; g_battery_logged = now;
+        char mac[32]; if (macos > 0) snprintf(mac, sizeof mac, "%dh %02dm", macos / 60, macos % 60); else strcpy(mac, "still estimating");
+        if (r.rate_h > 0) LOG("front end: battery %.0f%%, %d changes fitted, %.1f %%/h ±%.0f %%: %s (macOS: %s)", level * 100, r.edges, r.rate_h * 100, r.rel * 100, r.ok ? text : r.why, mac);
+        else LOG("front end: battery %.0f%%, %d changes: %s (macOS: %s)", level * 100, r.edges, r.why, mac);
+    }
+    g_battery_text.stringValue = @(text);
+    battery_alarm(bfit_critical(&r, g_battery_critical));
+    g_battery_pill.hidden = NO;
+}
+static void battery_changed(void *context) { (void)context; battery_tick(); }
+static void battery_setup(NSView *cv) {
+    const char *e = getenv("DM_SHOW_BATTERY");
+    if (e && !atoi(e)) { LOG("front end: battery readout off (DM_SHOW_BATTERY=0)"); return; }
+    const char *c = getenv("DM_BATTERY_CRITICAL");
+    if (c && *c) {
+        char *end; double v = strtod(c, &end);
+        if (end != c && !*end && isfinite(v) && v >= 0) g_battery_critical = v;
+        else LOG("[RED] DM_BATTERY_CRITICAL=%s: must be minutes, 0 or more (0 never warns); using 20", c);
+    }
+    bfit_init(&g_bfit, 0.01);
+    g_battery_text = [NSTextField labelWithString:@""];
+    g_battery_text.font = [NSFont monospacedDigitSystemFontOfSize:13 weight:NSFontWeightSemibold]; g_battery_text.textColor = NSColor.whiteColor;
+    g_battery_text.translatesAutoresizingMaskIntoConstraints = NO;
+    g_battery_pill = [DmShotOverlay new]; g_battery_pill.wantsLayer = YES; g_battery_pill.hidden = YES;   // as the screenshot toast: clicks go through to the game
+    g_battery_pill.layer.cornerRadius = 6; g_battery_pill.layer.backgroundColor = [NSColor colorWithWhite:0 alpha:0.45].CGColor;
+    g_battery_pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [g_battery_pill addSubview:g_battery_text]; [cv addSubview:g_battery_pill];
+    [NSLayoutConstraint activateConstraints:@[[g_battery_text.leadingAnchor constraintEqualToAnchor:g_battery_pill.leadingAnchor constant:7],
+        [g_battery_text.trailingAnchor constraintEqualToAnchor:g_battery_pill.trailingAnchor constant:-7], [g_battery_text.centerYAnchor constraintEqualToAnchor:g_battery_pill.centerYAnchor],
+        [g_battery_pill.heightAnchor constraintEqualToConstant:22], [g_battery_pill.leadingAnchor constraintEqualToAnchor:cv.leadingAnchor constant:12],
+        [g_battery_pill.topAnchor constraintEqualToAnchor:cv.topAnchor constant:12]]];
+    CFRunLoopSourceRef src = IOPSNotificationCreateRunLoopSource(battery_changed, NULL);   // each change of a power source: plugging in, a percent less
+    if (src) { CFRunLoopAddSource(CFRunLoopGetMain(), src, kCFRunLoopCommonModes); CFRelease(src); }
+    [NSRunLoop.mainRunLoop addTimer:[NSTimer timerWithTimeInterval:60 repeats:YES block:^(NSTimer *t) { (void)t; battery_tick(); }] forMode:NSRunLoopCommonModes];
+    if (g_battery_critical > 0) LOG("front end: battery readout on (red under %g minutes left, or at 5%%)", g_battery_critical);
+    else LOG("front end: battery readout on (never red: DM_BATTERY_CRITICAL=0)");
+    battery_tick();
+}
 static void shot_toast_main(NSString *text, int flash) {
     if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
     dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
@@ -2291,6 +2391,7 @@ void front_run(void (*guest)(void)) {
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
         g_win = win;
+        battery_setup(v);   // the battery readout over the game, top left
         [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP=1 orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {

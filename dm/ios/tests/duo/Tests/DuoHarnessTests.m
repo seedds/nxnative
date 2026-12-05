@@ -1086,7 +1086,7 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     XCTAssertNotNil(root);
     [root.view layoutIfNeeded];
     XCTAssertTrue(dm_setting_live("DM_OPMODE", NULL) && dm_setting_live("DM_RUMBLE", NULL)
-                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
+                  && dm_setting_live("DM_SHOW_FPS", NULL) && dm_setting_live("DM_SHOW_BATTERY", NULL) && dm_setting_live("DM_TOUCH_HAPTICS", NULL)
                   && dm_setting_live("DM_VIEWPORT_CUSTOM", NULL) && dm_setting_live("DM_VIEWPORT_SCALE", NULL)
                   && dm_setting_live("DM_VIEWPORT_X", NULL) && dm_setting_live("DM_VIEWPORT_Y", NULL));
     XCTAssertFalse(dm_setting_live("DM_MENU_BUTTON", NULL), @"The gear opens the menu, so the menu cannot offer to hide it");
@@ -1159,6 +1159,12 @@ static Class DuoHarnessInstallReservedRegionProbe(UIView *view) API_AVAILABLE(io
     UILabel *fps = [root valueForKey:@"fps"];
     XCTAssertNotNil(fps); XCTAssertFalse(fps.hidden);
     dm_setting_live("DM_SHOW_FPS", "0"); XCTAssertTrue(fps.hidden);
+    dm_setting_live("DM_SHOW_BATTERY", "1");   // the readout shows only on battery: the Simulator mirrors whatever UIDevice reports here
+    UILabel *battery = [root valueForKey:@"battery"];
+    UIDevice *device = UIDevice.currentDevice;
+    XCTAssertNotNil(battery); XCTAssertTrue(device.batteryMonitoringEnabled);
+    XCTAssertEqual(battery.hidden, !(device.batteryState == UIDeviceBatteryStateUnplugged && device.batteryLevel >= 0));
+    dm_setting_live("DM_SHOW_BATTERY", "0"); XCTAssertTrue(battery.hidden);
 }
 
 - (void)testGameViewDrawableHonoursAPixelCap {

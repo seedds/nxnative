@@ -155,7 +155,7 @@ def rewrite(source: str) -> str:
     source = dmsh_atomic.check_msl(source)
     for transform in (dmsh_rewrite.precise, dmsh_rewrite.bit0_mask,
                       dmsh_rewrite.select_guards, dmsh_rewrite.mul_extended, dmsh_rewrite.float_add_msl,
-                      dmsh_rewrite.gather_offsets, dmsh_rewrite.hmma_msl, dmsh_rewrite.shared_store_msl,
+                      dmsh_rewrite.gather_offsets, dmsh_rewrite.ldsm_barriers, dmsh_rewrite.hmma_msl, dmsh_rewrite.shared_store_msl,
                       dmsh_reflect.pool_arrays, dmsh_wide.wide_loads, dmsh_rewrite.tg_fence,
                       dmsh_rewrite.border_emu, dmsh_rewrite.uniform_tests):
         source = transform(source)

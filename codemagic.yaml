@@ -238,7 +238,8 @@ workflows:
               print(f"Uploading {p.name} ({size:,} bytes)", flush=True)
               with p.open("rb") as f:
                   if size <= 150 * 1024 * 1024:
-                      retry(lambda: dbx.files_upload(f.read(), remote, mode=WriteMode.overwrite, mute=True))
+                      data = f.read()
+                      retry(lambda: dbx.files_upload(data, remote, mode=WriteMode.overwrite, mute=True))
                   else:
                       first = f.read(chunk_size)
                       started = retry(lambda: dbx.files_upload_session_start(first))
@@ -257,6 +258,5 @@ workflows:
           PY
     artifacts:
       - $CM_BUILD_DIR/NxNative.ipa
-      - $CM_BUILD_DIR/RomFS.img
       - $CM_BUILD_DIR/build-logs/**/*
       - $CM_BUILD_DIR/analysis-reports/**/*

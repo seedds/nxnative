@@ -4,6 +4,8 @@ workflows:
     instance_type: mac_mini_m2
     max_build_duration: 120
     environment:
+      groups:
+        - NXNATIVE_SECRETS
       xcode: 27.2
       vars:
         DROPBOX_FOLDER: /NxNative

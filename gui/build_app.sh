@@ -19,9 +19,9 @@ for arg in "$@"; do
 done
 
 echo "Building NxNativeGUI (release, version ${APP_VERSION}, build ${BUILD_NUMBER})..."
-swift build --package-path "$SCRIPT_DIR" -c release "${SWIFT_ARGS[@]}"
+swift build --package-path "$SCRIPT_DIR" -c release ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"}
 
-BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release "${SWIFT_ARGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build --package-path "$SCRIPT_DIR" -c release ${SWIFT_ARGS[@]+"${SWIFT_ARGS[@]}"} --show-bin-path)"
 EXECUTABLE="$BIN_DIR/NxNativeGUI"
 if [[ ! -x "$EXECUTABLE" ]]; then
     echo "Error: expected executable at $EXECUTABLE" >&2

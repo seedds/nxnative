@@ -2110,6 +2110,8 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     of the first LoadModule the host has no rewritten copy of, by its SHA-256, and ends the run. That image joins the collected NROs, kept for the next build as they are, and the rewrite runs again with it.
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
     missing = nro_dir / 'missing.tsv'
+    work = out.parent
+    cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
     noted = set()
     while True:
         if not missing.is_file(): return g
@@ -2121,9 +2123,7 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
             say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
         if not want: return g
         PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
-        work = out.parent
         host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
-        cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
         rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
         for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
         PROG.set(step='booting the game')

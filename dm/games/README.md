@@ -502,6 +502,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 
 | Key | Meaning |
 |---|---|
+| `screen_aspect` | `off` (default), `on` (taller than 16:9), or `wide` (wider than 16:9): the profile’s iOS Match screen direction. The launcher offers Picture shape when the build’s fixups advertise `SCREEN_ASPECT` (taller) or `SCREEN_WIDE` (wider). A taller build can use the default profile value. See the game's note for validation and supported builds. |
 | `title_id`, `program_id` | Identity. `program_id` is what `svcGetInfo(ProgramId)` reports. The game's name is not stored: the NSP script reads it from the NSP's control data (NACP) |
 | `name` | The game's name, only a label for `game.py list`, error messages and the Mac window title. The iOS app's name is the game name in the base NSP's control data and its bundle ID is `org.nxnative.<title ID in lowercase>`; the NSP script's `APP_NAME` / `BUNDLE_ID` and `build_ipa.sh`'s `DM_DISPLAY_NAME` / `DM_BUNDLE_ID` override them |
 | `ipa`, `app_category` | iOS app: the default IPA file name and the App Store category |

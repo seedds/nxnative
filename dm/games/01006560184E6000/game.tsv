@@ -1,0 +1,35 @@
+# Mortal Kombat 1 profile, v1.29.0 (`v1900544`). Profile-only bring-up; gameplay is unverified.
+# Based on the extracted update survey and a Mac heap/address-region check; see README.md.
+
+# ---- Identity ----
+title_id	01006560184E6000
+program_id	01006560184E6000
+
+# ---- App ----
+name	Mortal Kombat 1
+ipa	MortalKombat1.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1900544	1.29.0	main=6e3d5f5c37d6ab858d2fd8bab6946bee	subsdk0=368f01d5cb42f06cd125dc739d036719	sdk=8618895246b420329b77746b960a66ab
+package	v1900544
+shader_versions	v1900544
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	MK12/Content/Paks/MK12-Switch.ucas
+zip_store	.bk2:.mov:.mp4:.pak:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# Survey declares 12 MB system resource; the 5 GB layout and app pool are provisional.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0xc00000
+
+# ---- Shader split ----
+# Shared global code and the game's MK12 material archive; see README.md for current coverage.
+shader_groups	ShaderArchive-Global-=global ShaderArchive-MK12-=game
+shader_note	Mortal Kombat 1 shaders
+depth_mode	zero

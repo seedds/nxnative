@@ -63,6 +63,33 @@ jobs:
           python -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic \
             "backports.zstd; python_version < '3.14'"
 
+      # Some Xcode images install MetalToolchain outside the normal PATH.
+      # Resolve the compiler through xcrun, install the component only if missing,
+      # then expose its directory to every later workflow step.
+      - name: Install and configure Metal Toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if ! METAL_BIN="$(xcrun --find metal 2>/dev/null)" || [[ ! -x "$METAL_BIN" ]]; then
+            echo "Metal compiler not found; downloading Apple's Metal Toolchain component..."
+            xcodebuild -downloadComponent MetalToolchain
+            METAL_BIN="$(xcrun --find metal)"
+          fi
+
+          if [[ ! -x "$METAL_BIN" ]]; then
+            echo "::error::Metal Toolchain is not available as an executable compiler."
+            xcodebuild -version
+            xcode-select -p
+            xcrun --find metal || true
+            exit 1
+          fi
+
+          METAL_DIR="$(dirname "$METAL_BIN")"
+          echo "$METAL_DIR" >> "$GITHUB_PATH"
+          echo "Metal compiler path: $METAL_BIN"
+          "$METAL_BIN" --version
+          echo "PATH entry added for subsequent build steps: $METAL_DIR"
       - name: Download game files and keys from Dropbox
         env:
           GAME_URL: ${{ secrets.GAME_URL }}
@@ -239,6 +266,9 @@ jobs:
           GAME_DIR="$RUNNER_TEMP/GameFiles"
           OUTPUT="$RUNNER_TEMP/NxNative.ipa"
 
+          echo "=== Metal compiler available in build shell ==="
+          command -v metal
+          metal --version
           echo "=== Disk before build ==="
           df -h "$RUNNER_TEMP"
 

@@ -285,6 +285,22 @@ int main(int argc, char **argv) {
     CHECK(!dm_cheat_on_at(yoff) && rd32(0x100) == 0xD503201F && !strcmp(get("1111111111111111.enabled"), ""), "the restore runs one pass, then turns itself off");
     put("1111111111111111.enabled", "Y - off\n"); load_all();
     CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "a saved state is kept as it is (a hand-made file's off entry the player left on)");
+
+    // ---- a front end's cheats page (Cartridge) rewrites <build>.enabled and the master flag while the game runs ----
+    files_drain(); watch_tick();
+    CHECK(dm_cheat_on_at(yoff) && !dm_cheat_on_at(yon), "the watcher leaves a file the host read itself alone");
+    put("1111111111111111.enabled", "Y - on\n"); watch_tick(); cheats_pass();
+    CHECK(dm_cheat_on_at(yon) && !dm_cheat_on_at(yoff) && rd32(0x100) == 0x52800020, "a cheat turned on outside the game runs at the next pass");
+    put("1111111111111111.enabled", ""); watch_tick();
+    CHECK(!dm_cheat_on_at(yon) && dm_cheat_on_at(yoff), "a pair turned off outside the game runs its restore, as the menu's click does");
+    cheats_pass();
+    CHECK(!dm_cheat_on_at(yoff) && rd32(0x100) == 0xD503201F, "the restore ran one pass");
+    dm_cheat_toggle(yon); files_drain(); watch_tick();
+    CHECK(dm_cheat_on_at(yon) && !strcmp(get("1111111111111111.enabled"), "Y - on\n"), "the host's own save is not taken for an outside change");
+    { char f[1100]; flag_file(f, sizeof f, "off"); FILE *o = fopen(f, "w"); if (o) fclose(o);
+      watch_tick(); CHECK(!dm_cheats_master(), "the master flag written outside the game stops every cheat");
+      unlink(f); watch_tick(); CHECK(dm_cheats_master(), "and its removal starts them again"); }
+    dm_cheat_toggle(yon); cheats_pass(); cheats_pass(); files_drain();
     CHECK(g_tick_started && g_changed_state == 1 && g_nchanged == 2, "a loaded file starts the idle thread and reads the rewriter's list");
 
     // ---- code writes the rewriter's sites forbid, and the host's pages past the image ----

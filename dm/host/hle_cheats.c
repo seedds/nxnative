@@ -1,7 +1,8 @@
 // Atmosphère-format cheat codes (the dmnt cheat VM) applied to the running game: the `.txt` files that cheat sites share as
 // atmosphere/contents/<title ID>/cheats/<build ID>.txt, loaded by the first 16 hex digits (8 bytes) of the main NSO's
 // build ID (dm_main_build(), from the rewriter's fixups header). The Mac front end shows them in the window's Cheats menu
-// and panel (front_mac.m); toggles are remembered per build in <build>.enabled in the cheats folder and restored at the next launch.
+// and panel (front_mac.m); toggles are remembered per build in <build>.enabled in the cheats folder and restored at the next launch,
+// and a front end's change to that file or to the master flag while the game runs is followed within half a second (watch_tick).
 // The host applies the enabled cheats once per presented frame (hle_os.c dm_guest_frame_tick -> dm_cheats_present) and at a fixed
 // ~60 Hz from its own thread when the game is not presenting (window minimized, graphics suspended, start-up).
 // The cheat VM follows the reference implementation (Atmosphère stratosphere/dmnt/source/cheat/impl/dmnt_cheat_vm.cpp and
@@ -1036,6 +1037,7 @@ static void cheat_key(const cheat_t *c, char *out, size_t n) {
 
 
 // The folder's flag files carry this game's title ID: one cheats folder may serve several games (an SD card's tree)
+static void watch_start(void);   // the live watcher of <build>.enabled and the master flag (below, after the toggles)
 static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, "%s/.cheats-%s-%s", g_dir, what, g_tid); }
 
 // The state files (<build>.enabled, the safe-mode flag) are written from one serial dispatch queue, never on the thread
@@ -1051,6 +1053,29 @@ static dispatch_queue_t files_queue(void) {
     return q;
 }
 static void files_drain(void) { dispatch_sync(files_queue(), ^{}); }
+
+// What <build>.enabled was when the host itself last wrote or read it (inode, size, modification time): a front end's
+// cheats page (Cartridge's) rewrites the file while the game runs, and the watcher (watch_tick) tells that change from the
+// host's own by this stamp. Set by the files queue after its own write lands and by states_load after reading; its own
+// small lock, since the files queue takes no lock of this file's others
+typedef struct { ino_t ino; off_t size; struct timespec mt; int have; } stamp_t;
+static stamp_t g_seen;
+static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static void stamp_of(const char *path, stamp_t *s) {
+    struct stat st; memset(s, 0, sizeof *s);
+    if (!stat(path, &st)) { s->ino = st.st_ino; s->size = st.st_size; s->mt = st.st_mtimespec; s->have = 1; }
+}
+static int stamp_seen(const stamp_t *s) {   // 1 when s is what the host last wrote or read
+    pthread_mutex_lock(&g_seen_lock);
+    int same = s->have == g_seen.have && (!s->have || (s->ino == g_seen.ino && s->size == g_seen.size &&
+               s->mt.tv_sec == g_seen.mt.tv_sec && s->mt.tv_nsec == g_seen.mt.tv_nsec));
+    pthread_mutex_unlock(&g_seen_lock);
+    return same;
+}
+static void seen_set(const char *path) {
+    stamp_t s; stamp_of(path, &s);
+    pthread_mutex_lock(&g_seen_lock); g_seen = s; pthread_mutex_unlock(&g_seen_lock);
+}
 
 // The safe-mode flag: <dir>/.cheats-running-<title> exists while some cheat runs (a plain cheat on, or the masters while
 // not in safe mode, with the master switch on); a clean exit removes it (dm_cheats_exit), a crash leaves it for the next
@@ -1106,6 +1131,7 @@ static void states_save(void) {
         if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
         else if (fputs(text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
         else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+        seen_set(path);   // the host's own write: the watcher leaves it alone
         free(text); free(path);
     });
     running_update();
@@ -1177,6 +1203,7 @@ static void states_load(void) {
     files_drain();   // a save still on the files queue (a toggle, a "set" cheat that just fired) lands before it is read back
     if (g_dir[0] && !g_safe) {
         char path[1400]; snprintf(path, sizeof path, "%s/%s.enabled", g_dir, g_build);
+        seen_set(path);   // before the read: a write landing between the two is newer than the stamp, so the watcher reads it again
         if (states_read(path) < 0 && g_have_meta) {
             char other[64]; newest_other_enabled(other, sizeof other);
             if (other[0]) {
@@ -1828,7 +1855,7 @@ void dm_cheats_init(void) {
     else {   // for the main module the pass needs its base: the loader's g_mod tables them by name
         for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main") && !g_mod[i].nro) { g_main_mod = &g_mod[i]; break; }
         folder_flags();
-        if (g_main_mod) { pthread_mutex_lock(&g_lock); load_all(); pthread_mutex_unlock(&g_lock); }   // load_all maps the writable alias once a file is picked
+        if (g_main_mod) { pthread_mutex_lock(&g_lock); load_all(); pthread_mutex_unlock(&g_lock); watch_start(); }   // load_all maps the writable alias once a file is picked
         atexit(dm_cheats_exit);   // exit() paths (⌘Q, closing the window); dm_host_exit's _exit calls it itself
     }
 }
@@ -1900,9 +1927,7 @@ int dm_cheat_on_at(int i) { return i >= 0 && i < g_ncheat ? g_cheat[i].on != 0 :
 // restore) for one pass, turning the on half on turns the off half off, and turning the off half on turns the on half off.
 // Turning a cheat on ends safe mode (the player chose: the saved toggles come back too) and starts a never-decrease from
 // the value there now
-void dm_cheat_toggle(int i) {
-    if (i < 0 || i >= g_ncheat) return;
-    pthread_mutex_lock(&g_lock);
+static void toggle_locked(int i, int save) {
     cheat_t *c = &g_cheat[i];
     if (!c->master && !c->broken && !c->dead && !c->label) {
         int now = !c->on;
@@ -1916,9 +1941,76 @@ void dm_cheat_toggle(int i) {
             if (!c->pair_off) { if (!p->broken && !p->dead) { p->on = (uint8_t)!now; p->restore_once = (uint8_t)!now; } }
             else if (now) p->on = 0;
         }
-        states_save();
+        if (save) states_save(); else running_update();
+    }
+}
+void dm_cheat_toggle(int i) {
+    if (i < 0 || i >= g_ncheat) return;
+    pthread_mutex_lock(&g_lock);
+    toggle_locked(i, 1);
+    pthread_mutex_unlock(&g_lock);
+}
+
+// ---------- live toggles from outside the game ----------
+// A front end's cheats page (Cartridge's dm/launcher/Cheats.swift) writes <build>.enabled and the folder's .cheats-off-<title>
+// flag; the host read them only at the start and on Reload cheats, so a cheat switched there kept running (or stayed off)
+// until the game restarted. The watcher looks at both twice a second from its own queue: a master flag that disagrees
+// with g_master is followed, and a <build>.enabled the host did not write or read itself (stamp_seen) is compared cheat by
+// cheat with the states now, each difference applied as the menu's click is (toggle_locked: an on / off pair's restore,
+// never-decrease's new start), without writing the file back. A choice made there in safe mode is the player's, as a
+// click on the menu is: safe mode ends first. Masters and labels are not in the file; the off half of a pair follows its
+// on half. A stat and an access a tick, nothing else, unless something changed
+static void states_follow(const char *path) {
+    uint8_t *was = malloc((size_t)g_ncheat + 1);
+    if (!was) return;
+    for (int i = 0; i < g_ncheat; i++) {   // the file's wish, read with the load's own key rules into the on flags, then put back
+        cheat_t *c = &g_cheat[i];
+        was[i] = c->on;
+        if (!c->master && !c->label) c->on = 0;
+    }
+    states_read(path);   // a missing file wishes every cheat off
+    int changed = 0;
+    for (int i = 0; i < g_ncheat; i++) {
+        cheat_t *c = &g_cheat[i];
+        uint8_t want = c->on;
+        c->on = was[i];
+        if (c->master || c->label || c->broken || c->dead || (c->pair >= 0 && c->pair_off)) continue;
+        if (want != c->on) { toggle_locked(i, 0); changed++; LOG("cheats: %s turned %s from %s", c->name, want ? "on" : "off", path); }
+    }
+    free(was);
+    if (changed) report_build();
+}
+static void watch_tick(void) {
+    if (atomic_load(&g_exiting) || !atomic_load(&g_active) || !g_dir[0] || !g_build[0]) return;
+    char path[1400]; snprintf(path, sizeof path, "%s/%s.enabled", g_dir, g_build);
+    char flag[1100]; flag_file(flag, sizeof flag, "off");
+    stamp_t s; stamp_of(path, &s);
+    int off = access(flag, F_OK) == 0, fresh = !stamp_seen(&s);
+    if (!fresh && off != atomic_load(&g_master)) return;
+    pthread_mutex_lock(&g_lock);
+    if (off == atomic_load(&g_master)) {
+        atomic_store(&g_master, !off);
+        LOG("cheats: master switch %s from %s", off ? "off" : "on", flag);
+        report_build(); running_update();
+    }
+    if (fresh) {
+        files_drain();   // the host's own queued write lands first: when it is the newest, nothing is left to follow
+        stamp_of(path, &s);
+        if (!stamp_seen(&s)) {
+            if (g_safe) { g_safe = 0; LOG("cheats: safe mode ended by a change to %s", path); }
+            seen_set(path);
+            states_follow(path);
+        }
     }
     pthread_mutex_unlock(&g_lock);
+}
+static void watch_start(void) {
+    dispatch_queue_t q = dispatch_queue_create("nxnative.cheats.watch", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    if (!t) return;
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{ watch_tick(); });
+    dispatch_resume(t);   // runs for the life of the process
 }
 
 // "Reload cheats": re-read the file (the same path), so edits during play do not need a re-launch

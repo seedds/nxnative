@@ -684,18 +684,23 @@ static void input_apply(front_mac_input_diff d) {
 static void input_sync(int key, int miniaturized, int modal) {
     input_apply(front_mac_input_sync(&g_in, key, miniaturized, modal));
 }
+static void (^g_sync_hold)(void);   // main thread: syncs minimize/focus-pause hold state across window and modal changes
 static void input_modal_begin(void) {
     hq_close();
     [NSCursor setHiddenUntilMouseMoves:NO];
     display_awake(0);
     g_text_box = 1;
     input_sync(g_win ? g_win.isKeyWindow : 0, g_win ? g_win.miniaturized : 0, 1);
+    if (g_sync_hold) g_sync_hold();
 }
 static void input_modal_end(void) {
     g_text_box = 0;
     int key = g_win && g_win.isKeyWindow;
+    int minimized = g_win && g_win.miniaturized;
     display_awake(key);
-    input_sync(key, g_win ? g_win.miniaturized : 0, 0);
+    input_sync(key, minimized, 0);
+    if (!key && !minimized && !g_focus_keep) dm_focus_set(2);
+    if (g_sync_hold) g_sync_hold();
 }
 // Raw HID gamepads (pad_hid_mac.h): a player slot each, as a GameController controller, named by the device's product name. Identical pads that GameController lists
 // fewer of are read the same way, an identical Pro Controller from its report 0x30.
@@ -1139,8 +1144,16 @@ static void pads_start(void) {
 // The picture's width / height (front.h front_picture_shape; 16:9 until the first present), which the present fits into the view
 static _Atomic double g_picture_aspect = 16.0 / 9.0;
 void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = (double)w / h; }
-@interface DmGameView : NSView @end
+@interface DmGameView : NSView
+@property(nonatomic) BOOL pauseOnFocusLoss;
+@property(nonatomic, copy) void (^syncWindowHold)(BOOL, BOOL, BOOL);
+@end
 @implementation DmGameView
+- (void)togglePauseOnFocusLoss:(NSMenuItem *)sender {
+    self.pauseOnFocusLoss = !self.pauseOnFocusLoss;
+    sender.state = self.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
+    if (self.syncWindowHold) self.syncWindowHold(self.pauseOnFocusLoss, self.window.isKeyWindow, self.window.miniaturized);
+}
 - (void)toggleStickMotion:(NSMenuItem *)sender {
     int enabled = !dm_stick_motion_enabled();
     dm_stick_motion_set(enabled);
@@ -2225,7 +2238,44 @@ void front_run(void (*guest)(void)) {
             // the game picture to fit the drawable with black bars around it, so fullscreen keeps the game's aspect ratio.
             win.collectionBehavior = NSWindowCollectionBehaviorFullScreenPrimary;
         }
-        NSView *v = win.contentView = [[DmGameView alloc] initWithFrame:r];
+        // Scripted controller input and DM_PAD_BACKGROUND=1 reach the game independently of the Mac key window. Keep the guest in focus by default so a desktop
+        // focus change cannot pause or freeze its world while a script or background controller plays it. DM_FOCUS_KEEP=0 opts back into desktop focus changes.
+        g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"),
+                                            front_mac_pad_background(getenv("DM_PAD_BACKGROUND")));
+        if (g_focus_keep) LOG("front end: keeping guest focus while the game window is up");
+        DmGameView *v = [[DmGameView alloc] initWithFrame:r];
+        win.contentView = v;
+        v.pauseOnFocusLoss = front_mac_pause_on_focus_loss(getenv("DM_PAUSE_ON_FOCUS_LOSS"), g_focus_keep) != 0;
+        __block int hold = FRONT_MAC_WINDOW_RUNNING;
+        void (^sync_hold)(BOOL, BOOL, BOOL) = ^(BOOL pause_on_focus_loss, BOOL key, BOOL minimized) {
+            int next = front_mac_window_hold(pause_on_focus_loss, key, minimized, g_text_box);
+            if (next == hold) return;
+            int old = hold;
+            hold = next;
+            // A minimized window stays suspended when the focus pause is toggled off.
+            if (next == FRONT_MAC_WINDOW_MINIMIZED) dm_audio_suspend(1);
+            if (old == FRONT_MAC_WINDOW_RUNNING) dm_gfx_suspend(1);
+            if (next == FRONT_MAC_WINDOW_PAUSED) {
+                dm_audren_pause(1);
+                dm_audio_pause(1);
+                guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 1);
+                if (game_activity) { [NSProcessInfo.processInfo endActivity:game_activity]; game_activity = nil; }
+                LOG("front end: Mac focus pause: paused");
+            } else if (old == FRONT_MAC_WINDOW_PAUSED) {
+                if (!game_activity)
+                    game_activity = [NSProcessInfo.processInfo beginActivityWithOptions:NSActivityUserInitiated | NSActivityLatencyCritical reason:@"game"];
+                if (next == FRONT_MAC_WINDOW_RUNNING) dm_gfx_suspend(0);
+                guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 0);
+                dm_audio_pause(0);
+                dm_audren_pause(0);
+                LOG("front end: Mac focus pause: resumed");
+            } else if (next == FRONT_MAC_WINDOW_RUNNING) {
+                dm_gfx_suspend(0);
+            }
+            if (old == FRONT_MAC_WINDOW_MINIMIZED) dm_audio_suspend(0);
+        };
+        v.syncWindowHold = sync_hold;
+        g_sync_hold = ^{ sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, win.miniaturized); };
         v.wantsLayer = YES;
         g_layer = [CAMetalLayer layer];
         g_layer.device = MTLCreateSystemDefaultDevice();
@@ -2280,6 +2330,10 @@ void front_run(void (*guest)(void)) {
             dispatch_async(dispatch_get_main_queue(), ^{ [g_cheats_menu showPanel:nil]; });
         [[bar addItemWithTitle:@"Window" action:nil keyEquivalent:@""] setSubmenu:wm];
         [wm addItemWithTitle:@"Enter Full Screen" action:@selector(toggleFullScreen:) keyEquivalent:@"f"].keyEquivalentModifierMask = NSEventModifierFlagControl | NSEventModifierFlagCommand;
+        NSMenuItem *pause_item = [wm addItemWithTitle:@"Pause When Unfocused"
+                                               action:g_focus_keep ? nil : @selector(togglePauseOnFocusLoss:) keyEquivalent:@""];
+        pause_item.target = v;
+        pause_item.state = v.pauseOnFocusLoss ? NSControlStateValueOn : NSControlStateValueOff;
         {   // HDR (DmHdrMenu above): ⌃⌘H is free (⌘H hides the app, ⌥⌘H the others, ⌃⌘F is full screen)
             static DmHdrMenu *hdrm; hdrm = [DmHdrMenu new];
             NSMenu *hm = [[NSMenu alloc] initWithTitle:@"HDR"]; hm.delegate = hdrm;
@@ -2360,14 +2414,37 @@ void front_run(void (*guest)(void)) {
         [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
         [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
-        // Scripted controller input and DM_PAD_BACKGROUND=1 reach the game independently of the Mac key window. Keep the guest in focus by default so a desktop
-        // focus change cannot pause or freeze its world while a script or background controller plays it. DM_FOCUS_KEEP=0 opts back into desktop focus changes.
-        g_focus_keep = front_mac_keep_focus(getenv("DM_FOCUS_KEEP"), getenv("DM_KEYS"), getenv("DM_CTL"), g_in.pad_bg);
-        if (g_focus_keep) LOG("front end: keeping guest focus while the game window is up");
-        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); input_sync(0, win.miniaturized, g_text_box); if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2); }];
-        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; if (!g_text_box) display_awake(1); input_sync(1, win.miniaturized, g_text_box); dm_focus_set(1); }];
-        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0); input_sync(win.isKeyWindow, 1, g_text_box); dm_focus_set(3); dm_audio_suspend(1); dm_gfx_suspend(1); }];
-        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_gfx_suspend(0); dm_audio_suspend(0); dm_focus_set(g_focus_keep ? 1 : 2); input_sync(win.isKeyWindow, 0, g_text_box); }];
+        [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(0, win.miniaturized, g_text_box);
+            if (!win.miniaturized && !g_text_box && !g_focus_keep) dm_focus_set(2);
+            sync_hold(v.pauseOnFocusLoss, NO, win.miniaturized);
+        }];
+        [nc addObserverForName:NSWindowDidBecomeKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            if (!g_text_box) display_awake(1);
+            input_sync(1, win.miniaturized, g_text_box);
+            sync_hold(v.pauseOnFocusLoss, YES, win.miniaturized);
+            if (!win.miniaturized) dm_focus_set(1);
+        }];
+        [nc addObserverForName:NSWindowDidMiniaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
+            input_sync(win.isKeyWindow, 1, g_text_box);
+            dm_focus_set(3);
+            sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, YES);
+        }];
+        [nc addObserverForName:NSWindowDidDeminiaturizeNotification object:win queue:nil usingBlock:^(NSNotification *n) {
+            (void)n;
+            sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, NO);
+            dm_focus_set(g_focus_keep || win.isKeyWindow ? 1 : 2);
+            input_sync(win.isKeyWindow, 0, g_text_box);
+        }];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+            if (v.pauseOnFocusLoss && !win.isKeyWindow && !g_text_box && !g_focus_keep) dm_focus_set(win.miniaturized ? 3 : 2);
+            sync_hold(v.pauseOnFocusLoss, win.isKeyWindow, win.miniaturized);
+        });
         display_awake(win.isKeyWindow);   // the window may have become key (makeKeyAndOrderFront above) before these observers were installed
         input_sync(win.isKeyWindow, win.miniaturized, g_text_box);
         // Guest thread: 64 MiB stack (the Switch main thread stack is specified by npdm; the host gives plenty)

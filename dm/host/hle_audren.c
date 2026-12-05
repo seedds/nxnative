@@ -124,7 +124,40 @@ typedef struct {
 } ar_t;
 static ar_t g_ar[AR_MAX];
 static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots' handle and sys fields
+static pthread_mutex_t g_ar_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ar_pause_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_ar_paused;
+static int g_ar_in_exec;
 static __thread ar_t *t_ar;                  // the renderer this render thread drives
+static void ar_wait_if_paused(ar_t *a) {
+    if (!atomic_load_explicit(&g_ar_paused, memory_order_acquire)) return;
+    dm_host_work++;
+    pthread_mutex_lock(&g_ar_pause_mu);
+    while (atomic_load_explicit(&g_ar_paused, memory_order_relaxed) && atomic_load(&a->open))
+        pthread_cond_wait(&g_ar_pause_cv, &g_ar_pause_mu);
+    pthread_mutex_unlock(&g_ar_pause_mu);
+    dm_host_work--;
+}
+// Pause all host-driven AudioRenderer threads cleanly outside exec() so they neither poll at 100 Hz
+// nor enter guest SDK locks while guest threads are parked. Lock order: a->mu -> g_ar_pause_mu.
+void dm_audren_pause(int on) {
+    pthread_mutex_lock(&g_ar_pause_mu);
+    atomic_store_explicit(&g_ar_paused, on ? 1 : 0, memory_order_release);
+    if (!on) {
+        pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
+        return;
+    }
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000ull;   // 500 ms safety bound; one exec() normally takes < 1 ms
+    while (g_ar_in_exec > 0) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        struct timespec ts = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+        pthread_cond_timedwait_relative_np(&g_ar_pause_cv, &g_ar_pause_mu, &ts);
+    }
+    pthread_mutex_unlock(&g_ar_pause_mu);
+}
 static int ar_index(const ar_t *a) { return (int)(a - g_ar); }
 // The renderer an AudioRenderSystem belongs to, for the SDK's calls that name only that. A system not seen yet belongs to the one open renderer whose system is not known: the render thread
 // names its system at its first render, right after the open, and a game's first updates can come before that (two updates 0.04 ms apart at start-up, below)
@@ -176,9 +209,13 @@ static void render_main(void *arg) {
     int prefill = NBUF;
     int rt = render_rt();
     while (atomic_load(&a->open)) {
+        ar_wait_if_paused(a);
+        if (!atomic_load(&a->open)) break;
         while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; break; }
+            ar_wait_if_paused(a);
+            if (!atomic_load(&a->open)) break;
             dm_pcmout_wait(out, 10);
             if (!atomic_load(&a->open)) break;
         }
@@ -186,19 +223,31 @@ static void render_main(void *arg) {
         dm_host_lock(&a->mu);
         // Leave some slack below the 5 ms block duration. Device callbacks can return several blocks at once,
         // and back-to-back SDK renders can coalesce their events before the game can update.
-        while (!prefill && atomic_load(&a->open)) {
+        while (!prefill && atomic_load(&a->open) && !atomic_load_explicit(&g_ar_paused, memory_order_acquire)) {
             uint64_t now = now_ns();
             if (now >= next_exec) break;
             struct timespec delay = { .tv_nsec = (long)(next_exec - now) };
             pthread_cond_timedwait_relative_np(&a->cv, &a->mu, &delay);
         }
         if (!atomic_load(&a->open)) { pthread_mutex_unlock(&a->mu); break; }
+        pthread_mutex_lock(&g_ar_pause_mu);
+        if (atomic_load_explicit(&g_ar_paused, memory_order_relaxed)) {
+            pthread_mutex_unlock(&g_ar_pause_mu);
+            pthread_mutex_unlock(&a->mu);
+            continue;
+        }
+        g_ar_in_exec++;
+        pthread_mutex_unlock(&g_ar_pause_mu);
 
         next_exec = now_ns() + RENDER_MIN_NS;
         a->frame_n = 0;
         exec(a->handle[0], a->handle[1]);   // SDK: generate commands → CPU processing → signal the game's renderer event
         int got = a->frame_n;
         pthread_mutex_unlock(&a->mu);
+        pthread_mutex_lock(&g_ar_pause_mu);
+        if (--g_ar_in_exec == 0 && atomic_load_explicit(&g_ar_paused, memory_order_relaxed))
+            pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
         int n = got ? got : 240;
         aout_buf *b = free_list[--nfree];
         size_t bytes = (size_t)n * DM_AUDIO_SINK_CHANNELS * sizeof(int16_t);
@@ -329,6 +378,9 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
         atomic_store(&a->open, 0);
         pthread_cond_broadcast(&a->cv);
         pthread_mutex_unlock(&a->mu);
+        pthread_mutex_lock(&g_ar_pause_mu);
+        pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
         dm_guest_thread_join(a->render_tt);
         a->render_tt = NULL;
     } else if (a) atomic_store(&a->open, 0);

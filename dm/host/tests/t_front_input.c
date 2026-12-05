@@ -63,6 +63,16 @@ int main(void) {
     CHECK(front_mac_keep_focus("0", "24:A", "/tmp/input", 1) == 0, "explicit zero tests real window focus");
     CHECK(front_mac_keep_focus("0", NULL, NULL, 1) == 0, "explicit zero overrides background controllers");
     CHECK(front_mac_keep_focus("1", NULL, NULL, 0) == 1, "explicit one keeps focus without scripted input");
+    CHECK(front_mac_pause_on_focus_loss(NULL, 0) == 0, "DM_PAUSE_ON_FOCUS_LOSS unset -> off");
+    CHECK(front_mac_pause_on_focus_loss("0", 0) == 0, "DM_PAUSE_ON_FOCUS_LOSS=0 -> off");
+    CHECK(front_mac_pause_on_focus_loss("1", 0) == 1, "DM_PAUSE_ON_FOCUS_LOSS=1 -> on");
+    CHECK(front_mac_pause_on_focus_loss("1", 1) == 0, "DM_FOCUS_KEEP overrides DM_PAUSE_ON_FOCUS_LOSS");
+    CHECK(front_mac_window_hold(0, 0, 0, 0) == FRONT_MAC_WINDOW_RUNNING, "disabling focus pause resumes an unfocused window");
+    CHECK(front_mac_window_hold(1, 0, 0, 0) == FRONT_MAC_WINDOW_PAUSED, "enabling focus pause holds an unfocused window");
+    CHECK(front_mac_window_hold(1, 1, 0, 0) == FRONT_MAC_WINDOW_RUNNING, "a key window plays even with focus pause enabled");
+    CHECK(front_mac_window_hold(1, 0, 0, 1) == FRONT_MAC_WINDOW_RUNNING, "the game's own modal does not trigger a focus pause");
+    CHECK(front_mac_window_hold(0, 0, 1, 0) == FRONT_MAC_WINDOW_MINIMIZED, "disabling focus pause still holds a minimized window");
+    CHECK(front_mac_window_hold(1, 0, 1, 0) == FRONT_MAC_WINDOW_PAUSED, "enabling focus pause also stops the minimized audio sink");
 
     // 1. Default mode (DM_PAD_BACKGROUND=0): focus loss releases both keyboard/mouse and controllers (issue #128)
     {

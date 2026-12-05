@@ -4,6 +4,7 @@
 // Bastion (SDK 5.4.0): its first list, two commands with the SDK 6 header whose first has ID 0x14 and 0x14 bytes, walks in the SDK 8–20 layout too and must decide nothing.
 #include "../hle.h"
 #include <assert.h>
+__thread _Atomic int dm_host_work;
 #include <errno.h>
 #include <mach/mach.h>
 #include <mach/thread_policy.h>
@@ -663,6 +664,66 @@ static void test_render_cadence(int rate, int frames) {
     memset(&pace, 0, sizeof pace);
 }
 
+typedef struct { ar_t *a; _Atomic int entered, done; } pause_arg_t;
+static void *pause_waiter(void *p) {
+    pause_arg_t *arg = p;
+    atomic_store(&arg->entered, 1);
+    ar_wait_if_paused(arg->a);
+    atomic_store(&arg->done, 1);
+    return NULL;
+}
+static void *pause_caller(void *p) {
+    _Atomic int *done = p;
+    dm_audren_pause(1);
+    atomic_store(done, 1);
+    return NULL;
+}
+static void test_audren_pause(void) {
+    ar_t *a = &g_ar[0];
+    memset(a, 0, sizeof *a);
+    atomic_store(&a->open, 1);
+
+    // Pausing parks render_main waiters until resumed.
+    dm_audren_pause(1);
+    pause_arg_t w = {.a = a};
+    pthread_t th;
+    assert(!pthread_create(&th, NULL, pause_waiter, &w));
+    while (!atomic_load(&w.entered)) sched_yield();
+    usleep(15000);
+    assert(!atomic_load(&w.done));
+    dm_audren_pause(0);
+    assert(!pthread_join(th, NULL) && atomic_load(&w.done));
+
+    // Closing wakes a paused waiter even while pause stays held.
+    dm_audren_pause(1);
+    pause_arg_t wc = {.a = a};
+    assert(!pthread_create(&th, NULL, pause_waiter, &wc));
+    while (!atomic_load(&wc.entered)) sched_yield();
+    usleep(15000);
+    assert(!atomic_load(&wc.done));
+    atomic_store(&a->open, 0);
+    pthread_mutex_lock(&g_ar_pause_mu);
+    pthread_cond_broadcast(&g_ar_pause_cv);
+    pthread_mutex_unlock(&g_ar_pause_mu);
+    assert(!pthread_join(th, NULL) && atomic_load(&wc.done));
+    dm_audren_pause(0);
+
+    // dm_audren_pause(1) waits for an in-flight exec() to finish before returning.
+    pthread_mutex_lock(&g_ar_pause_mu);
+    g_ar_in_exec = 1;
+    pthread_mutex_unlock(&g_ar_pause_mu);
+    _Atomic int pause_done = 0;
+    assert(!pthread_create(&th, NULL, pause_caller, &pause_done));
+    usleep(15000);
+    assert(!atomic_load(&pause_done));
+    pthread_mutex_lock(&g_ar_pause_mu);
+    g_ar_in_exec = 0;
+    pthread_cond_broadcast(&g_ar_pause_cv);
+    pthread_mutex_unlock(&g_ar_pause_mu);
+    assert(!pthread_join(th, NULL) && atomic_load(&pause_done));
+    dm_audren_pause(0);
+}
+
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--cadence")) {
         test_render_cadence(44100, 256);
@@ -675,6 +736,7 @@ int main(int argc, char **argv) {
     test_update_lock();
     test_two_renderers();
     test_render_policy();
+    test_audren_pause();
     if (argc == 2 && !strcmp(argv[1], "--histogram")) { test_histogram(); return 0; }
     if (argc == 2 && !strcmp(argv[1], "--malformed")) { test_malformed(16, 0); return 0; }
     test_headers();

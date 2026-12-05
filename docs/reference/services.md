@@ -1143,6 +1143,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** while the game window is key, `front_mac.m` holds a second activity with `NSActivityIdleDisplaySleepDisabled` (`display_awake`; `pmset -g assertions` shows `PreventUserIdleDisplaySleep` "NxNative active game window"). `input_release` lets go of it when the window loses focus or is minimized, `input_resume` takes it again, and startup takes it if the window became key before the focus observers were installed. Windowless runs never hold it. An explicit lock or sleep still works, and no input is synthesized.
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) on the Mac, controller play; every game on the Mac (general); [PR #741](https://github.com/seedds/nxnative/pull/741).
 
+### Mac audio keeps the game active out of focus
+
+- **Symptom:** after switching away from a game on the Mac, the picture can stop while the game still uses CPU.
+- **Cause:** losing focus normally tells the game about the window change (`OutOfFocus`), and unlike iOS, macOS does not suspend background desktop apps. Even when the game stops presenting, Core Audio continues to consume buffers (and ordinary audio suspension replaces the device with a silent sink that keeps its 5 ms pace), `audren` keeps polling, and guest threads keep advancing across clock reads and `SleepThread` loops.
+- **Fix:** enable [Pause when the game window loses focus](../settings.md#pause-when-the-game-window-loses-focus) (`DM_PAUSE_ON_FOCUS_LOSS=1` or **Window › Pause When Unfocused**). The Mac host drains graphics work, pauses host audio renderers (`dm_audren_pause`), stops both Core Audio and the silent sink without clearing queued audio (`dm_audio_pause`), freezes the guest clock while parking guest threads at counter reads, SVC returns, and spin-wait gates (`DM_CLOCK_MAC_FOCUS`), and releases its idle-system-sleep activity. It restores these in reverse order when the game window becomes key again.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md).
+
 ### Mac menu bar over the fullscreen game
 
 - **Symptom:** in fullscreen, the menu bar shows at the top of the game's screen whenever the game is the active app (a click on it, a controller in use), and goes away when another app on another screen is active. The system setting is "In Full Screen Only".

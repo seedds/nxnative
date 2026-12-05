@@ -2,6 +2,7 @@
 // The service requirement must not be inflated by the local backend's different command representation.
 #include "../hle.h"
 #include <assert.h>
+__thread _Atomic int dm_host_work;
 #include <errno.h>
 
 static void *backing;

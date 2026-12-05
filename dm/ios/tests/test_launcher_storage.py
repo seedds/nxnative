@@ -55,13 +55,14 @@ class LauncherStorageTests(unittest.TestCase):
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-module-cache-path', str(tmp / 'module-cache'),
                             '-o', str(exe), *map(str, pack_app.swift_sources()),
-                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(users),
+                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(Path(__file__).with_name('launcher_mods_check.swift')), str(sync), str(sync_apple), str(lan), str(users),
                             '-framework', 'Foundation', '-framework', 'Network'],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json')], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('launcher storage: 0 failed', r.stdout)
+            self.assertIn('PASS mods: ', r.stdout)   # the Mods section's checks ran (launcher_mods_check.swift)
             self.assertNotIn('launcher: save sync:', r.stderr)
 
 

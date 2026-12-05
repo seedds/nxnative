@@ -6,7 +6,7 @@ The screen before the game starts shows the settings the game supports. A settin
 - [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
-- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode)
+- [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Mods](#mods)
 - [In-game menu](#in-game-menu)
 - [TV](#tv)
 - [Settings in a file](#settings-in-a-file)
@@ -304,6 +304,16 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 
 **Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
 
+### Mods
+
+**Mods** (on the main page, under the most used settings) lists the mods installed for this game, each with a checkbox: tick the ones you want and click **Play**. The app remembers the ticks for that game, as it remembers your other choices, and a start without the window uses them too. With no mods installed, the section says **No mods installed**; **Open Mods Folder** opens the folder in Finder (and creates it), and **Show in Finder** opens it once there are mods. The list refreshes when you come back to the window.
+
+A mod is a folder in `~/Library/Application Support/nxnative/<title ID>/mods/` with the mod's `romfs` folder inside it, the files that replace the game's own (`mods/Hyrule Survivors/romfs/…`). A mod with code also has an Atmosphère `exefs` folder beside `romfs`, which `scripts/prepare_mod.py` must prepare once (into `exefs/nxnative/`); until then only its files load, and the section says so. A folder unzipped one level too deep (no `romfs` directly inside) and a folder whose name has a colon (or a slash, as Finder shows it) are listed but cannot be ticked, with the reason under the name. Folders whose names start with `.` or `_` are not listed, which keeps a mod's parts out of the list when it is installed as a merged copy.
+
+An optional `mod.json` in the mod's folder names it: `{"name": "Hyrule Survivors + Majora's Mask", "description": "A new quest and dungeon, with the wearable mask.", "priority": 0, "includes": ["Hyrule Survivors", "Majora's Mask wearable mask"]}`. Every field may be left out: `name` (the folder's name by default) and `description` show in the list, `includes` shows as "Includes …" for a mod merged from others, and `priority` (a whole number, `0` by default) decides which of two ticked mods wins a file they both have: the higher one, then the folder name that sorts first. The list shows the mods in that order.
+
+At launch the ticked mods' `romfs` folders go into `DM_ROMFS_OVERLAY` in that order. In an `env.txt`: `DM_MODS=<folder>:<folder>` ticks mods by their folder names instead (the window then shows the ticks fixed), and a `DM_ROMFS_OVERLAY` there replaces the section altogether. **Reset to Tested Defaults** leaves the ticks alone; `DM_SAVED_CHOICES=0` starts the game without mods. A mod changes what the game reads, and a save made with it may need it: each start keeps a copy of the save first ([Save backups](#save-backups)).
+
 ### User
 
 On both Mac and iPhone/iPad, **User** picks which local user plays when the game starts (up to 8 users, stored in `<DM_SAVE>.users`). Each user keeps separate account save data (`save/` for User 1, `save_user2/` through `save_user8/` beside it for Users 2–8), separate save backups, and separate cloud sync, while device saves stay console-wide just as on a Switch. **Add User…** registers a new local user with an optional nickname (up to 32 UTF-8 bytes) and **Rename…** updates the active user's nickname (leaving it blank restores `Player` / `Player N`); on the Mac, **Show Save in Finder** opens the active user's save folder. Users added or renamed here are the same Horizon accounts seen by in-game user pickers (`ShowUserSelector` / `ListAllUsers`), so two players can keep separate single-player saves and also join each other in local co-op. Quit the game before switching users. In an `env.txt`: `DM_USER=<1..8>` fixes the preselected user for that launch (and `DM_NICK=<name>` overrides User 1's nickname).
@@ -355,6 +365,7 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` |
 | Game language | `DM_LANG` | a language code, such as `ja` |
 | Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
+| Mods (Mac) | `DM_MODS` | mod folder names in `<title ID>/mods`, separated by `:`; empty: none |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
 | Start save backups | `DM_SAVE_BACKUPS` | `0`: off (on by default: keeps up to 10 / 256 MB in `<save>-backups/<date> start`) |
 | Custom viewport (iPhone and iPad) | `DM_VIEWPORT_CUSTOM` | `1` enables the custom landscape viewport settings, `0` centered Fit (default) |

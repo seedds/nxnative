@@ -2,7 +2,7 @@
 // app's Resources/dm/launcher.json (dm/games/settings.py with SETTINGS_PLATFORM=mac); the model and Switch-style card/row components are shared with the iOS launcher
 // (dm/ios/Sources/LauncherSettings.swift, LauncherRow.swift), and so is the store: launcher.<VAR> in the app's preferences, which LauncherModel reads on both windowed and no-window launches
 // (docs/frontends.md, Saved choices). Basic settings (level basic), Cloud saves and Prewarm sit on the main page under a Switch-style game header, and infrequent settings sit in a secondary
-// Advanced settings navigation page. Play puts the settings into this process's environment, which the host inherits; closing the window or ⌘Q ends the app without the game. "Show this window
+// Advanced settings navigation page, with Mods (LauncherMods.swift) under the basic box. Play puts the settings into this process's environment, which the host inherits; closing the window or ⌘Q ends the app without the game. "Show this window
 // at launch" off: no window unless Option is held at launch, and LauncherModel applies the saved choices and launcher.json defaults without saving. The window never takes focus by itself:
 // an app opened in the background (open -g) keeps its window behind until the player switches to it.
 import AppKit
@@ -314,6 +314,7 @@ struct LauncherView: View {
                 AccountUserRow(checking: checking)
                 CloudSavesRow()
             }
+            ModsBox()
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
                 Box {
                     if PrewarmManifestUpdate.available { PrewarmManifestRow() }
@@ -799,6 +800,12 @@ public func dmMacRecordLaunchKeys() {
 // showWindow == 0 (DM_LAUNCHER=0 or --no-launcher): resolve and apply saved choices + launcher.json defaults without initializing AppKit or SaveCheck.
 @_cdecl("dm_mac_launcher")
 public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
+    let play = settingsWindow(showWindow)
+    if play != 0 { Mods.apply() }   // the ticked mods (LauncherMods.swift), with or without the window
+    return play
+}
+
+private func settingsWindow(_ showWindow: Int32) -> Int32 {
     guard let settings = launcherSettings(), !settings.isEmpty else { return 1 }
     if showWindow == 0 {
         LauncherModel(settings).apply(persist: false)

@@ -129,6 +129,7 @@ dm/tools/nso_*.py	*:*	the rewriter: every game's code
 dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
 dm/tools/romfs_image.py	*:*	RomFS image packing: every game's files
 dm/tools/romfs.py	*:*	RomFS image input: every game's build tools
+dm/tools/decomp.py	*:*	zstd and LZ4 decompression helpers shared by archive and module build tools
 dm/gfx/nvn/msl_image.h	*:*	reads each shader from the one-file library: every NVN game
 dm/tools/shader_lib.py	*:*	the shader libraries as one file: every NVN game build and regress chain
 dm/tools/shader_cache.py	*:*	the compile cache as one file: every NVN game build and regress chain
@@ -151,6 +152,8 @@ dm/gfx/tools/mvgl.py	api:gl	MVGL archive input to OpenGL shader scanning
 dm/gfx/tools/mvgl.py	shader:stage:*	MVGL archive input to NVN shader scanning
 dm/gfx/tools/smash_arc.py	*:*	Smash archive input to shader and NRO scanning
 dm/gfx/tools/uepak.py	shader:stage:*	Unreal archive input to shader scanning
+dm/gfx/tools/cra.py	shader:stage:*	Camelot CRA archive input to shader scanning
+dm/gfx/tools/rpf6.py	shader:stage:*	Rockstar RPF6 archive input to shader scanning
 dm/host/romfs_image.h	hle:*fs*	RomFS image index validation shared by mounts and iOS startup
 dm/host/programs_tsv.h	hle:*fs*	multi-program table reader shared by cross-program MountRom and sibling NVN shader libraries
 dm/host/romfs_identity.h	*:*	RomFS identity checks at iOS startup for every game's separate deployment

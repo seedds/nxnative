@@ -687,22 +687,29 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
 
         private static bool IsBindlessHandleAllowed(Operand bindlessHandle)
         {
-            if (bindlessHandle.AsgOp is PhiNode phi)
+            // nxnative: inspect all leaves across nested phis rather than blindly accepting nested PhiNodes, so a phi carrying non-handle register values
+            // on an untaken path falls through to TryTableHandle instead of reaching GenerateBindlessAccess as an unproven cb0_40000000 array.
+            if (IsC2SlotHandle(bindlessHandle))
             {
-                for (int srcIndex = 0; srcIndex < phi.SourcesCount; srcIndex++)
-                {
-                    Operand phiSource = phi.GetSource(srcIndex);
-
-                    if (phiSource.AsgOp is not PhiNode && !IsBindlessAccessAllowed(phiSource))
-                    {
-                        return false;
-                    }
-                }
-
                 return true;
             }
 
-            return IsBindlessAccessAllowed(bindlessHandle);
+            List<Operand> leaves = PhiLeaves(bindlessHandle);
+
+            if (leaves.Count == 0)
+            {
+                return false;
+            }
+
+            foreach (Operand leaf in leaves)
+            {
+                if (!IsBindlessAccessAllowed(leaf))
+                {
+                    return false;
+                }
+            }
+
+            return true;
         }
 
         private static bool IsBindlessAccessAllowed(Operand bindlessHandle)

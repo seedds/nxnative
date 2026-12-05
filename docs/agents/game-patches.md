@@ -90,6 +90,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [GRIME II](#grime-ii) | 0 | 0 | 2 | 0 | 0 | `build` → `game` |
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
+| [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` |
 | [Kirby's Dream Buffet](#kirbys-dream-buffet) | 0 | 0 | 1 | 0 | 0 | `game` ×2 |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
@@ -498,6 +499,15 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - frame step `+0x166dab4`: KIDS frame task: fps and the frame-rate block = the cap, vsyncs per update marked; device frame rate 59.94 / vsyncs (state page target fps; 0 = the game's 30)
   - frame step `+0x166dc60`: KIDS frame task: the frame-rate object's steps × its fps × vsyncs per update / 60 (state page target fps; 0 = as the game sets them)
 - **function-matched frame step** (`main` of builds without FRAME_STEP): 60 fps frame step: the KIDS frame task, frame-rate block and event cutscene counters: a function of 0x1078 bytes, `+0x134`, `+0x2e0` in it; nnMain, a function of 0x3a40 bytes, `+0x1e60` in it; scene update, a function of 0xb88 bytes, `+0x86c`, `+0x890` in it; frame-rate block writer, a function of 0x7c bytes,  in it
+
+### JoJo's Bizarre Adventure: All-Star Battle R
+
+[JoJo's Bizarre Adventure: All-Star Battle R](../../dm/games/010017A0128C4000/README.md), `010017A0128C4000`, [patches.py](../../dm/games/010017A0128C4000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: Startup caller, getter and native rate setter checked in 1.0.0 and 2.3.3: JoJo All-Star Battle R native 60 fps. The game chooses its own startup rate. The host already presents every refresh, and the engine setter supports 60.
+
+- **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
+- **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
 
 ### Kirby's Dream Buffet
 

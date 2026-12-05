@@ -878,19 +878,21 @@ static void pool_depth_snapshot_case(void) {
 }
 // A replaced pool table comes back only once the submission that may read it has completed, and only at its own size; the readback cache makes room with its oldest buffers instead of turning new sizes away
 static void reuse_tables_case(void) {
-    uint64_t done0 = g_done, fence0 = g_fence, made0 = g_pool_made, reused0 = g_pool_reused;
+    uint64_t made0 = g_pool_made, reused0 = g_pool_reused;
     id<MTLBuffer> a = pool_table_take(1000);
     CHECK(a && a.length == 0x10000 && g_pool_made == made0 + 1, "a new table, its size rounded up to 64 KB");
     pool_table_give(a, -1, 0);
     id<MTLBuffer> b = pool_table_take(1000);
     CHECK(b != a && g_pool_made == made0 + 2, "not while the submission that may read it runs");
-    g_done = g_fence + 1;
+    // Advance the fence through a real submission rather than writing g_done = g_fence + 1: an async feedback handler
+    // from an earlier submission could otherwise read that fake g_done and permanently raise g_ev.signaledValue past g_fence.
+    mtl_sub_begin();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission that may read the table completes");
     id<MTLBuffer> c = pool_table_take(1000);
     CHECK(c == a && g_pool_reused == reused0 + 1, "the same buffer once its fence has passed");
     id<MTLBuffer> d = pool_table_take(0x10001);
     CHECK(d != a && d.length == 0x20000, "a larger table is its own buffer");
     pool_table_give(b, -1, 0); pool_table_give(c, -1, 0); pool_table_give(d, -1, 0);
-    g_done = done0; g_fence = fence0;
 }
 // A cut with earlier work up to cut_busy_limit() stays a boundary for the game's timestamps and does not commit until the GPU has room (read from g_q4's shared event, not stale
 // commit feedback); a report after it takes that boundary's time. With the encode thread on, the segment is split on the submit thread and held on the encode thread until the GPU has room

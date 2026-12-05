@@ -1913,14 +1913,15 @@ int mtl_addr_known(uint64_t addr, uint64_t len) {
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
-int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) {   // The guest range [lo, hi) of the pool holding addr, from any thread, making no buffer or chunk
+static int mtl_pool_span_flags(uint64_t addr, uint64_t *lo, uint64_t *hi, uint32_t *flags) {   // The guest range [lo, hi) and NVN pool flags of the pool holding addr, from any thread, making no buffer or chunk
     pthread_mutex_lock(&g_mu);
     int ok = 0;
-    if (g_nbig) { int b = big_of(addr); if (b >= 0) { *lo = g_big[b].lo; *hi = g_big[b].hi; ok = 1; } }
-    if (!ok) { int i = pool_held(addr, 1); if (i >= 0) { *lo = g_pools[i].lo; *hi = g_pools[i].hi; ok = 1; } }
+    if (g_nbig) { int b = big_of(addr); if (b >= 0) { *lo = g_big[b].lo; *hi = g_big[b].hi; if (flags) *flags = g_big[b].flags; ok = 1; } }
+    if (!ok) { int i = pool_held(addr, 1); if (i >= 0) { *lo = g_pools[i].lo; *hi = g_pools[i].hi; if (flags) *flags = g_pools[i].flags; ok = 1; } }
     pthread_mutex_unlock(&g_mu);
     return ok;
 }
+int mtl_pool_span(uint64_t addr, uint64_t *lo, uint64_t *hi) { return mtl_pool_span_flags(addr, lo, hi, NULL); }
 static int mtl_lookup_why(uint64_t addr, uint64_t len, const char *why, void **buf, uint64_t *off, uint64_t *gpu, uint64_t *blen) {
     const pc_ent *c = pc_get(addr, len);
     if (c) { *buf = (__bridge void *)c->buf; *off = addr - c->base; if (gpu) *gpu = c->gpu + *off; if (blen) *blen = c->blen; return 1; }
@@ -3181,12 +3182,15 @@ static mtl_ubq *g_ubq_active, *g_ubq_free;
 static unsigned g_ubq_nfree;
 static mtl_ubq *g_ubq_cur_tab;   // replay thread only: node being encoded
 static uint64_t g_ubq_slabs_made;
+static mtl_b2tq *g_b2tq_active;
+static uint64_t b2tq_watermark_min_locked(uint64_t wm);
 
 static inline uint32_t ubq_hash(uint64_t a, uint32_t mask) { return (uint32_t)(((a >> 4) * 0x9E3779B97F4A7C15ull) >> 32) & mask; }
 static uint64_t ubwp_watermark(void) {
     pthread_mutex_lock(&g_ubq_mu);
     uint64_t wm = atomic_load_explicit(&g_done, memory_order_acquire);
     for (mtl_ubq *t = g_ubq_active; t; t = t->active_next) if (t->done < wm) wm = t->done;
+    wm = b2tq_watermark_min_locked(wm);
     pthread_mutex_unlock(&g_ubq_mu);
     return wm;
 }
@@ -3351,7 +3355,243 @@ static uint64_t ubq_trim(uint64_t idle, unsigned *n_out) {
     return freed;
 }
 
-// For submit-time uniform copies (ub_snap): newest fence that wrote each 4 KB page (wide ranges whole), evicted once past ubwp_watermark() so memory stays bounded and
+// ---------- Submit-time buffer-to-texture snapshots (DM_NVN_B2T_SNAP) ----------
+// On the Switch the GPU starts consuming a submission right at nvnQueueSubmitCommands; here nq_worker takes milliseconds to create textures and encode blits before
+// Metal runs, so a game whose CPU staging ring wraps after submit (BioShock Infinite's 64 MiB ring flushes at 32 MiB and overwrites the first half ~10 ms later, #3711)
+// overwrites zero-copy pool memory before copy_b2t executes. During nq_flatten, copy CPU-accessible OP_COPY_B2T sources once into pooled 256-byte-aligned StorageModeShared
+// slabs; copy_b2t uses the snapshot directly unless the GPU wrote that range (ubwp_since / sbw_hits / pend_hits), falling back to the live pool buffer in GPU order.
+int mtl_b2t_snap_on(void) {
+    static int v = -1;
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("DM_NVN_B2T_SNAP");
+        v = !(e && !strcmp(e, "0"));
+        if (!v) MLOG("DM_NVN_B2T_SNAP=0: buffer-to-texture copies read live pool memory at replay time");
+    }
+    return v;
+}
+enum { B2TQ_SLAB_BYTES = 4u << 20, B2TQ_SLAB_KEEP = 2, B2TQ_TAB_POOL = 8, B2TQ_ALIGN = 256 };
+static uint64_t b2tq_soft_cap(void) {
+    uint64_t ws = g_dev ? g_dev.recommendedMaxWorkingSetSize : 0;
+    return small_working_set(ws) ? (32ull << 20) : (64ull << 20);
+}
+typedef struct b2tq_slab {
+    struct b2tq_slab *pool_next;
+    uint8_t *cpu;
+    uint64_t fence;
+    void *buf;     // (__bridge_retained void *)id<MTLBuffer>
+    size_t len, used;
+    unsigned refs;
+} b2tq_slab;
+typedef struct {
+    uint64_t addr, len, off;
+    void *buf;     // unretained (__bridge void *)id<MTLBuffer>
+    uint32_t rec_off;
+} b2tq_ent;
+struct mtl_b2tq {
+    struct mtl_b2tq *active_next, *free_next;
+    uint64_t done, plo, phi;
+    uint32_t pflags;
+    b2tq_ent *ent;
+    uint32_t n, cap, cur;
+    b2tq_slab *cur_slab;
+    b2tq_slab **slabs;
+    uint32_t nslabs, cap_slabs;
+};
+static b2tq_slab *g_b2tq_pool, *g_b2tq_cur;
+static unsigned g_b2tq_slabs_live, g_b2tq_nfree;
+static uint64_t g_b2tq_live_bytes, g_b2tq_slabs_made, g_b2ts_used, g_b2ts_gpu;
+static mtl_b2tq *g_b2tq_free;
+static mtl_b2tq *g_b2tq_cur_tab;          // replay thread only: node being encoded
+static const uint8_t *g_b2tq_cur_base;    // replay thread only: n->bytes base for rec_off lookup
+
+static uint64_t b2tq_watermark_min_locked(uint64_t wm) {
+    for (mtl_b2tq *t = g_b2tq_active; t; t = t->active_next) if (t->done < wm) wm = t->done;
+    return wm;
+}
+mtl_b2tq *mtl_b2tq_begin(void) {
+    pthread_mutex_lock(&g_ubq_mu);
+    mtl_b2tq *t = g_b2tq_free;
+    if (t) { g_b2tq_free = t->free_next; t->free_next = NULL; g_b2tq_nfree--; }
+    else t = calloc(1, sizeof *t);
+    if (t) {
+        t->done = atomic_load_explicit(&g_done, memory_order_acquire);   // taken under g_ubq_mu before linking into g_b2tq_active so ubwp_watermark never passes t->done
+        t->plo = t->phi = 0; t->pflags = 0; t->n = 0; t->cur = 0; t->cur_slab = NULL; t->nslabs = 0;
+        t->active_next = g_b2tq_active; g_b2tq_active = t;
+    }
+    pthread_mutex_unlock(&g_ubq_mu);
+    return t;
+}
+static int b2tq_attach_slab(mtl_b2tq *t, b2tq_slab *s) {
+    if (t->nslabs == t->cap_slabs) {
+        uint32_t nc = t->cap_slabs ? t->cap_slabs * 2 : 4;
+        b2tq_slab **ns = realloc(t->slabs, (size_t)nc * sizeof *ns);
+        if (!ns) return 0;
+        t->slabs = ns; t->cap_slabs = nc;
+    }
+    t->slabs[t->nslabs++] = s;
+    t->cur_slab = s;
+    return 1;
+}
+static void b2tq_drop_list(b2tq_slab *drop) {
+    if (!drop) return;
+    @autoreleasepool {
+        for (b2tq_slab *s = drop, *nx; s; s = nx) {
+            nx = s->pool_next;
+            id<MTLBuffer> b = (__bridge_transfer id<MTLBuffer>)s->buf;
+            res_remove(b);
+            free(s);
+        }
+    }
+}
+static b2tq_slab *b2tq_slab_take(mtl_b2tq *t, size_t need) {
+    b2tq_slab *pick = NULL, *drop = NULL;
+    size_t want = MAX((need + 4095u) & ~(size_t)4095, (size_t)B2TQ_SLAB_BYTES);
+    uint64_t cap = b2tq_soft_cap();
+    for (int attempt = 0; attempt < 2 && !pick; attempt++) {
+        uint64_t wait_fence = 0;
+        pthread_mutex_lock(&g_ubq_mu);
+        uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+        if (g_b2tq_cur) {
+            if (g_b2tq_cur->refs == 0 && g_b2tq_cur->fence <= done) { g_b2tq_cur->used = 0; g_b2tq_cur->fence = 0; }
+            if (g_b2tq_cur->used + need <= g_b2tq_cur->len) { pick = g_b2tq_cur; g_b2tq_cur = NULL; pick->refs++; }
+            else g_b2tq_cur = NULL;
+        }
+        if (!pick) {
+            for (b2tq_slab *s = g_b2tq_pool; s; s = s->pool_next)
+                if (s->refs == 0 && s->fence <= done && s->len >= need && (!pick || s->len < pick->len || (s->len == pick->len && s->fence > pick->fence))) pick = s;
+            if (pick) { pick->used = 0; pick->fence = 0; pick->refs = 1; }
+        }
+        if (!pick && g_b2tq_live_bytes + want > cap) {
+            // Reap idle slabs that are too small to reuse before allocating, and if still over cap wait once on the oldest already-committed (refs == 0) slab.
+            for (b2tq_slab **pp = &g_b2tq_pool; *pp; ) {
+                b2tq_slab *s = *pp;
+                if (s->refs == 0 && s->fence <= done) {
+                    if (s == g_b2tq_cur) g_b2tq_cur = NULL;
+                    *pp = s->pool_next; g_b2tq_slabs_live--; g_b2tq_live_bytes -= s->len;
+                    s->pool_next = drop; drop = s;
+                } else pp = &s->pool_next;
+            }
+            if (attempt == 0 && g_b2tq_live_bytes + want > cap) {
+                for (b2tq_slab *s = g_b2tq_pool; s; s = s->pool_next)
+                    if (s->refs == 0 && s->fence > done && (!wait_fence || s->fence < wait_fence)) wait_fence = s->fence;
+            }
+        }
+        pthread_mutex_unlock(&g_ubq_mu);
+        if (drop) { b2tq_drop_list(drop); drop = NULL; }
+        if (wait_fence) mtl_wait(wait_fence, 5000000000ull);
+        else break;
+    }
+    if (!pick) {
+        @autoreleasepool {
+            if (!g_dev) mtl_init();
+            id<MTLBuffer> b = [g_dev newBufferWithLength:want options:MTLResourceStorageModeShared];
+            if (!b) return NULL;
+            pick = calloc(1, sizeof *pick);
+            if (!pick) return NULL;
+            res_add(b);
+            pick->cpu = b.contents; pick->len = b.length;
+            pick->buf = (__bridge_retained void *)b; pick->refs = 1;
+        }
+        pthread_mutex_lock(&g_ubq_mu);
+        pick->pool_next = g_b2tq_pool; g_b2tq_pool = pick; g_b2tq_slabs_live++; g_b2tq_live_bytes += pick->len; g_b2tq_slabs_made++;
+        pthread_mutex_unlock(&g_ubq_mu);
+    }
+    if (!b2tq_attach_slab(t, pick)) {
+        pthread_mutex_lock(&g_ubq_mu); pick->refs--; pthread_mutex_unlock(&g_ubq_mu);
+        return NULL;
+    }
+    return pick;
+}
+void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_t rec_off) {
+    if (!t || !copy_rec) return;
+    const p_copy_b2t *c = copy_rec;
+    if (!c->tex || (c->flags & DM_COPY_SNAPSHOT) || !c->src) return;
+    int bw, bh, bpb = nvn_fmt_bpb(c->tex->d.format, &bw, &bh);
+    if (!bpb || c->r.width <= 0 || c->r.height <= 0 || c->r.depth < 0) return;
+    const p_copy_strides *cs = copy_strides(c, rec_size);
+    int64_t rs = cs ? cs->row : 0, is = cs ? cs->image : 0;
+    if (rs < 0 || is < 0) return;
+    size_t wb = (size_t)((c->r.width + bw - 1) / bw) * (size_t)bpb;
+    size_t row = rs ? (size_t)rs : wb;
+    size_t rows = (size_t)((c->r.height + bh - 1) / bh);
+    size_t img;
+    if (is) img = (size_t)is;
+    else if (__builtin_mul_overflow(row, rows, &img)) return;
+    size_t nz = c->r.depth ? (size_t)c->r.depth : 1;
+    size_t bytes;
+    if (__builtin_mul_overflow(img, nz, &bytes) || !bytes || bytes > SIZE_MAX - B2TQ_ALIGN) return;
+    uint64_t addr = c->src;
+    if (addr < t->plo || addr >= t->phi) {
+        if (!mtl_pool_span_flags(addr, &t->plo, &t->phi, &t->pflags)) { t->plo = t->phi = 0; t->pflags = 0; return; }
+    }
+    if ((t->pflags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) || bytes > t->phi - addr) return;
+    if (nvn_sparse_alias(addr, addr + bytes) || !nvn_host_readable(addr, bytes)) return;
+    if (t->n == t->cap) {
+        uint32_t nc = t->cap ? t->cap * 2 : 64;
+        b2tq_ent *ne = realloc(t->ent, (size_t)nc * sizeof *ne);
+        if (!ne) return;
+        t->ent = ne; t->cap = nc;
+    }
+    size_t alloc_len = (bytes + B2TQ_ALIGN - 1u) & ~(size_t)(B2TQ_ALIGN - 1u);
+    b2tq_slab *s = t->cur_slab;
+    if (!s || s->used + alloc_len > s->len) { s = b2tq_slab_take(t, alloc_len); if (!s) return; }
+    size_t off = s->used; s->used += alloc_len;
+    memcpy(s->cpu + off, (const void *)(uintptr_t)addr, bytes);
+    t->ent[t->n++] = (b2tq_ent){ addr, (uint64_t)bytes, (uint64_t)off, s->buf, rec_off };
+}
+void mtl_b2tq_seal(mtl_b2tq *t) {
+    if (!t || !t->cur_slab) return;
+    pthread_mutex_lock(&g_ubq_mu);
+    if (!g_b2tq_cur && t->cur_slab->len <= B2TQ_SLAB_BYTES && t->cur_slab->len - t->cur_slab->used >= (64u << 10)) g_b2tq_cur = t->cur_slab;
+    t->cur_slab = NULL;
+    pthread_mutex_unlock(&g_ubq_mu);
+}
+void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base) {
+    g_b2tq_cur_tab = t;
+    g_b2tq_cur_base = cmd_base;
+    if (t) t->cur = 0;
+}
+void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence) {
+    if (!t) return;
+    int free_it = 0;
+    pthread_mutex_lock(&g_ubq_mu);
+    for (mtl_b2tq **pp = &g_b2tq_active; *pp; pp = &(*pp)->active_next) if (*pp == t) { *pp = t->active_next; break; }
+    t->active_next = NULL;
+    for (uint32_t i = 0; i < t->nslabs; i++) {
+        b2tq_slab *s = t->slabs[i];
+        if (fence > s->fence) s->fence = fence;
+        if (s->refs) s->refs--;
+    }
+    t->nslabs = 0; t->cur_slab = NULL;
+    if (g_b2tq_nfree < B2TQ_TAB_POOL && t->cap <= 4096) { t->free_next = g_b2tq_free; g_b2tq_free = t; g_b2tq_nfree++; }
+    else free_it = 1;
+    pthread_mutex_unlock(&g_ubq_mu);
+    if (free_it) { free(t->ent); free(t->slabs); free(t); }
+}
+static uint64_t b2tq_trim(uint64_t idle, unsigned *n_out) {
+    b2tq_slab *drop = NULL;
+    uint64_t freed = 0; unsigned n = 0;
+    pthread_mutex_lock(&g_ubq_mu);
+    uint64_t done = atomic_load_explicit(&g_done, memory_order_acquire);
+    uint64_t cur_fence = atomic_load_explicit(&g_fence, memory_order_relaxed);
+    unsigned keep = idle && !small_working_set(g_dev ? g_dev.recommendedMaxWorkingSetSize : 0) ? B2TQ_SLAB_KEEP : 0;
+    for (b2tq_slab **pp = &g_b2tq_pool; *pp; ) {
+        b2tq_slab *s = *pp;
+        int over = s->len > B2TQ_SLAB_BYTES;
+        if (s->refs == 0 && s->fence <= done && (!idle || (s->fence && cur_fence >= s->fence + idle)) && (over || g_b2tq_slabs_live > keep)) {
+            if (s == g_b2tq_cur) g_b2tq_cur = NULL;
+            *pp = s->pool_next; g_b2tq_slabs_live--; g_b2tq_live_bytes -= s->len;
+            freed += s->len; n++;
+            s->pool_next = drop; drop = s;
+        } else pp = &s->pool_next;
+    }
+    pthread_mutex_unlock(&g_ubq_mu);
+    b2tq_drop_list(drop);
+    if (n_out) *n_out = n;
+    return freed;
+}
+
+// For submit-time uniform copies (ub_snap) and B2T copies (b2tq): newest fence that wrote each 4 KB page (wide ranges whole), evicted once past ubwp_watermark() so memory stays bounded and
 // g_ubwp_wide never permanently poisons. Fed from gw_put_in and um_put (replay thread only).
 static struct { uint64_t page, fence; } *g_ubwp; static uint64_t g_ubwp_cap, g_ubwp_n, g_ubwp_all;
 static struct { uint64_t lo, hi, fence; } g_ubwp_wide[UBWP_WIDE]; static int g_ubwp_nwide;
@@ -3377,7 +3617,7 @@ static void ubwp_page(uint64_t pg, uint64_t fence) {
     if (fence > g_ubwp[s].fence) g_ubwp[s].fence = fence;
 }
 static void ubwp_mark(uint64_t lo, uint64_t hi, uint64_t fence) {
-    if (hi <= lo || mtl_ub_snap_mode() < 2) return;
+    if (hi <= lo || (mtl_ub_snap_mode() < 2 && !mtl_b2t_snap_on())) return;
     uint64_t p0 = lo >> 12, p1 = (hi - 1) >> 12;
     if (p1 - p0 >= GW_PAGES) {
         for (int i = 0; i < g_ubwp_nwide; i++) if (g_ubwp_wide[i].lo == lo && g_ubwp_wide[i].hi == hi) { if (fence > g_ubwp_wide[i].fence) g_ubwp_wide[i].fence = fence; return; }
@@ -5273,6 +5513,7 @@ static void mem_trim(void) {
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
     unsigned gn = 0; uint64_t gb = geo_big_trim(0, &gn);   // completed geometry scratch blocks waiting in the pool
     unsigned qn = 0; uint64_t qb = ubq_trim(0, &qn); (void)qn; (void)qb;   // idle submit-time uniform snapshot slabs
+    unsigned bn = 0; uint64_t bb = b2tq_trim(0, &bn); (void)bn; (void)bb;   // idle submit-time B2T snapshot slabs
     unsigned un = 0; uint64_t ub = 0;
     for (unsigned s = 0; s < 3; s++) {
         if ((g_up_cb && s == g_up_cur_slot) || atomic_load(&g_up_alloc_busy[s])) continue;   // a batch open in this slot or still on the GPU
@@ -11899,6 +12140,7 @@ void arena_begin(void) {
     g_cur_arena = nil;
     arena_trim(ARENA_IDLE);
     ubq_trim(ARENA_IDLE, NULL);
+    b2tq_trim(ARENA_IDLE, NULL);
     if (g_arena_next) { NvArena *a = g_arena_next; g_arena_next = nil; [g_arenas removeObjectIdenticalTo:a]; [g_sub_arenas addObject:a]; g_cur_arena = a; }
 }
 void arena_commit(uint64_t fence) {
@@ -25220,6 +25462,26 @@ static size_t mtl_pf_block_bytes(MTLPixelFormat pf) {   // bytes per texel, or p
     if (pf >= MTLPixelFormatEAC_R11Unorm && pf <= MTLPixelFormatETC2_RGB8A1_sRGB) return pf == MTLPixelFormatEAC_RG11Unorm || pf == MTLPixelFormatEAC_RG11Snorm || pf == MTLPixelFormatEAC_RGBA8 || pf == MTLPixelFormatEAC_RGBA8_sRGB ? 16 : 8;
     return mtl_pf_bytes(pf);
 }
+static int b2tq_find_clean(const p_copy_b2t *c, size_t bytes, __strong id<MTLBuffer> *out_buf, uint64_t *out_off) {
+    mtl_b2tq *t = g_b2tq_cur_tab;
+    if (!t || !t->n || !g_b2tq_cur_base || !bytes) return 0;
+    uintptr_t ptr = (uintptr_t)c, base = (uintptr_t)g_b2tq_cur_base;
+    if (ptr < base + 8 || ptr - base - 8 > UINT32_MAX) return 0;
+    uint32_t rec_off = (uint32_t)(ptr - base - 8);
+    while (t->cur < t->n && t->ent[t->cur].rec_off < rec_off) t->cur++;
+    if (t->cur >= t->n || t->ent[t->cur].rec_off != rec_off) return 0;
+    const b2tq_ent *e = &t->ent[t->cur++];
+    if (e->addr != c->src || e->len != (uint64_t)bytes) return 0;
+    if (g_sbw_over || g_pend_over || pend_hits(e->addr, bytes) || sbw_hits(e->addr, e->addr + bytes) || ubwp_since(e->addr, e->addr + bytes, t->done)) {
+        g_b2ts_gpu++;
+        return 0;
+    }
+    if (g_gml_on) { pthread_mutex_lock(&g_gsr_mu); uint64_t i = g_gsr_n++ % GSR_N; g_gsr[i].fence = g_fence + 1; g_gsr[i].lo = e->addr; g_gsr[i].hi = e->addr + bytes; pthread_mutex_unlock(&g_gsr_mu); }
+    g_b2ts_used++;
+    *out_buf = (__bridge id<MTLBuffer>)e->buf;
+    *out_off = e->off;
+    return 1;
+}
 static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
     if (!c->tex) return;
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
@@ -25245,7 +25507,7 @@ static void copy_b2t(const p_copy_b2t *c, uint32_t size) {
             MDIE("invalid staged texture copy size");
         mo = arena_alloc(bytes, &sb);
         memcpy((uint8_t *)sb.contents + mo, cs + 1, bytes);
-    } else {
+    } else if (!b2tq_find_clean(c, img * (size_t)nz, &sb, &mo)) {
         void *mb;
         if (!mtl_addr(c->src, img * nz, &mb, &mo)) { RED_ONCE(23, "buffer→texture copy source is in no memory pool"); return; }
         sb = (__bridge id<MTLBuffer>)mb;

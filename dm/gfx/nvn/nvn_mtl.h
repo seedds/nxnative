@@ -41,6 +41,15 @@ void mtl_ubq_seal(mtl_ubq *t);
 void mtl_ubq_set(mtl_ubq *t);
 void mtl_ubq_release(mtl_ubq *t, uint64_t fence);
 
+// Submit-time buffer-to-texture snapshots (DM_NVN_B2T_SNAP): CPU-written upload sources copied once at submit into pooled GPU buffers.
+int mtl_b2t_snap_on(void);
+typedef struct mtl_b2tq mtl_b2tq;
+mtl_b2tq *mtl_b2tq_begin(void);
+void mtl_b2tq_take(mtl_b2tq *t, const void *copy_rec, uint32_t rec_size, uint32_t rec_off);
+void mtl_b2tq_seal(mtl_b2tq *t);
+void mtl_b2tq_set(mtl_b2tq *t, const uint8_t *cmd_base);
+void mtl_b2tq_release(mtl_b2tq *t, uint64_t fence);
+
 typedef struct {
     uint32_t pso, cps, shaders, dss;
     uint32_t view_nonnull, view_slots, live_tex, sview_nonnull;

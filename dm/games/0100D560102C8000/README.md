@@ -26,9 +26,10 @@ In the development host window, J confirms and K goes back. WASD moves, and Shif
 
 - [Unreal Engine 3 LZ4 shader records](../../../docs/reference/shaders.md#unreal-engine-3-lz4-shader-records)
 - [GPU event signals inside render passes](../../../docs/reference/nvn-objects.md#gpu-event-waits-order-work-across-queues)
+- [CPU staging overwritten after submission before a texture upload](../../../docs/reference/nvn-objects.md#cpu-staging-overwritten-after-submission-before-a-texture-upload)
 
 ## What is open
 
-- The camera tutorial showed a blank where the right-stick icon would be. Right-stick input worked. The original console's prompt has yet to be compared.
+- **Resolved on Mac:** UI button prompts other than A/B (including X/Y, L/R, ZL/ZR, and the right-stick camera tutorial icon; [issue #3711](https://github.com/seedds/nxnative/issues/3711)) were blank because the 64 MiB texture-upload staging ring wrapped ~10 ms after its 32 MiB boot flush while `nq_worker` was still encoding Submission #1 (`ser=43..55` overwritten by `ser=368`). Fixed generally by submit-time `OP_COPY_B2T` snapshotting (`mtl_b2tq`).
 - The Mac check covered the opening of the main campaign. Later chapters and the add-ons have shader build coverage only.
 - Final Mac app and iOS IPA builds were skipped. iOS device behavior remains unverified.

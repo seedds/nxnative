@@ -20751,7 +20751,7 @@ static inline int state_ne(const void *a, const void *b, size_t n) { return memc
 static inline void state_bind_state(const void *a) {
     const p_bind_state *b = a;
     switch (b->kind) {
-        case 0: { blend_st bs; memcpy(&bs, b->bytes, sizeof bs); blend_st *d = &S.blend[bs.target];
+        case 0: { blend_st bs; memcpy(&bs, b->bytes, sizeof bs); bs.pad = 0; blend_st *d = &S.blend[bs.target];
             if (state_ne(d, &bs, sizeof bs)) { *d = bs; PSO_DIRTY(); } break; }
         case 1: if (state_ne(&S.color, b->bytes, sizeof S.color)) { memcpy(&S.color, b->bytes, sizeof S.color); PSO_DIRTY(); } break;
         case 2: if (state_ne(&S.chmask, b->bytes, sizeof S.chmask)) { memcpy(&S.chmask, b->bytes, sizeof S.chmask); PSO_DIRTY(); } break;

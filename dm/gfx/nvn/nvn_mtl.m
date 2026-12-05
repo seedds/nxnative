@@ -10412,7 +10412,7 @@ static void ser_sync(void) {
             treg_t *r = &g_treg[k - 1];
             r->view_ser = 0;
             if (r->retired && r->view) {
-                if (evicted < 0) evicted = own_resolve_ref(serial) == NULL;
+                if (evicted < 0) evicted = own_peek_ref(serial) == NULL;
                 if (evicted) { treg_drop_views(r); r->transient_sub = 0; }
             }
         }
@@ -10514,7 +10514,7 @@ static void treg_sparse_notes(void) {
     for (size_t i = 0; i < ns; i++) if (!i || ser[i] != ser[i - 1]) own_note(ser[i]);
 }
 static int *g_treg_transient; static size_t g_ntreg_transient, g_treg_transient_cap;
-static uint64_t g_treg_trans_gen = 1, g_treg_takeover_gen;
+static uint64_t g_treg_trans_gen = 1;
 static int g_treg_sub_transient_any;
 // Lock-free copy of texture ID → serial (the replay hot path only needs the serial): texture IDs are 20 bits, fixed 1M entries (BSS, only touched pages are used),
 // release write at registration, relaxed atomic read on the reader side, without entering g_rmu (the former h_ser locked and unlocked on every lookup, thousands of times per frame in the camp)
@@ -10620,16 +10620,13 @@ static void treg_drop_transient_all(int force) {   // caller holds g_rmu
     if (force && dropped_owned) g_treg_trans_gen++;
 }
 static void treg_finish_submission(void) {
-    // Owner-held retired views stay valid across submissions until the owner releases their backing (ghost eviction via own_note -> ser_sync,
-    // pool finalization, or storage takeover via own_alias_takeover_gen), eliminating per-submission drop/rebuild churn on multi-submission frames.
+    // Owner-held retired views stay valid across submissions until the owner releases their backing (ghost eviction, storage takeover, or pool finalization
+    // via own_note -> ser_sync), eliminating per-submission drop/rebuild churn on multi-submission frames.
     // Unowned retired views (transient_sub == g_sub_serial) still drop at submission end.
-    uint64_t tg = own_alias_takeover_gen();
-    int takeover = tg != g_treg_takeover_gen;
-    if (!takeover && !g_treg_sub_transient_any && atomic_load_explicit(&g_ser_gen, memory_order_relaxed) == g_ser_synced) return;
+    if (!g_treg_sub_transient_any && atomic_load_explicit(&g_ser_gen, memory_order_relaxed) == g_ser_synced) return;
     os_unfair_lock_lock(&g_rmu);
     if (g_ser_gen != g_ser_synced) ser_sync();
-    if (takeover) { g_treg_takeover_gen = tg; treg_drop_transient_all(1); }
-    else if (g_treg_sub_transient_any) treg_drop_transient_all(0);
+    if (g_treg_sub_transient_any) treg_drop_transient_all(0);
     g_treg_sub_transient_any = 0;
     os_unfair_lock_unlock(&g_rmu);
 }
@@ -10697,7 +10694,7 @@ static vc_set **vc_package_set(NvPkg *pkg, id<MTLTexture> base) {
 static id<MTLTexture> vc_get_registered(id<MTLTexture> base, const vc_key *k, uint64_t serial, NvPkg **pkg) {
     id<MTLTexture> v = vc_get(base, k);
     if (v) return v;
-    id object = (__bridge id)own_resolve_ref(serial);
+    id object = (__bridge id)own_peek_ref(serial);
     if (![object isKindOfClass:[NvPkg class]]) return nil;
     *pkg = object;
     vc_set **set = vc_package_set(*pkg, base);
@@ -11425,7 +11422,7 @@ static void *tex_by_id_ref(int tid) {
             }
             g_treg_transient[g_ntreg_transient++] = tid; rp->in_transient = 1;
         }
-        if (!own_resolve_ref(rp->t.serial)) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
+        if (!own_peek_ref(rp->t.serial)) { rp->transient_sub = g_sub_serial; g_treg_sub_transient_any = 1; }
         else rp->transient_sub = 0;
     }
     rp->view = (void *)CFBridgingRetain(v); rp->view_rid = v.gpuResourceID._impl; rp->view_tt = (uint8_t)v.textureType; rp->view_nl = (uint8_t)v.mipmapLevelCount; rp->view_pf = (uint32_t)v.pixelFormat;
@@ -17125,7 +17122,7 @@ static int alias_overlaps_tex(const tex_t *t) {
     alias_key ak = tex_alias_key(t);
     return own_alias_overlaps(&ak);
 }
-static int tex_already_made(const tex_t *t) { return own_resolve_ref(t->serial) != NULL || pkg_shared(t) != nil || alias_shared(t); }
+static int tex_already_made(const tex_t *t) { return own_peek_ref(t->serial) != NULL || pkg_shared(t) != nil || alias_shared(t); }
 static int pool_unwritten_target(const tex_t *t) { return (t->d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && t->serial && !tex_already_made(t); }
 static int pool_budget_full(void) { return g_dev.currentAllocatedSize >= pool_budget(); }
 static uint64_t pool_room(void) {   // what this frame may still make: its share of POOL_FRAME_BYTES, within the budget
@@ -17580,14 +17577,14 @@ static uint64_t pool_entry(int samp, int dtt, int dpf, int id_, uint64_t limit, 
         const int sparse = r->t.pool && nvn_sparse_pool(r->t.pool);
         int shared = -1;
         #define PE_SHARED() (shared >= 0 ? shared : (shared = ((!sparse && pkg_shared(&r->t) != nil) || alias_shared(&r->t))))
-        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_resolve_ref(r->t.serial) && !PE_SHARED()) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
-        if (r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && !tex_from_storage(&r->t) && !fmt_compressed(r->t.d.format) && !own_resolve_ref(r->t.serial) && !PE_SHARED() && alias_overlaps_tex(&r->t)) {
+        if ((r->t.d.flags & NVN_TEXTURE_FLAGS_COMPRESSIBLE) && r->t.serial && !own_peek_ref(r->t.serial) && !PE_SHARED()) return 0;   // dummy until a pass writes it (its new texture is noted: own_note)
+        if (r->retired && r->t.d.target != NVN_TEXTURE_TARGET_BUFFER && !tex_from_storage(&r->t) && !fmt_compressed(r->t.d.format) && !own_peek_ref(r->t.serial) && !PE_SHARED() && alias_overlaps_tex(&r->t)) {
             tex_t pair;
             if (!bcp_find(&r->t, &pair)) return 0;   // retired descriptor over storage taken by another description: dummy, without spending walk budget
         }
-        if (r->evicted && !pool_seen(id_) && !own_resolve_ref(r->t.serial) && !PE_SHARED()) return pool_stand(id_, dtt);   // freed idle or at memory pressure: made again when a shader reads it, not up front
+        if (r->evicted && !pool_seen(id_) && !own_peek_ref(r->t.serial) && !PE_SHARED()) return pool_stand(id_, dtt);   // freed idle or at memory pressure: made again when a shader reads it, not up front
         if (r->t.d.target != NVN_TEXTURE_TARGET_BUFFER) {
-            if (pool_tex_size(&r->t) > limit && !(pool_seen(id_) && g_walk_req < POOL_REQ_BYTES) && !own_resolve_ref(r->t.serial) && !PE_SHARED()) { ++*left; *left_req += pool_seen(id_); return pool_stand(id_, dtt); }   // BUFFER is a live view, with no upload for this budget to defer
+            if (pool_tex_size(&r->t) > limit && !(pool_seen(id_) && g_walk_req < POOL_REQ_BYTES) && !own_peek_ref(r->t.serial) && !PE_SHARED()) { ++*left; *left_req += pool_seen(id_); return pool_stand(id_, dtt); }   // BUFFER is a live view, with no upload for this budget to defer
             if (!PE_SHARED()) { g_walk_spent += pool_tex_size(&r->t); if (pool_seen(id_)) g_walk_req += pool_tex_size(&r->t); }
         }
         #undef PE_SHARED

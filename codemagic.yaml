@@ -32,7 +32,7 @@ workflows:
               *dropbox.com*|*dropboxusercontent.com*)
                 u="$(printf '%s' "$u" | sed -E 's/([?&])dl=[01]/\1dl=1/')"
                 if [[ "$u" != *"dl=1"* ]]; then
-                  [[ "$u" == *\\?* ]] && u="$u&dl=1" || u="$u?dl=1"
+                  [[ "$u" == *\?* ]] && u="$u&dl=1" || u="$u?dl=1"
                 fi
                 ;;
             esac

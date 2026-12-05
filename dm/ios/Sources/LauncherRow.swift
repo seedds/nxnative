@@ -376,17 +376,36 @@ struct InfoButton: View {
         #else
         .padding(-Self.reach)
         .popover(isPresented: $shown) {
-            Text(text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 280, alignment: .leading)
-                .padding(14)
-                .presentationCompactAdaptation(.popover)
+            // The popover takes its content's ideal size, so the text must report its wrapped height; the scroll view keeps the largest text sizes readable.
+            ScrollView {
+                FittedWidth(cap: 260) { Text(text).font(.footnote) }
+                    .padding(14)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            .presentationCompactAdaptation(.popover)
         }
         #endif
         .accessibilityLabel("About \(title)")
     }
 }
+
+#if !os(macOS)
+/// Sizes its one subview to its single-line width up to `cap`, and to the height it takes when wrapped at that width:
+/// a short note gets a small popover and a long one wraps at the cap instead of being clipped to one line's height.
+private struct FittedWidth: Layout {
+    let cap: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let width = min(view.sizeThatFits(.unspecified).width, cap)
+        return CGSize(width: width, height: view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+#endif
 
 #if os(macOS)
 /// The Mac info button's popover: an NSPopover of a wrapping label, with a short fade in and out (honouring Reduce Motion).

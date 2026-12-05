@@ -1546,13 +1546,13 @@ def cpk_shaders(path, rel, ents, out, trees):
 
 MDB1 = b'MDB1'   # job tag: Media.Vision's MVGL archives (mvgl.py)
 def mvgl_stem(name):
-    """Media.Vision MVGL paired shader stem: '<stem>_vp.shad' → (stem, 'vs'), '<stem>_fp.shad' → (stem, 'ps'), else (None, None)."""
+    """Media.Vision MVGL paired shader stem: '<stem>_vp.shad' → (stem, 'vs'), '<stem>_fp.shad' → (stem, 'ps'), else None."""
     low = name.lower()
     if low.endswith(('_vp.shad', '_fp.shad')):
         stem = name[:-8]
         if stem and not stem.endswith(('\\', '/')):
             return stem, 'vs' if low.endswith('_vp.shad') else 'ps'
-    return None, None
+    return None
 
 def mvgl_jobs(files, parts=64):
     """The .shad entries of every Media.Vision MVGL archive (MDB1, wide LZ4 or legacy doboz, mvgl.py), in balanced batches. Non-shader entries are skipped so multi-GB geometry/texture archives are not decompressed; matched <stem>_vp.shad / <stem>_fp.shad entries stay in the same batch for pairing."""
@@ -1571,8 +1571,8 @@ def mvgl_jobs(files, parts=64):
     for path, rel, wide, entries in found:
         groups = collections.defaultdict(list)
         for e in entries:
-            stem, _ = mvgl_stem(e[0])
-            groups[(stem, 0) if stem is not None else (e[0], 1)].append(e)
+            key = mvgl_stem(e[0])
+            groups[(key[0], 0) if key is not None else (e[0], 1)].append(e)
         batch, size = [], 0
         for _, group_entries in sorted(groups.items()):
             batch.extend(group_entries); size += sum(e[2] for e in group_entries)
@@ -1590,10 +1590,10 @@ def mvgl_shaders(path, rel, wide, entries, out):
             except (ValueError, OSError) as e: red(f'/{rel}/{nm}: {e}')
             before = len(out)
             scan_blob(d, f'/{rel}/{nm}', out)
-            stem, want = mvgl_stem(nm)
+            key = mvgl_stem(nm)
             added = out[before:]
-            if stem is not None and len(added) == 1 and added[0][1] == want and '#NXSH@' in added[0][0]:
-                stems[stem][want].add(skey(added[0][2], added[0][3]))
+            if key is not None and len(added) == 1 and added[0][1] == key[1] and '#NXSH@' in added[0][0]:
+                stems[key[0]][key[1]].add(skey(added[0][2], added[0][3]))
     return {(v, p) for stg in stems.values() for v in stg['vs'] for p in stg['ps']}
 
 TTDAT = b'TTDAT'   # job tag: TT Games' indexed .nnx_shaders members (ttdat.py)

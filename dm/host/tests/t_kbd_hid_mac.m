@@ -71,7 +71,7 @@ static CFTypeRef test_dev_prop(IOHIDDeviceRef dev, CFStringRef key) {
     if (CFEqual(key, CFSTR(kIOHIDMaxInputReportSizeKey))) return (__bridge CFTypeRef)d.maxInputReportSize;
     return NULL;
 }
-static CFArrayRef test_dev_elems(IOHIDDeviceRef dev, CFDictionaryRef m, IOOptionBits o) {
+static CFArrayRef test_dev_copy_elems(IOHIDDeviceRef dev, CFDictionaryRef m, IOOptionBits o) CF_RETURNS_RETAINED {
     (void)m; (void)o;
     TestKbdDev *d = (__bridge TestKbdDev *)dev;
     return d.elements ? CFBridgingRetain(d.elements) : NULL;
@@ -121,7 +121,7 @@ static uint32_t test_el_usage(IOHIDElementRef e) { return ((__bridge TestKbdElem
 #define IOHIDManagerRegisterDeviceRemovalCallback test_mgr_reg_remove
 #define IOHIDManagerScheduleWithRunLoop test_mgr_schedule
 #define IOHIDDeviceGetProperty test_dev_prop
-#define IOHIDDeviceCopyMatchingElements test_dev_elems
+#define IOHIDDeviceCopyMatchingElements test_dev_copy_elems
 #define IOHIDDeviceOpen test_dev_open
 #define IOHIDDeviceClose test_dev_close
 #define IOHIDDeviceRegisterInputValueCallback test_dev_reg_val

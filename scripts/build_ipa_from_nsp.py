@@ -2954,8 +2954,9 @@ def split_shaders(py, repo, roms, mains, pkg, env, logs, g, provisional=False, o
             PROG.end(f'{note}, reused (inputs unchanged)'); return pkg_key
     PROG.set(step='splitting')
     tmp = pkg.with_name(pkg.name + '.partial'); rmtree(tmp); (tmp / 'tables').mkdir(parents=True)
-    def counted(ln):   # shader_split.py's 'progress: <done>/<total>'
+    def counted(ln):   # shader_split.py progress and current file
         if m := re.fullmatch(r'progress: (\d+)/(\d+)', ln): PROG.set(done=int(m[1]), total=int(m[2]), unit='files')
+        elif ln.startswith('scanning: '): PROG.set(note='Scanning ' + ln.removeprefix('scanning: '))
     extra = [json.dumps(list(map(str, dlc_roms)))] if dlc_roms or play_files else []
     if play_files:
         manifest = tmp / 'glslc_play.json'

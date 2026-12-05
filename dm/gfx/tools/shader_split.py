@@ -4413,13 +4413,13 @@ def ue_legacy_jobs(files, parts=64, mains=()):
     def key(p):
         try: return key_of(p)
         except (OSError, ValueError, struct.error): return None
-    paks = []
+    paks, handled_paks = [], set()
     for p, r in files:
         if not p.endswith('.pak'): continue
         try: inline, archives = uepak.pak_shader_sources(p, key(p))
         except (OSError, ValueError, struct.error): continue
+        handled_paks.add(p)   # recognized Unreal paks are read by the inline, archive, or IoStore paths below
         if inline: paks.append((p, r, archives))
-    if not paks: return [], set()
     view, keys = {}, {}
     for p, r, archives in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
         try:   # all of a pak's names or none: a patch pak read halfway would still replace the base pak's files
@@ -4431,7 +4431,7 @@ def ue_legacy_jobs(files, parts=64, mains=()):
                 if entry.get('deleted'): view.pop(identity, None)
                 else: view[identity] = (p, r, name, entry['raw'])   # shared archives routed through uepak.job
         except (OSError, ValueError) as e: print(f'[RED] /{r}: the pak cannot be read ({e}); its shaders are left out', flush=True)
-    chunks, taken, folders = {}, {p for p, _, _ in paks}, {os.path.dirname(p) for p, _, _ in paks}
+    chunks, taken, folders = {}, handled_paks, {os.path.dirname(p) for p in handled_paks}
     for p, r in sorted(((p, r) for p, r in files if p.endswith('.utoc') and os.path.dirname(p) in folders), key=lambda x: uepak.mount_order(x[0])):
         try: t = uepak.Toc(p)
         except (OSError, ValueError, struct.error) as e: print(f'[RED] /{r}: the container cannot be read ({e}); its shaders are left out', flush=True); continue
@@ -6242,6 +6242,7 @@ def scan_file_in(args):
             return rel, uniq_keys(found), var_pairs(found), {}
     with open(path, 'rb') as f:
         head = f.read(16)
+        if ext.lower() == '.bk2' and head[:4] == b'KB2n': return rel, {}, set(), {}   # Bink 2 movie payloads are not shader containers; avoid reading hundreds of MB into the generic scanner
         if head[:4] == b'NXSD':
             f.seek(0)
             found = nxsd_shaders(f.read(), '/' + rel)
@@ -6649,7 +6650,11 @@ def spelunky_shaders(img, label):
 
 
 def scan_batch(jobs):   # scan_file over a batch of jobs, in a pool worker
-    return [scan_file(j) for j in jobs]
+    results = []
+    for job in jobs:
+        print(f"scanning: {job[1]}", flush=True)
+        results.append(scan_file(job))
+    return results
 
 
 def pooled(ex, jobs, total, start=0, chunk=1):
@@ -6844,8 +6849,18 @@ def main():
         heads = dict(zip(paths, (head for batch in ex.map(file_heads, batches) for head in batch)))
         with reuse_descriptors(roots):
             big, files = plan_jobs(files, heads, romfs_v, main_v)
-        n = len(big) + len(files)
-        results += pooled(ex, big, n) + pooled(ex, files, n, len(big), chunk=16)
+    n = len(big) + len(files)
+
+    def recycled_scan(jobs, total, start, trees):
+        scanned = []
+        pool_batch = 48
+        for offset in range(0, len(jobs), pool_batch):
+            with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok)) as ex:
+                scanned += pooled(ex, jobs[offset:offset + pool_batch], total, start + offset, chunk=1)
+        return scanned
+
+    results += recycled_scan(big, n, 0, {})
+    results += recycled_scan(files, n, len(big), {})
     trees, defer = {}, []
     for rel, uniq, pr, extra in results:
         if isinstance(extra, DeferredUnity):
@@ -6856,7 +6871,7 @@ def main():
         # a hash no bundle supplied takes the layout unityfs.py has for it (KNOWN_TREES); only here, so files a bundle lends a tree to keep their place in the tables (Ace Attorney's built-ins)
         import unityfs
         for k in unityfs.KNOWN_TREES: trees.setdefault(k, unityfs.known_tree(*k))
-        with cf.ProcessPoolExecutor(J, initializer=_pool_init, initargs=(common, trees, zdicts, roots, yaz0_ok)) as ex: again = list(ex.map(scan_file, defer))
+        again = recycled_scan(defer, len(defer), 0, trees)
         for rel, uniq, pr, extra in again:
             if isinstance(extra, DeferredUnity): red(f'{rel}: Unity serialized file without type trees, and no bundle has a Shader type tree of the same hash to borrow')
         results += again

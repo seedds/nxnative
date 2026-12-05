@@ -904,6 +904,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (Unreal Engine 4.27): 62,901 unique shaders (10,114 vertex, 50,756 pixel, 1,968 compute, 63 geometry).
 - **Note:** its fragment shaders carry no output types either: one global shader writes integers bit-cast into a float output to an `R8Uint` target, listed in the profile's `shader_facts_manual.tsv` until 2026-11-16, when the [typed-output entry point](#typed-outputs-for-every-pixel-shader) took its place ([Integer fragment outputs declared by hand](#integer-fragment-outputs-declared-by-hand)).
 
+### Unreal IoStore export bundles are missed beside an archive-only pak
+
+- **Symptom:** shader splitting appears stuck on a large `.ucas` file, while the adjacent `.pak` is recognized as Unreal but contains no inline shader packages; an archive-only `.pak` may instead point to shared `.ushaderbytecode` files.
+- **Cause:** `ue_legacy_jobs` used to return early when no pak had inline shaders. Even without that early return, its IoStore search used only inline paks to find sibling `.utoc` files. The `.utoc` export bundles and their `.ucas` payloads then fell through to the generic file scanner, which could read tens of gigabytes without finding the indexed shader packages.
+- **Fix:** treat each recognized Unreal pak as handled whether it contains inline shaders or not, search adjacent TOCs from those pak directories, and route containers with export bundles through indexed IoStore jobs. Mark the associated `.utoc` and `.ucas` files as handled so they do not enter the generic scanner. Skip Bink 2 `.bk2` payloads by their `KB2n` header. The scan rotates worker processes every 48 jobs to release retained allocations, and reports the active filename alongside file-count progress.
+- **Found on:** [Mortal Kombat 1](../../dm/games/01006560184E6000/README.md): the archive-only `MK12-Switch.pak` sits beside an IoStore TOC with 257,532 export bundles and a 25.8 GB `.ucas`; the generic scan stalled near file 490 while reading that payload.
+
 ### Unreal Engine 5.6 IoStore shader libraries
 
 - **Symptom:** `[RED] the shader split found no shaders in main or the RomFS`, the split's log ending in `shaders: 0`, and no `UE shader decode` step, on a game whose container holds shader libraries and whose pak names `GlobalShaderCache-`: from 2026-11-04 until [issue #1277](https://github.com/seedds/nxnative/issues/1277) was fixed, such a pak counted as inline.

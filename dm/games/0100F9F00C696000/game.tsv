@@ -21,6 +21,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# The race clock advances by elapsed time. The host paces the display at the selected rate.
+present_interval	display
+fps_target	60
+
 # Use the same zero-to-one depth mode for prebuild and live rendering.
 depth_mode	zero
 shader_groups	/archives/=archives /ghosts/=ghosts /dlog/=dlog

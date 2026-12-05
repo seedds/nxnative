@@ -249,6 +249,22 @@ class PackReuse(unittest.TestCase):
         self.assertTrue(any('--sign' in c for c in self.commands))
         self.assertTrue(self.key.is_file())
 
+    def test_the_record_can_live_in_the_build_folder(self):
+        # --key (the NSP script: <build folder>/app/<name>.app.key): the apps' folder holds only the app, and a record left beside the app by an earlier pack moves there,
+        # so the first pack with --key still reuses the app instead of signing every bundle again
+        self.pack(); beside = self.key; self.assertTrue(beside.is_file())
+        Path(self.args.out + '.key.replaced').write_text(beside.read_text())
+        moved = self.tmp / 'build/app/Game.app.key'
+        self.args.key = str(moved)
+        self.assert_reused()
+        self.assertTrue(moved.is_file())
+        self.assertFalse(beside.exists()); self.assertFalse(Path(self.args.out + '.key.replaced').exists())
+        self.assertTrue(Path(str(moved) + '.replaced').is_file())
+        (self.tmp / 'dmhost').write_bytes(b'other host')
+        self.assertNotIn('reused (inputs unchanged)', self.pack())
+        self.assertTrue(moved.is_file()); self.assertFalse(beside.exists())   # a new pack writes it there, not beside the app
+        self.assertEqual(sorted(p.name for p in Path(self.args.out).parent.iterdir() if p.name.startswith('Game.app')), ['Game.app'])
+
     def test_save_sync_choice_capability(self):
         self.args.settings = None
         info = pack_app.info_plist(self.args, '26.6', False)

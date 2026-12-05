@@ -25378,6 +25378,7 @@ typedef struct { uint64_t s[16]; int n; } bs_sers;   // the same for the complet
 typedef struct { uint64_t ser[16]; uint32_t w[16], h[16], fmt[16], row[16], ns[16]; int n; } bs_texs;   // the textures' layouts (texraw_params)
 static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo);
 static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo);
+static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, uint32_t row, uint32_t ns, NSString *path);
 void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left) {
     pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n;
     g_bs_ns = MIN(ns, 16); for (int i = 0; i < g_bs_ns; i++) g_bs_sers[i] = sers[i]; g_bs_left = MAX(left, 1); g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
@@ -25424,10 +25425,7 @@ static void bufsnap_after(NvShader *cs, id ce) {
         }
         for (int i = 0; i < tx.n; i++) {   // texraw's file: a "width height format row [slices]" line, then the slices
             id<MTLBuffer> b = tb[i]; NSString *tp = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"tex%llu", (unsigned long long)tx.ser[i]]];
-            NSString *hd = tx.ns[i] > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", tx.w[i], tx.h[i], tx.fmt[i], tx.row[i], tx.ns[i]] : [NSString stringWithFormat:@"%u %u %u %u\n", tx.w[i], tx.h[i], tx.fmt[i], tx.row[i]];
-            NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)tx.row[i] * tx.h[i] * tx.ns[i] + 64];
-            [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)tx.row[i] * tx.h[i] * tx.ns[i]];
-            BOOL ok = [md writeToFile:tp atomically:NO];
+            BOOL ok = texraw_file(b, tx.w[i], tx.h[i], tx.fmt[i], tx.row[i], tx.ns[i], tp);
             res_remove(b);
             MLOG("[texraw] bufsnap: ser=%llu %ux%u format %u → %s%s", (unsigned long long)tx.ser[i], tx.w[i], tx.h[i], tx.fmt[i], tp.UTF8String, ok ? "" : " (could not be written)");
         }
@@ -28835,6 +28833,13 @@ static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint3
     const int d3 = t.textureType == MTLTextureType3D; const NSUInteger row = (NSUInteger)w * 16, sz = row * h;
     for (NSUInteger s = 0; s < ns; s++)
         [en copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+}
+// A buffer texraw_copies filled, as texraw's file: a "width height format row [slices]" line, then the slices
+static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, uint32_t row, uint32_t ns, NSString *path) {
+    NSString *hd = ns > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", w, h, fmt, row, ns] : [NSString stringWithFormat:@"%u %u %u %u\n", w, h, fmt, row];
+    NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)row * h * ns + 64];
+    [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)row * h * ns];
+    return [md writeToFile:path atomically:NO];
 }
 static void texraw_write(uint64_t serial, const char *path) {
     __unsafe_unretained id o = tex_get(serial);

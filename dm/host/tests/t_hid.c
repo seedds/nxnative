@@ -86,6 +86,7 @@ void dm_gfx_texdump_next(const char *path) { (void)path; }
 void dm_gfx_passdump_next(long n) { (void)n; }
 void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // DM_CTL "addr" (nvn_mtl.m)
 void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left) { (void)key; (void)a; (void)n; (void)path; (void)sers; (void)ns; (void)left; }   // DM_CTL "bufsnap" (nvn_mtl.m)
+void dm_gfx_ndvedump(const char *path) { (void)path; }   // DM_CTL "ndvedump" (nvn_ndve.inc)
 void probe_atrace(uint64_t lo, uint64_t n) { (void)lo; (void)n; }   // DM_CTL "atrace" (probe.c)
 static int applet_depth, applet_opens, applet_closes_at_depth0;   // hle_oe.c: the applet stand-ins open and close their applet around the answer
 void dm_applet_enter(const char *name) { (void)name; applet_depth++; applet_opens++; }

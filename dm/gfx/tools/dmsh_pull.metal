@@ -8,17 +8,17 @@
 // under fast math is a unit in the last place off for some values), integer formats zero- or sign-extended, the int-to-float formats converted, missing components 0, 0, 0 and
 // 1 (1.0 for the float formats). The input then takes them with as_type, whatever type the translator gave it. Bit-identical to Metal's fetch for every format it has (t_pull.m).
 // Table byte per NVN vertex format: (components - 1) | size code << 2 (0: 8, 1: 16, 2: 32 bits) | kind << 4; kinds 1 unorm, 2 snorm, 3 uint, 4 sint, 5 float, 6 / 7 unsigned /
-// signed integer read as float, 8 unorm 10:10:10:2, 9 snorm 10:10:10:2, 10 R11G11B10F, 11 BGRA8 unorm. The codes are those nvn_mtl.m vfmt knows (t_pull.m checks every one)
+// signed integer read as float, 8 unorm 10:10:10:2, 9 snorm 10:10:10:2, 10 R11G11B10F, 11 BGRA8 unorm, 12 uint 10:10:10:2, 13 sint 10:10:10:2, 14/15 uint/sint 10:10:10:2 read as float. The codes are those nvn_mtl.m vfmt knows (t_pull.m checks every one)
 struct dm_vstream { device const uchar *base; uint stride; uint divisor; };
 struct dm_vlayout { dm_vstream s[16]; uint attr[32]; };
 constant uchar dm_ftab[256] = {
       0,  16,  32,  48,  64,  84,  20,  36,  52,  68,  88,  56,  72,  17,  33,  49,
      65,  85,  21,  37,  53,  69,  89,  57,  73,  18,  34,  50,  66,  86,  22,  38,
      54,  70,  90,  58,  74,  19,  35,  51,  67,  87,  23,  39,  55,  71,  91,  59,
-     75,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 139,   0, 170,
+     75,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 139, 203, 170,
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
       0,  96, 112, 100, 116, 104, 120,  97, 113, 101, 117, 105, 121,  98, 114, 102,
-    118, 106, 122,  99, 115, 103, 119, 107, 123, 155,   0,   0,   0,   0,   0,   0,
+    118, 106, 122,  99, 115, 103, 119, 107, 123, 155, 219, 235, 251,   0,   0,   0,
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,   0,
       0,   0,   0,   0,   0,   0,   0,   0,   0,   0, 179,   0,   0,   0,   0,   0,
@@ -39,7 +39,7 @@ static inline uint4 dm_decode(device const uchar *p, uint fmt, bool al) {
     uint t = dm_ftab[fmt], kind = t >> 4, n = (t & 3u) + 1u, sz = (t >> 2) & 3u;
     if (kind == 0u) return uint4(0u);
     uint4 w = uint4(0u);   // 32-bit components, or the packed bytes / halves: w.x = components 0-3 (8-bit) or 0-1 (16-bit), w.y = 2-3 (16-bit)
-    if (kind >= 8u && kind <= 10u) w.x = *(device const uint *)p;
+    if (kind >= 8u && kind != 11u) w.x = *(device const uint *)p;
     else if (sz == 2u) {
         if (n == 4u) w = uint4(*(device const packed_uint4 *)p);
         else if (n == 3u) w.xyz = uint3(*(device const packed_uint3 *)p);
@@ -53,14 +53,19 @@ static inline uint4 dm_decode(device const uchar *p, uint fmt, bool al) {
     } else {
         w.x = uint(p[0]) | (n > 1u ? uint(p[1]) << 8 : 0u) | (n > 2u ? uint(p[2]) << 16 : 0u) | (n > 3u ? uint(p[3]) << 24 : 0u);
     }
-    if (kind >= 8u && kind <= 10u) {
+    if (kind >= 8u && kind != 11u) {
         uint v = w.x;
         if (kind == 8u) return as_type<uint4>(unpack_unorm10a2_to_float(v));
         if (kind == 9u) {
             int4 s = int4(int(v << 22) >> 22, int(v << 12) >> 22, int(v << 2) >> 22, int(v) >> 30);
             return as_type<uint4>(max(float4(s) / float4(511.0f, 511.0f, 511.0f, 1.0f), -1.0f));
         }
-        return uint4(dm_uf(v & 2047u, 6u), dm_uf((v >> 11) & 2047u, 6u), dm_uf(v >> 22, 5u), 0x3f800000u);
+        if (kind == 10u) return uint4(dm_uf(v & 2047u, 6u), dm_uf((v >> 11) & 2047u, 6u), dm_uf(v >> 22, 5u), 0x3f800000u);
+        uint4 u = uint4(v & 1023u, (v >> 10) & 1023u, (v >> 20) & 1023u, v >> 30);
+        int4 s = int4(int(v << 22) >> 22, int(v << 12) >> 22, int(v << 2) >> 22, int(v) >> 30);
+        if (kind == 12u) return u;
+        if (kind == 13u) return as_type<uint4>(s);
+        return as_type<uint4>(kind == 14u ? float4(u) : float4(s));
     }
     uint4 c = sz == 2u ? w : sz == 1u ? uint4(w.x & 0xffffu, w.x >> 16, w.y & 0xffffu, w.y >> 16) : uint4(w.x & 0xffu, (w.x >> 8) & 0xffu, (w.x >> 16) & 0xffu, w.x >> 24);
     uint sh = 32u - (8u << sz);

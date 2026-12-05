@@ -338,9 +338,42 @@ static int test_notify_worker_lifecycle(void) {
     puts("AudioOut notify worker lifecycle: eventful, polling, renderer and open-failure unwind verified");
     return 0;
 }
+static int test_contains_buffer(void) {
+    uint32_t out[16] = {0}; uint8_t prm[16];
+    int16_t pcm[2] = {10, -10}, played[2] = {0};
+    aout_buf b = {0}, other = {0}; set_buf(&b, pcm, sizeof pcm, sizeof pcm);
+    if (h_au_Rate(out) != 0 || h_au_Ch(out) != 0 || h_au_Fmt(out) != 0 || h_au_State(out) != 0 || h_au_Contains(out, &b)) {
+        puts("FAIL AudioOut unopened fallback queries wrong"); return 1;
+    }
+    h_au_InitParam(prm);
+    if (h_au_OpenDef0(out, prm) != RES_OK) return 1;
+    if (h_au_Rate(out) != RATE || h_au_Ch(out) != 2 || h_au_Fmt(out) != FMT_PCM16 || h_au_State(out) != STATE_STOPPED) {
+        puts("FAIL AudioOut open query values wrong"); h_au_Close(out); return 1;
+    }
+    if (h_au_Contains(out, NULL) || h_au_Contains(out, &other) || h_au_Contains(out, &b)) {
+        puts("FAIL ContainsAudioOutBuffer: unexpected hit before append"); h_au_Close(out); return 1;
+    }
+    if (!h_au_Append(out, &b) || !h_au_Contains(out, &b) || h_au_Contains(out, &other)) {
+        puts("FAIL ContainsAudioOutBuffer: pending queued buffer state wrong"); h_au_Close(out); return 1;
+    }
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    pull(ao(out), (uint8_t *)played, sizeof played);
+    if (!h_au_Contains(out, &b)) {
+        puts("FAIL ContainsAudioOutBuffer: released buffer waiting for reclaim not reported"); h_au_Close(out); return 1;
+    }
+    if (h_au_Released(out) != &b || h_au_Contains(out, &b)) {
+        puts("FAIL ContainsAudioOutBuffer: buffer still reported after reclaim"); h_au_Close(out); return 1;
+    }
+    h_au_Close(out);
+    if (h_au_Rate(out) != RATE || h_au_Ch(out) != 2 || h_au_Fmt(out) != FMT_PCM16 || h_au_State(out) != STATE_STOPPED || h_au_Contains(out, &b)) {
+        puts("FAIL AudioOut closed fallback queries wrong"); return 1;
+    }
+    puts("ContainsAudioOutBuffer and unopened/closed AudioOut queries verified");
+    return 0;
+}
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_contains_buffer()) return 1;
     char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;

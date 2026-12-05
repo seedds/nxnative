@@ -1,0 +1,46 @@
+# Game profile of MLB® The Show™ 24 (Switch, base + update 1.0.21 = v1310720), SDK 17.5.0
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100E2E01C32E000
+program_id	0100E2E01C32E000
+
+# ---- App ----
+name	MLB® The Show™ 24
+ipa	MlbTheShow24.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v1310720	1.0.21	main=e6b38d0aebf5f76cfe510f7b7e10f7de	sdk=849bbf194a39b4092420bfebf4e97323
+package	v1310720
+shader_versions	v1310720
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	PS4/ANIMATION/MLBSCENECORE.XBN
+zip_store	.bik:.bk2:.bmp:.dat:.dll:.dsd:.g4b:.h:.key:.oeb:.skx:.spf:.tga:.xbn:.xvag:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 0 MB of system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon (Big Brain Academy: Brain vs. Brain sets a heap only then)
+sys_resource	0x0
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode(near=0) on boot
+depth_mode	zero
+# Native 60 fps (nvnWindowBuilderSetPresentInterval(window, 1) at main+0x4f5f9c); fps_target 60 exposes the 30/60 fps launcher option
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/NSW/=nsw /AND/=and /CROSS/=cross /PS4/=ps4 /FLUX/=flux /FRONTEND/=frontend /BOOT/=boot
+shader_note	MLB® The Show™ 24 shaders
+
+# ---- After the rewrite ----
+# used memory for the current rewritten modules, at least the default 64 MB
+mem_used	0x5c00000

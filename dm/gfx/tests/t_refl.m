@@ -312,6 +312,24 @@ int main(void) { @autoreleasepool {
         check("B sampler without a resolved slot fails", 1, nvn_refl_from_json(b3, &r, err, sizeof err) != 0);
         printf("%-60s %s\n", "B negative control: unknown kind / missing slot", fail == f1 ? "✓" : "✗");
     }
+    {   int f1 = fail;   // two 301-entry c2 handle+sampler pairs plus trailing bindings (MLB The Show 24 CROWDSHADER reaches max_aid 1222)
+        NSDictionary *j = @{@"route": @"B", @"bindings": @[
+            @{@"kind": @"tex_c2a", @"off": @0, @"arg_id": @10, @"msl_name": @"fp_t2d_a", @"msl_type": @"array<texture2d<float>, 301>"},
+            @{@"kind": @"samp_c2a", @"off": @0, @"arg_id": @311, @"msl_name": @"fp_t2d_aSmplr", @"msl_type": @"array<sampler, 301>"},
+            @{@"kind": @"tex_c2a", @"off": @16, @"arg_id": @616, @"msl_name": @"fp_t2d_b", @"msl_type": @"array<texture2d<float>, 301>"},
+            @{@"kind": @"samp_c2a", @"off": @16, @"arg_id": @917, @"msl_name": @"fp_t2d_bSmplr", @"msl_type": @"array<sampler, 301>"},
+            @{@"kind": @"border", @"arg_id": @1222, @"msl_name": @"dm_border", @"msl_type": @"constant dm_border_t*"}]};
+        check("B dual c2 handle arrays: conversion succeeds", 0, nvn_refl_from_json(j, &r, err, sizeof err));
+        check("B dual c2 handle arrays: pair 1 tex n", 301, r.b[0].n);
+        check("B dual c2 handle arrays: pair 1 samp aid", 311, r.b[1].aid);
+        check("B dual c2 handle arrays: pair 2 tex aid", 616, r.b[2].aid);
+        check("B dual c2 handle arrays: pair 2 samp n", 301, r.b[3].n);
+        check("B dual c2 handle arrays: trailing border aid", 1222, r.b[4].aid);
+        int max_aid = -1;
+        for (int i = 0; i < r.nb; i++) { int e = r.b[i].aid + (r.b[i].n ? r.b[i].n - 1 : 0); if (e > max_aid) max_aid = e; }
+        check("B dual c2 handle arrays: max_aid fits NVN_REFL_MAXARG", 1, max_aid == 1222 && max_aid < NVN_REFL_MAXARG);
+        printf("%-60s %s\n", "B dual 301-entry c2 handle arrays (max_aid 1222 < MAXARG)", fail == f1 ? "✓" : "✗");
+    }
     printf("== %d checks, %d failed ==\n", n, fail);
     return fail != 0;
 } }

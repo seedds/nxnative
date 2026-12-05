@@ -1,0 +1,12 @@
+# Boot smoke route for scripts/regress.py (docs/development.md, The regression harness): key <TAB> value
+# Uses the post-BootFlowConfig save in 0100E2E01C32E000_build/run/save:
+# 25/30/36:A skip the intro to GameModesMain, 40.5:A dismisses the offline Selection Box,
+# 42.5/43.3:Down + 44.2:A enter Exhibition TeamSelect, and 45.5/47/48/50:A launch Globe Life Field (ARI @ TEX).
+save	run
+keys	25:A,30:A,36:A,40.5:A,42.5:Down,43.3:Down,44.2:A,45.5:A,47:A,48:A,50:A
+secs	100
+quick	80
+reach	3000@75
+window	65	30
+shots	50,72,90
+hang	20

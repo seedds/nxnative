@@ -863,7 +863,11 @@ static void au_close(void *g, void *lr) {
     au_info(g, ch, STATE_STOPPED);
 }
 HLE_FORCE("_ZN2nn5audio13CloseAudioOutEPNS0_8AudioOutE", "close the audio output", void, h_au_Close, void *g) { au_close(g, dm_bigstack_caller(__builtin_return_address(0))); }
-HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "playback state", int, h_au_State, const void *g) { return atomic_load_explicit(&ao(g)->state, memory_order_acquire); }
+HLE_FORCE("_ZN2nn5audio16GetAudioOutStateEPKNS0_8AudioOutE", "playback state", int, h_au_State, const void *g) {
+    if (!g) return STATE_STOPPED;
+    aout *a = objmap_get(g);
+    return a ? atomic_load_explicit(&a->state, memory_order_acquire) : (int)((const uint32_t *)g)[3];
+}
 // Pokémon Legends: Z-A (SDK 19): Wwise's sink wakeup thread (main+0x30faae8) asks after every release event and marks the sink starved at 0; the SDK's own version read the audout session the host never made
 HLE_FORCE("_ZN2nn5audio22GetAudioOutBufferCountEPKNS0_8AudioOutE", "buffers appended and not yet played to the end (the one playing included)", unsigned, h_au_BufCount, const void *g) {
     return queued_pcm_blocks(ao(g));
@@ -874,10 +878,22 @@ HLE_FORCE("_ZN2nn5audio28GetAudioOutPlayedSampleCountEPKNS0_8AudioOutE", "played
     aout *a = ao(g);
     return atomic_load_explicit(&a->played_bytes, memory_order_relaxed) / (sizeof(int16_t) * a->ch);
 }
-HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) { (void)ao(g); return RATE; }
-HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) { return ao(g)->ch; }
+// Horizon's nnSdk GetAudioOutSampleRate / ChannelCount / SampleFormat load g[0..2] (au_info) directly and never abort on an unopened or closed AudioOut;
+// MLB The Show 24's FMV setup thread (main+0x166c584) queries them while its AudioSink thread (main+0x166e07c) is still opening the output.
+HLE_FORCE("_ZN2nn5audio21GetAudioOutSampleRateEPKNS0_8AudioOutE", "sample rate", int, h_au_Rate, const void *g) {
+    if (!g) return 0;
+    return objmap_get(g) ? RATE : (int)((const uint32_t *)g)[0];
+}
+HLE_FORCE("_ZN2nn5audio23GetAudioOutChannelCountEPKNS0_8AudioOutE", "channel count", int, h_au_Ch, const void *g) {
+    if (!g) return 0;
+    aout *a = objmap_get(g);
+    return a ? a->ch : (int)((const uint32_t *)g)[1];
+}
 HLE_FORCE("_ZN2nn5audio15GetAudioOutNameEPKNS0_8AudioOutE", "device name; the host has only the default device", const char *, h_au_Name, const void *g) { (void)g; return "DeviceOut"; }
-HLE_FORCE("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", "sample format; PCM16 only", int, h_au_Fmt, const void *g) { (void)ao(g); return FMT_PCM16; }
+HLE_FORCE("_ZN2nn5audio23GetAudioOutSampleFormatEPKNS0_8AudioOutE", "sample format; PCM16 only", int, h_au_Fmt, const void *g) {
+    if (!g) return 0;
+    return objmap_get(g) ? FMT_PCM16 : (int)((const uint32_t *)g)[2];
+}
 // STEINS;GATE RE:BOOT (SDK 20) sets its movie sound's output volume right after opening it; the SDK's versions call the audout session the host never made (a null read at sdk+0x1f2314)
 HLE_FORCE("_ZN2nn5audio17SetAudioOutVolumeEPNS0_8AudioOutEf", "output volume; a gain on the samples the host plays", void, h_au_SetVol, void *g, float v) {
     if (!(v >= 0.f)) v = 0.f; uint32_t b; memcpy(&b, &v, 4); atomic_store_explicit(&ao(g)->vol, b, memory_order_relaxed);
@@ -939,6 +955,24 @@ HLE_FORCE("_ZN2nn5audio25GetReleasedAudioOutBufferEPNS0_8AudioOutE", "get a play
     if (rr != rw) { b = a->rel[rr & (RELMAX - 1)]; atomic_store_explicit(&a->rel_head, rr + 1, memory_order_release); }
     pthread_mutex_unlock(&a->m);
     return b;
+}
+// Scan pending before released so a concurrent pull_pcm() hand-off (which publishes rel_tail before advancing q_head) cannot slip past both loops.
+HLE_FORCE("_ZN2nn5audio22ContainsAudioOutBufferEPKNS0_8AudioOutEPKNS0_14AudioOutBufferE", "whether a buffer is queued or awaiting reclaim",
+          unsigned, h_au_Contains, const void *g, const aout_buf *b) {
+    aout *a = g ? objmap_get(g) : NULL;
+    if (!a || !b) return 0;
+    pthread_mutex_lock(&a->m);
+    int found = 0;
+    uint32_t qh = atomic_load_explicit(&a->q_head, memory_order_acquire);
+    uint32_t qt = atomic_load_explicit(&a->q_tail, memory_order_relaxed);
+    for (uint32_t i = qh; i != qt; i++) if (a->q[i & (QMAX - 1)] == b) { found = 1; break; }
+    if (!found) {
+        uint32_t rr = atomic_load_explicit(&a->rel_head, memory_order_relaxed);
+        uint32_t rw = atomic_load_explicit(&a->rel_tail, memory_order_acquire);
+        for (uint32_t i = rr; i != rw; i++) if (a->rel[i & (RELMAX - 1)] == b) { found = 1; break; }
+    }
+    pthread_mutex_unlock(&a->m);
+    return (unsigned)found;
 }
 
 // ---------- Legacy nn::audio::AudioIn (the audin service) ----------

@@ -18,6 +18,12 @@ Two gameplay frames traced after the final sample had zero restart-compaction pa
 
 The floor used to show rectangular seams on the 256-pixel lighting cluster boundaries. The combined binning shader (`4e9b052eaace9c96`) read a polygon vertex from the wrong buffer, excluding light 17 from the nearest 11 of 24 depth slices in two floor clusters. The [translator fix](../../../docs/reference/shaders.md#global-loads-through-unsized-uniform-buffer-pointers) restores the vertex load. The profile uses the game's default binning and no longer forces separate passes. A two-vertex reuse in the shipped combined shader was also isolated during the comparison. Correcting the load alone restored the lighting, so the port keeps the shipped edge walk. Gameplay testing stopped in the first room. No physical Switch comparison was run.
 
+## Frame rate
+
+The profile passes `+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90` to id Tech 7. The swap interval targets 60 fps on a 60 Hz display. The adaptive tick ceiling leaves room for the engine to follow elapsed time between short frames. The arguments use CVar names across builds.
+
+On the same M6 Mac mini at 1280×720, an 11-second sample while standing in the first Hell on Earth room measured 59.36 fps from display-link targets, up from 29.86 fps with the original timing on the development host. GPU time was 10.15 ms median, 11.61 ms at the 95th percentile and 13.70 ms maximum. The floor showed no lighting seams. Between two successful autosaves, the engine clock advanced 14.291 seconds over 14.270 seconds of wall time.
+
 ## Found on this game
 
 - [id Tech render programs in IDCL archives](../../../docs/reference/shaders.md#id-tech-render-programs-in-idcl-archives).
@@ -28,5 +34,7 @@ The floor used to show rectangular seams on the 256-pixel lighting cluster bound
 - [Restart markers in direct triangle lists](../../../docs/reference/rendering.md#restart-markers-in-direct-triangle-lists). Unrelated sparse mappings sent ordinary index buffers through GPU compaction.
 - [CPU reads after a drain wait only for later writes](../../../docs/reference/rendering.md#cpu-reads-after-a-drain-wait-only-for-later-writes). Uniform buffer copies invalidated the drained index snapshot even when they wrote outside the sparse indices' backing.
 - [Depth-only geometry draws use mesh replay](../../../docs/reference/shaders.md#depth-only-geometry-draws-use-mesh-replay). Eligible draws in the depth prepass now use their compiled mesh shaders and pull vertex streams directly.
+- [Visibility reports and indexed mesh replay](../../../docs/reference/rendering.md#visibility-reports-and-indexed-mesh-replay). Counter checks and single-draw mesh runs held back the 60 fps mode.
+- [A duplicate save mount loses its name during a write](../../../docs/reference/services.md#a-duplicate-save-mount-loses-its-name-during-a-write). The campaign and profile saves sometimes overlapped at the higher rate.
 - [Inline uniform updates inside a render pass](../../../docs/reference/rendering.md#inline-uniform-updates-inside-a-render-pass). Virtual storage bindings used to force unrelated deferred updates to end the pass.
 - [Vertex streams at addresses that are not 4-byte aligned](../../../docs/reference/rendering.md#vertex-streams-at-addresses-that-are-not-4-byte-aligned). The G-buffer and shadow passes fetch compatible unaligned streams directly.

@@ -2406,6 +2406,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the draw that needs a slot when none is left ends the pass, and the next begins with a new buffer.
 - **Found on:** [Splatoon Raiders](../../dm/games/0400380020056000/README.md): at the first level's load, one submission with about 9,000 draws.
 
+### Visibility reports and indexed mesh replay
+
+- **Symptom:** The GPU finishes frames under budget while the CPU spends time checking primitive restart for thousands of indexed mesh draws.
+- **Cause:** `hw_sub_hits` scanned every report already queued in the submission for each index range and its physical backing. The index check then searched 16- and 32-bit streams one entry at a time. Many draws also set up a one-draw mesh run just before a query report and rebound the same mesh argument table.
+- **Fix:** Reject index ranges outside the pending reports' address bounds and skip the running-report ring when its newest fence has completed. Overlapping ranges still use exact record checks, including sparse backing. Scan complete groups of indices with SIMD and check the tail separately. Draw directly when the next operation would end an empty mesh run, bind the mesh table once per encoder, and store a single visibility slot directly in its completion record.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md#frame-rate). The first room issues about 3,065 mesh draws per frame, with samples-passed queries around much of its depth prepass.
+
 ### Occlusion counting for draws no report can see
 
 - **Symptom:** GPU time on draws that sit between a samples-passed report and the next reset, in games that wrap single draws in queries of their own; a same-process `DM_NVN_VIS_NEED=ab` run shows it.

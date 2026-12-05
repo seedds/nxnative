@@ -14,6 +14,9 @@ modules	main sdk
 romfs_marker	base/gameresources_0_1.streamdb
 zip_store	.bik:.bk2:.events:.lightdb:.nro:.pck:.resources:.snd:.streamdb:.wad:.metallib
 
+# One refresh per frame, with headroom for the engine's adaptive game tick.
+game_args	+set r_swapInterval 1 +set com_adaptiveTickMaxHz 90
+
 # The NPDM declares 8 MiB of system resource. Startup reserves beyond this alias fallback.
 # The Mac uses the console-sized alias region. iOS needs the host's larger reservation.
 mem_reserve	0x140000000

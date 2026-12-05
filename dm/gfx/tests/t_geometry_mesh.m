@@ -6,7 +6,7 @@
 // Then again with samples-passed counting on (a counter reset before the draws, a report after them; Donkey Kong Bananza draws its depth prepass so): the draws still join runs,
 // and the report holds every sample the draws passed (the draws cover separate columns, so the count is the same in any order).
 // Then with a fragment shader that reads a uniform buffer and discards when its x is set, bound for draw 2 alone: draws with the same fragment bindings share a run, a change
-// of them draws the waiting run first (geo_mesh_ft_change), so draw 2's columns stay clear and the others keep their depth: four runs (0-1, 2, 3, and 4-5 after the scissor).
+// of them draws the waiting run first (geo_mesh_ft_change), so draw 2's columns stay clear and the others keep their depth. Draw 3 goes directly before the scissor.
 // Finally, inline updates aliasing the geometry stage's storage counter (updates=1) or an indexed mesh draw's index buffer (updates=2) must precede the draw rather than landing at pass end.
 // A depth-only mesh pipeline also draws a restart-enabled list whose indices contain no markers.
 #define main geometry_fixture_main
@@ -124,7 +124,8 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
     [blit() copyFromTexture:tex_mtl(&depth) sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(MR_W, MR_H, 1) toBuffer:b destinationOffset:0 destinationBytesPerRow:MR_W * 4 destinationBytesPerImage:MR_W * MR_H * 4];
     finish(); if (counting) mtl_drain();   // the report is written when the command buffer's completion work runs
     g_dbnd_hw = -1; g_dbnd_test_enc = NULL;
-    int ready = g_geo_mesh_n - mesh0 == MR_DRAWS && (!geo_mesh_run_on() || bounds == 1 || g_mrun_draws - rdraws0 == MR_DRAWS);   // the pipelines are built in the background: earlier passes draw some other way
+    unsigned batched = !geo_mesh_run_on() || bounds == 1 || updates == 1 || updates == 2 ? 0 : frag ? MR_DRAWS - 1 : MR_DRAWS;
+    int ready = g_geo_mesh_n - mesh0 == MR_DRAWS && g_mrun_draws - rdraws0 >= batched;   // the pipelines are built in the background: earlier passes draw some other way
     int bad = 0;
     if (ready) {
         EXPECT("mesh-local geometry scratch is not a missing GPU binding", 0, g_za_total - za0);
@@ -141,10 +142,11 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         for (unsigned k = 0; k < MR_DRAWS; k++) EXPECT("each draw's kernel ran once per triangle with its own counter", mr_count[k] + (updates == 1 ? 100 : 0), ctr[4 * k]);
         if (bounds) EXPECT(bounds == 1 ? "depth bounds on a GPU with the test: the bounds sent" : "depth bounds on a GPU without the test: no call", bounds == 1, dbnd_sent > 0);
         if (bounds == 1) EXPECT("depth bounds that can reject, with depth written: every draw drawn alone, no run", 0, g_mrun_runs - runs0);
-        else if (geo_mesh_run_on() && (updates == 1 || updates == 2)) EXPECT("each conflicting inline update separates the mesh draws", MR_DRAWS, g_mrun_runs - runs0);
-        else if (geo_mesh_run_on() && frag) EXPECT("a change of the fragment bindings and the scissor split the draws into four runs", 4, g_mrun_runs - runs0);
+        else if (geo_mesh_run_on() && (updates == 1 || updates == 2)) EXPECT("each draw goes directly before an update or the list end", 0, g_mrun_runs - runs0);
+        else if (geo_mesh_run_on() && frag) EXPECT("fragment bindings split the draws into three runs, with a direct draw before the scissor", 3, g_mrun_runs - runs0);
         else if (geo_mesh_run_on()) EXPECT(counting ? "with counting on, the scissor and the report split the draws into two runs" : "the scissor and the end split the draws into two runs", 2, g_mrun_runs - runs0);
         else EXPECT("no runs with DM_NVN_GEO_MESH_RUN=0", 0, g_mrun_runs - runs0);
+        EXPECT("mesh draws in the runs", batched, g_mrun_draws - rdraws0);
     }
     res_remove(b); mtl_tex_release(&depth); mtl_pool_del(mem); mtl_drain(); free(mem);
     return bad ? -1 : ready;

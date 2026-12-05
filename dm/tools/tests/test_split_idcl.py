@@ -38,6 +38,40 @@ def archive(payload, raw_size, *, version=12):
     return blob + string_table + bytes(4) + name_refs + b'T' + payload
 
 
+SWITCH, RETAIL = 48, idcl.RETAIL
+
+
+def archive7(entries):
+    """An id Tech 7 archive (DOOM Eternal's placement: counts at +0x20, offsets at +0x40, directory at 0x7c) of
+    [(type, name, variation, stored, decoded size)]."""
+    strings = sorted({s for e in entries for s in e[:2]})
+    index = {s: i for i, s in enumerate(strings)}
+    text, offsets = bytearray(), []
+    for s in strings:
+        offsets.append(len(text))
+        text += s + b'\0'
+    table = struct.pack(f'<{len(strings) + 1}Q', len(strings), *offsets) + text
+    refs = [x for t, n, *_ in entries for x in (index[t], index[n])]
+    directory = 0x7c
+    names = directory + 0x90 * len(entries)
+    deps = names + len(table)
+    data = deps + 8 * len(refs)
+    blob = bytearray(directory)
+    struct.pack_into('<4sI', blob, 0, b'IDCL', 12)
+    struct.pack_into('<4I', blob, 0x20, len(entries), 0, 0, len(refs))
+    struct.pack_into('<6Q', blob, 0x40, names, deps, directory, deps, deps, data)
+    payload = bytearray()
+    for i, (_, _, variation, stored, size) in enumerate(entries):
+        entry = bytearray(0x90)
+        struct.pack_into('<Q', entry, 0x20, 2 * i)
+        struct.pack_into('<3Q', entry, 0x38, data + len(payload), len(stored), size)
+        entry[0x70] = 2 if len(stored) != size else 0
+        struct.pack_into('<H', entry, 0x72, variation)
+        blob += entry
+        payload += stored
+    return bytes(blob + table + struct.pack(f'<{len(refs)}Q', *refs) + payload)
+
+
 def jobs(root, path):
     files = [(str(path), path.name)]
     heads = {str(path): ss.file_heads([str(path)])[0]}
@@ -108,6 +142,56 @@ class Idcl(unittest.TestCase):
         plan, loose = jobs(self.root, self.path)
         self.assertEqual(plan, [])
         self.assertEqual(loose, [(str(self.path), self.path.name)])
+
+    def test_id_tech_7_newest_retail_copy_becomes_keyed_records(self):
+        # DOOM Eternal: the base keeps each program as SWITCH and RETAIL; patch1 and patch2 replace b; c has no RETAIL copy
+        prog = idcl.SHADER_TYPE[:-1]
+        old = b'old ' + fz.glslc([fz.VS, fz.PS])
+        vs2 = (fz.VS[0], fz.VS[1][:-8] + bytes.fromhex('1f00000000000000'))
+        new = b'new ' + fz.glslc([vs2, fz.PS])
+        dev = b'dev ' + fz.glslc([(fz.VS[0], fz.VS[1][:-8] + bytes.fromhex('2f00000000000000')), fz.PS])
+        base = self.root / 'gameresources.resources'
+        base.write_bytes(archive7([(prog, b'a', SWITCH, dev, len(dev)), (prog, b'a', RETAIL, self.raw, len(self.raw)),
+                                   (prog, b'b', RETAIL, old, len(old)), (prog, b'c', SWITCH, dev, len(dev)),
+                                   (b'image', b'a', RETAIL, b'img', 3)]))
+        (self.root / 'gameresources_patch1.resources').write_bytes(archive7([(prog, b'b', RETAIL, old, len(old))]))
+        packed = b'\x8c\x06compressed'
+        (self.root / 'gameresources_patch2.resources').write_bytes(archive7([(prog, b'b', RETAIL, packed, len(new))]))
+        self.assertEqual(idcl.archive_shaders(base)[0], 7)
+        self.assertTrue(idcl.needs_oodle(self.root / 'gameresources_patch2.resources'))
+        self.assertFalse(idcl.needs_oodle(base))
+        self.assertEqual(profile_guess.decoder_archives([self.root])['oodle_idcl'], 1)
+        files = [(str(p), p.name) for p in sorted(self.root.iterdir())]
+        heads = dict(zip((p for p, _ in files), ss.file_heads([p for p, _ in files])))
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            plan, loose = ss.plan_jobs(files, heads, [str(self.root)], [])
+        self.assertEqual(loose, [])
+        self.assertIn('1 renderProgResource name(s) without a RES_VAR_RENDERPROG_SWITCH_RETAIL copy, left out: c', out.getvalue())
+        taken = {(Path(path).name, entry[0]) for path, _, (_, entries) in plan for entry in entries}
+        self.assertEqual(taken, {('gameresources.resources', 'a'), ('gameresources_patch2.resources', 'b')})
+        keys, pairs = {}, set()
+        with mock.patch.object(ss, 'oodle', return_value=new) as decoder:
+            for job in plan:
+                _, found, found_pairs, extra = ss.scan_file(job)
+                self.assertEqual(extra, {})
+                keys.update(found)
+                pairs |= found_pairs
+        decoder.assert_called_once_with(packed, len(new))
+        want = {ss.skey(*fz.VS), ss.skey(*fz.PS), ss.skey(*vs2)}
+        self.assertEqual(set(keys), want)
+        self.assertEqual(pairs, {(ss.skey(*fz.VS), ss.skey(*fz.PS)), (ss.skey(*vs2), ss.skey(*fz.PS))})
+        # each package record carries its key, as every other source's does
+        pkg = self.root.parent / 'pkg'
+        with contextlib.redirect_stdout(io.StringIO()):
+            ss.write_packages(str(pkg), keys)
+        records = [r for f in sorted(pkg.glob('*.bin')) for r in f.read_bytes().split(b'BTCDBTCD')[1:]]
+        self.assertEqual({r[:8].hex() for r in records}, want)
+
+    def test_id_tech_6_header_is_not_read_as_id_tech_7(self):
+        self.path.write_bytes(archive(self.raw, len(self.raw)))
+        generation, members = idcl.archive_shaders(self.path)
+        self.assertEqual((generation, [m[4] for m in members]), (6, [None]))
 
     def test_empty_archive_ends_before_payload_alignment(self):
         empty = bytearray(0x84)

@@ -31,7 +31,7 @@ workflows:
             local u="$1"
             case "$u" in
               *dropbox.com*|*dropboxusercontent.com*)
-                u="$(printf '%s' "$u" | sed -E 's/([?&])dl=[01]/\\1dl=1/')"
+                u="$(printf '%s' "$u" | sed -E 's/([?&])dl=[01]/\1dl=1/')"
                 if [[ "$u" != *"dl=1"* ]]; then
                   [[ "$u" == *\\?* ]] && u="$u&dl=1" || u="$u?dl=1"
                 fi
@@ -56,7 +56,7 @@ workflows:
           from pathlib import Path
           work, game_dir = map(Path, sys.argv[1:])
           exts = {".nsp", ".xci", ".nsz", ".xcz"}
-          rar = (b"Rar!\\x1a\\x07\\x00", b"Rar!\\x1a\\x07\\x01\\x00")
+          rar = (b"Rar!\x1a\x07\x00", b"Rar!\x1a\x07\x01\x00")
           def sniff(p):
               with p.open("rb") as f:
                   h = f.read(16)
@@ -66,7 +66,7 @@ workflows:
                       names = []
                       for i in range(count):
                           off = struct.unpack_from("<I", entries, i * 0x18 + 0x10)[0]
-                          end = strings.find(b"\\0", off)
+                          end = strings.find(b"\0", off)
                           if end >= 0: names.append(strings[off:end].decode(errors="replace"))
                       return ".nsz" if any(n.lower().endswith(".ncz") for n in names) else ".nsp"
                   f.seek(0x100)
@@ -114,6 +114,19 @@ workflows:
           test -n "$ROMFS" && test -s "$ROMFS"
           mv "$ROMFS" "$CM_BUILD_DIR/RomFS.img"
           test -s "$CM_BUILD_DIR/RomFS.img"
+          python - <<'PY'
+          import shutil
+          from pathlib import Path
+          root = Path("$CM_BUILD_DIR")
+          game = root / "GameFiles"
+          logs = root / "build-logs"
+          logs.mkdir(exist_ok=True)
+          for p in game.rglob("*"):
+              if p.is_dir() and (p.name == "logs" or p.name.endswith("_survey")):
+                  target = logs / p.relative_to(game)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copytree(p, target, dirs_exist_ok=True)
+          PY
           rm -rf "$CM_BUILD_DIR/GameFiles" "$CM_BUILD_DIR/nxnative-work"
           ls -lh "$CM_BUILD_DIR/NxNative.ipa" "$CM_BUILD_DIR/RomFS.img"
       - name: Upload IPA and RomFS to Dropbox
@@ -175,5 +188,4 @@ workflows:
     artifacts:
       - $CM_BUILD_DIR/NxNative.ipa
       - $CM_BUILD_DIR/RomFS.img
-      - $CM_BUILD_DIR/GameFiles/**/*_build/logs/**/*.log
-      - $CM_BUILD_DIR/GameFiles/**/*_survey/**/*
+      - $CM_BUILD_DIR/build-logs/**/*

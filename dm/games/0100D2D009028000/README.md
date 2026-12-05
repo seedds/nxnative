@@ -14,7 +14,15 @@ The first run with no prewarm list or pipeline archive spent 12.7 seconds in one
 
 On 2026-12-05, the development host loaded the opening forest from a fresh save and responded to scripted movement input. After moving the boy to the right, the window's display link took 300 frames in a 10-second sample while he stood still (**30.0 FPS**). Frame time was 33.33 ms median and 33.42 ms at the 99th percentile. The run used the game's native 30 FPS pacing, 1920×1080 output and the Metal HUD on an M6 Mac mini with macOS 27.2.1 and Xcode 27.2 (27B52). The gameplay run logged zero audio underruns, missing shaders or `[RED]` lines.
 
-Later areas, save and reload, the standalone base version and iOS device gameplay remain unverified. Final Mac and iOS packages were skipped.
+Later areas, save and reload, and iOS device gameplay remain unverified. Final Mac and iOS packages were skipped.
+
+## Frame rate
+
+INSIDE requests NVN present interval 2, or 30 fps at 60 Hz. The profile defaults to 60 fps using the host's [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode). The launcher can select 30 fps with **Frame rate** (`DM_FPS_TARGET=30` in a development run).
+
+On 1.0.3, the same timed walk from fresh saves ended just left of the same tree at both rates. The player positions in the screenshots were within about 20 pixels after aligning nearby ground details. In the following 10-second standing sample on the M6 Mac mini at 1920×1080, the display link took 299 frames with stock pacing (**29.9 FPS**, 33.33 ms median) and 598 frames with the profile (**59.8 FPS**, 16.67 ms median). Both runs had zero audio underruns and `[RED]` lines.
+
+The base NSP (1.0.0, `v0`) inherited the two frame-rate settings through the derived profile. It reached the same scene and also measured **59.8 FPS** with a 16.67 ms median in the 10-second standing sample.
 
 ## Running on the Mac
 

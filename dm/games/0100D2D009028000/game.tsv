@@ -36,3 +36,9 @@ shader_note	INSIDE shaders
 # ---- Graphics ----
 # The game selects near-zero NVN depth, which the pipeline prebuild must match.
 depth_mode	zero
+
+# ---- Frame rate ----
+# The game requests two vblanks and advances the opening by elapsed time.
+# Display pacing applies the cap without changing Unity or the game's code.
+fps_target	60
+present_interval	display

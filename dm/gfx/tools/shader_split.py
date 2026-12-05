@@ -3683,7 +3683,7 @@ def referenced_shader_copy(d, ctl, uses):
                     if length and not any(branches(word) for word, in struct.iter_unpack('<I', d[lo + 4:hi])): candidates.add(addr)
                     break
                 if ins == (0x52800002 | size << 5): length = True   # MOV w2, #size
-                elif ins & 0xffe0ffff == 0xaa0003e0: continue   # MOV x0, Xn
+                elif ins & 0xffe0ffe0 == 0xaa0003e0 and (ins & 31) not in (1, 2): continue   # MOV Xd, Xn leaves the source and length intact
                 elif ins & 0xffc003e0 == 0xf90003e0: continue   # STR Xt, [sp, #offset]
                 elif ins & 31 > 2 and ins & 0xff000000 in (0x91000000, 0x8b000000): continue   # unrelated ADD
                 else: break

@@ -774,6 +774,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md) 1.0.2. The reader corrects one compute record and recovers 14 skipped records. The before-and-after comparison returned identical records and diagnostics on 33 other local module images.
 - **Check:** `test_split_adjacent.py` exercises the relocated descriptor with a plausible neighbouring compute stream and verifies that a descriptor with a mismatched length leaves the adjacency fallback in effect.
 
+### Register moves between shader copy arguments
+
+- **Symptom:** The shader split reports `[RED] main control section @…: no code area` for a shader whose code is copied from a separate address.
+- **Cause:** The copy matcher rejected register moves other than those into `x0`. Chrono Cross loads the pixel shader code at `main+0x3195c0` into `x1` and sets `w2=0x400`. It moves `x27` into `x21` before the call at `main+0x2cf840`, leaving both arguments intact.
+- **Fix:** `referenced_shader_copy` accepts register moves that preserve `x1` and `w2`. The source address, exact length, stage, straight-line sequence and unique match are still checked.
+- **Found on:** [Chrono Cross](../../dm/games/0100AC20128AC001/README.md) 1.0.3. The recovered control record is at `main+0x35e160` and its shader key is `2828811fde271ea2`.
+- **Check:** `test_split_adjacent.py` covers the unrelated move and verifies that a move overwriting either argument still rejects the candidate.
+
 ### SNVN program records in Retro Studios' RFRM forms
 
 - **Symptom:** the provisional split finds only `main`'s 294 GLSLC outputs; the 3D scene and the title logo are magenta, with `[RED] shader … is not in the shader map` lines; or the NSP script stops at the shader split with `ADIR of 13 entries in 0x30c bytes, neither 36 nor 52 bytes each` for every pack and `the shader split found no shaders in main or the RomFS` (Metroid Prime 4: Beyond); or `[RED] the split shader tables differ from game profile 0100C1F0051B6000's` on supported Tropical Freeze 1.0.2 after the reader began accepting previously skipped records.

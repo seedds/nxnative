@@ -259,3 +259,4 @@ workflows:
       - $CM_BUILD_DIR/NxNative.ipa
       - $CM_BUILD_DIR/RomFS.img
       - $CM_BUILD_DIR/build-logs/**/*
+      - $CM_BUILD_DIR/analysis-reports/**/*

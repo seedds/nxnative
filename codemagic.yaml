@@ -18,7 +18,6 @@ workflows:
           source "$CM_BUILD_DIR/.venv/bin/activate"
           python -m pip install --upgrade pip
           python -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic dropbox "backports.zstd; python_version < '3.14'"
-          echo "$CM_BUILD_DIR/.venv/bin" >> "$CM_ENV"
       - name: Download game, update, DLC and keys from Dropbox
         script: |
           set -euo pipefail
@@ -115,9 +114,9 @@ workflows:
           mv "$ROMFS" "$CM_BUILD_DIR/RomFS.img"
           test -s "$CM_BUILD_DIR/RomFS.img"
           python - <<'PY'
-          import shutil
+          import os, shutil
           from pathlib import Path
-          root = Path("$CM_BUILD_DIR")
+          root = Path(os.environ["CM_BUILD_DIR"])
           game = root / "GameFiles"
           logs = root / "build-logs"
           logs.mkdir(exist_ok=True)

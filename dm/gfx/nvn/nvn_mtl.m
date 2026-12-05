@@ -28839,6 +28839,7 @@ static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, u
     NSString *hd = ns > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", w, h, fmt, row, ns] : [NSString stringWithFormat:@"%u %u %u %u\n", w, h, fmt, row];
     NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)row * h * ns + 64];
     [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)row * h * ns];
+    // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): path is never nil; bufsnap_after and ndve_compare build it beside their command's own path
     return [md writeToFile:path atomically:NO];
 }
 static void texraw_write(uint64_t serial, const char *path) {
@@ -28850,6 +28851,7 @@ static void texraw_write(uint64_t serial, const char *path) {
     if (!texraw_params(t, &w, &h, &fmt, &row, &ns, &bo)) return;
     NSUInteger sz = (NSUInteger)row * h;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
+    if (!buf) { MLOG("[texraw] ser=%llu: no buffer of %zu bytes", (unsigned long long)serial, (size_t)sz * ns); return; }
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
     texraw_copies(b, t, w, h, ns, buf, bo);
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];

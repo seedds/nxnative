@@ -12447,7 +12447,7 @@ static uint64_t vbuf_unaligned(uint64_t addr, uint64_t size, uint64_t need, int 
 static int vattr_bytes(int f) {   // bytes of one element of NVN vertex format f; 0 = not a vertex format
     static const uint8_t c[12] = {1, 1, 1, 1, 2, 2, 2, 2, 2, 4, 4, 4};   // per component of 0x01-0x30 (one to four components): UNORM8 SNORM8 UINT8 SINT8, F16 UNORM16 SNORM16 UINT16 SINT16, F32 UINT32 SINT32
     if (f >= 0x01 && f <= 0x30) return c[(f - 1) % 12] * ((f - 1) / 12 + 1);
-    if (f == 0x3D || f == 0x69 || f == 0x3F || f == 0x9A) return 4;   // 10:10:10:2, 11:11:10 float, BGRA8
+    if (f == 0x3D || f == 0x3E || f == 0x69 || f == 0x6A || f == 0x6B || f == 0x6C || f == 0x3F || f == 0x9A) return 4;   // 10:10:10:2, 11:11:10 float, BGRA8
     if (f >= 0x51 && f <= 0x68) { int i = (f - 0x51) >> 1; return (i / 3 + 1) * (1 << (i % 3)); }   // integers read as floats (vconv_i2f): 8 / 16 / 32-bit components
     return 0;
 }
@@ -13107,6 +13107,16 @@ static int vconv_i2f(int f, int *bits, int *sgn) {   // components of an integer
     if (f < 0x51 || f > 0x68) return 0;
     int i = (f - 0x51) >> 1; *sgn = (f - 0x51) & 1; *bits = 8 << (i % 3); return i / 3 + 1;
 }
+// Packed 10:10:10:2 integer / int-to-float formats (0x3E RGB10A2UI, 0x6A RGB10A2I, 0x6B RGB10A2_UI2F, 0x6C RGB10A2_I2F): Metal lacks non-normalized 10:10:10:2 vertex formats.
+static int vconv_10a2(int f, int *sgn, int *to_float) {
+    switch (f) {
+        case 0x3E: *sgn = 0; *to_float = 0; return 1;
+        case 0x6A: *sgn = 1; *to_float = 0; return 1;
+        case 0x6B: *sgn = 0; *to_float = 1; return 1;
+        case 0x6C: *sgn = 1; *to_float = 1; return 1;
+    }
+    return 0;
+}
 // Correct the vertex format by the shader input's component type: integer inputs require the same signedness; float inputs accept numeric 8 / 16-bit fetch only for explicit i2f formats.
 // Integer input (inferred at translation time as "only used as an integer", dmsh_entry.py int_inputs) with an integer format: on a signedness mismatch switch to the same width with the other sign (bit pattern unchanged for 32-bit components;
 // 8 / 16-bit ones would be widened the wrong way, so vconv_wanted converts them first and this switch is only the fallback when the conversion slots run out); with a four-component 32-bit float format read it as an integer of the same width (bit pattern unchanged). Short float vectors need float padding through a shadow or CPU conversion.
@@ -13203,6 +13213,17 @@ static void vconv_elem(int f, const uint8_t *p, float o[4]) {
             else if (ib == 16) { uint16_t h; memcpy(&h, p + 2 * i, 2); o[i] = is ? (float)(int16_t)h : (float)h; }
             else { uint32_t w; memcpy(&w, p + 4 * i, 4); o[i] = is ? (float)(int32_t)w : (float)w; } }
         return; }
+    int s10, f10;
+    if (vconv_10a2(f, &s10, &f10)) {
+        uint32_t w; memcpy(&w, p, 4); uint32_t u[4];
+        for (int i = 0; i < 4; i++) {
+            uint32_t bits = i == 3 ? 2 : 10, v = w >> (10 * i) & ((1u << bits) - 1);
+            u[i] = s10 ? (uint32_t)((int32_t)(v << (32 - bits)) >> (32 - bits)) : v;
+        }
+        if (f10) { for (int i = 0; i < 4; i++) o[i] = s10 ? (float)(int32_t)u[i] : (float)u[i]; }
+        else memcpy(o, u, sizeof u);
+        return;
+    }
     int n = vconv_ncomp(f);
     for (int i = 0; i < n; i++) switch (f) {
         case 0x0A: case 0x16: case 0x22: memcpy(o + i, p + 4 * i, 4); break;
@@ -13296,6 +13317,7 @@ static int vconv_wanted(const nvn_refl *rf, int v, const pso_key *k, int on) {  
     int a = rf->v[v].nvn, ct = rf->v[v].ct, ib, is;
     if (a >= 32) return 0;
     int f = vin_fmt(k, a);
+    if (vconv_10a2(f, &is, &ib)) return 1;
     if (vconv_i2f(f, &ib, &is)) return ib == 32 || !(on & VIN_NATIVE_I2F) || vin_ct(rf, v, f, on) != NVN_CT_FLOAT;
     if (ct == NVN_CT_FLOAT) return vconv_int(f, &ib, &is) > 0;
     if (ct != NVN_CT_UINT && ct != NVN_CT_INT) return 0;
@@ -13584,7 +13606,7 @@ static void vc_stat(void) {   // every 3600 submissions
 }
 static void vconv_note(int f, int ct) {   // once per kind of conversion
     int ib, is;
-    if (vconv_i2f(f, &ib, &is)) { static int once; if (!once++) MLOG("vertex attribute format %#x (integers read as floats): CPU fallback converted at replay and bound separately", f); }
+    if (vconv_i2f(f, &ib, &is) || vconv_10a2(f, &is, &ib)) { static int once; if (!once++) MLOG("vertex attribute format %#x (Metal has no matching vertex format): converted on the CPU at replay and bound separately", f); }
     else if (ct == NVN_CT_FLOAT) RED_ONCE(99, "vertex attribute format %#x (8 / 16-bit integer) feeds a float input: the 32-bit register values Maxwell's fetch makes are bound as float bit patterns, converted on the CPU at replay", f);
     else if (vconv_ncomp(f)) RED_ONCE(89, "vertex attribute format %#x feeds an integer input: converted to float32 bit patterns on the CPU at replay and bound separately (the conversion Maxwell does on vertex fetch)", f);
     else RED_ONCE(96, "vertex attribute format %#x (8 / 16-bit integer) feeds an integer input of the opposite signedness: extended to 32 bits with the format's own signedness on the CPU at replay and bound separately", f);
@@ -13663,6 +13685,7 @@ static MTLVertexFormat vfmt(int f) {
         static const MTLVertexFormat I[3][4] = { { MTLVertexFormatChar, MTLVertexFormatChar2, MTLVertexFormatChar3, MTLVertexFormatChar4 }, { MTLVertexFormatShort, MTLVertexFormatShort2, MTLVertexFormatShort3, MTLVertexFormatShort4 }, { MTLVertexFormatInt, MTLVertexFormatInt2, MTLVertexFormatInt3, MTLVertexFormatInt4 } };
         return (is ? I : U)[ib == 8 ? 0 : ib == 16 ? 1 : 2][in - 1];
     }
+    if (vconv_10a2(f, &is, &ib)) return is ? MTLVertexFormatInt : MTLVertexFormatUInt;   // converted on the CPU in vconv_bind
     return MTLVertexFormatInvalid;
 }
 static MTLBlendFactor bfac(int f) {

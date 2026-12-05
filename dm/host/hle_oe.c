@@ -536,3 +536,6 @@ HLE_FORCE("_ZN2nn2oe17GetPseudoDeviceIdEPNS_4util4UuidE", "pseudo device ID; a f
     static const uint8_t k[16] = {0x78, 0x62, 0x6c, 0x00, 0x53, 0x57, 0x4e, 0x41, 0x54, 0x49, 0x56, 0x45, 0x31, 0x30, 0x30, 0x31};
     memcpy(uuid, k, 16);
 }
+
+// nn::oe::GetServerEnvironmentType: retail Lp (1), matching nn::nsd::GetApplicationServerEnvironmentType
+HLE_FORCE("_ZN2nn2oe24GetServerEnvironmentTypeEv", "server environment type (nsd:a/nsd:u); retail Lp (1)", int, h_oe_GetServerEnv, void) { return 1; }

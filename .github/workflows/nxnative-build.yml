@@ -379,15 +379,6 @@ jobs:
           if not folder.startswith("/"):
               folder = "/" + folder
 
-          report_folder = folder + "/analysis-reports"
-          dbx.files_create_folder_v2(report_folder, autorename=True)
-          files = [
-              (Path(os.environ["IPA_PATH"]), folder),
-              (Path(os.environ["ROMFS_PATH"]), folder),
-              (Path(os.environ["REPORT_DIR"]) / "analysis-report.md", report_folder),
-              (Path(os.environ["REPORT_DIR"]) / "analysis-report.json", report_folder),
-          ]
-
           if os.environ.get("DROPBOX_REFRESH_TOKEN"):
               # A refresh token keeps working past the lifetime of a short-lived access token
               dbx = dropbox.Dropbox(
@@ -402,8 +393,17 @@ jobs:
           # Verify credentials before uploading.
           dbx.users_get_current_account()
 
-          # Create destination folder.
-          dbx.files_create_folder_v2(folder, autorename=True)
+          # Create the destination and use its canonical path (autorename-safe).
+          created = dbx.files_create_folder_v2(folder, autorename=True)
+          folder = created.metadata.path_display
+          report_folder = folder + "/analysis-reports"
+          dbx.files_create_folder_v2(report_folder, autorename=True)
+          files = [
+              (Path(os.environ["IPA_PATH"]), folder),
+              (Path(os.environ["ROMFS_PATH"]), folder),
+              (Path(os.environ["REPORT_DIR"]) / "analysis-report.md", report_folder),
+              (Path(os.environ["REPORT_DIR"]) / "analysis-report.json", report_folder),
+          ]
 
           CHUNK = 64 * 1024 * 1024
           SINGLE_UPLOAD_LIMIT = 150 * 1024 * 1024

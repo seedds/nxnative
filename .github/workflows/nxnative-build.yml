@@ -22,7 +22,7 @@ on:
       repo:
         description: "nxnative repository to build"
         type: string
-        default: "seedds/nxnative"
+        default: "kynx4th-hue/nxnative"
       ref:
         description: "Branch, tag or commit"
         type: string
@@ -63,33 +63,42 @@ jobs:
           python -m pip install lz4 "capstone>=5,<6" fonttools nsz zbic \
             "backports.zstd; python_version < '3.14'"
 
-      # Some Xcode images install MetalToolchain outside the normal PATH.
-      # Resolve the compiler through xcrun, install the component only if missing,
-      # then expose its directory to every later workflow step.
+      # Match Codemagic: resolve Xcode's mounted Metal cryptex and pin it
+      # for every subsequent step. Do not rely on xcrun's default toolchain lookup.
       - name: Install and configure Metal Toolchain
         shell: bash
         run: |
           set -euo pipefail
-
-          if ! METAL_BIN="$(xcrun --find metal 2>/dev/null)" || [[ ! -x "$METAL_BIN" ]]; then
-            echo "Metal compiler not found; downloading Apple's Metal Toolchain component..."
-            xcodebuild -downloadComponent MetalToolchain
-            METAL_BIN="$(xcrun --find metal)"
+          metal_component_info() {
+            xcodebuild -showComponent metalToolchain 2>&1
+          }
+          component_info="$(metal_component_info || true)"
+          if ! printf '%s\\n' "$component_info" | grep -q 'Status: installed'; then
+            echo "Metal Toolchain is not installed; initializing Xcode components..."
+            xcodebuild -runFirstLaunch
+            xcodebuild -downloadComponent metalToolchain
+            component_info="$(metal_component_info)"
           fi
 
-          if [[ ! -x "$METAL_BIN" ]]; then
-            echo "::error::Metal Toolchain is not available as an executable compiler."
-            xcodebuild -version
-            xcode-select -p
-            xcrun --find metal || true
+          METAL_TOOLCHAIN_ID="$(printf '%s\\n' "$component_info" | sed -n 's/^Toolchain Identifier: //p' | tail -n 1)"
+          METAL_TOOLCHAIN_PATH="$(printf '%s\\n' "$component_info" | sed -n 's/^Toolchain Search Path: //p' | tail -n 1)"
+          if [[ -z "$METAL_TOOLCHAIN_ID" ]]; then
+            echo "::error::Metal Toolchain is installed but Xcode did not report its identifier."
+            printf '%s\\n' "$component_info"
+            exit 1
+          fi
+          if [[ -n "$METAL_TOOLCHAIN_PATH" && ! -d "$METAL_TOOLCHAIN_PATH" ]]; then
+            echo "::error::Metal Toolchain mount path does not exist."
+            printf '%s\\n' "$component_info"
             exit 1
           fi
 
-          METAL_DIR="$(dirname "$METAL_BIN")"
-          echo "$METAL_DIR" >> "$GITHUB_PATH"
-          echo "Metal compiler path: $METAL_BIN"
-          "$METAL_BIN" --version
-          echo "PATH entry added for subsequent build steps: $METAL_DIR"
+          echo "TOOLCHAINS=$METAL_TOOLCHAIN_ID" >> "$GITHUB_ENV"
+          echo "Metal Toolchain identifier: $METAL_TOOLCHAIN_ID"
+          echo "Metal Toolchain search path: $METAL_TOOLCHAIN_PATH"
+          export TOOLCHAINS="$METAL_TOOLCHAIN_ID"
+          xcrun --no-cache --sdk macosx metal --version
+          xcrun --no-cache --sdk iphoneos metal --version
       - name: Download game files and keys from Dropbox
         env:
           GAME_URL: ${{ secrets.GAME_URL }}
@@ -287,31 +296,55 @@ jobs:
           echo "IPA successfully created: $OUTPUT"
           ls -lh "$OUTPUT"
 
-      - name: Collect separate RomFS image
+      - name: Collect RomFS, build logs and survey; clean source files
         shell: bash
         run: |
           set -euo pipefail
           GAME_DIR="$RUNNER_TEMP/GameFiles"
           ROMFS_OUTPUT="$RUNNER_TEMP/RomFS.img"
+          LOGS_DIR="$RUNNER_TEMP/build-logs"
+          mkdir -p "$LOGS_DIR"
 
-          # Newest extracted version if there are several
+          # Preserve logs and survey data before deleting the large source tree.
+          python - "$GAME_DIR" "$LOGS_DIR" <<'PY'
+          import shutil, sys
+          from pathlib import Path
+          game, logs = map(Path, sys.argv[1:])
+          for p in game.rglob("*"):
+              if p.is_dir() and (p.name == "logs" or p.name.endswith("_survey")):
+                  target = logs / p.relative_to(game)
+                  target.parent.mkdir(parents=True, exist_ok=True)
+                  shutil.copytree(p, target, dirs_exist_ok=True)
+          PY
+
           ROMFS_SOURCE="$(find "$GAME_DIR" -type f -name 'RomFS.img' -print | sort -V | tail -n 1)"
-
           if [[ -z "$ROMFS_SOURCE" || ! -s "$ROMFS_SOURCE" ]]; then
             echo "::error::RomFS.img was not found after the build."
             find "$GAME_DIR" -maxdepth 5 -type d -print || true
             exit 1
           fi
 
-          # Move instead of copy: avoids a second full-size RomFS image on the runner disk.
           mv "$ROMFS_SOURCE" "$ROMFS_OUTPUT"
           test -s "$ROMFS_OUTPUT"
           ls -lh "$ROMFS_OUTPUT"
+          echo "=== Collected diagnostics ==="
+          find "$LOGS_DIR" -maxdepth 4 -type f -print | head -200 || true
 
-          # Packages, extraction and keys are no longer needed for the upload.
           rm -rf "$GAME_DIR" "$RUNNER_TEMP/nxnative"
           echo "=== Disk after build-file cleanup ==="
           df -h "$RUNNER_TEMP"
+
+      - name: Analyze IPA, RomFS and collected diagnostics
+        shell: bash
+        run: |
+          set -euo pipefail
+          python scripts/post_build_analysis.py \
+            "$RUNNER_TEMP/NxNative.ipa" \
+            "$RUNNER_TEMP/RomFS.img" \
+            "$RUNNER_TEMP/build-logs" \
+            --out "$RUNNER_TEMP/analysis-reports"
+          echo "=== Analysis report preview ==="
+          sed -n '1,220p' "$RUNNER_TEMP/analysis-reports/analysis-report.md"
 
       - name: Upload IPA and RomFS to Dropbox
         if: success()
@@ -323,6 +356,7 @@ jobs:
           DROPBOX_FOLDER: ${{ inputs.dropbox_folder }}/${{ github.run_number }}-${{ github.run_id }}
           IPA_PATH: ${{ runner.temp }}/NxNative.ipa
           ROMFS_PATH: ${{ runner.temp }}/RomFS.img
+          REPORT_DIR: ${{ runner.temp }}/analysis-reports
         shell: bash
         run: |
           set -euo pipefail
@@ -345,7 +379,14 @@ jobs:
           if not folder.startswith("/"):
               folder = "/" + folder
 
-          files = [Path(os.environ["IPA_PATH"]), Path(os.environ["ROMFS_PATH"])]
+          report_folder = folder + "/analysis-reports"
+          dbx.files_create_folder_v2(report_folder, autorename=True)
+          files = [
+              (Path(os.environ["IPA_PATH"]), folder),
+              (Path(os.environ["ROMFS_PATH"]), folder),
+              (Path(os.environ["REPORT_DIR"]) / "analysis-report.md", report_folder),
+              (Path(os.environ["REPORT_DIR"]) / "analysis-report.json", report_folder),
+          ]
 
           if os.environ.get("DROPBOX_REFRESH_TOKEN"):
               # A refresh token keeps working past the lifetime of a short-lived access token
@@ -378,12 +419,12 @@ jobs:
                       print(f"  retry {i + 1} after {type(e).__name__}; waiting {wait}s", flush=True)
                       time.sleep(wait)
 
-          for local_path in files:
+          for local_path, destination in files:
               if not local_path.is_file() or local_path.stat().st_size == 0:
                   raise SystemExit(f"Missing or empty output file: {local_path}")
 
               size = local_path.stat().st_size
-              remote_path = f"{folder}/{local_path.name}"
+              remote_path = f"{destination}/{local_path.name}"
               print(f"Uploading {local_path.name} ({size:,} bytes)...", flush=True)
 
               with local_path.open("rb") as f:
@@ -409,14 +450,14 @@ jobs:
               print(f"Uploaded: {remote_path}", flush=True)
 
           # Verify both files exist remotely with the right size.
-          for local_path in files:
-              remote_path = f"{folder}/{local_path.name}"
+          for local_path, destination in files:
+              remote_path = f"{destination}/{local_path.name}"
               metadata = dbx.files_get_metadata(remote_path)
               if metadata.size != local_path.stat().st_size:
                   raise SystemExit(f"Size mismatch for {remote_path}: {metadata.size} != {local_path.stat().st_size}")
               print(f"Verified: {metadata.path_display} ({metadata.size:,} bytes)")
 
-          print("SUCCESS: NxNative.ipa and RomFS.img uploaded and verified.")
+          print("SUCCESS: IPA, RomFS and analysis reports uploaded and verified.")
           PY
 
       - name: Upload build logs (GitHub artifact, for debugging)
@@ -425,8 +466,9 @@ jobs:
         with:
           name: NxNative-Build-Logs
           path: |
-            ${{ runner.temp }}/GameFiles/*_build/logs/
-            ${{ runner.temp }}/GameFiles/*_survey/
+            ${{ runner.temp }}/build-logs/**/*
+            ${{ runner.temp }}/analysis-reports/**/*
+            ${{ runner.temp }}/NxNative.ipa
           if-no-files-found: ignore
           retention-days: 7
 

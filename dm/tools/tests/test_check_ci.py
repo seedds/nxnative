@@ -124,6 +124,33 @@ class WorkflowParsing(unittest.TestCase):
         self.assertEqual(runner.env['DM_GAME'], check_ci.DEFAULT_GAME)
         self.assertTrue(runner.env['DOTNET_ROLL_FORWARD'])
 
+        build_steps = check_ci.build_job_steps(
+            'build',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+        )
+        ios_compile = next(s for s in build_steps if 'dm/ios/tools/compile_check.py' in s.cmd)
+        self.assertEqual(ios_compile.env, {'GAME': check_ci.DEFAULT_GAME})
+
+        ios_steps = check_ci.build_job_steps(
+            'ios-build',
+            game=check_ci.DEFAULT_GAME,
+            profiles=check_ci.DEFAULT_BUILD_PROFILES,
+            cpu_gfx=['t_yaz0'],
+            all_gfx_targets=['t_yaz0'],
+            parallel=4,
+            base='origin/main',
+            lint_python='/venv/bin/python3',
+            tool_python='/venv/bin/python3',
+        )
+        self.assertEqual(ios_steps[0].env, {'GAME': check_ci.DEFAULT_GAME})
+
 
 class PrePushHook(unittest.TestCase):
     def test_install_hook_and_refuse_custom_overwrite(self):

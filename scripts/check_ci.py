@@ -404,12 +404,12 @@ def build_job_steps(
         for g in profiles:
             steps.append(Step(f'Build Mac dmhost ({g})', ['make', '-C', 'dm/host', f'GAME={g}', j, 'dmhost']))
         steps.append(Step(f'Compile all {len(all_gfx_targets)} gfx tests', ['make', '-C', 'dm/gfx/tests', f'GAME={game}', j, *all_gfx_targets]))
-        steps.append(Step('iOS host sources compile check', [sys.executable, 'dm/ios/tools/compile_check.py']))
+        steps.append(Step('iOS host sources compile check', [sys.executable, 'dm/ios/tools/compile_check.py'], env={'GAME': game}))
         return steps
 
     if job == 'ios-build':
         out_dir = str(ios_smoke_dir) if ios_smoke_dir else '<tmp>/ios-smoke'
-        return [Step('Unsigned iOS smoke build', [sys.executable, 'dm/ios/tools/build_smoke.py', '--output', out_dir])]
+        return [Step('Unsigned iOS smoke build', [sys.executable, 'dm/ios/tools/build_smoke.py', '--output', out_dir], env={'GAME': game})]
 
     raise ValueError(f'Unknown job: {job}')
 

@@ -41,9 +41,12 @@ int main(void) { @autoreleasepool {
     CHECK(tb && tb != ta && shared(ta) && shared(tb), "another description over the storage leaves the texture a live object resolves to");
     mtl_tex_release(&a);
     CHECK(!held(ta) && shared(ta), "the finalized object's texture is no longer held, and stays shared until its storage is taken");
-    for (int i = 0; i <= ALIAS_IDLE; i++) next_submission();
+    for (int i = 0; i < 25; i++) next_submission();
+    { alias_key kc = akey(NULL, 0, NVN_FORMAT_RG16F, 64); pthread_mutex_lock(&g_smu); uint32_t early = own_alias_take_over_locked(&kc); pthread_mutex_unlock(&g_smu);
+      CHECK(early == 0 && shared(ta), "25 submissions in one frame still spare a recently used entry"); }
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); next_submission();
     id<MTLTexture> tc = tex_mtl(&c);
-    CHECK(tc && !shared(ta), "a texture nothing resolves to goes when another description takes its storage");
+    CHECK(tc && !shared(ta), "a texture nothing resolves to goes when another description takes its storage past ALIAS_IDLE frames");
     CHECK(shared(tb) && shared(tc), "the live objects' textures stay");
 
     // Two serials naming one object: held until both go

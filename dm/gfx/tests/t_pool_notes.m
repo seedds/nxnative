@@ -136,8 +136,8 @@ int main(void) { @autoreleasepool {
     h_nvnTextureFinalize(&t3);
 
     // A storage takeover: ID 4 names a finalized texture that resolves to a shared one (a pool the CPU cannot reach). When a texture of another description takes its storage,
-    // the change names no texture: no table is built, and no ID view is checked again. The evicted texture goes only behind the submission's fence (here the ghost table of finalized
-    // serials keeps it), and a takeover drops retired views at the submission's end so the next submission takes ID 4 again
+    // the takeover drops the evicted texture's ghost serial entry with own_note(serial), so ser_sync drops ONLY ID 4's view (keeping unrelated retired ID 3's view cached!) and
+    // the next submission patches ID 4 to dummy without rebuilding the table
     uint8_t *md = pages(); pool_t dpool = {0}; pool_builder_t pd = {.mem = md, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
     CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&dpool, (const NVNmemoryPoolBuilder *)&pd), "pool D initialized");
     NVNtexture t4 = {0}; h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&dpool, 0);
@@ -150,19 +150,19 @@ int main(void) { @autoreleasepool {
     builds = g_stat_pool_builds; schg = g_stat_pool_schg;
     id<MTLBuffer> b9b = table();
     CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg && entry(b9b, 4) == entry(b9, 4), "another plain submission does not re-walk owner-held retired ID 4");
-    for (int i = 0; i <= ALIAS_IDLE; i++) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }   // until the sharing table no longer spares the entry
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);   // until the sharing table no longer spares the entry
     NVNtexture t5 = {0}; h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32F); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&dpool, 0);
     CHECK(h_nvnTextureInitialize(&t5, &tb), "texture 5 over the same storage initialized");
     mtl_reg_tex(5, (const tex_t *)&t5, NULL);
-    builds = g_stat_pool_builds; uint64_t taken = alias_taken(), ep = g_treg_ep;
+    builds = g_stat_pool_builds; uint64_t taken = alias_taken(), ep = g_treg_ep, tgen = g_treg_trans_gen;
     id<MTLBuffer> b10 = table();
     CHECK(alias_taken() > taken, "texture 5 took the storage over");
     CHECK(g_stat_pool_builds == builds && entry(b10, 5) != dummy_of(b10) && entry(b10, 4) == entry(b9, 4), "the takeover builds no table, and ID 4 keeps its entry in that submission");
-    CHECK(g_treg_ep == ep, "nor sends every texture ID down the slow path");
-    CHECK(!g_treg[4].view, "ID 4's view went at the submission's end after takeover");
-    schg = g_stat_pool_schg;
+    CHECK(g_treg_ep == ep && g_treg_trans_gen == tgen, "nor bumps g_treg_ep or invalidates unrelated retired views");
+    CHECK(!g_treg[4].view && g_treg[3].view != NULL, "ID 4's view went via its serial note at submission end, while unrelated retired ID 3 kept its view");
     id<MTLBuffer> b11 = table();
-    CHECK(g_stat_pool_builds == builds && g_stat_pool_schg == schg + 1 && entry(b11, 4) != dummy_of(b11), "the next submission takes ID 4 again without building the table");
+    CHECK(g_stat_pool_builds == builds && entry(b11, 4) == dummy_of(b11) && entry(b11, 5) != dummy_of(b11) && entry(b11, 3) != dummy_of(b11),
+          "the next submission patches ID 4 to dummy without building the table or disturbing ID 3");
     same_as_whole(b11, "the patched table holds what a table built whole does (takeover)");
 
     // Past the budget: a texture registered since the walk that no shader has read is not made, as in a walk (its entry is its stand-in, or the dummy with DM_NVN_POOL_STANDIN=0), and the table is patched rather than built whole. ID 6 names a
@@ -193,7 +193,7 @@ int main(void) { @autoreleasepool {
     builds = g_stat_pool_builds;
     id<MTLBuffer> b14 = table();
     CHECK(g_stat_pool_builds == builds && entry(b14, 6) != dummy_of(b14), "the next submission keeps ID 6 without building the table");
-    hog = nil;
+    hog = nil; mtl_reg_tex(6, NULL, NULL); atomic_fetch_add(&g_cur_frame, 1); table();   // clear the over-budget walk's p->left before the next subtest
 
     // A live sRGB / linear twin: ID 8's serial resolves to a view of the shared texture that ID 7, finalized since, made (srgb_twins in tex_mtl_). The view's entry counts as
     // holding that texture (count_add), so a texture of another description over the storage does not take it while ID 8 is live: with the view alone counted it went, the
@@ -215,7 +215,7 @@ int main(void) { @autoreleasepool {
     CHECK(v8 && base8 && entry(b15, 8) != dummy_of(b15), "ID 8's serial resolves to a view of the shared texture");
     table();
     mtl_reg_tex(7, NULL, NULL); h_nvnTextureFinalize(&t7);
-    for (int i = 0; i <= ALIAS_IDLE; i++) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }   // until the sharing table no longer spares the entry
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);   // until the sharing table no longer spares the entry
     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_R32F);
     CHECK(h_nvnTextureInitialize(&t9, &tb), "texture 9 over the same storage initialized");
     mtl_reg_tex(9, (const tex_t *)&t9, NULL);
@@ -226,14 +226,14 @@ int main(void) { @autoreleasepool {
     CHECK(now8 == v8 && g_treg_ep == ep, "ID 8's serial keeps its view, and no ID went down the slow path");
     CHECK(g_stat_pool_builds == builds && entry(b16, 8) == entry(b15, 8) && entry(b16, 9) != dummy_of(b16), "no table is built: the patch keeps ID 8's view and gives ID 9 its texture");
     same_as_whole(b16, "the patched table holds what a table built whole does (a texture over a live twin's base)");
-    for (int i = 0; i <= ALIAS_IDLE; i++) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
     defer_drain();
     pthread_mutex_lock(&g_res_mu); int base_res = [g_res_objects containsObject:base8]; pthread_mutex_unlock(&g_res_mu);
     id<MTLBuffer> b17 = table();
     CHECK(!base8.heap && base_res && entry(b17, 8) == entry(b15, 8), "submissions later the table still names the view, and its parent, an allocation of its own, is resident");
     // The twin finalized and unregistered: nothing holds the base, and the next texture of another description over the storage takes it
     mtl_reg_tex(8, NULL, NULL); h_nvnTextureFinalize(&t8);
-    for (int i = 0; i <= ALIAS_IDLE; i++) { mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull); }
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); mtl_sub_begin(); mtl_wait(mtl_sub_commit(), 5000000000ull);
     h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RG16F);
     CHECK(h_nvnTextureInitialize(&t10, &tb), "texture 10 over the same storage initialized");
     mtl_reg_tex(7, (const tex_t *)&t10, NULL);
@@ -257,6 +257,25 @@ int main(void) { @autoreleasepool {
     for (int i = 0; i < SER_LOG + 1; i++) own_note(9100000ull + (uint64_t)i);
     os_unfair_lock_lock(&g_rmu); ep_after = treg_ep(); os_unfair_lock_unlock(&g_rmu);
     CHECK(ep_after == ep + 1, "more than SER_LOG notes between syncs fall back to a g_treg_ep bump");
+
+    // A whole pool_walk rebuild (g_pool_walk = 1) must not refresh ghost_used on an idle finalized texture: otherwise own_epoch() / whole rebuilds prevent own_ghost_trim from evicting it.
+    NVNtexture tw = {0}; h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8); h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&epool, 65536);
+    CHECK(h_nvnTextureInitialize(&tw, &tb), "texture W initialized");
+    uint64_t sw = ((const tex_t *)&tw)->serial;
+    mtl_reg_tex(8, (const tex_t *)&tw, NULL);
+    table();
+    h_nvnTextureFinalize(&tw);
+    table();
+    CHECK(g_treg[8].retired && own_peek_ref(sw) != NULL, "finalized texture W is in g_ghost");
+    atomic_fetch_add(&g_cur_frame, 1);
+    for (uint64_t i = 0; i < NGHOST; i++) tex_put(9200000ull + i, [NSObject new]);
+    atomic_fetch_add(&g_cur_frame, GHOST_IDLE - 1);
+    own_epoch();   // forces ser_sync to drop retired views and pool_walk to rebuild whole
+    builds = g_stat_pool_builds;
+    id<MTLBuffer> b19 = table();
+    CHECK(g_stat_pool_builds == builds + 1 && entry(b19, 8) != dummy_of(b19), "own_epoch() forces a whole pool_walk that still resolves retired ID 8");
+    CHECK(own_peek_ref(sw) == NULL, "the whole pool_walk did not refresh ghost_used on idle texture W, so commit trimmed it");
+    mtl_reg_tex(8, NULL, NULL);
 
     mtl_reg_tex(1, NULL, NULL); mtl_reg_tex(2, NULL, NULL); mtl_reg_tex(5, NULL, NULL); mtl_reg_tex(6, NULL, NULL); mtl_reg_tex(7, NULL, NULL); mtl_reg_tex(9, NULL, NULL);
     mtl_tex_release(&t2); h_nvnTextureFinalize(&t1); h_nvnTextureFinalize(&t5); h_nvnTextureFinalize(&t9); h_nvnTextureFinalize(&t10);

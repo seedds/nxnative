@@ -1,0 +1,28 @@
+# Little Nightmares 1.0.4, Unreal Engine 4, Nintendo SDK 3.5.1.
+title_id	01002FC00412C000
+program_id	01002FC00412C000
+name	Little Nightmares
+ipa	LittleNightmares.ipa
+app_category	public.app-category.games
+
+build	v262144	1.0.4	main=bd8dcb0eaf0300e165e6d9a57fc8d024	subsdk0=80d47ec27d36e0fe5b5643c07d706513	sdk=8bb65519bc6399ab432e0ba7cdb16e2b
+package	v262144
+shader_versions	v262144
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Atlas/Content/Paks/Atlas-Switch.pak
+zip_store	.mp4:.pak:.metallib
+
+# The NPDM declares zero system resource. This layout provides a 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the game's near=0 depth mode during pipeline prebuild.
+depth_mode	zero
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Little Nightmares shaders

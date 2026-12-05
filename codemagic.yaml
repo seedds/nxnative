@@ -14,11 +14,25 @@ workflows:
         script: |
           set -euo pipefail
           xcodebuild -version
-          echo "Installing Apple's Metal Toolchain component..."
-          xcodebuild -downloadComponent MetalToolchain
-          echo "Verifying Metal compiler..."
-          xcrun -f metal
-          metal --version
+          echo "Checking Apple's Metal Toolchain component..."
+          if ! METAL_BIN="$(xcrun --find metal 2>/dev/null)" || [[ ! -x "$METAL_BIN" ]]; then
+            echo "Metal compiler is missing; downloading Apple's Metal Toolchain component..."
+            xcodebuild -downloadComponent MetalToolchain
+            METAL_BIN="$(xcrun --find metal)"
+          fi
+          if [[ ! -x "$METAL_BIN" ]]; then
+            echo "::error::Metal Toolchain is not available as an executable compiler."
+            xcodebuild -version
+            xcode-select -p
+            xcrun --find metal || true
+            exit 1
+          fi
+          METAL_DIR="$(dirname "$METAL_BIN")"
+          echo "Metal compiler: $METAL_BIN"
+          "$METAL_BIN" --version
+          # Codemagic runs each script in a separate shell; persist PATH for later steps.
+          echo "PATH=$METAL_DIR:$PATH" >> "$CM_ENV"
+          echo "METAL_COMPILER=$METAL_BIN" >> "$CM_ENV"
           brew install xcodegen zstd glslang unar python@3.13
           PYTHON="$(brew --prefix python@3.13)/bin/python3.13"
           "$PYTHON" -m venv "$CM_BUILD_DIR/.venv"
@@ -108,6 +122,10 @@ workflows:
           set -euo pipefail
           source "$CM_BUILD_DIR/.venv/bin/activate"
           xcodebuild -version
+          echo "=== Metal compiler preflight ==="
+          test -x "$METAL_COMPILER"
+          command -v metal
+          "$METAL_COMPILER" --version
           python scripts/build_ipa_from_nsp.py "$CM_BUILD_DIR/GameFiles" \
             -k "$CM_BUILD_DIR/nxnative-work/prod.keys" \
             -o "$CM_BUILD_DIR/NxNative.ipa" --romfs separate

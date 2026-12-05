@@ -44,7 +44,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
 | `build` → `game` | task ring push and pop barriers | race | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | a data race in the game's own task ring |
 | `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
-| `build` → `game` | unused 272-byte slot pool: 4,194,304 → 65,536 slots | address space | gap | judgement | 1 | [Mario + Rabbids® Sparks of Hope](../../dm/games/0100317013770000/README.md) | Sparks of Hope's own init (Kingdom Battle has none) |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
 | `build` → `engine` | Criterion's 60 fps mode, frame ticks and game step at fixed addresses | frame rate | blocked: one game on that engine here | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the studio's engine, which its other games ship |
 | `build` → `engine` | Next Level Games' frame limiter target at a fixed address | frame rate | blocked: one game on that engine here | judgement | 1 | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | the studio's engine, which its other games ship |
@@ -95,7 +94,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Luigi's Mansion 3](#luigis-mansion-3) | 0 | 0 | 3 | 0 | 1 | `game`, `build` → `engine` |
-| [Mario + Rabbids® Sparks of Hope](#mario--rabbids-sparks-of-hope) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [Mario Kart World](#mario-kart-world) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Game)](#metal-gear-solid-peace-walker---master-collection-version-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 |
 | [METAL GEAR SOLID: Peace Walker - Master Collection Version (Japan, Game)](#metal-gear-solid-peace-walker---master-collection-version-japan-game) | 0 | 0 | 3 | 1 | 0 | `game` ×2 |
@@ -537,15 +535,6 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - host [hle_fpslock.c:39](../../dm/host/hle_fpslock.c#L39): engine frame limit set to fps_target: NLG frame limiter target
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x144a0 bytes, `+0xda34`, `+0xdacc`, `+0xdadc` in it
 - **function-matched stub** (`main` of builds without STUBS): RenderManager::RenderFrame billboard skeleton lookup validates handle and skips missing bones (#672): a function of 0x1130c bytes, `+0xc758`, `+0xc7f0`, `+0xc800` in it
-
-### Mario + Rabbids® Sparks of Hope
-
-[Mario + Rabbids® Sparks of Hope](../../dm/games/0100317013770000/README.md), `0100317013770000`, [patches.py](../../dm/games/0100317013770000/patches.py).
-
-- **`build` → `game`**, address space, gap, judgement: unused 272-byte slot pool: 4,194,304 → 65,536 slots. Sparks of Hope's own init (Kingdom Battle has none)
-
-- **1.6.2225577 `main`** `5b76a43b…` ([patches.py:13](../../dm/games/0100317013770000/patches.py#L13))
-  - cut `+0x94354`: Unused 272-byte slot pool: 4,194,304 -> 65,536 slots, 1.06 GB -> 17 MB of address space (mov w1,#0x10000)
 
 ### Mario Kart World
 

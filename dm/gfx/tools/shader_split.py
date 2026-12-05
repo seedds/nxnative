@@ -53,7 +53,8 @@
 #   · Godot Switch port (Brotato): NVN stages in LZO1X-compressed HVP effects (.zfx), see hvp_shaders
 #   · Frostbite (EA SPORTS FC 27): the CompiledBytecode resources of the bundles its superbundle tables (.toc) list, in its cas files (Oodle Leviathan, decoded by the game's own decoder in the
 #       Mac host), each a VNVN record with one code area and control section (frostbite.py), see frostbite_jobs and frostbite_shaders
-#   · IDCL v12 (id Tech 6, Wolfenstein II): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host; see idcl_jobs
+#   · IDCL v12 (id Tech 6, Wolfenstein II; id Tech 7, DOOM Eternal): GLSLC outputs in indexed renderProgResource members, Oodle Kraken decoded by the game's own decoder in the Mac host;
+#       of id Tech 7's, the newest archive's RES_VAR_RENDERPROG_SWITCH_RETAIL copy of each (idcl.select); see idcl_jobs
 #   · PDAT (the engine with the namespace phx, Kirby Air Riders): flatbuffer records tagged PMAP, zstd frames in the .dat archives, each holding a program's control sections and code areas, see pdat_jobs and pdat_shaders
 #   · Liquid Engine (Frostpunk): single NVN stages in indexed .dat archives, see liquid_shaders
 #   · Unreal Engine 3 (Batman: Arkham Knight): shader records in its global shader cache (BMSG) and in the packages (the combined shader cache), whose compressed chunks are Oodle blocks decoded by the game's own decoder in the Mac host, see ue3_body and ue3_shaders
@@ -3876,14 +3877,20 @@ def frostbite_shaders(path, rel, ents, out):
             out.append((label, st, ctl, code))
 
 def idcl_jobs(files, parts=64):
-    """Split IDCL shader members by decoded size. Unrelated resources are never read."""
+    """Split IDCL shader members by decoded size. Unrelated resources are never read. Only the members the game loads
+    (idcl.select: of id Tech 7's, the newest archive's retail copy of each render program) are read."""
     import idcl
-    archives, jobs = [], []
+    found, rels, jobs = [], {}, []
     for path, rel in files:
         try:
-            archives.append((path, rel, idcl.shaders(path)))
+            found.append((path, *idcl.archive_shaders(path)))
+            rels[path] = rel
         except (OSError, ValueError) as error:
             jobs.append((path, rel, (idcl.MAGIC, None, str(error))))
+    chosen, lost = idcl.select(found)
+    if lost:
+        print(f'[RED] {len(lost)} renderProgResource name(s) without a RES_VAR_RENDERPROG_SWITCH_RETAIL copy, left out: {", ".join(lost[:5])}', flush=True)
+    archives = [(path, rels[path], sorted(entries, key=lambda e: e[1])) for path, entries in chosen.items()]
     step = max(1, sum(size for _, _, entries in archives for _, _, _, size in entries) / parts)
     for path, rel, entries in archives:
         batch, size = [], 0

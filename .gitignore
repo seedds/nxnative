@@ -21,3 +21,5 @@ dm/games/*/cb_extent.tsv
 /coverage.json
 # Switch keys: never commit
 *.keys
+# fsbench.py tool builds its binary beside its source
+dm/gfx/tools/fsbench/fsbench

@@ -66,7 +66,7 @@ class MeshSkip(unittest.TestCase):
         src = BUILD()
         self.assertIn("if not dmsh_rewrite.trunc_skipped(key, j.get('mesh_stage'), MESH_PARTS): src = dmsh_rewrite.trunc_conversion(src)", src)   # finish: vertex and mesh stages
         geo = src[src.index('def geometry_finish'):src.index('def finish(')]
-        kernel = geo[geo.index('selected = dmsh_metalwa.apply('):].split('\n')[0]   # the kernel the lean one is cut from
+        kernel = geo[geo.index('selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply('):].split('\n')[0]   # the kernel the lean one is cut from
         self.assertIn('dmsh_rewrite.trunc_conversion(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout)), dmsh_rewrite.trunc_skipped(key, False, MESH_PARTS))', kernel)
         src0 = '    float _5 = trunc(_4);\n    int _6 = int(_5);'
         self.assertEqual(tc(src0, True), src0)

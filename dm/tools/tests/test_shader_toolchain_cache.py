@@ -50,7 +50,7 @@ class ShaderCache(unittest.TestCase):
                        subprocess=subprocess, dmsh_chain=dmsh_chain, SPIRV_CROSS='converter',
                        XC=['--msl'], MAC_RECORD='mac flags', IOSOUT=None, TARGETS={'mac'},
                        ios_metal=types.SimpleNamespace(RECORD='ios flags'), METAL_FP='tested Metal and SDK',
-                       FACTS={}, MAP_ROWS={}, MAP_CONFLICT_ROWS={}, CODE_FP='source', PROFILE_ROWS=b'', PAIRS={}, PRODUCERS={}, MESH_PIXELS=set(), loc={}, dmsh_prefix=dmsh_prefix,
+                       FACTS={}, MAP_ROWS={}, MAP_CONFLICT_ROWS={}, CODE_FP='source', PROFILE_ROWS=b'', PAIRS={}, PRODUCERS={}, MESH_PIXELS=set(), MESH_PARTS=set(), loc={}, dmsh_prefix=dmsh_prefix, dmsh_rewrite=dmsh_rewrite,
                        BF_WANT=set(), STORE=shader_cache.Store(root / 'cas.db'), out=str(root / 'out'),
                        CHAIN='test-chain', clone=shutil.copyfile, shader_rule_source=lambda name: b'',
                        STAGE='stage/test', STAGE_DIR={}, want=set(), OUT_KEY=re.compile(r'([0-9a-f]{16})_b'), OLD_IMAGE={}, shader_lib=shader_lib, romfs=romfs, shutil=shutil,
@@ -888,8 +888,8 @@ class BuildProgress(unittest.TestCase):
         seen.clear()
         start = next(i for i, n in enumerate(self.tree.body) if isinstance(n, ast.Assign) and any(isinstance(t, ast.Name) and t.id == '_mesh' for t in n.targets))
         end = next(i for i, n in enumerate(self.tree.body) if i > start and isinstance(n, ast.If)) + 1
-        ns.update(cf=cf, NJ=2, GAME=None, dm_dir='', mesh_finish=lambda pair: None,
-                  dmsh_chain=types.SimpleNamespace(mesh_pairs=lambda g, d: {('v1', 'g1'), ('v2', 'g2')}, asked_mesh_pairs=lambda g: set()))
+        ns.update(cf=cf, NJ=2, GAME=None, dm_dir='', mesh_finish=lambda pair: None, MESH_PAIRS={('v1', 'g1'), ('v2', 'g2')},
+                  dmsh_chain=types.SimpleNamespace(asked_mesh_pairs=lambda g: set()))
         exec(compile(ast.Module(body=self.tree.body[start:end], type_ignores=[]), str(TOOLS / 'dmsh_build.py'), 'exec'), ns)
         self.assertEqual(seen[0], {'step': 'compiling mesh libraries', 'done': 0, 'total': 2, 'unit': 'pairs'})
         self.assertEqual(seen[-1], {'step': 'compiling mesh libraries', 'done': 2, 'total': 2, 'unit': 'pairs'})

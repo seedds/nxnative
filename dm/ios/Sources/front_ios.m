@@ -29,6 +29,7 @@ void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "battery_fit.h"
 
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -45,6 +46,8 @@ static void front_ios_power_watch(void);
 static void screen_refresh(void);
 static void front_ios_audio_watch(void);
 static UILabel *front_ios_fps_label(void);
+static UILabel *front_ios_battery_label(void);
+static void front_ios_battery_show(UILabel *l, BOOL on);
 
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
@@ -99,6 +102,7 @@ static void tv_attach(void);
 @property (nonatomic, strong) DmGameView *game;
 @property (nonatomic, strong) UIView *pad;
 @property (nonatomic, strong) UILabel *fps;
+@property (nonatomic, strong) UILabel *battery;   // the battery readout (DM_SHOW_BATTERY), beside fps
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
 @property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
@@ -111,6 +115,7 @@ static void tv_attach(void);
 #endif
 - (void)startGame;
 - (void)showFPS:(BOOL)on;
+- (void)showBattery:(BOOL)on;
 @end
 static DmRootVC *g_root;
 static CGFloat picture_number(const char *value, CGFloat fallback) {
@@ -217,6 +222,8 @@ static void launcher_done(void) { [g_root startGame]; }
     [self.view addSubview:self.pad];
     const char *fps = getenv("DM_SHOW_FPS");
     [self showFPS:fps ? atoi(fps) != 0 : [[NSBundle.mainBundle objectForInfoDictionaryKey:@"DMShowFPS"] boolValue]];
+    const char *battery = getenv("DM_SHOW_BATTERY");
+    [self showBattery:!battery || atoi(battery) != 0];
     [self.view setNeedsLayout]; [self.view layoutIfNeeded];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
     tv_attach();   // a TV connected while the launcher showed
@@ -249,15 +256,23 @@ static void launcher_done(void) { [g_root startGame]; }
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
     dm_gamepad_arrange(self.pad, layout);
-    if (self.fps) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit
+    if (self.fps || self.battery) {   // the top row's free stretch: right of DmGamepad.m's L3 key (102 + 17 of its units from the safe edge), level with − / + (22 units down); u is its unit.
+        // The battery readout goes right of the counter, or in its place while the counter is off
         CGRect s = CGRectIntersection(layout.controls, UIEdgeInsetsInsetRect(b, gameInsets));
         CGFloat u = layout.separated ? MIN(MIN(s.size.height / 430.0, s.size.width / 700.0), 1.3) : MIN(b.size.height / 430.0, 1.3);
-        self.fps.frame = CGRectMake(floor(CGRectGetMinX(s) + 130 * u), floor(CGRectGetMinY(s) + 22 * u - 11), 64, 22);
+        CGFloat x = floor(CGRectGetMinX(s) + 130 * u), y = floor(CGRectGetMinY(s) + 22 * u - 11);
+        if (self.fps) { self.fps.frame = CGRectMake(x, y, 64, 22); if (!self.fps.hidden) x += 64 + 6; }
+        if (self.battery) self.battery.frame = CGRectMake(x, y, ceil([self.battery sizeThatFits:CGSizeMake(CGFLOAT_MAX, 22)].width) + 14, 22);
     }
 }
 - (void)showFPS:(BOOL)on {   // the frame-rate counter: DM_SHOW_FPS at Play, then the in-game menu
     if (on && !self.fps) { self.fps = front_ios_fps_label(); [self.view addSubview:self.fps]; [self.view setNeedsLayout]; }   // above the pad, which hides while a controller is connected
     self.fps.hidden = !on;
+    [self.view setNeedsLayout];   // the battery readout moves into its place or out of it
+}
+- (void)showBattery:(BOOL)on {   // the battery readout: DM_SHOW_BATTERY at Play, then the in-game menu
+    if (on && !self.battery) { self.battery = front_ios_battery_label(); [self.view addSubview:self.battery]; }
+    front_ios_battery_show(self.battery, on);
 }
 - (void)viewDidAppear:(BOOL)a {
     [super viewDidAppear:a];
@@ -377,6 +392,7 @@ bool dm_setting_live(const char *env, const char *value) {
     }
     if (!strcmp(env, "DM_ROTATION")) { if (value) dm_rotation_set(value); return true; }
     if (!strcmp(env, "DM_SHOW_FPS")) { if (value) [g_root showFPS:atoi(value) != 0]; return true; }
+    if (!strcmp(env, "DM_SHOW_BATTERY")) { if (value) [g_root showBattery:atoi(value) != 0]; return true; }
     if (!strcmp(env, "DM_TOUCH_HAPTICS")) { if (value) dm_gamepad_touch_feedback(atoi(value) != 0); return true; }
     if (!strcmp(env, "DM_RUMBLE")) { if (value) { dm_haptics_set_enabled(atoi(value) != 0); LOG("front end: game rumble %s (in-game menu)", atoi(value) ? "on" : "off"); } return true; }
     return false;
@@ -428,6 +444,75 @@ static UILabel *front_ios_fps_label(void) {
         n0 = n; t0 = now;
     }];
     LOG("front end: frame-rate counter on");
+    return l;
+}
+
+// Battery readout (DM_SHOW_BATTERY, on unless 0; battery_fit.h): the charge, and the time it lasts at this rate once the drain fits well, beside the frame-rate counter (the
+// status bar, with the phone's own charge, is hidden over the game). UIDevice's level is read every minute and on each change; iOS rounds it to 5 %, so the first time comes
+// after two or three steps (25-45 minutes of play). Shown only on battery: plugged in it hides, and the fit starts again when the phone is unplugged. Red and flashing under
+// DM_BATTERY_CRITICAL minutes left (20; 0 never) or at 5 %. The fit goes on while the in-game menu has the readout off, so turning it back on shows the time at once
+static bfit g_bfit;
+static double g_battery_critical = 20;
+static BOOL g_battery_on;
+static int g_battery_state = -1, g_battery_ok = -1;
+static double g_battery_logged;
+static double battery_clock(void) { return clock_gettime_nsec_np(CLOCK_MONOTONIC) / 1e9; }   // runs on while the phone sleeps, so a sleep is a gap that starts the fit again
+static void battery_alarm(UILabel *l, BOOL on) {
+    if (on == ([l.layer animationForKey:@"dm.critical"] != nil)) return;   // UIKit drops the animation in the background: the next reading adds it again
+    l.textColor = on ? UIColor.systemRedColor : UIColor.whiteColor;
+    if (!on) { [l.layer removeAnimationForKey:@"dm.critical"]; return; }
+    CABasicAnimation *a = [CABasicAnimation animationWithKeyPath:@"opacity"];
+    a.fromValue = @1; a.toValue = @0.25; a.duration = 0.5; a.autoreverses = YES; a.repeatCount = HUGE_VALF; a.removedOnCompletion = NO;
+    [l.layer addAnimation:a forKey:@"dm.critical"];
+}
+static void battery_tick(UILabel *l) {
+    UIDevice *d = UIDevice.currentDevice;
+    float level = d.batteryLevel; UIDeviceBatteryState st = d.batteryState;
+    BOOL unplugged = st == UIDeviceBatteryStateUnplugged && level >= 0;
+    if ((int)st != g_battery_state) {
+        static const char *names[] = { "state unknown", "unplugged", "charging", "full" };
+        LOG("front end: battery %s at %.0f%%%s", names[st <= UIDeviceBatteryStateFull ? st : 0], level * 100, unplugged ? ": the readout shows" : ": the readout hides");
+        g_battery_state = (int)st; g_battery_ok = -1;
+        bfit_reset(&g_bfit);
+    }
+    if (!unplugged) { l.hidden = YES; battery_alarm(l, NO); return; }
+    double now = battery_clock();
+    if (bfit_sample(&g_bfit, now, level)) LOG("front end: battery fit starts again (a gap in the readings or a rising charge)");
+    bfit_est r = bfit_estimate(&g_bfit, now);
+    char text[48]; bfit_text(&r, text, sizeof text);
+    if (r.ok != g_battery_ok || now - g_battery_logged >= 600) {   // a line when a time shows or goes, and every 10 minutes
+        g_battery_ok = r.ok; g_battery_logged = now;
+        if (r.rate_h > 0) LOG("front end: battery %.0f%%, %d changes fitted, %.1f %%/h ±%.0f %%: %s", level * 100, r.edges, r.rate_h * 100, r.rel * 100, r.ok ? text : r.why);
+        else LOG("front end: battery %.0f%%, %d changes: %s", level * 100, r.edges, r.why);
+    }
+    NSString *t = @(text);
+    if (![l.text isEqualToString:t]) { l.text = t; [g_root.view setNeedsLayout]; }
+    battery_alarm(l, bfit_critical(&r, g_battery_critical));
+    l.hidden = !g_battery_on;
+}
+static void front_ios_battery_show(UILabel *l, BOOL on) {
+    g_battery_on = on;
+    if (!l) return;
+    battery_tick(l); [g_root.view setNeedsLayout];
+}
+static UILabel *front_ios_battery_label(void) {
+    UILabel *l = [UILabel new];
+    l.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightSemibold]; l.textColor = UIColor.whiteColor; l.textAlignment = NSTextAlignmentCenter;
+    l.backgroundColor = [UIColor colorWithWhite:0 alpha:0.45]; l.layer.cornerRadius = 6; l.layer.masksToBounds = YES; l.userInteractionEnabled = NO; l.hidden = YES;
+    UIDevice.currentDevice.batteryMonitoringEnabled = YES;
+    bfit_init(&g_bfit, 0.05);
+    const char *c = getenv("DM_BATTERY_CRITICAL");
+    if (c && *c) {
+        char *end; double v = strtod(c, &end);
+        if (end != c && !*end && isfinite(v) && v >= 0) g_battery_critical = v;
+        else LOG("[RED] DM_BATTERY_CRITICAL=%s: must be minutes, 0 or more (0 never warns); using 20", c);
+    }
+    __weak UILabel *weak = l;
+    for (NSNotificationName name in @[UIDeviceBatteryLevelDidChangeNotification, UIDeviceBatteryStateDidChangeNotification])
+        [NSNotificationCenter.defaultCenter addObserverForName:name object:nil queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; UILabel *s = weak; if (s) battery_tick(s); }];
+    [NSTimer scheduledTimerWithTimeInterval:60 repeats:YES block:^(NSTimer *t) { UILabel *s = weak; if (s) battery_tick(s); else [t invalidate]; }];
+    if (g_battery_critical > 0) LOG("front end: battery readout on (red under %g minutes left, or at 5%%)", g_battery_critical);
+    else LOG("front end: battery readout on (never red: DM_BATTERY_CRITICAL=0)");
     return l;
 }
 

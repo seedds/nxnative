@@ -44,6 +44,19 @@ static inline int pso_color_valid(uint32_t format) {
     }
 }
 
+// Fragment output / tile-read type class of a Metal color pixel format:
+// 0 float (or normalized / unused), 1 unsigned integer, 2 signed integer.
+static inline int pso_color_int_kind(uint32_t format) {
+    switch (format) {
+        case 13: case 23: case 33: case 53: case 63: case 73: case 91: case 103: case 113: case 123:
+            return 1;
+        case 14: case 24: case 34: case 54: case 64: case 74: case 104: case 114: case 124:
+            return 2;
+        default:
+            return 0;
+    }
+}
+
 static inline int pso_formats_valid(const uint32_t cfmt[8], uint32_t depth, uint32_t stencil) {
     if (!pso_ds_valid(depth, stencil)) return 0;
     for (int i = 0; i < 8; i++) if (!pso_color_valid(cfmt[i])) return 0;

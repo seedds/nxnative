@@ -151,6 +151,24 @@ int main(void) {
         assert(pso_formats_valid(cf, PSO_D32, 0));
         cf[3] = PSO_D32; assert(!pso_formats_valid(cf, 0, 0));
     }
+    // pso_color_int_kind / pso_fz_valid: reject readable-tile rows that read an integer attachment as float (#3741)
+    {
+        const uint32_t flt[] = {0, 10, 25, 55, 70, 80, 90, 92, 115, 125};
+        const uint32_t ui[] = {13, 23, 33, 53, 63, 73, 91, 103, 113, 123};
+        const uint32_t si[] = {14, 24, 34, 54, 64, 74, 104, 114, 124};
+        for (unsigned i = 0; i < sizeof flt / sizeof *flt; i++) assert(pso_color_int_kind(flt[i]) == 0);
+        for (unsigned i = 0; i < sizeof ui / sizeof *ui; i++) assert(pso_color_int_kind(ui[i]) == 1);
+        for (unsigned i = 0; i < sizeof si / sizeof *si; i++) assert(pso_color_int_kind(si[i]) == 2);
+        NvShader *vs = [NvShader new], *fs = [NvShader new];
+        snprintf(vs->key, sizeof vs->key, "vs-fz"); snprintf(fs->key, sizeof fs->key, "fs-fz");
+        pso_key k; memset(&k, 0, sizeof k); k.cfmt[0] = 92; k.cfmt[1] = 92; k.cfmt[2] = 10; k.cfmt[3] = 53; k.fsfn = (void *)1;
+        pso_fz_desc fz = {.kind = 1, .fbmask = 0xc};
+        pso_skey sk; pso_skey_from(&k, vs, fs, 1, &fz, &sk);
+        assert(!pso_fz_valid(&sk));
+        sk.fz_desc.fbmask = 0x4; assert(pso_fz_valid(&sk));
+        sk.fz_desc.fbmask = 0x8; sk.k.cfmt[3] = 54; assert(!pso_fz_valid(&sk));
+        sk.fz = 0; assert(pso_fz_valid(&sk));
+    }
     puts("PSO_SKEY OK render and native mesh keys round-trip; malformed and incompatible rows rejected");
     return 0;
 }

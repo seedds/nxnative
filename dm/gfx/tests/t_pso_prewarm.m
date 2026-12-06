@@ -67,7 +67,7 @@ static int open_run(NSString *root) {
     EXPECT("open: shaders loaded", 1, vs && fs);
     if (!vs || !fs) return 1;
     pso4_init();
-    EXPECT("open: no pairs bundle for this GPU, so none", 1, g_arch_bundle == nil);
+    EXPECT("open: no pairs bundle for this GPU, so none", 1, g_arch_bundles.count == 0);
     EXPECT("open: the 3 prewarm files opened, the junk file left out", 3, g_prewarm_files);
     EXPECT("open: the file with no index first among the files of bases with a vertex layout, then the device's file", 2, g_arch4.count);
     EXPECT("open: the 3 prewarm files kept open", 3, g_prewarm_open.count);

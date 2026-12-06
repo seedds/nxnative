@@ -14525,7 +14525,11 @@ static NSString *pso_user_path(void);
 // what it lacks: a draw, the prewarm and the prebuild compile a base, and the serializer captures it, only after the bundle missed (it holds no base with a vertex layout). A system
 // that cannot open it (one older than the archive's minimum, or an OS update that changed the GPU compiler) or a GPU it was not built for gets an info line, and the device builds
 // the bases itself as before (the on-device prebuild is the fallback)
-static id<MTL4Archive> g_arch_bundle; static NSString *g_bundle_dir;
+// g_arch_bundles: every file of that archive — either the single <gpu>.mtl4a, or its uniformly numbered parts (<gpu>-part-01-of-<MM>.mtl4a ... -part-<MM>-of-<MM>.mtl4a, ArchPlan),
+// looked up in that order.
+// g_arch_bundle_whole: 0 when a part the names call for is missing, an unexpected file sits beside them, or a part did not open: the probe (pso_bundle_covers) cannot see that, as its
+// samples may all fall in the other files
+static NSArray<id<MTL4Archive>> *g_arch_bundles; static NSString *g_bundle_dir; static int g_arch_bundle_whole = 1;
 // The prewarm lists' pipelines (the R rows' bases with a vertex layout, and the mesh pipelines, which the archive above does not hold), made offline by the host itself (the prebuild
 // tool's bundle form, mtl_pso_prebuild_tool with DM_PSO_PREBUILD_OUT, the NSP script's --prebake) and bundled beside it as <GPU architecture>-prewarm-<NN>.mtl4a: Metal's serializer
 // store fills past about 2,000 captures (MDB_MAP_FULL, ARCH_PERIOD_MAX), so the tool writes one file per flush period, as a run does, with the index beside it (<file>.keys,
@@ -14637,7 +14641,9 @@ static id<MTL4Archive> arch_open(NSString *path, NSError **err) {
     return [g_dev newArchiveWithURL:[NSURL fileURLWithPath:path] error:err];
 }
 // Snapshot every source before admission and use that same set for the opens, including the parallel device opens. Files another run publishes later wait until next start.
-@interface ArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *prewarm, *run; } @end
+// parts: the bundled archive's parts, <gpu>-part-01-of-<MM>.mtl4a ... -part-<MM>-of-<MM>.mtl4a (pso_offline.py PART_OBJECT_BYTES / PART_BYTES: metal-pack's 32-bit AIR_OBJECT /
+// section_64 offsets wrap at 4 GiB on large merges such as Metroid Prime 4 Beyond's 130,000 bases, 16.7 GB), in part order
+@interface ArchPlan : NSObject { @public NSString *dir, *gpu, *bundle; NSArray<NSString *> *parts, *prewarm, *run; } @end
 @implementation ArchPlan @end
 static ArchPlan *arch_plan(NSString *device) {
     ArchPlan *p = [ArchPlan new];
@@ -14645,9 +14651,12 @@ static ArchPlan *arch_plan(NSString *device) {
     if (e && *e && strcmp(e, "off")) {
         p->dir = @(e); p->gpu = [(id)g_dev respondsToSelector:@selector(architecture)] ? g_dev.architecture.name : nil;
         if (p->gpu) {
+            NSArray<NSString *> *names = [NSFileManager.defaultManager contentsOfDirectoryAtPath:p->dir error:nil];
             p->bundle = [p->dir stringByAppendingPathComponent:[p->gpu stringByAppendingPathExtension:@"mtl4a"]];
-            if (!g_pre_tool) p->prewarm = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:p->dir error:nil]
-                filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-prewarm-"]]] sortedArrayUsingSelector:@selector(compare:)];
+            p->parts = [[names filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-part-"]]]
+                sortedArrayUsingComparator:^NSComparisonResult(NSString *a, NSString *b) { return [a compare:b options:NSNumericSearch]; }];
+            if (!g_pre_tool) p->prewarm = [[names filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@ AND self ENDSWITH '.mtl4a'", [p->gpu stringByAppendingString:@"-prewarm-"]]]
+                sortedArrayUsingSelector:@selector(compare:)];
         }
     }
     if (device) p->run = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:device error:nil]
@@ -14680,6 +14689,7 @@ static int arch_vm_room(uint64_t *free, uint64_t *largest) {
 static int arch_admit(ArchPlan *plan, NSString *device) {
     NSMutableArray<NSString *> *paths = [NSMutableArray array];
     if (plan->bundle) [paths addObject:plan->bundle];
+    for (NSString *n in plan->parts) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
     for (NSString *n in plan->prewarm) [paths addObject:[plan->dir stringByAppendingPathComponent:n]];
     for (NSString *n in plan->run) {
         NSString *p = [device stringByAppendingPathComponent:n];
@@ -14705,22 +14715,117 @@ static int arch_admit(ArchPlan *plan, NSString *device) {
          free / 1048576.0, largest / 1048576.0, reserve / 1048576.0, ok ? "Metal 4" : "pipelines through the MTLDevice, no archives, prebuild or captures");
     return ok;
 }
+// Parses "<gpu>-part-<NN>-of-<MM>.mtl4a" (1 <= NN <= MM, MM >= 2, digits only); returns 1 on match
+static int arch_part_number(NSString *name, NSString *pre, long *nn_out, long *mm_out) {
+    if (name.length <= pre.length + 6) return 0;
+    NSString *mid = [name substringWithRange:NSMakeRange(pre.length, name.length - pre.length - 6)];
+    NSArray<NSString *> *w = [mid componentsSeparatedByString:@"-of-"];
+    if (w.count != 2 || !w[0].length || !w[1].length) return 0;
+    const char *s0 = w[0].UTF8String, *s1 = w[1].UTF8String;
+    if (!s0 || !s1) return 0;
+    for (const char *q = s0; *q; q++) if (*q < '0' || *q > '9') return 0;
+    for (const char *q = s1; *q; q++) if (*q < '0' || *q > '9') return 0;
+    char *e0 = NULL, *e1 = NULL;
+    long nn = strtol(s0, &e0, 10), mm = strtol(s1, &e1, 10);
+    if (!e0 || *e0 || !e1 || *e1 || nn < 1 || mm < 2 || nn > mm) return 0;
+    *nn_out = nn; *mm_out = mm; return 1;
+}
 static void pso_bundle_open(NSMutableArray<id<MTL4Archive>> *archp, ArchPlan *plan) {
     NSString *dir = plan->dir, *gpu = plan->gpu, *p = plan->bundle;
+    g_arch_bundles = nil; g_bundle_dir = nil; g_arch_bundle_whole = 1;
     if (!dir) return;
-    if (!p || ![NSFileManager.defaultManager fileExistsAtPath:p]) {
+    int hasSingle = p && [NSFileManager.defaultManager fileExistsAtPath:p], hasParts = plan->parts.count > 0;
+    if (!hasSingle && !hasParts) {
         NSArray<NSString *> *have = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]];
         MLOG("pipeline archive bundled with the app: none for this GPU (%s; %s has %s): the bases are built on the device", gpu ? gpu.UTF8String : "architecture unknown", dir.UTF8String,
              have.count ? [have componentsJoinedByString:@", "].UTF8String : "none");
         return;
     }
-    uint64_t t0 = bp_now(); NSError *ae = nil;
-    id<MTL4Archive> a = arch_open(p, &ae);
-    if (!a && !ae) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
-    if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
-                   p.UTF8String, ae.localizedDescription.UTF8String); return; }
-    g_arch_bundle = a; g_bundle_dir = dir; [archp addObject:a];
-    MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
+    uint64_t t0 = bp_now();
+    if (!hasParts) {
+        NSError *ae = nil;
+        id<MTL4Archive> a = arch_open(p, &ae);
+        if (!a && !ae) { MLOG("[RED] pipeline archive bundled with the app: %s is not a pipeline archive: the bases are built on the device", p.UTF8String); return; }
+        if (!a) { MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
+                       p.UTF8String, ae.localizedDescription.UTF8String); return; }
+        g_arch_bundles = @[a]; g_bundle_dir = dir; [archp addObject:a]; g_arch_bundle_whole = 1;
+        MLOG("pipeline archive bundled with the app: %s, %.1f MB, opened in %.1f ms", p.UTF8String, [[NSFileManager.defaultManager attributesOfItemAtPath:p error:nil] fileSize] / 1048576.0, (bp_now() - t0) / 1e6);
+        return;
+    }
+    // Every file of a multi-part archive carries its number and total: <gpu>-part-01-of-04.mtl4a ... -part-04-of-04.mtl4a. Any missing file (including part 1 or part 2 of 2),
+    // extra/malformed name, disagreeing total, stray single file, or open failure sets g_arch_bundle_whole to 0 so the device builds what is missing (the 16-sample probe alone cannot see it)
+    int whole = 1;
+    if (hasSingle) { whole = 0; MLOG("[RED] pipeline archive bundled with the app: %s sits beside %lu part files", p.UTF8String, (unsigned long)plan->parts.count); }
+    NSString *pre = [gpu stringByAppendingString:@"-part-"];
+    NSMutableIndexSet *seen = [NSMutableIndexSet indexSet]; long of = -1;
+    NSMutableArray<NSString *> *paths = [NSMutableArray arrayWithCapacity:plan->parts.count];
+    for (NSString *name in plan->parts) {
+        long nn = 0, mm = 0;
+        if (!arch_part_number(name, pre, &nn, &mm) || (of >= 0 && mm != of) || [seen containsIndex:(NSUInteger)nn]) {
+            whole = 0; MLOG("[RED] pipeline archive bundled with the app: %s does not fit the others' numbering", name.UTF8String); continue;
+        }
+        of = mm; [seen addIndex:(NSUInteger)nn];
+        [paths addObject:[dir stringByAppendingPathComponent:name]];
+    }
+    if (of < 2 || seen.count != (NSUInteger)of || seen.firstIndex != 1 || seen.lastIndex != (NSUInteger)of) {
+        whole = 0;
+        if (of >= 2) MLOG("[RED] pipeline archive bundled with the app: %lu of its %ld files are here", (unsigned long)seen.count, of);
+    }
+    NSUInteger np = paths.count;
+    if (!np) { MLOG("pipeline archive bundled with the app: no usable part files for %s: the bases are built on the device", gpu.UTF8String); return; }
+    // Open parts in parallel (as pso4_init_once does for device files): newArchiveWithURL hashes __AIR_DATA and __metallib single-threaded on the calling thread
+    NSMutableArray *opened = [NSMutableArray arrayWithCapacity:np], *errs = [NSMutableArray arrayWithCapacity:np];
+    for (NSUInteger i = 0; i < np; i++) { [opened addObject:NSNull.null]; [errs addObject:NSNull.null]; }
+    dispatch_apply(np, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t i) { @autoreleasepool {
+        NSError *pe = nil;
+        id<MTL4Archive> pa = arch_open(paths[i], &pe);
+        @synchronized (opened) {
+            if (pa) opened[i] = pa;
+            if (pe) errs[i] = pe;
+        }
+    } });
+    NSMutableArray<id<MTL4Archive>> *all = [NSMutableArray arrayWithCapacity:np];
+    NSString *firstPath = nil; unsigned long long bytes = 0; int allMetalErr = 1;
+    for (NSUInteger i = 0; i < np; i++) {
+        if (opened[i] == NSNull.null) {
+            whole = 0;
+            if (errs[i] == NSNull.null) allMetalErr = 0;
+            continue;
+        }
+        if (!firstPath) firstPath = paths[i];
+        [all addObject:opened[i]]; [archp addObject:opened[i]];
+        bytes += [[NSFileManager.defaultManager attributesOfItemAtPath:paths[i] error:nil] fileSize];
+    }
+    if (!all.count) {
+        if (allMetalErr) {
+            NSError *pe = errs[0];
+            MLOG("pipeline archive bundled with the app: this system cannot open %s (%s; made for another system version, or an OS update changed the GPU compiler): the bases are built on the device",
+                 paths[0].UTF8String, pe.localizedDescription.UTF8String);
+        } else {
+            for (NSUInteger i = 0; i < np; i++) {
+                NSError *pe = errs[i] != NSNull.null ? errs[i] : nil;
+                MLOG("[RED] pipeline archive bundled with the app: part %s not usable (%s)", paths[i].UTF8String, pe ? pe.localizedDescription.UTF8String : "not a pipeline archive");
+            }
+        }
+        return;
+    }
+    for (NSUInteger i = 0; i < np; i++) {
+        if (opened[i] != NSNull.null) continue;
+        NSError *pe = errs[i] != NSNull.null ? errs[i] : nil;
+        MLOG("[RED] pipeline archive bundled with the app: part %s not usable (%s)", paths[i].UTF8String, pe ? pe.localizedDescription.UTF8String : "not a pipeline archive");
+    }
+    g_arch_bundles = all; g_bundle_dir = dir; g_arch_bundle_whole = whole;
+    MLOG("pipeline archive bundled with the app: %s%s, %.1f MB, opened in %.1f ms", firstPath.UTF8String,
+         all.count > 1 ? [NSString stringWithFormat:@" and %lu more file%s", (unsigned long)(all.count - 1), all.count > 2 ? "s" : ""].UTF8String : "", bytes / 1048576.0, (bp_now() - t0) / 1e6);
+}
+// A pipeline from a file of the bundled archive, or nil
+static id<MTLRenderPipelineState> bundle_render(MTL4RenderPipelineDescriptor *d) {
+    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLRenderPipelineState> ps = [a newRenderPipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    return nil;
+}
+static id<MTLComputePipelineState> bundle_compute(MTL4ComputePipelineDescriptor *d) {
+    for (id<MTL4Archive> a in g_arch_bundles) { id<MTLComputePipelineState> ps = [a newComputePipelineStateWithDescriptor:d error:nil]; if (ps) return ps; }
+    return nil;
 }
 // The prewarm files of the bundle (see g_prewarm_files). A file with a complete index is known to g_arch_ix by its keys; one without goes first among the files of bases with a vertex
 // layout. A file that is not an archive, or that this system cannot open, is left out with a line in the log: its bases are built on the device as before. Call between
@@ -15328,7 +15433,7 @@ static id<MTLComputePipelineState> cps_new_b(id<MTLFunction> f, int off, NSError
     MTL4FunctionDescriptor *fd = fn4_of_b(f, off); MTL4ComputePipelineDescriptor *d = nil; id<MTLComputePipelineState> ps = nil; uint64_t t0 = bp_now();
     if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd)) {   // a specialized one: fn_spec's or fn_off's, of a function with only host-specialized constants (pso_offline.py HOST_CONSTANTS)
         d = [MTL4ComputePipelineDescriptor new]; d.computeFunctionDescriptor = fd;
-        if (g_arch_bundle && (ps = [g_arch_bundle newComputePipelineStateWithDescriptor:d error:nil])) atomic_fetch_add(&g_cps_arch, 1);
+        if (g_arch_bundles.count && (ps = bundle_compute(d))) atomic_fetch_add(&g_cps_arch, 1);
         else { int from_run = 0; if ((ps = arch_lookup(d, 1, &from_run))) {   // arch_capture_cs writes them to plain files only
             atomic_fetch_add(&g_cps_run, 1);
             if (from_run && g_compact_enabled && atomic_load(&g_warm_running)) arch_harvest(d, 1);
@@ -16315,6 +16420,10 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
              have && [have rangeOfString:zero ? @"depth\tnear=-w" : @"depth\tnear=0"].location != NSNotFound ? " (the game's depth mode is not the one built for: the profile key depth_mode)" : "");
         return 0;
     }
+    if (!g_arch_bundle_whole) {   // its bases are found where the files are here, but those of a missing file only where a sample happens to fall
+        MLOG("pipeline archive bundled with the app: one of its files is missing or did not open (above): the device builds the bases it does not hold");
+        return 0;
+    }
     NSMutableSet<NSString *> *left = [NSMutableSet set];
     if (rest.length) pre_parse_into(rest, nil, left);
     NSMutableArray<NSArray<NSString *> *> *cand = [NSMutableArray array];
@@ -16324,7 +16433,7 @@ static int pso_bundle_covers(NSArray<NSArray<NSString *> *> *pairs, NSString *wa
         NSArray<NSString *> *p = cand[k * n / MIN(n, (NSUInteger)PRE_PROBE)];
         MTL4RenderPipelineDescriptor *m = pre_desc(p[0], p[1], zero);
         if (!m) continue;
-        probed++; found += [g_arch_bundle newRenderPipelineStateWithDescriptor:m error:nil] != nil;
+        probed++; found += bundle_render(m) != nil;
     }
     int ok = probed > 0 && found == probed;   // skipped samples give no evidence that this system can take a base from the archive
     MLOG("pipeline archive bundled with the app: %s (%d of %d probed bases found, %.1f ms)%s", ok ? "holds the bases of every shader pair" : "this system does not take its bases",
@@ -16359,7 +16468,7 @@ static NSArray<NSNumber *> *pre_order(NSArray<NSArray<NSString *> *> *pairs) {
 // threads: workers; wait: run on the calling thread until done (the tool), else in the background. Returns the number of pairs, -1 when there is nothing to do
 static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
     shmap_load(); pso4_init();
-    if (!g_comp4 || (!g_arch_bundle && !g_arch_cap) || atomic_exchange(&g_pre_running, 1)) return -1;
+    if (!g_comp4 || (!g_arch_bundles.count && !g_arch_cap) || atomic_exchange(&g_pre_running, 1)) return -1;
     // The pairs: shader_pairs.tsv (BNSH variations and the other readers' pairs) and pso_pairs.tsv (agl BAHS program variations, also read by vs_pad; DM_PSO_PAIRS: another path),
     // both beside the shader map
     NSString *pp = [g_shmap_path.stringByDeletingLastPathComponent stringByAppendingPathComponent:@"shader_pairs.tsv"];
@@ -16373,7 +16482,7 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
     NSString *want = pre_stamp(txt, zero);
     NSArray<NSArray<NSString *> *> *pairs = pre_parse_files(parts);
     if (!pairs.count) {
-        if (g_arch_bundle) {
+        if (g_arch_bundles.count) {
             NSString *have = [NSString stringWithContentsOfFile:[g_bundle_dir stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil];
             if (![have isEqualToString:want])
                 MLOG("pipeline archive bundled with the app: made for %s, this run needs %s: the device builds the bases it does not hold%s", have ? stamp_line(have) : "(no prebuilt.tsv)", stamp_line(want),
@@ -16382,8 +16491,8 @@ static int pso_prebuild(int threads, int wait, dispatch_qos_class_t qos) {
         MLOG("pipeline prebuild: no prebuild pairs (only padding covers or header)");
         g_pre_running = 0; atomic_store(&g_sweep_pairs, 1); arch_sweep(); return -1;
     }
-    NSString *rp = g_arch_bundle ? [g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] : nil, *rest = rp ? [NSString stringWithContentsOfFile:rp encoding:NSUTF8StringEncoding error:nil] : nil;
-    if (g_arch_bundle && pso_bundle_covers(pairs, want, zero, rest)) {   // the archive made offline holds them: only the pairs it left to the device (function constants) are built here
+    NSString *rp = g_arch_bundles.count ? [g_bundle_dir stringByAppendingPathComponent:@"rest_pairs.tsv"] : nil, *rest = rp ? [NSString stringWithContentsOfFile:rp encoding:NSUTF8StringEncoding error:nil] : nil;
+    if (g_arch_bundles.count && pso_bundle_covers(pairs, want, zero, rest)) {   // the archive made offline holds them: only the pairs it left to the device (function constants) are built here
         if (!rest.length) { g_pre_running = 0; return -1; }
         txt = rest; want = pre_stamp(rest, zero); pairs = pre_parse(rest); pp = rp; txt2 = nil;
     }
@@ -16957,7 +17066,7 @@ static void warm_finish(void) {
     if (g_comp4) MLOG("pipeline bases so far: %llu compiled, %llu from the archive%s, %llu reused (%.1f ms for the bases); %llu specializations (their descriptors %s), %llu pipelines without a base (MTLDevice)",
                       (unsigned long long)g_pb_built, (unsigned long long)g_pb_archived, again, (unsigned long long)g_pb_reused, g_pb_base_ns / 1e6, (unsigned long long)g_pb_spec,
                       (const char *[]){"not asked for yet", "returned retained", "returned autoreleased"}[atomic_load(&g_spec_own) % 3], (unsigned long long)g_pb_legacy);
-    if (g_arch_bundle || g_arch_cap) MLOG("compute pipelines so far: %llu from the archive bundled with the app, %llu from this device's archive, %llu built (%.1f ms looking up, %.1f ms building)",
+    if (g_arch_bundles.count || g_arch_cap) MLOG("compute pipelines so far: %llu from the archive bundled with the app, %llu from this device's archive, %llu built (%.1f ms looking up, %.1f ms building)",
                                          (unsigned long long)g_cps_arch, (unsigned long long)g_cps_run, (unsigned long long)g_cps_built, g_cps_look_ns / 1e6, g_cps_build_ns / 1e6);
     // All warm tasks have joined. WarmItems retain published shaders until the submit thread claims them.
     // Drop negative results too: demand loading keeps its existing retry behavior, independent of the warm dictionary.

@@ -24,5 +24,8 @@ sys_resource	0x5000000
 # Match the game's near=0 depth mode during pipeline prebuild.
 depth_mode	zero
 
+# Use the shared Unreal timing controls to present every refresh.
+fps_target	60
+
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
 shader_note	Little Nightmares II shaders

@@ -709,16 +709,16 @@ static void hidpad_start(void) {
     g_hidpad_rumble_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());   // resumed while a pad rumbles (hidpad_rumble_sync)
     dispatch_source_set_timer(g_hidpad_rumble_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HIDPAD_RUMBLE_TICK_NS), HIDPAD_RUMBLE_TICK_NS, 1000000);
     dispatch_source_set_event_handler(g_hidpad_rumble_timer, ^{ hidpad_rumble_tick(); });
-    // IOKit creates each matched device before hidpad_found. Opening a synthetic controller plug-in here can stall the main thread.
+    // Exclude synthetic duplicates from broad gamepad/joystick discovery. IOKit can block opening their plug-in before hidpad_found runs.
     IOHIDManagerSetDeviceMatchingMultiple(g_hidpad_manager, (__bridge CFArrayRef)@[
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
-        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
+        @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
         // a Steam Controller's vendor interface: over USB not its keyboard and mouse interfaces, which would need Input Monitoring; over Bluetooth LE they are one
         // device, which does (hidpad_open)
-        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
-        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_RECEIVER, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
-        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_BLE, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE}]);
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_RECEIVER, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_BLE, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE}]);
     IOHIDManagerRegisterDeviceMatchingCallback(g_hidpad_manager, hidpad_found, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(g_hidpad_manager, hidpad_removed, NULL);
     IOHIDManagerScheduleWithRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);   // independent devices: hidpad_open opens and schedules each device on its own

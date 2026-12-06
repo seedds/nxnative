@@ -22,6 +22,8 @@ def c_str(s):
     return '\n'.join(f'    "{esc(l)}\\n"' for l in lines[:-1]) + (f'\n    "{esc(lines[-1])}"' if lines[-1] else '') or '    ""'
 
 ver = subprocess.run(['xcrun', '-sdk', a.sdk, 'metal', '--version'], capture_output=True, text=True)
+if ver.returncode != 0 or not ver.stdout:
+    ver = subprocess.run(['xcrun', '--kill-cache', '-sdk', a.sdk, 'metal', '--version'], capture_output=True, text=True)
 ver = ver.stdout.splitlines()[0].strip() if ver.returncode == 0 and ver.stdout else ''
 sdk = subprocess.run(['xcrun', '-sdk', a.sdk, '--show-sdk-path'], capture_output=True, text=True).stdout.strip()
 sources = [(src, open(src).read()) for src in sorted(a.sources)]

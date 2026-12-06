@@ -452,7 +452,11 @@ def dotnet_env(env):   # for a revision before GitHub issue #1853, whose transla
 def toolchain_fp():
     out = []
     for cmd in (['spirv-cross', '--version'], ['xcrun', '-sdk', 'macosx', 'metal', '--version'], ['xcrun', '-sdk', 'macosx', '--show-sdk-build-version']):
-        try: r = sh(cmd); o = r.stdout + r.stderr
+        try:
+            r = sh(cmd)
+            if 'metal' in cmd and (getattr(r, 'returncode', 0) != 0 or not r.stdout):
+                r = sh(['xcrun', '--kill-cache', *cmd[1:]])
+            o = r.stdout + r.stderr
         except FileNotFoundError: o = 'missing'   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
         # the Metal compiler's text without its InstalledDir (the toolchain's mount, a cryptex renamed at each boot) and Target (the build Mac's macOS) lines, as the compile cache keys
         # it (dmsh_mtlcache.drop_host_lines): the chain keys stay the same across reboots and between Macs on different macOS with the same Metal and SDK; another tool's text stays whole

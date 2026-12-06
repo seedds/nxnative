@@ -1,0 +1,40 @@
+# Assassin’s Creed® The Ezio Collection, program 2. Update 1.3 (v196608) over the base, Nintendo SDK 11.4.3, Ubisoft’s Scimitar / Anvil engine on NVN.
+
+# ---- Identity ----
+title_id	0100670014482002
+program_id	0100670014482002
+
+# ---- App ----
+# a program of 0100670014482000, packed with it
+program_of	0100670014482000
+name	Assassin’s Creed® The Ezio Collection: Revelations
+ipa	AssassinsCreedTheEzioCollection.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0	main=0ae4d1770b196094da98418a04c69031	sdk=4fd34bc96c00201c47cd7ba4c71b41e3
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	placeholder.txt
+zip_store	.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region. The NPDM declares 0 MB of system resource, so
+# IsVirtualAddressMemoryEnabled is false, as on Horizon; neither the heap check nor the address region check ran, so this partition is unmeasured.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode selects near = 0 ("depth mode near=0 (as D3D / Metal)", run log).
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Assassin’s Creed® The Ezio Collection shaders

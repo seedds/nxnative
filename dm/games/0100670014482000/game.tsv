@@ -1,0 +1,44 @@
+# Assassin’s Creed® The Ezio Collection, AC II and the collection hub. Update 1.3 (v196608) over the base, Nintendo SDK 11.4.3, Ubisoft’s Scimitar / Anvil engine on NVN.
+
+# ---- Identity ----
+title_id	0100670014482000
+program_id	0100670014482000
+
+# ---- App ----
+name	Assassin’s Creed® The Ezio Collection
+ipa	AssassinsCreedTheEzioCollection.ipa
+app_category	public.app-category.games
+
+# ---- Programs ----
+# One game of four programs, as in the update: the hub starts Brotherhood (1) and Revelations (2) with oe::ExecuteProgram. Each has its own profile folder;
+# the host is built over all of them (game.py header_multi) and the NSP script packs them as one IPA, Mac app or Mac run command. Program 3 is a second
+# Revelations program that the tested hub route does not start.
+programs	1=0100670014482001 2=0100670014482002 3=0100670014482003
+
+# ---- Versions ----
+build	v196608	1.3	main=824b38a25986b2abf5b3a356430ee6b3	sdk=4fd34bc96c00201c47cd7ba4c71b41e3
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# every module main imports from
+modules	main sdk
+romfs_marker	AC2/DataNX_Firenze.forge
+zip_store	.bk2:.forge:.pck:.metallib
+
+# ---- Memory ----
+# main sets a heap of at most the pool − 64 MB: a 3328 MB heap region. The NPDM declares 0 MB of system resource, so
+# IsVirtualAddressMemoryEnabled is false, as on Horizon; neither the heap check nor the address region check ran, so this partition is unmeasured.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# nvnDeviceSetDepthMode selects near = 0 ("depth mode near=0 (as D3D / Metal)", run log).
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/AC2/=ac2 /AC2_PATCH/=ac2patch
+shader_note	Assassin’s Creed® The Ezio Collection shaders

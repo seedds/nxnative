@@ -945,6 +945,74 @@ static void ios_va_expansion(void) {
     assert(p == MAP_FAILED && got_st == base_st && got_al == base_al && errno == ENOMEM);
     mmap_size_limit = 0;
 }
+static void snowdrop_pools_gate(void) {
+    // Exercise OBS_SNOWDROP_POOLS and OBS_SNOWDROP_PAGES across Mac (64 GB), entitled iOS (16 GB),
+    // unentitled iOS (4.375 GB), DM_KEEP_ALIAS_CUTS=1 (region_check), and fail-safe field validation.
+    size_t saved_cap = g_alias_cap;
+    const char *prev_keep = getenv("DM_KEEP_ALIAS_CUTS");
+    char saved_keep[64]; int had_keep = prev_keep != NULL;
+    if (had_keep) snprintf(saved_keep, sizeof saved_keep, "%s", prev_keep);
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    struct { uint8_t pad[0x90]; uint64_t sizes[3]; } obj;
+    const int param = 19 | (22 << 5) | ((0x90 >> 3) << 10);
+    uint64_t regs[31];
+
+    // 1. Mac (64 GB) and entitled iOS (16 GB): alias_room() >= 12 GB keeps native 4/4/4 GB and 65,536 pages.
+    for (size_t cap_gb = 16; cap_gb <= 64; cap_gb += 48) {
+        g_alias_cap = cap_gb << 30;
+        obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+        memset(regs, 0, sizeof regs);
+        regs[19] = (uint64_t)(uintptr_t)&obj;
+        regs[22] = SNOWDROP_TOTAL_ORIG;
+        snowdrop_pools(regs, param);
+        assert(obj.sizes[0] == SNOWDROP_POOL_ORIG && obj.sizes[1] == SNOWDROP_POOL_ORIG && obj.sizes[2] == SNOWDROP_POOL_ORIG);
+        assert(regs[0] == SNOWDROP_TOTAL_ORIG && regs[22] == SNOWDROP_TOTAL_ORIG);
+        snowdrop_pages(regs, 0);
+        assert(regs[5] == 0x10000);
+    }
+
+    // 2. Unentitled iOS (4.375 GB): alias_room() < 12 GB writes the compact profile split and matching page limit.
+    g_alias_cap = UINT64_C(0x118000000);
+    obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    uint64_t want_total = DM_GAME_SNOWDROP_LARGE + DM_GAME_SNOWDROP_512K + DM_GAME_SNOWDROP_64K;
+    assert(obj.sizes[0] == DM_GAME_SNOWDROP_64K && obj.sizes[1] == DM_GAME_SNOWDROP_512K && obj.sizes[2] == DM_GAME_SNOWDROP_LARGE);
+    assert(regs[0] == want_total && regs[22] == want_total);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == (DM_GAME_SNOWDROP_LARGE >> 16));
+
+    // 3. DM_KEEP_ALIAS_CUTS=1 on 64 GB Mac (region_check): forces compact layout.
+    g_alias_cap = SWITCH_ALIAS;
+    setenv("DM_KEEP_ALIAS_CUTS", "1", 1);
+    obj.sizes[0] = obj.sizes[1] = obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    assert(obj.sizes[0] == DM_GAME_SNOWDROP_64K && obj.sizes[1] == DM_GAME_SNOWDROP_512K && obj.sizes[2] == DM_GAME_SNOWDROP_LARGE);
+    assert(regs[0] == want_total && regs[22] == want_total);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == (DM_GAME_SNOWDROP_LARGE >> 16));
+    unsetenv("DM_KEEP_ALIAS_CUTS");
+
+    // 4. Fail-safe: unexpected field values are left untouched and keep native 12 GB / 65,536 pages.
+    g_alias_cap = UINT64_C(0x118000000);
+    obj.sizes[0] = 0x1234; obj.sizes[1] = SNOWDROP_POOL_ORIG; obj.sizes[2] = SNOWDROP_POOL_ORIG;
+    memset(regs, 0, sizeof regs);
+    regs[19] = (uint64_t)(uintptr_t)&obj;
+    regs[22] = SNOWDROP_TOTAL_ORIG;
+    snowdrop_pools(regs, param);
+    assert(obj.sizes[0] == 0x1234 && regs[0] == SNOWDROP_TOTAL_ORIG && regs[22] == SNOWDROP_TOTAL_ORIG);
+    snowdrop_pages(regs, 0);
+    assert(regs[5] == 0x10000);
+
+    g_alias_cap = saved_cap;
+    if (had_keep) setenv("DM_KEEP_ALIAS_CUTS", saved_keep, 1);
+}
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--heap-probe")) {
         mem_init();
@@ -1012,6 +1080,7 @@ int main(int argc, char **argv) {
     assert(room <= g_heap_cap && !resize(room) && info(I_UsedMem) == DM_GAME_MEM_USED + room && !resize(0));
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
+    snowdrop_pools_gate();
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
     ios_va_expansion();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);

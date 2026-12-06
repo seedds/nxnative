@@ -1,14 +1,14 @@
 from nso_asm import ADDI, BL, LDP, LDP_POST, MOVX, STP, STP_PRE, SUBI
 
 
-MAIN_501 = 'e0df3f754b88def75996b4d3fa50303b'
+_main_501 = 'e0df3f754b88def75996b4d3fa50303b'
 
 # The supplied REDGalaxy64.nro uses this vtable slot for an integer telemetry
 # parameter setter. This main calls the same slot as a no-argument predicate.
 # Use the existing no-telemetry path at the game's import, leaving the rest of
 # the Galaxy module available to the game.
 CUTS = {
-    MAIN_501: [
+    _main_501: [
         (0x2964870, '707e0090110e44f9', '000080d2c0035fd6', 'REDGalaxy telemetry API mismatch: return the offline null interface'),
         # The shadow kernels read layer, bias and count at bytes 0x30, 0x34
         # and 0x38 of the upload at sp+0x10. The executable prepends the
@@ -73,7 +73,7 @@ def align_tiled_lighting(ctx):
         ctx.put(site, [BL(site, entry)], 'upload the tiled lighting buffer with its NVN2 shader layout')
 
 
-STUBS = {MAIN_501: align_tiled_lighting}
+STUBS = {_main_501: align_tiled_lighting}
 
 BINDING = [
     {'what': 'Use the offline path for the mismatched REDGalaxy telemetry API',

@@ -1342,5 +1342,49 @@ class Default(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), 'on')
 
 
+class SeedPrewarm(unittest.TestCase):
+    """The last build's prewarm files seed the prebuild's work folder, so a run whose inputs changed compiles only what they do not hold (seed_stage, stale_check)"""
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp()); self.addCleanup(shutil.rmtree, self.d)
+        self.made, self.stage, self.fresh = self.d / 'host', self.d / 'stage', self.d / 'fresh-next'
+        self.made.mkdir(); self.stage.mkdir()
+
+    def put(self, nn, count, complete=1, script=True):
+        (self.made / f'applegpu_g18g-prewarm-{nn:02d}.mtl4a').write_bytes(b'archive')
+        (self.made / f'applegpu_g18g-prewarm-{nn:02d}.keys').write_bytes(b'DMPSOIX2' + struct.pack('<II', complete, count) + bytes(8 * count))
+        if script: (self.made / f'prewarm-{nn:02d}.mtl4-json').write_text('{}')
+
+    def seed(self):
+        with contextlib.redirect_stdout(io.StringIO()): return po.seed_stage(self.made, self.stage, self.fresh)
+
+    def test_files_become_run_files_with_their_index_and_script(self):
+        self.put(0, 3); self.put(1, 2, complete=0)   # an incomplete index still serves
+        self.assertEqual(self.seed(), 2)
+        self.assertEqual(sorted(p.name for p in self.stage.iterdir()),
+                         ['00000-3.keys', '00000-3.mtl4-json', '00000-3.mtl4a', '00001-2.keys', '00001-2.mtl4-json', '00001-2.mtl4a'])
+
+    def test_a_file_without_an_index_or_without_its_script_is_left_out(self):
+        self.put(0, 3); self.put(1, 2); (self.made / 'prewarm-01.mtl4-json').unlink(); self.put(2, 1); (self.made / 'applegpu_g18g-prewarm-02.keys').write_bytes(b'nope')
+        self.assertEqual(self.seed(), 1)
+        self.assertEqual(sorted(p.name for p in self.stage.glob('*.mtl4a')), ['00000-3.mtl4a'])
+
+    def test_no_scripts_at_all_still_seeds(self):   # the Mac's own files need none
+        self.put(0, 3, script=False)
+        self.assertEqual(self.seed(), 1)
+
+    def test_mostly_stale_files_make_the_next_run_start_anew(self):
+        po.stale_check('pipeline prebuild: earlier files: 2 kept, holding 100 pipelines of which 60 were asked for; 0 left out', 2, self.fresh)
+        self.assertFalse(self.fresh.exists())
+        po.stale_check('pipeline prebuild: earlier files: 2 kept, holding 100 pipelines of which 40 were asked for; 1 left out', 2, self.fresh)
+        self.assertTrue(self.fresh.exists())
+        self.put(0, 3)
+        self.assertEqual(self.seed(), 0); self.assertFalse(self.fresh.exists())   # once: the run after it seeds again
+        self.assertEqual(list(self.stage.iterdir()), [])
+
+    def test_the_count_line_goes_to_the_build_progress(self):
+        m = po.PREBUILD_COUNT.search('[dm] [nvn-mtl] pipeline prebuild: 36400 of 37095 prewarm lines, 33396 bases compiled, 12 from the archives, 0 failed, 2170 s')
+        self.assertEqual(m.groups(), ('36400', '37095', '33396', '12'))
+
+
 if __name__ == '__main__':
     unittest.main()

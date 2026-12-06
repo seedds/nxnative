@@ -14622,7 +14622,14 @@ static int arch_retire(NSString *p) {
 // A pipeline from the archive: the file the index names for its key alone, else each file without a complete index (the bundle first among the p files, which plain skips: a base
 // with a vertex layout and a compute pipeline are never in one). *from_run: it came from a run file this compaction takes, so the compacting prewarm captures it again
 static int arch_compact_takes(id<MTL4Archive> a);
-static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {
+static void pre_note_hit(MTL4PipelineDescriptor *d);
+static id arch_lookup_in(MTL4PipelineDescriptor *d, int plain, int *from_run);
+static id arch_lookup(MTL4PipelineDescriptor *d, int plain, int *from_run) {   // the prebuild's bundle form notes what it took from earlier files (pre_note_hit)
+    id ps = arch_lookup_in(d, plain, from_run);
+    if (ps) pre_note_hit(d);
+    return ps;
+}
+static id arch_lookup_in(MTL4PipelineDescriptor *d, int plain, int *from_run) {
     if (from_run) *from_run = 0;
     int compute = [d isKindOfClass:MTL4ComputePipelineDescriptor.class];
     id (^ask)(id<MTL4Archive>) = ^id(id<MTL4Archive> a) {
@@ -14686,6 +14693,18 @@ static NSArray<id<MTL4Archive>> *g_arch_bundles; static NSString *g_bundle_dir; 
 // g_pre_tool: the prebuild tool is running (nothing retained, no specialization, and the bundle's prewarm files, its own earlier output, are not opened); g_pre_out: the bundle form's
 // output folder (each flush period is also written as a pipelines script); g_prewarm_files: the prewarm files opened
 static int g_pre_tool; static NSString *g_pre_out; static _Atomic int g_pre_warm_failed;
+// The bundle form's earlier files: pso_offline.py puts the last build's files for the app in the work folder (DM_PSO_ARCHIVE) before a run whose inputs changed, so a pipeline
+// they hold is taken from them (its index key is by content: a changed shader cannot match) and only the rest is compiled. Ocarina of Time's 37,095 prewarm lines took 36 minutes
+// on an M5 Max when every release compiled them all again. g_pre_hits: the keys taken from the archives this run, which say which earlier files the app still needs (pre_bundle_out)
+static NSMutableSet<NSNumber *> *g_pre_hits; static os_unfair_lock g_pre_hits_lock = OS_UNFAIR_LOCK_INIT; static NSDate *g_pre_t0;
+static void pre_note_hit(MTL4PipelineDescriptor *d) {
+    if (!g_pre_out) return;
+    uint64_t k = arch_key(d); if (!k) return;
+    os_unfair_lock_lock(&g_pre_hits_lock);
+    if (!g_pre_hits) g_pre_hits = [NSMutableSet set];
+    [g_pre_hits addObject:@(k)];
+    os_unfair_lock_unlock(&g_pre_hits_lock);
+}
 static NSUInteger g_prewarm_files; static NSMutableArray<id<MTL4Archive>> *g_prewarm_open;   // g_prewarm_open: the prewarm files, which g_arch_ix names without owning them
 // The ranges of an archive file that Metal reads when it opens it (arch_open): rd collects them while the container is checked, rd == NULL only checks
 typedef struct { uint64_t off[64], len[64]; int n; } arch_reads;
@@ -15112,7 +15131,7 @@ static void arch_compact_pick(NSArray<NSString *> *paths) {   // at the open: th
     int per[9] = {0}, top = -1;
     for (NSString *p in paths) per[arch_tier(p)]++;
     for (int t = 0; t < 8; t++) if (per[t] > PSO_ARCH_COMPACT) top = t;
-    if (top < 0 || !arch_compact_allowed()) return;
+    if (top < 0 || g_pre_tool || !arch_compact_allowed()) return;   // the prebuild tool: every file goes to the app as it is (a compaction would compile its bases again)
     if (!(g_compact_state = calloc(paths.count + 1, 1))) return;   // no memory for it: no compaction this run
     for (NSUInteger i = 0; i < paths.count; i++) if (arch_tier(paths[i]) <= top) g_compact_state[i] = 1;
     g_compact_files = paths; g_compact_enabled = 1;
@@ -17482,12 +17501,23 @@ static int pre_bundle_out(NSString *out, long lines) {
     NSArray<NSString *> *staged = [[[fm contentsOfDirectoryAtPath:g_arch_dir error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self ENDSWITH '.mtl4a'"]] sortedArrayUsingSelector:@selector(compare:)];
     [fm createDirectoryAtPath:out withIntermediateDirectories:YES attributes:nil error:nil];
     for (NSString *old in [fm contentsOfDirectoryAtPath:out error:nil]) if ([old hasPrefix:pre] || [old hasPrefix:@"prewarm-"] || [old isEqualToString:@"prewarm.tsv"]) [fm removeItemAtPath:[out stringByAppendingPathComponent:old] error:nil];
-    int k = 0, bad = 0; unsigned long long bytes = 0;
+    int k = 0, bad = 0, early_kept = 0, early_out = 0; unsigned long long bytes = 0, early_keys = 0, early_live = 0;
     NSMutableSet<NSNumber *> *pub_keys = [NSMutableSet set];
+    os_unfair_lock_lock(&g_pre_hits_lock); NSSet<NSNumber *> *hits = [g_pre_hits copy] ?: [NSSet set]; os_unfair_lock_unlock(&g_pre_hits_lock);
     BOOL (^put)(NSString *, NSString *) = ^BOOL(NSString *src, NSString *dst) { return [fm linkItemAtPath:src toPath:dst error:nil] || [fm copyItemAtPath:src toPath:dst error:nil]; };   // a hard link, else a copy
     for (NSString *name in staged) {
         NSString *src = [g_arch_dir stringByAppendingPathComponent:name];
         if (!arch_file_ok(src)) { bad++; MLOG("[RED] pipeline prebuild: %s is not a pipeline archive, left out", src.UTF8String); continue; }
+        NSDate *made_at = [[fm attributesOfItemAtPath:src error:nil] fileModificationDate];
+        if (g_pre_t0 && made_at && [made_at compare:g_pre_t0] == NSOrderedAscending) {   // an earlier file (the last build's, or a stopped run's): only while this run took from it
+            int complete = 0; NSData *kd = arch_keys_read(arch_keys_path(src), &complete);
+            if (kd.length) {   // an incomplete index too: what its keys name says whether the file is still wanted
+                const uint64_t *kv = kd.bytes; NSUInteger nk = kd.length / sizeof(uint64_t), live = 0;
+                for (NSUInteger i = 0; i < nk; i++) live += [hits containsObject:@(kv[i])];
+                if (!live) { early_out++; continue; }
+                early_kept++; early_keys += nk; early_live += live;
+            }
+        }
         NSString *dst = [out stringByAppendingPathComponent:[NSString stringWithFormat:@"%@%02d.mtl4a", pre, k]];
         if (!put(src, dst)) { bad++; MLOG("[RED] pipeline prebuild: cannot put %s in %s", name.UTF8String, out.UTF8String); continue; }
         NSString *ksrc = arch_keys_path(src), *kdst = arch_keys_path(dst);   // its index goes with it (the host reads it at the open)
@@ -17519,6 +17549,8 @@ static int pre_bundle_out(NSString *out, long lines) {
     g_pkg_last_requested = requested; g_pkg_last_published = published; g_pkg_last_recovered = recovered;
     g_pkg_last_missing_lost = missing_lost; g_pkg_last_missing_died = missing_died; g_pkg_last_rejected = rejected;
     int missing = missing_lost + missing_died;
+    if (early_kept + early_out) MLOG("pipeline prebuild: earlier files: %d kept, holding %llu pipelines of which %llu were asked for; %d left out (nothing asked for)",
+                                     early_kept, early_keys, early_live, early_out);
     if (recovered) MLOG("pipeline prebuild: recovered %d interrupted pipeline captures in fresh periods (%d recovery rounds)", recovered, g_pkg_last_rounds);
     if (rejected) MLOG("pipeline prebuild: %d pipelines permanently rejected by Metal (not retried, distinct from compiler-service loss)", rejected);
     if (missing) {
@@ -17552,7 +17584,7 @@ int mtl_pso_prebuild_tool(void) {
     int warm = !(w && !strcmp(w, "0")); char *manifest = m ? strdup(m) : NULL;
     if (oc && *oc) {
         if (!ac || !*ac || !strcmp(ac, "off")) { MLOG("[RED] pipeline prebuild: DM_PSO_PREBUILD_OUT (where the files for the app go) needs DM_PSO_ARCHIVE (the work folder of the captures)"); free(manifest); return 2; }
-        g_pre_out = @(oc);
+        g_pre_out = @(oc); g_pre_t0 = [NSDate date];
     }
     setenv("DM_PSO_MANIFEST", "off", 1);   // loading the shader map starts no prewarm: the tool runs the lists itself, after the pairs
     mtl_init(); const char *z = getenv("DM_PSO_PREBUILD_DEPTH"); if (z && !strcmp(z, "zero")) atomic_store(&g_depth_zero, 1);

@@ -48,7 +48,7 @@
 #   --os-min: the archives' system (default: for iOS the SDK's major version, e.g. 27.0; for macOS the major version this Mac runs, since the Mac app is built for the Mac that builds it).
 #   A device opens only an archive of its own major version (macOS 27.2 refused archives made for 26.0 and 26.6 and opened those for 27.0 and 27.2), and builds the bases itself
 #   otherwise: the SDK's version on a Mac whose system is older than its Xcode's SDK (macOS 26.6 with Xcode 27.1) left that Mac without them (GitHub issue #673)
-import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, shutil, struct, subprocess, sys, time
+import argparse, concurrent.futures, contextlib, filecmp, gzip, hashlib, json, os, re, shutil, struct, subprocess, sys, threading, time
 from pathlib import Path
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '..', '..', 'tools'))
@@ -786,6 +786,68 @@ def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build, mwa=True, rop_
     return h.hexdigest()
 
 
+PREBUILD_COUNT = re.compile(r'pipeline prebuild: (\d+) of (\d+) prewarm lines, (\d+) bases compiled, (\d+) from the archives')
+
+
+@contextlib.contextmanager
+def relay_count(log):
+    """While the prebuild tool runs: its count (a line every 10 s in its log) to stdout, for the build's progress (build_ipa_from_nsp.py PsoLines); the step can be minutes long"""
+    stop = threading.Event()
+    def follow():
+        with contextlib.suppress(OSError), open(log, errors='replace') as f:
+            while True:
+                ln = f.readline()
+                if ln:
+                    if m := PREBUILD_COUNT.search(ln): print(f'pso_offline: prewarm: {m[1]} of {m[2]} lines ({m[3]} compiled, {m[4]} from the last build\'s files)', flush=True)
+                elif stop.wait(2): return
+    t = threading.Thread(target=follow, daemon=True); t.start()
+    try: yield
+    finally: stop.set(); t.join()
+
+
+def keys_count(path):
+    """The pipeline count of a host archive index (<file>.keys: "DMPSOIX2", complete and count as two uint32, then the keys), None when it is not one. An incomplete index (a
+    pipeline captured without a key) still serves: the host also asks such a file on a lookup its index misses"""
+    try:
+        with open(path, 'rb') as f: head = f.read(16)
+    except OSError: return None
+    if len(head) < 16 or head[:8] != b'DMPSOIX2': return None
+    return struct.unpack('<II', head[8:16])[1]
+
+
+def seed_stage(made, stage, fresh):
+    """The last build's files for the app (made: <arch>-prewarm-<NN>.mtl4a, its index and pipelines script) into the host's empty work folder as its run files (<seq>-<count>), so the
+    prebuild takes every pipeline they hold that has not changed (the host's index is keyed by the shaders' bytes) and compiles only the rest; the files nothing was taken from are
+    left out of the app (pre_bundle_out). Hard links: made is removed next. None after a run that found too much of them stale (stale_check: fresh-next), so the files are made anew"""
+    if fresh.exists():
+        fresh.unlink(); print('pso_offline: prewarm: the last files were mostly stale: every pipeline compiled anew', flush=True); return 0
+    n, scripts = 0, any(made.glob('prewarm-*.mtl4-json'))
+    for a in sorted(made.glob('applegpu_*-prewarm-*.mtl4a')):
+        nn = a.stem.rsplit('-', 1)[1]; keys = a.with_suffix('.keys'); js = made / f'prewarm-{nn}.mtl4-json'; count = keys_count(keys)
+        if not count or (scripts and not js.is_file()): continue   # no index: no script beside the others': the other GPUs' files could not follow
+        base = stage / f'{n:05d}-{count}'
+        try:
+            for src, ext in ((a, '.mtl4a'), (keys, '.keys')) + (((js, '.mtl4-json'),) if js.is_file() else ()):
+                dst = base.with_suffix(ext)
+                try: os.link(src, dst)
+                except OSError: shutil.copy2(src, dst)   # another volume: the time goes with it (pre_bundle_out tells earlier files by it)
+        except OSError: continue
+        n += 1
+    if n: print(f'pso_offline: prewarm: {n} files of the last build reused: only pipelines they do not hold are compiled', flush=True)
+    return n
+
+
+STALE_LIMIT = 0.5   # the share of the kept earlier files' pipelines nothing asked for, above which the next run makes every file anew
+
+
+def stale_check(text, seeded, fresh):
+    """After a seeded run: when most of what the kept earlier files hold was not asked for, the app carries that much dead weight; the next run then starts without them"""
+    m = re.search(r'earlier files: (\d+) kept, holding (\d+) pipelines of which (\d+) were asked for', text)
+    if not seeded or not m: return
+    held, live = int(m[2]), int(m[3])
+    if held and (held - live) / held > STALE_LIMIT: fresh.touch()
+
+
 def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scripts=True, rop_f16=None):
     """The host's prebuild tool on rows (prewarm_rows): → (its output folder, this Mac's architecture as its files name it, reused). The folder holds <arch>-prewarm-<NN>.mtl4a and .keys
     and prewarm-<NN>.mtl4-json per flush period and prewarm.tsv; it is kept while its key holds, and the tool's work folder (its captures) while an unfinished run's key holds, so a run
@@ -800,8 +862,11 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scr
     cached_archives, cached_scripts = sorted(made.glob('applegpu_*-prewarm-*.mtl4a')), sorted(made.glob('prewarm-*.mtl4-json'))
     if (made / 'key').is_file() and (made / 'key').read_text().strip() == key and cached_archives and len(mac()) == 1 and (not need_scripts or len(cached_scripts) == len(cached_archives)):
         return made, mac()[0], True
+    seeded = 0
+    if not ((stage / 'key').is_file() and (stage / 'key').read_text().strip() == key):   # another run's captures: not these inputs'
+        shutil.rmtree(stage, ignore_errors=True); stage.mkdir(parents=True)
+        seeded = seed_stage(made, stage, pw / 'fresh-next')
     shutil.rmtree(made, ignore_errors=True)
-    if not ((stage / 'key').is_file() and (stage / 'key').read_text().strip() == key): shutil.rmtree(stage, ignore_errors=True)   # another run's captures: not these inputs'
     shutil.rmtree(tables, ignore_errors=True); tables.mkdir(parents=True); stage.mkdir(parents=True, exist_ok=True); (stage / 'key').write_text(key + '\n')
     for s in srcs: shutil.copyfile(s, tables / s.name)
     (pw / 'rows.tsv').write_text(rows)
@@ -812,7 +877,7 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scr
     if rop_f16 is not None: env['DM_NVN_ROP_F16'] = rop_f16   # the target's 16-bit float rounding, not this Mac's probe (rop_f16_for)
     log = pw / 'host.log'
     try:
-        with log.open('w') as f: r = subprocess.run([str(host)], stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(pw))
+        with log.open('w') as f, relay_count(log): r = subprocess.run([str(host)], stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(pw))
     except OSError as e: raise PrewarmFailed(f'cannot run the prewarm host {host}: {e}') from e
     text = log.read_text(errors='replace') if log.is_file() else ''
     scripts, archives = sorted(made.glob('prewarm-*.mtl4-json')), sorted(made.glob('applegpu_*-prewarm-*.mtl4a'))
@@ -822,6 +887,8 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scr
                             f'{log}): ' + '\n'.join(ln for ln in text.splitlines() if 'prebuild' in ln or '[RED]' in ln)[-1500:])
     for ln in text.splitlines():
         if 'pipeline prebuild: the prewarm lists' in ln: print('pso_offline: prewarm: ' + ln.split('pipeline prebuild: ', 1)[1], flush=True)
+        if 'pipeline prebuild: earlier files: ' in ln: print('pso_offline: prewarm: ' + ln.split('pipeline prebuild: ', 1)[1], flush=True)
+    stale_check(text, seeded, pw / 'fresh-next')
     (made / 'key').write_text(key + '\n'); shutil.rmtree(stage, ignore_errors=True)   # the tool's work folder is kept only while a run is unfinished
     return made, mac()[0], False
 

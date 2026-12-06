@@ -34,3 +34,7 @@ shader_note	StarVaders shaders
 
 # Unity sets the NVN near plane to zero. Prebuild the same depth-mode pipelines the game uses.
 depth_mode	zero
+
+# ---- Frame rate ----
+# Unity's internal-call matcher supplies targetFrameRate and vSyncCount to the host.
+fps_target	60

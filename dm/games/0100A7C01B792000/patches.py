@@ -2,7 +2,7 @@
 # MATCH_STUBS as described there ("Registered patches"). Patches of Nintendo SDK module builds are in dm/tools/sdk_patches.py
 import struct
 
-from nso_asm import B, BEQ, CBNZW
+from nso_asm import B, BEQ, BL, CBNZW
 from nso_match import MatchError
 
 # Offline (/Script/NoInternetLoginFlow), both the main login graph and the local co-op guest login graph run UFetchDynamicEntitlementsState followed by
@@ -442,3 +442,23 @@ BINDING = [
      'checked': '1.1.3.0 (v131072) main: UVerifyOfflineLoadoutsAreEntitledState::OnEnter, UEntitledCosmeticsFunctionLibrary::GetAvailableCosmeticOfType, UDynamicEntitlementsHandlerSubsystem::HasEntitlement and offline login graphs verified by disassembly and NSO rewrite (2026-12-03)',
      'why': "a bug in the game's own offline login state (UVerifyOfflineLoadoutsAreEntitledState::OnEnter omits the empty-set fallback GetAvailableCosmeticOfType uses when no PlayFab JWT is cached); located across updates via Unreal class registration"},
 ]
+
+
+def _stub_lobby_disconnect_null_guard(ctx):
+    # Game-side null-deref on controller disconnect (1.1.3.0 / v131072):
+    # main+0x52c93e8 calls main+0x2be4bc0(x19, 1) (player-controller lookup) and immediately calls
+    # main+0x3027c70 (`ldr x0, [x0, #0x358]; ret`) at main+0x52c93ec before checking `cbz x0, 0x52c9438`
+    # at main+0x52c93f0. Guard x0 == 0 by branching directly to the function's own 0x52c9438 fallback.
+    site = 0x52c93EC
+    ctx.site(site, '217a7597')
+    stub = ctx.here()
+    ctx.emit(_cbnzx(0, ctx.here(), ctx.here() + 8))  # cbnz x0, call_getter
+    ctx.emit(B(ctx.here(), 0x52c9438))               # b null_fallback
+    ctx.emit(BL(ctx.here(), 0x3027C70))              # bl getter
+    ctx.emit(B(ctx.here(), 0x52c93F0))               # b after_getter
+    ctx.put(site, [B(site, stub)], 'lobby disconnect: guard null player controller before getter')
+
+
+STUBS = {
+    'c6b32f4d3d4243ff190b082b4f6aea18': _stub_lobby_disconnect_null_guard,
+}

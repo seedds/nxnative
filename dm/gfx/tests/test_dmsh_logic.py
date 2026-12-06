@@ -148,7 +148,7 @@ def fixture(out, mtl=None):   # Actual build reflection and libraries, starting 
     ns = {}
     exec(compile(_dmsh_build_imports(tree), 'dmsh_build.py', 'exec'), ns)
     ns.update(loc={key: ('synthetic', 0)}, pc_of={key: []}, out=str(out), w=str(work), CHAIN=dmsh_chain.version(),
-              IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, BF_WANT=set(), MESH_PARTS=set(), MESH_PIXELS=set(), PRODUCERS={}, SIDE_STATS=collections.Counter(), BF_STATS=collections.Counter(),
+              IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, BF_WANT=set(), MESH_PARTS=set(), MESH_PIXELS=set(), PRODUCERS={}, SIDE_STATS=collections.Counter(), DIRECT_STATS=collections.Counter(), BF_STATS=collections.Counter(),
               SPIRV_CROSS='synthetic-msl', XC=[], SOURCE_ONLY=False, clone=shutil.copyfile,
               subprocess=types.SimpleNamespace(run=lambda *a, **kw: subprocess.CompletedProcess(a, 0), CalledProcessError=subprocess.CalledProcessError),
               dmsh_pch=types.SimpleNamespace(spawn_run=lambda *a, **kw: subprocess.CompletedProcess(a, 0)),   # cross_msl and finish launch their tools through it

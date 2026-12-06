@@ -803,6 +803,14 @@ Games read this count as a position in their own command memory and size their h
 - **Check:** `t_tex_layout` covers nine driver-derived shapes; four fail before the fix. `t_tex` also decodes packaged 3D markers at independently calculated addresses and checks mip dimensions and offsets; `t_deswz_gpu` checks both packaged 3D layouts across six mips on Metal. For flag 0x200 see [Minimal texture layouts](#minimal-texture-layouts); linear compressed-texture uploads are outside these storage checks.
 - **Found on:** [The Legend of Zelda: Tears of the Kingdom](../../dm/games/0100F2C0115B6000/README.md): digitalhivehub's driver probes in [PR #11](https://github.com/seedds/nxnative/pull/11), ported through MacNativeGames `3c482a7` and [PR #201](https://github.com/seedds/nxnative/pull/201). Validated here with CPU and synthetic Mac GPU tests; packaged 3D / linear BC gameplay and the iPhone have not been rechecked.
 
+### Explicit one-GOB texture layouts
+
+- **Symptom:** the title logo and controller icons look like separated blocks while the rest of the scene draws correctly.
+- **Cause:** NVN2 texture flag `0x2000` selects one-GOB blocks for an ordinary block-linear texture. The host used the automatic block height. The 2048×1004 BC3 title texture occupies 2 MiB either way, so comparing allocation sizes could not detect the error.
+- **Fix:** use one GOB for the automatic layout when this flag is set. If `MINIMAL_LAYOUT` is also set, retain its rule that keeps the automatic height when both layouts use the same space. Explicit packaged layouts and sparse tile layouts retain precedence.
+- **Check:** SDK 22.2.0's layout code under Unicorn selected height 0 with `0x2000` and height 4 with either 0 or `0x2200` for the title texture. The offline probe supplied a synthetic sampled-texture kind after the layout calculation. Decoding the captured guest bytes at height 0 restored the logo, and the development host drew the title and menus correctly.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md).
+
 ### Minimal texture layouts
 
 - **Symptom:** huge stretched terrain walls and ceilings, flickering, while characters and the HUD are right: `WriteTexels` into a texture overwrote the mesh data stored right after it.

@@ -47,6 +47,7 @@ import feral_defaults
 import gro_defaults
 import ini_defaults
 import kt_defaults
+import redengine3_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
 import run_saves   # cloud saves off for the build's host runs (tool_env, the prebuild)
@@ -1773,6 +1774,15 @@ def packed_romfs(repo, game, app):
     profile = repo / 'dm/games' / f'{app:016X}'
     defaults = profile / 'romfs_defaults'
     files = sorted(p for p in defaults.rglob('*') if p.is_file())
+    # REDengine 3 Switch 2 startup reads bin/commandline.txt. Some dumps have the original options at the root instead.
+    commandline = Path('bin/commandline.txt')
+    redengine_layout = (not (source / commandline).exists() and not (defaults / commandline).is_file()
+                        and (source / commandline.name).is_file()
+                        and (source / 'bin/gameconf.cfg').is_file() and (source / 'content/content0/shaderswitch2.cache').is_file()
+                        and rfs.is_image(source))
+    main = game / 'ExeFS/main'
+    redengine_scripts = (app == 0x040012F028BC2000 and main.is_file() and build_id(main) == redengine3_defaults.MAIN
+                         and rfs.is_image(source) and redengine3_defaults.matches(source))
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
                                 ('ini_defaults.tsv', ini_defaults, None),
@@ -1783,7 +1793,7 @@ def packed_romfs(repo, game, app):
         if rules.is_file():
             break
     else:
-        if not files:
+        if not files and not redengine_layout and not redengine_scripts:
             return source
         adapter, path = None, None
     # The title can have a provisional profile. Keep its native defaults with the title's build inputs in the repository.
@@ -1796,13 +1806,31 @@ def packed_romfs(repo, game, app):
         if adapter.__file__ is None:
             raise BuildError(f'{adapter.__name__} has no source file to fingerprint')
         input_files.extend((rules, Path(adapter.__file__)))
-    inputs = fingerprint(source_id, [p.as_posix() for p in relpaths], ('files', input_files))
+    generated_paths = [commandline.as_posix()] if redengine_layout else []
+    if redengine_scripts:
+        input_files.append(Path(redengine3_defaults.__file__))
+        generated_paths.append(redengine3_defaults.TYPE_ROOT)
+    inputs = fingerprint(source_id, [p.as_posix() for p in relpaths] + generated_paths, ('files', input_files))
     if dst.is_file() and reused(stamp, fingerprint(inputs, romfs_image.file_identity(dst))) is not None:
         return rfs.Path(dst)
 
-    count, paths, changes, additions = 0, [], [], []
+    count, paths, changes, additions, script_changes = 0, [], [], [], []
     try:
         image = rfs.Image(source)
+        if redengine_scripts:
+            script_changes = redengine3_defaults.script_changes(source, image)
+            options_path = source / commandline
+            if not options_path.is_file():
+                options_path = source / commandline.name
+            options = options_path.read_bytes().rstrip()
+            if b'-forcescriptcompilation' not in options.lower().split():
+                options += b' -forcescriptcompilation'
+            if options_path == source / commandline:
+                script_changes.append((image.find(commandline.as_posix()), options + b'\r\n'))
+            else:
+                additions.append((commandline, options + b'\r\n'))
+        elif redengine_layout:
+            additions.append((commandline, (source / commandline.name).read_bytes()))
         if adapter is not None:
             settings = [line.split('\t') for line in rules.read_text().splitlines() if line.strip() and not line.startswith('#')]
         if adapter is gro_defaults:
@@ -1835,6 +1863,8 @@ def packed_romfs(repo, game, app):
                 if updated != data:
                     changes.append((key, updated))
         for file, relative in zip(files, relpaths):
+            if relative == commandline and redengine_scripts:
+                continue
             try:
                 image.find(relative.as_posix())
             except FileNotFoundError:
@@ -1843,24 +1873,29 @@ def packed_romfs(repo, game, app):
     except (FileNotFoundError, NotADirectoryError, ValueError) as error:
         say(f'[RED] Cannot set native defaults in {path or profile.name} ({error}). Using the original game image.')
         return source
-    if not changes and not additions:
+    if not changes and not additions and not script_changes:
         return source
     with tempfile.TemporaryDirectory(prefix='romfs-defaults-', dir=game) as tmp:
         staged = Path(tmp) / dst.name
         pack_dump.clone(source, staged)
         if romfs_image.file_identity(source) != source_id:
             raise BuildError(f'RomFS changed while preparing game defaults: {source}')
-        for key, updated in changes:
+        for key, updated in changes + script_changes:
             romfs_image.replace_file(rfs.Image(staged), key, updated)
         for relative, data in additions:
             image = rfs.Image(staged)
             parent = image.find(relative.parent.as_posix())
             romfs_image.add_file(image, parent, relative.name, data)
+        if redengine_scripts:
+            image = rfs.Image(staged)
+            romfs_image.lowercase_tree(image, image.find(redengine3_defaults.TYPE_ROOT))
         os.replace(staged, dst)
     atomic_text(stamp, fingerprint(inputs, romfs_image.file_identity(dst)) + '\n')
     if changes:
         location = paths[0] if len(paths) == 1 else f'{len(paths)} config archives'
         say(f'game defaults: applied {count} native settings in {location}')
+    if redengine_scripts:
+        say('game defaults: adapt the supplied Witcher 3 scripts to the executable and compile them at startup')
     for relative, _ in additions:
         say(f'game defaults: added {relative.as_posix()}')
     return rfs.Path(dst)

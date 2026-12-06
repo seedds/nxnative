@@ -1,0 +1,26 @@
+# The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition
+title_id	040012F028BC2000
+program_id	040012F028BC2000
+name	The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition
+ipa	TheWitcher3Switch2Edition.ipa
+app_category	public.app-category.games
+
+# The supplied base package has no NACP display version. The main menu shows 5.01.
+build	v0	5.01	main=e0df3f754b88def75996b4d3fa50303b	sdk=5b1602f3a2965f44ab13124cadbdf148
+package	v0
+shader_versions	v0
+modules	main sdk
+romfs_marker	content/content0/texture.cache
+zip_store	.bundle:.cache:.dds:.nro:.png:.redscripts:.store:.usm:.w3speech:.w3strings:.metallib
+
+# Startup reserves up to alias +29.52 GiB on the Mac. The Mac supplies its larger default;
+# this 40 GiB entry is unverified on iOS and needs extended virtual addressing there.
+mem_alias	0xA00000000
+mem_reserve	0xA28000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x4000000
+
+shader_groups	/content/=content /bin/=bin /dlc/=dlc /.nrr/=nrr /nro/=nro
+shader_note	REDengine 3 NVN2 material and static shaders, and loose binaries
+depth_mode	zero

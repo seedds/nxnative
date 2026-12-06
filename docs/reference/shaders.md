@@ -1254,6 +1254,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [The Witcher 3: Wild Hunt — Complete Edition](../../dm/games/0100A0800E9C4000/README.md) (v458752): 29,673 shaders (vertex 24,617, pixel 4,968, compute 46, geometry 22, domain 13, hull 7; 21,233 from `content`, 7,877 from the DLCs) in 80 s on an M1 Max, against 563 before.
 - **Check:** `dm/tools/tests/test_split_redengine.py` covers material records, static shader programs spanning chunks, an uncompressed DLC stub, wrong lengths, a damaged record flag, and zstd errors in both formats. A flag at +8 without the footer still goes through the plain reader.
 
+### REDengine 3 RDHS version 5 shader caches
+
+- **Symptom:** the shader split leaves out the NVN2 material shaders in `shaderswitch2.cache`.
+- **Cause:** the Switch 2 cache has an `RDHS` version 5 footer. Its material records are {u64 key, u8 compression flag, u32 raw size, u32 stored size, zlib stream}. The material footer repeats the index offset 32 and 16 bytes from the end. `staticshaderswitch2.cache` stores {16-byte key, u32 size, payload} records and gives their count at the start of its 28-byte footer. Both payloads use the same NVN2 descriptor as the [REDengine 4 caches](#redengine-4-shader-caches).
+- **Fix:** the splitter selects the reader by footer version, checks each record against the material index or static footer, and passes both streams through the existing NVN2 stage and code-length validation. These records contain individual stages. The split covers the vertex inputs for programs paired at draw time. The splitter recognizes the engine's cooked asset, texture, collision, audio and speech formats before buffering contents, including the 22 GiB texture cache and 18 GiB buffer bundle.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md), with 37,444 material records and 876 static records.
+- **Check:** `test_split_redengine.py` covers zlib payloads, wrong decompressed lengths, the static record count, and the earlier RDHS versions.
+
 ### REDengine 4 shader caches
 
 - **Symptom:** the Cyberpunk 2077 Switch 2 shader split finishes with zero shaders after reading the RomFS.
@@ -2012,6 +2020,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** [Ocarina of Time](../../dm/games/0400486024DEC000/README.md): task `a7f22b4a795ff4d1`, mesh `f85bb2e8d78b864c`, fragment `72fba2ec8558f6d4` (Foliage.Product.110, var0), reported on an M2 MacBook Air in [GitHub issue #2481](https://github.com/seedds/nxnative/issues/2481).
 - **Check:** `DMSH_TEST_XLATE=<translator> python3 dm/gfx/tests/test_dmsh_tg_fence.py`; on an M2, the prewarm log has no such line.
 
+### NVN2 domain shader tessellation mode
+
+- **Symptom:** `tessellated draw not replayed` reports that a hull or domain shader was not rewritten in a Switch 2 title.
+- **Cause:** `dmsh_tess.control_mode` read the original NVN control offsets at `0x738`, `0x73c` and `0x744`. NVN2 places the same enum fields at `0x58`, `0x5c` and `0x64` in the domain control section.
+- **Fix:** select the offsets from the control header version and feed those fields to the existing quad and triangle subdivision path. The six Witcher domain shaders specify quads, equal spacing and counterclockwise winding.
+- **Check:** `test_dmsh_tess.py` checks both control layouts and rejects a truncated header. The two domain shaders from the material and static caches translate with the recovered mode.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md).
+
 ### Tessellation stages drawn without a Metal tessellator
 
 - **Symptom:** `primitive type 14 not implemented`; patch draws skipped.
@@ -2493,6 +2509,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Cause:** an instruction with a write barrier [writes through a shadow register](#ampere-shader-code-switch-2), which starts as the register's value and is copied back at the first instruction that waits on the barrier. A guarded one whose guard is false writes nothing on hardware, but the copy still ran, and overwrote whatever had been written meanwhile. Here: `EXP2 R17` under P4, `R17 = R29 * R29` under !P4, then the wait; under !P4, R17 got back a squared distance from long before, and the light's falloff with it.
 - **Fix:** `EmitOpsAmpere` keeps the guard as it was at issue in a shadow register of its own and commits only where it held. A predicated last instruction of a block no longer branches straight to the next block when writes are pending, which skipped their commits. A later guarded write no longer discards an earlier pending one, which may still be the one that lands.
 - **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md): the first light's falloff, 65,000 in R11G11B10 on leaves and eggs. [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) (GitHub issue 1100): DK and Pauline white between Hilltop's rocks. The terrain capture shader `7612419c02d496b9` picks its material with `@P0 IPA R8` then `@!P0 MOV R8` as a block's last instruction, and always got material 0, a placeholder with an emissive scale of 30, so the environment cube's red mean reached 53 against about 1.2 elsewhere. A hand patch of that one selection, on the old chain, brought it to 0.45 at the spot with DK normal. On chain 3dd02e581c0c the shader's MSL has the right selection; the spot itself was not revisited on that chain.
+
+### Ampere image loads and stores with a uniform handle
+
+- **Symptom:** offline compute shader translation stops at Ampere opcode `0xf97` or `0xf9b`.
+- **Cause:** NVIDIA's disassembler decodes them as formatted surface loads and stores (`SULD.P` and `SUST.P`) with a handle in a uniform register. The translator only decoded the constant-buffer and general-register forms.
+- **Fix:** use the handle at bits 40–45 as a uniform register and pass it through the existing bindless image path. The formatter, dimensions, and channel mask use the existing surface lowering.
+- **Check:** `test_dmsh_ampere_mem.py` keeps each operation live and checks its image-pool access in generated Metal. Both complete game shaders, `6b64fd31defba2fd` and `cfb1d0b06bfe6e7c`, compile through Metal.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md).
 
 ### Ampere forms with a handle in a register, and SURED's other operations
 

@@ -9,6 +9,13 @@
 - **Fix:** `scan_dump` and `pack_dump.py` select the program declared by the requested version. A whole update may change the leading platform byte from `01` to `04` with the rest of the ID equal. Profile selection and shader inputs follow that program, and the DLC indices still use the base application's add-on content ID. Selecting `-p v0` keeps the base program.
 - **Found on:** [Red Dead Redemption: Nintendo Switch 2 Edition](../../dm/games/040000B0196AA000/README.md). The dump built with the complete update and one DLC image. `test_nsp_dump.py` covers both version selections, DLC ownership and rejection of an unrelated program ID.
 
+### REDengine 3 startup options at the RomFS root
+
+- **Symptom:** startup opens `host:/bin/gameconf.cfg`, finds no `host:/bin/commandline.txt`, then waits before the first frame.
+- **Cause:** the Switch 2 initialization state treats a failed read of `bin/commandline.txt` as a startup failure. The executable cleans up and then loops in `SleepThread` with a one-day timeout. The supplied NUP has the options at `commandline.txt` at the root of the RomFS.
+- **Fix:** when an image has the REDengine Switch 2 config and shader cache, `packed_romfs` stages the root file's bytes at the requested path if it is missing. A file already at the requested path takes precedence.
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md). The original image stalled, and an overlay with the original options at the expected path reached NVN initialization. `test_nsp_romfs.py` checks staging, cache reuse and the existing native path.
+
 ### An iOS build stops when the profile has no prewarm seed list
 
 - **Symptom:** after the shader build, `build_ipa.sh` stops at `copy shader tables` because `pso_manifest.tsv` does not exist. This also stops the shell's game-framework build.

@@ -171,13 +171,14 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
-    // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
+    // NVN2 flag 0x2000 explicitly selects one-GOB blocks. MINIMAL_LAYOUT (0x200) takes precedence if both are set:
+    // the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
     // Tears of the Kingdom's Depths: two 320×320 RGB5A1 / RGB565 textures sit right before mesh data in one resource and take 204,800 bytes each; laid out with the automatic 16 GOBs
     // (245,760 bytes), WriteTexels overwrote the mesh behind them and the terrain came out as huge stretched walls (GitHub issue #183)
-    if ((d->flags & 0x200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
+    if ((d->flags & 0x2200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
         uint64_t one = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
-        if (one != ls) { tileH = tileD = 0; ls = one; }
+        if (!(d->flags & 0x200) || one != ls) { tileH = tileD = 0; ls = one; }
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;

@@ -260,8 +260,8 @@ static struct {
 static uint64_t g_nfp_ev_on, g_nfp_ev_off;
 uint32_t hle_hid_connected_npad(void);
 __attribute__((weak)) void dm_mii_default_charinfo(void *out) { memset(out, 0, 0x58); }   // hle_mii.c defines it; standalone host tests get a zeroed fallback
-__attribute__((weak)) const char *dm_system_dir(char *buf, size_t n) {                    // hle_fs.c defines it; standalone host tests use the same env lookup
-    const char *e = getenv("DM_SYSTEM_DIR"); if (e && *e) { snprintf(buf, n, "%s", e); return buf; }
+__attribute__((weak)) const char *dm_system_dir(char *buf, size_t n) {                    // hle_fs.c defines it; standalone host tests match its contract (returns $DM_SYSTEM_DIR without touching buf)
+    const char *e = getenv("DM_SYSTEM_DIR"); if (e) return e;
     const char *r = getenv("DM_ROOT"), *h = getenv("HOME");
     snprintf(buf, n, "%s%s/run/platform/system", r && *r ? r : h && *h ? h : "/tmp", r && *r ? "" : "/dm-work");
     return buf;
@@ -269,7 +269,8 @@ __attribute__((weak)) const char *dm_system_dir(char *buf, size_t n) {          
 
 static void nfp_uid(uint8_t uid[7]) { memcpy(uid, g_tag.dump, 3); memcpy(uid + 3, g_tag.dump + 4, 4); }
 static int nfp_area_path(char *out, size_t n, int create_dirs) {
-    char sys[1024]; dm_system_dir(sys, sizeof sys);
+    char t[1024]; const char *sys = dm_system_dir(t, sizeof t);
+    if (!*sys) return 0;
     uint8_t u[7]; nfp_uid(u);
     int k = snprintf(out, n, "%s/host/amiibo/%02X%02X%02X%02X%02X%02X%02X.area", sys, u[0], u[1], u[2], u[3], u[4], u[5], u[6]);
     if (k < 0 || (size_t)k >= n) return 0;

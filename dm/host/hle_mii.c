@@ -96,7 +96,6 @@ static int mii_db_parse(const uint8_t *b, size_t size, mii_charinfo *out) {
 // The Miis made in the host's stand-in for the editor (AppendMii), kept for every game in <system folder>/host/MiiDatabase.dat so that a Mii made once is there at the next start, as on a
 // console; the player's console file is never written. The host's own format: "DMMI", the version (1), the count, 2 bytes of zeros, then the CharInfos
 enum { MII_HOST_HEAD = 8 };
-const char *dm_system_dir(char *buf, size_t n);   // hle_fs.c: $DM_SYSTEM_DIR, default $DM_ROOT/run/platform/system
 static int mii_host_path(char *p, size_t n) { char t[1024]; return snprintf(p, n, "%s/host/MiiDatabase.dat", dm_system_dir(t, sizeof t)) < (int)n; }
 // <0: not the host's database; else the Miis read into out (room for max)
 static int mii_host_parse(const uint8_t *b, size_t size, mii_charinfo *out, int max) {

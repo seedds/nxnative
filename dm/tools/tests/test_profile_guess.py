@@ -651,12 +651,15 @@ class DecoderSources(unittest.TestCase):
 
     def test_other_decoder_formats_across_dir_and_image(self):
         ue3 = Ue3OodlePackages.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=False)
+        dcx_krak = b'DCX\0' + bytes(0x24) + b'KRAK' + bytes(0x20)
+        dcx_dflt = b'DCX\0' + bytes(0x24) + b'DFLT' + bytes(0x20)
         cases = (
             ('trinity', {'arc/data.trpfs': b'ONEPACK\0' + bytes(16)}, 'oodle_packs', 'Trinity pack'),
             ('pkz-oodle', {'data/a.pkz': self._pkz(b'OodleKraken\0')}, 'oodle_packs', 'PlatinumGames PKZ'),
             ('gfpak-oodle', {'data/a.gfpak': self._gfpak(3)}, 'oodle_packs', 'GFPAK'),
             ('ue3-oodle', {'cooked/shaders.upk': ue3}, 'oodle_packs', 'Unreal Engine 3'),
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
+            ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )
         for label, files, key, snippet in cases:
@@ -665,7 +668,8 @@ class DecoderSources(unittest.TestCase):
                     got = pg.decoder_sources([root])
                     self.assertTrue(got[key][0], got)
                     self.assertIn(snippet, got[key][1])
-        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)})):
+        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)}),
+                             ('dcx-dflt', {'shader/shader.shaderbnd.dcx': dcx_dflt}), ('dcx-nonshader', {'map/m10.mapbnd.dcx': dcx_krak})):
             for kind, root in self._roots(files):
                 with self.subTest(label=label, kind=kind):
                     got = pg.decoder_sources([root])

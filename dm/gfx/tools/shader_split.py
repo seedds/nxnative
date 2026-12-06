@@ -2937,7 +2937,7 @@ def nlg4_shaders(d, stem, label, out):
         if why: red(f'{label}: program {i} of the shader table{" (patched)" if patch else ""}: {why}')
         out.append((f'{label}#NLG4{"p" if patch else ""}:{i}', st, ctl, code))
 
-BHD5, DCX, BND3 = b'BHD5', b'DCX\0', b'BND3'
+BHD5, DCX, BND3, BND4, CGSB = b'BHD5', b'DCX\0', b'BND3', b'BND4', b'CGSB'
 def bhd5_entries(path):
     """FromSoftware's dvdbnd archive (Dark Souls Remastered: dvdbnd0.bdt and dvdbnd1.bdt, 3.6 GB, starting 'BDF3'), indexed by the .bhd5 file beside it: 'BHD5', 0xff (little-endian), u32 1, u32 file size,
     u32 bucket count, u32 0, u64 bucket table offset; each 16-byte bucket {u32 count, u32, u64 offset} points at count 16-byte entries {u32 path hash, u32 size, u64 offset in the .bdt}.
@@ -2968,13 +2968,80 @@ def bdt_jobs(files, parts=64):
 
 def undcx(d, label):
     """FromSoftware's DCX container (big-endian): 'DCX\\0', +0x18 'DCS\\0' u32 length, u32 stored length, +0x24 'DCP\\0' + the method, +0x44 'DCA\\0' u32 8, then the stream. Dark Souls Remastered
-    uses only DFLT (a zlib stream) on all 5,184 of its DCX entries"""
+    uses DFLT (a zlib stream); ELDEN RING Tarnished Edition uses DFLT and KRAK (Oodle Kraken, decoded by the game's own OodleLZ_Decompress in DM_OODLE_SERVE)"""
     import zlib
     n, csz = struct.unpack_from('>II', d, 0x1c)
-    if d[0x28:0x2c] != b'DFLT' or d[0x44:0x48] != b'DCA\0': red(f'{label}: DCX method {d[0x28:0x2c]}: only DFLT is known')
-    out = zlib.decompress(d[0x4c:0x4c + csz])
+    method = d[0x28:0x2c]
+    if d[0x44:0x48] != b'DCA\0' or method not in (b'DFLT', b'KRAK'): red(f'{label}: DCX method {method}: only DFLT and KRAK are known')
+    body = d[0x4c:0x4c + csz]
+    out = zlib.decompress(body) if method == b'DFLT' else oodle(body, n)
     if len(out) != n: red(f'{label}: DCX holds {len(out):#x} bytes, its header says {n:#x}')
     return out
+
+def bnd4_members(d, label):
+    """FromSoftware's BND4 archive (ELDEN RING Tarnished Edition): 'BND4', +0x0c u32 count, +0x10 u64 header size (0x40), +0x18 8-byte version, +0x20 u64 entry size (0x24), +0x28 u64 data offset,
+    +0x30 u8 unicode names, +0x31 u8 format (0x54 / 0x74), then 0x24-byte entries {u32 flags, i32 -1, u64 stored size, u64 raw size, u32 offset, u32 ID, u32 name offset}. → (name, data)"""
+    cnt, hdr_sz, _, ent_sz, _ = struct.unpack_from('<IQ8sQQ', d, 0x0c)
+    uni, fmt = d[0x30], d[0x31]
+    if fmt not in (0x54, 0x74) or ent_sz != 0x24: red(f'{label}: BND4 format {fmt:#x}, entry size {ent_sz:#x}: only formats 0x54 / 0x74 with 0x24-byte entries are known')
+    if hdr_sz + cnt * ent_sz > len(d): red(f'{label}: BND4 entry table past end')
+    for i in range(cnt):
+        _, _, csz, usz, off, _, nm = struct.unpack_from('<IIQQIII', d, hdr_sz + ent_sz * i)
+        if csz != usz: red(f'{label}: BND4 entry {i} is compressed ({csz:#x} of {usz:#x} bytes)')
+        if off + csz > len(d): red(f'{label}: BND4 entry {i} past end ({off:#x}+{csz:#x} > {len(d):#x})')
+        if uni:
+            end = nm
+            while end + 1 < len(d) and d[end:end + 2] != b'\0\0': end += 2
+            name = d[nm:end].decode('utf-16-le', 'replace').replace('\\', '/')
+        else:
+            end = d.find(b'\0', nm)
+            name = d[nm:len(d) if end < 0 else end].decode('shift-jis', 'replace').replace('\\', '/')
+        yield name, d[off:off + csz]
+
+def cgsb_shader(d, label):
+    """FromSoftware's Switch 2 shader container (ELDEN RING Tarnished Edition): 'CGSB', u32 0x00112233, u16 version, u16 stage, u32 0, u64 offset to 'NVN ' block (+0x18);
+    the 'NVN ' block holds {u32 'NVN ', u32 version, u64 0, u64 code_off, u64 code_sz, u64 ctl_off, u64 ctl_sz, ...} pointing to an NVN2 code section and control section."""
+    if len(d) < 0x68 or d[:4] != CGSB: return []
+    _, bom, _, _, _, nvn_off = struct.unpack_from('<4sIHHIQ', d, 0)
+    if bom != 0x00112233 or nvn_off + 0x50 > len(d) or d[nvn_off:nvn_off + 4] != b'NVN ':
+        red(f'{label}: unsupported CGSB header')
+    code_off, code_sz, ctl_off, ctl_sz = struct.unpack_from('<4Q', d, nvn_off + 0x10)
+    ctl = span(d, ctl_off, ctl_sz, label)
+    code = span(d, code_off, code_sz, label)
+    if not nvn2_ctl(ctl): red(f'{label}: CGSB control section is not NVN2')
+    st = nvn2_stage(ctl, code)
+    if not st: red(f'{label}: CGSB shader stage unknown')
+    if why := check(label, st, ctl, code): red(f'{label}: {why}')
+    return [(label, st, ctl, code)]
+
+def cgsb_scan(d, label):
+    """Embedded CGSB NVN2 shaders in a code module (ELDEN RING Tarnished Edition: two fallback shaders near the end of main)."""
+    out, pos = [], 0
+    sig = b'CGSB\x33\x22\x11\x00'
+    while (p := d.find(sig, pos)) >= 0:
+        pos = p + 4
+        if p + 0x68 > len(d): break
+        nvn_off = struct.unpack_from('<Q', d, p + 0x10)[0]
+        if nvn_off != 0x18 or d[p + nvn_off:p + nvn_off + 4] != b'NVN ': continue
+        code_off, code_sz, ctl_off, ctl_sz = struct.unpack_from('<4Q', d, p + nvn_off + 0x10)
+        end = max(code_off + code_sz, ctl_off + ctl_sz)
+        if end <= len(d) - p:
+            out += cgsb_shader(d[p:p + end], f'{label}#CGSB@{p:#x}')
+    return out
+
+def dcx_bnd4_shaders(d, label, out):
+    """FromSoftware's Switch 2 shader bundles (.shaderbnd.dcx and .shaderbdlebnd.dcx): DCX (DFLT or KRAK) wrapping a BND4 of CGSB NVN2 shaders or nested BND4 (.shaderbdle) archives."""
+    d = undcx(d, label)
+    if d[:4] != BND4: return
+    for nm, b in bnd4_members(d, label):
+        if b[:4] == BND4:
+            for snm, sb in bnd4_members(b, f'{label}/{nm}'):
+                if sb[:4] == CGSB: out += cgsb_shader(sb, f'{label}/{nm}/{snm}')
+                elif sb[:4] == GLSLC_MAGIC: out += glslc_shaders(sb, f'{label}/{nm}/{snm}')
+        elif b[:4] == CGSB:
+            out += cgsb_shader(b, f'{label}/{nm}')
+        elif b[:4] == GLSLC_MAGIC:
+            out += glslc_shaders(b, f'{label}/{nm}')
 
 def bnd3_members(d, label):
     """FromSoftware's BND3 archive: 'BND3', 8 bytes of version, u8 format, u8 big-endian, u8 bit-big-endian, u8 0, i32 count, i32 header end, 8 bytes 0, then count 28-byte entries {u8 flags, 3 bytes 0,
@@ -6472,6 +6539,10 @@ def scan_file_in(args):
         with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
             found = noire_wad_shaders(d, '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
+    if head[:4] == DCX:   # FromSoftware DCX: only .shaderbnd.dcx / .shaderbdlebnd.dcx carry shaders; skip compressed asset/map .dcx files without reading them
+        if rel.lower().endswith(('.shaderbnd.dcx', '.shaderbdlebnd.dcx')):
+            with open(path, 'rb') as f: dcx_bnd4_shaders(f.read(), '/' + rel, found)
+        return rel, uniq_keys(found), var_pairs(found), trees
     if head[:4] == BND2:   # a Criterion Bundle 2 (Need for Speed: Hot Pursuit Remastered's SHADERS.BNDL, Burnout Paradise Remastered's bundles): GLSLC outputs in its zlib resources (bnd2_shaders)
         found += bnd2_shaders(open(path, 'rb').read(), '/' + rel)
         return rel, uniq_keys(found), var_pairs(found), trees
@@ -6906,6 +6977,7 @@ def main():
         if b'spel2:/Data/ShadersNX/' in img:
             found += spelunky_shaders(img, 'main' + ('@' + tag if tag else ''))
         if RGXD in img: found += rgxd_shaders(img, 'main' + ('@' + tag if tag else ''))   # RAGE's built-in effects (Red Dead Redemption: 20 in main's data, 168 shaders that shaders.rpf lacks)
+        if CGSB in img: found += cgsb_scan(img, 'main' + ('@' + tag if tag else ''))   # FromSoftware Switch 2 embedded CGSB shaders in main
         found += raw_shaders(img, 'main' + ('@' + tag if tag else ''), {c[:struct.unpack_from('<I', c, 0x20)[0]] for _, _, c, _ in found})   # compared at their own length, as raw_shaders reads them
         # NROs the game decodes at run time (Mario Tennis Fever: main is a boot stub, and the real code's data holds 11 shaders the game draws its UI and sky with): scanned like main, as no RomFS file holds them
         if not i:

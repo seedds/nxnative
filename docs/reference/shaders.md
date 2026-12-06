@@ -576,6 +576,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Note:** SDK 4's GLSLC needs its section headers read ([GLSLC outputs read through their section headers](#glslc-outputs-read-through-their-section-headers)).
 - **Found on:** [DARK SOULS: REMASTERED](../../dm/games/01004AB00A260000/README.md).
 
+### CGSB NVN2 shaders in FromSoftware's BND4 and DCX archives
+
+- **How it is stored:** loose `.shaderbnd.dcx` and `.shaderbdlebnd.dcx` archives under `/shader/` (12 files, 103 MB compressed) plus two embedded `CGSB` shaders in `main`. Each DCX container uses either `DFLT` (zlib) or `KRAK` (Oodle Kraken) and unpacks to a `BND4` archive (formats `0x54` and `0x74`, `0x24`-byte entries, UTF-16LE or Shift-JIS names) containing either `CGSB` shader entries directly or nested `BND4` (`.shaderbdle`) archives. Each `CGSB` blob (`CGSB`, BOM `0x00112233`, `"NVN "` block at `+0x18`, `<4Q` at `+0x28`) gives `(code_off, code_sz, ctl_off, ctl_sz)` for an NVN2 shader.
+- **Reader:** `undcx` (`DFLT` + `KRAK` via `DM_OODLE_SERVE`), `bnd4_members`, `cgsb_shader`, `cgsb_scan` and `dcx_bnd4_shaders` in `dm/gfx/tools/shader_split.py`; non-shader `.dcx` assets are skipped from their header without decoding. `profile_guess.py` (`decoder_archives` `oodle_dcx`) detects `KRAK` `.shaderbnd.dcx` / `.shaderbdlebnd.dcx` so the build enables the Oodle host server automatically.
+- **Check:** `dm/tools/tests/test_shader_readers.py` (`FromSoftwareCgsbReaders`), `dm/tools/tests/test_profile_guess.py` (`dcx-oodle`, `dcx-dflt`, `dcx-nonshader`).
+- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (21,260 distinct shaders: 21,211 from 52,174 CGSB records in `/shader/*.dcx` + 49 from `main`).
+
 ### MSHD in MercurySteam's bshdat files
 
 - **How it is stored:** `system/shd/*.bshdat`, the only place the game's shaders live (nothing in `main` or the `.pkg` packs). Each stage is a control section, whose length is at control +0x20, sometimes followed by a small compiler-option table (`fastmath true`), then the code area at the next code header. Every file holds vertex / pixel stages in alternating order (1, 2 or 4 programs) and is paired two by two.
@@ -1693,6 +1700,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `DMSH_C0_SSBO_TS` and `DMSH_C0_SSBO_MS` in `dmsh_abi.h` are 0x670 and 0x770. The tables no longer lie over the graphics stages' single words at 0x610 to 0x647, so the host writes the largest point size for every graphics stage again.
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md#sky-panels), [issue #1186](https://github.com/seedds/nxnative/issues/1186).
 - **Check:** `python3 -m unittest dm/tools/tests/test_dmsh_abi.py`.
+
+### Domain shader storage buffer table (`DMSH_C0_SSBO_DS`)
+
+- **Symptom:** `[RED] shader …_b reflection conversion failed: B binding tep_s0 has no resolved slot number`, followed by `shader … (domain) failed to load`, skipped `primitive type 14` (patches) draws, and vertex/fragment varying mismatches when a tessellation draw falls back without its domain shader.
+- **Cause:** `dmsh_abi.h` and `dmsh_reflect.py` omitted the domain (`ds`, tessellation evaluation) stage's `c0` storage buffer table base, so reflection left `reg = None` on `tep_s*` bindings. In the host (`nvn_mtl.m`), `c0_ssbo_base(4)` returned `DMSH_C0_SSBO_MS` (`0x770`) for stage 4 regardless of whether the shader was a mesh shader or a domain shader.
+- **Fix:** measured on ELDEN RING Tarnished Edition's NVN2 domain shaders (`ccc809482b48948d`: `c0` `0x310..0x340`), `DMSH_C0_SSBO_DS` is `0x310` (sharing offset `0x310` with compute's separate pipeline table). Added `DMSH_C0_SSBO_DS` to `dmsh_abi.h`, `'ds'` to `SSBO` in `dmsh_reflect.py`, and split `c0_ssbo_base(stage, mesh_kind)` in `nvn_mtl.m` so stage 4 uses `DMSH_C0_SSBO_MS` for mesh shaders (`mesh_kind == 2`) and `DMSH_C0_SSBO_DS` for domain shaders (and stage 3 uses `DMSH_C0_SSBO_TS` only for task shaders, keeping the unmeasured hull base `-1`).
+- **Check:** `python3 -m unittest dm/tools/tests/test_dmsh_abi.py`.
+- **Found on:** [ELDEN RING Tarnished Edition](../../dm/games/0400F5802371E000/README.md#found-on-this-game) (33 domain shaders with `tep_s*` bindings).
 
 ### Stage memory byte stores through a compare-and-swap loop
 

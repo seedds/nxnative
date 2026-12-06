@@ -24,8 +24,9 @@
 #define DMSH_C0_ROW 0x10                 // bytes of one table entry
 #define DMSH_C0_SSBO_SLOTS 16            // storage buffer slots of a stage's table
 #define DMSH_C0_SSBO_VS 0x110            // vertex stage storage buffer table: slot r at 0x110 + 0x10 r
-#define DMSH_C0_SSBO_CS 0x310            // compute stage storage buffer table
-#define DMSH_C0_SSBO_GS 0x410            // geometry stage storage buffer table (NieR:Automata); the hull and domain stages' bases were never seen
+#define DMSH_C0_SSBO_DS 0x310            // domain (tessellation evaluation) stage storage buffer table (ELDEN RING Tarnished Edition: c0 0x310..0x340); the hull stage's base was never seen
+#define DMSH_C0_SSBO_CS 0x310            // compute stage storage buffer table (separate compute pipeline; shares offset 0x310 with domain)
+#define DMSH_C0_SSBO_GS 0x410            // geometry stage storage buffer table (NieR:Automata)
 #define DMSH_C0_SSBO_PS 0x510            // pixel stage storage buffer table
 #define DMSH_C0_SSBO_TS 0x670            // NVN2 task stage storage buffer table: Mario Kart World's task shaders read c0 0x670 and 0x680, and the game binds their buffers at slots 0 and 1
 #define DMSH_C0_SSBO_MS 0x770            // NVN2 mesh stage storage buffer table: its mesh shaders read c0 0x770, 0x780, 0x790 and 0x7b0, and it binds slots from 0

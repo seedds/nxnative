@@ -37,3 +37,7 @@ shader_groups	/Data/=data
 shader_note	DREDGE shaders
 # Unity sets the NVN near plane to 0. The offline pipeline bases use the same depth mode.
 depth_mode	zero
+
+# ---- Frame rate ----
+# The Unity internal-call matcher supplies targetFrameRate and vSyncCount to the host.
+fps_target	60

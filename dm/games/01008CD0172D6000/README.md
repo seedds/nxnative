@@ -10,10 +10,17 @@ The shaderless startup check saw regions extend to alias +4.03 GiB. Loading the 
 
 The [profile](game.tsv) caps the SDK allocator's reservation at 1 GiB through the existing SDK-symbol hook, preserving the game's 3.21 GiB application pool. This works around the single-reservation limit on unentitled iOS builds and leaves more alias space for Unity's scene allocations. The cap is game-specific because the default allowance cannot infer how much address space Unity will reserve later. With the cap and the compact layout on the Mac, the same opening reached the mayor's dialogue. The final region table reached alias +4.24 GiB and showed 2.02 GiB committed.
 
-## Graphics and frame rate
+## Graphics
 
 - All 7,853 Mac shader libraries built (3,896 vertex, 3,900 pixel, 56 compute and one geometry). The binding census found no unresolved bindings or driver-bank reads the host could not fill. Unity sets the NVN near plane to zero, which also sets the depth mode for offline pipeline bases. Pipeline prebuild made 3,876 bases with zero failures and left 13 pairs to their draws.
-- On an Apple M6 with macOS 27.2.1 and Xcode 27.2, the uncapped Mac run presented at 30.0 FPS in the title menu and at the opening dock. At 1920 × 1080 game output, median presented frame time was 33.33 ms in both samples (16.3 seconds at the title and 14.6 seconds at the dock, zero dropped presents). The capped compact-layout run also presented at 30.0 FPS at the dock (100 frames, median 33.33 ms, zero dropped presents). The game requests present interval 2 at 60 Hz.
+
+## Frame rate
+
+DREDGE requests two refreshes per frame at stock settings. The profile selects 60 FPS through the shared Unity frame-rate discovery. The rewriter found `Application.targetFrameRate` and `QualitySettings.vSyncCount` through the internal-call table at different addresses in the base NSP and update 1.5.3. In the update the host set the quality level's count from 2 to 1 and paced NVN presentation at 60 FPS. The launcher still offers 30 FPS, and `DM_FPS_TARGET=0` restores the game's own settings. [Unity's frame-rate settings](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)
+
+On Apple M6, macOS 27.2.1, at 1920 × 1080 game output, update 1.5.3 went from 30.0 to 60.0 displayed FPS at the title and from 29.7 to 59.7 at the Greater Marrow dock. Median display interval fell from 33.33 ms to 16.67 ms in both scenes. At the dock, Unity's game clock advanced 8.08 seconds in 8.08 wall seconds at stock settings and 8.07 seconds in 8.08 wall seconds at 60 FPS. Both runs reached the opening dock with zero red lines.
+
+The 60 FPS development host also reached the dock with the compact iPhone layout simulated on the Mac. The final region table reached alias +4.19 GiB with the 1 GiB allocator cap. The covered window produced 480 game presents in eight seconds using the host clock.
 
 ## Mac testing
 

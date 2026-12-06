@@ -44,10 +44,36 @@ def important_bytes(path):
     finally: cf.CFRelease(url)
 
 
-def free_bytes(path):
-    """The bytes a build may write on the volume of path, which need not exist yet (its nearest existing parent is asked)"""
+def _existing_parent(path):
     p = Path(path)
     while not p.exists() and p != p.parent: p = p.parent
+    return p
+
+
+class Statfs64(ctypes.Structure):   # Darwin's statfs64 layout from sys/mount.h, including the fields after f_fstypename
+    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32), ('counts', ctypes.c_uint64 * 5), ('f_fsid', ctypes.c_int32 * 2),
+                ('f_owner', ctypes.c_uint32), ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32), ('f_fssubtype', ctypes.c_uint32),
+                ('f_fstypename', ctypes.c_char * 16), ('f_mntonname', ctypes.c_char * 1024), ('f_mntfromname', ctypes.c_char * 1024), ('reserved', ctypes.c_uint32 * 8)]
+
+
+def statfs_type(path):
+    """The file system type name of an existing path via Darwin's statfs64 (e.g. b'apfs', b'exfat', b'msdos'); b'' off macOS, on missing paths, or on error."""
+    if sys.platform != 'darwin': return b''
+    fs = Statfs64()
+    try:
+        if ctypes.CDLL(None).statfs64(os.fsencode(path), ctypes.byref(fs)) == 0: return fs.f_fstypename
+    except (AttributeError, OSError): pass
+    return b''
+
+
+def fs_type(path):
+    """The file system type name of the volume holding path, which need not exist yet (its nearest existing parent is asked): 'apfs', 'exfat', 'msdos', ...; '' when unknown."""
+    return statfs_type(_existing_parent(path)).decode('ascii', 'ignore')
+
+
+def free_bytes(path):
+    """The bytes a build may write on the volume of path, which need not exist yet (its nearest existing parent is asked)"""
+    p = _existing_parent(path)
     raw = shutil.disk_usage(p).free
     important = important_bytes(p)
     return raw if important is None else max(raw, important)

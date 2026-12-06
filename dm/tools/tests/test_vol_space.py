@@ -44,6 +44,21 @@ class FreeBytes(unittest.TestCase):
         self.assertIsNone(vol_space.important_bytes(self.tmp / 'missing'))
         self.assertGreaterEqual(vol_space.free_bytes(self.tmp), shutil.disk_usage(self.tmp).free - (1 << 30))   # the volume may change between the two reads
 
+    def test_fs_type_walks_to_existing_parent_and_handles_non_darwin(self):
+        asked = []
+        with mock.patch.object(vol_space, 'statfs_type', side_effect=lambda p: asked.append(p) or b'exfat'):
+            self.assertEqual(vol_space.fs_type(self.tmp / 'a/b/c'), 'exfat')
+        self.assertEqual(asked, [self.tmp])
+        with mock.patch.object(vol_space.sys, 'platform', 'linux'):
+            self.assertEqual(vol_space.statfs_type(self.tmp), b'')
+            self.assertEqual(vol_space.fs_type(self.tmp), '')
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'statfs64 is a macOS call')
+    def test_macos_reports_fs_type(self):
+        self.assertEqual(vol_space.statfs_type(self.tmp / 'missing'), b'')
+        self.assertTrue(vol_space.statfs_type(self.tmp))
+        self.assertEqual(vol_space.fs_type(self.tmp / 'missing/nested'), vol_space.statfs_type(self.tmp).decode('ascii'))
+
 
 if __name__ == '__main__':
     unittest.main()

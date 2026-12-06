@@ -308,8 +308,12 @@ class ProjectionFields(Arm64ScreenShape):
         self.u.mem_write(proj + 0xa0, struct.pack('<5f', fovy, math.sin(h), math.cos(h), math.tan(h), aspect))
         return struct.unpack('<5f', self.u.mem_read(proj + 0xa0, 20))
 
-    def update(self, key, *, oh=1200, tol=0.01, sp=None):
-        proj = self.frame + 0x200
+    def reset(self):
+        # the slot cursor and the per-view slots (+0x2fc, +0x400..+0x7ff)
+        self.u.mem_write(self.state + 0x2fc, b'\0' * (0x800 - 0x2fc))
+
+    def update(self, key, *, oh=1200, tol=0.01, sp=None, proj=None):
+        proj = self.frame + 0x200 if proj is None else proj
         r = 1920.0 / oh if oh else 0.0
         k = (16.0 / 9.0) / r if oh else 0.0
         self.u.mem_write(self.state + 0x48, struct.pack('<I', oh))
@@ -341,15 +345,15 @@ class ProjectionFields(Arm64ScreenShape):
                 exp = (2 * exp_h, math.sin(exp_h), math.cos(exp_h), exp_tan, r)
                 for key in ('perspective proj', 'camera update', 'device proj'):
                     with self.subTest(oh=oh, deg=deg, key=key):
-                        self.u.mem_write(self.state + 0x2fc, b'\0' * 0x104)
+                        self.reset()
                         self.set_fovy(proj, fovy, 16.0 / 9.0)
                         stored = self.update(key, oh=oh)
                         for got, want in zip(stored, exp):
                             self.assertAlmostEqual(got, want, places=5)
                         # Horizontal half-tangent tan(fovy'/2) * r matches the original 16:9 framing.
                         self.assertAlmostEqual(math.tan(stored[0] / 2) * stored[4], math.tan(fovy / 2) * (16.0 / 9.0), places=5)
-                        # A later update on the same projection leaves all fields intact without using the stack.
-                        self.assertEqual(self.update(key, oh=oh, sp=0), stored)
+                        # A later update on the same projection leaves all fields intact.
+                        self.assertEqual(self.update(key, oh=oh), stored)
 
     def test_copied_widened_fovy_does_not_double_widen(self):
         proj = self.frame + 0x200
@@ -361,6 +365,50 @@ class ProjectionFields(Arm64ScreenShape):
         self.assertEqual(second[0], widened[0])
         self.assertAlmostEqual(second[3], widened[3], places=5)
         self.assertAlmostEqual(second[4], 1920.0 / 1440, places=6)
+
+    def test_angle_set_again_at_the_screen_ratio_is_widened(self):
+        # sead's setFovy writes the angle, not the aspect: after the first update the view is at r, and a new angle the game sets
+        # (a camera zoom) must be widened too, not drawn as the game's 16:9 angle at r
+        proj = self.frame + 0x200
+        k = (16.0 / 9.0) / 1.6
+        self.reset()
+        self.set_fovy(proj, math.radians(50.0), 16.0 / 9.0)
+        self.update('camera update')
+        for deg in (48.0, 46.0, 50.0, 30.0):
+            with self.subTest(deg=deg):
+                self.set_fovy(proj, math.radians(deg), 1.6)
+                stored = self.update('perspective proj')
+                self.assertAlmostEqual(stored[3], math.tan(math.radians(deg) / 2) * k, places=6)
+                self.assertAlmostEqual(stored[4], 1.6, places=6)
+                # and stays so on the next update
+                self.assertEqual(self.update('perspective proj'), stored)
+
+    def test_widened_view_stays_widened_while_other_views_update(self):
+        # many other views updating new angles must not make a widened view's angle look new: the game resets its aspect to 16:9
+        # and keeps the widened angle, which is not widened again
+        first, k = self.frame + 0x200, (16.0 / 9.0) / 1.6
+        self.reset()
+        self.set_fovy(first, math.radians(50.0), 16.0 / 9.0)
+        widened = self.update('camera update', proj=first)
+        for i in range(200):
+            other = self.frame + 0x400 + (i % 8) * 0xc0
+            self.set_fovy(other, math.radians(30.0 + i * 0.1), 16.0 / 9.0)
+            self.update('device proj', proj=other)
+        self.u.mem_write(first + 0xb0, struct.pack('<f', 16.0 / 9.0))
+        again = self.update('perspective proj', proj=first)
+        self.assertEqual(again[:4], widened[:4])
+        self.assertAlmostEqual(math.tan(again[0] / 2), math.tan(math.radians(25.0)) * k, places=6)
+
+    def test_copy_of_a_widened_view_at_the_screen_ratio_is_left_alone(self):
+        first, copy = self.frame + 0x200, self.frame + 0x400
+        self.reset()
+        self.set_fovy(first, math.radians(50.0), 16.0 / 9.0)
+        widened = self.update('camera update', proj=first)
+        self.u.mem_write(copy + 0xa0, struct.pack('<5f', *widened))
+        self.assertEqual(self.update('device proj', proj=copy), widened)
+        # a view of the screen's own shape the helper never widened is left alone too
+        own = self.set_fovy(copy, 0.9, 1.6)
+        self.assertEqual(self.update('device proj', proj=copy), own)
 
     def test_fov_off_sets_aspect_only_hor_minus(self):
         proj = self.frame + 0x200
@@ -385,7 +433,7 @@ class ProjectionFields(Arm64ScreenShape):
         proj = self.frame + 0x200
         for key, base_reg in (('perspective proj', 'X0'), ('camera update', 'X2'), ('device proj', 'X0')):
             with self.subTest(key=key):
-                self.u.mem_write(self.state + 0x2fc, b'\0' * 0x104)
+                self.reset()
                 self.set_fovy(proj, 0.8, 16.0 / 9.0)
                 gprs = [f'X{i}' for i in range(31) if i not in (16, 17) and f'X{i}' != base_reg]
                 sentinels = {r: 0x1122334455660000 + i for i, r in enumerate(gprs)}

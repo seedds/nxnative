@@ -237,30 +237,37 @@ def screen_shape(ctx):
     fs_put(vo_site, [B(vo_site, start)], 'Layout view ortho height scaled by (16/9) / aspect when screen aspect is active')
 
     # The 3D projections (sead::PerspectiveProjection: fovy +0xa0, sin/cos/tan of fovy/2 at +0xa4..+0xac, aspect +0xb0).
-    # On a taller screen, a ~16:9 projection (|aspect - 16/9| <= 0.01) updates the object itself before the matrix is built so
-    # every reader — including camera update (+0x33ab44/+0x33ab64) and scene view culling and sun-shadow fitting (main+0x235be0,
-    # tanf at main+0x237468) — sees the view that is drawn (issue #3202).
+    # On a taller screen, a ~16:9 projection (|aspect - 16/9| <= 0.01), or one at the screen's ratio that the helper widened before, updates
+    # the object itself before the matrix is built so every reader — including camera update (+0x33ab44/+0x33ab64) and scene view
+    # culling and sun-shadow fitting (main+0x235be0, tanf at main+0x237468) — sees the view that is drawn (issue #3202).
     # - Always writes aspect = r (state +0x58) into +0xb0.
     # - When Vert+ is active (state +0x60 tol > 0; DM_SCREEN_FOV=off sets -1.0 for Hor-), updates +0xac = tan * k (state +0x5c),
     #   +0xa8 = 1 / sqrt(1 + tan'^2), +0xa4 = tan' * cos', and +0xa0 = 2 * atan(tan') (Cephes single-precision range reduction +
     #   degree-7 odd minimax polynomial, < 1e-7 rad error).
-    # - Guards against double-widening via a 64-entry ring of widened fovy bit patterns in the state page (+0x2fc cursor,
-    #   +0x300..+0x3fc seen[64]), matching Breath of the Wild's guard, if a widened fovy is ever copied into another 16:9 projection.
-    # Fast path (16:9 or non-16:9 projection, including NaN) uses only x16/x17/s0-s2/nzcv with no stack traffic; slow path saves
-    # x8..x12 and x30 around the shared leaf helper (s0..s5, x16, x17, nzcv are free at all three sites).
+    # - Whether a view is widened already is kept per view: state +0x400..+0x7ff holds 64 slots of {view, fovy, tan} as the helper
+    #   last left them (+0x2fc the next slot to claim). A view whose fovy or tan equals a slot's is widened already (its own last
+    #   update, or a widened view copied into it); any other angle the game set (sead's setFovy writes fovy/sin/cos/tan, not the
+    #   aspect) is widened, also when the view's aspect is r from an earlier update. A view at r without a slot is left alone.
+    #   The earlier guard keyed on aspect != 16:9 and a 64-entry ring of fovy values shared by all views: an angle set again
+    #   after the aspect had become r was drawn unwidened (11% narrower at 16:10), and a widened angle evicted from the ring by
+    #   other views' updates was widened twice, so the 3D view jumped between the two at random.
+    # Fast path (shape off, or a projection of another shape, including NaN) uses only x16/x17/s0-s2/nzcv with no stack traffic;
+    # slow path saves x8..x12 and x30 around the shared leaf helper (s0..s5, x16, x17, nzcv are free at all three sites).
     proj_apply = here()
-    for w in (
-            0xbd405a00, 0xbd00b100, 0xbd406200, 0x1e202008, 0x54000a2d, 0xbd40ad00, 0x1e202008, 0x540009cd,
-            0xb940a109, 0x910c020a, 0x5280080b, 0xb840454c, 0x6b09019f, 0x54000900, 0x7100056b, 0x54ffff81,
-            0xbd405e01, 0x1e210800, 0xbd00ad00, 0x1e2e1001, 0x1f000402, 0x1e21c042, 0x1e221821, 0x1e210802,
-            0x2d148502, 0x52904f51, 0x72a80351, 0x1e270221, 0x1e212000, 0x5400010c, 0x528279b1, 0x72a7da91,
-            0x1e270221, 0x1e212000, 0x5400012c, 0x1e2703e2, 0x1400000e, 0x5281fb71, 0x72a7f931, 0x1e270222,
-            0x1e3e1001, 0x1e201820, 0x14000008, 0x5281fb71, 0x72a7e931, 0x1e270222, 0x1e2e1003, 0x1e233801,
-            0x1e232803, 0x1e231820, 0x1e200801, 0x529e1a31, 0x72a7b491, 0x1e270223, 0x528370b1, 0x72b7c1d1,
-            0x1e270224, 0x1f011063, 0x52924bf1, 0x72a7c991, 0x1e270224, 0x1f011063, 0x52954551, 0x72b7d551,
-            0x1e270224, 0x1f011063, 0x1e210863, 0x1f000063, 0x1e232842, 0x1e222842, 0xbd00a102, 0x1e260049,
-            0x910c020a, 0x5280080b, 0xb840454c, 0x6b09019f, 0x54000120, 0x7100056b, 0x54ffff81, 0xb942fe0b,
-            0x1200156c, 0x1100056b, 0xb902fe0b, 0x910c020a, 0xb82c5949, 0xd65f03c0):
+    for w in (   # proj_apply.s, assembled with clang
+            0xbd40b105, 0xbd405a00, 0xbd00b100, 0xbd406200, 0x1e202008, 0x54000bcd, 0xbd40a103, 0xbd40ad04,
+            0x1e202088, 0x54000b4d, 0x9110020b, 0x9120020c, 0xaa1f03ea, 0xf9400169, 0xeb08013f, 0x54000200,
+            0x9100416b, 0xeb0c017f, 0x54ffff61, 0xbd405a01, 0x1e2120a0, 0x540009c0, 0xb942fe09, 0x11000531,
+            0xb902fe11, 0x12001529, 0x9110020a, 0x8b09114a, 0xf9000148, 0xf900055f, 0x14000002, 0xaa0b03ea,
+            0x9110020b, 0x2d410961, 0x1e232020, 0x540007e0, 0x1e242040, 0x540007a0, 0x9100416b, 0xeb0c017f,
+            0x54ffff21, 0xbd405e01, 0x1e210880, 0xbd00ad00, 0x1e2e1001, 0x1f000402, 0x1e21c042, 0x1e221821,
+            0x1e210802, 0x2d148502, 0x52904f51, 0x72a80351, 0x1e270221, 0x1e212000, 0x5400010c, 0x528279b1,
+            0x72a7da91, 0x1e270221, 0x1e212000, 0x5400012c, 0x1e2703e2, 0x1400000e, 0x5281fb71, 0x72a7f931,
+            0x1e270222, 0x1e3e1001, 0x1e201820, 0x14000008, 0x5281fb71, 0x72a7e931, 0x1e270222, 0x1e2e1003,
+            0x1e233801, 0x1e232803, 0x1e231820, 0x1e200801, 0x529e1a31, 0x72a7b491, 0x1e270223, 0x528370b1,
+            0x72b7c1d1, 0x1e270224, 0x1f011063, 0x52924bf1, 0x72a7c991, 0x1e270224, 0x1f011063, 0x52954551,
+            0x72b7d551, 0x1e270224, 0x1f011063, 0x1e210863, 0x1f000063, 0x1e232842, 0x1e222842, 0xbd00a102,
+            0xbd40a103, 0xbd40ad04, 0x2d011143, 0xd65f03c0):
         emit(w)
     for key, off, orig_hex, base, what in (
             ('perspective proj', 0x000, '0084552d', 0, 'sead::PerspectiveProjection::doUpdateMatrixImpl_ (ldp s0, s1, [x0, #0xac])'),
@@ -270,8 +277,9 @@ def screen_shape(ctx):
         fs_site(site, orig_hex)
         start = here()
         emit(ADRP(16, here(), FS_STATE_OFF))
-        for w in (0xb9404a11, 0x34000271,                  # ldr w17, [x16, #0x48]; cbz w17, orig
+        for w in (0xb9404a11, 0x340002d1,                  # ldr w17, [x16, #0x48]; cbz w17, orig
                   0xbd40b000 | (base << 5),                # ldr s0, [P, #0xb0]
+                  0xbd405a01, 0x1e212000, 0x54000140,      # ldr s1, [x16, #0x58]; fcmp s0, s1; b.eq helper (the screen's ratio: a view widened before whose angle the game may have set again)
                   0x5291c731, 0x72a7fc71, 0x1e270221,      # s1 = 16/9
                   0x7ea1d401,                              # fabd s1, s0, s1
                   0x529ae151, 0x72a78471, 0x1e270222,      # s2 = 0.01

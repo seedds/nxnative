@@ -34,6 +34,7 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_audio_spsc
 	$(B)/t_audio_stats
 	$(B)/t_fpslock
+	$(B)/t_battery
 	$(B)/t_uecvar
 	$(B)/t_ue_heap_span
 	$(B)/t_audren_work
@@ -279,6 +280,9 @@ $(B)/t_dualsense_mic: t_dualsense_mic.c ../dualsense_mic_mac.c ../dualsense_mic.
 dualsense-mic: $(B)/t_dualsense_mic
 	$(B)/t_dualsense_mic
 run: dualsense-mic
+run: $(B)/t_battery
+$(B)/t_battery: t_battery.c ../battery_fit.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. -o $@ t_battery.c
 run: $(B)/t_fpslock
 $(B)/t_fpslock: t_fpslock.c ../hle_fpslock.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wno-unused-function $(GINC) -o $@ t_fpslock.c

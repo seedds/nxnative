@@ -1,9 +1,9 @@
-"""The space on a path's volume that a write the user started can use, for the checks that stop a build before it writes (the NSP script, pack_app.py, pso_offline.py).
+"""Available disk space for the NSP script, app packer and offline shader prebuild.
 
-statvfs (shutil.disk_usage) counts only unallocated blocks. On APFS, space held by purgeable data (local Time Machine snapshots, caches the system deletes on demand)
-is not in it, and macOS frees that space while the build writes: Finder showed 68 GB available where statvfs showed 18.8 GB, and a build wrote 92 GB there. macOS
-reports that figure as kCFURLVolumeAvailableCapacityForImportantUsageKey, the capacity for writes a user asked for. free_bytes takes it, never less than statvfs's
-figure, so no check becomes stricter. Housekeeping nobody asked for (tree_tar.pack_quiet) and a failure's diagnosis (what was really left) keep statvfs."""
+On macOS, CoreFoundation's normal volume capacity avoids the 32-bit statvfs
+block counter used by older Python builds on SMB. The capacity for important
+usage also includes purgeable APFS data, such as local Time Machine snapshots.
+Housekeeping and failure diagnostics only ask for unallocated space."""
 import ctypes, functools, os, shutil, sys
 from pathlib import Path
 
@@ -12,7 +12,7 @@ K_CF_NUMBER_SINT64 = 4   # kCFNumberSInt64Type
 
 
 @functools.cache
-def _cf():   # CoreFoundation and the key, loaded once; None off macOS or when it cannot be loaded
+def _cf():
     if sys.platform != 'darwin': return None
     try:
         cf = ctypes.CDLL(CF_PATH)
@@ -24,15 +24,15 @@ def _cf():   # CoreFoundation and the key, loaded once; None off macOS or when i
         cf.CFNumberGetValue.argtypes = (ctypes.c_void_p, ctypes.c_long, ctypes.c_void_p)
         cf.CFRelease.restype = None
         cf.CFRelease.argtypes = (ctypes.c_void_p,)
-        return cf, ctypes.c_void_p.in_dll(cf, 'kCFURLVolumeAvailableCapacityForImportantUsageKey')
+        return cf
     except (AttributeError, OSError, ValueError): return None
 
 
-def important_bytes(path):
-    """macOS's capacity for important usage on the volume of path (an existing path), in bytes; None where macOS does not give one (another system, a volume without it)"""
-    lib = _cf()
-    if not lib: return None
-    cf, key = lib
+def _capacity(path, key_name):
+    cf = _cf()
+    if cf is None: return None
+    try: key = ctypes.c_void_p.in_dll(cf, key_name)
+    except ValueError: return None
     b = os.fsencode(Path(path).resolve())
     url = cf.CFURLCreateFromFileSystemRepresentation(None, b, len(b), os.path.isdir(path))
     if not url: return None
@@ -44,10 +44,21 @@ def important_bytes(path):
     finally: cf.CFRelease(url)
 
 
+def important_bytes(path):
+    """macOS's capacity for important usage on the volume of an existing path, if available."""
+    return _capacity(path, 'kCFURLVolumeAvailableCapacityForImportantUsageKey')
+
+
+def raw_free_bytes(path):
+    """Unallocated bytes on the volume of an existing path."""
+    capacity = _capacity(path, 'kCFURLVolumeAvailableCapacityKey')
+    return shutil.disk_usage(path).free if capacity is None else capacity
+
+
 def free_bytes(path):
     """The bytes a build may write on the volume of path, which need not exist yet (its nearest existing parent is asked)"""
     p = Path(path)
     while not p.exists() and p != p.parent: p = p.parent
-    raw = shutil.disk_usage(p).free
+    raw = raw_free_bytes(p)
     important = important_bytes(p)
     return raw if important is None else max(raw, important)

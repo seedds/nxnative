@@ -60,7 +60,19 @@ static void test_freed_small_blocks(void) {
     assert_filled(tiny, 8, 0x6d);
     // The per-thread ring holds a bounded number of blocks: the oldest is really freed
     for (unsigned i = 0; i < more; i++) m_Free(NULL, m_Malloc(NULL, 128, 0));
-    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING);
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING + TINY_FREED_RING);
+    // Tiny blocks (<= 64 B) use a dedicated ring so larger small-block frees do not evict them prematurely
+    uint8_t *tiny_pinned = m_Malloc(NULL, 16, 0);
+    memset(tiny_pinned, 0x4d, 16);
+    m_Free(NULL, tiny_pinned);
+    for (unsigned i = 0; i < more; i++) {
+        uint8_t *tmp = m_Malloc(NULL, 128, 0);
+        memset(tmp, 0x11, 128);
+        m_Free(NULL, tmp);
+    }
+    assert_filled(tiny_pinned, 16, 0x4d);
+    for (unsigned i = 0; i < TINY_FREED_RING * 2; i++) m_Free(NULL, m_Malloc(NULL, 16, 0));
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING + TINY_FREED_RING);
     // A block over the limit is not kept
     size_t before = blocks_in_zone();
     m_Free(NULL, m_Malloc(NULL, limit + 4096, 0));
@@ -73,7 +85,7 @@ static void test_freed_small_blocks(void) {
     for (uintptr_t i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, free_small_blocks, (void *)i));
     for (unsigned i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
     assert_filled(pinned, kept, 0x9b);
-    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING);
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING + TINY_FREED_RING);
     // Trim drains the calling thread's ring back to the zone
     m_Trim(NULL);
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);

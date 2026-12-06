@@ -55,8 +55,9 @@ class LauncherStorageTests(unittest.TestCase):
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             compile_result = subprocess.run(['xcrun', '-sdk', 'macosx', 'swiftc', '-swift-version', '5', '-parse-as-library', '-module-cache-path', str(tmp / 'module-cache'),
                             '-o', str(exe), *map(str, pack_app.swift_sources()),
-                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(users),
-                            '-framework', 'Foundation', '-framework', 'Network'],
+                            str(Path(__file__).with_name('launcher_layout_check.swift')), str(Path(__file__).with_name('launcher_pad_check.swift')),
+                            str(Path(__file__).with_name('launcher_storage_check.swift')), str(sync), str(sync_apple), str(lan), str(users),
+                            '-framework', 'Foundation', '-framework', 'AppKit', '-framework', 'GameController', '-framework', 'Network'],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
             r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json')], capture_output=True, text=True, timeout=60)

@@ -4,10 +4,11 @@
 // (docs/frontends.md, Saved choices). Basic settings (level basic), Cloud saves and Prewarm sit on the main page under a Switch-style game header, and infrequent settings sit in a secondary
 // Advanced settings navigation page. Play puts the settings into this process's environment, which the host inherits; closing the window or ⌘Q ends the app without the game. "Show this window
 // at launch" off: no window unless Option is held at launch, and LauncherModel applies the saved choices and launcher.json defaults without saving. The window never takes focus by itself:
-// an app opened in the background (open -g) keeps its window behind until the player switches to it.
+// an app opened in the background (open -g) keeps its window behind until the player switches to it. A controller's A is Play, and its B returns from Advanced settings or quits on the main page (LauncherPad).
 import AppKit
 import AVFAudio
 import CoreAudio
+import GameController
 import QuartzCore
 import SwiftUI
 
@@ -147,6 +148,60 @@ enum SaveCheck {
     }
 }
 
+/// Play, Back and Quit from a game controller: GameController's buttonA is Play and buttonB is Back (in Advanced settings) or Quit (on the main page) on any controller,
+/// as the host's own prompts take them (front_mac.m hq_buttons, cp_buttons). A button counts on its release, after a press the window took: the button is up again
+/// before the host starts, so the press that started the game reaches it neither as a button nor as a join (DM_PAD_PRESS_TO_JOIN). A button already down when the
+/// window starts taking input (held at launch, or through an alert, sheet, popover, menu or text field) counts only from its next press. Alerts, open panels, sheets,
+/// popovers, tracking menus and active text fields take no button: A never picks a save (SaveCheck.ask has no default on purpose), and B never navigates or quits while
+/// typing or dismissing another control. Controllers the host reads outside GameController (raw HID pads, GIP/XUSB pads, Switch 2 controllers) are not seen here.
+struct LauncherPad {
+    enum Action: Equatable { case play, back, quit }
+    private struct Click {
+        var ready = false, down = false   // seen up while taking input; pressed after that
+        mutating func step(_ pressed: Bool, live: Bool) -> Bool {
+            guard live else { self = Click(); return false }
+            if pressed { down = down || ready; return false }
+            defer { self = Click(ready: true, down: false) }
+            return down
+        }
+    }
+    private var a = Click(), b = Click()
+    private var lastAdvanced = false
+
+    /// window: the settings window is key with no modal alert/panel, sheet, popover, tracking menu or active text editing (takesInput);
+    /// playEnabled: as the Play button; inAdvanced: B closes Advanced settings instead of quitting.
+    mutating func step(a pressedA: Bool, b pressedB: Bool, window: Bool, playEnabled: Bool, inAdvanced: Bool = false) -> Action? {
+        if inAdvanced != lastAdvanced {
+            // If the page changed while B was held (e.g. Esc/Back or cloud-check auto-return), drop B's pending click so releasing it cannot trigger the other page's action.
+            if b.down { b = Click() }
+            lastAdvanced = inAdvanced
+        }
+        let play = a.step(pressedA, live: window && playEnabled)
+        let backOrQuit = b.step(pressedB, live: window)
+        return play ? .play : backOrQuit ? (inAdvanced ? .back : .quit) : nil
+    }
+
+    static let tick = Timer.publish(every: 1.0 / 60, on: .main, in: .common).autoconnect()   // common modes: it samples during an alert's modal loop and a menu's tracking too, which reset a press
+
+    static var takesInput: Bool { takesInput(in: NSApp.keyWindow) }
+
+    static func takesInput(in w: NSWindow?, modalWindow: NSWindow? = NSApp.modalWindow, runLoopMode: RunLoop.Mode? = RunLoop.current.currentMode) -> Bool {
+        // macOS delivers no controller input to an app that is not frontmost (shouldMonitorBackgroundEvents off).
+        // Guard against modal alerts/panels, sheets, tracking menus, active text editing (LanPeersRow's TextField field editor),
+        // and open popovers (InfoPopover uses NSPopover with .applicationDefined behavior, attached as a visible child window while w stays key).
+        guard let w, w.parent == nil, !(w is NSPanel) else { return false }
+        guard modalWindow == nil, w.attachedSheet == nil, runLoopMode != .eventTracking else { return false }
+        guard !(w.firstResponder is NSTextView) else { return false }
+        return !(w.childWindows ?? []).contains { $0.isVisible }
+    }
+
+    static func buttons() -> (a: Bool, b: Bool) {
+        var a = false, b = false
+        for c in GCController.controllers() { if let g = c.extendedGamepad { a = a || g.buttonA.isPressed; b = b || g.buttonB.isPressed } }
+        return (a, b)
+    }
+}
+
 /// Thin Mac shell around the shared Switch-style components in dm/ios/Sources/LauncherRow.swift.
 struct LauncherView: View {
     @ObservedObject var m: LauncherModel
@@ -160,6 +215,7 @@ struct LauncherView: View {
     @State private var check = 0   // which Play the running check is for: one the player went on from without it is dropped
     @State private var mainHeight: CGFloat = 0
     @State private var mainPosition = ScrollPosition(edge: .top)
+    @State private var pad = LauncherPad()
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     init(m: LauncherModel, bar: CGFloat = 52, initialAdvanced: Bool = false, done: @escaping (Bool) -> Void, fit: @escaping (CGFloat) -> Void) {
@@ -209,6 +265,17 @@ struct LauncherView: View {
         }
         .onAppear { LanPlay.follow(m) }
         .onChange(of: m.values["DM_NETWORK"] ?? "") { _, _ in LanPlay.follow(m) }
+        .onReceive(LauncherPad.tick) { _ in padStep() }
+    }
+
+    private func padStep() {
+        let live = LauncherPad.takesInput, buttons = live ? LauncherPad.buttons() : (a: false, b: false)
+        switch pad.step(a: buttons.a, b: buttons.b, window: live, playEnabled: !checking, inAdvanced: inAdvanced) {
+        case .play: fputs("launcher: Play from a controller (A)\n", stderr); start()
+        case .back: fputs("launcher: Back from a controller (B)\n", stderr); closeAdvanced()
+        case .quit: fputs("launcher: Quit from a controller (B)\n", stderr); done(false)
+        case nil: break
+        }
     }
 
     private var mainPage: some View {

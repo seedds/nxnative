@@ -278,7 +278,7 @@ class PackReuse(unittest.TestCase):
         self.pack(); self.assert_reused()
         link.unlink(); link.symlink_to('right.metallib')
         self.assert_repacked()
-        packed = Path(self.args.out) / 'Contents/Resources/msl/msl/linked.metallib'
+        packed = Path(self.args.out) / 'Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/msl/linked.metallib'
         self.assertEqual(os.readlink(packed), 'right.metallib')
         self.assert_reused()
 
@@ -361,9 +361,10 @@ class PackReuse(unittest.TestCase):
         source = self.tmp / 'romfs'; image = self.tmp / 'RomFS.img'
         romfs_image.pack(source, image); self.args.romfs = str(image)
         self.pack(); self.assert_reused()
-        resources = Path(self.args.out) / 'Contents/Resources'
-        self.assertEqual((resources / 'romfs.img').read_bytes(), image.read_bytes())
-        self.assertFalse((resources / 'romfs').exists())
+        game_res = Path(self.args.out) / 'Contents/PlugIns/GameData.bundle/Contents/Resources'
+        self.assertEqual((game_res / 'romfs.img').read_bytes(), image.read_bytes())
+        self.assertFalse((game_res / 'romfs').exists())
+        self.assertFalse((Path(self.args.out) / 'Contents/Resources/romfs.img').exists())
         (source / 'marker').write_text('new bytes'); romfs_image.pack(source, image)
         self.assert_repacked()
 
@@ -433,7 +434,7 @@ class PackReuse(unittest.TestCase):
         info = plistlib.loads((out / 'Contents/Info.plist').read_bytes())
         self.assertEqual(info['DMModuleFiles'], ['main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'nro.tsv'])
         self.assertEqual(sorted(p.name for p in (out / 'Contents/Resources/dm/font').iterdir()), ['nintendo_ext.ttf'])
-        self.assertEqual(sorted(p.name for p in (out / 'Contents/Resources/pso').iterdir()), ['archive.tsv', 'gpu-prewarm-00.keys', 'gpu-prewarm-00.mtl4a', 'gpu.mtl4a', 'prebuilt.tsv', 'prewarm.tsv', 'rest_pairs.tsv'])
+        self.assertEqual(sorted(p.name for p in (out / 'Contents/PlugIns/PipelineArchive.bundle/Contents/Resources/pso').iterdir()), ['archive.tsv', 'gpu-prewarm-00.keys', 'gpu-prewarm-00.mtl4a', 'gpu.mtl4a', 'prebuilt.tsv', 'prewarm.tsv', 'rest_pairs.tsv'])
         self.assert_reused()
 
     def test_output_path_and_optional_inputs_invalidate(self):
@@ -457,7 +458,7 @@ class PackReuse(unittest.TestCase):
         launcher.write_bytes(b'broken'); self.assert_repacked()
         st = launcher.stat(); os.utime(launcher, ns=(st.st_atime_ns, st.st_mtime_ns + 1000000000)); self.assert_repacked()
         extra = Path(self.args.out) / 'Contents/extra'; extra.mkdir(); self.assert_repacked()
-        empty = Path(self.args.out) / 'Contents/Resources/romfs/empty'
+        empty = Path(self.args.out) / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/empty'
         empty.chmod(0o700); self.assert_repacked()
         empty.rename(empty.with_name('renamed')); self.assert_repacked()
         shutil.rmtree(self.args.out); self.assert_repacked()
@@ -473,17 +474,18 @@ class PackReuse(unittest.TestCase):
         out = self.pack()
         for label in ('game files', 'shader libraries', 'pipeline archive', 'add-on content'): self.assertIn(f'step: {label} (reused, signed)\n', out)
         self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
-        res = app / 'Contents/Resources'
-        changes = (('romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
-                   ('msl/msl/added.metallib', lambda p: p.write_bytes(b'x')), ('pso/gpu.mtl4a', Path.unlink), ('aoc/1/data', lambda p: p.chmod(0o600)))
+        changes = (('GameData.bundle/Contents/Resources/romfs/marker', lambda p: p.write_bytes(b'gamf')),   # the same size
+                   ('ShaderLibraries.bundle/Contents/Resources/msl/msl/added.metallib', lambda p: p.write_bytes(b'x')),
+                   ('PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a', Path.unlink),
+                   ('AddOnContent.bundle/Contents/Resources/aoc/1/data', lambda p: p.chmod(0o600)))
         for name, change in changes:
             with self.subTest(change=name):
-                change(res / name); out = self.pack()
+                change(plugins / name); out = self.pack()
                 self.assertEqual(len([n for n in signed() if n.endswith('.bundle')]), 1)   # that bundle only
                 self.assertEqual(out.count('(reused, signed)'), 3)
-        self.assertEqual((app / 'Contents/Resources/romfs/marker').read_bytes(), b'game')
-        self.assertFalse((app / 'Contents/Resources/msl/msl/added.metallib').exists())
-        self.assertTrue((app / 'Contents/Resources/pso/gpu.mtl4a').is_file())
+        self.assertEqual((plugins / 'GameData.bundle/Contents/Resources/romfs/marker').read_bytes(), b'game')
+        self.assertFalse((plugins / 'ShaderLibraries.bundle/Contents/Resources/msl/msl/added.metallib').exists())
+        self.assertTrue((plugins / 'PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a').is_file())
         self.key.unlink(); self.args.name = 'Renamed'   # no record of what the last pack left: nothing is reused
         self.pack(); self.assertEqual(signed() & bundles, bundles)
 
@@ -499,8 +501,10 @@ class PackReuse(unittest.TestCase):
         def same_stat(p, data):   # other bytes, the size and the modification time kept
             st = p.stat(); p.write_bytes(data); os.utime(p, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.pack()
-        app = Path(self.args.out); res = app / 'Contents/Resources'
-        files = lambda: [p for p in (app / 'Contents/PlugIns').rglob('*') if p.is_file()]
+        app = Path(self.args.out); plugins = app / 'Contents/PlugIns'
+        marker = plugins / 'GameData.bundle/Contents/Resources/romfs/marker'
+        archive = plugins / 'PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a'
+        files = lambda: [p for p in plugins.rglob('*') if p.is_file()]
         self.assertEqual(json.loads(self.key.read_text())['seals']['Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/marker'], hashlib.sha256(b'game').hexdigest())
         moved(files()); self.assert_reused()   # the app as it is
         self.assertEqual(json.loads(self.key.read_text())['app'], pack_app.inventory(app))   # and its times recorded anew: the next pack reads none of it
@@ -509,16 +513,16 @@ class PackReuse(unittest.TestCase):
         self.assertFalse([p for p in read if app in p.parents])
         moved(files()); (self.tmp / 'dmhost').write_bytes(b'other host'); out = self.pack()   # the bundles, in a pack that changes the host
         self.assertEqual(out.count('(reused, signed)'), 4); self.assertEqual(signed(), {'dmhost', app.name + '.partial'})
-        same_stat(res / 'romfs/marker', b'gamf'); (self.tmp / 'dmhost').write_bytes(b'third host'); out = self.pack()
+        same_stat(marker, b'gamf'); (self.tmp / 'dmhost').write_bytes(b'third host'); out = self.pack()
         self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('GameData.bundle', signed())
-        self.assertEqual((res / 'romfs/marker').read_bytes(), b'game')
-        same_stat(res / 'pso/gpu.mtl4a', b'archivf'); self.assert_repacked()   # with unchanged inputs too
-        self.assertEqual((res / 'pso/gpu.mtl4a').read_bytes(), b'archive')
-        moved([app / 'Contents/PlugIns/GameData.bundle']); self.assert_repacked()   # a folder has no bytes to compare
+        self.assertEqual(marker.read_bytes(), b'game')
+        same_stat(archive, b'archivf'); self.assert_repacked()   # with unchanged inputs too
+        self.assertEqual(archive.read_bytes(), b'archive')
+        moved([plugins / 'GameData.bundle']); self.assert_repacked()   # a folder has no bytes to compare
         with mock.patch.object(pack_app, 'SEAL_READ', 2):   # a large file takes its digest from its bundle's signature: one that has none there is reused only with its times as recorded
             self.args.name = 'Large'; self.pack()
             self.assertNotIn('Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/marker', json.loads(self.key.read_text())['seals'])
-            moved([res / 'romfs/marker']); (self.tmp / 'dmhost').write_bytes(b'fourth host'); out = self.pack()
+            moved([marker]); (self.tmp / 'dmhost').write_bytes(b'fourth host'); out = self.pack()
             self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('GameData.bundle', signed())
         key = json.loads(self.key.read_text()); del key['seals']; self.key.write_text(json.dumps(key))   # a key from before the digests
         moved(files()); self.assert_repacked()
@@ -552,7 +556,7 @@ class PackReuse(unittest.TestCase):
         self.assertEqual(reads(), set())
         st = archive.stat(); archive.write_bytes(b'archivf'); os.utime(archive, ns=(st.st_atime_ns, st.st_mtime_ns))   # other bytes behind the same size and time
         out = self.pack(); self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('PipelineArchive.bundle', signed())
-        self.assertEqual((Path(self.args.out) / 'Contents/Resources/pso/gpu.mtl4a').read_bytes(), b'archivf')
+        self.assertEqual((Path(self.args.out) / 'Contents/PlugIns/PipelineArchive.bundle/Contents/Resources/pso/gpu.mtl4a').read_bytes(), b'archivf')
         key = json.loads(self.key.read_text()); del key['sources']; self.key.write_text(json.dumps(key))   # no digests in the record: an input is as packed only with its times as recorded,
         out = self.pack(); self.assertEqual(out.count('(reused, signed)'), 2)   # which the two images, whose change times moved above, no longer have
         self.assertEqual(signed() & {'GameData.bundle', 'ShaderLibraries.bundle', 'PipelineArchive.bundle'}, {'GameData.bundle', 'ShaderLibraries.bundle'})
@@ -598,7 +602,7 @@ class PackReuse(unittest.TestCase):
         self.assert_reused()
         self.failed_tool = 'codesign'; self.args.name = 'Renamed'   # a bundle changed in the app since: made again, as from the key
         with self.assertRaises(SystemExit): self.pack()
-        (app / 'Contents/Resources/romfs/marker').write_bytes(b'gamf'); self.failed_tool = None
+        (app / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/marker').write_bytes(b'gamf'); self.failed_tool = None
         out = self.pack(); self.assertEqual(out.count('(reused, signed)'), 3); self.assertIn('GameData.bundle', signed())
 
     def test_large_files_are_not_read_for_the_keys(self):
@@ -618,17 +622,21 @@ class PackReuse(unittest.TestCase):
         self.args.program = ['\t'.join(['1', *(str(t / 'p1' / d) for d in ('patched', 'romfs', 'msl', 'profile', 'html'))])]
         self.pack()
         res, plugins = Path(self.args.out) / 'Contents/Resources', Path(self.args.out) / 'Contents/PlugIns'
-        self.assertTrue((res / 'p1/romfs').is_symlink())
-        self.assertEqual((res / 'p1/romfs').resolve(), (plugins / 'GameData1.bundle/Contents/Resources/p1/romfs').resolve())
-        self.assertEqual((res / 'p1/romfs/data').read_bytes(), b'game1'); self.assertEqual((res / 'p1/html/index.html').read_bytes(), b'page')
+        self.assertFalse((res / 'p1/romfs').exists() or (res / 'p1/romfs').is_symlink())
+        self.assertEqual((plugins / 'GameData1.bundle/Contents/Resources/p1/romfs/data').read_bytes(), b'game1')
+        self.assertEqual((res / 'p1/html/index.html').read_bytes(), b'page')
         self.assertEqual((plugins / 'ShaderLibraries.bundle/Contents/Resources/msl/p1/msl/k.metallib').read_bytes(), b'lib1')
-        self.assertIn('DM_ROMFS=@R@/p1/romfs\tDM_MSL_DIR=@R@/msl/p1', (res / 'dm/programs.tsv').read_text())
+        programs_tsv = (res / 'dm/programs.tsv').read_text()
+        self.assertIn('DM_ROMFS=@C@/PlugIns/GameData.bundle/Contents/Resources/romfs\tDM_MSL_DIR=@C@/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl', programs_tsv)
+        self.assertIn('DM_PSO_BUNDLE=@C@/PlugIns/PipelineArchive.bundle/Contents/Resources/pso', programs_tsv)
+        self.assertIn('DM_ROMFS=@C@/PlugIns/GameData1.bundle/Contents/Resources/p1/romfs\tDM_MSL_DIR=@C@/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/p1', programs_tsv)
+        self.assertIn('DM_HTML=@R@/p1/html', programs_tsv)
         (t / 'dmhost').write_bytes(b'other host')
         self.assertEqual(self.pack().count('(reused, signed)'), 5)
         (t / 'p1/romfs/data').write_bytes(b'game2')
         out = self.pack()
         self.assertIn('step: program 1 game files\n', out); self.assertEqual(out.count('(reused, signed)'), 4)
-        self.assertEqual((res / 'p1/romfs/data').read_bytes(), b'game2')
+        self.assertEqual((plugins / 'GameData1.bundle/Contents/Resources/p1/romfs/data').read_bytes(), b'game2')
         (t / 'p1/msl/k.metallib').write_bytes(b'lib2')
         self.assertIn('step: shader libraries\n', self.pack())
 
@@ -638,10 +646,11 @@ class PackReuse(unittest.TestCase):
         self.args.pso = None
         self.args.program = ['\t'.join(['1', *(str(t / d) for d in ('patched', 'romfs', 'msl', 'profile', 'html'))])]
         self.pack()
-        res = Path(self.args.out) / 'Contents/Resources'
-        self.assertEqual(list((res / 'msl').iterdir()), [res / 'msl/p1'])
-        self.assertEqual((res / 'msl/p1/msl/k.metallib').read_bytes(), b'lib')
-        self.assertIn('DM_MSL_DIR=@R@/msl/p1', (res / 'dm/programs.tsv').read_text())
+        res, plugins = Path(self.args.out) / 'Contents/Resources', Path(self.args.out) / 'Contents/PlugIns'
+        msl_dir = plugins / 'ShaderLibraries.bundle/Contents/Resources/msl'
+        self.assertEqual(list(msl_dir.iterdir()), [msl_dir / 'p1'])
+        self.assertEqual((msl_dir / 'p1/msl/k.metallib').read_bytes(), b'lib')
+        self.assertIn('DM_MSL_DIR=@C@/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl/p1', (res / 'dm/programs.tsv').read_text())
 
     def test_program_shader_bundle_reuses_canonical_image_name(self):
         library = self.tmp / 'b-abcdef012345'
@@ -662,13 +671,12 @@ class PackReuse(unittest.TestCase):
         t = self.tmp; (t / 'romfs_programs').mkdir(); (t / 'romfs_programs/0.img').write_bytes(b'switch 1 data')
         self.pack()
         res, plugins = Path(self.args.out) / 'Contents/Resources', Path(self.args.out) / 'Contents/PlugIns'
-        self.assertTrue((res / 'romfs_programs').is_symlink())
-        self.assertEqual((res / 'romfs_programs').resolve(), (plugins / 'GameDataPrograms.bundle/Contents/Resources/romfs_programs').resolve())
-        self.assertEqual((res / 'romfs_programs/0.img').read_bytes(), b'switch 1 data')
+        self.assertFalse((res / 'romfs_programs').exists() or (res / 'romfs_programs').is_symlink())
+        self.assertEqual((plugins / 'GameDataPrograms.bundle/Contents/Resources/romfs_programs/0.img').read_bytes(), b'switch 1 data')
         self.assert_reused()
         (t / 'romfs_programs/0.img').write_bytes(b'switch 1 data, updated')
         self.assertIn("step: other programs' game files\n", self.pack())
-        self.assertEqual((res / 'romfs_programs/0.img').read_bytes(), b'switch 1 data, updated')
+        self.assertEqual((plugins / 'GameDataPrograms.bundle/Contents/Resources/romfs_programs/0.img').read_bytes(), b'switch 1 data, updated')
         shutil.rmtree(t / 'romfs_programs'); self.pack()
         self.assertFalse((res / 'romfs_programs').exists() or (plugins / 'GameDataPrograms.bundle').exists())
 
@@ -885,15 +893,18 @@ class App(unittest.TestCase):
         self.assertEqual(sorted(p.name for p in (c / 'Resources/dm').iterdir()),
                          ['c1_full.tsv', 'env.txt', 'font', 'launcher.json', 'main.changed.tsv', 'main.cuts.tsv', 'main.fixups.tsv', 'main.gates.tsv', 'main.obs.tsv', 'main.patched.bin', 'pso_manifest.tsv', 'pso_pairs.tsv',
                           'shader_map.tsv', 'shader_pairs.tsv'])   # the shader pairs: the pipeline prebuild's, without which hybrid draws have no stand-in
-        self.assertEqual([p.name for p in (c / 'Resources/msl').iterdir()], ['b-0123456789ab.img'])   # the libraries only, as one file, not the compile cache
+        plugins = c / 'PlugIns'
+        self.assertEqual([p.name for p in (plugins / 'ShaderLibraries.bundle/Contents/Resources/msl').iterdir()], ['b-0123456789ab.img'])   # the libraries only, as one file, not the compile cache
         sys.path.insert(0, str(Path(__file__).resolve().parents[1])); import romfs
-        msl = romfs.Path(c / 'Resources/msl/b-0123456789ab.img')
+        msl = romfs.Path(plugins / 'ShaderLibraries.bundle/Contents/Resources/msl/b-0123456789ab.img')
         self.assertEqual(sorted(p.name for p in msl.iterdir()), ['inputs.tsv', 'k_b.json', 'k_b.metallib'])
         self.assertEqual((msl / 'k_b.metallib').read_bytes(), b'lib')
-        self.assertTrue((c / 'Resources/romfs/region_common/audio/edward.bfsar').is_file())
-        self.assertTrue((c / 'Resources/aoc/1/x').is_file()); self.assertTrue((c / 'Resources/dm/font/nintendo_ext.ttf').is_file())
-        self.assertEqual(sorted(p.name for p in (c / 'Resources/pso').iterdir()), ['applegpu_g14s.mtl4a', 'prebuilt.tsv'])   # the pipeline archive and its stamp only
+        self.assertTrue((plugins / 'GameData.bundle/Contents/Resources/romfs/region_common/audio/edward.bfsar').is_file())
+        self.assertTrue((plugins / 'AddOnContent.bundle/Contents/Resources/aoc/1/x').is_file()); self.assertTrue((c / 'Resources/dm/font/nintendo_ext.ttf').is_file())
+        self.assertEqual(sorted(p.name for p in (plugins / 'PipelineArchive.bundle/Contents/Resources/pso').iterdir()), ['applegpu_g14s.mtl4a', 'prebuilt.tsv'])   # the pipeline archive and its stamp only
         self.assertEqual((c / 'Resources/AppIcon.icns').read_bytes()[:4], b'icns')
+        for name in ('romfs', 'romfs.img', 'msl', 'aoc', 'pso', 'romfs_programs'):
+            self.assertFalse((c / 'Resources' / name).exists() or (c / 'Resources' / name).is_symlink())
 
     def test_control_metadata_packed_for_cache_limits(self):
         with tempfile.TemporaryDirectory(dir=TEST_ROOT) as d, mock.patch.object(pack_app, "sign", lambda *a: None), mock.patch("sys.stdout"):
@@ -934,11 +945,10 @@ class App(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             pack_app.pack(types.SimpleNamespace(**{**vars(self.args), 'out': str(app), 'msl': f'{lib}.img'}))
         contents = app / 'Contents'
-        msl = contents / 'Resources/msl'
+        msl = contents / 'PlugIns/ShaderLibraries.bundle/Contents/Resources/msl'
         self.assertEqual([p.name for p in msl.iterdir()], ['b-0123456789ab.img'])
         self.assertEqual(plistlib.loads((contents / 'Info.plist').read_bytes())['DMChain'], '0123456789ab')
-        self.assertTrue(msl.is_symlink())
-        self.assertEqual(msl.resolve(), contents / 'PlugIns/ShaderLibraries.bundle/Contents/Resources/msl')
+        self.assertFalse((contents / 'Resources/msl').exists() or (contents / 'Resources/msl').is_symlink())
         subprocess.run(['codesign', '--verify', '--deep', '--strict', app], check=True, capture_output=True)
 
     def test_packed_language_is_the_lists(self):   # --lang a game lacks: the Game language row's default (settings.py: the game's first), with or without the window
@@ -1154,11 +1164,12 @@ class App(unittest.TestCase):
         sup.mkdir(parents=True, exist_ok=True); (sup / 'env.txt').write_text('DM_BOTH=player\n')
         p = self.launch(DM_LANG='ja'); p.communicate(timeout=30)
         self.assertEqual(p.returncode, 7)   # the host's exit code
-        r, res = self.host_run(), self.app / 'Contents/Resources'
+        r, res, plugins = self.host_run(), self.app / 'Contents/Resources', self.app / 'Contents/PlugIns'
         self.assertEqual(r['argv0'], str(self.app / 'Contents/MacOS/dmhost')); self.assertEqual(r['argv1'], str(res / 'dm'))
         self.assertEqual((r['DM_ROMFS'], r['DM_MSL_DIR'], r['DM_NVN_SHMAP'], r['DM_FONT_DIR'], r['DM_AOC_DIR']),
-                         (str(res / 'romfs'), str(res / 'msl'), str(res / 'dm/shader_map.tsv'), str(res / 'dm/font'), str(res / 'aoc')))
-        self.assertEqual(r['DM_PSO_BUNDLE'], str(res / 'pso'))   # the pipeline archive made offline, as the iOS app's main.m sets it
+                         (str(plugins / 'GameData.bundle/Contents/Resources/romfs'), str(plugins / 'ShaderLibraries.bundle/Contents/Resources/msl'),
+                          str(res / 'dm/shader_map.tsv'), str(res / 'dm/font'), str(plugins / 'AddOnContent.bundle/Contents/Resources/aoc')))
+        self.assertEqual(r['DM_PSO_BUNDLE'], str(plugins / 'PipelineArchive.bundle/Contents/Resources/pso'))   # the pipeline archive made offline, as the iOS app's main.m sets it
         self.assertEqual(r['DM_NVN_MISSING_KEYS'], str(sup / 'shader_missing.txt'))   # beside the save, not in the log folder: the log is renamed at every start
         self.assertEqual((r['DM_SAVE'], r['DM_TEMP'], r['DM_ROOT'], r['cwd']), (str(sup / 'save'), str(sup / 'temp'), str(sup), str(sup)))   # pso_user.tsv goes beside save/
         self.assertEqual(r['DM_ALBUM_DIR'], str(home / f'Pictures/nxnative/{TID}'))
@@ -1206,8 +1217,7 @@ class App(unittest.TestCase):
     def test_missing_data(self):
         broken = self.tmp / 'Broken.app'; shutil.rmtree(broken, ignore_errors=True)
         subprocess.run(['/bin/cp', '-R', self.app, broken], check=True)
-        r = broken / 'Contents/Resources/romfs'
-        shutil.rmtree(r.resolve() if r.is_symlink() else r)   # the data itself: in its data bundle, behind the link
+        shutil.rmtree(broken / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs')
         (self.tmp / 'home/alert.txt').unlink(missing_ok=True)
         events = self.tmp / 'home/events.jsonl'; events.unlink(missing_ok=True)
         p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(self.tmp / 'home'), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin', DM_EVENTS=str(events)), capture_output=True, text=True, timeout=30)
@@ -1220,11 +1230,52 @@ class App(unittest.TestCase):
         self.assertIsInstance(rows[0]['t'], (int, float))
         self.assertIsInstance(rows[0]['pid'], int)
 
+    def test_smb_link_placeholders_and_resources_env(self):
+        # Older apps copied to SMB can leave 1,067-byte XSym regular files in Contents/Resources; launcher reads signed data bundles directly and still passes control.nacp and html.
+        broken = self.tmp / 'SMB.app'; shutil.rmtree(broken, ignore_errors=True)
+        shutil.copytree(self.app, broken, symlinks=True)
+        res, plugins = broken / 'Contents/Resources', broken / 'Contents/PlugIns'
+        for name in ('romfs', 'romfs.img', 'msl', 'aoc', 'pso', 'romfs_programs'):
+            (res / name).write_bytes(b'XSym\n' + b'0' * 1062)
+        (res / 'control.nacp').write_bytes(bytes(0x4000))
+        (res / 'html').mkdir()
+        (plugins / 'GameDataPrograms.bundle/Contents/Resources/romfs_programs').mkdir(parents=True)
+        p = self.launch(app=broken); p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7)
+        paths = self.host_run()
+        for variable, bundle, name in (('DM_ROMFS', 'GameData', 'romfs'), ('DM_MSL_DIR', 'ShaderLibraries', 'msl'),
+                                       ('DM_AOC_DIR', 'AddOnContent', 'aoc'), ('DM_PSO_BUNDLE', 'PipelineArchive', 'pso'),
+                                       ('DM_ROMFS_PROGRAMS', 'GameDataPrograms', 'romfs_programs')):
+            self.assertEqual(paths[variable], str(plugins / f'{bundle}.bundle/Contents/Resources' / name))
+        self.assertEqual(paths['DM_CONTROL_NACP'], str(res / 'control.nacp'))
+        self.assertEqual(paths['DM_HTML'], str(res / 'html'))
+        # Same when GameData holds a romfs.img image instead of a folder.
+        sys.path.insert(0, str(Path(__file__).resolve().parents[1])); import romfs_image
+        game_res = plugins / 'GameData.bundle/Contents/Resources'
+        romfs_image.pack(game_res / 'romfs', game_res / 'romfs.img')
+        shutil.rmtree(game_res / 'romfs')
+        p = self.launch(app=broken); p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7)
+        self.assertEqual(self.host_run()['DM_ROMFS'], str(game_res / 'romfs.img'))
+
+    def test_legacy_resources_layout_fallback(self):
+        # Older pre-data-bundle apps with real folders directly in Contents/Resources still launch cleanly.
+        legacy = self.tmp / 'Legacy.app'; shutil.rmtree(legacy, ignore_errors=True)
+        shutil.copytree(self.app, legacy)
+        res, plugins = legacy / 'Contents/Resources', legacy / 'Contents/PlugIns'
+        for bundle, name in (('GameData', 'romfs'), ('ShaderLibraries', 'msl'), ('AddOnContent', 'aoc'), ('PipelineArchive', 'pso')):
+            shutil.move(plugins / f'{bundle}.bundle/Contents/Resources' / name, res / name)
+        shutil.rmtree(plugins)
+        p = self.launch(app=legacy); p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7)
+        paths = self.host_run()
+        for variable, name in (('DM_ROMFS', 'romfs'), ('DM_MSL_DIR', 'msl'), ('DM_AOC_DIR', 'aoc'), ('DM_PSO_BUNDLE', 'pso')):
+            self.assertEqual(paths[variable], str(res / name))
+
     def test_data_bundles(self):
-        # the game's files sit in signed nested bundles (Contents/PlugIns/<name>.bundle) behind links in Resources, and the app's signature holds them by hash
-        r = Path(self.app) / 'Contents/Resources/romfs'
-        self.assertTrue(r.is_symlink())
-        self.assertEqual(r.resolve(), (Path(self.app) / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs').resolve())
+        # the game's files sit directly in signed nested bundles (Contents/PlugIns/<name>.bundle), with no symlinks in Resources, and the app's signature holds them by hash
+        self.assertFalse((Path(self.app) / 'Contents/Resources/romfs').exists() or (Path(self.app) / 'Contents/Resources/romfs').is_symlink())
+        self.assertTrue((Path(self.app) / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs').is_dir())
         self.assertFalse((Path(self.app) / 'Contents/PlugIns/GameData.bundle/Contents/MacOS').exists())   # data only: no executable
         self.assertEqual(len(json.loads(Path(f'{self.app}.key').read_text())['data']['GameData']), 64)
         subprocess.run(['codesign', '--verify', '--strict', self.app], check=True, capture_output=True)
@@ -1243,7 +1294,7 @@ class App(unittest.TestCase):
             return o.getvalue()
         pack(); args.host = str(host)
         self.assertEqual(pack().count('(reused, signed)'), 4)
-        data = out / 'Contents/Resources/romfs/region_common/audio/edward.bfsar'; data.write_bytes(b'snf')
+        data = out / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/region_common/audio/edward.bfsar'; data.write_bytes(b'snf')
         self.assertEqual(pack().count('(reused, signed)'), 3)
         self.assertEqual(data.read_bytes(), b'snd')
 
@@ -1293,7 +1344,7 @@ class App(unittest.TestCase):
         title = 'Game "Test" \\ Edition'
         plist = broken / 'Contents/Info.plist'
         info = plistlib.loads(plist.read_bytes()); info['CFBundleName'] = title; plist.write_bytes(plistlib.dumps(info))
-        shutil.rmtree(broken / 'Contents/Resources/romfs')
+        shutil.rmtree(broken / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs')
         home = self.tmp / 'home'
         (home / 'alert.scpt').unlink(missing_ok=True)
         p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin'),
@@ -1315,7 +1366,7 @@ class App(unittest.TestCase):
                 self.assertEqual(p.returncode, 7)
                 ran = (home / 'host_run.txt').read_text()
                 self.assertIn(f'argv1={moved}/Contents/Resources/dm\n', ran)
-                self.assertIn(f'DM_MSL_DIR={moved}/Contents/Resources/msl\n', ran)
+                self.assertIn(f'DM_MSL_DIR={moved}/Contents/PlugIns/ShaderLibraries.bundle/Contents/Resources/msl\n', ran)
                 self.assertNotIn(str(self.tmp), ran)
             finally:
                 if hidden.exists(): hidden.rename(self.tmp)
@@ -1363,7 +1414,7 @@ class App(unittest.TestCase):
             a = types.SimpleNamespace(**vars(self.args)); a.out = str(self.tmp / 'Copy.app'); a.icon = None
             (self.tmp / 'Copy.app/Contents/stale').mkdir(parents=True)
             pack_app.pack(a)
-        self.assertTrue((self.tmp / 'Copy.app/Contents/Resources/romfs/region_common/audio/edward.bfsar').is_file())
+        self.assertTrue((self.tmp / 'Copy.app/Contents/PlugIns/GameData.bundle/Contents/Resources/romfs/region_common/audio/edward.bfsar').is_file())
         self.assertFalse((self.tmp / 'Copy.app/Contents/stale').exists()); self.assertFalse((self.tmp / 'Copy.app/Contents/Resources/AppIcon.icns').exists())
 
 

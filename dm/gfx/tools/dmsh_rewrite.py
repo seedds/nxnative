@@ -536,10 +536,16 @@ static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, devi
     }}
     return false;
 }}
+// Metal 32023.922 on the M6 can generate a quadratic slowdown when an inline atomic
+// load shares a loop with device writes, even before the first poll.
+static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)
+{{
+    return atomic_load_explicit(abort, memory_order_relaxed);
+}}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {{
     if (!dm_lg_cap(n, s, site)) return false;
-    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || atomic_load_explicit(s.abort, memory_order_relaxed) == 0u;
+    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }}
 '''
     return msl[:head.end()] + helper + msl[head.end():], sites

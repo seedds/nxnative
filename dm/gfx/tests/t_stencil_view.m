@@ -52,8 +52,9 @@ int main(void) { @autoreleasepool {
         "out[p.y * stencil.get_width() + p.x] = stencil.read(p); }";
     NSError *error = nil;
     id<MTLLibrary> lib = [g_dev newLibraryWithSource:source options:nil error:&error];
-    id<MTLComputePipelineState> pso = lib ? [g_dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"read_stencil"] error:&error] : nil;
-    if (!pso) { fprintf(stderr, "stencil read shader: %s\n", error.localizedDescription.UTF8String); return 1; }
+    id<MTLFunction> function = [lib newFunctionWithName:@"read_stencil"];
+    id<MTLComputePipelineState> pso = function ? [g_dev newComputePipelineStateWithFunction:function error:&error] : nil;
+    if (!pso) { fprintf(stderr, "stencil read shader: %s\n", error ? error.localizedDescription.UTF8String : "missing read_stencil function"); return 1; }
     const int formats[] = {NVN_FORMAT_DEPTH24_STENCIL8, NVN_FORMAT_DEPTH32F_STENCIL8};
     for (int i = 0; i < 2; i++) {
         tex_t s = {.magic=MAGIC('T','E','X',0), .serial=99501u + 4 * i};

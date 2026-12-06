@@ -238,6 +238,14 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Found on:** shared CI's `t_audio_stats` ASan/UBSan fixture, reproduced locally without a sound device or game. This is a general AudioOut mechanism; no gameplay reproduction is claimed.
 - **Check:** the existing blocked-diagnostics cases remain intact. The fixture also renders and individually reclaims 100,000 event-driven PCM buffers, so releases cannot be hidden by bulk notification coalescing. The old notifier naturally strands a release in this case; diagnostics distinguish event delivery, PCM contents and returned-buffer identity without retrying the failed wait.
 
+### AudioOut release event coalescing strands a buffer after a stall
+
+- **Symptom:** after a transient stall (such as a level load), an `AudioOut` stream drops from `2.0` to `1.0` blocks queued on average and stays stuck underrunning on every block boundary even after the stall ends (e.g. 285–286 underruns / ~858 ms zero-padded per 2,000 callbacks).
+- **Cause:** `OpenAudioOut` binds the buffer-release `SystemEvent` as auto-clear (`hle_bind_system_event(ev, 1)`). When two or more queued blocks finish before the guest audio thread wakes, their `notify_release` notifications coalesce into a single event signal. A guest audio loop that calls `WaitSystemEvent` and reclaims one buffer per wake (such as UE4's Switch `AudioOut` backend) collects only the first buffer, leaving the remaining released buffer permanently sitting in `rel[]`.
+- **Fix:** split the raw queue pop (`au_pop_released`, used by `OutputStream`'s `os_reclaim` and `dm_pcmout_released`) from `GetReleasedAudioOutBuffer`, and when `GetReleasedAudioOutBuffer` pops a buffer while additional released buffers remain in `rel[]`, synchronously re-signal the output's bound event via `hle_signal_bound_system_event(a->event)` so single-buffer-per-wake loops immediately reclaim the rest and recover full queue depth without racing `TryWaitSystemEvent` or waking the async notifier.
+- **Found on:** Grounded (UE4 Switch `AudioOut` backend, not in the [games table](../../dm/games/README.md#games); [PR #3760](https://github.com/seedds/nxnative/pull/3760) on iPhone 17 Pro Max, where `audio #2` recovered from 285–286 underruns per 2,000 callbacks to 0 underruns at `2.0` blocks queued).
+- **Check:** `t_audio`'s `test_resignal_remaining_released` verifies synchronous re-signaling when a second released buffer remains and no extra signal when reclaiming the last buffer; `t_output_stream` verifies `os_reclaim` draining multiple completed blocks emits no spurious re-signal.
+
 ### Stopping an AudioOut releases its pending buffers
 
 - **Symptom:** FMOD waits for buffer release after stopping an AudioOut, hanging the game during a scene transition.

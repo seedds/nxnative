@@ -35,6 +35,7 @@ void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i]
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
 static _Atomic int g_sig, g_binds;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
+int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; atomic_fetch_add_explicit(&g_binds, 1, memory_order_seq_cst); }   // the real implementation needs a guest thread + SDK kernel event; the unit test only counts triggers
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }   // call sites in the log: no guest modules in the unit test
@@ -338,9 +339,42 @@ static int test_notify_worker_lifecycle(void) {
     puts("AudioOut notify worker lifecycle: eventful, polling, renderer and open-failure unwind verified");
     return 0;
 }
+// When a stall drains multiple buffers into rel[], auto-clear WaitSystemEvent coalesces their signals into one wake.
+// A guest audio loop that reclaims one buffer per WaitSystemEvent (e.g. UE4 Switch AudioOut) would otherwise leave the remaining
+// released buffer unclaimed and stay stuck at one block in flight, underrunning every cycle. Re-signaling must happen synchronously
+// before GetReleasedAudioOutBuffer returns, and must not fire when reclaiming the last buffer.
+static int test_resignal_remaining_released(void) {
+    uint32_t out[16] = {0}; char ev[64] = {0}; uint8_t prm[16];
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm)) return 1;
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    int16_t pcm[2][64 * 2] = {0}, played[128 * 2];
+    aout_buf b[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]);
+        if (!h_au_Append(out, &b[i])) { h_au_Close(out); return 1; }
+    }
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    pull(a, (uint8_t *)played, sizeof played);
+    uint64_t t0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig1 == sig0) { puts("FAIL resignal: initial release signal missing"); h_au_Close(out); return 1; }
+    // Reclaim the first buffer while the second remains in rel[]: the event must be signaled synchronously before return.
+    if (h_au_Released(out) != &b[0]) { puts("FAIL resignal: first buffer mismatch"); h_au_Close(out); return 1; }
+    int sig2 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig2 != sig1 + 1) { printf("FAIL resignal: expected synchronous re-signal (%d -> %d, got %d)\n", sig1, sig1 + 1, sig2); h_au_Close(out); return 1; }
+    // Reclaiming the last buffer (or an empty queue) must not trigger an extra signal.
+    if (h_au_Released(out) != &b[1] || h_au_Released(out) != NULL) { puts("FAIL resignal: second buffer or tail mismatch"); h_au_Close(out); return 1; }
+    if (atomic_load_explicit(&g_sig, memory_order_acquire) != sig2) { puts("FAIL resignal: last buffer or empty queue signaled unexpectedly"); h_au_Close(out); return 1; }
+    h_au_Close(out);
+    puts("AudioOut release event: remaining released buffer re-signals synchronously; empty tail stays quiet");
+    return 0;
+}
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released()) return 1;
     char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;

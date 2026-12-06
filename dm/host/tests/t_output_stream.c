@@ -11,6 +11,7 @@ void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i]
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
 static _Atomic int g_sig;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
+int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -20,7 +21,8 @@ void dm_host_helper_qos(qos_class_t q) { (void)q; }
 #define FAIL(...) do { printf("FAIL " __VA_ARGS__); puts(""); return 1; } while (0)
 int main(void) {
     enum { CAP = 4800, FRAMES = 960 };   // capacity 100 ms, writes of 20 ms
-    char stream[0x350] = {0}, ev[64], name[0x100];
+    static char stream[0x350], ev[64];
+    char name[0x100];
     h_os_DefaultDev(name);
     if (!name[0]) FAIL("no default virtual device name");
     if (h_os_State(stream) != OS_NONE) FAIL("state of a stream never opened");
@@ -68,6 +70,21 @@ int main(void) {
     if (h_os_State(stream) != OS_STOPPED) FAIL("stop");
     h_os_Purge(stream);
     if (h_os_Free(stream) != CAP) FAIL("purge left %d frames queued", CAP - h_os_Free(stream));
+
+    // os_reclaim drains multiple completed blocks internally without emitting spurious re-signals on the stream's event.
+    for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write for reclaim test %d", i);
+    atomic_store(&a->state, STATE_STARTED);
+    static int16_t played[2 * FRAMES * 2];
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    pull(a, (uint8_t *)played, sizeof played);
+    t0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig1 == sig0) FAIL("no release signal after pulling two OutputStream blocks");
+    if (h_os_Free(stream) != CAP) FAIL("os_reclaim did not reclaim both blocks");
+    if (atomic_load_explicit(&g_sig, memory_order_acquire) != sig1) FAIL("os_reclaim emitted spurious release signal");
+    atomic_store(&a->state, STATE_STOPPED);
+
     h_os_Close(stream);
     if (h_os_State(stream) != OS_NONE) FAIL("state after close");
     printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&g_sig));

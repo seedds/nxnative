@@ -6,6 +6,8 @@ On the Mac (2026-11-13, M1 Max, macOS 27.2, `main` at 48dca7a4 with #2430, a win
 
 On the Mac (2026-11-18, M1 Max, macOS 27.3, Xcode 27.2, Metal 32023.922, `c25d4011` with the reader and profile, chain `ed6b4dc38d3c`), both full `--platform mac` builds compiled all 29,673 shaders. The earlier table had 713 hand-written pairs in addition to the 24,617 generated pairs. With just the generated pairs, the Metal source, libraries and vertex padding were identical. Both builds loaded the same White Orchard save and drew the same terrain and water through frame 8,100 at 60 fps (frame time p50 16.67 ms, p95 16.68 ms, GPU p50 14.1 ms with the extra pairs and 14.3 ms with the generated pairs). [Melaylou's comparison](https://github.com/seedds/nxnative/pull/2494#issuecomment-6983864880)
 
+On the Mac (2026-11-19, M1 Max, macOS 27.3, `main` at `a6aaf66d` with the reader and profile `a4c82979`), from an empty pipeline archive: the prepare took 1,031 lines in 2.26 s and the prebuild 24,617 bases in 249 s with 0 failed and no shader key missing from the map, so the first frame came about 4 min 11 s after start. The White Orchard save then ran at 60 fps (frame p50 16.67 ms, p95 16.70 ms), and in two walks of about 130 m along the road and up the hillside the terrain, grass and trees drew; the only red line was `svc GetInfo: unknown info type 10`.
+
 On an iPad Pro 13-inch (M4, 16 GB, iPadOS 27.2) and an iPhone Air (2026-11-12, the NSP script's `--platform ios --romfs separate` IPA, signed with the extended virtual addressing entitlement, on `main` at 34608c72 with the three PRs' commits; [On iOS](#on-ios)): the same save in White Orchard. The iPad held 60 fps (frame time p50 16.67 ms, p95 16.76 ms, none dropped; GPU p50 12.3 ms, footprint 2.8 GB, thermal state nominal) for 2¼ minutes of play. The iPhone runs it, but not smoothly ([On iOS](#on-ios)).
 
 ## What it needs
@@ -42,7 +44,7 @@ This 4.04b profile has no `patches.py`. The REDengine 3 histogram clear barrier 
 ## Not checked
 
 - Other regions (Velen, Novigrad, Skellige), combat, cutscenes in the engine, long free play.
-- Clean pipeline prewarm and gameplay on the rebased reader and profile, and the typed-output path on iOS.
+- The rebased reader and profile on iOS, and the typed-output path there (checked on the Mac on 2026-11-19, above).
 
 ## On iOS
 

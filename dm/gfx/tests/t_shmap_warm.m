@@ -292,6 +292,36 @@ int main(void) { @autoreleasepool {
     EXPECT_EQ("warm_parse_cap preserves M task keys", 1,
               cap_tasks.count == 2 && cap_tasks[0]->kind == 3 && cap_tasks[0]->tkey == nil &&
               cap_tasks[1]->kind == 3 && [cap_tasks[1]->tkey isEqualToString:@"aaaaaaaaaaaaaaaa_b"]);
+
+    // Padding validation: state_bind_state clears blend_st.pad, warm_parse rejects non-zero pso_pad, and dirty blend_st.pad deduplicates.
+    state_reset();
+    p_bind_state brec = {.kind = 0};
+    blend_st bs = {.target = 0, .src_rgb = NVN_BLEND_FUNC_SRC_ALPHA, .dst_rgb = NVN_BLEND_FUNC_ONE_MINUS_SRC_ALPHA,
+                   .src_a = NVN_BLEND_FUNC_ONE, .dst_a = NVN_BLEND_FUNC_ZERO, .eq_rgb = NVN_BLEND_EQUATION_ADD, .eq_a = NVN_BLEND_EQUATION_ADD, .pad = 0x91a5};
+    memcpy(brec.bytes, &bs, sizeof bs);
+    state_bind_state(&brec);
+    EXPECT_EQ("state_bind_state zeroes blend_st upper padding bits", 0, (long long)S.blend[0].pad);
+    g_pso_dirty = 0;
+    bs.pad = 0x7f00; memcpy(brec.bytes, &bs, sizeof bs);
+    state_bind_state(&brec);
+    EXPECT_EQ("rebinding identical blend state with different upper padding bits stays clean", 0, g_pso_dirty);
+
+    pso_skey pad_ok = {0}, pad_dirty = {0}, pad_bad = {0};
+    strcpy(pad_ok.vs, "1111111111111111_b"); pad_ok.vs_stage = 0;
+    strcpy(pad_ok.fs, "cccccccccccccccc_b"); pad_ok.fs_stage = 1;
+    pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
+    pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
+    pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
+    pad_bad = pad_ok; pad_bad.k.pso_pad[0] = 1;
+    char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
+    pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
+    pso_skey msk_bad = msk; msk_bad.k.pso_pad[0] = 1; pso_skey_hex(&msk_bad, h_mbad);
+    NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
+    put(dir, @"pso_pad.tsv",
+        [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);
+    cap_lines = cap_skipped = 0;
+    cap_tasks = warm_parse_cap(@[pad_tsv], 0, &cap_lines, &cap_skipped);
+    EXPECT_EQ("warm_parse accepts clean row, deduplicates dirty blend_st.pad, and rejects non-zero pso_pad R and M rows", 1, cap_lines);
     unsetenv("DM_PSO_WARM_MAX");
 
     // Memory headroom and OS pressure budget checks (independent of DM_PSO_WARM_MAX)

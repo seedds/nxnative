@@ -1146,7 +1146,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 self.assertNotEqual(key5, key4)
                 self.assertEqual((dst5 / 'nro0.patched.bin').read_bytes(), b'patched:nro0-v2')
 
-                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
+                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=bbb\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
 

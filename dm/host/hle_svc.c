@@ -1093,9 +1093,57 @@ static void ue_region(uint64_t *r, int param) {
     LOG("[mem] Unreal's engine region: %.2f GB asked, %.2f GB of address space, what the alias region has room for", r[param] / 1073741824.0, cap / 1073741824.0);
     r[param] = r[1] = cap;
 }
+// ---- Snowdrop's three-pool page allocator ----
+// Snowdrop's constructor reserves one 12 GB region (4 GB large + 4 GB 512 KB + 4 GB 64 KB) and initializes the large allocator with a 65,536-page (4 GB) limit.
+// Mac (64 GB alias) and entitled iOS (16 GB alias) hold the untouched 12 GB layout, where no pool can outgrow 4 GB against the 3.21 GB application pool. When the alias
+// region cannot hold 12 GB (unentitled iOS's 4.375 GB, DM_ALIAS_SIZE, or region_check's DM_KEEP_ALIAS_CUTS=1), shrink the three stored range fields ([xS + field .. +0x10]:
+// 64 KB, 512 KB, large), the reservation/end registers (x0, xB) and the large allocator's page count (w5) together to the profile's snowdrop_pools (default 2048 512 1280 MB).
+#ifndef DM_GAME_SNOWDROP_LARGE
+#define DM_GAME_SNOWDROP_LARGE (2048ull << 20)
+#define DM_GAME_SNOWDROP_512K  (512ull << 20)
+#define DM_GAME_SNOWDROP_64K   (1280ull << 20)
+#endif
+#define SNOWDROP_POOL_ORIG  UINT64_C(0x100000000)   // 4 GB per range
+#define SNOWDROP_TOTAL_ORIG UINT64_C(0x300000000)   // 12 GB combined
+static _Atomic uint64_t g_snowdrop_large_pages = SNOWDROP_POOL_ORIG >> 16;   // 65,536 pages (4 GB)
+static void snowdrop_pools(uint64_t *r, int param) {
+    unsigned xs = (unsigned)param & 31u, xb = ((unsigned)param >> 5) & 31u;
+    size_t field = (size_t)((unsigned)param >> 10) << 3;
+    if (xs < 19 || xs > 28 || xb < 19 || xb > 28) die("OBS_SNOWDROP_POOLS bad registers xs=%u xb=%u", xs, xb);
+    const char *keep = getenv("DM_KEEP_ALIAS_CUTS");
+    int force_compact = keep && *keep && strcmp(keep, "0") != 0;
+    uint64_t room = alias_room();
+    if (!force_compact && room >= SNOWDROP_TOTAL_ORIG) {
+        r[0] = r[xb] = SNOWDROP_TOTAL_ORIG;
+        atomic_store(&g_snowdrop_large_pages, SNOWDROP_POOL_ORIG >> 16);
+        LOG("[mem] Snowdrop three-pool allocator: keeping native 12.00 GB (4 + 4 + 4 GB; %.2f GB alias room)", room / 1073741824.0);
+        return;
+    }
+    uint64_t *sizes = (uint64_t *)(uintptr_t)(r[xs] + field);
+    if (sizes[0] != SNOWDROP_POOL_ORIG || sizes[1] != SNOWDROP_POOL_ORIG || sizes[2] != SNOWDROP_POOL_ORIG) {
+        LOG("[RED] [mem] Snowdrop three-pool allocator fields at +%#zx do not hold 4 GB (%#llx %#llx %#llx); keeping native 12.00 GB",
+            field, (unsigned long long)sizes[0], (unsigned long long)sizes[1], (unsigned long long)sizes[2]);
+        r[0] = r[xb] = SNOWDROP_TOTAL_ORIG;
+        atomic_store(&g_snowdrop_large_pages, SNOWDROP_POOL_ORIG >> 16);
+        return;
+    }
+    uint64_t large = DM_GAME_SNOWDROP_LARGE, p512 = DM_GAME_SNOWDROP_512K, p64 = DM_GAME_SNOWDROP_64K;
+    uint64_t total = large + p512 + p64;
+    sizes[0] = p64; sizes[1] = p512; sizes[2] = large;
+    r[0] = r[xb] = total;
+    atomic_store(&g_snowdrop_large_pages, large >> 16);
+    LOG("[mem] Snowdrop three-pool allocator: %.2f GB (large %llu MB, 512 KB %llu MB, 64 KB %llu MB; %.2f GB alias room%s)",
+        total / 1073741824.0, (unsigned long long)(large >> 20), (unsigned long long)(p512 >> 20), (unsigned long long)(p64 >> 20),
+        room / 1073741824.0, force_compact ? ", DM_KEEP_ALIAS_CUTS" : "");
+}
+static void snowdrop_pages(uint64_t *r, int param) {
+    (void)param;
+    r[5] = atomic_load(&g_snowdrop_large_pages);
+}
 __attribute__((constructor)) static void regions_attach(void) {
     gate_obs_set(OBS_REGION_ASK, region_ask); gate_obs_set(OBS_REGION_GOT, region_got); gate_obs_set(OBS_REGION_FREE, region_free);
     gate_obs_set(OBS_STDALLOC_INIT, stdalloc_init); gate_obs_set(OBS_UE_REGION, ue_region);
+    gate_obs_set(OBS_SNOWDROP_POOLS, snowdrop_pools); gate_obs_set(OBS_SNOWDROP_PAGES, snowdrop_pages);
 }
 // Pages set in a bitmap's bits [lo, hi), a word at a time: a 62 GB region is 16 million pages, counted under g_map_lock, which every MapPhysicalMemory takes
 static uint64_t bits_set(_Atomic uint64_t *b, uint64_t lo, uint64_t hi) {

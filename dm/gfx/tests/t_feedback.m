@@ -462,6 +462,76 @@ static void tile_case(const char *dir) {
     printf("feedback tile read: %s\n", before == failed ? "PASS" : "FAIL");
     mtl_tex_release(&source);
 }
+// Integer attachments are never read from the tile (main0_f declares float4 [[color(k)]]), and a pass whose integer attachment mismatches main0's declared output class
+// stays off main0_f so pso_desc can still select main0_u (typed_fn) (#3741).
+static void int_tile_case(void) {
+    int before = failed, tid_flt = 665, tid_int = 666;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "constant int FX_0 [[function_constant(0)]];\n"
+         "constant bool FB_0 [[function_constant(32)]], FB_1 [[function_constant(33)]], FB_2 [[function_constant(34)]], FB_3 [[function_constant(35)]];\n"
+         "constant bool FB_4 [[function_constant(36)]], FB_5 [[function_constant(37)]], FB_6 [[function_constant(38)]], FB_7 [[function_constant(39)]];\n"
+         "constant bool OM_0_0 [[function_constant(64)]], OM_0_1 [[function_constant(65)]], OM_0_2 [[function_constant(66)]], OM_0_3 [[function_constant(67)]];\n"
+         "constant bool OM_0_4 [[function_constant(68)]], OM_0_5 [[function_constant(69)]], OM_0_6 [[function_constant(70)]], OM_0_7 [[function_constant(71)]];\n"
+         "constant bool OM_1_0 [[function_constant(72)]], OM_1_1 [[function_constant(73)]], OM_1_2 [[function_constant(74)]], OM_1_3 [[function_constant(75)]];\n"
+         "constant bool OM_1_4 [[function_constant(76)]], OM_1_5 [[function_constant(77)]], OM_1_6 [[function_constant(78)]], OM_1_7 [[function_constant(79)]];\n"
+         "struct VOut { float4 pos [[position]]; float4 m_4 [[user(locn4)]]; };\n"
+         "vertex VOut vs(uint i [[vertex_id]]) { VOut o; o.pos = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); o.m_4 = float4((o.pos.x + 1.0) * 0.5, (1.0 - o.pos.y) * 0.5, 0, 1); return o; }\n"
+         "struct FOut { float4 c0 [[color(0)]]; uint4 c1 [[color(1)]]; };\n"
+         "fragment FOut fs() { return {float4(1, 0, 0, 1), uint4(7, 0, 0, 0)}; }\n"
+         "struct FOutF { float4 c0 [[color(0), function_constant(OM_0_0)]]; uint4 c1 [[color(1), function_constant(OM_1_1)]]; };\n"
+         "fragment FOutF main0_f(float4 fb0 [[color(0), function_constant(FB_0)]]) {\n"
+         "    FOutF o = {};\n"
+         "    if (OM_0_0) o.c0 = (FX_0 == 0 && FB_0) ? fb0 : float4(1, 0, 0, 1);\n"
+         "    if (OM_1_1) o.c1 = uint4(7, 0, 0, 0);\n"
+         "    return o;\n"
+         "}\n" options:nil error:&e];
+    CHECK(lib != nil, "int_tile_case inline shader compiles");
+    if (!lib) { fprintf(stderr, "int_tile_case shader error: %s\n", e.localizedDescription.UTF8String); return; }
+    NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
+    vs->stage = 0; strcpy(vs->key, "0123456789abcdf0_b"); vs->fn = [lib newFunctionWithName:@"vs"]; vs->rf.pos_attr = -1; vs->rf.scr_locn = 1u << 4;
+    fs->stage = 1; strcpy(fs->key, "fedcba9876543219_b"); fs->fn = [lib newFunctionWithName:@"fs"];
+    fs->bflib = lib; fs->bflib_state = 1;
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    fs->rf.nfc = 1; fs->rf.fc_reg[0] = 0; fs->rf.fc_locn[0] = 4; fs->rf.fc_proj = 1;
+    fs->rf.nfo = 2; fs->rf.fo_color[0] = 0; fs->rf.fo_color[1] = 1;
+    fs->rf.color_known = 1; fs->rf.color_mask = 0x3;
+    tex_t flt, u32;
+    target(&flt, 99796);
+    target_format(&u32, 99797, NVN_FORMAT_R32UI, 1);
+    mtl_reg_tex(tid_flt, &flt, NULL); mtl_reg_tex(tid_int, &u32, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 2; R.rt.color[0] = &flt; R.rt.color[1] = &u32; S.chmask.mask = 0xffffffffu;
+    S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
+    // 1. Shader output classes match (target 0 float, target 1 uint), sampling integer target 1 -> fb_tile_plan refuses integer tile read (never builds a float read of R32Uint).
+    fs->rf.fcols_known = 1; fs->rf.fcols = 0x1; fs->rf.ucols = 0x2; fs->rf.scols = 0;
+    S.tex[1][0] = tid_int;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    uint64_t tile[4] = {0}; uint64_t waits = g_fb_tile_wait;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && tile[0] == 0 && g_fb_tile_wait == waits,
+          "fb_tile_plan refuses an integer attachment even when output classes match");
+    // 2. Sampling float target 0 while main0 declares float for integer target 1 -> pso_cls_cfmt rejects main0_f so typed_fn (main0_u) stays reachable.
+    fs->rf.fcols = 0x3; fs->rf.ucols = 0;
+    S.tex[1][0] = tid_flt;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && tile[0] == 0 && g_fb_tile_wait == waits,
+          "fb_tile_plan rejects main0_f when an integer target mismatches main0's declared output class");
+    // 3. When main0 declares uint for target 1 and only float target 0 is sampled -> tile read planning proceeds and its background pipeline builds cleanly.
+    fs->rf.fcols = 0x1; fs->rf.ucols = 0x2;
+    int tp0 = g_fb_tp_n;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && g_fb_tile_wait == waits + 1,
+          "fb_tile_plan allows float target 0 tile read when target 1 output class matches");
+    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n > tp0 && g_fb_tp[tp0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    CHECK(g_fb_tp_n > tp0 && g_fb_tp[tp0].done && g_fb_tp[tp0].ps != nil,
+          "float tile-read pipeline beside matched uint target compiles cleanly");
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 1 && (tile[0] & 1) && g_fb_tdesc.fbmask == 0x1,
+          "fb_tile_plan activates float target 0 tile read once built");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "int_tile_case GPU submission completed");
+    CHECK(!mtl_last_commit_error(), "int_tile_case GPU submission has no error");
+    printf("feedback integer tile guard: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&flt); mtl_tex_release(&u32);
+}
 // The channel mappings a tile read can stand for: the format's channels in place, the missing ones as they are or as the 0, 0, 1 a sample fills in
 static void swizzle_case(void) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm width:4 height:4 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
@@ -1655,6 +1725,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (pipeline) slot_case(pr, pipeline, 3, 3);
     image_view_case(pr);
     swizzle_case();
+    int_tile_case();
     if (argc == 2) { tile_case(argv[1]); fpos_case(argv[1]); tiled_case(argv[1]); om_case(argv[1]); }
     pool_depth_case();
     reuse_tables_case();

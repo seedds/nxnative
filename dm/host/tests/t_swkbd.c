@@ -4,7 +4,14 @@
 #include <stdio.h>
 
 Result swkbd_show(void *out, const void *arg, int (*input)(const char *, const char *, const char *, const char *, int, char *, int));
-int front_text_input(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) { (void)t; (void)s; (void)g; (void)i; (void)m; (void)o; (void)c; return -1; }
+static const char *front_reply; static char front_init[256]; static int front_calls;
+int front_text_input(const char *t, const char *s, const char *g, const char *i, int m, char *o, int c) {
+    (void)t; (void)s; (void)g; (void)m;
+    ++front_calls; snprintf(front_init, sizeof front_init, "%s", i ? i : "");
+    if (!front_reply) return -1;
+    snprintf(o, (size_t)c, "%s", front_reply);
+    return 1;
+}
 
 static int fails, checks;
 #define CHECK(c, ...) do { checks++; if (!(c)) { fails++; printf("  ✗ "); printf(__VA_ARGS__); printf("\n"); } } while (0)
@@ -25,6 +32,12 @@ static void inline_enter(const inline_enter_arg *arg) {
     ++inline_enters;
     CHECK(arg->length == 3 && arg->str[0] == 'K' && arg->str[1] == 'b' && arg->str[2] == 'd', "inline keyboard text differs");
 }
+// Changed-string calls as GRID Autosport reads them: the text inline, the length at +0x3ec and the cursor at +0x3f8
+typedef struct { uint16_t str[502]; int32_t length, dic_start, dic_end, cursor; } inline_changed_arg;
+static int inline_changes, inline_finished;
+static inline_changed_arg inline_changed_seen[4];
+static void inline_changed(const inline_changed_arg *arg) { if (inline_changes < 4) inline_changed_seen[inline_changes] = *arg; ++inline_changes; }
+static void inline_on_finished(void) { ++inline_finished; }
 
 static int sdk_major = 16;
 static size_t sdk_workbuf_offset = 0;
@@ -197,7 +210,69 @@ int main(void) {
     CHECK(calc(&keyboard) == 1 && inline_enters == 1, "second Calc must accept text and return to ready");
     CHECK(calc(&keyboard) == 1 && inline_enters == 1, "inline keyboard must deliver the text once");
     finalize(&keyboard);
+
+    printf("14 Appear is answered with the starting text, cleared on close/Disappear/Initialize/Finalize, and passed to front_text_input\n");
+    void (*set_changed)(void *, void (*)(const inline_changed_arg *)) = inline_hook("_ZN2nn5swkbd14InlineKeyboard24SetChangedStringCallbackEPFvPKNS0_16ChangedStringArgEE");
+    void (*set_finished)(void *, void (*)(void)) = inline_hook("_ZN2nn5swkbd14InlineKeyboard27SetFinishedKeyboardCallbackEPFvvE");
+    void (*set_text)(void *, const void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard12SetInputTextERKNS0_9InputTextE");
+    void (*disappear)(void *) = inline_hook("_ZN2nn5swkbd14InlineKeyboard9DisappearEv");
+    CHECK(set_changed && set_finished && set_text && disappear, "inline keyboard changed-string / finished / SetInputText / Disappear hooks are missing");
+    if (!set_changed || !set_finished || !set_text || !disappear) return 1;
+    inline_enters = 0; inline_changes = 0; inline_finished = 0;
+    init(&keyboard, NULL);
+    set_enter(&keyboard, inline_enter);
+    set_changed(&keyboard, inline_changed);
+    set_finished(&keyboard, inline_on_finished);
+    calc(&keyboard);
+    appear(&keyboard, NULL);   // no SetInputText: GRID Autosport v0 opens an empty name this way
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0 && inline_changed_seen[0].cursor == 0, "Appear's answer must be an empty changed-string call on the shown Calc");
+    CHECK(calc(&keyboard) == 1 && inline_changes == 2 && inline_changed_seen[1].length == 3 && inline_changed_seen[1].cursor == 3 && inline_enters == 1, "the typed text must follow in a second changed-string call");
+    CHECK(calc(&keyboard) == 1 && inline_changes == 2, "Appear must be answered once");
+    static const uint16_t hi[502] = {'H', 'i', 0};   // an InputText: the text inline
+    inline_changes = 0;
+    set_text(&keyboard, hi);
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 2 && inline_changed_seen[0].cursor == 2 && inline_changed_seen[0].str[0] == 'H' && inline_changed_seen[0].str[1] == 'i', "Appear's answer must hold the text SetInputText set");
+    CHECK(calc(&keyboard) == 1 && inline_changes == 2, "second Calc must finish the prompt");
+    inline_changes = 0;
+    appear(&keyboard, NULL);   // same resident keyboard, next prompt without SetInputText
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0, "closing a prompt must clear the previous SetInputText");
+    calc(&keyboard);
+    inline_changes = 0; inline_finished = 0;
+    set_text(&keyboard, hi);
+    appear(&keyboard, NULL);
+    disappear(&keyboard);
+    CHECK(calc(&keyboard) == 1 && inline_finished == 1 && inline_changes == 0, "Disappear before Calc must suppress Appear's echo");
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0, "Disappear must clear the text SetInputText set");
+    calc(&keyboard);
+    set_text(&keyboard, hi);
+    init(&keyboard, NULL); inline_changes = 0;
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0, "Initialize must clear the text SetInputText set");
+    calc(&keyboard);
+    set_text(&keyboard, hi);
+    finalize(&keyboard);
+    char keyboard2;
+    set_enter(&keyboard2, inline_enter); set_changed(&keyboard2, inline_changed); inline_changes = 0;
+    appear(&keyboard2, NULL);   // reuses freed slot without calling Initialize first
+    CHECK(calc(&keyboard2) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 0, "Finalize must clear the slot's SetInputText");
+    calc(&keyboard2);
+    finalize(&keyboard2);
     unsetenv("DM_KBD");
+    init(&keyboard, NULL); set_enter(&keyboard, inline_enter); set_changed(&keyboard, inline_changed);
+    calc(&keyboard);
+    front_reply = "Kbd"; front_calls = 0; front_init[0] = 0; inline_changes = 0;
+    set_text(&keyboard, hi);
+    appear(&keyboard, NULL);
+    CHECK(calc(&keyboard) == 3 && inline_changes == 1 && inline_changed_seen[0].length == 2, "shown Calc must echo SetInputText before front_text_input");
+    CHECK(calc(&keyboard) == 1 && front_calls == 1 && !strcmp(front_init, "Hi"), "front_text_input must receive SetInputText as its initial text");
+    front_calls = 0; front_init[0] = 0; inline_changes = 0;
+    appear(&keyboard, NULL);
+    calc(&keyboard);
+    CHECK(calc(&keyboard) == 1 && front_calls == 1 && front_init[0] == 0, "front_text_input must start empty on the next Appear without SetInputText");
+    front_reply = NULL;
+    finalize(&keyboard);
 
     printf("%s: %d/%d\n", fails ? "FAILED" : "all passed", checks - fails, checks);
     return fails != 0;

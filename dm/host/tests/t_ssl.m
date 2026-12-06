@@ -153,6 +153,13 @@ static void client_close_notify(void) {
     CHECK(handshake(0) == 0 && greeting(), "Auto context negotiates TLS 1.2");
     CHECK(say("CLOS"), "ask the server to verify our close_notify");
     close_tls(s, 0);
+    // SDK 11+ SslVersion_Auto packs an API version tag in bits 16..31 (major in 24..31, e.g. 0x03000001; plus minor in 16..23 on SDK 20.5+, e.g. 0x05010001).
+    s = open_tls_ver(1, "localhost", 0x03000001u);
+    CHECK(handshake(0) == 0 && greeting(), "SDK 14-16 tagged Auto context (0x03000001) negotiates TLS 1.2");
+    close_tls(s, 0);
+    s = open_tls_ver(1, "localhost", 0x05010001u);
+    CHECK(handshake(0) == 0 && greeting(), "SDK 20.5+ tagged Auto context (0x05010001) negotiates TLS 1.2");
+    close_tls(s, 0);
 }
 
 static void ip_literal_san(void) {
@@ -320,7 +327,19 @@ static void ids_and_validation(void) {
     CHECK(h_nssl_CnDestroy(g_conn) == 0 && h_ssl_CnId(g_conn, &id) == 0 && id == 0, "a destroyed connection has ID 0 again");
     CHECK(h_nssl_CtxDestroy(g_ctx) == 0 && h_ssl_CtxId(g_ctx, &id) == 0 && id == 0, "so does a destroyed context");
     CHECK(h_nssl_CtxCreate(g_ctx, 64) != 0, "a TLS 1.3-only context fails instead of being downgraded to 1.2");
-    CHECK(h_nssl_CtxCreate(g_ctx, 0x100u | 32u) != 0, "unknown upper SslVersion bits are rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000040u) != 0, "tagged TLS 1.3-only context still fails");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010040u) != 0, "SDK 20.5+ tagged TLS 1.3-only context still fails");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000000u) != 0, "API version tag without protocol flags is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010000u) != 0, "SDK 20.5+ API version tag without protocol flags is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x100u | 32u) != 0, "unknown protocol SslVersion bits are rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000101u) != 0, "tagged SslVersion with unknown protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010101u) != 0, "SDK 20.5+ tagged SslVersion with unknown protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x00000002u) != 0, "unknown low protocol bit is rejected");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x03000001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "SDK 14-16 SslVersion::Auto with API version tag 3 succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x05010001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "SDK 20.5+ SslVersion::Auto with major/minor tag (0x05010001) succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0x01000020u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "tagged explicit TlsV12 succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0xff000001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "max 8-bit API major tag with Auto succeeds");
+    CHECK(h_nssl_CtxCreate(g_ctx, 0xffff0001u) == 0 && h_nssl_CtxDestroy(g_ctx) == 0, "max 16-bit API version tag with Auto succeeds");
 }
 
 static int offline_checks(const char *label, int lan) {

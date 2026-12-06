@@ -27,8 +27,8 @@ mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000
 app_pool	0xCD500000
-# Snowdrop's large, 512 KB and 64 KB page ranges in MB (the rewriter's snowdrop_pools.py): the layout this game was tested on
-snowdrop_pools	2048	512	512
+# Snowdrop's compact large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (unentitled iOS; Mac and entitled iOS keep the native 12 GB via OBS_SNOWDROP_POOLS). A World 1-3 battle outgrew 512 MB of 64 KB pages (GitHub issue #3751), as Sparks of Hope did (#1010), so the 64 KB range is 1280 MB.
+snowdrop_pools	2048	512	1280
 # the NPDM declares 16 MB of system resource
 sys_resource	0x1000000
 

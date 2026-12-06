@@ -10,6 +10,8 @@ struct ContentView: View {
     @State private var showMoreBuildOptions = false
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
+    @State private var gameToClean: GameBundle?
+    @State private var gameWithoutSavedBuild: GameBundle?
 
     private var filteredGames: [GameBundle] {
         guard !searchText.isEmpty else { return state.games }
@@ -83,6 +85,33 @@ struct ContentView: View {
             Button("OK") { state.launchErrorMessage = nil }
         } message: {
             Text(state.launchErrorMessage ?? "")
+        }
+        .alert("No saved build settings", isPresented: Binding(
+            get: { gameWithoutSavedBuild != nil },
+            set: { if !$0 { gameWithoutSavedBuild = nil } }
+        )) {
+            Button("OK") { gameWithoutSavedBuild = nil }
+        } message: {
+            Text("\(gameWithoutSavedBuild?.name ?? "This game") was not built from this app yet. Build it once from the builder (Input: its NUP file or NSP folder); after that, Rebuild uses the same settings.")
+        }
+        .alert("Clean Build Folder", isPresented: Binding(
+            get: { state.cleanMessage != nil },
+            set: { if !$0 { state.cleanMessage = nil } }
+        )) {
+            Button("OK") { state.cleanMessage = nil }
+        } message: {
+            Text(state.cleanMessage ?? "")
+        }
+        .confirmationDialog("Delete the build folder of \(gameToClean?.name ?? "")?", isPresented: Binding(
+            get: { gameToClean != nil },
+            set: { if !$0 { gameToClean = nil } }
+        ), titleVisibility: .visible) {
+            Button("Delete Build Folder", role: .destructive) {
+                if let game = gameToClean { state.cleanBuildFolder(titleID: game.titleID, name: game.name) }
+                gameToClean = nil
+            }
+        } message: {
+            Text("\(gameToClean.flatMap { state.cleanableBuildFolder(for: $0)?.path } ?? "")\n\nThe app keeps working. The next build or Rebuild makes the folder again, from extraction on, so it takes longer.")
         }
     }
 
@@ -380,14 +409,16 @@ struct ContentView: View {
             HStack(spacing: 8) {
                 Text("Output")
                     .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Default: beside input", text: $state.buildConfig.outputPath)
+                TextField(state.appsFolder.isEmpty ? "Default: beside the build folder" : "Default: Apps folder, \(state.appsFolder)",
+                          text: $state.buildConfig.outputPath)
                     .textFieldStyle(.roundedBorder)
                 Button("Choose…") { pickOutputPath() }
             }
             HStack(spacing: 8) {
                 Text("Work Dir")
                     .font(.caption).foregroundStyle(.secondary).frame(width: 82, alignment: .leading)
-                TextField("Optional build cache folder (--work-dir)", text: $state.buildConfig.workDir)
+                TextField(state.buildsFolder.isEmpty ? "Optional build cache folder (--work-dir)" : "Default: Builds folder, \(state.buildsFolder)",
+                          text: $state.buildConfig.workDir)
                     .textFieldStyle(.roundedBorder)
                 Button("Choose…") { pickFolderInto($state.buildConfig.workDir) }
             }
@@ -431,6 +462,8 @@ struct ContentView: View {
                 Toggle("Prebake pipelines", isOn: $state.buildConfig.prebakePipelines)
                 Toggle("Motion", isOn: $state.buildConfig.enableMotion)
                 Toggle("Allow other Metal", isOn: $state.buildConfig.allowOtherMetal)
+                Toggle("Delete build folder after build", isOn: $state.buildConfig.cleanAfterBuild)
+                    .help("After a build that succeeded, delete the game's <title ID>_build folder. The app keeps working; the next build makes the folder again, from extraction on.")
             }
             .font(.caption)
         }
@@ -574,10 +607,15 @@ struct ContentView: View {
                         SimpleGameCard(
                             game: game,
                             isRunning: state.runningGameIDs.contains(game.id),
+                            freshness: state.freshness[game.id],
+                            canClean: !state.isBuilding && state.cleanableBuildFolder(for: game) != nil,
+                            canRebuild: !state.isBuilding && !state.runningGameIDs.contains(game.id),
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
-                            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) }
+                            onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
+                            onClean: { gameToClean = game },
+                            onRebuild: { if !state.rebuild(game) { gameWithoutSavedBuild = game } }
                         )
                     }
                 }
@@ -698,10 +736,15 @@ struct ContentView: View {
 private struct SimpleGameCard: View {
     let game: GameBundle
     let isRunning: Bool
+    let freshness: AppFreshness?
+    let canClean: Bool
+    let canRebuild: Bool
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
     let onReveal: () -> Void
+    let onClean: () -> Void
+    let onRebuild: () -> Void
     @State private var isHovering = false
 
     var body: some View {
@@ -710,6 +753,12 @@ private struct SimpleGameCard: View {
                 GameArtworkView(iconURL: game.iconURL, size: 96)
                     .frame(maxWidth: .infinity)
                     .padding(.top, 12)
+
+                if let freshness, let badge = FreshnessBadge(freshness) {
+                    badge
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .padding(8)
+                }
 
                 HStack(spacing: 4) {
                     if isRunning {
@@ -781,6 +830,15 @@ private struct SimpleGameCard: View {
             Divider()
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button("Reveal .app in Finder", action: onReveal)
+            Divider()
+            Button(freshness?.needsRebuild == true ? "Rebuild (shaders out of date)" : "Rebuild", action: onRebuild)
+                .disabled(!canRebuild)
+            Button("Clean Build Folder…", action: onClean)
+                .disabled(!canClean)
+            if let freshness {
+                Divider()
+                Text(freshness.summary)
+            }
         }
     }
 }

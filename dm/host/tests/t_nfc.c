@@ -166,6 +166,12 @@ int main(void) {
         // SetApplicationArea + Flush commits to disk and zeroes trailing bytes
         uint8_t five = 5;
         CHECK(set_area(&h, &five, 1) == RES_OK && flush(&h) == RES_OK, "flush commits the application area");
+        char area_file[640]; struct stat area_st;
+        snprintf(area_file, sizeof area_file, "%s/host/amiibo/04112233445566.area", sys);
+        CHECK(stat(area_file, &area_st) == 0 && area_st.st_size == (off_t)(4 + NFP_AREA_SIZE), "the application area file lives under DM_SYSTEM_DIR/host/amiibo");
+        setenv("DM_SYSTEM_DIR", "", 1);
+        CHECK(!nfp_area_path(area_file, sizeof area_file, 0), "an empty DM_SYSTEM_DIR does not resolve to /host/amiibo");
+        setenv("DM_SYSTEM_DIR", sys, 1);
         CHECK(unmount(&h) == RES_OK && stop(&h) == RES_OK, "unmount and stop");
         CHECK(!dm_amiibo_name(name, sizeof name) && enabled() == 0, "the detection that found it ends the scan and turns NFC off again");
         start(&h);

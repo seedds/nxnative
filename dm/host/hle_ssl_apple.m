@@ -202,11 +202,13 @@ uint32_t dm_ssl_finalize(void) { @autoreleasepool {
 uint32_t dm_ssl_context_create(void *object, unsigned version) { @autoreleasepool {
     if (!object) return DM_SSL_BAD_POINTER;
     if (!enabled()) return DM_SSL_FAIL;
-    // Horizon SslVersion flags: Auto (1), TlsV10 (8), TlsV11 (16), TlsV12 (32), TlsV13 (64). Reject unknown bits and TLS 1.3-only (SecureTransport caps at TLS 1.2).
-    if ((version & ~(1u | 8u | 16u | 32u | 64u)) || !(version & (1u | 8u | 16u | 32u))) return DM_SSL_FAIL;
+    // Horizon SslVersion flags: Auto (1), TlsV10 (8), TlsV11 (16), TlsV12 (32), TlsV13 (64) in the low 16 bits; bits 16..31 carry the SDK API version tag
+    // (major in 24..31 on SDK 11+, e.g. 0x02000001..0x05000001, plus minor in 16..23 on SDK 20.5+, e.g. 0x05010001). Reject unknown protocol bits and TLS 1.3-only (SecureTransport caps at TLS 1.2).
+    unsigned flags = version & 0xffffu;
+    if ((flags & ~(1u | 8u | 16u | 32u | 64u)) || !(flags & (1u | 8u | 16u | 32u))) return DM_SSL_FAIL;
     DmTlsContext *c = [DmTlsContext new];
     if (!c) return DM_SSL_FAIL;
-    c.version = version;
+    c.version = flags;
     pthread_once(&once, initialize_registry);
     dm_host_mutex_lock(&registry);
     if (contexts[key(object)] || contexts.count >= 64) { pthread_mutex_unlock(&registry); return DM_SSL_FAIL; }

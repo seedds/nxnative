@@ -1,4 +1,5 @@
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 #include <string.h>
 #include "nvn_obj.h"
@@ -32,6 +33,7 @@ static inline void pso_key_norm(pso_key *k, int merged) {
     for (int i = 0; i < 8; i++) {
         if (!merged && !k->cfmt[i]) { k->blend_en &= ~(1u << i); k->chmask &= ~(0xfu << (4 * i)); }
         if (!(k->blend_en >> i & 1)) memset(&k->blend[i], 0, sizeof k->blend[i]);
+        else k->blend[i].pad = 0;
     }
 }
 
@@ -64,8 +66,23 @@ static inline int pso_skey_parse(const char *hex, pso_skey *out) {
         if (a < 0 || b < 0) return -1;
         p[i / 2] = (uint8_t)(a << 4 | b);
     }
+    // Reject non-zero struct padding and unknown flag values (e.g. a fork or newer build reusing pso_pad):
+    // keeping them would prewarm pipelines under keys live draws can never match.
+    for (size_t i = offsetof(pso_skey, fz_desc) + sizeof out->fz_desc; i < offsetof(pso_skey, k); i++) if (p[i]) return -1;
+    if (out->merged > 1 || out->fz > 1 || out->k.atest > 1 || out->k.logic > 1 || out->k.border > 1 ||
+        out->k.early_read_only > 1 || out->k.pool_mark_off > 1 || out->k.pso_pad[0] || out->k.pso_pad[1]) return -1;
     pso_key_norm(&out->k, out->merged);
     return 0;
+}
+
+// The readable-tile entry point (<key>_bf / main0_f) declares every framebuffer-fetch input as float4 [[color(q)]].
+// Reading an integer attachment as float violates Metal's type-matching contract and crashes Apple's MTLCompilerService
+// (unable to legalize instruction in agc.read_framebuffer.Uint32...v4f32, #3741).
+static inline int pso_fz_valid(const pso_skey *sk) {
+    if (!sk->fz || sk->fz_desc.kind != 1) return 1;
+    for (int q = 0; q < 8; q++)
+        if ((sk->fz_desc.fbmask >> q & 1) && pso_color_int_kind(sk->k.cfmt[q])) return 0;
+    return 1;
 }
 
 // M rows carry their optional object shader separately. They never use a tile-specialized fragment or a vertex layout.

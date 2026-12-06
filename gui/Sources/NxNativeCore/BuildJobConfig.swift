@@ -42,6 +42,8 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var platform: BuildPlatform = .macApp
     public var outputPath: String = ""
     public var workDir: String = ""
+    /// `--build-root`: every game's build folders under `<this>/<title ID>_build`. Filled from Settings' Builds Folder.
+    public var buildRoot: String = ""
     public var aocDir: String = ""
     public var iconPath: String = ""
     public var fallbackIconPath: String = ""
@@ -67,8 +69,36 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
     public var allowOtherMetal: Bool = false
     public var allowShaderRegressions: Bool = false
     public var surveyOnly: Bool = false
+    /// GUI only (no script option): delete the game's build folder after a build that succeeded.
+    public var cleanAfterBuild: Bool = false
 
     public init() {}
+
+    /// This config with Settings' folders filling what it leaves empty: an empty Output becomes the Apps folder (with a trailing
+    /// `/`, so the script takes it as a folder, keeps the game's own app name, and stops if the drive is not connected), and an
+    /// empty Work Dir lets the Builds folder hold the build folder (`--build-root`).
+    public func applyingDefaultFolders(appsFolder: String, buildsFolder: String) -> BuildJobConfig {
+        var config = self
+        let apps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let builds = buildsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        if outputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !apps.isEmpty {
+            config.outputPath = apps.hasSuffix("/") ? apps : apps + "/"
+        }
+        if workDir.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && !builds.isEmpty {
+            config.buildRoot = builds
+        }
+        return config
+    }
+
+    /// Decodes a saved config, taking the defaults for keys it lacks (a config saved before a field was added).
+    public static func decodeLenient(_ data: Data) -> BuildJobConfig? {
+        guard let saved = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let defaultsData = try? JSONEncoder().encode(BuildJobConfig()),
+              var merged = try? JSONSerialization.jsonObject(with: defaultsData) as? [String: Any] else { return nil }
+        merged.merge(saved) { _, new in new }
+        guard let mergedData = try? JSONSerialization.data(withJSONObject: merged) else { return nil }
+        return try? JSONDecoder().decode(BuildJobConfig.self, from: mergedData)
+    }
 
     /// Heuristic: Switch 2 NUP files and extracted dump folders (containing base/exefs or exefs/) do not require `prod.keys`.
     public var likelyRequiresKeys: Bool {
@@ -146,6 +176,7 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
 
         appendOption(&args, "--out", outputPath)
         appendOption(&args, "--work-dir", workDir)
+        appendOption(&args, "--build-root", buildRoot)
         appendOption(&args, "--aoc-dir", aocDir)
         appendOption(&args, "--icon", iconPath)
         appendOption(&args, "--fallback-icon", fallbackIconPath)

@@ -38,6 +38,7 @@ struct GameDetailView: View {
     @State private var showingPreviousLog = false
     @State private var logRedOnly = false
     @State private var logSearch = ""
+    @State private var showNoSavedBuild = false
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
@@ -73,6 +74,11 @@ struct GameDetailView: View {
         }
         .onAppear { reloadAll() }
         .onChange(of: game.id) { _, _ in reloadAll() }
+        .alert("No saved build settings", isPresented: $showNoSavedBuild) {
+            Button("OK", role: .cancel) {}
+        } message: {
+            Text("\(game.name) was not built from this app yet. Build it once from the builder (Input: its NUP file or NSP folder); after that, Rebuild uses the same settings.")
+        }
         .onChange(of: showingPreviousLog) { _, _ in reloadLog() }
     }
 
@@ -111,6 +117,10 @@ struct GameDetailView: View {
                 .font(.caption.monospaced())
                 .foregroundStyle(.secondary)
 
+                if let freshness = state.freshness[game.id] {
+                    FreshnessLine(freshness: freshness)
+                }
+
                 if let result = state.lastSessionResults[game.id] {
                     HStack(spacing: 6) {
                         Image(systemName: result.outcome == "quit" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
@@ -141,6 +151,20 @@ struct GameDetailView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
+
+                    Button {
+                        if state.rebuild(game) {
+                            onBack()   // the builder card shows the progress
+                        } else {
+                            showNoSavedBuild = true
+                        }
+                    } label: {
+                        Label("Rebuild", systemImage: "hammer")
+                    }
+                    .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
+                    .disabled(state.isBuilding)
+                    .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
+                          ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
 
                     Menu {
                         Button("Launch with Native Settings Window") {

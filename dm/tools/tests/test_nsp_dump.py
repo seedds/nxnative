@@ -512,7 +512,7 @@ class Main(Base):
             def fake_kept(app_path, work):
                 kept_calls.append(app_path)
                 out = work / 'kept-icon.png'; out.write_bytes(b'kept-png'); return out
-            def fake_say_game(app, name, version, bundle_id, out, icon):
+            def fake_say_game(app, name, version, bundle_id, out, icon, build=None):
                 game_events.append((out, icon))
             src_stub = {'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''),
                         'gl_capture': (False, ''), 'gl_fixed': (False, ''), 'ue_decode': (False, ''),

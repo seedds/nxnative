@@ -25,11 +25,12 @@ final class BuildEventAndConfigTests: XCTestCase {
             XCTFail("Expected progress event")
         }
 
-        let gameLine = #"{"ev":"game","t":1700000003.0,"title_id":"010015100b514000","name":"Super Mario Bros. Wonder","version":"1.0.1","bundle_id":"org.nxnative.010015100b514000","out":"/tmp/Wonder.app","icon":"/tmp/icon.jpg"}"#
+        let gameLine = #"{"ev":"game","t":1700000003.0,"title_id":"010015100b514000","name":"Super Mario Bros. Wonder","version":"1.0.1","bundle_id":"org.nxnative.010015100b514000","out":"/tmp/Wonder.app","icon":"/tmp/icon.jpg","build":"/tmp/010015100B514000_build"}"#
         if case .game(let g)? = BuildEvent.parse(line: gameLine) {
             XCTAssertEqual(g.titleID, "010015100B514000")
             XCTAssertEqual(g.name, "Super Mario Bros. Wonder")
             XCTAssertEqual(g.outPath, "/tmp/Wonder.app")
+            XCTAssertEqual(g.buildPath, "/tmp/010015100B514000_build")
             XCTAssertEqual(g.iconPath, "/tmp/icon.jpg")
         } else {
             XCTFail("Expected game event")

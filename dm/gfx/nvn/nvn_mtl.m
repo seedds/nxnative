@@ -347,6 +347,18 @@ static int gpu_err_has(NSError *e, NSInteger code, int depth) {
     for (NSError *u in e.underlyingErrors) if (gpu_err_has(u, code, depth + 1)) return 1;
     return 0;
 }
+// A merged Metal 4 commit packs every command buffer's error into NSMultipleUnderlyingErrorsKey, so a commit that hung carries both the guilty hang/fault and trailing InnocentVictim discards (issue #3747).
+// Inspect each node's own localizedDescription and recurse into underlyingErrors: return 1 only when every underlying error is InnocentVictim (and optionally SubmissionsIgnored / AccessRevoked).
+static int gpu_err_only_victim(NSError *e, int include_ignored, int depth) {
+    if (!e || depth > 3) return 0;
+    NSString *d = e.localizedDescription;
+    if ([d containsString:@"InnocentVictim"]) return 1;
+    if (include_ignored && ([d containsString:@"SubmissionsIgnored"] || (e.code == MTL4CommandQueueErrorAccessRevoked && [e.domain isEqualToString:MTL4CommandQueueErrorDomain]))) return 1;
+    NSArray<NSError *> *u = e.underlyingErrors;
+    if (!u.count) return 0;
+    for (NSError *c in u) if (!gpu_err_only_victim(c, include_ignored, depth + 1)) return 0;
+    return 1;
+}
 static void gpu_lost_check(NSError *e, const char *where) {
     if (!e || atomic_load(&g_gpu_lost) || !gpu_err_has(e, MTL4CommandQueueErrorAccessRevoked, 0) || atomic_exchange(&g_gpu_lost, 1)) return;
     gpu_keep_wake();
@@ -4451,7 +4463,7 @@ uint64_t mtl_sub_commit(void) {
         gpu_tag_done(gpu_f, cb.GPUStartTime, cb.GPUEndTime);
         if (ws_on()) ws_fb(fence, cb.GPUEndTime);
         uint64_t c0 = 0, c1 = 0; if (seg_ts()) { c0 = gpu_s_guest_ns(cb.GPUStartTime); c1 = gpu_s_guest_ns(cb.GPUEndTime); }
-        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = [cb.error.description containsString:@"InnocentVictim"]; if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: frame %llu; since the last submission: passes +%llu, first texture uploads +%llu, re-uploads +%llu, serial table changes +%llu; deferred-release queue %lu", (unsigned long long)fence, (unsigned long long)cctx.frame, (unsigned long long)cctx.dpass, (unsigned long long)cctx.dup, (unsigned long long)cctx.dreup, (unsigned long long)cctx.dser, cctx.nd); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
+        if (cb.error) { atomic_store(&g_last_commit_error, 1); res_top_once(cb.error); static int n, nv; int victim = gpu_err_only_victim(cb.error, 0, 0); if (victim ? nv++ < 1 : n++ < 8) MLOG("[RED] command buffer error details fence=%llu: %s | GPU %.3f→%.3f", (unsigned long long)fence, cb.error.description.UTF8String, cb.GPUStartTime, cb.GPUEndTime); if (!victim) MLOG("[RED] state of the failed submission fence=%llu: frame %llu; since the last submission: passes +%llu, first texture uploads +%llu, re-uploads +%llu, serial table changes +%llu; deferred-release queue %lu", (unsigned long long)fence, (unsigned long long)cctx.frame, (unsigned long long)cctx.dpass, (unsigned long long)cctx.dup, (unsigned long long)cctx.dreup, (unsigned long long)cctx.dser, cctx.nd); MLOG("[RED] command buffer execution error: %s", cb.error.localizedDescription.UTF8String); }
         char where[64]; snprintf(where, sizeof where, "fence %llu, its last command buffer", (unsigned long long)fence); cbs_feedback(cbs, cb.error, where);
         gpu_lost_check(lost_test ? gpu_lost_test_error() : cb.error, "submission");
         post_complete(fence, c0, c1);
@@ -19643,14 +19655,13 @@ static void cbs_report(const cbs_list *l, const char *where, uint64_t nth) {   /
          l->nz > 0 ? l->z[0] : "", l->nz > 1 ? "; " : "", l->nz > 1 ? l->z[1] : "", l->nz > 2 ? "; " : "", l->nz > 2 ? l->z[2] : "", l->nz > 3 ? "; " : "", l->nz > 3 ? l->z[3] : "", (unsigned long long)g_za_total);
 }
 static void cbs_feedback(cbs_list *l, NSError *err, const char *where) {   // from a command buffer's feedback handler; owns l
-    if (err && l) { NSString *d = err.description;
-        if (![d containsString:@"InnocentVictim"] && ![d containsString:@"SubmissionsIgnored"]) {
-            pthread_mutex_lock(&g_cbs_mu);
-            uint64_t nth = ++g_cbs_failures;
-            cbs_tally_add(l);
-            if (nth <= CBS_REPORTS) cbs_report(l, where, nth);
-            pthread_mutex_unlock(&g_cbs_mu);
-        } }
+    if (err && l && !gpu_err_only_victim(err, 1, 0)) {
+        pthread_mutex_lock(&g_cbs_mu);
+        uint64_t nth = ++g_cbs_failures;
+        cbs_tally_add(l);
+        if (nth <= CBS_REPORTS) cbs_report(l, where, nth);
+        pthread_mutex_unlock(&g_cbs_mu);
+    }
     free(l);
 }
 // A uniform slot bound shorter than its shader reads it at fixed offsets (nvn_rbind.fixw, the translator's count): Maxwell gives 0 for a read past a constant buffer's size, and games

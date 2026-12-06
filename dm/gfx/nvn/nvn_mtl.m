@@ -10083,6 +10083,8 @@ static _Atomic int g_warm_bg;   // the prewarm runs beside the game (no prepare 
 static _Atomic int g_warm_stop;   // the process is ending (mtl_warm_stop): the prewarm takes no more lines
 static _Atomic uint64_t g_warm_shaders, g_warm_rps, g_warm_mps, g_warm_cps, g_warm_skip_fz, g_warm_skip_stale;   // the prewarm's workers count into them
 static id<MTLRenderPipelineState> mtk_build(const pso_key *, NvShader *, NvShader *, NvShader *, NSError **, int *);
+static id<MTLFunction> mtk_nop_fragment(void);
+static MTL4MeshRenderPipelineDescriptor *mtk_desc4(MTLRenderPipelineDescriptor *d, NvShader *ts, NvShader *ms, id<MTLFunction> ff, int off);
 static _Atomic uint64_t g_mtk_arch, g_mtk_built, g_mtk_dev;   // native mesh pipelines (mtk_build, all threads): taken from the pipeline archive, built and captured for it (arch_harvest), built with no Metal 4 descriptor (not kept)
 static uint64_t g_warm_claim_shaders, g_warm_claim_rps, g_warm_claim_cps;
 static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const uint8_t *lmap);
@@ -10196,12 +10198,26 @@ static void pso_user_record(const char *fmt, ...) {
 // of them was noted last. Which one that is depends on the order the prewarm's workers and the draws load them, so a key by file name changed from one start to the next and the
 // index missed bases the archive held: Cuphead compiled 8 or 9 of its 28 prewarm bases again at every start. By content, any of them gives the same key, and the pipeline is the same:
 // one compile serves them all. A library with no name (one made from source: the diagnostic overrides, embedded kernels) has no key and is looked up in the files without an index
-static char g_lib_tag;
+static char g_lib_tag, g_lib_sha256, g_lib_file;
 static id<MTLLibrary> lib_tag(id<MTLLibrary> lib, NSString *name) { if (lib && name) objc_setAssociatedObject(lib, &g_lib_tag, name, OBJC_ASSOCIATION_COPY_NONATOMIC); return lib; }
 static NSString *lib_digest(const void *p, size_t n) {
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(p, (CC_LONG)n, h);
     char hex[33]; for (int i = 0; i < 16; i++) snprintf(hex + 2 * i, 3, "%02x", h[i]);
     return @(hex);
+}
+static id<MTLLibrary> lib_tag_bytes(id<MTLLibrary> lib, const void *p, size_t n) {
+    if (!lib) return nil;
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(p, (CC_LONG)n, h);
+    char low[33], up[65];
+    for (int i = 0; i < 16; i++) snprintf(low + 2 * i, 3, "%02x", h[i]);
+    for (int i = 0; i < 32; i++) snprintf(up + 2 * i, 3, "%02X", h[i]);
+    objc_setAssociatedObject(lib, &g_lib_tag, @(low), OBJC_ASSOCIATION_COPY_NONATOMIC);
+    objc_setAssociatedObject(lib, &g_lib_sha256, @(up), OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return lib;
+}
+static id<MTLLibrary> lib_mark_file(id<MTLLibrary> lib, NSString *path) {
+    if (lib && path.lastPathComponent.length) objc_setAssociatedObject(lib, &g_lib_file, path.lastPathComponent, OBJC_ASSOCIATION_COPY_NONATOMIC);
+    return lib;
 }
 // Metal retains a library's input data while its functions live. Borrowing one file mapping per library kept tens of thousands of separate VM regions in #2965's restricted iOS task
 // map. For packed shader images (b-<chain>.img), msl_image_whole_init maps the image once when the task map fits it plus a 2 GiB reserve and hands Metal dispatch_data subranges:
@@ -10223,7 +10239,6 @@ static int lib_copy_mode(void) {
 static int lib_copy_forced(void) { return lib_copy_mode() == 1; }
 static int lib_borrow(void) { int m = lib_copy_mode(); return m == 2 || (m == 0 && TARGET_OS_OSX); }
 static id<MTLLibrary> lib_from_slice(dispatch_data_t whole, const void *bytes, size_t off, size_t sz, NSError **err) {
-    NSString *tag = lib_digest(bytes, sz);
     dispatch_data_t d = dispatch_data_create_subrange(whole, off, sz);
     if (!d) {
         atomic_fetch_add_explicit(&g_lib_data_fails, 1, memory_order_relaxed);
@@ -10231,7 +10246,7 @@ static id<MTLLibrary> lib_from_slice(dispatch_data_t whole, const void *bytes, s
         if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
         return nil;
     }
-    id<MTLLibrary> lib = lib_tag([g_dev newLibraryWithData:d error:err], tag);
+    id<MTLLibrary> lib = lib_tag_bytes([g_dev newLibraryWithData:d error:err], bytes, sz);
     if (lib) {
         atomic_fetch_add_explicit(&g_lib_data_n, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_lib_data_bytes, (uint64_t)sz, memory_order_relaxed);
@@ -10240,7 +10255,7 @@ static id<MTLLibrary> lib_from_slice(dispatch_data_t whole, const void *bytes, s
 }
 static id<MTLLibrary> lib_from_map(msl_map f, NSError **err) {
     size_t sz = f.size;
-    NSString *tag = lib_digest(f.data, sz);
+    uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(f.data, (CC_LONG)sz, h);
     dispatch_data_t d;
     if (lib_borrow()) {
         void *base = f.base; size_t base_len = f.base_len;
@@ -10256,8 +10271,13 @@ static id<MTLLibrary> lib_from_map(msl_map f, NSError **err) {
         if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:ENOMEM userInfo:nil];
         return nil;
     }
-    id<MTLLibrary> lib = lib_tag([g_dev newLibraryWithData:d error:err], tag);
+    id<MTLLibrary> lib = [g_dev newLibraryWithData:d error:err];
     if (lib) {
+        char low[33], up[65];
+        for (int i = 0; i < 16; i++) snprintf(low + 2 * i, 3, "%02x", h[i]);
+        for (int i = 0; i < 32; i++) snprintf(up + 2 * i, 3, "%02X", h[i]);
+        objc_setAssociatedObject(lib, &g_lib_tag, @(low), OBJC_ASSOCIATION_COPY_NONATOMIC);
+        objc_setAssociatedObject(lib, &g_lib_sha256, @(up), OBJC_ASSOCIATION_COPY_NONATOMIC);
         atomic_fetch_add_explicit(&g_lib_data_n, 1, memory_order_relaxed);
         atomic_fetch_add_explicit(&g_lib_data_bytes, (uint64_t)sz, memory_order_relaxed);
     }
@@ -10272,8 +10292,8 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
             int ws = atomic_load_explicit(&sl->whole_state, memory_order_acquire);
             if (ws == 0) ws = msl_image_whole_init_slot(slot, img);
             if (ws == 1 && x->b && x->a <= sl->len && x->b <= sl->len - x->a)
-                return lib_from_slice(g_msl_slot_data[slot], sl->base + x->a, (size_t)x->a, (size_t)x->b, err);
-            if (msl_image_map(img, x, &f)) return lib_from_map(f, err);
+                return lib_mark_file(lib_from_slice(g_msl_slot_data[slot], sl->base + x->a, (size_t)x->a, (size_t)x->b, err), path);
+            if (msl_image_map(img, x, &f)) return lib_mark_file(lib_from_map(f, err), path);
         }
         NSString *live = !x ? live_artifact(path.lastPathComponent) : nil;
         if (live) {
@@ -10298,7 +10318,7 @@ static id<MTLLibrary> lib_from_file(NSString *path, NSError **err) {
     if (fd < 0 || fstat(fd, &st) || st.st_size <= 0) { if (fd >= 0) close(fd); if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"cannot open %@", path]}]; return nil; }
     size_t len = (size_t)st.st_size; void *m = mmap(NULL, len, PROT_READ, MAP_PRIVATE, fd, 0); int map_errno = errno; close(fd);
     if (m == MAP_FAILED) { if (err) *err = [NSError errorWithDomain:NSPOSIXErrorDomain code:map_errno userInfo:@{NSLocalizedDescriptionKey: [NSString stringWithFormat:@"mmap failed %@", path]}]; return nil; }
-    return lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err);
+    return lib_mark_file(lib_from_map((msl_map){.data = m, .size = len, .base = m, .base_len = len}, err), path);
 }
 // NVN depth mode (nvnDeviceSetDepthMode): every vertex library has two entry points (dmsh_entry.py vs_depth): main0 rewrites z for the GL convention (near = -w, NVN's default),
 // main0_z leaves z as is (near = 0, which Link's Awakening, 13 Sentinels and Engage set). Loading picks by the mode the game set, so no game needs a setting for it.
@@ -10327,6 +10347,47 @@ void mtl_set_depth_zero(int on) {
 // The Metal 4 function descriptor of each function pipelines are built from (pso_build): MTL4Compiler takes a library, an entry name and the constant values a function was
 // specialized with, not an MTLFunction, so every function made from a library is noted here as it is made. A function with no note (the diagnostic fragment overrides
 // DM_NVN_HILITE and DM_NVN_MAGSCAN) keeps the MTLDevice path
+// Function constant entries mirrored on MTLFunctionConstantValues and MTL4SpecializedFunctionDescriptor so descriptor export (DM_PSO_PREBUILD=export)
+// emits exact metal4-pipelines-script constant_values without relying on private APIs or parsing NSObject.description
+static int g_pre_tool;
+static char g_fc_key;
+static os_unfair_lock g_fc_lock = OS_UNFAIR_LOCK_INIT;
+static NSMutableDictionary<MTLFunctionConstantValues *, NSDictionary *> *g_fc_map;
+static void fc_record(MTLFunctionConstantValues *cv, NSDictionary *m) {
+    if (!g_pre_tool || !cv) return;
+    NSDictionary *snap = m.count ? [m copy] : @{};
+    os_unfair_lock_lock(&g_fc_lock);
+    if (!g_fc_map) g_fc_map = [NSMutableDictionary dictionary];
+    g_fc_map[cv] = snap;
+    os_unfair_lock_unlock(&g_fc_lock);
+}
+static NSDictionary<NSNumber *, NSArray *> *fc_lookup(MTLFunctionConstantValues *cv) {
+    if (!cv) return @{};
+    os_unfair_lock_lock(&g_fc_lock);
+    NSDictionary *m = g_fc_map[cv];
+    os_unfair_lock_unlock(&g_fc_lock);
+    return m;
+}
+static void fc_set_bool(MTLFunctionConstantValues *cv, NSUInteger idx, BOOL v) {
+    [cv setConstantValue:&v type:MTLDataTypeBool atIndex:idx];
+    if (!g_pre_tool) return;
+    NSMutableDictionary<NSNumber *, NSArray *> *m = objc_getAssociatedObject(cv, &g_fc_key);
+    if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &g_fc_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    m[@(idx)] = @[@"ConstantBool", v ? @YES : @NO];
+}
+static void fc_set_int(MTLFunctionConstantValues *cv, NSUInteger idx, int v) {
+    [cv setConstantValue:&v type:MTLDataTypeInt atIndex:idx];
+    if (!g_pre_tool) return;
+    NSMutableDictionary<NSNumber *, NSArray *> *m = objc_getAssociatedObject(cv, &g_fc_key);
+    if (!m) { m = [NSMutableDictionary dictionary]; objc_setAssociatedObject(cv, &g_fc_key, m, OBJC_ASSOCIATION_RETAIN_NONATOMIC); }
+    m[@(idx)] = @[@"ConstantInt", @(v)];
+}
+static MTL4SpecializedFunctionDescriptor *fn4_spec_desc(MTL4LibraryFunctionDescriptor *ld, MTLFunctionConstantValues *cv) {
+    MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new];
+    sd.functionDescriptor = ld; sd.constantValues = cv;
+    fc_record(cv, objc_getAssociatedObject(cv, &g_fc_key));
+    return sd;
+}
 static os_unfair_lock g_fn4_lock = OS_UNFAIR_LOCK_INIT;
 static NSMapTable *g_fn4;   // id<MTLFunction> → MTL4FunctionDescriptor
 static id<MTLFunction> fn4_note(id<MTLFunction> f, id<MTLLibrary> lib, NSString *name, MTLFunctionConstantValues *cv) {
@@ -10335,8 +10396,7 @@ static id<MTLFunction> fn4_note(id<MTLFunction> f, id<MTLLibrary> lib, NSString 
     // so publishing cv=nil would race concurrent Metal 4 pipeline builds (validateWithDevice abort: "cannot be used to build a pipeline state").
     if (!cv && f.functionConstantsDictionary.count) return f;
     MTL4LibraryFunctionDescriptor *ld = [MTL4LibraryFunctionDescriptor new]; ld.library = lib; ld.name = name;
-    MTL4FunctionDescriptor *d = ld;
-    if (cv) { MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; d = sd; }
+    MTL4FunctionDescriptor *d = cv ? (MTL4FunctionDescriptor *)fn4_spec_desc(ld, cv) : ld;
     os_unfair_lock_lock(&g_fn4_lock);
     if (!g_fn4) g_fn4 = [[NSMapTable alloc] initWithKeyOptions:NSPointerFunctionsStrongMemory | NSPointerFunctionsObjectPointerPersonality valueOptions:NSPointerFunctionsStrongMemory capacity:0];   // by identity: a function made again from the same library and name (other constants: bf_fn) is another function
     if (!cv && [[g_fn4 objectForKey:f] isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) { os_unfair_lock_unlock(&g_fn4_lock); return f; }
@@ -10390,7 +10450,7 @@ static int mwa_on(void) {
     return v;
 }
 static void fc_set_mwa(MTLFunctionConstantValues *cv, NSDictionary *fc) {
-    if (fc[@"dm_mwa3_fc"]) { BOOL on = mwa_on() ? YES : NO; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:DMSH_MWA_FC]; }
+    if (fc[@"dm_mwa3_fc"]) fc_set_bool(cv, DMSH_MWA_FC, mwa_on() ? YES : NO);
 }
 // Loads an entry point from lib and records its Metal 4 descriptor in one step, specializing defaults before touching g_fn4 so no concurrent thread ever sees an unspecialized
 // descriptor for a function that declares function constants. Sets dm_blend_off = false and dm_mwa3_fc = mwa_on() explicitly when declared so the base descriptor and FN_OFF_BORDER match the offline pair archive.
@@ -10401,9 +10461,9 @@ static id<MTLFunction> fn_load(id<MTLLibrary> lib, NSString *name, NSError **e) 
     NSDictionary *fc = f.functionConstantsDictionary;
     if (!fc.count) return fn4_note(f, lib, name, nil);
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    if (fc[@"dm_blend_off"]) { BOOL no = NO; [cv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC]; }
-    if (fc[@"dm_pool_mark_off"]) { BOOL no = NO; [cv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_POOL_MARK_FC]; }
-    if (fc[@"dm_sparse_off"]) { BOOL no = NO; [cv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_SPARSE_OFF_FC]; }
+    if (fc[@"dm_blend_off"]) fc_set_bool(cv, DMSH_BLEND_OFF_FC, NO);
+    if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
+    if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, NO);
     fc_set_mwa(cv, fc);
     return fn_spec(lib, name, cv, e);
 }
@@ -10454,7 +10514,12 @@ static FnOff *fn_off(id<MTLFunction> f, int mask) {
         MTLFunctionConstantValues *cv = nil;
         if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
             MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fd;
-            cv = [sd.constantValues copy]; fd = sd.functionDescriptor;
+            cv = [sd.constantValues copy];
+            if (g_pre_tool && cv) {
+                NSDictionary *orig = fc_lookup(sd.constantValues);
+                if (orig.count) objc_setAssociatedObject(cv, &g_fc_key, [orig mutableCopy], OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            }
+            fd = sd.functionDescriptor;
         }
         MTL4LibraryFunctionDescriptor *ld = [fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] ? (MTL4LibraryFunctionDescriptor *)fd : nil;
         // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): the descriptor's name is set when it is made (fn4_note refuses a nil name, pre_fn takes the name its function was made from) and never changed
@@ -10462,9 +10527,11 @@ static FnOff *fn_off(id<MTLFunction> f, int mask) {
         int border = (mask & FN_OFF_BORDER) && fc[@"dm_border_off"], blend = (mask & FN_OFF_BLEND) && fc[@"dm_blend_off"], pmark = (mask & FN_OFF_POOL_MARK) && fc[@"dm_pool_mark_off"], sparse = (mask & FN_OFF_SPARSE) && fc[@"dm_sparse_off"];
         if (!border && !blend && !pmark && !sparse) { o->none = 1; return nil; }
         if (!cv) { cv = [MTLFunctionConstantValues new]; fc_set_mwa(cv, fc); }
-        BOOL yes = YES; if (border) [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BORDER_FC]; if (blend) [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC]; if (pmark) [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_POOL_MARK_FC]; if (sparse) [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_SPARSE_OFF_FC];
-        MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv;
-        o->cv = cv; o->d4 = sd;
+        if (border) fc_set_bool(cv, DMSH_BORDER_FC, YES);
+        if (blend) fc_set_bool(cv, DMSH_BLEND_OFF_FC, YES);
+        if (pmark) fc_set_bool(cv, DMSH_POOL_MARK_FC, YES);
+        if (sparse) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
+        o->cv = cv; o->d4 = fn4_spec_desc(ld, cv);
         return o;
     }
 }
@@ -13935,11 +14002,14 @@ static int pso_cls(const pso_key *k, NvShader *fs, uint32_t *cls) { return pso_c
 // operation (lo: DMSH_TYPED_LOGIC_FC), dual-source blending (du: DMSH_TYPED_DUAL_FC), depth-output stripping (nd: DMSH_TYPED_DEPTH_FC = !nd), and attachment n read where bit n of targets is set (DMSH_LOGIC_FC + n: dmsh_logic.py);
 // every constant set, those the function does not declare left aside by Metal: the typed-output entry point's (typed_fn) and fn's logic operation entry point's (lo_fn). A function object of its own per set
 static id<MTLFunction> side_spec(id<MTLLibrary> lib, NSString *name, uint32_t cls, int at, int lo, int du, int nd, uint32_t targets, NSError **e) {
-    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new]; bool a = at, l = lo, d = du, wd = !nd;
-    for (int n = 0; n < 8; n++) { bool u = cls >> n & 1, si = cls >> (8 + n) & 1, on = targets >> n & 1;
-        [cv setConstantValue:&u type:MTLDataTypeBool atIndex:DMSH_UINT_FC + n]; [cv setConstantValue:&si type:MTLDataTypeBool atIndex:DMSH_SINT_FC + n]; [cv setConstantValue:&on type:MTLDataTypeBool atIndex:DMSH_LOGIC_FC + n]; }
-    [cv setConstantValue:&a type:MTLDataTypeBool atIndex:DMSH_TYPED_ALPHA_FC]; [cv setConstantValue:&l type:MTLDataTypeBool atIndex:DMSH_TYPED_LOGIC_FC];
-    [cv setConstantValue:&d type:MTLDataTypeBool atIndex:DMSH_TYPED_DUAL_FC]; [cv setConstantValue:&wd type:MTLDataTypeBool atIndex:DMSH_TYPED_DEPTH_FC];
+    MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
+    for (int n = 0; n < 8; n++) {
+        fc_set_bool(cv, DMSH_UINT_FC + n, (cls >> n & 1) != 0);
+        fc_set_bool(cv, DMSH_SINT_FC + n, (cls >> (8 + n) & 1) != 0);
+        fc_set_bool(cv, DMSH_LOGIC_FC + n, (targets >> n & 1) != 0);
+    }
+    fc_set_bool(cv, DMSH_TYPED_ALPHA_FC, at != 0); fc_set_bool(cv, DMSH_TYPED_LOGIC_FC, lo != 0);
+    fc_set_bool(cv, DMSH_TYPED_DUAL_FC, du != 0); fc_set_bool(cv, DMSH_TYPED_DEPTH_FC, !nd);
     fc_set_mwa(cv, [lib newFunctionWithName:name].functionConstantsDictionary);
     return fn_lib_spec(lib, name, cv, e);
 }
@@ -15115,7 +15185,7 @@ static void arch_compact_pick(NSArray<NSString *> *paths) {   // at the open: th
     int per[9] = {0}, top = -1;
     for (NSString *p in paths) per[arch_tier(p)]++;
     for (int t = 0; t < 8; t++) if (per[t] > PSO_ARCH_COMPACT) top = t;
-    if (top < 0 || !arch_compact_allowed()) return;
+    if (top < 0 || g_pre_tool || !arch_compact_allowed()) return;   // the prebuild tool: every file goes to the app as it is (a compaction would compile its bases again)
     if (!(g_compact_state = calloc(paths.count + 1, 1))) return;   // no memory for it: no compaction this run
     for (NSUInteger i = 0; i < paths.count; i++) if (arch_tier(paths[i]) <= top) g_compact_state[i] = 1;
     g_compact_files = paths; g_compact_enabled = 1;
@@ -16470,12 +16540,12 @@ static MTL4FunctionDescriptor *pre_fn(id<MTLLibrary> lib, NSString *name) {   //
     NSDictionary *fc = f.functionConstantsDictionary;
     if (!fc.count) return ld;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    if (fc[@"dm_border_off"]) { BOOL yes = YES; [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_BORDER_FC]; }
-    if (fc[@"dm_blend_off"]) { BOOL no = NO; [cv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_BLEND_OFF_FC]; }
-    if (fc[@"dm_pool_mark_off"]) { BOOL no = NO; [cv setConstantValue:&no type:MTLDataTypeBool atIndex:DMSH_POOL_MARK_FC]; }
-    if (fc[@"dm_sparse_off"]) { BOOL yes = YES; [cv setConstantValue:&yes type:MTLDataTypeBool atIndex:DMSH_SPARSE_OFF_FC]; }
+    if (fc[@"dm_border_off"]) fc_set_bool(cv, DMSH_BORDER_FC, YES);
+    if (fc[@"dm_blend_off"]) fc_set_bool(cv, DMSH_BLEND_OFF_FC, NO);
+    if (fc[@"dm_pool_mark_off"]) fc_set_bool(cv, DMSH_POOL_MARK_FC, NO);
+    if (fc[@"dm_sparse_off"]) fc_set_bool(cv, DMSH_SPARSE_OFF_FC, YES);
     fc_set_mwa(cv, fc);
-    MTL4SpecializedFunctionDescriptor *sd = [MTL4SpecializedFunctionDescriptor new]; sd.functionDescriptor = ld; sd.constantValues = cv; return sd;
+    return fn4_spec_desc(ld, cv);
 }
 static NSDictionary *pre_json(NSString *key) { NSData *d = msl_data([NSString stringWithFormat:@"%@/%@_b.json", msl_dir_at(msl_lib_index(key)), key]); return d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil; }
 // The base of one pair as the draws make it (pso_desc_pull / pso_desc), or nil when the pair is left to the draws. Call inside an autorelease pool
@@ -17538,6 +17608,396 @@ static int pre_bundle_out(NSString *out, long lines) {
     if (!ok) MLOG("[RED] pipeline prebuild: the files for the app are incomplete (%d not usable, %d missing keys, capturing %s)", bad, missing, atomic_load(&g_arch_cap_off) ? "stopped" : "went on");
     return ok ? 1 : 2;
 }
+// ---- Direct descriptor export (DM_PSO_PREBUILD=export): emits metal4-pipelines-script(5) JSON descriptors and arch_key values without invoking MTL4Compiler ----
+static NSString *mtl4_vfmt_str(MTLVertexFormat f) {
+    switch (f) {
+        case MTLVertexFormatInvalid: return @"Invalid";
+        case MTLVertexFormatUChar: return @"UChar"; case MTLVertexFormatUChar2: return @"UChar2"; case MTLVertexFormatUChar3: return @"UChar3"; case MTLVertexFormatUChar4: return @"UChar4";
+        case MTLVertexFormatChar: return @"Char"; case MTLVertexFormatChar2: return @"Char2"; case MTLVertexFormatChar3: return @"Char3"; case MTLVertexFormatChar4: return @"Char4";
+        case MTLVertexFormatUCharNormalized: return @"UCharNormalized"; case MTLVertexFormatUChar2Normalized: return @"UChar2Normalized"; case MTLVertexFormatUChar3Normalized: return @"UChar3Normalized"; case MTLVertexFormatUChar4Normalized: return @"UChar4Normalized";
+        case MTLVertexFormatCharNormalized: return @"CharNormalized"; case MTLVertexFormatChar2Normalized: return @"Char2Normalized"; case MTLVertexFormatChar3Normalized: return @"Char3Normalized"; case MTLVertexFormatChar4Normalized: return @"Char4Normalized";
+        case MTLVertexFormatUShort: return @"UShort"; case MTLVertexFormatUShort2: return @"UShort2"; case MTLVertexFormatUShort3: return @"UShort3"; case MTLVertexFormatUShort4: return @"UShort4";
+        case MTLVertexFormatShort: return @"Short"; case MTLVertexFormatShort2: return @"Short2"; case MTLVertexFormatShort3: return @"Short3"; case MTLVertexFormatShort4: return @"Short4";
+        case MTLVertexFormatUShortNormalized: return @"UShortNormalized"; case MTLVertexFormatUShort2Normalized: return @"UShort2Normalized"; case MTLVertexFormatUShort3Normalized: return @"UShort3Normalized"; case MTLVertexFormatUShort4Normalized: return @"UShort4Normalized";
+        case MTLVertexFormatShortNormalized: return @"ShortNormalized"; case MTLVertexFormatShort2Normalized: return @"Short2Normalized"; case MTLVertexFormatShort3Normalized: return @"Short3Normalized"; case MTLVertexFormatShort4Normalized: return @"Short4Normalized";
+        case MTLVertexFormatHalf: return @"Half"; case MTLVertexFormatHalf2: return @"Half2"; case MTLVertexFormatHalf3: return @"Half3"; case MTLVertexFormatHalf4: return @"Half4";
+        case MTLVertexFormatFloat: return @"Float"; case MTLVertexFormatFloat2: return @"Float2"; case MTLVertexFormatFloat3: return @"Float3"; case MTLVertexFormatFloat4: return @"Float4";
+        case MTLVertexFormatInt: return @"Int"; case MTLVertexFormatInt2: return @"Int2"; case MTLVertexFormatInt3: return @"Int3"; case MTLVertexFormatInt4: return @"Int4";
+        case MTLVertexFormatUInt: return @"UInt"; case MTLVertexFormatUInt2: return @"UInt2"; case MTLVertexFormatUInt3: return @"UInt3"; case MTLVertexFormatUInt4: return @"UInt4";
+        case MTLVertexFormatInt1010102Normalized: return @"Int1010102Normalized"; case MTLVertexFormatUInt1010102Normalized: return @"UInt1010102Normalized";
+        case MTLVertexFormatUChar4Normalized_BGRA: return @"UChar4Normalized_BGRA"; case MTLVertexFormatFloatRG11B10: return @"FloatRG11B10";
+        default: return nil;
+    }
+}
+static NSString *mtl4_step_str(MTLVertexStepFunction s) {
+    switch (s) {
+        case MTLVertexStepFunctionConstant: return @"Constant"; case MTLVertexStepFunctionPerVertex: return @"PerVertex";
+        case MTLVertexStepFunctionPerInstance: return @"PerInstance"; case MTLVertexStepFunctionPerPatch: return @"PerPatch";
+        case MTLVertexStepFunctionPerPatchControlPoint: return @"PerPatchControlPoint"; default: return nil;
+    }
+}
+static NSString *mtl4_topo_str(MTLPrimitiveTopologyClass t) {
+    switch (t) {
+        case MTLPrimitiveTopologyClassUnspecified: return @"Unspecified"; case MTLPrimitiveTopologyClassPoint: return @"Point";
+        case MTLPrimitiveTopologyClassLine: return @"Line"; case MTLPrimitiveTopologyClassTriangle: return @"Triangle"; default: return nil;
+    }
+}
+static NSString *mtl4_pfmt_str(MTLPixelFormat f) {
+    switch (f) {
+        case MTLPixelFormatInvalid: return @"Invalid"; case MTLPixelFormatUnspecialized: return @"Unspecialized";
+        case MTLPixelFormatA8Unorm: return @"A8Unorm";
+        case MTLPixelFormatR8Unorm: return @"R8Unorm"; case MTLPixelFormatR8Unorm_sRGB: return @"R8Unorm_sRGB"; case MTLPixelFormatR8Snorm: return @"R8Snorm"; case MTLPixelFormatR8Uint: return @"R8Uint"; case MTLPixelFormatR8Sint: return @"R8Sint";
+        case MTLPixelFormatR16Unorm: return @"R16Unorm"; case MTLPixelFormatR16Snorm: return @"R16Snorm"; case MTLPixelFormatR16Uint: return @"R16Uint"; case MTLPixelFormatR16Sint: return @"R16Sint"; case MTLPixelFormatR16Float: return @"R16Float";
+        case MTLPixelFormatRG8Unorm: return @"RG8Unorm"; case MTLPixelFormatRG8Unorm_sRGB: return @"RG8Unorm_sRGB"; case MTLPixelFormatRG8Snorm: return @"RG8Snorm"; case MTLPixelFormatRG8Uint: return @"RG8Uint"; case MTLPixelFormatRG8Sint: return @"RG8Sint";
+        case MTLPixelFormatB5G6R5Unorm: return @"B5G6R5Unorm"; case MTLPixelFormatA1BGR5Unorm: return @"A1BGR5Unorm"; case MTLPixelFormatABGR4Unorm: return @"ABGR4Unorm"; case MTLPixelFormatBGR5A1Unorm: return @"BGR5A1Unorm";
+        case MTLPixelFormatR32Uint: return @"R32Uint"; case MTLPixelFormatR32Sint: return @"R32Sint"; case MTLPixelFormatR32Float: return @"R32Float";
+        case MTLPixelFormatRG16Unorm: return @"RG16Unorm"; case MTLPixelFormatRG16Snorm: return @"RG16Snorm"; case MTLPixelFormatRG16Uint: return @"RG16Uint"; case MTLPixelFormatRG16Sint: return @"RG16Sint"; case MTLPixelFormatRG16Float: return @"RG16Float";
+        case MTLPixelFormatRGBA8Unorm: return @"RGBA8Unorm"; case MTLPixelFormatRGBA8Unorm_sRGB: return @"RGBA8Unorm_sRGB"; case MTLPixelFormatRGBA8Snorm: return @"RGBA8Snorm"; case MTLPixelFormatRGBA8Uint: return @"RGBA8Uint"; case MTLPixelFormatRGBA8Sint: return @"RGBA8Sint";
+        case MTLPixelFormatBGRA8Unorm: return @"BGRA8Unorm"; case MTLPixelFormatBGRA8Unorm_sRGB: return @"BGRA8Unorm_sRGB";
+        case MTLPixelFormatRGB10A2Unorm: return @"RGB10A2Unorm"; case MTLPixelFormatRGB10A2Uint: return @"RGB10A2Uint"; case MTLPixelFormatRG11B10Float: return @"RG11B10Float"; case MTLPixelFormatRGB9E5Float: return @"RGB9E5Float"; case MTLPixelFormatBGR10A2Unorm: return @"BGR10A2Unorm";
+        case MTLPixelFormatRG32Uint: return @"RG32Uint"; case MTLPixelFormatRG32Sint: return @"RG32Sint"; case MTLPixelFormatRG32Float: return @"RG32Float";
+        case MTLPixelFormatRGBA16Unorm: return @"RGBA16Unorm"; case MTLPixelFormatRGBA16Snorm: return @"RGBA16Snorm"; case MTLPixelFormatRGBA16Uint: return @"RGBA16Uint"; case MTLPixelFormatRGBA16Sint: return @"RGBA16Sint"; case MTLPixelFormatRGBA16Float: return @"RGBA16Float";
+        case MTLPixelFormatRGBA32Uint: return @"RGBA32Uint"; case MTLPixelFormatRGBA32Sint: return @"RGBA32Sint"; case MTLPixelFormatRGBA32Float: return @"RGBA32Float";
+        case MTLPixelFormatBGRA10_XR: return @"BGRA10_XR"; case MTLPixelFormatBGRA10_XR_sRGB: return @"BGRA10_XR_sRGB"; case MTLPixelFormatBGR10_XR: return @"BGR10_XR"; case MTLPixelFormatBGR10_XR_sRGB: return @"BGR10_XR_sRGB";
+        default: return nil;
+    }
+}
+static NSString *mtl4_bfac_str(MTLBlendFactor f) {
+    switch (f) {
+        case MTLBlendFactorZero: return @"Zero"; case MTLBlendFactorOne: return @"One";
+        case MTLBlendFactorSourceColor: return @"SourceColor"; case MTLBlendFactorOneMinusSourceColor: return @"OneMinusSourceColor";
+        case MTLBlendFactorSourceAlpha: return @"SourceAlpha"; case MTLBlendFactorOneMinusSourceAlpha: return @"OneMinusSourceAlpha";
+        case MTLBlendFactorDestinationColor: return @"DestinationColor"; case MTLBlendFactorOneMinusDestinationColor: return @"OneMinusDestinationColor";
+        case MTLBlendFactorDestinationAlpha: return @"DestinationAlpha"; case MTLBlendFactorOneMinusDestinationAlpha: return @"OneMinusDestinationAlpha";
+        case MTLBlendFactorSourceAlphaSaturated: return @"SourceAlphaSaturated";
+        case MTLBlendFactorBlendColor: return @"BlendColor"; case MTLBlendFactorOneMinusBlendColor: return @"OneMinusBlendColor";
+        case MTLBlendFactorBlendAlpha: return @"BlendAlpha"; case MTLBlendFactorOneMinusBlendAlpha: return @"OneMinusBlendAlpha";
+        case MTLBlendFactorSource1Color: return @"Source1Color"; case MTLBlendFactorOneMinusSource1Color: return @"OneMinusSource1Color";
+        case MTLBlendFactorSource1Alpha: return @"Source1Alpha"; case MTLBlendFactorOneMinusSource1Alpha: return @"OneMinusSource1Alpha";
+        case MTLBlendFactorUnspecialized: return @"Unspecialized"; default: return nil;
+    }
+}
+static NSString *mtl4_bop_str(MTLBlendOperation o) {
+    switch (o) {
+        case MTLBlendOperationAdd: return @"Add"; case MTLBlendOperationSubtract: return @"Subtract"; case MTLBlendOperationReverseSubtract: return @"ReverseSubtract";
+        case MTLBlendOperationMin: return @"Min"; case MTLBlendOperationMax: return @"Max"; case MTLBlendOperationUnspecialized: return @"Unspecialized"; default: return nil;
+    }
+}
+static NSString *mtl4_wmask_str(MTLColorWriteMask m) {
+    if (m == MTLColorWriteMaskUnspecialized) return @"Unspecialized";
+    if (m == MTLColorWriteMaskNone) return @"None";
+    if (m == MTLColorWriteMaskAll) return @"All";
+    NSMutableArray<NSString *> *parts = [NSMutableArray arrayWithCapacity:4];
+    if (m & MTLColorWriteMaskRed) [parts addObject:@"Red"];
+    if (m & MTLColorWriteMaskGreen) [parts addObject:@"Green"];
+    if (m & MTLColorWriteMaskBlue) [parts addObject:@"Blue"];
+    if (m & MTLColorWriteMaskAlpha) [parts addObject:@"Alpha"];
+    return parts.count ? [parts componentsJoinedByString:@" "] : @"None";
+}
+@interface Mtl4Export : NSObject {
+@public
+    NSMutableDictionary<NSString *, NSDictionary *> *libs_map, *lfns_map, *sfns_map;
+    NSMutableArray<NSDictionary *> *libs_arr, *lfns_arr, *sfns_arr, *pipelines;
+    NSMutableSet<NSString *> *seen;
+    NSUInteger n_render, n_mesh, n_compute, n_skipped;
+}
+@end
+@implementation Mtl4Export @end
+static NSString *mtl4_export_fn(Mtl4Export *ex, MTL4FunctionDescriptor *fd) {
+    if (!fd) return nil;
+    if ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class]) {
+        MTL4LibraryFunctionDescriptor *ld = (MTL4LibraryFunctionDescriptor *)fd;
+        NSString *sha = ld.library ? objc_getAssociatedObject(ld.library, &g_lib_sha256) : nil;
+        if (!sha || !ld.name.length) return nil;
+        if (!ex->libs_map[sha]) {
+            NSString *file = objc_getAssociatedObject(ld.library, &g_lib_file);
+            NSDictionary *entry = @{@"label": sha, @"path": file ?: [@"_Path_not_available_for_lib_from_data_with_UUID_" stringByAppendingString:sha]};
+            ex->libs_map[sha] = entry; [ex->libs_arr addObject:entry];
+        }
+        NSString *label = [NSString stringWithFormat:@"%@.%@", sha, ld.name];
+        if (!ex->lfns_map[label]) {
+            NSDictionary *entry = @{@"label": label, @"library": sha, @"name": ld.name};
+            ex->lfns_map[label] = entry; [ex->lfns_arr addObject:entry];
+        }
+        return [@"fnd:" stringByAppendingString:label];
+    }
+    if ([fd isKindOfClass:MTL4SpecializedFunctionDescriptor.class]) {
+        MTL4SpecializedFunctionDescriptor *sd = (MTL4SpecializedFunctionDescriptor *)fd;
+        NSString *base_ref = mtl4_export_fn(ex, sd.functionDescriptor);
+        if (!base_ref) return nil;
+        NSDictionary<NSNumber *, NSArray *> *fc = fc_lookup(sd.constantValues);
+        if (!fc) return nil;
+        NSArray<NSNumber *> *idxs = [fc.allKeys sortedArrayUsingSelector:@selector(compare:)];
+        NSMutableArray<NSDictionary *> *cvals = [NSMutableArray arrayWithCapacity:idxs.count];
+        for (NSNumber *idx in idxs) {
+            NSArray *tv = fc[idx];
+            [cvals addObject:@{@"id_type": @"FunctionConstantIndex", @"id": @{@"data": idx}, @"value_type": tv[0], @"value": @{@"data": tv[1]}}];
+        }
+        NSMutableDictionary *spec = [NSMutableDictionary dictionaryWithObjectsAndKeys:base_ref, @"function_descriptor", cvals, @"constant_values", nil];
+        if (sd.specializedName.length) spec[@"specialized_name"] = sd.specializedName;
+        NSData *canon = [NSJSONSerialization dataWithJSONObject:spec options:NSJSONWritingSortedKeys error:nil];
+        if (!canon) return nil;
+        NSString *label = [@"S" stringByAppendingString:lib_digest(canon.bytes, canon.length)];
+        if (!ex->sfns_map[label]) {
+            spec[@"label"] = label;
+            ex->sfns_map[label] = spec; [ex->sfns_arr addObject:spec];
+        }
+        return [@"fnd:" stringByAppendingString:label];
+    }
+    return nil;
+}
+static NSArray<NSDictionary *> *mtl4_export_colors(MTL4RenderPipelineColorAttachmentDescriptorArray *ca, int *ok) {
+    int max_i = -1;
+    for (int i = 0; i < 8; i++) if (ca[(NSUInteger)i].pixelFormat != MTLPixelFormatInvalid) max_i = i;
+    if (max_i < 0) return nil;
+    NSMutableArray<NSDictionary *> *arr = [NSMutableArray arrayWithCapacity:(NSUInteger)(max_i + 1)];
+    for (int i = 0; i <= max_i; i++) {
+        MTL4RenderPipelineColorAttachmentDescriptor *a = ca[(NSUInteger)i];
+        if (a.pixelFormat == MTLPixelFormatInvalid) { [arr addObject:@{}]; continue; }
+        if (a.pixelFormat == MTLPixelFormatUnspecialized) {
+            [arr addObject:@{@"pixel_format": @"Unspecialized", @"write_mask": @"Unspecialized", @"blending_state": @"Unspecialized",
+                             @"alpha_blend_operation": @"Unspecialized", @"rgb_blend_operation": @"Unspecialized",
+                             @"destination_alpha_blend_factor": @"Unspecialized", @"destination_rgb_blend_factor": @"Unspecialized",
+                             @"source_alpha_blend_factor": @"Unspecialized", @"source_rgb_blend_factor": @"Unspecialized"}];
+            continue;
+        }
+        NSString *pf = mtl4_pfmt_str(a.pixelFormat);
+        if (!pf) { *ok = 0; return nil; }
+        NSMutableDictionary *c = [NSMutableDictionary dictionaryWithObjectsAndKeys:pf, @"pixel_format", mtl4_wmask_str(a.writeMask), @"write_mask", nil];
+        if (a.blendingState == MTL4BlendStateEnabled) {
+            NSString *sr = mtl4_bfac_str(a.sourceRGBBlendFactor), *dr = mtl4_bfac_str(a.destinationRGBBlendFactor), *ro = mtl4_bop_str(a.rgbBlendOperation);
+            NSString *sa = mtl4_bfac_str(a.sourceAlphaBlendFactor), *da = mtl4_bfac_str(a.destinationAlphaBlendFactor), *ao = mtl4_bop_str(a.alphaBlendOperation);
+            if (!sr || !dr || !ro || !sa || !da || !ao) { *ok = 0; return nil; }
+            c[@"blending_state"] = @"Enabled";
+            c[@"source_rgb_blend_factor"] = sr; c[@"destination_rgb_blend_factor"] = dr; c[@"rgb_blend_operation"] = ro;
+            c[@"source_alpha_blend_factor"] = sa; c[@"destination_alpha_blend_factor"] = da; c[@"alpha_blend_operation"] = ao;
+        } else if (a.blendingState == MTL4BlendStateUnspecialized) {
+            c[@"blending_state"] = @"Unspecialized";
+        }
+        [arr addObject:c];
+    }
+    return arr;
+}
+static NSDictionary *mtl4_export_vdesc(MTLVertexDescriptor *vd, int *ok) {
+    if (!vd) return nil;
+    int max_a = -1, max_l = -1;
+    for (int i = 0; i < 31; i++) {
+        if (vd.attributes[(NSUInteger)i].format != MTLVertexFormatInvalid) max_a = i;
+        MTLVertexBufferLayoutDescriptor *l = vd.layouts[(NSUInteger)i];
+        if (l.stride != 0 || l.stepFunction != MTLVertexStepFunctionPerVertex || l.stepRate != 1) max_l = i;
+    }
+    if (max_a < 0 && max_l < 0) return nil;
+    NSMutableDictionary *out = [NSMutableDictionary dictionaryWithCapacity:2];
+    if (max_a >= 0) {
+        NSMutableArray *attrs = [NSMutableArray arrayWithCapacity:(NSUInteger)(max_a + 1)];
+        for (int i = 0; i <= max_a; i++) {
+            MTLVertexAttributeDescriptor *a = vd.attributes[(NSUInteger)i];
+            if (a.format == MTLVertexFormatInvalid) { [attrs addObject:@{}]; continue; }
+            NSString *fs = mtl4_vfmt_str(a.format);
+            if (!fs) { *ok = 0; return nil; }
+            NSMutableDictionary *ad = [NSMutableDictionary dictionaryWithObject:fs forKey:@"format"];
+            if (a.offset) ad[@"offset"] = @((unsigned long long)a.offset);
+            if (a.bufferIndex) ad[@"buffer_index"] = @((unsigned long long)a.bufferIndex);
+            [attrs addObject:ad];
+        }
+        out[@"attributes"] = attrs;
+    }
+    if (max_l >= 0) {
+        NSMutableArray *lays = [NSMutableArray arrayWithCapacity:(NSUInteger)(max_l + 1)];
+        for (int i = 0; i <= max_l; i++) {
+            MTLVertexBufferLayoutDescriptor *l = vd.layouts[(NSUInteger)i];
+            if (l.stride == 0 && l.stepFunction == MTLVertexStepFunctionPerVertex && l.stepRate == 1) { [lays addObject:@{}]; continue; }
+            NSString *ss = mtl4_step_str(l.stepFunction);
+            if (!ss) { *ok = 0; return nil; }
+            NSMutableDictionary *ld = [NSMutableDictionary dictionaryWithCapacity:3];
+            if (l.stride) ld[@"stride"] = @((unsigned long long)l.stride);
+            if (l.stepFunction != MTLVertexStepFunctionPerVertex) ld[@"step_function"] = ss;
+            if (l.stepRate != 1) ld[@"step_rate"] = @((unsigned long long)l.stepRate);
+            [lays addObject:ld];
+        }
+        out[@"layouts"] = lays;
+    }
+    return out;
+}
+static int mtl4_export_add(Mtl4Export *ex, MTL4PipelineDescriptor *d) {
+    NSString *kind = nil; NSMutableDictionary *pd = [NSMutableDictionary dictionary]; int ok = 1;
+    if ([d isKindOfClass:MTL4RenderPipelineDescriptor.class]) {
+        MTL4RenderPipelineDescriptor *r = (MTL4RenderPipelineDescriptor *)d;
+        kind = @"render_pipeline_descriptors";
+        NSString *vf = mtl4_export_fn(ex, r.vertexFunctionDescriptor);
+        if (!vf) return 0;
+        pd[@"vertex_function_descriptor"] = vf;
+        if (r.fragmentFunctionDescriptor) {
+            NSString *ff = mtl4_export_fn(ex, r.fragmentFunctionDescriptor);
+            if (!ff) return 0;
+            pd[@"fragment_function_descriptor"] = ff;
+        }
+        NSDictionary *vd = mtl4_export_vdesc(r.vertexDescriptor, &ok);
+        if (!ok) return 0;
+        if (vd) pd[@"vertex_descriptor"] = vd;
+        if (r.inputPrimitiveTopology != MTLPrimitiveTopologyClassUnspecified) {
+            NSString *ts = mtl4_topo_str(r.inputPrimitiveTopology); if (!ts) return 0;
+            pd[@"input_primitive_topology"] = ts;
+        }
+        if (r.maxVertexAmplificationCount > 1) pd[@"max_vertex_amplification_count"] = @((unsigned long long)r.maxVertexAmplificationCount);
+        if (!r.rasterizationEnabled) pd[@"rasterization_enabled"] = @NO;
+        if (r.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled) pd[@"alpha_to_coverage_state"] = @"Enabled";
+        if (r.alphaToOneState == MTL4AlphaToOneStateEnabled) pd[@"alpha_to_one_state"] = @"Enabled";
+        if (r.rasterSampleCount > 1) pd[@"raster_sample_count"] = @((unsigned long long)r.rasterSampleCount);
+        if (r.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited) pd[@"color_attachment_mapping_state"] = @"Inherited";
+        NSArray *ca = mtl4_export_colors(r.colorAttachments, &ok);
+        if (!ok) return 0;
+        if (ca) pd[@"color_attachments"] = ca;
+    } else if ([d isKindOfClass:MTL4MeshRenderPipelineDescriptor.class]) {
+        MTL4MeshRenderPipelineDescriptor *m = (MTL4MeshRenderPipelineDescriptor *)d;
+        kind = @"mesh_render_pipeline_descriptors";
+        NSString *mf = mtl4_export_fn(ex, m.meshFunctionDescriptor);
+        if (!mf) return 0;
+        pd[@"mesh_function_descriptor"] = mf;
+        if (m.objectFunctionDescriptor) {
+            NSString *of = mtl4_export_fn(ex, m.objectFunctionDescriptor);
+            if (!of) return 0;
+            pd[@"object_function_descriptor"] = of;
+        }
+        if (m.fragmentFunctionDescriptor) {
+            NSString *ff = mtl4_export_fn(ex, m.fragmentFunctionDescriptor);
+            if (!ff) return 0;
+            pd[@"fragment_function_descriptor"] = ff;
+        }
+        if (m.maxTotalThreadsPerObjectThreadgroup) pd[@"max_total_threads_per_object_threadgroup"] = @((unsigned long long)m.maxTotalThreadsPerObjectThreadgroup);
+        if (m.maxTotalThreadsPerMeshThreadgroup) pd[@"max_total_threads_per_mesh_threadgroup"] = @((unsigned long long)m.maxTotalThreadsPerMeshThreadgroup);
+        if (m.payloadMemoryLength) pd[@"payload_memory_length"] = @((unsigned long long)m.payloadMemoryLength);
+        if (m.maxTotalThreadgroupsPerMeshGrid) pd[@"max_total_threadgroups_per_mesh_grid"] = @((unsigned long long)m.maxTotalThreadgroupsPerMeshGrid);
+        if (m.objectThreadgroupSizeIsMultipleOfThreadExecutionWidth) pd[@"object_threadgroup_size_is_multiple_of_thread_execution_width"] = @YES;
+        if (m.meshThreadgroupSizeIsMultipleOfThreadExecutionWidth) pd[@"mesh_threadgroup_size_is_multiple_of_thread_execution_width"] = @YES;
+        if (m.maxVertexAmplificationCount > 1) pd[@"max_vertex_amplification_count"] = @((unsigned long long)m.maxVertexAmplificationCount);
+        if (!m.rasterizationEnabled) pd[@"rasterization_enabled"] = @NO;
+        if (m.alphaToCoverageState == MTL4AlphaToCoverageStateEnabled) pd[@"alpha_to_coverage_state"] = @"Enabled";
+        if (m.alphaToOneState == MTL4AlphaToOneStateEnabled) pd[@"alpha_to_one_state"] = @"Enabled";
+        if (m.rasterSampleCount > 1) pd[@"raster_sample_count"] = @((unsigned long long)m.rasterSampleCount);
+        if (m.colorAttachmentMappingState == MTL4LogicalToPhysicalColorAttachmentMappingStateInherited) pd[@"color_attachment_mapping_state"] = @"Inherited";
+        NSArray *ca = mtl4_export_colors(m.colorAttachments, &ok);
+        if (!ok) return 0;
+        if (ca) pd[@"color_attachments"] = ca;
+    } else if ([d isKindOfClass:MTL4ComputePipelineDescriptor.class]) {
+        MTL4ComputePipelineDescriptor *c = (MTL4ComputePipelineDescriptor *)d;
+        kind = @"compute_pipeline_descriptors";
+        NSString *cf = mtl4_export_fn(ex, c.computeFunctionDescriptor);
+        if (!cf) return 0;
+        pd[@"compute_function_descriptor"] = cf;
+        if (c.maxTotalThreadsPerThreadgroup) pd[@"max_total_threads_per_threadgroup"] = @((unsigned long long)c.maxTotalThreadsPerThreadgroup);
+        if (c.threadGroupSizeIsMultipleOfThreadExecutionWidth) pd[@"threadgroup_size_is_multiple_of_thread_execution_width"] = @YES;
+    } else return 0;
+    uint64_t key = arch_key(d);
+    NSString *key_hex = key ? [NSString stringWithFormat:@"%016llx", (unsigned long long)key] : @"";
+    NSString *dedup = key ? [NSString stringWithFormat:@"%@:%@", kind, key_hex] : nil;
+    if (!dedup) {
+        NSData *canon = [NSJSONSerialization dataWithJSONObject:pd options:NSJSONWritingSortedKeys error:nil];
+        if (!canon) return 0;
+        dedup = [NSString stringWithFormat:@"%@:u:%@", kind, lib_digest(canon.bytes, canon.length)];
+    }
+    if ([ex->seen containsObject:dedup]) return 1;
+    [ex->seen addObject:dedup];
+    [ex->pipelines addObject:@{@"kind": kind, @"key": key_hex, @"desc": pd}];
+    if ([kind isEqualToString:@"render_pipeline_descriptors"]) ex->n_render++;
+    else if ([kind isEqualToString:@"mesh_render_pipeline_descriptors"]) ex->n_mesh++;
+    else ex->n_compute++;
+    return 1;
+}
+static NSArray<MTL4PipelineDescriptor *> *pre_export_task(WarmTask *t) {
+    @autoreleasepool {
+        int zero = atomic_load(&g_depth_zero); uint32_t gen = atomic_load(&g_depth_dev_gen);
+        NSMutableArray<MTL4PipelineDescriptor *> *out = [NSMutableArray array];
+        if (t->kind == 2) {
+            NvShader *cs = warm_shader_z(t->key, 5, zero, gen);
+            MTL4FunctionDescriptor *fd = cs ? fn4_of_b(cs->fn, FN_OFF_BORDER | FN_OFF_SPARSE) : nil;
+            if (fd && ([fd isKindOfClass:MTL4LibraryFunctionDescriptor.class] || fd_host_fc(fd))) {
+                MTL4ComputePipelineDescriptor *c = [MTL4ComputePipelineDescriptor new]; c.computeFunctionDescriptor = fd;
+                [out addObject:c];
+            }
+            return out;
+        }
+        pso_skey sk; [t->rs[0] getBytes:&sk length:sizeof sk];
+        NvShader *vs = warm_shader_z(t->vkey, sk.vs_stage, zero, gen), *fs = t->fkey.length ? warm_shader_z(t->fkey, sk.fs_stage, zero, gen) : nil;
+        if (t->kind == 3) {
+            NvShader *ts = t->tkey ? warm_shader_z(t->tkey, 3, zero, gen) : nil;
+            if (vs && vs->stage == 4 && vs->mesh_kind == 2 && vs->fn &&
+                (!t->fkey.length || (fs && fs->stage == 1 && fs->fn)) &&
+                (t->tkey ? (ts && ts->stage == 3 && ts->mesh_kind == 1 && ts->fn && !vs->mesh_notask) : vs->mesh_notask)) {
+                MTLRenderPipelineDescriptor *d = pso_desc(&sk.k, nil, fs, nil, 0);
+                if (pso_desc_formats_valid(d, NULL, NULL)) {
+                    id<MTLFunction> ff = d.fragmentFunction ?: mtk_nop_fragment();
+                    int off = (sk.k.border ? 0 : FN_OFF_BORDER) | (sk.k.pool_mark_off ? FN_OFF_POOL_MARK : 0) | (sk.k.sparse ? 0 : FN_OFF_SPARSE);
+                    MTL4MeshRenderPipelineDescriptor *m4 = mtk_desc4(d, ts, vs, ff, off);
+                    if (m4) [out addObject:m4];
+                }
+            }
+            return out;
+        }
+        for (NSData *row in t->rs) {
+            [row getBytes:&sk length:sizeof sk];
+            if (!vs || (t->fkey.length && !fs)) continue;
+            id<MTLFunction> fsfn = nil;
+            if (sk.fz) {
+                uint32_t cls;
+                if (!pso_fz_valid(&sk) || (sk.fz_desc.kind == 1 && fs && pso_cls_cfmt(sk.k.cfmt, fs, &cls))) continue;
+                if (sk.fz_desc.kind == 1 && fs) { int fx[32]; for (int i = 0; i < 32; i++) fx[i] = sk.fz_desc.fx[i]; fsfn = bf_fn(fs, fx, sk.fz_desc.fbmask, sk.k.lmap); }   // NOLINT(bugprone-signed-char-misuse)
+                if (!fsfn) continue;
+            }
+            pso_key k = sk.k; k.vs = (__bridge void *)vs; k.fs = (__bridge void *)fs; k.fsfn = (__bridge void *)fsfn;
+            int pull = !sk.merged && !sk.fz && pull_conversion(vs, &k);
+            MTLRenderPipelineDescriptor *desc = pull ? pso_desc_pull(&k, vs, fs) : nil;
+            if (!desc) { pull = 0; desc = pso_desc(&k, vs, fs, fsfn, sk.merged); }
+            if (!pso_desc_formats_valid(desc, NULL, NULL)) continue;
+            if (desc.rasterizationEnabled && ([desc.label isEqualToString:PSO_FACE] || [desc.label isEqualToString:PSO_WHOLE])) continue;   // built whole, never archived (pso_build_ex)
+            MTL4RenderPipelineDescriptor *b = pso_desc4(desc, desc.rasterizationEnabled, pso_off(&k, fs, sk.merged));
+            if (b) [out addObject:b];
+        }
+        return out;
+    }
+}
+static int pre_export_lists(NSArray<NSString *> *paths, int threads, NSString *out_dir) {
+    uint64_t t0 = bp_now();
+    warm_load_begin(); long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(paths, &lines);
+    NSUInteger n = tasks.count;
+    MLOG("pipeline prebuild: exporting %ld prewarm lines of %s in %lu tasks, %d workers", lines, [paths componentsJoinedByString:@" and "].UTF8String, (unsigned long)n, threads);
+    id __strong *slots = n ? (id __strong *)calloc(n, sizeof(id)) : NULL;
+    if (n && !slots) return 2;
+    __block _Atomic NSUInteger next = 0;
+    dispatch_group_t g = dispatch_group_create();
+    for (int w = 0; w < threads; w++) dispatch_group_async(g, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        for (;;) { NSUInteger i = atomic_fetch_add(&next, 1); if (i >= n) break; slots[i] = pre_export_task(tasks[i]); }
+    });
+    dispatch_group_wait(g, DISPATCH_TIME_FOREVER);
+    g_warm_dict = nil; g_warm_loads = nil;
+    Mtl4Export *ex = [Mtl4Export new];
+    ex->libs_map = [NSMutableDictionary dictionary]; ex->lfns_map = [NSMutableDictionary dictionary]; ex->sfns_map = [NSMutableDictionary dictionary];
+    ex->libs_arr = [NSMutableArray array]; ex->lfns_arr = [NSMutableArray array]; ex->sfns_arr = [NSMutableArray array];
+    ex->pipelines = [NSMutableArray array]; ex->seen = [NSMutableSet set];
+    for (NSUInteger i = 0; i < n; i++) {
+        NSArray<MTL4PipelineDescriptor *> *arr = slots[i]; slots[i] = nil;
+        for (MTL4PipelineDescriptor *d in arr) if (!mtl4_export_add(ex, d)) ex->n_skipped++;
+    }
+    free(slots);
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm createDirectoryAtPath:out_dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        MLOG("[RED] pipeline prebuild: cannot create %s", out_dir.UTF8String); return 2;
+    }
+    NSMutableDictionary *fds = [NSMutableDictionary dictionaryWithObject:ex->lfns_arr forKey:@"library_function_descriptors"];
+    if (ex->sfns_arr.count) fds[@"specialized_function_descriptors"] = ex->sfns_arr;
+    NSString *depth = atomic_load(&g_depth_zero) ? @"near=0" : @"near=-w";
+    NSDictionary *doc = @{@"format": @1, @"chain": @DMSH_CHAIN, @"depth": depth, @"lines": @(lines),
+                          @"libraries": ex->libs_arr, @"function_descriptors": fds, @"pipelines": ex->pipelines};
+    NSError *je = nil; NSData *jdata = [NSJSONSerialization dataWithJSONObject:doc options:NSJSONWritingSortedKeys error:&je];
+    if (!jdata || ![jdata writeToFile:[out_dir stringByAppendingPathComponent:@"prewarm_export.json"] atomically:YES]) {
+        MLOG("[RED] pipeline prebuild: cannot write prewarm_export.json (%s)", je ? je.localizedDescription.UTF8String : "write failed"); return 2;
+    }
+    NSString *stamp = [NSString stringWithFormat:@"chain\t%s\ndepth\t%s\nlines\t%ld\npipelines\t%lu\n%@", DMSH_CHAIN, depth.UTF8String, lines, (unsigned long)ex->pipelines.count, arch_os_build()];
+    [stamp writeToFile:[out_dir stringByAppendingPathComponent:@"prewarm.tsv"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    MLOG("pipeline prebuild: exported %lu unique pipelines from %ld prewarm lines in %.1f s (%lu render, %lu mesh, %lu compute, %lu skipped)",
+         (unsigned long)ex->pipelines.count, lines, (bp_now() - t0) / 1e9, (unsigned long)ex->n_render, (unsigned long)ex->n_mesh, (unsigned long)ex->n_compute, (unsigned long)ex->n_skipped);
+    return ex->pipelines.count ? 1 : 2;
+}
 // DM_PSO_PREBUILD=tool: what a first start would build, made ahead with no game, then exit (main.c). The host's other environment as for a run: DM_NVN_SHMAP, DM_MSL_DIR, DM_SAVE or
 // DM_PSO_ARCHIVE (the archive the captures go into), DM_PSO_BUNDLE (what the app bundles is not built again). First every shader pair's pulling base (pso_prebuild, skipped when
 // prebuilt.tsv says it is done), then the prewarm lists' pipelines (pre_warm_lists; DM_PSO_MANIFEST names the list as for a run, DM_PSO_PREBUILD_WARM=0 leaves them to the first
@@ -17547,12 +18007,27 @@ static int pre_bundle_out(NSString *out, long lines) {
 // content. DM_PSO_PREBUILD_THREADS=<n> workers (default: compile_tasks).
 // The bundle form, DM_PSO_PREBUILD_OUT=<folder> (the NSP script's --prebake, after pso_offline.py's pair archive): DM_PSO_ARCHIVE is a work folder, each flush period is also written
 // as a pipelines script (prewarm_script), and the work folder's files go into <folder> for the app (pre_bundle_out). With the pair archive as DM_PSO_BUNDLE, the pairs build only those
-// pso_offline.py left to the device (rest_pairs.tsv: function constants). Returns 0 when not asked for, 1 done, 2 failed (the bundle form's output incomplete or missing what it needs)
+// pso_offline.py left to the device (rest_pairs.tsv: function constants).
+// DM_PSO_PREBUILD=export: resolves the prewarm lists' descriptors and arch_key values without compiling any pipeline, writing prewarm_export.json + prewarm.tsv into DM_PSO_PREBUILD_OUT
+// for pso_offline.py to compile in cached metal-tt batches. Returns 0 when not asked for, 1 done, 2 failed
 int mtl_pso_prebuild_tool(void) {
-    const char *e = getenv("DM_PSO_PREBUILD"); if (!e || strcmp(e, "tool")) return 0;
+    const char *e = getenv("DM_PSO_PREBUILD");
+    int is_export = e && !strcmp(e, "export");
+    if (!e || (!is_export && strcmp(e, "tool"))) return 0;
     g_pre_tool = 1; arch_pkg_reset();
     const char *w = getenv("DM_PSO_PREBUILD_WARM"), *m = getenv("DM_PSO_MANIFEST"), *oc = getenv("DM_PSO_PREBUILD_OUT"), *ac = getenv("DM_PSO_ARCHIVE");
     int warm = !(w && !strcmp(w, "0")); char *manifest = m ? strdup(m) : NULL;
+    if (is_export) {
+        if (!oc || !*oc) { MLOG("[RED] pipeline prebuild: DM_PSO_PREBUILD=export needs DM_PSO_PREBUILD_OUT"); free(manifest); return 2; }
+        setenv("DM_PSO_ARCHIVE", "off", 1); setenv("DM_PSO_BUNDLE", "off", 1); setenv("DM_PSO_MANIFEST", "off", 1);
+        mtl_init(); shmap_load(); const char *z = getenv("DM_PSO_PREBUILD_DEPTH"); if (z && !strcmp(z, "zero")) atomic_store(&g_depth_zero, 1);
+        pso4_init();   // creates g_comp4 so fn_spec/pso_desc4 take the Metal 4 path without compiling via MTLDevice
+        int threads = getenv("DM_PSO_PREBUILD_THREADS") ? atoi(getenv("DM_PSO_PREBUILD_THREADS")) : 0;
+        if (threads <= 0) threads = compile_tasks();
+        NSArray<NSString *> *lists = warm ? warm_paths(manifest) : nil; free(manifest);
+        if (!lists) { MLOG("[RED] pipeline prebuild: export has no prewarm list"); return 2; }
+        return pre_export_lists(lists, threads, @(oc));
+    }
     if (oc && *oc) {
         if (!ac || !*ac || !strcmp(ac, "off")) { MLOG("[RED] pipeline prebuild: DM_PSO_PREBUILD_OUT (where the files for the app go) needs DM_PSO_ARCHIVE (the work folder of the captures)"); free(manifest); return 2; }
         g_pre_out = @(oc);
@@ -21900,9 +22375,9 @@ static id<MTLFunction> bf_fn(NvShader *fs, const int *fx, uint8_t fbmask, const 
     id<MTLLibrary> lib = fs->bflib;
     if (!lib) { os_unfair_lock_unlock(&g_bf_fn_lock); return nil; }
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
-    for (int i = 0; i < nfc; i++) { int v = fx[i]; [cv setConstantValue:&v type:MTLDataTypeInt atIndex:(NSUInteger)i]; }
-    for (int q = 0; q < 8; q++) { bool b = fbmask >> q & 1; [cv setConstantValue:&b type:MTLDataTypeBool atIndex:(NSUInteger)(32 + q)]; }
-    for (int j = 0; j < fs->rf.nfo; j++) for (int q = 0; q < 8; q++) { bool b = lmap[q] == fs->rf.fo_color[j]; [cv setConstantValue:&b type:MTLDataTypeBool atIndex:(NSUInteger)(64 + 8 * j + q)]; }
+    for (int i = 0; i < nfc; i++) fc_set_int(cv, (NSUInteger)i, fx[i]);
+    for (int q = 0; q < 8; q++) fc_set_bool(cv, 32u + (NSUInteger)q, (fbmask >> q & 1) != 0);
+    for (int j = 0; j < fs->rf.nfo; j++) for (int q = 0; q < 8; q++) fc_set_bool(cv, 64u + 8u * (NSUInteger)j + (NSUInteger)q, lmap[q] == fs->rf.fo_color[j]);
     fc_set_mwa(cv, [lib newFunctionWithName:@"main0_f"].functionConstantsDictionary);
     NSError *e = nil; id<MTLFunction> f = fn4_note(dev_fn(lib, @"main0_f", cv, &e), lib, @"main0_f", cv);
     if (!f) MLOG("[RED] readable-tile version specialization failed %s (mask %02x): %s", fs->key, fbmask, e.localizedDescription.UTF8String);

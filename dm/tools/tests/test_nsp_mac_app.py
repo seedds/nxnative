@@ -1571,7 +1571,7 @@ class Script(unittest.TestCase):
                 (tmp / 'pso/mac/applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX1')
                 (tmp / 'pso/mac/prewarm.tsv').write_text('chain\told\n')
 
-                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost'):
+                def run_real_pso_offline(cmd, _on_line, prof=tmp / 'profile', host_path=tmp / 'dmhost', lib_path=tmp / 'shader/cache/b-0123456789ab/k.metallib'):
                     args = []
                     skip = False
                     for item in cmd[2:]:
@@ -1587,12 +1587,21 @@ class Script(unittest.TestCase):
                     real_sp = po.subprocess.run
                     def fake_host(subcmd, **kw):
                         subcmd = [str(c) for c in subcmd]
-                        if subcmd == ['sysctl', '-n', 'kern.osversion']: return subprocess.CompletedProcess(subcmd, 0, '26A1\n', '')
                         if subcmd == [str(host_path.resolve())]:
                             made = Path(kw['env']['DM_PSO_PREBUILD_OUT']); made.mkdir(parents=True, exist_ok=True)
-                            (made / 'applegpu_g13s-prewarm-00.mtl4a').write_bytes(b'fresh prewarm')
-                            (made / 'applegpu_g13s-prewarm-00.keys').write_bytes(b'DMPSOIX2')
-                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\n')
+                            vh = hashlib.sha256(lib_path.read_bytes()).hexdigest().upper()
+                            (made / 'prewarm_export.json').write_text(json.dumps({
+                                'format': 1, 'chain': '0123456789ab', 'depth': 'near=-w', 'lines': 1,
+                                'libraries': [{'label': vh, 'path': 'k.metallib'}],
+                                'function_descriptors': {'library_function_descriptors': [{'label': 'F0', 'library': vh, 'name': 'main0'}]},
+                                'pipelines': [{'kind': 'render_pipeline_descriptors', 'key': '0000000000000001',
+                                               'desc': {'vertex_function_descriptor': 'fnd:F0', 'label': 'p0'}}]}))
+                            (made / 'prewarm.tsv').write_text('chain\t0123456789ab\ndepth\tnear=-w\nlines\t1\npipelines\t1\n')
+                            return subprocess.CompletedProcess(subcmd, 0)
+                        if 'metal-tt' in subcmd and '-version' in subcmd:
+                            return subprocess.CompletedProcess(subcmd, 0, 'AIR-TT 32023.922\n', '')
+                        if 'metal-tt' in subcmd and '-o' in subcmd:
+                            Path(subcmd[subcmd.index('-o') + 1]).write_bytes(b'fresh prewarm')
                             return subprocess.CompletedProcess(subcmd, 0)
                         return real_sp(subcmd, **kw)
                     with mock.patch.object(po.subprocess, 'run', fake_host), contextlib.redirect_stdout(io.StringIO()):

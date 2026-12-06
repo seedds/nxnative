@@ -3565,9 +3565,10 @@ def build_gl_shaders(py, repo, roots, sh, env, logs, g, reuse=True, mac=False, p
 
 class PsoLines:
     """Progress of pso_offline.py (both mac_pso and IpaWatch): batch counts ("<arch>: batch i/n: ready (...)", counting ready lines because compute batches finish in any order),
-    "<arch>: merging n batches" (metal-pack), and "prewarm: ..." steps. Returns True when the line was handled"""
+    "<arch>: merging n batches" (metal-pack), and "prewarm: ..." batch counts and steps. Returns True when the line was handled"""
     BATCH = re.compile(r'^pso_offline: (\w+): batch \d+/(\d+): (ready)?')
     MERGE = re.compile(r'^pso_offline: (\w+): merging (\d+) batches')
+    PREWARM_BATCH = re.compile(r'^pso_offline: prewarm: (\w+): batch \d+/(\d+): (ready)?')
 
     def __init__(self): self.ready, self.started = collections.Counter(), set()
 
@@ -3583,6 +3584,16 @@ class PsoLines:
             return True
         if m := self.MERGE.match(line):
             PROG.set(step=f'{m.group(1)}: merging {int(m.group(2)):,} batches (metal-pack)')
+            return True
+        if m := self.PREWARM_BATCH.match(line):
+            arch, total = m.group(1), int(m.group(2))
+            key = f'prewarm:{arch}'
+            if m.group(3):
+                self.ready[key] += 1; self.started.add(key)
+                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
+            elif key not in self.started:
+                self.started.add(key)
+                PROG.set(step=f'prewarm ({arch})', done=self.ready[key], total=total, unit='batches')
             return True
         if line.startswith('pso_offline: prewarm:'):
             PROG.set(step=line.removeprefix('pso_offline: ').strip())

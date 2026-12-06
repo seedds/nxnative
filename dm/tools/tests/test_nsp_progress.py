@@ -75,6 +75,19 @@ class Json(unittest.TestCase):
         steps = [e['step'] for e in es if e['ev'] == 'step']
         self.assertEqual(steps, ['applegpu_g16g: compiling', 'applegpu_g16g: merging 3 batches (metal-pack)', 'prewarm: 2 R and M rows'])
 
+    def test_prewarm_batches_are_a_bar(self):
+        self.prog.stage('Pipeline archive', step='applegpu_g16g (metal-tt)')
+        lines = nsp.PsoLines()
+        for line in ('pso_offline: prewarm: applegpu_g16g: batch 1/3: 1000 pipelines, compiling ...',
+                     'pso_offline: prewarm: applegpu_g16g: batch 1/3: ready (compiled, 20 MB in 5 s)',
+                     'pso_offline: prewarm: applegpu_g16g: batch 2/3: ready (reused)',
+                     'pso_offline: prewarm: applegpu_g16g: batch 3/3: ready (compiled, 10 MB in 2 s)'):
+            self.assertTrue(lines(line)); self.now += 1
+        es = [e for e in self.events() if e['ev'] in ('step', 'progress')]
+        self.assertEqual([e['step'] for e in es if e['ev'] == 'step'], ['prewarm (applegpu_g16g)'])
+        self.assertEqual([(e['done'], e['total'], e['unit']) for e in es if e['ev'] == 'progress' and e['done'] is not None],
+                         [(0, 3, 'batches'), (1, 3, 'batches'), (2, 3, 'batches'), (3, 3, 'batches')])
+
     def test_ipa_watch_forwards_pso_progress(self):   # build_ipa.sh pipes pso_offline.py through t "$ln" into IpaWatch.line
         with tempfile.TemporaryDirectory() as tmp:
             t = Path(tmp)

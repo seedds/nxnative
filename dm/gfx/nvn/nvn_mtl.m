@@ -11803,6 +11803,18 @@ static id<MTLTexture> tex_fit_view(int tid, id<MTLTexture> t, MTLTextureType wan
     r->alt = (void *)CFBridgingRetain(v); r->alt_of = (__bridge void *)t; r->alt_type = (uint8_t)want; r->alt_rid = v.gpuResourceID._impl;
     *rid = r->alt_rid; return v;
 }
+// Whether single-slot encode_args replaces t with a typed zero dummy (tex_fit / buffer-texture fallback) rather than binding t or a view of it.
+static int tex_fit_dummy_kind(id<MTLTexture> t, MTLTextureType want, int allow_tbuf_2d) {
+    MTLTextureType have = t.textureType;
+    if (have == want || fit_layers(t, want)) return 0;
+    if (have == MTLTextureTypeTextureBuffer && want == MTLTextureType2D && allow_tbuf_2d) return 0;
+    if (have == MTLTextureTypeTextureBuffer || want == MTLTextureTypeTextureBuffer) return 1;
+    if ((want == MTLTextureTypeCube || want == MTLTextureTypeCubeArray) &&
+        (have == MTLTextureType2D || have == MTLTextureType3D || (have == MTLTextureType2DArray && t.arrayLength < 6))) return 1;
+    if (want == MTLTextureType3D && (have == MTLTextureType2D || have == MTLTextureType2DArray)) return 1;
+    if ((want == MTLTextureType2D || want == MTLTextureType2DArray) && have == MTLTextureType3D) return 1;
+    return 0;
+}
 // Single-slot texture fitting: returns a compatible view when one exists, or a typed zero texture for supported unbridgeable mismatches (otherwise nil so the caller reports tex_mis_note). Caller holds g_rmu
 static id<MTLTexture> tex_fit(int tid, id<MTLTexture> t, MTLTextureType want, int dpf, uint64_t *rid) {
     id<MTLTexture> v = tex_fit_view(tid, t, want, rid);
@@ -19082,7 +19094,7 @@ static int img_atomic_ok(id<MTLTexture> t, const nvn_rbind *b) {
 }
 // Snapshot substitution for same-pass feedback sampling (registered by fb_prepare, used by encode_args; see the notes before draw)
 static uint64_t g_draw_seq, g_fb_seq, g_fb_count; static int g_fb_n, g_fb_rebind;
-static __unsafe_unretained id<MTLTexture> g_fb_src[4]; static __strong id<MTLTexture> g_fb_use[4]; static uint64_t g_fb_rid[4];
+static __unsafe_unretained id<MTLTexture> g_fb_src[4]; static __strong id<MTLTexture> g_fb_use[4]; static uint64_t g_fb_rid[4]; static uint8_t g_fb_dtt[4];
 // Tables with their depth attachment views replaced, prepared before the draw opens its pass.
 enum { FB_POOL_TABLES = 8 };
 static struct {
@@ -19109,9 +19121,9 @@ static id<MTLBuffer> fb_pool_table(const nvn_rbind *b) {
             if (g_fb_pool_table[i].dtt == b->dtt && g_fb_pool_table[i].dpf == b->dpf) return g_fb_pool_table[i].buf;
     return nil;
 }
-static inline int fb_snapshot_slot(int stage, id<MTLTexture> texture) {
+static inline int fb_snapshot_slot(int stage, id<MTLTexture> texture, uint8_t dtt) {
     if (stage == 1 && g_fb_n && g_fb_seq == g_draw_seq)
-        for (int i = 0; i < g_fb_n; i++) if (g_fb_src[i] == texture) return i;
+        for (int i = 0; i < g_fb_n; i++) if (g_fb_src[i] == texture && (g_fb_dtt[i] == 0xff || g_fb_dtt[i] == dtt)) return i;
     return -1;
 }
 // Called with g_rmu held after img_binding found a real texture. If the shader reinterprets the registered pixel class, keep its normal image binding.
@@ -20428,7 +20440,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
         } else if (b->kind == NVN_RB_TEX || b->kind == NVN_RB_TEXU) {
             int tid = b->kind == NVN_RB_TEXU ? ubo_tex_id(ubo_bind_handle(nvn_stage, b)) : bound_tex_id(bound_tex(nvn_stage, reg));
             void *tv = NULL; uint8_t vtt = 0; uint32_t vpf = 0; uint64_t trid = tid >= 0 ? tex_fast_rid_meta(tid, &tv, &vtt, &vpf) : 0; __unsafe_unretained id<MTLTexture> t = (__bridge id<MTLTexture>)tv;
-            int snap = fb_snapshot_slot(nvn_stage, t);
+            int snap = fb_snapshot_slot(nvn_stage, t, b->dtt);
             if (snap >= 0) { t = g_fb_use[snap]; trid = g_fb_rid[snap]; vtt = (uint8_t)t.textureType; vpf = (uint32_t)t.pixelFormat; }
             else if (t && !treg_fam_valid(tid, t)) { t = nil; trid = 0; }
             if (t && passdump() && tid >= 0 && tid < g_ntreg) PD("R %llu st%d ser=%llu", g_stat_pass, nvn_stage, g_treg[tid].t.serial);
@@ -20464,7 +20476,7 @@ static __attribute__((noinline)) int encode_args_slow(__unsafe_unretained id<MTL
             int tid = b->kind == NVN_RB_IMGU ? ubo_tex_id(ubo_handle(nvn_stage, reg, b->off)) : reg < 32 ? bound_tex_id(bound_img(nvn_stage, reg)) : -1;
             uint64_t trid; int real;
             id<MTLTexture> t = img_binding(tid, b, &trid, &real);
-            int snap = real && g_fb_n && !b->rw && !b->atom && fb_image_view(tid, b, t) ? fb_snapshot_slot(nvn_stage, t) : -1;
+            int snap = real && g_fb_n && !b->rw && !b->atom && fb_image_view(tid, b, t) ? fb_snapshot_slot(nvn_stage, t, b->dtt) : -1;
             if (snap >= 0) { t = g_fb_use[snap]; trid = g_fb_rid[snap]; }
             else if (real && !b->rw && !b->atom && !treg_fam_valid(tid, t)) { t = dummy_img(b->dtt, b->dpf); trid = t.gpuResourceID._impl; real = 0; }
             if (__builtin_expect(g_ks_watch, 0) && nvn_stage == 1 && real) ks_record_tex(t, reg, tid, tid >= 0 && tid < g_ntreg ? g_treg[tid].t.serial : 0ull, 1);
@@ -22126,8 +22138,8 @@ void ms_after(void) {
 static int g_fb_mode = -1;   // 0 none, 1 writers with reuse until a barrier, 2 every sampling draw, fresh
 static uint64_t g_fb_reuse, g_fb_split;   // draws that reused a snapshot; passes ended before a write to an attachment an earlier draw read
 static uint64_t g_fb_pass = UINT64_MAX; static uint32_t g_fb_wmask, g_fb_rmask, g_fb_dread, g_fb_dwrote;   // color slots written and read directly; depth/stencil planes read and written
-typedef struct { uint64_t ser, bar, sub, use, draw; int lv, sl; uint32_t lvm; __strong id<MTLTexture> snap;
-    const void *src, *heap; uint64_t sp_gen; int inc, dfull, nr; uint32_t r[16][4]; } fb_cache_t;   // use: when it was last taken or reused (g_fbc_use); draw: the draw it was last handed to (g_draw_seq); lvm: the levels copied into it (fb_prepare's range snapshots); src/heap/sp_gen/inc/dfull/nr/r: incremental bounded depth snapshot state (DM_NVN_FB_DEPTH_RECT)
+typedef struct { uint64_t ser, bar, sub, use, draw; int lv, sl; uint32_t lvm; __strong id<MTLTexture> snap, view; uint32_t vpf; uint8_t vtt, vsw[4];
+    const void *src, *heap; uint64_t sp_gen; int inc, dfull, nr; uint32_t r[16][4]; } fb_cache_t;   // use: when it was last taken or reused (g_fbc_use); draw: the draw it was last handed to (g_draw_seq); lvm: the levels copied into it (fb_prepare's range snapshots); view/vpf/vtt/vsw: cached single-level view of snap (fb_depth_view); src/heap/sp_gen/inc/dfull/nr/r: incremental bounded depth snapshot state (DM_NVN_FB_DEPTH_RECT)
 static fb_cache_t g_fbc[8]; static uint64_t g_fbc_use;
 static int fb_mode(void) {
     if (g_fb_mode < 0) { const char *e = getenv("DM_NVN_FB_SNAP"); g_fb_mode = e && !strcmp(e, "0") ? 0 : e && !strcmp(e, "all") ? 2 : 1;
@@ -22175,14 +22187,14 @@ static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t 
     fb_cache_t *e = NULL;
     for (int i = 0; i < 8 && !e; i++) if (g_fbc[i].snap && g_fbc[i].ser == ser && g_fbc[i].lv == lv && g_fbc[i].sl == sl) e = &g_fbc[i];
     if (e && !fb_shape(e, k)) { e->ser = 0; e = NULL; }   // the attachment was made again in another format or size, or the view's shape changed: its snapshot is no longer this key's
-    if (e && !force && fb_live(e)) { e->use = ++g_fbc_use; e->draw = g_draw_seq; *fresh = 0; return e; }
+    if (e && (!force || e->draw == g_draw_seq) && fb_live(e)) { e->use = ++g_fbc_use; e->draw = g_draw_seq; *fresh = 0; return e; }
     if (!e) {   // by rank: same shape and not live, not live, same shape (every entry live), least recently used within a rank; none this draw holds
         int best = 1 << 30;
         for (int i = 0; i < 8; i++) { fb_cache_t *c = &g_fbc[i]; if (c->draw && c->draw == g_draw_seq) continue;
             int r = fb_live(c) ? (fb_shape(c, k) ? 2 : 3) : fb_shape(c, k) ? 0 : 1;
             if (r < best || (r == best && c->use < e->use)) { best = r; e = c; } }
         if (!e) { RED_ONCE(170, "same-pass feedback sampling: every snapshot entry is held by this draw; the attachment is read as it is"); return NULL; }
-        if (e->snap && !fb_shape(e, k)) { defer_obj_release(e->snap); e->snap = nil; }
+        if (e->snap && !fb_shape(e, k)) { if (e->view) { defer_obj_unref(e->view); e->view = nil; } defer_obj_release(e->snap); e->snap = nil; }
     }
     if (!e->snap) { MTLTextureDescriptor *d = [MTLTextureDescriptor new];
         d.textureType = k->type; d.pixelFormat = k->pf; d.width = k->w; d.height = k->h; d.arrayLength = k->arr; d.mipmapLevelCount = k->nl;
@@ -22402,18 +22414,26 @@ static int fb_reach(const NvShader *fs, unsigned reg, int sid, int n, int *lo, i
 }
 void mtl_fb_stats(uint64_t *snaps, uint64_t *reused, uint64_t *tile, uint64_t *wait) { *snaps = g_fb_count; *reused = g_fb_reuse; *tile = g_fb_tile_draws; *wait = g_fb_tile_wait; }   // the power line's feedback counts (hle_nvn.c)
 // Look at the view encode_args will bind. Unknown views and images must retain both plane dependencies.
-static uint32_t fb_depth_planes(int tid, uint64_t ser) {
+// When single-slot encode_args replaces a mismatched texture type with a typed zero dummy (tex_fit), the draw never reads the attachment.
+static uint32_t fb_depth_planes_ex(int tid, uint64_t ser, const nvn_rbind *b) {
     os_unfair_lock_lock(&g_rmu);
     void *view = NULL; uint32_t vpf = (uint32_t)MTLPixelFormatInvalid;
-    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.serial == ser) tex_fast_rid_meta(tid, &view, NULL, &vpf);
+    int dummy = 0;
+    if (tid >= 0 && tid < g_ntreg && g_treg[tid].ok && g_treg[tid].t.serial == ser) {
+        tex_fast_rid_meta(tid, &view, NULL, &vpf);
+        if (view && b && b->kind == NVN_RB_TEX)
+            dummy = tex_fit_dummy_kind((__bridge id<MTLTexture>)view, (MTLTextureType)b->dtt, b->f1d);
+    }
     MTLPixelFormat format = view ? (MTLPixelFormat)vpf : MTLPixelFormatInvalid;
     os_unfair_lock_unlock(&g_rmu);
+    if (dummy) return 0;
     switch (format) {
         case MTLPixelFormatDepth16Unorm: case MTLPixelFormatDepth32Float: case MTLPixelFormatDepth32Float_Stencil8: return FB_DS_DEPTH;
         case MTLPixelFormatStencil8: case MTLPixelFormatX32_Stencil8: return FB_DS_STENCIL;
         default: return FB_DS_BOTH;
     }
 }
+static uint32_t fb_depth_planes(int tid, uint64_t ser) { return fb_depth_planes_ex(tid, ser, NULL); }
 // Which planes the fragment shader's uniform handles (TEXU) read: resolve as encode_args reads them. Fire Emblem Fortune's Weave's
 // decals are bindless and write depth; taking every bindless shader as a depth reader ended the pass before each of them (about 30 passes a frame, each loading and storing four targets).
 // texa: whether a table of handles in c2 (TEXA), not read here, counts as naming it
@@ -22562,15 +22582,30 @@ static void fbd_report(void) {
          (unsigned long long)g_fbd_snaps, (unsigned long long)g_fbd_rects, (unsigned long long)g_fbd_none, (unsigned long long)g_fbd_whole,
          g_fbd_bytes / 1048576.0, g_fbd_bytes_whole / 1048576.0);
 }
-// This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D view of it).
+// Single-level view of e->snap in the shader's declared type (2D or 1-slice 2D array), format and swizzle, cached on e so repeated draws reuse it without view churn.
+static id<MTLTexture> fb_depth_view(fb_cache_t *e, MTLPixelFormat pf, MTLTextureType vt, MTLTextureSwizzleChannels sw) {
+    if (pf == e->snap.pixelFormat && vt == e->snap.textureType &&
+        sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen &&
+        sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha)
+        return e->snap;
+    uint8_t ksw[4] = {(uint8_t)sw.red, (uint8_t)sw.green, (uint8_t)sw.blue, (uint8_t)sw.alpha};
+    if (e->view && e->vpf == (uint32_t)pf && e->vtt == (uint8_t)vt && !memcmp(e->vsw, ksw, 4))
+        return e->view;
+    id<MTLTexture> v = [e->snap newTextureViewWithPixelFormat:pf textureType:vt levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:sw];
+    if (!v) return nil;
+    if (e->view) defer_obj_unref(e->view);
+    e->view = v; e->vpf = (uint32_t)pf; e->vtt = (uint8_t)vt; memcpy(e->vsw, ksw, 4);
+    return v;
+}
+// This draw's texture slot b, texture tid of serial ser, the depth attachment: substitute a copy of its level and layer; 0 when that cannot be (not a single-level 2D or 1-slice 2D-array view of it).
 // reuse_only: only reuse a snapshot already live in g_fbc since the last cache-invalidating barrier (never allocate, evict, copy or end the pass).
 static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser, int reuse_only) {
-    if (g_fb_n >= 4 || b->dtt != MTLTextureType2D) return 0;
+    if (g_fb_n >= 4 || (b->dtt != MTLTextureType2D && b->dtt != MTLTextureType2DArray)) return 0;
     if (reuse_only && (g_fb_mode != 1 || R.clear_d || R.clear_s || (g_nlc && (!lc_sel_on() || lc_overlaps_tex(R.rt.depth))))) return 0;
     uint64_t dser; int lv, sl; rt_sub(&R.rt, 8, &dser, &lv, &sl);
     os_unfair_lock_lock(&g_rmu); void *tv = NULL; tex_fast_rid(tid, &tv); id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
-    if (!t || t.textureType != MTLTextureType2D || t.sampleCount != 1 || t.mipmapLevelCount != 1) return 0;
-    for (int q = 0; q < g_fb_n; q++) if (g_fb_src[q] == t) return 1;
+    if (!t || (t.textureType != MTLTextureType2D && (t.textureType != MTLTextureType2DArray || t.arrayLength != 1)) || t.sampleCount != 1 || t.mipmapLevelCount != 1) return 0;
+    for (int q = 0; q < g_fb_n; q++) if (g_fb_src[q] == t && (g_fb_dtt[q] == 0xff || g_fb_dtt[q] == b->dtt)) return 1;
     id<MTLTexture> base = t.parentTexture ? t.parentTexture : t; NSUInteger tl = t.parentTexture ? t.parentRelativeLevel : 0, ts = t.parentTexture ? t.parentRelativeSlice : 0;
     if (base.parentTexture || tl != (NSUInteger)lv || ts != (NSUInteger)sl) return 0;
     NSUInteger w = MAX(base.width >> lv, 1ul), h = MAX(base.height >> lv, 1ul); int fresh = 0;
@@ -22596,10 +22631,8 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
         e = fb_snap(ser, lv, sl, base.pixelFormat, w, h, g_fb_mode == 2, &fresh);
     }
     if (!e) return 0;
-    MTLTextureSwizzleChannels sw = t.swizzle;
-    int same = t.pixelFormat == e->snap.pixelFormat && sw.red == MTLTextureSwizzleRed && sw.green == MTLTextureSwizzleGreen && sw.blue == MTLTextureSwizzleBlue && sw.alpha == MTLTextureSwizzleAlpha;
-    id<MTLTexture> use = same ? e->snap : [e->snap newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType2D levels:NSMakeRange(0, 1) slices:NSMakeRange(0, 1) swizzle:sw];
-    if (!use) { if (!reuse_only) e->ser = 0; RED_ONCE(163, "same-pass depth sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); return 0; }
+    id<MTLTexture> use = fb_depth_view(e, t.pixelFormat, (MTLTextureType)b->dtt, t.swizzle);
+    if (!use) { if (!reuse_only) e->ser = 0; RED_ONCE(163, "same-pass depth sampling: cannot create the snapshot view (format %lu type %u); left as is", (unsigned long)t.pixelFormat, (unsigned)b->dtt); return 0; }
     int skipped_copy = 0;
     if (fresh) {
         int part = rect_on && !sparse && p && e == p && e->snap == psnap && !pfull;
@@ -22635,7 +22668,7 @@ static int fb_depth_snap(NvShader *fs, const nvn_rbind *b, int tid, uint64_t ser
         }
     } else g_fb_dsnap_reuse++;
     if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
-    g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_n++;
+    g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = b->dtt; g_fb_n++;
     if (!fresh || skipped_copy) { PD("N %llu same-pass depth sampling: depth ser=%llu level %d layer %d: this draw samples the copy taken since the last %s", g_stat_pass + !g_enc, (unsigned long long)ser, lv, sl, skipped_copy ? "write" : "barrier"); return 1; }
     if (++g_fb_dsnaps == 1 || g_fb_dsnaps == 10 || g_fb_dsnaps == 1000 || g_fb_dsnaps % 100000 == 0)
         MLOG("same-pass depth sampling: copy #%llu, %llu draws reused one (frame %llu pass %llu, shader %s slot %d samples its depth attachment ser=%llu %lux%lu format %lu while writing it)", (unsigned long long)g_fb_dsnaps,
@@ -22658,7 +22691,8 @@ static void fb_depth_rule(__unsafe_unretained NvShader *fs, uint32_t dsw) {
         if (!image && (b->kind != NVN_RB_TEX || b->reg >= NTEX)) continue;
         int tid = bound_tex_id(image ? bound_img(1, b->reg) : bound_tex(1, b->reg));
         if (tid < 0 || tid_ser(tid) != dser) continue;
-        uint32_t planes = image ? FB_DS_BOTH : fb_depth_planes(tid, dser);
+        uint32_t planes = image ? FB_DS_BOTH : fb_depth_planes_ex(tid, dser, b);
+        if (!planes) continue;
         if (!image && ns < 4) { slot[ns] = i; stid[ns] = tid; slot_planes[ns++] = planes; }
         else direct |= planes;
     }
@@ -23019,7 +23053,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             }
             os_unfair_lock_unlock(&g_rmu);
             if (!t) continue;
-            int dup = 0; for (int q = 0; q < g_fb_n; q++) dup |= g_fb_src[q] == t; if (dup) continue;
+            int dup = 0; for (int q = 0; q < g_fb_n; q++) dup |= g_fb_src[q] == t && (g_fb_dtt[q] == 0xff || g_fb_dtt[q] == b->dtt); if (dup) continue;
             id<MTLTexture> base = t.parentTexture ? t.parentTexture : t; NSUInteger tl = t.parentTexture ? t.parentRelativeLevel : 0, ts = t.parentTexture ? t.parentRelativeSlice : 0;
             if (tl + t.mipmapLevelCount <= (NSUInteger)lv || tl > (NSUInteger)lv) continue;   // the sampled levels do not include the attachment's level (mip generation etc.): not feedback
             NSUInteger tn = t.textureType == MTLTextureType2DArray || t.textureType == MTLTextureTypeCubeArray || t.textureType == MTLTextureType2DMultisampleArray ? t.arrayLength * (t.textureType == MTLTextureTypeCubeArray ? 6 : 1) : t.textureType == MTLTextureTypeCube ? 6 : 1;
@@ -23045,7 +23079,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                 id<MTLTexture> use = fb_view(tid, ser, base, t, tl + (NSUInteger)lo, 1, ts, tn);
                 if (!use) { RED_ONCE(143, "same-pass feedback sampling: cannot make the view of level %lu that the sampler pins (format %lu); left as is", (unsigned long)(tl + (NSUInteger)lo), (unsigned long)t.pixelFormat); continue; }
                 if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
-                g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_n++;
+                g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = 0xff; g_fb_n++;
                 static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; its sampler pins level %lu, which it samples alone", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount, (unsigned long)(tl + (NSUInteger)lo));
                 continue;
             }
@@ -23054,7 +23088,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
                 id<MTLTexture> use = fb_view(tid, ser, base, t, tl, (NSUInteger)a, ts, tn);
                 if (!use) { RED_ONCE(82, "same-pass feedback sampling: cannot make the view of levels %lu+%d below the attachment (format %lu); left as is", (unsigned long)tl, a, (unsigned long)t.pixelFormat); continue; }
                 if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
-                g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_n++;
+                g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = 0xff; g_fb_n++;
                 static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d of a view of levels %lu+%lu; it samples a view of the levels below (mip-chain pass)", fs->key, lv, (unsigned long)tl, (unsigned long)t.mipmapLevelCount);
                 continue;
             }
@@ -23090,7 +23124,7 @@ static __attribute__((noinline)) void fb_prepare_slow(__unsafe_unretained NvProg
             id<MTLTexture> use = same ? snap : [snap newTextureViewWithPixelFormat:t.pixelFormat textureType:(MTLTextureType)vt levels:NSMakeRange(0, (NSUInteger)n) slices:NSMakeRange(0, tn) swizzle:sw];
             if (!use) { RED_ONCE(81, "same-pass feedback sampling: cannot create the snapshot view (format %lu); left as is", (unsigned long)t.pixelFormat); continue; }
             if (g_fb_use[g_fb_n] && g_fb_use[g_fb_n] != use) defer_obj_unref(g_fb_use[g_fb_n]);
-            g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_n++;
+            g_fb_src[g_fb_n] = t; g_fb_use[g_fb_n] = use; g_fb_rid[g_fb_n] = use.gpuResourceID._impl; g_fb_dtt[g_fb_n] = (uint8_t)vt; g_fb_n++;
             if (!miss) { g_fb_reuse++; PD("N %llu same-pass feedback sampling: attachment %d ser=%llu level %d layer %d: this draw samples the snapshot taken since the last barrier", g_stat_pass + !g_enc, k, (unsigned long long)ser, lv, sl); continue; }
             if (!single) { static int once; if (!once++) MLOG("same-pass feedback sampling: shader %s renders level %d layer %d of a view of levels %lu+%d, layers %lu+%lu; it samples a snapshot of the view (levels %d..%d copied)",
                                                             fs->key, lv, sl, (unsigned long)tl, n, (unsigned long)ts, (unsigned long)tn, lo, hi); }

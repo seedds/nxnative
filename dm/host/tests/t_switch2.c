@@ -356,7 +356,8 @@ int main(void) {
     s2_pad_ab(&pad, &ha, &hb); CHECK(s2_pad_home(&pad) && ha && !hb);
     pad.right.r.buttons = 0xE0000000u; pad.left.r.buttons = 0xE0000000u | S2_HOME; ha = hb = 0;
     s2_pad_ab(&pad, &ha, &hb); CHECK(s2_pad_home(&pad) && !ha && !hb);
-    memset(&pad, 0, sizeof pad); CHECK(!s2_pad_home(&pad));
+    pad.left.r.buttons = 0xE0000000u | S2_CAPTURE; CHECK(s2_pad_capture(&pad));
+    memset(&pad, 0, sizeof pad); CHECK(!s2_pad_home(&pad) && !s2_pad_capture(&pad));
     // The console's command path (s2_command_vc): the report ID, an idle 16-byte rumble block, then the command as s2_command frames it
     {
         uint8_t f[64], pl[8]; s2_memory_payload(pl, 0x40, S2_ADDR_INFO);

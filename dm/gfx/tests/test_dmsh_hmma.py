@@ -663,5 +663,109 @@ class TranslatorFlags(unittest.TestCase):
         self.assertTrue(same)
 
 
+OVERFLOW_RUNNER = HALF + r'''
+// Block 0 (k 0-7) sums 8 * (128 * 128) = 131072 -> +Inf in f16 (0x7c00); block 1 (k 8-15) adds -131072.
+// With Ampere's per-block f16 rounding, (+Inf) + (-131072) stays +Inf; without it (single round at k = 15), it cancels to 0.
+int main(int argc, char **argv) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (!dev) { printf("no Metal device\n"); return 2; }
+        id<MTLComputePipelineState> ps = pipeline(dev, argv[1], @"check");
+        const int n = 128;
+        id<MTLBuffer> in = [dev newBufferWithLength:n * 32 options:MTLResourceStorageModeShared], out = [dev newBufferWithLength:n * 8 options:MTLResourceStorageModeShared];
+        uint32_t *w = in.contents;
+        uint32_t pos = f2h(128.0f) | (uint32_t)f2h(128.0f) << 16, neg = f2h(-128.0f) | (uint32_t)f2h(-128.0f) << 16;
+        for (int i = 0; i < n; i++) {
+            w[i * 8 + 0] = pos; w[i * 8 + 1] = pos; w[i * 8 + 2] = neg; w[i * 8 + 3] = neg;   // A: +128 for k 0-7, -128 for k 8-15
+            w[i * 8 + 4] = pos; w[i * 8 + 5] = pos;                                            // B: +128 for all k
+            w[i * 8 + 6] = 0;   w[i * 8 + 7] = 0;                                              // C: 0
+        }
+        run(dev, ps, in, out, 1);
+        uint32_t *o = out.contents; long bad = 0;
+        for (int i = 0; i < n * 2; i++) bad += o[i] != 0x7c007c00u;
+        if (bad) printf("%ld words differed from +Inf (first %#x)\n", bad, o[0]);
+        return bad != 0;
+    }
+}
+'''
+
+
+@unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
+class PerThreadHmma(unittest.TestCase):
+    """Per-thread HMMA.16816 with an f16 accumulator (outside compute) and the fallback helper body round once per block of 8 products, matching compute's simdgroup_matrix path."""
+    SPH = struct.pack('<32I', *([0x000c5482] + [0] * 4 + [0xb0000000] + [0] * 12 + [0xf] + [0] * 13))   # pixel shader: writes colour 0
+    HMMA16_F16 = (0x041ff0000000080a, 0x000000080400723c)   # HMMA.16816.F16 R0, R4, R8, R10
+    HMMA8_F16 = (0x041ff0000000000a, 0x000000080400723c)    # HMMA.1688.F16  R0, R4, R8, R10
+    HMMA16_F32 = (0x041ff0000000180a, 0x000000080400723c)   # HMMA.16816.F32 R0, R4, R8, R10
+    EXIT = (0x000fea0003800000, 0x000000000000794d)
+
+    @staticmethod
+    def mov_c3(rd, off):
+        return (0x000fe20000000f00, 0x00c0000000007a02 | (off << 38) | (rd << 16))
+
+    def translate_ps(self, hmma, nregs=10):
+        ops = [self.mov_c3(r, (r - 4) * 4) for r in range(4, 4 + nregs)] + [hmma, self.EXIT]
+        with tempfile.TemporaryDirectory(prefix='hmma_ps_') as d:
+            work = Path(d); (work / 'k.bin').write_bytes(self.SPH + b''.join(inst(*o) for o in ops))
+            (work / 'jobs.json').write_text(json.dumps([dict(key='k', stage='ps', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, debug=True)]))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            m = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(m.returncode, 0, m.stderr)
+            return m.stdout
+
+    def test_non_compute_16816_f16_emits_mid_block_round(self):
+        msl16 = self.translate_ps(self.HMMA16_F16, nregs=8)
+        self.assertNotIn('dmsh_hmma16816_f16', msl16)
+        self.assertEqual(msl16.count('fma('), 64)
+        self.assertEqual(msl16.count('as_type<uint>(half2('), 6)   # 4 mid-block f16 rounds + 2 final outputs
+        self.assertEqual(msl16.count('& 65535'), 4)
+
+        msl8 = self.translate_ps(self.HMMA8_F16, nregs=8)
+        self.assertNotIn('dmsh_hmma16816_f16', msl8)
+        self.assertEqual(msl8.count('fma('), 32)
+        self.assertEqual(msl8.count('as_type<uint>(half2('), 2)    # single block of 8: final outputs only
+
+        msl32 = self.translate_ps(self.HMMA16_F32, nregs=10)
+        self.assertNotIn('dmsh_hmma16816_f16', msl32)
+        self.assertEqual(msl32.count('fma('), 64)
+        self.assertEqual(msl32.count('as_type<uint>(half2('), 0)
+
+    @unittest.skipUnless(shutil.which('xcrun') and shutil.which('clang'), 'needs Xcode')
+    def test_non_compute_16816_f16_matches_reference_on_gpu(self):
+        msl = self.translate_ps(self.HMMA16_F16, nregs=8)
+        # Wrap the translated fragment shader's HMMA body verbatim in a compute kernel so RUNNER can drive per-lane fragments
+        sig = 'fragment main0_out main0(constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]])'
+        self.assertIn(sig, msl)
+        kernel = msl.replace(sig, 'kernel void check(device const uint* in [[buffer(0)]], device uint* out_buf [[buffer(1)]], uint gl_SubgroupInvocationID [[thread_index_in_simdgroup]], uint gid [[thread_position_in_grid]])')
+        for idx, field in enumerate(('[0].x', '[0].y', '[0].z', '[0].w', '[1].x', '[1].y', '[1].z', '[1].w')):
+            kernel = kernel.replace(f'(*spvDescriptorSet0.fp_c3)._m0{field}', f'as_type<float>(in[gid * 8 + {idx}])')
+        kernel = re.sub(r'return out;\s*\}', 'out_buf[gid * 2] = as_type<uint>(out.m_25.x); out_buf[gid * 2 + 1] = as_type<uint>(out.m_25.y);\n}', kernel, count=1)
+        compile_and_run(self, kernel, RUNNER)
+        compile_and_run(self, kernel, OVERFLOW_RUNNER)
+
+    @unittest.skipUnless(shutil.which('xcrun') and shutil.which('clang'), 'needs Xcode')
+    def test_fallback_helper_body_matches_reference_on_gpu(self):
+        code = b''.join(inst(*waiting(i)) for i in (TranslatorFlags.S2R, TranslatorFlags.IMAD, TranslatorFlags.LDSM, TranslatorFlags.HMMA0, TranslatorFlags.STS, TranslatorFlags.STS1)) + inst(*self.EXIT)
+        with tempfile.TemporaryDirectory(prefix='hmma_fb_') as d:
+            work = Path(d); (work / 'k.bin').write_bytes(code)
+            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=[0, 0, 3, 0x40, 0], shared=0x1000)]
+            (work / 'jobs.json').write_text(json.dumps(job))
+            r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            sys.path.insert(0, str(TOOLS)); import dmsh_geometry
+            dmsh_geometry.flatten_sets(work / 'k.spv')
+            m = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, str(work / 'k.spv')], capture_output=True, text=True)
+            self.assertEqual(m.returncode, 0, m.stderr)
+        # Keep the translator's own dmsh_hmma16816_f16 body (no hmma_msl rewrite) and run it with KERNEL (scratch size 1024)
+        helper_start = m.stdout.index('static inline __attribute__((always_inline))\nint dmsh_hmma16816_f16(')
+        helper_end = m.stdout.index('\nkernel void main0(')
+        helper = re.sub(r'spvUnsafeArray<uint, \d+>', 'spvUnsafeArray<uint, 1024>', m.stdout[helper_start:helper_end])
+        compile_and_run(self, HEAD + helper + '\n' + KERNEL, RUNNER)
+        compile_and_run(self, HEAD + helper + '\n' + KERNEL, OVERFLOW_RUNNER)
+
+
 if __name__ == '__main__':
     unittest.main()

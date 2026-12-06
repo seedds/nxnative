@@ -14,7 +14,7 @@ import profile_guess
 import romfs_image
 
 
-def archive(payload, raw_size, *, version=12):
+def archive(payload, raw_size, *, version=12, extended=False):
     # The shader references an odd string-pair index, as in the base archive.
     names = (b'image\0', b'texture\0', idcl.SHADER_TYPE, b'program\0')
     name_offsets, strings = [], bytearray()
@@ -23,19 +23,21 @@ def archive(payload, raw_size, *, version=12):
         strings.extend(name)
     string_table = struct.pack('<5Q', len(names), *name_offsets) + strings
     name_refs = struct.pack('<5Q', 0, 1, 0, 2, 3)
-    directory = 0x78
+    directory = 0x7c if extended else 0x78
     string_start = directory + 2 * 0x90
-    ids = string_start + len(string_table)
+    string_end = string_start + len(string_table)
+    metadata = bytes(32) if extended else b''
+    ids = string_end + len(metadata)
     data = ids + 4 + len(name_refs)
     blob = bytearray(string_start)
     struct.pack_into('<4sI', blob, 0, b'IDCL', version)
-    struct.pack_into('<4I', blob, 0x28, 2, 0, 1, 5)
-    struct.pack_into('<6Q', blob, 0x48, string_start, ids, directory, ids, ids, data)
+    struct.pack_into('<4I', blob, 0x20 if extended else 0x28, 2, int(extended), 1, 5)
+    struct.pack_into('<6Q', blob, 0x40 if extended else 0x48, string_start, string_end, directory, string_end, ids, data)
     struct.pack_into('<Q', blob, directory + 0x20, 0)
     struct.pack_into('<3Q', blob, directory + 0x38, data, 1, 0x800000)
     struct.pack_into('<Q', blob, directory + 0x90 + 0x20, 3)
     struct.pack_into('<3Q', blob, directory + 0x90 + 0x38, data + 1, len(payload), raw_size)
-    return blob + string_table + bytes(4) + name_refs + b'T' + payload
+    return blob + string_table + metadata + bytes(4) + name_refs + b'T' + payload
 
 
 def jobs(root, path):
@@ -84,6 +86,13 @@ class Idcl(unittest.TestCase):
             _, keys, _, extra = ss.scan_file(plan[0])
         decoder.assert_not_called()
         self.assertEqual((len(keys), extra), (2, {}))
+
+    def test_extended_header_reaches_name_references_after_metadata_and_ids(self):
+        packed = b'\x8c\x06compressed'
+        contents = archive(packed, len(self.raw), extended=True)
+        self.path.write_bytes(contents)
+        self.assertEqual(idcl.shaders(self.path), [('program', len(contents) - len(packed), len(packed), len(self.raw))])
+        self.assertTrue(idcl.needs_oodle(self.path))
 
     def test_truncated_payload_and_bad_name_reference_are_reported(self):
         intact = archive(self.raw, len(self.raw))

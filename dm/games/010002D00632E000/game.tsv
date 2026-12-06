@@ -1,0 +1,29 @@
+# Yoku's Island Express 1.0.2, Nintendo SDK 4.4.0.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010002D00632E000
+program_id	010002D00632E000
+
+# ---- App ----
+name	Yoku's Island Express
+ipa	YokusIslandExpress.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=419dfac225ead389f7ba2041cc52fae7	subsdk0=b9f54e24ea38aa8a4971f3ca35d60955	sdk=9de92bad67c4150268943ab4843ace65
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	video/intro.mp4
+zip_store	.bnk:.font:.mp4:.wem:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no virtual-address memory resource.
+sys_resource	0x0

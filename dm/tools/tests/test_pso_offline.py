@@ -7,7 +7,6 @@ import importlib.util
 import io
 import json
 import os
-import re
 import types
 from pathlib import Path
 import shutil
@@ -93,6 +92,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_border_off'], (216, True))   # dmsh_abi.h DMSH_BORDER_FC, set as nvn_mtl.m pre_fn sets it
             self.assertEqual(po.HOST_CONSTANTS['dm_blend_off'], (217, False))   # dmsh_abi.h DMSH_BLEND_OFF_FC: false in the pair archive so hybrid stand-ins serve every blend state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
+            self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -740,6 +740,111 @@ class Build(BuildCase):
             self.main('--batch-size','2','--os-min','27.0')
         self.assertEqual(observed, [('merge',2)])
 
+    @staticmethod
+    def _fake_macho(pre_metallib, metallib_size, wrapped=False):   # minimal 64-bit Mach-O with __TEXT,__metallib for pre_metallib_bytes / macho_offsets_ok tests
+        vmaddr = fileoff = 1024
+        addr = pre_metallib + (1 << 32) if wrapped else pre_metallib
+        off32 = pre_metallib & 0xFFFFFFFF
+        sect = struct.pack('<16s16sQQIIIIIIII', b'__metallib', b'__TEXT', addr, metallib_size, off32, 4, 0, 0, 0, 0, 0, 0)
+        seg = struct.pack('<II16sQQQQIIII', 0x19, 72 + len(sect), b'__TEXT', vmaddr, (addr - vmaddr) + metallib_size, fileoff, pre_metallib - fileoff + metallib_size, 1, 1, 1, 0) + sect
+        hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, 0x0100000C, 0, 12, 1, len(seg), 0, 0)
+        return hdr + seg + b'\0' * max(0, pre_metallib + metallib_size - len(hdr) - len(seg))
+
+    def test_parts_of(self):   # runs of pieces by object bytes, total bytes, and pipelines, in group order; a piece larger than a part alone
+        d = self.t / 'pieces'; d.mkdir(); ps = []
+        for i, n in enumerate((3, 3, 3, 9, 1)): p = d / f'{i}.mtl4a'; p.write_bytes(b'x' * n); ps.append(p)
+        with mock.patch.object(po, 'PART_BYTES', 6), mock.patch.object(po, 'PART_OBJECT_BYTES', 6), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [1] * 5)], [['0', '1'], ['2'], ['3'], ['4']])
+        with mock.patch.object(po, 'PART_BYTES', 100), mock.patch.object(po, 'PART_OBJECT_BYTES', 100), mock.patch.object(po, 'PART_PIPELINES', 3):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [2, 1, 1, 1, 1])], [['0', '1'], ['2', '3', '4']])
+        self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 1, 4), 'applegpu_g13s-part-01-of-04.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
+        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset is detected
+        m1, m2, bad = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a'
+        m1.write_bytes(self._fake_macho(2000, 1000))
+        m2.write_bytes(self._fake_macho(2000, 1000))
+        bad.write_bytes(self._fake_macho(2000, 1000, wrapped=True))
+        self.assertEqual(po.pre_metallib_bytes(m1), 2000)
+        self.assertTrue(po.macho_offsets_ok(m1))
+        self.assertFalse(po.macho_offsets_ok(bad))
+        with mock.patch.object(po, 'PART_BYTES', 10000), mock.patch.object(po, 'PART_OBJECT_BYTES', 3000), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of([m1, m2], [1, 1])], [['m1'], ['m2']])
+
+    def test_groups_past_a_part_make_more_files(self):   # Metroid Prime 4 Beyond: one merge of its 131 groups opened, but Metal looked up none of its bases
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual([x for x in observed if x[0] == 'merge'], [('merge', 1)] * 3)
+            files = sorted(f.name for f in self.out.glob('*.mtl4a'))
+            self.assertEqual(files, ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text().split()[0], '3')
+            self.assertIn('files\tapplegpu_g18p 3\n', (self.out / 'archive.tsv').read_text())
+            self.assertFalse(list(self.work.glob('*.partial')))
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused (a library folder has no run key: the archive key and every file)
+            (self.work / 'run.key').unlink(missing_ok=True); self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused: the archive key and every file
+            self.assertEqual(len(observed), n)
+            (self.out / 'applegpu_g18p-part-03-of-03.mtl4a').unlink(); (self.work / 'run.key').unlink(missing_ok=True)   # a file missing: merged again from the cached groups
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            # Removing parts.<arch> while multi-part files exist must re-merge all parts, never keep a truncated subset
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.assertEqual(po.published_parts(self.out, self.work, 'applegpu_g18p'), [])
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')),
+                             ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):   # the default limits: merged again, into one file
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 3)])
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            self.assertNotIn('files\t', (self.out / 'archive.tsv').read_text())
+            # One file within all limits and no parts.<arch> record (a build from before parts): kept, and parts.<arch> written
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            # Pre-parts single file with --part-pipelines override: must split, not reuse
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--part-pipelines', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+            # Back to one file, then test pre-parts single file exceeding PART_PIPELINES or PART_BYTES: merged again into parts
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_PIPELINES', 2): self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_BYTES', 1), mock.patch.object(po, 'PART_OBJECT_BYTES', 1):
+                self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+
+    def test_a_failed_part_merge_publishes_no_file(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, _ = self.batched_runner()
+        merges = []
+        def run(cmd, **kw):
+            if 'metal-pack' in [str(c) for c in cmd]:
+                merges.append(cmd)
+                if len(merges) == 2: return subprocess.CompletedProcess(cmd, 1)   # the second file
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', run), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+        self.assertFalse((self.work / 'key.applegpu_g18p').exists())
+        # A merged output with a wrapped 32-bit Mach-O section offset is rejected before publication
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'macho_offsets_ok', return_value=False), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+
     def test_groups_are_the_default_above_the_batch_size(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
         for size, want in ((2, [('merge', 2)]), (3, [])):   # more bases than a group: groups, merged; as many: one compiler run, no merge
@@ -809,7 +914,7 @@ class Build(BuildCase):
 
     def test_low_disk_space_stops_before_metal_tt(self):   # Cruis'n Blast: a full volume made metal-tt fail with only "applegpu-nt command failed"
         self.work.mkdir(parents=True); (self.work / 'translate-0001').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
-        with mock.patch.object(po.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(1 << 40, 1 << 40, 300 << 20)), mock.patch.object(po.vol_space, 'important_bytes', lambda p: None), \
+        with mock.patch.object(po.vol_space, 'free_bytes', return_value=300 << 20), \
                 self.assertRaises(SystemExit) as e: self.main()
         self.assertIn('GB free', str(e.exception)); self.assertEqual(self.calls, [])
         self.assertEqual(sorted(p.name for p in self.work.iterdir()), ['bases.mtl4-json'])   # a failed run's temporaries cleared
@@ -820,8 +925,8 @@ class Build(BuildCase):
             if '-version' in cmd or '--show-sdk-version' in cmd: return self.fake_run(cmd)
             (self.work / 'translate-0001').mkdir(); (self.work / 'translate-0001/x').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
             return subprocess.CompletedProcess(cmd, 1)
-        usage = lambda _: shutil._ntuple_diskusage(1 << 40, 1 << 40, free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30)
-        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.shutil, 'disk_usage', usage), \
+        raw_free = lambda _: free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30
+        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.vol_space, 'free_bytes', return_value=100 << 30), mock.patch.object(po.vol_space, 'raw_free_bytes', side_effect=raw_free), \
                 mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work)])
         return str(e.exception), {p.name for p in self.work.iterdir()}
@@ -912,6 +1017,7 @@ class Prewarm(BuildCase):
         self.assertEqual(sorted(p.name for p in Path(env['DM_NVN_SHMAP']).parent.iterdir()), ['c1_full.tsv', 'shader_map.tsv'])   # no pair list: those are the archive's
         self.assertFalse(any(k in env for k in ('DM_SAVE', 'DM_PSO_USER')))
         self.assertEqual(env.get('DM_PSO_PREBUILD_THREADS'), '3')   # passed on: fewer workers on a small Mac
+        self.assertEqual(env.get('DM_NVN_ROP_F16'), '1')   # an iOS prewarm takes the iPhone's 16-bit float rounding, not the building Mac's probe (rop_f16_for)
         names = sorted(p.name for p in self.out.iterdir())
         for arch in ('applegpu_g17p', 'applegpu_g18p'):
             for k in range(2):
@@ -957,6 +1063,11 @@ class Prewarm(BuildCase):
         lib.write_bytes(metallib([('main0', False), ('changed', False)]))
         os.utime(lib, ns=(st.st_atime_ns, st.st_mtime_ns))
         self.assertNotEqual(po.prewarm_host_key(*args), key)
+
+    def test_ios_prewarm_takes_the_targets_rop_f16(self):
+        self.assertEqual((po.rop_f16_for('ios'), po.rop_f16_for('macos')), ('1', None))
+        args = (self.host, 'R\tr1\n', [self.prof / 'shader_map.tsv'], self.lib, False, 'OS', False)
+        self.assertNotEqual(po.prewarm_host_key(*args, rop_f16='1'), po.prewarm_host_key(*args, rop_f16=None))   # files made with the Mac's own answer are not reused
 
     def test_relative_host_and_child_paths(self):
         with contextlib.chdir(self.t):
@@ -1146,22 +1257,23 @@ class IpaFallback(unittest.TestCase):
 
 
 class Default(unittest.TestCase):
-    """Which games get an archive without DM_PSO_GPUS: build_ipa.sh's own lines, run with game.py's default form, so only a profile with pso_mtl4 on (the Metal 4 path, which alone
-    reads the archive on iOS) gets one — g18p by default, the profile key pso_gpu's architectures when it names them (joined with commas) and g18p on a key the shell guard does not take —
+    """Which games get an archive without DM_PSO_GPUS: build_ipa.sh's own line (game.py pso-gpus), so only a profile with pso_mtl4 on (the Metal 4 path, which alone
+    reads the archive on iOS) gets one — DM_PSO_DEFAULT_GPU when set, else the profile key pso_gpu's architectures (joined with commas) and g18p on a missing or rejected key —
     and an explicit DM_PSO_GPUS wins, also when empty"""
 
     def lines(self):
         lines = (REPO / 'dm/ios/tools/build_ipa.sh').read_text().splitlines()
-        i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=; P4='))
-        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:i + 4])   # the P4 / pso_gpu reads, the key's shell guard and the GPUS chain
+        i = next(n for n, ln in enumerate(lines) if ln.startswith('PSO=;'))
+        j = next(n for n in range(i, len(lines)) if lines[n].startswith('if [ "$GFXAPI" = nvn ]'))
+        return 'die() { echo "FAIL: $*"; exit 1; }\nt() { echo "$*" >&2; }\n' + '\n'.join(lines[i:j])
 
     def gpus(self, profile, **env):
         with tempfile.TemporaryDirectory() as d:
             for k, v in profile.items(): Path(d, k).mkdir(); Path(d, k, 'game.tsv').write_text(v)
-            e = {k: v for k, v in os.environ.items() if k != 'DM_PSO_GPUS'}
+            e = {k: v for k, v in os.environ.items() if k not in ('DM_PSO_GPUS', 'DM_PSO_DEFAULT_GPU')}
             e.update(env, DM=str(REPO / 'dm'), DM_GAMES_DIR=d, GD=d)
-            return {gid: (r.stdout, r.stderr) for gid, r in
-                    ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$P4 $GPUS"'], env=dict(e, GAME=gid),
+            return {gid: (r.stdout, r.stderr, r.returncode) for gid, r in
+                    ((gid, subprocess.run(['bash', '-c', self.lines() + '\necho "$GPUS"'], env=dict(e, GAME=gid),
                                           capture_output=True, text=True)) for gid in profile)}
 
     def test_by_profile(self):
@@ -1175,31 +1287,55 @@ class Default(unittest.TestCase):
                  '0100000000F0F007': 'title_id\t0100000000F0F007\npso_mtl4\toff\npso_gpu\tg19p\n'}
         r = self.gpus(games)
         self.assertEqual({k: p[0].strip() for k, p in r.items()},
-                         {'0100000000F0F000': 'on g18p', '0100000000F0F001': 'off none', '0100000000F0F002': 'off none',
-                          '0100000000F0F003': 'on applegpu_g19p', '0100000000F0F004': 'on g18p,g19p', '0100000000F0F005': 'on g18p',
-                          '0100000000F0F006': 'on g18p', '0100000000F0F007': 'off none'})
+                         {'0100000000F0F000': 'g18p', '0100000000F0F001': 'none', '0100000000F0F002': 'none',
+                          '0100000000F0F003': 'applegpu_g19p', '0100000000F0F004': 'g18p,g19p', '0100000000F0F005': 'g18p',
+                          '0100000000F0F006': 'g18p', '0100000000F0F007': 'none'})
         self.assertEqual({k for k, p in r.items() if 'taking g18p' in p[1]}, {'0100000000F0F005', '0100000000F0F006'})   # a key the guard rejects keeps the default, and says so
         self.assertEqual({k: p[0].strip() for k, p in self.gpus(games, DM_PSO_GPUS='g17p').items()},
-                         {k: v.split()[0] + ' g17p' for k, v in {k: p[0].strip() for k, p in r.items()}.items()})
-        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F000'][0].strip(), 'on none')
-        self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), 'on')
+                         {k: 'g17p' for k in games})
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none')['0100000000F0F000'][0].strip(), 'none')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='')['0100000000F0F000'][0].strip(), '')
+        dg = self.gpus(games, DM_PSO_DEFAULT_GPU='g19p')
+        self.assertEqual({k: p[0].strip() for k, p in dg.items()},
+                         {'0100000000F0F000': 'g19p', '0100000000F0F001': 'none', '0100000000F0F002': 'none',
+                          '0100000000F0F003': 'g19p', '0100000000F0F004': 'g19p', '0100000000F0F005': 'g19p',
+                          '0100000000F0F006': 'g19p', '0100000000F0F007': 'none'})
+        self.assertEqual({k for k, p in dg.items() if 'taking g18p' in p[1]}, set())   # DM_PSO_DEFAULT_GPU overrides pso_gpu without a spurious taking-g18p warning
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='applegpu_g19p,g18p')['0100000000F0F000'][0].strip(), 'applegpu_g19p,g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_DEFAULT_GPU='')['0100000000F0F000'][0].strip(), 'g18p')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='none', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'none')
+        self.assertEqual(self.gpus(games, DM_PSO_GPUS='g17p', DM_PSO_DEFAULT_GPU='g19p')['0100000000F0F000'][0].strip(), 'g17p')
+        for bad in ('none', 'g19p none', 'g19p;id', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            out, err, rc = self.gpus({'0100000000F0F000': games['0100000000F0F000']}, DM_PSO_DEFAULT_GPU=bad)['0100000000F0F000']
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('DM_PSO_DEFAULT_GPU', out + err, bad)
+        for bad in ('g19p none', 'g19p;id', 'g19p,', ',g19p', 'applegpu_none', 'g'):
+            out, err, rc = self.gpus({'0100000000F0F000': games['0100000000F0F000']}, DM_PSO_GPUS=bad)['0100000000F0F000']
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('DM_PSO_GPUS', out + err, bad)
 
     def test_nsp_defaults_follow_the_same_profile_gate(self):
-        # Run the NSP script's actual choice block without extracting or building a game.
-        script = (REPO / 'scripts/build_ipa_from_nsp.py').read_text()
-        start = script.index("    gpus = (args.gpu or PSO_GPUS).strip()")
-        end = script.index("    ipa_env['DM_PSO_GPUS'] = gpus", start)
-        block = '\n'.join(line[4:] for line in script[start:end].splitlines())
-        block = script[script.index('def ios_gpus('):script.index('def ios_wants_pulling(')] + block   # the choice itself, which the shader step shares
+        # Load the NSP script and exercise its shared ios_gpus helper and early CLI validation directly.
+        nsp_spec = importlib.util.spec_from_file_location('build_ipa_from_nsp_pso_test', REPO / 'scripts/build_ipa_from_nsp.py')
+        assert nsp_spec and nsp_spec.loader
+        nsp = importlib.util.module_from_spec(nsp_spec)
+        nsp_spec.loader.exec_module(nsp)
         for p4, pg, expected in [('on', '', 'g18p'), ('on', 'g18p   applegpu_g19p', 'g18p,applegpu_g19p'),
                                  ('off', '', 'none'), ('off', 'g19p', 'none')]:
-            for explicit, setting in [('', ''), ('g17p', ''), ('none', ''), ('', 'g16p')]:
-                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting):
-                    scope = {'args': types.SimpleNamespace(gpu=explicit), 'PSO_GPUS': setting,
-                             'g': types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get),
-                             're': re, 'BuildError': RuntimeError}
-                    exec(block, scope)
-                    self.assertEqual(scope['gpus'], explicit or setting or expected)
+            for explicit, setting, dgpu, dsetting in [
+                ('', '', '', ''), ('g17p', '', '', ''), ('none', '', '', ''), ('', 'g16p', '', ''),
+                ('', '', 'g19p', ''), ('', '', '', 'applegpu_g19p'), ('none', '', 'g19p', ''), ('g17p', '', 'g19p', ''),
+            ]:
+                with self.subTest(pso_mtl4=p4, pso_gpu=pg, gpu=explicit, setting=setting, default_gpu=dgpu, default_setting=dsetting):
+                    g = types.SimpleNamespace(get={'pso_mtl4': p4, 'pso_gpu': pg}.get)
+                    got = nsp.ios_gpus((explicit or setting).strip(), g, (dgpu or dsetting).strip())
+                    want = explicit or setting or ((dgpu or dsetting or expected) if p4 == 'on' else 'none')
+                    self.assertEqual(got, want)
+        for bad in ('none', 'g19p none', 'g19p;id'):
+            with self.subTest(bad_default_gpu=bad):
+                g = types.SimpleNamespace(get={'pso_mtl4': 'on', 'pso_gpu': ''}.get)
+                with self.assertRaises(nsp.BuildError):
+                    nsp.ios_gpus('', g, bad)
 
     def test_breath_of_the_wild(self):   # the profile that turns the Metal 4 path on: its app gets the archive
         r = subprocess.run([sys.executable, str(REPO / 'dm/games/game.py'), '01007EF00011E000', 'pso_mtl4', 'off'], capture_output=True, text=True)

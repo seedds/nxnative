@@ -1,0 +1,40 @@
+# Batman: Arkham City (Switch, update 1.0.2 = v131072). See README.md for bring-up.
+# Format: dm/games/README.md.
+
+# ---- Identity ----
+title_id	01003F00163CE000
+program_id	01003F00163CE000
+
+# ---- App ----
+name	Batman: Arkham City
+ipa	BatmanArkhamCity.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=8983c5a34b178e5cbdb188902308ad50	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	BmGame/CookedSwitch/Textures.tfc
+zip_store	.tfc:.upk:.usm:.wad:.xxx:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The SDK sets a 3.14 GiB heap at startup, within the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game selects near-zero depth at boot, so offline pipeline bases use main0_z.
+depth_mode	zero
+# The port asks for two refreshes. The stock engine reaches 60 fps with display pacing alone.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/BmGame/=bmgame /Binaries/=binaries
+shader_note	Batman: Arkham City shaders

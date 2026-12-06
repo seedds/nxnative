@@ -7,8 +7,12 @@ import importlib
 import importlib.util
 import math
 from pathlib import Path
+import platform
+import shutil
 import struct
+import subprocess
 import sys
+import tempfile
 import types
 import unittest
 
@@ -147,6 +151,186 @@ class PaneGuard(Arm64ScreenShape):
 
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
+class ShapeAnchorRules(Arm64ScreenShape):
+    def run_pane(self, *, title: bytes = b'ShortCutBG_00', index: int = 3, name: bytes = b'C_CaptureBG_00',
+                 kind: int = 5, authored_kind: int | None = None, height: float = 2160.0, width: float = 3840.0,
+                 live_width: float | None = None, live_height: float | None = None,
+                 oh: int = 1200, sy: float = 1.0, tx: float = 0.0, ty: float = 0.0, tz: float = 0.0,
+                 count: int = 8, res_count: int | None = None):
+        # Synthetic pane array with one indexed pane (up to 128 nodes); global matrix rides in q0-q3 (columns).
+        area = 0xb000000
+        if not hasattr(self, 'pane_area'):
+            self.u.mem_map(area, 0x8000)
+            self.pane_area = area
+        layout, res, nodes = area, area + 0x180, area + 0x1000
+        records, names, record = area + 0x200, area + 0x600, area + 0xc00
+        pane = nodes + index * 0xb0
+        title_addr, node_name = area + 0xd00, area + 0xd40
+        akind = kind if authored_kind is None else authored_kind
+        lw = width if live_width is None else live_width
+        lh = height if live_height is None else live_height
+        rcount = count if res_count is None else res_count
+        for addr, fmt, value in (
+            (self.state + 0x48, 'I', oh), (self.state + 0x5c, 'f', (16 / 9) / (1920 / oh) if oh else 1.0),
+            (pane + 0x18, 'Q', layout), (pane + 0xa8, 'I', kind << 22),
+            (pane + 0x58, 'f', lw), (pane + 0x5c, 'f', lh),
+            (layout + 0x10, 'Q', res), (layout + 0x100, 'Q', nodes), (layout + 0x13c, 'H', count),
+            (res, 'I', 0x004c4955), (res + 0x18, 'Q', title_addr), (res + 0x20, 'Q', names), (res + 0x28, 'Q', records), (res + 0x38, 'I', rcount),
+            (records + index * 8, 'Q', record), (names + index * 8, 'Q', node_name),
+            (record + 0x38, 'I', akind << 7), (record + 0x30, 'f', height), (record + 0x2c, 'f', width),
+        ):
+            self.u.mem_write(addr, struct.pack('<' + fmt, value))
+        self.u.mem_write(title_addr, title + b'\0')
+        self.u.mem_write(node_name, name + b'\0')
+
+        def pack_q(*vals: float) -> int:
+            return int.from_bytes(struct.pack('<4f', *vals), 'little')
+
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q0, pack_q(1.0, 0.0, 0.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q1, pack_q(0.0, sy, 0.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q2, pack_q(0.0, 0.0, 1.0, 0.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_Q3, pack_q(tx, ty, tz, 1.0))
+        self.u.reg_write(self.arm.UC_ARM64_REG_X19, pane)
+        self.u.reg_write(self.arm.UC_ARM64_REG_SP, self.frame + 0xf00 if oh else 0)
+        site = self.base + FUNCTIONS['pane global matrix'] + 0x3b0
+        self.u.emu_start(site, site + 4, count=2000)
+        self.assertEqual(self.u.reg_read(self.arm.UC_ARM64_REG_PC), site + 4)
+        y_col = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q1).to_bytes(16, 'little'))
+        t_col = struct.unpack('<4f', self.u.reg_read(self.arm.UC_ARM64_REG_Q3).to_bytes(16, 'little'))
+        out_h = struct.unpack('<f', self.u.mem_read(pane + 0x5c, 4))[0]
+        return y_col[1], t_col[:3], out_h
+
+    def test_fullscreen_capture_scales_for_any_3840x2160_capture(self):
+        for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+            with self.subTest(oh=oh):
+                sy, t, _ = self.run_pane(oh=oh)
+                self.assertAlmostEqual(sy, want, places=5)
+                self.assertEqual(t, (0.0, 0.0, 0.0))
+        for title, index, name in (
+            (b'ShortCutBG_00', 2, b'C_CaptureClearBG_00'),
+            (b'MenuBG_00', 2, b'C_Capture_00'),
+            (b'SystemBG_00', 3, b'C_Capture_00'),
+            (b'MessageLog_01', 1, b'C_Capture_00'),
+            (b'GameOver_00', 1, b'C_CaptureBG_00'),
+            (b'StaffRollEnd_00', 2, b'C_Capture_00'),
+            (b'TitleMenuBG_00', 3, b'C_Capture_00'),
+        ):
+            with self.subTest(title=title):
+                sy, _, _ = self.run_pane(title=title, index=index, name=name)
+                self.assertAlmostEqual(sy, 10 / 9, places=5)
+        # Non-3840x2160 captures, non-CAPTURE panes, and count mismatches stay at 1.0.
+        self.assertEqual(self.run_pane(kind=1)[0], 1.0)
+        self.assertEqual(self.run_pane(authored_kind=1)[0], 1.0)
+        self.assertEqual(self.run_pane(width=1240.0, height=700.0)[0], 1.0)
+        self.assertEqual(self.run_pane(width=1646.0, height=2160.0)[0], 1.0)
+        self.assertEqual(self.run_pane(height=2000.0)[0], 1.0)
+        self.assertEqual(self.run_pane(res_count=7)[0], 1.0)
+
+    def test_item_select_shade_and_back_prompt_move_to_bottom_edge(self):
+        for oh, y in ((1200, -1200.0), (1344, -1344.0), (1440, -1440.0), (1080, -1080.0), (0, -1080.0)):
+            with self.subTest(pane='P_Bg_00', oh=oh):
+                sy, t, _ = self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Bg_00', kind=1,
+                                         width=3840.0, height=1362.0, ty=-1080.0, count=14, oh=oh)
+                self.assertEqual(sy, 1.0)
+                self.assertAlmostEqual(t[1], y, places=3)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Bg_00', kind=1,
+                                       width=3840.0, height=1360.0, ty=-1080.0, count=14)[1][1], -1080.0)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=1, name=b'P_Other_00', kind=1,
+                                       width=3840.0, height=1362.0, ty=-1080.0, count=14)[1][1], -1080.0)
+        for oh, y in ((1200, -1137.0), (1440, -1377.0), (1080, -1017.0), (0, -1017.0)):
+            with self.subTest(pane='Pa_Guide_02', oh=oh):
+                _, t, _ = self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_02', kind=6,
+                                        width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14, oh=oh)
+                self.assertAlmostEqual(t[1], y, places=3)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_02', kind=1,
+                                       width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14)[1][1], -1017.0)
+        self.assertEqual(self.run_pane(title=b'ShortCut_01', index=5, name=b'Pa_Guide_01', kind=6,
+                                       width=200.0, height=200.0, tx=1795.0, ty=-1017.0, count=14)[1][1], -1017.0)
+
+    def test_loading_icon_moves_to_bottom_edge(self):
+        for oh, y in ((1200, -1056.0), (1440, -1296.0), (1080, -936.0), (0, -936.0)):
+            with self.subTest(oh=oh):
+                _, t, _ = self.run_pane(title=b'LoadingFade_00', index=3, name=b'N_IconIn_00', kind=0,
+                                        width=200.0, height=200.0, tx=1778.0, ty=-936.0, count=12, oh=oh)
+                self.assertAlmostEqual(t[1], y, places=3)
+                if oh == 0:
+                    self.assertEqual(t[2], 0.0)
+                elif oh > 1080:
+                    self.assertAlmostEqual(t[2], -5 / 1024, places=6)
+        self.assertEqual(self.run_pane(title=b'LoadingFade_00', index=2, name=b'P_Fade_00', kind=1,
+                                       width=3840.0, height=2160.0, count=12)[1][1], 0.0)
+        self.assertEqual(self.run_pane(title=b'LoadingOther_00', index=3, name=b'N_IconIn_00', kind=0,
+                                       width=200.0, height=200.0, tx=1778.0, ty=-936.0, count=12)[1][1], -936.0)
+
+    def test_dungeon_minimap_icons_move_with_minimap(self):
+        for oh, y, z in ((1200, -810.0, -5 / 1024), (1440, -1050.0, -5 / 1024), (1080, -690.0, -3 / 1024), (0, -690.0, -3 / 1024)):
+            with self.subTest(oh=oh):
+                _, t, _ = self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                        width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024, oh=oh)
+                self.assertAlmostEqual(t[0], 1536.0, places=3)
+                self.assertAlmostEqual(t[1], y, places=3)
+                self.assertAlmostEqual(t[2], z, places=6)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=0.0, ty=0.0, tz=-3 / 1024)[1][1], 0.0)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeonMini_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-5 / 1024)[1][1], -690.0)
+        self.assertEqual(self.run_pane(title=b'MapMenu_00', index=86, name=b'N_PatternDungeon_01', kind=0,
+                                       width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024)[1][1], -690.0)
+        self.assertAlmostEqual(self.run_pane(title=b'MapMenu_00', index=82, name=b'N_MapIcon_00', kind=0,
+                                             width=60.0, height=80.0, count=102, tx=1536.0, ty=-690.0, tz=-3 / 1024)[1][1], -810.0, places=3)
+
+    def test_options_backdrop_extends_scissor_symmetrically_and_anchors_bg_up(self):
+        for oh in (0, 1080, 1200, 1344, 1440):
+            extra = max(0.0, float(oh - 1080)) if oh else 0.0
+            with self.subTest(oh=oh):
+                sy, t, h = self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                         width=2200.0, height=2160.0, count=17, oh=oh)
+                self.assertEqual(sy, 1.0)
+                self.assertEqual(t[1], 0.0)
+                self.assertAlmostEqual(h, 2160.0 + 2.0 * extra, places=3)
+                # Idempotent on repeated frames with the expanded live height.
+                _, t2, h2 = self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                          width=2200.0, height=2160.0, live_height=h, count=17, oh=oh)
+                self.assertEqual((t2[1], h2), (0.0, h))
+                # Top-origin P_OptionBg_00 moves UP by extra so its top stays above the header at 4:3 while its bottom stays below -1080 - extra.
+                _, bg_t, bg_h = self.run_pane(title=b'SystemOption_00', index=5, name=b'P_OptionBg_00', kind=1,
+                                              width=2240.0, height=5000.0, ty=1240.0, tz=t[2], count=17, oh=oh)
+                self.assertAlmostEqual(bg_t[1], 1240.0 + extra, places=3)
+                self.assertEqual(bg_h, 5000.0)
+        # Wrong name or animated live width leaves S_Scissor_00 untouched.
+        self.assertEqual(self.run_pane(title=b'SystemOption_00', index=4, name=b'Other_00', kind=4,
+                                       width=2200.0, height=2160.0, count=17, oh=1440)[2], 2160.0)
+        self.assertEqual(self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
+                                       width=2200.0, height=2160.0, live_width=2199.0, count=17, oh=1440)[2], 2160.0)
+
+    def test_threads_of_time_and_key_items_shades_take_screen_height(self):
+        # 4080x2160 shades and tab-switch fades, outside layout calc matrix's 16:9 test, take the screen's height about their centre.
+        for title, count, index, name in (
+            (b'ChallengeMenu_01', 22, 5, b'P_ChangeFade_00'), (b'ChallengeMenu_01', 22, 16, b'P_NotOpen_00'),
+            (b'ChallengeMenu_01', 22, 19, b'W_Vignette_00'), (b'ChallengeMenu_01', 22, 20, b'W_Vignette_01'),
+            (b'ImportantMenu_01', 31, 3, b'P_NotOpen_00'), (b'ImportantMenu_01', 31, 6, b'W_Window_00'),
+            (b'ImportantMenu_01', 31, 24, b'P_Overlay_00'),
+        ):
+            for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+                with self.subTest(title=title, name=name, oh=oh):
+                    sy, t, _ = self.run_pane(title=title, index=index, name=name, kind=1, width=4080.0, height=2160.0, count=count, oh=oh)
+                    self.assertAlmostEqual(sy, want, places=5)
+                    self.assertEqual(t[1], 0.0)
+            with self.subTest(title=title, name=name, check='authored size'):
+                self.assertEqual(self.run_pane(title=title, index=index, name=name, kind=1, width=3840.0, height=2160.0, count=count)[0], 1.0)
+        # P_TapestryMask_00: origin at its bottom right corner (2040, -1080); it grows about its centre, so its bottom edge moves down by the extra half-height.
+        for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+            with self.subTest(name='P_TapestryMask_00', oh=oh):
+                sy, t, _ = self.run_pane(title=b'ChallengeMenu_01', index=3, name=b'P_TapestryMask_00', kind=1, width=4080.0, height=2160.0,
+                                         tx=2040.0, ty=-1080.0, count=22, oh=oh)
+                self.assertAlmostEqual(sy, want, places=5)
+                self.assertAlmostEqual(t[0], 2040.0, places=3)
+                self.assertAlmostEqual(t[1], -1080.0 * want, places=2)
+        self.assertEqual(self.run_pane(title=b'ChallengeMenu_01', index=3, name=b'P_TapestryMask_01', kind=1, width=4080.0, height=2160.0,
+                                       tx=2040.0, ty=-1080.0, count=22)[1][1], -1080.0)
+
+
+@unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
 class ProjectionFields(Arm64ScreenShape):
     def set_fovy(self, proj, fovy, aspect):
         # sead's setFovy and its inlined copies write the angle, sin, cos and tan of its half together
@@ -154,8 +338,12 @@ class ProjectionFields(Arm64ScreenShape):
         self.u.mem_write(proj + 0xa0, struct.pack('<5f', fovy, math.sin(h), math.cos(h), math.tan(h), aspect))
         return struct.unpack('<5f', self.u.mem_read(proj + 0xa0, 20))
 
-    def update(self, key, *, oh=1200, tol=0.01, sp=None):
-        proj = self.frame + 0x200
+    def reset(self):
+        # the 64 move-to-front LRU per-view slots (+0x400..+0x7ff)
+        self.u.mem_write(self.state + 0x400, b'\0' * 0x400)
+
+    def update(self, key, *, oh=1200, tol=0.01, sp=None, proj=None):
+        proj = self.frame + 0x200 if proj is None else proj
         r = 1920.0 / oh if oh else 0.0
         k = (16.0 / 9.0) / r if oh else 0.0
         self.u.mem_write(self.state + 0x48, struct.pack('<I', oh))
@@ -187,15 +375,15 @@ class ProjectionFields(Arm64ScreenShape):
                 exp = (2 * exp_h, math.sin(exp_h), math.cos(exp_h), exp_tan, r)
                 for key in ('perspective proj', 'camera update', 'device proj'):
                     with self.subTest(oh=oh, deg=deg, key=key):
-                        self.u.mem_write(self.state + 0x2fc, b'\0' * 0x104)
+                        self.reset()
                         self.set_fovy(proj, fovy, 16.0 / 9.0)
                         stored = self.update(key, oh=oh)
                         for got, want in zip(stored, exp):
                             self.assertAlmostEqual(got, want, places=5)
                         # Horizontal half-tangent tan(fovy'/2) * r matches the original 16:9 framing.
                         self.assertAlmostEqual(math.tan(stored[0] / 2) * stored[4], math.tan(fovy / 2) * (16.0 / 9.0), places=5)
-                        # A later update on the same projection leaves all fields intact without using the stack.
-                        self.assertEqual(self.update(key, oh=oh, sp=0), stored)
+                        # A later update on the same projection leaves all fields intact.
+                        self.assertEqual(self.update(key, oh=oh), stored)
 
     def test_copied_widened_fovy_does_not_double_widen(self):
         proj = self.frame + 0x200
@@ -207,6 +395,69 @@ class ProjectionFields(Arm64ScreenShape):
         self.assertEqual(second[0], widened[0])
         self.assertAlmostEqual(second[3], widened[3], places=5)
         self.assertAlmostEqual(second[4], 1920.0 / 1440, places=6)
+
+    def test_angle_set_again_at_the_screen_ratio_is_widened(self):
+        # sead's setFovy writes the angle, not the aspect: after the first update the view is at r, and a new angle the game sets
+        # (a camera zoom) must be widened too, not drawn as the game's 16:9 angle at r
+        proj = self.frame + 0x200
+        k = (16.0 / 9.0) / 1.6
+        self.reset()
+        self.set_fovy(proj, math.radians(50.0), 16.0 / 9.0)
+        self.update('camera update')
+        for deg in (48.0, 46.0, 50.0, 30.0):
+            with self.subTest(deg=deg):
+                self.set_fovy(proj, math.radians(deg), 1.6)
+                stored = self.update('perspective proj')
+                self.assertAlmostEqual(stored[3], math.tan(math.radians(deg) / 2) * k, places=6)
+                self.assertAlmostEqual(stored[4], 1.6, places=6)
+                # and stays so on the next update
+                self.assertEqual(self.update('perspective proj'), stored)
+
+    def test_widened_view_stays_widened_while_other_views_update(self):
+        # many other views updating new angles must not make a widened view's angle look new: the game resets its aspect to 16:9
+        # and keeps the widened angle, which is not widened again
+        first, k = self.frame + 0x200, (16.0 / 9.0) / 1.6
+        self.reset()
+        self.set_fovy(first, math.radians(50.0), 16.0 / 9.0)
+        widened = self.update('camera update', proj=first)
+        for i in range(200):
+            other = self.frame + 0x400 + (i % 8) * 0xc0
+            self.set_fovy(other, math.radians(30.0 + i * 0.1), 16.0 / 9.0)
+            self.update('device proj', proj=other)
+        self.u.mem_write(first + 0xb0, struct.pack('<f', 16.0 / 9.0))
+        again = self.update('perspective proj', proj=first)
+        self.assertEqual(again[:4], widened[:4])
+        self.assertAlmostEqual(math.tan(again[0] / 2), math.tan(math.radians(25.0)) * k, places=6)
+
+    def test_copy_of_a_widened_view_at_the_screen_ratio_is_left_alone(self):
+        first, copy = self.frame + 0x200, self.frame + 0x400
+        self.reset()
+        self.set_fovy(first, math.radians(50.0), 16.0 / 9.0)
+        widened = self.update('camera update', proj=first)
+        self.u.mem_write(copy + 0xa0, struct.pack('<5f', *widened))
+        self.assertEqual(self.update('device proj', proj=copy), widened)
+        # a view of the screen's own shape the helper never widened is left alone too
+        own = self.set_fovy(copy, 0.9, 1.6)
+        self.assertEqual(self.update('device proj', proj=copy), own)
+
+    def test_active_view_survives_more_than_64_transient_views(self):
+        # LRU eviction keeps an active camera hot while >64 distinct transient views churn through the table.
+        main_view, k = self.frame + 0x200, (16.0 / 9.0) / 1.6
+        self.u.mem_map(0xc000000, 0x10000)
+        self.reset()
+        self.set_fovy(main_view, math.radians(50.0), 16.0 / 9.0)
+        widened = self.update('camera update', proj=main_view)
+        for i in range(100):
+            transient = 0xc000000 + i * 0xc0
+            self.set_fovy(transient, math.radians(35.0 + (i % 20) * 0.5), 16.0 / 9.0)
+            self.update('device proj', proj=transient)
+            # Active camera updates each frame, keeping its slot hot.
+            self.assertEqual(self.update('camera update', proj=main_view), widened)
+        # After 100 distinct transient views, setFovy on main_view at r must still widen.
+        self.set_fovy(main_view, math.radians(40.0), 1.6)
+        zoomed = self.update('perspective proj', proj=main_view)
+        self.assertAlmostEqual(zoomed[3], math.tan(math.radians(20.0)) * k, places=6)
+        self.assertAlmostEqual(zoomed[4], 1.6, places=6)
 
     def test_fov_off_sets_aspect_only_hor_minus(self):
         proj = self.frame + 0x200
@@ -231,7 +482,7 @@ class ProjectionFields(Arm64ScreenShape):
         proj = self.frame + 0x200
         for key, base_reg in (('perspective proj', 'X0'), ('camera update', 'X2'), ('device proj', 'X0')):
             with self.subTest(key=key):
-                self.u.mem_write(self.state + 0x2fc, b'\0' * 0x104)
+                self.reset()
                 self.set_fovy(proj, 0.8, 16.0 / 9.0)
                 gprs = [f'X{i}' for i in range(31) if i not in (16, 17) and f'X{i}' != base_reg]
                 sentinels = {r: 0x1122334455660000 + i for i, r in enumerate(gprs)}
@@ -245,6 +496,248 @@ class ProjectionFields(Arm64ScreenShape):
                     self.assertEqual(self.u.reg_read(getattr(self.arm, 'UC_ARM64_REG_' + r)), v, r)
                 for r, v in q_sentinels.items():
                     self.assertEqual(self.u.reg_read(getattr(self.arm, 'UC_ARM64_REG_' + r)), v, r)
+
+
+@unittest.skipUnless(platform.system() == 'Darwin' and platform.machine() == 'arm64' and shutil.which('clang'), 'needs macOS arm64 and clang')
+class NativeArm64Helpers(unittest.TestCase):
+    def test_proj_apply_and_shape_anchor_execute_natively(self):
+        proj_words = '\n'.join(f'    .long 0x{w:08x}' for w in patch.proj_apply_body)
+        anchor_words = '\n'.join(
+            f'    .long 0x{int.from_bytes(bytes.fromhex(patch._shape_anchor[i:i + 8]), "little"):08x}'
+            for i in range(0, len(patch._shape_anchor), 8)
+        )
+        asm_src = f'''.text
+.p2align 2
+.globl _call_proj_apply
+// void call_proj_apply(void *proj, void *state)
+_call_proj_apply:
+    stp x29, x30, [sp, #-16]!
+    mov x8, x0
+    mov x16, x1
+    bl _proj_apply_stub
+    ldp x29, x30, [sp], #16
+    ret
+_proj_apply_stub:
+{proj_words}
+
+.p2align 2
+.globl _call_shape_anchor
+// void call_shape_anchor(const void *pane, float *m, const void *st)
+_call_shape_anchor:
+{anchor_words}
+'''
+        c_src = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+extern void call_proj_apply(void *proj, void *state);
+extern void call_shape_anchor(const void *pane, float *m, const void *st);
+
+struct proj_obj {
+    uint8_t pad[0xa0];
+    float fovy, s, c, t, aspect;
+    uint8_t tail[0x10];
+};
+
+static void set_fovy(struct proj_obj *p, float fovy, float aspect) {
+    float h = 0.5f * fovy;
+    p->fovy = fovy; p->s = sinf(h); p->c = cosf(h); p->t = tanf(h); p->aspect = aspect;
+}
+
+static void init_state(uint8_t *st, uint32_t oh, float tol) {
+    memset(st, 0, 0x1000);
+    memcpy(st + 0x48, &oh, 4);
+    float r = oh ? 1920.0f / (float)oh : 0.0f;
+    float k = oh ? (16.0f / 9.0f) / r : 1.0f;
+    memcpy(st + 0x58, &r, 4);
+    memcpy(st + 0x5c, &k, 4);
+    memcpy(st + 0x60, &tol, 4);
+}
+
+static int approx(float a, float b, float eps) { return fabsf(a - b) <= eps; }
+
+static void test_proj_apply(void) {
+    _Alignas(16) static uint8_t st[0x1000];
+    static struct proj_obj p, copy, transients[100];
+
+    // 1. Vert+ across 16:10, 1.43, 4:3 and all three Cephes atanf ranges, plus zero-write MRU steady-state hit.
+    const uint32_t ohs[] = {1200, 1344, 1440};
+    const float degs[] = {25.0f, 50.0f, 95.0f, 130.0f};
+    for (int oi = 0; oi < 3; oi++) {
+        uint32_t oh = ohs[oi];
+        float r = 1920.0f / (float)oh, k = (16.0f / 9.0f) / r;
+        for (int di = 0; di < 4; di++) {
+            init_state(st, oh, 0.01f);
+            float fovy = degs[di] * (float)(M_PI / 180.0);
+            set_fovy(&p, fovy, 16.0f / 9.0f);
+            call_proj_apply(&p, st);
+            float exp_t = tanf(0.5f * fovy) * k;
+            float exp_h = atanf(exp_t);
+            assert(approx(p.fovy, 2.0f * exp_h, 1e-5f));
+            assert(approx(p.s, sinf(exp_h), 1e-5f));
+            assert(approx(p.c, cosf(exp_h), 1e-5f));
+            assert(approx(p.t, exp_t, 1e-5f));
+            assert(approx(p.aspect, r, 1e-6f));
+            // MRU steady-state hit leaves both projection and table untouched.
+            uint8_t snap[0x400];
+            memcpy(snap, st + 0x400, sizeof snap);
+            struct proj_obj before = p;
+            call_proj_apply(&p, st);
+            assert(memcmp(&p, &before, sizeof p) == 0);
+            assert(memcmp(st + 0x400, snap, sizeof snap) == 0);
+        }
+    }
+
+    // 2. setFovy called again on a view already at r widens the new angle.
+    init_state(st, 1200, 0.01f);
+    float k1610 = (16.0f / 9.0f) / 1.6f;
+    set_fovy(&p, 50.0f * (float)(M_PI / 180.0), 16.0f / 9.0f);
+    call_proj_apply(&p, st);
+    const float zooms[] = {48.0f, 46.0f, 50.0f, 30.0f};
+    for (int i = 0; i < 4; i++) {
+        set_fovy(&p, zooms[i] * (float)(M_PI / 180.0), 1.6f);
+        call_proj_apply(&p, st);
+        assert(approx(p.t, tanf(0.5f * zooms[i] * (float)(M_PI / 180.0)) * k1610, 1e-5f));
+        assert(approx(p.aspect, 1.6f, 1e-6f));
+        struct proj_obj prev = p;
+        call_proj_apply(&p, st);
+        assert(memcmp(&p, &prev, sizeof p) == 0);
+    }
+
+    // 3. Active view survives >64 distinct transient views (LRU eviction keeps active views hot).
+    init_state(st, 1200, 0.01f);
+    set_fovy(&p, 50.0f * (float)(M_PI / 180.0), 16.0f / 9.0f);
+    call_proj_apply(&p, st);
+    struct proj_obj widened = p;
+    for (int i = 0; i < 100; i++) {
+        set_fovy(&transients[i], (35.0f + (float)(i % 20) * 0.5f) * (float)(M_PI / 180.0), 16.0f / 9.0f);
+        call_proj_apply(&transients[i], st);
+        call_proj_apply(&p, st);
+        assert(memcmp(&p, &widened, sizeof p) == 0);
+    }
+    set_fovy(&p, 40.0f * (float)(M_PI / 180.0), 1.6f);
+    call_proj_apply(&p, st);
+    assert(approx(p.t, tanf(20.0f * (float)(M_PI / 180.0)) * k1610, 1e-5f));
+
+    // 4. Copied widened fovy into a fresh 16:9 view does not double-widen.
+    init_state(st, 1440, 0.01f);
+    set_fovy(&p, 50.0f * (float)(M_PI / 180.0), 16.0f / 9.0f);
+    call_proj_apply(&p, st);
+    set_fovy(&copy, p.fovy, 16.0f / 9.0f);
+    call_proj_apply(&copy, st);
+    assert(copy.fovy == p.fovy);
+    assert(approx(copy.t, p.t, 1e-5f));
+    assert(approx(copy.aspect, 1920.0f / 1440.0f, 1e-6f));
+
+    // 5. Untracked view at r (struct copy or born at r) is left alone.
+    init_state(st, 1200, 0.01f);
+    set_fovy(&p, 50.0f * (float)(M_PI / 180.0), 16.0f / 9.0f);
+    call_proj_apply(&p, st);
+    copy = p;
+    call_proj_apply(&copy, st);
+    assert(memcmp(&copy, &p, sizeof copy) == 0);
+    set_fovy(&copy, 0.9f, 1.6f);
+    struct proj_obj own = copy;
+    call_proj_apply(&copy, st);
+    assert(memcmp(&copy, &own, sizeof copy) == 0);
+
+    // 6. Zero fovy with positive tan does not falsely match an empty slot.
+    init_state(st, 1200, 0.01f);
+    memset(&p, 0, sizeof p);
+    p.fovy = 0.0f; p.t = tanf(25.0f * (float)(M_PI / 180.0)); p.aspect = 16.0f / 9.0f;
+    call_proj_apply(&p, st);
+    assert(approx(p.t, tanf(25.0f * (float)(M_PI / 180.0)) * k1610, 1e-5f));
+
+    // 7. DM_SCREEN_FOV=off (tol < 0) sets aspect only (Hor-).
+    init_state(st, 1200, -1.0f);
+    set_fovy(&p, 0.8f, 16.0f / 9.0f);
+    struct proj_obj hor = p;
+    call_proj_apply(&p, st);
+    assert(p.fovy == hor.fovy && p.s == hor.s && p.c == hor.c && p.t == hor.t);
+    assert(approx(p.aspect, 1.6f, 1e-6f));
+}
+
+static void run_anchor(const char *title, uint32_t count, uint32_t idx, const char *name,
+                       uint32_t kind, float w, float h, float tx, float ty, uint32_t oh,
+                       float *out_sy, float *out_tx, float *out_ty) {
+    _Alignas(16) static uint8_t st[0x1000], lay[0x200], res[0x80], rec[0x60];
+    static uint8_t nodes[32 * 0xb0];
+    static const char *names[32];
+    static const uint8_t *recs[32];
+    memset(st, 0, sizeof st); memset(lay, 0, sizeof lay); memset(res, 0, sizeof res);
+    memset(rec, 0, sizeof rec); memset(nodes, 0, sizeof nodes);
+    init_state(st, oh, 0.01f);
+    uint8_t *pane = nodes + idx * 0xb0;
+    uint64_t lay_p = (uint64_t)lay, res_p = (uint64_t)res, nodes_p = (uint64_t)nodes;
+    uint64_t title_p = (uint64_t)title, names_p = (uint64_t)names, recs_p = (uint64_t)recs;
+    uint32_t magic = 0x004c4955u, live_flags = kind << 22, auth_flags = kind << 7;
+    uint16_t cnt16 = (uint16_t)count;
+    memcpy(pane + 0x18, &lay_p, 8);
+    memcpy(pane + 0xa8, &live_flags, 4);
+    memcpy(pane + 0x58, &w, 4); memcpy(pane + 0x5c, &h, 4);
+    memcpy(lay + 0x10, &res_p, 8); memcpy(lay + 0x100, &nodes_p, 8); memcpy(lay + 0x13c, &cnt16, 2);
+    memcpy(res + 0x00, &magic, 4); memcpy(res + 0x18, &title_p, 8);
+    memcpy(res + 0x20, &names_p, 8); memcpy(res + 0x28, &recs_p, 8); memcpy(res + 0x38, &count, 4);
+    names[idx] = name; recs[idx] = rec;
+    memcpy(rec + 0x2c, &w, 4); memcpy(rec + 0x30, &h, 4); memcpy(rec + 0x38, &auth_flags, 4);
+    float m[16] = {1, 0, 0, 0,  0, 1, 0, 0,  0, 0, 1, 0,  tx, ty, 0, 1};
+    call_shape_anchor(pane, m, st);
+    *out_sy = m[5]; *out_tx = m[12]; *out_ty = m[13];
+}
+
+static void test_shape_anchor(void) {
+    struct { const char *title; uint32_t count, idx; const char *name; } centered[] = {
+        {"ChallengeMenu_01", 22, 5, "P_ChangeFade_00"},
+        {"ChallengeMenu_01", 22, 16, "P_NotOpen_00"},
+        {"ChallengeMenu_01", 22, 19, "W_Vignette_00"},
+        {"ChallengeMenu_01", 22, 20, "W_Vignette_01"},
+        {"ImportantMenu_01", 31, 3, "P_NotOpen_00"},
+        {"ImportantMenu_01", 31, 6, "W_Window_00"},
+        {"ImportantMenu_01", 31, 24, "P_Overlay_00"},
+    };
+    const uint32_t ohs[] = {1200, 1344, 1440, 1080, 0};
+    const float wants[] = {10.0f / 9.0f, 1344.0f / 1080.0f, 4.0f / 3.0f, 1.0f, 1.0f};
+    float sy, tx, ty;
+    for (int i = 0; i < 7; i++) {
+        for (int j = 0; j < 5; j++) {
+            run_anchor(centered[i].title, centered[i].count, centered[i].idx, centered[i].name,
+                       1, 4080.0f, 2160.0f, 0.0f, 0.0f, ohs[j], &sy, &tx, &ty);
+            assert(approx(sy, wants[j], 1e-5f) && ty == 0.0f);
+        }
+        run_anchor(centered[i].title, centered[i].count, centered[i].idx, centered[i].name,
+                   1, 3840.0f, 2160.0f, 0.0f, 0.0f, 1200, &sy, &tx, &ty);
+        assert(sy == 1.0f);
+    }
+    for (int j = 0; j < 5; j++) {
+        run_anchor("ChallengeMenu_01", 22, 3, "P_TapestryMask_00",
+                   1, 4080.0f, 2160.0f, 2040.0f, -1080.0f, ohs[j], &sy, &tx, &ty);
+        assert(approx(sy, wants[j], 1e-5f));
+        assert(approx(tx, 2040.0f, 1e-3f));
+        assert(approx(ty, -1080.0f * wants[j], 1e-2f));
+    }
+    run_anchor("ChallengeMenu_01", 22, 3, "P_TapestryMask_01",
+               1, 4080.0f, 2160.0f, 2040.0f, -1080.0f, 1200, &sy, &tx, &ty);
+    assert(sy == 1.0f && ty == -1080.0f);
+}
+
+int main(void) {
+    test_proj_apply();
+    test_shape_anchor();
+    puts("OK");
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            (t / 'stub.s').write_text(asm_src)
+            (t / 'main.c').write_text(c_src)
+            exe = t / 'test_screen_shape'
+            subprocess.check_call(['clang', '-O2', str(t / 'stub.s'), str(t / 'main.c'), '-lm', '-o', str(exe)])
+            out = subprocess.check_output([str(exe)], text=True)
+            self.assertEqual(out.strip(), 'OK')
 
 
 if __name__ == '__main__':

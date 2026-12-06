@@ -105,6 +105,17 @@ BOUNDED = bounded(LIGHT)
 
 
 class WideLoads(unittest.TestCase):
+    def test_sparse_reads_keep_the_packed_load(self):
+        src = BOUNDED
+        for index in (3499, 3505, 3511, 3517):
+            read = f'select(0u, (*spvDescriptorSet0.fp_s3)._m0[_{index}_b ? _{index}_i : 0], _{index}_b)'
+            wrapped = f'dmsh_sparse_storage_load(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19], {read})'
+            src = src.replace(read, wrapped, 1)
+        out = wide_loads(src)
+        self.assertIn('packed_uint4 _dmw0 = _dmw0_in ?', out)
+        for index, elem in zip((3499, 3505, 3511, 3517), 'xyzw'):
+            self.assertIn(f'dmsh_sparse_storage_load(_{index}_b, uint(_{index}_i), (*spvDescriptorSet0.fp_c27)._m0[19], _dmw0.{elem})', out)
+
     def test_bounded_words(self):
         out = wide_loads(BOUNDED)
         # read whole when the run's first and last words are inside the bound memory, else each word bounded as the translator bounds it

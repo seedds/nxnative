@@ -95,7 +95,7 @@ typedef struct {
     double debt;              // real time the game is behind, in vsyncs
     int late_run, fit_run, trial;   // late frames in a row; frames in a row whose cost fits k − 1; frames left of a trial at k − 1 (0 = none)
     int sgrace;               // frames left of the grace after a stall (FSTEP_STALL or settle), whose lateness does not count toward a step up, fine mode, or trial completion
-    int probe, grace;         // 1: the trial in progress is a probe; 2: a probe held and its run at its hold has not ended yet; frames left of the probe's grace
+    int probe, grace, pk;     // 1: the trial in progress is a probe; 2: a probe held and its run at its hold has not ended yet; frames left of the probe's grace; hold the probe started from
     int ramp;                 // set by the caller (kept): 1 = a probe's grace is renewed while its frames keep getting cheaper (FSTEP_RAMP; the host's DM_FSTEP_PROBE_RAMP)
     double pa, pb; int plate, ptotal;   // the current grace window: the cost of its first and second halves (sums), its late frames; grace frames this probe has taken in all
     double hold, since;       // vsyncs a trial waits for after a step up; vsyncs since the last step up
@@ -141,6 +141,36 @@ static inline uint64_t nvn_fstep_drain_cut(uint64_t span, uint64_t hold, uint64_
     return span - cut;
 }
 
+// Snapshot screen-lateness judge (hle_nvn.c fstep_tick, with present snapshots): on-screen intervals are read 8 presents back (pn = presents - 8). A hold change at present P
+// takes effect on present P itself (g_hold_ring[P]), while frame P was produced under the previous hold and interval pn == P (P − 1 → P) straddles the change (showing frame
+// P − 1 until frame P lands). The first on-screen interval belonging wholly to the new hold is P → P + 1 (pn == P + 1). Pre-step and straddling intervals (pn <= k_at) count
+// as on time (1) so late frames from the old hold cannot immediately cascade the new hold up again (e.g. 2 → 4 → 6 within 3 presents); slow_bits still catches sustained
+// lateness at the new hold once 12 of the last 16 frames start late.
+typedef struct {
+    uint64_t k_at;            // present number P at which the current hold took effect (0 = unset)
+    uint16_t slow_bits;       // bitmask of the last 16 frames that started late against the current hold
+    int k;                    // the hold slow_bits and k_at belong to
+} nvn_fstep_screen;
+
+static inline void nvn_fstep_screen_note_hold(nvn_fstep_screen *sc, int k, uint64_t present) {
+    if (k == sc->k) return;
+    sc->k_at = present;
+    sc->k = k;
+    sc->slow_bits = 0;
+}
+
+// Verdict for nvn_fstep.screen (0 = no reading, 1 = on time, 2 = late) from the on-screen interval of present pn (presented times a = t(pn), b = t(pn − 1), expected duration
+// expect_ms) and whether the current frame started late against the current hold (shown_late).
+static inline int nvn_fstep_screen_verdict(nvn_fstep_screen *sc, uint64_t pn, double a, double b, double expect_ms, int shown_late) {
+    int scr = 0;
+    if (sc->k_at && pn <= sc->k_at) scr = 1;
+    else if (a < 0) scr = 2;
+    else if (a > 0 && b > 0) scr = (a - b) * 1e3 > 1.25 * expect_ms ? 2 : 1;
+    sc->slow_bits = (uint16_t)((sc->slow_bits << 1) | (shown_late != 0));
+    if (__builtin_popcount(sc->slow_bits) >= 12) scr = 2;
+    return scr;
+}
+
 // Whether the cost at the longer hold is the cost that held kmin (a probe without a slowed report)
 static inline int nvn_fstep_same(const nvn_fstep *s) { return s->cref > 0 && s->cn >= FSTEP_RUN && s->ccur <= FSTEP_SAME * s->cref; }
 // Whether the longer hold is one the GPU does not explain while the frames' time is all the game's own (a probe without a slowed report)
@@ -171,7 +201,7 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     int scr = s->screen; s->screen = 0;
     if (fixed > 0) {   // the game's own step: speed is right by construction, nothing to pay back
         s->k = s->step = fixed < smax ? fixed : smax;
-        s->debt = 0; s->late_run = s->ilate_run = s->fit_run = s->trial = s->probe = s->grace = s->sgrace = s->tpend = 0; s->run = 0; s->fine = 0;
+        s->debt = 0; s->late_run = s->ilate_run = s->fit_run = s->trial = s->probe = s->grace = s->pk = s->sgrace = s->tpend = 0; s->run = 0; s->fine = 0;
         s->kmin = FSTEP_OWN;   // when it ends, k starts again from kmin
         return s->step;
     }
@@ -193,9 +223,9 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
     if (s->probe == 2 && s->since >= hold_max) { s->hold = s->uhold = hold0; if (s->k <= kmin) s->rhold = rhold0; }   // the probe's run at its hold lasted (an intermediate hold does not reset kmin's rhold)
     int cap_probe = kmin < s->kmin && s->kmin <= FSTEP_KMIN_MAX && s->k > kmin;
     if (cap_probe) {   // the cap rose: a probe at once, whose grace covers the clocks still set for the longer hold
-        s->k = kmin; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->uprobe = 0; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = s->ilate_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;
-    } else if (kmin < s->kmin || s->k < kmin) s->k = kmin;   // the game's own step ended, or the cap fell
-    if (s->k > kmax) s->k = kmax;
+        s->pk = s->k; s->k = kmin; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->uprobe = 0; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = s->ilate_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;
+    } else if (kmin < s->kmin || s->k < kmin) { s->k = kmin; s->pk = 0; }   // the game's own step ended, or the cap fell
+    if (s->k > kmax) { s->k = kmax; s->pk = 0; }
     s->kmin = kmin;
     int idle = gpu_on && gpu < gpu_idle;   // nothing drawn: a late frame is load or startup work, not the scene's cost
     int late = scr ? scr == 2 : shown > held + late_by + s->shown_slack || cost > held + late_by, grace = s->grace > 0;
@@ -236,6 +266,10 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
         int want = (int)ceil(c3 - ceil_slack);
         if (want < s->k + q) want = s->k + q;
         want = (want + q - 1) / q * q;
+        if (s->probe == 1 && s->pk > 0) {   // a failed probe returns at most to the hold it started from (aligned to q): a cold GPU or brief spike must not jump 2 → 1 → 3
+            int pk = (s->pk + q - 1) / q * q;
+            if (pk >= s->k + q && want > pk) want = pk;
+        }
         if (want > kmax) want = kmax;
         if (s->trial || s->tpend || (s->probe == 2 && s->since < hold_max)) {
             s->failed++; s->trial = 0; s->hold = s->hold * 2 < hold_max ? s->hold * 2 : hold_max;
@@ -244,8 +278,8 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
         } else if (s->probe == 2) { s->hold = s->uhold = hold0; if (held <= kmin) s->rhold = rhold0; }   // the probe's run at its hold lasted
         if (held == kmin && s->run >= hold_max) { s->cref = s->crun; s->uhold = hold0; s->rhold = rhold0; }   // kmin held 8 s at this cost
         s->up_idle = s->late_run < 3;
-        s->k = want; s->ups++; s->late_run = s->ilate_run = s->fit_run = s->urun = 0; s->since = 0; s->probe = s->uprobe = 0; s->tpend = 0;
-    } else if (s->trial && !grace && !sgrace && !--s->trial) { if (s->probe) { s->probe = 2; s->since = 0; } else { s->tpend = 1; s->tsince = 0; } }   // the trial held: its run is judged by how long it lasts
+        s->k = want; s->ups++; s->late_run = s->ilate_run = s->fit_run = s->urun = 0; s->since = 0; s->probe = s->uprobe = s->pk = 0; s->tpend = 0;
+    } else if (s->trial && !grace && !sgrace && !--s->trial) { if (s->probe) { s->probe = 2; s->pk = 0; s->since = 0; } else { s->tpend = 1; s->tsince = 0; } }   // the trial held: its run is judged by how long it lasts
     // A frame also fits k − q while the running mean of this hold's frames on time does: single frames over the fit among frames under it are
     // what the shorter hold absorbs, and they kept the trial from ever starting (Ocarina of Time on a Mac after a load's late frames: 13.4 ms of GPU work at hold 2 with one
     // frame in 20 over 14.2 ms, 30 fps for the rest of the scene where 60 had held; 22 ms at hold 3 under a lowered GPU clock with frames of 29–44 ms, 20 fps for 25 s)
@@ -262,7 +296,7 @@ static inline int nvn_fstep_next(nvn_fstep *s, double shown, double cost, int km
         int to = fast || backoff ? kmin : between && s->since >= s->uhold ? gto : slow == FSTEP_SLOW_RETRY && !between && s->since >= s->rhold ? kmin : 0;
         if (to) {
             s->uprobe = to > kmin ? 2 : fast ? 0 : backoff ? 1 : 3;
-            s->k = to; s->downs++; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = s->ilate_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;   // urun ends with the next frame at kmin (kept for the caller's log)
+            s->pk = s->k; s->k = to; s->downs++; s->probes++; s->trial = FSTEP_RUN; s->probe = 1; s->grace = FSTEP_GRACE; s->fit_run = s->late_run = s->ilate_run = 0; s->pa = s->pb = 0; s->plate = s->ptotal = 0;   // urun ends with the next frame at kmin (kept for the caller's log)
         }
     }
     s->step = s->k + (s->debt >= 1 && s->k < smax);
@@ -395,9 +429,36 @@ static inline int nvn_fgpu_between(const nvn_fgpu *g, const nvn_fstep *s) {
 // The frame step state page's target (+0 float fps, 0 = every stub runs the game's own instructions) and step unit (+0x38 u32: 120 = ticks of 1/120 s for FRAME_STEP_120 stubs,
 // 0 = vsyncs of 1/60 s; written by loader.c dm_fps_state_apply and fixed for the run)
 #define FSTEP_UNIT_OFF 0x38
+#define FSTEP_RATIO_OFF 0x300     // u64: low word is elapsed seconds × 30 as f32, high word is elapsed whole vsyncs
+#define FSTEP_PHASE_OFF 0x308     // guest-owned accounting for its latched step
+#define FSTEP_LATCHED_OFF 0x30c   // guest copies the ratio once per simulation update for its other clocks
+#define FSTEP_VARIABLE_SIZE 0x33c // includes seven guest-owned phase words at +0x320 for independently updated ramps
 static inline float nvn_fstep_target(const uint8_t *page) { uint32_t b = __atomic_load_n((const uint32_t *)page, __ATOMIC_RELAXED); float t; memcpy(&t, &b, sizeof t); return t; }
 static inline void nvn_fstep_target_put(uint8_t *page, float t) { uint32_t b; memcpy(&b, &t, sizeof b); __atomic_store_n((uint32_t *)page, b, __ATOMIC_RELAXED); }
+// A present and a simulation update can run on different threads. One aligned store/load
+// keeps the floating-point time and its integer consumers on the same frame.
+static inline void nvn_fstep_publish(uint8_t *page, float ratio, uint32_t vsyncs) {
+    uint32_t bits;
+    memcpy(&bits, &ratio, sizeof bits);
+    __atomic_store_n((uint64_t *)(page + FSTEP_RATIO_OFF), ((uint64_t)vsyncs << 32) | bits, __ATOMIC_RELEASE);
+}
 static inline int nvn_fstep_t120(const uint8_t *page) { return page && __atomic_load_n((const uint32_t *)(page + FSTEP_UNIT_OFF), __ATOMIC_RELAXED) == 120; }
+// The simulation consumes a real frame interval. A new clock epoch starts with one nominal
+// frame. Limit a single physics update to the same largest interval as the integer stubs.
+static inline float nvn_fstep_elapsed(uint64_t elapsed_ns, int reset, double *remainder, int *step) {
+    if (reset || !elapsed_ns || elapsed_ns >= 250000000ull) {
+        *step = 1; *remainder = 0;
+        return 0.5f;
+    }
+    double ticks = fmin(elapsed_ns * 6.0e-8, FSTEP_MAX);
+    // Integer-only consumers receive the nearest cumulative number of vsyncs.
+    // Rounding each frame independently loses one tick every five frames at 50 fps.
+    double due = ticks + *remainder;
+    int whole = (int)floor(due + 0.5);
+    *step = whole < 1 ? 1 : whole > FSTEP_MAX ? FSTEP_MAX : whole;
+    *remainder = fmax(-1, due - *step);
+    return (float)(ticks * 0.5);
+}
 // The cap the frame step holds for a target: 0 (off) for target 0; during a movie its picture rate decides (60 for 50+ fps, else 30, thermal cap aside);
 // otherwise 30 for target <= 30 or under the thermal cap, 40 for target <= 40 (caller still checks FRAME_STEP_120 and screen rate), else 60
 static inline int nvn_fstep_cap(float target, int movie_hz, int thermal) {

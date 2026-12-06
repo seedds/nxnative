@@ -157,6 +157,37 @@ static void specialization_cases(void) {
             CHECK(*(uint32_t *)out.contents == want, "mask %d (has_border=%d): got %u, want %u", mask, has_border, *(uint32_t *)out.contents, want);
         }
     }
+    // dm_sparse_off (DMSH_SPARSE_OFF_FC / FN_OFF_SPARSE): false in fn_load (fallback active), true in pre_fn and when FN_OFF_SPARSE is set (common non-sparse fast path matching offline archives).
+    {
+        NSString *src = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\n"
+            "constant bool dm_sparse_off [[function_constant(%u)]];\n"
+            "constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n"
+            "kernel void probe_sp(device uint *out [[buffer(0)]]) { out[0] = dm_sparse_live ? 1u : 0u; }\n", (unsigned)DMSH_SPARSE_OFF_FC];
+        NSError *error = nil; id<MTLLibrary> lib = [g_dev newLibraryWithSource:src options:nil error:&error];
+        CHECK(lib != nil, "sparse_off fixture compiles: %s", error.localizedDescription.UTF8String);
+        if (lib) {
+            id<MTLFunction> f = fn_load(lib, @"probe_sp", &error);
+            MTL4SpecializedFunctionDescriptor *pre = (MTL4SpecializedFunctionDescriptor *)pre_fn(lib, @"probe_sp");
+            MTL4SpecializedFunctionDescriptor *rt = (MTL4SpecializedFunctionDescriptor *)fn4_of_b(f, FN_OFF_BORDER | FN_OFF_SPARSE);
+            CHECK(pre && rt && [pre.constantValues isEqual:rt.constantValues], "pre_fn matches fn4_of_b(FN_OFF_BORDER | FN_OFF_SPARSE) for dm_sparse_off");
+            id<MTLFunction> warm = pre ? fn_lib_spec(lib, @"probe_sp", pre.constantValues, &error) : nil;
+            id<MTLFunction> fns[3] = { fn_dev_b(f, 0), fn_dev_b(f, FN_OFF_SPARSE), warm ? fn_dev(warm) : nil };
+            uint32_t wants[3] = { 1u, 0u, 0u };
+            for (int i = 0; i < 3; i++) {
+                CHECK(fns[i] != nil, "sparse_off variant %d exists", i);
+                if (!fns[i]) continue;
+                id<MTLComputePipelineState> p = [g_dev newComputePipelineStateWithFunction:fns[i] error:&error];
+                id<MTLBuffer> out = p ? [g_dev newBufferWithLength:4 options:MTLResourceStorageModeShared] : nil;
+                CHECK(p && out, "sparse_off variant %d builds", i);
+                if (!p || !out) continue;
+                id<MTLCommandBuffer> cb = q_cb(); id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+                [e setComputePipelineState:p]; [e setBuffer:out offset:0 atIndex:0];
+                [e dispatchThreads:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(1, 1, 1)]; [e endEncoding]; [cb commit]; [cb waitUntilCompleted];
+                CHECK(cb.status == MTLCommandBufferStatusCompleted && *(uint32_t *)out.contents == wants[i],
+                      "sparse_off variant %d: got %u, want %u", i, *(uint32_t *)out.contents, wants[i]);
+            }
+        }
+    }
 }
 // live: the pipeline keeps the corrections (cps_new_b off without them: Metal's nearest colour whatever the mask)
 static void gpu_case(id<MTLComputePipelineState> p, int live, int sid, const float B[4], int mask_on) {

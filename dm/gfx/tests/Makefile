@@ -32,11 +32,24 @@ REGISTRATION_SRC=../gl/hle_gl.m ../../host/hle.c ../../host/hle_table.c ../../ho
 REGISTRATION_DEP=Makefile t_registration.m ../vk/hle_vk.m $(REGISTRATION_SRC) $(MTL_T_DEP)
 t_registration: $(REGISTRATION_DEP)
 	clang $(CFLAGS) -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_registration.m $(REGISTRATION_SRC) $(FW)
+t_registration_host: Makefile t_registration.m ../../host/registration.h
+	clang -O1 -g -Wall -Werror -DDM_REGISTRATION_HOST -x c -o $@ t_registration.m
+libt_registration.dylib: $(REGISTRATION_DEP)
+	clang $(CFLAGS) -dynamiclib -DDM_REGISTRATION_DYLIB -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_registration.m $(REGISTRATION_SRC) $(FW)
+.PHONY: check_t_registration
+check_t_registration: t_registration t_registration_host libt_registration.dylib
+	./t_registration
+	./t_registration_host ./libt_registration.dylib
 t_registration_asan: $(REGISTRATION_DEP)
 	clang $(CFLAGS) -fsanitize=address,undefined -fno-omit-frame-pointer -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_registration.m $(REGISTRATION_SRC) $(FW)
+t_registration_asan_host: Makefile t_registration.m ../../host/registration.h
+	clang -O1 -g -Wall -Werror -fsanitize=address,undefined -fno-omit-frame-pointer -DDM_REGISTRATION_HOST -x c -o $@ t_registration.m
+libt_registration_asan.dylib: $(REGISTRATION_DEP)
+	clang $(CFLAGS) -dynamiclib -DDM_REGISTRATION_DYLIB -fsanitize=address,undefined -fno-omit-frame-pointer -I../../third_party/vulkan-headers/include -fobjc-arc -o $@ t_registration.m $(REGISTRATION_SRC) $(FW)
 .PHONY: registration-asan
-registration-asan: t_registration_asan
+registration-asan: t_registration_asan t_registration_asan_host libt_registration_asan.dylib
 	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./t_registration_asan
+	ASAN_OPTIONS=halt_on_error=1 UBSAN_OPTIONS=halt_on_error=1 ./t_registration_asan_host ./libt_registration_asan.dylib
 t_rt_unbind: t_rt_unbind.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_rt_unbind.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_rt_unbind
@@ -180,6 +193,18 @@ t_aniso_replay: t_aniso_replay.m $(MTL_T_DEP)
 check_t_aniso_replay: t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_aniso_replay
+t_rect_tex: t_rect_tex.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_rect_tex.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_rect_tex
+check_t_rect_tex: t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_rect_tex
+t_lod_clamp: t_lod_clamp.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_lod_clamp.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_lod_clamp
+check_t_lod_clamp: t_lod_clamp
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_lod_clamp
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_lod_clamp
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
@@ -216,6 +241,9 @@ check_t_thermal: t_thermal
 thermal-tsan: t_thermal_tsan
 	./t_thermal_tsan
 	DM_THERMAL_CAP=0 ./t_thermal_tsan
+t_cb_unbound: t_cb_unbound.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_cb_unbound.m $(MTL_T_SRC) $(FW)
+check_t_cb_unbound: RUN_ENV = MTL_DEBUG_LAYER=1
 t_perf_order: t_perf_order.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_perf_order.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
 t_perf_order_tsan: t_perf_order.m $(MTL_T_DEP)
@@ -368,7 +396,8 @@ t_present_alloc: t_present_alloc.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_alloc.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_alloc
 check_t_present_alloc: t_present_alloc
-	MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=0 MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=1 MTL_DEBUG_LAYER=1 ./t_present_alloc
 t_present_probes: t_present_probes.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_probes.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_probes
@@ -414,6 +443,12 @@ t_gpu_lost: t_gpu_lost.m t_gpu_lost_front.c $(MTL_T_DEP)
 check_t_gpu_lost: RUN_ENV = MTL_DEBUG_LAYER=1
 t_present_snap: t_present_snap.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_snap.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+t_framegen: t_framegen.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_framegen.m ../../host/crash.c ../../host/hle_bigstack.c t_host_stubs.c $(filter-out ../nvn/nvn_mtl.m,$(GFX)) $(FW)
+.PHONY: check_t_framegen
+check_t_framegen: t_framegen
+	MTL_DEBUG_LAYER=1 ./t_framegen
+	MTL_DEBUG_LAYER=1 ./t_framegen size
 .PHONY: check_t_present_snap
 check_t_present_snap: t_present_snap
 	DM_NVN_ENC_THREAD=1 MTL_DEBUG_LAYER=1 ./t_present_snap suspend
@@ -451,6 +486,14 @@ t_dispatch_barrier: t_dispatch_barrier.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_dispatch_barrier.m $(MTL_T_SRC) $(FW)
 t_compute_loops: t_compute_loops.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_compute_loops.m $(MTL_T_SRC) $(FW)
+# Compute loop hit readback under DM_NVN_FAST_WAKE arena reuse, and deferred OP_UPDATE_UB ordering before NVN_RB_SBUFQ / NVN_RB_SBUFU dispatches
+t_loop_state: t_loop_state.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_loop_state.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_loop_state
+check_t_loop_state: t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 DM_NVN_ARENA_SHARE=0 ./t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 DM_NVN_ARENA_SHARE=0 ./t_loop_state
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_loop_state
 .PHONY: check_t_dispatch_barrier
 check_t_dispatch_barrier: t_dispatch_barrier
 	@set -e; for mode in full game; do for enc in 0 1; do \
@@ -786,6 +829,13 @@ check_t_zero_colour: RUN_ENV = MTL_DEBUG_LAYER=1
 t_clear_layers: t_clear_layers.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_clear_layers.m $(MTL_T_SRC) $(FW)
 check_t_clear_layers: RUN_ENV = MTL_DEBUG_LAYER=1
+t_dup_slot: t_dup_slot.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_dup_slot.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_dup_slot
+check_t_dup_slot: t_dup_slot
+	@for compiler in 0 1; do for enc in 0 1; do \
+	    DM_PSO_MTL4=$$compiler DM_NVN_ENC_THREAD=$$enc MTL_DEBUG_LAYER=1 ./t_dup_slot || exit $$?; \
+	done; done
 t_clear_tex: t_clear_tex.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_clear_tex.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_clear_tex
@@ -975,6 +1025,13 @@ check_t_float_pad: RUN_ENV = MTL_DEBUG_LAYER=1
 t_default_attrib: t_default_attrib.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_default_attrib.m $(MTL_T_SRC) $(FW)
 check_t_default_attrib: RUN_ENV = MTL_DEBUG_LAYER=1
+# Attributes past their layout's stride (metal-tt's rule): overflowing strided streams use MTLBufferLayoutStrideDynamic, constant streams cover all their attributes.
+t_vertex_fit: t_vertex_fit.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_vertex_fit.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_vertex_fit
+check_t_vertex_fit: t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_vertex_fit
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_vertex_fit
 # Kept vertex conversions: kept from the second submission, equal to vconv_elem, dropped by a write to the source (game, host or GPU), left by a write beside it.
 t_vconv_keep: t_vconv_keep.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_vconv_keep.m $(MTL_T_SRC) $(FW)
@@ -1178,6 +1235,34 @@ t_depth_mode: t_depth_mode.m $(MTL_T_DEP)
 .PHONY: check_t_depth_mode
 check_t_depth_mode: t_depth_mode
 	./t_depth_mode
+
+# Indirect conversion cache across native task/mesh draws, sb_ro storage buffers, draw shader writes + barriers, and sparse aliases
+t_ixc_mesh: t_ixc_mesh.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ixc_mesh.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ixc_mesh
+check_t_ixc_mesh: t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
+	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
+
+# Submit-time and encode-time uniform snapshots (DM_NVN_UB_SNAP, issue #678)
+t_ub_snap: t_ub_snap.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_ub_snap.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_ub_snap
+check_t_ub_snap: t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=0 ./t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+
+# Submit-time buffer-to-texture upload snapshots (DM_NVN_B2T_SNAP, issue #3711)
+t_b2t_snap: t_b2t_snap.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_b2t_snap.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_b2t_snap
+check_t_b2t_snap: t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_ENC_THREAD=0 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

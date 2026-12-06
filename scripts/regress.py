@@ -93,6 +93,7 @@ tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work fol
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
 tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
+dmsh_mtlcache = load_module('dmsh_mtlcache', REPO / 'dm/gfx/tools/dmsh_mtlcache.py')   # drop_host_lines: the Metal compiler's version text without the build Mac's lines (toolchain_fp)
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
@@ -166,8 +167,8 @@ def sh(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], **kw)
 
 
-def git(*a, cwd=REPO):
-    r = sh(['git', *a], cwd=cwd)
+def git(*a, cwd=None):
+    r = sh(['git', *a], cwd=REPO if cwd is None else cwd)
     if r.returncode: raise HarnessError(f'git {" ".join(a)}: {r.stderr.strip()[-300:]}')
     return r.stdout.strip()
 
@@ -213,24 +214,50 @@ def check_disk(min_gb, clean=False):
 class Tree:
     """One revision checked out into <root>/trees/<id>: a commit, or this checkout's working tree (a stash commit of its tracked changes, its untracked files copied over)"""
     def __init__(self, rev):
-        self.rev, self.dirty, untracked = rev, False, []
+        self.rev, self.dirty, untracked, udigest = rev, False, [], ''
         if rev == 'worktree':
             head = git('rev-parse', 'HEAD')
             status = git('status', '--porcelain', '--untracked-files=all')
             self.sha = (git('stash', 'create') or head) if status else head
             untracked = [u for u in git('ls-files', '--others', '--exclude-standard', '-z').split('\0') if u]
             self.dirty = bool(status)
-            self.id = self.sha[:12] + ('-u' + digest([REPO / u for u in untracked], root=REPO)[:8] if untracked else '')
+            udigest = digest([REPO / u for u in untracked], root=REPO) if untracked else ''
+            self.id = self.sha[:12] + (f'-u{udigest[:8]}' if udigest else '')
             self.commit = head
         else:
             self.sha = git('rev-parse', '--verify', rev + '^{commit}'); self.id = self.sha[:12]; self.commit = self.sha
         self.path = ROOT / 'trees' / self.id
-        if not (self.path / '.git').exists():
-            shutil.rmtree(self.path, ignore_errors=True); self.path.parent.mkdir(parents=True, exist_ok=True)
-            sh(['git', 'worktree', 'prune'], cwd=REPO)
-            git('worktree', 'add', '--detach', str(self.path), self.sha)
-            for u in untracked:
-                (self.path / u).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(REPO / u, self.path / u)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f'{self.id}.lock'
+        marker = self.path.parent / f'{self.id}.ready'
+        with open(lock_path, 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ready = (self.path / '.git').exists()
+            if ready and untracked:
+                try: ready = marker.read_text().strip() == udigest
+                except OSError: ready = False
+            if not ready:
+                marker.unlink(missing_ok=True)
+                tmp = marker.with_name(marker.name + '.part')
+                try:
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    git('worktree', 'add', '--detach', str(self.path), self.sha)
+                    for u in untracked:
+                        dst = self.path / u
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO / u, dst)
+                    if untracked:
+                        got = digest([self.path / u for u in untracked], root=self.path)
+                        if got != udigest:
+                            raise HarnessError(f'{self.id}: untracked snapshot changed while copying ({got[:8]} != {udigest[:8]})')
+                        tmp.write_text(udigest + '\n')
+                        os.replace(tmp, marker)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    raise
 
     def py(self, code, env=None, stdin=None):   # a Python snippet run in the tree (its own modules)
         r = sh([sys.executable, '-c', code], cwd=self.path, env=env, input=stdin)
@@ -425,11 +452,16 @@ def dotnet_env(env):   # for a revision before GitHub issue #1853, whose transla
 def toolchain_fp():
     out = []
     for cmd in (['spirv-cross', '--version'], ['xcrun', '-sdk', 'macosx', 'metal', '--version'], ['xcrun', '-sdk', 'macosx', '--show-sdk-build-version']):
-        try: r = sh(cmd); out.append(r.stdout + r.stderr)
-        except FileNotFoundError: out.append('missing')   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
-    # metal --version ends with InstalledDir:, the Metal toolchain's mount point (Xcode 26 and later: a cryptex under /private/var/run/com.apple.security.cryptexd/mnt/, named
-    # with a random suffix at each boot); the version, build and target lines name the compiler, so the chain keys stay the same across reboots (dmsh_mtlcache.compiler_id does the same)
-    return hashlib.sha256('\0'.join(re.sub(r'(?m)^InstalledDir:.*\n?', '', o) for o in out).encode()).hexdigest()
+        try:
+            r = sh(cmd)
+            if 'metal' in cmd and (getattr(r, 'returncode', 0) != 0 or not r.stdout):
+                r = sh(['xcrun', '--kill-cache', *cmd[1:]])
+            o = r.stdout + r.stderr
+        except FileNotFoundError: o = 'missing'   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
+        # the Metal compiler's text without its InstalledDir (the toolchain's mount, a cryptex renamed at each boot) and Target (the build Mac's macOS) lines, as the compile cache keys
+        # it (dmsh_mtlcache.drop_host_lines): the chain keys stay the same across reboots and between Macs on different macOS with the same Metal and SDK; another tool's text stays whole
+        out.append(dmsh_mtlcache.drop_host_lines(o) if 'metal' in cmd else o)
+    return hashlib.sha256('\0'.join(out).encode()).hexdigest()
 
 
 def gl_fixed_mode(g):
@@ -720,12 +752,23 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
 NVN_HASHES = 3   # how nvn_manifest hashes; a reused manifest of another number is hashed again from its outputs (2: variant reflections without the chain stamps; 3: each shader's losses)
 
 
-def refl_canon(p):
-    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+def refl_load(p):
+    """Parse a reflection's JSON dict, or None when it does not read or is malformed"""
     try: j = json.loads(rfs.Path(p).read_bytes())
     except (OSError, ValueError): return None
-    for k in ('chain', 'chain_metal', 'chain_compiler'): j.pop(k, None)
-    return json.dumps(j, sort_keys=True).encode()
+    return j if isinstance(j, dict) else None
+
+
+def refl_canon_obj(j):
+    """Canonical JSON bytes of a parsed reflection dict without the chain stamps (chain, chain_metal, chain_compiler)"""
+    if j is None: return None
+    clean = {k: v for k, v in j.items() if k not in ('chain', 'chain_metal', 'chain_compiler')}
+    return json.dumps(clean, sort_keys=True).encode()
+
+
+def refl_canon(p):
+    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+    return refl_canon_obj(refl_load(p))
 
 
 def refl_hash(p):
@@ -733,11 +776,15 @@ def refl_hash(p):
     return j and hashlib.sha256(j).hexdigest()[:16]
 
 
-def refl_losses(p):
+def refl_losses_obj(j):
     """{deleted: {type: the accesses the translator deleted}, lost: {name: 1 for each entry point the library built without}}, each only when there are some (shader_regressions.losses)"""
-    try: deleted, lost = shader_regressions.losses(json.loads(rfs.Path(p).read_bytes()))
-    except (OSError, ValueError): return {}
+    if j is None: return {}
+    deleted, lost = shader_regressions.losses(j)
     return {**({'deleted': dict(deleted)} if deleted else {}), **({'lost': dict(lost)} if lost else {})}
+
+
+def refl_losses(p):
+    return refl_losses_obj(refl_load(p))
 
 
 def nvn_manifest(lib, jobs):
@@ -751,7 +798,11 @@ def nvn_manifest(lib, jobs):
         k = r['key']; names = sorted(files.get(k, ()))
         e = {'st': r['st'], **({'err': r['err'][:160]} if r['st'] != 'ok' else {})}
         if (lib / f'{k}_b.metal').is_file(): e['msl'] = sha256_file(lib / f'{k}_b.metal').hexdigest()[:16]
-        if (lib / f'{k}_b.json').is_file(): e.update(refl=refl_hash(lib / f'{k}_b.json'), **refl_losses(lib / f'{k}_b.json'))
+        base_refl = lib / f'{k}_b.json'
+        if base_refl.is_file():
+            j = refl_load(base_refl)
+            canon = refl_canon_obj(j)
+            e.update(refl=canon and hashlib.sha256(canon).hexdigest()[:16], **refl_losses_obj(j))
         var = [n for n in names if n not in (f'{k}_b.metal', f'{k}_b.json', f'{k}_b.metallib')]
         if var:
             h = hashlib.sha256()
@@ -985,7 +1036,7 @@ def modules_for(tree, g, rewrite, jobs):
     profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [Path(d) / profile_name / 'game.tsv' for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
     own = []
     for tsv in profile_tsvs:
-        try: own.append([l for l in tsv.read_text(encoding='utf-8').splitlines() if l.startswith(('build\t', 'snowdrop_pools\t'))])
+        try: own.append([l for l in tsv.read_text(encoding='utf-8').splitlines() if l.startswith('build\t')])
         except OSError: own.append([])
     try:
         import capstone

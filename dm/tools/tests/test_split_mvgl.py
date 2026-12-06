@@ -152,11 +152,13 @@ class NxshContainers(unittest.TestCase):
 
     def test_cli_split_wide_mvgl_and_embedded_main(self):
         vs_rom = program('vs', 1); ps_rom = program('ps', 2)
+        vs_solo = program('vs', 3)
         vs_main = program('vs', 4); ps_main = program('ps', 5, extra_ctl=bytes(0x28)); cs_main = program('cs', 6)
-        b_vs = nxsh(b'NXVS', *vs_rom); b_ps = nxsh(b'NXFS', *ps_rom)
+        b_vs = nxsh(b'NXVS', *vs_rom); b_ps = nxsh(b'NXFS', *ps_rom); b_solo = nxsh(b'NXVS', *vs_solo)
         archive = make_mvgl([
             ('shaders\\m_vp', 'shad', b_vs, lz4.block.compress(b_vs, store_size=False)),
             ('shaders\\m_fp', 'shad', b_ps, None),
+            ('shaders\\solo_vp', 'shad', b_solo, None),
             ('font\\commonfont', 'bin', b'NXVS' + bytes(0x100), None),
         ], wide=True)
         # Minimal valid NSO0 whose read-only segment holds embedded NXVS / NXFS / NXCS
@@ -179,10 +181,47 @@ class NxshContainers(unittest.TestCase):
             self.assertNotIn('[RED]', r.stdout)
             rows = [line.split('\t') for line in out[1].read_text().splitlines() if not line.startswith('#')]
             got = {row[3]: row[4] for row in rows if row[0].endswith('.bin')}
-            self.assertEqual(set(got), {ss.skey(*vs_rom), ss.skey(*ps_rom), ss.skey(*vs_main), ss.skey(*ps_main), ss.skey(*cs_main)})
+            self.assertEqual(set(got), {ss.skey(*vs_rom), ss.skey(*ps_rom), ss.skey(*vs_solo), ss.skey(*vs_main), ss.skey(*ps_main), ss.skey(*cs_main)})
             self.assertIn('/pack.nx64.mvgl/shaders\\m_vp.shad', got[ss.skey(*vs_rom)])
             self.assertIn('/pack.nx64.mvgl/shaders\\m_fp.shad', got[ss.skey(*ps_rom)])
             self.assertTrue(got[ss.skey(*cs_main)].startswith('main#NXSH@'))
+            # Matched MVGL _vp/_fp pair is a real variation pair; unpaired MVGL and main NXVS stay under # cover
+            real_pairs, cover_pairs, in_cover = set(), set(), False
+            for line in out[3].read_text().splitlines():
+                if line.startswith('#'):
+                    if line.startswith('# cover'): in_cover = True
+                    continue
+                if not line: continue
+                a, b = line.split('\t')[:2]
+                (cover_pairs if in_cover else real_pairs).add((a, b))
+            self.assertEqual(real_pairs, {(ss.skey(*vs_rom), ss.skey(*ps_rom))})
+            self.assertEqual({v for v, _ in cover_pairs}, {ss.skey(*vs_solo), ss.skey(*vs_main)})
+            self.assertNotIn(ss.skey(*vs_rom), {v for v, _ in cover_pairs})
+
+    def test_mvgl_jobs_keep_stems_together_and_validate_stage(self):
+        vs1 = program('vs', 11); ps1 = program('ps', 12)
+        vs2 = program('vs', 13); ps2 = program('ps', 14)
+        vs_bad = program('vs', 15); ps_bad = program('ps', 16)
+        archive = make_mvgl([
+            ('shaders\\a_fp', 'shad', nxsh(b'NXFS', *ps1), None),
+            ('shaders\\a_vp', 'shad', nxsh(b'NXVS', *vs1), None),
+            ('shaders\\b_fp', 'shad', nxsh(b'NXFS', *ps2), None),
+            ('shaders\\b_vp', 'shad', nxsh(b'NXVS', *vs2), None),
+            # Stage opposite to filename suffix: must not pair
+            ('shaders\\swap_vp', 'shad', nxsh(b'NXFS', *ps_bad), None),
+            ('shaders\\swap_fp', 'shad', nxsh(b'NXVS', *vs_bad), None),
+        ], wide=True)
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp, 'pack.nx64.mvgl'); p.write_bytes(archive)
+            # parts=1000 forces step=1 so every group flushes its own batch; matched stems must still stay together
+            jobs, consumed = ss.mvgl_jobs([(str(p), 'pack.nx64.mvgl')], parts=1000)
+            self.assertEqual(consumed, {str(p)})
+            self.assertEqual(len(jobs), 3)
+            all_pairs = set()
+            for jpath, jrel, (_, wide, entries) in jobs:
+                found = []
+                all_pairs |= ss.mvgl_shaders(jpath, jrel, wide, entries, found)
+            self.assertEqual(all_pairs, {(ss.skey(*vs1), ss.skey(*ps1)), (ss.skey(*vs2), ss.skey(*ps2))})
 
 
 if __name__ == '__main__':

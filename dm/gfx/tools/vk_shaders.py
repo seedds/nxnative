@@ -22,13 +22,14 @@
 # searched for SPIR-V files by their magic
 # REI stores its SPIR-V in size-delimited shader records inside UCFB archives.
 # Nintendo 64 – Nintendo Classics stores per-title fragment shaders in Hovercraft .dtz archives.
+# Serious Engine stores compressed SPIR-V in ZIP-backed GRO shader caches.
 # Output: <out>/vk/vk_shaders.metallib and <out>/vk/vk_shaders.tsv; --ios <dir> also writes <dir>/vk/ with an iPhone library (same table)
 # Table rows: key <TAB> stage (vert / frag / comp:x,y,z / geomvp:location) <TAB> resources, space-separated kind:set.binding=slot[*count]; lower-case u/b/t/s/c/p bind discrete buffers, textures, samplers and push constants;
 #   upper-case U/B/T/S are argument-buffer members, with @id after the slot and count for the first element's Metal ID;
 #   o maps a dynamic buffer's set.binding to an offset index, and q gives that offset buffer's Metal slot
 # RenderDragon material bone-index inputs are repaired in SPIR-V before translation; keys still identify the game's original words.
 # Usage: vk_shaders.py <SPIR-V dir | NSO>... <out dir> [--ios <dir>]
-import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile
+import concurrent.futures as cf, hashlib, json, os, re, shutil, struct, subprocess, sys, tempfile, zipfile
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
@@ -36,6 +37,7 @@ from hovercraft import read_dtz, records
 import nso
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
+import vk_gro
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
 
 MAGIC = 0x07230203
@@ -130,9 +132,16 @@ def shader_inputs(root):
             elif head == MATERIAL_MAGIC: yield p, 'material'
             elif head.startswith(b'ucfb'): yield p, 'ucfb'
             elif f.lower().endswith('.dtz'): yield p, 'dtz'
+            elif vk_gro.is_shader_archive(p, head): yield p, 'gro'
 
 
 def embedded_modules(path, kind):
+    if kind == 'gro':
+        for member, data in vk_gro.shader_modules(path):
+            if not whole_module(data, 0, len(data)):
+                raise ValueError(f'{path}!{member}: decoded SMOL-V is not a complete SPIR-V module')
+            yield member, data
+        return
     if kind == 'dtz':
         data = read_dtz(path)
         for name, start, end in records(data):
@@ -148,9 +157,13 @@ def embedded_modules(path, kind):
     yield from bgfx_modules(data)
 
 
-def spirv_files(root):
+def spirv_inputs(root):
     for path, kind in shader_inputs(root):
-        if kind == 'spirv' or next(embedded_modules(path, kind), None) is not None: yield path
+        if kind in ('spirv', 'gro') or next(embedded_modules(path, kind), None) is not None: yield path, kind
+
+
+def spirv_files(root):
+    for path, _ in spirv_inputs(root): yield path
 
 
 def spirv_sources(roots):
@@ -167,7 +180,10 @@ def spirv_sources(roots):
                 key = hashlib.sha256(data).hexdigest()[:16]   # of the game's words, which the host hashes
                 if key in seen: continue
                 seen.add(key)
-                yield key, name if offset is None else f'{name}@{offset:#x}', data
+                source = name
+                if isinstance(offset, str): source += f'!{offset}'   # an archive member
+                elif offset is not None: source += f'@{offset:#x}'
+                yield key, source, data
 
 def decorations(words):
     """variable id → {'set': n, 'binding': n, 'binding_at': word index of the binding value}"""
@@ -462,7 +478,39 @@ def only_entry(words, entry):
         out.extend((((len(a) + 1) << 16) | op, *a))
     return out
 
-def one(source, tmp, *, words=None, isolate=False):
+def tess_control_mode(words, entry):
+    """DXVK puts the subdivision and winding modes on the control stage."""
+    modes = {a[1]: a[2:] for op, a in spv_ops(words) if op == 16 and a[0] == entry}
+    points, = modes.get(26, (0,))  # OutputVertices
+    domain = 3 if 22 in modes else 4 if 24 in modes else 0  # Triangles / Quads
+    partition = 2 if 3 in modes else 3 if 2 in modes else 1 if 1 in modes else 0  # Metal partition mode
+    winding = 1 if 4 in modes else 2 if 5 in modes else 0  # VertexOrderCw / VertexOrderCcw
+    return points, domain, partition, winding
+
+
+def tess_layout(src, struct_name, variables):
+    """Describe the raw Metal records passed between tessellation stages."""
+    body = re.search(rf'struct {struct_name}\s*\{{([^}}]*)\}};', src)
+    if body is None:
+        return 0, '0' * 16
+    locations = {v['name']: v['location'] for v in variables if 'location' in v}
+    offset, alignment, layout = 0, 1, []
+    for decl in body[1].strip().splitlines():
+        member = re.fullmatch(r'\s*(spvUnsafeArray<)?((?:float|int|uint)([234])?)(?:, (\d+)>)?\s+(\w+);', decl)
+        if not member or member[5] not in locations or bool(member[1]) != bool(member[4]):
+            return None
+        width = int(member[3] or 1)
+        align = 16 if width == 3 else 4 * width
+        count = int(member[4] or 1)
+        offset = (offset + align - 1) // align * align
+        layout.append((locations[member[5]], member[2], count, offset))
+        offset += align * count
+        alignment = max(alignment, align)
+    stride = (offset + alignment - 1) // alignment * alignment
+    return stride, hashlib.sha256(repr(layout).encode()).hexdigest()[:16]
+
+
+def one(source, tmp, *, words=None, isolate=False, tess_points=()):
     key, path, _ = source
     if words is None: words = shader_words(source)
     src_spv = os.path.join(tmp, key + '.in.spv')
@@ -484,7 +532,7 @@ def one(source, tmp, *, words=None, isolate=False):
     if stage == 'geom':
         location = geometry_viewport(words)
         if location is not None: return key, f'geomvp:{location}', [], [], path
-    if stage not in ('vert', 'frag', 'comp'): return stage   # skipped (main counts them)
+    if stage not in ('vert', 'frag', 'comp', 'tesc', 'tese'): return stage   # skipped (main counts them)
     field = stage
     if stage == 'comp':
         wg = eps[0].get('workgroup_size') or []
@@ -578,7 +626,9 @@ def one(source, tmp, *, words=None, isolate=False):
         for s in range(8):
             if s not in argsets: cmd += ['--msl-discrete-descriptor-set', str(s)]
         for s, b in dyn: cmd += ['--msl-dynamic-buffer', str(s), str(arg_ids[s, b])]
-    if stage == 'vert': cmd.append('--flip-vert-y')
+    if stage in ('vert', 'tese'): cmd.append('--flip-vert-y')
+    if stage == 'tesc': cmd.append('--msl-multi-patch-workgroup')
+    if stage == 'tese': cmd.append('--msl-raw-buffer-tese-input')
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode: red(f'{path}: spirv-cross failed: {r.stderr.strip()[:300]}')
     # The reflection lists every declared resource; the Metal entry point only takes the ones the shader uses (Hades' ShadowMap.frag declares a buffer it never reads,
@@ -621,6 +671,42 @@ def one(source, tmp, *, words=None, isolate=False):
     used = {(c, int(n)) for c, n in re.findall(r'\[\[(buffer|texture|sampler)\((\d+)\)\]\]', m.group(1))}
     res = [x for x in res if x[0] not in SLOT_CLASS or (SLOT_CLASS[x[0]], int(x.rsplit('=', 1)[1].split('*')[0])) in used]
     src = PRECISE.sub(r'precise::\1(', src)
+    # SPIRV-Cross reserves these slots for scratch records. Check the whole buffer binding range, including arrays.
+    scratch = {20, 22, 26, 27, 28, 29, 30}
+    for token in res:
+        if token[0] not in 'ubpUBTSq': continue
+        slot, _, span = token.split('=', 1)[1].split('@')[0].partition('*')
+        n_slots = int(span) if span and token[0].islower() else 1
+        if scratch.intersection(range(int(slot), int(slot) + n_slots)):
+            scratch = None
+            break
+    if stage == 'tesc':
+        points, domain, partition, winding = tess_control_mode(words, shader_entries(words)[0][1])
+        out = refl.get('outputs', [])
+        inputs = tess_layout(src, f'vk_{key}_in', refl.get('inputs', []))
+        control = tess_layout(src, f'vk_{key}_out', out)
+        patch = tess_layout(src, f'vk_{key}_patchOut', out)
+        if not scratch or not (0 < points <= 32 and domain and partition and winding) or not inputs or not inputs[0] or not control or not patch:
+            return 'tesc with unsupported modes or buffer layouts'
+        field = 'tesc:' + ','.join(map(str, (points, domain, partition, winding, *inputs, *control, *patch)))
+    if stage == 'tese':
+        mode = re.search(r'\[\[ patch\((triangle|quad), 0\) \]\]', src)
+        ins = refl.get('inputs', [])
+        control = tess_layout(src, f'vk_{key}_in', ins)
+        patch = tess_layout(src, f'vk_{key}_patchIn', ins)
+        if not scratch or not mode or not tess_points or not control or not patch or 'gl_PrimitiveID * 0' not in src:
+            return 'tese with unsupported modes or buffer layouts'
+        field = 'tese:' + ','.join(map(str, (3 if mode[1] == 'triangle' else 4, *control, *patch)))
+        msls = []
+        # The domain module lacks OutputVertices. Compile the variants corresponding to the control point counts in this library.
+        for points in tess_points:
+            variant = src.replace(f'vk_{key}(', f'vk_{key}_te{points}(', 1)
+            variant = variant.replace(mode[0], f'[[ patch({mode[1]}, {points}) ]]', 1)
+            variant = variant.replace('gl_PrimitiveID * 0', f'gl_PrimitiveID * {points}', 1)
+            file = os.path.join(tmp, f'{key}_te{points}.metal')
+            with open(file, 'w') as f: f.write(variant)
+            msls.append(file)
+        return key, field, res, msls, path
     with open(msl, 'w') as f: f.write(src)
     msls = [msl]
     if stage == 'frag':
@@ -630,6 +716,22 @@ def one(source, tmp, *, words=None, isolate=False):
             msl_d = os.path.join(tmp, key + '_d.metal'); msls.append(msl_d)
             with open(msl_d, 'w') as f: f.write(src.replace(f'vk_{key}', f'vk_{key}_d').replace('[[color(1)]]', '[[color(0), index(1)]]'))
     elif stage == 'vert':
+        if tess_points and scratch:
+            capture_file = os.path.join(tmp, key + '_tv.metal')
+            capture_cmd = cmd.copy()
+            capture_cmd.remove('--flip-vert-y')
+            capture_cmd[capture_cmd.index(msl)] = capture_file
+            capture_cmd[capture_cmd.index(f'vk_{key}')] = f'vk_{key}_tv'
+            capture_cmd.append('--msl-vertex-for-tessellation')
+            capture = subprocess.run(capture_cmd, capture_output=True, text=True)
+            if not capture.returncode:
+                with open(capture_file) as f: kernel = f.read()
+                layout = tess_layout(kernel, f'vk_{key}_tv_out', refl.get('outputs', []))
+                params = re.findall(r'\[\[(buffer|texture|sampler)\((\d+)\)\]\]', entry_args(kernel, key + '_tv', path)[1])
+                if layout and layout[0] and set(params) == {(c, str(n)) for c, n in used} | {('buffer', '28')}:
+                    field = f'vert:{layout[0]},{layout[1]}'
+                    with open(capture_file, 'w') as f: f.write(PRECISE.sub(r'precise::\1(', kernel))
+                    msls.append(capture_file)
         for location in instance_locations(words):
             variant = viewport_variant(src, key, location)
             if variant is None: continue
@@ -637,18 +739,18 @@ def one(source, tmp, *, words=None, isolate=False):
             with open(msl_vp, 'w') as f: f.write(variant)
     return key, field, res, msls, path
 
-def module_entries(source, tmp):
+def module_entries(source, tmp, tess_points=()):
     key, path, data = source
     words = shader_words(source)
     entries = shader_entries(words)
     if len(entries) <= 1:
-        return [(key, '', one(source, tmp, words=words))]
+        return [(key, '', one(source, tmp, words=words, tess_points=tess_points))]
     rows = []
     for entry in entries:
         model, _, name = entry
         name_key = hashlib.sha256(name).hexdigest()[:16]
         metal_key = f'{key}_{model}_{name_key}'
-        rows.append((key, name_key, one((metal_key, path, data), tmp, words=only_entry(words, entry), isolate=True)))
+        rows.append((key, name_key, one((metal_key, path, data), tmp, words=only_entry(words, entry), isolate=True, tess_points=tess_points)))
     return rows
 
 def metallib(msls, out, sdk, extra):
@@ -675,8 +777,15 @@ def main():
     roots, out = a[:-1], a[-1]
     files = list(spirv_sources(roots))
     if not files: red(f'no SPIR-V files in {" ".join(roots)}')
+    tess_points = set()
+    for source in files:
+        words = shader_words(source)
+        for model, entry, _ in shader_entries(words):
+            if model == 1:
+                points = tess_control_mode(words, entry)[0]
+                if 0 < points <= 32: tess_points.add(points)
     with tempfile.TemporaryDirectory() as tmp:
-        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: modules = list(ex.map(lambda src: module_entries(src, tmp), files))
+        with cf.ThreadPoolExecutor(os.cpu_count()) as ex: modules = list(ex.map(lambda src: module_entries(src, tmp, sorted(tess_points)), files))
         seen, skipped = {}, {}
         for rows in modules:
             for key, entry, row in rows:
@@ -701,4 +810,4 @@ def main():
 
 if __name__ == '__main__':
     try: main()
-    except nso.Error as e: red(str(e))
+    except (nso.Error, ValueError, zipfile.BadZipFile) as e: red(str(e))

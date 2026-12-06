@@ -124,7 +124,40 @@ typedef struct {
 } ar_t;
 static ar_t g_ar[AR_MAX];
 static pthread_mutex_t g_ar_mu = PTHREAD_MUTEX_INITIALIZER;   // the slots' handle and sys fields
+static pthread_mutex_t g_ar_pause_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_ar_pause_cv = PTHREAD_COND_INITIALIZER;
+static _Atomic int g_ar_paused;
+static int g_ar_in_exec;
 static __thread ar_t *t_ar;                  // the renderer this render thread drives
+static void ar_wait_if_paused(ar_t *a) {
+    if (!atomic_load_explicit(&g_ar_paused, memory_order_acquire)) return;
+    dm_host_work++;
+    pthread_mutex_lock(&g_ar_pause_mu);
+    while (atomic_load_explicit(&g_ar_paused, memory_order_relaxed) && atomic_load(&a->open))
+        pthread_cond_wait(&g_ar_pause_cv, &g_ar_pause_mu);
+    pthread_mutex_unlock(&g_ar_pause_mu);
+    dm_host_work--;
+}
+// Pause all host-driven AudioRenderer threads cleanly outside exec() so they neither poll at 100 Hz
+// nor enter guest SDK locks while guest threads are parked. Lock order: a->mu -> g_ar_pause_mu.
+void dm_audren_pause(int on) {
+    pthread_mutex_lock(&g_ar_pause_mu);
+    atomic_store_explicit(&g_ar_paused, on ? 1 : 0, memory_order_release);
+    if (!on) {
+        pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
+        return;
+    }
+    uint64_t deadline = clock_gettime_nsec_np(CLOCK_UPTIME_RAW) + 500000000ull;   // 500 ms safety bound; one exec() normally takes < 1 ms
+    while (g_ar_in_exec > 0) {
+        uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        if (now >= deadline) break;
+        uint64_t left = deadline - now;
+        struct timespec ts = {(time_t)(left / 1000000000ull), (long)(left % 1000000000ull)};
+        pthread_cond_timedwait_relative_np(&g_ar_pause_cv, &g_ar_pause_mu, &ts);
+    }
+    pthread_mutex_unlock(&g_ar_pause_mu);
+}
 static int ar_index(const ar_t *a) { return (int)(a - g_ar); }
 // The renderer an AudioRenderSystem belongs to, for the SDK's calls that name only that. A system not seen yet belongs to the one open renderer whose system is not known: the render thread
 // names its system at its first render, right after the open, and a game's first updates can come before that (two updates 0.04 ms apart at start-up, below)
@@ -176,9 +209,13 @@ static void render_main(void *arg) {
     int prefill = NBUF;
     int rt = render_rt();
     while (atomic_load(&a->open)) {
+        ar_wait_if_paused(a);
+        if (!atomic_load(&a->open)) break;
         while (!nfree) {   // wait for the output to hand a block back (silent sink / sound card, one every 5 ms); it signals each release, so the thread sleeps until then (it used to poll every 1 ms)
             aout_buf *b = dm_pcmout_released(out);
             if (b) { free_list[nfree++] = b; break; }
+            ar_wait_if_paused(a);
+            if (!atomic_load(&a->open)) break;
             dm_pcmout_wait(out, 10);
             if (!atomic_load(&a->open)) break;
         }
@@ -186,19 +223,31 @@ static void render_main(void *arg) {
         dm_host_lock(&a->mu);
         // Leave some slack below the 5 ms block duration. Device callbacks can return several blocks at once,
         // and back-to-back SDK renders can coalesce their events before the game can update.
-        while (!prefill && atomic_load(&a->open)) {
+        while (!prefill && atomic_load(&a->open) && !atomic_load_explicit(&g_ar_paused, memory_order_acquire)) {
             uint64_t now = now_ns();
             if (now >= next_exec) break;
             struct timespec delay = { .tv_nsec = (long)(next_exec - now) };
             pthread_cond_timedwait_relative_np(&a->cv, &a->mu, &delay);
         }
         if (!atomic_load(&a->open)) { pthread_mutex_unlock(&a->mu); break; }
+        pthread_mutex_lock(&g_ar_pause_mu);
+        if (atomic_load_explicit(&g_ar_paused, memory_order_relaxed)) {
+            pthread_mutex_unlock(&g_ar_pause_mu);
+            pthread_mutex_unlock(&a->mu);
+            continue;
+        }
+        g_ar_in_exec++;
+        pthread_mutex_unlock(&g_ar_pause_mu);
 
         next_exec = now_ns() + RENDER_MIN_NS;
         a->frame_n = 0;
         exec(a->handle[0], a->handle[1]);   // SDK: generate commands → CPU processing → signal the game's renderer event
         int got = a->frame_n;
         pthread_mutex_unlock(&a->mu);
+        pthread_mutex_lock(&g_ar_pause_mu);
+        if (--g_ar_in_exec == 0 && atomic_load_explicit(&g_ar_paused, memory_order_relaxed))
+            pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
         int n = got ? got : 240;
         aout_buf *b = free_list[--nfree];
         size_t bytes = (size_t)n * DM_AUDIO_SINK_CHANNELS * sizeof(int16_t);
@@ -329,6 +378,9 @@ HLE_FORCE("_ZN2nn5audio18CloseAudioRendererENS0_19AudioRendererHandleE", "close 
         atomic_store(&a->open, 0);
         pthread_cond_broadcast(&a->cv);
         pthread_mutex_unlock(&a->mu);
+        pthread_mutex_lock(&g_ar_pause_mu);
+        pthread_cond_broadcast(&g_ar_pause_cv);
+        pthread_mutex_unlock(&g_ar_pause_mu);
         dm_guest_thread_join(a->render_tt);
         a->render_tt = NULL;
     } else if (a) atomic_store(&a->open, 0);
@@ -742,9 +794,67 @@ HLE_FORCE("_ZN2nn5audio36ReleaseAudioOutputDeviceNotificationEPNS_2os11SystemEve
 }
 // The input twin (Portal 2's main+0x19f37c, on its audio thread at start): the same shape with a flag of its own (SDK 13.3.0 sdk+0x56300: +0x851, the output's +0x852)
 static atomic_int g_ad_notify_in;
-HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: bound, never signaled (the host has no microphone)", Result, h_ad_NotifyIn, void *ev) {
+static _Atomic uint64_t g_ad_in_legacy_binding;
+enum { AD_IN_MAX = 8 };
+static pthread_mutex_t g_ad_in_lock = PTHREAD_MUTEX_INITIALIZER;
+static struct { void *ev; uint64_t binding; } g_ad_in[AD_IN_MAX];
+void dm_audio_input_device_changed(void) {
+    uint64_t bindings[AD_IN_MAX + 1];
+    int n = 0;
+    uint64_t legacy = atomic_load(&g_ad_in_legacy_binding);
+    if (legacy) bindings[n++] = legacy;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++)
+        if (g_ad_in[i].binding) bindings[n++] = g_ad_in[i].binding;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    for (int i = 0; i < n; i++) hle_signal_system_event_binding(bindings[i]);
+}
+HLE_FORCE("_ZN2nn5audio38AcquireAudioDeviceNotificationForInputEPNS_2os11SystemEventE", "input device change notification: signaled when host input devices change (with DM_MIC=1)", Result, h_ad_NotifyIn, void *ev) {
     if (atomic_exchange(&g_ad_notify_in, 1)) return 0x499;
-    hle_bind_system_event(ev, 0); return RES_OK;
+    dm_audio_input_watch();
+    hle_bind_system_event(ev, 0);
+    atomic_store(&g_ad_in_legacy_binding, hle_system_event_binding(ev));
+    return RES_OK;
+}
+// SDK 20+/21/22 input device change notification (Nintendo Switch 2 Welcome Tour, Tech Demos 4 and 10, main+0x163cb4 -> sdk+0x1d6f00 -> aud:u):
+// mirrors AcquireAudioOutputDeviceNotification / ReleaseAudioOutputDeviceNotification. The SDK (20.5.26 sdk+0x1d6eb0 / 0x1d7030) keys each
+// subscription by the SystemEvent pointer on the server, attaches it AutoClear (1), and Release destroys the event via nn::os::DestroySystemEvent.
+HLE_FORCE("_ZN2nn5audio35AcquireAudioInputDeviceNotificationEPNS_2os11SystemEventE", "input device change notification (SDK 20+ name): signaled when host input devices change (with DM_MIC=1)",
+          Result, h_ad_NotifyIn21, void *ev) {
+    if (!ev) return RES_FAIL;
+    int slot = -1;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++) {
+        if (g_ad_in[i].ev == ev) { pthread_mutex_unlock(&g_ad_in_lock); return 0x499; }
+        if (slot < 0 && !g_ad_in[i].ev) slot = i;
+    }
+    if (slot < 0) { pthread_mutex_unlock(&g_ad_in_lock); return RES_FAIL; }
+    g_ad_in[slot].ev = ev;
+    g_ad_in[slot].binding = 0;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    dm_audio_input_watch();
+    hle_bind_system_event(ev, 1);
+    uint64_t binding = hle_system_event_binding(ev);
+    pthread_mutex_lock(&g_ad_in_lock);
+    g_ad_in[slot].binding = binding;
+    pthread_mutex_unlock(&g_ad_in_lock);
+    return RES_OK;
+}
+HLE_FORCE("_ZN2nn5audio35ReleaseAudioInputDeviceNotificationEPNS_2os11SystemEventE", "release the input device change notification (SDK 20+ name): the event is destroyed",
+          void, h_ad_NotifyInRelease21, void *ev) {
+    if (!ev) return;
+    int slot = -1;
+    pthread_mutex_lock(&g_ad_in_lock);
+    for (int i = 0; i < AD_IN_MAX; i++) {
+        if (g_ad_in[i].ev == ev && g_ad_in[i].binding) { slot = i; g_ad_in[i].binding = 0; break; }
+    }
+    pthread_mutex_unlock(&g_ad_in_lock);
+    if (slot < 0) return;
+    static void (*destroy)(void *); if (!destroy) destroy = gsym("_ZN2nn2os18DestroySystemEventEPNS0_15SystemEventTypeE");
+    destroy(ev);
+    pthread_mutex_lock(&g_ad_in_lock);
+    g_ad_in[slot].ev = NULL;
+    pthread_mutex_unlock(&g_ad_in_lock);
 }
 // SDK 7 names of the two above (Super Mario Odyssey): the device-switch event and the active channel count
 HLE_FORCE("_ZN2nn5audio36AcquireAudioDeviceSwitchNotificationEPNS_2os11SystemEventE", "output device switch notification (SDK 7 name): follows the host route", void, h_ad_Notify7, void *ev) {

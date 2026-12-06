@@ -1,0 +1,40 @@
+# The Game of Life 2 1.0.2 (Switch, v1048576), Unity 2022.3.43f1 IL2CPP, SDK 18.3.2, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100B620139D8000
+program_id	0100B620139D8000
+
+# ---- App ----
+name	The Game Of Life 2
+ipa	TheGameOfLife2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1048576	1.0.2	main=4531ae7e2811d209c865c33ef9bf831c	subsdk0=ca1378cdd05a63438ef12ee7fbd5ca9c	sdk=f118ae1c2e7728471aaf1a0d58484968
+package	v1048576
+shader_versions	v1048576
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.resource
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves its own address regions in the alias space.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Classic World needs alias space for Unity's scene buffers after StandardAllocator reserves its region.
+stdalloc_cap	0x80000000
+
+# ---- Graphics ----
+# The game sets NVN near = 0. Use that depth mode for the offline pipeline bases.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	The Game Of Life 2 shaders

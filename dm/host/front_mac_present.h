@@ -1,4 +1,4 @@
-// Mac presentation policies (front_mac.m): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen (below).
+// Mac presentation and window policies (front_mac.m): layer opacity (GitHub issue #1821), fullscreen refresh matching, and DM_WINDOW_TOP/DM_FULLSCREEN interaction.
 // On M4 Pro / M5 Pro Macs, macOS Direct-to-Display scanout of an opaque fullscreen CAMetalLayer on a mirrored HDMI
 // display flickers a purple/pink horizontal band across the top of the picture. Setting CAMetalLayer.opaque = NO opts
 // the layer out of Direct-to-Display into WindowServer compositing while keeping native fullscreen.
@@ -55,4 +55,15 @@ static inline int front_mac_screen_match_mode(const char *env) {
 // link: the display link automatically runs its 120 Hz VRR path at this screen's rate (nvn_mtl.m mtl_link_vrr_120_hz)
 static inline int front_mac_keep_vrr(int mode, int vrr, int want, int pick_hz, int link) {
     return mode == FRONT_MAC_MATCH_AUTO && vrr && want > 0 && want <= 60 && pick_hz < 120 && link;
+}
+
+// Floating top-window mode (DM_WINDOW_TOP=1, front_mac.m): keeps a background-launched Mac game window above other apps'
+// windows and on every Space (CanJoinAllSpaces | FullScreenAuxiliary) so macOS keeps its display link running at full rate.
+// AppKit forbids combining CanJoinAllSpaces with FullScreenPrimary, so DM_WINDOW_TOP suppresses startup DM_FULLSCREEN.
+static inline int front_mac_window_top(const char *env) {
+    return env && atoi(env) != 0;
+}
+
+static inline int front_mac_want_fullscreen(const char *fs_env, int window_top) {
+    return !window_top && fs_env && strcmp(fs_env, "0") != 0;
 }

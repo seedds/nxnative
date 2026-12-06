@@ -1,7 +1,7 @@
 # Game profile of DAVE THE DIVER (Switch, update 1.0.6.1267 = v3080192). Plays on the Mac
 # Format: see dm/games/README.md; bring-up and measurements in README.md beside this file
 # Unity 6000.0.52f1 (IL2CPP) with FMOD, SDK 20.5.29, NVN; subsdk0 is the movie module. The shaders are Unity's Shader and ComputeShader objects in the player's serialized files and the StreamingAssets bundles, read by unityfs.py, and the player's 11 GLSLC outputs in main.
-# The game asks for present interval 2 and runs at 30 fps. Docked (1920x1080) with the 2D pad layout
+# Docked (1920x1080) with the 2D pad layout
 
 # ---- Identity ----
 title_id	010097F018538000
@@ -36,6 +36,10 @@ app_pool	0xCD500000
 # ---- Graphics ----
 # The game calls nvnDeviceSetDepthMode(near = 0) (log: "depth mode near=0"), so its vertex shaders use the main0_z entries; the pipeline bases made before it runs are made for that mode
 depth_mode	zero
+
+# ---- Frame rate ----
+# The host uses Unity's frame-rate settings found through the internal-call table.
+fps_target	60
 
 # ---- Shader split (shader_split.py; Unity Shader and ComputeShader objects, read by unityfs.py) ----
 # everything is under Data/: the player's serialized files and the StreamingAssets bundles

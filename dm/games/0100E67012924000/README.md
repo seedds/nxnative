@@ -30,4 +30,4 @@ US standalone release (base game + separate Hearts of Stone `0100E67012925001` a
 ## Found on this game
 
 - Resolved: static initializer crash `Result 0xe03` at `main+0x8924` and red `region_check` on iOS builds under the 4.375 GiB alias layout ([#3384](https://github.com/seedds/nxnative/issues/3384)) → [REDengine 3's 48 GiB virtual address reservation](../../../docs/reference/memory.md#redengine-3s-48-gib-virtual-address-reservation).
-- Resolved (4.04b verified live on Mac; 4.04d retest pending): eye-adaptation histogram blow-out in bright highlights ([#3048](https://github.com/seedds/nxnative/issues/3048)) → [Compute histogram clear races its atomic fill](../../../docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).
+- Resolved (4.04b verified live on Mac; 4.04d confirmed by reporter): eye-adaptation histogram blow-out in bright highlights ([#3048](https://github.com/seedds/nxnative/issues/3048)) → [Compute histogram clear races its atomic fill](../../../docs/reference/rendering.md#compute-histogram-clear-races-its-atomic-fill).

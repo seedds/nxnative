@@ -14,9 +14,17 @@ Playable on the Mac: two independent bring-ups verified boot and gameplay on 1.0
 | `modules main sdk` | [`game.tsv`](game.tsv) | every module `main` imports from |
 | `depth_mode zero` | [`game.tsv`](game.tsv) | the game selects near-zero NVN depth (`nvnDeviceSetDepthMode` near = 0 at boot), so offline pipeline bases use `main0_z` |
 | `tex_flush_upload on`, `tex_dirty_upload on` | [`game.tsv`](game.tsv) | the engine writes into texture storage from the CPU without flushing: a 405 s session (40,678 frames) counted 234,144 CPU writes into texture storage against 485 re-uploads and 279,046 write-protection faults; with them off, a HUD sprite above an attacking enemy kept stale pool contents. `tex_dirty_upload` needs `tex_flush_upload` on |
-| no frame-rate key | [`game.tsv`](game.tsv) | the game's own UE3 limiter is left in charge (`Coalesced_*.bin` cooks `MaxSmoothedFrameRate=30` under `bSmoothFrameRate=TRUE`), so this is a plain 30 fps bring-up |
+| 60 fps ceiling and one frame per display tick | [`ue3_defaults.tsv`](ue3_defaults.tsv), [`game.tsv`](game.tsv) | the port has a UE3 tick ceiling and an NVN present interval of 2. See [Frame rate](#frame-rate) |
 
 No game-specific rewriter patch and no host row: `sdk` build `2aef2cff…` takes the SDK-wide rules in `dm/tools/sdk_patches.py`.
+
+## Frame rate
+
+UE3 reads `Engine.GameEngine` in `Switch-BmEngine.ini` from its localized `Coalesced_*.bin` archives. With `bSmoothFrameRate=TRUE`, `MaxSmoothedFrameRate=30` caps the engine tick. The port also initializes its NVN window with interval 2 (`main+0xac0db4` and `main+0xac1684` on 1.0.1). Display pacing alone left the frontend at about 30 fps.
+
+The NSP packer stages a RomFS image with `MaxSmoothedFrameRate=60`. `ue3_defaults.py` finds the field by INI, section and key. It found the same setting in all ten language archives of both 1.0.0 and 1.0.1, even though the archives differ across versions. `present_interval display` lets NVN show one frame per display tick despite the port's hardcoded interval. Startup Bink movies keep their own cadence.
+
+On an Apple M6 Mac mini (macOS 27.2.1, 1.0.1, 1920×1080 game output in a window), the rendered menus went from 29.8 to 59.2 fps and frame time p50 went from 33.53 to 16.87 ms. Both runs used the complete Mac shader library. After the Batmobile and warden movies, standing in the live intake scene with the 60 fps build rendered 592 frames in 10 s, with frame time p50 16.86 ms and p95 17.32 ms. The display link took 300 frames per 303–304 ticks in that scene. 1.0.0 was checked offline and iOS is untested.
 
 ## Files and shaders
 

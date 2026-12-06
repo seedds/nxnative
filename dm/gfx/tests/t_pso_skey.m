@@ -12,11 +12,14 @@ static void fill(pso_key *k, unsigned seed) {
     memset(k, 0, sizeof *k);
     for (size_t i = 0; i < sizeof *k; i++) ((unsigned char *)k)[i] = (unsigned char)(seed + i * 13);
     k->vs = (void *)1; k->fs = (void *)2; k->fsfn = (void *)3;
+    k->atest = seed & 1; k->logic = (seed >> 1) & 1; k->border = seed & 1;
+    k->early_read_only = 0; k->pool_mark_off = 0; k->sparse = 0;
+    k->pso_pad = 0;
 }
 
 int main(void) {
     for (unsigned seed = 1; seed <= 3; seed++) {
-        pso_key k; fill(&k, seed); k.early_read_only = seed == 2; k.pool_mark_off = seed == 3; pso_key_norm(&k, seed & 1);   // keys are made normalized (pso_key_fill), and a parse normalizes
+        pso_key k; fill(&k, seed); k.early_read_only = seed == 2; k.pool_mark_off = seed == 3; k.sparse = seed == 1; pso_key_norm(&k, seed & 1);   // keys are made normalized (pso_key_fill), and a parse normalizes
         NvShader *vs = [NvShader new], *fs = [NvShader new];
         vs->stage = (int)seed; fs->stage = (int)(seed + 1);
         snprintf(vs->key, sizeof vs->key, "vs-%u", seed); snprintf(fs->key, sizeof fs->key, "fs-%u", seed);
@@ -112,6 +115,31 @@ int main(void) {
         pso_skey_from(&k, ms, nil, 0, NULL, &stable); pso_skey_hex(&stable, hex);
         assert(pso_mesh_skey_parse(hex, &parsed) == 0 && !parsed.fs[0]);
         assert(pso_mesh_skey_parse(hex + 1, &parsed) < 0);
+        stable.k.pso_pad = 1; pso_skey_hex(&stable, hex); assert(pso_mesh_skey_parse(hex, &parsed) < 0);
+        stable.k.pso_pad = 0;
+    }
+    // Non-zero struct padding and unknown flag values are rejected; dirty blend_st upper padding bits are cleared by normalization.
+    {
+        NvShader *vs = [NvShader new]; snprintf(vs->key, sizeof vs->key, "vs-p");
+        pso_key k; memset(&k, 0, sizeof k); k.cfmt[0] = 80; k.blend_en = 1; k.chmask = 0xf;
+        k.blend[0].src_rgb = 1; k.blend[0].dst_rgb = 2;
+        pso_skey base, bad, parsed; char hex[sizeof base * 2 + 1];
+        pso_skey_from(&k, vs, nil, 0, NULL, &base);
+        bad = base; bad.k.pso_pad = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.sparse = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.early_read_only = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.pool_mark_off = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.border = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.atest = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.k.logic = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.merged = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        bad = base; bad.fz = 2; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        for (size_t i = offsetof(pso_skey, fz_desc) + sizeof bad.fz_desc; i < offsetof(pso_skey, k); i++) {
+            bad = base; ((uint8_t *)&bad)[i] = 1; pso_skey_hex(&bad, hex); assert(pso_skey_parse(hex, &parsed) < 0);
+        }
+        bad = base; bad.k.blend[0].pad = 0x91a5; pso_skey_hex(&bad, hex);
+        assert(pso_skey_parse(hex, &parsed) == 0 && parsed.k.blend[0].pad == 0);
+        assert(memcmp(&base, &parsed, sizeof base) == 0);  // NOLINT(bugprone-suspicious-memory-comparison): a pso_skey is its bytes (pso_skey_from zeroes it, pso_skey_hex writes them, the maps key on them)
     }
     // pso_color_valid / pso_formats_valid: accept uncompressed color-renderable formats and reject depth/stencil, compressed, or unknown formats
     {
@@ -122,6 +150,24 @@ int main(void) {
         uint32_t cf[8] = {55, 0, 70};
         assert(pso_formats_valid(cf, PSO_D32, 0));
         cf[3] = PSO_D32; assert(!pso_formats_valid(cf, 0, 0));
+    }
+    // pso_color_int_kind / pso_fz_valid: reject readable-tile rows that read an integer attachment as float (#3741)
+    {
+        const uint32_t flt[] = {0, 10, 25, 55, 70, 80, 90, 92, 115, 125};
+        const uint32_t ui[] = {13, 23, 33, 53, 63, 73, 91, 103, 113, 123};
+        const uint32_t si[] = {14, 24, 34, 54, 64, 74, 104, 114, 124};
+        for (unsigned i = 0; i < sizeof flt / sizeof *flt; i++) assert(pso_color_int_kind(flt[i]) == 0);
+        for (unsigned i = 0; i < sizeof ui / sizeof *ui; i++) assert(pso_color_int_kind(ui[i]) == 1);
+        for (unsigned i = 0; i < sizeof si / sizeof *si; i++) assert(pso_color_int_kind(si[i]) == 2);
+        NvShader *vs = [NvShader new], *fs = [NvShader new];
+        snprintf(vs->key, sizeof vs->key, "vs-fz"); snprintf(fs->key, sizeof fs->key, "fs-fz");
+        pso_key k; memset(&k, 0, sizeof k); k.cfmt[0] = 92; k.cfmt[1] = 92; k.cfmt[2] = 10; k.cfmt[3] = 53; k.fsfn = (void *)1;
+        pso_fz_desc fz = {.kind = 1, .fbmask = 0xc};
+        pso_skey sk; pso_skey_from(&k, vs, fs, 1, &fz, &sk);
+        assert(!pso_fz_valid(&sk));
+        sk.fz_desc.fbmask = 0x4; assert(pso_fz_valid(&sk));
+        sk.fz_desc.fbmask = 0x8; sk.k.cfmt[3] = 54; assert(!pso_fz_valid(&sk));
+        sk.fz = 0; assert(pso_fz_valid(&sk));
     }
     puts("PSO_SKEY OK render and native mesh keys round-trip; malformed and incompatible rows rejected");
     return 0;

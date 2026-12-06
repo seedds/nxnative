@@ -99,6 +99,7 @@ def wide_loads(msl):
                 decl = (f'bool {name}_in = {ins[0]} && {ins[-1]};\n'
                         f'{vec} {name} = {name}_in ? *(const device {vec}*)&{src}[{first}] : {vec}({lanes});')
             for w, (i, m, _) in enumerate(run): edits.setdefault(i, []).append((m.start(), m.end(), f'{name}.{"xyzw"[w]}', decl if w == 0 else None))
+    if not edits: return msl
     for i, es in edits.items():
         ln, pre = lines[i], []
         for s, e, rep, decl in sorted(es, reverse=True):

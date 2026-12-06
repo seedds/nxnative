@@ -50,10 +50,12 @@ ss_way ss_decide(const char *local, const char *base, const char *remote, int64_
 // conflict = both changed since the last sync (or this device has never synced and both have a save): the case the front end shows both saves for and answers with
 // (with cloud=0: the cloud shows no save though this device synced one there; the front end asks before this device's is sent, answering local:none)
 // DM_SAVE_SYNC_CHOICE=local:<chash> (local:none with no cloud save) or cloud:<chash>, both naming the cloud's save the player chose against; with no conflict it passes `ask`, and with cloud=-1 (or Play Without Sending) `offline` (the mount does not wait for or send to the cloud this session).
-// `save` is the committed save folder (DM_SAVE), `title` the title ID, `folder` the cloud folder as DM_SAVE_SYNC would name it (NULL: DM_SAVE_SYNC itself), and
+// `save` is the committed save folder (DM_SAVE for user 0, or <DM_SAVE>_userN for user 1..7), `title` the title ID, `folder` the cloud folder as DM_SAVE_SYNC would name it (NULL: DM_SAVE_SYNC itself), and
 // `wait_ms` how long the cloud's file may take to come (<= 0: as long as the mount waits). Blocks that long at most: call it off the main thread.
+// User 0 packs save + save_device into save.dmsync; users 1..7 pack only that user's account save into save_user<user+1>.dmsync.
 // 0 on success, -1 when the arguments do not fit or this device's save cannot be read
 int save_sync_report(const char *save, const char *title, const char *folder, int wait_ms, char *out, size_t n);
+int save_sync_report_user(const char *save, const char *title, const char *folder, int user, int wait_ms, char *out, size_t n);
 
 // ---- the host ----
 // Process-level save store ownership (nonblocking OS-released flock on <base>.lock):
@@ -75,9 +77,12 @@ const char *dm_save_title(void);          // the title ID the cloud file is name
 // 1 (SS_LOCK_BUSY): another process owns the save store (not mounted, not latched);
 // -1 (SS_LOCK_ERR): it may not be mounted (an interrupted pull could not be put back, or the store lock could not be opened). A second mount gets the first's answer
 int save_sync_mount(const char *save, const char *title);
+int save_sync_mount_user(const char *save, const char *title, int user, int allow_choice);
 void save_sync_committed(void);           // a Commit went through (hle_fs.c, under its locks: it only wakes the sender)
+void save_sync_committed_user(int user);
 int save_sync_flush(int timeout_ms);      // sends now what was committed and not sent (the iPhone app going to the background): 1 = in step with the cloud, 0 = not (yet)
 int save_sync_after_exit(const char *save, const char *title);   // the Mac launcher once the host has exited (a crash included): 1 = in step, 0 = not
+int save_sync_after_exit_user(const char *save, const char *title, int user);
 
 // ---- what the platform provides (weak defaults in save_sync.c: plain POSIX; save_sync_apple.m wraps both in NSFileCoordinator on Mac and iOS) ----
 // Identity of the cloud file observed during fetch and checked under per-title write coordination before replacement:

@@ -43,6 +43,8 @@ def scan():
         elif p.endswith('.sh'): found = re.findall(r'\$\{?(' + NAME + r')\b', text) + re.findall(r'["\'](' + NAME + r')["\']', text)
         else: found = re.findall(r'["\'](' + NAME + r')=?["\']', text)   # any quoted name: helpers such as envdir("DM_TEMP", …) read it for their caller
         direct |= set(re.findall(READ, text))
+        if '/tests/' not in p:
+            for fam in set(re.findall(r'["\'](' + NAME + r'_)%[duix]', text)): reads.setdefault(fam + '<n>', set()).add(p)
         for n in set(found): reads.setdefault(n, set()).add(p)
     for n in macros - direct: reads.pop(n, None); docs.pop(n, None)
     return reads, docs
@@ -69,7 +71,7 @@ def rows():
         cls, meaning = kept.get(n, [guess(n, reads[n], player), ''])
         if cls not in CLASSES or not meaning.strip(): bad.append(n)
         out.append(f'{n}\t{cls}\t{meaning}\n')
-    unread = sorted(n for n in docs if n not in reads and not n.endswith('_'))
+    unread = sorted(n for n in docs if n not in reads and not n.endswith('_') and n + '_<n>' not in reads)
     return HEAD + ''.join(out), bad, unread
 
 

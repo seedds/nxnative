@@ -6,7 +6,7 @@
 // ABI references: Atmosphere-NX socket_types.hpp / socket_errno.hpp; switchbrew/libnx socket.c. Horizon uses the BSD sockaddr (u8 length, u8 family), Linux errno numbers
 // (nn::socket::Errno: EAGAIN 11, as Mario Kart 8 Deluxe's receive loop compares it), O_NONBLOCK 0x800, SOCK_NONBLOCK 0x20000000 and FreeBSD option numbers, some of which Darwin
 // numbers differently (SO_NOSIGPIPE is 0x800 on Horizon, 0x1022 here). Guest structures are always copied field by field, never cast to Darwin's.
-// Name resolution, TLS, LDN and the online services are not part of this transport: they keep hle_net.c's / hle_offline.c's offline answers.
+// Name resolution (hle_net_resolve.c), TLS (hle_ssl_apple.m, via dm_net_dup_native and dm_net_close_generation), LDN (hle_ldn.c) and the online services live in their own files.
 #include "hle.h"
 #include "hle_net.h"
 #include "net_socket.h"
@@ -62,9 +62,13 @@ static dm_net_mode_t g_net_mode;
 static _Atomic int g_net_known;
 static pthread_once_t g_net_once = PTHREAD_ONCE_INIT;
 static _Atomic(const dm_lan_hooks_t *) g_lan_hooks;
+static _Atomic(dm_ldn_peers_fn) g_ldn_peers;
 
 void dm_net_set_lan_hooks(const dm_lan_hooks_t *hooks) {
     atomic_store_explicit(&g_lan_hooks, hooks, memory_order_release);
+}
+void dm_net_set_ldn_peers(dm_ldn_peers_fn fn) {
+    atomic_store_explicit(&g_ldn_peers, fn, memory_order_release);
 }
 static const dm_lan_hooks_t *net_lan_hooks(void) {
     return atomic_load_explicit(&g_lan_hooks, memory_order_acquire);
@@ -224,6 +228,24 @@ static size_t net_peer_addresses(uint32_t *out, size_t capacity) {
     const dm_lan_hooks_t *h = net_lan_hooks();
     return h && h->peer_addresses ? h->peer_addresses(out, capacity) : 0;
 }
+// Merge discovered/manual LAN peers with active LDN room members (deduplicated) for UDP broadcast fanout.
+static size_t net_fanout_peers(uint32_t *out, size_t capacity) {
+    size_t n = net_peer_addresses(out, capacity);
+    dm_ldn_peers_fn fn = atomic_load_explicit(&g_ldn_peers, memory_order_acquire);
+    if (!fn || n >= capacity) return n;
+    uint32_t extra[DM_NET_LAN_PEER_CAP];
+    size_t m = fn(extra, DM_NET_LAN_PEER_CAP);
+    for (size_t i = 0; i < m && n < capacity; i++) {
+        uint32_t ip = extra[i];
+        if (!ip) continue;
+        int dup = 0;
+        for (size_t j = 0; j < n; j++) if (out[j] == ip) { dup = 1; break; }
+        if (!dup) out[n++] = ip;
+    }
+    return n;
+}
+unsigned dm_net_lan_peer_interface(uint32_t network_order_addr) { return net_peer_interface(network_order_addr); }
+size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity) { return net_peer_addresses(out, capacity); }
 static int net_set_scope(int fd, net_slot *s, unsigned index) {
     if (s->scope == index) return 0;
     if (setsockopt(fd, IPPROTO_IP, IP_BOUND_IF, &index, sizeof index) < 0) return errno;
@@ -328,6 +350,27 @@ int dm_net_close(int guest) {
     // shutdown reaches the socket under every duplicate: a TCP waiter on another thread wakes now rather than at its next slice
     shutdown(fd, SHUT_RDWR); int result = close(fd), err = errno;
     return net_host_result(result, err);
+}
+// nn::ssl's Connection runs TLS on a duplicate of the socket's native descriptor, so a Close on another thread never closes a descriptor TLS is using, and Destroy closes
+// the guest's socket only while its slot still holds that same socket generation. Neither helper clobbers guest socket errno.
+int dm_net_dup_native(int guest, uint64_t *generation) {
+    net_ref r;
+    if (net_borrow_raw(guest, &r, 0)) return -1;
+    if (generation) *generation = r.generation;
+    return r.fd;
+}
+int dm_net_close_generation(int guest, uint64_t generation) {
+    if (!dm_net_owns(guest)) return -1;
+    int slot = guest - DM_NET_FD_BASE;
+    dm_host_mutex_lock(&g_net_lock);
+    if (!g_net[slot].used || g_net[slot].type == NET_EVENT || g_net[slot].generation != generation) {
+        pthread_mutex_unlock(&g_net_lock);
+        return -1;
+    }
+    int fd = g_net[slot].native; g_net[slot].used = 0;   // checked and released under one lock: a Close and reuse on another thread cannot come between
+    pthread_mutex_unlock(&g_net_lock);
+    shutdown(fd, SHUT_RDWR);
+    return close(fd) < 0 ? -1 : 0;
 }
 int dm_net_bind(int guest, const void *addr, unsigned len) {
     struct sockaddr_in a; if (net_addr_in(addr, len, &a)) return -1;
@@ -775,7 +818,7 @@ long dm_net_send(int guest, const void *buf, unsigned long len, int flags, const
     size_t npeers = 0;
     long result = -1;
     for (;;) {
-        if (want && !fetched) { npeers = net_peer_addresses(peers, DM_NET_LAN_PEER_CAP); fetched = 1; }
+        if (want && !fetched) { npeers = net_fanout_peers(peers, DM_NET_LAN_PEER_CAP); fetched = 1; }
         net_slot *s = net_lock_slot(&r);
         if (!s) break;
         if (!addr && s->connection == NET_BROADCAST_PEER && !fetched) {

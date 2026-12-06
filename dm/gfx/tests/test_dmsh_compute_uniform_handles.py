@@ -179,6 +179,149 @@ class ComputeUniformHandles(unittest.TestCase):
                     self.assertTrue(lost, res['notes'])
                     self.assertEqual(res['textures'], [])
 
+    def test_dynamic_c2_slot_array_proof(self):
+        # Choose between two constant-buffer handle words via a branch phi:
+        #   if (tid != 0) R4 = c[b0][off0] else R4 = c[b1][off1]; TLD.B R10, RZ, R4
+        def pc(i): return (i // 3) * 32 + 8 + (i % 3) * 8
+        def bra(pred, src_i, dst_i):
+            delta = (pc(dst_i) - (pc(src_i) + 8)) & 0xffffff
+            return 0xe240 << 48 | delta << 20 | pred << 16 | 0xf
+
+        def phi_blob(b0, off0, b1, off1, extra=None):
+            # 0: s2r, 1: isetp, 2: @!P0 bra 5, 3: mov then, 4: bra 6, 5: mov else, 6: tld_b
+            ops = [s2r_tid(1), isetp_ne(1, RZ), bra(8, 2, 5),
+                   mov_c(4, b0, off0), bra(PT, 4, 6),
+                   mov_c(4, b1, off1),
+                   tld_b(10, 4)]
+            if extra is not None:
+                eb0, eoff0, eb1, eoff1 = extra
+                # 7: @!P0 bra 10, 8: mov then, 9: bra 11, 10: mov else, 11: tld_b, 12: sts
+                ops += [bra(8, 7, 10), mov_c(5, eb0, eoff0), bra(PT, 9, 11),
+                        mov_c(5, eb1, eoff1), tld_b(11, 5), sts(11, 4)]
+            ops += [sts(10, 0), EXIT]
+            return code(*ops)
+
+        cases = [
+            ('separate_c2_slots', (2, abi.C2_SEPTEX, 2, abi.C2_SEPTEX + abi.C2_ROW), None, True),
+            ('combined_c2_slots', (2, abi.C2_TEX, 2, abi.C2_TEX + abi.C2_ROW * 31), None, True),
+            ('c2_slot_32_out_of_range', (2, abi.C2_SEPTEX, 2, abi.C2_SEPTEX + abi.C2_ROW * 32), None, False),
+            ('c2_image_table_word', (2, abi.C2_IMG, 2, abi.C2_IMG + abi.C2_ROW), None, False),
+            ('game_uniform_bank', (3, 0, 3, 8), None, False),
+            ('mixed_proven_and_unproven', (2, abi.C2_SEPTEX, 2, abi.C2_SEPTEX + abi.C2_ROW), (3, 0, 3, 8), False),
+        ]
+        for label, first, extra, want_proven in cases:
+            with self.subTest(label=label), tempfile.TemporaryDirectory() as d:
+                res, _, binds = self.translate(Path(d), blob=phi_blob(*first, extra=extra))
+                dyn = [t for t in res['textures'] if t['cbuf_slot'] == 0 and t['handle'] == 0x40000000 and t['array'] == 32]
+                self.assertTrue(dyn, res)
+                self.assertEqual(all(t.get('c2_slots') is True for t in dyn), want_proven, dyn)
+                tb = [b for b in binds if b['msl_name'].endswith('_tb_cb0_40000000')]
+                self.assertEqual(len(tb), 1, binds)
+                if want_proven:
+                    self.assertEqual(tb[0]['kind'], abi.KIND_TEX_C2D, tb[0])
+                    self.assertIn('tbx', tb[0])
+                else:
+                    self.assertEqual((tb[0]['kind'], tb[0].get('reg')), (abi.KIND_TBUF, None), tb[0])
+
+        # Nested phi combining separate-texture | separate-sampler words (proven c2_slots) vs a constant sampler ID (resolved statically by TryTableHandle)
+        def nested_or_blob(const_sampler):
+            # P0 = tid != 0, P1 = (tid & 2) != 0 (via isetp_ne on R2)
+            # if P0: { if P1: R4 = c2[0x168] | samp0 else: R4 = c2[0x170] | samp1 } else: R4 = c2[0x178]
+            if const_sampler:
+                s0 = mov32i(6, 0x10500000)
+                s1 = mov32i(7, 0x10600000)
+            else:
+                s0 = mov_c(6, 2, abi.C2_SAMP)
+                s1 = mov_c(7, 2, abi.C2_SAMP + abi.C2_ROW)
+            # 0: s2r R1, 1: isetp P0, R1!=0, 2: mov32i R2, 2, 3: lop_and R2, R1, R2,
+            # 4: isetp P1, R2!=0 (bit 3 = P1), 5: @!P0 bra 15, 6: @!P1 bra 11,
+            # 7: mov_c R4, c2[0x168], 8: s0, 9: lop_or R4, R4, R6, 10: bra 14 (inner join),
+            # 11: mov_c R4, c2[0x170], 12: s1, 13: lop_or R4, R4, R7, 14: bra 16 (outer join),
+            # 15: mov_c R4, c2[0x178], 16: tld_b R10, R4, 17: sts, 18: exit
+            isetp_p1 = isetp_ne(2, RZ) | (1 << 3)
+            ops = [s2r_tid(1), isetp_ne(1, RZ), mov32i(2, 2), lop_and(2, 1, 2),
+                   isetp_p1, bra(8, 5, 15), bra(9, 6, 11),
+                   mov_c(4, 2, abi.C2_SEPTEX), s0, lop_or(4, 4, 6), bra(PT, 10, 14),
+                   mov_c(4, 2, abi.C2_SEPTEX + abi.C2_ROW), s1, lop_or(4, 4, 7), bra(PT, 14, 16),
+                   mov_c(4, 2, abi.C2_SEPTEX + abi.C2_ROW * 2),
+                   tld_b(10, 4), sts(10, 0), EXIT]
+            return code(*ops)
+
+        with self.subTest(label='nested_c2_or_sampler'), tempfile.TemporaryDirectory() as d:
+            res, _, binds = self.translate(Path(d), blob=nested_or_blob(False))
+            dyn = [t for t in res['textures'] if t['cbuf_slot'] == 0 and t['handle'] == 0x40000000 and t['array'] == 32]
+            self.assertTrue(dyn, res)
+            self.assertTrue(all(t.get('c2_slots') is True for t in dyn), dyn)
+            tb = [b for b in binds if b['msl_name'].endswith('_tb_cb0_40000000')]
+            self.assertEqual(len(tb), 1, binds)
+            self.assertEqual(tb[0]['kind'], abi.KIND_TEX_C2D, tb[0])
+
+        with self.subTest(label='nested_const_sampler_resolved_statically'), tempfile.TemporaryDirectory() as d:
+            res, _, binds = self.translate(Path(d), blob=nested_or_blob(True))
+            self.assertFalse(any(t['cbuf_slot'] == 0 and t['handle'] == 0x40000000 for t in res['textures']), res)
+            tbufs = sorted(b['reg'] for b in binds if b['kind'] == abi.KIND_TBUF)
+            self.assertEqual(tbufs, [128, 129, 130], binds)
+
+    def test_chained_same_predicate_handle_copy_resolves_statically(self):
+        # Unreal Niagara pattern (issue #3718): handle built and copied under the same predicate while the register holds unrelated arithmetic on the untaken path.
+        # Utils.FindLastOperation must follow chained matching-condition phis so TryConvertBindless resolves the read to a single static binding.
+        def pred(ins, p): return (ins & ~(0xf << 16)) | p << 16
+        def mov_r(rd, rb, p=PT): return 0x5c98 << 48 | 0xf << 39 | rb << 20 | p << 16 | rd
+        def pc(i): return (i // 3) * 32 + 8 + (i % 3) * 8
+        def bra(p, src_i, dst_i):
+            delta = (pc(dst_i) - (pc(src_i) + 8)) & 0xffffff
+            return 0xe240 << 48 | delta << 20 | p << 16 | 0xf
+
+        # R6 holds a nested phi of unrelated values on the untaken path (if P1: R6 = tid + 1 else R6 = tid + 2),
+        # then under @!P0: R4 = c2[0x180]; R4 |= c2[0x578]; R6 = R4; TLD.B R10, RZ, R6.
+        isetp_p1 = isetp_ne(2, RZ) | (1 << 3)
+        ops = [
+            s2r_tid(1), isetp_ne(1, RZ), mov32i(2, 2), lop_and(2, 1, 2), isetp_p1,
+            bra(9, 5, 8), iadd_c(6, 1, 3, 0), bra(PT, 7, 9), iadd_c(6, 1, 3, 4),
+            pred(mov_c(4, 2, abi.C2_SEPTEX + abi.C2_ROW * 3), 8),
+            mov_c(5, 2, abi.C2_SAMP + abi.C2_ROW * 2),
+            pred(lop_or(4, 4, 5), 8),
+            mov_r(6, 4, 8),
+            pred(tld_b(10, 6), 8),
+            sts(10, 0), EXIT,
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            res, _, binds = self.translate(Path(d), blob=code(*ops))
+            self.assertFalse(any('Failed to find handle source' in n for n in res['notes']), res['notes'])
+            self.assertFalse(any('Bindless handle' in n for n in res['notes']), res['notes'])
+            self.assertFalse(any(t['cbuf_slot'] == 0 and t['handle'] == 0x40000000 for t in res['textures']), res)
+            tbufs = [b for b in binds if b['kind'] == abi.KIND_TBUF]
+            self.assertEqual([b['reg'] for b in tbufs], [131], binds)
+
+    def test_nested_phi_with_non_handle_falls_back_to_table_handle(self):
+        # A 2-level nested phi merging non-handle arithmetic with a c[2] handle under a different predicate (so FindLastOperation cannot match it)
+        # must NOT be accepted by IsBindlessHandleAllowed; TryTableHandle resolves it statically instead of emitting an unproven cb0_40000000 array.
+        def pred(ins, p): return (ins & ~(0xf << 16)) | p << 16
+        def mov_r(rd, rb, p=PT): return 0x5c98 << 48 | 0xf << 39 | rb << 20 | p << 16 | rd
+        def pc(i): return (i // 3) * 32 + 8 + (i % 3) * 8
+        def bra(p, src_i, dst_i):
+            delta = (pc(dst_i) - (pc(src_i) + 8)) & 0xffffff
+            return 0xe240 << 48 | delta << 20 | p << 16 | 0xf
+
+        isetp_p1 = isetp_ne(2, RZ) | (1 << 3)
+        ops = [
+            s2r_tid(1), isetp_ne(1, RZ), mov32i(2, 2), lop_and(2, 1, 2), isetp_p1,
+            bra(9, 5, 8), iadd_c(6, 1, 3, 0), bra(PT, 7, 9), iadd_c(6, 1, 3, 4),
+            pred(mov_c(4, 2, abi.C2_SEPTEX + abi.C2_ROW * 3), 8),
+            mov_c(5, 2, abi.C2_SAMP + abi.C2_ROW * 2),
+            pred(lop_or(4, 4, 5), 8),
+            mov_r(6, 4, 8),
+            pred(tld_b(10, 6), 9),   # different predicate @!P1: FindLastOperation cannot match @!P0
+            sts(10, 0), EXIT,
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            res, _, binds = self.translate(Path(d), blob=code(*ops))
+            self.assertFalse(any('Failed to find handle source' in n for n in res['notes']), res['notes'])
+            self.assertTrue(any('Bindless handle taken from the one constant buffer handle' in n for n in res['notes']), res['notes'])
+            self.assertFalse(any(t['cbuf_slot'] == 0 and t['handle'] == 0x40000000 for t in res['textures']), res)
+            tbufs = [b for b in binds if b['kind'] == abi.KIND_TBUF]
+            self.assertEqual([b['reg'] for b in tbufs], [131], binds)
+
     @unittest.skipUnless(os.environ.get('DMSH_TEST_GPU') == '1' and shutil.which('xcrun'), 'set DMSH_TEST_GPU=1 on a Mac with Xcode')
     def test_translated_fetch_on_gpu(self):
         with tempfile.TemporaryDirectory() as d:

@@ -369,6 +369,40 @@ static void forty(void) {   // 40 fps automatically selects the 120 Hz link (3 t
     CHECK("explicit DM_PRESENT_LINK=1 keeps the 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60);
     g_present_link_env = 0; test_game_fps = 60; g_link_drain_on = -1; test_screen_hz = 0; link_sync(); g_link = nil; g_link_started = 0;
 }
+static void game_vrr(void) {   // Switch 2 VRR rate (mtl_set_vrr_fps): promotes the 120 Hz link in a window on a >= 120 Hz screen without touching g_dm_present_link or front_screen_match
+    reset(); test_fullscreen = 0; test_variable_refresh = 1; test_screen_hz = 120; test_game_fps = 60; mtl_set_vrr_fps(0); test_match_fps = 0; g_present_link_env = 0;
+    SilentDisplayLink *link = [SilentDisplayLink new]; g_link = link; g_link_started = 1;
+    link_sync();
+    CHECK("windowed before VRR rate: 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60 && mtl_link_rate() == 60);
+    mtl_set_vrr_fps(50); link_sync();
+    CHECK("windowed with VRR 50 on 120 Hz screen: 120 Hz link", g_link_mode == 2 && link.preferredFrameRateRange.preferred == 120 && mtl_link_rate() == 120);
+    CHECK("windowed VRR leaves g_dm_present_link untouched", g_dm_present_link == 1);
+    CHECK("windowed VRR asks screen matcher for 60 Hz (no 120 Hz mode switch)", test_match_fps == 60);
+    test_screen_hz = 60; link_sync();
+    CHECK("VRR on a 60 Hz screen keeps the 60 Hz link", g_link_mode == 1 && mtl_link_rate() == 60);
+    test_screen_hz = 120; g_present_link_env = 1; link_sync();
+    CHECK("explicit DM_PRESENT_LINK=1 keeps the 60 Hz link during VRR", g_link_mode == 1 && mtl_link_rate() == 60);
+    g_present_link_env = 0; link_sync();
+    CHECK("unset DM_PRESENT_LINK restores 120 Hz link for VRR", g_link_mode == 2 && mtl_link_rate() == 120);
+    // Fullscreen on 120 Hz ProMotion: 60 -> 50 VRR -> 30 -> 60 keeps 120 Hz link and VRR with zero screen mode switches
+    test_fullscreen = 1;
+    int switches = 0, ok = 1;
+    static const struct { int gfps, vrr; } seq[] = { {60, 0}, {60, 52}, {60, 40}, {30, 0}, {60, 48}, {60, 0} };
+    for (size_t i = 0; i < sizeof seq / sizeof *seq; i++) {
+        test_game_fps = seq[i].gfps; mtl_set_vrr_fps(seq[i].vrr);
+        link_sync();
+        int pick_hz = test_match_fps > 0 && 60 % test_match_fps == 0 ? 60 : 0;
+        if (test_match_fps > 0 && pick_hz > 0 && !front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, test_variable_refresh, test_match_fps, pick_hz, mtl_link_vrr_120_hz(test_screen_hz))) {
+            switches++; test_variable_refresh = 0; test_screen_hz = pick_hz;
+        }
+        link_sync();
+        if (!test_variable_refresh || g_link_mode != 2) ok = 0;
+    }
+    CHECK("fullscreen 120 Hz ProMotion keeps VRR and 120 Hz link across 60/VRR/30 transitions with zero mode switches", ok && switches == 0);
+    test_fullscreen = 0; mtl_set_vrr_fps(0); link_sync();
+    CHECK("clearing VRR in a window returns to 60 Hz link", g_link_mode == 1 && link.preferredFrameRateRange.preferred == 60 && mtl_link_rate() == 60);
+    test_screen_hz = 0; test_variable_refresh = 0; link_sync(); g_link = nil; g_link_started = 0;
+}
 static void settling(void) {
     reset(); g_link = nil; g_link_started = 0; g_link_owns_layer = 0; g_dm_present_link = 0; link_sync();
     NSObject *dummy_layer = [NSObject new]; test_layer = (__bridge void *)dummy_layer; test_settling = 1; g_dm_present_link = 1;
@@ -514,7 +548,7 @@ static void metal_lifecycle(void) {
 int main(int argc, char **argv) { @autoreleasepool {
     alarm(10); setbuf(stdout, NULL);
     if (argc > 2 || (argc == 2 && strcmp(argv[1], "--metal"))) return 2;
-    thresholds(); backoff(); settings(); startup_rescue(); lifecycle(); covered(); latency(); thirty(); vrr120(); vrr_agree(); forty(); settling(); probation();
+    thresholds(); backoff(); settings(); startup_rescue(); lifecycle(); covered(); latency(); thirty(); vrr120(); vrr_agree(); forty(); game_vrr(); settling(); probation();
     if (argc == 2) metal_lifecycle();
     printf("present rescue: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

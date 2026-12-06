@@ -19,6 +19,8 @@ def allowed(): return os.environ.get(ALLOW) == '1'
 
 def metal_version(sdk):   # as tool_lock.tools_now records it: the first line of metal --version, 'missing' without one
     r = subprocess.run(['xcrun', '-sdk', sdk, 'metal', '--version'], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout:
+        r = subprocess.run(['xcrun', '--kill-cache', '-sdk', sdk, 'metal', '--version'], capture_output=True, text=True)
     return (r.stdout.splitlines() or ['missing'])[0]
 
 def selected_xcode():   # ' (selected: Xcode 27.3 in /Applications/Xcode.app/Contents/Developer)', '' when it cannot be read; both tools follow DEVELOPER_DIR as xcrun does

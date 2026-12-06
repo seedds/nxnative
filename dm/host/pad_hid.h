@@ -18,6 +18,7 @@
 #include <string.h>
 #include <strings.h>
 #include "dm_input.h"
+#include "stick_deadzone.h"
 
 #define PAD_HID_DEFAULT_VENDOR 0x2DC8   // 8BitDo, whose numbering the default map is (another vendor's pad gets a log line saying so, pad_hid_mac.h)
 enum { PH_X, PH_Y, PH_Z, PH_RX, PH_RY, PH_RZ, PH_BRAKE, PH_ACCEL, PH_AXES };
@@ -124,14 +125,15 @@ static float pad_hid_raw_axis(pad_hid *h, int a, float v) {
     return d / h->reach[a][side];
 }
 static int pad_hid_hat(long v, long min, long max) { return v >= min && v <= max && v - min < 8 ? (int)(v - min) : -1; }   // past the 8 directions: centered
-// One stick: a round dead zone against drift (PAD_HID_DEAD of full deflection), and past it the deflection scaled back to start at 0, so the stick neither jumps to the dead zone's
-// edge nor loses a small x while y is deflected. Each axis is clamped after the scale: a square-gated stick still reaches full x and y in its corners.
+// One stick: a round dead zone against drift (PAD_HID_DEAD of full deflection by default, or DM_STICK_DEADZONE_L / _R when set),
+// and past it the deflection scaled back to start at 0, so the stick neither jumps to the dead zone's edge nor loses a small x while y is deflected.
+// Each axis is clamped after the scale: a square-gated stick still reaches full x and y in its corners.
 #define PAD_HID_DEAD 0.12f
+static void pad_hid_stick_dz(float x, float y, float dead, int32_t *ox, int32_t *oy) {
+    stick_deadzone_stick_f(x, y, dead, ox, oy);
+}
 static void pad_hid_stick(float x, float y, int32_t *ox, int32_t *oy) {
-    float r = sqrtf(x * x + y * y);
-    if (r <= PAD_HID_DEAD) { *ox = *oy = 0; return; }
-    float k = (r - PAD_HID_DEAD) / (1 - PAD_HID_DEAD) / r; x *= k; y *= k;
-    *ox = (int32_t)((x < -1 ? -1 : x > 1 ? 1 : x) * DM_STICK_MAX); *oy = (int32_t)((y < -1 ? -1 : y > 1 ? 1 : y) * DM_STICK_MAX);
+    pad_hid_stick_dz(x, y, PAD_HID_DEAD, ox, oy);
 }
 
 static uint64_t pad_hid_map_buttons(const pad_hid *h, uint32_t buttons) {
@@ -159,6 +161,6 @@ static uint64_t pad_hid_buttons(const pad_hid *h) {
 }
 static void pad_hid_sticks(const pad_hid *h, int32_t s[4]) {   // lx, ly, rx, ry; HID's Y grows downward, the Switch's upward
     int z = h->has[PH_Z];
-    pad_hid_stick(h->axis[PH_X], -h->axis[PH_Y], &s[0], &s[1]);
-    pad_hid_stick(h->axis[z ? PH_Z : PH_RX], -h->axis[z ? PH_RZ : PH_RY], &s[2], &s[3]);
+    pad_hid_stick_dz(h->axis[PH_X], -h->axis[PH_Y], stick_deadzone_for(0, PAD_HID_DEAD), &s[0], &s[1]);
+    pad_hid_stick_dz(h->axis[z ? PH_Z : PH_RX], -h->axis[z ? PH_RZ : PH_RY], stick_deadzone_for(1, PAD_HID_DEAD), &s[2], &s[3]);
 }

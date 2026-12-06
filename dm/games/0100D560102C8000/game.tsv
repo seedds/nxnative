@@ -1,0 +1,40 @@
+# BioShock Infinite: The Complete Edition (Switch, update 1.0.2 = v65536).
+# Format: dm/games/README.md. See README.md beside this file for bring-up.
+
+# ---- Identity ----
+title_id	0100D560102C8000
+program_id	0100D560102C8000
+
+# ---- App ----
+name	BioShock Infinite: The Complete Edition
+ipa	BioShockInfiniteTheCompleteEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.2	main=48681f1d90704f6c802cb5a0afc25a34	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	XGame/Content/Audio/Packed/NX/Packs/CombinedStreaming_SFX.pck
+zip_store	.bik:.pck:.tfc:.upk:.xml:.xxx:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The survey reserves a heap region for the game's own allocator.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game selects near-zero depth at boot. Use the matching vertex entry points when prebuilding pipelines.
+depth_mode	zero
+# The game uses its own clock. The shared display cap presents once per refresh at 60 fps.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/DLC/=dlc /XGame/=xgame
+shader_note	BioShock Infinite: The Complete Edition shaders

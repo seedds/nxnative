@@ -258,6 +258,55 @@ class Entries(Base):
         again = shader_cache.Store(self.path); self.addCleanup(again.close)
         self.assertEqual(again.get('x'), b'1')
 
+    def test_network_fs_uses_delete_journal_normal_sync_and_single_connection(self):
+        # Network file systems (SMB, NFS, ...) avoid WAL's -shm mmap and synchronous=OFF, and stay single-connection across threads.
+        wal_path = self.root / 'net.db'
+        s0 = shader_cache.Store(wal_path); s0.put('k', b'v'); s0.close()
+        for fs in ('smbfs', 'nfs', 'afpfs', 'webdav'):
+            with self.subTest(fs=fs), mock.patch.object(shader_cache.vol_space, 'fs_type', return_value=fs):
+                s = shader_cache.Store(wal_path, self.said.append)
+                try:
+                    self.assertTrue(s.network); self.assertFalse(s.wal)
+                    self.assertEqual(s.db.execute('PRAGMA journal_mode').fetchone()[0].lower(), 'delete')
+                    self.assertEqual(s.db.execute('PRAGMA synchronous').fetchone()[0], 1)   # NORMAL
+                    self.assertEqual(s.get('k'), b'v')
+                    s.put('k2', b'v2')
+                    with cf.ThreadPoolExecutor(2) as pool:
+                        self.assertEqual(list(pool.map(s.get, ('k', 'k2'))), [b'v', b'v2'])
+                    self.assertEqual(s.readers, {})
+                finally: s.close()
+
+    def test_damage_increments_resets_across_batch_and_remote(self):
+        self.assertEqual(self.store.resets, 0)
+        with self.store.batch():
+            self.store.put('before', b'1')
+            self.store._damage(sqlite3.DatabaseError('database disk image is malformed'))
+        self.assertEqual(self.store.resets, 1)
+        self.assertIsNone(self.store.get('before'))
+        # A malformed error raised during commit() inside batch() is also caught and increments resets.
+        class BadCommit(sqlite3.Connection):
+            def commit(self): raise sqlite3.DatabaseError('database disk image is malformed')
+        connect = sqlite3.connect
+        bad_path = self.root / 'bad-commit.db'
+        with mock.patch.object(shader_cache.sqlite3, 'connect', lambda *a, **k: connect(*a, factory=BadCommit, **k)):
+            bad = shader_cache.Store(bad_path, self.said.append)
+        try:
+            with bad.batch(): bad.put('during_commit', b'2')
+            self.assertEqual(bad.resets, 1)
+        finally: bad.close()
+        # Served/Remote propagates resets to workers.
+        here, there = shader_cache.multiprocessing.Pipe()
+        served = shader_cache.Served(self.store, 0)
+        worker_thread = threading.Thread(target=served._serve, args=(here,), daemon=True); worker_thread.start()
+        try:
+            remote = shader_cache.Remote(there, self.store.v2, self.store.resets)
+            self.assertEqual(remote.resets, 1)
+            with self.store.lock: self.store._damage(sqlite3.DatabaseError('database disk image is malformed'))
+            self.assertIsNone(remote.get('missing'))
+            self.assertEqual(remote.resets, 2)
+        finally:
+            there.close(); worker_thread.join(5); here.close()
+
 
 class ReadOnly(Base):
     def overlay(self, source=None):

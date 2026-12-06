@@ -3,6 +3,7 @@ so data entries can shift the next shader by 8. No game files needed: synthetic 
 import os
 import struct
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -55,6 +56,30 @@ class Ndve(unittest.TestCase):
 
     def test_short_file(self):
         self.assertEqual(ss.ndve_shaders(b'NDVE', '/x'), [])
+
+    def test_bare_networks_in_sarc(self):
+        # Tears of the Kingdom Switch 2 Edition: roulibr's networks without the NDVE wrapper, as roulibr_nvn.dat beside an NDSR pack in a SARC. Its table: count, 1, the table's
+        # length, a word, then per shader the control section's offset from the table, its length, the code area's length and 0
+        a, b = ctl(0x100), ctl(0x80, own=0x770)
+        c1 = 0x30; c2 = c1 + len(a) + 0x100
+        net = struct.pack('<4I', 2, 1, 0x30, 0) + struct.pack('<4I', c1, len(a), 0x100, 0) + struct.pack('<4I', c2, len(b), 0x80, 0)
+        net += a + b'net1'.ljust(0x100, b'\0') + b + b'net2'.ljust(0x80, b'\0')
+        self.assertTrue(ss.roulibr_table(net))
+        bad = bytearray(net); struct.pack_into('<I', bad, 0x14, 0xe4)   # the first entry's control length disagrees with its section
+        self.assertFalse(ss.roulibr_table(bytes(bad)))
+        found = []
+        ss.scan_blob(net, '/x', found)
+        self.assertEqual([code[:4] for _, _, _, code in found], [b'net1', b'net2'])
+        sys.path.insert(0, str(REPO / 'dm/tools/fuzz'))
+        import fuzz_shader_split as fz
+        arc = fz.sarc([(b'roulibr_nvn.dat', net), (b'rouleau.ndsr', ndsr())])
+        with tempfile.TemporaryDirectory() as t:   # the per-file prefilter passes a loose bare table as well as a SARC whose members hold control sections no other test names
+            loose = Path(t, 'roulibr_nvn.dat'); loose.write_bytes(net)
+            _, loose_keys, _, _ = ss.scan_file((str(loose), 'Lib/Rouleau/roulibr_nvn.dat'))
+            p = Path(t, 'rouleau_resource.sarc'); p.write_bytes(arc)
+            rel, keys, _, _ = ss.scan_file((str(p), 'Lib/Rouleau/rouleau_resource.sarc'))
+        self.assertEqual(len(loose_keys), 2)
+        self.assertEqual(len(keys), 4)
 
     def test_ndsr_terminator(self):   # the walk ends at a zero entry pair
         d = bytearray(ndsr()); struct.pack_into('<4I', d, 0x14 + 8 * 2, 0, 0, 0, 0)

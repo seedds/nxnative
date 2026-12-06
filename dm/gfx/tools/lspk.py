@@ -8,7 +8,7 @@ Only member ranges requested by the caller are read; sound/video packs need no s
 """
 import struct
 import zlib
-import lz4.block
+from decomp import lz4_block
 from romfs import open, os
 
 MAGIC = b'LSPK'
@@ -31,8 +31,7 @@ def _decode(data, size, method, what):
         except zlib.error as e: raise ValueError(f'{what}: damaged zlib stream: {e}') from e
         if not dec.eof or dec.unused_data or dec.unconsumed_tail: raise ValueError(f'{what}: incomplete or oversized zlib stream')
     elif method == 2:
-        try: out = lz4.block.decompress(data, uncompressed_size=size)
-        except lz4.block.LZ4BlockError as e: raise ValueError(f'{what}: damaged LZ4 block: {e}') from e
+        out = lz4_block(data, size, check_size=False, where=what)
     else: raise ValueError(f'{what}: unsupported compression {method}')
     if len(out) != size: raise ValueError(f'{what}: decoded size {len(out)} differs from {size}')
     return out

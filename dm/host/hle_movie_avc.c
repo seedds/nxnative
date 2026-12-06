@@ -23,6 +23,7 @@ typedef struct { int used, frame_num, lt_idx; uint64_t ref_id; } avc_ref;   // u
 struct mavc {
     uint8_t sps[512], pps[512]; int nsps, npps, dirty;
     CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs;
+    CVPixelBufferRef locked;
     struct { CVPixelBufferRef pb; int64_t pts; avc_frame order; int ready; } q[QMAX]; int nq, depth;
     uint64_t sequence; int saw_picture;
     avc_sps sp; avc_pps pp;
@@ -43,7 +44,11 @@ static void close_session(mavc *a) {
     if (a->vs) { VTDecompressionSessionWaitForAsynchronousFrames(a->vs); VTDecompressionSessionInvalidate(a->vs); CFRelease(a->vs); a->vs = NULL; }
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
 }
+static void avc_unlock_picture(mavc *a) {
+    if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
+}
 void mavc_drop(mavc *a) {
+    avc_unlock_picture(a);
     for (int i = 0; i < a->nq; i++) CVPixelBufferRelease(a->q[i].pb);
     a->nq = 0; a->sequence = 0; a->saw_picture = 0; a->ordered = 0; a->dpb_tracked = 0; a->next_ref = 0; a->max_lt_idx = -1;
     memset(a->dpb, 0, sizeof a->dpb); movie_vt_clear(&a->history);
@@ -500,6 +505,7 @@ static void avc_picture_sequence(mavc *a, int idr) {
     a->saw_picture = 1;
 }
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
+    avc_unlock_picture(a);
     au_ctx c = {a, 0};
     if (n > 0 && !each_nal(p, (size_t)n, au_add, &c)) { if (!a->red++) LOG("[RED] movie: AVC packet without an Annex B start code (%d bytes), not decoded", n); return -1; }
     if (!c.len) return 0;
@@ -541,10 +547,37 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
         for (; x < cw; x++) { o[4 * x] = s[4 * x + 2]; o[4 * x + 1] = s[4 * x + 1]; o[4 * x + 2] = s[4 * x]; o[4 * x + 3] = 255; }
     }
 }
-int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
-    if (!a->nq || (!flush && !mavc_ready(a))) return 0;
+static CVPixelBufferRef avc_pop(mavc *a, int flush, int64_t *pts_us) {
+    if (!a->nq || (!flush && !mavc_ready(a))) return NULL;
     CVPixelBufferRef pb = a->q[0].pb; if (pts_us) *pts_us = a->q[0].pts;
     memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    return pb;
+}
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out) {
+    avc_unlock_picture(a);
+    if (a->rgba) return 0;
+    int64_t pts = 0;
+    CVPixelBufferRef pb = avc_pop(a, flush, &pts);
+    if (!pb) return 0;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) { CVPixelBufferRelease(pb); return 0; }
+    a->locked = pb;
+    int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
+    CFTypeRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    int matrix = (m && CFGetTypeID(m) == CFStringGetTypeID())
+        ? (CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1)
+        : (mavc_bt709(a, ph) ? 2 : 1);
+    if (m) CFRelease(m);
+    *out = (mavc_picture){
+        CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+        CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+        pw, ph, matrix, pts,
+    };
+    return 1;
+}
+int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
+    avc_unlock_picture(a);
+    CVPixelBufferRef pb = avc_pop(a, flush, pts_us);
+    if (!pb) return 0;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     if (a->rgba) { take_rgba(pb, dst, w, h); CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(pb); return 1; }
     int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);

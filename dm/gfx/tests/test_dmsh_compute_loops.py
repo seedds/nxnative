@@ -85,6 +85,9 @@ class ComputeLoops(unittest.TestCase):
         self.assertIn('wait_flag(q, dm_loop)', out)
         self.assertIn('wrapper(a.buf, dm_loop)', out)
         self.assertEqual(out.count('uint dm_lg = 0u;'), 1)
+        self.assertIn('static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)', out)
+        self.assertIn('return atomic_load_explicit(abort, memory_order_relaxed);', out)
+        self.assertIn(f'(n & {rewrite.LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u', out)
 
     def test_all_loop_forms_and_nested_calls_in_conditions(self):
         src = SPIN.replace('uint i = wrapper(a.buf);', '''uint i = 0u;

@@ -665,17 +665,35 @@ static void fill_joy(NpadState *s, npad_ref r) {
     s->buttons = (b & 0x0f00ffffull) | stick_dirs(a);
     s->attributes = ATTR_CONNECTED | (left ? ATTR_LEFT_CONN : 0) | (right ? ATTR_RIGHT_CONN : 0);
 }
-// The other half's buttons take the same positions on the selected side. Use the more deflected stick as that side's stick.
+// Fold a whole controller's buttons and sticks onto one Joy-Con. In horizontal hold, also convert the sideways diamond and L/R shoulders back to upright Joy-Con buttons and SL/SR (inverse of pad_jc1.h jc1_sideways_buttons), matching the axis rotation below.
 static uint64_t single_joy_fold(uint32_t style, uint64_t buttons, int32_t a[4]) {
-    static const uint32_t pairs[][2] = {
-        {DM_BTN_RIGHT, DM_BTN_A}, {DM_BTN_DOWN, DM_BTN_B}, {DM_BTN_UP, DM_BTN_X}, {DM_BTN_LEFT, DM_BTN_Y},
-        {DM_BTN_LS, DM_BTN_RS}, {DM_BTN_L, DM_BTN_R}, {DM_BTN_ZL, DM_BTN_ZR}, {DM_BTN_MINUS, DM_BTN_PLUS},
-        {DM_BTN_LSL, DM_BTN_RSL}, {DM_BTN_LSR, DM_BTN_RSR},
-    };
     int side = style == STYLE_JOYRIGHT;
+    int horiz = atomic_load_explicit(&g_hold_type, memory_order_relaxed) == JOY_HOLD_HORIZONTAL;
     uint64_t folded = 0;
-    for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
-        if (buttons & (pairs[i][0] | pairs[i][1])) folded |= pairs[i][side];
+    if (horiz) {
+        static const struct { uint32_t src, out[2]; } hmap[] = {
+            {DM_BTN_A | DM_BTN_RIGHT, {DM_BTN_DOWN, DM_BTN_X}},
+            {DM_BTN_B | DM_BTN_DOWN,  {DM_BTN_LEFT, DM_BTN_A}},
+            {DM_BTN_X | DM_BTN_UP,    {DM_BTN_RIGHT, DM_BTN_Y}},
+            {DM_BTN_Y | DM_BTN_LEFT,  {DM_BTN_UP, DM_BTN_B}},
+            {DM_BTN_LS | DM_BTN_RS,   {DM_BTN_LS, DM_BTN_RS}},
+            {DM_BTN_L | DM_BTN_LSL | DM_BTN_RSL, {DM_BTN_LSL, DM_BTN_RSL}},
+            {DM_BTN_R | DM_BTN_LSR | DM_BTN_RSR, {DM_BTN_LSR, DM_BTN_RSR}},
+            {DM_BTN_ZL | DM_BTN_ZR,   {DM_BTN_ZL, DM_BTN_ZR}},
+            {DM_BTN_MINUS | DM_BTN_PLUS, {DM_BTN_MINUS, DM_BTN_PLUS}},
+        };
+        for (size_t i = 0; i < sizeof hmap / sizeof hmap[0]; i++) {
+            if (buttons & hmap[i].src) folded |= hmap[i].out[side];
+        }
+    } else {
+        static const uint32_t pairs[][2] = {
+            {DM_BTN_RIGHT, DM_BTN_A}, {DM_BTN_DOWN, DM_BTN_B}, {DM_BTN_UP, DM_BTN_X}, {DM_BTN_LEFT, DM_BTN_Y},
+            {DM_BTN_LS, DM_BTN_RS}, {DM_BTN_L, DM_BTN_R}, {DM_BTN_ZL, DM_BTN_ZR}, {DM_BTN_MINUS, DM_BTN_PLUS},
+            {DM_BTN_LSL, DM_BTN_RSL}, {DM_BTN_LSR, DM_BTN_RSR},
+        };
+        for (size_t i = 0; i < sizeof pairs / sizeof pairs[0]; i++) {
+            if (buttons & (pairs[i][0] | pairs[i][1])) folded |= pairs[i][side];
+        }
     }
     // ax() supplies signed 16-bit values. The sum of the squares can reach 2^31.
     int64_t left = (int64_t)a[0] * a[0] + (int64_t)a[1] * a[1];
@@ -683,7 +701,7 @@ static uint64_t single_joy_fold(uint32_t style, uint64_t buttons, int32_t a[4]) 
     int from = right > left ? 2 : 0;
     int32_t x = a[from], y = a[from + 1];
     // A physical Joy-Con reports upright axes even when held sideways. Convert the whole controller's axes back to that frame so the game's rotation restores the player's directions.
-    if (atomic_load_explicit(&g_hold_type, memory_order_relaxed) == JOY_HOLD_HORIZONTAL) {
+    if (horiz) {
         a[2 * side] = side ? -y : y;
         a[2 * side + 1] = side ? x : -x;
     } else {
@@ -1906,7 +1924,13 @@ int touch_fill_n(void *out, int max, uint64_t now_ns, int points);
 static pthread_mutex_t g_touch_mu = PTHREAD_MUTEX_INITIALIZER;   // guards the ring and the newest sample's time and mode; taken before hle_touch.c's g_tl
 static uint8_t g_touch_hist[TOUCH_HIST][0x290];   // TouchScreenState<16>: 0x10 + 0x28 * 16
 static int g_touch_kept, g_touch_newest, g_touch_points;   // samples kept (0-16), index of the newest, the points it was made with (1 handheld, 0 console)
-static uint64_t g_touch_at;   // now_ns() of the newest
+static uint64_t g_touch_at, g_touch_started;   // now_ns() of the newest sample and of the first initialization
+static void touch_push(uint64_t now, int points) {
+    int next = g_touch_kept ? (g_touch_newest + 1) % TOUCH_HIST : 0;
+    touch_fill_n(g_touch_hist[next], 16, now, points);
+    g_touch_newest = next; g_touch_at = now; g_touch_points = points;
+    if (g_touch_kept < TOUCH_HIST) g_touch_kept++;
+}
 // Copy the newest min(want, kept) samples, newest first, into a TouchScreenState<N> array and return how many; a sample is made first when the grid or the mode asks for one
 static int touch_read(void *s, int N, int want) {
     keys_sync();   // DM_KEYS frame steps due in this frame (their touches), before the read
@@ -1914,12 +1938,15 @@ static int touch_read(void *s, int N, int want) {
     pthread_mutex_lock(&g_touch_mu);
     uint64_t now = now_ns();   // under the lock: read before it, another thread's newer sample would make now - g_touch_at wrap
     int handheld = dm_opmode() == 0;
-    if (!g_touch_kept || now - g_touch_at >= TOUCH_GRID_NS || g_touch_points != handheld) {   // console mode: no touch points, as before
-        int next = g_touch_kept ? (g_touch_newest + 1) % TOUCH_HIST : 0;
-        touch_fill_n(g_touch_hist[next], 16, now, handheld);
-        g_touch_newest = next; g_touch_at = now; g_touch_points = handheld;
-        if (g_touch_kept < TOUCH_HIST) g_touch_kept++;
+    if (!g_touch_kept && g_touch_started) {
+        // Horizon starts sampling at initialization. Brotato reads all 16 slots after its splash screens;
+        // the history should already be full. Keep any latched finger edges for the newest sample.
+        uint64_t elapsed = (now - g_touch_started) / TOUCH_GRID_NS;
+        int older = elapsed < TOUCH_HIST ? (int)elapsed : TOUCH_HIST - 1;
+        for (int i = older; i > 0; i--) touch_push(now - TOUCH_GRID_NS * (uint64_t)i, 0);
+        touch_push(now, handheld);
     }
+    if (!g_touch_kept || now - g_touch_at >= TOUCH_GRID_NS || g_touch_points != handheld) touch_push(now, handheld);
     int cnt = want < g_touch_kept ? want : g_touch_kept;
     for (int i = 0; i < cnt; i++) {
         uint8_t *d = (uint8_t *)s + stride * (size_t)i;
@@ -1929,9 +1956,13 @@ static int touch_read(void *s, int N, int want) {
     pthread_mutex_unlock(&g_touch_mu);
     return cnt;
 }
-HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEv", "connect to the hid touch screen; the host takes touch points from the front end", void, h_hid_InitTouch, void) {}
+HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEv", "connect to the hid touch screen; the host takes touch points from the front end", void, h_hid_InitTouch, void) {
+    pthread_mutex_lock(&g_touch_mu);
+    if (!g_touch_started) g_touch_started = now_ns();
+    pthread_mutex_unlock(&g_touch_mu);
+}
 // SDK 18 overload with two ints (Super Mario Galaxy); the SDK's own one opens the hid service and aborts in sm::Initialize
-HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEii", "connect to the hid touch screen (SDK 18 two-argument version); the host takes touch points from the front end", void, h_hid_InitTouch2, int a, int b) { (void)a; (void)b; }
+HLE_FORCE("_ZN2nn3hid21InitializeTouchScreenEii", "connect to the hid touch screen (SDK 18 two-argument version); the host takes touch points from the front end", void, h_hid_InitTouch2, int a, int b) { (void)a; (void)b; h_hid_InitTouch(); }
 #define TOUCH(N) \
     HLE_FORCE("_ZN2nn3hid19GetTouchScreenStateILm" #N "EEEvPNS0_16TouchScreenStateIXT_EEE", "touch screen current state (touch points only in handheld mode)", void, h_hid_Touch1_##N, void *s) { touch_read(s, N, 1); } \
     HLE_FORCE("_ZN2nn3hid20GetTouchScreenStatesILm" #N "EEEiPNS0_16TouchScreenStateIXT_EEEi", "touch screen states: the newest min(n, 16) of a 16-sample history, newest first (touch points only in handheld mode)", int, h_hid_TouchN_##N, void *s, int n) { return n <= 0 ? 0 : touch_read(s, N, n > TOUCH_HIST ? TOUCH_HIST : n); }

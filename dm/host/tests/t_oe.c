@@ -6,7 +6,7 @@
 #include HLE_OE_SOURCE
 #include <signal.h>
 #include <sys/wait.h>
-void dm_thread_native_wait(int entering) { (void)entering; } // queue-only test, without the guest scheduler
+void *guest_sym(const char *name) { (void)name; return NULL; }   // queue-only test, without the guest scheduler
 uint64_t now_ns(void) { return 0; }
 void dm_audio_suspend(int on) { (void)on; }   // stubs for the bg item of DM_OE_SCRIPT (hle_audio.c / hle_os.c / hle_nvn.c)
 static int applet_suspended;
@@ -18,6 +18,7 @@ void dm_host_shutdown(const char *why) { (void)why; }
 // The notification event (hle_thread.c binds a kernel event): the unit test only tracks whether it is signalled
 static int ev_bound, ev_sig;
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; ev_bound = 1; }
+void hle_destroy_system_event(void *g) { (void)g; }
 void hle_signal_system_event(void *g) { (void)g; ev_sig = 1; }
 void hle_clear_system_event(void *g) { (void)g; ev_sig = 0; }
 static int hid_moves;   // hle_hid.c signals the npads' style events there; here only that a mode change reports to it

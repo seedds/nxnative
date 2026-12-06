@@ -304,6 +304,51 @@ int main(void) {
                   && !nvn_deswizzle(&f.t.d, 0, 0, f.mem, decoded, SIZE * 4) && !memcmp(linear, decoded, sizeof linear));
             teardown(&f);
         }
+
+        // Block-compressed render target (bcrt_attach): blocks cleared/rendered through an uncompressed same-block-size view into a CPU-visible BC4 array slice
+        // must be mirrored back to guest storage at the target's real slice after bcrt_flush, without overwriting other layers.
+        {
+            setup(&f, 7090, CACHED, NVN_FORMAT_RGTC1_UNORM, 0);
+            tex_t bc = texture_at(&f, 7091, 0x40000, SIZE, NVN_FORMAT_RGTC1_UNORM, 0);
+            bc.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; bc.d.depth = 2; nvn_tex_layout(&bc.d, &bc.L);
+            mtl_tex_init(&bc);
+            view_t bv = {.format = NVN_FORMAT_RGBA16UI, .set_format = 1, .min_layer = 1, .nlayers = 1, .set_layers = 1};
+            uint64_t before_store = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &bc; R.rt.cview[0] = bv; R.rt.has_cview[0] = 1;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake((double)0x1234, (double)0x5678, (double)0x9abc, (double)0xdef0);
+            CHECK("bcrt render pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            const uint8_t want_blk[8] = {0x34, 0x12, 0x78, 0x56, 0xbc, 0x9a, 0xf0, 0xde};
+            uint8_t l0[4 * 4 * 8], l1[4 * 4 * 8];
+            int ok_l0 = !nvn_deswizzle(&bc.d, 0, 0, bc.mem, l0, 4 * 8);
+            int ok_l1 = !nvn_deswizzle(&bc.d, 0, 1, bc.mem, l1, 4 * 8);
+            int zero_l0 = 1, match_l1 = 1;
+            for (size_t i = 0; i < sizeof l0; i++) zero_l0 &= l0[i] == 0;
+            for (size_t b = 0; b < 16; b++) match_l1 &= !memcmp(l1 + b * 8, want_blk, 8);
+            CHECK("bcrt writeback mirrors rendered BC4 blocks to the target's real slice and leaves layer 0 untouched",
+                  g_gsb_stores == before_store + 1 && ok_l0 && ok_l1 && zero_l0 && match_l1);
+            mtl_tex_release(&bc);
+
+            // A COMPRESSIBLE BC4 texture in a CPU-visible pool rendered via bcrt_attach is marked GPU-owned so nvn_ft_poll does not overwrite it from guest memory.
+            tex_t bcc = texture_at(&f, 7092, 0x80000, SIZE, NVN_FORMAT_RGTC1_UNORM, NVN_TEXTURE_FLAGS_COMPRESSIBLE);
+            mtl_tex_init(&bcc);
+            view_t bcv = {.format = NVN_FORMAT_RGBA16UI, .set_format = 1};
+            before_store = g_gsb_stores;
+            mtl_sub_begin();
+            state_reset(); memset(&R, 0, sizeof R);
+            R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &bcc; R.rt.cview[0] = bcv; R.rt.has_cview[0] = 1;
+            R.clear_c[0] = 1; R.cc[0] = MTLClearColorMake((double)0x1111, (double)0x2222, (double)0x3333, (double)0x4444);
+            CHECK("compressible bcrt render pass opens", rp_begin() != nil);
+            rp_end();
+            finish();
+            CHECK("compressible bcrt target is GPU-owned and resists CPU-rewrite upload",
+                  g_gsb_stores == before_store && mtl_tex_gpu_owned(bcc.serial) && mtl_tex_cpu_rewritten(&bcc) == MTL_REWRITE_GPU);
+            mtl_tex_release(&bcc);
+            teardown(&f);
+        }
     }
     printf("t_cpu_storage: %d checks, %d failed\n", checks, failed);
     return failed != 0;

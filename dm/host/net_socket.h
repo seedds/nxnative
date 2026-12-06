@@ -24,6 +24,12 @@ typedef struct {
     int (*wifi_ipconfig)(uint32_t *address, uint32_t *mask);
 } dm_lan_hooks_t;
 void dm_net_set_lan_hooks(const dm_lan_hooks_t *hooks);
+// Optional callback supplied by hle_ldn.c returning connected LDN room peer IPv4s (network byte order) for LAN broadcast fanout.
+typedef size_t (*dm_ldn_peers_fn)(uint32_t *out, size_t capacity);
+void dm_net_set_ldn_peers(dm_ldn_peers_fn fn);
+// On-link peer admission and discovered/manual LAN peer roster (network byte order), shared with hle_ldn.c in DM_NETWORK=lan.
+unsigned dm_net_lan_peer_interface(uint32_t network_order_addr);
+size_t dm_net_lan_peer_addresses(uint32_t *out, size_t capacity);
 
 // Each call sets the guest's last socket error (Horizon's Linux errno numbers) through dm_sk_set_errno on failure.
 int dm_net_socket(int family, int type, int protocol);
@@ -45,6 +51,10 @@ int dm_net_eventfd_write(int fd, uint64_t value);
 int dm_net_is_event(int fd);   // sets no errno
 // Readiness of network descriptors only: entries outside this transport's range are left untouched (revents 0)
 int dm_net_poll(void *fds, uint64_t count, int timeout_ms);
+// TLS (hle_ssl_apple.m): a duplicate of a network socket's native descriptor that the caller closes, and the slot's generation; -1 for a descriptor not open as a socket here.
+// dm_net_close_generation closes the guest's socket only while its slot still holds that same socket generation. Neither helper touches socket errno.
+int dm_net_dup_native(int fd, uint64_t *generation);
+int dm_net_close_generation(int fd, uint64_t generation);
 // nifm: the IPv4 address and mask of the default-route eligible interface (or first eligible if none matches). 0 on success; with DM_NETWORK off returns -1 without opening anything
 int dm_net_ipconfig(uint32_t *address, uint32_t *mask);
 // Name resolution in network mode (hle_net_resolve.c): DM_NETWORK=online enables cancellable IPv4 DNS via DNSServiceGetAddrInfo;

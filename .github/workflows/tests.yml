@@ -214,11 +214,7 @@ jobs:
           mkdir -p logs
           failed=0
           env -u DM_GAME python dm/gfx/tests/test_kpka.py || failed=1
-          for f in dm/tools/tests/test_*.py dm/ios/tests/test_*.py dm/gfx/tests/test_*.py; do
-            echo "::group::$f"
-            python -m unittest -v "$f" 2>&1 | tee "logs/$(basename "$f").log" || { echo "::error::$f failed"; failed=1; }
-            echo "::endgroup::"
-          done
+          python dm/tools/run_tool_tests.py --logs logs --gha dm/tools/tests/test_*.py dm/ios/tests/test_*.py dm/gfx/tests/test_*.py || failed=1
           exit $failed
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: failure()

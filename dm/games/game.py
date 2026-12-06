@@ -2,6 +2,7 @@
 # Game profiles: dm/games/<base game title ID>/game.tsv (key <TAB> values..., lines starting with # are comments) + the shader tables (and patches.py, the rewriter's patches of the game's builds) in the same folder. The shader tools, the host build, iOS packaging and the NSP script take each game's constants from here.
 # Usage: game.py list (list all profiles); game.py <id> <key> [<default>] (print that key's value, for shell; without a default a missing key is an error); game.py header <id> <out.h> (generate the host's game_profile.h);
 #   game.py modules <id> <folder of rewritten modules> (the modules to load from it: the build row of its main's build, else the profile's modules);
+#   game.py pso-gpus <id> (resolve iOS offline pipeline archive GPU architectures from DM_PSO_GPUS, DM_PSO_DEFAULT_GPU and the profile's pso_mtl4 / pso_gpu keys);
 #   game.py dir <id> (print the profile folder); game.py link <id> <link> (point a symlink at the profile folder: make cannot take paths with spaces)
 #   From Python: import game; g = game.load() (takes DM_GAME; there is no default game: unset is an error that lists the profiles); game.by_title(title ID); g.get / g.words / g.int / g.builds() / g.table(file name)
 # DM_GAMES_DIR (folders separated by ':') adds profile folders outside the repository, searched after dm/games: the NSP script writes a provisional profile for a game without one into
@@ -13,6 +14,46 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 GZIP_MAGIC = b'\x1f\x8b'
 MANIFEST_NAMES = ('pso_manifest.tsv.gz', 'pso_manifest.tsv')
+GPU_ARCH_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+')
+GPU_LIST_RE = re.compile(r'(applegpu_)?g[A-Za-z0-9]+(,(applegpu_)?g[A-Za-z0-9]+)*')
+
+
+def valid_gpu_list(value, *, allow_none=False):
+    """Whether value is a comma-separated list of Apple GPU architectures (e.g. g19p or applegpu_g18p,g19p), optionally 'none'."""
+    if allow_none and value == 'none': return True
+    return bool(GPU_LIST_RE.fullmatch(value))
+
+
+def ios_pso_gpus(g, explicit=None, default_gpu='', *, warn=None, explicit_name='--gpu / PSO_GPUS', default_name='--default-gpu / PSO_DEFAULT_GPU'):
+    """Resolve the iOS offline pipeline archive GPU list for profile g.
+
+    Precedence: explicit (--gpu / PSO_GPUS / DM_PSO_GPUS when set, including '' or 'none') >
+    pso_mtl4 != 'on' -> 'none' > default_gpu (--default-gpu / PSO_DEFAULT_GPU / DM_PSO_DEFAULT_GPU,
+    cannot be 'none') > profile pso_gpu (1-4 whitespace-separated GPU architectures) > 'g18p'.
+    """
+    dg = (default_gpu or '').strip()
+    if dg and not valid_gpu_list(dg):
+        raise ValueError(f'{default_name} takes GPU architectures such as g19p or g18p,g19p (not none): {dg}')
+    if explicit is not None:
+        ex = explicit.strip()
+        if ex and not valid_gpu_list(ex, allow_none=True):
+            raise ValueError(f'{explicit_name} takes GPU architectures such as g18p,g17p, or none: {ex}')
+        return ex
+    if g.get('pso_mtl4', 'off') != 'on':
+        return 'none'
+    if dg:
+        return dg
+    raw_pg = g.get('pso_gpu', '')
+    pg = raw_pg.split()
+    if not pg:
+        return 'g18p'
+    if 1 <= len(pg) <= 4 and all(GPU_ARCH_RE.fullmatch(w) for w in pg):
+        return ','.join(pg)
+    if warn:
+        who = getattr(g, 'dir', getattr(g, 'id', '<profile>'))
+        warn(f"profile {who}: pso_gpu '{raw_pg}' is not 1-4 whitespace-separated GPU architectures "
+             "(each one such as g18p or applegpu_g19p, with or without the applegpu_ prefix; there is no none: without the key the archive defaults follow pso_mtl4) - taking g18p")
+    return 'g18p'
 
 
 def gzip_bytes(data):
@@ -193,8 +234,8 @@ def header_one(g):
     p4 = g.get('pso_mtl4', 'off')   # render pipelines through MTL4Compiler on iOS by default, with the pipeline archive and hybrid pipelines (on by default on the Mac; DM_PSO_MTL4 overrides): on / off
     if p4 not in ('on', 'off'): sys.exit(f'{g.id}: pso_mtl4 must be on or off: {p4}')
     pg = g.words('pso_gpu', '')   # GPU architectures the app gets the pipeline archive made offline for (the NSP script's --gpu, build_ipa.sh): when pso_mtl4 is on the app gets these instead of the default g18p, the A19 / A19 Pro of the iPhone 17 family (e.g. 'applegpu_g19p' for a device of the family after it); unset → the default. Whitespace-separated tokens, with or without the applegpu_ prefix
-    if pg and (len(pg) > 4 or any(w == 'none' or not re.fullmatch(r'(applegpu_)?[A-Za-z0-9]+', w) for w in pg)):
-        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then an alphanumeric token; there is no none: omit the key for g18p with pso_mtl4 on, or no archive with pso_mtl4 off): {pg}")
+    if pg and (len(pg) > 4 or any(not GPU_ARCH_RE.fullmatch(w) for w in pg)):
+        sys.exit(f"{g.id}: pso_gpu takes 1-4 whitespace-separated GPU architectures such as 'g18p applegpu_g19p' (each an optional applegpu_ prefix then a GPU name like g18p; there is no none: omit the key for g18p with pso_mtl4 on, or no archive with pso_mtl4 off): {pg}")
     if g.get('enc_thread', ''): print(f'{g.id}: enc_thread is ignored: Metal encoding runs on its own thread for every game (DM_NVN_ENC_THREAD=0 turns it off)', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     cp = g.get('core_preempt', 'off')   # same-core preemption approximation (hle_thread.c): on / off
     if cp not in ('on', 'off'): sys.exit(f'{g.id}: core_preempt must be on or off: {cp}')
@@ -218,12 +259,20 @@ def header_one(g):
         sys.exit(f'{g.id}: tex_copy_staging takes a main build ID and an aligned return address offset: {stage_copy}')
     tdu = g.get('tex_dirty_upload', 'off')   # with tex_flush_upload: a registered texture the CPU writes after init without any flush is uploaded too (dirty pages, hle_nvn.c nvn_ft_written): on / off
     if tdu not in ('on', 'off') or (tdu == 'on' and tfu != 'on'): sys.exit(f'{g.id}: tex_dirty_upload must be on or off, and needs tex_flush_upload on: {tdu}')
-    tds = g.get('tex_dyn_slots', 'off')   # shaders whose texture handle the translator could not trace to one slot: slot indices in c2, the bound slots in the fallback arrays (nvn_mtl.m): on / off
-    if tds not in ('on', 'off'): sys.exit(f'{g.id}: tex_dyn_slots must be on or off: {tds}')
+    if g.get('tex_dyn_slots', ''): print(f'{g.id}: tex_dyn_slots is ignored: the translator proves dynamic c2 buffer-texture slot arrays per shader', file=sys.stderr)   # a profile written before the key went (a build folder's derived one)
     vcr = g.get('vconv_range', 'off')   # vertex attributes converted on the CPU only over the vertices each draw reads (nvn_mtl.m vc_draw_range): on / off
     if vcr not in ('on', 'off'): sys.exit(f'{g.id}: vconv_range must be on or off: {vcr}')
     mml = g.get('mem_map_limit', '')   # MapPhysicalMemory refused beyond the application pool, as on Horizon (hle_svc.c): on / off (unset: on for Switch 2, off for Switch 1)
     if mml not in ('', 'on', 'off'): sys.exit(f'{g.id}: mem_map_limit must be on or off: {mml}')
+    sp = g.words('snowdrop_pools', '')   # Snowdrop's large, 512 KB and 64 KB page ranges in MB when the alias region cannot hold 12 GB (hle_svc.c snowdrop_pools; under 4 GB in all)
+    if sp:
+        try:
+            sp_mb = tuple(int(x, 0) for x in sp)
+            if len(sp_mb) != 3 or min(sp_mb) <= 0 or sum(sp_mb) >= 4096: raise ValueError
+        except ValueError:
+            sys.exit(f'{g.id}: snowdrop_pools takes the large, 512 KB and 64 KB ranges in MB, under 4 GB in all: {" ".join(sp)}')
+    else:
+        sp_mb = (2048, 512, 1280)
     ups = upscaler_keys(g)   # the game's own upscaler shaders, which DM_UPSCALER=metalfx (the launcher's Game's upscaler) replaces with MetalFX's spatial scaler (nvn_mtl.m up_mfx_encode)
     dbr = g.get('draw_barriers', 'full')   # how draw passes are ordered (nvn_mtl.m barrier_game): full = each waits for all earlier GPU work, game = by the game's own barriers, so vertex work overlaps the previous pass's fragments
     if dbr not in ('full', 'game'): sys.exit(f'{g.id}: draw_barriers must be full or game: {dbr}')
@@ -264,6 +313,9 @@ def header_one(g):
          f'#define DM_GAME_LAUNCH_PARAM {q(g.get("launch_param", ""))}',   # what oe::TryPopLaunchParameter hands over once (hle_oe.c; a program another program of the application launches: Super Mario 3D All-Stars)
          f'#define DM_GAME_MEM_MAP_LIMIT {-1 if not mml else int(mml == "on")}',
          f'#define DM_GAME_STDALLOC_CAP {int(g.get("stdalloc_cap", "0"), 0):#x}ull',   # StandardAllocator's address space with virtual address memory (hle_svc.c); 0 = what the alias region has room for
+         f'#define DM_GAME_SNOWDROP_LARGE {sp_mb[0] << 20:#x}ull',   # Snowdrop three-pool compact layout in bytes when alias_room() < 12 GB (hle_svc.c snowdrop_pools)
+         f'#define DM_GAME_SNOWDROP_512K {sp_mb[1] << 20:#x}ull',
+         f'#define DM_GAME_SNOWDROP_64K {sp_mb[2] << 20:#x}ull',
          f'#define DM_GAME_SCREEN_ASPECT {("off", "on").index(g.get("screen_aspect", "off"))}',   # stubs that follow a screen taller than 16:9 (DM_SCREEN_ASPECT): off / on
          f'#define DM_GAME_DISPLAY_VERSIONS {vers}',
          f'#define DM_GAME_PRESENT_DISPLAY {int(pi == "display")}',
@@ -285,7 +337,6 @@ def header_one(g):
          f'#define DM_GAME_TEX_COPY_STAGING_PC {sc[2] if sc else 0}',
          f'#define DM_GAME_SHADER_KEY_SKIP_OFF {sko:#x}', f'#define DM_GAME_SHADER_KEY_SKIP_LEN {skl:#x}',
          f'#define DM_GAME_TEX_DIRTY_UPLOAD {int(tdu == "on")}',
-         f'#define DM_GAME_TEX_DYN_SLOTS {int(tds == "on")}',
          f'#define DM_GAME_DRAW_BARRIERS_GAME {int(dbr == "game")}',
          f'#define DM_GAME_UPSCALER_KEYS {q(",".join(ups))}', f'#define DM_GAME_UPSCALER_N {len(ups)}',
          f'#define DM_GAME_VCONV_RANGE {int(vcr == "on")}',
@@ -305,6 +356,13 @@ if __name__ == '__main__':
     elif len(a) == 3 and a[0] == 'modules':   # the modules to load from a folder of rewritten modules: its main build's row, else all the profile's (main.c profile_modules)
         g, bid = load(a[1]), re.search(r'^# BUILD_ID\s+(\w+)', (Path(a[2]) / 'main.fixups.tsv').read_text(errors='replace'), re.M)
         print(' '.join(g.build_modules().get(bid.group(1) if bid else '', g.words('modules'))))
+    elif len(a) == 2 and a[0] == 'pso-gpus':   # iOS offline pipeline archive GPU architectures (build_ipa.sh)
+        try:
+            print(ios_pso_gpus(load(a[1]), os.environ['DM_PSO_GPUS'] if 'DM_PSO_GPUS' in os.environ else None,
+                               os.environ.get('DM_PSO_DEFAULT_GPU', ''), warn=lambda m: print(m, file=sys.stderr),
+                               explicit_name='DM_PSO_GPUS', default_name='DM_PSO_DEFAULT_GPU'))
+        except ValueError as e:
+            sys.exit(str(e))
     elif len(a) == 2 and a[0] == 'dir':
         print(load(a[1]).dir)
     elif len(a) == 3 and a[0] == 'link':   # link → the profile folder (replaced when it points elsewhere)
@@ -315,4 +373,4 @@ if __name__ == '__main__':
     elif len(a) in (2, 3):
         print(load(a[0]).get(*a[1:]))
     else:
-        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py dir <id> | game.py link <id> <link>')
+        sys.exit(__doc__ or 'usage: game.py list | game.py <id> <key> [<default>] | game.py header <id> <out.h> | game.py modules <id> <rewritten modules> | game.py pso-gpus <id> | game.py dir <id> | game.py link <id> <link>')

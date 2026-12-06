@@ -2,7 +2,7 @@
 
 Update 1.1.0 (`v65536`), `main` build ID `c2932c4d1c84ed7def7ceb1042b78951`, SDK 6.4.0. Square Enix's PhyreEngine port with the PS2 game's VU0 code emulated (`PS2 VU0 Assembly emulation initilization completed!` at boot), NVN. Modules `main`, `subsdk0`, `sdk`.
 
-**Current:** plays on the Mac from the logos through the title, menus, field, dialogue with button icons, battles and cutscenes, at the game's 30 fps (p99 frame interval about 33 ms on an M3 Max). 6,454 shaders, all of them translated. Plays the same on an iPhone Duo.
+**Current:** plays on the Mac from the logos through the title, menus, field, dialogue with button icons, battles and cutscenes. The Mac build has a [60 fps mode](#frame-rate). All 6,454 shaders translate. The original 30 fps mode also played on an iPhone Duo.
 
 ## What it needs
 
@@ -12,6 +12,12 @@ Update 1.1.0 (`v65536`), `main` build ID `c2932c4d1c84ed7def7ceb1042b78951`, SDK
 | `.vbf` stored in the bundle | `game.tsv` `zip_store` | `FFXII_TZA.vbf` (12.6 GB) and `FFXII_TZA_PATCH.vbf` are read by offset |
 
 The other keys are the provisional profile's guesses, which held.
+
+## Frame rate
+
+- The Switch game asks NVN to show each frame for two 60 Hz ticks and uses two ticks per update on its own clock. Editing `FrameLimit=30` to `60` in `gamedata/nxgamesetting.ini` still gave 30 fps on 1.1.0. Using the host's display interval alone leaves the game advancing two ticks per update.
+- [The game patch](patches.py) changes that decision before the update loop publishes the tick count to the game clock and queues the same count for the render thread. It removes the default 30 fps conditions and retains the checks that request two ticks for particular scenes and movies. The rewriter checks the complete function and its direct callees, with one match on 1.0.0 and one on 1.1.0. A future build needs one of those implementations to match.
+- 2026-12-03, Apple M6 Mac mini, macOS 27.2.1, 1.1.0. On-screen rates went from 30.0 to 59.3 fps at the title and from 29.6 to 58.2 fps standing still at Basch's first tutorial dialogue. The median and p95 on-screen intervals went from 33.33 to 16.67 ms in both scenes. The opening movie kept its 30 fps cadence. In five seconds the game clock advanced 299 ticks during the story recap and 292 in the tutorial, where it used one tick per frame. Both A/B runs used `DM_PRESENT_LINK=0` because the windowed display link sometimes kept a 30 Hz cadence after the game asked for 60. Combat and iPhone testing of this mode are open.
 
 ## Files and shaders
 

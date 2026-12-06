@@ -4,7 +4,7 @@ The [game profile](game.tsv) registers the Switch base release 1.0.0 (`v0`). It 
 
 ## Offline startup
 
-The host declines to load `nro/EOSSDK-Switch-Shipping.nro`. The game mode looks up the `RedpointEOS` online subsystem and dereferences its null result at `main+0x9e44cc` to register a delegate. The unpatched game crashed there both in the memory probe and with the full shader library. The [1.0.0 rewriter stub](patches.py) checks the result before allocating the delegate and takes the original epilogue when the subsystem is absent. The registration path for a present subsystem is preserved. This works around the game's assumption that RedpointEOS is always available. The function has no unwind entry for the current matcher, so the stub is keyed to the reviewed main build. [Online SDK handling](../../../docs/reference/services.md#online-sdks-in-nros-are-never-loaded)
+The [1.0.0 rewriter stub](patches.py) checks the result before allocating the delegate and takes the original epilogue when the subsystem is absent. The registration path for a present subsystem is preserved (including when `nro/EOSSDK-Switch-Shipping.nro` is loaded). This worked around the game's assumption that RedpointEOS is always available when EOS NROs were refused; retiring the stub awaits retesting 1.0.0 with EOS loaded. The function has no unwind entry for the current matcher, so the stub is keyed to the reviewed main build. [Online SDK handling](../../../docs/reference/services.md#online-sdks-in-nros)
 
 ## Memory and shaders
 

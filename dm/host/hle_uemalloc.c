@@ -70,19 +70,38 @@ static void *alloc(size_t n, uint32_t a) {
     if (p) used((int64_t)malloc_size(p));
     return p;
 }
-// FMallocBinned3 leaves a freed small block untouched in a per-thread cache until it is reused, and games depend on it: TMap::Add(Key, *Found) grows the map, freeing the block Found
-// points into, and only then copies from it (SHIN MEGAMI TENSEI V: Vengeance's battle tasks). A malloc zone clears a freed block at once, so each thread keeps its FREED_RING most recently
-// freed small blocks intact (at most FREED_RING * FREED_MAX = 512 KiB per allocating thread), and really frees the displaced block. Other threads cannot evict a thread's just-freed block,
-// and thread exit, Trim and TLS-cache teardown drain the thread's ring. Larger blocks go back at once, as Binned3's OS-backed allocations do
-enum { FREED_RING = 16, FREED_MAX = 32 << 10 };
-typedef struct { void *slots[FREED_RING]; uint32_t next; } ue_freed_ring_t;
+// FMallocBinned3 leaves a freed small block untouched in a per-thread, per-size-class cache until it is reused, and games depend on it: TMap::Add(Key, *Found) grows the map, freeing the
+// block Found points into, and only then copies from it (SHIN MEGAMI TENSEI V: Vengeance's battle tasks), and XSAPI/Xal in Grounded reads a 16-byte XTaskQueue handle after closing it across
+// intervening allocations. A malloc zone clears a freed block at once, so each thread keeps power-of-two size-class rings up to FREED_MAX intact (8 KiB per class for 16..512 B, 16 slots
+// for 1..4 KiB, 8 slots for 8..32 KiB: at most 608 KiB of blocks per allocating thread), and really frees the displaced block. Neither other threads nor other size classes can evict a
+// thread's just-freed block, and thread exit, Trim and TLS-cache teardown drain every ring. Larger blocks go back at once, as Binned3's OS-backed allocations do
+enum { FREED_MAX = 32 << 10, FREED_CLASSES = 12, FREED_SLOTS = 1080 };
+static const struct { uint16_t off, mask; } k_freed_ring[FREED_CLASSES] = {
+    {    0, 511 },   // <= 16 B   (8 KiB)
+    {  512, 255 },   // <= 32 B   (8 KiB)
+    {  768, 127 },   // <= 64 B   (8 KiB)
+    {  896,  63 },   // <= 128 B  (8 KiB)
+    {  960,  31 },   // <= 256 B  (8 KiB)
+    {  992,  15 },   // <= 512 B  (8 KiB)
+    { 1008,  15 },   // <= 1 KiB  (16 KiB)
+    { 1024,  15 },   // <= 2 KiB  (32 KiB)
+    { 1040,  15 },   // <= 4 KiB  (64 KiB)
+    { 1056,   7 },   // <= 8 KiB  (64 KiB)
+    { 1064,   7 },   // <= 16 KiB (128 KiB)
+    { 1072,   7 },   // <= 32 KiB (256 KiB)
+};
+typedef struct { void *slots[FREED_SLOTS]; uint32_t next[FREED_CLASSES]; } ue_freed_ring_t;
+static unsigned freed_class(size_t n) {
+    if (n <= 16) return 0;
+    return (unsigned)(sizeof(unsigned) * 8 - 4 - (size_t)__builtin_clz((unsigned)(n - 1)));
+}
 static pthread_key_t g_freed_key;
 static pthread_once_t g_freed_once = PTHREAD_ONCE_INIT;
 static int g_freed_key_ready;
 static void freed_ring_destroy(void *arg) {
     ue_freed_ring_t *r = arg;
     if (g_zone) {
-        for (unsigned i = 0; i < FREED_RING; i++) if (r->slots[i]) malloc_zone_free(g_zone, r->slots[i]);
+        for (unsigned i = 0; i < FREED_SLOTS; i++) if (r->slots[i]) malloc_zone_free(g_zone, r->slots[i]);
     }
     free(r);
 }
@@ -110,7 +129,8 @@ static void release(void *p) {
     if (n <= FREED_MAX) {
         ue_freed_ring_t *r = freed_ring_get(true);
         if (r) {
-            uint32_t i = r->next++ & (FREED_RING - 1);
+            unsigned c = freed_class(n);
+            unsigned i = k_freed_ring[c].off + (r->next[c]++ & k_freed_ring[c].mask);
             void *old = r->slots[i];
             r->slots[i] = p;
             p = old;

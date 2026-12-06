@@ -41,8 +41,6 @@
 #include <mach/thread_policy.h>
 #include <assert.h>
 #include <stdatomic.h>
-#include <mach-o/getsect.h>
-#include <mach-o/ldsyms.h>
 
 // ---------- Slot table, thunks, unimplemented stubs ----------
 typedef struct { _Atomic uint64_t cnt; void *fn; } nvn_slot_t;
@@ -98,7 +96,7 @@ static void nvn_init_slots(void) {
     static int done; if (done) return; done = 1;
     g_log = getenv("DM_NVN_LOG") != NULL;
     unsigned long sz;
-    const nvn_impl *im = (const nvn_impl *)getsectiondata(&_mh_execute_header, "__DATA", "swnvn", &sz);
+    const nvn_impl *im = (const nvn_impl *)getsectiondata(DM_HOST_IMAGE, "__DATA", "swnvn", &sz);
     unsigned nim = im ? (unsigned)(sz / sizeof *im) : 0, hit = 0;
     for (unsigned i = 0; i < NVN_NFUNC; i++) nvn_slot[i].fn = (void *)nvn_unimpl_entry;
     for (unsigned k = 0; k < nim; k++) {
@@ -323,7 +321,7 @@ NVN(nvnMemoryPoolInitialize, NVNboolean, NVNmemoryPool *p, const NVNmemoryPoolBu
         }
     }
     if (!o->mem && (o->flags & 0x200)) { uint8_t *vr = vpool_reserve(o); if (vr) o->mem = vr; }   // a virtual pool's own address range until its first mapping decides (see MapVirtual)
-    else if (o->mem) { mtl_pool_add(o->mem, o->size); nvn_dirty_add_range(o->mem, o->size); }
+    else if (o->mem) { mtl_pool_add_flags(o->mem, o->size, o->flags); nvn_dirty_add_range(o->mem, o->size); }
     if (o->mem && !(o->flags & 0x200)) dm_device_share(share_mem, o->size, 1);   // the GPU maps the storage: the host refuses to unmap it until Finalize, as Horizon does (hle_svc.c)
     if (!o->mem && !(o->flags & 0x200)) LOG("[RED] MemoryPoolInitialize: non-virtual pool has no storage flags=%#x size=%#llx", o->flags, o->size);
     if (getenv("DM_NVN_VLOG")) { LOG("[nvn] MemoryPool %p mem=%p size=%#llx flags=%#x", (void *)p, (void *)o->mem, (unsigned long long)o->size, o->flags); void dm_backtrace(uint64_t fp); dm_backtrace((uint64_t)__builtin_frame_address(0)); }
@@ -378,15 +376,25 @@ typedef struct { dpool_range *ranges; size_t count, cap; int next, end; } dpool_
 static dpool_table g_tpb, g_spb;
 static pthread_mutex_t g_dpool_mu = PTHREAD_MUTEX_INITIALIZER;
 static NVNboolean dpool_init(dpool_t *pool, const pool_t *storage, ptrdiff_t off, int n, int tex) {
-    const int limit = (1 << 20) - 1;   // Keep the all-ones texture ID outside the host table.
-    if (n <= 0 || n > limit) return 0;
+    // Write an empty pool up front: guest storage is not zeroed, so any refusal path must not leave a stale host base behind
+    // (Pokémon FireRed ignored a refused pool and its first registration ID 256 became ID 0x684b6909, growing g_treg past 100 GB).
+    *pool = (dpool_t){storage, off, 0, tex ? 0 : ~0};
+    // Keep the all-ones texture ID (0xfffff) outside multi-pool ranges because bound_handle clamps overflow to 0xfffff.
+    // A single texture pool at base 0 cannot overflow 20 bits, so it accepts the full 2^20 entries that MAX_TEXTURE_POOL_SIZE (0x24) reports.
+    const int limit = (1 << 20) - 1, max_n = tex ? (1 << 20) : limit;
+    if (n <= 0 || n > max_n) {
+        LOG("[RED] %s pool of %d entries refused", tex ? "texture" : "sampler", n);
+        return 0;
+    }
     int size = (n + 255) & ~255;
     dpool_table *t = tex ? &g_tpb : &g_spb;
     pthread_mutex_lock(&g_dpool_mu);
     size_t i = 0;
-    while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size)) i++;
+    while (i < t->count && (t->ranges[i].used || t->ranges[i].size < size ||
+                            (t->ranges[i].base && n > limit - t->ranges[i].base))) i++;
     if (i == t->count) {
-        if (n > limit - t->next) {
+        const int max_host = (tex && !t->next) ? (1 << 20) : limit;
+        if (n > max_host - t->next) {
             pthread_mutex_unlock(&g_dpool_mu);
             LOG("[RED] %s descriptor table has no range for %d entries", tex ? "texture" : "sampler", n);
             return 0;
@@ -411,6 +419,17 @@ int nvn_dpool_base(const void *pool, int tex) {   // bound pools at replay, and 
     int base = pool ? ((const dpool_t *)pool)->base : 0;
     return tex ? (base >= 0 ? base : 0) : (base < 0 ? ~base : 0);
 }
+static int dpool_slot(const void *pool, int id, int tex) {
+    const dpool_t *p = (const dpool_t *)pool;
+    if (!p || !p->n || id < 0 || id >= p->n) {
+        static _Atomic int once[2];
+        if (!atomic_fetch_add(&once[tex != 0], 1))
+            LOG("[RED] %s ID %d registered into %s (pool size %d): dropped",
+                tex ? "texture" : "sampler", id, !p || !p->n ? "a refused pool" : "an out-of-range slot", p ? p->n : 0);
+        return -1;
+    }
+    return nvn_dpool_base(p, tex) + id;
+}
 static void dpool_finalize(dpool_t *pool, int tex) {
     if (!pool->n) return;
     int b = nvn_dpool_base(pool, tex);
@@ -430,20 +449,28 @@ NVN(nvnTexturePoolInitialize, NVNboolean, NVNtexturePool *tp, const NVNmemoryPoo
 }
 NVN(nvnTexturePoolFinalize, void, NVNtexturePool *tp) { dpool_finalize((dpool_t *)tp, 1); }
 NVN(nvnTexturePoolRegisterTexture, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_tex(nvn_dpool_base(tp, 1) + id, (const tex_t *)t, (const view_t *)v);
+    int slot = dpool_slot(tp, id, 1);
+    if (slot >= 0) mtl_reg_tex(slot, (const tex_t *)t, (const view_t *)v);
 }
 // Image descriptors live in the same pool index space as texture descriptors, and image handles are pool indices (nvnDeviceGetImageHandle; BindImages below), so an image
 // registers into the same table. Hyrule Warriors: Age of Calamity registers the images its compute shaders write in the first battle (earlier games registered only textures)
 NVN(nvnTexturePoolRegisterImage, void, const NVNtexturePool *tp, int id, const NVNtexture *t, const NVNtextureView *v) {
-    mtl_reg_image(nvn_dpool_base(tp, 1) + id, (const tex_t *)t, (const view_t *)v);
+    int slot = dpool_slot(tp, id, 1);
+    if (slot >= 0) mtl_reg_image(slot, (const tex_t *)t, (const view_t *)v);
 }
 NVN(nvnSamplerPoolInitialize, NVNboolean, NVNsamplerPool *sp, const NVNmemoryPool *p, ptrdiff_t off, int n) {
     return dpool_init((dpool_t *)sp, (const pool_t *)p, off, n, 0);
 }
 NVN(nvnSamplerPoolFinalize, void, NVNsamplerPool *sp) { dpool_finalize((dpool_t *)sp, 0); }
-NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) { mtl_reg_samp(nvn_dpool_base(sp, 0) + id, &((const samp_t *)s)->p); }
+NVN(nvnSamplerPoolRegisterSampler, void, const NVNsamplerPool *sp, int id, const NVNsampler *s) {
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_t *)s)->p);
+}
 // straight from a builder, without a sampler object (FINAL FANTASY TACTICS - The Ivalice Chronicles registers its samplers this way)
-NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) { mtl_reg_samp(nvn_dpool_base(sp, 0) + id, &((const samp_builder_t *)b)->p); }
+NVN(nvnSamplerPoolRegisterSamplerBuilder, void, const NVNsamplerPool *sp, int id, const NVNsamplerBuilder *b) {
+    int slot = dpool_slot(sp, id, 0);
+    if (slot >= 0) mtl_reg_samp(slot, &((const samp_builder_t *)b)->p);
+}
 // Unreal Engine reads a descriptor pool's size back at device setup (Octopath Traveler 0)
 NVN(nvnTexturePoolGetMemoryPool, const NVNmemoryPool *, const NVNtexturePool *tp) { return (const NVNmemoryPool *)((const dpool_t *)tp)->pool; }
 NVN(nvnTexturePoolGetMemoryOffset, ptrdiff_t, const NVNtexturePool *tp) { return (ptrdiff_t)((const dpool_t *)tp)->off; }
@@ -2321,7 +2348,10 @@ NVN(nvnWindowBuilderGetPresentInterval, int, const NVNwindowBuilder *b) { return
 static int window_active(const win_t *o) { return o->nactive > 0 && o->nactive < o->ntex ? o->nactive : o->ntex; }
 NVN(nvnWindowInitialize, NVNboolean, NVNwindow *w, const NVNwindowBuilder *b) {
     const win_builder_t *s = (const win_builder_t *)b; win_t *o = (win_t *)w;
-    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->dev = s->dev; o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    memset(o, 0, sizeof *o); o->magic = MAGIC('W', 'I', 'N', 'D'); o->ntex = s->ntex; o->interval = s->interval; o->nactive = s->nactive;
+    // The SDK passes the device's current flip to NvWsiWindowCreate. Later changes to the device leave that window's transform alone.
+    const dev_t_ *dev = (const dev_t_ *)s->dev;
+    o->origin_ll = dev ? dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT : -1;
     o->offscreen = dm_native_window_offscreen(s->native);
     memcpy(o->tex, s->tex, sizeof o->tex);
     LOG("[nvn] WindowInitialize %sswap chain %d textures (%d active), interval %d, first %dx%d format %#x", o->offscreen ? "off-screen " : "", o->ntex, window_active(o), o->interval,
@@ -2373,6 +2403,8 @@ extern uint32_t mtl_present_qos(void);
 static _Atomic uint64_t g_frame;
 static _Atomic uint64_t g_acq_wait_ns, g_pq_wait_ns;   // Accumulated display-link wait / wait for the present queue to return inside acquire, recorded per frame at present (there can be several acquires within one frame)
 static uint64_t g_fs_start, g_fs_wait;   // frame step (fstep_tick): when the first acquire after a present returned (the frame's start, 0 = none yet), and its pacing wait
+static _Atomic uint64_t g_variable_due;  // earliest next frame start on the elapsed-time clock, shared by all acquires of that frame
+static uint64_t g_fs_timer_slip;          // how far that acquire's deadline sleep overshot, excluding any later GPU or screen wait
 // Host-known pauses and window transitions (nvn_fstep.h settle): focus regained (hle_oe.c dm_focus_in_since; weak 0 in nvn_mtl.m for graphics unit tests), graphics resumed,
 // or front-end window size/visibility/screen/fullscreen changes (dm_fstep_settle). Snapshotted at g_fs_start alongside the frame's start time so a pause between AcquireTexture
 // and Present lands on the frame whose [prev, st] span actually covers it instead of being consumed on the prior on-time frame
@@ -2460,10 +2492,17 @@ static void acq_wait_unref(acq_wait_t *aw) {
     if (tk) nvn_queue_present_release(tk);
     if (nx) nvn_queue_present_release(nx);
 }
+// A running link already paces light frames on the display's cadence and lets a late
+// frame through immediately. Use the per-frame timer when it cannot supply 60 Hz.
+static int variable_timer(uint64_t due) {
+    return due && (!mtl_link_active() || mtl_link_stalled() || mtl_link_rate() < 60);
+}
 static int acq_pace_ready(const win_t *o, uint64_t at) {
     if (!dm_detclock_enabled()) {
         int snap = mtl_snap_on();
-        if (present_unpaced(o)) {}
+        uint64_t due = atomic_load(&g_variable_due);
+        if (variable_timer(due)) { if (now_ns() < due) return 0; }
+        else if (present_unpaced(o)) {}
         else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
         else if (mtl_link_active()) { if (!link_ready(o)) return 0; }
         else { if (at > now_ns()) return 0; }
@@ -2482,10 +2521,23 @@ static inline uint64_t acq_rem_ns(uint64_t timeout_ns, uint64_t deadline) {
 }
 static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t deadline, int *waited) {
     uint64_t now = dm_detclock_enabled() ? guest_ns() : now_ns(), wait = at > now ? at - now : 0, pace_ns = 0, drain_ns = 0;
+    uint64_t timer_slip = 0;
     int follow = 1;
     if (!dm_detclock_enabled()) {
         uint64_t period = present_period(o), p0 = now_ns(); int snap = mtl_snap_on();
-        if (present_unpaced(o)) {}   // present interval 0: no vsync wait (below); only the free texture the ticket wait below gives
+        uint64_t due = atomic_load(&g_variable_due);
+        if (due) { at = due; wait = at > p0 ? at - p0 : 0; }
+        if (variable_timer(due)) {
+            // The cap limits successive frame starts, irrespective of which texture is acquired.
+            // The snap, screen, and GPU receipt waits still protect this texture below.
+            if (wait) {
+                *waited = 1;
+                if (deadline < at) { if (timeout_ns) sleep_until_ns(deadline); return 0; }
+                sleep_until_ns(at);
+                uint64_t woke = now_ns();
+                if (woke > at) timer_slip = woke - at;
+            }
+        } else if (present_unpaced(o)) {}   // present interval 0: no vsync wait (below); only the free texture the ticket wait below gives
         else if (snap && mtl_link_active() && mtl_link_stalled()) {   // present snapshots (nvn_mtl.m) while the display link is silent (the window in the background or covered):
             // frames are dropped as fast as they come and nothing frees a ring slot later, so the texture's slot time paces the game: unpaced, Breath of the Wild ran 3 to 4.5 times real time there.
             // Otherwise snapshots take the display link's wait below like any present. The wait for a free ring slot (mtl_snap_acquire_wait) alone did not pace: the link takes frames in
@@ -2533,12 +2585,12 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
         if (sa) *waited = 1;
         pace_ns += sa;
     }
-    atomic_fetch_add(&g_acq_wait_ns, wait);
+    atomic_fetch_add(&g_acq_wait_ns, pace_ns);
     uint64_t woke = wait ? now_ns() : at;
     trow(g_frame, "@late_ms", woke > at ? (woke - at) / 1e6 : 0);   // a display-link tick can wake the acquire before the slot
     pthread_mutex_lock(&acq_mu);
     o->follow = follow;   // the beat paces this frame only where the branches above waited for the slot time (nvn_pace_follow)
-    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
+    if (!g_fs_start) { g_fs_start = now_ns(); g_fs_wait = pace_ns; g_fs_timer_slip = timer_slip; g_fs_drain += drain_ns; g_fs_focus_at = dm_focus_in_since(); g_fs_settle_at = atomic_load(&g_fs_settle_seq); }   // the frame starts when the first acquire wait after a present finishes: on a display-link tick when on time
     else g_fs_drain_late += drain_ns;
     pthread_mutex_unlock(&acq_mu);
     return 1;
@@ -2767,15 +2819,19 @@ counts_done:
 static double g_tw[6][TWIN]; static unsigned g_tn[6];
 static double g_pres_iv[TWIN]; static unsigned g_presn;   // Present interval (ms; -1 = dropped by the system, 0 = no reading)
 static double g_pres_exp[TWIN], g_pres_exp_last;   // how long that frame should have stayed on screen (ms, pres_expect_ms); the last one for slow_emit
-// The hold (60 Hz vsyncs) each present was given, by present number. On-screen intervals are read 8 presents late, so each is judged against the holds of its own presents:
-// with the frame step at 2 vsyncs every frame stays 33.3 ms, which is not a dropped frame
+// The hold (60 Hz vsyncs) each present was given, by present number, and the VRR expected period in ms when set by vi::SetLayerExtendedSwapInterval (0 = none).
+// On-screen intervals are read 8 presents late, so each is judged against the holds/periods of its own presents:
+// with the frame step at 2 vsyncs every frame stays 33.3 ms, and at 40 fps VRR 25.0 ms, neither of which is a dropped frame
 static uint8_t g_hold_ring[16];
+static double g_vrr_ms_ring[16];
 static _Atomic int g_fs_fine;   // nvn_fstep.fine (fstep_tick): frames late at hold 2, the longest a 30 fps cap allows, each shown at the next vsync after its hold (nvn_game_fps)
 static int fstep_hz(void);
 static double pres_expect_ms(uint64_t n) {   // the interval between presents n - 1 and n shows frame n - 1: the display link holds it for its own present's hold, the Mac pacer spaces present n by n's, so the larger of the two
     int k = g_hold_ring[n % 16] > g_hold_ring[(n - 1) % 16] ? g_hold_ring[n % 16] : g_hold_ring[(n - 1) % 16];
     double held = (k ? k : 1) * 1000.0 / fstep_hz(), tgt = 1000.0 / mtl_fps_target();   // at least one frame period of the target (33.3 ms when the game itself asks for 30)
-    return held > tgt ? held : tgt;
+    double vrr = g_vrr_ms_ring[n % 16] > g_vrr_ms_ring[(n - 1) % 16] ? g_vrr_ms_ring[n % 16] : g_vrr_ms_ring[(n - 1) % 16];
+    double exp = held > tgt ? held : tgt;
+    return vrr > exp ? vrr : exp;
 }
 __attribute__((weak)) double dm_brightness_now(void) { return -1; }
 __attribute__((weak)) void dm_perf_present(double iv_ms) { (void)iv_ms; }   // Default (unit tests); strong definition in the host's diag.c: always-on performance record perf.txt
@@ -2928,7 +2984,10 @@ static void tsummary(uint64_t frame) {
 #define SRN 16
 static struct { uint64_t f; int n; const char *k[64]; double v[64]; } g_sr[SRN];
 static int g_slow = -1;
-static int slow_on(void) { if (g_slow < 0) g_slow = getenv("DM_SLOWFRAME") != NULL; return g_slow; }
+static int slow_on(void) {
+    if (g_slow < 0) { const char *e = getenv("DM_SLOWFRAME"); g_slow = e && *e && strcmp(e, "0") && strcmp(e, "off"); }
+    return g_slow;
+}
 static int frame_rec(void) { return g_tsv || slow_on(); }
 static void trow(uint64_t f, const char *name, double v) {
     if (g_tsv) fprintf(g_tsv, "%llu\t%s\t%.3f\n", f, name, v);
@@ -3150,6 +3209,7 @@ static _Atomic uint64_t g_itv2_since;   // start of the game's current run of ev
 // (fstep_tick, nvn_fstep.h) and presents follow the hold k it decides with it
 __attribute__((weak)) uint8_t *dm_fps_state;   // loader.c; graphics unit tests have no loader
 __attribute__((weak)) int dm_fps_step_max;   // loader.c: the largest step the stubs give the game (0 = FSTEP_MAX)
+__attribute__((weak)) int dm_fps_variable;
 __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine frame limits in game memory (Monster Hunter Rise); graphics unit tests have no host
 static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
 __attribute__((weak)) int dm_fps_lock_engine(void) { return g_engine_stub; }   // hle_fpslock.c: the host writes fps_target into an engine limiter of this main
@@ -3270,6 +3330,7 @@ static int fps_present_cap(void) {
 }
 static nvn_fstep g_fs;   // present thread only
 static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fstep_gpu_slowed)
+static nvn_fstep_screen g_fscr;   // present snapshots' on-screen lateness judge and hold-change epoch (nvn_fstep_screen_verdict)
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
 // The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (BotW's VFR override) and while frames are late at hold 2 (nvn_fstep.h fine): the 30 Hz link
 // shows a late frame only on its next tick, 66.7 ms after the one before, where the 60 Hz link, which holds each frame its two vsyncs (g_link_hold_until, nvn_mtl.m), shows it at the next
@@ -3279,7 +3340,59 @@ int nvn_fps_high_now(void) { return atomic_load(&g_fs_k) == 1 ? 120 : 60; }   //
 // waits for the next vblank each frame is held to the event's rate whatever the present cap: Unity's NVN device waits until its vblank time (set from the event) passes
 // (The Rogue Prince of Persia: main+0x14f65f0), so at 120 every frame came two ticks late and the hold fell back to 60. The hold's trial at 120 must already have the event at 120
 int nvn_vsync_hz(void) { return fps_high() && atomic_load(&g_fs_k) == 1 && atomic_load(&g_high_cap) == 120 ? 120 : 60; }
-int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
+// Host VRR (DM_VRR=0/off, 1/auto, force; off by default): a Switch 2 game told that the display supports variable refresh (vi::QueryDisplayVrrSupported, hle_vi.c) asks for a
+// presentation rate between whole vsyncs with vi::SetLayerExtendedSwapInterval(layer, 1, fps) and may leave NVN's present interval at 2 when stepping up out of 30 fps.
+// While a rate is set it replaces the present interval: present_period is 1 / fps, nvn_game_fps stays 60 (no 30 Hz link), and link_ready / link_wait pace acquires in fractional ticks
+// of the 120 Hz display link (40 and 60 fps are exact at 3 and 2 ticks of 8.33 ms; 42-58 fps, including 48, alternate 2 and 3 ticks). Link selection lives in nvn_mtl.m link_sync()
+// so g_dm_present_link and fullscreen front_screen_match are undisturbed. Answered on the Mac only when the current screen mode is variable-refresh and >= 120 Hz (unless DM_VRR=force),
+// docked too (Switch 2 VRR is handheld only); never on iOS (untested); suppressed whenever a frame step, 120 fps mode, present cap or elapsed-time pacer owns the frame rate.
+static _Atomic int g_vrr_fps;   // rate set by vi::SetLayerExtendedSwapInterval (1..120), 0 = none (cleared or VRR capability off)
+#if TARGET_OS_OSX
+static int vrr_env(void) {   // 0 = off (default), 1 = auto (true >= 120 Hz VRR display), 2 = force (any display / headless)
+    const char *e = getenv("DM_VRR");
+    if (!e || !*e || !strcmp(e, "0") || !strcmp(e, "off")) return 0;
+    if (!strcmp(e, "1") || !strcmp(e, "auto")) return 1;
+    if (!strcmp(e, "force")) return 2;
+    static atomic_int bad;
+    if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_VRR=%s: 0, 1, auto, off or force; using off", e);
+    return 0;
+}
+static int vrr_link_pinned_below_120(void) {
+    const char *e = getenv("DM_PRESENT_LINK");
+    if (!e || !*e) return 0;
+    int m = atoi(e);
+    return m != 0 && m != 2;
+}
+#endif
+int nvn_vrr_available(void) {   // hle_vi.c: what vi::QueryDisplayVrrSupported answers
+#if TARGET_OS_OSX
+    int m = vrr_env();
+    if (!m || dm_fps_state || fps_high() || fps_present_cap() || atomic_load(&g_variable_due)) return 0;
+    if (m == 2) return 1;
+    if (vrr_link_pinned_below_120()) return 0;
+    return front_screen_variable_refresh() && front_screen_max_fps() >= 120;
+#else
+    return 0;   // iOS: VRR untested there, so the game keeps its whole present intervals
+#endif
+}
+int nvn_vrr_fps(void) {   // active VRR rate (also synced to nvn_mtl.m link_sync / gpu_keep); off path is relaxed loads only
+    int v = atomic_load_explicit(&g_vrr_fps, memory_order_relaxed);
+    int active = v > 0 && nvn_vrr_available() ? v : 0;
+    mtl_set_vrr_fps(active);
+    return active;
+}
+void nvn_vrr_set(int fps) {   // hle_vi.c: the extended swap interval's rate, 0 to clear it
+    if (fps < 0) fps = 0;
+    if (fps > 120) fps = 120;
+    int was = atomic_exchange(&g_vrr_fps, fps);
+    if (was != fps) {
+        static _Atomic unsigned changes;
+        unsigned n = atomic_fetch_add(&changes, 1) + 1;
+        if (n <= 40 || n % 200 == 0) LOG("[nvn] VRR: %d → %d fps (change %u)%s", was, fps, n, fps ? "" : ": the present interval paces again");
+    }
+    (void)nvn_vrr_fps();   // push state change to nvn_mtl.m immediately
+}
+int nvn_game_fps(void) { int c = fps_present_cap(); if (c) return c == 30 && (atomic_load(&g_fs_k) == fstep_hz() / 60 || atomic_load(&g_fs_fine)) && fstep_on() ? 60 : c; if (nvn_vrr_fps()) return 60; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() >= s + 1000000000ull ? 30 : 60; }
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
     // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.
@@ -3294,26 +3407,27 @@ static void present_cfg(const win_t *o) {
     LOG("[nvn] present tick %d Hz, interval mode %s (%s; present interval set by the game %d; %s)", g_hz, g_display_mode ? "display (one frame per tick, a cut)" : "game (original semantics)",
         m ? "DM_PRESENT_INTERVAL" : "game profile present_interval", o->interval, scr > 0 ? "window" : "no window");
 }
-static int present_itv(const win_t *o) { int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
+static int present_itv(const win_t *o) { if (nvn_vrr_fps()) return 1; int c = fps_present_cap(), k = atomic_load(&g_fs_k); return c ? (k && fstep_on() ? k : fstep_hz() / c) : g_display_mode ? 1 : o->interval > 0 ? o->interval : 1; }   // vsyncs per frame that presentation follows
 // Present interval 0 swaps without waiting for a vsync on Horizon: the window's acquire waits only for a texture the display has let go of, the display shows the newest frame at each
 // vsync, and the game paces itself (or runs as fast as it can; the Switch's unlocked-frame-rate mods set interval 0 to go past 60). The acquire took it as 1 and waited a display
 // tick each frame. Ori and the Blind Forest: Definitive Edition sets Unity's vSyncCount to 0 only for its shader prewarm behind the first loading screen and back to 1 after it: the
 // prewarm draws shaders until a per-frame time budget runs out and waits 15 frames whenever it drew 2 or fewer, and each draw waits for the graphics worker, which sat in that tick
 // wait, so the loading screen took about 5 minutes. Presentation keeps one frame per display tick (the display link drops the older frames waiting, nvn_mtl.m: there Ori made
 // 446 frames in 315 ticks, 146 dropped), and the acquire's ticket wait still holds a texture until the frame it showed is taken or dropped. A host frame cap (fps_target, the
-// frame step) or display mode decides the pacing itself and keeps it
-static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !g_display_mode && !fps_present_cap(); }
+// frame step), display mode or an active VRR rate decides the pacing itself and keeps it
+static int present_unpaced(const win_t *o) { present_cfg(o); return o->interval == 0 && !g_display_mode && !fps_present_cap() && !nvn_vrr_fps(); }
 // The present interval the game reads back (nvnWindowGetPresentInterval): the one it set, except in display mode, where the window presents at the interval above (1, or the cap's)
 // whatever the game set, and answering the game's own let it pace for that interval itself. Luigi's Mansion 3 (30 fps on the Switch, interval 2) reads the newest frame-history entry
 // and the interval before each present (main+0xb7a4b8): while that frame is not shown it sleeps 16.67 ms per vsync of the interval, and once shown it waits until (interval - 1)
 // vsyncs after its present time. At 60 fps (fps_target 60, present_interval display) that held it at about 25 fps once vi::ListFrameHistory listed the presents (issue #1705)
 static int window_interval(const win_t *o) { present_cfg(o); return g_display_mode ? present_itv(o) : o->interval; }
-// The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
+// The acquire's wait for the display link: the present interval's vsyncs (60 Hz units), or with VRR / present_interval display above 60 Hz (DM_PRESENT_HZ=120 on a 120 Hz link,
 // DM_PRESENT_LINK=2) one tick of the present rate, as many link ticks as that takes. Before, a 120 Hz link waited two ticks per frame there, and display mode never went past 60 fps
 static int g_link_hz_was, g_link_rate_was, g_link_rem;   // protected by acq_mu
+static int link_target_hz(void) { int v = nvn_vrr_fps(); return v ? v : g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0; }
 static int link_ready(const win_t *o) {
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_ready_ticks(t < 1 ? 1 : t); }
-    int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
+    int hz = link_target_hz(), rate = mtl_link_rate();
     if (hz) {
         pthread_mutex_lock(&acq_mu);
         int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
@@ -3326,7 +3440,7 @@ static int link_ready(const win_t *o) {
 static int link_wait(const win_t *o, uint64_t timeout_ns) {
     // the hold, in ticks of 1/120 s, on a link at 120 or 60 Hz (or 30 at a 30 fps cap): rounded up, so a hold the link cannot show (3 ticks on a 60 Hz link while it changes to 120) stays longer, not shorter
     if (fps_high() || fstep_t120()) { int t = (present_itv(o) * mtl_link_rate() + 119) / 120; return mtl_link_wait_ticks(t < 1 ? 1 : t, timeout_ns); }
-    int hz = g_display_mode && !fps_present_cap() && g_hz > 60 ? g_hz : 0, rate = mtl_link_rate();
+    int hz = link_target_hz(), rate = mtl_link_rate();
     if (hz) {
         pthread_mutex_lock(&acq_mu);
         int rem = hz == g_link_hz_was && rate == g_link_rate_was ? g_link_rem : 0;
@@ -3346,7 +3460,13 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
-    int was = atomic_load(&g_game_itv), want = o->interval > 0 ? o->interval : 1;
+    if (atomic_load(&g_variable_due)) return 1000000000ull / 60;
+    int v = nvn_vrr_fps(), was = atomic_load(&g_game_itv);
+    if (v && g_hz > 0) {
+        if (was != 1) { atomic_store(&g_game_itv, 1); atomic_store(&g_itv2_since, 0); }   // VRR: the interval the game left set does not count (no 30 Hz link)
+        return 1000000000ull / (uint64_t)v;
+    }
+    int want = o->interval > 0 ? o->interval : 1;
     if (want != was) {
         atomic_store(&g_game_itv, want);
         if (want < 2 || want % 2) atomic_store(&g_itv2_since, 0);   // an odd interval needs the 60 Hz link: 3 vsyncs on a 30 Hz link were 2 ticks, 15 fps for 20
@@ -3405,34 +3525,76 @@ static int fstep_kmax(int c, const char **why) {
     if (kmin >= 2 * kv) { *why = "the 30 fps cap's display link runs at 30 Hz, where a hold of 3 would take 66.7 ms; late frames are shown at the next vsync of a 60 Hz link instead"; return 2 * kv; }
     *why = "the games' own interval logic uses 1-3"; return FSTEP_MAX * kv;
 }
-// Once per present, before this frame's period is taken: the time since the previous frame's start (shown) and the frame's cost decide this frame's hold and the next frame's step.
-// Cost = max(CPU: the time between the frames' starts without the pacing wait, GPU: the latest finished frame's GPU time), in vsyncs (ticks of 1/120 s at 120 fps and with t120)
+// Once per present, before this frame's period is taken. Integer steps use max(CPU work, GPU work) to decide the hold.
+// An elapsed-time step uses the interval between frame starts, including pacing and GPU waits.
 static void fstep_tick(const win_t *o, int c) {
     static uint64_t prev, t0, v0, fixed_sum, held[FSTEP_HOLD_TOP + 1], seen_focus, seen_settle; static int nlog;
     const double v = 1e9 / fstep_hz();
     const int t120 = fstep_t120(), kv = t120 ? 2 : 1;   // ticks per 1/60 s vsync
     pthread_mutex_lock(&acq_mu);
     uint64_t st = g_fs_start ? g_fs_start : now_ns(), pw = g_fs_wait;
+    uint64_t timer_slip = g_fs_timer_slip;
     uint64_t f_at = g_fs_start ? g_fs_focus_at : dm_focus_in_since();
     uint64_t s_at = g_fs_start ? g_fs_settle_at : atomic_load(&g_fs_settle_seq);
     uint64_t fs_drain = g_fs_drain, fs_drain_late = g_fs_drain_late;
-    g_fs_start = g_fs_wait = g_fs_drain = g_fs_drain_late = 0;
+    g_fs_start = g_fs_wait = g_fs_timer_slip = g_fs_drain = g_fs_drain_late = 0;
     pthread_mutex_unlock(&acq_mu);
     // A drain of standing frames (g_fs_drain) comes out of the frame's time as far as it made the frame longer than its hold (nvn_fstep_drain_cut)
     static uint64_t drain_before;   // a drain in a later acquire of the previous frame: in this frame's time since that start, not in its pacing wait
     static uint64_t drain_n, drain_cut;   // frames a drain shortened and the time cut (ns), for the 1800-present line
     uint64_t span = prev && st > prev ? st - prev : 0, raw = span;
+    int settled = prev && (f_at != seen_focus || s_at != seen_settle);
+    seen_focus = f_at; seen_settle = s_at;
+    static uint64_t screen_since = 1;
+    if (settled) screen_since = o->presents;
+    uint8_t *state = dm_fps_state;
+    int fixed = state ? (int)__atomic_load_n((uint32_t *)(state + 0x24), __ATOMIC_RELAXED) : 0;
+    if (state && dm_fps_variable) {
+        int movie = __atomic_load_n((uint32_t *)(state + 4), __ATOMIC_RELAXED);
+        static double remainder;
+        int elapsed = c == 60 && !fixed && !movie && !dm_detclock_enabled();
+        int was = atomic_load(&g_variable_due) != 0;
+        if (elapsed != was)
+            LOG("[nvn] frame step: %s at present %llu", elapsed ? "measured frame intervals, cap 60 fps" : "integer steps", (unsigned long long)o->presents);
+        if (elapsed) {
+            int step;
+            float ratio = nvn_fstep_elapsed(span, settled || !was, &remainder, &step);
+            __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)(step * kv), __ATOMIC_RELAXED);
+            nvn_fstep_publish(state, ratio, (uint32_t)step);
+            atomic_store(&g_fs_k, kv);
+            if (atomic_exchange(&g_fs_fine, 0)) mtl_set_fstep_fine(0);
+            const uint64_t period = 1000000000ull / 60;
+            // Keep the timer on its cadence. macOS woke the 60 Hz sleep 2 ms late
+            // on the Great Plateau. Rebasing every deadline on that wake capped a light scene at 54 fps.
+            // Work and receipt waits advance the deadline in full. A missed period starts afresh.
+            uint64_t slip = was && !settled && timer_slip < period ? timer_slip : 0;
+            atomic_store(&g_variable_due, st + period - slip);
+            if (frame_rec()) {
+                uint64_t bits = __atomic_load_n((uint64_t *)(state + 0x18), __ATOMIC_RELAXED);
+                double seconds;
+                memcpy(&seconds, &bits, sizeof seconds);
+                trow(g_frame, "@game_seconds", seconds);   // accumulated by the guest when it consumes a step
+            }
+            prev = st;
+            return;
+        }
+        if (was) {
+            settled = 0;
+            nvn_fstep_publish(state, 0, 0);
+            atomic_store(&g_variable_due, 0);
+            g_fs = (nvn_fstep){0}; g_fg = (nvn_fgpu){0}; g_fscr = (nvn_fstep_screen){0};
+            prev = t0 = span = raw = fixed_sum = drain_n = drain_cut = drain_before = 0;
+            memset(held, 0, sizeof held);
+        }
+    }
     span = nvn_fstep_drain_cut(span, (uint64_t)((g_fs.k ? g_fs.k : fstep_hz() / c) * v), fs_drain, drain_before, &pw);
     if (span < raw) { drain_n++; drain_cut += raw - span; }
     drain_before = fs_drain_late;
-    int settled = prev && (f_at != seen_focus || s_at != seen_settle);
-    seen_focus = f_at; seen_settle = s_at;
     double shown = prev ? span / v : 0, gpu = 0; prev = st; int gpu_on = 0;
     for (uint64_t f = g_frame; f-- > 0 && g_frame - f <= 8;) { double g = mtl_gpu_ms(f); if (g >= 0) { gpu = g * 1e6 / v; gpu_on = 1; break; } }
     double cpu = shown - pw / v, cost = cpu > gpu ? cpu : gpu;
     const char *kwhy; int kmin = fstep_hz() / c, kmax = fstep_kmax(c, &kwhy), k0 = g_fs.k;   // at 120 fps a late frame steps down to 60 while fps_hold allows it, and no further (fstep_kmax)
     int kmin0 = g_fs.kmin, probe0 = g_fs.probe;
-    int fixed = dm_fps_state ? (int)__atomic_load_n((uint32_t *)(dm_fps_state + 0x24), __ATOMIC_RELAXED) : 0;
     uint64_t probes0 = g_fs.probes, failed0 = g_fs.failed;
     // A screen whose rate is not a multiple of 60 (144, 165 Hz) shows the link's 1/60 s ticks on their nearest refreshes (nvn_mtl.m link_range), so a frame on time can show for one
     // refresh more than its hold: a cheap 50 ms frame shows 54.5 ms at 165 Hz, which counted as late kept the hold at 20 fps for good
@@ -3443,16 +3605,16 @@ static void fstep_tick(const win_t *o, int c) {
     int gto = gok ? nvn_fgpu_between(&g_fg, &g_fs) : 0;
     // Present snapshots (nvn_mtl.m snap_take): the game runs up to a frame ahead of the screen, so a frame whose work runs long is absorbed instead of shown late, and its cost is
     // no evidence against the hold (Breath of the Wild in Zora's Domain stepped to 30 at a GPU time of 0.75 vsyncs: the frame's CPU time held its waits on its own GPU work).
-    // Lateness is then what the screen shows: the on-screen interval of the frame 8 presents back against its hold (pres_expect_ms), late by a quarter or dropped
+    // Lateness is then what the screen shows: the on-screen interval of the frame 8 presents back against its hold (pres_expect_ms), late by a quarter or dropped.
     // A game that is slower than its hold frame after frame (not a few long frames: 12 of the last 16 started late) is late too, though the screen misses only every few frames:
-    // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30
+    // 18.9 ms frames at hold 1 missed one refresh in 7, never three in a row, and ran at a jittering 53 fps with a payback every few frames instead of a steady 30.
+    // Intervals at or before the hold-change present (pn <= g_fscr.k_at, including the straddling P − 1 → P interval) belong to the previous hold and count as on time until
+    // P → P + 1 reaches the screen (nvn_fstep_screen_verdict), preventing immediate 2 → 3 / 4 → 6 cascades from pre-step late frames.
     if (mtl_snap_on() && mtl_link_active() && !mtl_link_stalled() && o->presents > 9) {   // (frames the stall fallback drops say nothing about the game: judged by cost then)
-        uint64_t pn = o->presents - 8; double a = mtl_presented_time(pn), b = mtl_presented_time(pn - 1);
-        if (a < 0) g_fs.screen = 2; else if (a > 0 && b > 0) g_fs.screen = (a - b) * 1e3 > 1.25 * pres_expect_ms(pn) ? 2 : 1;
-        static uint16_t slow_bits; static int slow_k; int k = g_fs.k ? g_fs.k : kmin;
-        if (k != slow_k) { slow_k = k; slow_bits = 0; }   // judged against the hold in force, not the frames before a step
-        slow_bits = (uint16_t)(slow_bits << 1 | (shown > k + FSTEP_LATE * kv));
-        if (__builtin_popcount(slow_bits) >= 12) g_fs.screen = 2;
+        uint64_t pn = o->presents - 8; int k = g_fs.k ? g_fs.k : kmin;
+        double current, previous;
+        mtl_frame_pacing_times(pn, screen_since, &current, &previous);
+        g_fs.screen = nvn_fstep_screen_verdict(&g_fscr, pn, current, previous, pres_expect_ms(pn), shown > k + FSTEP_LATE * kv);
     }
     // A probe's grace lasts while its frames keep getting cheaper (nvn_fstep.h FSTEP_RAMP): macOS raises the GPU clock for the shorter deadline over seconds, not the iPhone's 30 frames
     // (Breath of the Wild on an M5 Pro: the probe's 33 frames took the clock 338 → 432 MHz and its GPU time 24.8 → 18.5 ms, then it failed at 22 ms frames; hold 1 needed about 560 MHz)
@@ -3464,7 +3626,8 @@ static void fstep_tick(const win_t *o, int c) {
     g_fs.gpu_on = gpu_on; g_fs.gpu = gpu;   // an idle GPU's late frames do not step up; a hold the GPU does not explain is probed (nvn_fstep.h)
     g_fs.gpu_to = gto;
     int n = nvn_fstep_next(&g_fs, shown, cost, kmin, kmax, fixed, cslow ? FSTEP_SLOW_FAST : gslow);
-    if (dm_fps_state) __atomic_store_n((uint32_t *)(dm_fps_state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
+    nvn_fstep_screen_note_hold(&g_fscr, g_fs.k, o->presents);
+    if (state) __atomic_store_n((uint32_t *)(state + 0x20), (uint32_t)n, __ATOMIC_RELAXED);
     atomic_store(&g_fs_k, g_fs.k);
     int fine = g_fs.fine && c == 30 && !fps_high(), fine0 = atomic_exchange(&g_fs_fine, fine);   // only a 30 fps cap's link runs slower than the vsyncs
     if (fine != fine0) mtl_set_fstep_fine(fine);
@@ -3501,10 +3664,10 @@ static void fstep_tick(const win_t *o, int c) {
     }
     else if (probe0 == 2 && !g_fs.probe && g_fs.failed != failed0 && nlog < 40)
         LOG("[nvn] frame step: the run at hold %d after the probe lasted under %.0f s, counted as a failed probe (CPU %d%% on performance cores)%s", k0, FSTEP_HOLD_MAX / 60, g_fs_pshare, ++nlog == 40 ? "; further changes only counted below" : "");
-    if (!dm_fps_state) {   // 120 fps: no game clock to read; the frames at each hold say how much of the time it held 120
+    if (!state) {   // 120 fps: no game clock to read; the frames at each hold say how much of the time it held 120
         if (o->presents % 1800 == 0) { LOG("[nvn] 120 fps: held 1 / 2 ticks %llu / %llu frames, %llu late, %llu up / %llu down (%llu probes, %llu failed trials), %llu stalls; standing-frame drains taken out of %llu frames (%.1f ticks)", (unsigned long long)held[1], (unsigned long long)held[2], (unsigned long long)g_fs.late, (unsigned long long)g_fs.ups, (unsigned long long)g_fs.downs, (unsigned long long)g_fs.probes, (unsigned long long)g_fs.failed, (unsigned long long)g_fs.stalls, (unsigned long long)drain_n, drain_cut / v); memset(held, 0, sizeof held); drain_n = drain_cut = 0; }
     } else if (o->presents % 1800 == 0) {   // game time against real time (1.000 = normal speed; lower when a device cannot hold 20 fps or after long stalls)
-        uint64_t vs = __atomic_load_n((uint64_t *)(dm_fps_state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();   // the units stepped: vsyncs, or ticks with t120
+        uint64_t vs = __atomic_load_n((uint64_t *)(state + 0x30), __ATOMIC_RELAXED) + fixed_sum, t = now_ns();   // the units stepped: vsyncs, or ticks with t120
         const double ups = t120 ? 120.0 : 60.0;
         char fn[96] = ""; if (kmax == 2 * kv && kmin == 2 * kv) snprintf(fn, sizeof fn, ", now %s (switched to the next vsync %llu× so far)", g_fs.fine ? "at the next vsync" : "on the 30 Hz link", (unsigned long long)g_fs.fines);
         if (t0 && t120) LOG("[nvn] frame step: game time %.2f s in %.2f s (%.3f of real time); held 2 / 3 / 4 / 6 ticks of 1/120 s %llu / %llu / %llu / %llu frames, %llu late, %llu ticks paid back, %.0f dropped, %llu up / %llu down (%llu probes, %llu failed trials), %llu stalls; standing-frame drains taken out of %llu frames (%.1f ticks); cap %d fps, hold at most %d ticks of 1/120 s: %s%s",
@@ -3542,7 +3705,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     int c = fps_step_cap();
     if (dm_fps_state) { static int was; if (c != was) { char why[64] = ""; if (movie) snprintf(why, sizeof why, " (a movie of %d pictures a second)", movie); else if (c == 30 && was > 30 && thermal_capped()) snprintf(why, sizeof why, " (thermal state serious)");
         else if (c == 30 && was > 30 && nvn_fstep_target(dm_fps_state) > 30) snprintf(why, sizeof why, " (40 fps not shown here: the line above)");
-        char kw[256] = ""; const char *kwhy; if (c) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);   // the cap and why the hold may not rise above it, so a log shows both at once
+        char kw[256] = ""; const char *kwhy; if (c && (!dm_fps_variable || c != 60 || movie)) snprintf(kw, sizeof kw, ": hold at most %d %s, %s", fstep_kmax(c, &kwhy), fstep_t120() ? "ticks of 1/120 s" : "vsyncs", kwhy);
         LOG("[nvn] frame step cap %d → %d fps at present %llu%s%s", was, c, (unsigned long long)o->presents, why, kw); was = c; } }
     if (c) fstep_tick(o, c);
     dm_fps_lock_tick();   // after the frame step: at 120 fps the target follows the hold just decided
@@ -3572,8 +3735,11 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
         presented = 1;
         const tex_t *t = CTX(o->tex[idx]); int lc[4]; const int *crop = present_crop(o->crop, (int)t->d.width, (int)t->d.height, lc);
         queue_t *queue = (queue_t *)q;
-        const dev_t_ *dev = (const dev_t_ *)(o->dev ? o->dev : queue->dev);
-        int origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+        int origin_ll = o->origin_ll;
+        if (origin_ll < 0) {
+            const dev_t_ *dev = (const dev_t_ *)queue->dev;
+            origin_ll = dev && dev->origin == NVN_WINDOW_ORIGIN_MODE_LOWER_LEFT;
+        }
         uint64_t new_tk = nvn_queue_present(queue, t, present_period(o) / 1e9, crop, origin_ll);
         uint64_t drop[3] = {0}; int nd = 0;
         int acq_next = acq_next_on(), used_ref = 0;
@@ -3680,6 +3846,7 @@ NVN(nvnQueuePresentTexture, void, NVNqueue *q, NVNwindow *w, int idx) {
     // Real-device semantics: present only enqueues and returns immediately; this frame's display time is scheduled by the pacer, and the texture can be acquired again only at "display time + one period" (blocking in AcquireTexture)
     uint64_t period = present_period(o), now = dm_detclock_enabled() ? guest_ns() : now_ns();
     g_hold_ring[o->presents % 16] = (uint8_t)present_itv(o);
+    g_vrr_ms_ring[o->presents % 16] = nvn_vrr_fps() ? period / 1e6 : 0;
     nvn_pacer pc = {o->pace};
     // The screen wait released this frame's acquire (g_screen_at): the frame's phase is the screen's, so the pacer starts from the release, not from its own earlier slot.
     // Kept on its own phase, the pacer counted the wait as lateness and paid it back with short frames: frame starts of 25, 25, 48 ms at a 30 fps cap without the display link
@@ -3804,12 +3971,44 @@ _Static_assert(sizeof(map_req) == 0x28, "NVNmappingRequest");
 enum { VPT_LEAF = 512 };   // a page-table leaf covers 2 MB
 typedef struct { const uint8_t *phys; uint64_t gen; uint32_t live, shadow; uint64_t wst; } vpte;   // live: may still be under a live GPU buffer (vunmap_defer); shadow: per-run copy in reservation (vshadow_map); wst: last copy-change stamp
 struct vshadow { uint64_t voff, size; const uint8_t *src; uint8_t *alias_base, *alias; uint64_t alias_len, stamp; uint8_t **snap; uint32_t np; };   // misaligned physical mapping kept as a per-run copy; alias: host RW vm_remap of physical pages (0 SIGSEGV writebacks); snap: lazy per-host-page snapshot allocated only on GPU-written pages
-struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // len: reserved; size: the pool's; top: highest mapped end so far (logged per 128 MB); alias_reg: counted in resource_vis (mtl_sparse_alias_delta)
+struct vpool { const pool_t *pool; uint8_t *base; uint64_t len, size, top, page_top; int nrun, taken, alias_reg; struct vrun { uint64_t lo, hi; } *run; vpte **pt; struct vlog_ent *log; _Atomic uint64_t nlog; struct vshadow *sh; size_t nsh, csh; };   // top: highest registered run end; page_top includes mappings kept only in the guest page table
 struct vlog_ent { uint64_t off, len; };   // a mapping request: the pool's change log (nvn_sparse_log_read), kept once a placement sparse texture asks for it
 enum { VLOG_N = 4096 };
 static struct vpool **g_vp; static int g_nvp, g_cvp;   // the pools with a range of their own, under g_vp_mu
+static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path checks when no sparse virtual pools exist
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
+// Physical pages that have backed a sparse mapping. Retain them across unmaps,
+// since submitted work can still use the old Metal buffer. Grow dynamically so
+// titles with hundreds of sparse mapping runs do not fall back to the
+// conservative overflow rule on every ordinary CPU buffer read.
+typedef struct { uint64_t lo, hi; } vp_backing_span;
+static vp_backing_span *g_vp_backing;
+static int g_vp_backing_n, g_vp_backing_cap;
+static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
+    if (g_vp_backing_n < 0 || lo >= hi) return;
+    int first = 0, hi_i = g_vp_backing_n;
+    while (first < hi_i) {
+        int mid = first + (hi_i - first) / 2;
+        if (g_vp_backing[mid].hi < lo) first = mid + 1;
+        else hi_i = mid;
+    }
+    int end = first;
+    while (end < g_vp_backing_n && g_vp_backing[end].lo <= hi) end++;
+    if (first < end) {
+        if (g_vp_backing[first].lo < lo) lo = g_vp_backing[first].lo;
+        if (g_vp_backing[end - 1].hi > hi) hi = g_vp_backing[end - 1].hi;
+    } else if (g_vp_backing_n == g_vp_backing_cap) {
+        int ncap = g_vp_backing_cap ? g_vp_backing_cap * 2 : 256;
+        vp_backing_span *nb = realloc(g_vp_backing, (size_t)ncap * sizeof *nb);
+        if (!nb) { g_vp_backing_n = -1; return; }
+        g_vp_backing = nb;
+        g_vp_backing_cap = ncap;
+    }
+    memmove(g_vp_backing + first + 1, g_vp_backing + end, (size_t)(g_vp_backing_n - end) * sizeof *g_vp_backing);
+    g_vp_backing[first] = (vp_backing_span){lo, hi};
+    g_vp_backing_n += 1 - (end - first);
+}
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)
 enum { VNOTE_N = 8192 };
 static struct { uint64_t gen, lo, hi; } g_vnote[VNOTE_N];   // under g_vp_mu
@@ -3836,6 +4035,7 @@ static uint8_t *vpool_reserve(pool_t *o) {   // → the reserved range, or NULL
     pthread_mutex_lock(&g_vp_mu);
     if (g_nvp == g_cvp && !(g_vp = realloc(g_vp, (g_cvp = g_cvp ? 2 * g_cvp : 64) * sizeof *g_vp))) die("sparse pool table allocation failed");
     g_vp[g_nvp++] = v; o->vp = v;
+    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     o->vmode = o->size > DM_GAME_APP_POOL ? 2 : 0;
     pthread_mutex_unlock(&g_vp_mu);
     if (o->vmode == 2) LOG("[nvn] virtual pool %p (%#llx bytes, flags %#x): sparse, own address range %p+%#llx, physical pages are remapped into it", (const void *)o, (unsigned long long)o->size, o->flags, a, (unsigned long long)len);
@@ -3850,6 +4050,7 @@ static void vpool_drop(pool_t *o) {   // caller holds g_vp_mu
     munmap(v->base, v->len);
     for (uint64_t l = 0; l < (v->size + (2u << 20) - 1) >> 21; l++) free(v->pt[l]);
     for (int i = 0; i < g_nvp; i++) if (g_vp[i] == v) { g_vp[i] = g_vp[--g_nvp]; break; }
+    atomic_store_explicit(&g_nvp_count, g_nvp, memory_order_release);
     for (size_t k = 0; k < v->nsh; k++) { atomic_fetch_sub(&g_sh_bytes, v->sh[k].size); vshadow_free(&v->sh[k]); }
     free(v->pt); free(v->log); free(v->run); free(v->sh); free(v); o->vp = NULL;
 }
@@ -3914,7 +4115,9 @@ int nvn_vpool_unmapped(uint64_t a) {
     pthread_mutex_unlock(&g_vp_mu); return r;
 }
 static void vpt_set(struct vpool *v, uint64_t voff, uint64_t size, const uint8_t *phys) {
+    if (phys) vpool_note_backing((uint64_t)(uintptr_t)phys, (uint64_t)(uintptr_t)phys + size);
     uint64_t gen = atomic_fetch_add(&g_vp_gen, 1) + 1;
+    if (phys && voff + size > v->page_top) v->page_top = voff + size;
     g_vnote[gen % VNOTE_N].gen = gen; g_vnote[gen % VNOTE_N].lo = (uint64_t)(uintptr_t)v->base + voff; g_vnote[gen % VNOTE_N].hi = (uint64_t)(uintptr_t)v->base + voff + size;
     if (v->log) { v->log[atomic_load_explicit(&v->nlog, memory_order_relaxed) % VLOG_N] = (struct vlog_ent){voff, size}; atomic_fetch_add_explicit(&v->nlog, 1, memory_order_release); }
     for (uint64_t o = 0; o < size; o += 0x1000) {
@@ -4272,7 +4475,7 @@ static int vpool_map(struct vpool *v, const map_req *r) {   // caller holds g_vp
     vpt_set(v, (uint64_t)r->voff, r->size, ph ? ph->mem + r->poff : NULL);
     if (v->nsh) vshadow_cut(v, (uint64_t)r->voff, (uint64_t)r->voff + r->size);
     if (misaligned) {
-        static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: a request %s (%s %#llx+%#llx) is kept in the page table only: textures read it, the GPU cannot address it (later cases are not logged)",
+        static _Atomic uint64_t n; if (!atomic_fetch_add(&n, 1)) LOG("[nvn] virtual pool %p: a request %s (%s %#llx+%#llx) is kept in the page table only (later cases are not logged)",
                                                                    (const void *)v->pool, (uint64_t)r->voff + r->size > v->len ? "beyond the reservation" : "not aligned to the host page", r->phys ? "map" : "unmap", (unsigned long long)r->voff, (unsigned long long)r->size);
         return 1;
     }
@@ -4848,6 +5051,7 @@ NVN(nvnCommandBufferMultiDrawArraysIndirectCount, void, NVNcommandBuffer *c, NVN
 }
 // Whether the host can read n bytes at a guest address: outside a sparse virtual pool always; inside one only where pages are mapped (nvn_mtl.m reads multi-draw counts there)
 int nvn_host_readable(uint64_t a, uint64_t n) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 1;
     int ok = 1; pthread_mutex_lock(&g_vp_mu);
     for (int k = 0; k < g_nvp; k++) { struct vpool *v = g_vp[k]; if (a < (uint64_t)(uintptr_t)v->base || a >= (uint64_t)(uintptr_t)v->base + v->len) continue;
         uint64_t o = a - (uint64_t)(uintptr_t)v->base; ok = 0;
@@ -4857,14 +5061,63 @@ int nvn_host_readable(uint64_t a, uint64_t n) {
 }
 // Sparse virtual addresses alias physical pools, so guest ranges alone cannot
 // prove copy independence.
-int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
-    if (hi <= lo) return 0;
-    int r = 0; pthread_mutex_lock(&g_vp_mu);
-    for (int k = 0; k < g_nvp && !r; k++) { const struct vpool *v = g_vp[k];
+static int vpool_virtual_overlap(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
+    for (int k = 0; k < g_nvp; k++) { const struct vpool *v = g_vp[k];
         uint64_t base = (uint64_t)(uintptr_t)v->base;
-        r = lo < base + v->len && base < hi;
+        if (lo < base + v->len && base < hi) return 1;
+    }
+    return 0;
+}
+int nvn_sparse_alias(uint64_t lo, uint64_t hi) {
+    if (hi <= lo || !atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int r = vpool_virtual_overlap(lo, hi);
+    pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Range-based GPU write tracking cannot prove a CPU read safe on either side
+// of a sparse alias. Ordinary buffer ranges still use the normal write checks.
+int nvn_sparse_read_alias(uint64_t lo, uint64_t hi) {
+    if (hi <= lo || !atomic_load(&g_vp_gen)) return 0;
+    pthread_mutex_lock(&g_vp_mu);
+    int r = g_vp_backing_n < 0 || vpool_virtual_overlap(lo, hi);
+    if (!r) {
+        int first = 0, end = g_vp_backing_n;
+        while (first < end) {
+            int mid = first + (end - first) / 2;
+            if (g_vp_backing[mid].hi <= lo) first = mid + 1;
+            else end = mid;
+        }
+        r = first < g_vp_backing_n && g_vp_backing[first].lo < hi;
     }
     pthread_mutex_unlock(&g_vp_mu); return r;
+}
+// Normalize a range for byte-overlap checks. A split, unmapped or shadow
+// range has no single backing span the caller can safely compare.
+uint64_t nvn_sparse_backing_span(uint64_t addr, uint64_t size) {
+    if (!addr || !size || size > UINT64_MAX - addr) return 0;
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return addr;
+    uint64_t result = addr;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (addr >= base + v->len || addr + size <= base) continue;
+        result = 0;
+        if (addr < base || addr - base >= v->size || size > v->size - (addr - base)) break;
+        uint64_t off = addr - base, first = off & ~0xfffull;
+        const vpte *p = vpt_get(v, first);
+        if (!p || !p->phys || p->shadow) break;
+        uint64_t phys = (uint64_t)(uintptr_t)p->phys;
+        uint64_t page;
+        for (page = first + 0x1000; page < off + size; page += 0x1000) {
+            const vpte *q = vpt_get(v, page);
+            if (!q || q->shadow || (uint64_t)(uintptr_t)q->phys != phys + (page - first)) break;
+        }
+        if (page >= off + size) result = phys + (off - first);
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return result;
 }
 // Textures of a sparse pool, read through its page table (see the sparse pools above): whether a pool is one, a copy of a texture's bytes (unmapped pages read as 0; → bytes not mapped),
 // whether its content may have changed since an upload (a mapping in its range newer than gen, or a physical page behind it written after the dirty-page stamp), and the write
@@ -4929,6 +5182,30 @@ int nvn_sparse_backing_hits(const void *pool, uint64_t a, uint64_t n, nvn_buffer
     // The guest range covers shadow pages, which vpt_walk skips. The other pages may alias physical writes or writes through another virtual pool.
     return hits(a, n) || vpt_walk(pool, a, n, ~0ull, run_backing_hits, (uint64_t)(uintptr_t)&hits);
 }
+// A CPU read after a drain can compare its backing against the newer physical
+// writes. The caller rejects writes through virtual mappings, and a shadow
+// mapping retains the conservative wait.
+int nvn_sparse_backing_address_hits(uint64_t a, uint64_t n, nvn_buffer_range_test hits) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return 0;
+    int found = 0;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a < base) {
+            if (n <= base - a) continue;
+            found = 1; break;
+        }
+        if (a - base >= v->len) continue;
+        uint64_t lo = a - base;
+        size_t shadow = vshadow_first(v, lo);
+        found = n > v->len - lo || (shadow < v->nsh && v->sh[shadow].voff < lo + n) ||
+                vpt_walk_locked(v, a, n, ~0ull, run_backing_hits, (uint64_t)(uintptr_t)&hits);
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return found;
+}
 static int run_buffer_range(const uint8_t *p, uint64_t n, uint64_t arg) {
     nvn_buffer_range_fn note = *(nvn_buffer_range_fn *)(uintptr_t)arg;
     note((uint64_t)(uintptr_t)p, n); return 0;
@@ -4992,6 +5269,35 @@ int nvn_sparse_pages(const void *pool, uint64_t a, uint64_t n, const uint8_t **o
     pthread_mutex_unlock(&g_vp_mu); return 1;
 }
 static int run_protect_tile(const uint8_t *p, uint64_t n, uint64_t unused) { (void)unused; nvn_dirty_protect_sparse(p, n); return 0; }
+// Snapshot the pages of a sized storage binding whose first Metal buffer only covers a prefix.
+// Keep aliased pages on the guest mapping and shadowed pages on their shadow, just as direct bindings do.
+const uint8_t **nvn_sparse_buffer_pages(uint64_t a, uint64_t *n, uint64_t direct_end) {
+    if (!atomic_load_explicit(&g_nvp_count, memory_order_acquire)) return NULL;
+    const uint8_t **pages = NULL;
+    pthread_mutex_lock(&g_vp_mu);
+    for (int i = 0; i < g_nvp; i++) {
+        const struct vpool *v = g_vp[i];
+        uint64_t base = (uint64_t)(uintptr_t)v->base;
+        if (a < base || a - base >= v->len) continue;
+        uint64_t off = a - base, top = v->page_top;
+        if (off >= top) break;
+        *n = MIN(*n, top - off);
+        if (*n <= direct_end) break;
+        uint64_t start = off & ~0xFFFull, count = ((off + *n - 1 - start) >> 12) + 1;
+        for (uint64_t p = (off + direct_end) & ~0xFFFull, run = 0; p < off + *n;) {
+            const vpte *e = vpt_get(v, p);
+            if (e && e->phys) {
+                if (!pages && !(pages = calloc((size_t)count, sizeof *pages))) die("sparse storage page table allocation failed");
+                while (run < (uint64_t)v->nrun && v->run[run].hi <= p) run++;
+                pages[(p - start) >> 12] = run < (uint64_t)v->nrun && v->run[run].lo <= p ? v->base + p : e->phys;
+            }
+            p = e ? p + 0x1000 : ((p >> 21) + 1) << 21;
+        }
+        break;
+    }
+    pthread_mutex_unlock(&g_vp_mu);
+    return pages;
+}
 void nvn_sparse_protect_tile(const void *pool, uint64_t a, uint64_t n) { vpt_walk(pool, a, n, ~0ull, run_protect_tile, 0); }
 // The physical memory behind the 64 KB tile at a: its first page when all 16 are mapped and consecutive, NULL otherwise (nvn_mtl.m keys shared sparse tiles by it, sp_share)
 const uint8_t *nvn_sparse_tile_phys(const void *pool, uint64_t a) {

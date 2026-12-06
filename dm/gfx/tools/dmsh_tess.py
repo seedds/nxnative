@@ -15,13 +15,15 @@ post-tessellation vertex functions. Both are rewritten here, from their MSL and 
 * domain: [[patch]] / [[stage_in]] / [[position_in_patch]] are replaced by reads of those slots, and gl_TessCoord by
   the point the expansion kernel's list names (TESS_MSL dm_tvert: each patch subdivided by its own hull factors).
 
-The tessellation mode is the domain shader's own control section (+0x738 primitive mode, +0x73c spacing, +0x744
-vertex order, as OpenGL enums): the translator answers a fixed default (triangles, equal spacing), so the MSL's
+The domain shader's control section gives its primitive mode, spacing and vertex order as OpenGL enums.
+The translator answers a fixed default (triangles, equal spacing), so the MSL's
 [[patch(triangle)]] is not the game's. Quad and triangle domains are rewritten, in all three spacings; isolines raise
 ValueError and the shader is left as it was (its draws stay skipped). No game IDs or shader keys participate.
 """
 import re
 import struct
+
+import dmsh_ampere
 
 CP_SLOTS = 33       # float4 per output control point: locations 0..31, position last
 PATCH_SLOTS = 32    # float4 per patch: patch locations 0..31
@@ -178,10 +180,10 @@ def mode_bits(mode):
 
 def control_mode(ctl):
     """Domain control section -> {'mode', 'spacing', 'winding'} or None (not a domain control section)."""
-    if len(ctl) < 0x748:
+    base = 0x58 if dmsh_ampere.is_nvn2(ctl) else 0x738
+    if len(ctl) < base + 0x10:
         return None
-    mode, spacing = struct.unpack_from('<2I', ctl, 0x738)
-    order = struct.unpack_from('<I', ctl, 0x744)[0]
+    mode, spacing, _, order = struct.unpack_from('<4I', ctl, base)
     if mode not in GL_MODES or spacing not in GL_SPACING or order not in GL_ORDER:
         return None
     return {'mode': GL_MODES[mode], 'spacing': GL_SPACING[spacing], 'winding': GL_ORDER[order]}

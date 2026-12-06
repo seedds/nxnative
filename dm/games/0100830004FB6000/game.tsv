@@ -30,6 +30,10 @@ app_pool	0xCD500000
 # The NPDM declares no system resource, so virtual address memory is disabled.
 sys_resource	0x0
 
+# ---- Graphics ----
+# The rewriter locates the game's NTSC clock and native render-skip control.
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/final/=final
 shader_note	L.A. Noire shaders

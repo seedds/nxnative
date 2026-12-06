@@ -1,6 +1,6 @@
 # ROMANCE OF THE THREE KINGDOMS XIV: Diplomacy and Strategy Expansion Pack (`0100ED7012DB2000`)
 
-Update 1.0.10 (v458752) over the base game, with its 43 DLC (8 with content, the rest licences only). SDK 10.4.1. Koei Tecmo's KTGL engine on NVN. Modules `main`, `subsdk0` (the movie library, NintendoSDK_movie: the MP4 logo, opening and event movies) and `sdk`. Plays on the Mac; 30 fps, as on the Switch. Not run on the iPhone yet. Started from the NSP script's provisional profile, which needed no change: the game booted to its strategy map on the first run.
+Update 1.0.10 (v458752) over the base game, with its 43 DLC (8 with content, the rest licences only). SDK 10.4.1. Koei Tecmo's KTGL engine on NVN. Modules `main`, `subsdk0` (the movie library, NintendoSDK_movie: the MP4 logo, opening and event movies) and `sdk`. Plays on the Mac with a [60 fps mode](#frame-rate). Started from the NSP script's provisional profile and booted to the strategy map on the first run.
 
 ## What it needs
 
@@ -8,8 +8,15 @@ Update 1.0.10 (v458752) over the base game, with its 43 DLC (8 with content, the
 |---|---|---|
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0x0` | [`game.tsv`](game.tsv) | the NPDM declares no system resource (META +0x14 = 0): no virtual address memory; `nninitStartup` sets a heap of the pool − used memory |
 | `mem_used 0x4600000` (70 MB) | `game.tsv` | the rewritten modules take more than the default 64 MB, which `SetHeapSize` checks the request against (the NSP script's measure) |
+| Native 60 Hz timing mode | [`patches.py`](patches.py) | the game selects the 30 Hz row during startup and uses a two-refresh KTGL window interval, a 1/30 s clock and a per-update map cursor step |
 
-No rewriter cuts, host rows or run-time keys.
+## Frame rate
+
+- On 1.0.10, startup initializes the timing mode to 0 at `main+0xc13360`. The game looks up 30 or 60 in its native table and passes the selected rate to the frame limiter at `main+0xc12efc`. Other users of the mode include the menu update at `main+0xb8f524`, which uses the reciprocal as its delta. Selecting mode 1 supplies 60 and 1/60 s to those users.
+- The title builds its own KTGL window config at `main+0xb93218`. It requests two refreshes per present even when the game clock can run at 60 Hz. The patch sets the config to one refresh. The clock at `main+0x1109040` independently adds a literal 1/30 s per update, so the patch also gives it a 1/60 s increment. [FPSLocker's timing research](https://github.com/masagrator/FPSLocker-Warehouse/blob/v4/SaltySD/plugins/FPSLocker/patches/0100ED7012DB2000/1A971CC40B6D5B3F.yaml)
+- The free map cursor computes a distance from the time the stick has been held and the current zoom, then adds it along X and Z once per update. On 1.0.10 the shared distance calculation at `main+0xfc9bd8` loads its divisor of 55,000 via the instruction pair at `main+0xfc9bc4`. The rewriter gives that pair a private divisor of 110,000 at 60 Hz to preserve the cursor's distance per second, including its acceleration as the stick is held.
+- The rewriter applies the timing and cursor changes together after matching the startup, display setup, fixed-step clock and map cursor functions. Both Western builds supplied here, the base game and 1.0.10, match. Other builds keep their original timing if any required function fails to match. The host follows the interval requested by the game.
+- On the Apple M6 Mac mini, 1.0.10 measured 29.97 fps at stock timing and 59.89 fps with the patch during about 20 seconds on the same Sun Jian save at Xiapi. Frame-time p50/p95 went from 33.36/34.77 ms to 16.68/17.88 ms. Across six half-second holds per axis, median cursor travel went from 4,326 to 4,346 world units on X and from 4,326 to 4,429 on Z, a difference of at most 2.4%.
 
 ## Files and shaders
 
@@ -24,7 +31,7 @@ No rewriter cuts, host rows or run-time keys.
 ## Status on the Mac
 
 - From the Koei Tecmo logo and the opening movie, the title, the main menu, Start New (tutorial declined), the scenario list (with the expansion's EP scenarios), officer and scenario settings, Sun Jian in 184's Yellow Turban Rebellion, the opening story and its events (skipped with Plus), to the strategy phase on the 3D hex map: terrain, forests, territory tint, the HUD, the advisor and the Force Commands menu, with no `[RED]` line.
-- 30 fps, as on the Switch (frame time p50 33.2 ms, p95 35.4 ms; GPU 7 ms a frame on the map), sound with no underruns; about 2.7 GB resident on the map, GPU 1.8 GB.
+- The original 30 fps run measured 33.2 ms p50 and 35.4 ms p95 frame time, with 7 ms of GPU time per frame on the map. Sound had no underruns, and the map used about 2.7 GB resident and 1.8 GB of GPU memory.
 - Not reached: the advancement phase. On the first turn X went to the advisor panel (each press showed its next suggestion), not to the phase button.
 
 ## Mac routes
@@ -41,5 +48,6 @@ General host changes first needed here; each applies to every game:
 ## Open
 
 - The iPhone: no IPA built or run yet (the iOS shader libraries are not built).
+- The base build matches the 60 fps patch by disassembly and rewrites successfully. The Mac gameplay check uses 1.0.10.
 - The advancement phase, battles and duels on the Mac.
 - Touch and the iPhone pad layout (above).

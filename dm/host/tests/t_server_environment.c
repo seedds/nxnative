@@ -35,6 +35,7 @@ int dm_net_getaddrinfo(const char *h, const char *s, const void *hint, void **re
 void dm_net_freeaddrinfo(void *ai) { (void)ai; unexpected++; }
 const char *dm_net_gai_strerror(int e) { (void)e; unexpected++; return ""; }
 int dm_sk_errno(void) { unexpected++; return 0; }
+void dm_nifm_set_local_mode(int on) { (void)on; unexpected++; }
 void dm_nifm_submit_wait(void) { unexpected++; }
 uint32_t dm_nifm_config(uint32_t *ip, uint32_t *mask, uint32_t *gw, uint32_t *dns0, uint32_t *dns1) { (void)ip; (void)mask; (void)gw; (void)dns0; (void)dns1; unexpected++; return RES_FAIL; }
 uint32_t dm_nifm_primary(uint32_t *ip) { (void)ip; unexpected++; return RES_FAIL; }

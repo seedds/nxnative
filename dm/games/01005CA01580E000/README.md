@@ -2,7 +2,7 @@
 
 Update 1.0.2 (`v65536`) over the base game, SDK 13.3.2. Atlus GFD / Needle on NVN, with CRI middleware. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`.
 
-**Current:** opening casino gameplay tested on Mac with the complete shader library. The unsigned 1.0.2 IPA is built (15,969,549,546 bytes, about 14.9 GiB). iOS and later battles have not been tested.
+**Current:** update 1.0.2 runs at 60 fps through the opening casino on Mac with the complete shader library. The existing unsigned 1.0.2 IPA predates the 60 fps setting. iOS and later battles have not been tested.
 
 The base game (1.0.0, `v0`) is also playable: on 2026-11-12 a self-contained Mac app was built from `P5R [01005ca01580e000].nsp`, the only NSP, through a profile derived from this one (which registers 1.0.2 alone). Boot, the Thieves Guild network prompt, the opening movie, the title screen, the main menu, the load screen's existing saves, New Game with English voices and the opening casino cutscene rendered at 30 fps with no red line; movement in the casino was not exercised. Its 30,646 shader keys match 1.0.2's, and its shaders were compiled for the Mac with Xcode 27.3's Metal (`--allow-other-metal`, not the chain's tested 27.2).
 
@@ -14,6 +14,13 @@ The base game (1.0.0, `v0`) is also playable: on 2026-11-12 a self-contained Mac
 | `mem_used 0x4c00000` | `game.tsv` | the rewritten modules require 76 MB, exceeding the default 64 MB deducted from the pool |
 | `depth_mode zero` | `game.tsv` | the game sets near = 0, so the offline archive and Mac prebuild use the near-zero vertex entries ([iPhone evidence](#found-on-this-game)) |
 | `pad_layout full` | `game.tsv` | movement and camera use both sticks |
+| Native 60 fps | [`boot_config.xml`](romfs_defaults/app_config/boot_config.xml) | selects the game's frame rate at startup, see [Frame rate](#frame-rate) |
+
+## Frame rate
+
+The packer supplies `app_config/boot_config.xml` with `fps` set to 60 when the game's RomFS omits that optional file. A dump with its own boot config keeps it. The setting depends on Persona 5 Royal's XML schema and can carry across builds that support it. The same file can also be loaded through `DM_ROMFS_OVERLAY` on Mac.
+
+In 1.0.2, the XML reader at `main+0x10a3a50` dispatches `fps` to `main+0x10a41b0`. Startup passes the parsed value to `main+0xf73940`, which updates the native rate used for game timing. The renderer calls its getter at `main+0xf73930` and requests an NVN present interval of `60 / fps` (`main+0xfd431c`), so the host's normal display pacing follows the same setting. With stock files the rate is 30 and the interval is 2. Disassembly confirmed the same option in 1.0.0. Both supplied US RomFS indexes omit the file. Catherine: Full Body also uses GFD, and its executable has no reference to this boot configuration path.
 
 ## Rendering
 
@@ -25,7 +32,7 @@ The base game (1.0.0, `v0`) is also playable: on 2026-11-12 a self-contained Mac
 
 - `CPK/ALL_USEU.CPK` contains 94,631 files, 74,521 CRILAYLA-compressed; `CPK/PATCH1.CPK` contains one USM movie. The host reads the archives through the game's own CRI file system.
 - The available release supports English, French, German, Spanish and Italian language codes. The build defaults to American English.
-- Only the merged update is extracted and registered. Fixed addresses in this note refer to `main` build `d4b150b29a931cd381e2a30318fc299f`.
+- The profile registers the merged update. Fixed addresses in this note refer to `main` build `d4b150b29a931cd381e2a30318fc299f`.
 - The Asian title `01004B10157F2000` v65536 (1.0.2) has the same `main` build but ships `CPK/ALL_ASIA.CPK` instead of `CPK/ALL_USEU.CPK`, and packs from a profile derived under its own title ID, whose marker is taken from its own RomFS ([the finding](../../../docs/reference/packing.md#another-editions-files-lack-the-profiles-romfs-marker)). Its Mac app packed and passed its codesign check; its gameplay and iOS are not tested.
 
 ## Shaders
@@ -40,7 +47,9 @@ The packed app's first launch took about four minutes ([A Mac app](../../../docs
 
 On 2026-10-25, update 1.0.2 was tested on an M4 Pro Mac with Metal API validation enabled. Boot, startup movies, title and language menus, opening dialogue, and casino gameplay rendered. Movement, camera control and the first two platform jumps were exercised. The full-library run exceeded 35 minutes without a crash, missing shader or Metal validation error. Recent casino frame-time windows measured p50 33.33 ms and p95 33.36 ms (about 30 fps); occasional longer frames occurred during the run. Resident memory was about 1.9 GB and GPU allocations about 1.75 GB. This is an opening-sequence check, not a full playthrough.
 
-Build with `scripts/build_ipa_from_nsp.py` pointed at the NSP folder and the local keys file. The output is `Persona5Royal.ipa`; it contains no code signature or provisioning profile. For Mac testing use the generated `<title ID>_build/tools/dmhost` and `patched_v65536`, with `DM_ROOT` set to the build directory, `DM_ROMFS` to `extract/v65536/RomFS`, `DM_MSL_DIR` to `shader/cache`, and `DM_FONT_DIR` to `font`. Set `DM_NVN_SHMAP` to this profile's `shader_map.tsv`, `DM_LANG=en-US`, and writable `DM_SAVE` / `DM_TEMP` directories under the NSP folder. See the [control-file recipe](../../../docs/agents/05-debugging.md) for `DM_CTL`.
+On 2026-12-03, US 1.0.2 ran at 1920×1080 on an Apple M6 Mac mini (macOS 27.2.1, Xcode 27.2), with all 30,646 shader keys rebuilt for Mac on chain `76c93812c3a8`. With the same host and shader libraries, 300-frame title-screen samples went from p50 33.34 ms and p95 33.83 ms with stock RomFS to p50 16.66 ms and p95 17.02 ms with the packed default. Standing gameplay in the opening casino ran at 60.0 fps (p50 16.66 ms and p95 17.07 ms in a 300-frame sample). The native timing probe changed from 30 fps and divisor 2 to 60 fps and divisor 1. The two opening movies played at about 30 source pictures per second in both runs. Both runs reached the 3D casino without a red line.
+
+Build with `scripts/build_ipa_from_nsp.py` pointed at the NSP folder and the local keys file. The unsigned iOS output is `Persona5Royal.ipa`. For Mac testing build with `--platform mac` and use the command the script prints. It selects `extract/v65536/RomFS.defaults.img` when the packer supplied the boot config. See the [control-file recipe](../../../docs/agents/05-debugging.md) for `DM_CTL`.
 
 Choose offline mode at the network prompt, then New Game and English voices. Advance the opening dialogue; Plus shows and confirms movie skipping. In the casino, the left stick moves, the right stick controls the camera, and A jumps at marked platform edges.
 
@@ -55,7 +64,7 @@ Choose offline mode at the network prompt, then New Game and English voices. Adv
 
 ## Open
 
-- Rebuild the complete game libraries and host on the current upstream chain, then repeat gameplay validation.
+- Test the 60 fps setting at runtime on the 1.0.0 base game.
 - Test battles, later story scenes and save/load over a longer playthrough.
 - `SetRenderEnableConditional` still reports that the host draws unconditionally. No visual failure was identified in the tested opening; conditional rendering remains unvalidated.
 - Device validation remains for the user after sideloading.

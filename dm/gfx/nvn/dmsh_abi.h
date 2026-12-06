@@ -83,6 +83,7 @@
 // before the address B, then B plus the words from it on, at u32 2s and 2s + 1 for the binding's storage slot s (its "sbx"); only a shader with such a buffer has the table (GitHub issue #2618)
 #define DMSH_SBLEN_BANK 27
 #define DMSH_SBLEN_SLOTS 32              // storage slots of a table, two u32 each, as uint4s: 256 bytes
+#define DMSH_SBLEN_BYTES 768             // 256 bytes of bounds followed by one uint4 per slot: page table GPU address (lo, hi), first-page word bias, end word
 // The push call's word before the offset names a block of the stage group; c[24] holds block b at b * DMSH_PUSH_SIZE. Block 0 holds the group's constants. Every stage of the
 // group reads block b as bank c[DMSH_PUSH_BANK + b], which the translator maps to c[24] + b * DMSH_PUSH_SIZE (InstEmitAmpere.cs APushBlock); compute also reads block 1 where its
 // c0 layout counts it (control +0xaa, in words, right after block 0's +0xa9). The game chooses the blocks: PRAGMATA pushes 16-byte buffer entries (a 64-bit GPU address, then a
@@ -120,6 +121,8 @@
 #define DMSH_SREG_C2 255                 // a samp_ubo's sreg: its other word, the sampler's, is the driver table's at c2 byte soff, not in a uniform buffer
 #define DMSH_KIND_TEX_C2A "tex_c2a"      // an array of c2 handles the shader indexes at run time: element k = the texture whose c2 word lies at off + 8 k
 #define DMSH_KIND_SAMP_C2A "samp_c2a"    // the same for samplers
+#define DMSH_KIND_TEX_C2D "tex_c2d"      // a dynamic slot array whose handle the translator proved comes only from c2's tables within slots 0..31: element k = slot k
+#define DMSH_KIND_SAMP_C2D "samp_c2d"    // the same for samplers
 #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_QUERY "tex_query"  // registered texture view metadata, indexed by the 20-bit texture ID of a dynamic TXQ
 #define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
@@ -206,6 +209,9 @@
 // GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
 // on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)
 #define DMSH_POOL_MARK_FC 218
+// Sized sparse storage fallback function constant (bool, shaders with dmsh_sparse_storage_* helpers, dmsh_rewrite.py sparse_storage_inline): true compiles out the sparse page-table
+// fallback when every bounded storage/uniform binding fits inside its direct Metal buffer (nvn_mtl.m sbuf_sparse_need_sh, FN_OFF_SPARSE). False or undefined keeps the sparse fallback.
+#define DMSH_SPARSE_OFF_FC 219
 // Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
 // and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220

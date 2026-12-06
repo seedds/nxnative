@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/regress.py: the parts that need no game, GPU or git revision: the MSL interface reader (GitHub issue #283), the [RED] normalization, the routes, and the comparisons
-import concurrent.futures as cf, fcntl, importlib.util, json, os, shutil, subprocess, sys, tempfile, textwrap, time, unittest
+import concurrent.futures as cf, fcntl, importlib.util, json, os, shutil, subprocess, sys, tempfile, textwrap, threading, time, unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -385,6 +385,45 @@ class Regress(unittest.TestCase):
             m = regress.nvn_manifest(d, 1)
         self.assertEqual((m[k]['deleted'], m[k]['lost']), ({'texture2D': 2}, {'layer': 1}))
         self.assertNotIn('deleted', m['f' * 16]); self.assertNotIn('lost', m['f' * 16])
+
+    def test_nvn_manifest_decodes_each_base_reflection_once_and_preserves_edge_cases(self):
+        k_ok, k_bad, k_missing = '0123456789abcdef', '1111111111111111', '2222222222222222'
+        handle = 'translator: Failed to find handle source for bindless access of type "texture2D".'
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / '_b_build.json').write_text(json.dumps([
+                {'key': k_ok, 'st': 'ok'},
+                {'key': k_bad, 'st': 'ok'},
+                {'key': k_missing, 'st': 'ok'},
+            ]))
+            (d / f'{k_ok}_b.json').write_text(json.dumps({
+                'key': k_ok + '_b', 'chain': 'c1', 'chain_metal': 'mac', 'chain_compiler': 'x1',
+                'entries_lost': ['layer'], 'notes': [handle],
+            }))
+            (d / f'{k_ok}_bg0.json').write_text('{not valid json')   # variant raw-byte fallback
+            (d / f'{k_bad}_b.json').write_text('{broken')
+            real_loads = regress.json.loads
+            decode_count = 0
+            def counting_loads(*a, **kw):
+                nonlocal decode_count
+                decode_count += 1
+                return real_loads(*a, **kw)
+            with patch.object(regress.json, 'loads', side_effect=counting_loads):
+                m = regress.nvn_manifest(d, 1)
+            # 1 for _b_build.json + 1 for k_ok_b.json + 1 for k_ok_bg0.json + 1 for k_bad_b.json = 4 total (each base decoded once).
+            self.assertEqual(decode_count, 4)
+            self.assertEqual((m[k_ok]['deleted'], m[k_ok]['lost']), ({'texture2D': 1}, {'layer': 1}))
+            self.assertEqual(m[k_ok]['refl'], regress.refl_hash(d / f'{k_ok}_b.json'))
+            self.assertIn('var', m[k_ok])
+            # Malformed base reflection keeps refl=None with no loss keys; absent base reflection omits refl entirely.
+            self.assertIn('refl', m[k_bad]); self.assertIsNone(m[k_bad]['refl'])
+            self.assertNotIn('deleted', m[k_bad]); self.assertNotIn('lost', m[k_bad])
+            self.assertNotIn('refl', m[k_missing])
+            self.assertNotIn('deleted', m[k_missing]); self.assertNotIn('lost', m[k_missing])
+            # Malformed variant JSON still hashes raw bytes (changing bytes changes var).
+            var_before = m[k_ok]['var']
+            (d / f'{k_ok}_bg0.json').write_text('{still broken!')
+            self.assertNotEqual(regress.nvn_manifest(d, 1)[k_ok]['var'], var_before)
 
     def loss(self, base, cand):
         return regress.chain_diff({'shaders': {k: {'st': 'ok', **e} for k, e in base.items()}}, {'shaders': {k: {'st': 'ok', **e} for k, e in cand.items()}})['losses']
@@ -1107,7 +1146,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 self.assertNotEqual(key5, key4)
                 self.assertEqual((dst5 / 'nro0.patched.bin').read_bytes(), b'patched:nro0-v2')
 
-                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
+                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=bbb\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
 
@@ -1661,6 +1700,108 @@ class HostAndGL(unittest.TestCase):
                 self.assertEqual([x['key'] for x in gr['chain']['newly_failing']], ['gl:aaaabbbbccccdddd_vert'])
                 md = regress.report_md({'baseline': None, 'candidate': None, 'command': 'chain', 'mode': 'static', 'status': 'NEW-FAIL', 'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {g.id: {'secs': {}, **gr}}})
                 self.assertIn('`gl:aaaabbbbccccdddd_vert`', md)
+
+    def _init_disposable_repo(self, td):
+        repo = Path(td) / 'repo'; root = Path(td) / 'root'
+        repo.mkdir(); root.mkdir()
+        def g(*args):
+            subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True)
+        g('init')
+        g('config', 'user.name', 'test')
+        g('config', 'user.email', 'test@example.com')
+        (repo / 'tracked.txt').write_text('base\n')
+        g('add', 'tracked.txt')
+        g('commit', '-m', 'init')
+        return repo, root
+
+    def test_tree_interrupted_copy_legacy_overlay_and_clean_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'first untracked payload\n' * 32, b'second untracked payload\n' * 64
+            (repo / 'extra').mkdir()
+            (repo / 'extra/a.bin').write_bytes(u1)
+            (repo / 'extra/b.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            copied = []
+            def fail_second(src, dst, *a, **kw):
+                copied.append(Path(src).name)
+                if len(copied) == 2:
+                    Path(dst).write_bytes(u2[:5])
+                    raise RuntimeError('interrupted second copy')
+                return real_copy2(src, dst, *a, **kw)
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root):
+                with patch.object(regress.shutil, 'copy2', side_effect=fail_second), self.assertRaisesRegex(RuntimeError, 'interrupted second copy'):
+                    regress.Tree('worktree')
+                # Retry publishes both untracked files intact and stamps completion marker.
+                t = regress.Tree('worktree')
+                self.assertEqual((t.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t.path / 'extra/b.bin').read_bytes(), u2)
+                marker = root / 'trees' / f'{t.id}.ready'
+                self.assertTrue(marker.is_file())
+                # Completed snapshot is reused without recopying.
+                with patch.object(regress.shutil, 'copy2', side_effect=AssertionError('should not recopy')):
+                    t_reuse = regress.Tree('worktree')
+                self.assertEqual(t_reuse.id, t.id)
+                self.assertEqual(t_reuse.path, t.path)
+                # Unmarked legacy overlay with a truncated file is repaired on first reuse and marked ready.
+                marker.unlink()
+                (t.path / 'extra/b.bin').write_bytes(u2[:7])
+                t_repaired = regress.Tree('worktree')
+                self.assertEqual(t_repaired.id, t.id)
+                self.assertEqual((t_repaired.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t_repaired.path / 'extra/b.bin').read_bytes(), u2)
+                self.assertTrue(marker.is_file())
+                # Clean revision preserves <sha12> ID and unmarked clean cache reuse.
+                head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+                clean = regress.Tree('HEAD')
+                self.assertEqual(clean.id, head_sha[:12])
+                self.assertFalse((root / 'trees' / f'{clean.id}.ready').exists())
+                with patch.object(regress, 'git', wraps=regress.git) as wrapped_git:
+                    clean2 = regress.Tree('HEAD')
+                self.assertEqual(clean2.id, clean.id)
+                self.assertFalse(any(call.args[:2] == ('worktree', 'add') for call in wrapped_git.call_args_list))
+
+    def test_tree_concurrent_caller_waits_for_complete_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'alpha-bytes\n' * 16, b'beta-bytes\n' * 48
+            (repo / 'sub').mkdir()
+            (repo / 'sub/one.bin').write_bytes(u1)
+            (repo / 'sub/two.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            first_copied = threading.Event()
+            release_second = threading.Event()
+            copy_calls = []
+            def gated_copy2(src, dst, *a, **kw):
+                copy_calls.append(Path(src).name)
+                if len(copy_calls) == 1:
+                    res = real_copy2(src, dst, *a, **kw)
+                    first_copied.set()
+                    self.assertTrue(release_second.wait(timeout=10), 'writer was not released')
+                    return res
+                return real_copy2(src, dst, *a, **kw)
+            results, errors = {}, []
+            def run_tree(slot):
+                try: results[slot] = regress.Tree('worktree')
+                except BaseException as e: errors.append((slot, e))
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root), patch.object(regress.shutil, 'copy2', side_effect=gated_copy2):
+                writer = threading.Thread(target=run_tree, args=('writer',))
+                writer.start()
+                self.assertTrue(first_copied.wait(timeout=10), 'writer never copied first file')
+                reader = threading.Thread(target=run_tree, args=('reader',))
+                reader.start()
+                # Reader must remain blocked while writer holds the snapshot lock mid-copy.
+                reader.join(timeout=0.2)
+                self.assertTrue(reader.is_alive(), 'concurrent caller returned before snapshot publication completed')
+                release_second.set()
+                writer.join(timeout=10); reader.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(results['writer'].id, results['reader'].id)
+            self.assertEqual(copy_calls, ['one.bin', 'two.bin'])   # reader reused the published snapshot without recopying
+            for slot in ('writer', 'reader'):
+                p = results[slot].path
+                self.assertEqual((p / 'sub/one.bin').read_bytes(), u1)
+                self.assertEqual((p / 'sub/two.bin').read_bytes(), u2)
 
 
 if __name__ == '__main__':

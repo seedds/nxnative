@@ -207,19 +207,31 @@ static void depth_as_color_and_prewarm(NvProg *p) {
     CHECK(fd >= 0, "temporary prewarm list creates");
     if (fd >= 0) {
         pso_key bad = {.samples = 1}, good = {.samples = 1}; bad.cfmt[0] = PSO_D32; good.cfmt[0] = MTLPixelFormatR32Float;
-        pso_skey sbad, sgood; char hbad[sizeof sbad * 2 + 1], hgood[sizeof sgood * 2 + 1];
+        pso_key fz_int = {.samples = 1, .fsfn = (void *)1}, fz_flt = {.samples = 1, .fsfn = (void *)1}, plain_int = {.samples = 1};
+        fz_int.cfmt[0] = fz_flt.cfmt[0] = plain_int.cfmt[0] = MTLPixelFormatR8Unorm;
+        fz_int.cfmt[1] = fz_flt.cfmt[1] = plain_int.cfmt[1] = MTLPixelFormatR32Uint;
+        pso_fz_desc d_int = {.kind = 1, .fbmask = 0x3}, d_flt = {.kind = 1, .fbmask = 0x1};
+        pso_skey sbad, sgood, sfz_int, sfz_flt, splain_int;
+        char hbad[sizeof sbad * 2 + 1], hgood[sizeof sgood * 2 + 1], hfz_int[sizeof sfz_int * 2 + 1], hfz_flt[sizeof sfz_flt * 2 + 1], hplain_int[sizeof splain_int * 2 + 1];
         pso_skey_from(&bad, p->sh[0], p->sh[1], 0, NULL, &sbad); pso_skey_hex(&sbad, hbad);
         pso_skey_from(&good, p->sh[0], p->sh[1], 0, NULL, &sgood); pso_skey_hex(&sgood, hgood);
-        dprintf(fd, "R\t%s\nR\t%s\n", hbad, hgood); close(fd);
+        pso_skey_from(&fz_int, p->sh[0], p->sh[1], 1, &d_int, &sfz_int); pso_skey_hex(&sfz_int, hfz_int);
+        pso_skey_from(&fz_flt, p->sh[0], p->sh[1], 1, &d_flt, &sfz_flt); pso_skey_hex(&sfz_flt, hfz_flt);
+        pso_skey_from(&plain_int, p->sh[0], p->sh[1], 0, NULL, &splain_int); pso_skey_hex(&splain_int, hplain_int);
+        dprintf(fd, "R\t%s\nR\t%s\nR\t%s\nR\t%s\nR\t%s\n", hbad, hgood, hfz_int, hfz_flt, hplain_int); close(fd);
         NSMutableDictionary<NSString *, NSString *> *saved_map = g_shmap;
         g_shmap = [@{@"ds-vs": @"vertex", @"ds-fs": @"pixel"} mutableCopy];
         long lines = 0; NSArray<WarmTask *> *tasks = warm_parse(@[@(tmp)], &lines);
         g_shmap = saved_map;
         unlink(tmp);
-        CHECK(lines == 1 && tasks.count == 1 && tasks[0]->rs.count == 1, "warm_parse drops Depth32Float colour row and keeps valid R32Float row");
-        if (tasks.count == 1 && tasks[0]->rs.count == 1) {
-            pso_skey got; [tasks[0]->rs[0] getBytes:&got length:sizeof got];
-            CHECK(got.k.cfmt[0] == MTLPixelFormatR32Float, "retained warm_parse row has the valid colour format");
+        CHECK(lines == 3 && tasks.count == 1 && tasks[0]->rs.count == 3, "warm_parse drops Depth32Float and integer tile-read rows while keeping valid rows");
+        if (tasks.count == 1 && tasks[0]->rs.count == 3) {
+            pso_skey got0, got1, got2;
+            [tasks[0]->rs[0] getBytes:&got0 length:sizeof got0];
+            [tasks[0]->rs[1] getBytes:&got1 length:sizeof got1];
+            [tasks[0]->rs[2] getBytes:&got2 length:sizeof got2];
+            CHECK(got0.k.cfmt[0] == MTLPixelFormatR32Float && got1.fz && got1.fz_desc.fbmask == 0x1 && !got2.fz && got2.k.cfmt[1] == MTLPixelFormatR32Uint,
+                  "retained warm_parse rows keep float tile-read and non-tile integer rows only");
         }
     }
     mtl_tex_release(&d32); mtl_tex_release(&color);

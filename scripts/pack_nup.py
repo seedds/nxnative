@@ -27,10 +27,9 @@ import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
-try: from compression import zstd
-except ImportError:
-    try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
-    except ImportError: zstd = None
+from decomp import zstd_mod
+try: zstd = zstd_mod()
+except ImportError: zstd = None
 
 
 class Error(Exception): pass
@@ -120,6 +119,15 @@ def shifted_meta(recs):
     return rule, False
 
 
+def _valid_child_name(raw):
+    if raw in (b'', b'.', b'..') or b'/' in raw or b'\0' in raw:
+        return False
+    if os.name != 'posix':
+        filename = os.fsdecode(raw)
+        return Path(filename).name == filename
+    return True
+
+
 class Nup:
     """A validated NUP (SPEC §6.1): the superblock, the TOC's SHA-256, every record's bounds. File content is checked against its SHA-256 as it is read"""
     def __init__(self, path):
@@ -170,6 +178,16 @@ class Nup:
         for s in self.slots:
             if s >= self.ndirs + nfiles: raise Error(f'{self.path}: child {s} out of bounds')
         self._acyclic()
+        # NUP names are labels (§6.1). Reject non-component child names before any consumer uses them as host paths.
+        checked = bytearray(self.ndirs + nfiles)
+        for _, first, count in self.dirs:
+            for s in self.slots[first:first + count]:
+                if checked[s]: continue
+                checked[s] = 1
+                child = self.dirs[s][0] if s < self.ndirs else self.files[s - self.ndirs][0]
+                if not _valid_child_name(child):
+                    kind = 'folder' if s < self.ndirs else 'file'
+                    raise Error(f'{self.path}: invalid {kind} name {child!r}')
         for k in self.packages:
             if k.root >= self.ndirs or any(d != NO_DIR and d >= self.ndirs for d in (k.exefs, k.romfs)) or k.meta_size and k.meta_off + k.meta_size > fsize:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
@@ -342,7 +360,13 @@ def scan(n, program=None):
     app, base, vers = layout.pop(program)
     n.application, n.siblings, n.multi_program = owner[app], layout, multi_program
     newest = [vers[v] for v in sorted(vers, reverse=True)] + ([base] if base else []) + [k for _, b, vs in layout.values() for k in [*vs.values(), *([b] if b else [])]]
-    n.aoc_base = next((a for k in newest if (a := nacp_ids(k)[1]) is not None), n.application + 0x1000)
+    n.aoc_base = next((a for k in newest if (a := nacp_ids(k)[1]) is not None), None)
+    if n.aoc_base is None:
+        n.aoc_base = n.application + 0x1000
+        # No NACP: a Switch 2 Edition's upgrade add-on keeps the Switch 1 application's ID (01xx...), which the Switch 2 program's ID (04xx...) does not give
+        s1 = (n.application & ~(0xFF << 56) | 0x01 << 56) + 0x1000
+        addons = [k.title_id for k in n.packages if k.kind == ADDON]
+        if n.application >> 56 == 0x04 and addons and all(0 < t - s1 <= 2000 for t in addons): n.aoc_base = s1
     dlc = {}
     for k in n.packages:
         if k.kind != ADDON: continue
@@ -371,14 +395,7 @@ def romfs_bytes(n, k, base):   # the bytes of the images packing version k write
 
 
 def exefs(n, k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
-    files = []
-    for name, isdir, i in n.children(k.exefs):
-        if isdir: continue
-        # NUP names are labels (§6.1). Validate them before using them as host paths.
-        filename = os.fsdecode(name)
-        if filename in ('', '.', '..') or '\0' in filename or Path(filename).name != filename:
-            raise Error(f'{n.path}: invalid ExeFS name {name!r}')
-        if not name.startswith(b'.'): files.append((name, i))
+    files = [(name, i) for name, isdir, i in n.children(k.exefs) if not isdir and not name.startswith(b'.')]
     def same():
         if not dst.is_dir() or {os.fsencode(p.name) for p in dst.iterdir()} != {name for name, _ in files}: return False
         def sha(f):

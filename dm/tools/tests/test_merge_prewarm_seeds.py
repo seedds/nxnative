@@ -21,11 +21,15 @@ UPDATE_COMPUTE = '0000000000000007_b'
 UPDATE_BUILD = 'a' * 32
 
 
-def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0):
-    # Shader names in the vertex and optional fragment slots of pso_skey, with optional attachment formats.
+def key(shader, stage=0, fragment='', fs_stage=1, cfmt0=0, dfmt=0, sfmt=0, *, cfmt=None, merged=0, fz=0, fz_kind=0, fbmask=0):
+    # Shader names in the vertex and optional fragment slots of pso_skey, with optional attachment formats and tile-read metadata.
     body = bytearray(462)
-    # pso_skey layout: header (50 bytes before body), then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140).
-    body[54:58] = cfmt0.to_bytes(4, 'little')
+    # pso_skey layout: header (50 bytes before body): body[0]=merged, body[1]=fz, body[2]=fz_desc.kind, body[3]=fz_desc.fbmask,
+    # then 54 bytes to k.cfmt[0] (offset 104), 86 to dfmt (136), 90 to sfmt (140).
+    body[0], body[1], body[2], body[3] = merged, fz, fz_kind, fbmask
+    formats = list(cfmt) if cfmt is not None else [cfmt0]
+    for index, fmt in enumerate(formats):
+        body[54 + index * 4:58 + index * 4] = fmt.to_bytes(4, 'little')
     body[86:90] = dfmt.to_bytes(4, 'little')
     body[90:94] = sfmt.to_bytes(4, 'little')
     return (shader.encode().ljust(24, b'\0') + fragment.encode().ljust(24, b'\0')
@@ -493,8 +497,12 @@ class ImportSeeds(unittest.TestCase):
 
     def test_rejects_non_color_renderable_and_invalid_attachment_formats(self):
         good = f'R\t{key(SECOND_VERTEX, cfmt0=55, dfmt=252)}'
+        good_fz_flt = f'R\t{key(SECOND_VERTEX, cfmt=(92, 92, 10, 53), merged=1, fz=1, fz_kind=1, fbmask=0x4)}'
+        bad_fz_int = f'R\t{key(SECOND_VERTEX, cfmt=(92, 92, 10, 53), merged=1, fz=1, fz_kind=1, fbmask=0xc)}'
         bad_capture = self.upload(
             good,
+            good_fz_flt,
+            bad_fz_int,                                 # R32Uint read from the tile as float (#3741)
             f'R\t{key(SECOND_VERTEX, cfmt0=252)}',      # Depth32Float in colour slot 0 (#3462)
             f'R\t{key(SECOND_VERTEX, cfmt0=130)}',      # BC1 in colour slot 0
             f'R\t{key(SECOND_VERTEX, dfmt=70)}',        # RGBA8Unorm in depth slot
@@ -502,10 +510,46 @@ class ImportSeeds(unittest.TestCase):
             f'M\t{TASK}\t{key(MESH, 4, cfmt0=252)}',    # Depth32Float in mesh colour slot 0
         )
         applied = self.run_import('--apply').stdout
-        self.assertIn('1 added, 5 invalid pipeline', applied)
-        self.assertIn(good + '\n', self.read_manifest())
-        self.assertNotIn(key(SECOND_VERTEX, cfmt0=252), self.read_manifest())
+        self.assertIn('2 added, 6 invalid pipeline', applied)
+        text = self.read_manifest()
+        self.assertIn(good + '\n', text)
+        self.assertIn(good_fz_flt + '\n', text)
+        self.assertNotIn(bad_fz_int, text)
+        self.assertNotIn(key(SECOND_VERTEX, cfmt0=252), text)
         self.assertTrue(bad_capture.is_file())
+
+    def test_rejects_nonzero_padding_and_deduplicates_dirty_blend_pad(self):
+        # pso_key starts at offset 88 in pso_skey: sparse is at byte 510, pso_pad at byte 511, skey alignment pad at 86..87.
+        # blend_en is at k+60 (offset 148), blend[0] is at k+72 (offset 160..167, upper 17 bits 47..63 are pad).
+        def mutate(hex_key, offset, data):
+            raw = bytearray.fromhex(hex_key)
+            raw[offset:offset + len(data)] = data
+            return raw.hex()
+
+        clean_r = key(SECOND_VERTEX, cfmt0=80)
+        clean_r = mutate(clean_r, 148, (1).to_bytes(4, 'little'))
+        clean_r = mutate(clean_r, 160, (0x0000000486021828).to_bytes(8, 'little'))
+        dirty_blend_r = mutate(clean_r, 160, (0x48d2800486021828).to_bytes(8, 'little'))
+        bad_pad_r = mutate(clean_r, 511, b'\x01')
+        bad_gap_r = mutate(clean_r, 86, b'\x01')
+        bad_pad_m = mutate(key(MESH, 4, cfmt0=80), 511, b'\x01')
+
+        capture = self.upload(
+            f'R\t{clean_r}',
+            f'R\t{dirty_blend_r}',
+            f'R\t{bad_pad_r}',
+            f'R\t{bad_gap_r}',
+            f'M\t{TASK}\t{bad_pad_m}',
+        )
+        applied = self.run_import('--apply').stdout
+        self.assertIn('1 added, 1 duplicate, 3 invalid pipeline', applied)
+        text = self.read_manifest()
+        self.assertIn(f'R\t{clean_r}\n', text)
+        self.assertNotIn(dirty_blend_r, text)
+        self.assertNotIn(bad_pad_r, text)
+        self.assertNotIn(bad_gap_r, text)
+        self.assertNotIn(bad_pad_m, text)
+        self.assertTrue(capture.is_file())
 
     def test_rejected_push_keeps_capture(self):
         bare = self.init_origin()

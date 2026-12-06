@@ -61,7 +61,8 @@ enum PrewarmUpload {
     static var bundledShaderMap: URL? {
         guard let res = Bundle.main.resourceURL else { return nil }
         let fm = FileManager.default
-        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path) { return nil }
+        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path)
+            || fm.fileExists(atPath: res.appendingPathComponent("dm/programs.tsv").path) { return nil }
         let map = res.appendingPathComponent("dm/shader_map.tsv")
         return fm.fileExists(atPath: map.path) ? map : nil
     }
@@ -338,10 +339,17 @@ enum PrewarmManifestUpdate {
     static var available: Bool {
         guard sourceURL != nil, destinationFile != nil, let res = Bundle.main.resourceURL else { return false }
         let fm = FileManager.default
-        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path) { return false }
+        if fm.fileExists(atPath: res.appendingPathComponent("dm/programs.txt").path)
+            || fm.fileExists(atPath: res.appendingPathComponent("dm/programs.tsv").path) { return false }
         if fm.fileExists(atPath: res.appendingPathComponent("dm/c1_full.tsv").path) { return true }
-        if let msl = try? fm.contentsOfDirectory(atPath: res.appendingPathComponent("msl").path),
-           msl.contains(where: { $0.hasPrefix("b-") }) { return true }
+        let mslDirs = [
+            Bundle.main.builtInPlugInsURL?.appendingPathComponent("ShaderLibraries.bundle/Contents/Resources/msl"),
+            res.appendingPathComponent("msl")
+        ].compactMap { $0 }
+        for dir in mslDirs {
+            if let msl = try? fm.contentsOfDirectory(atPath: dir.path),
+               msl.contains(where: { $0.hasPrefix("b-") }) { return true }
+        }
         return false
     }
 

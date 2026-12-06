@@ -23,7 +23,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     id<MTLBuffer> c0 = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
     id<MTLBuffer> map = [dev newBufferWithLength:DMSH_GMEM_MAP_ENTRIES * DMSH_GMEM_MAP_ENTRY options:MTLResourceStorageModeShared];
     id<MTLBuffer> log = [dev newBufferWithLength:DMSH_GMEM_MAP_ENTRIES / 8 options:MTLResourceStorageModeShared];
-    id<MTLBuffer> sblen = [dev newBufferWithLength:DMSH_SBLEN_SLOTS * 8 options:MTLResourceStorageModeShared];
+    id<MTLBuffer> sblen = [dev newBufferWithLength:DMSH_SBLEN_BYTES options:MTLResourceStorageModeShared];
     uint32_t *words = data.contents, *cb = c0.contents;
     for (int i = 0; i < 1024; i++) words[i] = 0xabcd0000u + (uint32_t)i;
     memset(log.contents, 0, log.length);

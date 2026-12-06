@@ -57,6 +57,7 @@ class ReadImage(unittest.TestCase):
         self.assertEqual([name for name, _ in img.children(0)], ['a', 'data'])
         with self.assertRaises(NotADirectoryError): img.children(img.find('a'))
 
+    @unittest.skipUnless(hasattr(os, 'pread'), 'descriptor reuse requires os.pread')
     def test_scan_reuses_descriptors_and_closes_the_backing_on_error(self):
         with patch.object(romfs._os, 'dup', wraps=romfs._os.dup) as duplicate:
             with self.assertRaisesRegex(RuntimeError, 'stop scan'), romfs.reuse_descriptors([self.image]):
@@ -110,11 +111,19 @@ class ReadImage(unittest.TestCase):
 
     def test_unbuffered_read_clamps_and_avoids_overreading(self):
         sizes = []
-        real_pread = romfs._os.pread
-        def spy_pread(fd, n, off):
-            sizes.append(n)
-            return real_pread(fd, n, off)
-        with patch.object(romfs._os, 'pread', side_effect=spy_pread):
+        if hasattr(romfs._os, 'pread'):
+            real_pread = romfs._os.pread
+            def spy_pread(fd, n, off):
+                sizes.append(n)
+                return real_pread(fd, n, off)
+            spy_attr, spy = 'pread', spy_pread
+        else:
+            real_read = romfs._os.read
+            def spy_read(fd, n):
+                sizes.append(n)
+                return real_read(fd, n)
+            spy_attr, spy = 'read', spy_read
+        with patch.object(romfs._os, spy_attr, side_effect=spy):
             with romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as f:
                 self.assertEqual(f.read(32), self.data[:32])
                 self.assertEqual(f.read(0), b'')
@@ -126,6 +135,124 @@ class ReadImage(unittest.TestCase):
                 self.assertEqual(f.read(-1), b'prefix!')
                 self.assertEqual(f.read(), b'')
         self.assertEqual(sizes, [32, 6, 7])
+
+    def test_binary_contents_are_preserved_across_partial_reads(self):
+        # Text-mode reads on Windows translate CRLF and treat 0x1a as EOF.
+        data = b'\r\n\x1a\x00\xff' * 1024
+        (self.src / 'data/binary').write_bytes(data)
+        romfs_image.pack(self.src, self.image)
+        o_binary = getattr(os, 'O_BINARY', 0x80000000)
+        seen_flags = []
+        real_open = romfs._os.open
+        def spy_open(path, flags):
+            seen_flags.append(flags)
+            return real_open(path, flags if hasattr(os, 'O_BINARY') else flags & ~o_binary)
+        class _BinaryOS:
+            O_BINARY = o_binary
+            open = staticmethod(spy_open)
+            def __getattr__(self, name): return getattr(os, name)
+        with patch.object(romfs, '_os', _BinaryOS()):
+            with romfs.open(self.virtual / 'data/binary', 'rb') as f:
+                self.assertEqual(f.read(7), data[:7])
+                f.seek(5)
+                self.assertEqual(f.read(), data[5:])
+        self.assertTrue(seen_flags and all(flag & o_binary for flag in seen_flags))
+
+    def test_seek_read_fallback_preserves_independent_cursors_and_both_read_apis(self):
+        # Without os.pread, readers must not share a duplicated descriptor's OS cursor, and both read() and readinto() must work.
+        read_sizes, dup_calls = [], []
+        class _NoPreadOS:
+            def __getattr__(self, name):
+                if name == 'pread': raise AttributeError(name)
+                if name == 'dup':
+                    def spy_dup(fd): dup_calls.append(fd); return os.dup(fd)
+                    return spy_dup
+                if name == 'read':
+                    def spy_read(fd, n): read_sizes.append(n); return os.read(fd, n)
+                    return spy_read
+                return getattr(os, name)
+        with patch.object(romfs, '_os', _NoPreadOS()):
+            with romfs.reuse_descriptors([self.image]):
+                with romfs.open(self.virtual / 'a', 'rb', buffering=0) as a, romfs.open(self.virtual / 'data/archive', 'rb', buffering=0) as b:
+                    self.assertNotEqual(a.fileno(), b.fileno())
+                    self.assertEqual(a.read(3), b'pre')
+                    a_cursor = os.lseek(a.fileno(), 0, os.SEEK_CUR)
+                    self.assertEqual(b.read(8), self.data[:8])
+                    # Reading b must not disturb a's OS file offset.
+                    self.assertEqual(os.lseek(a.fileno(), 0, os.SEEK_CUR), a_cursor)
+                    buf = bytearray(4)
+                    self.assertEqual(a.readinto(buf), 4)
+                    self.assertEqual(bytes(buf), b'fix!')
+                    self.assertEqual(a.readinto(buf), 0)
+                    b.seek(len(self.data) - 6)
+                    self.assertEqual(b.read(1 << 30), self.data[-6:])
+                    self.assertEqual(b.read(16), b'')
+                with self.assertRaises(ValueError): a.read(1)
+                with self.assertRaises(ValueError): a.readinto(bytearray(1))
+                with romfs.open(self.virtual / 'data/archive', 'rb') as buffered:
+                    self.assertEqual(buffered.read(12), self.data[:12])
+                    buffered.seek(-5, 2)
+                    self.assertEqual(buffered.read(), self.data[-5:])
+                (self.src / 'a').write_bytes(b'replaced')
+                romfs_image.pack(self.src, self.image)
+                self.assertEqual((self.virtual / 'a').read_bytes(), b'replaced')
+        self.assertEqual(dup_calls, [])
+        self.assertEqual(read_sizes[:4], [3, 8, 4, 6])
+
+    def test_resolve_normalizes_windows_separators(self):
+        real_stat = os.stat(self.image)
+        real_img = romfs.Image(self.image)
+        def check_prefix(prefix):
+            seen_stat, seen_img = [], []
+            class _WinPath:
+                @staticmethod
+                def abspath(p): return p
+                def __getattr__(self, name): return getattr(os.path, name)
+            class _WinOS:
+                sep = '\\'
+                path = _WinPath()
+                @staticmethod
+                def stat(p):
+                    seen_stat.append(p)
+                    if p == prefix: return real_stat
+                    raise FileNotFoundError(p)
+                def __getattr__(self, name): return getattr(os, name)
+            def fake_image(path, identity):
+                seen_img.append(path)
+                return real_img if path == prefix else None
+            with patch.object(romfs, '_os', _WinOS()), patch.object(romfs, '_image', side_effect=fake_image):
+                resolved = romfs._resolve(prefix + r'\data\archive')
+            self.assertEqual(resolved, (real_img, 'data/archive'))
+            self.assertEqual(seen_stat, [prefix])
+            self.assertEqual(seen_img, [prefix])
+        for prefix in (r'C:\game\RomFS.img', r'\\?\C:\game\RomFS.img'):
+            with self.subTest(prefix=prefix):
+                check_prefix(prefix)
+
+    def test_shader_sources_use_portable_labels_for_images_and_dlc(self):
+        # Profile shader_groups and output tables use '/' even on Windows.
+        with patch.dict(os.environ, DM_GAME='010020D01AD24000'):
+            import shader_split
+        for tag in ('', 'aoc/0'):
+            folder = [label for _, label in shader_split.source_files(str(self.src), tag)]
+            image = [label for _, label in shader_split.source_files(str(self.virtual), tag)]
+            self.assertEqual(folder, image)
+            self.assertIn((tag + '/' if tag else '') + 'data/archive', image)
+            self.assertTrue(all('\\' not in label for label in image))
+        # Also exercise backslash normalization on POSIX hosts.
+        class _WinPath:
+            @staticmethod
+            def join(*parts): return '\\'.join(parts)
+            @staticmethod
+            def relpath(p, start): return p[len(start) + 1:]
+        class _WinOS:
+            sep = '\\'
+            path = _WinPath()
+            @staticmethod
+            def walk(top): yield top + '\\data', [], ['archive']
+        with patch.object(shader_split, 'os', _WinOS()):
+            self.assertEqual(shader_split.source_files(r'C:\RomFS.img', 'aoc/0'),
+                             [(r'C:\RomFS.img\data\archive', 'aoc/0/data/archive')])
 
     def test_build_scanners_discover_the_same_inputs_from_image_and_folder(self):
         import gl_shaders

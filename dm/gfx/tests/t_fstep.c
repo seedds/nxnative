@@ -40,6 +40,22 @@ static void gpu_frame_at(sim *m, nvn_fgpu *g, double gpu, double w, int kmin, in
 static void gpu_frame(sim *m, nvn_fgpu *g, double gpu, double w) { gpu_frame_at(m, g, gpu, w, 1, 3); }
 
 int main(void) {
+    {
+        const uint64_t frames[] = {18700000, 22000000, 16500000, 16833333, 21000000, 33000000};
+        double game = 0, wall = 0, remainder = 0;
+        int step, whole = 0;
+        for (int n = 0; n < 600; ++n) {
+            uint64_t ns = frames[n % 6];
+            game += nvn_fstep_elapsed(ns, 0, &remainder, &step) / 30.0;
+            wall += ns / 1e9; whole += step;
+        }
+        check(fabs(game - wall) < 1e-6, "elapsed clock conserves time through sustained overload and jitter");
+        check(fabs(whole - wall * 60) < 0.5, "integer consumers get the nearest cumulative number of elapsed vsyncs");
+        check(fabs(nvn_fstep_elapsed(18700000, 0, &remainder, &step) - 0.561) < 1e-6, "18.7 ms at the 60 cap advances 0.561 of a 30 Hz game tick");
+        check(nvn_fstep_elapsed(80000000, 0, &remainder, &step) == 1.5, "a single long physics step is bounded to 50 ms");
+        check(nvn_fstep_elapsed(2000000000, 0, &remainder, &step) == 0.5 && step == 1 && remainder == 0 &&
+              nvn_fstep_elapsed(20000000, 1, &remainder, &step) == 0.5, "a pause or clock transition starts with one nominal interval");
+    }
     {   // 120 fps (hle_nvn.c fps_high): kmin 1, kmax 2, in ticks of 1/120 s. The target follows the hold, so a hold above what frames take is the game at the right speed
         sim m = {0}; m.s.per_vsync = 2; m.s.no_payback = 1;
         run(&m, 120, 0.7, 1, 2, 0); check(m.s.k == 1, "120 fps: frames of 5.8 ms hold 120");
@@ -995,6 +1011,106 @@ int main(void) {
         snprintf(b, sizeof b, "menu visit keeps ratio_at (%d); short held re-probe (< 8 s) keeps ratio_at (%d) and doubles rhold (%.0f → %.0f)",
                  kept_after_menu, g.ratio_n[1][2] == n0, rh0 / 60, m.s.rhold / 60);
         check(kept_after_menu && in_p2 && g.ratio_n[1][2] == n0 && g.ratio_at[1][2] == r0 && m.s.rhold == 2 * rh0, b);
+    }
+    {   // Snapshot screen-lag epoch boundary (nvn_fstep_screen_verdict): hold change at present P guards pre-step intervals (pn < P) and the straddling interval P − 1 → P (pn == P),
+        // and judges the first wholly post-step interval P → P + 1 (pn == P + 1). Also checks startup (P = 1), dropped frames (a < 0), and slow_bits reset/trigger
+        nvn_fstep_screen sc = {0};
+        nvn_fstep_screen_note_hold(&sc, 1, 1);   // initial hold at present 1: pn = 2 at present 10 is already fresh
+        int v_start_ok = nvn_fstep_screen_verdict(&sc, 2, 1.0167, 1.0, 16.67, 0);
+        int v_start_late = nvn_fstep_screen_verdict(&sc, 3, 1.0334, 1.0, 16.67, 0);
+        int v_start_drop = nvn_fstep_screen_verdict(&sc, 4, -1.0, 1.0, 16.67, 0);
+        for (uint64_t i = 0; i < 11; i++) nvn_fstep_screen_verdict(&sc, 5 + i, 1.0167, 1.0, 16.67, 1);   // 11 late starts before step
+        nvn_fstep_screen_note_hold(&sc, 2, 100);   // hold changed 1 → 2 at present 100
+        int v_pre_late = nvn_fstep_screen_verdict(&sc, 99, 1.0500, 1.0, 16.67, 1);      // pn < P: late pre-step interval guarded; 1st late start after reset does not hit 12
+        int v_pre_drop = nvn_fstep_screen_verdict(&sc, 99, -1.0, 1.0, 16.67, 0);        // pn < P: dropped pre-step present guarded
+        int v_strad_late = nvn_fstep_screen_verdict(&sc, 100, 1.0500, 1.0, 33.33, 0);   // pn == P: straddling P − 1 → P interval guarded
+        int v_strad_drop = nvn_fstep_screen_verdict(&sc, 100, -1.0, 1.0, 33.33, 0);     // pn == P: dropped transition present guarded
+        int v_post_ok = nvn_fstep_screen_verdict(&sc, 101, 1.0333, 1.0, 33.33, 0);      // pn == P + 1: first clean post-step interval (on time)
+        int v_post_late = nvn_fstep_screen_verdict(&sc, 101, 1.0500, 1.0, 33.33, 0);    // pn == P + 1: first clean post-step interval (late)
+        int v_post_drop = nvn_fstep_screen_verdict(&sc, 101, -1.0, 1.0, 33.33, 0);      // pn == P + 1: first clean post-step interval (dropped)
+        nvn_fstep_screen_note_hold(&sc, 1, 200);   // reset slow_bits on new hold
+        int v_slow11 = 0, v_slow12 = 0;
+        for (uint64_t i = 0; i < 12; i++) {
+            int v = nvn_fstep_screen_verdict(&sc, 201 + i, 1.0167, 1.0, 16.67, 1);
+            if (i == 10) v_slow11 = v;
+            if (i == 11) v_slow12 = v;
+        }
+        check(v_start_ok == 1 && v_start_late == 2 && v_start_drop == 2 && v_pre_late == 1 && v_pre_drop == 1
+              && v_strad_late == 1 && v_strad_drop == 1 && v_post_ok == 1 && v_post_late == 2 && v_post_drop == 2
+              && v_slow11 == 1 && v_slow12 == 2,
+              "snapshot screen epoch: guards pn < P and straddling pn == P, evaluates pn == P + 1, resets/triggers slow_bits");
+    }
+    {   // End-to-end 8-present snapshot lag pipeline: both 60 Hz vsyncs (1 → 2) and 120 Hz t120 ticks (2 → 4, OoT control route) must not cascade to 3 / 6 on stale pre-step
+        // late intervals, while genuine post-step lateness once P + 1 reaches the screen still steps up cleanly
+        for (int t120 = 0; t120 <= 1; t120++) {
+            nvn_fstep s = {0}; s.t120 = t120; s.per_vsync = t120 ? 2 : 1;
+            nvn_fstep_screen sc = {0};
+            const int u = t120 ? 2 : 1, kmin = u, kmax = 3 * u;
+            const double tick_ms = t120 ? (1000.0 / 120.0) : (1000.0 / 60.0);
+            double pres_t[256] = {0}; int hold_at[256] = {0};
+            double now_s = 1.0; int max_k_phase1 = 0, step1_p = 0, step2_p = 0;
+            for (int p = 1; p <= 120; p++) {
+                int k = s.k ? s.k : kmin;
+                // Presents 1..20: on time at kmin; 21..60: 28 ms work (late at kmin, fits 2*u -> must step once to 2*u and hold there without cascading to 3*u);
+                // 61..120: 46 ms work (genuinely late at 2*u -> must step 2*u → 3*u once post-step intervals reach the screen)
+                double work_ms = p <= 20 ? 12.0 : p <= 60 ? 28.0 : 46.0;
+                double shown_ms = work_ms > k * tick_ms ? work_ms : k * tick_ms;
+                double shown = shown_ms / tick_ms, cost = work_ms / tick_ms;
+                if (p > 9) {
+                    uint64_t pn = (uint64_t)(p - 8);
+                    int ek = hold_at[pn] > hold_at[pn - 1] ? hold_at[pn] : hold_at[pn - 1];
+                    double expect_ms = (ek ? ek : kmin) * tick_ms;
+                    s.screen = nvn_fstep_screen_verdict(&sc, pn, pres_t[pn], pres_t[pn - 1], expect_ms, shown > k + FSTEP_LATE * u);
+                }
+                int k0 = s.k;
+                nvn_fstep_next(&s, shown, cost, kmin, kmax, 0, 0);
+                nvn_fstep_screen_note_hold(&sc, s.k, (uint64_t)p);
+                if (k0 && s.k > k0) { if (!step1_p) step1_p = p; else if (!step2_p) step2_p = p; }
+                if (p <= 60 && s.k > max_k_phase1) max_k_phase1 = s.k;
+                now_s += shown_ms / 1e3;
+                pres_t[p] = now_s;
+                hold_at[p] = s.k;
+            }
+            snprintf(b, sizeof b, "snapshot lag pipeline (%s): steps to %d at p=%d without cascading (max %d in phase 1), then steps to %d at p=%d on real post-step lag",
+                     t120 ? "t120 ticks" : "vsyncs", 2 * u, step1_p, max_k_phase1, 3 * u, step2_p);
+            check(step1_p > 20 && max_k_phase1 == 2 * u && step2_p > 60 && s.k == 3 * u, b);
+        }
+    }
+    {   // Unconditional epoch recording: a hold change during a stalled display link (when screen verdict is skipped) still guards pre-step and straddling intervals once active again
+        nvn_fstep_screen sc = {0};
+        nvn_fstep_screen_note_hold(&sc, 1, 1);
+        nvn_fstep_screen_note_hold(&sc, 2, 50);   // changed at P = 50 while link stalled (no verdict called at P = 51..54)
+        int v55 = nvn_fstep_screen_verdict(&sc, 47, 1.0500, 1.0, 16.67, 0);   // P = 55, pn = 47 < 50: guarded
+        int v58 = nvn_fstep_screen_verdict(&sc, 50, 1.0500, 1.0, 33.33, 0);   // P = 58, pn = 50 == 50 (straddling): guarded
+        int v59 = nvn_fstep_screen_verdict(&sc, 51, 1.0500, 1.0, 33.33, 0);   // P = 59, pn = 51 > 50: evaluated (late)
+        check(v55 == 1 && v58 == 1 && v59 == 2, "snapshot screen epoch: hold change during link stall still guards until pn == P + 1");
+    }
+    {   // A failed probe from hold 2 must return at most to hold 2 (pk clamp), never jump 2 → 1 → 3 on a cold GPU or spike; sustained 2.4-vsync frames then step 2 → 3 at hold 2
+        sim m = {0}; run(&m, 60, 0.5, 1, 3, 0); run(&m, 30, 1.4, 1, 3, 0);
+        m.slow = 1;
+        for (int i = 0; i < 400 && !m.s.probe; i++) run(&m, 1, 1.4, 1, 3, 0);
+        int probed = m.s.probe == 1 && m.s.k == 1;
+        run(&m, FSTEP_GRACE + 3, 2.4, 1, 3, 0);
+        int ret2 = m.s.k == 2 && m.s.failed >= 1;
+        run(&m, 30, 2.4, 1, 3, 0);   // if hold 2 truly cannot hold 2.4 vsyncs, it still steps cleanly 2 → 3
+        snprintf(b, sizeof b, "failed probe from hold 2 with 2.4-vsync frames returns to hold 2 (%d), then steps to 3 if sustained (k %d)", ret2, m.s.k);
+        check(probed && ret2 && m.s.k == 3, b);
+    }
+    {   // Failed probe pk clamp in t120 ticks: 4 → 2 returns at most to 4; cap_probe from 40 fps (odd 3 ticks) to 60 fps (kmin 2, q 2) rounds pk up to even 4 ticks, never odd 3 or 6
+        sim m = {0}; m.s.t120 = 1; m.s.per_vsync = 2;
+        run(&m, 60, 1.0, 2, 6, 0); run(&m, 30, 2.8, 2, 6, 0);
+        m.slow = 1;
+        for (int i = 0; i < 400 && !m.s.probe; i++) run(&m, 1, 2.8, 2, 6, 0);
+        int p4 = m.s.probe == 1 && m.s.k == 2;
+        run(&m, FSTEP_GRACE + 3, 5.0, 2, 6, 0);
+        int ret4 = m.s.k == 4;
+        sim c = {0}; c.s.t120 = 1; c.s.per_vsync = 2;
+        run(&c, 60, 2.0, 3, 4, 0);   // steady at 40 fps (3 ticks)
+        run(&c, 1, 2.0, 2, 6, 0);    // 60 fps movie starts: cap_probe 3 → 2 (q = 2)
+        int pc = c.s.probe == 1 && c.s.k == 2 && c.s.pk == 3;
+        run(&c, FSTEP_GRACE + 3, 5.0, 2, 6, 0);   // fails at 5.0 ticks: must land on even 4, not odd 3 or 6
+        snprintf(b, sizeof b, "failed probe pk clamp in t120 ticks: 4→2→%d and 40→60 cap_probe 3→2→%d (even, never 3 or 6)", m.s.k, c.s.k);
+        check(p4 && ret4 && pc && c.s.k == 4, b);
     }
     printf("== %d checks, %d failed ==\n", checks, fail);
     return fail != 0;

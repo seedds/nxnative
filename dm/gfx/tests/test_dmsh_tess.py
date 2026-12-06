@@ -43,6 +43,16 @@ def fixture(out):
 
 
 class TessText(unittest.TestCase):
+    def test_domain_control_layouts(self):
+        expected = {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'}
+        for version, size, base in ((1, 0x880, 0x738), (0xc9, 0xe0, 0x58)):
+            with self.subTest(version=version):
+                control = bytearray(size)
+                struct.pack_into('<2I', control, 0, 0x98761234, version)
+                struct.pack_into('<4I', control, base, 0x0007, 0x0202, 0, 0x0901)
+                self.assertEqual(dmsh_tess.control_mode(control), expected)
+                self.assertIsNone(dmsh_tess.control_mode(control[:base + 0xf]))
+
     def test_host_kernel_starts_with_the_shared_layout(self):
         self.assertTrue(host_kernel().startswith(HEAD + dmsh_tess.TESS_MSL),
                         'nvn_tess.inc k_tess_msl must start with dmsh_tess.TESS_MSL: the expansion kernel and the domain prologue would disagree on the layout')

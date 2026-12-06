@@ -1372,6 +1372,24 @@ class CollectNrosDiscovery(Base):
 
 
 class LayerShaders(Base):
+    def test_loose_vulkan_gro_digest_tracks_shader_content(self):
+        import zipfile
+
+        root = self.tmp / 'gro'; root.mkdir()
+        cache = root / 'shaders.gro'
+
+        def write(path, member, data):
+            with zipfile.ZipFile(path, 'w') as archive:
+                archive.writestr(member, data)
+
+        member = 'ShaderCache/VLK-SPV/shader.shc'
+        write(cache, member, b'LOMS' + bytes(30))
+        initial = nsp.layer_shader_content(root, 'vk')
+        write(root / 'pipelines.gro', member, b'ZIPO' + bytes(30))
+        self.assertEqual(nsp.layer_shader_content(root, 'vk'), initial)
+        write(cache, member, b'LOMS' + bytes(29) + b'\x01')
+        self.assertNotEqual(nsp.layer_shader_content(root, 'vk'), initial)
+
     def test_redumped_romfs_and_captures_invalidate_only_own_libraries(self):
         cap = self.ex / 'capture'; cap.mkdir(); (cap / 'shader.bin').write_bytes(b'shader')
         self.derive(); g = game.Game(self.pdir)
@@ -1644,6 +1662,8 @@ class LayerShaders(Base):
         gl_rels = [str(p.relative_to(REPO)) for p in nsp.layer_tool_files(REPO, 'gl')]
         self.assertIn('dm/mac/min_os.mk', vk_rels)
         self.assertIn('dm/mac/min_os.mk', gl_rels)
+        for name in ('decode.cpp', 'smolv.cpp', 'smolv.h'):
+            self.assertIn(f'dm/gfx/tools/smolv/{name}', vk_rels)
         self.assertIn('dm/gfx/tools/mvgl.py', gl_rels)
         self.assertNotIn('dm/gfx/tools/mvgl.py', vk_rels)
         for rel in ('dm/gfx/tools/dmsh_build.py', 'dm/gfx/tools/dmsh_chain.lock', 'dm/games/game.py'):
@@ -1765,6 +1785,18 @@ class GlslcCapture(Base):
         self.assertTrue(nsp.GLSLC_KEYS.startswith('5:A'))   # the first press comes well within the run (GLSLC_SECS)
         self.assertEqual(sorted(p.name for p in (ex / 'glslc_capture').iterdir()), ['0123456789abcdef.glslc'])
 
+    def test_interactive_capture_uses_the_profile_route_and_requires_an_output(self):
+        with (self.src / 'game.tsv').open('a') as f:
+            f.write('glslc_capture_route\t75\t18:L+R,21:A\tRacer\n')
+        logs = self.tmp / 'logs'; logs.mkdir()
+        def boot(host, patched, env, rd, log, secs, done):
+            self.assertEqual((secs, env['DM_KEYS'], env['DM_KBD']), (75, '18:L+R,21:A', 'Racer'))
+            log.write_text('[RED] shader 0123456789abcdef is not in the shader map\n')
+            return None
+        with mock.patch.object(nsp, 'build_mac_host'), mock.patch.object(nsp, 'boot_mac', side_effect=boot):
+            with self.assertRaisesRegex(nsp.BuildError, 'captured only 0'):
+                nsp.capture_glslc(REPO, {'v65536': self.ex}, 'v65536', self.tmp / 'patched', self.tmp / 'work', {}, logs, game.Game(self.src))
+
 
 class GlslcCacheCoverage(Base):
     KEY = '0123456789abcdef'
@@ -1862,7 +1894,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         (self.game / 'ExeFS/main').write_bytes(b'code'); (self.game / 'RomFS.img').write_bytes(b'image')
         self.reader = self.t / 'reader.py'; self.reader.write_text('# the readers\n')
         self.calls, self.src = [], {'graphics': ('nvn', 'main imports nvnBootstrapLoader'), 'glslc_capture': (False, ''), 'ue_decode': (0, 'no shader code archive'), 'modules': (['main'], '')}
-        def read(exefs, romfs, mods): self.calls.append((exefs, romfs, list(mods))); return dict(self.src)
+        def read(exefs, romfs, mods, *, captured_gl): self.calls.append((exefs, romfs, list(mods), captured_gl)); return dict(self.src)
         for patch in (mock.patch.object(nsp, 'pg', mock.Mock(build_sources=read)), mock.patch.object(nsp, 'python_tool_files', lambda *a: [self.reader])):
             patch.start(); self.addCleanup(patch.stop)
 
@@ -1870,7 +1902,7 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
 
     def test_kept_while_the_image_the_modules_and_the_readers_are_the_same(self):
         self.assertEqual(self.sources(), self.src)
-        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'])])
+        self.assertEqual(self.calls, [(self.game / 'ExeFS', nsp.rfs.source(self.game), ['main'], False)])
         got = self.sources(); self.assertEqual(len(self.calls), 1)   # from RomFS.img.sources
         self.assertEqual(got, self.src); self.assertEqual(got['graphics'][0], 'nvn'); self.assertIs(got['glslc_capture'][0], False)
         changes = (lambda: (self.game / 'RomFS.img').write_bytes(b'another image'), lambda: (self.game / 'ExeFS/main').write_bytes(b'c0de'),
@@ -1883,6 +1915,12 @@ class BuildSources(unittest.TestCase):   # profile_guess.py build_sources reads 
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 7)   # the modules the profile loads
         st = (self.game / 'RomFS.img').stat(); os.utime(self.game / 'RomFS.img', ns=(st.st_atime_ns, st.st_mtime_ns + 1_000_000_000))   # the image written again, the same size
         self.sources(('main', 'sdk')); self.assertEqual(len(self.calls), 8)
+
+    def test_capture_evidence_invalidates_the_memo(self):
+        self.sources()
+        for _ in range(2):
+            nsp.build_sources(REPO, self.game, ['main'], captured_gl=True)
+        self.assertEqual([call[-1] for call in self.calls], [False, True])
 
     def test_a_romfs_folder_is_read_each_time(self):
         (self.game / 'RomFS.img').unlink(); (self.game / 'RomFS').mkdir()

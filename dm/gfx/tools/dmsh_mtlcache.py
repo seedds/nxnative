@@ -4,7 +4,7 @@
 # the same MSL with the same flags gives a byte-identical metallib (checked for macOS and iOS), which is what makes reuse safe. Its input is the text alone: dmsh_pch.compile passes the source on
 # standard input, as a file's name reaches the library of a source with function constants.
 # Entries of the compile cache's one file (shader_cache.py): metallib/<target>/<digest>.metallib, digest = sha256 over FORMAT, the target's compile convention (the record written into json chain_metal),
-# the compiler's identity (metal / metallib --version without the install path, the SDK version and build) and the MSL bytes.
+# the compiler's identity (metal / metallib --version without the host's install path or default target, the SDK version and build) and the MSL bytes.
 # Filling from earlier builds: every imported library must record the current compiler identity and flags in its reflection. Legacy libraries without that identity are not imported.
 # A fresh compile of two shaders per stage also checks their bytes. Each folder is read once per compiler identity (filled.json remembers its number of libraries).
 # Not part of the chain version (dmsh_chain.py): the cache never changes an output, it only skips recompiling one. Change FORMAT when what it stores changes.
@@ -33,7 +33,19 @@ def clone(src, dst):
 def compiler_id(sdk):
     def run(*a): return subprocess.run(['xcrun', '-sdk', sdk, *a], capture_output=True, text=True).stdout
     tools = ''.join(run(t, '--version') for t in ('metal', 'metallib'))
-    return re.sub(r'(?m)^InstalledDir:.*\n?', '', tools) + run('--show-sdk-version') + run('--show-sdk-build-version')   # the install path changes with each toolchain mount
+    return drop_host_lines(tools) + run('--show-sdk-version') + run('--show-sdk-build-version')
+
+
+def drop_host_lines(version_text):
+    """A Metal tool's `--version` text without the lines that describe the machine rather than the compiler: InstalledDir (the toolchain's mount; Xcode 26 and later mount a cryptex
+    at a path with a random suffix at each boot) and Target (the default triple, air64-apple-darwin<the build Mac's own macOS>). Dropping Target is safe because every compile here
+    names both its deployment target (-mmacosx-version-min / -mios-version-min: dmsh_chain.MAC_METAL, ios_metal.METAL, vk_shaders.py, gl_shaders.py) and its SDK explicitly (-isysroot
+    in dmsh_build.MAC_RUN and ios_metal.tools(), or xcrun -sdk in ios_metal.METAL, vk_shaders.py and gl_shaders.py); both are keyed through the compile record and SDK version/build.
+    Without an explicit SDK, metal omits -target-sdk-version and drops the !{"SDK Version", ...} module flag (~80 bytes in .air, shifting .metallib offsets and hashes). With an
+    explicit SDK, the same Metal and SDK on macOS 26.6.2 and 27.0 gave byte-identical .air and .metallib files (47 of 47 Ocarina of Time shaders, two Macs). With Target in the key,
+    every shader cache missed on another Mac's macOS and after a macOS update. The compiler's and linker's version lines and the SDK's version and build stay, so another toolchain or
+    SDK still keys apart."""
+    return re.sub(r'(?m)^(InstalledDir|Target):.*\n?', '', version_text)
 
 
 class Cache:

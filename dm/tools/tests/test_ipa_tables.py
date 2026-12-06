@@ -77,6 +77,13 @@ class IpaTables(unittest.TestCase):
         (self.profile / 'c1_full.tsv').unlink()
         self.assertNotEqual(self.stage('nvn').returncode, 0)
 
+    def test_shaderless_program_does_not_stage_shader_tables(self):
+        result = self.stage('none')
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertTrue((self.tables / 'main.fixups.tsv').is_file())
+        self.assertFalse((self.tables / 'shader_map.tsv').exists())
+        self.assertFalse((self.tables / 'c1_full.tsv').exists())
+
     def test_seed_copy_failure_still_fails(self):
         (self.profile / 'pso_manifest.tsv').write_text('C\t1234567890abcdef\n')
         # A present seed must not silently disappear when the destination refuses writes.

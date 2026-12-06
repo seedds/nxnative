@@ -1,6 +1,6 @@
 # Atelier Ryza: Ever Darkness & the Secret Hideout DX (`0100199023B2E000`)
 
-Update 1.2.0 (v65536; the title screen says "Ver. 1.02") over the base game, SDK 18.3.2. Gust's engine on Koei Tecmo's KTGL (`KtglFsThread_Host`, `KTSL2` sound) on NVN. Modules `main`, `subsdk0` (NintendoSDK_movie: the opening movie) and `sdk`. The DLC NSP is a licence only. Plays on the Mac at 30 fps, as on the Switch: the opening movie, the title, a new game through the opening story into the field on Kurken Island (walking, the menu, the map), and a load of that save. An unsigned IPA has not been built; iOS is untested.
+Update 1.2.0 (v65536; the title screen says "Ver. 1.02") over the base game, SDK 18.3.2. Gust's engine on Koei Tecmo's KTGL (`KtglFsThread_Host`, `KTSL2` sound) on NVN. Modules `main`, `subsdk0` (NintendoSDK_movie: the opening movie) and `sdk`. The DLC NSP is a licence only. Plays on the Mac with a 60 fps target: the opening movie, the title, a new game through the opening story into the field on Kurken Island (walking, the menu, the map), and a load of that save. iOS is untested.
 
 ## What it needs
 
@@ -8,9 +8,8 @@ Update 1.2.0 (v65536; the title screen says "Ver. 1.02") over the base game, SDK
 |---|---|---|
 | 4 GB layout: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `sys_resource 0x0` | [`game.tsv`](game.tsv) | the NPDM declares no system resource: no virtual address memory; `nninitStartup` sets a heap of 3.14 GB in the 3.25 GB heap region |
 | `pad_layout full` | `game.tsv` | a 3D game: the right stick turns the camera, the D-pad opens the event log and the map |
+| `present_interval display`, `fps_target 60` | `game.tsv` | the field requests two display refreshes per frame and updates using elapsed time. The existing display pacing supports both 60 and 30 fps. |
 | Node area cut 1 GB → 62 MB and 2 MB region alignment | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `f118ae1c…` (`sdk+0x13be4c`, `+0x13bee0`; `+0x13c034`, `+0x13c03c`, `+0x13c040`) | the SDK-wide function-matched cuts; no cut is registered for the build |
-
-No code of the game is cut, and the profile needs no run-time key: the game sets present interval 1 and paces itself to 30 fps.
 
 ## Files and shaders
 
@@ -28,7 +27,8 @@ No code of the game is cut, and the profile needs no run-time key: the game sets
 
 ## Frame rate and memory
 
-- **Current:** 30 fps on the Mac (an Apple M6, headless): frame time p50 33.4 ms, p95 35.0 ms in the field, GPU about 7 ms a frame.
+- The Switch build starts with NVN present interval 1 for the logos and switches to 2 for the opening movie, title and field. In 1.2.0 the main loop at `main+0x8f699c` derives the update step from `nn::os::GetSystemTick` and the tick frequency before passing it to the update at `main+0x8f6ad0` and `main+0x8f6aec`. The base build uses the same elapsed-time calculation. [Display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) gives the game one refresh per frame at 60 fps. Use `DM_FPS_TARGET=30` for a 30 fps cap or `DM_PRESENT_INTERVAL=game` for the original per-scene intervals.
+- Mac mini (Apple M6), update 1.2.0, windowed on Kurken Island: 30.0 → 60.0 fps, frame time p50 33.32 → 16.66 ms and p95 34.83 → 17.76 ms over 900 field frames per run. The game used a 33.34 ms update step in the baseline and 16.68 ms at 60 fps. Two seconds of walking from the same spawn matched the framing of fixed landmarks at the end. The opening movie played 30 source pictures per second in both runs.
 - About 4.0 GB resident and 2.4 GB of Metal allocations in the field, 3.9 to 4.0 GB over the opening story and the first minutes of play.
 - The prewarm list (`pso_manifest.tsv`, 318 lines) was recorded over the route below, from boot to the field, and a load of that save.
 
@@ -41,6 +41,7 @@ No code of the game is cut, and the profile needs no run-time key: the game sets
 
 ## Testing
 
+- 2026-12-02, Mac mini (Apple M6), 1.2.0: baseline New Game through the prologue into the Kurken Island field, then a rebuild with the 60 fps profile and a load of the same autosave. The 60 fps build paced the title and field through the profile defaults. Both runs reported the known river vertex shader texture mismatch.
 - 2026-10-30, Mac (headless, no audio), the provisional profile and then this one: the routes above, the menu and the map, and walking in the field; no red line but the texture type mismatches above once the shaders were split.
 - 2026-10-30, `--platform mac` from this profile in `dm/games`: the split matched these tables and all 1,049 shaders built (under a minute from the cache).
 - 2026-10-30, Mac (headless), the worktree's host with this profile: the save load route, walking, the menu; the prewarm list read (318 lines; 172 shaders, 143 render and 3 compute pipelines in 0.34 s). Another session's shader builds loaded the Mac meanwhile (load average about 20), and frame time p95 rose to 60–85 ms with short submits and GPU times: the game's own threads were starved, not the host's NVN path.

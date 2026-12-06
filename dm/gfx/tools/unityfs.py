@@ -12,14 +12,15 @@
 #   · TextAsset (class 49): name and bytes (text_assets), for games that keep whole GLSLC outputs of their own in one (FINAL FANTASY CRYSTAL CHRONICLES Remastered Edition, Unity 2018.4)
 #   The pre-2019.3 layouts were found by armyja on Cuphead (Unity 2017.4.9f1, serialized format 17), GitHub pull request #2
 # Only depends on lz4 (the same package shader_split uses for NSOs)
-import lzma, struct
+import lzma, os, struct, sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import lz4_block
 
 CLASS_SHADER = 48
 UNITYFS = b'UnityFS\0'
 
 def _lz4(raw, size):
-    import lz4.block
-    return lz4.block.decompress(raw, uncompressed_size=size)
+    return lz4_block(raw, size)
 
 def _decomp(raw, size, kind):
     if kind == 0: return raw

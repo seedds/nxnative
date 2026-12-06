@@ -1,11 +1,27 @@
 """Binary fields, NVN shader control sections and stage validation used by shader readers."""
+import os
 import struct
 import sys
 from typing import NoReturn
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import zstd_mod as _zstd_mod
 
 
 CTL_MAGIC, GFX_MAGIC, CS_MAGIC = bytes.fromhex('34127698'), bytes.fromhex('78563412'), bytes.fromhex('79563412')
 SPH_STAGE = {1: 'vs', 2: 'hs', 3: 'ds', 4: 'gs', 5: 'ps'}
+
+UE3_TAG = bytes.fromhex('c1832a9e')
+UE3_WRAPPED = UE3_TAG + struct.pack('<I', 0x20000)   # whole-file compression starts with the 128 KiB chunk size (Arkham City)
+
+
+def ue3_package(head, ext=''):
+    """A UE3 package starts with a positive 16-bit version. Wrapped packages share their header with compressed texture caches."""
+    if ext.lower() in ('.xxx', '.upk') and head.startswith(UE3_WRAPPED): return True
+    return head[:4] == UE3_TAG and len(head) >= 6 and 0 < struct.unpack_from('<H', head, 4)[0] < 0x8000
+
+
+def ue3_chunk_start(data):
+    return 0 if data.startswith(UE3_WRAPPED) else data.find(UE3_TAG, 4)
 
 
 def sph_stage(code):
@@ -31,12 +47,7 @@ def span(d, at, n, where):
 
 def zstd_mod():
     """The zstd module: compression.zstd from Python 3.14, its backport before (pip install backports.zstd), the same API"""
-    try: from compression import zstd
-    except ImportError:
-        from importlib import import_module
-        try: return import_module('backports.zstd')
-        except ImportError: red(f'Python {sys.version_info[0]}.{sys.version_info[1]} has no compression.zstd (3.14+): pip install backports.zstd')
-    return zstd
+    return _zstd_mod(exit_on_missing=True)
 
 NVN2_KEY_CTL = 0x48
 def nvn2_ctl(ctl):

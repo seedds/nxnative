@@ -1,0 +1,38 @@
+# Library Of Ruina 1.03 (v262144), Unity 2021.3.19f1 IL2CPP with FMOD, Nintendo SDK 15.3.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100E7A019246000
+program_id	0100E7A019246000
+
+# ---- App ----
+name	Library Of Ruina
+ipa	LibraryOfRuina.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.03	main=aeea627ddbd1214764dfef5f965e94a2	subsdk0=368f01d5cb42f06cd125dc739d036719	sdk=8618895246b420329b77746b960a66ab
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# Horizon load order. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.bundle:.dat:.json:.png:.pres:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource. The game uses address regions without setting a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near = 0 during startup. Prepare the pipeline bases for that depth mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Library Of Ruina shaders

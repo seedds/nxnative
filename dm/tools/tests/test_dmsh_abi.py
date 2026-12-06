@@ -135,15 +135,20 @@ class Host(unittest.TestCase):
         assert m, 'Program.cs C2HandleWords line not found'
         self.assertEqual(int(m.group(1)), abi.C2_SEP_SLOTS)
         self.assertEqual(abi.C2_ROW, 8)
+        be = (REPO / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Translation/Optimizations/BindlessElimination.cs').read_text()
+        be_vals = {n: int(v, 0) for n, v in re.findall(r'private const int (Nvn(?:HandleStride|CombinedTexBase|SeparateTexBase|SeparateSamplerBase)) = (\w+);', be)}
+        self.assertEqual(be_vals, {'NvnHandleStride': abi.C2_ROW, 'NvnCombinedTexBase': abi.C2_TEX, 'NvnSeparateTexBase': abi.C2_SEPTEX, 'NvnSeparateSamplerBase': abi.C2_SAMP})
 
     def test_uniform_bounds_agree(self):   # the translator's tables (Ryujinx Constants.cs) are the banks and the slots the host fills (nvn_mtl.m NVN_RB_CBSIZE, TBIAS, SBLEN)
         src = (REPO / 'dm/third_party/ryujinx/src/Ryujinx.Graphics.Shader/Constants.cs').read_text()
         got = {n: int(v) for n, v in re.findall(r'public const int (Nx\w+) = (\d+);', src)}
         self.assertEqual(got, {'NxFirstUniformSlot': 3, 'NxUniformSlots': abi.CBSIZE_SLOTS, 'NxUniformSizesBank': abi.CBSIZE_BANK,
                                'NxComputeUniformBase': abi.C0_CS_UBO, 'NxComputeUniformStride': abi.C0_ROW, 'NxComputeUniformSlots': abi.C0_CS_UBO_SLOTS,
+                               'NxComputeStorageBase': abi.C0_SSBO_CS, 'NxComputeStorageStride': abi.C0_ROW, 'NxComputeStorageSlots': abi.C0_SSBO_SLOTS,
                                'NxBufferImageBiasBank': abi.TBIAS_BANK, 'NxBufferImageBiases': abi.TBIAS_SLOTS,
                                'NxStorageLengthsBank': abi.SBLEN_BANK, 'NxStorageLengthSlots': abi.SBLEN_SLOTS})
         self.assertIn('TranslationFlags.MetalStorageBounds', (REPO / 'dm/gfx/tools/dmsh_xlate/Program.cs').read_text())
+        self.assertIn('TranslationFlags.MetalFirstStore', (REPO / 'dm/gfx/tools/dmsh_xlate/Program.cs').read_text())
         self.assertEqual(len({abi.CBSIZE_BANK, abi.TBIAS_BANK, abi.SBLEN_BANK, abi.PUSH_BANK}), 4, 'each table has a bank of its own')
         self.assertEqual(abi.CBSIZE_SLOTS, 16 - 3 + 1, 'uniform slots c[3] to c[16], as dmsh_build.py reflects them')
         self.assertIn('TranslationFlags.MetalUniformBounds', (REPO / 'dm/gfx/tools/dmsh_xlate/Program.cs').read_text())

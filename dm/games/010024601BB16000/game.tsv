@@ -1,0 +1,33 @@
+# Tomb Raider I-III Remastered Starring Lara Croft 1.1.4 (Switch), SDK 20.5.17, OpenGL through EGL.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010024601BB16000
+program_id	010024601BB16000
+
+# ---- App ----
+name	Tomb Raider I-III Remastered Starring Lara Croft
+ipa	TombRaiderI-IIIRemastered.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	1.1.4	main=4507f62ddc560ece1ece467ed02fbf17	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+# The host provides EGL and OpenGL, so the NVIDIA driver in subsdk0 stays unloaded.
+modules	main sdk
+romfs_marker	3/FMV/OG/LAGOON.FMV
+zip_store	.fmv:.nhd:.nro:.ogg:.ogv:.phd:.raw:.sfx:.tr2:.trg:.metallib
+
+# ---- Memory ----
+# The SDK takes a 2.95 GiB heap in a 3 GiB heap region. The NPDM declares no system resource.
+mem_reserve	0xf0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shaders ----
+shader_note	Tomb Raider I-III Remastered GLSL shaders translated by gl_shaders.py

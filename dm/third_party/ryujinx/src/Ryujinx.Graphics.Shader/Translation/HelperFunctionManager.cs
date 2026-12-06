@@ -262,6 +262,12 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Operand bw = context.Load(StorageKind.SharedMemory, id, context.IAdd(colBase, Const(kw)));
                         acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16Low(aw), context.UnpackHalf2x16Low(bw), acc[j]);
                         acc[j] = context.FPFusedMultiplyAdd(context.UnpackHalf2x16High(aw), context.UnpackHalf2x16High(bw), acc[j]);
+
+                        // nxnative: Ampere's f16-accumulator HMMA rounds after each block of 8 products (kw 0..3, then 4..7); mask stops Optimizer.PropagatePack from folding the round away
+                        if (kw == 3)
+                        {
+                            acc[j] = context.UnpackHalf2x16Low(context.BitwiseAnd(context.PackHalf2x16(acc[j], ConstF(0f)), Const(0xffff)));
+                        }
                     }
                 }
 

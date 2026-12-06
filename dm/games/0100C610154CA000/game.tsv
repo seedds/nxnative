@@ -1,0 +1,42 @@
+# Shadowrun: Hong Kong - Extended Edition 1.3.0, Unity 2020.3.25f1 IL2CPP, Nintendo SDK 13.3.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100C610154CA000
+program_id	0100C610154CA000
+
+# ---- App ----
+name	Shadowrun: Hong Kong - Extended Edition
+ipa	ShadowrunHongKongExtendedEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.3.0	main=0165b41b30590e779acbffa0164c58db	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets
+zip_store	.assetbundle:.assets:.bundle:.dat:.json:.ress:.metallib
+
+# ---- Memory ----
+# main.npdm declares 16 MB of system resource. The title allocates address regions in nnMain.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Keep room for Unity's own regions in the 4.375 GiB alias region, as measured by the heap and region checks.
+stdalloc_cap	0x40000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Shadowrun: Hong Kong - Extended Edition shaders
+
+# ---- Graphics ----
+# The game sets near=0 at boot. Use the same depth mode for prebuilt pipelines.
+depth_mode	zero
+# The shared Unity matcher finds vSyncCount and targetFrameRate through their internal calls.
+fps_target	60

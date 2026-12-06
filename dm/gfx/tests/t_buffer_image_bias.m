@@ -16,7 +16,10 @@ enum { POOL = 65536, W = 16, OFF = 0x108, ALIGNED = 0x200, FILL = 0xEE };
 static const char *kSource =
     "#include <metal_stdlib>\nusing namespace metal;\n"
     "struct WriteArgs { texture_buffer<uint, access::write> img [[id(0)]]; };\n"
-    "kernel void write_args(constant WriteArgs &a [[buffer(0)]]) { a.img.write(uint4(42), 0u); }\n"
+    "kernel void write_args(constant WriteArgs &a [[buffer(0)]]) {\n"
+    "    a.img.write(uint4(1), 0u); a.img.write(uint4(7), 1u);\n"
+    "    a.img.write(uint4(0), 2u); a.img.write(uint4(0), 3u);\n"
+    "}\n"
     "kernel void k(texture_buffer<uint, access::read_write> img [[texture(0)]], constant uint4 *table [[buffer(0)]], constant int *coords [[buffer(1)]], uint i [[thread_position_in_grid]]) {\n"
     "    uint b = table[0].x, c = uint(coords[i]), m = c + b;\n"
     "    img.write(uint4(100u + i), m < b ? c : m);\n"
@@ -91,11 +94,26 @@ int main(void) { @autoreleasepool {
     writer->rf.nb = 1;
     writer->rf.b[0] = b;
     writer->rf.b[0].tbx = 0;
+    id<MTLComputePipelineState> kw_args = kernel_named(lib, @"write_args");
+    if (!kw_args) return 1;
+    uint32_t stale[] = {98304, 4, 0, 0};
+    memcpy(mem + ALIGNED, stale, sizeof stale);
     state_reset(); mtl_sub_begin(); S.img[5][0] = 702;
     CHECK(encode_args(nil, writer, 5, 0), "production argument encoder binds a writable buffer image");
     CHECK(writer->ab_buf && *(const uint64_t *)((const uint8_t *)writer->ab_buf.contents + writer->ab_off) == arid,
           "the writable buffer image binds the registered view");
+    id<MTL4ComputeCommandEncoder> args_encoder = enc_c_begin();
+    enc_c_pso(args_encoder, kw_args);
+    bind_args((id<MTLCommandEncoder>)args_encoder, 5, 0, writer->ab_buf, writer->ab_gpu, writer->ab_off, writer->rf.abi);
+    enc_c_dispatch(args_encoder, MTLSizeMake(1, 1, 1), MTLSizeMake(1, 1, 1));
+    enc_c_end(args_encoder);
+    p_draw draw_args = {.ind = (uint64_t)(uintptr_t)(mem + ALIGNED)};
+    int drained = 0;
+    CHECK(geo_indirect_args(&draw_args, NULL, &drained, "test") == 1 && drained &&
+          draw_args.count == 1 && draw_args.instances == 7,
+          "CPU assembly waits for indirect arguments written through a buffer image");
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "argument encoding submission completes");
+    memset(mem + ALIGNED, FILL, sizeof stale);
     id<MTLCommandQueue> q = [g_dev newCommandQueue];
     // Writes through the image: coordinates the first and last element, two in between, and three outside it: -1 and -2 (whose sum with the offset wraps into the 8 bytes before it
     // without the guard) and W (one past its end)

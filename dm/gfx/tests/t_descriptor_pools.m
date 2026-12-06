@@ -401,6 +401,88 @@ static void many_pools(const tex_t *texture) {
     }
 }
 
+// Pokémon FireRed creates its only texture pool with the device's maximum size (MAX_TEXTURE_POOL_SIZE, 2^20) in unzeroed storage.
+// Verify full 2^20 single-pool support (including slot 0xfffff), multi-pool 0xfffff exclusion, refused-pool zeroing on both
+// refusal paths, and out-of-range/refused registration dropping across textures, images and samplers.
+static void full_size_pool(const tex_t *texture) {
+    dpool_table saved_tpb = g_tpb, saved_spb = g_spb;
+    int saved_tpool_n = g_tpool_n, saved_spool_n = g_spool_n;
+    g_tpb = (dpool_table){0}; g_spb = (dpool_table){0};
+    mtl_reg_tex(256, NULL, NULL); mtl_reg_tex(257, NULL, NULL);
+
+    NVNtexturePool tp; memset(&tp, 0xa5, sizeof tp);
+    CHECK(h_nvnTexturePoolInitialize(&tp, NULL, 0, 1 << 20), "a texture pool of the device's maximum size initializes");
+    CHECK(h_nvnTexturePoolGetSize(&tp) == (1 << 20) && nvn_dpool_base(&tp, 1) == 0, "a full-size texture pool keeps its exact size at base 0");
+    h_nvnTexturePoolRegisterTexture(&tp, 256, (const NVNtexture *)texture, NULL);
+    h_nvnTexturePoolRegisterTexture(&tp, (1 << 20) - 1, (const NVNtexture *)texture, NULL);
+    CHECK(256 < g_ntreg && g_treg[256].ok && (1 << 20) - 1 < g_ntreg && g_treg[(1 << 20) - 1].ok, "full-size texture pool accepts registrations through 0xfffff");
+    os_unfair_lock_lock(&g_rmu);
+    void *top_view = tex_by_id_ref((1 << 20) - 1);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(top_view != NULL, "slot 0xfffff in a full-size texture pool resolves instead of reading as out-of-pool");
+    h_nvnTexturePoolRegisterTexture(&tp, -1, (const NVNtexture *)texture, NULL);
+    h_nvnTexturePoolRegisterTexture(&tp, 1 << 20, (const NVNtexture *)texture, NULL);
+    CHECK((1 << 20) < g_ntreg && !g_treg[1 << 20].ok, "out-of-range texture registrations are dropped");
+
+    // Table-full refusal path: a second texture pool while the 2^20 pool is live must still be written empty.
+    NVNtexturePool full; memset(&full, 0xa5, sizeof full);
+    CHECK(!h_nvnTexturePoolInitialize(&full, NULL, 0, 256), "a second texture pool while 2^20 is live is refused");
+    CHECK(h_nvnTexturePoolGetSize(&full) == 0 && nvn_dpool_base(&full, 1) == 0, "a table-full refused pool is written empty");
+    h_nvnTexturePoolRegisterTexture(&full, 257, (const NVNtexture *)texture, NULL);
+    h_nvnTexturePoolRegisterImage(&full, 257, (const NVNtexture *)texture, NULL);
+    CHECK(!g_treg[257].ok, "texture and image registrations into a table-full refused pool are dropped");
+    h_nvnTexturePoolFinalize(&full);
+
+    h_nvnTexturePoolFinalize(&tp);
+    CHECK(!g_treg[256].ok && !g_treg[(1 << 20) - 1].ok, "finalizing a full-size pool clears its registrations including 0xfffff");
+    CHECK(h_nvnTexturePoolInitialize(&tp, NULL, 0, 1 << 20) && nvn_dpool_base(&tp, 1) == 0, "a finalized full-size pool range can be reused");
+    h_nvnTexturePoolFinalize(&tp);
+
+    // Invalid-size refusal path.
+    NVNtexturePool bad; memset(&bad, 0xa5, sizeof bad);
+    CHECK(!h_nvnTexturePoolInitialize(&bad, NULL, 0, (1 << 20) + 1), "a texture pool past the maximum is refused");
+    CHECK(h_nvnTexturePoolGetSize(&bad) == 0 && nvn_dpool_base(&bad, 1) == 0, "an oversized refused pool is written empty");
+    h_nvnTexturePoolRegisterTexture(&bad, 256, (const NVNtexture *)texture, NULL);
+    h_nvnTexturePoolRegisterImage(&bad, 256, (const NVNtexture *)texture, NULL);
+    CHECK(!g_treg[256].ok, "texture and image registrations into an oversized refused pool are dropped");
+    h_nvnTexturePoolFinalize(&bad);
+
+    // Multi-pool ranges must keep 0xfffff outside the host table on both fresh allocation and range reuse.
+    free(g_tpb.ranges); g_tpb = (dpool_table){0};
+    NVNtexturePool p0, p1; memset(&p0, 0xa5, sizeof p0); memset(&p1, 0xa5, sizeof p1);
+    CHECK(h_nvnTexturePoolInitialize(&p0, NULL, 0, 256), "first multi-pool initializes");
+    CHECK(!h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256), "a non-zero-base texture pool reaching 0xfffff is refused");
+    CHECK(h_nvnTexturePoolGetSize(&p1) == 0 && nvn_dpool_base(&p1, 1) == 0, "refused multi-pool is written empty");
+    CHECK(h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 257), "a non-zero-base texture pool stopping before 0xfffff initializes");
+    h_nvnTexturePoolFinalize(&p1);
+    memset(&p1, 0xa5, sizeof p1);
+    CHECK(!h_nvnTexturePoolInitialize(&p1, NULL, 0, (1 << 20) - 256), "reusing a non-zero-base range still keeps 0xfffff outside the table");
+    h_nvnTexturePoolFinalize(&p0);
+
+    // Sampler pool refusal and out-of-range registration guards.
+    mtl_reg_samp(256, NULL);
+    NVNsamplerBuilder sb = {0}; h_nvnSamplerBuilderSetDefaults(&sb);
+    NVNsampler s = {0}; h_nvnSamplerInitialize(&s, &sb);
+    NVNsamplerPool bad_sp; memset(&bad_sp, 0xa5, sizeof bad_sp);
+    CHECK(!h_nvnSamplerPoolInitialize(&bad_sp, NULL, 0, 1 << 20), "a sampler pool at 2^20 is refused");
+    CHECK(h_nvnSamplerPoolGetSize(&bad_sp) == 0 && nvn_dpool_base(&bad_sp, 0) == 0, "a refused sampler pool is written empty");
+    h_nvnSamplerPoolRegisterSampler(&bad_sp, 256, &s);
+    h_nvnSamplerPoolRegisterSamplerBuilder(&bad_sp, 256, &sb);
+    CHECK(256 >= g_nsreg || !g_sreg_ok[256], "sampler registrations into a refused pool are dropped");
+    NVNsamplerPool ok_sp; memset(&ok_sp, 0xa5, sizeof ok_sp);
+    CHECK(h_nvnSamplerPoolInitialize(&ok_sp, NULL, 0, 256), "a valid sampler pool initializes");
+    h_nvnSamplerPoolRegisterSampler(&ok_sp, 256, &s);
+    h_nvnSamplerPoolRegisterSamplerBuilder(&ok_sp, 256, &sb);
+    CHECK(256 >= g_nsreg || !g_sreg_ok[256], "out-of-range sampler registrations are dropped");
+    h_nvnSamplerPoolFinalize(&ok_sp);
+    h_nvnSamplerFinalize(&s);
+
+    free(g_tpb.ranges); g_tpb = saved_tpb;
+    free(g_spb.ranges); g_spb = saved_spb;
+    mtl_set_tex_pool_n(saved_tpool_n);
+    mtl_set_samp_pool_n(saved_spool_n);
+}
+
 int main(void) { @autoreleasepool {
     alarm(30); mtl_init();
     // Before any texture registration (g_ntreg == 0, g_treg == NULL), pool_gpu must not dereference g_treg[0].
@@ -454,5 +536,6 @@ int main(void) { @autoreleasepool {
     texture_zero(tp, sp, (uint32_t *)(images + 36864));
     sampler_lifetime(&sp[0]);
     many_pools(&tex[0]);
+    full_size_pool(&tex[0]);
     mtl_pool_del(images); h_nvnCommandBufferFinalize(&cb); printf("t_descriptor_pools: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

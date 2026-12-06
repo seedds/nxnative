@@ -45,6 +45,7 @@ from tool_inputs import missing_rewrite_outputs, python_tool_files, rewrite_outp
 import basil_defaults
 import feral_defaults
 import gro_defaults
+import ini_defaults
 import kt_defaults
 import ue3_defaults
 import proc_group   # a tool's run in a process group of its own, stopped whole
@@ -1749,6 +1750,7 @@ def packed_romfs(repo, game, app):
     files = sorted(p for p in defaults.rglob('*') if p.is_file())
     for name, adapter, path in (('feral_defaults.tsv', feral_defaults, feral_defaults.PATH),
                                 ('kt_defaults.tsv', kt_defaults, kt_defaults.PATH),
+                                ('ini_defaults.tsv', ini_defaults, None),
                                 ('basil_defaults.tsv', basil_defaults, None),
                                 ('ue3_defaults.tsv', ue3_defaults, None),
                                 ('gro_defaults.tsv', gro_defaults, None)):
@@ -1795,6 +1797,8 @@ def packed_romfs(repo, game, app):
             count = len(settings) - (path is None)
             if adapter is ue3_defaults:
                 paths = ue3_defaults.archive_paths(source, settings)
+            elif adapter is ini_defaults:
+                paths = [ini_defaults.config_path(settings)]
             else:
                 paths = [path if path is not None else basil_defaults.archive_path(settings)]
             for path in paths:
@@ -2060,7 +2064,7 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
                       ('files', exefs_files), exefs_entries)
     if rewrite_outputs_complete(out, names, manifest.is_file()) and reused(kf, key) is not None:
         PROG.end(f'{", ".join(mods)}{f" and {len(nros)} NROs" if nros else ""}, reused (inputs unchanged)')
-        return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+        return g
     tmp = out.with_name(out.name + '.partial'); rmtree(tmp); tmp.mkdir(parents=True); logs.mkdir(parents=True, exist_ok=True)
     if manifest.is_file(): shutil.copyfile(manifest, tmp / 'nro.tsv')   # refused-only manifests preserve the game's offline registration path too
     PROG.set(step=', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''), done=0, total=len(names), unit='modules')
@@ -2088,10 +2092,17 @@ def rewrite(py, repo, exe_dir, out, env, logs, g, provisional=False):
         raise BuildError(f'patch_nso.py finished without expected outputs: {", ".join(missing)}')
     rmtree(kf); swap_in(tmp, out); kf.write_text(f'{key}\n')
     PROG.end(', '.join(mods) + (f' and {len(nros)} NROs' if nros else ''))
-    return capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional)
+    return g
 
 
 NRO_CAPTURE_SECS = 120   # Mario Tennis Fever's boot stub decodes its 24.7 MB NRO in under a second, with a cold file cache far less than this
+
+
+def capture_shmap(g, rd):   # a readable shader map for a build-time Mac host boot: the profile's when present, else an empty map in the run folder (registered profiles without committed tables)
+    p = g.table('shader_map.tsv')
+    if p.is_file(): return p
+    p = rd / 'shader_map.tsv'; p.write_text(EMPTY_TABLES['shader_map.tsv'])
+    return p
 
 
 def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
@@ -2099,38 +2110,41 @@ def capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
     of the first LoadModule the host has no rewritten copy of, by its SHA-256, and ends the run. That image joins the collected NROs, kept for the next build as they are, and the rewrite runs again with it.
     Mario Tennis Fever: main is a boot stub, and the game's code is one NRO in main's data segment. Returns the profile"""
     missing = nro_dir / 'missing.tsv'
-    if not missing.is_file(): return g
-    missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
-    optional = set(g.words('nro_optional', ''))
-    want = {h: name for h, name in missing_hashes.items() if h not in optional}
-    for h in sorted(optional & missing_hashes.keys()):
-        say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
-    if not want: return g
-    PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
     work = out.parent
-    host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     cap, rd, log = nro_dir / 'capture.partial', work / 'tmp/nro_run', logs / 'nro_capture.log'
-    rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
-    for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
-    PROG.set(step='booting the game')
-    say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
-    henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NRO_CAPTURE=str(cap))
-    boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
-    got = sorted(cap.glob('*.nro'))
-    if not got or got[0].stem not in missing_hashes:
-        PROG.end(ok=False)
-        with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
-        PROG.say(f'---- last lines of {log} ----\n' + tail)
-        raise BuildError(f'the game loaded none of the {len(want)} NRO(s) its NRR registers and no file holds, first {next(iter(want))} (host output: {log})')
-    sha = got[0].stem; manifest = nro_dir / 'nro.tsv'
-    rows = [l for l in manifest.read_text().splitlines() if l]
-    name = f'nro{sum(1 for l in rows if not l.startswith(("#", "refused")))}'
-    shutil.move(got[0], nro_dir / f'{name}.nro')
-    manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{missing_hashes.pop(sha)}\tcapture']) + '\n')
-    missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
-    rmtree(cap); rmtree(rd)
-    PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
-    return rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
+    noted = set()
+    while True:
+        if not missing.is_file(): return g
+        missing_hashes = dict(l.split('\t') for l in missing.read_text().splitlines() if l)
+        optional = set(g.words('nro_optional', ''))
+        want = {h: name for h, name in missing_hashes.items() if h not in optional}
+        for h in sorted((optional & missing_hashes.keys()) - noted):
+            noted.add(h)
+            say(f'optional NRO {missing_hashes[h]} ({h[:16]}…) is absent from the supplied files')
+        if not want: return g
+        PROG.add(2); PROG.stage('NRO capture', step='building the Mac host')   # and the rewrite again
+        host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
+        rmtree(cap); rmtree(rd); cap.mkdir(parents=True)
+        for d in ('save', 'temp'): (rd / d).mkdir(parents=True)
+        PROG.set(step='booting the game')
+        say(f'{len(want)} registered NRO(s) in no file: booting the game in the Mac host to capture what it decodes at run time')
+        henv = dict(env, DM_ROMFS=str(rfs.source(exe_dir.parent)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_NRO_CAPTURE=str(cap))
+        boot_mac(host, out, henv, rd, log, NRO_CAPTURE_SECS, lambda: any(cap.glob('*.nro')))
+        got = sorted(cap.glob('*.nro'))
+        if not got or got[0].stem not in missing_hashes:
+            PROG.end(ok=False)
+            with open(log, errors='replace') as f: tail = ''.join(collections.deque(f, maxlen=40)).rstrip('\n')
+            PROG.say(f'---- last lines of {log} ----\n' + tail)
+            raise BuildError(f'the game loaded none of the {len(want)} NRO(s) its NRR registers and no file holds, first {next(iter(want))} (host output: {log})')
+        sha = got[0].stem; manifest = nro_dir / 'nro.tsv'
+        rows = [l for l in manifest.read_text().splitlines() if l]
+        name = f'nro{sum(1 for l in rows if not l.startswith(("#", "refused")))}'
+        shutil.move(got[0], nro_dir / f'{name}.nro')
+        manifest.write_text('\n'.join(rows + [f'{name}\t{sha}\t{(nro_dir / f"{name}.nro").stat().st_size}\t{missing_hashes.pop(sha)}\tcapture']) + '\n')
+        missing.write_text(''.join(f'{h}\t{n}\n' for h, n in missing_hashes.items()))
+        rmtree(cap); rmtree(rd)
+        PROG.end(f'{name}, {(nro_dir / f"{name}.nro").stat().st_size / 2**20:.1f} MB')
+        g = rewrite(py, repo, exe_dir, out, env, logs, g, provisional)
 
 
 def captured_nros(patched):   # the folder of the NROs of a build that captured some (capture_nro): the shader split reads them, as it reads main, and the file table of Camelot's archive is in one
@@ -2256,6 +2270,14 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
         say(f'reusing the captured run-time shaders: {", ".join(str(d / "glslc_capture") for d in dirs.values())}')
         PROG.end('reused'); return
     if todo != [pkg_ver]: raise BuildError(f'the run-time shader capture runs the packed version {pkg_ver}\'s code; {", ".join(v for v in todo if v != pkg_ver)} needs a capture of its own')
+    secs, keys, keyboard = GLSLC_SECS, GLSLC_KEYS, ''
+    route = g.get('glslc_capture_route', '')
+    if route:
+        duration, _, input_steps = route.partition('\t')
+        keys, _, keyboard = input_steps.partition('\t')
+        if not duration.isdecimal() or int(duration) < 1 or not keys:
+            raise BuildError(f'{g.id}: glslc_capture_route needs seconds, DM_KEYS and optional keyboard text in separate columns')
+        secs = int(duration)
     PROG.set(step='building the Mac host')
     host = build_mac_host(repo, work / 'tools/dmhost', env, logs, g)
     d = dirs[pkg_ver]; cap, rd, log = d / 'glslc_capture.partial', work / 'tmp/glslc_run', logs / 'glslc_capture.log'
@@ -2267,17 +2289,18 @@ def capture_glslc(repo, dirs, pkg_ver, patched, work, env, logs, g):
         shmap = rd / 'shader_map.tsv'
         shmap.write_text('# GLSLC capture: observe submitted shaders\n')
     # everything the run writes stays in <id>_build (DM_ROOT is already there): a fresh save and temporary storage, no shader libraries yet, the observation map (the host looks beside itself by default)
-    henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(shmap), DM_GLSLC_CAPTURE=str(cap), DM_KEYS=GLSLC_KEYS)
+    henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(rd / 'msl'), DM_NVN_SHMAP=str(shmap), DM_GLSLC_CAPTURE=str(cap), DM_KEYS=keys)
+    if keyboard: henv['DM_KBD'] = keyboard
     PROG.set(step='booting the game', done=0, total=len(want) if want else None, unit='shaders')
     say(f'booting the game in the Mac host to capture the shaders it compiles at run time → {d / "glslc_capture"}')
     t0 = time.time()
     def done():   # every file the profile names is there (Three Houses: within its first frames)
         got = glslc_done(cap); PROG.set(done=len(got & want if want else got))
         return bool(want and got >= want)
-    rc = boot_mac(host, patched, henv, rd, log, GLSLC_SECS, done)
+    rc = boot_mac(host, patched, henv, rd, log, secs, done)
     got = glslc_done(cap)
     if rc is not None and not (want and got >= want): host_stopped(log, rc, time.time() - t0)
-    if not want and not got and rc is None and not any(cap.glob('*.glslc')):
+    if not route and not want and not got and rc is None and not any(cap.glob('*.glslc')):
         text = log.read_text(errors='replace')
         observed = set(re.findall(r'\[RED\] shader ([0-9a-f]{16}) is not in the shader map', text))
         if observed and '[RED] glslc:' not in text:
@@ -2493,7 +2516,7 @@ def capture_jit(py, repo, d, patched, work, env, logs, g):
         part, rd, log = caps / f'{name}.partial', work / 'tmp/jit_run', logs / f'jit_{name}.log'
         rmtree(part); rmtree(rd); part.mkdir(parents=True)
         for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
-        henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(d.parent.parent / 'shader'), DM_JIT_CAPTURE=str(part))
+        henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(d.parent.parent / 'shader'), DM_NVN_SHMAP=str(capture_shmap(g, rd)), DM_JIT_CAPTURE=str(part))
         keys = route if name == 'route' else boot_route
         if keys: henv['DM_KEYS'] = keys
         PROG.set(step=f'booting the game ({name})')
@@ -2530,6 +2553,7 @@ def capture_shaders(repo, d, patched, work, env, logs, g, api, msl=None, aoc=Non
     for x in ('save', 'temp', 'msl'): (rd / x).mkdir(parents=True)
     # Everything the run writes stays in <id>_build, including the temporary GL compiler outputs.
     henv = dict(env, DM_ROMFS=str(rfs.source(d)), DM_SAVE=str(rd / 'save'), DM_TEMP=str(rd / 'temp'), DM_MSL_DIR=str(msl or rd / 'msl'), **{C['env']: str(cap)})
+    if api == 'vk' and (route := g.get('vk_capture_route', '')): henv['DM_KEYS'] = route
     if msl: henv['DM_NVN_SHMAP'] = str(g.table('shader_map.tsv'))
     if aoc: henv['DM_AOC_DIR'] = str(aoc)
     if api == 'gl':   # id Tech 4's BFG renderer: every render program converted by the game itself (exit 1: main has no such renderer)
@@ -3772,19 +3796,26 @@ def extracted_app_name(requested, configured, game, base, profile_name=''):
     return requested or configured or nacp.name(game / 'control.nacp') or nacp.name(base / 'control.nacp') or profile_name
 
 
+def mac_shader_library(repo, msl, gfx):
+    if gfx == 'none': return ''
+    if gfx == 'nvn': return msl / f'b-{chain_of(repo)}'
+    return msl / {'vulkan': 'vk', 'gl': 'gl'}[gfx]
+
+
 def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, lang, g, name, version, bundle_id, icon, sign, env, logs, env_file='', gpus='', programs=None, control=None, prebake=False, runtime_python=None, romfs=None):
     """The last stage of PLATFORM 'mac-app': pack the Mac app (dm/mac/pack_app.py) from what a Mac-only build made: the Mac host and font (mac_host), the packed version's RomFS and rewritten
     modules, the Mac shader libraries (msl: <shader>/cache, whose b-<chain> goes in, or a Vulkan or GL game's <shader>, whose vk / gl goes in), the DLC, the profile's tables (with the shader pairs
     the pipeline prebuild reads), the pipeline archive made offline for this Mac (mac_pso; gpus: --gpu / PSO_GPUS; prebake: --prewarm-host), the launcher settings and an environment file.
     The save and the log go to the player's Library, keyed by the folder's title ID (app); a new app replaces the old one only when it is complete. programs: a game of several programs, the others' files
     (other_programs), which go in beside the first's as one app. control: the control.nacp that lists the game's languages (languages_control), by default the packed version's"""
-    lib = msl / (f'b-{chain_of(repo)}' if gfx == 'nvn' else 'vk' if gfx == 'vulkan' else 'gl')
+    lib = mac_shader_library(repo, msl, gfx)
     pso = mac_pso(py, repo, work, lib, g, gpus, env, logs, host=host if prebake else None) if gfx == 'nvn' and g.table('shader_pairs.tsv').is_file() else None   # a stage of its own, before the app's
     PROG.stage('Mac app', step='starting')
     # The launcher settings the IPA carries (dm/games/settings.py), without the iPhone's own switches: the app's settings window and Mac front ends show them (docs/frontends.md)
     settings = work / 'app/launcher.json'; settings.parent.mkdir(parents=True, exist_ok=True)
+    settings_gfx = 'nvn' if gfx == 'none' and any(r['gfx'] == 'nvn' for r in (programs or {}).values()) else gfx
     run([py, repo / 'dm/games/settings.py', g.id, patched, control or game / 'control.nacp', settings,
-         *(r['patched'] for r in (programs or {}).values())], logs / 'mac_settings.log', env=dict(env, GFXAPI=gfx, SETTINGS_PLATFORM='mac', DM_LANG=lang))
+         *(r['patched'] for r in (programs or {}).values())], logs / 'mac_settings.log', env=dict(env, GFXAPI=settings_gfx, SETTINGS_PLATFORM='mac', DM_LANG=lang))
     cmd = [py, repo / 'dm/mac/pack_app.py', out, '--host', host, '--patched', patched, '--romfs', romfs or rfs.source(game), '--msl', lib, '--tables', g.table('shader_map.tsv').parent,
            '--font', font, '--title-id', f'{app:016X}', '--name', name, '--bundle-id', bundle_id, '--lang', lang, '--sign', sign or '-']
     split_pairs = work / 'shader/pso_pairs.tsv'   # the split's copy of pso_pairs.tsv, for a profile without the table (as mac_run's DM_PSO_PAIRS)
@@ -4293,11 +4324,11 @@ def _main(args, cleanup):
     # The packed files and any recorded shader capture identify the renderer and the shaders it makes at run time.
     gl_want, vk_want = capture_wanted(g, 'gl'), capture_wanted(g, 'vk')
     src = build_sources(repo, game, g.modules_in(game / 'ExeFS'), captured_gl=bool(gl_want and not vk_want))
-    gfx = src['graphics'][0]   # nvn, vulkan (Hades: the host's Vulkan layer, SPIR-V shaders) or gl (Digimon Story Cyber Sleuth: the host's GL layer, GLSL sources)
+    gfx = 'none' if g.get('shaderless', 'off') == 'on' and not derived else src['graphics'][0]
     play = getattr(args, 'glslc_play', None) or ()
     if play and gfx != 'nvn': raise BuildError('--glslc-play requires an NVN game')
     use_nvn_runtime = getattr(args, 'nvn_runtime', False)
-    if use_nvn_runtime and (platform != 'mac' or gfx != 'nvn'):
+    if use_nvn_runtime and (platform != 'mac' or gfx not in ('nvn', 'none')):
         raise BuildError('--nvn-runtime requires --platform mac and an NVN game')
     runtime_python = getattr(args, 'nvn_runtime_python', None)
     if runtime_python and (platform != 'mac-app' or gfx != 'nvn'):
@@ -4309,7 +4340,7 @@ def _main(args, cleanup):
     uedec = gfx == 'nvn' and src['ue_decode'][0]   # Unreal Engine shaders, Oodle-compressed in the paks' shader code archives, decoded in the Mac host (decode_ue_shaders)
     if gfx == 'vulkan': say(f'Vulkan game ({src["graphics"][1]}): vk_shaders.py translates the shaders instead of the NVN shader chain')
     if gfx == 'gl': say(f'OpenGL game ({src["graphics"][1]}): gl_shaders.py translates the shaders instead of the NVN shader chain')
-    if seen_shaders and gfx != 'nvn': raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
+    if seen_shaders and gfx not in ('nvn', 'none'): raise BuildError(f'--seen-shaders is for NVN games: this one is {gfx}, whose shaders build whole in minutes')
     if gfx == 'nvn': check_metal(py, repo, env)   # before the captures and the shader split, which take minutes
     for on, k in ((glslc, 'glslc_capture'), (vkcap, 'vk_capture'), (glcap, 'gl_capture'), (uedec, 'ue_decode'), (gfx == 'nvn' and src['oodle_packs'][0], 'oodle_packs'), (gfx == 'nvn' and src['ue_legacy'][0], 'ue_legacy')):
         if on: say(src[k][1])
@@ -4346,20 +4377,25 @@ def _main(args, cleanup):
 
     patched = work / f'patched_{pkg_ver}'
     g = rewrite(py, repo, game / 'ExeFS', patched, env, logs, g, provisional)
-    ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
-    if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
     chain_header(py, repo, env, logs)   # before any host is built
-    if provisional or derived:   # (provisional) the heap check, then the region check (both only change keys the host is built with, not the rewrite or the shader steps)
+    if provisional or derived:   # (provisional) the heap check runs before any host boot (NRO capture, region check, shaders); both checks only change keys the host is built with, not the rewrite
         provisional_prep(py, repo, env, logs, g)
         if provisional and heapck and pg.heap_check_needed(game / 'ExeFS'):
             if apple_silicon(): PROG.add(1); g = heap_check(repo, game, patched, work, env, logs, g)
             else: say('no heap check: it boots the game in the Mac host, which needs a Mac with Apple silicon; the profile keeps its guessed heap keys')
-        if HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
-            PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
+    nro_dir = patched.with_name('nro_' + patched.name.removeprefix('patched_'))
+    g = capture_nro(py, repo, game / 'ExeFS', patched, nro_dir, env, logs, g, provisional)
+    ios_variant = prepare_acnh_ios_variant(work, pkg_ver, game, patched, speedfix, env) if speedfix is not None else None
+    if nd := captured_nros(patched): env = dict(env, DM_NRO_DIR=str(nd))
+    if (provisional or derived) and HEAP_CHECK and not args.no_heap_check and pg.has_va(game / 'ExeFS') and not region_checked(g, patched, mac) and apple_silicon():   # where its address regions reach (a derived build too: the registered builds' cuts do not reach it)
+        PROG.add(1); g = region_check(repo, game, patched, work, env, logs, g, mac)
     observed_glslc = capture_glslc(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g) if glslc else None
     if uedec: decode_ue_shaders(repo, {v: dirs[v] for v in sv}, pkg_ver, patched, work, env, logs, g)
     sh = work / 'shader'
-    if gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
+    if gfx == 'none':
+        ios = sh
+        say('shaderless program: no game shader library')
+    elif gfx == 'vulkan':   # the packed version's merged RomFS holds the SPIR-V files the game loads; a capture holds those it generates. A damaged copy (ALLOW_DAMAGED) is keyed by its files' times, as split_shaders keys it
         cap = capture_shaders(repo, game, patched, work, env, logs, g, 'vk') if vkcap else None
         ios = build_vk_shaders(py, repo, [rfs.source(game), game / 'ExeFS/main'] + ([cap] if cap else []), sh, env, logs, g, mac=mac, provisional=bool(provisional or derived or ALLOW_DAMAGED), dlc_roms=dlc_roms)
     elif gfx == 'gl':   # the GLSL sources in the packed version's archives and in its main (the game compiles them at run time; the host finds each by the hash of its text), and a capture of those it puts together
@@ -4438,7 +4474,7 @@ def _main(args, cleanup):
             say('multi-program application: discovered sibling program(s) ' + ', '.join(f'{i} ({d["tid"]:016X})' for i, d in discovered.items()))
     if mac_pack:   # a Mac app: the other programs (so their profiles are finalized), then the combined Mac host, then the app
         if getattr(args, 'in_programs', None) is not None:   # a program of the game: the app its first program's build packs takes these
-            rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': ios / (f'b-{chain_of(repo)}' if gfx == 'nvn' else 'vk' if gfx == 'vulkan' else 'gl'), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
+            rmtree(work / 'tmp'); return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'patched': patched, 'romfs': romfs, 'msl': mac_shader_library(repo, ios, gfx), 'tables': g.table('shader_map.tsv').parent, 'html': game / 'html', 'gfx': gfx}
         programs = other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, programs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
@@ -4453,17 +4489,17 @@ def _main(args, cleanup):
         report_profile_status(g, reg, pkg_ver, derived, provisional, 'Mac app', patched)
         return
     if mac:   # a Mac-only build ends with the Mac host and the command that runs the game
-        nvn_runtime = (py, repo / 'dm/gfx/tools/dmsh_live.py') if use_nvn_runtime else None
+        nvn_runtime = (py, repo / 'dm/gfx/tools/dmsh_live.py') if use_nvn_runtime and gfx == 'nvn' else None
         if getattr(args, 'in_programs', None) is not None:   # a program packed with the application's first: finalized here, run command built after the combined host
             rmtree(work / 'tmp')
             return {'tid': app, 'profile': g.id, 'profile_dir': g.dir.parent, 'work': work, 'game': game, 'patched': patched, 'msl': ios, 'aoc': aoc, 'gfx': gfx, 'lang': lang,
-                    'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders, 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
+                    'env': dict(env), 'logs': logs, 'g': g, 'env_file': env_file, 'partial': seen_shaders and gfx == 'nvn', 'jit': jit, 'nvn_runtime': nvn_runtime, 'romfs': romfs}
         child_runs = {} if PROGRAM_INDEX else other_programs(args, g, provisional=provisional, discovered=discovered, app=app, base_version=fam.get('base_version', 0), parent_romfs=romfs)
         g = finalize_provisional_programs(g, child_runs, provisional)
         merge_games_dir(env, [r.get('profile_dir') for r in child_runs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
         parts = {'font': font}
-        cmd = mac_run(work, game, patched, host, font, ios, aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders, parts=parts, jit=jit, nvn_runtime=nvn_runtime, romfs=romfs)
+        cmd = mac_run(work, game, patched, host, font, ios, aoc, gfx, lang, env, logs, g, env_file, partial=seen_shaders and gfx == 'nvn', parts=parts, jit=jit, nvn_runtime=nvn_runtime, romfs=romfs)
         rmtree(work / 'tmp')
         child_parts = {}
         for n, r in sorted(child_runs.items()):

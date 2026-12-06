@@ -193,6 +193,12 @@ t_aniso_replay: t_aniso_replay.m $(MTL_T_DEP)
 check_t_aniso_replay: t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_aniso_replay
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_aniso_replay
+t_rect_tex: t_rect_tex.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_rect_tex.m $(MTL_T_SRC) $(FW)
+.PHONY: check_t_rect_tex
+check_t_rect_tex: t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_rect_tex
+	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_rect_tex
 t_pace: t_pace.c ../nvn/nvn_pace.h
 	clang -O1 -Wall -o $@ t_pace.c
 t_timestamp: t_timestamp.c ../nvn/nvn_timestamp.h
@@ -384,7 +390,8 @@ t_present_alloc: t_present_alloc.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_alloc.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_alloc
 check_t_present_alloc: t_present_alloc
-	MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=0 MTL_DEBUG_LAYER=1 ./t_present_alloc
+	DM_STEAM_OVERLAY_PRESENT=1 MTL_DEBUG_LAYER=1 ./t_present_alloc
 t_present_probes: t_present_probes.m $(MTL_T_DEP)
 	clang $(CFLAGS) -fobjc-arc -o $@ t_present_probes.m $(MTL_T_SRC) $(FW)
 .PHONY: check_t_present_probes
@@ -1240,6 +1247,16 @@ check_t_ub_snap: t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=2 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_ub_snap
 	MTL_DEBUG_LAYER=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_ub_snap
+
+# Submit-time buffer-to-texture upload snapshots (DM_NVN_B2T_SNAP, issue #3711)
+t_b2t_snap: t_b2t_snap.m $(MTL_T_DEP)
+	clang $(CFLAGS) -fobjc-arc -o $@ t_b2t_snap.m $(filter-out ../nvn/hle_nvn.c,$(MTL_T_SRC)) $(FW)
+.PHONY: check_t_b2t_snap
+check_t_b2t_snap: t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_ENC_THREAD=0 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=1 DM_NVN_UB_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
+	MTL_DEBUG_LAYER=1 DM_RES_CHECK=1 DM_NVN_B2T_SNAP=0 DM_NVN_ENC_THREAD=1 ./t_b2t_snap
 
 # Native Yaz0 decoder used by shader_split.py (dm/gfx/tools/yaz0.c): CPU test and exact-buffer ASan/UBSan target (also brings yaz0.c into lint_c.py compdb)
 t_yaz0: t_yaz0.c ../tools/yaz0.c

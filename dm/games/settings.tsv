@@ -30,6 +30,7 @@ DM_HDR	choice	0=Off,1=BT.2446,2=Game's HDR?vi-hdr	0	always	Game	HDR	Brighter pic
 DM_NVN_ANISO	choice	0=Game default,2=2x,4=4x,8=8x,16=16x	0	platform:mac&gfxapi:nvn	Game	Texture filtering	Sharper ground and walls seen at an angle. 16x costs little on a Mac.
 DM_LANG	choice	languages	build:DM_LANG	languages>1	Game	Game language		level=basic
 DM_FULLSCREEN	choice	0=Window,1=Fullscreen	0	platform:mac	Game	Display mode		level=basic
+DM_PAUSE_ON_FOCUS_LOSS	toggle	-	0	platform:mac	Game	Pause when the game window loses focus	Suspends the game, graphics, and audio until its window is active again.
 DM_VIEWPORT_CUSTOM	toggle	-	0	platform:ios	Game	Custom viewport	Sizes and moves the landscape picture while keeping its shape and the touch controls in place.
 DM_VIEWPORT_SCALE	range	0.60:1.00:0.05	1.00	platform:ios	Game	Picture size	Relative to Fit, in landscape.	needs=DM_VIEWPORT_CUSTOM=1
 DM_VIEWPORT_X	range	-1.00:1.00:0.25	0	platform:ios	Game	Horizontal position	Negative moves left; positive moves right.	needs=DM_VIEWPORT_CUSTOM=1
@@ -42,6 +43,7 @@ DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic
 DM_RUMBLE_GAIN	range	0:16:0.5	1.0	always	Controls	Rumble strength		needs=DM_RUMBLE=1
 DM_RUMBLE_MIN	range	0:0.9:0.05	0	always	Controls	Rumble cutoff
 DM_PAD_PRESS_TO_JOIN	toggle	-	0	always	Controls	Press a button to join
+DM_KBD_PLAYER	choice	default=Shared,separate=Separate,each=Per keyboard	default	platform:mac	Controls	Keyboard mode	Shared: All keyboards and the first controller play as one player. Separate: All keyboards share one separate player, joining on their first mapped key press. Per keyboard: Each physical keyboard joins as its own player on its first mapped key press. Combine with Press a button to join to choose player order across keyboards and controllers. Per keyboard requires macOS Input Monitoring (applied after restarting the app; uses Separate until granted).
 DM_PAD_BACKGROUND	toggle	-	0	platform:mac	Controls	Controllers in the background	Controllers keep playing the game while another window is in front. The keyboard and the mouse still stop.
 DM_STICK_DEADZONE_L	choice	default=Default,0=Off,5=5%,10=10%,15=15%,20=20%,25=25%,30=30%,40=40%,50=50%	default	always	Controls	Left stick dead zone
 DM_STICK_DEADZONE_R	choice	default=Default,0=Off,5=5%,10=10%,15=15%,20=20%,25=25%,30=30%,40=40%,50=50%	default	always	Controls	Right stick dead zone

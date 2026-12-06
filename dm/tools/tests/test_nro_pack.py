@@ -163,5 +163,161 @@ class CaptureNro(unittest.TestCase):
             nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
             self.assertEqual((mk_host.call_count, boot.call_count), (1, 1))
 
+    def test_capture_nro_passes_shader_map(self):
+        sha = '44' * 32
+        g = self.profile()
+        seen = []
+
+        def fake_boot(host, out, henv, rd, log, secs, ready):
+            p = Path(henv['DM_NVN_SHMAP'])
+            seen.append((p, p.is_file()))
+            (Path(henv['DM_NRO_CAPTURE']) / f'{sha}.nro').write_bytes(b'captured')
+
+        # Without a shader_map.tsv in the profile, capture_nro supplies a readable fallback map in rd.
+        (self.nro_dir / 'missing.tsv').write_text(f'{sha}\tgame.nrr\n')
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'),
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot),
+              mock.patch.object(nsp, 'rewrite', return_value=g)):
+            nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
+        self.assertEqual(len(seen), 1)
+        self.assertTrue(seen[0][1])
+        self.assertEqual(seen[0][0].name, 'shader_map.tsv')
+        self.assertNotEqual(seen[0][0], g.table('shader_map.tsv'))
+
+        # With shader_map.tsv present (e.g. provisional profile), capture_nro passes the profile's map.
+        shmap = g.table('shader_map.tsv')
+        shmap.write_text('# map\n')
+        (self.nro_dir / 'missing.tsv').write_text(f'{sha}\tgame.nrr\n')
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'),
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot),
+              mock.patch.object(nsp, 'rewrite', return_value=g)):
+            nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
+        self.assertEqual(seen[1], (shmap, True))
+
+    def test_capture_nro_loops_over_multiple_missing_hashes(self):
+        opt, req1, req2 = 'aa' * 32, 'bb' * 32, 'cc' * 32
+        g = self.profile(f'nro_optional\t{opt}\n')
+        (self.nro_dir / 'missing.tsv').write_text(f'{opt}\topt.nrr\n{req1}\treq1.nrr\n{req2}\treq2.nrr\n')
+        pending = iter((req1, req2))
+
+        def fake_boot(host, out, henv, rd, log, secs, ready):
+            (Path(henv['DM_NRO_CAPTURE']) / f'{next(pending)}.nro').write_bytes(b'captured')
+
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say') as say,
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost') as mk_host,
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot) as boot,
+              mock.patch.object(nsp, 'rewrite', return_value=g) as rw):
+            nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
+        self.assertEqual((mk_host.call_count, boot.call_count, rw.call_count), (2, 2, 2))
+        self.assertEqual((self.nro_dir / 'missing.tsv').read_text(), f'{opt}\topt.nrr\n')
+        opt_msgs = [c.args[0] for c in say.call_args_list if 'optional NRO' in c.args[0]]
+        self.assertEqual(len(opt_msgs), 1)
+
+    def test_capture_jit_passes_shader_map(self):
+        g = self.profile()
+        shmap = g.table('shader_map.tsv')
+        shmap.write_text('# map\n')
+        game_dir = self.exe.parent
+        work = self.tmp / 'work'
+        seen = []
+
+        def fake_boot(host, patched, henv, rd, log, secs, ready):
+            p = Path(henv['DM_NVN_SHMAP'])
+            seen.append((p, p.is_file()))
+            (Path(henv['DM_JIT_CAPTURE']) / 'boot.jit').write_bytes(b'x' * ((1 << 20) + 1))
+            return 0
+
+        def fake_run(cmd, log, **kwargs):
+            Path(log).write_text('ok\n')
+            Path(cmd[-1]).mkdir(parents=True, exist_ok=True)
+
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'),
+              mock.patch.object(nsp, 'jit_stamp', return_value='stamp'),
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot),
+              mock.patch.object(nsp, 'run', side_effect=fake_run)):
+            nsp.capture_jit(sys.executable, self.tmp, game_dir, self.out, work, {}, self.logs, g)
+        self.assertEqual(seen, [(shmap, True), (shmap, True)])
+
+    def test_provisional_main_runs_heap_check_before_capture_nro_and_region_check_after(self):
+        import os
+        import struct
+        sys.path.insert(0, str(REPO / 'dm/tools'))
+        import nacp
+        import profile_guess
+        import romfs_image
+
+        env_before = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(env_before)))
+        tid = 0x0400FACE00001001
+        build = self.tmp / f'{tid:016X}_build'
+        vdir = build / 'extract/v0'
+        (vdir / 'ExeFS').mkdir(parents=True)
+        rom_src = vdir / '.romfs_src'; rom_src.mkdir(parents=True)
+        (rom_src / 'marker').write_bytes(b'ok')
+        romfs_image.pack(rom_src, vdir / 'RomFS.img')
+        shutil.rmtree(rom_src)
+        # Minimal AArch64 NPDM + minimal uncompressed NSO0 with matching build ID.
+        npdm_bytes = bytearray(0x100)
+        npdm_bytes[:4] = b'META'; npdm_bytes[0x0C] = 1
+        struct.pack_into('<II', npdm_bytes, 0x70, 0x80, 0x20)
+        npdm_bytes[0x80:0x84] = b'ACI0'; struct.pack_into('<Q', npdm_bytes, 0x90, tid)
+        (vdir / 'ExeFS/main.npdm').write_bytes(npdm_bytes)
+        text = bytearray(0x60)
+        struct.pack_into('<I', text, 4, 0x08); text[0x08:0x0C] = b'MOD0'
+        struct.pack_into('<i', text, 0x0C, 0x10)
+        struct.pack_into('<qQ', text, 0x18, 6, 0x48); struct.pack_into('<qQ', text, 0x28, 5, 0x48)
+        nso = bytearray(0x100) + text
+        nso[:4] = b'NSO0'
+        struct.pack_into('<III', nso, 0x10, 0x100, 0, len(text))
+        struct.pack_into('<III', nso, 0x20, 0x100 + len(text), 0x1000, 0)
+        struct.pack_into('<III', nso, 0x30, 0x100 + len(text), 0x1000, 0)
+        struct.pack_into('<I', nso, 0x60, len(text))
+        nso[0x40:0x50] = bytes.fromhex('55' * 16)
+        (vdir / 'ExeFS/main').write_bytes(nso)
+        pdir = build / 'profile' / f'{tid:016X}'; pdir.mkdir(parents=True)
+        (pdir / 'game.tsv').write_text(
+            f'title_id\t{tid:016X}\nprogram_id\t{tid:016X}\nname\tProvisional NRO Game\n'
+            f'ipa\tProvisionalNro.ipa\nbuild\tv0\t1.0.0\tmain={"55" * 16}\npackage\tv0\nshader_versions\tv0\n'
+            f'modules\tmain\nromfs_marker\tmarker\nmem_reserve\t0x140000000\nmem_alias\t0x118000000\nmem_stack\t0x10000000\n'
+        )
+        events = []
+        sized = []
+
+        def fake_heap_check(repo, d, patched, work, env, logs, g):
+            events.append('heap_check')
+            (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text().replace('0x140000000', '0x340000000') + '# heap check: test\n')
+            return game.Game(g.dir)
+
+        def fake_capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
+            events.append('capture_nro')
+            sized.append(g.get('mem_reserve'))
+            return g
+
+        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False):
+            events.append('region_check')
+            raise RuntimeError('stop after region_check')
+
+        args = nsp.parse_args([str(build), '--platform', 'mac'])
+        nsp.__dict__.update(pg=profile_guess, nacp=nacp)
+        with (mock.patch.object(nsp, 'find_repo', return_value=REPO),
+              mock.patch.object(nsp, 'apple_silicon', return_value=True),
+              mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'check_metal'),
+              mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}),
+              mock.patch.object(nsp, 'rewrite', side_effect=lambda *a: (events.append('rewrite'), a[6])[1]),
+              mock.patch.object(nsp, 'chain_header', side_effect=lambda *a: events.append('chain_header')),
+              mock.patch.object(nsp, 'provisional_prep', side_effect=lambda *a: events.append('provisional_prep')),
+              mock.patch.object(profile_guess, 'heap_check_needed', return_value=True),
+              mock.patch.object(profile_guess, 'has_va', return_value=True),
+              mock.patch.object(nsp, 'heap_check', side_effect=fake_heap_check),
+              mock.patch.object(nsp, 'capture_nro', side_effect=fake_capture_nro),
+              mock.patch.object(nsp, 'region_check', side_effect=fake_region_check)):
+            with self.assertRaisesRegex(RuntimeError, 'stop after region_check'):
+                nsp.main(args)
+        self.assertEqual(events, ['rewrite', 'chain_header', 'provisional_prep', 'heap_check', 'capture_nro', 'region_check'])
+        self.assertEqual(sized, ['0x340000000'])
+
 
 if __name__ == '__main__': unittest.main()

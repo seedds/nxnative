@@ -507,6 +507,39 @@ class ImportSeeds(unittest.TestCase):
         self.assertNotIn(key(SECOND_VERTEX, cfmt0=252), self.read_manifest())
         self.assertTrue(bad_capture.is_file())
 
+    def test_rejects_nonzero_padding_and_deduplicates_dirty_blend_pad(self):
+        # pso_key starts at offset 88 in pso_skey: pso_pad is at bytes 510..511, skey alignment pad at 86..87.
+        # blend_en is at k+60 (offset 148), blend[0] is at k+72 (offset 160..167, upper 17 bits 47..63 are pad).
+        def mutate(hex_key, offset, data):
+            raw = bytearray.fromhex(hex_key)
+            raw[offset:offset + len(data)] = data
+            return raw.hex()
+
+        clean_r = key(SECOND_VERTEX, cfmt0=80)
+        clean_r = mutate(clean_r, 148, (1).to_bytes(4, 'little'))
+        clean_r = mutate(clean_r, 160, (0x0000000486021828).to_bytes(8, 'little'))
+        dirty_blend_r = mutate(clean_r, 160, (0x48d2800486021828).to_bytes(8, 'little'))
+        bad_pad_r = mutate(clean_r, 510, b'\x01')
+        bad_gap_r = mutate(clean_r, 86, b'\x01')
+        bad_pad_m = mutate(key(MESH, 4, cfmt0=80), 510, b'\x01')
+
+        capture = self.upload(
+            f'R\t{clean_r}',
+            f'R\t{dirty_blend_r}',
+            f'R\t{bad_pad_r}',
+            f'R\t{bad_gap_r}',
+            f'M\t{TASK}\t{bad_pad_m}',
+        )
+        applied = self.run_import('--apply').stdout
+        self.assertIn('1 added, 1 duplicate, 3 invalid pipeline', applied)
+        text = self.read_manifest()
+        self.assertIn(f'R\t{clean_r}\n', text)
+        self.assertNotIn(dirty_blend_r, text)
+        self.assertNotIn(bad_pad_r, text)
+        self.assertNotIn(bad_gap_r, text)
+        self.assertNotIn(bad_pad_m, text)
+        self.assertTrue(capture.is_file())
+
     def test_rejected_push_keeps_capture(self):
         bare = self.init_origin()
         hook = bare / 'hooks/pre-receive'

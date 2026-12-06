@@ -221,6 +221,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `check_t_descriptor_pools` initializes 20 pools of each kind, registers beyond the former limit, then checks that a reused range starts empty.
 - **Found on:** [Wargroove](../../dm/games/01000F0002BB6000/README.md#mac-checks).
 
+### A texture pool of the device's maximum size
+
+- **Symptom:** black window and silence from the start, no frame presented, and the host's memory growing past 100 GB. The main thread spends its time in `__bzero` under `mtl_reg_tex` (the `realloc_or_die` / `memset` growth of `g_treg`). FireRed's first texture registration arrived as ID `0x684b6909`.
+- **Cause:** `dpool_init` accepted at most `2^20 - 1` entries, but `nvnDeviceGetInteger` reports `2^20` as `MAX_TEXTURE_POOL_SIZE` (item `0x24`). Pokémon FireRed creates its only texture pool with that size in unzeroed storage and ignores the return value. Because a refused pool was not written, `nvn_dpool_base` read garbage from the game's storage and added it to ID 256 (from the game's free list at `main+0x624f4`).
+- **Fix:** `dpool_init` writes an empty pool (`n = 0`, base `0`) up front so no refusal path (invalid size or full table) can leave guest bytes behind, and accepts a full `2^20`-entry texture pool at base `0` truthfully while keeping `0xfffff` outside multi-pool ranges (`base > 0`) so `bound_handle`'s 20-bit clamp cannot alias a live slot. All four descriptor registration entry points (`RegisterTexture`, `RegisterImage`, `RegisterSampler`, `RegisterSamplerBuilder`) validate `0 <= id < pool->n` through `dpool_slot` and drop refused or out-of-range registrations with one red line.
+- **Check:** `make -C dm/gfx/tests GAME=0100554023408000 check_t_descriptor_pools` (`full_size_pool`: a `2^20` texture pool in garbage-filled storage initializes at base `0` with `GetSize == 2^20`, resolves and clears slot `0xfffff`, refuses a second pool with zeroed storage, keeps `0xfffff` out of non-zero-base multi-pool allocations and reuse, and drops refused/out-of-range texture, image and sampler registrations). Reported and reproduced on Pokémon FireRed in [PR #3703](https://github.com/seedds/nxnative/pull/3703).
+- **Found on:** [Pokémon FireRed Version](../../dm/games/0100554023408000/README.md), after `8f33ecac`.
+
 ### The sparse tile layout of a texture
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnTextureBuilderGetSparseTileLayout`, then an out-of-memory abort in Unreal's allocator (`Failed to allocate 1879113728 bytes from Standard Allocator`, on `DM_DBG=1`).
@@ -916,6 +924,14 @@ Games read this count as a position in their own command memory and size their h
 - **Found on:** [Rhythm Heaven Groove](../../dm/games/0100D9F01D474000/README.md) (SDK 21.4.0): the sprite shader (`40adb3021c79b155`) computes texture × colour multiply + colour add and discards a fragment whose alpha is 0 (the `CBDUMP`: multiply 1, add 0); 245 pools by the first screens, each holding one texture at offset 0, 17 block-linear BC7 (flag `IMAGE`, no packaged layout) and 228 linear R8 (`IMAGE | LINEAR`).
 - **Check:** found by a census of every texture's pool flags, flags, format and whether its storage held data at creation (a temporary line under `DM_NVN_LOG`).
 
+### An image initialized from mapped virtual pages
+
+- **Symptom:** UI geometry draws, but its glyph atlas samples zero and the text disappears.
+- **Cause:** the game maps physical pages that already hold the pixels into a virtual pool. The ordinary Metal texture created for a shader-writable `IMAGE` starts empty because the first-use fill excluded virtual pool storage.
+- **Fix:** `tex_init_fill` reads mapped pages through `nvn_sparse_copy` for textures it initializes as ordinary Metal textures. The fill runs once, so later image writes still live in the Metal texture. Textures that Metal places directly on sparse storage use their existing mapping path.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md). Its 1152×1280 R8 atlas held 958,446 nonzero guest bytes at first use, while Metal readback held zeros. The title prompt and offline notice became legible with the fix.
+- **Check:** `t_sparse_copy` reads back a 128×128 writable RGBA8 image initialized from virtual pages.
+
 ### `COMPRESSIBLE` in a pool the CPU writes is only a hint
 
 - **Symptom:** a game draws its UI and text but every image is black; `packaged textures: first uploads 0` while `TextureInitialize` counts the textures the game created (SD GUNDAM G GENERATION CROSS RAYS: 74, of which the 10 BC3 ones hold data and none is uploaded). After the fill works, one overlay still comes up with its text over nothing: the panel's background is missing and the text of the next block sits on top of it.
@@ -1237,6 +1253,14 @@ Games read this count as a position in their own command memory and size their h
 - **Cause:** the game returns CPU staging blocks to its resource thread immediately after recording the uploads. The host queues the address and reads it later, when encoding or running the blit. A trace of Catherine's 512×512 BC1 effects texture found the correct bytes at recording and submission, and replacement bytes at encoding about a second later. Starting a new segment after a copy could only help after replay reached the copy.
 - **Fix:** for a verified CPU upload call site, the recording owns the source bytes, along with its strides and texture description. The queued command uses them to fill the Metal staging arena before running the ordered blit. The build ID and return address identify the CPU upload routine because NVN also supports buffer-to-texture copies whose source is written by the GPU.
 - **Found on:** [Catherine: Full Body](../../dm/games/0100BF00112C0000/README.md#rendering).
+
+### CPU staging overwritten after submission before a texture upload
+
+- **Symptom:** UI button icons or streamed textures render blank or corrupted when a game uploads many textures through a staging ring buffer during boot or loading (in BioShock Infinite, every small prompt icon except A, B, and three D-pad directions rendered blank, including X/Y, L/R, ZL/ZR, and the right-stick camera tutorial icon; [issue #3711](https://github.com/seedds/nxnative/issues/3711)).
+- **Cause:** on Switch hardware the GPU starts consuming a submission immediately at `nvnQueueSubmitCommands`, whereas `nq_worker` replays asynchronously and may spend tens of milliseconds creating Metal textures and encoding blits before committing the Metal command buffer. A game whose CPU staging ring wraps without a GPU fence — BioShock Infinite's 64 MiB `CPU_UNCACHED | GPU_CACHED` ring (`[main+0x2feb4e0]`) flushes at 32 MiB (`main+0x185d250`) and relies on the GPU draining the first half while the CPU writes the second — overwrites the live zero-copy pool buffer (~10 ms after Submission #1, at `ser=368`) before Metal encodes or runs Submission #1's `copy_b2t` blits (`ser=43..55`).
+- **Fix:** general (`host`-bound) submit-time `OP_COPY_B2T` snapshotting (`mtl_b2tq` in `nvn_mtl.m` and `nvn_queue.inc`, mirroring `mtl_ubq` for uniforms; `DM_NVN_B2T_SNAP=0` disables it). During `nq_flatten`, when no in-submit or cross-submission `WaitEvent`/`GL` sync is pending (`!j->waits`), the copy is not already a `DM_COPY_SNAPSHOT`, and the source lies in a CPU-accessible, non-sparse-aliased, host-readable pool (`!(flags & CPU_NO_ACCESS)`), the source bytes are copied once into pooled 256-byte-aligned `StorageModeShared` Metal slabs linked into `ubwp_watermark()` and trimmed idle or under `mem_trim()` (with a soft cap that waits only on already-committed `refs == 0` slabs). At replay, `copy_b2t` binds the snapshot directly unless the GPU wrote that range (`g_sbw_over`, `g_pend_over`, `pend_hits`, `sbw_hits`, or `ubwp_since` against `t->done`), falling back to the live zero-copy pool buffer in strict GPU command order.
+- **Check:** `make -C dm/gfx/tests GAME=0100D560102C8000 check_t_b2t_snap` under `MTL_DEBUG_LAYER=1` and `DM_RES_CHECK=1` across `DM_NVN_B2T_SNAP=1/0`, `DM_NVN_UB_SNAP=2/0`, and `DM_NVN_ENC_THREAD=0/1` covers post-submit overwrites (RGBA8, strided RGBA8, unaligned BC3), legal pre-submit fills and handle resubmission, same-submission GPU writes (`CopyBufferToBuffer`, `ClearBuffer`, `CopyTextureToBuffer`), cross-submission in-flight GPU writes (`ubwp_since`), `WaitEvent` suppression, `CPU_NO_ACCESS` skip, and oversized slab `b2tq_trim(0)`.
+- **Found on:** [BioShock Infinite: The Complete Edition](../../dm/games/0100D560102C8000/README.md) ([issue #3711](https://github.com/seedds/nxnative/issues/3711)).
 
 ### Unaligned buffer-to-texture and texture-to-buffer copies
 

@@ -196,6 +196,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 - (void)playerSync {
     int player = s2_player(_pad); if (player == _player) return;
     _player = player;
+    _rcur = (s2_rumble_cursor){0};
     if (player >= 0) { s2_sync_sides(_pad); [self setLEDs:nil]; }
 }
 - (void)handshake {
@@ -338,15 +339,20 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 // A buzz ends with three packets of silence, since one write without response can be lost
 - (void)rumbleTick {
     if (!_live || !_pad || !_vib) return;
-    int pl = s2_player(_pad); if (pl < 0 || pl >= DM_PLAYERS) return;
+    int pl = s2_player(_pad);
     s2_haptic a[3], b[3]; int on = 0;
-    const s2_dev *dev = s2_dev_of(_pad, _pid); unsigned motors = s2_rumble_motors(&_pad->st, dev);
-    s2_rumble_resync(&_rcur, now_ns(), S2_RUMBLE_LAG_NS);
-    for (int k = 0; k < 3; k++) {
-        os_unfair_lock_lock(&g_rlog_lock); s2_rumble_slot(&g_rlog[pl], &_rcur, motors); os_unfair_lock_unlock(&g_rlog_lock);
-        s2_rumble_pick(&_pad->st, dev, _rcur.now, &a[k], &b[k]);
-        s2_rumble_limit(&a[k]); s2_rumble_limit(&b[k]);
-        on |= s2_haptic_on(&a[k]) || s2_haptic_on(&b[k]);
+    if (pl >= 0 && pl < DM_PLAYERS) {
+        const s2_dev *dev = s2_dev_of(_pad, _pid); unsigned motors = s2_rumble_motors(&_pad->st, dev);
+        s2_rumble_resync(&_rcur, now_ns(), S2_RUMBLE_LAG_NS);
+        for (int k = 0; k < 3; k++) {
+            os_unfair_lock_lock(&g_rlog_lock); s2_rumble_slot(&g_rlog[pl], &_rcur, motors); os_unfair_lock_unlock(&g_rlog_lock);
+            s2_rumble_pick(&_pad->st, dev, _rcur.now, &a[k], &b[k]);
+            s2_rumble_limit(&a[k]); s2_rumble_limit(&b[k]);
+            on |= s2_haptic_on(&a[k]) || s2_haptic_on(&b[k]);
+        }
+    } else {
+        _rcur = (s2_rumble_cursor){0};
+        memset(a, 0, sizeof a); memset(b, 0, sizeof b);
     }
     if (on) _offLeft = 3;
     else if (_offLeft > 0) _offLeft--;
@@ -378,6 +384,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
         for (size_t i = 0x18; i < len && o + 4 < sizeof hex; i++) if (i < 0x30 || i >= 0x3C) o += (size_t)snprintf(hex + o, sizeof hex - o, "%s%02x", i == 0x3C ? " | " : "", b[i]);
         LOG("[sw2] %s: clock %u ms, %llu reports lost so far; buttons 0x%08x sticks %u,%u %u,%u accel %d,%d,%d gyro %d,%d,%d battery %u mV mouse %d,%d %u,%u; %zu bytes, 0x18..0x2f %s", s2_kind(_pid), r.clock_ms, (unsigned long long)_lost, r.buttons, r.lx, r.ly, r.rx, r.ry, r.raw[0], r.raw[1], r.raw[2], r.raw[3], r.raw[4], r.raw[5], r.battery_mv, r.mouse_x, r.mouse_y, r.mouse_q, r.mouse_s, len, hex);
     }
+    [self playerSync];   // notice a slot cleared outside read() (front_mac.m Reassign Players) before read() assigns one again
     if (g_front.read) g_front.read(_pad);
     int player = s2_player(_pad), blocked = s2_blocked();
     [self playerSync];

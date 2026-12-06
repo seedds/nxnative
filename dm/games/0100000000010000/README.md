@@ -66,6 +66,7 @@ No `patches.py`. `op_mode` stays docked: Odyssey only takes its motion moves in 
 
 General host and tool changes first needed here; each applies to every game:
 
+- [Mac audio keeps the game active out of focus](../../../docs/reference/services.md#mac-audio-keeps-the-game-active-out-of-focus): opt-in Mac focus pause (`DM_PAUSE_ON_FOCUS_LOSS=1` / **Window › Pause When Unfocused**). On a MacBook Air M4 running macOS 26.6.2, Odyssey 1.3.0 at the Odyssey in the Wooded Kingdom used a median of 33.95% of one CPU core without the pause and 3.45% with PR #3669's audio/clock pause (two 12-sample runs per condition, `b9191435` host and `ef850b6ba2d3` shaders).
 - [The split shader tables differ from a game profile's](../../../docs/reference/packing.md#the-split-shader-tables-differ-from-a-game-profiles): the registered executable's duplicate representatives, resolved above.
 - **Joy-Cons as dual or single npads:** [Joy-Cons as dual or single npads](../../../docs/reference/services.md#joy-cons-as-dual-or-single-npads): a Joy-Con 2 pair as a JoyDual npad with two sensors (the two-handed throws); two-player mode splits it.
 - **Switch 2 controllers over Bluetooth LE:** [Switch 2 controllers over Bluetooth LE](../../../docs/reference/services.md#switch-2-controllers-over-bluetooth-le): the cap throw by shaking with a Joy-Con 2 pair, from the right Joy-Con's sensor, and rumble on both Joy-Cons.

@@ -1,0 +1,135 @@
+# Automatically builds, tests, and publishes a new macOS GUI .dmg release on every push to main,
+# using UTC datetime build numbers (YYYYMMDDHHMM), cancelling any in-progress older run when a
+# newer commit arrives, and retaining only the 10 most recent GUI DMG releases.
+name: gui-release
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+# Drop any older in-progress release run when a newer commit arrives on main.
+concurrency:
+  group: gui-release-${{ github.ref }}
+  cancel-in-progress: true
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  release-dmg:
+    name: Build and release macOS GUI (.dmg)
+    runs-on: xcode-27
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Run GUI unit tests
+        run: swift test --package-path gui
+
+      - name: Compute datetime build number
+        id: version
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          NOW_BUILD="$(date -u +%Y%m%d%H%M)"
+          # Use UTC YYYYMMDDHHMM; if a release already exists with >= NOW_BUILD (same minute), bump by 1.
+          NEXT_BUILD="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[].tag_name' 2>/dev/null \
+            | NOW_BUILD="$NOW_BUILD" python3 -c '
+          import os, re, sys
+          now_b = int(os.environ["NOW_BUILD"])
+          max_b = 0
+          for line in sys.stdin:
+              m = re.fullmatch(r"gui-v\d+\.\d+\.(\d+)", line.strip())
+              if m:
+                  max_b = max(max_b, int(m.group(1)))
+          print(max(now_b, max_b + 1))
+          '
+          )"
+          APP_VERSION="1.0.${NEXT_BUILD}"
+          TAG="gui-v${APP_VERSION}"
+          echo "build_number=${NEXT_BUILD}" >> "$GITHUB_OUTPUT"
+          echo "app_version=${APP_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "Next release: ${TAG} (build ${NEXT_BUILD})"
+
+      - name: Build NxNative.app and DMG
+        env:
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          MAKE_DMG: "1"
+        run: |
+          chmod +x gui/build_app.sh
+          ./gui/build_app.sh
+          DMG_PATH="gui/dist/NxNative-${APP_VERSION}.dmg"
+          test -f "$DMG_PATH"
+          SHA256="$(shasum -a 256 "$DMG_PATH" | awk '{print $1}')"
+          echo "dmg_path=${DMG_PATH}" >> "$GITHUB_ENV"
+          echo "dmg_sha256=${SHA256}" >> "$GITHUB_ENV"
+          ls -lh "$DMG_PATH"
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ steps.version.outputs.tag }}
+          APP_VERSION: ${{ steps.version.outputs.app_version }}
+          BUILD_NUMBER: ${{ steps.version.outputs.build_number }}
+        run: |
+          SHORT_SHA="${GITHUB_SHA::7}"
+          NOTES="$(cat <<EOF
+          Automated macOS GUI release for commit \`${SHORT_SHA}\`.
+
+          > **Note:** This GUI is provided as a bare-minimum alternative to the CLI (\`scripts/build_ipa_from_nsp.py\`). For fuller launchers and libraries, see the community front ends in the README.
+
+          - **Version:** \`${APP_VERSION}\` (build \`${BUILD_NUMBER}\`)
+          - **File:** \`$(basename "$dmg_path")\`
+          - **SHA-256:** \`${dmg_sha256}\`
+
+          Open the \`.dmg\` and drag **NxNative.app** into **Applications**.
+          EOF
+          )"
+          gh release create "$TAG" "$dmg_path" \
+            --target "$GITHUB_SHA" \
+            --title "nxnative macOS GUI ${APP_VERSION}" \
+            --notes "$NOTES"
+
+      - name: Keep only the 10 most recent GUI DMG releases
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          KEEP_COUNT: "10"
+        run: |
+          # List all gui-v* releases sorted by numeric build number descending, then delete older ones and their tags.
+          OLD_TAGS="$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.tag_name | startswith("gui-v")) | .tag_name' \
+            | python3 -c '
+          import os, re, sys
+          keep = int(os.environ["KEEP_COUNT"])
+          items = []
+          for line in sys.stdin:
+              tag = line.strip()
+              m = re.fullmatch(r"gui-v\d+\.\d+\.(\d+)", tag)
+              if m:
+                  items.append((int(m.group(1)), tag))
+          items.sort(key=lambda x: x[0], reverse=True)
+          for _, tag in items[keep:]:
+              print(tag)
+          '
+          )"
+          if [[ -z "$OLD_TAGS" ]]; then
+            echo "10 or fewer GUI releases exist; nothing to prune."
+            exit 0
+          fi
+          while IFS= read -r old_tag; do
+            [[ -z "$old_tag" ]] && continue
+            echo "Pruning old release and tag: ${old_tag}"
+            gh release delete "$old_tag" --yes --cleanup-tag
+          done <<< "$OLD_TAGS"

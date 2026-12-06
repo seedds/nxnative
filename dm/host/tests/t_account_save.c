@@ -101,8 +101,8 @@ int main(int argc, char **argv) {
     assert(h_acc_OpenPre(&h1) == RES_OK && h_acc_OpenUser(&h2, &u2) == RES_OK);
     assert(h_fs_MountSave("p1", &k_uid) == RES_OK && h_fs_MountSave("p2", &u2) == RES_OK);
     assert(h_fs_MountSave("alias2", &u2) == RES_OK);
-    assert(h_fs_MountSave("p1", &u2) != RES_OK); // no success while pointing at another user's save
-    assert(h_fs_MountSave("p1", &k_uid) == RES_OK);
+    assert(h_fs_MountSave("p1", &u2) == RES_MOUNT_NAME_EXISTS); // no success while pointing at another user's save
+    assert(h_fs_MountSave("p1", &k_uid) == RES_MOUNT_NAME_EXISTS); // duplicate writable mount name is refused
     assert(g_mnt[0].txn_root != g_mnt[1].txn_root && g_mnt[1].txn_root == g_mnt[2].txn_root);
     Uid unknown = user_uid(7);
     assert(!h_fs_SaveExisting(DM_GAME_PROGRAM_ID, &unknown) && !h_fs_SaveExisting(0, &unknown) && !h_fs_SaveExists(&unknown));

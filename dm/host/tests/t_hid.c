@@ -2096,6 +2096,17 @@ int main(void) {
         for (int i = 0; i < DM_PLAYERS; i++) pad_slot_take_lowest(&f, &o[i], "pad");
         CHECK(pad_slot_take_lowest(&f, &o[DM_PLAYERS], "pad") == -1, "press: none left when every player is held");
         CHECK(pad_slot_take_lowest(&f, NULL, "pad") == -1, "press: no owner, no slot");
+        // Reassign Players clears slots and remembered names, and waits for a held button to release before rejoining
+        pad_slots r = {0};
+        CHECK(pad_slot_take(&r, &x, "Xbox 1") == 0 && pad_slot_take(&r, &y, "Xbox 2") == 1, "reassign: initial slots 1 and 2");
+        pad_slots_reset(&r);
+        pad_slot_hold_until_release(&r, &x);
+        CHECK(!pad_slot_mask(&r) && !pad_slot_ready(&r, &x, DM_BTN_A), "reassign: held button on old P1 does not immediately rejoin");
+        CHECK(pad_slot_ready(&r, &y, DM_BTN_A) && pad_slot_take_lowest(&r, &y, "Xbox 2") == 0, "reassign: second pad takes player 1");
+        CHECK(!pad_slot_ready(&r, &x, 0) && pad_slot_ready(&r, &x, DM_BTN_A) && pad_slot_take_lowest(&r, &x, "Xbox 1") == 1, "reassign: released then pressed pad takes player 2");
+        pad_slots_reset(&r);
+        pad_slot_hold_until_release(&r, &x);
+        CHECK(pad_slot_free(&r, &x) == -1 && pad_slot_ready(&r, &x, DM_BTN_A), "reassign: disconnect clears held-until-release entry so a reused address is not blocked");
     }
     t_bind_gap();
     printf("hid players: %d checks, %d failed\n", checks, fails);

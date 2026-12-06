@@ -616,6 +616,17 @@ class PackReuse(unittest.TestCase):
         (t / 'p1/msl/k.metallib').write_bytes(b'lib2')
         self.assertIn('step: shader libraries\n', self.pack())
 
+    def test_shaderless_entry_packs_the_rendering_programs_library(self):
+        t = self.tmp
+        self.args.msl = ''
+        self.args.pso = None
+        self.args.program = ['\t'.join(['1', *(str(t / d) for d in ('patched', 'romfs', 'msl', 'profile', 'html'))])]
+        self.pack()
+        res = Path(self.args.out) / 'Contents/Resources'
+        self.assertEqual(list((res / 'msl').iterdir()), [res / 'msl/p1'])
+        self.assertEqual((res / 'msl/p1/msl/k.metallib').read_bytes(), b'lib')
+        self.assertIn('DM_MSL_DIR=@R@/msl/p1', (res / 'dm/programs.tsv').read_text())
+
     def test_program_shader_bundle_reuses_canonical_image_name(self):
         library = self.tmp / 'b-abcdef012345'
         shutil.copytree(self.tmp / 'msl', library)

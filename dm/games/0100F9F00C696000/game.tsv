@@ -1,0 +1,31 @@
+# Crash Team Racing Nitro-Fueled, Switch update 1.0.15. Nintendo SDK 8.2.0.
+title_id	0100F9F00C696000
+program_id	0100F9F00C696000
+name	Crash™ Team Racing Nitro-Fueled
+ipa	CrashTeamRacingNitroFueled.ipa
+app_category	public.app-category.games
+
+build	v983040	1.0.15	main=1c689518406930512c13ddf4217e7676	subsdk0=c8a3cc0b1d1858330a881c0c2fc87940	sdk=3ae34e689d7a35f13cbf42bfd672af8b
+package	v983040
+shader_versions	v983040
+
+# subsdk0 is the GLSLC compiler.
+modules	main subsdk0 sdk
+romfs_marker	archives/shaders_nx.pak
+zip_store	.bk2:.pak:.metallib
+
+# Zero system resource in NPDM. The game asks for a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The race clock advances by elapsed time. The host paces the display at the selected rate.
+present_interval	display
+fps_target	60
+
+# Use the same zero-to-one depth mode for prebuild and live rendering.
+depth_mode	zero
+shader_groups	/archives/=archives /ghosts/=ghosts /dlog/=dlog
+shader_note	Crash™ Team Racing Nitro-Fueled shaders

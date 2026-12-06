@@ -189,15 +189,21 @@ static void dm_hidpad_rumble(const dm_haptic_state *st) {
     if (!st || st->player < 0 || st->player >= DM_PLAYERS) return;
     os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_set(&g_hidpad_rv[st->player], st->motor); os_unfair_lock_unlock(&g_hidpad_rv_lock);
 }
+static void hidpad_rumble_clear_all(void) {
+    os_unfair_lock_lock(&g_hidpad_rv_lock); memset(g_hidpad_rv, 0, sizeof g_hidpad_rv); os_unfair_lock_unlock(&g_hidpad_rv_lock);
+}
 static void hidpad_rumble_tick(void) {
     dm_vibration m[DM_PLAYERS][2]; uint32_t taken = 0;
     for (hid_pad *d = g_hidpads; d; d = d->next) {
-        int p = hidpad_player(d); if (p < 0 || p >= DM_PLAYERS || !hidpad_rumbles(d) || d->steps) continue;   // a handshake in progress: its subcommands first
-        if (!(taken >> p & 1)) { taken |= 1u << p; os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_take(&g_hidpad_rv[p], m[p]); os_unfair_lock_unlock(&g_hidpad_rv_lock); }
-        if (jc1_vibration_on(&m[p][0]) || jc1_vibration_on(&m[p][1])) d->rumble_off = 3;
+        if (!hidpad_rumbles(d) || d->steps) continue;   // a handshake in progress: its subcommands first
+        int p = hidpad_player(d), active = p >= 0 && p < DM_PLAYERS;
+        if (active && !(taken >> p & 1)) { taken |= 1u << p; os_unfair_lock_lock(&g_hidpad_rv_lock); jc1_rumble_take(&g_hidpad_rv[p], m[p]); os_unfair_lock_unlock(&g_hidpad_rv_lock); }
+        dm_vibration v[2] = {{0}, {0}};
+        if (active) { v[0] = m[p][0]; v[1] = m[p][1]; }
+        if (jc1_vibration_on(&v[0]) || jc1_vibration_on(&v[1])) d->rumble_off = 3;
         else if (d->rumble_off > 0) d->rumble_off--;
         else continue;
-        uint8_t l[4], r[4], out[JC1_REPORT_LEN] = {0}; jc1_rumble_encode(&m[p][0], l); jc1_rumble_encode(&m[p][1], r); jc1_rumble_report(out, d->pro_counter++, l, r);
+        uint8_t l[4], r[4], out[JC1_REPORT_LEN] = {0}; jc1_rumble_encode(&v[0], l); jc1_rumble_encode(&v[1], r); jc1_rumble_report(out, d->pro_counter++, l, r);
         hidpad_write(d, out, sizeof out);   // padded to the output report's 49 bytes, as for a Joy-Con
     }
 }

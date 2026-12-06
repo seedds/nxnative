@@ -63,6 +63,15 @@ def mwa_on(platform, osmin):
     return False
 
 
+def rop_f16_for(platform):
+    """The value of DM_NVN_ROP_F16 the prebuild tool runs with: the target's answer, not this Mac's. nvn_mtl.m rop_f16_need probes whether the GPU converts float colours into 16-bit
+    float targets toward zero; where it does not, pixel shaders writing such a target round themselves, which sets the blend fix-up's function constant (DMSH_BLEND_OFF_FC) to false.
+    Apple M4 Pro / M5 Pro / M6 Macs convert toward zero and iPhones and iPads do not (iPhone 17 Pro Max, iPad Pro M4, the Duo's A20 Pro), so a prewarm made with the Mac's own probe
+    held the other variant of every base drawn into R16F / RG16F / RGBA16F, and the device compiled them (Ocarina of Time on the Duo: 59 of 60 logged misses). None: the Mac app,
+    which runs on Macs like the one building"""
+    return '1' if platform == 'ios' else None
+
+
 def host_constants(platform='ios', osmin=None):
     return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
 
@@ -640,14 +649,14 @@ def library_stamp(lib_dir):
     return json.dumps(rows).encode()
 
 
-def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build, mwa=True):
+def prewarm_host_key(host, rows, tables, lib_dir, zero, os_build, mwa=True, rop_f16=None):
     h = hashlib.sha256()
-    for part in (b'prewarm-host-2', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir), b'zero' if zero else b'gl', os_build.encode(), b'mwa=1' if mwa else b'mwa=0'):
+    for part in (b'prewarm-host-2', Path(host).read_bytes(), rows.encode(), *(Path(t).read_bytes() for t in tables), library_stamp(lib_dir), b'zero' if zero else b'gl', os_build.encode(), b'mwa=1' if mwa else b'mwa=0', f'rop_f16={rop_f16}'.encode()):
         h.update(hashlib.sha256(part).digest())
     return h.hexdigest()
 
 
-def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scripts=True):
+def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scripts=True, rop_f16=None):
     """The host's prebuild tool on rows (prewarm_rows): → (its output folder, this Mac's architecture as its files name it, reused). The folder holds <arch>-prewarm-<NN>.mtl4a and .keys
     and prewarm-<NN>.mtl4-json per flush period and prewarm.tsv; it is kept while its key holds, and the tool's work folder (its captures) while an unfinished run's key holds, so a run
     killed part way goes on from there. Raises PrewarmFailed"""
@@ -656,7 +665,7 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scr
     srcs = prewarm_tables(shader_map)
     if not srcs: raise PrewarmFailed(f'no shader map at {shader_map}')
     os_build = subprocess.run(['sysctl', '-n', 'kern.osversion'], capture_output=True, text=True).stdout.strip()
-    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, os_build, mwa)
+    key = prewarm_host_key(host, rows, srcs, lib_dir, zero, os_build, mwa, rop_f16)
     def mac(): return sorted({f.name.split('-prewarm-')[0] for f in made.glob('applegpu_*-prewarm-*.mtl4a')})
     cached_archives, cached_scripts = sorted(made.glob('applegpu_*-prewarm-*.mtl4a')), sorted(made.glob('prewarm-*.mtl4-json'))
     if (made / 'key').is_file() and (made / 'key').read_text().strip() == key and cached_archives and len(mac()) == 1 and (not need_scripts or len(cached_scripts) == len(cached_archives)):
@@ -670,6 +679,7 @@ def prewarm_host(host, lib_dir, shader_map, rows, work, zero, mwa=True, need_scr
     env.update(DM_PSO_PREBUILD='tool', DM_PSO_ARCHIVE=str(stage), DM_PSO_PREBUILD_OUT=str(made), DM_PSO_BUNDLE='off', DM_PSO_MANIFEST=str(pw / 'rows.tsv'),
                DM_MSL_DIR=str(Path(str(lib_dir)).parent), DM_NVN_SHMAP=str(tables / 'shader_map.tsv'), DM_NVN_METALWA='1' if mwa else '0')
     if zero: env['DM_PSO_PREBUILD_DEPTH'] = 'zero'
+    if rop_f16 is not None: env['DM_NVN_ROP_F16'] = rop_f16   # the target's 16-bit float rounding, not this Mac's probe (rop_f16_for)
     log = pw / 'host.log'
     try:
         with log.open('w') as f: r = subprocess.run([str(host)], stdout=f, stderr=subprocess.STDOUT, env=env, cwd=str(pw))
@@ -865,7 +875,7 @@ def update_prewarm(a, lib_dir, out, work, archs, zero):
         try:
             t1 = time.time(); n = rows.count('\n'); print(f'pso_offline: prewarm: {n} R and M rows, the host\'s prebuild tool (minutes when its inputs changed) ...', flush=True)
             osmin = a.os_min or os_min_default(a.platform)
-            made, mac, reused = prewarm_host(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), need_scripts=a.platform != 'macos')
+            made, mac, reused = prewarm_host(a.prewarm_host, lib_dir, a.shader_map[0] if a.shader_map else '', rows, work, zero, mwa_on(a.platform, osmin), need_scripts=a.platform != 'macos', rop_f16=rop_f16_for(a.platform))
             if reused: print('pso_offline: prewarm: the host\'s files reused (inputs unchanged)')
             need_tt = any(not (a.platform == 'macos' and arch == mac) for arch in archs)
             tv = tool_version(a.platform) if need_tt else ''

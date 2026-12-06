@@ -1,0 +1,856 @@
+import AppKit
+import NxNativeCore
+import SwiftUI
+import UniformTypeIdentifiers
+
+struct GameDetailView: View {
+    @Bindable var state: AppState
+    let game: GameBundle
+    let onBack: () -> Void
+
+    enum DetailTab: String, CaseIterable, Identifiable {
+        case settings = "Settings"
+        case cheats = "Cheats"
+        case saves = "Saves & Data"
+        case logs = "Logs"
+        var id: String { rawValue }
+    }
+
+    @State private var selectedTab: DetailTab = .settings
+    @State private var settingsFile: LauncherSettingsFile?
+    @State private var settingValues: [String: String] = [:]
+    @State private var envOverrides: [String: String] = [:]
+    @State private var showAdvancedSettings = false
+
+    @State private var cloudSavesFolder = ""
+    @State private var selectedUserSlot = 1
+    @State private var lanPeers = ""
+    @State private var keyMap = ""
+    @State private var padMap = ""
+    @State private var playerEnvText = ""
+    @State private var envSaveFeedback: String?
+
+    @State private var cheatsOverview: CheatsOverview?
+    @State private var saveSummary: SaveSummary?
+    @State private var backupMessage: String?
+
+    @State private var logSnapshot: LogSnapshot?
+    @State private var showingPreviousLog = false
+    @State private var logRedOnly = false
+    @State private var logSearch = ""
+
+    private var isRunning: Bool {
+        state.runningGameIDs.contains(game.id)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            headerSection
+            Divider()
+            Picker("", selection: $selectedTab) {
+                ForEach(DetailTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .padding(.horizontal, 20)
+            .padding(.vertical, 10)
+            Divider()
+
+            Group {
+                switch selectedTab {
+                case .settings:
+                    settingsTab
+                case .cheats:
+                    cheatsTab
+                case .saves:
+                    savesTab
+                case .logs:
+                    logsTab
+                }
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+        }
+        .onAppear { reloadAll() }
+        .onChange(of: game.id) { _, _ in reloadAll() }
+        .onChange(of: showingPreviousLog) { _, _ in reloadLog() }
+    }
+
+    // MARK: - Header
+
+    private var headerSection: some View {
+        HStack(spacing: 16) {
+            GameArtworkView(iconURL: game.iconURL, size: 76)
+
+            VStack(alignment: .leading, spacing: 5) {
+                HStack(spacing: 8) {
+                    Text(game.name)
+                        .font(.title3.weight(.bold))
+                        .lineLimit(2)
+                    Text(game.isSwitch2 ? "Switch 2" : "Switch")
+                        .font(.caption.weight(.semibold))
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(game.isSwitch2 ? Color.red.opacity(0.18) : Color.secondary.opacity(0.15), in: Capsule())
+                        .foregroundStyle(game.isSwitch2 ? .red : .secondary)
+                }
+
+                HStack(spacing: 10) {
+                    Text("v\(game.version)")
+                    Text("·")
+                    Text(game.titleID).textSelection(.enabled)
+                    if let chain = game.chain {
+                        Text("·")
+                        Text("chain \(chain)")
+                    }
+                    if let commit = game.commit {
+                        Text("·")
+                        Text(commit)
+                    }
+                }
+                .font(.caption.monospaced())
+                .foregroundStyle(.secondary)
+
+                if let result = state.lastSessionResults[game.id] {
+                    HStack(spacing: 6) {
+                        Image(systemName: result.outcome == "quit" ? "checkmark.circle.fill" : "exclamationmark.triangle.fill")
+                            .foregroundStyle(result.outcome == "quit" ? .green : .orange)
+                        Text("Last session: \(result.humanSummary) (\(formatDuration(result.durationSeconds)))")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 8) {
+                if isRunning {
+                    Button(role: .destructive) {
+                        state.stopGame(game)
+                    } label: {
+                        Label("Stop", systemImage: "stop.fill")
+                    }
+                    .buttonStyle(.borderedProminent)
+                } else {
+                    Button {
+                        state.launchGame(game, showNativeLauncher: false)
+                    } label: {
+                        Label("Play", systemImage: "play.fill")
+                            .padding(.horizontal, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .keyboardShortcut(.return, modifiers: .command)
+
+                    Menu {
+                        Button("Launch with Native Settings Window") {
+                            state.launchGame(game, showNativeLauncher: true)
+                        }
+                        Button("Reveal .app in Finder") {
+                            NSWorkspace.shared.activateFileViewerSelecting([game.appURL])
+                        }
+                        Divider()
+                        Button("Open Application Support Folder") {
+                            openOrCreateDirectory(game.applicationSupportURL)
+                        }
+                        Button("Open Screenshots Folder") {
+                            openOrCreateDirectory(game.albumURL)
+                        }
+                        if state.pinnedAppPaths.contains(game.id) {
+                            Divider()
+                            Button("Remove from Library", role: .destructive) {
+                                state.removePinnedApp(game)
+                                onBack()
+                            }
+                        }
+                    } label: {
+                        Image(systemName: "ellipsis.circle")
+                    }
+                }
+
+                Button("Done", action: onBack)
+                    .keyboardShortcut(.cancelAction)
+            }
+        }
+        .padding(18)
+    }
+
+    // MARK: - Settings Tab
+
+    private var settingsTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 20) {
+                if let file = settingsFile, !file.settings.isEmpty {
+                    let basicSections = file.settings.orderedSections(basicOnly: true)
+                    let advancedSections = file.settings.orderedSections(basicOnly: false)
+
+                    HStack {
+                        Text("Game Settings")
+                            .font(.headline)
+                        Spacer()
+                        Button("Reset to Tested Defaults") {
+                            game.preferences.resetToDefaults(
+                                settings: file.settings,
+                                fixedKeys: Set(envOverrides.keys)
+                            )
+                            reloadSettings()
+                        }
+                        .controlSize(.small)
+                    }
+
+                    ForEach(basicSections, id: \.self) { section in
+                        settingsSectionBox(
+                            title: section,
+                            rows: file.settings.filter { $0.isBasic && $0.sectionTitle == section && $0.isVisible(given: settingValues) }
+                        )
+                    }
+
+                    if !advancedSections.isEmpty {
+                        DisclosureGroup("Advanced Settings", isExpanded: $showAdvancedSettings) {
+                            VStack(alignment: .leading, spacing: 14) {
+                                ForEach(advancedSections, id: \.self) { section in
+                                    let rows = file.settings.filter { !$0.isBasic && $0.sectionTitle == section && $0.isVisible(given: settingValues) }
+                                    if !rows.isEmpty {
+                                        settingsSectionBox(title: section, rows: rows)
+                                    }
+                                }
+                            }
+                            .padding(.top, 8)
+                        }
+                        .font(.headline)
+                    }
+                } else {
+                    GroupBox("Game Settings") {
+                        Text("This app bundle does not include Contents/Resources/dm/launcher.json. It launches with its built-in defaults.")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding(6)
+                    }
+                }
+
+                // Account, Cloud Saves, Controls, LAN
+                GroupBox("Account, Cloud Saves & Controls") {
+                    VStack(alignment: .leading, spacing: 12) {
+                        HStack {
+                            Text("Preselected User")
+                                .frame(width: 150, alignment: .leading)
+                            Picker("", selection: $selectedUserSlot) {
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
+                                    Text("User \(user.slot): \(user.nickname)").tag(user.slot)
+                                }
+                            }
+                            .labelsHidden()
+                            .frame(maxWidth: 260)
+                            .onChange(of: selectedUserSlot) { _, newValue in
+                                game.preferences.selectedUserSlot = newValue
+                            }
+                        }
+
+                        Divider()
+
+                        HStack {
+                            Text("Cloud Saves Folder")
+                                .frame(width: 150, alignment: .leading)
+                            TextField("Off (or 'icloud' for iCloud Drive)", text: $cloudSavesFolder)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { game.preferences.cloudSavesFolder = cloudSavesFolder }
+                            Button("Choose…") {
+                                pickCloudFolder()
+                            }
+                            Button("iCloud") {
+                                cloudSavesFolder = "icloud"
+                                game.preferences.cloudSavesFolder = "icloud"
+                            }
+                            if !cloudSavesFolder.isEmpty {
+                                Button("Clear") {
+                                    cloudSavesFolder = ""
+                                    game.preferences.cloudSavesFolder = ""
+                                }
+                            }
+                        }
+
+                        Divider()
+
+                        HStack {
+                            Text("LAN Peers")
+                                .frame(width: 150, alignment: .leading)
+                            TextField("IPv4 addresses (comma or space separated)", text: $lanPeers)
+                                .textFieldStyle(.roundedBorder)
+                                .onSubmit { game.preferences.lanPeers = lanPeers }
+                        }
+
+                        HStack {
+                            Text("Controller Map")
+                                .frame(width: 150, alignment: .leading)
+                            TextField("e.g. A=B,B=A,X=Y,Y=X", text: $padMap)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.body.monospaced())
+                                .onSubmit { game.preferences.padMap = padMap }
+                        }
+
+                        HStack {
+                            Text("Keyboard Map")
+                                .frame(width: 150, alignment: .leading)
+                            TextField("DM_KEYMAP override", text: $keyMap)
+                                .textFieldStyle(.roundedBorder)
+                                .font(.body.monospaced())
+                                .onSubmit { game.preferences.keyMap = keyMap }
+                        }
+
+                        HStack {
+                            Spacer()
+                            Button("Save Preferences") {
+                                game.preferences.cloudSavesFolder = cloudSavesFolder
+                                game.preferences.lanPeers = lanPeers
+                                game.preferences.padMap = padMap
+                                game.preferences.keyMap = keyMap
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(8)
+                }
+
+                // Player env.txt editor
+                GroupBox("Player Environment Overrides (env.txt)") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        Text("One KEY=VALUE per line in ~/Library/Application Support/nxnative/\(game.titleID)/env.txt. Overrides saved choices above.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        TextEditor(text: $playerEnvText)
+                            .font(.system(.body, design: .monospaced))
+                            .frame(minHeight: 90, maxHeight: 150)
+                            .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.15)))
+                        HStack {
+                            if let envSaveFeedback {
+                                Text(envSaveFeedback)
+                                    .font(.caption)
+                                    .foregroundStyle(.green)
+                            }
+                            Spacer()
+                            Button("Save env.txt") {
+                                savePlayerEnvFile()
+                            }
+                            .controlSize(.small)
+                        }
+                    }
+                    .padding(8)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    @ViewBuilder
+    private func settingsSectionBox(title: String, rows: [LauncherSetting]) -> some View {
+        if !rows.isEmpty {
+            GroupBox(title) {
+                VStack(alignment: .leading, spacing: 12) {
+                    ForEach(Array(rows.enumerated()), id: \.element.id) { idx, setting in
+                        if idx > 0 { Divider() }
+                        settingRow(setting)
+                    }
+                }
+                .padding(8)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func settingRow(_ setting: LauncherSetting) -> some View {
+        let isFixed = envOverrides[setting.env] != nil
+        let currentValue = settingValues[setting.env] ?? setting.defaultValue
+        let isHandheld = (settingValues["DM_OPMODE"] ?? "1") == "0"
+
+        HStack(alignment: .center, spacing: 16) {
+            VStack(alignment: .leading, spacing: 2) {
+                HStack(spacing: 6) {
+                    Text(setting.label)
+                        .font(.body.weight(.medium))
+                    if isFixed {
+                        Text("Set in env.txt")
+                            .font(.caption2)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1)
+                            .background(.orange.opacity(0.18), in: Capsule())
+                            .foregroundStyle(.orange)
+                    } else if !setting.isDefault(currentValue) {
+                        Circle()
+                            .fill(Color.accentColor)
+                            .frame(width: 6, height: 6)
+                            .help("Modified from tested default")
+                    }
+                }
+                if !setting.note.isEmpty {
+                    Text(setting.note)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+
+            Spacer(minLength: 16)
+
+            switch setting.kind {
+            case "choice":
+                Picker("", selection: Binding(
+                    get: { currentValue },
+                    set: { newVal in
+                        settingValues[setting.env] = newVal
+                        game.preferences.saveSetting(setting, value: newVal)
+                    }
+                )) {
+                    ForEach(setting.choiceOptions, id: \.value) { opt in
+                        Text(opt.label).tag(opt.value)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 230)
+                .disabled(isFixed)
+
+            case "toggle":
+                Toggle("", isOn: Binding(
+                    get: { currentValue == setting.onValue },
+                    set: { isOn in
+                        let newVal = isOn ? setting.onValue : setting.offValue
+                        settingValues[setting.env] = newVal
+                        game.preferences.saveSetting(setting, value: newVal)
+                    }
+                ))
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .disabled(isFixed)
+
+            case "range":
+                if let spec = setting.rangeSpec, let numeric = setting.validRangeValue(currentValue) {
+                    HStack(spacing: 10) {
+                        Text(setting.formattedRangeLabel(for: numeric, handheld: isHandheld))
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                            .frame(minWidth: 110, alignment: .trailing)
+                        Slider(
+                            value: Binding(
+                                get: { numeric },
+                                set: { newVal in
+                                    let snapped = (newVal / spec.step).rounded() * spec.step
+                                    let clamped = min(max(snapped, spec.bounds.lowerBound), spec.bounds.upperBound)
+                                    let formatted = String(format: "%.2f", clamped)
+                                    settingValues[setting.env] = formatted
+                                    game.preferences.saveSetting(setting, value: formatted)
+                                }
+                            ),
+                            in: spec.bounds,
+                            step: spec.step
+                        )
+                        .frame(width: 160)
+                        .disabled(isFixed)
+                    }
+                } else {
+                    Text(currentValue)
+                        .font(.body.monospaced())
+                        .foregroundStyle(.secondary)
+                }
+
+            default:
+                Text(currentValue)
+                    .font(.body.monospaced())
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    // MARK: - Cheats Tab
+
+    private var cheatsTab: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(spacing: 12) {
+                if let overview = cheatsOverview {
+                    Toggle("Cheats Enabled (Master Switch)", isOn: Binding(
+                        get: { !overview.masterSwitchOff },
+                        set: { enabled in
+                            try? CheatsStore.setMasterSwitchOff(!enabled, cheatsFolder: game.cheatsURL, titleID: game.titleID)
+                            reloadCheats()
+                        }
+                    ))
+                    .toggleStyle(.switch)
+                }
+
+                Spacer()
+
+                Button {
+                    importCheatFile()
+                } label: {
+                    Label("Import .txt…", systemImage: "square.and.arrow.down")
+                }
+
+                Button {
+                    openOrCreateDirectory(game.cheatsURL)
+                } label: {
+                    Label("Open Cheats Folder", systemImage: "folder")
+                }
+            }
+            .padding(.horizontal, 20)
+            .padding(.top, 14)
+
+            if cheatsOverview?.safeModeFlagPresent == true {
+                HStack(spacing: 8) {
+                    Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
+                    Text("Safe-mode flag detected from a previous crash with cheats active. The host will start with cheats off until restored in the in-game Cheats window.")
+                        .font(.caption)
+                }
+                .padding(10)
+                .background(.orange.opacity(0.12), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 20)
+            }
+
+            if let overview = cheatsOverview, !overview.buildFiles.isEmpty {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        ForEach(overview.buildFiles) { buildFile in
+                            GroupBox {
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("Build \(buildFile.buildID)")
+                                            .font(.headline.monospaced())
+                                        Spacer()
+                                        let enabledCount = buildFile.entries.filter { $0.kind == .cheat && $0.enabled }.count
+                                        Text("\(enabledCount) active")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    Divider()
+                                    ForEach(buildFile.entries) { entry in
+                                        HStack {
+                                            if entry.kind == .cheat {
+                                                Toggle(entry.displayName, isOn: Binding(
+                                                    get: { entry.enabled },
+                                                    set: { newVal in
+                                                        toggleCheat(buildFile: buildFile, entry: entry, enabled: newVal)
+                                                    }
+                                                ))
+                                            } else if entry.kind == .master {
+                                                Label("\(entry.displayName) (Master — always on)", systemImage: "lock.fill")
+                                                    .foregroundStyle(.secondary)
+                                            } else {
+                                                Text(entry.displayName)
+                                                    .font(.subheadline.weight(.semibold))
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.top, 4)
+                                            }
+                                            Spacer()
+                                            if let sec = entry.section {
+                                                Text(sec)
+                                                    .font(.caption2)
+                                                    .foregroundStyle(.secondary)
+                                                    .padding(.horizontal, 6)
+                                                    .padding(.vertical, 2)
+                                                    .background(.quaternary, in: Capsule())
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(6)
+                            }
+                        }
+                    }
+                    .padding(.horizontal, 20)
+                    .padding(.bottom, 20)
+                }
+            } else {
+                ContentUnavailableView(
+                    "No Cheat Files",
+                    systemImage: "wand.and.stars",
+                    description: Text("Import an Atmosphère <build ID>.txt cheat file or drop files into ~/Library/Application Support/nxnative/\(game.titleID)/cheats/.")
+                )
+            }
+        }
+    }
+
+    // MARK: - Saves & Data Tab
+
+    private var savesTab: some View {
+        ScrollView {
+            VStack(alignment: .leading, spacing: 16) {
+                GroupBox("Save Data Summary") {
+                    VStack(alignment: .leading, spacing: 10) {
+                        if let summary = saveSummary, summary.exists {
+                            LabeledContent("Total Size", value: ByteCountFormatter.string(fromByteCount: summary.totalBytes, countStyle: .file))
+                            LabeledContent("Files", value: "\(summary.fileCount)")
+                            if let mod = summary.lastModified {
+                                LabeledContent("Last Modified", value: mod.formatted(date: .abbreviated, time: .shortened))
+                            }
+                            LabeledContent("Local Users", value: summary.users.map { "\($0.nickname) (User \($0.slot))" }.joined(separator: ", "))
+                            LabeledContent("Device Save", value: summary.hasDeviceSave ? "Present" : "None")
+                            LabeledContent("Cloud Sync Baseline", value: summary.hasSyncState ? "Synced" : "None")
+                        } else {
+                            Text("No local save data found yet. Launch the game once to initialize its save directory.")
+                                .foregroundStyle(.secondary)
+                        }
+
+                        Divider()
+
+                        HStack(spacing: 10) {
+                            Button {
+                                backupSaves()
+                            } label: {
+                                Label("Backup Saves…", systemImage: "archivebox")
+                            }
+                            .disabled(saveSummary?.exists != true)
+
+                            Button {
+                                openOrCreateDirectory(game.saveURL)
+                            } label: {
+                                Label("Reveal Save Folder", systemImage: "folder")
+                            }
+
+                            Button {
+                                openOrCreateDirectory(game.albumURL)
+                            } label: {
+                                Label("Reveal Screenshots", systemImage: "photo.on.rectangle")
+                            }
+
+                            Button {
+                                openOrCreateDirectory(game.applicationSupportURL)
+                            } label: {
+                                Label("Application Support", systemImage: "folder.badge.gearshape")
+                            }
+                        }
+
+                        if let backupMessage {
+                            Text(backupMessage)
+                                .font(.caption)
+                                .foregroundStyle(.green)
+                        }
+                    }
+                    .padding(8)
+                }
+
+                GroupBox("App Bundle Info") {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LabeledContent("Bundle Path", value: game.appURL.path)
+                        LabeledContent("Bundle Identifier", value: game.bundleID)
+                        LabeledContent("Title ID", value: game.titleID)
+                        LabeledContent("Language", value: game.language)
+                        if let commit = game.commit {
+                            LabeledContent("nxnative Commit", value: commit)
+                        }
+                        if let chain = game.chain {
+                            LabeledContent("Shader Chain", value: chain)
+                        }
+                    }
+                    .textSelection(.enabled)
+                    .padding(8)
+                }
+            }
+            .padding(20)
+        }
+    }
+
+    // MARK: - Logs Tab
+
+    private var logsTab: some View {
+        VStack(spacing: 0) {
+            HStack(spacing: 12) {
+                Picker("Log File", selection: $showingPreviousLog) {
+                    Text("Latest (.log)").tag(false)
+                    Text("Previous (.prev.log)").tag(true)
+                }
+                .pickerStyle(.segmented)
+                .frame(width: 240)
+
+                Toggle("[RED] Only (\(logSnapshot?.redLines.count ?? 0))", isOn: $logRedOnly)
+                    .toggleStyle(.checkbox)
+
+                TextField("Filter log…", text: $logSearch)
+                    .textFieldStyle(.roundedBorder)
+                    .frame(maxWidth: 220)
+
+                Spacer()
+
+                Button {
+                    reloadLog()
+                } label: {
+                    Label("Refresh", systemImage: "arrow.clockwise")
+                }
+
+                Button {
+                    if let text = logSnapshot?.content, !text.isEmpty {
+                        NSPasteboard.general.clearContents()
+                        NSPasteboard.general.setString(text, forType: .string)
+                    }
+                } label: {
+                    Label("Copy", systemImage: "doc.on.doc")
+                }
+                .disabled(logSnapshot?.exists != true)
+
+                Button {
+                    let target = showingPreviousLog ? game.prevLogURL : game.logURL
+                    if FileManager.default.fileExists(atPath: target.path) {
+                        NSWorkspace.shared.activateFileViewerSelecting([target])
+                    } else {
+                        openOrCreateDirectory(target.deletingLastPathComponent())
+                    }
+                } label: {
+                    Label("Reveal", systemImage: "folder")
+                }
+            }
+            .padding(.horizontal, 16)
+            .padding(.vertical, 10)
+
+            Divider()
+
+            if let snap = logSnapshot, snap.exists {
+                let displayedText = filteredLogText(snap)
+                ScrollView {
+                    Text(displayedText.isEmpty ? "(No matching lines)" : displayedText)
+                        .font(.system(.caption, design: .monospaced))
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .textSelection(.enabled)
+                        .padding(14)
+                }
+                .background(Color(nsColor: .textBackgroundColor))
+            } else {
+                ContentUnavailableView(
+                    "No Log File Yet",
+                    systemImage: "doc.text",
+                    description: Text("Logs appear at ~/Library/Logs/nxnative/\(game.titleID).log after launching the game.")
+                )
+            }
+        }
+    }
+
+    // MARK: - Actions & Loaders
+
+    private func reloadAll() {
+        reloadSettings()
+        reloadCheats()
+        saveSummary = SaveAndLogInspector.inspectSaves(for: game)
+        reloadLog()
+    }
+
+    private func reloadSettings() {
+        let overrides = PreferencesStore.mergedEnvOverrides(
+            playerEnvURL: game.playerEnvURL,
+            bundleEnvURL: game.bundleEnvURL
+        )
+        envOverrides = overrides
+        settingsFile = game.loadSettingsFile()
+        if let file = settingsFile {
+            settingValues = game.preferences.loadValues(for: file.settings, envOverrides: overrides)
+        } else {
+            settingValues = [:]
+        }
+
+        cloudSavesFolder = game.preferences.cloudSavesFolder
+        selectedUserSlot = game.preferences.selectedUserSlot
+        lanPeers = game.preferences.lanPeers
+        keyMap = game.preferences.keyMap
+        padMap = game.preferences.padMap
+        playerEnvText = (try? String(contentsOf: game.playerEnvURL, encoding: .utf8)) ?? ""
+        envSaveFeedback = nil
+    }
+
+    private func reloadCheats() {
+        cheatsOverview = CheatsStore.loadOverview(cheatsFolder: game.cheatsURL, titleID: game.titleID)
+    }
+
+    private func reloadLog() {
+        let target = showingPreviousLog ? game.prevLogURL : game.logURL
+        logSnapshot = SaveAndLogInspector.readLog(at: target)
+    }
+
+    private func filteredLogText(_ snap: LogSnapshot) -> String {
+        var lines = logRedOnly
+            ? snap.redLines
+            : snap.content.split(omittingEmptySubsequences: false, whereSeparator: \.isNewline).map(String.init)
+        if !logSearch.isEmpty {
+            lines = lines.filter { $0.localizedCaseInsensitiveContains(logSearch) }
+        }
+        return lines.joined(separator: "\n")
+    }
+
+    private func toggleCheat(buildFile: CheatBuildFile, entry: CheatEntry, enabled: Bool) {
+        var enabledKeys = buildFile.entries
+            .filter { $0.kind == .cheat && $0.enabled }
+            .map(\.id)
+        if enabled {
+            if !enabledKeys.contains(entry.id) { enabledKeys.append(entry.id) }
+        } else {
+            enabledKeys.removeAll { $0 == entry.id }
+        }
+        try? CheatsStore.writeEnabledKeys(enabledKeys, to: buildFile.enabledFileURL)
+        reloadCheats()
+    }
+
+    private func importCheatFile() {
+        let panel = NSOpenPanel()
+        panel.title = "Import Atmosphère Cheat File (.txt)"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = false
+        panel.allowedContentTypes = [.plainText]
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = try? CheatsStore.importCheatFile(from: url, into: game.cheatsURL)
+            reloadCheats()
+        }
+    }
+
+    private func pickCloudFolder() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Cloud Saves Folder"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            cloudSavesFolder = url.path
+            game.preferences.cloudSavesFolder = url.path
+        }
+    }
+
+    private func savePlayerEnvFile() {
+        do {
+            try FileManager.default.createDirectory(at: game.applicationSupportURL, withIntermediateDirectories: true)
+            let trimmed = playerEnvText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.isEmpty {
+                if FileManager.default.fileExists(atPath: game.playerEnvURL.path) {
+                    try FileManager.default.removeItem(at: game.playerEnvURL)
+                }
+            } else {
+                try (playerEnvText.hasSuffix("\n") ? playerEnvText : playerEnvText + "\n")
+                    .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
+            }
+            reloadSettings()
+            envSaveFeedback = "Saved"
+        } catch {
+            envSaveFeedback = "Error: \(error.localizedDescription)"
+        }
+    }
+
+    private func backupSaves() {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Destination Folder for Save Backup"
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.canCreateDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let dest = try SaveAndLogInspector.backupSaves(for: game, to: url)
+                backupMessage = "Backup created at \(dest.lastPathComponent)"
+                NSWorkspace.shared.activateFileViewerSelecting([dest])
+            } catch {
+                backupMessage = "Backup failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func openOrCreateDirectory(_ url: URL) {
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    private func formatDuration(_ seconds: Double) -> String {
+        let s = Int(seconds)
+        if s < 60 { return "\(s)s" }
+        let m = s / 60
+        let rem = s % 60
+        return "\(m)m \(rem)s"
+    }
+}

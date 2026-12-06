@@ -91,7 +91,7 @@ static void guest_clock_freeze_apply(int on) {
     if (on && !atomic_load(&g_gfz)) { atomic_store(&g_gfrozen, now_ns() - atomic_load(&g_glag)); atomic_store(&g_gfz, 1); }
     else if (!on && atomic_load(&g_gfz)) { atomic_store(&g_glag, now_ns() - atomic_load(&g_gfrozen)); atomic_store(&g_gfz, 0); }
 }
-// Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet):
+// Freezing has several reasons (0 testing, 1 app in background, 2 system keyboard, 3 NVN prepare, 4 NVN archive init, 5 AlwaysSuspend applet, 6 Mac focus pause):
 // freeze if any holds, release only when all are lifted -- otherwise "switch to background and back while the keyboard is up" or "archive init finishes inside the prepare step"
 // would release the clock early
 static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_gfz_reasons;
@@ -101,7 +101,12 @@ static pthread_mutex_t g_gfz_mu = PTHREAD_MUTEX_INITIALIZER; static unsigned g_g
 // step or pipeline archive open (reasons 3 and 4: seconds on a slow disk or cold prebuild) let Vanillaware's main thread skip hundreds of frames and advance into texture teardown
 // before frame 1 finished (13 Sentinels: Aegis Rim, SIGSEGV at main+0x309128 / +0x309e28). Guest reads of the system counter (the cntpct gate, svc GetSystemTick) wait while any
 // GFZ_WAIT_MASK reason holds. Graphics host work can read the frozen clock during lifecycle and prepare waits so the graphics drain can finish.
-enum { GFZ_APPLET = 1u << DM_CLOCK_APPLET, GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_APPLET };
+enum {
+    GFZ_APPLET = 1u << DM_CLOCK_APPLET,
+    GFZ_MAC_FOCUS = 1u << DM_CLOCK_MAC_FOCUS,
+    GFZ_PARK_MASK = GFZ_APPLET | GFZ_MAC_FOCUS,
+    GFZ_WAIT_MASK = (1u << 1) | (1u << 3) | (1u << 4) | GFZ_PARK_MASK,
+};
 static pthread_cond_t g_gfz_cv = PTHREAD_COND_INITIALIZER; static _Atomic unsigned g_gfz_wait;
 static void guest_wait_for(unsigned mask) {
     pthread_mutex_lock(&g_gfz_mu);
@@ -116,9 +121,10 @@ void guest_clock_read_wait(void) {
     guest_wait_for(atomic_load(&dm_host_work) ? GFZ_APPLET : GFZ_WAIT_MASK);
 }
 void guest_applet_wait(void) {
-    if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & GFZ_APPLET)) return;
+    unsigned mask = atomic_load_explicit(&dm_host_work, memory_order_relaxed) ? GFZ_APPLET : GFZ_PARK_MASK;
+    if (!(atomic_load_explicit(&g_gfz_wait, memory_order_relaxed) & mask)) return;
     dm_thread_native_wait(1);
-    guest_wait_for(GFZ_APPLET);
+    guest_wait_for(mask);
     dm_thread_native_wait(0);
 }
 void guest_clock_freeze_for(int reason, int on) {

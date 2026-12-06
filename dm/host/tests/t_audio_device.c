@@ -661,7 +661,36 @@ static void test_sink_route(void) {
             for (int j = 0; j < 6; j++)
                 assert(got[(blk * 257 + i) * 6 + j] == 1000 * j + i);
 }
+static void test_focus_pause(void) {
+    setenv("DM_AUDIO", "0", 1);
+    uint32_t out[16] = {0}; uint8_t prm[16]; h_au_InitParam(prm);
+    assert(h_au_OpenDef0(out, prm) == RES_OK);
+    int16_t pcm[240 * 2] = {0};
+    aout_buf buffer = {.ptr = pcm, .cap = sizeof pcm, .size = sizeof pcm};
+    dm_audio_pause(1);
+    assert(h_au_Start(out) == RES_OK && h_au_Append(out, &buffer));
+    dm_audio_suspend(1);
+    dm_audio_suspend(0);
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    // Flushing while paused returns queued buffers without restarting the silent sink.
+    assert(h_au_Flush(out));
+    assert(ao(out)->backend == BK_NONE && h_au_Released(out) == &buffer);
+    assert(h_au_Append(out, &buffer));
+    assert(ao(out)->backend == BK_NONE && !h_au_Released(out));
+
+    dm_audio_pause(0);
+    aout_buf *released;
+    uint64_t until = now_ns() + NSEC_PER_SEC;
+    while (!(released = h_au_Released(out)) && now_ns() < until) usleep(1000);
+    assert(released == &buffer);
+    dm_audio_pause(1);
+    assert(ao(out)->backend == BK_NONE);
+    h_au_Close(out);
+    dm_audio_pause(0);
+}
 int main(void) {
+    test_focus_pause();
     setenv("DM_AUDIO", "1", 1); unsetenv("DM_DBG_AU_FRAMES");
     test_route_without_output();
     test_same_channel_route();

@@ -955,6 +955,7 @@ static void test_egl_client_api(void) {
     GLuint rb;
     h_glGenRenderbuffers(1, &rb);
     h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, &n); assert(n == GL_RGBA4);   // OpenGL ES's initial internal format
     rb_of(rb)->fmt = F_D32FS8;
     rb_of(rb)->w = 1;
     h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d55, &n); assert(n == 8);
@@ -1257,6 +1258,8 @@ static void test_program_validation(void) {
     const char *good_abis[] = {
         "# GL shader ABI 2\n", "# GL shader ABI 2\r\n",
         "# GL shader ABI 3\n", "# GL shader ABI 3\r\n", "# GL shader ABI 3",
+        "# GL shader ABI 4\n", "# GL shader ABI 4\r\n", "# GL shader ABI 4",
+        "# GL shader ABI 5\n", "# GL shader ABI 5\r\n", "# GL shader ABI 5",
     };
     for (size_t i = 0; i < sizeof good_abis / sizeof *good_abis; i++) {
         FILE *f = tmpfile(); assert(f);
@@ -1266,7 +1269,7 @@ static void test_program_validation(void) {
         fclose(f);
     }
     const char *bad_abis[] = {
-        "", "# GL shader ABI 1\n", "# GL shader ABI 4\n", "# GL shader ABI 3\r",
+        "", "# GL shader ABI 1\n", "# GL shader ABI 6\n", "# GL shader ABI 3\r",
         "# GL shader ABI 3\rgarbage\n", "# GL shader ABI 3\r\r\n", "# GL shader ABI 30\n", "# GL shader ABI 3 \n",
         "# GL shader ABI 3                                                                \n",
     };
@@ -1369,6 +1372,81 @@ static void test_fixed_function_caps(void) {
     F.atest = atest;
 }
 
+// The blend, depth and stencil state reads back as it was set. FINAL FANTASY VII (#3499) queries it: a 0 for each would
+// restore blending as GL_ZERO / GL_ZERO, an invalid equation and depth function, and stencil operations that zero the buffer
+static void test_state_queries(void) {
+    dev_init();
+    const GLenum bsrc = S.bsrc, bdst = S.bdst, bsa = S.bsa, bda = S.bda, eqc = S.eqc, eqa = S.eqa, dfunc = S.dfunc;
+    const stface_t st[2] = {S.st[0], S.st[1]};
+    const GLuint bound_rb = S.rb;
+    GLint v[4];
+    static const struct { GLenum p; GLint initial; } initial[] = {
+        {0x80c9, 1}, {0x80c8, 0}, {0x80cb, 1}, {0x80ca, 0}, {0x0be1, 1}, {0x0be0, 0},   // BLEND_SRC_RGB / DST_RGB / SRC_ALPHA / DST_ALPHA, BLEND_SRC / DST
+        {0x8009, 0x8006}, {0x883d, 0x8006}, {0x0b74, 0x201},   // BLEND_EQUATION_RGB / ALPHA: FUNC_ADD; DEPTH_FUNC: LESS
+        {0x0b92, 0x207}, {0x8800, 0x207}, {0x0b97, 0}, {0x8ca3, 0}, {0x0b93, -1}, {0x8ca4, -1}, {0x0b98, -1}, {0x8ca5, -1},   // ALWAYS, ref 0, masks all ones
+        {0x0b94, 0x1e00}, {0x0b95, 0x1e00}, {0x0b96, 0x1e00}, {0x8801, 0x1e00}, {0x8802, 0x1e00}, {0x8803, 0x1e00},   // KEEP
+    };
+    for (size_t i = 0; i < sizeof initial / sizeof *initial; i++) {
+        v[0] = 12345; h_glGetIntegerv(initial[i].p, v);
+        if (v[0] != initial[i].initial) { fprintf(stderr, "glGetIntegerv(%#x) = %#x, want %#x\n", initial[i].p, v[0], initial[i].initial); assert(0); }
+    }
+    h_glBlendFuncSeparate(0x302, 0x303, 1, 0x304);   // SRC_ALPHA, ONE_MINUS_SRC_ALPHA, ONE, DST_ALPHA
+    h_glBlendEquationSeparate(0x800a, 0x8008);   // FUNC_SUBTRACT, MAX
+    h_glDepthFunc(0x203);   // LEQUAL
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 5, 0x0f);   // EQUAL
+    h_glStencilFuncSeparate(GL_BACK, 0x205, 7, 0xf0);    // NOTEQUAL
+    h_glStencilOpSeparate(GL_FRONT, 0x1e01, 0x1e02, 0x1e03);   // REPLACE, INCR, DECR
+    h_glStencilOpSeparate(GL_BACK, 0x150a, 0x8507, 0x8508);    // INVERT, INCR_WRAP, DECR_WRAP
+    h_glStencilMaskSeparate(GL_FRONT, 0x3c); h_glStencilMaskSeparate(GL_BACK, 0xc3);
+    static const GLenum names[] = {0x80c9, 0x80c8, 0x80cb, 0x80ca, 0x8009, 0x883d, 0x0b74,
+                                   0x0b92, 0x0b97, 0x0b93, 0x0b94, 0x0b95, 0x0b96, 0x0b98, 0x8800, 0x8ca3, 0x8ca4, 0x8801, 0x8802, 0x8803, 0x8ca5};
+    static const GLint want[] = {0x302, 0x303, 1, 0x304, 0x800a, 0x8008, 0x203,
+                                 0x202, 5, 0x0f, 0x1e01, 0x1e02, 0x1e03, 0x3c, 0x205, 7, 0xf0, 0x150a, 0x8507, 0x8508, 0xc3};
+    GLint got[sizeof names / sizeof *names];
+    for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+        h_glGetIntegerv(names[i], &got[i]);
+        if (got[i] != want[i]) { fprintf(stderr, "glGetIntegerv(%#x) = %#x, want %#x\n", names[i], got[i], want[i]); assert(0); }
+    }
+    h_glGetIntegerv(0x0be1, v); assert(v[0] == 0x302);   // BLEND_SRC
+    h_glGetIntegerv(0x0be0, v); assert(v[0] == 0x303);   // BLEND_DST
+    // A reference reads back clamped to the window's 8 stencil bits
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 300, 0x0f); h_glGetIntegerv(0x0b97, v); assert(v[0] == 255);
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, -3, 0x0f); h_glGetIntegerv(0x0b97, v); assert(v[0] == 0);
+    h_glStencilFuncSeparate(GL_FRONT, 0x202, 5, 0x0f);
+    uint8_t b = 0; h_glGetBooleanv(0x0b97, &b); assert(b == 1);   // STENCIL_REF through the integer queries
+    // A caller that saves the state, draws with its own, then restores what it read gets its state back
+    h_glBlendFunc(0, 0); h_glBlendEquation(0x8006); h_glDepthFunc(0x207);
+    h_glStencilFunc(0x207, 0, 0xff); h_glStencilOp(0x1e00, 0x1e00, 0x1e00); h_glStencilMask(0xff);
+    h_glBlendFuncSeparate((GLenum)got[0], (GLenum)got[1], (GLenum)got[2], (GLenum)got[3]);
+    h_glBlendEquationSeparate((GLenum)got[4], (GLenum)got[5]);
+    h_glDepthFunc((GLenum)got[6]);
+    h_glStencilFuncSeparate(GL_FRONT, (GLenum)got[7], got[8], (GLuint)got[9]);
+    h_glStencilOpSeparate(GL_FRONT, (GLenum)got[10], (GLenum)got[11], (GLenum)got[12]);
+    h_glStencilMaskSeparate(GL_FRONT, (GLuint)got[13]);
+    h_glStencilFuncSeparate(GL_BACK, (GLenum)got[14], got[15], (GLuint)got[16]);
+    h_glStencilOpSeparate(GL_BACK, (GLenum)got[17], (GLenum)got[18], (GLenum)got[19]);
+    h_glStencilMaskSeparate(GL_BACK, (GLuint)got[20]);
+    assert(S.bsrc == 0x302 && S.bdst == 0x303 && S.bsa == 1 && S.bda == 0x304 && S.eqc == 0x800a && S.eqa == 0x8008 && S.dfunc == 0x203);
+    assert(S.st[0].func == 0x202 && S.st[0].ref == 5 && S.st[0].mask == 0x0f && S.st[0].wmask == 0x3c);
+    assert(S.st[0].fail == 0x1e01 && S.st[0].zfail == 0x1e02 && S.st[0].pass == 0x1e03);
+    assert(S.st[1].func == 0x205 && S.st[1].ref == 7 && S.st[1].mask == 0xf0 && S.st[1].wmask == 0xc3);
+    assert(S.st[1].fail == 0x150a && S.st[1].zfail == 0x8507 && S.st[1].pass == 0x8508);
+    assert(h_glGetError() == GL_NO_ERROR);
+    // A renderbuffer reports the internal format its storage was given, GL_RGBA before any
+    GLuint rb; h_glGenRenderbuffers(1, &rb); h_glBindRenderbuffer(GL_RENDERBUFFER, rb);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH24_STENCIL8, 2, 2);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_DEPTH24_STENCIL8);
+    h_glRenderbufferStorageMultisample(GL_RENDERBUFFER, 4, GL_RGBA8, 2, 2);
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA8);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, 0x1234, 2, 2);   // a format the layer does not take keeps the storage it had
+    h_glGetRenderbufferParameteriv(GL_RENDERBUFFER, 0x8d44, v); assert(v[0] == GL_RGBA8);
+    h_glBindRenderbuffer(GL_RENDERBUFFER, bound_rb); h_glDeleteRenderbuffers(1, &rb);
+    assert(h_glGetError() == GL_NO_ERROR);
+    S.bsrc = bsrc; S.bdst = bdst; S.bsa = bsa; S.bda = bda; S.eqc = eqc; S.eqa = eqa; S.dfunc = dfunc; S.st[0] = st[0]; S.st[1] = st[1];
+    puts("GL blend, depth and stencil state queries: OK");
+}
+
 static void test_active_attributes(void) {
     void (*active)(GLuint, GLuint, GLsizei, GLsizei *, GLint *, GLenum *, GLchar *) = import("glGetActiveAttrib");
     assert(active && h_eglGetProcAddress("glGetActiveAttrib") == (void *)active);
@@ -1426,7 +1504,7 @@ static void test_uniform_block_reflection(void) {
                   "n:VertCB=2:64 m:common=2:0:mat2:0:0:8:0 "
                   "n:InstA=3:64 m:InstA.m=3:0:mat3x4:0:0:16:1\ttest";
     char frow[] = "2222222222222222\tfrag\tr:0:3 "
-                  "n:SharedCB=0:128 m:mtxPVW=0:0:mat4:0:0:16:0 "
+                  "n:SharedCB=0:128:5 m:mtxPVW=0:0:mat4:0:0:16:0 "
                   "n:FragCB=1:64 m:common=1:16:vec4:2:16:0:0 "
                   "n:InstB=2:64 m:InstB.m=2:0:mat4:0:0:16:0\ttest";
     shinfo vsi = {0}, fsi = {0};
@@ -1483,6 +1561,12 @@ static void test_uniform_block_reflection(void) {
 
     // glGetActiveUniformBlockiv: name length, active uniforms/indices, stage references
     GLint bval = -1, bindices[4] = {-1, -1, -1, -1};
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 5);
+    h_glGetActiveUniformBlockiv(pr, 1, 0x8a3f, &bval); assert(bval == 0);
+    h_glUniformBlockBinding(pr, 0, 7);
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 7);
+    h_glLinkProgram(pr);
+    h_glGetActiveUniformBlockiv(pr, 0, 0x8a3f, &bval); assert(bval == 5);
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a41, &bval); assert(bval == (GLint)sizeof "SharedCB");
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a42, &bval); assert(bval == 2);
     h_glGetActiveUniformBlockiv(pr, 0, 0x8a43, bindices); assert(bindices[0] == 2 && bindices[1] == 3);
@@ -1616,31 +1700,55 @@ static void test_argument_buffers(const char *dir) {
     h_glBufferData(GL_ARRAY_BUFFER, sizeof vertices, vertices, 0); h_glVertexAttribPointer(15, 4, GL_FLOAT, 0, 16, NULL); h_glEnableVertexAttribArray(15);
     float blocks[128] = {0}; blocks[0] = blocks[64] = -0.25f; blocks[1] = 1; blocks[65] = 0.5f; blocks[2] = blocks[66] = 0.125f;
     h_glGenBuffers(1, &ub); h_glBindBuffer(GL_UNIFORM_BUFFER, ub); h_glBufferData(GL_UNIFORM_BUFFER, sizeof blocks, blocks, 0);
-    h_glUniformBlockBinding(pr, h_glGetUniformBlockIndex(pr, "Block"), 5); h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 0, 16);
+    h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 0, 16);
     h_glUniform4f(h_glGetUniformLocation(pr, "shift"), 0.25f, 0.25f, 0, 0);
     GLint weight = h_glGetUniformLocation(pr, "weight"), last = h_glGetUniformLocation(pr, "tex16"); assert(weight >= 0 && last >= 0);
     h_glActiveTexture(0x84c0 + 31); h_glGenTextures(1, &target); h_glBindTexture(GL_TEXTURE_2D, target);
-    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 51, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
+    h_glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA8, 68, 1, 0, GL_RGBA, GL_UNSIGNED_BYTE, NULL);
     h_glGenFramebuffers(1, &fb); h_glBindFramebuffer(GL_FRAMEBUFFER, fb); h_glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, target, 0);
     h_glDisable(GL_BLEND); h_glDisable(GL_DEPTH_TEST); h_glDisable(GL_STENCIL_TEST); h_glDisable(GL_CULL_FACE); h_glDisable(GL_SCISSOR_TEST); h_glColorMask(1, 1, 1, 1);
+    h_glClearColor(0, 0, 0, 0); h_glClear(GL_COLOR_BUFFER_BIT);
+    assert(!h_glIsEnabled(GL_CLIP_DISTANCE0));
     for (int draw = 0; draw < 3; draw++) {
         h_glViewport(17 * draw, 0, 17, 1); h_glUniform4f(weight, draw ? 0.5f : 1, 1, 1, 1);
         if (draw == 1) h_glUniform1i(last, 0);
         if (draw == 2) h_glBindBufferRange(GL_UNIFORM_BUFFER, 5, ub, 256, 16);
         h_glDrawArrays(GL_TRIANGLES, 0, 3);
     }
-    uint8_t got[51 * 4]; h_glReadPixels(0, 0, 51, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
+    // The vertex shader writes a negative distance. Only this draw enables its plane.
+    h_glEnable(GL_CLIP_DISTANCE0); assert(h_glIsEnabled(GL_CLIP_DISTANCE0));
+    h_glViewport(51, 0, 17, 1); h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glDisable(GL_CLIP_DISTANCE0);
+    uint8_t got[68 * 4]; h_glReadPixels(0, 0, 68, 1, GL_RGBA, GL_UNSIGNED_BYTE, got);
     for (int draw = 0; draw < 3; draw++) for (int i = 0; i < 17; i++) {
         int unit = draw && i == 16 ? 0 : i, expected = (unit & 1 ? 128 : 32) + unit * 4;
         expected /= draw == 2 ? 4 : draw == 1 ? 2 : 1;
         assert(abs((int)got[4 * (17 * draw + i)] - expected) <= 1);
         assert(abs((int)got[4 * (17 * draw + i) + 1] - (draw == 2 ? 48 : 96)) <= 1);   // vertex default and named uniforms both contribute
+        assert(abs((int)got[4 * (17 * draw + i) + 2] - 64) <= 1);   // the shader reads its depth result even without a depth attachment
     }
+    for (int i = 51 * 4; i < 68 * 4; i++) assert(got[i] == 0);
+    GLuint depth;
+    h_glGenRenderbuffers(1, &depth); h_glBindRenderbuffer(GL_RENDERBUFFER, depth);
+    h_glRenderbufferStorage(GL_RENDERBUFFER, GL_DEPTH_COMPONENT32F, 68, 1);
+    h_glFramebufferRenderbuffer(GL_FRAMEBUFFER, GL_DEPTH_ATTACHMENT, GL_RENDERBUFFER, depth);
+    h_glViewport(34, 0, 17, 1);
+    h_glEnable(GL_DEPTH_TEST); h_glDepthFunc(0x0201 /* GL_LESS */); h_glDepthMask(1);
+    h_glClearColor(0, 0, 0, 0); h_glClearDepth(0.375); h_glClear(GL_COLOR_BUFFER_BIT | GL_DEPTH_BUFFER_BIT);
+    h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    uint8_t pixel[4];
+    h_glReadPixels(34, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    assert(pixel[2] == 64);   // shader depth 0.25 passes against 0.375; interpolated depth 0.5 would fail
+    h_glClear(GL_COLOR_BUFFER_BIT);
+    h_glDrawArrays(GL_TRIANGLES, 0, 3);
+    h_glReadPixels(34, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    assert(pixel[2] == 0);    // the first draw wrote 0.25; an equal depth fails GL_LESS
     assert(h_glGetError() == GL_NO_ERROR);
     h_glUseProgram(0); h_glDeleteProgram(pr); h_glDeleteShader(shaders[0]); h_glDeleteShader(shaders[1]);
     h_glDeleteFramebuffers(1, &fb); h_glDeleteTextures(1, &target); h_glDeleteTextures(17, textures); h_glDeleteSamplers(17, samplers);
+    h_glDeleteRenderbuffers(1, &depth);
     h_glDeleteBuffers(1, &vb); h_glDeleteBuffers(1, &ub); h_glDeleteVertexArrays(1, &vao); S = was;
-    puts("GL argument buffers: 17 samplers, both stages, uniforms and block ranges: OK");
+    puts("GL argument buffers, explicit block binding, clip distances and optional depth output: OK");
 }
 
 static void test_rg_texture_uploads(void) {
@@ -3019,6 +3127,7 @@ int main(int argc, char **argv) {
     if (fixture) setenv("DM_MSL_DIR", fixture, 1);
     setenv("DM_GL_STUBS", stubs ? "1" : "0", 1);
     test_fixed_function_caps();
+    test_state_queries();
     test_rg_texture_uploads();
     test_sync_names();
     // The calls from the issue must bind without using a GL loader first.

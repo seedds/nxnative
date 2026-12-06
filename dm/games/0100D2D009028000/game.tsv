@@ -1,0 +1,44 @@
+# INSIDE 1.0.3, Unity 5.6.4p2 IL2CPP, Nintendo SDK 3.5.2.
+
+# ---- Identity ----
+title_id	0100D2D009028000
+program_id	0100D2D009028000
+
+# ---- App ----
+name	INSIDE
+ipa	Inside.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=ac413cb004fe9940b127b59fbb2c65d8	subsdk0=3db21e02d97a3ffaaae2ee0053a1bfb0	sdk=2c478941dc5a7fb745c31b92bc1f7ddf
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.1920x846:.asset:.bnk:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource, so virtual address memory is disabled.
+# The Mac boot requested a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	INSIDE shaders
+
+# ---- Graphics ----
+# The game selects near-zero NVN depth, which the pipeline prebuild must match.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The game requests two vblanks and advances the opening by elapsed time.
+# Display pacing applies the cap without changing Unity or the game's code.
+fps_target	60
+present_interval	display

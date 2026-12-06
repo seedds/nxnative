@@ -239,6 +239,13 @@ Guest threads, their synchronization and how the host schedules them. Each entry
   - [Thronebreaker: The Witcher Tales](../../dm/games/0100E910103B4000/README.md#found-on-this-game) 1.0.2 (Unity 2018.4.2f1) supplies another verified writer-sleep fingerprint.
 - **Check:** another Unity title that stops this way: look for `stlr` followed by a plain `ldr` of the other word in its `ThreadedStreamBuffer` (the functions around the `AcquireSemaphore` the worker waits in).
 
+### Unity releases cached renderers before their culling jobs finish
+
+- **Symptom:** the tutorial crashes during rendering with a null or invalid indirect call from one of two variants of the camera's culling loop. On Fitness Boxing 2 1.2.0 the call sites are `main+0x1d39820` and `main+0x1d39fdc`.
+- **Cause:** Unity trims per-camera renderer caches as the render call returns. The trim calls each deleting destructor, while the results destructor waits for that camera's outstanding culling jobs later. In frame 7007, the pool release at `main+0x1b5f5f8` wrote its free-list link over a renderer's virtual table pointer. The main thread then ran a pending culling job while joining its fence and read that same link as the virtual table pointer. A worker also hit this race when the wait ran only before the later cleanup pass.
+- **Fix:** `dm/tools/engine_patches.py` calls Unity's existing cull-fence drain for every result in the frame as rendering returns, before the first renderer-cache trim. The drain clears completed handles, so the normal results destructor can finish cleanup. The stub checks the render wrapper, trim, results layout and path to the drain by function fingerprint and verifies the direct call sites.
+- **Found on:** [Fitness Boxing 2: Rhythm & Exercise](../../dm/games/0100073011382000/README.md#renderer-cleanup) 1.2.0 (Unity 2019.3.2f1).
+
 ### Unity's constant-buffer table changed by two threads at once
 
 - **Symptom:** boot crashes in its first second of shader loading, in a `std::map` copy walking a node pointer that is no pointer (`0x7e600004755`, `0x3`), on the main thread or `UnityGfxDeviceWorker` / `UnityPreload`, under a `vector::insert` of 40-byte entries; 3 of 7 Mac boots, the others run on.

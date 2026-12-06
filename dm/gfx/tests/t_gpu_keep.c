@@ -134,6 +134,108 @@ int main(void) {
     feed(&k, T120, 120, &t); feed(&k, T1, 1, &t);
     CHECK(nvn_gpu_keep_longer(&k) && !nvn_gpu_keep_scripted(&k) && nvn_gpu_keep_step(&k, t, 7, 1) == GPU_KEEP_EV_START, "120 -> 60 fps with 7 ms of GPU (over 0.6 of 8.3 ms): probe");
 
+    // Sustain at the shortest hold (Tears of the Kingdom at 60 fps on an M3 Pro): the scene takes about 0.55 vsyncs of GPU at a raised clock, macOS lowers the clock within 2-3 s
+    // of the keeper stopping, the same frames then take over a vsync and the game steps to 30 again. With sustain on, a relapse arms it, and the next won probe keeps the clock up
+    k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
+    feed(&k, T1, 60, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "sustain on, no probe won yet: never spins at the shortest hold, however heavy");
+    feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START, "the lowered clock steps the game to 30: a probe");
+    t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && !nvn_gpu_keep_spin(&k) && !k.armed && k.sustains == 0, "one won probe alone does not sustain (Mario Kart World at a race end's load)");
+    feed(&k, T1, 60, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "not armed: a heavy GPU at the shortest hold does not sustain");
+    t += 1 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && k.armed && k.relapses == 1, "back at 30 within GPU_KEEP_RELAPSE_NS of the win: a relapse arms sustain, and a probe starts");
+    t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && nvn_gpu_keep_spin(&k) && k.state == GPU_KEEP_SUSTAIN && k.sustains == 1 && !k.t_won, "armed, won: keeps spinning at the shortest hold");
+    t += 1 * S; feed(&k, T1, 60, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 9.7, 1) == GPU_KEEP_EV_NONE && nvn_gpu_keep_spin(&k), "a loaded GPU at the raised clock (0.58 vsync): keeps sustaining");
+    CHECK(nvn_gpu_keep_step(&k, t, 9.7, 0) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k), "not allowed (covered, hot, Low Power Mode): stops");
+    t += 1 * S;
+    CHECK(nvn_gpu_keep_step(&k, t, 9.7, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "allowed again with the GPU under GPU_KEEP_FIT of the period: does not restart");
+    CHECK(nvn_gpu_keep_step(&k, t, -1, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "GPU time not known: does not restart");
+    CHECK(nvn_gpu_keep_step(&k, t, 11, 1) == GPU_KEEP_EV_SUSTAIN && nvn_gpu_keep_spin(&k) && k.sustains == 2, "armed, over GPU_KEEP_FIT of the period: sustains again");
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && nvn_gpu_keep_spin(&k), "a light moment: keeps sustaining for now");
+    t += GPU_KEEP_LIGHT_NS - 1;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && nvn_gpu_keep_spin(&k), "light for less than GPU_KEEP_LIGHT_NS: still sustaining");
+    CHECK(nvn_gpu_keep_step(&k, t, 9, 1) == GPU_KEEP_EV_NONE && nvn_gpu_keep_spin(&k), "a loaded frame ends the light stretch");
+    t += 1 * S;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && nvn_gpu_keep_spin(&k), "a new light stretch starts");
+    t += GPU_KEEP_LIGHT_NS;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && k.state == GPU_KEEP_IDLE && k.armed, "light for GPU_KEEP_LIGHT_NS (a menu, an interior): stops, still armed");
+    CHECK(nvn_gpu_keep_step(&k, t, 11, 1) == GPU_KEEP_EV_SUSTAIN && k.sustains == 3, "loaded again: sustains");
+
+    // A scripted hold during sustain ends it cleanly without counting as a failed sustain
+    t += 2 * S; feed(&k, T3, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && k.armed && k.fails == 0, "scripted interval 3 within GPU_KEEP_RELAPSE_NS: ends sustain without failing or disarming");
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_NONE && k.state == GPU_KEEP_IDLE, "scripted interval 3 after sustain end: not probed");
+    feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 11, 1) == GPU_KEEP_EV_SUSTAIN && k.sustains == 4, "back at 60 fps and loaded: sustains again");
+
+    // A step up while sustaining ends the sustain with its own event (its line and its spinning total), and the next step is an ordinary probe
+    t += GPU_KEEP_RELAPSE_NS; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_SUSTAIN_END && !nvn_gpu_keep_spin(&k) && k.armed && k.fails == 0, "stepped to 30 after sustaining GPU_KEEP_RELAPSE_NS: the sustain ends, not counted as failed");
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_START && k.state == GPU_KEEP_PROBE, "then an ordinary probe");
+    feed(&k, T3, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_SCRIPTED && !nvn_gpu_keep_spin(&k), "a hold the game chose still stops it");
+
+    // Sustains that do not hold: GPU_KEEP_SUSTAIN_TRIES stepped out of within GPU_KEEP_RELAPSE_NS disarm it, with a wait that doubles
+    feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 18, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN, "armed: a won probe sustains");
+    t += 2 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_SUSTAIN_END && k.armed && k.fails == 1, "stepped out after 2 s: one failed sustain, still armed");
+    nvn_gpu_keep_step(&k, t, 18, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN, "won again: sustains");
+    t += 2 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_SUSTAIN_END && !k.armed && k.block_ns == GPU_KEEP_SUSTAIN_COOL_NS && k.t_block == t + GPU_KEEP_SUSTAIN_COOL_NS,
+          "GPU_KEEP_SUSTAIN_TRIES failed sustains in a row: disarmed for GPU_KEEP_SUSTAIN_COOL_NS");
+    nvn_gpu_keep_step(&k, t, 18, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && !nvn_gpu_keep_spin(&k), "disarmed: a won probe stops at once");
+    t += 1 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_START && !k.armed && k.relapses == 1, "a relapse during the wait does not arm it");
+    t = k.t_block; feed(&k, T1, 1, &t);
+    nvn_gpu_keep_step(&k, t, 10, 1); t += 1 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 18, 1) == GPU_KEEP_EV_START && k.armed && k.relapses == 2, "after the wait, a relapse arms it again");
+    for (int r = 0; r < GPU_KEEP_SUSTAIN_TRIES; r++) {
+        t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+        t += 2 * S; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 18, 1); nvn_gpu_keep_step(&k, t, 18, 1);
+    }
+    CHECK(!k.armed && k.block_ns == 2 * GPU_KEEP_SUSTAIN_COOL_NS, "failing again: the wait doubles");
+
+    // A scripted hold or a light-GPU step soon after a won probe does not count as a GPU-clock relapse
+    k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
+    feed(&k, T1, 60, &t); feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += 2 * S; feed(&k, T3, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_NONE && !k.armed && k.relapses == 0, "scripted interval 3 soon after a win: not a relapse");
+    feed(&k, T1, 1, &t); feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += 2 * S; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && !k.armed && k.relapses == 0, "light-GPU step soon after a win: not a relapse");
+
+    // A relapse must come soon after the win, and arming lapses at the shortest hold with nothing to keep up
+    k = (nvn_gpu_keep){0}; k.sustain = 1; t = 0;
+    feed(&k, T1, 60, &t); feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += GPU_KEEP_RELAPSE_NS; feed(&k, T2, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 16, 1) == GPU_KEEP_EV_START && !k.armed, "a longer hold GPU_KEEP_RELAPSE_NS or more after the win: not a relapse");
+    t += 1 * S; feed(&k, T1, 1, &t); nvn_gpu_keep_step(&k, t, 10, 1);
+    t += 1 * S; feed(&k, T2, 1, &t); nvn_gpu_keep_step(&k, t, 16, 1);
+    t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && k.state == GPU_KEEP_SUSTAIN, "a relapse, then a won probe: sustains");
+    t += 1 * S; feed(&k, T1, 60, &t); nvn_gpu_keep_step(&k, t, 5, 1); t += GPU_KEEP_LIGHT_NS;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_SUSTAIN_END && k.armed, "the GPU goes light: the sustain stops");
+    t += GPU_KEEP_ARMED_NS - 1;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && k.armed, "under GPU_KEEP_ARMED_NS at the shortest hold: still armed");
+    t += 1;
+    CHECK(nvn_gpu_keep_step(&k, t, 5, 1) == GPU_KEEP_EV_NONE && !k.armed, "GPU_KEEP_ARMED_NS with no sustain: lapses");
+    CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k), "lapsed: a heavy GPU at the shortest hold does not sustain");
+
+    // Sustain off (the default of a zeroed keeper and of the Mac): a won probe stops at once, as before
+    k = (nvn_gpu_keep){0}; t = 0;
+    feed(&k, T1, 60, &t); feed(&k, T2, 1, &t);
+    nvn_gpu_keep_step(&k, t, 16, 1); t += 1 * S; feed(&k, T1, 1, &t);
+    CHECK(nvn_gpu_keep_step(&k, t, 10, 1) == GPU_KEEP_EV_WON && !nvn_gpu_keep_spin(&k) && k.state == GPU_KEEP_IDLE, "sustain off: won stops at once");
+    CHECK(nvn_gpu_keep_step(&k, t, 14, 1) == GPU_KEEP_EV_NONE && !nvn_gpu_keep_spin(&k) && k.sustains == 0, "sustain off: never spins at the shortest hold");
+
     printf("t_gpu_keep: %d checks, %d failed\n", checks, failed);
     return failed != 0;
 }

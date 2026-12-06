@@ -1,0 +1,25 @@
+# BLUE REFLECTION Quartet, collection menu. Cartridge 1.0.0, Nintendo SDK 20.5.14.
+
+title_id	0100DBD024EF6001
+program_id	0100DBD024EF6001
+program_of	0100DBD024EF6000
+name	BLUE REFLECTION Quartet
+ipa	BlueReflectionQuartet.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=20960bead0140450b538fcbbd80d2770	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v0
+shader_versions	v0
+modules	main subsdk0 sdk
+romfs_marker	Saves/B0/Text_JP/strCombineAll.xml
+zip_store	.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+shader_groups	/Saves/=saves
+shader_note	BLUE REFLECTION Quartet shaders

@@ -715,14 +715,14 @@ static void assert_stack_guards_free(uint64_t dst, size_t size, size_t guard) {
 }
 static void stack_placement(void) {
     const size_t G = 0x10000, M = 1024 * 1024;
-    size_t pg = memory_getpagesize();
-    assert(dm_stack_region_matches(stack, stack + DM_GAME_MEM_STACK));
-    assert(!dm_stack_region_matches(stack, stack + DM_GAME_MEM_STACK - P));
+    size_t pg = memory_getpagesize(), stack_cap = info(I_StackSize);
+    assert(dm_stack_region_matches(stack, stack + stack_cap));
+    assert(!dm_stack_region_matches(stack, stack + stack_cap - P));
     assert(!dm_stack_region_matches(alias, alias + DM_GAME_MEM_ALIAS));
     assert(!dm_stack_region_matches(heap, heap + g_heap_cap));
-    assert(!dm_stack_alloc(0, P, 0, G) && !dm_stack_alloc(P, 0, 0, G) && !dm_stack_alloc(P, 0x800, 0, G) && !dm_stack_alloc(DM_GAME_MEM_STACK, P, 0, G));
+    assert(!dm_stack_alloc(0, P, 0, G) && !dm_stack_alloc(P, 0, 0, G) && !dm_stack_alloc(P, 0x800, 0, G) && !dm_stack_alloc(stack_cap, P, 0, G));
 
-    // Back 14 MB in the alias region (APP_POOL 16 MB - MEM_USED 2 MB) inside the 20 MB test stack region.
+    // Back 14 MB in the alias region (APP_POOL 16 MB - MEM_USED 2 MB).
     assert(!pages(1, alias, 14 * M));
 
     // Dual-ended packing: small stacks (< 2 MB) pack bottom-up, large stacks (>= 2 MB) top-down,
@@ -732,7 +732,7 @@ static void stack_placement(void) {
     assert_stack_guards_free(s0, M, G);
 
     uint64_t big0 = dm_stack_alloc(2 * M, P, 0, G);
-    assert(big0 == stack + DM_GAME_MEM_STACK - G - 2 * M && !(big0 & (pg - 1)) && !map(big0, alias + M, 2 * M));
+    assert(big0 == stack + stack_cap - G - 2 * M && !(big0 & (pg - 1)) && !map(big0, alias + M, 2 * M));
     assert_stack_guards_free(big0, 2 * M, G);
 
     uint64_t s1 = dm_stack_alloc(M, P, 0, G);
@@ -759,8 +759,8 @@ static void stack_placement(void) {
         assert_stack_guards_free(bigs[i], 2 * M, G);
     }
 
-    // Exhaustion: 14 MB + 10 guards live in 20 MB leaves ~5.3 MB contiguous, so a 6 MB stack returns 0 cleanly.
-    assert(!dm_stack_alloc(6 * M, P, 0, G));
+    // Exhaustion: 14 MB + 10 guards live leaves less than (stack_cap - 14 MB) contiguous, so a request larger than the gap returns 0 cleanly.
+    assert(!dm_stack_alloc(stack_cap - 14 * M, P, 0, G));
 
     // Unmap alternating small/large stacks and reallocate repeatedly: freed gaps are reused cleanly.
     for (int round = 0; round < 16; ++round) {
@@ -789,12 +789,14 @@ static void stack_placement(void) {
     assert(!unmap(probe.addr, alias, 2 * M) && !unmap(second, alias + 2 * M, 2 * M));
 
     // Pass-2 fallback: a stale pending hint from an exited thread cannot cause false OOM when the region needs that space.
-    pending_probe_t stale = {.size = 11 * M, .guard = G};
-    assert(!pthread_create(&pt, NULL, pending_probe_worker, &stale));
-    assert(!pthread_join(pt, NULL));
-    assert(stale.addr != 0);
-    uint64_t reclaim = dm_stack_alloc(11 * M, P, 0, G);
-    assert(reclaim && !map(reclaim, alias, 11 * M) && !unmap(reclaim, alias, 11 * M));
+    if (stack_cap == DM_GAME_MEM_STACK) {
+        pending_probe_t stale = {.size = 11 * M, .guard = G};
+        assert(!pthread_create(&pt, NULL, pending_probe_worker, &stale));
+        assert(!pthread_join(pt, NULL));
+        assert(stale.addr != 0);
+        uint64_t reclaim = dm_stack_alloc(11 * M, P, 0, G);
+        assert(reclaim && !map(reclaim, alias, 11 * M) && !unmap(reclaim, alias, 11 * M));
+    }
 
     // Explicit non-zero align_offset is respected (SDK 12+ AllocateSpace contract).
     uint64_t aligned = dm_stack_alloc(P, 0x10000, 0x3000, 0x4000);
@@ -847,19 +849,19 @@ static void guest_helper(void) {
     dm_guest_thread_join(tt); assert(helper_freed && !g_nmap && !g_heap_cur);
 }
 static void *init_worker(void *arg) { *(uint64_t *)arg = info(I_AliasAddr); return NULL; }
-// The block: 256 MB in front, the heap region, the stack region, the alias region up to its end. The heap and stack sizes are the profile's, whatever the alias region's size
+// The block: 256 MB in front, the heap region, the stack region, the alias region up to its end. The heap size is the profile's, whatever the stack and alias regions' sizes.
 static void layout_order(void) {
     assert(file_worker_starts == (g_gf_n > 0));
     assert(info(I_HeapAddr) == (uint64_t)(uintptr_t)g_as + 0x10000000);
     assert(info(I_HeapSize) == DM_GAME_MEM_RESERVE - DM_GAME_MEM_ALIAS - DM_GAME_MEM_STACK - 0x10000000);
-    assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == DM_GAME_MEM_STACK);
+    assert(info(I_StackAddr) == info(I_HeapAddr) + info(I_HeapSize) && info(I_StackSize) == g_stack_cap);
     assert(info(I_AliasAddr) == info(I_StackAddr) + info(I_StackSize));
     if (DM_GAME_MEM_ALIAS_ALIGN) assert(info(I_AliasAddr) % DM_GAME_MEM_ALIAS_ALIGN == 0);
     assert(info(I_AliasAddr) + info(I_AliasSize) == info(I_AslrAddr) + info(I_AslrSize));
     assert(info(I_AslrAddr) == (uint64_t)(uintptr_t)g_as && info(I_AslrSize) == g_reserve);
 }
-static void ios_alias_expansion(void) {
-    // Policy predicate: only VAM profiles (sys_resource != 0 and mem_alias > 256 MB) under 16 GiB with DM_ALIAS_SIZE unset.
+static void ios_va_expansion(void) {
+    // Alias policy predicate: only VAM profiles (sys_resource != 0 and mem_alias > 256 MB) under 16 GiB with DM_ALIAS_SIZE unset.
     assert(ios_alias_expand_allowed(NULL, 0x1800000, 0x98000000) == 1);
     assert(ios_alias_expand_allowed("", 0x1800000, 0x98000000) == 1);
     assert(ios_alias_expand_allowed("0x98000000", 0x1800000, 0x98000000) == 0);
@@ -868,50 +870,79 @@ static void ios_alias_expansion(void) {
     assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS) == 0);
     assert(ios_alias_expand_allowed(NULL, 0x1800000, IOS_PROBE_ALIAS + 0x10000000) == 0);
 
-    // TotK's iOS layout: alias_offset = 2.625 GiB (256 MB front + 2.125 GiB heap + 256 MB stack), base_alias = 2.375 GiB.
-    const size_t off = 0xa8000000ull, base = 0x98000000ull;
-    size_t got = 0;
+    // Stack policy predicate: any profile under Horizon's 2 GiB stack region with DM_STACK_SIZE unset.
+    assert(ios_stack_expand_allowed(NULL, 0x10000000) == 1);
+    assert(ios_stack_expand_allowed("", 0x28000000) == 1);
+    assert(ios_stack_expand_allowed("0x10000000", 0x10000000) == 0);
+    assert(ios_stack_expand_allowed(NULL, DM_SWITCH_STACK) == 0);
+    assert(ios_stack_expand_allowed(NULL, DM_SWITCH_STACK + 0x10000000) == 0);
 
-    // Entitled iOS task (64 GiB single-mmap ceiling): probe of 34.625 GiB succeeds, trims 16 GiB headroom, keeps 18.625 GiB.
+    // TotK's iOS VAM layout: stack_offset = 2.375 GiB (256 MB front + 2.125 GiB heap), base_stack = 256 MB, base_alias = 2.375 GiB.
+    const size_t vam_off = 0x98000000ull, base_st = 0x10000000ull, base_al = 0x98000000ull;
+    // Non-VAM layout (GRID Autosport): stack_offset = 3.50 GiB (256 MB front + 3.25 GiB heap), base_stack = 256 MB, base_alias = 256 MB.
+    const size_t nvam_off = 0xe0000000ull, nvam_al = 0x10000000ull;
+    size_t got_st = 0, got_al = 0;
+
+    // Entitled iOS task (64 GiB single-mmap ceiling): VAM profile expands both stack (2 GiB) and alias (16 GiB), trimming 16 GiB headroom.
     mmap_size_limit = (size_t)64 << 30;
-    uint8_t *p = reserve_guest_as(off, base, 0, 1, &got);
-    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
-    assert(!munmap(p, off + got));
+    uint8_t *p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // Entitled iOS task on non-VAM profile (GRID Autosport): expands stack to 2 GiB while keeping 256 MB alias.
+    p = reserve_guest_as(nvam_off, base_st, nvam_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == nvam_al);
+    assert(!munmap(p, nvam_off + got_st + got_al));
 
     // Alignment padding is included in the probe and preserved in the returned mapping.
     size_t pad = (size_t)0x100000000ull - (size_t)memory_getpagesize();
-    p = reserve_guest_as(off, base, pad, 1, &got);
-    assert(p != MAP_FAILED && got == IOS_PROBE_ALIAS);
-    assert(!munmap(p, off + got + pad));
+    p = reserve_guest_as(vam_off, base_st, base_al, pad, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al + pad));
 
-    // Unentitled iOS task (6 GiB ceiling): probe fails cleanly and falls back to the 5.0 GiB profile block.
+    // Unentitled iOS task (6 GiB ceiling): probe fails cleanly and falls back to the 5.0 GiB VAM / 4.0 GiB non-VAM profile blocks.
     mmap_size_limit = (size_t)6 << 30;
-    p = reserve_guest_as(off, base, 0, 1, &got);
-    assert(p != MAP_FAILED && got == base);
-    assert(!munmap(p, off + got));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(nvam_off, base_st, nvam_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == nvam_al);
+    assert(!munmap(p, nvam_off + got_st + got_al));
 
-    // Borderline VA (enough for 18.625 GiB alone, not enough for +16 GiB headroom): falls back to preserve headroom.
-    mmap_size_limit = off + IOS_PROBE_ALIAS + ((size_t)4 << 30);
-    p = reserve_guest_as(off, base, 0, 1, &got);
-    assert(p != MAP_FAILED && got == base);
-    assert(!munmap(p, off + got));
+    // Borderline VA (enough for expanded block alone, not enough for +16 GiB headroom): falls back to preserve headroom.
+    mmap_size_limit = vam_off + DM_SWITCH_STACK + IOS_PROBE_ALIAS + ((size_t)4 << 30);
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
 
-    // Expansion disabled (DM_ALIAS_SIZE override or non-VAM profile): keeps base even with 64 GiB VA.
+    // Independent overrides: DM_STACK_SIZE keeps base stack while expanding alias; DM_ALIAS_SIZE keeps base alias while expanding stack; both off keeps base.
     mmap_size_limit = (size_t)64 << 30;
-    p = reserve_guest_as(off, base, 0, 0, &got);
-    assert(p != MAP_FAILED && got == base);
-    assert(!munmap(p, off + got));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 0, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == IOS_PROBE_ALIAS);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 0, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == base_al);
+    assert(!munmap(p, vam_off + got_st + got_al));
 
-    // Profile already >= 16 GiB: keeps base untouched.
+    // Profile already >= 16 GiB alias (20 GiB): keeps 20 GiB alias untouched while still expanding stack to 2 GiB when headroom fits.
     const size_t wide = (size_t)20 << 30;
-    p = reserve_guest_as(off, wide, 0, 1, &got);
-    assert(p != MAP_FAILED && got == wide);
-    assert(!munmap(p, off + got));
+    p = reserve_guest_as(vam_off, base_st, wide, 0, 1, 1, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == DM_SWITCH_STACK && got_al == wide);
+    assert(!munmap(p, vam_off + got_st + got_al));
 
-    // When even the base reservation exceeds the task limit, return MAP_FAILED with base recorded.
+    // Very wide profile (50 GiB alias) on 64 GiB ceiling: stack probe with +16 GiB headroom fails cleanly and keeps base block.
+    const size_t very_wide = (size_t)50 << 30;
+    p = reserve_guest_as(vam_off, base_st, very_wide, 0, 1, 0, &got_st, &got_al);
+    assert(p != MAP_FAILED && got_st == base_st && got_al == very_wide);
+    assert(!munmap(p, vam_off + got_st + got_al));
+
+    // When even the base reservation exceeds the task limit, return MAP_FAILED with base sizes recorded.
     mmap_size_limit = (size_t)1 << 30;
-    p = reserve_guest_as(off, base, 0, 1, &got);
-    assert(p == MAP_FAILED && got == base && errno == ENOMEM);
+    p = reserve_guest_as(vam_off, base_st, base_al, 0, 1, 1, &got_st, &got_al);
+    assert(p == MAP_FAILED && got_st == base_st && got_al == base_al && errno == ENOMEM);
     mmap_size_limit = 0;
 }
 int main(int argc, char **argv) {
@@ -923,10 +954,18 @@ int main(int argc, char **argv) {
         assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + 0x200000) == LIMIT);
         return 0;
     }
-    if (argc == 2 && !strcmp(argv[1], "--alias-probe")) {   // DM_ALIAS_SIZE sets the alias region; the heap and stacks stay as the profile has them
+    if (argc == 2 && !strcmp(argv[1], "--alias-probe")) {   // DM_ALIAS_SIZE sets the alias region; the heap stays as the profile has it
         mem_init();
         assert(info(I_AliasSize) == 0x10000000);
         layout_order();
+        return 0;
+    }
+    if (argc == 2 && !strcmp(argv[1], "--stack-probe")) {   // DM_STACK_SIZE sets the stack region; exercises compact-region exhaustion and pass-2 stale-hint reclaim
+        mem_init();
+        alias = info(I_AliasAddr); stack = info(I_StackAddr); heap = info(I_HeapAddr);
+        assert(info(I_StackSize) == DM_GAME_MEM_STACK);
+        layout_order();
+        stack_placement();
         return 0;
     }
     pthread_t threads[8]; uint64_t addresses[8];
@@ -935,6 +974,8 @@ int main(int argc, char **argv) {
     alias = addresses[0]; stack = info(I_StackAddr); heap = info(I_HeapAddr);
     assert(info(I_CoreMask) == (dm_sdk_ounce() ? 0x3f : 0x7));
 #if !TARGET_OS_IPHONE
+    if (!getenv("DM_STACK_SIZE"))
+        assert(info(I_StackSize) == DM_SWITCH_STACK);
     if (!getenv("DM_ALIAS_SIZE")) {
         size_t want_alias = dm_sdk_ounce() ? SWITCH2_ALIAS : SWITCH_ALIAS;
         assert(info(I_AliasSize) == want_alias);   // the Mac's alias region is the console's (64 GB Switch 1, 128 GB Switch 2), whatever the profile can give an iPhone; DM_ALIAS_SIZE=<mem_alias> runs these tests on an iPhone's
@@ -972,7 +1013,7 @@ int main(int argc, char **argv) {
     assert(resize(DM_GAME_APP_POOL - DM_GAME_MEM_USED + P) == 0x10801 && !g_heap_cur);
     g_nmod = 0;
     free(g_alias_bits); free(g_alias_exposed); assert(!munmap(g_as, g_reserve));
-    ios_alias_expansion();
+    ios_va_expansion();
     printf("memory SVCs passed (ounce=%d, map limit=%d, host page=%d, guest files %d)\n", dm_sdk_ounce(), mem_map_limit_on(), memory_getpagesize(), g_gf_n);
     return 0;
 }

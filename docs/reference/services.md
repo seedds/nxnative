@@ -167,6 +167,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** the guest gets the host's handle shifted left by 4, 16-byte aligned like an AArch64 heap block (`FH_OUT` / `FH_IN`). Each guest path resolver (`img_path`, `host_path_ex`, `set_guest_name`, `dir_snapshot`) turns backslashes into slashes first, so overlays, `..` and guest names see the same path (`hle_fs.c`; `dm/host/tests/t_fs.c`).
 - **Found on:** Metroid Prime 4: Beyond (SDK 19; bring-up in [issue #229](https://github.com/seedds/nxnative/issues/229), from [PR #513](https://github.com/seedds/nxnative/pull/513)); not in the games table yet.
 
+### A duplicate save mount loses its name during a write
+
+- **Symptom:** DOOM Eternal intermittently reports `Save Failed '16'` when a checkpoint and the player profile save at the same time. Renaming `save.dat.tmp` reports that the path is missing.
+- **Cause:** Two callers mounted `savedir` over the same transaction. The host returned success for both, so either caller could release the mount while the other still needed its paths.
+- **Fix:** A writable save mount whose name is already registered returns `ResultMountNameAlreadyExists` (`0x7802`). The first caller retains the mount and its transaction until it unmounts.
+- **Check:** `dm/host/tests/t_fs.c` checks a repeat mount on the same save. `t_fs_case.c` checks that a writable mount cannot replace the same read-only name. The Mac 60 fps run completed both campaign autosaves.
+- **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md).
+
 ### Saves named before backslash paths
 
 - **Symptom:** after a rebuild, a game shows every file of its file select as new, while its save folder holds names that start with a backslash (`\savedata0.bin`, `\screenshot0.bin`).
@@ -1143,6 +1151,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** while the game window is key, `front_mac.m` holds a second activity with `NSActivityIdleDisplaySleepDisabled` (`display_awake`; `pmset -g assertions` shows `PreventUserIdleDisplaySleep` "NxNative active game window"). `input_release` lets go of it when the window loses focus or is minimized, `input_resume` takes it again, and startup takes it if the window became key before the focus observers were installed. Windowless runs never hold it. An explicit lock or sleep still works, and no input is synthesized.
 - **Found on:** [Mario Kart 8 Deluxe](../../dm/games/0100152000022000/README.md) on the Mac, controller play; every game on the Mac (general); [PR #741](https://github.com/seedds/nxnative/pull/741).
 
+### Mac audio keeps the game active out of focus
+
+- **Symptom:** after switching away from a game on the Mac, the picture can stop while the game still uses CPU.
+- **Cause:** losing focus normally tells the game about the window change (`OutOfFocus`), and unlike iOS, macOS does not suspend background desktop apps. Even when the game stops presenting, Core Audio continues to consume buffers (and ordinary audio suspension replaces the device with a silent sink that keeps its 5 ms pace), `audren` keeps polling, and guest threads keep advancing across clock reads and `SleepThread` loops.
+- **Fix:** enable [Pause when the game window loses focus](../settings.md#pause-when-the-game-window-loses-focus) (`DM_PAUSE_ON_FOCUS_LOSS=1` or **Window › Pause When Unfocused**). The Mac host drains graphics work, pauses host audio renderers (`dm_audren_pause`), stops both Core Audio and the silent sink without clearing queued audio (`dm_audio_pause`), freezes the guest clock while parking guest threads at counter reads, SVC returns, and spin-wait gates (`DM_CLOCK_MAC_FOCUS`), and releases its idle-system-sleep activity. It restores these in reverse order when the game window becomes key again.
+- **Found on:** [Super Mario Odyssey](../../dm/games/0100000000010000/README.md).
+
 ### Mac menu bar over the fullscreen game
 
 - **Symptom:** in fullscreen, the menu bar shows at the top of the game's screen whenever the game is the active app (a click on it, a controller in use), and goes away when another app on another screen is active. The system setting is "In Full Screen Only".
@@ -1184,6 +1199,15 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Check:** `t_sf` covers valid and invalid processor starts and checks the shared status after those starts. `t_svc_memory` checks mapping metadata, physical-map conflicts, unmap/reuse and transfer-buffer backing. `t_system_event` checks typed transfer-handle lookup and close. Rayman Legends's legacy audio client called SVC `0x15` once in each 25-second baseline and candidate boot and reached its frame loop in both on M4 Pro/macOS 27.2.1. L.A. Noire 1.2 reached the frame loop with audio in the windowed startup test. Its command 307 request (player index 0, gain 2) returned `0` on the Mac host and in both firmware replays. A headless boot with the other start handlers enabled also reached the frame loop.
 - `t_sf` also covers the four state and control requests, including the untouched receive buffer, per-camera pending checks and function level, and release on suspend, stop and deactivation. `t_svc_memory` checks that closing the guest handle leaves the service mapping live and that releasing the mapping lets the backing be unmapped. L.A. Noire 1.2 reached the frame loop in a 25-second headless boot on M4 Pro/macOS 27.2.1 with the state and control handlers enabled. Its startup exercised commands 302, 304, 307 and 311.
 - **Found on:** [L.A. Noire 1.2](../../dm/games/0100830004FB6000/README.md) ([NX2Apple issue #1386](https://github.com/LNPANDY/NX2Apple/issues/1386)).
+
+### Direct `hid` connection for statically linked JCMS
+
+- **Symptom:** `[RED] sf: the game connects to service hid itself, which the host does not serve`, followed immediately by `CRASH sig=11 addr=0` inside `main` (`main+0x87266c` on Donkey Kong Bananza 1.0, `x19` = 16 KiB buffer, `x20` = `0x4000`, `x21` = transfer-memory handle, `x22` = `0`).
+- **Cause:** on SDK 19.3.x Ounce builds (verified in SDK 19.3.7's `sdk` and Donkey Kong Bananza 1.0's SDK 19.3.2 crash registers), `nn::hid::InitializeJcms` and the other JCMS user APIs are statically linked into `main` rather than exported by `sdk`, so the `HLE_FORCE` hooks in `hle_hid.c` never intercept them. `detail::InitializeJcms` calls `sdk`'s `CreateHidServerProxy` (`"hid"`), which left `IHidServer*` (`x22`) null when `ConnectToHipcService("hid")` returned `0xe15`. After `IHidServer::InitializeJcms`, `detail::InitializeJcms` also activates `AppletResourceHolder` (`CreateAppletResource` → `IAppletResource::GetSharedMemoryHandle`, `0x40000` bytes).
+- **Fix:** `hle_hid_sv.c` registers `SF_SERVICE("hid", ...)` for `IHidServer` commands `0` (`CreateAppletResource` → moved `hid:ar` session whose command `0` returns a read-only `0x40000`-byte zeroed shared-memory handle via `hle_new_readonly_shmem`), `0xc26` (`InitializeJcms`: maps the `ReadOnly` transfer-memory handle via `hle_map_transfer_memory` and zeroes it after `dm_guest_write_prepare` so statically linked `GetJcmsStates` reads `count == 0`), `0xc27` (`FinalizeJcms`: releases the mapping), and `0xc28` / `0xc29` (`StartJcms` / `StopJcms`). Every other `hid` or `hid:ar` command logs `[RED]` and returns `0xf601`. Command numbers and wire layouts match across SDK 19.3.7, 20.5.13, and 21.
+- **Open:** live Joy-Con 2 mouse samples (`dm_joy_mouse`) are not written into the statically linked JCMS transfer ring (its SDK 19.3.2 ring layout was not inspected directly), and Donkey Kong Bananza 1.0 itself awaits reporter retest on upstream `main`.
+- **Check:** `t_sf` covers `hid` and `hid:ar` session creation, `0x40000` shared memory, ARUID/request validation, `InitializeJcms` transfer-memory mapping and zeroing, `StartJcms`/`StopJcms`, `FinalizeJcms` unmap, and unimplemented-command rejection.
+- **Found on:** [Donkey Kong Bananza](../../dm/games/040074A01BF12000/README.md) (1.0 base game, SDK 19.3.2; [issue #3728](https://github.com/seedds/nxnative/issues/3728)).
 
 ## Software keyboard and applets
 
@@ -1280,6 +1304,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Cause:** the inline keyboard used to count every `Appear` as a cancel. The game also finishes the entry only when `Calc` returns 1 (ready / hidden) after a non-zero value (`main+0x6fb3e6c`); the hook returned nothing.
 - **Fix:** the text arrives through the enter callback, whose argument is the text inline (`char16_t[502]`, the length at +0x3EC; the changed-string argument adds three cursor positions at +0x3F0..+0x3F8: `ikb_str_arg`, read off the game's callbacks at `main+0x6fb3910` / `main+0x6fb3afc`). `Calc` now returns 0 until initialization finishes, 3 while shown and 1 otherwise. `SetFinishedKeyboardCallback` is called on the `Calc` after `Disappear`. AppearArg's `textMaxLength` (+0x20) limits the text.
 - **Found on:** [Monster Hunter Rise](../../dm/games/0100B04011742000/README.md).
+
+### Inline keyboard closing requires a visible state first
+
+- **Symptom:** GRID Autosport remains at the forename prompt after the Mac input box returns the entered text.
+- **Cause:** `Calc` returned ready as soon as it handled `Appear`, so the guest never saw a visible state. The game's keyboard update (`main+0x807c10` in 1.10.1_70328) latches a state in 2–5 and posts the `kbdF` close event only when a later state is below 2.
+- **Fix:** The first `Calc` after `Appear` returns state 3. The following `Calc` asks for text, delivers the existing callbacks and returns state 1. `t_swkbd` checks the shown-to-ready transition and one delivery of the entered text.
+- **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md).
 
 ### The Mac input box keeps the game's focus
 
@@ -2009,10 +2040,10 @@ Other games with a built-in IPv4 LAN mode can reuse this backend when their Swit
 
 ### A game restart reports a user clock change
 
-- **Symptom:** after a normal game restart on the same Mac, Pokémon Brilliant Diamond can record a new time penalty and skip daily or weekly events.
-- **Cause:** the first user clock context in each process subtracts the whole-second steady time from the whole-second wall time. The result depends on the sampling phase and can vary by one second without a wall-clock adjustment. The context refresh also compared the wall time to guest ticks, which can stop while the steady clock keeps running.
-- **Fix:** bracket the wall-time read with steady-clock reads, subtract at nanosecond precision, and round the resulting offset to whole seconds. Use that clock pair for the snapshot and retain the existing in-process refresh threshold of more than one whole second. `t_time` runs the first sample at two phases in fresh processes and checks the threshold, forward and backward adjustments, and elapsed time while guest ticks are suspended.
-- **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md) 1.3.0 on macOS. The change covers game restarts on the same host boot.
+- **Symptom:** after a normal game restart on the same Mac, Pokémon Brilliant Diamond can record a new time penalty and skip daily or weekly events; after a host reboot or NTP clock adjustment, Tomodachi Life: Living the Dream 1.0.4 showed its system-time-changed screen and applied a 24-hour penalty on the first launch of each day.
+- **Cause:** the first user clock context in each process originally subtracted whole-second steady time from whole-second wall time (making the offset phase-dependent by one second) and checked refresh against guest ticks. Even after paired nanosecond sampling, backing `StandardSteadyClock` with Darwin's `CLOCK_MONOTONIC` under a fixed `source_id` (`dmhost-steady-01`) tied the user clock offset to host boot time: a host reboot resets `CLOCK_MONOTONIC` to zero, NTP shifts `CLOCK_REALTIME` relative to it, and Mac/iPhone cloud saves have different boot times, so a fresh context differed from the saved one and steady spans across reboots could even turn negative.
+- **Fix:** bracket the wall-time read with `CLOCK_MONOTONIC` reads, subtract at nanosecond precision, and anchor the process's steady clock once at first read to `wall - steady_epoch_s` (`946684800`, 2000-01-01 00:00:00 UTC), then advance strictly with `CLOCK_MONOTONIC`. Within a process, `StandardSteadyClock` and `GetStandardSteadyClockCurrentTimespec` (`clock_gettime(CLOCK_MONOTONIC)`) stay strictly monotonic and non-negative even if the host wall clock steps backwards, and in-process wall-clock adjustments beyond one second still renew the user clock context. Across restarts, sleeps, reboots, NTP adjustments, and Mac/iPhone cloud saves, all 0x20 bytes of the initial unadjusted `SystemClockContext` (`offset = steady_epoch_s`, `time_point = 0`) stay identical and steady spans follow real elapsed time. The steady clock `source_id` is bumped to `dmhost-steady-02`, so existing `dmhost-steady-01` saves report zero user-clock difference and fall back to network timestamps (`+0x48`) for elapsed spans on upgrade. Because macOS and iOS expose no reboot-persistent clock independent of `CLOCK_REALTIME`, manual wall-clock edits made while the game is closed are not distinguished from elapsed time across a reboot. `t_time` checks startup phases, the one-second threshold, in-process forward and backward wall adjustments, suspended guest ticks, cross-reboot/NTP context and span stability, `dmhost-steady-01` upgrade compatibility, and in-process monotonicity under backwards wall jumps.
+- **Found on:** [Pokémon Brilliant Diamond](../../dm/games/0100000011D90000/README.md) 1.3.0 on macOS (same-boot restarts, [PR #3065](https://github.com/seedds/nxnative/pull/3065)), and [Tomodachi Life: Living the Dream](../../dm/games/010051F0207B2000/README.md) 1.0.4 (next-day and post-reboot launches, reported in [PR #3713](https://github.com/seedds/nxnative/pull/3713)).
 
 ### The adjustable network clock aborts in `Adjust`
 

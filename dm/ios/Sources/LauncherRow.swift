@@ -152,6 +152,7 @@ enum Symbols {
         "DM_NVN_ANISO": "square.grid.3x3",
         "DM_LANG": "globe",
         "DM_FULLSCREEN": "macwindow",
+        "DM_PAUSE_ON_FOCUS_LOSS": "pause.circle",
         "DM_VIEWPORT_CUSTOM": "rectangle.inset.filled",
         "DM_VIEWPORT_SCALE": "arrow.down.right.and.arrow.up.left",
         "DM_VIEWPORT_X": "arrow.left.and.right",
@@ -165,6 +166,7 @@ enum Symbols {
         "DM_RUMBLE_GAIN": "dial.medium",
         "DM_RUMBLE_MIN": "line.3.horizontal.decrease",
         "DM_PAD_PRESS_TO_JOIN": "person.badge.plus",
+        "DM_KBD_PLAYER": "keyboard",
         "DM_PAD_BACKGROUND": "macwindow.on.rectangle",
         "DM_STICK_DEADZONE_L": "l.joystick",
         "DM_STICK_DEADZONE_R": "r.joystick",
@@ -375,17 +377,39 @@ struct InfoButton: View {
         #else
         .padding(-Self.reach)
         .popover(isPresented: $shown) {
-            Text(text)
-                .font(.callout)
-                .fixedSize(horizontal: false, vertical: true)
-                .frame(maxWidth: 280, alignment: .leading)
-                .padding(14)
-                .presentationCompactAdaptation(.popover)
+            // The popover takes its content's ideal size, so the text must report its wrapped height; the scroll view keeps the largest text sizes readable.
+            ScrollView {
+                FittedWidth(cap: 260) { Text(text).font(.footnote) }
+                    .padding(14)
+            }
+            .scrollBounceBehavior(.basedOnSize)
+            // The popover has a minimum height; a one-line note is centred in it rather than pinned to the top.
+            .defaultScrollAnchor(.center, for: .alignment)
+            .presentationCompactAdaptation(.popover)
         }
         #endif
         .accessibilityLabel("About \(title)")
     }
 }
+
+#if !os(macOS)
+/// Sizes its one subview to its single-line width up to `cap` (or a narrower proposed width), and to the height it takes when wrapped at that width:
+/// a short note gets a small popover and a long one wraps at the cap instead of being clipped to one line's height.
+private struct FittedWidth: Layout {
+    let cap: CGFloat
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        guard let view = subviews.first else { return .zero }
+        let limit = proposal.width.flatMap { $0 > 0 ? min($0, cap) : nil } ?? cap
+        let width = min(view.sizeThatFits(.unspecified).width, limit)
+        return CGSize(width: width, height: view.sizeThatFits(ProposedViewSize(width: width, height: nil)).height)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: ProposedViewSize(width: bounds.width, height: nil))
+    }
+}
+#endif
 
 #if os(macOS)
 /// The Mac info button's popover: an NSPopover of a wrapping label, with a short fade in and out (honouring Reduce Motion).

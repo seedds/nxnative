@@ -19,7 +19,7 @@ static tex_t target(pool_t *pool, uint64_t serial, int64_t off, NVNformat format
 static int shared(id o) { pthread_mutex_lock(&g_smu); int r = own_shared_locked(o); pthread_mutex_unlock(&g_smu); return r; }
 static int covered(id o) { own_use u; return tu_use_of(o, &u); }
 static void at(uint32_t now) { g_tu_now = now; }
-static void submissions(void) { for (int k = 0; k <= ALIAS_IDLE; k++) { CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); } }   // past ALIAS_IDLE: no lookup found them lately
+static void submissions(void) { atomic_fetch_add(&g_cur_frame, ALIAS_IDLE); CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "submission completes"); mtl_sub_begin(); }   // past ALIAS_IDLE frames: no lookup found them lately
 static void pass(uint32_t now) { submissions(); at(now); g_tu_last = now - 10; tu_pass(); }
 static void drawn(id<MTLTexture> t) { tu_wrote(t); }
 

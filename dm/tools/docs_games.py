@@ -11,7 +11,7 @@ NOTE = '<!-- frame-rate-note -->'
 COLUMN = 'Frame rate patch'
 ROW = re.compile(r'^\| \[[^\]]+\]\(([0-9A-F]{16})/README\.md\) \| `\1` \| ')
 FRAME_RATE_HEADING = re.compile(r'^#{2,6} (Frame rate\b.*?)\s*#*$', re.M | re.I)
-ROMFS_DEFAULTS = ('basil_defaults.tsv', 'feral_defaults.tsv', 'gro_defaults.tsv', 'kt_defaults.tsv', 'ue3_defaults.tsv', 'romfs_defaults')
+ROMFS_DEFAULTS = ('basil_defaults.tsv', 'feral_defaults.tsv', 'gro_defaults.tsv', 'ini_defaults.tsv', 'kt_defaults.tsv', 'ue3_defaults.tsv', 'romfs_defaults')
 
 
 def has_frame_rate_patch(game):

@@ -878,19 +878,21 @@ static void pool_depth_snapshot_case(void) {
 }
 // A replaced pool table comes back only once the submission that may read it has completed, and only at its own size; the readback cache makes room with its oldest buffers instead of turning new sizes away
 static void reuse_tables_case(void) {
-    uint64_t done0 = g_done, fence0 = g_fence, made0 = g_pool_made, reused0 = g_pool_reused;
+    uint64_t made0 = g_pool_made, reused0 = g_pool_reused;
     id<MTLBuffer> a = pool_table_take(1000);
     CHECK(a && a.length == 0x10000 && g_pool_made == made0 + 1, "a new table, its size rounded up to 64 KB");
     pool_table_give(a, -1, 0);
     id<MTLBuffer> b = pool_table_take(1000);
     CHECK(b != a && g_pool_made == made0 + 2, "not while the submission that may read it runs");
-    g_done = g_fence + 1;
+    // Advance the fence through a real submission rather than writing g_done = g_fence + 1: an async feedback handler
+    // from an earlier submission could otherwise read that fake g_done and permanently raise g_ev.signaledValue past g_fence.
+    mtl_sub_begin();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the submission that may read the table completes");
     id<MTLBuffer> c = pool_table_take(1000);
     CHECK(c == a && g_pool_reused == reused0 + 1, "the same buffer once its fence has passed");
     id<MTLBuffer> d = pool_table_take(0x10001);
     CHECK(d != a && d.length == 0x20000, "a larger table is its own buffer");
     pool_table_give(b, -1, 0); pool_table_give(c, -1, 0); pool_table_give(d, -1, 0);
-    g_done = done0; g_fence = fence0;
 }
 // A cut with earlier work up to cut_busy_limit() stays a boundary for the game's timestamps and does not commit until the GPU has room (read from g_q4's shared event, not stale
 // commit feedback); a report after it takes that boundary's time. With the encode thread on, the segment is split on the submit thread and held on the encode thread until the GPU has room
@@ -1202,6 +1204,81 @@ static void depth_snap_case(NvProg *pr) {
     uint8_t want[4] = {10, 20, 30, 40}; pixels(result, 0, want, "the copy holds the attachment's content");
     mtl_tex_release(&output); mtl_tex_release(&depth);
     printf("depth copy: %s\n", before == failed ? "PASS" : "FAIL");
+}
+// Interleaved depth-writing and read-only depth-sampling draws separated only by ordering barriers (0x3) reuse the live depth snapshot instead of splitting the pass twice per read-only
+// draw; a cache-invalidating barrier (0x10) or an unbarriered depth clear invalidates the snapshot so a read-only draw ends the pass and sees the newly written depth.
+static void depth_readonly_reuse_case(NvProg *pr) {
+    int before = failed; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
+    tex_t output, depth; target(&output, 99924); target(&depth, 99925); mtl_reg_tex(653, &depth, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &output; S.tex[1][0] = 653; S.chmask.mask = 0xffffffffu; S.ds.dt = 1; S.ds.dw = 1;
+    clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
+    uint64_t copies = g_fb_dsnaps, dsplits = g_fb_dsplit, splits = g_fb_split;
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 1, "initial depth writer takes a live snapshot");
+    id<MTLTexture> first = g_fb_use[0];
+    // Open the pass that the depth writer renders into (depth written in this pass).
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; fb_ds_note_write(FB_DS_DEPTH);
+    uint64_t reuse0 = g_fb_dsnap_reuse;
+    // Pure ordering barrier (0x3) does not invalidate the live depth snapshot.
+    uint8_t bar_ops[64] = {0};
+    { op_hdr h = {OP_BARRIER, 16}; int32_t bits = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT;
+      memcpy(bar_ops, &h, 8); memcpy(bar_ops + 8, &bits, 4); op_hdr end = {OP_END, 8}; memcpy(bar_ops + 16, &end, 8); mtl_exec(bar_ops); }
+    S.ds.dw = 0;
+    fb_prepare(pr);
+    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == first && !g_fb_dread && g_fb_dsnaps == copies + 1 && g_fb_dsnap_reuse == reuse0 + 1 && g_fb_dsplit == dsplits && g_fb_split == splits + 1,
+          "read-only depth reader after a depth write reuses the live snapshot without splitting the pass");
+    // A following depth writer stays in the same pass (no fb_ds_before_write split) and reuses the same snapshot.
+    S.ds.dw = 1;
+    fb_prepare(pr);
+    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == first && g_fb_dsnaps == copies + 1 && g_fb_dsnap_reuse == reuse0 + 2 && g_fb_split == splits + 1,
+          "following depth writer stays in the same pass and reuses the live snapshot");
+    // A cache-invalidating barrier (0x10) makes the snapshot stale: the next read-only draw splits the pass.
+    { op_hdr h = {OP_BARRIER, 16}; int32_t bits = NVN_BARRIER_INVALIDATE_TEXTURE_BIT;
+      memcpy(bar_ops, &h, 8); memcpy(bar_ops + 8, &bits, 4); op_hdr end = {OP_END, 8}; memcpy(bar_ops + 16, &end, 8); mtl_exec(bar_ops); }
+    S.ds.dw = 0;
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 1,
+          "after a cache-invalidating barrier, a read-only depth reader ends the pass instead of reusing the stale snapshot");
+    // An unbarriered depth clear invalidates the live snapshot so a later read-only draw splits rather than reading pre-clear data.
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1;
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 1 && g_fb_dsnaps == copies + 2, "fresh depth writer takes a new live snapshot");
+    { uint8_t clr_ops[64] = {0}; op_hdr h = {OP_CLEAR_DS, 8 + sizeof(p_clear_ds)}; p_clear_ds cd = {.depth = 1.0f, .depth_mask = 1};
+      memcpy(clr_ops, &h, 8); memcpy(clr_ops + 8, &cd, sizeof cd); op_hdr end = {OP_END, 8}; memcpy(clr_ops + h.size, &end, 8); mtl_exec(clr_ops); }
+    R.clear_d = 0; R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; fb_ds_note_write(FB_DS_DEPTH); S.ds.dw = 0;
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 0 && g_fb_dsplit == dsplits + 2,
+          "an unbarriered depth clear invalidates the live snapshot");
+    // Repeated read-after-write ping-pong at the same barrier (with non-sampling depth writers in between) promotes on the second split to a live snapshot so later draws stay in one pass.
+    g_fb_bar++; g_fb_pass = UINT64_MAX;
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
+    fb_prepare(pr);   // non-sampling depth writer
+    S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
+    fb_prepare(pr);   // split #1 at this barrier: no live snapshot yet, reads directly
+    CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 3 && g_fb_dsnaps == copies + 2,
+          "first read-after-write split at a barrier still reads directly without copying");
+    g_fb_pass = UINT64_MAX;
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
+    fb_prepare(pr);   // non-sampling depth writer in next pass (same barrier, no 0x10)
+    S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
+    fb_prepare(pr);   // split #2 at same barrier: promotes to a live snapshot
+    CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsnaps == copies + 3,
+          "second read-after-write split at the same barrier promotes to a live depth snapshot");
+    id<MTLTexture> promoted = g_fb_use[0];
+    g_fb_pass = UINT64_MAX;
+    R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
+    S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
+    fb_prepare(pr);   // subsequent non-sampling depth writer stays in the open pass
+    CHECK(g_enc && !g_fb_dread, "non-sampling depth writer stays in the same pass after promotion");
+    S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
+    fb_prepare(pr);   // subsequent depth reader reuses the promoted snapshot with zero splits
+    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == promoted && !g_fb_dread && g_fb_dsnaps == copies + 3,
+          "subsequent depth reader reuses the promoted snapshot with zero pass splits");
+    R.rt.depth = NULL; S.ds.dt = S.ds.dw = 0; S.tex[1][0] = 0; rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "read-only depth reuse submission completed without error");
+    mtl_tex_release(&output); mtl_tex_release(&depth);
+    printf("depth read-only live reuse: %s\n", before == failed ? "PASS" : "FAIL");
 }
 // A draw that samples the depth attachment after an earlier draw of its pass wrote depth, and writes none itself, ends the pass first (Red Dead Redemption's cloud fog); one that samples
 // it first in its pass leaves the pass open, and a later draw that writes depth then ends it (g_fb_dread)
@@ -1556,6 +1633,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     for (int i = 0; i < 3; i++) slot_case(pr, pipeline, slots[i], i);
     reuse_case(pr);
     depth_snap_case(pr);
+    depth_readonly_reuse_case(pr);
     depth_rect_case(pr);
     depth_after_write_case(pr,0); depth_after_write_case(pr,1);
     for (int pending = 0; pending < 2; pending++) for (int stencil = 0; stencil < 2; stencil++) { real_depth_snap_case(pr, 1, stencil, pending); real_depth_snap_case(pr, 0, stencil, pending); }

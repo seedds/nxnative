@@ -1,0 +1,33 @@
+# RADICAL DREAMERS (Switch, v262144 = 1.0.3), program 2 of CHRONO CROSS: THE RADICAL DREAMERS EDITION, NVN, SDK 13.3.0.
+
+# ---- Identity ----
+title_id	0100AC20128AC002
+program_id	0100AC20128AC002
+
+# ---- App ----
+program_of	0100AC20128AC000
+name	RADICAL DREAMERS
+ipa	RadicalDreamers.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.3	main=1704f20d3a8ccbd92c2e86d947be26e7	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data/radicaldreamers/translate.txt
+zip_store	.png:.rom:.txt:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The main sets a heap of at most the pool less 64 MiB.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/data/=data /glslc/=glslc
+shader_note	RADICAL DREAMERS shaders

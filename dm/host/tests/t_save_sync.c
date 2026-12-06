@@ -35,6 +35,7 @@ static int test_snapshot_committed_unlocked(const char *save, const char *snap);
 #undef ss_snapshot_committed_unlocked
 #include <ctype.h>
 #include <signal.h>
+#include <sys/mman.h>
 #include <sys/wait.h>
 #include <sys/time.h>
 #include <sys/sysctl.h>
@@ -256,6 +257,34 @@ static Result write_save(const char *path, const char *s) {           // create 
 
 enum { NOT_SENT = 64 };   // run(): the flush did not leave the save in step with the cloud
 enum { READABLE, LATE, UNREADABLE };   // run(): the cloud's file all along, only after the save mount (a download that did not come in time), never
+
+static int child_status(pid_t pid) {
+    if (pid < 0) return -1;
+    int status;
+    pid_t waited;
+    do { waited = waitpid(pid, &status, 0); } while (waited < 0 && errno == EINTR);
+    return waited == pid && WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+// Launcher calls can leave a fetch thread running briefly. Do them in children so
+// the test driver stays single-threaded when it forks the next game session.
+static int launcher_report(const char *save, const char *folder, int user, int wait_ms, char *out, size_t n) {
+    char *report = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANON, -1, 0);
+    if (report == MAP_FAILED) return -1;
+    pid_t pid = fork();
+    if (pid == 0) _exit(save_sync_report_user(save, DM_GAME_ID, folder, user, wait_ms, report, n) != 0);
+    int status = child_status(pid);
+    if (status == 0) memcpy(out, report, n);
+    munmap(report, n);
+    return status == 0 ? 0 : -1;
+}
+
+static int launcher_send(const char *save, int user) {
+    pid_t pid = fork();
+    if (pid == 0) _exit(save_sync_after_exit_user(save, DM_GAME_ID, user));
+    return child_status(pid);
+}
+
 // One start of the game on a device: the save mount (the cloud's save comes in), then, with a file, the game writing it and committing, then a flush (the iPhone app
 // going to the background). cloud NULL: sync off; choice: DM_SAVE_SYNC_CHOICE; cf: the cloud's file, made unreadable as `reach` says.
 // Returns the child's failed steps, plus NOT_SENT when the flush did not leave the save in step with the cloud
@@ -429,12 +458,12 @@ int main(int argc, char **argv) {
     printf("(7) the Mac launcher after the host\n");
     snprintf(p, sizeof p, "%s/game.dat", A); put(p, "v8");
     setenv("DM_SAVE_SYNC", cloud, 1);
-    CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1 && cloud_has(cf, root, "game.dat", "v8"), "a save the host left unsent goes out");
+    CHECK(launcher_send(A, 0) == 1 && cloud_has(cf, root, "game.dat", "v8"), "a save the host left unsent goes out");
     time_t sent = mtime_of(cf);
     sleep(1);
-    CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1 && mtime_of(cf) == sent, "a second time there is nothing to send (the cloud's file is not rewritten)");
+    CHECK(launcher_send(A, 0) == 1 && mtime_of(cf) == sent, "a second time there is nothing to send (the cloud's file is not rewritten)");
     unsetenv("DM_SAVE_SYNC");
-    CHECK(save_sync_after_exit(A, DM_GAME_ID) == 1, "sync off: nothing to do");
+    CHECK(launcher_send(A, 0) == 1, "sync off: nothing to do");
 
     {   // foreign-title bundles at the destination must never be overwritten or accepted as synced
         char fa[1200], fempty[1200], fcloud[1200], fcf[1400], fbase[1400], bsnap[1400], cfsnap[1400], fdata[1400];
@@ -451,31 +480,31 @@ int main(int argc, char **argv) {
 
         put(fdata, "a1");
         setenv("DM_SAVE_SYNC", fcloud, 1);
-        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a1") && copy_file(fbase, bsnap),
+        CHECK(launcher_send(fa, 0) == 1 && cloud_has(fcf, root, "game.dat", "a1") && copy_file(fbase, bsnap),
               "foreign title: seed title A and its base");
 
         // (a) valid title B bundle holding title A's old payload (matching A's base)
         CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with old A payload");
         put(fdata, "a2");
-        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+        CHECK(launcher_send(fa, 0) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
               "foreign title with old A payload: unsent, destination bytes and base file unchanged");
 
         // (b) valid title B bundle holding the same hash as A's new local save
         CHECK(!ss_pack(fa, "010000000000000B", fcf, &fm) && copy_file(fcf, cfsnap), "foreign title: plant title B bundle with new A payload");
-        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+        CHECK(launcher_send(fa, 0) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
               "foreign title with same hash as new local save: unsent, destination bytes and base file unchanged");
 
         // (c) valid empty title B bundle
         CHECK(!ss_pack(fempty, "010000000000000B", fcf, &fm) && !ss_read(fcf, NULL, &fm) && fm.files == 0 && copy_file(fcf, cfsnap),
               "foreign title: plant valid empty title B bundle");
-        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
+        CHECK(launcher_send(fa, 0) == 0 && same_file(fcf, cfsnap) && same_file(fbase, bsnap),
               "valid empty foreign title bundle: unsent, destination bytes and base file unchanged");
 
         // (d) normal same-title sending (case-insensitive title match)
         char fa_old[1200]; snprintf(fa_old, sizeof fa_old, "%s/foreign/a_old/save", root); mkd(fa_old);
         snprintf(p, sizeof p, "%s/game.dat", fa_old); put(p, "a1");
         CHECK(!ss_pack(fa_old, low_id, fcf, &fm), "same title: restore title A bundle with old base payload (lowercase title)");
-        CHECK(save_sync_after_exit(fa, DM_GAME_ID) == 1 && cloud_has(fcf, root, "game.dat", "a2") && !ss_read(fcf, NULL, &fm) && !strcasecmp(fm.title, DM_GAME_ID),
+        CHECK(launcher_send(fa, 0) == 1 && cloud_has(fcf, root, "game.dat", "a2") && !ss_read(fcf, NULL, &fm) && !strcasecmp(fm.title, DM_GAME_ID),
               "same title: edit sends normally and updates the destination");
         unsetenv("DM_SAVE_SYNC");
     }
@@ -508,7 +537,7 @@ int main(int argc, char **argv) {
     printf("(10) the Mac launcher's DM_SAVE with a slash after it\n");
     snprintf(p, sizeof p, "%s/game.dat", C); put(p, "v10");
     snprintf(u, sizeof u, "%s/", C); setenv("DM_SAVE_SYNC", own, 1);
-    CHECK(save_sync_after_exit(u, DM_GAME_ID) == 1 && cloud_has(cf, root, "game.dat", "v10"), "it goes out");
+    CHECK(launcher_send(u, 0) == 1 && cloud_has(cf, root, "game.dat", "v10"), "it goes out");
     snprintf(p, sizeof p, "%s/.sync", C); CHECK(!exists(p), "and the sync state is beside the save, not inside it");
     unsetenv("DM_SAVE_SYNC");
 
@@ -522,7 +551,7 @@ int main(int argc, char **argv) {
     CHECK(run(M, cloud2, "game.dat", "m2", NULL, cf2, LATE) == NOT_SENT && same(p, "m2") && cloud_has(cf2, root, "game.dat", "p1") && !backups(M, "cloud"),
           "the Mac starts before the cloud's save can be read and saves m2: the iPhone's p1 stays in the cloud, nothing is moved into the Mac's backups");
     setenv("DM_SAVE_SYNC", cloud2, 1);
-    CHECK(save_sync_after_exit(M, DM_GAME_ID) == 0 && cloud_has(cf2, root, "game.dat", "p1"), "nor does the Mac launcher's send after the host replace it");
+    CHECK(launcher_send(M, 0) == 0 && cloud_has(cf2, root, "game.dat", "p1"), "nor does the Mac launcher's send after the host replace it");
     unsetenv("DM_SAVE_SYNC");
     CHECK(run(M, cloud2, "game.dat", "m3", "offline", cf2, UNREADABLE) == NOT_SENT && same(p, "m3") && cloud_has(cf2, root, "game.dat", "p1"),
           "the player plays offline with the cloud unreadable all along: m3 is played, nothing is sent");
@@ -539,7 +568,7 @@ int main(int argc, char **argv) {
         backup_of(OF, "start", back, sizeof back); snprintf(q, sizeof q, "%s/save/game.dat", back);
         CHECK(*back && same(q, "seed"), "offline session still keeps the normal start backup (%s)", back);
         setenv("DM_SAVE_SYNC", ocloud, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
-        CHECK(save_sync_after_exit(OF, DM_GAME_ID) == 0 && !exists(ocf),
+        CHECK(launcher_send(OF, 0) == 0 && !exists(ocf),
               "offline post-exit sender reports unsent and creates no cloud file");
         unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
         CHECK(run(OF, ocloud, NULL, NULL, "ask", NULL, READABLE) == 0 && same(op, "off1") && cloud_has(ocf, root, "game.dat", "off1"),
@@ -548,7 +577,7 @@ int main(int argc, char **argv) {
         CHECK(run(M, cloud2, "game.dat", "m4", "offline", cf2, LATE) == NOT_SENT && same(p, "m4") && cloud_has(cf2, root, "game.dat", "p1"),
               "offline session on previously synced save whose cloud becomes readable during play: unsent, cloud untouched");
         setenv("DM_SAVE_SYNC", cloud2, 1); setenv("DM_SAVE_SYNC_CHOICE", "offline", 1);
-        CHECK(save_sync_after_exit(M, DM_GAME_ID) == 0 && cloud_has(cf2, root, "game.dat", "p1"),
+        CHECK(launcher_send(M, 0) == 0 && cloud_has(cf2, root, "game.dat", "p1"),
               "offline post-exit sender leaves previously synced cloud untouched");
         unsetenv("DM_SAVE_SYNC_CHOICE"); unsetenv("DM_SAVE_SYNC");
         CHECK(run(M, cloud2, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "m4") && cloud_has(cf2, root, "game.dat", "m4"),
@@ -571,7 +600,7 @@ int main(int argc, char **argv) {
     printf("(13) a damaged file in the cloud\n");
     {   char ln13[2048];
         put(cf2, "DMSYNC1\nnot a save");
-        CHECK(!save_sync_report(N, DM_GAME_ID, cloud2, 0, ln13, sizeof ln13) && strstr(ln13, "cloud=0 ") && strstr(ln13, "conflict=0"),
+        CHECK(!launcher_report(N, cloud2, 0, 0, ln13, sizeof ln13) && strstr(ln13, "cloud=0 ") && strstr(ln13, "conflict=0"),
               "a damaged file is not reported as a missing-save conflict (%s)", ln13);
         CHECK(run(N, cloud2, NULL, NULL, "ask", NULL, READABLE) == 0 && cloud_has(cf2, root, "game.dat", "n2"),
               "with a front end that asks, this device's unchanged save replaces the damaged file");
@@ -608,7 +637,7 @@ int main(int argc, char **argv) {
     snprintf(R1, sizeof R1, "%s/mac6/save", root); snprintf(R2, sizeof R2, "%s/iphone4/save", root);
     snprintf(cloud4, sizeof cloud4, "%s/iCloud Drive/Fourth Saves", root); snprintf(own4, sizeof own4, "%s/%s", cloud4, id);
     mkd(R1); mkd(R2); mkd(cloud4); snprintf(cf4, sizeof cf4, "%s/%s/save.dmsync", cloud4, id);
-#define REPORT(save, folder) (!save_sync_report(save, DM_GAME_ID, folder, 0, line, sizeof line) && !strchr(line, '\n'))
+#define REPORT(save, folder) (!launcher_report(save, folder, 0, 0, line, sizeof line) && !strchr(line, '\n'))
     CHECK(!strcmp(dm_save_title(), DM_GAME_ID), "the title the iPhone launcher names the cloud file with is the profile's");
     CHECK(REPORT(R1, cloud4) && strstr(line, "sync=1 cloud=0 ") && strstr(line, "local=- ") && strstr(line, "conflict=0"),
           "no save here, none in the cloud: no conflict, nothing to replace (%s)", line);
@@ -682,11 +711,11 @@ int main(int argc, char **argv) {
         CHECK(session(U, cloud5, NULL, NULL) == 0 && cloud_has(cf5, root, "game.dat", "a1") && CLOUD_DEVICE("d1"), "the Mac sends both saves, the game's and the device's");
         put(p, "a2"); chmod(UD, 0);
         setenv("DM_SAVE_SYNC", cloud5, 1);
-        CHECK(save_sync_after_exit(U, DM_GAME_ID) == 0, "the game's save changed and the device save cannot be read: the launcher does not send");
+        CHECK(launcher_send(U, 0) == 0, "the game's save changed and the device save cannot be read: the launcher does not send");
         CHECK(cloud_has(cf5, root, "game.dat", "a1") && CLOUD_DEVICE("d1"), "the cloud keeps both, the device save included");
         CHECK(session(U, cloud5, NULL, NULL) == 0 && cloud_has(cf5, root, "game.dat", "a1") && CLOUD_DEVICE("d1"), "a start does not send either (sync is off for that session)");
         chmod(UD, 0755);
-        CHECK(save_sync_after_exit(U, DM_GAME_ID) == 1 && cloud_has(cf5, root, "game.dat", "a2") && CLOUD_DEVICE("d1"), "readable again: both go out");
+        CHECK(launcher_send(U, 0) == 1 && cloud_has(cf5, root, "game.dat", "a2") && CLOUD_DEVICE("d1"), "readable again: both go out");
         unsetenv("DM_SAVE_SYNC");
 #undef CLOUD_DEVICE
     }
@@ -700,13 +729,13 @@ int main(int argc, char **argv) {
         CHECK(session(V, cloud6, NULL, NULL) == 0 && session(V, cloud6, "game.dat", "v2-progress") == 0 && cloud_has(cf6, root, "game.dat", "v2-progress"),
               "the Mac brings it in, plays on and sends v2-progress");
         rename(cf6, hid);   // the iPhone's app reinstalled, the folder picked again: iCloud has not listed the Mac's file on the iPhone yet
-        CHECK(!save_sync_report(W, DM_GAME_ID, cloud6, 0, ln6, sizeof ln6) && strstr(ln6, "cloud=0 ") && strstr(ln6, "conflict=1") && strstr(ln6, "chash=- "),
+        CHECK(!launcher_report(W, cloud6, 0, 0, ln6, sizeof ln6) && strstr(ln6, "cloud=0 ") && strstr(ln6, "conflict=1") && strstr(ln6, "chash=- "),
               "the report: no cloud save, and a conflict to ask about (%s)", ln6);
         CHECK(run(W, cloud6, NULL, NULL, "ask", NULL, READABLE) == 0 && same(p, "w1-old") && !exists(cf6),
               "the start with a front end that asks: plays this device's, sends nothing over the cloud it could not see");
         CHECK(run(W, cloud6, "game.dat", "w2", "offline", NULL, READABLE) == NOT_SENT && same(p, "w2") && !exists(cf6), "nor does a save during a game played without sending");
         setenv("DM_SAVE_SYNC", cloud6, 1);
-        CHECK(save_sync_after_exit(W, DM_GAME_ID) == 0 && !exists(cf6), "nor the Mac-style send after the host");
+        CHECK(launcher_send(W, 0) == 0 && !exists(cf6), "nor the Mac-style send after the host");
         unsetenv("DM_SAVE_SYNC");
         rename(hid, cf6);   // iCloud lists it
         CHECK(cloud_has(cf6, root, "game.dat", "v2-progress"), "the Mac's progress is still the cloud's");
@@ -1115,7 +1144,7 @@ int main(int argc, char **argv) {
 
             // After A exits, Mac launcher post-exit send acquires LA's lock and uploads A
             setenv("DM_SAVE_SYNC", lcloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
-            CHECK(save_sync_after_exit(LA, DM_GAME_ID) == 1 && cloud_has(lcf, root, "slot.dat", "A"),
+            CHECK(launcher_send(LA, 0) == 1 && cloud_has(lcf, root, "slot.dat", "A"),
                   "lock: save_sync_after_exit acquires LA after A exits and uploads A");
 
             // And a new process B2 can mount LA and read "A"
@@ -1465,13 +1494,13 @@ int main(int argc, char **argv) {
         // save_sync_report_user detects user 2 conflict while user 1 shows no conflict
         char devB_u2[1200];
         snprintf(devB_u2, sizeof devB_u2, "%s_user2", devB);
-        CHECK(!save_sync_report_user(devB_u2, DM_GAME_ID, ucloud, 1, 2000, rep, sizeof rep) && strstr(rep, "conflict=1"),
+        CHECK(!launcher_report(devB_u2, ucloud, 1, 2000, rep, sizeof rep) && strstr(rep, "conflict=1"),
               "per-user: save_sync_report_user detects conflict on user 2");
         char chash[SS_HASH + 1] = "";
         const char *cp = strstr(rep, "chash=");
         if (cp) { memcpy(chash, cp + 6, SS_HASH); chash[SS_HASH] = 0; }
         CHECK(strlen(chash) == SS_HASH, "per-user: report provides cloud hash for user 2");
-        CHECK(!save_sync_report_user(devB, DM_GAME_ID, ucloud, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"),
+        CHECK(!launcher_report(devB, ucloud, 0, 2000, rep, sizeof rep) && strstr(rep, "conflict=0"),
               "per-user: user 1 report is independent of user 2 conflict");
 
         // Resolve user 2 conflict choosing local:chash while ALSO mounting shared device save (slot 0) in the same process:
@@ -1502,7 +1531,7 @@ int main(int argc, char **argv) {
         }
         waitpid(p, &st, 0);
         setenv("DM_SAVE_SYNC", ucloud, 1); unsetenv("DM_SAVE_SYNC_CHOICE");
-        CHECK(save_sync_after_exit_user(devB_u2, DM_GAME_ID, 1) == 1, "per-user: save_sync_after_exit_user uploads user 2");
+        CHECK(launcher_send(devB_u2, 1) == 1, "per-user: save_sync_after_exit_user uploads user 2");
         {
             char unpack[1200]; ss_meta m2;
             snprintf(unpack, sizeof unpack, "%s/unpack3", uroot);

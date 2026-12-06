@@ -106,6 +106,21 @@ class TailCall(unittest.TestCase):
                     self.assertTrue(self.check(words + padding, 3))
             self.assertEqual(self.check([load, BR(18)], 1), load == LDRX(18, 0, 3))
 
+    def test_padded_pointer_tail_accepts_byte_loads_and_stores(self):
+        # Dungeons 4 emits byte operations inside an unframed pointer thunk.
+        for byte_op in (
+            0x39400128,  # ldrb w8, [x9]
+            0x39000128,  # strb w8, [x9]
+        ):
+            with self.subTest(byte_op=hex(byte_op)):
+                words = [
+                    byte_op,
+                    LDRX(18, 0, 3),  # ldr x18, [x0, #0x18]
+                    BR(18),           # br x18
+                    NOP,
+                ]
+                self.assertTrue(self.check(words, 2))
+    
     def test_nop_suffix_must_be_only_padding(self):
         # A NOP before live code or a nonzero trap does not make the whole suffix padding.
         for word in (0xaa0003e0, 0x94000400, BR(0), 0xd65f03c0, 1):

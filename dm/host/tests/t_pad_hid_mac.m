@@ -288,6 +288,35 @@ static void gc_fallback(void) {
     puts("t_pad_hid_mac: virtual fallback and GameController handoff passed");
 }
 
+// Steam's virtual HID pad reports buttons even if GameController first (or later) lists a silent profile.
+static void steam_virtual_profile(void) {
+    for (int enabled = 0; enabled <= 1; enabled++) {
+        if (enabled) setenv("DM_STEAM_VIRTUAL_HID", "1", 1);
+        else unsetenv("DM_STEAM_VIRTUAL_HID");
+        for (int gc_first = 0; gc_first < 2; gc_first++) {
+            TestDev *d = virtual_pad(@"GamePad-1", 0x045e, 170);
+            d.transport = @"Virtual";
+            TestElem *face = elem(0, 1, 9, 1);
+            NSMutableArray *elements = [NSMutableArray arrayWithObject:face];
+            for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
+            d.elements = elements;
+            TestGC *c = gc_first ? controller(d.name, 1) : nil;
+            hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+            if (!gc_first) c = controller(d.name, 1);
+            hidpad_gc_connected(c);
+            if (enabled) {
+                assert(d.valueCallback && hidpad_gc_unread(c) && attached == 1);
+                button(d, 1); button(d, 0);
+            } else {
+                assert(!d.valueCallback && !hidpad_gc_unread(c) && attached == 0);
+            }
+            hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+            assert(!hidpad_gc_unread(c) && !d.valueCallback && !d.opened && attached == 0);
+            [g_gc removeAllObjects];
+        }
+    }
+    unsetenv("DM_STEAM_VIRTUAL_HID");
+}
 static void hid_layouts(void) {
     TestElem *x = elem(0, 1, 1, 0x30), *y = elem(0, 1, 1, 0x31);
     TestElem *z = elem(0, 1, 1, 0x32), *rz = elem(0, 1, 1, 0x35);
@@ -566,6 +595,7 @@ static void steam_controller(void) {
 int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
+    steam_virtual_profile();
     hid_layouts();
     hid_composite_and_wrapped();
     refused_open();

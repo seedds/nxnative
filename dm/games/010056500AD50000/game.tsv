@@ -1,0 +1,32 @@
+# Game profile of Rogue Legacy (Switch, update 1.0.1 = v65536). Plays on the Mac (the title, the opening and 1 hour 52 minutes of play; see README.md)
+# Format: see dm/games/README.md
+# MonoGame 3.0 (Microsoft.Xna.Framework over NVN) on XNB content, XACT sound (Content/Audio) through the audio renderer, SDK 5.4.0.
+# The shaders are MonoGame effects of MGFX version 5: the five stock effects in Resources/*.mgfxo and fourteen of the game's in Content/Shaders (shader_split.py mgfx_effect). The provisional profile's guesses held: no key needed changing
+# ---- Identity ----
+title_id	010056500AD50000
+program_id	010056500AD50000
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	Rogue Legacy
+ipa	RogueLegacy.ipa
+app_category	public.app-category.action-games
+# ---- Versions ----
+build	v65536	1.0.1	main=c4b40301fb00e35959a01f92fe742d0d	sdk=26ffb122262ca25e4c016c0af2f92a29
+package	v65536
+shader_versions	v65536
+# ---- Files ----
+modules	main sdk
+romfs_marker	Content/Audio/MusicWaveBank.xwb
+zip_store	.raw:.xnb:.xwb:.metallib
+# ---- Memory ----
+# The NPDM declares no system resource, so the game has no virtual address memory: the SDK sizes the heap as the application pool − used memory (3221 MiB, the modules being under the default 64 MB of used memory) and the game allocates from it
+# The block is 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+# ---- Shader split (shader_split.py; MonoGame effects) ----
+shader_groups	/Content/=content /Resources/=resources
+shader_note	Rogue Legacy shaders

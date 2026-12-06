@@ -31,7 +31,7 @@ public final class AppState {
 
     // Configuration (persisted in UserDefaults)
     public var repoRootPath: String {
-        didSet { defaults.set(repoRootPath, forKey: Keys.repoRoot) }
+        didSet { defaults.set(repoRootPath, forKey: Keys.repoRoot); refreshFreshness() }
     }
     public var pythonPath: String {
         didSet { defaults.set(pythonPath, forKey: Keys.pythonPath) }
@@ -48,6 +48,14 @@ public final class AppState {
     public var globalCloudSavesFolder: String {
         didSet { defaults.set(globalCloudSavesFolder, forKey: Keys.globalCloudFolder) }
     }
+    /// Where finished apps go when a build leaves Output empty (`-o <folder>/`).
+    public var appsFolder: String {
+        didSet { defaults.set(appsFolder, forKey: Keys.appsFolder) }
+    }
+    /// Where build folders go when a build leaves Work Dir empty (`--build-root`).
+    public var buildsFolder: String {
+        didSet { defaults.set(buildsFolder, forKey: Keys.buildsFolder) }
+    }
 
     // Library & Running Sessions
     public var games: [GameBundle] = []
@@ -57,6 +65,8 @@ public final class AppState {
 
     // Builder State
     public var buildConfig = BuildJobConfig()
+    private var configToRemember: BuildJobConfig?
+    private let buildHistory = BuildHistory()
     public var isBuilding = false
     public var buildStageIndex = 0
     public var buildStageTotal = 0
@@ -95,6 +105,8 @@ public final class AppState {
         static let libraryFolders = "gui.libraryFolders"
         static let pinnedApps = "gui.pinnedApps"
         static let globalCloudFolder = "gui.globalCloudFolder"
+        static let appsFolder = "gui.appsFolder"
+        static let buildsFolder = "gui.buildsFolder"
     }
 
     public init() {
@@ -103,7 +115,7 @@ public final class AppState {
         self.repoRootPath = detectedRepo?.path ?? savedRepo ?? ""
 
         let savedPy = UserDefaults.standard.string(forKey: Keys.pythonPath)
-        self.pythonPath = RepoLocator.autoDetectPython(savedPath: savedPy)
+        self.pythonPath = RepoLocator.autoDetectPython(savedPath: savedPy, repoRoot: detectedRepo)
 
         let savedKeys = UserDefaults.standard.string(forKey: Keys.defaultKeys) ?? ""
         let resolvedKeys = RepoLocator.autoDetectProdKeys(savedPath: savedKeys.isEmpty ? nil : savedKeys) ?? savedKeys
@@ -116,6 +128,8 @@ public final class AppState {
         self.libraryFolders = UserDefaults.standard.stringArray(forKey: Keys.libraryFolders) ?? defaultFolders
         self.pinnedAppPaths = UserDefaults.standard.stringArray(forKey: Keys.pinnedApps) ?? []
         self.globalCloudSavesFolder = UserDefaults.standard.string(forKey: Keys.globalCloudFolder) ?? ""
+        self.appsFolder = UserDefaults.standard.string(forKey: Keys.appsFolder) ?? ""
+        self.buildsFolder = UserDefaults.standard.string(forKey: Keys.buildsFolder) ?? ""
 
         self.buildConfig.keysPath = resolvedKeys
         if savedKeys.isEmpty && !resolvedKeys.isEmpty {
@@ -145,10 +159,65 @@ public final class AppState {
     // MARK: - Library Management
 
     public func refreshLibrary() {
-        let urls = (libraryFolders + pinnedAppPaths)
+        let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urls = (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]) + pinnedAppPaths)
             .filter { !$0.isEmpty }
             .map { URL(fileURLWithPath: $0) }
         games = GameBundle.discover(in: urls)
+        refreshFreshness()
+        refreshCleanableBuildFolders()
+    }
+
+    /// Each app compared with the checkout (by `game.id`), worked out off the main thread: git is run per app.
+    public var freshness: [String: AppFreshness] = [:]
+    private var freshnessTask: Task<Void, Never>?
+
+    /// Cached cleanable `<title ID>_build` folder per uppercase title ID, refreshed off the main thread.
+    public var cleanableBuildFolders: [String: URL] = [:]
+    private var cleanableFoldersTask: Task<Void, Never>?
+
+    public func refreshFreshness() {
+        freshnessTask?.cancel()
+        guard let repo = repoRootURL else { freshness = [:]; return }
+        let stamps = games.map { ($0.id, $0.chain, $0.commit) }
+        freshnessTask = Task.detached(priority: .utility) { [weak self] in
+            let git = CheckoutState.systemGit(repoRoot: repo)
+            let checkout = CheckoutState.read(repoRoot: repo, git: git)
+            var result: [String: AppFreshness] = [:]
+            var cache: [String: AppFreshness] = [:]
+            for (id, chain, commit) in stamps {
+                if Task.isCancelled { return }
+                let key = "\(chain ?? "")\0\(commit ?? "")"
+                let value = cache[key] ?? checkout.freshness(appChain: chain, appCommit: commit, git: git)
+                cache[key] = value
+                result[id] = value
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self?.freshness = result
+            }
+        }
+    }
+
+    public func refreshCleanableBuildFolders() {
+        cleanableFoldersTask?.cancel()
+        let titleIDs = Array(Set(games.map { $0.titleID.uppercased() }))
+        let history = buildHistory
+        cleanableFoldersTask = Task.detached(priority: .utility) { [weak self] in
+            var found: [String: URL] = [:]
+            for tid in titleIDs {
+                if Task.isCancelled { return }
+                if let url = history.cleanableBuildFolder(titleID: tid) {
+                    found[tid] = url
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self?.cleanableBuildFolders = found
+            }
+        }
     }
 
     @discardableResult
@@ -204,23 +273,27 @@ public final class AppState {
 
     // MARK: - Building Games
 
-    public func startBuild() {
+    /// Builds with the builder's settings, or with `config` (a Rebuild) without touching the builder's form.
+    /// `remember` is what is saved for the game's Rebuild button when the build succeeds (default: the config built).
+    public func startBuild(using config: BuildJobConfig? = nil, remember: BuildJobConfig? = nil) {
         guard !isBuilding else { return }
         guard let repoURL = repoRootURL else {
             buildExitStatus = .failed(code: 1, lastError: "Select a valid nxnative repository folder in Settings first.")
             return
         }
 
-        let errors = buildConfig.validationErrors(repoRoot: repoURL, pythonExecutable: pythonPath)
+        let config = config ?? buildConfig
+        let errors = config.validationErrors(repoRoot: repoURL, pythonExecutable: pythonPath)
         if !errors.isEmpty {
             buildExitStatus = .invalidArguments(code: 2)
             buildLogs = errors.map { BuildLogLine(timestamp: Date(), text: $0, isError: true, isStderr: true) }
             return
         }
 
-        if !buildConfig.keysPath.isEmpty && defaultKeysPath.isEmpty {
-            defaultKeysPath = buildConfig.keysPath
+        if !config.keysPath.isEmpty && defaultKeysPath.isEmpty {
+            defaultKeysPath = config.keysPath
         }
+        configToRemember = remember ?? config
 
         isBuilding = true
         buildStageIndex = 0
@@ -267,13 +340,59 @@ public final class AppState {
             try buildRunner.start(
                 pythonExecutable: pythonPath,
                 repoRoot: repoURL,
-                config: buildConfig,
+                config: config.applyingDefaultFolders(appsFolder: appsFolder, buildsFolder: buildsFolder),
                 callbacks: callbacks
             )
         } catch {
             isBuilding = false
             buildExitStatus = .failed(code: 1, lastError: error.localizedDescription)
             appendBuildLog(error.localizedDescription, isError: true, isStderr: true)
+        }
+    }
+
+    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place. False when there are none
+    /// (the game was built from Terminal, or before this GUI saved them): it then has to be built once from the builder.
+    @discardableResult
+    public func rebuild(_ game: GameBundle) -> Bool {
+        guard !isBuilding, !runningGameIDs.contains(game.id),
+              let saved = buildHistory.load(titleID: game.titleID),
+              let config = buildHistory.rebuildConfig(titleID: game.titleID, appURL: game.appURL) else { return false }
+        startBuild(using: config, remember: saved)
+        return true
+    }
+
+    public func savedBuild(for game: GameBundle) -> BuildJobConfig? {
+        buildHistory.load(titleID: game.titleID)
+    }
+
+    /// The game's build folder, when the GUI built it and it is there to delete.
+    public func cleanableBuildFolder(for game: GameBundle) -> URL? {
+        cleanableBuildFolders[game.titleID.uppercased()]
+    }
+
+    /// What the last Clean Build Folder did, for an alert.
+    public var cleanMessage: String?
+
+    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use).
+    public func cleanBuildFolder(titleID: String, name: String) {
+        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { return }
+        let tid = titleID.uppercased()
+        Task.detached(priority: .utility) { [weak self] in
+            let message: String
+            let deleted: Bool
+            do {
+                try BuildFolderCleaner.delete(folder)
+                message = "\(name): build folder cleared."
+                deleted = true
+            } catch {
+                message = "Could not delete \(folder.path): \(error.localizedDescription)"
+                deleted = false
+            }
+            await MainActor.run {
+                if deleted { self?.cleanableBuildFolders.removeValue(forKey: tid) }
+                self?.refreshCleanableBuildFolders()
+                self?.cleanMessage = message
+            }
         }
     }
 
@@ -344,12 +463,24 @@ public final class AppState {
         buildExitStatus = status
         if status.isSuccess {
             buildFraction = 1.0
+            if let tid = buildDetectedGame?.titleID, let config = configToRemember {
+                buildHistory.save(config, titleID: tid)
+                if let folder = buildDetectedGame?.buildPath {
+                    buildHistory.saveBuildFolder(folder, titleID: tid)
+                } else {
+                    buildHistory.clearBuildFolder(titleID: tid)
+                }
+                if config.cleanAfterBuild {
+                    cleanBuildFolder(titleID: tid, name: buildDetectedGame?.name ?? tid)
+                }
+            }
             if let outPath = buildDetectedGame?.outPath {
                 let outURL = URL(fileURLWithPath: outPath)
                 if outURL.pathExtension.lowercased() == "app" {
                     _ = addAppBundle(at: outURL)
                 }
             }
+            refreshCleanableBuildFolders()
         }
     }
 

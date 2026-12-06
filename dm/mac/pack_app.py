@@ -14,6 +14,7 @@
 # Usage: pack_app.py <out.app> --host <dmhost> --patched <dir> --romfs <image or dir> --msl <dir> --tables <profile dir> --font <dir> --title-id <id> --name <name> [options]
 #   Reuses <out.app> while <out.app>.key matches, and otherwise each of its data bundles that still matches; writes <out.app>.partial and swaps it in at the end. Prints "step: ..." and "app: <path>[, reused (inputs unchanged)]".
 #   A pack that fails leaves no <out.app>.key; the last one is then <out.app>.key.replaced, from which the next pack takes the data bundles of the app still in place.
+#   --key <file> keeps that record elsewhere (the NSP script: in the build folder, so the apps' folder holds only apps); a record beside the app from before moves there.
 import argparse, concurrent.futures, contextlib, ctypes, errno, hashlib, json, os, plistlib, re, shutil, stat, subprocess, sys, tempfile
 from pathlib import Path
 
@@ -397,6 +398,17 @@ def swap_by_moves(tmp, out):
         raise
 
 
+def adopt_key(beside, key_file):
+    """Move the reuse record (and its set-aside copy) from beside the app, where a pack without --key left it, to key_file, unless key_file has one: without it the next pack
+    would reuse none of the app's data bundles and sign them all again. shutil.move: the build folder and the app may be on different volumes"""
+    if beside == key_file: return
+    key_file.parent.mkdir(parents=True, exist_ok=True)
+    for old, new in ((beside, key_file), (beside.with_name(beside.name + '.replaced'), key_file.with_name(key_file.name + '.replaced'))):
+        if old.is_file():
+            if new.exists(): old.unlink()
+            else: shutil.move(old, new)
+
+
 def write_key(key_file, value):   # whole or not at all
     key_tmp = key_file.with_name(key_file.name + '.partial')
     try:
@@ -442,7 +454,9 @@ def copy_runtime(python, sources, destination):
 def pack(a):
     out = Path(a.out).resolve()
     if out.suffix != '.app': raise SystemExit(f'the output must end in .app: {out}')
-    key_file, set_aside = out.with_name(out.name + '.key'), out.with_name(out.name + '.key.replaced')
+    key_file = Path(a.key).resolve() if getattr(a, 'key', None) else out.with_name(out.name + '.key')
+    set_aside = key_file.with_name(key_file.name + '.replaced')
+    adopt_key(out.with_name(out.name + '.key'), key_file)
     try:
         previous = json.loads(key_file.read_text())
     except (OSError, ValueError): previous = None
@@ -500,7 +514,8 @@ def pack(a):
             return [['.', *as_packed([p, *rows[0][1:]], last.get(p), moved)[1:]]] if Path(p).is_file() and len(rows) == 1 else rows
         romfs_rows = tree(a.romfs)
         commit = source_commit()   # The reuse key and Info.plist name the same checkout snapshot.
-        inputs = {'options': vars(a), 'source_commit': commit, 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
+        # where the record is kept (--key) is not an input of the app
+        inputs = {'options': {k: v for k, v in vars(a).items() if k != 'key'}, 'source_commit': commit, 'files': [as_packed(file_row(p, True), last.get(str(p)), moved) if p in large else file_row(p) for p in files + sources],
                   'trees': [(p, romfs_rows if p == a.romfs else inventory(Path(p))) for p in (a.romfs, a.aoc, a.html, str(Path(a.romfs).parent / PROGRAM_ROMFS), *(str(x[1]) for x in programs), *(str(x[3]) for x in programs)) if p and Path(p).exists()],
                   'runtime_python': inventory(runtime_python) if runtime_python else None,
                   'tools': [[str(c), c.stat().st_mode, c.stat().st_size, c.stat().st_mtime_ns, c.stat().st_ctime_ns, run([c, '--version']).strip()] for c in (clang, swiftc)] + [
@@ -653,6 +668,7 @@ def parse(argv):
     ap.add_argument('--version'); ap.add_argument('--bundle-id'); ap.add_argument('--category'); ap.add_argument('--lang'); ap.add_argument('--marker', help='the profile\'s romfs_marker')
     ap.add_argument('--icon', help='the game icon (icon.jpg from the control data)')
     ap.add_argument('--sign', default='-', help='codesign identity (default: - = ad-hoc)')
+    ap.add_argument('--key', help='the reuse record (default: <out.app>.key beside the app); one beside the app from an earlier pack moves here')
     return ap.parse_args(argv)
 
 

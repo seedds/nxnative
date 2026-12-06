@@ -34,12 +34,25 @@ struct AppSettingsView: View {
                                 state.runHealthCheck()
                             }
 
+                            // A venv folder or an interpreter. Symlinks are kept: a venv's bin/python3 is a
+                            // symlink to its base interpreter, which lacks the venv's packages.
                             pathRow(
                                 title: "Python 3 Path",
-                                placeholder: "/opt/homebrew/bin/python3",
+                                placeholder: "venv folder, or /opt/homebrew/bin/python3",
                                 text: $state.pythonPath,
-                                chooseDirectories: false
+                                chooseFiles: true,
+                                chooseDirectories: true,
+                                keepSymlinks: true,
+                                selection: RepoLocator.pythonPath(forSelection:)
                             ) {
+                                // A typed venv folder becomes its bin/python3; an explicit interpreter path is kept as given.
+                                let typed = state.pythonPath.trimmingCharacters(in: .whitespacesAndNewlines)
+                                if !typed.isEmpty {
+                                    let picked = RepoLocator.pythonPath(forSelection: URL(fileURLWithPath: typed))
+                                    if picked != state.pythonPath {
+                                        state.pythonPath = picked
+                                    }
+                                }
                                 state.runHealthCheck()
                             }
 
@@ -53,6 +66,37 @@ struct AppSettingsView: View {
                                     state.buildConfig.keysPath = state.defaultKeysPath
                                 }
                             }
+                        }
+                        .padding(6)
+                    }
+
+                    GroupBox("Build Folders") {
+                        VStack(alignment: .leading, spacing: 10) {
+                            Text("Used by every build that leaves Output or Work Dir empty. Both folders must exist when a build starts, so a drive that is not connected stops the build instead of filling your startup disk.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                            pathRow(
+                                title: "Apps Folder",
+                                placeholder: "Default: beside the build folder",
+                                text: $state.appsFolder,
+                                chooseDirectories: true
+                            ) {
+                                // its apps show in the library
+                                if !state.appsFolder.isEmpty {
+                                    state.addLibraryFolder(URL(fileURLWithPath: state.appsFolder))
+                                }
+                            }
+                            pathRow(
+                                title: "Builds Folder",
+                                placeholder: "Default: the input's folder",
+                                text: $state.buildsFolder,
+                                chooseDirectories: true
+                            ) {}
+                            Text("Each game builds in <Builds Folder>/<title ID>_build.")
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
                         }
                         .padding(6)
                     }
@@ -140,7 +184,10 @@ struct AppSettingsView: View {
         title: String,
         placeholder: String,
         text: Binding<String>,
+        chooseFiles: Bool? = nil,
         chooseDirectories: Bool,
+        keepSymlinks: Bool = false,
+        selection: @escaping (URL) -> String = { $0.path },
         onChanged: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
@@ -152,10 +199,14 @@ struct AppSettingsView: View {
                 .onSubmit { onChanged() }
             Button("Choose…") {
                 let panel = NSOpenPanel()
-                panel.canChooseFiles = !chooseDirectories
+                panel.canChooseFiles = chooseFiles ?? !chooseDirectories
                 panel.canChooseDirectories = chooseDirectories
+                if keepSymlinks {
+                    panel.resolvesAliases = false
+                    panel.showsHiddenFiles = true  // .venv
+                }
                 if panel.runModal() == .OK, let url = panel.url {
-                    text.wrappedValue = url.path
+                    text.wrappedValue = selection(url)
                     onChanged()
                 }
             }

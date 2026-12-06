@@ -518,6 +518,14 @@ A game may tell NVN objects apart by their bytes, without an NVN call. A host re
 - **Check:** `make -C dm/gfx/tests GAME=0400486024DEC000 check_t_capture check_t_capture_live`: `t_capture` checks sparse `CAP_REGN` + `CAP_RSPA` round-tripping; `t_capture_live` registers a `BIG_MIN` (256 MiB) chunked pool in `g_big` with two aliased textures at one untouched offset (64×64 then 1024×1024), a packaged texture at another untouched offset, and buffer copies before and between submits, verifying sparse capture size (`< 16 MiB` raw) and bit-for-bit replay across `--repeat 2` and `--warm 2`. Live Ocarina of Time frame-600 footprint measurement with the sparse path remains **open**.
 - **Found on:** [The Legend of Zelda: Ocarina of Time](../../dm/games/0400486024DEC000/README.md) ([PR #1574](https://github.com/seedds/nxnative/pull/1574)).
 
+### Dynamic sparse physical backing span table
+
+- **Symptom:** games with more than 256 active sparse virtual-pool mappings cause `nvn_sparse_read_alias` to report every address as sparse-aliased, defeating CPU-clean fast paths (`draw_copy_defer`, `ub_snap`, `sub_copy_defer_ub`, `geo_index_wait`).
+- **Cause:** `g_vp_backing` (`dm/gfx/nvn/hle_nvn.c`) was a fixed 256-entry array (`VP_BACKING_N = 256`); once more than 256 physical backing spans were registered, `g_vp_backing_n` latched to `-1` (overflow), making `nvn_sparse_read_alias` return `1` unconditionally for the rest of the process.
+- **Fix:** replaced the fixed array with a dynamically growing sorted `vp_backing_span` array (`g_vp_backing`, `g_vp_backing_cap`) using binary search on insert/lookup so arbitrarily many sparse runs stay exact without overflowing.
+- **Check:** `t_sparse_copy` inserts 300 distinct physical backing spans and verifies that `nvn_sparse_read_alias` still distinguishes mapped backing spans from unmapped addresses (108 checks, 0 failed).
+- **Found on:** [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md#found-on-this-game) (590+ sparse runs).
+
 ## Command memory
 
 ### Bound render targets outlive command recordings

@@ -783,10 +783,36 @@ def raw_noinline(msl, stage='cs'):
 # Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
 # Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline
 # the helper on normal shaders while keeping giant shaders outlined. Keep always_inline on mesh shaders to avoid Apple's M1/M2 MachineOperand::setReg crash (same as raw_noinline).
-SPARSE_STORAGE_HELPER = re.compile(r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n(\w+ dmsh_sparse_storage_(?:load|store|address)\()')
+# Gate the sparse page-table fallback behind dm_sparse_off (abi.SPARSE_OFF_FC): when the host specializes dm_sparse_off = true (every bounded storage binding fits in its direct
+# Metal buffer), each helper folds to a trivial return and LLVM eliminates every call and page-table branch (Witcher 3 Switch 2 9d12b8f75054a4a2: 244 calls, ~2.75x faster on M6).
+SPARSE_LIVE_FC = (f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];\n'
+                  'constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n')
+SPARSE_STORAGE_HELPER = re.compile(
+    r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n'
+    r'(\w+ dmsh_sparse_storage_(load|store|address)\(([^)]*)\)\n\{\n)'
+)
 def sparse_storage_inline(msl, stage='cs'):
+    if 'dmsh_sparse_storage_' not in msl: return msl
     attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
-    return SPARSE_STORAGE_HELPER.sub(lambda m: '\nstatic' + attr + '\n' + m.group(1), msl) if 'dmsh_sparse_storage_' in msl else msl
+    def sub(m):
+        head, kind, params = m.group(1), m.group(2), m.group(3)
+        end = m.end()
+        if msl[end:end + 28].lstrip().startswith('if (!dm_sparse_live)'):
+            return '\nstatic' + attr + '\n' + head
+        if kind == 'load':
+            parts = [p.strip() for p in params.split(',')]
+            ret = parts[-1].split()[-1] if len(parts) >= 4 else '0u'
+            guard = f'    if (!dm_sparse_live) return {ret};\n'
+        elif kind == 'store':
+            guard = '    if (!dm_sparse_live) return;\n'
+        else:
+            guard = '    if (!dm_sparse_live) return 0ul;\n'
+        return '\nstatic' + attr + '\n' + head + guard
+    out = SPARSE_STORAGE_HELPER.sub(sub, msl)
+    if 'dm_sparse_off' not in out:
+        k = out.index('\n', out.index('using namespace metal;')) + 1
+        out = out[:k] + SPARSE_LIVE_FC + out[k:]
+    return out
 
 # Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
 # Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.

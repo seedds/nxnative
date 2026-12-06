@@ -209,6 +209,9 @@
 // GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
 // on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)
 #define DMSH_POOL_MARK_FC 218
+// Sized sparse storage fallback function constant (bool, shaders with dmsh_sparse_storage_* helpers, dmsh_rewrite.py sparse_storage_inline): true compiles out the sparse page-table
+// fallback when every bounded storage/uniform binding fits inside its direct Metal buffer (nvn_mtl.m sbuf_sparse_need_sh, FN_OFF_SPARSE). False or undefined keeps the sparse fallback.
+#define DMSH_SPARSE_OFF_FC 219
 // Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
 // and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220

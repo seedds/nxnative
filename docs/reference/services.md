@@ -1312,6 +1312,13 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** The first `Calc` after `Appear` returns state 3. The following `Calc` asks for text, delivers the existing callbacks and returns state 1. `t_swkbd` checks the shown-to-ready transition and one delivery of the entered text.
 - **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md).
 
+### Inline keyboard `Appear` is answered with the starting text
+
+- **Symptom:** GRID Autosport v0 (SDK 8.2.0) leaves the forename and surname boxes empty after the Mac input box returns the entered text, and goes on with an empty name; the log has `inline keyboard ... → OK '<name>'` and no red line.
+- **Cause:** on hardware the keyboard answers `Appear` with a changed-string callback holding the text it starts from (what `SetInputText` set, else empty) before anything is typed. The game (Feral's `CFeralVirtualKeyboard`, v0 addresses) sets a flag when it opens the keyboard (`main+0x23c554`, `[kb+0x6b] = 1`), calls `SetInputText` only when the name it edits is not empty (`main+0x23c5fc`, `main+0x23c638`), then `Appear` (`main+0x23c860`). Its changed-string callback (`main+0x23c930`) drops the first call while the flag is set and types later calls into the box, one key event per character between its own count (`+0xdc`) and the cursor (`+0x3f8`); its enter and cancel callbacks are empty. The host's only changed-string call carried the typed text, so the game dropped it.
+- **Fix:** `SetInputText` stores its text inside the inline keyboard slot (`InputText::Set` at `sdk+0x38b360` in 8.2.0: the text inline, at most 500 UTF-16 units), and `Initialize`, `Finalize`, `Disappear` and prompt completion clear it. `Appear`'s shown `Calc` (`IKB_SHOW`) snapshots that text under the mutex and calls the changed-string callback before the next `Calc` (`IKB_ASK`) passes it as `initial` to `front_text_input` and delivers the typed text. `t_swkbd` checks the empty answer, the answer holding `SetInputText`'s text, one answer per `Appear`, suppression and clearing on `Disappear`, clearing on prompt close / `Initialize` / `Finalize`, and `front_text_input` receiving the initial text.
+- **Found on:** [GRID Autosport](../../dm/games/0100DC800A602000/README.md) v0 (1.4RC9) on a profile derived from 1.10.1_70328's; forename and surname shown in their boxes and accepted.
+
 ### The Mac input box keeps the game's focus
 
 - **Symptom:** the name typed in the Mac input box is dropped and the game asks again; the log has `oe focus state → 2` and `→ 1` between `inline keyboard Appear` and `→ OK` (Monster Hunter Rise, character creation).

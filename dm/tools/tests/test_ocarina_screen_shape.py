@@ -299,6 +299,32 @@ class ShapeAnchorRules(Arm64ScreenShape):
         self.assertEqual(self.run_pane(title=b'SystemOption_00', index=4, name=b'S_Scissor_00', kind=4,
                                        width=2200.0, height=2160.0, live_width=2199.0, count=17, oh=1440)[2], 2160.0)
 
+    def test_threads_of_time_and_key_items_shades_take_screen_height(self):
+        # 4080x2160 shades and tab-switch fades, outside layout calc matrix's 16:9 test, take the screen's height about their centre.
+        for title, count, index, name in (
+            (b'ChallengeMenu_01', 22, 5, b'P_ChangeFade_00'), (b'ChallengeMenu_01', 22, 16, b'P_NotOpen_00'),
+            (b'ChallengeMenu_01', 22, 19, b'W_Vignette_00'), (b'ChallengeMenu_01', 22, 20, b'W_Vignette_01'),
+            (b'ImportantMenu_01', 31, 3, b'P_NotOpen_00'), (b'ImportantMenu_01', 31, 6, b'W_Window_00'),
+            (b'ImportantMenu_01', 31, 24, b'P_Overlay_00'),
+        ):
+            for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+                with self.subTest(title=title, name=name, oh=oh):
+                    sy, t, _ = self.run_pane(title=title, index=index, name=name, kind=1, width=4080.0, height=2160.0, count=count, oh=oh)
+                    self.assertAlmostEqual(sy, want, places=5)
+                    self.assertEqual(t[1], 0.0)
+            with self.subTest(title=title, name=name, check='authored size'):
+                self.assertEqual(self.run_pane(title=title, index=index, name=name, kind=1, width=3840.0, height=2160.0, count=count)[0], 1.0)
+        # P_TapestryMask_00: origin at its bottom right corner (2040, -1080); it grows about its centre, so its bottom edge moves down by the extra half-height.
+        for oh, want in ((1200, 10 / 9), (1344, 1344 / 1080), (1440, 4 / 3), (1080, 1.0), (0, 1.0)):
+            with self.subTest(name='P_TapestryMask_00', oh=oh):
+                sy, t, _ = self.run_pane(title=b'ChallengeMenu_01', index=3, name=b'P_TapestryMask_00', kind=1, width=4080.0, height=2160.0,
+                                         tx=2040.0, ty=-1080.0, count=22, oh=oh)
+                self.assertAlmostEqual(sy, want, places=5)
+                self.assertAlmostEqual(t[0], 2040.0, places=3)
+                self.assertAlmostEqual(t[1], -1080.0 * want, places=2)
+        self.assertEqual(self.run_pane(title=b'ChallengeMenu_01', index=3, name=b'P_TapestryMask_01', kind=1, width=4080.0, height=2160.0,
+                                       tx=2040.0, ty=-1080.0, count=22)[1][1], -1080.0)
+
 
 @unittest.skipIf(uc is None, 'optional ARM64 execution dependency: unicorn')
 class ProjectionFields(Arm64ScreenShape):

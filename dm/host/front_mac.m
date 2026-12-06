@@ -565,7 +565,7 @@ static void pads_changed(GCController *gone) {
         int any = 0;
         for (GCController *c in GCController.controllers) if (jc1_gc_unread(c)) pad_keep_system_buttons(c);   // read from HID (pad_jc1_mac.h), a lone Joy-Con's too (no extended gamepad profile)
         for (GCController *c in GCController.controllers) if (c.extendedGamepad && c != gone) {
-            if (jc1_gc_unread(c)) { c.extendedGamepad.valueChangedHandler = nil; continue; }
+            if (jc1_gc_unread(c) || hidpad_steam_virtual_gc(c)) { c.extendedGamepad.valueChangedHandler = nil; continue; }
             int fresh = !c.extendedGamepad.valueChangedHandler;
             any = 1; pad_keep_system_buttons(c);
             if (fresh) pad_lights(c, 0);
@@ -647,7 +647,7 @@ static void hidpad_motion_clear(void) {   // the gyro of identical Pro Controlle
 }
 // Each controller read as it is now (focus back, deminiaturized, or the Home quit prompt closed)
 static void pads_reread(void) {
-    if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad) pad_read(c.extendedGamepad); }
+    if (g_merge) { for (GCController *c in GCController.controllers) if (c.extendedGamepad && !hidpad_steam_virtual_gc(c)) pad_read(c.extendedGamepad); }
     else for (GCController *c in GCController.controllers) if (c.extendedGamepad && !pad_gc_unread(c)) pad_read(c.extendedGamepad);
     for (hid_pad *d = g_hidpads; d; d = d->next) hidpad_read(d);
     for (gip_pad *d = g_gippads; d; d = d->next) gippad_read(d);

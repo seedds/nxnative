@@ -47,7 +47,7 @@
 #include <string.h>
 
 typedef struct hid_pad {
-    IOHIDDeviceRef hid; pad_hid st; char name[64]; int vid, pid, gc_hint; struct hid_pad *next;
+    IOHIDDeviceRef hid; pad_hid st; char name[64]; int vid, pid, gc_hint, steam_virtual; struct hid_pad *next;
     int opened;            // hidpad_open opened and scheduled it on the main run loop: unscheduled and closed when dropped
     int twin, twin_want;   // twin: read here although GameController lists its model; twin_want: hidpad_twins_eval's choice for it
     uint64_t heard; int streams, shown;   // heard: its last input report; streams: it sends a Pro Controller's 0x30 (hidpad_live); shown: 1 / 2 logged as not counted / counted
@@ -542,6 +542,17 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     pad_hid_init(&d->st, getenv("DM_HID_MAP"), layout);
     for (int a = 0; a < PH_AXES; a++) if (has[a]) d->st.has[pad_hid_axis_for(layout, a)] = 1;
     d->hid = (IOHIDDeviceRef)CFRetain(hid);
+    // Steam's virtual Xbox controller may also have an extendedGamepad that connects but publishes no input.
+    // Opt in for an affected game. Otherwise keep its GameController mapping and capabilities.
+    NSString *transport = (__bridge NSString *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDTransportKey));
+    const char *prefer_hid = getenv("DM_STEAM_VIRTUAL_HID");
+    if (prefer_hid && !strcmp(prefer_hid, "1") && layout == PAD_HID_X360 && [transport isEqualToString:@"Virtual"] && !strncmp(d->name, "GamePad-", 8) &&
+        d->name[8] && strspn(d->name + 8, "0123456789") == strlen(d->name + 8)) {
+        d->steam_virtual = 1;
+        hidpad_use(d);
+        hidpad_models_changed();   // the GC profile can have connected before its HID entry
+        return;
+    }
     d->gc_hint = [GCController supportsHIDDevice:hid];   // once per device: the call is not cheap
     if (!d->gc_hint) { hidpad_use(d); return; }
     NSNumber *virt = (__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVirtualHIDevice));
@@ -557,7 +568,7 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
 }
 static void hidpad_removed(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef hid) {
     (void)ctx; (void)result; (void)sender;
-    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && d->twin;
+    hid_pad *d = hidpad_unlink(&g_hidpads, hid); int counted = d && (d->twin || d->steam_virtual);
     if (d) hidpad_detach(d); else d = hidpad_unlink(&g_hidpads_waiting, hid);
     if (!d) d = hidpad_unlink(&g_hidpads_steam_idle, hid);
     if (!d && (d = hidpad_unlink(&g_hidpads_gc, hid))) counted = 1;
@@ -625,7 +636,14 @@ static void hidpad_twins_eval(GCController *gone) {
     if (wait) hidpad_twins_wait();
 }
 // Whether front_mac.m leaves a GameController controller unread, the pads of its model being read here
+static int hidpad_steam_virtual_gc(GCController *c) {
+    const char *name = c.vendorName.UTF8String;
+    for (hid_pad *d = g_hidpads; name && d; d = d->next)
+        if (d->steam_virtual && !strcmp(d->name, name)) return 1;
+    return 0;
+}
 static int hidpad_gc_unread(GCController *c) {
+    if (hidpad_steam_virtual_gc(c)) return 1;
     for (int pass = 0; pass < 2; pass++) for (hid_pad *d = pass ? g_hidpads : g_hidpads_gc; d; d = d->next)
         if (d->twin_want && (!pass || d->twin) && hidpad_gc_is_model(c, d)) return 1;
     return 0;
@@ -693,14 +711,14 @@ static void hidpad_start(void) {
     dispatch_source_set_timer(g_hidpad_rumble_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HIDPAD_RUMBLE_TICK_NS), HIDPAD_RUMBLE_TICK_NS, 1000000);
     dispatch_source_set_event_handler(g_hidpad_rumble_timer, ^{ hidpad_rumble_tick(); });
     IOHIDManagerSetDeviceMatchingMultiple(g_hidpad_manager, (__bridge CFArrayRef)@[
-        @{@kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
-        @{@kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
-        @{@kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @0x057E, @kIOHIDProductIDKey: @0x2009},   // the Pro Controller, whatever usage it declares, so that identical ones are counted
         // a Steam Controller's vendor interface: over USB not its keyboard and mouse interfaces, which would need Input Monitoring; over Bluetooth LE they are one
         // device, which does (hidpad_open)
-        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
-        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_RECEIVER, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
-        @{@kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_BLE, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE}]);
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_WIRED, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_RECEIVER, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE},
+        @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDVendorIDKey: @PAD_STEAM_VID, @kIOHIDProductIDKey: @PAD_STEAM_PID_BLE, @kIOHIDDeviceUsagePageKey: @PAD_STEAM_PAGE}]);
     IOHIDManagerRegisterDeviceMatchingCallback(g_hidpad_manager, hidpad_found, NULL);
     IOHIDManagerRegisterDeviceRemovalCallback(g_hidpad_manager, hidpad_removed, NULL);
     IOHIDManagerScheduleWithRunLoop(g_hidpad_manager, CFRunLoopGetMain(), kCFRunLoopCommonModes);   // independent devices: hidpad_open opens and schedules each device on its own

@@ -1204,6 +1204,24 @@ class App(unittest.TestCase):
         self.assertIsInstance(rows[0]['t'], (int, float))
         self.assertIsInstance(rows[0]['pid'], int)
 
+    def test_smb_link_placeholders_use_signed_bundle_paths(self):
+        broken = self.tmp / 'SMB.app'
+        shutil.copytree(self.app, broken, symlinks=True)
+        res = broken / 'Contents/Resources'
+        for name in ('romfs', 'msl', 'aoc', 'pso'):
+            (res / name).unlink()
+            (res / name).write_bytes(b'XSym\n')
+        (res / 'romfs.img').write_bytes(b'XSym\n')
+        (res / 'html').mkdir()
+        p = self.launch(app=broken); p.communicate(timeout=30)
+        self.assertEqual(p.returncode, 7)
+        paths = self.host_run()
+        plugins = broken / 'Contents/PlugIns'
+        for variable, bundle, name in (('DM_ROMFS', 'GameData', 'romfs'), ('DM_MSL_DIR', 'ShaderLibraries', 'msl'),
+                                       ('DM_AOC_DIR', 'AddOnContent', 'aoc'), ('DM_PSO_BUNDLE', 'PipelineArchive', 'pso')):
+            self.assertEqual(paths[variable], str(plugins / f'{bundle}.bundle/Contents/Resources' / name))
+        self.assertEqual(paths['DM_HTML'], str(res / 'html'))
+
     def test_data_bundles(self):
         # the game's files sit in signed nested bundles (Contents/PlugIns/<name>.bundle) behind links in Resources, and the app's signature holds them by hash
         r = Path(self.app) / 'Contents/Resources/romfs'
@@ -1278,6 +1296,7 @@ class App(unittest.TestCase):
         plist = broken / 'Contents/Info.plist'
         info = plistlib.loads(plist.read_bytes()); info['CFBundleName'] = title; plist.write_bytes(plistlib.dumps(info))
         shutil.rmtree(broken / 'Contents/Resources/romfs')
+        shutil.rmtree(broken / 'Contents/PlugIns/GameData.bundle/Contents/Resources/romfs')
         home = self.tmp / 'home'
         (home / 'alert.scpt').unlink(missing_ok=True)
         p = subprocess.run([broken / 'Contents/MacOS/nxnative'], env=dict(HOME=str(home), PATH=f'{self.tmp / "bin"}:/usr/bin:/bin'),

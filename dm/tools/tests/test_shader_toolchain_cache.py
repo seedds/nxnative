@@ -380,6 +380,50 @@ class ShaderCache(unittest.TestCase):
         self.assertEqual(output.getvalue().count('[RED]'), 1)
         self.assertEqual(sorted(p.name for p in out.iterdir()), sorted([key + '_b.metal', dmsh_chain.STAMP]))
 
+    def test_mid_build_cache_reset_keeps_commit_files_and_refuses_to_publish(self):
+        # A cache reset during staging wipes earlier staged outputs; commit keeps files on disk and publish_library fails closed instead of writing an incomplete stamped image.
+        out, a, b = Path(self.ns['out']), '1' * 16, '2' * 16
+        store = self.ns['STORE']
+        (out / (a + '_b.metal')).write_text('first')
+        self.ns['commit'](a)
+        self.assertFalse((out / (a + '_b.metal')).exists())
+        # Simulate damage during the second shader's commit(): files must remain on disk, and publish_library must refuse to write out.img or leave a stamp.
+        (out / (b + '_b.metal')).write_text('second')
+        real_put_file = store.put_file
+        def reset_on_put(name, path):
+            store._damage(shader_cache.sqlite3.DatabaseError('database disk image is malformed'))
+            return real_put_file(name, path)
+        with mock.patch.object(store, 'put_file', side_effect=reset_on_put):
+            self.ns['commit'](b)
+        self.assertTrue((out / (b + '_b.metal')).exists())
+        (out / dmsh_chain.STAMP).write_text('game\tid\ninputs\tinputs\n')
+        with self.assertRaises(SystemExit) as raised: self.ns['publish_library']('mac')
+        self.assertIn('[RED]', str(raised.exception.code))
+        self.assertIn('reset during this build', str(raised.exception.code))
+        self.assertFalse(os.path.exists(shader_lib.image_of(str(out))))
+        self.assertFalse((out / dmsh_chain.STAMP).exists())
+        # A reset that happened before staging began (recorded in STAGE_RESETS) does not block publishing.
+        self.ns['STAGE_RESETS'] = store.resets
+        self.ns['commit'](b)
+        self.ns['publish_library']('mac')
+        self.assertTrue(os.path.exists(shader_lib.image_of(str(out))))
+
+    def test_cache_reset_during_image_write_fails_closed(self):
+        out, key = Path(self.ns['out']), '1' * 16
+        store = self.ns['STORE']
+        (out / (key + '_b.metal')).write_text('source')
+        self.ns['commit'](key)
+        (out / dmsh_chain.STAMP).write_text('game\tid\ninputs\tinputs\n')
+        def reset_on_get(name):
+            store._damage(shader_cache.sqlite3.DatabaseError('database disk image is malformed'))
+            return None
+        with mock.patch.object(store, 'get', side_effect=reset_on_get):
+            with self.assertRaises(SystemExit) as raised: self.ns['publish_library']('mac')
+        self.assertIn('[RED]', str(raised.exception.code))
+        self.assertIn('reset during this build', str(raised.exception.code))
+        self.assertFalse(os.path.exists(shader_lib.image_of(str(out))))
+        self.assertFalse((out / dmsh_chain.STAMP).exists())
+
     def test_stage_dir_keeps_inflight_files_out_of_output_folder(self):
         # When STAGE_DIR points into WORK, per-shader scratch and restores never touch out/; publish_library writes out.img directly and falls back to out/ only on image write error.
         out = Path(self.ns['out'])

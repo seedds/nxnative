@@ -1184,7 +1184,7 @@ def scratch_work(default_dir, gid, environ=None):
         except OSError: pass
 
 
-SLOW_SCRATCH_FS = ('exfat', 'msdos')   # file systems macOS drives in user space (FSKit): a small file's life (create, write 40 KB, read, stat, delete) took 2.3-2.8 ms on exFAT against 0.13-0.2 ms on internal APFS
+SLOW_SCRATCH_FS = ('exfat', 'msdos', 'smbfs', 'nfs')   # file systems where per-shader small-file churn is slow or fragile (FSKit user-space exFAT/FAT, network SMB/NFS)
 SCRATCH_GB = 4   # the free space the system's temporary folder needs to take WORK: Metroid Prime 4 Beyond's 260,000 shaders had at most about 700 MB there at once
 
 

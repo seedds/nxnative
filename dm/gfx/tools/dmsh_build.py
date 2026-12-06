@@ -177,9 +177,10 @@ def output_of(label, name) -> bytes:   # an output its shader has just written o
     return data
 
 def commit(key='', names=None):
-    """A finished shader's files (<key>_*, or the names given) into the cache's stage, then off the disk once the stage has them: a cache that cannot take one (a full drive) rolls the whole batch back,
+    """A finished shader's files (<key>_*, or the names given) into the cache's stage, then off the disk once the stage has them: a cache that cannot take one (a full drive or a damaged cache reset) rolls the whole batch back,
     and all of them stay on disk, where publish_library finds them too"""
     staged = []
+    before = getattr(STORE, 'resets', 0)
     with STORE.batch():
         for label in ('mac', 'ios'):
             d = stage_dir(label)
@@ -188,7 +189,7 @@ def commit(key='', names=None):
                 p = os.path.join(d, n)
                 if n.startswith('.') or '.tmp' in n or not os.path.isfile(p): continue
                 STORE.put_file(f'{STAGE}/{label}/{n}', p); staged.append(p)
-    if not STORE.full:
+    if not STORE.full and getattr(STORE, 'resets', 0) == before:
         for p in staged: os.unlink(p)
 
 def publish_library(label, on_progress=None):
@@ -197,6 +198,19 @@ def publish_library(label, on_progress=None):
     without unpacking loose files back onto the full drive; otherwise the staged outputs go back into the folder, which works as it is, and a folder restore that fails too removes what it
     wrote and stops the build"""
     d = label_dir(label); sd = stage_dir(label); image = shader_lib.image_of(d); prefix = f'{STAGE}/{label}/'
+    def check_reset(remove_image=False):
+        if getattr(STORE, 'resets', 0) == globals().get('STAGE_RESETS', 0): return
+        if remove_image:
+            try: os.unlink(image)
+            except OSError: pass
+        if not want:
+            for stamp_dir in {d, sd}:
+                try: os.unlink(os.path.join(stamp_dir, dmsh_chain.STAMP))
+                except OSError: pass
+        STORE.delete_prefix(prefix)
+        sys.exit(f'[RED] the shader compile cache was reset during this build, dropping staged outputs; {image} was not written. '
+                 f'Run the build again (or set DMSH_CAS to a local drive if the build folder is on a network share)')
+    check_reset()
     files, share = {}, {}
     old = OLD_IMAGE.get(label)
     if old is not None:
@@ -207,6 +221,7 @@ def publish_library(label, on_progress=None):
             files[name] = str(old / name)
             share[name] = ('old', *old_img.entry(k)[:2])
     staged = STORE.blob_ids(prefix)
+    check_reset()
     for n, blob in staged.items():
         short = n[len(prefix):]
         files[short] = (lambda n=n: STORE.get(n))
@@ -221,7 +236,9 @@ def publish_library(label, on_progress=None):
         os.makedirs(os.path.dirname(image), exist_ok=True)
         if on_progress: shader_lib.write(files, image, on_progress=on_progress, share=share or None)
         else: shader_lib.write(files, image, share=share or None)
+        check_reset(remove_image=True)
     except (OSError, ValueError) as e:
+        check_reset(remove_image=True)
         cache_full = getattr(STORE, 'full', False)
         def stop(why, err2=None):
             if not want:
@@ -1274,11 +1291,20 @@ if px:
     assert SERVED is not None; SERVED.start()
 # Two phases: paired vertex shaders read their pixel shaders' MSL (vs_pad), so they go last, in batches of their own, once every shader before them is finished. The next batch is
 # translated while this one is finished, and handed out before this one is done, so that no worker waits for the slowest shader of a batch; a batch's working folder goes when it is done
+STAGE_RESETS = getattr(STORE, 'resets', 0)   # resets before staging starts (startup / prefill) are harmless; any reset after this loses staged outputs
 batches = [b[i:i + BATCH] for b in ([k for k in keys if k not in PAIRS], [k for k in keys if k in PAIRS]) for i in range(0, len(b), BATCH)]
 res, busy = [], []   # busy: the batches handed out, oldest first: (working folder, futures)
 def collect(left):   # the results of the oldest batches handed out, until left are
     while len(busy) > left:
         wb, fs = busy.pop(0); res.extend(results(fs)); shutil.rmtree(wb, ignore_errors=True)
+        if getattr(STORE, 'resets', 0) != globals().get('STAGE_RESETS', 0):
+            if px: px.shutdown(cancel_futures=True)
+            shutil.rmtree(w, ignore_errors=True)
+            if PROGRESS:
+                try: os.unlink(PROGRESS)
+                except FileNotFoundError: pass
+            sys.exit('[RED] the shader compile cache was reset during this build, dropping staged outputs; stopping before publishing an incomplete library. '
+                     'Run the build again (or set DMSH_CAS to a local drive if the build folder is on a network share)')
 try:
     with cf.ThreadPoolExecutor(1) as tx, cf.ThreadPoolExecutor(NJ) as ex:
         nxt = tx.submit(translate, batches[0]) if batches else None

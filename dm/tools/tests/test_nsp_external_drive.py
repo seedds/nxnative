@@ -79,7 +79,7 @@ class ExternalDrive(unittest.TestCase):
              mock.patch.object(nsp, 'free_gb', return_value=100.0):
             with mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs('apfs')):
                 self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
-            for slow in ('exfat', 'msdos'):
+            for slow in ('exfat', 'msdos', 'smbfs', 'nfs'):
                 with self.subTest(fs=slow), mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs(slow)):
                     self.assertEqual(nsp.scratch_environ(tmp, {'WORK': '/elsewhere'}), {'WORK': '/elsewhere'})   # the caller's WORK wins
                     env = nsp.scratch_environ(tmp, {})

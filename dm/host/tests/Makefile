@@ -343,12 +343,10 @@ $(B)/t_net: t_net.c $(NET_SRC) | $(B)
 run: $(B)/t_net_resolve
 $(B)/t_net_resolve: t_net_resolve.c ../hle_net_resolve.c ../net_socket.h ../hle_net.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_net_resolve.c
-# Online-mode TLS (DM_NETWORK=online, hle_ssl.c, hle_ssl_apple.m) against a local test server (test_ssl_transport.py); `offline` and `lan` check offline answers
+# Local TLS context setup in offline and LAN modes, plus TLS transport against a loopback server.
 run: ssl
 .PHONY: ssl
 ssl: $(B)/t_ssl
-	$(B)/t_ssl offline $(QUIET)
-	$(B)/t_ssl lan $(QUIET)
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl $(QUIET)
 $(B)/t_ssl: t_ssl.m ../hle_ssl.c ../hle_ssl_apple.m ../ssl_backend.h test_ssl_transport.py $(NET_SRC) | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function $(if $(findstring -fsanitize,$(SAN)),,-fsanitize=address,undefined) -I.. $(GINC) -o $@ t_ssl.m ../hle_net_backend.c ../hle_net_resolve.c ../hle_ssl_apple.m -framework Foundation -framework Security
@@ -630,8 +628,6 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net
 	$(B)/t_net --online
 	$(B)/t_net_resolve
-	$(B)/t_ssl offline
-	$(B)/t_ssl lan
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_ldn
 	$(B)/t_audio

@@ -1587,8 +1587,16 @@ Most service calls can be found before they crash, before the first boot or the 
 
 - **Symptom:** the game ends right after `nnMain`, with a crash in its own cleanup on an object it had not created yet (DRAGON QUEST BUILDERS 2: `CRASH sig=11 addr=0x60db0` at `main+0x2676c8`, x0 = 0, the callers `main+0x85210` and `main+0x7fabf8`). No red line.
 - **Cause:** `ssl::Context::Create` failed in the host's offline stubs. A context is a session of the console's own ssl service, so it succeeds on Horizon with no network; only a connection needs one. The game's online library treats the failure as fatal, and its startup (`main+0x84a60`) returns false.
-- **Fix:** `Context::Create` and `Context::Destroy` succeed and connect to nothing (`hle_net.c`). `Connection::Create` and the rest still fail, as they do with no network.
+- **Fix:** `Context::Create` and `Context::Destroy` use the local TLS context registry in every network mode (`hle_ssl.c`). TLS connection creation requires online mode.
 - **Found on:** [DRAGON QUEST BUILDERS 2](../../dm/games/010042000A986000/README.md) (SDK 5.4.0). 53 of 82 games surveyed import the call.
+
+### Importing TLS certificates before offline play
+
+- **Symptom:** JUMP FORCE Deluxe Edition 1.08 crashes on a null allocator at `main+0x278eab0` in `J5LobbyNetworkManager` early in boot.
+- **Cause:** The game's `LCInterface::SetConfig` returns an error if it cannot register its certificates. A probe recorded the host's offline `ImportServerPki` returning `0x2a2` at `main+0x2636120`. With server certificate import working, the same error came from `ImportClientPki` at `main+0x2635d44`. The error leaves `LCManager` unpublished, and the lobby constructor dereferences its allocator anyway.
+- **Fix:** The host parses and registers server certificates in the local context in every network mode. Offline and LAN also accept a valid PKCS#12 client identity. The identity stays in process memory and is released when removed, when the context ends or on the last `ssl::Finalize`. The online TLS transport continues to reject client identity imports.
+- **Check:** The SSL tests cover offline and LAN registration, removal and cleanup, and online TLS over loopback. The Mac game test boots with networking off.
+- **Found on:** [JUMP FORCE Deluxe Edition](../../dm/games/0100183010F12000/README.md).
 
 ### `EventFd` needs no network
 

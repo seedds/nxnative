@@ -31,6 +31,8 @@
 @property(nonatomic) uint64_t identifier;
 @property(nonatomic) unsigned version;
 @property(nonatomic) NSMutableDictionary<NSNumber *, NSArray *> *anchors;
+@property(nonatomic) id clientIdentity;
+@property(nonatomic) uint64_t clientIdentifier;
 @end
 @implementation DmTlsContext
 - (instancetype)init {
@@ -201,7 +203,6 @@ uint32_t dm_ssl_finalize(void) { @autoreleasepool {
 
 uint32_t dm_ssl_context_create(void *object, unsigned version) { @autoreleasepool {
     if (!object) return DM_SSL_BAD_POINTER;
-    if (!enabled()) return DM_SSL_FAIL;
     // Horizon SslVersion flags: Auto (1), TlsV10 (8), TlsV11 (16), TlsV12 (32), TlsV13 (64) in the low 16 bits; bits 16..31 carry the SDK API version tag
     // (major in 24..31 on SDK 11+, e.g. 0x02000001..0x05000001, plus minor in 16..23 on SDK 20.5+, e.g. 0x05010001). Reject unknown protocol bits and TLS 1.3-only (SecureTransport caps at TLS 1.2).
     unsigned flags = version & 0xffffu;
@@ -293,10 +294,52 @@ uint32_t dm_ssl_remove_pki(void *object, uint64_t identifier) { @autoreleasepool
     DmTlsContext *c = get_context(object);
     if (!c) return DM_SSL_FAIL;
     dm_host_mutex_lock(&c->lock);
-    BOOL found = c.anchors[@(identifier)] != nil;
-    [c.anchors removeObjectForKey:@(identifier)];
+    BOOL found;
+    if (c.clientIdentity && c.clientIdentifier == identifier) {
+        c.clientIdentity = nil;
+        c.clientIdentifier = 0;
+        found = YES;
+    } else {
+        found = c.anchors[@(identifier)] != nil;
+        [c.anchors removeObjectForKey:@(identifier)];
+    }
     pthread_mutex_unlock(&c->lock);
     return found ? 0 : DM_SSL_FAIL;
+} }
+
+uint32_t dm_ssl_import_client(void *object, uint64_t *out, const void *bytes, unsigned size, const char *password, unsigned password_size) { @autoreleasepool {
+    if (out) *out = 0;
+    if (!object || !bytes || (!password && password_size)) return DM_SSL_BAD_POINTER;
+    // Only offline context setup uses this identity. Client authentication is unsupported by the online transport.
+    if (enabled() || !size || size > 4 * 1024 * 1024 || password_size > 4096) return DM_SSL_FAIL;
+    DmTlsContext *c = get_context(object);
+    if (!c) return DM_SSL_FAIL;
+    NSString *passphrase = password_size ? [[NSString alloc] initWithBytes:password length:password_size encoding:NSASCIIStringEncoding] : @"";
+    if (!passphrase) return DM_SSL_FAIL;
+    NSData *data = [NSData dataWithBytes:bytes length:size];
+    NSDictionary *options = @{(__bridge NSString *)kSecImportExportPassphrase: passphrase,
+                              (__bridge NSString *)kSecImportToMemoryOnly: @YES};
+    CFArrayRef imported = NULL;
+    OSStatus status = SecPKCS12Import((__bridge CFDataRef)data, (__bridge CFDictionaryRef)options, &imported);
+    NSArray<NSDictionary *> *items = CFBridgingRelease(imported);
+    id identity = nil;
+    if (!status) {
+        for (NSDictionary *item in items) {
+            identity = item[(__bridge NSString *)kSecImportItemIdentity];
+            if (identity) break;
+        }
+    }
+    if (!identity) return DM_SSL_FAIL;
+    dm_host_mutex_lock(&registry);
+    uint64_t identifier = ++nextIdentifier;
+    pthread_mutex_unlock(&registry);
+    dm_host_mutex_lock(&c->lock);
+    if (c.clientIdentity) { pthread_mutex_unlock(&c->lock); return DM_SSL_FAIL; }
+    c.clientIdentity = identity;
+    c.clientIdentifier = identifier;
+    pthread_mutex_unlock(&c->lock);
+    if (out) *out = identifier;
+    return 0;
 } }
 
 uint32_t dm_ssl_connection_create(void *object, void *context) { @autoreleasepool {

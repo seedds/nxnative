@@ -94,6 +94,8 @@ run: $(B)/t_mii $(B)/t_net_eventfd $(B)/t_language $(B)/t_motion $(B)/t_heap_siz
 	$(B)/t_pad_gip
 	$(B)/t_pad_xusb
 	$(B)/t_pad_steam
+	$(B)/t_pad_triton
+	$(B)/t_pad_triton_mac
 	$(B)/t_pad_hid_mac
 	$(B)/t_kbd_hid_mac
 	$(B)/t_pad_gip_mac
@@ -663,9 +665,13 @@ $(B)/t_pad_xusb: t_pad_xusb.c ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_xusb.c
 $(B)/t_pad_gip_mac: t_pad_gip_mac.m ../pad_gip_mac.h ../pad_gip.h ../pad_xusb.h ../pad_hid.h ../stick_deadzone.h ../pad_slots.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_gip_mac.m -framework Foundation -framework IOKit -framework IOUSBHost
-run: $(B)/t_pad_steam
+run: $(B)/t_pad_steam $(B)/t_pad_triton $(B)/t_pad_triton_mac
 $(B)/t_pad_steam: t_pad_steam.c ../pad_steam.h ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_steam.c
+$(B)/t_pad_triton: t_pad_triton.c ../pad_triton.h ../stick_deadzone.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_triton.c
+$(B)/t_pad_triton_mac: t_pad_triton_mac.m ../pad_triton_mac.h ../pad_triton.h ../stick_deadzone.h ../hle_haptics.h ../dm_input.h | $(B)
+	$(CLANG) -O1 -g -fobjc-arc -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_triton_mac.m -framework Foundation -framework GameController -framework IOKit
 run: $(B)/t_pad_pro $(B)/t_stick_deadzone
 $(B)/t_pad_pro: t_pad_pro.c ../pad_pro.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_pro.c

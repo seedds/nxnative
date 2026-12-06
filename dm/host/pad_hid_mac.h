@@ -66,6 +66,10 @@ static IOHIDManagerRef g_hidpad_manager;
 static hid_pad *g_hidpads, *g_hidpads_waiting;   // waiting: GameController says it lists the device (gc_hint); read as HID if it has not after HIDPAD_GC_WAIT
 static hid_pad *g_hidpads_gc;                    // GameController reads them: kept, unread, to count identical pads
 static hid_pad *g_hidpads_steam_idle;            // Steam Controller wireless receiver interfaces with no controller connected yet
+// pad_triton_mac.h, when it runs: whether it reads the Steam Controller (2026) this HID device belongs to. Its devices wait HIDPAD_TRITON_WAIT before they are
+// considered here, so that one it opens exclusively is never opened here first; one it does not read (Input Monitoring refused, Steam holding it) is then read as before
+static int (*g_hidpad_triton)(IOHIDDeviceRef);
+#define HIDPAD_TRITON_WAIT 1.0
 #define HIDPAD_GC_WAIT 2.0
 #define HIDPAD_TWIN_WAIT 3.0
 static int g_hidpad_log, g_hidpad_motion = 1, g_twins_off, g_twins_due, g_twins_waiting;
@@ -516,6 +520,20 @@ static int hidpad_known(const hid_pad *list, IOHIDDeviceRef hid, uint64_t entry)
 static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRef hid) {
     (void)ctx; (void)sender;
     if (result != kIOReturnSuccess || IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDGCSyntheticDeviceKey)) == kCFBooleanTrue) return;
+    if (g_hidpad_triton) {
+        int vid = [(__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVendorIDKey)) intValue], pid = [(__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDProductIDKey)) intValue];
+        if (vid == 0x28DE && pid >= 0x1302 && pid <= 0x1305) {
+            if (!ctx) {   // once more after the wait, while the device is still there
+                CFRetain(hid);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HIDPAD_TRITON_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (IORegistryEntryInPlane(IOHIDDeviceGetService(hid), kIOServicePlane)) hidpad_found((void *)1, kIOReturnSuccess, NULL, hid);
+                    CFRelease(hid);
+                });
+                return;
+            }
+            if (g_hidpad_triton(hid)) return;
+        }
+    }
     uint64_t entry = hidpad_entry(hid);
     if (hidpad_known(g_hidpads, hid, entry) || hidpad_known(g_hidpads_waiting, hid, entry) || hidpad_known(g_hidpads_gc, hid, entry) || hidpad_known(g_hidpads_steam_idle, hid, entry)) return;
     hid_pad *d = calloc(1, sizeof *d); if (!d) { LOG("[RED] HID gamepad: cannot allocate device state"); return; }

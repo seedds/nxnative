@@ -5,6 +5,7 @@ DM_ALIAS_SIZE	diagnostic	`=<bytes>` gives the guest an alias region of that size
 DM_ALIAS_WINDOWS	diagnostic	`=<MB>` logs every 30 s how much of each window of that size in the alias region is mapped (windows aligned to their size in absolute addresses)
 DM_ALLOW_OTHER_METAL	switch	`1` lets `own_compilers.py` build the shader libraries with a Metal compiler other than the one in `dmsh_chain.lock` (it stops otherwise, GitHub issue #242); the NSP script sets it for `--allow-other-metal`
 DM_AMIIBO	path	An amiibo dump (a raw `.bin`) placed on the virtual NFC reader from the start: the game's first tag detection finds it (the Mac window's Amiibo menu and `DM_CTL` scan one while the game runs)
+DM_AMIIBO_DIR	path	The amiibo collection the Mac game window's Amiibo menu lists, one item per dump named by its file (default `<Application Support>/nxnative/amiibo`; `amiibo_dir.h`)
 DM_AOC_DIR	path	Folder of add-on content: one numbered subfolder per DLC index holding that DLC's RomFS, reported by `aoc` and mounted read-only; the app, the Mac launcher and the NSP script set it when the build has DLC
 DM_AOC_OVERLAY_<n>	path	`=<dir>[:<dir>…]`: mod folders for add-on content index `<n>`, searched in order before `DM_AOC_DIR/<n>` as `DM_ROMFS_OVERLAY` is before `DM_ROMFS`; with either set, ARH1 indexes and archives (`.arh` / `.ard`) pack matching mod files as members (`hle_fs.c`, Mod folders for add-on content / Archive members of mod folders)
 DM_AOC_OWNED	switch	`0` reports no add-on content even when `DM_AOC_DIR` has some, for runs without the DLC

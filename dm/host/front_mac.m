@@ -48,6 +48,7 @@ static void merge_rumble_to(void (*sink)(const dm_haptic_state *));
 #include "user_select_mac.h"
 #include "err_dialog_mac.h"
 #include <errno.h>
+#include "amiibo_dir.h"
 #include <signal.h>
 #include <stdatomic.h>
 #include <math.h>
@@ -1422,32 +1423,55 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
     [g_cheats_panel show];
 }
 @end
-// The Amiibo menu (hle_sdk16.c), rebuilt on every open
+// The Amiibo menu (hle_sdk16.c), rebuilt on every open: the amiibo collection's dumps by name (amiibo_dir.h), one click each puts it on the reader; Scan Amiibo… takes
+// any file (the panel opens in the collection's folder), Open Amiibo Folder shows the folder (made on first use)
 @interface DmAmiiboMenuDelegate : NSObject <NSMenuDelegate>
 @end
 @implementation DmAmiiboMenuDelegate
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    char name[128]; int have = dm_amiibo_name(name, sizeof name);
+    char dir[1024]; static char names[64][AMIIBO_DIR_MAX];
+    int total = 0, n = amiibo_dir_path(dir, sizeof dir) ? amiibo_dir_list(dir, names, 64, &total) : 0;
+    for (int i = 0; i < n; i++) {
+        NSString *file = @(names[i]), *title = file.stringByDeletingPathExtension;
+        NSMenuItem *it = [menu addItemWithTitle:title action:@selector(scanListed:) keyEquivalent:@""];
+        it.target = self; it.representedObject = [@(dir) stringByAppendingPathComponent:file];
+        it.state = have && [title isEqualToString:@(name)] ? NSControlStateValueOn : NSControlStateValueOff;
+    }
+    if (total > n) { NSMenuItem *more = [menu addItemWithTitle:[NSString stringWithFormat:@"%d more in the folder: Scan Amiibo… lists them all", total - n] action:nil keyEquivalent:@""]; more.enabled = NO; }
+    if (n) [menu addItem:NSMenuItem.separatorItem];
     NSMenuItem *scan = [menu addItemWithTitle:@"Scan Amiibo…" action:@selector(scanAmiibo:) keyEquivalent:@"a"];
     scan.target = self; scan.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;
-    char name[128]; int have = dm_amiibo_name(name, sizeof name);
     NSMenuItem *rm = [menu addItemWithTitle:have ? [NSString stringWithFormat:@"Remove %@", @(name)] : @"No amiibo on the reader" action:have ? @selector(removeAmiibo:) : nil keyEquivalent:@""];
     rm.target = self; rm.enabled = have != 0;
+    if (dir[0]) { NSMenuItem *open = [menu addItemWithTitle:@"Open Amiibo Folder" action:@selector(openFolder:) keyEquivalent:@""]; open.target = self; }
 }
+static void amiibo_scan_path(NSString *path) {
+    int rc = dm_amiibo_scan(path.fileSystemRepresentation);
+    if (rc > 0) return;
+    NSAlert *a = [NSAlert new];
+    a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
+    a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
+                               : @"The file is not a raw amiibo image (a .bin of 520 to 4096 bytes).";
+    [a runModal];
+}
+- (void)scanListed:(NSMenuItem *)it { if ([it.representedObject isKindOfClass:NSString.class]) amiibo_scan_path(it.representedObject); }
 - (void)scanAmiibo:(NSMenuItem *)it {
     (void)it; NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.message = @"Choose an amiibo dump (.bin)"; panel.allowsMultipleSelection = NO; panel.canChooseDirectories = NO;
+    char dir[1024]; BOOL isdir = NO;
+    if (amiibo_dir_path(dir, sizeof dir) && [NSFileManager.defaultManager fileExistsAtPath:@(dir) isDirectory:&isdir] && isdir) panel.directoryURL = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
     [panel beginWithCompletionHandler:^(NSModalResponse r) {
         if (r != NSModalResponseOK || !panel.URL) return;
-        int rc = dm_amiibo_scan(panel.URL.fileSystemRepresentation);
-        if (rc <= 0) {
-            NSAlert *a = [NSAlert new];
-            a.messageText = rc < 0 ? @"Amiibo already on the reader" : @"Not an amiibo dump";
-            a.informativeText = rc < 0 ? @"Remove the current amiibo or wait for the game to finish reading it before scanning another."
-                                       : @"The file is not a raw amiibo image (a .bin of 520 to 572 bytes).";
-            [a runModal];
-        }
+        amiibo_scan_path(panel.URL.path);
     }];
+}
+- (void)openFolder:(NSMenuItem *)it {
+    (void)it; char dir[1024]; if (!amiibo_dir_path(dir, sizeof dir)) return;
+    NSURL *u = [NSURL fileURLWithPath:@(dir) isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:u withIntermediateDirectories:YES attributes:nil error:nil];
+    [NSWorkspace.sharedWorkspace openURL:u];
 }
 - (void)removeAmiibo:(NSMenuItem *)it { (void)it; dm_amiibo_remove(); }
 @end

@@ -11801,7 +11801,13 @@ static void *tex_by_id_ref(int tid) {
     if ((r.has_v && (r.v.set_format || r.v.set_levels || r.v.set_layers || r.v.set_target)) || need_sw || stv) {
         if (!r.has_v) memset(&r.v, 0, sizeof r.v);
         uint32_t pf = view_pf ? view_pf : (uint32_t)base.pixelFormat;
-        if (stv) pf = MTLPixelFormatX32_Stencil8;
+        if (stv) {
+            pf = MTLPixelFormatX32_Stencil8;
+            // NVN's stencil mode exposes stencil on each component. Metal's view exposes it on red;
+            // map every component selector to red while preserving explicit zero and one.
+            for (int c = 0; c < 4; c++) if (sw[c] >= MTLTextureSwizzleRed) sw[c] = MTLTextureSwizzleRed;
+            need_sw = 1;
+        }
         if (r.v.set_format && nvn_fmt_bc(rp->t.d.format) && !nvn_fmt_bc(r.v.format)) {   // the raw blocks of a BC texture through an uncompressed view (see rt_view_fmt): Metal has no such view
             RED_ONCE(86, "Metal cannot create the raw-block view of a compressed texture (NVN format %#x → view %#x): treated as an empty slot", rp->t.d.format, r.v.format);
             return NULL;

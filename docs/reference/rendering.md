@@ -1417,6 +1417,13 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Fix:** the builder's mode now goes to the texture (`tex_t.stencil`), whose sampling view is the `X32_Stencil8` one a stencil-mode texture view already got.
 - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (the character occlusion mask, `edbfc7a088be545e`).
 
+### Stencil-mode reads expose stencil on each channel
+
+- **Symptom:** characters miss their fill lights even though nearby scenery is lit. Unreal's lighting-channel mask contains the default channel everywhere.
+- **Cause:** NVN stencil mode exposes the selected stencil plane on every texture component. An identity Metal `X32_Stencil8` view returns the value in red and zero in green. JUMP FORCE's mask shader reads green, so its lighting pass omitted the fill lights assigned to the character's channel.
+- **Fix:** `tex_by_id` maps component selectors to the stencil view's red channel and preserves explicit zero and one selectors. This covers stencil mode from the view and from the texture builder. `t_stencil_view` reads both depth-stencil formats and an explicit swizzle under Metal validation.
+- **Found on:** [JUMP FORCE Deluxe Edition](../../dm/games/0100183010F12000/README.md#character-lighting), in Umbras Base. The stencil-to-channel shader (`8a8618d967dd02ce`) converts the avatar's stencil reference `0x20` to mask `3`.
+
 ### The provoking vertex is the first
 
 - **Symptom:** `[RED] NVN unimplemented function called: nvnCommandBufferSetProvokingVertexMode`, once.

@@ -22,6 +22,9 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x2800000
 
+# Use the shared Unreal limiter with the game's registered t.MaxFPS.
+fps_target	60
+
 # The game selects near-zero NVN depth. Prebuild its pipelines with the same vertex entry point.
 depth_mode	zero
 shader_groups	ShaderArchive-Global-=global ShaderArchive-=game

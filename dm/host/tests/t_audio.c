@@ -338,9 +338,41 @@ static int test_notify_worker_lifecycle(void) {
     puts("AudioOut notify worker lifecycle: eventful, polling, renderer and open-failure unwind verified");
     return 0;
 }
+// When a stall drains multiple buffers into rel[], auto-clear WaitSystemEvent coalesces their signals into one wake.
+// A guest audio loop that claims one buffer per WaitSystemEvent (UE4 Switch AudioOut) would otherwise leave the remaining
+// released buffer unclaimed forever and stay stuck at one block in flight, underrunning every cycle.
+static int test_resignal_remaining_released(void) {
+    uint32_t out[16] = {0}; char ev[64] = {0}; uint8_t prm[16];
+    h_au_InitParam(prm);
+    if (h_au_Open(out, ev, NULL, prm)) return 1;
+    aout *a = ao(out);
+    atomic_store(&a->state, STATE_STARTED);
+    int16_t pcm[2][64 * 2] = {0}, played[128 * 2];
+    aout_buf b[2] = {0};
+    for (int i = 0; i < 2; i++) {
+        set_buf(&b[i], pcm[i], sizeof pcm[i], sizeof pcm[i]);
+        if (!h_au_Append(out, &b[i])) { h_au_Close(out); return 1; }
+    }
+    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    pull(a, (uint8_t *)played, sizeof played);
+    uint64_t t0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig1 == sig0) { puts("FAIL resignal: initial release signal missing"); h_au_Close(out); return 1; }
+    // Reclaim only the first buffer while the second is still in rel[]: the event must be re-signaled.
+    if (h_au_Released(out) != &b[0]) { puts("FAIL resignal: first buffer mismatch"); h_au_Close(out); return 1; }
+    t0 = now_ns();
+    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig1 && now_ns() - t0 < 2000000000ull) usleep(1000);
+    int sig2 = atomic_load_explicit(&g_sig, memory_order_acquire);
+    if (sig2 == sig1) { puts("FAIL resignal: remaining released buffer did not re-signal event"); h_au_Close(out); return 1; }
+    if (h_au_Released(out) != &b[1] || h_au_Released(out) != NULL) { puts("FAIL resignal: second buffer or tail mismatch"); h_au_Close(out); return 1; }
+    h_au_Close(out);
+    puts("AudioOut release event: remaining released buffer re-signals auto-clear event");
+    return 0;
+}
 int main(void) {
     if (test_dump_per_output()) return 1;
-    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle()) return 1;
+    if (test_buffer_layout() || test_surround_output() || test_output_lifetime() || test_rate_refused() || test_inflight_limit() || test_notify_worker_lifecycle() || test_resignal_remaining_released()) return 1;
     char out[64], ev[64]; uint8_t prm[16]; aout_buf b[3]; static int16_t pcm[3][4800 * 2];
     h_au_InitParam(prm);
     if (h_au_Open(out, ev, NULL, prm)) return 1;

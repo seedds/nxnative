@@ -2194,6 +2194,20 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+// What covers the window, for the log: a locked console or a sleeping display covers every window, and a host another process started cannot tell those from another app in front.
+// A locked console reports no active display either, so it is asked about first.
+static const char *window_hidden_because(void) {
+    CFDictionaryRef s = CGSessionCopyCurrentDictionary();
+    int locked = s && CFDictionaryGetValue(s, CFSTR("CGSSessionScreenIsLocked")) != NULL;
+    if (s) CFRelease(s);
+    if (locked) return "the screen is locked";
+    CGDirectDisplayID ids[4]; uint32_t n = 0;
+    if (CGGetActiveDisplayList(4, ids, &n) != kCGErrorSuccess) n = 0;
+    if (n == 0) return "no display is awake";
+    for (uint32_t j = 0; j < n; j++) if (CGDisplayIsAsleep(ids[j])) return "the display is asleep";
+    return "another window covers it";
+}
+
 void front_run(void (*guest)(void)) {
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
@@ -2302,7 +2316,7 @@ void front_run(void (*guest)(void)) {
         // host's clock until the window is visible again (nvn_mtl.m link_sync). The state is read once more a second after opening: a window that opens behind another and stays
         // there may send no change (a second, not at once, to leave the window server time to place it)
         void (^occl)(void) = ^{ static int vis = -1; int v = (win.occlusionState & NSWindowOcclusionStateVisible) != 0; if (v == vis) return; vis = v; g_window_covered = !v;
-            if (v) { dm_fstep_settle(); LOG("front end: window visible"); } else LOG("front end: window covered (its display link fires about once a second: presents follow the host's clock until it is visible)"); };
+            if (v) { dm_fstep_settle(); LOG("front end: window visible"); } else LOG("front end: window covered (%s, its display link fires about once a second: presents follow the host's clock until it is visible)", window_hidden_because()); };
         [[NSNotificationCenter defaultCenter] addObserverForName:NSWindowDidChangeOcclusionStateNotification object:win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; occl(); }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), dispatch_get_main_queue(), occl);
         // Main menu: AppKit runs ⌘ shortcuts only through menu items, so ⌘Q quits and ⌃⌘F toggles fullscreen from here (AppKit shows the item as Globe-F and keeps ⌃⌘F as a hidden twin)

@@ -50,6 +50,7 @@ Community projects build on nxnative with tools to turn your games into apps for
 - [nxnative Easy](https://github.com/nalancer08/nxnative-easy) — Mac game library with guided builds, iPhone and iPad installation and signature renewal, and iCloud save sync.
 - [LumaNX](https://github.com/Xc1Ym/LumaNX) — Mac game builder with IPA export.
 - [GameCase](https://github.com/Tiaoge-tou/GameCase) — iOS game library based on LiveContainer.
+- [Cartouche](https://github.com/cartouche-app/Cartouche) — iPhone and iPad game library with installs from your own storage, signature renewal and save sync, and a Mac app that builds and plays the games.
 
 ## Requirements
 

@@ -249,17 +249,17 @@ int main(void) { @autoreleasepool {
     srand(12345);
     int nfmt = 0, nvd = 0, ncpu = 0;
     for (int f = 1; f < 256; f++) {
-        int ib, is, i2f = vconv_i2f(f, &ib, &is) != 0;
+        int ib, is, s10, f10, i2f = vconv_i2f(f, &ib, &is) != 0, p10 = vconv_10a2(f, &s10, &f10) != 0, is_cpu = i2f || p10;
         MTLVertexFormat mf = vfmt(f);
         if (mf == MTLVertexFormatInvalid) continue;   // a format the host does not know: no fetch either way
         nfmt++;
         int es = elem_size(f), ic = int_class(mf);
         EXPECT("vattr_bytes (the bound-range check's element size) matches Metal's element", es, vattr_bytes(f));
-        int k8 = !i2f && (mf == MTLVertexFormatUCharNormalized || mf == MTLVertexFormatCharNormalized || mf == MTLVertexFormatUChar || mf == MTLVertexFormatChar || mf == MTLVertexFormatUChar2Normalized ||
+        int k8 = !is_cpu && (mf == MTLVertexFormatUCharNormalized || mf == MTLVertexFormatCharNormalized || mf == MTLVertexFormatUChar || mf == MTLVertexFormatChar || mf == MTLVertexFormatUChar2Normalized ||
                  mf == MTLVertexFormatChar2Normalized || mf == MTLVertexFormatUChar2 || mf == MTLVertexFormatChar2 || mf == MTLVertexFormatUChar3Normalized || mf == MTLVertexFormatChar3Normalized ||
                  mf == MTLVertexFormatUChar3 || mf == MTLVertexFormatChar3 || mf == MTLVertexFormatUChar4Normalized || mf == MTLVertexFormatChar4Normalized || mf == MTLVertexFormatUChar4 ||
                  mf == MTLVertexFormatChar4 || mf == MTLVertexFormatUChar4Normalized_BGRA);
-        for (int pass = 0; pass < (k8 || i2f ? 3 : 1); pass++) {   // i2f: normal, unaligned CPU copy, constant element; other 8-bit formats: aligned, offset 2, stride 1
+        for (int pass = 0; pass < (k8 || is_cpu ? 3 : 1); pass++) {   // i2f / 10a2: normal, unaligned CPU copy, constant element; other 8-bit formats: aligned, offset 2, stride 1
             int stride = ((es + 3) & ~3) + 4, off = 4;
             if (k8 && pass == 1) off = 2;
             if (k8 && pass == 2) { if (es != 1) continue; stride = 1; off = 0; }
@@ -281,13 +281,13 @@ int main(void) { @autoreleasepool {
                 if ((mf == MTLVertexFormatFloat || mf == MTLVertexFormatFloat2 || mf == MTLVertexFormatFloat3 || mf == MTLVertexFormatFloat4) && v < 8) {
                     static const uint32_t F[8] = { 0x7fc12345, 0x7f800001, 0x00000001, 0x80000000, 0x7f800000, 0xff800000, 0x807fffff, 0x3f800000 };
                     for (int c = 0; c < es / 4; c++) memcpy(e + 4 * c, &F[(v + c) & 7], 4); }
-                if ((mf == MTLVertexFormatInt1010102Normalized || mf == MTLVertexFormatUInt1010102Normalized) && v < 4) {
+                if ((mf == MTLVertexFormatInt1010102Normalized || mf == MTLVertexFormatUInt1010102Normalized || p10) && v < 4) {
                     uint32_t w = v == 0 ? 0x80000000u | 0x200u | (0x200u << 10) | (0x200u << 20) : v == 1 ? 0x40000000u | 0x1ffu : v == 2 ? 0xc0000000u : 0x3fffffffu; memcpy(e, &w, 4); }
             }
-            dm_vlayout_c L; memset(&L, 0, sizeof L); L.s[0].base = vb.gpuAddress; L.s[0].stride = i2f && pass == 2 ? 0 : (uint32_t)stride; L.attr[0] = (uint32_t)f | (uint32_t)off << 8; memcpy(lay.contents, &L, sizeof L);
+            dm_vlayout_c L; memset(&L, 0, sizeof L); L.s[0].base = vb.gpuAddress; L.s[0].stride = is_cpu && pass == 2 ? 0 : (uint32_t)stride; L.attr[0] = (uint32_t)f | (uint32_t)off << 8; memcpy(lay.contents, &L, sizeof L);
             uint32_t got[NV][4], want[NV][4];
             memset(out.contents, 0xcd, NV * 16); run(pull, vb, -1, lay, out, 0, NV, 1, 0); memcpy(got, out.contents, sizeof got);
-            if (i2f) {   // retain the CPU fallback comparison, including 32-bit formats that cannot use native numeric stage-in
+            if (is_cpu) {   // retain the CPU fallback comparison, including 32-bit formats that cannot use native numeric stage-in
                 // Keep GPU components aligned; only the CPU copy is deliberately unaligned, including its per-element stride.
                 uint8_t unaligned[NV * 19 + 3]; const uint8_t *cpu = p + off; uint32_t step = L.s[0].stride;
                 if (pass == 1) {
@@ -301,13 +301,13 @@ int main(void) { @autoreleasepool {
                 memset(out.contents, 0xcd, NV * 16); run(rp(ic == 1 ? @"vd_u" : ic == 2 ? @"vd_i" : @"vd_f", vd), vb, 20, nil, out, 0, NV, 1, 0); memcpy(want, out.contents, sizeof want); nvd++;
             }
             int bad = 0, ex = 0;
-            for (int v = 0; v < NV; v++) for (int c = 0; c < 4; c++) if (got[v][c] != want[v][c]) { bad++; if (ex++ < 3) fprintf(stderr, "  format %#x stride %d offset %d vertex %d component %d: pulled %08x, %s %08x\n", f, stride, off, v, c, got[v][c], i2f ? "CPU conversion" : "Metal fetch", want[v][c]); }
+            for (int v = 0; v < NV; v++) for (int c = 0; c < 4; c++) if (got[v][c] != want[v][c]) { bad++; if (ex++ < 3) fprintf(stderr, "  format %#x stride %d offset %d vertex %d component %d: pulled %08x, %s %08x\n", f, stride, off, v, c, got[v][c], is_cpu ? "CPU conversion" : "Metal fetch", want[v][c]); }
             char name[96]; snprintf(name, sizeof name, "format %#x (stride %u, offset %d, pass %d): words differing", f, L.s[0].stride, off, pass);
             EXPECT(name, 0, bad);
         }
     }
     printf("%d formats: %d comparisons with Metal's fetch, %d with the host's CPU conversion\n", nfmt, nvd, ncpu);
-    EXPECT("formats vfmt knows (0x01-0x30, 10:10:10:2 both, R11G11B10F, BGRA8, 24 integer-as-float)", 76, nfmt);
+    EXPECT("formats vfmt knows (0x01-0x30, 10:10:10:2 all six, R11G11B10F, BGRA8, 24 integer-as-float)", 80, nfmt);
     // stride 0 (Metal: constant step) and a divisor with a base instance (Metal: per-instance step rate): the element each instance reads
     id<MTLBuffer> vb = [g_dev newBufferWithLength:64 * 16 options:MTLResourceStorageModeShared];
     float *fp = vb.contents; for (int i = 0; i < 64 * 4; i++) fp[i] = (float)i;

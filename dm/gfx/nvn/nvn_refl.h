@@ -30,7 +30,7 @@ enum { NVN_CT_FLOAT = 0, NVN_CT_UINT, NVN_CT_INT };                             
 // use one-based byte indices with zero reserved. Use their full range for reflected bindings:
 // SnowRunner's pixel shaders reach 164 with uniform-sourced textures and border sampler twins.
 #define NVN_REFL_MAXB UINT8_MAX
-#define NVN_REFL_MAXARG 768   // argument buffer entries of one shader (an array binding takes n of them; a c2 handle array 301, with its samplers 602)
+#define NVN_REFL_MAXARG 2048  // argument buffer entries of one shader (an array binding takes n of them; a c2 handle array 301, with its samplers 602; MLB The Show 24 binds two pairs up to 1222)
 #define NVN_REFL_MAXV 32
 
 typedef struct {

@@ -65,7 +65,12 @@ public final class AppState {
 
     // Builder State
     public var buildConfig = BuildJobConfig()
-    private var configToRemember: BuildJobConfig?
+    /// The builds waiting behind the running one, the running one, and those finished this session (newest first).
+    public private(set) var buildQueue = BuildQueue()
+    public private(set) var currentBuild: QueuedBuild?
+    public private(set) var finishedBuilds: [FinishedBuild] = []
+    /// True while a finished build's post-build folder delete is running before the next queued build starts.
+    public private(set) var isCleaningAfterBuild = false
     private let buildHistory = BuildHistory()
     public var isBuilding = false
     public var buildStageIndex = 0
@@ -273,27 +278,86 @@ public final class AppState {
 
     // MARK: - Building Games
 
-    /// Builds with the builder's settings, or with `config` (a Rebuild) without touching the builder's form.
-    /// `remember` is what is saved for the game's Rebuild button when the build succeeds (default: the config built).
-    public func startBuild(using config: BuildJobConfig? = nil, remember: BuildJobConfig? = nil) {
-        guard !isBuilding else { return }
+    /// True while a build is running or cleaning up its build folder before the next queued build starts.
+    public var isBuildBusy: Bool {
+        isBuilding || currentBuild != nil || isCleaningAfterBuild
+    }
+
+    /// The builder's Build, and its Add to Queue while a build runs: the builder's settings as they are now, so editing
+    /// the form afterwards does not change a build already waiting.
+    public func startBuild() {
+        enqueue(.fromBuilder(buildConfig))
+    }
+
+    /// Starts `job` when nothing is building, else queues it behind the others. False when the same work is already
+    /// running or waiting (the same app rebuilt, the same input built to the same place).
+    @discardableResult
+    public func enqueue(_ job: QueuedBuild) -> Bool {
+        if isBuildBusy {
+            return buildQueue.enqueue(job, running: currentBuild)
+        }
+        start(job)
+        return true
+    }
+
+    public func removeQueued(_ id: UUID) { buildQueue.remove(id: id) }
+    public func clearQueue() { buildQueue.clear() }
+    public func clearFinishedBuilds() { finishedBuilds.removeAll() }
+
+    /// Whether `game` is the app currently rebuilding.
+    public func isRebuilding(_ game: GameBundle) -> Bool {
+        currentBuild?.appPath == game.appURL.path
+    }
+
+    /// Whether a Rebuild of `game` is waiting in the queue.
+    public func isRebuildQueued(_ game: GameBundle) -> Bool {
+        buildQueue.hasRebuild(of: game.appURL.path)
+    }
+
+    /// Whether the builder form's current settings match a build already running or waiting.
+    public var isBuilderConfigQueued: Bool {
+        guard isBuildBusy else { return false }
+        return buildQueue.containsSameWork(as: .fromBuilder(buildConfig), running: currentBuild)
+    }
+
+    private func startNextBuild() {
+        guard !isBuildBusy, let next = buildQueue.popNext() else { return }
+        start(next)
+    }
+
+    /// Records how `job` ended without running it, and goes on with the queue.
+    private func skip(_ job: QueuedBuild, _ reason: String) {
+        finishedBuilds.insert(FinishedBuild(title: job.title, succeeded: false, summary: reason), at: 0)
+        currentBuild = nil
+        startNextBuild()
+    }
+
+    private func start(_ job: QueuedBuild) {
+        guard !isBuildBusy else { return }
+        currentBuild = job
         guard let repoURL = repoRootURL else {
             buildExitStatus = .failed(code: 1, lastError: "Select a valid nxnative repository folder in Settings first.")
+            skip(job, "Select a valid nxnative repository folder in Settings first.")
+            return
+        }
+        // a Rebuild replaces its app: never while that game runs
+        if let appPath = job.appPath, games.contains(where: { $0.appURL.path == appPath && runningGameIDs.contains($0.id) }) {
+            skip(job, "Skipped: the game was running.")
             return
         }
 
-        let config = config ?? buildConfig
+        let config = job.config
         let errors = config.validationErrors(repoRoot: repoURL, pythonExecutable: pythonPath)
         if !errors.isEmpty {
             buildExitStatus = .invalidArguments(code: 2)
             buildLogs = errors.map { BuildLogLine(timestamp: Date(), text: $0, isError: true, isStderr: true) }
+            skip(job, errors.joined(separator: " "))
             return
         }
 
         if !config.keysPath.isEmpty && defaultKeysPath.isEmpty {
             defaultKeysPath = config.keysPath
         }
-        configToRemember = remember ?? config
 
         isBuilding = true
         buildStageIndex = 0
@@ -313,25 +377,30 @@ public final class AppState {
         buildLogs = []
         buildExitStatus = nil
 
+        let jobID = job.id
         let callbacks = BuildRunner.Callbacks(
             onEvent: { [weak self] event in
                 Task { @MainActor in
-                    self?.handleBuildEvent(event)
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.handleBuildEvent(event)
                 }
             },
             onStderrLine: { [weak self] line in
                 Task { @MainActor in
-                    self?.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
                 }
             },
             onRawStdoutLine: { [weak self] line in
                 Task { @MainActor in
-                    self?.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
                 }
             },
             onComplete: { [weak self] status in
                 Task { @MainActor in
-                    self?.handleBuildCompletion(status)
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.handleBuildCompletion(status)
                 }
             }
         )
@@ -347,17 +416,19 @@ public final class AppState {
             isBuilding = false
             buildExitStatus = .failed(code: 1, lastError: error.localizedDescription)
             appendBuildLog(error.localizedDescription, isError: true, isStderr: true)
+            skip(job, error.localizedDescription)
         }
     }
 
-    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place. False when there are none
-    /// (the game was built from Terminal, or before this GUI saved them): it then has to be built once from the builder.
+    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place: now, or after the builds
+    /// already queued. False when there are none (the game was built from Terminal, or before this GUI saved them): it then
+    /// has to be built once from the builder.
     @discardableResult
     public func rebuild(_ game: GameBundle) -> Bool {
-        guard !isBuilding, !runningGameIDs.contains(game.id),
+        guard !runningGameIDs.contains(game.id),
               let saved = buildHistory.load(titleID: game.titleID),
               let config = buildHistory.rebuildConfig(titleID: game.titleID, appURL: game.appURL) else { return false }
-        startBuild(using: config, remember: saved)
+        enqueue(QueuedBuild(title: game.name, config: config, remember: saved, appPath: game.appURL.path))
         return true
     }
 
@@ -373,9 +444,9 @@ public final class AppState {
     /// What the last Clean Build Folder did, for an alert.
     public var cleanMessage: String?
 
-    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use).
-    public func cleanBuildFolder(titleID: String, name: String) {
-        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { return }
+    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use), then runs `then`.
+    public func cleanBuildFolder(titleID: String, name: String, then: (@MainActor @Sendable () -> Void)? = nil) {
+        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { then?(); return }
         let tid = titleID.uppercased()
         Task.detached(priority: .utility) { [weak self] in
             let message: String
@@ -392,10 +463,12 @@ public final class AppState {
                 if deleted { self?.cleanableBuildFolders.removeValue(forKey: tid) }
                 self?.refreshCleanableBuildFolders()
                 self?.cleanMessage = message
+                then?()
             }
         }
     }
 
+    /// Stops the running build; the queue goes on with the next.
     public func cancelBuild() {
         guard isBuilding else { return }
         appendBuildLog("Cancelling build (sending SIGTERM)…", isError: false, isStderr: false)
@@ -461,26 +534,47 @@ public final class AppState {
     private func handleBuildCompletion(_ status: BuildExitStatus) {
         isBuilding = false
         buildExitStatus = status
+        let finished = currentBuild
+        let detected = buildDetectedGame
+        if let finished {
+            finishedBuilds.insert(FinishedBuild(title: detected?.name ?? finished.title, succeeded: status.isSuccess,
+                                                summary: status.summary), at: 0)
+        }
+        currentBuild = nil
+
+        var cleanAfter: (tid: String, name: String)?
         if status.isSuccess {
             buildFraction = 1.0
-            if let tid = buildDetectedGame?.titleID, let config = configToRemember {
-                buildHistory.save(config, titleID: tid)
-                if let folder = buildDetectedGame?.buildPath {
+            if let tid = detected?.titleID, let finished {
+                let remember = finished.remember ?? finished.config
+                buildHistory.save(remember, titleID: tid)
+                if let folder = detected?.buildPath {
                     buildHistory.saveBuildFolder(folder, titleID: tid)
                 } else {
                     buildHistory.clearBuildFolder(titleID: tid)
                 }
-                if config.cleanAfterBuild {
-                    cleanBuildFolder(titleID: tid, name: buildDetectedGame?.name ?? tid)
+                if remember.cleanAfterBuild {
+                    cleanAfter = (tid, detected?.name ?? tid)
                 }
             }
-            if let outPath = buildDetectedGame?.outPath {
+            if let outPath = detected?.outPath {
                 let outURL = URL(fileURLWithPath: outPath)
                 if outURL.pathExtension.lowercased() == "app" {
                     _ = addAppBundle(at: outURL)
                 }
             }
             refreshCleanableBuildFolders()
+        }
+
+        if let clean = cleanAfter {
+            // the next build waits: it may use the same folder
+            isCleaningAfterBuild = true
+            cleanBuildFolder(titleID: clean.tid, name: clean.name) { [weak self] in
+                self?.isCleaningAfterBuild = false
+                self?.startNextBuild()
+            }
+        } else {
+            startNextBuild()
         }
     }
 

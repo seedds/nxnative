@@ -152,6 +152,8 @@ struct GameDetailView: View {
                     .buttonStyle(.borderedProminent)
                     .keyboardShortcut(.return, modifiers: .command)
 
+                    let rebuilding = state.isRebuilding(game)
+                    let queued = state.isRebuildQueued(game)
                     Button {
                         if state.rebuild(game) {
                             onBack()   // the builder card shows the progress
@@ -159,10 +161,11 @@ struct GameDetailView: View {
                             showNoSavedBuild = true
                         }
                     } label: {
-                        Label("Rebuild", systemImage: "hammer")
+                        Label(rebuilding ? "Rebuilding…" : queued ? "Rebuild (queued)" : state.isBuildBusy ? "Queue Rebuild" : "Rebuild",
+                              systemImage: "hammer")
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
-                    .disabled(state.isBuilding)
+                    .disabled(rebuilding || queued)
                     .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
                           ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
 

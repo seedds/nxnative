@@ -12,6 +12,13 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
     public let language: String
     public let commit: String?
     public let chain: String?
+    /// `DMLauncherCommands`: what the app's launcher does without the game (docs/frontends.md, Starting a game). An app without the key
+    /// starts the game whatever it is given, so a command is run only when listed here.
+    public let launcherCommands: [String]
+    /// `DMPrewarmUploadURL`: the app contributes its prewarm list when the player lets it (`prewarm.upload`).
+    public let prewarmUploadURL: String?
+
+    public var canUpdatePrewarm: Bool { launcherCommands.contains("update-prewarm") }
     public let iconURL: URL?
     public let launcherJSONURL: URL?
     public let bundleEnvURL: URL
@@ -90,6 +97,8 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         let language = (plist["DMLanguage"] as? String) ?? "en-US"
         let commit = plist["DMCommit"] as? String
         let chain = plist["DMChain"] as? String
+        let launcherCommands = plist["DMLauncherCommands"] as? [String] ?? []
+        let prewarmUploadURL = (plist["DMPrewarmUploadURL"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let execName = (plist["CFBundleExecutable"] as? String) ?? "nxnative"
         let executableURL = contentsURL.appendingPathComponent("MacOS/\(execName)")
 
@@ -124,6 +133,8 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             language: language,
             commit: commit,
             chain: chain,
+            launcherCommands: launcherCommands,
+            prewarmUploadURL: prewarmUploadURL,
             iconURL: iconURL,
             launcherJSONURL: launcherJSONURL,
             bundleEnvURL: bundleEnvURL

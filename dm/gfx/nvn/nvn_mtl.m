@@ -12079,7 +12079,16 @@ static MTLSamplerAddressMode rect_wrapm(uint8_t w) {   // Metal requires clamp-t
 static inline int treg_is_rect(int tid) {   // Caller holds g_rmu
     return atomic_load_explicit(&g_has_rect_tex, memory_order_relaxed) && tid >= 0 && tid < g_ntreg && g_treg[tid].ok && tex_reg_target(&g_treg[tid]) == NVN_TEXTURE_TARGET_RECTANGLE;
 }
-// Unnormalized-coordinate sampler twin for NVN_TEXTURE_TARGET_RECTANGLE textures/views (GL_TEXTURE_RECTANGLE / TIC normalized_coords=0).
+// Maxwell / D3D11–12 clamps LOD as max(min, min(max, lod)), so lod_min takes precedence when lod_min > lod_max.
+// Metal evaluates min(max(lod, lodMinClamp), lodMaxClamp), where lodMaxClamp wins instead (measured on Apple M4 Pro:
+// lodMinClamp=2.3, lodMaxClamp=0.0 samples mip 0.0). Raising lodMaxClamp to at least lodMinClamp matches Maxwell.
+static inline void samp_lod_clamp(float raw_min, float raw_max, float *out_min, float *out_max) {
+    float lo = raw_min > 0.f ? raw_min : 0.f;
+    float hi = raw_max > lo ? raw_max : lo;
+    *out_min = lo;
+    *out_max = hi;
+}
+// Unnormalized-coordinate sampler twin for NVN_TEXTURE_TARGET_RECTANGLE textures/views (GL_TEXTURE_TARGET_RECTANGLE / TIC normalized_coords=0).
 // On NVN the same sampler ID can pair with both 2D (normalized) and RECTANGLE (unnormalized) textures, so this state is created lazily per sid. Caller holds g_rmu.
 static id<MTLSamplerState> samp_rect(int sid, int border, uint64_t *rid_out) {
     if (sid == SAMP_POOL_ZERO) { id<MTLSamplerState> s = samp_pool_zero_u(); *rid_out = g_samp_zero_u_rid; return s; }
@@ -12094,7 +12103,8 @@ static id<MTLSamplerState> samp_rect(int sid, int border, uint64_t *rid_out) {
         d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
         d.mipFilter = MTLSamplerMipFilterNotMipmapped;   // Metal requires NotMipmapped and maxAnisotropy=1 for unnormalized coordinates
         d.sAddressMode = rect_wrapm(p.ws); d.tAddressMode = rect_wrapm(p.wt); d.rAddressMode = rect_wrapm(p.wr);
-        d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
+        float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+        d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
         d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;
         d.maxAnisotropy = 1;
         if (p.cmp_mode) d.compareFunction = (MTLCompareFunction)(p.cmp_func - 1);
@@ -12123,7 +12133,8 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.minFilter = (p.minf == 1 || p.minf == 3 || p.minf == 5) ? MTLSamplerMinMagFilterLinear : MTLSamplerMinMagFilterNearest;
     d.mipFilter = p.minf <= 1 ? MTLSamplerMipFilterNotMipmapped : (p.minf == 2 || p.minf == 3) ? MTLSamplerMipFilterNearest : MTLSamplerMipFilterLinear;
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
-    d.lodMinClamp = p.lod_min < 0 ? 0 : p.lod_min; d.lodMaxClamp = p.lod_max;
+    float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
+    d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
     d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
     static int aniso_floor = -1;
     if (aniso_floor < 0) {
@@ -22271,8 +22282,9 @@ static int fb_reach(const NvShader *fs, unsigned reg, int sid, int n, int *lo, i
     os_unfair_lock_lock(&g_rmu); int ok = sid < g_nsreg && g_sreg_ok[sid]; samp_par sp = ok ? g_sreg[sid] : (samp_par){0}; os_unfair_lock_unlock(&g_rmu);
     if (!ok) return 0;
     if (sp.minf < 2) { *lo = *hs = *hi = 0; return 1; }   // minf 0, 1: no mip filter
-    float a = fminf(fmaxf(sp.lod_min, 0), 16), b = fminf(fmaxf(sp.lod_max, 0), 16);
-    if (!(a <= b)) return 0;   // an inverted (or NaN) clamp: what the GPU reads is not defined here
+    if (isnan(sp.lod_min) || isnan(sp.lod_max)) return 0;
+    float lod_min, lod_max; samp_lod_clamp(sp.lod_min, sp.lod_max, &lod_min, &lod_max);
+    float a = fminf(lod_min, 16.f), b = fminf(lod_max, 16.f);
     int l = (int)floorf(a), s = (int)ceilf(b), h = sp.minf >= 4 ? (int)floorf(b) + 1 : s;   // minf 4, 5: linear mip filter
     *lo = MIN(l, n - 1); *hs = MIN(s, n - 1); *hi = MIN(MAX(h, s), n - 1);
     return 1;

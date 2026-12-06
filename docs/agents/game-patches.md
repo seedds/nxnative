@@ -147,6 +147,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
+| [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](#the-legend-of-zelda-tears-of-the-kingdom--nintendo-switch-2-edition) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](#the-witcher-3-wild-hunt--nintendo-switch-2-edition) | 8 | 0 | 2 | 0 | 0 | `build` ×3 |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
@@ -1118,6 +1119,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.4.3 main: all six functions located uniquely and rewritten byte-identical to the former fingerprinted rule; 1.0.0 main (different interval-based timing object): fails closed cleanly with no state page; 1.4.2's nine sites and x25/s9 fade registers verified against PR #793 disassembly and synthetic image tests: 60 fps frame step and render scale. The game's own 1.4.x timing object, anchored on the one caller of nn::oe::TryPopNotificationMessage (which calls the frame step directly) and locating all six functions and their registers structurally with full code checks, so updates that move code or reallocate registers (such as 1.4.2's D-pad fade using x25/s9 vs 1.4.3's x24/s10) match without per-build addresses or whole-function fingerprints; no engine sibling shares the code (BotW, SMO, MK8D, ACNH, Splatoon 2 / 3, Kirby, Mario Party, Ocarina, Smash, Metroid Dread, Origami King: no exact match, 2026-11-09)
 
 - **anchored frame step** (`main` of builds without FRAME_STEP): 60 fps frame step and render scale: the one function that calls `_ZN2nn2oe25TryPopNotificationMessageEPj`, its sites checked in each build's code; on the reviewed builds `-0x232f5c`, `-0x93b74`, `-0x915d4`, `-0x4ed88`, `+0x24`, `+0x34`, `+0x4c`, `+0x6aee4`, `+0x33abc4`, `+0x33ac40`, `+0x683304` from the anchor (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); `+0x34`, `+0x4c` in it (frame step: `+0x18`; game step reader 2: `+0x4c`, `+0x58`; menu fade: `+0x130`; swapchain argument: `+0x1a4`; view render size: `+0x9c`, `+0x15c`); launcher capabilities on matching builds: FRAME_STEP_VARIABLE
+
+### The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition
+
+[The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md), `0400F2C0115B6001`, [patches.py](../../dm/games/0400F2C0115B6001/patches.py).
+
+- **`game`**, rendering, at goal, checked: 1.4.3 main: one function with this fingerprint (main+0x6b90c0, 0x3bc bytes, a leaf, its two callers in the controller main+0x6b8580); its two rets and the free x16 / x17 read by disassembly, the controller matched to the Switch 1 one (1.4.3 main+0x584300) by its tier counters and epilogue; on the title screen, read with DM_PROBE after the controller: off, the applied and the controller's own scale 1.0 on every controller call and the scene at 2560x1440 in every sample; on, the game's 0.9 window back (2026-12-06); the stub run on ARM64 in test_totk_sw2_drs.py: dynamic resolution: full size, or the game's own tiers (DM_DYNAMIC_RESOLUTION). The game's own dynamic-resolution level function, found by its function's fingerprint on any build that keeps the function; the Switch 1 edition's controller is the same code built for another target and has other fingerprints
+
+- **function-matched frame step** (`main` of builds without FRAME_STEP): dynamic resolution: a function of 0x3bc bytes, `+0x214` in it; launcher capabilities: DYNAMIC_RESOLUTION
 
 ### The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition
 

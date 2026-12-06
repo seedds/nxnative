@@ -186,9 +186,11 @@ dm/host/hle_stack_alloc.c	svc:*	deterministic stack-region placement
 dm/host/thread.c	svc:*	threads
 dm/host/main.c	*:*	the host's start
 dm/host/loader.c	*:*	module loading
+dm/host/screen_shape.h	*:*	the screen shape loader.c writes to the frame step state page
 dm/host/hle.c	hle:*	the HLE tables
 dm/host/front_mac.m	present:*	the Mac front end
 dm/host/front_role.h	present:*	task scheduling for windowless Mac games
+dm/host/front_mac_present.h	present:*	the Mac front end's presentation policies: layer opacity, screen mode, Display mode, picture shape and window size
 dm/host/dm_input.h	hle:*hid*	the shared input interface
 dm/host/motion_apple.h	hle:*SixAxisSensor*	controller motion supplied by GameController
 dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from GameController

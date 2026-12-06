@@ -11,6 +11,7 @@
 #include <dlfcn.h>
 #include "hle.h"
 #include "../gfx/nvn/nvn_fstep.h"   // the state page's target and tick unit (FSTEP_UNIT_OFF, nvn_fstep_target_put)
+#include "screen_shape.h"           // DM_SCREEN_ASPECT for the build (dm_screen_shape)
 #if TARGET_OS_IPHONE
 #include <mach/mach.h>
 #endif
@@ -523,6 +524,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "STEP_MAX")) m->step_max = (uint32_t)v;
         else if (!strcmp(key, "FRAME_STEP_120")) m->fstep_t120 = v != 0;
         else if (!strcmp(key, "FRAME_STEP_VARIABLE")) m->fstep_variable = v == 1;
+        else if (!strcmp(key, "SCREEN_ASPECT")) m->screen_aspect = v != 0;
         else if (!strcmp(key, "UE_MALLOC_VT")) m->ue_malloc_vt = v;
         else if (!strcmp(key, "UE_MALLOC_SLOT")) m->ue_malloc_slot = (unsigned)v;
         else if (!strcmp(key, "FPS_TARGET_PTR")) m->fps_target_ptr = v;
@@ -591,6 +593,7 @@ static int g_fstep_variable;
 static const char *g_fps_mod;   // the module holding the state page (for the log)
 static float g_render_scale_max = 1.0f;   // the render-scale stub's largest scale (RENDER_SCALE in its fixups table; 1 for a stub that only lowers the game's size)
 static int g_fstep_t120;                  // the frame step stub takes ticks of 1/120 s (the FRAME_STEP_120 capability): the page's unit (+0x38) is 120, and 40 fps is taken
+static int g_screen_aspect;               // the build's stubs follow DM_SCREEN_ASPECT (the SCREEN_ASPECT capability): only then does the page get a taller shape
 static void install_fps_state(module_t *m) {
     size_t need = m->fstep_variable ? FSTEP_VARIABLE_SIZE : 0x40;
     if (m->fstep_variable && (m->fps_state_off & 7)) die("%s: unaligned variable frame step state", m->name);
@@ -599,9 +602,14 @@ static void install_fps_state(module_t *m) {
     if (m->render_scale_max > 1) g_render_scale_max = (float)m->render_scale_max;
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
+    g_screen_aspect = m->screen_aspect;
 }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
+static void screen_shape_refused(const char *as, int shape) {   // DM_SCREEN_ASPECT asked for a shape this build cannot render: refused as a 40 fps target without FRAME_STEP_120 is
+    if (shape == DM_SHAPE_BAD) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
+    else if (shape == DM_SHAPE_NO_STUBS) LOG("[RED] DM_SCREEN_ASPECT=%s: this build has no screen-shape stubs (no SCREEN_ASPECT capability in main's fixups table); keeping 16:9", as);
+}
 void dm_fps_state_apply(void) {
     // Set the startup interval after the launcher's settings are in place.
     // The engine reads this once, before deriving its wait and present timing.
@@ -617,7 +625,7 @@ void dm_fps_state_apply(void) {
         else if (t)
             LOG("[RED] %s: startup frame interval supports 30 or 60 fps, keeping the game's choice", m->name);
     }
-    if (!dm_fps_state) return;
+    if (!dm_fps_state) { float a; uint32_t oh; const char *as = getenv("DM_SCREEN_ASPECT"); screen_shape_refused(as, dm_screen_shape(as, 0, &a, &oh)); return; }
     const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
     // The step's unit, before the target: 120 (ticks of 1/120 s) for a stub that takes them, fixed for the run (nvn_fstep.h FSTEP_UNIT_OFF); 0 = vsyncs of 1/60 s
     uint32_t unit = g_fstep_t120 ? 120 : 0; __atomic_store_n((uint32_t *)(dm_fps_state + FSTEP_UNIT_OFF), unit, __ATOMIC_RELAXED);
@@ -638,15 +646,18 @@ void dm_fps_state_apply(void) {
     const char *dr = getenv("DM_DYNAMIC_RESOLUTION"); uint32_t dyn = dr && !strcmp(dr, "1");
     if (dr && strcmp(dr, "0") && strcmp(dr, "1")) LOG("[RED] DM_DYNAMIC_RESOLUTION=%s: must be 0 or 1; keeping full resolution", dr);
     memcpy(dm_fps_state + 0x40, &dyn, sizeof dyn);
-    // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes the builds with screen-shape stubs
-    // (Breath of the Wild 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the
-    // 2/3-size layout space (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896. State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9
+    // Screen shape: DM_SCREEN_ASPECT, the screen's width / height between 1.3 and 1.77, makes a build whose stubs declare the SCREEN_ASPECT capability (Breath of the Wild
+    // 1.9.0's patches.py) render that shape: the output keeps its width (1920) and takes the height that gives the ratio, a multiple of 48 so the 2/3-size layout space
+    // (1280 wide) stays whole: 1.43 → 1920x1344 and 1280x896 (screen_shape.h). State +0x48 u32 output height, +0x4c u32 layout height, +0x50 its float; 0 = 16:9. A build
+    // without the capability renders 16:9 whatever the page holds, so its page stays 16:9 and the present and the Mac window (front_mac.m picture_output) keep 16:9 too
     const char *as = getenv("DM_SCREEN_ASPECT");
-    if (as && *as && strcmp(as, "0") && strcmp(as, "auto")) {   // 0: 16:9; auto: the iOS front end resolves it to the screen's shape (a Mac window has none)
-        char *end; float a = strtof(as, &end);
-        if (end == as || *end || !(a >= 1.3f && a < 1.77f)) LOG("[RED] DM_SCREEN_ASPECT=%s: a width / height from 1.3 to 1.77; keeping 16:9", as);
+    // 0: 16:9; auto: the front end resolves it before this runs (front_ios.m to the app window's shape, front_mac.m front_env_resolve to the area the Display mode covers),
+    // and left unresolved (no window) it is 16:9
+    float a; uint32_t oh; int shape = dm_screen_shape(as, g_screen_aspect, &a, &oh);
+    if (shape != DM_SHAPE_16_9) {
+        if (shape != DM_SHAPE_TALLER) screen_shape_refused(as, shape);
         else {
-            uint32_t oh = (uint32_t)(1920.0f / a / 48.0f + 0.5f) * 48, lh = oh * 2 / 3; float lf = (float)lh;
+            uint32_t lh = oh * 2 / 3; float lf = (float)lh;
             memcpy(dm_fps_state + 0x48, &oh, 4); memcpy(dm_fps_state + 0x4c, &lh, 4); memcpy(dm_fps_state + 0x50, &lf, 4);
             extern void mtl_present_screen(uint32_t w, uint32_t h); mtl_present_screen(1920, oh);   // the picture's shape for a texture that follows it (nvn_mtl.m present_shape)
             const char *ms = getenv("DM_SCREEN_ASPECT_SITES"); uint32_t mask = ms ? (uint32_t)strtoul(ms, NULL, 0) : 0xffffffffu;   // the stubs of the game's own conversions, one bit each (+0x54)
@@ -671,7 +682,7 @@ void dm_fps_state_apply(void) {
             if (hv && sscanf(hv, "%f,%f,%f,%f,%f", &anc[2], &anc[3], &anc[4], &anc[5], &anc[6]) < 4) LOG("[RED] DM_SCREEN_HUD=%s: <edge>,<listed>,<full width>,<full height>[,<tallest>]; keeping the rest", hv);
             memcpy(dm_fps_state + 0x80, anc, sizeof anc);
             LOG("%s: screen shape: HUD moves out by %.0f (edge %.0f, listed widgets %.0f), panes %.0fx%.0f or larger stretched %.3f", g_fps_mod, anc[0], anc[2], anc[3], anc[4], anc[5], anc[1]);
-            LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT; only builds with screen-shape stubs follow it)", g_fps_mod, a, oh, lh);
+            LOG("%s: screen shape %.3f: output 1920x%u, layout 1280x%u (DM_SCREEN_ASPECT)", g_fps_mod, a, oh, lh);
         }
     }
     char cap[32]; snprintf(cap, sizeof cap, ", capped at %d fps", t);

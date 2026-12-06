@@ -1,6 +1,7 @@
 // Mac front end: with DM_WINDOW=1 open a window (CAMetalLayer, for the graphics backend to present frames) + keyboard and controllers → dm_input; the guest runs on a large-stack thread instead and the main thread belongs to AppKit.
 // Without DM_WINDOW: run the guest on the current thread with the default application task role (front_role.h).
-// The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way. ⌘Q quits, and so does a controller's Home button held for 2 s and
+// The window is fullscreen-capable (the green button and ⌃⌘F); DM_FULLSCREEN=1 starts it that way, in the native fullscreen Space, and DM_FULLSCREEN=2 over the whole
+// screen (a borderless window at the screen's frame, which ⌃⌘F leaves and enters again). ⌘Q quits, and so does a controller's Home button held for 2 s and
 // confirmed with A (home_quit.h); the left mouse button is the touchscreen.
 // Cheats (hle_cheats.c): the Cheats menu's rows toggle, reload (⌘R) and open the cheats folder; its first item "Show Cheats
 // Window" (⌘⇧C, or DM_CHEATS_WINDOW=1 at launch) opens a Cheats panel beside the game: sections, search, the master switch,
@@ -98,7 +99,11 @@ static void screen_refresh(NSScreen *screen) {   // main thread: refresh capabil
     hdr_screen(screen);   // its EDR headroom (AppKit posts the screen parameters notification when the live headroom changes)
     hdr_menu_screen();    // the HDR menu's greyed-out items follow the screen
 }
-static _Atomic int g_fullscreen;   // the window is in fullscreen (set when it has entered and when it has left)
+static _Atomic int g_fullscreen;   // the window is in fullscreen, the native Space or the whole screen (set when it has entered and when it has left)
+// Main thread: the window covers the whole screen (DM_FULLSCREEN=2, whole_screen_set): borderless at the screen's frame, outside the native Space. AppKit's fullscreen
+// style flag and its fullscreen notifications know only the Space, so the places that ask whether the window is fullscreen ask fs_full
+static int g_whole;
+static int fs_full(NSWindow *win) { return g_whole || (win.styleMask & NSWindowStyleMaskFullScreen) != 0; }
 // Workaround for a macOS Direct-to-Display scanout artifact (GitHub issue #1821: a flickering purple/pink horizontal
 // band across the top of the picture in native fullscreen on mirrored HDMI displays on M4 Pro / M5 Pro). Setting
 // g_layer.opaque = NO opts the layer into WindowServer compositing while keeping native fullscreen. Scoped to
@@ -123,7 +128,7 @@ static void layer_opaque_sync(NSScreen *screen, int fullscreen) {
     if (!op) LOG("front end: Metal layer non-opaque (%s%s)", why, mode == FRONT_MAC_COMP_AUTO ? "; DM_MAC_COMPOSITED=0 keeps opaque" : "");
     else if (!first || mode == FRONT_MAC_COMP_OFF) LOG("front end: Metal layer opaque (%s)", why);
 }
-static int win_fullscreen(NSWindow *win) { return g_fullscreen || ((win.styleMask & NSWindowStyleMaskFullScreen) != 0); }
+static int win_fullscreen(NSWindow *win) { return g_fullscreen || fs_full(win); }
 // An in-app modal dialog (front_text_input, front_user_select, or front_message) is up. The game window is not key then, which is not a focus change the game should see: on hardware
 // the inline keyboard is drawn inside the game, which keeps its focus, and ShowKeyboard's, account's, and the error applet's stand-ins send their own out-of-focus / in-focus pair (DM_APPLET).
 // Monster Hunter Rise dropped the hunter's name after the round trip and asked again. Main thread only
@@ -284,7 +289,7 @@ static void screen_match_once(void) {   // screen_match_apply's work, never ente
         if (match == FRONT_MAC_MATCH_FIXED) LOG("front end: a variable-refresh screen goes to a fixed-rate mode in fullscreen too (DM_SCREEN_MATCH=1)");
     }
     int off = match == FRONT_MAC_MATCH_OFF;
-    NSScreen *scr = g_win.screen; int want = g_match_want, full = (g_win.styleMask & NSWindowStyleMaskFullScreen) != 0;
+    NSScreen *scr = g_win.screen; int want = g_match_want, full = g_win && fs_full(g_win);
     CGDirectDisplayID id = scr ? [scr.deviceDescription[@"NSScreenNumber"] unsignedIntValue] : kCGNullDirectDisplay;
     if (g_match_orig && (!full || id != g_match_id)) screen_match_restore(id == g_match_id, full);
     static int last_want;
@@ -1172,11 +1177,11 @@ void front_picture_shape(int w, int h) { if (w > 0 && h > 0) g_picture_aspect = 
 - (void)mouseDragged:(NSEvent *)e {
     if (!g_in.kbd_on) return;
     NSPoint p = [self convertPoint:e.locationInWindow fromView:nil]; NSSize b = self.bounds.size;
-    double w = b.width, h = b.height;
-    if (w <= 0 || h <= 0) return;
-    double a = g_picture_aspect;   // the centered picture the present fits into the view (16:9, or a taller one under DM_SCREEN_ASPECT)
-    if (w / h > a) w = h * a; else h = w / a;
-    double x0 = (b.width - w) / 2, y0 = (b.height - h) / 2;
+    if (b.width <= 0 || b.height <= 0) return;
+    // the picture as the present draws it in the view (16:9, or a taller one under DM_SCREEN_ASPECT): centred with bars, or the whole view when the shapes nearly match
+    // (a 1920x1248 picture on a 16-inch MacBook Pro's screen)
+    double r[4]; front_mac_picture_rect(b.width, b.height, g_picture_aspect, r);
+    double x0 = r[0], y0 = r[1], w = r[2], h = r[3];
     dm_touch t = {0, (float)fmin(fmax((p.x - x0) / w, 0), 0.999), (float)fmin(fmax(1 - (p.y - y0) / h, 0), 0.999)};   // The AppKit view origin is at bottom left, the touchscreen origin is at top left
     dm_touch_set(&t, 1); g_mouse_down = 1;
 }
@@ -1198,6 +1203,75 @@ static void (^g_fs_failed)(void);
 @interface DmWinDelegate : NSObject <NSWindowDelegate> @end
 @implementation DmWinDelegate
 - (void)windowDidFailToEnterFullScreen:(NSWindow *)w { (void)w; if (g_fs_failed) g_fs_failed(); }
+@end
+
+// The whole screen (DM_FULLSCREEN=2): the game window borderless at its screen's frame. The native Space ends below a MacBook's camera housing (a drawable of 3456x2168 on
+// a 3456x2234 panel), so only a window outside it covers the strip beside the housing. The window stays at the normal level, and the menu bar and the Dock hide until the
+// pointer reaches their edge: the menus and the system's controls must stay reachable, and a bar hidden for good is not (Mac menu bar over the fullscreen game,
+// docs/reference/services.md). AppKit posts no fullscreen notifications for this window, so fs_changed does their work. Main thread
+static int g_fs_mode;   // fs_mode_start() at start: with FRONT_MAC_FS_WHOLE, ⌃⌘F switches between the whole screen and the window
+// The Display mode the window starts in (front_mac_start_mode)
+static int fs_mode_start(void) { return front_mac_start_mode(getenv("DM_FULLSCREEN"), front_mac_window_top(getenv("DM_WINDOW_TOP"))); }
+static NSRect g_whole_saved;   // the window's frame before it covered the screen
+static const NSWindowStyleMask k_win_style = NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable;
+// The screen the window opens on: the first, the one with the menu bar. front_env_resolve takes the picture shape from it and front_run places the window on it, so the
+// shape and the screen the window covers come from the same screen
+static NSScreen *start_screen(void) { return NSScreen.screens.firstObject ?: NSScreen.mainScreen; }
+static int g_shape_from_screen;   // front_env_resolve took the picture shape "auto" from start_screen, so the window must open there
+static void fs_changed(NSWindow *win, int on) {   // the window entered or left fullscreen, the Space (its notifications) or the whole screen
+    if (!on) g_fullscreen = 0;
+    screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, on); screen_match_apply();
+    if (on) { g_fullscreen = 1; g_fs_starting = 0; }   // after the switch: front_screen_settling holds the link until it settles
+    dm_fstep_settle();
+}
+// The frame of screen s (nil: the window's, then the start screen's); again after the window's screen or that screen's size changed
+static void whole_screen_fit(NSWindow *win, NSScreen *s) {
+    s = s ?: win.screen ?: start_screen();
+    if (!g_whole || !s || NSEqualRects(win.frame, s.frame)) return;
+    [win setFrame:s.frame display:YES];
+    LOG("front end: whole screen: %.0fx%.0f points on %s, shadow %d", s.frame.size.width, s.frame.size.height, s.localizedName.UTF8String, win.hasShadow ? 1 : 0);
+}
+static void whole_screen_set(NSWindow *win, int on, NSScreen *s) {   // s: the screen to cover (nil: the window's)
+    if (on == g_whole) return;
+    if (on) {
+        g_whole_saved = win.frame; g_whole = 1;
+        win.styleMask = NSWindowStyleMaskBorderless;
+        // A window with a shadow is composited even when it covers the screen, so its layer is not shown directly; the titled window has one and the borderless
+        // style mask keeps it (A shadow keeps the whole screen composited, docs/reference/services.md)
+        win.hasShadow = NO;
+        whole_screen_fit(win, s);
+        // Last: setting the options posts both screen notifications at once, and their whole_screen_fit would size a window that is still titled a title bar short
+        NSApp.presentationOptions = NSApplicationPresentationAutoHideMenuBar | NSApplicationPresentationAutoHideDock;
+    } else {
+        // the saved frame can lie on a screen that was unplugged or moved meanwhile: then its size, centred on the window's screen
+        NSRect f = g_whole_saved; NSScreen *on_scr = win.screen ?: start_screen();
+        if (on_scr && !NSIntersectsRect(f, on_scr.visibleFrame)) {
+            NSRect vis = on_scr.visibleFrame;
+            f.origin = NSMakePoint(NSMidX(vis) - f.size.width / 2, NSMidY(vis) - f.size.height / 2);
+        }
+        // The content rect first, while g_whole lets the frame through constrainFrameRect: the titled style mask then adds the title bar around it and the
+        // frame is f, so the drawable changes once. The titled mask first would be constrained below the menu bar, and the options would move it again
+        [win setFrame:[NSWindow contentRectForFrameRect:f styleMask:k_win_style] display:NO];
+        g_whole = 0;
+        win.styleMask = k_win_style;
+        win.hasShadow = YES;
+        NSApp.presentationOptions = NSApplicationPresentationDefault;
+        LOG("front end: whole screen left: a window again");
+    }
+    fs_changed(win, on);
+}
+// ⌃⌘F and the menu item go to the whole screen with DM_FULLSCREEN=2, unless the window is in the native Space, which AppKit leaves as usual
+static int whole_routes(NSWindow *w) { return g_fs_mode == FRONT_MAC_FS_WHOLE && !(w.styleMask & NSWindowStyleMaskFullScreen); }
+@interface DmGameWindow : NSWindow @end
+@implementation DmGameWindow
+- (BOOL)canBecomeKeyWindow { return YES; }   // a borderless window refuses key otherwise, and with it the keyboard
+- (BOOL)canBecomeMainWindow { return YES; }
+- (NSRect)constrainFrameRect:(NSRect)r toScreen:(NSScreen *)s { return g_whole ? r : [super constrainFrameRect:r toScreen:s]; }   // AppKit keeps a window below the menu bar
+- (void)toggleFullScreen:(id)sender { if (whole_routes(self)) whole_screen_set(self, !g_whole, nil); else [super toggleFullScreen:sender]; }
+- (BOOL)validateMenuItem:(NSMenuItem *)item {
+    if (item.action == @selector(toggleFullScreen:) && whole_routes(self)) { item.title = g_whole ? @"Exit Full Screen" : @"Enter Full Screen"; return YES; }
+    return [super validateMenuItem:item];
+}
 @end
 
 typedef struct { void (*fn)(void); } guest_arg;
@@ -1706,8 +1780,11 @@ static NSTextField *panel_note(NSString *text) {
     _labels = [NSMutableDictionary dictionary];
     _rows_sig = @"";
     if (![_panel setFrameUsingName:@"DmCheatsPanel"] && g_win) {   // first use: beside the game window, not the screen's corner
-        NSRect g = g_win.frame, f = _panel.frame;
-        [_panel setFrameOrigin:NSMakePoint(NSMaxX(g) + 8, NSMaxY(g) - f.size.height)];
+        // kept on the screen's visible part: beside a window that covers the whole screen (DM_FULLSCREEN=2) or reaches its edge, it would open off screen
+        NSRect g = g_win.frame, f = _panel.frame, vis = (g_win.screen ?: NSScreen.mainScreen).visibleFrame;
+        double x = NSMaxX(g) + 8, y = NSMaxY(g) - f.size.height;
+        if (!NSIsEmptyRect(vis)) { x = fmax(NSMinX(vis), fmin(x, NSMaxX(vis) - f.size.width)); y = fmax(NSMinY(vis), fmin(y, NSMaxY(vis) - f.size.height)); }
+        [_panel setFrameOrigin:NSMakePoint(x, y)];
     }
 }
 
@@ -2194,6 +2271,35 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
 }
 @end
 
+// Picture shape "auto" (front.h front_env_resolve; the settings window's Match screen): the shape of the area the Display mode covers on the screen the window opens on,
+// start_screen (front_mac_auto_shape): the whole frame over the whole screen, the frame below the camera housing in the Space, 16:9 in a
+// window. The state page takes the shape once (main.c dm_fps_state_apply), so a window left with ⌃⌘F keeps the taller picture, and front_run gives the window its shape
+void front_env_resolve(void) {
+    const char *a = getenv("DM_SCREEN_ASPECT");
+    if (!getenv("DM_WINDOW") || !a || strcmp(a, "auto")) return;
+    @autoreleasepool {
+        [NSApplication sharedApplication];
+        NSScreen *s = start_screen();
+        int mode = fs_mode_start();
+        NSSize f = s ? s.frame.size : NSZeroSize; double inset = s ? s.safeAreaInsets.top : 0;
+        char v[16]; double r = front_mac_auto_shape(f.width, f.height, inset, mode, v, sizeof v);
+        static const char *const names[] = {"a window", "fullscreen", "the whole screen"};
+        setenv("DM_SCREEN_ASPECT", v, 1);
+        g_shape_from_screen = mode != FRONT_MAC_FS_WINDOW;   // in a window "auto" is 16:9 on any screen
+        LOG("front end: picture shape auto: screen '%s' %.0fx%.0f points, camera housing %.0f points, %s (%.3f:1) → DM_SCREEN_ASPECT=%s",
+            s ? s.localizedName.UTF8String : "none", f.width, f.height, inset, names[mode], r, v);
+    }
+}
+
+// The picture the host renders, in pixels (loader.c dm_fps_state_apply, which runs before front_run): 1920 wide and the state page's output height (+0x48), which the loader
+// writes only for a taller DM_SCREEN_ASPECT on a build that declares the SCREEN_ASPECT capability (screen_shape.h); 0 x 0 for 16:9, which every other build and every
+// build without the page renders
+static void picture_output(double *w, double *h) {
+    uint32_t oh = 0;
+    if (dm_fps_state) memcpy(&oh, dm_fps_state + 0x48, sizeof oh);
+    *w = oh ? 1920 : 0; *h = oh;
+}
+
 void front_run(void (*guest)(void)) {
     const char *net = getenv("DM_NETWORK");
     if (net && !strcmp(net, "lan")) {
@@ -2216,10 +2322,15 @@ void front_run(void (*guest)(void)) {
     @autoreleasepool {
         [NSApplication sharedApplication];
         [NSApp setActivationPolicy:NSApplicationActivationPolicyRegular];
-        NSRect r = NSMakeRect(0, 0, 1280, 720);
-        NSWindow *win = [[NSWindow alloc] initWithContentRect:r
-                                                    styleMask:NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable
-                                                      backing:NSBackingStoreBuffered defer:NO];
+        // The content takes the shape of the picture the host renders, so the window shows no bars beside it. It is sized before the window exists because the frame
+        // saved for the whole screen (whole_screen_set) and the one AppKit restores on leaving the Space are this one
+        double pw, ph; picture_output(&pw, &ph);
+        NSScreen *home = start_screen();
+        NSSize vis = home ? [NSWindow contentRectForFrameRect:home.visibleFrame styleMask:k_win_style].size : NSZeroSize;
+        double cs[2]; front_mac_window_size(1280, pw, ph, vis.width, vis.height, cs);
+        NSRect r = NSMakeRect(0, 0, cs[0], cs[1]);
+        if (ph) LOG("front end: window %.0fx%.0f points for the %.0fx%.0f picture", cs[0], cs[1], pw, ph);
+        NSWindow *win = [[DmGameWindow alloc] initWithContentRect:r styleMask:k_win_style backing:NSBackingStoreBuffered defer:NO];
         win.title = @(DM_GAME_NAME);   // the game profile's name (game name label)
         win.backgroundColor = NSColor.blackColor;   // black backing behind the Metal layer (matches iOS; prevents window-background bleed when non-opaque)
         // DM_WINDOW_TOP=1 (scripts/regress.py): a host another process starts is not activated (its focus state stays 2), so its window opened behind other apps' windows where
@@ -2227,9 +2338,10 @@ void front_run(void (*guest)(void)) {
         // the same way when the user switches Spaces; joining every Space needs FullScreenAuxiliary instead of FullScreenPrimary (AppKit forbids combining CanJoinAllSpaces and
         // FullScreenPrimary), so startup DM_FULLSCREEN is ignored while DM_WINDOW_TOP is set.
         int want_top = front_mac_window_top(getenv("DM_WINDOW_TOP"));
-        const char *fs = getenv("DM_FULLSCREEN");   // 1 (or any value but 0): start in fullscreen; 0, the settings window's Window, or unset: a window
-        int asked_fs = front_mac_want_fullscreen(fs, 0);
-        int want_fs = front_mac_want_fullscreen(fs, want_top);
+        // 1 (or any value but 0 and 2): start in the native fullscreen Space; 2: over the whole screen; 0, the settings window's Window, empty or unset: a window
+        int asked_fs = front_mac_fullscreen_mode(getenv("DM_FULLSCREEN")) != FRONT_MAC_FS_WINDOW;
+        g_fs_mode = fs_mode_start();
+        int want_fs = g_fs_mode == FRONT_MAC_FS_SPACE;
         if (want_top) {
             win.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorFullScreenAuxiliary;
             win.level = NSFloatingWindowLevel;
@@ -2281,16 +2393,27 @@ void front_run(void (*guest)(void)) {
         g_layer.device = MTLCreateSystemDefaultDevice();
         front_hdr_layer_apply(g_layer, 0);   // the game's sRGB bytes, labelled as such rather than by the format's default
         g_layer.contentsScale = win.backingScaleFactor;
-        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
+        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, g_fs_mode != FRONT_MAC_FS_WINDOW);
         // Apple's HUD over the game (frame rate, frame and GPU time, memory): front_hud_env turns it on before the first device. The layer's developerHUDProperties
         // stay unset: mode=default forces this layer's HUD on, so the Metal HUD menu's Hide HUD left it on screen
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
         [win center];
+        // The whole screen covers the start screen, and a picture shape "auto" is that screen's shape (front_env_resolve): in either case the window opens there,
+        // whichever screen AppKit centred it on. A window or the Space without "auto" keeps AppKit's placement. Screens are compared by display ID: NSScreen objects
+        // can be recreated for the same display, and a window not yet on any screen stays where AppKit put it
+        NSScreen *first = start_screen(), *placed = win.screen;
+        NSNumber *first_id = first.deviceDescription[@"NSScreenNumber"], *placed_id = placed.deviceDescription[@"NSScreenNumber"];
+        if (first && placed && ![placed_id isEqual:first_id] && (g_fs_mode == FRONT_MAC_FS_WHOLE || g_shape_from_screen)) {
+            NSRect vis = first.visibleFrame, f = win.frame;
+            [win setFrameOrigin:NSMakePoint(round(NSMidX(vis) - f.size.width / 2), round(NSMidY(vis) - f.size.height / 2))];
+        }
+        g_win = win;
+        // The whole screen is the window's frame and style, with no Space and no animation: set before the window shows, so its first drawable is the screen's
+        if (g_fs_mode == FRONT_MAC_FS_WHOLE) whole_screen_set(win, 1, first);
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
-        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);
-        g_win = win;
+        layer_opaque_sync(win.screen ?: NSScreen.mainScreen, g_fs_mode != FRONT_MAC_FS_WINDOW);
         [NSApp activateIgnoringOtherApps:YES];
         // DM_WINDOW_TOP=1 orders the floating window in front without activation; the log still records every visibility change either way
         if (want_top) {
@@ -2406,14 +2529,15 @@ void front_run(void (*guest)(void)) {
         // Lifecycle (hle.h / dm.h): focus lost → 2, focus regained → 1; minimized → 3 + audio paused + GPU suspended, restored → resume (followed by focus regained → 1).
         // Input is released when the window stops being key (and when it is minimized) and taken up again when it is key again
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
-        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
+        // The whole screen follows its screen: a move to another one, or a new size of it (another resolution, a screen arranged anew), refits the window to the frame
+        [nc addObserverForName:NSWindowDidChangeScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; whole_screen_fit(win, nil); screen_refresh(win.screen); if (win.screen) g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSApplicationDidChangeScreenParametersNotification object:nil queue:nil usingBlock:^(NSNotification *n) { (void)n; whole_screen_fit(win, nil); screen_refresh(win.screen); layer_opaque_sync(win.screen, win_fullscreen(win) || g_fs_starting); }];
         // Entering and leaving fullscreen: the layer is layer-backed, so its frame (and with it the drawable) follows the
         // content view by itself; only the scale factor has to be carried over to the screen the window ended up on. The screen's rate is matched in fullscreen only (screen_match_apply)
         [nc addObserverForName:NSWindowWillEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; layer_opaque_sync(win.screen, 1); dm_fstep_settle(); }];
         [nc addObserverForName:NSWindowWillExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; dm_fstep_settle(); }];
-        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 1); screen_match_apply(); g_fullscreen = 1; g_fs_starting = 0; dm_fstep_settle(); }];   // the switch first: front_screen_settling holds the link until it settles
-        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; g_fullscreen = 0; screen_refresh(win.screen); g_layer.contentsScale = win.backingScaleFactor; layer_opaque_sync(win.screen, 0); screen_match_apply(); dm_fstep_settle(); }];
+        [nc addObserverForName:NSWindowDidEnterFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; fs_changed(win, 1); }];
+        [nc addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:nil usingBlock:^(NSNotification *n) { (void)n; fs_changed(win, 0); }];
         [nc addObserverForName:NSWindowDidResignKeyNotification object:win queue:nil usingBlock:^(NSNotification *n) {
             (void)n;
             hq_close(); [NSCursor setHiddenUntilMouseMoves:NO]; display_awake(0);
@@ -2577,6 +2701,7 @@ void front_gpu_lost(void) {
             exit(70);
         };
         NSWindow *win = g_win;
+        if (g_whole) whole_screen_set(win, 0, nil);   // at once: no Space to leave, and the alert must not open under a window that covers the screen
         if (!(win.styleMask & NSWindowStyleMaskFullScreen)) { tell(); return; }
         [NSNotificationCenter.defaultCenter addObserverForName:NSWindowDidExitFullScreenNotification object:win queue:NSOperationQueue.mainQueue usingBlock:^(NSNotification *n) { (void)n; tell(); }];
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), dispatch_get_main_queue(), tell);

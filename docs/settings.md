@@ -3,7 +3,7 @@
 The screen before the game starts shows the settings the game supports. A setting that only matters while another is on appears under it and disappears when that one is turned off. Tap **Play** to start; the app remembers your choices for the next start. All settings are on one scrollable screen, under **Game**, **Controls** and **Performance**. Tap a menu or move a slider there; no settings page needs opening. **Upscaling** is in **Game**, beside **Console mode**. A Mac app shows the same settings in a [window of its own](#the-mac-settings-window).
 
 - [Tested defaults](#tested-defaults)
-- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
+- [Game](#game): [Frame rate](#frame-rate), [Frame generation](#frame-generation), [Render scale](#render-scale), [Console mode](#console-mode), [TV resolution](#tv-resolution), [Upscaling](#upscaling), [Game's upscaler](#games-upscaler), [HDR](#hdr), [Texture filtering](#texture-filtering), [Game language](#game-language), [Custom viewport](#custom-viewport), [Picture shape](#picture-shape), [Rotation](#rotation), [Frame-rate counter](#frame-rate-counter)
 - [Controls](#controls): [Touch feedback](#touch-feedback), [Menu button](#menu-button), [Game rumble](#game-rumble), [Rumble strength](#rumble-strength), [Rumble cutoff](#rumble-cutoff), [Press a button to join](#press-a-button-to-join), [Keyboard mode](#keyboard-mode), [Controllers in the background](#controllers-in-the-background)
 - [Performance](#performance): [Frame buffering](#frame-buffering), [Metal 4 pipelines](#metal-4-pipelines), [Pipeline prebuild](#pipeline-prebuild), [Encode thread](#encode-thread), [Hold frames when late](#hold-frames-when-late), [Performance HUD](#performance-hud), [Reset to tested defaults](#reset-to-tested-defaults)
 - [The Mac settings window](#the-mac-settings-window): [Display mode](#display-mode), [Pause when the game window loses focus](#pause-when-the-game-window-loses-focus)
@@ -120,7 +120,15 @@ Turn it on under **Advanced settings** on the start screen or in the in-game gea
 
 ### Picture shape
 
-Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizons). **iPhone Duo screen (1.43:1)** renders a taller picture of the Duo's own shape: the sides of 16:9 with more above and below, and the HUD at the screen's edges. **16:9** is the Switch's picture. The taller picture has about a quarter more pixels, so it runs a little slower and warmer.
+Games whose profile supports it (Breath of the Wild, Animal Crossing: New Horizons, Ocarina of Time). A taller shape keeps the sides of 16:9 and shows more above and below, with the HUD at the screen's edges.
+
+- **Match screen**, the default on iPhone and iPad: the app window's own shape where it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1), else 16:9.
+- **Match screen** on a Mac: the shape of the area the [Display mode](#display-mode) covers on the screen the game opens on, the main display (the one with the menu bar). With **Fullscreen (whole screen)** that is the whole screen: 1920x1248 on a 14-inch or 16-inch MacBook Pro, with no black strip beside the notch. With **Fullscreen** it is the screen below the camera housing (1920x1200 on a 16-inch), and the strip beside the notch stays black. In a window it is 16:9. Match screen extends under the notch only with Fullscreen (whole screen).
+- **MacBook (16:10)** (Mac): 1920x1200.
+- **iPhone Duo screen (1.43:1)**: the Duo's own shape, 1920x1344.
+- **16:9** is the Switch's picture, the default on a Mac.
+
+The shape is chosen when the game starts. On a Mac the window takes the picture's shape, so a game started in fullscreen keeps its taller picture in a window of that shape, without black bars. The taller picture has more pixels (about a quarter more at 1.43:1), so it runs a little slower and warmer.
 
 ### Rotation
 
@@ -302,7 +310,13 @@ Turn off **Show this window at launch** (the checkbox on the main page's last li
 
 ### Display mode
 
-**Window** or **Fullscreen**: how the game's window opens. ⌃⌘F or the green button changes it while you play. In an `env.txt`: `DM_FULLSCREEN=1` or `0`.
+How the game's window opens:
+
+- **Window**, the default.
+- **Fullscreen**: macOS's own fullscreen, a Space of its own. On a MacBook with a notch it ends below the camera housing, and the strip beside the notch stays black.
+- **Fullscreen (whole screen)**: the whole screen, the strip beside the notch included. The camera housing then hides a small part of the picture's top edge. The menu bar and the Dock show when the pointer reaches their edge. With [Picture shape](#picture-shape) **Match screen** the picture covers the whole screen.
+
+While you play, ⌃⌘F switches between the window and fullscreen: with **Fullscreen (whole screen)** chosen, to the whole screen, otherwise to macOS's fullscreen. In an `env.txt`: `DM_FULLSCREEN=0`, `1` or `2`.
 
 ### Pause when the game window loses focus
 
@@ -360,14 +374,14 @@ A line like `DM_PRESENT_SNAP=0` in `Documents/env.txt` (in the Files app, under 
 | Console mode | `DM_OPMODE` | `1` docked, `0` handheld |
 | TV resolution | `DM_DISPLAY_RES` | `auto`, `720`, `1080`, `1440`, `2160` |
 | Game language | `DM_LANG` | a language code, such as `ja` |
-| Display mode (Mac) | `DM_FULLSCREEN` | `1` fullscreen, `0` a window |
+| Display mode (Mac) | `DM_FULLSCREEN` | `0` a window, `1` fullscreen (macOS's own), `2` fullscreen over the whole screen |
 | Pause when the game window loses focus (Mac) | `DM_PAUSE_ON_FOCUS_LOSS` | `1` on, `0` off |
 | Cloud saves folder (Mac) | `DM_SAVE_SYNC` | a folder; `icloud`: iCloud Drive › nxnative Saves; `0`: off |
 | Start save backups | `DM_SAVE_BACKUPS` | `0`: off (on by default: keeps up to 10 / 256 MB in `<save>-backups/<date> start`) |
 | Custom viewport (iPhone and iPad) | `DM_VIEWPORT_CUSTOM` | `1` enables the custom landscape viewport settings, `0` centered Fit (default) |
 | Picture size | `DM_VIEWPORT_SCALE` | `0.60` to `1.00` of Fit, default `1.00` |
 | Picture position | `DM_VIEWPORT_X`, `DM_VIEWPORT_Y` | `-1.00` to `1.00` of the travel from center to the edge on each axis, default `0` |
-| Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs, `auto` the app window's own shape where it is taller than 16:9 (iPad 4:3, iPhone Duo 1.43:1), else 16:9 (iOS only); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape, `0` 16:9 |
+| Picture shape | `DM_SCREEN_ASPECT` | On builds with screen-shape stubs: `auto` Match screen (iPhone and iPad: the app window's own shape where it is taller than 16:9, else 16:9; Mac: the shape of the area the Display mode covers, 16:9 in a window); `1.6` MacBook (16:10, Mac only); `1.43` the iPhone Duo's shape; `0` 16:9 |
 | Rotation (iPhone and iPad) | `DM_ROTATION` | `auto` as the device turns, `landscape`, `portrait` |
 | Frame-rate counter | `DM_SHOW_FPS` | `1`, `0` |
 | Touch feedback | `DM_TOUCH_HAPTICS` | `1`, `0` |

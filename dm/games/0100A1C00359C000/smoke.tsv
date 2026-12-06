@@ -1,0 +1,9 @@
+# Fresh save: the auto-save notice and the title (A), the main menu (Right to CO-OP, Down to TRIALS), the archer select, SACRED GROUND, the controls popup and the level card into the first trial, where the archer walks right, jumps and shoots, then walks left.
+save	new
+keys	18:A,21:Right,24:Down,27:A,30:A,33:A,36:A,39:A,44:LRight~1.5,46:A,48:X,50:LLeft~1.0,52:A,54:X
+secs	75
+quick	60
+reach	3000@62
+window	42	20
+shots	40,60
+hang	20

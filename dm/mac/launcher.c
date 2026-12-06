@@ -37,6 +37,7 @@ extern char **environ;
 void dm_mac_record_launch_keys(void);   // Launcher.swift: records settings from dm/launcher.json already set in the launch environment into DM_ENV_LAUNCH_KEYS
 int dm_mac_launcher(int show_window);   // Launcher.swift: 1 = start the game (resolved settings in the environment), 0 = the player quit
 void dm_prewarm_upload_schedule(void);
+int dm_prewarm_manifest_update_cli(void);   // PrewarmUpload.swift: --update-prewarm, one JSON line on stdout, the exit status
 int dm_mac_microphone_consent(void);
 static pid_t g_child;
 static char *g_file_keys;   // the variables the env files set (DM_ENV_FILE_KEYS)
@@ -236,6 +237,13 @@ int main(int argc, char **argv) {
     if (!info_string("CFBundleName", name, sizeof name)) snprintf(name, sizeof name, "nxnative");
     info_string("DMRomfsMarker", marker, sizeof marker); info_string("DMLanguage", lang, sizeof lang);
     if (!info_string("DMTitleID", id, sizeof id) || strchr(id, '/')) { boot_failed(NULL); alert(name, "This app has no title ID in its Info.plist (DMTitleID): pack it again with build_ipa_from_nsp.py --platform mac-app."); return 1; }
+    for (int i = 1; i < argc; i++) if (!strcmp(argv[i], "--update-prewarm")) {
+        // A front end's request (docs/frontends.md, DMLauncherCommands): the update the window's "Update prewarm list" button runs, without the window or the game. Before the
+        // game-data checks, which alert, and before the log is rotated: the game's last log stays. The list goes beside the save (PrewarmManifestUpdate.destinationFile)
+        const char *h = getenv("HOME"); if (!h || !*h) return 1;
+        snprintf(p, sizeof p, "%s/Library/Application Support/nxnative/%s/save", h, id); setenv("DM_SAVE", p, 0);
+        return dm_prewarm_manifest_update_cli();
+    }
     struct stat st; snprintf(p, sizeof p, "%s/romfs.img", res);
     int valid_romfs;
     if (!stat(p, &st)) {

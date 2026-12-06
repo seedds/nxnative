@@ -462,6 +462,76 @@ static void tile_case(const char *dir) {
     printf("feedback tile read: %s\n", before == failed ? "PASS" : "FAIL");
     mtl_tex_release(&source);
 }
+// Integer attachments are never read from the tile (main0_f declares float4 [[color(k)]]), and a pass whose integer attachment mismatches main0's declared output class
+// stays off main0_f so pso_desc can still select main0_u (typed_fn) (#3741).
+static void int_tile_case(void) {
+    int before = failed, tid_flt = 665, tid_int = 666;
+    NSError *e = nil;
+    id<MTLLibrary> lib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "constant int FX_0 [[function_constant(0)]];\n"
+         "constant bool FB_0 [[function_constant(32)]], FB_1 [[function_constant(33)]], FB_2 [[function_constant(34)]], FB_3 [[function_constant(35)]];\n"
+         "constant bool FB_4 [[function_constant(36)]], FB_5 [[function_constant(37)]], FB_6 [[function_constant(38)]], FB_7 [[function_constant(39)]];\n"
+         "constant bool OM_0_0 [[function_constant(64)]], OM_0_1 [[function_constant(65)]], OM_0_2 [[function_constant(66)]], OM_0_3 [[function_constant(67)]];\n"
+         "constant bool OM_0_4 [[function_constant(68)]], OM_0_5 [[function_constant(69)]], OM_0_6 [[function_constant(70)]], OM_0_7 [[function_constant(71)]];\n"
+         "constant bool OM_1_0 [[function_constant(72)]], OM_1_1 [[function_constant(73)]], OM_1_2 [[function_constant(74)]], OM_1_3 [[function_constant(75)]];\n"
+         "constant bool OM_1_4 [[function_constant(76)]], OM_1_5 [[function_constant(77)]], OM_1_6 [[function_constant(78)]], OM_1_7 [[function_constant(79)]];\n"
+         "struct VOut { float4 pos [[position]]; float4 m_4 [[user(locn4)]]; };\n"
+         "vertex VOut vs(uint i [[vertex_id]]) { VOut o; o.pos = float4(i == 1 ? 3.0 : -1.0, i == 2 ? 3.0 : -1.0, 0, 1); o.m_4 = float4((o.pos.x + 1.0) * 0.5, (1.0 - o.pos.y) * 0.5, 0, 1); return o; }\n"
+         "struct FOut { float4 c0 [[color(0)]]; uint4 c1 [[color(1)]]; };\n"
+         "fragment FOut fs() { return {float4(1, 0, 0, 1), uint4(7, 0, 0, 0)}; }\n"
+         "struct FOutF { float4 c0 [[color(0), function_constant(OM_0_0)]]; uint4 c1 [[color(1), function_constant(OM_1_1)]]; };\n"
+         "fragment FOutF main0_f(float4 fb0 [[color(0), function_constant(FB_0)]]) {\n"
+         "    FOutF o = {};\n"
+         "    if (OM_0_0) o.c0 = (FX_0 == 0 && FB_0) ? fb0 : float4(1, 0, 0, 1);\n"
+         "    if (OM_1_1) o.c1 = uint4(7, 0, 0, 0);\n"
+         "    return o;\n"
+         "}\n" options:nil error:&e];
+    CHECK(lib != nil, "int_tile_case inline shader compiles");
+    if (!lib) { fprintf(stderr, "int_tile_case shader error: %s\n", e.localizedDescription.UTF8String); return; }
+    NvProg *pr = [NvProg new]; NvShader *vs = [NvShader new], *fs = [NvShader new]; pr->sh[0] = vs; pr->sh[1] = fs;
+    vs->stage = 0; strcpy(vs->key, "0123456789abcdf0_b"); vs->fn = [lib newFunctionWithName:@"vs"]; vs->rf.pos_attr = -1; vs->rf.scr_locn = 1u << 4;
+    fs->stage = 1; strcpy(fs->key, "fedcba9876543219_b"); fs->fn = [lib newFunctionWithName:@"fs"];
+    fs->bflib = lib; fs->bflib_state = 1;
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=0, .aid=0, .dtt=MTLTextureType2D};
+    fs->rf.nfc = 1; fs->rf.fc_reg[0] = 0; fs->rf.fc_locn[0] = 4; fs->rf.fc_proj = 1;
+    fs->rf.nfo = 2; fs->rf.fo_color[0] = 0; fs->rf.fo_color[1] = 1;
+    fs->rf.color_known = 1; fs->rf.color_mask = 0x3;
+    tex_t flt, u32;
+    target(&flt, 99796);
+    target_format(&u32, 99797, NVN_FORMAT_R32UI, 1);
+    mtl_reg_tex(tid_flt, &flt, NULL); mtl_reg_tex(tid_int, &u32, NULL);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 2; R.rt.color[0] = &flt; R.rt.color[1] = &u32; S.chmask.mask = 0xffffffffu;
+    S.has_vp = 1; S.vp[0][0] = 0; S.vp[0][1] = 0; S.vp[0][2] = 4; S.vp[0][3] = 4;
+    // 1. Shader output classes match (target 0 float, target 1 uint), sampling integer target 1 -> fb_tile_plan refuses integer tile read (never builds a float read of R32Uint).
+    fs->rf.fcols_known = 1; fs->rf.fcols = 0x1; fs->rf.ucols = 0x2; fs->rf.scols = 0;
+    S.tex[1][0] = tid_int;
+    clear(MTLClearColorMake(1, 0, 0, 1));
+    uint64_t tile[4] = {0}; uint64_t waits = g_fb_tile_wait;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && tile[0] == 0 && g_fb_tile_wait == waits,
+          "fb_tile_plan refuses an integer attachment even when output classes match");
+    // 2. Sampling float target 0 while main0 declares float for integer target 1 -> pso_cls_cfmt rejects main0_f so typed_fn (main0_u) stays reachable.
+    fs->rf.fcols = 0x3; fs->rf.ucols = 0;
+    S.tex[1][0] = tid_flt;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && tile[0] == 0 && g_fb_tile_wait == waits,
+          "fb_tile_plan rejects main0_f when an integer target mismatches main0's declared output class");
+    // 3. When main0 declares uint for target 1 and only float target 0 is sampled -> tile read planning proceeds and its background pipeline builds cleanly.
+    fs->rf.fcols = 0x1; fs->rf.ucols = 0x2;
+    int tp0 = g_fb_tp_n;
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 0 && g_fb_tile_wait == waits + 1,
+          "fb_tile_plan allows float target 0 tile read when target 1 output class matches");
+    for (int i = 0; i < 1000; i++) { os_unfair_lock_lock(&g_fb_tp_lock); int done = g_fb_tp_n > tp0 && g_fb_tp[tp0].done; os_unfair_lock_unlock(&g_fb_tp_lock); if (done) break; usleep(10000); }
+    CHECK(g_fb_tp_n > tp0 && g_fb_tp[tp0].done && g_fb_tp[tp0].ps != nil,
+          "float tile-read pipeline beside matched uint target compiles cleanly");
+    CHECK(fb_tile_plan(pr, 0x3, tile) == 1 && (tile[0] & 1) && g_fb_tdesc.fbmask == 0x1,
+          "fb_tile_plan activates float target 0 tile read once built");
+    rp_end();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "int_tile_case GPU submission completed");
+    CHECK(!mtl_last_commit_error(), "int_tile_case GPU submission has no error");
+    printf("feedback integer tile guard: %s\n", before == failed ? "PASS" : "FAIL");
+    mtl_tex_release(&flt); mtl_tex_release(&u32);
+}
 // The channel mappings a tile read can stand for: the format's channels in place, the missing ones as they are or as the 0, 0, 1 a sample fills in
 static void swizzle_case(void) {
     MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG8Unorm width:4 height:4 mipmapped:NO]; d.usage = MTLTextureUsageShaderRead | MTLTextureUsagePixelFormatView;
@@ -1365,6 +1435,110 @@ static void real_depth_snap_case(NvProg *pr, int colour_pass, int stencil, int p
     mtl_tex_release(&depth);
     printf("real depth copy (%s, %s%s): %s\n", stencil ? "Depth32Float_Stencil8" : "Depth32Float", colour_pass ? "colour pass" : "depth-only pass", pending ? ", clear waiting" : "", before == failed ? "PASS" : "FAIL");
 }
+// A 2D depth attachment sampled through a texture2d_array<float> slot (Link's Awakening's grass-particle shadow caster c84eaa287598c61e_b) snapshots into a cached 1-slice 2D-array
+// view and reuses it across draws without per-draw fb_ds_before_write pass splits. Also covers: dual 2D + 2D-array bindings of the same depth attachment in one draw, a 1-slice
+// 2D-array depth attachment sampled as 2D, and an unbridgeable cube/3D slot (replaced by a zero dummy in encode_args) which must not trigger depth feedback or pass splits.
+static void depth_array_snap_case(id<MTLLibrary> lib) {
+    int before = failed;
+    NvProg *pr = [NvProg new]; NvShader *fs = [NvShader new]; pr->sh[1] = fs;
+    fs->stage = 1; strcpy(fs->key, "c84eaa287598c61e"); fs->fn = [lib newFunctionWithName:@"fd2a"];
+    fs->ae = [fs->fn newArgumentEncoderWithBufferIndex:0]; fs->arg_len = fs->ae.encodedLength;
+    fs->rf.nb = 1; fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=15, .aid=0, .dtt=MTLTextureType2DArray};
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [lib newFunctionWithName:@"v"]; pd.fragmentFunction = fs->fn;
+    pd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+    NSError *error = nil; id<MTLRenderPipelineState> pipe = [g_dev newRenderPipelineStateWithDescriptor:pd error:&error];
+    CHECK(pipe != nil, "2D-array depth sampling pipeline compiles"); if (!pipe) return;
+    tex_t output, depth = {.magic=MAGIC('T','E','X',0), .serial=99970};
+    id<MTLTexture> dst = target(&output, 99971);
+    depth.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_DEPTH32F_STENCIL8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dt = [g_dev newTextureWithDescriptor:tex_desc(&depth, 0)];
+    CHECK(dt != nil, "Depth32Float_Stencil8 attachment allocates"); if (!dt) { mtl_tex_release(&output); return; }
+    res_add(dt); mtl_tex_init(&depth); serial_put(depth.serial, dt);
+    mtl_reg_tex(658, &depth, NULL);
+    id<MTLBuffer> result = [g_dev newBufferWithLength:1024 options:MTLResourceStorageModeShared]; res_add(result);
+    state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+    R.has_rt = 1; R.rt.n = 0; R.rt.depth = &depth;
+    S.ds.dt = S.ds.dw = 1; S.tex[1][15] = 658;
+    // Clear depth to 0.5 in a depth-only shadow pass, then draw twice with the 2D-array depth sampler.
+    R.clear_d = 1; R.cd = 0.5; CHECK(rp_begin() != nil, "depth-only shadow pass opens");
+    uint64_t copies = g_fb_dsnaps, splits = g_fb_split;
+    fb_prepare(pr);
+    id<MTLTexture> view1 = g_fb_n == 1 ? g_fb_use[0] : nil;
+    CHECK(!g_enc && g_fb_n == 1 && view1 && view1.textureType == MTLTextureType2DArray && view1.arrayLength == 1 && !g_fb_dread && g_fb_dsnaps == copies + 1 && g_fb_split == splits + 1,
+          "2D depth attachment sampled as 2D array takes a single 2D-array snapshot view and leaves g_fb_dread clear");
+    // Overwrite the real depth target to 0.25 in the reopened shadow pass, then issue a second depth-writing draw: it must reuse the cached view without splitting.
+    R.clear_d = 0; CHECK(rp_begin() != nil, "shadow pass reopens after initial snapshot");
+    id enc1 = g_enc;
+    fb_prepare(pr);
+    CHECK(g_enc == enc1 && g_fb_n == 1 && g_fb_use[0] == view1 && !g_fb_dread && g_fb_dsnaps == copies + 1 && g_fb_split == splits + 1,
+          "second depth-writing draw reuses the cached 2D-array snapshot view with zero pass splits");
+    rp_end();
+    // Overwrite real depth to 0.25, then sample through encode_args with g_fb_seq active to verify the GPU reads the 0.5 snapshot via texture2d_array.
+    R.clear_d = 1; R.cd = 0.25; CHECK(rp_begin() != nil, "overwrite pass opens"); rp_end();
+    R.rt.n = 1; R.rt.color[0] = &output; R.rt.depth = NULL;
+    sample(fs, pipe);
+    uint64_t bound = *(uint64_t *)((uint8_t *)fs->ab_buf.contents + fs->ab_off);
+    CHECK(bound == view1.gpuResourceID._impl, "encode_args binds the 2D-array snapshot resource ID");
+    readback(dst, result, 0);
+    // Same draw binding the same depth texture to both a 2D slot and a 2D-array slot gets distinct typed views from one copy.
+    R.rt.n = 0; R.rt.color[0] = NULL; R.rt.depth = &depth;
+    fs->rf.nb = 2;
+    fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=15, .aid=0, .dtt=MTLTextureType2DArray};
+    fs->rf.b[1] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=14, .aid=1, .dtt=MTLTextureType2D};
+    fs->lists_nb = 0;
+    S.tex[1][14] = 658; S.tex[1][15] = 658;
+    g_fb_bar++;
+    CHECK(rp_begin() != nil, "dual-slot depth pass opens");
+    fb_prepare(pr);
+    CHECK(!g_enc && g_fb_n == 2 && !g_fb_dread && g_fb_dsnaps == copies + 2 &&
+          g_fb_use[0].textureType == MTLTextureType2DArray && g_fb_use[1].textureType == MTLTextureType2D,
+          "same draw sampling depth as both 2D array and 2D gets matching typed views from one snapshot");
+    // Unbridgeable mismatch (2D depth bound to a cube or 3D slot): encode_args binds a zero dummy, so fb_depth_rule must neither snapshot nor split.
+    fs->rf.nb = 1;
+    fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=13, .aid=0, .dtt=MTLTextureTypeCube};
+    fs->lists_nb = 0;
+    S.tex[1][13] = 658; S.tex[1][14] = 0; S.tex[1][15] = 0;
+    CHECK(rp_begin() != nil, "cube-mismatch pass opens");
+    id enc_cube = g_enc;
+    uint64_t snaps_before = g_fb_dsnaps, splits_before = g_fb_split;
+    fb_prepare(pr);
+    CHECK(g_enc == enc_cube && g_fb_n == 0 && !g_fb_dread && g_fb_dsnaps == snaps_before && g_fb_split == splits_before,
+          "2D depth in a cube slot (dummy-replaced) triggers neither snapshot nor g_fb_dread");
+    fb_prepare(pr);
+    CHECK(g_enc == enc_cube && g_fb_n == 0 && !g_fb_dread && g_fb_split == splits_before,
+          "subsequent depth-writing draw stays in the same pass with no fb_ds_before_write split");
+    rp_end();
+    // 1-slice 2D-array depth attachment sampled as 2D.
+    tex_t depth_arr = {.magic=MAGIC('T','E','X',0), .serial=99972};
+    depth_arr.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D_ARRAY, .format=NVN_FORMAT_DEPTH32F, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
+    id<MTLTexture> dta = [g_dev newTextureWithDescriptor:tex_desc(&depth_arr, 0)];
+    CHECK(dta != nil, "1-slice 2D-array Depth32Float attachment allocates");
+    if (dta) {
+        res_add(dta); mtl_tex_init(&depth_arr); serial_put(depth_arr.serial, dta);
+        mtl_reg_tex(659, &depth_arr, NULL);
+        R.rt.depth = &depth_arr;
+        fs->rf.b[0] = (nvn_rbind){.kind=NVN_RB_TEX, .reg=15, .aid=0, .dtt=MTLTextureType2D};
+        fs->lists_nb = 0;
+        S.tex[1][13] = 0; S.tex[1][15] = 659;
+        R.clear_d = 1; R.cd = 0.75; CHECK(rp_begin() != nil, "1-slice array depth pass opens");
+        fb_prepare(pr);
+        CHECK(!g_enc && g_fb_n == 1 && g_fb_use[0].textureType == MTLTextureType2D && !g_fb_dread,
+              "1-slice 2D-array depth attachment sampled as 2D snapshots into a 2D view");
+        mtl_tex_release(&depth_arr);
+    }
+    R.rt.depth = NULL; S.ds.dt = S.ds.dw = 0; S.tex[1][13] = S.tex[1][14] = S.tex[1][15] = 0;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "2D-array depth snapshot submission completed under Metal validation");
+    const uint8_t want[4] = {128, 0, 0, 255};
+    int ok = 1;
+    for (int y = 0; y < 4; y++) for (int x = 0; x < 4; x++) {
+        const uint8_t *px = (const uint8_t *)result.contents + y * 256 + x * 4;
+        ok &= abs((int)px[0] - (int)want[0]) <= 1 && px[1] == 0 && px[2] == 0 && px[3] == 255;
+    }
+    CHECK(ok, "2D-array depth snapshot samples the pre-overwrite 0.5 depth value");
+    mtl_tex_release(&depth); mtl_tex_release(&output);
+    printf("depth 2D-array snapshot & mismatch: %s\n", before == failed ? "PASS" : "FAIL");
+}
 // A colour snapshot taken while the attachment's clear still waits to be the load action of the pass the draw opens holds the clear: the attachment holds (10, 20, 30, 40) from the CPU,
 // the clear is red, and the draw writes the attachment it samples
 static void pending_clear_case(NvProg *pr) {
@@ -1612,6 +1786,7 @@ int main(int argc, char **argv) { @autoreleasepool {
         "fragment float4 fmp(constant AMP&a[[buffer(0)]]) {return a.source.sample(a.filter,float2(.5),level(2));}\n"
         "struct AMA {texture2d_array<float> source[[id(0)]];};\n"
         "fragment float4 fma2(constant AMA&a[[buffer(0)]]) {constexpr sampler s(coord::normalized,filter::linear,mip_filter::linear); return a.source.sample(s,float2(.5),1,level(2));}\n"
+        "fragment float4 fd2a(constant AMA&a[[buffer(0)]]) {constexpr sampler s(coord::normalized,filter::nearest); float d = a.source.sample(s,float2(.5),0).x; return float4(d,0,0,1);}\n"
         "struct AMC {texturecube<float> source[[id(0)]];};\n"
         "fragment float4 fmc2(constant AMC&a[[buffer(0)]]) {constexpr sampler s(coord::normalized,filter::linear,mip_filter::linear); return a.source.sample(s,float3(0,0,1),level(2));}\n"
         options:nil error:&error];
@@ -1637,6 +1812,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     depth_rect_case(pr);
     depth_after_write_case(pr,0); depth_after_write_case(pr,1);
     for (int pending = 0; pending < 2; pending++) for (int stencil = 0; stencil < 2; stencil++) { real_depth_snap_case(pr, 1, stencil, pending); real_depth_snap_case(pr, 0, stencil, pending); }
+    depth_array_snap_case(lib);
     pending_clear_case(pr);
     shape_case();
     same_draw_case(0); same_draw_case(1);
@@ -1655,6 +1831,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     if (pipeline) slot_case(pr, pipeline, 3, 3);
     image_view_case(pr);
     swizzle_case();
+    int_tile_case();
     if (argc == 2) { tile_case(argv[1]); fpos_case(argv[1]); tiled_case(argv[1]); om_case(argv[1]); }
     pool_depth_case();
     reuse_tables_case();

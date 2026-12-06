@@ -64,7 +64,12 @@ class StorageBounds(unittest.TestCase):
         import dmsh_rewrite
         plain = dmsh_rewrite.sparse_storage_inline(msl, 'cs')
         self.assertIn('\nstatic\nuint dmsh_sparse_storage_load(', plain)
-        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', dmsh_rewrite.sparse_storage_inline(plain, 'ms'))
+        self.assertIn(f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];', plain)
+        self.assertIn('if (!dm_sparse_live) return ', plain)
+        mesh = dmsh_rewrite.sparse_storage_inline(plain, 'ms')
+        self.assertIn('\nstatic inline __attribute__((always_inline))\nuint dmsh_sparse_storage_load(', mesh)
+        self.assertEqual(mesh.count('dm_sparse_off [[function_constant('), 1)
+        self.assertEqual(mesh.count('if (!dm_sparse_live)'), 1)
         kinds = {b['kind'] for b in binds}
         self.assertIn(abi.KIND_SBLEN, kinds)
         ubo = [b for b in binds if b['kind'] == abi.KIND_SBUF_UBO]

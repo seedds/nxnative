@@ -44,7 +44,7 @@ if 'ios' not in TARGETS: IOSOUT = None   # every side library, cache, cleanup an
 IOS_PULL = os.environ.get('DMSH_IOS_PULL') != '0'   # DMSH_IOS_PULL=0: no iOS pulling libraries, when nothing in the app reads them (the NSP script's ios_wants_pulling). The reflection is the same: its 'pull' comes from the variant, not from the compile
 if IOSOUT:
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); import ios_metal
-    IOSOUT = os.path.join(IOSOUT, 'b-' + CHAIN); os.makedirs(IOSOUT, exist_ok=True)
+    IOSOUT = os.path.join(IOSOUT, 'b-' + CHAIN); os.makedirs(os.path.dirname(IOSOUT), exist_ok=True)
 import shader_lib, romfs   # dm/tools (on the path shader_regressions puts it): the library's image, which this build writes (publish_library)
 for _d in [out] + ([IOSOUT] if IOSOUT else []):   # one chain version serves every game, so b-<V>/ alone does not keep two games' libraries apart
     _g = shader_lib.read_stamp(_d).get('game')
@@ -149,16 +149,20 @@ def cache_meta_path(key): return f'index/{key}.json'
 def cache_path(digest): return f'shader/{digest}'
 CAS_USED = '_b_cas.txt'   # in the Mac library directory b-<V>/: the cache_path digests of its last full build, one per line
 
-# A finished shader's outputs are staged in the cache, under a name of this output folder's, and leave the disk (commit); the image is written from them at the end (publish_library).
-# A stopped build leaves them there, and the next build of this folder clears them first: its shaders come back from the cache entries publish_cache wrote
+# A finished shader's outputs are written to a per-target scratch folder inside WORK (STAGE_DIR), staged in the cache under a name of the final output folder's,
+# and removed from scratch (commit); the image is written from the cache to the final output folder at the end (publish_library), so no loose per-shader files touch the output volume.
+# A stopped build leaves staged entries in the cache, and the next build of this folder clears them first: its shaders come back from the cache entries publish_cache wrote.
 STAGE = 'stage/' + hashlib.sha256(os.path.realpath(out).encode()).hexdigest()[:16]
+STAGE_DIR: dict[str, str] = {}   # per-target in-flight scratch folder inside WORK (w/out-mac, w/out-ios); falls back to label_dir(label) when unset
 def label_dir(label) -> str: return out if label == 'mac' else IOSOUT or ''   # '' when this build makes no iPhone libraries
+def stage_dir(label) -> str: return STAGE_DIR.get(label) or label_dir(label)
 
 def output(label, name):
     """An output file's bytes: on disk while its shader is in flight, else staged; for a partial build, a shader it does not build is read from the image it builds on. None when there is none"""
     try:
-        if label_dir(label):
-            with open(os.path.join(label_dir(label), name), 'rb') as f: return f.read()
+        sd = stage_dir(label)
+        if sd:
+            with open(os.path.join(sd, name), 'rb') as f: return f.read()
     except FileNotFoundError: pass
     data = STORE.get(f'{STAGE}/{label}/{name}')   # put before its file is removed (commit), so a file gone meanwhile is found here
     if data is not None or not want: return data
@@ -173,18 +177,19 @@ def output_of(label, name) -> bytes:   # an output its shader has just written o
     return data
 
 def commit(key='', names=None):
-    """A finished shader's files (<key>_*, or the names given) into the cache's stage, then off the disk once the stage has them: a cache that cannot take one (a full drive) rolls the whole batch back,
+    """A finished shader's files (<key>_*, or the names given) into the cache's stage, then off the disk once the stage has them: a cache that cannot take one (a full drive or a damaged cache reset) rolls the whole batch back,
     and all of them stay on disk, where publish_library finds them too"""
     staged = []
+    before = getattr(STORE, 'resets', 0)
     with STORE.batch():
         for label in ('mac', 'ios'):
-            d = label_dir(label)
-            if not d: continue
+            d = stage_dir(label)
+            if not d or not os.path.isdir(d): continue
             for n in (names if names is not None else [n for n in os.listdir(d) if n.startswith(key + '_')]):
                 p = os.path.join(d, n)
                 if n.startswith('.') or '.tmp' in n or not os.path.isfile(p): continue
                 STORE.put_file(f'{STAGE}/{label}/{n}', p); staged.append(p)
-    if not STORE.full:
+    if not STORE.full and getattr(STORE, 'resets', 0) == before:
         for p in staged: os.unlink(p)
 
 def publish_library(label, on_progress=None):
@@ -192,7 +197,20 @@ def publish_library(label, on_progress=None):
     (and its stamp, when the profile's inputs changed). Then the folder and the staged entries go. When the image cannot be written, a full build whose drive is out of space stops at once
     without unpacking loose files back onto the full drive; otherwise the staged outputs go back into the folder, which works as it is, and a folder restore that fails too removes what it
     wrote and stops the build"""
-    d = label_dir(label); image = shader_lib.image_of(d); prefix = f'{STAGE}/{label}/'
+    d = label_dir(label); sd = stage_dir(label); image = shader_lib.image_of(d); prefix = f'{STAGE}/{label}/'
+    def check_reset(remove_image=False):
+        if getattr(STORE, 'resets', 0) == globals().get('STAGE_RESETS', 0): return
+        if remove_image:
+            try: os.unlink(image)
+            except OSError: pass
+        if not want:
+            for stamp_dir in {d, sd}:
+                try: os.unlink(os.path.join(stamp_dir, dmsh_chain.STAMP))
+                except OSError: pass
+        STORE.delete_prefix(prefix)
+        sys.exit(f'[RED] the shader compile cache was reset during this build, dropping staged outputs; {image} was not written. '
+                 f'Run the build again (or set DMSH_CAS to a local drive if the build folder is on a network share)')
+    check_reset()
     files, share = {}, {}
     old = OLD_IMAGE.get(label)
     if old is not None:
@@ -203,23 +221,30 @@ def publish_library(label, on_progress=None):
             files[name] = str(old / name)
             share[name] = ('old', *old_img.entry(k)[:2])
     staged = STORE.blob_ids(prefix)
+    check_reset()
     for n, blob in staged.items():
         short = n[len(prefix):]
         files[short] = (lambda n=n: STORE.get(n))
         share[short] = ('blob', blob)
-    for n in os.listdir(d):
-        if not n.startswith('.') and '.tmp' not in n and os.path.isfile(os.path.join(d, n)):
-            files[n] = os.path.join(d, n)
-            share.pop(n, None)
+    for src_dir in (d, sd) if sd != d else (d,):
+        if not os.path.isdir(src_dir): continue
+        for n in os.listdir(src_dir):
+            if not n.startswith('.') and '.tmp' not in n and os.path.isfile(os.path.join(src_dir, n)):
+                files[n] = os.path.join(src_dir, n)
+                share.pop(n, None)
     try:
+        os.makedirs(os.path.dirname(image), exist_ok=True)
         if on_progress: shader_lib.write(files, image, on_progress=on_progress, share=share or None)
         else: shader_lib.write(files, image, share=share or None)
+        check_reset(remove_image=True)
     except (OSError, ValueError) as e:
+        check_reset(remove_image=True)
         cache_full = getattr(STORE, 'full', False)
         def stop(why, err2=None):
             if not want:
-                try: os.unlink(os.path.join(d, dmsh_chain.STAMP))
-                except OSError: pass
+                for stamp_dir in {d, sd}:
+                    try: os.unlink(os.path.join(stamp_dir, dmsh_chain.STAMP))
+                    except OSError: pass
             hint = ('The shader cache filled up earlier in this build, so only the shaders cached before that will be reused' if cache_full
                     else 'The shaders compiled so far are in the shader cache, and a build again in this work folder takes them from there')
             action = 'free space on the drive and build again' if errno.ENOSPC in (getattr(e, 'errno', None), getattr(err2, 'errno', None)) else 'fix the error and build again'
@@ -228,6 +253,13 @@ def publish_library(label, on_progress=None):
             stop(f'could not write {image}: {e}')
         written = []
         try:
+            os.makedirs(d, exist_ok=True)
+            if sd != d and os.path.isdir(sd):
+                for n in os.listdir(sd):
+                    src = os.path.join(sd, n)
+                    if n.startswith('.') or '.tmp' in n or not os.path.isfile(src): continue
+                    dst = os.path.join(d, n)
+                    if not os.path.exists(dst): shutil.copyfile(src, dst); written.append(dst)
             for n in staged:
                 dst = os.path.join(d, n[len(prefix):])
                 if not os.path.exists(dst) and STORE.to_file(n, dst): written.append(dst)
@@ -243,7 +275,8 @@ def publish_library(label, on_progress=None):
 
 def cache_outputs(key, digest, cached=False):
     root = cache_path(digest); files = {}
-    for label, directory in (('mac', out), ('ios', IOSOUT)):
+    for label in ('mac', 'ios'):
+        directory = stage_dir(label)
         if not directory: continue
         # fin(), paired vertex padding and the profile tables also need these on an iOS-only cache hit.
         required = [key + '_b.json'] + ([key + '_b.metal'] if label == 'mac' or key == dmsh_rt_compile.KEY else [])
@@ -261,7 +294,7 @@ def restore_cache(key, digest):
     if not found: return False
     root, files = found
     for label, names in files.items():
-        directory = out if label == 'mac' else IOSOUT
+        directory = stage_dir(label)
         for name in names:
             src = f'{root}/{label}/{name}'; dst = os.path.join(directory, name)
             if name.endswith('.json'):
@@ -292,7 +325,7 @@ def publish_cache(key, digest, rule_fp, code_fp):
     with STORE.batch():   # a stop leaves the whole entry or none of it
         for label, names in files.items():
             for name in names:
-                src = os.path.join(out if label == 'mac' else IOSOUT, name)
+                src = os.path.join(stage_dir(label), name)
                 if name.endswith('.json'):
                     value = json.load(open(src))
                     for field in ('fetch', 'vin', 'pull', 'alpha', 'logic', 'chain_metal_cut'):
@@ -302,7 +335,8 @@ def publish_cache(key, digest, rule_fp, code_fp):
         STORE.put(cache_meta_path(key), json.dumps({'digest': digest, 'rule_fp': rule_fp, 'code_fp': code_fp}).encode())
 
 def write_refl(key, refl, cut_targets=()):
-    for target, d in (('mac', out),) + ((('ios', IOSOUT),) if IOSOUT else ()):
+    for target in ('mac',) + (('ios',) if IOSOUT else ()):
+        d = stage_dir(target)
         recorded = MTL.with_compiler(target, refl)
         if target in cut_targets: recorded['chain_metal_cut'] = True
         atomic_json(os.path.join(d, key + '_b.json'), recorded)
@@ -317,7 +351,7 @@ def pull_finish(key, full, refl):
     MSL-keyed Metal cache with the chain's flags; reflection 'pull' names its entry points, the layout block's buffer index and the inputs. Shaders without stage inputs get none
     (their pipelines have no vertex descriptor anyway), nor does a shader the variant does not fit (stale libraries removed). Changes refl; the caller writes it"""
     if refl['stage'] != 'vs': return refl
-    libs = [os.path.join(out, key + '_bp.metallib')] + ([os.path.join(IOSOUT, key + '_bp.metallib')] if IOSOUT else [])
+    libs = [os.path.join(stage_dir('mac'), key + '_bp.metallib')] + ([os.path.join(stage_dir('ios'), key + '_bp.metallib')] if IOSOUT else [])
     refl.pop('pull', None)
     def drop():
         for p in libs:
@@ -346,7 +380,7 @@ def vin_finish(key, full, refl):
     """The shadow-input library <key>_bv of a vertex shader with integer inputs (dmsh_vin.py), compiled through the MSL-keyed Metal cache; reflection 'vin' names its entry points and
     the shadow attribute indices. Other shaders get none (stale libraries removed). Changes refl; the caller writes it"""
     if refl['stage'] != 'vs': return refl
-    libs = [os.path.join(out, key + '_bv.metallib')] + ([os.path.join(IOSOUT, key + '_bv.metallib')] if IOSOUT else [])
+    libs = [os.path.join(stage_dir('mac'), key + '_bv.metallib')] + ([os.path.join(stage_dir('ios'), key + '_bv.metallib')] if IOSOUT else [])
     refl.pop('vin', None)
     def drop():
         for p in libs:
@@ -380,7 +414,7 @@ def vs_libraries(key, msl, full):
     A shader whose unit does not build, or whose source is not of the shape vs_unit knows, gets the three compiles as before, each library from its own source, with a red line; so
     does one without a pulling library, with none. Returns the 'pull' and 'vin' reflection and the targets whose base library was cut from a unit. Raises CalledProcessError when the
     plain source does not compile."""
-    targets = [(t, d) for t, d in (('mac', out), ('ios', IOSOUT)) if d and t in TARGETS]
+    targets = [(t, stage_dir(t)) for t in ('mac', 'ios') if stage_dir(t) and t in TARGETS]
     cut_targets = set()
     pv, pinfo = dmsh_pull.variant(full); why = None
     if pv and isinstance(pinfo, dict):
@@ -418,7 +452,7 @@ def ps_libraries(key, msl, full, bindings):
     What does not build is left out, and only that: a unit whose readable-tile version does not build is compiled again without it, one that does not build at all gives <key>_b from the
     plain source, each with a red line. A library a shader does not get is removed (a stale one of an earlier build), and the host draws without it. → what the reflection says of them.
     Raises CalledProcessError when the plain source does not compile"""
-    targets = [(t, d) for t, d in (('mac', out), ('ios', IOSOUT)) if d and t in TARGETS]
+    targets = [(t, stage_dir(t)) for t in ('mac', 'ios') if stage_dir(t) and t in TARGETS]
     def drop(*suffixes):
         for _, d in targets:
             for s in suffixes:
@@ -835,12 +869,12 @@ def geometry_finish(key, w, j, c1):
                 'c1': c1.hex(), 'notes': res['notes'], 'drv_reads': dmsh_reflect.drv_reads(src), 'drv_unfillable': [],
                 'bindings': dmsh_reflect.reflect(key, 'gs', src, res), 'vertex_inputs': [], 'raster': {}}
         def save(suffix, text, meta):
-            path = os.path.join(out, key + suffix + '.metal'); open(path, 'w').write(text)
-            if 'mac' in TARGETS: MTL.compile('mac', path, os.path.join(out, key + suffix + '.metallib'))
-            atomic_json(os.path.join(out, key + suffix + '.json'), MTL.with_compiler('mac', meta))
+            path = os.path.join(stage_dir('mac'), key + suffix + '.metal'); open(path, 'w').write(text)
+            if 'mac' in TARGETS: MTL.compile('mac', path, os.path.join(stage_dir('mac'), key + suffix + '.metallib'))
+            atomic_json(os.path.join(stage_dir('mac'), key + suffix + '.json'), MTL.with_compiler('mac', meta))
             if IOSOUT:
-                MTL.compile('ios', path, os.path.join(IOSOUT, key + suffix + '.metallib'))
-                atomic_json(os.path.join(IOSOUT, key + suffix + '.json'), MTL.with_compiler('ios', meta))
+                MTL.compile('ios', path, os.path.join(stage_dir('ios'), key + suffix + '.metallib'))
+                atomic_json(os.path.join(stage_dir('ios'), key + suffix + '.json'), MTL.with_compiler('ios', meta))
         save('_bg' + str(t), src, refl)
         # Passthrough input without adjacency: a lean kernel the host can pair with the game's own vertex shader (dmsh_geometry.lean)
         if dmsh_geometry.passthrough(code) and t in (0, 1, 3):
@@ -880,7 +914,7 @@ def cross_msl(spv, msl):
 
 def finish(key, w, j, c1):
     name, k = loc[key]
-    msl = os.path.join(w, key + '.metal'); lib = os.path.join(out, key + '_b.metallib')
+    msl = os.path.join(w, key + '.metal'); lib = os.path.join(stage_dir('mac'), key + '_b.metallib')
     if j['stage'] == 'gs':   # keep the layer-only fold; other geometry runs as compute
         s = gs_slice(os.path.join(w, key + '.spv')) if not j.get('tf') else None
         if s:
@@ -966,7 +1000,7 @@ def finish(key, w, j, c1):
         except ValueError as e: return 'compute loop containment failed', str(e)[:160], None
         src = dmsh_rewrite.max_threads(src, j.get('local')); open(msl, 'w').write(src)   # the local size as the kernel's thread limit, so its pipeline allows the dispatch (see max_threads)
     if 'dmsh_raw_find' in src:
-        src = dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline)
+        src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
     if mesh and mesh['kind'] == 'ms':
@@ -1014,7 +1048,7 @@ def finish(key, w, j, c1):
         if j['stage'] == 'ps': return ps_libraries(key, msl, open(msl).read(), binds), set()
         if j['stage'] == 'vs': return vs_libraries(key, msl, open(msl).read())
         if 'mac' in TARGETS: MTL.compile('mac', msl, lib)
-        if 'ios' in TARGETS and IOSOUT: MTL.compile('ios', msl, os.path.join(IOSOUT, key + '_b.metallib'))
+        if 'ios' in TARGETS and IOSOUT: MTL.compile('ios', msl, os.path.join(stage_dir('ios'), key + '_b.metallib'))
         return {}, set()
     try: side, cut_targets = compile_targets()
     except subprocess.CalledProcessError as e:
@@ -1023,7 +1057,7 @@ def finish(key, w, j, c1):
         open(msl, 'w').write(plain); lay = fu = None; early_src = ''
         try: side, cut_targets = compile_targets()
         except subprocess.CalledProcessError as e: return 'metal failed', str(e)[:160], None
-    clone(msl, os.path.join(out, key + '_b.metal'))
+    clone(msl, os.path.join(stage_dir('mac'), key + '_b.metal'))
     entry = re.search(r'(vertex|fragment|kernel)\s+\S+\s+(\w+)\s*\(', src)
     dr = dmsh_reflect.drv_reads(src)
     refl = {'key': key + '_b', 'route': 'B', 'chain': CHAIN, 'dm_ctl': key, 'source': f'{name}#{k}', 'pc_paired': pc_of[key], 'stage': mesh['kind'] if mesh else j['stage'],
@@ -1072,11 +1106,12 @@ for _label, _d in (('mac', out), ('ios', IOSOUT)):
     if not want:
         shutil.rmtree(_d, ignore_errors=True); shader_lib.remove_image(_d)
     elif os.path.isfile(shader_lib.image_of(_d)): OLD_IMAGE[_label] = romfs.Path(shader_lib.image_of(_d))
-    os.makedirs(_d, exist_ok=True)
-    for _n in os.listdir(_d):   # a partial build over a folder (an older chain's, or one a stopped build left)
-        _m = OUT_KEY.match(_n)
-        if _m and owned_output(_m.group(1)): os.unlink(os.path.join(_d, _n))
-    if STAMP_BEFORE != INPUTS and os.path.exists(os.path.join(_d, dmsh_chain.STAMP)): os.unlink(os.path.join(_d, dmsh_chain.STAMP))
+    os.makedirs(os.path.dirname(_d), exist_ok=True)
+    if os.path.isdir(_d):
+        for _n in os.listdir(_d):   # a partial build over a folder (an older chain's, or one a stopped build left)
+            _m = OUT_KEY.match(_n)
+            if _m and owned_output(_m.group(1)): os.unlink(os.path.join(_d, _n))
+        if STAMP_BEFORE != INPUTS and os.path.exists(os.path.join(_d, dmsh_chain.STAMP)): os.unlink(os.path.join(_d, dmsh_chain.STAMP))
 STORE.delete_prefix(STAGE + '/')   # what a stopped build of this folder staged
 
 def sweep_work(root):
@@ -1097,6 +1132,10 @@ _work = os.environ.get('WORK') or tempfile.gettempdir()
 sweep_work(_work)
 w = tempfile.mkdtemp(prefix='dmsh_', dir=_work)
 with open(os.path.join(w, 'pid'), 'w') as _f: _f.write(str(os.getpid()))
+for _label in ('mac', 'ios'):
+    if label_dir(_label):
+        _sd = os.path.join(w, f'out-{_label}'); os.makedirs(_sd, exist_ok=True)
+        STAGE_DIR[_label] = _sd
 if SOURCE_ONLY:
     MTL = SourceOutputs()
 else:
@@ -1190,10 +1229,10 @@ def fin(key, wb):
             refl = json.loads(output_of('mac', key + '_b.json'))
             src = output_of('mac', key + '_b.metal').decode() if refl['stage'] in ('ps', 'vs') else ''
             if refl['stage'] == 'vs':
-                side, cut_targets = vs_libraries(key, os.path.join(out, key + '_b.metal'), src)
+                side, cut_targets = vs_libraries(key, os.path.join(stage_dir('mac'), key + '_b.metal'), src)
                 refl.update(side)   # stored without the side-library reflection (publish_cache)
                 write_refl(key, refl, cut_targets)
-            if refl['stage'] == 'ps': refl.update(ps_libraries(key, os.path.join(out, key + '_b.metal'), src, refl['bindings'])); write_refl(key, refl)   # stored without them (publish_cache)
+            if refl['stage'] == 'ps': refl.update(ps_libraries(key, os.path.join(stage_dir('mac'), key + '_b.metal'), src, refl['bindings'])); write_refl(key, refl)   # stored without them (publish_cache)
             return key, 'ok', '', refl
         if key in xerr or not os.path.exists(os.path.join(wb, key + '.spv')): return key, 'translation failed', xerr.get(key, 'no spv'), None
         result = (key,) + finish(key, wb, jobs[key], c1s[key])
@@ -1252,11 +1291,20 @@ if px:
     assert SERVED is not None; SERVED.start()
 # Two phases: paired vertex shaders read their pixel shaders' MSL (vs_pad), so they go last, in batches of their own, once every shader before them is finished. The next batch is
 # translated while this one is finished, and handed out before this one is done, so that no worker waits for the slowest shader of a batch; a batch's working folder goes when it is done
+STAGE_RESETS = getattr(STORE, 'resets', 0)   # resets before staging starts (startup / prefill) are harmless; any reset after this loses staged outputs
 batches = [b[i:i + BATCH] for b in ([k for k in keys if k not in PAIRS], [k for k in keys if k in PAIRS]) for i in range(0, len(b), BATCH)]
 res, busy = [], []   # busy: the batches handed out, oldest first: (working folder, futures)
 def collect(left):   # the results of the oldest batches handed out, until left are
     while len(busy) > left:
         wb, fs = busy.pop(0); res.extend(results(fs)); shutil.rmtree(wb, ignore_errors=True)
+        if getattr(STORE, 'resets', 0) != globals().get('STAGE_RESETS', 0):
+            if px: px.shutdown(cancel_futures=True)
+            shutil.rmtree(w, ignore_errors=True)
+            if PROGRESS:
+                try: os.unlink(PROGRESS)
+                except FileNotFoundError: pass
+            sys.exit('[RED] the shader compile cache was reset during this build, dropping staged outputs; stopping before publishing an incomplete library. '
+                     'Run the build again (or set DMSH_CAS to a local drive if the build folder is on a network share)')
 try:
     with cf.ThreadPoolExecutor(1) as tx, cf.ThreadPoolExecutor(NJ) as ex:
         nxt = tx.submit(translate, batches[0]) if batches else None
@@ -1284,7 +1332,7 @@ def rt_finish(plan):
         if hit:
             PRE_STATS['hit'] -= 1; PRE_STATS['miss'] += 1; PRE_STATS['pruned meanwhile'] += 1
         try:
-            refl = dmsh_rt_compile.build_library(plan, work=w, outputs={'mac': out, **({'ios': IOSOUT} if IOSOUT else {})},
+            refl = dmsh_rt_compile.build_library(plan, work=w, outputs={'mac': stage_dir('mac'), **({'ios': stage_dir('ios')} if IOSOUT else {})},
                 targets=TARGETS, xlate=XLATE, cross=SPIRV_CROSS, chain=CHAIN,
                 debug=os.environ.get('XLATE_DEBUG', '1') != '0', reduced=os.environ.get('XLATE_REDUCED', '1') == '1',
                 compile_metal=MTL.compile, with_compiler=MTL.with_compiler)
@@ -1319,12 +1367,12 @@ def mesh_finish(pair):
     vk, gk = pair
     vs, gs, gj = (output('mac', n) for n in (vk + '_b.metal', gk + '_bl3.metal', gk + '_bl3.json'))   # staged by now
     name = f'{vk}_{gk}_m3.metallib'
-    libs = [os.path.join(out, name)] + ([os.path.join(IOSOUT, name)] if IOSOUT else [])
+    libs = [os.path.join(stage_dir('mac'), name)] + ([os.path.join(stage_dir('ios'), name)] if IOSOUT else [])
     if gs is None or gj is None: MESH_STATS['no lean geometry kernel'] += 1; return   # not a lean passthrough (or not built in this build)
     if vs is None: MESH_STATS['missing a library'] += 1; return
     try: msl = dmsh_mesh.compose(vs.decode(), gs.decode(), json.loads(gj)['geometry']['capture_reads'])
     except ValueError as e: mesh_failed(pair, 'not composed', str(e)); return
-    msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_noinline(msl, 'ms'), 'ms')   # final mesh code: undo noinline/plain static inherited from the vertex/geometry libraries (see raw_noinline, sparse_storage_inline)
+    msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms')), 'ms')   # final mesh code: undo noinline/plain static inherited from the vertex/geometry libraries (see raw_noinline, raw_cache_by_value, sparse_storage_inline)
     path = os.path.join(w, f'{vk}_{gk}_m3.metal'); open(path, 'w').write(msl)
     try:
         if 'mac' in TARGETS: MTL.compile('mac', path, libs[0])
@@ -1342,7 +1390,6 @@ if _mesh:
         for _i, _f in enumerate(cf.as_completed([ex.submit(mesh_finish, p) for p in _mesh]), 1):
             _f.result()
             progress('compiling mesh libraries', _i, len(_mesh), force=_i == len(_mesh), unit='pairs')
-shutil.rmtree(w, ignore_errors=True)
 st = collections.Counter(r[1] for r in res)
 print(f'shaders {len(res)}: ok {st["ok"]}, ' + ', '.join(f'{k} {v}' for k, v in st.items() if k != 'ok'))
 print(f'shader cache: hit {PRE_STATS["hit"]}, rebuilt {PRE_STATS["miss"]}')
@@ -1376,19 +1423,19 @@ for e, n in nt.most_common(8): print(f'  queries without an answer {n:5d}  {e}')
 tm = collections.Counter(nn[len('translator: '):] for x in ok for nn in x['notes'] if nn.startswith('translator: '))   # the translator's own messages (dmsh_xlate Log): bindless reads resolved or removed, invalid encodings
 for e, n in tm.most_common(12): print(f'  translator {n:6d} in {sum(e in [nn[len("translator: "):] for nn in x["notes"]] for x in ok):5d} shaders  {e}')
 shader_regressions.report_losses(ok)
-json.dump([{'key': r[0], 'st': r[1], 'err': r[2]} for r in res], open(os.path.join(out, '_b_build.json'), 'w'), ensure_ascii=False)
+json.dump([{'key': r[0], 'st': r[1], 'err': r[2]} for r in res], open(os.path.join(stage_dir('mac'), '_b_build.json'), 'w'), ensure_ascii=False)
 if not want:   # a full build: the stamp, then the c1 guard and uniform read extent tables from these Mac outputs, into the profile folder (the host takes them only beside this stamp)
     # The per-shader cache entries this build used (cas/shader/<digest>), which the NSP script keeps when it prunes the others (prune_shader_cache). Only beside the Mac outputs:
     # every full build writes them, and the iOS folder goes whole into the IPA. Before the stamp, so a stamped folder always has its list
-    with open(os.path.join(out, CAS_USED + '.tmp'), 'w') as _f: _f.write(''.join(d + '\n' for d in sorted(set(digests.values()))))
-    os.replace(os.path.join(out, CAS_USED + '.tmp'), os.path.join(out, CAS_USED))
+    with open(os.path.join(stage_dir('mac'), CAS_USED + '.tmp'), 'w') as _f: _f.write(''.join(d + '\n' for d in sorted(set(digests.values()))))
+    os.replace(os.path.join(stage_dir('mac'), CAS_USED + '.tmp'), os.path.join(stage_dir('mac'), CAS_USED))
 # The libraries' images, from what this build staged (and for a partial build the images it builds on): the folders go, and what reads a library from here on reads the image
 _img_labels = [label for label in ('mac', 'ios') if label_dir(label)]
 for _label in _img_labels:
-    _d = label_dir(_label)
-    if not want: dmsh_chain.write_stamp(_d, GAME.id, INPUTS)
+    if not want: dmsh_chain.write_stamp(stage_dir(_label), GAME.id, INPUTS)
     _step = f'writing the {"Mac" if _label == "mac" else "iOS"} library image' if len(_img_labels) > 1 else 'writing the library image'
     publish_library(_label, on_progress=lambda done, total, size, step=_step: progress(step, done, total, force=done == total, unit='files', bytes=size))
+if 'w' in globals(): shutil.rmtree(w, ignore_errors=True)
 if not want: print(f'library stamp: game {GAME.id}, inputs {INPUTS}', flush=True)
 if not want:
     for _tool, _table, _step in (('c1_guard.py', 'c1_full.tsv', 'c1 guard'), ('cb_extent.py', 'cb_extent.tsv', 'uniform read extents')):

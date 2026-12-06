@@ -70,7 +70,7 @@ HLE_FORCE("_ZN2nn4nifm22GetCurrentProxySettingEPNS0_12ProxySettingE", "offline: 
 
 // The C entry points forward to the C++ library on Horizon. A repeated Initialize still takes a reference, and Finalize returns NotInitialized once they have all been released.
 // Shadow Generations drains these references before reinitializing SSL (main+0x12bf4e0); returning success from every Finalize leaves it spinning before the title screen.
-// In online mode (DM_NETWORK=online), releasing the last reference tears down the TLS backend's contexts and connections (hle_ssl_apple.m; weak no-op for tests without it).
+// Releasing the last reference tears down the TLS backend's contexts and connections (hle_ssl_apple.m; weak no-op for tests without it).
 enum { SSL_NOT_INITIALIZED = 0xca7b, SSL_ALREADY_INITIALIZED = 0x1927b };
 __attribute__((weak)) uint32_t dm_ssl_finalize(void) { return RES_OK; }
 static _Atomic uint64_t g_ssl_refs;
@@ -81,7 +81,7 @@ static Result ssl_finalize(void) {
     uint64_t refs = atomic_load(&g_ssl_refs);
     while (refs && !atomic_compare_exchange_weak(&g_ssl_refs, &refs, refs - 1)) {}
     if (!refs) return SSL_NOT_INITIALIZED;
-    if (refs == 1 && dm_net_online_enabled()) (void)dm_ssl_finalize();
+    if (refs == 1) (void)dm_ssl_finalize();
     return RES_OK;
 }
 HLE_FORCE("nnsslInitialize", "offline ssl initialization reference", Result, h_ssl_Initialize, void) { return ssl_init(); }

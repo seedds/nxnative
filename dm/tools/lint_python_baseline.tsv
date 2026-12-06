@@ -8,10 +8,8 @@ pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown
 pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/gfx/tools/cb_extent.py	reportOptionalOperand	1	Operator "<" not supported for "None"
 pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	1	Argument of type "str | None" cannot be assigned to parameter "file" of type "FileDescriptorOrPath" in function "open" Type "str | None" is not assignable to type "FileDescriptorOrPath" Type "None" is not assignable to type "FileDescriptorOrPath" "None" is not assignable to "int" "None" is not assignable to "str" "None" is not assignable to "bytes" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present "None" is incompatible with protocol "PathLike[bytes]" ...
-pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	2	Argument of type "str | None" cannot be assigned to parameter "a" of type "BytesPath" in function "join" Type "str | None" is not assignable to type "BytesPath" Type "str" is not assignable to type "BytesPath" "str" is not assignable to "bytes" "str" is incompatible with protocol "PathLike[bytes]" "__fspath__" is not present
 pyright	dm/gfx/tools/dmsh_build.py	reportAttributeAccessIssue	1	Cannot access attribute "items" for class "str" Attribute "items" is unknown
 pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	1	No overloads for "open" match the provided arguments
-pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	2	No overloads for "join" match the provided arguments
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_Name']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_Name']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_ParsedForm']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_ParsedForm']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['variants']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['variants']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
@@ -26,7 +24,6 @@ pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"read" is not 
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"write" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
 pyright	dm/gfx/tools/shader_split.py	reportSelfClsParameterName	5	Instance methods should take a "self" parameter
-pyright	dm/gfx/tools/smash_arc.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/gfx/tools/uepak.py	reportArgumentType	6	Argument of type "tuple[Any, Any, *tuple[Any, ...]] | Any" cannot be assigned to parameter "stop" of type "SupportsIndex" in function "__new__" Type "tuple[Any, Any, *tuple[Any, ...]] | Any" is not assignable to type "SupportsIndex" "tuple[Any, Any, *tuple[Any, ...]]" is incompatible with protocol "SupportsIndex" "__index__" is not present
 pyright	dm/gfx/tools/uepak.py	reportGeneralTypeIssues	1	Index 0 is out of range for type tuple[()]
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[15]" Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[15]"
@@ -66,7 +63,6 @@ pyright	dm/tools/docs_symptoms.py	reportOptionalMemberAccess	1	"group" is not a 
 pyright	dm/tools/gpuprof.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "value" of type "int" in function "__setitem__" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/tools/gpuprof.py	reportOptionalMemberAccess	1	"split" is not a known attribute of "None"
 pyright	dm/tools/make_ext_font.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
-pyright	dm/tools/nro_collect.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/tools/nro_collect.py	reportOptionalIterable	1	Object of type "None" cannot be used as iterable value
 pyright	dm/tools/nso_fnmap.py	reportMissingImports	1	Import "numpy" could not be resolved
 pyright	dm/tools/nvn_slots_got.py	reportOperatorIssue	1	Operator "+=" not supported for types "int | None" and "int" Operator "+" not supported for types "None" and "int"

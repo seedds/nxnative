@@ -62,3 +62,6 @@ null destination. Device bring-up is open.
   holds Monolith's startup reservation.
 - [Monolith's shader containers](../../../docs/reference/shaders.md#monolith-arh1-xbc1-and-hcpsslct-shader-containers)
   cover both archive indexes.
+- [Vertex-stage writes after earlier draws without a barrier](../../../docs/reference/rendering.md#vertex-stage-writes-after-earlier-draws-without-a-barrier)
+  were the foliage flicker (resolved): each batch's instance writer overwrote
+  the slots the previous batch still read.

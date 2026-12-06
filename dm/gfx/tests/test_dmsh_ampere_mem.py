@@ -240,6 +240,19 @@ class DynamicImages(Translated):
         self.assertEqual(b['cp_i3d_cb0_40000000_']['kind'], abi.KIND_IMG_POOL)
         self.assertIn('cp_i_tcb_4A_r32ui', msl)   # image slot 1 (c2 0x128), a 32-bit unsigned image
 
+    def test_image_load_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        load = (0x000f6200081e0f00, 0x6000040002047f97)         # SULD.P.2D.IGN R4, [R2], UR4
+        consume = (0x020ea200001ee000, 0x00000c04030c7593)      # add R4 into a bound image after the load's barrier
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, load, consume, EXIT)))
+        self.assertIn('array<texture2d<float>, 1048576> cp_i2d_cb0_40000000_', msl)
+
+    def test_image_store_takes_its_handle_from_a_uniform_register(self):
+        mov_handle = (0x000fe20000000000, 0x000000000c0473c2)   # R2UR UR4, R12
+        store = (0x0001e20008100f00, 0x6000040402007f9b)        # SUST.P.2D.IGN [R2], R4, UR4
+        msl = self.translate(b''.join(inst(*i) for i in (self.MOV_R12_C4, self.AND_R12, mov_handle, store, EXIT)))
+        self.assertIn('array<texture2d<float, access::write>, 1048576> cp_i2d_cb0_40000000_', msl)
+
     def test_images_come_after_the_separate_handles(self):   # 1 texture, 1 separate texture, 1 separate sampler from 0x10: word 12 (0x30) is image slot 1 still, past both tables (Star Fox's 1002069a331ceded)
         msl = self.translate(inst(*SUATOM) + inst(*EXIT), nvn2_cs=[0, 0, 1, 0x40, 0, 1, 1])
         self.assertIn('cp_i_tcb_4A_r32ui', msl)

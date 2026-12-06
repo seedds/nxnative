@@ -29,6 +29,27 @@ public struct PreferencesStore: Sendable {
         CFPreferencesAppSynchronize(cfDomain)
     }
 
+    /// `prewarm.upload`: whether the app contributes its prewarm list (PrewarmUpload.swift; on when unset), read at each start.
+    public var prewarmUpload: Bool {
+        get {
+            let cfDomain = domain as CFString
+            CFPreferencesAppSynchronize(cfDomain)
+            return (CFPreferencesCopyAppValue("prewarm.upload" as CFString, cfDomain) as? Bool) ?? true
+        }
+        nonmutating set {
+            let cfDomain = domain as CFString
+            CFPreferencesSetAppValue("prewarm.upload" as CFString, newValue as CFBoolean, cfDomain)
+            CFPreferencesAppSynchronize(cfDomain)
+        }
+    }
+
+    /// `prewarm.manifest.rows`: pipeline row count recorded by `PrewarmManifestUpdate` (0 when unset).
+    public var prewarmManifestRows: Int {
+        let cfDomain = domain as CFString
+        CFPreferencesAppSynchronize(cfDomain)
+        return (CFPreferencesCopyAppValue("prewarm.manifest.rows" as CFString, cfDomain) as? NSNumber)?.intValue ?? 0
+    }
+
     // MARK: - Launcher settings (`launcher.<ENV>`)
 
     /// Loads effective values for every setting in `settings`, respecting `envOverrides` (from player/bundle `env.txt`).

@@ -168,9 +168,9 @@ class FalcomPkg(unittest.TestCase):
     def test_corrupt_streams_are_reported_as_unreadable(self):
         good_zstd = ZSTD.compress(b'12345678')
         cases = (
-            ('bad_lz4', falcom_pkg([('a', bytes(0x200), 1, b'\xff' * 0x40)]), 'not an LZ4 block'),
+            ('bad_lz4', falcom_pkg([('a', bytes(0x200), 1, b'\xff' * 0x40)]), 'invalid LZ4 block'),
             ('bad_zstd_magic', falcom_pkg([('a', bytes(0x200), 0x10, b'xxxx')]), 'does not start with a zstd frame'),
-            ('bad_zstd_len', falcom_pkg([('a', bytes(4), 0x10, good_zstd)]), 'zstd stream length does not match'),
+            ('bad_zstd_len', falcom_pkg([('a', bytes(4), 0x10, good_zstd)]), 'does not end at its 0x4 raw bytes'),
             ('bad_stored_len', falcom_pkg([('a', bytes(0x10), 0, b'1234')]), 'stored bytes, the entry says'),
         )
         for label, data, why in cases:

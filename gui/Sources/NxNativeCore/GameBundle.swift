@@ -12,6 +12,17 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
     public let language: String
     public let commit: String?
     public let chain: String?
+    /// `DMLauncherCommands`: what the app's launcher does without the game (docs/frontends.md, Starting a game). An app without the key
+    /// starts the game whatever it is given, so a command is run only when listed here.
+    public let launcherCommands: [String]
+    /// `DMPrewarmUploadURL`: the app contributes its prewarm list when the player lets it (`prewarm.upload`).
+    public let prewarmUploadURL: String?
+    /// Whether this bundle is eligible for community prewarm manifest updates (single-program NVN app, matching `PrewarmManifestUpdate.available`).
+    public let supportsPrewarmManifest: Bool
+    /// Whether this bundle is eligible for automatic prewarm list uploads (single-program app with upload URL and `dm/shader_map.tsv`, matching `PrewarmUpload.available`).
+    public let supportsPrewarmUpload: Bool
+
+    public var canUpdatePrewarm: Bool { launcherCommands.contains("update-prewarm") }
     public let iconURL: URL?
     public let launcherJSONURL: URL?
     public let bundleEnvURL: URL
@@ -36,6 +47,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var playerEnvURL: URL {
         applicationSupportURL.appendingPathComponent("env.txt")
+    }
+
+    public var prewarmManifestURL: URL {
+        applicationSupportURL.appendingPathComponent("pso_manifest.tsv.gz")
     }
 
     public var logURL: URL {
@@ -90,6 +105,8 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         let language = (plist["DMLanguage"] as? String) ?? "en-US"
         let commit = plist["DMCommit"] as? String
         let chain = plist["DMChain"] as? String
+        let launcherCommands = plist["DMLauncherCommands"] as? [String] ?? []
+        let prewarmUploadURL = (plist["DMPrewarmUploadURL"] as? String).flatMap { $0.isEmpty ? nil : $0 }
         let execName = (plist["CFBundleExecutable"] as? String) ?? "nxnative"
         let executableURL = contentsURL.appendingPathComponent("MacOS/\(execName)")
 
@@ -98,6 +115,20 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         let launcherJSON = dmURL.appendingPathComponent("launcher.json")
         let launcherJSONURL = fm.isReadableFile(atPath: launcherJSON.path) ? launcherJSON : nil
         let bundleEnvURL = dmURL.appendingPathComponent("env.txt")
+        let isMultiProgram = fm.fileExists(atPath: dmURL.appendingPathComponent("programs.txt").path)
+            || fm.fileExists(atPath: dmURL.appendingPathComponent("programs.tsv").path)
+        let mslDirs = [
+            contentsURL.appendingPathComponent("PlugIns/ShaderLibraries.bundle/Contents/Resources/msl", isDirectory: true),
+            resourcesURL.appendingPathComponent("msl", isDirectory: true)
+        ]
+        let hasNVNShaders = fm.fileExists(atPath: dmURL.appendingPathComponent("c1_full.tsv").path)
+            || mslDirs.contains { dir in
+                (try? fm.contentsOfDirectory(atPath: dir.path))?.contains(where: { $0.hasPrefix("b-") }) ?? false
+            }
+        let supportsPrewarmManifest = !isMultiProgram && hasNVNShaders
+        let supportsPrewarmUpload = !isMultiProgram
+            && prewarmUploadURL != nil
+            && fm.fileExists(atPath: dmURL.appendingPathComponent("shader_map.tsv").path)
 
         var iconURL: URL?
         if let iconFile = plist["CFBundleIconFile"] as? String, !iconFile.isEmpty {
@@ -124,6 +155,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             language: language,
             commit: commit,
             chain: chain,
+            launcherCommands: launcherCommands,
+            prewarmUploadURL: prewarmUploadURL,
+            supportsPrewarmManifest: supportsPrewarmManifest,
+            supportsPrewarmUpload: supportsPrewarmUpload,
             iconURL: iconURL,
             launcherJSONURL: launcherJSONURL,
             bundleEnvURL: bundleEnvURL

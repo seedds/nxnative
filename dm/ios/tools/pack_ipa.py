@@ -18,7 +18,7 @@
 import argparse, atexit, collections, concurrent.futures as cf, ctypes, json, os, re, shutil, stat, struct, sys, tempfile, time, zipfile, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'tools'))
-import shader_lib
+import shader_lib, vol_space
 
 LEVEL = 6
 IDX_VERSION = 3
@@ -88,19 +88,7 @@ def clone(old, dst):   # clone the checked inode, even if its path was replaced;
     except (AttributeError, OSError): return False
 
 
-class Statfs64(ctypes.Structure):   # Darwin's statfs64 layout from sys/mount.h, including the fields after f_fstypename
-    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32), ('counts', ctypes.c_uint64 * 5), ('f_fsid', ctypes.c_int32 * 2),
-                ('f_owner', ctypes.c_uint32), ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32), ('f_fssubtype', ctypes.c_uint32),
-                ('f_fstypename', ctypes.c_char * 16), ('f_mntonname', ctypes.c_char * 1024), ('f_mntfromname', ctypes.c_char * 1024), ('reserved', ctypes.c_uint32 * 8)]
-
-
-def fs_type(root):
-    if sys.platform != 'darwin': return b''
-    fs = Statfs64()
-    try:
-        if ctypes.CDLL(None).statfs64(os.fsencode(root), ctypes.byref(fs)) == 0: return fs.f_fstypename
-    except (AttributeError, OSError): pass
-    return b''   # unknown identity: do not reuse
+def fs_type(root): return vol_space.statfs_type(root)   # unknown identity (b''): do not reuse
 
 
 class Zip:

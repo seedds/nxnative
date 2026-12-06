@@ -92,6 +92,7 @@ class Functions(unittest.TestCase):
             self.assertEqual(po.HOST_CONSTANTS['dm_border_off'], (216, True))   # dmsh_abi.h DMSH_BORDER_FC, set as nvn_mtl.m pre_fn sets it
             self.assertEqual(po.HOST_CONSTANTS['dm_blend_off'], (217, False))   # dmsh_abi.h DMSH_BLEND_OFF_FC: false in the pair archive so hybrid stand-ins serve every blend state
             self.assertEqual(po.HOST_CONSTANTS['dm_pool_mark_off'], (218, False))   # dmsh_abi.h DMSH_POOL_MARK_FC: false in the pair archive so hybrid stand-ins keep pool read marks
+            self.assertEqual(po.HOST_CONSTANTS['dm_sparse_off'], (219, True))   # dmsh_abi.h DMSH_SPARSE_OFF_FC: true in the pair/compute archive to match the common non-sparse fast path (nvn_mtl.m pre_fn, warm_task)
             self.assertEqual(po.HOST_CONSTANTS['dm_mwa3_fc'], (220, False))   # dmsh_abi.h DMSH_MWA_FC: off by default (issue #3405; DM_NVN_METALWA=1 opts in)
             self.assertEqual(po.host_constants('macos', '27.0')['dm_mwa3_fc'], (220, False))
             self.assertEqual(po.host_constants('macos', '26.0')['dm_mwa3_fc'], (220, False))
@@ -739,6 +740,111 @@ class Build(BuildCase):
             self.main('--batch-size','2','--os-min','27.0')
         self.assertEqual(observed, [('merge',2)])
 
+    @staticmethod
+    def _fake_macho(pre_metallib, metallib_size, wrapped=False):   # minimal 64-bit Mach-O with __TEXT,__metallib for pre_metallib_bytes / macho_offsets_ok tests
+        vmaddr = fileoff = 1024
+        addr = pre_metallib + (1 << 32) if wrapped else pre_metallib
+        off32 = pre_metallib & 0xFFFFFFFF
+        sect = struct.pack('<16s16sQQIIIIIIII', b'__metallib', b'__TEXT', addr, metallib_size, off32, 4, 0, 0, 0, 0, 0, 0)
+        seg = struct.pack('<II16sQQQQIIII', 0x19, 72 + len(sect), b'__TEXT', vmaddr, (addr - vmaddr) + metallib_size, fileoff, pre_metallib - fileoff + metallib_size, 1, 1, 1, 0) + sect
+        hdr = struct.pack('<IIIIIIII', 0xFEEDFACF, 0x0100000C, 0, 12, 1, len(seg), 0, 0)
+        return hdr + seg + b'\0' * max(0, pre_metallib + metallib_size - len(hdr) - len(seg))
+
+    def test_parts_of(self):   # runs of pieces by object bytes, total bytes, and pipelines, in group order; a piece larger than a part alone
+        d = self.t / 'pieces'; d.mkdir(); ps = []
+        for i, n in enumerate((3, 3, 3, 9, 1)): p = d / f'{i}.mtl4a'; p.write_bytes(b'x' * n); ps.append(p)
+        with mock.patch.object(po, 'PART_BYTES', 6), mock.patch.object(po, 'PART_OBJECT_BYTES', 6), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [1] * 5)], [['0', '1'], ['2'], ['3'], ['4']])
+        with mock.patch.object(po, 'PART_BYTES', 100), mock.patch.object(po, 'PART_OBJECT_BYTES', 100), mock.patch.object(po, 'PART_PIPELINES', 3):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of(ps, [2, 1, 1, 1, 1])], [['0', '1'], ['2', '3', '4']])
+        self.assertEqual(po.part_name('applegpu_g13s', 1), 'applegpu_g13s.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 1, 4), 'applegpu_g13s-part-01-of-04.mtl4a')
+        self.assertEqual(po.part_name('applegpu_g13s', 2, 4), 'applegpu_g13s-part-02-of-04.mtl4a')
+        # Mach-O pre-__metallib bytes bound 32-bit AIR_OBJECT / section_64 offsets independently of total size; wrapped section_64.offset is detected
+        m1, m2, bad = d / 'm1.mtl4a', d / 'm2.mtl4a', d / 'bad.mtl4a'
+        m1.write_bytes(self._fake_macho(2000, 1000))
+        m2.write_bytes(self._fake_macho(2000, 1000))
+        bad.write_bytes(self._fake_macho(2000, 1000, wrapped=True))
+        self.assertEqual(po.pre_metallib_bytes(m1), 2000)
+        self.assertTrue(po.macho_offsets_ok(m1))
+        self.assertFalse(po.macho_offsets_ok(bad))
+        with mock.patch.object(po, 'PART_BYTES', 10000), mock.patch.object(po, 'PART_OBJECT_BYTES', 3000), mock.patch.object(po, 'PART_PIPELINES', 100):
+            self.assertEqual([[p.stem for p in c] for c in po.parts_of([m1, m2], [1, 1])], [['m1'], ['m2']])
+
+    def test_groups_past_a_part_make_more_files(self):   # Metroid Prime 4 Beyond: one merge of its 131 groups opened, but Metal looked up none of its bases
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, observed = self.batched_runner()
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual([x for x in observed if x[0] == 'merge'], [('merge', 1)] * 3)
+            files = sorted(f.name for f in self.out.glob('*.mtl4a'))
+            self.assertEqual(files, ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text().split()[0], '3')
+            self.assertIn('files\tapplegpu_g18p 3\n', (self.out / 'archive.tsv').read_text())
+            self.assertFalse(list(self.work.glob('*.partial')))
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused (a library folder has no run key: the archive key and every file)
+            (self.work / 'run.key').unlink(missing_ok=True); self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')   # reused: the archive key and every file
+            self.assertEqual(len(observed), n)
+            (self.out / 'applegpu_g18p-part-03-of-03.mtl4a').unlink(); (self.work / 'run.key').unlink(missing_ok=True)   # a file missing: merged again from the cached groups
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            # Removing parts.<arch> while multi-part files exist must re-merge all parts, never keep a truncated subset
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.assertEqual(po.published_parts(self.out, self.work, 'applegpu_g18p'), [])
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')),
+                             ['applegpu_g18p-part-01-of-03.mtl4a', 'applegpu_g18p-part-02-of-03.mtl4a', 'applegpu_g18p-part-03-of-03.mtl4a'])
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})):   # the default limits: merged again, into one file
+            n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 3)])
+            self.assertEqual(sorted(f.name for f in self.out.glob('*.mtl4a')), ['applegpu_g18p.mtl4a'])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            self.assertNotIn('files\t', (self.out / 'archive.tsv').read_text())
+            # One file within all limits and no parts.<arch> record (a build from before parts): kept, and parts.<arch> written
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [])
+            self.assertEqual((self.work / 'parts.applegpu_g18p').read_text(), po.parts_text(1))
+            # Pre-parts single file with --part-pipelines override: must split, not reuse
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            self.main('--batch-size', '2', '--part-pipelines', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+            # Back to one file, then test pre-parts single file exceeding PART_PIPELINES or PART_BYTES: merged again into parts
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_PIPELINES', 2): self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            (self.work / 'parts.applegpu_g18p').unlink(); n = len(observed)
+            with mock.patch.object(po, 'PART_BYTES', 1), mock.patch.object(po, 'PART_OBJECT_BYTES', 1):
+                self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+            self.assertEqual(observed[n:], [('merge', 1)] * 3)
+            self.assertEqual(len(list(self.out.glob('*.mtl4a'))), 3)
+
+    def test_a_failed_part_merge_publishes_no_file(self):
+        bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(5)]
+        runner, _ = self.batched_runner()
+        merges = []
+        def run(cmd, **kw):
+            if 'metal-pack' in [str(c) for c in cmd]:
+                merges.append(cmd)
+                if len(merges) == 2: return subprocess.CompletedProcess(cmd, 1)   # the second file
+            return runner(cmd, **kw)
+        with mock.patch.object(self, 'fake_run', run), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'PART_PIPELINES', 2), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+        self.assertFalse((self.work / 'key.applegpu_g18p').exists())
+        # A merged output with a wrapped 32-bit Mach-O section offset is rejected before publication
+        with mock.patch.object(self, 'fake_run', runner), mock.patch.object(po, 'plan', return_value=(bases, [], {})), mock.patch.object(po, 'macho_offsets_ok', return_value=False), self.assertRaises(SystemExit):
+            self.main('--batch-size', '2', '--os-min', '27.0', '--no-compute')
+        self.assertFalse(list(self.out.glob('*.mtl4a')))
+        self.assertFalse(list(self.work.rglob('*.partial')))
+
     def test_groups_are_the_default_above_the_batch_size(self):
         bases = [('v_bp', f'vertex{i}', 'f_b', 'main0') for i in range(3)]
         for size, want in ((2, [('merge', 2)]), (3, [])):   # more bases than a group: groups, merged; as many: one compiler run, no merge
@@ -808,7 +914,7 @@ class Build(BuildCase):
 
     def test_low_disk_space_stops_before_metal_tt(self):   # Cruis'n Blast: a full volume made metal-tt fail with only "applegpu-nt command failed"
         self.work.mkdir(parents=True); (self.work / 'translate-0001').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
-        with mock.patch.object(po.shutil, 'disk_usage', return_value=shutil._ntuple_diskusage(1 << 40, 1 << 40, 300 << 20)), mock.patch.object(po.vol_space, 'important_bytes', lambda p: None), \
+        with mock.patch.object(po.vol_space, 'free_bytes', return_value=300 << 20), \
                 self.assertRaises(SystemExit) as e: self.main()
         self.assertIn('GB free', str(e.exception)); self.assertEqual(self.calls, [])
         self.assertEqual(sorted(p.name for p in self.work.iterdir()), ['bases.mtl4-json'])   # a failed run's temporaries cleared
@@ -819,8 +925,8 @@ class Build(BuildCase):
             if '-version' in cmd or '--show-sdk-version' in cmd: return self.fake_run(cmd)
             (self.work / 'translate-0001').mkdir(); (self.work / 'translate-0001/x').write_bytes(b'x'); (self.work / 'a.airp').write_bytes(b'x')
             return subprocess.CompletedProcess(cmd, 1)
-        usage = lambda _: shutil._ntuple_diskusage(1 << 40, 1 << 40, free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30)
-        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.shutil, 'disk_usage', usage), \
+        raw_free = lambda _: free_with_temporaries if (self.work / 'a.airp').exists() else 100 << 30
+        with mock.patch.object(po.subprocess, 'run', fail), mock.patch.object(po.vol_space, 'free_bytes', return_value=100 << 30), mock.patch.object(po.vol_space, 'raw_free_bytes', side_effect=raw_free), \
                 mock.patch.dict(os.environ, DM_GAMES_DIR=str(self.prof.parent)), contextlib.redirect_stdout(io.StringIO()), self.assertRaises(SystemExit) as e:
             po.main(['--game', '0100000000001000', '--msl', str(self.lib), '--out', str(self.out), '--work', str(self.work)])
         return str(e.exception), {p.name for p in self.work.iterdir()}

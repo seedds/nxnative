@@ -343,8 +343,9 @@ def build_job_steps(
         }
         steps: list[Step] = []
         if sys.platform == 'darwin' and shutil.which('xcrun'):
-            # Mount Xcode's cryptexd MetalToolchain once before parallel workers invoke xcrun metal.
-            steps.append(Step('Warm Metal toolchain', ['xcrun', '-sdk', 'macosx', 'metal', '--version']))
+            # Clear any poisoned $TMPDIR/xcrun_db (e.g. a prior sandboxed xcrun call that hit EPERM on
+            # cryptexd's MetalToolchain mount) and mount MetalToolchain once before parallel workers run.
+            steps.append(Step('Warm Metal toolchain', ['xcrun', '--kill-cache', '-sdk', 'macosx', 'metal', '--version']))
         steps.extend([
             Step('test_kpka (without DM_GAME)', [tool_python, 'dm/gfx/tests/test_kpka.py'], env={'DM_GAME': None}),
             Step('Python tool, iOS, and gfx tests', [tool_python, 'dm/tools/run_tool_tests.py', '-j', str(parallel)], env=tool_env),

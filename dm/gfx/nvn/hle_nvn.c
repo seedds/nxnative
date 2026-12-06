@@ -2984,7 +2984,10 @@ static void tsummary(uint64_t frame) {
 #define SRN 16
 static struct { uint64_t f; int n; const char *k[64]; double v[64]; } g_sr[SRN];
 static int g_slow = -1;
-static int slow_on(void) { if (g_slow < 0) g_slow = getenv("DM_SLOWFRAME") != NULL; return g_slow; }
+static int slow_on(void) {
+    if (g_slow < 0) { const char *e = getenv("DM_SLOWFRAME"); g_slow = e && *e && strcmp(e, "0") && strcmp(e, "off"); }
+    return g_slow;
+}
 static int frame_rec(void) { return g_tsv || slow_on(); }
 static void trow(uint64_t f, const char *name, double v) {
     if (g_tsv) fprintf(g_tsv, "%llu\t%s\t%.3f\n", f, name, v);
@@ -3976,26 +3979,34 @@ static _Atomic int g_nvp_count;   // mirror of g_nvp for lockless fast-path chec
 static pthread_mutex_t g_vp_mu = PTHREAD_MUTEX_INITIALIZER;
 static _Atomic uint64_t g_vp_gen;   // bumped per mapping request
 // Physical pages that have backed a sparse mapping. Retain them across unmaps,
-// since submitted work can still use the old Metal buffer. An overflow keeps
-// the conservative rule for CPU buffer reads.
-enum { VP_BACKING_N = 256 };
-static struct { uint64_t lo, hi; } g_vp_backing[VP_BACKING_N];
-static int g_vp_backing_n;
+// since submitted work can still use the old Metal buffer. Grow dynamically so
+// titles with hundreds of sparse mapping runs do not fall back to the
+// conservative overflow rule on every ordinary CPU buffer read.
+typedef struct { uint64_t lo, hi; } vp_backing_span;
+static vp_backing_span *g_vp_backing;
+static int g_vp_backing_n, g_vp_backing_cap;
 static void vpool_note_backing(uint64_t lo, uint64_t hi) {   // caller holds g_vp_mu
     if (g_vp_backing_n < 0 || lo >= hi) return;
-    int first = 0;
-    while (first < g_vp_backing_n && g_vp_backing[first].hi < lo) first++;
+    int first = 0, hi_i = g_vp_backing_n;
+    while (first < hi_i) {
+        int mid = first + (hi_i - first) / 2;
+        if (g_vp_backing[mid].hi < lo) first = mid + 1;
+        else hi_i = mid;
+    }
     int end = first;
     while (end < g_vp_backing_n && g_vp_backing[end].lo <= hi) end++;
     if (first < end) {
         if (g_vp_backing[first].lo < lo) lo = g_vp_backing[first].lo;
         if (g_vp_backing[end - 1].hi > hi) hi = g_vp_backing[end - 1].hi;
-    } else if (g_vp_backing_n == VP_BACKING_N) {
-        g_vp_backing_n = -1;
-        return;
+    } else if (g_vp_backing_n == g_vp_backing_cap) {
+        int ncap = g_vp_backing_cap ? g_vp_backing_cap * 2 : 256;
+        vp_backing_span *nb = realloc(g_vp_backing, (size_t)ncap * sizeof *nb);
+        if (!nb) { g_vp_backing_n = -1; return; }
+        g_vp_backing = nb;
+        g_vp_backing_cap = ncap;
     }
     memmove(g_vp_backing + first + 1, g_vp_backing + end, (size_t)(g_vp_backing_n - end) * sizeof *g_vp_backing);
-    g_vp_backing[first] = (typeof(*g_vp_backing)){lo, hi};
+    g_vp_backing[first] = (vp_backing_span){lo, hi};
     g_vp_backing_n += 1 - (end - first);
 }
 // Every mapping request's host range [lo, hi), by its generation: the replay turns the requests since its last look into notes for the textures they overlap (nvn_sparse_notes)

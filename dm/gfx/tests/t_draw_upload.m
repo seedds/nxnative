@@ -102,5 +102,61 @@ int main(void) { @autoreleasepool {
     assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
     assert(g_stat_pass - before == 2 && *(float *)vb == 0 && ((float *)vb)[1] == 1);
     assert(*(float *)ib == 0 && *(float *)mem == 0.25f);
+
+    // Small CPU-clean CopyBufferToBuffer into a uniform buffer inside an open pass
+    // defers through ubd without splitting the render pass, while a GPU-written source still splits.
+    id<MTLLibrary> ulib = [g_dev newLibraryWithSource:
+        @"#include <metal_stdlib>\nusing namespace metal;\n"
+         "struct A { constant float4 *u [[id(0)]]; };\n"
+         "vertex float4 uv(uint id [[vertex_id]]) { uint i=id%3; return float4(float2((i<<1)&2, i&2)*2-1, 0, 1); }\n"
+         "fragment float4 uf(constant A &a [[buffer(0)]]) { return *a.u; }" options:nil error:&err];
+    assert(ulib);
+    NvShader *uvs = [NvShader new], *ufs = [NvShader new]; NvProg *upr = [NvProg new];
+    uvs->fn = [ulib newFunctionWithName:@"uv"]; ufs->fn = [ulib newFunctionWithName:@"uf"]; ufs->stage = 1;
+    ufs->rf.nb = 1; ufs->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 1, .aid = 0, .fixw = 4};
+    ufs->rf.color_known = ufs->rf.color_mask = 1;
+    ufs->ae = [ufs->fn newArgumentEncoderWithBufferIndex:0]; ufs->arg_len = ufs->ae.encodedLength;
+    upr->sh[0] = uvs; upr->sh[1] = ufs;
+    prog_t uprog = {.magic = MAGIC('P','R','O','G'), .serial = 723}; serial_put(uprog.serial, upr);
+    uint64_t ubo = base + 24576, st1 = base + 25600, st2 = base + 26624;
+    float c1[4] = {0.25f, 0.5f, 0.75f, 1.0f}, c2[4] = {1.0f, 0.25f, 0.0f, 1.0f};
+    memcpy((void *)st1, c1, sizeof c1); memcpy((void *)st2, c2, sizeof c2);
+    memset((void *)ubo, 0, 256);
+    used = 0; before = g_stat_pass;
+    mtl_sub_begin();
+    R.rt.n = R.has_rt = 1; R.rt.color[0] = &target; R.clear_c[0] = 1;
+    state_bind_program(&(p_bind_program){.prog=&uprog, .stages=3});
+    p_bind_buf ubind = {.stage = 1, .index = 1, .addr = ubo, .size = 256};
+    state_bind_ubo(&ubind);
+    p_draw udraw = {.prim = 4, .first = 0, .count = 3};
+    record(OP_SCISSOR, &(p_scissor){0,0,2,2}, sizeof(p_scissor));
+    record(OP_DRAW, &udraw, sizeof udraw); // open pass with zeroed ubo
+    copy(st1, ubo, 256);
+    record(OP_DRAW, &udraw, sizeof udraw); // left half sees c1 via deferred copy
+    copy(st2, ubo, 256);
+    record(OP_SCISSOR, &(p_scissor){2,0,2,2}, sizeof(p_scissor));
+    record(OP_DRAW, &udraw, sizeof udraw); // right half sees c2 via deferred copy
+    record(OP_END, NULL, 0); mtl_exec(commands);
+    assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
+    [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+    printf("t_draw_upload ubd: left=(%u,%u,%u) right=(%u,%u,%u) passes=%llu\n",
+           pixels[0], pixels[1], pixels[2], pixels[8], pixels[9], pixels[10], (unsigned long long)(g_stat_pass - before));
+    assert(g_stat_pass - before == 1);
+    assert(pixels[0] == 64 && pixels[1] == 128 && pixels[2] == 191);
+    assert(pixels[8] == 255 && pixels[9] == 64 && pixels[10] == 0);
+    assert(!memcmp((const void *)ubo, (const void *)st2, sizeof c2));
+    // GPU-written source (via earlier copy) must NOT defer as CPU-clean: pass splits.
+    uint64_t gpu_src = base + 27648;
+    used = 0; before = g_stat_pass;
+    mtl_sub_begin();
+    copy(st1, gpu_src, 256);
+    record(OP_SCISSOR, &(p_scissor){0,0,4,2}, sizeof(p_scissor));
+    record(OP_DRAW, &udraw, sizeof udraw);
+    copy(gpu_src, ubo, 256);
+    record(OP_DRAW, &udraw, sizeof udraw);
+    record(OP_END, NULL, 0); mtl_exec(commands);
+    assert(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error());
+    [tex getBytes:pixels bytesPerRow:16 fromRegion:MTLRegionMake2D(0,0,4,2) mipmapLevel:0];
+    assert(g_stat_pass - before == 2 && pixels[0] == 64 && pixels[1] == 128 && pixels[2] == 191);
     return 0;
 } }

@@ -119,6 +119,10 @@ class WorkflowParsing(unittest.TestCase):
         )
         kpka = next(s for s in tool_steps if 'dm/gfx/tests/test_kpka.py' in s.cmd)
         self.assertEqual(kpka.env, {'DM_GAME': None})
+        warm = next((s for s in tool_steps if s.label == 'Warm Metal toolchain'), None)
+        if sys.platform == 'darwin':
+            assert warm is not None
+            self.assertEqual(warm.cmd, ['xcrun', '--kill-cache', '-sdk', 'macosx', 'metal', '--version'])
         runner = next(s for s in tool_steps if 'dm/tools/run_tool_tests.py' in s.cmd)
         assert runner.env is not None
         self.assertEqual(runner.env['DM_GAME'], check_ci.DEFAULT_GAME)

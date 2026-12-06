@@ -21,7 +21,9 @@
 # missing library or entry point, a function with a function constant other than HOST_CONSTANTS (the host builds that pipeline through the MTLDevice). One with the border corrections'
 # constant is specialized as for the bases, as the host's common dispatch and its prewarm take it (cps_new_b)
 # Output folder (what the app bundles as pso/, the host's DM_PSO_BUNDLE):
-#   <arch>.mtl4a     one archive per GPU architecture (applegpu_g18p = A19 / A19 Pro); the host opens the one named after its device's architecture
+#   <arch>.mtl4a     one archive per GPU architecture (applegpu_g18p = A19 / A19 Pro) when it fits in one file; the host opens the one named after its device's architecture
+#   <arch>-part-<NN>-of-<MM>.mtl4a   when the groups exceed one file (PART_OBJECT_BYTES, PART_BYTES, PART_PIPELINES: metal-pack's 32-bit AIR_OBJECT / section_64 offsets wrap at 4 GiB),
+#                    every file carries its number and total, 01 to MM; the host opens them all and takes none of the archive's bases for granted when one is missing or does not open
 #   prebuilt.tsv     what the archives cover, in the host's stamp format (pso_prebuild): chain version, depth mode, the pair lists' size and SHA-256. The host skips its prebuild when
 #                    it matches and a probe of a few bases finds them in the archive
 #   rest_pairs.tsv   the pairs the device still builds (only when there are any): those whose functions declare other constants, and those whose base metal-tt cannot compile
@@ -32,7 +34,8 @@
 # Each archive is made again only when its compiler inputs change (key.<arch> in the work folder): the complete pipeline configuration without library locations,
 # the referenced libraries' bytes, architecture, platform, minimum OS and metal-tt version. Chain/profile stamps are validated and refreshed independently.
 # More bases than --batch-size are compiled in sequential groups (batches.<arch>/<index>/ in the work folder, each cached by its own inputs) and merged with metal-pack: one metal-tt on
-# Super Mario Odyssey's 32,864 bases runs an 8 GB Mac out of paging space (docs/reference/shaders.md, Bounded groups for the offline pipeline compiler). The output is the same single file.
+# Super Mario Odyssey's 32,864 bases runs an 8 GB Mac out of paging space (docs/reference/shaders.md, Bounded groups for the offline pipeline compiler). The output is the same single file,
+# or uniformly numbered parts past PART_OBJECT_BYTES / PART_BYTES / PART_PIPELINES (docs/reference/shaders.md, A merged pipeline archive Metal cannot look up).
 # With compute pipelines, they and the bases are separate groups (batches.<arch>/c<index>/ and <index>/) merged the same way, so new pairs leave the compute pipelines compiled, and the
 # reverse. The compute groups are small (COMPUTE_BATCH) and run --jobs at a time: one metal-tt keeps about three cores busy.
 # Usage: pso_offline.py --msl <b-<chain> folder> --out <folder> --work <folder> [--game <id>] [--pairs <shader_pairs.tsv> [--pairs <pso_pairs.tsv>]] [--gpu g18p[,g17p]]
@@ -54,10 +57,10 @@ import romfs, shader_lib   # the libraries may be one file (shader_lib.py), read
 import dmsh_abi as abi, dmsh_side
 import vol_space   # the space metal-tt may write, with what APFS frees on demand
 
-# The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool value). dm_border_off is true (almost no draw binds a border twin);
-# dm_blend_off is false so one pulling base in the pair archive serves both blend_live = 0 and 1 draws as hybrid stand-ins (hybrid_get), while steady-state pipelines specialize it true
-# when both blend words are 0; dm_mwa3_fc is false by default (matching nvn_mtl.m mwa_on: opt-in via DM_NVN_METALWA=1 after issue #3405). A pair whose functions declare another
-# constant is left to the device (rest_pairs.tsv)
+# The function constants the host sets on a base or compute pipeline (nvn_mtl.m pre_fn / fn_load), by name: (index, bool value). dm_border_off and dm_sparse_off are true (almost no
+# draw or dispatch binds a border twin or a sparse virtual-pool storage buffer); dm_blend_off is false so one pulling base in the pair archive serves both blend_live = 0 and 1 draws as
+# hybrid stand-ins (hybrid_get), while steady-state pipelines specialize it true when both blend words are 0; dm_mwa3_fc is false by default (matching nvn_mtl.m mwa_on: opt-in via
+# DM_NVN_METALWA=1 after issue #3405). A pair whose functions declare another constant is left to the device (rest_pairs.tsv)
 def mwa_on(platform, osmin):
     """Whether the target OS uses KK3's ballot rewrite by default (nvn_mtl.m mwa_on): off by default until a macOS 26 / iOS-verified lowering is established (issue #3405)."""
     return False
@@ -73,7 +76,7 @@ def rop_f16_for(platform):
 
 
 def host_constants(platform='ios', osmin=None):
-    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
 
 
 HOST_CONSTANTS = host_constants()
@@ -82,6 +85,16 @@ BATCH = 1000   # bases per metal-tt run: Odyssey's largest compiler lifetime foo
 MAX_FAILED = 8   # pipelines of one group metal-tt may fail on before the run counts as failed (compile_isolating)
 COMPUTE_BATCH = 16   # compute pipelines per metal-tt run, JOBS runs at a time: one metal-tt keeps about 2-3 cores busy: Star Fox's 233 took 268 s in 16 groups against 453 s in one run (M5 Pro, background priority, a loaded Mac)
 JOBS = max(1, (os.cpu_count() or 2) // 2)
+# The most one archive file holds (parts_of). A metal-tt / metal-pack archive is a 64-bit Mach-O whose __AIR_DATA comes first, then __TEXT (__reflection, __vertex, __fragment / __compute,
+# __descriptor, and __metallib last). AIR_OBJECT records (36 bytes each) store 32-bit file offsets to __reflection and the shader code sections, and Mach-O section_64.offset is uint32_t
+# (max 4 GiB): once everything before __metallib crosses 4 GiB, those offsets wrap modulo 4 GiB and Metal fails lookups ("Internal error during archive lookup"). Metroid Prime 4 Beyond's
+# 131 groups (129,972 bases, 20.5 GB of pieces, 16.7 GB file) found 0 of 216 probed bases; 100 groups (13.1 GB) found only group 1's (162 of first 200 pairs); 66 groups (66,000 bases,
+# 8.8 GB file) and 33 found every base probed (M1 Pro, macOS 27.2.1, AIR-PACK 32023.922). Each part stays well below all three ceilings: 3 GiB of pre-__metallib bytes (over 1 GiB below
+# the 4 GiB 32-bit limit regardless of shader/library ratio), 7 GiB of total batch pieces (under the 8.8 GB verified ceiling even with zero deduplication), and 64,000 pipelines. An archive
+# within those limits stays a single <arch>.mtl4a file.
+PART_OBJECT_BYTES = 3 << 30
+PART_BYTES = 7 << 30
+PART_PIPELINES = 64000
 COLOUR = ('pixel_format', 'write_mask', 'blending_state', 'alpha_blend_operation', 'rgb_blend_operation', 'destination_alpha_blend_factor', 'destination_rgb_blend_factor',
           'source_alpha_blend_factor', 'source_rgb_blend_factor')
 
@@ -341,7 +354,7 @@ def run_key(a, archs, text, osmin):
     # Replacement and same-sized writes can preserve mtime. As in romfs._resolve, inode and ctime make those go through the content-based archive_key instead of reusing stale GPU code.
     inputs = {'format': 2, 'image': [os.path.realpath(image), st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns], 'pairs': hashlib.sha256(text).hexdigest(),
               'computes': None if a.no_compute else read_computes(a.shader_map, a.manifest), 'depth': a.depth, 'archs': archs, 'platform': a.platform, 'os_min': osmin, 'toolchain': tv,
-              'batch': a.batch_size, 'code': [[os.path.relpath(f, here), hashlib.sha256(Path(f).read_bytes()).hexdigest()] for f in code]}
+              'batch': a.batch_size, 'parts': [a.part_pipelines or PART_PIPELINES, PART_BYTES, PART_OBJECT_BYTES], 'code': [[os.path.relpath(f, here), hashlib.sha256(Path(f).read_bytes()).hexdigest()] for f in code]}
     return hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
 
 
@@ -351,14 +364,15 @@ def outputs(out, work, archs):
     return {'files': files, 'keys': {arch: (work / f'key.{arch}').read_text() if (work / f'key.{arch}').is_file() else None for arch in archs}}
 
 
-def run_reused(work, key, out, archs):
+def run_reused(work, key, out, archs, most=0):
     """Whether the last run had this key (run_key) and its outputs are as it left them → the note to print for each architecture, or None"""
     try: last = json.loads((work / 'run.key').read_text())
     except (OSError, ValueError): return None
     try:
         if not key or not isinstance(last, dict) or last.get('key') != key or last.get('outputs') != outputs(out, work, archs): return None
-        if any(k is None for k in last['outputs']['keys'].values()) or any(not (out / f'{arch}.mtl4a').is_file() for arch in archs): return None
-        return [f'pso_offline: {arch}: reused ({(out / f"{arch}.mtl4a").stat().st_size / 2**20:.0f} MB), the library and the lists as at the last run' for arch in archs]
+        files = {arch: published_parts(out, work, arch, most) for arch in archs}
+        if any(k is None for k in last['outputs']['keys'].values()) or not all(files.values()): return None
+        return [f'pso_offline: {arch}: reused ({files_note(files[arch])}), the library and the lists as at the last run' for arch in archs]
     except (OSError, KeyError, TypeError, AttributeError): return None
 
 
@@ -430,7 +444,7 @@ def compile_archive(js, part, work, arch, platform, osmin, count):
     with log_path.open('w') as log:
         r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
     if r.returncode or not part.is_file() or not part.stat().st_size:
-        free = shutil.disk_usage(work).free   # what was really left as it failed, not what APFS could still free
+        free = vol_space.raw_free_bytes(work)   # what was really left as it failed, not what APFS could still free
         clear_temporaries(work); part.unlink(missing_ok=True)
         text = f'[RED] pso_offline: metal-tt failed for {arch} (exit {r.returncode})'
         if free < 1 << 30: sys.exit(f'{text} ({free / 2**30:.1f} GB free on the volume of {work} when it failed: likely out of disk space): {log_path.read_text()[-2000:]}')
@@ -564,8 +578,115 @@ def groups_of(bases, computes, batch_size, compute_size=COMPUTE_BATCH):
     return groups
 
 
-def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH):
-    """Limit compiler input size, then combine every completed group into the usual single archive.
+def part_name(arch, n, total=1):   # file n (from 1) of an archive in total files: <arch>.mtl4a when total == 1, else <arch>-part-01-of-<total>.mtl4a ... -part-<total>-of-<total>.mtl4a;
+    # every part carries the count so any missing file (including part 1 or part 2 of 2) is detected and older hosts never partially open part 1 (nvn_mtl.m arch_plan / pso_bundle_open)
+    return f'{arch}.mtl4a' if total == 1 else f'{arch}-part-{n:02d}-of-{total:02d}.mtl4a'
+
+
+def pre_metallib_bytes(path):
+    """Bytes before __TEXT,__metallib in a metal-tt / metal-pack 64-bit Mach-O archive (the region addressed by 32-bit AIR_OBJECT and section_64 offsets, max 4 GiB).
+    Falls back to file size for non-Mach-O inputs (such as synthetic unit-test files)."""
+    size = path.stat().st_size
+    try:
+        with path.open('rb') as f:
+            hdr = f.read(32)
+            if len(hdr) < 32: return size
+            magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+            if magic != 0xFEEDFACF or sizeofcmds > size - 32: return size
+            cmds = f.read(sizeofcmds)
+        pos = 0
+        for _ in range(ncmds):
+            if pos + 8 > len(cmds): break
+            cmd, cmdsize = struct.unpack_from('<II', cmds, pos)
+            if cmdsize < 8 or pos + cmdsize > len(cmds): break
+            if cmd == 0x19 and cmdsize >= 72:   # LC_SEGMENT_64
+                segname, _, _, _, _, _, _, nsects, _ = struct.unpack_from('<16sQQQQIIII', cmds, pos + 8)
+                if segname.rstrip(b'\0') == b'__TEXT':
+                    spos = pos + 72
+                    for _ in range(nsects):
+                        if spos + 80 > pos + cmdsize: break
+                        sectname, _, _, _, offset = struct.unpack_from('<16s16sQQI', cmds, spos)
+                        if sectname.rstrip(b'\0') == b'__metallib': return offset
+                        spos += 80
+            pos += cmdsize
+    except OSError:
+        pass
+    return size
+
+
+def macho_offsets_ok(path):
+    """Whether every __TEXT section's 32-bit section_64.offset matches its 64-bit file offset (detects a 4 GiB uint32_t wrap in metal-pack output); True for non-Mach-O inputs."""
+    try:
+        size = path.stat().st_size
+        with path.open('rb') as f:
+            hdr = f.read(32)
+            if len(hdr) < 32: return True
+            magic, _, _, _, ncmds, sizeofcmds, _, _ = struct.unpack('<IIIIIIII', hdr)
+            if magic != 0xFEEDFACF or sizeofcmds > size - 32: return True
+            cmds = f.read(sizeofcmds)
+        pos = 0
+        for _ in range(ncmds):
+            if pos + 8 > len(cmds): break
+            cmd, cmdsize = struct.unpack_from('<II', cmds, pos)
+            if cmdsize < 8 or pos + cmdsize > len(cmds): break
+            if cmd == 0x19 and cmdsize >= 72:   # LC_SEGMENT_64
+                segname, vmaddr, _, fileoff, _, _, _, nsects, _ = struct.unpack_from('<16sQQQQIIII', cmds, pos + 8)
+                if segname.rstrip(b'\0') == b'__TEXT':
+                    spos = pos + 72
+                    for _ in range(nsects):
+                        if spos + 80 > pos + cmdsize: break
+                        _, _, addr, _, offset = struct.unpack_from('<16s16sQQI', cmds, spos)
+                        if addr - vmaddr + fileoff != offset: return False
+                        spos += 80
+            pos += cmdsize
+    except OSError:
+        return False
+    return True
+
+
+def parts_of(pieces, counts, most=0):
+    """The groups' pieces (in group order) in runs of at most PART_OBJECT_BYTES of pre-__metallib bytes, PART_BYTES of piece bytes, and PART_PIPELINES (most, when given) of
+    pipelines (counts, one per piece), one file each; a piece larger than a part has one of its own"""
+    chunks, size, obj, n, most = [], 0, 0, 0, most or PART_PIPELINES
+    for p, c in zip(pieces, counts):
+        b, ob = p.stat().st_size, pre_metallib_bytes(p)
+        if not chunks or size + b > PART_BYTES or obj + ob > PART_OBJECT_BYTES or n + c > most:
+            chunks.append([]); size = obj = n = 0
+        chunks[-1].append(p); size += b; obj += ob; n += c
+    return chunks
+
+
+def parts_record(work, arch): return work / f'parts.{arch}'
+
+
+def parts_text(n, most=0): return f'{n}\t{most or PART_PIPELINES}\t{PART_BYTES}\t{PART_OBJECT_BYTES}\n'   # parts.<arch>: how many files, by which limits
+
+
+def published_parts(out, work, arch, most=0, legacy_pipelines=None):
+    """The archive's files as the last run published them (parts.<arch> in the work folder), [] when one is missing, an extra file sits beside them, the limits changed, or a
+    pre-parts single file exceeds any limit (merged again from the cached groups). legacy_pipelines is passed only by main() (not run_reused) to allow reusing a pre-parts single file."""
+    single = out / part_name(arch, 1)
+    extra = [f for f in out.glob(f'{arch}-part-*.mtl4a') if f.is_file()]
+    try: n, *limits = parts_record(work, arch).read_text().split()
+    except OSError:
+        if legacy_pipelines is None or most or extra or legacy_pipelines > PART_PIPELINES: return []
+        if not single.is_file() or single.stat().st_size > PART_BYTES or pre_metallib_bytes(single) > PART_OBJECT_BYTES or not macho_offsets_ok(single): return []
+        return [single]
+    if not n.isdigit() or int(n) < 1 or parts_text(n, most).split()[1:] != limits: return []
+    total = int(n)
+    files = [out / part_name(arch, i, total) for i in range(1, total + 1)]
+    if total == 1 and extra: return []
+    if total > 1 and (single.is_file() or {f.name for f in extra} != {f.name for f in files}): return []
+    return files if all(f.is_file() for f in files) else []
+
+
+def files_note(files):   # '820 MB', or '16012 MB in 4 files'
+    return f'{sum(f.stat().st_size for f in files) / 2**20:.0f} MB' + (f' in {len(files)} files' if len(files) > 1 else '')
+
+
+def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain, batch_size, computes=(), jobs=1, compute_size=COMPUTE_BATCH, part_pipelines=0):
+    """Limit compiler input size, then combine every completed group into the usual single archive, or into one file per part (parts_of) when the groups exceed a part; returns
+    (failed_bases, failed_computes, partials) where partials holds [part] for one file or part_name(arch, 1..total, total) + '.partial' beside it for the caller to publish.
 
     This bounds input count, not memory: a single pipeline can still exceed Apple's compiler resources.
     On M2, merged archives passed archive-only lookups of two synthetic pipelines and all 32,864 Odyssey bases.
@@ -582,22 +703,31 @@ def compile_batches(lib_dir, bases, work, part, arch, platform, osmin, toolchain
         print(f'pso_offline: {arch}: batch {index}/{total}: ready ({"reused" if reused else "compiled"})', flush=True)
         fb, fc = read_failed(work / f'batches.{arch}' / name, arch); failed[0].extend(fb); failed[1].extend(fc)
         return piece
-    pieces = [one(i, *g) for i, g in enumerate(groups, 1) if g[1]]
+    base_groups, compute_groups = [(i, g) for i, g in enumerate(groups, 1) if g[1]], [(i, g) for i, g in enumerate(groups, 1) if not g[1]]
+    pieces = [one(i, *g) for i, g in base_groups]
     with concurrent.futures.ThreadPoolExecutor(max(1, jobs)) as pool:   # a failed group stops the build once the others under way have finished (their pieces stay cached)
-        futures = [pool.submit(one, i, *g) for i, g in enumerate(groups, 1) if not g[1]]
+        futures = [pool.submit(one, i, *g) for i, g in compute_groups]
         pieces += [f.result() for f in futures]
-    part.unlink(missing_ok=True)
+    chunks = parts_of(pieces, [len(g[1]) + len(g[2]) for _, g in base_groups + compute_groups], part_pipelines)
+    outs = [part] if len(chunks) == 1 else [part.with_name(part_name(arch, n, len(chunks)) + '.partial') for n in range(1, len(chunks) + 1)]
+    for p in outs: p.unlink(missing_ok=True)
     need, free = max(2 << 30, sum(p.stat().st_size for p in pieces)), vol_space.free_bytes(work)
     if free < need: sys.exit(f'[RED] pso_offline: {free / 2**30:.1f} GB free before merging; need at least {need / 2**30:.1f} GB')
-    print(f'pso_offline: {arch}: merging {total} batches', flush=True)
-    cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', *map(str, pieces), '-o', str(part)]
-    log_path = work / f'metal-pack.{arch}.log'
-    with log_path.open('w') as log:
-        r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
-    if r.returncode or not part.is_file() or not part.stat().st_size:
-        part.unlink(missing_ok=True)
-        sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
-    return failed
+    print(f'pso_offline: {arch}: merging {total} batches' + (f' into {len(chunks)} files, at most {PART_OBJECT_BYTES >> 30} GiB code/data, {PART_BYTES >> 30} GiB total, and {part_pipelines or PART_PIPELINES} pipelines each'
+                                                         if len(chunks) > 1 else ''), flush=True)
+    log_path = work / f'metal-pack.{arch}.log'; log_path.unlink(missing_ok=True)
+    for chunk, dst in zip(chunks, outs):
+        cmd = ['xcrun', '-sdk', sdk(platform), 'metal-pack', '-nthreads', '1', *map(str, chunk), '-o', str(dst)]
+        with log_path.open('a') as log:   # every file's merge, so a failed one keeps the lines of those before it
+            r = subprocess.run(cmd, stdout=log, stderr=subprocess.STDOUT, env=dict(os.environ, TMPDIR=str(work)))
+        if r.returncode or not dst.is_file() or not dst.stat().st_size:
+            for p in outs: p.unlink(missing_ok=True)
+            sys.exit(f'[RED] pso_offline: metal-pack failed for {arch} (exit {r.returncode}): {log_path.read_text()[-2000:]}')
+        if not macho_offsets_ok(dst):
+            sz = dst.stat().st_size
+            for p in outs: p.unlink(missing_ok=True)
+            sys.exit(f'[RED] pso_offline: metal-pack output for {arch} overflowed a 32-bit Mach-O section offset ({sz / 2**30:.2f} GiB)')
+    return (*failed, outs)
 
 
 # The prewarm lists' pipelines (--prewarm-host): the R rows' bases, which have a vertex layout, and the M rows' native task / mesh pipelines (metal-tt takes a mesh pipeline descriptor
@@ -909,6 +1039,7 @@ def main(argv=None):
     ap.add_argument('--os-min', help='minimum OS of the archives (default: iOS, the SDK\'s major version; macOS, this Mac\'s)')
     ap.add_argument('--script-only', action='store_true', help='write the script and the stamp, run no metal-tt')
     ap.add_argument('--batch-size', type=int, default=BATCH, help=f'compile sequential groups of at most N bases and merge with metal-pack, when there are more (default {BATCH}; 0: one compiler invocation)')
+    ap.add_argument('--part-pipelines', type=int, default=0, help=f'at most N pipelines in one archive file, the groups past it in more files (default {PART_PIPELINES}; and {PART_OBJECT_BYTES >> 30} GiB code/data, {PART_BYTES >> 30} GiB total)')
     ap.add_argument('--shader-map', action='append', help='shader_map.tsv: its compute shaders get pipelines (default: the profile\'s)')
     ap.add_argument('--manifest', action='append', help='pso_manifest.tsv: its C rows first (default: the profile\'s)')
     ap.add_argument('--no-compute', action='store_true', help='no compute pipelines, the bases alone')
@@ -917,6 +1048,7 @@ def main(argv=None):
                                            'pipelines from these libraries, and metal-tt compiles them for each --gpu (<arch>-prewarm-<NN>.mtl4a with its index); without it there are none')
     a = ap.parse_args(argv)
     if a.batch_size < 0: ap.error('--batch-size must be zero or positive')
+    if a.part_pipelines < 0: ap.error('--part-pipelines must be zero or positive')
     if a.game:
         sys.path.insert(0, str(Path(__file__).resolve().parents[2] / 'games')); import game
         g = game.load(a.game)
@@ -936,7 +1068,7 @@ def main(argv=None):
     t0 = time.time()
     osmin = a.os_min or (None if a.script_only and a.platform == 'ios' else os_min_default(a.platform))
     quick = None if a.script_only else run_key(a, archs, text, osmin)
-    if quick and (notes := run_reused(work, quick, out, archs)):
+    if quick and (notes := run_reused(work, quick, out, archs, a.part_pipelines)):
         print('\n'.join(notes))
         prewarm = update_prewarm(a, lib_dir, out, work, archs, zero)
         if prewarm is not None:
@@ -969,25 +1101,36 @@ def main(argv=None):
     keys = {arch: archive_key(configuration, libraries, arch, a.platform, osmin, tv) for arch in archs}
     del configuration   # the compiler reads the script from disk
     failed_bases, failed_computes = [], []   # what metal-tt could not compile for some architecture (compile_isolating): those pairs go to the device with rest
+    published = {}   # each architecture's archive files
     for arch, key in keys.items():
-        dst, kf = out / f'{arch}.mtl4a', work / f'key.{arch}'
-        if dst.is_file() and kf.is_file() and kf.read_text().strip() == key:
-            print(f'pso_offline: {arch}: reused ({dst.stat().st_size / 2**20:.0f} MB)')
+        dst, kf = out / part_name(arch, 1), work / f'key.{arch}'
+        files = published_parts(out, work, arch, a.part_pipelines, legacy_pipelines=len(bases) + len(computes))
+        if files and kf.is_file() and kf.read_text().strip() == key:
+            if not parts_record(work, arch).is_file():
+                parts_record(work, arch).write_text(parts_text(len(files), a.part_pipelines))
+            published[arch] = files
+            print(f'pso_offline: {arch}: reused ({files_note(files)})')
             fb, fc = read_failed(work, arch); failed_bases += fb; failed_computes += fc; continue
-        kf.unlink(missing_ok=True); dst.unlink(missing_ok=True)
-        part = work / f'{arch}.mtl4a.partial'; part.unlink(missing_ok=True)
+        kf.unlink(missing_ok=True); parts_record(work, arch).unlink(missing_ok=True)
+        for f in [dst, *out.glob(f'{arch}-part-*.mtl4a')]: f.unlink(missing_ok=True)
+        part = work / f'{arch}.mtl4a.partial'
+        for f in [part, *work.glob(f'{arch}-part-*.mtl4a.partial')]: f.unlink(missing_ok=True)
         t1 = time.time(); print(f'pso_offline: {arch}: metal-tt, {len(bases)} bases, {len(computes)} compute pipelines (minutes) ...', flush=True)
         if a.batch_size and len(groups_of(bases, computes, a.batch_size)) > 1:
-            fb, fc = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs)
+            fb, fc, partials = compile_batches(lib_dir, bases, work, part, arch, a.platform, osmin, tv, a.batch_size, computes, a.jobs, part_pipelines=a.part_pipelines)
         else:
             fb, fc = compile_isolating(lib_dir, bases, computes, js, part, work, arch, a.platform, osmin)
+            partials = [part]
         write_failed(work, arch, fb, fc); failed_bases += fb; failed_computes += fc
-        os.replace(part, dst); kf.write_text(key + '\n')
-        print(f'pso_offline: {arch}: {dst.stat().st_size / 2**20:.0f} MB in {time.time() - t1:.0f} s')
+        total = len(partials)
+        published[arch] = [out / part_name(arch, n, total) for n in range(1, total + 1)]
+        for src, target in zip(partials, published[arch]): os.replace(src, target)
+        parts_record(work, arch).write_text(parts_text(total, a.part_pipelines)); kf.write_text(key + '\n')
+        print(f'pso_offline: {arch}: {files_note(published[arch])} in {time.time() - t1:.0f} s')
+    keep = {f.name for files in published.values() for f in files}
     for f in out.glob('*.mtl4a'):   # a prewarm-only build has no pair archives, but still has the requested target GPUs; keep their files for publication to reuse
         if f.name.startswith('._'): continue
-        keep = f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.stem in archs
-        if not keep: f.unlink()
+        if not (f.stem.split('-prewarm-')[0] in gpus if '-prewarm-' in f.name else f.name in keep): f.unlink()
     write_changed(out / 'prebuilt.tsv', st)
     prewarm = update_prewarm(a, lib_dir, out, work, gpus, zero)
     rest = list(dict.fromkeys([*rest, *map(pair_of, failed_bases)]))   # the pairs the device still builds: those with function constants, then those metal-tt failed on
@@ -997,6 +1140,7 @@ def main(argv=None):
     write_changed(out / 'archive.tsv', f'# the pipeline archive made offline (dm/gfx/tools/pso_offline.py); the host reads prebuilt.tsv, not this file\narch\t{" ".join(archs)}\n'
                                      f'platform\t{a.platform}\t{osmin}\ntoolchain\t{tv}\nbases\t{len(bases)}\nrest\t{len(rest)}\ncompute\t{len(computes)}\n'
                                      f'failed\t{len(set(failed_bases))} bases, {len(set(failed_computes))} compute pipelines (metal-tt could not compile them: left to the device)\n'
+                                     + (f'files\t{" ".join(f"{arch} {len(files)}" for arch, files in sorted(published.items()))}\n' if any(len(f) > 1 for f in published.values()) else '')
                                      + (f'prewarm\t{prewarm}\n' if prewarm is not None else ''))
     save_run(work, quick, out, archs)
     return 0

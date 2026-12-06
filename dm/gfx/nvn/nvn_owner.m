@@ -487,10 +487,21 @@ int own_view_drop_stale(uint64_t k, id view) {
 int own_rename_locked(id from, id to, uint64_t serial) {
     nvn_hmap *tables[] = {&g_by_serial, &g_ghost}; int named = 0;
     for (unsigned j = 0; j < 2; j++) for (uint32_t i = 0; i < tables[j]->cap; i++) {
-        if (tables[j]->vals[i] != (__bridge void *)from) continue;
+        void *old = tables[j]->vals[i]; if (!old) continue;
+        id repl = nil;
+        if (old == (__bridge void *)from) repl = to;
+        else if ([(__bridge id)old conformsToProtocol:@protocol(MTLTexture)] && [to conformsToProtocol:@protocol(MTLTexture)]) {
+            id<MTLTexture> v = (__bridge id<MTLTexture>)old;
+            if (v.parentTexture == from) {
+                id<MTLTexture> dt = (id<MTLTexture>)to;
+                NSUInteger ns = v.textureType == MTLTextureType3D ? 1 : v.arrayLength * (v.textureType == MTLTextureTypeCube || v.textureType == MTLTextureTypeCubeArray ? 6 : 1);
+                repl = [dt newTextureViewWithPixelFormat:v.pixelFormat textureType:v.textureType levels:NSMakeRange(v.parentRelativeLevel, v.mipmapLevelCount) slices:NSMakeRange(v.parentRelativeSlice, ns) swizzle:v.swizzle];
+            }
+        }
+        if (!repl) continue;
         uint64_t k; memcpy(&k, tables[j]->keys + (size_t)i * tables[j]->klen, sizeof k);
-        void *old = tables[j]->vals[i]; tables[j]->vals[i] = (void *)CFBridgingRetain(to);
-        nvn_hmap *cnt = j == 0 ? &g_by_serial_held : &g_ghost_held; count_add(cnt, old, -1); count_add(cnt, (__bridge void *)to, 1);   // the count moves with the name
+        tables[j]->vals[i] = (void *)CFBridgingRetain(repl);
+        nvn_hmap *cnt = j == 0 ? &g_by_serial_held : &g_ghost_held; count_add(cnt, old, -1); count_add(cnt, (__bridge void *)repl, 1);   // the count moves with the name
         CFRelease(old); named |= k == serial;
     }
     for (uint32_t i = 0; i < g_tex_pins.cap; i++) if (g_tex_pins.vals[i]) { tex_pin *pin = g_tex_pins.vals[i]; if (pin->object == (__bridge void *)from) tex_pin_set(pin, to); }
@@ -611,9 +622,13 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
         for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
             uint64_t ck[2] = {k->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
             for (uint32_t j = 0; v && j < v->n && !over; j++) {
-                if (!memcmp(&v->e[j].k, k, sizeof *k) || v->e[j].k.off >= hi || v->e[j].end <= lo) continue;
+                int64_t start = v->e[j].k.off;
+                // Each entry is indexed in every cell it reaches. Check a pair once, in its first shared cell.
+                if ((MAX(lo, start) >> ALIAS_CELL) != c || start >= hi || v->e[j].end <= lo) continue;
                 void *x = nvn_hm_get(&g_alias, &v->e[j].k); own_use xu;
-                over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use;
+                // The writer already owns the same allocation. Releasing this descriptor would leave its backing resident.
+                over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use &&
+                       (!u.shared_storage || u.shared_storage != xu.shared_storage);
             }
         }
         if (!over) continue;

@@ -148,12 +148,12 @@ def fixture(out, mtl=None):   # Actual build reflection and libraries, starting 
     ns = {}
     exec(compile(_dmsh_build_imports(tree), 'dmsh_build.py', 'exec'), ns)
     ns.update(loc={key: ('synthetic', 0)}, pc_of={key: []}, out=str(out), w=str(work), CHAIN=dmsh_chain.version(),
-              IOSOUT=None, TARGETS={'mac'}, BF_WANT=set(), SIDE_STATS=collections.Counter(), BF_STATS=collections.Counter(),
+              IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, BF_WANT=set(), SIDE_STATS=collections.Counter(), BF_STATS=collections.Counter(),
               SPIRV_CROSS='synthetic-msl', XC=[], SOURCE_ONLY=False, clone=shutil.copyfile,
               subprocess=types.SimpleNamespace(run=lambda *a, **kw: subprocess.CompletedProcess(a, 0), CalledProcessError=subprocess.CalledProcessError),
               dmsh_pch=types.SimpleNamespace(spawn_run=lambda *a, **kw: subprocess.CompletedProcess(a, 0)),   # cross_msl and finish launch their tools through it
               MTL=mtl)
-    fns = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {'cross_msl', 'finish', 'ps_libraries', 'ps_omap', 'write_refl', 'atomic_json'}], type_ignores=[])
+    fns = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {'label_dir', 'stage_dir', 'cross_msl', 'finish', 'ps_libraries', 'ps_omap', 'write_refl', 'atomic_json'}], type_ignores=[])
     exec(compile(fns, 'dmsh_build.py', 'exec'), ns)
     status, reason, refl = ns['finish'](key, str(work), {'stage': 'ps', 'code': str(code)}, b'')
     if status != 'ok': raise AssertionError((status, reason))

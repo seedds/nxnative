@@ -536,10 +536,16 @@ static inline __attribute__((always_inline)) bool dm_lg_cap(thread uint& n, devi
     }}
     return false;
 }}
+// Metal 32023.922 on the M6 can generate a quadratic slowdown when an inline atomic
+// load shares a loop with device writes, even before the first poll.
+static __attribute__((noinline)) uint dm_lg_read_abort(device atomic_uint* abort)
+{{
+    return atomic_load_explicit(abort, memory_order_relaxed);
+}}
 static inline __attribute__((always_inline)) bool dm_lg_go(thread uint& n, device dm_loop_state& s, uint site)
 {{
     if (!dm_lg_cap(n, s, site)) return false;
-    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || atomic_load_explicit(s.abort, memory_order_relaxed) == 0u;
+    return (n & {LOOP_ABORT_EVERY - 1}u) != 0u || dm_lg_read_abort(s.abort) == 0u;
 }}
 '''
     return msl[:head.end()] + helper + msl[head.end():], sites
@@ -779,14 +785,70 @@ def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
     return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
 
+# Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
+# directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
+# and cream flower tips 4c7d6be5a7717c8d), regardless of Slot A/B declaration order (49406fa83 alone still failed on M2 Pro). Copying the cache references to local uints
+# on helper entry and writing them back before every return keeps the exact same semantics and 2-entry cache while changing LLVM SROA PHI promotion order so the helper-local
+# delta/skip PHIs precede the cache PHIs, which renders clean on M2 Pro. dmsh_raw_base (the coalescer, skipped on task/mesh stages) is left untouched.
+RAW_CACHE_HELPER = re.compile(
+    r'(?m)^(int|uint|float|void) (\w+)\(([^)\n]*\b(?:const )?device \w+& \w+(?:, (?:const )?device \w+& \w+)*(?:, thread uint& _\d+){10,12}[^)\n]*)\)\n\{\n'
+)
+def raw_cache_by_value(msl):
+    if 'dmsh_raw_find(' not in msl: return msl
+    out, pos = [], 0
+    for m in RAW_CACHE_HELPER.finditer(msl):
+        if m.group(2).startswith('dmsh_raw_base') or m.start() < pos: continue
+        end = msl.index('\n}\n', m.end()) + 1
+        body = msl[m.end():end]
+        if 'dmsh_raw_find(' not in body: continue
+        refs = re.findall(r'thread uint& (_\d+)', m.group(3))
+        if len(refs) not in (10, 12): continue
+        head = m.group(0)
+        for r in refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
+        back = ' '.join(f'p{r} = {r};' for r in refs)
+        new_body = re.sub(r'(?m)^(\s+)return\b', rf'\1{back}\n\1return', body)
+        if m.group(1) == 'void':
+            tail_lines = [ln.strip() for ln in new_body.splitlines() if ln.strip()]
+            if not tail_lines or not tail_lines[-1].startswith('return'):
+                new_body = new_body + f'    {back}\n'
+        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in refs) + new_body)
+        pos = end
+    return ''.join(out) + msl[pos:]
+
 # Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
 # Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
 # Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline
 # the helper on normal shaders while keeping giant shaders outlined. Keep always_inline on mesh shaders to avoid Apple's M1/M2 MachineOperand::setReg crash (same as raw_noinline).
-SPARSE_STORAGE_HELPER = re.compile(r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n(\w+ dmsh_sparse_storage_(?:load|store|address)\()')
+# Gate the sparse page-table fallback behind dm_sparse_off (abi.SPARSE_OFF_FC): when the host specializes dm_sparse_off = true (every bounded storage binding fits in its direct
+# Metal buffer), each helper folds to a trivial return and LLVM eliminates every call and page-table branch (Witcher 3 Switch 2 9d12b8f75054a4a2: 244 calls, ~2.75x faster on M6).
+SPARSE_LIVE_FC = (f'constant bool dm_sparse_off [[function_constant({abi.SPARSE_OFF_FC})]];\n'
+                  'constant bool dm_sparse_live = !is_function_constant_defined(dm_sparse_off) || !dm_sparse_off;\n')
+SPARSE_STORAGE_HELPER = re.compile(
+    r'\nstatic(?: inline __attribute__\(\(always_inline\)\))?\n'
+    r'(\w+ dmsh_sparse_storage_(load|store|address)\(([^)]*)\)\n\{\n)'
+)
 def sparse_storage_inline(msl, stage='cs'):
+    if 'dmsh_sparse_storage_' not in msl: return msl
     attr = ' inline __attribute__((always_inline))' if stage == 'ms' else ''
-    return SPARSE_STORAGE_HELPER.sub(lambda m: '\nstatic' + attr + '\n' + m.group(1), msl) if 'dmsh_sparse_storage_' in msl else msl
+    def sub(m):
+        head, kind, params = m.group(1), m.group(2), m.group(3)
+        end = m.end()
+        if msl[end:end + 28].lstrip().startswith('if (!dm_sparse_live)'):
+            return '\nstatic' + attr + '\n' + head
+        if kind == 'load':
+            parts = [p.strip() for p in params.split(',')]
+            ret = parts[-1].split()[-1] if len(parts) >= 4 else '0u'
+            guard = f'    if (!dm_sparse_live) return {ret};\n'
+        elif kind == 'store':
+            guard = '    if (!dm_sparse_live) return;\n'
+        else:
+            guard = '    if (!dm_sparse_live) return 0ul;\n'
+        return '\nstatic' + attr + '\n' + head + guard
+    out = SPARSE_STORAGE_HELPER.sub(sub, msl)
+    if 'dm_sparse_off' not in out:
+        k = out.index('\n', out.index('using namespace metal;')) + 1
+        out = out[:k] + SPARSE_LIVE_FC + out[k:]
+    return out
 
 # Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
 # Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.

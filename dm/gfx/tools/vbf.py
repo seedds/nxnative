@@ -4,6 +4,7 @@ Read members through romfs.open so archives inside a RomFS image need no extract
 """
 import struct
 import zlib
+from decomp import lz4_block
 from romfs import open
 
 
@@ -55,8 +56,5 @@ def block(data, n, name):
         if dec.eof and not dec.unconsumed_tail and len(out) == n: return out
     except zlib.error:
         pass
-    import lz4.block
-    try: out = lz4.block.decompress(data, uncompressed_size=n)
-    except lz4.block.LZ4BlockError: raise ValueError(f'{name}: invalid VBF compressed block (neither zlib nor LZ4)') from None
-    if len(out) != n: raise ValueError(f'{name}: VBF block size mismatch')
-    return out
+    try: return lz4_block(data, n, where=name)
+    except ValueError: raise ValueError(f'{name}: invalid VBF compressed block (neither zlib nor LZ4)') from None

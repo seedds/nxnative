@@ -27,9 +27,10 @@
 // of a won probe (not a scripted hold or a light GPU). Once armed, the next won probe keeps the GPU busy at the shortest hold too while a frame's GPU time stays above GPU_KEEP_LIGHT
 // of the period, and the keeper starts again there when it rises above GPU_KEEP_FIT; a sustain stops when the GPU stays under GPU_KEEP_LIGHT for GPU_KEEP_LIGHT_NS (a menu, an
 // interior), under the same conditions as a probe (allowed = 0), and when the frames step to a longer hold anyway. Arming lapses after GPU_KEEP_ARMED_NS at the shortest hold with no
-// sustain, so the keeper sleeps again until the next longer hold. A sustain the game still steps out of within GPU_KEEP_RELAPSE_NS on a controller fallback did not hold the shortest
+// sustain, so the keeper sleeps again until the next longer hold; the next won probe arms it again, as the relapse that armed it already showed the clock keeps the longer hold
+// (Tears of the Kingdom on an M3 Pro: without that, after each of 5 lapses in 219 minutes the next relapse took a won probe, a relapse about 3 s later and a second probe: 11 of 13 probes). A sustain the game still steps out of within GPU_KEEP_RELAPSE_NS on a controller fallback did not hold the shortest
 // hold: after GPU_KEEP_SUSTAIN_TRIES of those in a row, sustain is disarmed and cannot be armed for GPU_KEEP_SUSTAIN_COOL_NS, doubled after each further such run (a scripted hold ends
-// the sustain cleanly without counting as a failure). A game that never relapses after a won probe never sustains.
+// the sustain cleanly without counting as a failure); a disarm forgets the lapse, so arming again takes a relapse. A game that never relapses after a won probe never sustains.
 #pragma once
 #include <stdint.h>
 
@@ -74,6 +75,8 @@ typedef struct {
     uint64_t block_ns;  // sustain: the current wait after GPU_KEEP_SUSTAIN_TRIES failed sustains
     uint32_t relapses;  // sustain: times it was armed
     double relapse_s;   // sustain: seconds from the won probe to the longer hold that armed it last
+    int lapsed;         // sustain: arming lapsed (GPU_KEEP_ARMED_NS), so the next won probe arms it again; cleared when armed or disarmed by failed sustains
+    uint32_t rearms;    // sustain: times a won probe armed it again after a lapse
 } nvn_gpu_keep;
 
 static inline int nvn_gpu_keep_longer(const nvn_gpu_keep *k) { return k->p_min > 0 && k->period > k->p_min * GPU_KEEP_LONGER; }
@@ -110,6 +113,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         int ev = k->state == GPU_KEEP_PROBE ? GPU_KEEP_EV_WON : GPU_KEEP_EV_NONE;
         if (ev) {
             k->won++; k->state = GPU_KEEP_IDLE;
+            if (k->sustain && k->lapsed && !k->armed && allowed && now >= k->t_block) { k->armed = 1; k->lapsed = 0; k->rearms++; }   // a lapse remembers the relapse that armed it
             if (k->sustain && k->armed && allowed) { k->t_won = 0; nvn_gpu_keep_sustain_start(k, now); }
             else k->t_won = now ? now : 1;
         }
@@ -124,7 +128,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
             nvn_gpu_keep_sustain_end(k, now); return GPU_KEEP_EV_SUSTAIN_END;
         }
         if (k->state != GPU_KEEP_IDLE) return GPU_KEEP_EV_NONE;
-        if (now >= k->t_armed && now - k->t_armed >= GPU_KEEP_ARMED_NS) { k->armed = 0; return GPU_KEEP_EV_NONE; }   // lapsed: nothing to keep up for a while
+        if (now >= k->t_armed && now - k->t_armed >= GPU_KEEP_ARMED_NS) { k->armed = 0; k->lapsed = 1; return GPU_KEEP_EV_NONE; }   // lapsed: nothing to keep up for a while; the next won probe arms it again
         if (allowed && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3) { nvn_gpu_keep_sustain_start(k, now); return GPU_KEEP_EV_SUSTAIN; }
         return GPU_KEEP_EV_NONE;
     }
@@ -132,7 +136,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
         if (!nvn_gpu_keep_scripted(k)) {
             if (now >= k->t_state && now - k->t_state < GPU_KEEP_RELAPSE_NS) {
                 if (++k->fails >= GPU_KEEP_SUSTAIN_TRIES) {   // it does not hold the shortest hold here: disarmed, with a growing wait
-                    k->armed = 0; k->fails = 0;
+                    k->armed = 0; k->lapsed = 0; k->fails = 0;
                     k->block_ns = k->block_ns ? k->block_ns * 2 : GPU_KEEP_SUSTAIN_COOL_NS; k->t_block = now + k->block_ns;
                 }
             } else k->fails = 0;
@@ -142,7 +146,7 @@ static inline int nvn_gpu_keep_step(nvn_gpu_keep *k, uint64_t now, double gpu_ms
     }
     if (k->t_won) {   // the first longer hold after a won probe: a GPU-bound controller fallback soon after it arms sustain (not a scripted hold or a light GPU)
         if (k->sustain && !k->armed && !nvn_gpu_keep_scripted(k) && gpu_ms > GPU_KEEP_FIT * k->p_min * 1e3 && now >= k->t_won && now - k->t_won < GPU_KEEP_RELAPSE_NS && now >= k->t_block) {
-            k->armed = 1; k->t_armed = now; k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;
+            k->armed = 1; k->lapsed = 0; k->t_armed = now; k->relapses++; k->relapse_s = (now - k->t_won) / 1e9;
         }
         k->t_won = 0;
     }

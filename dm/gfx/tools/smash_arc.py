@@ -4,17 +4,14 @@ dm/tools/nro_collect.py (its NROs). The paths are only Hash40 values (CRC-32 of 
 import os, struct, sys
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from decomp import zstd_mod as _zstd_mod
 
 MAGIC = struct.pack('<Q', 0xABCDEF9876543210)
 ZSTD_MAGIC = bytes.fromhex('28b52ffd')
 
 
-def zstd_mod():   # compression.zstd from Python 3.14, its backport before (pip install backports.zstd), the same API
-    try: from compression import zstd
-    except ImportError:
-        try: from backports import zstd
-        except ImportError: sys.exit(f'[RED] Python {sys.version_info[0]}.{sys.version_info[1]} has no compression.zstd (3.14+): pip install backports.zstd')
-    return zstd
+def zstd_mod():
+    return _zstd_mod(exit_on_missing=True)
 
 
 def files(path, regions=False):

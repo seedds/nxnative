@@ -47,6 +47,7 @@ import json, os, re, struct, sys
 from typing import cast
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
 from romfs import os, open
+from decomp import lz4_block, zstd_block, zstd_mod
 
 PAK_MAGIC, ARCHIVE_VERSION = 0x5A6F12E1, 2
 JOB_MAGIC, OUT_MAGIC = 0x4a4f4d44, 0x524f4d44   # "DMOJ", "DMOR" (hle_oodle.c)
@@ -462,7 +463,7 @@ class Pak:
         elif e['method'] == 'Zstd':
             zstd = zstd_mod()
             decode = zstd_block; bad = (zstd.ZstdError,)
-        elif e['method'] == 'LZ4': import lz4.block; decode = lambda b, k: lz4.block.decompress(b, uncompressed_size=lz4_raw(b, k, path)); bad = (lz4.block.LZ4BlockError,)
+        elif e['method'] == 'LZ4': decode = lz4_block; bad = (ValueError,)
         elif not decode: raise ValueError(f'{path} is {e["method"]}-compressed in the pak')
         out, left = [], raw
         bsz = left if len(e['blocks']) == 1 else cast(int, e['block_size'])
@@ -475,26 +476,6 @@ class Pak:
             out.append(b); left -= k
         if left: raise ValueError(f'{self.path}: {path} decoded {raw - left:#x} bytes, not {raw:#x}')
         return b''.join(out)
-
-_ZSTD = None
-def zstd_mod():
-    global _ZSTD
-    if _ZSTD is None:
-        try: from compression import zstd
-        except ImportError:
-            import importlib
-            zstd = importlib.import_module('backports.zstd')
-        _ZSTD = zstd
-    return _ZSTD
-
-def zstd_block(b, k):
-    """One Zstandard frame bounded by the pak block's raw size, including frames without a content size."""
-    zstd = zstd_mod()
-    if k < 0: raise zstd.ZstdError(f'negative raw size {k:#x}')
-    z = zstd.ZstdDecompressor(); out = z.decompress(b, max_length=k + 1)
-    if not z.eof or z.unused_data or len(out) != k:
-        raise zstd.ZstdError(f'the frame does not end at its {k:#x} raw bytes')
-    return out
 
 def zlib_block(b, k):
     """A Zlib block of k raw bytes: inflated no further than k (a damaged stream could inflate about 1,000 times its size), short when the stream ends early"""
@@ -555,24 +536,16 @@ def decoded_archive(b, raws):
         ents += struct.pack('<QIIB', off, raw, raw, fr); off += raw
     return head + bytes(ents) + b[tail_at:a['code']] + b''.join(raws)
 
-LZ4_RATIO = 255   # the most an LZ4 block expands: a match-length byte of 255 adds 255 output bytes for one input byte, every other part of a sequence less
-def lz4_raw(b, k, where):
-    """The raw size of an LZ4 block, checked before lz4.block.decompress allocates it: a size from a damaged file can be up to 2^64"""
-    if k > LZ4_RATIO * len(b): raise ValueError(f'{where}: an LZ4 block of {len(b):#x} bytes cannot hold {k:#x}')
-    return k
-
 def lz4_shaders(b, a):
     """Every shader of an archive decoded as an LZ4 block (Unreal Engine 4.26 and later compress shaders with LZ4 unless the project picks another format: DRAGON QUEST VII Reimagined's
     64,949), or None when one of the compressed ones is no LZ4 block that decodes to its raw size as an LSLG record (Octopath Traveler 0's Oodle: the game's own decoder is needed)"""
-    import lz4.block
     out = []
     for off, size, raw, _ in a['shaders']:
         c = b[a['code'] + off:a['code'] + off + size]
         if size == raw: out.append(c); continue
-        if raw > LZ4_RATIO * len(c): return None   # more than an LZ4 block of this size can hold
-        try: d = lz4.block.decompress(c, uncompressed_size=raw)
-        except Exception: return None
-        if len(d) != raw or d[:4] != b'LSLG': return None
+        try: d = lz4_block(c, raw)
+        except ValueError: return None
+        if d[:4] != b'LSLG': return None
         out.append(d)
     return out
 
@@ -669,7 +642,7 @@ class Toc:
                 if not decode: raise ValueError(f'{self.path}: chunk {i} is Oodle-compressed and no decoder was given')
                 out.append(decode(d, raw))
             elif meth == 'Zlib': import zlib; out.append(zlib.decompress(d))
-            elif meth == 'LZ4': import lz4.block; out.append(lz4.block.decompress(d, uncompressed_size=raw))
+            elif meth == 'LZ4': out.append(lz4_block(d, raw, where=self.path))
             else: raise ValueError(f'{self.path}: compression method {meth} is not read')
         s = off - first * self.block_size
         return b''.join(out)[s:s + ln]

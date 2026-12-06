@@ -1,24 +1,21 @@
-// nn::ssl client entry points: under DM_NETWORK=online, TLS runs on the guest's own sockets (ssl_backend.h, hle_ssl_apple.m); offline and under DM_NETWORK=lan,
-// every hook keeps the offline answers hle_net.c and hle_offline.c gave before (a context's Create / Destroy succeed for DRAGON QUEST BUILDERS 2, main+0x861260,
-// and everything that needs the ssl service fails). The guest's Context and Connection objects are only keys of the backend's registry: the SDK's constructors still run,
-// while the destructors clean up any leaked backend entry in online mode and do nothing offline (where Create wrote no SDK fields). The ID getters are taken over because
-// the SDK's read a field that the real Create writes and these Create hooks never do; offline / LAN they answer what the SDK's would, ID 0. The C interface (nnssl*) takes
-// the same object pointer and arguments as the C++ member it stands for. Initialize / Finalize (reference-counted, calling dm_ssl_finalize on the last release in online mode)
-// and what the backend does not implement (internal and client PKI, CRLs, the built-in certificate store) stay in hle_net.c and hle_offline.c.
+// nn::ssl context setup and server certificate imports are local service operations in every network mode. TLS connections use the guest's sockets only under DM_NETWORK=online.
+// The SDK's constructors still run. The backend keys its context and connection state by the guest object's address, so the ID getters and destructors use that same registry.
+// Initialize / Finalize (reference-counted) and the unsupported service calls stay in hle_net.c and hle_offline.c.
 #include "hle.h"
 #include "net_socket.h"
 #include "ssl_backend.h"
 
-HLE_FORCE("_ZN2nn3ssl7ContextD1Ev", "nn::ssl: online mode drops the backend's context at this address; offline/LAN nothing to end (cut)", void, h_ssl_CtxD1, void *self) { if (dm_net_online_enabled()) (void)dm_ssl_context_destroy(self); }
-HLE_FORCE("_ZN2nn3ssl7ContextD2Ev", "nn::ssl: as Context's D1 (cut)", void, h_ssl_CtxD2, void *self) { if (dm_net_online_enabled()) (void)dm_ssl_context_destroy(self); }
+HLE_FORCE("_ZN2nn3ssl7ContextD1Ev", "nn::ssl: drop the backend's context at this address", void, h_ssl_CtxD1, void *self) { (void)dm_ssl_context_destroy(self); }
+HLE_FORCE("_ZN2nn3ssl7ContextD2Ev", "nn::ssl: as Context's D1", void, h_ssl_CtxD2, void *self) { h_ssl_CtxD1(self); }
 HLE_FORCE("_ZN2nn3ssl10ConnectionD1Ev", "nn::ssl: online mode drops the backend's connection at this address; offline/LAN nothing to end (cut)", void, h_ssl_CnD1, void *self) { if (dm_net_online_enabled()) (void)dm_ssl_connection_destroy(self); }
 HLE_FORCE("_ZN2nn3ssl10ConnectionD2Ev", "nn::ssl: as Connection's D1 (cut)", void, h_ssl_CnD2, void *self) { if (dm_net_online_enabled()) (void)dm_ssl_connection_destroy(self); }
-HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "nn::ssl: TLS in online mode; offline/LAN succeeds (cut)", Result, h_ssl_CtxCreate, void *self, unsigned version) { if (!dm_net_online_enabled()) { (void)self; (void)version; return RES_OK; } return dm_ssl_context_create(self, version); }
-HLE_FORCE("_ZN2nn3ssl14ContextPrivate6CreateENS1_10SslVersionE", "nn::ssl: TLS in online mode; offline/LAN succeeds (cut)", Result, h_ssl_CtxPrivCreate, void *self, unsigned version) { if (!dm_net_online_enabled()) { (void)self; (void)version; return RES_OK; } return dm_ssl_context_create(self, version); }
-HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "nn::ssl: TLS in online mode; offline/LAN succeeds (cut)", Result, h_ssl_CtxDestroy, void *self) { if (!dm_net_online_enabled()) { (void)self; return RES_OK; } return dm_ssl_context_destroy(self); }
-HLE_FORCE("_ZN2nn3ssl7Context12GetContextIdEPm", "nn::ssl: TLS in online mode; offline/LAN ID 0 (cut)", Result, h_ssl_CtxId, void *self, uint64_t *out) { if (!dm_net_online_enabled()) { (void)self; return (out ? *out = 0 : 0, RES_OK); } return dm_ssl_context_id(self, out); }
-HLE_FORCE("_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_ImpSrv, void *self, uint64_t *id, const char *bytes, unsigned size, int format) { if (!dm_net_online_enabled()) { (void)self; (void)bytes; (void)size; (void)format; return (id ? *id = 0 : 0, RES_FAIL); } return dm_ssl_import_server(self, id, bytes, size, format); }
-HLE_FORCE("_ZN2nn3ssl7Context9RemovePkiEm", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CtxRemovePki, void *self, uint64_t id) { if (!dm_net_online_enabled()) { (void)self; (void)id; return RES_FAIL; } return dm_ssl_remove_pki(self, id); }
+HLE_FORCE("_ZN2nn3ssl7Context6CreateENS1_10SslVersionE", "nn::ssl: create a TLS context", Result, h_ssl_CtxCreate, void *self, unsigned version) { return dm_ssl_context_create(self, version); }
+HLE_FORCE("_ZN2nn3ssl14ContextPrivate6CreateENS1_10SslVersionE", "nn::ssl: as Context::Create", Result, h_ssl_CtxPrivCreate, void *self, unsigned version) { return h_ssl_CtxCreate(self, version); }
+HLE_FORCE("_ZN2nn3ssl7Context7DestroyEv", "nn::ssl: destroy a TLS context", Result, h_ssl_CtxDestroy, void *self) { return dm_ssl_context_destroy(self); }
+HLE_FORCE("_ZN2nn3ssl7Context12GetContextIdEPm", "nn::ssl: return the context's ID, or 0 outside its lifetime", Result, h_ssl_CtxId, void *self, uint64_t *out) { return dm_ssl_context_id(self, out); }
+HLE_FORCE("_ZN2nn3ssl7Context15ImportServerPkiEPmPKcjNS0_17CertificateFormatE", "nn::ssl: parse and register certificates in the context", Result, h_ssl_ImpSrv, void *self, uint64_t *id, const char *bytes, unsigned size, int format) { return dm_ssl_import_server(self, id, bytes, size, format); }
+HLE_FORCE("_ZN2nn3ssl7Context15ImportClientPkiEPmPKcS4_jj", "nn::ssl: register an in-memory client identity for offline context setup", Result, h_ssl_ImpCli, void *self, uint64_t *id, const char *bytes, const char *password, unsigned size, unsigned password_size) { return dm_ssl_import_client(self, id, bytes, size, password, password_size); }
+HLE_FORCE("_ZN2nn3ssl7Context9RemovePkiEm", "nn::ssl: remove a certificate registration from the context", Result, h_ssl_CtxRemovePki, void *self, uint64_t id) { return dm_ssl_remove_pki(self, id); }
 HLE_FORCE("_ZN2nn3ssl10Connection6CreateEPNS0_7ContextE", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CnCreate, void *self, void *ctx) { if (!dm_net_online_enabled()) { (void)self; (void)ctx; return RES_FAIL; } return dm_ssl_connection_create(self, ctx); }
 HLE_FORCE("_ZN2nn3ssl10Connection7DestroyEv", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CnDestroy, void *self) { if (!dm_net_online_enabled()) { (void)self; return RES_FAIL; } return dm_ssl_connection_destroy(self); }
 HLE_FORCE("_ZN2nn3ssl10Connection19SetSocketDescriptorEi", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CnSock, void *self, int fd) { if (!dm_net_online_enabled()) { (void)self; (void)fd; return RES_FAIL; } return dm_ssl_set_socket(self, fd); }
@@ -57,9 +54,9 @@ HLE_FORCE("_ZN2nn3ssl10Connection13GetCipherInfoEPNS1_10CipherInfoE", "nn::ssl: 
 HLE_FORCE("_ZN2nn3ssl10Connection16SetNextAlpnProtoEPKhj", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CnAlpn, void *self, const uint8_t *protocols, unsigned size) { if (!dm_net_online_enabled()) { (void)self; (void)protocols; (void)size; return RES_FAIL; } return dm_ssl_set_alpn(self, protocols, size); }
 HLE_FORCE("_ZN2nn3ssl10Connection16GetNextAlpnProtoEPNS1_14AlpnProtoStateEPhPjj", "nn::ssl: TLS in online mode; offline/LAN fails (cut)", Result, h_ssl_CnGetAlpn, void *self, unsigned *state, uint8_t *buffer, unsigned *size, unsigned capacity) { if (!dm_net_online_enabled()) { (void)self; (void)state; (void)buffer; (void)size; (void)capacity; return RES_FAIL; } return dm_ssl_get_alpn(self, state, buffer, size, capacity); }
 // C interface
-HLE_FORCE("nnsslContextCreate", "nn::ssl C interface, as the C++ member; offline/LAN succeeds (cut)", Result, h_nssl_CtxCreate, void *self, unsigned version) { if (!dm_net_online_enabled()) { (void)self; (void)version; return RES_OK; } return h_ssl_CtxCreate(self, version); }
-HLE_FORCE("nnsslContextDestroy", "nn::ssl C interface, as the C++ member; offline/LAN fails (cut)", Result, h_nssl_CtxDestroy, void *self) { if (!dm_net_online_enabled()) { (void)self; return RES_FAIL; } return h_ssl_CtxDestroy(self); }
-HLE_FORCE("nnsslContextGetContextId", "nn::ssl C interface, as the C++ member; offline/LAN fails (cut)", Result, h_nssl_CtxId, void *self, uint64_t *out) { if (!dm_net_online_enabled()) { (void)self; (void)out; return RES_FAIL; } return h_ssl_CtxId(self, out); }
+HLE_FORCE("nnsslContextCreate", "nn::ssl C interface, as the C++ member", Result, h_nssl_CtxCreate, void *self, unsigned version) { return h_ssl_CtxCreate(self, version); }
+HLE_FORCE("nnsslContextDestroy", "nn::ssl C interface, as the C++ member", Result, h_nssl_CtxDestroy, void *self) { return h_ssl_CtxDestroy(self); }
+HLE_FORCE("nnsslContextGetContextId", "nn::ssl C interface, as the C++ member", Result, h_nssl_CtxId, void *self, uint64_t *out) { return h_ssl_CtxId(self, out); }
 HLE_FORCE("nnsslConnectionCreate", "nn::ssl C interface, as the C++ member; offline/LAN fails (cut)", Result, h_nssl_CnCreate, void *self, void *ctx) { if (!dm_net_online_enabled()) { (void)self; (void)ctx; return RES_FAIL; } return h_ssl_CnCreate(self, ctx); }
 HLE_FORCE("nnsslConnectionDestroy", "nn::ssl C interface, as the C++ member; offline/LAN fails (cut)", Result, h_nssl_CnDestroy, void *self) { if (!dm_net_online_enabled()) { (void)self; return RES_FAIL; } return h_ssl_CnDestroy(self); }
 HLE_FORCE("nnsslConnectionSetSocketDescriptor", "nn::ssl C interface, as the C++ member; offline/LAN fails (cut)", Result, h_nssl_CnSock, void *self, int fd) { if (!dm_net_online_enabled()) { (void)self; (void)fd; return RES_FAIL; } return h_ssl_CnSock(self, fd); }

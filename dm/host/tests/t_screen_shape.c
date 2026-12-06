@@ -11,6 +11,7 @@ void *hlecount_wrap(const char *kind, const char *name, void *fn) { (void)kind; 
 uint64_t resolve_import(module_t *m, const char *name) { (void)m; (void)name; return 0; }
 int hle_implements(const char *name) { (void)name; return 0; }
 int svc_nro_deactivate(module_t *m) { m->loaded = 0; return 1; }
+int dm_guest_file_map_bss(const char *name, void *base, size_t len) { (void)name; (void)base; (void)len; return 0; }
 static uint32_t present_w, present_h;
 void mtl_present_screen(uint32_t w, uint32_t h) { present_w = w; present_h = h; }
 

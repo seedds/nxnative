@@ -254,10 +254,10 @@ class RtCompile(unittest.TestCase):
         self.assertFalse(env['owned_output']('2' * 16))
         helper = SimpleNamespace(KEY=rt.KEY, cache_digest=Mock(return_value='digest'),
                                  build_library=Mock(side_effect=ValueError('bad RT module')))
-        env = lift('rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
+        env = lift('label_dir', 'stage_dir', 'rt_finish', dmsh_rt_compile=helper, TOOL_FP=b'', CODE_FP='', PROFILE_ROWS=b'',
                    digests={}, rule_fps={}, cache_lookup=Mock(return_value=(False, 'miss')),
                    restore_cache=Mock(), output_of=Mock(), publish_cache=Mock(), commit=Mock(),
-                   w='/tmp', out='/tmp/out', IOSOUT=None, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
+                   w='/tmp', out='/tmp/out', IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, XLATE='xlate', SPIRV_CROSS='cross',
                    CHAIN='chain', MTL=SimpleNamespace(compile=Mock(), with_compiler=Mock()),
                    PRE_STATS=Counter(), os=__import__('os'), json=json, subprocess=subprocess)
         self.assertEqual(env['rt_finish'](self.plan), ('rt_library', 'RT failed', 'bad RT module', None))
@@ -299,7 +299,7 @@ class RtCompile(unittest.TestCase):
                         (directory / (key + '_b' + ext)).write_text('test cache artifact')
                     if directory == out:
                         (directory / (key + '_b.metal')).write_text('test source artifact')
-            env = lift('cache_outputs', out=str(out), IOSOUT=str(ios), TARGETS={'mac', 'ios'},
+            env = lift('label_dir', 'stage_dir', 'cache_outputs', out=str(out), IOSOUT=str(ios), STAGE_DIR={}, TARGETS={'mac', 'ios'},
                        cache_path=lambda digest: digest, dmsh_rt_compile=rt, os=os)
             self.assertIsNotNone(env['cache_outputs']('a' * 16, 'digest'))
             self.assertIsNone(env['cache_outputs']('rt_library', 'digest'))
@@ -316,8 +316,8 @@ class RtCompile(unittest.TestCase):
                               keep: b'old unselected library', 'inputs.tsv': b'stamp'}, image)
             (out / 'rt_library_b.json').write_bytes(b'new catalog')
             store = SimpleNamespace(blob_ids=lambda prefix: {}, delete_prefix=Mock())
-            env = lift('owned_output', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
-                       label_dir=lambda label: str(out), STAGE='stage/test',
+            env = lift('owned_output', 'stage_dir', 'publish_library', want={'a' * 16}, dmsh_rt_compile=rt,
+                       label_dir=lambda label: str(out), STAGE='stage/test', STAGE_DIR={},
                        shader_lib=shader_lib, romfs=romfs, OLD_IMAGE={'mac': romfs.Path(image)},
                        OUT_KEY=re.compile(r'([0-9a-f]{16}|rt_library)_b'),
                        dmsh_chain=SimpleNamespace(STAMP='inputs.tsv'), STAMP_BEFORE='same', INPUTS='same',

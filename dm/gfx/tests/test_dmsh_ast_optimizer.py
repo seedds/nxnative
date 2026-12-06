@@ -36,6 +36,7 @@ class AstOptimizer(unittest.TestCase):
         cls.addClassCleanup(cls.tmp.cleanup)
         cls.work = Path(cls.tmp.name)
         command = [cls.dotnet, 'build', str(FIXTURE / 'AstOptimizer.csproj'), '-c', 'Release',
+                   '--disable-build-servers', '-p:UseSharedCompilation=false',
                    '--artifacts-path', str(cls.work / 'artifacts'), '-o', str(cls.work / 'bin')]
         if os.environ.get('DMSH_TEST_RYU_SRC'):
             command.append('-p:RyuSrc=' + str(Path(os.environ['DMSH_TEST_RYU_SRC']).resolve()))

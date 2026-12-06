@@ -165,6 +165,29 @@ def add_file(image, parent, name, data):
         out.seek(0); out.write(HEAD.pack(MAGIC, end + len(data), len(index), image.count + 1))
 
 
+def lowercase_tree(image, parent):
+    """Lowercase ASCII names below a directory in a private image copy, keeping all file extents."""
+    if image.entry(parent)[-2]:
+        raise NotADirectoryError(image.path)
+    pending = [(0, b'', parent == 0)]
+    table, names = bytearray(), bytearray()
+    for key, name, lower in pending:
+        a, b, _, _, kind, flags = image.entry(key)
+        if not kind:
+            children = sorted((image.name(k).lower() if lower else image.name(k), k) for k in range(a, a + b))
+            if any(left[0] == right[0] for left, right in zip(children, children[1:])):
+                raise ValueError(f'case collision in RomFS directory {image.name(key)!r}')
+            a = len(pending)
+            pending.extend((k, child, lower or k == parent) for child, k in children)
+        table += ENT.pack(a, b, len(names), len(name), kind, flags)
+        names += name
+    index = table + names
+    end = image.stat.st_size - len(image.index)
+    with open(image.path, 'r+b') as out:
+        out.seek(end); out.write(index); out.truncate()
+        out.seek(0); out.write(HEAD.pack(MAGIC, end, len(index), image.count))
+
+
 def pack(src, dst, reuse=False):
     src, dst = os.fspath(src), os.fspath(dst)
     ents = entries(src)

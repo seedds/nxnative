@@ -13,18 +13,15 @@ LZ4 (the uncompressed size as a big-endian u32, then one LZ4 block), which Hagi 
 Nintendo 64 – Nintendo Classics embeds its per-title NROs in zlib-compressed .dtz archives."""
 import hashlib, struct, sys
 from multiprocessing import Pool
+from decomp import lz4_block, zstd_mod as _zstd_mod
 from hovercraft import read_dtz
 from romfs import os, open, mmap
 
 ZMAGIC = b'\x28\xb5\x2f\xfd'
 
 
-def zstd_mod():   # compression.zstd from Python 3.14, its backport before (pip install backports.zstd), the same API
-    try: from compression import zstd
-    except ImportError:
-        try: from backports import zstd
-        except ImportError: sys.exit(f'[RED] Python {sys.version_info[0]}.{sys.version_info[1]} has no compression.zstd (3.14+): pip install backports.zstd')
-    return zstd
+def zstd_mod():
+    return _zstd_mod(exit_on_missing=True)
 
 
 def nrr_hashes(romfs, only=None):
@@ -106,10 +103,9 @@ def main():
             if sz < 0x40: continue
             with open(p, 'rb') as fh: head = fh.read(0x40)
             if f.lower().endswith('.nrolz'):   # NERD's Hagi: LZ4 block behind its big-endian uncompressed size
-                import lz4.block
                 raw = open(p, 'rb').read()
-                try: body = lz4.block.decompress(raw[4:], uncompressed_size=struct.unpack('>I', raw[:4])[0])
-                except Exception: body = b''
+                try: body = lz4_block(raw[4:], struct.unpack('>I', raw[:4])[0])
+                except ValueError: body = b''
                 if nro_size(body[:0x40]) == len(body):
                     h = hashlib.sha256(body).digest()
                     if h in want: found[h] = (os.path.relpath(p, romfs), 'lz4', body)

@@ -1,7 +1,8 @@
 // Atmosphère-format cheat codes (the dmnt cheat VM) applied to the running game: the `.txt` files that cheat sites share as
 // atmosphere/contents/<title ID>/cheats/<build ID>.txt, loaded by the first 16 hex digits (8 bytes) of the main NSO's
 // build ID (dm_main_build(), from the rewriter's fixups header). The Mac front end shows them in the window's Cheats menu
-// and panel (front_mac.m); toggles are remembered per build in <build>.enabled in the cheats folder and restored at the next launch.
+// and panel (front_mac.m); toggles are remembered per build in <build>.enabled in the cheats folder and restored at the next launch,
+// and an external front end's change to that file or to the master flag while the game runs is followed within half a second (watch_tick).
 // The host applies the enabled cheats once per presented frame (hle_os.c dm_guest_frame_tick -> dm_cheats_present) and at a fixed
 // ~60 Hz from its own thread when the game is not presenting (window minimized, graphics suspended, start-up).
 // The cheat VM follows the reference implementation (Atmosphère stratosphere/dmnt/source/cheat/impl/dmnt_cheat_vm.cpp and
@@ -64,6 +65,7 @@
 #endif
 #include <dispatch/dispatch.h>   // the state files are written off the presenting thread (files_queue)
 #include <errno.h>
+#include <fcntl.h>
 #include <dirent.h>
 #include <unistd.h>
 #include <strings.h>
@@ -137,7 +139,8 @@ static char g_version[24];     // this build's display version (the profile's bu
 static char g_on[16][NAME_MAX]; static int g_non;            // the names of DM_CHEATS_ON, turned on at load time
 static char g_skip_name[SKIP_MAX][NAME_MAX], g_skip_why[SKIP_MAX][160]; static int g_nskip;   // the compiler's left-outs
 static char g_src[SRC_MAX][256]; static int g_nsrc;          // *.cheats.toml sources in the folder
-static char g_report[4096];    // the load report (dm_cheats_report)
+static char g_report_buf[2][4096];   // double-buffered load report (dm_cheats_report): report_build writes the inactive slot under g_lock, then flips g_report_idx
+static _Atomic int g_report_idx;
 static int g_have_meta;        // the loaded file came with a meta file
 static int g_junk, g_junk_line, g_glued;   // prose lines ignored and the first one; headers split off a code line
 static char g_carried[64];     // the other build whose <build>.enabled gave the toggles ("" none)
@@ -145,7 +148,7 @@ static char g_meta_src[256];   // the source the meta file names ("compiled from
 static _Atomic int g_exiting;  // dm_cheats_exit ran: no pass may write the safe-mode flag again
 static _Atomic int g_active;   // a file is loaded (the per-present hook exits before taking any lock)
 static _Atomic int g_master = 1;   // the master switch: 0 = no cheat runs (the folder's .cheats-off-<title> file)
-static int g_safe;             // safe mode: the last run ended without a clean exit while cheats were on
+static _Atomic int g_safe;     // safe mode: the last run ended without a clean exit while cheats were on
 static _Atomic uint64_t g_present_ns;   // the last present: the ~60 Hz thread stands down while it is recent
 static _Atomic int g_dbg;      // DM_CHEATS_DEBUG
 static int g_any;              // DM_CHEATS_ANY_BUILD
@@ -954,7 +957,7 @@ static void states_save(void);
 static int pass_runs(const cheat_t *c, int half) {
     if (c->broken || c->dead || c->label) return 0;
     if ((half == 0) != (c->master != 0)) return 0;
-    if (half == 0 && g_safe) return 0;
+    if (half == 0 && atomic_load(&g_safe)) return 0;
     if (half && !c->on) return 0;
     return 1;
 }
@@ -1036,6 +1039,7 @@ static void cheat_key(const cheat_t *c, char *out, size_t n) {
 
 
 // The folder's flag files carry this game's title ID: one cheats folder may serve several games (an SD card's tree)
+static void watch_start(void);   // the live watcher of <build>.enabled and the master flag (below, after the toggles)
 static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, "%s/.cheats-%s-%s", g_dir, what, g_tid); }
 
 // The state files (<build>.enabled, the safe-mode flag) are written from one serial dispatch queue, never on the thread
@@ -1043,14 +1047,43 @@ static void flag_file(char *out, size_t n, const char *what) { snprintf(out, n, 
 // cheats folder (a slow or external volume) would hold the frame. What to write is captured under g_lock by the caller
 // and handed to the queue, which writes in the order it was asked, so the files end as a synchronous write would have
 // left them. files_drain waits for everything queued: before the engine reads <build>.enabled back (states_load) and at
-// a clean exit, so nothing is lost or read stale. The queue's blocks take no lock of this file: a drain under g_lock
-// cannot deadlock
+// a clean exit, so nothing is lost or read stale. The queue's blocks take no lock of this file other than g_seen_lock:
+// a drain under g_lock cannot deadlock
 static dispatch_queue_t files_queue(void) {
     static dispatch_queue_t q; static dispatch_once_t once;
     dispatch_once(&once, ^{ q = dispatch_queue_create("nxnative.cheats.files", DISPATCH_QUEUE_SERIAL); });
     return q;
 }
 static void files_drain(void) { dispatch_sync(files_queue(), ^{}); }
+
+// What <build>.enabled was when the host itself last wrote or read it (inode, size, modification time): an external
+// front end may rewrite the file while the game runs (docs/frontends.md), and the watcher (watch_tick) tells that
+// change from the host's own by this stamp. Set by the files queue from fstat before rename (only when rename succeeds)
+// and by states_load / states_follow from the opened file; its own small lock, since the files queue never takes g_lock
+typedef struct { ino_t ino; off_t size; struct timespec mt; int have; } stamp_t;
+static stamp_t g_seen;
+static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static void stamp_from_stat(const struct stat *st, stamp_t *s) {
+    memset(s, 0, sizeof *s);
+    if (st) { s->ino = st->st_ino; s->size = st->st_size; s->mt = st->st_mtimespec; s->have = 1; }
+}
+static void stamp_of(const char *path, stamp_t *s) {
+    struct stat st;
+    stamp_from_stat(!stat(path, &st) ? &st : NULL, s);
+}
+static int stamp_seen(const stamp_t *s) {   // 1 when s is what the host last wrote or read
+    pthread_mutex_lock(&g_seen_lock);
+    int same = s->have == g_seen.have && (!s->have || (s->ino == g_seen.ino && s->size == g_seen.size &&
+               s->mt.tv_sec == g_seen.mt.tv_sec && s->mt.tv_nsec == g_seen.mt.tv_nsec));
+    pthread_mutex_unlock(&g_seen_lock);
+    return same;
+}
+static void seen_set_stamp(const stamp_t *s) {
+    pthread_mutex_lock(&g_seen_lock); g_seen = *s; pthread_mutex_unlock(&g_seen_lock);
+}
+static void seen_set(const char *path) {
+    stamp_t s; stamp_of(path, &s); seen_set_stamp(&s);
+}
 
 // The safe-mode flag: <dir>/.cheats-running-<title> exists while some cheat runs (a plain cheat on, or the masters while
 // not in safe mode, with the master switch on); a clean exit removes it (dm_cheats_exit), a crash leaves it for the next
@@ -1066,7 +1099,7 @@ static void running_update(void) {
     for (int i = 0; i < g_ncheat && !any; i++) {
         const cheat_t *c = &g_cheat[i];
         if (c->label || c->broken) continue;
-        any = c->master ? !g_safe : c->on;
+        any = c->master ? !atomic_load(&g_safe) : c->on;
     }
     char p[1100]; flag_file(p, sizeof p, "running");
     int want = any && atomic_load(&g_master);
@@ -1100,38 +1133,59 @@ static void states_save(void) {
     }
     dispatch_async(files_queue(), ^{
         // Written to a temporary beside it and renamed over the old file: fopen("w") truncates first, so an exit (or a
-        // crash) in the middle would leave the saved toggles empty; the rename is atomic, the old file stays until then
+        // crash) in the middle would leave the saved toggles empty; the rename is atomic, the old file stays until then.
+        // Capture the stamp via fstat before closing and renaming so a concurrent external rename over path is never stamped as ours
         char tmp[1500]; snprintf(tmp, sizeof tmp, "%s.tmp", path);
         FILE *f = fopen(tmp, "w");
         if (!f) LOG("cheats: cannot write %s (errno %d)", tmp, errno);
-        else if (fputs(text, f) < 0 || fclose(f)) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
-        else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+        else {
+            struct stat st;
+            int ok = fputs(text, f) >= 0 && fflush(f) == 0 && fstat(fileno(f), &st) == 0;
+            if (fclose(f) != 0) ok = 0;
+            if (!ok) { LOG("cheats: cannot write %s (errno %d)", tmp, errno); unlink(tmp); }
+            else if (rename(tmp, path)) { LOG("cheats: cannot rename %s over %s (errno %d)", tmp, path, errno); unlink(tmp); }
+            else { stamp_t s; stamp_from_stat(&st, &s); seen_set_stamp(&s); }   // the host's own write: the watcher leaves it alone
+        }
         free(text); free(path);
     });
     running_update();
 }
 
-// Turn on the cheats a states file names, key for key; a line that is no key ("X" written by an older version for every
-// entry of that name) turns on the next entry of that name that is still off, so such a file keeps all its duplicates on.
-// Returns how many it turned on, -1 when the file cannot be read
-static int states_read(const char *path) {
-    FILE *f = fopen(path, "r");
-    if (!f) return -1;
+// Parse a states file into want[0..g_ncheat-1] (caller initializes want): key for key, and a line that is no key ("X"
+// written by an older version for every entry of that name) turns on the next entry of that name not yet set in want,
+// so such a file keeps all its duplicates on. Returns how many entries it turned on
+static int states_parse(FILE *f, uint8_t *want) {
     char line[1024]; int n = 0;
     while (fgets(line, sizeof line, f)) {   // NOLINT(clang-analyzer-unix.BlockInCriticalSection): a file load under the cheats lock; the per-frame pass only trylocks it, so a load never stalls a frame
         char *save = NULL, *s = strtok_r(line, "\r\n", &save);
         if (!s) continue;
         int hit = -1;
         for (int i = 0; i < g_ncheat && hit < 0; i++) {
-            cheat_t *c = &g_cheat[i];
+            const cheat_t *c = &g_cheat[i];
             char k[NAME_MAX + 16]; cheat_key(c, k, sizeof k);
-            if (!c->master && !c->label && !c->on && !strcmp(k, s)) hit = i;
+            if (!c->master && !c->label && !want[i] && !strcmp(k, s)) hit = i;
         }
         for (int i = 0; i < g_ncheat && hit < 0; i++)
-            if (!g_cheat[i].master && !g_cheat[i].label && !g_cheat[i].on && !strcmp(g_cheat[i].name, s)) hit = i;
-        if (hit >= 0) { if (!g_cheat[hit].on) n++; g_cheat[hit].on = 1; }
+            if (!g_cheat[i].master && !g_cheat[i].label && !want[i] && !strcmp(g_cheat[i].name, s)) hit = i;
+        if (hit >= 0) { if (!want[hit]) n++; want[hit] = 1; }
     }
+    return n;
+}
+
+// Turn on the cheats a states file names, key for key; returns how many it turned on, -1 when the file cannot be read.
+// When out_stamp is non-NULL, captures the exact stamp of the opened file (or absent when missing)
+static int states_read(const char *path, stamp_t *out_stamp) {
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) { if (out_stamp) stamp_from_stat(NULL, out_stamp); return -1; }
+    struct stat st;
+    if (out_stamp) stamp_from_stat(!fstat(fd, &st) ? &st : NULL, out_stamp);
+    FILE *f = fdopen(fd, "r");
+    if (!f) { close(fd); return -1; }
+    uint8_t want[CHEAT_MAX];
+    for (int i = 0; i < g_ncheat; i++) want[i] = g_cheat[i].on;
+    int n = states_parse(f, want);
     fclose(f);
+    for (int i = 0; i < g_ncheat; i++) if (!g_cheat[i].master && !g_cheat[i].label && want[i]) g_cheat[i].on = 1;
     return n;
 }
 
@@ -1175,13 +1229,20 @@ static void newest_other_enabled(char *out, size_t n) {
 static void states_load(void) {
     g_carried[0] = 0;
     files_drain();   // a save still on the files queue (a toggle, a "set" cheat that just fired) lands before it is read back
-    if (g_dir[0] && !g_safe) {
+    if (g_dir[0]) {
         char path[1400]; snprintf(path, sizeof path, "%s/%s.enabled", g_dir, g_build);
-        if (states_read(path) < 0 && g_have_meta) {
-            char other[64]; newest_other_enabled(other, sizeof other);
-            if (other[0]) {
-                snprintf(path, sizeof path, "%s/%s", g_dir, other);
-                if (states_read(path) >= 0) snprintf(g_carried, sizeof g_carried, "%s", other);
+        if (atomic_load(&g_safe)) {
+            seen_set(path);   // in safe mode, record the file already on disk so the watcher does not mistake it for a new edit
+        } else {
+            stamp_t s;
+            int r = states_read(path, &s);
+            seen_set_stamp(&s);
+            if (r < 0 && g_have_meta) {
+                char other[64]; newest_other_enabled(other, sizeof other);
+                if (other[0]) {
+                    snprintf(path, sizeof path, "%s/%s", g_dir, other);
+                    if (states_read(path, NULL) >= 0) snprintf(g_carried, sizeof g_carried, "%s", other);
+                }
             }
         }
     }
@@ -1653,7 +1714,8 @@ static void pairs_link(void) {
 // The load report (dm_cheats_report, and the log): counts, duplicate names, ignored lines, where the states came from,
 // the compiler's left-outs, and Atmosphère's limits (a Switch refuses past them; this host takes more)
 static void report_build(void) {
-    char *r = g_report; size_t n = sizeof g_report, o = 0;
+    int next = 1 - atomic_load_explicit(&g_report_idx, memory_order_relaxed);
+    char *r = g_report_buf[next]; size_t n = sizeof g_report_buf[next], o = 0;
     #define ADD(...) do { if (o < n) o += (size_t)snprintf(r + o, n - o, __VA_ARGS__); } while (0)
     int cheats = 0, on = 0, bad = 0, labels = 0, sections = 0, masters = 0, enabled_words = 0, big = 0;
     for (int i = 0; i < g_ncheat; i++) {
@@ -1673,12 +1735,13 @@ static void report_build(void) {
     if (g_junk) ADD("%d lines that are not code words were ignored (the first: line %d)\n", g_junk, g_junk_line);
     if (g_glued) ADD("%d headers glued to a code line were split off\n", g_glued);
     if (g_carried[0]) ADD("Toggles carried over from %s (no %s.enabled yet)\n", g_carried, g_build);
-    if (g_safe) ADD("Safe mode: the last run ended without a clean exit while cheats were on; every cheat starts off\n");
+    if (atomic_load(&g_safe)) ADD("Safe mode: the last run ended without a clean exit while cheats were on; every cheat starts off\n");
     if (!atomic_load(&g_master)) ADD("The master switch is off: no cheat runs\n");
     if (g_nskip) ADD("%d cheats were left out when this file was compiled\n", g_nskip);
     if (cheats > ATM_CHEATS || big || enabled_words > ATM_PROGRAM)
         ADD("Over Atmosphère's limits (a Switch refuses them): %d cheats (0x80), %d cheats over 0x100 words, %d words enabled (0x400)\n", cheats, big, enabled_words);
     #undef ADD
+    atomic_store_explicit(&g_report_idx, next, memory_order_release);
 }
 
 // This build's display version from the profile's build rows (by the whole main build ID), as GetDisplayVersion answers it
@@ -1779,7 +1842,7 @@ static void load_all(void) {
         g_have_meta ? ", with its meta file" : "");
     report_build();
     atomic_store(&g_active, g_ncheat > labels);
-    if (atomic_load(&g_active)) tick_start();
+    if (atomic_load(&g_active)) { tick_start(); watch_start(); }
     running_update();
 }
 
@@ -1792,9 +1855,9 @@ static void folder_flags(void) {
     atomic_store(&g_master, access(p, F_OK) != 0);
 #if !TARGET_OS_IPHONE   // iOS keeps no safe mode (running_update)
     flag_file(p, sizeof p, "running");
-    g_safe = access(p, F_OK) == 0;
+    atomic_store(&g_safe, access(p, F_OK) == 0);
 #endif
-    if (g_safe) LOG("[RED] cheats: the last run ended without a clean exit while cheats were on: every cheat starts off (the Cheats panel restores them)");
+    if (atomic_load(&g_safe)) LOG("[RED] cheats: the last run ended without a clean exit while cheats were on: every cheat starts off (the Cheats panel restores them)");
 }
 
 // Read the switches, find the game's file and load it (load_all starts the idle apply thread when it has cheats). Called after load_modules
@@ -1833,9 +1896,15 @@ void dm_cheats_init(void) {
     }
 }
 
+static _Atomic(dispatch_source_t) g_watch;
+static dispatch_queue_t g_watch_q;
+static int g_watch_started;
+
 // A clean exit: no cheat runs any more, so the safe-mode flag goes (atexit, and dm_host_exit before its _exit)
 void dm_cheats_exit(void) {
     atomic_store(&g_exiting, 1);   // a pass still running on another thread must not write the flag back
+    dispatch_source_t w = atomic_load(&g_watch);
+    if (w) dispatch_source_cancel(w);
     if (!g_dir[0]) return;
     files_drain();                 // a queued <build>.enabled lands before the process ends; a queued flag sees g_exiting
     char p[1100]; flag_file(p, sizeof p, "running");
@@ -1900,13 +1969,11 @@ int dm_cheat_on_at(int i) { return i >= 0 && i < g_ncheat ? g_cheat[i].on != 0 :
 // restore) for one pass, turning the on half on turns the off half off, and turning the off half on turns the on half off.
 // Turning a cheat on ends safe mode (the player chose: the saved toggles come back too) and starts a never-decrease from
 // the value there now
-void dm_cheat_toggle(int i) {
-    if (i < 0 || i >= g_ncheat) return;
-    pthread_mutex_lock(&g_lock);
+static void toggle_locked(int i, int save) {
     cheat_t *c = &g_cheat[i];
     if (!c->master && !c->broken && !c->dead && !c->label) {
         int now = !c->on;
-        if (now && g_safe) { g_safe = 0; states_load(); }   // the player turns a cheat on in safe mode: the saved toggles come back first
+        if (now && atomic_load(&g_safe)) { atomic_store(&g_safe, 0); states_load(); }   // the player turns a cheat on in safe mode: the saved toggles come back first
         c->on = (uint8_t)now;
         c->restore_once = 0;   // the player's own choice: a pending one-pass restore no longer applies
         if (now) c->nd_have = 0;
@@ -1916,9 +1983,92 @@ void dm_cheat_toggle(int i) {
             if (!c->pair_off) { if (!p->broken && !p->dead) { p->on = (uint8_t)!now; p->restore_once = (uint8_t)!now; } }
             else if (now) p->on = 0;
         }
-        states_save();
+        if (save) states_save(); else running_update();
+    }
+}
+void dm_cheat_toggle(int i) {
+    if (i < 0 || i >= g_ncheat) return;
+    pthread_mutex_lock(&g_lock);
+    toggle_locked(i, 1);
+    pthread_mutex_unlock(&g_lock);
+}
+
+// ---------- live toggles from outside the game ----------
+// An external front end (docs/frontends.md) writes <build>.enabled and the folder's .cheats-off-<title> flag; the host
+// previously read them only at startup and (for .enabled) on Reload cheats. The watcher starts lazily when a cheat file
+// is active and checks both twice a second from its own queue: a master flag that disagrees with g_master is followed,
+// and a <build>.enabled the host did not write or read itself (stamp_seen) is parsed into a local want[] array and
+// compared cheat by cheat with current states, each difference applied via toggle_locked (so an on / off pair's restore
+// runs and never-decrease restarts) without writing the file back. In safe mode, an external edit that turns at least
+// one cheat on ends safe mode, as a click on the menu does; clearing the file leaves safe mode intact. Masters and
+// labels are not in the file; the off half of a pair follows its on half. One stat and one access per tick when idle
+static void states_follow(const char *path) {
+    uint8_t want[CHEAT_MAX];
+    memset(want, 0, sizeof want);
+    stamp_t s;
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (errno != ENOENT) return;
+        stamp_from_stat(NULL, &s);   // a missing file wishes every cheat off
+    } else {
+        struct stat st;
+        stamp_from_stat(!fstat(fd, &st) ? &st : NULL, &s);
+        FILE *f = fdopen(fd, "r");
+        if (f) { states_parse(f, want); fclose(f); } else close(fd);
+    }
+    seen_set_stamp(&s);
+    int any_want = 0;
+    for (int i = 0; i < g_ncheat && !any_want; i++) {
+        const cheat_t *c = &g_cheat[i];
+        if (!c->master && !c->label && !c->broken && !c->dead && !(c->pair >= 0 && c->pair_off) && want[i]) any_want = 1;
+    }
+    int woke = 0;
+    if (atomic_load(&g_safe) && any_want) {
+        atomic_store(&g_safe, 0);
+        woke = 1;
+        LOG("cheats: safe mode ended by a change to %s", path);
+    }
+    int changed = 0;
+    for (int i = 0; i < g_ncheat; i++) {
+        const cheat_t *c = &g_cheat[i];
+        if (c->master || c->label || c->broken || c->dead || (c->pair >= 0 && c->pair_off)) continue;
+        if (want[i] != (c->on != 0)) { toggle_locked(i, 0); changed++; LOG("cheats: %s turned %s from %s", c->name, want[i] ? "on" : "off", path); }
+    }
+    if (woke && !changed) running_update();
+    if (changed || woke) report_build();
+}
+static void watch_tick(void) {
+    if (atomic_load(&g_exiting) || !atomic_load(&g_active) || !g_dir[0] || !g_build[0]) return;
+    char path[1400]; snprintf(path, sizeof path, "%s/%s.enabled", g_dir, g_build);
+    char flag[1100]; flag_file(flag, sizeof flag, "off");
+    stamp_t s; stamp_of(path, &s);
+    int off = access(flag, F_OK) == 0, fresh = !stamp_seen(&s);
+    if (!fresh && off != atomic_load(&g_master)) return;
+    pthread_mutex_lock(&g_lock);
+    if (atomic_load(&g_exiting) || !atomic_load(&g_active)) { pthread_mutex_unlock(&g_lock); return; }
+    off = access(flag, F_OK) == 0;   // re-checked under g_lock so a concurrent dm_cheats_master_set cannot be reverted
+    if (off == atomic_load(&g_master)) {
+        atomic_store(&g_master, !off);
+        LOG("cheats: master switch %s from %s", off ? "off" : "on", flag);
+        report_build(); running_update();
+    }
+    if (fresh) {
+        files_drain();   // the host's own queued write lands first: when it is the newest, nothing is left to follow
+        stamp_of(path, &s);
+        if (!stamp_seen(&s)) states_follow(path);
     }
     pthread_mutex_unlock(&g_lock);
+}
+static void watch_start(void) {
+    if (g_watch_started) return;
+    g_watch_started = 1;
+    g_watch_q = dispatch_queue_create("nxnative.cheats.watch", DISPATCH_QUEUE_SERIAL);
+    dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_watch_q);
+    if (!t) return;
+    atomic_store(&g_watch, t);
+    dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC), 500 * NSEC_PER_MSEC, 100 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(t, ^{ watch_tick(); });
+    dispatch_resume(t);   // runs until dm_cheats_exit
 }
 
 // "Reload cheats": re-read the file (the same path), so edits during play do not need a re-launch
@@ -2028,13 +2178,13 @@ void dm_cheats_master_set(int on) {
 }
 
 // Safe mode (the last run ended without a clean exit while cheats were on): 1 while every cheat waits for the player
-int dm_cheats_safe(void) { return g_safe; }
+int dm_cheats_safe(void) { return atomic_load(&g_safe); }
 
 // Leave safe mode: the masters run again and the saved toggles come back
 void dm_cheats_safe_restore(void) {
     pthread_mutex_lock(&g_lock);
-    if (g_safe) {
-        g_safe = 0;
+    if (atomic_load(&g_safe)) {
+        atomic_store(&g_safe, 0);
         states_load();
         report_build();
         running_update();
@@ -2042,7 +2192,7 @@ void dm_cheats_safe_restore(void) {
     pthread_mutex_unlock(&g_lock);
 }
 
-const char *dm_cheats_report(void) { return g_report; }
+const char *dm_cheats_report(void) { return g_report_buf[atomic_load_explicit(&g_report_idx, memory_order_acquire)]; }
 
 int dm_cheats_nskipped(void) { return g_nskip; }
 

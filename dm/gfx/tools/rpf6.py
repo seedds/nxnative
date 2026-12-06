@@ -195,8 +195,8 @@ if __name__ == '__main__':
     r = Rpf(sys.argv[2], key)
     out = sys.argv[sys.argv.index('--extract') + 1] if '--extract' in sys.argv else None
     if out:
-        from shader_split import zstd_mod
-        z = zstd_mod()
+        from decomp import zstd_mod
+        z = zstd_mod(exit_on_missing=True)
     with open(r.path, 'rb') as f:
         for e in r.files:
             print(f'{"rsc" if e[3] is None else e[3]:>10} {"z" if e[4] else "-"} {e[0]}')

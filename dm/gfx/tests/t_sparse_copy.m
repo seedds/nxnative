@@ -342,6 +342,23 @@ int main(void) { @autoreleasepool {
     next_sub();
     CHECK(map(&virt, NULL, 0x10000000, 0, alias_size), "the test index backing is unmapped");
     CHECK(!index_cpu_view(&index), "previously mapped backing can still have GPU work in flight");
+    // More than 256 disjoint sparse backing spans must grow dynamically without overflowing into the all-addresses fallback.
+    {
+        size_t many_sz = 320 * 2 * 0x4000;
+        uint8_t *many_mem = NULL; posix_memalign((void **)&many_mem, 16384, many_sz); memset(many_mem, 0, many_sz);
+        pool_t many_phys = {0}; pool_builder_t mpb = {.mem = many_mem, .size = many_sz, .flags = 0x24};
+        CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&many_phys, (NVNmemoryPoolBuilder *)&mpb), "many-span physical pool");
+        int mapped_ok = 1;
+        for (int i = 0; i < 300; i++) mapped_ok &= map(&virt, &many_phys, 0x20000000ull + (uint64_t)i * 0x8000ull, (uint64_t)i * 0x8000ull, 0x4000);
+        CHECK(mapped_ok, "300 disjoint sparse backing spans map cleanly");
+        uint64_t aliased_lo = (uint64_t)(uintptr_t)many_mem + 299ull * 0x8000ull;
+        uint64_t unaliased_lo = (uint64_t)(uintptr_t)many_mem + 299ull * 0x8000ull + 0x4000ull;
+        CHECK(nvn_sparse_read_alias(aliased_lo, aliased_lo + 16), "aliased page beyond 256 spans is still tracked");
+        CHECK(!nvn_sparse_read_alias(unaliased_lo, unaliased_lo + 16), "unaliased gap beyond 256 spans does not overflow into all-addresses fallback");
+        for (int i = 0; i < 300; i++) map(&virt, NULL, 0x20000000ull + (uint64_t)i * 0x8000ull, 0, 0x4000);
+        h_nvnMemoryPoolFinalize((NVNmemoryPool *)&many_phys);
+        free(many_mem);
+    }
     run(1, &virt, &phys, pmem, &cpool, cmem, 0x100000, 0x000000, 0x040000);
     gather_only(1, &virt, &gphys, gmem, 0x300000, 0x00000);
     dispatch_sync(res_commit_q(), ^{});

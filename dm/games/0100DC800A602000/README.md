@@ -21,6 +21,7 @@ The existing GLSLC reader finds 822 stages in `resources/nvn_shader_cache`. The 
 ## Found on this game
 
 - [Inline keyboard closing requires a visible state first](../../../docs/reference/services.md#inline-keyboard-closing-requires-a-visible-state-first).
+- [Inline keyboard `Appear` is answered with the starting text](../../../docs/reference/services.md#inline-keyboard-appear-is-answered-with-the-starting-text) (v0 `1.4RC9`, SDK 8.2.0).
 - [Live thread stacks exceeding the 256 MB unentitled stack region](../../../docs/reference/memory.md#live-thread-stacks-exceeding-the-256-mb-unentitled-stack-region) (v0 `1.4RC9`, SDK 8.2.0, [issue #3730](https://github.com/seedds/nxnative/issues/3730)).
 - The boot log reports an unresolved `llgdIsConnected` lookup. The game also probes `llgdBeginCapture` and `llgdEndCapture`. Its initialization at `main+0xbd5388` discards the entire graphics-debug callback table if any lookup fails. The retail modules export none of the three callbacks.
 

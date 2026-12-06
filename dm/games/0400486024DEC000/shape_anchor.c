@@ -21,6 +21,7 @@
 //    at the minimap, (1536, -690); node 86 moves down by the same rule.
 // 4. Full-screen CAPTURE panes (authored 3840x2160, paired with full-screen PICTURE panes that layout calc matrix already stretches to the taller canvas)
 //    take the screen's height so blurred/captured backdrops copy the whole tall frame instead of stretching the centred 16:9 band.
+// 5. Threads of Time's and Key Items' 4080x2160 shades and fades (pane_edit), which layout calc matrix's 16:9 test leaves out, take the screen's height too.
 // The state of a chain rides in the translation's z as a mark (UI panes have z 0, z passes to children unchanged, and the UI projection keeps a small negative z):
 // -4/1024 inside a HUD layout, -5/1024 moved, -3/1024 inside a menu (left alone), -6/1024 the Load list window, -7/1024 a Load row put back.
 // Nothing changes at 16:9.
@@ -85,7 +86,7 @@ static inline __attribute__((always_inline)) int layout_kind(u32 h) {
 // (bits 22..25 of pane+0xa8, copied from bits 7..10 of the authored flags at main+0x1529d9c), and the
 // authored dimensions used by the edit before changing an indexed pane. An updated asset can move panes.
 enum { PANE = 0, PICTURE = 1, SCISSOR = 4, CAPTURE = 5, PARTS = 6, LIST_WINDOW = 7 };
-enum { LEAVE, UP, DOWN, SCREEN_HEIGHT, EXTEND_Y, LOAD_WINDOW, PAUSE_GRADIENT, MAP_PAGE, MAP_BACKDROP, MINIMAP, SCREEN_CLIP };
+enum { LEAVE, UP, DOWN, SCREEN_HEIGHT, EXTEND_Y, LOAD_WINDOW, PAUSE_GRADIENT, MAP_PAGE, MAP_BACKDROP, MINIMAP, SCREEN_CLIP, SCREEN_HEIGHT_BOTTOM };
 struct pane_edit { u32 name, kind, action; float height, width; };
 
 static inline __attribute__((always_inline)) struct pane_edit pane_edit(u32 hash, u32 i) {
@@ -123,6 +124,26 @@ static inline __attribute__((always_inline)) struct pane_edit pane_edit(u32 hash
         case 93: return (struct pane_edit){0x2dc6857au, PICTURE, EXTEND_Y, 2160, 0};       // P_Vignette_L_00
         case 94: return (struct pane_edit){0x981170f0u, PICTURE, EXTEND_Y, 2160, 0};       // P_Vignette_R_00
         case 95: return (struct pane_edit){0xc5b5a795u, PICTURE, MAP_BACKDROP, 2160, 0};  // P_Overlay_00
+        }
+        break;
+    // Threads of Time (ChallengeMenu_01) and Key Items (ImportantMenu_01): their plain shades, vignettes and the black fades of a tab switch are 4080x2160,
+    // outside layout calc matrix's 16:9 test (|9w - 16h| < 200), so they ended at the 16:9 band and the screen above and below showed through. They take
+    // the screen's height. P_TapestryMask_00's origin is its bottom right corner (at (2040, -1080)): it grows about its centre. The 3840x2160 pictures
+    // (P_TapestryMask_01, ChallengeMenu_01's P_Overlay_00) are stretched by layout calc matrix already.
+    case 0xd77fb7adu:   // ChallengeMenu_01
+        switch (i) {
+        case 3: return (struct pane_edit){0x4e4197c7u, PICTURE, SCREEN_HEIGHT_BOTTOM, 2160, 4080};   // P_TapestryMask_00
+        case 5: return (struct pane_edit){0x138494ebu, PICTURE, SCREEN_HEIGHT, 2160, 4080};          // P_ChangeFade_00
+        case 16: return (struct pane_edit){0x481ab206u, PICTURE, SCREEN_HEIGHT, 2160, 4080};         // P_NotOpen_00
+        case 19: return (struct pane_edit){0xc7b98886u, PICTURE, SCREEN_HEIGHT, 2160, 4080};         // W_Vignette_00
+        case 20: return (struct pane_edit){0xc8b98a19u, PICTURE, SCREEN_HEIGHT, 2160, 4080};         // W_Vignette_01
+        }
+        break;
+    case 0x9bf1e6e4u:   // ImportantMenu_01
+        switch (i) {
+        case 3: return (struct pane_edit){0x481ab206u, PICTURE, SCREEN_HEIGHT, 2160, 4080};          // P_NotOpen_00
+        case 6: return (struct pane_edit){0x61056364u, PICTURE, SCREEN_HEIGHT, 2160, 4080};          // W_Window_00
+        case 24: return (struct pane_edit){0xc5b5a795u, PICTURE, SCREEN_HEIGHT, 2160, 4080};         // P_Overlay_00
         }
         break;
     case 0xab1b94d7u:   // ShortCut_01 (quick-item selector): bottom shade (origin at its bottom edge) and Back prompt move to the screen's bottom edge.
@@ -215,14 +236,19 @@ void shape_calc(const u8 *pane, float *m, const u8 *st) {
         if (*height == edit.height + d) { t[1] -= 0.5f * d; t[2] = z + 6.0f * UNIT; }
         return;
     }
-    else if (action == SCREEN_HEIGHT || action == EXTEND_Y || action == MAP_BACKDROP) {
+    else if (action == SCREEN_HEIGHT || action == EXTEND_Y || action == MAP_BACKDROP || action == SCREEN_HEIGHT_BOTTOM) {
         // Preserve the sign of the scale and account for any Y scaling from the full-screen pane hook.
         float sx = m[0] < 0.0f ? -m[0] : m[0], sy = m[5] < 0.0f ? -m[5] : m[5];
         float want = (action == EXTEND_Y ? edit.height + 2.0f * d : 2160.0f + 2.0f * d) / edit.height;
         float ratio = sx > 1e-3f ? sy / sx : 0.0f;
         if (ratio > 1e-3f) {
             float scale = want / ratio;
+            float y0 = m[4], y1 = m[5], y2 = m[6];
             m[4] *= scale; m[5] *= scale; m[6] *= scale;
+            if (action == SCREEN_HEIGHT_BOTTOM) {   // origin at the bottom edge: keep the centre, half the height above the origin, in place
+                float h = 0.5f * edit.height;
+                t[0] -= (m[4] - y0) * h; t[1] -= (m[5] - y1) * h; t[2] -= (m[6] - y2) * h;
+            }
         }
     }
     else if (action == MINIMAP && t[0] > 1000.0f) {

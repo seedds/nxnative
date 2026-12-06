@@ -91,6 +91,35 @@ class CheckTools(unittest.TestCase):
             self.assertEqual(bool(msg), stops, (actual, allow))
             if stops: self.assertIn(f'metal_macosx {OTHER}', msg); self.assertIn(f'metal_iphoneos {OTHER}', msg)
 
+    def test_metal_version_retries_with_kill_cache_on_stale_xcrun_db(self):
+        calls = []
+        def fake_run(cmd, **_kw):
+            calls.append(cmd)
+            if '--kill-cache' in cmd:
+                return subprocess.CompletedProcess(cmd, 0, stdout=LOCKED['metal_macosx'] + '\n', stderr='')
+            return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='missing Metal Toolchain')
+        with mock.patch.object(own_compilers.subprocess, 'run', fake_run):
+            self.assertEqual(own_compilers.metal_version('macosx'), LOCKED['metal_macosx'])
+        self.assertEqual(calls, [
+            ['xcrun', '-sdk', 'macosx', 'metal', '--version'],
+            ['xcrun', '--kill-cache', '-sdk', 'macosx', 'metal', '--version'],
+        ])
+        import tool_lock
+        tcalls = []
+        def fake_tl_run(cmd, **_kw):
+            tcalls.append(cmd)
+            if cmd[0] == 'xcrun':
+                if '--kill-cache' in cmd:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=LOCKED['metal_macosx'] + '\n', stderr='')
+                return subprocess.CompletedProcess(cmd, 1, stdout='', stderr='missing Metal Toolchain')
+            return subprocess.CompletedProcess(cmd, 0, stdout='abc\n', stderr='')
+        with mock.patch.object(tool_lock.subprocess, 'run', fake_tl_run), mock.patch.object(tool_lock, 'xlate_embedded', lambda: 'abc'):
+            now = tool_lock.tools_now(check_metal=True)
+        self.assertEqual(now['metal_macosx'], LOCKED['metal_macosx'])
+        self.assertEqual(now['metal_iphoneos'], LOCKED['metal_macosx'])
+        self.assertIn(['xcrun', '--kill-cache', '-sdk', 'macosx', 'metal', '--version'], tcalls)
+        self.assertIn(['xcrun', '--kill-cache', '-sdk', 'iphoneos', 'metal', '--version'], tcalls)
+
 
 class NspScript(unittest.TestCase):
     def setUp(self):

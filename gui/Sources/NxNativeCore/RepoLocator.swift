@@ -112,11 +112,78 @@ public enum RepoLocator {
         return nil
     }
 
-    /// Finds an arm64 Python 3 executable on macOS (prefers Homebrew over `/usr/bin/python3`).
-    public static func autoDetectPython(savedPath: String? = nil) -> String {
+    /// The interpreter path to run for what the user picked in Settings: a venv folder becomes its `bin/python3`,
+    /// and a file stays as picked, with `..` removed but symlinks kept (Python loads a venv's packages only when
+    /// started by the venv's own `bin/python3` path, not the base interpreter its symlink leads to).
+    public static func pythonPath(forSelection url: URL) -> String {
+        let picked = lexical(url)
+        var isDir: ObjCBool = false
+        if FileManager.default.fileExists(atPath: picked.path, isDirectory: &isDir), isDir.boolValue,
+           let python = venvPython(in: picked) {
+            return python
+        }
+        return picked.path
+    }
+
+    /// `url` with `.` and `..` removed as text. Not `standardizedFileURL`: for a path with `..` it resolves every
+    /// symlink, the last one too, which turns a venv's `bin/python3` back into its base interpreter.
+    static func lexical(_ url: URL) -> URL {
+        var parts: [String] = []
+        for part in url.path.split(separator: "/", omittingEmptySubsequences: true) {
+            switch part {
+            case ".": continue
+            case "..": if !parts.isEmpty { parts.removeLast() }
+            default: parts.append(String(part))
+            }
+        }
+        return URL(fileURLWithPath: "/" + parts.joined(separator: "/"))
+    }
+
+    /// `bin/python3` (or `bin/python`) of a folder that is a virtual environment.
+    static func venvPython(in root: URL) -> String? {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: root.appendingPathComponent("pyvenv.cfg").path) else { return nil }
+        for name in ["python3", "python"] {
+            let path = root.appendingPathComponent("bin/\(name)").path
+            if fm.isExecutableFile(atPath: path) { return path }
+        }
+        return nil
+    }
+
+    /// Virtual environments the build tools may use, most specific first: `$VIRTUAL_ENV`, then `.venv` or `venv`
+    /// in the checkout, `<checkout name>-venv` or `venv` beside it, and `venv` at the root of the checkout's volume.
+    public static func venvCandidates(repoRoot: URL?, environment: [String: String]) -> [URL] {
+        var dirs: [URL] = []
+        if let active = environment["VIRTUAL_ENV"], !active.isEmpty {
+            dirs.append(URL(fileURLWithPath: active, isDirectory: true))
+        }
+        if let repo = repoRoot.map(lexical) {
+            let parent = repo.deletingLastPathComponent()
+            dirs.append(repo.appendingPathComponent(".venv", isDirectory: true))
+            dirs.append(repo.appendingPathComponent("venv", isDirectory: true))
+            dirs.append(parent.appendingPathComponent("\(repo.lastPathComponent)-venv", isDirectory: true))
+            dirs.append(parent.appendingPathComponent("venv", isDirectory: true))
+            if let volume = (try? repo.resourceValues(forKeys: [.volumeURLKey]))?.volume {
+                dirs.append(volume.appendingPathComponent("venv", isDirectory: true))
+            }
+        }
+        var seen = Set<String>()
+        return dirs.map(lexical).filter { seen.insert($0.path).inserted }
+    }
+
+    /// Finds the Python 3 to run the build tools with. A saved executable path wins as given;
+    /// otherwise the first venv found, then Homebrew, `/usr/local`, python.org and `/usr/bin/python3`.
+    public static func autoDetectPython(
+        savedPath: String? = nil,
+        repoRoot: URL? = nil,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
         let fm = FileManager.default
         if let savedPath, !savedPath.isEmpty, fm.isExecutableFile(atPath: savedPath) {
             return savedPath
+        }
+        if let venv = venvCandidates(repoRoot: repoRoot, environment: environment).compactMap(venvPython(in:)).first {
+            return venv
         }
         let candidates = [
             "/opt/homebrew/bin/python3",
@@ -331,6 +398,7 @@ public enum RepoLocator {
             "version": ver,
             "arch": arch,
             "ext_managed": ext_managed,
+            "in_venv": in_venv,
             "missing": missing
         }))
         """
@@ -345,10 +413,11 @@ public enum RepoLocator {
             let isArm64 = arch == "arm64"
 
             if isVersionOK && isArm64 {
+                let kind = (info["in_venv"] as? Bool ?? false) ? "venv" : "system"
                 items.append(ToolCheckItem(
                     id: "python",
                     name: "Python",
-                    status: .ok("Python \(verText) (\(arch)) — \(pythonExecutable)")
+                    status: .ok("Python \(verText) (\(arch), \(kind)) — \(pythonExecutable)")
                 ))
             } else {
                 let reason = !isArm64 ? "Needs arm64 Python (found \(arch))" : "Needs Python 3.12+ (found \(verText))"

@@ -312,10 +312,10 @@ int main(void) { @autoreleasepool {
     pad_ok.k.cfmt[0] = MTLPixelFormatBGRA8Unorm; pad_ok.k.samples = 1; pad_ok.k.blend_en = 1; pad_ok.k.chmask = 0xf;
     pad_ok.k.blend[0] = bs; pad_ok.k.blend[0].pad = 0;
     pad_dirty = pad_ok; pad_dirty.k.blend[0].pad = 0x91a5;
-    pad_bad = pad_ok; pad_bad.k.pso_pad[0] = 1;
+    pad_bad = pad_ok; pad_bad.k.pso_pad = 1;
     char h_ok[sizeof(pso_skey) * 2 + 1], h_dirty[sizeof(pso_skey) * 2 + 1], h_bad[sizeof(pso_skey) * 2 + 1], h_mbad[sizeof(pso_skey) * 2 + 1];
     pso_skey_hex(&pad_ok, h_ok); pso_skey_hex(&pad_dirty, h_dirty); pso_skey_hex(&pad_bad, h_bad);
-    pso_skey msk_bad = msk; msk_bad.k.pso_pad[0] = 1; pso_skey_hex(&msk_bad, h_mbad);
+    pso_skey msk_bad = msk; msk_bad.k.pso_pad = 1; pso_skey_hex(&msk_bad, h_mbad);
     NSString *pad_tsv = [dir stringByAppendingPathComponent:@"pso_pad.tsv"];
     put(dir, @"pso_pad.tsv",
         [NSString stringWithFormat:@"R\t%s\nR\t%s\nR\t%s\nM\t-\t%s\n", h_ok, h_dirty, h_bad, h_mbad]);

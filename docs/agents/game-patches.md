@@ -91,6 +91,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Hades II](#hades-ii) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Hyrule Warriors: Age of Calamity](#hyrule-warriors-age-of-calamity) | 0 | 0 | 10 | 0 | 0 | `game`, `build` → `game` |
 | [JoJo's Bizarre Adventure: All-Star Battle R](#jojos-bizarre-adventure-all-star-battle-r) | 0 | 0 | 0 | 2 | 0 | `game` |
+| [JUMP FORCE Deluxe Edition](#jump-force-deluxe-edition) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Kirby's Dream Buffet](#kirbys-dream-buffet) | 0 | 0 | 1 | 0 | 0 | `game` ×2 |
 | [LEGO® MARVEL Super Heroes](#lego-marvel-super-heroes) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Library Of Ruina](#library-of-ruina) | 0 | 0 | 1 | 0 | 0 | `game` |
@@ -509,6 +510,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
 - **function-matched** (`main` of builds without CUTS): JoJo All-Star Battle R native 60 fps: 1 function, 1 cut
+
+### JUMP FORCE Deluxe Edition
+
+[JUMP FORCE Deluxe Edition](../../dm/games/0100183010F12000/README.md), `0100183010F12000`, [patches.py](../../dm/games/0100183010F12000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: base and 1.08 Switch mains: combat substeps follow the Unreal frame cap. Only J5 selects the number of fixed steps per battle frame here. The locator checks both calls to its exported step function and the mode and count checks. Unreal supplies the cap by name.
+
+- **anchored stub** (`main` of builds without STUBS): J5 battle substep count follows t.MaxFPS: J5 battle-mode selector and its two SystemStep calls, on the reviewed builds `+0x0` in it
 
 ### Kirby's Dream Buffet
 

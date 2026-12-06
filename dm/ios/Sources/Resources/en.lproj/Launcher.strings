@@ -66,6 +66,8 @@
 "setting.DM_FULLSCREEN.label" = "Display mode";
 "setting.DM_FULLSCREEN.option.0" = "Window";
 "setting.DM_FULLSCREEN.option.1" = "Fullscreen";
+"setting.DM_PAUSE_ON_FOCUS_LOSS.label" = "Pause when the game window loses focus";
+"setting.DM_PAUSE_ON_FOCUS_LOSS.note" = "Suspends the game, graphics, and audio until its window is active again.";
 "setting.DM_VIEWPORT_CUSTOM.label" = "Custom viewport";
 "setting.DM_VIEWPORT_CUSTOM.note" = "Sizes and moves the landscape picture while keeping its shape and the touch controls in place.";
 "setting.DM_VIEWPORT_SCALE.label" = "Picture size";
@@ -84,6 +86,11 @@
 "setting.DM_RUMBLE_GAIN.label" = "Rumble strength";
 "setting.DM_RUMBLE_MIN.label" = "Rumble cutoff";
 "setting.DM_PAD_PRESS_TO_JOIN.label" = "Press a button to join";
+"setting.DM_KBD_PLAYER.label" = "Keyboard mode";
+"setting.DM_KBD_PLAYER.note" = "Shared: All keyboards and the first controller play as one player. Separate: All keyboards share one separate player, joining on their first mapped key press. Per keyboard: Each physical keyboard joins as its own player on its first mapped key press. Combine with Press a button to join to choose player order across keyboards and controllers. Per keyboard requires macOS Input Monitoring (applied after restarting the app; uses Separate until granted).";
+"setting.DM_KBD_PLAYER.option.default" = "Shared";
+"setting.DM_KBD_PLAYER.option.separate" = "Separate";
+"setting.DM_KBD_PLAYER.option.each" = "Per keyboard";
 "setting.DM_PAD_BACKGROUND.label" = "Controllers in the background";
 "setting.DM_PAD_BACKGROUND.note" = "Controllers keep playing the game while another window is in front. The keyboard and the mouse still stop.";
 "setting.DM_STICK_DEADZONE_L.label" = "Left stick dead zone";

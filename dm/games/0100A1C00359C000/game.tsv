@@ -1,0 +1,35 @@
+# Game profile of TowerFall (Switch, update 1.4.1.6 = v262144). Plays on the Mac (the title and 19 minutes of play up to a boss fight at 60 fps, with sound; see README.md)
+# Format: see dm/games/README.md
+# MonoGame for the Switch (Microsoft.Xna.Framework over NVN), MonoGame's and the game's C# compiled to C++ by Sickhead's BRUTE into main, XACT sound banks (Content/Music/Win) through the audio renderer, SDK 7.3.2.
+# The shaders are MonoGame effects (MGFX version 8): two in Content/Misc/NX/*.xnb, and SpriteBatch's built-in effect in main (shader_split.py mgfx_effect). The provisional profile's guesses held; mem_used is added as the other MonoGame profiles have it
+# ---- Identity ----
+title_id	0100A1C00359C000
+program_id	0100A1C00359C000
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	TowerFall
+ipa	TowerFall.ipa
+app_category	public.app-category.action-games
+# ---- Versions ----
+build	v262144	1.4.1.6	main=c2618bd8319b87b2877478a0850ba8d5	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v262144
+shader_versions	v262144
+# ---- Files ----
+modules	main sdk
+romfs_marker	Content/Music/Win/MusicWaveBank.xwb
+zip_store	.png:.xwb:.metallib
+# ---- Memory ----
+# The NPDM declares no system resource, so the game has no virtual address memory: the SDK sizes the heap as the application pool − used memory and the game allocates from it
+# The block is 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares no system resource: IsVirtualAddressMemoryEnabled is false, as on Horizon
+sys_resource	0x0
+# ---- After the rewrite ----
+# used memory for the current rewritten modules (87 MiB together) plus 4 MB: the heap is the pool less it, close to hardware's
+mem_used	0x5B00000
+# ---- Shader split (shader_split.py; MonoGame effects) ----
+shader_groups	/Content/=content /DarkWorldContent/=darkworldcontent
+shader_note	TowerFall shaders

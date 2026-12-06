@@ -33,3 +33,7 @@ shader_note	Dicevaders shaders
 
 # Offline pipeline bases use the near-zero depth mode chosen by the game at NVN initialization.
 depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher finds the engine's frame settings and NVN vblank wait.
+fps_target	60

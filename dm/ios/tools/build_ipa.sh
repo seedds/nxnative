@@ -240,6 +240,15 @@ fi
 if [ "$GFXAPI" = nvn ] && [ -n "$PREWARM_URL" ]; then
   plutil -replace DMPrewarmUploadURL -string "$PREWARM_URL" -- Gen/Info.plist || die "DMPrewarmUploadURL"
 fi
+# A phone standing up splits at its midpoint (DmLayout.h dm_layout), which only the profile whose stubs read the union window follows (screen_union): its
+# Info.plist adds the phone's portrait beside the template's two landscapes. Insert it only when the template does not list it already (a newer upstream's
+# template may carry it): the array must not hold the same orientation twice. Every other game keeps the phone's landscape contract (test_orientation_policy.py)
+if grep -qE '^screen_union[[:space:]]*on([[:space:]]|$)' "$GD/game.tsv"; then
+  if ! plutil -extract UISupportedInterfaceOrientations json -o - Gen/Info.plist 2>/dev/null | grep -q 'UIInterfaceOrientationPortrait'; then
+    plutil -insert UISupportedInterfaceOrientations.0 -string UIInterfaceOrientationPortrait -- Gen/Info.plist || die "portrait orientation"
+    t "orientation: the phone adds portrait (the profile follows the picture's two shapes)"
+  fi
+fi
 # DMCommit / DMChain: the checkout that built the app (+dirty with uncommitted changes to tracked files) and the shader chain it carries, which the host logs at start (main.c).
 # plutil -replace inserts or overwrites (and sets the type), so a project.yml that already defines these keys does not abort the prepare.
 COMMIT=$(git -C "$DM" rev-parse --short=12 HEAD 2> /dev/null) && { [ -z "$(git -C "$DM" status --porcelain --untracked-files=no 2> /dev/null)" ] || COMMIT=$COMMIT+dirty

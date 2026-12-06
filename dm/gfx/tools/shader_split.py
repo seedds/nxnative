@@ -92,6 +92,7 @@ from contextlib import ExitStack, suppress
 from multiprocessing.util import Finalize
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import LZ4_MAX_RATIO, lz4_block, zstd_block
 from romfs import os, open, is_image, reuse_descriptors
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, visual_concepts
@@ -187,19 +188,14 @@ def shn_shaders(d, label):
     variant: {u64 GPU offset, u64 control offset}, then code/control lengths at +0x40. Relocations are for the game's CPU pointers; these offsets are read before relocation.
     Verified against Fast Fusion's loose shaders, embedded scene programs and the control keys and GPU bytes captured at startup (see the game's note).
     Decode GPU data only after finding shader objects: texture resources use the same wrapper but their large pixel payloads hold no shaders."""
-    import lz4.block
     span(d, 0, 0x44, f'{label} SHN! header')
     def block(at):
         off, stored, size = field(d, '<III', at, f'{label} SHN! block')
         if stored and off < 0x44: red(f'{label} SHN! block at {at:#x}: data overlaps the header')
         raw = span(d, off, stored, f'{label} SHN! block at {at:#x}')
         if stored == size: return raw
-        # LZ4's match-length extensions add at most 255 decoded bytes per stored byte. Reject a damaged length before the decoder allocates it.
-        if not stored or size > 255 * stored: red(f'{label} SHN! block at {at:#x}: impossible LZ4 length {size:#x} for {stored:#x} bytes')
-        try: raw = lz4.block.decompress(raw, uncompressed_size=size)
-        except lz4.block.LZ4BlockError as e: red(f'{label} SHN! block at {at:#x}: invalid LZ4 data: {e}')
-        if len(raw) != size: red(f'{label} SHN! block at {at:#x}: decoded {len(raw):#x} bytes, expected {size:#x}')
-        return raw
+        try: return lz4_block(raw, size)
+        except ValueError as e: red(f'{label} SHN! block at {at:#x}: {e}')
     meta = block(4)
     objects = [m.start() for m in re.finditer(b'SHDROUNC', meta)]
     if not objects: return []
@@ -1089,13 +1085,12 @@ def needle_shaders(d, label):
 PACX4_ROOTS = {b'PACx403L': b'PACx402L', b'PACx405L': b'\0\0\0\x00405L'}
 def pacx4_unchunk(d, at, chunks, n, where):
     """The bytes of a PACx 4 part: its chunks, (stored length, length) each, back to back in d from at; a chunk whose two lengths are equal is stored as it is, the others are LZ4 blocks"""
-    import lz4.block
     out = bytearray()
     for c, u in chunks:
         raw = span(d, at, c, where)
         if c != u:
-            try: raw = lz4.block.decompress(raw, uncompressed_size=u)
-            except lz4.block.LZ4BlockError as e: red(f'{where}: invalid LZ4 chunk at {at:#x}: {e}')
+            try: raw = lz4_block(raw, u)
+            except ValueError as e: red(f'{where}: invalid LZ4 chunk at {at:#x}: {e}')
         out += raw
         at += c
     if len(out) != n: red(f'{where}: its chunks give {len(out):#x} bytes, its length is {n:#x}')
@@ -1164,8 +1159,7 @@ def idrk_data(d, a, b, flags, head=None):
         else: cs = struct.unpack_from('<I', d, a)[0]; a += 4
         if not cs: break
         if lz4b:
-            import lz4.block
-            r = lz4.block.decompress(d[a:a + cs], uncompressed_size=0x4000)
+            r = lz4_block(d[a:a + cs], min(0x4000, LZ4_MAX_RATIO * cs), check_size=False)
             if head: return r[:head]
         elif head: return zlib.decompressobj().decompress(d[a:a + min(cs, 1024)], head)
         else: r = zlib.decompress(d[a:a + cs])
@@ -1474,12 +1468,8 @@ def apf_decompress(raw, usz, comp, where):
             red(f'{where}: {len(m):#x} bytes decoded, the entry says {usz:#x}')
         return m
     if comp == 5:
-        if usz > 255 * len(raw): red(f'{where}: {usz:#x} bytes from {len(raw):#x} stored is more than an LZ4 block can hold (255 to 1)')
-        import lz4.block
-        try: m = lz4.block.decompress(raw, uncompressed_size=usz)
-        except lz4.block.LZ4BlockError as e: red(f'{where}: its {len(raw):#x} stored bytes are not an LZ4 block ({e})')
-        if len(m) != usz: red(f'{where}: {len(m):#x} bytes decoded, the entry says {usz:#x}')
-        return m
+        try: return lz4_block(raw, usz)
+        except ValueError as e: red(f'{where}: {e}')
     return None
 
 def apf_entries(f, size, label):
@@ -2067,7 +2057,6 @@ def viper_zip_member(z, info):
     """A member of Star Fox's data.zip (its engine's vfs.zip.c): the central directory calls it stored, but a member whose size on disk differs from its file size is a chain of 64 KB chunks,
     each a u32 length and an LZ4 block of that length, compressed against the previous chunk's output as its dictionary (a chunk whose length equals what is left is stored raw).
     The CRC the directory keeps is the decoded data's, so zipfile's own read stops on it; 114,154 members, 33 GB, all check"""
-    import lz4.block
     z.fp.seek(info.header_offset); h = z.fp.read(30)
     if h[:4] != ZIP: red(f'{z.filename or "zip"}/{info.filename}: no local header at {info.header_offset:#x}')
     nlen, xlen = struct.unpack_from('<HH', h, 26)
@@ -2078,8 +2067,8 @@ def viper_zip_member(z, info):
         if not 0 < n <= len(d) - off: red(f'{info.filename}: LZ4 chunk of {n} bytes at {off - 4:#x} runs past the member ({len(d)} bytes)')
         if n == want: out += d[off:off + n]
         else:
-            try: out += lz4.block.decompress(d[off:off + n], uncompressed_size=want, dict=bytes(out[-VIPER_CHUNK:])) if out else lz4.block.decompress(d[off:off + n], uncompressed_size=want)
-            except lz4.block.LZ4BlockError as e: red(f'{info.filename}: LZ4 chunk at {off - 4:#x}: {e}')
+            try: out += lz4_block(d[off:off + n], want, dictionary=bytes(out[-VIPER_CHUNK:]) if out else None)
+            except ValueError as e: red(f'{info.filename}: LZ4 chunk at {off - 4:#x}: {e}')
         off += n
     if off != len(d) or len(out) != u: red(f'{info.filename}: the LZ4 chunks make {len(out)} of {u} bytes from {off} of {len(d)}')
     if zlib.crc32(out) & 0xFFFFFFFF != info.CRC: red(f'{info.filename}: CRC mismatch after the LZ4 chunks')
@@ -2472,19 +2461,12 @@ def falcom_decompress(raw, usz, flags, where):
         if len(raw) != usz: red(f'{where}: {len(raw):#x} stored bytes, the entry says {usz:#x}')
         return bytes(raw)
     if flags == 1:
-        if usz > 255 * len(raw): red(f'{where}: {usz:#x} bytes from {len(raw):#x} stored is more than an LZ4 block can hold (255 to 1)')
-        import lz4.block
-        try: m = lz4.block.decompress(raw, uncompressed_size=usz)
-        except lz4.block.LZ4BlockError as e: red(f'{where}: its {len(raw):#x} stored bytes are not an LZ4 block ({e})')
-        if len(m) != usz: red(f'{where}: {len(m):#x} bytes, the entry says {usz:#x}')
-        return m
+        try: return lz4_block(raw, usz)
+        except ValueError as e: red(f'{where}: {e}')
     if flags == 0x10:
         if raw[:4] != ZSTD_MAGIC: red(f'{where}: flags 0x10 entry does not start with a zstd frame')
-        zstd = zstd_mod(); dec = zstd.ZstdDecompressor()
-        try: m = dec.decompress(raw, max_length=usz)
-        except zstd.ZstdError as e: red(f'{where}: invalid zstd frame ({e})')
-        if len(m) != usz or not dec.eof: red(f'{where}: zstd stream length does not match {usz:#x}')
-        return m
+        try: return zstd_block(raw, usz)
+        except zstd_mod().ZstdError as e: red(f'{where}: invalid zstd frame ({e})')
     return None
 
 def falcom_pkg(d):
@@ -2761,9 +2743,7 @@ def gfpak_members(d, label):
     for i in range(n):
         ct, usz, csz, off = struct.unpack_from('<2xHII4xQ', d, files + 0x18 * i)
         raw = d[off:off + csz]
-        if ct == 2:
-            import lz4.block
-            data = lz4.block.decompress(raw, uncompressed_size=usz)
+        if ct == 2: data = lz4_block(raw, usz, where=f'{label}#{i}')
         elif ct == 1: data = __import__('zlib').decompress(raw)
         elif ct == 0: data = raw
         elif ct == 3: data = oodle(raw, usz)
@@ -3276,8 +3256,7 @@ def xnb_decompress(d, first_block=False):
             if first_block: break
         return bytes(out)
     if d[5] & 0x40:
-        import lz4.block
-        return lz4.block.decompress(body, uncompressed_size=dec_size)
+        return lz4_block(body, dec_size)
     return d[14:]
 
 class _Rd:   # a little-endian reader over bytes, with .NET's BinaryReader strings (7-bit encoded length + UTF-8)
@@ -4180,7 +4159,6 @@ def ue3_body(d, label):
     Package revision 727/78 (BioShock Infinite) stores its compressed blocks as raw LZ4. A whole-file wrapper hides that revision inside its first block."""
     i = ue3_chunk_start(d)
     if i < 0: return d
-    import lz4.block
     use_lz4 = d.startswith(UE3_LZ4_PACKAGE)
     out = [d[:i]]
     while i < len(d):
@@ -4206,13 +4184,13 @@ def ue3_body(d, label):
             if c == u:
                 decoded = blk
             elif use_lz4:
-                decoded = lz4.block.decompress(blk, uncompressed_size=u)
+                decoded = lz4_block(blk, u, where=label)
             elif is_zlib:
                 decoded = zlib.decompress(blk)
             elif i == 0 and k == 0 and u <= 0x20000:
                 # Only accept the wrapped format when LZ4 reconstructs its package signature.
-                try: candidate = lz4.block.decompress(blk, uncompressed_size=u)
-                except lz4.block.LZ4BlockError: candidate = b''
+                try: candidate = lz4_block(blk, u)
+                except ValueError: candidate = b''
                 decoded = candidate if candidate.startswith(UE3_LZ4_PACKAGE) else oodle(blk, u)
             else:
                 decoded = oodle(blk, u)
@@ -4320,7 +4298,6 @@ def ue3_dnbc_shaders(d, label):
     The block starts with the DNBC literal. Each decoded v1 record holds code, control and reflection.
     The end of reflection is the next record's start or the end of the block.
     """
-    import lz4.block
     out = []
     end = 0
     for match in re.finditer(b'[\x40-\xef]DNBC', d):
@@ -4328,9 +4305,9 @@ def ue3_dnbc_shaders(d, label):
         if at < max(8, end): continue
         raw, stored = struct.unpack_from('<II', d, at - 8)
         if not (0 < stored <= raw <= 0x100000 and at + stored <= len(d)): continue
-        try: body = lz4.block.decompress(d[at:at + stored], uncompressed_size=raw)
-        except lz4.block.LZ4BlockError: continue
-        if len(body) != raw or not body.startswith(b'DNBC\x01\0\0\0'): continue
+        try: body = lz4_block(d[at:at + stored], raw)
+        except ValueError: continue
+        if not body.startswith(b'DNBC\x01\0\0\0'): continue
         pos = 0
         while pos < len(body):
             where = f'{label}#UE3@{at:x}+{pos:x}'
@@ -4533,7 +4510,7 @@ def ue_inline_shaders(d, label, out):
     first literals, which are the record's LSLG: the token (and its literal length bytes) right in front, the length before them, and a block that decodes to exactly the raw size after it.
     Unreal paks can also contain standalone GLSLC outputs (ACE COMBAT 7's trueSKY plugin).
     The engine combines vertex and pixel shaders per draw (separable_pairs)"""
-    import zlib, lz4.block
+    import zlib
     if d.startswith(GLSLC_MAGIC) and glslc_layout(d, 0)[0] == len(d):
         out.extend(glslc_shaders(d, label, need=False, offsets=(0,)))
     def take(s, at, *, probe=False):
@@ -4578,9 +4555,9 @@ def ue_inline_shaders(d, label, out):
             n = int.from_bytes(d[j - 4:j], 'little')
             if not 8 <= n <= len(d) - j - 5: continue
             raw = int.from_bytes(d[j + n:j + n + 4], 'little')
-            try: s = lz4.block.decompress(d[j:j + n], uncompressed_size=raw)
-            except Exception: continue
-            if len(s) == raw and s[:4] == b'LSLG': take(s, j); break
+            try: s = lz4_block(d[j:j + n], raw)
+            except ValueError: continue
+            if s[:4] == b'LSLG': take(s, j); break
     # The same tables of the shader map with the code in Oodle: Unreal Engine 5.4 for the Switch 2 (Yoshi and the Mysterious Book) with an NVN2 record that has no LSLG (uepak.sage_record), and
     # Unreal Engine 5.1 for the Switch (DRAGON BALL Sparking! ZERO: SP_GLSL_SWITCH, its global shader cache's 2,125 entries all LSLG records, taken as above).
     # A table is proved by its first entry, as the streams above are by their decode: a stream the decoder refuses, or a stored one that is no record, makes it no table. A stream that decodes to exactly
@@ -6176,8 +6153,6 @@ def bpak_shaders(path, label):
     The 16-byte SBC header starts with the NVN stage, control length and code
     length. The code area and control section follow in that order.
     """
-    import lz4.block
-
     found = []
     with open(path, 'rb') as archive:
         size = archive.seek(0, 2)
@@ -6201,12 +6176,12 @@ def bpak_shaders(path, label):
             raw, stored, offset = field(index, '<2I8xQ', pos, where)
             pos += 24
             offset += len(header)
-            if not 0 < stored <= index_start - offset or not 16 <= raw <= 255 * stored:
+            if not 0 < stored <= index_start - offset or not 16 <= raw <= LZ4_MAX_RATIO * stored:
                 red(f'{where}: invalid BPAK shader member range or length')
             archive.seek(offset)
             try:
-                data = lz4.block.decompress(archive.read(stored), uncompressed_size=raw)
-            except lz4.block.LZ4BlockError as error:
+                data = lz4_block(archive.read(stored), raw, check_size=False)
+            except ValueError as error:
                 red(f'{where}: invalid BPAK LZ4 block: {error}')
             stage_id, control_size, code_size = field(data, '<3I', 0, where)
             if len(data) != raw or 16 + code_size + control_size != raw:

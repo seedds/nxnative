@@ -27,10 +27,9 @@ import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
-try: from compression import zstd
-except ImportError:
-    try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
-    except ImportError: zstd = None
+from decomp import zstd_mod
+try: zstd = zstd_mod()
+except ImportError: zstd = None
 
 
 class Error(Exception): pass

@@ -11,7 +11,8 @@ whose terms cancel, as CRC is affine, so the state can be taken as 0). The key's
 Most files are NARC containers (the DS's format: BTAF offsets, BTNF names, GMIF data), and each member is packed by the kind in its first byte (undo, as nro0+0x1237c80). Inside: FRES, FSHA, BNTX, VFXB, SARC.
 Usage: cra.py <42> <NRO> [<out folder>] lists the files, or writes them out unpacked (a tool for looking; the shader split takes read() and members())."""
 import os, struct, sys, zlib
-import lz4.block
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import lz4_block, zstd_mod
 
 
 class Error(ValueError): pass
@@ -313,14 +314,7 @@ def lz_undo(d, at):   # kinds 0x50 and 0x60 (nro0+0x1237f04): flag bytes, each n
     return bytes(out)
 
 
-LZ4_RATIO = 255   # an LZ4 block expands at most about 255 times (each extra match-length byte adds 255)
 MMMM_DEPTH = 8
-
-
-def zstd_mod():
-    try: from compression import zstd
-    except ImportError: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
-    return zstd
 
 
 def undo(d, _depth=0):
@@ -341,9 +335,8 @@ def undo(d, _depth=0):
         return b''.join(out)
     if k == 0x94 and len(d) >= 8:
         size = struct.unpack_from('<I', d, 4)[0]
-        if size > LZ4_RATIO * (len(d) - 8): raise Error(f'an LZ4 member of {len(d) - 8} bytes that would expand to {size}')   # more than LZ4 can encode: not an allocation to make
-        try: return lz4.block.decompress(d[8:], uncompressed_size=size)
-        except lz4.block.LZ4BlockError as e: raise Error(f'an LZ4 member: {e}') from None
+        try: return lz4_block(d[8:], size, check_size=False)
+        except ValueError as e: raise Error(f'an LZ4 member: {e}') from None
     if k == 0x5a and d[:4] == b'Z\0\0\0':
         if len(d) < 8: raise Error(f'a zstd member header cut at {len(d)} of 8 bytes')
         zstd = zstd_mod()

@@ -16,9 +16,9 @@ bss is only a size: the image never includes it (patch_nso.py lays it out; this 
 Usage on its own: nso.py <module> <out.bin> (the whole memory image, bss included, for nso_fnmap.py and analysis)"""
 import hashlib, struct, sys
 from typing import NamedTuple
+from decomp import LZ4_MAX_RATIO, lz4_block
 
 PAGE = 0x1000
-LZ4_MAX_RATIO = 255   # an LZ4 block produces at most 255 bytes per stored byte (a match length extension byte)
 SIZE_MAX = 0x7FFFFFFF   # Horizon reads segment sizes as s32
 NSO_ZSTD, NRO_COMPRESSED = 1 << 7, 1 << 1
 NAMES = ('text', 'ro', 'data')
@@ -97,9 +97,8 @@ def load(d, name='module'):
             if flags & NSO_ZSTD:
                 raw = zstd_segment(raw, sz, f'{name}: {NAMES[i]} segment')
             else:
-                import lz4.block
-                try: raw = lz4.block.decompress(raw, uncompressed_size=sz)
-                except lz4.block.LZ4BlockError as e: raise Error(f'{name}: {NAMES[i]} segment does not decompress ({e})') from None
+                try: raw = lz4_block(raw, sz, check_size=False)
+                except ValueError as e: raise Error(f'{name}: {NAMES[i]} segment does not decompress ({e})') from None
         if len(raw) != sz: raise Error(f'{name}: {NAMES[i]} segment decompresses to {len(raw):#x} bytes, not the {sz:#x} of the header: the file is damaged')
         if flags >> (3 + i) & 1 and hashlib.sha256(raw).digest() != d[0xa0 + 0x20 * i:0xc0 + 0x20 * i]:
             raise Error(f'{name}: {NAMES[i]} segment does not match its SHA-256 in the header: the file is damaged')

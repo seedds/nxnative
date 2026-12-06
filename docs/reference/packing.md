@@ -818,6 +818,13 @@
 - **Fix:** exclude `._` names when listing both external shader directories, including `DM_GLSLC_CAPTURE` and `DM_UE_SHADERS` overrides. Other dot-prefixed names remain valid inputs, and malformed real inputs still fail their normal validation.
 - **Found on:** an external-drive build reported in [issue #229's follow-up](https://github.com/seedds/nxnative/issues/229#issuecomment-6563450365). That commenter used a different, unnamed game; this fixes the sidecar failure, not the original Metroid Prime 4 port.
 
+### The NRO capture takes the AppleDouble file for the captured module
+
+- **Symptom:** with the build folder on an exFAT or FAT drive, the NRO capture boots the game and then stops with `the game loaded none of the <n> NRO(s) its NRR registers and no file holds`, although the host wrote the module.
+- **Cause:** the same AppleDouble files as above. The host writes `<sha>.nro` to `nro_<version>/capture.partial`, and macOS writes `._<sha>.nro` beside it. `capture_nro` listed the folder with `cap.glob('*.nro')`, sorted, where the 4 KB sidecar comes first: its stem `._<sha>` is no missing hash, so the capture counted as failed.
+- **Fix:** `scripts/build_ipa_from_nsp.py` `capture_nro` lists the capture with `files_with_suffix`, which skips `._` names, for both the readiness check and the result. The shader split's key takes the captured NROs without their sidecars too, so a changed attribute no longer splits again. `dm/tools/tests/test_nro_pack.py` `test_capture_skips_appledouble_sidecar` writes the sidecar first; the old listing fails it.
+- **Found on:** [Mario Tennis Fever](../../dm/games/0400D4201C6EA000/README.md), built from an exFAT drive. Applies to every game whose code is an NRO it decodes at run time.
+
 ## Compressed inputs
 
 ### NSZ decompression rejects `--keys`

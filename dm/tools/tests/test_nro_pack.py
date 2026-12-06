@@ -215,6 +215,25 @@ class CaptureNro(unittest.TestCase):
         opt_msgs = [c.args[0] for c in say.call_args_list if 'optional NRO' in c.args[0]]
         self.assertEqual(len(opt_msgs), 1)
 
+    def test_capture_skips_appledouble_sidecar(self):
+        # On an exFAT drive macOS writes `._<sha>.nro` beside the capture; it sorts first and is not the module (Mario Tennis Fever).
+        sha = '55' * 32
+        (self.nro_dir / 'missing.tsv').write_text(f'{sha}\tgame.nrr\n')
+        g = self.profile()
+        def fake_boot(host, out, henv, rd, log, secs, ready):
+            cap = Path(henv['DM_NRO_CAPTURE'])
+            (cap / f'._{sha}.nro').write_bytes(b'\x00\x05\x16\x07' + bytes(4092))
+            self.assertFalse(ready())
+            (cap / f'{sha}.nro').write_bytes(b'captured')
+            self.assertTrue(ready())
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'),
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot),
+              mock.patch.object(nsp, 'rewrite', return_value=g)):
+            nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
+        self.assertEqual((self.nro_dir / 'nro0.nro').read_bytes(), b'captured')
+        self.assertIn(f'nro0\t{sha}\t8\tgame.nrr\tcapture\n', (self.nro_dir / 'nro.tsv').read_text())
+
     def test_capture_jit_passes_shader_map(self):
         g = self.profile()
         shmap = g.table('shader_map.tsv')

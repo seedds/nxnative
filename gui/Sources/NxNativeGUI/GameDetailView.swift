@@ -159,10 +159,11 @@ struct GameDetailView: View {
                             showNoSavedBuild = true
                         }
                     } label: {
-                        Label("Rebuild", systemImage: "hammer")
+                        Label(state.isRebuildQueued(game) ? "Rebuild Queued" : state.isBuilding ? "Queue Rebuild" : "Rebuild",
+                              systemImage: "hammer")
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
-                    .disabled(state.isBuilding)
+                    .disabled(state.isRebuildQueued(game))
                     .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
                           ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
 

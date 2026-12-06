@@ -321,7 +321,6 @@ struct ContentView: View {
                     }
                     .pickerStyle(.segmented)
                     .frame(width: 200)
-                    .disabled(state.isBuilding)
                 }
 
                 // Input & Keys row
@@ -333,9 +332,7 @@ struct ContentView: View {
                             .frame(width: 82, alignment: .leading)
                         TextField("Drop NSP/XCI/dump folder or Switch 2 .nup file here…", text: $state.buildConfig.inputPath)
                             .textFieldStyle(.roundedBorder)
-                            .disabled(state.isBuilding)
                         Button("Choose…") { pickInputPath() }
-                            .disabled(state.isBuilding)
                     }
 
                     HStack(spacing: 8) {
@@ -350,9 +347,7 @@ struct ContentView: View {
                             text: $state.buildConfig.keysPath
                         )
                         .textFieldStyle(.roundedBorder)
-                        .disabled(state.isBuilding)
                         Button("Choose…") { pickKeysFile() }
-                            .disabled(state.isBuilding)
                     }
                 }
 
@@ -376,17 +371,17 @@ struct ContentView: View {
                         } label: {
                             Label("Cancel Build", systemImage: "xmark.circle.fill")
                         }
-                        .buttonStyle(.borderedProminent)
-                    } else {
-                        Button {
-                            state.startBuild()
-                        } label: {
-                            Label("Build \(state.buildConfig.platform.shortName)", systemImage: "hammer.fill")
-                                .padding(.horizontal, 8)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .disabled(state.repoRootURL == nil || state.buildConfig.inputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                        .help("Stop the running build; the queue goes on with the next")
                     }
+                    Button {
+                        state.startBuild()
+                    } label: {
+                        Label(state.isBuilding ? "Add to Queue" : "Build \(state.buildConfig.platform.shortName)",
+                              systemImage: state.isBuilding ? "text.badge.plus" : "hammer.fill")
+                            .padding(.horizontal, 8)
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .disabled(state.repoRootURL == nil || state.buildConfig.inputPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
 
                 if showMoreBuildOptions {
@@ -398,6 +393,11 @@ struct ContentView: View {
                 if state.isBuilding || state.buildExitStatus != nil {
                     Divider()
                     buildProgressInlineView
+                }
+
+                if !state.buildQueue.isEmpty || !state.finishedBuilds.isEmpty {
+                    Divider()
+                    buildQueueView
                 }
             }
             .padding(8)
@@ -467,7 +467,53 @@ struct ContentView: View {
             }
             .font(.caption)
         }
-        .disabled(state.isBuilding)
+    }
+
+    /// The builds waiting behind the running one, and those finished this session.
+    private var buildQueueView: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if !state.buildQueue.isEmpty {
+                HStack {
+                    Text("Up next (\(state.buildQueue.pending.count))").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("Clear Queue") { state.clearQueue() }
+                        .controlSize(.small)
+                }
+                ForEach(state.buildQueue.pending) { job in
+                    HStack(spacing: 8) {
+                        Image(systemName: job.appPath == nil ? "hammer" : "arrow.triangle.2.circlepath")
+                            .foregroundStyle(.secondary)
+                        Text(job.title).lineLimit(1)
+                        Text(job.appPath == nil ? "build" : "rebuild")
+                            .font(.caption).foregroundStyle(.secondary)
+                        Spacer()
+                        Button { state.removeQueued(job.id) } label: { Image(systemName: "xmark.circle") }
+                            .buttonStyle(.borderless)
+                            .help("Remove from the queue")
+                    }
+                    .font(.callout)
+                }
+            }
+            if !state.finishedBuilds.isEmpty {
+                HStack {
+                    Text("Done").font(.subheadline.weight(.semibold))
+                    Spacer()
+                    Button("Clear") { state.clearFinishedBuilds() }
+                        .controlSize(.small)
+                }
+                ForEach(state.finishedBuilds) { done in
+                    HStack(spacing: 8) {
+                        Image(systemName: done.succeeded ? "checkmark.circle.fill" : "xmark.octagon.fill")
+                            .foregroundStyle(done.succeeded ? .green : .red)
+                        Text(done.title).lineLimit(1)
+                        Text(done.summary).font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.tail)
+                        Spacer()
+                    }
+                    .font(.callout)
+                    .help(done.summary)
+                }
+            }
+        }
     }
 
     private var buildProgressInlineView: some View {
@@ -609,7 +655,10 @@ struct ContentView: View {
                             isRunning: state.runningGameIDs.contains(game.id),
                             freshness: state.freshness[game.id],
                             canClean: !state.isBuilding && state.cleanableBuildFolder(for: game) != nil,
-                            canRebuild: !state.isBuilding && !state.runningGameIDs.contains(game.id),
+                            canRebuild: !state.runningGameIDs.contains(game.id) && !state.isRebuildQueued(game),
+                            rebuildLabel: state.isRebuildQueued(game) ? "Rebuild (queued)"
+                                : state.isBuilding ? "Queue Rebuild"
+                                : state.freshness[game.id]?.needsRebuild == true ? "Rebuild (shaders out of date)" : "Rebuild",
                             onPlay: { state.launchGame(game) },
                             onStop: { state.stopGame(game) },
                             onConfigure: { state.selectedGameForSheet = game },
@@ -713,9 +762,9 @@ struct ContentView: View {
                     if ext == "app" {
                         _ = state.addAppBundle(at: url)
                     } else if ext == "keys" {
-                        if !state.isBuilding { state.buildConfig.keysPath = url.path }
+                        state.buildConfig.keysPath = url.path
                     } else {
-                        if !state.isBuilding { state.buildConfig.inputPath = url.path }
+                        state.buildConfig.inputPath = url.path
                     }
                 }
             }
@@ -739,6 +788,7 @@ private struct SimpleGameCard: View {
     let freshness: AppFreshness?
     let canClean: Bool
     let canRebuild: Bool
+    let rebuildLabel: String
     let onPlay: () -> Void
     let onStop: () -> Void
     let onConfigure: () -> Void
@@ -831,7 +881,7 @@ private struct SimpleGameCard: View {
             Button("Settings, Cheats & Logs", action: onConfigure)
             Button("Reveal .app in Finder", action: onReveal)
             Divider()
-            Button(freshness?.needsRebuild == true ? "Rebuild (shaders out of date)" : "Rebuild", action: onRebuild)
+            Button(rebuildLabel, action: onRebuild)
                 .disabled(!canRebuild)
             Button("Clean Build Folder…", action: onClean)
                 .disabled(!canClean)

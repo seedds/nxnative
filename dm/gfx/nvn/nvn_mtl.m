@@ -29613,21 +29613,45 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
-// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
+// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on. texraw_write does the copy in a command buffer of its own after the GPU finishes;
+// the NDVE engine's check (the Mac's DM_CTL "ndvedump", nvn_ndve.inc) copies its images by the same helpers in the encoder of the movie's dispatch, as the dispatch left them
+static void texraw_write(uint64_t serial, const char *path);
+void dm_gfx_texraw(uint64_t serial, const char *path) { mtl_finish_gpu(); texraw_write(serial, path); }
+// Level 0 of a texture as texraw copies it: its size, Metal format, the row of 16 bytes a texel (a multiple of every uncompressed texel size), the slices one behind the other
+// (a cube's six faces, a 3D texture's depth slices) and the blit option; NO for a texture that cannot be read (memoryless, no format)
+static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo) {
+    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return NO;
+    *w = (uint32_t)t.width; *h = (uint32_t)t.height; *fmt = (uint32_t)t.pixelFormat; *row = *w * 16;
+    const int d3 = t.textureType == MTLTextureType3D;
+    *ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);
+    *bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+    return YES;
+}
+// texraw_params' layout copied into buf (row * h bytes a slice): en is a blit encoder or an MTL4 compute encoder
+static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo) {
+    const int d3 = t.textureType == MTLTextureType3D; const NSUInteger row = (NSUInteger)w * 16, sz = row * h;
+    for (NSUInteger s = 0; s < ns; s++)
+        [en copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+}
+// A buffer texraw_copies filled, as texraw's file: a "width height format row [slices]" line, then the slices
+static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, uint32_t row, uint32_t ns, NSString *path) {
+    NSString *hd = ns > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", w, h, fmt, row, ns] : [NSString stringWithFormat:@"%u %u %u %u\n", w, h, fmt, row];
+    NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)row * h * ns + 64];
+    [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)row * h * ns];
+    return [md writeToFile:path atomically:NO];
+}
+static void texraw_write(uint64_t serial, const char *path) {
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
-    id<MTLTexture> t = o; mtl_finish_gpu();
-    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
-    int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
-    NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
+    id<MTLTexture> t = o;
+    uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+    if (!texraw_params(t, &w, &h, &fmt, &row, &ns, &bo)) return;
+    NSUInteger sz = (NSUInteger)row * h;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
+    if (!buf) { MLOG("[texraw] ser=%llu: no buffer of %zu bytes", (unsigned long long)serial, (size_t)sz * ns); return; }
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+    texraw_copies(b, t, w, h, ns, buf, bo);
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
     const uint8_t *p = buf.contents;

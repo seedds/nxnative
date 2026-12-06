@@ -81,6 +81,20 @@ class RunToolTests(unittest.TestCase):
             big = root / 'test_z_big.py'; big.write_text('x' * 1000)
             self.assertEqual(run_tool_tests.order_files([str(small), str(big)]), [str(big), str(small)])
 
+    def test_disables_msbuild_node_reuse_and_server_by_default(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp) / 'test_env.py'
+            t.write_text(
+                'import os, unittest\n'
+                'class T(unittest.TestCase):\n'
+                '    def test_env(self):\n'
+                '        self.assertEqual(os.environ.get("MSBUILDDISABLENODEREUSE"), "1")\n'
+                '        self.assertEqual(os.environ.get("DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER"), "1")\n'
+            )
+            buf = io.StringIO()
+            rc = run_tool_tests.run_all([str(t)], jobs=1, stream=buf)
+            self.assertEqual(rc, 0, buf.getvalue())
+
 
 if __name__ == '__main__':
     unittest.main()

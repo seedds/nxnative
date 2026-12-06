@@ -42,7 +42,13 @@ def run_file(path: str, python: str = sys.executable) -> tuple[str, int, float, 
     if p.is_absolute():
         try: target = str(p.relative_to(Path.cwd()))
         except ValueError: target, cwd = p.name, p.parent
-    r = subprocess.run([python, '-m', 'unittest', '-v', target], cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    # Disable persistent MSBuild worker nodes and build servers across parallel test workers:
+    # reused .NET 11 / NuGet 8.0-rc worker nodes can carry a stale empty user-profile cache,
+    # writing relative .nuget/ directories into project folders and failing with NETSDK1127.
+    env = dict(os.environ)
+    env.setdefault('MSBUILDDISABLENODEREUSE', '1')
+    env.setdefault('DOTNET_CLI_DO_NOT_USE_MSBUILD_SERVER', '1')
+    r = subprocess.run([python, '-m', 'unittest', '-v', target], cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     return path, r.returncode, time.monotonic() - t0, r.stdout
 
 

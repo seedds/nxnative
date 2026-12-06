@@ -40,6 +40,10 @@ int main(void) { @autoreleasepool {
         "vertex float4 c(uint n[[vertex_id]]){return float4(0,0,0,1);}\n"
         "vertex void pd(uint n[[vertex_id]],constant A&a[[buffer(0)]]){a.p[n]=n+0x1200;}\n"
         "vertex void cd(uint n[[vertex_id]],constant A&a[[buffer(0)]]){a.p[n+4096]=a.p[n];}\n"
+        "struct V{float4 p[[position]];float ok;float ps[[point_size]];};\n"
+        "vertex V wr(uint n[[vertex_id]],constant A&a[[buffer(0)]]){uint ok=1;for(uint k=0;k<64;k++)ok&=a.p[n*64+k]==(0x2200+n*64+k);return{float4(((float)(n%8)+0.5)/4.0-1.0,((float)(n/8)+0.5)/4.0-1.0,0,1),float(ok),1.0};}\n"
+        "vertex void ww(uint n[[vertex_id]],constant A&a[[buffer(0)]]){a.p[n]=0xdeadbeefu;}\n"
+        "fragment float4 wf(V v[[stage_in]]){return v.ok>0.5?float4(1,0,0,1):float4(0,0,1,1);}\n"
         "fragment float4 f(){return float4(1,0,0,1);}\n"
         "fragment float4 fw(constant A&a[[buffer(0)]]){a.p[8192]=1;return float4(1,0,0,1);}\n" options:nil error:&error];
     if(!lib){fprintf(stderr,"%s\n",error.localizedDescription.UTF8String);return 1;}
@@ -82,31 +86,52 @@ int main(void) { @autoreleasepool {
           "vertex-only write followed by primitive barrier keeps the pass behind an in-pass vertex barrier");
     // The barrier also orders the other way: a later draw's storage writes come after the pass's earlier draws (Xenoblade Chronicles 2 rewrites shared bone matrix slots
     // with a vertex-only draw after ORDER_PRIMITIVES). A barrier from the vertex stage inside the pass is enough when the earlier draws read memory only in their vertex stage or
-    // the barrier orders only primitives; ORDER_FRAGMENTS after a draw that reads in its fragment stage ends the pass; a draw without writes, or a write with no barrier, changes nothing
-    static prog_t rd={.serial=910506},rf={.serial=910507},fwp={.serial=910508};NvProg *reader=[NvProg new],*freader=[NvProg new],*fwriter=[NvProg new];
+    // the barrier orders only primitives; ORDER_FRAGMENTS after a draw that reads in its fragment stage ends the pass; a draw without writes, or a fragment-only write with no barrier,
+    // changes nothing; a vertex-stage write after earlier draws with no barrier still gets an in-pass vertex barrier (Xenoblade Chronicles X foliage batches).
+    static prog_t rd={.serial=910506},rf={.serial=910507},fwp={.serial=910508},vfwp={.serial=910509};NvProg *reader=[NvProg new],*freader=[NvProg new],*fwriter=[NvProg new],*vfwriter=[NvProg new];
     reader->sh[0]=[NvShader new];reader->sh[0]->fn=[lib newFunctionWithName:@"c"];reader->sh[1]=program->sh[1];serial_put(rd.serial,reader);
     freader->sh[0]=reader->sh[0];freader->sh[1]=[NvShader new];freader->sh[1]->fn=program->sh[1]->fn;freader->sh[1]->stage=1;
     freader->sh[1]->rf.nb=1;freader->sh[1]->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=0,.reg=5,.aid=0};serial_put(rf.serial,freader);   // only its binding table matters here
     fwriter->sh[0]=reader->sh[0];NvShader *fws=[NvShader new];fws->fn=[lib newFunctionWithName:@"fw"];fws->stage=1;fws->ae=[fws->fn newArgumentEncoderWithBufferIndex:0];
     fws->rf.nb=1;fws->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=1,.reg=0,.aid=0};fwriter->sh[1]=fws;serial_put(fwp.serial,fwriter);
+    vfwriter->sh[0]=vs;vfwriter->sh[1]=fws;serial_put(vfwp.serial,vfwriter);
     p_bind_buf fbuf=buf;fbuf.stage=1;emit(OP_BIND_SSBO,&fbuf,sizeof fbuf);
     arrays=(p_draw){.prim=NVN_DRAW_PRIMITIVE_TRIANGLES,.count=3,.instances=1};p_draw writes=(p_draw){.prim=0,.count=4096,.instances=1};
     int32_t frag=NVN_BARRIER_ORDER_FRAGMENTS_BIT;
-    const struct { prog_t *first; int32_t *bar; int then; unsigned passes, vbar; const char *what; } cases[]={   // then: 0 a draw without writes, 1 a vertex writer, 2 a fragment writer
+    const struct { prog_t *first; int32_t *bar; int then; unsigned passes, vbar; const char *what; } cases[]={   // then: 0 no writes, 1 vertex writer, 2 fragment writer, 3 vertex+fragment writer
         {&rd,&barrier,1,1,1,"a vertex-stage write after a primitive barrier stays in the pass behind a vertex barrier"},
         {&rd,&barrier,0,1,0,"a draw without writes after a primitive barrier changes nothing"},
-        {&rd,NULL,1,1,0,"a storage write with no barrier changes nothing"},
+        {&rd,NULL,1,1,1,"a vertex-stage write after an earlier draw with no barrier stays in the pass behind a vertex barrier"},
+        {&rd,NULL,2,1,0,"a fragment-only write with no barrier changes nothing"},
+        {&rd,NULL,3,1,1,"a vertex+fragment write after an earlier draw with no barrier stays in the pass behind a vertex barrier"},
         {&rf,&barrier,1,1,1,"a primitive barrier after a draw that reads in its fragment stage stays in the pass (fragments are not ordered)"},
         {&rf,&frag,1,2,0,"a fragment barrier after a draw that reads in its fragment stage ends the pass before a write"},
         {&rd,&frag,2,1,1,"a fragment-stage write after a fragment barrier and vertex-only reads stays in the pass behind a vertex-to-fragment barrier"}};
-    for(int c=0;c<6;c++){
+    for(int c=0;c<(int)(sizeof cases/sizeof cases[0]);c++){
         discard(0);bp.prog=cases[c].first;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&arrays,sizeof arrays);
         if(cases[c].bar)emit(OP_BARRIER,cases[c].bar,4);
         if(cases[c].then==0)emit(OP_DRAW,&arrays,sizeof arrays);
         else if(cases[c].then==1){discard(1);bp.prog=&pp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&writes,sizeof writes);}
-        else{bp.prog=&fwp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&arrays,sizeof arrays);}
+        else if(cases[c].then==2){bp.prog=&fwp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&arrays,sizeof arrays);}
+        else{bp.prog=&vfwp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&arrays,sizeof arrays);}
         uint64_t before=g_stat_pass,vbar=g_order_vbar;execute();
         CHECK(g_stat_pass-before==cases[c].passes&&g_order_vbar-vbar==cases[c].vbar,cases[c].what);
+    }
+    {   // Unbarriered WAR GPU check: a non-writing vertex reader followed with no barrier by a vertex-only writer overwriting the same buffer
+        static prog_t wrp={.serial=910510},wwp={.serial=910511};NvProg *wread=[NvProg new],*wwrite=[NvProg new];
+        NvShader *wrs=[NvShader new];wrs->fn=[lib newFunctionWithName:@"wr"];wrs->ae=[wrs->fn newArgumentEncoderWithBufferIndex:0];
+        wrs->rf.nb=1;wrs->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=0,.reg=0,.aid=0};
+        wread->sh[0]=wrs;wread->sh[1]=[NvShader new];wread->sh[1]->fn=[lib newFunctionWithName:@"wf"];wread->sh[1]->stage=1;serial_put(wrp.serial,wread);
+        NvShader *wws=[NvShader new];wws->fn=[lib newFunctionWithName:@"p"];wws->discard_fn=[lib newFunctionWithName:@"ww"];wws->ae=[wws->discard_fn newArgumentEncoderWithBufferIndex:0];
+        wws->rf.nb=1;wws->rf.b[0]=(nvn_rbind){.kind=NVN_RB_SBUFP,.rw=1,.reg=0,.aid=0};wwrite->sh[0]=wws;serial_put(wwp.serial,wwrite);
+        for(int i=0;i<4096;i++)output[i]=(uint32_t)(0x2200+i);
+        clear_blue();discard(0);bp.prog=&wrp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);
+        p_draw pts={.prim=0,.count=64,.instances=1};emit(OP_DRAW,&pts,sizeof pts);
+        discard(1);bp.prog=&wwp;emit(OP_BIND_PROGRAM,&bp,sizeof bp);emit(OP_DRAW,&writes,sizeof writes);
+        uint64_t before=g_stat_pass,vbar=g_order_vbar;execute();
+        CHECK(g_stat_pass-before==1u&&g_order_vbar-vbar==1u,"unbarriered vertex write after a vertex read stays in one pass behind a vertex barrier");
+        pixels(&t,1);
+        CHECK(output[0]==0xdeadbeefu&&output[4095]==0xdeadbeefu,"unbarriered vertex write completes after the earlier draw finishes reading");
     }
     // Post-write barriers (DM_NVN_VBAR_PASS): repeated skinning + primitive barriers stay in one pass (including across same-target continuation),
     // while ORDER_INDIRECT_DATA, fragment writes, and fragment barriers after fragment reads still split the pass.

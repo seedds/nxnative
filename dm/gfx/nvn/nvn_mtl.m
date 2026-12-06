@@ -2517,6 +2517,7 @@ static int g_pass_vbar;     // the open draw pass used an in-pass vertex-stage b
 static int g_pass_mesh_table;   // the current render encoder has the shared vertex table bound to its mesh stage
 static int g_pass_order;    // ordering barriers came in the open draw pass after its draws, none of which wrote (1 primitives, 2 fragments): the next draw that writes is ordered after them first (order_draw)
 static int g_pass_late_res; // a draw of the open pass reads memory in a stage after the vertex stage (order_note)
+static int g_pass_vdraws;   // draws of the open pass since its last vertex-stage barrier (bit 0 vertex, bit 1 task/mesh; order_draw): a vertex-stage write after them is ordered after their work
 static uint64_t g_order_vbar;   // ordering barriers kept inside the pass as a vertex-to-vertex barrier (prog_swrites)
 static void img_fit_upgrade(void); static int g_imfit_npend;   // textures an image slot needs a format view of (img_fit), upgraded before the next draw pass opens
 static int g_last_end_relaxed, g_game_barrier;   // the last encoder ended was a draw pass with the relaxed end barrier (nothing else since); the bits of the game's nvnCommandBufferBarrier calls since the last draw pass began
@@ -9339,7 +9340,7 @@ static void bare_dims(NSUInteger *w, NSUInteger *h);
 static void *rp_begin_ex_(int clear_only) {
     if (g_enc) return (__bridge void *)g_enc;
     if (g_nlc && !g_lc_landing) lc_take_rt();   // waiting lazy clears: this pass's load actions, or landed before it when overlapping (see lc_take_rt)
-    g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_pass_swrite = g_pass_swst = g_pass_vbar = g_pass_order = g_pass_late_res = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0;
+    g_enc_mode = clear_only; g_enc_geo_nocolor = g_geo_omit_colors; g_pass_swrite = g_pass_swst = g_pass_vbar = g_pass_order = g_pass_late_res = g_pass_vdraws = 0; g_rt_sub = 0; g_sm_pass = 0; g_fsp_pass = 0;
     if (!R.has_rt) { RED_ONCE(3, "no render target set before the draw"); return NULL; }
     uint8_t dup_prefer = R.dup_prefer;
     if (clear_only == 1) { dup_prefer = 0; for (int i = 0; i < R.rt.n && i < 8; i++) if (R.clear_c[i]) dup_prefer |= (uint8_t)(1u << i); }
@@ -12988,23 +12989,42 @@ static void order_note(NvProg *pr) {   // after each draw of the pass: does it r
         for (int i = 0; i < sh->rf.nb; i++) { int k = sh->rf.b[i].kind;
             if (k != NVN_RB_SAMP && k != NVN_RB_SAMPT && k != NVN_RB_SAMPU && k != NVN_RB_SAMPI && k != NVN_RB_SAMPD && k != NVN_RB_SAMPA && k != NVN_RB_SAMPP && k != NVN_RB_SAMPH && k != NVN_RB_SUPPORT && k != NVN_RB_C1 && k != NVN_RB_DRV0 && k != NVN_RB_DRV2 && k != NVN_RB_PUSH && k != NVN_RB_CBSIZE && k != NVN_RB_TBIAS && k != NVN_RB_SBLEN) { g_pass_late_res = 1; break; } } }
 }
-// A draw that writes, after an ordering barrier in a pass whose earlier draws did not write (g_pass_order): when those draws read memory only in their vertex stage, or the barrier
-// orders only primitives (whose fragments NVN leaves unordered too), a barrier inside the pass from the vertex stage to the stages that write keeps the pass and its attachments (the
-// skinning draws come in the middle of Xenoblade Chronicles 2's geometry pass, and ending it there split it about a hundred times a frame). Otherwise, or for a write in another stage,
-// or in a merged or deferred pass, whose encoder holds more than these draws, the pass ends first: Metal has no barrier from the fragment stage back to the vertex stage inside a pass
+// A draw that writes:
+// 1. After an ordering barrier in a pass whose earlier draws did not write (g_pass_order): when those draws read memory only in their vertex stage, or the barrier orders only primitives
+//    (whose fragments NVN leaves unordered too), a barrier inside the pass from the vertex stage to the stages that write keeps the pass and its attachments (the skinning draws come in the
+//    middle of Xenoblade Chronicles 2's geometry pass, and ending it there split it about a hundred times a frame). Otherwise, or for a write in another stage, or in a slice-merged,
+//    task/mesh or deferred pass, the pass ends first: Metal has no barrier from the fragment stage back to the vertex stage inside a pass, and MTLStageVertex does not order task/mesh stages.
+// 2. With no game barrier, after earlier draws of the pass since its last vertex-stage barrier (g_pass_vdraws): on NVIDIA's GPUs a draw's vertex work runs after the earlier draws' vertex
+//    fetch, and games count on it; inside a Metal render pass the vertex work of several draws overlaps, so a later vertex-stage write can reach memory an earlier draw still reads
+//    (Xenoblade Chronicles X writes each batch of foliage instances into the same 16 slots of one buffer, ORDER_PRIMITIVES after it, draws the batch, and starts the next writer with no
+//    barrier before it). A barrier inside the pass from the vertex stage to the vertex stage before any vertex-stage write keeps that order (or ends the pass when task/mesh or slice-merge
+//    is involved).
 static int vbar_pass_on(void) { static int m = -1; if (m < 0) { m = sw_mode("DM_NVN_VBAR_PASS", 1); if (!m) MLOG("DM_NVN_VBAR_PASS=0: a game barrier after vertex-stage shader writes ends the draw pass"); } return sw_on(m); }
-static void order_draw(NvProg *pr, int merged) {   // merged: a merged (readable-tile, slice-merged) or deferred pass
-    int w = g_enc && g_pass_order ? prog_swrites(pr) : 0;
+static void order_draw(NvProg *pr, int merged) {   // merged: a slice-merged, task/mesh or deferred pass
+    int w = g_enc ? prog_swrites(pr) : 0;
     if (!w) return;
-    if (!(w & 4) && !((g_pass_order & 2) && g_pass_late_res) && !merged) {
-        [g_enc barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:(w & 1 ? MTLStageVertex : 0) | (w & 2 ? MTLStageFragment : 0) visibilityOptions:resource_vis()];
-        g_pass_order = 0; g_pass_vbar = 1; g_order_vbar++;
-        static int once; if (!once++) MLOG("a shader write after a game barrier in a draw pass: a barrier from the vertex stage in the pass (first case pass %llu)", g_stat_pass);
-        PD("M %llu a shader write after an ordering barrier; barrier from the vertex stage in the pass", g_stat_pass);
+    if (g_pass_order) {
+        if (!(w & 4) && !((g_pass_order & 2) && g_pass_late_res) && !merged && !(g_pass_vdraws & 2)) {
+            [g_enc barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:(w & 1 ? MTLStageVertex : 0) | (w & 2 ? MTLStageFragment : 0) visibilityOptions:resource_vis()];
+            g_pass_order = 0; g_pass_vbar = 1; if (w & 1) g_pass_vdraws = 0; g_order_vbar++;
+            static int once; if (!once++) MLOG("a shader write after a game barrier in a draw pass: a barrier from the vertex stage in the pass (first case pass %llu)", g_stat_pass);
+            PD("M %llu a shader write after an ordering barrier; barrier from the vertex stage in the pass", g_stat_pass);
+            return;
+        }
+        static int once; if (!once++) MLOG("a draw with shader writes after a game barrier in a draw pass: the pass ends before it (first case pass %llu)", g_stat_pass);
+        PD("M %llu a draw with shader writes after an ordering barrier; split here", g_stat_pass); rp_end();
         return;
     }
-    static int once; if (!once++) MLOG("a draw with shader writes after a game barrier in a draw pass: the pass ends before it (first case pass %llu)", g_stat_pass);
-    PD("M %llu a draw with shader writes after an ordering barrier; split here", g_stat_pass); rp_end();
+    if (!(g_pass_vdraws && (w & 1))) return;
+    if (!(w & 4) && !merged && !(g_pass_vdraws & 2)) {
+        [g_enc barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:MTLStageVertex visibilityOptions:resource_vis()];
+        g_pass_vdraws = 0; g_pass_vbar = 1; g_order_vbar++;
+        static int once; if (!once++) MLOG("a vertex-stage shader write after other draws in a draw pass: a barrier from their vertex stage before it (first case pass %llu)", g_stat_pass);
+        PD("M %llu a vertex-stage write after draws of the pass: barrier from the vertex stage before it", g_stat_pass);
+        return;
+    }
+    static int once; if (!once++) MLOG("a vertex-stage shader write after other draws in a draw pass: the pass ends before it (first case pass %llu)", g_stat_pass);
+    PD("M %llu a vertex-stage write after draws of the pass; split here", g_stat_pass); rp_end();
 }
 static void swrite_note(NvProg *pr) {
     if (!pr) return;
@@ -25268,7 +25288,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     if (!rt_sampled) rt_sub_check(pr);
     if (rt_sampled) { static int once; if (!once++) MLOG("same-target continuation: a draw in the continued pass samples an attachment; split here (first case pass %llu)", g_stat_pass);
         PD("M %llu a draw in the continued pass samples an attachment (%s); split here", g_stat_pass, g_dsr_why ?: "?"); { static int nw; if (nw++ < 6) MLOG("continued pass split: %s (pass %llu)", g_dsr_why ?: "?", g_stat_pass); } rp_end(); }
-    if (__builtin_expect(g_enc && g_pass_order, 0)) order_draw(pr, g_sm_pass);   // a write after an ordering barrier in the pass
+    if (__builtin_expect(g_enc && pr && pr->c_sw != 1 && (g_pass_order || g_pass_vdraws), 0)) order_draw(pr, g_sm_pass || g_geo_mesh.on || g_mtk.on);   // a write after an ordering barrier or earlier draws in the pass
     if (g_enc && g_vis_counting && g_vis_need && g_vis_n >= VIS_SLOTS) rp_end();   // this draw's query needs a slot and the buffer is bound for the whole pass: the next pass begins with a new one (rp_begin_ex)
     if (g_enc && g_rp_aw && (!R.has_sc || (long)R.sc.x + R.sc.w > (long)g_rp_aw || (long)R.sc.y + R.sc.h > (long)g_rp_ah)) rp_end();   // leaves the pass's render area
     if (R.has_rt && __builtin_expect(g_enc ? g_pass.dup_omit != 0 : rt_dup_has(&R.rt), 0)) {
@@ -25529,6 +25549,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
     fbd_draw_note(pr, mp, g_ed.sc, g_mtk.on);
     if (__builtin_expect(pr && pr->c_sw != 1, 0)) swrite_note(pr);
     if (__builtin_expect(!g_pass_late_res, 0)) order_note(pr);
+    g_pass_vdraws |= (g_mtk.on || g_geo_mesh.on) ? 2 : 1;
     if (g_fsp_pass) { fsp_encode(en, mp, dw, di); if (g_fsm_na) fsm_run((id<MTL4RenderCommandEncoder>)en); rp_end(); return; }
     if (g_mtk.on) { mtk_encode(en); return; }
     if (g_geo_mesh.on) { geo_mesh_encode(en); return; }
@@ -28836,11 +28857,11 @@ void mtl_exec(const uint8_t *p) {
                 // that read memory in later stages (order_note) still ends the pass. DM_NVN_VBAR_PASS=0 ends the pass, as before; ab alternates with DM_AB
                 int vbar_keep = split && g_pass_swst == 1 && !(bits & NVN_BARRIER_ORDER_INDIRECT_DATA_BIT)
                     && !((bits & (NVN_BARRIER_ORDER_FRAGMENTS_BIT | NVN_BARRIER_ORDER_FRAGMENTS_TILED_BIT)) && g_pass_late_res)
-                    && !g_sm_pass && !g_fsp_pass && vbar_pass_on();
+                    && !g_sm_pass && !g_fsp_pass && !(g_pass_vdraws & 2) && vbar_pass_on();
                 PD("I %llu barrier bits %#x%s", g_stat_pass, bits, vbar_keep ? " (render pass open; vertex barrier keeps the pass)" : split ? ": ends the pass (shader writes)" : order ? " (render pass open; a later shader write is ordered after its draws)" : g_enc ? " (render pass open)" : "");
                 if (vbar_keep) {
                     [g_enc barrierAfterEncoderStages:MTLStageVertex beforeEncoderStages:MTLStageVertex | MTLStageFragment visibilityOptions:resource_vis()];
-                    g_order_vbar++; g_pass_vbar = 1;
+                    g_order_vbar++; g_pass_vbar = 1; g_pass_vdraws = 0;
                     static int once; if (!once++) MLOG("a game barrier (bits %#x) after vertex-stage shader writes in a draw pass: a barrier from the vertex stage keeps the pass (first case pass %llu)", bits, (unsigned long long)g_stat_pass);
                     PD("M %llu vertex-stage writes before the barrier: a barrier from the vertex stage, the pass goes on", g_stat_pass);
                 } else if (split) { rp_end(); static int once; if (!once++) MLOG("a game barrier (bits %#x) after shader writes in a draw pass: the pass ends there (first case pass %llu)", bits, (unsigned long long)g_stat_pass); }

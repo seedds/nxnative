@@ -198,6 +198,75 @@ static inline void s2_cal_apply(const s2_cal *c, uint16_t rawx, uint16_t rawy, f
     s2_cal_apply_dead(c, rawx, rawy, s2_cal_default_dead(c), x, y);
 }
 
+// Stick centre override and rest-centre calibration (DM_SW2_STICK_CENTER_L / _R): a Switch 2 controller used without a Switch 2 console cannot write user calibration to its
+// flash (0x1FC042 / 0x1FC062). Shifting the centre while keeping the physical full-deflection bounds intact preserves symmetric response and full +-1 travel without raising the dead zone.
+enum { S2_CENTER_OFF, S2_CENTER_AUTO, S2_CENTER_OFFSET, S2_CENTER_RAW };
+typedef struct { int mode; float x, y; } s2_stick_center;
+
+static inline int s2_is_space(char ch) { return ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' || ch == '\v' || ch == '\f'; }
+// "auto", a normalized offset "dx,dy" (-0.5..0.5) relative to the flash centre, or raw 12-bit counts "cx,cy" (500..3595). Returns 1 on valid input, 0 leaving *cfg untouched.
+static inline int s2_stick_center_parse(const char *s, s2_stick_center *cfg) {
+    if (!s || !*s || !cfg || s2_is_space(s[0])) return 0;
+    if ((s[0] == 'a' || s[0] == 'A') && (s[1] == 'u' || s[1] == 'U') && (s[2] == 't' || s[2] == 'T') && (s[3] == 'o' || s[3] == 'O') && !s[4]) {
+        cfg->mode = S2_CENTER_AUTO; cfg->x = cfg->y = 0; return 1;
+    }
+    char *e1 = NULL, *e2 = NULL;
+    float x = strtof(s, &e1);
+    if (e1 == s || *e1 != ',' || !isfinite(x) || s2_is_space(e1[1])) return 0;
+    float y = strtof(e1 + 1, &e2);
+    if (e2 == e1 + 1 || *e2 != '\0' || !isfinite(y)) return 0;
+    if (fabsf(x) <= 0.5f && fabsf(y) <= 0.5f) { cfg->mode = S2_CENTER_OFFSET; cfg->x = x; cfg->y = y; return 1; }
+    if (x >= 500.f && x <= 3595.f && y >= 500.f && y <= 3595.f) { cfg->mode = S2_CENTER_RAW; cfg->x = x; cfg->y = y; return 1; }
+    return 0;
+}
+// Shift a stick's calibrated centre to (new_cx, new_cy) while keeping the physical min/max endpoints and dead zone intact.
+static inline void s2_cal_recenter(s2_cal *c, float new_cx, float new_cy) {
+    if (!c) return;
+    if (!c->valid) { float dead = c->dead; s2_cal_default(c); c->dead = dead; c->valid = 1; }
+    float dx = new_cx - c->cx, dy = new_cy - c->cy;
+    c->cx = new_cx; c->cy = new_cy;
+    c->maxx = fmaxf(200.f, c->maxx - dx); c->minx = fmaxf(200.f, c->minx + dx);
+    c->maxy = fmaxf(200.f, c->maxy - dy); c->miny = fmaxf(200.f, c->miny + dy);
+}
+// Apply an explicit centre override (S2_CENTER_OFFSET or S2_CENTER_RAW) to *c. Returns 1 if applied, 0 otherwise.
+static inline int s2_cal_apply_center(s2_cal *c, const s2_stick_center *cfg) {
+    if (!c || !cfg || (cfg->mode != S2_CENTER_OFFSET && cfg->mode != S2_CENTER_RAW)) return 0;
+    if (!c->valid) { float dead = c->dead; s2_cal_default(c); c->dead = dead; c->valid = 1; }
+    float new_cx = cfg->mode == S2_CENTER_RAW ? cfg->x : c->cx + (cfg->x >= 0.f ? cfg->x * c->maxx : cfg->x * c->minx);
+    float new_cy = cfg->mode == S2_CENTER_RAW ? cfg->y : c->cy + (cfg->y >= 0.f ? cfg->y * c->maxy : cfg->y * c->miny);
+    s2_cal_recenter(c, new_cx, new_cy);
+    return 1;
+}
+// Rest-centre detector for S2_CENTER_AUTO: once S2_STICK_REST_N consecutive samples stay within S2_STICK_REST_SPAN counts of each other and within S2_STICK_REST_RANGE counts of the
+// flash/default centre (rejecting a stick held during wake), recentres *c to their mean and locks in for the session. Returns 1 on the report that locks in, 0 otherwise.
+#define S2_STICK_REST_N 20
+#define S2_STICK_REST_RANGE 350.f
+#define S2_STICK_REST_SPAN 10
+typedef struct { int n, done; uint16_t minx, maxx, miny, maxy; uint32_t sumx, sumy; } s2_stick_rest;
+static inline int s2_stick_rest_update(s2_stick_rest *r, s2_cal *c, uint16_t rawx, uint16_t rawy) {
+    if (!r || !c || r->done) return 0;
+    float bx = c->valid ? c->cx : 2048.f, by = c->valid ? c->cy : 2048.f;
+    if (fabsf((float)rawx - bx) > S2_STICK_REST_RANGE || fabsf((float)rawy - by) > S2_STICK_REST_RANGE) { r->n = 0; return 0; }
+    if (!r->n) {
+        r->minx = r->maxx = rawx; r->miny = r->maxy = rawy;
+        r->sumx = rawx; r->sumy = rawy; r->n = 1;
+        return 0;
+    }
+    uint16_t minx = rawx < r->minx ? rawx : r->minx, maxx = rawx > r->maxx ? rawx : r->maxx;
+    uint16_t miny = rawy < r->miny ? rawy : r->miny, maxy = rawy > r->maxy ? rawy : r->maxy;
+    if (maxx - minx > S2_STICK_REST_SPAN || maxy - miny > S2_STICK_REST_SPAN) {
+        r->minx = r->maxx = rawx; r->miny = r->maxy = rawy;
+        r->sumx = rawx; r->sumy = rawy; r->n = 1;
+        return 0;
+    }
+    r->minx = minx; r->maxx = maxx; r->miny = miny; r->maxy = maxy;
+    r->sumx += rawx; r->sumy += rawy;
+    if (++r->n < S2_STICK_REST_N) return 0;
+    s2_cal_recenter(c, (float)r->sumx / r->n, (float)r->sumy / r->n);
+    r->done = 1;
+    return 1;
+}
+
 // Player LED patterns of the console for players 1..8
 static const uint8_t s2_led_pattern[8] = {0x01, 0x03, 0x07, 0x0F, 0x09, 0x05, 0x0D, 0x06};
 

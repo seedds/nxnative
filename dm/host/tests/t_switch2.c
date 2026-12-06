@@ -222,6 +222,54 @@ int main(void) {
     { s2_cal r = {2048, 2048, 1200, 1200, 1200, 1200, 1, 20}; CHECK(s2_cal_dead_own(&r) == 0 && s2_cal_dead_share(&r) == S2_DEAD_SHARE);   // 1.7 %
       r.dead = 600; CHECK(s2_cal_dead_own(&r) == 0 && s2_cal_dead_share(&r) == S2_DEAD_SHARE); }                                      // 50 %
 
+    // Stick centre override and rest-centre auto-calibration (DM_SW2_STICK_CENTER_L / _R)
+    { s2_stick_center cfg = {S2_CENTER_RAW, 1111, 2222};
+      CHECK(s2_stick_center_parse("auto", &cfg) && cfg.mode == S2_CENTER_AUTO);
+      CHECK(s2_stick_center_parse("AUTO", &cfg) && cfg.mode == S2_CENTER_AUTO);
+      CHECK(s2_stick_center_parse("0.007,0.057", &cfg) && cfg.mode == S2_CENTER_OFFSET && fabsf(cfg.x - 0.007f) < 1e-6f && fabsf(cfg.y - 0.057f) < 1e-6f);
+      CHECK(s2_stick_center_parse("-0.5,0.5", &cfg) && cfg.mode == S2_CENTER_OFFSET && cfg.x == -0.5f && cfg.y == 0.5f);
+      CHECK(s2_stick_center_parse("0,0", &cfg) && cfg.mode == S2_CENTER_OFFSET && cfg.x == 0.f && cfg.y == 0.f);
+      CHECK(s2_stick_center_parse("1968.8,2200.7", &cfg) && cfg.mode == S2_CENTER_RAW && fabsf(cfg.x - 1968.8f) < 1e-3f && fabsf(cfg.y - 2200.7f) < 1e-3f);
+      CHECK(s2_stick_center_parse("500,3595", &cfg) && cfg.mode == S2_CENTER_RAW);
+      // Invalid inputs fail without clobbering *cfg
+      s2_stick_center saved = cfg;
+      CHECK(!s2_stick_center_parse(NULL, &cfg) && !s2_stick_center_parse("", &cfg) && !s2_stick_center_parse("auto ", &cfg));
+      CHECK(!s2_stick_center_parse(" 0.1,0.2", &cfg) && !s2_stick_center_parse("0.1, 0.2", &cfg) && !s2_stick_center_parse("0.1,0.2x", &cfg));
+      CHECK(!s2_stick_center_parse("0.1,0.2,0.3", &cfg) && !s2_stick_center_parse("1,1", &cfg) && !s2_stick_center_parse("2000,0.1", &cfg));
+      CHECK(!s2_stick_center_parse("499,2048", &cfg) && !s2_stick_center_parse("3596,2048", &cfg) && !s2_stick_center_parse("nan,0", &cfg) && !s2_stick_center_parse("inf,0", &cfg));
+      CHECK(cfg.mode == saved.mode && cfg.x == saved.x && cfg.y == saved.y);
+
+      // Recentering keeps physical full-deflection endpoints and the stick's own dead zone intact (Pro Controller 2: factory 1950,2106 -> rest 1969,2201)
+      s2_cal rc = {1950, 2106, 1580, 1510, 1590, 1520, 1, 160};
+      float dead_before = s2_cal_dead_own(&rc);
+      s2_stick_center raw_cfg = {S2_CENTER_RAW, 1969.f, 2201.f};
+      CHECK(s2_cal_apply_center(&rc, &raw_cfg) && rc.cx == 1969.f && rc.cy == 2201.f && rc.dead == 160.f);
+      CHECK(fabsf(s2_cal_dead_own(&rc) - dead_before) < 1e-5f);
+      s2_cal_apply_dead(&rc, 1969, 2201, 0.f, &x, &y); CHECK(x == 0.f && y == 0.f);                  // centred even with dead zone off
+      s2_cal_apply_dead(&rc, 1950 + 1580, 2106 + 1510, 0.f, &x, &y); CHECK(x == 1.f && y == 1.f);    // physical max still reaches +1
+      s2_cal_apply_dead(&rc, 1950 - 1590, 2106 - 1520, 0.f, &x, &y); CHECK(x == -1.f && y == -1.f);  // physical min still reaches -1
+
+      // Normalized offset uses maxx/maxy for positive shifts and minx/miny for negative shifts, and preserves dead on uncalibrated sticks
+      s2_cal oc = {2000, 2000, 1000, 1200, 800, 1000, 1, 120};
+      s2_stick_center off_cfg = {S2_CENTER_OFFSET, -0.1f, 0.1f};
+      CHECK(s2_cal_apply_center(&oc, &off_cfg) && fabsf(oc.cx - 1920.f) < 1e-4f && fabsf(oc.cy - 2120.f) < 1e-4f && oc.dead == 120.f);
+      s2_cal uc; s2_cal_default(&uc); uc.dead = 150.f;
+      CHECK(s2_cal_apply_center(&uc, &raw_cfg) && uc.valid && uc.cx == 1969.f && uc.cy == 2201.f && uc.dead == 150.f);
+      s2_cal_recenter(&uc, 3900.f, 100.f); CHECK(uc.maxx >= 200.f && uc.miny >= 200.f);              // travel floor holds
+
+      // Rest-centre auto-calibration: learns steady resting samples near factory centre, ignores held/moving sticks, locks in once done
+      s2_cal ac = {1950, 2106, 1580, 1510, 1590, 1520, 1, 160};
+      s2_stick_rest sr; memset(&sr, 0, sizeof sr);
+      for (int i = 0; i < S2_STICK_REST_N; i++) CHECK(!s2_stick_rest_update(&sr, &ac, 2600, 2106));  // held > S2_STICK_REST_RANGE off centre: ignored
+      CHECK(!sr.done && ac.cx == 1950.f);
+      for (int i = 0; i < S2_STICK_REST_N * 2; i++) CHECK(!s2_stick_rest_update(&sr, &ac, (uint16_t)(1960 + (i % 2 ? 40 : 0)), 2200));   // moving > S2_STICK_REST_SPAN: never locks
+      CHECK(!sr.done && ac.cx == 1950.f);
+      for (int i = 0; i < S2_STICK_REST_N - 1; i++) CHECK(!s2_stick_rest_update(&sr, &ac, (uint16_t)(1968 + (i & 1)), (uint16_t)(2200 + (i & 1))));
+      CHECK(!sr.done && s2_stick_rest_update(&sr, &ac, 1969, 2201) && sr.done);
+      CHECK(fabsf(ac.cx - 1968.5f) < 0.2f && fabsf(ac.cy - 2200.5f) < 0.2f && ac.dead == 160.f);
+      CHECK(!s2_stick_rest_update(&sr, &ac, 2048, 2048));                                            // locked in: further reports do not shift centre
+      CHECK(fabsf(ac.cx - 1968.5f) < 0.2f); }
+
     // Pads
     s2_pad_state pad; uint64_t m; int32_t st[4];
     memset(&pad, 0, sizeof pad); CHECK(!s2_pad_input(&pad, &m, st) && !s2_pad_motion_dev(&pad, 1));

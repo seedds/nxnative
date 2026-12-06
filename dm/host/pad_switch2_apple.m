@@ -19,6 +19,7 @@ static int g_verbose, g_motion_right = 1, g_motion = 1, g_active = 1, g_joy = 1;
 static float g_gyro = S2_GYRO_RAD;
 static int8_t g_map[6];
 static int g_map_set;               // DM_SW2_MAP overrides the per-layout maps
+static s2_stick_center g_stick_center[2];   // DM_SW2_STICK_CENTER_L / _R (0 left, 1 right)
 static uint8_t g_host[6];           // this host's Bluetooth address, little endian, as a bonded controller's wake advertisement carries it
 static int g_host_known;
 
@@ -103,6 +104,7 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     int _player;   // the player at the last read (playerSync): a pad waiting for its first button press (DM_PAD_PRESS_TO_JOIN) gets one later
     int16_t _mouseX, _mouseY; BOOL _mouseSeen, _mouseOn;   // _mouseOn: its mouse sensor is turned on (features)   // the mouse sensor's counters at the last report
     s2_hold _hold;   // the choosing gesture this Joy-Con holds now (s2_gesture)
+    s2_stick_rest _stickRest[2];   // rest-centre auto-calibration per stick slot (DM_SW2_STICK_CENTER_L / _R=auto)
     uint32_t _ivLogged;   // the report interval last logged
 }
 - (void)dealloc { if (_tick) dispatch_source_cancel(_tick); [self saveRest]; }
@@ -313,6 +315,18 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
     BOOL fresh = s2_pad_empty(p);
     s2_dev *d = s2_dev_of(p, _pid); memset(d, 0, sizeof *d);
     d->have = 1; d->pid = _pid; d->cal[0] = _cal[0]; d->cal[1] = _cal[1];
+    int nslots = _pid == S2_PID_PRO ? 2 : 1;
+    for (int slot = 0; slot < nslots; slot++) {
+        int side = _pid == S2_PID_JOYCON_R ? 1 : slot;
+        const s2_stick_center *cfg = &g_stick_center[side];
+        memset(&_stickRest[slot], 0, sizeof _stickRest[slot]);
+        _stickRest[slot].done = cfg->mode != S2_CENTER_AUTO;
+        float old_cx = d->cal[slot].valid ? d->cal[slot].cx : 2048.f, old_cy = d->cal[slot].valid ? d->cal[slot].cy : 2048.f;
+        if (s2_cal_apply_center(&d->cal[slot], cfg)) {
+            _cal[slot] = d->cal[slot];
+            LOG("[sw2] %s: %s stick centre adjusted (%.0f, %.0f) -> (%.1f, %.1f)", s2_kind(_pid), side ? "right" : "left", old_cx, old_cy, d->cal[slot].cx, d->cal[slot].cy);
+        }
+    }
     _pad = p; _live = YES; _handshaken = YES;
     s2_rumble_timer();
     if (fresh) {
@@ -371,6 +385,16 @@ static s2_pad *s2_pad_for(uint16_t pid) {   // a Joy-Con joins a pad that has th
 - (void)report:(NSData *)d {
     s2_report r; if (!_pad || !s2_report_parse(d.bytes, d.length, &r)) return;
     s2_dev *dev = s2_dev_of(_pad, _pid); dev->r = r; _reports++;
+    int nslots = _pid == S2_PID_PRO ? 2 : 1;
+    for (int slot = 0; slot < nslots; slot++) {
+        if (_stickRest[slot].done) continue;
+        int side = _pid == S2_PID_JOYCON_R ? 1 : slot;
+        float base_cx = dev->cal[slot].valid ? dev->cal[slot].cx : 2048.f, base_cy = dev->cal[slot].valid ? dev->cal[slot].cy : 2048.f;
+        if (s2_stick_rest_update(&_stickRest[slot], &dev->cal[slot], side ? r.rx : r.lx, side ? r.ry : r.ly)) {
+            _cal[slot] = dev->cal[slot];
+            LOG("[sw2] %s: %s stick auto-centred: (%.0f, %.0f) -> (%.1f, %.1f) (delta %+.1f, %+.1f)", s2_kind(_pid), side ? "right" : "left", base_cx, base_cy, dev->cal[slot].cx, dev->cal[slot].cy, dev->cal[slot].cx - base_cx, dev->cal[slot].cy - base_cy);
+        }
+    }
     unsigned lost; uint64_t ts = s2_clock_sample(&_clk, r.clock_ms, now_ns(), &lost); _lost += lost;
     uint32_t iv = s2_clock_interval(&_clk);
     if (_clk.iv && (iv + 2 < _ivLogged || iv > _ivLogged + 2)) { _ivLogged = iv; LOG("[sw2] %s: a report every %u ms (%u a second)", s2_kind(_pid), iv, 1000 / iv); }
@@ -605,6 +629,9 @@ int dm_switch2_start(const dm_switch2_front *front) {
     e = getenv("DM_SW2_MOTION_SIDE"); g_motion_right = !(e && (e[0] == 'L' || e[0] == 'l'));
     e = getenv("DM_SW2_MAP"); if (e && !(g_map_set = s2_map_parse(e, g_map))) LOG("[sw2] DM_SW2_MAP is not six numbers of 1..6 (signs allowed), like -1,-2,-3,4,5,6: using the built-in maps");
     e = getenv("DM_SW2_GYRO_DPS"); if (e && atof(e) > 0) g_gyro = (float)atof(e) * 3.14159265358979323846f / 180.f;
+    memset(g_stick_center, 0, sizeof g_stick_center);
+    e = getenv("DM_SW2_STICK_CENTER_L"); if (e && *e && !s2_stick_center_parse(e, &g_stick_center[0])) LOG("[sw2] DM_SW2_STICK_CENTER_L='%s' is not auto, dx,dy (-0.5..0.5) or cx,cy (500..3595): ignored", e);
+    e = getenv("DM_SW2_STICK_CENTER_R"); if (e && *e && !s2_stick_center_parse(e, &g_stick_center[1])) LOG("[sw2] DM_SW2_STICK_CENTER_R='%s' is not auto, dx,dy (-0.5..0.5) or cx,cy (500..3595): ignored", e);
     g_sessions = [NSMutableDictionary new];
     g_delegate = [S2Central new];
     unsigned v[6]; char sep; e = getenv("DM_SW2_HOST");

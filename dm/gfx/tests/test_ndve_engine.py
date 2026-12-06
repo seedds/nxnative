@@ -337,22 +337,42 @@ class EngineSource(unittest.TestCase):
         self.assertEqual(sorted(set(bound) - defined), [])
 
     def test_weight_offsets_follow_from_the_layers(self):
-        """ndve_offsets' rule (each layer's weights, then its biases, each padded to 256 bytes but the last biases) on the include's layer and shape tables gives the offsets
-        at which Ocarina of Time binds each network dispatch's weights and biases (measured in the game, PR #1894) and ends at the 0x3c320 bytes of weights the NDVE archive's
-        network table states"""
+        """ndve_offsets' rules on the include's layer, shape and model tables give the offsets at which the games bind every network dispatch's weights and biases
+        (measured in the games: Ocarina of Time, PR #1894; Tears of the Kingdom Switch 2 Edition, its first cutscene) and end at each model's bytes. vid_seq5: each
+        layer's weights, then its biases, each padded to 256 bytes but the last biases; rouleau_resource-legacy: its biases, then its weights, no padding, the layers
+        in the archive's order"""
         src = INC.read_text()
         kinds = re.findall(r'NK_(\w+)', re.search(r'enum \{ (NK_PACK[^}]*)\}', src).group(1))
         shape = [tuple(map(int, t)) for t in re.findall(r'\{(\d+), (\d+), (\d+)\}', re.search(r'k_ndve_shape\[NK_N\]\[3\] = \{(.*)\};', src).group(1))]
         layers = re.findall(r'\{NK_(\w+), [^{}]*?, (\d+)\}', re.search(r'k_ndve_l\[\] = \{(.*?)\};', src, re.S).group(1))
-        w, b, o = {}, {}, 0
-        for i, (k, p) in enumerate(layers[1:], 1):
-            taps, ki, n = shape[kinds.index(k)]
-            w[int(p)] = o; o += (taps * ki * n * 2 + 255) & ~255
-            b[int(p)] = o; o += n * 2 if i == len(layers) - 1 else (n * 2 + 255) & ~255
-        self.assertEqual([w[p] for p in range(1, 13)], [0x0, 0x1300, 0x2600, 0x3700, 0x8000, 0xc100, 0x1e200, 0x30300, 0x34400, 0x38d00, 0x39e00, 0x3b100])
-        self.assertEqual([b[p] for p in range(1, 13)], [0x1200, 0x2500, 0x3600, 0x7f00, 0xc000, 0x1e100, 0x30200, 0x34300, 0x38c00, 0x39d00, 0x3b000, 0x3c300])
-        self.assertEqual(o, int(re.search(r'NDVE_WBYTES = (0x[0-9a-f]+)', src).group(1), 16))
-        self.assertEqual(o, 0x3c320)
+        shape_of = {int(p): shape[kinds.index(k)] for k, p in layers[1:]}   # the pack entry heads the table (no layer)
+        self.assertEqual(sorted(shape_of), list(range(1, 13)))
+        models = re.findall(r'\{"([\w-]+)", NDVE_\w+, k_\w+, (\d+), (-?\d+), (-?\d+), (0x[0-9a-f]+), (\d), \{([\d, ]*)\}', src)
+        self.assertEqual([m[0] for m in models], ['vid_seq5', 'rouleau_resource-legacy'])
+        measured = {   # game: the weights and biases of the dispatches 1 to 12, bytes from the start of the model's table
+            'vid_seq5': ([0x0, 0x1300, 0x2600, 0x3700, 0x8000, 0xc100, 0x1e200, 0x30300, 0x34400, 0x38d00, 0x39e00, 0x3b100],
+                         [0x1200, 0x2500, 0x3600, 0x7f00, 0xc000, 0x1e100, 0x30200, 0x34300, 0x38c00, 0x39d00, 0x3b000, 0x3c300], 0x3c320),
+            'rouleau_resource-legacy': ([0x386c0, 0x398e0, 0x3ab20, 0x40, 0x48c0, 0x8940, 0x1a9c0, 0x2ca00, 0x30a40, 0x35260, 0x36280, 0x374a0],
+                                        [0x386a0, 0x398c0, 0x3aae0, 0x0, 0x4840, 0x88c0, 0x1a940, 0x2c9c0, 0x30a00, 0x35240, 0x36260, 0x37480], 0x3bb20)}
+        for name, first, colour, resampler, wbytes, bias_first, order in models:
+            with self.subTest(model=name):
+                self.assertEqual(int(wbytes, 16), measured[name][2])
+                w, b, o = {}, {}, 0
+                for j in range(12):
+                    p = int(order.split(',')[j]) + 1 if bias_first == '1' else j + 1
+                    taps, ki, nn = shape_of[p]
+                    if bias_first == '1':
+                        b[p] = o; o += nn * 2; w[p] = o; o += taps * ki * nn * 2
+                    else:
+                        w[p] = o; o += (taps * ki * nn * 2 + 255) & ~255
+                        b[p] = o; o += nn * 2 if j == 11 else (nn * 2 + 255) & ~255
+                self.assertEqual([w[p] for p in range(1, 13)], measured[name][0])
+                self.assertEqual([b[p] for p in range(1, 13)], measured[name][1])
+                self.assertEqual(o, measured[name][2])
+        # the keys of the second model: a frame's network dispatches in order, the colour conversion, the resampler and the dither not among them
+        keys = re.findall(r'"([0-9a-f]{16})"', re.search(r'k_rl_keys\[NDVE_RN\]\[17\] = \{(.*?)\};', src, re.S).group(1))
+        self.assertEqual(len(keys), 12)
+        self.assertEqual(keys[5], keys[6]); self.assertEqual(keys[3], keys[8]); self.assertEqual(keys[1], keys[10])
 
     def test_safe_math(self):   # the epilogues' additions in the game's order, nothing contracted: the pragma comes before anything else
         self.assertTrue(ENGINE.read_text().split('\n#pragma METAL fp math_mode(safe)\n')[0].lstrip().startswith('//'))

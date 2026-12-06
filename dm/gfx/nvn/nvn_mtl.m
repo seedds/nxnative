@@ -2614,13 +2614,43 @@ static void gp_end(id e) {   // right before that encoder ends
     if (g_gp_lab[k].kind == 'R') [(id<MTL4RenderCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed afterStage:MTLRenderStageFragment intoHeap:g_gp_heap atIndex:2 * k + 1];
     else [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityRelaxed intoHeap:g_gp_heap atIndex:2 * k + 1];
 }
+// DM_NVN_GPUPROF_DISPATCH=1 (with DM_NVN_GPUPROF=every:<n>; diagnostic): a timestamp after every dispatch of the profiled frames, in a counter heap of its own, and one "[gpuprof] … dispatch" line per
+// dispatch in the report: the shader key, the threadgroups and their threads, and the GPU time since the stamp before it in its encoder (its first: since the encoder's start). The encoder lines are
+// as before. For a chain of dispatches the frame's time hides in (Tears of the Kingdom Switch 2 Edition's movie network: 15 in one compute encoder, 84 ms of the 86)
+enum { GPD_MAX = GP_MAX };   // a timestamp heap cannot be larger than this on any device (Metal refuses 8,192: "Requested Heap size is too large (requested 8192 max is 4096)")
+typedef struct { uint32_t enc, fr; uint16_t g[3], t[3]; char key[24]; } gpd_lab;   // fr: the frame's low word (a frame range reports its dispatches together)
+static id<MTL4CounterHeap> g_gpd_heap; static gpd_lab g_gpd_lab[GPD_MAX]; static int g_gpd_n, g_gpd_fail;
+static int gpd_on(void) {
+    static int v = -1;
+    if (v < 0) { const char *e = getenv("DM_NVN_GPUPROF_DISPATCH"); v = e && atoi(e); if (v && !getenv("DM_NVN_GPUPROF")) MLOG("[RED] DM_NVN_GPUPROF_DISPATCH=1 needs DM_NVN_GPUPROF: no frame is profiled"); }
+    return v;
+}
+static void gp_dispatch_stamp(id e, const char *key, const uint32_t g[3], const uint32_t t[3]) {
+    if (__builtin_expect(g_gp_state != 1 || g_gp_cur < 0 || (__bridge const void *)e != g_gp_e, 1)) return;   // no frame being profiled, or another encoder than the one profiled
+    if (g_gpd_n >= GPD_MAX || (!g_gpd_heap && (!gpd_on() || g_gpd_fail))) return;
+    if (!g_gpd_heap) {
+        MTL4CounterHeapDescriptor *hd = [MTL4CounterHeapDescriptor new]; hd.type = MTL4CounterHeapTypeTimestamp; hd.count = GPD_MAX; NSError *er = nil;
+        g_gpd_heap = [g_dev newCounterHeapWithDescriptor:hd error:&er];
+        if (!g_gpd_heap) { MLOG("[RED] GPUPROF: no counter heap for the dispatches: %s", er.description.UTF8String); g_gpd_fail = 1; return; } }
+    gpd_lab *l = &g_gpd_lab[g_gpd_n];
+    l->enc = (uint32_t)g_gp_cur; l->fr = (uint32_t)g_gp_frame;
+    for (int i = 0; i < 3; i++) { l->g[i] = (uint16_t)g[i]; l->t[i] = (uint16_t)t[i]; }
+    snprintf(l->key, sizeof l->key, "%s", key);
+    // Precise: each stamp a sync point. Relaxed ones after dispatches were resolved for only the first four of a movie's fifteen, all with the encoder's end time, and the rest never
+    [(id<MTL4ComputeCommandEncoder>)e writeTimestampWithGranularity:MTL4TimestampGranularityPrecise intoHeap:g_gpd_heap atIndex:(NSUInteger)g_gpd_n];
+    g_gpd_n++;
+}
+static void gpd_drop(void) {   // a frame that is not reported (DM_NVN_GPUPROF_MIN) leaves its dispatch stamps unread: give their range back, or the heap fills and the stamps end
+    if (g_gpd_n && g_gpd_heap) [g_gpd_heap invalidateCounterRange:NSMakeRange(0, GPD_MAX)];
+    g_gpd_n = 0;
+}
 static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's last command buffer has completed
-    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { free(lab); atomic_store(&g_gp_busy, 0); return; }
+    NSData *r = [g_gp_heap resolveCounterRange:NSMakeRange(0, 2 * n)]; const uint64_t *t = r.bytes; if (!t) { gpd_drop(); free(lab); atomic_store(&g_gp_busy, 0); return; }
     double tick_ns = 1e9 / (double)[g_dev queryTimestampFrequency], tot[2] = {0}, span = 0; uint64_t t0 = 0, t1 = 0, ld = 0, st = 0; int np = 0;
     // DM_NVN_GPUPROF_MIN=<ms> (with every:<n>): report only frames whose encoders took at least that long in all, and one frame in 600 below it for comparison
     static double min_ms = -1; static uint64_t quiet; if (min_ms < 0) { const char *e = getenv("DM_NVN_GPUPROF_MIN"); min_ms = e ? atof(e) : 0; if (min_ms > 0) MLOG("DM_NVN_GPUPROF_MIN: frames under %.1f ms of encoder time are not reported (one in 600 is)", min_ms); }
     if (min_ms > 0) { double sum = 0; for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (a && b && b >= a) sum += (b - a) * tick_ns / 1e6; }
-        if (sum < min_ms && quiet++ % 600) { free(lab); atomic_store(&g_gp_busy, 0); return; } }
+        if (sum < min_ms && quiet++ % 600) { gpd_drop(); free(lab); atomic_store(&g_gp_busy, 0); return; } }
     for (int i = 0; i < n; i++) { uint64_t a = t[2 * i], b = t[2 * i + 1]; if (!a || !b || b < a) continue;
         double us = (b - a) * tick_ns / 1e3; const gp_lab *l = &lab[i]; tot[l->kind != 'R'] += us;
         if (!t0 || a < t0) t0 = a; if (b > t1) t1 = b;
@@ -2629,6 +2659,21 @@ static void gp_report(int n, gp_lab *lab, uint64_t frame) {   // the frame's las
         else MLOG("[gpuprof] F%llu %4d %8.1f us compute / copy after pass %llu start %+.1f seg %u copies %u (uniform updates %u) dispatches %u", (unsigned long long)frame, i, us, (unsigned long long)l->pass, (a - t[0]) * tick_ns / 1e3, l->seg, l->draws, l->h, l->w); }
     span = (t1 - t0) * tick_ns / 1e3;
     MLOG("[gpuprof] frame %llu: render %.2f ms, compute / copy %.2f ms over %d encoders (%d render passes, attachments load %.1f MB store %.1f MB), first start to last end %.2f ms", (unsigned long long)frame, tot[0] / 1e3, tot[1] / 1e3, n, np, ld / 1024.0, st / 1024.0, span / 1e3);
+    // the dispatches' stamps (DM_NVN_GPUPROF_DISPATCH), each since the stamp before it in its encoder; those of another frame of a range than the encoders resolved above have no start to count from
+    int nd = g_gpd_n; g_gpd_n = 0;
+    if (nd && g_gpd_heap) {
+        const uint64_t *d = [g_gpd_heap resolveCounterRange:NSMakeRange(0, (NSUInteger)nd)].bytes;
+        [g_gpd_heap invalidateCounterRange:NSMakeRange(0, GPD_MAX)];
+        uint64_t last[GP_MAX / 2]; uint32_t lastfr[GP_MAX / 2];
+        for (int k = 0; k < n; k++) { last[k] = t[2 * k]; lastfr[k] = (uint32_t)frame; }
+        if (d) for (int i = 0; i < nd; i++) {
+            const gpd_lab *l = &g_gpd_lab[i]; if (l->enc >= (uint32_t)n) continue;
+            if (lastfr[l->enc] != l->fr) { last[l->enc] = 0; lastfr[l->enc] = l->fr; }
+            if (!d[i] || (last[l->enc] && d[i] < last[l->enc])) continue;
+            if (last[l->enc]) MLOG("[gpuprof] F%llu dispatch %4d %8.1f us %s %ux%ux%u x %ux%ux%u (encoder %d)", (unsigned long long)frame, i, (d[i] - last[l->enc]) * tick_ns / 1e3, l->key, l->g[0], l->g[1], l->g[2], l->t[0], l->t[1], l->t[2], l->enc);
+            last[l->enc] = d[i];
+        }
+    }
     free(lab); atomic_store(&g_gp_busy, 0);
 }
 static void fbd_written(id t);   // DM_NVN_FB_DEPTH_RECT: a GPU write into texture t not bounded by depth snapshot rectangles
@@ -25691,31 +25736,66 @@ static id<MTL4ComputeCommandEncoder> dispatch_enc(void) {
     args_dirty_all();
     return e;
 }
-// DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the next dispatch of a shader, copied in the same encoder behind a barrier and saved when the
-// submission completes. A read of guest memory at some later moment sees what later work of the frame, or the next frame's clear, left there (PRAGMATA's culling chain)
+// DM_CTL bufsnap (hle_hid.c): guest memory as the GPU leaves it right after the n-th dispatch of a shader ("<key>#n", the first without), and the textures named by their serials beside
+// it, all copied in the same encoder behind a barrier and saved when the submission completes. A read of guest memory at some later moment sees what later work of the frame, or the next
+// frame's clear, left there (PRAGMATA's culling chain); a texture read when the submission completes already showed the next frame's picture in a movie that runs 86 ms a frame
 static pthread_mutex_t g_bs_mu = PTHREAD_MUTEX_INITIALIZER; static char g_bs_key[32], g_bs_path[512]; static uint64_t g_bs_addr; static size_t g_bs_n; static int g_bs_on;
-void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path) {
-    pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n; g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
-    MLOG("DM_CTL: bufsnap of %#llx + %zu bytes after the next dispatch of %s → %s", (unsigned long long)a, n, key, path);
+static uint64_t g_bs_sers[16]; static int g_bs_ns, g_bs_left;   // the textures to copy beside the memory, and the dispatches of the shader still to pass
+typedef struct { uint64_t s[16]; int n; } bs_sers;   // the same for the completion block, which cannot capture an array
+typedef struct { uint64_t ser[16]; uint32_t w[16], h[16], fmt[16], row[16], ns[16]; int n; } bs_texs;   // the textures' layouts (texraw_params)
+static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo);
+static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo);
+static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, uint32_t row, uint32_t ns, NSString *path);
+void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left) {
+    pthread_mutex_lock(&g_bs_mu); snprintf(g_bs_key, sizeof g_bs_key, "%s", key); snprintf(g_bs_path, sizeof g_bs_path, "%s", path); g_bs_addr = a; g_bs_n = n;
+    g_bs_ns = MIN(ns, 16); for (int i = 0; i < g_bs_ns; i++) g_bs_sers[i] = sers[i]; g_bs_left = MAX(left, 1); g_bs_on = 1; pthread_mutex_unlock(&g_bs_mu);
+    MLOG("DM_CTL: bufsnap of %#llx + %zu bytes after dispatch %d of %s → %s (%d textures)", (unsigned long long)a, n, left, key, path, g_bs_ns);
 }
 static void bufsnap_after(NvShader *cs, id ce) {
     if (!g_bs_on) return;
     pthread_mutex_lock(&g_bs_mu);
     if (!g_bs_on || strncmp(cs->key, g_bs_key, strlen(g_bs_key))) { pthread_mutex_unlock(&g_bs_mu); return; }
-    uint64_t a = g_bs_addr; size_t n = g_bs_n; NSString *path = @(g_bs_path); g_bs_on = 0; pthread_mutex_unlock(&g_bs_mu);
-    void *mb; uint64_t mo;
-    if (!n || !mtl_addr(a, n, &mb, &mo)) { MLOG("[RED] bufsnap: %#llx + %zu bytes is in no memory pool", (unsigned long long)a, n); return; }
-    id<MTLBuffer> dst = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
-    if (!dst) { MLOG("[RED] bufsnap: no buffer of %zu bytes", n); return; }
-    res_add(dst); res_commit();
-    [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
-    [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
-    g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1;   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what the copy still reads)
+    if (g_bs_left > 1) { g_bs_left--; pthread_mutex_unlock(&g_bs_mu); return; }   // "bufsnap <key>#n": the n-th dispatch of the shader from the command
+    uint64_t a = g_bs_addr; size_t n = g_bs_n; NSString *path = @(g_bs_path); bs_sers sx; sx.n = g_bs_ns; memcpy(sx.s, g_bs_sers, sizeof sx.s); g_bs_on = 0; pthread_mutex_unlock(&g_bs_mu);
     NSString *key = @(cs->key);
+    id<MTLBuffer> dst = nil; void *mb; uint64_t mo;
+    if (n) {
+        if (!mtl_addr(a, n, &mb, &mo)) { MLOG("[RED] bufsnap: %#llx + %zu bytes is in no memory pool", (unsigned long long)a, n); return; }
+        dst = [g_dev newBufferWithLength:n options:MTLResourceStorageModeShared];
+        if (!dst) { MLOG("[RED] bufsnap: no buffer of %zu bytes", n); return; }
+        res_add(dst); res_commit();
+        [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
+        [(id<MTL4ComputeCommandEncoder>)ce copyFromBuffer:(__bridge id<MTLBuffer>)mb sourceOffset:mo toBuffer:dst destinationOffset:0 size:n];
+    }
+    bs_texs tx; memset(&tx, 0, sizeof tx); NSMutableArray *tb = [NSMutableArray array];   // the textures' buffers, in tx's order
+    if (sx.n) {
+        if (!n) [(id<MTL4ComputeCommandEncoder>)ce barrierAfterEncoderStages:MTLStageDispatch | MTLStageBlit beforeEncoderStages:MTLStageDispatch | MTLStageBlit visibilityOptions:blit_vis()];
+        for (int i = 0; i < sx.n; i++) {   // as texraw lays them out, as the dispatch left them
+            __unsafe_unretained id o = tex_get(sx.s[i]);
+            if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
+            uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+            if (!o || ![o conformsToProtocol:@protocol(MTLTexture)] || !texraw_params(o, &w, &h, &fmt, &row, &ns, &bo)) { MLOG("[RED] bufsnap: texture %llu cannot be read raw", (unsigned long long)sx.s[i]); continue; }
+            id<MTLBuffer> b = [g_dev newBufferWithLength:(NSUInteger)row * h * ns options:MTLResourceStorageModeShared];
+            if (!b) { MLOG("[RED] bufsnap: no buffer for texture %llu", (unsigned long long)sx.s[i]); continue; }
+            res_add(b); res_commit();
+            texraw_copies(ce, o, w, h, ns, b, bo);
+            tx.ser[tx.n] = sx.s[i]; tx.w[tx.n] = w; tx.h[tx.n] = h; tx.fmt[tx.n] = fmt; tx.row[tx.n] = row; tx.ns[tx.n] = ns; tx.n++;
+            [tb addObject:b];
+        }
+    }
+    if (n || sx.n) { g_bw_lo[0] = 0; g_bw_hi[0] = ~0ull; g_bw_n = 1; g_br_n = 0; g_blit_ops = 1; }   // recorded as "everything written", as blit() does: the next copy or dispatch is ordered after it (a dispatch ordered by the game's barriers would otherwise overwrite what a copy still reads)
     [g_commit_blocks addObject:^{
-        BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
-        res_remove(dst);   // only this snapshot owns the buffer; submission completion commits the removal if idle
-        MLOG("bufsnap after %s: %zu bytes %s %s", key.UTF8String, n, ok ? "saved to" : "could not be written to", path.UTF8String);
+        if (n) {
+            BOOL ok = [[NSData dataWithBytes:dst.contents length:n] writeToFile:path atomically:NO];
+            res_remove(dst);   // only this snapshot owns the buffer; submission completion commits the removal if idle
+            MLOG("bufsnap after %s: %zu bytes %s %s", key.UTF8String, n, ok ? "saved to" : "could not be written to", path.UTF8String);
+        }
+        for (int i = 0; i < tx.n; i++) {   // texraw's file: a "width height format row [slices]" line, then the slices
+            id<MTLBuffer> b = tb[i]; NSString *tp = [[path stringByDeletingPathExtension] stringByAppendingPathExtension:[NSString stringWithFormat:@"tex%llu", (unsigned long long)tx.ser[i]]];
+            BOOL ok = texraw_file(b, tx.w[i], tx.h[i], tx.fmt[i], tx.row[i], tx.ns[i], tp);
+            res_remove(b);
+            MLOG("[texraw] bufsnap: ser=%llu %ux%u format %u → %s%s", (unsigned long long)tx.ser[i], tx.w[i], tx.h[i], tx.fmt[i], tp.UTF8String, ok ? "" : " (could not be written)");
+        }
     }];
 }
 // Compute dispatches are ordered by the game's own barriers, as NVN orders them (DM_NVN_DISPATCH_BARRIER=full: each after everything before it in its encoder, as before; game, the
@@ -25943,6 +26023,9 @@ static void dispatch_(const p_dispatch *dp) {
             [ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageDispatch visibilityOptions:resource_vis()]; }
         enc_c_dispatch_indirect(ce, ig, MTLSizeMake(tg[0], tg[1], tg[2]));
     } else enc_c_dispatch(ce, MTLSizeMake(dp->x, dp->y, dp->z), MTLSizeMake(tg[0], tg[1], tg[2]));
+    { uint32_t gs[3] = {(uint32_t)dp->x, (uint32_t)dp->y, (uint32_t)dp->z}, ts[3] = {tg[0], tg[1], tg[2]};   // the profile's dispatch stamp (DM_NVN_GPUPROF_DISPATCH)
+      if (dp->ind && nvn_host_readable(dp->ind, 12)) memcpy(gs, (const void *)(uintptr_t)dp->ind, 12);
+      gp_dispatch_stamp(ce, cs->key, gs, ts); }
     bufsnap_after(cs, ce);
 }
 // Image stores into a side of a compressed-alias pair (image_prepare noted them) go into its other side when the dispatch is encoded, also one the host's own kernels took over
@@ -29131,21 +29214,46 @@ void td_note_layer(id<MTLTexture> t, uint64_t ser, NSUInteger lv, NSUInteger sl)
 }
 // The next frame's targets, on request (the Mac's DM_CTL "texdump <path>", hle_hid.c): the path is kept (strdup), the frame number is the one after the current
 // The Mac's DM_CTL "texraw <serial> <path>" (hle_hid.c): level 0 of every slice (a cube's six faces) of the host texture behind a serial, raw, after the GPU finishes (header line: width height Metal format bytes per row, then the slice count when above one);
-// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on
-void dm_gfx_texraw(uint64_t serial, const char *path) {
+// for a texture that is no render target (a default texture, a lookup table) whose content a shader depends on. texraw_write does the copy in a command buffer of its own after the GPU finishes;
+// a bufsnap's textures are copied by the same helpers in the encoder of their dispatch (bufsnap_after), which reads the frame's own content
+static void texraw_write(uint64_t serial, const char *path);
+void dm_gfx_texraw(uint64_t serial, const char *path) { mtl_finish_gpu(); texraw_write(serial, path); }
+// Level 0 of a texture as texraw copies it: its size, Metal format, the row of 16 bytes a texel (a multiple of every uncompressed texel size), the slices one behind the other
+// (a cube's six faces, a 3D texture's depth slices) and the blit option; NO for a texture that cannot be read (memoryless, no format)
+static BOOL texraw_params(id<MTLTexture> t, uint32_t *w, uint32_t *h, uint32_t *fmt, uint32_t *row, uint32_t *ns, MTLBlitOption *bo) {
+    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return NO;
+    *w = (uint32_t)t.width; *h = (uint32_t)t.height; *fmt = (uint32_t)t.pixelFormat; *row = *w * 16;
+    const int d3 = t.textureType == MTLTextureType3D;
+    *ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);
+    *bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
+    return YES;
+}
+// texraw_params' layout copied into buf (row * h bytes a slice): en is a blit encoder or an MTL4 compute encoder
+static void texraw_copies(id en, id<MTLTexture> t, uint32_t w, uint32_t h, uint32_t ns, id<MTLBuffer> buf, MTLBlitOption bo) {
+    const int d3 = t.textureType == MTLTextureType3D; const NSUInteger row = (NSUInteger)w * 16, sz = row * h;
+    for (NSUInteger s = 0; s < ns; s++)
+        [en copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+}
+// A buffer texraw_copies filled, as texraw's file: a "width height format row [slices]" line, then the slices
+static BOOL texraw_file(id<MTLBuffer> b, uint32_t w, uint32_t h, uint32_t fmt, uint32_t row, uint32_t ns, NSString *path) {
+    NSString *hd = ns > 1 ? [NSString stringWithFormat:@"%u %u %u %u %u\n", w, h, fmt, row, ns] : [NSString stringWithFormat:@"%u %u %u %u\n", w, h, fmt, row];
+    NSMutableData *md = [NSMutableData dataWithCapacity:(NSUInteger)row * h * ns + 64];
+    [md appendData:[hd dataUsingEncoding:NSUTF8StringEncoding]]; [md appendBytes:b.contents length:(NSUInteger)row * h * ns];
+    // NOLINTNEXTLINE(clang-analyzer-nullability.NullablePassedToNonnull): path is never nil; bufsnap_after and ndve_compare build it beside their command's own path
+    return [md writeToFile:path atomically:NO];
+}
+static void texraw_write(uint64_t serial, const char *path) {
     __unsafe_unretained id o = tex_get(serial);
     if ([o isKindOfClass:[NvPkg class]]) o = ((NvPkg *)o)->tex;   // a texture from the game's files
     if (!o || ![o conformsToProtocol:@protocol(MTLTexture)]) { MLOG("[texraw] ser=%llu: no host texture", (unsigned long long)serial); return; }
-    id<MTLTexture> t = o; mtl_finish_gpu();
-    if (t.storageMode == MTLStorageModeMemoryless || t.pixelFormat == MTLPixelFormatInvalid) return;
-    NSUInteger w = t.width, h = t.height, row = w * 16, sz = row * h;   // 16 bytes a texel: a multiple of every uncompressed texel size
-    int d3 = t.textureType == MTLTextureType3D;   // a 3D texture: every depth slice, as slices
-    NSUInteger ns = d3 ? MAX(t.depth, 1u) : (t.textureType == MTLTextureTypeCube || t.textureType == MTLTextureTypeCubeArray ? 6 : 1) * MAX(t.arrayLength, 1u);   // every slice (a cube's six faces), one after another
+    id<MTLTexture> t = o;
+    uint32_t w, h, fmt, row, ns; MTLBlitOption bo;
+    if (!texraw_params(t, &w, &h, &fmt, &row, &ns, &bo)) return;
+    NSUInteger sz = (NSUInteger)row * h;
     id<MTLBuffer> buf = [g_dev newBufferWithLength:sz * ns options:MTLResourceStorageModeShared];
+    if (!buf) { MLOG("[texraw] ser=%llu: no buffer of %zu bytes", (unsigned long long)serial, (size_t)sz * ns); return; }
     id<MTLCommandBuffer> cb = q_cb(); id<MTLBlitCommandEncoder> b = [cb blitCommandEncoder];
-    MTLBlitOption bo = t.pixelFormat == MTLPixelFormatDepth32Float_Stencil8 ? MTLBlitOptionDepthFromDepthStencil : MTLBlitOptionNone;
-    for (NSUInteger s = 0; s < ns; s++)
-        [b copyFromTexture:t sourceSlice:d3 ? 0 : s sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, d3 ? s : 0) sourceSize:MTLSizeMake(w, h, 1) toBuffer:buf destinationOffset:sz * s destinationBytesPerRow:row destinationBytesPerImage:sz options:bo];
+    texraw_copies(b, t, w, h, ns, buf, bo);
     [b endEncoding]; [cb commit]; [cb waitUntilCompleted];
     FILE *f = fopen(path, "wb"); if (f) { fprintf(f, "%lu %lu %lu %lu", (unsigned long)w, (unsigned long)h, (unsigned long)t.pixelFormat, (unsigned long)row); if (ns > 1) fprintf(f, " %lu", (unsigned long)ns); fputc('\n', f); fwrite(buf.contents, 1, sz * ns, f); fclose(f); }
     const uint8_t *p = buf.contents;

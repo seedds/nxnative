@@ -398,6 +398,14 @@
 - **Found on:** [Breath of the Wild](../../dm/games/01007EF00011E000/README.md#found-on-this-game), while profiling the shader split.
 - **Check:** `test_split_yaz0.py` keeps the old decoder as the reference and compares it on 7,257 generated streams (random, every length at short distances, sizes ending inside a group or a copy, every truncation, back-references before the start) with the C decoder alone (nothing written past the size), with `yaz0()` as bytes, bytearray and memoryview, and with the Python decoder alone, plus `DM_YAZ0_NATIVE=0`, `_pool_init`, `tool_inputs.shader_split_files` and Python-only fuzzing checks. `test_native_c.py` covers compilation, caching, build failures, unsafe temp folders, other platforms and Macs without Xcode. `dm/gfx/tests/t_yaz0.c` tests `yaz0.c` with exact-size heap buffers under ASan and UBSan (`make -C dm/gfx/tests yaz0-asan`) and brings `yaz0.c` into `lint_c.py`.
 
+### Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`
+
+- **Symptom:** `nro_collect.py` fails to find a registered NRO stored as a zstd-dictionary-compressed `.nro.zs` file (printing `1 registered NROs not found`, or with `--missing-ok` scanning every file in the RomFS and then falling back to `capture_nro` boot capture).
+- **Cause:** `nro_collect.py` called `zstd.ZstdDecompressor()` with no dictionary, which raised `ZstdError: Dictionary mismatch` on frames compressed with dictionaries from `Pack/ZsDic.pack.zs`, and did not check `.nro.zs` files during the initial RomFS walk or stop walking once every registered hash was found.
+- **Fix:** `dm/tools/nro_collect.py` loads zstd dictionaries from `Pack/ZsDic.pack.zs` when present (`zs_dicts`), decompresses `.nro.zs` files (including compressed files under 64 bytes) with the frame header's dictionary ID in the initial pass, reuses RomFS image descriptors (`reuse_descriptors`), stops the walk once every registered hash has been matched (when no indexed `smash_arc` archive is present), and passes the loaded dictionaries to `scan()`.
+- **Check:** `dm/tools/tests/test_nro_collect.py` (`test_zstd_dict_nro_is_collected`) builds a synthetic `Pack/ZsDic.pack.zs` SARC with a trained zstd dictionary and verifies offline collection of a dictionary-compressed `.nro.zs`; tested on [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md)'s 308,542-file `RomFS.img`, collecting `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` in 2.2 s.
+- **Found on:** [The Legend of Zelda: Tears of the Kingdom – Nintendo Switch 2 Edition](../../dm/games/0400F2C0115B6001/README.md#found-on-this-game).
+
 ## Diagnostic reports
 
 ### A large log can retain key material after redaction

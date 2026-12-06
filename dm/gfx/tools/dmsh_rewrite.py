@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # The rewrites dmsh_build.py makes in a translated shader's MSL before it compiles it, where Metal or the translator falls short of what the Switch code does: precise
-# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
+# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
@@ -89,6 +89,25 @@ def tg_fence(src):
     m = TG_FENCE_FN.search(src)
     if not m: return src
     return src[:m.end()] + '\n    ' + TG_FENCE + '\n' + src[block_end(src, m.end() - 1):]
+
+# LDSM's brackets. The translator puts a subgroup barrier before each matrix load's per-lane reads, so that the rows the other lanes stored have landed, and one after, so that
+# no lane's next store reaches the rows before every lane has read them (InstEmitAmpereTensor.ALdsm); spirv-cross writes both as simdgroup_barrier(mem_flags::mem_threadgroup).
+# On macOS 27 (an M2 Pro) the second does not wait for the reads: a lane goes on to its next store while another lane's read of the rows is still in flight, and that lane's
+# register takes the store's data. Tears of the Kingdom - Switch 2 Edition's movie network, second layer c6c355bcbd668eca (one SIMD group a threadgroup), run offline on a
+# captured frame: its weight groups stage into the same bytes, and the first input rows' staging follows the last of them; at the call sites of the multiplies 450 lane values of
+# 215 threadgroups held, in place of the last group's weights, zero or the input data that staging had just stored there, and 23 of those threadgroups wrote their channels 10
+# and 11 wrong for their whole life (12 of 12 runs wrong, 10 to 29 threadgroups each; the frame as the game ran it: 29,538 outputs; with the GPU busier every run had nearly
+# every output 1-10 % off). With the device memory ordered at these barriers 0 of 154 runs wrong; a threadgroup_barrier in their place 0 of 9; the device flag on the second
+# bracket alone 0 of 61, on the first alone wrong in every run; a fence at SIMD-group, then threadgroup, scope after it 8 to 10 of 25 wrong. Time the same, 4.70 against
+# 4.68 ms a dispatch. Why ordering device memory makes this barrier wait for reads of threadgroup memory is Apple's to say; measured, with the device flag it waits (with the
+# device's alone too, 0 of 26) and without it, it does not. The scope stays, since a threadgroup_barrier is every thread's to reach and a warp may run an LDSM alone. These
+# are the kernel text's: hmma_msl, which runs after this, writes its helper with two of its own, which no run showed failing (open: under the second of them the lanes read
+# the rows the multiply just stored)
+LDSM_BARRIER = 'simdgroup_barrier(mem_flags::mem_threadgroup)'
+LDSM_BARRIER_DEVICE = 'simdgroup_barrier(mem_flags::mem_threadgroup | mem_flags::mem_device)'
+def ldsm_barriers(src):
+    """LDSM's brackets order device memory as well: the barrier after the reads then waits for them (see the note above)"""
+    return src.replace(LDSM_BARRIER, LDSM_BARRIER_DEVICE) if LDSM_BARRIER in src else src
 
 # A float add to storage memory whose result nothing reads (RED.F32, InstEmitMemory EmitAtomicAddF32) reaches the MSL as a compare-and-swap loop on the word. Metal has
 # atomic_float on device memory (MSL 3.0, which the Mac's and the iPhone's deployment targets both compile at), but the translator cannot ask for it: its storage buffers are uint arrays,

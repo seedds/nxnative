@@ -272,9 +272,15 @@ static void *ctl_main(void *arg) {
                 if (!strncmp(line, "addr ", 5)) { void dm_gfx_addr_note(uint64_t a, char *note, size_t n); char note[600]; uint64_t a = strtoull(line + 5, NULL, 16);   // what the host knows of a guest address
                     dm_gfx_addr_note(a, note, sizeof note); LOG("DM_CTL: addr %#llx:%s", (unsigned long long)a, note[0] ? note : " nothing known"); continue; }
                 if (!strncmp(line, "texraw ", 7)) { void dm_gfx_texraw(uint64_t serial, const char *path); char *e2; uint64_t s = strtoull(line + 7, &e2, 10); while (*e2 == ' ') e2++; dm_gfx_texraw(s, e2); continue; }
-                if (!strncmp(line, "bufsnap ", 8)) {   // bufsnap <shader key> <hex address> <bytes> <path>: guest memory as the GPU left it right after that shader's next dispatch (nvn_mtl.m dm_gfx_bufsnap)
-                    void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path); char key[32] = {0}, path[512] = {0}; unsigned long long a = 0, n = 0;
-                    if (sscanf(line + 8, "%31s %llx %lli %511s", key, &a, &n, path) == 4) dm_gfx_bufsnap(key, a, (size_t)n, path); else LOG("DM_CTL: bufsnap <shader key> <hex address> <bytes> <path>"); continue; }
+                if (!strncmp(line, "bufsnap ", 8)) {   // bufsnap <shader key>[#n] <hex address> <bytes> <path> [<texture serial> ...]: guest memory as the GPU left it right after that shader's n-th next dispatch (the first without #n), and the textures then too (nvn_mtl.m dm_gfx_bufsnap)
+                    void dm_gfx_bufsnap(const char *key, uint64_t a, size_t n, const char *path, const uint64_t *sers, int ns, int left); char key[40] = {0}, path[512] = {0}; unsigned long long a = 0, n = 0, sers[16] = {0}; int ns = 0, used = 0, left = 1;
+                    if (sscanf(line + 8, "%39s %llx %lli %511s%n", key, &a, &n, path, &used) == 4) {
+                        char *h = strchr(key, '#'); if (h) { left = (int)strtoul(h + 1, NULL, 0); *h = 0; }
+                        for (const char *p = line + 8 + used; ns < 16 && sscanf(p, "%llu%n", &sers[ns], &used) == 1; p += used) ns++;
+                        dm_gfx_bufsnap(key, a, (size_t)n, path, sers, ns, left);
+                    } else LOG("DM_CTL: bufsnap <shader key>[#n] <hex address> <bytes> <path> [<texture serial> ...]"); continue; }
+                if (!strncmp(line, "ndvedump ", 9)) {   // ndvedump <path>: under DM_NDVE_ENGINE=check, the engine's next movie image → <path> and the game's → <path>.game, raw
+                    void dm_gfx_ndvedump(const char *path); dm_gfx_ndvedump(line + 9); continue; }
                 if (!strncmp(line, "peek ", 5)) { void dm_ctl_peek(uint64_t a, int n); char *e2; uint64_t a = strtoull(line + 5, &e2, 16); dm_ctl_peek(a, (int)strtol(e2, NULL, 0)); continue; }
                 if (!strncmp(line, "memdump ", 8)) { void dm_ctl_memdump(uint64_t a, uint64_t n, const char *path); char *e2, *e3; uint64_t a = strtoull(line + 8, &e2, 16), n = strtoull(e2, &e3, 0);
                                                      while (*e3 == ' ') e3++; dm_ctl_memdump(a, n, e3); continue; }

@@ -519,7 +519,7 @@ class ImportSeeds(unittest.TestCase):
         self.assertTrue(bad_capture.is_file())
 
     def test_rejects_nonzero_padding_and_deduplicates_dirty_blend_pad(self):
-        # pso_key starts at offset 88 in pso_skey: sparse_off is at byte 510, pso_pad at byte 511, skey alignment pad at 86..87.
+        # pso_key starts at offset 88 in pso_skey: sparse is at byte 510, pso_pad at byte 511, skey alignment pad at 86..87.
         # blend_en is at k+60 (offset 148), blend[0] is at k+72 (offset 160..167, upper 17 bits 47..63 are pad).
         def mutate(hex_key, offset, data):
             raw = bytearray.fromhex(hex_key)

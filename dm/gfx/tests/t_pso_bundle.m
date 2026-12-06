@@ -328,9 +328,47 @@ int main(void) { @autoreleasepool {
         EXPECT("mwa constant: pre_desc render base found in archive", 1, dm && [mwArchive newRenderPipelineStateWithDescriptor:dm error:nil] != nil);
         id<MTLLibrary> cl = lib_from_file([msl stringByAppendingPathComponent:@"cm_b.metallib"], NULL);
         id<MTLFunction> cf = fn_load(cl, @"main0", NULL);
-        MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new]; cd.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER);
+        MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new]; cd.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER | FN_OFF_SPARSE);
         EXPECT("mwa constant: compute shader recognized as host-specialized", 1, fd_host_fc(cd.computeFunctionDescriptor));
         EXPECT("mwa constant: compute pipeline found in archive", 1, [mwArchive newComputePipelineStateWithDescriptor:cd error:nil] != nil);
+    }
+    // Sized sparse storage elision constant (dm_sparse_off) in both render and compute shaders: pso_offline.py and pre_fn specialize dm_sparse_off = true
+    // (the common non-sparse fast path), so pre_desc, hybrid_get/pso_desc4 (FN_OFF_BORDER | FN_OFF_SPARSE), and warm_task/dispatch_pso compute lookups hit the archive,
+    // while sparse-bound pipelines (omitting FN_OFF_SPARSE) remain distinct.
+    NSString *fs_sp = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_sparse_off [[function_constant(%d)]];\n"
+        "fragment float4 main0() { return float4(is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? 1 : 0, 0, 0, 1); }\n", DMSH_SPARSE_OFF_FC];
+    NSString *cs_sp = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_sparse_off [[function_constant(%d)]];\n"
+        "kernel void main0(device uint *out [[buffer(0)]]) { out[0] = is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? 1u : 0u; }\n", DMSH_SPARSE_OFF_FC];
+    if (!lib(msl, @"fsp_b", fs_sp) && !lib(msl, @"csp_b", cs_sp)) {
+        put([msl stringByAppendingPathComponent:@"fsp_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([msl stringByAppendingPathComponent:@"csp_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"stage\": \"cs\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([tables stringByAppendingPathComponent:@"sparse.tsv"], @"v1\tfsp\n");
+        put([tables stringByAppendingPathComponent:@"sparse_map.tsv"], @"p\t0\tcompute\tcsp\ts\n");
+        NSString *sp = [root stringByAppendingPathComponent:@"sparse"];
+        int rc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/sparse.tsv --shader-map %@/sparse_map.tsv --out %@ --work %@/sparse-work --depth gl > %@/pso_sparse.log 2>&1",
+                     tool, gpu, msl, tables, tables, sp, root, root]);
+        EXPECT("sparse constant: pso_offline.py made the archive", 0, rc);
+        if (rc) fprintf(stderr, "%s\n", [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_sparse.log"] encoding:NSUTF8StringEncoding error:nil].UTF8String);
+        NSString *spPath = [sp stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        id<MTL4Archive> spArchive = arch_file_ok(spPath) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:spPath] error:nil] : nil;
+        EXPECT("sparse constant: archive opened", 1, spArchive != nil);
+        MTL4RenderPipelineDescriptor *ds = pre_desc(@"v1", @"fsp", 0);
+        EXPECT("sparse constant: pre_desc render base found in archive", 1, ds && [spArchive newRenderPipelineStateWithDescriptor:ds error:nil] != nil);
+        id<MTLLibrary> vl = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], NULL);
+        id<MTLLibrary> fl = lib_from_file([msl stringByAppendingPathComponent:@"fsp_b.metallib"], NULL);
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = fn4_note([vl newFunctionWithName:@"main0"], vl, @"main0", nil);
+        rd.fragmentFunction = fn_load(fl, @"main0", NULL);
+        rd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTL4RenderPipelineDescriptor *rFast = pso_desc4(rd, 1, FN_OFF_BORDER | FN_OFF_SPARSE), *rSparse = pso_desc4(rd, 1, FN_OFF_BORDER);
+        EXPECT("sparse constant: non-sparse render base (FN_OFF_BORDER|FN_OFF_SPARSE) hits archive", 1, rFast && [spArchive newRenderPipelineStateWithDescriptor:rFast error:nil] != nil);
+        EXPECT("sparse constant: sparse-bound render base (FN_OFF_BORDER) is distinct", 0, rSparse && [spArchive newRenderPipelineStateWithDescriptor:rSparse error:nil] != nil);
+        id<MTLLibrary> cl = lib_from_file([msl stringByAppendingPathComponent:@"csp_b.metallib"], NULL);
+        id<MTLFunction> cf = fn_load(cl, @"main0", NULL);
+        MTL4ComputePipelineDescriptor *cdFast = [MTL4ComputePipelineDescriptor new]; cdFast.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER | FN_OFF_SPARSE);
+        MTL4ComputePipelineDescriptor *cdSparse = [MTL4ComputePipelineDescriptor new]; cdSparse.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER);
+        EXPECT("sparse constant: non-sparse compute (FN_OFF_BORDER|FN_OFF_SPARSE) hits archive", 1, [spArchive newComputePipelineStateWithDescriptor:cdFast error:nil] != nil);
+        EXPECT("sparse constant: sparse-bound compute (FN_OFF_BORDER) is distinct", 0, [spArchive newComputePipelineStateWithDescriptor:cdSparse error:nil] != nil);
     }
     EXPECT("batched archive: full coverage stamp preserved", 1, [[NSString stringWithContentsOfFile:[batched stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]
             isEqualToString:[NSString stringWithContentsOfFile:[bundle stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]]);

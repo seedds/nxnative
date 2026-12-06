@@ -822,3 +822,27 @@ public func dmMacLauncher(_ showWindow: Int32) -> Int32 {
     model.apply(persist: true)
     return 1
 }
+
+/// The Mac launcher's `--update-prewarm` (launcher.c; docs/frontends.md): PrewarmManifestUpdate.update without the window, for a front end.
+/// One JSON line on stdout, {"result": "updated" | "up_to_date" | "not_found" | "failed" | "unavailable", "pipelines": N, "message": "..."}; exit 0 when the
+/// list is settled (updated, up to date, or none online), 1 when the update failed, 2 when the app has no prewarm list to update (PrewarmManifestUpdate.available).
+/// The update calls back on the main queue, so the main run loop turns until it has.
+@_cdecl("dm_prewarm_manifest_update_cli")
+public func dmPrewarmManifestUpdateCLI() -> Int32 {
+    func emit(_ fields: [String: Any]) {
+        if let data = try? JSONSerialization.data(withJSONObject: fields, options: [.sortedKeys]), let line = String(data: data, encoding: .utf8) {
+            print(line)
+        }
+        fflush(stdout)
+    }
+    guard PrewarmManifestUpdate.available else { emit(["result": "unavailable"]); return 2 }
+    var outcome: PrewarmManifestUpdate.Result?
+    PrewarmManifestUpdate.update { outcome = $0 }
+    while outcome == nil { _ = RunLoop.main.run(mode: .default, before: Date(timeIntervalSinceNow: 0.1)) }
+    switch outcome! {
+    case .updated(let n): emit(["result": "updated", "pipelines": n]); return 0
+    case .upToDate(let n): emit(["result": "up_to_date", "pipelines": n]); return 0
+    case .notFound: emit(["result": "not_found"]); return 0
+    case .failed(let message): emit(["result": "failed", "message": message]); return 1
+    }
+}

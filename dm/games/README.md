@@ -230,6 +230,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [LEGO CITY UNDERCOVER](01003A30012C0000/README.md) | `01003A30012C0000` | 1.0.2 | 1.3.1 | Traveller's Tales' engine | NVN | [60 fps target](01003A30012C0000/README.md#frame-rate) |
 | [LEGO Harry Potter Collection](010052A00B5D2000/README.md) | `010052A00B5D2000` | 1.0.1 | 5.4.0 | Traveller's Tales / Double Eleven | NVN | — |
 | [LEGO MARVEL Super Heroes](01006F600FFC8000/README.md) | `01006F600FFC8000` | 1.0.1 | 9.3.1 | Traveller's Tales' engine, Havok | NVN | [60 fps target](01006F600FFC8000/README.md#frame-rate) |
+| [LEGO Party!](0100A760232D2000/README.md) | `0100A760232D2000` | 1.6.62 (Mac tested) | 21.4.7 | Unity IL2CPP, FMOD | NVN | — |
 | [LEGO Star Wars: The Skywalker Saga](010042D00D900000/README.md) | `010042D00D900000` | 1.10.0 | 12.3.6 | Traveller's Tales' engine | NVN | [60 fps target](010042D00D900000/README.md#frame-rate) |
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
 | [Little Nightmares](01002FC00412C000/README.md) | `01002FC00412C000` | 1.0.4 (Mac tested) | 3.5.1 | Unreal Engine 4 | NVN | — |

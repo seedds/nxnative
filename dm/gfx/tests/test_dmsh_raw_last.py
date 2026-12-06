@@ -19,7 +19,7 @@ from test_dmsh_ampere_alu import STORE, waiting, s2r_tid   # noqa: E402
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
 from dmsh_chain import MAC_METAL   # noqa: E402  (the build's Mac compile)
-from dmsh_rewrite import raw_noinline   # noqa: E402
+from dmsh_rewrite import raw_cache_by_value, raw_noinline   # noqa: E402
 
 LDG = (0x000ea200081e890f, 0x0000000405067981)   # LDG.E R6, [R5.64 + UR4]: R5 the thread index, an address the translator traces to no storage buffer
 ATOMG_INC = (0x000fe200019ee100, 0x00000009050673a8)   # ATOMG.E.INC.STRONG.GPU PT, R6, [R5.64], R9: global atomic write through untraced address R5.64
@@ -123,7 +123,10 @@ class RawLast(Translated):
                   f'        out[id * 26 + s] = {m.group(1)}(lo, hi, map, c0, c1, c2, c3, c4, c5, c6, c7, c8, c9);\n    }}\n}}\n')
         noinline = raw_noinline(kernel)
         self.assertIn('static __attribute__((noinline))\nint dmsh_raw_find(', noinline)
-        for form, kernel in (('inline', kernel), ('noinline', noinline)):   # as spirv-cross writes it, and with the search built once (dmsh_rewrite.raw_noinline)
+        by_val = raw_cache_by_value(noinline)
+        self.assertIn('thread uint& p_', by_val)
+        self.assertEqual(raw_cache_by_value(by_val), by_val)
+        for form, kernel in (('inline', kernel), ('noinline', noinline), ('by_value', by_val)):   # as spirv-cross writes it, with search outlined, and with 2-entry cache copied to locals
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(kernel)
@@ -200,7 +203,7 @@ int main(int ac, char **av) { @autoreleasepool {
     return ok ? 0 : 1;
 } }
 '''
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -288,7 +291,6 @@ class RawVector(Translated):
                 subprocess.run(['clang', '-fobjc-arc', '-framework', 'Metal', '-framework', 'Foundation', str(w / 'r.m'), '-o', str(w / 'r')], check=True, capture_output=True)
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertIn('bad 0 of 1664', out.stdout, form + ': ' + out.stdout + out.stderr)
-
 
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
@@ -418,7 +420,7 @@ class RawCoalesced(Translated):
                   '        for (int j = 0; j < 4; j++)\n'
                   f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
                   '    }\n}\n')
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -463,7 +465,7 @@ class RawCoalesced(Translated):
                   '        for (int j = 0; j < 4; j++)\n'
                   f'            out[i * 4 + j] = {off_fn.group(1)}(int(h0lo), int(h0hi), r0, int(h1lo), int(h1hi), int(sp), int(r1), offs[j]);\n'
                   '    }\n}\n')
-        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel))):
+        for form, src in (('inline', kernel), ('noinline', raw_noinline(kernel)), ('by_value', raw_cache_by_value(raw_noinline(kernel)))):
             with tempfile.TemporaryDirectory() as w:
                 w = Path(w)
                 (w / 'k.metal').write_text(src)
@@ -475,6 +477,48 @@ class RawCoalesced(Translated):
                 out = subprocess.run([str(w / 'r'), str(w / 'k.metallib')], capture_output=True, text=True)
                 self.assertEqual(out.returncode, 0, form + ': ' + out.stdout + out.stderr)
                 self.assertIn('bad 0 of 32', out.stdout, form + ': ' + out.stdout)
+
+
+class RawCacheByValue(unittest.TestCase):
+    """raw_cache_by_value copies 10/12-word 2-entry raw cache refs to locals on helper entry and writes them back before every return/exit (#3524)."""
+    def test_rewrites_load_atomic_vector_void_and_skips_base_and_single_entry(self):
+        c10 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(10))
+        c12 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(12))
+        c5 = ', '.join(f'thread uint& _{20 + 2 * i}' for i in range(5))
+        src = (
+            'static inline __attribute__((always_inline))\n'
+            'int dmsh_raw_find(thread const int& _1, thread const int& _2, const device _15& cp_s0)\n{\n    return 0;\n}\n'
+            f'static inline __attribute__((always_inline))\nint _10(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c10})\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    if (_3 != 0)\n    {\n        return 1;\n    }\n    return 0;\n}\n'
+            f'static inline __attribute__((always_inline))\nint _11(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c10}, thread spvUnsafeArray<uint, 3>& _90)\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    _90[0] = 0u;\n    return _3;\n}\n'
+            f'static inline __attribute__((always_inline))\nvoid _12(thread const int& _1, thread const int& _2, thread const int& _3, device _15& cp_s0, device _15& cp_s1, {c12})\n{{\n'
+            '    int _4 = dmsh_raw_find(_1, _2, cp_s0);\n    if (_4 == 0)\n    {\n        return;\n    }\n    cp_s1._m0[0] = uint(_3);\n}\n'
+            f'static inline __attribute__((always_inline))\nint _13(thread const int& _1, thread const int& _2, const device _15& cp_s0, {c5})\n{{\n'
+            '    int _3 = dmsh_raw_find(_1, _2, cp_s0);\n    return _3;\n}\n'
+            f'static inline __attribute__((always_inline))\nint dmsh_raw_base(thread const int& _1, thread const int& _2, thread const int& _3, const device _15& cp_s0, {c10}, thread uint& _70, thread uint& _71)\n{{\n'
+            '    int _4 = dmsh_raw_find(_1, _2, cp_s0);\n    return _4;\n}\n'
+        )
+        out = raw_cache_by_value(src)
+        self.assertEqual(raw_cache_by_value(out), out)   # idempotent
+        # 10-word scalar load: params renamed, locals initialized, writeback before both returns
+        b10 = out[out.index('int _10('):out.index('int _11(')]
+        self.assertIn('thread uint& p_20', b10)
+        self.assertIn('    uint _20 = p_20;\n', b10)
+        self.assertEqual(b10.count('p_20 = _20;'), 2)
+        # 10-word vector load: spvUnsafeArray ref untouched
+        b11 = out[out.index('int _11('):out.index('void _12(')]
+        self.assertIn('thread uint& p_38, thread spvUnsafeArray<uint, 3>& _90)', b11)
+        self.assertEqual(b11.count('p_20 = _20;'), 1)
+        # 12-word void store with 2 device buffers: writeback on both early return and fall-through exit
+        b12_start = out.index('void _12(')
+        b12 = out[b12_start:out.index('\n}\n', b12_start) + 2]
+        self.assertIn('thread uint& p_42)', b12)
+        self.assertEqual(b12.count('p_42 = _42;'), 2)
+        self.assertTrue(b12.endswith('p_42 = _42;\n}'))
+        # 5-word 1-entry helper and dmsh_raw_base stay untouched
+        self.assertIn('int _13(thread const int& _1, thread const int& _2, const device _15& cp_s0, thread uint& _20', out)
+        self.assertIn('int dmsh_raw_base(thread const int& _1, thread const int& _2, thread const int& _3, const device _15& cp_s0, thread uint& _20', out)
 
 
 if __name__ == '__main__':

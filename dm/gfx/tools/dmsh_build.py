@@ -1000,7 +1000,7 @@ def finish(key, w, j, c1):
         except ValueError as e: return 'compute loop containment failed', str(e)[:160], None
         src = dmsh_rewrite.max_threads(src, j.get('local')); open(msl, 'w').write(src)   # the local size as the kernel's thread limit, so its pipeline allows the dispatch (see max_threads)
     if 'dmsh_raw_find' in src:
-        src = dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline)
+        src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
     if mesh and mesh['kind'] == 'ms':
@@ -1372,7 +1372,7 @@ def mesh_finish(pair):
     if vs is None: MESH_STATS['missing a library'] += 1; return
     try: msl = dmsh_mesh.compose(vs.decode(), gs.decode(), json.loads(gj)['geometry']['capture_reads'])
     except ValueError as e: mesh_failed(pair, 'not composed', str(e)); return
-    msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_noinline(msl, 'ms'), 'ms')   # final mesh code: undo noinline/plain static inherited from the vertex/geometry libraries (see raw_noinline, sparse_storage_inline)
+    msl = dmsh_rewrite.sparse_storage_inline(dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(msl, 'ms')), 'ms')   # final mesh code: undo noinline/plain static inherited from the vertex/geometry libraries (see raw_noinline, raw_cache_by_value, sparse_storage_inline)
     path = os.path.join(w, f'{vk}_{gk}_m3.metal'); open(path, 'w').write(msl)
     try:
         if 'mac' in TARGETS: MTL.compile('mac', path, libs[0])

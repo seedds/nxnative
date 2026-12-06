@@ -785,6 +785,36 @@ def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
     return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
 
+# Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
+# directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
+# and cream flower tips 4c7d6be5a7717c8d), regardless of Slot A/B declaration order (49406fa83 alone still failed on M2 Pro). Copying the cache references to local uints
+# on helper entry and writing them back before every return keeps the exact same semantics and 2-entry cache while changing LLVM SROA PHI promotion order so the helper-local
+# delta/skip PHIs precede the cache PHIs, which renders clean on M2 Pro. dmsh_raw_base (the coalescer, skipped on task/mesh stages) is left untouched.
+RAW_CACHE_HELPER = re.compile(
+    r'(?m)^(int|uint|float|void) (\w+)\(([^)\n]*\b(?:const )?device \w+& \w+(?:, (?:const )?device \w+& \w+)*(?:, thread uint& _\d+){10,12}[^)\n]*)\)\n\{\n'
+)
+def raw_cache_by_value(msl):
+    if 'dmsh_raw_find(' not in msl: return msl
+    out, pos = [], 0
+    for m in RAW_CACHE_HELPER.finditer(msl):
+        if m.group(2).startswith('dmsh_raw_base') or m.start() < pos: continue
+        end = msl.index('\n}\n', m.end()) + 1
+        body = msl[m.end():end]
+        if 'dmsh_raw_find(' not in body: continue
+        refs = re.findall(r'thread uint& (_\d+)', m.group(3))
+        if len(refs) not in (10, 12): continue
+        head = m.group(0)
+        for r in refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
+        back = ' '.join(f'p{r} = {r};' for r in refs)
+        new_body = re.sub(r'(?m)^(\s+)return\b', rf'\1{back}\n\1return', body)
+        if m.group(1) == 'void':
+            tail_lines = [ln.strip() for ln in new_body.splitlines() if ln.strip()]
+            if not tail_lines or not tail_lines[-1].startswith('return'):
+                new_body = new_body + f'    {back}\n'
+        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in refs) + new_body)
+        pos = end
+    return ''.join(out) + msl[pos:]
+
 # Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
 # Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's
 # Metal frontend (metalfe-32023.922.4) in LICMPass / MemorySSAUpdater::getPreviousDefRecursive (GitHub issue #3661). Dropping always_inline to plain static lets LLVM inline

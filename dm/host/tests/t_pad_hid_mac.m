@@ -294,8 +294,7 @@ static void steam_virtual_profile(void) {
         if (enabled) setenv("DM_STEAM_VIRTUAL_HID", "1", 1);
         else unsetenv("DM_STEAM_VIRTUAL_HID");
         for (int gc_first = 0; gc_first < 2; gc_first++) {
-            TestDev *d = virtual_pad(@"GamePad-1", 0x045e, 170);
-            d.transport = @"Virtual";
+            TestDev *d = virtual_pad(@"Renamed virtual controller", 0x045e, 170);
             TestElem *face = elem(0, 1, 9, 1);
             NSMutableArray *elements = [NSMutableArray arrayWithObject:face];
             for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
@@ -303,6 +302,7 @@ static void steam_virtual_profile(void) {
             TestGC *c = gc_first ? controller(d.name, 1) : nil;
             hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
             if (!gc_first) c = controller(d.name, 1);
+            if (enabled) find(d)->gc_hint = 1;   // a late GC notification cannot reclaim a selected HID reader
             hidpad_gc_connected(c);
             if (enabled) {
                 assert(d.valueCallback && hidpad_gc_unread(c) && attached == 1);
@@ -313,6 +313,15 @@ static void steam_virtual_profile(void) {
             hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
             assert(!hidpad_gc_unread(c) && !d.valueCallback && !d.opened && attached == 0);
             [g_gc removeAllObjects];
+            if (enabled) {
+                // A product name and transport that look virtual cannot override a false IOKit virtual-device flag.
+                d.name = @"GamePad-1"; d.transport = @"Virtual"; d.virtualDevice = @NO;
+                c = controller(d.name, 1);
+                hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+                assert(!d.valueCallback && !hidpad_gc_unread(c) && !attached);
+                hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+                [g_gc removeAllObjects];
+            }
         }
     }
     unsetenv("DM_STEAM_VIRTUAL_HID");

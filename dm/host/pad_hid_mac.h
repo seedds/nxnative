@@ -544,18 +544,17 @@ static void hidpad_found(void *ctx, IOReturn result, void *sender, IOHIDDeviceRe
     d->hid = (IOHIDDeviceRef)CFRetain(hid);
     // Steam's virtual Xbox controller may also have an extendedGamepad that connects but publishes no input.
     // Opt in for an affected game. Otherwise keep its GameController mapping and capabilities.
-    NSString *transport = (__bridge NSString *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDTransportKey));
+    NSNumber *virt = (__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVirtualHIDevice));
     const char *prefer_hid = getenv("DM_STEAM_VIRTUAL_HID");
-    if (prefer_hid && !strcmp(prefer_hid, "1") && layout == PAD_HID_X360 && [transport isEqualToString:@"Virtual"] && !strncmp(d->name, "GamePad-", 8) &&
-        d->name[8] && strspn(d->name + 8, "0123456789") == strlen(d->name + 8)) {
+    if (prefer_hid && !strcmp(prefer_hid, "1") && virt.boolValue && layout == PAD_HID_X360) {
         d->steam_virtual = 1;
+        if (g_hidpad_log) LOG("[hid] '%s': virtual Xbox controller selected for HID input", d->name);
         hidpad_use(d);
         hidpad_models_changed();   // the GC profile can have connected before its HID entry
         return;
     }
     d->gc_hint = [GCController supportsHIDDevice:hid];   // once per device: the call is not cheap
     if (!d->gc_hint) { hidpad_use(d); return; }
-    NSNumber *virt = (__bridge NSNumber *)IOHIDDeviceGetProperty(hid, CFSTR(kIOHIDVirtualHIDevice));
     if ((!virt.intValue && hidpad_gc_native(d->vid)) || hidpad_gc_listed(d->name)) { hidpad_keep_gc(d); hidpad_models_changed(); return; }   // front_mac.m reads it through its GCController
     d->next = g_hidpads_waiting; g_hidpads_waiting = d;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(HIDPAD_GC_WAIT * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -582,7 +581,7 @@ static void hidpad_gc_connected(GCController *c) {
     if (!c.extendedGamepad) return;   // front_mac.m cannot read this controller yet
     const char *name = c.vendorName.UTF8String; if (!name) return;
     for (hid_pad **link = &g_hidpads; *link;) {
-        hid_pad *d = *link; if (!d->gc_hint || d->twin || strcmp(d->name, name)) { link = &d->next; continue; }
+        hid_pad *d = *link; if (d->steam_virtual || !d->gc_hint || d->twin || strcmp(d->name, name)) { link = &d->next; continue; }
         *link = d->next; LOG("controller '%s' (HID) is now a GameController controller: read through it", d->name); hidpad_detach(d); hidpad_keep_gc(d);
     }
 }
@@ -710,6 +709,7 @@ static void hidpad_start(void) {
     g_hidpad_rumble_timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());   // resumed while a pad rumbles (hidpad_rumble_sync)
     dispatch_source_set_timer(g_hidpad_rumble_timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)HIDPAD_RUMBLE_TICK_NS), HIDPAD_RUMBLE_TICK_NS, 1000000);
     dispatch_source_set_event_handler(g_hidpad_rumble_timer, ^{ hidpad_rumble_tick(); });
+    // IOKit creates each matched device before hidpad_found. Opening a synthetic controller plug-in here can stall the main thread.
     IOHIDManagerSetDeviceMatchingMultiple(g_hidpad_manager, (__bridge CFArrayRef)@[
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_GamePad)},
         @{@kIOHIDGCSyntheticDeviceKey: @NO, @kIOHIDDeviceUsagePageKey: @(kHIDPage_GenericDesktop), @kIOHIDDeviceUsageKey: @(kHIDUsage_GD_Joystick)},

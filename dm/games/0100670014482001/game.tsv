@@ -1,0 +1,26 @@
+# Assassin’s Creed Brotherhood, program 1 of The Ezio Collection 1.3. Nintendo SDK 11.4.3 and NVN.
+
+title_id	0100670014482001
+program_id	0100670014482001
+name	Assassin’s Creed Brotherhood
+ipa	AssassinsCreedBrotherhood.ipa
+app_category	public.app-category.games
+program_of	0100670014482000
+
+build	v196608	1.3	main=2b59d6c677258a2a66eda61dd2ebcd82	sdk=4fd34bc96c00201c47cd7ba4c71b41e3
+package	v196608
+shader_versions	v196608
+
+modules	main sdk
+romfs_marker	ACB_PATCH/DataNX_FireFont.forge
+zip_store	.bk2:.forge:.pck:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/ACB_PATCH/=acbpatch
+shader_note	Assassin’s Creed Brotherhood shaders

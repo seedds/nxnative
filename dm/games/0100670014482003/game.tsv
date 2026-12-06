@@ -24,4 +24,7 @@ sys_resource	0x0
 
 depth_mode	zero
 
+present_interval	display
+fps_target	60
+
 shader_note	Assassin’s Creed Revelations — The Lost Archive shaders

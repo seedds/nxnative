@@ -1,6 +1,7 @@
 // System service interfaces used by games on newer SDKs (16.x): oe / time / pl (shared font) / vi vsync / diag.
 // On the real device all of these go through Horizon system services (IPC); the host gives values directly or makes them "unavailable".
 #include "hle.h"
+#include <dispatch/dispatch.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <pthread.h>
@@ -256,8 +257,15 @@ static _Atomic int g_nfp_lib;   // the library state GetState answers: 0 uniniti
 static struct {
     int present; char name[128]; uint8_t dump[0x60];
     int area_made, area_open, area_dirty; uint32_t area_id; uint8_t area[NFP_AREA_SIZE];
+    uint64_t lift_ns, gen;   // lift_ns: now_ns() deadline to auto-lift after first Mount (0 = unarmed); gen: cancels stale dispatch_after_f timers
 } g_tag;
 static uint64_t g_nfp_ev_on, g_nfp_ev_off;
+// A virtual amiibo scan models a physical tap: it waits indefinitely until the game finds and mounts it, then lifts automatically after a short hold window
+// (NFP_STATE_REMOVED, DeactivateEvent signalled), so games that keep StartDetection open across scans (Tears of the Kingdom, Breath of the Wild) or wait on
+// DeactivateEvent / GetDeviceState do not loop on a figure nobody lifts, and scanning another amiibo is not blocked. Unflushed area writes (area_dirty) defer
+// lifting until Flush or Unmount.
+#define NFP_TAP_HOLD_NS 500000000ull   // 0.5 s from first Mount
+static uint64_t g_nfp_tap_hold_ns = NFP_TAP_HOLD_NS;
 uint32_t hle_hid_connected_npad(void);
 __attribute__((weak)) void dm_mii_default_charinfo(void *out) { memset(out, 0, 0x58); }   // hle_mii.c defines it; standalone host tests get a zeroed fallback
 __attribute__((weak)) const char *dm_system_dir(char *buf, size_t n) {                    // hle_fs.c defines it; standalone host tests match its contract (returns $DM_SYSTEM_DIR without touching buf)
@@ -304,6 +312,39 @@ static int nfp_area_save(void) {
     g_tag.area_dirty = 0; return 0;
 }
 
+// With g_nfp_mu held: lift the virtual tag off the reader and return the deactivate event binding to signal after unlocking (0 if none).
+static uint64_t nfp_lift_locked(const char *why) {
+    uint64_t ev = 0;
+    if (g_tag.present) {
+        g_tag.present = 0; g_tag.area_open = 0; g_tag.area_dirty = 0; g_tag.lift_ns = 0; g_tag.gen++;
+        LOG("nfp: amiibo %s taken off the reader%s%s", g_tag.name, why ? ": " : "", why ? why : "");
+        if (g_nfp_state == NFP_STATE_FOUND || g_nfp_state == NFP_STATE_MOUNTED) { g_nfp_state = NFP_STATE_REMOVED; ev = g_nfp_ev_off; }
+    }
+    return ev;
+}
+static void nfp_tap_timer(void *ctx) {
+    uint64_t gen = (uint64_t)(uintptr_t)ctx, ev = 0;
+    pthread_mutex_lock(&g_nfp_mu);
+    if (g_tag.present && g_tag.gen == gen && !g_tag.area_dirty && g_tag.lift_ns && now_ns() >= g_tag.lift_ns)
+        ev = nfp_lift_locked("tap finished");
+    pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
+}
+// With g_nfp_mu held: arm (or re-arm) the single-shot tap-lift timer from now.
+static void nfp_arm_lift_locked(void) {
+    uint64_t hold = g_nfp_tap_hold_ns;
+    g_tag.lift_ns = now_ns() + hold;
+    uint64_t gen = ++g_tag.gen;
+    dispatch_after_f(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(hold + 1000000ull)),
+                     dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), (void *)(uintptr_t)gen, nfp_tap_timer);
+}
+// With g_nfp_mu held: if the tap window has expired and no write is dirty, lift the tag now. Returns the deactivate binding to signal after unlocking.
+static uint64_t nfp_expire_locked(void) {
+    if (g_tag.present && !g_tag.area_dirty && g_tag.lift_ns && now_ns() >= g_tag.lift_ns)
+        return nfp_lift_locked("tap finished");
+    return 0;
+}
+
 int dm_amiibo_scan(const char *path) {
     if (!path || !*path) return 0;
     uint8_t raw[0x60]; FILE *f = fopen(path, "rb");
@@ -312,42 +353,41 @@ int dm_amiibo_scan(const char *path) {
     if (n != sizeof raw || size < 520 || size > 4096 || raw[0x0C] != 0xF1 || raw[0x0D] != 0x10 || raw[0x0E] != 0xFF || raw[0x0F] != 0xEE || raw[0x5B] != 0x02) {
         LOG("[RED] nfp: %s is not an amiibo dump (a raw NTAG215 image of 520 to 572 bytes)", path); return 0;
     }
-    uint64_t ev = 0;
+    uint64_t ev_off = 0, ev_on = 0;
     pthread_mutex_lock(&g_nfp_mu);
+    ev_off = nfp_expire_locked();
     if (g_nfp_state == NFP_STATE_FOUND || g_nfp_state == NFP_STATE_MOUNTED) {
         LOG("nfp: %s ignored: %s is still active on the reader (remove it or wait for the game to finish)", path, g_tag.name);
         pthread_mutex_unlock(&g_nfp_mu); return -1;
     }
-    memcpy(g_tag.dump, raw, sizeof raw); g_tag.present = 1;
+    memcpy(g_tag.dump, raw, sizeof raw); g_tag.present = 1; g_tag.lift_ns = 0; g_tag.gen++;
     const char *base = strrchr(path, '/'); snprintf(g_tag.name, sizeof g_tag.name, "%s", base ? base + 1 : path);
     char *dot = strrchr(g_tag.name, '.'); if (dot) *dot = 0;
     nfp_area_load();
     LOG("nfp: amiibo %s on the reader (model %02x%02x%02x%02x %02x%02x%02x%02x%s)", g_tag.name, raw[0x54], raw[0x55], raw[0x56], raw[0x57], raw[0x58], raw[0x59], raw[0x5A], raw[0x5B],
         g_tag.area_made ? ", with a saved application area" : "");
     if (g_nfp_state == NFP_STATE_SEARCH || g_nfp_state == NFP_STATE_REMOVED) {
-        g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on;
+        g_nfp_state = NFP_STATE_FOUND; ev_on = g_nfp_ev_on;
         LOG("nfp: amiibo %s found by the game", g_tag.name);
     }
     pthread_mutex_unlock(&g_nfp_mu);
-    if (ev) hle_signal_system_event_binding(ev);
+    if (ev_off) hle_signal_system_event_binding(ev_off);
+    if (ev_on) hle_signal_system_event_binding(ev_on);
     return 1;
 }
 void dm_amiibo_remove(void) {
-    uint64_t ev = 0;
     pthread_mutex_lock(&g_nfp_mu);
-    if (g_tag.present) {
-        g_tag.present = 0; g_tag.area_open = 0; g_tag.area_dirty = 0;
-        LOG("nfp: amiibo %s taken off the reader", g_tag.name);
-        if (g_nfp_state == NFP_STATE_FOUND || g_nfp_state == NFP_STATE_MOUNTED) { g_nfp_state = NFP_STATE_REMOVED; ev = g_nfp_ev_off; }
-    }
+    uint64_t ev = nfp_lift_locked(NULL);
     pthread_mutex_unlock(&g_nfp_mu);
     if (ev) hle_signal_system_event_binding(ev);
 }
 int dm_amiibo_name(char *out, size_t cap) {
     pthread_mutex_lock(&g_nfp_mu);
+    uint64_t ev = nfp_expire_locked();
     int have = g_tag.present;
     if (out && cap) { if (have) snprintf(out, cap, "%s", g_tag.name); else out[0] = 0; }
     pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
     return have;
 }
 static void nfp_env_once(void) {
@@ -363,9 +403,11 @@ static Result nfp_no_tag(const char *what) {
 // 0 with the lock held when the tag is there (and mounted, if asked); else the result to return, the lock released
 static Result nfp_need(const char *what, int mounted) {
     pthread_mutex_lock(&g_nfp_mu);
+    uint64_t ev = nfp_expire_locked();
     int have = g_nfp_state == NFP_STATE_FOUND || g_nfp_state == NFP_STATE_MOUNTED;
     if (have && (!mounted || g_nfp_state == NFP_STATE_MOUNTED)) return RES_OK;
     pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
     return have ? NFP_RES_WRONG_STATE : nfp_no_tag(what);
 }
 static void nfp_today(uint8_t *out) {
@@ -391,7 +433,7 @@ HLE_FORCE("_ZN2nn3nfp9GetNpadIdEPjRKNS0_12DeviceHandleE", "controller the NFC de
 HLE_FORCE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", "start tag detection: finds the scanned amiibo, if one is on the reader", Result, h_nfp_Start, const NfpDeviceHandle *h) { (void)h;
     uint64_t ev = 0;
     pthread_mutex_lock(&g_nfp_mu);
-    g_nfp_state = NFP_STATE_SEARCH; g_tag.area_open = 0;
+    g_nfp_state = NFP_STATE_SEARCH; g_tag.area_open = 0; g_tag.lift_ns = 0; g_tag.gen++;
     if (g_tag.present) { g_nfp_state = NFP_STATE_FOUND; ev = g_nfp_ev_on; LOG("nfp: amiibo %s found by the game", g_tag.name); }
     pthread_mutex_unlock(&g_nfp_mu);
     if (ev) hle_signal_system_event_binding(ev);
@@ -401,11 +443,16 @@ HLE_FORCE("_ZN2nn3nfp14StartDetectionERKNS0_12DeviceHandleE", "start tag detecti
 HLE_FORCE("_ZN2nn3nfp13StopDetectionERKNS0_12DeviceHandleE", "stop tag detection", Result, h_nfp_Stop, const NfpDeviceHandle *h) { (void)h;
     pthread_mutex_lock(&g_nfp_mu);
     if (g_nfp_state >= NFP_STATE_FOUND && g_tag.present) g_tag.present = 0;
-    g_nfp_state = NFP_STATE_INIT; g_tag.area_open = 0; g_tag.area_dirty = 0;
+    g_nfp_state = NFP_STATE_INIT; g_tag.area_open = 0; g_tag.area_dirty = 0; g_tag.lift_ns = 0; g_tag.gen++;
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
 HLE_FORCE("_ZN2nn3nfp14GetDeviceStateERKNS0_12DeviceHandleE", "device state: initialized / searching / tag found / removed / mounted", int, h_nfp_State, const NfpDeviceHandle *h) { (void)h;
-    pthread_mutex_lock(&g_nfp_mu); int s = g_nfp_state; pthread_mutex_unlock(&g_nfp_mu); return s;
+    pthread_mutex_lock(&g_nfp_mu);
+    uint64_t ev = nfp_expire_locked();
+    int s = g_nfp_state;
+    pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
+    return s;
 }
 HLE_FORCE("_ZN2nn3nfp10GetTagInfoEPNS0_7TagInfoERKNS0_12DeviceHandleE", "tag info: the dump's UID, an NFC-A type 2 tag", Result, h_nfp_TagInfo, uint8_t *out, const NfpDeviceHandle *h) { (void)h;
     Result r = nfp_need("GetTagInfo", 0); if (r) return r;
@@ -423,6 +470,8 @@ HLE_FORCE("_ZN2nn3nfp12GetModelInfoEPNS0_9ModelInfoERKNS0_12DeviceHandleE", "mod
 }
 static Result nfp_mount(void) {
     Result r = nfp_need("Mount", 0); if (r) return r;
+    if (g_nfp_state != NFP_STATE_FOUND) { pthread_mutex_unlock(&g_nfp_mu); return NFP_RES_WRONG_STATE; }
+    if (!g_tag.lift_ns) nfp_arm_lift_locked();
     g_nfp_state = NFP_STATE_MOUNTED; g_tag.area_open = 0;
     pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
 }
@@ -441,7 +490,10 @@ HLE_FORCE("_ZN2nn3nfp7UnmountERKNS0_12DeviceHandleE", "unmount the amiibo: it st
     Result r = nfp_need("Unmount", 1); if (r) return r;
     if (g_tag.area_dirty) nfp_area_load();
     g_nfp_state = NFP_STATE_FOUND; g_tag.area_open = 0;
-    pthread_mutex_unlock(&g_nfp_mu); return RES_OK;
+    uint64_t ev = nfp_expire_locked();   // if dirty writes deferred an expired tap, lift now that Unmount discarded them
+    pthread_mutex_unlock(&g_nfp_mu);
+    if (ev) hle_signal_system_event_binding(ev);
+    return RES_OK;
 }
 // CommonInfo: last write date (encrypted on the tag: today), write counter (plain, big-endian at 0x11), version, application area size
 HLE_FORCE("_ZN2nn3nfp13GetCommonInfoEPNS0_10CommonInfoERKNS0_12DeviceHandleE", "common info: the dump's write counter, today's date", Result, h_nfp_CommonInfo, uint8_t *out, const NfpDeviceHandle *h) { (void)h;
@@ -459,13 +511,16 @@ HLE_FORCE("_ZN2nn3nfp8FinalizeEv", "amiibo library finalize: resets device state
     atomic_store(&g_nfp_lib, 0);
     pthread_mutex_lock(&g_nfp_mu);
     if (g_nfp_state >= NFP_STATE_FOUND) g_tag.present = 0;
-    g_nfp_state = NFP_STATE_INIT; g_tag.area_open = 0; g_tag.area_dirty = 0;
+    g_nfp_state = NFP_STATE_INIT; g_tag.area_open = 0; g_tag.area_dirty = 0; g_tag.lift_ns = 0; g_tag.gen++;
     g_nfp_ev_on = 0; g_nfp_ev_off = 0;
     pthread_mutex_unlock(&g_nfp_mu);
 }
 HLE_FORCE("_ZN2nn3nfp5FlushERKNS0_12DeviceHandleE", "flush: the application area goes to its file", Result, h_nfp_Flush, const NfpDeviceHandle *h) { (void)h;
     Result r = nfp_need("Flush", 1); if (r) return r;
+    int was_dirty = g_tag.area_dirty;
     if (g_tag.area_dirty && nfp_area_save()) r = NFP_RES_WRITE_FAILED;
+    if (was_dirty && !g_tag.area_dirty && g_tag.lift_ns && now_ns() >= g_tag.lift_ns)
+        nfp_arm_lift_locked();   // timer fired while dirty: give the game a tap window to Unmount / finish
     pthread_mutex_unlock(&g_nfp_mu); return r;
 }
 HLE_FORCE("_ZN2nn3nfp19OpenApplicationAreaERKNS0_12DeviceHandleEj", "open the amiibo's application area, if a game made one with this access ID", Result, h_nfp_OpenArea, const NfpDeviceHandle *h, uint32_t id) { (void)h;

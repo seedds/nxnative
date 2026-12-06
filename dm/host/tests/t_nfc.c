@@ -9,7 +9,12 @@ void *guest_sym(const char *name) { (void)name; lookups++; return NULL; }
 module_t *g_mod;
 int g_nmod;
 uint64_t g_t0_ns;
-uint64_t now_ns(void) { return 0; }
+static _Atomic uint64_t test_now = 1000000000ull;
+static _Atomic int test_real_clock;
+uint64_t now_ns(void) {
+    if (atomic_load(&test_real_clock)) return clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    return atomic_load(&test_now);
+}
 int dm_sdk_major(void) { return 3; }
 int dm_game_imports(const char *prefix) { (void)prefix; return 0; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -186,6 +191,65 @@ int main(void) {
         dm_amiibo_remove();
         CHECK(device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && tag_info(out, &h) == NFP_RES_TAG_NOT_FOUND, "taking the amiibo away signals deactivate and moves to removed");
         CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "scanning again after removal during detection finds the new tag");
+        // Timed virtual tap lifecycle and Horizon Mount state contract
+        atomic_store(&signal_count, 0);
+        atomic_fetch_add(&test_now, 10 * NFP_TAP_HOLD_NS);
+        CHECK(device_state(&h) == NFP_STATE_FOUND && atomic_load(&signal_count) == 0, "an unmounted amiibo waits indefinitely until the game mounts it");
+        CHECK(mount(&h, 0, 3) == RES_OK && device_state(&h) == NFP_STATE_MOUNTED, "first Mount enters mounted and arms the tap window");
+        CHECK(mount(&h, 0, 3) == NFP_RES_WRONG_STATE && device_state(&h) == NFP_STATE_MOUNTED && atomic_load(&signal_count) == 0, "a second Mount while already mounted returns WrongDeviceState (Horizon contract)");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS);
+        CHECK(mount(&h, 0, 3) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && !dm_amiibo_name(name, sizeof name) && enabled() == 0, "after the tap window, Mount lifts the tag and signals deactivate");
+        // Mount / Unmount pairs within the tap window work and do not restart the tap window from first Mount
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND, "a lifted amiibo can be scanned again in the same detection");
+        atomic_store(&signal_count, 0);
+        CHECK(mount(&h, 0, 3) == RES_OK, "mount starts tap window");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS * 6 / 10);
+        CHECK(unmount(&h) == RES_OK && device_state(&h) == NFP_STATE_FOUND && mount(&h, 0, 3) == RES_OK && atomic_load(&signal_count) == 0, "Unmount/Mount within the tap window succeeds without lifting");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS * 5 / 10);
+        CHECK(device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off, "GetDeviceState observes tap expiry counted from first Mount, not the last");
+        // OpenApplicationArea lifts after the tap window both when already open and when opening fails (area_open == 0)
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK, "scan and mount for OpenApplicationArea expiry (unopened/wrong ID)");
+        atomic_store(&signal_count, 0);
+        CHECK(open_area(&h, 0x1019C800) == NFP_RES_WRONG_AREA_ID && atomic_load(&signal_count) == 0, "wrong access ID leaves area_open == 0 within the tap window");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS);
+        CHECK(open_area(&h, 0x1019C800) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off, "OpenApplicationArea lifts after tap expiry even when area_open was 0");
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK, "scan and mount for OpenApplicationArea expiry (already open)");
+        atomic_store(&signal_count, 0);
+        CHECK(open_area(&h, id2) == RES_OK && open_area(&h, id2) == RES_OK && atomic_load(&signal_count) == 0, "reopening an open area within the tap window succeeds");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS);
+        CHECK(open_area(&h, id2) == NFP_RES_TAG_NOT_FOUND && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1, "OpenApplicationArea on an open area lifts after tap expiry");
+        // Scanning a second amiibo directly after the previous tap expires succeeds (signals deactivate then activate)
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK, "scan and mount before back-to-back scan");
+        atomic_store(&signal_count, 0);
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS);
+        CHECK(dm_amiibo_scan(path) == 1 && device_state(&h) == NFP_STATE_FOUND && atomic_load(&signal_count) == 2 && atomic_load(&last_signalled) == b_on, "scanning another amiibo after tap expiry lifts the expired tag and activates the new one");
+        // Unflushed SetApplicationArea defers lifting until Flush (which re-arms for Unmount) or Unmount (which discards and lifts)
+        CHECK(mount(&h, 0, 3) == RES_OK && open_area(&h, id2) == RES_OK, "mount and open area for dirty-write deferral");
+        uint8_t six = 6;
+        atomic_store(&signal_count, 0);
+        CHECK(set_area(&h, &six, 1) == RES_OK, "dirty area write accepted");
+        atomic_fetch_add(&test_now, 10 * NFP_TAP_HOLD_NS);
+        CHECK(device_state(&h) == NFP_STATE_MOUNTED && atomic_load(&signal_count) == 0, "dirty area write defers tap expiry");
+        CHECK(flush(&h) == RES_OK && unmount(&h) == RES_OK && device_state(&h) == NFP_STATE_FOUND && atomic_load(&signal_count) == 0, "Flush commits and re-arms the tap window so Unmount succeeds");
+        atomic_fetch_add(&test_now, NFP_TAP_HOLD_NS);
+        CHECK(device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off, "tag lifts cleanly after Flush's follow-up window");
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK && open_area(&h, id2) == RES_OK, "scan and mount for dirty-write Unmount discard");
+        uint8_t seven = 7;
+        atomic_store(&signal_count, 0);
+        CHECK(set_area(&h, &seven, 1) == RES_OK, "dirty area write accepted before Unmount");
+        atomic_fetch_add(&test_now, 10 * NFP_TAP_HOLD_NS);
+        CHECK(unmount(&h) == RES_OK && device_state(&h) == NFP_STATE_REMOVED && atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off, "Unmount after an overdue dirty write succeeds, discards, and lifts immediately");
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK && open_area(&h, id2) == RES_OK && get_area(area, &got, &h, sizeof area) == RES_OK && area[0] == 6, "overdue dirty write discarded at Unmount did not overwrite the flushed area");
+        dm_amiibo_remove();
+        // Async dispatch_after_f timer wakes games waiting on DeactivateEvent without any NFP call
+        g_nfp_tap_hold_ns = 20000000ull;   // 20 ms for a fast real-clock timer check
+        atomic_store(&test_real_clock, 1);
+        CHECK(dm_amiibo_scan(path) == 1 && mount(&h, 0, 3) == RES_OK, "scan and mount for async tap timer");
+        atomic_store(&signal_count, 0);
+        for (int i = 0; i < 100 && atomic_load(&signal_count) == 0; i++) usleep(5000);
+        CHECK(atomic_load(&signal_count) == 1 && atomic_load(&last_signalled) == b_off && device_state(&h) == NFP_STATE_REMOVED && !dm_amiibo_name(name, sizeof name), "async tap timer signals DeactivateEvent and lifts without any guest NFP call");
+        atomic_store(&test_real_clock, 0);
+        g_nfp_tap_hold_ns = NFP_TAP_HOLD_NS;
         // Finalize resets device state, clears active tag and event bindings
         nfp_fini();
         CHECK(device_state(&h) == NFP_STATE_INIT && !dm_amiibo_name(name, sizeof name), "finalize clears device state and active tag");
@@ -195,7 +259,7 @@ int main(void) {
         // Concurrent reader/writer check (exercised under TSan as well)
         nfc_race_ctx rc = {path, h, 0}; pthread_t th;
         CHECK(!pthread_create(&th, NULL, nfc_race_worker, &rc), "start concurrent amiibo reader thread");
-        for (int i = 0; i < 30; i++) { start(&h); dm_amiibo_scan(path); dm_amiibo_remove(); stop(&h); }
+        for (int i = 0; i < 30; i++) { start(&h); dm_amiibo_scan(path); (void)mount(&h, 0, 3); dm_amiibo_remove(); stop(&h); }
         atomic_store(&rc.stop, 1); pthread_join(th, NULL);
         nfp_fini();
         CHECK(atomic_load(&signal_held_lock) == 0, "system events are never signalled while holding the NFP mutex");

@@ -326,6 +326,7 @@ General host changes first needed here; each applies to every game:
 - **Resolved: type-compatible views read as not resident** (`tex_fit`): [Compatible views made from the texture under a view](../../../docs/reference/rendering.md#compatible-views-made-from-the-texture-under-a-view). Found by replaying the outdoors frame under shader validation; validation is clean after it, and the replayed digest without validation is unchanged.
 - [The shader split takes over a minute on a RomFS of Yaz0 files](../../../docs/reference/packing.md#the-shader-split-takes-over-a-minute-on-a-romfs-of-yaz0-files): the cold split on an M5 Pro (`J=18`, 2026-11-23, against `002724b8`, [PR #3295](https://github.com/seedds/nxnative/pull/3295)) took 75.7 to 78.8 s before and 12.2 to 13.9 s after (41.2 to 44.0 s with the Python decoder alone), package and tables byte-identical.
 - [An amiibo's application area is never saved](../../../docs/reference/services.md#an-amiibos-application-area-is-never-saved) ([PR #3743](https://github.com/seedds/nxnative/pull/3743)): 1.9.0 on the Mac with Midna & Wolf Link (`OpenApplicationArea(0x1019c800)`).
+- [An amiibo left on the reader is read again and again](../../../docs/reference/services.md#an-amiibo-left-on-the-reader-is-read-again-and-again) ([PR #3744](https://github.com/seedds/nxnative/pull/3744), reworked into timed virtual tap; live 1.9.0 Mac retest open).
 
 ## Open
 

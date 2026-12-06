@@ -104,11 +104,14 @@ int own_view_drop_stale(uint64_t k, id view);        // a view no longer valid: 
 int own_upgrade(id from, id to, uint64_t serial, id put);
 void own_drop_object(id obj);   // drops every live/ghost serial entry naming obj (or views of it) and every sharing-table entry naming obj (unmapped sparse buffer-backed texture)
 // Shared textures another one drew over (nvn_mtl.m's tu_pass, nvn_owner.m says why). The replay layer keeps two stamps of a texture it covers, in its own clock (0: none)
-typedef struct { uint32_t use, wr; } own_use;   // its last use (a read or a write) and its last write by the GPU
+typedef struct {
+    uint32_t use, wr;   // its last use (a read or a write) and its last write by the GPU
+    const void *shared_storage;   // identity of a leased allocation shared by several texture descriptions, or NULL
+} own_use;
 typedef int (*own_use_fn)(id o, own_use *u);    // o's stamps: 1; 0 for a texture the release does not cover (it is never released, and its writes count for nothing)
 typedef struct { uint32_t n, serials, pinned; uint64_t bytes; } own_dead_stats;   // released, serial entries (live and ghost) they took with them, candidates a pin kept
 // Each entry use_of covers whose last use is `idle` or more before `now`, that no lookup found in the last ALIAS_IDLE frames (or ALIAS_IDLE_SUBS submissions) and no pin holds, and whose bytes another
-// covered entry of its pool wrote after that last use, goes, max of them at most: from every serial entry that names it or a view of it (each a note), then from the sharing table
+// covered entry of its pool with independent backing wrote after that last use, goes, max of them at most: from every serial entry that names it or a view of it (each a note), then from the sharing table
 // (retired). use_of is asked of every entry. *serials (malloc'ed, the caller frees it; NULL when none) lists the serials whose entries went, *nserials of them. Caller holds g_smu
 own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use_of, uint32_t max, uint64_t **serials, uint32_t *nserials);
 // Caller holds g_smu

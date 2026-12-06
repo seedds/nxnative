@@ -611,9 +611,13 @@ own_dead_stats own_alias_dead_locked(uint32_t now, uint32_t idle, own_use_fn use
         for (int64_t c = lo >> ALIAS_CELL; c <= (hi - 1) >> ALIAS_CELL && !over; c++) {   // the entries whose bytes reach into its cells (alias_index)
             uint64_t ck[2] = {k->pool, (uint64_t)c}; const alias_cell *v = nvn_hm_get(&g_alias_cells, ck);
             for (uint32_t j = 0; v && j < v->n && !over; j++) {
-                if (!memcmp(&v->e[j].k, k, sizeof *k) || v->e[j].k.off >= hi || v->e[j].end <= lo) continue;
+                int64_t start = v->e[j].k.off;
+                // Each entry is indexed in every cell it reaches. Check a pair once, in its first shared cell.
+                if ((MAX(lo, start) >> ALIAS_CELL) != c || start >= hi || v->e[j].end <= lo) continue;
                 void *x = nvn_hm_get(&g_alias, &v->e[j].k); own_use xu;
-                over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use;
+                // The writer already owns the same allocation. Releasing this descriptor would leave its backing resident.
+                over = x && x != val && use_of((__bridge id)x, &xu) && xu.wr > u.use &&
+                       (!u.shared_storage || u.shared_storage != xu.shared_storage);
             }
         }
         if (!over) continue;

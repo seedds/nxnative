@@ -772,7 +772,7 @@ static id<MTLTexture> rh_texture(const tex_t *t, MTLTextureDescriptor *d) { retu
 // one of its texture IDs (tex_fast_rid, tex_by_id; each render pass encodes its bindings again, so a texture read every frame is stamped every frame) and a read the shaders mark in
 // a pool (folded by the pass). A pool walk resolves every ID of the pool, read or not, so it stamps nothing. Writes: attach, image bindings, copy and clear destinations, DLSS output
 // (tu_wrote). The record goes at the pass after its texture left the sharing table; a texture made at a freed one's address resets it (tu_register). Under g_tu_lk, a leaf lock
-typedef struct { uint32_t use, wr, pass; } tu_rec;
+typedef struct { own_use stamp; uint32_t pass; } tu_rec;
 static os_unfair_lock g_tu_lk = OS_UNFAIR_LOCK_INIT; static nvn_hmap g_tu = {.klen = sizeof(uintptr_t)};
 static uint32_t g_tu_now = 1, g_tu_pass_no;   // deciseconds since the first submission, plus 1 (a stamp of 0 is none), set when a submission begins; the passes so far
 static int g_pool_walk;   // a pool walk is resolving its IDs (pool_gpu, under g_rmu): not uses
@@ -786,14 +786,16 @@ static tu_rec *tu_find(id o) {   // o's record, or its parent's for a view. Call
 static void tu_stamp(id o, int wrote) {
     if (!o || !g_tu.n) return;   // (n read unlocked: a record made meanwhile is stamped at its next use)
     uint32_t now = g_tu_now;
-    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) { r->use = now; if (wrote) r->wr = now; } os_unfair_lock_unlock(&g_tu_lk);
+    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = tu_find(o); if (r) { r->stamp.use = now; if (wrote) r->stamp.wr = now; } os_unfair_lock_unlock(&g_tu_lk);
 }
 static void tu_wrote(id o) { tu_stamp(o, 1); }
 static void tu_register(id<MTLTexture> t, uint64_t serial) {
     uintptr_t k = (uintptr_t)(__bridge void *)t;
+    // The texture retains this owner for its lifetime. Only compare its identity while the sharing table holds the texture.
+    const void *storage = (__bridge const void *)fam_owner(t, NULL);
     os_unfair_lock_lock(&g_tu_lk);
     tu_rec *r = nvn_hm_get(&g_tu, &k); if (!r) { r = malloc(sizeof *r); if (!r) MDIE("the render target use records"); nvn_hm_put(&g_tu, &k, r); }
-    *r = (tu_rec){g_tu_now, 0, g_tu_pass_no};
+    *r = (tu_rec){.stamp = {.use = g_tu_now, .shared_storage = storage}, .pass = g_tu_pass_no};
     if (g_tu_gone.n && nvn_hm_del(&g_tu_gone, &serial)) g_tu_remade++;
     os_unfair_lock_unlock(&g_tu_lk);
 }
@@ -18516,7 +18518,7 @@ static uint32_t g_tu_last;   // g_tu_now at the last pass
 static uint64_t g_tu_n, g_tu_bytes, g_tu_serials, g_tu_pinned, g_tu_ns, g_tu_passes;
 static int tu_use_of(id o, own_use *u) {   // own_use_fn; the pass's mark keeps the record (the sweep below)
     uintptr_t k = (uintptr_t)(__bridge void *)o;
-    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = nvn_hm_get(&g_tu, &k); if (r) { r->pass = g_tu_pass_no; u->use = r->use; u->wr = r->wr; } os_unfair_lock_unlock(&g_tu_lk);
+    os_unfair_lock_lock(&g_tu_lk); tu_rec *r = nvn_hm_get(&g_tu, &k); if (r) { r->pass = g_tu_pass_no; *u = r->stamp; } os_unfair_lock_unlock(&g_tu_lk);
     return r != NULL;
 }
 static void tu_pass(void) { @autoreleasepool {
@@ -18530,7 +18532,7 @@ static void tu_pass(void) { @autoreleasepool {
         os_unfair_lock_lock(&g_tu_lk);
         for (int i = 0; i < g_ntreg; i++) { const treg_t *r = &g_treg[i];
             if (!r->ok || !r->view || r->used < since) continue;
-            tu_rec *rec = tu_find((__bridge id)r->view); if (rec && rec->use < r->used) rec->use = r->used; }
+            tu_rec *rec = tu_find((__bridge id)r->view); if (rec && rec->stamp.use < r->used) rec->stamp.use = r->used; }
         os_unfair_lock_unlock(&g_tu_lk);
     }
     os_unfair_lock_unlock(&g_rmu);

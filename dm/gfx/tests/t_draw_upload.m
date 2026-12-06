@@ -144,7 +144,7 @@ int main(void) { @autoreleasepool {
     assert(g_stat_pass - before == 1);
     assert(pixels[0] == 64 && pixels[1] == 128 && pixels[2] == 191);
     assert(pixels[8] == 255 && pixels[9] == 64 && pixels[10] == 0);
-    assert(!memcmp((void *)ubo, c2, sizeof c2));
+    assert(!memcmp((const void *)ubo, (const void *)st2, sizeof c2));
     // GPU-written source (via earlier copy) must NOT defer as CPU-clean: pass splits.
     uint64_t gpu_src = base + 27648;
     used = 0; before = g_stat_pass;

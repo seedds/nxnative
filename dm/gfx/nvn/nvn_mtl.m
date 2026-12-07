@@ -2553,7 +2553,60 @@ static inline void m4_end(id e) {
 // DM_NVN_BARRIER=ab... alternates game and full with the DM_AB phases (measurement)
 static int sw_mode(const char *name, int dflt); static inline int sw_on(int m);
 static int barrier_game(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_BARRIER"); v = e && !strncmp(e, "ab", 2) ? sw_mode("DM_NVN_BARRIER", 0) : e ? !strcmp(e, "game") : DM_GAME_DRAW_BARRIERS_GAME; if (v == 1) MLOG("DM_NVN_BARRIER=game: draw passes are ordered by the game's own barriers (fragment work still has barriers between passes; vertex work may overlap the previous pass's fragments)"); } return sw_on(v); }
-void mtl_barrier_stats(uint64_t *skip, uint64_t *full) { *skip = g_bar_skip; *full = g_bar_full; }
+// The alias flush where it is needed (T-225). While aliases exist (resource_vis), a draw pass that skips the full barrier begins with the alias flush, a consumer barrier before its
+// fragment stage with ResourceAlias. On Apple GPUs that option makes the barrier wait like a full one, whatever stages it names: no vertex work of the pass runs beside the previous
+// pass's fragments (bench and traced Ocarina of Time frames, Kokiri: 0.02 ms of vertex beside fragment a frame with it, 0.57 without). So a relaxed pass flushes only when it, or a
+// draw in it, may touch memory that another resource wrote since the last flush. The set: a heap the host placed textures in (image families, recycled heaps, storage pairs; keyed
+// by the MTLHeap, so a heap's next tenant counts as another texture) is dirty once a draw pass has an attachment on it that it may store, with the texture that did; an attachment
+// that is buffer-backed (bytes of a pool buffer, chunked pools overlapping) or sparse, and a draw whose program has a writable storage image, storage buffer or global-memory
+// binding, make everything dirty. A pass flushes at its entry when an attachment lies on a dirty heap through another texture (read or overwrite) or everything is dirty; a draw
+// flushes before itself when a fragment slot texture does, or when its fragment shader reads textures the host cannot name here (handles, arrays, pools) while anything is dirty.
+// A flush, and any full barrier (every compute, copy and upload encoder ends the relaxed run, so the next pass takes one), empties the set. Writers outside draw passes are covered
+// by that full barrier, which carries resource_vis. DM_NVN_ALIAS_SCOPE=0 flushes at every relaxed pass as before (ab: alternated with the DM_AB phases)
+static struct { void *owner, *tex; } g_ad[32]; static int g_ad_n, g_ad_all = 1;
+static uint64_t g_ad_need, g_ad_free, g_ad_wr, g_ad_imgw, g_ad_over, g_ad_skipped, g_ad_sbufw, g_ad_gmemw, g_ad_bufatt, g_ad_mid, g_ad_mid_bl;   // relaxed passes that need / do not need the flush; passes that dirtied a heap; draws writing a storage image; set overflows; barriers left out; draws writing a storage buffer / global memory; stores to buffer-backed or sparse attachments; mid-pass flushes by a slot texture / by what the host cannot name
+static int g_ad_relaxed, g_ad_flushed; static MTL4RenderPassDescriptor *g_ad_pd;   // the open draw pass: begun relaxed; its alias flush is encoded; its descriptor (its stores are noted again after a mid-pass flush)
+static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed);
+static inline void *ad_owner(id<MTLTexture> t0, void **base) {   // the heap a texture (or the texture a view is of) was placed in, and that texture
+    id<MTLTexture> t = t0;
+    while (t.parentTexture) t = t.parentTexture;
+    if (!t) return NULL;
+    id<MTLHeap> h = t.heap; if (!h) return NULL;
+    *base = (__bridge void *)t; return (__bridge void *)h;
+}
+static inline void ad_clear(void) { g_ad_n = 0; g_ad_all = 0; }
+static int ad_pass(MTL4RenderPassDescriptor *d) {   // 1: this pass needs the alias flush at its entry. Its own writes are noted by ad_note, after the caller's flush decision
+    int need = g_ad_all;
+    for (int k = 0; k < 18 && !need && g_ad_n; k++) {
+        id<MTLTexture> t = k < 8 ? d.colorAttachments[k].texture : k < 16 ? d.colorAttachments[k - 8].resolveTexture : k == 16 ? d.depthAttachment.texture : d.stencilAttachment.texture;
+        void *base = NULL, *o = ad_owner(t, &base); if (!o) continue;
+        for (int i = 0; i < g_ad_n; i++) if (g_ad[i].owner == o && g_ad[i].tex != base) need = 1; }
+    return need;
+}
+static void ad_note(MTL4RenderPassDescriptor *d) {
+    int wrote = 0;
+    for (int k = 0; k < 18; k++) { id<MTLTexture> t; MTLStoreAction sa;
+        if (k < 8) { t = d.colorAttachments[k].texture; sa = d.colorAttachments[k].storeAction; } else if (k < 16) { t = d.colorAttachments[k - 8].resolveTexture; sa = MTLStoreActionStore; }
+        else if (k == 16) { t = d.depthAttachment.texture; sa = d.depthAttachment.storeAction; } else { t = d.stencilAttachment.texture; sa = d.stencilAttachment.storeAction; }
+        if (!t || sa == MTLStoreActionDontCare) continue;
+        { int bb = t.isSparse; id<MTLTexture> u = t; while (u && !bb) { bb = u.buffer != nil || u.isSparse; u = u.parentTexture; }
+          if (bb) { g_ad_all = 1; g_ad_bufatt++; wrote = 1; continue; } }
+        void *base = NULL, *o = ad_owner(t, &base); if (!o) continue;
+        int i = 0; for (; i < g_ad_n; i++) if (g_ad[i].owner == o) break;
+        if (i < g_ad_n) { if (g_ad[i].tex != base) g_ad[i].tex = NULL; }   // two textures of one heap written since the last flush: any access to it needs the flush
+        else if (g_ad_n < 32) { g_ad[g_ad_n].owner = o; g_ad[g_ad_n].tex = base; g_ad_n++; }
+        else { g_ad_all = 1; g_ad_over++; }
+        wrote = 1; }
+    g_ad_wr += wrote;
+}
+static int alias_scope(void) { static int v = -1; if (v < 0) { v = sw_mode("DM_NVN_ALIAS_SCOPE", 1); if (v != 1) MLOG("DM_NVN_ALIAS_SCOPE=%s: the alias flush %s", getenv("DM_NVN_ALIAS_SCOPE"), v ? "alternates with the DM_AB phases" : "begins every relaxed draw pass"); } return v; }
+void mtl_barrier_stats(uint64_t *skip, uint64_t *full) { *skip = g_bar_skip; *full = g_bar_full;
+    static uint64_t pn, pf, pw, pi, po, ps, psb, pgm, pba, pmi, pmb;
+    if (g_ad_need != pn || g_ad_free != pf || g_ad_mid != pmi || g_ad_mid_bl != pmb)
+        MLOG("[alias] relaxed draw passes since the last line: %llu flush at entry, %llu do not (%llu flushes left out); mid-pass flushes %llu by a slot texture, %llu by what the host cannot name; writers: passes storing to a heap or aliased attachment %llu (buffer-backed or sparse %llu), draws writing a storage image %llu, a storage buffer %llu, global memory %llu; set overflows %llu",
+             (unsigned long long)(g_ad_need - pn), (unsigned long long)(g_ad_free - pf), (unsigned long long)(g_ad_skipped - ps), (unsigned long long)(g_ad_mid - pmi), (unsigned long long)(g_ad_mid_bl - pmb), (unsigned long long)(g_ad_wr - pw), (unsigned long long)(g_ad_bufatt - pba),
+             (unsigned long long)(g_ad_imgw - pi), (unsigned long long)(g_ad_sbufw - psb), (unsigned long long)(g_ad_gmemw - pgm), (unsigned long long)(g_ad_over - po));
+    pn = g_ad_need; pf = g_ad_free; pw = g_ad_wr; pi = g_ad_imgw; po = g_ad_over; ps = g_ad_skipped; psb = g_ad_sbufw; pgm = g_ad_gmemw; pba = g_ad_bufatt; pmi = g_ad_mid; pmb = g_ad_mid_bl; }
 uint64_t mtl_cut_count(void);
 // DM_NVN_GPUPROF=first frame[-last frame] (diagnostic): GPU time of every encoder of the main command buffers in those frames. A relaxed timestamp is written into a counter heap when an
 // encoder begins (before its first draw or dispatch) and when it ends (after its fragment stage); nothing is serialized beyond the barriers the replay already sets, so the frame runs
@@ -2641,9 +2694,15 @@ static void fbd_pass_begin(MTL4RenderPassDescriptor *d, int main_pass);
 static void tf_pass_end(void); static id<MTL4RenderCommandEncoder> g_tf_enc;   // the open transform feedback capture pass (nvn_feedback.inc): ended before any other encoder begins
 static inline id<MTL4RenderCommandEncoder> enc_r_begin_pass(MTL4RenderPassDescriptor *d) { if (g_tf_enc) tf_pass_end(); g_cm_enc++; cm_enc_mark(2); fbd_pass_begin(d, 1);   // the draw passes (rp_begin_ex); see barrier_game
     id<MTL4RenderCommandEncoder> e = [g_cb renderCommandEncoderWithDescriptor:d]; cm_enc_mark(0);
-    if (g_last_end_relaxed && !(g_game_barrier & GAME_BARRIER_FULL) && barrier_game()) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
-        MTL4VisibilityOptions vis = resource_vis(); if (vis & MTL4VisibilityOptionResourceAlias) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:vis]; }
-    else { [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; g_bar_full++; }
+    int bg = barrier_game();
+    if (g_last_end_relaxed && !(g_game_barrier & GAME_BARRIER_FULL) && bg) { g_bar_skip++;   // ordered by the relaxed end barrier; the alias flush, when aliases exist, is a consumer barrier before this pass's fragments (see m4_end)
+        MTL4VisibilityOptions vis = resource_vis(); int need = ad_pass(d), sc = alias_scope(), on = sc && sw_on(sc);   // see ad_pass
+        ad_dump(d, need, 1);
+        if (need || !on) { g_ad_need += need; g_ad_free += !need; ad_clear(); } else g_ad_free++;
+        g_ad_relaxed = 1; g_ad_flushed = need || !on || !(vis & MTL4VisibilityOptionResourceAlias);
+        if (vis & MTL4VisibilityOptionResourceAlias) { if (need || !on) [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:vis]; else g_ad_skipped++; } }
+    else { if (bg) ad_dump(d, 0, 0); [e barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageAll visibilityOptions:resource_vis()]; g_bar_full++; ad_clear(); g_ad_relaxed = 0; g_ad_flushed = 1; }
+    if (bg) { ad_note(d); g_ad_pd = d; } else g_ad_pd = nil;
     g_game_barrier = 0;
     [e setArgumentTable:g_vt atStages:MTLRenderStageVertex]; [e setArgumentTable:g_ft atStages:MTLRenderStageFragment]; gp_begin(e, 'R', d); return e;
 }
@@ -9078,7 +9137,7 @@ static void rp_end_at(const char *fn, int line) { if (g_enc) { AP_B; geo_mesh_fl
     if (enc_label_on()) { static uint64_t lf = ~0ull, base; uint64_t f = atomic_load(&g_cur_frame); if (f != lf) { lf = f; base = g_stat_pass - 1; }   // Intra-frame serial: the same pass has the same name every frame, so the table can aggregate by name
         [(id)g_enc setLabel:[NSString stringWithFormat:@"p%02llu %dx%d %s d%d", (unsigned long long)(g_stat_pass - base), g_el_w, g_el_h, g_el_key[0] ? g_el_key : "-", g_el_draws]]; }
     sd_finish(); enc_r_end_pass(g_enc); g_gp_bw_l0 = g_bw_load; g_gp_bw_s0 = g_bw_store;   // the profile's per-pass ledger counts from the previous pass end, profiled or not
-    g_enc = nil; g_pass_mesh_table = 0; g_enc_geo_nocolor = 0; g_rt_merged = 0; g_rt_sub = 0; g_rt_sub_ever = 0; g_sm_pass = 0; g_fsp_pass = 0;
+    g_enc = nil; g_ad_pd = nil; g_ad_relaxed = 0; g_pass_mesh_table = 0; g_enc_geo_nocolor = 0; g_rt_merged = 0; g_rt_sub = 0; g_rt_sub_ever = 0; g_sm_pass = 0; g_fsp_pass = 0;
     g_draw_copy_ib = 0;
     if (g_ndraw_copy) draw_copy_flush();
     ts_after(); ms_after(); if (__builtin_expect(g_ks_pass_natt, 0)) ks_pass_clear();
@@ -25519,6 +25578,59 @@ static __attribute__((noinline, cold)) void draw_passdump_cold(__unsafe_unretain
 }
 static void draw_body(const p_draw *dw, const p_draw_idx *di);
 static void draw(const p_draw *dw, const p_draw_idx *di) { cp_stamp start = cp_begin(); if (dw && dw->prim == DM_PRIM_MESH_TASKS) mesh_tasks_draw(dw); else draw_(dw, di); cp_end(5, start); }
+// The pass dump's line for every attachment of a draw pass and the alias decision (see g_ad), for matching against a frame map
+static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed) {
+    if (!passdump()) return;
+    PD("A %llu alias: pass %s, flush by the rule %d, heaps dirty %d%s", (unsigned long long)g_stat_pass, relaxed ? "relaxed" : "full barrier", need, g_ad_n, g_ad_all ? " (all)" : "");
+    for (int k = 0; k < 10; k++) { id<MTLTexture> t = k < 8 ? d.colorAttachments[k].texture : k == 8 ? d.depthAttachment.texture : d.stencilAttachment.texture; if (!t) continue;
+        void *base = NULL, *o = ad_owner(t, &base); int bb = t.isSparse ? 2 : 0; id<MTLTexture> u = t; while (u && !bb) { bb = u.buffer != nil; u = u.parentTexture; }
+        int hit = 0, same = 0; for (int i = 0; o && i < g_ad_n; i++) if (g_ad[i].owner == o) { hit = 1; same = g_ad[i].tex == base; }
+        MTLStoreAction sa = k < 8 ? d.colorAttachments[k].storeAction : k == 8 ? d.depthAttachment.storeAction : d.stencilAttachment.storeAction;
+        MTLLoadAction la = k < 8 ? d.colorAttachments[k].loadAction : k == 8 ? d.depthAttachment.loadAction : d.stencilAttachment.loadAction;
+        PD("A %llu alias: %s%d %lux%lu fmt %lu load %lu store %lu: %s%s heap=%p%s", (unsigned long long)g_stat_pass, k < 8 ? "c" : k == 8 ? "d" : "s", k < 8 ? k : 0, (unsigned long)t.width, (unsigned long)t.height,
+           (unsigned long)t.pixelFormat, (unsigned long)la, (unsigned long)sa, o ? "in a heap" : bb == 2 ? "sparse" : bb ? "buffer-backed" : "own storage", t.parentTexture ? " (a view)" : "", o,
+           !hit ? "" : same ? ", heap dirty by this texture" : ", HEAP DIRTY BY ANOTHER TEXTURE"); }
+}
+static inline void ad_sh_scan(NvShader *sh, int is_fs, uint8_t *lw, uint8_t *lbl) {
+    if (!sh) return;
+    for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; int k = b->kind;
+        if (b->rw) {
+            if (k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGP) *lw |= 1;
+            else if ((k == NVN_RB_SBUFP && !(b->reg < 32 && (sh->sb_ro >> b->reg & 1))) || k == NVN_RB_SBUFU || k == NVN_RB_SBUFQ) *lw |= 2;
+            else if (k == NVN_RB_GMEM) *lw |= 4;
+        }
+        if (is_fs && (k == NVN_RB_TEXU || k == NVN_RB_TEXD || k == NVN_RB_TEXA || k == NVN_RB_TEXP || k == NVN_RB_TEXH || k == NVN_RB_IMG || k == NVN_RB_IMGU || k == NVN_RB_IMGP || k == NVN_RB_TBUF || k == NVN_RB_TBUFU || k == NVN_RB_GMEM)) *lbl = 1;
+    }
+}
+// Before each draw of a draw pass (after encode_args and any pass-reopen recovery): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, the fragment textures it reads
+static void ad_draw(NvProg *pr) {
+    if (!pr || !barrier_game()) return;
+    NvShader *ts = g_mtk.on ? g_mtk.ts : nil, *ms = g_mtk.on ? g_mtk.ms : nil, *lean = g_geo_mesh.on ? g_geo_mesh.lean : nil;
+    static NvProg *lp; static NvShader *lts, *lms, *llean; static uint8_t lw, lbl;   // lw: writes a storage image 1, a storage buffer 2, global memory 4; lbl: its fragment shader reads textures the host cannot name here
+    if (pr != lp || ts != lts || ms != lms || lean != llean) { lp = pr; lts = ts; lms = ms; llean = lean; lw = lbl = 0;
+        for (int st = 0; st < 6; st++) ad_sh_scan(pr->sh[st], st == 1, &lw, &lbl);
+        ad_sh_scan(ts, 0, &lw, &lbl); ad_sh_scan(ms, 0, &lw, &lbl); ad_sh_scan(lean, 0, &lw, &lbl); }
+    if (lw) { g_ad_all = 1; if (lw & 1) g_ad_imgw++; if (lw & 2) g_ad_sbufw++; if (lw & 4) g_ad_gmemw++; }   // a storage writer flushes before itself (its writes may land on aliased memory read or written earlier)
+    if (g_enc && g_ad_relaxed && !g_ad_flushed && (g_ad_n || g_ad_all)) {
+        static uint64_t seen_pass; static uint32_t seen[256]; static int nseen;   // slot textures already looked at in this pass
+        if (seen_pass != g_stat_pass) { seen_pass = g_stat_pass; nseen = 0; }
+        int flush = 0, why = 0; NvShader *fs = !S.rast_discard ? pr->sh[1] : nil;
+        if (g_ad_all || (!S.rast_discard && lbl)) { flush = 1; why = 2; }   // a writer kind without a heap, or reads the host cannot name: nothing finer is known
+        else if (fs) for (int i = 0; i < fs->rf.nb && !flush; i++) { const nvn_rbind *b = &fs->rf.b[i]; if (b->kind != NVN_RB_TEX || b->reg >= NTEX) continue;
+            int tid = bound_tex_id(bound_tex(1, b->reg)); if (tid < 0) continue;
+            int q = 0; for (; q < nseen; q++) if (seen[q] == (uint32_t)tid) break;
+            if (q < nseen) continue;
+            if (nseen < 256) seen[nseen++] = (uint32_t)tid; else { flush = 1; why = 2; break; }
+            os_unfair_lock_lock(&g_rmu); void *tv = (tid < g_ntreg && g_treg[tid].ok) ? g_treg[tid].view : NULL; id<MTLTexture> t = (__bridge id<MTLTexture>)tv; os_unfair_lock_unlock(&g_rmu);
+            void *base = NULL, *o = ad_owner(t, &base); if (!o) continue;
+            for (int j = 0; j < g_ad_n; j++) if (g_ad[j].owner == o && g_ad[j].tex != base) { flush = 1; why = 1; } }
+        if (flush) {
+            if (why == 1) g_ad_mid++; else g_ad_mid_bl++;
+            PD("A %llu alias: mid-pass flush before a draw (%s), fs=%.16s", (unsigned long long)g_stat_pass, why == 1 ? "a slot texture on a heap another texture wrote" : "a texture or write the host cannot name", fs ? fs->key : "-");
+            [g_enc barrierAfterQueueStages:MTLStageAll beforeStages:MTLStageFragment visibilityOptions:resource_vis()];
+            g_ad_flushed = 1; ad_clear(); if (g_ad_pd) ad_note(g_ad_pd); } }   // the pass's own stores are still to come
+    if (lw) g_ad_all = 1;   // and its own writes stay in the set past that flush (ad_clear emptied it)
+}
 static void draw_(const p_draw *dw, const p_draw_idx *di) {
     draw_body(dw, di);
     if (__builtin_expect(g_ks_armed, 0)) ks_finish();
@@ -26007,6 +26119,7 @@ static void draw_body(const p_draw *dw, const p_draw_idx *di) {
         PD("M %llu binding the draw's arguments ended the render pass (texture upgrade); encoded again", g_stat_pass);
         again = 1; draw(dw, di); again = 0; return;
     }
+    ad_draw(pr);   // alias writers of this draw, and its alias flush when it reads what the pass's entry did not cover (see g_ad)
     if (__builtin_expect(ks_w, 0)) ks_check_match(pr, dw, di);
     // The fragment state the translated pixel shader reads beside its bindings (also for a shader without any): the alpha test, the blend words under the draw's map, the logic
     // operation. Bound here, on the encoder the draw goes to, rather than in encode_args, which only binds the shader's own resources and does not know the draw's map

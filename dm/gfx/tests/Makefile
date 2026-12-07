@@ -1347,6 +1347,14 @@ check_t_ixc_mesh: t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=0 ./t_ixc_mesh
 	MTL_DEBUG_LAYER=1 DM_NVN_ENC_THREAD=1 ./t_ixc_mesh
 
+# Relaxed draw-pass alias-scope tracking (ad_pass, ad_note, ad_draw in nvn_mtl.m)
+t_alias_scope: $(OBJ_DIR)/t/t_alias_scope.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_alias_scope
+check_t_alias_scope: t_alias_scope
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=game ./t_alias_scope
+	MTL_DEBUG_LAYER=1 DM_NVN_BARRIER=full ./t_alias_scope
+
 # Submit-time and encode-time uniform snapshots (DM_NVN_UB_SNAP, issue #678)
 t_ub_snap: $(OBJ_DIR)/t/t_ub_snap.m.o $(MTL_T_NOHLE_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

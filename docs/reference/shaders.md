@@ -223,6 +223,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Found on:** METAL GEAR SOLID 4: Guns of the Patriots (`0100D0B01C4F4002`, update `393216`, originally reported in [PR #2665](https://github.com/seedds/nxnative/pull/2665)): 101,510 control records in the two VPAK archives decode to 983 unique shaders (plus 15 in `main`, 998 total).
 - **Check:** `dm/tools/tests/test_split_vpak.py` covers `scan_file`, `scan_blob`, unaligned vertex/pixel records, truncated records, unknown archive versions, and unaligned embedded records in `main` via `raw_shaders`.
 
+### Loose `.nvn` program files
+
+- **Symptom:** the shader split finds no shaders (`[RED] the shader split found no shaders in main or the RomFS`) though the RomFS holds `*_vs.nvn` and `*_fs.nvn` files a few KB each.
+- **Cause:** a `.nvn` file here is one compiled NVN program behind a 16-byte header `{control length, control offset, code length, code offset}`: the control section at its offset, the code area at its own. No magic marks the file, so the generic prefilter dropped it before `scan_blob` ever saw the control section inside.
+- **Fix:** `nvn_loose_spans` validates the 16-byte header's non-overlapping in-file spans and checks the control and code magics (`CTL_MAGIC`, `GFX_MAGIC` / `CS_MAGIC`) before slicing; `scan_file_in` lets matching files past its prefilter and `scan_blob` dispatches to `nvn_loose` (covering both loose files and archive members), where the stage comes from the header/SPH and `check` verifies the control's own code length. The files are single-stage programs; `'#NVN@'` keys pair through the pixel-input cover like the other single-stage sources.
+- **Found on:** Vengeance Hunters (`01008EF020C98000`, no profile; reported in [PR #2669](https://github.com/seedds/nxnative/pull/2669)): eight RomFS `.nvn` files, one vertex and seven pixel shaders (the game's textured, coloured and CRT-filter programs), every program the game asked for up to its title among them.
+- **Check:** `dm/tools/tests/test_split_nvn.py` covers vertex, pixel and compute stages, non-minimal offsets, code-before-control layout, archive members via `scan_blob`, single-stage cover pairing, and rejection cases (missing control or code magic, overlapping spans, out-of-bounds offsets, control code-length mismatch, and short files).
+
 ### Diablo III's console packages
 
 - **Symptom:** the split finds no shaders (`[RED] the shader split found no shaders in main or the RomFS`), the RomFS holds only `.cpk` files, and `cpk.py` refuses them (`not a CPK`); the run prints `[RED] shader … is not in the shader map` for every program.

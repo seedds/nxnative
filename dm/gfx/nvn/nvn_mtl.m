@@ -28593,6 +28593,95 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned 
     }
     return 1;
 }
+// Multi-slice full-level clear_tex coalescing (DM_NVN_CLEAR_FOLD=0|1|check|ab, default 0):
+// Tier 1a: !is3d (2DArray / Cube / CubeArray / 2DMultisampleArray) -> 1 layered render pass (renderTargetArrayLength = nz).
+// Tier 1b: all-zero colour clear (including 3D) -> 1 blit() encoder copying from zero_buf across all nz slices/depth planes.
+// Tier 1c: non-zero 3D colour clear -> 1-dispatch compute clear (texture3d<uint/int/float, access::write>).
+static int g_cf_check = -1;
+static int clear_fold_mode(void) {
+    static int m = -1;
+    if (m < 0) {
+        const char *e = getenv("DM_NVN_CLEAR_FOLD");
+        if (e && !strcmp(e, "check")) {
+            g_cf_check = 1; m = 0;
+            MLOG("DM_NVN_CLEAR_FOLD=check: logging multi-slice clear_tex breakdown (keeping per-slice clears)");
+        } else {
+            g_cf_check = 0; m = sw_mode("DM_NVN_CLEAR_FOLD", 0);
+            if (m == 1) MLOG("DM_NVN_CLEAR_FOLD=1: coalescing multi-slice full-level clear_tex into a single encoder");
+        }
+    }
+    return m;
+}
+static inline int clear_fold_on(void) { int m = clear_fold_mode(); return m ? sw_on(m) : 0; }
+static uint64_t g_cf_calls, g_cf_multi, g_cf_slices, g_cf_1a, g_cf_1b, g_cf_1c, g_cf_fb, g_cf_batch, g_cf_log_f;
+static int g_cf_detail_logged;
+static void clear_fold_log_periodic(void) {
+    if (!g_cf_check) return;
+    uint64_t f = atomic_load_explicit(&g_cur_frame, memory_order_relaxed);
+    if (f >= g_cf_log_f + 300) {
+        g_cf_log_f = f;
+        MLOG("[clear_fold] f=%llu calls=%llu multi=%llu slices=%llu (1a=%llu 1b=%llu 1c=%llu fb=%llu) batch=%llu",
+             (unsigned long long)f, (unsigned long long)g_cf_calls, (unsigned long long)g_cf_multi, (unsigned long long)g_cf_slices,
+             (unsigned long long)g_cf_1a, (unsigned long long)g_cf_1b, (unsigned long long)g_cf_1c, (unsigned long long)g_cf_fb,
+             (unsigned long long)g_cf_batch);
+    }
+}
+static int clear_tex_3d_compute(id<MTLTexture> t, unsigned lv, NSUInteger w, NSUInteger h, int z0, int nz, const p_clear_tex *c) {
+    static const char k_cf3d_msl[] =
+        "#include <metal_stdlib>\nusing namespace metal;\n"
+        "struct cf3d_p { uint4 v; uint w, h, z0, nz; };\n"
+        "kernel void cf3d_u(texture3d<uint, access::write> t [[texture(0)]], constant cf3d_p &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+        "    if (g.x < p.w && g.y < p.h && g.z < p.nz) t.write(p.v, uint3(g.x, g.y, p.z0 + g.z));\n"
+        "}\n"
+        "kernel void cf3d_i(texture3d<int, access::write> t [[texture(0)]], constant cf3d_p &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+        "    if (g.x < p.w && g.y < p.h && g.z < p.nz) t.write(as_type<int4>(p.v), uint3(g.x, g.y, p.z0 + g.z));\n"
+        "}\n"
+        "kernel void cf3d_f(texture3d<float, access::write> t [[texture(0)]], constant cf3d_p &p [[buffer(0)]], uint3 g [[thread_position_in_grid]]) {\n"
+        "    if (g.x < p.w && g.y < p.h && g.z < p.nz) t.write(as_type<float4>(p.v), uint3(g.x, g.y, p.z0 + g.z));\n"
+        "}\n";
+    int dpf = mtl_pf_dpf(t.pixelFormat);
+    int kind = -1;
+    if (dpf == NVN_DPF_UINT && c->is_uint) kind = 0;
+    else if (dpf == NVN_DPF_SINT && c->is_uint) kind = 1;
+    else if (dpf == NVN_DPF_FLOAT && !c->is_uint) kind = 2;
+    else return 0;
+    static id<MTLComputePipelineState> ps[3]; static id<MTL4ArgumentTable> at; static int failed;
+    if (failed) return 0;
+    if (!at) {
+        NSError *e = nil; id<MTLLibrary> lib = dev_lib(@(k_cf3d_msl), &e);
+        static const char *const names[3] = {"cf3d_u", "cf3d_i", "cf3d_f"};
+        for (int i = 0; i < 3 && lib; i++) {
+            id<MTLFunction> f = [lib newFunctionWithName:@(names[i])];
+            ps[i] = f ? dev_cps(f, &e) : nil;
+        }
+        MTL4ArgumentTableDescriptor *ad = [MTL4ArgumentTableDescriptor new];
+        ad.maxTextureBindCount = 1; ad.maxBufferBindCount = 1;
+        at = (ps[0] && ps[1] && ps[2]) ? rec_table([g_dev newArgumentTableWithDescriptor:ad error:&e]) : nil;
+        if (!at) { failed = 1; MLOG("[RED] DM_NVN_CLEAR_FOLD: cannot create 3D clear compute pipeline: %s", e.localizedDescription.UTF8String); return 0; }
+    }
+    id<MTLTexture> v = t;
+    if (lv) {
+        v = [t newTextureViewWithPixelFormat:t.pixelFormat textureType:MTLTextureType3D levels:NSMakeRange(lv, 1) slices:NSMakeRange(0, 1)];
+        if (!v) return 0;
+    }
+    typedef struct { uint32_t v[4]; uint32_t w, h, z0, nz; } cf3d_p;
+    id<MTLBuffer> pb; size_t po = arena_alloc(sizeof(cf3d_p), &pb);
+    cf3d_p *pp = (cf3d_p *)((uint8_t *)pb.contents + po);
+    if (c->is_uint) memcpy(pp->v, c->c.u, sizeof pp->v); else memcpy(pp->v, c->c.f, sizeof pp->v);
+    pp->w = (uint32_t)w; pp->h = (uint32_t)h; pp->z0 = (uint32_t)z0; pp->nz = (uint32_t)nz;
+    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+    id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
+    [ce setArgumentTable:at];
+    [at setTexture:v.gpuResourceID atIndex:0];
+    at_addr(at, pb.gpuAddress + po, 0, "clear_tex_3d table slot", 0);
+    enc_c_pso(ce, ps[kind]);
+    enc_c_dispatch(ce, MTLSizeMake((w + 7) / 8, (h + 7) / 8, ((NSUInteger)nz + 3) / 4), MTLSizeMake(8, 8, 4));
+    enc_c_end(ce);
+    args_dirty_all();
+    fbd_written(t);
+    if (v != t) defer_obj_unref(v);
+    return 1;
+}
 static void clear_tex(const p_clear_tex *c) {
     id<MTLTexture> t = tex_mtl_all(c->tex); sparse_gpu_wrote(c->tex); tu_wrote(t);
     tex_t pair; int paired = t && bcp_before(c->tex, t, &pair);   // a side of a compressed-alias pair: filled first, the cleared region goes into its other side after
@@ -28640,28 +28729,114 @@ static void clear_tex(const p_clear_tex *c) {
                  (unsigned long)w, (unsigned long)h, c->mask, !!(t.usage & MTLTextureUsageRenderTarget), c->tex->d.format, c->tex->d.flags);
         return;
     }
-    rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    for (int z = 0; z < nz; z++) {
-        MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
-        MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : stencil ? rp.stencilAttachment : rp.colorAttachments[0];
-        a.texture = t; a.level = lv; a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
-        if (is3d) a.depthPlane = c->r.zoffset + z; else a.slice = l0 + c->r.zoffset + z;
-        if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
-            if (stencil) { rp.stencilAttachment.texture = t; rp.stencilAttachment.level = lv; rp.stencilAttachment.slice = a.slice; rp.stencilAttachment.loadAction = MTLLoadActionClear;
-                           rp.stencilAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.clearStencil = c->c.u[1]; } }
-        else if (stencil) rp.stencilAttachment.clearStencil = c->c.u[0];
-        else rp.colorAttachments[0].clearColor = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3]) : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
-        enc_r_end(enc_r_begin(rp));
+    int cf_on = clear_fold_on();
+    g_cf_calls++;
+    int zc = !depth && !stencil && (c->is_uint
+        ? (!c->c.u[0] && !c->c.u[1] && !c->c.u[2] && !c->c.u[3])
+        : (c->c.f[0] == 0.f && c->c.f[1] == 0.f && c->c.f[2] == 0.f && c->c.f[3] == 0.f));
+    int folded = 0;
+    if (nz > 1) {
+        g_cf_multi++; g_cf_slices += (uint64_t)nz;
+        MTLTextureType tt = t.textureType;
+        NSUInteger total_slices = is3d ? MAX(t.depth >> lv, 1u) : t.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+        NSUInteger z_start = (is3d ? 0 : l0) + (NSUInteger)c->r.zoffset;
+        int can_1a = !is3d && (tt == MTLTextureType2DArray || tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DMultisampleArray)
+                     && z_start + (NSUInteger)nz <= total_slices;
+        size_t bpp = mtl_pf_bytes(pf);
+        int can_1b = !can_1a && zc && !depth && !stencil && t.sampleCount == 1 && !mtl_fmt_block(pf) && bpp > 0
+                     && (t == whole || mtl_pf_bytes(whole.pixelFormat) == bpp)
+                     && (is3d || tt == MTLTextureType2DArray || tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray)
+                     && z_start + (NSUInteger)nz <= total_slices;
+        int dpf = mtl_pf_dpf(pf);
+        int dpf_ok = (dpf == NVN_DPF_UINT && c->is_uint) || (dpf == NVN_DPF_SINT && c->is_uint) || (dpf == NVN_DPF_FLOAT && !c->is_uint);
+        int is_srgb = pf == MTLPixelFormatR8Unorm_sRGB || pf == MTLPixelFormatRG8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm_sRGB;
+        int can_1c = !can_1a && !can_1b && is3d && !depth && !stencil && t.sampleCount == 1 && !mtl_fmt_block(pf) && bpp > 0 && dpf_ok && !is_srgb
+                     && ((t.usage & MTLTextureUsageShaderWrite) || (t == whole && !t.isSparse && !t.buffer))
+                     && z_start + (NSUInteger)nz <= total_slices;
+        const char *tier = can_1a ? "1a" : can_1b ? "1b" : can_1c ? "1c" : "fb";
+        if (can_1a) g_cf_1a++; else if (can_1b) g_cf_1b++; else if (can_1c) g_cf_1c++; else g_cf_fb++;
+        if (g_cf_check && g_cf_detail_logged < 16) {
+            g_cf_detail_logged++;
+            MLOG("[clear_fold] #%d tier=%s is3d=%d tt=%lu nz=%d z0=%lu zc=%d d=%d s=%d pf=%lu %lux%lu lv=%u usage=%#lx",
+                 g_cf_detail_logged, tier, is3d, (unsigned long)tt, nz, (unsigned long)z_start, zc, depth, stencil,
+                 (unsigned long)pf, (unsigned long)w, (unsigned long)h, lv, (unsigned long)t.usage);
+        }
+        if (cf_on && can_1a) {
+            rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+            MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : stencil ? rp.stencilAttachment : rp.colorAttachments[0];
+            a.texture = t; a.level = lv; a.slice = z_start; a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
+            rp.renderTargetArrayLength = (NSUInteger)nz;
+            if (depth) {
+                rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
+                if (stencil) {
+                    rp.stencilAttachment.texture = t; rp.stencilAttachment.level = lv; rp.stencilAttachment.slice = z_start;
+                    rp.stencilAttachment.loadAction = MTLLoadActionClear; rp.stencilAttachment.storeAction = MTLStoreActionStore;
+                    rp.stencilAttachment.clearStencil = c->c.u[1];
+                }
+            } else if (stencil) rp.stencilAttachment.clearStencil = c->c.u[0];
+            else rp.colorAttachments[0].clearColor = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3]) : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
+            enc_r_end(enc_r_begin(rp));
+            folded = 1;
+        } else if (cf_on && can_1b) {
+            size_t row = (size_t)w * bpp;
+            id<MTLBuffer> zb = zero_buf(row);
+            if (zb) {
+                rp_end();
+                int aliased = whole.heap != nil || whole.buffer != nil || whole.isSparse;
+                if (aliased) g_blit_alias = 1;
+                id<MTL4ComputeCommandEncoder> be = blit();
+                if (aliased) g_blit_alias = 1;
+                NSUInteger rows = MIN(h, (NSUInteger)(zb.length / row));
+                if (is3d) {
+                    NSUInteger chunk_z = MAX((NSUInteger)1, MIN((NSUInteger)nz, (NSUInteger)(zb.length / (row * h))));
+                    for (NSUInteger d = 0; d < (NSUInteger)nz; d += chunk_z) {
+                        NSUInteger dz = MIN(chunk_z, (NSUInteger)nz - d);
+                        for (NSUInteger y = 0; y < h; y += rows) {
+                            NSUInteger ny = MIN(rows, h - y);
+                            enc_b_copy_buffer_texture(be, zb, 0, row, row * ny, MTLSizeMake(w, ny, dz), t, 0, lv, MTLOriginMake(0, y, z_start + d));
+                        }
+                    }
+                } else {
+                    for (NSUInteger s = 0; s < (NSUInteger)nz; s++) {
+                        for (NSUInteger y = 0; y < h; y += rows) {
+                            NSUInteger ny = MIN(rows, h - y);
+                            enc_b_copy_buffer_texture(be, zb, 0, row, row * ny, MTLSizeMake(w, ny, 1), t, z_start + s, lv, MTLOriginMake(0, y, 0));
+                        }
+                    }
+                }
+                folded = 1;
+            }
+        } else if (cf_on && can_1c) {
+            if (!(t.usage & MTLTextureUsageShaderWrite) && t == whole && !t.isSparse && !t.buffer) {
+                t = tex_upgrade(c->tex, t, MTLTextureUsageShaderWrite, t.pixelFormat);
+                whole = t.parentTexture ? t.parentTexture : t;
+            }
+            if (t.usage & MTLTextureUsageShaderWrite)
+                folded = clear_tex_3d_compute(t, lv, w, h, c->r.zoffset, nz, c);
+        }
+    }
+    clear_fold_log_periodic();
+    if (!folded) {
+        rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
+        for (int z = 0; z < nz; z++) {
+            MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
+            MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : stencil ? rp.stencilAttachment : rp.colorAttachments[0];
+            a.texture = t; a.level = lv; a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
+            if (is3d) a.depthPlane = c->r.zoffset + z; else a.slice = l0 + c->r.zoffset + z;
+            if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
+                if (stencil) { rp.stencilAttachment.texture = t; rp.stencilAttachment.level = lv; rp.stencilAttachment.slice = a.slice; rp.stencilAttachment.loadAction = MTLLoadActionClear;
+                               rp.stencilAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.clearStencil = c->c.u[1]; } }
+            else if (stencil) rp.stencilAttachment.clearStencil = c->c.u[0];
+            else rp.colorAttachments[0].clearColor = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3]) : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
+            enc_r_end(enc_r_begin(rp));
+        }
     }
     fam_mark_valid(whole);
     if (depth || stencil) return;
     gsb_store(c->tex, whole, lv, (is3d ? 0 : l0) + (unsigned)c->r.zoffset, (unsigned)nz, &c->r);
     if (paired) bcp_after_to(c->tex, &pair, lv, l0 + (unsigned)c->r.zoffset, &c->r);
-    if (lv == 0) {
-        int zc = c->is_uint ? (!c->c.u[0] && !c->c.u[1] && !c->c.u[2] && !c->c.u[3])
-                            : (c->c.f[0] == 0.f && c->c.f[1] == 0.f && c->c.f[2] == 0.f && c->c.f[3] == 0.f);
-        ua_note_write(c->tex, whole, 1, zc);
-    }
+    if (lv == 0) ua_note_write(c->tex, whole, 1, zc);
 }
 
 // Consecutive full clears of independent colour textures can use one render encoder. The load
@@ -28718,6 +28893,7 @@ static const uint8_t *clear_tex_batch(const uint8_t *p) {
         a.clearColor = c->is_uint ? MTLClearColorMake(c->c.u[0], c->c.u[1], c->c.u[2], c->c.u[3]) : MTLClearColorMake(c->c.f[0], c->c.f[1], c->c.f[2], c->c.f[3]);
     }
     enc_r_end(enc_r_begin(rp));
+    g_cf_batch++;
     for (int i = 0; i < n; i++) {
         const p_clear_tex *c = clears[i];
         id<MTLTexture> mt = textures[i];

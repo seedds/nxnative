@@ -801,9 +801,14 @@ def gather_quad(off):
 # Workaround for Apple's M1/M2 mesh compiler: some mesh programs calling this helper crash in MachineOperand::setReg. Keep the search inline in every final mesh library,
 # including one composed from vertex/geometry sources already rewritten noinline. Other stages retain one search; the compiler defect itself remains open.
 RAW_FIND = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(\w+ dmsh_raw_find\w*\()')
+RAW_SLOW_OFF = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\n(int dmsh_raw_load_slow_shl4\()')
 def raw_noinline(msl, stage='cs'):
     attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
-    return RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl) if 'dmsh_raw_find' in msl else msl
+    if 'dmsh_raw_find' in msl:
+        msl = RAW_FIND.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl)
+    if 'dmsh_raw_load_slow_shl4(' in msl:
+        msl = RAW_SLOW_OFF.sub(lambda m: '\nstatic ' + attr + '\n' + m.group(1), msl)
+    return msl
 
 # Workaround for Apple's M1/M2 (G13/G14) Metal backend (#3524): a two-entry raw global memory helper that reads and writes its 10 or 12 caller-owned cache words
 # directly through thread uint& parameters renders wrong addresses once inlined on G13/G14 (Ocarina of Time's flat distant trees ac2f3feb11427426 / f85bb2e8d78b864c
@@ -823,17 +828,264 @@ def raw_cache_by_value(msl):
         if 'dmsh_raw_find(' not in body: continue
         refs = re.findall(r'thread uint& (_\d+)', m.group(3))
         if len(refs) not in (10, 12): continue
+        live_refs = [r for r in refs if re.search(r'\b' + r + r'\b', body)] or refs
         head = m.group(0)
-        for r in refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
-        back = ' '.join(f'p{r} = {r};' for r in refs)
+        for r in live_refs: head = re.sub(r'thread uint& ' + r + r'\b', 'thread uint& p' + r, head)
+        back = ' '.join(f'p{r} = {r};' for r in live_refs)
         new_body = re.sub(r'(?m)^(\s+)return\b', rf'\1{back}\n\1return', body)
         if m.group(1) == 'void':
             tail_lines = [ln.strip() for ln in new_body.splitlines() if ln.strip()]
             if not tail_lines or not tail_lines[-1].startswith('return'):
                 new_body = new_body + f'    {back}\n'
-        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in refs) + new_body)
+        out.append(msl[pos:m.start()] + head + ''.join(f'    uint {r} = p{r};\n' for r in live_refs) + new_body)
         pos = end
     return ''.join(out) + msl[pos:]
+
+# Shrink 2-slot (10/12-reg) raw-VA TLB wrappers to 1-slot (5-reg: va_lo, va_hi, size, delta_lo, delta_hi).
+# Leaving Slot B and dead idx refs untouched lets LLVM DCE 5–7 persistent registers per shader and halves inlined wrapper size.
+# Semantically identical: the TLB is a pure cache in front of dmsh_raw_find.
+RAW_2SLOT_HEAD = re.compile(
+    r'    bool (?P<miss>_\d+) = false;\n'
+    r'    float (?P<v0>_\d+) = as_type<float>\((?P<r0>_\d+)\);\n'
+    r'    float (?P<v1>_\d+) = as_type<float>\((?P<r1>_\d+)\);\n'
+    r'    float (?P<v2>_\d+) = as_type<float>\((?P<r2>_\d+)\);\n'
+    r'    int (?P<sub0>_\d+) = (?P<alo>_\d+) - as_type<int>\((?P=v0)\);\n'
+    r'    bool (?P<eq0>_\d+) = (?P<ahi>_\d+) == as_type<int>\((?P=v1)\);\n'
+    r'    bool (?P<lt0>_\d+) = uint\((?P=sub0)\) < as_type<uint>\((?P=v2)\);\n'
+    r'    bool (?P<hit0>_\d+) = (?P=eq0) && (?P=lt0);\n'
+    r'    float (?P<v3>_\d+) = as_type<float>\((?P<r3>_\d+)\);\n'
+    r'    int (?P<dlo>_\d+) = as_type<int>\((?P=v3)\);\n'
+    r'    float (?P<v4>_\d+) = as_type<float>\((?P<r4>_\d+)\);\n'
+    r'    int (?P<dhi>_\d+) = as_type<int>\((?P=v4)\);\n'
+    r'    if \(!(?P=hit0)\)\n'
+    r'    \{\n'
+)
+def raw_1slot_tlb(msl):
+    if 'dmsh_raw_find(' not in msl: return msl
+    out, pos = [], 0
+    for m in RAW_CACHE_HELPER.finditer(msl):
+        if m.group(2).startswith('dmsh_raw_base') or m.start() < pos: continue
+        end = msl.find('\n}\n', m.end())
+        if end < 0: continue
+        end += 1
+        body = msl[m.end():end]
+        mh = RAW_2SLOT_HEAD.search(body)
+        if not mh: continue
+        # Find matching closing brace of `if (!hit0) { ... }` at 4-space indent.
+        if_end = body.find('\n    }\n', mh.end())
+        if if_end < 0: continue
+        if_body = body[mh.end():if_end]
+        mf = re.search(r'dmsh_raw_find\([^,]+, [^,]+, (\w+)\)', if_body)
+        if not mf: continue
+        pool = mf.group(1)
+        g = mh.group
+        new_if = (
+            f'        int dm_idx = dmsh_raw_find({g("alo")}, {g("ahi")}, {pool});\n'
+            f'        {g("miss")} = (dm_idx == 0);\n'
+            f'        if (!{g("miss")})\n'
+            f'        {{\n'
+            f'            int dm_b = dm_idx * 8;\n'
+            f'            {g("r0")} = {pool}._m0[dm_b + 0];\n'
+            f'            {g("r1")} = {pool}._m0[dm_b + 1];\n'
+            f'            {g("r2")} = {pool}._m0[dm_b + 7];\n'
+            f'            {g("r3")} = {pool}._m0[dm_b + 4];\n'
+            f'            {g("r4")} = {pool}._m0[dm_b + 5];\n'
+            f'            {g("dlo")} = as_type<int>({g("r3")});\n'
+            f'            {g("dhi")} = as_type<int>({g("r4")});\n'
+            f'        }}'
+        )
+        new_body = body[:mh.end()] + new_if + body[if_end:]
+        out.append(msl[pos:m.end()] + new_body)
+        pos = end
+    return ''.join(out) + msl[pos:]
+
+# Coalesce repeated 32-bit raw-VA loads that share the same immutable 64-bit base pointer + 32-bit unsigned offset within a lexical scope.
+# Without this, shaders that unpack a shifted 48-bit GPU VA base (lo = a << 4, hi = ((b << 4) | (a >> 28)) & 0x1ffff) and add an offset per load
+# emit hundreds of inlined 2-slot TLB probes + noinline dmsh_raw_find calls (PRAGMATA p09/p11: 195–568 calls, 128 regs, up to 896 B spill).
+# We resolve the base VA once per scope via dmsh_raw_base_span (returning {metal_ptr, safe_rem_bytes}) and emit a single bounds check
+# (uint(off) < span.rem) -> direct device uint* load, falling back to stateless noinline dmsh_raw_load_slow_off on pool/4GB boundary crossing or miss.
+RAW_LOAD_WRAP = re.compile(
+    r'(?m)^int (\w+)\(thread const int& _\d+, thread const int& _\d+, (?:const )?device (\w+)& \w+(?:, thread uint& p?_\d+){10,12}\)\n\{\n'
+)
+RAW_SHL4_CALL = re.compile(
+    r'^(?P<ind>[ \t]+)int (?P<lo>_\d+) = as_type<int>\((?P<a>_\d+)\) << 4;\n'
+    r'(?P=ind)int (?P<h1>_\d+) = as_type<int>\((?P<b>_\d+)\) << 4;\n'
+    r'(?P=ind)uint (?P<sh>_\d+) = uint\(int\(uint\(as_type<int>\((?P=a)\)\) >> uint\(28\)\)\);\n'
+    r'(?P=ind)int (?P<h2>_\d+) = (?P=h1) \| int\((?P=sh)\);\n'
+    r'(?P=ind)int (?P<hi>_\d+) = (?P=h2) & 131071;\n'
+    r'(?P=ind)int (?P<sum>_\d+) = (?P=lo) \+ (?P<off>-?\d+|_\d+);\n'
+    r'(?P=ind)bool (?P<c>_\d+) = uint\((?P=sum)\) < uint\((?P=lo)\);\n'
+    r'(?P=ind)int (?P<ci>_\d+) = int\((?P=c)\);\n'
+    r'(?P=ind)int (?P<hs>_\d+) = (?P=hi) \+ (?P=ci);\n'
+    r'(?P=ind)int (?P<alo>_\d+) = (?P=sum);\n'
+    r'(?P=ind)int (?P<ahi>_\d+) = (?P=hs);\n'
+    r'(?P=ind)int (?P<res>_\d+) = (?P<fn>_\d+)\((?P=alo), (?P=ahi), (?P<pool>[^,\n]+), [^)\n]+\);',
+    re.M,
+)
+RAW_FIND_DEF = re.compile(r'\nstatic (?:inline __attribute__\(\(always_inline\)\)|__attribute__\(\(noinline\)\))\nint dmsh_raw_find\(thread const int& \w+, thread const int& \w+, ((?:const )?device \w+)& \w+\)\n\{\n')
+
+def raw_base_coalesce(msl, stage='cs'):
+    if 'dmsh_raw_find(' not in msl or 'dmsh_raw_base_span_shl4(' in msl: return msl
+    # 1. Identify verified 32-bit raw-VA load wrapper functions (returning int, reading device uint*, returning 0 on miss).
+    wraps = {}
+    last_wrap_end = 0
+    for m in RAW_LOAD_WRAP.finditer(msl):
+        fn, ptype = m.group(1), m.group(2)
+        if fn.startswith('dmsh_raw_base'): continue
+        end = msl.find('\n}\n', m.end())
+        if end < 0: continue
+        body = msl[m.end():end]
+        if ('dmsh_raw_find(' in body and '*(reinterpret_cast<device uint*>(as_type<ulong>(uint2(' in body
+                and 'return 0;' in body and 'return as_type<int>(' in body):
+            wraps[fn] = ptype
+            last_wrap_end = max(last_wrap_end, end + 3)
+    if not wraps: return msl
+    m_find = RAW_FIND_DEF.search(msl)
+    if not m_find: return msl
+    find_pdecl = m_find.group(1)
+    find_ptype = find_pdecl.split()[-1]
+    find_end = msl.find('\n}\n', m_find.end())
+    if find_end < 0: return msl
+    find_end += 3
+
+    # 2. Scan body (after helpers) for shl4 raw-VA load sites calling verified wrappers.
+    body_start = max(last_wrap_end, find_end)
+    body = msl[body_start:]
+    raw_matches = [m for m in RAW_SHL4_CALL.finditer(body) if m.group('fn') in wraps and wraps[m.group('fn')] == find_ptype]
+    if len(raw_matches) < 2: return msl
+
+    # Verify SSA immutability of base vars (a, b) and single-use of intermediate temps.
+    # A var _N is mutated if it appears on the LHS of an assignment without a leading type keyword, or as a non-const ref arg.
+    mutated = set(re.findall(r'(?m)^[ \t]+(_\d+)\s*(?:[+\-*/%&|^]?=[^=])', body))
+    # Count all identifier occurrences in body once for fast intermediate-temp liveness checks.
+    id_counts = {}
+    for tok in re.findall(r'\b_\d+\b', body):
+        id_counts[tok] = id_counts.get(tok, 0) + 1
+
+    # Filter matches to strictly valid ones (immutable a, b; no external use of intermediate temps).
+    valid = []
+    for m in raw_matches:
+        a, b = m.group('a'), m.group('b')
+        if a in mutated or b in mutated: continue
+        # Check intermediate temps only occur inside this match.
+        match_counts = {}
+        for tok in re.findall(r'\b_\d+\b', m.group(0)):
+            match_counts[tok] = match_counts.get(tok, 0) + 1
+        temps = (m.group('lo'), m.group('h1'), m.group('sh'), m.group('h2'), m.group('hi'),
+                 m.group('sum'), m.group('c'), m.group('ci'), m.group('hs'), m.group('alo'), m.group('ahi'))
+        if any(id_counts.get(t, 0) != match_counts.get(t, 0) for t in temps):
+            continue
+        valid.append(m)
+    if len(valid) < 2: return msl
+
+    # 3. Assign lexical brace scope path to each valid match.
+    # Build (pos, brace_delta) events for '{' and '}' in body.
+    scope_stack = [0]
+    next_bid = 1
+    match_scopes = []
+    mi = 0
+    for i, ch in enumerate(body):
+        while mi < len(valid) and valid[mi].start() <= i:
+            match_scopes.append(tuple(scope_stack))
+            mi += 1
+        if mi >= len(valid): break
+        if ch == '{':
+            scope_stack.append(next_bid); next_bid += 1
+        elif ch == '}' and len(scope_stack) > 1:
+            scope_stack.pop()
+    while mi < len(valid):
+        match_scopes.append(tuple(scope_stack))
+        mi += 1
+
+    # 4. Decide which matches to coalesce: hoist at first match of (a, b, pool) in a block if it has >= 2 uses
+    #    within that block (or nested child blocks after it).
+    active = {}   # (scope_tuple, key) -> (blo_v, bhi_v, span_v)
+    hoist_at = {} # match_index -> (blo_v, bhi_v, span_v)
+    use_var = {}  # match_index -> (blo_v, bhi_v, span_v)
+    span_id = 0
+    for idx, m in enumerate(valid):
+        sc = match_scopes[idx]
+        key = (m.group('a'), m.group('b'), m.group('pool'))
+        # Check if already active in sc or any ancestor prefix of sc.
+        found = None
+        for k in range(len(sc), 0, -1):
+            found = active.get((sc[:k], key))
+            if found is not None: break
+        if found is not None:
+            use_var[idx] = found
+            continue
+        # Check if key appears again later within sc (i.e., match_scopes[j][:len(sc)] == sc).
+        has_later = False
+        for j in range(idx + 1, len(valid)):
+            sc2 = match_scopes[j]
+            if len(sc2) < len(sc) or sc2[:len(sc)] != sc:
+                break   # left block sc
+            if (valid[j].group('a'), valid[j].group('b'), valid[j].group('pool')) == key:
+                has_later = True
+                break
+        if has_later:
+            v = (f'dm_rblo_{span_id}', f'dm_rbhi_{span_id}', f'dm_rspan_{span_id}')
+            span_id += 1
+            active[(sc, key)] = v
+            hoist_at[idx] = v
+            use_var[idx] = v
+
+    if not use_var: return msl
+
+    # 5. Rewrite body.
+    parts, pos = [], 0
+    for idx, m in enumerate(valid):
+        if idx not in use_var: continue
+        _, _, span_v = use_var[idx]
+        ind = m.group('ind')
+        a, b, off, res, pool = m.group('a'), m.group('b'), m.group('off'), m.group('res'), m.group('pool')
+        rep = ''
+        if idx in hoist_at:
+            rep += f'{ind}dm_raw_span {span_v} = dmsh_raw_base_span_shl4(as_type<int>({a}), as_type<int>({b}), {pool});\n'
+        rep += (
+            f'{ind}int {res} = (uint({off}) < {span_v}.rem) '
+            f'? as_type<int>(*(reinterpret_cast<device uint*>({span_v}.ptr + ulong(uint({off}))))) '
+            f': dmsh_raw_load_slow_shl4(as_type<int>({a}), as_type<int>({b}), {off}, {pool});'
+        )
+        parts.append(body[pos:m.start()] + rep)
+        pos = m.end()
+    new_body = ''.join(parts) + body[pos:]
+
+    # 6. Inject dm_raw_span + dmsh_raw_base_span_shl4 + dmsh_raw_load_slow_shl4 right after dmsh_raw_find.
+    slow_attr = 'inline __attribute__((always_inline))' if stage == 'ms' else '__attribute__((noinline))'
+    helpers = (
+        f'\nstruct dm_raw_span {{ ulong ptr; uint rem; }};\n'
+        f'static inline __attribute__((always_inline))\n'
+        f'dm_raw_span dmsh_raw_base_span_shl4(int a, int b, {find_pdecl}& pool)\n'
+        f'{{\n'
+        f'    int blo = a << 4;\n'
+        f'    int bhi = ((b << 4) | int(uint(a) >> 28u)) & 131071;\n'
+        f'    int idx = dmsh_raw_find(blo, bhi, pool);\n'
+        f'    if (idx == 0) return dm_raw_span{{0ul, 0u}};\n'
+        f'    int e = idx * 8;\n'
+        f'    uint vlo = pool._m0[e + 0], vhi = pool._m0[e + 1], sz = pool._m0[e + 7];\n'
+        f'    uint d = uint(blo) - vlo;\n'
+        f'    if (uint(bhi) != vhi || d >= sz) return dm_raw_span{{0ul, 0u}};\n'
+        f'    uint dlo = pool._m0[e + 4], dhi = pool._m0[e + 5];\n'
+        f'    ulong ptr = as_type<ulong>(uint2(uint(blo), uint(bhi))) + as_type<ulong>(uint2(dlo, dhi));\n'
+        f'    return dm_raw_span{{ptr, min(sz - d, 0xffffffffu - uint(blo))}};\n'
+        f'}}\n'
+        f'static {slow_attr}\n'
+        f'int dmsh_raw_load_slow_shl4(int a, int b, int off, {find_pdecl}& pool)\n'
+        f'{{\n'
+        f'    uint blo = uint(a << 4);\n'
+        f'    uint bhi = uint(((b << 4) | int(uint(a) >> 28u)) & 131071);\n'
+        f'    uint slo = blo + uint(off);\n'
+        f'    uint shi = bhi + uint(slo < blo);\n'
+        f'    int idx = dmsh_raw_find(int(slo), int(shi), pool);\n'
+        f'    if (idx == 0) return 0;\n'
+        f'    int e = idx * 8;\n'
+        f'    uint dlo = pool._m0[e + 4], dhi = pool._m0[e + 5];\n'
+        f'    ulong ptr = as_type<ulong>(uint2(slo, shi)) + as_type<ulong>(uint2(dlo, dhi));\n'
+        f'    return as_type<int>(*(reinterpret_cast<device uint*>(ptr)));\n'
+        f'}}\n'
+    )
+    return msl[:find_end] + helpers + msl[find_end:body_start] + new_body
 
 # Sized sparse storage helpers (Instructions.cs EmitSparseStorageHelpers): spirv-cross writes every SPIR-V function always_inline, ignoring SPIR-V's FunctionControlMask.
 # Forcing always_inline expands thousands of CFG diamonds into main0 on large loop-heavy shaders (Mario Kart World 1.8.0 a92b80b99ab276b9: 2,396 loads), hanging Apple's

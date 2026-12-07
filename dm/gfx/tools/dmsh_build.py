@@ -1005,7 +1005,8 @@ def finish(key, w, j, c1):
         except ValueError as e: return 'compute loop containment failed', str(e)[:160], None
         src = dmsh_rewrite.max_threads(src, j.get('local')); open(msl, 'w').write(src)   # the local size as the kernel's thread limit, so its pipeline allows the dispatch (see max_threads)
     if 'dmsh_raw_find' in src:
-        src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
+        _st = mesh['kind'] if mesh else j['stage']
+        src = dmsh_rewrite.raw_base_coalesce(dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_1slot_tlb(dmsh_rewrite.raw_noinline(src, _st))), _st); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_1slot_tlb, raw_cache_by_value, raw_base_coalesce)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
     if mesh and mesh['kind'] == 'ms':

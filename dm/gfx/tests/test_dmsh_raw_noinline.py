@@ -13,7 +13,7 @@ import unittest
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
 sys.path.insert(0, str(TOOLS))
-from dmsh_rewrite import mesh_subgroup_noinline, raw_noinline   # noqa: E402
+from dmsh_rewrite import mesh_subgroup_noinline, raw_1slot_tlb, raw_base_coalesce, raw_cache_by_value, raw_noinline   # noqa: E402
 
 HEAD = '''#include <metal_stdlib>
 #include <simd/simd.h>
@@ -134,6 +134,118 @@ class RawNoinline(unittest.TestCase):
             r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(p), '-o', str(Path(d) / 'raw.air')], capture_output=True, text=True)
             if 'unable to find utility' in r.stderr: self.skipTest('no Metal toolchain')
             self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_raw_1slot_and_coalesce(self):
+        msl = '''#include <metal_stdlib>
+using namespace metal;
+struct _42 { uint _m0[1]; };
+static inline __attribute__((always_inline))
+int dmsh_raw_find(thread const int& a, thread const int& b, device _42& p)
+{
+    return (a == 0 && b == 0) ? 0 : int(p._m0[0]);
+}
+
+static inline __attribute__((always_inline))
+int _140(thread const int& _70605, thread const int& _70606, device _42& fp_s3, thread uint& _65, thread uint& _67, thread uint& _69, thread uint& _71, thread uint& _73, thread uint& _75, thread uint& _77, thread uint& _79, thread uint& _81, thread uint& _83, thread uint& _85, thread uint& _87)
+{
+    bool _70657 = false;
+    float _70609 = as_type<float>(_65);
+    float _70611 = as_type<float>(_67);
+    float _70613 = as_type<float>(_69);
+    int _70615 = _70605 - as_type<int>(_70609);
+    bool _70617 = _70606 == as_type<int>(_70611);
+    bool _70619 = uint(_70615) < as_type<uint>(_70613);
+    bool _70621 = _70617 && _70619;
+    float _70623 = as_type<float>(_71);
+    int _70625 = as_type<int>(_70623);
+    float _70627 = as_type<float>(_73);
+    int _70629 = as_type<int>(_70627);
+    if (!_70621)
+    {
+        float _70631 = as_type<float>(_77);
+        float _70633 = as_type<float>(_79);
+        float _70635 = as_type<float>(_81);
+        int _70637 = _70605 - as_type<int>(_70631);
+        bool _70639 = _70606 == as_type<int>(_70633);
+        bool _70641 = uint(_70637) < as_type<uint>(_70635);
+        bool _70643 = _70639 && _70641;
+        _70625 = as_type<int>(as_type<float>(_83));
+        _70629 = as_type<int>(as_type<float>(_85));
+        if (!_70643)
+        {
+            int _70653 = dmsh_raw_find(_70605, _70606, fp_s3);
+            _70657 = !(_70653 != 0);
+            if (!_70657)
+            {
+                _77 = as_type<uint>(_70609); _79 = as_type<uint>(_70611); _81 = as_type<uint>(_70613);
+                _83 = _71; _85 = _73; _87 = _75;
+                int _70659 = _70653 * 8;
+                _65 = fp_s3._m0[_70659 + 0]; _67 = fp_s3._m0[_70659 + 1]; _69 = fp_s3._m0[_70659 + 7];
+                _71 = fp_s3._m0[_70659 + 4]; _73 = fp_s3._m0[_70659 + 5]; _75 = uint(_70653);
+                _70625 = as_type<int>(_71); _70629 = as_type<int>(_73);
+            }
+        }
+    }
+    if (!_70657)
+    {
+        uint lo = uint(_70605 + _70625), hi = uint(_70606 + _70629 + int(lo < uint(_70605)));
+        uint v = *(reinterpret_cast<device uint*>(as_type<ulong>(uint2(lo, hi))));
+        return as_type<int>(v);
+    }
+    return 0;
+}
+
+kernel void main0(device _42& fp_s3 [[buffer(0)]], device int* out [[buffer(1)]])
+{
+    uint _65 = 0u, _67 = 0u, _69 = 0u, _71 = 0u, _73 = 0u, _75 = 0u, _77 = 0u, _79 = 0u, _81 = 0u, _83 = 0u, _85 = 0u, _87 = 0u;
+    float _193 = as_type<float>(fp_s3._m0[0]);
+    float _199 = as_type<float>(fp_s3._m0[1]);
+    int _271 = as_type<int>(_193) << 4;
+    int _273 = as_type<int>(_199) << 4;
+    uint _275 = uint(int(uint(as_type<int>(_193)) >> uint(28)));
+    int _277 = _273 | int(_275);
+    int _279 = _277 & 131071;
+    int _281 = _271 + 476;
+    bool _283 = uint(_281) < uint(_271);
+    int _285 = int(_283);
+    int _287 = _279 + _285;
+    int _289 = _281;
+    int _291 = _287;
+    int _19140 = _140(_289, _291, fp_s3, _65, _67, _69, _71, _73, _75, _77, _79, _81, _83, _85, _87);
+    int _297 = as_type<int>(_193) << 4;
+    int _299 = as_type<int>(_199) << 4;
+    uint _301 = uint(int(uint(as_type<int>(_193)) >> uint(28)));
+    int _303 = _299 | int(_301);
+    int _305 = _303 & 131071;
+    int _307 = _297 + 792;
+    bool _309 = uint(_307) < uint(_297);
+    int _311 = int(_309);
+    int _313 = _305 + _311;
+    int _315 = _307;
+    int _317 = _313;
+    int _19175 = _140(_315, _317, fp_s3, _65, _67, _69, _71, _73, _75, _77, _79, _81, _83, _85, _87);
+    out[0] = _19140 + _19175;
+}
+'''
+        s1 = raw_1slot_tlb(raw_noinline(msl, 'fs'))
+        self.assertNotIn('_77 = ', s1.split('kernel void')[0])
+        self.assertEqual(raw_1slot_tlb(s1), s1)
+        s2 = raw_cache_by_value(s1)
+        self.assertIn('uint _65 = p_65;', s2)
+        self.assertNotIn('uint _77 = p_77;', s2)
+        s3 = raw_base_coalesce(s2, 'fs')
+        self.assertEqual(s3.count('dmsh_raw_base_span_shl4('), 2)   # def + 1 hoisted call
+        self.assertEqual(s3.count('dmsh_raw_load_slow_shl4('), 3)   # def + 2 cold fallbacks
+        self.assertEqual(raw_base_coalesce(s3, 'fs'), s3)   # idempotent
+        # Mesh composition restores always_inline on dmsh_raw_load_slow_shl4
+        ms = raw_noinline(s3, 'ms')
+        self.assertIn('static inline __attribute__((always_inline))\nint dmsh_raw_load_slow_shl4(', ms)
+        if shutil.which('xcrun'):
+            with tempfile.TemporaryDirectory() as d:
+                p = Path(d) / 'coal.metal'; p.write_text(s3)
+                r = subprocess.run(['xcrun', '-sdk', 'macosx', 'metal', '-c', str(p), '-o', str(Path(d) / 'coal.air')], capture_output=True, text=True)
+                if 'unable to find utility' not in r.stderr:
+                    self.assertEqual(r.returncode, 0, r.stderr)
 
 
 if __name__ == '__main__':

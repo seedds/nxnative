@@ -593,7 +593,8 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // I2F.F32 Rd, b:b+1 takes a 64-bit register pair, low word first. Bit 74 selects a signed source.
+        // I2F.F32 Rd, b takes a 64-bit integer source (a register pair b:b+1, a uniform register pair, or two words of a constant buffer), low word first.
+        // Bit 74 selects a signed source.
         // Normalize its magnitude using 32-bit integer operations, then round once using the 24 retained
         // bits, the round bit and the sticky bits. Converting each word to float loses information before
         // the sum, especially when the words nearly cancel for a negative source.
@@ -619,13 +620,23 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
             RoundMode mode = ARound(x);
 
-            if (srcSize != 3 || dstSize is not (2 or 3) || x.Opcode != 0x312)
+            if (srcSize != 3 || dstSize is not (2 or 3))
             {
-                throw AFail(context, "I2F from 64 bits other than a register pair to an F32 or F64");
+                throw AFail(context, "I2F from 64 bits to something other than an F32 or F64");
             }
 
-            Operand lo = x.Rb >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb, RegisterType.Gpr);
-            Operand hi = x.Rb + 1 >= RegisterConsts.RegisterZeroIndex ? Const(0) : Register(x.Rb + 1, RegisterType.Gpr);
+            // The source as the other 64-bit operands take theirs: a register pair, a uniform register pair, or two words of a constant buffer, low word first
+            // (Tears of the Kingdom Switch 2 Edition's movie upscaler f5aa4f8bf92f407b +0x900: I2F.F32.U64.RP R3, c[1][0]). A 32-bit immediate as a 64-bit integer
+            // source is not seen (the compiler moves a 64-bit constant through a register pair or a buffer), so its meaning is not guessed.
+            ASrc source = AOne(context, x, neg: false, abs: false);
+
+            if (source.Kind == AKind.Imm)
+            {
+                throw AFail(context, "I2F from a 64-bit immediate");
+            }
+
+            Operand lo = AGet(context, source);
+            Operand hi = AGetHigh(context, source);
             Operand neg = null;
 
             if (x.Bit(74))

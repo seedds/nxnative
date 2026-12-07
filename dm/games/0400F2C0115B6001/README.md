@@ -21,7 +21,7 @@ The game sets present interval 1 itself, so it presents at 60 Hz with no frame-s
 
 - The shader split finds 56,834 shaders. With chain `3d18ff34249f` the build translated 56,644 and lost none without a failure. 190 failed:
   - Resolved: 185 effect shaders used double precision, which the translator lacked: F2F to and from F64 (`0x310`), and DADD, DMUL and DFMA in operand forms 1, 3 and 5 (`0x229`/`0x629`, `0x228`/`0xa28`, `0x22b`/`0x62b`/`0xa2b`). They read c1 constants as double pairs, and every instruction is RN, unguarded and without modifiers. All 37 shaders the game failed to load in play are among them, including `Npc_Zelda_Torch`, `Demo910_Torch`, `DgnObj_IvyBurn`, `EftLoc_MiasmaAppearance` and six `material.Product.140` vertex shaders, which were the missing torch, fire and miasma effects. Since [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696), they translate, lowered to FP32 as on Switch 1, and the effects render (2026-12-04, below).
-  - Current: 5 roulibr compute shaders from `roulibr_nvn.dat`. 4 of them (`738a7ae40b71def4`, `ab432a6f2ceb2edb`, `32a8e9fb72b6396c`, `37263a996082ba77`) fail with "more deferred register writes pending at once than shadow registers". The fifth, `f5aa4f8bf92f407b`, fails on `I2F.F32.U64.RP` from a constant buffer pair (c1[0]), because `AI2f64` takes only a register pair. None of the movie's 13 shaders is among them, and no game log has asked for them.
+  - Resolved: 5 roulibr compute shaders from `roulibr_nvn.dat`. 4 of them (`738a7ae40b71def4`, `ab432a6f2ceb2edb`, `32a8e9fb72b6396c`, `37263a996082ba77`) failed with "more deferred register writes pending at once than shadow registers" ([More deferred writes at once than shadow registers](../../../docs/reference/shaders.md#more-deferred-writes-at-once-than-shadow-registers)), and the fifth, `f5aa4f8bf92f407b`, on `I2F.F32.U64.RP` from a constant buffer pair (`c[1][0]`), because `AI2f64` took only a register pair (the 64-bit integer `I2F` source forms of [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f)). All 74 of the archive's compute shaders translate since. None of the movie's 13 shaders is among them, and no game log has asked for them.
 - The pre-rendered cutscenes are VP9 1920×1080 movies. Their 13 upscaling shaders are in `Lib/Rouleau/rouleau_resource-legacy.Nin_Ounce_NVN2.sarc.zs`, which the split reads since [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper).
 - Most RomFS files are zstd with dictionaries (`Pack/ZsDic.pack.zs`), as on Switch 1.
 
@@ -37,7 +37,7 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 
 ## Open
 
-- The 5 roulibr compute shaders that fail, and whether any movie or resolution uses them.
+- Whether any movie or resolution uses the 5 roulibr compute shaders that failed to translate until the two entries above; none of the movie's 13 shaders is among them, and no game log has asked for them.
 - Whether the scene before the opening cutscene was too dark only because of the missing effect shaders. Not rechecked since they render.
 
 ## Found on this game
@@ -46,3 +46,4 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 - [The NRO capture booted before the heap check](../../../docs/reference/memory.md#the-nro-capture-booted-before-the-heap-check): the NSP script now runs a provisional profile's heap check before the NRO capture boot.
 - [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper): the movie shaders in the Rouleau archive.
 - [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696): the FP64 effect shaders.
+- [More deferred writes at once than shadow registers](../../../docs/reference/shaders.md#more-deferred-writes-at-once-than-shadow-registers), and the 64-bit integer `I2F` source forms of [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f): the 5 compute shaders of the movie upscaler's archive that failed to translate; all 74 translate.

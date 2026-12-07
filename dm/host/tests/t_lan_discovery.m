@@ -138,10 +138,10 @@ static void check_match(void) {
 
     // Records that share nothing, seen by Scarlet
     become("2222222222222222", SCARLET, shared, 1);
+    const char nine[] = "0000000000000001,0000000000000002,0000000000000003,0000000000000004,0000000000000005,"
+                        "0000000000000006,0000000000000007,0000000000000008,0100A3D008C5C000";   // one more ID than LAN_LCID_MAX
     const char *bad[] = { "0100a3d008c5c000", "0100A3D008C5C00", "0100A3D008C5C0000", "0100A3D008C5C000,", ",0100A3D008C5C000",
-                          "0100A3D008C5C000,XYZ", "0100A3D008C5C000;0100000000001234", "0100A3D008C5C000 ", "",
-                          "0000000000000001,0000000000000002,0000000000000003,0000000000000004,0000000000000005,"
-                          "0000000000000006,0000000000000007,0000000000000008,0100A3D008C5C000" };
+                          "0100A3D008C5C000,XYZ", "0100A3D008C5C000;0100000000001234", "0100A3D008C5C000 ", "", nine };
     for (size_t i = 0; i < sizeof bad / sizeof bad[0]; i++) {
         int r = matches(make_txt(ver, violet_id, VIOLET, bad[i]), name, violet_id, VIOLET);
         if (r) fprintf(stderr, "FAIL nxlcid \"%s\" matched\n", bad[i]);

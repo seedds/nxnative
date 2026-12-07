@@ -975,7 +975,7 @@ public final class AppState {
                     self.updateStatus = .installing(release: release, stage: "Relaunching NxNative.app…")
                     do {
                         try AppUpdater.launchSwapAndRelaunchHelper(targetAppURL: appURL, stagedAppURL: stagedURL)
-                        NSApp.terminate(nil)
+                        self.terminateForRelaunch()
                     } catch {
                         try? FileManager.default.removeItem(at: stagedURL)
                         self.updateStatus = .failed("Could not start update helper: \(error.localizedDescription)")
@@ -1001,6 +1001,23 @@ public final class AppState {
             updateStatus = .available(release)
         } else {
             updateStatus = .idle
+        }
+    }
+
+    private func terminateForRelaunch() {
+        showingUpdateSheet = false
+        // AppKit's NSApp.terminate(_:) declines termination while any window has an attached modal sheet
+        // (including SwiftUI's .sheet presentation window), leaving the swap helper waiting until timeout.
+        for window in NSApp.windows {
+            if let parent = window.sheetParent {
+                parent.endSheet(window)
+            } else if let sheet = window.attachedSheet {
+                window.endSheet(sheet)
+            }
+            window.orderOut(nil)
+        }
+        DispatchQueue.main.async {
+            NSApp.terminate(nil)
         }
     }
 

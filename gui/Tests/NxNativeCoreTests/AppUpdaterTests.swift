@@ -160,4 +160,46 @@ final class AppUpdaterTests: XCTestCase {
         XCTAssertThrowsError(try AppUpdater.validateAppBundle(at: app))
         XCTAssertFalse(AppUpdater.canReplaceInPlace(appURL: app).ok)
     }
+
+    func testSwapHelperWaitsForProcessExitAndReplacesBundle() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxupdater-swap-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        try fm.createDirectory(at: root, withIntermediateDirectories: true)
+
+        let target = root.appendingPathComponent("NxNative.app", isDirectory: true)
+        let staged = root.appendingPathComponent(".NxNative-update-test.app", isDirectory: true)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try fm.createDirectory(at: staged, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: target.appendingPathComponent("marker.txt"))
+        try Data("new".utf8).write(to: staged.appendingPathComponent("marker.txt"))
+
+        let dummy = Process()
+        dummy.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        dummy.arguments = ["0.2"]
+        try dummy.run()
+
+        try AppUpdater.launchSwapAndRelaunchHelper(
+            targetAppURL: target,
+            stagedAppURL: staged,
+            currentPID: dummy.processIdentifier,
+            relaunch: false
+        )
+        dummy.waitUntilExit()
+
+        let deadline = Date().addingTimeInterval(5)
+        var swapped = false
+        while Date() < deadline {
+            if let content = try? String(contentsOf: target.appendingPathComponent("marker.txt"), encoding: .utf8),
+               content == "new",
+               !fm.fileExists(atPath: staged.path) {
+                swapped = true
+                break
+            }
+            Thread.sleep(forTimeInterval: 0.05)
+        }
+        XCTAssertTrue(swapped, "Swap helper should atomically replace target app after PID exits")
+        let leftovers = try fm.contentsOfDirectory(atPath: root.path).filter { $0.hasPrefix(".NxNative-backup-") }
+        XCTAssertEqual(leftovers, [], "Swap helper should clean up backup bundle")
+    }
 }

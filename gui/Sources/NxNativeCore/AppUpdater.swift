@@ -411,16 +411,18 @@ public enum AppUpdater {
     public static func launchSwapAndRelaunchHelper(
         targetAppURL: URL,
         stagedAppURL: URL,
-        currentPID: Int32 = ProcessInfo.processInfo.processIdentifier
+        currentPID: Int32 = ProcessInfo.processInfo.processIdentifier,
+        relaunch: Bool = true
     ) throws {
         let target = targetAppURL.standardizedFileURL
         let staged = stagedAppURL.standardizedFileURL
         let backup = target.deletingLastPathComponent()
             .appendingPathComponent(".NxNative-backup-\(UUID().uuidString).app")
 
-        // All paths are passed as positional argv ($1..$4), never interpolated into shell syntax.
+        // All paths are passed as positional argv ($1..$5), never interpolated into shell syntax.
         let script = """
-        pid="$1"; target="$2"; staged="$3"; backup="$4"
+        trap '' HUP
+        pid="$1"; target="$2"; staged="$3"; backup="$4"; relaunch="$5"
         i=0
         while kill -0 "$pid" 2>/dev/null && [ "$i" -lt 200 ]; do
             sleep 0.1
@@ -440,12 +442,15 @@ public enum AppUpdater {
             exit 1
         fi
         rm -rf "$backup"
-        /usr/bin/open -n "$target"
+        touch "$target"
+        if [ "$relaunch" = "1" ]; then
+            /usr/bin/open -n "$target"
+        fi
         """
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/bin/sh")
-        proc.arguments = ["-c", script, "--", "\(currentPID)", target.path, staged.path, backup.path]
+        proc.arguments = ["-c", script, "--", "\(currentPID)", target.path, staged.path, backup.path, relaunch ? "1" : "0"]
         proc.standardInput = FileHandle.nullDevice
         proc.standardOutput = FileHandle.nullDevice
         proc.standardError = FileHandle.nullDevice

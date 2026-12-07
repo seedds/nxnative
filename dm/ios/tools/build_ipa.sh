@@ -152,7 +152,7 @@ local settings_gfx=$GFXAPI
 if [ "$GFXAPI" = none ] && [ "${PN:-0}" = 0 ] && [ -n "${PROGRAMS_TSV:-}" ]; then
   settings_gfx=$(awk -F '\t' '$6 == "nvn" { print $6; exit }' "$PROGRAMS_TSV")
 fi
-L=$(GFXAPI="${settings_gfx:-$GFXAPI}" "${DM_PYTHON:-python3}" "$DM/games/settings.py" "$GAME" "$PATCHED" "$VNACP" $TD/launcher.json ${XP[@]+"${XP[@]}"}) || die "launcher settings (dm/games/settings.py)"; t "launcher: $L"
+L=$(GFXAPI="${settings_gfx:-$GFXAPI}" SETTINGS_PLATFORM=ios "${DM_PYTHON:-python3}" "$DM/games/settings.py" "$GAME" "$PATCHED" "$VNACP" $TD/launcher.json ${XP[@]+"${XP[@]}"}) || die "launcher settings (dm/games/settings.py)"; t "launcher: $L"
 # The game's control data, which the host answers control-property queries from (hle_fs.c control_read: fs::GetCacheStorageMax); main.m names it in DM_CONTROL_NACP
 if [ -f "$VNACP" ]; then cp "$VNACP" $TD/control.nacp || die "copy $VNACP"; else t "[RED] no control data at $VNACP: fs::GetCacheStorageMax fails in the app"; fi
 }

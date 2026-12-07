@@ -178,7 +178,8 @@ static int test_steam_held(IOHIDDeviceRef d) { (void)d; return steam_running; }
 #undef dispatch_time
 #undef dispatch_after
 
-static int attached, changes;
+static int attached, changes, can_compare = 1;
+static int hidpad_can_compare(TestGC *c) { return c && can_compare; }
 static void hidpad_attach(hid_pad *d) { (void)d; attached++; }
 static void hidpad_detach(hid_pad *d) { assert(!hidpad_read_by(d->hid)); attached--; }
 static int reads;
@@ -292,7 +293,7 @@ static void gc_fallback(void) {
 static void steam_virtual_profile(void) {
     for (int enabled = 0; enabled <= 1; enabled++) {
         if (enabled) setenv("DM_STEAM_VIRTUAL_HID", "1", 1);
-        else unsetenv("DM_STEAM_VIRTUAL_HID");
+        else setenv("DM_STEAM_VIRTUAL_HID", "0", 1);
         for (int gc_first = 0; gc_first < 2; gc_first++) {
             TestDev *d = virtual_pad(@"Renamed virtual controller", 0x045e, 170);
             TestElem *face = elem(0, 1, 9, 1);
@@ -325,6 +326,50 @@ static void steam_virtual_profile(void) {
         }
     }
     unsetenv("DM_STEAM_VIRTUAL_HID");
+}
+static TestDev *virtual_xbox(void) {
+    TestDev *d = virtual_pad(@"Remote controller", 0x045e, 171);
+    NSMutableArray *elements = [d.elements mutableCopy];
+    for (int axis = 0x30; axis <= 0x35; axis++) [elements addObject:elem(0, 1, 1, axis)];
+    d.elements = elements;
+    return d;
+}
+static void observe_button(TestDev *d, int down) {
+    TestValue *v = [TestValue new]; v.element = d.elements[0]; v.value = down;
+    int before = reads;
+    d.valueCallback(d.valueContext, kIOReturnSuccess, ref(d), (__bridge IOHIDValueRef)v);
+    assert(reads == before);   // no HID input published while GC owns the device
+}
+static void virtual_auto_fallback(void) {
+    enum { Silent, GCFirst, GCInFlight, LostFocus, Unplugged, Ambiguous };
+    for (int scenario = Silent; scenario <= Ambiguous; scenario++) {
+        TestDev *d = virtual_xbox();
+        TestGC *c = controller(d.name, 1);
+        if (scenario == GCFirst) hidpad_gc_event(c);   // the working profile can predate HID discovery
+        if (scenario == Ambiguous) controller(d.name, 1);
+        hidpad_found(NULL, kIOReturnSuccess, NULL, ref(d));
+        assert(d.valueCallback && !attached);
+        observe_button(d, 0); wait_ms(250); assert(!attached);
+        observe_button(d, 1);
+        if (scenario == GCInFlight) hidpad_gc_event(c);
+        if (scenario == LostFocus) can_compare = 0;
+        if (scenario == Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+        wait_ms(250);
+        assert(attached == (scenario == Silent) && hidpad_gc_unread(c) == (scenario == Silent));
+        if (scenario == Silent) {
+            assert(pad_hid_buttons(&find(d)->st) == DM_BTN_B);
+            button(d, 0);   // the release goes to the new reader
+            TestGC *other = controller(d.name, 1);
+            hidpad_gc_connected(other);
+            assert(hidpad_gc_unread(c) && !hidpad_gc_unread(other) && attached == 1);
+            [g_gc removeObject:c];
+            hidpad_gc_connected(other);   // a replacement profile gets a chance to deliver input
+            assert(!hidpad_gc_unread(other) && !attached);
+        }
+        if (scenario != Unplugged) hidpad_removed(NULL, kIOReturnSuccess, NULL, ref(d));
+        assert(!attached && !d.valueCallback && !d.opened);
+        [g_gc removeAllObjects]; can_compare = 1;
+    }
 }
 static void hid_layouts(void) {
     TestElem *x = elem(0, 1, 1, 0x30), *y = elem(0, 1, 1, 0x31);
@@ -605,6 +650,7 @@ int main(void) { @autoreleasepool {
     g_gc = [NSMutableArray new];
     gc_fallback();
     steam_virtual_profile();
+    virtual_auto_fallback();
     hid_layouts();
     hid_composite_and_wrapped();
     refused_open();

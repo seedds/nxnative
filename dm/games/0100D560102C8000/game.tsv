@@ -31,9 +31,17 @@ sys_resource	0x0
 # ---- Graphics ----
 # The game selects near-zero depth at boot. Use the matching vertex entry points when prebuilding pipelines.
 depth_mode	zero
-# The game uses its own clock. The shared display cap presents once per refresh at 60 fps.
+# The game uses its own clock. The shared display cap presents once per refresh at 60 fps, or at 120 when the 120 row is chosen.
 present_interval	display
 fps_target	60
+fps_max	120
+
+# ---- Frame pacing ----
+# Unreal's loop takes the real time each frame took, so more presents is more frames at the same speed: Ryujinx with
+# vsync off already runs this game past 60. There is no limiter in main for the host to write (no t.MaxFPS string at
+# all, no frame step page), which used to make the 120 row fall back to 60; present_paced lets the host present at 120
+# and keep the rate instead of halving it when a frame is late.
+present_paced	on
 
 # ---- Shader split ----
 shader_groups	/DLC/=dlc /XGame/=xgame

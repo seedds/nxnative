@@ -3251,8 +3251,14 @@ static int fps_high(void) {
     int v = __atomic_load_n(&g_fps_high, __ATOMIC_RELAXED);
     if (v < 0) {
         const char *e = getenv("DM_FPS_TARGET"); int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
-        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && dm_fps_lock_engine();
-        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes");
+        // A game with no limiter the host can write is still eligible at 120 when its profile says it paces itself by
+        // the real time each frame took (present_paced): a delta-time engine simply runs more frames at the same speed,
+        // and a fixed-step one would run fast (the reason the limiter is asked for first). BioShock Infinite's Unreal
+        // build has no t.MaxFPS at all and no frame step page, and Ryujinx with vsync off already runs it past 60 at
+        // the right speed: present_paced says so, and the 120 row reaches 120 instead of sitting at 60.
+        v = t == 120 && DM_GAME_FPS_MAX >= 120 && !dm_fps_state && (dm_fps_lock_engine() || DM_GAME_PRESENT_PACED);
+        if (t == 120 && DM_GAME_FPS_MAX >= 120 && !v) LOG("[RED] [nvn] 120 fps: this main has %s, so it runs at 60", dm_fps_state ? "a frame step in whole vsyncs" : "no engine frame limit the host writes and no present_paced profile");
+        if (v && DM_GAME_PRESENT_PACED && !dm_fps_lock_engine()) LOG("[nvn] 120 fps: no limiter to write, the profile paces by real time (present_paced): the game runs at the rate the frames take");
         __atomic_store_n(&g_fps_high, v, __ATOMIC_RELAXED);
     }
     return v;
@@ -3520,6 +3526,7 @@ static int fstep_hold(void) {
 static int fstep_kmax(int c, const char **why) {
     int t120 = fstep_t120(), kv = t120 ? 2 : 1, kmin = fstep_hz() / c;
     if (!fstep_hold()) { *why = "fps_hold off: frames are not held longer than the cap's vsyncs"; return kmin; }
+    if (DM_GAME_PRESENT_PACED && fps_high() && !dm_fps_state) { *why = "present_paced at 120 fps: the profile paces by real time, so a late frame is fewer frames and the hold stays at the cap's tick"; return kmin; }
     if (fps_high()) { *why = "120 fps: the game steps by its target, so a late frame steps down to 60 and no further"; return 2; }
     if (c == 40 && t120) { *why = "at 40 fps the hold falls back one tick to 30 fps (4 ticks of 1/120 s) and no further"; return 4; }
     if (kmin >= 2 * kv) { *why = "the 30 fps cap's display link runs at 30 Hz, where a hold of 3 would take 66.7 ms; late frames are shown at the next vsync of a 60 Hz link instead"; return 2 * kv; }

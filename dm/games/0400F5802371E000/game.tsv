@@ -35,3 +35,5 @@ shader_note	ELDEN RING Tarnished Edition shaders
 # ---- Graphics ----
 # the game calls nvnDeviceSetDepthMode with near = 0
 depth_mode	zero
+# CSFlipper hardcodes a 40 fps spin-wait cap (30 fps handheld) while stepping by real elapsed time (Game.IsVFRMode = 1)
+fps_target	60

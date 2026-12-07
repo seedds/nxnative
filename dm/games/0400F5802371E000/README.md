@@ -12,6 +12,7 @@ A Switch 2 game: base build `v0` (1.0.1), SDK 19.3.9 built for the Switch 2 (`Ou
 | `romfs_marker shader/shaderbdle.shaderbdlebnd.dcx`, `zip_store .dcx:.pck:.bk2:.metallib` | `game.tsv` | RomFS is 41.14 GB (115,848 entries) of DCX-compressed archives, Wwise `.pck` banks, and Bink 2 `.bk2` movies |
 | `shader_groups /shader/=shader` | `game.tsv` | shaders live in [FromSoftware's Switch 2 BND4 and DCX archives](../../../docs/reference/shaders.md#cgsb-nvn2-shaders-in-fromsoftwares-bnd4-and-dcx-archives) |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 |
+| `fps_target 60` | `game.tsv` | overrides [FromSoftware's `CSFlipper` 40 fps spin-wait cap](../../../docs/reference/frame-rate.md#fromsoftwares-csflipper-frame-time-table-found-by-its-lookup) (`DM_FPS_TARGET=0` restores the stock 40 fps docked / 30 fps handheld cap) |
 
 ## Shaders
 
@@ -22,6 +23,15 @@ A Switch 2 game: base build `v0` (1.0.1), SDK 19.3.9 built for the Switch 2 (`Ou
 - [CGSB NVN2 shaders in FromSoftware's BND4 and DCX archives](../../../docs/reference/shaders.md#cgsb-nvn2-shaders-in-fromsoftwares-bnd4-and-dcx-archives) — `DFLT` / `KRAK` DCX decoding, `BND4` (formats `0x54` / `0x74`, nested `.shaderbdle`) and `CGSB` NVN2 extraction in `shader_split.py`, plus `oodle_dcx` detection in `profile_guess.py`.
 - [Texture storage classes (`GetStorageClass`)](../../../docs/reference/nvn-objects.md#texture-storage-classes-getstorageclass) — fixed the boot OOM crash (`main+0x18cb844`) and world-load OOM crash (`main+0x2a23818`) by implementing `nvn_tex_storage_class` (`0x100` for NVN2 unified non-compressible memory, distinct classes for `COMPRESSIBLE` render targets/depth buffers).
 - [Domain shader storage buffer table (`DMSH_C0_SSBO_DS`)](../../../docs/reference/shaders.md#domain-shader-storage-buffer-table-dmsh_c0_ssbo_ds) — measured `DMSH_C0_SSBO_DS = 0x310` on the 33 domain shaders with `tep_s*` bindings and split `c0_ssbo_base(stage, mesh_kind)` in `nvn_mtl.m` so stage 4 distinguishes domain from mesh shaders.
+- [FromSoftware's `CSFlipper` frame-time table](../../../docs/reference/frame-rate.md#fromsoftwares-csflipper-frame-time-table-found-by-its-lookup) — automatic `engine`-bound lookup (`fps_target.py` + `hle_fpslock.c`) replacing the hardcoded 40/30 fps busy-wait cap with `fps_target 60`.
+
+## Frame rate
+
+The Switch 2 build hardcodes `CSFlipper::Execute` (`main+0x19d1a80`) to mode `13` (`40 fps`, `25.00 ms` docked) or mode `4` (`30 fps`, `33.33 ms` handheld / Quality) via a 10-float `.rodata` table (`main+0x344aa70`) and tight-spins on `nn::os::GetSystemTick()`, while simulation steps by real measured elapsed time (`Game.IsVFRMode = 1`). With `fps_target 60`, the host writes `0.01617 s` (`1/60 - 0.5 ms`) to the table so the host's display link paces frames at 60 Hz without spinning.
+
+Same-build A/B on an Apple M6 (16 GB, 1920×1080, chain `deecb36e0cae`), Stranded Graveyard standing gameplay:
+- Stock cap (`DM_FPS_TARGET=0`): `40.0 fps` (`p50 25.01 / p95 25.77 ms`), GPU `p50 15.76–15.90 ms`, CPU `8.05 W` (`201.2 mJ/frame`, `75–76%` P-core share).
+- `fps_target 60`: `59.6–60.0 fps` (`p50 16.64–16.68 / p95 17.35–17.52 ms`), GPU `p50 15.14–15.45 ms`, CPU `5.36–5.40 W` (`89.8–90.0 mJ/frame`, `51%` P-core share); title screen holds `60.0 fps` at `0.11 W` CPU energy (`1.8 mJ/frame`).
 
 ## Driving it on the Mac
 

@@ -1552,6 +1552,14 @@ Most service calls can be found before they crash, before the first boot or the 
 - **Fix:** `Context::Create` and `Context::Destroy` succeed and connect to nothing (`hle_net.c`). `Connection::Create` and the rest still fail, as they do with no network.
 - **Found on:** [DRAGON QUEST BUILDERS 2](../../dm/games/010042000A986000/README.md) (SDK 5.4.0). 53 of 82 games surveyed import the call.
 
+### Importing a server certificate needs no network
+
+- **Symptom:** the game crashes during startup on a null singleton of its online library, with no red line (JUMP FORCE: `CRASH sig=11 addr=0 pc=main+0x278b080 lr=main+0x284c158`, in `J5::J5LobbyNetworkManager`'s constructor, which reads `CS::CSSingleton<LC::LCManager>`'s instance and dereferences `+0x11b0`).
+- **Cause:** `ssl::Context::ImportServerPki` failed in the host's offline and `DM_NETWORK=lan` answers. Like `Context::Create`, it is a request to the console's own ssl service, which stores the certificate in the context with no network. JUMP FORCE's `LC::LCInterface::Initialize` (`main+0x2852420`) adds its trusted certificates (`CS::CSSslSocketSwitch::AddTrustedCerts`) before it creates `LC::LCManager`, and returns early when that fails.
+- **Fix:** offline and under `DM_NETWORK=lan`, `ImportServerPki` succeeds with a fresh non-zero ID and `RemovePki` succeeds (`hle_ssl.c`). The certificate is not kept, since no connection can be made to use it. `DM_NETWORK=online` is unchanged.
+- **Check:** `t_ssl`'s offline and LAN checks (`make -C dm/host/tests GAME=<id> ssl`).
+- **Found on:** JUMP FORCE Deluxe Edition (`0100183010F12000`, 1.00, SDK 7.7.0, build `D637D1DCFF836CB2`; no profile in the repository yet). Found by static analysis of `main`; open: not yet confirmed by a run.
+
 ### `EventFd` needs no network
 
 - **Symptom:** `abort` under `grpc_init` at startup, with no red line: `game called nn::diag abort: Result 0, call site sdk+0xb8fe8`, backtrace `sdk+0xba138 sdk+0x7bd670 sdk+0x777f30 main+0x21f0c80`, just after `fs mount _npln:` (Ocarina of Time).

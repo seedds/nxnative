@@ -330,7 +330,9 @@ static int offline_checks(const char *label, int lan) {
     CHECK(h_ssl_CtxCreate(g_ctx, 32) == RES_OK && h_nssl_CtxCreate(g_ctx, 32) == RES_OK && h_ssl_CtxPrivCreate(g_ctx, 32) == RES_OK, "a context's Create succeeds, as before");
     CHECK(h_ssl_CtxDestroy(g_ctx) == RES_OK && h_nssl_CtxDestroy(g_ctx) == RES_FAIL, "Destroy: C++ succeeds, the C interface fails, as before");
     CHECK(h_ssl_CtxId(g_ctx, &id) == RES_OK && id == 0 && h_nssl_CtxId(g_ctx, &id) == RES_FAIL, "IDs: the C++ getter 0 (the SDK's answer for a context it never created), C fails");
-    id = 7; CHECK(h_ssl_ImpSrv(g_ctx, &id, "x", 1, 1) == RES_FAIL && id == 0, "ImportServerPki fails with ID 0, as before");
+    id = 0; CHECK(h_ssl_ImpSrv(g_ctx, &id, "x", 1, 1) == RES_OK && id != 0, "ImportServerPki succeeds with a non-zero ID, as the ssl service does with no network");
+    { uint64_t id2 = 0; CHECK(h_ssl_ImpSrv(g_ctx, &id2, "x", 1, 1) == RES_OK && id2 != 0 && id2 != id, "each import gets its own ID"); }
+    CHECK(h_ssl_CtxRemovePki(g_ctx, id) == RES_OK, "RemovePki succeeds");
     CHECK(h_ssl_CnCreate(g_conn, g_ctx) == RES_FAIL && h_nssl_CnCreate(g_conn, g_ctx) == RES_FAIL, "Connection::Create fails, as before");
     CHECK(h_ssl_CnRead(g_conn, b, 4) == -1 && h_ssl_CnWrite(g_conn, b, 4) == -1, "the scalar Read / Write return -1, as before");
     CHECK(h_ssl_CnLastErr(g_conn, &r) == RES_FAIL && r == RES_FAIL, "GetLastError writes and returns the cut result, as before");

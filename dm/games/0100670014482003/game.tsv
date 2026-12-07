@@ -26,6 +26,7 @@ depth_mode	zero
 
 present_interval	display
 fps_target	60
+fps_present	120
 
 # The Revelations programs' shaders live under ACR/ (the base package's RomFS holds only AC2/; Revelations ships as DLC 2, the Lost Archive under ACR/penrose).
 shader_groups	/ACR/=acr

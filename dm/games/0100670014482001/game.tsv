@@ -22,5 +22,10 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# AC Brotherhood follows elapsed time like AC II: pace its window through the host's Frame rate setting (same keys as program 0).
+present_interval	display
+fps_target	60
+fps_present	120
+
 shader_groups	/ACB_PATCH/=acbpatch
 shader_note	Assassin’s Creed Brotherhood shaders

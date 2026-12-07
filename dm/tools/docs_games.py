@@ -34,7 +34,7 @@ def profile_labels(game, target):
     if target == '0':
         return []
     labels = [f'{target} fps target']
-    if game.get('fps_max', '60') == '120':
+    if game.get('fps_max', '60') == '120' or game.get('fps_present', '0') == '120':
         labels.append('120 fps option')
     heading = FRAME_RATE_HEADING.search((game.dir / 'README.md').read_text())
     if heading:

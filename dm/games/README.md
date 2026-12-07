@@ -231,6 +231,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Kirby Star Allies](01007E3006DDA000/README.md) | `01007E3006DDA000` | 4.0.0a | 4.4.1 | HAL Laboratory's engine (NintendoWare) | NVN | — |
 | [L.A. Noire](0100830004FB6000/README.md) | `0100830004FB6000` | 1.2 | 1.3.1 | Team Bondi's engine (Havok, FMOD) | NVN | [60 fps target](0100830004FB6000/README.md#frame-rate) |
 | [LEGO CITY UNDERCOVER](01003A30012C0000/README.md) | `01003A30012C0000` | 1.0.2 | 1.3.1 | Traveller's Tales' engine | NVN | [60 fps target](01003A30012C0000/README.md#frame-rate) |
+| [LEGO CITY UNDERCOVER (010085500130A000)](010085500130A000/README.md) | `010085500130A000` | 1.0.2 (provisional Mac profile) | 1.3.1 | Traveller's Tales' engine | NVN | — |
 | [LEGO Harry Potter Collection](010052A00B5D2000/README.md) | `010052A00B5D2000` | 1.0.1 | 5.4.0 | Traveller's Tales / Double Eleven | NVN | — |
 | [LEGO MARVEL Super Heroes](01006F600FFC8000/README.md) | `01006F600FFC8000` | 1.0.1 | 9.3.1 | Traveller's Tales' engine, Havok | NVN | [60 fps target](01006F600FFC8000/README.md#frame-rate) |
 | [LEGO Star Wars: The Skywalker Saga](010042D00D900000/README.md) | `010042D00D900000` | 1.10.0 | 12.3.6 | Traveller's Tales' engine | NVN | [60 fps target](010042D00D900000/README.md#frame-rate) |

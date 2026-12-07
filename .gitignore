@@ -15,6 +15,8 @@ dm/games/*/mesh_pairs.tsv
 dm/games/*/bf_want.tsv
 dm/games/*/c1_full.tsv
 dm/games/*/cb_extent.tsv
+# Prewarm manifests are stored gzipped; a plain one is never committed
+dm/games/*/pso_manifest.tsv
 # coverage.py data and its JSON report (pyproject.toml, [tool.coverage.run])
 .coverage
 .coverage.*

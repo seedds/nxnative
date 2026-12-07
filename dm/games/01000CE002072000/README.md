@@ -20,7 +20,7 @@ On the Mac: the boot, the title and the opening; the app is 7.8 GB, its Mac shad
 
 - The RomFS holds thousands of small CC4 `.dat` archives (the shader packages); their members are RFPK-compressed. `ttdat.py` reads the `-11` / `-12` / `-13` layouts (32-/64-bit name hashes) and decompresses RFPK; `shader_split.py` turns each BNSH / BAHS control section and code area into a key.
 - The split found the 7,257 keys above with no `[RED]` lines. The host's key (`hle_nvn.c` `nvn_ctl_lens` / `keys_hash`) uses the same `sha256(control + code)` over the same bytes, so every key the game asked for on the Mac run was found.
-- The prewarm list [`pso_manifest.tsv`](pso_manifest.tsv) has no prewarm rows (0 entries; only its header and comments); the host still prewarms the shader libraries (the Mac run's log: 1,767 shaders / 1 render pipeline in 108.6 ms). `c1_full.tsv` / `cb_extent.tsv` are generated per checkout by a full `dmsh_build.py` run and are not committed.
+- The prewarm list [`pso_manifest.tsv.gz`](pso_manifest.tsv.gz) has no prewarm rows (0 entries; only its header and comments); the host still prewarms the shader libraries (the Mac run's log: 1,767 shaders / 1 render pipeline in 108.6 ms). `c1_full.tsv` / `cb_extent.tsv` are generated per checkout by a full `dmsh_build.py` run and are not committed.
 
 ## Load time
 

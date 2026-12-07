@@ -27,11 +27,32 @@ struct AppSettingsView: View {
                         VStack(alignment: .leading, spacing: 10) {
                             pathRow(
                                 title: "Repository Root",
-                                placeholder: "Path to nxnative checkout",
+                                placeholder: state.hasBundledRepo ? "Built-in (bundled with NxNative.app)" : "Path to nxnative checkout",
                                 text: $state.repoRootPath,
-                                chooseDirectories: true
+                                chooseDirectories: true,
+                                trailingButton: state.hasBundledRepo && !state.repoRootPath.isEmpty
+                                    ? ("Use Bundled", { state.useBundledRepo() })
+                                    : nil
                             ) {
                                 state.runHealthCheck()
+                            }
+
+                            if state.hasBundledRepo && state.repoRootPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                if state.isPreparingBundledRepo {
+                                    Text("Preparing built-in nxnative build files…")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                } else if let err = state.bundledRepoError {
+                                    Text(err)
+                                        .font(.caption)
+                                        .foregroundStyle(.red)
+                                } else {
+                                    let commitNote = state.bundledCommit.map { " (\($0))" } ?? ""
+                                    Text("Using built-in nxnative build files\(commitNote). Leave empty to use the bundled copy, or choose a local checkout to override.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .fixedSize(horizontal: false, vertical: true)
+                                }
                             }
 
                             // A venv folder or an interpreter. Symlinks are kept: a venv's bin/python3 is a
@@ -188,6 +209,7 @@ struct AppSettingsView: View {
         chooseDirectories: Bool,
         keepSymlinks: Bool = false,
         selection: @escaping (URL) -> String = { $0.path },
+        trailingButton: (title: String, action: () -> Void)? = nil,
         onChanged: @escaping () -> Void
     ) -> some View {
         HStack(spacing: 10) {
@@ -209,6 +231,9 @@ struct AppSettingsView: View {
                     text.wrappedValue = selection(url)
                     onChanged()
                 }
+            }
+            if let trailingButton {
+                Button(trailingButton.title, action: trailingButton.action)
             }
         }
     }

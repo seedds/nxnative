@@ -13,6 +13,8 @@ struct FreshnessBadge: View {
             text = "Rebuild"; urgent = true
         case .behind(let n):
             text = "\(n) behind"; urgent = false
+        case .differentCommit:
+            text = "Update"; urgent = false
         case .notInHistory:
             text = "Other branch"; urgent = false
         case .current, .unknown:
@@ -50,7 +52,7 @@ struct FreshnessLine: View {
         switch freshness {
         case .current: return "checkmark.circle.fill"
         case .shadersStale: return "exclamationmark.triangle.fill"
-        case .behind, .notInHistory: return "clock.arrow.circlepath"
+        case .behind, .differentCommit, .notInHistory: return "clock.arrow.circlepath"
         case .unknown: return "questionmark.circle"
         }
     }
@@ -59,7 +61,7 @@ struct FreshnessLine: View {
         switch freshness {
         case .current: return .green
         case .shadersStale: return .orange
-        case .behind, .notInHistory, .unknown: return .secondary
+        case .behind, .differentCommit, .notInHistory, .unknown: return .secondary
         }
     }
 }

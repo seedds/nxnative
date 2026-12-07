@@ -128,6 +128,8 @@ SWITCH_BINDING = [
     ('snowdrop_pools', '', {'what': "Snowdrop's three page pools' compact address ranges for unentitled iOS", 'now': 'game', 'goal': 'game', 'purpose': 'address space',
      'why': "the rewriter gates the allocator in any build (snowdrop_pools.py) and hle_svc.c keeps the native 12 GB on Mac and entitled iOS; the compact sizes apply only to an unentitled iPhone's alias region, a platform limit"}),
     ('present_interval', '', {'what': 'one frame per display tick', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'right only for games whose logic does not count frames'}),
+    ('present_paced', '', {'what': '120 fps without an engine limiter to write', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': 'true only of an engine that paces by the real time a frame took; a fixed-step engine would run fast without the limiter'}),
     ('fps_hold', '', {'what': 'no frame held past the cap', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': "the game's pacing"}),
     ('fps_target', '', {'what': 'frame rate target', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'a choice per game'}),
     ('fps_max', '', {'what': '120 fps ceiling', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate', 'why': 'enabled per game only after verifying its speed at 120 against 60 over the same inputs'}),

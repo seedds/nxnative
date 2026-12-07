@@ -2497,6 +2497,17 @@ static void acq_wait_unref(acq_wait_t *aw) {
 static int variable_timer(uint64_t due) {
     return due && (!mtl_link_active() || mtl_link_stalled() || mtl_link_rate() < 60);
 }
+// An explicit present rate above 60 (DM_PRESENT_HZ=120, the launcher's 120: dm/games/settings.py FPS_CHOICE_ENV) is paced here, at the frame's START, and
+// the present is immediate (nvn_mtl.m present_now): a finished frame held to a deadline (presentAtTime:, presentAfterMinimumDuration:) sits for up to one
+// period with its input already sampled, and a minimum duration rounds each frame up to a whole number of refreshes, which on a screen whose rate does not
+// divide 8.333 ms (a 160 or 320 Hz panel) is two refreshes, 12.5 ms. A wait before the frame's work costs no input-to-photon latency: the input is sampled
+// right after it. The deadline advances by exactly one period; a new period, a fresh window, or more than one period behind restarts it one period out,
+// with no catch-up burst (the semantics of nvn_pace, nvn_pace.h, which the present keeps for its target).
+static int present_hz_explicit(void) {
+    static int hz = -1;
+    if (hz < 0) { const char *e = getenv("DM_PRESENT_HZ"); hz = e ? atoi(e) : 0; }
+    return hz > 60;
+}
 static int acq_pace_ready(const win_t *o, uint64_t at) {
     if (!dm_detclock_enabled()) {
         int snap = mtl_snap_on();
@@ -2505,7 +2516,8 @@ static int acq_pace_ready(const win_t *o, uint64_t at) {
         else if (present_unpaced(o)) {}
         else if (snap && mtl_link_active() && mtl_link_stalled()) { if (at > now_ns()) return 0; }
         else if (mtl_link_active()) { if (!link_ready(o)) return 0; }
-        else { if (at > now_ns()) return 0; }
+        else { if (at > now_ns()) return 0;
+               if (present_hz_explicit() && o->acq_due > now_ns()) return 0; }   // the frame's start deadline, before its work (acq_pace_do)
         if (!present_unpaced(o) && !mtl_present_screen_ready()) return 0;
     } else {
         det_pace_init();
@@ -2556,7 +2568,14 @@ static int acq_pace_do(win_t *o, uint64_t at, uint64_t timeout_ns, uint64_t dead
             }
         } else {
             follow = 0;
-            if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+            if (present_hz_explicit()) {   // an explicit present rate above 60: its deadline paces the frame's START here, before the work, and the present is immediate (nvn_mtl.m present_now)
+                // One deadline per queue, not per texture: with three active swap chain textures o->avail[idx] is read only every third acquire, so a deadline stored per
+                // texture would be two periods stale when its texture comes round and would never bind (nvn_pace_start, nvn_pace.h).
+                uint64_t due = o->acq_due_period == period ? o->acq_due : 0, t = now_ns(), w = nvn_pace_start(&due, t, period);
+                at = t + w; wait = w;
+                if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
+                o->acq_due = due; o->acq_due_period = period;   // after the wait: an acquire that timed out above leaves the deadline for the next attempt
+            } else if (wait) { *waited = 1; if (deadline < at) { sleep_until_ns(deadline); return 0; } sleep_until_ns(at); }
         }
         if (!present_unpaced(o)) {
             uint64_t sw = 0;

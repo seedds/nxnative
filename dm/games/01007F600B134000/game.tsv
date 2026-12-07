@@ -10,7 +10,9 @@ ipa	AssassinsCreedRemastered.ipa
 app_category	public.app-category.games
 
 # ---- Versions ----
-build	v0	1.0.0	main=10ac5e3aefdf16d10130195845171cee	subsdk1=11975fb8bdba5b7bf8128785e47dc9d5	subsdk2=41097c438a36afd2e879fa6f5e0f0850	sdk=26ffb122262ca25e4c016c0af2f92a29
+# nro0 and nro1 are the two game NROs the RomFS holds (AC III, Liberation): the builds patches.py's cut is keyed to. The host loads the
+# modules `modules` lists; these two it loads at run time.
+build	v0	1.0.0	main=10ac5e3aefdf16d10130195845171cee	subsdk1=11975fb8bdba5b7bf8128785e47dc9d5	subsdk2=41097c438a36afd2e879fa6f5e0f0850	sdk=26ffb122262ca25e4c016c0af2f92a29	nro0=498a4cdf2ff18306e12f976e4d584dd0	nro1=a969763cd820d79a6cce031b323261e1
 package	v0
 shader_versions	v0
 
@@ -31,7 +33,12 @@ sys_resource	0x0
 # ---- Frame rate ----
 # AC III requests two vblanks per frame. Both games normally step by elapsed time,
 # so the host can pace presentation at the selected rate. See README.md, Frame rate.
+# fps_max is the ceiling the launcher's Frame rate row may offer. Neither game has a
+# frame limit the host can write (hle_fpslock.c, the Scimitar engine in nro0/nro1), so
+# 120 is held by the host's presents alone: fps_present, which is what offers it.
 fps_target	60
+fps_max	120
+fps_present	120
 present_interval	display
 
 # ---- Shader split ----

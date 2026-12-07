@@ -355,6 +355,20 @@ private func gzipTest(_ text: String) -> Data {
                "selecting User 1 clears account.user preference")
         unsetenv("DM_SAVE")
         failed += checkLauncherLayout(LauncherModel(mac.settings, defaults: d), defaults: d)
+        // A choice that sets more than one variable (launcher.json's env_set: the Frame rate row's 120 and Uncapped, Assassin's Creed III Remastered's Mac list): the
+        // whole set goes into the environment, and the row's other values are cleared, so a changed choice leaves none of the last one's pacing behind
+        let fpsFile = try! JSONDecoder().decode(SettingsFile.self, from: Data(contentsOf: URL(fileURLWithPath: CommandLine.arguments[3])))
+        let fpsRow = fpsFile.settings.first { $0.env == "DM_FPS_TARGET" }!
+        expect(fpsRow.options!.map { $0[0] } == ["30", "60", "120", "uncapped"] && fpsRow.envSet?["120"]?["DM_PRESENT_HZ"] == "120" && fpsRow.envSet?["uncapped"]?["DM_PRESENT_VSYNC"] == "0",
+               "the Frame rate row offers 120 and Uncapped, each with its whole set")
+        let fpsModel = LauncherModel(fpsFile.settings, defaults: UserDefaults(suiteName: suite)!)
+        fpsModel.values["DM_FPS_TARGET"] = "uncapped"; fpsModel.apply()
+        expect(String(cString: getenv("DM_FPS_TARGET")) == "0" && String(cString: getenv("DM_PRESENT_HZ")) == "0" && String(cString: getenv("DM_PRESENT_LINK")) == "0" && String(cString: getenv("DM_PRESENT_VSYNC")) == "0",
+               "Uncapped sets the pacer off and the display sync off")
+        fpsModel.choose(fpsRow, "120")
+        expect(String(cString: getenv("DM_PRESENT_HZ")) == "120" && getenv("DM_PRESENT_VSYNC") == nil,
+               "120 sets its own set and clears Uncapped's DM_PRESENT_VSYNC")
+        for key in ["DM_FPS_TARGET", "DM_PRESENT_HZ", "DM_PRESENT_LINK", "DM_PRESENT_SCREEN", "DM_PRESENT_VSYNC", "DM_PRESENT_INTERVAL"] { unsetenv(key) }
         print("launcher storage: \(failed) failed")
         exit(failed == 0 ? 0 : 1)
     }

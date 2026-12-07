@@ -12,11 +12,11 @@ On an Apple M6 Mac running macOS 27.2.1, Assassin's Creed III reached the cave e
 
 ## Frame rate
 
-In AC III 1.0.0, `DisplayOptions::Init` in `nro0` sets NVN's present interval to 2 (`+0x85bc4c`). Liberation initializes it to 1 in `nro1` (`+0x83d90c`). Both games start in elapsed-time mode in `SystemLoop::UpdateSystemClock`, which computes the simulation step from the change in CPU ticks. Liberation's `ExoticEagle` state selects a fixed 24 fps step and the engine waits on its own tick deadline in that mode.
+In AC III 1.0.0, `DisplayOptions::Init` in `nro0` sets NVN's present interval to 2 (`+0x85bc4c`). Liberation initializes it to 1 in `nro1` (`+0x83d90c`). Both games start in elapsed-time mode in `SystemLoop::UpdateSystemClock`, which computes the simulation step from the change in CPU ticks. Liberation's mode-2 arm waits on a deadline built from a fixed 15.6666 ms frame period (`nro1+0x7751288`, 63.83 fps), which no host frame-rate setting got past: [patches.py](patches.py) cuts it to 2.0 ms behind an original-bytes guard, so the host's pace decides there too. Liberation's `ExoticEagle` state selects a fixed 24 fps step and the engine waits on its own tick deadline in that mode.
 
-The [profile](game.tsv) uses the host's [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode). The launcher's **Frame rate** defaults to 60 fps and also offers 30 fps. The setting is shared by both games and works at the presentation boundary. Both engines keep their own simulation clocks.
+Neither game has a frame limit the host can write (`hle_fpslock.c`), so the profile sets `fps_present 120` and the [Frame rate](../../../docs/settings.md#frame-rate) row holds 120 by presenting alone: **120 fps** makes the host pace each frame's start to a 1/120 s deadline and present at once, and **Uncapped** (Mac) turns the display's sync off as well. The launcher's **Frame rate** defaults to 60 fps and also offers 30 fps; the setting is shared by both games and works at the presentation boundary. Both engines keep their own simulation clocks.
 
-On the M6, the AC III opening cave held 59–60 fps at the new cap, with a median frame time of 16.66 ms versus 33.33 ms with the original interval. The NPCs took about nine seconds to walk into the cave at either cap when loading the same save and leaving Desmond still. In the steady cave, the host reported about 1.6 W of CPU power at 60 fps, versus 0.8–0.9 W at the original 30 fps.
+On the M6, the AC III opening cave held 59–60 fps at the 60 fps cap, with a median frame time of 16.66 ms versus 33.33 ms with the original interval. The NPCs took about nine seconds to walk into the cave at either cap when loading the same save and leaving Desmond still. In the steady cave, the host reported about 1.6 W of CPU power at 60 fps, versus 0.8–0.9 W at the original 30 fps. At 120 the pacer's deadline is 8.333 ms, and on the 320 Hz panel Uncapped ran at 320–336 fps against 159.6 fps with the display sync left on. 120 and Uncapped have not been measured on an iPhone.
 
 Liberation reached the Abstergo introduction with its original interval and with the 60 fps cap. Its menu was already near 60 fps. The introductory sequence still produced long frames in both runs.
 
@@ -31,4 +31,5 @@ Press J (A) on the launcher title, select the game, then press J to play it. In 
 ## Open
 
 - Later AC III gameplay, Liberation after the Abstergo introduction and downloadable content still need playtests.
+- A 60 against 120 fps comparison over the same inputs, and Liberation past the introduction at either, still needs a run; the two games step by elapsed time, which is why the present rate does not change their speed.
 - iPhone boot, rendering and memory usage remain unverified.

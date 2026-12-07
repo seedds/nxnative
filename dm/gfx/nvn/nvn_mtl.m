@@ -30821,6 +30821,16 @@ static id<MTLTexture> present_copy(id<MTLTexture> src, int k, uint64_t ticket) {
     return v;
 }
 static int g_pq_used_q4 = 1;   // presenting thread only: 1 when the last committed present ran on g_q4, 0 on g_pq4 (drains across queue switches for shared g_fx_present)
+// Deadline pacing for an explicit present rate above 60 (DM_PRESENT_HZ, the launcher's 120) is enforced at the frame's START in the acquire (hle_nvn.c acq_pace_do),
+// so this present is immediate: the acquire sleeps until the frame's deadline, the game samples input and draws after that wait, and the finished frame goes to the
+// compositor at once. Holding the finished frame until the deadline instead (presentAtTime:) cost up to one period of input-to-photon latency, its input having been
+// sampled before the frame's work. presentAfterMinimumDuration rounded every frame up to whole refreshes: on the 160 Hz panel (6.25 ms refreshes) 8.333 ms became
+// 12.5 ms, 80 fps. The 30 and 60 caps keep that minimum duration; DM_PRESENT_HZ=0 (uncapped), the display link (target_ts > 0) and period 0 present at once too.
+static int present_deadline_paced(double period) {
+    static int hz = -1;
+    if (hz < 0) { const char *e = getenv("DM_PRESENT_HZ"); hz = e ? atoi(e) : 0; }
+    return hz > 60 && period > 0;
+}
 static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint64_t frame, uint64_t ticket, const int crop[4], uint64_t ev_val, unsigned flags, id<CAMetalDrawable> supplied, double target_ts, double latch_ts, uint64_t snap_v, uint64_t pin_serial, int *pin_handed) {
     t_present_vi = (flags & PRESENT_VI_HDR) != 0;
     t_present_origin_ll = (flags & PRESENT_ORIGIN_LL) != 0;
@@ -30889,7 +30899,14 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
     CAMetalLayer *layer = (__bridge CAMetalLayer *)front_metal_layer();
     if (!layer) return 0;
 #if TARGET_OS_OSX
-    if (!layer.displaySyncEnabled) layer.displaySyncEnabled = YES;   // Windowed mode follows the display's vsync to prevent tearing
+    // DM_PRESENT_VSYNC=0 (the launcher's Uncapped choice, dm/games/settings.py FPS_CHOICE_ENV): presents are not tied to the screen's refresh, so the layer's sync
+    // no longer pins a fast frame to whole refreshes (159.6 fps, two refreshes a frame, on a 320 Hz panel). Unset or non-zero keeps windowed mode on the display's
+    // vsync to prevent tearing. Off costs the sync (a tear is possible) and more power; nextDrawable may still return nil after allowsNextDrawableTimeout, which
+    // drops that present (return 0 below).
+    static int vsync_off = -1;   // read once, like the neighbouring switches: 0 = off, anything else (or unset) = on
+    if (vsync_off < 0) { const char *e = getenv("DM_PRESENT_VSYNC"); vsync_off = e && !strcmp(e, "0");
+        if (vsync_off) MLOG("present: display sync off (DM_PRESENT_VSYNC=0): presents are not tied to the screen's refresh"); }
+    layer.displaySyncEnabled = vsync_off ? NO : YES;   // off: presents are not tied to the screen; on: windowed mode follows the display's vsync, as before
 #endif
     hdr_layer_update(src.pixelFormat);   // DM_HDR: the layer the window's route wants, and the screen's headroom
     present_pipeline(layer.pixelFormat, present_route(src.pixelFormat, layer.pixelFormat));   // Same as the original path: the first frame compiles the pipeline before taking the drawable
@@ -31046,8 +31063,8 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     {
         [q signalDrawable:dr];
-        if (target_ts > 0) [dr present];
-        else if (period > 0) [dr presentAfterMinimumDuration:period]; else [dr present];
+        if (target_ts > 0 || period <= 0 || present_deadline_paced(period)) [dr present];
+        else [dr presentAfterMinimumDuration:period];
     }
 #endif
     (void)frame;

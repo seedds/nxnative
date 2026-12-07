@@ -8,6 +8,7 @@
 #include "dm_lan_peers.h"
 #if __has_include("game_profile.h")
 #include "game_profile.h"   // the game host has a profile (DM_GAME_ID); the separate Mac launcher does not
+#include "hle.h"            // dm_control_read: the game's control data
 #endif
 #include <stdio.h>
 #include <arpa/inet.h>
@@ -31,6 +32,8 @@ enum {
     LAN_RETRY_MS = 5000,                 // a failed validation waits this long times its failures in a row (at most 6)
     LAN_RECHECK_MS = 15000,              // a validated peer is asked again after this long; replays are this far apart
     LAN_FAILS = 2,                       // rechecks in a row that fail before a validated peer leaves the roster
+    LAN_LCID_MAX = 8,                    // nn::ns::ApplicationControlProperty's u64 LocalCommunicationId[8]
+    LAN_NACP_LCID = 0x30b0,              // ... at this offset of control.nacp
 };
 
 typedef struct { uint32_t index, addr, mask; int wifi; } lan_if;
@@ -43,6 +46,7 @@ typedef struct {
 typedef struct {
     char name[64];      // Bonjour service name, the key; empty when unused
     char id[17];        // TXT nxid, which the resolve and the HTTP answer must repeat
+    char title[17];     // TXT nxtitle, which they must repeat too: this game's, or another's that shares a LocalCommunicationId
     uint32_t addr;      // validated address in network order; 0 until the service answered
     uint16_t port;      // resolved port in network order
     int busy, fails, reconfirmed;
@@ -56,6 +60,9 @@ static dispatch_queue_t g_queue;
 static const void *g_queue_key = &g_queue_key;
 static int g_running, g_advertise;
 static char g_instance[64], g_id[24], g_title[24];
+static uint64_t g_lcid[LAN_LCID_MAX];           // this game's LocalCommunicationIds, each once
+static int g_nlcid;
+static char g_lcid_text[LAN_LCID_MAX * 17];     // TXT nxlcid: the same, 16 uppercase hex digits each, comma separated
 // The socket path reads this snapshot without dispatching onto the discovery queue for each packet.
 static pthread_mutex_t g_route_lock = PTHREAD_MUTEX_INITIALIZER;
 static lan_routes g_routes;
@@ -170,16 +177,38 @@ static void republish(void) {
     }
 }
 
-// The instance name and TXT: a random ID for this process, and the title ID the host was built for (DM_GAME_ID, the
-// base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle). Peers of another game, or
-// another protocol version, are not this room. The Mac launcher has no profile: it only asks for access.
+// The LocalCommunicationIds of the game's control data that name a network, each once, in their order: not 0 (an unused
+// entry) and not -1 (AutoLocalCommunicationId, which stands for the first entry).
+static void lcid_set(const uint64_t *ids, int n) {
+    g_nlcid = 0;
+    g_lcid_text[0] = 0;
+    for (int i = 0; i < n && g_nlcid < LAN_LCID_MAX; i++) {
+        int seen = !ids[i] || ids[i] == UINT64_MAX;
+        for (int j = 0; j < g_nlcid && !seen; j++) seen = g_lcid[j] == ids[i];
+        if (seen) continue;
+        size_t len = strlen(g_lcid_text);
+        snprintf(g_lcid_text + len, sizeof g_lcid_text - len, "%s%016llX", g_nlcid ? "," : "", (unsigned long long)ids[i]);
+        g_lcid[g_nlcid++] = ids[i];
+    }
+}
+
+// The instance name and TXT: a random ID for this process, the title ID the host was built for (DM_GAME_ID, the
+// base game's, which the app's DMTitleID repeats; a bare dmhost on the Mac has no bundle), and the LocalCommunicationIds
+// this game's nn::ldn can use: those of its control data, the first, which AutoLocalCommunicationId stands for, replaced
+// by the program ID when it is 0 or there is no control data, as hle_ldn.c resolves it. Peers of another protocol
+// version are not this room, nor those of another game unless the two share a LocalCommunicationId (lcid_shared). The
+// Mac launcher has no profile: it only asks for access.
 static void ensure_instance(void) {
     if (g_instance[0]) return;
     snprintf(g_id, sizeof g_id, "%08x%08x", arc4random(), arc4random());
     snprintf(g_instance, sizeof g_instance, "nxnative-%s", g_id);
+    uint64_t ids[LAN_LCID_MAX] = { 0 };
 #ifdef DM_GAME_ID
     snprintf(g_title, sizeof g_title, "%s", DM_GAME_ID);
+    if (dm_control_read(LAN_NACP_LCID, ids, sizeof ids, NULL, 0)) memset(ids, 0, sizeof ids);
+    if (!ids[0]) ids[0] = DM_GAME_PROGRAM_ID;
 #endif
+    lcid_set(ids, LAN_LCID_MAX);
     if (strlen(g_title) != 16 || strspn(g_title, "0123456789abcdefABCDEF") != 16) g_title[0] = 0;
     for (char *p = g_title; *p; p++) if (*p >= 'a' && *p <= 'f') *p -= 'a' - 'A';
 }
@@ -221,8 +250,8 @@ static void svc_publish(lan_svc *k, uint32_t addr, const char *why) {
     if (k->addr == addr) return;
     char ip[INET_ADDRSTRLEN];
     if (addr) {
-        fprintf(stderr, "lan: http peer %s instance=%s iface=%s%s\n", ip_text(addr, ip),
-                k->id, g_wifi_name, k->addr ? " (address changed)" : "");
+        fprintf(stderr, "lan: http peer %s instance=%s title=%s iface=%s%s\n", ip_text(addr, ip),
+                k->id, k->title, g_wifi_name, k->addr ? " (address changed)" : "");
     } else if (why) {
         fprintf(stderr, "lan: http removed %s reason=%s\n", ip_text(k->addr, ip), why);
     }
@@ -376,8 +405,9 @@ static void serve(nw_connection_t c) {
 }
 
 // ---------------------------------------------------------------- HTTP: validating a discovered service
-// TXT before any connection: only this protocol and version, this game, a well-formed ID that the service name
-// carries, and not this process. Anything else on _http._tcp (printers, cameras, other apps) is never contacted.
+// TXT before any connection: only this protocol and version, this game or one that shares a LocalCommunicationId with it,
+// a well-formed ID that the service name carries, and not this process. Anything else on _http._tcp (printers, cameras,
+// other apps) is never contacted.
 static int txt_value(nw_txt_record_t txt, const char *key, char *out, size_t n) {
     __block int found = 0;
     out[0] = 0;
@@ -392,13 +422,30 @@ static int txt_value(nw_txt_record_t txt, const char *key, char *out, size_t n) 
     });
     return found;
 }
-static int txt_match(nw_txt_record_t txt, const char *name, char *id_out) {
+// On Horizon a game's nn::ldn networks and scans name a LocalCommunicationId of its control data
+// (AutoLocalCommunicationId the first, hle_ldn.c), so two games meet only on an ID both list, as Pokemon Scarlet and
+// Violet are reported to (#3807). A peer's nxlcid that is not 1 to LAN_LCID_MAX IDs of 16 uppercase hex digits shares
+// nothing.
+static int lcid_shared(nw_txt_record_t txt) {
+    char list[LAN_LCID_MAX * 17];
+    if (!g_nlcid || !txt_value(txt, "nxlcid", list, sizeof list)) return 0;
+    int shared = 0;
+    for (const char *p = list;; p += 17) {
+        if (strspn(p, "0123456789ABCDEF") != 16 || (p[16] && p[16] != ',')) return 0;
+        uint64_t v = strtoull(p, NULL, 16);
+        for (int j = 0; j < g_nlcid; j++) shared |= g_lcid[j] == v;
+        if (!p[16]) return shared;
+    }
+}
+static int txt_match(nw_txt_record_t txt, const char *name, char *id_out, char *title_out) {
     char proto[32], ver[8], want_ver[8], id[17], title[24], path[64];
     if (!txt || !txt_value(txt, "nxproto", proto, sizeof proto) || strcmp(proto, DM_LAN_PROTO)) return 0;
     snprintf(want_ver, sizeof want_ver, "%d", DM_LAN_VERSION);
     if (!txt_value(txt, "nxver", ver, sizeof ver) || strcmp(ver, want_ver)) return 0;
     if (!txt_value(txt, "nxid", id, sizeof id) || strlen(id) != 16 || strspn(id, "0123456789abcdef") != 16) return 0;
-    if (!g_title[0] || !txt_value(txt, "nxtitle", title, sizeof title) || strcmp(title, g_title) || !strcmp(id, g_id)) return 0;
+    if (!g_title[0] || !txt_value(txt, "nxtitle", title, sizeof title) || strlen(title) != 16 ||
+        strspn(title, "0123456789ABCDEF") != 16 || !strcmp(id, g_id)) return 0;
+    if (strcmp(title, g_title) && !lcid_shared(txt)) return 0;
     if (!txt_value(txt, "path", path, sizeof path) || strcmp(path, DM_LAN_HTTP_PATH)) return 0;
     char expect[32];
     snprintf(expect, sizeof expect, "nxnative-%s", id);
@@ -411,7 +458,20 @@ static int txt_match(nw_txt_record_t txt, const char *name, char *id_out) {
         if (!n || strcmp(suffix + 2 + n, ")")) return 0;
     }
     memcpy(id_out, id, sizeof id);
+    memcpy(title_out, title, 17);
     return 1;
+}
+
+// A browsed service takes a slot under its name, with the ID and title its TXT gave.
+static void svc_admit(lan_svc *k, const char *name, const char *id, const char *title) {
+    snprintf(k->name, sizeof k->name, "%s", name);
+    memcpy(k->id, id, sizeof k->id);
+    memcpy(k->title, title, sizeof k->title);
+}
+// A later TXT of the service (its resolve) must still match and name the same ID and title.
+static int svc_txt_same(const lan_svc *k, nw_txt_record_t txt) {
+    char id[17], title[17];
+    return txt_match(txt, k->name, id, title) && !strcmp(id, k->id) && !strcmp(title, k->title);
 }
 
 static void svc_release(lan_svc *k) {
@@ -496,7 +556,7 @@ static int http_whole(NSData *acc, int closed, NSData **body) {
     return 1;
 }
 
-// The answer must be this protocol's JSON naming the same instance as the TXT record and the same title.
+// The answer must be this protocol's JSON naming the same instance and title as the TXT record.
 static int answer_ok(NSData *body, const lan_svc *k) {
     id obj = body ? [NSJSONSerialization JSONObjectWithData:body options:0 error:nil] : nil;
     if (![obj isKindOfClass:NSDictionary.class]) return 0;
@@ -506,7 +566,7 @@ static int answer_ok(NSData *body, const lan_svc *k) {
         && [version isKindOfClass:NSNumber.class] && CFGetTypeID((__bridge CFTypeRef)version) != CFBooleanGetTypeID()
         && [version isEqualToNumber:@(DM_LAN_VERSION)]
         && [instance isKindOfClass:NSString.class] && [instance isEqualToString:@(k->id)]
-        && [title isKindOfClass:NSString.class] && [title isEqualToString:@(g_title)];
+        && [title isKindOfClass:NSString.class] && [title isEqualToString:@(k->title)];
 }
 
 static void svc_read(lan_svc *k, nw_connection_t c, uint32_t addr, NSMutableData *acc) {
@@ -590,11 +650,10 @@ static void svc_service(DNSServiceRef ref, DNSServiceFlags flags, uint32_t index
     (void)flags; (void)fullname;
     lan_svc *k = context;
     if (k->resolve != ref) return;
-    char id[17];
     size_t host_len = !error && host ? strlen(host) : 0;
     nw_txt_record_t txt = !error && len && bytes ? nw_txt_record_create_with_bytes(bytes, len) : nil;
     if (error || index != g_wifi_index || host_len <= 7 || strcasecmp(host + host_len - 7, ".local.") ||
-        !port || !txt_match(txt, k->name, id) || strcmp(id, k->id)) {
+        !port || !svc_txt_same(k, txt)) {
         svc_done(k, 0, error ? dns_why(error) : "resolve");
         svc_kick();
         return;
@@ -676,9 +735,9 @@ static void svc_update(nw_browse_result_t old_r, nw_browse_result_t new_r) {
         wifi = nw_interface_get_index(iface) == g_wifi_index;
         return !wifi;
     });
-    char id[17];
+    char id[17], title[17];
     nw_txt_record_t txt = wifi ? nw_browse_result_copy_txt_record_object(new_r) : nil;
-    int eligible = txt_match(txt, name, id);
+    int eligible = txt_match(txt, name, id, title);
     for (int i = 0; i < LAN_SVC_MAX; i++) {
         lan_svc *k = &g_svc[i];
         if (strcmp(k->name, name)) continue;
@@ -695,8 +754,7 @@ static void svc_update(nw_browse_result_t old_r, nw_browse_result_t new_r) {
         if (!k) return;
         svc_clear(k, NULL);
     }
-    snprintf(k->name, sizeof k->name, "%s", name);
-    memcpy(k->id, id, sizeof k->id);
+    svc_admit(k, name, id, title);
 }
 
 // ---------------------------------------------------------------- HTTP: start and stop on the Wi-Fi interface
@@ -743,6 +801,18 @@ static nw_browser_t browse_start(void) {
     return browser;
 }
 
+// The TXT this game advertises; nxlcid only when its control data lists an ID.
+static nw_txt_record_t advert_txt(void) {
+    nw_txt_record_t txt = nw_txt_record_create_dictionary();
+    char ver[8];
+    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
+    const char *keys[][2] = { { "txtvers", "1" }, { "nxproto", DM_LAN_PROTO }, { "nxver", ver }, { "nxid", g_id }, { "nxtitle", g_title },
+                              { "path", DM_LAN_HTTP_PATH }, { "nxlcid", g_lcid_text } };
+    for (size_t k = 0; txt && k < sizeof keys / sizeof keys[0]; k++)
+        if (keys[k][1][0]) nw_txt_record_set_key(txt, keys[k][0], (const uint8_t *)keys[k][1], strlen(keys[k][1]));
+    return txt;
+}
+
 static void http_start(void) {
     if (!g_running || !g_advertise || !g_wifi || g_http_refused || g_listener || g_http_due) return;
     ensure_instance();
@@ -755,11 +825,7 @@ static void http_start(void) {
     nw_parameters_t lp = http_params();
     nw_listener_t listener = lp ? nw_listener_create(lp) : nil;
     nw_advertise_descriptor_t ad = nw_advertise_descriptor_create_bonjour_service(g_instance, DM_LAN_SERVICE, "local.");
-    nw_txt_record_t txt = nw_txt_record_create_dictionary();
-    char ver[8];
-    snprintf(ver, sizeof ver, "%d", DM_LAN_VERSION);
-    const char *keys[][2] = { { "txtvers", "1" }, { "nxproto", DM_LAN_PROTO }, { "nxver", ver }, { "nxid", g_id }, { "nxtitle", g_title }, { "path", DM_LAN_HTTP_PATH } };
-    for (size_t k = 0; txt && k < sizeof keys / sizeof keys[0]; k++) nw_txt_record_set_key(txt, keys[k][0], (const uint8_t *)keys[k][1], strlen(keys[k][1]));
+    nw_txt_record_t txt = advert_txt();
     if (!listener || !ad || !txt) { http_error(nil, 1); return; }
     nw_advertise_descriptor_set_txt_record_object(ad, txt);
     nw_listener_set_advertise_descriptor(listener, ad);

@@ -244,6 +244,7 @@ static id<MTLResidencySet> g_res, g_snap_res;   // g_snap_res: the present snaps
 typedef struct { CFTypeRef o; int add; } res_op;
 static res_op *g_res_q; static size_t g_res_qn, g_res_qcap;   // under g_res_mu
 static pthread_mutex_t g_res_commit_mu = PTHREAD_MUTEX_INITIALIZER;   // taken before g_res_mu, never inside it
+static _Atomic uint64_t g_res_alloc_bytes;   // last committed g_res.allocatedSize (safe to read outside g_res_commit_mu)
 // Residency by command buffer (PR #2715). No residency set is attached to a queue: every command buffer names the host's sets itself, a Metal 4 one in cb_end just before its end (a
 // begin drops a command buffer's sets), a classic one in cl_cb when it is made, the present's also its drawable's layer set. With g_res attached to both queues instead, as it was,
 // Ocarina of Time with guest files on fell in about half its launches into a state where the driver wired memory 53,000-93,000 times a second (IOGPUScheduler::freeToWireSysMemory
@@ -865,7 +866,7 @@ static void mem_pressure_event(int lv) {   // lv: 0 normal, 1 warn, 2 critical (
 #endif
     int act = lv && mp_act_level() && lv >= mp_act_level();
     MLOG("[mem] memory pressure %s: system free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB; residency set %llu MB; headroom %s; %s", lv == 2 ? "critical" : lv ? "warn" : "back to normal",
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0), room,
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)m.compressed, (unsigned long long)m.file, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), room,
          act ? "trimming at the next submission" : lv ? "no trim at this level here" : "");
     if (act) { int cur = atomic_load(&g_mp_want); while (lv > cur && !atomic_compare_exchange_weak(&g_mp_want, &cur, lv)) {} }
 }
@@ -928,6 +929,7 @@ static void res_commit_retiring(NSArray<id<MTLAllocation>> *staging) { @autorele
         uint64_t t0 = commit_now();
         for (size_t i = 0; i < n; i++) { if (q[i].add) [g_res addAllocation:(__bridge id<MTLAllocation>)q[i].o]; else [g_res removeAllocation:(__bridge id<MTLAllocation>)q[i].o]; }
         [g_res commit];
+        atomic_store_explicit(&g_res_alloc_bytes, (uint64_t)g_res.allocatedSize, memory_order_relaxed);
         dt = commit_now() - t0;
         pthread_mutex_lock(&g_res_mu); g_rs_commits++; g_rs_commit_ns += dt; pthread_mutex_unlock(&g_res_mu);
     }
@@ -5565,8 +5567,9 @@ static id<MTLBuffer> up_alloc(size_t n, size_t *off) {
 }
 // Memory pressure asked for a trim (mem_pressure_event): at a submission's start, on the submit thread, which owns the upload slots, before anything of the submission is encoded. What goes
 // is what no frame needs and nothing waits for: the recycled render-target heaps waiting for a target (rh_trim_n), every packaged texture's spare (spare_trim), uploaded textures unused for
-// 30 s (pkg_evict_idle), the staging blocks of upload slots with no batch open or in flight, and completed deferred releases. Each trim is logged with what it freed and the system's free memory after it
-static uint64_t pkg_evict_idle(unsigned *n_out);
+// 30 s (pkg_evict_idle; 5 s on critical pressure), the staging blocks of upload slots with no batch open or in flight, and completed deferred releases. Each trim is logged with what it freed and the system's free memory after it
+enum { PKG_IDLE_DS = 300, PKG_IDLE_CRIT_DS = 50, PKG_SWEEP_DS = 100 };   // deciseconds: 30 s normal/warn idle threshold, 5 s on critical pressure (> 3x 1.5 s pool-mark probe interval), 10 s periodic sweep
+static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out);
 static uint64_t geo_big_trim(uint64_t idle, unsigned *n_out);
 static void mem_trim(void) {
     int lv = atomic_exchange(&g_mp_want, 0);
@@ -5577,7 +5580,8 @@ static void mem_trim(void) {
     unsigned rn = 0; uint64_t rb = rh_trim_n(1, &rn);
     unsigned sn = 0; uint64_t sb = spare_trim(1, &sn);   // every packaged texture's spare (NvPkg)
     movie_trim(1);   // idle direct-upload movie staging buffers
-    unsigned en = 0; uint64_t eb = pkg_evict_idle(&en);   // uploaded textures nothing used for 30 s
+    uint32_t idle_ds = lv >= 2 ? PKG_IDLE_CRIT_DS : PKG_IDLE_DS;
+    unsigned en = 0; uint64_t eb = pkg_evict_idle(idle_ds, &en);   // uploaded textures idle for 30 s (5 s on critical pressure)
     g_sweep_last = g_tu_now;   // pkg_sweep runs right after mem_trim; avoid a back-to-back scan on the same submission
     unsigned gn = 0; uint64_t gb = geo_big_trim(0, &gn);   // completed geometry scratch blocks waiting in the pool
     unsigned qn = 0; uint64_t qb = ubq_trim(0, &qn); (void)qn; (void)qb;   // idle submit-time uniform snapshot slabs
@@ -5597,9 +5601,9 @@ static void mem_trim(void) {
     res_commit();
     atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, rb + sb + eb + gb + ub);
     sys_mem_t m = sys_mem();
-    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle 30 s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
-         lv == 2 ? "critical" : "warn", rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
-         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0));
+    MLOG("[mem] memory pressure trim (%s): recycled render-target heaps %u, %llu MB; packaged textures' spares %u, %llu MB; uploaded textures idle %u s %u, %llu MB (of %u packages: used lately %u, sparse / placed / a view %u, GPU-written %u, held %u); geometry scratch %u, %llu MB; upload staging blocks %u, %llu MB (freed when their submission completes); deferred releases drained %lu, still waiting for the GPU %lu; %.1f ms; system free %llu MB, wired %llu MB, residency set %llu MB",
+         lv == 2 ? "critical" : "warn", rn, (unsigned long long)(rb >> 20), sn, (unsigned long long)(sb >> 20), idle_ds / 10, en, (unsigned long long)(eb >> 20), g_evict_why[0], g_evict_why[1], g_evict_why[2], g_evict_why[3], g_evict_why[4], gn, (unsigned long long)(gb >> 20), un, (unsigned long long)(ub >> 20), d0 > d1 ? d0 - d1 : 0, d1, (clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / 1e6,
+         (unsigned long long)m.free, (unsigned long long)m.wired, (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20));
 }
 
 // Deswizzle parameter blocks and sparse page tables: cut sequentially from a 64 KB (or larger) shared-storage block; a full block is replaced by a new one, and the old block is released lazily by fence
@@ -8528,7 +8532,7 @@ void mtl_mem_stat(unsigned long long frame, unsigned long long rss_mb) {
     if (sm.ok) { char pl[220]; mem_pressure_said(pl, sizeof pl);
         MLOG("system memory at frame %llu: free %llu MB, wired %llu MB, compressed %llu MB, file-backed %llu MB, purgeable %llu MB, of %llu MB; residency set %llu MB; %s", frame,
              (unsigned long long)sm.free, (unsigned long long)sm.wired, (unsigned long long)sm.compressed, (unsigned long long)sm.file, (unsigned long long)sm.purgeable, (unsigned long long)sm.total,
-             (unsigned long long)(g_res ? g_res.allocatedSize >> 20 : 0), pl); }
+             (unsigned long long)(atomic_load_explicit(&g_res_alloc_bytes, memory_order_relaxed) >> 20), pl); }
     { void mtl_vc_stats(unsigned *, uint64_t *, uint64_t *, uint64_t *), mtl_tb2_stats(uint64_t *, uint64_t *, uint64_t *, uint64_t *, uint64_t *); uint64_t mtl_tex_mis_count(void); unsigned vn; uint64_t vh, vm, vu, tb, tm, tf, tc, tcb;
       mtl_vc_stats(&vn, &vh, &vm, &vu); mtl_tb2_stats(&tb, &tm, &tf, &tc, &tcb);
       MLOG("texture views by Metal texture (vc_get): %u textures hold cached views; %llu views reused, %llu made in total (%llu could not be cached); texture buffers bound as 2D rows for wrapped 1D fetches %llu times, %llu made, %llu failed, %llu copied into aligned rows (%llu MB) "
@@ -17032,6 +17036,21 @@ static int warm_mp_level(void) {
     }
     return TARGET_OS_IPHONE ? 1 : 2;   // matches mp_act_level(): warn+critical on iOS, critical-only on macOS (swaps)
 }
+static uint64_t warm_budget_floor(uint64_t avail0, int is_ios) {
+    if (!avail0) return 0;
+    uint64_t floor = avail0 - avail0 / 4;   // spend at most 25% of starting headroom on upfront prewarm
+    if (is_ios) {
+        // iOS has no swap and a hard per-app jetsam ceiling: keep 7/8 of starting headroom free
+        // (up to a 7 GiB gameplay reserve) so 6-8 GiB devices do not spend ~2 GiB of permanent
+        // compiled-pipeline RAM before heavy area loads, while 12-16 GiB iPads still keep the 25% budget (#3561, #3625).
+        uint64_t ios_floor = avail0 - avail0 / 8;
+        uint64_t reserve = 7ull << 30;
+        if (ios_floor > reserve) ios_floor = reserve;
+        if (ios_floor > floor) floor = ios_floor;
+    }
+    if (avail0 > (1ull << 30) && floor < (1ull << 30)) floor = 1ull << 30;
+    return floor;
+}
 static void warm_budget_begin(int active) {
     atomic_store(&g_warm_budget_stop, 0);
     int on = active && !g_pre_tool;
@@ -17039,14 +17058,7 @@ static void warm_budget_begin(int active) {
     int lv = on ? warm_mp_level() : 0;
     atomic_store(&g_warm_mp_level, lv);
     atomic_store(&g_warm_mp0, warm_mp_count(lv));
-    uint64_t floor = 0;
-    if (on) {
-        uint64_t avail0 = warm_avail_bytes();
-        if (avail0 > 0) {
-            floor = avail0 - avail0 / 4;   // spend at most 25% of starting headroom on upfront prewarm
-            if (avail0 > (1ull << 30) && floor < (1ull << 30)) floor = 1ull << 30;
-        }
-    }
+    uint64_t floor = on ? warm_budget_floor(warm_avail_bytes(), TARGET_OS_IPHONE) : 0;
     atomic_store(&g_warm_avail_floor, floor);
     atomic_store(&g_warm_avail_next_ns, 0);
 }
@@ -18830,9 +18842,8 @@ static void seen_stamp_used(uint32_t now, int clear) {
 // walk either (used_tu), when it is not sparse, placed or bound as a view, the GPU never wrote its storage (gws_owned) nor stored writes into it (stored), and no pin, sharing-table entry or
 // serial that took its texture over holds it. Everything naming the copy lets go together: its serials' entries (live and ghost via own_drop_where_locked), its g_pkg_share entry, each texture
 // ID's views, the view cache, and the pool-table entries (marked evicted so a pool walk leaves the ID its stand-in or dummy until a shader reads it; a bind makes it again at once). Submit thread
-enum { PKG_IDLE_DS = 300, PKG_SWEEP_DS = 100 };   // deciseconds: 30 s idle threshold, 10 s periodic sweep on small devices
 static _Atomic uint64_t g_evict_n, g_evict_bytes;
-static uint64_t pkg_evict_idle(unsigned *n_out) { @autoreleasepool {
+static uint64_t pkg_evict_idle(uint32_t idle_ds, unsigned *n_out) { @autoreleasepool {
     unsigned n = 0; uint64_t bytes = 0; uint32_t now = g_tu_now;
     if (n_out) *n_out = 0;
     NSMutableArray<NvPkg *> *pkgs = [NSMutableArray array]; NSHashTable *seen = [NSHashTable hashTableWithOptions:NSPointerFunctionsOpaqueMemory | NSPointerFunctionsOpaquePersonality];
@@ -18856,7 +18867,7 @@ static uint64_t pkg_evict_idle(unsigned *n_out) { @autoreleasepool {
     memset(g_evict_why, 0, sizeof g_evict_why); g_evict_why[0] = (unsigned)pkgs.count;
     for (NvPkg *pk in pkgs) { uintptr_t k = (uintptr_t)(__bridge void *)pk, u = (uintptr_t)nvn_hm_get(&last, &k);
         uint32_t last_use = u ? (uint32_t)(u - 1) : 0;
-        if (!u || now < last_use || now - last_use < PKG_IDLE_DS) { g_evict_why[1]++; continue; }
+        if (!u || now < last_use || now - last_use < idle_ds) { g_evict_why[1]++; continue; }
         if (pk->sparse || pk->ps || pk->view || !pk->tex || pk->tex.heap || !pk->mem || !pk->size) { g_evict_why[2]++; continue; }
         if (pk->stored || pk->movie_gen || gws_owned(pk->mem, pk->mem + pk->size)) { g_evict_why[3]++; continue; }
         [victims addObject:pk]; }
@@ -18905,10 +18916,12 @@ static void pkg_sweep(void) {
         if (g_sweep_on) MLOG("uploaded textures nothing used for %d s are freed every %d s, not only at memory pressure (%s)", PKG_IDLE_DS / 10, PKG_SWEEP_DS / 10, e && *e ? "DM_NVN_TEX_EVICT_IDLE" : "Metal's working set under 6 GB");
     }
     int mp_lv = mp_act_level();
-    int under_pressure = mp_lv && atomic_load_explicit(&g_mp_cur, memory_order_relaxed) >= mp_lv;
+    int mp_cur = atomic_load_explicit(&g_mp_cur, memory_order_relaxed);
+    int under_pressure = mp_lv && mp_cur >= mp_lv;
     if ((!g_sweep_on && !under_pressure) || (g_sweep_last && g_tu_now >= g_sweep_last && g_tu_now - g_sweep_last < PKG_SWEEP_DS)) return;
     g_sweep_last = g_tu_now;
-    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); unsigned n = 0; uint64_t b = pkg_evict_idle(&n);
+    uint32_t idle_ds = (under_pressure && mp_cur >= 2) ? PKG_IDLE_CRIT_DS : PKG_IDLE_DS;
+    uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); unsigned n = 0; uint64_t b = pkg_evict_idle(idle_ds, &n);
     if (!n) return;
     if (!g_sweep_on) {
         atomic_fetch_add(&g_mp_trims, 1); atomic_fetch_add(&g_mp_freed, b);

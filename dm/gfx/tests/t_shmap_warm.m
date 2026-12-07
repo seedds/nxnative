@@ -345,6 +345,17 @@ int main(void) { @autoreleasepool {
     warm_budget_begin(1);
     EXPECT_EQ("warm_budget_begin keeps 75% floor when avail0 <= 1 GiB", (long long)(600ull << 20), (long long)atomic_load(&g_warm_avail_floor));
 
+    // Pure warm_budget_floor() contract across macOS (25% spend) and iOS (12.5% spend up to a 7 GiB reserve, 25% above 9.33 GiB).
+    EXPECT_EQ("warm_budget_floor returns 0 for 0 headroom", 0, (long long)warm_budget_floor(0, 1));
+    EXPECT_EQ("macOS warm_budget_floor uses 75% at 8 GiB", (long long)(6ull << 30), (long long)warm_budget_floor(8ull << 30, 0));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 800 MiB", (long long)(700ull << 20), (long long)warm_budget_floor(800ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor uses 87.5% at 1.2 GiB (1050 MiB > 1 GiB)", (long long)(1050ull << 20), (long long)warm_budget_floor(1200ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor clamps 1.05 GiB to 1 GiB floor", (long long)(1ull << 30), (long long)warm_budget_floor(1075ull << 20, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 87.5% at 6 GiB (768 MiB spend)", (long long)((6ull << 30) - (768ull << 20)), (long long)warm_budget_floor(6ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor keeps 7 GiB at 8 GiB (1 GiB spend)", (long long)(7ull << 30), (long long)warm_budget_floor(8ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor holds 7 GiB reserve at 9 GiB", (long long)(7ull << 30), (long long)warm_budget_floor(9ull << 30, 1));
+    EXPECT_EQ("iOS warm_budget_floor restores 75% (3 GiB spend) at 12 GiB", (long long)(9ull << 30), (long long)warm_budget_floor(12ull << 30, 1));
+
     // macOS default pressure level (2 = critical only) ignores warn and trips on critical.
     g_test_avail_bytes = 4ull << 30;
     warm_budget_begin(1);

@@ -22896,9 +22896,20 @@ static int fb_mode(void) {
 }
 static inline void fb_pass_sync(void) { uint64_t p = g_stat_pass + !g_enc; if (p != g_fb_pass) { g_fb_pass = p; g_fb_wmask = g_fb_rmask = g_fb_dread = g_fb_dwrote = 0; g_fb_dread_pool = 0; } }
 static void fb_ds_note_write(uint32_t planes) { fb_pass_sync(); g_fb_dwrote |= planes; }
+static void fb_ds_before_write(uint32_t planes);
+static uint64_t g_fb_dsplit_ser, g_fb_dsplit_n, g_fb_dsplit_sub;   // the depth serial of a reader/writer ping-pong, its consecutive read-after-write pass ends in one submission, and that submission
+// Both ends of the ping-pong count: the rule's read-after-write end (a read-only draw sampling what an earlier draw wrote) and the writer's fb_ds_before_write end (dread set by an
+// earlier reader). Two consecutive ends on one serial promote to a live snapshot whatever barriers or clears fall between them: a game that clears or barriers its depth target
+// per pass used to reset the detector every time, so the promotion never fired and the pass split on every draw (Link's Awakening's shadow passes, issue #3755).
+static void fb_dsplit_note(uint64_t ser) {
+    if (!ser) return;
+    if (g_fb_dsplit_ser == ser && g_fb_dsplit_sub == g_sub_serial) g_fb_dsplit_n++;
+    else { g_fb_dsplit_ser = ser; g_fb_dsplit_n = 1; g_fb_dsplit_sub = g_sub_serial; }
+}
 static void fb_ds_before_write(uint32_t planes) {
     if (g_enc && (planes & g_fb_dread)) {
         g_fb_split++; g_fb_split_pool += g_fb_dread_pool; rp_end(); fb_pass_sync();
+        fb_dsplit_note(R.rt.depth ? R.rt.depth->serial : 0);
     }
 }
 // A snapshot's shape: a single-level 2D texture for a view of the attachment's level alone, else the sampled view's type, size of its base level, layers and levels (fb_prepare)
@@ -22925,11 +22936,10 @@ static fb_cache_t *fb_snap_live(uint64_t ser, int lv, int sl, const fb_shape_t *
     }
     return NULL;
 }
-static uint64_t g_fb_dsplit_ser, g_fb_dsplit_bar, g_fb_dsplit_sub;   // last (depth serial, barrier, submission) where fb_depth_rule ended a pass for a read-only draw
+static void fb_snap_invalidate(uint64_t ser);
 static void fb_snap_invalidate(uint64_t ser) {
     if (!ser) return;
     for (int i = 0; i < 8; i++) if (g_fbc[i].ser == ser) g_fbc[i].bar = ~0ull;
-    if (g_fb_dsplit_ser == ser) g_fb_dsplit_ser = 0;
 }
 static fb_cache_t *fb_snap_shape(uint64_t ser, int lv, int sl, const fb_shape_t *k, int force, int *fresh) {
     fb_cache_t *e = NULL;
@@ -23452,15 +23462,15 @@ static void fb_depth_rule(__unsafe_unretained NvShader *fs, uint32_t dsw) {
     if (!fb_depth_on()) { g_fb_dread |= FB_DS_BOTH; return; }
     // Resolve a clear before sampling its plane, including a clear that has not reached an encoder yet.
     uint32_t earlier = g_enc ? g_fb_dwrote : (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
-    int repeat_split = g_fb_mode == 1 && g_fb_dsplit_ser == dser && g_fb_dsplit_bar == g_fb_bar && g_fb_dsplit_sub == g_sub_serial;
+    int repeat_split = g_fb_mode == 1 && g_fb_dsplit_ser == dser && g_fb_dsplit_n >= 2 && g_fb_dsplit_sub == g_sub_serial;
     for (int q = 0; q < ns; q++) {
         if (slot_planes[q] & dsw) {
             if (!fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 0)) direct |= slot_planes[q];
         } else if (g_enc && (slot_planes[q] & earlier) && !(direct & slot_planes[q]) &&
                    (fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 1) ||
                     (repeat_split && fb_depth_snap(fs, &fs->rf.b[slot[q]], stid[q], dser, 0)))) {
-            // Either reuse an already-live snapshot (0 splits, 0 copies), or—on a repeated read-after-write split at the same
-            // cache-invalidating barrier—promote to a live snapshot once so interleaved depth writers and readers stop ping-ponging.
+            // Either reuse an already-live snapshot (0 splits, 0 copies), or—once the ping-pong's two ends have met twice in this submission (fb_dsplit_note)—promote to a live
+            // snapshot so interleaved depth writers and readers stop ping-ponging.
         } else {
             direct |= slot_planes[q];
         }
@@ -23468,7 +23478,7 @@ static void fb_depth_rule(__unsafe_unretained NvShader *fs, uint32_t dsw) {
     earlier = g_enc ? g_fb_dwrote : (R.clear_d ? FB_DS_DEPTH : 0) | (R.clear_s ? FB_DS_STENCIL : 0);
     if (direct & earlier & ~dsw) {
         g_fb_split++; g_fb_dsplit++; rp_flush(); fb_pass_sync();
-        g_fb_dsplit_ser = dser; g_fb_dsplit_bar = g_fb_bar; g_fb_dsplit_sub = g_sub_serial;
+        fb_dsplit_note(dser);
         if (g_fb_dsplit == 1 || g_fb_dsplit == 1000 || g_fb_dsplit % 100000 == 0)
             MLOG("same-pass depth sampling: pass end #%llu, shader %s samples the depth/stencil plane of ser=%llu written earlier (frame %llu pass %llu)", (unsigned long long)g_fb_dsplit,
                  fs->key, (unsigned long long)dser, (unsigned long long)atomic_load(&g_cur_frame), g_stat_pass);

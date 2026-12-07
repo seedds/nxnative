@@ -1318,24 +1318,26 @@ static void depth_readonly_reuse_case(NvProg *pr) {
       memcpy(clr_ops, &h, 8); memcpy(clr_ops + 8, &cd, sizeof cd); op_hdr end = {OP_END, 8}; memcpy(clr_ops + h.size, &end, 8); mtl_exec(clr_ops); }
     R.clear_d = 0; R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; fb_ds_note_write(FB_DS_DEPTH); S.ds.dw = 0;
     fb_prepare(pr);
-    CHECK(!g_enc && g_fb_n == 0 && g_fb_dsplit == dsplits + 2,
-          "an unbarriered depth clear invalidates the live snapshot");
-    // Repeated read-after-write ping-pong at the same barrier (with non-sampling depth writers in between) promotes on the second split to a live snapshot so later draws stay in one pass.
+    // The writer's own end is the second consecutive end on this serial, so this reader promotes: the clear invalidates the live snapshot and the reader takes a fresh one across it, with no split.
+    CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsplit == dsplits + 1 && g_fb_dsnaps == copies + 3,
+          "an unbarriered depth clear invalidates the live snapshot and the next reader promotes to a fresh one across it");
+    // Repeated read-after-write ping-pong (with non-sampling depth writers in between) promotes to a live snapshot so later draws stay in one pass. Both ends of the ping-pong count and
+    // barriers or clears between them do not reset it (issue #3755), so a new barrier below still finds the serial promoted: the first reader takes a fresh snapshot, the rest reuse it.
     g_fb_bar++; g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
     fb_prepare(pr);   // non-sampling depth writer
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
-    fb_prepare(pr);   // split #1 at this barrier: no live snapshot yet, reads directly
-    CHECK(!g_enc && g_fb_n == 0 && g_fb_dread && g_fb_dsplit == dsplits + 3 && g_fb_dsnaps == copies + 2,
-          "first read-after-write split at a barrier still reads directly without copying");
+    fb_prepare(pr);   // first reader at the new barrier: already promoted, takes a fresh snapshot across it
+    CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsplit == dsplits + 1 && g_fb_dsnaps == copies + 4,
+          "a promoted serial stays promoted across a new barrier: the first reader takes a fresh snapshot without a split");
+    id<MTLTexture> promoted = g_fb_use[0];
     g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
     fb_prepare(pr);   // non-sampling depth writer in next pass (same barrier, no 0x10)
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
-    fb_prepare(pr);   // split #2 at same barrier: promotes to a live snapshot
-    CHECK(!g_enc && g_fb_n == 1 && !g_fb_dread && g_fb_dsnaps == copies + 3,
-          "second read-after-write split at the same barrier promotes to a live depth snapshot");
-    id<MTLTexture> promoted = g_fb_use[0];
+    fb_prepare(pr);   // second reader: reuses the snapshot the first reader took
+    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == promoted && !g_fb_dread && g_fb_dsnaps == copies + 4,
+          "the next reader reuses the promoted snapshot in one open pass");
     g_fb_pass = UINT64_MAX;
     R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
     S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;
@@ -1343,12 +1345,52 @@ static void depth_readonly_reuse_case(NvProg *pr) {
     CHECK(g_enc && !g_fb_dread, "non-sampling depth writer stays in the same pass after promotion");
     S.ds.dw = 0; S.tex[1][0] = 653; g_args_gen[1]++;
     fb_prepare(pr);   // subsequent depth reader reuses the promoted snapshot with zero splits
-    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == promoted && !g_fb_dread && g_fb_dsnaps == copies + 3,
+    CHECK(g_enc && g_fb_n == 1 && g_fb_use[0] == promoted && !g_fb_dread && g_fb_dsnaps == copies + 4,
           "subsequent depth reader reuses the promoted snapshot with zero pass splits");
     R.rt.depth = NULL; S.ds.dt = S.ds.dw = 0; S.tex[1][0] = 0; rp_end();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "read-only depth reuse submission completed without error");
     mtl_tex_release(&output); mtl_tex_release(&depth);
     printf("depth read-only live reuse: %s\n", before == failed ? "PASS" : "FAIL");
+}
+// Issue #3755 (Link's Awakening): a shadow pass of depth-writing draws, each preceded by a read-only draw that samples the same depth attachment. The promotion counts both ends of the
+// ping-pong and does not reset at barriers or clears, so whichever of the four patterns below it runs under, the serial promotes once and the six writer draws cost one read-after-write
+// split and one snapshot; the dynamic-bindings writer additionally takes the conservative ordering path (fs->rf.dyn) and its pass splits double.
+static void la_pingpong_case(NvProg *pr) {
+    static const char *names[] = {"no barrier", "game barrier per pair", "unbarriered clear per pass", "dynamic-bindings writer"};
+    for (int variant = 0; variant < 4; variant++) {
+        int before = failed; NvShader *fs = pr->sh[1]; fs->rf.b[0].reg = 0;
+        tex_t output, depth; target(&output, 99950 + variant); target(&depth, 99952 + variant); mtl_reg_tex(655 + variant, &depth, NULL);
+        state_reset(); memset(&R, 0, sizeof R); mtl_sub_begin();
+        R.has_rt = 1; R.rt.n = 1; R.rt.color[0] = &output; S.tex[1][0] = 655 + variant; S.chmask.mask = 0xffffffffu;
+        clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth;
+        uint64_t splits0 = g_fb_split, dsplits0 = g_fb_dsplit, snaps0 = g_fb_dsnaps;
+        int dyn_was = fs->rf.dyn;
+        if (variant == 3) fs->rf.dyn = 1;
+#define REOPEN() do { if (!g_enc) { R.clear_d = 0; R.rt.depth = NULL; clear(MTLClearColorMake(0, 0, 0, 1)); R.rt.depth = &depth; } } while (0)
+        for (int i = 0; i < 6; i++) {
+            // The game renders continuously: the pass stays open across draws, and a draw the host ended is followed by the game's next draw reopening it.
+            if (variant == 1) { uint8_t ops[64] = {0}; op_hdr h = {OP_BARRIER, 16}; int32_t bits = NVN_BARRIER_ORDER_PRIMITIVES_BIT | NVN_BARRIER_ORDER_FRAGMENTS_BIT;
+                memcpy(ops, &h, 8); memcpy(ops + 8, &bits, 4); op_hdr end = {OP_END, 8}; memcpy(ops + 16, &end, 8); mtl_exec(ops); }
+            if (variant == 2) { uint8_t ops[64] = {0}; op_hdr h = {OP_CLEAR_DS, 8 + sizeof(p_clear_ds)}; p_clear_ds cd = {.depth = 1.0f, .depth_mask = 1};
+                memcpy(ops, &h, 8); memcpy(ops + 8, &cd, sizeof cd); op_hdr end = {OP_END, 8}; memcpy(ops + 16, &end, 8); mtl_exec(ops); }
+            REOPEN();
+            S.ds.dt = 1; S.ds.dw = 0; S.tex[1][0] = 655 + variant; g_args_gen[1]++;   // read-only sampler of the attachment
+            fb_prepare(pr);
+            REOPEN();
+            S.ds.dw = 1; S.tex[1][0] = 0; g_args_gen[1]++;                            // depth writer
+            fb_prepare(pr);
+        }
+#undef REOPEN
+        fs->rf.dyn = dyn_was;
+        uint64_t splits = g_fb_split - splits0, dsplits = g_fb_dsplit - dsplits0, snaps = g_fb_dsnaps - snaps0;
+        printf("la ping-pong [%s]: %lu pass splits, %lu read-after-write splits, %lu snapshots over 6 writer draws\n", names[variant], splits, dsplits, snaps);
+        CHECK(dsplits == 1 && snaps == 1 && splits >= (variant == 3 ? 8u : 4u),
+              "the serial promotes once: one read-after-write split and one snapshot over six writer draws in every pattern");
+        (void)before;
+        R.rt.depth = NULL; S.ds.dt = S.ds.dw = 0; S.tex[1][0] = 0; rp_end();
+        CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "la ping-pong submission completed without error");
+        mtl_tex_release(&output); mtl_tex_release(&depth);
+    }
 }
 // A draw that samples the depth attachment after an earlier draw of its pass wrote depth, and writes none itself, ends the pass first (Red Dead Redemption's cloud fog); one that samples
 // it first in its pass leaves the pass open, and a later draw that writes depth then ends it (g_fb_dread)
@@ -1811,6 +1853,7 @@ int main(int argc, char **argv) { @autoreleasepool {
     depth_readonly_reuse_case(pr);
     depth_rect_case(pr);
     depth_after_write_case(pr,0); depth_after_write_case(pr,1);
+    la_pingpong_case(pr);
     for (int pending = 0; pending < 2; pending++) for (int stencil = 0; stencil < 2; stencil++) { real_depth_snap_case(pr, 1, stencil, pending); real_depth_snap_case(pr, 0, stencil, pending); }
     depth_array_snap_case(lib);
     pending_clear_case(pr);

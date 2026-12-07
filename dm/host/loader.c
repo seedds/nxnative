@@ -533,6 +533,7 @@ static void read_layout(module_t *m, const char *dir) {
         else if (!strcmp(key, "FROMSOFT_FLIPPER_TABLE")) m->fromsoft_flipper_table = v;
         else if (!strcmp(key, "FROMSOFT_FLIPPER_COUNT")) m->fromsoft_flipper_count = (uint32_t)v;
         else if (!strcmp(key, "FPS_STARTUP_INTERVAL")) m->fps_startup_interval = v;
+        else if (!strcmp(key, "FPS_CUT_MODE")) m->fps_cut_mode = v;
         else if (!strcmp(key, "LIQUID_RENDER_PERIOD")) m->liquid_render_period = v;
         else if (!strcmp(key, "MONOLITH_INTERVAL")) m->monolith_interval = v;
         else if (!strcmp(key, "ALIAS_CUT")) {
@@ -602,13 +603,29 @@ static void install_fps_state(module_t *m) {
     g_fstep_t120 = m->fstep_t120;
     g_fstep_variable = m->fstep_variable;
 }
+static int g_fps_cut_active;
+int dm_fps_cut_active(void) { return g_fps_cut_active; }
 // The settings in the state page, written when the game starts (main.c, after host loading): on iOS the loading runs at app launch, before the launcher has set DM_FPS_TARGET and
 // DM_RENDER_SCALE (Launcher.swift), and nothing reads the page before the game runs
 void dm_fps_state_apply(void) {
-    // Set the startup interval after the launcher's settings are in place.
-    // The engine reads this once, before deriving its wait and present timing.
+    // Set the startup interval or runtime 60 fps cut mode after the launcher's settings are in place.
+    g_fps_cut_active = 0;
     for (int i = 0; i < g_nmod; i++) {
         module_t *m = &g_mod[i];
+        if (m->fps_cut_mode && !m->native_fps_blocked) {
+            const char *e = getenv("DM_FPS_TARGET");
+            int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
+            const char *src = e ? "DM_FPS_TARGET" : "game profile fps_target";
+            uint8_t on = t == 60 ? 1 : 0;
+            m->base[m->fps_cut_mode] = on;
+            g_fps_cut_active = 1;
+            if (t == 60)
+                LOG("%s: 60 fps patch enabled (%s)", m->name, src);
+            else if (t == 0 || t == 30)
+                LOG("%s: 60 fps patch off; original 30 fps timing kept (%s)", m->name, src);
+            else
+                LOG("[RED] %s: DM_FPS_TARGET=%s: runtime frame-rate patch supports 0, 30 or 60 fps; keeping original timing", m->name, e);
+        }
         if (!m->fps_startup_interval || m->native_fps_blocked) continue;
         const char *e = getenv("DM_FPS_TARGET");
         int t = e ? atoi(e) : DM_GAME_FPS_TARGET;
@@ -687,10 +704,11 @@ static void install_key_page(module_t *m) {
     for (int k = 0; k < KEY_N; k++) if (!page[m->key_idx[k]]) die("%s: key page entry %d is 0 (host key not created) -- the game would read TSD slot 0", m->name, k);
     if (mprotect(m->base + m->key_page_off, m->key_page_size, PROT_READ)) die("%s key page mprotect", m->name);
     if (m->fps_state_off) install_fps_state(m);
-    if (m->fps_startup_interval || m->liquid_render_period) {
-        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period;
+    if (m->fps_startup_interval || m->liquid_render_period || m->fps_cut_mode) {
+        int n = (m->fps_startup_interval != 0) + (m->liquid_render_period != 0) + (m->fps_cut_mode != 0);
+        uint64_t off = m->fps_startup_interval ? m->fps_startup_interval : m->liquid_render_period ? m->liquid_render_period : m->fps_cut_mode;
         uint64_t patch = m->patch_off < 0 ? (m->back_off ? m->back_off : m->image_size) : (uint64_t)m->patch_off;
-        if (m->fps_state_off || (m->fps_startup_interval && m->liquid_render_period) ||
+        if (m->fps_state_off || n > 1 ||
             off != m->key_page_off + m->key_page_size || off > UINT32_MAX || off >= patch || off > m->size - 4)
             die("%s: engine timing page out of range", m->name);
     }

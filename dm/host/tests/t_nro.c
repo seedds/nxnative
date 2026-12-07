@@ -89,6 +89,41 @@ static void alias_cuts(void) {
     puts("ALIAS_CUT read_layout and undo_alias_cuts (restore at 64 GB, keep on small alias / DM_KEEP_ALIAS_CUTS, mismatch abort): OK");
 }
 
+static void fps_cut_mode_test(void) {
+    char dir[] = "/tmp/dm_fps_cut_XXXXXX";
+    assert(mkdtemp(dir));
+    char path[256]; snprintf(path, sizeof path, "%s/main.fixups.tsv", dir);
+    FILE *f = fopen(path, "w"); assert(f);
+    fputs("# PATCH_OFF\t0x10000\n# KEY_PAGE_OFF\t0x8000\n# KEY_PAGE_SIZE\t0x4000\n"
+          "# TEXT_END\t0x4000\n# RO_OFF\t0x4000\n# DATA_OFF\t0x4000\n"
+          "# KEY_K18_IDX\t0\n# KEY_KTLS_IDX\t1\n# KEY_KTLR_IDX\t2\n# KEY_KGATE_IDX\t3\n"
+          "# FPS_CUT_MODE\t0xc000\n", f);
+    fclose(f);
+    module_t m = {0}; strcpy(m.name, "main");
+    read_layout(&m, dir);
+    unlink(path); rmdir(dir);
+    assert(m.fps_cut_mode == 0xc000);
+
+    uint8_t img[0x10000] = {0};
+    m.base = img; m.size = sizeof img;
+    module_t *saved_mod = g_mod; int saved_n = g_nmod;
+    g_mod = &m; g_nmod = 1;
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 1 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "30", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "0", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    setenv("DM_FPS_TARGET", "120", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 1);
+    m.native_fps_blocked = 1; img[0xc000] = 0;
+    setenv("DM_FPS_TARGET", "60", 1); dm_fps_state_apply();
+    assert(img[0xc000] == 0 && dm_fps_cut_active() == 0);
+    unsetenv("DM_FPS_TARGET");
+    g_mod = saved_mod; g_nmod = saved_n; g_fps_cut_active = 0;
+    puts("FPS_CUT_MODE read_layout and dm_fps_state_apply (60/30/0/120 and native_fps_blocked): OK");
+}
+
 struct dm_flags g_flag;
 uint64_t now_ns(void) { return 0; }
 void gate_register(uint64_t a, const char *k, int n, uint64_t o) { (void)a; (void)k; (void)n; (void)o; }
@@ -156,6 +191,7 @@ int main(void) {
     fps_40();
     fps_variable();
     alias_cuts();
+    fps_cut_mode_test();
     rtld_manual_lookup();
     FILE *manifest = tmpfile(); assert(manifest);
     fputs("# NRO manifest\n\nrefused 00 128\n", manifest);

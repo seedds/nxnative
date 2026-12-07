@@ -124,9 +124,11 @@ def check_sword_shield_period_table(module, start):
 
 
 # Both profiles opt in. Initialize both periods before the app can select
-# them again, then select the existing 60 Hz entry for each slot.
+# them again, then select the existing 60 Hz entry for each slot when
+# DM_FPS_TARGET=60 (the profile default); 30 or 0 runs the original 30 Hz code.
 sword_shield_scheduler = {
     'name': 'Pokémon Sword and Shield 60 Hz scheduler',
+    'fps_60': True,
     'functions': [
         {
             'size': 0x3d8,

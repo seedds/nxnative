@@ -116,8 +116,9 @@ else:
 #     independent (no PC-relative / branch / anything involving x18 or tpidr), asserted offline; when the host has no callback attached the gate block goes in and out once and returns
 #   FRAME_STEP = {build ID: function(ctx)}: the frame step stubs of a main ("Frame step in whole vsyncs" below)
 #   STUBS = {build ID: function(ctx)}: code a fix needs in the patch area, branched to from its sites ("Stubs" below)
-#   MATCH_STUBS = {module: [rule, ...]}: STUBS placed by the same function matcher as MATCH_FRAME_STEP, without a frame-step state page. A rule with fps_required=True disables
-#     native engine frame targets unless its stub sets ctx.fps_ready=True after installing every required correction; an unmatched future build keeps its original speed.
+#   MATCH_STUBS = {module: [rule, ...]}: STUBS placed by the same function matcher as MATCH_FRAME_STEP (nso_match.locate_stubs: independent named groups, with alternatives
+#     sharing a name), without a frame-step state page. A rule with fps_required=True disables native engine frame targets unless its stub sets ctx.fps_ready=True after
+#     installing every required correction; an unmatched future build keeps its original speed.
 #   MATCH_FRAME_STEP = {'main': [{name, size, fingerprints, stub}, ...]}: the frame step stubs of any main without FRAME_STEP, placed by the function they patch (nso_match.locate_stub:
 #     one complete unwind function of that size and fingerprint, or no stubs and a red line); stub(ctx) writes its sites at ctx.base + offsets inside that function. Rules are
 #     one patch's reviewed implementations (one name). Only the profile selected by DM_GAME participates, as for MATCH_CUTS. A rule's others = {label: {size, fingerprints}}
@@ -204,11 +205,12 @@ if NAME == 'main' and BUILD_ID not in PATCHES['FRAME_STEP']:
 # separate: finding the engine interval alone does not prove every consumer scales.
 STUB_RULES = PATCHES['MATCH_STUBS'].get(os.path.basename(os.environ.get('DM_GAME', '').rstrip('/')), {}).get(NAME, [])
 assert all(isinstance(r.get('fps_required', False), bool) for r in STUB_RULES), 'fps_required must be a bool'
-NATIVE_FPS_BLOCKED = any(r.get('fps_required', False) for r in STUB_RULES)
-STUB_MATCH = None
+FPS_REQUIRED_STUBS = {r['name'] for r in STUB_RULES if r.get('fps_required', False)}
+NATIVE_FPS_BLOCKED = bool(FPS_REQUIRED_STUBS)
+STUB_MATCHES = []
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
-    from nso_match import locate_stub
-    STUB_MATCH = locate_stub(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
+    from nso_match import locate_stubs
+    STUB_MATCHES = locate_stubs(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
 SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(NAME, [])
 SHARED_STUB_MATCHES = []
 if SHARED_STUB_RULES:
@@ -1680,18 +1682,31 @@ if FS_STATE_OFF:   # the build's stubs (FRAME_STEP of its patches.py), or those 
 # A stub's code must hold nothing the rewriter would rewrite (x18, svc, tpidr, exclusive pairs), since it is not scanned.
 # Ori and the Will of the Wisps 1.2.1 serializes the users of Unity's shared constant-buffer table this way (its patches.py)
 STUBS = PATCHES['STUBS']
-if BUILD_ID in STUBS or STUB_MATCH:
+if BUILD_ID in STUBS:
     use_area(0)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
-                              put=lambda off, words, why: stub_put(off, words, why + (' [function match]' if STUB_MATCH else ''), 'stub'),
-                              address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
-                              base=STUB_MATCH[1] if STUB_MATCH else 0, others=STUB_MATCH[2] if STUB_MATCH else {},
-                              found=STUB_MATCH[3] if STUB_MATCH else None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
-                              state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
-    (STUB_MATCH[0]['stub'] if STUB_MATCH else STUBS[BUILD_ID])(st)
+                               put=lambda off, words, why: stub_put(off, words, why, 'stub'),
+                               address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                               base=0, others={}, found=None, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                               state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+    STUBS[BUILD_ID](st)
     assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
     RENDER_SCALE = st.render_scale
     if st.fps_ready: NATIVE_FPS_BLOCKED = False
+elif STUB_MATCHES:
+    fps_ready_names = set()
+    for rule, base, others, found in STUB_MATCHES:
+        use_area(base)
+        st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),
+                                   put=lambda off, words, why: stub_put(off, words, why + ' [function match]', 'stub'),
+                                   address=lambda off, lo_off=None: stub_address(off, 'stub', lo_off),
+                                   base=base, others=others, found=found, fps_ready=False, unity_qs=UNITY_FPS.get('qs'), unity_target=UNITY_FPS.get('target'), ue_cvars=UE_CVARS,
+                                   state=FS_STATE_OFF, render_scale=RENDER_SCALE, capabilities=FS_CAPABILITIES)
+        rule['stub'](st)
+        assert FS_STATE_OFF or not (st.render_scale or st.capabilities), 'frame controls require an installed frame step'
+        RENDER_SCALE = st.render_scale
+        if st.fps_ready: fps_ready_names.add(rule['name'])
+    if FPS_REQUIRED_STUBS and FPS_REQUIRED_STUBS <= fps_ready_names: NATIVE_FPS_BLOCKED = False
 for rule, base, others, found in SHARED_STUB_MATCHES:
     use_area(base)
     st = types.SimpleNamespace(here=here, emit=emit, site=lambda off, orig: stub_site(off, orig, 'stub'),

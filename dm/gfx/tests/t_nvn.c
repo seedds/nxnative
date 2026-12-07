@@ -2215,10 +2215,16 @@ int main(void) {
         P(nvnMemoryPoolFinalize)(&mp);
     }
 
-    {   // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting.
-        enum { LEVEL0_BYTES = 2048, LEVEL1_BYTES = 512, UPLOAD_BYTES = LEVEL0_BYTES + LEVEL1_BYTES };
-        static uint8_t storage[16384] __attribute__((aligned(16384)));
-        static uint8_t transfer[16384] __attribute__((aligned(16384)));
+    // STORM 3 records uploads, then reinitializes the texture on the same storage with fewer mips before submitting. STORM 4 does the same with its uncompressed BGR565 character maps.
+    for (int fi = 0; fi < 2; fi++) {
+        static const struct { NVNformat format; size_t level0, level1; const char *what; } F[] = {
+            {NVN_FORMAT_RGBA_DXT1, 2048, 512, "a truncated BC1 texture retains the uploads to its first two mips"},
+            {NVN_FORMAT_BGR565, 8192, 2048, "a truncated BGR565 texture retains the uploads to its first two mips"},
+        };
+        const size_t LEVEL0_BYTES = F[fi].level0, UPLOAD_BYTES = F[fi].level0 + F[fi].level1;
+        static uint8_t storage[32768] __attribute__((aligned(16384)));
+        static uint8_t transfer[32768] __attribute__((aligned(16384)));
+        memset(transfer, 0, sizeof transfer);
         NVNmemoryPoolBuilder pb;
         NVNmemoryPool texture_pool, transfer_pool;
         P(nvnMemoryPoolBuilderSetDevice)(&pb, &dev); P(nvnMemoryPoolBuilderSetDefaults)(&pb);
@@ -2230,20 +2236,20 @@ int main(void) {
         NVNtextureBuilder tb;
         NVNtexture t = {0};
         P(nvnTextureBuilderSetDevice)(&tb, &dev); P(nvnTextureBuilderSetDefaults)(&tb);
-        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, NVN_FORMAT_RGBA_DXT1);
+        P(nvnTextureBuilderSetSize2D)(&tb, 64, 64); P(nvnTextureBuilderSetFormat)(&tb, F[fi].format);
         P(nvnTextureBuilderSetStorage)(&tb, &texture_pool, 0); P(nvnTextureBuilderSetLevels)(&tb, 4);
         P(nvnTextureInitialize)(&t, &tb);
         NVNtextureView mip;
         NVNcopyRegion region0 = {0, 0, 0, 64, 64, 1}, region1 = {0, 0, 0, 32, 32, 1};
         P(nvnTextureViewSetDefaults)(&mip); P(nvnTextureViewSetLevels)(&mip, 1, 1);
-        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 8192;
+        NVNbufferAddress src = (NVNbufferAddress)transfer, dst = src + 16384;
         STORE_RUN(P(nvnCommandBufferCopyBufferToTexture)(&cb, src, &t, NULL, &region0, 0);
                   P(nvnCommandBufferCopyBufferToTexture)(&cb, src + LEVEL0_BYTES, &t, &mip, &region1, 0);
                   P(nvnTextureBuilderSetLevels)(&tb, 2);
                   P(nvnTextureInitialize)(&t, &tb));
         STORE_RUN(P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, NULL, &region0, dst, 0);
                   P(nvnCommandBufferCopyTextureToBuffer)(&cb, &t, &mip, &region1, dst + LEVEL0_BYTES, 0));
-        EXPECT("a truncated BC1 texture retains the uploads to its first two mips", 0, memcmp(transfer, transfer + 8192, UPLOAD_BYTES) != 0);
+        EXPECT(F[fi].what, 0, memcmp(transfer, transfer + 16384, UPLOAD_BYTES) != 0);
         P(nvnTextureFinalize)(&t);
         P(nvnMemoryPoolFinalize)(&texture_pool);
         P(nvnMemoryPoolFinalize)(&transfer_pool);

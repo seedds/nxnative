@@ -42,6 +42,7 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 
 ## Found on this game
 
+- [A game started from the Mac GUI ends at its first Bluetooth request](../../../docs/reference/services.md#a-game-started-from-the-mac-gui-ends-at-its-first-bluetooth-request): with Switch 2 controllers on, started from the GUI on an M4 Max ([issue #3799](https://github.com/seedds/nxnative/issues/3799)).
 - [Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`](../../../docs/reference/packing.md#dictionary-compressed-nrozs-modules-are-missed-by-nro_collectpy): `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` is compressed with `zs.zsdic` from `Pack/ZsDic.pack.zs`. `nro_collect.py` collects it in about two seconds, and the bytes are those of the NRO a capture boot writes (SHA-256 `db9b23be…a49c`), so this game no longer needs that boot.
 - [The NRO capture booted before the heap check](../../../docs/reference/memory.md#the-nro-capture-booted-before-the-heap-check): the NSP script now runs a provisional profile's heap check before the NRO capture boot.
 - [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper): the movie shaders in the Rouleau archive.

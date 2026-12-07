@@ -3460,6 +3460,7 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
+    mtl_set_present_cap_fps(fps_present_cap());
     if (atomic_load(&g_variable_due)) return 1000000000ull / 60;
     int v = nvn_vrr_fps(), was = atomic_load(&g_game_itv);
     if (v && g_hz > 0) {

@@ -70,7 +70,8 @@ int main(void) { @autoreleasepool {
     //    is then a specialization of that base, with no compile
     {   NvProg *p = program(library(.25f), "pull", 1); static prog_t pg = {.serial = 990100}; serial_put(pg.serial, p);
         pso_key k; state_reset(); S.prog = &pg; pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 0, 0, 1, 0);
-        NSError *e = nil; CHECK(pso_build(pso_desc_pull(&k, p->sh[0], p->sh[1]), !k.border, &e) != nil, "the pulling base builds (the prebuild's part)");
+        NSError *e = nil; int pull_off = (k.border ? 0 : FN_OFF_BORDER) | (k.sparse ? 0 : FN_OFF_SPARSE);
+        CHECK(pso_build(pso_desc_pull(&k, p->sh[0], p->sh[1]), pull_off, &e) != nil, "the pulling base builds (the prebuild's part)");
         uint64_t made = g_hy_made, n0 = g_bgl_n, found = g_bgl_found, admit = g_pp_admit, kicked = g_pp_kicked;
         predict(&pg);
         CHECK(hm_get_id(&g_pso_hy, &k) == nil && g_hy_made == made, "the prediction makes no stand-in on the submit thread");
@@ -115,6 +116,48 @@ int main(void) { @autoreleasepool {
         if (blocked) dispatch_semaphore_wait(returned, DISPATCH_TIME_FOREVER);
         CHECK(wait_lookups(), "the released lookup completes");
         g_arch4p = saved;
+    }
+    // 5. A base released by pbase_trim_archived() after startup prepare is known archived: prediction must not speculatively re-hydrate it from disk
+    //    for either qa or qb depth/stencil variants (#3689).
+    {   NvProg *p = program(library(.125f), "trimmed", 1); static prog_t pg = {.serial = 990104}; serial_put(pg.serial, p);
+        pso_key k; state_reset(); S.prog = &pg; pso_key_fill(&k, p->sh[0], p->sh[1], (uint32_t[8]){70}, 252, 0, 1, 0);
+        MTLRenderPipelineDescriptor *d = pso_desc(&k, p->sh[0], p->sh[1], nil, 0);
+        pbase_key bk; pbase_key_of(d, pso_off(&k, p->sh[1], 0), &bk);
+        os_unfair_lock_lock(&g_pbase_lock);
+        hm_put_id(&g_pbase, &bk, [NSObject new]);
+        nvn_hm_put(&g_pbase_arch, &bk, (void *)1);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        CHECK(pbase_trim_archived() == 1, "archived base is trimmed out of g_pbase");
+        state_reset(); S.prog = &pg; memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.dfmt = 252; g_pass.samples = 1;
+        one_draw(); g_exec_next = g_cmd; uint64_t n0 = g_bgl_n; pso_predict_rest_(); g_exec_next = NULL;
+        CHECK(g_bgl_n == n0, "prediction hands no background lookup for a trimmed archived base");
+        os_unfair_lock_lock(&g_pbase_lock);
+        int still_evicted = hm_get_id(&g_pbase, &bk) == nil;
+        nvn_hm_del(&g_pbase_trimmed, &bk);
+        os_unfair_lock_unlock(&g_pbase_lock);
+        CHECK(still_evicted, "trimmed archived base stays evicted from g_pbase");
+    }
+    // 6. Speculative qb depth/stencil guesses on the background-lookup path respect PSO_PREDICT_BUDGET (#3689).
+    {   static prog_t pgs[4] = {{.serial = 990105}, {.serial = 990106}, {.serial = 990107}, {.serial = 990108}};
+        NvProg *ps[4]; uint8_t buf[1024]; size_t pos = 0;
+        memset(buf, 0, sizeof buf);
+        for (int i = 0; i < 4; i++) {
+            char tag[16]; snprintf(tag, sizeof tag, "qb%d", i);
+            ps[i] = program(library(.05f * (i + 1)), tag, 1); serial_put(pgs[i].serial, ps[i]);
+            // Put v = 0 (with depth) into g_pso so only v = 1 (qb, without depth) is proposed by prediction.
+            pso_key k; state_reset(); pso_key_fill(&k, ps[i]->sh[0], ps[i]->sh[1], (uint32_t[8]){70}, 252, 0, 1, 0);
+            hm_put_id(&g_pso, &k, [NSObject new]);
+            p_bind_program bp = {.prog = &pgs[i], .stages = 0x1f}; unsigned bsz = (unsigned)((8 + sizeof bp + 7) & ~7u);
+            op_hdr bh = {OP_BIND_PROGRAM, bsz}; memcpy(buf + pos, &bh, 8); memcpy(buf + pos + 8, &bp, sizeof bp); pos += bsz;
+            p_draw dr = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 3}; unsigned dsz = (unsigned)((8 + sizeof dr + 7) & ~7u);
+            op_hdr dh = {OP_DRAW, dsz}; memcpy(buf + pos, &dh, 8); memcpy(buf + pos + 8, &dr, sizeof dr); pos += dsz;
+        }
+        op_hdr end = {OP_END, 8}; memcpy(buf + pos, &end, 8);
+        state_reset(); memset(&g_pass, 0, sizeof g_pass); g_pass.cfmt[0] = 70; g_pass.dfmt = 252; g_pass.samples = 1;
+        g_exec_next = buf; uint64_t n0 = g_bgl_n, admit0 = g_pp_admit; pso_predict_rest_(); g_exec_next = NULL;
+        CHECK(g_bgl_n == n0 + PSO_PREDICT_BUDGET, "speculative qb background lookups are capped at PSO_PREDICT_BUDGET");
+        CHECK(wait_lookups(), "budgeted qb workers finish");
+        CHECK(g_pp_admit == admit0 + PSO_PREDICT_BUDGET, "budgeted qb background lookups do not double-count g_pp_admit");
     }
     printf("background base lookups: %d checks, %d failed\n", checks, failed);
     return failed != 0;

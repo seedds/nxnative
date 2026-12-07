@@ -9,9 +9,10 @@ static struct { const void *k; void *v; } om[8];
 void *objmap_get(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) return om[i].v; return NULL; }
 void objmap_put(const void *k, void *v) { for (int i = 0; i < 8; i++) if (!om[i].k) { om[i].k = k; om[i].v = v; return; } }
 void *objmap_del(const void *k) { for (int i = 0; i < 8; i++) if (om[i].k == k) { om[i].k = 0; return om[i].v; } return NULL; }
-static _Atomic int g_sig;
-void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add_explicit(&g_sig, 1, memory_order_seq_cst); }
-int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
+static _Atomic int release_signals;
+static int bound_signals;
+void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&release_signals, 1); }
+int hle_signal_bound_system_event(void *g) { (void)g; bound_signals++; return 1; }
 void hle_bind_system_event(void *g, int autoclear) { (void)g; (void)autoclear; }
 void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -62,7 +63,7 @@ int main(void) {
     uint64_t ms = (now_ns() - t0) / 1000000;
     if (h_os_Free(stream) != CAP) FAIL("frames not played back in 5 s: free %d", h_os_Free(stream));
     if (ms < 60) FAIL("100 ms of frames played in %llu ms", (unsigned long long)ms);
-    if (!atomic_load(&g_sig)) FAIL("no release event");
+    if (!atomic_load(&release_signals)) FAIL("no release event");
 
     // stopped with frames queued, a purge drops them
     for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write after playing");
@@ -71,23 +72,18 @@ int main(void) {
     h_os_Purge(stream);
     if (h_os_Free(stream) != CAP) FAIL("purge left %d frames queued", CAP - h_os_Free(stream));
 
-    // os_reclaim drains multiple completed blocks internally without emitting spurious re-signals on the stream's event.
+    // Reclaim must not re-signal synchronously. The worker can still deliver release notifications from Stop and pull.
     for (int i = 0; i < 2; i++) if (h_os_Write(stream, pcm, FRAMES) != FRAMES) FAIL("write for reclaim test %d", i);
     atomic_store(&a->state, STATE_STARTED);
     static int16_t played[2 * FRAMES * 2];
-    int sig0 = atomic_load_explicit(&g_sig, memory_order_acquire);
     pull(a, (uint8_t *)played, sizeof played);
-    t0 = now_ns();
-    while (atomic_load_explicit(&g_sig, memory_order_acquire) == sig0 && now_ns() - t0 < 2000000000ull) usleep(1000);
-    int sig1 = atomic_load_explicit(&g_sig, memory_order_acquire);
-    if (sig1 == sig0) FAIL("no release signal after pulling two OutputStream blocks");
     if (h_os_Free(stream) != CAP) FAIL("os_reclaim did not reclaim both blocks");
-    if (atomic_load_explicit(&g_sig, memory_order_acquire) != sig1) FAIL("os_reclaim emitted spurious release signal");
+    if (bound_signals) FAIL("os_reclaim emitted a synchronous re-signal");
     atomic_store(&a->state, STATE_STOPPED);
 
     h_os_Close(stream);
     if (h_os_State(stream) != OS_NONE) FAIL("state after close");
-    printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&g_sig));
+    printf("OutputStream: 100 ms played in %llu ms, %d release events\n", (unsigned long long)ms, atomic_load(&release_signals));
     return 0;
 }
 

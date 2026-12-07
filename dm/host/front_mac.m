@@ -2288,6 +2288,36 @@ void front_run(void (*guest)(void)) {
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
         [win center];
+        // DM_SCREEN: the screen the window opens on (and goes fullscreen on), by CGDirectDisplayID (NSScreenNumber), #<n> for its 0-based index in
+        // NSScreen.screens, or a case-insensitive part of its localizedName (front_mac_present.h). Unset, macOS places it, which for a process another one
+        // starts (scripts/bench.py, regress.py) is the screen the user is working on, not the one asked for. After the move, fitDrawable syncs the layer's
+        // backing scale and drawable size in pixels so a window moved between Retina and non-Retina screens does not keep the first screen's scale until resize.
+        const char *screen_env = getenv("DM_SCREEN");
+        if (screen_env && *screen_env) {
+            NSArray<NSScreen *> *all = NSScreen.screens;
+            int n = (int)all.count;
+            front_mac_screen_info *info = n > 0 ? calloc((size_t)n, sizeof *info) : NULL;
+            for (int i = 0; info && i < n; i++) {
+                info[i].display_id = [all[i].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                info[i].name = all[i].localizedName.UTF8String;
+            }
+            int idx = info ? front_mac_pick_screen(screen_env, info, n) : -1;
+            if (info && idx >= 0) {
+                NSScreen *pick = all[idx];
+                NSRect vf = pick.visibleFrame, wf = win.frame;
+                [win setFrameOrigin:NSMakePoint(floor(NSMidX(vf) - wf.size.width / 2), floor(NSMidY(vf) - wf.size.height / 2))];
+                [(DmGameView *)v fitDrawable];
+                LOG("front end: window on screen '%s' (id %u, #%d) at scale %.2g (DM_SCREEN)",
+                    info[idx].name ?: "", info[idx].display_id, idx, win.backingScaleFactor);
+            } else {
+                NSMutableString *avail = [NSMutableString new];
+                for (int i = 0; info && i < n; i++)
+                    [avail appendFormat:@"%s#%d '%s' (id %u)", i ? ", " : "", i, info[i].name ?: "", info[i].display_id];
+                LOG("front end: DM_SCREEN=%s names no screen (available: %s); macOS places the window",
+                    screen_env, avail.length ? avail.UTF8String : "none");
+            }
+            free(info);
+        }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);

@@ -34,6 +34,10 @@ jobs:
       - name: Run GUI unit tests
         run: swift test --package-path gui
 
+      - name: Check the GUI's privacy usage strings
+        # gui/-only changes skip the Tool tests (tests.yml), so the release checks the Info.plist build_app.sh writes against a packed game's
+        run: python3 -m unittest dm/tools/tests/test_gui_app.py
+
       - name: Compute datetime build number
         id: version
         env:

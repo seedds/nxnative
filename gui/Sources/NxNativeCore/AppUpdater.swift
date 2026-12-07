@@ -222,15 +222,20 @@ public enum AppUpdater {
         return (best, isNewer)
     }
 
+    /// Builds the GitHub Releases API request without local URL cache reuse.
+    public static func makeReleasesRequest(url: URL = defaultReleasesURL) -> URLRequest {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 20)
+        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
+        req.setValue("NxNativeGUI", forHTTPHeaderField: "User-Agent")
+        return req
+    }
+
     /// Queries GitHub Releases for the latest macOS GUI release.
     public static func checkLatestRelease(
         currentBuildNumber: UInt64?,
         releasesURL: URL = defaultReleasesURL
     ) async throws -> (latest: AppReleaseInfo?, isNewer: Bool) {
-        var req = URLRequest(url: releasesURL)
-        req.timeoutInterval = 20
-        req.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
-        req.setValue("NxNativeGUI", forHTTPHeaderField: "User-Agent")
+        let req = makeReleasesRequest(url: releasesURL)
 
         let data: Data
         let response: URLResponse

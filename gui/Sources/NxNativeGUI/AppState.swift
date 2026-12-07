@@ -874,10 +874,8 @@ public final class AppState {
                     if isNewer, let latest {
                         self.updateStatus = .available(latest)
                         if userInitiated { self.showingUpdateSheet = true }
-                    } else if userInitiated {
-                        self.updateStatus = .upToDate(currentVersion: versionLabel)
                     } else {
-                        self.updateStatus = .idle
+                        self.updateStatus = .upToDate(currentVersion: versionLabel)
                     }
                 }
             } catch {

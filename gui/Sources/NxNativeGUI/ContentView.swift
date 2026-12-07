@@ -37,18 +37,26 @@ struct ContentView: View {
         }
         .navigationTitle("nxnative")
         .toolbar {
-            ToolbarItemGroup(placement: .automatic) {
-                updateToolbarButton
+            if state.updateStatus.availableRelease != nil {
+                ToolbarItem(placement: .automatic) {
+                    updateToolbarButton
+                }
+            }
 
+            ToolbarItem(placement: .automatic) {
                 environmentToolbarButton
+            }
 
+            ToolbarItem(placement: .automatic) {
                 Button {
                     state.refreshLibrary()
                 } label: {
                     Label("Refresh", systemImage: "arrow.clockwise")
                 }
                 .help("Rescan built Mac games")
+            }
 
+            ToolbarItem(placement: .automatic) {
                 Button {
                     state.showingSettingsSheet = true
                 } label: {
@@ -148,10 +156,11 @@ struct ContentView: View {
                 state.showingUpdateSheet = true
             } label: {
                 HStack(spacing: 6) {
-                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                    Image(systemName: "arrow.down.circle.fill")
                     Text("Update Available")
                 }
             }
+            .buttonStyle(.borderedProminent)
             .help("Version \(release.version) of NxNative.app is available")
         case .downloading(_, let frac, _, _):
             Button {

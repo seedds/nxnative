@@ -3,6 +3,14 @@ import XCTest
 @testable import NxNativeCore
 
 final class AppUpdaterTests: XCTestCase {
+    func testMakeReleasesRequestDisablesLocalCache() {
+        let req = AppUpdater.makeReleasesRequest()
+        XCTAssertEqual(req.url, AppUpdater.defaultReleasesURL)
+        XCTAssertEqual(req.cachePolicy, .reloadIgnoringLocalCacheData)
+        XCTAssertEqual(req.value(forHTTPHeaderField: "Accept"), "application/vnd.github+json")
+        XCTAssertEqual(req.value(forHTTPHeaderField: "User-Agent"), "NxNativeGUI")
+    }
+
     func testParseBuildNumber() {
         XCTAssertEqual(AppUpdater.parseBuildNumber(from: "202612071002"), 202612071002)
         XCTAssertEqual(AppUpdater.parseBuildNumber(from: "1.0.202612071002"), 202612071002)

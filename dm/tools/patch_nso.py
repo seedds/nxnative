@@ -1126,7 +1126,7 @@ def tail_call_padded(insl, j):
     if j + 1 >= len(insl) or any(not (p.mnemonic == 'nop' or p.mnemonic == 'udf' and p.op_str == '#0') for p in insl[j + 1:]): return False
     if any(b.address != a.address + 4 for a, b in zip(insl, insl[1:])): return False
     for p in insl[:j]:
-        if p.mnemonic not in ('mov', 'ldr', 'ldrh', 'ldp', 'add', 'str', 'stp'): return False
+        if p.mnemonic not in ('mov', 'ldr', 'ldrb', 'ldrh', 'ldur', 'ldurb', 'ldurh', 'ldp', 'add', 'str', 'strb', 'strh', 'stur', 'sturb', 'sturh', 'stp'): return False
         if {p.reg_name(r) for r in p.regs_access()[1]} & {'sp', 'wsp', 'fp', 'lr', 'x29', 'w29', 'x30', 'w30'}: return False
     for p in reversed(insl[:j]):
         if not {'x18', 'w18'} & {p.reg_name(r) for r in p.regs_access()[1]}: continue

@@ -317,7 +317,7 @@ class CaptureNro(unittest.TestCase):
             sized.append(g.get('mem_reserve'))
             return g
 
-        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False):
+        def fake_region_check(repo, d, patched, work, env, logs, g, mac_only=False, *, aoc=None):
             events.append('region_check')
             raise RuntimeError('stop after region_check')
 

@@ -888,6 +888,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - BALL x PIT keeps most of its shaders in the player's loose serialized files (`resources.assets`, `sharedassets1.assets`, the built-in resources), which have no type trees; they borrow the `Shader` tree its 10 shader bundles carry (`shader_split.py` defers a file that raises `NoTree` to a second pass), so it needed no layout either.
 - **Found on:** [Hollow Knight: Silksong](../../dm/games/010013C00E930000/README.md) (Unity 6000.0.50f1): 2,450 stage shaders: 1,189 vertex, 1,193 pixel, 67 compute and one geometry shader, which does not build; 11 of them are the player's own in `main`. [BALL x PIT](../../dm/games/010086A022444000/README.md) (6000.0.62f1): 38,099 shaders, most of them in the loose files. [Silver Pines](../../dm/games/0100D5B026844000/README.md) (6000.3.15f1): 56,386 stage shaders in its Addressables bundles, read with no change.
 
+### Unity's Switch 2 shader program header
+
+- **Symptom:** Unity shader extraction reports `bad control section` for graphics variants and `stage blocks end at 0x60` for the built-in compute kernels.
+- **Cause:** Switch 2 shader program code holds four arrays of nine 32-bit entries and a trailing word. Stage offsets are relative to the end of the 0x94-byte header. The Switch reader used six entries per array and treated offsets as relative to 0x60.
+- **Fix:** use the Switch 2 layout for Shader platform 27 and for ComputeShader renderer 29 when its block carries an NVN2 control header. Use each NVN2 stage's native control or code header to identify its stage. Keep paired stages together even when the pixel block precedes the vertex block on disk. Tests cover both header layouts and truncated stage data.
+- **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md). The split now reads all 2,450 stage shaders, including 67 compute shaders in the Unity resources. All 2,450 translated and compiled for Mac.
+
 ### UnityFS bundles with a short prefix
 
 - **Symptom:** The game reaches the title screen, but the host reports `shader … is not in the shader map` and `program has no vertex shader`. The split has already read the player's Unity assets and the ordinary Addressables bundles.

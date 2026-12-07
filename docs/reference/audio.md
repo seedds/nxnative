@@ -442,6 +442,13 @@ For a replaced DSP renderer the size query keeps the service's work-buffer contr
 - **Open:** what the +0x108 word means; no caller seen reads it.
 - **Found on:** [Nintendo Switch Sports Resort](../../dm/games/04008E001F098000/README.md) (`04008E001F098000`; SDK 20+).
 
+### Enumerating virtual audio outputs and opening a polling stream
+
+- **Symptom:** FMOD initialization aborts with Result `0xa99` after the SDK tries to connect to `auddmg:u`. With enumeration supplied, the format query triggers the same abort.
+- **Cause:** SDK 20.5.14 opens a device-manager session from `ListVirtualOutputDevices` (`sdk+0x1fa0bc` on failure) and `IsVirtualOutputDeviceStreamFormatSupported` (`sdk+0x1fa30c`). The host already supplies the default device and handles opening its streams. The SDK's `GetOutputStreamFormat` returns a reference from its native stream object, while the host stores the format in its own stream.
+- **Fix:** enumerate the host's default virtual output. The format query returns an SDK Result, with zero for supported 48 kHz PCM16 and float formats in mono, stereo or 5.1. The five-argument `OpenOutputStream` overload opens through the same host output as the other overloads and leaves the release event unset. Return a reference to the open stream's stored format. `t_output_stream` checks enumeration bounds, format selection, polling open and the opened stream's format.
+- **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md), where FMOD opens and starts a polling 48 kHz stereo stream.
+
 ### The AudioOutBuffer handed to the SDK is its own 40-byte object
 
 - **Symptom:** a game that resamples its own audio plays, in one block of every four, the sound of four blocks earlier: Metro 2033 Redux (44.1 kHz to 48 kHz in the game's own resampler) re-appended 518 of its 2,095 loud 8192-byte blocks (24.7 %) still holding the contents of the block 4 appends back, so that audio left 170.6 ms behind; after the fix 0 of 1,989, with no block appended twice or lost and no underruns.

@@ -1,0 +1,33 @@
+# Hollow Knight: Silksong – Nintendo Switch 2 Edition, Unity 6000.0.50f1 with FMOD on SDK 20.5.14.
+
+# ---- Identity ----
+title_id	040013C00E930000
+program_id	040013C00E930000
+
+# ---- App ----
+name	Hollow Knight: Silksong – Nintendo Switch 2 Edition
+ipa	HollowKnightSilksongSwitch2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.30000	main=6b6a7a79c9f2d96be0115cd1901eb0db	sdk=dfb937c3d3e764f8393c5ce38dd276bf
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Data/globalgamemanagers
+zip_store	.assets:.bin:.bundle:.dat:.mp4:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity maps its own address regions and does not set a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0x240000000
+sys_resource	0x1000000
+
+# ---- Shaders ----
+shader_groups	/Data/=data
+shader_note	040013C00E930000 shaders
+depth_mode	zero

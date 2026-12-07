@@ -2,6 +2,13 @@
 
 ## Game packages
 
+### A NUP with LZ4B files stops at codec 2
+
+- **Symptom:** the NUP reader rejects a file with codec 2 before survey or extraction.
+- **Cause:** the archive uses [the LZ4B framing proposed for NUP codec 2](https://github.com/a55uka/nup/issues/43). The reader only handled raw files and single zstd frames.
+- **Fix:** `pack_nup.py` checks the LZ4B header and offset table and streams one raw or LZ4 block at a time. Survey reads decode only the blocks needed for the prefix. Verification and extraction check the full decoded size and SHA-256.
+- **Found on:** [Hollow Knight: Silksong – Nintendo Switch 2 Edition](../../dm/games/040013C00E930000/README.md). All 2,123 files in the supplied NUP verified, including 1,868 LZ4B files. `test_nsp_nup.py` covers mixed blocks, prefix reads, RomFS extraction, and malformed extents.
+
 ### A whole Switch 2 update in a Switch 1 dump
 
 - **Symptom:** packing a dump with a complete Switch 2 update fails with `program ID 0400…, the base is 0100…`.

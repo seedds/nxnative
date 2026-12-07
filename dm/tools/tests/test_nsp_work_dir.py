@@ -1,6 +1,7 @@
 """NSP script --work-dir / WORK_DIR: the build folder is the folder given, as it is, and the IPA (or Mac app) defaults to the folder holding it; without it the
 build folder is <title ID>_build in the NSP folder and the IPA is in the NSP folder. The provisional profile goes in <build folder>/profile (copied once from the
-default place when --work-dir is new). The run stops at the prerequisite check; no game files, keys or Xcode needed."""
+default place when --work-dir is new). The run stops at the prerequisite check; no game files, keys or Xcode needed, but main first starts the committed
+nx_extract, a macOS executable, so this file runs on the macOS runner (dm/tools/run_tool_tests.py)."""
 import importlib.util
 import os
 from pathlib import Path

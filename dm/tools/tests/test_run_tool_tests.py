@@ -117,6 +117,10 @@ class RunToolTests(unittest.TestCase):
         self.assertIn('dm/tools/tests/test_docs.py', portable)
         self.assertIn('dm/tools/tests/test_nsp_mac_app.py', macos)
         self.assertIn('dm/ios/tests/test_launcher_storage.py', macos)
+        # Python files that still need macOS (the reasons are in the comment above run_tool_tests.MACOS_TEST_RE)
+        for f in ('dm/tools/tests/test_easf.py', 'dm/tools/tests/test_rpf6.py', 'dm/tools/tests/test_uepak_iostore.py', 'dm/tools/tests/test_tree_tar.py',
+                  'dm/ios/tests/test_pack_ipa.py', 'dm/tools/tests/test_split_datnx.py', 'dm/tools/tests/test_nsp_work_dir.py'):
+            self.assertIn(f, macos)
 
 
 if __name__ == '__main__':

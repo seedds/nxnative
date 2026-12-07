@@ -1003,6 +1003,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** `ue_inline_shaders` checks the minimum decoded size required by the `LSLG` parser before probing a framed stream. Real pak blocks take the archive reader's separate decode path.
 - **Found on:** [Dispatch](../../dm/games/01008BA02525A000/README.md#found-on-this-game).
 
+### Oodle's default error logger aborts `DM_OODLE_SERVE` before `nnosInitialize`
+
+- **Symptom:** `DM_OODLE_SERVE` aborts with `game called nn::diag abort: Result 0` inside `nn::os::SdkMutexType::Lock` (under `isatty` ← `fputs` ← `OodleCore_Printf_Default` ← `OodleLZDecoder_DecodeSome` ← `OodleLZ_Decompress`) when `shader_split.py` probes a speculative non-Oodle candidate stream whose declared size passes `LSLG_MIN_SIZE` (for example `256 → 2048` or `2693 → 3532`). The worker's decoder host dies and every subsequent asset read in that worker fails as unreadable.
+- **Cause:** `DM_OODLE_SERVE` runs before `nnosInitialize()` and before the game installs its own printf callback via `OodleCore_Plugins_SetPrintf`. Oodle's `ooLogError` paths (such as `"OODLE ERROR : Legacy LZ Vtable not installed"`) ignore the `verbosity = 0` argument and unconditionally invoke `g_OodleCore_Printf`, which still points to `OodleCore_Printf_Default` (`fputs(buf, stdout)`). `sdk`'s `fputs` calls `isatty(1)` and locks the fd-table `SdkMutexType`; because TLS is uninitialized (current thread `0` matches the unlocked mutex owner `0`), `IsLockedByCurrentThread()` returns true and `SdkMutexType::Lock()` aborts.
+- **Fix:** In `dm/host/hle_oodle.c` (`oodle_silence_printf`), right after locating `OodleLZ_Decompress` or `OodleLZDecoder_DecodeSome`, locate `g_OodleCore_Printf` from the `cbz` load sites preceding `"oodlelzcompressors.cpp"` references (direct `adrp+add+ldr`, merged `adrp+ldr`, and GOT-indirected `adrp+ldr+ldr`, failing closed unless all sites agree on one writable data slot holding a `.text` pointer) and clear it to `NULL` (`OodleCore_Plugins_SetPrintf(NULL)` semantics).
+- **Check:** `dm/host/tests/t_oodle.c` (direct, merged, GOT, helper fallback and fail-closed checks, normal and ASan/UBSan); live `DM_OODLE_SERVE` and full `shader_split.py` on Yoshi and the Mysterious Book 1.0.2 (`main+0x91ca1c8` cleared from `main+0x68f1ab0` across 10 sites, legacy-compressor error returns `0` cleanly, full split recovers all 133,154 shaders with 0 `[RED]` lines in 32.9 s).
+- **Found on:** [Yoshi and the Mysterious Book](../../dm/games/0400245021D2C000/README.md) ([issue #3791](https://github.com/seedds/nxnative/issues/3791)); same underlying abort as [Dispatch](../../dm/games/01008BA02525A000/README.md#found-on-this-game).
+
 ### Unreal inline shader scan stalls on large pak entries
 
 - **Symptom:** the shader split stalls with workers spending CPU time and memory on copies inside zlib. In ACE COMBAT 7, the scan sat at 56 of 158 jobs for over three minutes before it was stopped.

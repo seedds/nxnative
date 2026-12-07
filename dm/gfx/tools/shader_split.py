@@ -92,7 +92,7 @@ from contextlib import ExitStack, suppress
 from multiprocessing.util import Finalize
 from typing import NoReturn
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
-from decomp import LZ4_MAX_RATIO, lz4_block, zstd_block
+from decomp import LZ4_MAX_RATIO, ZSTD_MAGIC, lz4_block, sarc_zs_dicts, zs_dict_id, zstd_block
 from romfs import os, open, is_image, reuse_descriptors
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../games')); import game as _game
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__))); import uepak, visual_concepts
@@ -2424,7 +2424,7 @@ def mtarc_shaders(d, label, out):
     for path, m in mtarc_members(d, label):
         if m[:4] == MTSPK: out.extend(mtspk_shaders(m, f'{label}#{path}'))
 
-SCNE, ZSTD_MAGIC = b'SCNE', bytes.fromhex('28b52ffd')
+SCNE = b'SCNE'
 LZ4_FRAME_MAGIC = bytes.fromhex('04224d18')   # the frame of HAL's other .cmp container (the ubin/ map data)
 def bea_members(d, label):
     """NintendoWare Bezel Engine archive ('.bea', magic 'SCNE', a NintendoWare binary file of version 0x10100; Big Brain Academy: Brain vs. Brain keeps nearly all of RomFS in 603 of them):
@@ -4965,14 +4965,12 @@ def zs_dicts(romfs):
     a SARC (itself plain zstd) of *.zsdic files, each a zstd dictionary (magic 0xEC30A437, then its ID). → {ID: dictionary}; {} without that file (Mario's .zs are plain zstd)"""
     p = os.path.join(romfs, 'Pack/ZsDic.pack.zs')
     if not os.path.exists(p): return {}
-    d = zstd_mod().decompress(open(p, 'rb').read())
-    return {struct.unpack_from('<I', m, 4)[0]: m for _, m in sarc_members(d, '/Pack/ZsDic.pack.zs') if m[:4] == bytes.fromhex('37a430ec')}
-
-def zs_dict_id(d):
-    """The zstd dictionary a frame names (0: none)"""
-    fhd = d[4] if len(d) > 5 and d[:4] == ZSTD_MAGIC else 0
-    n, o = (0, 1, 2, 4)[fhd & 3], 6 - (fhd >> 5 & 1)   # dictionary ID size; it follows the window descriptor, which single-segment frames omit
-    return int.from_bytes(d[o:o + n], 'little')
+    with open(p, 'rb') as fh:
+        d = zstd_mod().decompress(fh.read())
+    try:
+        return sarc_zs_dicts(d, '/Pack/ZsDic.pack.zs')
+    except ValueError as e:
+        red(str(e))
 
 def unzs_dict(d, did, where):
     """zstd frames that name dictionary did, decompressed with it from ZDICTS"""

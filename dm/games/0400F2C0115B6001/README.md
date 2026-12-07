@@ -7,7 +7,7 @@ Version 1.4.3, SDK 20.5.22 (an `sdk` built for the Switch 2). Nintendo EPD's eng
 | Setting | Reason |
 |---|---|
 | `modules main subsdk0 sdk` | Every module `main` imports from. `subsdk0` is the movie library. |
-| The captured NRO | `AllDll.Nin_Ounce_NVN2.nrr` registers an NRO (7,274,496 bytes, SHA-256 `db9b23be…a49c`) that no file holds: the game decodes it at run time. The NSP script captures it in the Mac host and rewrites it. It is required: with `nro_optional` the game aborts at boot (`ro::LoadModule: no rewritten NRO`, then `nn::diag abort: Result 0x216`). |
+| The NRO | `AllDll.Nin_Ounce_NVN2.nrr` registers an NRO (7,274,496 bytes, SHA-256 `db9b23be…a49c`) that `main` loads at boot. It is `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs`, compressed with the `zs.zsdic` dictionary of `Pack/ZsDic.pack.zs`: the NSP script collects it (`nro_collect.py` reads that dictionary) and rewrites it. Before that it captured it with a boot. It is required: with `nro_optional` the game aborts at boot (`ro::LoadModule: no rewritten NRO`, then `nn::diag abort: Result 0x216`). |
 | `mem_reserve 0x338000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000` | `nninitStartup` asks for a 7.88 GB heap (`0x1f8a00000`). The guessed 5 GB block's 128 MB heap region could not hold it, so the heap check grew the block around the 4.38 GB alias region. In its first 15 s in `nnMain` the game's address regions reach alias +1.09 GB. |
 | `app_pool 0x240000000`, `sys_resource 0x4800000` | The Switch 2's 9 GB application pool, and the NPDM's 72 MB system resource. |
 | `tex_flush_upload on`, `tex_dirty_upload on` | As on [Switch 1](../0100F2C0115B6000/README.md#what-it-needs): the game streams textures written by the CPU and fills ASTC terrain arrays without a flush. Copied from that profile and not tested without them here. |
@@ -27,7 +27,7 @@ The game sets present interval 1 itself, so it presents at 60 Hz with no frame-s
 
 ## Mac run
 
-Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The script captures the NRO on the first build (a boot of a few seconds), then rewrites it with the other modules. The script prints the launch command at the end. The game autosaves often: choose Continue rather than replaying the prologue.
+Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The script collects the NRO from the RomFS and rewrites it with the other modules (before `nro_collect.py` read `Pack/ZsDic.pack.zs`, it captured the NRO with a boot). The script prints the launch command at the end. The game autosaves often: choose Continue rather than replaying the prologue.
 
 ## Testing
 
@@ -42,6 +42,7 @@ Build with `scripts/build_ipa_from_nsp.py <NUP folder> --platform mac`. The scri
 
 ## Found on this game
 
+- [Dictionary-compressed `.nro.zs` modules are missed by `nro_collect.py`](../../../docs/reference/packing.md#dictionary-compressed-nrozs-modules-are-missed-by-nro_collectpy): `.nro/libPorterDll.Nin_Ounce_NVN2.nro.zs` is compressed with `zs.zsdic` from `Pack/ZsDic.pack.zs`. `nro_collect.py` collects it in about two seconds, and the bytes are those of the NRO a capture boot writes (SHA-256 `db9b23be…a49c`), so this game no longer needs that boot.
 - [The NRO capture booted before the heap check](../../../docs/reference/memory.md#the-nro-capture-booted-before-the-heap-check): the NSP script now runs a provisional profile's heap check before the NRO capture boot.
 - [roulibr networks without the NDVE wrapper](../../../docs/reference/shaders.md#roulibr-networks-without-the-ndve-wrapper): the movie shaders in the Rouleau archive.
 - [Ampere 64-bit float ALU](../../../docs/reference/shaders.md#ampere-64-bit-float-alu-f2f-0x110-dadd-dmul-dfma-dsetp-frnd-f2i--i2f) (#3696): the FP64 effect shaders.

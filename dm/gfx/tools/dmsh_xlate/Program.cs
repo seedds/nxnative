@@ -223,7 +223,8 @@ static partial class SwshXlate
                     (job["debug"] is JsonNode dbg && !(bool)dbg ? 0 : TranslationFlags.DebugMode) |
                     ((string)job["stage"] == "cs" ? TranslationFlags.Compute : 0) |
                     ((string)job["stage"] == "cs" && job["mesh_stage"] == null && job["rt"] == null && job["geometry_topology"] == null && job["local"] is JsonArray ? TranslationFlags.MetalFirstStore : 0) |
-                    ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0);
+                    ((string)job["arch"] == "sm86" ? TranslationFlags.Ampere : 0) |
+                    (Environment.GetEnvironmentVariable("DMSH_NO_R2") == "1" ? TranslationFlags.NoGotoFlagSpecialization : 0);   // rollback of goto-flag specialization (T-179), keyed by dmsh_chain.options()
                 RayTracingProgram rt = ReadRayTracingProgram(job["rt"] as JsonObject);
                 TranslatorContext Context(Accessor accessor) => rt == null
                     ? Translator.CreateContext(0, accessor, new TranslationOptions(TargetLanguage.Spirv, TargetApi.Vulkan, flags))

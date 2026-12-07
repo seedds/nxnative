@@ -7,8 +7,9 @@
 // and the report holds every sample the draws passed (the draws cover separate columns, so the count is the same in any order).
 // Then with a fragment shader that reads a uniform buffer and discards when its x is set, bound for draw 2 alone: draws with the same fragment bindings share a run, a change
 // of them draws the waiting run first (geo_mesh_ft_change), so draw 2's columns stay clear and the others keep their depth. Draw 3 goes directly before the scissor.
-// Finally, inline updates aliasing the geometry stage's storage counter (updates=1) or an indexed mesh draw's index buffer (updates=2) must precede the draw rather than landing at pass end.
+// Then inline updates aliasing the geometry stage's storage counter (updates=1) or an indexed mesh draw's index buffer (updates=2) must precede the draw rather than landing at pass end.
 // A depth-only mesh pipeline also draws a restart-enabled list whose indices contain no markers.
+// Finally, a pixel shader the build narrowed (prefix_in) with the pair: its mesh pipeline is refused (nvn_geometry.inc mtk_refuse), its M row recorded, and the pair stays a mesh pair.
 #define main geometry_fixture_main
 #include "t_geometry.m"
 #undef main
@@ -16,7 +17,7 @@ enum { MR_W = 128, MR_H = 4, MR_TRIS = 64, MR_DRAWS = 6 };
 static const unsigned mr_first[MR_DRAWS] = {0, 5, 60, 37, 41, 61}, mr_count[MR_DRAWS] = {5, 32, 1, 4, 17, 3}, mr_scissored = 4;   // first triangle, triangles; draws from 4 on after the scissor
 static int mr_bit(unsigned v) { return v % 5 != 2; }
 static int mr_discard(unsigned k) { return k == 2; }   // the fragment case: draws whose fragment uniform discards   // the kernel keeps triangle t of a draw when vertex (first + t)'s bit is set
-static NvProg *mr_nolib;   // the test pair's kernel after another vertex shader, which has no mesh library
+static NvProg *mr_pair, *mr_nolib;   // the test pair's kernel after another vertex shader, which has no mesh library
 enum { MR_DEPTH_RESTART = 3 };
 static int dbnd_sent;
 static void dbnd_take(float lo, float hi) { (void)lo; (void)hi; dbnd_sent++; }
@@ -45,7 +46,7 @@ static int run_case(NSString *directory, int pass, int counting, int frag, int b
         g_shcache[@"7e57000000000b00_bl3"] = lean;
         pr->sh[0] = vs; pr->sh[1] = fs; pr->sh[2] = gs;
         static NSMutableArray *keep; keep = [NSMutableArray arrayWithObjects:pr, vs, fs, gs, lean, nil];
-        cp.serial = 8950; serial_put(cp.serial, pr);
+        cp.serial = 8950; serial_put(cp.serial, pr); mr_pair = pr;
         pk = [NvProg new];   // the same pair with a fragment shader that reads a uniform buffer
         NvShader *fk = shader(vl, @"depth_keep", 1, NULL, 0); strcpy(fk->key, "7e57000000000c00_b");
         fk->rf.nb = 1; fk->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0}; fk->ae = [fk->fn newArgumentEncoderWithBufferIndex:0]; fk->arg_len = fk->ae.encodedLength;
@@ -175,6 +176,19 @@ int main(int argc, char **argv) { @autoreleasepool {
         EXPECT("with the reason they took it", 1, strstr(gc, "mesh pipeline being built") != NULL);
         EXPECT("and the pair", 1, strstr(gc, "7e57000000000a00_b+7e57000000000b00_b") != NULL);
         EXPECT("a second call has nothing new", 0, mtl_geocomp_stats(gc, sizeof gc)); }
+    {   // a narrowed pixel shader (prefix_in) with the pair, which has a mesh library: refused before the compiler service sees it (mtk_refuse), its M row in the record (the pixel
+        // key dmsh_build.py's manifest_mesh_pixels reads, so the next build keeps it wide); its draws take the compute path, and the pair stays a mesh pair for its other pixel shaders
+        NvShader *nf = [NvShader new]; strcpy(nf->key, "7e57000000000e00_b"); nf->stage = 1; nf->prefix_in = 1u << 1;
+        NvProg *np = [NvProg new]; np->sh[0] = mr_pair->sh[0]; np->sh[1] = nf; np->sh[2] = mr_pair->sh[2];
+        p_draw d = {.prim = 4, .first = 0, .count = 3, .instances = 1};
+        id<MTLFunction> f = geo_mesh_fn(np, &d, NULL);
+        EXPECT("the pair has its mesh entry", 1, f != nil);
+        EXPECT("a geometry mesh pipeline with a narrowed fragment is refused", 1, f && geo_mesh_pso_for(np, f, 0) == nil);
+        EXPECT("and stays refused, not built in the background", 1, f && geo_mesh_pso_for(np, f, 0) == nil);
+        EXPECT("the refusal is logged once for the fragment", 1, (nf->logged & 128) != 0);
+        EXPECT("the pair keeps its mesh entry for its other pixel shaders", 1, f && geo_mesh_fn(mr_pair, &d, NULL) == f);
+        NSString *t = [NSString stringWithContentsOfFile:@(record) encoding:NSUTF8StringEncoding error:nil] ?: @"";
+        EXPECT("the pipeline record holds its M row, the fragment's key in it", 1, [t containsString:@"M\t-\t"] && [t containsString:@"376535373030303030303030306530305f62"]); }
     {   // a lean pair with no mesh library: the compute path draws it, and the pipeline record names it once as a G row (geo_mesh_fn), for dmsh_build.py's mesh_pairs
         p_draw d = {.prim = 4, .first = 0, .count = 3, .instances = 1};
         EXPECT("a lean pair with no mesh library takes the compute path", 1, geo_mesh_fn(mr_nolib, &d, NULL) == nil && g_geo_why == GCP_NOLIB);

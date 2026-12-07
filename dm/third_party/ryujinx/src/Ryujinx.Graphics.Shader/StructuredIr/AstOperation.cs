@@ -18,12 +18,29 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
 
         public int SourcesCount => _sources.Length;
 
+        // The sources it reads (the rest are definitions); GotoFlagSpecialization clones with it
+        public int UseCount { get; }
+
+        // A copy with each source mapped (GotoFlagSpecialization's path copies); definitions keep their operands
+        public virtual AstOperation Clone(System.Func<IAstNode, IAstNode> map)
+        {
+            IAstNode[] sources = new IAstNode[_sources.Length];
+
+            for (int index = 0; index < sources.Length; index++)
+            {
+                sources[index] = index < UseCount ? map(_sources[index]) : _sources[index];
+            }
+
+            return new AstOperation(Inst, StorageKind, ForcePrecise, Index, sources, UseCount);
+        }
+
         public AstOperation(Instruction inst, StorageKind storageKind, bool forcePrecise, IAstNode[] sources, int sourcesCount)
         {
             Inst = inst;
             StorageKind = storageKind;
             ForcePrecise = forcePrecise;
             _sources = sources;
+            UseCount = sourcesCount;
 
             for (int index = 0; index < sources.Length; index++)
             {

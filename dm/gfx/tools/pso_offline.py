@@ -76,7 +76,11 @@ def rop_f16_for(platform):
 
 
 def host_constants(platform='ios', osmin=None):
-    return {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+    c = {'dm_border_off': (abi.BORDER_FC, True), 'dm_blend_off': (abi.BLEND_OFF_FC, False), 'dm_pool_mark_off': (abi.POOL_MARK_FC, False), 'dm_sparse_off': (abi.SPARSE_OFF_FC, True), 'dm_mwa3_fc': (abi.MWA_FC, mwa_on(platform, osmin))}
+    # RS1 (T-204): the render-scale helper's constant, true while the host fills support_buffer.render_scale with 1.0 (nvn_mtl.m support_buf, rs1_on, rs1_cv: the host sets it in
+    # every specialization of an entry that declares it, so the bases here must too, or the archive's keys miss)
+    c['dm_rscale_one'] = (abi.RSCALE_FC, True)
+    return c
 
 
 HOST_CONSTANTS = host_constants()

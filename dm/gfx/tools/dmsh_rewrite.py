@@ -5,13 +5,50 @@
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
-import bisect, collections, itertools, re
+import bisect, collections, itertools, os, re
 import dmsh_abi as abi, dmsh_side
 
 # spirv-cross writes the translator's FMin / FMax / FClamp as fast::min / max / clamp, whose result for a NaN operand is the GPU's choice; Maxwell's FMNMX returns the other operand
 # and its saturation gives 0, as Metal's precise:: functions (IEEE fmin / fmax) do on every GPU. The M4 Pro's fast ones happen to agree, an A20 Pro's do not: Super Mario Galaxy 2's
 # GX lighting takes max(0, NaN) from light directions left at zero, and the half of Mario its fill light faces came out white on the iPhone (GitHub issue 72; vk_shaders.py PRECISE)
 def precise(msl): return re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', msl)
+
+TRUNC_CONV = os.environ.get('DMSH_TRUNC_CONV', '1') != '0'   # DMSH_TRUNC_CONV=0 turns trunc_conversion off (in dmsh_build.CODE_FP)
+def trunc_conversion(msl, skip=False):   # Metal's float -> int conversion rounds toward zero, so a trunc() whose every use converts drops
+    """float _A = trunc(X); whose other uses are only int(_A) / uint(_A) (and swizzles of them), or max(_A, 0.0) read only by uint(), becomes float _A = X;. The same result for every
+    input: NaN, inf and out-of-range values saturate the same way with or without the trunc (checked against a model of Maxwell's F2I: T-200 bench v3).
+    Not applied to mesh or object (task) stage shaders, nor to the vertex shaders and geometry kernels dmsh_mesh.compose joins into a geometry mesh (the parts are rewritten before
+    they are joined, so the skip is on the parts: trunc_skipped): a workaround for a platform limit, not a semantic exception (docs/reference/shaders.md, open). On the M2
+    (AGXMetalG14G), OoT's foliage mesh pipeline (object a7f22b4a795ff4d1, mesh f85bb2e8d78b864c, fragment 72fba2ec8558f6d4) kills the GPU compiler service
+    (XPC_ERROR_CONNECTION_INTERRUPTED) when this pass removes any one of three of the mesh shader's four int(trunc(x)) truncs (_1132, _1138 or _1142 alone is enough;
+    _378 alone is not: t200o12sub); the same pipeline crashed the service in older
+    chains without this pass (T-200, nutmeg/t200/o12crash). Unknown: why those three and not the fourth (what the compiler trips on), whether other GPU
+    families or later compilers do the same, and whether other games' mesh shaders hit it. Mesh / object shaders are few and the measured gain is in fragment shaders.
+    DMSH_TRUNC_CONV=0 (TRUNC_CONV), or skip (trunc_skipped), returns the source as it is."""
+    if skip or not TRUNC_CONV: return msl
+    L = msl.split('\n')
+    def uses(v): return [l for l in L if re.search(r'\b%s\b' % v, l) and not re.match(r'\s*(?:float\d?|half\d?) %s = ' % v, l)]
+    for i, l in enumerate(L):
+        m = re.match(r'(\s*)(float\d?) (_\d+) = trunc\((.+)\);$', l)
+        if not m: continue
+        v = m.group(3); U = uses(v); ok = bool(U)
+        for u in U:
+            conv = len(re.findall(r'\bu?int\d?\(%s(?:\.[xyzw])?\)' % v, u)); mx = len(re.findall(r'\bmax\(%s, 0\.0\)' % v, u))
+            if len(re.findall(r'\b%s\b' % v, u)) != conv + mx: ok = False; break
+            if mx:
+                mm = re.match(r'\s*float\d? (_\d+) = max\(%s, 0\.0\);$' % v, u)
+                if not mm: ok = False; break
+                w = mm.group(1); W = uses(w)
+                if not W or any(len(re.findall(r'\b%s\b' % w, x)) != len(re.findall(r'\buint\d?\(%s(?:\.[xyzw])?\)' % w, x)) for x in W): ok = False; break
+        if ok: L[i] = f'{m.group(1)}{m.group(2)} {v} = {m.group(4)};'
+    return '\n'.join(L)
+
+def mesh_parts(mesh_pairs): return {k for p in mesh_pairs for k in p}   # the vertex and geometry keys of the (vertex, geometry) pairs composed into meshes, for trunc_skipped
+def trunc_skipped(key, mesh_stage, parts):
+    """Whether dmsh_build.py leaves trunc_conversion out of shader key: a mesh or object stage shader (mesh_stage), or a part (mesh_parts) of a (vertex, geometry) pair dmsh_build.py
+    composes into a mesh (dmsh_chain.mesh_pairs; dmsh_mesh.compose joins the vertex shader's finished source with the geometry shader's lean kernel, both rewritten before they are
+    joined). Those parts also serve their non-mesh pipelines, which keep their truncs too: a few shaders, the same output."""
+    return bool(mesh_stage) or key in parts
 
 PER_VERTEX_BASE = 64   # the translator's Declarations.PerVertexLocationBase: dm_pv<L>_<v> is at user(locn<64 + 3L + v>), past every attribute's own location
 PER_VERTEX_IN = re.compile(r'\n    float4 dm_pv(\d+)_([012]) \[\[user\(locn(\d+)\)(?:, flat)?\]\];')
@@ -940,6 +977,24 @@ template<typename V, typename T, typename... A> static inline __attribute__((alw
 BORDER_LIVE_FC = (f'constant bool dm_border_off [[function_constant({abi.BORDER_FC})]];\n'
                   'constant bool dm_border_live = !is_function_constant_defined(dm_border_off) || !dm_border_off;\n#define DM_BORDER_LIVE dm_border_live\n')
 
+# T-204 RS1 (Cardamom's family review; Nutmeg, chain side; Paprika, host side). Ryujinx's render scaling reads the support buffer's table _m5[i].x: the scaled texelFetch helper
+# compares |scale| with 1.0 and returns the coordinate unscaled when equal, and fragment shaders divide gl_FragCoord by _m5[0].x. This host never scales: nvn_mtl.m's support-buffer
+# fill writes 1.0 into all 73 entries (render_scale_off), and nothing else writes them (dmsh_fetch.py relies on it too). Under the function constant abi.RSCALE_FC, which the host
+# sets beside that fill, each read becomes the constant 1.0, so the helper returns its coordinate and x / 1.0 is x: exact by the host's invariant. Undefined (a host that does not
+# set it, or one that scales), every read loads the table as before
+RSCALE_FC_DECL = (f'constant bool dm_rscale_one [[function_constant({abi.RSCALE_FC})]];\n'
+                  'constant bool dm_rs1 = is_function_constant_defined(dm_rscale_one) && dm_rscale_one;\n')
+# DMSH_RS1=0 turns it off (in dmsh_build.CODE_FP)
+RS1 = os.environ.get('DMSH_RS1', '1') != '0'
+_RSCALE_READ = re.compile(r'^(\s*float (_\d+) = )((?:\(\*spvDescriptorSet0\.support_buffer\)|support_buffer)\._m5\[[^\]]+\]\.x);$', re.M)
+
+def render_scale_one(msl):
+    """float S = <support_buffer>._m5[I].x; → float S = dm_rs1 ? 1.0 : <support_buffer>._m5[I].x; with the function constant declared once (see RSCALE_FC_DECL)"""
+    if not RS1: return msl
+    out, n = _RSCALE_READ.subn(lambda m: f'{m.group(1)}dm_rs1 ? 1.0 : {m.group(3)};', msl)
+    if not n: return msl
+    return out.replace('using namespace metal;\n', 'using namespace metal;\n' + RSCALE_FC_DECL, 1)
+
 def border_emu(msl):
     """The samples of the argument buffer's textures through its sampler members, T.sample(S, args) → dm_bs(T.sample(S, args), block, bit, T, S_w, args) (see BORDER_HELPERS);
     the source unchanged when it samples through none. Only samples of float textures: an integer texture is not filtered, and its border colour is Maxwell's integer one, which
@@ -1498,3 +1553,137 @@ def blend_zero(msl):
     helper = BLEND_ZERO % ((1 << bits) - 1, (1 << rb) - 1, abi.ROUND_F16, abi.ROUND_8, abi.ROUND_16, abi.BLEND_OFF_FC,
                            ''.join(f'    dm_o.{nm} = dm_rop(dm_bz(dm_o.{nm}, m >> {bits * c}u), r >> {rb * c}u);\n' for nm, c in cols))
     return msl[:e['start']] + helper + '\n' + msl[e['start']:e['head'] - 1] + (', ' if e['params'] else '') + BLEND_ZERO_PARAM + ')' + body + msl[e['end']:], k
+
+
+# SHFL with a constant lane as Metal's quad and up shuffles (T-204 W1, T-247 W1-D). The translator lowers SHFL to a spirv-cross helper that computes the source lane from the
+# Ampere operands (c[4:0] clamp, c[12:8] segment mask) and reads it with spvSubgroupShuffle, a per-lane dynamic index that Apple's GPU expands into several shuffles; the same
+# read with a lane relation the compiler can see is one shuffle. Exact against the helper (same lanes read, same result and predicate), applied call site by call site only when
+# the helper's whole decode is Ampere's (QUAD_DECODE) and the site's lane operand and c are single-assignment constants:
+#   R1 IDX with c = 0x1C03 (segment 0x1C: the lane's quad; clamp 3: every quad lane in range, so the predicate is always 1) and k in 0..3 -> quad_broadcast(v, k), predicate -1
+#   R2 BFLY with c = 0x1C03 and k in 1..3 -> quad_shuffle_xor(v, k), predicate -1
+#   R3 UP with c = 0 (no segment: the lowest lane is 0, all simd_shuffle_up reaches) and delta 1..16 -> a copy of the helper for that delta reading simd_shuffle_up(v, delta); its bounds test
+#      and predicate stay, so a lane below the delta keeps its own value with predicate 0. The delta is a literal, so it is uniform across the SIMD-group as Metal requires.
+# Metal's quad is SIMD lanes 4i..4i+3, the numbering spvSubgroupShuffle uses. Lanes read are the helper's, so inactive lanes are no new hazard; nothing here proves lanes active.
+# Quad functions only in fragment and kernel functions (stage ps / cs, not mesh); vertex and domain functions have no SIMD-group functions (dmsh_build.spv_single_lane).
+# DMSH_QUAD_SHFL=0 turns it off (in dmsh_build.CODE_FP).
+QUAD_SHFL = os.environ.get('DMSH_QUAD_SHFL', '1') != '0'
+QUAD_HEAD = ('int $CL = $C & 31;', 'uint $B = uint(int(uint($C) >> uint(8)));', 'int $M = int($B) & 31;', 'float $L = as_type<float>(gl_SubgroupInvocationID);',
+             'int $LO = as_type<int>($L) & $M;', 'int $N = ~$M;', 'int $X = $CL & $N;', 'int $HI = $X | $LO;')
+QUAD_TAIL = ('$P = $OK ? (-1) : 0;', 'float $S = spvSubgroupShuffle(as_type<float>($VAL), uint($SRC));', 'uint $R = uint($OK ? as_type<int>($S) : $VAL);', 'return int($R);')
+QUAD_DECODE = {
+    'IDX': QUAD_HEAD + ('int $N2 = ~$M;', 'int $Y = $K & $N2;', 'int $SRC = $Y | $LO;', 'bool $OK = uint($SRC) <= uint($HI);') + QUAD_TAIL,
+    'BFLY': QUAD_HEAD + ('int $SRC = as_type<int>($L) ^ $K;', 'bool $OK = uint($SRC) <= uint($HI);') + QUAD_TAIL,
+    'UP': QUAD_HEAD[1:5] + ('int $SRC = as_type<int>($L) - $K;', 'bool $OK = $SRC >= $LO;') + QUAD_TAIL}
+_QUAD_PARAMS = ('VAL', 'K', 'C', 'P')
+def _quad_pattern(lines):
+    seen, out = set(), []
+    for line in lines:
+        parts = re.split(r'\$([A-Z0-9]+)', line); rx = ''
+        for i, t in enumerate(parts):
+            if i % 2 == 0: rx += re.escape(t)
+            elif t in seen: rx += f'(?P={t})'
+            else: seen.add(t); rx += f'(?P<{t}>_\\d+)'
+        out.append(rx)
+    return re.compile(r'\{\n[ \t]*' + r'\n[ \t]*'.join(out) + r'\n\}')
+QUAD_DECODE_RE = {k: _quad_pattern(v) for k, v in QUAD_DECODE.items()}
+QUAD_HELPER = re.compile(r'^(?:static inline __attribute__\(\(always_inline\)\)\n)?int (?P<name>_\d+)\(thread const int& (?P<VAL>_\d+), thread const int& (?P<K>_\d+), '
+                         r'thread const int& (?P<C>_\d+), thread int& (?P<P>_\d+), thread uint& gl_SubgroupInvocationID\)\n(?P<body>\{\n.*?\n\})', re.M | re.S)
+QUAD_RULES = {'IDX': (0x1C03, range(0, 4)), 'BFLY': (0x1C03, range(1, 4)), 'UP': (0, range(1, 17))}   # kind -> (c, the lane operand's range)
+def _quad_consts(body, helpers):
+    """{name: value} of the function body's ints assigned once from a literal and otherwise only read as a shuffle helper's lane operand or c"""
+    out = {}
+    for m in re.finditer(r'\bint (_\d+) = (-?\d+);', body):
+        v = m.group(1)
+        uses = [u.start() for u in re.finditer(rf'(?<![\w.]){v}\b', body)]
+        args = {a.start(i) for a in re.finditer(rf'\b(?:{"|".join(helpers)})\(_\d+, (_\d+), (_\d+), _\d+, gl_SubgroupInvocationID\);', body)
+                for i in (1, 2) if a.group(i) == v} if helpers else set()
+        if all(u == m.start(1) or u in args for u in uses): out[v] = int(m.group(2))
+    return out
+def quad_shuffles(msl, stage):
+    """→ (msl, {'R1': n, 'R2': n, 'R3': n})"""
+    n = {'R1': 0, 'R2': 0, 'R3': 0}
+    if not QUAD_SHFL or stage in ('vs', 'ds') or 'spvSubgroupShuffle(' not in msl: return msl, n
+    quad = stage in ('ps', 'cs')
+    helpers = {}
+    for h in QUAD_HELPER.finditer(msl):
+        for kind, rx in QUAD_DECODE_RE.items():
+            d = rx.fullmatch(h.group('body'))
+            if d and all(d.group(p) == h.group(p) for p in _QUAD_PARAMS): helpers[h.group('name')] = (kind, h); break
+    if not helpers: return msl, n
+    call = re.compile(rf'^(?P<ind>[ \t]*)int (?P<r>_\d+) = (?P<h>{"|".join(helpers)})\((?P<v>_\d+), (?P<k>_\d+), (?P<c>_\d+), (?P<p>_\d+), gl_SubgroupInvocationID\);$', re.M)
+    edits, clones = [], {}
+    depth, start = 0, None
+    for b in BRACE.finditer(msl):   # top-level blocks: the functions whose constants a call site may use
+        if b.group() == '{':
+            if depth == 0: start = b.start()
+            depth += 1; continue
+        depth -= 1
+        if depth: continue
+        body = msl[start:b.end()]
+        if not call.search(body): continue
+        consts = _quad_consts(body, helpers)
+        for m in call.finditer(body):
+            kind, h = helpers[m['h']]
+            c, lanes = QUAD_RULES[kind]
+            k = consts.get(m['k'])
+            if consts.get(m['c']) != c or k not in lanes: continue
+            if kind == 'UP':
+                clone = f"{m['h']}_up{k}"
+                clones.setdefault(m['h'], {})[k] = clone
+                rep = f"{m['ind']}int {m['r']} = {clone}({m['v']}, {m['k']}, {m['c']}, {m['p']}, gl_SubgroupInvocationID);"; n['R3'] += 1
+            elif quad:
+                op = 'quad_broadcast' if kind == 'IDX' else 'quad_shuffle_xor'
+                rep = f"{m['ind']}{m['p']} = -1; int {m['r']} = as_type<int>({op}(as_type<float>({m['v']}), ushort({k})));"; n['R1' if kind == 'IDX' else 'R2'] += 1
+            else: continue
+            edits.append((start + m.start(), start + m.end(), rep))
+    for name, ks in clones.items():   # each delta's helper after the original one
+        _, h = helpers[name]
+        d = QUAD_DECODE_RE['UP'].fullmatch(h.group('body'))
+        read = f"spvSubgroupShuffle(as_type<float>({d['VAL']}), uint({d['SRC']}))"
+        text = ''.join('\n\n' + h.group(0).replace(f'int {name}(', f'int {ks[k]}(', 1).replace(read, f"simd_shuffle_up(as_type<float>({d['VAL']}), ushort({k}))", 1) for k in sorted(ks))
+        edits.append((h.end(), h.end(), text))
+    for s, e, rep in sorted(edits, reverse=True): msl = msl[:s] + rep + msl[e:]
+    return msl, n
+
+# ---------- Direct binding (T-230): a pixel shader's fixed-slot textures and their samplers as [[texture(n)]] / [[sampler(n)]] parameters ----------
+# Each sample through the argument buffer first loads the texture's and the sampler's descriptors from it. Bound to the fragment stage's own slots, the shader reads them
+# directly: on Ocarina of Time's 70 hottest pixel shaders, 3.3 % less fragment time (median), bit-exact (nutmeg T-230 bench, @spec pipelines). The argument buffer struct keeps
+# every member, so its layout, the reflection's arg_ids and every other binding are unchanged; the host writes each member as before and also binds the same resource ID to
+# the binding's "direct" slot (nvn_mtl.m). Only scalar textures the host binds from a fixed slot (kind tex) and each one's own sampler (<name>Smplr) take part: no arrays,
+# pools, handle tables, buffer textures, images or border twins (_w). The plan is made once per shader from its plain source and applied to every unit cut from it (the alpha
+# test and logic operation entries, the readable-tile version), so a slot means one binding in all of them; a texture a unit no longer reads keeps its unused parameter.
+# Off by default (DMSH_DIRECT_BIND=1 turns it on; in dmsh_build.CODE_FP): the host side that binds the direct slots is not on main yet (T-230 host redesign,
+# notes/.specs/t230-direct-bind-main.md), and a direct parameter nothing binds reads an unbound texture. Off, direct_plan gives [] and no binding gets a "direct" slot
+DIRECT_BIND = os.environ.get('DMSH_DIRECT_BIND', '0') == '1'
+DIRECT_MAX_TEX, DIRECT_MAX_SAMP = 31, 16   # Metal 4 argument tables: 16 samplers; the host's fragment table takes 32 textures
+_DIRECT_ENTRY = 'constant spvDescriptorSetBuffer0& spvDescriptorSet0 [[buffer(0)]]'
+
+def direct_plan(msl, bindings):
+    """→ [(member name, 'tex' | 'samp', msl type, slot)] for a pixel shader's plain source and reflection; [] when nothing qualifies or the source has no fragment entry"""
+    if not DIRECT_BIND or _DIRECT_ENTRY not in msl: return []
+    by = {b['msl_name']: b for b in bindings}
+    def uses(nm): return len(re.findall(r'\bspvDescriptorSet0\.%s\b' % re.escape(nm), msl))
+    tex = [b for b in bindings if b.get('kind') == abi.KIND_TEX and re.match(r'(texture|depth)\w*<', b['msl_type']) and uses(b['msl_name'])]
+    samp_kinds = (abi.KIND_SAMP, abi.KIND_SAMP_TEX, abi.KIND_SAMP_ID, abi.KIND_SAMP_UBO)
+    keep_t, keep_s = [], []
+    for b in sorted(tex, key=lambda b: (-uses(b['msl_name']), b['arg_id'])):   # the most-read first, within the table's limits
+        s = by.get(b['msl_name'] + 'Smplr')
+        s = s if s and s['msl_type'] == 'sampler' and s.get('kind') in samp_kinds and 'border_bit' not in s and uses(s['msl_name']) else None
+        if len(keep_t) >= DIRECT_MAX_TEX or (s and len(keep_s) >= DIRECT_MAX_SAMP): continue
+        keep_t.append(b)
+        if s: keep_s.append(s)
+    plan = [(b['msl_name'], 'tex', b['msl_type'], i) for i, b in enumerate(sorted(keep_t, key=lambda b: b['arg_id']))]
+    return plan + [(b['msl_name'], 'samp', 'sampler', i) for i, b in enumerate(sorted(keep_s, key=lambda b: b['arg_id']))]
+
+def direct_apply(msl, plan):
+    """The plan on one source: entry points declare the parameters at their slots, every helper that takes the argument buffer takes them too and every call passes them on,
+    and the members' reads use them. Raises ValueError when the source has no fragment entry to give them"""
+    if not plan or f' d_{plan[0][0]} [[' in msl: return msl   # nothing to do, or done already (the plain source after ps_libraries' fallback)
+    if _DIRECT_ENTRY not in msl: raise ValueError('direct binding: no fragment entry with the argument buffer')
+    decl = ', '.join(f'{ty} d_{nm} [[{"texture" if k == "tex" else "sampler"}({slot})]]' for nm, k, ty, slot in plan)
+    plain = ', '.join(f'{ty} d_{nm}' for nm, k, ty, slot in plan); args = ', '.join(f'd_{nm}' for nm, *_ in plan)
+    out = msl.replace(_DIRECT_ENTRY, _DIRECT_ENTRY + ', ' + decl)   # every fragment entry point
+    out = re.sub(r'constant spvDescriptorSetBuffer0& spvDescriptorSet0(?! \[\[)(?=\s*[,)])', lambda m: m.group(0) + ', ' + plain, out)   # helpers that take it
+    out = re.sub(r'(?<!& )(?<![\w&.])spvDescriptorSet0(?=\s*[,)])', 'spvDescriptorSet0, ' + args, out)   # calls that pass it (not a parameter: '& spvDescriptorSet0')
+    for nm, *_ in plan: out = re.sub(r'\bspvDescriptorSet0\.%s\b' % re.escape(nm), f'd_{nm}', out)
+    return out

@@ -213,6 +213,11 @@
 // Sized sparse storage fallback function constant (bool, shaders with dmsh_sparse_storage_* helpers, dmsh_rewrite.py sparse_storage_inline): true compiles out the sparse page-table
 // fallback when every bounded storage/uniform binding fits inside its direct Metal buffer (nvn_mtl.m sbuf_sparse_need_sh, FN_OFF_SPARSE). False or undefined keeps the sparse fallback.
 #define DMSH_SPARSE_OFF_FC 219
+// The render-scale table's function constant (bool, every stage; dm/gfx/tools/dmsh_rewrite.py render_scale_one): true says every entry of the support buffer's render-scale
+// table (Ryujinx's _m5, 73 floats at a 16-byte stride) holds 1.0, which nvn_mtl.m's support-buffer fill writes; then each read of it is the constant 1.0 and the scaled
+// texelFetch / gl_FragCoord paths fold away. The host sets it (dm_rscale_one) only beside that fill; undefined, every read loads the table as before. Index 222: 219 is
+// DMSH_SPARSE_OFF_FC and 220 DMSH_MWA_FC; 221 to 223 are free below DMSH_SINT_FC's 224
+#define DMSH_RSCALE_FC 222
 // Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
 // and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220

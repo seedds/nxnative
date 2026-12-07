@@ -49,9 +49,10 @@ def drop_host_lines(version_text):
 
 
 class Cache:
-    def __init__(self, store: 'shader_cache.Store | shader_cache.Remote', targets, work):
+    def __init__(self, store: 'shader_cache.Store | shader_cache.Remote', targets, work, rewrite=None):
         """store: the compile cache (in a worker process of dmsh_build.py, its Remote); targets: {name: (sdk, record, compile)}, compile(msl, air, lib) as ios_metal.compile; work: a folder for temporary .air files"""
         self.store, self.targets, self.work = store, targets, work
+        self.rewrite = rewrite   # source → source, applied to the file before every compile (dmsh_build.py: dmsh_prefix.producer)
         self.ident = {t: hashlib.sha256(FORMAT + b'\0' + rec.encode() + b'\0' + compiler_id(sdk).encode()).digest() for t, (sdk, rec, _) in targets.items()}
         self.stats, self.lock = collections.Counter(), threading.Lock()
 
@@ -71,8 +72,17 @@ class Cache:
         finally:
             if os.path.exists(air): os.unlink(air)
 
+    def _rewrite(self, msl):
+        """The rewrite applied to the file in place, so that the source kept beside a library is the one compiled"""
+        if not self.rewrite: return
+        with open(msl) as f: s = f.read()
+        t = self.rewrite(s)
+        if t != s:
+            with open(msl, 'w') as f: f.write(t)
+
     def compile(self, target, msl, lib):
         """msl → lib for target: a clone of the library that the same source compiled to before, or a compile (then kept). Raises CalledProcessError as the compile does"""
+        self._rewrite(msl)
         p = self.path(target, open(msl, 'rb').read())
         if self.store.to_file(p, lib): self.count((target, 'reused')); return
         tmp = f'{lib}.tmp-{os.getpid()}-{threading.get_ident()}'
@@ -84,6 +94,7 @@ class Cache:
         """msl → the libraries libs cut from its one compile, split(the library's bytes) → their bytes, in order: clones of what the same source gave before, or a compile (then the pieces
         kept, not the whole library, so an output stays a clone as compile's are). The pieces are cached by their place (<digest>.metallib, <digest>_x.metallib, <digest>_x2.metallib):
         one source always splits the same way. Raises CalledProcessError as the compile does, and what split raises"""
+        self._rewrite(msl)
         p = self.path(target, open(msl, 'rb').read())
         paths = [p] + [f'{p[:-len(".metallib")]}_x{i if i > 1 else ""}.metallib' for i in range(1, len(libs))]
         if all(self.store.has(x) for x in paths):

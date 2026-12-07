@@ -196,6 +196,21 @@ namespace Ryujinx.Graphics.Shader.StructuredIr
             }
         }
 
+        // The goto-elimination temps of the current function (GotoFlagSpecialization)
+        public IEnumerable<AstOperand> GotoTemps
+        {
+            get
+            {
+                foreach (AstAssignment asg in _gotoTempAsgs.Values)
+                {
+                    if (asg.Destination is AstOperand temp)
+                    {
+                        yield return temp;
+                    }
+                }
+            }
+        }
+
         private AstAssignment GetGotoTempAsg(int index)
         {
             if (_gotoTempAsgs.TryGetValue(index, out AstAssignment gotoTempAsg))

@@ -2,6 +2,7 @@
 // submission must draw, including task payloads and programs with no fragment stage.
 // A mesh shader with no task draws more workgroups than Metal's mesh grid holds (DMSH_MESH_GRID) through its object
 // function's blocks (dmsh_meshstage.py main0_o), directly and indirectly: every workgroup draws its own pixel once.
+// A pixel shader whose inputs the build narrowed (prefix_in) is refused in a mesh pipeline (nvn_geometry.inc mtk_refused): its draw is skipped.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -106,6 +107,34 @@ int main(void) { @autoreleasepool {
         }
         CHECK(good_depth, "this submission writes every expected depth pixel");
         if (kind != 2) CHECK(good_color, "this submission draws every expected color pixel");
+        res_remove(pixels);
+    }
+    // A pixel shader the build narrowed (reflection prefix_in) in a mesh pipeline: refused before Metal sees it (mtk_refused), so its draw is skipped and the target keeps its clear
+    {
+        NvShader *nfs = shader(library, @"color", 1); nfs->rf.color_mask = 1; nfs->prefix_in = 1u << 1; snprintf(nfs->key, sizeof nfs->key, "narrowed_color");
+        prog_t np = {0}; NvProg *npr = [NvProg new]; npr->sh[4] = ms; npr->sh[1] = nfs;
+        np.magic = MAGIC('P','R','O','G'); np.serial = nvn_new_serial(); serial_put(np.serial, npr);
+        printf("mesh only, narrowed fragment\n");
+        P(nvnCommandBufferBeginRecording)(&command);
+        P(nvnCommandBufferSetRenderTargets)(&command, 1, colors, NULL, (const NVNtexture *)&depth, NULL);
+        P(nvnCommandBufferSetViewports)(&command, 0, 1, viewport); P(nvnCommandBufferSetScissor)(&command, 0, 0, W, H);
+        P(nvnCommandBufferSetDepthRange)(&command, 0, 1); P(nvnCommandBufferBindDepthStencilState)(&command, &ds);
+        P(nvnCommandBufferClearDepthStencil)(&command, 1, 1, 0, 0); P(nvnCommandBufferClearColor)(&command, 0, blue, 15);
+        P(nvnCommandBufferBindProgram)(&command, (const NVNprogram *)&np, 0xc3);
+        for (int i = 0; i < 2; i++) draw(&command, 1, 1);   // the second draw finds the refusal cached
+        NVNcommandHandle handle = P(nvnCommandBufferEndRecording)(&command);
+        P(nvnQueueSubmitCommands)(&queue, 1, &handle); P(nvnQueueFinish)(&queue);
+        id<MTLBuffer> pixels = [g_dev newBufferWithLength:W * H * 4 options:MTLResourceStorageModeShared]; res_add(pixels);
+        mtl_sub_begin();
+        enc_b_copy_texture_buffer(blit(), tex_mtl(&color), 0, 0, MTLOriginMake(0,0,0), MTLSizeMake(W,H,1), pixels, 0, W * 4, W * H * 4);
+        require(mtl_wait(mtl_sub_commit(), 5000000000ull), "readback finishes"); CHECK(!mtl_last_commit_error(), "Metal reports no execution error");
+        const uint8_t blue8[] = {0, 0, 255, 255}; int kept = 1;
+        for (int i = 0; i < W * H; i++) kept &= !memcmp((const uint8_t *)pixels.contents + i * 4, blue8, 4);
+        CHECK(kept, "a mesh pipeline with a narrowed fragment draws nothing");
+        CHECK(nfs->logged & 128, "the refusal is logged once for the fragment");
+        CHECK(mtk_refused(nfs) && !mtk_refused(fs), "only a fragment with prefix_in is refused");
+        pso_key nk; pso_key_fill(&nk, ms, nfs, g_pass.cfmt, g_pass.dfmt, g_pass.sfmt, g_pass.samples, 0);
+        CHECK(mtk_build(&nk, nil, ms, nfs, NULL, NULL) == nil, "mtk_build (the prewarm's path too) refuses a narrowed fragment");
         res_remove(pixels);
     }
     // More workgroups than a mesh grid holds: 3,072 from 5 (three object blocks, the last wrapping to pixels 0-4), drawn directly and from a {count, first} record in a memory pool

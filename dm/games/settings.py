@@ -12,6 +12,15 @@ import game, nacp, nso_syms
 
 SECTIONS = ('Game', 'Controls', 'Performance')   # headings on the single settings screen
 SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows only by optional fields, so a reader of 1 reads every 1
+# The Frame rate row's choices that set more than one variable: {choice: {VAR: value}}, written into the row as env_set and applied whole by the
+# launcher (LauncherSettings.swift applyChoiceEnv / choose). The row's own variable stays the host's cap (DM_FPS_TARGET=0: none). Uncapped is the
+# present pacer's off triple (hle_nvn.c present_cfg DM_PRESENT_HZ; nvn_mtl.m present_screen_init DM_PRESENT_SCREEN; DM_PRESENT_LINK its display
+# link), macOS only (settings.tsv offers it under platform:mac). 120 is not here: a present_paced profile (game.tsv, hle_nvn.c fps_high) keeps the
+# row's own variable at 120, and pinning DM_PRESENT_HZ=120 as well would drive one option with two pacers. A choice without an entry sets its
+# row's env alone.
+FPS_CHOICE_ENV = {
+    '0': {'DM_FPS_TARGET': '0', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+}
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
@@ -152,6 +161,10 @@ def build(gid, patched, control, other_programs=()):
             if any(len(o) != 2 for o in opts): sys.exit(f'settings.tsv:{n}: choice values are value=label,...')
             if s['default'] not in [o[0] for o in opts]: s['default'] = opts[0][0]   # a default the game does not offer (a language it lacks): its first
             s['options'] = opts
+            if var == 'DM_FPS_TARGET':
+                # the choices that set more than one variable (FPS_CHOICE_ENV); every other choice sets its row's env alone
+                extra = {o[0]: FPS_CHOICE_ENV[o[0]] for o in opts if o[0] in FPS_CHOICE_ENV}
+                if extra: s['env_set'] = extra
             if values == 'languages' and not have: s['note'] = UNKNOWN_LANGUAGES
         elif kind == 'range':
             lo, hi, st = (float(x) for x in values.split(':'))

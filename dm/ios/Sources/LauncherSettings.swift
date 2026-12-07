@@ -10,6 +10,7 @@ struct Setting: Decodable, Identifiable {
     let base: Base?        // render scale: the 3D views' size at 1.0, docked and handheld, for the size in pixels (the Mac window)
     struct Base: Decodable { let docked, handheld: [Int] }
     let options: [[String]]?   // choice: [value, label]
+    let envSet: [String: [String: String]]?   // choice: the variables a choice sets, when one value sets more than one (the Frame rate row's Uncapped)
     let min, max, step: Double?   // range
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
     var id: String { env }
@@ -40,7 +41,7 @@ struct Setting: Decodable, Identifiable {
         default: return true
         }
     }
-    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, min, max, step, on, off }
+    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, envSet = "env_set", min, max, step, on, off }
 }
 struct SettingsFile: Decodable { let settings: [Setting] }
 
@@ -171,6 +172,17 @@ final class LauncherModel: ObservableObject {
         fputs("launcher: settings reset to the game's defaults\n", stderr)
     }
 
+    // A choice that sets more than one variable (launcher.json's env_set: the Frame rate row's Uncapped is the present pacer's off triple): applies
+    // the choice's whole set, and unsets the row's other variables first so a changed choice does not leave the last one's pacing behind.
+    // False: the choice sets its row's env alone (the caller does that), with the row's other variables cleared.
+    @discardableResult private func applyChoiceEnv(_ s: Setting, _ v: String) -> Bool {
+        guard let sets = s.envSet else { return false }
+        let chosen = sets[v] ?? [:]   // a value with no entry: its row's env alone, and the row's other variables cleared
+        for key in Set(sets.values.flatMap { $0.keys }).subtracting(chosen.keys) where !fixed.contains(key) { unsetenv(key) }
+        for (key, value) in chosen where !fixed.contains(key) { setenv(key, value, 1) }
+        return !chosen.isEmpty
+    }
+
     // Before the game starts: every setting not fixed by the launch environment or an env file goes into the environment (DM_LANG replaces the packed language main.m set as a default).
     // With persist=true (Play), only a choice that differs from the game's default is stored so a setting the player left at its default follows a later build's tested defaults.
     // With persist=false (no window: DM_LAUNCHER=0, --no-launcher, or "Show this window at launch" off), the same resolved values (saved choices, else launcher.json defaults) go into the
@@ -184,9 +196,14 @@ final class LauncherModel: ObservableObject {
             let v = values[s.env] ?? s.def
             if fixed.contains(s.env) { fputs("launcher: \(s.env) kept at \(v) (\(fromLaunch.contains(s.env) ? "launch environment" : "env file"))\n", stderr); continue }
             if persist { store(s, v) }
-            setenv(s.env, v, 1)
-            let tag = s.isDefault(v) ? "" : (persist ? " (changed)" : " (saved choice)")
-            fputs("launcher: \(s.env)=\(v)\(tag)\n", stderr)
+            if applyChoiceEnv(s, v) {
+                let set = (s.envSet?[v] ?? [:]).sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }.joined(separator: " ")
+                fputs("launcher: \(s.env)=\(v) sets \(set)\(persist ? "" : " (saved choice)")\n", stderr)
+            } else {
+                setenv(s.env, v, 1)
+                let tag = s.isDefault(v) ? "" : (persist ? " (changed)" : " (saved choice)")
+                fputs("launcher: \(s.env)=\(v)\(tag)\n", stderr)
+            }
         }
     }
     private func store(_ s: Setting, _ v: String) {
@@ -197,7 +214,8 @@ final class LauncherModel: ObservableObject {
     // A value an env file or the launch fixed stays
     func choose(_ s: Setting, _ v: String) {
         guard !fixed.contains(s.env), s.accepts(v) else { return }
-        values[s.env] = v; store(s, v); setenv(s.env, v, 1)
+        values[s.env] = v; store(s, v)
+        if !applyChoiceEnv(s, v) { setenv(s.env, v, 1) }
         fputs("launcher: \(s.env)=\(v) (in-game menu)\n", stderr)
     }
 }

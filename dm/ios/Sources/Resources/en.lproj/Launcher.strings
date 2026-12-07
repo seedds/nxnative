@@ -86,6 +86,7 @@
 "setting.DM_RUMBLE_GAIN.label" = "Rumble strength";
 "setting.DM_RUMBLE_MIN.label" = "Rumble cutoff";
 "setting.DM_PAD_PRESS_TO_JOIN.label" = "Press a button to join";
+"setting.DM_PAD_LETTERS.label" = "Buttons by letter";
 "setting.DM_KBD_PLAYER.label" = "Keyboard mode";
 "setting.DM_KBD_PLAYER.note" = "Shared: All keyboards and the first controller play as one player. Separate: All keyboards share one separate player, joining on their first mapped key press. Per keyboard: Each physical keyboard joins as its own player on its first mapped key press. Combine with Press a button to join to choose player order across keyboards and controllers. Per keyboard requires macOS Input Monitoring (applied after restarting the app; uses Separate until granted).";
 "setting.DM_KBD_PLAYER.option.default" = "Shared";

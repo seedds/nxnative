@@ -20,6 +20,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [ELDEN RING Tarnished Edition](dm/games/0400F5802371E000/README.md)
 - [Fast Fusion](dm/games/040041E0212AE000/README.md)
 - [Fire Emblem Fortune's Weave](dm/games/04007EF01F8AE000/README.md) — up to 120 fps
+- [Hogwarts Legacy](dm/games/04009570209F8000/README.md) — opening tested
 - [Hollow Knight: Silksong – Nintendo Switch 2 Edition](dm/games/040013C00E930000/README.md) — opening tested
 - [Hyrule Warriors: Age of Imprisonment](dm/games/04003F40232DE000/README.md)
 - [Kirby Air Riders](dm/games/040077201BE50000/README.md)

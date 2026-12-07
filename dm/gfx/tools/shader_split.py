@@ -6422,6 +6422,16 @@ def scan_file_in(args):
         # REDengine 3 cooked assets, collision, sound and speech. The cooked GPU programs live in separate shader caches.
         return rel, {}, set(), {}
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
+    if len(args) <= 2:
+        if ext == '.utoc' and head[:16] == b'-==--==--==--==-':   # Unreal IoStore TOC (inline containers are taken by ue_legacy_jobs, shader libraries by decode_ue_shaders)
+            return rel, {}, set(), {}
+        if ext == '.ucas' and (os.path.exists(stem + '.utoc') or os.path.exists(re.sub(r'_s?\d+$', '', stem) + '.utoc')):   # Unreal IoStore data container (up to 9+ GB; never a loose shader file)
+            return rel, {}, set(), {}
+        if ext == '.pak':
+            try:
+                with open(path, 'rb') as f: uepak.footer(f)
+                return rel, {}, set(), {}   # Unreal pak (inline ones are taken by ue_legacy_jobs; archive paks are decoded into ue_shaders)
+            except (OSError, ValueError, struct.error): pass
     found = []; trees = {}
     if len(args) > 2 and args[2][0] == EA_ARCHIVE:
         from easf import reader

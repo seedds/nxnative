@@ -381,6 +381,20 @@ class Switch2(unittest.TestCase):
     def test_sdk_variant(self):   # nnSdk-Generic_22_2_0 (Fire Emblem Fortune's Weave)
         self.assertEqual(pg.SDK_VERSION.findall(b'NintendoSdk_nnSdk-Generic_22_2_0\0NintendoSDK_nnSdk-16_2_0\0'), [b'22_2_0', b'16_2_0'])
 
+    def test_ounce_in_subsdk(self):   # nnSdk packaged as subsdk0 (Hogwarts Legacy Switch 2)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'main').write_bytes(b'NSO0')
+            (root / 'subsdk0').write_bytes(b'NSO0')
+            manifest = root / 'romfs_manifest.tsv'
+            manifest.write_text('# Empty RomFS\n')
+            imgs = {'main': b'', 'subsdk0': b'NintendoSdk_nnSdk-Generic_20_5_7\0spec: Ounce\0'}
+            with (mock.patch.object(pg, 'nso', side_effect=lambda p: (imgs[Path(p).name], '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[])):
+                facts = pg.facts_of(root, manifest)
+            self.assertTrue(facts['ounce'])
+            self.assertEqual(pg.guess(facts, hooks=set())['app_pool'][0], '0x240000000')
+
 
 
 class AddressRegions(unittest.TestCase):

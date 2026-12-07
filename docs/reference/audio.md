@@ -519,6 +519,14 @@ The output route decides how many channels the device takes: on the Mac, six whe
 - **Fix:** `hle_codec.c` keeps the manager in host state (its pointer in that first word) and decodes with the `sdk`'s software `OpusDecoder`: Enqueue queues the packet and takes an I/O buffer, Execute decodes every waiting packet on the caller's thread and signals the event, Dequeue hands back a frame and its buffer. So a request is never "executing". A packet the decoder refuses completes as 20 ms of silence, with a red line. `ResetHardwareOpusDecoder` and `FinalizeHardwareOpusDecoder` serve both interfaces.
 - **Found on:** Xenoblade Chronicles 2, Nintendo Switch 2 Edition (`0400E95004038001`) (SDK 21.4.4: a mono manager of 128 decoders and 255 I/O buffers, a stereo one of 72 and 160, 48 kHz, 20 ms frames); [Star Fox](../../dm/games/0400E88025B1A000/README.md) (the same figures).
 
+### Hardware Opus decoder manager count getters
+
+- **Symptom:** `SIGSEGV` inside `nn::codec::GetHardwareOpusDecoderManagerUsingIoBufferCount` (`subsdk0+0x2d7b24`, `x0=0x4d55545a` `MUTZ`) seconds after audio setup begins.
+- **Cause:** `hle_codec.c` stored a host `opus_mgr` pointer in the first word of guest `HardwareOpusDecoderManagerType` (whose first field is a `pthread_mutex_t` starting with `0x4d55545a`) and hooked `GetHardwareOpusDecoderManagerFreeIoBufferCount`, but did not hook the sibling count getters (`TotalIoBufferCount`, `UsingIoBufferCount`, `TotalDecoderResourceCount`, `FreeDecoderResourceCount`, `UsingDecoderResourceCount`). Calling any of them ran the guest SDK code on the host struct and dereferenced the mutex magic as a pointer.
+- **Fix:** `hle_codec.c` stores `dec_total` in `opus_mgr` and hooks all five remaining `HardwareOpusDecoderManager` count getters via `HLE_FORCE`.
+- **Check:** `dm/host/tests/t_codec_opus.c` verifies all six count getters across manager init, decoder init/finalize, enqueue, execute and dequeue.
+- **Found on:** [Hogwarts Legacy (Switch 2)](../../dm/games/04009570209F8000/README.md) (`v0`, SDK 20.5.7).
+
 ### One key for the two forms of the Opus decoder
 
 - **Symptom:** `CRASH sig=11 addr=0` in `h_codec_HwOpusFini`, the first time the game finalizes a decoder.

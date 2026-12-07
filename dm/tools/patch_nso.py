@@ -171,6 +171,7 @@ BUILD_ID = MOD.build_id[:0x10].hex()
 cuts = list(PATCHES['CUTS'].get(BUILD_ID, []))
 ALIAS_OFFS = set(PATCHES['ALIAS_CUTS'].get(BUILD_ID, ()))
 assert ALIAS_OFFS <= {c[0] for c in PATCHES['CUTS'].get(BUILD_ID, [])}, f'ALIAS_CUTS of build {BUILD_ID} name offsets that are not among its CUTS: {sorted(ALIAS_OFFS - {c[0] for c in PATCHES["CUTS"].get(BUILD_ID, [])})}'
+SDK_KEY = 'sdk' if NAME == 'sdk' or (NAME.startswith('subsdk') and NAME[6:].isdigit() and (b'NintendoSDK_nnSdk-' in IMG or b'NintendoSdk_nnSdk-' in IMG)) else NAME
 if BUILD_ID not in PATCHES['CUTS']:
     from nso_match import resolve
     profile = os.path.basename(os.environ.get('DM_GAME', '').rstrip('/'))
@@ -188,7 +189,7 @@ if BUILD_ID not in PATCHES['CUTS']:
             if bid and bid != BUILD_ID and PATCHES['CUTS'].get(bid): known.append((bid, c[2], len(PATCHES['CUTS'][bid])))
     outcomes, sdk_outcomes = [], []
     cuts += resolve(IMG, TEXT_END, PATCHES['MATCH_CUTS'].get(profile, {}).get(NAME, []), outcomes=outcomes, alias_only=ALIAS_OFFS)
-    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(NAME, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS)
+    cuts += resolve(IMG, TEXT_END, PATCHES['SDK_MATCH_CUTS'].get(SDK_KEY, []), outcomes=sdk_outcomes, red=False, alias_only=ALIAS_OFFS)
     if BUILD_ID not in own and (known or outcomes or sdk_outcomes):   # a build the game was brought up on lost nothing
         os.makedirs(outdir, exist_ok=True)
         with open(os.path.join(outdir, NAME + '.match.tsv'), 'w') as f:
@@ -211,7 +212,7 @@ STUB_MATCHES = []
 if STUB_RULES and BUILD_ID not in PATCHES['STUBS']:
     from nso_match import locate_stubs
     STUB_MATCHES = locate_stubs(IMG, TEXT_END, [{k: v for k, v in r.items() if k != 'fps_required'} for r in STUB_RULES])
-SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(NAME, [])
+SHARED_STUB_RULES = PATCHES['SDK_MATCH_STUBS'].get(SDK_KEY, [])
 SHARED_STUB_MATCHES = []
 if SHARED_STUB_RULES:
     from nso_match import locate_stubs

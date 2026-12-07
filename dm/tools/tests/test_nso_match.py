@@ -769,6 +769,23 @@ class Matching(unittest.TestCase):
             self.assertIn("function patch 'heap' skipped", printed.getvalue())
             self.assertNotIn('[RED]', printed.getvalue())
 
+    def test_sdk_wide_rules_apply_to_nnsdk_in_subsdk(self):
+        # Some titles ship nnSdk in subsdk0 rather than sdk (Hogwarts Legacy Switch 2); SDK-wide rules apply only when the nnSdk marker is present.
+        code = patch_registry_code()
+        gid = '04009570209F8000'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'tools').mkdir()
+            (root / 'tools/sdk_patches.py').write_text(f'MATCH_CUTS = {{"sdk": [{self.rule!r}]}}\n')
+            (root / 'tools/engine_patches.py').write_text('')
+            for marker, expected in ((b'NintendoSdk_nnSdk-Generic_20_5_7', ADD), (b'NintendoSDK_nnSdk-18_3_0', ADD), (b'NintendoSDK_movie-20_5_7', MOV)):
+                with self.subTest(marker=marker):
+                    img = bytearray(self.original); img[0x2800:0x2800 + len(marker)] = marker
+                    out = root / 'out' / marker.decode()
+                    ns = dict(__file__=str(root / 'tools/patch_nso.py'), os=os, glob=glob, importlib=importlib,
+                              MOD=SimpleNamespace(build_id=bytes(16)), IMG=img, TEXT_END=0x2000, NAME='subsdk0', outdir=str(out))
+                    with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
+                    self.assertEqual(struct.unpack_from('<I', img, 0x108)[0], expected)
+
     def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
         # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv
         with self.assertRaises(ValueError): validate(dict(self.rule, alias_only='yes'))

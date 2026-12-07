@@ -4183,19 +4183,20 @@ def oodle_said():   # what the host wrote so far
     _OODLE[1].seek(0)
     return _OODLE[1].read().decode(errors='replace')
 
-def oodle_red(comp, n) -> NoReturn:
-    red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + oodle_said()[-3000:])
+def oodle_red(comp, n, *, source='') -> NoReturn:
+    context = f' ({source})' if source else ''
+    red(f'the game\'s decoder in the Mac host failed on a {len(comp)} → {n} byte stream{context}; ---- host output ----\n' + uepak.oodle_host_excerpt(oodle_said()))
 
 def oodle(comp, n, *, legacy_lzna=False):
     s, _ = oodle_ask(comp, n, legacy_lzna=legacy_lzna)
     if s is None: oodle_red(comp, n)
     return s
 
-def oodle_supposed(comp, n):
+def oodle_supposed(comp, n, *, source=''):
     """A stream a blind scan only supposes (uepak.shader_map_entries): None when the decoder refuses it, or main has no decoder to refuse it (hle_oodle.c lzd_find: OCTOPATH TRAVELER's Unreal 4.18 links no
     Oodle). A host that is gone for any other reason is red, as it says nothing about the stream"""
     s, gone = oodle_ask(comp, n)
-    if gone and 'no streaming decoder to find' not in oodle_said(): oodle_red(comp, n)
+    if gone and 'no streaming decoder to find' not in oodle_said(): oodle_red(comp, n, source=source)
     return s
 
 def trinity_shaders(path, rel, packs, out):
@@ -4541,13 +4542,13 @@ def ue_legacy_jobs(files, parts=64, mains=()):
     return jobs, taken
 
 _PAKS = {}
-def ue_packages(items, out, shown=8):
+def ue_packages(items, out, shown=8, *, scan_ue4_frames=True):
     """Cooked packages [(label, read() → bytes)] of one job, each scanned on its own: one that does not read costs that package, not the rest of its job (a job is about 1/64 of a pak's bytes, up to
     thousands of files), and only the first few of a job get a line, as a host that is gone fails every package after it, each with its output.
     → extra for scan_file's result: ('unreadable', the first reason, how many), or None"""
     first, lost = '', 0
     for label, read in items:
-        try: ue_inline_shaders(read(), label, out)
+        try: ue_inline_shaders(read(), label, out, scan_ue4_frames=scan_ue4_frames)
         except (Exception, SystemExit) as e:   # red() is a SystemExit
             why = unreadable_why(e, label); first = first or why; lost += 1
             if lost <= shown: print(f'[RED] {why} (its shaders are left out)', flush=True)
@@ -4564,10 +4565,11 @@ def ue_io_shaders(path, rel, chunks, out, key=None):
     """Export bundles of an IoStore container (ue_legacy_jobs), decoded with the game's own decoder as far as its blocks need it, and scanned as a pak's cooked packages are; labelled by the package's
     path where the container has a directory index, so that shader_groups and the shader map read as for a pak; key: an encrypted container's AES key (ue_legacy_jobs) → ue_packages's extra"""
     t, names = _PAKS.get(path) or _PAKS.setdefault(path, (lambda k: (k, k.names()))(uepak.Toc(path, key)))
-    return ue_packages(((f'/{rel}#{names.get(i) or t.ids[i].hex()}', lambda i=i: t.read(i, decode=oodle)) for i in chunks), out)
+    return ue_packages(((f'/{rel}#{names.get(i) or t.ids[i].hex()}', lambda i=i: t.read(i, decode=oodle)) for i in chunks), out,
+                       scan_ue4_frames=not t.uses_ue5_chunk_types)
 
 ZLIB_HEAD = re.compile(b'\x78[\x01\x5e\x9c\xda]')
-def ue_inline_shaders(d, label, out):
+def ue_inline_shaders(d, label, out, *, scan_ue4_frames=True):
     """Shaders kept inline in cooked Unreal packages (UE 4.18, DRAGON QUEST XI S: each material's shader map in its .uexp, 38 to 87 shaders in the ones looked at, and the engine's global shaders in
     Engine/GlobalShaderCache-GLSL_SWITCH.bin, 945): each shader's code is a byte array (i32 length, then the bytes) holding one zlib stream, which inflates to an LSLG record as in the shader code
     archives (uepak.lslg). Found by the zlib header and the length in front of it: a stream that inflates whole from exactly that many bytes and starts with LSLG (every such stream in the files
@@ -4632,7 +4634,7 @@ def ue_inline_shaders(d, label, out):
     first = {}
     def proved(row):
         at, n, raw, _ = row
-        s = d[at:at + n] if n == raw else oodle_supposed(bytes(d[at:at + n]), raw)
+        s = d[at:at + n] if n == raw else oodle_supposed(bytes(d[at:at + n]), raw, source=f'shader map candidate at asset offset {at:#x}')
         if s is None or (n == raw and not (uepak.lslg(s) or uepak.sage_record(s))): return False
         first[at] = s
         return True
@@ -4651,13 +4653,13 @@ def ue_inline_shaders(d, label, out):
     # UE4 also stores Oodle records in {u64 raw size, u32 stored size, code} frames (Borderlands 3).
     # Its framing only nominates a candidate. Require room for an LSLG record before calling
     # the decoder: ordinary asset data in Dispatch resembles a frame that claims 217 raw bytes.
-    if _OODLE is not None or (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES')):
+    if scan_ue4_frames and (_OODLE is not None or (os.environ.get('DM_OODLE_HOST') and os.environ.get('DM_OODLE_MODULES'))):
         for m in uepak.OODLE_BLOCK.finditer(d):
             at = m.start()
             if at < 12: continue
             raw, n = struct.unpack_from('<QI', d, at - 12)
             if raw < uepak.LSLG_MIN_SIZE or not 8 <= n < raw <= 1 << 26 or n > len(d) - at: continue
-            s = oodle_supposed(d[at:at + n], raw)
+            s = oodle_supposed(d[at:at + n], raw, source=f'framed Oodle candidate at asset offset {at:#x}')
             if s: take(s, at, probe=True)
 
 def arh_entries(d):

@@ -111,6 +111,17 @@ def nso_image(path):
     with open(path, 'rb') as f: m = nso.load(f.read(), path)
     return bytes(m.image), m.segments[1][0], len(m.image)
 
+def oodle_host_excerpt(log):
+    """Keep the last decoder diagnostic even when the following crash dump fills the log tail."""
+    tail = log[-3000:]
+    start = log.rfind('[dm] [RED] DM_OODLE_SERVE: request ')
+    if 0 <= start < len(log) - len(tail):
+        end = log.find('\n', start)
+        if end != -1:
+            tail = log[start:end + 1] + log[max(end + 1, len(log) - len(tail)):]
+    return tail
+
+
 class OodleHost:
     """The game's own OodleLZ_Decompress in the Mac host's tool mode (DM_OODLE_SERVE, dm/host/hle_oodle.c: served before the SDK starts, so no boot), called as decode(compressed, raw length).
     host = the Mac host built for the game, modules = its rewritten modules, env = the host's environment (default: this process's)"""
@@ -126,7 +137,7 @@ class OodleHost:
         except (BrokenPipeError, struct.error): got = None
         if got != n:
             self.err.seek(0)
-            raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + self.err.read().decode(errors='replace')[-3000:])
+            raise ValueError(f'the game\'s Oodle in the Mac host failed on a {len(comp)} → {n} byte stream; ---- host output ----\n' + oodle_host_excerpt(self.err.read().decode(errors='replace')))
         self.n += 1
         return self.p.stdout.read(n)
     def close(self):
@@ -602,9 +613,13 @@ class Toc:
     def of_type(self, t):
         """Indices of the chunks of one EIoChunkType (Unreal Engine 5 numbering: TOC version 4 and later)"""
         return [i for i, c in enumerate(self.ids) if c[11] == t] if self.version >= 4 else []
+    @property
+    def uses_ue5_chunk_types(self):
+        return self.version >= 4
+
     def export_bundles(self):
         """Indices of the cooked packages' export chunks: chunk type 2 in Unreal Engine 4.27's numbering (TOC version 3 and before), 1 in Unreal Engine 5's"""
-        t = IO_EXPORT_BUNDLE if self.version >= 4 else IO_EXPORT_BUNDLE_427
+        t = IO_EXPORT_BUNDLE if self.uses_ue5_chunk_types else IO_EXPORT_BUNDLE_427
         return [i for i, c in enumerate(self.ids) if c[11] == t]
     def ucas_paths(self):
         return _ucas_paths(self.path, self.parts)

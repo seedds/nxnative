@@ -523,9 +523,9 @@ class IoStore(unittest.TestCase):
         self.assertEqual(uepak.Toc(str(toc)).names(), {})   # without the key the directory index is not read
         seen = []
         ss._PAKS.pop(str(toc), None); self.addCleanup(ss._PAKS.pop, str(toc), None)
-        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((d, label))):
+        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out, *, scan_ue4_frames: seen.append((d, label, scan_ue4_frames))):
             ss.ue_io_shaders(str(toc), 'pakchunk0-Switch.utoc', (0,), [], self.KEY)
-        self.assertEqual(seen, [(raw, '/pakchunk0-Switch.utoc#Game/M_A.uasset')])
+        self.assertEqual(seen, [(raw, '/pakchunk0-Switch.utoc#Game/M_A.uasset', False)])
 
     def split_jobs(self, tocs):
         with patch.object(uepak, 'Pak') as pk:
@@ -556,9 +556,9 @@ class IoStore(unittest.TestCase):
         toc = container(self.romfs, 'Game.utoc', [(chunk_id(1, uepak.IO_EXPORT_BUNDLE_427), raw)], version=3, directory=directory({0: 'Game/M_A.uasset'}))
         seen = []
         ss._PAKS.pop(str(toc), None); self.addCleanup(ss._PAKS.pop, str(toc), None)
-        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out: seen.append((d, label))):
+        with patch.object(ss, 'ue_inline_shaders', side_effect=lambda d, label, out, *, scan_ue4_frames: seen.append((d, label, scan_ue4_frames))):
             ss.ue_io_shaders(str(toc), 'Game.utoc', (0,), [])
-        self.assertEqual(seen, [(raw, '/Game.utoc#Game/M_A.uasset')])
+        self.assertEqual(seen, [(raw, '/Game.utoc#Game/M_A.uasset', True)])
 
 
 FAKE_HOST = """#!{python} -I

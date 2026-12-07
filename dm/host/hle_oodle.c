@@ -302,6 +302,27 @@ static int read_all(int fd, void *p, size_t n) {
 static void write_all(int fd, const void *p, size_t n) {
     for (const uint8_t *q = p; n; ) { ssize_t k = write(fd, q, n); if (k <= 0) die("DM_OODLE_SERVE: answer write failed"); q += k; n -= (size_t)k; }
 }
+
+static _Thread_local struct {
+    uint64_t request, compressed, expected;
+    size_t comp_cap, raw_cap, scratch_n;
+    uint16_t prefix;
+    int prefix_n, legacy, active;
+} t_oodle_request;
+
+static void oodle_log_request(const char *result) {
+    LOG("[RED] DM_OODLE_SERVE: request %llu, %s at main+%#llx, input=%llu output_expected=%llu, input_capacity=%zu output_capacity=%zu scratch_size=%zu, prefix=%04x (%d bytes), legacy_lzna=%d, %s",
+        (unsigned long long)t_oodle_request.request, g_dec.name, (unsigned long long)g_dec.off,
+        (unsigned long long)t_oodle_request.compressed, (unsigned long long)t_oodle_request.expected,
+        t_oodle_request.comp_cap, t_oodle_request.raw_cap, t_oodle_request.scratch_n,
+        (unsigned)t_oodle_request.prefix, t_oodle_request.prefix_n, t_oodle_request.legacy, result);
+}
+
+void dm_oodle_log_abort(void) {
+    if (!t_oodle_request.active) return;
+    oodle_log_request("nn::diag abort inside decoder, decoder_return=unavailable");
+}
+
 // Called twice: before the SDK starts (late = 0) and after nninitStartup and the module constructors, where the job runs (late = 1). Oodle is served at the first: it takes its work memory from the
 // host. LZ5 at the second: LZ5_decompress_safe takes 512 KB of work memory from the game's malloc on every call, a StandardAllocator that nninitStartup sets up (DRAGON QUEST XI S main+0x4530440),
 // and returns -1 before that
@@ -322,9 +343,24 @@ void dm_oodle_serve_maybe(int late) {
         if (hdr[0] > comp_cap) { free(comp); comp_cap = hdr[0]; if (!(comp = malloc(comp_cap))) die("DM_OODLE_SERVE: input buffer"); }
         if (hdr[1] + SLACK > raw_cap) { free(raw); raw_cap = hdr[1] + SLACK; if (!(raw = malloc(raw_cap))) die("DM_OODLE_SERVE: output buffer"); }
         if (!read_all(0, comp, hdr[0])) die("DM_OODLE_SERVE: request cut short");
+        t_oodle_request.request = n;
+        t_oodle_request.compressed = hdr[0];
+        t_oodle_request.expected = hdr[1];
+        t_oodle_request.comp_cap = comp_cap;
+        t_oodle_request.raw_cap = raw_cap;
+        t_oodle_request.scratch_n = scratch_n;
+        t_oodle_request.prefix_n = hdr[0] < 2 ? (int)hdr[0] : 2;
+        t_oodle_request.prefix = (hdr[0] ? comp[0] << 8 : 0) | (hdr[0] >= 2 ? comp[1] : 0);
+        t_oodle_request.legacy = legacy_lzna;
+        t_oodle_request.active = 1;
         int64_t got = dec_run(comp, (int64_t)hdr[0], raw, (int64_t)hdr[1], scratch, (int64_t)scratch_n, legacy_lzna);
+        t_oodle_request.active = 0;
         uint64_t out = got == (int64_t)hdr[1] ? (uint64_t)got : 0;
-        if (!out && hdr[1] && bad++ < 8) LOG("[RED] DM_OODLE_SERVE: request %llu (%llu → %llu bytes) failed (decoder returned %lld)", (unsigned long long)n, (unsigned long long)hdr[0], (unsigned long long)hdr[1], (long long)got);
+        if (!out && hdr[1] && bad++ < 8) {
+            char result[64];
+            snprintf(result, sizeof result, "decoder_return=%lld", (long long)got);
+            oodle_log_request(result);
+        }
         write_all(1, &out, sizeof out);
         if (out) write_all(1, raw, out);
         n++;

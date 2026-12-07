@@ -46,11 +46,15 @@ Motion aiming works with a pair of original (Switch 1) Joy-Cons, clean and 1 to 
 The work folder's `run/drive.sh <name> <secs> "<sec> <control line>"…` boots in a window with the HUD, raises it and appends control lines (`A~0.1`, `LUp~4`, `shot <path>`, `passdump 1`, `texdump <path with %d>`). With the save at the start of the dialogue, four presses of A get to the beach at about 75 s. `DM_NVN_SHOT=<frames>:<relative path>` takes consecutive frames: the path must have no space, as the driver's environment is split on them.
 
 The [regression route](smoke.tsv) and the `slosher-hub` [benchmark route](bench.tsv) start from a fixed hub save with the Slosher equipped and the default camera.
-Create the fixture by equipping the Slosher at the hub spawn, saving and quitting, then copying the committed save folder to `<NSP folder>/saves/slosher-hub`.
+Create a separate test save from an empty directory with `DM_SAVE_SYNC=0` and `DM_SAVE` pointing to that directory.
+Progress to the hub, equip the Slosher at the spawn, disable motion controls for TV/tabletop mode, then save and quit.
+Copy only this test save to `<NSP folder>/saves/slosher-hub`.
+Do not use a gameplay save or enable cloud sync while creating the fixture.
 Keep this fixture local and use the same bytes for both revisions.
-The runners copy the fixture for each run and disable cloud-save writes.
+The runners copy the fixture for each run and disable cloud-save sync.
 The route alternates bucket attacks with ink refills without moving the player or camera.
-Its measurement window covers 180 through 270 seconds after host start to allow loading and initial pipeline compilation to finish.
+Both routes measure a 90-second window after a 180-second warmup.
+The regression runner counts from the first presented frame; `bench.py` counts from host start.
 Animated ink makes wall-clock screenshot hashes unsuitable for this route, so `smoke.tsv` checks frame times, frame reach, errors and memory without screenshot comparisons.
 The benchmark takes a visual-check screenshot after the measurement window.
 

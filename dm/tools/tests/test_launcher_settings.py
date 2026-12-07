@@ -340,6 +340,22 @@ class LauncherSettingsTests(unittest.TestCase):
         self.assertTrue(keys)
         self.assertEqual({k: cls.get(k) for k in keys if cls.get(k) != 'player'}, {})
 
+    def test_bioshock_lists_120_on_every_screen(self):
+        """The iPhone hides 120 below 120 Hz (LauncherSettings.swift offeredOptions); BioShock Infinite's row carries keep on both platforms so 30/60/120 stay listed"""
+        with tempfile.TemporaryDirectory() as tmp, patch.object(settings.nacp, 'languages', return_value=['en-US']), \
+                patch.dict(os.environ, {'GFXAPI': 'nvn', 'SETTINGS_PLATFORM': 'ios'}):
+            ios = {s['env']: s for s in settings.build('0100D560102C8000', tmp, Path(tmp) / 'control.nacp')['settings']}
+        self.assertEqual([o[0] for o in ios['DM_FPS_TARGET']['options']], ['30', '60', '120'])
+        self.assertIs(ios['DM_FPS_TARGET'].get('keep'), True)
+        self.assertNotIn('keep', build(BOTW, 'nvn', 'ios')['DM_FPS_TARGET'])   # another game's row: the screen still filters it
+        mac = build('0100D560102C8000', 'nvn', 'mac')   # the Mac window lists every option, and carries keep too
+        self.assertEqual([o[0] for o in mac['DM_FPS_TARGET']['options']], ['30', '60', '120', '0'])
+        self.assertIs(mac['DM_FPS_TARGET'].get('keep'), True)
+        self.assertEqual(mac['DM_FPS_TARGET']['env_set'],   # Uncapped also turns the present pacer off
+                         {'0': {'DM_FPS_TARGET': '0', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'}})
+        self.assertNotIn('env_set', ios['DM_FPS_TARGET'])   # iOS has no Uncapped choice, so no set to expand
+        self.assertNotIn('keep', build(BOTW, 'nvn', 'mac')['DM_FPS_TARGET'])
+
     def test_table_format_is_strict(self):
         good = 'DM_X\ttoggle\t-\t0\talways\tGame\tX\n'
         for bad, why in [('DM_X\ttoggle\t-\t0\talways\tGame\tX\t\tlevel=basic\textra\n', 'columns'),

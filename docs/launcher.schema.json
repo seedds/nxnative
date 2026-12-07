@@ -24,6 +24,7 @@
         "default": {"description": "The tested default for this app's platform, with profile defaults resolved.", "type": "string"},
         "options": {"description": "choice: [value, label] pairs.", "type": "array", "items": {"type": "array", "items": {"type": "string"}, "minItems": 2, "maxItems": 2}},
         "env_set": {"description": "choice: {value: {VAR: value}}, the variables a choice sets when one value sets more than one (the Frame rate row's Uncapped); a value without an entry sets the row's env alone.", "type": "object", "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}},
+        "keep": {"description": "choice: list every option on every screen. A front end that hides options its screen cannot use (the iPhone launcher's 120 and 40 below 120 Hz) keeps them; set for a game whose profile needs the choice reachable there (BioShock Infinite).", "type": "boolean"},
         "min": {"description": "range: the lowest value.", "type": "number"},
         "max": {"description": "range: the highest value.", "type": "number"},
         "step": {"description": "range: the step between values.", "type": "number"},

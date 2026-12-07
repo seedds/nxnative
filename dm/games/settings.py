@@ -21,6 +21,10 @@ SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows onl
 FPS_CHOICE_ENV = {
     '0': {'DM_FPS_TARGET': '0', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
 }
+# The games whose Frame rate row every front end lists whole, on every screen: an iPhone below 120 Hz hides 120 (and 40) in
+# LauncherSettings.swift offeredOptions, and these games' 120 row is the profile's own present-paced rate, so it must stay
+# reachable there. Their launcher.json carries keep on both platforms (docs/frontends.md, docs/launcher.schema.json); other games do not.
+FPS_KEEP_ALL = {'0100D560102C8000'}
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
@@ -165,6 +169,7 @@ def build(gid, patched, control, other_programs=()):
                 # the choices that set more than one variable (FPS_CHOICE_ENV); every other choice sets its row's env alone
                 extra = {o[0]: FPS_CHOICE_ENV[o[0]] for o in opts if o[0] in FPS_CHOICE_ENV}
                 if extra: s['env_set'] = extra
+                if g.id in FPS_KEEP_ALL: s['keep'] = True   # every front end lists every option, whatever its screen
             if values == 'languages' and not have: s['note'] = UNKNOWN_LANGUAGES
         elif kind == 'range':
             lo, hi, st = (float(x) for x in values.split(':'))

@@ -10,6 +10,7 @@ struct Setting: Decodable, Identifiable {
     let base: Base?        // render scale: the 3D views' size at 1.0, docked and handheld, for the size in pixels (the Mac window)
     struct Base: Decodable { let docked, handheld: [Int] }
     let options: [[String]]?   // choice: [value, label]
+    let keep: Bool?            // choice: every option is listed on every screen (launcher.json; BioShock Infinite's Frame rate row)
     let envSet: [String: [String: String]]?   // choice: the variables a choice sets, when one value sets more than one (the Frame rate row's Uncapped)
     let min, max, step: Double?   // range
     let on, off: String?   // toggle: the values the variable takes (1 / 0 when not given)
@@ -41,16 +42,19 @@ struct Setting: Decodable, Identifiable {
         default: return true
         }
     }
-    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, envSet = "env_set", min, max, step, on, off }
+    enum CodingKeys: String, CodingKey { case env, kind, label, note, def = "default", section, needs, level, base, options, keep, envSet = "env_set", min, max, step, on, off }
 }
 struct SettingsFile: Decodable { let settings: [Setting] }
 
 // The Frame rate row offers 40 and 120 only where the screen shows 120 Hz: on an iPhone or iPad the host's reading of the game's screen (front_ios.m front_screen_max_fps:
 // 60 on a screen below 120 Hz and in Low Power Mode, where the host holds 30 or 60 anyway, hle_nvn.c fps40_refused / high_cap_tick). The value in use stays listed, so a
-// choice made on another screen is not dropped. The Mac app's window keeps every option: its display can change under the window
+// choice made on another screen is not dropped. The Mac app's window keeps every option: its display can change under the window.
+// A row with keep (launcher.json, from settings.py FPS_KEEP_ALL) lists every option on every screen: BioShock Infinite's 120 row must be
+// reachable on a 60 Hz iPhone too, and no other game's list carries keep.
 func offeredOptions(_ s: Setting, current: String?) -> [[String]] {
     let options = s.options ?? []
     #if canImport(UIKit)
+    if s.keep == true { return options }
     guard s.env == "DM_FPS_TARGET", front_screen_max_fps() < 120 else { return options }
     return options.filter { ($0[0] != "120" && $0[0] != "40") || $0[0] == current }
     #else

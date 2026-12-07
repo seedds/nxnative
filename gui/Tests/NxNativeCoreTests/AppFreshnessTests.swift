@@ -74,4 +74,13 @@ final class AppFreshnessTests: XCTestCase {
         XCTAssertEqual(state.freshness(appChain: "2efd6f579f3e", appCommit: "bbbbbbbbbbbb", git: noGit),
                        .shadersStale(app: "2efd6f579f3e", checkout: "f0ec029c3651"))
     }
+
+    func testIsOutdatedMatchesRebuildableStates() {
+        XCTAssertTrue(AppFreshness.shadersStale(app: "a", checkout: "b").isOutdated)
+        XCTAssertTrue(AppFreshness.behind(commits: 1).isOutdated)
+        XCTAssertTrue(AppFreshness.differentCommit(app: "a", current: "b").isOutdated)
+        XCTAssertFalse(AppFreshness.current.isOutdated)
+        XCTAssertFalse(AppFreshness.notInHistory(commit: "a").isOutdated)
+        XCTAssertFalse(AppFreshness.unknown.isOutdated)
+    }
 }

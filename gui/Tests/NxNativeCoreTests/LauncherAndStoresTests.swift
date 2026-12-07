@@ -267,5 +267,15 @@ final class LauncherAndStoresTests: XCTestCase {
             RepoLocator.autoDetectProdKeys(savedPath: customKeys.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
             customKeys.standardizedFileURL.path
         )
+
+        // A saved directory (e.g. ~/.switch) resolves to prod.keys inside it, never the directory itself
+        let switchDir = fakeHome.appendingPathComponent(".switch", isDirectory: true)
+        try FileManager.default.createDirectory(at: switchDir, withIntermediateDirectories: true)
+        let switchKeys = switchDir.appendingPathComponent("prod.keys")
+        try Data("placeholder".utf8).write(to: switchKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: switchDir.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            switchKeys.standardizedFileURL.path
+        )
     }
 }

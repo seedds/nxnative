@@ -3936,6 +3936,52 @@ def mac_app(py, repo, out, app, work, game, patched, host, font, msl, aoc, gfx, 
     PROG.end(f'{out.name}, ' + ('reused (inputs unchanged)' if unchanged else amount(tree_size(out)[1], 'B')))
 
 
+def last_build_path(app):
+    """Per-title machine-local record of the last Mac app build's source input and options, shared between Terminal runs and the GUI."""
+    return Path(os.path.expanduser('~/Library/Application Support/nxnative')) / f'{app:016X}' / 'last_build.json'
+
+
+def save_last_build(app, input_path, *, keys=None, work_dir_path=None, build_root_path=None, build_folder=None, aoc_dir=None,
+                    icon_path=None, fallback_icon_path=None, app_name='', bundle_id='', package_version='', title_id='', language='',
+                    exefs_patches='', seen_shaders=False, prebake=True, motion=True, keep_extracted=False, allow_damaged=False,
+                    allow_other_metal=False, allow_shader_regressions=False):
+    """Write the last Mac app build's config atomically to Application Support (never inside the .app bundle). Best-effort: never fails a build."""
+    payload = {
+        'inputPath': str(input_path),
+        'keysPath': str(keys) if keys else '',
+        'platform': 'mac-app',
+        'outputPath': '',
+        'workDir': str(work_dir_path) if work_dir_path else '',
+        'buildRoot': str(build_root_path) if build_root_path else '',
+        'aocDir': str(aoc_dir) if aoc_dir else '',
+        'iconPath': str(icon_path) if icon_path else '',
+        'fallbackIconPath': str(fallback_icon_path) if fallback_icon_path else '',
+        'appName': app_name or '',
+        'bundleID': bundle_id or '',
+        'packageVersion': package_version or '',
+        'titleID': title_id or '',
+        'language': language or '',
+        'exefsPatchesDir': exefs_patches or '',
+        'seenShadersOnly': bool(seen_shaders),
+        'prebakePipelines': bool(prebake),
+        'enableMotion': bool(motion),
+        'keepExtracted': bool(keep_extracted),
+        'allowDamaged': bool(allow_damaged),
+        'allowOtherMetal': bool(allow_other_metal),
+        'allowShaderRegressions': bool(allow_shader_regressions),
+    }
+    if build_folder:
+        payload['buildFolder'] = str(build_folder)
+    path = last_build_path(app)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix('.json.tmp')
+        tmp.write_text(json.dumps(payload, indent=2, sort_keys=True) + '\n', encoding='utf-8')
+        os.replace(tmp, path)
+    except OSError:
+        pass
+
+
 def find_repo(here):   # this file lives in the repository's scripts/; walk up to the level that has dm/tools/nx_extract/Program.cs
     for d in here.parents:
         if (d / 'dm/tools/nx_extract/Program.cs').exists(): return d
@@ -4239,7 +4285,8 @@ def _main(args, cleanup):
     default_gpu_opt = (getattr(args, 'default_gpu', None) or PSO_DEFAULT_GPU).strip()
     if default_gpu_opt and not gamemod.valid_gpu_list(default_gpu_opt):
         raise BuildError(f'--default-gpu / PSO_DEFAULT_GPU takes GPU architectures such as g19p or g18p,g19p (not none): {default_gpu_opt}')
-    nsp_dir = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
+    raw_input = Path(os.path.expanduser(args.nsp_dir or NSP_DIR or ask('NSP folder: ', 'the NSP folder'))).resolve()
+    nsp_dir = raw_input
     if not nsp_dir.exists(): raise BuildError(f'not a folder: {nsp_dir}')
     nup = nup_file(nsp_dir)   # a NUP file given in place of the folder: its folder is the NSP folder (the build folder and the IPA go there)
     aoc_dir = None
@@ -4250,12 +4297,14 @@ def _main(args, cleanup):
     if nsp_dir.is_file(): nsp_dir = nsp_dir.parent
     dump = 'nup' if nup else 'folder' if dump_folder(nsp_dir) else None   # their files are not encrypted, so they need no keys
     existing = False if dump else existing_build_folder(nsp_dir)
+    explicit_work = work_dir(args)
     if existing:
-        requested_work = work_dir(args)
+        requested_work = explicit_work
         if requested_work is not None and requested_work != nsp_dir:
             raise BuildError(f'{nsp_dir} is already the work folder; --work-dir must be omitted or name the same folder, not {requested_work}')
         args = types.SimpleNamespace(**vars(args))
         args.work_dir = str(nsp_dir)
+        explicit_work = None
         if not keep:
             say('keeping the extracted game files all the same: this build folder is the game input')
             keep = True
@@ -4590,8 +4639,21 @@ def _main(args, cleanup):
         merge_games_dir(env, [r.get('profile_dir') for r in programs.values()])
         host, font = mac_host(py, repo, work, env, logs, g)
         if not icon: say(f'no game icon: the {"NUP" if nup else "existing build" if existing else "dump"} carries none; the app\'s icon will be blank; --icon / ICON or --fallback-icon / FALLBACK_ICON gives it one' if (dump or existing) else '[RED] no game icon in the extraction (an older extraction did not save it: delete extract/ and run again); the app\'s icon will be blank')
+        prebake = PREBAKE if args.prebake is None else args.prebake
         mac_app(py, repo, out_ipa, app, work, game, patched, host, font, ios, aoc, gfx, lang, g, app_name, app_version, bundle_id, icon, args.mac_sign or MAC_SIGN, env, logs, env_file,
-                gpu_opt, programs, control, PREBAKE if args.prebake is None else args.prebake, runtime_python=runtime_python, romfs=romfs)
+                gpu_opt, programs, control, prebake, runtime_python=runtime_python, romfs=romfs)
+        if (out_ipa / 'Contents/MacOS/dmhost').is_file():
+            save_last_build(
+                app, raw_input, keys=keys, work_dir_path=explicit_work, build_root_path=root,
+                build_folder=work if explicit_work is None and not existing else None,
+                aoc_dir=aoc_dir, icon_path=user_icon, fallback_icon_path=spare_icon,
+                app_name=args.app_name or APP_NAME, bundle_id=args.bundle_id or BUNDLE_ID,
+                package_version=args.package or PACKAGE, title_id=want, language=lang_in,
+                exefs_patches=exefs_spec, seen_shaders=seen_shaders, prebake=prebake, motion=motion,
+                keep_extracted=KEEP_EXTRACTED if args.keep_extracted is None else args.keep_extracted,
+                allow_damaged=ALLOW_DAMAGED, allow_other_metal=ALLOW_OTHER_METAL,
+                allow_shader_regressions=ALLOW_SHADER_REGRESSIONS,
+            )
         rmtree(work / 'tmp')
         say(f'done: {out_ipa} ({tree_size(out_ipa)[1] / 2**30:.1f} GB); '
             f'open it from Finder. Its save is in ~/Library/Application Support/nxnative/{app:016X}/, its log in ~/Library/Logs/nxnative/{app:016X}.log')

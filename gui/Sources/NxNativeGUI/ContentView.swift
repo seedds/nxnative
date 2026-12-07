@@ -11,7 +11,8 @@ struct ContentView: View {
     @State private var showBuildLogs = false
     @State private var isDropTargeted = false
     @State private var gameToClean: GameBundle?
-    @State private var gameWithoutSavedBuild: GameBundle?
+    @State private var missingSourceGame: (game: GameBundle, path: String)?
+    @State private var rebuildBatchReport: RebuildBatchReport?
 
     private var filteredGames: [GameBundle] {
         guard !searchText.isEmpty else { return state.games }
@@ -86,13 +87,27 @@ struct ContentView: View {
         } message: {
             Text(state.launchErrorMessage ?? "")
         }
-        .alert("No saved build settings", isPresented: Binding(
-            get: { gameWithoutSavedBuild != nil },
-            set: { if !$0 { gameWithoutSavedBuild = nil } }
+        .alert("Saved source not found", isPresented: Binding(
+            get: { missingSourceGame != nil },
+            set: { if !$0 { missingSourceGame = nil } }
         )) {
-            Button("OK") { gameWithoutSavedBuild = nil }
+            Button("Choose Source…") {
+                if let item = missingSourceGame {
+                    missingSourceGame = nil
+                    pickSourceAndRebuild(item.game)
+                }
+            }
+            Button("Cancel", role: .cancel) { missingSourceGame = nil }
         } message: {
-            Text("\(gameWithoutSavedBuild?.name ?? "This game") was not built from this app yet. Build it once from the builder (Input: its NUP file or NSP folder); after that, Rebuild uses the same settings.")
+            Text("\(missingSourceGame?.game.name ?? "This game")'s saved source path does not exist:\n\(missingSourceGame?.path ?? "")\n\nConnect the drive or choose its new location.")
+        }
+        .alert(rebuildBatchReport?.alertTitle ?? "Rebuild All", isPresented: Binding(
+            get: { rebuildBatchReport != nil },
+            set: { if !$0 { rebuildBatchReport = nil } }
+        )) {
+            Button("OK") { rebuildBatchReport = nil }
+        } message: {
+            Text(rebuildBatchReport?.alertMessage ?? "")
         }
         .alert("Clean Build Folder", isPresented: Binding(
             get: { state.cleanMessage != nil },
@@ -623,6 +638,8 @@ struct ContentView: View {
                     TextField("Search…", text: $searchText)
                         .textFieldStyle(.roundedBorder)
                         .frame(width: 190)
+
+                    rebuildAllControl
                 }
 
                 Button {
@@ -681,11 +698,76 @@ struct ContentView: View {
                             onConfigure: { state.selectedGameForSheet = game },
                             onReveal: { NSWorkspace.shared.activateFileViewerSelecting([game.appURL]) },
                             onClean: { gameToClean = game },
-                            onRebuild: { if !state.rebuild(game) { gameWithoutSavedBuild = game } }
+                            onRebuild: { handleRebuild(game) }
                         )
                     }
                 }
             }
+        }
+    }
+
+    @ViewBuilder
+    private var rebuildAllControl: some View {
+        let outdatedCount = state.outdatedGames.count
+        let anyIdle = state.games.contains {
+            !state.runningGameIDs.contains($0.id) && !state.isRebuilding($0) && !state.isRebuildQueued($0)
+        }
+        if outdatedCount > 0 {
+            Menu {
+                Button("Rebuild Outdated (\(outdatedCount))") {
+                    triggerRebuildAll(outdatedOnly: true)
+                }
+                Button("Rebuild All (\(state.games.count))") {
+                    triggerRebuildAll(outdatedOnly: false)
+                }
+            } label: {
+                Label("Rebuild Outdated (\(outdatedCount))", systemImage: "arrow.triangle.2.circlepath")
+            } primaryAction: {
+                triggerRebuildAll(outdatedOnly: true)
+            }
+            .controlSize(.small)
+            .tint(.orange)
+            .disabled(state.repoRootURL == nil || !anyIdle)
+            .help("Rebuild all outdated games, or open the menu to rebuild every game")
+        } else {
+            Button {
+                triggerRebuildAll(outdatedOnly: false)
+            } label: {
+                Label("Rebuild All", systemImage: "arrow.triangle.2.circlepath")
+            }
+            .controlSize(.small)
+            .disabled(state.repoRootURL == nil || !anyIdle)
+            .help("Queue a rebuild for every game with saved build settings")
+        }
+    }
+
+    private func handleRebuild(_ game: GameBundle) {
+        switch state.rebuild(game) {
+        case .queued, .running:
+            break
+        case .noSavedBuild:
+            pickSourceAndRebuild(game)
+        case .missingInput(let path):
+            missingSourceGame = (game, path)
+        }
+    }
+
+    private func pickSourceAndRebuild(_ game: GameBundle) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Source Folder or .nup File for \(game.name)"
+        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
+        panel.prompt = "Rebuild"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        if panel.runModal() == .OK, let url = panel.url {
+            _ = state.rebuild(game, withInputPath: url.path)
+        }
+    }
+
+    private func triggerRebuildAll(outdatedOnly: Bool) {
+        let report = state.rebuildAll(outdatedOnly: outdatedOnly)
+        if report.needsUserNotice {
+            rebuildBatchReport = report
         }
     }
 

@@ -38,7 +38,7 @@ struct GameDetailView: View {
     @State private var showingPreviousLog = false
     @State private var logRedOnly = false
     @State private var logSearch = ""
-    @State private var showNoSavedBuild = false
+    @State private var missingSourcePath: String?
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
@@ -77,10 +77,19 @@ struct GameDetailView: View {
         }
         .onAppear { reloadAll() }
         .onChange(of: game.id) { _, _ in reloadAll() }
-        .alert("No saved build settings", isPresented: $showNoSavedBuild) {
-            Button("OK", role: .cancel) {}
+        .alert("Saved source not found", isPresented: Binding(
+            get: { missingSourcePath != nil },
+            set: { if !$0 { missingSourcePath = nil } }
+        )) {
+            Button("Choose Source…") {
+                missingSourcePath = nil
+                if pickSourceAndRebuild() {
+                    onBack()
+                }
+            }
+            Button("Cancel", role: .cancel) { missingSourcePath = nil }
         } message: {
-            Text("\(game.name) was not built from this app yet. Build it once from the builder (Input: its NUP file or NSP folder); after that, Rebuild uses the same settings.")
+            Text("\(game.name)'s saved source path does not exist:\n\(missingSourcePath ?? "")\n\nConnect the drive or choose its new location.")
         }
         .onChange(of: showingPreviousLog) { _, _ in reloadLog() }
     }
@@ -158,10 +167,17 @@ struct GameDetailView: View {
                     let rebuilding = state.isRebuilding(game)
                     let queued = state.isRebuildQueued(game)
                     Button {
-                        if state.rebuild(game) {
+                        switch state.rebuild(game) {
+                        case .queued:
                             onBack()   // the builder card shows the progress
-                        } else {
-                            showNoSavedBuild = true
+                        case .running:
+                            break
+                        case .noSavedBuild:
+                            if pickSourceAndRebuild() {
+                                onBack()
+                            }
+                        case .missingInput(let path):
+                            missingSourcePath = path
                         }
                     } label: {
                         Label(rebuilding ? "Rebuilding…" : queued ? "Rebuild (queued)" : state.isBuildBusy ? "Queue Rebuild" : "Rebuild",
@@ -169,8 +185,8 @@ struct GameDetailView: View {
                     }
                     .tint(state.freshness[game.id]?.needsRebuild == true ? .orange : nil)
                     .disabled(rebuilding || queued)
-                    .help(state.savedBuild(for: game).map { "Rebuild over this app with its last build's settings (input \($0.inputPath))" }
-                          ?? "Rebuild over this app: build it once from the builder first, so its settings are saved")
+                    .help(state.savedBuild(for: game).map { "Rebuild over this app with its saved build settings (input \($0.inputPath))" }
+                          ?? "Choose this game's source folder or .nup file and rebuild over this app in place")
 
                     Menu {
                         Button("Launch with Native Settings Window") {
@@ -931,6 +947,17 @@ struct GameDetailView: View {
                 backupMessage = "Backup failed: \(error.localizedDescription)"
             }
         }
+    }
+
+    private func pickSourceAndRebuild() -> Bool {
+        let panel = NSOpenPanel()
+        panel.title = "Choose Source Folder or .nup File for \(game.name)"
+        panel.message = "Select the NSP/XCI folder, dump folder, existing build folder, or Switch 2 .nup file for \(game.name). nxnative will remember it for future rebuilds."
+        panel.prompt = "Rebuild"
+        panel.canChooseFiles = true
+        panel.canChooseDirectories = true
+        guard panel.runModal() == .OK, let url = panel.url else { return false }
+        return state.rebuild(game, withInputPath: url.path)
     }
 
     private func openOrCreateDirectory(_ url: URL) {

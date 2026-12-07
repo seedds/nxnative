@@ -177,7 +177,7 @@ public final class AppState {
         self.buildsFolder = UserDefaults.standard.string(forKey: Keys.buildsFolder) ?? ""
 
         self.buildConfig.keysPath = resolvedKeys
-        if savedKeys.isEmpty && !resolvedKeys.isEmpty {
+        if !resolvedKeys.isEmpty && resolvedKeys != savedKeys {
             UserDefaults.standard.set(resolvedKeys, forKey: Keys.defaultKeys)
         }
         refreshLibrary()
@@ -517,16 +517,97 @@ public final class AppState {
         }
     }
 
-    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place: now, or after the builds
-    /// already queued. False when there are none (the game was built from Terminal, or before this GUI saved them): it then
-    /// has to be built once from the builder.
+    /// Games whose freshness is behind the checkout (stale shaders or older commit).
+    public var outdatedGames: [GameBundle] {
+        games.filter { freshness[$0.id]?.isOutdated == true }
+    }
+
+    private var effectiveKeysPath: String {
+        let candidate = buildConfig.keysPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        let preferred = candidate.isEmpty ? defaultKeysPath.trimmingCharacters(in: .whitespacesAndNewlines) : candidate
+        if let resolved = RepoLocator.autoDetectProdKeys(savedPath: preferred.isEmpty ? nil : preferred) {
+            return resolved
+        }
+        return preferred
+    }
+
+    /// Rebuilds `game` with its saved build settings (from `last_build.json` or GUI history), over the app in place:
+    /// now, or after the builds already queued.
     @discardableResult
-    public func rebuild(_ game: GameBundle) -> Bool {
-        guard !runningGameIDs.contains(game.id),
-              let saved = buildHistory.load(titleID: game.titleID),
-              let config = buildHistory.rebuildConfig(titleID: game.titleID, appURL: game.appURL) else { return false }
+    public func rebuild(_ game: GameBundle) -> RebuildAttempt {
+        guard !runningGameIDs.contains(game.id) else { return .running }
+        guard let saved = buildHistory.load(titleID: game.titleID),
+              let config = buildHistory.rebuildConfig(
+                titleID: game.titleID,
+                appURL: game.appURL,
+                fallbackKeysPath: effectiveKeysPath
+              ) else {
+            return .noSavedBuild
+        }
+        let input = saved.inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard FileManager.default.fileExists(atPath: input) else {
+            return .missingInput(input)
+        }
         enqueue(QueuedBuild(title: game.name, config: config, remember: saved, appPath: game.appURL.path))
+        return .queued
+    }
+
+    /// Rebuilds `game` over its app in place using a newly chosen source folder or `.nup` file, remembering it on success.
+    @discardableResult
+    public func rebuild(_ game: GameBundle, withInputPath inputPath: String) -> Bool {
+        guard !runningGameIDs.contains(game.id) else { return false }
+        let trimmed = inputPath.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return false }
+        var remember = buildHistory.load(titleID: game.titleID) ?? BuildJobConfig()
+        remember.inputPath = trimmed
+        remember.platform = .macApp
+        remember.outputPath = ""
+        if remember.keysPath.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && remember.likelyRequiresKeys {
+            remember.keysPath = effectiveKeysPath
+        }
+        var config = remember
+        config.outputPath = game.appURL.path
+        enqueue(QueuedBuild(title: game.name, config: config, remember: remember, appPath: game.appURL.path))
         return true
+    }
+
+    /// Queues rebuilds for all eligible games (or only outdated ones), skipping running, already-queued, or unconfigured games.
+    public func rebuildAll(outdatedOnly: Bool) -> RebuildBatchReport {
+        let targets = outdatedOnly ? outdatedGames : games
+        var queued: [String] = []
+        var skippedNoSettings: [String] = []
+        var skippedMissingInput: [String] = []
+        var skippedRunning: [String] = []
+        var skippedAlreadyQueued: [String] = []
+
+        for game in targets {
+            if runningGameIDs.contains(game.id) {
+                skippedRunning.append(game.name)
+                continue
+            }
+            if isRebuilding(game) || isRebuildQueued(game) {
+                skippedAlreadyQueued.append(game.name)
+                continue
+            }
+            switch rebuild(game) {
+            case .queued:
+                queued.append(game.name)
+            case .running:
+                skippedRunning.append(game.name)
+            case .noSavedBuild:
+                skippedNoSettings.append(game.name)
+            case .missingInput:
+                skippedMissingInput.append(game.name)
+            }
+        }
+        return RebuildBatchReport(
+            outdatedOnly: outdatedOnly,
+            queued: queued,
+            skippedNoSettings: skippedNoSettings,
+            skippedMissingInput: skippedMissingInput,
+            skippedRunning: skippedRunning,
+            skippedAlreadyQueued: skippedAlreadyQueued
+        )
     }
 
     public func savedBuild(for game: GameBundle) -> BuildJobConfig? {

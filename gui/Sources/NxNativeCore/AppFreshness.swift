@@ -23,6 +23,14 @@ public enum AppFreshness: Equatable, Sendable {
         return false
     }
 
+    /// Outdated compared to the checkout (stale shaders or behind the current commit).
+    public var isOutdated: Bool {
+        switch self {
+        case .shadersStale, .behind, .differentCommit: return true
+        case .current, .notInHistory, .unknown: return false
+        }
+    }
+
     public var summary: String {
         switch self {
         case .current:

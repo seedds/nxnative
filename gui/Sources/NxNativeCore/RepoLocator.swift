@@ -351,15 +351,24 @@ public enum RepoLocator {
         let fm = FileManager.default
 
         func validKeyFile(_ path: String) -> Bool {
-            guard !path.isEmpty, fm.isReadableFile(atPath: path),
+            var isDir: ObjCBool = false
+            guard !path.isEmpty,
+                  fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
+                  fm.isReadableFile(atPath: path),
                   let attrs = try? fm.attributesOfItem(atPath: path),
                   let size = attrs[.size] as? NSNumber,
                   size.int64Value > 0 else { return false }
             return true
         }
 
-        if let savedPath, validKeyFile(savedPath) {
-            return URL(fileURLWithPath: savedPath).standardizedFileURL.path
+        if let savedPath {
+            if validKeyFile(savedPath) {
+                return URL(fileURLWithPath: savedPath).standardizedFileURL.path
+            }
+            let nested = URL(fileURLWithPath: savedPath).appendingPathComponent("prod.keys").path
+            if validKeyFile(nested) {
+                return URL(fileURLWithPath: nested).standardizedFileURL.path
+            }
         }
 
         for envKey in ["PROD_KEYS", "DM_KEYS"] {

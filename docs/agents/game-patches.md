@@ -115,9 +115,10 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Pikmin 4](#pikmin-4) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [Pokémon Legends: Arceus](#pokémon-legends-arceus) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Legends: Z-A](#pokémon-legends-z-a) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [Pokémon Scarlet](#pokémon-scarlet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` |
 | [Pokémon Shield](#pokémon-shield) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon Sword](#pokémon-sword) | 0 | 0 | 0 | 1 | 0 | `game` |
-| [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine` |
+| [Pokémon Violet](#pokémon-violet) | 0 | 0 | 0 | 2 | 0 | `engine`, `game` |
 | [Pokémon: Let's Go, Eevee!](#pokémon-lets-go-eevee) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Pokémon: Let's Go, Pikachu!](#pokémon-lets-go-pikachu) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [ROMANCE OF THE THREE KINGDOMS 8 REMAKE](#romance-of-the-three-kingdoms-8-remake) | 0 | 0 | 0 | 2 | 0 | `game` |
@@ -764,6 +765,16 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched** (`main` of builds without CUTS): Legends Z-A native 60 fps mode: 1 function, 1 cut
 
+### Pokémon Scarlet
+
+[Pokémon Scarlet](../../dm/games/0100A3D008C5C000/README.md), `0100A3D008C5C000`, [patches.py](../../dm/games/0100A3D008C5C000/patches.py).
+
+- **`engine`**, frame rate, at goal, checked: the two configuration readers match Scarlet and Violet 1.0.0 and 4.0.0. Both Scarlet builds select one-refresh pacing on Mac: Trinity 60 fps refresh rate. Scarlet opts into Trinity's FPS60 default, which sets the present interval and the native engine clocks.
+- **`game`**, frame rate, at goal, checked: both loops match on Scarlet and Violet 1.0.0 and 4.0.0. Scarlet 4.0.0 no longer flickers in the Mac bedroom while the player moves and the camera follows: Scarlet and Violet indoor movement accumulators. Two game-owned Lua loops use a fixed 30 Hz step during indoor motion. The packer matches their typed constants and aligns them with the 60 Hz engine cadence.
+
+- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+- **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
+
 ### Pokémon Shield
 
 [Pokémon Shield](../../dm/games/01008DB008C2C000/README.md), `01008DB008C2C000`, [patches.py](../../dm/games/01008DB008C2C000/patches.py).
@@ -785,6 +796,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [Pokémon Violet](../../dm/games/01008F6008C5E000/README.md), `01008F6008C5E000`, [patches.py](../../dm/games/01008F6008C5E000/patches.py).
 
 - **`engine`**, frame rate, at goal, checked: the refreshRate parser matches Violet 1.0.0 and 4.0.0 and Scarlet 4.0.0. Violet 4.0.0 selects a one-refresh interval and a 16.67 ms engine step on Mac: Trinity 60 fps refresh rate. Violet opts into Trinity's FPS60 default. The host already honors the interval the engine requests
+- **`game`**, frame rate, at goal, checked: both loops match on Scarlet and Violet 1.0.0 and 4.0.0. Scarlet 4.0.0 no longer flickers in the Mac bedroom while the player moves and the camera follows: Scarlet and Violet indoor movement accumulators. Two game-owned Lua loops use a fixed 30 Hz step during indoor motion. The packer matches their typed constants and aligns them with the 60 Hz engine cadence.
 
 - **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut
 - **function-matched** (`main` of builds without CUTS): Trinity 60 fps refresh rate: 1 function, 1 cut

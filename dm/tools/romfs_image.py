@@ -133,9 +133,18 @@ def replace_file(image, key, data):
 
 def add_file(image, parent, name, data):
     """Insert a new file in an existing directory of a private RomFS image copy."""
+    _add_entry(image, parent, name, data)
+
+
+def add_directory(image, parent, name):
+    """Insert an empty directory in a private RomFS image copy."""
+    _add_entry(image, parent, name, None)
+
+
+def _add_entry(image, parent, name, data):
     name = os.fsencode(name)
     if not name or len(name) > 0x300 or b'/' in name or b'\0' in name or name in (b'.', b'..'):
-        raise ValueError('invalid name for a RomFS file')
+        raise ValueError('invalid name for a RomFS entry')
     first, count, _, _, kind, _ = image.entry(parent)
     if kind:
         raise NotADirectoryError(image.path)
@@ -158,7 +167,20 @@ def add_file(image, parent, name, data):
             else:
                 a += 1
             ENT.pack_into(index, key * ENT.size, a, b, offset, size, kind, flags)
-    index[position * ENT.size:position * ENT.size] = ENT.pack(end, len(data), len(pool), len(name), 1, 0)
+    if data is None:
+        # An empty directory points to the next sibling or later directory's
+        # first child, or just past the index when there is no later directory.
+        child = image.count + 1
+        for key in range(position, image.count):
+            first, _, _, _, kind, _ = ENT.unpack_from(index, key * ENT.size)
+            if not kind:
+                child = first
+                break
+        entry = ENT.pack(child, 0, len(pool), len(name), 0, 0)
+        data = b''
+    else:
+        entry = ENT.pack(end, len(data), len(pool), len(name), 1, 0)
+    index[position * ENT.size:position * ENT.size] = entry
     index += pool + name
     with open(image.path, 'r+b') as out:
         out.seek(end); out.write(data); out.write(index)

@@ -86,6 +86,13 @@ median. A bedroom sample after getting up measured
 16.67/16.74 ms p50/p95. There were occasional long frames while preparing
 new pipelines during the opening.
 
+The 1.0.0 and 4.0.0 main Lua scripts are byte-for-byte identical to the
+corresponding Scarlet scripts, including the two 30 Hz indoor movement
+accumulators. The packer applies the same
+[movement fix as Scarlet](../0100A3D008C5C000/README.md#frame-rate)
+when it selects the native 60 fps default. The movement comparison was run
+on Scarlet 4.0.0. Violet gameplay with the correction remains to be tested.
+
 The 4.0.0 Lua bytecode also initializes a script frame-time value to 1/30
 second. Ride jump timing at 60 fps still needs a gameplay comparison in
 nxnative. A separate 60 fps implementation reported a shorter jump before

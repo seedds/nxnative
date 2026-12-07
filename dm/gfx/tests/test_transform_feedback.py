@@ -11,6 +11,9 @@ import tempfile
 import unittest
 
 path = Path(__file__).resolve().parents[1] / 'tools/dmsh_build.py'
+sys.path.insert(0, str(path.parent))
+import dmsh_ampere
+
 nodes = [n for n in ast.parse(path.read_text()).body if isinstance(n, ast.FunctionDef) and n.name in ('tf_layout', 'vs_tf')]
 scope = dict(re=re, struct=struct, sys=sys, TF_SLOT=8)
 exec(compile(ast.Module(body=nodes, type_ignores=[]), str(path), 'exec'), scope)
@@ -26,8 +29,8 @@ vertex main0_out main0(uint n [[vertex_id]]) {
     return out;
 }
 '''
-LAYOUT = [{'stride': 20, 'outputs': [[0, 2], [1, 3]]}, [], [], []]
-SPLIT_LAYOUT = [{'stride': 12, 'outputs': [[0, 3]]}, {'stride': 4, 'outputs': [[1, 1]]}, {'stride': 4, 'outputs': [[1, 1]]}, []]
+LAYOUT = [{'stride': 20, 'outputs': [[0, 0, 2], [1, 0, 3]]}, [], [], []]
+SPLIT_LAYOUT = [{'stride': 12, 'outputs': [[0, 0, 3]]}, {'stride': 4, 'outputs': [[1, 0, 1]]}, {'stride': 4, 'outputs': [[1, 0, 1]]}, []]
 
 
 def fixture(geometry=False):
@@ -74,6 +77,23 @@ class FeedbackTests(unittest.TestCase):
     def test_geometry_gathers_after_calculating_linear_capture_index(self):
         source = fixture(True)
         self.assertLess(source.index('uint dm_linear'), source.index('n = dm_tf.order[dm_linear]'))
+
+    def test_nvn2_feedback_reads_ordered_scalar_components(self):
+        control = bytearray(0xe8)
+        struct.pack_into('<II', control, 0xc4, 0xd8, 0xe6)
+        struct.pack_into('<IHBB', control, 0xd8, 1, 8, 0, 2)
+        control[0xe0:0xe6] = bytes([0x26, 0x21, 0, 0, 1, 1])
+        layout = dmsh_ampere.transform_feedback(control)
+        self.assertEqual(layout, [{'stride': 8, 'outputs': [[1, 2, 1], [0, 1, 1]]}, [], [], []])
+        source = scope['vs_tf'](SOURCE, layout, True)
+        self.assertIn('dm_linear * 2 + 0] = as_type<uint>(out.b.z)', source)
+        self.assertIn('dm_linear * 2 + 1] = as_type<uint>(out.a.y)', source)
+
+        struct.pack_into('<I', control, 0xc8, 0xe5)
+        with self.assertRaisesRegex(ValueError, 'unsupported transform feedback layout'):
+            dmsh_ampere.transform_feedback(control)
+        struct.pack_into('<I', control, 0xc8, 0xd8)
+        self.assertIsNone(dmsh_ampere.transform_feedback(control))
 
     @unittest.skipUnless(shutil.which('xcrun'), 'requires Metal compilers')
     def test_vertex_and_geometry_entries_compile_for_both_platforms(self):

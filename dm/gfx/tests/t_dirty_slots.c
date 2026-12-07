@@ -162,6 +162,132 @@ static void test_cache_slot_reuse(void) {
     munmap(mapping, mapping_size);
 }
 
+// Sparse page-table walks coalesce consecutive physical pages even across
+// adjacent memory pools; tracking, protection, sparse-write accounting, and
+// dirty checks must cover every range in the run and still treat real gaps as
+// untracked.
+static void test_adjacent_multi_range_span(void) {
+    size_t pg = (size_t)getpagesize();
+    size_t map_sz = 6 * pg;
+    uint8_t *blk = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (blk == MAP_FAILED) { perror("mmap"); exit(2); }
+    uint8_t *p1 = blk, *p2 = blk + 2 * pg, *p3 = blk + 5 * pg;
+    nvn_dirty_add_range(p1, 2 * pg);
+    nvn_dirty_add_range(p2, 2 * pg);
+    nvn_dirty_add_range(p3, pg);
+
+    EXPECT("contiguous multi-pool span is tracked", 1, nvn_dirty_tracked(blk, 4 * pg));
+    EXPECT("span with an untracked gap is not tracked", 0, nvn_dirty_tracked(blk, 6 * pg));
+
+    nvn_dirty_protect(blk, 4 * pg);
+    uint64_t stamp = nvn_dirty_now();
+    const void *span = NULL;
+    EXPECT("clean contiguous multi-pool span reports clean", 0, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+    EXPECT("span with an untracked gap stays conservatively dirty", 1, nvn_dirty_since_cached(&span, blk, 6 * pg, stamp));
+
+    p2[8] = 0x42;
+    EXPECT("CPU write in second pool of coalesced span faults and marks dirty", 1, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+
+    nvn_dirty_protect(blk, 4 * pg);
+    stamp = nvn_dirty_now();
+    EXPECT("re-protected multi-pool span is clean again", 0, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+    p1[8] = 0x24;
+    EXPECT("CPU write in first pool of coalesced span faults and marks dirty", 1, nvn_dirty_since_cached(&span, blk, 4 * pg, stamp));
+
+    uint64_t sw0 = nvn_dirty_sparse_writes();
+    nvn_dirty_protect_sparse(blk, 4 * pg);
+    stamp = nvn_dirty_now();
+    p2[pg + 4] = 0x77;
+    EXPECT("protect_sparse tracks writes in second pool of coalesced span", 1, nvn_dirty_sparse_writes() > sw0 && nvn_dirty_since(blk, 4 * pg, stamp));
+
+    // Also cover a gap in protect_span: p3 after the gap still gets protected.
+    nvn_dirty_protect(blk, 6 * pg);
+    stamp = nvn_dirty_now();
+    p3[4] = 0x99;
+    EXPECT("protect across an untracked gap still protects trailing pool", 1, nvn_dirty_since(p3, pg, stamp));
+
+    nvn_dirty_remove_range(p2);
+    EXPECT("destroying second pool leaves multi-pool span untracked", 0, nvn_dirty_tracked(blk, 4 * pg));
+    EXPECT("destroying second pool makes multi-pool span conservatively dirty", 1, nvn_dirty_since(blk, 4 * pg, nvn_dirty_now()));
+    nvn_dirty_remove_range(p1);
+    nvn_dirty_remove_range(p3);
+
+    // Adjacent 4 KB-aligned pools sharing a host page in the middle of a multi-pool span.
+    uint8_t *s1 = blk, *s2 = blk + pg + GUEST_PAGE_SIZE;
+    nvn_dirty_add_range(s1, pg + GUEST_PAGE_SIZE);
+    nvn_dirty_add_range(s2, 2 * pg - GUEST_PAGE_SIZE);
+    EXPECT("page-sharing multi-pool span is tracked", 1, nvn_dirty_tracked(blk, 3 * pg));
+    nvn_dirty_protect(blk, 3 * pg);
+    stamp = nvn_dirty_now();
+    EXPECT("page-sharing multi-pool span starts clean", 0, nvn_dirty_since(blk, 3 * pg, stamp));
+    s2[0] = 0x55;
+    EXPECT("write at shared host-page boundary marks multi-pool span dirty", 1, nvn_dirty_since(blk, 3 * pg, stamp));
+    nvn_dirty_remove_range(s1);
+    nvn_dirty_remove_range(s2);
+    munmap(blk, map_sz);
+}
+
+// Re-protecting a texture whose kept span is in a higher slot after an adjacent or
+// overlapping pool reuses a lower slot must protect every live range covering those
+// host pages, and retiring an overlapping lower-slot pool must stamp the surviving
+// range before restoring kernel writability.
+static void test_overlapping_and_shared_page_protect(void) {
+    size_t pg = (size_t)getpagesize();
+    size_t map_sz = 4 * pg;
+    uint8_t *blk = mmap(NULL, map_sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANON, -1, 0);
+    if (blk == MAP_FAILED) { perror("mmap"); exit(2); }
+
+    // 1. Adjacent 4 KB pools sharing a 16 KB host page + reused lower slot + kept span
+    //    (mirrors pkg_edges_clean / ft_written re-protecting without refreshing span).
+    void *hole = page_map();
+    nvn_dirty_add_range(hole, pg);                             // occupies slot 0
+    uint8_t *pool_b = blk + 2 * GUEST_PAGE_SIZE;
+    nvn_dirty_add_range(pool_b, 2 * pg - 2 * GUEST_PAGE_SIZE); // occupies slot 1
+    nvn_dirty_remove_range(hole);                              // frees slot 0
+    munmap(hole, pg);
+
+    uint8_t *tex = pool_b;                                     // lies inside host page 0
+    uint64_t stamp = nvn_dirty_now();
+    nvn_dirty_protect(tex, GUEST_PAGE_SIZE);
+    const void *kept_b = nvn_dirty_span(tex, GUEST_PAGE_SIZE);
+    blk[0] = 0x11;                                             // neighbour write faults & unprotects pool_b[0]
+    EXPECT("neighbour write marks kept pool_b dirty", 1,
+           nvn_dirty_since_span(kept_b, tex, GUEST_PAGE_SIZE, stamp));
+
+    // Register disjoint adjacent pool_a in the freed lower slot (shares host page 0).
+    uint8_t *pool_a = blk;
+    nvn_dirty_add_range(pool_a, 2 * GUEST_PAGE_SIZE);
+    uint64_t stamp2 = nvn_dirty_now();
+    nvn_dirty_protect(tex, GUEST_PAGE_SIZE);                   // must protect pool_b too, not just slot 0 (pool_a)
+    EXPECT("re-protected shared-page texture starts clean on kept span", 0,
+           nvn_dirty_since_span(kept_b, tex, GUEST_PAGE_SIZE, stamp2));
+    tex[0] = 0x22;
+    EXPECT("write after lower-slot reuse is seen on kept span", 1,
+           nvn_dirty_since_span(kept_b, tex, GUEST_PAGE_SIZE, stamp2));
+    nvn_dirty_remove_range(pool_a);
+    nvn_dirty_remove_range(pool_b);
+
+    // 2. Overlapping live pools: retiring the lower-slot pool must not leave the
+    //    surviving higher-slot pool unstamped while making the kernel pages RW.
+    uint8_t *ov_a = blk, *ov_b = blk + GUEST_PAGE_SIZE;
+    nvn_dirty_add_range(ov_a, 3 * pg);                         // lower slot
+    nvn_dirty_add_range(ov_b, 4 * pg - GUEST_PAGE_SIZE);       // higher slot
+    uint8_t *big_tex = blk + pg;
+    uint64_t ov_stamp = nvn_dirty_now();
+    nvn_dirty_protect(big_tex, 2 * pg);
+    const void *kept_ov = nvn_dirty_span(big_tex, 2 * pg);
+    EXPECT("overlapping pools start clean after protect", 0,
+           nvn_dirty_since_span(kept_ov, big_tex, 2 * pg, ov_stamp));
+    nvn_dirty_remove_range(ov_a);                              // restores RW on [blk, blk+3*pg)
+    big_tex[16] = 0x33;                                        // writes without faulting
+    EXPECT("write after retiring overlapping lower-slot pool is seen via kept span", 1,
+           nvn_dirty_since_span(kept_ov, big_tex, 2 * pg, ov_stamp));
+    EXPECT("write after retiring overlapping lower-slot pool is seen via lookup", 1,
+           nvn_dirty_since(big_tex, 2 * pg, ov_stamp));
+    nvn_dirty_remove_range(ov_b);
+    munmap(blk, map_sz);
+}
+
 int main(void) {
     crash_install();
 
@@ -306,5 +432,7 @@ int main(void) {
         pthread_join(reader, NULL);
     }
     test_cache_slot_reuse();
+    test_adjacent_multi_range_span();
+    test_overlapping_and_shared_page_protect();
     return g_fail != 0;
 }

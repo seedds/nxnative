@@ -1,0 +1,29 @@
+# Darkest Dungeon (Switch, v393216 = 1.3.0), Red Hook's engine, SDK 22.2.5.
+
+# ---- Identity ----
+title_id	01008F1008DA6000
+program_id	01008F1008DA6000
+
+# ---- App ----
+name	Darkest Dungeon
+ipa	DarkestDungeon.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.3.0	main=ff2bf22565188d11ea0981ee0e2b53ce	subsdk0=bd9af3397f38608dba3f01510fd206e8	sdk=b33804825108340e4cad9d080a636a3f
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is the movie player. The host answers main's EGL imports and GL lookups.
+modules	main subsdk0 sdk
+romfs_marker	audio/secondary_banks/ambience.bank
+zip_store	.bank:.mp4:.png:.tga:.metallib
+
+# ---- Memory ----
+# main has about 2.8 GB of BSS. The NPDM declares no system resource.
+mem_reserve	0x40000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

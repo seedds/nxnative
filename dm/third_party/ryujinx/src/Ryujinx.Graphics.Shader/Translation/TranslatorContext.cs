@@ -316,6 +316,9 @@ namespace Ryujinx.Graphics.Shader.Translation
             }
 
             HelperFunctionManager hfm = new(funcs, Definitions.Stage);
+            // Raw memory helpers share one cache across the shader. If any function writes,
+            // the loads must also cache the pool index used to log writes on a cache hit.
+            bool hasGlobalWrite = GlobalToStorage.HasGlobalWrites(cfgs);
 
             for (int i = 0; i < functions.Length; i++)
             {
@@ -354,7 +357,7 @@ namespace Ryujinx.Graphics.Shader.Translation
                         Options.Flags.HasFlag(TranslationFlags.Ampere),
                         ref usedFeatures);
 
-                    Optimizer.RunPass(context);
+                    Optimizer.RunPass(context, hasGlobalWrite);
                     TransformPasses.RunPass(context);
                 }
 
@@ -400,9 +403,17 @@ namespace Ryujinx.Graphics.Shader.Translation
                 _ => 1
             };
 
+            BufferDescriptor[] sBuffers = resourceManager.GetStorageBufferDescriptors();
+
+            ShaderFirstStore[] firstStores = Options.Flags.HasFlag(TranslationFlags.MetalFirstStore) &&
+                originalDefinitions.Stage == ShaderStage.Compute &&
+                definitions.Stage == ShaderStage.Compute
+                ? FirstStoreHoist.Extract(sInfo, definitions, sBuffers)
+                : Array.Empty<ShaderFirstStore>();
+
             ShaderProgramInfo info = new ShaderProgramInfo(
                 resourceManager.GetConstantBufferDescriptors(),
-                resourceManager.GetStorageBufferDescriptors(),
+                sBuffers,
                 resourceManager.GetTextureDescriptors(),
                 resourceManager.GetImageDescriptors(),
                 originalDefinitions.Stage,
@@ -414,7 +425,8 @@ namespace Ryujinx.Graphics.Shader.Translation
                 usedFeatures.HasFlag(FeatureFlags.DrawParameters),
                 usedFeatures.HasFlag(FeatureFlags.RtLayer),
                 clipDistancesWritten,
-                originalDefinitions.OmapTargets);
+                originalDefinitions.OmapTargets,
+                firstStores);
 
             HostCapabilities hostCapabilities = new HostCapabilities(
                 GpuAccessor.QueryHostReducedPrecision(),

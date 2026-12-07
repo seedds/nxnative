@@ -4,7 +4,7 @@
 // stays off and GameController never lists it. A GIP pad sends nothing until the host powers it on; some vendors' pads also want a few more packets first (pad_gip_init).
 // Packets: a 4-byte header (command, options, sequence number, payload length) and the payload. The input report (0x20) carries the face buttons, the d-pad, the bumpers,
 // the stick clicks, the 10-bit triggers and the four 16-bit stick axes (Y up); the Xbox button comes in a report of its own (0x07), which the pad wants acknowledged.
-// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y): Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X. Menu is Plus,
+// Buttons by position, as front_mac.m maps GameController (right A, bottom B, top X, left Y): Xbox A is Switch B, Xbox B Switch A, Xbox X Switch Y, Xbox Y Switch X (or by Xbox letters with DM_PAD_LETTERS, dm_input.h). Menu is Plus,
 // View is Minus, LB / RB are L / R, the triggers press ZL / ZR past 25% (matching front_mac.m, PR #2504). The sticks take pad_hid.h's round dead zone.
 #pragma once
 #include <stddef.h>
@@ -74,18 +74,19 @@ static int pad_gip_decode(pad_gip *g, const uint8_t *r, size_t n, uint8_t ack[GI
         int was = g->guide; g->guide = (r[4] & 3) != 0;
         return g->guide != was;
     }
-    if (r[0] != GIP_CMD_INPUT || n < 18) return 0;
+    if (r[0] != GIP_CMD_INPUT || n < 18 || r[3] < 14 || n < (size_t)4 + r[3]) return 0;
     static const struct { uint8_t byte, bit; uint64_t to; } map[] = {
         {4, 2, DM_BTN_PLUS}, {4, 3, DM_BTN_MINUS}, {4, 4, DM_BTN_B}, {4, 5, DM_BTN_A}, {4, 6, DM_BTN_Y}, {4, 7, DM_BTN_X},
         {5, 0, DM_BTN_UP}, {5, 1, DM_BTN_DOWN}, {5, 2, DM_BTN_LEFT}, {5, 3, DM_BTN_RIGHT}, {5, 4, DM_BTN_L}, {5, 5, DM_BTN_R}, {5, 6, DM_BTN_LS}, {5, 7, DM_BTN_RS},
     };
     uint64_t m = 0;
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++) if (r[map[i].byte] >> map[i].bit & 1) m |= map[i].to;
-    if ((r[6] | r[7] << 8) > 255) m |= DM_BTN_ZL;   // triggers 0..1023, actuate above 25% (as front_mac.m, PR #2504)
-    if ((r[8] | r[9] << 8) > 255) m |= DM_BTN_ZR;
+    if (dm_pad_letters()) m = dm_face_by_letter(m);   // Xbox letters: A bottom, B right, X left, Y top
+    if (((r[6] | r[7] << 8) & 0x3ff) > 255) m |= DM_BTN_ZL;   // triggers 0..1023, actuate above 25% (as front_mac.m, PR #2504)
+    if (((r[8] | r[9] << 8) & 0x3ff) > 255) m |= DM_BTN_ZR;
     int32_t s[4];
-    pad_hid_stick(pad_gip_axis(r + 10), pad_gip_axis(r + 12), &s[0], &s[1]);
-    pad_hid_stick(pad_gip_axis(r + 14), pad_gip_axis(r + 16), &s[2], &s[3]);
+    pad_hid_stick_dz(pad_gip_axis(r + 10), pad_gip_axis(r + 12), stick_deadzone_for(0, PAD_HID_DEAD), &s[0], &s[1]);
+    pad_hid_stick_dz(pad_gip_axis(r + 14), pad_gip_axis(r + 16), stick_deadzone_for(1, PAD_HID_DEAD), &s[2], &s[3]);
     int changed = !g->heard || m != g->buttons || memcmp(s, g->s, sizeof s);
     g->buttons = m; memcpy(g->s, s, sizeof s); g->heard = 1;
     return changed;

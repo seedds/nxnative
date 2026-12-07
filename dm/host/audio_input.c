@@ -8,7 +8,7 @@
 #include <string.h>
 #include <time.h>
 
-enum { INPUT_MAX = 8, INPUT_CLOSED = 0, INPUT_STOPPED = 1, INPUT_STARTED = 2, INPUT_MAX_FRAMES = 96000 };
+enum { INPUT_MAX = 8, INPUT_CLOSED = DM_AUDIO_INPUT_CLOSED, INPUT_STOPPED = DM_AUDIO_INPUT_STOPPED, INPUT_STARTED = DM_AUDIO_INPUT_STARTED, INPUT_MAX_FRAMES = 96000 };
 
 struct dm_audio_input_stream {
     int16_t *samples;
@@ -20,6 +20,8 @@ struct dm_audio_input_stream {
     _Atomic uint32_t pre_peak, post_peak;
     _Atomic uint64_t last_report_ns;
     _Atomic int state;
+    _Atomic(dm_audio_input_notify_fn) notify;
+    void *notify_ctx;
 };
 
 static _Atomic(dm_audio_input_stream *) input_streams[INPUT_MAX];
@@ -127,6 +129,7 @@ dm_audio_input_stream *dm_audio_input_open(int format, int channels, int rate, i
     atomic_init(&s->pre_squares, 0); atomic_init(&s->post_squares, 0); atomic_init(&s->level_samples, 0);
     atomic_init(&s->pre_peak, 0); atomic_init(&s->post_peak, 0); atomic_init(&s->last_report_ns, 0);
     atomic_init(&s->state, INPUT_STOPPED);
+    atomic_init(&s->notify, NULL);
     atomic_store_explicit(&input_streams[free_slot], s, memory_order_seq_cst);
     pthread_mutex_unlock(&input_lock);
     return s;
@@ -151,10 +154,14 @@ static int input_start_capture_locked(void) {
 
 // The route listener runs on its own control queue. Preserve the streams and their start requests
 // through a missing device or failed reopen, so a later device event or Start can bring them back.
+void dm_audio_input_watch(void) { dm_audio_input_platform_listen(); }
+
 void dm_audio_input_route_changed(void) {
     pthread_mutex_lock(&input_lock);
     if (input_started_count && dm_audio_input_platform_route_changed()) input_start_capture_locked();
     pthread_mutex_unlock(&input_lock);
+    const char *enabled = getenv("DM_MIC");
+    if (enabled && !strcmp(enabled, "1")) dm_audio_input_device_changed();
 }
 
 static void input_stop_locked(dm_audio_input_stream *s) {
@@ -298,6 +305,16 @@ void dm_audio_input_set_gain(dm_audio_input_stream *s, float gain) {
     atomic_store_explicit(&s->gain_bits, float_bits(gain), memory_order_relaxed);
 }
 
+void dm_audio_input_set_notify(dm_audio_input_stream *s, dm_audio_input_notify_fn fn, void *ctx) {
+    if (!s) return;
+    if (atomic_load_explicit(&s->notify, memory_order_relaxed)) {
+        atomic_store_explicit(&s->notify, NULL, memory_order_seq_cst);
+        while (atomic_load_explicit(&input_writers, memory_order_seq_cst)) sched_yield();
+    }
+    s->notify_ctx = ctx;
+    if (fn) atomic_store_explicit(&s->notify, fn, memory_order_seq_cst);
+}
+
 static void input_push_sample(float value, dm_audio_input_stream *const *streams, input_level_window *levels) {
     if (!(value == value)) value = 0.0f;
     for (int i = 0; i < INPUT_MAX; i++) {
@@ -355,6 +372,8 @@ void dm_audio_input_process(const float *const *channels, int channel_count, uin
         atomic_fetch_add_explicit(&s->post_squares, levels[i].post_squares, memory_order_relaxed);
         atomic_max_u32(&s->pre_peak, levels[i].pre_peak);
         atomic_max_u32(&s->post_peak, levels[i].post_peak);
+        dm_audio_input_notify_fn notify = atomic_load_explicit(&s->notify, memory_order_seq_cst);
+        if (notify) notify(s->notify_ctx);
     }
     atomic_fetch_sub_explicit(&input_writers, 1, memory_order_seq_cst);
 }

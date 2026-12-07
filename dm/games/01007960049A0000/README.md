@@ -25,6 +25,7 @@ On the Mac: the boot, the PlatinumGames logo movie (USM), the title, a new game 
 
 - **Resolved: the opening narration drew in a corner of a black screen.** Every frame starts with a pass whose colour target is 32x32 (then 256x256 ones) beside the 1280x720 depth buffer, and the game clears the depth there; the host cleared only that corner. The earlier opening scenes had speckled and blocky patches, and a full-screen grain overlay showed one tile. Fixed generally ([Clears of attachments larger than the render pass](../../../docs/reference/rendering.md#clears-of-attachments-larger-than-the-render-pass)).
 - **Resolved: the bloom chain** (`[RED] Downsample case not implemented: 320x176 1 samples format 70 → 80x48`): `nvnCommandBufferDownsample` from a 320x176 target into 80x48 and 48x32 textures, and from the 1280x720 BGRA8 frame into an RGBA8 texture ([`Downsample` of a single-sample texture](../../../docs/reference/rendering.md#downsample-of-a-single-sample-texture)).
+- **Resolved: persistent ghosts and bright patches on Noatun's port walls, stairs and piers in Chapter I (issue #2844).** The 1,856 `.vso` / `.pso` members are single-stage BNSH files, so `shader_split.py` emitted no pairs and `vs_pad` left vertex shaders unpadded. `vs_vasl2.vso` (`a4639ec0f16b61cc`) omits `user(locn9)`, while three caustic-lit surface pixel shaders (`aa2020bac8920f1d`, `3822b29dda525551`, `962c0d967fa719b3`) read `locn9.w` to weight the 256×256 water caustic texture (`slot1`); 12 meshes (103,431 indices) wrote depth in the prepass and were skipped in the un-cleared main color pass (`load`), trapping stale frame pixels that also fed water refraction and bloom. Fixed generally in `shader_split.py` `separable_pairs` ([Single-stage programs paired with a cover](../../../docs/reference/shaders.md#single-stage-programs-paired-with-a-cover)), and verified on M1 Pro.
 
 ## Mac input
 
@@ -36,6 +37,7 @@ The work folder's `run/route.sh <run> [secs]` boots on a fresh save and presses 
 - **CRI CPK archives and the BNSH files in their DAT archives** (`cpk.py`, `cpk_jobs`): [shaders.md](../../../docs/reference/shaders.md#bnsh-files-in-platinumgames-dat-archives-inside-cri-cpk-archives).
 - **A cleared attachment larger than the render pass is cleared in a pass of its own** (`rp_begin_ex_`): [rendering.md](../../../docs/reference/rendering.md#clears-of-attachments-larger-than-the-render-pass).
 - **`Downsample` of a single-sample texture as a filtered scaling copy** (`copy_t2t`): [rendering.md](../../../docs/reference/rendering.md#downsample-of-a-single-sample-texture).
+- **Single-stage BNSH programs paired with a pixel-input cover** (`separable_pairs` on unpaired `#BNSH@` vertex / pixel stages, issue #2844): [shaders.md](../../../docs/reference/shaders.md#single-stage-programs-paired-with-a-cover).
 
 ## Open
 

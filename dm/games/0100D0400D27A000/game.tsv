@@ -1,0 +1,38 @@
+# Romancing SaGa 3, Switch update 1.0.2. See README.md for the tested route and profile settings.
+
+# ---- Identity ----
+title_id	0100D0400D27A000
+program_id	0100D0400D27A000
+
+# ---- App ----
+name	Romancing SaGa 3
+ipa	RomancingSaGa3.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v131072	1.0.2	main=92a6f4b73f15a348895c7fd1462c4f1b	subsdk0=1bfa289d84f5608331f88deedf2005c1	sdk=6bfe1085ed54bdf0dcc5d0ea0262b7c3
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/data.bin
+zip_store	.assets:.bin:.dat:.metallib
+
+# ---- Memory ----
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Frame rate ----
+# Use the function-matched 60 fps mode. The launcher also offers the original 30 fps.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Romancing SaGa 3 shaders

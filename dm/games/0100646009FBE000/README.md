@@ -28,7 +28,7 @@ Headless on the Apple M6, with `DM_KEYS`-style presses through `DM_CTL`:
 - **A kill is not confirmed.** The attack animation plays and enemies hurt the player, but no run showed an enemy dying: between remote presses the character stands idle, and levels are generated per run, so a blind route does not repeat. No later biome or boss was reached. A person playing with a controller should check this first.
 - **Yellow-green glow on distant mobs.** Mobs out of the fight draw as soft bright silhouettes (the first zombie in reach had normal colours). `main` names a `switchMobGlow` and the options' `outlineMobs` is off, so it reads as the game's own effect, but it has not been compared with a Switch.
 - **iOS.** Nothing has run on an iPhone. 2.7 GB resident is high for one, so memory is the first thing to watch there.
-- **Prewarm list.** [`pso_manifest.tsv`](pso_manifest.tsv) covers only the route above.
+- **Prewarm list.** [`pso_manifest.tsv`](pso_manifest.tsv.gz) covers only the route above.
 
 ## Running it on the Mac
 

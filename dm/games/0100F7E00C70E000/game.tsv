@@ -1,0 +1,36 @@
+# Hogwarts Legacy, original Switch release, update 1.0.5. See README.md for bring-up and verification.
+
+# ---- Identity ----
+title_id	0100F7E00C70E000
+program_id	0100F7E00C70E000
+
+# ---- App ----
+name	Hogwarts Legacy
+ipa	HogwartsLegacy.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v327680	1.0.5	main=0c00fc37b0610fbdb2cf73aed0cc73e7	subsdk0=d0c48eef6dc2f1e7ac8b8dd5b5b03a60	sdk=1ea0b9fe6cd6867b18e374a5d53d7950
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Phoenix/Content/Paks/pakchunk10-Switch.ucas
+zip_store	.bk2:.pak:.png:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Hogwarts Legacy shaders

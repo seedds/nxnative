@@ -1,0 +1,33 @@
+# Manual Samuel 1.0.0, Unity 5.6.4p2 IL2CPP, Nintendo SDK 3.5.3, NVN.
+
+# ---- Identity ----
+title_id	0100748009A28000
+program_id	0100748009A28000
+
+# ---- App ----
+name	Manual Samuel
+ipa	ManualSamuel.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=ef0161e4ed3c2947b3fe8c3d200107ce	subsdk0=11204a6cf18573bb3820e9c80540e769	sdk=c871c614793a419581104bec9379efa3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.dat:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Manual Samuel shaders

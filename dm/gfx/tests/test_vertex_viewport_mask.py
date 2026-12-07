@@ -70,7 +70,7 @@ def entries(src, directory):
     tf = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == 'vs_tf')
     scope: dict[str, Any] = dict(src=src, re=re, sys=sys, dmsh_entry=dmsh_entry, dmsh_geometry=dmsh_geometry, dmsh_reflect=dmsh_reflect,
                  key='fixture', PAIRS={}, msl=str(directory / 'built.metal'), res={'sbufs': [], 'textures': [], 'images': []},
-                 TF_SLOT=8, tess=None, j={'stage': 'vs', 'tf': [{'stride': 16, 'outputs': [[1, 4]]}, [], [], []]})
+                 TF_SLOT=8, tess=None, j={'stage': 'vs', 'tf': [{'stride': 16, 'outputs': [[1, 0, 4]]}, [], [], []]})
     wrapper = ast.parse('def build(src):\n    pass\n').body[0]
     assert isinstance(wrapper, ast.FunctionDef)
     wrapper.body = [*finish.body[start:end], *ast.parse('return full, locals()').body]

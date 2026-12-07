@@ -90,6 +90,68 @@ int main(void) { @autoreleasepool {
     was_n = g_evict_n; mtl_sub_begin(); finish();
     CHECK("after PKG_SWEEP_DS the next sweep runs and frees it", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil);
     g_sweep_on = 0;
+    // Sustained OS memory pressure on a >= 6 GB device (g_sweep_on == 0): a pressure event arrives while the texture is fresh (initial mem_trim frees nothing);
+    // once the texture ages past PKG_IDLE_DS while pressure remains elevated (no second OS event), pkg_sweep frees it and credits g_mp_freed/g_mp_trims.
+    ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
+    CHECK("reloaded for sustained-pressure check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+    { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; } g_treg[ID0].used = g_tu_now;
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    // On macOS default mp_act_level() is 2: warn (1) alone does not trigger sustained sweep
+    mem_pressure_event(1);
+    g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    was_n = g_evict_n; mtl_sub_begin(); finish();
+    CHECK("below mp_act_level sustained warn does not evict on macOS", TARGET_OS_IPHONE || (g_evict_n == was_n && tex_get(t[0].serial)));
+    // Critical (2) arrives while texture 0 is fresh: initial mem_trim evicts nothing and stamps g_sweep_last
+    g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
+    mem_pressure_event(2);
+    was_n = g_evict_n; uint64_t mp_trims0 = atomic_load(&g_mp_trims), mp_freed0 = atomic_load(&g_mp_freed); sweep0 = atomic_load(&g_sweep_n);
+    mtl_sub_begin(); finish();
+    CHECK("fresh texture survives initial critical trim", g_evict_n == was_n && tex_get(t[0].serial) && atomic_load(&g_mp_trims) == mp_trims0 + 1 && g_sweep_last == g_tu_now);
+    // Advance past PKG_IDLE_DS with no new OS event while g_mp_cur remains 2: sustained sweep evicts texture 0 and credits pressure counters
+    g_tu_now += PKG_IDLE_DS;
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    was_n = g_evict_n; mp_trims0 = atomic_load(&g_mp_trims); mp_freed0 = atomic_load(&g_mp_freed);
+    mtl_sub_begin(); finish();
+    CHECK("sustained pressure sweep evicts newly idle texture without another event", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil);
+    CHECK("sustained pressure eviction credits pressure counters, not non-pressure sweep", atomic_load(&g_mp_trims) == mp_trims0 + 1 && atomic_load(&g_mp_freed) > mp_freed0 && atomic_load(&g_sweep_n) == sweep0);
+    CHECK("sustained pressure sweep keeps used, GPU-written and pinned textures", tex_get(t[1].serial) && tex_get(t[2].serial) && tex_get(t[3].serial));
+    // Returning to normal (0) stops sustained pressure sweeping
+    ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
+    CHECK("reloaded after sustained-pressure eviction", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+    mem_pressure_event(0);
+    g_tu_now += PKG_IDLE_DS + PKG_SWEEP_DS;
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    was_n = g_evict_n; mtl_sub_begin(); finish();
+    CHECK("return to normal stops sustained pressure sweep", g_evict_n == was_n && tex_get(t[0].serial));
+    // Critical pressure (lv == 2) uses PKG_IDLE_CRIT_DS (5 s) instead of PKG_IDLE_DS (30 s):
+    // a texture idle 10 s survives warn trim and non-pressure sweep, is evicted by critical trim, while a 2 s-idle texture survives critical trim.
+    uint32_t idle10 = g_tu_now - 100, idle2 = g_tu_now - 20;
+    g_treg[ID0].used = idle10; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = idle10; }
+    g_treg[ID0 + 1].used = idle2; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = idle2; }
+    was_n = g_evict_n; atomic_store(&g_mp_want, 1); mtl_sub_begin(); finish();
+    CHECK("10 s-idle texture survives warn trim (30 s cutoff)", g_evict_n == was_n && tex_get(t[0].serial) && tex_get(t[1].serial));
+    g_sweep_on = 1; g_sweep_last = 0; was_n = g_evict_n; mtl_sub_begin(); finish();
+    CHECK("10 s-idle texture survives non-pressure sweep (30 s cutoff)", g_evict_n == was_n && tex_get(t[0].serial) && tex_get(t[1].serial));
+    g_sweep_on = 0;
+    was_n = g_evict_n; atomic_store(&g_mp_want, 2); mtl_sub_begin(); finish();
+    CHECK("critical trim evicts 10 s-idle texture and keeps 2 s-idle texture", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
+    // Sustained critical pressure sweep also uses PKG_IDLE_CRIT_DS (5 s) without waiting a full 30 s.
+    ((uint32_t *)g_seen_buf.contents)[ID0 / 32] |= 1u << (ID0 % 32);
+    CHECK("reloaded for sustained critical-cutoff check", entry(ID0, NULL) != dummy && [tex_get(t[0].serial) isKindOfClass:[NvPkg class]]);
+    os_unfair_lock_lock(&g_rmu); seen_stamp_used(g_tu_now, 1); os_unfair_lock_unlock(&g_rmu);
+    g_treg[ID0].used = g_tu_now; { NvPkg *p = tex_get(t[0].serial); if (p) p->used_tu = g_tu_now; }
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    mem_pressure_event(2);
+    was_n = g_evict_n; mtl_sub_begin(); finish();
+    CHECK("fresh texture survives initial critical trim before sustained sweep", g_evict_n == was_n && tex_get(t[0].serial));
+    g_tu_now += PKG_SWEEP_DS;   // 10 s later (>= PKG_SWEEP_DS and >= PKG_IDLE_CRIT_DS, < PKG_IDLE_DS)
+    g_treg[ID0 + 1].used = g_tu_now; { NvPkg *p = tex_get(t[1].serial); if (p) p->used_tu = g_tu_now; }
+    was_n = g_evict_n; mtl_sub_begin(); finish();
+    CHECK("sustained critical sweep evicts 10 s-idle texture using 5 s critical cutoff", g_evict_n == was_n + 1 && tex_get(t[0].serial) == nil && tex_get(t[1].serial) != nil);
+    mem_pressure_event(0);
     pthread_mutex_lock(&g_smu); char why[256] = ""; int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
     CHECK("resource owner invariants hold", ok);
     if (!ok) fprintf(stderr, "own_check_locked: %s\n", why);

@@ -10,8 +10,7 @@
 // kept as a case); own_view_put publishes only while the parent is shared, and own_view_drop_stale takes a stale view's live or ghost entry (with its place in the list) only while it still
 // names the view, in each order of finalize, publish, the parent leaving and resolution.
 // The sharing table (own_alias_*): a lookup publishes in its own hold, a registration takes the storage over, goes in and publishes in one hold (and a second registration under the
-// key takes the first), the takeover spares entries a live entry or pin holds or a lookup found within ALIAS_IDLE submissions and takes the rest (a ghost entry keeps its texture
-// resolving), a pool drop takes that pool's entries, an upgrade renames the sharing table with the serial tables and publishes the asking serial's view in the same hold; a pool drop
+// key takes the first), the takeover spares entries a live entry or pin holds or a lookup found within ALIAS_IDLE frames (and ALIAS_IDLE_SUBS submissions) and takes the rest (dropping finalized ghost entries naming them), a pool drop takes that pool's entries, an upgrade renames the sharing table with the serial tables and publishes the asking serial's view in the same hold; a pool drop
 // or an upgrade between a twin's lookup and its publication refuses it; own_check_locked also checks the sharing table's index, set and last lookups
 #import <Metal/Metal.h>
 #include "../nvn/nvn_owner.h"
@@ -147,9 +146,10 @@ int main(void) { @autoreleasepool {
         CHECK(ghost_n() == NGHOST + 1 && ghost(BASE) && holds(objs[0]), "past NGHOST, entries used within GHOST_IDLE frames stay: the NGHOST + 1st evicts none of them");
         step("ghost table past NGHOST");
         int notes = g_changed_n;
-        idle(); tex_get(BASE + 1);   // one of them used again
+        idle(); CHECK(own_peek_ref(BASE) == (__bridge void *)objs[0], "own_peek_ref resolves an idle ghost entry without marking it used");
+        tex_get(BASE + 1);   // one of them used again
         tex_put(BASE + NGHOST + 1, [NSObject new]);
-        CHECK(!ghost(BASE) && !holds(objs[0]) && dropped(objs[0], 0), "once idle, the least recently used goes at the next put: dropped, no longer held");
+        CHECK(!ghost(BASE) && !holds(objs[0]) && dropped(objs[0], 0), "once idle, the least recently used goes at the next put even after own_peek_ref: dropped, no longer held");
         CHECK(ghost(BASE + 1) && !ghost(BASE + 2) && ghost(BASE + 3), "one used again lately is passed over for the next least recently used");
         CHECK(ghost_n() == NGHOST && g_changed_n == notes + 3, "the table is back at NGHOST, with a note for the put and each eviction (their serials resolve anew)");
         own_ghost_trim();
@@ -227,6 +227,18 @@ int main(void) { @autoreleasepool {
         serial_put(ps, pr); own_prog_pin(ps); mtl_prog_unpin(&p);
         CHECK(live(ps), "an unpin of a program never released leaves its entry");
         serial_del(ps);
+        // Released before a delayed submit pins and rebuilds it: last unpin drops the rebuilt entry, across repeated delayed submits
+        uint64_t ps2 = 93042; prog_t p2 = {.magic = MAGIC('P', 'R', 'O', 'G'), .nstage = 1, .serial = ps2};
+        const prog_t *h2 = own_prog_record(&p2);
+        CHECK(h2 && h2 != &p2 && h2->serial == ps2 && own_prog_find(ps2) == h2, "own_prog_record keeps an immutable host copy keyed by serial");
+        serial_put(ps2, pr); mtl_prog_release(&p2);
+        CHECK(!live(ps2), "releasing an unpinned program drops it immediately");
+        for (int rep = 0; rep < 2; rep++) {
+            own_prog_pin(ps2); serial_put(ps2, pr);
+            CHECK(serial_get(ps2) == pr, "a delayed submit can rebuild a retired serial while pinned");
+            mtl_prog_unpin(&p2);
+            CHECK(!live(ps2), "and its last unpin drops the rebuilt entry again with no leak");
+        }
         step("program pins");
     }
 
@@ -364,7 +376,7 @@ int main(void) { @autoreleasepool {
         CHECK(own_alias_take(f.serial, &ka) == a && ghost(f.serial) && tex_get(f.serial) == a, "a finalized serial's lookup goes to the ghost table");
         step("lookups");
         // the takeover: another description over the bytes. a is held by live entries: spared whatever its last lookup
-        g_sub += ALIAS_IDLE + 1;
+        g_frame += ALIAS_IDLE;
         tex_t s4 = texture(97005); tex_live(&s4);
         CHECK(own_alias_publish(s4.serial, &kr, r) == r && has(&ka) && has(&kr), "the takeover spares an entry live serials hold");
         step("takeover spares held");
@@ -372,22 +384,30 @@ int main(void) { @autoreleasepool {
         CHECK(!live_holds(a) && holds(a), "its live serials finalized: only the ghost entry holds it");
         id g = [NSObject new]; tex_t s5 = texture(97006), f2 = texture(97012); tex_live(&s5);
         CHECK(own_alias_take(f2.serial, &ka) == a && ghost(f2.serial), "a replayed record looks it up (a finalized serial: ghost table)");
+        g_sub += 30;   // a multi-submission frame (e.g. Ocarina of Time's ~25 submissions/frame) must still spare ka within ALIAS_IDLE frames
         pthread_mutex_lock(&g_smu); uint32_t took = own_alias_take_over_locked(&kg); pthread_mutex_unlock(&g_smu);
-        CHECK(took == 0 && has(&ka), "an entry no live serial holds is still spared within ALIAS_IDLE submissions of its last lookup");
-        g_sub += ALIAS_IDLE;
+        CHECK(took == 0 && has(&ka), "an entry no live serial holds is spared within ALIAS_IDLE frames even past 30 submissions in one frame");
+        g_frame += ALIAS_IDLE;
         uint64_t taken = ast().taken; notes = g_changed_n; [g_dropped removeAllObjects]; [g_dropped_keep removeAllObjects];
-        CHECK(own_alias_publish(s5.serial, &kg, g) == g && !has(&ka) && !shared(a) && has(&kg), "past ALIAS_IDLE submissions an entry only a ghost entry holds is taken over");
-        CHECK(dropped(a, 0) && tex_get(f.serial) == a && holds(a), "it is retired (out of the residency set unless held: nvn_mtl.m's retirement waits for the ghost entry), and the ghost entry still resolves it");
+        CHECK(own_alias_publish(s5.serial, &kg, g) == g && !has(&ka) && !shared(a) && has(&kg), "past ALIAS_IDLE frames an entry only ghost entries hold is taken over");
+        CHECK(dropped(a, 0) && !ghost(f.serial) && !ghost(f2.serial) && !tex_get(f.serial) && !holds(a) && retire(a) == 1 && !waiting(),
+              "takeover drops ghost entries naming the evicted texture so it retires cleanly without waiting in g_retire_wait");
         CHECK(ast().taken == taken + 1 + !has(&kr) && g_changed_n > notes, "the takeover is counted and reported");
         CHECK(has(&kr), "the entry s4 holds live stays");
         step("takeover");
-        // a lookup refreshes an entry's last lookup
-        tex_end(&s4); g_sub += ALIAS_IDLE + 1;
+        // a lookup refreshes an entry's last lookup; with the frame standing still, ALIAS_IDLE_SUBS submissions still make it idle
+        tex_end(&s4); g_frame += ALIAS_IDLE;
         tex_t s6 = texture(97007); tex_live(&s6);
         CHECK(own_alias_take(s6.serial, &kr) == r, "a lookup of the idle entry");
         tex_end(&s6);
         id a3 = [NSObject new]; tex_t s7 = texture(97008); tex_live(&s7);
         CHECK(own_alias_publish(s7.serial, &ka, a3) == a3 && has(&kr), "the lookup's mark spares it from the next takeover");
+        g_sub += ALIAS_IDLE_SUBS - 1;
+        pthread_mutex_lock(&g_smu); took = own_alias_take_over_locked(&ka); pthread_mutex_unlock(&g_smu);
+        CHECK(took == 0 && has(&kr), "with the frame unchanged, one submission short of ALIAS_IDLE_SUBS still spares it");
+        g_sub++;
+        pthread_mutex_lock(&g_smu); took = own_alias_take_over_locked(&ka); pthread_mutex_unlock(&g_smu);
+        CHECK(took == 1 && !has(&kr) && !shared(r), "at ALIAS_IDLE_SUBS submissions with the frame unchanged, the takeover evicts it");
         step("lookup marks");
         {   // replacement under a key retires the old texture: replaced in the map alone, it stayed in the set of shared textures and was released at once
             alias_key kx = akey(Q, 1 << 20, NVN_FORMAT_RGBA8); id x1 = [NSObject new], x2 = [NSObject new];
@@ -469,7 +489,18 @@ int main(void) { @autoreleasepool {
             CHECK(own_upgrade(up, up2, base.serial, up2) == 1 && serial_get(base.serial) == up2 && shared(up2), "an upgrade through the parent's own serial: renamed, nothing more to publish");
             CHECK(own_view_drop_stale(twin.serial, nv) == 1 && !serial_get(twin.serial), "the twin's view of the replaced parent is stale");
             step("upgrade");
+            // a finalized sRGB twin view in g_ghost whose parent is taken over leaves g_ghost too, so the parent retires without waiting in g_retire_wait
             tex_end(&base); tex_end(&twin);
+            id<MTLTexture> gv = [up2 newTextureViewWithPixelFormat:MTLPixelFormatRGBA8Unorm_sRGB];
+            CHECK(own_view_put(twin.serial, &kt, gv) == 1 && ghost(twin.serial) && holds(up2) && !live_holds(up2), "a finalized twin view in g_ghost holds its shared parent");
+            g_frame += ALIAS_IDLE;
+            alias_key kt2 = akey(P, 1 << 20, NVN_FORMAT_R32F);
+            id<MTLTexture> rep_p = [dev newTextureWithDescriptor:d];
+            tex_t rep_s = texture(97015); tex_live(&rep_s);
+            CHECK(own_alias_publish(rep_s.serial, &kt2, rep_p) == rep_p && !shared(up2) && !ghost(twin.serial) && !holds(up2) && retire(up2) == 1 && !waiting(),
+                  "takeover drops a finalized twin view from g_ghost so its parent retires without waiting in g_retire_wait");
+            tex_end(&rep_s);
+            step("takeover drops finalized twin view");
             pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
         }
         pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)Q, NULL); pthread_mutex_unlock(&g_smu);
@@ -608,6 +639,30 @@ int main(void) { @autoreleasepool {
                 step("own_drop_object");
             }
         }
+    }
+
+    {   // own_alias_has_any and own_alias_overlaps: exact/twin presence and cell-indexed byte-range overlap queries
+        enum { P = 0x9000, Q = 0xa000 };
+        alias_key ka = akey(P, 0, NVN_FORMAT_RGBA8);
+        alias_key ksrgb = akey(P, 0, NVN_FORMAT_RGBA8_SRGB);
+        alias_key kother = akey(P, 0, NVN_FORMAT_R32F);
+        alias_key kdisjoint = akey(P, 0x40000, NVN_FORMAT_R32F);
+        alias_key kother_pool = akey(Q, 0, NVN_FORMAT_R32F);
+        const uint8_t rgba8_twins[5] = {NVN_FORMAT_RGBA8, 0};
+        const uint8_t srgb_twins[5] = {NVN_FORMAT_RGBA8_SRGB, 0};
+        id oa = [NSObject new];
+        tex_t sa = texture(98501); tex_live(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "empty sharing table reports neither presence nor overlap");
+        own_alias_publish(sa.serial, &ka, oa);
+        CHECK(own_alias_has_any(&ka, NULL) && own_alias_has_any(&ksrgb, rgba8_twins), "own_alias_has_any finds both exact keys and listed sRGB/linear twins");
+        CHECK(!own_alias_has_any(&kother, NULL) && !own_alias_has_any(&kother_pool, rgba8_twins), "own_alias_has_any rejects unrelated format or pool");
+        CHECK(!own_alias_overlaps(&ka), "own_alias_overlaps ignores the key's own entry");
+        CHECK(own_alias_overlaps(&kother), "own_alias_overlaps detects another description overlapping the same byte range");
+        CHECK(!own_alias_overlaps(&kdisjoint) && !own_alias_overlaps(&kother_pool), "own_alias_overlaps ignores disjoint offsets and other pools");
+        pthread_mutex_lock(&g_smu); own_pool_finalize_locked((const void *)(uintptr_t)P, NULL); pthread_mutex_unlock(&g_smu);
+        tex_end(&sa);
+        CHECK(!own_alias_has_any(&ka, srgb_twins) && !own_alias_overlaps(&kother), "pool finalize clears both presence and overlap");
+        step("own_alias_has_any and own_alias_overlaps");
     }
 
     printf("serial owner: %d checks, %d failed\n", checks, failed);

@@ -11,7 +11,8 @@ whose terms cancel, as CRC is affine, so the state can be taken as 0). The key's
 Most files are NARC containers (the DS's format: BTAF offsets, BTNF names, GMIF data), and each member is packed by the kind in its first byte (undo, as nro0+0x1237c80). Inside: FRES, FSHA, BNTX, VFXB, SARC.
 Usage: cra.py <42> <NRO> [<out folder>] lists the files, or writes them out unpacked (a tool for looking; the shader split takes read() and members())."""
 import os, struct, sys, zlib
-import lz4.block
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '../../tools'))
+from decomp import lz4_block, zstd_mod
 
 
 class Error(ValueError): pass
@@ -289,47 +290,58 @@ def narc_members(d, where='NARC'):
 
 def lz_undo(d, at):   # kinds 0x50 and 0x60 (nro0+0x1237f04): flag bytes, each negated and read from its high bit (1 a match, 0 a literal); a flag byte 0 is 8 literals; a distance 0 ends
     out = bytearray(); n = len(d)
-    while at < n:
-        f = d[at]; at += 1
-        if not f:
-            out += d[at:at + 8]; at += 8; continue
-        f = -f & 0xff
-        for bit in range(7, -1, -1):
-            if not f >> bit & 1:
-                out.append(d[at]); at += 1; continue
-            lo, hi = d[at], d[at + 1]
-            dist = lo >> 4 | hi << 4
-            if not dist: return bytes(out)
-            ln = lo & 0xf
-            if ln > 1: at += 2
-            elif ln == 1: ln = d[at + 2] + 0x11 + (d[at + 3] << 8) + 0xff; at += 4
-            else: ln = d[at + 2] + 0x10; at += 3
-            s = len(out) - dist
-            if s < 0: raise Error('an LZ distance before the start')
-            for k in range(ln): out.append(out[s + k])
+    try:
+        while at < n:
+            f = d[at]; at += 1
+            if not f:
+                out += d[at:at + 8]; at += 8; continue
+            f = -f & 0xff
+            for bit in range(7, -1, -1):
+                if not f >> bit & 1:
+                    out.append(d[at]); at += 1; continue
+                lo, hi = d[at], d[at + 1]
+                dist = lo >> 4 | hi << 4
+                if not dist: return bytes(out)
+                ln = lo & 0xf
+                if ln > 1: at += 2
+                elif ln == 1: ln = d[at + 2] + 0x11 + (d[at + 3] << 8) + 0xff; at += 4
+                else: ln = d[at + 2] + 0x10; at += 3
+                s = len(out) - dist
+                if s < 0: raise Error('an LZ distance before the start')
+                for k in range(ln): out.append(out[s + k])
+    except IndexError:
+        raise Error('an LZ stream cut inside a token') from None
     return bytes(out)
 
 
-def zstd_mod():
-    try: from compression import zstd
-    except ImportError: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
-    return zstd
+MMMM_DEPTH = 8
 
 
-def undo(d):
+def undo(d, _depth=0):
     """A member, unpacked by the kind in its first byte, as the game does (nro0+0x1237c80). Anything else is the member itself"""
     if not d: return d
     k = d[0]
     if k == 0x4d and d[:4] == b'MMMM':   # chunks of any kind: u32 total, u32 count, u32 length of each, 16-aligned
+        if _depth >= MMMM_DEPTH: raise Error('MMMM chunks nested too deeply')
+        if len(d) < 12: raise Error(f'an MMMM header cut at {len(d)} of 12 bytes')
         total, n = struct.unpack_from('<II', d, 4)
+        if 12 + 4 * n > len(d): raise Error(f'an MMMM table of {n} chunks past the end')
         at = (12 + 4 * n + 15) & ~15
         out = []
         for i in range(n):
             s = struct.unpack_from('<I', d, 12 + 4 * i)[0]
-            out.append(undo(d[at:at + s])); at += (s + 15) & ~15
+            if at + s > len(d): raise Error(f'MMMM chunk {i} past the end')
+            out.append(undo(d[at:at + s], _depth + 1)); at += (s + 15) & ~15
         return b''.join(out)
-    if k == 0x94 and len(d) >= 8: return lz4.block.decompress(d[8:], uncompressed_size=struct.unpack_from('<I', d, 4)[0])
-    if k == 0x5a and d[:4] == b'Z\0\0\0': return zstd_mod().decompress(d[8:])
+    if k == 0x94 and len(d) >= 8:
+        size = struct.unpack_from('<I', d, 4)[0]
+        try: return lz4_block(d[8:], size, check_size=False)
+        except ValueError as e: raise Error(f'an LZ4 member: {e}') from None
+    if k == 0x5a and d[:4] == b'Z\0\0\0':
+        if len(d) < 8: raise Error(f'a zstd member header cut at {len(d)} of 8 bytes')
+        zstd = zstd_mod()
+        try: return zstd.decompress(d[8:])
+        except zstd.ZstdError as e: raise Error(f'a zstd member: {e}') from None
     if k == 0x50 and len(d) >= 8: return lz_undo(d, 8)
     if k == 0x60 and len(d) >= 4: return lz_undo(d, 4)
     if k in (0x70, 0x80) and len(d) >= 0x10: return d[0x10:]

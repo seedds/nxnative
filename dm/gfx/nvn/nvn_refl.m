@@ -47,24 +47,9 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
         for (NSDictionary *b in bs) {
             NSString *k = b[@"kind"]; nvn_rbind *r = &o->b[o->nb];
             id rg = b[@"reg"]; int reg = [rg isKindOfClass:[NSNumber class]] ? [rg intValue] : -1, aid = [b[@"arg_id"] intValue];
-            r->aid = (uint16_t)aid; r->reg = reg < 0 ? 0 : (uint16_t)reg;
+            r->aid = (uint16_t)aid; r->reg = reg < 0 ? 0 : (uint16_t)reg; r->raw_id = [b[@"raw_id"] boolValue];
             NSString *nm = b[@"msl_name"], *ty = b[@"msl_type"];
-            // Ryujinx's fallback for a handle it cannot trace to one slot (handle type 4: <stage>_<t|tb|s>_cb0_40000000, declared array<element, n>); the build leaves it without a slot
-            // ('tbuf' / 'tex' with no reg, '?' for the samplers). Octopath Traveler 0's vertex shaders pick one of several c2 table slots at run time (61 shaders, slots 0-10)
             NSString *el; int n = arr_len(ty, &el);
-            if ([nm isKindOfClass:[NSString class]] && [nm hasSuffix:@"_cb0_40000000"] && [ty isKindOfClass:[NSString class]] && [ty hasPrefix:@"array<"] && [ty hasSuffix:@">"]) {
-                if (n < 1 || n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n);
-                if ([el hasPrefix:@"sampler"]) r->kind = NVN_RB_SAMPD;
-                else if ([el hasPrefix:@"texture_buffer"]) { r->kind = NVN_RB_TEXD; r->dtt = (uint8_t)MTLTextureTypeTextureBuffer; uint8_t tt; dummy_kind(el, &tt, &r->dpf); }
-                else if ([el hasPrefix:@"texture"] || [el hasPrefix:@"depth"]) { r->kind = NVN_RB_TEXD; dummy_kind(el, &r->dtt, &r->dpf); }
-                else FAIL("B binding %s: dynamic handle array of %s", nm.UTF8String, el.UTF8String);
-                r->f1d = [b[@"fetch1d"] boolValue];
-                id dx = b[@"tbx"];   // an array of buffer textures: its first element's entry in the offset table, the rest following it (dmsh_reflect.py buffer_image_bias)
-                if (dx) { int x = [dx intValue], rows = r->f1d && r->dtt == MTLTextureType2D;
-                    if (x < 0 || x + n * (rows ? 2 : 1) > DMSH_TBIAS_SLOTS || (!rows && r->dtt != (uint8_t)MTLTextureTypeTextureBuffer)) FAIL("B binding %s: offset table entries %d + %d of an array that is not of buffer textures or rows", nm.UTF8String, x, n);
-                    r->tbx = (uint16_t)(x + 1); }
-                r->n = (uint8_t)n; o->dyn = 1; o->nb++; continue;
-            }
             if ([k isEqualToString:@DMSH_KIND_CBUF]) { int fx = [b[@"fixed"] intValue]; if (fx < 0 || fx > 65536 || fx % 4) FAIL("B binding %s: %d bytes read at fixed offsets", nm.UTF8String, fx);
                 r->kind = NVN_RB_CBUF; r->fixw = (uint16_t)(fx / 4); }
             else if ([k isEqualToString:@DMSH_KIND_SAMP]) r->kind = NVN_RB_SAMP;
@@ -75,32 +60,55 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else if ([k isEqualToString:@DMSH_KIND_TEX_UBO]) { r->kind = NVN_RB_TEXU; dummy_kind(el, &r->dtt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; }
                 if (n) { if (n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n); r->n = (uint8_t)n; } }
-            else if ([k isEqualToString:@DMSH_KIND_SAMP_UBO]) { r->kind = NVN_RB_SAMPU; r->off = (uint16_t)[b[@"off"] intValue]; r->raw_id = [b[@"raw_id"] boolValue]; o->bindless = 1;
+            else if ([k isEqualToString:@DMSH_KIND_SAMP_UBO]) { r->kind = NVN_RB_SAMPU; r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; }
                 if (n) { if (n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n); r->n = (uint8_t)n; } }
             else if ([k isEqualToString:@DMSH_KIND_SAMP_ID]) r->kind = NVN_RB_SAMPI;
             // The pools, indexed by the handle's IDs (nvn_refl.h TEXP / SAMPP): which texture is read is known only when the GPU runs the draw
-            else if ([k isEqualToString:@DMSH_KIND_TEX_POOL]) { r->kind = NVN_RB_TEXP; dummy_kind(b[@"elem"], &r->dtt, &r->dpf); o->bindless = o->pool = 1; }
+            else if ([k isEqualToString:@DMSH_KIND_TEX_POOL]) { r->kind = NVN_RB_TEXP; dummy_kind(b[@"elem"], &r->dtt, &r->dpf); r->f1d = [b[@"fetch1d"] boolValue]; o->bindless = o->pool = o->tex_pool = 1; }
+            else if ([k isEqualToString:@DMSH_KIND_TEX_QUERY]) r->kind = NVN_RB_TEXQUERY;
             else if ([k isEqualToString:@DMSH_KIND_SAMP_POOL]) { r->kind = NVN_RB_SAMPP; o->bindless = o->pool = 1; }
             else if ([k isEqualToString:@DMSH_KIND_IMG_POOL]) { NSString *el_p = b[@"elem"]; r->kind = NVN_RB_IMGP; dummy_kind(el_p, &r->dtt, &r->dpf);
-                r->rw = [el_p isKindOfClass:[NSString class]] && ([el_p containsString:@"access::write"] || [el_p containsString:@"access::read_write"]);
+                r->img_rd = [el_p isKindOfClass:[NSString class]] && [el_p containsString:@"access::read_write"];
+                r->atom = [b[@"atomic"] boolValue] ? ([el_p containsString:@"<ulong"] ? 2 : 1) : 0;
+                r->rw = r->atom || r->img_rd || ([el_p isKindOfClass:[NSString class]] && [el_p containsString:@"access::write"]);
                 o->bindless = o->pool = 1; }   // images indexed by the IDs the shader loads (img_pool_gpu)
             // A table of the handles in a uniform buffer (nvn_refl.h TEXH / SAMPH)
             else if ([k isEqualToString:@DMSH_KIND_TEX_HTAB] || [k isEqualToString:@DMSH_KIND_SAMP_HTAB]) { int samp = [k isEqualToString:@DMSH_KIND_SAMP_HTAB];
                 r->kind = samp ? NVN_RB_SAMPH : NVN_RB_TEXH; if (!samp) dummy_kind(b[@"elem"], &r->dtt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = o->htab = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; } }
-            else if ([k isEqualToString:@DMSH_KIND_TEX_C2A] || [k isEqualToString:@DMSH_KIND_SAMP_C2A]) {   // an array of the driver table's handles (nvn_refl.h TEXA / SAMPA)
+            else if ([k isEqualToString:@DMSH_KIND_TEX_C2D] || [k isEqualToString:@DMSH_KIND_SAMP_C2D]) {   // proven c2-only dynamic slot array (BindlessElimination.IsC2SlotHandle)
+                int samp = [k isEqualToString:@DMSH_KIND_SAMP_C2D];
+                if (n < 1 || n > 32) FAIL("B binding %s: array of %d", nm.UTF8String, n);
+                if (samp) {
+                    if (![el hasPrefix:@"sampler"]) FAIL("B binding %s: dynamic slot sampler array of %s", nm.UTF8String, el.UTF8String);
+                    r->kind = NVN_RB_SAMPD;
+                } else if ([el hasPrefix:@"texture_buffer"]) {
+                    r->kind = NVN_RB_TEXD; r->dtt = (uint8_t)MTLTextureTypeTextureBuffer; uint8_t tt; dummy_kind(el, &tt, &r->dpf);
+                } else if ([el hasPrefix:@"texture"] || [el hasPrefix:@"depth"]) {
+                    r->kind = NVN_RB_TEXD; dummy_kind(el, &r->dtt, &r->dpf);
+                } else FAIL("B binding %s: dynamic slot texture array of %s", nm.UTF8String, el.UTF8String);
+                r->f1d = [b[@"fetch1d"] boolValue];
+                r->n = (uint16_t)n; o->dyn = 1;
+            }
+            else if ([k isEqualToString:@DMSH_KIND_TEX_C2A] || [k isEqualToString:@DMSH_KIND_SAMP_C2A]) {   // driver-table handles (nvn_refl.h TEXA / SAMPA)
                 int words = (DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS) / DMSH_C2_ROW, soff = [b[@"soff"] intValue];   // one element per c2 handle word (Program.cs C2HandleWords)
+                int off = [b[@"off"] intValue];
+                if (!n && [k isEqualToString:@DMSH_KIND_TEX_C2A] && [ty isKindOfClass:[NSString class]] &&
+                    ([ty hasPrefix:@"texture"] || [ty hasPrefix:@"depth"]) &&
+                    off >= DMSH_C2_SAMP && off < DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS && off % DMSH_C2_ROW == 0) n = 1;
                 if (n < 1 || n > words) FAIL("B binding %s: array of %d", nm.UTF8String, n);
                 if (soff < 0 || soff % DMSH_C2_ROW || soff >= DMSH_C2_SAMP + DMSH_C2_ROW * DMSH_C2_SEP_SLOTS) FAIL("B binding %s: sampler word at c2 byte %#x", nm.UTF8String, soff);
-                r->kind = [k isEqualToString:@DMSH_KIND_TEX_C2A] ? NVN_RB_TEXA : NVN_RB_SAMPA; r->n = (uint16_t)n; r->off = (uint16_t)[b[@"off"] intValue]; r->soff = (uint16_t)soff;
+                r->kind = [k isEqualToString:@DMSH_KIND_TEX_C2A] ? NVN_RB_TEXA : NVN_RB_SAMPA; r->n = (uint16_t)n; r->off = (uint16_t)off; r->soff = (uint16_t)soff;
                 if (r->kind == NVN_RB_TEXA) dummy_kind(el, &r->dtt, &r->dpf);
             }
             else if ([k isEqualToString:@DMSH_KIND_IMG]) { r->kind = NVN_RB_IMG; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf);   // rw: the shader writes it (access::write / read_write; a load-only view of the slot is not)
-                r->rw = [ty isKindOfClass:[NSString class]] && ([ty containsString:@"access::write"] || [ty containsString:@"access::read_write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
+                r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
+                r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
             else if ([k isEqualToString:@DMSH_KIND_TBUF]) { r->kind = NVN_RB_TBUF; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); }
             else if ([k isEqualToString:@DMSH_KIND_IMG_UBO]) { r->kind = NVN_RB_IMGU; dummy_kind(b[@"msl_type"], &r->dtt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
-                r->rw = [ty isKindOfClass:[NSString class]] && ([ty containsString:@"access::write"] || [ty containsString:@"access::read_write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
+                r->img_rd = [ty isKindOfClass:[NSString class]] && [ty containsString:@"access::read_write"];
+                r->rw = r->img_rd || ([ty isKindOfClass:[NSString class]] && [ty containsString:@"access::write"]); r->atom = [b[@"atomic"] boolValue] ? ([ty isKindOfClass:[NSString class]] && [ty containsString:@"<ulong"] ? 2 : 1) : 0; }   // 2: 64-bit atomics (texture2d<ulong>)
             else if ([k isEqualToString:@DMSH_KIND_TBUF_UBO]) { r->kind = NVN_RB_TBUFU; uint8_t tt; dummy_kind(b[@"msl_type"], &tt, &r->dpf); r->off = (uint16_t)[b[@"off"] intValue]; o->bindless = 1;
                 if (b[@"soff"]) { r->soff = (uint16_t)([b[@"soff"] intValue] + 1); r->sreg = (uint8_t)[b[@"sreg"] intValue]; } }
             else if ([k isEqualToString:@DMSH_KIND_SBUF]) { r->kind = NVN_RB_SBUFP; r->rw = sbuf_rw(b); }
@@ -139,7 +147,7 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             else FAIL("B binding kind %s not implemented (%s)", k.UTF8String, [b[@"msl_name"] UTF8String]);
             if (r->kind == NVN_RB_TEXU || r->kind == NVN_RB_TEXA) r->f1d = [b[@"fetch1d"] boolValue];
             id tx = b[@"tbx"];   // a buffer image's or buffer texture's index; rows also take a logical-width group after their leads
-            if (tx) { int x = [tx intValue], arr = r->kind == NVN_RB_TEXA, rows = r->f1d && r->dtt == MTLTextureType2D;
+            if (tx) { int x = [tx intValue], arr = r->kind == NVN_RB_TEXA || r->kind == NVN_RB_TEXD, rows = r->f1d && r->dtt == MTLTextureType2D;
                 int count = (r->n ? r->n : 1) * (rows ? 2 : 1);
                 if (x < 0 || x + count > DMSH_TBIAS_SLOTS || (r->kind != NVN_RB_IMG && r->kind != NVN_RB_IMGU && r->kind != NVN_RB_TBUF && r->kind != NVN_RB_TBUFU &&
                                                                             !(arr && r->dtt == (uint8_t)MTLTextureTypeTextureBuffer) && !rows))
@@ -157,10 +165,29 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                 FAIL("B binding %s has no resolved slot number", [b[@"msl_name"] UTF8String]);
             o->nb++;
         }
+        // Each sampler binding's paired texture: SPIRV-Cross splits a combined image sampler into <texture> and <texture>Smplr (and border_emu adds <texture>Smplr_w).
+        // Every binding above took one entry of o->b, in order.
+        for (int i = 0; i < o->nb && i < (int)bs.count; i++) {
+            nvn_rbind *r = &o->b[i]; NSString *nm = bs[i][@"msl_name"];
+            if ((r->kind != NVN_RB_SAMP && r->kind != NVN_RB_SAMPU && r->kind != NVN_RB_SAMPI) || ![nm isKindOfClass:[NSString class]]) continue;
+            if (r->bw && [nm hasSuffix:@DMSH_BORDER_TWIN]) nm = [nm substringToIndex:nm.length - (sizeof DMSH_BORDER_TWIN - 1)];
+            if (![nm hasSuffix:@"Smplr"]) continue;
+            NSString *tn = [nm substringToIndex:nm.length - 5];
+            for (int k = 0; k < o->nb && k < (int)bs.count; k++) {
+                const nvn_rbind *t = &o->b[k];
+                int ok = (t->kind == NVN_RB_TEX && !r->n) || (t->kind == NVN_RB_TEXU && t->n == r->n) || (t->kind == NVN_RB_TEXA && !r->n && t->n == 1);
+                if (ok && [bs[k][@"msl_name"] isEqual:tn]) { r->ptex = (uint8_t)(k + 1); break; }
+            }
+        }
         for (int i = 0; i < o->nb; i++) {   // every offset table entry a binding takes lies in the table the shader declares
             const nvn_rbind *r = &o->b[i]; int count = (r->n ? r->n : 1) * (r->f1d && r->dtt == MTLTextureType2D ? 2 : 1);
             if (r->tbx && r->tbx - 1 + count > o->tbias_n) FAIL("B binding %d: offset table entries %d + %d past the table's %d", i, r->tbx - 1, count, o->tbias_n);
             if (r->sbx && !o->sblen) FAIL("B binding %d: a bounded storage buffer in a shader with no length table", i);
+        }
+        if (o->dyn) {   // DRV2 fills c2's texture/sampler tables with slot indices for TEXD/SAMPD, which would corrupt pooled texture/sampler handles read from c2
+            for (int i = 0; i < o->nb; i++)
+                if (o->b[i].kind == NVN_RB_TEXP || o->b[i].kind == NVN_RB_SAMPP)
+                    FAIL("dynamic c2 slot array conflicts with pooled texture/sampler handles in the same shader");
         }
         NSDictionary *dr = j[@"drv_reads"];
         if ([dr isKindOfClass:[NSDictionary class]]) { o->drv_read[0] = dr[@"0"] != nil; o->drv_read[2] = dr[@"2"] != nil; }
@@ -202,6 +229,8 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
             if (ra[@"discard"]) o->may_discard = [ra[@"discard"] intValue] != 0;
             if (ra[@"sample_mask"]) o->writes_smask = [ra[@"sample_mask"] intValue] != 0;
             o->reads_prim_id = [ra[@"primitive_id"] intValue] != 0;
+            o->early_z = [ra[@"early_z"] intValue] != 0;
+            o->writes_depth = [ra[@"writes_depth"] intValue] != 0;
             o->pos_far = [ra[@"far"] intValue] != 0;
             for (NSNumber *c in ra[@"colors"]) if (c.intValue >= 0 && c.intValue < 8) o->color_mask |= (uint8_t)(1u << c.intValue);
             o->color_known = [ra[@"colors"] isKindOfClass:[NSArray class]];
@@ -231,12 +260,13 @@ int nvn_refl_from_json(NSDictionary *j, nvn_refl *o, char *err, int errlen) {
                         if (sl < 0 || sl > 15 || vec < 0 || vec > 4095 || cmp < 0 || cmp > 3) FAIL("fetch call %d: frag_pos uniform reference out of range", i);
                         o->fc_scale[i][q] = (uint32_t)(sl << 16 | vec << 2 | cmp); }
                     o->fc_fpos |= 1u << i; l = 0xff; }
+                else if ([c[@"tiled"] intValue]) { if (i >= 32) FAIL("fetch call %d out of range", i); o->fc_tiled |= 1u << i; l = 0xfe; }
                 else if (l < 0 || l >= 32) l = -1;
                 if (i != o->nfc || i >= 32 || r < 0 || r >= 256 || l < 0) FAIL("fetch call table not contiguous or out of range (entry %d)", i);
                 if ([c[@"proj"] intValue]) o->fc_proj |= 1u << i;
                 o->fc_reg[o->nfc] = (uint8_t)r; o->fc_locn[o->nfc] = (uint8_t)l; o->nfc++; }
             for (NSNumber *r in fe[@"mixed_regs"]) if (r.intValue >= 0 && r.intValue < 256) o->fc_mixed[r.intValue >> 6] |= 1ull << (r.intValue & 63);
-            for (NSDictionary *u in fe[@"outputs"]) { if (o->nfo >= 4) FAIL("more than 4 fetch outputs"); o->fo_color[o->nfo++] = (uint8_t)[u[@"color"] intValue]; }
+            for (NSDictionary *u in fe[@"outputs"]) { if (o->nfo >= 8) FAIL("more than 8 fetch outputs"); o->fo_color[o->nfo++] = (uint8_t)[u[@"color"] intValue]; }
         }
         NSArray *tg = j[@"threadgroup_size"];
         if ([tg isKindOfClass:[NSArray class]] && tg.count == 3) for (int i = 0; i < 3; i++) o->tg[i] = (uint16_t)[tg[i] intValue];

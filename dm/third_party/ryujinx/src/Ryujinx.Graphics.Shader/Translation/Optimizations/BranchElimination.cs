@@ -7,7 +7,15 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
     {
         public static bool RunPass(BasicBlock block)
         {
-            if (block.HasBranch && IsRedundantBranch((Operation)block.GetLastOp(), Next(block)))
+            if (!block.HasBranch)
+            {
+                return false;
+            }
+
+            BasicBlock nextBlock = Next(block);
+
+            if (IsRedundantBranch((Operation)block.GetLastOp(), nextBlock) &&
+                SamePhiSources(block.Branch, block, nextBlock))
             {
                 block.Branch = null;
 
@@ -38,6 +46,84 @@ namespace Ryujinx.Graphics.Shader.Translation.Optimizations
             }
 
             return current.Dest == next.Dest;
+        }
+
+        private static bool SamePhiSources(BasicBlock target, BasicBlock current, BasicBlock nextBlock)
+        {
+            // nxnative: we are in SSA form before PhiFunctions.Remove appends a copy to each phi's source block.
+            // Removing the branch makes `current` fall through `current.Next .. nextBlock` into `target`.
+            // Any block on that fallthrough path that appears in a target phi will execute its phi copy
+            // unconditionally, overwriting whatever value the direct edge `current -> target` carried.
+            // Ssa.InsertPhi records the defining dominator (not always `current` itself), so resolve
+            // `current`'s incoming operand along its immediate-dominator chain.
+
+            foreach (INode node in target.Operations)
+            {
+                if (node is not PhiNode phi)
+                {
+                    continue;
+                }
+
+                Operand fromCurrent = null;
+                bool resolvedCurrent = false;
+
+                for (int index = 0; index < phi.SourcesCount; index++)
+                {
+                    if (!IsOnFallthroughPath(phi.GetBlock(index), current.Next, nextBlock))
+                    {
+                        continue;
+                    }
+
+                    if (!resolvedCurrent)
+                    {
+                        fromCurrent = FindIncomingPhiSource(phi, current);
+                        resolvedCurrent = true;
+                    }
+
+                    Operand fromPath = phi.GetSource(index);
+
+                    if (fromCurrent == null || fromPath == null || !Utils.IsSameOperand(fromCurrent, fromPath))
+                    {
+                        return false;
+                    }
+                }
+            }
+
+            return true;
+        }
+
+        private static bool IsOnFallthroughPath(BasicBlock candidate, BasicBlock first, BasicBlock last)
+        {
+            for (BasicBlock p = first; p != null; p = p.Next)
+            {
+                if (p == candidate)
+                {
+                    return true;
+                }
+
+                if (p == last)
+                {
+                    break;
+                }
+            }
+
+            return false;
+        }
+
+        private static Operand FindIncomingPhiSource(PhiNode phi, BasicBlock current)
+        {
+            for (BasicBlock dom = current; dom != null; dom = dom.ImmediateDominator == dom ? null : dom.ImmediateDominator)
+            {
+                for (int index = 0; index < phi.SourcesCount; index++)
+                {
+                    if (phi.GetBlock(index) == dom)
+                    {
+                        return phi.GetSource(index);
+                    }
+                }
+            }
+
+            return null;
         }
 
         private static BasicBlock Next(BasicBlock block)

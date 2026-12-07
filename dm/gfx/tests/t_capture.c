@@ -214,6 +214,38 @@ int main(void) {
     cap_put(&w, CAP_FAIL, 0, why, strlen(why), 0); CHECK(cap_close(&w), "close rejected capture");
     CHECK(cap_load(&rd, path) == 1 && cap_next(&rd, &c, &d) == 1 && c.tag == CAP_FAIL && c.raw == strlen(why) && !memcmp(d, why, c.raw), "failure reason survives the capture file round-trip");
     free(d); cap_unload(&rd);
+    // sparse CAP_REGN (header-only) + CAP_RSPA spans round-trip without writing the untouched virtual range
+    {
+        uint64_t vsize = 32ull << 20;
+        uint8_t s0b[4096], s1b[4096];
+        for (int i = 0; i < 4096; i++) { s0b[i] = (uint8_t)(i * 3 + 1); s1b[i] = (uint8_t)(i * 7 + 5); }
+        cap_regn sh = {7, 0, 0x100000000ull, vsize};
+        cap_span sp0 = {7, 0, 4096, sizeof s0b}, sp1 = {7, 0, 20ull << 20, sizeof s1b};
+        cap_buf sb0 = {0}, sb1 = {0};
+        cap_buf_put(&sb0, &sp0, sizeof sp0); cap_buf_put(&sb0, s0b, sizeof s0b);
+        cap_buf_put(&sb1, &sp1, sizeof sp1); cap_buf_put(&sb1, s1b, sizeof s1b);
+        CHECK(cap_open(&w, path), "open sparse capture");
+        cap_put(&w, CAP_REGN, 1, &sh, sizeof sh, 0);
+        cap_put(&w, CAP_RSPA, 1, sb0.p, sb0.n, 1);
+        cap_put(&w, CAP_RSPA, 1, sb1.p, sb1.n, 1);
+        uint64_t sraw = w.raw;
+        CHECK(cap_close(&w), "close sparse capture");
+        cap_buf_free(&sb0); cap_buf_free(&sb1);
+        CHECK(sraw < 16384, "sparse region writes only header and non-zero spans");
+        CHECK(cap_load(&rd, path) == 1, "load sparse capture");
+        int got_hdr = 0, got_sp = 0;
+        while (cap_next(&rd, &c, &d) == 1) {
+            if (c.tag == CAP_REGN) { cap_regn h; memcpy(&h, d, sizeof h); got_hdr = c.raw == sizeof h && h.index == 7 && h.size == vsize; }
+            if (c.tag == CAP_RSPA) {
+                cap_span sp; memcpy(&sp, d, sizeof sp);
+                if (sp.region == 7 && sp.off == 4096 && sp.len == sizeof s0b && !memcmp(d + sizeof sp, s0b, sizeof s0b)) got_sp |= 1;
+                if (sp.region == 7 && sp.off == (20ull << 20) && sp.len == sizeof s1b && !memcmp(d + sizeof sp, s1b, sizeof s1b)) got_sp |= 2;
+            }
+            free(d);
+        }
+        cap_unload(&rd);
+        CHECK(got_hdr && got_sp == 3, "sparse CAP_REGN header and CAP_RSPA spans round-trip");
+    }
     unlink(path);
     printf("t_capture: %d checks, %d failed\n", checks, failed);
     return failed != 0;

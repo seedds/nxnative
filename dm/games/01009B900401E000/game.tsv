@@ -1,0 +1,37 @@
+# Overcooked! Special Edition 1.1.1, Unity 5.5.0p1 IL2CPP, SDK 1.6.0, NVN.
+
+# ---- Identity ----
+title_id	01009B900401E000
+program_id	01009B900401E000
+
+# ---- App ----
+name	Overcooked! Special Edition
+ipa	OvercookedSpecialEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.1.1	main=41d554623a3f4341ac7136cd0516d7b7	subsdk0=7759402990738748f119e6b038c8c4d0	subsdk1=ea61d2f28b8d78ebd911134a2a6ff45a	subsdk2=dfd767c4e5e8e681b329a71b0d80712c	subsdk3=c0eb98ae81e293d258ad171a246ddabe	subsdk4=0966d164d8fe502943fb44a0163ba8f5	sdk=96f688a953f4f50d9eb17bb0cd5976aa
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 subsdk2 subsdk3 subsdk4 sdk
+romfs_marker	Data/sharedassets0.assets
+zip_store	.assets:.dat:.png:.resource:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The older non-VAM layout holds the application's heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Frame rate ----
+# Unity's window requests interval 2. The rooftop intro keeps its timing at either display cap.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Overcooked! Special Edition shaders

@@ -1,0 +1,22 @@
+# The Talos Principle 1.0.2 (Serious Engine, Vulkan, SDK 6.5.0).
+title_id	010092A00D43C000
+program_id	010092A00D43C000
+name	The Talos Principle
+ipa	TheTalosPrinciple.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.2	main=74562dd37142f8ebd7244bb63c4be6fa	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v131072
+shader_versions	v131072
+
+# The host handles the Vulkan imports. The shipped Vulkan and OpenGL drivers stay unloaded.
+modules	main sdk
+romfs_marker	Content/Talos/00_All.gro
+zip_store	.gro:.metallib
+
+# The NPDM declares no system resources. At boot the game requests a 3.14 GiB heap.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0

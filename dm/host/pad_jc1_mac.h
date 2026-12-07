@@ -188,16 +188,19 @@ static void dm_jc1_rumble(const dm_haptic_state *st) {
     if (!st || st->player < 0 || st->player >= DM_PLAYERS) return;
     os_unfair_lock_lock(&g_jc1_rv_lock); jc1_rumble_set(&g_jc1_rv[st->player], st->motor); os_unfair_lock_unlock(&g_jc1_rv_lock);
 }
+static void jc1_rumble_clear_all(void) {
+    os_unfair_lock_lock(&g_jc1_rv_lock); memset(g_jc1_rv, 0, sizeof g_jc1_rv); os_unfair_lock_unlock(&g_jc1_rv_lock);
+}
 // A buzz goes out every tick while it lasts (the console's stream of reports does the same), then three reports of silence, then nothing
 static void jc1_rumble_tick(void) {
     dm_vibration m[DM_PLAYERS][2]; uint32_t taken = 0;
     for (jc1_pad *p = g_jc1_pads; p; p = p->next) {
-        int pl = jc1pad_player(p); if (pl < 0 || pl >= DM_PLAYERS) continue;
-        if (!(taken >> pl & 1)) { taken |= 1u << pl; os_unfair_lock_lock(&g_jc1_rv_lock); jc1_rumble_take(&g_jc1_rv[pl], m[pl]); os_unfair_lock_unlock(&g_jc1_rv_lock); }
+        int pl = jc1pad_player(p), active = pl >= 0 && pl < DM_PLAYERS;
+        if (active && !(taken >> pl & 1)) { taken |= 1u << pl; os_unfair_lock_lock(&g_jc1_rv_lock); jc1_rumble_take(&g_jc1_rv[pl], m[pl]); os_unfair_lock_unlock(&g_jc1_rv_lock); }
         int paired = jc1_pad_sides(p) == 3;
         for (int k = 0; k < 2; k++) {
             jc1_dev *d = p->side[k]; if (!d || d->steps) continue;   // a handshake in progress: its subcommands first
-            dm_vibration v = jc1_rumble_pick(m[pl], k, paired);
+            dm_vibration v = active ? jc1_rumble_pick(m[pl], k, paired) : (dm_vibration){0};
             if (jc1_vibration_on(&v)) d->rumble_off = 3;
             else if (d->rumble_off > 0) d->rumble_off--;
             else continue;

@@ -38,7 +38,7 @@ def shift_needed(text_end, data_off):
     return 0 if data_off >= rx else rx - data_off
 
 
-def relayout_module(mod):
+def relayout_module(mod, extra_data_blocks=()):
     """(new nso.Module, D, notes) for mod (NSO or NRO). Returns (mod, 0, []) unchanged when data already sits on its own 16 KB page"""
     (to, tsz), (ro, rsz), (do, dsz) = mod.segments
     D = shift_needed(tsz, do)
@@ -117,7 +117,7 @@ def relayout_module(mod):
     # +4 is the MOD0 u32 offset (never code); small inline literal pools in text (below nso_code.DATA_MIN) are collected from in-text literal loads so their bytes are not rewritten.
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
-    blocks = list(nso_code.data_blocks(bytearray(old), tsz, md)) + [(4, 8)]
+    blocks = list(nso_code.data_blocks(bytearray(old), tsz, md)) + list(extra_data_blocks) + [(4, 8)]
     if m0 < tsz: blocks.append((m0, min(tsz, m0 + 28)))   # MOD0 in text: b'MOD0' (0x30444F4D) matches the adr bitmask
     code = lambda a: not any(s <= a < e for s, e in blocks)
     sx = lambda v, b: v - (1 << b) if v >> (b - 1) & 1 else v

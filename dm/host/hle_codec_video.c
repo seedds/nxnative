@@ -387,22 +387,14 @@ static Result cv_dec_start(void *t) {
     return 0;
 }
 static Result cv_dec_event(void **out, void *t) { cv_dec *d = cv_of(t); *out = d ? d->event : NULL; return d ? 0 : CV_R(2004); }
-static vpx_image_t *nv12_to_i420(const uint8_t *nv12, unsigned w, unsigned h) {   // VideoToolbox's NV12 as the I420 the pool keeps
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, w, h, 1); if (!c) return NULL;
-    for (unsigned y = 0; y < h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], nv12 + (size_t)y * w, w);
-    const uint8_t *uv = nv12 + (size_t)w * h;
-    for (unsigned y = 0; y < (h + 1) / 2; y++) for (unsigned x = 0; x < (w + 1) / 2; x++) {
-        c->planes[1][(size_t)y * c->stride[1] + x] = uv[(size_t)y * w + 2 * x];
-        c->planes[2][(size_t)y * c->stride[2] + x] = uv[(size_t)y * w + 2 * x + 1]; }
-    return c;
-}
-static vpx_image_t *av1_to_i420(const mav1_picture *p) {   // the decoder's NV12, rows at its strides, as the I420 the pool keeps
-    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, (unsigned)p->w, (unsigned)p->h, 1); if (!c) return NULL;
-    c->cs = p->matrix == 2 ? VPX_CS_BT_709 : p->matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601; c->range = p->full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
-    for (int y = 0; y < p->h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], p->y + (size_t)y * p->ystride, (size_t)p->w);
-    for (int y = 0; y < (p->h + 1) / 2; y++) {
-        const uint8_t *uv = p->uv + (size_t)y * p->uvstride; uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
-        for (int x = 0; x < (p->w + 1) / 2; x++) { u[x] = uv[2 * x]; v[x] = uv[2 * x + 1]; }
+static vpx_image_t *nv12_to_i420(const uint8_t *py, const uint8_t *puv, size_t ystride, size_t uvstride, int w, int h, int matrix, int full_range) {   // NV12 planes at their strides as the I420 the pool keeps
+    if (w <= 0 || h <= 0) return NULL;
+    vpx_image_t *c = vpx_img_alloc(NULL, VPX_IMG_FMT_I420, (unsigned)w, (unsigned)h, 1); if (!c) return NULL;
+    c->cs = matrix == 2 ? VPX_CS_BT_709 : matrix == 5 ? VPX_CS_BT_2020 : VPX_CS_BT_601; c->range = full_range ? VPX_CR_FULL_RANGE : VPX_CR_STUDIO_RANGE;
+    for (int y = 0; y < h; y++) memcpy(c->planes[0] + (size_t)y * c->stride[0], py + (size_t)y * ystride, (size_t)w);
+    for (int y = 0; y < (h + 1) / 2; y++) {
+        const uint8_t *uv = puv + (size_t)y * uvstride; uint8_t *u = c->planes[1] + (size_t)y * c->stride[1], *v = c->planes[2] + (size_t)y * c->stride[2];
+        for (int x = 0; x < (w + 1) / 2; x++) { u[x] = uv[2 * x]; v[x] = uv[2 * x + 1]; }
     }
     return c;
 }
@@ -441,17 +433,17 @@ static void cv_decode(cv_dec *d, const uint8_t *data, uint64_t size, int64_t ts,
             if (n++ < 4) LOG("[RED] nn::codec H.264: VideoToolbox could not decode a packet (%llu bytes: %02x %02x %02x %02x %02x %02x %02x %02x)", (unsigned long long)size,
                              b[0], size > 1 ? b[1] : 0, size > 2 ? b[2] : 0, size > 3 ? b[3] : 0, size > 4 ? b[4] : 0, size > 5 ? b[5] : 0, size > 6 ? b[6] : 0, size > 7 ? b[7] : 0);
         }
-        uint8_t *nv12 = malloc((size_t)d->w * d->h * 3 / 2); int64_t pts = 0;
-        while (nv12 && !o->stop && mavc_take(d->avc, eos, nv12, d->w, d->h, &pts) == 1) cv_put(o, nv12_to_i420(nv12, d->w, d->h), pts * 1000);
-        free(nv12);
+        mavc_picture pic;
+        while (!o->stop && mavc_take_picture(d->avc, eos, &pic) == 1)
+            cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, 0), pic.pts_us * 1000);
     } else if (d->codec == CV_AV1) {
         // dav1d decodes several frames at once, so a picture comes out some packets after its own went in. With a packet waiting behind this one that is what makes the decoder
         // fast, and it goes on to that packet. With none (a client that sends a packet and waits for its picture, or one the decoder is ahead of) the pictures still inside are
         // asked for, each waited for, as at the end of the stream; begun, that goes to its end whatever arrives meanwhile (mav1_next)
         mav1_picture pic;
         int r = size ? mav1_decode(d->av1, data, (size_t)size, ts, &pic) : 0;
-        while (r == 1 && !o->stop) { cv_put(o, av1_to_i420(&pic), pic.ts); r = mav1_next(d->av1, 0, &pic); }
-        if (!o->stop && (eos || cv_idle(d))) while (mav1_next(d->av1, 1, &pic) == 1) if (!o->stop) cv_put(o, av1_to_i420(&pic), pic.ts);
+        while (r == 1 && !o->stop) { cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, pic.full_range), pic.ts); r = mav1_next(d->av1, 0, &pic); }
+        if (!o->stop && (eos || cv_idle(d))) while (mav1_next(d->av1, 1, &pic) == 1) if (!o->stop) cv_put(o, nv12_to_i420(pic.y, pic.uv, pic.ystride, pic.uvstride, pic.w, pic.h, pic.matrix, pic.full_range), pic.ts);
     } else if (size && d->vpx_ok) {
         if (vpx_codec_decode(&d->vpx, data, (unsigned)size, NULL, 0) != VPX_CODEC_OK) { static int n; if (n++ < 4) LOG("[RED] nn::codec %s: %s (%s)", k_cv_name[d->codec], vpx_codec_error(&d->vpx), vpx_codec_error_detail(&d->vpx) ? vpx_codec_error_detail(&d->vpx) : ""); }
         vpx_codec_iter_t it = NULL; const vpx_image_t *im;

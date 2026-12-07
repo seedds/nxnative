@@ -1,0 +1,28 @@
+# The Wolf Among Us Remastered 1.0.1 on Switch. Telltale Tool, Nintendo SDK 22.2.5, NVN.
+
+title_id	0100E000276F6000
+program_id	0100E000276F6000
+name	The Wolf Among Us Remastered
+ipa	TheWolfAmongUsRemastered.ipa
+app_category	public.app-category.games
+
+build	v65536	1.0.1	main=dae3a216f17bbbd0c8a8f4610745ad03	subsdk0=bd9af3397f38608dba3f01510fd206e8	sdk=b33804825108340e4cad9d080a636a3f
+package	v65536
+shader_versions	v65536
+
+modules	main subsdk0 sdk
+romfs_marker	Fables_nx_ReBase_ar_txmesh.ttarch2
+zip_store	.mp4:.ttarch2:.metallib
+
+# The NPDM declares no system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game selects near = 0 during NVN device setup.
+depth_mode	zero
+
+shader_groups	/Media/=media
+shader_note	The Wolf Among Us Remastered shaders

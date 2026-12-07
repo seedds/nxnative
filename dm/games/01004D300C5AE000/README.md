@@ -1,6 +1,6 @@
 # Kirby and the Forgotten Land (`01004D300C5AE000`)
 
-Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engine on NintendoWare (G3d, Font, Fxt) with `nn::atk2` sound and NEX online. Modules `main`, `subsdk0` (NintendoSDK_movie 11.4.0) and `sdk`; no other profile ships these `sdk` and `subsdk0` builds. Plays on the Mac at 30 fps, as on the Switch: the online and difficulty prompts, the 1080p opening movie, the beach and the walk through Point of Arrival with its guide movies, the reveal of the city, inhaling a Blade Knight for the Sword ability, fights with Awoofies and Bronto Burts, the title screen and continuing a file. An unsigned IPA is built; iOS is untested.
+Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engine on NintendoWare (G3d, Font, Fxt) with `nn::atk2` sound and NEX online. Modules `main`, `subsdk0` (NintendoSDK_movie 11.4.0) and `sdk` (both SDK modules are unique to this profile). Plays on the Mac through the online and difficulty prompts, the 1080p opening movie, Point of Arrival with its guide movies, the reveal of the city, inhaling a Blade Knight for the Sword ability, fights with Awoofies and Bronto Burts, the title screen and continuing a file. See [Frame rate](#frame-rate) for the native 60 fps gameplay mode. An unsigned IPA was built for the original profile. iOS is untested.
 
 ## What it needs
 
@@ -9,9 +9,8 @@ Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engin
 | 4 GB block: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | no system resource; 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region. See [Memory](#memory) |
 | `modules main subsdk0 sdk` | `game.tsv` | `subsdk0` is the movie library: the opening and ending movies and the guide movies |
 | `shader_groups /gfx/=gfx /ptcl/=ptcl /lyt/=lyt /shader/=shader` | `game.tsv` | the shaders are BNSH archives in HAL's `.cmp` containers; see [Files and shaders](#files-and-shaders) |
+| Native 60 fps scene mode | [`basil_defaults.tsv`](basil_defaults.tsv) | the packer changes the scene controller's initial mode in its private RomFS image |
 | Node area cut and 2 MB alignment of large regions (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `b39add63…` | [Pokémon Legends: Arceus](../01001F5010DFA000/README.md)'s build, cut by the SDK-wide rules; this game has no virtual address memory and never reaches them |
-
-No code of the game is cut, and no run-time key is set. The game asks for present interval 1 and paces itself at 30 fps.
 
 ## Memory
 
@@ -36,7 +35,13 @@ No code of the game is cut, and no run-time key is set. The game asks for presen
 
 ## Frame rate
 
-- **Current:** 30 fps on the Mac, as on the Switch (`power` lines: 28–30 fps; frame interval p99 33.6 ms in play). The game sets present interval 1 and paces its frames itself. CPU about one core and 5–5.6 W on an Apple M6 in Point of Arrival.
+The game presents at interval 1 and chooses its own timing. The Basil `Scn.Step.PerformanceCtrl` constructor selects `Fps30`, and `Reset()` passes the selected rate to `App.PerfVfrSetting.SetTargetFps`. The packer selects `Fps60` as the initial mode. The engine still owns the variable step, the smoothing settings and any later scene-specific mode changes.
+
+The rule has **game** binding. The older Basil archive format in `basil/Scn.bin` has a named unit directory, and the same compiled controller matches on 1.0.0 and 1.1.0. If its implementation changes, packing keeps the original settings. Dream Buffet uses different scene timing rules on the same engine.
+
+On an Apple M6 (macOS 27.2.1, Xcode 27.2 build 27B52), two fresh 1.1.0 runs used the same offline Spring-Breeze route through the opening. During 20 seconds standing on the playable beach in Point of Arrival, stock displayed 601 frames (30.0 fps) and the packed build displayed 1,200 (60.0 fps). The median and p99 display intervals fell from 33.33 to 16.67 ms. The native setter computed a refresh divisor of 2 for 30 fps and 1 for 60 fps. All 11 simulation-step samples per run were two 60 Hz ticks stock and one tick with the new default, giving approximately one game second per real second in both runs. The in-game pause menu opened on both builds after the sample.
+
+Mac runtime testing at 60 fps covers the opening and beach on 1.1.0. The 1.0.0 base was checked at packing. Later stages and iOS remain open at 60 fps.
 
 ## Audio
 

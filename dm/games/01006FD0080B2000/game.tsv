@@ -1,0 +1,41 @@
+# Overcooked! 2, Switch update 1.0.19 (Unity 6000.0.51f1 IL2CPP, SDK 20.5.14, NVN).
+
+# ---- Identity ----
+title_id	01006FD0080B2000
+program_id	01006FD0080B2000
+
+# ---- App ----
+name	Overcooked! 2
+ipa	Overcooked2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1245184	1.0.19	main=616640f27b9362502d1ce10bf01eb9a6	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v1245184
+shader_versions	v1245184
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.png:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The startup check reaches +2.40 GiB in the alias region.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Graphics ----
+# The game sets NVN's near depth to zero; the offline pipelines use the same convention.
+depth_mode	zero
+
+# ---- Frame rate ----
+# Unity sets interval 2 on the window. The host can pace it at 60 fps while the game steps by elapsed time.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Overcooked! 2 shaders

@@ -1,6 +1,6 @@
 # Kirby's Dream Buffet (`0100A8E016236000`)
 
-Base game 1.0.0 (v0), SDK 13.3.0, HAL Laboratory's engine and Basil scripts on NintendoWare, NVN. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`. Plays on the Mac through the intro, title and the standing-still hub scene. Races and iOS are untested.
+Base game 1.0.0 (v0) and update 1.0.0a (v65536), SDK 13.3.0, HAL Laboratory's engine and Basil scripts on NintendoWare, NVN. Modules `main`, `subsdk0` (NintendoSDK_movie) and `sdk`. The Mac title, hub and solo Single Minigame reach 60 fps. Both releases have byte-identical executable modules and RomFS contents.
 
 ## What it needs
 
@@ -9,8 +9,21 @@ Base game 1.0.0 (v0), SDK 13.3.0, HAL Laboratory's engine and Basil scripts on N
 | `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | no system resource; the game sets a 3.14 GB heap in the 3.25 GB heap region |
 | `modules main subsdk0 sdk` | `game.tsv` | the game demuxes its WebM with NintendoSDK_movie; the host decodes VP9 video and Vorbis audio |
 | BaseSystem initialization before dependent Info setup | [`patches.py`](patches.py) | the game's parallel initialization caches a manager before the job that creates it finishes; see below |
+| 60 fps scene defaults | [`basil_defaults.tsv`](basil_defaults.tsv) | selects the game's one-refresh fixed-rate mode and gives its variable-rate mode a 60 fps target |
 
-The profile contains 4,503 shaders, all built for the Mac. No frame-step patch or shared-host behavior switch is needed.
+All 4,503 shaders are built for the Mac.
+
+## Frame rate
+
+`Scn.Step.PerformanceCtrl.ResetCurrentMode()` selects `CfrDrop30` by default. Its own `CfrDrop60` mode changes the scene loop from two refreshes per update to one. The engine's `get_TimeSpanForUpdate()` divides the refresh count by the update count, so the time passed to gameplay falls from two 60 Hz ticks to one as the update rate doubles. When `IsSeparatelyMode` selects variable-rate timing, the second edit changes the argument of `SetTargetFps` from 30 to 60. That mode keeps its elapsed-time smoothing and three-tick maximum step.
+
+The packer finds the named controller in the Basil archive directory and verifies the compiled unit before editing a private RomFS image. The unit contains the mode enum, its selection and both timing paths. Other scripts can change or move it. A changed or ambiguous controller keeps the original image. This has **game** binding. NVN already receives present interval 1, and Forgotten Land's controller chooses a different variable-rate policy on the same engine.
+
+On an Apple M4 Pro (macOS 27.2.1), the standing hub went from 300 to 601 frames in a ten-second sample. Median on-screen intervals fell from 33.33 to 16.67 ms, with zero discarded frames in either run. The title measured 30.0 and 59.9 fps. From closing the skipped intro to starting the next attract movie took 53.60 and 54.08 seconds respectively. The decoder played 20 seconds of that movie in 19.48 and 19.47 seconds.
+
+In Battle Mode's offline Single Minigame on Sweet difficulty, Kirby stood still while three CPU opponents played. Ten seconds of active play averaged 29.5 fps stock and 59.8 fps in the packaged 1.0.0a app. The 99th-percentile frame time fell from 33.38 to 16.73 ms. The game picked different stages in the two runs. The HUD counted down 9 game seconds in 9.01 real seconds stock and 16 in 16.27 seconds at 60 fps. A probe at minigame setup confirmed one update per two refreshes stock and one per refresh in the app.
+
+A separate diagnostic selected the variable-rate branch on the title screen. The native setter received 30 fps and wrote a refresh divisor of 2 with the stock settings. With the packed settings it received 60 and wrote a divisor of 1. The game produced 30.0 and 59.9 fps respectively.
 
 ## Intro transition: initialization dependency
 
@@ -28,9 +41,9 @@ For the inspected v0, native Add is `main+0x76b2f0`, ExecuteAndWait `main+0x76b3
 
 ## Mac routes
 
-- Build the base with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --package v0 --platform mac`; the last command runs it. The tested input folder contains only the base NSP.
+- Build the supplied folder with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform mac-app` for the double-clickable 1.0.0a app. Add `--package v0` to select the base game.
 - From an empty save, no input lets the intro finish; `DM_KEYS=5:Plus` skips it. Both routes must reach the scene after the movie without the null read.
-- `A` at the title enters the hub. The tested route is `DM_KEYS=5:Plus,10:A`; it leaves Kirby standing on the starting plate, facing Main Menu.
+- `A` at the title enters the hub. The 30/60 fps comparison used `DM_KEYS=5:Plus,16:A` on a fresh save and measured seconds 25–35 with Kirby standing on the starting plate, facing Main Menu.
 
 ## Testing
 
@@ -42,6 +55,5 @@ For the inspected v0, native Add is `main+0x76b2f0`, ExecuteAndWait `main+0x76b3
 
 ## Open
 
-- The supplied v65536 update fails to layer over this base with `ResultFsInvalidArgument (2002-6001)` in `OpenRawStorageWithPatch`; no update was tested. Its extraction failure also occurred in the original report and is separate from the base game's crash.
 - The transition still logs a texture-type mismatch for shader `6927d8e65dd8ffe2_b`, slot 1. The captured title and hub look correct; other uses of that shader are unchecked. We should leave it for this fix.
-- iOS, multiplayer and later gameplay are untested.
+- Full races, multiplayer and iOS remain untested.

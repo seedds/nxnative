@@ -1,0 +1,41 @@
+# Romancing SaGa 2: Revenge of the Seven, update 1.1.0. See README.md for bring-up and verification.
+
+# ---- Identity ----
+title_id	010045301B86C000
+program_id	010045301B86C000
+
+# ---- App ----
+name	Romancing SaGa 2: Revenge of the Seven
+ipa	RomancingSaGa2RevengeOfTheSeven.ipa
+app_category	public.app-category.games
+# The full virtual pad supplies a right stick for the camera.
+pad_layout	full
+
+# ---- Versions ----
+build	v196608	1.1.0	main=d7a32c718e9d63639fa1cc7ef29b836d	subsdk0=220d36873cbb6d5dc39a9a37127ea80d	sdk=a5cb2175cad2ca2afdd4c13577dbd079
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Game/Content/Paks/pakchunk1-Switch.ucas
+zip_store	.bk2:.pak:.ucas:.utoc:.metallib
+
+# ---- Graphics ----
+# Observed at startup when the game calls nvnDeviceSetDepthMode.
+depth_mode	zero
+# Use the shared Unreal frame-rate controls. This title holds 60 fps with rhi.SyncInterval set to one refresh.
+fps_target	60
+
+# ---- Memory ----
+# The NPDM declares 100 MiB of system resource. The startup heap request fits in the 128 MiB heap region.
+# The shared Unreal region rule gives the engine 4.06 GiB in the iOS address-space layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x6400000
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Romancing SaGa 2: Revenge of the Seven shaders

@@ -1,0 +1,29 @@
+# DOOM + DOOM II, Switch update 1.0.6.
+
+title_id	01008CB01E52E000
+program_id	01008CB01E52E000
+name	DOOM + DOOM II
+ipa	DoomDoomIi.ipa
+app_category	public.app-category.games
+
+build	v393216	1.0.6	main=4ad27bbd4bf026c9f5f393f73e81c058	subsdk2=1fd1ac4b33e8f0a30c2e980ceb4f974d	subsdk3=2f9e7f4ec017bb00e214af7c2fd70f4b	sdk=311deab1f062b504f3d646a49ddcd4e8
+package	v393216
+shader_versions	v393216
+
+# Load the SDK's GLSLC and movie modules. The host supplies the imports needed from subsdk0 and subsdk1.
+modules	main subsdk2 subsdk3 sdk
+romfs_marker	extras.wad
+zip_store	.kpf:.nro:.wad:.metallib
+
+# The 5 GiB reservation leaves a 3 GiB heap region for the 0xb8c00000-byte startup request.
+# The NPDM declares 32 MiB of system resource memory.
+mem_reserve	0x140000000
+mem_alias	0x60000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+# The game sets the NVN depth range to [0, 1]. Use that range for offline pipeline preparation too.
+depth_mode	zero
+shader_groups	/nro/=nro /.nrr/=nrr
+shader_note	DOOM + DOOM II shaders

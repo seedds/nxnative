@@ -25,12 +25,52 @@ static _Atomic int g_watch_pregame = 1;
 static _Atomic int g_watch_stage_idx;
 static char g_watch_stage[2][256] = {"startup", "startup"};
 static unsigned g_watch_stall;
+static _Atomic uint64_t g_frame_last_ns;
+static _Atomic uint64_t g_frame_count;
+static _Atomic uint64_t g_stall_log_ns;      // DM_STALL_LOG=<s> (default 10 s, 0 off): non-killing dump when presents stop while focused
+static _Atomic int g_watch_started;
 static void (*g_dump_hook)(void);
 static void (*g_wait_dump)(void);
+__attribute__((weak)) void dm_session_events_end_crash_sig(int sig) { (void)sig; }   // session_events.c provides the strong definition (standalone tests link crash.c alone)
+#ifndef dm_focus_seen
+__attribute__((weak)) int dm_focus_seen(void) { return 1; }                          // hle_oe.c: 1 in focus with no library applet open
+#endif
+#ifndef guest_clock_frozen
+__attribute__((weak)) int guest_clock_frozen(void) { return 0; }                     // hle_os.c: 1 while host-paused (background, keyboard, prepare, archive init, applet)
+#endif
 
 static uint64_t watch_now_ns(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
     return (uint64_t)ts.tv_sec * 1000000000ull + (uint64_t)ts.tv_nsec;
+}
+static uint64_t stall_log_parse(const char *env) {
+    if (!env) return 10000000000ull;
+    char *end = NULL;
+    long s = strtol(env, &end, 10);
+    if (end == env || s <= 0) return 0;
+    if (s > 3600) s = 3600;
+    return (uint64_t)s * 1000000000ull;
+}
+typedef struct { int dumps; uint64_t active_since, dumped_frame, last_dump; } stall_log_state;
+static int stall_log_check(stall_log_state *st, uint64_t frames, uint64_t last_ns, uint64_t now, uint64_t threshold_ns, int active, uint64_t *elapsed_ns) {
+    if (!threshold_ns || !frames || st->dumps >= 4) return 0;
+    if (!active) { st->active_since = 0; return 0; }
+    if (!st->active_since) st->active_since = now;
+    if (last_ns > now) return 0;
+    uint64_t since = last_ns > st->active_since ? last_ns : st->active_since;
+    if (now < since || now - since < threshold_ns) return 0;
+    if (st->dumped_frame == frames) return 0;
+    if (st->last_dump && now >= st->last_dump && now - st->last_dump < threshold_ns) return 0;
+    st->dumps++; st->dumped_frame = frames; st->last_dump = now;
+    if (elapsed_ns) *elapsed_ns = now - since;
+    return 1;
+}
+static void *watchdog_main(void *arg);
+static void watchdog_start(void) {
+    if (atomic_exchange(&g_watch_started, 1)) return;
+    pthread_t th;
+    if (pthread_create(&th, NULL, watchdog_main, NULL)) { atomic_store(&g_watch_started, 0); die("watchdog thread"); }
+    pthread_detach(th);
 }
 uint64_t crash_watch_progress_count(void) { return atomic_load(&g_watch_count); }
 void crash_watch_progress(uint32_t tick, const char *stage) {
@@ -41,7 +81,13 @@ void crash_watch_progress(uint32_t tick, const char *stage) {
     atomic_fetch_add(&g_watch_count, 1);
     atomic_store(&g_watch_last_ns, watch_now_ns());
 }
-void crash_watch_frame(void) { if (atomic_load(&g_watch_pregame)) crash_watch_progress(0, "present frame"); }
+void crash_watch_frame(void) {
+    atomic_store_explicit(&g_frame_last_ns, watch_now_ns(), memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_frame_count, 1, memory_order_release);
+    if (atomic_load_explicit(&g_stall_log_ns, memory_order_relaxed) && !atomic_load_explicit(&g_watch_started, memory_order_acquire))
+        watchdog_start();
+    if (atomic_load(&g_watch_pregame)) crash_watch_progress(0, "present frame");
+}
 void crash_watch_pregame_done(void) { atomic_store(&g_watch_pregame, 0); }
 void crash_watch_pregame_again(void) { atomic_store(&g_watch_pregame, 1); }   // Back from a run to the front end: count progress by presented frames again (diag.c)
 void crash_dump_now(const char *why);
@@ -69,11 +115,24 @@ static int watch_sample(const char *path) {
 #endif
 static void *watchdog_main(void *arg) {
     (void)arg;
+    pthread_setname_np("dm-watchdog");
+    stall_log_state sl = {0};
     for (;;) {
-        usleep(250000);
+        uint64_t sl_ns = atomic_load_explicit(&g_stall_log_ns, memory_order_relaxed);
+        useconds_t slp = g_watch_stall ? 250000 : 1000000;
+        if (sl_ns && sl_ns / 4000 < slp) slp = (useconds_t)(sl_ns / 4000 ? sl_ns / 4000 : 1000);
+        usleep(slp);
         // Read the last progress time first, then read now: reading in the opposite order, if the game thread happens to record progress between the two reads, last is newer than now and now − last underflows as unsigned into "no progress since second 18446744073",
         // which is misjudged on the spot as a hang and exits (accept inv_drag_out, local load 11, the watchdog thread was switched out between the two reads). Reading this way gives last ≤ now; and if the clock ever wraps around it is not judged either
+        uint64_t frames = atomic_load_explicit(&g_frame_count, memory_order_acquire);
+        uint64_t frame_last = atomic_load_explicit(&g_frame_last_ns, memory_order_relaxed);
         uint64_t last = atomic_load(&g_watch_last_ns), now = watch_now_ns();
+        uint64_t sl_el = 0;
+        if (stall_log_check(&sl, frames, frame_last, now, sl_ns, dm_focus_seen() == 1 && !guest_clock_frozen(), &sl_el)) {
+            LOG("[RED] freeze: no frame presented for %.1f s while focused (frames %llu); dumping state",
+                (double)sl_el / 1e9, (unsigned long long)frames);
+            crash_dump_now("no frame presented while focused");
+        }
         if (last > now) continue;
         // Second-scale stall (progress has stopped for more than 1 second but has not yet reached the kill threshold): do not exit, dump what each thread is waiting on. When hitting a case of "only one frame every 2 seconds", the 15-second threshold cannot catch it and the log has nothing on what it is waiting for.
         // Dump only after entering a run; at most 3 dumps per process, at least 10 seconds between two dumps (the loading screen and the pause menu also stop ticks, do not let them flood the log)
@@ -91,6 +150,7 @@ static void *watchdog_main(void *arg) {
             { const char *d = getenv("DM_WATCH_SAMPLE");   // Mac diagnostics: when stuck, sample itself for 1 second and write the thread stacks to this path
               if (d) { if (watch_sample(d)) LOG("watchdog: sampling failed"); else LOG("watchdog: thread stacks written to %s", d); } }
 #endif
+            dm_session_events_end_crash_sig(SIGALRM);
             _exit(128 + SIGALRM);
         }
     }
@@ -173,6 +233,49 @@ static void crash_gate(int sig) {
 }
 __attribute__((weak)) void dm_gfx_addr_note(uint64_t a, char *note, size_t n) { (void)a; if (n) note[0] = 0; }   // nvn_mtl.m provides the strong definition
 __attribute__((weak)) void dm_vm_census(FILE *f) { (void)f; }   // memstat.m provides the strong definition (tests that link crash.c alone have none)
+static int crash_read_u64(uint64_t base, int64_t byte_off, uint64_t *out) {
+    if (byte_off < 0) {
+        uint64_t d = (uint64_t)(-byte_off);
+        if (base < d) return 0;
+        base -= d;
+    } else {
+        uint64_t d = (uint64_t)byte_off;
+        if (base > UINT64_MAX - d) return 0;
+        base += d;
+    }
+    vm_size_t got = 0;
+    return vm_read_overwrite(mach_task_self(), (vm_address_t)base, sizeof *out, (vm_address_t)out, &got) == KERN_SUCCESS && got == sizeof *out;
+}
+// Stack dump and scan: read every word through vm_read_overwrite so a crash near the top of a big stack
+// (sp = top - 16 after dm_bigstack_enter) or a stack guard page does not fault again inside on_crash,
+// truncating the dump, skipping dm_vm_census / g_dump_hook, and replacing the exit signal with SIGBUS (138).
+void crash_dump_stack(FILE *f, uint64_t fp, uint64_t sp) {
+    // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
+    fprintf(f, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)fp);
+    for (int i = -32; i < 0 && sp && !(sp & 7); i++) {
+        uint64_t v = 0;
+        if (crash_read_u64(sp, (int64_t)i * 8, &v)) fprintf(f, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)v);
+        else fprintf(f, "%s?", (i + 32) % 4 ? " " : "\n[dm]   ");
+    }
+    fputc('\n', f);
+    // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
+    int n = 0, seen_above = 0;
+    fprintf(f, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
+    for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
+        uint64_t v = 0;
+        if (!crash_read_u64(sp, (int64_t)i * 8, &v)) {
+            if (i >= 0 && seen_above) break;
+            continue;
+        }
+        if (i >= 0) seen_above = 1;
+        if (v < 0x100000000ull || (v & 3)) continue;
+        Dl_info di;
+        int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
+        if (mod >= 0) { fprintf(f, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
+        else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(f, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
+    }
+    fputc('\n', f);
+}
 static void on_crash(int sig, siginfo_t *si, void *uc_) {
     ucontext_t *uc = uc_;
     if (sig == SIGTRAP && g_trap_hook && g_trap_hook(uc)) return;
@@ -181,6 +284,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         for (int i = 0; i < g_nfault_hook; i++) if (g_fault_hook[i](si->si_addr, is_write, uc)) return;
     }
     crash_gate(sig);
+    dm_session_events_end_crash_sig(sig);
     // The stderr lock may be held by another thread (stuck or suspended): the fprintf below would hang with it, the time limit's SIGALRM could not end the run, and the log would get nothing.
     // If it still cannot be taken after 1 s, write a single line with write() (pc / lr as module offsets) and exit. When this thread itself holds the lock, ftrylockfile still succeeds (file locks are recursive), unaffected
     for (int i = 0; ftrylockfile(stderr); i++) {
@@ -235,21 +339,7 @@ static void on_crash(int sig, siginfo_t *si, void *uc_) {
         }
     }
     dm_backtrace(uc->uc_mcontext->__ss.__fp);
-    // Stack scan: when the frame chain is broken (a return address was overwritten, pc = lr lands on garbage) the backtrace prints nothing; scan 512 words up from sp and list everything that resolves to a module / host symbol (nearest callers first)
-    {   uint64_t sp = uc->uc_mcontext->__ss.__sp;   // The frame just popped (when a return address was overwritten, the bad value and the leftovers of whatever overwrote it sit below sp)
-        fprintf(stderr, "[dm] fp=%#llx  0x100 bytes below sp:", (unsigned long long)uc->uc_mcontext->__ss.__fp);
-        for (int i = -32; i < 0 && sp && !(sp & 7); i++) fprintf(stderr, "%s%llx", (i + 32) % 4 ? " " : "\n[dm]   ", (unsigned long long)((uint64_t *)sp)[i]);
-        fputc('\n', stderr); }
-    {   uint64_t sp = uc->uc_mcontext->__ss.__sp; int n = 0;
-        fprintf(stderr, "[dm] stack scan sp=%#llx:", (unsigned long long)sp);
-        for (int i = -32; i < 512 && n < 24 && sp && !(sp & 7); i++) {
-            uint64_t v = ((uint64_t *)sp)[i]; Dl_info di;
-            if (v < 0x100000000ull || (v & 3)) continue;
-            int mod = -1; for (int k = 0; k < g_nmod; k++) { uint64_t b = (uint64_t)(uintptr_t)g_mod[k].base; if (v >= b && v < b + g_mod[k].size) mod = k; }
-            if (mod >= 0) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, g_mod[mod].name, (unsigned long long)(v - (uint64_t)(uintptr_t)g_mod[mod].base)); n++; }
-            else if (dladdr((void *)v, &di) && di.dli_sname && di.dli_fname && strstr(di.dli_fname, "dmhost")) { fprintf(stderr, " [%+d]%s+%#llx", i * 8, di.dli_sname, (unsigned long long)(v - (uint64_t)di.dli_saddr)); n++; }
-        }
-        fputc('\n', stderr); }
+    crash_dump_stack(stderr, uc->uc_mcontext->__ss.__fp, uc->uc_mcontext->__ss.__sp);
     // How full the address space is: an allocation that found no room (a thread's stack, a realloc, a Metal heap) aborts with the footprint far below the memory limit (issue #2444)
     dm_vm_census(stderr);
     if (g_dump_hook) g_dump_hook();
@@ -271,15 +361,16 @@ void crash_install(void) {
     crash_thread_init();
     struct sigaction sa = {.sa_sigaction = on_crash, .sa_flags = SA_SIGINFO | SA_ONSTACK};
     sigaction(SIGALRM, &sa, 0);
-    // Both watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
-    // Found by reading the code: iOS main.m did setenv DM_WATCH=30 by default → the player's launch was killed by SIGALRM at 30 s; the no-progress watchdog defaulted to 15 s → the pause menu (ticks stopped) was killed at 15 s
+    // Killing watchdogs are turned on only when a test explicitly sets DM_WATCH / DM_WATCH_STALL: the product (the player launches from the desktop, no environment variables) turns on neither.
+    // Found by reading the code: iOS main.m did setenv DM_WATCH=30 by default → the player's launch was killed by SIGALRM at 30 s; the no-progress watchdog defaulted to 15 s → the pause menu (ticks stopped) was killed at 15 s.
+    // DM_STALL_LOG (default 10 s, 0 off) is non-killing, armed lazily on the first presented frame, and held off whenever unfocused, behind a library applet, or host-paused (issue #2886).
+    atomic_store_explicit(&g_stall_log_ns, stall_log_parse(getenv("DM_STALL_LOG")), memory_order_relaxed);
     const char *watch = getenv("DM_WATCH"), *stall = getenv("DM_WATCH_STALL");
     if (watch) alarm(atoi(watch));
     if (watch || stall) {
         g_watch_stall = stall && atoi(stall) > 0 ? (unsigned)atoi(stall) : 15;
         atomic_store(&g_watch_last_ns, watch_now_ns());
-        pthread_t th; if (pthread_create(&th, NULL, watchdog_main, NULL)) die("watchdog thread");
-        pthread_detach(th);
+        watchdog_start();
     }
     sigaction(SIGSEGV, &sa, 0); sigaction(SIGBUS, &sa, 0); sigaction(SIGILL, &sa, 0); sigaction(SIGTRAP, &sa, 0);
     // abort() too (an assertion or an uncaught exception in the host or a framework): Big Brain Academy: Brain vs. Brain died once with SIGABRT 11 minutes into a run with nothing

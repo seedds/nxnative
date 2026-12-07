@@ -1,0 +1,661 @@
+import AppKit
+import Foundation
+import NxNativeCore
+import Observation
+
+public struct BuildStageRecord: Identifiable, Equatable {
+    public let id = UUID()
+    public let k: Int
+    public let name: String
+    public let ok: Bool
+    public let warn: Bool
+    public let summary: String
+    public let elapsedSeconds: Double
+}
+
+public struct BuildLogLine: Identifiable, Equatable {
+    public let id = UUID()
+    public let timestamp: Date
+    public let text: String
+    public let isError: Bool
+    public let isStderr: Bool
+}
+
+@MainActor
+@Observable
+public final class AppState {
+    // Active sheets / panels
+    public var selectedGameForSheet: GameBundle?
+    public var showingSettingsSheet = false
+    public var showEnvironmentPanel = false
+
+    // Configuration (persisted in UserDefaults)
+    public var repoRootPath: String {
+        didSet { defaults.set(repoRootPath, forKey: Keys.repoRoot); refreshFreshness() }
+    }
+    public var pythonPath: String {
+        didSet { defaults.set(pythonPath, forKey: Keys.pythonPath) }
+    }
+    public var defaultKeysPath: String {
+        didSet { defaults.set(defaultKeysPath, forKey: Keys.defaultKeys) }
+    }
+    public var libraryFolders: [String] {
+        didSet { defaults.set(libraryFolders, forKey: Keys.libraryFolders) }
+    }
+    public var pinnedAppPaths: [String] {
+        didSet { defaults.set(pinnedAppPaths, forKey: Keys.pinnedApps) }
+    }
+    public var globalCloudSavesFolder: String {
+        didSet { defaults.set(globalCloudSavesFolder, forKey: Keys.globalCloudFolder) }
+    }
+    /// Where finished apps go when a build leaves Output empty (`-o <folder>/`).
+    public var appsFolder: String {
+        didSet { defaults.set(appsFolder, forKey: Keys.appsFolder) }
+    }
+    /// Where build folders go when a build leaves Work Dir empty (`--build-root`).
+    public var buildsFolder: String {
+        didSet { defaults.set(buildsFolder, forKey: Keys.buildsFolder) }
+    }
+
+    // Library & Running Sessions
+    public var games: [GameBundle] = []
+    public var runningGameIDs: Set<String> = []
+    public var lastSessionResults: [String: GameSessionResult] = [:]
+    public var launchErrorMessage: String?
+
+    // Builder State
+    public var buildConfig = BuildJobConfig()
+    /// The builds waiting behind the running one, the running one, and those finished this session (newest first).
+    public private(set) var buildQueue = BuildQueue()
+    public private(set) var currentBuild: QueuedBuild?
+    public private(set) var finishedBuilds: [FinishedBuild] = []
+    /// True while a finished build's post-build folder delete is running before the next queued build starts.
+    public private(set) var isCleaningAfterBuild = false
+    private let buildHistory = BuildHistory()
+    public var isBuilding = false
+    public var buildStageIndex = 0
+    public var buildStageTotal = 0
+    public var buildStageName = ""
+    public var buildStepName = ""
+    public var buildFraction: Double?
+    public var buildDone: Double = 0
+    public var buildTotal: Double = 0
+    public var buildUnit = ""
+    public var buildNote = ""
+    public var buildETASeconds: Double?
+    public var buildElapsedSeconds: Double = 0
+    public var buildDetectedGame: BuildEvent.GameInfo?
+    public var buildDetectedIcon: NSImage?
+    public var buildStages: [BuildStageRecord] = []
+    public var buildLogs: [BuildLogLine] = []
+    public var buildExitStatus: BuildExitStatus?
+
+    // Environment Check & Repair
+    public var healthChecks: [ToolCheckItem] = []
+    public var isCheckingHealth = false
+    public var isRepairing = false
+    public var repairLogs: [String] = []
+    public var repairSummary: String?
+    public var repairSucceeded: Bool?
+
+    private let defaults = UserDefaults.standard
+    private let gameLauncher = GameLauncher()
+    private let buildRunner = BuildRunner()
+    private let repairRunner = EnvironmentRepairRunner()
+
+    private enum Keys {
+        static let repoRoot = "gui.repoRoot"
+        static let pythonPath = "gui.pythonPath"
+        static let defaultKeys = "gui.defaultKeys"
+        static let libraryFolders = "gui.libraryFolders"
+        static let pinnedApps = "gui.pinnedApps"
+        static let globalCloudFolder = "gui.globalCloudFolder"
+        static let appsFolder = "gui.appsFolder"
+        static let buildsFolder = "gui.buildsFolder"
+    }
+
+    public init() {
+        let savedRepo = UserDefaults.standard.string(forKey: Keys.repoRoot)
+        let detectedRepo = RepoLocator.autoDetectRepoRoot(savedPath: savedRepo)
+        self.repoRootPath = detectedRepo?.path ?? savedRepo ?? ""
+
+        let savedPy = UserDefaults.standard.string(forKey: Keys.pythonPath)
+        self.pythonPath = RepoLocator.autoDetectPython(savedPath: savedPy, repoRoot: detectedRepo)
+
+        let savedKeys = UserDefaults.standard.string(forKey: Keys.defaultKeys) ?? ""
+        let resolvedKeys = RepoLocator.autoDetectProdKeys(savedPath: savedKeys.isEmpty ? nil : savedKeys) ?? savedKeys
+        self.defaultKeysPath = resolvedKeys
+
+        let defaultFolders = [
+            FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Applications").path,
+            "/Applications"
+        ]
+        self.libraryFolders = UserDefaults.standard.stringArray(forKey: Keys.libraryFolders) ?? defaultFolders
+        self.pinnedAppPaths = UserDefaults.standard.stringArray(forKey: Keys.pinnedApps) ?? []
+        self.globalCloudSavesFolder = UserDefaults.standard.string(forKey: Keys.globalCloudFolder) ?? ""
+        self.appsFolder = UserDefaults.standard.string(forKey: Keys.appsFolder) ?? ""
+        self.buildsFolder = UserDefaults.standard.string(forKey: Keys.buildsFolder) ?? ""
+
+        self.buildConfig.keysPath = resolvedKeys
+        if savedKeys.isEmpty && !resolvedKeys.isEmpty {
+            UserDefaults.standard.set(resolvedKeys, forKey: Keys.defaultKeys)
+        }
+        refreshLibrary()
+        runHealthCheck()
+    }
+
+    public var repoRootURL: URL? {
+        guard !repoRootPath.isEmpty else { return nil }
+        let url = URL(fileURLWithPath: repoRootPath)
+        return RepoLocator.isValidRepoRoot(url) ? url : nil
+    }
+
+    public var environmentIssueCount: Int {
+        healthChecks.filter { !$0.isOK }.count
+    }
+
+    public var automatedRepairActions: [RepairAction] {
+        healthChecks.compactMap { item in
+            guard !item.isOK, let action = item.repairAction, action.isAutomated else { return nil }
+            return action
+        }
+    }
+
+    // MARK: - Library Management
+
+    public func refreshLibrary() {
+        let extraApps = appsFolder.trimmingCharacters(in: .whitespacesAndNewlines)
+        let urls = (libraryFolders + (extraApps.isEmpty ? [] : [extraApps]) + pinnedAppPaths)
+            .filter { !$0.isEmpty }
+            .map { URL(fileURLWithPath: $0) }
+        games = GameBundle.discover(in: urls)
+        refreshFreshness()
+        refreshCleanableBuildFolders()
+    }
+
+    /// Each app compared with the checkout (by `game.id`), worked out off the main thread: git is run per app.
+    public var freshness: [String: AppFreshness] = [:]
+    private var freshnessTask: Task<Void, Never>?
+
+    /// Cached cleanable `<title ID>_build` folder per uppercase title ID, refreshed off the main thread.
+    public var cleanableBuildFolders: [String: URL] = [:]
+    private var cleanableFoldersTask: Task<Void, Never>?
+
+    public func refreshFreshness() {
+        freshnessTask?.cancel()
+        guard let repo = repoRootURL else { freshness = [:]; return }
+        let stamps = games.map { ($0.id, $0.chain, $0.commit) }
+        freshnessTask = Task.detached(priority: .utility) { [weak self] in
+            let git = CheckoutState.systemGit(repoRoot: repo)
+            let checkout = CheckoutState.read(repoRoot: repo, git: git)
+            var result: [String: AppFreshness] = [:]
+            var cache: [String: AppFreshness] = [:]
+            for (id, chain, commit) in stamps {
+                if Task.isCancelled { return }
+                let key = "\(chain ?? "")\0\(commit ?? "")"
+                let value = cache[key] ?? checkout.freshness(appChain: chain, appCommit: commit, git: git)
+                cache[key] = value
+                result[id] = value
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self?.freshness = result
+            }
+        }
+    }
+
+    public func refreshCleanableBuildFolders() {
+        cleanableFoldersTask?.cancel()
+        let titleIDs = Array(Set(games.map { $0.titleID.uppercased() }))
+        let history = buildHistory
+        cleanableFoldersTask = Task.detached(priority: .utility) { [weak self] in
+            var found: [String: URL] = [:]
+            for tid in titleIDs {
+                if Task.isCancelled { return }
+                if let url = history.cleanableBuildFolder(titleID: tid) {
+                    found[tid] = url
+                }
+            }
+            guard !Task.isCancelled else { return }
+            await MainActor.run {
+                guard !Task.isCancelled else { return }
+                self?.cleanableBuildFolders = found
+            }
+        }
+    }
+
+    @discardableResult
+    public func addAppBundle(at url: URL) -> Bool {
+        guard let bundle = GameBundle.inspect(appURL: url) else { return false }
+        if !pinnedAppPaths.contains(bundle.id) {
+            pinnedAppPaths.append(bundle.id)
+        }
+        refreshLibrary()
+        return true
+    }
+
+    public func addLibraryFolder(_ url: URL) {
+        let path = url.standardizedFileURL.path
+        if !libraryFolders.contains(path) {
+            libraryFolders.append(path)
+            refreshLibrary()
+        }
+    }
+
+    public func removeLibraryFolder(_ path: String) {
+        libraryFolders.removeAll { $0 == path }
+        refreshLibrary()
+    }
+
+    public func removePinnedApp(_ game: GameBundle) {
+        pinnedAppPaths.removeAll { $0 == game.id }
+        refreshLibrary()
+    }
+
+    // MARK: - Launching Games
+
+    public func launchGame(_ game: GameBundle, showNativeLauncher: Bool = false) {
+        guard !runningGameIDs.contains(game.id) else { return }
+        launchErrorMessage = nil
+        let options = LaunchOptions(skipNativeLauncher: !showNativeLauncher)
+        do {
+            try gameLauncher.launch(game: game, options: options) { [weak self] result in
+                Task { @MainActor in
+                    self?.runningGameIDs.remove(result.gameID)
+                    self?.lastSessionResults[result.gameID] = result
+                }
+            }
+            runningGameIDs.insert(game.id)
+        } catch {
+            launchErrorMessage = error.localizedDescription
+        }
+    }
+
+    public func stopGame(_ game: GameBundle) {
+        gameLauncher.stop(gameID: game.id)
+    }
+
+    // MARK: - Building Games
+
+    /// True while a build is running or cleaning up its build folder before the next queued build starts.
+    public var isBuildBusy: Bool {
+        isBuilding || currentBuild != nil || isCleaningAfterBuild
+    }
+
+    /// The builder's Build, and its Add to Queue while a build runs: the builder's settings as they are now, so editing
+    /// the form afterwards does not change a build already waiting.
+    public func startBuild() {
+        enqueue(.fromBuilder(buildConfig))
+    }
+
+    /// Starts `job` when nothing is building, else queues it behind the others. False when the same work is already
+    /// running or waiting (the same app rebuilt, the same input built to the same place).
+    @discardableResult
+    public func enqueue(_ job: QueuedBuild) -> Bool {
+        if isBuildBusy {
+            return buildQueue.enqueue(job, running: currentBuild)
+        }
+        start(job)
+        return true
+    }
+
+    public func removeQueued(_ id: UUID) { buildQueue.remove(id: id) }
+    public func clearQueue() { buildQueue.clear() }
+    public func clearFinishedBuilds() { finishedBuilds.removeAll() }
+
+    /// Whether `game` is the app currently rebuilding.
+    public func isRebuilding(_ game: GameBundle) -> Bool {
+        currentBuild?.appPath == game.appURL.path
+    }
+
+    /// Whether a Rebuild of `game` is waiting in the queue.
+    public func isRebuildQueued(_ game: GameBundle) -> Bool {
+        buildQueue.hasRebuild(of: game.appURL.path)
+    }
+
+    /// Whether the builder form's current settings match a build already running or waiting.
+    public var isBuilderConfigQueued: Bool {
+        guard isBuildBusy else { return false }
+        return buildQueue.containsSameWork(as: .fromBuilder(buildConfig), running: currentBuild)
+    }
+
+    private func startNextBuild() {
+        guard !isBuildBusy, let next = buildQueue.popNext() else { return }
+        start(next)
+    }
+
+    /// Records how `job` ended without running it, and goes on with the queue.
+    private func skip(_ job: QueuedBuild, _ reason: String) {
+        finishedBuilds.insert(FinishedBuild(title: job.title, succeeded: false, summary: reason), at: 0)
+        currentBuild = nil
+        startNextBuild()
+    }
+
+    private func start(_ job: QueuedBuild) {
+        guard !isBuildBusy else { return }
+        currentBuild = job
+        guard let repoURL = repoRootURL else {
+            buildExitStatus = .failed(code: 1, lastError: "Select a valid nxnative repository folder in Settings first.")
+            skip(job, "Select a valid nxnative repository folder in Settings first.")
+            return
+        }
+        // a Rebuild replaces its app: never while that game runs
+        if let appPath = job.appPath, games.contains(where: { $0.appURL.path == appPath && runningGameIDs.contains($0.id) }) {
+            skip(job, "Skipped: the game was running.")
+            return
+        }
+
+        let config = job.config
+        let errors = config.validationErrors(repoRoot: repoURL, pythonExecutable: pythonPath)
+        if !errors.isEmpty {
+            buildExitStatus = .invalidArguments(code: 2)
+            buildLogs = errors.map { BuildLogLine(timestamp: Date(), text: $0, isError: true, isStderr: true) }
+            skip(job, errors.joined(separator: " "))
+            return
+        }
+
+        if !config.keysPath.isEmpty && defaultKeysPath.isEmpty {
+            defaultKeysPath = config.keysPath
+        }
+
+        isBuilding = true
+        buildStageIndex = 0
+        buildStageTotal = 0
+        buildStageName = "Starting build…"
+        buildStepName = ""
+        buildFraction = nil
+        buildDone = 0
+        buildTotal = 0
+        buildUnit = ""
+        buildNote = ""
+        buildETASeconds = nil
+        buildElapsedSeconds = 0
+        buildDetectedGame = nil
+        buildDetectedIcon = nil
+        buildStages = []
+        buildLogs = []
+        buildExitStatus = nil
+
+        let jobID = job.id
+        let callbacks = BuildRunner.Callbacks(
+            onEvent: { [weak self] event in
+                Task { @MainActor in
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.handleBuildEvent(event)
+                }
+            },
+            onStderrLine: { [weak self] line in
+                Task { @MainActor in
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.appendBuildLog(line, isError: line.contains("[RED]") || line.lowercased().contains("error"), isStderr: true)
+                }
+            },
+            onRawStdoutLine: { [weak self] line in
+                Task { @MainActor in
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.appendBuildLog(line, isError: line.hasPrefix("[RED] "), isStderr: false)
+                }
+            },
+            onComplete: { [weak self] status in
+                Task { @MainActor in
+                    guard let self, self.currentBuild?.id == jobID else { return }
+                    self.handleBuildCompletion(status)
+                }
+            }
+        )
+
+        do {
+            try buildRunner.start(
+                pythonExecutable: pythonPath,
+                repoRoot: repoURL,
+                config: config.applyingDefaultFolders(appsFolder: appsFolder, buildsFolder: buildsFolder),
+                callbacks: callbacks
+            )
+        } catch {
+            isBuilding = false
+            buildExitStatus = .failed(code: 1, lastError: error.localizedDescription)
+            appendBuildLog(error.localizedDescription, isError: true, isStderr: true)
+            skip(job, error.localizedDescription)
+        }
+    }
+
+    /// Rebuilds `game` with the settings it was last built with from the GUI, over the app in place: now, or after the builds
+    /// already queued. False when there are none (the game was built from Terminal, or before this GUI saved them): it then
+    /// has to be built once from the builder.
+    @discardableResult
+    public func rebuild(_ game: GameBundle) -> Bool {
+        guard !runningGameIDs.contains(game.id),
+              let saved = buildHistory.load(titleID: game.titleID),
+              let config = buildHistory.rebuildConfig(titleID: game.titleID, appURL: game.appURL) else { return false }
+        enqueue(QueuedBuild(title: game.name, config: config, remember: saved, appPath: game.appURL.path))
+        return true
+    }
+
+    public func savedBuild(for game: GameBundle) -> BuildJobConfig? {
+        buildHistory.load(titleID: game.titleID)
+    }
+
+    /// The game's build folder, when the GUI built it and it is there to delete.
+    public func cleanableBuildFolder(for game: GameBundle) -> URL? {
+        cleanableBuildFolders[game.titleID.uppercased()]
+    }
+
+    /// What the last Clean Build Folder did, for an alert.
+    public var cleanMessage: String?
+
+    /// Deletes the game's build folder off the main thread (not during a build: the folder may be in use), then runs `then`.
+    public func cleanBuildFolder(titleID: String, name: String, then: (@MainActor @Sendable () -> Void)? = nil) {
+        guard !isBuilding, let folder = buildHistory.cleanableBuildFolder(titleID: titleID) else { then?(); return }
+        let tid = titleID.uppercased()
+        Task.detached(priority: .utility) { [weak self] in
+            let message: String
+            let deleted: Bool
+            do {
+                try BuildFolderCleaner.delete(folder)
+                message = "\(name): build folder cleared."
+                deleted = true
+            } catch {
+                message = "Could not delete \(folder.path): \(error.localizedDescription)"
+                deleted = false
+            }
+            await MainActor.run {
+                if deleted { self?.cleanableBuildFolders.removeValue(forKey: tid) }
+                self?.refreshCleanableBuildFolders()
+                self?.cleanMessage = message
+                then?()
+            }
+        }
+    }
+
+    /// Stops the running build; the queue goes on with the next.
+    public func cancelBuild() {
+        guard isBuilding else { return }
+        appendBuildLog("Cancelling build (sending SIGTERM)…", isError: false, isStderr: false)
+        buildRunner.cancel()
+    }
+
+    private func handleBuildEvent(_ event: BuildEvent) {
+        switch event {
+        case .stage(let info):
+            buildStageIndex = info.k
+            buildStageTotal = info.n
+            buildStageName = info.name
+            buildStepName = info.step
+            buildFraction = nil
+            buildDone = 0
+            buildTotal = 0
+            buildNote = ""
+            buildETASeconds = nil
+        case .step(let info):
+            buildStageIndex = info.k
+            buildStageName = info.name
+            buildStepName = info.step
+            buildFraction = nil
+            buildDone = 0
+            buildTotal = 0
+            buildNote = ""
+            buildETASeconds = nil
+        case .progress(let info):
+            buildStageIndex = info.k
+            buildStageName = info.name
+            buildStepName = info.step
+            buildDone = info.done
+            buildTotal = info.total
+            buildUnit = info.unit
+            buildNote = info.note
+            buildFraction = info.fraction
+            buildETASeconds = info.etaSeconds
+            buildElapsedSeconds = info.elapsedSeconds
+        case .stageEnd(let info):
+            buildStages.append(BuildStageRecord(
+                k: info.k,
+                name: info.name,
+                ok: info.ok,
+                warn: info.warn,
+                summary: info.summary,
+                elapsedSeconds: info.elapsedSeconds
+            ))
+        case .shadersStale(let info):
+            let msg = "Rebuilding \(info.count) shader libraries (\(info.reason): \(info.oldValue) → \(info.newValue))"
+            appendBuildLog(msg, isError: false, isStderr: false)
+        case .game(let info):
+            buildDetectedGame = info
+            if let iconPath = info.iconPath, let image = NSImage(contentsOfFile: iconPath) {
+                buildDetectedIcon = image
+            }
+        case .say(let info):
+            appendBuildLog(info.message, isError: info.isError, isStderr: false)
+        case .unknown:
+            break
+        }
+    }
+
+    private func handleBuildCompletion(_ status: BuildExitStatus) {
+        isBuilding = false
+        buildExitStatus = status
+        let finished = currentBuild
+        let detected = buildDetectedGame
+        if let finished {
+            finishedBuilds.insert(FinishedBuild(title: detected?.name ?? finished.title, succeeded: status.isSuccess,
+                                                summary: status.summary), at: 0)
+        }
+        currentBuild = nil
+
+        var cleanAfter: (tid: String, name: String)?
+        if status.isSuccess {
+            buildFraction = 1.0
+            if let tid = detected?.titleID, let finished {
+                let remember = finished.remember ?? finished.config
+                buildHistory.save(remember, titleID: tid)
+                if let folder = detected?.buildPath {
+                    buildHistory.saveBuildFolder(folder, titleID: tid)
+                } else {
+                    buildHistory.clearBuildFolder(titleID: tid)
+                }
+                if remember.cleanAfterBuild {
+                    cleanAfter = (tid, detected?.name ?? tid)
+                }
+            }
+            if let outPath = detected?.outPath {
+                let outURL = URL(fileURLWithPath: outPath)
+                if outURL.pathExtension.lowercased() == "app" {
+                    _ = addAppBundle(at: outURL)
+                }
+            }
+            refreshCleanableBuildFolders()
+        }
+
+        if let clean = cleanAfter {
+            // the next build waits: it may use the same folder
+            isCleaningAfterBuild = true
+            cleanBuildFolder(titleID: clean.tid, name: clean.name) { [weak self] in
+                self?.isCleaningAfterBuild = false
+                self?.startNextBuild()
+            }
+        } else {
+            startNextBuild()
+        }
+    }
+
+    private func appendBuildLog(_ text: String, isError: Bool, isStderr: Bool) {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        buildLogs.append(BuildLogLine(timestamp: Date(), text: trimmed, isError: isError, isStderr: isStderr))
+        if buildLogs.count > 2000 {
+            buildLogs.removeFirst(buildLogs.count - 2000)
+        }
+    }
+
+    // MARK: - Environment Check & Repair
+
+    public func runHealthCheck() {
+        guard !isCheckingHealth else { return }
+        isCheckingHealth = true
+        let repo = repoRootURL
+        let py = pythonPath
+        Task.detached(priority: .userInitiated) {
+            let results = RepoLocator.runHealthCheck(repoRoot: repo, pythonExecutable: py)
+            await MainActor.run {
+                self.healthChecks = results
+                self.isCheckingHealth = false
+                if results.contains(where: { !$0.isOK }) {
+                    self.showEnvironmentPanel = true
+                }
+            }
+        }
+    }
+
+    public func performRepair(_ actions: [RepairAction]) {
+        guard !isRepairing else { return }
+        let automated = actions.filter(\.isAutomated)
+        if automated.isEmpty {
+            if case .openURL(let url, _)? = actions.first {
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+
+        isRepairing = true
+        showEnvironmentPanel = true
+        repairLogs = []
+        repairSummary = nil
+        repairSucceeded = nil
+
+        repairRunner.run(
+            actions: automated,
+            onLine: { [weak self] line in
+                Task { @MainActor in
+                    self?.repairLogs.append(line)
+                    if (self?.repairLogs.count ?? 0) > 1000 {
+                        self?.repairLogs.removeFirst(100)
+                    }
+                }
+            },
+            onComplete: { [weak self] ok, summary in
+                Task { @MainActor in
+                    self?.isRepairing = false
+                    self?.repairSucceeded = ok
+                    self?.repairSummary = summary
+                    self?.runHealthCheck()
+                }
+            }
+        )
+    }
+
+    public func repairAll() {
+        performRepair(automatedRepairActions)
+    }
+
+    public func cancelRepair() {
+        guard isRepairing else { return }
+        repairLogs.append("Cancelling repair…")
+        repairRunner.cancel()
+    }
+
+    public func applyGlobalCloudSavesToAllGames() {
+        for game in games {
+            game.preferences.cloudSavesFolder = globalCloudSavesFolder
+        }
+    }
+}

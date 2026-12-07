@@ -60,7 +60,7 @@ static void indirect_pixels(id<MTLTexture> t, uint32_t seed) {
     MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxBufferBindCount=2;
     id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
     [at setAddress:args.gpuAddress atIndex:0]; [at setAddress:out.gpuAddress atIndex:1];
-    id<MTL4ComputeCommandEncoder> e=enc_c_begin(nil); [e setArgumentTable:at]; enc_c_pso(e,ps);
+    id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);
     enc_c_dispatch(e,MTLSizeMake((t.width+7)/8,(t.height+7)/8,1),MTLSizeMake(8,8,1)); enc_c_end(e);
     mtl_sub_commit(); mtl_drain();
     CHECK(!mtl_last_commit_error(),"indirect Metal 4 read completes with only the heap resident");
@@ -79,7 +79,7 @@ static void atomic_pixel(id<MTLTexture> t, uint32_t seed) {
     MTL4ArgumentTableDescriptor *ad=[MTL4ArgumentTableDescriptor new]; ad.maxTextureBindCount=1;
     id<MTL4ArgumentTable> at=rec_table([g_dev newArgumentTableWithDescriptor:ad error:&error]);
     [at setTexture:t.gpuResourceID atIndex:0];
-    id<MTL4ComputeCommandEncoder> e=enc_c_begin(nil); [e setArgumentTable:at]; enc_c_pso(e,ps);
+    id<MTL4ComputeCommandEncoder> e=enc_c_begin(); [e setArgumentTable:at]; enc_c_pso(e,ps);
     enc_c_dispatch(e,MTLSizeMake(1,1,1),MTLSizeMake(1,1,1)); enc_c_end(e);
     id<MTLBuffer> out=read_image(t); uint32_t *p=out.contents; int valid=p[0]==seed+5;
     for (NSUInteger i=1;i<out.length/4;i++) valid &= p[i]==(seed^(uint32_t)i);
@@ -213,8 +213,8 @@ static void cross_size_read(void) {
         mtl_reg_tex(101, &a[1], NULL); mtl_reg_tex(102, &a[0], NULL);
         int g0=0, l0=0, lr0=0, tr0=0, d0=0;
         os_unfair_lock_lock(&g_rmu);
-        uint64_t rid_s=pool_entry(0, MTLTextureType2D, 101, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
-        uint64_t rid_b=pool_entry(0, MTLTextureType2D, 102, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
+        uint64_t rid_s=pool_entry(0, MTLTextureType2D, MTLPixelFormatInvalid, 101, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
+        uint64_t rid_b=pool_entry(0, MTLTextureType2D, MTLPixelFormatInvalid, 102, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
         os_unfair_lock_unlock(&g_rmu);
         CHECK(rid_s!=0 && rid_b==0,"bindless pool exposes the valid family size and masks other sizes as dummy");
         // 3. Cross-size render-pass Load (ASTRAL CHAIN #1935): load big with no full clear, write only a 16x16 scissor corner.
@@ -231,8 +231,8 @@ static void cross_size_read(void) {
         CHECK(fam_is_valid(big) && !fam_is_valid(small),"stored cross-size render pass transfers compressed family ownership to big");
         CHECK(atomic_load(&g_ser_gen)>sg_before,"size switch bumps serial generation for pool-tracked family members");
         os_unfair_lock_lock(&g_rmu);
-        uint64_t rid_s2=pool_entry(0, MTLTextureType2D, 101, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
-        uint64_t rid_b2=pool_entry(0, MTLTextureType2D, 102, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
+        uint64_t rid_s2=pool_entry(0, MTLTextureType2D, MTLPixelFormatInvalid, 101, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
+        uint64_t rid_b2=pool_entry(0, MTLTextureType2D, MTLPixelFormatInvalid, 102, UINT64_MAX, &g0, &l0, &lr0, &tr0, &d0, NULL);
         os_unfair_lock_unlock(&g_rmu);
         CHECK(rid_s2==0 && rid_b2!=0,"bindless pool updates to expose big and mask small after size switch");
         NSUInteger row=big.width*8;
@@ -276,6 +276,258 @@ static void cross_size_read(void) {
     for (int i=0;i<2;i++) mtl_tex_release(&a[i]);
     mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
 }
+// A pool ID re-registered repeatedly with a new texture over one family's storage (each re-initialization gets a new serial), and a transient burst of live IDs later unregistered:
+// fam_track_pool_serial drops unregistered serials on each new-serial miss so the list keeps only live pool serials and fam_set_valid does not flood own_note past SER_LOG.
+static void pool_serials(void) {
+    if (fam_nocomp()) return;
+    void *mem=NULL; posix_memalign(&mem,16384,32<<20); memset(mem,0,32<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ROUNDS=1000, ID=201, BURST=16, BURST_ID=210 };
+    tex_t t[2], big; int cur=0; uint64_t wh=0, live=0;
+    big=image(&pool,995999,1600,900); big.d.format=NVN_FORMAT_RGBA16F; big.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&big.d,&big.L); mtl_tex_init(&big);   // the target's other size, live throughout
+    NvImageHeap *o=nil;
+    for (int i=0;i<ROUNDS;i++) { @autoreleasepool {
+        tex_t *n=&t[cur]; *n=image(&pool,996000+i,1440,810); n->d.format=NVN_FORMAT_RGBA16F; n->d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&n->d,&n->L); mtl_tex_init(n);
+        if (!i) { o=fam_owner(tex_mtl(&big),NULL); CHECK(o && o->compressed,"the target's two sizes form a compressed family"); }
+        NvImageHeap *no=fam_owner(tex_mtl(n),&wh);
+        CHECK(no && no==o,"each texture over the storage joins that family");
+        mtl_reg_tex(ID,n,NULL); live=n->serial;
+        int g=0,l=0,lr=0,tr=0,d=0;
+        os_unfair_lock_lock(&g_rmu); (void)pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL); os_unfair_lock_unlock(&g_rmu);
+        if (i) mtl_tex_release(&t[!cur]);   // the texture it replaced ends
+        cur=!cur;
+    } }
+    if (o) {
+        os_unfair_lock_lock(&o->pool_lk); uint32_t n=o->npool_sers; int has=n==1 && o->pool_sers[0].serial==live; os_unfair_lock_unlock(&o->pool_lk);
+        printf("family pool serials after %d registrations of one ID: %u\n",ROUNDS,n);
+        CHECK(n==1,"the family keeps only the live registered serial, not obsolete serials from re-registrations");
+        CHECK(has,"it keeps the serial the ID holds now");
+        uint64_t sg=atomic_load(&g_ser_gen);
+        fam_set_valid(o,wh); fam_set_valid(o,0);   // a size switch to the ID's size and away: each notes only the live serial
+        uint64_t notes=atomic_load(&g_ser_gen)-sg;
+        CHECK(notes==2,"a size round trip notes only the live serial (2 notes), not obsolete serials");
+        // Grow capacity via a burst of live IDs, unregister them all, then insert one new serial: all burst serials must drop immediately without waiting to refill capacity.
+        tex_t burst[BURST];
+        for (int i=0;i<BURST;i++) {
+            burst[i]=image(&pool,998000+i,1440,810); burst[i].d.format=NVN_FORMAT_RGBA16F; burst[i].d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&burst[i].d,&burst[i].L); mtl_tex_init(&burst[i]);
+            CHECK(fam_owner(tex_mtl(&burst[i]),NULL)==o,"burst texture joins the compressed family");
+            mtl_reg_tex(BURST_ID+i,&burst[i],NULL);
+            int g=0,l=0,lr=0,tr=0,d=0;
+            os_unfair_lock_lock(&g_rmu); (void)pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,BURST_ID+i,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL); os_unfair_lock_unlock(&g_rmu);
+        }
+        os_unfair_lock_lock(&o->pool_lk); uint32_t nb=o->npool_sers, capb=o->cappool_sers; os_unfair_lock_unlock(&o->pool_lk);
+        CHECK(nb==1+BURST && capb>=1+BURST,"live burst serials grow the family list while registered");
+        for (int i=0;i<BURST;i++) { mtl_reg_tex(BURST_ID+i,NULL,NULL); mtl_tex_release(&burst[i]); }
+        // Even before another fam_track_pool_serial miss, fam_set_valid must prune the unregistered burst serials and emit notes only for the live serial.
+        sg=atomic_load(&g_ser_gen);
+        fam_set_valid(o,wh); fam_set_valid(o,0);
+        uint64_t notes_b=atomic_load(&g_ser_gen)-sg;
+        os_unfair_lock_lock(&o->pool_lk); uint32_t nb2=o->npool_sers; int hasb2=nb2==1 && o->pool_sers[0].serial==live; os_unfair_lock_unlock(&o->pool_lk);
+        CHECK(nb2==1 && hasb2 && notes_b==2,"size round trip immediately after unregistering a burst prunes dead serials and emits only 2 notes");
+        // Re-create a burst, unregister it, then insert one new serial: fam_track_pool_serial must also drop all unregistered burst serials immediately.
+        for (int i=0;i<BURST;i++) {
+            burst[i]=image(&pool,998500+i,1440,810); burst[i].d.format=NVN_FORMAT_RGBA16F; burst[i].d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&burst[i].d,&burst[i].L); mtl_tex_init(&burst[i]);
+            CHECK(fam_owner(tex_mtl(&burst[i]),NULL)==o,"second burst texture joins the compressed family");
+            mtl_reg_tex(BURST_ID+i,&burst[i],NULL);
+            int g=0,l=0,lr=0,tr=0,d=0;
+            os_unfair_lock_lock(&g_rmu); (void)pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,BURST_ID+i,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL); os_unfair_lock_unlock(&g_rmu);
+        }
+        for (int i=0;i<BURST;i++) { mtl_reg_tex(BURST_ID+i,NULL,NULL); mtl_tex_release(&burst[i]); }
+        tex_t *after=&t[cur]; *after=image(&pool,999000,1440,810); after->d.format=NVN_FORMAT_RGBA16F; after->d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&after->d,&after->L); mtl_tex_init(after);
+        CHECK(fam_owner(tex_mtl(after),NULL)==o,"post-burst texture joins the compressed family");
+        mtl_reg_tex(ID,after,NULL); live=after->serial;
+        int g=0,l=0,lr=0,tr=0,d=0;
+        os_unfair_lock_lock(&g_rmu); (void)pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL); os_unfair_lock_unlock(&g_rmu);
+        mtl_tex_release(&t[!cur]); cur=!cur;
+        os_unfair_lock_lock(&o->pool_lk); uint32_t n2=o->npool_sers; int has2=n2==1 && o->pool_sers[0].serial==live; os_unfair_lock_unlock(&o->pool_lk);
+        CHECK(n2==1 && has2,"a new serial after a transient burst prunes all unregistered burst serials immediately");
+        sg=atomic_load(&g_ser_gen);
+        fam_set_valid(o,wh); fam_set_valid(o,0);
+        uint64_t notes2=atomic_load(&g_ser_gen)-sg;
+        CHECK(notes2==2,"size round trip after post-burst prune emits only 2 notes");
+    }
+    mtl_reg_tex_gone(ID); mtl_tex_release(&t[!cur]); mtl_tex_release(&big);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+}
+// Reentrant family size transition during a pool lookup (issue #3404): a compressed resolution family has live and unregistered tracked pool serials,
+// an open render pass stores a new size of that family, and pool_entry (under g_rmu) resolves a format-view texture that triggers
+// tex_upgrade_pfv -> blit() -> rp_end() -> sd_finish() -> fam_set_valid(). Must not recursively lock g_rmu, must prune unregistered serials,
+// and must still invalidate live family serials via own_note.
+static void reentrant_pool_upgrade(void) {
+    if (fam_nocomp()) return;
+    void *mem=NULL; posix_memalign(&mem,16384,32<<20); memset(mem,0,32<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ID_SMALL=240, ID_BIG=241, ID_DEAD=242, ID_UPG=243 };
+    tex_t fam_s=image(&pool,999100,64,64), fam_b=image(&pool,999101,128,128), fam_d=image(&pool,999102,64,64);
+    fam_s.d.format=fam_b.d.format=fam_d.d.format=NVN_FORMAT_RGBA16F;
+    fam_s.d.flags=fam_b.d.flags=fam_d.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    nvn_tex_layout(&fam_s.d,&fam_s.L); nvn_tex_layout(&fam_b.d,&fam_b.L); nvn_tex_layout(&fam_d.d,&fam_d.L);
+    mtl_tex_init(&fam_s); mtl_tex_init(&fam_b); mtl_tex_init(&fam_d);
+    id<MTLTexture> ms=tex_mtl(&fam_s), mb=tex_mtl(&fam_b), md=tex_mtl(&fam_d);
+    NvImageHeap *o=fam_owner(ms,NULL);
+    CHECK(o && o->compressed && fam_owner(mb,NULL)==o && fam_owner(md,NULL)==o,"reentrant test family members share one compressed heap");
+    // Establish initial valid size = small, then track all three serials in o->pool_sers and unregister the dead one.
+    state_reset(); memset(&R,0,sizeof R); R.has_rt=1; R.rt.n=1; R.rt.color[0]=&fam_s;
+    struct { op_hdr h; p_clear_color clear; op_hdr end; } clr={0};
+    clr.h=(op_hdr){OP_CLEAR_COLOR,sizeof(op_hdr)+sizeof(p_clear_color)};
+    clr.clear=(p_clear_color){.index=0,.mask=15,.rgba={0.25f,0.5f,0.75f,1}}; clr.end=(op_hdr){OP_END,sizeof(op_hdr)};
+    mtl_exec((const uint8_t *)&clr); mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    CHECK(fam_is_valid(ms) && !fam_is_valid(mb),"reentrant test starts with small valid");
+    mtl_reg_tex(ID_SMALL,&fam_s,NULL); mtl_reg_tex(ID_BIG,&fam_b,NULL); mtl_reg_tex(ID_DEAD,&fam_d,NULL);
+    int g=0,l=0,lr=0,tr=0,d=0;
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t r_s0=pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_SMALL,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    uint64_t r_b0=pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_BIG,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    (void)pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_DEAD,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(r_s0!=0 && r_b0==0,"pool_entry tracks family serials before the reentrant transition");
+    mtl_reg_tex(ID_DEAD,NULL,NULL); mtl_tex_release(&fam_d);
+    // Separate texture created without PixelFormatView, registered with a cross-class format view so pool_entry triggers tex_upgrade_pfv -> blit() -> rp_end().
+    tex_t upg=image(&pool,999103,32,32); upg.off=8<<20; upg.mem=pool.mem+upg.off;
+    upg.d.format=NVN_FORMAT_RGBA8; upg.d.flags=NVN_TEXTURE_FLAGS_COMPRESSIBLE; nvn_tex_layout(&upg.d,&upg.L); mtl_tex_init(&upg);
+    id<MTLTexture> mu=tex_mtl(&upg);
+    CHECK(mu && !(mu.usage & MTLTextureUsagePixelFormatView),"upgrade target starts without PixelFormatView");
+    view_t uv={.set_format=1, .format=NVN_FORMAT_R32UI};
+    mtl_reg_tex(ID_UPG,&upg,&uv);
+    // Open a render pass that clears and will store fam_b (size switch small -> big on rp_end), leaving g_enc open.
+    state_reset(); memset(&R,0,sizeof R); R.has_rt=1; R.rt.n=1; R.rt.color[0]=&fam_b; R.clear_c[0]=1;
+    id<MTL4RenderCommandEncoder> en=rp_begin();
+    CHECK(en!=nil && g_enc==en,"render pass is open on the new family size before pool_entry");
+    CHECK(fam_is_valid(ms) && !fam_is_valid(mb),"family size has not transitioned while render pass is still open");
+    uint64_t upg_before=g_pfv_upgrades, sg_before=atomic_load(&g_ser_gen);
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t r_u=pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_UPG,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(r_u!=0 && g_pfv_upgrades==upg_before+1 && g_enc==nil,"pool_entry upgraded the view texture and ended the open render pass under g_rmu");
+    CHECK(fam_is_valid(mb) && !fam_is_valid(ms),"family size transitioned to big during the reentrant pool lookup");
+    os_unfair_lock_lock(&o->pool_lk);
+    uint32_t np=o->npool_sers;
+    int has_s=0, has_b=0;
+    for (uint32_t i=0;i<np;i++) { if (o->pool_sers[i].serial==fam_s.serial) has_s=1; if (o->pool_sers[i].serial==fam_b.serial) has_b=1; }
+    os_unfair_lock_unlock(&o->pool_lk);
+    CHECK(np==2 && has_s && has_b,"reentrant fam_set_valid pruned the unregistered serial and kept only the two live serials");
+    uint64_t s1=0, s2=0; int k1=own_note_at(sg_before+1,&s1), k2=own_note_at(sg_before+2,&s2);
+    CHECK(k1 && k2 && ((s1==fam_s.serial && s2==fam_b.serial) || (s1==fam_b.serial && s2==fam_s.serial)),
+          "reentrant fam_set_valid still emitted exact live-serial own_note invalidations");
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t r_s1=pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_SMALL,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    uint64_t r_b1=pool_entry(0,MTLTextureType2D,MTLPixelFormatInvalid,ID_BIG,UINT64_MAX,&g,&l,&lr,&tr,&d,NULL);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(r_s1==0 && r_b1!=0,"bindless pool reflects the transitioned size after the reentrant upgrade");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    mtl_reg_tex(ID_SMALL,NULL,NULL); mtl_reg_tex(ID_BIG,NULL,NULL); mtl_reg_tex(ID_UPG,NULL,NULL);
+    mtl_tex_release(&fam_s); mtl_tex_release(&fam_b); mtl_tex_release(&upg);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+}
+// Bindless writable image pool (NVN_RB_IMGP) over a compressed resolution family:
+// the GPU selects which sibling to write at runtime, so preparing the pool migrates the family
+// once to an uncompressed heap while preserving the valid sibling's pixels and exposes every sibling.
+static void bindless_image_pool_decompress(void) {
+    if (fam_nocomp()) return;
+    void *mem=NULL; posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ID_S=260, ID_B=261 };
+    tex_t ts=image(&pool,999200,64,64), tb=image(&pool,999201,128,128), tm=image(&pool,999202,96,96);
+    mtl_tex_init(&ts); mtl_tex_init(&tb); mtl_tex_init(&tm);
+    id<MTLTexture> ms=tex_mtl(&ts), mb=tex_mtl(&tb);
+    NvImageHeap *o0=fam_owner(ms,NULL);
+    CHECK(o0 && o0->compressed && fam_owner(mb,NULL)==o0,"bindless image family starts compressed");
+    uint32_t seed=0x2468ace0u; pixels(ms,seed);
+    mtl_reg_tex(ID_S,&ts,NULL); mtl_reg_tex(ID_B,&tb,NULL);
+    nvn_rbind rb={.kind=NVN_RB_IMGP, .dtt=(uint8_t)MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .rw=1};
+    // Before decompression, the inactive resolution sibling is hidden from the pool.
+    uint64_t r_s0=0, r_b0=0; int fl=0, dead=0;
+    os_unfair_lock_lock(&g_rmu);
+    int ok_s0=img_pool_elem(ID_S,&rb,&r_s0,NULL,&fl,&dead);
+    int ok_b0=img_pool_elem(ID_B,&rb,&r_b0,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(ok_s0 && r_s0!=0 && !ok_b0 && r_b0==0,"before bindless prepare, only the valid compressed sibling is exposed");
+    // Preparing the bindless image pool migrates the family once to uncompressed without clobbering ms.
+    image_prepare_one(ID_B,&rb,1);
+    id<MTLTexture> ms1=tex_mtl(&ts), mb1=tex_mtl(&tb);
+    NvImageHeap *o1=fam_owner(ms1,NULL);
+    CHECK(o1 && !o1->compressed && fam_owner(mb1,NULL)==o1,"bindless prepare migrates the family to uncompressed");
+    CHECK(!ms1.allowGPUOptimizedContents && !mb1.allowGPUOptimizedContents,"migrated family textures are uncompressed");
+    id<MTLBuffer> out=read_image(ms1); uint32_t *p=out.contents; int intact=1;
+    for (NSUInteger i=0;i<out.length/4;i++) intact &= p[i]==(seed^(uint32_t)i);
+    CHECK(intact,"decompressing the family preserves the valid sibling's pixels");
+    uint64_t r_s1=0, r_b1=0;
+    os_unfair_lock_lock(&g_rmu);
+    int ok_s1=img_pool_elem(ID_S,&rb,&r_s1,NULL,&fl,&dead);
+    int ok_b1=img_pool_elem(ID_B,&rb,&r_b1,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(ok_s1 && r_s1!=0 && ok_b1 && r_b1!=0,"after decompression, every resolution sibling is exposed in the bindless image pool");
+    // A sibling materialized later joins the uncompressed heap cleanly.
+    id<MTLTexture> mm1=tex_mtl(&tm);
+    CHECK(fam_owner(mm1,NULL)==o1 && !mm1.allowGPUOptimizedContents,"a later sibling joins the uncompressed family heap");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    mtl_reg_tex(ID_S,NULL,NULL); mtl_reg_tex(ID_B,NULL,NULL);
+    mtl_tex_release(&ts); mtl_tex_release(&tb); mtl_tex_release(&tm);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+}
+static int g_test_ounce;
+int dm_sdk_ounce(void) { return g_test_ounce; }
+// Switch 2 (Ounce): writable bindless image pools admit ordinary RegisterTexture targets without NVN_TEXTURE_FLAGS_IMAGE.
+// image_prepare_shader must decompress already-materialized compressed families they match, and img_pool_gpu must create
+// newly-materialized families uncompressed directly.
+static void bindless_image_pool_decompress_ounce(void) {
+    if (fam_nocomp()) return;
+    int prev_ounce = g_test_ounce;
+    g_test_ounce = 1;
+    void *mem=NULL; posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
+    pool_t pool={.magic=MAGIC('P','O','O','L'), .flags=NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS|NVN_MEMORY_POOL_FLAGS_GPU_CACHED|NVN_MEMORY_POOL_FLAGS_COMPRESSIBLE, .mem=mem, .size=16<<20};
+    mtl_pool_add(pool.mem, pool.size);
+    enum { ID_S=264, ID_B=265, ID_N1=266, ID_N2=267 };
+    tex_t ts=image(&pool,999210,64,64), tb=image(&pool,999211,128,128);
+    ts.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE; tb.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    mtl_tex_init(&ts); mtl_tex_init(&tb);
+    // Materialize only ts as a compressed family (simulating a render target from the prior DRS frame).
+    id<MTLTexture> ms=tex_mtl(&ts);
+    NvImageHeap *o0=fam_owner(ms,NULL);
+    CHECK(o0 && o0->compressed,"ounce implicit family starts compressed");
+    uint32_t seed=0x13579bdfu; pixels(ms,seed);
+    mtl_reg_tex(ID_S,&ts,NULL); mtl_reg_tex(ID_B,&tb,NULL);
+    // Second family at a different offset, registered but NOT yet materialized before img_pool_gpu.
+    tex_t tn1=image(&pool,999212,64,64), tn2=image(&pool,999213,128,128);
+    tn1.off = 4<<20; tn1.mem = (uint8_t *)pool.mem + tn1.off; tn1.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    tn2.off = 4<<20; tn2.mem = (uint8_t *)pool.mem + tn2.off; tn2.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+    mtl_tex_init(&tn1); mtl_tex_init(&tn2);
+    mtl_reg_tex(ID_N1,&tn1,NULL); mtl_reg_tex(ID_N2,&tn2,NULL);
+    nvn_rbind rb={.kind=NVN_RB_IMGP, .dtt=(uint8_t)MTLTextureType2D, .dpf=NVN_DPF_FLOAT, .rw=1};
+    NvShader *sh=[NvShader new]; sh->rf.nb=1; sh->rf.b[0]=rb;
+    image_prepare_shader(sh, 5);
+    id<MTLTexture> ms1=tex_mtl(&ts), mb1=tex_mtl(&tb);
+    NvImageHeap *o1=fam_owner(ms1,NULL);
+    CHECK(o1 && !o1->compressed && fam_owner(mb1,NULL)==o1,"ounce image_prepare_shader decompresses implicit compressed family");
+    CHECK(!ms1.allowGPUOptimizedContents && !mb1.allowGPUOptimizedContents,"ounce migrated family textures are uncompressed");
+    CHECK(!tex_made(&tn1) && !tex_made(&tn2),"ounce image_prepare_shader does not materialize unused implicit textures");
+    id<MTLBuffer> out=read_image(ms1); uint32_t *p=out.contents; int intact=1;
+    for (NSUInteger i=0;i<out.length/4;i++) intact &= p[i]==(seed^(uint32_t)i);
+    CHECK(intact,"ounce family decompression preserves valid sibling pixels");
+    // Now img_pool_gpu materializes tn1/tn2 directly under g_ipool_rw_walk -> they start uncompressed and visible.
+    __unsafe_unretained id<MTLBuffer> tbl=nil;
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t gpu=img_pool_gpu(&rb, 0, &tbl);
+    uint64_t r_s=0, r_b=0, r_n1=0, r_n2=0; int fl=0, dead=0;
+    int ok_s=img_pool_elem(ID_S,&rb,&r_s,NULL,&fl,&dead);
+    int ok_b=img_pool_elem(ID_B,&rb,&r_b,NULL,&fl,&dead);
+    int ok_n1=img_pool_elem(ID_N1,&rb,&r_n1,NULL,&fl,&dead);
+    int ok_n2=img_pool_elem(ID_N2,&rb,&r_n2,NULL,&fl,&dead);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(gpu!=0 && ok_s && r_s && ok_b && r_b,"ounce decompressed family siblings are both visible in img_pool");
+    CHECK(ok_n1 && r_n1 && ok_n2 && r_n2,"family first materialized inside writable img_pool_gpu starts uncompressed and visible");
+    id<MTLTexture> mn1=tex_mtl(&tn1); NvImageHeap *on=fam_owner(mn1,NULL);
+    CHECK(on && !on->compressed && !mn1.allowGPUOptimizedContents,"writable img_pool_gpu creates new family uncompressed");
+    mtl_sub_commit(); mtl_drain(); mtl_sub_begin(); memset(&R,0,sizeof R);
+    mtl_reg_tex(ID_S,NULL,NULL); mtl_reg_tex(ID_B,NULL,NULL);
+    mtl_reg_tex(ID_N1,NULL,NULL); mtl_reg_tex(ID_N2,NULL,NULL);
+    mtl_tex_release(&ts); mtl_tex_release(&tb); mtl_tex_release(&tn1); mtl_tex_release(&tn2);
+    mtl_alias_drop_pool(&pool); mtl_pool_del(pool.mem); free(mem);
+    g_test_ounce = prev_ounce;
+}
 int main(void) { @autoreleasepool {
     mtl_init(); __weak id<MTLHeap> weak_heap; void *mem=NULL;
     posix_memalign(&mem,16384,16<<20); memset(mem,0,16<<20);
@@ -316,6 +568,10 @@ int main(void) { @autoreleasepool {
     atomic_colour(&pool);
     depth_planes(&pool);
     cross_size_read();
+    pool_serials();
+    reentrant_pool_upgrade();
+    bindless_image_pool_decompress();
+    bindless_image_pool_decompress_ounce();
     CHECK([g_res_objects containsObject:small.heap],"the parent heap is resident for indirect access");
     CHECK([g_res_objects containsObject:small],"the view parent descriptor is resident alongside its heap");
     // Different offsets, formats, CPU-visible and sparse flags cannot join this family.

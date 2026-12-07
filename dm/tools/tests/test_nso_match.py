@@ -81,6 +81,21 @@ def image_with(img, start, words, keep=None):
     return out
 
 
+def patch_registry_code():
+    """Compile the rewriter's registry and cut application for the synthetic images."""
+    source = TOOLS / 'patch_nso.py'
+    body = ast.parse(source.read_text()).body
+
+    def assignment(name):
+        return next(i for i, node in enumerate(body)
+                    if isinstance(node, ast.Assign) and ast.unparse(node.targets[0]) == name)
+
+    # Timing-page allocation depends on the NSO layout, exercised by the CLI tests.
+    registry = body[assignment('SHARED'):assignment('HAS_FRAME_STEP')]
+    cuts = body[assignment('ALIAS_APPLIED'):assignment('KEYS')]
+    return compile(ast.Module(body=registry + cuts, type_ignores=[]), str(source), 'exec')
+
+
 class Matching(unittest.TestCase):
     def setUp(self):
         self.original = image({0x100: caller(0x100, 0x500), 0x500: [0xd2800020, RET]})
@@ -99,6 +114,18 @@ class Matching(unittest.TestCase):
                 changed = bytearray(self.original); struct.pack_into('<I', changed, off, word)
                 with self.assertRaisesRegex(MatchError, '0 matching'):
                     Image(changed, 0x2000).match(self.rule)
+
+    def test_data_check_can_reject_matching_code(self):
+        def check(module, start):
+            self.assertEqual(start, 0x100)
+            if module.image[0x2200] != 1:
+                raise MatchError('unexpected data')
+
+        rule = dict(self.rule, check=check)
+        with self.assertRaisesRegex(MatchError, 'unexpected data'):
+            Image(self.original, 0x2000).match(rule)
+        self.original[0x2200] = 1
+        self.assertEqual(Image(self.original, 0x2000).match(rule)[0][0], 0x108)
 
     def test_call_redirected_to_different_function(self):
         changed = image({0x100: caller(0x100, 0x600), 0x500: [0xd2800020, RET], 0x600: [0xd2800040, RET]})
@@ -222,6 +249,61 @@ class Matching(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, 'stub'): locate_stub(moved, 0x2000, [dict(stub, stub=None)], messages.append)
         with self.assertRaisesRegex(ValueError, 'name, size'): locate_stub(moved, 0x2000, [dict(stub, cuts=[])], messages.append)
 
+    def test_fingerprinted_finder_rechecks_relocated_data(self):
+        from loader_census import addimm, adrp
+        from nso_match import locate_stub, locate_stubs
+
+        def find(fn):
+            page = adrp(fn.words[0], fn.start)
+            low = addimm(fn.words[1])
+            if page is None or low is None:
+                raise MatchError('different clock access')
+            data = page[1] + low[2]
+            if fn.module.image[data] != 7:
+                raise MatchError('different clock layout')
+            return data
+
+        rule = dict(name='clock', size=self.rule['size'], fingerprints=self.rule['fingerprints'],
+                    find=find, stub=lambda ctx: None, reviewed=[0x2200])
+        for start, target, data in ((0x100, 0x500, 0x2200), (0x800, 0x1200, 0x2980)):
+            with self.subTest(start=start):
+                img = image({start: caller(start, target, data), target: [0xd2800020, RET]})
+                img[data] = 7
+                log = []
+                expected = (rule, start, {}, data)
+                self.assertEqual(locate_stub(img, 0x2000, [rule], log.append), expected)
+                self.assertEqual(locate_stubs(img, 0x2000, [rule], log.append), [expected])
+                img[data] = 6
+                self.assertIsNone(locate_stub(img, 0x2000, [rule], log.append))
+                self.assertIn('different clock layout', log[-1])
+
+    def test_frame_step_alternative_implementations_resolve_only_their_own_others(self):
+        # Multiple same-name implementations (e.g. two game builds): only the matched one's others are located, with no red lines for the other build's extras; none or two matches fail closed
+        from nso_match import locate_stub
+        alt_words = [ADRP(8, 0x900, 0x2980), ADDI(8, 8, 0x980), NOP, MOV, B(0x910, 0x1200) | 0x80000000, 0x54000040, NOP, RET]
+        v1 = image({0x800: caller(0x800, 0x1200, 0x2980), 0x1200: [0xd2800020, RET], 0x1400: [0xd2800060, RET]})
+        v0 = image({0x900: alt_words, 0x1200: [0xd2800020, RET]})
+        p1, p0 = Image(v1, 0x2000), Image(v0, 0x2000)
+        leaf, extra = p1.fingerprint(0x1200), p1.fingerprint(0x1400)
+        r1 = dict(name='step', size=28, fingerprints=[p1.fingerprint(0x800)], stub=lambda ctx: None,
+                  others={'leaf': dict(size=8, fingerprints=[leaf]), 'extra': dict(size=8, fingerprints=[extra])})
+        r0 = dict(name='step', size=32, fingerprints=[p0.fingerprint(0x900)], stub=lambda ctx: None,
+                  others={'leaf': dict(size=8, fingerprints=[leaf])})
+        for img, want_rule, want_start, want_others in (
+            (v1, r1, 0x800, {'leaf': 0x1200, 'extra': 0x1400}),
+            (v0, r0, 0x900, {'leaf': 0x1200}),
+        ):
+            messages = []
+            self.assertEqual(locate_stub(img, 0x2000, [r1, r0], messages.append), (want_rule, want_start, want_others, None))
+            self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        for img, why in (
+            (image({0x100: [RET]}), '0 matching'),
+            (image({0x800: caller(0x800, 0x1200, 0x2980), 0x900: alt_words, 0x1200: [0xd2800020, RET]}), '2 implementations match'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [r1, r0], messages.append))
+            self.assertTrue(messages[0].startswith('[RED] frame step') and why in messages[0], messages)
+
     def test_stub_rule_supports_called_by(self):
         # MATCH_STUBS / MATCH_FRAME_STEP: called_by disambiguates an identical short callee across relocations, with optional others
         from nso_match import locate_stub
@@ -247,6 +329,30 @@ class Matching(unittest.TestCase):
         for bad in (dict(rule, called_by=dict(size=28)), dict(rule, called_by=dict(caller_rule, call=28))):
             with self.assertRaises(ValueError): locate_stub(original, 0x2000, [bad], messages.append)
 
+    def test_locate_stubs_runs_named_groups_without_red_on_misses(self):
+        # Engine-wide MATCH_STUBS: independent named groups, alternatives within a group, red=False on non-matching games
+        from nso_match import locate_stubs
+        fn_a = [0x52800020, RET]
+        fn_b = [0x52800040, RET]
+        other = [0x52800060, RET]
+        img = image({0x100: fn_a, 0x200: fn_b, 0x300: other})
+        parsed = Image(img, 0x2000)
+        r_a = dict(name='patch-a', size=8, fingerprints=[parsed.fingerprint(0x100)], stub=lambda ctx: None,
+                   others={'helper': dict(size=8, fingerprints=[parsed.fingerprint(0x300)])})
+        r_a_alt = dict(name='patch-a', size=12, fingerprints=['0' * 64], stub=lambda ctx: None)
+        r_miss = dict(name='patch-miss', size=12, fingerprints=['1' * 64], stub=lambda ctx: None)
+        r_b = dict(name='patch-b', size=8, fingerprints=[parsed.fingerprint(0x200)], stub=lambda ctx: None)
+        messages = []
+        got = locate_stubs(img, 0x2000, [r_a, r_a_alt, r_miss, r_b], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': 0x300}, None), (r_b, 0x200, {}, None)])
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        # Missing helper for a matched primary function still reports red.
+        img_no_other = image({0x100: fn_a})
+        messages = []
+        got = locate_stubs(img_no_other, 0x2000, [r_a], messages.append, red=False)
+        self.assertEqual(got, [(r_a, 0x100, {'helper': None}, None)])
+        self.assertTrue(any(m.startswith('[RED] stub') and 'helper' in m for m in messages), messages)
+
     def test_anchored_frame_step_finds_the_one_caller_or_nothing(self):
         # an anchored rule: the one function that calls the import, whatever its size or fingerprint, and what its find returned; find refusing, no caller or two give a red
         # line and no stub
@@ -265,6 +371,48 @@ class Matching(unittest.TestCase):
             self.assertIn(why, messages[0]); self.assertTrue(messages[0].startswith('[RED] frame step'), messages)
         for bad in (dict(stub, reviewed=[]), dict(stub, size=8), {k: v for k, v in stub.items() if k != 'reviewed'}, dict(stub, find=None)):
             with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], messages.append)
+
+    def test_anchored_cut_finds_the_one_caller_and_marks_alias_only(self):
+        # An import-anchored MATCH_CUTS rule locates the sole caller of an import, runs find(fn),
+        # validates the returned cuts fail-closed, verifies original bytes, and propagates alias_only.
+        def find_mov(fn):
+            self.assertEqual(fn.calls, [12])
+            return [(8, 'e00317aa', 'e0124091', 'anchored cut')]
+
+        rule = dict(name='anchored', calls='allocate_region', find=find_mov, alias_only=True)
+        img = imported('allocate_region')
+        alias, messages = set(), []
+        cuts = resolve(img, 0x2000, [rule], messages.append, alias_only=alias)
+        self.assertEqual(cuts, [(0x108, 'e00317aa', 'e0124091', 'anchored cut [function match]')])
+        self.assertEqual(alias, {0x108})
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+
+        # Missing import, ambiguous callers, finder refusal, wrong original bytes, and invalid finder cuts all fail closed.
+        def refuse(fn): raise MatchError('pattern mismatch')
+        for bad_rule, target_img, why in (
+            (rule, imported('other_import'), '0 functions call'),
+            (rule, two_callers('allocate_region'), '2 functions call'),
+            (dict(rule, find=refuse), img, 'pattern mismatch'),
+            (dict(rule, find=lambda fn: [(8, '00000000', 'e0124091', 'wrong')]), img, 'original bytes differ'),
+            (dict(rule, find=lambda fn: []), img, 'no cuts'),
+            (dict(rule, find=lambda fn: [(0x200, 'e00317aa', 'e0124091', 'oob')]), img, 'invalid function-relative cut'),
+            (dict(rule, find=lambda fn: [(8, 'e00317aa', struct.pack('<I', B(0, 0x1000)).hex(), 'far')]), img, 'PC-relative'),
+        ):
+            alias, messages = set(), []
+            self.assertEqual(resolve(target_img, 0x2000, [bad_rule], messages.append, alias_only=alias), [])
+            self.assertEqual(alias, set())
+            self.assertTrue(messages[0].startswith('[RED] function patch'), messages)
+            self.assertIn(why, messages[0])
+
+        for bad in (
+            dict(name='', calls='allocate_region', find=find_mov),
+            dict(name='anchored', calls='', find=find_mov),
+            dict(name='anchored', calls='allocate_region', find=None),
+            dict(name='anchored', calls='allocate_region', find=find_mov, size=28),
+            dict(name='anchored', calls='allocate_region', find=find_mov, cuts=[]),
+            dict(name='multi', functions=[dict(calls='allocate_region', find=find_mov), dict(size=8, fingerprints=['0' * 64], cuts=[(0, '1f2003d5', '1f2003d5', 'nop')])]),
+        ):
+            with self.assertRaises(ValueError): validate(bad)
 
     def test_function_view_reads_registers_and_branches(self):
         from nso_match import Function
@@ -294,6 +442,158 @@ class Matching(unittest.TestCase):
             self.assertIsNone(locate_stub(img, 0x2000, [rule], messages.append))
             self.assertIn(why, messages[0])
 
+    def test_anchored_frame_step_with_others(self):
+        # Anchored rules with others locate companion functions all-or-nothing, validating every companion start is a verified unwind function.
+        from nso_match import locate_stub
+        base = imported('nn::oe::TryPopNotificationMessage')
+        img = image({0x100: caller(0x100, 0x1800), 0x400: [MOV, RET]})
+        img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
+        struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+        rule = dict(name='multi', calls='nn::oe::TryPopNotificationMessage', others=('peer',),
+                    find=lambda fn: (0, {'peer': 0x400}), stub=lambda ctx: None, reviewed=[0])
+        messages = []
+        self.assertEqual(locate_stub(img, 0x2000, [rule], messages.append), (rule, 0x100, {'peer': 0x400}, 0))
+        self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+        for bad_find, why in (
+            (lambda fn: 0, 'must return'),
+            (lambda fn: (0, {}), 'others mismatch'),
+            (lambda fn: (0, {'peer': 0x404}), 'not a verified unwind function'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [dict(rule, find=bad_find)], messages.append))
+            self.assertIn(why, messages[0])
+        for bad_others in ((), ('a', 'a'), ('',), {'peer': {}}):
+            with self.assertRaises(ValueError): locate_stub(img, 0x2000, [dict(rule, others=bad_others)], messages.append)
+
+    def test_totk_anchored_frame_step(self):
+        # Tears of the Kingdom's anchored locator finds all six functions on both 1.4.3 (x24/s10) and 1.4.2 (x25/s9) layouts and fails closed on broken assumptions.
+        from nso_match import locate_stub
+        spec = importlib.util.spec_from_file_location('totk_patches', TOOLS.parent / 'games/0100F2C0115B6000/patches.py'); assert spec and spec.loader
+        totk = importlib.util.module_from_spec(spec); spec.loader.exec_module(totk)
+        rule, = totk.MATCH_FRAME_STEP['main']
+        base = imported(rule['calls'])
+
+        def build(fade_base=24, fade_dst=10, *, r1=19, r2=22, extra_view=(), step_touch_24=False, fade_branch_mid=False, drop_r2=False, v100_anchor=False):
+            step_at, read1_at, read2_at, fade_at, swap_at, view_at = 0x300, 0x100, 0x500, 0x700, 0x900, 0xb00
+            setter_at, iv_at = 0xd00, 0xd40
+            # step: sub sp,#0x60; stp x29,x30,[sp,#0x20]; stp x20,x19,[sp,#0x50]; add x29,sp,#0x20; ldrb w9,[x0,#0x58]; mov x19,x1; mov x20,x0; ldr x8,[x1,#0x118]; ...
+            step_w = [
+                0xd10183ff, 0xa9027bfd, 0xa9054ff4, 0x910083fd,
+                0x39416009, 0xaa0103f3, 0xaa0003f4, 0xf9408c28,
+                0x52800788, 0x1ad50d09, 0xb9005289,
+                *( [0xb9402408] if step_touch_24 else [NOP] ),
+                0xa9454ff4, 0xa9427bfd, 0x910183ff, RET,
+            ]
+            # read1: calls step right before ldr s0,[xR,#0x250], converts 60.0 / float(fps) * 0.5, calls ANCHOR
+            read1_w = [NOP, B(read1_at + 4, 0x1800) | 0x80000000, RET] if v100_anchor else [
+                0x91080000 | (r1 << 5), 0xaa0003e1 | (r1 << 16),
+                B(read1_at + 8, step_at) | 0x80000000,
+                0xbd425000 | (r1 << 5), 0x52a84e08, 0x1e270101,
+                0x5e21d800, 0x1e201820, 0x1e2c1001,
+                B(read1_at + 36, 0x1800) | 0x80000000, RET,
+            ]
+            read2_w = [NOP, RET] if drop_r2 else [
+                NOP, 0xbd425000 | (r2 << 5), 0x52a84e08, 0x5e21d800, 0x1e270101, 0x1e201820, 0x1e2c1001, RET,
+            ]
+            fade_w = [
+                0xbc5e0001 | (fade_base << 5),
+                0x1e202008, 0x1f080400 | fade_dst,
+                0x79402808 | (fade_base << 5), 0x121c6d08, 0x79002808 | (fade_base << 5),
+                0xbc1e0000 | (fade_base << 5) | fade_dst,
+                *( [B(fade_at + 28, fade_at + 8)] if fade_branch_mid else [NOP] ),
+                RET,
+            ]
+            setter_w = [0x7200003f, 0x52800048, 0x1a880508, 0x3902a408, RET]
+            iv_w = [0x3942a008, RET]
+            swap_w = [0x3940a261, B(swap_at + 4, setter_at) | 0x80000000, B(swap_at + 8, iv_at) | 0x80000000, RET]
+            # view: join at +0 (ldr x8,[x0,#8]), view block at +4, ldr x8,[x0,#0x18] at +24, dyn block at +28
+            view_w = [
+                0xf9400408,
+                0x52a8d008, 0x1e250840, 0x1e240861, 0x1e270104, 0x1e241006, 0xf9400c08,
+                0xbd402906, 0x1e2608a5, 0x1e260884, B(view_at + 40, view_at),
+                *extra_view, RET,
+            ]
+            img = image({read1_at: read1_w, step_at: step_w, read2_at: read2_w, fade_at: fade_w, swap_at: swap_w, view_at: view_w, setter_at: setter_w, iv_at: iv_w})
+            img[0x2000:0x3000] = base[0x2000:0x3000]; img[0x1800:0x1810] = base[0x1800:0x1810]
+            struct.pack_into('<i', img, 0x24, 0x2100 - 0x20)
+            return img
+
+        for label, fade_base, fade_dst, want_words in (
+            ('1.4.3', 24, 10, (0x785fa308, 0x785f8308, 0x1f08040a)),
+            ('1.4.2', 25, 9,  (0x785fa328, 0x785f8328, 0x1f080409)),
+        ):
+            with self.subTest(build=label):
+                img = build(fade_base, fade_dst)
+                messages = []
+                got = locate_stub(img, 0x2000, [rule], messages.append)
+                assert got is not None, messages
+                self.assertFalse([m for m in messages if m.startswith('[RED]')], messages)
+                _, start, others, found = got
+                emitted, puts, pos = [], [], [0x10000]
+                def _emit(w, emitted=emitted, pos=pos): emitted.append(w); pos[0] += 4
+                def _site(off, orig, img=img): self.assertEqual(img[off:off + len(bytes.fromhex(orig))].hex(), orig)
+                def _put(off, words, why, puts=puts): puts.append(off)
+                def _here(pos=pos): return pos[0]
+                ctx = SimpleNamespace(here=_here, emit=_emit, site=_site, put=_put, state=0x20000, render_scale=0, step_max=0,
+                                      base=start, others=others, found=found, capabilities=set())
+                totk.stub(ctx)
+                self.assertEqual(len(puts), 9)
+                self.assertEqual(ctx.render_scale, 1)
+                for w in want_words: self.assertIn(w, emitted)
+
+        for bad_img, why in (
+            (build(drop_r2=True), 'second fps-reader'),
+            (build(fade_branch_mid=True), 'D-pad menu fade'),
+            (build(extra_view=[0x1e2e1010]), 'v7/v16'),
+            (build(step_touch_24=True), 'timing +0x24'),
+            (build(v100_anchor=True), 'step-call + fps-reader'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(bad_img, 0x2000, [rule], messages.append))
+            self.assertIn(why, messages[0])
+
+    def test_zero_site_frame_step_clears_state_page(self):
+        # When an all-or-nothing MATCH_FRAME_STEP stub returns without installing any site (missing companion function), patch_nso.py must not emit FPS_STATE_OFF.
+        import subprocess
+        img = image({0x100: [NOP, RET]})
+        fp = Image(img, 0x2000).fingerprint(0x100)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # Minimal valid uncompressed NSO wrapping img (text=0x2000, ro=0x2000, data=0).
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)         # text: file_off, mem_off, size
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)   # ro: file_off, mem_off, size
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)        # data
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)        # file sizes
+            build_id = 'aa' * 16
+            nso_hdr[0x40:0x50] = bytes.fromhex(build_id)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000099'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            (pdir / 'patches.py').write_text(
+                'def stub(ctx):\n'
+                '    if ctx.others.get("missing") is None: return\n'
+                '    ctx.render_scale = 1\n'
+                f'MATCH_FRAME_STEP = {{"main": [{{"name": "partial", "size": 8, "fingerprints": ["{fp}"], "stub": stub, '
+                '"others": {"missing": {"size": 12, "fingerprints": ["' + '0' * 64 + '"]}}}]}\n'
+                'def renderer(ctx):\n'
+                '    if ctx.state:\n'
+                '        ctx.render_scale = 1\n'
+                '        ctx.capabilities.add("SCREEN_ASPECT")\n'
+                f'STUBS = {{{build_id!r}: renderer}}\n'
+            )
+            out = root / 'out'; out.mkdir()
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+            r = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            fixups = (out / 'main.fixups.tsv').read_text()
+            self.assertNotIn('FPS_STATE_OFF', fixups)
+            self.assertNotIn('RENDER_SCALE', fixups)
+            self.assertNotIn('SCREEN_ASPECT', fixups)
+            self.assertIn('[RED] frame step', r.stdout + r.stderr)
+
     def test_overlapping_rules_are_rejected(self):
         other = dict(self.rule, name='another patch')
         with self.assertRaisesRegex(MatchError, 'overlap'):
@@ -321,10 +621,7 @@ class Matching(unittest.TestCase):
         self.assertIn('2 implementations match', messages[0])
 
     def test_registry_scopes_rules_and_preserves_known_builds(self):
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
             for gid in ('0100000000000001', '0100000000000002'):
@@ -355,10 +652,7 @@ class Matching(unittest.TestCase):
 
     def test_registry_reports_what_an_unregistered_build_lost(self):
         # the repository profile's build rows name the registered builds of the module, whose CUTS the unregistered build did not get
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, known = '0100000000000001', 'ab' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
@@ -380,10 +674,7 @@ class Matching(unittest.TestCase):
     def test_sdk_wide_rules_apply_to_every_build_without_cuts(self):
         # sdk_patches.py's MATCH_CUTS apply to every game's sdk of a build with no CUTS, the selected profile's own builds too (without a match.tsv: they lost nothing); an empty
         # CUTS list keeps Nintendo's code; a miss is not red
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')   # the shared files, then PATCH_FILES
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, own, kept = '0100000000000001', 'cd' * 16, 'ef' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir()
@@ -413,10 +704,7 @@ class Matching(unittest.TestCase):
     def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
         # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv
         with self.assertRaises(ValueError): validate(dict(self.rule, alias_only='yes'))
-        source = TOOLS / 'patch_nso.py'; tree = ast.parse(source.read_text())
-        start = next(i for i, n in enumerate(tree.body) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'SHARED')
-        end = next(i for i, n in enumerate(tree.body[start:], start) if isinstance(n, ast.Assign) and ast.unparse(n.targets[0]) == 'KEYS')
-        code = compile(ast.Module(body=tree.body[start:end], type_ignores=[]), str(source), 'exec')
+        code = patch_registry_code()
         gid, known = '0100000000000001', 'ab' * 16
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp); (root / 'tools').mkdir(); (root / 'tools/sdk_patches.py').write_text(''); (root / 'tools/engine_patches.py').write_text('')
@@ -531,6 +819,28 @@ class Patches(unittest.TestCase):
         self.assertTrue(said[0].startswith('[RED] main: no function patch') and '13.0.5 (abababab…) has 11 cuts' in said[0], said[0])
         self.assertTrue(said[1].startswith('[RED] sdk: function patches not applied') and "'region' (function 1 of 4" in said[1], said[1])
         self.assertEqual(said[2], "sdk: function patches applied: 'node area'")
+
+
+    def test_image_anchored_stub_rule(self):
+        # Image-anchored rules locate functions without .eh_frame FDEs, fail closed on bad bounds or MatchError, and reject malformed specs.
+        from nso_match import locate_stub, locate_stubs
+        img = image({0x100: [MOV, RET]})
+        rule = dict(name='no-fde', anchor='by reflection', locate=lambda m: (0x300, {'off': 4}), stub=lambda ctx: None, reviewed=[{'off': 4}])
+        messages = []
+        self.assertEqual(locate_stub(img, 0x2000, [rule], messages.append), (rule, 0x300, {}, {'off': 4}))
+        self.assertIn('(by reflection)', messages[0])
+        self.assertEqual(locate_stubs(img, 0x2000, [rule], lambda _: None), [(rule, 0x300, {}, {'off': 4})])
+        for bad_loc, why in (
+            (lambda m: (_ for _ in ()).throw(MatchError('missing class')), 'missing class'),
+            (lambda m: 0x300, 'must return'),
+            (lambda m: (0x302, {}), 'outside text'),
+            (lambda m: (0x2000, {}), 'outside text'),
+        ):
+            messages = []
+            self.assertIsNone(locate_stub(img, 0x2000, [dict(rule, locate=bad_loc)], messages.append))
+            self.assertIn(why, messages[0]); self.assertTrue(messages[0].startswith('[RED] '), messages)
+        for bad in (dict(rule, reviewed=[]), dict(rule, locate=None), dict(rule, anchor=''), {k: v for k, v in rule.items() if k != 'reviewed'}):
+            with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], lambda _: None)
 
 
 if __name__ == '__main__': unittest.main()

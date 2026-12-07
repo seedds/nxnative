@@ -38,3 +38,23 @@ def early_fragment_tests(ctl):
     vtables, one per control section version, so the byte means the same in every version. Ampere's SPH has no such bit (NVK sends a fragment shader's
     early_fragment_tests as the 3D method SET_API_MANDATED_EARLY_Z). Measurements: docs/reference/shaders.md, Early fragment tests from the control section"""
     return len(ctl) > EARLY_FRAGMENT_TESTS and ctl[EARLY_FRAGMENT_TESTS] != 0
+
+
+def transform_feedback(ctl):
+    """Read the single-buffer NVN2 layout whose entries name scalar varying components."""
+    if len(ctl) < 0xcc:
+        return None
+    start, end = struct.unpack_from('<II', ctl, 0xc4)
+    if not start or not end or start == end:
+        return None
+    if not 0xcc <= start <= end - 8 or end > len(ctl):
+        raise ValueError('transform feedback table extends outside its control section')
+    buffers, stride, stream, count = struct.unpack_from('<IHBB', ctl, start)
+    if buffers != 1 or stream != 0 or not count or stride != count * 4 or start + 8 + count * 3 > end:
+        raise ValueError(f'unsupported transform feedback layout ({buffers} buffers, stream {stream}, stride {stride}, {count} scalar outputs)')
+    table = start + 8
+    attributes = ctl[table:table + count]
+    if any(not 0x20 <= a < 0xa0 for a in attributes) or any(ctl[table + count:table + 2 * count]) or ctl[table + 2 * count:table + 3 * count] != b'\x01' * count:
+        raise ValueError('unsupported transform feedback varying table')
+    outputs = [[(a - 0x20) // 4, a % 4, 1] for a in attributes]
+    return [{'stride': stride, 'outputs': outputs}, [], [], []]

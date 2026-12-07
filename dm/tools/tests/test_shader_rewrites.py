@@ -208,9 +208,19 @@ class TypedOutputs(unittest.TestCase):   # dmsh_entry.fs_uint: main0_u for every
             with self.subTest(body=body): self.assertIn('fragment main0_out_u main0_u(main0_in in [[stage_in]], ', fs_uint(self.source(body, extra)))
 
     def test_unknown_shapes_get_none(self):
-        self.assertIsNone(fs_uint('struct main0_out\n{\n    float gl_FragDepth [[depth(any)]];\n};\n\nfragment main0_out main0()\n{\n    main0_out out = {};\n    return out;\n}\n'))   # no colour
+        self.assertIsNone(fs_uint('struct main0_out\n{\n    uint mask [[sample_mask]];\n};\n\nfragment main0_out main0()\n{\n    main0_out out = {};\n    return out;\n}\n'))   # neither colour nor depth
         self.assertIsNone(fs_uint('kernel void main0() {}\n'))
         self.assertIsNone(fs_uint(self.source('').replace('fragment main0_out main0', 'fragment void main0')))
+
+    def test_depth_only_gets_depth_gate(self):   # a depth-only fragment shader still gets main0_u so MTLDevice can strip [[depth(...)]] in depthless passes
+        for mode in ('any', 'greater', 'less'):
+            with self.subTest(mode=mode):
+                src = f'struct main0_out\n{{\n    float gl_FragDepth [[depth({mode})]];\n}};\n\nfragment main0_out main0()\n{{\n    main0_out out = {{}};\n    out.gl_FragDepth = 0.5;\n    return out;\n}}\n'
+                u = fs_uint(src)
+                self.assertIn(f'constant bool dm_wd [[function_constant({dmsh_abi.TYPED_DEPTH_FC})]];\n', u)
+                self.assertIn(f'    float gl_FragDepth [[depth({mode}), function_constant(dm_wd)]];\n}};', u)
+                self.assertIn('    if (dm_wd) r.gl_FragDepth = out.gl_FragDepth;\n', u)
+                self.assertEqual(dmsh_entry.typed_ops(u), {'alpha': False, 'logic': False, 'dual': False, 'depth': True})
 
     def test_each_colour_switched_by_its_constants(self):   # Trails in the Sky 2nd Chapter's G-buffer: float at colour 0, integer at 1 to 3, whatever each shader writes there
         four = ''.join(f'    float4 m_{n} [[color({n})]];\n' for n in range(4)) + '    float gl_FragDepth [[depth(any)]];\n'
@@ -219,6 +229,7 @@ class TypedOutputs(unittest.TestCase):   # dmsh_entry.fs_uint: main0_u for every
         src = f'struct main0_out\n{{\n{four}}};\n\nfragment main0_out main0(main0_in in [[stage_in]])\n{{\n    main0_out out = {{}};\n{body}\n    return out;\n}}\n'
         u = fs_uint(src)
         self.assertIn(f'constant bool dm_du [[function_constant({dmsh_abi.TYPED_DUAL_FC})]];\n', u)
+        self.assertIn(f'constant bool dm_wd [[function_constant({dmsh_abi.TYPED_DEPTH_FC})]];\n', u)
         for n in range(4):
             self.assertIn(f'constant bool dm_ui{n} [[function_constant({dmsh_abi.UINT_FC + n})]];\nconstant bool dm_si{n} [[function_constant({dmsh_abi.SINT_FC + n})]];\n'
                           f'constant bool dm_uf{n} = !dm_ui{n} && !dm_si{n}{" && !dm_du" if n >= 1 else ""};\n', u)
@@ -228,7 +239,8 @@ class TypedOutputs(unittest.TestCase):   # dmsh_entry.fs_uint: main0_u for every
             want = f'    if (dm_du) r.m_1_du = out.m_1; else {base_store}\n' if n == 1 else f'    if (!dm_du) {{ {base_store} }}\n' if n >= 2 else f'    {base_store}\n'
             self.assertIn(want, u)   # the bits as they are
         self.assertIn('    float4 m_1_du [[color(0), index(1), function_constant(dm_du)]];\n', u)
-        self.assertIn('    float gl_FragDepth [[depth(any)]];\n};', u); self.assertIn('    r.gl_FragDepth = out.gl_FragDepth;\n', u)   # not a colour: as main0 has it
+        self.assertIn('    float gl_FragDepth [[depth(any), function_constant(dm_wd)]];\n};', u)
+        self.assertIn('    if (dm_wd) r.gl_FragDepth = out.gl_FragDepth;\n', u)
         self.assertIn('fragment main0_out_u main0_u(main0_in in [[stage_in]], ', u); self.assertIn(')\n{\n    main0_out out = dm_body_main0(in);\n', u)
 
     def test_narrow_and_declared_integer_colours(self):   # a narrow colour takes the vectors of its width; one main0 declares an integer (a fout fact) is typed too, a float target the reverse cast

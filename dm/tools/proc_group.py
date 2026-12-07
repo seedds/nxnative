@@ -1,4 +1,4 @@
-"""A subprocess in a process group of its own, which the caller owns with every process it starts (the NSP script's run, regress.py's run_heavy).
+"""A subprocess in a process group of its own, which the caller owns with every process it starts (the NSP script's run and rewrite, regress.py's run_heavy and modules_for).
 
 The caller's interrupt does not reach that group by itself: Spyder's interrupt goes to its kernel alone, a front end's SIGTERM to the script alone, and a terminal's Ctrl-C to
 the terminal's foreground group, which this group is not in (a session of its own: no signal from the terminal reaches it, and a member that reads the terminal fails at once
@@ -84,16 +84,7 @@ class Group:
     def stop(self, sig=signal.SIGTERM):
         """sig to the group (resumed first: a stopped process acts on no signal but SIGKILL), up to grace seconds, then SIGKILL; returns once the direct child is reaped and
         no member is left, or REAP seconds after the SIGKILL (a member stuck in the kernel). Re-raises the last interrupt (or SIGTERM, exit) that came while it waited"""
-        late, self.done = None, True
-        try:
-            self.resume(); self._signal(sig)
-            if self._gone(self.grace): self.p.wait(); return
-        except BaseException as e: late = e   # a second interrupt or SIGTERM: no more grace
-        while True:   # each step can be repeated; an interrupt here only repeats it
-            try:
-                self._signal(signal.SIGKILL); self.p.wait(); self._gone(REAP); break
-            except BaseException as e: late = e
-        if late is not None: raise late
+        stop_all([self], sig)
 
     def finish(self):
         """After the direct child's exit (waits for it): drain seconds for the other members to go, then stop() those left, listed in stragglers. → the child's exit status"""
@@ -132,5 +123,102 @@ class Group:
         if buf: yield buf
 
 
+def stop_all(groups, sig=signal.SIGTERM):
+    """sig to every group together (resumed first: a stopped process acts on no signal but SIGKILL), up to their grace seconds, then SIGKILL to what is left; returns once every
+    direct child is reaped and no member is left, or REAP seconds after the SIGKILL (a member stuck in the kernel). Re-raises the last interrupt (or SIGTERM, exit) that came while waiting"""
+    groups = list(groups)
+    if not groups: return
+    late = None
+    for g in groups: g.done = True
+    def still_alive(pool):
+        out = []
+        for g in pool:
+            g.p.poll()
+            if members(g.pgid): out.append(g)
+        return out
+    alive = groups
+    try:
+        for g in alive: g.resume(); g._signal(sig)
+        end = time.monotonic() + max(g.grace for g in alive)
+        while True:
+            alive = still_alive(alive)
+            if not alive or time.monotonic() >= end: break
+            time.sleep(TICK)
+        if not alive:
+            for g in groups: g.p.wait()
+            return
+    except BaseException as e: late = e   # a second interrupt or SIGTERM: no more grace
+    while True:   # each step can be repeated; an interrupt here only repeats it
+        try:
+            for g in alive: g._signal(signal.SIGKILL)
+            for g in groups: g.p.wait()
+            end = time.monotonic() + REAP
+            while True:
+                alive = still_alive(alive)
+                if not alive or time.monotonic() >= end: break
+                time.sleep(TICK)
+            break
+        except BaseException as e: late = e
+    if late is not None: raise late
+
+
 def describe(stragglers):   # for the caller's message
     return ', '.join(name if pid is None else f'{name} (pid {pid})' for pid, name in stragglers)
+
+
+class ParallelError(Exception):
+    """A job in run_parallel() exited non-zero or left stragglers; sibling groups are already stopped and all logs closed."""
+
+    def __init__(self, item, returncode, stragglers, drain, log):
+        self.item, self.returncode, self.stragglers, self.drain, self.log = item, returncode, list(stragglers), drain, log
+        super().__init__(f'{item}: exit {returncode}' if returncode else f'{item}: stragglers {describe(stragglers)}')
+
+
+def run_parallel(items, jobs, make_cmd, log_path, *, env=None, tool='subprocess', on_done=None, poll=0.2):
+    """Run make_cmd(item) for each item in up to max(1, jobs) concurrent process groups, logging stdout+stderr to log_path(item).
+    On a non-zero exit, straggler, or exception (SIGINT on KeyboardInterrupt, else SIGTERM), stops every remaining group and closes
+    every open log file before raising ParallelError (or re-raising the exception)."""
+    todo = list(items)
+    total = len(todo)
+    limit = max(1, int(jobs))
+    groups, stop_sig = {}, signal.SIGTERM
+    try:
+        while todo or groups:
+            while todo and len(groups) < limit:
+                item = todo.pop(0)
+                lp = log_path(item)
+                f = open(lp, 'w')
+                try:
+                    grp = Group(make_cmd(item), env=env, stdout=f, stderr=subprocess.STDOUT)
+                except BaseException:
+                    f.close(); raise
+                groups[item] = (grp, f, lp)
+            for item in [k for k, (grp, _, _) in groups.items() if grp.p.poll() is not None]:
+                grp, f, lp = groups[item]
+                if grp.p.returncode:
+                    raise ParallelError(item, grp.p.returncode, (), grp.drain, lp)
+                groups.pop(item)
+                try:
+                    rc = grp.finish()
+                    if grp.stragglers:
+                        msg = f'[RED] {tool} exited, but {describe(grp.stragglers)} still ran {grp.drain:g} s later and was stopped: what it writes may be incomplete\n'
+                        os.write(f.fileno(), msg.encode())
+                except BaseException:
+                    groups[item] = (grp, f, lp); raise
+                finally:
+                    if item not in groups: f.close()
+                if on_done is not None:
+                    on_done(total - len(todo) - len(groups))
+                if rc or grp.stragglers:
+                    raise ParallelError(item, rc, grp.stragglers, grp.drain, lp)
+            if todo or groups:
+                time.sleep(poll)
+    except KeyboardInterrupt:
+        stop_sig = signal.SIGINT; raise
+    finally:
+        try:
+            stop_all([grp for grp, _, _ in groups.values()], stop_sig)
+        finally:
+            for _, fh, _ in groups.values():
+                fh.close()
+            groups.clear()

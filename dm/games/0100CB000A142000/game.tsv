@@ -1,0 +1,37 @@
+# Phoenix Wright: Ace Attorney Trilogy, update 1.1.0. Unity 2017.4.8f1 IL2CPP, FMOD, Nintendo SDK 5.5.0.
+
+# ---- Identity ----
+title_id	0100CB000A142000
+program_id	0100CB000A142000
+
+# ---- App ----
+name	Phoenix Wright: Ace Attorney Trilogy
+ipa	PhoenixWrightAceAttorneyTrilogy.ipa
+app_category	public.app-category.adventure-games
+
+# ---- Versions ----
+build	v196608	1.1.0	main=c5b5d28842207c47bd0fc97137e5e75f	subsdk0=3ea6dab83576bfbefbbe25941aab977f	sdk=0bce43d102a52d02033ca5e145d4be53
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/GS1/moviescriptable/film01_confront.unity3d
+zip_store	.assets:.dat:.mp4:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The 3.14 GiB boot heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game sets near = 0 at startup. Build pipeline bases for that depth mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Phoenix Wright: Ace Attorney Trilogy shaders

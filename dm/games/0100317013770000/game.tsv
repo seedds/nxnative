@@ -22,7 +22,7 @@ romfs_marker	moria/sdf/nx/data/sdf_A_0000.sdfdata
 zip_store	.sdfdata:.sdftoc:.metallib
 
 # ---- Memory ----
-# 5 GB guest layout: Snowdrop commits pages within a 3 GB address region (patches.py), beside the SDK's 62 MB node area (sdk_patches.py) and a 10 MB C-library heap.
+# 5 GB guest layout: Snowdrop commits pages within a 3.75 GB address region (snowdrop_pools.py), beside the SDK's 62 MB node area (sdk_patches.py), the shrunk 17 MB slot pool (engine_patches.py) and a 10 MB C-library heap.
 mem_reserve	0x140000000
 mem_alias	0x118000000
 mem_stack	0x10000000

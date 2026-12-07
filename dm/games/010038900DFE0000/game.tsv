@@ -1,0 +1,40 @@
+# What Remains of Edith Finch, 1.0.0 (v0), SDK 7.3.0, Unreal Engine 4 on NVN
+
+# ---- Identity ----
+title_id	010038900DFE0000
+program_id	010038900DFE0000
+
+# ---- App ----
+name	What Remains of Edith Finch
+ipa	WhatRemainsOfEdithFinch.ipa
+app_category	public.app-category.adventure-games
+pad_layout	full
+
+# ---- Versions ----
+build	v0	1.0.0	main=e9578a470b1758517b18672d3b5ce1c1	subsdk0=1bfa289d84f5608331f88deedf2005c1	sdk=6bfe1085ed54bdf0dcc5d0ea0262b7c3
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie imports.
+modules	main subsdk0 sdk
+romfs_marker	FinchGame/Content/Paks/FinchGame-Switch.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resources. The game maps memory in the alias region without setting a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Frame rate ----
+# The shared Unreal limiter finds t.MaxFPS and rhi.SyncInterval by their registered names.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	shaderarchive-global-=global shaderarchive-=game
+shader_note	What Remains of Edith Finch shaders
+# The game sets the NVN near plane to zero during startup.
+depth_mode	zero

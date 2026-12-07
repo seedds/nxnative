@@ -1,0 +1,42 @@
+# Horizon Chase 2 1.6.9, Unreal Engine 4.27, Nintendo SDK 14.3.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100001019F6E000
+program_id	0100001019F6E000
+
+# ---- App ----
+name	Horizon Chase 2
+ipa	HorizonChase2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v524288	1.6.9	main=e13f632fc2a66eebf39cb8e1a57fa417	subsdk0=75c83c09e25f9a4e60bd960815722e86	sdk=2587a39ac2547a780ec0e4b77e22afab
+package	v524288
+shader_versions	v524288
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	HorizonChase2/Content/Paks/HorizonChase2-Switch.pak
+zip_store	.bank:.nro:.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+# Leave room for the KITT support module's separate 512 MiB reservation.
+game_args	-SwitchVirtualAddressSpaceSize=3584
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects in NVN.
+depth_mode	zero
+# Use the shared Unreal frame-rate controls for the Switch profile's 30 fps cap.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Horizon Chase 2 shaders

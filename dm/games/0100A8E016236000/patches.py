@@ -78,6 +78,9 @@ MATCH_STUBS = {'main': [
 ]}
 
 BINDING = [
+    {'what': '60 fps scene defaults in basil_defaults.tsv', 'now': 'game', 'goal': 'game', 'purpose': 'frame rate',
+     'why': "Dream Buffet selects two timing modes in its Basil scene controller. NVN already presents at interval 1 and Forgotten Land uses a different policy",
+     'checked': '1.0.0 and 1.0.0a have the same compiled controller. Its native timing paths were traced, and the title, hub and offline minigame clock were measured on Mac'},
     {'what': 'BaseSystem initialization before dependent Info setup', 'now': 'game', 'goal': 'game', 'purpose': 'race',
      'why': "Scn.Step.Modules queues BaseSystem and Info setup together, but RewardGet.OnSetup caches the GamePauseManager that BaseSystem creates",
      'checked': 'Dream Buffet 1.0.0: complete Add/ExecuteAndWait/task-runner functions, Basil initialization call graph, and null-cache-before-source-write runtime trace'},

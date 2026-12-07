@@ -52,10 +52,18 @@ class Typed(unittest.TestCase):
         full = dmsh_side.shared_body(MAIN) + dmsh_entry.fs_uint(MAIN)
         _, info = dmsh_side.unit(full)
         self.assertEqual(info, {'alpha': ['main0_a'], 'logic': []})
-        self.assertEqual(dmsh_entry.typed_ops(full), {'alpha': True, 'logic': True, 'dual': True})
+        self.assertEqual(dmsh_entry.typed_ops(full), {'alpha': True, 'logic': True, 'dual': True, 'depth': False})
         self.assertIn('float4 m_1_du [[color(0), index(1), function_constant(dm_du)]];', full)
         self.assertIn('constant bool dm_uf1 = !dm_ui1 && !dm_si1 && !dm_du;', full)
         self.assertIn('constant bool dm_uf2 = !dm_ui2 && !dm_si2 && !dm_du;', full)
+
+    def test_depth_output_gated(self):
+        with_depth = MAIN.replace('    float4 m_3 [[color(3)]];\n', '    float4 m_3 [[color(3)]];\n    float gl_FragDepth [[depth(any)]];\n').replace(
+            '    return out;\n', '    out.gl_FragDepth = 0.25;\n    return out;\n')
+        full = dmsh_side.shared_body(with_depth) + dmsh_entry.fs_uint(with_depth)
+        self.assertEqual(dmsh_entry.typed_ops(full), {'alpha': True, 'logic': True, 'dual': True, 'depth': True})
+        self.assertIn('float gl_FragDepth [[depth(any), function_constant(dm_wd)]];', full)
+        self.assertIn('if (dm_wd) r.gl_FragDepth = out.gl_FragDepth;', full)
 
     def test_dual_source_gates(self):   # dual-source requires matching widths on colours 0 and 1 and no untyped colour >= 1
         one = MAIN.replace('    float4 m_1 [[color(1)]];\n', '').replace('    out.m_1 = as_type<float4>(uint4(0x3e800000u, 0xbf000000u, 0x3f800000u, 0x40400000u));\n', '')

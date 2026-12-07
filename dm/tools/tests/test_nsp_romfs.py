@@ -1,10 +1,14 @@
 """NSP script --romfs bundle|separate (scripts/build_ipa_from_nsp.py): the option and setting, and the push_romfs.sh command printed for a separate build. No game files or Xcode needed."""
+import hashlib
 import importlib.util
+from io import BytesIO
 from pathlib import Path
+import struct
 import tempfile
 import unittest
 from unittest import mock
 from xml.etree import ElementTree as ET
+from zipfile import ZipFile
 
 REPO = Path(__file__).resolve().parents[3]
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
@@ -13,6 +17,17 @@ nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 spec = importlib.util.spec_from_file_location('romfs_image', REPO / 'dm/tools/romfs_image.py')
 assert spec is not None and spec.loader is not None
 romfs_image = importlib.util.module_from_spec(spec); spec.loader.exec_module(romfs_image)
+
+
+def make_image(root, name, data):
+    source = root / 'source'
+    config = source / name
+    config.parent.mkdir(parents=True)
+    config.write_bytes(data)
+    (source / 'other.bin').write_bytes(b'other')
+    image = root / 'RomFS.img'
+    romfs_image.pack(source, image)
+    return image
 
 
 class RomfsOption(unittest.TestCase):
@@ -66,19 +81,92 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
-    def make_image(self, root, spec):
-        source = root / 'source'
-        (source / 'resources').mkdir(parents=True)
-        (source / self.spec_path).write_bytes(spec)
-        (source / 'other.bin').write_bytes(b'other')
-        image = root / 'RomFS.img'
-        romfs_image.pack(source, image)
-        return image
+    def test_pack_redengine_command_line_from_the_root(self):
+        for shader_cache, native in ((True, None), (True, b'-native'), (False, None)):
+            with self.subTest(shader_cache=shader_cache, native=native), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                src = root / 'source'
+                (src / 'bin').mkdir(parents=True)
+                (src / 'bin/gameconf.cfg').write_bytes(b'game config')
+                (src / 'commandline.txt').write_bytes(b'-from-root')
+                if native is not None:
+                    (src / 'bin/commandline.txt').write_bytes(native)
+                if shader_cache:
+                    (src / 'content/content0').mkdir(parents=True)
+                    (src / 'content/content0/shaderswitch2.cache').touch()
+                romfs_image.pack(src, root / 'RomFS.img')
+                original = nsp.rfs.source(root)
+                packed = nsp.packed_romfs(REPO, root, self.title + 1)
+                if shader_cache and native is None:
+                    self.assertEqual((packed / 'bin/commandline.txt').read_bytes(), b'-from-root')
+                    self.assertFalse((original / 'bin/commandline.txt').exists())
+                    with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                        self.assertEqual(nsp.packed_romfs(REPO, root, self.title + 1), packed)
+                else:
+                    self.assertEqual(packed, original)
+
+    def test_pack_redengine_script_sources_only_for_the_matching_cooked_cache(self):
+        adapter = nsp.redengine3_defaults
+        native = b'import optional symbol\r\nkeep this\r\n'
+        rule = ('MixedCase.ws', hashlib.sha256(native).hexdigest(), rb'^import[^\n]*\n', 1)
+        with tempfile.TemporaryDirectory() as t, mock.patch.multiple(
+                adapter, SOURCES=(rule,), COOKED_SHA=hashlib.sha256(b'broken cooked cache').hexdigest()):
+            root = Path(t)
+            src = root / 'source'
+            path = Path(adapter.TYPE_ROOT) / 'game/MixedCase.ws'
+            for name, data in ((path, native), (path.parent / 'ZA/Keep.WS', b'keep nested'),
+                               (adapter.COOKED, b'broken cooked cache'), ('bin/commandline.txt', b'-native\r\n'),
+                               ('bin/Keep.CFG', b'outside script paths')):
+                (src / name).parent.mkdir(parents=True, exist_ok=True)
+                (src / name).write_bytes(data)
+            main = root / 'ExeFS/main'
+            main.parent.mkdir()
+            main.write_bytes(b'\0' * 0x50)
+            romfs_image.pack(src, root / 'RomFS.img')
+            original = nsp.rfs.source(root)
+            title = 0x040012F028BC2000
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
+            main.write_bytes(b'\0' * 0x40 + bytes.fromhex(adapter.MAIN))
+            packed = nsp.packed_romfs(REPO, root, title)
+            self.assertEqual((packed / 'bin/commandline.txt').read_bytes(), b'-native -forcescriptcompilation\r\n')
+            self.assertEqual((packed / 'bin/Keep.CFG').read_bytes(), b'outside script paths')
+            self.assertEqual((packed / str(path).lower()).read_bytes(), b'keep this\r\n')
+            self.assertEqual((packed / path.parent / 'za/keep.ws').read_bytes(), b'keep nested')
+            self.assertEqual((original / path).read_bytes(), native)
+            self.assertFalse((packed / path).exists())
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
+            (src / adapter.COOKED).write_bytes(b'new cooked cache')
+            romfs_image.pack(src, root / 'RomFS.img')
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
+
+    def test_pack_an_optional_boot_file_only_when_missing(self):
+        title = 0x01005CA01580E000
+        path = 'app_config/boot_config.xml'
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, 'app_config/region_useu.txt', b'USEU')
+            source = nsp.rfs.source(root)
+            packed = nsp.packed_romfs(REPO, root, title)
+            self.assertNotEqual(packed, source)
+            self.assertEqual((packed / 'app_config/region_useu.txt').read_bytes(), b'USEU')
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertFalse((source / path).exists())
+            config = ET.fromstring((packed / path).read_bytes())
+            self.assertEqual(config.findtext("./params/param[@name='fps']"), '60')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
+
+            existing = root / 'another-build'
+            make_image(existing, path, b'<Application/>')
+            source = nsp.rfs.source(existing)
+            self.assertEqual(nsp.packed_romfs(REPO, existing, title), source)
+            self.assertEqual((source / path).read_bytes(), b'<Application/>')
 
     def test_pack_game_defaults_without_touching_original(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
-            stock = self.make_image(root, self.spec)
+            stock = make_image(root, self.spec_path, self.spec)
             self.assertEqual(nsp.packed_romfs(REPO, root, self.title + 1), nsp.rfs.source(root))
             packed = nsp.packed_romfs(REPO, root, self.title)
             self.assertNotEqual(packed, nsp.rfs.source(root))
@@ -97,10 +185,267 @@ class NativeDefaults(unittest.TestCase):
         changed = self.spec.replace(b'name="ResponsiveFPS"', b'name="IdleFPS"')
         with tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
             root = Path(t)
-            self.make_image(root, changed)
+            make_image(root, self.spec_path, changed)
             self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
             self.assertIn('Using the original game image', say.call_args.args[0])
             self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class IniDefaults(unittest.TestCase):
+    title = 0x0100E0A01DD20000
+    path = 'Config/BGE.ini'
+    config = (b'# RefreshRate_Switch = 30\r\n'
+              b'RefreshRate_Switch = 30  # keep this comment\r\n'
+              b'PresentationInterval_Switch\t= 2\r\n'
+              b'RefreshRate_PC_Low=30\r\n')
+    expected = (b'# RefreshRate_Switch = 30\r\n'
+                b'RefreshRate_Switch = 60  # keep this comment\r\n'
+                b'PresentationInterval_Switch\t= 1\r\n'
+                b'RefreshRate_PC_Low=30\r\n')
+
+    def test_stage_named_values_and_reuse_image(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, self.path, self.config)
+            source = nsp.rfs.source(root)
+            staged = nsp.packed_romfs(REPO, root, self.title)
+            self.assertNotEqual(staged, source)
+            self.assertEqual((staged / self.path).read_bytes(), self.expected)
+            self.assertEqual((source / self.path).read_bytes(), self.config)
+            self.assertEqual((staged / 'other.bin').read_bytes(), b'other')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), staged)
+
+    def test_ambiguous_or_unknown_setting_keeps_both_original_values(self):
+        for config in (self.config + b'PresentationInterval_Switch=2\r\n',
+                       self.config.replace(b'= 2\r\n', b'= 3\r\n')):
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                make_image(root, self.path, config)
+                source = nsp.rfs.source(root)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(REPO, root, self.title), source)
+                self.assertIn('PresentationInterval_Switch', say.call_args.args[0])
+                self.assertEqual((source / self.path).read_bytes(), config)
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class KtDefaults(unittest.TestCase):
+    title = 0x0100041018810000
+    path = 'COMMON/SETTINGS/SETTINGS.CFG'
+    config = b'''Engine.Device =
+{
+    PS4 = {
+        VSyncMode = "E_VSYNCMODE_30FPS",
+    },
+    Switch =
+    {
+        Width = 1920,
+        VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting
+    },
+}
+Engine.Renderer =
+{
+    Switch = {
+        OptimalFrameDuration_ms = 31.0,
+    },
+}
+'''.replace(b'\n', b'\r\n')
+
+    def test_pack_only_switch_vsync_default(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            make_image(root, self.path, self.config)
+            packed = nsp.packed_romfs(REPO, root, self.title)
+            expected = self.config.replace(b'30FPS", -- Switch', b'60FPS", -- Switch')
+            self.assertEqual((packed / self.path).read_bytes(), expected)
+            self.assertEqual((packed / 'other.bin').read_bytes(), b'other')
+            self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), self.config)
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), packed)
+
+    def test_ambiguous_or_missing_switch_vsync_keeps_original(self):
+        field = b'VSyncMode = "E_VSYNCMODE_30FPS", -- Switch device setting'
+        for replacement in (field + b'\r\n        ' + field, b''):
+            config = self.config.replace(field, replacement)
+            with self.subTest(replacement=replacement), tempfile.TemporaryDirectory() as t, mock.patch.object(nsp, 'say') as say:
+                root = Path(t)
+                make_image(root, self.path, config)
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('expected one Switch VSyncMode', say.call_args.args[0])
+
+
+class BasilDefaults(unittest.TestCase):
+    title = 1
+    path = 'basil/Scenes.bin'
+    name = b'Scene.Performance'
+
+    def archive(self, *, padding=0, duplicate=False, kind=0x00060007):
+        # A unit can move when a different compiled scene grows.
+        header = nsp.basil_defaults.XBIN
+        unit = bytearray(40)
+        unit[:8] = header
+        struct.pack_into('<I', unit, 8, len(unit))
+        unit[32:40] = bytes.fromhex('0b010400 1e000000')
+        count = 2 if duplicate else 1
+        table = 100 if kind == 0x00020007 else 36
+        label = table + 8 * count
+        start = (label + 4 + len(self.name) + 4) & ~3
+        start += padding
+        data = bytearray(start + len(unit))
+        data[:8] = header
+        struct.pack_into('<I', data, 8, len(data))
+        struct.pack_into('<I', data, 16, kind)
+        struct.pack_into('<II', data, 28, count, table)
+        for i in range(count):
+            struct.pack_into('<II', data, table + 8 * i, label, start)
+        struct.pack_into('<I', data, label, len(self.name))
+        data[label + 4:label + 4 + len(self.name)] = self.name
+        data[start:] = unit
+        return bytes(data), hashlib.sha256(unit).hexdigest()
+
+    def rules(self, root, digest):
+        profile = root / 'dm/games' / f'{self.title:016X}'
+        profile.mkdir(parents=True)
+        (profile / 'basil_defaults.tsv').write_text(
+            f'{self.path}\t{self.name.decode()}\t{digest}\n'
+            '0x20\t0b010400\t0b010c00\n0x24\t1e000000\t3c000000\n')
+
+    def test_selects_the_named_unit_after_relocation(self):
+        for kind, padding in ((0x00060007, 0), (0x00020007, 128)):
+            with self.subTest(kind=kind, padding=padding), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stock, digest = self.archive(padding=padding, kind=kind)
+                self.rules(root, digest)
+                make_image(root, self.path, stock)
+                packed = nsp.packed_romfs(root, root, self.title)
+                self.assertEqual((packed / self.path).read_bytes(), stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+                self.assertEqual((nsp.rfs.source(root) / self.path).read_bytes(), stock)
+
+    def test_unrecognized_or_ambiguous_unit_keeps_original(self):
+        stock, digest = self.archive()
+        duplicate, _ = self.archive(duplicate=True)
+        for data in (stock[:-1], stock[:-12] + b'edit' + stock[-8:], stock[:-4] + b'edit', duplicate):
+            with self.subTest(size=len(data)), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                self.rules(root, digest)
+                make_image(root, self.path, data)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Using the original game image', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+    def test_already_patched_dump_reuses_its_source_image(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock, digest = self.archive()
+            self.rules(root, digest)
+            make_image(root, self.path, stock[:-8] + bytes.fromhex('0b010c00 3c000000'))
+            with mock.patch.object(nsp, 'say') as say:
+                self.assertEqual(nsp.packed_romfs(root, root, self.title), nsp.rfs.source(root))
+            say.assert_not_called()
+
+
+class GroDefaults(unittest.TestCase):
+    title = 0x010092A00D43C000
+    directory = 'Content/Talos'
+    preset = 'Content/Talos/Config/example.cfg'
+    overlay = 'Content/Talos/99_defaults.gro'
+
+    def image(self, root, configs):
+        source = root / 'source'
+        (source / self.directory).mkdir(parents=True)
+        for name, config in configs.items():
+            with ZipFile(source / self.directory / name, 'w') as archive:
+                archive.writestr(self.preset, config)
+                archive.writestr('other', b'unchanged')
+        image = root / 'RomFS.img'
+        romfs_image.pack(source, image)
+        profile = root / 'dm/games' / f'{self.title:016X}'
+        profile.mkdir(parents=True)
+        (profile / 'gro_defaults.tsv').write_text(f'{self.overlay}\n{self.preset}\tmen_iMaxAllowedFPS\t60\n')
+        return nsp.rfs.Path(image)
+
+    def test_uses_latest_preset_and_stages_only_the_named_assignment(self):
+        config = b'other = 33;\r\n men_iMaxAllowedFPS\t= 33; -- menu\r\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            stock = self.image(root, {'00_base.gro': b'men_iMaxAllowedFPS = 30;', '50_update.gro': config})
+            update = f'{self.directory}/50_update.gro'
+            original = (stock / update).read_bytes()
+            packed = nsp.packed_romfs(root, root, self.title)
+            self.assertEqual((stock / update).read_bytes(), original)
+            self.assertFalse((stock / self.overlay).exists())
+            with ZipFile(BytesIO((packed / self.overlay).read_bytes())) as archive:
+                self.assertEqual(archive.namelist(), [self.preset])
+                self.assertEqual(archive.read(self.preset), config.replace(b'= 33; -- menu', b'= 60; -- menu'))
+            identity = romfs_image.file_identity(packed)
+            self.assertEqual(nsp.packed_romfs(root, root, self.title), packed)
+            self.assertEqual(romfs_image.file_identity(packed), identity)
+
+    def test_ambiguous_assignment_or_higher_priority_archive_keeps_stock(self):
+        cfg = b'men_iMaxAllowedFPS = 33;\n'
+        cases = {'00_base.gro': cfg + cfg, 'zz_custom.gro': cfg}
+        for name, config in cases.items():
+            with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                stock = self.image(root, {name: config})
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(root, root, self.title), stock)
+                self.assertIn('Using the original game image', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
+
+
+class UE3Defaults(unittest.TestCase):
+    title = 0x0100E870163CA000
+    directory = 'BmGame/CookedSwitch'
+
+    @staticmethod
+    def archive(rate, *, wide=False, duplicate=False):
+        def count(n): return struct.pack('<i', n)
+
+        def string(value):
+            encoded = (value + '\0').encode('utf-16-le' if wide else 'latin-1')
+            return count(-len(encoded) // 2 if wide else len(encoded)) + encoded
+
+        field = string('MaxSmoothedFrameRate') + string(rate)
+        return (count(1) + string(r'..\BmGame\Config\Switch-BmEngine.ini') + count(2)
+                + string('Engine.Unrelated') + count(1) + string('MaxSmoothedFrameRate') + string('30')
+                + string('Engine.GameEngine') + count(2 if duplicate else 1) + field * (2 if duplicate else 1))
+
+    def image(self, root, english):
+        source = root / 'source'
+        directory = source / self.directory
+        directory.mkdir(parents=True)
+        (directory / 'Coalesced_DEU.bin').write_bytes(self.archive('30', wide=True))
+        (directory / 'Coalesced_INT.bin').write_bytes(english)
+        (directory / 'other.bin').write_bytes(b'other')
+        romfs_image.pack(source, root / 'RomFS.img')
+
+    def test_pack_all_localizations_and_reuse_the_result(self):
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            self.image(root, self.archive('30'))
+            image = nsp.packed_romfs(REPO, root, self.title)
+            stock = nsp.rfs.source(root)
+            self.assertNotEqual(image, stock)
+            for language, wide in (('DEU', True), ('INT', False)):
+                path = f'{self.directory}/Coalesced_{language}.bin'
+                self.assertEqual((image / path).read_bytes(), self.archive('60', wide=wide))
+                self.assertEqual((stock / path).read_bytes(), self.archive('30', wide=wide))
+            self.assertEqual((image / self.directory / 'other.bin').read_bytes(), b'other')
+            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
+                self.assertEqual(nsp.packed_romfs(REPO, root, self.title), image)
+
+    def test_unknown_or_malformed_localization_keeps_the_original_image(self):
+        for english in (self.archive('28'), self.archive('30', duplicate=True), self.archive('30')[:-1]):
+            with self.subTest(english=english), tempfile.TemporaryDirectory() as t:
+                root = Path(t)
+                self.image(root, english)
+                with mock.patch.object(nsp, 'say') as say:
+                    self.assertEqual(nsp.packed_romfs(REPO, root, self.title), nsp.rfs.source(root))
+                self.assertIn('Coalesced_INT.bin', say.call_args.args[0])
+                self.assertFalse((root / 'RomFS.defaults.img').exists())
 
 
 if __name__ == '__main__':

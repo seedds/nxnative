@@ -12,7 +12,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
     // nxnative: MatrixMultiplyAdd (Ampere HMMA.16816 with an f16 accumulator, InstEmitAmpereTensor.AHmma) becomes a call of the helper dmsh_hmma16816_f16, whose body the
     // shader build replaces with simdgroup_matrix code in the Metal source (dmsh_build.py hmma_msl). Arguments: the lane, the subgroup's block offset in the scratch, A (4), B (2),
     // C (2), then what Prepare found: the flags below, and for FlagADirect the row address of the LDSM that read A, the offset of each of A's four matrices from lane 0's row and
-    // the row stride (bytes); destinations: D (2), the first as the call's result, the second through its out argument (as ShufflePass does with its valid flag).
+    // the row stride (bytes) (for FlagAGather: each lane's row address, the LDSM matrix of each of A's registers, 0); destinations: D (2), the first as the call's result, the second through its out argument (as ShufflePass does with its valid flag).
     // The translator's own body reads only the registers, so each flag is a promise about values that body computes anyway: the Metal body uses them to keep matrices in the
     // SIMD-group's registers from one call to the next (an accumulator through a chain of HMMAs, A across calls that share it) and to load A where its LDSM read it, instead of
     // taking every fragment through the scratch. MatrixLoad (one matrix of an LDSM in a compute shader) becomes its per-lane emulation here, after Prepare has seen which HMMAs
@@ -26,10 +26,18 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
         public const int FlagCZero = 8;      // C is zero
         public const int FlagADirect = 16;   // A is matrices of one LDSM of the block with no shared memory write between: rows at the LDSM's lane 0 address + offset, stride apart
         public const int FlagATrans = 32;    // that LDSM is .MT88 (A is the transpose of what lies in memory)
+        public const int FlagAGather = 64;   // A is the four matrices of one LDSM.x4 of the block with no shared memory write between, but its rows are not U + f(lane) with f
+                                             // strided (agl's NDSR reads them from a table): each lane copies the row whose address it holds into the scratch. The LDSM argument
+                                             // is then each lane's own row address, and A's four "offsets" are the LDSM matrix of each of A's registers
+        public const int FlagAFromD = 128;   // A is (D0, D1) of call x then (D0, D1) of call y, earlier calls of the block whose D stays in keep slots x = (flags >> 12) & 31, y = (flags >> 17) & 31
+        public const int FlagDKeep = 2048;   // D is also kept in keep slot (flags >> 22) & 31 for later calls whose A it is
+        public const int FlagDKeepOnly = 1 << 27;   // with FlagDKeep: D's only uses are as the A of calls that take it from the keep slot (or keep the A of one that did): the registers are not written
+        public const int FlagBMovm = 1 << 28;   // B0, B1 are MOVM.MT88 of two registers, which follow as the last two arguments: B is those matrices as they lie, untransposed
         public const int Slots = 8;          // accumulator slots, two 8 x 8 matrices each
+        public const int KeepSlots = 24;     // keep slots, two 8 x 8 matrices each: as many as the D registers they replace (agl's NDSR networks keep up to 22 at once)
 
-        // lane, block, A (4), B (2), C (2), flags, LDSM address, A's four offsets, row stride
-        public const int HmmaInArguments = 17;
+        // lane, block, A (4), B (2), C (2), flags, LDSM address, A's four offsets, row stride, B's two registers before MOVM
+        public const int HmmaInArguments = 19;
 
         // DMSH_TENSOR_TRACE=1 (dmsh_xlate on one job): why each HMMA that loads its A does not load it where an LDSM read it
         private static readonly bool Trace = Environment.GetEnvironmentVariable("DMSH_TENSOR_TRACE") == "1";
@@ -115,6 +123,8 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                 }
 
                 bool[] busy = new bool[Slots];
+                int[] flagsOf = new int[n];
+                Operand[][] extra = new Operand[n][];
 
                 for (int i = 0; i < n; i++)
                 {
@@ -200,13 +210,176 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                                 offsets[k] = starts[loads[k].GetSource(3).Value];
                             }
                         }
+                        else if (DistinctMatrices(loads))
+                        {
+                            // Rows anywhere: an LDSM's row is 16 bytes, 16-byte aligned, and lane L holds the address of row L % 8 of matrix L / 8, so each lane copies
+                            // its row into the scratch where A's register that holds that matrix lies. On an M4 Pro, a chain of such HMMAs took 3.1 ns an HMMA and
+                            // SIMD-group against 6.0 through the LDSM's per-lane code (its four shuffles) and the scratch, with the same bits
+                            flags |= FlagAGather | (loads[0].GetSource(1).Value == 1 ? FlagATrans : 0);
+                            addr = rows;
+
+                            for (int k = 0; k < 4; k++)
+                            {
+                                offsets[k] = loads[k].GetSource(3).Value;
+                            }
+
+                            if (Trace)
+                            {
+                                Console.Error.WriteLine($"[tensor] block {block.Index} HMMA {i}: A gathered, its LDSM rows are not U + f(lane) with f strided: " + uniformity.Describe(rows, 0));
+                            }
+                        }
                         else if (Trace)
                         {
-                            Console.Error.WriteLine($"[tensor] block {block.Index} HMMA {i}: A's LDSM rows are not U + f(lane) with f strided: " + uniformity.Describe(rows, 0));
+                            Console.Error.WriteLine($"[tensor] block {block.Index} HMMA {i}: A's LDSM rows are not U + f(lane) with f strided, and A is not its four matrices: " + uniformity.Describe(rows, 0));
                         }
                     }
 
-                    op.AppendSources([Const(flags), addr, Const(offsets[0]), Const(offsets[1]), Const(offsets[2]), Const(offsets[3]), Const(stride)]);
+                    // B a layer's activations, transposed by MOVM.MT88 (agl's NDSR: 2,985 of its 2,986 MOVMs in Ocarina of Time's agl_ndsr.pck): the Metal body stores the
+                    // registers before the move where it stores B and loads B without the transpose, which is the same matrix, and the move's shuffles go unused
+                    Operand bx0 = Const(0), bx1 = Const(0);
+
+                    if (MovedFrom(op.GetSource(7)) is Operand m0 && MovedFrom(op.GetSource(8)) is Operand m1)
+                    {
+                        flags |= FlagBMovm;
+                        bx0 = m0;
+                        bx1 = m1;
+                    }
+
+                    flagsOf[i] = flags;
+                    extra[i] = [addr, Const(offsets[0]), Const(offsets[1]), Const(offsets[2]), Const(offsets[3]), Const(stride), bx0, bx1];
+                }
+
+                KeepDs(mmas, index, flagsOf);
+
+                for (int i = 0; i < n; i++)
+                {
+                    mmas[i].AppendSources([Const(flagsOf[i]), .. extra[i]]);
+                }
+            }
+        }
+
+        // A that is the D of two earlier calls of the block, as a layer of a network takes the one before it (agl's NDSR: 4,130 of the 5,257 HMMAs of Ocarina of
+        // Time's 61 networks that took their A through the scratch): A's registers are D0, D1 of call x (A's rows 0-15 at k 0-7) and D0, D1 of call y (k 8-15), so its
+        // four matrices are x's two D matrices and y's, which those calls keep in keep slots (FlagDKeep) and it takes from there (FlagAFromD), the same halves.
+        // A keep slot is held from its call to the last that takes it; a D whose call finds no free slot goes through the registers, and so do the calls that take it
+        private static void KeepDs(List<Operation> mmas, Dictionary<Operation, int> index, int[] flags)
+        {
+            int n = mmas.Count;
+            int[] x = new int[n], y = new int[n], last = new int[n];
+            Array.Fill(x, -1);
+            Array.Fill(y, -1);
+            Array.Fill(last, -1);
+
+            int Producer(Operand d0, Operand d1, int before)
+            {
+                return d0.Type == OperandType.LocalVariable && d0.AsgOp is Operation p && index.TryGetValue(p, out int j) && j < before &&
+                    p.GetDest(0) == d0 && p.GetDest(1) == d1 && (flags[j] & FlagDSlot) == 0 ? j : -1;
+            }
+
+            for (int i = 0; i < n; i++)
+            {
+                if ((flags[i] & (FlagAReuse | FlagADirect | FlagAGather)) != 0)
+                {
+                    continue;
+                }
+
+                Operation op = mmas[i];
+                int px = Producer(op.GetSource(3), op.GetSource(4), i), py = Producer(op.GetSource(5), op.GetSource(6), i);
+
+                if (px >= 0 && py >= 0)
+                {
+                    x[i] = px;
+                    y[i] = py;
+                    last[px] = i;
+                    last[py] = Math.Max(last[py], i);
+                }
+            }
+
+            // Slots in the calls' order, each free again after the last call that takes it
+            int[] slot = new int[n];
+            int[] freeAfter = new int[KeepSlots];
+            Array.Fill(slot, -1);
+            Array.Fill(freeAfter, -1);
+
+            for (int j = 0; j < n; j++)
+            {
+                if (last[j] < 0)
+                {
+                    continue;
+                }
+
+                int s = Array.FindIndex(freeAfter, f => f < j);
+
+                if (s >= 0)
+                {
+                    slot[j] = s;
+                    freeAfter[s] = last[j];
+                }
+            }
+
+            bool[] fromD = new bool[n];
+
+            for (int i = 0; i < n; i++)
+            {
+                if (x[i] >= 0 && slot[x[i]] >= 0 && slot[y[i]] >= 0)
+                {
+                    flags[i] |= FlagAFromD | slot[x[i]] << 12 | slot[y[i]] << 17;
+                    fromD[i] = true;
+                }
+                else if ((flags[i] & FlagAReuse) != 0 && i > 0)
+                {
+                    fromD[i] = fromD[i - 1];   // its A is the previous call's, which took it from the keep slots
+                }
+            }
+
+            for (int j = 0; j < n; j++)
+            {
+                if (slot[j] < 0)
+                {
+                    continue;
+                }
+
+                // Kept only where a call takes it from the slot
+                bool taken = false;
+
+                for (int i = j + 1; i < n && !taken; i++)
+                {
+                    taken = (flags[i] & FlagAFromD) != 0 && (x[i] == j || y[i] == j);
+                }
+
+                if (!taken)
+                {
+                    continue;
+                }
+
+                flags[j] |= FlagDKeep | slot[j] << 22;
+
+                // Registers not written: every use of D is an A of a call that takes A from the keep slots (or keeps such a call's A)
+                bool onlyA = true;
+
+                foreach (Operand d in new[] { mmas[j].GetDest(0), mmas[j].GetDest(1) })
+                {
+                    foreach (INode use in d.UseOps)
+                    {
+                        if (use is not Operation u || !index.TryGetValue(u, out int k) || !fromD[k])
+                        {
+                            onlyA = false;
+                            break;
+                        }
+
+                        for (int src = 0; src < u.SourcesCount; src++)
+                        {
+                            if (u.GetSource(src) == d && (src < 3 || src > 6))
+                            {
+                                onlyA = false;
+                            }
+                        }
+                    }
+                }
+
+                if (onlyA)
+                {
+                    flags[j] |= FlagDKeepOnly;
                 }
             }
         }
@@ -218,6 +391,11 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             if (operation.Inst == Instruction.MatrixLoad)
             {
                 return LowerLoad(context, node, operation);
+            }
+
+            if (operation.Inst == Instruction.MatrixMove)
+            {
+                return LowerMove(context, node, operation);
             }
 
             if (operation.Inst != Instruction.MatrixMultiplyAdd)
@@ -281,6 +459,31 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             return last;
         }
 
+        // MatrixMove (the matrix) → InstEmit.MovmLane, as InstEmitAmpereTensor.AMovm emits it outside compute shaders
+        private static LinkedListNode<INode> LowerMove(TransformContext context, LinkedListNode<INode> node, Operation operation)
+        {
+            EmitterContext emit = new();
+            Operand lane = emit.Load(StorageKind.Input, IoVariable.SubgroupLaneId);
+
+            if (context.GpuAccessor.QueryHostSubgroupSize() > 32)
+            {
+                lane = emit.BitwiseAnd(lane, Const(0x1f));
+            }
+
+            emit.Copy(operation.Dest, InstEmit.MovmLane(emit, lane, operation.GetSource(0)));
+
+            LinkedListNode<INode> last = node;
+
+            foreach (Operation op in emit.GetOperations())
+            {
+                last = node.List.AddBefore(node, op);
+            }
+
+            Utils.DeleteNode(node, operation);
+
+            return last;
+        }
+
         // Whether an operation may write shared memory, or let the other subgroups' writes show (a barrier); a call is taken to do either
         private static bool WritesShared(Operation op)
         {
@@ -328,6 +531,25 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
             }
 
             return true;
+        }
+
+        // The register a MatrixMove transposed into x, or null
+        private static Operand MovedFrom(Operand x)
+        {
+            return x.Type == OperandType.LocalVariable && x.AsgOp is Operation def && def.Inst == Instruction.MatrixMove ? def.GetSource(0) : null;
+        }
+
+        // A's four registers are four different matrices of their LDSM (so it is an LDSM.x4, whose 32 lanes all hold a row address)
+        private static bool DistinctMatrices(Operation[] loads)
+        {
+            int seen = 0;
+
+            foreach (Operation l in loads)
+            {
+                seen |= 1 << l.GetSource(3).Value;
+            }
+
+            return seen == 0xf;
         }
 
         // The MatrixLoads of A's four registers, all of one LDSM (the same row address and mode), or null
@@ -647,6 +869,7 @@ namespace Ryujinx.Graphics.Shader.Translation.Transforms
                     case Instruction.ExponentB2:
                     case Instruction.LogarithmB2:
                     case Instruction.Sine:
+                    case Instruction.HyperbolicTangent:
                     case Instruction.Cosine:
                     case Instruction.IsNan:
                     case Instruction.PackHalf2x16:

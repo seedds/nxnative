@@ -10,6 +10,7 @@ targets:
       - path: Sources
       - path: ../../Sources/DmHostingController.swift
       - path: ../../Sources/GameMenu.swift
+      - path: ../../Sources/PrewarmUpload.swift
       - path: ../../Sources/LauncherSettings.swift
       - path: ../../Sources/DmGamepad.m
       - path: ../../Sources/front_ios.m
@@ -22,6 +23,9 @@ targets:
       - sdk: QuartzCore.framework
       - sdk: Metal.framework
       - sdk: AVFAudio.framework
+      - sdk: Photos.framework
+      - sdk: ImageIO.framework
+      - sdk: UniformTypeIdentifiers.framework
     info:
       path: Info.plist
       properties:

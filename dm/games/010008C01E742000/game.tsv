@@ -1,0 +1,38 @@
+# Pokémon Friends, Switch update 1.1.5. Unity 2022.3.62f1 IL2CPP, FMOD, Nintendo SDK 19.3.11.
+
+# ---- Identity ----
+title_id	010008C01E742000
+program_id	010008C01E742000
+
+# ---- App ----
+name	Pokémon Friends
+ipa	PokemonFriends.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.1.5	main=c5ae01065f780fbaaf851873f9d5b609	subsdk0=bda3d43bac6b09f2d7ea324437c728a3	sdk=df7a3960c74c3a4803f826c587153252
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.bundle:.dat:.json:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Cap the SDK allocator's address region and keep the Switch memory pool for the game's graphics quality check.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+stdalloc_cap	0x40000000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero at boot. Use that mode for offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Pokémon Friends shaders

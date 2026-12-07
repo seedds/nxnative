@@ -2,6 +2,7 @@ using Ryujinx.Graphics.Shader.Translation;
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Numerics;
 using System.Runtime.CompilerServices;
 using static Ryujinx.Graphics.Shader.IntermediateRepresentation.OperandHelper;
 
@@ -15,6 +16,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
             public FeatureFlags UsedFeatures { get; private set; }
             public byte ClipDistancesWritten { get; private set; }
             public int Cb1DataSize { get; private set; }
+            public int Cb1AvailableSize => _gpuAccessor.QueryConstantBuffer1Size();
 
             private readonly IGpuAccessor _gpuAccessor;
 
@@ -185,7 +187,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
                     }
 
                     // Try to find targets for BRX (indirect branch) instructions.
-                    hasNewTarget = FindBrxTargets(context, blocks, GetBlock);
+                    hasNewTarget = FindBrxTargets(context, currentFunction.Address, blocks, GetBlock);
 
                     // If we discovered new branch targets from the BRX instruction,
                     // we need another round of decoding to decode the new blocks.
@@ -299,6 +301,10 @@ namespace Ryujinx.Graphics.Shader.Decoders
                         break;
                     case InstName.Shfl:
                         context.SetUsedFeature(FeatureFlags.Shuffle);
+                        break;
+                    case InstName.Sam:
+                    case InstName.Ram:
+                        context.SetUsedFeature(FeatureFlags.SampleMask);
                         break;
                     case InstName.S2r:
                         SetDirectCbeUses(definitions, context, new InstS2r(opCode).SReg);
@@ -547,7 +553,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
             return condOp.Pred == RegisterConsts.PredicateTrueIndex && !condOp.PredInv;
         }
 
-        private static bool FindBrxTargets(Context context, IEnumerable<Block> blocks, Func<ulong, Block> getBlock)
+        private static bool FindBrxTargets(Context context, ulong functionAddress, IEnumerable<Block> blocks, Func<ulong, Block> getBlock)
         {
             bool hasNewTarget = false;
 
@@ -565,7 +571,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
                     // An indirect branch could go anywhere,
                     // try to get the possible target offsets from the constant buffer.
-                    (int cbBaseOffset, int cbOffsetsCount) = FindBrxTargetRange(block, opBrx.SrcA);
+                    (int cbBaseOffset, int cbOffsetsCount) = FindBrxTargetRange(context, functionAddress, block, opBrx.SrcA);
 
                     if (cbOffsetsCount != 0)
                     {
@@ -590,7 +596,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
             return hasNewTarget;
         }
 
-        private static (int, int) FindBrxTargetRange(Block block, int brxReg)
+        private static (int, int) FindBrxTargetRange(Context context, ulong functionAddress, Block block, int brxReg)
         {
             // Try to match the following pattern:
             //
@@ -606,7 +612,8 @@ namespace Ryujinx.Graphics.Shader.Decoders
 
             HashSet<Block> visited = [];
 
-            BlockLocation ldcLocation = FindFirstRegWrite(visited, new BlockLocation(block, block.OpCodes.Count - 1), brxReg);
+            BlockLocation brxLocation = new(block, block.OpCodes.Count - 1);
+            BlockLocation ldcLocation = FindFirstRegWrite(visited, brxLocation, brxReg);
             if (ldcLocation.Block == null || ldcLocation.Block.OpCodes[ldcLocation.Index].Name != InstName.Ldc)
             {
                 return (0, 0);
@@ -633,9 +640,29 @@ namespace Ryujinx.Graphics.Shader.Decoders
             }
 
             BlockLocation imnmxLocation = FindFirstRegWrite(visited, shlLocation, opShl.SrcA);
-            if (imnmxLocation.Block == null || !imnmxLocation.IsImmInst(InstName.Imnmx))
+            if (imnmxLocation.Block == null || imnmxLocation.Op.Name != InstName.Imnmx)
             {
                 return (0, 0);
+            }
+
+            if (!imnmxLocation.IsImmInst(InstName.Imnmx))
+            {
+                // An unsigned min with a runtime constant-buffer operand can still be bounded by its register operand.
+                // Match the load, shift and min in the branch's block and prove the register bound on every incoming path.
+                InstImnmxC min = new(imnmxLocation.Op.RawOpCode);
+                int tableBase = opLdc.CbufOffset;
+                if (imnmxLocation.Op.Props.HasFlag(InstProps.Rb) || min.Signed || min.SrcPred != RegisterConsts.PredicateTrueIndex || min.SrcPredInv || min.XMode != 0 ||
+                    opLdc.LsSize != LsSize2.B32 || (tableBase & 3) != 0 || (short)tableBase < 0 ||
+                    !IsLastUnconditionalWrite(imnmxLocation, shlLocation, opShl.SrcA) ||
+                    !IsLastUnconditionalWrite(shlLocation, ldcLocation, opLdc.SrcA) ||
+                    !IsLastUnconditionalWrite(ldcLocation, brxLocation, brxReg) ||
+                    !TryFindRegisterLimit(imnmxLocation, functionAddress, min.SrcA, out uint limit) ||
+                    (ulong)tableBase + ((ulong)limit + 1) * 4 > (ulong)context.Cb1AvailableSize)
+                {
+                    return (0, 0);
+                }
+
+                return (tableBase, (int)limit + 1);
             }
 
             GetOp<InstImnmxI>(imnmxLocation, out InstImnmxI opImnmx);
@@ -648,6 +675,100 @@ namespace Ryujinx.Graphics.Shader.Decoders
             return (opLdc.CbufOffset, opImnmx.Imm20 + 1);
         }
 
+        private static bool IsLastUnconditionalWrite(BlockLocation definition, BlockLocation use, int register)
+        {
+            if (definition.Block != use.Block || !IsUnconditionalWrite(definition.Op, register))
+            {
+                return false;
+            }
+
+            return LastRegisterWrite(use, register) == definition.Index;
+        }
+
+        private static bool TryFindRegisterLimit(BlockLocation use, ulong functionAddress, int register, out uint limit)
+        {
+            limit = 0;
+            if (register == RegisterConsts.RegisterZeroIndex)
+            {
+                return true;
+            }
+
+            bool found = false;
+            Stack<BlockLocation> pending = new();
+            HashSet<Block> visited = [];
+            pending.Push(use);
+
+            while (pending.TryPop(out BlockLocation location))
+            {
+                Block block = location.Block;
+                int index = LastRegisterWrite(location, register);
+                if (index >= 0)
+                {
+                    InstOp write = block.OpCodes[index];
+                    InstMov32i move = new(write.RawOpCode);
+                    if (write.Name != InstName.Mov32i || !IsUnconditionalWrite(write, register) || move.QuadMask != 0xf)
+                    {
+                        return false;
+                    }
+
+                    limit = Math.Max(limit, (uint)move.Imm32);
+                    found = true;
+                    continue;
+                }
+
+                if (block.Address == functionAddress || block.Predecessors.Count == 0)
+                {
+                    return false;
+                }
+
+                foreach (Block predecessor in block.Predecessors)
+                {
+                    if (visited.Add(predecessor))
+                    {
+                        pending.Push(new BlockLocation(predecessor, predecessor.OpCodes.Count));
+                    }
+                }
+            }
+
+            return found;
+        }
+
+        private static bool IsUnconditionalWrite(InstOp op, int register)
+        {
+            return register != RegisterConsts.RegisterZeroIndex && op.Props.HasFlag(InstProps.Rd) &&
+                (byte)op.RawOpCode == register && IsUnconditional(ref op);
+        }
+
+        private static int LastRegisterWrite(BlockLocation use, int register)
+        {
+            for (int i = use.Index - 1; i >= 0; i--)
+            {
+                InstOp op = use.Block.OpCodes[i];
+                if (op.Name == InstName.Cal || WritesToRegister(op, register))
+                {
+                    return i;
+                }
+
+                // Account for consecutive destinations that aren't encoded as separate register operands.
+                int width = op.Name switch
+                {
+                    InstName.TexB => BitOperations.PopCount((uint)new InstTexB(op.RawOpCode).WMask),
+                    InstName.Tex => BitOperations.PopCount((uint)new InstTex(op.RawOpCode).WMask),
+                    InstName.Ald or InstName.Ldc or InstName.Ldg or InstName.Ldl or InstName.Lds or
+                    InstName.Suld or InstName.SuldB or InstName.SuldD or InstName.SuldDB => 4,
+                    InstName.Dadd or InstName.Dfma or InstName.Dmnmx or InstName.Dmul or InstName.F2f or InstName.I2f or InstName.Cs2r => 2,
+                    _ => op.Props.HasFlag(InstProps.Tex) ? 4 : 1,
+                };
+                if ((op.Props.HasFlag(InstProps.Rd) && (uint)(register - (byte)op.RawOpCode) < (uint)width) ||
+                    (op.Props.HasFlag(InstProps.Rd2) && register == (byte)(op.RawOpCode >> 28) + 1))
+                {
+                    return i;
+                }
+            }
+
+            return -1;
+        }
+
         private static void GetOp<T>(BlockLocation location, out T op) where T : unmanaged
         {
             ulong rawOp = location.Block.OpCodes[location.Index].RawOpCode;
@@ -658,6 +779,7 @@ namespace Ryujinx.Graphics.Shader.Decoders
         {
             public Block Block { get; }
             public int Index { get; }
+            public InstOp Op => Block.OpCodes[Index];
 
             public BlockLocation(Block block, int index)
             {

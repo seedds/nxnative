@@ -24,7 +24,7 @@ There is no game-specific patch, and only v131072's build row. Base v0 (main bui
 
 ## Shaders
 
-2,856 in [`shader_map.tsv`](shader_map.tsv): 1,483 vertex, 1,305 pixel, 68 compute; 2,828 one per archive member, no task or mesh shaders, and the rest from the two NDSR upscaler networks embedded in `VIPR` containers. All of them translate. A build takes about 4 minutes in all on an M4 Pro. Each member is the engine's shader binary (`_vrender_shader_binary_t`), read as a single-stage program and paired at draw time (`separable_pairs`: 1,480 cover pairs).
+2,856 in `shader_map.tsv`: 1,483 vertex, 1,305 pixel, 68 compute; 2,828 one per archive member, no task or mesh shaders, and the rest from the two NDSR upscaler networks embedded in `VIPR` containers. All of them translate. A build takes about 4 minutes in all on an M4 Pro. Each member is the engine's shader binary (`_vrender_shader_binary_t`), read as a single-stage program and paired at draw time (`separable_pairs`: 1,480 cover pairs).
 
 ### Pipeline prewarm
 
@@ -32,7 +32,7 @@ The 1,480 cover pairs supply the linker with all the fragment input locations it
 
 On v131072 with an M4 Pro, macOS 27.2.1 and Xcode 27.2, the run from a fresh save and device cache compiled 377 render bases between the first frame and clearing the tutorial ring gate. The prebaked replay, also from a fresh save and cache, compiled 2 bases in play, both for the unrecorded prologue pair `a24aa4c63498e731` / `7f62c7365c44ca42`. Both runs cleared the same gate. The replay used retimed steering and two extra attempts. NX18's separate M4 Max run reported 346 in-play compiles on its title-to-ring-course route. [NX18 baseline](https://github.com/kencalx/NX18/commit/72c84bd43102129eefcd83ad8729495d832f75df)
 
-The [prewarm seed](pso_manifest.tsv) has 326 shader rows, 226 render pipeline rows and 13 compute rows in capture order, including the start of the next lesson. The diagnostic prebake added 34.9 MiB. On replay, the 1.44 s prepare step loaded 195 archived bases and compiled one before the first frame.
+The [prewarm seed](pso_manifest.tsv.gz) has 326 shader rows, 226 render pipeline rows and 13 compute rows in capture order, including the start of the next lesson. The diagnostic prebake added 34.9 MiB. On replay, the 1.44 s prepare step loaded 195 archived bases and compiled one before the first frame.
 
 The normal Mac app build added a 34.2 MiB prewarm archive, with three captures timing out while waiting on concurrent use of the same shader function. The packaged app reached the title from a fresh save and cache. Its 1.16 s prepare step loaded 193 bases and compiled three before the first frame.
 
@@ -41,6 +41,8 @@ The normal Mac app build added a 34.2 MiB prewarm archive, with three captures t
 Docked, every 3D target was 768x432 from the first frame of the title to the tutorial: MetalFX stands in for DLSS at 768x432 to 768x432, the game's NDSR compute networks take that to 1536x864, and the result reaches the 3840x2160 swap chain, whose top-left 1920x1080 holds the picture. The game's own defaults give the reason for the figure, not the cause: `render.dynres_min_scale_x` is 0.5 and `max` 1.0, so 768x432 is the minimum of a 1536x864 base, at 6 to 11 ms of GPU time a frame on the M4 Pro. Segment timestamps (the profile key `gpu_timestamps segment` then, the host's default since) changed nothing, with the GPU's idle gaps still counted. Resolved, the cause of the docked size: the host answered graphics scale tier 1 docked, and the game renders 0.8 times smaller below tier 0 (byte +0xa of its mode event, `main+0xba69970`): 768x432 for its 1920x1080 window where tier 0 gives 960x540, its handheld size. The host now answers tier 0 in both modes ([The graphics scale does not follow the operation mode](../../../docs/reference/services.md#the-graphics-scale-does-not-follow-the-operation-mode)). Peppy's close-up 65 s into the intro has a mean luminance gradient (x1000 at 1080p) of 5.8 in console footage, 5.3 with tier 0 and 4.6 with tier 1. The sizes and gradients were measured on a build of the PR author's fork, not on `main`.
 
 The shipped Switch 2 configuration sets `render.resolution_scale_console=0.5` and selects NDSR (`render.main_upscaler_console=3`). At a 1920x1080 window and graphics scale tier 0, the game renders its 3D scene at 960x540 and upscales it to 1080p. [Issue #2895](https://github.com/seedds/nxnative/issues/2895#finding-2-why-the-3d-is-960x540-the-games-own-settings)
+
+`DM_UPSCALER=metalfx` draws the dispatched no-curve NDSR variant (`ddc729bcdb4c8df9`, sRGB-encoded `RGBA16F` → `RGBA8_SRGB` image) with MetalFX's spatial scaler ([An upscaler's colour read from its code](../../../docs/reference/rendering.md#an-upscalers-colour-read-from-its-code)). On a base M4 (10-core GPU, 16 GB, 960x540 docked, same-process A/B with `DM_UPSCALER=ab` in [PR #2340](https://github.com/seedds/nxnative/pull/2340)), GPU mean per frame fell 7.32 → 6.69 ms at the title (8 pairs), 10.10 → 8.67 ms in the prologue (6 pairs) and 7.36 → 7.04 ms in the tutorial ring course (2 pairs), with the 60/30 fps cap unchanged (headroom, not frames).
 
 ### Opt-in 4K on the Mac
 
@@ -58,7 +60,7 @@ On a display running at 3840x2160 or higher, add `DM_OPMODE=1 DM_ROMFS_OVERLAY="
 
 ## Driving it on the Mac
 
-`python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command. Headless, through `DM_CTL`: the title is up about 40 s after boot and `A` starts the game. The prologue cinematic follows, about 4 minutes on every run (a save holds no progress yet, and skipping it was not tried), then the tutorial's first question, about 300 s after boot: `LDown`, `A` answers no. Before the VI fix, shots of the 3840x2160 swapchain showed the 1920x1080 picture in the top-left quarter. A `shot` takes about 165 ms: a hitch every few seconds in a run that takes them is the shot's.
+`python3 scripts/build_ipa_from_nsp.py <folder> --platform mac` builds the Mac shaders and the host and prints the run command. Headless, through `DM_CTL`: the title is up about 40 s after boot (45–50 s on a base M4) and `A` starts the game. The prologue cinematic follows, about 4 minutes on every run (a save holds no progress yet, and skipping it was not tried), then the tutorial's first question, about 300 s after boot (330 s on a base M4): `LDown`, `A` answers no. [`bench.tsv`](bench.tsv) holds repeatable `tutorial-flight` and `title` routes for `scripts/bench.py`. Before the VI fix, shots of the 3840x2160 swapchain showed the 1920x1080 picture in the top-left quarter. A `shot` takes about 165 ms: a hitch every few seconds in a run that takes them is the shot's.
 
 DLSS alpha control (2026-11-17, M6, macOS 27.2, Xcode 27.2): a fresh save, `DM_KEYS=30:A`, 75 seconds, screenshots at 60 and 68 seconds. The title only creates and resizes the network on this build; the prologue evaluates MetalFX at 960x540 to 960x540, sRGB RGBA8 colour into RGBA16F with an R8 reactive mask. This exposed the [alpha pass taking the original builder's size](../../../docs/reference/rendering.md#metalfxs-dlss-stand-in-preserves-alpha). With its extent matched to RGB, the candidate reached frame 3042 with no new red-line kinds and both screenshots within the harness thresholds against main `233e68b8`. The harness reports PASS with a known baseline issue: profile depth `gl` disagrees with observed `zero`, so this is not clean archive/profile validation. Both runs were marked busy; their frame-time numbers are not a performance comparison. The temporary regression route was not retained.
 
@@ -82,6 +84,9 @@ DLSS alpha control (2026-11-17, M6, macOS 27.2, Xcode 27.2): a fresh save, `DM_K
 - [Ampere BMSK and the read of a covered pixel](../../../docs/reference/shaders.md#ampere-bmsk-and-the-read-of-a-covered-pixel): the last 3 shaders, `58046f286de779e1`, `46040940ce0fd49b` and `826168691af2e211`, none asked for in play so far.
 - [Compute pipelines compiled at first use](../../../docs/reference/shaders.md#compute-pipelines-compiled-at-first-use): 233 compute pipelines in the app's archive, none built at the title.
 - [Compute pipelines outside the bundled archive built at every start](../../../docs/reference/shaders.md#compute-pipelines-outside-the-bundled-archive-built-at-every-start): the second headless start took its 8 from the device's archive.
+- [A frame throttle steered by the layer's flips](../../../docs/reference/frame-rate.md#a-frame-throttle-steered-by-the-layers-flips): the throttle sleeping out its own frame headless: 34.3 → 33.4 ms frames, 27.7 → 28.7 fps in the prologue cinematic.
+- [A covered window's presents follow the host's clock](../../../docs/reference/frame-rate.md#a-covered-windows-presents-follow-the-hosts-clock): 333 ms frames while the player typed in another app.
+- [An upscaler's colour read from its code](../../../docs/reference/rendering.md#an-upscalers-colour-read-from-its-code): `ddc729bcdb4c8df9` (no-curve NDSR variant, sRGB-encoded `RGBA16F` → `RGBA8_SRGB` image) drawn by MetalFX as `UP_COLOR_SAME`.
 
 ## Open
 

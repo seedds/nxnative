@@ -46,7 +46,7 @@ On the Mac, on the small layout, through the first battle: 4.2 GB resident with 
 - `Vermillion/Content/Paks/Vermillion-Switch.ucas` / `.utoc` (6.9 GB, TOC version 3, Oodle in 256 KB blocks, not encrypted, 56,109 chunks: 52,123 export bundles and 3,985 bulk data) hold the cooked packages. `Vermillion-Switch.pak` (version 11, 477 MB, 4,461 files, index not encrypted) holds the rest: Wwise banks and `.wem` files, fonts, localization, configs and the global shader cache. 111 `.bk2` movies lie loose in the RomFS.
 - Shaders: 45,824 unique (13,581 vertex, 28,296 pixel, 3,814 compute, 133 geometry), inline in the export bundles: [Unreal Engine 4.27 shaders inline in IoStore export bundles](../../../docs/reference/shaders.md#unreal-engine-427-shaders-inline-in-iostore-export-bundles). The split takes 39 s. A first full Mac build compiles them in about 45 minutes on an M6 (10 GB of libraries).
 - The movies draw through a material, `Vermillion/Content/UI/Movie/MovieBinkMaterial.uasset`, so no shader of their own had to be found.
-- Prewarm list ([`pso_manifest.tsv`](pso_manifest.tsv), 3,883 lines): recorded on the Mac with prewarm off over the boot, the opening movie, the title, a new game, the beach, a load of the autosave, the walk to the first battle, the battle and its results.
+- Prewarm list ([`pso_manifest.tsv`](pso_manifest.tsv.gz), 3,883 lines): recorded on the Mac with prewarm off over the boot, the opening movie, the title, a new game, the beach, a load of the autosave, the walk to the first battle, the battle and its results.
 
 ## Sound
 

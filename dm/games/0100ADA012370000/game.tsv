@@ -1,0 +1,35 @@
+# Shantae: Risky's Revenge - Director's Cut 1.01 (WayForward, SDK 9.3.1, NVN).
+
+# ---- Identity ----
+title_id	0100ADA012370000
+program_id	0100ADA012370000
+
+# ---- App ----
+name	Shantae: Risky's Revenge - Director's Cut
+ipa	ShantaeRiskysRevengeDirectorsCut.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.01	main=f139ec48132e8b34fff50bd92f2fb165	subsdk0=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	global.pak
+zip_store	.bank:.mp4:.pak:.metallib
+
+# ---- Memory ----
+# The SDK reads the application pool and opens a 0xa7a00000-byte heap.
+# The host charges main's 537 MB of bss as used memory before startup.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# main.npdm declares zero bytes of system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+# The GLSLC scan finds the precompiled NVN programs inside _wfshaders.pak.
+shader_groups	/=romfs
+shader_note	Shantae: Risky's Revenge - Director's Cut shaders

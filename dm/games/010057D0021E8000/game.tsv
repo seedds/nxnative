@@ -1,0 +1,26 @@
+# Shovel Knight: Treasure Trove 4.2, Nintendo SDK 6.5.0, NVN 53.310.
+title_id	010057D0021E8000
+program_id	010057D0021E8000
+name	Shovel Knight: Treasure Trove
+ipa	ShovelKnightTreasureTrove.ipa
+app_category	public.app-category.games
+
+build	v458752	4.2	main=ae1c6004c5fe6360b25e5d19995d651f	subsdk0=8d073b25b9abda677e6967cef9ef6070	sdk=b2872a7bcc589969fb7afb8e372414e4
+package	v458752
+shader_versions	v458752
+
+# main calls the GLSLC compiler in subsdk0.
+modules	main subsdk0 sdk
+romfs_marker	battle_global_free.pak
+zip_store	.ogg:.metallib
+
+# The Mac boot requested 3.14 GiB of heap in a 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares no system resource memory.
+sys_resource	0x0
+
+shader_groups	/sfx/=sfx /music/=music /vo/=vo
+shader_note	Shovel Knight: Treasure Trove shaders

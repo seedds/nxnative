@@ -1,0 +1,34 @@
+# Bluey's Quest For The Gold Pen, Switch update 1.0.4.
+
+# ---- Identity ----
+title_id	0100EF802631A000
+program_id	0100EF802631A000
+
+# ---- App ----
+name	Bluey's Quest For The Gold Pen
+ipa	BlueysQuestForTheGoldPen.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.4	main=b2b8eed13a2ccfe377ee206e2752d55d	subsdk0=1e59dde5383b9cfb60f3e67e92add78b	sdk=a5813da32d12ef17099152ca79c9b24d
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Bluey's Quest For The Gold Pen shaders

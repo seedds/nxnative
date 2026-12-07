@@ -1,0 +1,38 @@
+# The Sokoban 1.0.0 (Switch, v0), Unity 2019.4.28f1 IL2CPP, SDK 11.4.3, NVN 55.15.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	01003B4015BE4000
+program_id	01003B4015BE4000
+
+# ---- App ----
+name	The Sokoban
+ipa	TheSokoban.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=341924281f109743bb18f35fa1c437cd	subsdk0=507f19d1240d09d00992248e8a0fd77e	sdk=2d369d9999e3e10e665106f840ffff9b
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity uses address regions in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets near = 0. Use that depth mode for the offline pipeline bases.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	The Sokoban shaders

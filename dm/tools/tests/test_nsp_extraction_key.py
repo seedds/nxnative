@@ -8,6 +8,7 @@ import importlib.util
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -15,11 +16,14 @@ from unittest import mock
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/tools'))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 import romfs_image  # noqa: E402
+from test_nsp_nup import npdm, write_nup  # noqa: E402
 spec = importlib.util.spec_from_file_location('build_ipa_from_nsp', REPO / 'scripts/build_ipa_from_nsp.py')
 if spec is None or spec.loader is None: raise ImportError('scripts/build_ipa_from_nsp.py')
 nsp = importlib.util.module_from_spec(spec); spec.loader.exec_module(nsp)
 APP = 0x0100AAAA00000000
+VER = 65536
 
 
 class Inputs(unittest.TestCase):
@@ -129,10 +133,85 @@ class Program(Inputs):
         st = self.upd.stat(); os.utime(self.upd, ns=(st.st_atime_ns, st.st_mtime_ns + 10**9))
         self.assertEqual(self.program(), 'run 3')             # a good copy of the same name and size
 
-    def test_a_nup_or_dump_folder_is_not_taken_for_an_extraction(self):
+    def make_dump(self, name='dump', *, tid=APP, main=b'dump main', marker='dump romfs'):
+        dump = self.tmp / name
+        upd = dump / f'updates/{VER}'
+        (upd / 'exefs').mkdir(parents=True); (upd / 'romfs/CPK').mkdir(parents=True)
+        (upd / 'exefs/main').write_bytes(main)
+        (upd / 'exefs/main.npdm').write_bytes(npdm(tid))
+        (upd / 'romfs/CPK/ALL_ASIA.CPK').write_text(marker)
+        return dump, upd
+
+    def make_nup(self, name='game.nup', *, tid=APP, main=b'nup main', marker=b'nup romfs'):
+        path = self.tmp / name
+        base_tree = {'exefs': {'main': b'base main', 'main.npdm': npdm(tid)}, 'romfs': {'CPK/ALL_ASIA.CPK': b'base romfs'}}
+        upd_tree = {'exefs': {'main': main, 'main.npdm': npdm(tid)}, 'romfs': {'CPK/ALL_ASIA.CPK': marker}}
+        write_nup(path, [(0, tid, 0, base_tree, b''), (1, tid + 0x800, VER, upd_tree, b'')])
+        return path
+
+    def test_standalone_dump_cli_invalidates_extract_key(self):
         self.assertEqual(self.program(), 'run 1')
-        (self.dst / 'extract.key').unlink()                    # what extract_nup and extract_dump do before they write the folder
+        dump, _ = self.make_dump()
+        r = subprocess.run([sys.executable, str(REPO / 'scripts/pack_dump.py'), str(dump), '--version', str(VER), '--work-dir', str(self.tmp)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.dst / 'extract.key').exists())
+        self.assertEqual((self.dst / 'ExeFS/main').read_bytes(), b'dump main')
+        self.assertEqual((nsp.rfs.source(self.dst) / 'CPK/ALL_ASIA.CPK').read_text(), 'dump romfs')
         self.assertEqual(self.program(), 'run 2')
+        self.assertEqual(len(self.runs), 2)
+        self.assertEqual((self.dst / 'ExeFS/main').read_text(), 'run 2')
+
+    def test_standalone_nup_cli_invalidates_extract_key(self):
+        self.assertEqual(self.program(), 'run 1')
+        nup_path = self.make_nup()
+        r = subprocess.run([sys.executable, str(REPO / 'scripts/pack_nup.py'), str(nup_path), '--version', str(VER), '--work-dir', str(self.tmp)], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertFalse((self.dst / 'extract.key').exists())
+        self.assertEqual((self.dst / 'ExeFS/main').read_bytes(), b'nup main')
+        self.assertEqual((nsp.rfs.source(self.dst) / 'CPK/ALL_ASIA.CPK').read_text(), 'nup romfs')
+        self.assertEqual(self.program(), 'run 2')
+        self.assertEqual(len(self.runs), 2)
+        self.assertEqual((self.dst / 'ExeFS/main').read_text(), 'run 2')
+
+    def test_preflight_rejection_preserves_extract_key_and_outputs(self):
+        self.assertEqual(self.program(), 'run 1')
+        key_before = (self.dst / 'extract.key').read_text()
+        _, bad_dump = self.make_dump('bad_dump', tid=APP + 0x2000)
+        with self.assertRaises(nsp.pack_dump.Error):
+            nsp.pack_dump.pack_version(bad_dump, APP, self.dst, say=lambda s: None)
+        bad_nup = self.make_nup('bad.nup', tid=APP + 0x2000)
+        with nsp.pack_nup.Nup(bad_nup) as n:
+            _, base, vers, _ = nsp.pack_nup.scan(n)
+            with self.assertRaises(nsp.pack_nup.Error):
+                nsp.pack_nup.pack_version(n, vers[VER], base, APP, self.dst, say=lambda s: None)
+        self.assertEqual((self.dst / 'extract.key').read_text(), key_before)
+        self.assertEqual((self.dst / 'ExeFS/main').read_text(), 'run 1')
+        self.assertEqual(self.program(), 'run 1')
+        self.assertEqual(len(self.runs), 1)
+
+    def test_mid_write_failure_clears_extract_key_for_clean_retry(self):
+        # Dump writer fails after updating ExeFS: extract.key must already be gone so the NSP re-extracts cleanly.
+        self.assertEqual(self.program(), 'run 1')
+        _, upd = self.make_dump('fail_dump')
+        with mock.patch.object(nsp.pack_dump, 'pack', side_effect=nsp.pack_dump.Error('disk full')), self.assertRaises(nsp.pack_dump.Error):
+            nsp.pack_dump.pack_version(upd, APP, self.dst, say=lambda s: None)
+        self.assertFalse((self.dst / 'extract.key').exists())
+        self.assertEqual((self.dst / 'ExeFS/main').read_bytes(), b'dump main')
+        self.assertEqual(self.program(), 'run 2')
+        self.assertEqual(len(self.runs), 2)
+        self.assertEqual((self.dst / 'ExeFS/main').read_text(), 'run 2')
+
+        # NUP writer fails after updating ExeFS: same clean invalidation and retry.
+        nup_path = self.make_nup('fail.nup')
+        with nsp.pack_nup.Nup(nup_path) as n:
+            _, base, vers, _ = nsp.pack_nup.scan(n)
+            with mock.patch.object(nsp.pack_nup, 'pack', side_effect=nsp.pack_nup.Error('disk full')), self.assertRaises(nsp.pack_nup.Error):
+                nsp.pack_nup.pack_version(n, vers[VER], base, APP, self.dst, say=lambda s: None)
+        self.assertFalse((self.dst / 'extract.key').exists())
+        self.assertEqual((self.dst / 'ExeFS/main').read_bytes(), b'nup main')
+        self.assertEqual(self.program(), 'run 3')
+        self.assertEqual(len(self.runs), 3)
+        self.assertEqual((self.dst / 'ExeFS/main').read_text(), 'run 3')
 
     def test_a_failed_extraction_keeps_the_old_folder_and_no_key_for_it(self):
         self.assertEqual(self.program(), 'run 1')

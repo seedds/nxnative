@@ -183,5 +183,69 @@ class Toolchain(unittest.TestCase):
                          'dm/tools/lint_c_baseline.tsv was made with another LLVM than lint-c.yml downloads: run lint_c.py tidy --update with that release')
 
 
+class Cache(unittest.TestCase):
+    def test_parse_depfile_handles_continuations_and_escaped_spaces(self):
+        dep = 'dep: a.c b.h \\\n  sub/with\\ space.h c.h\n'
+        self.assertEqual(lint.parse_depfile(dep), ['a.c', 'b.h', 'sub/with space.h', 'c.h'])
+
+    def test_cache_hits_and_invalidates_on_dep_or_config_change(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            src = d / 'foo.c'
+            hdr = d / 'foo.h'
+            src.write_text('#include "foo.h"\nint x;\n')
+            hdr.write_text('int y;\n')
+            cache_dir = d / 'cache'
+            (d / '.clang-tidy').write_text('Checks: -*,bugprone-*\n')
+            (d / 'b.tsv').write_text(
+                '# Made with LLVM 23.1.4.\n'
+                f'foo.c\t{HID[1]}\t1\n'
+            )
+            entry = {'directory': str(d), 'file': str(src), 'arguments': ['clang', '-c', str(src)]}
+            (d / 'compile_commands.json').write_text(json.dumps([entry]))
+            calls = []
+
+            def fake_tidy(tool, f):
+                calls.append(f)
+                return f, [('foo.c', 2, 1, HID[1], 'msg')]
+
+            def run_once():
+                args = mock.Mock(files=[], update=False, rebaseline=False, against=None, report=None, cache_dir=str(cache_dir), jobs=1)
+                version = mock.Mock(stdout='LLVM version 23.1.4\n')
+                with mock.patch.multiple(lint, REPO=d, DB_DIR=d, BASELINE=d / 'b.tsv',
+                                         llvm_tool=lambda name: name, tidy_one=fake_tidy,
+                                         tu_deps=lambda e: [str(src.resolve()), str(hdr.resolve())],
+                                         sdk_identity=lambda: 'sdk-1'), \
+                     mock.patch.object(lint.subprocess, 'run', return_value=version), \
+                     mock.patch.dict(lint.os.environ, {'GITHUB_STEP_SUMMARY': ''}), \
+                     contextlib.redirect_stdout(io.StringIO()) as out:
+                    return lint.tidy(args), out.getvalue()
+
+            rc, out = run_once()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('0 hits, 1 misses', out)
+
+            # Second run with unchanged source + header hits cache without invoking clang-tidy.
+            rc, out = run_once()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 1)
+            self.assertIn('1 hits, 0 misses', out)
+
+            # Modifying an included header invalidates the cached TU.
+            hdr.write_text('int y = 1;\n')
+            rc, out = run_once()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 2)
+            self.assertIn('0 hits, 1 misses', out)
+
+            # Modifying .clang-tidy invalidates the cached TU.
+            (d / '.clang-tidy').write_text('Checks: -*,misc-*\n')
+            rc, out = run_once()
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(len(calls), 3)
+            self.assertIn('0 hits, 1 misses', out)
+
+
 if __name__ == '__main__':
     unittest.main()

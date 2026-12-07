@@ -1,9 +1,9 @@
 """The logic operation (dmsh_logic.py, dmsh_side.py, dmsh_entry.fs_uint): main0's entry point, or main0_u under its constant, reads each colour output's attachment and combines it with what the body returned,
 integer outputs bit for bit and float outputs through their normalized target's bits, the output stays a library that compiles for the Mac and the iPhone, and shaders without colour
 outputs get none. With --fixture <dir>, writes the replay test's shaders (t_logic.m): the base and side libraries and their generated reflection"""
-import ast, collections, json, os, pathlib, re, shutil, struct, subprocess, sys, tempfile, threading, types, unittest
+import ast, collections, json, pathlib, shutil, subprocess, sys, tempfile, types, unittest
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parents[1] / 'tools'))
-import dmsh_abi, dmsh_atomic, dmsh_chain, dmsh_entry, dmsh_fetch, dmsh_logic, dmsh_reflect, dmsh_rewrite, dmsh_side, dmsh_wide
+import dmsh_abi, dmsh_chain, dmsh_entry, dmsh_side
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))   # its sibling test module, also when the file runs alone (python -m unittest <file>, as CI does)
 from test_dmsh_alpha import compile_lib   # noqa: E402
 
@@ -106,32 +106,59 @@ class LogicVariant(unittest.TestCase):
                     try: compile_lib(variant(BASE)[0], pathlib.Path(d), 'logic_' + sdk, sdk)
                     except subprocess.CalledProcessError as e: self.fail(e.stderr)
 
+    def test_fixture_runs_finish_without_metal_compiler(self):   # catches dmsh_build.py finish() drift under plain unittest (without xcrun metal)
+        def fake_compile(target, source, dest): pathlib.Path(dest).write_bytes(b'MTLB')
+        def fake_split(target, source, dests, split):
+            for dest in dests: pathlib.Path(dest).write_bytes(b'MTLB')
+        with tempfile.TemporaryDirectory() as d:
+            refl = fixture(d, mtl=types.SimpleNamespace(compile=fake_compile, compile_split=fake_split, with_compiler=lambda target, refl: refl))
+            self.assertTrue(refl['entry_u_logic'] and refl['entry_u_side'])
+            self.assertNotIn('logic', refl)
 
-def fixture(out):   # Actual build reflection and libraries, starting at the synthetic MSL boundary (no translator/profile CLI initialization)
+
+def _dmsh_build_imports(tree):   # dmsh_build.py's own top-level imports, skipping only dmsh_facts (which exits when DM_GAME is unset)
+    nodes = []
+    for n in tree.body:
+        if isinstance(n, ast.Import):
+            names = [a for a in n.names if a.name != 'dmsh_facts']
+            if names: nodes.append(ast.Import(names=names))
+        elif isinstance(n, ast.ImportFrom) and n.module != 'dmsh_facts':
+            nodes.append(n)
+    return ast.fix_missing_locations(ast.Module(body=nodes, type_ignores=[]))
+
+
+def fixture(out, mtl=None):   # Actual build reflection and libraries, starting at the synthetic MSL boundary (no translator/profile CLI initialization)
     out = pathlib.Path(out); out.mkdir(parents=True, exist_ok=True)
     key = '1' * 16; work = out / 'work'; work.mkdir()
     (work / (key + '.metal')).write_text(MAIN)
     (work / (key + '.res.json')).write_text(json.dumps({'cbufs': [{'slot': 3, 'fixed': 16}], 'sbufs': [], 'textures': [], 'images': [], 'notes': []}))
     code = work / 'code'; code.write_bytes(b'')
 
-    def compile_msl(target, source, dest):
-        pathlib.Path(dest).write_bytes(compile_lib(pathlib.Path(source).read_text() + VERTEX, work, 'fixture').read_bytes())
+    if mtl is None:
+        def compile_msl(target, source, dest):
+            pathlib.Path(dest).write_bytes(compile_lib(pathlib.Path(source).read_text() + VERTEX, work, 'fixture').read_bytes())
 
-    def compile_split(target, source, dests, split):
-        for dest, data in zip(dests, split(compile_lib(pathlib.Path(source).read_text() + VERTEX, work, 'fixture').read_bytes())):
-            pathlib.Path(dest).write_bytes(data)
+        def compile_split(target, source, dests, split):
+            for dest, data in zip(dests, split(compile_lib(pathlib.Path(source).read_text() + VERTEX, work, 'fixture').read_bytes())):
+                pathlib.Path(dest).write_bytes(data)
 
-    ns = dict(globals(), loc={key: ('synthetic', 0)}, pc_of={key: []}, out=str(out), w=str(work), CHAIN=dmsh_chain.version(),
-              IOSOUT=None, TARGETS={'mac'}, BF_WANT=set(), SIDE_STATS=collections.Counter(), BF_STATS=collections.Counter(),
+        mtl = types.SimpleNamespace(compile=compile_msl, compile_split=compile_split, with_compiler=lambda target, refl: refl)
+
+    tree = ast.parse((pathlib.Path(dmsh_entry.__file__).parent / 'dmsh_build.py').read_text())
+    ns = {}
+    exec(compile(_dmsh_build_imports(tree), 'dmsh_build.py', 'exec'), ns)
+    ns.update(loc={key: ('synthetic', 0)}, pc_of={key: []}, out=str(out), w=str(work), CHAIN=dmsh_chain.version(),
+              IOSOUT=None, STAGE_DIR={}, TARGETS={'mac'}, BF_WANT=set(), SIDE_STATS=collections.Counter(), BF_STATS=collections.Counter(),
               SPIRV_CROSS='synthetic-msl', XC=[], SOURCE_ONLY=False, clone=shutil.copyfile,
               subprocess=types.SimpleNamespace(run=lambda *a, **kw: subprocess.CompletedProcess(a, 0), CalledProcessError=subprocess.CalledProcessError),
-              MTL=types.SimpleNamespace(compile=compile_msl, compile_split=compile_split, with_compiler=lambda target, refl: refl))
-    tree = ast.parse((pathlib.Path(dmsh_entry.__file__).parent / 'dmsh_build.py').read_text())
-    tree.body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {'cross_msl', 'finish', 'ps_libraries', 'ps_omap', 'write_refl', 'atomic_json'}]
-    exec(compile(tree, 'dmsh_build.py', 'exec'), ns)
+              dmsh_pch=types.SimpleNamespace(spawn_run=lambda *a, **kw: subprocess.CompletedProcess(a, 0)),   # cross_msl and finish launch their tools through it
+              MTL=mtl)
+    fns = ast.Module(body=[n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in {'label_dir', 'stage_dir', 'cross_msl', 'finish', 'ps_libraries', 'ps_omap', 'write_refl', 'atomic_json'}], type_ignores=[])
+    exec(compile(fns, 'dmsh_build.py', 'exec'), ns)
     status, reason, refl = ns['finish'](key, str(work), {'stage': 'ps', 'code': str(code)}, b'')
     if status != 'ok': raise AssertionError((status, reason))
     assert refl['entry_u_logic'] and refl['entry_u_side'] and 'logic' not in refl   # the typed entry replaces main0_l: has_logic stays false
+    return refl
 
 
 if __name__ == '__main__':

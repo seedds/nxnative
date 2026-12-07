@@ -1,0 +1,34 @@
+# Shantae: Half-Genie Hero, Switch update 1.05 (WayForward, SDK 1.4.0, NVN).
+
+# ---- Identity ----
+title_id	0100AE0003424000
+program_id	0100AE0003424000
+
+# ---- App ----
+name	Shantae: Half-Genie Hero
+ipa	ShantaeHalfGenieHero.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.05	main=b1a687ee102974e59a64c59713f4a164	subsdk0=85f01562f5fa8aa1cee70809786b6e5f	subsdk1=975b303e6d97d7515c192c3c58c0a144	subsdk3=0b6bd1e9e81dfb72e744e26603025b7a	sdk=46882af30774194a1c436e2a5cd3d909
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 subsdk3 sdk
+romfs_marker	global.pak
+zip_store	.bank:.gpu:.mp4:.pak:.metallib
+
+# ---- Memory ----
+# The 2.62 GiB boot heap fits in the 2.75 GiB heap region with main's 532 MiB of BSS.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# main.npdm declares zero bytes of system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+# The GLSLC scanner reads the precompiled NVN programs in _wfshaders.pak.
+shader_groups	/=romfs
+shader_note	Shantae: Half-Genie Hero shaders

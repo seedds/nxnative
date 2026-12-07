@@ -1,0 +1,38 @@
+# WRC Generations 1.2.2, Kylotonn's KT Engine, Nintendo SDK 13.3.0.
+
+# ---- Identity ----
+title_id	0100041018810000
+program_id	0100041018810000
+
+# ---- App ----
+name	WRC Generations - The FIA WRC Official Game
+ipa	WrcGenerationsTheFiaWrcOfficialGame.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v262144	1.2.2	main=b8be1cfae53caebe35c12bfc48aff505	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Switch/PKG/CHUNK_0/CHUNK_0.PKG
+zip_store	.bank:.mp4:.pkg:.pws:.metallib
+
+# ---- Memory ----
+# Startup requests a 3.10 GiB heap and four 1 GiB alias regions ending at alias +4.09 GiB.
+# Reserve 3.125 GiB for the heap and 4.375 GiB for the alias region.
+mem_reserve	0x200000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Switch/=switch /COMMON/=common /SETTINGS/=settings
+shader_note	WRC Generations - The FIA WRC Official Game shaders

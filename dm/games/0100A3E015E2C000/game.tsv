@@ -1,0 +1,38 @@
+# MIYAMOTO 1.0.0, Nintendo SDK 17.5.8.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A3E015E2C000
+program_id	0100A3E015E2C000
+
+# ---- App ----
+name	MIYAMOTO
+ipa	Miyamoto.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=7fc7fb5ef308c0efc3529d927ee46726	subsdk0=29b829cc3bb8021bbd447c98f71a66f2	sdk=71b1a025aa30641a53aa4fc53ca742a6
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.assets
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. The startup check reached
+# alias +4.26 GiB of 4.375 GiB before capping StandardAllocator's reservation.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# Match the game's near = 0 depth mode when prebuilding pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	MIYAMOTO shaders

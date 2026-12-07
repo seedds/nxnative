@@ -1,0 +1,25 @@
+# JoJo's Bizarre Adventure: All-Star Battle R 2.3.3, Nintendo SDK 13.3.2.
+title_id	010017A0128C4000
+program_id	010017A0128C4000
+name	JoJo's Bizarre Adventure: All-Star Battle R
+ipa	JoJosBizarreAdventureAllStarBattleR.ipa
+app_category	public.app-category.games
+
+build	v1048576	2.3.3	main=3d4e3a9252aa6c63da3af7c887c0c1c8	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v1048576
+shader_versions	v1048576
+
+# subsdk0 is NintendoSDK_movie. The host supplies the imports used from GLSLC and NintendoSDK_OpenGL.
+modules	main subsdk0 sdk
+romfs_marker	data/launch/data.cpk
+zip_store	.cpk:.nsh:.metallib
+
+# The NPDM declares 32 MiB of system resource. The game requests a 2.01 GiB heap.
+mem_reserve	0x140000000
+mem_alias	0x98000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x2000000
+
+shader_groups	/data/=data
+shader_note	JoJo's Bizarre Adventure: All-Star Battle R shaders

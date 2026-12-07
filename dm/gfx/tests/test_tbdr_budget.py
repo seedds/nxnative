@@ -11,13 +11,20 @@ DM_ROOT = os.environ.get('DM_ROOT') or os.path.expanduser('~/dm-work')   # Works
 TOOL = Path(os.environ.get('TBDR_BUDGET_TOOL', Path(__file__).resolve().parents[1] / 'tools/tbdr_budget.py'))
 
 class BudgetExport(unittest.TestCase):
-    def export(self, text):
+    def export(self, text, shader_map=None):
         root = Path(DM_ROOT) / 'run/gfx'
         root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='budget_test_', dir=root) as tmp:
             log, out = Path(tmp) / 'pass.log', Path(tmp) / 'pass.tsv'
             log.write_text(text)
-            p = subprocess.run([sys.executable, str(TOOL), str(log), '700', '170', '--tsv=' + str(out)], capture_output=True, text=True)
+            profiles = Path(tmp) / 'profiles'
+            profile = profiles / '0100000000000000'
+            profile.mkdir(parents=True)
+            (profile / 'game.tsv').write_text('name\tBudget fixture\n')
+            if shader_map is not None:
+                (profile / 'shader_map.tsv').write_text(shader_map)
+            env = dict(os.environ, DM_GAME=profile.name, DM_GAMES_DIR=str(profiles), DM_GAMES_FIRST='1', DM_ROOT=tmp)
+            p = subprocess.run([sys.executable, str(TOOL), str(log), '700', '170', '--tsv=' + str(out)], capture_output=True, text=True, env=env)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertTrue(out.exists(), 'the full pass TSV was not exported')
             with out.open() as f:
@@ -33,7 +40,7 @@ class BudgetExport(unittest.TestCase):
 
     def test_draws_attachment_bytes_and_untruncated_shader_keys(self):
         key = '0123456789abcdef'
-        rows = self.export(f'''[pass] F700 P 501 c0 ser=1 fmt=70 4x4 ms1 lv0 sl0 load
+        log = f'''[pass] F700 P 501 c0 ser=1 fmt=70 4x4 ms1 lv0 sl0 load
 [pass] F700 Z 501 c ser=1 lv0 sl0 dontcare why=0
 [pass] F700 P 502 c0 ser=2 fmt=70 8x4 ms1 lv0 sl0 clear
 [pass] F700 K 502 st1 key={key}_b nb=1
@@ -41,12 +48,16 @@ class BudgetExport(unittest.TestCase):
 [pass] F700 R 502 st1 ser=12
 [pass] F700 d 502 fs={key}_b vc=3
 [pass] F700 d 502 fs={key}_b vc=3
-''')
-        self.assertEqual((rows[0]['load_bytes'], rows[0]['store_bytes']), ('64', '0'))
-        self.assertEqual((rows[1]['draws'], rows[1]['draw_source']), ('2', 'PASSDUMP_ALL'))
-        self.assertEqual(rows[1]['fragment_keys'], key)
-        self.assertEqual(rows[1]['texture_est_bytes'], '128')
-        self.assertEqual(rows[1]['unknown_textures'], '0')
+'''
+        for shader_map, name in ((None, key[:8]), (f'fixture.bin\t0\tpixel\t{key}\tfixture\n', 'fixture')):
+            with self.subTest(shader_map=shader_map):
+                rows = self.export(log, shader_map)
+                self.assertEqual((rows[0]['load_bytes'], rows[0]['store_bytes']), ('64', '0'))
+                self.assertEqual((rows[1]['draws'], rows[1]['draw_source']), ('2', 'PASSDUMP_ALL'))
+                self.assertEqual(rows[1]['fragment_keys'], key)
+                self.assertEqual(rows[1]['fragment_names'], name)
+                self.assertEqual(rows[1]['texture_est_bytes'], '128')
+                self.assertEqual(rows[1]['unknown_textures'], '0')
 
     def test_unknown_texture_metadata_is_reported(self):
         rows = self.export('''[pass] F700 P 1 c0 ser=1 fmt=70 4x4 ms1 lv0 sl0 clear
@@ -79,6 +90,76 @@ class BudgetExport(unittest.TestCase):
 [pass] F700 d 1 fs=unknown_b vc=3
 ''')
         self.assertEqual(rows[0]['texture_est_bytes'], '192')
+
+    def test_rg16f_rg32f_and_stencil_only_format_sizes(self):
+        # 4×4: fmt=105 (RG32Float) = 8 B/px -> 128 B; fmt=65 (RG16Float) sampled = 4 B/px -> 64 B;
+        # fmt=260 stencil-only (s) = 1 B/px -> 16 B.
+        rows = self.export('''[pass] F700 P 1 c0 ser=1 fmt=105 4x4 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F700 P 1 s ser=2 fmt=260 4x4 load (stencil only)
+[pass] F700 B 1 st1 tex reg0 tid=1 real ser=10 fmt=65 4x4x1
+[pass] F700 R 1 st1 ser=10
+[pass] F700 d 1 fs=unknown_b vc=3
+''')
+        self.assertEqual(rows[0]['load_bytes'], '16')
+        self.assertEqual(rows[0]['store_bytes'], '144')
+        self.assertEqual(rows[0]['texture_est_bytes'], '64')
+
+
+class TbdrAnalysisTools(unittest.TestCase):
+    def _run_tool(self, name, text):
+        tool = Path(__file__).resolve().parents[1] / 'tools' / name
+        root = Path(DM_ROOT) / 'run/gfx'
+        root.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(prefix='tbdr_tool_', dir=root) as tmp:
+            log = Path(tmp) / 'pass.log'
+            log.write_text(text)
+            p = subprocess.run([sys.executable, str(tool), str(log)], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            return p.stdout
+
+    def test_load_dead_identifies_fullscreen_candidate_and_skips_blend(self):
+        log = '''[pass] F10 P 1 c0 ser=10 fmt=70 1000x1000 lv0 sl0 load
+[pass] F10 D 1 prim=4 vc=3 inst=1 blend=0 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,1000,1000 tgt=1000x1000 vp=0,0,1000,1000
+[pass] F10 P 2 c0 ser=11 fmt=70 1000x1000 lv0 sl0 load
+[pass] F10 D 2 prim=4 vc=3 inst=1 blend=1 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,1000,1000 tgt=1000x1000 vp=0,0,1000,1000
+'''
+        out = self._run_tool('tbdr_load_dead.py', log)
+        self.assertIn('attachment loads 8.0 MB; candidates (fullscreen first draw, no dependency) 4.0 MB (50%)', out)
+        self.assertIn('candidate pass 1 c0 ser=10 fmt70 4.0 MB', out)
+
+    def test_pass_merge_detects_mergeable_and_self_sampled_splits(self):
+        log = '''[pass] F20 P 1 c0 ser=5 fmt=70 1000x1000 lv0 sl0 clear
+[pass] F20 P 2 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 P 3 c0 ser=5 fmt=70 1000x1000 lv0 sl0 load
+[pass] F20 R 3 st1 ser=5
+'''
+        out = self._run_tool('tbdr_pass_merge.py', log)
+        self.assertIn('3 passes', out)
+        self.assertIn('1; merging saves 8.0 MB/frame', out)
+        self.assertIn('1→2: c0:ser5  4.0 MB', out)
+
+    def test_store_dead_tracks_overwrites_and_reads(self):
+        log = '''[pass] F30 P 1 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 P 1 d ser=2 fmt=260 1000x1000 lv0 sl0 clear
+[pass] F30 P 2 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 clear mtl=0x1000
+[pass] F30 R 2 st1 ser=2
+[pass] F31 P 3 c0 ser=1 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0x1000
+'''
+        out = self._run_tool('tbdr_store_dead.py', log)
+        self.assertIn('frame 30: attachment stores 3, 13.0 MB; provably unneeded 1, 4.0 MB (31%)', out)
+
+    def test_prefixed_mtl_rows_stencil_only_and_empty_logs(self):
+        log = '''12:00:00 [pass] F40 P 1 c0 ser=10 fmt=70 1000x1000 ms1 lv0 sl0 load mtl=0xdeadbeef
+12:00:00 [pass] F40 P 1 s ser=11 fmt=260 1000x1000 load (stencil only)
+12:00:00 [pass] F40 D 1 prim=4 vc=3 inst=1 blend=0 wm=f dt=0 dw=0 df=8 st=0 sc=0,0,1000,1000 tgt=1000x1000 vp=0,0,1000,1000
+'''
+        out = self._run_tool('tbdr_load_dead.py', log)
+        self.assertIn('attachment loads 5.0 MB; candidates (fullscreen first draw, no dependency) 4.0 MB (80%)', out)
+        self.assertIn('candidate pass 1 c0 ser=10 fmt70 4.0 MB', out)
+        for tool in ('tbdr_load_dead.py', 'tbdr_pass_merge.py', 'tbdr_store_dead.py'):
+            with self.subTest(tool=tool):
+                self.assertIn('no [pass]', self._run_tool(tool, ''))
+
 
 if __name__ == '__main__':
     unittest.main()

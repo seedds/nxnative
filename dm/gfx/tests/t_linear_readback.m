@@ -215,6 +215,53 @@ static void nonlinear_image_readback_case(void) {
     EXPECT("nonlinear IMAGE readback preserves block-linear rows", 0, read_bad(&tex, pattern, 24));
     h_nvnTextureFinalize(&tex); h_nvnMemoryPoolFinalize(&pool); defer_drain(); munmap(mem, len);
 }
+static void overlapping_rows_case(void) {
+    enum { WIDTH = 32, HEIGHT = 3, STRIDE = 64, PITCH = WIDTH * 4, STORAGE = HEIGHT * STRIDE };
+    const size_t len = (size_t)getpagesize();
+    uint8_t *mem = mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (mem == MAP_FAILED) abort();
+    memset(mem, 0xee, len);
+    for (size_t i = 0; i < STORAGE; i++) mem[i] = (uint8_t)(i + 1);
+    NVNmemoryPool pool;
+    pool_builder_t pb = {.mem = mem, .size = len, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    if (!h_nvnMemoryPoolInitialize(&pool, (const NVNmemoryPoolBuilder *)&pb)) abort();
+    NVNtextureBuilder tb;
+    NVNtexture tex;
+    h_nvnTextureBuilderSetDefaults(&tb);
+    h_nvnTextureBuilderSetWidth(&tb, WIDTH);
+    h_nvnTextureBuilderSetHeight(&tb, HEIGHT);
+    h_nvnTextureBuilderSetFormat(&tb, NVN_FORMAT_RGBA8);
+    h_nvnTextureBuilderSetFlags(&tb, NVN_TEXTURE_FLAGS_LINEAR);
+    h_nvnTextureBuilderSetStride(&tb, STRIDE);
+    h_nvnTextureBuilderSetStorage(&tb, &pool, 0);
+    if (!h_nvnTextureInitialize(&tex, &tb)) abort();
+
+    uint8_t expected[PITCH * HEIGHT] = {0}, readback[sizeof expected];
+    memcpy(expected, mem, PITCH);
+    memcpy(expected + PITCH, mem + STRIDE, PITCH);
+    memcpy(expected + 2 * PITCH, mem + 2 * STRIDE, STRIDE);
+    NVNcopyRegion region = {0, 0, 0, WIDTH, HEIGHT, 1};
+    h_nvnTextureReadTexels(&tex, NULL, &region, readback);
+    EXPECT("short pitch: ReadTexels keeps the guest row addresses and bounds", 0, memcmp(readback, expected, sizeof expected));
+
+    mtl_sub_begin();
+    id<MTLTexture> t = tex_mtl((const tex_t *)&tex);
+    EXPECT("short pitch: resolves at the guest dimensions", 1, t && t.width == WIDTH && t.height == HEIGHT && !t.buffer);
+    EXPECT("short pitch: upload completes", 1, mtl_wait(mtl_sub_commit(), 5000000000ull));
+    id<MTLBuffer> out = [g_dev newBufferWithLength:sizeof expected options:MTLResourceStorageModeShared];
+    id<MTLCommandBuffer> cb = q_cb();
+    id<MTLBlitCommandEncoder> bl = [cb blitCommandEncoder];
+    [bl copyFromTexture:t sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(WIDTH, HEIGHT, 1)
+               toBuffer:out destinationOffset:0 destinationBytesPerRow:PITCH destinationBytesPerImage:sizeof expected];
+    [bl endEncoding]; [cb commit]; [cb waitUntilCompleted];
+    EXPECT("short pitch: GPU readback completes", MTLCommandBufferStatusCompleted, cb.status);
+    EXPECT("short pitch: GPU reads overlapping rows and a bounded last row", 0, memcmp(out.contents, expected, sizeof expected));
+
+    h_nvnTextureFinalize(&tex);
+    h_nvnMemoryPoolFinalize(&pool);
+    defer_drain();
+    munmap(mem, len);
+}
 static void linear_size_case(unsigned width, unsigned height, int fits) {
     const NSUInteger align = tbuf_align([g_dev minimumLinearTextureAlignmentForPixelFormat:MTLPixelFormatR8Unorm]);
     const size_t stride = (width + align - 1) / align * align;
@@ -251,6 +298,7 @@ int main(void) { @autoreleasepool { setenv("DM_TBUF_ALIGN", "64", 1);   // befor
     scaled_copy_case();
     unaligned_upload_case();
     nonlinear_image_readback_case();
+    overlapping_rows_case();
     unsigned limit = [g_dev supportsFamily:MTLGPUFamilyApple10] ? 32768 : 16384;
     linear_size_case(64, limit, 1);
     linear_size_case(64, limit + 1, 0);

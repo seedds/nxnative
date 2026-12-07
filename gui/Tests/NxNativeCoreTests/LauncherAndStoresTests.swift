@@ -1,0 +1,271 @@
+import Foundation
+import XCTest
+@testable import NxNativeCore
+
+final class LauncherAndStoresTests: XCTestCase {
+    func testLauncherSchemaDecodingAndVisibility() throws {
+        let json = """
+        {
+          "schema": 1,
+          "game": "01007EF00011E000",
+          "settings": [
+            {
+              "env": "DM_FPS_TARGET",
+              "kind": "choice",
+              "section": "Game",
+              "label": "Frame rate",
+              "note": "Cap frame rate",
+              "default": "60",
+              "options": [["30", "30 fps"], ["60", "60 fps"]],
+              "level": "basic"
+            },
+            {
+              "env": "DM_RENDER_SCALE",
+              "kind": "range",
+              "section": "Game",
+              "label": "Render scale",
+              "note": "",
+              "default": "1.0",
+              "min": 0.5,
+              "max": 1.0,
+              "step": 0.05,
+              "base": {"docked": [1600, 900], "handheld": [1280, 720]}
+            },
+            {
+              "env": "DM_RUMBLE",
+              "kind": "toggle",
+              "section": "Controls",
+              "label": "Rumble",
+              "note": "",
+              "default": "on",
+              "on": "on",
+              "off": "off"
+            },
+            {
+              "env": "DM_RUMBLE_STRENGTH",
+              "kind": "choice",
+              "section": "Controls",
+              "label": "Rumble strength",
+              "note": "",
+              "default": "100",
+              "options": [["50", "50%"], ["100", "100%"]],
+              "needs": "DM_RUMBLE=on"
+            }
+          ]
+        }
+        """
+        let file = try JSONDecoder().decode(LauncherSettingsFile.self, from: Data(json.utf8))
+        XCTAssertEqual(file.effectiveSchema, 1)
+        XCTAssertEqual(file.settings.count, 4)
+        XCTAssertEqual(file.settings.orderedSections(basicOnly: true), ["Game"])
+        XCTAssertEqual(file.settings.orderedSections(basicOnly: false), ["Game", "Controls"])
+
+        let scale = file.settings[1]
+        XCTAssertTrue(scale.isDefault("1.00"))
+        XCTAssertFalse(scale.isDefault("0.75"))
+        XCTAssertTrue(scale.accepts("0.75"))
+        XCTAssertFalse(scale.accepts("2.0"))
+        XCTAssertEqual(scale.formattedRangeLabel(for: 0.75, handheld: false), "1200 × 675 (75%)")
+        XCTAssertEqual(scale.formattedRangeLabel(for: 0.5, handheld: true), "640 × 360 (50%)")
+
+        let rumbleStrength = file.settings[3]
+        XCTAssertTrue(rumbleStrength.isVisible(given: ["DM_RUMBLE": "on"]))
+        XCTAssertFalse(rumbleStrength.isVisible(given: ["DM_RUMBLE": "off"]))
+        XCTAssertTrue(rumbleStrength.isVisible(given: [:]))
+    }
+
+    func testPreferencesStoreRoundTripAndDefaultRemoval() {
+        let domain = "org.nxnative.test.\(UUID().uuidString.lowercased())"
+        let store = PreferencesStore(domain: domain)
+        defer {
+            UserDefaults(suiteName: domain)?.removePersistentDomain(forName: domain)
+        }
+
+        let fps = LauncherSetting(
+            env: "DM_FPS_TARGET", kind: "choice", label: "Frame rate", note: "",
+            defaultValue: "60", section: "Game", needs: nil, level: "basic",
+            base: nil, options: [["30", "30 fps"], ["60", "60 fps"]],
+            min: nil, max: nil, step: nil, on: nil, off: nil
+        )
+
+        store.saveSetting(fps, value: "30")
+        XCTAssertEqual(store.readString(forKey: "launcher.DM_FPS_TARGET"), "30")
+        XCTAssertEqual(store.loadValues(for: [fps])["DM_FPS_TARGET"], "30")
+
+        // Fixed env.txt override wins over saved choice
+        XCTAssertEqual(store.loadValues(for: [fps], envOverrides: ["DM_FPS_TARGET": "60"])["DM_FPS_TARGET"], "60")
+
+        // Saving the default removes the key per docs/frontends.md
+        store.saveSetting(fps, value: "60")
+        XCTAssertNil(store.readString(forKey: "launcher.DM_FPS_TARGET"))
+
+        // Cloud saves & user slot
+        store.cloudSavesFolder = "icloud"
+        XCTAssertEqual(store.cloudSavesFolder, "icloud")
+        store.cloudSavesFolder = ""
+        XCTAssertEqual(store.cloudSavesFolder, "")
+
+        store.selectedUserSlot = 3
+        XCTAssertEqual(store.selectedUserSlot, 3)
+        store.selectedUserSlot = 1
+        XCTAssertNil(store.readString(forKey: "account.user"))
+        XCTAssertEqual(store.selectedUserSlot, 1)
+    }
+
+    func testEnvFileParserMatchesLauncherCRules() {
+        let sample = """
+        # Comment line
+          DM_FPS_TARGET = 30
+        DM_HDR=2
+        DM_FPS_TARGET=60
+        INVALID_LINE
+        """
+        let parsed = PreferencesStore.parseEnvText(sample)
+        // First occurrence wins, spaces around key trimmed
+        XCTAssertEqual(parsed["DM_FPS_TARGET"], " 30")
+        XCTAssertEqual(parsed["DM_HDR"], "2")
+        XCTAssertNil(parsed["INVALID_LINE"])
+    }
+
+    func testCheatsParsingDuplicatesAndMasterSwitch() throws {
+        let cheatText = """
+        [--SectionStart:Combat--]
+        {Master Code}
+        04000000 00123456 00000001
+
+        [Credits Only]
+
+        [Max HP]
+        04000000 00123460 000003E7
+
+        [Max HP]
+        04000000 00123464 000003E7
+        [--SectionEnd:Combat--]
+        """
+        let entries = CheatsStore.parseCheatText(cheatText, enabledKeys: ["Max HP #2"])
+        XCTAssertEqual(entries.count, 4)
+        XCTAssertEqual(entries[0].kind, .master)
+        XCTAssertTrue(entries[0].enabled)
+        XCTAssertEqual(entries[0].section, "Combat")
+
+        XCTAssertEqual(entries[1].kind, .label)
+        XCTAssertFalse(entries[1].enabled)
+
+        XCTAssertEqual(entries[2].id, "Max HP")
+        XCTAssertFalse(entries[2].enabled)
+
+        XCTAssertEqual(entries[3].id, "Max HP #2")
+        XCTAssertTrue(entries[3].enabled)
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("nxnative-cheats-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try CheatsStore.setMasterSwitchOff(true, cheatsFolder: tmp, titleID: "010015100B514000")
+        let overviewOff = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: "010015100B514000")
+        XCTAssertTrue(overviewOff.masterSwitchOff)
+
+        try CheatsStore.setMasterSwitchOff(false, cheatsFolder: tmp, titleID: "010015100B514000")
+        let overviewOn = CheatsStore.loadOverview(cheatsFolder: tmp, titleID: "010015100B514000")
+        XCTAssertFalse(overviewOn.masterSwitchOff)
+    }
+
+    func testGameBundleDiscoveryAndSessionEvents() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("nxnative-bundle-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let appURL = tmp.appendingPathComponent("TestGame.app", isDirectory: true)
+        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+        let dmDir = contents.appendingPathComponent("Resources/dm", isDirectory: true)
+        try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: dmDir, withIntermediateDirectories: true)
+
+        let plist: [String: Any] = [
+            "CFBundleName": "Test Switch 2 Game",
+            "CFBundleIdentifier": "org.nxnative.040074a01bf12000",
+            "CFBundleShortVersionString": "1.2.0",
+            "CFBundleExecutable": "nxnative",
+            "DMTitleID": "040074A01BF12000",
+            "DMCommit": "abc1234",
+            "DMChain": "42"
+        ]
+        let plistData = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+        try plistData.write(to: contents.appendingPathComponent("Info.plist"))
+
+        let discovered = GameBundle.discover(in: [tmp])
+        XCTAssertEqual(discovered.count, 1)
+        let game = try XCTUnwrap(discovered.first)
+        XCTAssertEqual(game.titleID, "040074A01BF12000")
+        XCTAssertTrue(game.isSwitch2)
+        XCTAssertEqual(game.version, "1.2.0")
+        XCTAssertEqual(game.chain, "42")
+
+        let startLine = #"{"schema":1,"ev":"start","t":1700000100.123,"pid":4242,"title_id":"040074A01BF12000","version":"1.2.0","commit":"abc1234","chain":"42"}"#
+        let endLine = #"{"schema":1,"ev":"end","t":1700000200.456,"pid":4242,"outcome":"quit"}"#
+        let evStart = try XCTUnwrap(SessionEvent.parse(line: startLine))
+        let evEnd = try XCTUnwrap(SessionEvent.parse(line: endLine))
+        XCTAssertEqual(evStart.event, "start")
+        XCTAssertEqual(evStart.pid, 4242)
+        XCTAssertEqual(evEnd.outcome, "quit")
+    }
+
+    func testRepairActionSummariesAndRunner() {
+        let metal = RepairAction.downloadMetalToolchain
+        XCTAssertTrue(metal.isAutomated)
+        XCTAssertEqual(metal.commandSummary, "xcodebuild -downloadComponent MetalToolchain")
+
+        let brew = RepairAction.brewInstall(brewPath: "/opt/homebrew/bin/brew", formulas: ["xcodegen", "zstd"])
+        XCTAssertTrue(brew.isAutomated)
+        XCTAssertEqual(brew.commandSummary, "brew install xcodegen zstd")
+
+        let pip = RepairAction.pipInstall(
+            pythonPath: "/opt/homebrew/bin/python3",
+            packages: ["fonttools", "nsz", "zbic"],
+            breakSystemPackages: true
+        )
+        XCTAssertTrue(pip.isAutomated)
+        XCTAssertEqual(pip.commandSummary, "/opt/homebrew/bin/python3 -m pip install --break-system-packages fonttools nsz zbic")
+
+        let link = RepairAction.openURL(URL(string: "https://brew.sh")!, label: "Get Homebrew")
+        XCTAssertFalse(link.isAutomated)
+    }
+
+    func testAutoDetectProdKeysFindsStandardAndVolumeLocations() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-keys-test-\(UUID().uuidString)", isDirectory: true)
+        let fakeHome = tmp.appendingPathComponent("home", isDirectory: true)
+        let fakeVols = tmp.appendingPathComponent("volumes", isDirectory: true)
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: fakeVols, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        XCTAssertNil(RepoLocator.autoDetectProdKeys(savedPath: nil, homeDirectory: fakeHome, volumesDirectory: fakeVols))
+
+        // Finds prod.keys on an external volume
+        let extKeysDir = fakeVols.appendingPathComponent("SwitchDrive/keys", isDirectory: true)
+        try FileManager.default.createDirectory(at: extKeysDir, withIntermediateDirectories: true)
+        let volKeys = extKeysDir.appendingPathComponent("prod.keys")
+        try Data("placeholder".utf8).write(to: volKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: nil, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            volKeys.standardizedFileURL.path
+        )
+
+        // Prefers Ryujinx/standard home location over external volumes
+        let ryuDir = fakeHome.appendingPathComponent("Library/Application Support/Ryujinx/system", isDirectory: true)
+        try FileManager.default.createDirectory(at: ryuDir, withIntermediateDirectories: true)
+        let ryuKeys = ryuDir.appendingPathComponent("prod.keys")
+        try Data("placeholder".utf8).write(to: ryuKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: nil, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            ryuKeys.standardizedFileURL.path
+        )
+
+        // Saved path wins when readable
+        let customKeys = tmp.appendingPathComponent("custom.keys")
+        try Data("placeholder".utf8).write(to: customKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: customKeys.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            customKeys.standardizedFileURL.path
+        )
+    }
+}

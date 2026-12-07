@@ -1,0 +1,39 @@
+# DRAGON QUEST MONSTERS: The Withered World, Switch update 1.0.1, Nintendo SDK 21.4.4, Unreal Engine 5 and NVN.
+
+# ---- Identity ----
+title_id	01000F1021FB0000
+program_id	01000F1021FB0000
+
+# ---- App ----
+name	DRAGON QUEST MONSTERS: The Withered World
+ipa	DragonQuestMonstersTheWitheredWorld.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=0ab1f8e1adfa54161a7e80b8c69feabb	subsdk0=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Blossom/Content/Paks/pakchunk0-Switch.ucas
+zip_store	.pak:.ttf:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The existing Unreal region gate fits the engine's 62 GiB request into the 4.375 GiB alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares 20 MiB of system resource.
+sys_resource	0x1400000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero.
+depth_mode	zero
+# The shared Unreal frame limiter finds t.MaxFPS and rhi.SyncInterval by name.
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	DRAGON QUEST MONSTERS: The Withered World shaders

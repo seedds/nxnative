@@ -30,6 +30,9 @@ zip_store	.pak:.ttf:.txt:.ucas:.utoc:.metallib
 # the game by the time that really passed: DM_NVN_REGLUM traces of the same keys from the same save at 30 and 60 fps (59.8 fps, frame time p99 18 ms on the Mac) match from the load
 # through a 3 s walk (thumbnail difference ≤ 0.006). DM_FPS_TARGET=30 (Documents/env.txt on the iPhone) keeps the game's 30 and saves power
 fps_target	60
+# the NVN depth mode the game sets (nvnDeviceSetDepthMode near = 0, "depth mode near=0" in the log): the NSP script's prebuild and the pipeline archive made offline hold the main0_z
+# vertex entries. Without the key the app's archive was built for near = -w, and the host passed over all of it (668 MB) and built its own
+depth_mode	zero
 
 # ---- Memory ----
 # Unreal Engine 5.6.1: nninitStartup (main+0x13370) reserves one 62 GB region for the engine, and its FMallocBinned3
@@ -53,10 +56,6 @@ sys_resource	0x1400000
 pad_layout	full
 
 # ---- NVN ----
-# 2,077 vertex shaders (Unreal's particle vertex factories) pick one of several c2 table slots at run time: texture table words 0x168-0x1c0 and sampler table words 0x568-0x590, and no other
-# word of c2. The translator cannot trace them to one slot: slot indices in c2, the bound slots in its arrays (without the key the first one aborted the host in a double free, now fixed)
-tex_dyn_slots	on
-
 # ---- Shader split ----
 # The two shader libraries of the IoStore container FFRS-Switch.utoc / .ucas (no shader code archive in the pak): the engine's global shaders and the game's material shaders. Their tables and
 # shader groups are Oodle-compressed, which the game's own decoder undoes in the Mac host's tool mode (uepak.py Toc / io_archive / OodleHost, no boot). Unreal combines vertex and pixel

@@ -1,0 +1,39 @@
+# ENDER MAGNOLIA: Bloom in the Mist 1.1.1, Unreal Engine 5.4.4, Nintendo SDK 18.3.1.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100EF901E552000
+program_id	0100EF901E552000
+
+# ---- App ----
+name	ENDER MAGNOLIA: Bloom in the Mist
+ipa	EnderMagnoliaBloomInTheMist.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.1.1	main=a9e936ebe6b3d7832163ef1caba1822f	subsdk0=eaa05846a807df718924f51c796ed63c	sdk=ad9ee4518b1d8ca811fbdf35fc4f26d5
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	EnderMagnolia/Content/Paks/EnderMagnolia-Switch.ucas
+zip_store	.bank:.bk2:.pak:.txt:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+# The NPDM declares 80 MiB of system resource. The shared Unreal rules
+# handle the engine's address reservation and FMallocBinned3.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	ENDER MAGNOLIA: Bloom in the Mist shaders
+
+# ---- Graphics ----
+# The game selects near=0. Prebuild pipelines for the same depth mode.
+depth_mode	zero

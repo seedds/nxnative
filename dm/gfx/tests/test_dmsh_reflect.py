@@ -114,23 +114,33 @@ class BufferImageOffsets(unittest.TestCase):
         self.assertEqual((got[1]['tbx'], got[1]['fetch1d']), (0, True))
 
     def test_buffer_texture_arrays(self):
-        # An array of buffer textures (a dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first; an array of
-        # other textures with the same handle takes none, and the table is as long as the entries, in uint4s
+        # An array of buffer textures (a proven c2 dynamic slot array, cb0_40000000; an array of the driver table's handles, cb2) takes an entry per element from its first;
+        # an unproven cb0_40000000 array stays unresolved (tbuf with reg=None / '?') and is refused at load time
         source = ('struct spvDescriptorSetBuffer0\n{\n'
                   f'    constant _17* vp_c{dmsh_abi.TBIAS_BANK} [[id(0)]];\n'
                   '    array<texture_buffer<float>, 32> vp_tb_cb0_40000000 [[id(1)]];\n'
-                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(33)]];\n'
-                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(65)]];\n'
+                  '    array<sampler, 32> vp_s_cb0_40000000 [[id(33)]];\n'
+                  '    array<texture2d<float>, 32> vp_t2d_cb0_40000000 [[id(65)]];\n'
+                  '    array<texture_buffer<uint>, 301> vp_tb_cb2_0 [[id(97)]];\n'
                   '};\n')
         res = {'sbufs': [], 'images': [], 'textures': [
-            {'binding': 1, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
-            {'binding': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
-            {'binding': 3, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0, 'c2_slots': True},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'c2_slots': True},
+            {'binding': 65, 'type': 2, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32},
+            {'binding': 97, 'type': 6, 'cbuf_slot': 2, 'handle': 0, 'array': 301, 'tbx': 32}]}
         got = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, res)}
         self.assertEqual(got[f'vp_c{dmsh_abi.TBIAS_BANK}']['n'], 336)   # 32 + 301 entries, to whole uint4s
-        self.assertEqual(got['vp_tb_cb0_40000000'].get('tbx'), 0)
+        self.assertEqual((got['vp_tb_cb0_40000000']['kind'], got['vp_tb_cb0_40000000'].get('tbx')), (dmsh_abi.KIND_TEX_C2D, 0))
+        self.assertEqual(got['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_SAMP_C2D)
         self.assertIsNone(got['vp_t2d_cb0_40000000'].get('tbx'))
         self.assertEqual((got['vp_tb_cb2_0']['kind'], got['vp_tb_cb2_0'].get('tbx')), (dmsh_abi.KIND_TEX_C2A, 32))
+        # Without c2_slots proof, cb0_40000000 stays unresolved so the host rejects it
+        unproven = {'sbufs': [], 'images': [], 'textures': [
+            {'binding': 1, 'type': 6, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32, 'tbx': 0},
+            {'binding': 33, 'type': 0, 'cbuf_slot': 0, 'handle': 0x40000000, 'array': 32}]}
+        got_u = {b['msl_name']: b for b in REFLECT('synthetic', 'vs', source, unproven)}
+        self.assertEqual((got_u['vp_tb_cb0_40000000']['kind'], got_u['vp_tb_cb0_40000000'].get('reg')), (dmsh_abi.KIND_TBUF, None))
+        self.assertEqual(got_u['vp_s_cb0_40000000']['kind'], dmsh_abi.KIND_UNKNOWN)
 
 
 class PoolTable(unittest.TestCase):
@@ -178,7 +188,7 @@ class PoolTable(unittest.TestCase):
         self.assertEqual([(b['kind'], b['rw']) for b in got], [('gmem_map', True), ('gmem_log', True)])
 
 
-class DriverTableArrays(unittest.TestCase):
+class DriverTableBindings(unittest.TestCase):
     def reflect(self, members):
         source = 'struct spvDescriptorSetBuffer0\n{\n' + ''.join(f'    {t} {n} [[id({i})]];\n' for t, n, i in members) + '};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -195,6 +205,21 @@ class DriverTableArrays(unittest.TestCase):
         got = self.reflect([('array<texture2d<float>, 301>', 'fp_t2d_cb262146_10570000', 0)])
         self.assertNotEqual(got[0]['kind'], 'tex_c2a')
 
+    def test_direct_handle_in_sampler_table(self):
+        tex, samp, twin = self.reflect([
+            ('texture2d<float>', 'fp_t_tcb_15C', 0),
+            ('sampler', 'fp_t_tcb_15CSmplr', 1),
+            ('sampler', 'fp_t_tcb_15CSmplr_w', 2),
+        ])
+        self.assertEqual((tex['kind'], tex['off']), ('tex_c2a', 0x570))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp', 1))
+        self.assertEqual((twin['kind'], twin['reg'], twin['border_bit']), ('samp', 1, 0))
+
+    def test_direct_handle_outside_sampler_table_stays_unresolved(self):
+        tex, samp = self.reflect([('texture2d<float>', 'fp_t_tcb_25A', 0), ('sampler', 'fp_t_tcb_25ASmplr', 1)])
+        self.assertEqual((tex['kind'], tex['reg']), ('tex', None))
+        self.assertEqual((samp['kind'], samp['reg']), ('samp_tex', None))
+
 
 class UniformArraysWithDriverSampler(unittest.TestCase):
     def test_sampler_word_in_c2(self):   # Kirby Air Riders' shadows: texture handles in c[6], the separate sampler word at c2 byte 0x570
@@ -204,7 +229,7 @@ class UniformArraysWithDriverSampler(unittest.TestCase):
         self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['soff'], samp['sreg']), ('samp_ubo', 3, 0, 0x570, dmsh_abi.SREG_C2))
 
 
-class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word in c2, the sampler a raw SeparateSamplerId in a word of a uniform buffer
+class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the sampler's uniform word holds the ID before shifting it into the handle
     def reflect(self, name):
         source = f'struct spvDescriptorSetBuffer0\n{{\n    texture2d<float> {name} [[id(0)]];\n    sampler {name}Smplr [[id(1)]];\n}};\n'
         return REFLECT('synthetic', 'ps', source, {'sbufs': []})
@@ -224,6 +249,11 @@ class SeparateSamplerIds(unittest.TestCase):   # handle type 2: the texture word
         tex, samp = self.reflect('fp_t_cb720898_2004005A')
         self.assertEqual(tex['reg'], 128)
         self.assertEqual((samp['reg'], samp['off']), (7, 0x40))
+
+    def test_texture_and_sampler_both_in_game_uniforms(self):
+        tex, samp = self.reflect('fp_t_cb393220_20E10012')
+        self.assertEqual((tex['kind'], tex['reg'], tex['off'], tex['sreg'], tex['soff'], tex['raw_id']), ('tex_ubo', 1, 0x48, 2, 0xe10, True))
+        self.assertEqual((samp['kind'], samp['reg'], samp['off'], samp['sreg'], samp['soff'], samp['raw_id']), ('samp_ubo', 2, 0xe10, 1, 0x48, True))
 
     def test_other_handle_types_carry_no_raw_id(self):   # type 1 with the same slots stays a separate texture + separate sampler pair
         _, samp = self.reflect('fp_t_cb720898_1000005A')
@@ -273,6 +303,26 @@ class DriverReads(unittest.TestCase):
 
     def test_index_reassigned_in_a_loop_stays_dynamic(self):
         self.assertEqual(UNFILLABLE(self.SAMPLE_BYTE.replace('int _148', '_146 = 7u;\nint _148')), ['c0 dynamic index'])
+
+
+class DomainStorageBuffers(unittest.TestCase):
+    def test_ds_storage_buffers_resolve_from_c0_0x310(self):
+        src = (
+            'struct tep_s0 { uint _m0[1]; };\n'
+            'struct tep_s1 { uint _m0[1]; };\n'
+            'struct spvDescriptorSetBuffer0 {\n'
+            '    device tep_s0* tep_s0 [[id(0)]];\n'
+            '    device tep_s1* tep_s1 [[id(1)]];\n'
+            '};\n'
+        )
+        res = {
+            'sbufs': [
+                {'binding': 4, 'cb_slot': 0, 'cb_offset': 0x310 // 4, 'flags': 0, 'slot': 0},
+                {'binding': 6, 'cb_slot': 0, 'cb_offset': 0x330 // 4, 'flags': 1, 'slot': 1},
+            ],
+        }
+        binds = dmsh_reflect.reflect('test_ds', 'ds', src, res)
+        self.assertEqual([(b['kind'], b['reg'], b['rw']) for b in binds], [('sbuf', 0, False), ('sbuf', 2, True)])
 
 
 if __name__ == '__main__':

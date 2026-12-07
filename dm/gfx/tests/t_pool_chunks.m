@@ -102,6 +102,52 @@ int main(void) { @autoreleasepool {
         uint64_t r[2]; memcpy(r, map + (size_t)entry * DMSH_GMEM_MAP_ENTRY, sizeof r);
         CHECK("the entry holds the whole chunk", r[0] <= chunk << DMSH_GMEM_HINT_SHIFT && r[1] >= (chunk + 1) << DMSH_GMEM_HINT_SHIFT);
     }
+    // Single-entry < 2 MiB sparse pools get a 2 MiB hint, multi-entry chunks stay unhinted, and a 4 GiB-straddling pool splits so every entry has span > 0
+    {
+        size_t pg = (size_t)getpagesize();
+        // Allocate a 6 MiB region aligned to 2 MiB so we can place a lone 64 KiB pool in chunk 0 and two 64 KiB pools in chunk 1
+        uint8_t *reg = mmap(NULL, 8 * MB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (reg == MAP_FAILED) abort();
+        uintptr_t a2 = ((uintptr_t)reg + (2 * MB - 1)) & ~(uintptr_t)(2 * MB - 1);
+        uint8_t *lone = (uint8_t *)(a2 + 64 * 1024);            // alone in chunk a2 (not 2 MiB-aligned!)
+        uint8_t *sh0 = (uint8_t *)(a2 + 2 * MB);                // two pools sharing chunk a2 + 2 MiB
+        uint8_t *sh1 = (uint8_t *)(a2 + 2 * MB + 256 * 1024);
+        mtl_pool_add(lone, 64 * 1024); mtl_pool_add(sh0, 64 * 1024); mtl_pool_add(sh1, 64 * 1024);
+        mtl_pool_addressed(lone, 64 * 1024); mtl_pool_addressed(sh0, 64 * 1024); mtl_pool_addressed(sh1, 64 * 1024);
+        // Synthetic 4 GiB-straddling pool_ent reusing lone's Metal buffer to test gmem_map's 4 GiB boundary split
+        uint64_t s_lo = 0x3fffff0000ull, s_hi = 0x4000010000ull;   // 64 KiB below 4 GiB + 64 KiB above 4 GiB
+        mtl_pool_addressed((void *)(uintptr_t)s_lo, s_hi - s_lo);
+        int s_idx = -1;
+        pthread_mutex_lock(&g_mu);
+        if (g_npool == g_cap) { g_cap = g_cap ? g_cap * 2 : 64; g_pools = realloc_or_die(g_pools, g_cap * sizeof *g_pools, "test"); }
+        int li = pool_peek((uint64_t)(uintptr_t)lone);
+        g_pools[g_npool] = g_pools[li]; g_pools[g_npool].lo = (uintptr_t)s_lo; g_pools[g_npool].hi = (uintptr_t)s_hi; g_pools[g_npool].base = (uintptr_t)s_lo; g_pools[g_npool].key = (void *)(uintptr_t)s_lo;
+        s_idx = g_npool++; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1);
+        pthread_mutex_unlock(&g_mu);
+        mtl_sub_begin();
+        const uint8_t *map = (const uint8_t *)gmem_map().contents;
+        uint64_t c_lone = (uint64_t)(uintptr_t)lone >> DMSH_GMEM_HINT_SHIFT;
+        uint32_t h_lone; memcpy(&h_lone, map + (c_lone % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_lone);
+        unsigned e_lone = h_lone % DMSH_GMEM_MAP_ENTRIES;
+        uint64_t r_lone[2]; memcpy(r_lone, map + (size_t)e_lone * DMSH_GMEM_MAP_ENTRY, sizeof r_lone);
+        CHECK("lone <2 MiB pool gets a 2 MiB chunk hint", e_lone && h_lone / DMSH_GMEM_MAP_ENTRIES == c_lone && r_lone[0] == (uintptr_t)lone && r_lone[1] == (uintptr_t)lone + 64 * 1024);
+        uint64_t c_sh = (uint64_t)(uintptr_t)sh0 >> DMSH_GMEM_HINT_SHIFT;
+        uint32_t h_sh; memcpy(&h_sh, map + (c_sh % DMSH_GMEM_MAP_ENTRIES) * DMSH_GMEM_MAP_ENTRY + 24, sizeof h_sh);
+        CHECK("multi-pool 2 MiB chunk stays unhinted", !(h_sh && h_sh / DMSH_GMEM_MAP_ENTRIES == c_sh));
+        int split_lo_ok = 0, split_hi_ok = 0;
+        for (int k = 1; k < DMSH_GMEM_MAP_ENTRIES; k++) {
+            uint64_t r[2]; uint32_t sp;
+            memcpy(r, map + (size_t)k * DMSH_GMEM_MAP_ENTRY, sizeof r);
+            memcpy(&sp, map + (size_t)k * DMSH_GMEM_MAP_ENTRY + 28, sizeof sp);
+            if (r[0] == s_lo && r[1] == 0x4000000000ull && sp == 0x10000u) split_lo_ok = 1;
+            if (r[0] == 0x4000000000ull && r[1] == s_hi && sp == 0x10000u) split_hi_ok = 1;
+        }
+        CHECK("4 GiB-straddling pool splits into two non-zero-span entries", split_lo_ok && split_hi_ok);
+        finish();
+        pthread_mutex_lock(&g_mu); g_pools[s_idx] = g_pools[--g_npool]; g_pidx_ok = 0; atomic_fetch_add(&g_pool_gen, 1); pthread_mutex_unlock(&g_mu);
+        mtl_pool_del(lone); mtl_pool_del(sh0); mtl_pool_del(sh1); mtl_drain();
+        munmap(reg, 8 * MB); (void)pg;
+    }
     // A texture a shader read is made, and goes into the table in place: no new table, and the budget does not apply. One nobody read is not made: its entry is its stand-in (pool_stand; the
     // dummy with DM_NVN_POOL_STANDIN=0). A render target no pass has written stays the dummy
     {
@@ -149,9 +195,9 @@ int main(void) { @autoreleasepool {
         CHECK("the pool has an entry to log", want > 0);
         id<MTLBuffer> w = [g_dev newBufferWithLength:GML_BYTES options:MTLResourceStorageModeShared];
         ((uint32_t *)w.contents)[want / 32] = 1u << (want % 32);
-        gml_read(w, map, 0, 0);
+        gml_read(w, map, 0, 0, nil);
         CHECK("the bit teaches its range", g_gml_n == n0 + 1 && g_gml_lo[n0] <= base + 900 * MB && base + 900 * MB < g_gml_hi[n0]);
-        gml_read(w, map, 0, 0);
+        gml_read(w, map, 0, 0, nil);
         CHECK("a known range adds nothing", g_gml_n == n0 + 1);
         finish();
     }
@@ -165,23 +211,140 @@ int main(void) { @autoreleasepool {
     CHECK("the small pool still answers, its entry moved", look((uint64_t)(uintptr_t)small + 20, 16).length == 64 * MB);
     CHECK("the large pool's addresses do not", !mtl_gpu_addr(base + 100, 4, &mb, &mo, &gpu));
     mtl_pool_del(small); mtl_drain();
-    // Length 1: the read's extent is not known (an indirect draw's index buffer, a storage buffer whose address the game keeps). It may read on to the pool's end, so it takes one buffer of the
-    // whole pool, which every such lookup shares: a guess of 64 MB made a chunk of 80 MB and more at each stride, overlapping, 4,243 MB over a 1,507 MB pool in Trails in the Sky 1st Chapter (issue #877)
+    // MTL_LEN_UNKNOWN: the read's extent is not known (an indirect draw's index buffer, a storage buffer whose address the game keeps). It may read on to the pool's end, so it takes one buffer of the
+    // whole pool, which every such lookup shares (replacing and retiring prior chunks): a guess of 64 MB made a chunk of 80 MB and more at each stride, overlapping, 4,243 MB over a 1,507 MB pool in Trails in the Sky 1st Chapter (issue #877)
     {
         uint8_t *um = mmap(NULL, GB, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (um == MAP_FAILED) abort();
         uint64_t ub = (uint64_t)(uintptr_t)um, at = ub + 100 * MB + 16;
         mtl_pool_add(um, GB);
-        id<MTLBuffer> short_view = look(at, 64);   // a chunk short of the pool's end, now in this thread's lookup cache
-        int before = g_npool;
-        CHECK("unknown extent: not the short chunk the cache holds", mtl_gpu_addr(at, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb != short_view);
+        // Empty direct draws and zero-byte copies do no GPU work and must neither open a pass nor pass len=0 into pool lookup (which big_lookup treats as unknown extent)
+        {
+            tex_t rt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99900};
+            rt.d = (nvn_texdesc){.target = 1, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 8, .depth = 1, .levels = 1, .samples = 1};
+            nvn_tex_layout(&rt.d, &rt.L);
+            NSError *derr = nil;
+            id<MTLLibrary> dlib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; vertex float4 v(uint i [[vertex_id]]) { return float4(0, 0, 0, 1); } fragment float4 f() { return float4(1); }" options:nil error:&derr];
+            prog_t pg = {.serial = 99901};
+            NvProg *pr = [NvProg new]; pr->sh[0] = [NvShader new]; pr->sh[1] = [NvShader new];
+            pr->sh[0]->fn = [dlib newFunctionWithName:@"v"]; pr->sh[0]->stage = 0;
+            pr->sh[1]->fn = [dlib newFunctionWithName:@"f"]; pr->sh[1]->stage = 1;
+            pr->sh[1]->rf.color_known = 1; pr->sh[1]->rf.color_mask = 1;
+            serial_put(pg.serial, pr);
+            state_reset(); memset(&R, 0, sizeof R);
+            S.prog = &pg; R.rt.n = 1; R.rt.color[0] = &rt; R.has_rt = 1; R.clear_c[0] = 1;
+            S.vbuf[0].address = at; S.vbuf[0].size = 0;
+            mtl_sub_begin();
+            int empty_before = g_npool;
+            uint64_t draws0 = g_stat_draw, mdraws0 = g_cm_mdraws;
+            p_draw_idx di = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = 1, .count = 0, .base_vertex = 7, .instances = 1, .ibuf = at};
+            draw(NULL, &di);
+            CHECK("empty direct indexed draw opens no pass, resolves no buffer, and emits nothing",
+                  g_npool == empty_before && !g_big[big_of(at)].full && !g_enc && R.clear_c[0] && g_stat_draw == draws0 && g_cm_mdraws == mdraws0);
+            di.count = -1; di.itype = 2;
+            draw(NULL, &di);
+            CHECK("negative-count direct indexed draw resolves no buffer and emits nothing",
+                  g_npool == empty_before && !g_big[big_of(at)].full && !g_enc && g_stat_draw == draws0 && g_cm_mdraws == mdraws0);
+            p_draw dw = {.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .count = 0, .instances = 1};
+            draw(&dw, NULL);
+            CHECK("empty direct array draw opens no pass and emits nothing",
+                  g_npool == empty_before && !g_big[big_of(at)].full && !g_enc && R.clear_c[0] && g_stat_draw == draws0 && g_cm_mdraws == mdraws0);
+            mtl_sub_copy(at, at + 4096, 0);
+            CHECK("zero-byte buffer copy resolves no buffer and opens no blit encoder",
+                  g_npool == empty_before && !g_big[big_of(at)].full && !g_blit);
+            uint16_t *ix = (uint16_t *)(uintptr_t)at; ix[0] = 0; ix[1] = 1; ix[2] = 2;
+            di = (p_draw_idx){.prim = NVN_DRAW_PRIMITIVE_TRIANGLES, .itype = 1, .count = 3, .instances = 1, .ibuf = at};
+            draw(NULL, &di);
+            CHECK("following positive-count indexed draw opens a pass, resolves a bounded chunk, and emits",
+                  g_enc != nil && g_cm_mdraws == mdraws0 + 1 && g_npool == empty_before + 1 && !g_big[big_of(at)].full);
+            finish();
+            state_reset(); memset(&R, 0, sizeof R); mtl_tex_release(&rt);
+        }
+        // Bounded 1-byte lookups and deferred-update address probes must NOT promote a chunked pool.
+        CHECK("ubd_sbuf_addr_hit on an untouched stride makes no chunk and does not promote",
+              !ubd_sbuf_addr_hit(ub + 400 * MB) && !g_big[big_of(at)].full);
+        {
+            uint64_t a_chk = ub + 64 * MB;
+            id<MTLBuffer> c1 = look(a_chk, 64);
+            void *mb1 = NULL; uint64_t mo1 = 0, g1 = 0;
+            CHECK("bounded len=1 stays on the cached chunk and does not promote",
+                  mtl_gpu_addr(a_chk, 1, &mb1, &mo1, &g1) && (__bridge id<MTLBuffer>)mb1 == c1 && !g_big[big_of(at)].full);
+            // Empty size=0 UBO/SSBO bindings with a non-zero address inside the chunked pool must bind zero/dummy without promoting.
+            NvShader *sh_empty = [NvShader new];
+            sh_empty->rf.nb = 2;
+            sh_empty->rf.b[0] = (nvn_rbind){.kind = NVN_RB_CBUF, .reg = 0, .aid = 0, .fixw = 4};
+            sh_empty->rf.b[1] = (nvn_rbind){.kind = NVN_RB_SBUFP, .reg = 0, .aid = 1, .rw = 0};
+            S.ubo[5][0] = (p_bind_buf){.addr = ub + 300 * MB, .size = 0}; S.ubo_set[5] = 1;
+            S.ssbo[5][0] = (p_bind_buf){.addr = ub + 320 * MB, .size = 0};
+            __unsafe_unretained id<MTLBuffer> ubuf = nil;
+            uint64_t ug = cbuf_slot(sh_empty, 5, &sh_empty->rf.b[0], &ubuf);
+            CHECK("size=0 UBO binds zero bank without promoting", ug == zero_bank_gpu() && !g_big[big_of(at)].full);
+            state_reset();
+            // Chunk lengthening retires the superseded shorter chunk once in-flight work finishes.
+            __weak id<MTLBuffer> weak_short_len = nil;
+            uint64_t a_len = ub + 128 * MB;
+            @autoreleasepool {
+                id<MTLBuffer> sh_chunk = look(a_len, 64);
+                weak_short_len = sh_chunk;
+                id<MTLBuffer> lg_chunk = look(a_len, 48 * MB);
+                CHECK("lengthened chunk replaces shorter chunk", lg_chunk != nil && lg_chunk != sh_chunk && lg_chunk.length >= 48 * MB);
+                sh_chunk = nil; lg_chunk = nil;
+            }
+            mtl_sub_begin(); finish(); mtl_drain(); defer_drain_wait(); res_commit();
+            CHECK("lengthened chunk's superseded buffer is retired and freed", weak_short_len == nil);
+        }
+        // Promote a pool that already holds multiple chunks and a buffer-backed texture viewing one of them, while an open submission has GPU work on the old chunk.
+        // Promotion must drain prior GPU work, drop the buffer-backed texture, retire and release all old chunks before allocating the whole-pool buffer, and let the texture rebuild onto it.
+        int base_pools = g_npool;
+        {
+            pthread_mutex_lock(&g_mu);
+            int cur_chunks = 0;
+            for (int i = 0; i < g_npool; i++) if (g_pools[i].key == um) cur_chunks++;
+            base_pools = g_npool - cur_chunks;
+            pthread_mutex_unlock(&g_mu);
+        }
+        pool_t upool = {.magic = MAGIC('P', 'O', 'O', 'L'), .mem = um, .size = GB, .flags = NVN_MEMORY_POOL_FLAGS_CPU_UNCACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+        tex_t bt = {.magic = MAGIC('T', 'E', 'X', 0), .serial = 99750, .pool = &upool, .mem = um + 100 * MB, .off = 100 * MB};
+        bt.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_BUFFER, .format = NVN_FORMAT_RGBA32F, .width = 64, .height = 1, .depth = 1, .levels = 1, .samples = 1};
+        nvn_tex_layout(&bt.d, &bt.L);
+        __weak id<MTLBuffer> weak_short = nil, weak_c2 = nil;
+        __weak id<MTLTexture> weak_bt = nil;
+        uint64_t alloc_before_promote = 0;
+        @autoreleasepool {
+            id<MTLBuffer> short_view = look(at, 64);   // a chunk short of the pool's end, now in this thread's lookup cache
+            weak_short = short_view;
+            id<MTLBuffer> c2 = look(ub + 256 * MB, 64);
+            weak_c2 = c2;
+            for (unsigned k = 10; k < 16; k++) (void)look(ub + k * 32 * MB, 64);
+            mtl_reg_tex(310, &bt, NULL);
+            id<MTLTexture> bt_tex = tex_mtl(&bt);
+            CHECK("buffer texture resolves onto the old chunk", bt_tex != nil && bt_tex.buffer == short_view);
+            weak_bt = bt_tex;
+            alloc_before_promote = g_dev.currentAllocatedSize;
+            short_view = nil; c2 = nil; bt_tex = nil;
+        }
+        // Encode a GPU fill on the old chunk inside an open submission, then trigger MTL_LEN_UNKNOWN promotion mid-submission.
+        mtl_sub_begin();
+        mtl_sub_fill(at, 256, 0x3a3a3a3au);
+        CHECK("unknown extent: not the short chunk the cache holds",
+              mtl_gpu_addr(at, MTL_LEN_UNKNOWN, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb != weak_short);
         id<MTLBuffer> whole = (__bridge id<MTLBuffer>)mb;
-        CHECK("unknown extent: one buffer of the whole pool", (uint64_t)(uintptr_t)whole.contents <= ub && (uint64_t)(uintptr_t)whole.contents + whole.length == ub + GB && g_npool == before + 1);
+        CHECK("unknown extent: one buffer of the whole pool replacing all prior chunks",
+              (uint64_t)(uintptr_t)whole.contents <= ub && (uint64_t)(uintptr_t)whole.contents + whole.length == ub + GB && g_npool == base_pools + 1);
         CHECK("its GPU address is the buffer's", gpu == whole.gpuAddress + mo);
-        for (unsigned k = 1; k < 20; k++) CHECK("unknown extent at other strides: the same buffer", mtl_gpu_addr(ub + k * 32 * MB + 4, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
-        CHECK("at the end, unknown: the same buffer", mtl_gpu_addr(ub + GB - 8, 1, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
-        CHECK("and lookups of known length take it too", look(ub + 700 * MB, 4096) == whole && g_npool == before + 1);
-        int kept = 0; for (int i = 0; i < g_npool; i++) kept |= g_pools[i].buf == short_view;
-        CHECK("the short chunk stays for what was encoded with it", kept);
+        CHECK("prior GPU work on the old chunk completed before retirement", um[at - ub] == 0x3a && um[at - ub + 255] == 0x3a);
+        CHECK("superseded chunks and buffer-backed texture are retired and freed on promotion",
+              weak_short == nil && weak_c2 == nil && weak_bt == nil);
+        // After freeing ~250+ MB of prior chunks and adding the 1 GB whole buffer, allocated size should not keep old chunks double-counted.
+        CHECK("GPU allocation reflects whole buffer without keeping old chunks",
+              g_dev.currentAllocatedSize < alloc_before_promote + GB);
+        for (unsigned k = 1; k < 20; k++) CHECK("unknown extent at other strides: the same buffer", mtl_gpu_addr(ub + k * 32 * MB + 4, MTL_LEN_UNKNOWN, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
+        CHECK("at the end, unknown: the same buffer", mtl_gpu_addr(ub + GB - 8, MTL_LEN_UNKNOWN, &mb, &mo, &gpu) && (__bridge id<MTLBuffer>)mb == whole);
+        CHECK("and lookups of known length take it too", look(ub + 700 * MB, 4096) == whole && g_npool == base_pools + 1);
+        id<MTLTexture> bt_rebuilt = tex_mtl(&bt);
+        CHECK("buffer texture cleanly rebuilds onto the whole-pool buffer", bt_rebuilt != nil && bt_rebuilt.buffer == whole);
+        bt_rebuilt = nil;
+        finish();
+        mtl_tex_release(&bt);
         // The GPU reaches 96 MB past the address through it, past what the 64 MB guess held
         NSError *err = nil;
         id<MTLLibrary> lib = [g_dev newLibraryWithSource:@"#include <metal_stdlib>\nusing namespace metal; kernel void beyond(device uchar *p [[buffer(0)]]) { p[96u * 1024u * 1024u] = 0x7b; }" options:nil error:&err];
@@ -196,7 +359,7 @@ int main(void) { @autoreleasepool {
             CHECK("the GPU writes 96 MB past an address of unknown extent", cb.status == MTLCommandBufferStatusCompleted && um[at - ub + 96 * MB] == 0x7b);
         }
         mtl_pool_del(um); mtl_drain();
-        CHECK("its removal takes every entry", g_nbig == 0 && g_npool == before - 1);
+        CHECK("its removal takes every entry", g_nbig == 0 && g_npool == base_pools);
         munmap(um, GB);
     }
     // A buffer made while any of its pages is write-protected (nvn_dirty_protect: a packaged texture's upload, an index range) drops every GPU write through it, with no error, even to pages

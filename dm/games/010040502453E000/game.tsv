@@ -1,0 +1,36 @@
+# Vampire Crawlers v1.5.1 (v262144), Nintendo SDK 20.5.19, NVN.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	010040502453E000
+program_id	010040502453E000
+
+# ---- App ----
+name	Vampire Crawlers
+ipa	VampireCrawlers.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	v1.5.1	main=ee2c9ed5e1cc3e552eb21441cdbb3d1e	subsdk0=b1b31ebc17b9417164a4f5fea049367e	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 provides NintendoSDK_movie. The packer collects cimgui.nro through dynamic.nrr.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets0.assets.resS
+zip_store	.assets:.bundle:.dat:.nro:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Unity reserves and maps memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+# The game sets NVN near depth to zero. Prebuild uses the same vertex entry as live draws.
+depth_mode	zero
+shader_groups	/Data/=data /.nrr/=nrr /Plugins/=plugins
+shader_note	Vampire Crawlers shaders

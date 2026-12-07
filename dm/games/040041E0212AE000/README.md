@@ -19,10 +19,10 @@ There is no game-specific rewriter patch, host branch or shader override. The sh
 - The supplied NUP is named v0 but contains a standalone update v262144, with no base package, control data or icon. The actual display version is unknown; the app bundle uses the packer's fallback version 1.0. The update holds all files needed by the tested route.
 - RomFS: 3,355 files, 3.62 GB. The `SHN!` wrapper also carries textures, particles and other resources; finding that magic alone does not identify a shader.
 - 152 loose `.shdr` files and 402 `.w3d` scene files contain 2,948 unique shader stages in `SHDROUNC` objects. All 26 shader control keys and GPU-code areas captured at startup match the offline extraction byte for byte. See [SHN resources and embedded shader objects](../../../docs/reference/shaders.md#shn-resources-and-embedded-shader-objects).
-- The loose NDSR pack contributes 28 more stages. [`shader_map.tsv`](shader_map.tsv) has 2,976: 1,398 vertex, 1,431 pixel, 85 compute, 31 task and 31 mesh. Every shader builds on the Mac.
+- The loose NDSR pack contributes 28 more stages. `shader_map.tsv` has 2,976: 1,398 vertex, 1,431 pixel, 85 compute, 31 task and 31 mesh. Every shader builds on the Mac.
 - The task and mesh programs need [subword stage-memory accesses](../../../docs/reference/shaders.md#subword-task-and-mesh-payload-accesses). Before those were implemented, all 62 failed to translate.
 - `cded8d0899ba4a6d` (`shaders/volumetricfog.shdr`) needs [indexed texture handles in NVN2 compute c0](../../../docs/reference/shaders.md#indexed-texture-handles-in-nvn2-compute-c0). Before the fix its reflection could not load and the race's sky was black. All 2,975 other base Metal shader sources are byte-identical across that fix.
-- [`pso_manifest.tsv`](pso_manifest.tsv) records the title, menus and first race: 932 shader, 292 render-pipeline and 2 compute-pipeline rows. It does not cover the other courses.
+- [`pso_manifest.tsv`](pso_manifest.tsv.gz) records the title, menus and first race: 932 shader, 292 render-pipeline and 2 compute-pipeline rows. It does not cover the other courses.
 
 ## Running on the Mac
 
@@ -65,6 +65,7 @@ Regression level: moderate, because shared shader extraction and translation cha
 - [Subword task and mesh payload accesses](../../../docs/reference/shaders.md#subword-task-and-mesh-payload-accesses).
 - [Indexed texture handles in NVN2 compute c0](../../../docs/reference/shaders.md#indexed-texture-handles-in-nvn2-compute-c0).
 - [MetalFX's DLSS stand-in preserves alpha](../../../docs/reference/rendering.md#metalfxs-dlss-stand-in-preserves-alpha).
+- [Rectangle texture views and unnormalized coordinates](../../../docs/reference/rendering.md#rectangle-texture-views-and-unnormalized-coordinates): Guriin Paaku's skybox (`sky_aerial.w3d`) was solid black (and Vanilla Haze flickered to black in [#3723](https://github.com/seedds/nxnative/issues/3723)) because its depth/scene views use `NVN_TEXTURE_TARGET_RECTANGLE` with `gl_FragCoord.xy`; verified on Apple M4 Pro (macOS 27.2.1, 2026-12-05) across Guriin Paaku race frames 1600–3200 (`DM_HDR=2`, MetalFX) and `regress.py check --quick` (PASS, 58.8 → 58.7 fps, p99 17.02 → 17.24 ms, peak 4,860 → 4,801 MB, 0 new `[RED]` lines). Vanilla Haze itself awaits reporter retest.
 - [DLSS scalers released under their encoders](../../../docs/reference/rendering.md#dlss-scalers-released-under-their-encoders): already fixed before this bring-up; the earlier report reached its eighth network after about nine minutes.
 
 ## Open

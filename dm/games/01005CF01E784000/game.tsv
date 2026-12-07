@@ -1,0 +1,33 @@
+# Teenage Mutant Ninja Turtles: Splintered Fate, Switch update 2.1.1. See README.md.
+
+# ---- Identity ----
+title_id	01005CF01E784000
+program_id	01005CF01E784000
+
+# ---- App ----
+name	Teenage Mutant Ninja Turtles: Splintered Fate
+ipa	TeenageMutantNinjaTurtlesSplinteredFate.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v2228224	2.1.1	main=c873082d61bf3f50771830467bfd1836	subsdk0=788e548d346186f491ba349a0238cafd	sdk=849bbf194a39b4092420bfebf4e97323
+package	v2228224
+shader_versions	v2228224
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	PackData/direct.pak2
+zip_store	.pak2:.metallib
+
+# ---- Memory ----
+# The game opens a 0xa9200000-byte heap in the 0xb0000000-byte heap region.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# The NPDM declares zero system resource.
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/PackData/=packdata
+shader_note	Teenage Mutant Ninja Turtles: Splintered Fate shaders

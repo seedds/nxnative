@@ -1,0 +1,37 @@
+# Capcom Arcade 2nd Stadium, Switch update 1.0.5. RE Engine, SDK 13.3.0, NVN.
+
+# ---- Identity ----
+title_id	0100DC60167B4000
+program_id	0100DC60167B4000
+
+# ---- App ----
+name	Capcom Arcade 2nd Stadium
+ipa	CapcomArcade2ndStadium.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.0.5	main=8025bdde48956b05070d133f3da46f94	subsdk0=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	re_chunk_000.pak
+zip_store	.pak:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The 4 GiB layout leaves a 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# Build offline pipelines for the near = 0 depth mode the game selects at boot.
+depth_mode	zero
+
+# ---- Shader split ----
+# The shared KPKA reader extracts SDF shader definitions from the RE Engine PAKs.
+shader_groups	re_chunk=sdf
+shader_note	Capcom Arcade 2nd Stadium shaders

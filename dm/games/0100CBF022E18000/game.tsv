@@ -1,0 +1,36 @@
+# NBA 2K26, Switch update 1.10 (v655360). Visual Concepts, SDK 19.3.11, NVN 55.15.
+# Format: see dm/games/README.md.
+
+# ---- Identity ----
+title_id	0100CBF022E18000
+program_id	0100CBF022E18000
+
+# ---- App ----
+name	NBA 2K26
+ipa	NBA2K26.ipa
+app_category	public.app-category.sports-games
+
+# ---- Versions ----
+build	v655360	1.10	main=bfcffdc00177da09e0170798facab8f9	subsdk0=11e4e928808511a229cdb4ff775b92b7	subsdk1=754d6d2a8e06f3244984af42e1cca6c9	sdk=df7a3960c74c3a4803f826c587153252
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	0C
+zip_store	.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup requests a 3.01 GiB heap and fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	NBA 2K26 shaders

@@ -1,8 +1,28 @@
 # Animal Crossing: New Horizons (`01006F8002326000`)
 
-Update 3.0.3 (v2228224) over the base game, with the Happy Home Paradise add-on mounted. SDK 20.5.4. Nintendo EPD's own engine (code name Park; sead / agl / gsys, NintendoWare G3d / Ui2d / Vfx2 / Atk / Font, Havok, Pia and NEX for local and online play) on NVN. Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. Plays on the iPhone; 30 fps, as on the Switch.
+Update 3.0.3 (v2228224) over the base game, with the Happy Home Paradise add-on mounted. SDK 20.5.4. Nintendo EPD's own engine (code name Park; sead / agl / gsys, NintendoWare G3d / Ui2d / Vfx2 / Atk / Font, Havok, Pia and NEX for local and online play) on NVN. Modules `main`, `subsdk0` (the SDK's movie library) and `sdk`. The stock build plays on the iPhone at 30 fps, as on the Switch.
 
 On the Mac: a new game through Tom Nook's counter (name entry on the game's own keyboard, birthday, look, hemisphere, island choice), the in-flight movie with its sound, the island's creation and the arrival (Timmy's welcome, the player at the dock under control); no red line but the ones below. 1.85 GB resident and 1.15 GB of Metal allocations at the dock.
+
+## 60 fps
+
+Park advances many systems once per rendered frame. On 3.0.3, model animation defaults to one animation frame per update (`main+0x374f700`), dialogue has its own rates (`main+0x1afcc1c` and following), and the autosave icon counts 60 updates (`main+0x2e0bbb8`). Player movement and other systems also use per-update amounts in RomFS. Forcing every present onto one refresh by itself changes the speed of these systems. tmouh's SpeedFix v1.4.6 rescales the code and parameter data for 60 updates a second, with timing measurements for movement, dialogue, fishing and other actions. [SpeedFix source](https://github.com/tmouh/acnh-60fps/tree/bf46149834d8aac38052af17ca5431a15714a2ea), [timing measurements](https://github.com/tmouh/acnh-60fps/blob/bf46149834d8aac38052af17ca5431a15714a2ea/docs/measured.md).
+
+Presentation uses the host's existing display mode at 60 Hz. This replaces the mod's SDK edit (`sdk+0x19cff0`), which changes a swap request in Nintendo's NVN implementation. The main-module changes are selected by build ID. The upstream mod supplies them for 3.0.0 through 3.0.3. The preparation script checks the mod files and the original `StaticParam.pack` before publishing the variant. The timing changes compensate for the closed-source game's fixed update rate. Sustained drops below 60 fps make the game run slower in proportion.
+
+### Mac
+
+Build for the Mac with `scripts/build_ipa_from_nsp.py --platform mac`. Check out the linked SpeedFix revision separately, then run `scripts/prepare_acnh_60.py` with the `<title ID>_build` folder and the SpeedFix checkout as its two arguments. Open `Play Animal Crossing at 60 FPS.command` from the output folder. It loads the matching code and RomFS files and uses the same local save as the stock Mac build. To play at 30 fps, use the original Mac build command. [Preparation script](../../../scripts/prepare_acnh_60.py).
+
+On an Apple M6 Mac mini running macOS 27.2.1 at 1920×1080, 3.0.3 ran at 30.0 fps stock (33.33 ms median) and 59.9 fps with SpeedFix (16.67 ms median) in 15-second windows at the opening counter. The 60 fps route completed the 30-picture-per-second flight movie and reached the island dock. A 20-second dock sample held 59.9 fps (16.67 ms median, 16.87 ms p99). Both builds logged two texture-type diagnostics in the opening. The 60 fps route logged one more from the same NVN path during character setup. Later island gameplay is open.
+
+### iOS
+
+Add `--acnh-speedfix <SpeedFix checkout>` to the iOS build command. This produces `AnimalCrossingNewHorizons-60fps.ipa` by default. The option also works with `--prepare-xcode`. To build for 30 fps, omit the option. Both builds use the same default bundle ID and local save location.
+
+With `--romfs separate`, transfer the original `RomFS.img` the build names. The IPA already carries the four timing files. Its settings and overlay are loaded with the embedded code before the launcher starts. [Code variants in iOS builds](../../../docs/reference/packing.md#code-variants-in-ios-builds).
+
+The unsigned 3.0.3 IPA built with Xcode 27.2 passed its archive integrity check. Its embedded `main` matches the Mac 60 fps variant byte for byte. The four timing files, pacing settings and original RomFS identity were checked in the archive. On-device frame rate and gameplay remain open.
 
 ## What it needs
 
@@ -77,6 +97,7 @@ General host changes first needed here; each applies to every game:
 - **Touch samples on a 4 ms grid, with a history** (`touch_read` in `hle_hid.c`): the name-entry keyboard highlighted tapped letters but entered none, since its reader and the input manager read the touch screen in the same frame and the first used up the Start and End (issue #2567): [Touch samples on a 4 ms grid, with a history](../../../docs/reference/services.md#touch-samples-on-a-4-ms-grid-with-a-history).
 - **The game's view in the shape the game presents** (`front_picture_shape`; with `DM_SCREEN_ASPECT=1.43` the 1920x1344 picture was fitted into a 16:9 view on the phone): [The picture laid out in the shape the game presents](../../../docs/reference/rendering.md#the-picture-laid-out-in-the-shape-the-game-presents).
 - [Burst renders when a device callback releases multiple blocks](../../../docs/reference/audio.md#burst-renders-when-a-device-callback-releases-multiple-blocks) explains the villager dialogue crackle and the Bluetooth retest from issue #2981.
+- **Local wireless (`nn::ldn`) and `nn::pctl` free communication under `DM_NETWORK=lan`** (issues [#892](https://github.com/seedds/nxnative/issues/892), [#3597](https://github.com/seedds/nxnative/issues/3597)): [Local wireless (`nn::ldn`) over `DM_NETWORK=lan`](../../../docs/reference/services.md#local-wireless-nnldn-over-dm_networklan) (station join verified against a Switch running `ldn_mitm` in [PR #871](https://github.com/seedds/nxnative/pull/871); full AP/station live two-device retest on `main` pending).
 
 ## Open
 

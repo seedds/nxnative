@@ -12,7 +12,7 @@ from dm.tools.tests.test_split_gzip import fz, ss
 import ttdat
 
 
-def archive(payload, raw=None, compact=False):
+def archive(payload, raw=None, compact=False, kind=-13):
     names = b'shaders\0sample.nnx_shaders\0unrelated.bin\0'
     rows = struct.pack('>I4H', 0xffffffff, 0, 0, 0, 0)
     rows += struct.pack('>I4H', 0, 0, 0, 0, 0)
@@ -21,10 +21,14 @@ def archive(payload, raw=None, compact=False):
     count, at = 2, 0x100
     # Records deliberately differ from name order. The name record's hint is
     # zero, so only the full-path hash can find the shader.
-    records = struct.pack('>QIIQII', 8, 4, 4, at | (9 << 56), len(payload), len(payload) if raw is None else raw)
-    hashes = struct.pack('>QQ', ttdat.name_hash('unrelated.bin'), ttdat.name_hash('shaders/sample.nnx_shaders'))
-    body = names + bytes(4) + rows + struct.pack('>iI', -13, count) + records + hashes
-    table = struct.pack('>I8si4I', 28 + len(body), ttdat.MAGIC, -13, 2, count, 4, len(names)) + body
+    encoded = at if kind == -11 else at | (9 << 56)
+    records = struct.pack('>QIIQII', 8, 4, 4, encoded, len(payload), len(payload) if raw is None else raw)
+    if kind == -11:
+        hashes = struct.pack('>II', 0xfd7a75d2, 0x3105ba42)
+    else:
+        hashes = struct.pack('>QQ', ttdat.name_hash('unrelated.bin'), ttdat.name_hash('shaders/sample.nnx_shaders'))
+    body = names + bytes(4) + rows + struct.pack('>iI', kind, count) + records + hashes
+    table = struct.pack('>I8si4I', 28 + len(body), ttdat.MAGIC, kind, 2, count, 4, len(names)) + body
     off = (at + len(payload) + 255) & ~255
     pointer = (0xffffffff ^ ((off >> 8) - 1)) if compact else off
     return struct.pack('<II', pointer, len(table)) + b'data' + bytes(at - 12) + payload + bytes(off - at - len(payload)) + table
@@ -91,6 +95,43 @@ class Ttdat(unittest.TestCase):
             rel, keys, pairs, extra = ss.scan_file(jobs[0])
             self.assertEqual(list(keys), [ss.skey(ctl, code)])
             self.assertEqual((rel, pairs, extra), ('DLC.DAT', set(), {}))
+
+    def test_layout_11_rfpk_shader_reaches_the_splitter(self):
+        ctl, code = fz.VS
+        raw = ctl + code
+        end = len(raw) & ~3
+        packed = bytearray()
+        for start in range(0, end, 112):
+            literal = raw[start:min(start + 112, end)]
+            packed.append(0xdf + len(literal) // 4)
+            packed.extend(literal)
+        packed.append(0xfc + len(raw) - end)
+        packed.extend(raw[end:])
+        payload = struct.pack('<4sII', b'RFPK', len(packed), len(raw)) + packed
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / 'GAME.DAT'
+            path.write_bytes(archive(payload, raw=len(raw), kind=-11))
+            self.assertFalse(ttdat.needs_oodle(path))
+            jobs, taken = ss.ttdat_jobs([(str(path), path.name)])
+            self.assertEqual(taken, {str(path)})
+            self.assertEqual(len(jobs), 1)
+            rel, keys, pairs, extra = ss.scan_file(jobs[0])
+            self.assertEqual(list(keys), [ss.skey(ctl, code)])
+            self.assertEqual((rel, pairs, extra), ('GAME.DAT', set(), {}))
+
+    def test_rfpk_overlapping_matches_and_bounds(self):
+        packed = b'\xe0ABCD\x04\x00E\x80\x00\x03\xc0\x00\x00\x00\xfexy'
+        expected = b'ABCD' + b'E' * 13 + b'xy'
+        self.assertEqual(ttdat._inflate_rfpk(packed, len(expected), 'test'), expected)
+        for bad, size, error in (
+            (b'\xc0\x00', 5, 'truncated RFPK command'),
+            (packed[:-1], len(expected), 'truncated RFPK literals'),
+            (b'\x00\x00', 3, 'invalid RFPK backreference'),
+            (packed, len(expected) - 1, 'exceeds chunk length'),
+            (packed, len(expected) + 1, 'disagrees with chunk length'),
+        ):
+            with self.subTest(error=error), self.assertRaisesRegex(ValueError, error):
+                ttdat._inflate_rfpk(bad, size, 'test')
 
     def test_dflt_dynamic_block_and_invalid_streams(self):
         raw = bytes(range(64)) * 512

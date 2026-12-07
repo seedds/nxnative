@@ -36,9 +36,62 @@ static void borrowed_texture_retirement(void) {
     CHECK(!memcmp(dst.contents, pixels, sizeof pixels), "the GPU reads the retired texture through the replay fence");
     mtl_tex_release(&t);
 }
+static void packaged_texture_views_follow_upgrade(void) {
+    tex_t t = {.magic = MAGIC('T','E','X',0), .serial = 99298};
+    t.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_2D, .format = NVN_FORMAT_RGBA8, .width = 8, .height = 4, .depth = 1, .levels = 1, .samples = 1};
+    nvn_tex_layout(&t.d, &t.L);
+    vc_key key = {.pf = MTLPixelFormatRGBA8Unorm, .nl = 1, .ns = 1, .tt = MTLTextureType2D};
+
+    mtl_sub_begin();
+    mtl_tex_init(&t);
+    NvPkg *pkg = [NvPkg new];
+    pkg->tex = [g_dev newTextureWithDescriptor:tex_desc(&t, 1)];
+    id<MTLTexture> old = pkg->tex;
+    res_add(old);
+    tex_put(t.serial, pkg);
+    id<MTLTexture> view = [old newTextureViewWithPixelFormat:old.pixelFormat];
+    CHECK(view && vc_put_registered(old, t.pool, &key, view, pkg), "the package caches a view of its uploaded texture");
+
+    id<MTLTexture> upgraded = tex_upgrade(&t, old, MTLTextureUsageRenderTarget, old.pixelFormat);
+    NvPkg *owner = nil;
+    CHECK(upgraded != old && pkg->tex == upgraded, "the usage upgrade replaces the package's backing");
+    CHECK(!vc_get_registered(upgraded, &key, t.serial, &owner) && owner == pkg, "the registered view of the retired backing is invalidated");
+    mtl_sub_commit();
+    mtl_drain();
+    mtl_tex_release(&t);
+}
+static void cube_mips_share_array_storage(void) {
+    tex_t cube = {.magic = MAGIC('T','E','X',0), .serial = 99296, .off = 0x8000};
+    cube.d = (nvn_texdesc){.target = NVN_TEXTURE_TARGET_CUBEMAP, .format = NVN_FORMAT_RGBA16F, .width = 8, .height = 8, .depth = 1, .levels = 2, .samples = 1};
+    nvn_tex_layout(&cube.d, &cube.L);
+    tex_t array = cube;
+    array.serial++; array.d.target = NVN_TEXTURE_TARGET_2D_ARRAY; array.d.depth = 6;
+    nvn_tex_layout(&array.d, &array.L);
+    mtl_sub_begin(); mtl_tex_init(&cube); mtl_tex_init(&array);
+    id<MTLTexture> base = tex_mtl(&array);
+    CHECK(base && tex_mtl(&cube) == base, "a cube and an array over its six faces share their backing");
+    view_t face_mips = {.set_levels = 1, .base_level = 1, .nlevels = 1};
+    mtl_reg_tex(949, &cube, &face_mips);
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> view = tex_by_id(949);
+    os_unfair_lock_unlock(&g_rmu);
+    CHECK(view && view.textureType == MTLTextureTypeCube && view.parentTexture == base && view.parentRelativeLevel == 1, "the sampling view stays a cubemap at mip 1");
+    uint64_t pixels[16]; for (unsigned i = 0; i < 16; i++) pixels[i] = 0x3c003c003c003c00ull + i;
+    id<MTLBuffer> src = [g_dev newBufferWithBytes:pixels length:sizeof pixels options:MTLResourceStorageModeShared];
+    id<MTLBuffer> dst = [g_dev newBufferWithLength:sizeof pixels options:MTLResourceStorageModeShared];
+    res_add(src); res_add(dst);
+    MTLSize size = MTLSizeMake(4, 4, 1);
+    MTLOrigin origin = MTLOriginMake(0, 0, 0);
+    enc_b_copy_buffer_texture(blit(), src, 0, 32, sizeof pixels, size, base, 4, 1, origin);
+    enc_b_copy_texture_buffer(blit(), view, 4, 0, origin, size, dst, 0, 32, sizeof pixels);
+    mtl_sub_commit(); mtl_drain();
+    CHECK(!memcmp(dst.contents, pixels, sizeof pixels), "a GPU write through the array reaches face 4 of the cubemap's smaller mip");
+    mtl_reg_tex(949, NULL, NULL);
+    mtl_tex_release(&cube); mtl_tex_release(&array);
+}
 int main(void) { @autoreleasepool {
     setenv("DM_TBUF_ALIGN", "16", 1);   // every Mac viewed at the M4 Pro's alignment (tbuf_align reads it once): the buffer texture below is 2 R32 elements past a boundary
-    mtl_init(); borrowed_texture_retirement(); mtl_sub_begin();
+    mtl_init(); borrowed_texture_retirement(); packaged_texture_views_follow_upgrade(); cube_mips_share_array_storage(); mtl_sub_begin();
     tex_t a = {.magic=MAGIC('T','E','X',0), .serial=99301};
     a.d = (nvn_texdesc){.target=NVN_TEXTURE_TARGET_2D, .format=NVN_FORMAT_RGBA8, .width=4, .height=4, .depth=1, .levels=1, .samples=1};
     nvn_tex_layout(&a.d, &a.L); tex_t b = a, ghost = a;
@@ -140,6 +193,83 @@ int main(void) { @autoreleasepool {
         CHECK(mem[OFF - 1] == 0xEE && mem[OFF + W * 4] == 0xEE, "nothing around them is written");
         mtl_tex_release(&ta); mtl_tex_release(&tb); mtl_tex_release(&timage); mtl_tex_release(&wide); mtl_tex_release(&bgra);
         mtl_alias_drop_pool(&pool); mtl_pool_del(mem);
+    }
+    {   // Alias-shared COMPRESSIBLE descriptors and retired descriptors over taken-over storage in bindless pools
+        enum { POOL = 262144 };
+        uint8_t *mem; if (posix_memalign((void **)&mem, (size_t)getpagesize(), POOL)) abort();
+        memset(mem, 0, POOL); mtl_pool_add(mem, POOL);
+        pool_t tpool = {.magic = MAGIC('P','O','O','L'), .flags = NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS | NVN_MEMORY_POOL_FLAGS_GPU_CACHED, .mem = mem, .size = POOL};
+        mtl_sub_begin();
+
+        // 1. A COMPRESSIBLE target written under one serial (in g_alias) resolves in pool_gpu for another serial or sRGB twin over the same storage,
+        //    while an unwritten COMPRESSIBLE descriptor at another offset stays on the dummy.
+        tex_t v0 = a, v0_dup = a, v0_srgb = a, v_unwritten = a;
+        v0.pool = v0_dup.pool = v0_srgb.pool = v_unwritten.pool = &tpool;
+        v0.off = v0_dup.off = v0_srgb.off = 0; v0.mem = v0_dup.mem = v0_srgb.mem = mem;
+        v_unwritten.off = 0x10000; v_unwritten.mem = mem + 0x10000;
+        v0.d.flags = v0_dup.d.flags = v0_srgb.d.flags = v_unwritten.d.flags = NVN_TEXTURE_FLAGS_COMPRESSIBLE;
+        v0.d.width = v0_dup.d.width = v0_srgb.d.width = v_unwritten.d.width = 16;
+        v0.d.height = v0_dup.d.height = v0_srgb.d.height = v_unwritten.d.height = 16;
+        v0_srgb.d.format = NVN_FORMAT_RGBA8_SRGB;
+        nvn_tex_layout(&v0.d, &v0.L); v0_dup.L = v0.L; nvn_tex_layout(&v0_srgb.d, &v0_srgb.L); nvn_tex_layout(&v_unwritten.d, &v_unwritten.L);
+        v0.serial = 99801; v0_dup.serial = 99802; v0_srgb.serial = 99803; v_unwritten.serial = 99804;
+        mtl_tex_init(&v0); mtl_tex_init(&v0_dup); mtl_tex_init(&v0_srgb); mtl_tex_init(&v_unwritten);
+        id<MTLTexture> vt0 = tex_mtl(&v0);
+        CHECK(vt0 != nil, "compressible target created and published in g_alias");
+        CHECK(!pool_unwritten_target(&v0_dup) && !pool_unwritten_target(&v0_srgb), "compressible descriptors backed by g_alias (exact or sRGB twin) are not treated as unwritten");
+        CHECK(pool_unwritten_target(&v_unwritten), "an unwritten compressible descriptor with no alias stays unwritten");
+        mtl_reg_tex(963, &v0_dup, NULL); mtl_reg_tex(964, &v0_srgb, NULL); mtl_reg_tex(965, &v_unwritten, NULL);
+        os_unfair_lock_lock(&g_rmu);
+        __unsafe_unretained id<MTLBuffer> pbuf = nil;
+        uint64_t gpu = pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &pbuf);
+        uint32_t pn = pbuf ? *(const uint32_t *)pbuf.contents : 0;
+        const uint64_t *pe = pbuf ? (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD) : NULL;
+        uint64_t dummy = pe ? pe[pn] : 0;
+        CHECK(gpu != 0 && pe && pe[963] != dummy && pe[964] != dummy && pe[965] == dummy, "pool_gpu binds alias-backed compressible descriptors (exact and sRGB twin) and leaves unwritten ones dummy");
+        CHECK(tex_by_id(963) == vt0 && tex_by_id(964).parentTexture == vt0, "resolved bindless descriptors share the existing g_alias texture without new allocations");
+        os_unfair_lock_unlock(&g_rmu);
+
+        // 2. A retired non-COMPRESSIBLE descriptor whose storage is taken over by another description in g_alias must not allocate a fresh zeroed texture or evict the replacement.
+        tex_t r1 = a, r2 = a;
+        r1.pool = r2.pool = &tpool; r1.off = r2.off = 0x20000; r1.mem = r2.mem = mem + 0x20000;
+        r2.d.width = 2; r2.d.height = 2; nvn_tex_layout(&r2.d, &r2.L);
+        r1.serial = 99811; r2.serial = 99812;
+        mtl_tex_init(&r1); mtl_tex_init(&r2);
+        id<MTLTexture> r1_tex = tex_mtl(&r1);
+        CHECK(r1_tex != nil, "initial non-compressible pool texture created");
+        mtl_reg_tex(966, &r1, NULL); mtl_reg_tex(967, &r2, NULL);
+        mtl_tex_release(&r1); mtl_tex_release(&r2);
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+        tex_t rep = r1; rep.serial = 99813; rep.d.width = 8; rep.d.height = 8; nvn_tex_layout(&rep.d, &rep.L);
+        mtl_tex_init(&rep);
+        id<MTLTexture> rep_tex = tex_mtl(&rep);
+        pthread_mutex_lock(&g_smu); int rep_ok = !own_shared_locked(r1_tex) && own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
+        CHECK(rep_tex != nil && rep_tex != r1_tex && rep_ok, "replacement texture takes over storage from the retired one");
+        os_unfair_lock_lock(&g_rmu);
+        uint64_t spent_before = g_walk_spent;
+        gpu = pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &pbuf);
+        pn = pbuf ? *(const uint32_t *)pbuf.contents : 0;
+        pe = pbuf ? (const uint64_t *)((const uint8_t *)pbuf.contents + DMSH_POOL_HEAD) : NULL;
+        dummy = pe ? pe[pn] : 0;
+        CHECK(gpu != 0 && pe && pe[967] == dummy && g_walk_spent == spent_before, "pool_gpu leaves retired taken-over descriptor dummy without spending walk budget");
+        CHECK(tex_by_id(967) == nil && !g_treg[967].view && !tex_get(r2.serial), "tex_by_id on retired taken-over descriptor returns nil without allocating or ghosting");
+        os_unfair_lock_unlock(&g_rmu);
+        pthread_mutex_lock(&g_smu); int still_rep = own_shared_locked(rep_tex); pthread_mutex_unlock(&g_smu);
+        CHECK(still_rep, "retired descriptor lookup does not evict the live replacement from g_alias");
+
+        // If an exact-matching description later reclaims the storage in g_alias, the retired ID can resolve to it again (not permanently marked gone).
+        mtl_tex_release(&rep);
+        atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+        tex_t r2_new = r2; r2_new.serial = 99814; mtl_tex_init(&r2_new);
+        id<MTLTexture> r2_new_tex = tex_mtl(&r2_new);
+        os_unfair_lock_lock(&g_rmu);
+        CHECK(r2_new_tex != nil && tex_by_id(967) == r2_new_tex, "retired ID resolves again once a matching description owns the storage");
+        os_unfair_lock_unlock(&g_rmu);
+
+        mtl_tex_release(&v0); mtl_tex_release(&v0_dup); mtl_tex_release(&v0_srgb); mtl_tex_release(&v_unwritten); mtl_tex_release(&r2_new);
+        mtl_alias_drop_pool(&tpool); mtl_pool_del(mem);
+        mtl_sub_commit(); mtl_drain();
+        free(mem);
     }
     printf("texture upgrade aliases: %d checks, %d failed\n", checks, failed);
     return failed != 0;

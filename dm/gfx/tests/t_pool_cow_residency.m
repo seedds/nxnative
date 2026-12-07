@@ -3,6 +3,9 @@
 // 2. pool_walk past POOL_SUB_MS never returns a dirty table from an earlier submission whose retired textures may already have left the residency set, while still letting a table
 //    validated in the current submission (or an unchanged table) stand.
 // 3. res_check flags a placed texture removed from g_res_objects even when its MTLHeapTypePlacement heap remains resident, without false-positiving on MTLHeapTypeAutomatic stand-in heaps.
+// 4. nvnMemoryPoolFinalize clears pool->magic and evicts finalized-texture ghost entries (registered alias-evicted textures and standalone NvPkg ghosts) under g_rmu -> g_smu.
+// 5. htab_gpu rejects g_treg[tid].gone even if g_treg[tid].view is non-NULL.
+// 6. DM_RES_CHECK=1 (treg_res_check -> pool_snap_res_check) validates live current-generation pool tables and r->gone views without false-positiving on outdated mid-submission tables.
 #define nvn_game_fps nvn_game_fps_mtl_default
 #include "../nvn/nvn_mtl.m"
 #undef nvn_game_fps
@@ -155,6 +158,7 @@ int main(void) { @autoreleasepool {
     rt20 = nil;
     mtl_sub_begin();
     CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "drain submission completed");
+    for (int i = 0; i < 1000 && atomic_load(&g_seg_inflight); i++) usleep(1000);
     defer_drain(); res_commit();
     CHECK(!weak_rt20 || !in_res_objects(weak_rt20), "retired placed texture t20 has left residency");
     (void)rt20_heap;
@@ -205,12 +209,107 @@ int main(void) { @autoreleasepool {
     res_remove(aheap); res_commit();
     g_res_check_on = 0;
 
+    // 4. nvnMemoryPoolFinalize clears pool->magic and evicts finalized-texture ghost entries (registered alias-evicted textures and standalone NvPkg ghosts)
+    uint8_t *md = mmap(NULL, LEN, PROT_READ | PROT_WRITE, MAP_ANON | MAP_PRIVATE, -1, 0); if (md == MAP_FAILED) abort();
+    memset(md, 0x33, 512 * 1024);
+    pool_t pd_pool = {0};
+    pool_builder_t pbd = {.mem = md, .size = LEN, .flags = NVN_MEMORY_POOL_FLAGS_CPU_CACHED | NVN_MEMORY_POOL_FLAGS_GPU_CACHED};
+    CHECK(h_nvnMemoryPoolInitialize((NVNmemoryPool *)&pd_pool, (const NVNmemoryPoolBuilder *)&pbd), "pool D initialized");
+    NVNtexture t30 = {0}, t30b = {0}, t31 = {0};
+    h_nvnTextureBuilderSetStorage(&rtb, (NVNmemoryPool *)&pd_pool, 0);
+    CHECK(h_nvnTextureInitialize(&t30, &rtb), "compressible t30 initialized on pool D");
+    mtl_reg_tex(30, (const tex_t *)&t30, NULL);
+    tex_t snap30 = *(const tex_t *)&t30;
+    uint64_t s30 = snap30.serial;
+    h_nvnTextureFinalize(&t30);   // removed from g_pool_tex before materializing, as a replayed command snapshot after TextureFinalize
+    mtl_sub_begin();
+    id<MTLTexture> mt30 = tex_mtl_(&snap30, NULL);
+    CHECK(mt30 != nil && tex_get(s30) != nil, "finalized t30 materialized into ghost table");
+    // Evict t30 from g_alias via an overlapping texture past ALIAS_IDLE frames: takeover drops finalized ghost s30 immediately;
+    // then materialize an unshared ghost entry on slot 30 via own_alias_del_locked so pool D finalize's ghost cleanup is still exercised
+    NVNtextureBuilder rtb16 = rtb;
+    h_nvnTextureBuilderSetFormat(&rtb16, NVN_FORMAT_RGBA16F);
+    h_nvnTextureBuilderSetStorage(&rtb16, (NVNmemoryPool *)&pd_pool, 0);
+    CHECK(h_nvnTextureInitialize(&t30b, &rtb16), "overlapping t30b initialized on pool D");
+    atomic_fetch_add(&g_cur_frame, ALIAS_IDLE);
+    id<MTLTexture> mt30b = tex_mtl_((const tex_t *)&t30b, NULL);
+    CHECK(mt30b != nil && mt30b != mt30 && tex_get(s30) == nil, "alias takeover replaced g_alias and dropped finalized ghost s30");
+    tex_put(s30, mt30);   // put back as a standalone ghost not in g_alias to verify pool D finalize evicts registered ghosts too
+    // Unregistered packaged texture finalized before pool finalize and dropped from g_pkg_share: only g_ghost holds its NvPkg
+    h_nvnTextureBuilderSetStorage(&tb, (NVNmemoryPool *)&pd_pool, 262144);
+    CHECK(h_nvnTextureInitialize(&t31, &tb), "packaged t31 initialized on pool D");
+    tex_t snap31 = *(const tex_t *)&t31;
+    uint64_t s31 = snap31.serial;
+    h_nvnTextureFinalize(&t31);
+    id<MTLTexture> mt31 = tex_mtl_(&snap31, NULL);
+    CHECK(mt31 != nil && [tex_get(s31) isKindOfClass:[NvPkg class]] && ((NvPkg *)tex_get(s31))->pool == &pd_pool, "finalized t31 materialized as NvPkg ghost recording pool D");
+    { pthread_mutex_lock(&g_smu);
+      uint64_t pkey = (uint64_t)(uintptr_t)&pd_pool;
+      nvn_hmap *pm = nvn_hm_del(&g_pkg_share, &pkey);
+      if (pm) { for (uint32_t i = 0; i < pm->cap; i++) if (pm->vals[i]) CFRelease(pm->vals[i]); free(pm->keys); free(pm->vals); free(pm); }
+      pthread_mutex_unlock(&g_smu); }
+    CHECK(tex_get(s31) != nil, "t31 NvPkg ghost remains live after g_pkg_share drop");
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool D pre-finalize submission completed");
+    mt30 = nil; mt30b = nil; mt31 = nil;
+    h_nvnTextureFinalize(&t30b);
+    h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pd_pool);
+    CHECK(pd_pool.magic == 0, "nvnMemoryPoolFinalize clears pool magic");
+    CHECK(g_treg[30].gone && !g_treg[30].view, "pool D finalize marks registered slot 30 gone and drops its view");
+    CHECK(!tex_get(s30), "pool D finalize evicts alias-evicted registered ghost s30");
+    CHECK(!tex_get(s31), "pool D finalize evicts standalone NvPkg ghost s31");
+    { char why[256] = {0}; pthread_mutex_lock(&g_smu); int ok = own_check_locked(why, sizeof why); pthread_mutex_unlock(&g_smu);
+      CHECK(ok, why[0] ? why : "own_check_locked holds after pool D finalize"); }
+
+    // 5. htab_gpu rejects g_treg[tid].gone even when g_treg[tid].view is non-NULL
+    memset(ma + 131072, 0, 16);
+    *(uint32_t *)(ma + 131072) = 10u;
+    S.ubo[0][0] = (p_bind_buf){.addr = (uint64_t)(uintptr_t)(ma + 131072), .size = 16};
+    nvn_rbind hrb = {.kind = NVN_RB_TEXH, .reg = 0, .off = 0, .dtt = (uint8_t)MTLTextureType2D, .dpf = NVN_DPF_FLOAT};
+    mtl_sub_begin();
+    __unsafe_unretained id<MTLBuffer> htb = nil;
+    os_unfair_lock_lock(&g_rmu);
+    uint64_t hgpu0 = htab_gpu(0, &hrb, &htb);
+    CHECK(hgpu0 && g_htab_last && g_htab_last->n == 1 && g_htab_last->elems[0] == g_treg[10].view_rid && g_htab_last->elems[0] != g_htab_last->elems[1], "htab_gpu resolves live slot 10 to its view_rid");
+    g_treg[10].gone = 1; reg_bump(10, 0);
+    uint64_t hgpu1 = htab_gpu(0, &hrb, &htb);
+    CHECK(hgpu1 && g_htab_last && g_htab_last->n == 1 && g_htab_last->elems[0] == g_htab_last->elems[1], "htab_gpu substitutes dummy when g_treg[10].gone is set despite non-NULL view");
+    g_treg[10].gone = 0; reg_bump(10, 0);
+    os_unfair_lock_unlock(&g_rmu);
+    S.ubo[0][0] = (p_bind_buf){0};
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "htab_gpu submission completed");
+
+    // 6. DM_RES_CHECK=1 (treg_res_check -> pool_snap_res_check) catches stale/gone entries in current pool tables without false-positiving on outdated mid-submission tables
+    mtl_sub_begin();
+    os_unfair_lock_lock(&g_rmu); pool_gpu(0, MTLTextureType2D, NVN_DPF_FLOAT, 0, &tmp); os_unfair_lock_unlock(&g_rmu);
+    id<MTLBuffer> b_chk = tmp;
+    uint64_t *b_chk_e = (uint64_t *)((uint8_t *)b_chk.contents + DMSH_POOL_HEAD);
+    uint64_t saved10 = b_chk_e[10];
+    g_res_check_on = 1; g_res_missing = 0;
+    treg_res_check();
+    CHECK(g_res_missing == 0, "treg_res_check + pool_snap_res_check accepts clean current pool tables");
+    b_chk_e[10] = 0xdeadbeefULL;
+    treg_res_check();
+    CHECK(g_res_missing == 1, "pool_snap_res_check flags a stale non-dummy resource ID in a live current pool table");
+    b_chk_e[10] = saved10;
+    g_treg[10].gone = 1;
+    treg_res_check();
+    CHECK(g_res_missing >= 2, "treg_res_check + pool_snap_res_check flags a gone descriptor whose view/entry survived");
+    g_treg[10].gone = 0;
+    g_res_missing = 0;
+    b_chk_e[10] = 0xdeadbeefULL;
+    os_unfair_lock_lock(&g_rmu); reg_bump(10, 0); os_unfair_lock_unlock(&g_rmu);   // simulate a mid-submission registration change before the next pool_walk refreshes b_chk
+    treg_res_check();
+    CHECK(g_res_missing == 0, "pool_snap_res_check skips outdated mid-submission tables rather than false-positiving");
+    b_chk_e[10] = saved10;
+    g_res_check_on = 0;
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull) && !mtl_last_commit_error(), "pool_snap_res_check submission completed");
+
     // Cleanup
-    mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL);
+    mtl_reg_tex(10, NULL, NULL); mtl_reg_tex(11, NULL, NULL); mtl_reg_tex(20, NULL, NULL); mtl_reg_tex(21, NULL, NULL); mtl_reg_tex(30, NULL, NULL);
     h_nvnTextureFinalize(&t10); h_nvnTextureFinalize(&t11); h_nvnTextureFinalize(&t21);
     h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pa); h_nvnMemoryPoolFinalize((NVNmemoryPool *)&pb);
     mtl_drain();
-    munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN);
+    munmap(ma, LEN); munmap(mb, LEN); munmap(mc, LEN); munmap(md, LEN);
     printf("t_pool_cow_residency: %d checks, %d failed\n", checks, failed);
     return failed ? 1 : 0;
 } }

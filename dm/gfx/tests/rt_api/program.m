@@ -129,6 +129,10 @@ static void success_and_handles(void) {
     uint32_t token[8]={0};int32_t first[3]={0,-1,-1};mtl_rt_group_handle(&p,first,token);
     CHECK(token[0]==([fixture[@"primary"][0][@"kind"] unsignedIntValue]<<16|[fixture[@"primary"][0][@"id"] unsignedIntValue]));
     CHECK([rt->modules[0][@"metadata_sha256"] isEqual:original]);
+    [serials removeObjectForKey:@(p.serial)];
+    NvProg *restored=rtp_restore(p.serial);
+    CHECK(restored!=nil && restored->raytracing!=nil && restored->raytracing->tag==p.serial && restored->raytracing->asSlot==3 &&
+          restored->raytracing->modules.count==3 && [restored->raytracing->membership isEqual:rt->membership] && serial_get(p.serial)==restored);
 }
 int main(int argc,char **argv) { @autoreleasepool {
     if(argc!=2)return 2;directory=@(argv[1]);g_dev=MTLCreateSystemDefaultDevice();if(!g_dev)return 77;

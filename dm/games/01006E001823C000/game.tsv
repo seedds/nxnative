@@ -1,0 +1,29 @@
+# Sonic Racing: CrossWorlds 1.41, Unreal Engine 5, Nintendo SDK 18.3.1, NVN.
+title_id	01006E001823C000
+program_id	01006E001823C000
+name	Sonic Racing: CrossWorlds
+ipa	SonicRacingCrossWorlds.ipa
+app_category	public.app-category.games
+
+build	v589824	1.41	main=6455a932b210658fff0eaccc1d143a22	subsdk0=98be7d979f987d444eed189dee9c3b4e	sdk=ad9ee4518b1d8ca811fbdf35fc4f26d5
+package	v589824
+shader_versions	v589824
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	UNION/Content/Paks/pakchunk0-Switch.pak
+zip_store	.nro:.pak:.txt:.metallib
+
+# The NPDM declares 20 MiB of system resources. The shared Unreal allocator
+# and engine-region rules fit startup into the compact layout.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1400000
+
+# Match the game's NVN depth mode when building pipeline bases offline.
+depth_mode	zero
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Sonic Racing: CrossWorlds shaders

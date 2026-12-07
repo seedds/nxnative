@@ -1,0 +1,35 @@
+# SONIC X SHADOW GENERATIONS, Switch update v131072. Program 0 is Shadow Generations and the game selection menu.
+
+# ---- Identity ----
+title_id	01005EA01C0FC000
+program_id	01005EA01C0FC000
+
+# ---- App ----
+name	SONIC X SHADOW GENERATIONS
+ipa	SonicXShadowGenerations.ipa
+app_category	public.app-category.games
+programs	1=01005EA01C0FC001
+
+# ---- Versions ----
+build	v131072	1.10	main=c8cdbfd621a6b29b9ddfa452d2ca705e	subsdk0=2f9e7f4ec017bb00e214af7c2fd70f4b	sdk=311deab1f062b504f3d646a49ddcd4e8
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	raw/sound/resident_sound/bgm_miller.awb
+zip_store	.acb:.awb:.ntsp:.pac:.usm:.metallib
+
+# ---- Memory ----
+# The engine reserves 16 GiB and places its other boot regions after it. The iOS layout gives them a 24 GiB alias region.
+mem_reserve	0x628000000
+mem_alias	0x600000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+shader_groups	/raw/=raw
+shader_note	SONIC X SHADOW GENERATIONS shaders

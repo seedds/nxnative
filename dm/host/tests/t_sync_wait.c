@@ -8,6 +8,7 @@
 module_t *g_mod;
 int g_nmod;
 void *module_sym(module_t *m, const char *name) { (void)m; (void)name; return NULL; }
+int dm_sdk_modules(module_t **out, int max) { (void)out; (void)max; return 0; }
 int dm_sdk_ounce(void) { return 1; }
 void crash_watch_frame(void) {}
 
@@ -279,11 +280,11 @@ static void replay_timeout(void) {
     }
     event_close(e);
 }
-typedef struct { _Atomic int entered, done; } cw_arg_t;
+typedef struct { _Atomic int entered, done; int applet; } cw_arg_t;
 static void *cw_reader(void *p) {
     cw_arg_t *a = p;
     atomic_store(&a->entered, 1);
-    guest_clock_read_wait();
+    if (a->applet) guest_applet_wait(); else guest_clock_read_wait();
     atomic_store(&a->done, 1);
     return NULL;
 }
@@ -315,6 +316,35 @@ static void clock_freeze_wait(void) {
     guest_clock_freeze_for(1, 0);   // all wait reasons lifted: reader wakes
     assert(!pthread_join(th, NULL));
     assert(atomic_load(&a.done));
+
+    guest_clock_freeze_for(DM_CLOCK_APPLET, 1);
+    guest_clock_freeze_for(1, 1);
+    cw_arg_t applet = {.applet = 1};
+    assert(!pthread_create(&th, NULL, cw_reader, &applet));
+    while (!atomic_load(&applet.entered)) sched_yield();
+    usleep(15000);
+    assert(!atomic_load(&applet.done));
+    guest_clock_freeze_for(DM_CLOCK_APPLET, 0);
+    assert(!pthread_join(th, NULL));   // the applet gate reopens even while background keeps the clock frozen
+    assert(atomic_load(&applet.done));
+    guest_clock_freeze_for(1, 0);
+
+    // DM_CLOCK_MAC_FOCUS parks non-host-work clock reads and SVC/spin-wait gates alike, while host work still drains.
+    guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 1);
+    dm_host_work++;
+    guest_clock_read_wait();
+    guest_applet_wait();
+    dm_host_work--;
+    cw_arg_t focus_clock = {0}, focus_svc = {.applet = 1};
+    pthread_t th_clock, th_svc;
+    assert(!pthread_create(&th_clock, NULL, cw_reader, &focus_clock));
+    assert(!pthread_create(&th_svc, NULL, cw_reader, &focus_svc));
+    while (!atomic_load(&focus_clock.entered) || !atomic_load(&focus_svc.entered)) sched_yield();
+    usleep(15000);
+    assert(!atomic_load(&focus_clock.done) && !atomic_load(&focus_svc.done));
+    guest_clock_freeze_for(DM_CLOCK_MAC_FOCUS, 0);
+    assert(!pthread_join(th_clock, NULL) && !pthread_join(th_svc, NULL));
+    assert(atomic_load(&focus_clock.done) && atomic_load(&focus_svc.done));
 }
 int main(int argc, char **argv) {
     alarm(10);

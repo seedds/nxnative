@@ -1,0 +1,37 @@
+# Opus Magnum: Complete Edition, Switch update 1.4.1. Unity 6000.0.58f2 IL2CPP, SDK 20.5.19, NVN.
+
+# ---- Identity ----
+title_id	0100BE1025DA8000
+program_id	0100BE1025DA8000
+
+# ---- App ----
+name	Opus Magnum: Complete Edition
+ipa	OpusMagnumCompleteEdition.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.4.1	main=4ef9686a561e6c3f3ced78d0f9260a20	subsdk0=b1b31ebc17b9417164a4f5fea049367e	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# Load order on Horizon. subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/sharedassets1.assets.resS
+zip_store	.assets:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM requests 16 MiB of system resource. Unity uses virtual address regions without setting a heap.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Opus Magnum: Complete Edition shaders
+
+# ---- Graphics ----
+# The game sets NVN's near depth to zero. Offline pipeline bases use the same mode.
+depth_mode	zero

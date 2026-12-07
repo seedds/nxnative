@@ -37,10 +37,14 @@ scripts/pack_nup.py	*:*	NUP packing: games built from NUP containers
 scripts/bench.py	-	the benchmark
 scripts/push_romfs.sh	*:*	RomFS transfer: every game's iOS build
 scripts/regress.py	-	the regression harness
+scripts/bug_report.py	-	the bug report collector (reads logs and stamps, runs no game)
 scripts/cheat_anchor.py	-	cheat files carried between builds offline: no game runs it
 scripts/prepare_mod.py	-	offline mod exefs rewriter: no game runs it
 dm/tools/usage.py	-	the usage manifests
 dm/tools/il2cpp_sym.py	-	read-only IL2CPP address analysis; not part of a game build or the host
+dm/tools/proc_group.py	-	subprocess process-group supervision in build and regression scripts; runs no game code
+dm/tools/run_tool_tests.py	-	parallel Python unittest runner; runs no game code
+dm/gfx/tools/tbdr_*.py	-	DM_NVN_PASSDUMP offline log analysis (no build or host code)
 dm/tools/impact_map.tsv	-	this map
 dm/tools/lint_python_baseline.tsv	-	the lint baseline
 dm/gfx/hle_nv.c	hle:_ZN2nv*	graphics-library lifecycle and memory-query exports
@@ -52,6 +56,7 @@ dm/gfx/nvn/dmsh_abi.h	shader:stage:*	the shader library ABI (driver segment layo
 dm/gfx/nvn/nvn_mtl.m:atomic|imga	shader:image_atomic*	image atomics on Metal
 dm/gfx/nvn/nvn_mtl.m:warm_|prepare|prebuild|front_progress	present:pipeline_prepare	the prepare step and the prebuild before the first frame
 dm/gfx/nvn/nvn_mtl.m:pso_arch|arch_|pso_bundle	present:pipeline_archive	the pipeline archive
+dm/gfx/nvn/nvn_gpuarchiver.*	present:pipeline_archive	Metal compiler cache directory cleanup
 dm/gfx/nvn/nvn_mtl.m:^tf_|xfb	shader:transform_feedback	transform feedback
 dm/gfx/nvn/nvn_mtl.m:^geo_|^gs_	shader:stage:gs	geometry shaders
 dm/gfx/nvn/nvn_mtl.m:^lo_|^lop_	nvn:nvnColorStateSetLogicOp	logic operations
@@ -79,6 +84,7 @@ dm/gfx/tools/dmsh_build.py:ps_libraries	shader:readable_tile	readable tiles (cut
 dm/gfx/tools/dmsh_build.py:vs_pad	shader:vs_pad	padded vertex outputs
 dm/gfx/tools/dmsh_reflect.py:drv_reads|unfillable|DRV_FILL	shader:driver_read_*	driver constant segments
 dm/gfx/tools/dmsh_build.py:spv_single_lane|SG_	shader:simd	subgroup operations
+dm/gfx/tools/dmsh_metalwa.py	shader:simd	Metal GPU compiler workarounds (KK3 ballots, KK9 loop breaks)
 dm/gfx/tools/dmsh_build.py:vertex_ab	shader:stage:vs	VertexA / VertexB programs
 dm/gfx/tools/dmsh_reflect.py:reflect|decode_	shader:stage:*	the reflection every shader's bindings come from
 dm/gfx/tools/dmsh_build.py	shader:stage:*	the shader build: every NVN game
@@ -116,13 +122,17 @@ dm/gfx/tools/pso_offline.py	present:pipeline_prebuild	the offline pipeline archi
 dm/gfx/tools/c1_guard.py	shader:stage:*	the c1 guard table
 dm/gfx/tools/cb_extent.py	shader:stage:*	the uniform read extents
 dm/gfx/tools/shader_split.py	shader:stage:*	the shader tables (after a split)
+dm/gfx/tools/kpka.py	shader:stage:*	RE Engine archive input to shader scanning
+dm/gfx/tools/shader_binary.py	shader:stage:*	NVN shader binary validation during scanning
 dm/gfx/tools/unityfs.py	shader:stage:*	the Unity serialized shader reader (after a split)
 dm/tools/patch_nso.py	*:*	the rewriter: every game's code
 dm/tools/jump_solver.py	*:*	jump-table proofs in the shared rewriter
 dm/tools/nso_*.py	*:*	the rewriter: every game's code
+dm/tools/nso.py	*:*	NSO and NRO module loader: every game's code
 dm/tools/sdk_patches.py	*:*	the SDK modules' patches (by build ID)
 dm/tools/romfs_image.py	*:*	RomFS image packing: every game's files
 dm/tools/romfs.py	*:*	RomFS image input: every game's build tools
+dm/tools/decomp.py	*:*	zstd and LZ4 decompression helpers shared by archive and module build tools
 dm/gfx/nvn/msl_image.h	*:*	reads each shader from the one-file library: every NVN game
 dm/tools/shader_lib.py	*:*	the shader libraries as one file: every NVN game build and regress chain
 dm/tools/shader_cache.py	*:*	the compile cache as one file: every NVN game build and regress chain
@@ -133,25 +143,49 @@ dm/tools/nx_extract_bin/*	*:*	fallback: the extractor binary, when its sources a
 dm/mac/launcher.c	*:*	Mac app resource discovery and host launch
 dm/mac/Launcher.swift	*:*	the Mac settings window, linked into every Mac app
 dm/mac/pack_app.py	*:*	Mac app packaging: every game's bundled resources
+dm/host/input_map.h	present:*	Mac front end keyboard and controller button map
 dm/gfx/tools/cpk.py	shader:stage:*	CRI archive input to shader scanning
 dm/gfx/tools/vbf.py	shader:stage:*	Virtuos archive input to shader scanning
 dm/gfx/tools/kit.py	shader:stage:*	KIT archive input to shader scanning
 dm/gfx/tools/dmsh_mesh.py	shader:stage:gs	passthrough geometry composed into a mesh shader
 dm/host/hle_fpslock.c	present:*	build-gated engine frame limits and dynamic resolution
 dm/host/hle_uecvar.c	present:*	Unreal console variables found by name; the texture pool (profile ue_texture_pool)
+dm/tools/ue_cvar.py	present:*	Unreal console-variable fixups for frame limits, present intervals and texture pools
 dm/gfx/tools/mvgl.py	api:gl	MVGL archive input to OpenGL shader scanning
 dm/gfx/tools/mvgl.py	shader:stage:*	MVGL archive input to NVN shader scanning
 dm/gfx/tools/smash_arc.py	*:*	Smash archive input to shader and NRO scanning
 dm/gfx/tools/uepak.py	shader:stage:*	Unreal archive input to shader scanning
+dm/gfx/tools/cra.py	shader:stage:*	Camelot CRA archive input to shader scanning
+dm/gfx/tools/rpf6.py	shader:stage:*	Rockstar RPF6 archive input to shader scanning
+dm/gfx/tools/lspk.py	shader:stage:*	Larian LSPK archive input to shader scanning
 dm/host/romfs_image.h	hle:*fs*	RomFS image index validation shared by mounts and iOS startup
+dm/host/programs_tsv.h	hle:*fs*	multi-program table reader shared by cross-program MountRom and sibling NVN shader libraries
 dm/host/romfs_identity.h	*:*	RomFS identity checks at iOS startup for every game's separate deployment
 dm/host/hle_fs.c	hle:*fs*	filesystem mounts, paths and file operations
 dm/host/hle_audio.c:(notify_release|event_notify)	hle:*AudioOutE*	guest AudioOut buffer-release notifications; the host renderer uses rel_sem
 dm/host/audio_input.*	hle:*InputStream*	SDK polling microphone queues, format conversion and device lifecycle
+dm/host/audio_input.*	hle:*AudioIn*	legacy AudioIn capture queue backed by the shared microphone core
 dm/host/audio_input_mac.m	hle:*InputStream*	Mac microphone capture and hot-plug recovery
+dm/host/audio_input_mac.m	hle:*AudioIn*	Mac microphone capture and hot-plug recovery for legacy AudioIn
 dm/host/audio_input_dualsense*	hle:*InputStream*	A DualSense on USB: its matching HID controller selected and unmuted when capture opens
+dm/host/audio_input_dualsense*	hle:*AudioIn*	A DualSense on USB: its matching HID controller selected and unmuted when legacy AudioIn opens
 dm/host/dualsense_mic*	hle:*InputStream*	The DualSense SetState report and USB audio-to-HID matcher
+dm/host/dualsense_mic*	hle:*AudioIn*	The DualSense SetState report and USB audio-to-HID matcher for legacy AudioIn
 dm/host/save_sync.*	hle:*fs*	cloud saves: the first save mount and every Commit (hle_fs.c)
+dm/host/hle_net.h	hle:_ZN2nn6socket*	the socket service's descriptor calls, offline and in network mode
+dm/host/hle_net.h	hle:_ZN2nn4nifm*	nifm's network request and address answers
+dm/host/net_socket.h	hle:_ZN2nn6socket*	the network-mode socket transport's interface (DM_NETWORK=lan or online)
+dm/host/net_socket.h	hle:_ZN2nn4nifm*	the network-mode host address nifm reports (dm_net_ipconfig)
+dm/host/hle_net_backend.c:dm_net_ipconfig|net_ip_scan	hle:_ZN2nn4nifm*	the network-mode host address nifm reports
+dm/host/hle_net_backend.c	hle:_ZN2nn6socket*	network-mode IPv4 sockets, on-link LAN isolation, additive broadcast, and event descriptors on Darwin
+dm/host/hle_net_resolve.c	hle:_ZN2nn6socket*	network-mode IPv4 name resolution and cancellable host lookups (DM_NETWORK=online; literals only in lan)
+dm/host/ssl_backend.h	hle:_ZN2nn3ssl*	online-mode nn::ssl TLS client interface (DM_NETWORK=online; offline and lan stay cut)
+dm/host/hle_ssl.c	hle:_ZN2nn3ssl*	nn::ssl C++ and C entry points (DM_NETWORK=online TLS; offline and lan keep offline answers)
+dm/host/hle_ssl_apple.m	hle:_ZN2nn3ssl*	SecureTransport / SecTrust TLS backend over guest network sockets (DM_NETWORK=online)
+dm/host/dm_lan_peers.h	hle:_ZN2nn6socket*	LAN peers: the addresses network-mode sockets send to and accept from
+dm/host/dm_lan_peers.h	hle:_ZN2nn4nifm*	LAN peers: the Wi-Fi address nifm reports
+dm/host/lan_discovery.m	hle:_ZN2nn6socket*	LAN peer discovery: the addresses network-mode sockets send to and accept from
+dm/host/lan_discovery.m	hle:_ZN2nn4nifm*	LAN peer discovery: the Wi-Fi address nifm reports
 dm/host/Makefile	*:*	the shared host build
 dm/host/hle_thread.c	svc:*	threads and synchronization
 dm/host/hle_svc.c	svc:*	SVCs
@@ -164,7 +198,13 @@ dm/host/front_mac.m	present:*	the Mac front end
 dm/host/front_role.h	present:*	task scheduling for windowless Mac games
 dm/host/dm_input.h	hle:*hid*	the shared input interface
 dm/host/motion_apple.h	hle:*SixAxisSensor*	controller motion supplied by GameController
-dm/host/pad_apple.h	hle:*hid*	controller face buttons from GameController
+dm/host/pad_apple.h	hle:*hid*	controller face buttons and player lights from GameController
+dm/host/pad_hid.h	hle:*hid*	raw HID gamepad button and stick maps
+dm/host/pad_hid_mac.h	hle:*hid*	raw HID gamepads on the Mac: discovery, reports, players
+dm/host/pad_steam.h	hle:*hid*	Valve's Steam Controller: its reports and commands over USB, its receiver and Bluetooth LE
+dm/host/pad_gip.h	hle:*hid*	wired Xbox One (GIP) USB controller protocol and button maps
+dm/host/pad_gip_mac.h	hle:*hid*	wired Xbox One and Xbox 360 USB controllers on the Mac
+dm/host/pad_xusb.h	hle:*hid*	wired Xbox 360 (XUSB) USB controller protocol and button maps
 dm/host/motion_fusion.h	hle:*SixAxisSensor*	six-axis motion mapping and orientation
 dm/host/motion_pro.h	hle:*SixAxisSensor*	passive Switch Pro, DualShock 4 and 8BitDo Ultimate 2 Wireless IMU decoders
 dm/host/motion_pro_mac.h	hle:*SixAxisSensor*	Mac Switch Pro, DualShock 4 and 8BitDo Ultimate 2 Wireless raw motion transport and routing

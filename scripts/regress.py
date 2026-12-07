@@ -27,7 +27,7 @@
 #   --lock FILE (DM_MEASURE_LOCK): the measuring lock bench.py --lock shares, held only while a game runs.
 #
 # What it checks, per game:
-# 1. Chain (static): the game's shaders translated by each revision's chain (dmsh_build.py through own_compilers.py; Vulkan: vk_shaders.py; OpenGL: gl_shaders.py), compared shader by shader: built or failed
+# 1. Chain (static): the game's shaders translated by each revision's chain (dmsh_build.py through own_compilers.py; Vulkan: vk_shaders.py; OpenGL: gl_shaders.py; NVN with gl_capture.tsv: both), compared shader by shader: built or failed
 #    (newly failing by the rule of dm/gfx/tools/shader_regressions.py, which the NSP script applies to one game's previous build; a new shader that fails is listed apart),
 #    the SHA-256 of the MSL (<key>_b.metal), of the reflection (<key>_b.json without its chain fields) and of the variant libraries (_bf, _bv, _bp, _bg*). A build is kept per chain version,
 #    shader package, profile inputs and compilers (<NSP folder>/<id>-work/regress/chain/<key>/; only the few used last stay, prune_chains), so a revision whose chain did not change costs nothing, and dmsh_build.py uses a bounded per-game regression cache with read-only reuse of the player's cache (DMSH_CAS), so MSL
@@ -41,7 +41,7 @@
 #    and starts the game on its archive; --quick runs the chain checks and a 60 s boot without the prebuild (DM_PSO_PREBUILD=0).
 #    A route, dm/games/<id>/smoke.tsv, key <TAB> value lines: save (a folder relative to the NSP folder, `run` = <id>_build/run/save, `new` = empty), keys (DM_KEYS), secs (full run),
 #    quick (quick run, default 60), reach (<frame>@<seconds>: the frame number the game must have presented by then), window (<start> <TAB> <length>: the frame-time window),
-#    shots (comma-separated seconds), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
+#    shots (comma-separated seconds of play, counted from the first frame the game presents: a cold start prepares pipelines for minutes before frame 1, and a shot timed from the process start would land elsewhere on a moving title screen — GitHub issue #3513. `secs` / `quick`, a `reach` deadline and a `window` count the same way; startup before frame 1 is bounded by `max(secs, --prebuild-limit)` for NVN so cold prepares are not cut short and wedged boots still time out, and the pipeline prepare is reported on its own as prepare_s), hang (seconds without a frame, default 20), prebuild (on / off: the full mode's prebuild, default on for an NVN game), capture (the frame `capture` records).
 # 4. Replay (`replay`, an NVN game with a capture; GPU, no game run): the game's current capture (DM_NVN_CAPTURE, made by `capture` from the route's `capture` frame with the wall clock,
 #    DM_PSO_HYBRID=0 and no prebuild) replayed --repeat times by each revision's dm/gfx/tests/nvn_replay, with that revision's shader libraries (DM_MSL_DIR, DM_NVN_SHMAP on the replayer's
 #    command line, so a capture made on another chain still replays while every program's bindings match). `capture` stores the frame's noise beside it in
@@ -71,7 +71,7 @@
 #   baseline (a deleted bindless access, extra entry points: shader_regressions.losses), the interface check, a crash, a hang, the frame not reached), REGRESSION (new [RED] lines, a screenshot beyond the tolerance, frame time, memory or prepare time worse beyond it), CHANGED (MSL or numbers differ, nothing worse),
 #   PASS. "known" lists failures the baseline has too (they do not fail the check).
 # Exit status: 0 = no regression, 1 = a regression (NEW-FAIL or REGRESSION) in some game, 2 = a harness error (and no regression found).
-import argparse, collections, concurrent.futures as cf, contextlib, ctypes, datetime, fcntl, hashlib, importlib.util, json, math, os, re, shutil, signal, struct, subprocess, sys, time, traceback
+import argparse, collections, concurrent.futures as cf, contextlib, ctypes, datetime, fcntl, hashlib, importlib.util, json, math, os, re, shutil, signal, struct, subprocess, sys, threading, time, traceback
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -88,16 +88,17 @@ bench = load_module('bench', REPO / 'scripts/bench.py')
 shader_regressions = load_module('shader_regressions', REPO / 'dm/gfx/tools/shader_regressions.py')
 usage = load_module('usage', REPO / 'dm/tools/usage.py')   # usage manifests and change impact (regress.py usage / impact)
 run_saves = load_module('run_saves', REPO / 'dm/tools/run_saves.py')   # cloud saves off in every run (run_env)
-proc_group = load_module('proc_group', REPO / 'dm/tools/proc_group.py')   # a heavy job in a process group of its own, stopped whole (run_heavy)
+proc_group = load_module('proc_group', REPO / 'dm/tools/proc_group.py')   # a job in a process group of its own, stopped whole (run_heavy, modules_for)
 tree_tar = load_module('tree_tar', REPO / 'dm/tools/tree_tar.py')   # a work folder's quiet folders as one file each, and an old revision's compile cache
 shader_cache = load_module('shader_cache', REPO / 'dm/tools/shader_cache.py')   # the per-game regression compile cache, with read-only reuse of the player's
 shader_lib = load_module('shader_lib', REPO / 'dm/tools/shader_lib.py')   # a chain build's libraries as one file, read in place
+tool_inputs = load_module('tool_inputs', REPO / 'dm/tools/tool_inputs.py')
+dmsh_mtlcache = load_module('dmsh_mtlcache', REPO / 'dm/gfx/tools/dmsh_mtlcache.py')   # drop_host_lines: the Metal compiler's version text without the build Mac's lines (toolchain_fp)
 rfs = shader_lib.romfs
 # Where they are depends on the machine (a drive with room for the trees and the games' NSP folders): set with --root / --games-dir or REGRESS_ROOT / REGRESS_GAMES, checked in main
 ROOT = Path(os.environ.get('REGRESS_ROOT', ''))
 GAMES = Path(os.environ.get('REGRESS_GAMES', ''))
-HOST_DIRS = ('dm/host', 'dm/gfx', 'dm/gfx/nvn', 'dm/gfx/nvn/include', 'dm/gfx/tex', 'dm/gfx/vk', 'dm/gfx/gl')   # as build_ipa_from_nsp.py: the host's sources and headers
-REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
+REWRITER = ('dm/tools/patch_nso.py', 'dm/tools/jump_solver.py', 'dm/tools/nso.py', 'dm/tools/mod_layout.py', 'dm/tools/nso_code.py', 'dm/tools/nso_asm.py', 'dm/tools/nso_syms.py', 'dm/tools/nso_match.py', 'dm/tools/sdk_patches.py', 'dm/tools/engine_patches.py', 'dm/tools/ue_cvar.py', 'dm/tools/ue_malloc.py', 'dm/tools/ue_region.py', 'dm/tools/ue_ring.py', 'dm/tools/fps_target.py', 'dm/tools/monolith_fps.py', 'dm/tools/loader_census.py', 'dm/tools/ue_fixed_rate.py', 'dm/tools/unity_fps.py', 'dm/tools/unity_bucket.py', 'dm/tools/snowdrop_pools.py')
 HEAVY_EXE = {'clang', 'make', 'xcodebuild', 'ld', 'ld64', 'swift-frontend', 'dotnet', 'metal', 'metal-tt', 'air-tt', 'applegpu-nt', 'dmsh_xlate', 'spirv-cross'}   # jobs that skew a measurement
 HEAVY_PY = r'(dmsh_build|shader_split|own_compilers|patch_nso|vk_shaders)\.py'   # (the shared measuring rule)
 # Tolerances, from runs of one revision against itself (docs/development.md, The regression harness)
@@ -166,8 +167,8 @@ def sh(cmd, **kw):
     return subprocess.run([str(c) for c in cmd], **kw)
 
 
-def git(*a, cwd=REPO):
-    r = sh(['git', *a], cwd=cwd)
+def git(*a, cwd=None):
+    r = sh(['git', *a], cwd=REPO if cwd is None else cwd)
     if r.returncode: raise HarnessError(f'git {" ".join(a)}: {r.stderr.strip()[-300:]}')
     return r.stdout.strip()
 
@@ -213,24 +214,50 @@ def check_disk(min_gb, clean=False):
 class Tree:
     """One revision checked out into <root>/trees/<id>: a commit, or this checkout's working tree (a stash commit of its tracked changes, its untracked files copied over)"""
     def __init__(self, rev):
-        self.rev, self.dirty, untracked = rev, False, []
+        self.rev, self.dirty, untracked, udigest = rev, False, [], ''
         if rev == 'worktree':
             head = git('rev-parse', 'HEAD')
             status = git('status', '--porcelain', '--untracked-files=all')
             self.sha = (git('stash', 'create') or head) if status else head
             untracked = [u for u in git('ls-files', '--others', '--exclude-standard', '-z').split('\0') if u]
             self.dirty = bool(status)
-            self.id = self.sha[:12] + ('-u' + digest([REPO / u for u in untracked], root=REPO)[:8] if untracked else '')
+            udigest = digest([REPO / u for u in untracked], root=REPO) if untracked else ''
+            self.id = self.sha[:12] + (f'-u{udigest[:8]}' if udigest else '')
             self.commit = head
         else:
             self.sha = git('rev-parse', '--verify', rev + '^{commit}'); self.id = self.sha[:12]; self.commit = self.sha
         self.path = ROOT / 'trees' / self.id
-        if not (self.path / '.git').exists():
-            shutil.rmtree(self.path, ignore_errors=True); self.path.parent.mkdir(parents=True, exist_ok=True)
-            sh(['git', 'worktree', 'prune'], cwd=REPO)
-            git('worktree', 'add', '--detach', str(self.path), self.sha)
-            for u in untracked:
-                (self.path / u).parent.mkdir(parents=True, exist_ok=True); shutil.copy2(REPO / u, self.path / u)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        lock_path = self.path.parent / f'{self.id}.lock'
+        marker = self.path.parent / f'{self.id}.ready'
+        with open(lock_path, 'a+') as lk:
+            fcntl.flock(lk, fcntl.LOCK_EX)
+            ready = (self.path / '.git').exists()
+            if ready and untracked:
+                try: ready = marker.read_text().strip() == udigest
+                except OSError: ready = False
+            if not ready:
+                marker.unlink(missing_ok=True)
+                tmp = marker.with_name(marker.name + '.part')
+                try:
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    git('worktree', 'add', '--detach', str(self.path), self.sha)
+                    for u in untracked:
+                        dst = self.path / u
+                        dst.parent.mkdir(parents=True, exist_ok=True)
+                        shutil.copy2(REPO / u, dst)
+                    if untracked:
+                        got = digest([self.path / u for u in untracked], root=self.path)
+                        if got != udigest:
+                            raise HarnessError(f'{self.id}: untracked snapshot changed while copying ({got[:8]} != {udigest[:8]})')
+                        tmp.write_text(udigest + '\n')
+                        os.replace(tmp, marker)
+                except BaseException:
+                    tmp.unlink(missing_ok=True)
+                    shutil.rmtree(self.path, ignore_errors=True)
+                    sh(['git', 'worktree', 'prune'], cwd=REPO)
+                    raise
 
     def py(self, code, env=None, stdin=None):   # a Python snippet run in the tree (its own modules)
         r = sh([sys.executable, '-c', code], cwd=self.path, env=env, input=stdin)
@@ -254,10 +281,18 @@ class Game:
         self.patched = bench.newest(build.glob('patched_v*'))
         self.ver = self.patched.name.removeprefix('patched_') if self.patched else None
         self.kind = 'nvn' if (build / 'shader/pkg').is_dir() else 'vk' if (build / 'shader/vk').is_dir() else 'gl' if (build / 'shader/gl').is_dir() else None
-        # The build's own profile runs instead of dm/games' only when it is derived (the NSP script's <id>.derived.key beside it: a version the game's profile was not brought up
-        # on) or the game has no profile here (a provisional one). A provisional profile the NSP script left from before the game's profile was added would test its guesses
+        # The build's own profile runs instead of dm/games' only when it is derived for another version/title (not a shader-only working profile
+        # materialized from a registered dm/games profile) or the game has no profile here (a provisional one). A provisional profile the NSP script
+        # left from before the game's profile was added would test its guesses
         own = build / 'profile' / self.id
-        self.derived = (own / 'game.tsv').is_file() and ((build / 'profile' / f'{self.id}.derived.key').is_file() or not (REPO / 'dm/games' / self.id / 'game.tsv').is_file())
+        own_game = own / 'game.tsv'
+        shader_only = False
+        if own_game.is_file():
+            try: shader_only = own_game.read_text(encoding='utf-8').startswith('# Derived shader tables from game profile ')
+            except OSError: pass
+        self.derived = own_game.is_file() and (not (REPO / 'dm/games' / self.id / 'game.tsv').is_file()
+                                               or ((build / 'profile' / f'{self.id}.derived.key').is_file() and not shader_only))
+        self._pkg = {}
 
     def romfs(self):
         r = bench.rfs.source(self.build / 'extract' / self.ver)
@@ -283,10 +318,84 @@ class Game:
             # a game the revision does not know (its profile is new in the candidate: a bring-up PR): the baseline's chain translates its shaders with the candidate's profile,
             # the same inputs, so the comparison is of the chains alone
             src = REPO / 'dm/games' / self.id
-        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name != VALIDATED))[:16]   # validated.tsv records a result about the profile, it is not an input of it
+        # A derived profile (build_ipa_from_nsp.py derive_profile, shader_only) symlinks patches.py to the checkout's profile so patch_nso.py deduplicates it by realpath.
+        # Copying that link turns it into a regular file claiming the same builds twice (and leaks the checkout's cuts into other revisions); linking it to tree's patches.py
+        # inside a content-keyed profiles/<key> cache would leak the first tree's path into a second tree with identical patch bytes. Omit the symlink from the copy: patch_nso.py
+        # already loads tree.path/dm/games/<id>/patches.py directly and rewriter_key(tree) tracks it, while provisional profiles keep their own regular-file patches.py.
+        skip = {VALIDATED}
+        if self.derived and (src / 'patches.py').is_symlink(): skip.add('patches.py')
+        extra = []
+        if getattr(self, 'kind', None) == 'nvn' and not (src / 'shader_map.tsv').is_file():
+            own = self.build / 'profile' / self.id
+            if (own / 'shader_map.tsv').is_file():
+                extra = [own / n for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv') if (own / n).is_file()]
+            else:
+                # An older build needs this revision's reader to generate the tables in dst.
+                extra = tool_inputs.shader_split_files(tree.path)
+        key = digest(sorted(p for p in src.glob('*') if p.is_file() and p.name not in skip) + extra)[:16]   # validated.tsv records a result about the profile, it is not an input of it
         dst = game_root(self) / 'profiles' / key / self.id
-        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(VALIDATED))
+        if not (dst / 'game.tsv').is_file(): shutil.copytree(src, dst, ignore=shutil.ignore_patterns(*sorted(skip)))
+        if hasattr(self, '_ensure_split'): self._ensure_split(tree, dst, extra)
         return dst
+
+    def _ensure_split(self, tree, dst, table_inputs):
+        if getattr(self, 'kind', None) != 'nvn': return
+        tid = getattr(tree, 'id', str(tree.path))
+        if (dst / 'shader_map.tsv').is_file():
+            ptr = dst.with_name(self.id + '.pkg')
+            if ptr.is_file() and tid not in self._pkg:
+                p = Path(ptr.read_text().strip())
+                if p.is_dir(): self._pkg[tid] = p
+            return
+        own = self.build / 'profile' / self.id
+        if (own / 'shader_map.tsv').is_file():
+            for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv'):
+                if (own / n).is_file(): shutil.copyfile(own / n, dst / n)
+            return
+        # Build folder from before Option 2A (no build/profile/<id>/shader_map.tsv): run shader_split.py once into a cached split folder.
+        vers = [self.ver] if self.ver else []
+        for ln in (dst / 'game.tsv').read_text(encoding='utf-8').splitlines():
+            if ln.startswith('shader_versions\t'):
+                want = ln.split('\t', 1)[1].split()
+                if want and all((self.build / 'extract' / v / 'ExeFS/main').is_file() for v in want): vers = want
+                break
+        roms = [str(bench.rfs.source(self.build / 'extract' / v)) for v in vers]
+        mains = [str(self.build / 'extract' / v / 'ExeFS/main') for v in vers]
+        aoc = self.build / 'aoc'
+        dlc = [str(p) for p in sorted(aoc.iterdir()) if p.is_dir() or p.suffix == '.img'] if aoc.is_dir() else []
+        split_py = tree.path / 'dm/gfx/tools/shader_split.py'
+        manual = dst / 'shader_facts_manual.tsv'
+        key_parts = [digest(table_inputs + [dst / 'game.tsv'] + ([manual] if manual.is_file() else []))]
+        for r, m in zip(roms, mains):
+            rp, mp = Path(r), Path(m)
+            key_parts.append(f'{rp}:{rp.stat().st_size if rp.is_file() else "dir"}:{mp}:{mp.stat().st_size}')
+        if dlc: key_parts.append('dlc:' + ','.join(Path(p).name for p in dlc))
+        skey = hashlib.sha256('\0'.join(key_parts).encode()).hexdigest()[:16]
+        sdir = game_root(self) / 'split' / skey
+        if not (sdir / 'done.ok').is_file():
+            part = sdir.with_name(skey + '.partial')
+            shutil.rmtree(part, ignore_errors=True); (part / 'tables').mkdir(parents=True)
+            senv = dict(os.environ, DM_GAME=self.id, DM_GAMES_DIR=str(dst.parent), DM_GAMES_FIRST='1', DM_SPLIT_REGISTERED_MAP='')
+            if (self.build / 'tools/dmhost').is_file() and self.patched:
+                senv.update(DM_OODLE_HOST=str(self.build / 'tools/dmhost'), DM_OODLE_MODULES=str(self.patched))
+            if self.patched and (self.patched / 'nro').is_dir():
+                senv['DM_NRO_DIR'] = str(self.patched / 'nro')
+            cmd = [sys.executable, str(split_py), '--json-paths', json.dumps(roms), json.dumps(mains), str(part / 'pkg'),
+                   str(part / 'tables/shader_map.tsv'), str(part / 'tables/shader_facts.tsv'), str(part / 'tables/shader_pairs.tsv'), str(part / 'tables/pso_pairs.tsv')]
+            if dlc: cmd.append(json.dumps(dlc))
+            say(f'  {self.id}: splitting shaders into {sdir}')
+            r = sh(cmd, cwd=tree.path, env=senv)
+            if r.returncode: raise HarnessError(f'{self.id}: shader_split.py failed (exit {r.returncode}): {(r.stderr or r.stdout).strip()[-400:]}')
+            (part / 'done.ok').write_text(f'{skey}\n')
+            shutil.rmtree(sdir, ignore_errors=True); part.rename(sdir)
+        for n in ('shader_map.tsv', 'shader_facts.tsv', 'shader_pairs.tsv', 'pso_pairs.tsv', 'geo_pairs.tsv'):
+            if (sdir / 'tables' / n).is_file(): shutil.copyfile(sdir / 'tables' / n, dst / n)
+        self._pkg[tid] = sdir / 'pkg'
+        dst.with_name(self.id + '.pkg').write_text(str(sdir / 'pkg') + '\n')
+
+    def pkg_dir(self, tree):
+        self.profile_dir(tree)
+        return self._pkg.get(getattr(tree, 'id', str(tree.path)), self.build / 'shader/pkg')
 
     def shader_roots(self):
         roots = [self.romfs()]
@@ -343,36 +452,85 @@ def dotnet_env(env):   # for a revision before GitHub issue #1853, whose transla
 def toolchain_fp():
     out = []
     for cmd in (['spirv-cross', '--version'], ['xcrun', '-sdk', 'macosx', 'metal', '--version'], ['xcrun', '-sdk', 'macosx', '--show-sdk-build-version']):
-        try: r = sh(cmd); out.append(r.stdout + r.stderr)
-        except FileNotFoundError: out.append('missing')   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
-    # metal --version ends with InstalledDir:, the Metal toolchain's mount point (Xcode 26 and later: a cryptex under /private/var/run/com.apple.security.cryptexd/mnt/, named
-    # with a random suffix at each boot); the version, build and target lines name the compiler, so the chain keys stay the same across reboots (dmsh_mtlcache.compiler_id does the same)
-    return hashlib.sha256('\0'.join(re.sub(r'(?m)^InstalledDir:.*\n?', '', o) for o in out).encode()).hexdigest()
+        try:
+            r = sh(cmd)
+            if 'metal' in cmd and (getattr(r, 'returncode', 0) != 0 or not r.stdout):
+                r = sh(['xcrun', '--kill-cache', *cmd[1:]])
+            o = r.stdout + r.stderr
+        except FileNotFoundError: o = 'missing'   # spirv-cross on PATH: only revisions before the in-repo build (dm/gfx/tools/spirv_cross_bin) run it; a tree's own is in its chain key
+        # the Metal compiler's text without its InstalledDir (the toolchain's mount, a cryptex renamed at each boot) and Target (the build Mac's macOS) lines, as the compile cache keys
+        # it (dmsh_mtlcache.drop_host_lines): the chain keys stay the same across reboots and between Macs on different macOS with the same Metal and SDK; another tool's text stays whole
+        out.append(dmsh_mtlcache.drop_host_lines(o) if 'metal' in cmd else o)
+    return hashlib.sha256('\0'.join(out).encode()).hexdigest()
+
+
+def gl_fixed_mode(g):
+    """Whether a GL game uses the host's fixed-function pipeline (profile_guess.build_sources, matching build_ipa_from_nsp.py)."""
+    if getattr(g, 'kind', None) != 'gl': return False
+    if callable(getattr(g, 'gl_fixed', None)): return bool(g.gl_fixed())
+    build, ver = getattr(g, 'build', None), getattr(g, 'ver', None)
+    if not build or not ver: return False
+    exefs = Path(build) / 'extract' / ver / 'ExeFS'
+    if not (exefs / 'main').is_file(): return False
+    pg = load_module('regress_profile_guess', REPO / 'dm/games/profile_guess.py')
+    return bool(pg.build_sources(exefs, g.romfs(), ())['gl_fixed'][0])
+
+
+def gl_capture_wanted(g, tree):
+    """Whether an NVN game's profile lists captured GLSL stages (gl_capture.tsv), matching build_ipa_from_nsp.py's nvn_gl."""
+    if getattr(g, 'kind', None) != 'nvn' or not callable(getattr(g, 'profile_dir', None)): return False
+    try: lines = (g.profile_dir(tree) / 'gl_capture.tsv').read_text().splitlines()
+    except OSError: return False
+    return any(l.strip() and not l.startswith('#') for l in lines)
+
+
+def supplemental_gl_root(g, tree):
+    """The captured GLSL folder of a mixed NVN+GL build (extract/<ver>/gl_capture), or None for a pure NVN game."""
+    if not gl_capture_wanted(g, tree): return None
+    build, ver = getattr(g, 'build', None), getattr(g, 'ver', None)
+    cap = Path(build) / 'extract' / ver / 'gl_capture' if build and ver else None
+    if not cap or not cap.is_dir():
+        raise HarnessError(f'{g.id}: profile lists GL capture shaders (gl_capture.tsv), but {cap or "extract/<ver>/gl_capture"} is missing')
+    return cap
+
+
+def gl_chain_parts(tree, roots, fixed=False):
+    """(translator digest, side digest, sources digest) of a GL shader build on roots."""
+    v = digest([tree.path / 'dm/gfx/tools/gl_shaders.py'])[:12]
+    side = digest([tree.path / p for p in ('dm/gfx/tools/mvgl.py', 'dm/gfx/tools/dmsh_chain.py', 'dm/ios/tools/ios_metal.py')])
+    if fixed:
+        side += ':fixed-function'
+    else:
+        compiler = shutil.which('glslangValidator')
+        side += ':shader:' + (digest([Path(compiler)]) if compiler else 'glslangValidator missing')
+    gl = load_module('regress_gl_sources', REPO / 'dm/gfx/tools/gl_shaders.py')
+    sources = hashlib.sha256(repr(sorted({(hashlib.sha256(s).hexdigest(), st or '') for s, st, _ in gl.sources(roots)})).encode()).hexdigest()
+    return v, side, sources
 
 
 def chain_key(tree, g, tools):
     if g.kind == 'nvn':
         v, inp = json.loads(tree.py("import sys, json; sys.path.insert(0, 'dm/gfx/tools'); import dmsh_chain as c; g = c.load_game(); print(json.dumps([c.version(), c.inputs(g)]))", g.env(tree)))
         side = digest([tree.path / 'dm/gfx/tools' / f for f in ('c1_guard.py', 'cb_extent.py', 'dmsh_mtlcache.py', 'dmsh_pch.py', 'own_compilers.py', 'tool_lock.py')] + [tree.path / 'dm/games/game.py'])
-        pkg = g.build / 'shader/pkg'
+        pkg = g.pkg_dir(tree) if hasattr(g, 'pkg_dir') else g.build / 'shader/pkg'
         sources = digest(sorted(p for p in pkg.rglob('*') if p.is_file()), root=pkg)
         pairs = g.profile_dir(tree) / 'pso_pairs.tsv'
         if not pairs.is_file(): pairs = g.build / 'shader/pso_pairs.tsv'
         geo = g.profile_dir(tree) / 'geo_pairs.tsv'   # the vertex / geometry pairs that get mesh libraries (dmsh_chain.mesh_pairs), the split's copy for a profile without one
         if not geo.is_file(): geo = g.build / 'shader/geo_pairs.tsv'
         side += digest([pairs] + ([geo] if geo.is_file() else []))
+        if gl_cap := supplemental_gl_root(g, tree):
+            gv, gside, gsources = gl_chain_parts(tree, [gl_cap])
+            side += ':gl:' + gv + ':' + gside
+            sources += ':gl:' + gsources
     elif g.kind == 'vk':
         v, inp = digest([tree.path / 'dm/gfx/tools/vk_shaders.py'])[:12], g.ver
         side = ''
         vk = load_module('regress_vk_sources', REPO / 'dm/gfx/tools/vk_shaders.py')
         sources = digest(sorted(Path(p) for root in g.shader_roots() for p in vk.spirv_files(root)), root=g.build)
     elif g.kind == 'gl':
-        v, inp = digest([tree.path / 'dm/gfx/tools/gl_shaders.py'])[:12], g.ver
-        side = digest([tree.path / p for p in ('dm/gfx/tools/mvgl.py', 'dm/gfx/tools/dmsh_chain.py', 'dm/ios/tools/ios_metal.py')])
-        compiler = shutil.which('glslangValidator')
-        side += digest([Path(compiler)]) if compiler else 'glslangValidator missing'
-        gl = load_module('regress_gl_sources', REPO / 'dm/gfx/tools/gl_shaders.py')
-        sources = hashlib.sha256(repr(sorted({(hashlib.sha256(s).hexdigest(), st or '') for s, st, _ in gl.sources(g.shader_roots())})).encode()).hexdigest()
+        v, side, sources = gl_chain_parts(tree, g.shader_roots(), fixed=gl_fixed_mode(g))
+        inp = g.ver
     else: raise HarnessError(f'{g.id}: the chain check does not cover {g.kind} games yet')
     sc = tree.path / 'dm/gfx/tools/spirv_cross_bin/spirv-cross'
     if sc.is_file() or os.environ.get('SPIRV_CROSS'):   # earlier revisions use PATH, already covered by tools; pinned revisions also honor SPIRV_CROSS
@@ -486,6 +644,34 @@ def pack_chain(tree, lib):
     if (tree.path / 'dm/tools/shader_lib.py').is_file(): shader_lib.pack(lib, say)
 
 
+def build_gl_chain(tree, g, a, roots, out, env, log, *, fixed=False, msl_name='msl', trans_name='translations.json'):
+    """Run tree's gl_shaders.py on roots into out/gl/ → (shaders, ok, paused)."""
+    msl = out / msl_name; shutil.rmtree(msl, ignore_errors=True); msl.mkdir()
+    trans = out / trans_name; trans.unlink(missing_ok=True)
+    shutil.rmtree(out / 'gl', ignore_errors=True)
+    argv = [str(tree.path / 'dm/gfx/tools/gl_shaders.py'), *map(str, roots), str(out)] + (['--fixed-function'] if fixed else [])
+    # Record the translator's actual outcomes, including rejected sources; failed stage guesses of a source that translated successfully are not failures.
+    wrap = ('import sys, json, hashlib, contextlib, tempfile\n'
+            f'sys.path.insert(0, {str(tree.path / "dm/gfx/tools")!r})\nimport gl_shaders as gl\n'
+            f'@contextlib.contextmanager\ndef keep(*a, **k): yield {str(msl)!r}\n'
+            'tempfile.TemporaryDirectory = keep\noriginal = gl.one\nresults = {}\n'
+            'def one(item, tmp):\n'
+            '    rows = original(item, tmp)\n'
+            '    for key, stage, fields, path, where in rows:\n'
+            '        entry = {"st": "ok" if stage else "translation failed"}\n'
+            '        if stage:\n'
+            '            entry["msl"] = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]\n'
+            '            entry["refl"] = hashlib.sha256(" ".join(fields).encode()).hexdigest()[:16]\n'
+            '        else: entry["err"] = " / ".join(fields)[:400]\n'
+            '        results[key + "_" + (stage or item[1] or "unknown")] = entry\n'
+            '    return rows\n'
+            f'gl.one = one\nsys.argv = {argv!r}\n'
+            f'try: gl.main()\nfinally: open({str(trans)!r}, "w").write(json.dumps(results))\n')
+    rc, paused = run_heavy([sys.executable, '-c', wrap], log, tree.path, env, a, f'{g.id} shader build')
+    ok = rc == 0 and (out / 'gl/gl_shaders.metallib').is_file() and (out / 'gl/gl_shaders.tsv').is_file()
+    return gl_manifest(trans, ok, log, fixed=fixed), ok, paused
+
+
 def chain_build_locked(tree, g, a, v, inp, key, out):
     jobs = a.jobs
     mf = out / 'manifest.json'
@@ -494,7 +680,8 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
         lib = shader_lib.view(out / f'b-{v}')
         if g.kind == 'nvn' and m.get('hashes') != NVN_HASHES and (lib / '_b_build.json').is_file():   # made by an older nvn_manifest: its hashes would not compare with this one's
             say(f'  {g.id}: hashing the outputs of chain {v} again (manifest hashes {m.get("hashes", 1)} → {NVN_HASHES})')
-            m['shaders'] = nvn_manifest(lib, jobs); m['hashes'] = NVN_HASHES
+            gl_entries = {k: x for k, x in m.get('shaders', {}).items() if k.startswith('gl:')}
+            m['shaders'] = nvn_manifest(lib, jobs) | gl_entries; m['hashes'] = NVN_HASHES
             mf.write_text(json.dumps({k: x for k, x in m.items() if k != 'secs'}, indent=0))
         # The archive planner and depth mode can change without changing the translation chain.
         if g.kind == 'nvn': m['interface'] = interface_check(tree, g, out); pack_chain(tree, out / f'b-{v}')
@@ -503,17 +690,20 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
     env = dotnet_env(g.env(tree)); env.update(WORK=str(tmp), TMPDIR=str(tmp) + '/', J=str(jobs))
     t0 = time.time(); log = out / 'build.log'
     done = (out / 'built.ok').is_file()   # a build whose outputs are complete (a run stopped while hashing, or a build made by hand); its manifest is made again
+    gl_ok = None
     if g.kind == 'nvn':
+        gl_cap = supplemental_gl_root(g, tree)
         tools_dir = tree.path / 'dm/gfx/tools'
         cas = chain_cache(tree, g)
         env.update(XLATE=str(tools_dir / 'dmsh_xlate_bin/dmsh_xlate'), DMSH_CAS=str(cas))
         entry = tools_dir / ('own_compilers.py' if (tools_dir / 'own_compilers.py').is_file() else 'dmsh_build.py')
         lib = out / f'b-{v}'
         if not done:
+            pkg = g.pkg_dir(tree) if hasattr(g, 'pkg_dir') else g.build / 'shader/pkg'
             say(f'  {g.id}: chain {v} (inputs {inp}) of {tree.id}: translating the shaders ({jobs} workers) → {out}')
-            command = [sys.executable, entry, g.build / 'shader/pkg', out]
+            command = [sys.executable, entry, pkg, out]
             if cas.suffix == '.db':
-                command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, g.build / 'shader/pkg', out]
+                command = [sys.executable, REPO / 'dm/tools/shader_cache.py', '--run', '--readonly', g.build / 'shader/cache', entry, pkg, out]
                 rc, paused = run_heavy(command, log, tree.path, env, a, f'{g.id} shader build')
             else:
                 tree_tar.unpack(cas, say)
@@ -527,6 +717,11 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
             if cas.suffix != '.db': tree_tar.pack(cas, say)
         say(f'  {g.id}: hashing the outputs of chain {v}')
         shaders = nvn_manifest(shader_lib.view(lib), jobs)
+        if gl_cap:
+            say(f'  {g.id}: gl_shaders.py (supplemental) of {tree.id} → {out}')
+            gl_shaders, gl_ok, paused = build_gl_chain(tree, g, a, [gl_cap], out, env, out / 'gl_build.log', msl_name='gl_msl', trans_name='gl_translations.json')
+            t0 += paused
+            shaders.update({f'gl:{k}': x for k, x in gl_shaders.items()})
     elif g.kind == 'vk':
         say(f'  {g.id}: vk_shaders.py {v} of {tree.id} → {out}')
         msl = out / 'msl'; shutil.rmtree(msl, ignore_errors=True); msl.mkdir()
@@ -540,30 +735,13 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
         shaders = vk_manifest(msl, out / 'vk/vk_shaders.tsv', rc == 0, log)
     else:
         say(f'  {g.id}: gl_shaders.py {v} of {tree.id} → {out}')
-        msl = out / 'msl'; shutil.rmtree(msl, ignore_errors=True); msl.mkdir()
-        # Record the translator's actual outcomes, including rejected sources; failed stage guesses of a source that translated successfully are not failures.
-        wrap = ('import sys, json, hashlib, contextlib, tempfile\n'
-                f'sys.path.insert(0, {str(tree.path / "dm/gfx/tools")!r})\nimport gl_shaders as gl\n'
-                f'@contextlib.contextmanager\ndef keep(*a, **k): yield {str(msl)!r}\n'
-                'tempfile.TemporaryDirectory = keep\noriginal = gl.one\nresults = {}\n'
-                'def one(item, tmp):\n'
-                '    rows = original(item, tmp)\n'
-                '    for key, stage, fields, path, where in rows:\n'
-                '        entry = {"st": "ok" if stage else "translation failed"}\n'
-                '        if stage:\n'
-                '            entry["msl"] = hashlib.sha256(open(path, "rb").read()).hexdigest()[:16]\n'
-                '            entry["refl"] = hashlib.sha256(" ".join(fields).encode()).hexdigest()[:16]\n'
-                '        else: entry["err"] = " / ".join(fields)[:400]\n'
-                '        results[key + "_" + (stage or item[1] or "unknown")] = entry\n'
-                '    return rows\n'
-                f'gl.one = one\nsys.argv = {[str(tree.path / "dm/gfx/tools/gl_shaders.py"), *map(str, g.shader_roots()), str(out)]!r}\n'
-                f'try: gl.main()\nfinally: open({str(out / "translations.json")!r}, "w").write(json.dumps(results))\n')
-        rc, paused = run_heavy([sys.executable, '-c', wrap], log, tree.path, env, a, f'{g.id} shader build'); t0 += paused
-        shaders = gl_manifest(out / 'translations.json', rc == 0 and (out / 'gl/gl_shaders.metallib').is_file(), log)
+        shaders, gl_ok, paused = build_gl_chain(tree, g, a, g.shader_roots(), out, env, log, fixed=gl_fixed_mode(g))
+        t0 += paused
     st = collections.Counter(s['st'] for s in shaders.values())
     m = {'key': key, 'kind': g.kind, 'chain': v, 'inputs': inp, 'tree': tree.id, 'game': g.id, 'total': len(shaders), 'ok': st['ok'], 'failed': len(shaders) - st['ok'],
          'failed_by_status': {k: n for k, n in st.items() if k != 'ok'}, 'build_secs': round(time.time() - t0, 1), 'shaders': shaders}
-    if g.kind in ('vk', 'gl'): m['build_failed'] = rc != 0
+    if g.kind == 'vk': m['build_failed'] = rc != 0
+    elif gl_ok is not None: m['build_failed'] = not gl_ok
     if g.kind == 'nvn': m['interface'] = interface_check(tree, g, out); m['hashes'] = NVN_HASHES
     mf.write_text(json.dumps(m, indent=0))
     if g.kind == 'nvn': pack_chain(tree, out / f'b-{v}')
@@ -574,12 +752,23 @@ def chain_build_locked(tree, g, a, v, inp, key, out):
 NVN_HASHES = 3   # how nvn_manifest hashes; a reused manifest of another number is hashed again from its outputs (2: variant reflections without the chain stamps; 3: each shader's losses)
 
 
-def refl_canon(p):
-    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+def refl_load(p):
+    """Parse a reflection's JSON dict, or None when it does not read or is malformed"""
     try: j = json.loads(rfs.Path(p).read_bytes())
     except (OSError, ValueError): return None
-    for k in ('chain', 'chain_metal', 'chain_compiler'): j.pop(k, None)
-    return json.dumps(j, sort_keys=True).encode()
+    return j if isinstance(j, dict) else None
+
+
+def refl_canon_obj(j):
+    """Canonical JSON bytes of a parsed reflection dict without the chain stamps (chain, chain_metal, chain_compiler)"""
+    if j is None: return None
+    clean = {k: v for k, v in j.items() if k not in ('chain', 'chain_metal', 'chain_compiler')}
+    return json.dumps(clean, sort_keys=True).encode()
+
+
+def refl_canon(p):
+    """A reflection's JSON without the chain stamps (chain, chain_metal, chain_compiler), which every chain change rewrites; None when it does not read"""
+    return refl_canon_obj(refl_load(p))
 
 
 def refl_hash(p):
@@ -587,11 +776,15 @@ def refl_hash(p):
     return j and hashlib.sha256(j).hexdigest()[:16]
 
 
-def refl_losses(p):
+def refl_losses_obj(j):
     """{deleted: {type: the accesses the translator deleted}, lost: {name: 1 for each entry point the library built without}}, each only when there are some (shader_regressions.losses)"""
-    try: deleted, lost = shader_regressions.losses(json.loads(rfs.Path(p).read_bytes()))
-    except (OSError, ValueError): return {}
+    if j is None: return {}
+    deleted, lost = shader_regressions.losses(j)
     return {**({'deleted': dict(deleted)} if deleted else {}), **({'lost': dict(lost)} if lost else {})}
+
+
+def refl_losses(p):
+    return refl_losses_obj(refl_load(p))
 
 
 def nvn_manifest(lib, jobs):
@@ -605,7 +798,11 @@ def nvn_manifest(lib, jobs):
         k = r['key']; names = sorted(files.get(k, ()))
         e = {'st': r['st'], **({'err': r['err'][:160]} if r['st'] != 'ok' else {})}
         if (lib / f'{k}_b.metal').is_file(): e['msl'] = sha256_file(lib / f'{k}_b.metal').hexdigest()[:16]
-        if (lib / f'{k}_b.json').is_file(): e.update(refl=refl_hash(lib / f'{k}_b.json'), **refl_losses(lib / f'{k}_b.json'))
+        base_refl = lib / f'{k}_b.json'
+        if base_refl.is_file():
+            j = refl_load(base_refl)
+            canon = refl_canon_obj(j)
+            e.update(refl=canon and hashlib.sha256(canon).hexdigest()[:16], **refl_losses_obj(j))
         var = [n for n in names if n not in (f'{k}_b.metal', f'{k}_b.json', f'{k}_b.metallib')]
         if var:
             h = hashlib.sha256()
@@ -631,10 +828,14 @@ def vk_manifest(msl, table, ok, log):
     return keys
 
 
-def gl_manifest(translations, ok, log):
+def gl_manifest(translations, ok, log, fixed=False):
     """The GL builder's per-source/stage outcomes, with a failed Metal library distinguished from a translation failure."""
     if not translations.is_file(): raise HarnessError(f'GL shader build produced no translation results (see {log})')
     entries = json.loads(translations.read_text())
+    if fixed:
+        if entries: raise HarnessError(f'fixed-function GL shader build translated unexpected sources (see {log})')
+        if not ok: raise HarnessError(f'fixed-function GL shader build failed (see {log})')
+        return {}
     if not entries: raise HarnessError(f'GL shader build found no sources (see {log})')
     if not ok:
         for e in entries.values():
@@ -679,7 +880,8 @@ def interface_check(tree, g, out):
     # Run pso_offline in the tree's own Python process so baseline and candidate never share sys.modules (dmsh_abi, dmsh_side, romfs, ...)
     todo = [tuple(pr) for pr in json.loads(tree.py(
         "import json, sys; sys.path.insert(0, 'dm/gfx/tools'); import pso_offline as po; "
-        "print(json.dumps(po.read_pairs(po.pair_text(json.load(sys.stdin)))))",
+        "paths = json.load(sys.stdin); "
+        "print(json.dumps(po.read_pairs_files(paths) if hasattr(po, 'read_pairs_files') else po.read_pairs(po.pair_text(paths))))",
         env, stdin=json.dumps([str(p) for p in pairs if p.is_file()])))]
     zero = depth_zero(g, tree)
     keys = {k for pr in todo for k in pr}
@@ -767,36 +969,52 @@ def build_summary(m):
 # ---------------------------------------------------------------- host and rewritten modules of a revision
 
 def host_for(tree, g, jobs):
-    srcs = [p for d in HOST_DIRS for p in sorted((tree.path / d).iterdir()) if p.is_file() and p.suffix in ('.c', '.m', '.h', '.S', '.inc')]
-    if (tree.path / 'dm/gfx/tools/host_msl.py').is_file():   # older baseline revisions compiled these sources at run time
-        r = sh(['make', '-s', f'GAME={g.id}', 'host_msl'], cwd=tree.path / 'dm/host', env=g.env(tree))
-        if r.returncode: raise HarnessError(f'{g.id}: host shader libraries of {tree.id} do not build:\n{r.stdout}{r.stderr}')
-        srcs.append(tree.path / 'dm/host/gen/msl-macosx/host_msl_gen.h')   # includes sources, compiler, SDK and deployment target, even on a cache hit
-    key = digest(srcs + [tree.path / 'dm/host/Makefile', g.profile_dir(tree) / 'game.tsv', tree.path / 'dm/games/game.py'], g.id.encode())[:16]
-    dst = game_root(g) / 'host' / key / 'dmhost'
-    if dst.is_file(): return dst, key, 0
     t0 = time.time(); env = g.env(tree); hd = tree.path / 'dm/host'
-    say(f'  {g.id}: building the host of {tree.id}')
+    per_title = f'gen/{g.id}/dmhost'
     log = game_root(g) / 'tmp' / f'host-{tree.id}-{g.id}.log'; log.parent.mkdir(parents=True, exist_ok=True)
-    with open(log, 'w') as f:
-        for target in (['gen/vpx/libvpx.a', f'-j{jobs}'], ['dmhost']):
-            r = subprocess.run(['make', f'GAME={g.id}', *target], cwd=hd, env=env, stdout=f, stderr=subprocess.STDOUT)
+    with open(hd / '.regress-host.lock', 'w') as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        use_per_title = sh(['make', '-n', '-s', f'GAME={g.id}', per_title], cwd=hd, env=env).returncode == 0
+        target = per_title if use_per_title else 'dmhost'
+        built = hd / target
+        before = (built.stat().st_mtime_ns, built.stat().st_size) if built.is_file() else None
+        say(f'  {g.id}: building the host of {tree.id}')
+        with open(log, 'w') as f:
+            r = subprocess.run(['make', f'GAME={g.id}', f'-j{jobs}', target], cwd=hd, env=env, stdout=f, stderr=subprocess.STDOUT)
             if r.returncode: raise HarnessError(f'{g.id}: the host of {tree.id} does not build (see {log})')
-    dst.parent.mkdir(parents=True, exist_ok=True)
-    if sh(['cp', '-c', hd / 'dmhost', dst]).returncode: shutil.copy2(hd / 'dmhost', dst)
-    return dst, key, round(time.time() - t0, 1)
+        if not built.is_file(): raise HarnessError(f'{g.id}: make did not produce {target} for {tree.id} (see {log})')
+        after = (built.stat().st_mtime_ns, built.stat().st_size)
+        key = sha256_file(built).hexdigest()[:16]
+        dst = game_root(g) / 'host' / key / 'dmhost'
+        reused_bin = dst.is_file()
+        if not reused_bin:
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            tmp = dst.with_name(f'dmhost.partial.{os.getpid()}.{threading.get_ident()}')
+            try:
+                if sh(['cp', '-c', built, tmp]).returncode: shutil.copy2(built, tmp)
+                os.replace(tmp, dst)
+            except BaseException:
+                tmp.unlink(missing_ok=True); raise
+    return dst, key, 0 if (reused_bin and before == after) else round(time.time() - t0, 1)
 
 
 def rewriter_key(tree):
     return digest([tree.path / f for f in REWRITER] + sorted((tree.path / 'dm/games').glob('*/patches.py')))[:16]
 
 
+def build_modules_key(patched):
+    p = Path(patched)
+    files = sorted(f for f in p.iterdir() if f.is_file()) if p.is_dir() else []
+    return 'build-' + digest(files, p.name.encode())[:16]
+
+
+def modules_complete(dst, names, has_nro):
+    return (dst / '.done').is_file() and tool_inputs.rewrite_outputs_complete(dst, names, has_nro)
+
+
 def modules_for(tree, g, rewrite, jobs):
-    """The rewritten modules a run takes: the build's (rewrite False), or the tree's patch_nso.py on the build's extracted modules, cached by the rewriter's files"""
-    if not rewrite: return g.patched, 'build'
-    key = rewriter_key(tree)
-    dst = game_root(g) / 'patched' / key / g.patched.name
-    if (dst / '.done').is_file(): return dst, key
+    """The rewritten modules a run takes: the build's (rewrite False), or the tree's patch_nso.py on the build's extracted modules, cached by the rewriter and actual inputs"""
+    if not rewrite: return g.patched, build_modules_key(g.patched)
     mods = g.env(tree)
     if not g.derived:
         # Registered builds rewrite with this revision's original profile. The
@@ -805,48 +1023,66 @@ def modules_for(tree, g, rewrite, jobs):
         mods.pop('DM_GAMES_DIR', None)
         mods.pop('DM_GAMES_FIRST', None)
     names = tree.py(f"import sys; sys.path.insert(0, 'dm/games'); import game; print(' '.join(game.load({g.id!r}).words('modules')))", mods).split()
-    src = {m: g.build / 'extract' / g.ver / 'ExeFS' / m for m in names if m == 'main' or (g.build / 'extract' / g.ver / 'ExeFS' / m).is_file()}   # a version may lack a module another has
+    exefs = g.build / 'extract' / g.ver / 'ExeFS'
+    src = {m: exefs / m for m in names if m == 'main' or (exefs / m).is_file()}   # a version may lack a module another has
     nro = g.build / f'nro_{g.ver}' / 'nro.tsv'
-    if nro.is_file():
+    has_nro = nro.is_file()
+    if has_nro:
         for ln in nro.read_text().splitlines():
             c = ln.split('\t')
-            if ln and not ln.startswith(('#', 'refused\t')): src[c[0]] = nro.parent / (c[0] + '.nro')
-    shutil.rmtree(dst, ignore_errors=True); dst.mkdir(parents=True)
-    if nro.is_file(): shutil.copyfile(nro, dst / 'nro.tsv')
+            if ln.strip() and not ln.startswith(('#', 'refused\t')): src[c[0]] = nro.parent / (c[0] + '.nro')
+    extra_patches = [p for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d for p in sorted(Path(d).glob('*/patches.py'))]
+    profile_name = Path(mods.get('DM_GAME') or '-').name
+    profile_tsvs = [tree.path / 'dm/games' / profile_name / 'game.tsv'] + [Path(d) / profile_name / 'game.tsv' for d in mods.get('DM_GAMES_DIR', '').split(os.pathsep) if d]
+    own = []
+    for tsv in profile_tsvs:
+        try: own.append([l for l in tsv.read_text(encoding='utf-8').splitlines() if l.startswith('build\t')])
+        except OSError: own.append([])
+    try:
+        import capstone
+        cs_ver = capstone.__version__
+    except ImportError:
+        cs_ver = 'missing'
+    meta = json.dumps({'rev': rewriter_key(tree), 'modules': list(src), 'nro': has_nro, 'capstone': cs_ver,
+                       'env': {k: mods.get(k) for k in ('DM_GAME', 'DM_PATCH_FRONT')}, 'profile': own,
+                       'extra_patches': [f'{p.parent.name}/{p.name}' for p in extra_patches]}, sort_keys=True).encode()
+    key = digest(extra_patches + list(src.values()) + ([nro] if has_nro else []), meta)[:16]
+    dst = game_root(g) / 'patched' / key / g.patched.name
+    if modules_complete(dst, src, has_nro): return dst, key
+    tmp = dst.with_name(f'{dst.name}.partial.{os.getpid()}')
+    shutil.rmtree(tmp, ignore_errors=True); tmp.mkdir(parents=True)
+    if has_nro: shutil.copyfile(nro, tmp / 'nro.tsv')
     say(f'  {g.id}: rewriting {len(src)} modules with the rewriter of {tree.id}')
-    procs, todo = {}, list(src)
-    while todo or procs:
-        while todo and len(procs) < jobs:
-            m = todo.pop(0); f = open(dst / f'rewrite_{m}.log', 'w')
-            procs[m] = (subprocess.Popen([sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(dst), m], env=mods, stdout=f, stderr=subprocess.STDOUT), f)
-        for m in [m for m, (p, _) in procs.items() if p.poll() is not None]:
-            p, f = procs.pop(m); f.close()
-            if p.returncode: raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {m} (see {dst / f"rewrite_{m}.log"})')
-        time.sleep(0.2)
-    (dst / '.done').write_text('')
+    try:
+        proc_group.run_parallel(
+            src, jobs,
+            lambda m: [sys.executable, str(tree.path / 'dm/tools/patch_nso.py'), str(src[m]), str(tmp), m],
+            lambda m: tmp / f'rewrite_{m}.log',
+            env=mods, tool='patch_nso.py',
+        )
+    except proc_group.ParallelError as e:
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} failed on {e.item} (see {e.log})') from None
+    missing = tool_inputs.missing_rewrite_outputs(tmp, src, has_nro)
+    if missing:
+        shutil.rmtree(tmp, ignore_errors=True)
+        raise HarnessError(f'{g.id}: patch_nso.py of {tree.id} finished without expected outputs: {", ".join(missing)}')
+    (tmp / '.done').write_text('')
+    if dst.exists():
+        if modules_complete(dst, src, has_nro):
+            shutil.rmtree(tmp, ignore_errors=True)
+            return dst, key
+        shutil.rmtree(dst, ignore_errors=True)
+    try:
+        tmp.rename(dst)
+    except OSError:
+        if modules_complete(dst, src, has_nro):
+            shutil.rmtree(tmp, ignore_errors=True)
+            return dst, key
+        raise
     return dst, key
 
 
 # ---------------------------------------------------------------- the measuring lock and the Mac's load
-
-def pid_alive(pid):
-    try: os.kill(pid, 0); return True
-    except ProcessLookupError: return False
-    except PermissionError: return True
-
-
-def own_tree():
-    me, kids = os.getpid(), set()
-    r = sh(['ps', '-axo', 'pid=,ppid='])
-    par = collections.defaultdict(list)
-    for ln in r.stdout.splitlines():
-        a = ln.split()
-        if len(a) == 2: par[int(a[1])].append(int(a[0]))
-    todo = [me]
-    while todo:
-        p = todo.pop(); kids.add(p); todo += par.get(p, [])
-    return kids
-
 
 def heavy_jobs():   # other builds now running: not this process's, not stopped, not another regress.py's (whose builds pause while the measuring lock is held)
     r = sh(['ps', '-axo', 'pid=,ppid=,stat=,%cpu=,command=']); out = []; rows = {}
@@ -1057,9 +1293,9 @@ def save_digest(d):
 def smoke_context(g, art, route, a, hardware):
     """Reuse a baseline only for the same route, save bytes, build artifacts, machine and run settings. Old records without this context are recorded again."""
     env = {k: v for k, v in os.environ.items() if k.startswith(('DM_', 'DMSH_', 'XLATE_')) and not k.startswith('DM_SAVE_SYNC')}   # cloud saves are off in every run (run_env)
-    # Version 2 also records pipeline_status: older cached runs cannot establish whether the profile matched runtime depth.
-    return json.loads(json.dumps({'checks': 2, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
-                                 'profile': digest(sorted(art['profile'].glob('*.tsv'))), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
+    # Version 2 also records pipeline_status; version 3 counts route seconds (shots, reach, window, limit) from the first presented frame (#3513).
+    return json.loads(json.dumps({'checks': 3, 'route': route, 'save': save_digest(save_source(g, route)), 'host': art['host_key'], 'modules': art['modules_key'], 'chain': art['manifest']['key'],
+                                 'profile': digest(sorted([*art['profile'].glob('*.tsv'), *art['profile'].glob('pso_manifest.tsv.gz')])), 'machine': hardware, 'tools': a.tools_fp, 'env': env, 'overrides': a.env,
                                  'no_hud': a.no_hud, 'runs': a.runs, 'prebuild_limit': a.prebuild_limit, 'prebuild_hang': a.prebuild_hang}))
 
 
@@ -1078,7 +1314,6 @@ def run_env(g, art, route, outdir, a):
     if g.kind == 'nvn':
         env.update(DM_NVN_SHMAP=str(prof / 'shader_map.tsv'), DM_NVN_TSV=str(outdir / 'frames.tsv'), DM_NVN_TSV_CALLS='0')
         if not (prof / 'pso_pairs.tsv').is_file() and (g.build / 'shader/pso_pairs.tsv').is_file(): env['DM_PSO_PAIRS'] = str(g.build / 'shader/pso_pairs.tsv')
-        if not (prof / 'mesh_pairs.tsv').is_file() and (g.build / 'shader/mesh_pairs.tsv').is_file(): env['DM_MESH_PAIRS'] = str(g.build / 'shader/mesh_pairs.tsv')
     if (g.build / 'aoc').is_dir(): env['DM_AOC_DIR'] = str(g.build / 'aoc')
     for kv in a.env: k, _, v = kv.partition('='); env[k] = v
     try: run_saves.cloud_off(env, run_saves.asked(a.env))   # last, after every override: cloud saves off (dm/tools/run_saves.py)
@@ -1102,8 +1337,9 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
     env['DM_KEYS'] = route['keys']
     if not prebuild and g.kind == 'nvn': env['DM_PSO_PREBUILD'] = '0'
     shots = [t for t in route['shots'] if t < secs - 1]
+    start_limit = max(secs, getattr(a, 'prebuild_limit', 0) or 0) if g.kind == 'nvn' else secs
     r = run_watched([host, modules], env, outdir, outdir / 'log.txt', a, limit=secs, hang=route['hang'], kind=g.kind, what=f'{g.id} smoke', shots=shots,
-                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None)
+                    frames=outdir / 'frames.tsv' if g.kind == 'nvn' else None, start_limit=start_limit)
     text = (outdir / 'log.txt').read_text(errors='replace')
     red, crash_line, prep, _ = read_log(text)
     if g.kind == 'nvn': res['pipeline'] = pipeline_status(text, g.get_depth_zero)
@@ -1116,14 +1352,17 @@ def smoke_run(g, tree, art, route, quick, outdir, a):
         res['reached'] = (r['frame_at'](t) >= n) if t <= secs else None
     else: res['reached'] = r['max_frame'] > 0
     if g.kind == 'nvn' and (outdir / 'frames.tsv').is_file():
+        shift = r['first_frame_s'] or 0.0   # the frame log counts from the process start; a route counts play seconds (#3513)
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        w1 = min(w0 + wl, secs - 1)
+        w0 += shift
+        w1 = min(w0 + wl, shift + secs - 1)
         if w1 > w0:
             s = bench.summary(*bench.frames(outdir / 'frames.tsv', w0, w1), w1 - w0, 1000.0 / 60)
-            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[w0, w1])
+            res.update({k: s.get(k) for k in ('fps', 'frame_p50', 'frame_p99', 'frame_max', 'dropped', 'over_budget')}, window=[round(w0, 1), round(w1, 1)])
     elif r['presents']:
+        shift = r['first_frame_s'] or 0.0
         w0, wl = route['window'] or (secs / 2, secs / 2 - 2)
-        pts = [(t, n) for t, n in r['presents'] if w0 <= t <= w0 + wl]
+        pts = [(t, n) for t, n in r['presents'] if w0 + shift <= t <= w0 + shift + wl]
         if len(pts) >= 2: res['fps'] = round((pts[-1][1] - pts[0][1]) / (pts[-1][0] - pts[0][0]), 1)
     res['shots'] = {}
     for t in shots:
@@ -1144,8 +1383,8 @@ def hang_evidence(p, cwd):
     return out.name if r.returncode == 0 and out.is_file() else None
 
 
-def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None):
-    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops it after limit seconds, or once its log has a line matching until"""
+def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames=None, until=None, start_limit=None):
+    """Runs one host process under the watchdog, holding the measuring lock and keeping the display on; stops after limit seconds (play seconds from the first frame for games, with startup bounded by start_limit, default limit), or once its log has a line matching until"""
     check_disk(a.min_free_gb)
     busy = not wait_idle(a.wait_idle)
     take_lock(a.lock, what)
@@ -1156,16 +1395,23 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         with open(log, 'w') as lf: p = subprocess.Popen([str(c) for c in cmd], cwd=cwd, env=env, stdout=lf, stderr=subprocess.STDOUT)
         caf = subprocess.Popen(['caffeinate', '-d', '-i', '-w', str(p.pid)])
         todo = list(shots); last_fp = 0
+        start_cap = limit if start_limit is None else start_limit
         while p.poll() is None:
             el = time.monotonic() - t0
-            if el >= limit: break
+            # `limit` is play seconds for a game run: a cold pipeline prepare runs before frame 1 (reported as
+            # prepare_s) and must not eat the route or kill it before frame 1, while `start_cap` still bounds a
+            # wedged boot that never presents a frame (#3513). `prebuild` never presents frames and uses wall time.
+            if kind == 'prebuild':
+                if el >= limit: break
+            elif st['first'] is None:
+                if el >= start_cap: break
+            elif el - st['first'] >= limit:
+                break
             if until and log.is_file():
                 with open(log, errors='replace') as fh:
                     fh.seek(st['upos']); chunk = fh.read(); cut = chunk.rfind('\n') + 1; st['upos'] += len(chunk[:cut].encode())
                 m = re.search(until, chunk[:cut])
                 if m: st['until'] = m.group(0); break
-            while todo and el >= todo[0]:
-                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             new = False
             if frames is not None and frames.is_file():
                 with open(frames, errors='replace') as fh:
@@ -1186,6 +1432,13 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
             if new:
                 st['last_new'] = el; st['frame_t'].append((el, st['max_frame']))
                 if st['first'] is None and kind != 'prebuild': st['first'] = el
+            # A shot's seconds count from the frame the game presents first, not from the process: a cold start
+            # that prepares pipelines for minutes before frame 1 would otherwise land every shot on a different
+            # point of a moving title screen, and check would report a regression that is not one (#3513).
+            # A run that presents no frame at all gets no shots; it fails on the frame it did not reach anyway.
+            base = 0.0 if kind == 'prebuild' else st['first']
+            while base is not None and todo and el - base >= todo[0]:
+                with open(cwd / 'ctl', 'a') as c: c.write(f'shot {cwd}/shot_{todo.pop(0):g}s.png\n')
             if (st['first'] is not None or kind == 'prebuild') and st['last_new'] is not None and el - st['last_new'] > hang:
                 st['hang'] = round(st['last_new'], 1); break
             if el - last_fp >= 1:
@@ -1207,10 +1460,11 @@ def run_watched(cmd, env, cwd, log, a, limit, hang, kind, what, shots=(), frames
         if a.lock and bench.lock_holder(a.lock) == os.getpid(): a.lock.unlink(missing_ok=True)   # only a lock this process holds
     rc = None if stopped or p is None else p.returncode
     ft = st['frame_t']
+    t0f = st['first'] or 0.0   # play seconds, so a route's reach deadline is not charged for the cold start before frame 1
     def frame_at(t):
         best = -1
         for e, n in ft:
-            if e <= t: best = n
+            if e - t0f <= t: best = n
         return best
     return {'exit': rc, 'hang_at_s': st['hang'], 'first_frame_s': round(st['first'], 1) if st['first'] is not None else None, 'max_frame': st['max_frame'],
             'peak_mb': round(st['peak'] / 1048576) if st['peak'] else None, 'presents': st['presents'], 'frame_at': frame_at, 't0': t0w, 'wall': round(time.monotonic() - t0, 1), 'busy': busy,
@@ -1320,11 +1574,12 @@ def artifacts(tree, g, a, rewrite):
 
 
 def profile_tables(tree, g, m, out):
-    """The tables the host reads beside the shader map (pso_manifest.tsv, the pair lists, ...): the tree's, with c1_full.tsv and cb_extent.tsv as the chain build made them"""
+    """The tables the host reads beside the shader map (pso_manifest.tsv.gz / pso_manifest.tsv, the pair lists, ...): the tree's, with c1_full.tsv and cb_extent.tsv as the chain build made them"""
     prof = game_root(g) / 'profile' / f'{tree.id}-{m["key"]}'
     if not (prof / '.done').is_file():
         prof.mkdir(parents=True, exist_ok=True)
         for f in g.profile_dir(tree).glob('*.tsv'): shutil.copyfile(f, prof / f.name)
+        if (gz := g.profile_dir(tree) / 'pso_manifest.tsv.gz').is_file(): shutil.copyfile(gz, prof / gz.name)
         for f in (out / 'profile').glob('*.tsv') if g.kind == 'nvn' else []:
             if f.name in ('c1_full.tsv', 'cb_extent.tsv'): shutil.copyfile(f, prof / f.name)
         (prof / '.done').write_text('')
@@ -1373,7 +1628,8 @@ def cmd_baseline(a):
             (bd / 'chain.json').write_text(json.dumps({'key': m['key']}))
             gr['chain'] = {'kind': m['kind'], 'baseline': build_summary(m)}
             if m['failed']: gr['known'].append(f"{m['failed']} of {m['total']} shaders do not build")
-            if m.get('build_failed'): gr['known'].append('Vulkan shader build failed')
+            if m.get('build_failed'):
+                gr['known'].append(f"{'GL' if m['kind'] == 'nvn' else m['kind'].upper()} shader build failed")
             if m.get('interface', {}).get('bad'):
                 bad = m['interface']['bad']; gr['chain']['interface'] = {'baseline': len(bad), 'checked': m['interface']['checked'], 'known': bad[:50]}
                 gr['status'] = 'NEW-FAIL'; gr['reasons'].append(f'{len(bad)} pipeline bases whose pixel shader reads an output the vertex shader does not write (metal-tt refuses the archive)')
@@ -1416,7 +1672,8 @@ def cmd_check(a, smoke=True):
             cd = chain_diff(bm, cm)
             gr['chain'] = {'kind': cm['kind'], 'baseline': build_summary(bm), 'candidate': build_summary(cm), **cd}
             if cm.get('build_failed'):
-                (gr['known'] if bm.get('build_failed') else levels['NEW-FAIL']).append(f'{cm["kind"].upper()} shader build failed')
+                label = 'GL' if cm['kind'] == 'nvn' else cm['kind'].upper()
+                (gr['known'] if bm.get('build_failed') else levels['NEW-FAIL']).append(f'{label} shader build failed')
             if cd['newly_failing']: levels['NEW-FAIL'].append(f"{len(cd['newly_failing'])} shaders newly fail to build (shader_regressions.py's rule)")
             if cd['added_failing']: levels['NEW-FAIL'].append(f"{len(cd['added_failing'])} shaders new in the candidate fail to build")
             both = cm['failed'] - len(cd['newly_failing']) - len(cd['added_failing'])
@@ -1650,6 +1907,7 @@ def cmd_usage(a):
             if run_failures(res, route): say(f'    [RED] the run failed ({"; ".join(run_failures(res, route))}): its usage rows are incomplete')
             rows.update(usage.runtime_usage(d, g.kind if g.kind != 'vk' else 'vulkan'))
         else: rows['api', g.kind if g.kind != 'vk' else 'vulkan'] = 1
+        if gl_capture_wanted(g, tree): rows['api', 'gl'] = 1
         out = ROOT / g.id / 'usage' / f'{tree.id}.tsv'; out.parent.mkdir(parents=True, exist_ok=True)
         head = f'{g.name} ({g.id}), revision {tree.commit[:12]}, chain {art["manifest"]["chain"]}, ' + (f'route smoke.tsv quick ({route["quick"]:g} s)' if route and not a.no_smoke else 'no run')
         usage.write_manifest(out, rows, head)
@@ -1694,9 +1952,14 @@ def cmd_impact(a):
     return 0
 
 
-def select(a, smoke):
-    games = find_games(a.games.split(',') if a.games else None)
+def local_games(want=None):   # every command that works on the games stops here when there is none: a mistyped --games-dir is not an empty list
+    games = find_games(want)
     if not games: raise HarnessError(f'no game with a Mac build under {GAMES}')
+    return games
+
+
+def select(a, smoke):
+    games = local_games(a.games.split(',') if a.games else None)
     say('games: ' + ', '.join(f"{g.id} ({g.name}, {g.kind}{', route' if g.route() else ''}{', the build profile' if g.derived else ''})" for g in games))
     return games
 
@@ -1791,7 +2054,7 @@ def validated_text(gid):   # the last green chain per mode, and whether it is th
 
 
 def cmd_list(a):
-    for g in find_games():
+    for g in local_games():
         r = g.route()
         bl = sorted(p.parent.name + '/' + p.stem for p in (game_root(g) / 'baselines').glob('*/smoke-*.json'))
         say(f'{g.id}  {g.name}  {g.kind}  build {g.ver}  route: {"yes" if r else "no (dm/games/" + g.id + "/smoke.tsv)"}  baselines: {", ".join(bl) or "none"}  green: {validated_text(g.id)}')

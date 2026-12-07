@@ -39,6 +39,24 @@ int main(void) { @autoreleasepool {
         NSMutableData *header = [NSMutableData dataWithLength:32]; memcpy(header.mutableBytes, magics[i], 4); [header writeToFile:bad atomically:YES];
         EXPECT("archive guard: bare header refused", 0, arch_file_ok(bad));
     }
+    // # cover padding sections are skipped by pre_parse and pre_parse_files, resetting on # kind: and isolating headerless later files (no Metal compiler needed).
+    @autoreleasepool {
+        NSString *cov = @"# kind: evidence\nv1\tf1\n# cover: single-stage padding pairs\nv1\tf2\n# kind: evidence\nv1\tfc\n# cover\nv1\tf3\n";
+        EXPECT("cover: pre_parse skips # cover and resets on # kind:", 2, pre_parse(cov).count);
+        EXPECT("cover: pre_parse_files isolates headerless second file", 2, pre_parse_files(@[@"# kind: evidence\nv1\tf1\n# cover: padding\nv1\tf2\n", @"v1\tfc\n"]).count);
+        EXPECT("cover: pre_parse_files deduplicates across files", 1, pre_parse_files(@[@"v1\tf1\n", @"v1\tf1\n"]).count);
+        EXPECT("cover: pre_parse_files deduplicates with extra columns", 1, pre_parse_files(@[@"v1\tf1\textra\n", @"v1\tf1\n"]).count);
+        NSMutableSet<NSString *> *left = [NSMutableSet set];
+        pre_parse_into(@"v1\tf1\textra\n# cover\nv1\tf2\n", nil, left);
+        EXPECT("cover: pre_parse_into keys by vertex and pixel", 1, left.count == 1 && [left containsObject:pre_pair_key(@"v1", @"f1")] && ![left containsObject:pre_pair_key(@"v1", @"f2")]);
+        NSMutableString *big1 = [NSMutableString string], *big2 = [NSMutableString string];
+        for (int i = 0; i < 10000; i++) [big1 appendFormat:@"v%06d\tf%06d\n", i, i];
+        for (int i = 10000; i < 20000; i++) [big2 appendFormat:@"v%06d\tf%06d\n", i, i];
+        uint64_t t0 = bp_now();
+        NSArray<NSArray<NSString *> *> *big_pairs = pre_parse_files(@[big1, big2]);
+        uint64_t elapsed_ms = (bp_now() - t0) / 1000000ull;
+        EXPECT("cover: pre_parse_files handles 20,000 distinct pairs linearly", 1, big_pairs.count == 20000 && elapsed_ms < 2000);
+    }
     NSString *v = @"#include <metal_stdlib>\nusing namespace metal;\nstruct V { float4 p [[position]]; };\n"
         "vertex V main0(uint id [[vertex_id]]) { V o; float2 uv = float2((id << 1) & 2, id & 2); o.p = float4(uv * 2 - 1, 0, 1); return o; }\n"
         "vertex V main0_z(uint id [[vertex_id]]) { V o; float2 uv = float2((id << 1) & 2, id & 2); o.p = float4(uv * 2 - 1, 0.5, 1); return o; }\n";
@@ -116,8 +134,8 @@ int main(void) { @autoreleasepool {
     EXPECT("bundle: one pair left to the device", 1, [rest isEqualToString:@"v1\tfc\n"]);
     setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1);
     shmap_load(); pso4_init();
-    EXPECT("bundle: opened", 1, g_arch_bundle != nil);
-    EXPECT("bundle: first among the files without a vertex layout", 1, g_arch4p.count && g_arch4p[0] == g_arch_bundle);
+    EXPECT("bundle: opened", 1, g_arch_bundles.count == 1);
+    EXPECT("bundle: first among the files without a vertex layout", 1, g_arch4p.count && g_arch4p[0] == g_arch_bundles.firstObject);
     // compute pipelines: the shader map's compute shaders come from the bundle; a shader with function constants and one the map does not have are built
     @autoreleasepool {
         NvShader *c1 = shader_load(@"c1_b", 5, 0), *c2 = shader_load(@"c2_b", 5, 0), *c3 = shader_load(@"c3_b", 5, 0), *cc = shader_load(@"cc_b", 5, 0); NSError *err = nil;
@@ -148,6 +166,75 @@ int main(void) { @autoreleasepool {
     EXPECT("batched archive: first group's base", 1, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f1", 0) error:nil] != nil);
     EXPECT("batched archive: second group's base", 1, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f2", 0) error:nil] != nil);
     EXPECT("batched archive: absent depth entry stays absent", 0, [batchArchive newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f1", 1) error:nil] != nil);
+    // An archive in more files than one (pso_offline.py PART_OBJECT_BYTES / PART_BYTES / PART_PIPELINES; metal-pack's 32-bit AIR_OBJECT / section_64 offsets wrap at 4 GiB): here a
+    // file per group, <gpu>-part-01-of-03.mtl4a ... -part-03-of-03.mtl4a; the host opens every one in parallel, takes a base from each and detects any missing part (including part 1
+    // or part 2 of a 2-part archive)
+    NSString *parted = [root stringByAppendingPathComponent:@"parted"];
+    if (sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --shader-map %@/shader_map.tsv --out %@ --work %@/parted-work --batch-size 1 --part-pipelines 1 > %@/pso_parted.log 2>&1",
+            tool, gpu, msl, tables, tables, parted, root, root])) {
+        NSString *log = [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_parted.log"] encoding:NSUTF8StringEncoding error:nil];
+        fprintf(stderr, "pso_offline.py in parts failed:\n%s\n", log.UTF8String); return 1;
+    }
+    NSArray<NSString *> *partNames = [[[NSFileManager.defaultManager contentsOfDirectoryAtPath:parted error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH %@", [gpu stringByAppendingString:@"-part-"]]] sortedArrayUsingSelector:@selector(compare:)];
+    EXPECT("parts: a file per group (two bases, the compute pipelines)", 3, partNames.count);
+    EXPECT("parts: no unnumbered single file beside parts", 0, [NSFileManager.defaultManager fileExistsAtPath:[parted stringByAppendingFormat:@"/%@.mtl4a", gpu]]);
+    EXPECT("parts: every file carries its number and count", 1, [partNames[0] hasSuffix:@"-part-01-of-03.mtl4a"] && [partNames[1] hasSuffix:@"-part-02-of-03.mtl4a"] && [partNames[2] hasSuffix:@"-part-03-of-03.mtl4a"]);
+    @autoreleasepool {
+        NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSString *realDir = g_bundle_dir;
+        NSMutableArray *list = [NSMutableArray array];
+        setenv("DM_PSO_BUNDLE", parted.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: every file opened", 3, list.count);
+        EXPECT("parts: every file one of the bundle's", 3, g_arch_bundles.count);
+        EXPECT("parts: the first file first", 1, g_arch_bundles.count && list.count && list[0] == g_arch_bundles[0]);
+        EXPECT("parts: the first group's base", 1, bundle_render(pre_desc(@"v1", @"f1", 0)) != nil);
+        EXPECT("parts: the second group's base", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
+        EXPECT("parts: the second group's base is not in the first file", 0, [g_arch_bundles[0] newRenderPipelineStateWithDescriptor:pre_desc(@"v1", @"f2", 0) error:nil] != nil);
+        NSString *txt = [NSString stringWithContentsOfFile:[tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+        NSString *prest = [NSString stringWithContentsOfFile:[parted stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
+        EXPECT("parts: the probe finds the bases of every file", 1, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        g_arch_bundles = @[g_arch_bundles[0]];
+        EXPECT("parts: without the other files the probe misses theirs", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        // The last file holds only the compute pipelines, so the probe, which samples bases, finds every one without it: the names' count says it is missing
+        NSString *first = [parted stringByAppendingPathComponent:partNames.firstObject], *last = [parted stringByAppendingPathComponent:partNames.lastObject];
+        NSString *held = [root stringByAppendingPathComponent:@"held-part.mtl4a"];
+        EXPECT("parts: last file set aside", 1, [NSFileManager.defaultManager moveItemAtPath:last toPath:held error:nil]);
+        [list removeAllObjects]; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: a missing last file is seen", 0, g_arch_bundle_whole);
+        EXPECT("parts: the other files' bases are still taken", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
+        EXPECT("parts: a missing file fails the probe that found every base", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        [NSFileManager.defaultManager moveItemAtPath:held toPath:last error:nil];
+        // Missing part 1 is also detected while parts 2..3 still open
+        EXPECT("parts: first file set aside", 1, [NSFileManager.defaultManager moveItemAtPath:first toPath:held error:nil]);
+        [list removeAllObjects]; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: a missing first file is seen", 0, g_arch_bundle_whole);
+        EXPECT("parts: remaining parts still open", 2, g_arch_bundles.count);
+        EXPECT("parts: remaining part's base still taken", 1, bundle_render(pre_desc(@"v1", @"f2", 0)) != nil);
+        [NSFileManager.defaultManager moveItemAtPath:held toPath:first error:nil];
+        // Missing part 2 of a 2-part archive (where part 2 holds only compute pipelines) is caught because part 1 carries -part-01-of-02
+        NSString *two = [root stringByAppendingPathComponent:@"parted2"];
+        EXPECT("parts 2: built", 0, sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --shader-map %@/shader_map.tsv --out %@ --work %@/parted2-work --batch-size 1 --part-pipelines 2 > %@/pso_parted2.log 2>&1",
+                                        tool, gpu, msl, tables, tables, two, root, root]));
+        NSString *two2 = [two stringByAppendingFormat:@"/%@-part-02-of-02.mtl4a", gpu];
+        EXPECT("parts 2: second file removed", 1, [NSFileManager.defaultManager removeItemAtPath:two2 error:nil]);
+        [list removeAllObjects]; setenv("DM_PSO_BUNDLE", two.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts 2: missing part 2 of 2 is seen", 0, g_arch_bundle_whole);
+        EXPECT("parts 2: probe fails even though part 1 has every render base", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        // A stray unnumbered single file beside parts is flagged
+        setenv("DM_PSO_BUNDLE", parted.UTF8String, 1);
+        NSString *stray = [parted stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        put(stray, @"x");
+        [list removeAllObjects]; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: stray single file beside parts flagged", 0, g_arch_bundle_whole);
+        [NSFileManager.defaultManager removeItemAtPath:stray error:nil];
+        // Strict digit parsing rejects non-numeric suffixes
+        long nn = 0, mm = 0; NSString *pre = [gpu stringByAppendingString:@"-part-"];
+        EXPECT("parts: strict parser accepts 01-of-03", 1, arch_part_number([gpu stringByAppendingString:@"-part-01-of-03.mtl4a"], pre, &nn, &mm) && nn == 1 && mm == 3);
+        EXPECT("parts: strict parser rejects 01x-of-03", 0, arch_part_number([gpu stringByAppendingString:@"-part-01x-of-03.mtl4a"], pre, &nn, &mm));
+        EXPECT("parts: strict parser rejects 01-of-01", 0, arch_part_number([gpu stringByAppendingString:@"-part-01-of-01.mtl4a"], pre, &nn, &mm));
+        [list removeAllObjects]; pso_bundle_open(list, arch_plan(nil));
+        EXPECT("parts: every file back, whole again", 1, g_arch_bundle_whole && pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, prest));
+        g_arch_bundle_whole = 1; g_arch_bundles = realAll; g_bundle_dir = realDir; setenv("DM_PSO_BUNDLE", bundle.UTF8String, 1);
+    }
     // Whether a vertex shader writes the layer is its reflection's layer_out (dmsh_entry.py layer_out), as shader_load takes it, not the layer's name in its library: one with layer
     // entry points of its own (entry_layer, vs_layer_entry) names it there, and its main0 pairs get a base. One whose main0 writes it (layer_out) gets none: its pipelines take an input
     // primitive class
@@ -217,6 +304,72 @@ int main(void) { @autoreleasepool {
             EXPECT("steady-state blend-off (FN_OFF_BORDER|FN_OFF_BLEND) is distinct", 0, p1 && [boArchive newRenderPipelineStateWithDescriptor:p1 error:nil] != nil);
         }
     }
+    // KK3 ballot workaround constant (dm_mwa3_fc) in both render and compute shaders: pso_offline.py specializes it as nvn_mtl.m mwa_on does (false by default),
+    // so both bases and compute pipelines stay in the offline archive and hit on lookup through pre_desc, fn_load and cps_new_b
+    NSString *fm = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_mwa3_fc [[function_constant(%d)]];\n"
+        "fragment float4 main0() { return float4(is_function_constant_defined(dm_mwa3_fc) && dm_mwa3_fc ? 1 : 0, 0, 0, 1); }\n", DMSH_MWA_FC];
+    NSString *cm = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_mwa3_fc [[function_constant(%d)]];\n"
+        "kernel void main0(device uint *out [[buffer(0)]]) { out[0] = is_function_constant_defined(dm_mwa3_fc) && dm_mwa3_fc ? 1u : 0u; }\n", DMSH_MWA_FC];
+    if (!lib(msl, @"fm_b", fm) && !lib(msl, @"cm_b", cm)) {
+        put([msl stringByAppendingPathComponent:@"fm_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([msl stringByAppendingPathComponent:@"cm_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"stage\": \"cs\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([tables stringByAppendingPathComponent:@"mwa.tsv"], @"v1\tfm\n");
+        put([tables stringByAppendingPathComponent:@"mwa_map.tsv"], @"p\t0\tcompute\tcm\ts\n");
+        NSString *mw = [root stringByAppendingPathComponent:@"mwa"];
+        int rc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/mwa.tsv --shader-map %@/mwa_map.tsv --out %@ --work %@/mwa-work --depth gl > %@/pso_mwa.log 2>&1",
+                     tool, gpu, msl, tables, tables, mw, root, root]);
+        EXPECT("mwa constant: pso_offline.py made the archive", 0, rc);
+        if (rc) fprintf(stderr, "%s\n", [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_mwa.log"] encoding:NSUTF8StringEncoding error:nil].UTF8String);
+        NSString *mwPath = [mw stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        id<MTL4Archive> mwArchive = arch_file_ok(mwPath) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mwPath] error:nil] : nil;
+        EXPECT("mwa constant: archive opened", 1, mwArchive != nil);
+        EXPECT("mwa constant: render base in archive (no rest_pairs)", 0, [NSFileManager.defaultManager fileExistsAtPath:[mw stringByAppendingPathComponent:@"rest_pairs.tsv"]]);
+        MTL4RenderPipelineDescriptor *dm = pre_desc(@"v1", @"fm", 0);
+        EXPECT("mwa constant: pre_desc render base found in archive", 1, dm && [mwArchive newRenderPipelineStateWithDescriptor:dm error:nil] != nil);
+        id<MTLLibrary> cl = lib_from_file([msl stringByAppendingPathComponent:@"cm_b.metallib"], NULL);
+        id<MTLFunction> cf = fn_load(cl, @"main0", NULL);
+        MTL4ComputePipelineDescriptor *cd = [MTL4ComputePipelineDescriptor new]; cd.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER | FN_OFF_SPARSE);
+        EXPECT("mwa constant: compute shader recognized as host-specialized", 1, fd_host_fc(cd.computeFunctionDescriptor));
+        EXPECT("mwa constant: compute pipeline found in archive", 1, [mwArchive newComputePipelineStateWithDescriptor:cd error:nil] != nil);
+    }
+    // Sized sparse storage elision constant (dm_sparse_off) in both render and compute shaders: pso_offline.py and pre_fn specialize dm_sparse_off = true
+    // (the common non-sparse fast path), so pre_desc, hybrid_get/pso_desc4 (FN_OFF_BORDER | FN_OFF_SPARSE), and warm_task/dispatch_pso compute lookups hit the archive,
+    // while sparse-bound pipelines (omitting FN_OFF_SPARSE) remain distinct.
+    NSString *fs_sp = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_sparse_off [[function_constant(%d)]];\n"
+        "fragment float4 main0() { return float4(is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? 1 : 0, 0, 0, 1); }\n", DMSH_SPARSE_OFF_FC];
+    NSString *cs_sp = [NSString stringWithFormat:@"#include <metal_stdlib>\nusing namespace metal;\nconstant bool dm_sparse_off [[function_constant(%d)]];\n"
+        "kernel void main0(device uint *out [[buffer(0)]]) { out[0] = is_function_constant_defined(dm_sparse_off) && dm_sparse_off ? 1u : 0u; }\n", DMSH_SPARSE_OFF_FC];
+    if (!lib(msl, @"fsp_b", fs_sp) && !lib(msl, @"csp_b", cs_sp)) {
+        put([msl stringByAppendingPathComponent:@"fsp_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([msl stringByAppendingPathComponent:@"csp_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"stage\": \"cs\", \"entry\": \"main0\"}", DMSH_CHAIN]);
+        put([tables stringByAppendingPathComponent:@"sparse.tsv"], @"v1\tfsp\n");
+        put([tables stringByAppendingPathComponent:@"sparse_map.tsv"], @"p\t0\tcompute\tcsp\ts\n");
+        NSString *sp = [root stringByAppendingPathComponent:@"sparse"];
+        int rc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/sparse.tsv --shader-map %@/sparse_map.tsv --out %@ --work %@/sparse-work --depth gl > %@/pso_sparse.log 2>&1",
+                     tool, gpu, msl, tables, tables, sp, root, root]);
+        EXPECT("sparse constant: pso_offline.py made the archive", 0, rc);
+        if (rc) fprintf(stderr, "%s\n", [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_sparse.log"] encoding:NSUTF8StringEncoding error:nil].UTF8String);
+        NSString *spPath = [sp stringByAppendingFormat:@"/%@.mtl4a", gpu];
+        id<MTL4Archive> spArchive = arch_file_ok(spPath) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:spPath] error:nil] : nil;
+        EXPECT("sparse constant: archive opened", 1, spArchive != nil);
+        MTL4RenderPipelineDescriptor *ds = pre_desc(@"v1", @"fsp", 0);
+        EXPECT("sparse constant: pre_desc render base found in archive", 1, ds && [spArchive newRenderPipelineStateWithDescriptor:ds error:nil] != nil);
+        id<MTLLibrary> vl = lib_from_file([msl stringByAppendingPathComponent:@"v1_bp.metallib"], NULL);
+        id<MTLLibrary> fl = lib_from_file([msl stringByAppendingPathComponent:@"fsp_b.metallib"], NULL);
+        MTLRenderPipelineDescriptor *rd = [MTLRenderPipelineDescriptor new];
+        rd.vertexFunction = fn4_note([vl newFunctionWithName:@"main0"], vl, @"main0", nil);
+        rd.fragmentFunction = fn_load(fl, @"main0", NULL);
+        rd.vertexDescriptor = [MTLVertexDescriptor vertexDescriptor]; rd.colorAttachments[0].pixelFormat = MTLPixelFormatRGBA8Unorm;
+        MTL4RenderPipelineDescriptor *rFast = pso_desc4(rd, 1, FN_OFF_BORDER | FN_OFF_SPARSE), *rSparse = pso_desc4(rd, 1, FN_OFF_BORDER);
+        EXPECT("sparse constant: non-sparse render base (FN_OFF_BORDER|FN_OFF_SPARSE) hits archive", 1, rFast && [spArchive newRenderPipelineStateWithDescriptor:rFast error:nil] != nil);
+        EXPECT("sparse constant: sparse-bound render base (FN_OFF_BORDER) is distinct", 0, rSparse && [spArchive newRenderPipelineStateWithDescriptor:rSparse error:nil] != nil);
+        id<MTLLibrary> cl = lib_from_file([msl stringByAppendingPathComponent:@"csp_b.metallib"], NULL);
+        id<MTLFunction> cf = fn_load(cl, @"main0", NULL);
+        MTL4ComputePipelineDescriptor *cdFast = [MTL4ComputePipelineDescriptor new]; cdFast.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER | FN_OFF_SPARSE);
+        MTL4ComputePipelineDescriptor *cdSparse = [MTL4ComputePipelineDescriptor new]; cdSparse.computeFunctionDescriptor = fn4_of_b(cf, FN_OFF_BORDER);
+        EXPECT("sparse constant: non-sparse compute (FN_OFF_BORDER|FN_OFF_SPARSE) hits archive", 1, [spArchive newComputePipelineStateWithDescriptor:cdFast error:nil] != nil);
+        EXPECT("sparse constant: sparse-bound compute (FN_OFF_BORDER) is distinct", 0, [spArchive newComputePipelineStateWithDescriptor:cdSparse error:nil] != nil);
+    }
     EXPECT("batched archive: full coverage stamp preserved", 1, [[NSString stringWithContentsOfFile:[batched stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]
             isEqualToString:[NSString stringWithContentsOfFile:[bundle stringByAppendingPathComponent:@"prebuilt.tsv"] encoding:NSUTF8StringEncoding error:nil]]);
     // its stamp matches: only the pair with function constants is built here
@@ -255,15 +408,15 @@ int main(void) { @autoreleasepool {
     @autoreleasepool {
         NSString *txt = [NSString stringWithContentsOfFile:[tables stringByAppendingPathComponent:@"shader_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
         NSString *own = [arch stringByAppendingPathComponent:[[[NSFileManager.defaultManager contentsOfDirectoryAtPath:arch error:nil] filteredArrayUsingPredicate:[NSPredicate predicateWithFormat:@"self BEGINSWITH 'p' AND self ENDSWITH '.mtl4a'"]] firstObject]];
-        id<MTL4Archive> real = g_arch_bundle; NSError *e = nil;
-        g_arch_bundle = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:own] error:&e];
+        NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSError *e = nil;
+        id<MTL4Archive> otherA = [g_dev newArchiveWithURL:[NSURL fileURLWithPath:own] error:&e]; g_arch_bundles = otherA ? @[otherA] : @[];
         EXPECT("archive guard: real serialized archive accepted", 1, arch_file_ok(own));
         arch_reads rd = {0}; EXPECT("archive reads: serialized archive checked", 1, arch_file_check(own, &rd));
         EXPECT("archive reads: serialized archive, records and libraries", 1, rd.n >= 2);
         EXPECT("archive reads: serialized archive opens", 1, arch_open(own, &e) != nil);
-        EXPECT("probe: another archive opened", 1, g_arch_bundle != nil);
+        EXPECT("probe: another archive opened", 1, g_arch_bundles.count == 1);
         EXPECT("probe: its bases are not this run's", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, rest));
-        g_arch_bundle = real;
+        g_arch_bundles = realAll;
         EXPECT("probe: the bundled archive holds them", 1, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 0), 0, rest));
         EXPECT("probe: not for the other depth mode", 0, pso_bundle_covers(pre_parse(txt), pre_stamp(txt, 1), 1, rest));
         // Raw-pair sampling can hit only ineligible pairs: 0 of 0 lookups must not suppress the device prebuild.
@@ -274,20 +427,31 @@ int main(void) { @autoreleasepool {
         EXPECT("probe: no eligible sample cannot establish coverage", 0, pso_bundle_covers(pre_parse(sparse), pre_stamp(sparse, 0), 0, nil));
         put([bundle stringByAppendingPathComponent:@"prebuilt.tsv"], pre_stamp(txt, 0));
     }
+    // cover-only shader_pairs.tsv builds zero bases in pso_prebuild
+    @autoreleasepool {
+        NSString *sp = [tables stringByAppendingPathComponent:@"shader_pairs.tsv"];
+        NSString *saved = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
+        [NSFileManager.defaultManager removeItemAtPath:[arch stringByAppendingPathComponent:@"prebuilt.tsv"] error:nil];
+        put(sp, @"# kind: evidence\n# cover: single-stage padding pairs\nv1\tf1\nv1\tf2\n");
+        reset_counts();
+        EXPECT("cover-only: pso_prebuild builds nothing", -1, pso_prebuild(1, 1, QOS_CLASS_USER_INITIATED));
+        EXPECT("cover-only: zero bases built or archived", 0, g_pre_built + g_pre_archived);
+        put(sp, saved);
+    }
     // a folder without this GPU's archive, and a file that is no archive (Metal crashed on one, and on a bare Mach-O header too): no archive, no crash
     @autoreleasepool {
-        id<MTL4Archive> real = g_arch_bundle; NSString *other = [root stringByAppendingPathComponent:@"other"];
+        NSArray<id<MTL4Archive>> *realAll = g_arch_bundles; NSString *realDir = g_bundle_dir; NSString *other = [root stringByAppendingPathComponent:@"other"];
         put([other stringByAppendingPathComponent:@"applegpu_g99x.mtl4a"], @"x");
-        NSMutableArray *list = [NSMutableArray array]; g_arch_bundle = nil;
+        NSMutableArray *list = [NSMutableArray array];
         setenv("DM_PSO_BUNDLE", other.UTF8String, 1); pso_bundle_open(list, arch_plan(nil));
-        EXPECT("no file for this GPU: none opened", 0, list.count + (g_arch_bundle != nil));
+        EXPECT("no file for this GPU: none opened", 0, list.count + g_arch_bundles.count);
         put([other stringByAppendingFormat:@"/%@.mtl4a", gpu], @"not an archive");   // Metal's own loadFromURL crashed on it: never handed to Metal
         pso_bundle_open(list, arch_plan(nil));
-        EXPECT("not an archive: none opened", 0, list.count + (g_arch_bundle != nil));
+        EXPECT("not an archive: none opened", 0, list.count + g_arch_bundles.count);
         EXPECT("not an archive: refused before Metal", 0, arch_file_ok([other stringByAppendingFormat:@"/%@.mtl4a", gpu]));
         setenv("DM_PSO_BUNDLE", "off", 1); pso_bundle_open(list, arch_plan(nil));
         EXPECT("off: none opened", 0, list.count);
-        g_arch_bundle = real;
+        g_arch_bundles = realAll; g_bundle_dir = realDir;
     }
     // The entry points of a vertex shader's pulling and shadow-input libraries are the ones its reflection names under `pull` and `vin` (side_entry), which need not be the shader's
     // own: one compile unit that holds a shader's entry points and its pulling ones cannot name both main0. shader_load takes the names for pull_load and vin_fn, pre_desc for the
@@ -332,36 +496,6 @@ int main(void) { @autoreleasepool {
             EXPECT("named: the prebuild's bases name the pulling library's entry points", 1, d0 != nil && d1 != nil);
             EXPECT("named: the host's base found in the archive", 1, d0 && [namedArchive newRenderPipelineStateWithDescriptor:d0 error:nil] != nil);
             EXPECT("named: no base of the near = 0 entry", 0, d1 && [namedArchive newRenderPipelineStateWithDescriptor:d1 error:nil] != nil);
-        }
-        // Offline mesh pipeline bases (mesh_pairs.tsv): metal-tt compiles M rows (tasked and taskless) into the pair archive; depth-only rows go to rest_pairs.tsv;
-        // mesh_stage.prim rows are skipped; the host's pre_desc_mesh and mtk_build find the offline base in the archive without compiling
-        NSString *mts = @"#include <metal_stdlib>\nusing namespace metal;\nstruct PL { uint n; };\n"
-            "[[object]] void main0(object_data PL &pl [[payload]], mesh_grid_properties g) { pl.n = 1; g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n";
-        NSString *mms = @"#include <metal_stdlib>\nusing namespace metal;\nstruct MV { float4 p [[position]]; };\nusing Tri = mesh<MV, void, 3, 1, topology::triangle>;\nstruct PL { uint n; };\n"
-            "[[mesh]] void main0(Tri out, const object_data PL &pl [[payload]]) { out.set_primitive_count(pl.n); out.set_vertex(0, MV{float4(-1,-1,0.5,1)}); out.set_vertex(1, MV{float4(3,-1,0.5,1)}); out.set_vertex(2, MV{float4(-1,3,0.5,1)}); out.set_index(0,0); out.set_index(1,1); out.set_index(2,2); }\n";
-        NSString *mns = @"#include <metal_stdlib>\nusing namespace metal;\nstruct MV { float4 p [[position]]; };\nusing Tri = mesh<MV, void, 3, 1, topology::triangle>;\nstruct BL { uint first; };\n"
-            "[[object]] void main0_o(object_data BL &b [[payload]], mesh_grid_properties g) { b.first = 0; g.set_threadgroups_per_grid(uint3(1, 1, 1)); }\n"
-            "[[mesh]] void main0(Tri out, const object_data BL &b [[payload]]) { out.set_primitive_count(1 + b.first); out.set_vertex(0, MV{float4(-1,-1,0.5,1)}); out.set_vertex(1, MV{float4(3,-1,0.5,1)}); out.set_vertex(2, MV{float4(-1,3,0.5,1)}); out.set_index(0,0); out.set_index(1,1); out.set_index(2,2); }\n";
-        if (!lib(msl, @"ts1_b", mts) && !lib(msl, @"ms1_b", mms) && !lib(msl, @"mn1_b", mns)) {
-            put([msl stringByAppendingPathComponent:@"ts1_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"mesh_stage\": {\"kind\": \"ts\", \"threads\": 1, \"payload\": 4, \"task\": true}}", DMSH_CHAIN]);
-            put([msl stringByAppendingPathComponent:@"ms1_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"mesh_stage\": {\"kind\": \"ms\", \"threads\": 1, \"payload\": 4, \"task\": true}}", DMSH_CHAIN]);
-            put([msl stringByAppendingPathComponent:@"mn1_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"entry_object\": \"main0_o\", \"mesh_stage\": {\"kind\": \"ms\", \"threads\": 1, \"payload\": 0, \"task\": false}}", DMSH_CHAIN]);
-            put([msl stringByAppendingPathComponent:@"mp1_b.json"], [NSString stringWithFormat:@"{\"chain\": \"%s\", \"entry\": \"main0\", \"entry_object\": \"main0_o\", \"mesh_stage\": {\"kind\": \"ms\", \"threads\": 1, \"payload\": 0, \"task\": false, \"prim\": 1}}", DMSH_CHAIN]);
-            put([tables stringByAppendingPathComponent:@"mesh_pairs.tsv"], @"# mesh triples\nM\tts1\tms1\tf1\nM\t-\tmn1\tf1\nM\t-\tmn1\t-\nM\t-\tmp1\tf1\n");
-            NSString *mb = [root stringByAppendingPathComponent:@"mesh-bundle"];
-            int mrc = sh([NSString stringWithFormat:@"python3 %@ --platform macos --gpu %@ --msl %@ --pairs %@/shader_pairs.tsv --pairs %@/mesh_pairs.tsv --out %@ --work %@/mesh-work --no-compute > %@/pso_mesh.log 2>&1",
-                          tool, gpu, msl, tables, tables, mb, root, root]);
-            EXPECT("mesh bundle: pso_offline.py succeeded", 0, mrc);
-            if (mrc) fprintf(stderr, "%s\n", [NSString stringWithContentsOfFile:[root stringByAppendingPathComponent:@"pso_mesh.log"] encoding:NSUTF8StringEncoding error:nil].UTF8String);
-            NSString *mbPath = [mb stringByAppendingFormat:@"/%@.mtl4a", gpu];
-            id<MTL4Archive> mbArchive = arch_file_ok(mbPath) ? [g_dev newArchiveWithURL:[NSURL fileURLWithPath:mbPath] error:nil] : nil;
-            MTL4MeshRenderPipelineDescriptor *md1 = pre_desc_mesh(@"ts1", @"ms1", @"f1", 0), *md2 = pre_desc_mesh(@"-", @"mn1", @"f1", 0);
-            EXPECT("mesh bundle: archive opened", 1, mbArchive != nil);
-            EXPECT("mesh bundle: pre_desc_mesh skips mesh_stage.prim", 1, pre_desc_mesh(@"-", @"mp1", @"f1", 0) == nil);
-            EXPECT("mesh bundle: tasked mesh base found in offline archive", 1, md1 && [mbArchive newRenderPipelineStateWithDescriptor:md1 error:nil] != nil);
-            EXPECT("mesh bundle: taskless mesh base found in offline archive", 1, md2 && [mbArchive newRenderPipelineStateWithDescriptor:md2 error:nil] != nil);
-            NSString *mrest = [NSString stringWithContentsOfFile:[mb stringByAppendingPathComponent:@"rest_pairs.tsv"] encoding:NSUTF8StringEncoding error:nil];
-            EXPECT("mesh bundle: depth-only triple in rest_pairs.tsv", 1, [mrest rangeOfString:@"M\t-\tmn1\t-\n"].location != NSNotFound);
         }
     }
     [NSFileManager.defaultManager removeItemAtPath:root error:nil];

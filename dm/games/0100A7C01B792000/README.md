@@ -12,8 +12,9 @@ Status: on the Mac (2026-11-06, M4 Pro), from a fresh save: the Xbox Game Studio
 | 5 GB block: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | `game.tsv` | the layout of every game with virtual address memory: the rewriter's engine-wide rules cut FMallocBinned3's constructor (`dm/tools/ue_malloc.py`) and give the 62 GB engine region what the alias region has room for (`dm/tools/ue_region.py`), 4.06 GB here. Until 2026-11-15 the provisional 64 GB alias region, which an iPhone cannot reserve ([Provisional Unreal profiles asked an iPhone for 64 GB](../../../docs/reference/memory.md#provisional-unreal-profiles-asked-an-iphone-for-64-gb)). With the iPhone's alias region on the Mac (`DM_ALIAS_SIZE=0x118000000`, M4 Pro, 2026-11-15): title, main menu and first control in Escape from Squid Coast, mapped up to +1.51 GB of the 4.38 GB alias region in about 4 minutes, a 2.46 GB footprint at most, 60 fps, no `[RED]` line |
 | `sys_resource 0x1400000` | `game.tsv` | the NPDM declares 20 MB of system resource |
 | `shader_groups ShaderArchive-Global-=global ShaderArchive-=game`, `depth_mode zero` | `game.tsv` | the two shader code archives; the game sets near = 0 depth |
+| Offline skin verification skips empty entitlement set | [`patches.py`](patches.py) | `UVerifyOfflineLoadoutsAreEntitledState::OnEnter` omits the empty-set fallback `UEntitledCosmeticsFunctionLibrary::GetAvailableCosmeticOfType` uses when no PlayFab JWT is cached, resetting every hero's skin to `SW.Skin.Valorie` on every offline load and local co-op guest join (GitHub issue #3651) |
 
-No host or rewriter rule is specific to this game.
+No host rule is specific to this game. The one game-specific rewriter patch in [`patches.py`](patches.py) is located via Unreal class registration (`game` binding, surviving updates).
 
 ## Frame rate
 
@@ -39,6 +40,8 @@ No host or rewriter rule is specific to this game.
 - [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name): 60 and 120 by `rhi.SyncInterval` alone
 - [Layer frame history](../../../docs/reference/services.md#layer-frame-history)
 - [The offline pages of a sparse base game stop the build as a damaged NSP](../../../docs/reference/packing.md#the-offline-pages-of-a-sparse-base-game-stop-the-build-as-a-damaged-nsp)
+- [Offline pages of a sparse base game are incomplete without its update patch](../../../docs/reference/packing.md#offline-pages-of-a-sparse-base-game-are-incomplete-without-its-update-patch)
+- [An update's manual patch read over the wrong base NCA stops the build](../../../docs/reference/packing.md#an-updates-manual-patch-read-over-the-wrong-base-nca-stops-the-build): resolved, a package listing its LegalInformation NCA first
 - [The survey's build ID lookup stops on the base game alone with a hash error](../../../docs/reference/packing.md#the-surveys-build-id-lookup-stops-on-the-base-game-alone-with-a-hash-error)
 - [A shader build leaves a file per shader output while it runs or after a stop](../../../docs/reference/packing.md#a-shader-build-leaves-a-file-per-shader-output-while-it-runs-or-after-a-stop): measured here, its 61,655 library files the same under the new chain
 - [Writes beside a packaged texture in a shared host page](../../../docs/reference/nvn-objects.md#writes-beside-a-packaged-texture-in-a-shared-host-page): after GPU stores into packaged textures' storage, 17 small textures were uploaded again by writes beside them, until the stores wrote their edge bytes too

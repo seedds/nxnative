@@ -1,23 +1,50 @@
 // Front end (Mac keyboard / iOS touchscreen) -> nn::hid input state. Button bits match nn::hid::NpadButton:
 // A0 B1 X2 Y3 StickL4 StickR5 L6 R7 ZL8 ZR9 Plus10 Minus11 Left12 Up13 Right14 Down15; sticks ±32767.
 #pragma once
+#include <stdatomic.h>
 #include <stdint.h>
+#include <stdlib.h>
 // Button bits (= nn::hid::NpadButton bit order; the DM_KEYS key-name table in hle_hid.c is generated from here). Frontends always compose buttons from these names.
 enum {
     DM_BTN_A = 1u << 0, DM_BTN_B = 1u << 1, DM_BTN_X = 1u << 2, DM_BTN_Y = 1u << 3,
     DM_BTN_LS = 1u << 4, DM_BTN_RS = 1u << 5, DM_BTN_L = 1u << 6, DM_BTN_R = 1u << 7,
     DM_BTN_ZL = 1u << 8, DM_BTN_ZR = 1u << 9, DM_BTN_PLUS = 1u << 10, DM_BTN_MINUS = 1u << 11,
     DM_BTN_LEFT = 1u << 12, DM_BTN_UP = 1u << 13, DM_BTN_RIGHT = 1u << 14, DM_BTN_DOWN = 1u << 15,
-    // The rail buttons of a Joy-Con held on its own (NpadButton 24..27); only dm_joy_set reports them
+    // Joy-Con rail buttons (NpadButton 24..27). For whole controllers, use RSL/RSR to request SL/SR on the single Joy-Con shown to the game.
     DM_BTN_LSL = 1u << 24, DM_BTN_LSR = 1u << 25, DM_BTN_RSL = 1u << 26, DM_BTN_RSR = 1u << 27,
 };
 #define DM_BTN_SHAKE (1ull << 63)   // not an NpadButton: the controller is shaken while set (its six-axis sensor, hle_hid.c); never reaches the game's buttons
+// Face buttons by position (the default): right A, bottom B, top X, left Y, as on a Switch controller, so the game's prompts point at the right place but an Xbox pad's letters
+// differ. DM_PAD_LETTERS=1 (the Buttons by letter setting): a pad with an Xbox pad's letters (A bottom, B right, X left, Y top) presses the Switch button of the letter it shows.
+// Nintendo's pads have the Switch's letters at the Switch's places and do not change. Cached atomically (0 uncached, 1 off, 2 on; dm_pad_letters_reset clears it for tests).
+// dm_face_by_letter turns the buttons of the positions into those of the letters (A and B, X and Y trade places); the non-Nintendo pad readers call it:
+// GameController (pad_apple.h), raw HID (pad_hid.h), Steam Controller (pad_steam.h), USB Xbox One GIP (pad_gip.h), and USB Xbox 360 XUSB (pad_xusb.h).
+static inline _Atomic int *dm_pad_letters_cache_(void) {
+    static _Atomic int cached;
+    return &cached;
+}
+static inline int dm_pad_letters(void) {
+    _Atomic int *cached = dm_pad_letters_cache_();
+    int raw = atomic_load_explicit(cached, memory_order_relaxed);
+    if (!raw) {
+        const char *e = getenv("DM_PAD_LETTERS");
+        raw = (e && atoi(e) > 0) ? 2 : 1;
+        atomic_store_explicit(cached, raw, memory_order_relaxed);
+    }
+    return raw == 2;
+}
+static inline void dm_pad_letters_reset(void) {
+    atomic_store_explicit(dm_pad_letters_cache_(), 0, memory_order_relaxed);
+}
+static inline uint64_t dm_face_by_letter(uint64_t m) {
+    return (m & ~(uint64_t)(DM_BTN_A | DM_BTN_B | DM_BTN_X | DM_BTN_Y)) |
+           ((m & (DM_BTN_A | DM_BTN_X)) << 1) | ((m & (DM_BTN_B | DM_BTN_Y)) >> 1);
+}
 #define DM_STICK_MAX 32767
 void dm_input_set(uint64_t buttons, int32_t lx, int32_t ly, int32_t rx, int32_t ry);
 uint64_t dm_input_samples(void);   // Cumulative number of times the game has sampled the controller
 // The cheat VM's key mask (hle_cheats.c): every input source's button bits (0..15 in the enum above) ORed and the
-// merged axes' eight stick-direction bits (16..23), one flat bitset; no latches are consumed (the game's own reads
-// keep them). The NpadButton SL / SR bits (24 / 25) never fire: no input source of this host reports them
+// merged axes' eight stick-direction bits (16..23), one flat bitset. Rail buttons are excluded, and the game's own reads keep their latches.
 uint64_t dm_cheats_keys(void);
 // Physical controller path (Mac / iOS GameController): stored separately from keyboard / touch and scripted input (DM_KEYS / DM_CTL); when the game reads player 1,
 // buttons are ORed bitwise and each stick axis takes whichever source is deflected more. All 0 when no controller is connected.
@@ -33,6 +60,9 @@ int dm_players_reported(void);   // the players the game sees: player 1 and each
 void dm_motion_set(int player, const float acc[3], const float rot[3]);
 void dm_motion_set_switch(int player, const float acc[3], const float rot[3]);   // player 0 only: the phone's own sensors in the Switch frame, kept separate; DM_MOTION_AXES does not apply
 void dm_motion_clear(int player);   // clears GameController motion; another fresh source can take over
+// Player 1's right stick drives the six-axis sensor while enabled. Changing the mode resets its pose to level.
+int dm_stick_motion_enabled(void);
+void dm_stick_motion_set(int enabled);
 // Passive controller HID, already in the Switch frame (G, rad/s). sample_ns is the sample's host now_ns() time, not the packet's arrival; stale / reordered samples are ignored.
 // Kept separate from GameController and the phone; used while GameController supplies no fresh motion for that player. DM_MOTION_AXES / ACC_SIGN apply only to GameController.
 void dm_motion_set_hid(int player, const float acc[3], const float rot[3], uint64_t sample_ns);

@@ -1,0 +1,28 @@
+# Hand of Fate 2 1.0.5, Unity 2017.4.0f1 IL2CPP, FMOD, Nintendo SDK 4.5.0, NVN.
+
+title_id	01003620068EA000
+program_id	01003620068EA000
+name	Hand of Fate 2
+ipa	HandOfFate2.ipa
+app_category	public.app-category.games
+
+build	v327680	1.0.5	main=b628ea55d8e9884488117819ee667518	subsdk0=73f98f5f7a34d4c520bda7c1a19cd9bd	sdk=d95547528dcd684e2813ec83d338a472
+package	v327680
+shader_versions	v327680
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/AssetBundles/shared_music
+zip_store	.assets:.dat:.png:.ress:.metallib
+
+# The NPDM declares no system resource. The 3.25 GiB heap region fits the game's 3.14 GiB request.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game selects near-zero depth. Use it for offline pipelines.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Hand of Fate 2 shaders

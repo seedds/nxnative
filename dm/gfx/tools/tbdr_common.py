@@ -1,0 +1,88 @@
+"""Shared DM_NVN_PASSDUMP parsing and attachment byte-size helpers for the tbdr_* analysis tools."""
+import re
+
+# Attachment bytes/pixel keyed by MTLPixelFormat raw value.
+# Combined Depth32Float_Stencil8 (260) is 5 bytes total (4B depth + 1B stencil);
+# tbdr_budget.py splits d/s rows 4/1.
+BPP = {
+    10: 1, 20: 2, 25: 2, 30: 2,
+    53: 4, 55: 4, 60: 4, 65: 4,
+    70: 4, 71: 4, 80: 4, 81: 4, 90: 4, 92: 4, 93: 4,
+    103: 8, 105: 8, 115: 8, 125: 16,
+    250: 2, 252: 4, 253: 1, 255: 4, 260: 5,
+}
+
+# Sampled texture bytes/texel: shares BPP for uncompressed formats, adds BC1–BC7
+# compressed formats (130–153), and overrides Depth32Float_Stencil8 (260) to 4
+# because texture sampling reads only the 32-bit float depth plane, not stencil.
+TBPP = {
+    **BPP,
+    130: 0.5, 131: 0.5, 132: 1, 133: 1, 134: 1, 135: 1,
+    140: 0.5, 141: 0.5, 142: 1, 143: 1,
+    150: 1, 151: 1, 152: 1, 153: 1,
+    260: 4,
+}
+
+_P_BODY_RE = re.compile(r'(c\d+|d|s) ser=(\d+) fmt=(\d+) (\d+)x(\d+)(?:.*? lv(\d+))?(?:.*? sl(\d+))?.*?\b(clear|load|dontcare)')
+_P_LINE_RE = re.compile(r'\[pass\] F(\d+) P (\d+) (.+)$')
+_R_LINE_RE = re.compile(r'\[pass\] F(\d+) R (\d+) st\d+ ser=(\d+)')
+_X_LINE_RE = re.compile(r'\[pass\] F(\d+) X ser=(\d+)')
+_D_LINE_RE = re.compile(
+    r'\[pass\] F(\d+) D (\d+) prim=(\d+) vc=(\d+) inst=(\d+) blend=(\S+) wm=(\S+) '
+    r'dt=(\d) dw=(\d) df=(\d+) st=(\d) sc=(\d+),(\d+),(\d+),(\d+) tgt=(\d+)x(\d+) '
+    r'vp=([-\d.]+),([-\d.]+),([-\d.]+),([-\d.]+)'
+)
+
+
+def att_bytes(w, h, lv, fmt, slot=None):
+    """Estimated byte footprint of one attachment level from its pixel dimensions and format."""
+    bpp = 1 if fmt == 260 and slot == 's' else BPP.get(fmt, 4)
+    return max(int(w) >> lv, 1) * max(int(h) >> lv, 1) * bpp
+
+
+def parse_p_body(body):
+    """Parse the body of a `[pass] ... P <pass>` line into `(slot, ser, fmt, w, h, lv, sl, act)` or `None`."""
+    m = _P_BODY_RE.match(body)
+    if not m:
+        return None
+    slot, ser, fmt, w, h, lv, sl, act = m.groups()
+    return slot, int(ser), int(fmt), int(w), int(h), int(lv or 0), int(sl or 0), act
+
+
+def parse_p_line(line):
+    """Parse a full `[pass] F<frame> P <pass> ...` line into `(frame, pass_id, slot, ser, fmt, w, h, lv, sl, act)`."""
+    m = _P_LINE_RE.search(line.strip())
+    if not m:
+        return None
+    body = parse_p_body(m.group(3))
+    if body is None:
+        return None
+    return (int(m.group(1)), int(m.group(2)), *body)
+
+
+def parse_r_line(line):
+    """Parse `[pass] F<frame> R <pass> st<N> ser=<serial>` into `(frame, pass_id, ser)` or `None`."""
+    m = _R_LINE_RE.search(line.strip())
+    return (int(m.group(1)), int(m.group(2)), int(m.group(3))) if m else None
+
+
+def parse_x_line(line):
+    """Parse `[pass] F<frame> X ser=<serial>` into `(frame, ser)` or `None`."""
+    m = _X_LINE_RE.search(line.strip())
+    return (int(m.group(1)), int(m.group(2))) if m else None
+
+
+def parse_d_line(line):
+    """Parse `[pass] F<frame> D <pass> ...` into `(frame, pass_id, draw_features)` or `None`."""
+    m = _D_LINE_RE.search(line.strip())
+    if not m:
+        return None
+    g = m.groups()
+    return int(g[0]), int(g[1]), dict(
+        prim=int(g[2]), vc=int(g[3]), inst=int(g[4]),
+        blend=int(g[5], 16), wm=int(g[6], 16),
+        dt=int(g[7]), df=int(g[9]), st=int(g[10]),
+        sc=(int(g[11]), int(g[12]), int(g[13]), int(g[14])),
+        tgt=(int(g[15]), int(g[16])),
+        vp=(float(g[17]), float(g[18]), float(g[19]), float(g[20])),
+    )

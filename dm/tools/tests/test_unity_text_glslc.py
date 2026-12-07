@@ -79,6 +79,13 @@ def serialized_file(assets):
     return head + b'\0\0\0\0' + bytes(meta) + b''.join(blks)
 
 
+def unity_bundle(asset, *, info_at_end=False):
+    info = bytes(16) + struct.pack('>iIIHiqqI', 1, len(asset), len(asset), 0, 1, 0, len(asset), 0) + b'resources.assets\0'
+    head = b'UnityFS\0' + struct.pack('>I', 6) + b'5.x.x\0' + b'2021.2.17f1\0'
+    head += struct.pack('>qIII', len(head) + 20 + len(info) + len(asset), len(info), len(info), 0x80 if info_at_end else 0)
+    return head + (asset + info if info_at_end else info + asset)
+
+
 class TextAssets(unittest.TestCase):
     def test_name_and_bytes(self):
         d = serialized_file([('vfxsb', glslc_output()), ('notes', b'hello world')])
@@ -111,10 +118,7 @@ class UnityTextGlslc(unittest.TestCase):
         self.assertEqual(ss.unity_text_glslc(d, 'resources.assets'), [])
 
     def test_reads_unity_bundle_inside_cpk(self):
-        asset = serialized_file([('vfxsb', glslc_output())])
-        info = bytes(16) + struct.pack('>iIIHiqqI', 1, len(asset), len(asset), 0, 1, 0, len(asset), 0) + b'resources.assets\0'
-        head = b'UnityFS\0' + struct.pack('>I', 6) + b'5.x.x\0' + b'2021.2.17f1\0'
-        bundle = head + struct.pack('>qIII', len(head) + 20 + len(info) + len(asset), len(info), len(info), 0) + info + asset
+        bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]))
         with tempfile.TemporaryDirectory() as temp, patch.object(ss, 'COMMON', {}), patch.object(ss, 'TREES', {}):
             path = str(Path(temp) / 'data.cpk')
             Path(path).write_bytes(cpk_file({'shaders.bundle': bundle}, toc_at_end=False))
@@ -125,6 +129,22 @@ class UnityTextGlslc(unittest.TestCase):
         ])
         self.assertEqual(pairs, set())
         self.assertEqual(trees, {})
+
+    def test_scans_prefixed_bundle_with_end_padding(self):
+        bundle = unity_bundle(serialized_file([('vfxsb', glslc_output())]), info_at_end=True)
+        with tempfile.TemporaryDirectory() as temp, patch.object(ss, 'COMMON', {}), patch.object(ss, 'TREES', {}):
+            path = Path(temp) / 'a052'
+            path.write_bytes(b'X' * 153 + bundle + b'\0\0')
+            _, shaders, _, _ = ss.scan_file((str(path), path.name))
+        self.assertEqual([row[:2] for row in shaders.values()], [
+            ('/a052:resources.assets#vfxsb#GLSLC@0x0', 'vs'),
+        ])
+
+    def test_ignores_incidental_or_incomplete_bundle_headers(self):
+        bundle = unity_bundle(serialized_file([]))
+        for data in (b'X' * 256 + bundle, b'prefix' + bundle[:-1], b'prefix' + bundle + b'other data', b'prefix' + bundle + b'\x01'):
+            with self.subTest(bytes=len(data)):
+                self.assertIsNone(unityfs.bundle_payload(data))
 
 
 if __name__ == '__main__':

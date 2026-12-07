@@ -12,9 +12,9 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: "Runner label; xcode-27 matches the required Xcode 27.2 Metal compiler"
+        description: "Runner label: macos-26 is GitHub's standard Apple-silicon Mac (xcode-27 queued without starting on this account)"
         type: string
-        default: "xcode-27"
+        default: "macos-26"
       allow_other_metal:
         description: "Allow another Metal compiler than the locked Xcode 27.2 (shaders may render wrong)"
         type: boolean
@@ -46,6 +46,16 @@ jobs:
         with:
           repository: ${{ inputs.repo }}
           ref: ${{ inputs.ref }}
+
+      - name: Select Xcode 27.2
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "Xcode versions on this runner:"; ls -d /Applications/Xcode*.app || true
+          for x in /Applications/Xcode_27.2.app /Applications/Xcode_27.2.0.app /Applications/Xcode-27.2.app; do
+            if [[ -d "$x" ]]; then echo "DEVELOPER_DIR=$x/Contents/Developer" >> "$GITHUB_ENV"; echo "Using $x"; exit 0; fi
+          done
+          echo "::warning::Xcode 27.2 is not on this runner; keeping the default $(xcode-select -p). The build stops at the Metal check unless allow_other_metal is ticked."
 
       - name: Set up Python
         uses: actions/setup-python@v5

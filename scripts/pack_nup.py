@@ -191,6 +191,20 @@ class Nup:
         for k in self.packages:
             if k.root >= self.ndirs or any(d != NO_DIR and d >= self.ndirs for d in (k.exefs, k.romfs)) or k.meta_size and k.meta_off + k.meta_size > fsize:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
+            if k.romfs == NO_DIR and k.exefs != NO_DIR:
+                k.romfs = self._program_romfs(k)
+
+    def _program_romfs(self, k):
+        """Some packers index ExeFS but omit the RomFS index for program/<index>/romfs."""
+        matches = []
+        for name, isdir, root in self.children(k.root):
+            if name != b'program' or not isdir: continue
+            for _, is_program, program in self.children(root):
+                if not is_program: continue
+                dirs = {name: d for name, isdir, d in self.children(program) if isdir}
+                if dirs.get(b'exefs') == k.exefs:
+                    matches.append(dirs.get(b'romfs', NO_DIR))
+        return matches[0] if len(matches) == 1 else NO_DIR
 
     def _acyclic(self):
         """Refuses a folder that contains itself, at any depth: the bounds checks pass it, and every walk of the tree (tree_bytes, entries) would recurse or loop for ever"""

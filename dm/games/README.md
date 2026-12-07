@@ -509,6 +509,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](0400E95004038001/README.md) | `0400E95004038001` | 3.0.1 (Switch 2) | 21.4.4 (Ounce) | Monolith's engine | NVN2 | — |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](0100C9F009F7A000/README.md) | `0100C9F009F7A000` | 2.0.1 | 3.5.0 | Monolith's engine | NVN | [60 fps target](0100C9F009F7A000/README.md#frame-rate) |
 | [Xenoblade Chronicles 3](010074F013262000/README.md) | `010074F013262000` | 2.2.1 | 12.3.9 | Monolith's engine | NVN | [60 fps target](010074F013262000/README.md#frame-rate) |
+| [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](040074F013262001/README.md) | `040074F013262001` | 3.0.0 (Switch 2) | 21.4.4 (Ounce) | Monolith's engine | NVN2 | — |
 | [Xenoblade Chronicles X: Definitive Edition](0100453019AA8000/README.md) | `0100453019AA8000` | 1.0.1 | 19.3.2 | Monolith's engine | NVN | [60 fps target](0100453019AA8000/README.md#frame-rate) |
 | [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](0400453019AA8001/README.md) | `0400453019AA8001` | 2.0.0 (Switch 2) (Mac) | 20.5.14 (Ounce) | Monolith's engine | NVN2 | — |
 | [Yakuza Kiwami](0100C9801FEE6000/README.md) | `0100C9801FEE6000` | 1.01 (Mac opening verified) | 18.3.2 | Ryu Ga Gotoku Studio's engine, CRIWARE | NVN | <!-- frame-rate-note --> [60 fps gameplay](0100C9801FEE6000/README.md#frame-rate) |

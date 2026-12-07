@@ -124,6 +124,14 @@ The guest address space, heaps, pools, virtual address memory and the allocators
 - **Fix:** a request larger than the heap region returns 0xD001 (`hle_svc.c`, svc 0x1). The search then settles on 3.09 GB, the pool less the rewritten modules (the same LimitReached check as before).
 - **Found on:** [Donkey Kong Country: Tropical Freeze](../../dm/games/0100C1F0051B6000/README.md) (SDK 4.4.0).
 
+### The address region check starts without the game's add-ons
+
+- **Symptom:** the provisional address region check reaches `nnMain` and crashes with `sig=11 addr=0x10` at `main+0x1459884`. Its log says `aoc: reporting 0 add-on contents` even though extraction packed five.
+- **Cause:** the build script gave the address region probe the program's own RomFS but omitted its staged add-on directory. This program's main game archives live in its upgrade add-on. With the directory supplied, the same host and rewrite mounted the five add-ons, initialized the swapchain and completed the probe.
+- **Fix:** pass the build's staged DLC path to the probe as `DM_AOC_DIR`, using the same images and add-on indexes as the normal run.
+- **Check:** `test_nsp_incremental` checks that the address region probe gets the staged directory along with its address-space settings. On the Apple M6, the updated probe completed its 15 seconds in `nnMain` with all five add-ons mounted.
+- **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0.
+
 ### The heap check grows the block around the profile's alias region
 
 - **Symptom:** a provisional profile's heap check reports "the heap request did not fit; set mem_reserve", the build finishes, and the game still stops at its first run: `SetHeapSize OOM: req 0x18ce00000 > cap 0xb8000000`, then `CRASH sig=10` (SIGBUS) in `nninitStartup` on the heap it never got.

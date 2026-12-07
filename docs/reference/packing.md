@@ -53,6 +53,14 @@
 - **Not known from the file:** whether the update is the whole game. The flag does not promise it (the spec says such an update needs a matching base elsewhere), and an update holding only changed files would pack and then fail at boot, after a full shader build. The scripts print that the update is taken as the whole game. Measured: both NUPs at hand have an update RomFS that holds every path of its base (Age of Imprisonment: 2,065 base files, 2,153 in the update, none missing; Yoshi and the Mysterious Book: 147 and 147, none missing).
 - **Found on:** [Mario Kart World](../../dm/games/0400C3F00006E000/README.md). Reproduced with its base dump repackaged by the reference tool as a standalone-update fixture; this checks packaging, not the reported 1.8.0's contents or gameplay. Synthetic tests cover both entry points, both forms of no base, multiple versions, control data, DLC and incomplete updates.
 
+### A NUP leaves its indexed program's RomFS unindexed
+
+- **Symptom:** `no romfs/ in this package or the base game` during the survey or extraction, even though the NUP tree has `program/1/romfs/dummy.bin`.
+- **Cause:** the NUP producer indexed `program/1/exefs` in its package record and left `romfs_dir` at `0xFFFFFFFF`. The RomFS is present beside that ExeFS in the package tree. The producer is expected to supply the index for each payload directory. [NUP specification](https://github.com/a55uka/nup/blob/meow/SPEC.md#313-canonical-tree-shape)
+- **Fix:** when `romfs_dir` is absent, find the unique `program/<index>` whose `exefs` directory is the one indexed by the package record. Use that program's `romfs` if present. The regular base fallback and missing-RomFS error still apply if the search finds no match. DLC remains mounted by its add-on index.
+- **Check:** `test_nsp_nup` covers survey, disk sizing and image packing with two program directories and a separate add-on.
+- **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0, program 1.
+
 ### A completed build still needs its original package or NUP
 
 - **Symptom:** after a successful build, removing the original NSPs or NUP saves tens of gigabytes, but the next `build_ipa_from_nsp.py` run asks for `prod.keys` or reports no package. The build already holds the complete `extract/v*/ExeFS` and `RomFS.img` that the game runs from.

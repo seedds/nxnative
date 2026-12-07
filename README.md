@@ -38,6 +38,7 @@ These Switch 2 games have passed Mac gameplay testing. Build them from a [`.nup`
 - [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](dm/games/040012F028BC2000/README.md)
 - [Xenoblade Chronicles: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400FF500E34A001/README.md)
 - [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](dm/games/0400E95004038001/README.md)
+- [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](dm/games/040074F013262001/README.md)
 - [Xenoblade Chronicles X: Definitive Edition – Nintendo Switch 2 Edition](dm/games/0400453019AA8001/README.md)
 - [Yoshi and the Mysterious Book](dm/games/0400245021D2C000/README.md)
 

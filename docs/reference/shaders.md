@@ -1936,6 +1936,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** use the existing empty Metal fragment function for the depth-only pipeline. For restart-enabled lists, accept the mesh path when an ordered CPU read proves the indices contain no marker. Draws with markers or unproven indices keep the assembly path. Pulling handles stream base alignment without a copy and still prepares zero padding when required.
 - **Found on:** [DOOM Eternal](../../dm/games/0100B1A00D8CE000/README.md), the Hell on Earth depth prepass. `t_geometry_mesh` checks depth output, storage writes and samples-passed counts with no fragment shader, an unaligned stream base and restart enabled.
 
+### An NVN2 geometry reader has no feedback capture entry
+
+- **Symptom:** `geometry feedback reader …_bgv has no capture entry` during a draw with active transform feedback. The blade effect's feedback buffer receives no geometry from that draw.
+- **Cause:** the translator read feedback metadata only for NVN1. The NVN2 control fields at `+0xc4` and `+0xc8` bound the feedback table. In the single-buffer records from this game, the table gives a byte stride and a list of scalar varying addresses. `0x20` is location 0 component x, `0x21` is y, and `0x24` is location 1 component x.
+- **Fix:** decode the ordered scalar entries into the existing `main0_tf` writer. Validate the supported single-buffer layout, its stride, and the table bounds before emitting a capture entry. Empty tables use the ordinary graphics path.
+- **Check:** `test_transform_feedback.py` exercises reordered scalar components, an empty table, and a truncated table. All four shaders carrying this layout compiled on the Mac. With the rebuilt readers overlaid for the opening battle, `3bbe5e30a4eb784a` (the 172-byte blade effect reader) drew without the warning, and the host counted up to eight feedback captures per frame. The `t_geometry_feedback` GPU readback passed all 110 checks. A scan of 11 other local Switch 2 shader packages found no nonempty feedback tables in the vertex and geometry records.
+- **Found on:** [Xenoblade Chronicles 3 – Nintendo Switch 2 Edition](../../dm/games/040074F013262001/README.md), 3.0.0.
+
 ### A passthrough geometry shader that writes the layer
 
 - **Symptom:** a pale blue wash over every 3D scene with atmosphere; the HUD is clean, and the albedo and normal targets are right. A 3D table (`texraw`) has data in plane 0 only, and the pass that fills it has no `L … layered pass` line and draws with `gs=-`.

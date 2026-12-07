@@ -141,6 +141,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Dead Cells](0100646009FBE000/README.md) | `0100646009FBE000` | 1.25.0 | 13.3.5 | Heaps / HashLink (HL/C) | NVN | — |
 | [Demon Slayer -Kimetsu no Yaiba- The Hinokami Chronicles 2](0100AD80208A8000/README.md) | `0100AD80208A8000` | 2.01 | 20.5.17 | Unreal Engine 5, CRIWARE | NVN | [60 fps target](0100AD80208A8000/README.md#frame-rate) |
 | [Devil May Cry 3 Special Edition](01007B600D5BC000/README.md) | `01007B600D5BC000` | 1.0.1 | 8.2.0 | Capcom's DMC3 engine, FMOD | NVN | — |
+| [Devil May Cry 5](0400CA902660C000/README.md) | `0400CA902660C000` | 1.1.0 (Switch 2, Mac opening tested) | 21.4.3 (Ounce) | RE Engine, Havok, Wwise | NVN2 | — |
 | [Diablo II: Resurrected](0100726014352000/README.md) | `0100726014352000` | 1.0.34.0 | 11.4.3 | Blizzard's D2R engine, FMOD | NVN | <!-- frame-rate-note --> [60 fps mode](0100726014352000/README.md#what-it-needs) |
 | [Diablo III: Eternal Collection](01001B300B9BE000/README.md) | `01001B300B9BE000` | 2.7.7.92380 | 8.2.0 | Blizzard's engine, FMOD | NVN | — |
 | [Dicevaders](01000C0029156000/README.md) | `01000C0029156000` | 1.0.1 (Mac opening verified) | 21.4.0 | Unity 6000.3.10f1 IL2CPP, FMOD | NVN | [60 fps target](01000C0029156000/README.md#frame-rate) |

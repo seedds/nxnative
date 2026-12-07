@@ -20266,8 +20266,9 @@ static inline int border_keep_on(void) {
 }
 static int border_need(__unsafe_unretained NvShader *sh, int nvn_stage) {
     if (sh && sh->rf.border && border_keep_on()) return 1;
-    if (!sh || !sh->rf.border || !atomic_load_explicit(&g_border_any, memory_order_relaxed)) return 0;
-    int can_memo = (unsigned)nvn_stage < NVN_RESOURCE_STAGES && pc_tp() == g_pc_rep_tp;
+    // bind_sid reads S.tex / S.samp of the stage: a stage outside them (no caller passes one: vs->stage, 1, 5) binds no sampler here
+    if (!sh || !sh->rf.border || (unsigned)nvn_stage >= NVN_RESOURCE_STAGES || !atomic_load_explicit(&g_border_any, memory_order_relaxed)) return 0;
+    int can_memo = pc_tp() == g_pc_rep_tp;
     if (can_memo && !sh->bd_sampu) {
         int has = 0;
         for (int i = 0; i < sh->rf.nb; i++) if (sh->rf.b[i].bw && sh->rf.b[i].kind == NVN_RB_SAMPU) { has = 1; break; }
@@ -25573,6 +25574,7 @@ static void ad_dump(MTL4RenderPassDescriptor *d, int need, int relaxed) {
 }
 // Before each draw of a draw pass (the pass is open): the writer kinds of the draw's program, and, in a relaxed pass whose flush is not encoded yet, the fragment textures it reads
 static void ad_draw(NvProg *pr) {
+    if (!pr) return;   // draw_body reads pr->sh right after this (prog_border, pso_early_read_only): a draw has a program
     static NvProg *lp; static uint8_t lw, lbl;   // lw: writes a storage image 1, a storage buffer 2, global memory 4; lbl: its fragment shader reads textures the host cannot name here
     if (pr != lp) { lp = pr; lw = lbl = 0;
         for (int st = 0; st < 6; st++) { NvShader *sh = pr->sh[st]; if (!sh) continue;

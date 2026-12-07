@@ -8120,10 +8120,11 @@ static const uint8_t *srgb_twins(uint32_t f) {
 }
 // A shorter mip chain can describe the same leading levels of a block-linear 2D texture.
 // STORM 3 records uploads and then reinitializes the texture with fewer levels at the same pool offset before submitting.
+// STORM 4 does the same with uncompressed BGR565 colour maps, so any colour format qualifies; a depth format is left to the depth paths.
 static id<MTLTexture> tex_mip_prefix(const tex_t *t, const alias_key *key) {
     if (!t->mem || !t->pool || !(t->pool->flags & NVN_MEMORY_POOL_FLAGS_CPU_NO_ACCESS) ||
         (t->pool->flags & NVN_MEMORY_POOL_FLAGS_VIRTUAL) ||
-        t->d.target != NVN_TEXTURE_TARGET_2D || !fmt_compressed(t->d.format) ||
+        t->d.target != NVN_TEXTURE_TARGET_2D || fmt_depth(t->d.format) ||
         (t->d.flags & (NVN_TEXTURE_FLAGS_SPARSE | NVN_TEXTURE_FLAGS_LINEAR | NVN_TEXTURE_FLAGS_LINEAR_RENDER_TARGET))) return nil;
 
     NSUInteger levels = MAX(t->d.levels, 1u);

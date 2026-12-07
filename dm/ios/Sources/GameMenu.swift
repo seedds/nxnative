@@ -8,7 +8,7 @@ var gameMenuModel: LauncherModel?   // the settings screen's model (Launcher.swi
 
 // Front ends supply DM_GAME_MENU_TEXT in this order. Keep each position stable for older front ends.
 enum GameMenuText: Int, CaseIterable {
-    case moreSettings, controllerLayout, tap, fixedSetting, screenshot
+    case moreSettings, controllerLayout, tap, fixedSetting, screenshot, touchControls
 
     var english: String {
         switch self {
@@ -17,6 +17,7 @@ enum GameMenuText: Int, CaseIterable {
         case .tap: return "Tap"
         case .fixedSetting: return "Set in env.txt"
         case .screenshot: return "Take Screenshot"
+        case .touchControls: return "Touch controls"
         }
     }
 
@@ -43,11 +44,13 @@ private func gameMenuItems() -> [UIMenuElement] {
         UIAction(title: names[l], state: dm_pad_layout() == l ? .on : .off) { _ in dm_pad_layout_set(Int32(l)) }
     }
     let layout = UIMenu(title: GameMenuText.controllerLayout.text, options: .singleSelection, children: layouts)   // a choice's value shows in its submenu: a subtitle would make each row two lines
+    var controls: [UIMenuElement] = [layout]
+    if dm_pad_custom_offered() { controls.append(touchControlsMenu()) }
     var items: [UIMenuElement] = []
     var placed = false
     if let m = gameMenuModel {
         for section in m.sections {
-            var rows: [UIMenuElement] = section == "Controls" ? [layout] : []
+            var rows: [UIMenuElement] = section == "Controls" ? controls : []
             if section == "Controls" { placed = true }
             for s in m.rows(in: section) where dm_setting_live(s.env, nil) {
                 if s.kind == "choice" || s.kind == "toggle" {
@@ -59,7 +62,7 @@ private func gameMenuItems() -> [UIMenuElement] {
             if !rows.isEmpty { items.append(UIMenu(options: .displayInline, children: rows)) }
         }
     }
-    if !placed { items.insert(UIMenu(options: .displayInline, children: [layout]), at: 0) }
+    if !placed { items.insert(UIMenu(options: .displayInline, children: controls), at: 0) }
     if PrewarmUpload.available {
         let upload = UIAction(title: PrewarmUpload.label, state: PrewarmUpload.enabled ? .on : .off) { _ in
             PrewarmUpload.setEnabled(!PrewarmUpload.enabled)
@@ -71,6 +74,35 @@ private func gameMenuItems() -> [UIMenuElement] {
     let shot = UIAction(title: GameMenuText.screenshot.text, image: UIImage(systemName: "camera")) { _ in front_screenshot_take() }
     items.insert(UIMenu(options: .displayInline, children: [shot]), at: 0)
     return items
+}
+
+private func touchControlsMenu() -> UIMenu {
+    let curScale = dm_pad_scale()
+    let scales = [80, 100, 120].map { pct in
+        UIAction(title: "\(pct)%", state: curScale == pct ? .on : .off) { _ in dm_pad_scale_set(Int32(pct)) }
+    }
+    let size = UIMenu(title: "Size", options: .singleSelection, children: scales)
+    let curOpacity = dm_pad_opacity()
+    let opacities = [25, 50, 75, 100].map { pct in
+        UIAction(title: "\(pct)%", state: curOpacity == pct ? .on : .off) { _ in dm_pad_opacity_set(Int32(pct)) }
+    }
+    let opacity = UIMenu(title: "Opacity", options: .singleSelection, children: opacities)
+    let swapOn = dm_pad_swap_face()
+    let swap = UIAction(title: "Swap A/B and X/Y", state: swapOn ? .on : .off) { _ in dm_pad_swap_face_set(!swapOn) }
+    let toggles = [(Int32(0), "Left stick"), (Int32(1), "D-pad"), (Int32(2), "Right stick")].map { id, title in
+        let on = dm_pad_control_shown(id)
+        return UIAction(title: title, state: on ? .on : .off) { _ in dm_pad_control_set(id, !on) }
+    }
+    var groups: [UIMenuElement] = [
+        UIMenu(options: .displayInline, children: [size, opacity]),
+        UIMenu(options: .displayInline, children: [swap] + toggles)
+    ]
+    if dm_pad_custom_changed() {
+        groups.append(UIMenu(options: .displayInline, children: [
+            UIAction(title: "Reset", attributes: .destructive) { _ in dm_pad_custom_reset() }
+        ]))
+    }
+    return UIMenu(title: GameMenuText.touchControls.text, children: groups)
 }
 
 private func gameMenuRow(_ m: LauncherModel, _ s: Setting) -> UIMenuElement {

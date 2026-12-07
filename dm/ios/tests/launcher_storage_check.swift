@@ -122,6 +122,26 @@ private func gzipTest(_ text: String) -> Data {
         savedIgnored.reset(); savedIgnored.apply()
         expect(d.string(forKey: "DmMenuPosition") == "{0.25, 0.75}", "DM_SAVED_CHOICES=0 Reset then Play keeps DmMenuPosition")
         unsetenv("DM_SAVED_CHOICES"); d.removeObject(forKey: "DmMenuPosition")
+        // Touch-control customization keys follow the same Reset-to-tested-defaults and DM_SAVED_CHOICES=0 contract.
+        d.set(true, forKey: "DmPadSwapFace")
+        d.set([2, 1, 0, 0, 0, 2], forKey: "DmPadShow")
+        d.set(120, forKey: "DmPadScale")
+        d.set(50, forKey: "DmPadOpacity")
+        let padCustomModel = LauncherModel(file.settings, defaults: d)
+        expect(padCustomModel.changed, "saved touch-control customizations enable Reset to Tested Defaults")
+        padCustomModel.reset()
+        expect(!padCustomModel.changed && d.object(forKey: "DmPadScale") as? Int == 120, "Reset alone keeps touch-control customizations until Play")
+        padCustomModel.apply()
+        for key in ["DmPadSwapFace", "DmPadShow", "DmPadScale", "DmPadOpacity"] {
+            expect(d.object(forKey: key) == nil, "Play after Reset clears \(key)")
+        }
+        d.set(80, forKey: "DmPadScale")
+        setenv("DM_SAVED_CHOICES", "0", 1)
+        let padIgnored = LauncherModel(file.settings, defaults: d)
+        expect(!padIgnored.changed, "DM_SAVED_CHOICES=0 ignores saved touch-control customizations")
+        padIgnored.reset(); padIgnored.apply()
+        expect(d.object(forKey: "DmPadScale") as? Int == 80, "DM_SAVED_CHOICES=0 Reset then Play keeps DmPadScale")
+        unsetenv("DM_SAVED_CHOICES"); d.removeObject(forKey: "DmPadScale")
         // DM_LAUNCHER=0 skips the screen, applying saved choices and launcher.json defaults without writing UserDefaults; DM_SAVED_CHOICES=0 ignores saved choices and leaves them stored
         let fps = file.settings.first { $0.env == "DM_FPS_TARGET" }!
         let snap = file.settings.first { $0.env == "DM_PRESENT_SNAP" }!

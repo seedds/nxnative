@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # The rewrites dmsh_build.py makes in a translated shader's MSL before it compiles it, where Metal or the translator falls short of what the Switch code does: precise
-# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
+# arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
 # its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
@@ -89,6 +89,26 @@ def tg_fence(src):
     m = TG_FENCE_FN.search(src)
     if not m: return src
     return src[:m.end()] + '\n    ' + TG_FENCE + '\n' + src[block_end(src, m.end() - 1):]
+
+# LDSM's brackets. The translator puts a subgroup barrier before each matrix load's per-lane reads, so that the rows the other lanes stored have landed, and one after, so that
+# no lane's next store reaches the rows before every lane has read them (InstEmitAmpereTensor.ALdsm); spirv-cross writes both as simdgroup_barrier(mem_flags::mem_threadgroup).
+# On Apple's AGX1 GPUs (M1/M2 applegpu_g13s/g14s and A14-A16 g13p/g14p/g15p; verified with metal-tt 32023.922.4, macOS 27.2.1), Apple's GPU backend emits no hardware barrier
+# instruction for simdgroup_barrier(mem_flags::mem_threadgroup) (identical to mem_none) or for simdgroup/threadgroup atomic_thread_fence(mem_threadgroup), so a lane's next
+# store into the rows overtakes another lane's in-flight read. Tears of the Kingdom - Switch 2 Edition's movie network, second layer c6c355bcbd668eca (one SIMD group a
+# threadgroup, M2 Pro, macOS 27.2.1), run offline on a captured frame: its weight groups stage into the same bytes, and the first input rows' staging follows the last of them;
+# at the call sites of the multiplies 450 lane values of 215 threadgroups held, in place of the last group's weights, zero or the input data that staging had just stored there,
+# and 23 of those threadgroups wrote their channels 10 and 11 wrong for their whole life (12 of 12 runs wrong, 10 to 29 threadgroups each; the frame as the game ran it: 29,538
+# outputs; with the GPU busier every run had nearly every output 1-10 % off). Adding mem_flags::mem_device makes AGX1 emit the 2-byte memory fence `f5 96` at every barrier site
+# (without a threadgroup-wide `68 00` barrier or L2 flush; on M3+/A17+ g15s-g17s/g16p-g18p both forms emit zero barrier instructions): 0 of 154 runs wrong (with mem_device alone
+# 0 of 26; on the second bracket alone 0 of 61, on the first alone wrong in every run; threadgroup_barrier 0 of 9; a fence after it 8 to 10 of 25 wrong; dispatch time 4.70
+# against 4.68 ms). The flag order matches spirv-cross, tg_spill and dmsh_meshstage._device so spilled kernels do not duplicate mem_device. The scope stays the SIMD group's,
+# since a threadgroup_barrier is every thread's to reach and a warp may run an LDSM alone. These are the kernel text's: hmma_msl, which runs after this, writes its helper with
+# five simdgroup_barrier(mem_flags::mem_threadgroup) calls of its own (three post-read), left as they were since no run showed them failing
+LDSM_BARRIER = 'simdgroup_barrier(mem_flags::mem_threadgroup)'
+LDSM_BARRIER_DEVICE = 'simdgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup)'
+def ldsm_barriers(src):
+    """LDSM's brackets order device memory as well: on AGX1 (M1/M2, A14-A16) that emits the hardware memory fence `f5 96` so the barrier waits for in-flight reads (see the note above)"""
+    return src.replace(LDSM_BARRIER, LDSM_BARRIER_DEVICE) if LDSM_BARRIER in src else src
 
 # A float add to storage memory whose result nothing reads (RED.F32, InstEmitMemory EmitAtomicAddF32) reaches the MSL as a compare-and-swap loop on the word. Metal has
 # atomic_float on device memory (MSL 3.0, which the Mac's and the iPhone's deployment targets both compile at), but the translator cannot ask for it: its storage buffers are uint arrays,

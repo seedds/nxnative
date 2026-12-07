@@ -1,17 +1,16 @@
 // Virtual gamepad (Nintendo button positions), physical controllers and keyboards (GameController), handed to the host through dm_input_set and dm_pad_set_player (hle_hid.c, bit layout in dm_input.h).
-//   Two layouts, three in handheld mode, picked in the in-game menu (GameMenu.swift); the choice is kept in NSUserDefaults (each game is its own app, so per game); the first launch uses the game profile's pad_layout (DM_GAME_PAD_LAYOUT).
+//   One unified virtual gamepad layout (Pro Controller style), plus Tap mode in handheld mode, configured in the in-game menu (GameMenu.swift); choices are kept in NSUserDefaults (each game is its own app, so per game); the first launch starts in Tap when the game profile sets pad_layout touch (DM_GAME_PAD_LAYOUT == 2).
 //   The menu button starts at the top centre and can be dragged within the safe area (saved per game; dropping near top centre snaps back to default). DM_MENU_BUTTON selects its idle behaviour (startup-only):
 //     dim (default) dims to 25% after three idle seconds and brightens when touched; fade hides to 0% after three idle seconds until any touch reveals it (without opening the menu); off hides it completely.
 //   Tap (touch): no control but the menu button, every other touch goes to the game's local touch viewport; offered only while the game is in handheld mode, the only one in which it reads the touch screen (Balatro, played by touch).
-//   2D (simple): top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone);
-//     the A (right) B (bottom) X (top) Y (left) diamond in the bottom-right corner, sliding a finger between keys switches keys. Each bottom corner holds a single control, so it sits close in (reaching halfway into the side safe-area inset).
-//   3D (full, Pro Controller style): everything in 2D (left stick and diamond keep their place and size), plus a D-pad (inward of and below the left stick, 8-way), a right stick that is not drawn
-//     (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius) and L3 / R3 (small round keys in the top row, inward of ZL / ZR).
-//     Breath of the Wild crouches with L3 and uses the scope with R3; 3D World and Breath of the Wild turn the camera with the right stick.
+//   Virtual gamepad: top corners ZL above L (one column), ZR above R likewise, teardrops with the tip toward the screen corner; − and + side by side at the top centre; L3 / R3 (small round keys in the top row, inward of ZL / ZR);
+//     the left stick in the bottom-left corner (fixed ring, tilt measured from the ring centre, small dead zone), the D-pad inward of and below the left stick (8-way; when the left stick is hidden in Touch controls, the D-pad moves into the bottom-left thumb spot and expands to match the left stick's size),
+//     the A (right) B (bottom) X (top) Y (left) diamond in the bottom-right corner (sliding a finger between keys switches keys), and a right stick that is not drawn (a touch landing in the right third of the screen on no control holds it: centred where it lands, the centre dragged along once the finger passes the stick radius).
+//     Left stick, D-pad, Right stick and L3 / R3 are all on by default and individually toggleable in the in-game Touch controls menu.
 //   Touch-down ownership: the menu button where it is nearer than a locked key (a view of its own, DmMenuButton), locked keys next (shoulders, − / +, L3 / R3), then whichever of the diamond, the D-pad and the left stick has the smallest distance / grab radius (the left stick's grab circle borders the D-pad),
-//     then in 3D the right stick for a touch in the right third.
+//     then the right stick for a touch in the right third.
 //   Everything hugs the edges and corners to leave the picture room; controls sit over the picture, one CAShapeLayer each: a press only swaps the fill, a stick only moves its knob, nothing redraws the whole screen.
-//   Touches no control takes (in 3D, those outside the right third) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
+//   Touches no control takes (outside the right third while the right stick is on) go to the game's touch screen when DmLayout assigns a local game viewport (pushGame; Super Mario Galaxy's pointer in handheld mode).
 //   The virtual gamepad (all but the menu button) hides while a physical controller or keyboard is connected and comes back when neither remains; unclaimed touches go to the game only when a local game viewport exists. Physical controllers keep every button (D-pad and right stick included) and map by position: bottom = B, right = A, left = Y, top = X (same positions as on a Switch controller); a Nintendo pad maps by its labels (pad_apple.h).
 //   Physical keyboards (GCKeyboard) use the Mac key map (front_mac.m): WASD left stick, arrow keys D-pad (with Shift held: right stick), J=A K=B U=X I=Y, F/G stick presses, Q/E/Z/C = L/R/ZL/ZR, Return=+ Tab=−, [ / ] = SL/SR on a single Joy-Con, Space=shake.
 //   Each physical controller is a player of its own (local co-op), as on the Mac: the first one connected is player 1, together with the touch gamepad and physical keyboard, the next player 2, and so on up to 8; see "Physical controllers" below.
@@ -200,9 +199,9 @@ static const CGFloat
     K_STICK_GRAB = 1.4,                             // how near the ring centre a touch-down grabs a stick (times the ring radius)
     K_FULL = 0.8,                                   // full tilt at this fraction of the ring radius (the knob still travels to the ring edge)
     K_DEAD = 0.1,                                   // stick dead zone (times the ring radius)
-    // controls only the 3D layout has
+    // D-pad, right stick, and stick clicks
     K_LOW_X = 231, K_LOW_Y = 64,                    // D-pad centre from the outer edge and the bottom (inward of and below the left stick, as on a Pro Controller)
-    K_DPAD_R = 48, K_ARM_W = 17, K_ARM_IN = 11,     // D-pad: arm outer edge from the centre, half-width, tip from the centre
+    K_DPAD_R = 48, K_ARM_W = 17, K_ARM_IN = 11,     // D-pad: arm outer edge from the centre, half-width, tip from the centre (scaled to K_STICK_R when left stick is hidden)
     K_DPAD_GRAB = 1.3,                              // D-pad grab radius (times the outer edge)
     K_RSTICK_R = 60,                                // right stick (not drawn): radius around its centre, the touch-down point
     K_RSWIPE = 1.0 / 3,                             // right stick area: this fraction of the screen width from the right edge (not in u)
@@ -210,14 +209,14 @@ static const CGFloat
 static const NSTimeInterval K_MENU_SHOWN = 3;       // seconds at full opacity before dimming / auto-hiding
 static const CGFloat K_MENU_IDLE_ALPHA = 0.25;      // idle opacity in Dimmed mode
 typedef NS_ENUM(NSInteger, DmMenuMode) { DmMenuModeDim = 0, DmMenuModeFade = 1, DmMenuModeOff = 2 };
-static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down (L3 / R3 only in the 3D layout)
-static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
+static const int k_btns[] = {B_ZL, B_L, B_ZR, B_R, B_MINUS, B_PLUS, B_LS, B_RS};   // keys locked at touch-down
+static NSString *const k_layout_key = @"DmPadLayout";   // NSUserDefaults: 2 = Tap, any other value = touch gamepad (keeps earlier 0/1 saves compatible)
 static NSString *const k_menu_position_key = @"DmMenuPosition";
 static NSString *const k_swap_face_key = @"DmPadSwapFace";   // NSUserDefaults: YES swaps A/B and X/Y on the touch diamond
-static NSString *const k_show_key = @"DmPadShow";            // NSUserDefaults: 6 ints [2D: ls, dpad, rs; 3D: ls, dpad, rs], 0 = layout default, 1 = on, 2 = off
+static NSString *const k_show_key = @"DmPadShow";            // NSUserDefaults: 4 ints [ls, dpad, rs, l3r3], 1 = shown (default), 0 = hidden
 static NSString *const k_scale_key = @"DmPadScale";          // NSUserDefaults: 80, 100 (absent), or 120 (percent)
 static NSString *const k_opacity_key = @"DmPadOpacity";      // NSUserDefaults: 25, 50, 75, or 100 (absent) (percent)
-enum { P_LSTICK = 0, P_DPAD, P_RSTICK, P_N };                // toggleable touch controls per layout (2D, 3D)
+enum { P_LSTICK = 0, P_DPAD, P_RSTICK, P_L3R3, P_N };        // toggleable touch controls (all on by default)
 int dm_opmode(void);   // hle_oe.c: 0 = handheld
 
 @interface DmGamepad : UIView
@@ -262,7 +261,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     UIImpactFeedbackGenerator *_touchFeedback;       // one short feedback per touch-control press edge
     unsigned _hapticSticks;
     BOOL _stickShown;                              // the left stick was held at the last refresh
-    BOOL _full, _tap;                              // the 3D layout / the Tap layout is current
+    BOOL _tap;                                     // Tap mode (no controls, every touch to the game)
     CALayer *_controls;                            // holds every control layer: hidden while a physical controller or keyboard is connected (the view itself stays, for game touches)
     BOOL _padOff;                                  // a physical controller or keyboard is connected: every touch goes to the game
     BOOL _padConnected;                            // a physical controller is connected (GameController or Switch 2 Bluetooth)
@@ -272,7 +271,7 @@ static int cp_handle_key(GCKeyCode code, BOOL pressed);   // Controller applet p
     UITouch *_game[16];                            // touches on the game's touch screen by finger slot
     BOOL _ignoreSaved;                             // DM_SAVED_CHOICES=0: start from defaults and leave saved touch preferences alone
     BOOL _swapFace;                                // A/B and X/Y swapped on the touch diamond
-    signed char _vis[2][P_N];                      // per layout (0 = 2D, 1 = 3D): 0 = built-in default, 1 = on, 2 = off
+    BOOL _hidden[P_N];                             // hidden touch controls (all shown by default)
     int _padScale, _padOpacity;                    // controls size (80/100/120 %) and opacity (25/50/75/100 %)
     UIColor *_cIdle, *_cOn, *_cLine, *_cRingFill, *_cText, *_cTextOn;   // opacity-scaled leaf layer colors (keeps _controls.opacity == 1)
 }
@@ -289,7 +288,6 @@ static CATextLayer *label(CALayer *parent, NSString *s) {
     t.string = s; t.alignmentMode = kCAAlignmentCenter; t.foregroundColor = k_text.CGColor;
     [parent addSublayer:t]; return t;
 }
-static BOOL fullOnlyBtn(int b) { return b == B_LS || b == B_RS; }   // locked keys shown only in the 3D layout
 static BOOL isExactInt(id value, int *out) {
     if (![value isKindOfClass:NSNumber.class] || CFGetTypeID((__bridge CFTypeRef)value) == CFBooleanGetTypeID()) return NO;
     double d = [value doubleValue];
@@ -367,8 +365,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
         [self showMenu];
         NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:k_layout_key];
         int l = saved ? (int)saved.integerValue : DM_GAME_PAD_LAYOUT;
-        if (l == 2 && dm_opmode() != 0) l = 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
-        _full = l == 1; _tap = l == 2;
+        _tap = l == 2 && dm_opmode() == 0;   // Tap only in handheld mode (env.txt's DM_OPMODE may have changed it)
         [self applyOpacity];
         [self applyLayout];
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
@@ -396,22 +393,18 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     }
     [NSNotificationCenter.defaultCenter removeObserver:self];
 }
-- (BOOL)builtInControl:(int)c { return c == P_LSTICK ? YES : _full; }
-- (BOOL)controlShown:(int)c {
-    if (c < 0 || c >= P_N) return NO;
-    int v = _vis[_full ? 1 : 0][c];
-    return v ? v == 1 : [self builtInControl:c];
-}
-- (BOOL)leftStickOn { return [self controlShown:P_LSTICK]; }
-- (BOOL)dpadOn { return [self controlShown:P_DPAD]; }
-- (BOOL)rightStickOn { return [self controlShown:P_RSTICK]; }
+- (BOOL)controlShown:(int)c { return c >= 0 && c < P_N && !_hidden[c]; }
+- (BOOL)leftStickOn { return !_hidden[P_LSTICK]; }
+- (BOOL)dpadOn { return !_hidden[P_DPAD]; }
+- (BOOL)rightStickOn { return !_hidden[P_RSTICK]; }
+- (BOOL)stickClicksOn { return !_hidden[P_L3R3]; }
 - (BOOL)customOffered { return !_padOff && !_tap; }
 - (BOOL)swapFace { return _swapFace; }
 - (int)padScale { return _padScale; }
 - (int)padOpacity { return _padOpacity; }
 - (BOOL)customChanged {
     if (_swapFace || _padScale != 100 || _padOpacity != 100) return YES;
-    for (int l = 0; l < 2; l++) for (int c = 0; c < P_N; c++) if (_vis[l][c]) return YES;
+    for (int c = 0; c < P_N; c++) if (_hidden[c]) return YES;
     return NO;
 }
 - (void)loadCustomPrefs {
@@ -426,23 +419,23 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     int opi = 0;
     if (isExactInt(op, &opi) && validOpacity(opi)) _padOpacity = opi;
     NSArray *show = [d arrayForKey:k_show_key];
-    if (show.count == 2 * P_N) {
-        signed char v[2][P_N] = {{0}};
+    if (show.count == P_N) {
+        BOOL h[P_N] = {NO};
         BOOL ok = YES;
-        for (int i = 0; i < 2 * P_N; i++) {
+        for (int i = 0; i < P_N; i++) {
             int n = 0;
-            if (!isExactInt(show[i], &n) || n < 0 || n > 2) { ok = NO; break; }
-            v[i / P_N][i % P_N] = (signed char)n;
+            if (!isExactInt(show[i], &n) || (n != 0 && n != 1)) { ok = NO; break; }
+            h[i] = n == 0;
         }
-        if (ok) memcpy(_vis, v, sizeof _vis);
+        if (ok) memcpy(_hidden, h, sizeof _hidden);
     }
 }
 - (void)saveShowPrefs {
     if (_ignoreSaved) return;
     NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
-    NSMutableArray *a = [NSMutableArray arrayWithCapacity:2 * P_N];
+    NSMutableArray *a = [NSMutableArray arrayWithCapacity:P_N];
     BOOL any = NO;
-    for (int l = 0; l < 2; l++) for (int c = 0; c < P_N; c++) { [a addObject:@(_vis[l][c])]; if (_vis[l][c]) any = YES; }
+    for (int c = 0; c < P_N; c++) { [a addObject:@(_hidden[c] ? 0 : 1)]; if (_hidden[c]) any = YES; }
     if (any) [d setObject:a forKey:k_show_key]; else [d removeObjectForKey:k_show_key];
 }
 - (void)applyOpacity {   // scale each leaf layer's colors directly so _controls.opacity stays 1 (no full-screen off-screen compositing pass)
@@ -474,11 +467,10 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 }
 - (void)setControl:(int)c shown:(BOOL)on {
     if (c < 0 || c >= P_N) return;
-    signed char want = on == [self builtInControl:c] ? 0 : on ? 1 : 2;
-    int li = _full ? 1 : 0;
-    if (_vis[li][c] == want) return;
+    BOOL hide = !on;
+    if (_hidden[c] == hide) return;
     [self reset];
-    _vis[li][c] = want;
+    _hidden[c] = hide;
     [self saveShowPrefs];
     [self applyLayout]; [self setNeedsLayout];
 }
@@ -504,7 +496,7 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
 - (void)resetCustomPrefs {
     [self reset];
     _swapFace = NO;
-    memset(_vis, 0, sizeof _vis);
+    memset(_hidden, 0, sizeof _hidden);
     _padScale = 100; _padOpacity = 100;
     if (!_ignoreSaved) {
         NSUserDefaults *d = NSUserDefaults.standardUserDefaults;
@@ -512,23 +504,23 @@ static BOOL parseMenuPosition(NSString *value, CGPoint *out) {
     }
     [self applyOpacity]; [self applyLayout]; [self setNeedsLayout];
 }
-- (void)applyLayout {   // show / hide the controls for the current layout
+- (void)applyLayout {   // show / hide controls for Tap mode and per-control toggles
     [CATransaction begin]; [CATransaction setDisableActions:YES];
-    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (b >= B_LEFT ? !self.dpadOn : (fullOnlyBtn(b) && !_full));
+    for (int b = 0; b < B_N; b++) _key[b].hidden = _tap || (b >= B_LEFT ? !self.dpadOn : (isClick(b) && !self.stickClicksOn));
     _ring.hidden = _knob.hidden = _tap || !self.leftStickOn;
     [CATransaction commit];
 }
-- (int)padLayout { return _tap ? 2 : _full ? 1 : 0; }
-- (void)setPadLayout:(int)l {   // the in-game menu's pick: release every touch first (no key stays held), save, lay out again
-    if (l == 2 && dm_opmode() != 0) l = 0;
+- (BOOL)tapMode { return _tap; }
+- (void)setTapMode:(BOOL)on {   // the in-game menu's pick: release every touch first (no key stays held), save, lay out again
+    BOOL want = on && dm_opmode() == 0;
     [self reset];
-    _full = l == 1; _tap = l == 2;
-    [NSUserDefaults.standardUserDefaults setObject:@(l) forKey:k_layout_key];
+    _tap = want;
+    [NSUserDefaults.standardUserDefaults setObject:@(want ? 2 : 1) forKey:k_layout_key];
     [self applyLayout]; [self setNeedsLayout];
 }
-- (void)opmodeChanged {   // docked: the Tap layout goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
+- (void)opmodeChanged {   // docked: Tap goes (the game reads no touch screen then), unsaved, so handheld mode at the next start brings it back
     if (!_tap || dm_opmode() == 0) return;
-    [self reset]; _tap = NO; _full = NO; [self applyLayout]; [self setNeedsLayout];
+    [self reset]; _tap = NO; [self applyLayout]; [self setNeedsLayout];
 }
 - (void)willMoveToSuperview:(UIView *)newSuperview {
     [super willMoveToSuperview:newSuperview];
@@ -606,7 +598,7 @@ static CGPoint side(CGRect s, int right, CGFloat dx, CGFloat y) { return CGPoint
     CGRect s = self.corner; CGFloat u = self.u;
     return side(s, 0, K_LOW_X * u, CGRectGetMaxY(s) - K_LOW_Y * u);
 }
-- (CGFloat)dpadR { return K_DPAD_R * self.u; }
+- (CGFloat)dpadR { return (self.leftStickOn ? K_DPAD_R : K_STICK_R) * self.u; }
 static BOOL isDrop(int b) { return b == B_ZL || b == B_L || b == B_ZR || b == B_R; }
 static BOOL isClick(int b) { return b == B_LS || b == B_RS; }
 - (CGPoint)dropCenter:(int)b { CGRect s = self.safe; CGFloat u = self.u; BOOL z = b == B_ZL || b == B_ZR;
@@ -642,7 +634,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
     for (int b = B_A; b <= B_Y; b++) if (dist(p, [self facePos:b]) <= self.faceR + hr) return NO;
     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) {
         int b = k_btns[i];
-        if (fullOnlyBtn(b) && !_full) continue;
+        if (isClick(b) && !self.stickClicksOn) continue;
         if (isDrop(b)) { if (dist(p, [self dropCenter:b]) <= [self dropR:b] + hr) return NO; }
         else if (isClick(b)) { if (dist(p, [self clickCenter:b]) <= K_CLICK_R * u + hr) return NO; }
         else { if (rectDist(p, [self pillRect:b]) <= mr + 4 * u) return NO; }
@@ -701,7 +693,7 @@ static CGFloat rectDist(CGPoint p, CGRect r) {
 - (int)btnAt:(CGPoint)p {   // Locked at touch-down; nearest normalized target wins overlapping separated-layout hits.
     int best = -1; CGFloat distance = 1;
     for (int i = 0; i < (int)(sizeof k_btns / sizeof *k_btns); i++) { int b = k_btns[i];
-        if (fullOnlyBtn(b) && !_full) continue;
+        if (isClick(b) && !self.stickClicksOn) continue;
         CGFloat d = [self buttonDistance:b point:p];
         if (d <= 1 && (best < 0 || d < distance)) {
             best = b; distance = d;
@@ -910,7 +902,8 @@ static void placeLabel(CATextLayer *t, CGPoint c, CGFloat fs) {
         }
     }
     static const struct { int b; CGFloat angle; } arms[] = {{B_UP, 0}, {B_RIGHT, M_PI_2}, {B_DOWN, M_PI}, {B_LEFT, -M_PI_2}};   // the same arm in 90° steps
-    for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * u, K_ARM_IN * u, arms[i].angle, 6 * u));
+    CGFloat dScale = self.dpadR / K_DPAD_R;   // matches u beside the left stick; scales arms proportionally when expanded to K_STICK_R
+    for (int i = 0; i < 4; i++) setPath(_key[arms[i].b], armPath(self.dpadCenter, self.dpadR, K_ARM_W * dScale, K_ARM_IN * dScale, arms[i].angle, 6 * dScale));
     CGFloat mr = K_MENU_R * u; CGPoint mc = self.menuCenter;
     if (_menuDragging) {
         CGRect area = self.menuTravelArea;
@@ -1400,9 +1393,9 @@ UIView *dm_gamepad_view(CGRect frame) { DmGamepad *v = [[DmGamepad alloc] initWi
 void dm_gamepad_arrange(UIView *view, DmLayout layout) { [(DmGamepad *)view arrange:layout]; }
 void dm_gamepad_opmode_changed(void) { [g_view opmodeChanged]; }
 void dm_gamepad_touch_feedback(bool on) { [g_view setTouchFeedback:on]; }
-int dm_pad_layout(void) { return g_view ? [g_view padLayout] : 0; }
-bool dm_pad_layout_offered(int layout) { return layout == 0 || layout == 1 || (layout == 2 && dm_opmode() == 0); }
-void dm_pad_layout_set(int layout) { [g_view setPadLayout:layout]; }
+bool dm_pad_tap(void) { return g_view && [g_view tapMode]; }
+bool dm_pad_tap_offered(void) { return dm_opmode() == 0; }
+void dm_pad_tap_set(bool on) { [g_view setTapMode:on]; }
 bool dm_pad_custom_offered(void) { return g_view && [g_view customOffered]; }
 bool dm_pad_swap_face(void) { return g_view && [g_view swapFace]; }
 void dm_pad_swap_face_set(bool on) { [g_view setSwapFace:on]; }

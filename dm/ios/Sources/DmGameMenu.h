@@ -8,13 +8,13 @@ extern "C" {
 #endif
 void *dm_game_menu(void);   // GameMenu.swift: a retained UIMenu, rebuilt each time it opens
 void front_screenshot_take(void);   // front_ios.m: clean async screenshot of the next presented frame → Photos (fallback: DM_ALBUM_DIR / Documents/album)
-int dm_pad_layout(void);   // DmGamepad.m: 0 = 2D, 1 = 3D, 2 = Tap (DM_GAME_PAD_LAYOUT's numbers)
-bool dm_pad_layout_offered(int layout);   // Tap only in handheld mode
-void dm_pad_layout_set(int layout);   // releases every touch first, and is saved for the next start
-bool dm_pad_custom_offered(void);   // touch controls are active (2D or 3D, no controller or keyboard connected)
+bool dm_pad_tap(void);   // DmGamepad.m: Tap mode (no controls, every touch to the game)
+bool dm_pad_tap_offered(void);   // Tap only in handheld mode
+void dm_pad_tap_set(bool on);   // releases every touch first, and is saved for the next start
+bool dm_pad_custom_offered(void);   // touch controls are active (not in Tap, no controller or keyboard connected)
 bool dm_pad_swap_face(void);   // A/B and X/Y swapped on the touch diamond
 void dm_pad_swap_face_set(bool on);
-bool dm_pad_control_shown(int control);   // 0 = left stick, 1 = D-pad, 2 = right stick (current layout)
+bool dm_pad_control_shown(int control);   // 0 = left stick, 1 = D-pad, 2 = right stick, 3 = L3 / R3
 void dm_pad_control_set(int control, bool on);
 int dm_pad_scale(void);   // 80, 100 or 120 (percent)
 void dm_pad_scale_set(int pct);

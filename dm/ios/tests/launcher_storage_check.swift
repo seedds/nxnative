@@ -124,7 +124,7 @@ private func gzipTest(_ text: String) -> Data {
         unsetenv("DM_SAVED_CHOICES"); d.removeObject(forKey: "DmMenuPosition")
         // Touch-control customization keys follow the same Reset-to-tested-defaults and DM_SAVED_CHOICES=0 contract.
         d.set(true, forKey: "DmPadSwapFace")
-        d.set([2, 1, 0, 0, 0, 2], forKey: "DmPadShow")
+        d.set([0, 1, 1, 1], forKey: "DmPadShow")
         d.set(120, forKey: "DmPadScale")
         d.set(50, forKey: "DmPadOpacity")
         let padCustomModel = LauncherModel(file.settings, defaults: d)

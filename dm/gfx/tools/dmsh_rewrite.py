@@ -210,6 +210,22 @@ def mul_extended(msl):
                      for t, w in (('uint', 'ulong'), ('int', 'long')))
     return msl[:found[0].end()] + scalar + msl[found[0].end():]
 
+# spirv-cross writes Decoration.NoContraction on OpFAdd / OpFSub / OpFMul as [[clang::optnone]] template helpers returning fma(T(1), l, r) / fma(T(-1), r, l) / fma(l, r, T(0)).
+# optnone forces a non-inlined call with register spills and branches at every site. Replacing [[clang::optnone]] with always_inline + #pragma clang fp contract(off) while keeping
+# the explicit fma(...) body emits @air.fma intrinsics that Metal's AGX backend cannot contract with adjacent plain * / + / - ops (verified bit-exact on M2 under both relaxed and
+# fast math modes), while eliminating the call/spill overhead.
+_NO_CONTRACTION_RE = re.compile(
+    r'(template<typename T>\n)'
+    r'\[\[clang::optnone\]\] (T spvF(?:Add|Sub|Mul)\(T l, T r\)\n'
+    r'\{\n)'
+    r'(    return fma\([^\n;]+\);\n'
+    r'\}\n)'
+)
+def no_contraction(msl):
+    if '[[clang::optnone]]' not in msl: return msl
+    return _NO_CONTRACTION_RE.sub(
+        r'\1static inline __attribute__((always_inline)) \2#pragma clang fp contract(off)\n\3', msl)
+
 # A read of a game uniform slot at a computed offset, as the translator bounds it (TranslationFlags.MetalUniformBounds, GitHub issue #1860): the value when the slot's bound size
 # (the size table, bank DMSH_CBSIZE_BANK) holds its index, else 0, and out of bounds the read's index is row 0, so it stays inside the binding
 # (bool _5 = word < size; _5 ? c[_5 ? _3 : 0][_4] : 0.0). Reads at fixed offsets are not bounded in the shader: the host gives a binding shorter than they reach zeros up to there

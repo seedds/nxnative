@@ -390,11 +390,93 @@ static void check_pktinfo_send(void) {
     close(tx);
 }
 
+static int write_control(const char *path, uint64_t lcid0, uint64_t lcid1) {
+    static uint8_t nacp[0x4000];
+    memset(nacp, 0, sizeof nacp);
+    memcpy(nacp + 0x30b0, &lcid0, sizeof lcid0);   // nn::ns::ApplicationControlProperty LocalCommunicationId[0]
+    memcpy(nacp + 0x30b8, &lcid1, sizeof lcid1);
+    FILE *f = fopen(path, "wb");
+    if (!f) return 0;
+    int ok = fwrite(nacp, 1, sizeof nacp, f) == sizeof nacp;
+    return fclose(f) == 0 && ok;
+}
+
+// AutoLocalCommunicationId (-1) is the first LocalCommunicationId of the application's control data, not its program ID:
+// two titles that play together (Pokemon Scarlet and Violet, #3807) list the same id first, so one finds the other's network.
+static void check_auto_lcid_from_control(void) {
+    const uint64_t shared = DM_GAME_PROGRAM_ID == 0x0100a3d008c5c000ull ? 0x01008f6008c5e000ull : 0x0100a3d008c5c000ull;
+    char dir[] = "/tmp/t_ldn_nacp.XXXXXX", path[64];
+    CHECK(mkdtemp(dir) != NULL, "make a folder for test control data");
+    snprintf(path, sizeof path, "%s/control.nacp", dir);
+    CHECK(write_control(path, shared, 0x0100000000001234ull), "write control data with LocalCommunicationId[0]");
+    setenv("DM_CONTROL_NACP", path, 1);
+
+    ldn_ctx ap, sta, other;
+    init_loopback_ctx(&ap, 0, 0x7f000001u);
+    CHECK(ldn_init(&ap) == RES_OK && ldn_resolve_lcid(&ap, UINT64_MAX) == shared,
+          "AutoLocalCommunicationId resolves to the control data's LocalCommunicationId[0]");
+    CHECK(ldn_resolve_lcid(&ap, 0x0100000000001234ull) == 0x0100000000001234ull, "an explicit LocalCommunicationId is kept");
+    ldn_netcfg cfg = {0};
+    cfg.intent.lcid = UINT64_MAX;
+    cfg.intent.scene_id = 1;
+    cfg.node_count_max = 4;
+    ldn_seccfg sec = {.security_mode = 1};
+    ldn_usercfg host_user = {.user_name = "Violet"};
+    ldn_netcfg got_cfg = {0};
+    CHECK(ldn_open_ap(&ap) == RES_OK && ldn_create_network(&ap, &cfg, &sec, NULL, &host_user) == RES_OK &&
+          ldn_get_netcfg(&ap, &got_cfg) == RES_OK && got_cfg.intent.lcid == shared,
+          "CreateNetwork with AutoLocalCommunicationId advertises the control data's id");
+
+    ldn_filter auto_lcid = {0};
+    auto_lcid.id.intent.lcid = UINT64_MAX;
+    auto_lcid.flag = LDN_FILTER_LCID;
+    ldn_netinfo scanned[4];
+    int nscan = -1;
+    init_loopback_ctx(&sta, ap.bound_port, 0x7f000002u);
+    sta.test_no_broadcast = 1;
+    CHECK(ldn_init(&sta) == RES_OK && ldn_open_sta(&sta) == RES_OK &&
+          ldn_scan(&sta, scanned, &nscan, 4, &auto_lcid, 0) == RES_OK && nscan == 1 && scanned[0].id.intent.lcid == shared,
+          "a station whose control data lists the same id first finds the network with an AutoLocalCommunicationId filter");
+
+    // Without control data the program ID stands in, and it is not the shared id: the room is seen, then filtered out.
+    setenv("DM_CONTROL_NACP", "/nonexistent/t_ldn/control.nacp", 1);
+    init_loopback_ctx(&other, ap.bound_port, 0x7f000003u);
+    other.test_no_broadcast = 1;
+    CHECK(ldn_init(&other) == RES_OK && ldn_resolve_lcid(&other, UINT64_MAX) == DM_GAME_PROGRAM_ID && ldn_open_sta(&other) == RES_OK,
+          "without control data AutoLocalCommunicationId is the program ID");
+    nscan = -1;
+    CHECK(ldn_scan(&other, scanned, &nscan, 4, NULL, 0) == RES_OK && nscan == 1, "an unfiltered scan sees the shared id's room");
+    nscan = -1;
+    CHECK(ldn_scan(&other, scanned, &nscan, 4, &auto_lcid, 0) == RES_OK && nscan == 0,
+          "an AutoLocalCommunicationId filter resolved to the program ID filters the shared id's room out");
+    ldn_close_sta(&other);
+    destroy_ctx(&other);
+
+    // A zero first entry falls back to the program ID too.
+    CHECK(write_control(path, 0, shared), "rewrite control data with a zero LocalCommunicationId[0]");
+    setenv("DM_CONTROL_NACP", path, 1);
+    init_loopback_ctx(&other, 0, 0x7f000004u);
+    CHECK(ldn_init(&other) == RES_OK && ldn_resolve_lcid(&other, UINT64_MAX) == DM_GAME_PROGRAM_ID,
+          "a zero LocalCommunicationId[0] falls back to the program ID");
+    destroy_ctx(&other);
+
+    ldn_close_sta(&sta);
+    destroy_ctx(&sta);
+    ldn_destroy_network(&ap);
+    ldn_close_ap(&ap);
+    destroy_ctx(&ap);
+    unsetenv("DM_CONTROL_NACP");
+    unlink(path);
+    rmdir(dir);
+    CHECK(atomic_load(&g_wait_depth) == 0, "no native wait left guest core released after the control data checks");
+}
+
 int main(void) {
     check_offline_hooks();
     check_wire_codec();
     check_pktinfo_send();
     check_loopback_room();
+    check_auto_lcid_from_control();
     printf("t_ldn: %d checks, %d failed\n", checks, fails);
     return fails != 0;
 }

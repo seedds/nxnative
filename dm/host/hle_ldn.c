@@ -150,6 +150,8 @@ typedef struct {
     uint32_t test_local_ip_n, test_mask_n, test_scan_ip_n;
     uint64_t test_default_lcid;
     int test_scan_ms;
+    // The application's LocalCommunicationId[0] from its control data, read at Initialize (0: none)
+    uint64_t app_lcid;
     // Bounded runtime diagnostic budgets (reset on Initialize)
     _Atomic int log_scan, log_ap_scan, log_adv;
 } ldn_ctx;
@@ -239,9 +241,21 @@ static int ldn_peer_allowed(const ldn_ctx *ctx, uint32_t ip_n) {
     return dm_net_lan_peer_interface(ip_n) != 0;
 }
 
+// AutoLocalCommunicationId (-1) in a NetworkConfig or ScanFilter stands for the application's own default: the first
+// LocalCommunicationId of its control data (nn::ns::ApplicationControlProperty, u64 LocalCommunicationId[8] at 0x30B0),
+// not its program ID: titles that play together are reported to list the same id first (Pokemon Scarlet and Violet, #3807),
+// while their program IDs differ. Without control data, or with a zero entry, the program ID.
+#define NACP_LOCAL_COMMUNICATION_ID 0x30b0
+static uint64_t ldn_control_lcid(void) {
+    uint64_t lcid = 0;
+    if (dm_control_read(NACP_LOCAL_COMMUNICATION_ID, &lcid, sizeof lcid, NULL, 0) != 0) return 0;
+    return lcid == UINT64_MAX ? 0 : lcid;
+}
+
 static uint64_t ldn_resolve_lcid(const ldn_ctx *ctx, uint64_t lcid) {
     if (lcid != UINT64_MAX) return lcid;
     if (ctx->test_default_lcid) return ctx->test_default_lcid;
+    if (ctx->app_lcid) return ctx->app_lcid;
     return DM_GAME_PROGRAM_ID;
 }
 
@@ -822,9 +836,11 @@ static void ldn_stop_sta_locked(ldn_ctx *ctx) {
 static Result ldn_init(ldn_ctx *ctx) {
     if (!ctx->test_loopback && !dm_net_lan_isolated()) return RES_FAIL;
     if (ctx == &g_ldn) dm_net_set_ldn_peers(ldn_global_room_peers);
+    uint64_t app_lcid = ldn_control_lcid();
     dm_host_mutex_lock(&ctx->mu);
     if (ctx->state != LDN_NONE) { pthread_mutex_unlock(&ctx->mu); return LDN_RES_INVALID_STATE; }
     ctx->state = LDN_INIT;
+    ctx->app_lcid = app_lcid;
     ctx->disconnect_reason = 0;
     ctx->accept_filter_count = 0;
     memset(&ctx->info, 0, sizeof ctx->info);

@@ -2,7 +2,7 @@
 # Format: see dm/games/README.md; bring-up and measurements in README.md beside this file
 # Unity 2022.3.31f1 (IL2CPP) with FMOD, SDK 17.5.8, NVN; subsdk0 is NintendoSDK_movie (plays the Campaign intro movie).
 # The shaders are Unity's Shader and ComputeShader objects in Data/, read by unityfs.py, and the player's 11 GLSLC outputs in main.
-# The game sets present interval 2 and runs at 30 fps.
+# The game sets present interval 2 (30 fps); fps_target 60 runs it at 60 fps through unity_fps.py and hle_fpslock.c.
 
 # ---- Identity ----
 title_id	0100F7901971C000
@@ -39,6 +39,10 @@ stdalloc_cap	0x40000000
 # ---- Graphics ----
 # The game calls nvnDeviceSetDepthMode(near = 0) (log: "depth mode near=0"), so its vertex shaders use the main0_z entries
 depth_mode	zero
+# The game sets Unity's QualitySettings.vSyncCount to 2 (30 fps) and steps simulation by real elapsed time.
+# unity_fps.py locates Application.targetFrameRate and QualitySettings.vSyncCount via Unity 2022.3's relative-offset icall table;
+# hle_fpslock.c keeps vSyncCount at 1 and the host's present cap runs at 60 fps.
+fps_target	60
 
 # ---- Shader split (shader_split.py; Unity Shader and ComputeShader objects, read by unityfs.py) ----
 shader_groups	/Data/=data

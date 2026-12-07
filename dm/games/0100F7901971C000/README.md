@@ -9,13 +9,17 @@ Update v1.11 (`v589824`) over the base game, SDK 17.5.8. Unity 2022.3.31f1 IL2CP
 | `sys_resource 0x400000` | [`game.tsv`](game.tsv) | the NPDM's 4 MB of system resource: virtual address memory |
 | 5 GB guest layout: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `stdalloc_cap 0x40000000` | `game.tsv` | hardware pool with a 1 GB `StandardAllocator` cap so Unity's own alias regions fit inside the 4.38 GB iPhone alias layout; see [Memory](#memory) |
 | `depth_mode zero` | `game.tsv` | the game calls `nvnDeviceSetDepthMode` with near = 0 (log: `depth mode near=0`), so the pipeline bases made before it runs take the `main0_z` vertex entries |
+| `fps_target 60` | `game.tsv` | raises Unity's `QualitySettings.vSyncCount` (`2 → 1`) and the host's present cap to 60 fps via `unity_fps.py` and `hle_fpslock.c`; see [Frame rate](#frame-rate) |
 | `shader_groups /Data/=data` | `game.tsv` | all Unity shader assets live under `Data/` |
 
 ## Frame rate
 
-- Native 30 fps: the window starts at present interval 1 and the game sets present interval 2 (`1 → 2`) before the main menu. No frame-rate patch.
-- Measured on Mac (windowed, 1920x1080, `DM_AUDIO=1`): steady 29.8–30.0 fps on the main menu, 30.0 fps during the Campaign opening movie, and 29.6–30.0 fps in Mission 1 overworld gameplay (22–33% of one CPU core, 0.78–0.98 W CPU energy). Brief dips during Mission 1 loading and first-seen pipeline compilation (18.3–28.4 fps over loading windows).
-- Headless under `DM_ALIAS_SIZE=0x118000000`: 30.0 fps steady in the menu, intro movie, and Mission 1 gameplay.
+- **60 fps target (`fps_target 60`):** natively the game sets `QualitySettings.vSyncCount` to 2 (`the game sets present interval 1 → 2`) for 30 fps and leaves `Application.targetFrameRate` at -1. `dm/tools/unity_fps.py` locates both fields through Unity 2022.3's relative-offset internal-call registration loops (`targetFrameRate` at `main+0xf368668`, `vSyncCount` at `[[main+0xf63f2e0]+0x30] + [[main+0xf63f2e0]+0x74] * 0xf8 + 0x88`); `hle_fpslock.c` keeps `vSyncCount` at 1 and the host's present cap runs at 60 fps.
+- Measured on Mac at 60 fps (windowed, 1920x1080, `DM_AUDIO=1`, 19,500+ frames, 0 `[RED]` lines, 0 audio underruns across 66,000 callbacks):
+  - **Main menu:** locked **60.0 fps** (frame time `p50 16.67 ms / p95 16.72 ms / max 16.80 ms`, GPU `p50 7.92 ms / p95 8.38 ms`, CPU `29%`, `1.00 W`).
+  - **Campaign intro movie (`nn::movie`):** decoded at normal 30 pictures/s (`20.02 s` of pictures in `19.60 s`) while presenting at 60 fps.
+  - **Mission 1 ("The Last Stand") 3D gameplay:** locked **60.0 fps** (frame time `p50 16.67 ms / p95 16.77–16.92 ms / max 17.00–17.53 ms`, GPU `p50 6.08–6.49 ms / p95 9.24–10.54 ms`, CPU `44–56%` of one core, `1.27–1.65 W`), with normal 1.0× voiced cutscene and animation pacing; resident memory held flat at `3.70 GB` (`1.32 GB` GPU).
+- Native 30 fps baseline (Mac windowed before `fps_target 60`): 29.8–30.0 fps on the main menu, 30.0 fps in the intro movie, and 29.6–30.0 fps in Mission 1 gameplay (`22–33%` CPU, `0.78–0.98 W`). Headless under `DM_ALIAS_SIZE=0x118000000`: 30.0 fps.
 
 ## Memory
 
@@ -40,6 +44,7 @@ Update v1.11 (`v589824`) over the base game, SDK 17.5.8. Unity 2022.3.31f1 IL2CP
 
 ## Found on this game
 
+- **Unity 2022.3 relative-offset internal-call tables** (`icall_offset_table` in `dm/tools/unity_fps.py`): Unity 2022.3 registers each module's internal calls in a loop over a `.rodata` table of `int32` offsets from the table base to each name string and a parallel `.data` table of relocated function pointers (29 loops, 8,440 internal calls in Dungeons 4's `main`), allowing `unity_fps.py` to find `targetFrameRate` and `vSyncCount` with an engine binding ([Unity's vSyncCount and targetFrameRate, found through the internal-call table](../../../docs/reference/frame-rate.md#unitys-vsynccount-and-targetframerate-found-through-the-internal-call-table)).
 - **Unframed pointer tail calls with byte/halfword or unscaled stack moves** (`tail_call_padded` in `dm/tools/patch_nso.py`): `main+0x9e84f10..0x9e84f60` is a straight-line Unity IL2CPP delegate thunk ending in `br x18` followed by two `nop` padding words that moves a 1-byte stack argument with `ldrb`/`strb`, which `tail_call_padded`'s mnemonic allowlist previously omitted ([Unframed pointer tail calls followed by compiler padding](../../../docs/reference/rewriter.md#unframed-pointer-tail-calls-followed-by-compiler-padding)).
 - Existing [Function-matched cuts](../../../docs/reference/rewriter.md#function-matched-cuts-for-unregistered-builds) in `dm/tools/sdk_patches.py` match this SDK 17.5.8 `sdk` build automatically (both node-area and 2 MB alignment cuts).
 

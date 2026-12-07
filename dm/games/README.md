@@ -305,6 +305,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Oceanhorn 2: Knights of the Lost Realm](01006CB010840000/README.md) | `01006CB010840000` | 1.1 | 10.4.1 | Unreal Engine 4.24 | NVN | [60 fps target](01006CB010840000/README.md#frame-rate) |
 | [OCTOPATH TRAVELER](010057D006492000/README.md) | `010057D006492000` | 1.0.5 | 3.5.1 | Unreal Engine 4.18 | NVN | [60 fps target](010057D006492000/README.md#frame-rate) |
 | [Octopath Traveler 0](01005270232F2000/README.md) | `01005270232F2000` | 1.0.5 | 19.3.13 | Unreal Engine 5 | NVN | [60 fps target](01005270232F2000/README.md#frame-rate) |
+| [OCTOPATH TRAVELER 0, ASIA](01001300232F4000/README.md) | `01001300232F4000` | 1.0.5 | 19.3.13 | Unreal Engine 5 | NVN | [60 fps target](01001300232F4000/README.md#frame-rate) |
 | [OCTOPATH TRAVELER II](0100A3501946E000/README.md) | `0100A3501946E000` | 1.1.1 | 12.3.2 | Unreal Engine 4.27 | NVN | [60 fps target](0100A3501946E000/README.md#frame-rate) |
 | [ŌKAMI HD](0100276009872000/README.md) | `0100276009872000` | 1.0.0 (base) | 4.5.0 | Clover Studio's PS2 engine, remastered; CRIWARE | NVN | <!-- frame-rate-note --> [60 fps mode](0100276009872000/README.md#frame-rate) |
 | [Opus Magnum: Complete Edition](0100BE1025DA8000/README.md) | `0100BE1025DA8000` | 1.4.1 | 20.5.19 | Unity 6000.0.58f2 IL2CPP, FMOD | NVN | — |

@@ -31,6 +31,8 @@ sys_resource	0x5000000
 # ---- Graphics ----
 # The game calls nvnDeviceSetDepthMode with near = 0.
 depth_mode	zero
+# The shared Unreal rule finds rhi.SyncInterval by name and selects one refresh per frame at 60 Hz.
+fps_target	60
 
 # ---- Shader split ----
 # GlobalShaderCache and shaders inline in the cooked exports. The paks use Oodle.

@@ -15,6 +15,12 @@ The first test library lacked the calibration post-process shader and materials 
 
 On the Mac, Return (Plus) can skip the opening montage. J (A) advances from the title. Dismiss the network notice to play offline, then select Foundry.
 
+## Frame rate
+
+The profile targets 60 fps through the [shared Unreal frame-rate controls](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name). The rewriter finds `rhi.SyncInterval` by name, and the host changes it from two refreshes to one in both the game and render threads. The stock NVN interval mode stays in use. The launcher still offers 30 fps.
+
+On the same M6 Mac mini, a 10-second Foundry run at 1920×1080 with the development shader library averaged 59.5 fps in the host frame trace (16.64 ms median, 19.19 ms p95). The session clock went from 1:20 to 1:10 while the skater rolled through the park. The earlier stock-rate skating sample averaged 29.7 fps. The 60 fps test covered basic movement and the timer in Foundry.
+
 ## Found on this game
 
 - [Unreal shader scans report encrypted configuration files](../../../docs/reference/shaders.md#unreal-shader-scans-report-encrypted-configuration-files).

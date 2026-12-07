@@ -1198,7 +1198,7 @@ int svc_thread(int num, uint64_t *regs) {
     if (me) { me->yield_pending = 0; me->hand_epoch++; }   // the handoff is complete: threads this one made runnable no longer hold it
     return r;
 }
-// A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: what writes such a word is not known (issue #872), so the first eight are logged
+// A lock word whose owner handle names no thread, seen by ArbitrateLock or SignalProcessWideKey: log the first eight
 // with the address, the word, the thread that waited and the return address of the SVC that met it (called without G)
 static void lock_owner_red(const char *svc, uint64_t addr, uint32_t word, uint32_t owner, const char *role, uint32_t thread, const char *from, uint64_t lr, const char *answer) {
     static _Atomic int n;
@@ -1351,8 +1351,7 @@ static int svc_thread_impl(int num, uint64_t *regs) {
         if (ld32(addr) == (owner | WAITERS_BIT)) {
             // Horizon (KConditionVariable::WaitForAddress) waits only behind the thread the owner handle names, looked up without the current-thread pseudo handle: a handle that names
             // no thread (0, a closed handle, another object's) answers InvalidHandle at once, with no wait; what the caller does next is its own code's choice. The host used to block
-            // on the tag match alone, so a lock word with owner 0 and the waiters bit (0x40000000) held its caller until some thread released that address
-            // (Digimon Story Time Stranger's PoseWorker threads on an iPhone, issue #872)
+            // on the tag match alone, so a lock word whose owner handle named no thread held its caller until some thread released that address
             thr_t *o = owner == H_CUR_THREAD ? NULL : h_peek(owner, O_THREAD);
             if (!o) { r = R_BAD_HANDLE; no_owner = 1; }
             else { t->waddr = addr; t->wtag = (uint32_t)regs[2];

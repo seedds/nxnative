@@ -81,6 +81,9 @@ namespace Ryujinx.Graphics.Shader.Instructions
             alu(0x01a, InstName.Bfe, ASgxt);
             alu(0x09a, InstName.Bfe, ASgxt, uniform: true);
             alu(0x01b, InstName.Bfe, ABmsk);
+            // UBMSK has register and immediate forms. Both use the uniform predicate and destination.
+            x(0x29b, InstName.Bfe, ABmsk, N, uniform: true);
+            x(0x89b, InstName.Bfe, ABmsk, N, uniform: true);
             alu(0x014, InstName.Vabsdiff, AVabsdiff);
 
             x(0x882, InstName.Mov, AUMov, N, uniform: true);

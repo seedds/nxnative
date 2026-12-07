@@ -4532,7 +4532,9 @@ def ue_legacy_jobs(files, parts=64, mains=()):
     for p, r, archives in sorted(paks, key=lambda x: (x[1].endswith('_P.pak'), x[1])):   # patch paks last, so they replace; one view per pak folder (one per version given)
         try:   # all of a pak's names or none: a patch pak read halfway would still replace the base pak's files
             keys[p] = key_of(p); pk = uepak.Pak(p, keys[p])
-            entries = [(name, pk.entry(name)) for name in pk.files if not (archives and name.endswith('.ushaderbytecode'))]
+            # Unreal config files hold no GPU code. Some paks encrypt those entries even when the index and shaders are in the clear.
+            entries = [(name, pk.entry(name)) for name in pk.files
+                       if not name.lower().endswith('.ini') and not (archives and name.endswith('.ushaderbytecode'))]
             folder = os.path.dirname(p)
             for name, entry in entries:
                 identity = (folder, os.path.normpath(pk.mount + name))

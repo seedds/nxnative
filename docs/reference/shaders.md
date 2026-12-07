@@ -1054,6 +1054,13 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Reader:** `uepak.py` `inline_shaders` also takes the global shader cache with no `.ushaderbytecode` as inline when the containers in the pak's folder hold export bundles and no [shader libraries](#unreal-engine-56-iostore-shader-libraries) (`inline_in_containers`; with neither a `.uexp` nor such a container the NSP script stops rather than read the global shaders alone), and `shader_split.py` `ue_legacy_jobs` then also reads the export bundles of the containers beside such a pak, the newest copy of each chunk ID (`mount_order`), through the game's own Oodle in the host's tool mode. Bulk data chunks are skipped. `Toc.names` reads the container's directory index, so a shader's label names its package, as for a pak, and `shader_groups` works the same way.
 - **Found on:** [Mario & Luigi: Brothership](../../dm/games/01006D0017F7A000/README.md): 45,824 unique shaders from 8.8 GB of export bundles in 39 s.
 
+### Unreal shader scans report encrypted configuration files
+
+- **Symptom:** the inline shader split reports unreadable pak entries with `encrypted bytes at … and no key was given`.
+- **Cause:** a pak can encrypt its `.ini` entries while leaving the directory index and shader files readable. The inline shader scan attempted to read the configuration files along with the cooked packages.
+- **Fix:** `ue_legacy_jobs` excludes `.ini` files from the shader scan. Reads of shader-bearing entries still require their key when encrypted.
+- **Found on:** [Tony Hawk's Pro Skater 3 + 4](../../dm/games/01000AD01F94A000/README.md). The 58 unreadable entries were all configuration files.
+
 ### Content-only Unreal paks trigger shared shader preparation
 
 - **Symptom:** the build stops with `none … holds a shader code archive` even though the inline shader scan has a valid source.

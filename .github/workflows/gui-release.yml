@@ -1,4 +1,4 @@
-# Automatically builds, tests, and publishes a new macOS GUI .dmg release on every push to main,
+# Automatically builds, tests, and publishes a new macOS GUI .dmg release when gui/ changes on main,
 # using UTC datetime build numbers (YYYYMMDDHHMM), cancelling any in-progress older run when a
 # newer commit arrives, and retaining only the 10 most recent GUI DMG releases.
 name: gui-release
@@ -6,6 +6,7 @@ name: gui-release
 on:
   push:
     branches: [main]
+    paths: ['gui/**', '.github/workflows/gui-release.yml']
   workflow_dispatch:
 
 permissions:

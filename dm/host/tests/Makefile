@@ -565,18 +565,23 @@ $(B)/t_svc_memory_tsan: $(MEM_DEPS) | $(B)
 	$(CLANG) $(MEM_FLAGS) -fsanitize=thread -o $@ t_svc_memory.c
 $(B)/t_svc_memory_dirty: $(MEM_DEPS) ../../gfx/nvn/nvn_dirty.c ../../gfx/nvn/nvn_dirty.h | $(B)
 	$(CLANG) $(MEM_FLAGS) -DTEST_REAL_DIRTY -o $@ t_svc_memory.c ../../gfx/nvn/nvn_dirty.c
-.PHONY: memory memory-tsan memory-dirty memory-profile
-memory: $(B)/t_svc_memory $(B)/t_svc_memory_aligned $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx $(B)/t_svc_memory_ounce $(B)/t_svc_memory_ounce_unlimited $(B)/t_svc_memory_16k
+.PHONY: memory memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k memory-tsan memory-dirty memory-profile
+memory-base: $(B)/t_svc_memory $(B)/t_svc_memory_aligned
 	$(B)/t_svc_memory
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory --stack-probe
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_aligned --alias-probe
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_aligned --stack-probe
+memory-unlimited: $(B)/t_svc_memory_unlimited $(B)/t_svc_memory_auto_nx
 	$(B)/t_svc_memory_unlimited
 	$(B)/t_svc_memory_auto_nx
+memory-ounce: $(B)/t_svc_memory_ounce
 	$(B)/t_svc_memory_ounce
 	DM_ALIAS_SIZE=0x10000000 $(B)/t_svc_memory_ounce --alias-probe
+memory-ounce-unlimited: $(B)/t_svc_memory_ounce_unlimited
 	$(B)/t_svc_memory_ounce_unlimited
+memory-16k: $(B)/t_svc_memory_16k
 	$(B)/t_svc_memory_16k
+memory: memory-base memory-unlimited memory-ounce memory-ounce-unlimited memory-16k
 memory-tsan: $(B)/t_svc_memory_tsan
 	$(B)/t_svc_memory_tsan
 	DM_STACK_SIZE=0x01400000 $(B)/t_svc_memory_tsan --stack-probe
@@ -584,14 +589,20 @@ memory-dirty: $(B)/t_svc_memory_dirty
 	$(B)/t_svc_memory_dirty
 memory-profile: $(B)/t_svc_memory
 	DM_TEST_BUILD=$(B) $(PYTHON) test_memory_profile.py
-# The same test with the guest's memory in files (DM_GUEST_FILE, hle_svc.c), one file and then 64 MB files, made in the build folder; its last line says how many files held it
+# The same test with the guest's memory in files (DM_GUEST_FILE, hle_svc.c), one file and then 64 MB files, made in isolated build subdirectories so they can run in parallel
 # (0: the files could not be made there, and the guest stayed anonymous)
-GUEST_FILE_ENV = DM_GUEST_FILE=1 DM_GUEST_FILE_MIN_FREE=0 DM_GUEST_FILE_DIR="$(abspath $(B))"
-.PHONY: memory-file
-memory-file: $(B)/t_svc_memory $(B)/t_svc_memory_16k
-	$(GUEST_FILE_ENV) $(B)/t_svc_memory
-	$(GUEST_FILE_ENV) DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory
-	$(GUEST_FILE_ENV) DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory_16k
+GUEST_FILE_ENV = DM_GUEST_FILE=1 DM_GUEST_FILE_MIN_FREE=0
+.PHONY: memory-file memory-file-single memory-file-64m memory-file-16k
+memory-file-single: $(B)/t_svc_memory | $(B)
+	@mkdir -p "$(abspath $(B))/gf-single"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-single" $(B)/t_svc_memory
+memory-file-64m: $(B)/t_svc_memory | $(B)
+	@mkdir -p "$(abspath $(B))/gf-64m"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-64m" DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory
+memory-file-16k: $(B)/t_svc_memory_16k | $(B)
+	@mkdir -p "$(abspath $(B))/gf-16k"
+	$(GUEST_FILE_ENV) DM_GUEST_FILE_DIR="$(abspath $(B))/gf-16k" DM_GUEST_FILE_CHUNK=64M $(B)/t_svc_memory_16k
+memory-file: memory-file-single memory-file-64m memory-file-16k
 run: memory memory-dirty memory-profile memory-file
 
 # A native blocking notification wait must release the thread's guest core.
@@ -615,7 +626,7 @@ run: handoff-wait
 # Sanitizer builds (../../sanitizers/sanitizers.mk): make asan runs every test of run under ASan and UBSan; make tsan-threads runs the tests that start threads under TSan
 # (t_audio_spsc, t_hid and t_svc_memory have their own TSan targets above: tsan, memory-tsan)
 include ../../sanitizers/sanitizers.mk
-.PHONY: asan tsan-threads tsan-threads-run
+.PHONY: asan tsan-threads tsan-threads-run tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
 asan:
 	@$(call san_fresh,$(B)/asan,$(ASAN_FLAGS))
 	$(ASAN_ENV) $(MAKE) B=$(B)/asan SAN="$(ASAN_FLAGS)" run
@@ -624,9 +635,10 @@ TSAN_T += t_net_eventfd t_net_loopback t_net t_net_resolve t_ssl t_ldn t_account
 tsan-threads:
 	@$(call san_fresh,$(B)/tsan,$(TSAN_FLAGS))
 	$(TSAN_ENV) $(MAKE) B=$(B)/tsan SAN="$(TSAN_FLAGS)" tsan-threads-run
-tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
-	$(B)/t_account
-	TMPDIR="$(abspath $(B))" $(B)/t_nfc
+tsan-run-save-sync: $(B)/t_save_sync | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-save-sync"
+	TMPDIR="$(abspath $(B))/tmp-save-sync" $(B)/t_save_sync
+tsan-run-net: $(B)/t_net_eventfd $(B)/t_net_loopback $(B)/t_net $(B)/t_net_resolve $(B)/t_ssl $(B)/t_ldn
 	$(B)/t_net_eventfd
 	$(B)/t_net_loopback
 	$(B)/t_net
@@ -634,15 +646,20 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_net_resolve
 	$(PYTHON) test_ssl_transport.py $(B)/t_ssl
 	$(B)/t_ldn
+tsan-run-fs: $(B)/t_account $(B)/t_nfc $(B)/t_fs_commit_list $(B)/t_fs_case | $(B)
+	@mkdir -p "$(abspath $(B))/tmp-fs"
+	$(B)/t_account
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_nfc
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_fs_commit_list
+	TMPDIR="$(abspath $(B))/tmp-fs" $(B)/t_fs_case
+tsan-run-audio: $(B)/t_audio $(B)/t_audio_in $(B)/t_audio_stats $(B)/t_audio_device
 	$(B)/t_audio
 	$(B)/t_audio_in
 	$(B)/t_audio_stats
 	$(B)/t_audio_device
+tsan-run-sched: $(B)/t_thread_leak $(B)/t_oe $(B)/t_condvar $(B)/t_condvar_old $(B)/t_preempt $(B)/t_system_event $(B)/t_notify_sched $(B)/t_handoff_wait $(B)/t_altstack $(B)/t_sync_wait $(B)/t_arbitrate_lock $(B)/t_ue_heap_span
 	$(B)/t_thread_leak
 	$(B)/t_oe
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_commit_list
-	TMPDIR="$(abspath $(B))" $(B)/t_fs_case
-	TMPDIR="$(abspath $(B))" $(B)/t_save_sync
 	$(B)/t_condvar
 	$(B)/t_condvar_old
 	$(B)/t_preempt
@@ -658,6 +675,7 @@ tsan-threads-run: $(addprefix $(B)/,$(TSAN_T))
 	$(B)/t_ue_heap_span
 	DM_QOS_MAP=1 $(B)/t_notify_sched
 	DM_QOS_MAP=1 $(B)/t_notify_sched --all-peers
+tsan-threads-run: tsan-run-save-sync tsan-run-net tsan-run-fs tsan-run-audio tsan-run-sched
 $(B)/t_pad_hid: t_pad_hid.c ../pad_hid.h ../stick_deadzone.h ../dm_input.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -fsanitize=address,undefined -I.. -o $@ t_pad_hid.c
 run: $(B)/t_pad_gip $(B)/t_pad_xusb $(B)/t_pad_gip_mac

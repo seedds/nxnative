@@ -21,7 +21,9 @@ The selector rendered and relaunched program 0 into AC II. On a Mac mini with Ap
 
 ## Frame rate
 
-AC II, [Revelations](../0100670014482002/README.md) and [The Lost Archive](../0100670014482003/README.md) default to 60 fps through the host’s [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode). The native window requests two display ticks per frame. The launcher’s **Frame rate** setting chooses one tick at 60 fps or two at 30 fps. The profiles use the same setting across builds. Brotherhood keeps its original pacing until its campaign can be tested.
+All four programs default to 60 fps through the host’s [display pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode). The native window requests two display ticks per frame. The launcher’s **Frame rate** setting chooses 30 fps (two ticks) or 60 fps (one tick), and on the Mac also **120 fps** and **Uncapped**. The profiles use the same setting across builds; Brotherhood has the same keys, but its campaign is still untested.
+
+120 fps does not go through the frame step: no engine limiter is raised here, so `fps_high()` would clamp `DM_FPS_TARGET=120` to 60 and log a red line. The choice sets `DM_PRESENT_HZ=120` with `present_interval display` and the display link off, and the host wakes each frame at a 120 fps deadline before its work and presents it at once ([an explicit present rate rounded every frame up to a refresh](../../../docs/reference/frame-rate.md#an-explicit-present-rate-rounded-every-frame-up-to-a-refresh)). On the 160 Hz panel the 8.33 ms period does not divide the 6.25 ms refresh, so frames alternate 6.25 and 12.5 ms and average 120, where holding each finished frame to its minimum duration measured 80 fps. 60 is paced at its own deadline the same way (57.9 fps with the minimum-duration hold). **Uncapped** turns the pacer off (`DM_PRESENT_HZ=0`), the switch the host documents as a profiling one: the game runs as fast as it can, and its frame-counted UI can drift.
 
 In the Abstergo corridor at 1920 × 1080, AC II went from 29.8 fps on the original profile to 60.0 fps on the M6. The median displayed interval fell from 33.33 to 16.67 ms. Paired runs from the same save reached the same corridor view and dialogue on the same schedule. The steady corridor samples reported about 0.65 W of CPU power at 30 fps and 1.26 W at 60 fps. With chain `e817950f9e5c` and the profile defaults, the corridor presented at 59.95 fps over 10 seconds.
 
@@ -30,5 +32,5 @@ Frame-counted animations in some 2D-only scenes can advance faster at 60 fps. Th
 ## Open
 
 - Brotherhood gameplay requires add-on `0100670014483001`.
-- Extended gameplay remains untested.
+- Extended gameplay remains untested; 120 fps and Uncapped were validated on the Mac only, and the launcher offers them there alone.
 - Full shader compilation, final macOS and iOS builds, and on-device testing were skipped.

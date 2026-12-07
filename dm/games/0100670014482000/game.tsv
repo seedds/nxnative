@@ -27,6 +27,7 @@ depth_mode	zero
 # AC II gameplay follows elapsed time. Pace its window through the host's Frame rate setting.
 present_interval	display
 fps_target	60
+fps_present	120
 
 shader_groups	/AC2/=ac2 /AC2_PATCH/=ac2patch
 shader_note	Assassin’s Creed® The Ezio Collection shaders

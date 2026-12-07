@@ -26,9 +26,16 @@ int main(void) {
     char name[0x100];
     h_os_DefaultDev(name);
     if (!name[0]) FAIL("no default virtual device name");
+    char names[3 * VDEV_NAME];
+    memset(names, 'x', sizeof names);
+    if (h_os_List(names, 0) != 0 || h_os_List(names, 2) != 1 ||
+        strcmp(names, name) || names[VDEV_NAME] != '\0' || names[2 * VDEV_NAME] != 'x') FAIL("virtual output device list");
     if (h_os_State(stream) != OS_NONE) FAIL("state of a stream never opened");
     int32_t fmt[3] = {OS_FLOAT, 2, 48000};
+    if (h_os_FmtSupported(name, fmt) || !h_os_FmtSupported("AudioExternalOutput", fmt)) FAIL("virtual output format support");
     if (h_os_Open(stream, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES, 0)) FAIL("open");
+    const os_format *opened_format = h_os_Format(stream);
+    if (opened_format->format != fmt[0] || opened_format->channels != fmt[1] || opened_format->rate != fmt[2]) FAIL("open stream format");
     if (h_os_State(stream) != OS_STOPPED || h_os_Free(stream) != CAP) FAIL("after open: state %d, free %d", h_os_State(stream), h_os_Free(stream));
     // the properties of the host's one virtual output device (Nintendo Switch Sports Resort reads them before each open, main+0x5eda90): its name, the shortest stream
     // as a duration and the unidentified word; any other name is no device of the host's
@@ -40,7 +47,10 @@ int main(void) {
     if (h_os_OpenNoFlags(nf, ev, NULL, 0, name, fmt, CAP, CAP - FRAMES) || h_os_State(nf) != OS_STOPPED || h_os_Free(nf) != CAP) FAIL("open without flags");   // NOLINT(clang-analyzer-core.StackAddressEscape): the host keeps the stream only while it is open, and it is closed below before this returns
     h_os_Close(nf);
     if (h_os_State(nf) != OS_NONE) FAIL("state after closing the stream opened without flags");
+    if (h_os_OpenPoll(nf, NULL, 0, name, fmt, CAP) || h_os_State(nf) != OS_STOPPED || ao(os_of(nf)->key)->event) FAIL("polling open without flags");
+    h_os_Close(nf);
     int32_t bad[3] = {OS_FLOAT, 2, 44100};
+    if (!h_os_FmtSupported(name, bad)) FAIL("44.1 kHz format reported as supported");
     char other[0x350] = {0};
     if (!h_os_Open(other, NULL, NULL, 0, name, bad, CAP, 0, 0) || h_os_State(other) != OS_NONE) FAIL("a 44.1 kHz stream opened");
 

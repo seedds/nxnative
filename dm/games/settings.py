@@ -12,6 +12,23 @@ import game, nacp, nso_syms
 
 SECTIONS = ('Game', 'Controls', 'Performance')   # headings on the single settings screen
 SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows only by optional fields, so a reader of 1 reads every 1
+# The Frame rate row's choices that set more than one variable: {platform: {choice: {VAR: value}}}, written into the row as env_set and applied whole by the
+# launcher (LauncherSettings.swift applyChoiceEnv). The row's own variable stays the host's cap (DM_FPS_TARGET=0: none). A pacer choice runs display mode
+# (one present per display tick) with the display link off, so the present pacer's clock is what paces the frames:
+#   120  the host wakes each frame at a 120 fps deadline and presents it at once. A 160 Hz panel's 6.25 ms refreshes do not divide the 8.333 ms period
+#        (1.333 refreshes), and presentAfterMinimumDuration rounds every frame up to a whole refresh (12.5 ms), which measured 80 fps; the pacer advances
+#        a deadline by exactly 1/120 s instead, so frames land on 6.25 / 12.5 / 12.5 ms and average 120.
+#   60   the same at 12.5 / 18.75 ms, where the minimum-duration hold measured 57.9 fps. Only for a profile that declares the pacer (fps_present 120):
+#        a game whose 60 is its own engine cap keeps DM_FPS_TARGET=60.
+#   uncapped  the pacer off (DM_PRESENT_HZ=0): macOS only, since it is the profiling switch DM_PRESENT_HZ documents and no measured result backs it
+#        on a phone. A choice without an entry sets its row's env alone.
+FPS_CHOICE_ENV = {
+    'mac': {
+        '60': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '60', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+        '120': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '120', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+        'uncapped': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+    },
+}
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
@@ -90,6 +107,7 @@ def build(gid, patched, control, other_programs=()):
         return macros[name].strip('"')
 
     def shown(cond, n):
+        if '|' in cond: return any(shown(c, n) for c in cond.split('|'))   # a|b: either holds ('|' binds looser than '&': a|b&c is a or (b and c))
         if '&' in cond: return all(shown(c, n) for c in cond.split('&'))
         if cond == 'always': return True
         if cond == 'mac-mic': return mac_mic
@@ -132,9 +150,9 @@ def build(gid, patched, control, other_programs=()):
         if kind == 'choice' and values != 'languages': return {v.split('?', 1)[0].split('=', 1)[0] for v in values.split(',')}
         return None
 
-    def offered(v, n):   # value=label?cond&cond: an option only some games or platforms have
+    def offered(v, n):   # value=label?cond: an option only some games or platforms have (cond as shown() takes it, & and |)
         parts = v.split('?', 1)
-        return len(parts) == 1 or all(shown(c, n) for c in parts[1].split('&'))
+        return len(parts) == 1 or shown(parts[1], n)
 
     out, table, base = [], {r[1][0]: takes(r[1][1], r[1][2]) for r in rows()}, render_base(g)
     for n, (var, kind, values, default, cond, section, label, note, extra) in rows():
@@ -152,6 +170,15 @@ def build(gid, patched, control, other_programs=()):
             if any(len(o) != 2 for o in opts): sys.exit(f'settings.tsv:{n}: choice values are value=label,...')
             if s['default'] not in [o[0] for o in opts]: s['default'] = opts[0][0]   # a default the game does not offer (a language it lacks): its first
             s['options'] = opts
+            if var == 'DM_FPS_TARGET':
+                # the choices that set more than one variable (FPS_CHOICE_ENV); every other choice sets its row's env alone.
+                # 60 and 120 are pacer choices only where the profile declares the pacer's own rate (fps_present 120): a game
+                # checked at 120 through its own engine limiter (fps_max 120, no fps_present) keeps DM_FPS_TARGET for both.
+                present = macro('DM_GAME_FPS_PRESENT', n) == '120'
+                sets = FPS_CHOICE_ENV.get(platform, {})   # iOS has no pacer choice today: its 120 needs a ProMotion device result
+                extra = {o[0]: sets[o[0]] for o in opts
+                         if o[0] in sets and (o[0] not in ('60', '120') or present)}
+                if extra: s['env_set'] = extra
             if values == 'languages' and not have: s['note'] = UNKNOWN_LANGUAGES
         elif kind == 'range':
             lo, hi, st = (float(x) for x in values.split(':'))

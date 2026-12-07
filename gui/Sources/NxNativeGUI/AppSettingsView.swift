@@ -195,9 +195,54 @@ struct AppSettingsView: View {
                         }
                         .padding(6)
                     }
+
+                    GroupBox("App Updates") {
+                        VStack(alignment: .leading, spacing: 8) {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("NxNative.app \(state.currentAppVersion)")
+                                        .font(.subheadline.weight(.medium))
+                                    Text(updateSummaryText)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                }
+                                Spacer()
+                                if let release = state.updateStatus.availableRelease {
+                                    Button("Update…") {
+                                        onClose()
+                                        state.showingUpdateSheet = true
+                                    }
+                                    .buttonStyle(.borderedProminent)
+                                    .controlSize(.small)
+                                    .help("Update to \(release.version)")
+                                }
+                                Button("Check for Updates") {
+                                    onClose()
+                                    state.checkForUpdates(userInitiated: true)
+                                }
+                                .controlSize(.small)
+                                .disabled(state.updateStatus.isBusy)
+                            }
+                        }
+                        .padding(6)
+                    }
                 }
                 .padding(20)
             }
+        }
+    }
+
+    private var updateSummaryText: String {
+        switch state.updateStatus {
+        case .idle: return "Checks GitHub Releases automatically on launch."
+        case .checking: return "Checking GitHub Releases…"
+        case .upToDate: return "You are running the latest release."
+        case .available(let r): return "Version \(r.version) is available."
+        case .downloading(let r, let frac, _, _):
+            return frac.map { "Downloading \(r.version) (\(Int(($0 * 100).rounded()))%)…" } ?? "Downloading \(r.version)…"
+        case .installing(_, let stage): return stage
+        case .readyToOpenDMG(let r, _, _): return "Downloaded \(r.assetName). Open the DMG to install."
+        case .failed(let msg): return msg
         }
     }
 

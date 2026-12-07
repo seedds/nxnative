@@ -38,6 +38,8 @@ struct ContentView: View {
         .navigationTitle("nxnative")
         .toolbar {
             ToolbarItemGroup(placement: .automatic) {
+                updateToolbarButton
+
                 environmentToolbarButton
 
                 Button {
@@ -78,6 +80,12 @@ struct ContentView: View {
                 state.showingSettingsSheet = false
             }
             .frame(minWidth: 580, idealWidth: 640, minHeight: 460, idealHeight: 520)
+        }
+        .sheet(isPresented: $state.showingUpdateSheet) {
+            AppUpdateSheetView(state: state) {
+                state.showingUpdateSheet = false
+            }
+            .frame(minWidth: 460, idealWidth: 500, minHeight: 230, idealHeight: 260)
         }
         .alert("Unable to Launch Game", isPresented: Binding(
             get: { state.launchErrorMessage != nil },
@@ -130,7 +138,53 @@ struct ContentView: View {
         }
     }
 
-    // MARK: - Toolbar Environment Status Pill
+    // MARK: - Toolbar Status Pills
+
+    @ViewBuilder
+    private var updateToolbarButton: some View {
+        switch state.updateStatus {
+        case .available(let release):
+            Button {
+                state.showingUpdateSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "arrow.down.circle.fill").foregroundStyle(Color.accentColor)
+                    Text("Update Available")
+                }
+            }
+            .help("Version \(release.version) of NxNative.app is available")
+        case .downloading(_, let frac, _, _):
+            Button {
+                state.showingUpdateSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text(frac.map { "Updating \(Int(($0 * 100).rounded()))%" } ?? "Updating…")
+                }
+            }
+            .help("Downloading NxNative.app update")
+        case .installing:
+            Button {
+                state.showingUpdateSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    ProgressView().controlSize(.mini)
+                    Text("Installing…")
+                }
+            }
+        case .readyToOpenDMG:
+            Button {
+                state.showingUpdateSheet = true
+            } label: {
+                HStack(spacing: 6) {
+                    Image(systemName: "shippingbox.fill").foregroundStyle(.green)
+                    Text("Open Update DMG")
+                }
+            }
+        case .idle, .checking, .upToDate, .failed:
+            EmptyView()
+        }
+    }
 
     private var environmentToolbarButton: some View {
         Button {

@@ -27,7 +27,14 @@ public final class AppState {
     // Active sheets / panels
     public var selectedGameForSheet: GameBundle?
     public var showingSettingsSheet = false
+    public var showingUpdateSheet = false
     public var showEnvironmentPanel = false
+
+    // App Updater
+    public let currentAppVersion: String
+    public let currentAppBuildNumber: UInt64?
+    public var updateStatus: AppUpdateStatus = .idle
+    private var updateTask: Task<Void, Never>?
 
     // Configuration (persisted in UserDefaults)
     public var repoRootPath: String {
@@ -127,6 +134,10 @@ public final class AppState {
     }
 
     public init() {
+        let appVer = AppUpdater.currentAppVersion()
+        self.currentAppVersion = appVer.shortVersion
+        self.currentAppBuildNumber = appVer.buildNumber
+
         let bundledRes = RepoLocator.bundledResources()
         self.hasBundledRepo = bundledRes != nil
         let bundledDest = RepoLocator.defaultBundledRepoDestination()
@@ -186,6 +197,7 @@ public final class AppState {
         } else {
             runHealthCheck()
         }
+        checkForUpdates(userInitiated: false)
     }
 
     public var repoRootURL: URL? {
@@ -836,6 +848,176 @@ public final class AppState {
     public func applyGlobalCloudSavesToAllGames() {
         for game in games {
             game.preferences.cloudSavesFolder = globalCloudSavesFolder
+        }
+    }
+
+    // MARK: - App Self-Update
+
+    public func checkForUpdates(userInitiated: Bool) {
+        guard !updateStatus.isBusy else {
+            if userInitiated { showingUpdateSheet = true }
+            return
+        }
+        updateTask?.cancel()
+        if userInitiated {
+            updateStatus = .checking
+            showingUpdateSheet = true
+        }
+        let buildNumber = currentAppBuildNumber
+        let versionLabel = currentAppVersion
+        updateTask = Task { [weak self] in
+            do {
+                let (latest, isNewer) = try await AppUpdater.checkLatestRelease(currentBuildNumber: buildNumber)
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if isNewer, let latest {
+                        self.updateStatus = .available(latest)
+                        if userInitiated { self.showingUpdateSheet = true }
+                    } else if userInitiated {
+                        self.updateStatus = .upToDate(currentVersion: versionLabel)
+                    } else {
+                        self.updateStatus = .idle
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                await MainActor.run {
+                    guard let self else { return }
+                    if userInitiated {
+                        self.updateStatus = .failed(error.localizedDescription)
+                    } else if case .checking = self.updateStatus {
+                        self.updateStatus = .idle
+                    }
+                }
+            }
+        }
+    }
+
+    public func installUpdate(_ release: AppReleaseInfo) {
+        guard !updateStatus.isBusy else { return }
+        if isBuildBusy || !runningGameIDs.isEmpty {
+            updateStatus = .failed("Finish or stop running builds and games before installing the update.")
+            showingUpdateSheet = true
+            return
+        }
+
+        updateTask?.cancel()
+        updateStatus = .downloading(release: release, fraction: nil, bytesReceived: 0, totalBytes: release.sizeBytes ?? 0)
+        showingUpdateSheet = true
+
+        let appURL = Bundle.main.bundleURL
+        let replaceCheck = AppUpdater.canReplaceInPlace(appURL: appURL)
+        let tempDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-update-\(release.buildNumber)", isDirectory: true)
+
+        updateTask = Task { [weak self] in
+            do {
+                let dmgURL = try await AppUpdater.downloadAndVerifyDMG(
+                    release: release,
+                    destinationDirectory: tempDir
+                ) { [weak self] fraction, received, total in
+                    Task { @MainActor in
+                        guard let self, case .downloading = self.updateStatus else { return }
+                        self.updateStatus = .downloading(
+                            release: release,
+                            fraction: fraction,
+                            bytesReceived: received,
+                            totalBytes: total
+                        )
+                    }
+                }
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: dmgURL)
+                    return
+                }
+
+                if !replaceCheck.ok {
+                    let finalDMG = Self.moveDMGToDownloadsIfPossible(dmgURL)
+                    await MainActor.run {
+                        guard let self else { return }
+                        self.updateStatus = .readyToOpenDMG(
+                            release: release,
+                            dmgURL: finalDMG,
+                            reason: replaceCheck.reason ?? "Open the downloaded DMG and drag NxNative.app into Applications."
+                        )
+                        NSWorkspace.shared.open(finalDMG)
+                    }
+                    return
+                }
+
+                await MainActor.run {
+                    self?.updateStatus = .installing(release: release, stage: "Verifying and staging NxNative.app…")
+                }
+
+                let stagedURL = try await Task.detached(priority: .userInitiated) {
+                    try AppUpdater.stageAppFromDMG(
+                        dmgURL: dmgURL,
+                        targetAppURL: appURL,
+                        expectedBuildNumber: release.buildNumber
+                    )
+                }.value
+                try? FileManager.default.removeItem(at: dmgURL)
+
+                guard !Task.isCancelled else {
+                    try? FileManager.default.removeItem(at: stagedURL)
+                    return
+                }
+
+                await MainActor.run {
+                    guard let self else {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        return
+                    }
+                    if self.isBuildBusy || !self.runningGameIDs.isEmpty {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        self.updateStatus = .failed("A build or game started while downloading. Stop it and try updating again.")
+                        return
+                    }
+                    self.updateStatus = .installing(release: release, stage: "Relaunching NxNative.app…")
+                    do {
+                        try AppUpdater.launchSwapAndRelaunchHelper(targetAppURL: appURL, stagedAppURL: stagedURL)
+                        NSApp.terminate(nil)
+                    } catch {
+                        try? FileManager.default.removeItem(at: stagedURL)
+                        self.updateStatus = .failed("Could not start update helper: \(error.localizedDescription)")
+                    }
+                }
+            } catch is CancellationError {
+                await MainActor.run {
+                    self?.updateStatus = .available(release)
+                }
+            } catch {
+                await MainActor.run {
+                    self?.updateStatus = .failed(error.localizedDescription)
+                }
+            }
+        }
+    }
+
+    public func cancelUpdate() {
+        let release = updateStatus.availableRelease
+        updateTask?.cancel()
+        updateTask = nil
+        if let release {
+            updateStatus = .available(release)
+        } else {
+            updateStatus = .idle
+        }
+    }
+
+    private nonisolated static func moveDMGToDownloadsIfPossible(_ dmgURL: URL) -> URL {
+        let fm = FileManager.default
+        guard let downloads = fm.urls(for: .downloadsDirectory, in: .userDomainMask).first else {
+            return dmgURL
+        }
+        let target = downloads.appendingPathComponent(dmgURL.lastPathComponent)
+        do {
+            try? fm.removeItem(at: target)
+            try fm.moveItem(at: dmgURL, to: target)
+            return target
+        } catch {
+            return dmgURL
         }
     }
 }

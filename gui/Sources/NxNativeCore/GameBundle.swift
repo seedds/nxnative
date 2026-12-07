@@ -10,6 +10,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
     public let name: String
     public let version: String
     public let language: String
+    /// Primary program's 16-hex uppercase build ID (from `Contents/Resources/dm/main.fixups.tsv`), matching Atmosphère `<build ID>.txt` cheat filenames.
+    public let buildID: String?
+    /// All distinct 16-hex uppercase build IDs in the bundle (`dm/main.fixups.tsv`, plus `dm/p<N>/main.fixups.tsv` for multi-program apps).
+    public let programBuildIDs: [String]
     public let commit: String?
     public let chain: String?
     /// `DMLauncherCommands`: what the app's launcher does without the game (docs/frontends.md, Starting a game). An app without the key
@@ -29,6 +33,10 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
 
     public var isSwitch2: Bool {
         titleID.uppercased().hasPrefix("04")
+    }
+
+    public func matchesCheatBuildID(_ candidate: String) -> Bool {
+        programBuildIDs.contains(candidate.uppercased())
     }
 
     public var applicationSupportURL: URL {
@@ -117,6 +125,8 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         let bundleEnvURL = dmURL.appendingPathComponent("env.txt")
         let isMultiProgram = fm.fileExists(atPath: dmURL.appendingPathComponent("programs.txt").path)
             || fm.fileExists(atPath: dmURL.appendingPathComponent("programs.tsv").path)
+        let programBuildIDs = readProgramBuildIDs(in: dmURL)
+        let buildID = programBuildIDs.first
         let mslDirs = [
             contentsURL.appendingPathComponent("PlugIns/ShaderLibraries.bundle/Contents/Resources/msl", isDirectory: true),
             resourcesURL.appendingPathComponent("msl", isDirectory: true)
@@ -153,6 +163,8 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
             name: name,
             version: version,
             language: language,
+            buildID: buildID,
+            programBuildIDs: programBuildIDs,
             commit: commit,
             chain: chain,
             launcherCommands: launcherCommands,
@@ -210,5 +222,46 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         }
 
         return found.sorted { $0.name.localizedCaseInsensitiveCompare($1.name) == .orderedAscending }
+    }
+
+    /// Reads the first 16 uppercase hex digits of `# BUILD_ID <hex>` from a `main.fixups.tsv` header
+    /// (the same identifier `dm/host/hle_cheats.c` matches Atmosphère `<build ID>.txt` cheat files against).
+    public static func readBuildID(from fixupsURL: URL) -> String? {
+        guard let text = try? String(contentsOf: fixupsURL, encoding: .utf8) else { return nil }
+        for rawLine in text.split(whereSeparator: \.isNewline) {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.hasPrefix("#") else { continue }
+            let fields = line.dropFirst().split(whereSeparator: \.isWhitespace)
+            guard fields.count >= 2, fields[0] == "BUILD_ID" else { continue }
+            let raw = fields[1]
+            guard raw.count >= 16 else { return nil }
+            let prefix = String(raw.prefix(16)).uppercased()
+            guard prefix.allSatisfy({ $0.isASCII && $0.isHexDigit }) else { return nil }
+            return prefix
+        }
+        return nil
+    }
+
+    private static func readProgramBuildIDs(in dmURL: URL) -> [String] {
+        var ids: [String] = []
+        if let primary = readBuildID(from: dmURL.appendingPathComponent("main.fixups.tsv")) {
+            ids.append(primary)
+        }
+        let fm = FileManager.default
+        if let entries = try? fm.contentsOfDirectory(atPath: dmURL.path) {
+            let subPrograms = entries
+                .compactMap { name -> (Int, String)? in
+                    guard name.hasPrefix("p"), let num = Int(name.dropFirst()), num > 0 else { return nil }
+                    return (num, name)
+                }
+                .sorted { $0.0 < $1.0 }
+            for (_, dirName) in subPrograms {
+                let subFixups = dmURL.appendingPathComponent(dirName, isDirectory: true).appendingPathComponent("main.fixups.tsv")
+                if let subID = readBuildID(from: subFixups), !ids.contains(subID) {
+                    ids.append(subID)
+                }
+            }
+        }
+        return ids
     }
 }

@@ -42,6 +42,7 @@ struct GameDetailView: View {
     @State private var prewarmUpload = true
     @State private var prewarmStatus: String?
     @State private var updatingPrewarm = false
+    @State private var copiedBuildID: String?
 
     private var isRunning: Bool {
         state.runningGameIDs.contains(game.id)
@@ -117,6 +118,19 @@ struct GameDetailView: View {
                     Text("v\(game.version)")
                     Text("·")
                     Text(game.titleID).textSelection(.enabled)
+                    if let buildID = game.buildID {
+                        Text("·")
+                        HStack(spacing: 4) {
+                            Text("build \(buildID)").textSelection(.enabled)
+                            Button {
+                                copyBuildID(buildID)
+                            } label: {
+                                Image(systemName: copiedBuildID == buildID ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.plain)
+                            .help(copiedBuildID == buildID ? "Copied" : "Copy build ID (\(buildID))")
+                        }
+                    }
                     if let chain = game.chain {
                         Text("·")
                         Text("chain \(chain)")
@@ -542,6 +556,54 @@ struct GameDetailView: View {
             .padding(.horizontal, 20)
             .padding(.top, 14)
 
+            if !game.programBuildIDs.isEmpty {
+                HStack(spacing: 10) {
+                    if game.programBuildIDs.count == 1, let buildID = game.buildID {
+                        Text("This game: v\(game.version) · build \(buildID)")
+                            .font(.callout.monospaced())
+                            .textSelection(.enabled)
+                        Spacer()
+                        Button {
+                            copyBuildID(buildID)
+                        } label: {
+                            Label(copiedBuildID == buildID ? "Copied" : "Copy Build ID",
+                                  systemImage: copiedBuildID == buildID ? "checkmark" : "doc.on.doc")
+                        }
+                        .controlSize(.small)
+                    } else {
+                        VStack(alignment: .leading, spacing: 6) {
+                            Text("This game: v\(game.version) · \(game.programBuildIDs.count) programs")
+                                .font(.callout.monospaced())
+                            HStack(spacing: 8) {
+                                ForEach(game.programBuildIDs, id: \.self) { bid in
+                                    HStack(spacing: 4) {
+                                        Text(bid)
+                                            .font(.caption.monospaced())
+                                            .textSelection(.enabled)
+                                        Button {
+                                            copyBuildID(bid)
+                                        } label: {
+                                            Image(systemName: copiedBuildID == bid ? "checkmark" : "doc.on.doc")
+                                                .font(.caption)
+                                        }
+                                        .buttonStyle(.plain)
+                                        .help(copiedBuildID == bid ? "Copied" : "Copy build ID (\(bid))")
+                                    }
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(.quaternary, in: Capsule())
+                                }
+                            }
+                        }
+                        Spacer()
+                    }
+                }
+                .padding(.horizontal, 12)
+                .padding(.vertical, 8)
+                .background(.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                .padding(.horizontal, 20)
+            }
+
             if cheatsOverview?.safeModeFlagPresent == true {
                 HStack(spacing: 8) {
                     Image(systemName: "exclamationmark.shield.fill").foregroundStyle(.orange)
@@ -554,17 +616,41 @@ struct GameDetailView: View {
             }
 
             if let overview = cheatsOverview, !overview.buildFiles.isEmpty {
+                let sortedFiles = overview.buildFiles.sorted { lhs, rhs in
+                    let lm = game.matchesCheatBuildID(lhs.buildID)
+                    let rm = game.matchesCheatBuildID(rhs.buildID)
+                    if lm != rm { return lm }
+                    return lhs.buildID.localizedCaseInsensitiveCompare(rhs.buildID) == .orderedAscending
+                }
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
-                        ForEach(overview.buildFiles) { buildFile in
+                        ForEach(sortedFiles) { buildFile in
+                            let knownBuild = !game.programBuildIDs.isEmpty
+                            let isThisGame = knownBuild && game.matchesCheatBuildID(buildFile.buildID)
                             GroupBox {
                                 VStack(alignment: .leading, spacing: 8) {
-                                    HStack {
+                                    HStack(spacing: 8) {
                                         Text("Build \(buildFile.buildID)")
                                             .font(.headline.monospaced())
+                                        if knownBuild {
+                                            Text(isThisGame ? "This game" : "Another version")
+                                                .font(.caption2.weight(.semibold))
+                                                .padding(.horizontal, 7)
+                                                .padding(.vertical, 2)
+                                                .background(
+                                                    (isThisGame ? Color.green : Color.orange).opacity(0.16),
+                                                    in: Capsule()
+                                                )
+                                                .foregroundStyle(isThisGame ? .green : .orange)
+                                        }
                                         Spacer()
                                         let enabledCount = buildFile.entries.filter { $0.kind == .cheat && $0.enabled }.count
                                         Text("\(enabledCount) active")
+                                            .font(.caption)
+                                            .foregroundStyle(.secondary)
+                                    }
+                                    if knownBuild && !isThisGame {
+                                        Text("Addresses in this file are for another version and will not load for this game.")
                                             .font(.caption)
                                             .foregroundStyle(.secondary)
                                     }
@@ -607,10 +693,11 @@ struct GameDetailView: View {
                     .padding(.bottom, 20)
                 }
             } else {
+                let fileHint = game.buildID.map { "\($0).txt" } ?? "<build ID>.txt"
                 ContentUnavailableView(
                     "No Cheat Files",
                     systemImage: "wand.and.stars",
-                    description: Text("Import an Atmosphère <build ID>.txt cheat file or drop files into ~/Library/Application Support/nxnative/\(game.titleID)/cheats/.")
+                    description: Text("Import an Atmosphère \(fileHint) cheat file or drop files into ~/Library/Application Support/nxnative/\(game.titleID)/cheats/.")
                 )
             }
         }
@@ -888,6 +975,18 @@ struct GameDetailView: View {
         }
         try? CheatsStore.writeEnabledKeys(enabledKeys, to: buildFile.enabledFileURL)
         reloadCheats()
+    }
+
+    private func copyBuildID(_ buildID: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(buildID, forType: .string)
+        copiedBuildID = buildID
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedBuildID == buildID {
+                copiedBuildID = nil
+            }
+        }
     }
 
     private func importCheatFile() {

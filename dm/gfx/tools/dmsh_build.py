@@ -585,11 +585,15 @@ def job_for(key, name, rec, w):
     extra = {}
     if dmsh_ampere.is_nvn2(rec[ci:]):
         # NVN2 (Switch 2): Ampere code (a 0x80-byte SPH for the graphics stages, then the instructions, control +0x38 long), which the translator's Ampere
-        # frontend reads (job arch sm86); its c1 segment lies between control +0x40 and +0x44. The NVN control fields the NVN1 branch reads (VertexA / B,
-        # transform feedback) are not in an NVN2 section; early fragment tests are, at +0x5b (early_fragment_tests, after both branches)
+        # frontend reads (job arch sm86); its c1 segment lies between control +0x40 and +0x44. NVN2 has its own transform feedback table and early fragment tests flag.
         c1 = dmsh_ampere.c1_segment(rec[ci:], code)
         code = code[:dmsh_ampere.inst_len(rec[ci:])]
         extra['arch'] = 'sm86'
+        if stage in ('vs', 'gs'):
+            try:
+                if tf := dmsh_ampere.transform_feedback(rec[ci:]): extra['tf'] = tf
+            except ValueError as e:
+                print(f'[RED] {key}: {e}: no capture entry point', flush=True)
         # Compute lays out c[0] per shader. The control section counts the words of all eight push blocks (+0xa9..+0xb0), then the entries in the uniform,
         # storage and texture tables (+0xb1..+0xb6). AMapC0 maps these to c[24] and the fixed driver tables. Graphics already uses the fixed tables.
         if stage == 'cs':
@@ -647,7 +651,7 @@ def tf_layout(key, ctl):
         if not 1 <= count <= 128 or any(not 0x20 <= x < 0x40 for x in locs) or any(not 1 <= n <= 4 for n in sizes) or strides[b] != 4 * sum(sizes):
             print(f'[RED] {key}: transform feedback buffer {b} has a layout of unknown form (stride {strides[b]}, outputs {locs}, components {sizes}): no capture entry point; see tf_layout', flush=True)
             return None
-        out.append({'stride': strides[b], 'outputs': [[o - 0x20, n] for o, n in zip(locs, sizes)]})
+        out.append({'stride': strides[b], 'outputs': [[o - 0x20, 0, n] for o, n in zip(locs, sizes)]})
     return out
 
 def vs_tf(src, tf, geometry=False):
@@ -666,8 +670,8 @@ def vs_tf(src, tf, geometry=False):
     for b, e in enumerate(tf):
         if not e: continue
         offset = 0
-        for o, n in e['outputs']:
-            for i, c in enumerate('xyzw'[:n]):
+        for o, start, n in e['outputs']:
+            for i, c in enumerate('xyzw'[start:start + n]):
                 value = f'as_type<uint>(out.{names[o]}.{c})' if o in names else ('0x3f800000u' if c == 'w' else '0u')
                 stores.append(f'dm_tf{b}[dm_tf.offset[{b}] / 4 + dm_linear * {e["stride"] // 4} + {offset + i}] = {value};')
             offset += n

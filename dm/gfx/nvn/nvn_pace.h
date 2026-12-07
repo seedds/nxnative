@@ -15,6 +15,14 @@ static inline uint64_t nvn_pace(nvn_pacer *p, uint64_t now, uint64_t period) {
     return 0;
 }
 
+// An explicit present rate's frame-start deadline (DM_PRESENT_HZ > 0: the launcher's 120 pacer choice; hle_nvn.c acq_pace_do). `due` is the start time the last
+// frame was paced to plus one period, `due_period` the period it was built with (0 = none, as on a fresh window). Returns this frame's start: the previous deadline
+// while the frame is on time or less than a period late, so the deadline advances by exactly one period a frame and never drifts; a fresh window, a new period
+// (the Frame rate row changed), or more than one period behind restarts it one period out, so a hitch is not paid back with a burst of short frames.
+static inline uint64_t nvn_start_due(uint64_t due, uint64_t due_period, uint64_t now, uint64_t period) {
+    return due_period == period && due && now <= due + period ? due : now + period;
+}
+
 // A frame that something other than this beat paced (the display link's ticks, or no pacing at all: present interval 0): the beat follows it and restarts at its present.
 // The beat is only a clock while the caller waits for it. Stepped by the period for frames it did not pace, it ran ahead of real time whenever presents came faster than the
 // period, without bound (Ocarina of Time on a 120 Hz variable-refresh link: 27.6 s ahead after 18,000 frames), and the fallback that waits for the beat when the display link

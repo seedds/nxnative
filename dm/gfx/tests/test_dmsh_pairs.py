@@ -24,7 +24,7 @@ import shader_cache
 
 def builder():
     # Use production functions without the CLI's translator/profile initialization.
-    names = {'load_pairs', 'partner_inputs', 'vs_pad', 'shader_key', 'pair_keyed', 'output', 'label_dir'}
+    names = {'load_pairs', 'partner_inputs', 'vs_pad', 'shader_key', 'pair_keyed', 'output', 'label_dir', 'stage_dir'}
     tree = ast.parse((TOOLS / 'dmsh_build.py').read_text())
     import dmsh_entry
     ns = dict(collections=collections, os=os, re=re, sys=sys, hashlib=hashlib, vs_depth=dmsh_entry.vs_depth)
@@ -80,7 +80,7 @@ class Pairing(unittest.TestCase):
         self.store = shader_cache.Store(self.root / 'cas.db')
         self.addCleanup(self.store.close)
         self.ns.update(out=str(self.root), PAIRS=self.ns['load_pairs'](self.g, self.package),
-                       STORE=self.store, STAGE='stage/test', want=set())
+                       STORE=self.store, STAGE='stage/test', STAGE_DIR={}, want=set())
         for key, loc in [('f0', 0), ('f1', 1), ('f6', 6)]:
             src = pixel(loc)
             if not loc: src = src.replace('    float4 missing [[user(locn0)]];\n', '').replace('in.v0 + in.missing', 'in.v0')

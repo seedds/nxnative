@@ -20,14 +20,16 @@ REPO = Path(__file__).resolve().parents[2]
 DEFAULT_DIRS = ('dm/tools/tests', 'dm/ios/tests', 'dm/gfx/tests')
 
 # Conservative detector for test files that need macOS, Xcode/Metal, native macOS tool binaries
-# (dmsh_xlate, spirv-cross, nx_extract), .NET, clang/make, or Homebrew shader tools. Anything matching
+# (dmsh_xlate, spirv-cross, nx_extract), .NET, clang/make/C++ compilation, macOS system libraries/tools/fonts
+# (CommonCrypto/libSystem, xattr, APFS pack_ipa, macOS fonts), or Homebrew shader tools. Anything matching
 # runs on the macOS runner; everything else is pure Python and can run on Linux (ubuntu-24.04).
 MACOS_TEST_RE = re.compile(
     r'darwin|xcrun|xcodebuild|swiftc|codesign|plutil|hdiutil|sips|iconutil|osascript|'
     r'DMSH_TEST_XLATE|dmsh_xlate|spirv_cross|spirv-val|glslang|dotnet|nx_extract|'
     r'pack_app|launcher\.c|compile_check|build_smoke|AppKit|Foundation|MetalToolchain|'
     r'\bclang\b|\bmake\b|yaz0\.c|libyaz0|DYLD_|otool|lipo|dsymutil|install_name_tool|'
-    r'dmsh_build|dmsh_pch|pso_offline|own_compilers|host_msl|has_sdk|test_dmsh_'
+    r'dmsh_build|dmsh_pch|pso_offline|own_compilers|host_msl|has_sdk|test_dmsh_|'
+    r'libSystem|CCCrypt|\bxattr\b|\blzham\b|pack_ipa|macos_fonts|/System/Library/Fonts|/Library/Fonts'
 )
 
 

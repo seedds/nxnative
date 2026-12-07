@@ -115,8 +115,19 @@ class RunToolTests(unittest.TestCase):
         self.assertGreater(len(portable), 50)
         self.assertGreater(len(macos), 50)
         self.assertIn('dm/tools/tests/test_docs.py', portable)
-        self.assertIn('dm/tools/tests/test_nsp_mac_app.py', macos)
-        self.assertIn('dm/ios/tests/test_launcher_storage.py', macos)
+        self.assertIn('dm/tools/tests/test_nsp_work_dir.py', portable)
+        for path in (
+            'dm/tools/tests/test_nsp_mac_app.py',
+            'dm/ios/tests/test_launcher_storage.py',
+            'dm/ios/tests/test_pack_ipa.py',
+            'dm/tools/tests/test_easf.py',
+            'dm/tools/tests/test_make_shared_fonts.py',
+            'dm/tools/tests/test_rpf6.py',
+            'dm/tools/tests/test_split_datnx.py',
+            'dm/tools/tests/test_tree_tar.py',
+            'dm/tools/tests/test_uepak_iostore.py',
+        ):
+            self.assertIn(path, macos)
 
 
 if __name__ == '__main__':

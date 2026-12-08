@@ -12,7 +12,9 @@ The shared Frostbite reader extracts `CompiledBytecode` resources from the `Data
 
 ## Frame rate
 
-The profile preserves the game's native 30 FPS pacing. On an Apple M6 Mac mini running macOS 27.2.1, the game rendered at 1920 × 1080 into a 2560 × 1440 window drawable. First-run setup and the Atlanta United–Orlando City match each submitted 450 frames in a 15-second sample (30.0 FPS). Metal presented 400 setup frames (26.7 FPS) and 415 match frames (27.7 FPS). The display link dropped the remaining frames while merging queued frames. In the match, the submission interval was 33.27 ms at the median and 34.92 ms at the 95th percentile.
+The profile defaults to 60 FPS through the shared Frostbite timing path. The host discovers `SimulationTimeSettings` and the frame regulator from Frostbite's reflected names and code structure. The engine's interval readback remains native, and the host presents at the engine target it can apply. `DM_FPS_TARGET=0` restores native 30 FPS pacing. [Frostbite's simulation rate](../../../docs/reference/frame-rate.md#frostbites-simulation-rate-found-by-name)
+
+In 15-second samples of Atlanta United vs. Orlando City at Mercedes-Benz Stadium on an Apple M6 Mac mini (macOS 27.2.1, 1920 × 1080 game render, 2560 × 1440 drawable), the stock port submitted 30.0 FPS and displayed 27.7 FPS. With the new profile default, it submitted 59.3 FPS and displayed 58.5 FPS. Median submission interval went from 33.27 ms to 16.68 ms. The 60 FPS match clock advanced from 1:31 to 2:19 in 6.44 real seconds, consistent with the six-minute half, and the player confirmed the speed felt right. Both runs used the same development shader chain. The stock override also restored 30.0 submitted FPS in the title menu.
 
 ## Mac testing
 

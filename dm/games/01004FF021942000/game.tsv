@@ -30,3 +30,6 @@ shader_groups	/Data/=data /Patch/=patch
 shader_note	EA SPORTS FC 26 shaders: Frostbite CompiledBytecode resources
 # The renderer shares control sections that differ only in these GLSLC compile bytes.
 shader_key_skip	0x7d0+0x18
+
+# The shared Frostbite locator finds the simulation settings and frame regulator at runtime.
+fps_target	60

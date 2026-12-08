@@ -46,10 +46,11 @@ Motion aiming works with a pair of original (Switch 1) Joy-Cons, clean and 1 to 
 The work folder's `run/drive.sh <name> <secs> "<sec> <control line>"…` boots in a window with the HUD, raises it and appends control lines (`A~0.1`, `LUp~4`, `shot <path>`, `passdump 1`, `texdump <path with %d>`). With the save at the start of the dialogue, four presses of A get to the beach at about 75 s. `DM_NVN_SHOT=<frames>:<relative path>` takes consecutive frames: the path must have no space, as the driver's environment is split on them.
 
 The [regression route](smoke.tsv) and the `slosher-hub` [benchmark route](bench.tsv) start from a fixed hub save with the Slosher equipped and the default camera.
-Create a separate test save from an empty directory with `DM_SAVE_SYNC=0` and `DM_SAVE` pointing to that directory.
-Progress to the hub, equip the Slosher at the spawn, disable motion controls for TV/tabletop mode, then save and quit.
-Copy only this test save to `<NSP folder>/saves/slosher-hub`.
-Do not use a gameplay save or enable cloud sync while creating the fixture.
+Create a separate test save, or duplicate an existing save after gameplay and save sync have stopped.
+Use `DM_SAVE_SYNC=0` and set `DM_SAVE` to the isolated test directory.
+At the hub spawn, equip the Slosher, disable motion controls for TV/tabletop mode and reset the hub ink through Options, Clean Up.
+Save and quit, then copy the prepared test save to `<NSP folder>/saves/slosher-hub`.
+Keep the original gameplay save unchanged.
 Keep this fixture local and use the same bytes for both revisions.
 The runners copy the fixture for each run and disable cloud-save sync.
 The route alternates bucket attacks with ink refills without moving the player or camera.
@@ -64,11 +65,33 @@ python3 scripts/bench.py "<NSP folder>/0400380020056000_build" \
   --env DM_OPMODE=1 --env DM_FOCUS_KEEP=1 --env DM_WINDOW_TOP=1 --runs 3
 ```
 
+On 2026-12-08, the full check passed for baseline `9e15b0cd42d1` and candidate `63ce84c87660` on an M4 MacBook Air with 32 GB RAM, macOS 27.0.1 and chain `678ec29da40b` ([validation record](validated.tsv)).
+The character in the frozen fixture holds a level 26 Polyethylene Slosher with three stars.
+Each revision ran twice for 300 seconds.
+
+| Revision | Run | FPS | Frame p99 (ms) |
+|---|---|---|---|
+| Baseline | 1 | 37.2 | 34.01 |
+| Baseline | 2 | 40.5 | 32.17 |
+| Candidate | 1 | 35.0 | 35.68 |
+| Candidate | 2 | 38.0 | 35.60 |
+
+All four runs reached frame 3,000 before 210 seconds and logged no `[RED]` lines, crashes or hangs.
+The runner excluded a candidate attempt because macOS suppressed the display link during measurement.
+The accepted retry briefly lost window visibility twice during warmup, ending before 137 seconds; its measurement started at 184.8 seconds.
+All accepted measurement windows had positive on-screen intervals for more than 98% of frames and no `window covered` events.
+Window placement changed between monitors during candidate warmup; both monitors reported 60 Hz and 2x scaling.
+Treat these numbers as route calibration within the harness tolerances.
+
+The 2026-12-08 check used a local 104-row prewarm list recorded by a calibration of this route.
+Both revisions used `DM_PSO_MANIFEST` to select that list and reused one isolated pipeline archive after prebuilding all 22,150 shader pairs.
+Whole-game prewarming approached the available disk limit.
+
 Keep the game window visible throughout each measurement.
 The host logs `window covered` when macOS suppresses its display link, which invalidates frame-time comparisons.
 This route covers sustained hub rendering and Slosher effects.
 Tutorial stages and boss fights need separate routes.
-The reported gameplay slowdown still needs a matched baseline and candidate comparison.
+The reported slowdown still needs a comparison between a known good build and an affected build.
 
 ## Open
 

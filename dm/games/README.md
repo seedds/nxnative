@@ -70,7 +70,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [Atelier Ryza 2: Lost Legends & the Secret Fairy DX](01004D5023B32000/README.md) | `01004D5023B32000` | 1.1.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](01004D5023B32000/README.md#frame-rate) |
 | [Atelier Ryza 3: Alchemist of the End & the Secret Key](010095E018944000/README.md) | `010095E018944000` | 1.6.0 | 14.3.0 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](010095E018944000/README.md#frame-rate-and-memory) |
 | [Atelier Ryza: Ever Darkness & the Secret Hideout DX](0100199023B2E000/README.md) | `0100199023B2E000` | 1.2.0 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100199023B2E000/README.md#frame-rate-and-memory) |
-| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](0100544020572000/README.md) | `0100544020572000` | 1.2.1 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | — |
+| [Atelier Yumia: The Alchemist of Memories & the Envisioned Land](0100544020572000/README.md) | `0100544020572000` | 1.2.1 | 18.3.2 | Gust's engine on Koei Tecmo's KTGL | NVN | [60 fps target](0100544020572000/README.md#frame-rate) |
 | [Avatar Legends: The Fighting Game](0100CBB027BA4000/README.md) | `0100CBB027BA4000` | 1.0.5 | 21.4.1 | Abare Engine, bgfx, FMOD | NVN | — |
 | [Axiom Verge](0100052004384000/README.md) | `0100052004384000` | 1.0.3 | 4.4.0 | MonoGame (C# → C++ by BRUTE) | NVN | — |
 | [Baba Is You](01002CD00A51C000/README.md) | `01002CD00A51C000` | 1.0.12 | 19.3.3 | Multimedia Fusion 2 game on MP2 Games' runtime (Lua) | NVN | — |
@@ -425,6 +425,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [SteamWorld Dig 2](0100CA9002322000/README.md) | `0100CA9002322000` | 4.1.1 | 3.4.0 | Image & Form's own engine (SteamWorld) | NVN | — |
 | [SteamWorld Heist II](010089C01E9CA000/README.md) | `010089C01E9CA000` | 1.5.1 | 17.5.6 | Thunderful's own engine (SteamWorld) | NVN | — |
 | [SteamWorld Heist: Ultimate Edition](010016100A186000/README.md) | `010016100A186000` | 2.2.1 | 4.5.0 | Image & Form's own engine (SteamWorld) | NVN | — |
+| [Stellar Blade Complete Edition](0400341027E14000/README.md) | `0400341027E14000` | 1.0.0 (Switch 2, Mac development opening) | 21.4.0 (Ounce) | Unreal Engine 4.26.2, Bink 2 | NVN2 | — |
 | [stitch.](010025801CEA8000/README.md) | `010025801CEA8000` | 1.2 | 21.4.4 | Unity 6000.0.68f1 IL2CPP, FMOD | NVN | [60 fps target](010025801CEA8000/README.md#frame-rate) |
 | [STORY OF SEASONS: Friends of Mineral Town](0100ED400EEC2000/README.md) | `0100ED400EEC2000` | 1.0.5 | 8.2.0 | — | NVN | — |
 | [STORY OF SEASONS: Grand Bazaar](0100DAE01E4C8000/README.md) | `0100DAE01E4C8000` | 1.5.0 | 18.3.5 | Unity 6000.0.28f1 IL2CPP, CRIWARE | NVN | [60 fps target](0100DAE01E4C8000/README.md#frame-rate) |

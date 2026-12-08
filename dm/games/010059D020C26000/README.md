@@ -12,16 +12,19 @@ The opening of New York City, “Road to Annihilation,” averaged 59.96 fps ove
 
 ## Shaders
 
-The merged RomFS contains 15 `.fxb` effect files. The game creates SPIR-V modules at runtime. The NSP script uses [the capture list](vk_capture.tsv) to wait for the four modules generated before the licence prompt. The first launch past the prompt captured one more fragment shader (`3d6296bf81fb83cf`). All five translated for the Mac, and the first mission's opening requested no further modules.
-
-For a fresh development build, add `DM_VK_CAPTURE='<build directory>/extract/v589824/vk_capture'` to the printed Mac run command before the `dmhost` executable. Proceed through the licence prompt to the campaign menu, then quit. Rerun the NSP script with `--platform mac` to translate the additional captured shader. An existing capture of all five is reused on subsequent builds.
+The merged RomFS contains `.fxb` effect files (13 in base `v0`, 14 in `1.0.6`, 15 in `1.10`) plus stock FNA effects embedded in `main`. FNA3D / MojoShader translates them to SPIR-V and creates Vulkan shader modules lazily on first draw. The NSP script uses [the capture list](vk_capture.tsv) to capture startup modules into `vk_shaders.metallib`; any gameplay or update shader absent from the offline library is translated and compiled on demand by the host's [Vulkan runtime SPIR-V fallback](../../../docs/reference/rendering.md#vulkan-runtime-spir-v-fallback).
 
 ## Mac route
 
 Use the base NSP and `v589824` with the NSP script's `--platform mac`. Run the printed development command with `DM_METAL_HUD=1` for the HUD. At the title screen press A (J on the Mac keyboard), review the licence on a fresh save, and dismiss any announcements. Choose **Campaign**, **New Game**, **No** at the prologue prompt, then **New York City**. Confirm Captain America and Nova to start the mission.
 
+- 2026-12-08, MacBook Pro M4 Pro: update `1.0.6` (`v327680`) built with only two offline startup shaders; Stage 1 gameplay compiled the three additional gameplay modules (`2ae3c4521ead02c0`, `f301c86b4b626bd7`, `3d6296bf81fb83cf`) on demand via the runtime SPIR-V fallback, rendering Nova and the HUD with 0 skipped draws and 0 `[RED]` lines across 3,000 frames.
+
+## Found on this game
+
+- **Vulkan runtime SPIR-V fallback** (`dm/gfx/vk/vk_spirv.cpp`, `dm/gfx/vk/hle_vk.m`): translates and compiles SPIR-V modules absent from `vk_shaders.metallib` on demand on both macOS and iOS; [Vulkan runtime SPIR-V fallback](../../../docs/reference/rendering.md#vulkan-runtime-spir-v-fallback) (resolved [issue #3830](https://github.com/seedds/nxnative/issues/3830)).
+
 ## Open
 
 - The prologue, later campaign sections, local co-op and DLC characters are untested. The bundled EOS module logged a missing overlay file and network timeouts. Online play is untested.
-- A player using the older build `1.0.0.11890` in a Mac app reported invisible heroes. The log shows skipped draws with two additional missing shader keys, `28292666d988be3d` and `f70244b505683e90`. [Issue #3830](https://github.com/seedds/nxnative/issues/3830)
-- The base build and iOS are untested. The compact-region run checks address sizing on macOS.
+- Base build `1.0.0.11890` (`v0`) on the reporter's Mac app and iOS are awaiting retest; the compact-region run checks address sizing on macOS.

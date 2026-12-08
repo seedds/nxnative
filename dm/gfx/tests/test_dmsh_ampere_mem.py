@@ -186,6 +186,16 @@ class Suatom(Translated):
         self.assertIn('atomic_fetch_or', msl)
         self.assertIn('cp_i_cb3_', msl)
 
+    def test_signed_buffer_image_reductions(self):
+        # SURED.D.1D_BUFFER.MIN/MAX.S32, with a negative value and the handle in R12.
+        code = inst(*self.MOV_R12_C3) + inst(0x000fe20000000f00, 0xfffffffe00077802)
+        code += inst(0x000fe2000090e20c, 0x20000007060073a0)
+        code += inst(0x000fe2000110e20c, 0x20000007060073a0) + inst(*EXIT)
+        msl = self.translate(code, atomics=True)
+        self.assertRegex(msl, r'texture_buffer<int, access::read_write> cp_i\w*_r32i')
+        for op in ('min', 'max'):
+            self.assertRegex(msl, rf'_r32i\.atomic_fetch_{op}\([^\n]*-2')
+
     def test_sured_takes_its_operation(self):   # SURED.OR.U32 as Yoshi and the Mysterious Book's compute shaders encode it, in bank 3
         self.assertIn('atomic_fetch_or', self.translate(inst(0x000fe2000310e000, 0xa0c002010800759f) + inst(*EXIT)))
 

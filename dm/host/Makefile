@@ -29,7 +29,7 @@ endif
 SRC=main.c loader.c hle.c crash.c probe.c thread.c save_sync.c save_sync_apple.m session_events.c memstat.m haptics_apple.m audio_input.c audio_input_mac.m audio_input_dualsense_mac.m dualsense_mic_mac.c pad_switch2_apple.m lan_discovery.m hle_ssl_apple.m $(sort $(wildcard hle_*.c)) front_mac.m web_apple.m entry.S
 # NVN null device + nn::vi + the Vulkan layer (dm/gfx/)
 # Sources under dm/gfx, dm/gfx/nvn, dm/gfx/tex, dm/gfx/vk and dm/gfx/gl are included by wildcard (tests/ and metal/ do not go into the host): adding a file does not touch this line
-GFX=$(sort $(wildcard ../gfx/*.c ../gfx/nvn/*.c ../gfx/nvn/*.m ../gfx/nvn/*.S ../gfx/tex/*.c ../gfx/tex/*.m ../gfx/vk/*.m ../gfx/gl/*.m))
+GFX=$(sort $(wildcard ../gfx/*.c ../gfx/nvn/*.c ../gfx/nvn/*.m ../gfx/nvn/*.S ../gfx/tex/*.c ../gfx/tex/*.m ../gfx/vk/*.m ../gfx/vk/*.cpp ../gfx/gl/*.m))
 # Third party: libvpx ships the VP8 and VP9 decoder sources (movie decoding, hle_movie.c), with its configuration headers in config/ (arm64, shared by Mac and iOS). Built separately into a static library, file by file, so host changes do not recompile it
 VPX=../third_party/libvpx
 VPX_SRC=$(sort $(shell find $(VPX) -name '*.c'))
@@ -64,6 +64,17 @@ gen/opus/%.o: $(OPUS)/%.c $(OPUS_H) ../mac/min_os.mk
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang -O2 -g -mmacosx-version-min=$(MACOS_MIN) -fvisibility=hidden $(OPUS_DEFS) -I$(OPUS) -I$(OPUS)/include -I$(OPUS)/celt -I$(OPUS)/silk -I$(OPUS)/src -c $< -o $@
 $(OPUS_LIB): $(OPUS_OBJ)
+	rm -f $@; ar rcs $@ $^
+# Third party: SPIRV-Cross core + MSL subset for runtime SPIR-V -> MSL fallback in the Vulkan layer (dm/gfx/vk/vk_spirv.cpp)
+SPIRV_CROSS=../third_party/spirv-cross
+SPIRV_CROSS_SRC=$(sort $(wildcard $(SPIRV_CROSS)/*.cpp))
+SPIRV_CROSS_OBJ=$(patsubst $(SPIRV_CROSS)/%.cpp,gen/spirv_cross/%.o,$(SPIRV_CROSS_SRC))
+SPIRV_CROSS_LIB=gen/spirv_cross/libspirv_cross.a
+SPIRV_CROSS_H=$(sort $(wildcard $(SPIRV_CROSS)/*.h $(SPIRV_CROSS)/*.hpp))
+gen/spirv_cross/%.o: $(SPIRV_CROSS)/%.cpp $(SPIRV_CROSS_H) ../mac/min_os.mk
+	@mkdir -p $(dir $@)
+	$(CCACHE) clang++ -O2 -g -std=c++17 -mmacosx-version-min=$(MACOS_MIN) -fvisibility=hidden -I$(SPIRV_CROSS) -c $< -o $@
+$(SPIRV_CROSS_LIB): $(SPIRV_CROSS_OBJ)
 	rm -f $@; ar rcs $@ $^
 # The host's own Metal shaders (dm/gfx/msl/*.metal) compiled for MSL_SDK into gen/msl-<sdk>/host_msl_gen.h (dm/gfx/tools/host_msl.py; dm/gfx/nvn/host_msl.m loads them), so the host
 # compiles no MSL at run time. The iOS build (dm/ios/tools/gen_build.py) makes it with MSL_SDK=iphoneos, for the app's deployment target (MSL_MIN_iphoneos, as project.yml)
@@ -101,11 +112,15 @@ HOST_BIN = gen/$(GAME)/dmhost
 $(OBJ_DIR)/host/%.o: % Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
+HOST_CXXFLAGS = $(CFLAGS) -std=c++17 -I$(SPIRV_CROSS)
+$(OBJ_DIR)/gfx/%.cpp.o: ../gfx/%.cpp Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
+	@mkdir -p $(dir $@)
+	$(CCACHE) clang++ $(HOST_CXXFLAGS) -MMD -MP -c $< -o $@
 $(OBJ_DIR)/gfx/%.o: ../gfx/% Makefile ../mac/min_os.mk | $(GAME_H) $(MSL_H)
 	@mkdir -p $(dir $@)
 	$(CCACHE) clang $(HOST_CFLAGS) -MMD -MP -c $< -o $@
-$(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) Makefile ../mac/min_os.mk
-	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(HOST_FRAMEWORKS)
+$(HOST_BIN): $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) Makefile ../mac/min_os.mk
+	clang $(HOST_CFLAGS) -o $@ $(HOST_OBJ) $(VPX_LIB) $(DAV1D_LIB) $(OPUS_LIB) $(SPIRV_CROSS_LIB) -lc++ $(HOST_FRAMEWORKS)
 	./$@ --check-tables || { rm -f $@; exit 1; }
 	dsymutil $@
 ifneq ($(strip $(GAME)),)

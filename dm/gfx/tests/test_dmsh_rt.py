@@ -85,9 +85,11 @@ class Writer:
         self.put('QI', 22, 33)
 
 
-def fixture(*, entries=((('start', 'resume'), 0, 96),), resource_name='parameters'):
+def fixture(*, entries=((('start', 'resume'), 0, 96),), resource_name='parameters', versioned=False):
     """Hand-built small serializer input with deliberately non-title values."""
     w = Writer()
+    if versioned:
+        w.put('I', 2)
     w.data.extend(bytes(range(16)))
     w.blob()
     w.align(8)
@@ -156,6 +158,12 @@ def replace(data, offset, fmt, *values):
 
 
 class RtMetadata(unittest.TestCase):
+    def test_version_tag_precedes_the_same_fingerprint(self):
+        meta, code, marks = fixture(versioned=True)
+        module = parse_module(meta, code, expected_fingerprint=bytes(range(16)))
+        self.assertEqual(module.entries[0].fields_offset, marks['entry0'])
+        self.assertEqual(tuple(region.name for region in module.regions), ('start', 'resume'))
+
     def test_numeric_requirements_resources_and_opaque_fields(self):
         meta, code, marks = fixture()
         module = parse_module(meta, code, expected_fingerprint=bytes(range(16)))

@@ -933,10 +933,11 @@ class Patches(unittest.TestCase):
         import subprocess
         from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
 
-        # Multi-word cut (movz+movk) and single-word cut (orr->movz), mirroring sword_shield_scheduler.
+        # An equal-length multi-word cut and a one-word cut with a longer replacement.
         old_pair = (0x52940ac9, 0x72a03f89)  # mov w9, #0xa056; movk w9, #0x1fc, lsl #16 (33,333,334)
         new_pair = (0x528a0569, 0x72a01fc9)  # mov w9, #0x502b; movk w9, #0xfe, lsl #16  (16,666,667)
-        old_sel, new_sel = 0x320003e2, 0x52800002  # orr w2, wzr, #1 -> mov w2, #0
+        old_sel = 0x320003e2  # orr w2, wzr, #1
+        new_sel = (0x52800002, NOP)  # mov w2, #0; nop
         img = image({
             0x100: [NOP, old_pair[0], old_pair[1], RET],
             0x200: [old_sel, RET],
@@ -948,7 +949,7 @@ class Patches(unittest.TestCase):
         old_pair_hex = struct.pack('<2I', *old_pair).hex()
         new_pair_hex = struct.pack('<2I', *new_pair).hex()
         old_sel_hex = struct.pack('<I', old_sel).hex()
-        new_sel_hex = struct.pack('<I', new_sel).hex()
+        new_sel_hex = struct.pack('<2I', *new_sel).hex()
 
         # Validation: rejects non-bool, alias_only+fps_60, PC-relative original or replacement, and interior branch target.
         for bad in (
@@ -956,6 +957,9 @@ class Patches(unittest.TestCase):
             {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'alias_only': True, 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
             {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, '01000014', new_sel_hex, 'r')]},  # b +4 in original
             {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '01000014', 'r')]},  # b +4 in replacement
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '', 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '02', 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
         ):
             with self.assertRaises(ValueError):
                 validate(bad)
@@ -1009,7 +1013,7 @@ class Patches(unittest.TestCase):
             # Check both sites branch to patch-area trampolines (with NOP in the second word of the 8-byte cut).
             for site, nwords, new_ws, orig_ws in (
                 (0x104, 2, new_pair, old_pair),
-                (0x200, 1, (new_sel,), (old_sel,)),
+                (0x200, 1, new_sel, (old_sel,)),
             ):
                 site_ins = list(md.disasm(patched[site:site + 4 * nwords], site))
                 self.assertEqual(site_ins[0].mnemonic, 'b')

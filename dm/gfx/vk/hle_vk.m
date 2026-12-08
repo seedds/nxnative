@@ -20,6 +20,7 @@
 #include "../nvn/nvn_mtl.h"
 #include "../nvn/nvn_dbnd.h"
 #import "../nvn/host_msl.h"
+#include "vk_spirv.h"
 #include <vulkan/vulkan_core.h>
 #include <vulkan/vulkan_vi.h>
 #import <Metal/Metal.h>
@@ -376,7 +377,142 @@ struct VkImage_T { __strong id<MTLTexture> tex; const fmt_t *f; VkFormat fmt; Vk
                   int swap; };   // one of a swap chain's images: the swap chain owns it
 struct VkImageView_T { __strong id<MTLTexture> tex; VkImage img; };
 struct VkSampler_T { __strong id<MTLSamplerState> s; __strong VkSamplerMetal *ref; };
-struct VkShaderModule_T { const shinfo *si; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
+typedef struct {
+    shinfo info;
+    __strong id<MTLLibrary> lib;        // compiled Metal library for this entry
+    __strong id<MTLLibrary> dual_lib;   // lazily compiled dual-source variant library
+    char *msl_dual;                     // dual-source MSL source (NULL if not applicable)
+    int tried_dual;
+} rt_sh_entry;
+typedef struct vk_rt_mod {
+    char key[17];
+    int nentries;
+    rt_sh_entry *entries;
+    struct vk_rt_mod *next;
+} vk_rt_mod;
+static pthread_mutex_t g_rt_mu = PTHREAD_MUTEX_INITIALIZER;
+static vk_rt_mod *g_rt_head;
+
+static MTLCompileOptions *rt_compile_options(void) {
+    MTLCompileOptions *opts = [MTLCompileOptions new];
+    opts.languageVersion = MTLLanguageVersion2_3;
+    opts.preserveInvariance = YES;
+    if (@available(macOS 15.0, iOS 18.0, *)) opts.mathMode = MTLMathModeRelaxed;
+    else {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        opts.fastMathEnabled = NO;
+#pragma clang diagnostic pop
+    }
+    return opts;
+}
+static vk_rt_mod *rt_mod_find_locked(const char *key) {
+    for (vk_rt_mod *r = g_rt_head; r; r = r->next) if (!memcmp(r->key, key, 16)) return r;
+    return NULL;
+}
+static void rt_mod_free(vk_rt_mod *r) {
+    if (!r) return;
+    for (int i = 0; i < r->nentries; i++) {
+        r->entries[i].lib = nil;
+        r->entries[i].dual_lib = nil;
+        free(r->entries[i].info.res);
+        free(r->entries[i].msl_dual);
+    }
+    free(r->entries);
+    free(r);
+}
+static rt_sh_entry *rt_entry_of(vk_rt_mod *rt, const shinfo *s) {
+    if (!rt || !s) return NULL;
+    for (int i = 0; i < rt->nentries; i++) if (&rt->entries[i].info == s) return &rt->entries[i];
+    return NULL;
+}
+static vk_rt_mod *rt_shader_get(const char *key, const void *code, size_t code_size, char errbuf[256]) {
+    pthread_mutex_lock(&g_rt_mu);
+    vk_rt_mod *hit = rt_mod_find_locked(key);
+    pthread_mutex_unlock(&g_rt_mu);
+    if (hit) return hit;
+
+    vk_spirv_result res;
+    if (!vk_spirv_translate(code, code_size, key, &res)) {
+        strlcpy(errbuf, res.error[0] ? res.error : "runtime SPIR-V translator unavailable", 256);
+        return NULL;
+    }
+
+    vk_rt_mod *mod = calloc(1, sizeof *mod);
+    if (!mod) { vk_spirv_free(&res); strlcpy(errbuf, "out of memory", 256); return NULL; }
+    memcpy(mod->key, key, 17);
+    mod->entries = calloc((size_t)res.count, sizeof *mod->entries);
+    if (!mod->entries) { vk_spirv_free(&res); free(mod); strlcpy(errbuf, "out of memory", 256); return NULL; }
+
+    @autoreleasepool {
+        MTLCompileOptions *opts = rt_compile_options();
+        for (int i = 0; i < res.count; i++) {
+            const vk_spirv_entry *src = &res.entries[i];
+            NSError *err = nil;
+            NSString *msl_src = [NSString stringWithUTF8String:src->msl];
+            id<MTLLibrary> lib = msl_src ? [g_dev newLibraryWithSource:msl_src options:opts error:&err] : nil;
+            if (!lib) {
+                strlcpy(errbuf, err ? err.localizedDescription.UTF8String : "Metal compile failed", 256);
+                vk_spirv_free(&res);
+                rt_mod_free(mod);
+                return NULL;
+            }
+            rt_sh_entry *dst = &mod->entries[mod->nentries++];
+            memcpy(dst->info.key, key, 17);
+            strlcpy(dst->info.entry, src->entry_key, sizeof dst->info.entry);
+            strlcpy(dst->info.metal, src->metal_key, sizeof dst->info.metal);
+            dst->info.frag = src->stage == 1;
+            dst->info.comp = src->stage == 2;
+            memcpy(dst->info.wg, src->wg, sizeof dst->info.wg);
+            dst->info.nres = src->nres;
+            if (src->nres > 0) {
+                dst->info.res = calloc((size_t)src->nres, sizeof *dst->info.res);
+                if (!dst->info.res) { vk_spirv_free(&res); rt_mod_free(mod); strlcpy(errbuf, "out of memory", 256); return NULL; }
+                for (int j = 0; j < src->nres; j++) {
+                    dst->info.res[j] = (shres){src->res[j].kind, src->res[j].set, src->res[j].slot,
+                                               src->res[j].count, src->res[j].binding, src->res[j].arg_id};
+                }
+            }
+            dst->lib = lib;
+            if (src->msl_dual) dst->msl_dual = strdup(src->msl_dual);
+        }
+    }
+    vk_spirv_free(&res);
+
+    pthread_mutex_lock(&g_rt_mu);
+    hit = rt_mod_find_locked(key);
+    if (hit) {
+        pthread_mutex_unlock(&g_rt_mu);
+        rt_mod_free(mod);
+        return hit;
+    }
+    mod->next = g_rt_head;
+    g_rt_head = mod;
+    pthread_mutex_unlock(&g_rt_mu);
+    VLOG("runtime shader %s (%zu bytes of SPIR-V, %d %s)", key, code_size, mod->nentries, mod->nentries == 1 ? "entry" : "entries");
+    return mod;
+}
+static id<MTLFunction> rt_dual_function(vk_rt_mod *rt, const shinfo *s, id<MTLLibrary> *out_lib) {
+    rt_sh_entry *e = rt_entry_of(rt, s);
+    if (!e || !e->msl_dual) return nil;
+    pthread_mutex_lock(&g_rt_mu);
+    if (!e->tried_dual) {
+        e->tried_dual = 1;
+        @autoreleasepool {
+            NSError *err = nil;
+            NSString *dual_src = [NSString stringWithUTF8String:e->msl_dual];
+            e->dual_lib = dual_src ? [g_dev newLibraryWithSource:dual_src options:rt_compile_options() error:&err] : nil;
+            if (!e->dual_lib) LOG("[vk] [RED] runtime dual-source shader %s failed to compile: %s", rt->key, err ? err.localizedDescription.UTF8String : "unknown");
+        }
+    }
+    id<MTLLibrary> dlib = e->dual_lib;
+    pthread_mutex_unlock(&g_rt_mu);
+    if (!dlib) return nil;
+    if (out_lib) *out_lib = dlib;
+    return [dlib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", s->entry[0] ? s->metal : rt->key]];
+}
+
+struct VkShaderModule_T { const shinfo *si; vk_rt_mod *rt; __strong id<MTLFunction> fn, fn_d; char key[17]; int tried_d; };   // fn_d: the dual-source variant vk_<key>_d, looked up on first use
 static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageCreateInfo *stage) {
     const shinfo *s = m->si;
     if (!s || !s->entry[0]) return s;   // single-entry libraries, and in-memory test shaders
@@ -384,6 +520,15 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
     uint8_t hash[CC_SHA256_DIGEST_LENGTH]; char key[17];
     CC_SHA256(stage->pName, (CC_LONG)strlen(stage->pName), hash);
     for (int i = 0; i < 8; i++) snprintf(key + 2 * i, 3, "%02x", hash[i]);
+    if (m->rt) {
+        for (int i = 0; i < m->rt->nentries; i++) {
+            const shinfo *e = &m->rt->entries[i].info;
+            VkShaderStageFlagBits kind = e->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : e->comp ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_VERTEX_BIT;
+            if (kind == stage->stage && !strcmp(e->entry, key)) return e;
+        }
+        LOG("[vk] [RED] shader %s has no entry %s for stage %#x", m->key, stage->pName, stage->stage);
+        return NULL;
+    }
     while (s > g_sh && !memcmp(s[-1].key, m->key, 16)) s--;
     for (; s < g_sh + g_nsh && !memcmp(s->key, m->key, 16); s++) {
         VkShaderStageFlagBits kind = s->frag ? VK_SHADER_STAGE_FRAGMENT_BIT : s->comp ? VK_SHADER_STAGE_COMPUTE_BIT :
@@ -397,8 +542,15 @@ static const shinfo *shader_entry(VkShaderModule m, const VkPipelineShaderStageC
 static const char *shader_metal_key(VkShaderModule m, const shinfo *s) {
     return s && s->entry[0] ? s->metal : m->key;
 }
+static id<MTLLibrary> shader_lib(VkShaderModule m, const shinfo *s) {
+    if (m->rt) {
+        rt_sh_entry *e = rt_entry_of(m->rt, s);
+        return e ? e->lib : nil;
+    }
+    return g_lib;
+}
 static id<MTLFunction> shader_function(VkShaderModule m, const shinfo *s) {
-    if (s && s->entry[0]) return [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
+    if (s && s->entry[0]) return [shader_lib(m, s) newFunctionWithName:[NSString stringWithFormat:@"vk_%s", s->metal]];
     return m->fn;
 }
 struct VkPipelineCache_T { int unused; };
@@ -1310,31 +1462,46 @@ VK(vkDestroyFramebuffer, void, VkDevice d, VkFramebuffer fb, const VkAllocationC
 // ---------- Shaders and pipelines ----------
 // DM_VK_CAPTURE=<dir> (Mac): every SPIR-V module the game creates is written to <dir>/<key>.spv. Super Mario Galaxy generates its GX shaders as SPIR-V at run time
 // (over 3,000 at boot, from the pipeline database), so no game file holds them; vk_shaders.py translates a capture folder like a RomFS
-static void sh_capture(const char *key, const void *code, size_t n) {
+static int sh_capture(const char *key, const void *code, size_t n) {
     static const char *dir; static int init;
     if (!init) { init = 1; dir = getenv("DM_VK_CAPTURE"); if (dir) VLOG("shader capture → %s", dir); }
-    if (!dir) return;
+    if (!dir) return 0;
     char p[1024]; snprintf(p, sizeof p, "%s/%s.spv", dir, key);
-    if (access(p, F_OK) == 0) return;
+    if (access(p, F_OK) == 0) return 1;
     char t[1100]; snprintf(t, sizeof t, "%s.%d.tmp", p, getpid());
-    FILE *f = fopen(t, "wb"); if (!f) { RED1("shader capture cannot write to %s", dir); return; }
+    FILE *f = fopen(t, "wb"); if (!f) { RED1("shader capture cannot write to %s", dir); return 1; }
     int ok = fwrite(code, 1, n, f) == n; ok &= fclose(f) == 0;
     if (ok) rename(t, p); else unlink(t);   // whole files only: a capture run may be killed at any time
+    return 1;
 }
 VKB(vkCreateShaderModule, VkResult, VkDevice d, const VkShaderModuleCreateInfo *ci, const VkAllocationCallbacks *a, VkShaderModule *out) {
     (void)d; (void)a; dev_init();
     uint8_t h[CC_SHA256_DIGEST_LENGTH]; CC_SHA256(ci->pCode, (CC_LONG)ci->codeSize, h);
     VkShaderModule m = zalloc(sizeof *m);
     for (int i = 0; i < 8; i++) snprintf(m->key + 2 * i, 3, "%02x", h[i]);
-    sh_capture(m->key, ci->pCode, ci->codeSize);
+    int capturing = sh_capture(m->key, ci->pCode, ci->codeSize);
     m->si = sh_find(m->key);
     @autoreleasepool {
         if (m->si && !m->si->entry[0] && !m->si->geom_vp && (!m->si->tess_domain || m->si->tess_points) && g_lib) {
             m->fn = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
         }
     }
-    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
-    else OLOG("CreateShaderModule %s", m->key);
+    char rterr[256] = "";
+    // Pure offline capture runs (DM_VK_CAPTURE without a prebuilt library) only collect SPIR-V to disk, avoiding
+    // compiling thousands of boot-captured modules twice (e.g., Super Mario Galaxy's 3,089 GX shaders).
+    if (!m->si && !(capturing && !g_lib)) {
+        m->rt = rt_shader_get(m->key, ci->pCode, ci->codeSize, rterr);
+        if (m->rt) {
+            m->si = &m->rt->entries[0].info;
+            @autoreleasepool {
+                if (!m->si->entry[0]) m->fn = [m->rt->entries[0].lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s", m->key]];
+            }
+        }
+    }
+    if (!m->fn && !(m->si && (m->si->geom_vp || m->si->entry[0] || m->si->tess_domain))) {
+        if (rterr[0]) LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library (runtime compile failed: %s)", m->key, ci->codeSize, rterr);
+        else LOG("[vk] [RED] shader %s (%zu bytes of SPIR-V) is not in the library", m->key, ci->codeSize);
+    } else OLOG("CreateShaderModule %s", m->key);
     *out = m; return VK_SUCCESS;
 }
 VKB(vkDestroyShaderModule, void, VkDevice d, VkShaderModule m, const VkAllocationCallbacks *a) { (void)d; (void)a; if (m) { m->fn = m->fn_d = nil; free(m); } }
@@ -1375,8 +1542,9 @@ static int dual_source(const VkPipelineColorBlendStateCreateInfo *cb) {   // a b
 }
 // Specialization constants: SPIRV-Cross keeps each SpecId as a Metal function constant of the same index, and Metal builds no pipeline from a function that has constants
 // until they are given (Super Mario 3D All-Stars' Super Mario 64). The values the pipeline gives are set; the others keep the defaults the translation wrote
-static id<MTLFunction> spec_fn(id<MTLFunction> fn, const VkSpecializationInfo *si) {
+static id<MTLFunction> spec_fn(id<MTLLibrary> lib, id<MTLFunction> fn, const VkSpecializationInfo *si) {
     if (!fn || !fn.functionConstantsDictionary.count) return fn;
+    if (!lib) lib = g_lib;
     MTLFunctionConstantValues *cv = [MTLFunctionConstantValues new];
     for (MTLFunctionConstant *c in fn.functionConstantsDictionary.allValues)
         for (uint32_t i = 0; si && i < si->mapEntryCount; i++) {
@@ -1388,7 +1556,7 @@ static id<MTLFunction> spec_fn(id<MTLFunction> fn, const VkSpecializationInfo *s
             else RED1("specialization constant of Metal type %lu not handled", (unsigned long)c.type);
         }
     NSError *err = nil;
-    id<MTLFunction> f = [g_lib newFunctionWithName:fn.name constantValues:cv error:&err];
+    id<MTLFunction> f = [lib newFunctionWithName:fn.name constantValues:cv error:&err];
     if (!f) LOG("[vk] [RED] shader %s with its specialization constants: %s", fn.name.UTF8String, err.localizedDescription.UTF8String);
     return f;
 }
@@ -1448,9 +1616,9 @@ static int tess_build(VkPipeline p, MTLRenderPipelineDescriptor *pd, MTLVertexDe
     id<MTLFunction> vertex = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_tv", shader_metal_key(vs->module, p->vs)]];
     id<MTLFunction> control = shader_function(cs->module, p->tc);
     id<MTLFunction> eval = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_te%u", shader_metal_key(es->module, p->te), p->tc->tess_points]];
-    vertex = spec_fn(vertex, vs->pSpecializationInfo);
-    control = spec_fn(control, cs->pSpecializationInfo);
-    eval = spec_fn(eval, es->pSpecializationInfo);
+    vertex = spec_fn(shader_lib(vs->module, p->vs), vertex, vs->pSpecializationInfo);
+    control = spec_fn(shader_lib(cs->module, p->tc), control, cs->pSpecializationInfo);
+    eval = spec_fn(shader_lib(es->module, p->te), eval, es->pSpecializationInfo);
     if (!vertex || !control || !eval || !argbuf_ok(p->tc) || !argbuf_ok(p->te)) return 0;
     NSError *err = nil;
     p->tess_control = [g_dev newComputePipelineStateWithFunction:control error:&err];
@@ -1531,12 +1699,17 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                         ? [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_vp%d", shader_metal_key(m, si), geom_vp - 1]] : nil;
                     if (!fn) LOG("[vk] [RED] geometry viewport lowering unavailable for vertex shader %s at location %d (topology %d)", m->key, geom_vp - 1, topology);
                 }
-                pd.vertexFunction = spec_fn(fn, st->pSpecializationInfo); p->vs = si;
+                pd.vertexFunction = spec_fn(shader_lib(m, si), fn, st->pSpecializationInfo); p->vs = si;
             }
             else if (st->stage == VK_SHADER_STAGE_FRAGMENT_BIT) {
                 const shinfo *si = shader_entry(m, st);
                 id<MTLFunction> fn = shader_function(m, si), variant = nil;
-                if (dual && si && si->entry[0])
+                id<MTLLibrary> flib = shader_lib(m, si);
+                if (dual && m->rt) {
+                    id<MTLLibrary> dlib = nil;
+                    variant = rt_dual_function(m->rt, si, &dlib);
+                    if (variant && dlib) flib = dlib;
+                } else if (dual && si && si->entry[0])
                     variant = [g_lib newFunctionWithName:[NSString stringWithFormat:@"vk_%s_d", si->metal]];
                 else if (dual && fn) {   // pipelines may be built on several threads
                     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER; pthread_mutex_lock(&mu);
@@ -1544,7 +1717,7 @@ static VkPipeline pipe_make(const VkGraphicsPipelineCreateInfo *ci) {
                     variant = m->fn_d;
                     pthread_mutex_unlock(&mu);
                 }
-                pd.fragmentFunction = spec_fn(variant ?: fn, st->pSpecializationInfo); p->fs = si;
+                pd.fragmentFunction = spec_fn(flib, variant ?: fn, st->pSpecializationInfo); p->fs = si;
                 lacking |= !pd.fragmentFunction;
             }
             else if (tess && st->stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT) tc_stage = st;
@@ -1738,7 +1911,7 @@ static VkPipeline cpipe_make(const VkComputePipelineCreateInfo *ci) {
             g_ab_tier == MTLArgumentBuffersTier2 ? "Tier2" : "Tier1"); return p;
     }
     @autoreleasepool {
-        id<MTLFunction> fn = spec_fn(stage_fn, st->pSpecializationInfo); NSError *err = nil;
+        id<MTLFunction> fn = spec_fn(shader_lib(m, si), stage_fn, st->pSpecializationInfo); NSError *err = nil;
         if (fn) p->cpso = [g_dev newComputePipelineStateWithFunction:fn error:&err];
         if (!p->cpso) { LOG("[vk] [RED] cannot build the compute pipeline (%s): %s", m->key, err ? err.localizedDescription.UTF8String : "no function"); return p; }
         NSUInteger n = p->wg.width * p->wg.height * p->wg.depth;

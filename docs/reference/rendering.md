@@ -2538,6 +2538,14 @@ The Vulkan layer (`dm/gfx/vk/hle_vk.m`) was written for Hades. Super Mario Galax
 - **Fix:** `DM_VK_CAPTURE=<dir>` writes the modules; `vk_shaders.py` reads capture folders like a RomFS; `fix_strides` copies the stride onto the type before translating.
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (3,089 modules, 4,535 pipelines).
 
+### Vulkan runtime SPIR-V fallback
+
+- **Symptom:** gameplay models or effects are missing and the Vulkan log reports `[RED] shader … is not in the library` and `[RED] draws skipped: the pipeline of shaders … was not built` for SPIR-V modules created after startup.
+- **Cause:** engines such as FNA / FNA3D (`SDLGPU` / MojoShader) compile effect binaries (`.fxb`) to SPIR-V lazily at draw time, so offline startup capture (`DM_VK_CAPTURE`) only sees the modules used before gameplay begins. Any shader first drawn later (or on a different game update whose shader hashes differ) was absent from `vk_shaders.metallib`.
+- **Fix:** when `vkCreateShaderModule` misses the offline shader table, `dm/gfx/vk/hle_vk.m` translates the SPIR-V words on demand through a vendored `SPIRV-Cross` MSL subset (`dm/third_party/spirv-cross/`, `dm/gfx/vk/vk_spirv.cpp`) and compiles the resulting MSL into an `MTLLibrary` via `newLibraryWithSource:options:error:` (cached in memory by module hash, with lazy dual-source fragment variants, `fix_strides`, discrete/argument-buffer slot allocation, push constants, and multi-entry support matching `vk_shaders.py`). Pure offline capture boots (`DM_VK_CAPTURE` set with no offline library) skip runtime compilation so capture stays fast. Works on both macOS and iOS without Xcode tools at runtime.
+- **Check:** `t_vk_spirv` exercises vertex, fragment, dual-source fragment, compute, multi-entry, `OpMemberDecorate` `ArrayStride` fixup, and malformed SPIR-V modules under Metal API and GPU shader validation.
+- **Found on:** [MARVEL Cosmic Invasion](../../dm/games/010059D020C26000/README.md) ([issue #3830](https://github.com/seedds/nxnative/issues/3830)).
+
 ### Vulkan shader modules with multiple entry points
 
 - **Symptom:** `vk_shaders.py` stops when an SPIR-V module contains both a vertex and a fragment entry named `main`.

@@ -28640,11 +28640,7 @@ static int clear_tex_3d_compute(id<MTLTexture> t, unsigned lv, NSUInteger w, NSU
         "    if (g.x < p.w && g.y < p.h && g.z < p.nz) t.write(as_type<float4>(p.v), uint3(g.x, g.y, p.z0 + g.z));\n"
         "}\n";
     int dpf = mtl_pf_dpf(t.pixelFormat);
-    int kind = -1;
-    if (dpf == NVN_DPF_UINT && c->is_uint) kind = 0;
-    else if (dpf == NVN_DPF_SINT && c->is_uint) kind = 1;
-    else if (dpf == NVN_DPF_FLOAT && !c->is_uint) kind = 2;
-    else return 0;
+    int kind = dpf == NVN_DPF_UINT ? 0 : dpf == NVN_DPF_SINT ? 1 : 2;
     static id<MTLComputePipelineState> ps[3]; static id<MTL4ArgumentTable> at; static int failed;
     if (failed) return 0;
     if (!at) {
@@ -28667,7 +28663,13 @@ static int clear_tex_3d_compute(id<MTLTexture> t, unsigned lv, NSUInteger w, NSU
     typedef struct { uint32_t v[4]; uint32_t w, h, z0, nz; } cf3d_p;
     id<MTLBuffer> pb; size_t po = arena_alloc(sizeof(cf3d_p), &pb);
     cf3d_p *pp = (cf3d_p *)((uint8_t *)pb.contents + po);
-    if (c->is_uint) memcpy(pp->v, c->c.u, sizeof pp->v); else memcpy(pp->v, c->c.f, sizeof pp->v);
+    for (int i = 0; i < 4; i++) {
+        if (c->is_uint && kind < 2) { pp->v[i] = c->c.u[i]; continue; }
+        float f = c->is_uint ? (float)c->c.u[i] : c->c.f[i];
+        if (kind == 0) pp->v[i] = f > 0 ? (f < 4294967040.f ? (uint32_t)f : 0xffffffffu) : 0;
+        else if (kind == 1) { int32_t si = !(f == f) ? 0 : f >= 2147483520.f ? INT32_MAX : f <= -2147483648.f ? INT32_MIN : (int32_t)f; memcpy(&pp->v[i], &si, 4); }
+        else memcpy(&pp->v[i], &f, 4);
+    }
     pp->w = (uint32_t)w; pp->h = (uint32_t)h; pp->z0 = (uint32_t)z0; pp->nz = (uint32_t)nz;
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
     id<MTL4ComputeCommandEncoder> ce = enc_c_begin();
@@ -28679,7 +28681,7 @@ static int clear_tex_3d_compute(id<MTLTexture> t, unsigned lv, NSUInteger w, NSU
     enc_c_end(ce);
     args_dirty_all();
     fbd_written(t);
-    if (v != t) defer_obj_unref(v);
+    if (v != t || t.parentTexture) defer_obj_unref(v);
     return 1;
 }
 static void clear_tex(const p_clear_tex *c) {
@@ -28747,19 +28749,30 @@ static void clear_tex(const p_clear_tex *c) {
                      && (t == whole || mtl_pf_bytes(whole.pixelFormat) == bpp)
                      && (is3d || tt == MTLTextureType2DArray || tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray)
                      && z_start + (NSUInteger)nz <= total_slices;
-        int dpf = mtl_pf_dpf(pf);
-        int dpf_ok = (dpf == NVN_DPF_UINT && c->is_uint) || (dpf == NVN_DPF_SINT && c->is_uint) || (dpf == NVN_DPF_FLOAT && !c->is_uint);
         int is_srgb = pf == MTLPixelFormatR8Unorm_sRGB || pf == MTLPixelFormatRG8Unorm_sRGB || pf == MTLPixelFormatRGBA8Unorm_sRGB || pf == MTLPixelFormatBGRA8Unorm_sRGB;
-        int can_1c = !can_1a && !can_1b && is3d && !depth && !stencil && t.sampleCount == 1 && !mtl_fmt_block(pf) && bpp > 0 && dpf_ok && !is_srgb
-                     && ((t.usage & MTLTextureUsageShaderWrite) || (t == whole && !t.isSparse && !t.buffer))
-                     && z_start + (NSUInteger)nz <= total_slices;
+        int sw_ok = (t.usage & MTLTextureUsageShaderWrite) || (t == whole && !t.isSparse && !t.buffer);
+        int bounds_ok = z_start + (NSUInteger)nz <= total_slices;
+        int can_1c = !can_1a && !can_1b && is3d && !depth && !stencil && t.sampleCount == 1 && !mtl_fmt_block(pf) && bpp > 0 && !is_srgb
+                     && sw_ok && bounds_ok;
         const char *tier = can_1a ? "1a" : can_1b ? "1b" : can_1c ? "1c" : "fb";
         if (can_1a) g_cf_1a++; else if (can_1b) g_cf_1b++; else if (can_1c) g_cf_1c++; else g_cf_fb++;
         if (g_cf_check && g_cf_detail_logged < 16) {
             g_cf_detail_logged++;
-            MLOG("[clear_fold] #%d tier=%s is3d=%d tt=%lu nz=%d z0=%lu zc=%d d=%d s=%d pf=%lu %lux%lu lv=%u usage=%#lx",
-                 g_cf_detail_logged, tier, is3d, (unsigned long)tt, nz, (unsigned long)z_start, zc, depth, stencil,
-                 (unsigned long)pf, (unsigned long)w, (unsigned long)h, lv, (unsigned long)t.usage);
+            const char *fb_why = "";
+            if (!can_1a && !can_1b && !can_1c) {
+                fb_why = !bounds_ok ? " why=bounds"
+                       : (depth || stencil) ? " why=ds"
+                       : !is3d ? " why=tt"
+                       : t.sampleCount != 1 ? " why=msaa"
+                       : mtl_fmt_block(pf) ? " why=block"
+                       : bpp == 0 ? " why=bpp"
+                       : is_srgb ? " why=srgb"
+                       : !sw_ok ? " why=sw"
+                       : " why=other";
+            }
+            MLOG("[clear_fold] #%d tier=%s%s is3d=%d tt=%lu nz=%d z0=%lu tot=%lu zc=%d ui=%d d=%d s=%d pf=%lu %lux%lu lv=%u usage=%#lx",
+                 g_cf_detail_logged, tier, fb_why, is3d, (unsigned long)tt, nz, (unsigned long)z_start, (unsigned long)total_slices,
+                 zc, (int)c->is_uint, depth, stencil, (unsigned long)pf, (unsigned long)w, (unsigned long)h, lv, (unsigned long)t.usage);
         }
         if (cf_on && can_1a) {
             rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }

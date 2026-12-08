@@ -138,6 +138,44 @@ int main(void) { @autoreleasepool {
         CHECK(valid,lbl);printf("%s: %s\n",lbl,valid?"PASS":"FAIL");
         mtl_tex_release(&t);
     }
-    if(clear_fold_on()) { CHECK(g_cf_1a>=1,"1a counter"); CHECK(g_cf_1b>=1,"1b counter"); CHECK(g_cf_1c>=1,"1c counter"); }
+    {   // Tier 1c: 3D R32Uint (pf=53) with PixelFormatView (usage=0x17) cleared via float ClearTexture (is_uint=0)
+        tex_t t={.magic=MAGIC('T','E','X',0),.serial=99704};
+        t.d=(nvn_texdesc){.target=NVN_TEXTURE_TARGET_3D,.format=NVN_FORMAT_R32UI,.width=8,.height=8,.depth=8,.levels=1,.samples=1};
+        MTLTextureDescriptor *d=tex_desc(&t,0); d.usage|=MTLTextureUsageRenderTarget|MTLTextureUsageShaderWrite|MTLTextureUsagePixelFormatView;
+        id<MTLTexture> base=[g_dev newTextureWithDescriptor:d]; CHECK(base!=nil,"1c float-on-uint allocates");
+        if(base) {
+            for(int z=0;z<8;z++) {
+                MTLRenderPassDescriptor *rp=[MTLRenderPassDescriptor renderPassDescriptor];
+                rp.colorAttachments[0].texture=base;rp.colorAttachments[0].depthPlane=z;rp.colorAttachments[0].level=0;
+                rp.colorAttachments[0].loadAction=MTLLoadActionClear;rp.colorAttachments[0].storeAction=MTLStoreActionStore;
+                rp.colorAttachments[0].clearColor=MTLClearColorMake(0xCAFEBABEu,0,0,0);
+                id<MTLCommandBuffer> cb=[queue commandBuffer];[[cb renderCommandEncoderWithDescriptor:rp] endEncoding];[cb commit];[cb waitUntilCompleted];
+            }
+            res_add(base);mtl_tex_init(&t);serial_put(t.serial,base);
+            state_reset();memset(&R,0,sizeof R);mtl_sub_begin();
+            uint64_t enc0=g_cm_enc;
+            struct { op_hdr head; p_clear_tex clear; op_hdr end; } ops={0};
+            ops.head=(op_hdr){OP_CLEAR_TEX,sizeof(op_hdr)+sizeof(p_clear_tex)};
+            ops.clear=(p_clear_tex){.tex=&t,.is_uint=0,.mask=0xf,.r={0,0,1,8,8,6},.c={.f={42.7f,0,0,0}}};
+            ops.end=(op_hdr){OP_END,sizeof(op_hdr)};
+            mtl_exec((const uint8_t *)&ops);mtl_sub_commit();mtl_drain();
+            CHECK(!mtl_last_commit_error(),"1c float-on-uint clear completes");
+            if(clear_fold_on()) CHECK(g_cm_enc-enc0==1,"1c float-on-uint uses 1 encoder");
+            int valid=1;
+            id<MTLBuffer> out=[g_dev newBufferWithLength:256*8*8 options:MTLResourceStorageModeShared];
+            id<MTLCommandBuffer> cb=[queue commandBuffer];id<MTLBlitCommandEncoder> en=[cb blitCommandEncoder];
+            [en copyFromTexture:base sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0,0,0) sourceSize:MTLSizeMake(8,8,8) toBuffer:out destinationOffset:0 destinationBytesPerRow:256 destinationBytesPerImage:256*8];
+            [en endEncoding];[cb commit];[cb waitUntilCompleted];
+            const uint8_t *raw=out.contents;
+            for(int z=0;z<8;z++)for(int y=0;y<8;y++)for(int x=0;x<8;x++) {
+                uint32_t v=0; memcpy(&v,raw+z*256*8+y*256+x*4,4);
+                valid&=v==((z>=1&&z<=6)?42u:0xCAFEBABEu);
+            }
+            CHECK(valid,"multi-slice 3D float clear on R32Uint (Tier 1c)");
+            printf("multi-slice 3D float clear on R32Uint (Tier 1c): %s\n",valid?"PASS":"FAIL");
+            mtl_tex_release(&t);
+        }
+    }
+    if(clear_fold_on()) { CHECK(g_cf_1a>=1,"1a counter"); CHECK(g_cf_1b>=1,"1b counter"); CHECK(g_cf_1c>=2,"1c counter"); CHECK(g_cf_fb==0,"no fallback"); }
     printf("texture clears: %d checks, %d failed\n",checks,failed);return failed!=0;
 } }

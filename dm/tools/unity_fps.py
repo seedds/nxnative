@@ -239,10 +239,7 @@ _NVN_SET_STORE = re.compile(re.escape(struct.pack('<4I', 0x1e220020, 0x52a84e09,
 _NVN_WAIT_READ = struct.pack('<4I', 0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101)
 _NVN_WAIT_COMPARE = struct.pack('<3I', 0x1e623821, 0x1e690800, 0x1e602020)  # subtract timestamps, multiply period by 0.9, compare
 _NVN_ADJACENT_SET_SCALE = re.compile(re.escape(struct.pack('<3I', 0x1e220020, 0x52a84e08, 0x1e270101)))
-_NVN_ADJACENT_WAIT_COMPARE = re.compile(re.escape(struct.pack('<8I', 0x1e22c000, 0xc8dffe88, 0x9e670101, 0xfd400a82,
-                                                            0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185)))
-_NVN_FRESH_STAMP = (0xc8dffe88, 0xfd400a81, 0x9e670100, 0x1e602020, 0x54fffe24,
-                    0xc8dffe88, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+_NVN_ADJACENT_WAIT_COMPARE = re.compile(re.escape(struct.pack('<4I', 0x1e623821, 0x1e6a0800, 0x1e602020, 0x54000185)))
 
 
 def _adrp_add(page, add, at, reg):
@@ -271,22 +268,43 @@ def _nvn_wait_reads(img, wait, text_end, period):
 
 def _nvn_adjacent_wait_reads(img, wait, text_end, period):
     # This layout loads the period directly from an ADRP page and keeps the
-    # 0.9 threshold in d10. The compare uses stamps at x20 and x20 + 0x10.
-    for match in _NVN_ADJACENT_WAIT_COMPARE.finditer(img, wait + 44, min(wait + 0x140, text_end)):
-        at = match.start() - 4
+    # 0.9 threshold in d10. The current and consumed stamps share a base register.
+    for match in _NVN_ADJACENT_WAIT_COMPARE.finditer(img, wait + 60, min(wait + 0x140, text_end)):
+        at = match.start() - 20
         if at % 4 or at + 92 > text_end:
             continue
-        w = struct.unpack_from('<11I', img, at - 40)
-        if (w[0], w[3], w[7], w[8], w[9]) != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a, 0x1400000c):
+        load, convert, current, to_float, consumed = struct.unpack_from('<5I', img, at)
+        period_reg, stamp_reg = (load >> 5) & 31, (current >> 5) & 31
+        # Both bases survive the wait call. x19 holds the event object.
+        if not (20 <= stamp_reg <= 28 and 20 <= period_reg <= 28 and stamp_reg != period_reg):
             continue
-        # Check the separate wait for a fresh stamp and its consumption on exit.
+        stamp_base = stamp_reg << 5
+        read_current = 0xc8dffc08 | stamp_base   # ldar x8, [stamp]
+        if (load & 0xffc0001f != 0xbd400000 or (convert, current, to_float, consumed) !=
+                (0x1e22c000, read_current, 0x9e670101, 0xfd400802 | stamp_base)):
+            continue
+        # The entry jump must reach the fresh-stamp check before testing the period.
+        padding = 4 if struct.unpack_from('<I', img, at - 4)[0] == 0xd503201f else 0
+        prefix = at - 40 - padding
+        if prefix < wait:
+            continue
+        w = struct.unpack_from('<10I', img, prefix)
+        if ((w[0], w[3], w[7], w[8]) != (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e67010a) or
+                w[9] & 0xfc000000 != 0x14000000 or branch(w[9], prefix + 36) != at + 44 or
+                _adrp_add(w[1], w[2], prefix + 4, stamp_reg) is None or _adrp_add(w[5], w[6], prefix + 20, 19) is None or
+                w[4] & 0x9f00001f != 0x90000000 | period_reg or
+                adrp_page(w[4], prefix + 16) + ((load >> 10) & 0xfff) * 4 != period):
+            continue
+        # Check the wait for a newer, nonzero stamp and its consumption on exit.
         loop = struct.unpack_from('<14I', img, at + 36)
-        if (loop[0] != 0xaa1303e0 or loop[1] & 0xfc000000 != 0x94000000 or loop[2:11] != _NVN_FRESH_STAMP or
-                loop[11] != 0xc8dffe88 or loop[13] != 0xf9000a88):
+        fresh = (read_current, 0xfd400801 | stamp_base, 0x9e670100, 0x1e602020, 0x54fffe24,
+                 read_current, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+        if loop[0] != 0xaa1303e0 or loop[1] & 0xfc000000 != 0x94000000 or loop[2:11] != fresh:
             continue
-        if (_adrp_add(w[1], w[2], at - 36, 20) is not None and _adrp_add(w[5], w[6], at - 20, 19) is not None and
-                w[4] & 0x9f00001f == 0x90000015 and w[10] & 0xffc003ff == 0xbd4002a0 and
-                adrp_page(w[4], at - 24) + ((w[10] >> 10) & 0xfff) * 4 == period):
+        saved = loop[11] & 31
+        write_consumed = loop[13] if loop[12] == 0x1e693900 else loop[12]
+        if (saved not in (stamp_reg, 31) and loop[11] == (0xc8dffc00 | stamp_base | saved) and
+                write_consumed == (0xf9000800 | stamp_base | saved)):
             return True
     return False
 

@@ -35,3 +35,9 @@ sys_resource	0x1000000
 depth_mode	zero
 shader_groups	/Data/=data
 shader_note	The Stanley Parable: Ultra Deluxe shaders
+
+# ---- Frame rate ----
+# Unity's Application.targetFrameRate and QualitySettings.vSyncCount, found through the engine's internal-call table (dm/tools/unity_fps.py): the host writes the rate (hle_fpslock.c).
+# 60, as the game runs; 120 is the launcher's Frame rate row (README.md, Frame rate).
+fps_target	60
+fps_max	120

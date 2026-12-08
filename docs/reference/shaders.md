@@ -946,9 +946,25 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 ### Unreal Engine 4.27 shader code archives (LZ4)
 
 - **How it is stored:** the desktop renderer's `ShaderArchive-Global-SF_GLSL_SWITCH.ushaderbytecode` (1,764 shaders) and `ShaderArchive-DOLL_Chunk0-SF_GLSL_SWITCH.ushaderbytecode` (63,185), stored in the pak: the same version 2 archives and the same `LSLG` records as [Unreal Engine 5's](#unreal-engine-5-shader-code-archives-oodle), but every shader is an LZ4 block (the first bytes are LZ4 tokens followed by `LSLG`; LZ4 is Unreal's default shader compression since 4.26).
-- **Reader:** `uepak.py` decodes them itself (`lz4_shaders`): every compressed shader must decode to its raw size as an `LSLG` record, else the archive goes to the Oodle job as before.
+- **Reader:** `uepak.py` decodes them itself (`lz4_shaders`). Every compressed shader must decode to its declared size and have a recognized shader record layout.
 - **Found on:** [DRAGON QUEST VII Reimagined](../../dm/games/0100A9D01C446000/README.md) (Unreal Engine 4.27): 62,901 unique shaders (10,114 vertex, 50,756 pixel, 1,968 compute, 63 geometry).
 - **Note:** its fragment shaders carry no output types either: one global shader writes integers bit-cast into a float output to an `R8Uint` target, listed in the profile's `shader_facts_manual.tsv` until 2026-11-16, when the [typed-output entry point](#typed-outputs-for-every-pixel-shader) took its place ([Integer fragment outputs declared by hand](#integer-fragment-outputs-declared-by-hand)).
+
+### LZ4-compressed Unreal shader archives with Switch 2 records
+
+- **Symptom:** The Unreal shader archive reader selects the Oodle decoder for LZ4-compressed `SF_GLSL_SAGE` archives.
+- **Cause:** The LZ4 check required an `LSLG` header after decompression. Sage records identify their layout through the NVN2 control section and its code and control lengths.
+- **Fix:** `uepak.py` accepts an LZ4 block that decodes to the declared length and passes the existing Sage record parser. Archives that fail LZ4 or its record checks still go through the Oodle path.
+- **Check:** Both supplied archives decoded all 195,789 records with LZ4. The synthetic test covers a compressed Sage record and a compressed payload with no recognized shader layout.
+- **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
+
+### Unreal LSLG ray-tracing hit groups
+
+- **Symptom:** The shader split stops at `shader 1082 is a rt shader but has frequency 8`. Checking its NVN2 control directly fails with `inner count exceeds remaining input`.
+- **Cause:** The LSLG ray generation, miss and hit-group records have tags `S3`, `S2` and `S1` and frequencies 6, 7 and 8. A hit group can store two Ampere code areas followed by two NVN2 control sections. These RTCore records also prefix the 16-byte fingerprint with a `u32` tag of 2.
+- **Fix:** Read and validate the module ranges from the combined record and hash each module independently. The RT metadata parser accepts the leading tag and keeps the same fingerprint. A selected-shader build requests the universal RT library when one of its selected keys is an RT module. A full build still requests every module.
+- **Check:** The two-module synthetic hit group checks range truncation and frequency mismatches. The tagged metadata fixture checks the fingerprint and entry offsets. The Stellar Blade archives split seven ray records into eight validated modules.
+- **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
 ### Unreal Engine 5.6 IoStore shader libraries
 
@@ -3479,6 +3495,14 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 - **Fix:** the translator (`TranslationFlags.MetalImageAtomics`, Metal only; other backends keep their behaviour) keeps the bounds mode and whether the result is used, queries the bound image's size and tests every original coordinate, the layer included, before the atomic. Negative coordinates fail an unsigned comparison; coordinates are not clamped or flattened. Invalid coordinates leave memory unchanged and return zero ([ARB_shader_image_load_store, issue 30](https://registry.khronos.org/OpenGL/extensions/ARB/ARB_shader_image_load_store.txt)): a returning `IGN` atomic joins the old texel from the valid branch and zero from the other with an SPIR-V phi. A compare-and-swap (`SUATOM.CAS`: compare with Rb, swap in Rb+1) is Metal's texture compare-exchange behind the same guard; SPIRV-Cross loops `atomic_compare_exchange_weak` until it succeeds or the texel differs. Predicate-returning, `TRAP` and unknown modes fail translation, as do 64-bit, floating-point and half2 sources (checked before the descriptor format can erase their size), descriptors that are not R32 integers, bindless handles that do not resolve statically, and indexed or multisample images. Source 1D and 1D-array surfaces keep the translator's one-row normalization to 2D.
 - **Found on:** [Pokémon Legends: Z-A](../../dm/games/0100F43008C44000/README.md#rendering) ([PR #178](https://github.com/seedds/nxnative/pull/178)); [SHIN MEGAMI TENSEI V: Vengeance](../../dm/games/010069C01AB82000/README.md), whose two buffer-image counter shaders dispatched at boot consume their returned values.
 - **Check:** `dm/tools/tests/test_image_atomic_bounds.py`. Portable tests check the MSL version choice and the rejection of the pointer form. With `DMSH_TEST_XLATE` set to a rebuilt translator (and `spirv-val` on `PATH`; spirv-cross is the in-repo build) the synthetic shaders are translated, the guard's dataflow is checked in the SPIR-V (the size query and comparison dominate the atomic, the phi carries zero on the invalid edge), and the MSL is produced; `DMSH_TEST_METAL=1` compiles and links it (`DMSH_TEST_METAL_SDKS=macosx,iphoneos` for both SDKs) and `DMSH_TEST_GPU=1` runs the returning fixtures (above). Changing this path changes the chain version: rebuild the translator and update the lock before building shaders.
+
+### Signed buffer image min and max (SURED.S32)
+
+- **Symptom:** The Ampere shader translator rejects `SURED form 0090e220` or `0090e224`.
+- **Cause:** `ASured` admitted unsigned 32-bit and 64-bit reductions. These forms use a register-selected buffer image and signed 32-bit comparisons.
+- **Fix:** Pass the decoded signed size to `EmitSured`. Its R32Sint image uses Metal's signed atomic min and max with the existing per-coordinate bounds guard.
+- **Check:** `test_dmsh_ampere_mem.py` checks that both operations act on a signed buffer texture with a negative operand. On the M6, min and max of `3` and `-2` wrote `-2` and `3` to the target texel at buffer offsets 0 and 2. All sentinel texels stayed intact with Metal validation enabled.
+- **Found on:** [Stellar Blade Complete Edition](../../dm/games/0400341027E14000/README.md#shaders).
 
 ### 64-bit image max and min (SURED.MAX.U64)
 

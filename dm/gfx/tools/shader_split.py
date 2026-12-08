@@ -5810,6 +5810,7 @@ def hvp_shaders(path, label):
 
 
 UE_TAG ={'SV': 'vs', 'SH': 'hs', 'SD': 'ds', 'SG': 'gs', 'SP': 'ps', 'SC': 'cs'}
+UE_RT_TAG = {b'S3': 6, b'S2': 7, b'S1': 8}   # ray generation, miss, and hit group
 def main_imports(img):   # the names main imports (its dynamic symbols)
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../tools')); import nso_syms
     return {s for s, defined, _ in nso_syms.dynsyms(img) if not defined}
@@ -5827,11 +5828,22 @@ def ue_shaders(d, label):
     SP pixel, SC compute), checked against the archive entry's frequency. The engine combines vertex and pixel shaders per draw, so they are paired as single-stage programs (separable_pairs).
     Unreal Engine 5.6 for the Switch 2 (Orbitals: SF_GLSL_SWITCH2 / SP_GLSL_SWITCH2) keeps NVN2 records with no LSLG in the archives, as 5.4's cooked packages do (uepak.sage_record): the stage is
     then the record's own (nvn2_stage), checked against the frequency in Unreal Engine 5's numbering, where 1 and 2 are mesh and amplification (task) instead of hull and domain.
+    LSLG ray shaders for NVN2 can pack multiple modules into one archive entry. Each module is keyed and validated independently.
     Untagged Switch records (uepak.raw_record) take their stage directly from the archive's frequency using the Unreal 4 numbering."""
     a, out = uepak.archive(d), []
     for i, (off, size, raw, fr) in enumerate(a['shaders']):
         if size != raw: red(f'{label}: shader {i} is still compressed (an archive the NSP script has not decoded)')
         s = d[a['code'] + off:a['code'] + off + size]
+        rt_frequency = UE_RT_TAG.get(s[4:6]) if s.startswith(b'LSLG') else None
+        if rt_frequency is not None:
+            if rt_frequency != fr: red(f'{label}: shader {i} has ray tag {s[4:6]!r} but frequency {fr}')
+            modules = uepak.lslg_rt_records(s)
+            if modules is None: red(f'{label}: shader {i} has invalid LSLG ray module ranges')
+            for j, (ctl, code) in enumerate(modules):
+                where = f'{label}#UE{i}#RT{j}'
+                if why := check(where, 'rt', ctl, code): red(f'{where}: {why}')
+                out.append((where, 'rt', ctl, code))
+            continue
         rec = uepak.lslg(s)
         if rec:
             tag, ctl, code = rec; st = UE_TAG.get(tag)

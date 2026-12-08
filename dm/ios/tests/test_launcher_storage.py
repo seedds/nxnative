@@ -42,6 +42,8 @@ class LauncherStorageTests(unittest.TestCase):
                 (tmp / 'launcher.json').write_text(json.dumps(settings.build('01007EF00011E000', tmp / 'patched', tmp / 'control.nacp')))
                 with patch.dict(os.environ, {'SETTINGS_PLATFORM': 'mac'}):   # the Mac window's list: Display mode, the render scale's base size
                     (tmp / 'launcher_mac.json').write_text(json.dumps(settings.build('01007EF00011E000', tmp / 'patched', tmp / 'control.nacp')))
+                    # a title that holds 120 by presenting: the Frame rate row's 120 and Uncapped set more than one variable (env_set)
+                    (tmp / 'launcher_ac3_mac.json').write_text(json.dumps(settings.build('01007F600B134000', tmp / 'patched', tmp / 'control.nacp')))
             exe, sync, sync_apple, lan, users = tmp / 'launcher_storage_check', tmp / 'save_sync.o', tmp / 'save_sync_apple.o', tmp / 'lan_discovery.o', tmp / 'hle_account_users.o'
             # the window's cloud-save check calls the host's save_sync_report_user, which the app links as save_sync.o + save_sync_apple.o (dm/mac/pack_app.py)
             # LAN play calls dm_lan_*; local accounts call dm_account_* (dm/host/hle_account_users.c)
@@ -59,7 +61,7 @@ class LauncherStorageTests(unittest.TestCase):
                             '-framework', 'Foundation', '-framework', 'Network'],
                             capture_output=True, text=True, timeout=300)
             self.assertEqual(compile_result.returncode, 0, compile_result.stdout + compile_result.stderr)
-            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json')], capture_output=True, text=True, timeout=60)
+            r = subprocess.run([str(exe), str(tmp / 'launcher.json'), str(tmp / 'launcher_mac.json'), str(tmp / 'launcher_ac3_mac.json')], capture_output=True, text=True, timeout=60)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertIn('launcher storage: 0 failed', r.stdout)
             self.assertNotIn('launcher: save sync:', r.stderr)

@@ -21,3 +21,13 @@ static inline uint64_t nvn_pace(nvn_pacer *p, uint64_t now, uint64_t period) {
 // goes silent or times out then slept the whole lead in one go. Restarted here, the fallback's first wait is at most one period from the last present, and nvn_pace steps
 // from there; a caller that waits keeps nvn_pace as it is, including a lead of several periods when its swap chain queues frames ahead (three textures: two periods)
 static inline void nvn_pace_follow(nvn_pacer *p, uint64_t now) { p->target = now; }
+
+// The acquire's frame-start deadline at an explicit present rate above 60 (hle_nvn.c acq_pace_do, DM_PRESENT_HZ): *due is the deadline the previous frame left for this one
+// (0 = none) and comes back as the deadline after it, advanced by exactly one period a frame. A first frame, a new period or more than one period behind (a hitch) starts
+// a period out instead of paying the lateness back with a burst of short frames. Returns the wait until this frame's start; the present that follows is immediate.
+static inline uint64_t nvn_pace_start(uint64_t *due, uint64_t now, uint64_t period) {
+    if (!period || !*due || now > *due + period) *due = now + period;
+    uint64_t w = *due > now ? *due - now : 0;
+    *due += period;
+    return w;
+}

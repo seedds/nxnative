@@ -12,6 +12,24 @@ import game, nacp, nso_syms
 
 SECTIONS = ('Game', 'Controls', 'Performance')   # headings on the single settings screen
 SCHEMA = 1   # launcher.json's version (docs/launcher.schema.json); it grows only by optional fields, so a reader of 1 reads every 1
+# The Frame rate row's choices that set more than one variable: {platform: {choice: {VAR: value}}}, written into the row as env_set and applied whole
+# by a front end (LauncherSettings.swift applyChoiceEnv). The row's own variable stays the host's cap, DM_FPS_TARGET=0 = none:
+#   120       the present pacer keeps the clock (DM_PRESENT_HZ=120) with the display link off (DM_PRESENT_LINK=0), and no screen wait stacks on it:
+#             the link holds every present to its minimum duration, which on a screen whose refresh does not divide 8.333 ms rounds each frame up to
+#             two refreshes, where the pacer advances a deadline by exactly 1/120 s (hle_nvn.c acq_pace_do). An iPhone's ProMotion panel is a true
+#             120 Hz, so there the display link at mode 2 raises it: DM_PRESENT_LINK=2 with DM_PRESENT_HZ=120 waits one 120 Hz tick a frame.
+#   uncapped  the pacer off (DM_PRESENT_HZ=0) and the layer's display sync off (DM_PRESENT_VSYNC=0, nvn_mtl.m present_now), so the rate follows what
+#             the frames cost rather than the screen's refresh. macOS only.
+# A choice without an entry here sets its row's variable alone.
+FPS_CHOICE_ENV = {
+    'mac': {
+        '120': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '120', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0'},
+        'uncapped': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '0', 'DM_PRESENT_LINK': '0', 'DM_PRESENT_SCREEN': '0', 'DM_PRESENT_VSYNC': '0'},
+    },
+    'ios': {
+        '120': {'DM_FPS_TARGET': '0', 'DM_PRESENT_INTERVAL': 'display', 'DM_PRESENT_HZ': '120', 'DM_PRESENT_LINK': '2'},
+    },
+}
 # The meta column's keys, each with the pattern its value must match. A key is added here, in docs/frontends.md and in
 # docs/launcher.schema.json together (test_launcher_settings.py checks that the three agree); a reader ignores keys it does not know
 META = {
@@ -152,6 +170,9 @@ def build(gid, patched, control, other_programs=()):
             if any(len(o) != 2 for o in opts): sys.exit(f'settings.tsv:{n}: choice values are value=label,...')
             if s['default'] not in [o[0] for o in opts]: s['default'] = opts[0][0]   # a default the game does not offer (a language it lacks): its first
             s['options'] = opts
+            if var == 'DM_FPS_TARGET' and macros.get('DM_GAME_FPS_PRESENT') == '120':
+                sets = {o[0]: FPS_CHOICE_ENV[platform][o[0]] for o in opts if o[0] in FPS_CHOICE_ENV[platform]}
+                if sets: s['env_set'] = sets   # the choices that set more than one variable (FPS_CHOICE_ENV): only a profile that holds 120 by presenting has them; every other choice sets its row's env alone
             if values == 'languages' and not have: s['note'] = UNKNOWN_LANGUAGES
         elif kind == 'range':
             lo, hi, st = (float(x) for x in values.split(':'))

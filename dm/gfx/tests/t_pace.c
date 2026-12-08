@@ -58,6 +58,26 @@ int main(void) {
           int ok = worst <= P; n++; fail += !ok;
           printf("%-52s worst wait %8.3f ms (≤ P) %s\n", "link paced / silent / paced ... (3 textures)", worst / 1e6, ok ? "✓" : "✗"); }
     }
+    // The acquire's frame-start deadline at an explicit present rate (nvn_pace_start, hle_nvn.c acq_pace_do): one period a frame whatever the swap chain's depth,
+    // and a first frame or more than one period behind (a hitch) starts a period out, never a burst of short frames
+    {
+        uint64_t Q = 1000000000ull / 120, W = 4 * MS;   // 4 ms of work a frame
+        uint64_t due = 0, t = 1000 * MS, start[4] = {0}; int k, bad = 0;
+        for (k = 0; k < 600; k++) {
+            uint64_t st = t + nvn_pace_start(&due, t, Q);
+            if (k >= 596) start[k - 596] = st;
+            t = st + W;
+        }
+        for (k = 1; k < 4; k++) if (start[k] - start[k - 1] != Q) bad++;
+        int ok = !bad; n++; fail += !ok;
+        printf("%-52s starts %llu ns apart (1/120 s) %s\n", "120 fps, 4 ms of work a frame: one deadline a frame", (unsigned long long)(start[1] - start[0]), ok ? "✓" : "✗");
+        { uint64_t d = 0; nvn_pace_start(&d, 1000 * MS, Q);   // the first frame starts a period out
+          uint64_t w = nvn_pace_start(&d, 1000 * MS + 4 * Q, Q);   // four periods behind it
+          ok = w == Q; n++; fail += !ok;
+          printf("%-52s wait %8.3f ms (one period) %s\n", "four periods behind (a hitch): the deadline restarts", w / 1e6, ok ? "✓" : "✗"); }
+        { uint64_t d = 0, w = nvn_pace_start(&d, 1000 * MS, 0); ok = w == 0; n++; fail += !ok;
+          printf("%-52s %8.3f ms (none) %s\n", "period 0 (DM_PRESENT_HZ=0): no wait", w / 1e6, ok ? "✓" : "✗"); }
+    }
     printf("== %d checks, %d failed ==\n", n, fail);
     return fail != 0;
 }

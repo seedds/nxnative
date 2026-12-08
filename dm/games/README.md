@@ -246,6 +246,7 @@ Run `python3 dm/tools/docs_games.py` after changing `fps_target`, `fps_max`, `pr
 | [LEGO Star Wars: The Skywalker Saga](010042D00D900000/README.md) | `010042D00D900000` | 1.10.0 | 12.3.6 | Traveller's Tales' engine | NVN | [60 fps target](010042D00D900000/README.md#frame-rate) |
 | [LEGO Voyagers](01005B901F8EE000/README.md) | `01005B901F8EE000` | 1.1.0 (Mac opening verified) | 18.3.2 | Unity 2022.3.52f1 IL2CPP, FMOD | NVN | — |
 | [Library Of Ruina](0100E7A019246000/README.md) | `0100E7A019246000` | 1.03 (provisional Mac profile) | 15.3.2 | Unity 2021.3.19f1 IL2CPP, FMOD | NVN | — |
+| [LIMBO](01009C8009026000/README.md) | `01009C8009026000` | 1.0.3 (Mac opening verified) | 14.3.1 | Playdead's engine, Wwise | OpenGL | — |
 | [Little Nightmares](01002FC00412C000/README.md) | `01002FC00412C000` | 1.0.4 (Mac tested) | 3.5.1 | Unreal Engine 4 | NVN | — |
 | [Little Nightmares II](010097100EDD6000/README.md) | `010097100EDD6000` | 1.4 (Mac tested) | 10.4.1 | Unreal Engine 4.24, Wwise | NVN | [60 fps target](010097100EDD6000/README.md#frame-rate) |
 | [Little Nightmares III](010066101A55A000/README.md) | `010066101A55A000` | 1.2.2 (Mac opening verified) | 20.5.27 | Unreal Engine 4.27.2, Wwise | NVN | [60 fps target](010066101A55A000/README.md#frame-rate) |

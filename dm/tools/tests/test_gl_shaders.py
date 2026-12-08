@@ -172,6 +172,15 @@ class Translate(unittest.TestCase):
             result = gl_shaders.translate(src, 'frag', '3' * 16, tmp)
             self.assertIsInstance(result, tuple, result)
 
+    def test_es300_nvidia_legacy_output_and_float_literal_swizzle(self):
+        src = (b'#version 300 es\nprecision mediump float;\n#define WRITE gl_FragColor\n'
+               b'vec4 color() { return 0.25.rrrr + vec4(0.5.xx, 0.0.r, 0.5); }\n'
+               b'void main() { WRITE = color(); }\n')
+        with tempfile.TemporaryDirectory() as tmp:
+            result = gl_shaders.translate(src, 'frag', '4' * 16, tmp)
+            self.assertIsInstance(result, tuple, result)
+            self.assertIn('[[color(0)]]', Path(result[0]).read_text())
+
     def test_sampler_buffer_uses_metal_texture_buffer(self):
         src = (b'#version 330\nuniform samplerBuffer lookup;\n'
                b'void main() { gl_Position = texelFetch(lookup, gl_VertexID); }\n')

@@ -151,6 +151,29 @@ def own_name(t, decl, name, new, out=None):
     t = re.sub(decl, out or '', t, flags=re.M)
     return re.sub(rf'\b{name}\b', new, t)
 
+def add_glsl_declaration(t, declaration):
+    lines = t.splitlines(keepends=True)
+    at = 0
+    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#version', '#extension', '#line', '#pragma'))):
+        at += 1
+    lines.insert(at, declaration + '\n')
+    return ''.join(lines)
+
+
+# NVIDIA accepts desktop-style replication of a floating literal in GLSL ES, e.g. 0.0.rrrr.
+FLOAT_LITERAL_SWIZZLE = re.compile(
+    r'(?<![\w.])((?:\d+\.\d*|\.\d+)(?:[eE][+-]?\d+)?|\d+[eE][+-]?\d+)\s*\.\s*(([xrs])\3{0,3})\b')
+
+
+def es_float_literal_swizzles(t):
+    def lower(match):
+        literal = match[1]
+        count = len(match[2])
+        return f'vec{count}({literal})' if count > 1 else f'({literal})'
+
+    return FLOAT_LITERAL_SWIZZLE.sub(lower, t)
+
+
 def empty_declarations(t):
     """t without empty declarations (`;`) at file scope: after a function body's `}`, doubled/repeated `;;`, or standalone `;` after directives."""
     out, depth, body, decl_start, last, sol, i, k, n = [], 0, False, True, '', True, 0, 0, len(t)
@@ -224,6 +247,13 @@ def fixups(t, stage, renamed=None, desktop_legacy=False):
     else:
         t = own_name(t, r'^[ \t]*in\s+vec4\s+gl_Color\s*;', 'gl_Color', 'dm_Color', 'in vec4 dm_Color;')
         t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FragColor\s*;', 'gl_FragColor', 'dm_FragColor', 'out vec4 dm_FragColor;')
+    if re.match(r'#version[ \t]+\d+[ \t]+es\b', t):
+        # Nintendo's GL driver also accepts the legacy output in ES 3 shaders that never declare it.
+        if stage == 'frag' and re.search(r'\bgl_FragColor\b', t):
+            t = rename_identifier(t, 'gl_FragColor', 'dm_FragColor', renamed)
+            output = next(k for k, v in renamed.items() if v == 'gl_FragColor')
+            t = add_glsl_declaration(t, f'layout(location = 0) out mediump vec4 {output};')
+        t = es_float_literal_swizzles(t)
     return variable_offsets(t, stage)
 
 # All GLSL texture functions taking a texel offset: {name: {arg_count: offset_arg_index}}.
@@ -375,11 +405,7 @@ def variable_offsets(t, stage='frag'):
     ver = re.search(r'^\s*#\s*version\s+(\d+)([^\r\n]*)', rewritten, re.M)
     desktop = bool(ver and not re.match(r'[ \t]+es\b', ver[2]) and int(ver[1]) not in (100, 300, 310, 320))
     helpers = offset_helpers(used, stage, desktop, prefix)
-    lines = rewritten.splitlines()
-    at = 0
-    while at < len(lines) and (not lines[at].strip() or lines[at].lstrip().startswith(('#version', '#extension', '#line', '#pragma'))):
-        at += 1
-    return '\n'.join((*lines[:at], helpers, *lines[at:])) + ('\n' if rewritten.endswith('\n') else '')
+    return add_glsl_declaration(rewritten, helpers)
 
 def glsl_type(t, refl):
     return refl['types'][t]['name'] if t in refl.get('types', {}) else t

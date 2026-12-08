@@ -2932,6 +2932,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `GL` and `GLB` register in `swhle`, and `eglGetProcAddress` searches that same table. Both paths retain `GLB`'s big-stack entry; unsupported loader names still return null by default (`DM_GL_STUBS=1` enables diagnostic stubs). `make -C dm/gfx/tests GAME=010014E00DB56000 gl-imports` exercises the real import resolver and GL registrations, shader creation and source queries, wrapper addresses and missing names in both diagnostic modes, without game files.
 - **Found on:** Darkest Dungeon Complete (`01008F1008DA6000`, update v327680, SDK 3.6.0, provisional profile), reported in [issue #228](https://github.com/seedds/nxnative/issues/228). The import failure is reproduced by the regression test; gameplay and run-time shader capture for this title remain unverified.
 
+### GL_RG16 render targets
+
+- **Symptom:** `[gl] [RED] texture internal format 0x822c` is followed by `framebuffer … has no usable attachment` and dropped draws.
+- **Cause:** `0x822c` is `GL_RG16`, an unsigned normalized two-channel format. The layer did not map it, so framebuffer attachment setup had no texture to use. [Khronos texture norm16 extension](https://registry.khronos.org/OpenGL/extensions/EXT/EXT_texture_norm16.txt).
+- **Fix:** Allocate `MTLPixelFormatRG16Unorm`. Use the standard pixel conversion for uploads in a different format, including RGBA8 input, which keeps red and green at their normalized values.
+- **Check:** `t_gl_imports` checks the format mapping and upload bytes from RGBA8 and native RG16 data.
+- **Found on:** [LIMBO](../../dm/games/01009C8009026000/README.md) 1.0.3, which attaches an RG16 texture to the framebuffer used in its title and opening scene.
+
 ### Compressed OpenGL texture arrays
 
 - **Symptom:** `DM_GL_MISSES=1` lists `glCompressedTexImage3D` and `glCompressedTexSubImage3D`, and the game crashes at `pc=0` right after GL initialisation; with `DM_GL_STUBS=1` the stubs are called with `GL_TEXTURE_2D_ARRAY` (`0x8c1a`) and BC7 sRGB (`0x8e8d`).
@@ -2948,6 +2956,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** the layer lists the core extensions a renderer checks for (`GL_ARB_multitexture`, `GL_ARB_texture_compression`, `GL_ARB_vertex_buffer_object`, `GL_ARB_map_buffer_range`, `GL_ARB_draw_elements_base_vertex`, `GL_ARB_uniform_buffer_object`, `GL_ARB_buffer_storage`, `GL_ARB_sync`, `GL_ARB_seamless_cube_map`) and the two the game needs past them, `GL_ATI_separate_stencil` ([GL two-sided stencil](#gl-two-sided-stencil)) and `GL_ARB_fragment_program`. An ARB name of a function GL took into its core gets the core entry where the registry says the two are the same ([GL extension names of core functions](#gl-extension-names-of-core-functions)). `ARB_fragment_program`'s assembly programs have no core counterpart: their entries give names and record nothing, with a red line at `glBindProgramARB` or `glProgramStringARB`, and `glGetProgramivARB` answers its target's program as within the native limits; DOOM 3 draws with GLSL and never calls them.
 - **Check:** `t_gl_imports` (`test_doom3`): each listed extension as a whole name in `GL_EXTENSIONS` and `glGetStringi`, ARB names to their core entries, an ARB name of nothing still missing.
 - **Found on:** [DOOM 3](../../dm/games/010029D00E740000/README.md) (id Tech 4, BFG Edition renderer): its required list is `GL_ARB_multitexture`, `GL_ARB_texture_compression` or `GL_EXT_texture_compression_s3tc`, `GL_ARB_vertex_buffer_object`, `GL_ARB_map_buffer_range`, `GL_ARB_draw_elements_base_vertex`, `GL_ARB_vertex_array_object`, `GL_ARB_uniform_buffer_object`, `GL_ARB_buffer_storage`, `GL_ATI_separate_stencil` and `GL_ARB_fragment_program`, as its "not available" strings say; reported first in [issue #1180](https://github.com/seedds/nxnative/issues/1180).
+
+### Underscored OpenGL imports
+
+- **Symptom:** `UNIMPL _glGetString` followed by a null read in the SDK at boot. LIMBO passes the null extension string to `strstr` from `main+0x14a5c`.
+- **Cause:** NintendoSDK_OpenGL exports its direct GL entry points with a leading underscore. The host registered only the canonical GL names, so an unresolved `_glGetString` reached the unimplemented-import stub.
+- **Fix:** At import resolution, an unresolved `_gl` name followed by an uppercase letter looks up its canonical `gl` name in the host table. The resulting entry preserves the same argument and stack handling as the canonical import.
+- **Check:** `t_gl_imports` compares the two names for `glGetString` and `glShaderSource` and checks the boundary for missing and EGL names.
+- **Found on:** [LIMBO](../../dm/games/01009C8009026000/README.md) 1.0.3, SDK 14.3.1. Its executable imports 66 underscored GL functions.
 
 ### GL extension names of core functions
 
@@ -3186,6 +3202,14 @@ Digimon Story Cyber Sleuth: Complete Edition (Media.Vision's MVGL engine, SDK 6.
 - **Fix:** `translate()` in `gl_shaders.py` inserts ` es` on `#version 310` and `#version 320` lines that have no profile token (preserving trailing comments, line endings, and explicit invalid profiles, and hashing the original unmodified source bytes for the shader table key).
 - **Check:** `test_gl_shaders.py`.
 - **Found on:** [FINAL FANTASY VII](../../dm/games/0100A5B00BDC6000/README.md) ([issue #3292](https://github.com/seedds/nxnative/issues/3292)): all 17 `.glsl` shaders declare `#version 320` with ES `precision` and `layout` syntax. Normalizing to `#version 320 es` lets all 17 preprocess. The non-constant `textureLodOffset` fix above lets the last shader compile to SPIR-V.
+
+### Legacy fragment output and literal swizzles in GLSL ES 3
+
+- **Symptom:** glslang reports `'gl_FragColor' : undeclared identifier` or `'scalar swizzle' : not supported with this profile: es` when the packer translates fragments from a GL capture.
+- **Cause:** NVIDIA's Switch compiler accepts ES 3 shaders that use ES 1.00's fragment output and desktop GLSL's scalar swizzles. glslang enforces the GLSL ES rules. [GLSL ES 3.00 specification](https://registry.khronos.org/OpenGL/specs/es/3.0/GLSL_ES_Specification_3.00.pdf), [GLSL 4.20 specification](https://registry.khronos.org/OpenGL/specs/gl/GLSLangSpec.4.20.pdf).
+- **Fix:** After preprocessing, `gl_shaders.py` gives the implicit `gl_FragColor` an explicit output at color location 0. It lowers replicated components of floating literals to vector constructors, preserving the source keys the game uses to load its shaders.
+- **Check:** `test_gl_shaders.py` translates a synthetic ES 3.00 fragment with a macro-expanded write to `gl_FragColor` and literal swizzles of one, two and four components.
+- **Found on:** [LIMBO](../../dm/games/01009C8009026000/README.md) 1.0.3. The development build translates all 27 stages.
 
 ### A GLSL ES 1.00 name that later GLSL takes
 

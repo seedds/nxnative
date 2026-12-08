@@ -1,0 +1,33 @@
+# TowerFall for Switch, update 1.4.1.6 (v262144), Nintendo SDK 7.3.2.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A1C00359C000
+program_id	0100A1C00359C000
+
+# ---- App ----
+name	TowerFall
+ipa	TowerFall.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.4.1.6	main=c2618bd8319b87b2877478a0850ba8d5	sdk=fcf93a41b08c5193a1410d262602dc62
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	Content/Music/Win/MusicWaveBank.xwb
+zip_store	.png:.xwb:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game uses a 3.14 GB heap within the 3.25 GB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/Content/=content /DarkWorldContent/=darkworldcontent
+shader_note	TowerFall shaders

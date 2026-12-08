@@ -174,6 +174,12 @@ static uint32_t buf_max_res(int *w, int *h, int *fixed) {
 }
 // The Great Ace Attorney Chronicles (SDK 10) lists up to 10 displays before opening the default one (main+0x808f08) and does not read the list. DisplayInfo is 0x60 bytes:
 //   name[0x40], bool has a layer limit at +0x40, then u64 layer count limit, largest layer width and height. One display, "Default", as Horizon lists for an application.
+// The docked TV's resolution for a Switch 2 game (nn::oe::GetDefaultDisplayResolution, hle_oe.c): the tier QueryDisplayBufferMaxResolution and ListDisplays report. 0 when not docked
+int dm_vi_docked_res(int *w, int *h) {
+    int dw, dh, fixed; uint32_t r = buf_max_res(&dw, &dh, &fixed);
+    if (dm_opmode() != 1 || r > 3) return 0;
+    *w = k_buf_max_res[r][0]; *h = k_buf_max_res[r][1]; return 1;
+}
 // Star Fox sizes its docked window from the largest layer and clamps it to QueryDisplayBufferMaxResolution. Both replies use the same tier for Switch 2.
 HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default display and its largest layer", int, h_vi_ListDisp, void *out, int n) {
     if (n <= 0 || !out) return 0;

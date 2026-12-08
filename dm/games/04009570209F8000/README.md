@@ -51,6 +51,7 @@ Game speed during healing and standing up matched the stock 30 fps run.
 - [Hardware Opus decoder manager count getters](../../../docs/reference/audio.md#hardware-opus-decoder-manager-count-getters): boot crashed at `subsdk0+0x2d7b24` reading `x0=0x4d55545a` when `GetHardwareOpusDecoderManagerUsingIoBufferCount` fell through to SDK code.
 - [SDK-wide rules when nnSdk is packaged in subsdk](../../../docs/reference/rewriter.md#sdk-wide-rules-when-nnsdk-is-packaged-in-subsdk): `patch_nso.py` and `profile_guess.py` only checked module name `sdk`, missing the node-area cut and Switch 2 `spec: Ounce` pool when `nnSdk` shipped in `subsdk0`.
 - [Non-inline Unreal .ucas and .pak files scanned whole in shader_split.py](../../../docs/reference/shaders.md#non-inline-unreal-ucas-and-pak-files-scanned-whole-in-shader_splitpy): `shader_split.py` was OOM-killed reading multi-GB `.ucas` and `.pak` containers as loose files.
+- [The default display resolution docked](../../../docs/reference/services.md#the-default-display-resolution-docked): `oe::GetDefaultDisplayResolution` answered 1920x1080 docked, so it rendered 960x540 at every TV resolution; it now follows the TV tier (1440p: 1280x720 into 2560x1440, about 43 fps on an M4 MacBook Pro; 1080p: about 59 fps).
 
 ## Open
 

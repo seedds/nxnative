@@ -2737,8 +2737,15 @@ def set_keys(g, changes, section, edit=None):
 
 def provisional_prep(py, repo, env, logs, g):
     """What a provisional profile needs before a Mac host can be built for it: the shader tables (empty until a shader split fills them; an older provisional profile may lack some),
-    which the host and build_ipa.sh read"""
+    which the host and build_ipa.sh read. A repository manifest-only folder (dm/games/<id>/pso_manifest.tsv.gz) seeds the provisional profile when it has no recorded rows yet."""
+    repo_manifest = repo / 'dm/games' / g.id / 'pso_manifest.tsv.gz'
+    if repo_manifest.is_file() and g.dir.resolve() != repo_manifest.parent.resolve() and not g.table('pso_manifest.tsv.gz').is_file():
+        plain = g.table('pso_manifest.tsv')
+        if not plain.is_file() or not any(l.strip() and not l.lstrip().startswith('#') for l in plain.read_text(encoding='utf-8', errors='replace').splitlines()):
+            shutil.copyfile(repo_manifest, g.table('pso_manifest.tsv.gz'))
+            plain.unlink(missing_ok=True)
     for n, text in EMPTY_TABLES.items():
+        if n == 'pso_manifest.tsv' and g.table('pso_manifest.tsv.gz').is_file(): continue
         if not g.table(n).exists(): g.table(n).write_text(text)
 
 

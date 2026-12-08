@@ -208,6 +208,58 @@ final class LauncherAndStoresTests: XCTestCase {
         XCTAssertEqual(evEnd.outcome, "quit")
     }
 
+    func testGameBundleDiscoveryDeduplicatesTopLevelRootsWhilePreservingPinnedAndNestedRoots() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-discover-dedup-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        func makeApp(at appURL: URL, name: String, titleID: String) throws {
+            let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+            let macOS = contents.appendingPathComponent("MacOS", isDirectory: true)
+            let dmDir = contents.appendingPathComponent("Resources/dm", isDirectory: true)
+            try FileManager.default.createDirectory(at: macOS, withIntermediateDirectories: true)
+            try FileManager.default.createDirectory(at: dmDir, withIntermediateDirectories: true)
+            let plist: [String: Any] = [
+                "CFBundleName": name,
+                "CFBundleIdentifier": "org.nxnative.\(titleID.lowercased())",
+                "CFBundleShortVersionString": "1.0.0",
+                "CFBundleExecutable": "nxnative",
+                "DMTitleID": titleID
+            ]
+            let data = try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            try data.write(to: contents.appendingPathComponent("Info.plist"))
+        }
+
+        let libraryRoot = tmp.appendingPathComponent("Apps", isDirectory: true)
+        let nestedChild = libraryRoot.appendingPathComponent("a/b", isDirectory: true)
+        let pinnedApp = tmp.appendingPathComponent("Pinned/PinnedGame.app", isDirectory: true)
+        try makeApp(at: libraryRoot.appendingPathComponent("RootGame.app", isDirectory: true), name: "Root Game", titleID: "0100000000000001")
+        try makeApp(at: nestedChild.appendingPathComponent("c/DeepGame.app", isDirectory: true), name: "Deep Game", titleID: "0100000000000002")
+        try makeApp(at: pinnedApp, name: "Pinned Game", titleID: "0100000000000003")
+
+        // Exact duplicate and standardized `..` alias of libraryRoot trigger a single traversal.
+        let aliasRoot = libraryRoot.appendingPathComponent("../Apps", isDirectory: true)
+        var visited: [String] = []
+        let deduped = GameBundle.discover(
+            in: [libraryRoot, libraryRoot, aliasRoot, pinnedApp, pinnedApp],
+            maxDepth: 1,
+            onDirectoryVisit: { visited.append($0.standardizedFileURL.path) }
+        )
+        XCTAssertEqual(visited.filter { $0 == libraryRoot.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(deduped.map(\.name), ["Pinned Game", "Root Game"])
+
+        // A separately supplied nested child root gets its own depth budget and discovers apps past the parent's limit.
+        visited.removeAll()
+        let withNested = GameBundle.discover(
+            in: [libraryRoot, libraryRoot, nestedChild, pinnedApp],
+            maxDepth: 1,
+            onDirectoryVisit: { visited.append($0.standardizedFileURL.path) }
+        )
+        XCTAssertEqual(visited.filter { $0 == libraryRoot.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(visited.filter { $0 == nestedChild.standardizedFileURL.path }.count, 1)
+        XCTAssertEqual(withNested.map(\.name), ["Deep Game", "Pinned Game", "Root Game"])
+    }
+
     func testRepairActionSummariesAndRunner() {
         let metal = RepairAction.downloadMetalToolchain
         XCTAssertTrue(metal.isAutomated)

@@ -180,11 +180,21 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
     /// Scans one or more directories (recursively up to `maxDepth`, without descending into `.app` bundles)
     /// for nxnative Mac apps.
     public static func discover(in directories: [URL], maxDepth: Int = 3) -> [GameBundle] {
+        discover(in: directories, maxDepth: maxDepth, onDirectoryVisit: nil)
+    }
+
+    static func discover(
+        in directories: [URL],
+        maxDepth: Int = 3,
+        onDirectoryVisit: ((URL) -> Void)?
+    ) -> [GameBundle] {
         var seenPaths = Set<String>()
+        var seenRoots = Set<String>()
         var found: [GameBundle] = []
 
         func scan(_ dir: URL, depth: Int) {
             guard depth <= maxDepth else { return }
+            onDirectoryVisit?(dir)
             let fm = FileManager.default
             guard let children = try? fm.contentsOfDirectory(
                 at: dir,
@@ -210,13 +220,13 @@ public struct GameBundle: Identifiable, Hashable, Sendable {
         }
 
         for dir in directories {
+            let path = dir.standardizedFileURL.path
             if dir.pathExtension.lowercased() == "app" {
-                let path = dir.standardizedFileURL.path
                 if !seenPaths.contains(path), let game = GameBundle.inspect(appURL: dir) {
                     seenPaths.insert(path)
                     found.append(game)
                 }
-            } else {
+            } else if seenRoots.insert(path).inserted {
                 scan(dir, depth: 0)
             }
         }

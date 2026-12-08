@@ -190,6 +190,8 @@ screen_shape_functions = {
     'layout pane array': {'size': 0x1d0, 'fingerprints': ['cbf1ceccfe3fca0e81ff2f0c4013e728f16c16de2ee4fc928ec2e9f848d2be8f']},   # main+0x1525d60
     'pane constructor': {'size': 0xfbc, 'fingerprints': ['48ccdf26b4c9a8212e6f4b169b89bb834b3c32f8804bb07a172f37b52f8535ef']},   # main+0x1529620
     'movie draw': {'size': 0x158, 'fingerprints': ['cc1ca04feb1ca4e553a6c7a4f36f99b13f56977185eea8ef5cd8dd3dbbdcdbcd']},  # main+0x3b5c710
+    # Layout2's per-layout draw (the renderer's viewport and scissor into its state cache, then the layout); the credits' text is clipped there.
+    'layout draw': {'size': 0x1a0, 'fingerprints': ['d052b74c345657835bc1698b4ab31044089e1db11a57a3be21f646a89d3aa70b']},   # main+0x1537ca0
 }
 
 
@@ -396,6 +398,35 @@ def screen_shape(ctx):
     emit(B(here(), site + 4))
     for k in range(0, len(_shape_anchor), 8): emit(int.from_bytes(bytes.fromhex(_shape_anchor[k:k + 8]), 'little'))
     fs_put(site, [B(site, start)], 'Layout2 pane global matrix: HUD panes past the 16:9 edge region and the menu bars moved to the taller screen\'s edges with their subtrees (shape_anchor.c)')
+    # The staff roll (the credits, layout StaffRoll_00) scrolls its lines over the 16:9 credits movie, which the movie draw above keeps 16:9 with black above and below.
+    # The lines are shown from the moment they reach the 16:9 band's edge (the game's screen height is 2160 canvas units), so on a taller screen each line
+    # appeared in one frame over the black strip below the picture and vanished the same way above it. As on the console, they slide in and out at the picture's
+    # edges: the layout draw (main+0x1537ca0) hands its state cache the renderer's scissor (renderer +0x68: x, y, w, h; +0xa8 bit 1 set) at +0x128; for this one
+    # layout (the resource name at [[layout+0x10]+0x18], FNV-1a as in shape_anchor.c; the layout in x22) the scissor becomes the 16:9 band about its centre.
+    # At +0x158, before the cache goes, the renderer's own scissor is applied again (the cache skips it when nothing changed), so later draws keep the whole screen.
+    # x9-x17 are free at both sites (the next instructions are calls that take x0 / x1 only); x30 is saved around the inner call.
+    draw_fn = ctx.others['layout draw']
+    clip_a = here()
+    clip_hash = 0x866a7b0f   # StaffRoll_00
+    for k, w in enumerate((
+            None, 0xb9404a11, 0x34000591, 0xf9400ac9, 0xb4000549, 0xf9400d29, 0xb4000509, 0x5293b8aa, 0x72b0238a, 0x5280326b, 0x72a0200b, 0xd280000c,
+            0x386c692d, 0x340000ed, 0x4a0d014a, 0x1b0b7d4a, 0x9100058c, 0xf100c19f, 0x54ffff43, 0x1400001b,
+            0x52800000 | (clip_hash & 0xffff) << 5 | 13, 0x72a00000 | (clip_hash >> 16) << 5 | 13, 0x6b0d015f, 0x540002e1,
+            0xd100c3ff, 0xa9402c2a, 0xa941342c, 0xa9002fea, 0xa90137ec, 0x29402fea, 0x294137ec, 0x5280012e, 0x1b0e7d8e, 0x53047dce, 0x6b0e01bf, 0x540000ad,
+            0x4b0e01af, 0x0b4f056b, 0xb90007eb, 0xb9000fee, 0x910003e1, 0xf90013fe, None, 0xf94013fe, 0x9100c3ff, 0xd65f03c0, None)):
+        if k == 0: emit(ADRP(16, here(), FS_STATE_OFF))                 # adrp x16, the state page
+        elif k == 42: emit(BL(here(), draw_fn - 0x1537ca0 + 0x153d3e0))   # bl the state cache's scissor
+        elif k == 46: emit(B(here(), draw_fn - 0x1537ca0 + 0x153d3e0))    # orig: b the state cache's scissor
+        else: emit(w)
+    clip_b = here()
+    for k, w in enumerate((0xb940aa68, 0x360800c8, 0x910203e0, 0x9101a261, 0xf81f0ffe, None, 0xf84107fe, 0x910203e0, 0xd65f03c0)):
+        emit(BL(here(), draw_fn - 0x1537ca0 + 0x153d3e0) if w is None else w)
+    site = draw_fn + 0x128
+    fs_site(site, '86150094')   # bl main+0x153d3e0
+    fs_put(site, [BL(site, clip_a)], 'Layout2 layout draw: the credits (StaffRoll_00) clipped to the 16:9 band, as its movie, on a taller screen')
+    site = draw_fn + 0x158
+    fs_site(site, 'e0030291')   # add x0, sp, #0x80
+    fs_put(site, [BL(site, clip_b)], 'Layout2 layout draw: the renderer\'s own scissor again after the layout, so the clip stays with the credits')
     ctx.capabilities.add('SCREEN_ASPECT')
 
 

@@ -53,11 +53,11 @@ Finding, keying and translating shaders (`dm/gfx/tools/shader_split.py`, `dmsh_b
 
 ### Creation Engine FXP shaders in BSA archives
 
-- **Symptom:** the split finds only shaders embedded in the executable. The host reports missing vertex and pixel keys when the game opens its menu.
-- **Cause:** BSA version 105 indexes the engine's `.fxp` packs alongside other assets. These packs store graphics groups as vertex and pixel counts followed by separate stage records. Compute groups have a single count. Each record's stage-specific header precedes a descriptor with the NVN control and code ranges.
-- **Fix:** `bsa_shaders` follows the archive index and reads only `.fxp` members. `fxp_shaders` walks the counted groups, checks each record's bounds and stage, and passes the original sections to the normal shader pipeline. Vertex stages use the existing pixel-input cover.
-- **Check:** `test_split_bsa.py` exercises stored and LZ4-compressed members, the three stages, and rejection of a truncated record. The full split and boot coverage are recorded in the game note.
-- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md).
+- **Symptom:** the split finds only shaders embedded in the executable and the host reports missing keys at the menu. The original FXP reader reported `inconsistent control and code ranges` on the Switch 2 archive.
+- **Cause:** BSA version 105 indexes the engine's `.fxp` packs alongside other assets. These packs store graphics groups as vertex and pixel counts followed by separate stage records. Compute groups have a single count. Each record's stage-specific header precedes a descriptor with the NVN control and code ranges. The Switch 2 records keep that framing and use NVN2 controls, with the section length at `+0x30` instead of NVN1's `+0x20`. The executable also embeds standalone NVN2 bodies with the same range descriptor, including bodies without word alignment.
+- **Fix:** `bsa_shaders` follows the archive index, accepts zero padding after the declared number of filenames and reads only `.fxp` members. `fxp_shaders` walks the counted groups, checks each record's bounds and stage, and passes the original sections to the normal shader pipeline. The reader for embedded shaders checks that the descriptor agrees with both lengths in the control before using the adjacent code. Vertex stages use the existing pixel-input cover.
+- **Check:** `test_split_bsa.py` exercises stored and LZ4-compressed members, the three stages in both NVN versions, filename padding, and the bounds of inline NVN2 payloads. The full splits and boot coverage are recorded in the game notes.
+- **Found on:** [The Elder Scrolls V: Skyrim](../../dm/games/01000A10041EA000/README.md) and [Skyrim Anniversary Edition](../../dm/games/04008C6024BB4000/README.md).
 
 ### EA BIG4, EASF and NXSHADER archives
 

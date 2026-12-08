@@ -75,6 +75,8 @@
 #   · PARC (Yakuza Kiwami): GLSLC outputs in SLLZ-compressed effects and stages, see parc.py
 #   · BPAK (Jade, Beyond Good & Evil - 20th Anniversary Edition): LZ4-compressed .sbc records with separate NVN stages; see bpak_shaders
 #   · BL (Tactics Ogre: Reborn): a scrambled ZIP member in Data/Shaders/Shader.dat holds an ARC with GLSLC outputs, see bl_shader_archive
+#   · Diesel (PAYDAY 2): the .bundle files are record stores ([zlib frame | stored record]{…}); a compiled-program bank is one of their zlib frames, a record store of fixed
+#     records {control A, control B at +0x848, a 0xD10 descriptor, code A at +0x1DA0, code B, a pool}, one vertex and one pixel program each; see diesel_bundle
 # Code area: 0x30 header + (graphics) 0x50 SPH + instructions; header magic 0x12345678 for graphics, 0x12345679 for compute. The control section starts with 0x98761234, +0x704 = code area length,
 #   +0x700 = start of the c1 constant segment within the code area; for compute +0x748 thread group xyz (u32 ×3), +0x754 shared memory bytes (checked one by one against PC reflection on D2R's 22 compute shaders).
 # Stage: BNSH uses the stage slot; BAHS uses bits 10..13 of SPH word 0 (1 vertex 2 hull 3 domain 4 geometry 5 pixel), and a compute header means compute.
@@ -6408,6 +6410,101 @@ def ktgl_databin_shaders(path, label):
     return found
 
 
+DIESEL_STORE = b'\xff\xff\xff\xff'   # a record store's first word: u32[1] its size, u32[2] a count (PAYDAY 2's bank: 3,434, not its 1,816 records; what the count holds is open)
+DIESEL_CTL_B, DIESEL_CODE_A = 0x848, 0x1da0   # control B one control section after A, and code A after both control sections and the record's 0xD10 descriptor
+DIESEL_ZLIB, DIESEL_PROBE = b'\x78\x9c', 64    # every frame of PAYDAY 2's 2,615 bundles starts 78 9c; a candidate is judged by its first 64 decoded bytes
+DIESEL_LIMIT = 1 << 30   # the largest a frame may decode to: a false 78 9c must not inflate a bundle (PAYDAY 2's bank is 26,153,225 B)
+
+def diesel_head(d, at):
+    """The first DIESEL_PROBE bytes of the zlib frame at `at`, or None when no frame starts there (a false 78 9c in a stored record or inside compressed data)."""
+    try: return zlib.decompressobj().decompress(memoryview(d)[at:at + 0x10000], DIESEL_PROBE)
+    except zlib.error: return None
+
+def diesel_frame(d, at):
+    """The whole frame at `at`, or None when it does not decode to the size its own head claims: u32[1] of a record store, checked as the output grows, so a false candidate stops at 8 MB."""
+    z, out, pos, size = zlib.decompressobj(), bytearray(), at, None
+    while not z.eof:
+        chunk = memoryview(d)[pos:pos + (1 << 20)]
+        if not len(chunk): return None
+        try: out += z.decompress(chunk, 8 << 20)
+        except zlib.error: return None
+        pos += len(chunk) - len(z.unconsumed_tail)
+        if size is None:
+            if len(out) < 8: continue
+            size = struct.unpack_from('<I', out, 4)[0]
+            if not 0x20 <= size <= DIESEL_LIMIT: return None
+        if len(out) > size: return None
+    return bytes(out) if len(out) >= 8 and len(out) == struct.unpack_from('<I', out, 4)[0] else None
+
+def diesel_record(d, at, end, label, found, rejects):
+    """One bank record's two programs: control A with code A, then control B with code B. The code's length is control+0x704 (its +0x700 is 0x100 short on 209 of PAYDAY 2's 3,632
+    controls), and code B starts that many bytes after code A. A pair whose control, code or length does not meet the record's own fields is left out and counted, never guessed."""
+    if at + DIESEL_CODE_A + 4 > end:
+        rejects.append(f'{label}@{at:#x}: no room for a record'); return
+    len_a = struct.unpack_from('<I', d, at + 0x704)[0]
+    for i, ctl_at, code_at in ((0, at, at + DIESEL_CODE_A), (1, at + DIESEL_CTL_B, at + DIESEL_CODE_A + len_a)):
+        where = f'{label}@{at:#x} {"AB"[i]}'
+        ctl = d[ctl_at:ctl_at + DIESEL_CTL_B]
+        if len(ctl) < DIESEL_CTL_B or ctl[:4] != CTL_MAGIC:
+            rejects.append(f'{where}: no control section'); continue
+        code_len = struct.unpack_from('<I', ctl, 0x704)[0]
+        if code_len < 0x34 or code_len % 0x100 or code_at + code_len > end:
+            rejects.append(f'{where}: {code_len:#x} bytes of code do not fit the record'); continue
+        code = d[code_at:code_at + code_len]
+        if code[:4] not in (GFX_MAGIC, CS_MAGIC):
+            rejects.append(f'{where}: no code area where the control section says it is'); continue
+        stage = 'cs' if code[:4] == CS_MAGIC else sph_stage(code)
+        if stage is None:
+            rejects.append(f'{where}: no NVN stage in the code header'); continue
+        if why := check(where, stage, ctl[:ctl_len(ctl)], code):
+            rejects.append(f'{where}: {why}'); continue
+        found.append((label, stage, ctl[:ctl_len(ctl)], code))
+
+def diesel_bank(d, label, found, rejects):
+    """The programs of a Diesel compiled-program bank: a record store whose records are two control sections and their code areas. PAYDAY 2's: a 21,128-byte header, then 1,816
+    records of {control A, control B, a 0xD10 descriptor, code A, code B, a pool} whose control and code magics are exhaustive (3,632 of each, none stray in a code area or
+    descriptor), so a record ends at the next control-A magic and the one at +0x848 of a record is its control B. A store of another asset type has the same header and fails the
+    first record's shape, and is then left without a word. True when d is a bank (or holds one it read), so a store is not searched for frames as well."""
+    if len(d) < 16 or d[:4] != DIESEL_STORE or struct.unpack_from('<I', d, 4)[0] != len(d): return False
+    at = d.find(CTL_MAGIC)
+    while at >= 0 and not (d[at + DIESEL_CTL_B:at + DIESEL_CTL_B + 4] == CTL_MAGIC
+                           and d[at + DIESEL_CODE_A:at + DIESEL_CODE_A + 4] in (GFX_MAGIC, CS_MAGIC)):
+        at = d.find(CTL_MAGIC, at + 1)
+    if at < 0: return False
+    starts = [at]
+    i = d.find(CTL_MAGIC, at + 1)
+    while i >= 0:
+        if i - starts[-1] != DIESEL_CTL_B: starts.append(i)   # control B is one control section into a record; the next record's control A is not
+        i = d.find(CTL_MAGIC, i + 1)
+    for k, rec in enumerate(starts):
+        diesel_record(d, rec, starts[k + 1] if k + 1 < len(starts) else len(d), f'{label}#DIESEL@{rec:#x}#var', found, rejects)
+    return True
+
+def diesel_store(b, label, found, rejects, depth=0):
+    """A decoded record store: the bank it is, or the frames of its records (a stream bundle's records are frames or stored records, and a record can decode to another store).
+    One descent only: the frames a store's records hold are read, those of their own records are not."""
+    if diesel_bank(b, label, found, rejects) or depth or len(b) < 16 or b[:4] != DIESEL_STORE: return
+    at = 0
+    while (at := b.find(DIESEL_ZLIB, at)) >= 0:
+        if (head := diesel_head(b, at)) is not None and head[:4] == DIESEL_STORE:
+            if (data := diesel_frame(b, at)) is not None: diesel_store(data, f'{label}@{at:#x}', found, rejects, 1)
+        at += 1
+
+def diesel_bundle(d, label):
+    """A Diesel .bundle's compiled-program banks, and the pairs of a record or bank that had to be left out. A stream bundle is a record store of zlib frames and stored records
+    (PAYDAY 2's 2,615 files are 10 GB, nine of them 0.7 to 2.1 GB): read through a mapping, every 78 9c is judged by its first 64 decoded bytes, and only a frame whose head is a
+    record store's is inflated whole, so the folder costs 19 s and a 2.1 GB bundle 2 to 5 s."""
+    found, rejects = [], []
+    if d[:4] == DIESEL_STORE and (size := struct.unpack_from('<I', d[:8], 4)[0]) <= len(d):
+        diesel_store(d[:size], label, found, rejects)   # a bundle that is one store, its first record uncompressed
+    at = 0
+    while (at := d.find(DIESEL_ZLIB, at)) >= 0:
+        if (head := diesel_head(d, at)) is not None and head[:4] == DIESEL_STORE:
+            if (data := diesel_frame(d, at)) is not None: diesel_store(data, f'{label}@{at:#x}', found, rejects)
+        at += 1
+    return found, rejects
+
+
 def scan_file_in(args):
     import idcl, iga, kpka
     path, rel = args[:2]
@@ -6479,6 +6576,17 @@ def scan_file_in(args):
             or ext == '.w3speech' and head[:4] == b'CSPW'):
         # REDengine 3 cooked assets, collision, sound and speech. The cooked GPU programs live in separate shader caches.
         return rel, {}, set(), {}
+    if ext.lower() == '.bundle':
+        # Diesel's record stores (PAYDAY 2): compiled-program banks in their zlib frames (diesel_bundle). A stream bundle starts with a frame, a stored store with 0xffffffff, and a
+        # header bundle (`stream_default_h.bundle`, the hash-named `_h.bundle`) with eight bytes and a length before its first frame. Mapped, not read whole: nine of the 2,615
+        # bundles are 10 GB, and a record store holds no other format, so it is not read again by the generic path below (which would read 2 GB and search it).
+        from romfs import mmap
+        with open(path, 'rb') as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as d:
+            if d[:2] == DIESEL_ZLIB or d[:4] == DIESEL_STORE or d[12:14] == DIESEL_ZLIB:
+                found, rejects = diesel_bundle(d, '/' + rel)
+                if rejects:
+                    print(f'[WARN] /{rel}: {len(rejects)} program pairs rejected, the first {rejects[0]}', flush=True)
+                return rel, uniq_keys(found), var_pairs(found), {}
     if ext in ('.data', '.patch', '.debug', '.nxpc') and os.path.exists(stem + '.dict'): return rel, {}, set(), {}   # read through its Next Level Games index (nlg_shaders)
     if len(args) <= 2:
         if ext == '.utoc' and head[:16] == b'-==--==--==--==-':   # Unreal IoStore TOC (inline containers are taken by ue_legacy_jobs, shader libraries by decode_ue_shaders)

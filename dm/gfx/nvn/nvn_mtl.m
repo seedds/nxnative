@@ -28677,7 +28677,7 @@ static unsigned mtl_pf_chmask(MTLPixelFormat pf) {
     return 0xf;
 }
 // GPU: clear a texture region with the given value (previously mislisted as a no-op, called 5 times at initialization; the initial value of a Metal private texture is undefined, and the game relies on the cleared initial value).
-// Whole level and whole face, all four channels written -> open one clear-only render pass per layer / depth slice (the hardware converts the clear value by the texture format, including integer and depth);
+// Whole level and whole face, all four channels written -> open one clear-only render pass (layered via renderTargetArrayLength when nz > 1; the hardware converts the clear value by the texture format, including integer and depth);
 // View with changed format: clear on that view. Partial colour regions / channel masks use a triangle and preserve everything else.
 static void clear_tex_tri(id<MTLTexture> t, unsigned lv, unsigned l0, const p_clear_tex *c);
 // Partial-region all-zero colour texture clear via zero_buf copy (as clear_rect_zero for OP_CLEAR_COLOR):
@@ -28762,11 +28762,17 @@ static void clear_tex(const p_clear_tex *c) {
         return;
     }
     rp_end(); if (g_blit) { enc_b_end(g_blit); g_blit = nil; }
-    for (int z = 0; z < nz; z++) {
+    MTLTextureType tt = t.textureType;
+    NSUInteger total_slices = is3d ? mip_extent(t.depth, lv) : t.arrayLength * (tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray ? 6 : 1);
+    int layered = nz > 1 && c->r.zoffset >= 0
+        && (is3d || tt == MTLTextureType2DArray || tt == MTLTextureTypeCube || tt == MTLTextureTypeCubeArray || tt == MTLTextureType2DMultisampleArray)
+        && (is3d ? 0 : (NSUInteger)l0) + (NSUInteger)c->r.zoffset + (NSUInteger)nz <= total_slices;
+    for (int z = 0, step = layered ? nz : 1; z < nz; z += step) {
         MTL4RenderPassDescriptor *rp = [MTL4RenderPassDescriptor new];
         MTLRenderPassAttachmentDescriptor *a = depth ? rp.depthAttachment : stencil ? rp.stencilAttachment : rp.colorAttachments[0];
         a.texture = t; a.level = lv; a.loadAction = MTLLoadActionClear; a.storeAction = MTLStoreActionStore;
-        if (is3d) a.depthPlane = c->r.zoffset + z; else a.slice = l0 + c->r.zoffset + z;
+        if (is3d) a.depthPlane = (NSUInteger)(c->r.zoffset + z); else a.slice = (NSUInteger)l0 + (NSUInteger)(c->r.zoffset + z);
+        if (layered) rp.renderTargetArrayLength = (NSUInteger)nz;
         if (depth) { rp.depthAttachment.clearDepth = pf == MTLPixelFormatDepth16Unorm ? nvn_depth16_clear_value(c->c.f[0]) : c->c.f[0];
             if (stencil) { rp.stencilAttachment.texture = t; rp.stencilAttachment.level = lv; rp.stencilAttachment.slice = a.slice; rp.stencilAttachment.loadAction = MTLLoadActionClear;
                            rp.stencilAttachment.storeAction = MTLStoreActionStore; rp.stencilAttachment.clearStencil = c->c.u[1]; } }

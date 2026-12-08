@@ -1248,6 +1248,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `check_t_lazy_clear_order` replays two clear records with their recorded texture snapshots. It checks one render encoder and reads back every texel of both attachments, including their distinct colours.
 - **Found on:** Cyberpunk 2077, parked Nomad save on Apple M6.
 
+### Multi-slice texture clears opened one render pass per slice
+
+- **Symptom:** a single `nvnCommandBufferClearTexture` / `nvnCommandBufferClearTextureui` call on a multi-slice 3D, 2D array, cube, cube array or multisample array texture emits `nz` separate clear-only render encoders with a full-queue barrier before each. On PRAGMATA's 128×192×128 `R32Uint` 3D volume texture (`nz = 128`), each clear expanded into 128 render passes and 127 inner full-queue barriers.
+- **Cause:** `clear_tex` looped over `0..nz-1` and opened a single-layer `MTL4RenderPassDescriptor` per slice or depth plane instead of passing `renderTargetArrayLength = nz` to Metal.
+- **Fix:** `clear_tex` in `nvn_mtl.m` emits one layered `MTL4RenderPassDescriptor` with `renderTargetArrayLength = nz` starting at `depthPlane = c->r.zoffset` (3D) or `slice = l0 + c->r.zoffset` (array, cube, cube array, multisample array; both depth and stencil for combined depth-stencil) whenever `nz > 1` and the slice range fits the target level. The hardware load action still performs the exact format conversion for colour, integer, float-on-integer, `RGB9E5`, depth and stencil clears.
+- **Check:** `make -C dm/gfx/tests GAME=<id> check_t_clear_tex` verifies single-encoder execution (`g_cm_enc`) and texel readback for multi-slice 2D array, 3D zero and non-zero `R32Uint` (including float clear on `R32Uint` and mip level 1), 3D `RGB9E5Float`, and 2D array `Depth32Float_Stencil8` clears under `MTL_DEBUG_LAYER=1`. Standalone M4 Pro GPU timing on 128×192×128 3D `R32Uint`: 1.902 ms (128 passes) → 0.069 ms (1 layered pass).
+- **Found on:** [PRAGMATA](../../dm/games/0400C76024710000/README.md) (PR #3843).
+
 ### A render area for passes on very large targets
 
 - **Symptom:** a pass on a very large target costs about the same however little it draws; `DM_NVN_GPUPROF` shows time proportional to the target's area. Or, when draws in one continued pass alternate between disjoint scissors on a very large target, the render-area check splits the pass on every scissor change (hundreds of load-all passes a frame; [issue #2756](https://github.com/seedds/nxnative/issues/2756)).

@@ -11,6 +11,7 @@ import io
 import json
 import os
 from pathlib import Path
+import platform
 import plistlib
 import shutil
 import signal
@@ -1871,6 +1872,93 @@ class LastBuildRecordTest(unittest.TestCase):
                 self.assertEqual(data2['inputPath'], '/Volumes/Games/Game.nup')
                 self.assertEqual(data2['workDir'], '/tmp/custom_work')
                 self.assertNotIn('buildFolder', data2)
+
+
+class RuntimeCompilerBundleTest(unittest.TestCase):
+    def test_runtime_sources_includes_nso_and_xlate_sources(self):
+        gfx_tools = REPO / 'dm/gfx/tools'
+        sys.path.insert(0, str(gfx_tools))
+        import dmsh_chain
+
+        sources = pack_app.runtime_sources()
+        source_set = {p.resolve() for p in sources}
+        self.assertIn((REPO / 'dm/tools/nso.py').resolve(), source_set)
+        expected_xlate = {p.resolve() for p in dmsh_chain.xlate_source_files()}
+        self.assertTrue(expected_xlate.issubset(source_set))
+        for p in sources:
+            self.assertTrue(p.is_file(), f'missing runtime source: {p}')
+            p.relative_to(REPO)
+
+    @unittest.skipUnless(
+        sys.platform == 'darwin' and platform.machine() == 'arm64',
+        'runs the bundled arm64 macOS shader translator',
+    )
+    def test_staged_runtime_worker_translates_cold_nvn1_pixel_shader(self):
+        gfx_tools = REPO / 'dm/gfx/tools'
+        if str(gfx_tools) not in sys.path:
+            sys.path.insert(0, str(gfx_tools))
+        import dmsh_chain
+        interp_spec = importlib.util.spec_from_file_location(
+            'test_dmsh_indexed_interp',
+            REPO / 'dm/gfx/tests/test_dmsh_indexed_interp.py',
+        )
+        assert interp_spec is not None and interp_spec.loader is not None
+        interp = importlib.util.module_from_spec(interp_spec)
+        interp_spec.loader.exec_module(interp)
+
+        with tempfile.TemporaryDirectory(prefix='nxnative-runtime-bundle-') as td:
+            tmp = Path(td)
+            staged = tmp / 'nvn-compiler'
+            for src in pack_app.runtime_sources():
+                dst = staged / src.relative_to(REPO)
+                dst.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(src, dst)
+
+            profile = tmp / 'profile'
+            profile.mkdir()
+            (profile / 'game.tsv').write_text(
+                f'title_id\t{TID}\n'
+                'name\tRuntime Compiler Smoke\n'
+                'shader_groups\t/live=live\n'
+                'shader_note\tRuntime compiler smoke shaders\n'
+            )
+            (profile / 'shader_facts.tsv').write_text('# empty facts\n')
+
+            body = interp.maxwell_fragment({0: 2, 1: 2, 2: 2}, indexed=False)
+            code = struct.pack('<I44x', 0x12345678) + body
+            control = bytearray(0x880)
+            struct.pack_into('<I', control, 0, 0x98761234)
+            struct.pack_into('<I', control, 0x20, 0x880)
+            struct.pack_into('<I', control, 0x700, len(code))
+            struct.pack_into('<I', control, 0x704, len(code))
+            key = hashlib.sha256(bytes(control) + code).hexdigest()[:16]
+
+            request = tmp / 'request'
+            request.mkdir()
+            (request / 'control').write_bytes(control)
+            (request / 'code').write_bytes(code)
+            cache = tmp / 'cache'
+
+            env = dict(os.environ)
+            env.pop('PYTHONPATH', None)
+            env['DM_NVN_RUNTIME_SOURCE'] = '1'
+            worker = staged / 'dm/gfx/tools/dmsh_live.py'
+            res = subprocess.run(
+                [sys.executable, '-B', str(worker), str(profile), str(cache), dmsh_chain.version(), str(request), key],
+                cwd=tmp,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=120,
+            )
+            self.assertEqual(res.returncode, 0, f'worker failed:\nstdout:\n{res.stdout}\nstderr:\n{res.stderr}')
+            result = json.loads((request / 'result.json').read_text())
+            self.assertEqual(result['stage'], 'pixel')
+            out_dir = Path(result['directory'])
+            self.assertTrue((out_dir / f'{key}_b.runtime.metal').is_file())
+            self.assertTrue((out_dir / f'{key}_b.json').is_file())
+            self.assertGreater((out_dir / f'{key}_b.runtime.metal').stat().st_size, 0)
+            self.assertGreater((out_dir / f'{key}_b.json').stat().st_size, 0)
 
 
 if __name__ == '__main__':

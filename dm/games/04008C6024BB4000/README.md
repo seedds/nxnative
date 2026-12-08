@@ -13,7 +13,9 @@ The Mac development build reached the title menu and the opening carriage ride i
 
 ## Frame rate
 
-The game uses present interval 2 at 60 Hz. On Apple M6 with 16 GiB, macOS 27.2.1 and Xcode 27.2, the 2560×1440 carriage scene ran at 29.95 fps from frames 1460–1759. The median and p95 intervals were both 33.33 ms. The title screen ran at 30.00 fps from frames 192–280. Both samples use display-link target times.
+New preferences default to Skyrim's native **Prioritize Performance** mode. A function-matched stub changes the initializer for `uVisualFidelity:Display` from 0 (Visuals) to 1 (Performance). Both initialization paths must name that preference. The game's own mode switch requests present interval 1 instead of 2 and selects its 60 Hz resolution and quality settings. The stub leaves the saved-preference loader and mode selector intact. Adding the key to `Skyrim.ini` did not change the saved preference.
+
+On Apple M6 with 16 GiB, macOS 27.2.1 and Xcode 27.2, the opening carriage ride averaged **60.00 fps** over seconds 66–77. The median and p95 display-link intervals were both 16.67 ms. Two other gameplay windows averaged 59.70 and 59.43 fps. The stock 2560×1440 run measured 29.95 fps with a 33.33 ms p95. Forcing one-refresh pacing alone at the stock resolution averaged 49.80 fps over seconds 66–77. Performance mode used a 1920×1080 render base in the 2560×1440 window.
 
 ## Found on this game
 

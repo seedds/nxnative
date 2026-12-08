@@ -139,6 +139,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Teenage Mutant Ninja Turtles: Shredder's Revenge](#teenage-mutant-ninja-turtles-shredders-revenge) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Tetris® Effect: Connected](#tetris-effect-connected) | 0 | 0 | 1 | 0 | 0 | `build` → `game` |
 | [The Elder Scrolls V: Skyrim](#the-elder-scrolls-v-skyrim) | 0 | 0 | 1 | 0 | 0 | `game` |
+| [The Elder Scrolls V: Skyrim Anniversary Edition](#the-elder-scrolls-v-skyrim-anniversary-edition) | 0 | 0 | 2 | 0 | 0 | `game` |
 | [The Great Ace Attorney Chronicles](#the-great-ace-attorney-chronicles) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [The Legend of Heroes: Trails from Zero](#the-legend-of-heroes-trails-from-zero) | 9 | 0 | 0 | 0 | 0 | `build` → `engine` |
 | [The Legend of Heroes: Trails into Reverie](#the-legend-of-heroes-trails-into-reverie) | 0 | 0 | 0 | 1 | 0 | `game` |
@@ -983,6 +984,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 
 - **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x360 bytes, `+0x0` in it
 - **function-matched stub** (`main` of builds without STUBS): keep startup input and file I/O outside the Havok router table: a function of 0x358 bytes, `+0x0` in it
+
+### The Elder Scrolls V: Skyrim Anniversary Edition
+
+[The Elder Scrolls V: Skyrim Anniversary Edition](../../dm/games/04008C6024BB4000/README.md), `04008C6024BB4000`, [patches.py](../../dm/games/04008C6024BB4000/patches.py).
+
+- **`game`**, frame rate, at goal, checked: the 1.7.86.0 preference initializer and both references to uVisualFidelity:Display: native Performance mode default. The game's own Performance mode couples the native frame interval to the appropriate resolution and quality settings.
+
+- **anchored stub** (`main` of builds without STUBS): native Performance mode default: the unique 0x21b4-byte function with the reviewed fingerprint, on the reviewed builds `+0x6cc`, `+0x760` in it
 
 ### The Great Ace Attorney Chronicles
 

@@ -1,11 +1,13 @@
-# Trails in the Sky 1st Chapter, Switch update 1.0.6 (v327680), SDK 19.3.13 and NVN.
+# Trails in the Sky 1st Chapter, Switch updates 1.0.4, 1.0.6 and 1.0.7, SDK 19.3.13 and NVN.
 title_id	01002C9022770000
 program_id	01002C9022770000
 name	Trails in the Sky 1st Chapter
 ipa	TrailsInTheSky1stChapter.ipa
 app_category	public.app-category.role-playing-games
 
+build	v196608	1.0.4	main=2ad8cc7892ebf9fab667f6d218366c24	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
 build	v327680	1.0.6	main=2b18130bd191cac5d407b54c3c8a2381	subsdk0=ca7f78a09c547c54beac3a33ed6bf364	sdk=7bba185a35ee9b4d0af66a4df910a823
+build	v393216	1.0.7	main=8963a531fa7f27a52323081ace0f2f6e	subsdk0=fc537f0b21c880e89d6f247d22a150ca	sdk=148394139d9d26ca8afd5c9ba5d30601
 package	v327680
 shader_versions	v327680
 modules	main subsdk0 sdk

@@ -181,8 +181,39 @@ static void check_staging_limit(unsigned channels) {
     CHECK(h_au_Released(out) == &buffer && !h_au_BufCount(out), "stop returns the unstaged block and clears the count");
     h_au_Close(out);
 }
+// Plays one two-frame block and says whether the device got it (1), silence (0) or something else (-1)
+static int play_block(uint32_t *out) {
+    aout *a = ao(out);
+    int16_t input[4] = {123, -456, 789, -1234}, played[4] = {1, 1, 1, 1};
+    aout_buf b = {.ptr = input, .cap = sizeof input, .size = sizeof input};
+    if (!h_au_Append(out, &b)) return -1;
+    render_frames(a, 2, played);
+    int released = h_au_Released(out) == &b;
+    static const int16_t zero[4];
+    return !released ? -1 : !memcmp(played, input, sizeof input) ? 1 : !memcmp(played, zero, sizeof zero) ? 0 : -1;
+}
+// DM_AUDIO_MUTE=1 starts the game muted, and the in-game menu's toggle (dm_audio_set_muted) turns the sound on and off while it plays.
+// The value from the environment is taken once: an output the game opens after the player unmuted it plays too (a per-output flag from the environment stayed muted)
+static void check_mute(void) {
+    uint32_t out[16] = {0}; uint8_t prm[8] = {0};
+    CHECK(!h_au_OpenDef0(out, prm), "open the first output with DM_AUDIO_MUTE=1");
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    CHECK(play_block(out) == 0, "DM_AUDIO_MUTE=1 silences the first output");
+    dm_audio_set_muted(0);
+    CHECK(play_block(out) == 1, "unmuting while it plays brings the sound back");
+    dm_audio_set_muted(1);
+    CHECK(play_block(out) == 0, "muting while it plays silences it again");
+    dm_audio_set_muted(0);
+    h_au_Close(out);
+    CHECK(!h_au_OpenDef0(out, prm), "open another output after the player unmuted");
+    atomic_store(&ao(out)->state, STATE_STARTED);
+    CHECK(play_block(out) == 1, "a later output keeps the player's choice, not the environment's");
+    h_au_Close(out);
+    setenv("DM_AUDIO_MUTE", "0", 1);
+}
 int main(void) {
-    setenv("DM_AUDIO", "0", 1); setenv("DM_AUDIO_MUTE", "0", 1);
+    setenv("DM_AUDIO", "0", 1); setenv("DM_AUDIO_MUTE", "1", 1);
+    check_mute();
     check_staging_limit(1);
     check_staging_limit(2);
     replay_device_callbacks(0);

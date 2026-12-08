@@ -36,3 +36,7 @@ shader_groups	/Data/=data
 shader_note	My Time at Sandrock shaders
 # Unity sets near=0. The offline pipeline bases use the same depth mode.
 depth_mode	zero
+
+# ---- Frame rate ----
+# The shared Unity matcher locates the engine's frame-rate settings in each compatible build.
+fps_target	60

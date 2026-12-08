@@ -339,8 +339,8 @@ class ProjectionFields(Arm64ScreenShape):
         return struct.unpack('<5f', self.u.mem_read(proj + 0xa0, 20))
 
     def reset(self):
-        # the 64 move-to-front LRU per-view slots (+0x400..+0x7ff)
-        self.u.mem_write(self.state + 0x400, b'\0' * 0x400)
+        # the spinlock (+0x3fc) and 64 move-to-front LRU per-view slots (+0x400..+0x7ff)
+        self.u.mem_write(self.state + 0x3fc, b'\0' * 0x404)
 
     def update(self, key, *, oh=1200, tol=0.01, sp=None, proj=None):
         proj = self.frame + 0x200 if proj is None else proj
@@ -356,6 +356,7 @@ class ProjectionFields(Arm64ScreenShape):
         site = self.base + FUNCTIONS[key] + off
         self.u.emu_start(site, site + 4, count=2000)
         self.assertEqual(self.u.reg_read(self.arm.UC_ARM64_REG_PC), site + 4)
+        self.assertEqual(struct.unpack('<I', self.u.mem_read(self.state + 0x3fc, 4))[0], 0)
         stored = struct.unpack('<5f', self.u.mem_read(proj + 0xa0, 20))
         loaded = tuple(struct.unpack('<f', struct.pack('<I', self.u.reg_read(getattr(self.arm, 'UC_ARM64_REG_' + r)) & 0xffffffff))[0] for r in loads)
         if not math.isnan(stored[4]):
@@ -529,6 +530,8 @@ _call_shape_anchor:
         c_src = r'''
 #include <assert.h>
 #include <math.h>
+#include <pthread.h>
+#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -658,6 +661,94 @@ static void test_proj_apply(void) {
     call_proj_apply(&p, st);
     assert(p.fovy == hor.fovy && p.s == hor.s && p.c == hor.c && p.t == hor.t);
     assert(approx(p.aspect, 1.6f, 1e-6f));
+    uint32_t lock = 1;
+    memcpy(&lock, st + 0x3fc, 4);
+    assert(lock == 0);
+}
+
+struct race_ctx {
+    uint8_t *st;
+    struct proj_obj *other;
+    _Atomic int stop;
+};
+
+static void *race_other_worker(void *arg) {
+    struct race_ctx *ctx = (struct race_ctx *)arg;
+    int i = 0;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_relaxed)) {
+        float deg = 35.0f + (float)(i++ & 63) * 0.25f;
+        set_fovy(ctx->other, deg * (float)(M_PI / 180.0), 16.0f / 9.0f);
+        call_proj_apply(ctx->other, ctx->st);
+    }
+    return NULL;
+}
+
+struct shared_race_ctx {
+    uint8_t *st;
+    struct proj_obj *shared;
+    _Atomic int epoch;
+    _Atomic int done;
+    _Atomic int stop;
+};
+
+static void *race_shared_worker(void *arg) {
+    struct shared_race_ctx *ctx = (struct shared_race_ctx *)arg;
+    int seen = 0;
+    while (!atomic_load_explicit(&ctx->stop, memory_order_acquire)) {
+        int e = atomic_load_explicit(&ctx->epoch, memory_order_acquire);
+        if (e == seen) continue;
+        seen = e;
+        call_proj_apply(ctx->shared, ctx->st);
+        atomic_store_explicit(&ctx->done, e, memory_order_release);
+    }
+    return NULL;
+}
+
+static void test_proj_apply_concurrent(void) {
+    _Alignas(16) static uint8_t st[0x1000];
+    static struct proj_obj cam_main, cam_other, shared;
+    uint32_t oh = 1344;
+    float r = 1920.0f / (float)oh, k = (16.0f / 9.0f) / r;
+
+    // 8a. Distinct views updated concurrently must never corrupt slot[0] and double-widen cam_main (issue #3827).
+    init_state(st, oh, 0.01f);
+    float base_fovy = 50.0f * (float)(M_PI / 180.0);
+    float exp_t = tanf(0.5f * base_fovy) * k;
+    struct race_ctx rctx = { .st = st, .other = &cam_other, .stop = 0 };
+    pthread_t th;
+    assert(pthread_create(&th, NULL, race_other_worker, &rctx) == 0);
+    for (int i = 0; i < 200000; i++) {
+        set_fovy(&cam_main, base_fovy, 16.0f / 9.0f);
+        call_proj_apply(&cam_main, st);
+        call_proj_apply(&cam_main, st);
+        assert(approx(cam_main.t, exp_t, 1e-5f));
+        assert(approx(cam_main.aspect, r, 1e-6f));
+    }
+    atomic_store_explicit(&rctx.stop, 1, memory_order_relaxed);
+    assert(pthread_join(th, NULL) == 0);
+    uint32_t lock = 1;
+    memcpy(&lock, st + 0x3fc, 4);
+    assert(lock == 0);
+
+    // 8b. Two threads racing on the same freshly-dirtied projection must widen it once, never twice.
+    init_state(st, oh, 0.01f);
+    struct shared_race_ctx sctx = { .st = st, .shared = &shared, .epoch = 0, .done = 0, .stop = 0 };
+    assert(pthread_create(&th, NULL, race_shared_worker, &sctx) == 0);
+    for (int i = 1; i <= 50000; i++) {
+        float deg = 40.0f + (float)(i & 31) * 0.5f;
+        float fovy = deg * (float)(M_PI / 180.0);
+        float want_t = tanf(0.5f * fovy) * k;
+        set_fovy(&shared, fovy, 16.0f / 9.0f);
+        atomic_store_explicit(&sctx.epoch, i, memory_order_release);
+        call_proj_apply(&shared, st);
+        while (atomic_load_explicit(&sctx.done, memory_order_acquire) != i) {}
+        assert(approx(shared.t, want_t, 1e-5f));
+        assert(approx(shared.aspect, r, 1e-6f));
+    }
+    atomic_store_explicit(&sctx.stop, 1, memory_order_release);
+    assert(pthread_join(th, NULL) == 0);
+    memcpy(&lock, st + 0x3fc, 4);
+    assert(lock == 0);
 }
 
 static void run_anchor(const char *title, uint32_t count, uint32_t idx, const char *name,
@@ -725,6 +816,7 @@ static void test_shape_anchor(void) {
 
 int main(void) {
     test_proj_apply();
+    test_proj_apply_concurrent();
     test_shape_anchor();
     puts("OK");
     return 0;
@@ -735,7 +827,7 @@ int main(void) {
             (t / 'stub.s').write_text(asm_src)
             (t / 'main.c').write_text(c_src)
             exe = t / 'test_screen_shape'
-            subprocess.check_call(['clang', '-O2', str(t / 'stub.s'), str(t / 'main.c'), '-lm', '-o', str(exe)])
+            subprocess.check_call(['clang', '-O2', '-pthread', str(t / 'stub.s'), str(t / 'main.c'), '-lm', '-o', str(exe)])
             out = subprocess.check_output([str(exe)], text=True)
             self.assertEqual(out.strip(), 'OK')
 

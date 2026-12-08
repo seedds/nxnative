@@ -28593,7 +28593,7 @@ static int clear_tex_rect_zero(id<MTLTexture> t, id<MTLTexture> whole, unsigned 
     }
     return 1;
 }
-// Multi-slice full-level clear_tex coalescing (DM_NVN_CLEAR_FOLD=0|1|check|ab, default 0):
+// Multi-slice full-level clear_tex coalescing (DM_NVN_CLEAR_FOLD=0|1|check|ab, default 1):
 // Tier 1a: !is3d (2DArray / Cube / CubeArray / 2DMultisampleArray) -> 1 layered render pass (renderTargetArrayLength = nz).
 // Tier 1b: all-zero colour clear (including 3D) -> 1 blit() encoder copying from zero_buf across all nz slices/depth planes.
 // Tier 1c: non-zero 3D colour clear -> 1-dispatch compute clear (texture3d<uint/int/float, access::write>).
@@ -28606,8 +28606,8 @@ static int clear_fold_mode(void) {
             g_cf_check = 1; m = 0;
             MLOG("DM_NVN_CLEAR_FOLD=check: logging multi-slice clear_tex breakdown (keeping per-slice clears)");
         } else {
-            g_cf_check = 0; m = sw_mode("DM_NVN_CLEAR_FOLD", 0);
-            if (m == 1) MLOG("DM_NVN_CLEAR_FOLD=1: coalescing multi-slice full-level clear_tex into a single encoder");
+            g_cf_check = 0; m = sw_mode("DM_NVN_CLEAR_FOLD", 1);
+            if (!m) MLOG("DM_NVN_CLEAR_FOLD=0: multi-slice clear_tex coalescing disabled (per-slice clears)");
         }
     }
     return m;

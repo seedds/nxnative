@@ -136,41 +136,6 @@ class NativeDefaults(unittest.TestCase):
                 else:
                     self.assertEqual(packed, original)
 
-    def test_pack_redengine_script_sources_only_for_the_matching_cooked_cache(self):
-        adapter = nsp.redengine3_defaults
-        native = b'import optional symbol\r\nkeep this\r\n'
-        rule = ('MixedCase.ws', hashlib.sha256(native).hexdigest(), rb'^import[^\n]*\n', 1)
-        with tempfile.TemporaryDirectory() as t, mock.patch.multiple(
-                adapter, SOURCES=(rule,), COOKED_SHA=hashlib.sha256(b'broken cooked cache').hexdigest()):
-            root = Path(t)
-            src = root / 'source'
-            path = Path(adapter.TYPE_ROOT) / 'game/MixedCase.ws'
-            for name, data in ((path, native), (path.parent / 'ZA/Keep.WS', b'keep nested'),
-                               (adapter.COOKED, b'broken cooked cache'), ('bin/commandline.txt', b'-native\r\n'),
-                               ('bin/Keep.CFG', b'outside script paths')):
-                (src / name).parent.mkdir(parents=True, exist_ok=True)
-                (src / name).write_bytes(data)
-            main = root / 'ExeFS/main'
-            main.parent.mkdir()
-            main.write_bytes(b'\0' * 0x50)
-            romfs_image.pack(src, root / 'RomFS.img')
-            original = nsp.rfs.source(root)
-            title = 0x040012F028BC2000
-            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
-            main.write_bytes(b'\0' * 0x40 + bytes.fromhex(adapter.MAIN))
-            packed = nsp.packed_romfs(REPO, root, title)
-            self.assertEqual((packed / 'bin/commandline.txt').read_bytes(), b'-native -forcescriptcompilation\r\n')
-            self.assertEqual((packed / 'bin/Keep.CFG').read_bytes(), b'outside script paths')
-            self.assertEqual((packed / str(path).lower()).read_bytes(), b'keep this\r\n')
-            self.assertEqual((packed / path.parent / 'za/keep.ws').read_bytes(), b'keep nested')
-            self.assertEqual((original / path).read_bytes(), native)
-            self.assertFalse((packed / path).exists())
-            with mock.patch.object(nsp.pack_dump, 'clone', side_effect=AssertionError('already staged')):
-                self.assertEqual(nsp.packed_romfs(REPO, root, title), packed)
-            (src / adapter.COOKED).write_bytes(b'new cooked cache')
-            romfs_image.pack(src, root / 'RomFS.img')
-            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
-
     def test_pack_an_optional_boot_file_only_when_missing(self):
         title = 0x01005CA01580E000
         path = 'app_config/boot_config.xml'

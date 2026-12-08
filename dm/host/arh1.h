@@ -80,9 +80,3 @@ static int arh1_redirect_index(const arh1_t *a, uint8_t *d, uint32_t idx, uint64
     memcpy(e, &off, 8); memcpy(e + 8, &size, 4); memcpy(e + 12, &zero, 4); memcpy(e + 16, &flags, 4);
     return 0;
 }
-
-// Points member id at size bytes stored as is at off in the ARD; 0, or -1 when there is no such member
-static int arh1_redirect(const arh1_t *a, uint8_t *d, uint32_t id, uint64_t off, uint32_t size) {
-    int64_t idx = arh1_entry_index(a, d, id);
-    return idx >= 0 ? arh1_redirect_index(a, d, (uint32_t)idx, off, size) : -1;
-}

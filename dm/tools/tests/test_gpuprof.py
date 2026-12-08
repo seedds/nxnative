@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # dm/tools/gpuprof.py: the host's [gpuprof] and [ab] lines (DM_NVN_GPUPROF, DM_AB) parsed from a synthetic log, the per-frame totals, the groupings and the A/B medians
-import contextlib, importlib.util, io, os, sys, tempfile, unittest
+import contextlib, importlib.util, io, tempfile, unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[3]

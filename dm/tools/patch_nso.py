@@ -405,7 +405,7 @@ def regs_in(ins):
     except Exception: pass
     return s
 def pick(avoid, n=2):
-    out = [r for r in range(0, 16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
+    out = [r for r in range(16) if r not in avoid and r != 18][:n]; assert len(out) == n; return out
 
 def subst(ins, S):
     """x18/w18 → xS/wS: only the 4 register field positions are changed, verified against the disassembly text."""

@@ -36,8 +36,56 @@ public struct LogSnapshot: Sendable, Equatable {
 }
 
 public enum SaveAndLogInspector {
+    /// Resolves the active `DM_SAVE` base directory matching `dm/mac/launcher.c`:
+    /// inherited `DM_SAVE`, then player `env.txt`, then bundle `env.txt`, then the default `save/` directory.
+    /// Relative paths resolve against the game's Application Support directory (where the launcher `chdir`s before starting `dmhost`).
+    public static func resolveSaveURL(
+        defaultSaveURL: URL,
+        applicationSupportURL: URL,
+        playerEnvURL: URL,
+        bundleEnvURL: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        let rawOverride: String?
+        if let inherited = environment["DM_SAVE"], !inherited.isEmpty {
+            rawOverride = inherited
+        } else {
+            let envOverrides = PreferencesStore.mergedEnvOverrides(
+                playerEnvURL: playerEnvURL,
+                bundleEnvURL: bundleEnvURL
+            )
+            if let fromFile = envOverrides["DM_SAVE"], !fromFile.isEmpty {
+                rawOverride = fromFile
+            } else {
+                rawOverride = nil
+            }
+        }
+        guard let rawOverride else {
+            return defaultSaveURL.standardizedFileURL
+        }
+        if rawOverride.hasPrefix("/") {
+            return URL(fileURLWithPath: rawOverride, isDirectory: true).standardizedFileURL
+        }
+        let baseDir = URL(fileURLWithPath: applicationSupportURL.standardizedFileURL.path, isDirectory: true)
+        return URL(fileURLWithPath: rawOverride, isDirectory: true, relativeTo: baseDir).standardizedFileURL
+    }
+
+    public static func resolveSaveURL(
+        for game: GameBundle,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> URL {
+        resolveSaveURL(
+            defaultSaveURL: game.saveURL,
+            applicationSupportURL: game.applicationSupportURL,
+            playerEnvURL: game.playerEnvURL,
+            bundleEnvURL: game.bundleEnvURL,
+            environment: environment
+        )
+    }
+
     /// Parses `<DM_SAVE>.users` (`nxnative-users-1` / `nxnative-users-2`) per `docs/frontends.md`.
     public static func readLocalUsers(saveURL: URL) -> [LocalUserProfile] {
+        let saveURL = saveURL.standardizedFileURL
         let usersFile = URL(fileURLWithPath: saveURL.path + ".users")
         var slots: Set<Int> = [1]
         var names: [Int: String] = [:]
@@ -83,12 +131,20 @@ public enum SaveAndLogInspector {
         }
     }
 
-    public static func inspectSaves(for game: GameBundle) -> SaveSummary {
+    public static func inspectSaves(
+        for game: GameBundle,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> SaveSummary {
+        inspectSaves(saveURL: resolveSaveURL(for: game, environment: environment))
+    }
+
+    public static func inspectSaves(saveURL: URL) -> SaveSummary {
+        let saveURL = saveURL.standardizedFileURL
         let fm = FileManager.default
-        let users = readLocalUsers(saveURL: game.saveURL)
-        let deviceSaveURL = URL(fileURLWithPath: game.saveURL.path + "_device", isDirectory: true)
+        let users = readLocalUsers(saveURL: saveURL)
+        let deviceSaveURL = URL(fileURLWithPath: saveURL.path + "_device", isDirectory: true)
         let hasDevice = fm.fileExists(atPath: deviceSaveURL.path)
-        let hasSync = fm.fileExists(atPath: game.saveURL.path + ".sync")
+        let hasSync = fm.fileExists(atPath: saveURL.path + ".sync")
 
         var dirsToMeasure = users.map(\.saveDirURL)
         if hasDevice { dirsToMeasure.append(deviceSaveURL) }
@@ -120,7 +176,7 @@ public enum SaveAndLogInspector {
         }
 
         return SaveSummary(
-            saveURL: game.saveURL,
+            saveURL: saveURL,
             exists: anyExists,
             totalBytes: totalBytes,
             fileCount: fileCount,
@@ -131,23 +187,40 @@ public enum SaveAndLogInspector {
         )
     }
 
-    /// Backs up all committed save directories (`save`, `save_userN`, `save_device`) and `save.users`
+    /// Backs up all committed save directories (`<base>`, `<base>_user2..8`, `<base>_device`), `<base>.users`,
+    /// and any `.size` capacity records (`<base>.size`, `<base>_user2..8.size`, `<base>_device.size`)
     /// into a timestamped backup directory inside `destinationFolder` per `docs/frontends.md`.
-    public static func backupSaves(for game: GameBundle, to destinationFolder: URL) throws -> URL {
+    public static func backupSaves(
+        for game: GameBundle,
+        to destinationFolder: URL,
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) throws -> URL {
+        try backupSaves(
+            titleID: game.titleID,
+            saveURL: resolveSaveURL(for: game, environment: environment),
+            to: destinationFolder
+        )
+    }
+
+    public static func backupSaves(titleID: String, saveURL: URL, to destinationFolder: URL) throws -> URL {
+        let saveURL = saveURL.standardizedFileURL
         let fm = FileManager.default
         let formatter = ISO8601DateFormatter()
         formatter.formatOptions = [.withFullDate, .withTime, .withDashSeparatorInDate]
         let stamp = formatter.string(from: Date()).replacingOccurrences(of: ":", with: "-")
-        let backupRoot = destinationFolder.appendingPathComponent("\(game.titleID)-save-\(stamp)", isDirectory: true)
+        let backupRoot = destinationFolder.appendingPathComponent("\(titleID)-save-\(stamp)", isDirectory: true)
         try fm.createDirectory(at: backupRoot, withIntermediateDirectories: true)
 
         var itemsToCopy: [URL] = [
-            game.saveURL,
-            URL(fileURLWithPath: game.saveURL.path + ".users"),
-            URL(fileURLWithPath: game.saveURL.path + "_device", isDirectory: true)
+            saveURL,
+            URL(fileURLWithPath: saveURL.path + ".size"),
+            URL(fileURLWithPath: saveURL.path + ".users"),
+            URL(fileURLWithPath: saveURL.path + "_device", isDirectory: true),
+            URL(fileURLWithPath: saveURL.path + "_device.size")
         ]
         for slot in 2...8 {
-            itemsToCopy.append(URL(fileURLWithPath: "\(game.saveURL.path)_user\(slot)", isDirectory: true))
+            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+            itemsToCopy.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot).size"))
         }
 
         for item in itemsToCopy where fm.fileExists(atPath: item.path) {

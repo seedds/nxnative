@@ -299,7 +299,7 @@ struct GameDetailView: View {
                             Text("Preselected User")
                                 .frame(width: 150, alignment: .leading)
                             Picker("", selection: $selectedUserSlot) {
-                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: game.saveURL)]) { user in
+                                ForEach(saveSummary?.users ?? [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: SaveAndLogInspector.resolveSaveURL(for: game))]) { user in
                                     Text("User \(user.slot): \(user.nickname)").tag(user.slot)
                                 }
                             }
@@ -735,7 +735,7 @@ struct GameDetailView: View {
                             .disabled(saveSummary?.exists != true)
 
                             Button {
-                                openOrCreateDirectory(game.saveURL)
+                                openOrCreateDirectory(SaveAndLogInspector.resolveSaveURL(for: game))
                             } label: {
                                 Label("Reveal Save Folder", systemImage: "folder")
                             }
@@ -1025,6 +1025,7 @@ struct GameDetailView: View {
                     .write(to: game.playerEnvURL, atomically: true, encoding: .utf8)
             }
             reloadSettings()
+            saveSummary = SaveAndLogInspector.inspectSaves(for: game)
             envSaveFeedback = "Saved"
         } catch {
             envSaveFeedback = "Error: \(error.localizedDescription)"

@@ -28242,7 +28242,7 @@ static void copy_t2t(const p_copy_t2t *c) {
 // NVN2's DLSS on MetalFX's temporal scaler, one scaler per network and set of formats and texture sizes (hle_nvn.c "NVN2's DLSS"). The flags are NGX's feature flags (the game passes 0x2000000a: motion
 // vectors at the input's size, inverted depth, with 0x40 for its DLSSAutoExposure). Where MetalFX takes no scaler for the formats, or a depth or motion texture is missing, the input is scaled
 // bilinearly into the output with a red line: the frame stays whole, without the temporal gain
-enum { DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
+enum { DLSS_F_MV_LOWRES = 1 << 1, DLSS_F_DEPTH_INVERTED = 1 << 3, DLSS_F_AUTO_EXPOSURE = 1 << 6 };
 // The networks are named by their serials (hle_nvn.c nvnDlssNetworkInitialize), so one made again in the same memory is another network here. A scaler retired on
 // nvnDlssNetworkFinalize (mtl_dlss_forget) or evicted when the cache is full (Fast Fusion had made 8 networks by its 9th minute) is held until this submission completes
 // (defer_obj_release): a Metal 4 command buffer does not retain what is encoded into it, and the network's earlier evaluations in the submission still use it. Dropped at once, the
@@ -28294,6 +28294,7 @@ typedef struct {
     uint64_t net, used;
     id<MTL4FXTemporalScaler> sc;
     id<MTLTexture> inputs[DLSS_TEXTURES];
+    id<MTLTexture> mv_in;   // the motion vectors scaled down to the input's size (dlss_motion_to_input)
     NSUInteger key[10];
     float lo, hi;
     int fresh, mask, cur, staged;
@@ -28309,6 +28310,8 @@ static void dlss_scaler_drop(dlss_scaler *e) {
         if (e->inputs[k]) defer_obj_release(e->inputs[k]);
         e->inputs[k] = nil;
     }
+    if (e->mv_in) defer_obj_release(e->mv_in);
+    e->mv_in = nil;
     e->staged = 0;
 }
 static pthread_mutex_t g_dlss_retire_mu = PTHREAD_MUTEX_INITIALIZER;
@@ -28574,6 +28577,31 @@ static int dlss_queue_encode(void (^encode)(id<MTL4CommandBuffer>)) {
     g_last_end_relaxed = 0;
     return 1;
 }
+// Motion vectors at the output's size. Without NGX's MVLowRes feature flag (1 << 1) DLSS takes them at the output's size, in the output's pixels: NVIDIA's dilated high-resolution
+// motion vectors, the default of Unreal's DLSS plugin (r.NGX.DLSS.DilateMotionVectors 1). MetalFX's temporal scaler takes them at the input's size, in the input's pixels, and
+// read at the input's coordinates a 1920x1080 map gave each input pixel the motion of another (the map's top-left quarter), twice as long: a camera turn moves every pixel alike and
+// hid it, walking forward (motion that grows towards the edges and with nearness) left trails behind everything (Hogwarts Legacy, Switch 2: the same game gave no trails with
+// r.NGX.DLSS.DilateMotionVectors 0, its 960x540 vectors). So such a map is drawn down to the input's size (nearest texel: averaging dilated vectors across an edge makes motion no
+// pixel has) into the scaler's own texture, and its scale takes input over output. A map of the input's size, flag or not, goes to MetalFX as before. → 0 when the texture cannot be made
+static int dlss_motion_to_input(dlss_scaler *e, p_dlss *a, __strong id<MTLTexture> *mot, NSUInteger iw, NSUInteger ih) {
+    id<MTLTexture> m = *mot; id<MTL4FXTemporalScaler> sc = e->sc;
+    int mx = a->base[DLSS_MOTION][0], my = a->base[DLSS_MOTION][1], ow = a->ow > 0 ? a->ow : (int)sc.outputWidth, oh = a->oh > 0 ? a->oh : (int)sc.outputHeight;
+    if ((a->flags & DLSS_F_MV_LOWRES) || mx < 0 || my < 0 || (NSUInteger)ow <= iw || (NSUInteger)oh <= ih || m.width < (NSUInteger)(mx + ow) || m.height < (NSUInteger)(my + oh)) return 1;
+    if (!e->mv_in || e->mv_in.pixelFormat != m.pixelFormat) {
+        if (e->mv_in) defer_obj_release(e->mv_in);
+        MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:m.pixelFormat width:sc.inputWidth height:sc.inputHeight mipmapped:NO];
+        d.storageMode = MTLStorageModePrivate; d.usage = sc.motionTextureUsage | MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+        e->mv_in = [g_dev newTextureWithDescriptor:d];
+        if (!e->mv_in) return 0;
+        e->mv_in.label = @"DLSS motion vectors at the input's size"; res_add(e->mv_in);
+        static int once; if (!once++) MLOG("DLSS: the game's motion vectors are at the output's size (%lux%lu, no MVLowRes flag): drawn down to the input's %lux%lu for MetalFX", (unsigned long)m.width, (unsigned long)m.height, (unsigned long)iw, (unsigned long)ih);
+    }
+    NVNcopyRegion sr = {mx, my, 0, ow, oh, 1}, dr = {0, 0, 0, (int)iw, (int)ih, 1};
+    if (!copy_t2t_draw(m, e->mv_in, 0, 0, 0, 0, &sr, &dr, 0, 0)) return 0;
+    *mot = e->mv_in; a->base[DLSS_MOTION][0] = a->base[DLSS_MOTION][1] = 0;
+    a->mv[0] *= (float)iw / (float)ow; a->mv[1] *= (float)ih / (float)oh;
+    return 1;
+}
 static void dlss_eval(const p_dlss *c) {
     rp_flush();   // the passes before it land first: they write its inputs
     id<MTLTexture> col = c->tex[DLSS_COLOR] ? tex_mtl_replay(c->tex[DLSS_COLOR]) : nil, dep = c->tex[DLSS_DEPTH] ? tex_mtl_replay(c->tex[DLSS_DEPTH]) : nil, mot = c->tex[DLSS_MOTION] ? tex_mtl_replay(c->tex[DLSS_MOTION]) : nil,
@@ -28597,6 +28625,10 @@ static void dlss_eval(const p_dlss *c) {
     id<MTLRenderPipelineState> alpha_ps = e && keep_alpha ? dlss_alpha_pso(out.pixelFormat) : nil;
     if (e && keep_alpha && !alpha_ps) e = NULL;   // a bilinear draw preserves all channels; never accept MetalFX's opaque output when alpha cannot be restored
     p_dlss a = *c;
+    if (e && mot && !dlss_motion_to_input(e, &a, &mot, iw, ih)) {
+        static int once; if (!once++) MLOG("[RED] DLSS: could not scale the output-size motion vectors down to the input; scaling bilinearly");
+        e = NULL;
+    }
     if (e && e->staged) {
         id<MTLTexture> inputs[] = {col, dep, mot, nil, bias};
         if (dlss_stage_inputs(e, &a, inputs, iw, ih)) {

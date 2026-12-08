@@ -103,6 +103,26 @@ static float moved_board(int net, float mask_value) {
     const float r = mean_diff(moved, fresh, 2 * W, 2 * H); free(moved); free(fresh);
     return r;
 }
+// The same board moved one pixel, now with motion vectors that carry the move (content at x was at x + 1: a vector of +1 input pixel), the reactive mask at 0. mv_out: the map at the
+// output's size, in output pixels (+2), as DLSS takes it without the MVLowRes flag; len: the vector's length in its own map's pixels. Returns the moved frame's output, the caller frees it
+static float *moved_with_motion(int net, int mv_out, float len, uint32_t flags) {
+    enum { W = 480, H = 270 };
+    tex_t c0 = texture(300 + 10 * net, W, H, NVN_FORMAT_RGBA16F), c1 = texture(301 + 10 * net, W, H, NVN_FORMAT_RGBA16F), d = texture(302 + 10 * net, W, H, NVN_FORMAT_DEPTH32F),
+          m = texture(303 + 10 * net, mv_out ? 2 * W : W, mv_out ? 2 * H : H, NVN_FORMAT_RG16F), o = texture(304 + 10 * net, 2 * W, 2 * H, NVN_FORMAT_RGBA16F);
+    tex_t *all[] = {&c0, &c1, &d, &m, &o}; for (int i = 0; i < 5; i++) mtl_tex_init(all[i]);
+    static __fp16 px[2][W * H * 4];
+    for (int s = 0; s < 2; s++) for (int y = 0; y < H; y++) for (int x = 0; x < W; x++) {
+        const int on = (((x + s) >> 2) ^ (y >> 2)) & 1;
+        for (int ch = 0; ch < 4; ch++) px[s][4 * (y * W + x) + ch] = ch == 3 ? 1 : on ? 0.9f : 0.1f;
+    }
+    upload(tex_mtl(&c0), px[0], 8); upload(tex_mtl(&c1), px[1], 8);
+    fill(tex_mtl(&d), MTLClearColorMake(0, 0, 0, 0), 1); fill(tex_mtl(&m), MTLClearColorMake(0, 0, 0, 0), 0);
+    p_dlss c = {.tex = {&c0, &d, &m, &o, NULL}, .net = (uint64_t)net, .iw = W, .ih = H, .ow = 2 * W, .oh = 2 * H, .mv = {1, 1}, .pre_exposure = 1, .flags = DLSS_F_DEPTH_INVERTED | flags, .reset = 1};
+    for (int frame = 0; frame < 6; frame++) { mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull); c.reset = 0; }
+    fill(tex_mtl(&m), MTLClearColorMake(len, 0, 0, 0), 0);
+    c.tex[DLSS_COLOR] = &c1; mtl_sub_begin(); dlss_eval(&c); mtl_wait(mtl_sub_commit(), 5000000000ull);
+    return readback(tex_mtl(&o));
+}
 int main(void) { @autoreleasepool {
     mtl_init();
     tex_t col = texture(90, 960, 540, NVN_FORMAT_RGBA16F), col2 = texture(91, 960, 540, NVN_FORMAT_RGBA16F), dep = texture(92, 960, 540, NVN_FORMAT_DEPTH32F),
@@ -236,6 +256,14 @@ int main(void) { @autoreleasepool {
     printf("moved board, mean distance to a reset: mask 0 %.4f, mask 1 %.4f\n", kept, dropped);
     CHECK(kept > 0.02f, "with the reactive mask at 0 the scaler keeps history the motion vectors do not carry");
     CHECK(dropped < kept * 0.25f, "with the reactive mask at 1 the scaler takes the current frame, as DLSS's bias mask asks");
+    // Motion vectors at the output's size (no MVLowRes flag: NVIDIA's dilated high-resolution vectors, Unreal's DLSS plugin default) are drawn down to the input's size and their
+    // length to input pixels (dlss_motion_to_input): the scaler then follows the move as with the input's own vectors. Twice too long, as such a map reached MetalFX before, it does not
+    float *ref = moved_with_motion(20, 0, 1, DLSS_F_MV_LOWRES), *conv = moved_with_motion(21, 1, 2, 0), *twice = moved_with_motion(22, 0, 2, DLSS_F_MV_LOWRES);
+    const float d_conv = mean_diff(conv, ref, 960, 540), d_twice = mean_diff(twice, ref, 960, 540); free(ref); free(conv); free(twice);
+    const dlss_scaler *sc21 = NULL; for (int i = 0; i < DLSS_KEEP; i++) if (g_dlss[i].sc && g_dlss[i].net == 21) sc21 = &g_dlss[i];
+    printf("moved board with motion: output-size vectors drawn down %.4f, twice too long %.4f (mean distance to input-size vectors)\n", d_conv, d_twice);
+    CHECK(sc21 && sc21->mv_in && sc21->mv_in.width == 480 && sc21->mv_in.height == 270, "output-size motion vectors are drawn down into a texture of the input's size");
+    CHECK(d_twice > 0.01f && d_conv < d_twice * 0.25f, "output-size motion vectors move the history as far as the input's own vectors, not twice as far");
     printf("t_dlss_mfx (encoding thread %s): %d checks, %d failed\n", rec_on() ? "on" : "off", checks, failed);
     return failed != 0;
 }}

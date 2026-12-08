@@ -24,6 +24,7 @@ On the same M6 Mac mini, a 10-second Foundry run at 1920×1080 with the developm
 ## Found on this game
 
 - [Unreal shader scans report encrypted configuration files](../../../docs/reference/shaders.md#unreal-shader-scans-report-encrypted-configuration-files).
+- [Linear virtual-pool scans and false sparse render-target splits](../../../docs/reference/frame-rate.md#linear-virtual-pool-scans-and-false-sparse-render-target-splits) ([issue #3835](https://github.com/seedds/nxnative/issues/3835)).
 
 ## Open
 

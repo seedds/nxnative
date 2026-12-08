@@ -29,6 +29,13 @@ struct NxNativeApp: App {
         }
         .defaultSize(width: 900, height: 740)
         .commands {
+            CommandGroup(after: .appInfo) {
+                Button("Check for Updates…") {
+                    state.checkForUpdates(userInitiated: true)
+                }
+                .disabled(state.updateStatus.isBusy)
+            }
+
             CommandGroup(replacing: .newItem) {
                 Button("Rescan Games") {
                     state.refreshLibrary()

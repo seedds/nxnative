@@ -74,7 +74,28 @@ public struct ToolCheckItem: Identifiable, Sendable, Equatable {
     }
 }
 
+public enum BundledRepoError: LocalizedError, Sendable {
+    case extractionFailed(code: Int32, detail: String)
+    case invalidPayload(String)
+
+    public var errorDescription: String? {
+        switch self {
+        case .extractionFailed(let code, let detail):
+            return detail.isEmpty
+                ? "Failed to extract bundled nxnative files (tar exit \(code))."
+                : "Failed to extract bundled nxnative files (tar exit \(code)): \(detail)"
+        case .invalidPayload(let path):
+            return "Extracted bundled nxnative files at \(path) are incomplete."
+        }
+    }
+}
+
 public enum RepoLocator {
+    public static let bundledArchiveName = "nxnative-repo.tar.gz"
+    public static let bundledStampName = "nxnative-repo.stamp"
+    public static let extractedStampName = ".nxnative-bundle-stamp"
+    public static let commitStampName = ".nxnative-commit"
+
     /// Returns true if `url` looks like an `nxnative` repository root.
     public static func isValidRepoRoot(_ url: URL) -> Bool {
         let fm = FileManager.default
@@ -82,21 +103,144 @@ public enum RepoLocator {
             && fm.isReadableFile(atPath: url.appendingPathComponent("dm/games/settings.tsv").path)
     }
 
-    /// Searches upward from the current executable and working directory to find the `nxnative` repo root.
-    public static func autoDetectRepoRoot(savedPath: String? = nil) -> URL? {
+    /// Locates the bundled repo archive and SHA-256 stamp inside `bundle`, if packaged.
+    public static func bundledResources(in bundle: Bundle = .main) -> (archive: URL, stamp: String)? {
+        guard let resDir = bundle.resourceURL else { return nil }
+        let archive = resDir.appendingPathComponent(bundledArchiveName)
+        let stampFile = resDir.appendingPathComponent(bundledStampName)
+        let fm = FileManager.default
+        guard fm.isReadableFile(atPath: archive.path),
+              let raw = try? String(contentsOf: stampFile, encoding: .utf8) else {
+            return nil
+        }
+        let stamp = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !stamp.isEmpty else { return nil }
+        return (archive, stamp)
+    }
+
+    /// Writable location where the app extracts its bundled repository payload.
+    public static func defaultBundledRepoDestination() -> URL {
+        let fm = FileManager.default
+        let base = fm.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support", isDirectory: true)
+        return base.appendingPathComponent("nxnative/bundled-repo", isDirectory: true)
+    }
+
+    /// Returns true when `destination` already holds a valid extraction matching `expectedStamp`.
+    public static func isBundledRepoCurrent(at destination: URL, expectedStamp: String) -> Bool {
+        guard isValidRepoRoot(destination) else { return false }
+        let stampURL = destination.appendingPathComponent(extractedStampName)
+        guard let current = try? String(contentsOf: stampURL, encoding: .utf8) else { return false }
+        return current.trimmingCharacters(in: .whitespacesAndNewlines) == expectedStamp
+    }
+
+    /// Reads `.nxnative-commit` from an extracted bundled repository, if present.
+    public static func bundledCommit(at repoRoot: URL) -> String? {
+        let url = repoRoot.appendingPathComponent(commitStampName)
+        guard let raw = try? String(contentsOf: url, encoding: .utf8) else { return nil }
+        let value = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return value.isEmpty ? nil : value
+    }
+
+    /// Ensures `archiveURL` is extracted into `destination` for `stamp`, swapping cleanly on updates.
+    @discardableResult
+    public static func prepareBundledRepo(
+        archiveURL: URL,
+        stamp: String,
+        destination: URL? = nil
+    ) throws -> URL {
+        let dest = (destination ?? defaultBundledRepoDestination()).standardizedFileURL
+        if isBundledRepoCurrent(at: dest, expectedStamp: stamp) {
+            return dest
+        }
+
+        let fm = FileManager.default
+        let parent = dest.deletingLastPathComponent()
+        try fm.createDirectory(at: parent, withIntermediateDirectories: true)
+
+        // Clean up any leftover staging directories from an interrupted earlier run.
+        let stagingPrefix = "\(dest.lastPathComponent).staging-"
+        if let entries = try? fm.contentsOfDirectory(at: parent, includingPropertiesForKeys: nil) {
+            for entry in entries where entry.lastPathComponent.hasPrefix(stagingPrefix) {
+                try? fm.removeItem(at: entry)
+            }
+        }
+
+        let staging = parent.appendingPathComponent("\(stagingPrefix)\(UUID().uuidString)", isDirectory: true)
+        try fm.createDirectory(at: staging, withIntermediateDirectories: true)
+        defer {
+            if fm.fileExists(atPath: staging.path) {
+                try? fm.removeItem(at: staging)
+            }
+        }
+
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/tar")
+        proc.arguments = ["-xzf", archiveURL.path, "-C", staging.path]
+        let errPipe = Pipe()
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = errPipe
+        proc.standardInput = FileHandle.nullDevice
+        try proc.run()
+        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        proc.waitUntilExit()
+        guard proc.terminationStatus == 0 else {
+            let detail = String(decoding: errData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+            throw BundledRepoError.extractionFailed(code: proc.terminationStatus, detail: detail)
+        }
+
+        guard isValidRepoRoot(staging) else {
+            throw BundledRepoError.invalidPayload(staging.path)
+        }
+
+        try (stamp + "\n").write(
+            to: staging.appendingPathComponent(extractedStampName),
+            atomically: true,
+            encoding: .utf8
+        )
+
+        if fm.fileExists(atPath: dest.path) {
+            _ = try fm.replaceItemAt(dest, withItemAt: staging)
+        } else {
+            try fm.moveItem(at: staging, to: dest)
+        }
+        return dest
+    }
+
+    /// Prepares the bundled repository inside `bundle`, or returns `nil` if `bundle` does not ship one.
+    @discardableResult
+    public static func prepareBundledRepo(
+        in bundle: Bundle = .main,
+        destination: URL? = nil
+    ) throws -> URL? {
+        guard let res = bundledResources(in: bundle) else { return nil }
+        return try prepareBundledRepo(archiveURL: res.archive, stamp: res.stamp, destination: destination)
+    }
+
+    /// Searches for a valid `nxnative` repo root: saved setting, `NXNATIVE_REPO`, bundled repo, then walking upward.
+    public static func autoDetectRepoRoot(
+        savedPath: String? = nil,
+        bundledRepoRoot: URL? = nil
+    ) -> URL? {
         if let savedPath, !savedPath.isEmpty {
             let url = URL(fileURLWithPath: savedPath)
             if isValidRepoRoot(url) { return url.standardizedFileURL }
         }
 
-        var seeds: [URL] = [
+        if let src = ProcessInfo.processInfo.environment["NXNATIVE_REPO"], !src.isEmpty {
+            let url = URL(fileURLWithPath: src)
+            if isValidRepoRoot(url) { return url.standardizedFileURL }
+        }
+
+        if let bundledRepoRoot, isValidRepoRoot(bundledRepoRoot) {
+            return bundledRepoRoot.standardizedFileURL
+        }
+
+        let seeds: [URL] = [
             URL(fileURLWithPath: FileManager.default.currentDirectoryPath),
             Bundle.main.bundleURL,
             URL(fileURLWithPath: CommandLine.arguments.first ?? "").deletingLastPathComponent()
         ]
-        if let src = ProcessInfo.processInfo.environment["NXNATIVE_REPO"] {
-            seeds.insert(URL(fileURLWithPath: src), at: 0)
-        }
 
         for seed in seeds {
             var cursor = seed.standardizedFileURL
@@ -207,15 +351,24 @@ public enum RepoLocator {
         let fm = FileManager.default
 
         func validKeyFile(_ path: String) -> Bool {
-            guard !path.isEmpty, fm.isReadableFile(atPath: path),
+            var isDir: ObjCBool = false
+            guard !path.isEmpty,
+                  fm.fileExists(atPath: path, isDirectory: &isDir), !isDir.boolValue,
+                  fm.isReadableFile(atPath: path),
                   let attrs = try? fm.attributesOfItem(atPath: path),
                   let size = attrs[.size] as? NSNumber,
                   size.int64Value > 0 else { return false }
             return true
         }
 
-        if let savedPath, validKeyFile(savedPath) {
-            return URL(fileURLWithPath: savedPath).standardizedFileURL.path
+        if let savedPath {
+            if validKeyFile(savedPath) {
+                return URL(fileURLWithPath: savedPath).standardizedFileURL.path
+            }
+            let nested = URL(fileURLWithPath: savedPath).appendingPathComponent("prod.keys").path
+            if validKeyFile(nested) {
+                return URL(fileURLWithPath: nested).standardizedFileURL.path
+            }
         }
 
         for envKey in ["PROD_KEYS", "DM_KEYS"] {
@@ -286,12 +439,26 @@ public enum RepoLocator {
     }
 
     /// Runs a comprehensive check of all requirements from `README.md`, attaching automated repair actions where possible.
-    public static func runHealthCheck(repoRoot: URL?, pythonExecutable: String) -> [ToolCheckItem] {
+    public static func runHealthCheck(
+        repoRoot: URL?,
+        pythonExecutable: String,
+        isBundledRepo: Bool = false
+    ) -> [ToolCheckItem] {
         var items: [ToolCheckItem] = []
 
         // 1. Repository
         if let repoRoot, isValidRepoRoot(repoRoot) {
-            items.append(ToolCheckItem(id: "repo", name: "nxnative repository", status: .ok(repoRoot.path)))
+            if isBundledRepo {
+                let label: String
+                if let commit = bundledCommit(at: repoRoot) {
+                    label = "Bundled (\(commit)) — \(repoRoot.path)"
+                } else {
+                    label = "Bundled — \(repoRoot.path)"
+                }
+                items.append(ToolCheckItem(id: "repo", name: "nxnative repository", status: .ok(label)))
+            } else {
+                items.append(ToolCheckItem(id: "repo", name: "nxnative repository", status: .ok(repoRoot.path)))
+            }
         } else {
             items.append(ToolCheckItem(id: "repo", name: "nxnative repository", status: .missing("Choose your nxnative checkout folder in Settings")))
         }

@@ -104,4 +104,98 @@ final class BuildHistoryTests: XCTestCase {
         XCTAssertEqual(loaded?.buildRoot, "")
         XCTAssertEqual(loaded?.prebakePipelines, BuildJobConfig().prebakePipelines)
     }
+
+    func testSharedLastBuildFileIsReadAcrossDomainsAndPreservesBuildFolder() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-shared-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let appSupport = root.appendingPathComponent("AppSupport", isDirectory: true)
+        let buildDir = root.appendingPathComponent("01002CD00A51C000_build", isDirectory: true)
+        try fm.createDirectory(at: buildDir, withIntermediateDirectories: true)
+
+        // Simulate scripts/build_ipa_from_nsp.py writing last_build.json outside UserDefaults
+        let tid = "01002CD00A51C000"
+        let jsonDir = appSupport.appendingPathComponent(tid, isDirectory: true)
+        try fm.createDirectory(at: jsonDir, withIntermediateDirectories: true)
+        let cliPayload: [String: Any] = [
+            "inputPath": "/Volumes/Games/Baba",
+            "keysPath": "/Users/test/.switch/prod.keys",
+            "platform": "mac-app",
+            "language": "ja",
+            "buildFolder": buildDir.path
+        ]
+        let cliData = try JSONSerialization.data(withJSONObject: cliPayload)
+        try cliData.write(to: jsonDir.appendingPathComponent(BuildHistory.fileName))
+
+        let history = BuildHistory(defaults: defaults, appSupportRoot: appSupport)
+        let loaded = history.load(titleID: tid.lowercased())
+        XCTAssertEqual(loaded?.inputPath, "/Volumes/Games/Baba")
+        XCTAssertEqual(loaded?.keysPath, "/Users/test/.switch/prod.keys")
+        XCTAssertEqual(loaded?.language, "ja")
+        XCTAssertEqual(history.cleanableBuildFolder(titleID: tid)?.path, buildDir.path)
+
+        // Saving from the GUI updates last_build.json and preserves buildFolder, visible to another defaults domain
+        var updated = BuildJobConfig()
+        updated.inputPath = "/Volumes/Games/BabaNew"
+        updated.seenShadersOnly = true
+        history.save(updated, titleID: tid)
+
+        let otherSuite = "nxnative.tests.history.other.\(UUID().uuidString)"
+        let otherDefaults = UserDefaults(suiteName: otherSuite)!
+        defer { otherDefaults.removePersistentDomain(forName: otherSuite) }
+        let otherHistory = BuildHistory(defaults: otherDefaults, appSupportRoot: appSupport)
+        XCTAssertEqual(otherHistory.load(titleID: tid)?.inputPath, "/Volumes/Games/BabaNew")
+        XCTAssertEqual(otherHistory.load(titleID: tid)?.seenShadersOnly, true)
+        XCTAssertEqual(otherHistory.cleanableBuildFolder(titleID: tid)?.path, buildDir.path)
+
+        // Clearing build folder removes it from last_build.json too
+        history.clearBuildFolder(titleID: tid)
+        XCTAssertNil(otherHistory.cleanableBuildFolder(titleID: tid))
+    }
+
+    func testRebuildConfigFillsFallbackKeysOnlyWhenNeeded() throws {
+        let fm = FileManager.default
+        let root = fm.temporaryDirectory.appendingPathComponent("nxgui-keys-fallback-\(UUID().uuidString)", isDirectory: true)
+        defer { try? fm.removeItem(at: root) }
+        let nspFolder = root.appendingPathComponent("Baba", isDirectory: true)
+        try fm.createDirectory(at: nspFolder, withIntermediateDirectories: true)
+        try Data().write(to: nspFolder.appendingPathComponent("base.nsp"))
+
+        let history = BuildHistory(defaults: defaults)
+        var sw1 = BuildJobConfig()
+        sw1.inputPath = nspFolder.path
+        history.save(sw1, titleID: "01002CD00A51C000")
+
+        let app = root.appendingPathComponent("Baba Is You.app")
+        let rebuilt = history.rebuildConfig(titleID: "01002CD00A51C000", appURL: app, fallbackKeysPath: "/tmp/prod.keys")
+        XCTAssertEqual(rebuilt?.keysPath, "/tmp/prod.keys")
+
+        var sw2 = BuildJobConfig()
+        sw2.inputPath = "/Volumes/Games/Game.nup"
+        history.save(sw2, titleID: "040074A01BF12000")
+        let rebuiltSW2 = history.rebuildConfig(titleID: "040074A01BF12000", appURL: app, fallbackKeysPath: "/tmp/prod.keys")
+        XCTAssertEqual(rebuiltSW2?.keysPath, "")
+    }
+
+    func testRebuildBatchReportNoticeAndMessages() {
+        let allGood = RebuildBatchReport(outdatedOnly: true, queued: ["Baba Is You", "Mario Wonder"])
+        XCTAssertFalse(allGood.needsUserNotice)
+
+        let partial = RebuildBatchReport(
+            outdatedOnly: false,
+            queued: ["Mario Wonder"],
+            skippedNoSettings: ["Baba Is You"],
+            skippedMissingInput: ["Zelda"],
+            skippedRunning: ["Hades"]
+        )
+        XCTAssertTrue(partial.needsUserNotice)
+        XCTAssertEqual(partial.alertTitle, "Queued 1 Rebuild")
+        XCTAssertTrue(partial.alertMessage.contains("Baba Is You"))
+        XCTAssertTrue(partial.alertMessage.contains("Zelda"))
+        XCTAssertTrue(partial.alertMessage.contains("Hades"))
+
+        let upToDate = RebuildBatchReport(outdatedOnly: true)
+        XCTAssertTrue(upToDate.needsUserNotice)
+        XCTAssertEqual(upToDate.alertTitle, "Nothing to Rebuild")
+    }
 }

@@ -1838,5 +1838,40 @@ class SeenShaders(unittest.TestCase):   # --seen-shaders: the keys, the partial 
         self.assertEqual(pso[pso.index('--msl') + 1], lib); self.assertEqual(pack[pack.index('--msl') + 1], lib)
 
 
+class LastBuildRecordTest(unittest.TestCase):
+    def test_save_last_build_writes_shared_json_under_application_support(self):
+        with tempfile.TemporaryDirectory() as td:
+            home = Path(td)
+            tid = 0x01002CD00A51C000
+            with mock.patch.dict(os.environ, {'HOME': str(home)}):
+                nsp.save_last_build(
+                    tid, Path('/Volumes/Games/Baba'),
+                    keys=Path('/Users/test/.switch/prod.keys'),
+                    build_root_path=Path('/Volumes/Builds'),
+                    build_folder=Path('/Volumes/Builds/01002CD00A51C000_build'),
+                    language='ja', seen_shaders=True, prebake=False, motion=False,
+                )
+                dest = nsp.last_build_path(tid)
+                self.assertEqual(dest, home / 'Library/Application Support/nxnative/01002CD00A51C000/last_build.json')
+                data = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data['inputPath'], '/Volumes/Games/Baba')
+                self.assertEqual(data['keysPath'], '/Users/test/.switch/prod.keys')
+                self.assertEqual(data['platform'], 'mac-app')
+                self.assertEqual(data['outputPath'], '')
+                self.assertEqual(data['buildRoot'], '/Volumes/Builds')
+                self.assertEqual(data['buildFolder'], '/Volumes/Builds/01002CD00A51C000_build')
+                self.assertEqual(data['language'], 'ja')
+                self.assertTrue(data['seenShadersOnly'])
+                self.assertFalse(data['prebakePipelines'])
+                self.assertFalse(data['enableMotion'])
+
+                # Explicit work_dir omits cleanable buildFolder
+                nsp.save_last_build(tid, Path('/Volumes/Games/Game.nup'), work_dir_path=Path('/tmp/custom_work'))
+                data2 = json.loads(dest.read_text(encoding='utf-8'))
+                self.assertEqual(data2['inputPath'], '/Volumes/Games/Game.nup')
+                self.assertEqual(data2['workDir'], '/tmp/custom_work')
+                self.assertNotIn('buildFolder', data2)
+
+
 if __name__ == '__main__':
     unittest.main()

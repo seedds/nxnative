@@ -460,12 +460,14 @@ int main(void) { @autoreleasepool {
         uint64_t trimmed = pbase_trim_archived();
         os_unfair_lock_lock(&g_pbase_lock);
         int arch_gone = hm_get_id(&g_pbase, &bk_arch) == nil;
+        int arch_trimmed = nvn_hm_get(&g_pbase_trimmed, &bk_arch) != NULL;
         int comp_kept = hm_get_id(&g_pbase, &bk_comp) == o_comp;
         uint32_t arch_left = g_pbase_arch.n;
         hm_rel(nvn_hm_del(&g_pbase, &bk_comp));
+        nvn_hm_del(&g_pbase_trimmed, &bk_arch);
         os_unfair_lock_unlock(&g_pbase_lock);
-        EXPECT_EQ("pbase_trim_archived drops archived base and keeps freshly compiled base", 1,
-                  trimmed == 1 && arch_gone && comp_kept && arch_left == 0);
+        EXPECT_EQ("pbase_trim_archived drops archived base, records it as trimmed, and keeps freshly compiled base", 1,
+                  trimmed == 1 && arch_gone && arch_trimmed && comp_kept && arch_left == 0);
     }
 
     // Prefetch defaults to off when shader libraries are copied into malloc (!lib_borrow()), overridable by DM_NVN_PREFETCH.

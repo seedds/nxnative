@@ -2,8 +2,9 @@
 """Unity's frame-rate settings, found from the engine's internal calls and NVN device methods. patch_nso.py records their locations in main's fixups, and hle_fpslock.c
 applies the profile's selected fps_target.
 IL2CPP registers the engine's internal calls from two parallel tables in main's data: one of name strings ("UnityEngine.Application::set_targetFrameRate"), and right after it one of
-the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 2019.4 and 2017.4 register them from code instead,
-one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
+the native functions, in the same order (relative relocations, so each entry is found through the module's relocations). Unity 2022.3 registers each module's internal calls in a loop
+over a rodata table of 32-bit signed offsets from the table base to each name string and a parallel data table of relocated function pointers (icall_offset_table). Unity 2019.4 and
+2017.4 register them from code instead, one call per name with the function in x1 and the name in x0 (icall_code). From the functions:
 - Application.set_targetFrameRate stores its argument into a global int32 (adrp xN; str w0, [xN, #lo]), possibly behind a branch: UNITY_TARGET_FPS, that global's offset.
 - QualitySettings.get_vSyncCount reads the current quality level's count: the QualitySettings object from a global (adrp; ldr xQ, [xP, #lo]) or from the engine's managers array
   (bl to mov w0, #K; b to adrp; add; ldr x0, [x8, w0, sxtw #3]: GetManagerFromContext(K)), the level index (ldrsw xI, [xQ, #IDX]), the levels (ldr xA, [xQ, #ARR]), the level
@@ -14,8 +15,9 @@ Found on The Rogue Prince of Persia 1.1.0 (Unity 6000.0.64f1): targetFrameRate a
 which the game sets to 2 (present interval 2) and leaves targetFrameRate at -1. Checked on the Unity mains on the drives (2026-11-08): Donkey Kong Country Returns HD (6000.0.28f1)
 has the same layout; Super Mario RPG (2021.3.15f1) reaches QualitySettings through GetManagerFromContext(11) and has levels of 0xa8 bytes with the count at +0x68, its
 targetFrameRate setter behind a branch; Fire Emblem Engage (2020.3.18f1) the same as Super Mario RPG. Pokémon Brilliant Diamond (2019.4) registers from code and keeps a frame in
-the manager getter; Return of the Obra Dinn (2017.4) registers from code (get_vSyncCount only), its managers-array lookup adding the index before an offset load. Unity 2022.3 (SUPER
-ROBOT WARS Y, Super Monkey Ball Banana Rumble, Monster Train 2) keeps no table and registers no name from code that this reads: nothing is found there.
+the manager getter; Return of the Obra Dinn (2017.4) registers from code (get_vSyncCount only), its managers-array lookup adding the index before an offset load. Unity 2022.3
+(Dungeons 4, 2022.3.31f1) registers each module from a relative int32 offset table in rodata and a relocated function table in data: targetFrameRate at main+0xf368668, vSyncCount at
+[[main+0xf63f2e0]+0x30] + [[main+0xf63f2e0]+0x74] * 0xf8 + 0x88.
 Usage on its own: unity_fps.py <module>... (what it finds in each)"""
 import os, re, struct, sys
 
@@ -36,23 +38,95 @@ def relocated(img):
     from loader_census import got_values
     return got_values(img)
 
+def _name_at(img, ro_off, data_off, v):
+    if not ro_off <= v < data_off: return None
+    e = img.find(b'\0', v, v + 256)
+    s = img[v:e] if e > v else b''
+    return s.decode() if b'::' in s and s.isascii() else None
+
+
 def icall_table(img, rel, ro_off, data_off):
     """{internal call name: native function offset} from the name table and the function table right after it, or {} when main has neither (not Unity, or another layout)"""
-    def name_at(v):
-        if not ro_off <= v < data_off: return None
-        e = img.find(b'\0', v, v + 256)
-        s = img[v:e] if e > v else b''
-        return s.decode() if b'::' in s and s.isascii() else None
     key = img.find(b'\0' + TFR.encode() + b'\0')
     if key < 0: return {}
     slot = next((a for a, v in rel.items() if v == key + 1), None)
     if slot is None: return {}
     start = end = slot
-    while name_at(rel.get(start - 8, -1)): start -= 8
-    while name_at(rel.get(end, -1)): end += 8
+    while _name_at(img, ro_off, data_off, rel.get(start - 8, -1)): start -= 8
+    while _name_at(img, ro_off, data_off, rel.get(end, -1)): end += 8
     n = (end - start) // 8
     if not all(0 < rel.get(end + 8 * i, 0) < ro_off for i in range(n)): return {}   # the functions right after the names, one per name
-    return {name_at(rel[start + 8 * i]): rel[end + 8 * i] for i in range(n)}
+    return {_name_at(img, ro_off, data_off, rel[start + 8 * i]): rel[end + 8 * i] for i in range(n)}
+
+
+_LDRSW_LSL2 = re.compile(b'.[\x78-\x7b][\xa0-\xbf]\xb8', re.DOTALL)
+
+
+def icall_offset_table(img, rel, text_end, ro_off, data_off, names):
+    """{internal call name: native function offset} from Unity 2022.3's per-module registration loops: a rodata table of int32 offsets from the table base to each name string and a
+    parallel relocated function table (ldrsw xO,[xT,xI,lsl #2]; add x0,xT,xO; ldr x1,[xF,xI,lsl #3]; bl reg; add xI,xI,#1; cmp xI,#N|xC; b.ne loop). Any name mapped to two distinct
+    functions is rejected."""
+    if not any(img.find(b'\0' + nm.encode() + b'\0', ro_off, data_off) >= 0 for nm in names):
+        return {}
+    seen: dict[str, set[int]] = {}
+    for m in _LDRSW_LSL2.finditer(img, 0, text_end):
+        a = m.start()
+        if a % 4 or a + 28 > text_end: continue
+        u0, u1, u2, u3, u4, u5, u6 = struct.unpack_from('<7I', img, a)
+        o, t, idx = u0 & 31, (u0 >> 5) & 31, (u0 >> 16) & 31
+        if 31 in (o, t, idx): continue
+        # Allow add x0 / ldr x1 in either order before bl.
+        if (u1 & 0xFFE0FC1F) == 0x8B000000 and {(u1 >> 5) & 31, (u1 >> 16) & 31} == {t, o} and (u2 & 0xFFE0FC1F) == 0xF8607801 and ((u2 >> 16) & 31) == idx:
+            f = (u2 >> 5) & 31
+        elif (u2 & 0xFFE0FC1F) == 0x8B000000 and {(u2 >> 5) & 31, (u2 >> 16) & 31} == {t, o} and (u1 & 0xFFE0FC1F) == 0xF8607801 and ((u1 >> 16) & 31) == idx:
+            f = (u1 >> 5) & 31
+        else: continue
+        if f == 31 or (u3 & 0xFC000000) != 0x94000000 or u4 != (0x91000400 | idx << 5 | idx): continue
+        if (u6 & 0xFF00001F) != 0x54000001: continue
+        off = (u6 >> 5) & 0x7FFFF
+        if off - ((off & 0x40000) << 1) != -6: continue
+        # Resolve loop prologue (index = 0, table bases T and F, optional register bound C).
+        pages: dict[int, int] = {}; addrs: dict[int, int] = {}; imms: dict[int, int] = {}
+        for pc in range(max(0, a - 64), a, 4):
+            u = struct.unpack_from('<I', img, pc)[0]
+            if u == RET or (u & 0x7C000000) == 0x14000000:
+                pages.clear(); addrs.clear(); imms.clear(); continue
+            d = u & 31
+            if is_adrp(u): pages[d] = adrp_page(u, pc); addrs[d] = pages[d]; imms.pop(d, None)
+            elif (u & 0xFFC00000) == 0x91000000:
+                rn = (u >> 5) & 31
+                if rn in pages: addrs[d] = pages[rn] + ((u >> 10) & 0xFFF)
+                else: addrs.pop(d, None)
+                pages.pop(d, None); imms.pop(d, None)
+            elif u in (0xAA1F03E0 | d, 0x2A1F03E0 | d):
+                imms[d] = 0; pages.pop(d, None); addrs.pop(d, None)
+            elif (u & 0x7F800000) == 0x52800000:   # movz wD/xD, #imm{, lsl #s}
+                imms[d] = ((u >> 5) & 0xFFFF) << (((u >> 21) & 3) * 16); pages.pop(d, None); addrs.pop(d, None)
+            elif (u & 0x7F800000) == 0x72800000 and d in imms:   # movk
+                sh = ((u >> 21) & 3) * 16; imms[d] = (imms[d] & ~(0xFFFF << sh)) | (((u >> 5) & 0xFFFF) << sh)
+            elif (u & 0x0A000000) != 0x08000000 or (u >> 22) & 1:
+                pages.pop(d, None); addrs.pop(d, None); imms.pop(d, None)
+        if imms.get(idx) != 0: continue
+        if (u5 & 0xFF8003FF) == (0xF100001F | idx << 5):
+            n = ((u5 >> 10) & 0xFFF) << (12 if (u5 >> 22) & 1 else 0)
+        elif (u5 & 0xFFE0FFFF) == (0xEB00001F | idx << 5):
+            n = imms.get((u5 >> 16) & 31, 0)
+        else: continue
+        T, F = addrs.get(t), addrs.get(f)
+        if not n or T is None or F is None or T % 4 or F % 8: continue
+        if not (ro_off <= T and T + 4 * n <= data_off and data_off <= F and F + 8 * n <= len(img)): continue
+        entries = []
+        for i in range(n):
+            sa = T + struct.unpack_from('<i', img, T + 4 * i)[0]
+            nm = _name_at(img, ro_off, data_off, sa)
+            fn = rel.get(F + 8 * i, 0)
+            if not nm or not 0 < fn < text_end:
+                entries = None; break
+            entries.append((nm, fn))
+        if entries is None: continue
+        for nm, fn in entries:
+            seen.setdefault(nm, set()).add(fn)
+    return {nm: next(iter(fns)) for nm, fns in seen.items() if len(fns) == 1}
 
 def icall_code(img, rel, text_end, ro_off, data_off, names):
     """{internal call name: native function offset} for those of names that main registers from code (Unity 2019.4, Pokémon Brilliant Diamond: adrp x1; ldr x1, [x1, #slot], the
@@ -274,7 +348,7 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
 def find(img, text_end, ro_off, data_off):
     """Return the recognized frame-rate settings and a reason. A known internal call with an unread setter or getter gives a red reason."""
     rel = relocated(img)
-    calls = icall_table(img, rel, ro_off, data_off) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
+    calls = icall_table(img, rel, ro_off, data_off) or icall_offset_table(img, rel, text_end, ro_off, data_off, (TFR, VSYNC)) or icall_code(img, rel, text_end, ro_off, data_off, (TFR, VSYNC))
     out, why = {}, []
     if TFR in calls:
         g = target_fps(img, calls[TFR], text_end)

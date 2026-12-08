@@ -3213,6 +3213,7 @@ __attribute__((weak)) int dm_fps_variable;
 __attribute__((weak)) void dm_fps_lock_tick(void) {}   // hle_fpslock.c: engine frame limits in game memory (Monster Hunter Rise); graphics unit tests have no host
 static int g_engine_stub = 1;   // the weak dm_fps_lock_engine's answer, for graphics unit tests (t_nvn sets it)
 __attribute__((weak)) int dm_fps_lock_engine(void) { return g_engine_stub; }   // hle_fpslock.c: the host writes fps_target into an engine limiter of this main
+__attribute__((weak)) int dm_fps_cut_active(void) { return 0; }   // loader.c: runtime-switched 60 fps MATCH_CUTS on TIMING_PAGE (the game sets its own present interval)
 __attribute__((weak)) void dm_ue_cvar_tick(void) {}   // hle_uecvar.c: Unreal's texture streaming pool (profile ue_texture_pool)
 __attribute__((weak)) int dm_movie_hz(void) { return 0; }   // hle_movie.c: the picture rate of the movie playing, 0 when none; graphics unit tests have no movie decoder
 // Thermal cap (iOS): while the device is thermally serious or worse (NSProcessInfo thermalState >= 2) the frame step holds 30 fps, and it goes back to the cap after the device
@@ -3319,7 +3320,10 @@ static int fps_present_cap(void) {
     if (g_present_cap < 0) {
         const char *e=getenv("DM_FPS_TARGET");int t=e?atoi(e):DM_GAME_FPS_TARGET;
         g_present_cap=t==30||t==60?t:t==120?60:0;   // 120 here: not this game's (fps_high), so it runs at 60
-        if (g_present_cap && !dm_fps_lock_engine() && display_mode())
+        if (g_present_cap && dm_fps_cut_active()) {
+            LOG("[nvn] present interval stays the game's own (runtime frame-rate patch target %d fps; %s)", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target");
+            g_present_cap=0;
+        } else if (g_present_cap && !dm_fps_lock_engine() && display_mode())
             LOG("[nvn] present cap %d fps (%s) applied by the present interval alone: display mode, and this main has no engine frame limit the host writes", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target");
         else if (g_present_cap && !dm_fps_lock_engine()) {
             LOG("[nvn] present cap %d fps (%s) not applied: this main has neither a frame step nor an engine frame limit the host writes, so the game's own present interval stays", g_present_cap, e ? "DM_FPS_TARGET" : "game profile fps_target");
@@ -3460,6 +3464,7 @@ static int link_wait(const win_t *o, uint64_t timeout_ns) {
 }
 static uint64_t present_period(const win_t *o) {
     present_cfg(o);
+    mtl_set_present_cap_fps(fps_present_cap());
     if (atomic_load(&g_variable_due)) return 1000000000ull / 60;
     int v = nvn_vrr_fps(), was = atomic_load(&g_game_itv);
     if (v && g_hz > 0) {

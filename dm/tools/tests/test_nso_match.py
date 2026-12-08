@@ -594,6 +594,74 @@ class Matching(unittest.TestCase):
             self.assertNotIn('SCREEN_ASPECT', fixups)
             self.assertIn('[RED] frame step', r.stdout + r.stderr)
 
+    def test_profile_match_stubs_runs_multiple_named_groups(self):
+        # A game profile's MATCH_STUBS supports multiple independent named stub groups via locate_stubs,
+        # and native FPS stays blocked unless every fps_required named group sets ctx.fps_ready = True.
+        import subprocess
+        img = image({0x100: [NOP, RET], 0x200: [MOV, RET]})
+        mod = Image(img, 0x2000)
+        fp_a, fp_b = mod.fingerprint(0x100), mod.fingerprint(0x200)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)
+            nso_hdr[0x40:0x50] = bytes.fromhex('bb' * 16)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000098'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+
+            # Both independent named groups match and install; fps_required group sets fps_ready -> unblocked.
+            (pdir / 'patches.py').write_text(
+                'from nso_asm import B, NOP\n'
+                'def stub_a(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "1f2003d5")\n'
+                '    at = ctx.here(); ctx.emit(NOP); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group a")\n'
+                '    ctx.fps_ready = True\n'
+                'def stub_b(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "e00317aa")\n'
+                '    at = ctx.here(); ctx.emit(0xaa1703e0); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group b")\n'
+                f'MATCH_STUBS = {{"main": [\n'
+                f'    {{"name": "group a", "size": 8, "fingerprints": ["{fp_a}"], "stub": stub_a, "fps_required": True}},\n'
+                f'    {{"name": "group b", "size": 8, "fingerprints": ["{fp_b}"], "stub": stub_b}},\n'
+                f']}}\n'
+            )
+            out1 = root / 'out1'; out1.mkdir()
+            r1 = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out1), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r1.returncode, 0, r1.stderr + r1.stdout)
+            cuts1 = (out1 / 'main.cuts.tsv').read_text()
+            self.assertIn('group a [function match]', cuts1)
+            self.assertIn('group b [function match]', cuts1)
+            self.assertNotIn('NATIVE_FPS_BLOCKED', (out1 / 'main.fixups.tsv').read_text())
+            self.assertNotIn('[RED]', r1.stdout + r1.stderr)
+
+            # An unmatched fps_required group logs [RED] and keeps NATIVE_FPS_BLOCKED while group b still installs.
+            (pdir / 'patches.py').write_text(
+                'from nso_asm import B\n'
+                'def stub_a(ctx): ctx.fps_ready = True\n'
+                'def stub_b(ctx):\n'
+                '    site = ctx.base; ctx.site(site, "e00317aa")\n'
+                '    at = ctx.here(); ctx.emit(0xaa1703e0); ctx.emit(B(ctx.here(), site + 4))\n'
+                '    ctx.put(site, [B(site, at)], "group b")\n'
+                f'MATCH_STUBS = {{"main": [\n'
+                f'    {{"name": "group a", "size": 8, "fingerprints": ["{"0" * 64}"], "stub": stub_a, "fps_required": True}},\n'
+                f'    {{"name": "group b", "size": 8, "fingerprints": ["{fp_b}"], "stub": stub_b}},\n'
+                f']}}\n'
+            )
+            out2 = root / 'out2'; out2.mkdir()
+            r2 = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out2), 'main'], env=env, capture_output=True, text=True)
+            self.assertEqual(r2.returncode, 0, r2.stderr + r2.stdout)
+            self.assertIn('group b [function match]', (out2 / 'main.cuts.tsv').read_text())
+            self.assertIn('NATIVE_FPS_BLOCKED', (out2 / 'main.fixups.tsv').read_text())
+            self.assertIn("[RED] stub 'group a' skipped", r2.stdout + r2.stderr)
+
     def test_overlapping_rules_are_rejected(self):
         other = dict(self.rule, name='another patch')
         with self.assertRaisesRegex(MatchError, 'overlap'):
@@ -700,6 +768,23 @@ class Matching(unittest.TestCase):
                 with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
             self.assertIn("function patch 'heap' skipped", printed.getvalue())
             self.assertNotIn('[RED]', printed.getvalue())
+
+    def test_sdk_wide_rules_apply_to_nnsdk_in_subsdk(self):
+        # Some titles ship nnSdk in subsdk0 rather than sdk (Hogwarts Legacy Switch 2); SDK-wide rules apply only when the nnSdk marker is present.
+        code = patch_registry_code()
+        gid = '04009570209F8000'
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp); (root / 'tools').mkdir()
+            (root / 'tools/sdk_patches.py').write_text(f'MATCH_CUTS = {{"sdk": [{self.rule!r}]}}\n')
+            (root / 'tools/engine_patches.py').write_text('')
+            for marker, expected in ((b'NintendoSdk_nnSdk-Generic_20_5_7', ADD), (b'NintendoSDK_nnSdk-18_3_0', ADD), (b'NintendoSDK_movie-20_5_7', MOV)):
+                with self.subTest(marker=marker):
+                    img = bytearray(self.original); img[0x2800:0x2800 + len(marker)] = marker
+                    out = root / 'out' / marker.decode()
+                    ns = dict(__file__=str(root / 'tools/patch_nso.py'), os=os, glob=glob, importlib=importlib,
+                              MOD=SimpleNamespace(build_id=bytes(16)), IMG=img, TEXT_END=0x2000, NAME='subsdk0', outdir=str(out))
+                    with patch.dict(os.environ, DM_GAME=gid): exec(code, ns)
+                    self.assertEqual(struct.unpack_from('<I', img, 0x108)[0], expected)
 
     def test_alias_only_cuts_recorded_for_both_registered_and_matched_rules(self):
         # ALIAS_CUTS (build-keyed CUTS) and alias_only=True on MATCH_CUTS both feed ALIAS_APPLIED for fixups.tsv
@@ -841,6 +926,113 @@ class Patches(unittest.TestCase):
             self.assertIn(why, messages[0]); self.assertTrue(messages[0].startswith('[RED] '), messages)
         for bad in (dict(rule, reviewed=[]), dict(rule, locate=None), dict(rule, anchor=''), {k: v for k, v in rule.items() if k != 'reviewed'}):
             with self.assertRaises(ValueError): locate_stub(img, 0x2000, [bad], lambda _: None)
+
+    def test_fps_60_validation_and_trampoline_emission(self):
+        # fps_60 MATCH_CUTS reject PC-relative old/new instructions and interior branch targets, and compile
+        # into register/flag-preserving patch-area trampolines gated by TIMING_PAGE (FPS_CUT_MODE in fixups.tsv).
+        import subprocess
+        from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
+
+        # Multi-word cut (movz+movk) and single-word cut (orr->movz), mirroring sword_shield_scheduler.
+        old_pair = (0x52940ac9, 0x72a03f89)  # mov w9, #0xa056; movk w9, #0x1fc, lsl #16 (33,333,334)
+        new_pair = (0x528a0569, 0x72a01fc9)  # mov w9, #0x502b; movk w9, #0xfe, lsl #16  (16,666,667)
+        old_sel, new_sel = 0x320003e2, 0x52800002  # orr w2, wzr, #1 -> mov w2, #0
+        img = image({
+            0x100: [NOP, old_pair[0], old_pair[1], RET],
+            0x200: [old_sel, RET],
+            0x300: [0x14000002, old_pair[0], old_pair[1], RET],  # b +8 targets interior word (+8) of cut at +4
+        })
+        mod = Image(img, 0x2000)
+        fp1, fp2, fp3 = mod.fingerprint(0x100), mod.fingerprint(0x200), mod.fingerprint(0x300)
+
+        old_pair_hex = struct.pack('<2I', *old_pair).hex()
+        new_pair_hex = struct.pack('<2I', *new_pair).hex()
+        old_sel_hex = struct.pack('<I', old_sel).hex()
+        new_sel_hex = struct.pack('<I', new_sel).hex()
+
+        # Validation: rejects non-bool, alias_only+fps_60, PC-relative original or replacement, and interior branch target.
+        for bad in (
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': 1, 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'alias_only': True, 'cuts': [(0, old_sel_hex, new_sel_hex, 'r')]},
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, '01000014', new_sel_hex, 'r')]},  # b +4 in original
+            {'name': 'f', 'size': 8, 'fingerprints': [fp2], 'fps_60': True, 'cuts': [(0, old_sel_hex, '01000014', 'r')]},  # b +4 in replacement
+        ):
+            with self.assertRaises(ValueError):
+                validate(bad)
+
+        bad_interior = {'name': 'f', 'size': 16, 'fingerprints': [fp3], 'fps_60': True,
+                        'cuts': [(4, old_pair_hex, new_pair_hex, 'interior')]}
+        with self.assertRaisesRegex(MatchError, 'interior'):
+            mod.match_patch(bad_interior)
+
+        rule = {
+            'name': 'synthetic 60 Hz scheduler',
+            'fps_60': True,
+            'functions': [
+                {'size': 16, 'fingerprints': [fp1], 'cuts': [(4, old_pair_hex, new_pair_hex, 'init period')]},
+                {'size': 8, 'fingerprints': [fp2], 'cuts': [(0, old_sel_hex, new_sel_hex, 'select period')]},
+            ],
+        }
+        fps_offs = set()
+        got = resolve(img, 0x2000, [rule], lambda _: None, fps_60=fps_offs)
+        self.assertEqual([c[0] for c in got], [0x104, 0x200])
+        self.assertEqual(fps_offs, {0x104, 0x200})
+
+        # End-to-end patch_nso.py CLI run: emits FPS_CUT_MODE on TIMING_PAGE and exact trampolines.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            nso_hdr = bytearray(0x100)
+            nso_hdr[0:4] = b'NSO0'
+            struct.pack_into('<III', nso_hdr, 0x10, 0x100, 0, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x20, 0x2100, 0x2000, 0x2000)
+            struct.pack_into('<III', nso_hdr, 0x30, 0x4100, 0x4000, 0)
+            struct.pack_into('<III', nso_hdr, 0x60, 0x2000, 0x2000, 0)
+            nso_hdr[0x40:0x50] = bytes.fromhex('cc' * 16)
+            nso_path = root / 'main'
+            nso_path.write_bytes(bytes(nso_hdr) + bytes(img))
+            gid = '0100000000000097'
+            pdir = root / 'profiles' / gid; pdir.mkdir(parents=True)
+            (pdir / 'patches.py').write_text(f'MATCH_CUTS = {{"main": [{rule!r}]}}\n')
+            out = root / 'out'; out.mkdir()
+            env = {**os.environ, 'DM_GAME': gid, 'DM_GAMES_DIR': str(root / 'profiles')}
+            r = subprocess.run([sys.executable, str(TOOLS / 'patch_nso.py'), str(nso_path), str(out), 'main'],
+                               env=env, capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr + r.stdout)
+            hdr = dict(line[2:].split('\t', 1) for line in (out / 'main.fixups.tsv').read_text().splitlines() if line.startswith('# '))
+            ko, ks = int(hdr['KEY_PAGE_OFF'], 16), int(hdr['KEY_PAGE_SIZE'], 16)
+            po, fcm = int(hdr['PATCH_OFF'], 16), int(hdr['FPS_CUT_MODE'], 16)
+            self.assertEqual(fcm, ko + ks)
+            self.assertLess(fcm, po)
+
+            patched = (out / 'main.patched.bin').read_bytes()
+            md = Cs(CS_ARCH_ARM64, CS_MODE_ARM)
+            # Check both sites branch to patch-area trampolines (with NOP in the second word of the 8-byte cut).
+            for site, nwords, new_ws, orig_ws in (
+                (0x104, 2, new_pair, old_pair),
+                (0x200, 1, (new_sel,), (old_sel,)),
+            ):
+                site_ins = list(md.disasm(patched[site:site + 4 * nwords], site))
+                self.assertEqual(site_ins[0].mnemonic, 'b')
+                if nwords == 2:
+                    self.assertEqual(site_ins[1].mnemonic, 'nop')
+                target = int(site_ins[0].op_str.lstrip('#'), 16)
+                self.assertGreaterEqual(target, po)
+                n_tramp = 6 + len(new_ws) + 2 + len(orig_ws)
+                tramp = list(md.disasm(patched[target:target + 4 * n_tramp], target))
+                self.assertEqual([i.mnemonic for i in tramp[:5]], ['str', 'adrp', 'ldrb', 'cbz', 'ldr'])
+                self.assertEqual(tramp[1].op_str, f'x16, #{fcm:#x}')
+                self.assertEqual(struct.unpack_from(f'<{len(new_ws)}I', patched, target + 20), new_ws)
+                orig_at = target + (6 + len(new_ws)) * 4
+                self.assertEqual(tramp[3].op_str, f'w16, #{orig_at:#x}')
+                self.assertEqual(struct.unpack_from(f'<{len(orig_ws)}I', patched, orig_at + 4), orig_ws)
+                # Both branches return to site + 4 * nwords.
+                ret_addr = f'#{site + 4 * nwords:#x}'
+                self.assertEqual((tramp[5 + len(new_ws)].mnemonic, tramp[5 + len(new_ws)].op_str), ('b', ret_addr))
+                self.assertEqual((tramp[-1].mnemonic, tramp[-1].op_str), ('b', ret_addr))
+
+            changed_txt = (out / 'main.changed.tsv').read_text()
+            self.assertIn('0x104\t0x8\n', changed_txt)
+            self.assertIn('0x200\t0x4\n', changed_txt)
 
 
 if __name__ == '__main__': unittest.main()

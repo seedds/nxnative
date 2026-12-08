@@ -151,8 +151,11 @@ public struct BuildJobConfig: Codable, Sendable, Equatable {
         let keys = keysPath.trimmingCharacters(in: .whitespacesAndNewlines)
         if likelyRequiresKeys && keys.isEmpty {
             errors.append("Switch 1 NSP/XCI inputs require a prod.keys file.")
-        } else if !keys.isEmpty && !FileManager.default.isReadableFile(atPath: keys) {
-            errors.append("prod.keys file is not readable: \(keys)")
+        } else if !keys.isEmpty {
+            var isDir: ObjCBool = false
+            if !FileManager.default.fileExists(atPath: keys, isDirectory: &isDir) || isDir.boolValue || !FileManager.default.isReadableFile(atPath: keys) {
+                errors.append("prod.keys file is not readable: \(keys)")
+            }
         }
         return errors
     }

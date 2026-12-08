@@ -9,6 +9,7 @@ import zlib
 REPO = Path(__file__).resolve().parents[3]
 sys.path[:0] = [str(REPO / 'dm/gfx/tools'), str(Path(__file__).parent)]
 import uepak
+from test_uepak_iostore import ss
 from test_uepak_key import aes_encrypt
 
 
@@ -94,6 +95,18 @@ class Version11(unittest.TestCase):
         pk = uepak.Pak(str(self.p), key=key); self.addCleanup(pk.f.close)
         self.assertEqual(pk.entry('Game/M_World.uexp')['block_size'], len(raw))
         self.assertEqual(pk.read('Game/M_World.uexp'), raw)
+
+    @unittest.skipUnless(sys.platform == 'darwin', 'CommonCrypto')
+    def test_inline_shader_scan_excludes_config_even_when_it_is_encrypted(self):
+        pak11(self.p, [
+            ('Game/Config/DefaultEngine.INI', b'[Engine]\n', 0, 0, 0, [], True),
+            ('Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin', b'global shaders', 0, 0, 0, [], False),
+            ('Game/Material.uexp', b'material shader', 0, 0, 0, [], True),
+        ], key=bytes(range(32)))
+        jobs, _ = ss.ue_legacy_jobs([(str(self.p), self.p.name)])
+        self.assertEqual({name for _, _, job in jobs for name in job[1]}, {
+            'Engine/GlobalShaderCache-SF_GLSL_SWITCH.bin', 'Game/Material.uexp',
+        })
 
     def test_multiblock_entries_keep_their_block_size(self):
         raw = (b'0123456789abcdef' * 5000)[:0x11234]

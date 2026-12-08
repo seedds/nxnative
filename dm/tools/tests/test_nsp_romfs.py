@@ -81,6 +81,37 @@ class NativeDefaults(unittest.TestCase):
         </regkey>
       </spec></gameinfo>"""
 
+    def test_pack_trinity_script_with_new_directories_and_reuse(self):
+        title = 0x0100A3D008C5C000
+        with tempfile.TemporaryDirectory() as t:
+            root = Path(t)
+            src = root / 'source'
+            for name, data in (('arc/data.trpfd', b'original'), ('arc/data.trpfs', b'archive'),
+                               ('z/keep.txt', b'kept')):
+                p = src / name
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(data)
+            romfs_image.pack(src, root / 'RomFS.img')
+            original = nsp.rfs.source(root)
+
+            def make_overlay(source, overlay):
+                self.assertEqual(source, original)
+                for name, data in ((nsp.TRINITY_DESCRIPTOR, b'updated'), (nsp.TRINITY_SCRIPT, b'script')):
+                    p = overlay / name
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+
+            self.assertEqual(nsp.packed_romfs(REPO, root, title), original)
+            producer = mock.Mock(side_effect=make_overlay)
+            packed = nsp.packed_romfs(REPO, root, title, trinity_overlay=producer)
+            self.assertEqual((packed / nsp.TRINITY_SCRIPT).read_bytes(), b'script')
+            self.assertEqual((packed / nsp.TRINITY_DESCRIPTOR).read_bytes(), b'updated')
+            self.assertEqual((original / nsp.TRINITY_DESCRIPTOR).read_bytes(), b'original')
+            self.assertFalse((original / 'script').exists())
+            self.assertEqual((packed / 'z/keep.txt').read_bytes(), b'kept')
+            self.assertEqual(nsp.packed_romfs(REPO, root, title, trinity_overlay=producer), packed)
+            producer.assert_called_once()
+
     def test_pack_redengine_command_line_from_the_root(self):
         for shader_cache, native in ((True, None), (True, b'-native'), (False, None)):
             with self.subTest(shader_cache=shader_cache, native=native), tempfile.TemporaryDirectory() as t:

@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # A game in a NUP container (one .nup file: https://github.com/a55uka/nup, SPEC.md v1) → the layout build_ipa_from_nsp.py extracts NSPs into. build_ipa_from_nsp.py calls this when it is given
 # a .nup file, or a folder that holds one, and goes on with its other steps; run on its own, this script does only this step.
-# A NUP holds the same packages as a dump folder (scripts/pack_dump.py): the base game, updates by version and DLC by title ID, each an exefs/ and romfs/ tree, its files stored raw or as one zstd
-# frame each, with a SHA-256 per file. Its files are not encrypted, so it needs no keys. Unlike a dump it may carry control data in each package's meta block: the NACP and the icon. Its name,
+# A NUP holds the same packages as a dump folder (scripts/pack_dump.py): the base game, updates by version and DLC by title ID, each an exefs/ and romfs/ tree, its files stored raw, as one zstd
+# frame each, or as LZ4B blocks, with a SHA-256 per file. Its files are not encrypted, so it needs no keys. Unlike a dump it may carry control data in each package's meta block: the NACP and the icon. Its name,
 # publisher and display version records are labels the packer typed (Hyrule Warriors: Age of Imprisonment's says "HWAoI"), not the console's: without a NACP the name comes from the profile.
 # The build script can use a numeric display version label from the selected package after checking control data and the profile.
 # A container may hold no base game, in two forms that mean the same: no base record, with standalone_update on every update (SPEC §3.1.2), or a base record with no files (title ID 0), as packers
@@ -19,7 +19,7 @@
 # An update's RomFS is packed on its own, never laid over the base: the dumps NUPs are packed from hold the patched RomFS of an update (pack_dump.py); an update with no romfs/ uses the base's.
 # Every file read is checked against its SHA-256. A repeat run keeps code modules whose content is the same and an image made from the same container tree by the same packer,
 # or, after a packer update, an image whose bytes check against the container's hashes.
-# Needs the zstd module: compression.zstd (Python 3.14+) or backports.zstd, as the NSP script.
+# Compressed files need the corresponding module: compression.zstd (Python 3.14+) or backports.zstd for zstd, lz4 for LZ4B.
 # --verify checks every file in the container against its size and SHA-256 and writes nothing: the check a build makes as it extracts, done in one read pass,
 # so a damaged container is reported before a build rather than partway through.
 # Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR] [--verify]   (exit 1 on error)
@@ -27,7 +27,7 @@ import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
 import nacp as _nacp, npdm as _npdm, romfs_image
-from decomp import zstd_mod
+from decomp import lz4_block, zstd_mod
 try: zstd = zstd_mod()
 except ImportError: zstd = None
 
@@ -41,6 +41,9 @@ PKG = struct.Struct('<QIIIIBBHIQI20x')   # 0x40
 DIR = struct.Struct('<IIIIQ')   # 0x18
 FILE = struct.Struct('<IIQQQ32sBBH12x')   # 0x50
 TLV = struct.Struct('<HHI')
+LZ4B = 2
+LZ4B_HEADER = struct.Struct('<4sIII')
+LZ4B_OFFSET = struct.Struct('<Q')
 NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON = 0, 1, 2
 KINDS = ('base', 'update', 'addon', 'addon_update', 'system')
@@ -168,7 +171,7 @@ class Nup:
         self.files = []   # (name, size, sha256, extent offset, extent size, codec)
         for _ in range(nfiles):
             o, n, size, eoff, esz, sha, codec, cflags, _ = FILE.unpack_from(toc, p); p += FILE.size
-            if codec not in (0, 1) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses codec {codec}; this reads raw and zstd')
+            if codec not in (0, 1, LZ4B) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses unsupported codec {codec} or codec flags {cflags:#x}')
             if size and (eoff < self.blob or eoff + esz > fsize or eoff % 16 or not esz or codec == 0 and esz != size): raise Error(f'{self.path}: file {name(o, n)!r} out of bounds')
             if not size and (eoff or esz or codec): raise Error(f'{self.path}: empty file {name(o, n)!r} with data')
             self.files.append((name(o, n), size, sha, eoff, esz, codec))
@@ -243,6 +246,45 @@ class Nup:
     READ_CHUNK = 4 << 20
     DECODE_CHUNK = 1 << 20
 
+    def _lz4b_blocks(self, i, limit=None):
+        """Decode only the requested blocks of the NUP codec 2 framing proposed in a55uka/nup#43."""
+        name, size, _, start, extent_size, _ = self.files[i]
+        where = f'{self.path}: {os.fsdecode(name)}'
+        if extent_size < LZ4B_HEADER.size:
+            raise Error(f'{where}: truncated LZ4B header')
+        magic, shift, count, flags = LZ4B_HEADER.unpack_from(self.mm, start)
+        if magic != b'LZ4B' or not 12 <= shift <= 16 or flags:
+            raise Error(f'{where}: invalid LZ4B header')
+        block_size = 1 << shift
+        if count != (size + block_size - 1) // block_size:
+            raise Error(f'{where}: invalid LZ4B block count')
+        table = start + LZ4B_HEADER.size
+        table_size = LZ4B_HEADER.size + LZ4B_OFFSET.size * (count + 1)
+        if table_size > extent_size:
+            raise Error(f'{where}: truncated LZ4B offset table')
+        first, = LZ4B_OFFSET.unpack_from(self.mm, table)
+        last, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * count)
+        if first != table_size or last != extent_size:
+            raise Error(f'{where}: invalid LZ4B extent bounds')
+        wanted = size if limit is None else min(size, limit)
+        block_start = first
+        for block in range((wanted + block_size - 1) // block_size):
+            block_end, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * (block + 1))
+            raw_size = min(block_size, size - block * block_size)
+            stored_size = block_end - block_start
+            if not 0 < stored_size <= raw_size or block_end > extent_size:
+                raise Error(f'{where}: invalid LZ4B block {block} bounds')
+            data = self.mm[start + block_start:start + block_end]
+            if stored_size < raw_size:
+                try:
+                    data = lz4_block(data, raw_size)
+                except ImportError as e:
+                    raise Error('reading LZ4B NUP files needs the lz4 module: pip install lz4') from e
+                except ValueError as e:
+                    raise Error(f'{where}: LZ4B block {block}: {e}') from e
+            yield data
+            block_start = block_end
+
     def copy(self, i, out):
         """File i's content to out (anything with write), streamed and checked against its size and SHA-256; returns its size"""
         name, size, sha, eoff, esz, codec = self.files[i]
@@ -259,7 +301,10 @@ class Nup:
                 for p in range(eoff, eoff + esz, 8 << 20):
                     with view[p:min(p + (8 << 20), eoff + esz)] as chunk:
                         put(chunk)
-            elif size:
+            elif codec == LZ4B:
+                for block in self._lz4b_blocks(i):
+                    put(block)
+            else:
                 if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
                 d = zstd.ZstdDecompressor()
                 end = eoff + esz
@@ -283,6 +328,7 @@ class Nup:
     def head(self, i, n=32):   # file i's first n bytes (fewer for a shorter file), for a survey's RomFS manifest; not checked against the SHA-256, which covers the whole file
         name, size, sha, eoff, esz, codec = self.files[i]
         if codec == 0 or not size: return bytes(self.mm[eoff:eoff + min(n, size)])
+        if codec == LZ4B: return b''.join(self._lz4b_blocks(i, n))[:n]
         if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
         d, out, p = zstd.ZstdDecompressor(), b'', eoff
         try:
@@ -300,7 +346,7 @@ class Sink:
 
 def verify(n, say=print):
     """Every file against its size and SHA-256, writing nothing (--verify). Reports each damaged file and goes on, so one pass lists them all; returns how many."""
-    if zstd is None and any(f[5] for f in n.files):
+    if zstd is None and any(f[5] == 1 for f in n.files):
         raise Error('checking a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
     sink, bad = Sink(), 0
     for i in range(len(n.files)):

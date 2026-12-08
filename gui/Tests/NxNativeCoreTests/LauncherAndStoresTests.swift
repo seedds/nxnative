@@ -267,5 +267,82 @@ final class LauncherAndStoresTests: XCTestCase {
             RepoLocator.autoDetectProdKeys(savedPath: customKeys.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
             customKeys.standardizedFileURL.path
         )
+
+        // A saved directory (e.g. ~/.switch) resolves to prod.keys inside it, never the directory itself
+        let switchDir = fakeHome.appendingPathComponent(".switch", isDirectory: true)
+        try FileManager.default.createDirectory(at: switchDir, withIntermediateDirectories: true)
+        let switchKeys = switchDir.appendingPathComponent("prod.keys")
+        try Data("placeholder".utf8).write(to: switchKeys)
+        XCTAssertEqual(
+            RepoLocator.autoDetectProdKeys(savedPath: switchDir.path, homeDirectory: fakeHome, volumesDirectory: fakeVols),
+            switchKeys.standardizedFileURL.path
+        )
+    }
+
+    func testGameBundleReadsBuildIDsFromFixups() throws {
+        let tmp = FileManager.default.temporaryDirectory
+            .appendingPathComponent("nxnative-buildid-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        let appURL = tmp.appendingPathComponent("BuildIDGame.app", isDirectory: true)
+        let contents = appURL.appendingPathComponent("Contents", isDirectory: true)
+        let dmDir = contents.appendingPathComponent("Resources/dm", isDirectory: true)
+        try FileManager.default.createDirectory(at: dmDir, withIntermediateDirectories: true)
+
+        let plist: [String: Any] = [
+            "CFBundleName": "Build ID Test",
+            "CFBundleIdentifier": "org.nxnative.010015100b514000",
+            "CFBundleShortVersionString": "1.3.0",
+            "CFBundleExecutable": "nxnative",
+            "DMTitleID": "010015100B514000"
+        ]
+        try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0)
+            .write(to: contents.appendingPathComponent("Info.plist"))
+
+        // Without main.fixups.tsv: unknown build ID
+        let beforeFixups = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertNil(beforeFixups.buildID)
+        XCTAssertTrue(beforeFixups.programBuildIDs.isEmpty)
+        XCTAssertFalse(beforeFixups.matchesCheatBuildID("B424BE150A8E7D78"))
+
+        // Single-program main.fixups.tsv (32-hex lowercase -> 16-hex uppercase)
+        let mainFixups = dmDir.appendingPathComponent("main.fixups.tsv")
+        try """
+        # PATCH_OFF\t0x1000
+        # TEXT_END\t0x20000
+        # BUILD_ID\tb424be150a8e7d781122334455667788
+        """.write(to: mainFixups, atomically: true, encoding: .utf8)
+
+        let single = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertEqual(single.buildID, "B424BE150A8E7D78")
+        XCTAssertEqual(single.programBuildIDs, ["B424BE150A8E7D78"])
+        XCTAssertTrue(single.matchesCheatBuildID("b424be150a8e7d78"))
+        XCTAssertTrue(single.matchesCheatBuildID("B424BE150A8E7D78"))
+        XCTAssertFalse(single.matchesCheatBuildID("AAAAAAAAAAAAAAAA"))
+
+        // Multi-program p1 / p2 sub-programs (ordered numerically, deduplicated)
+        let p2Dir = dmDir.appendingPathComponent("p2", isDirectory: true)
+        let p1Dir = dmDir.appendingPathComponent("p1", isDirectory: true)
+        try FileManager.default.createDirectory(at: p2Dir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: p1Dir, withIntermediateDirectories: true)
+        try "# BUILD_ID\t1111222233334444abcdef0123456789\n".write(
+            to: p1Dir.appendingPathComponent("main.fixups.tsv"), atomically: true, encoding: .utf8
+        )
+        try "# BUILD_ID\taaaabbbbccccdddd0000000000000000\n".write(
+            to: p2Dir.appendingPathComponent("main.fixups.tsv"), atomically: true, encoding: .utf8
+        )
+
+        let multi = try XCTUnwrap(GameBundle.inspect(appURL: appURL))
+        XCTAssertEqual(multi.buildID, "B424BE150A8E7D78")
+        XCTAssertEqual(multi.programBuildIDs, ["B424BE150A8E7D78", "1111222233334444", "AAAABBBBCCCCDDDD"])
+        XCTAssertTrue(multi.matchesCheatBuildID("1111222233334444"))
+        XCTAssertTrue(multi.matchesCheatBuildID("aaaabbbbccccdddd"))
+
+        // Invalid or short BUILD_ID values are rejected
+        let badFixups = tmp.appendingPathComponent("bad.fixups.tsv")
+        try "# BUILD_ID\tshort\n".write(to: badFixups, atomically: true, encoding: .utf8)
+        XCTAssertNil(GameBundle.readBuildID(from: badFixups))
+        try "# BUILD_ID\tZZZZZZZZZZZZZZZZ0000000000000000\n".write(to: badFixups, atomically: true, encoding: .utf8)
+        XCTAssertNil(GameBundle.readBuildID(from: badFixups))
     }
 }

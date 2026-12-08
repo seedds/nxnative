@@ -1291,6 +1291,15 @@ static void cheats_open_folder(void) {
     if (dir && *dir) { mkdir(dir, 0755); [[NSWorkspace sharedWorkspace] openURL:[NSURL fileURLWithPath:@(dir)]]; }
 }
 
+// Copy the running game's 16-hex build ID to the clipboard (for naming <build ID>.txt cheat files); NO when unavailable
+static BOOL cheats_copy_build_id(void) {
+    const char *bid = dm_cheats_build();
+    if (!bid || !*bid) return NO;
+    [NSPasteboard.generalPasteboard clearContents];
+    [NSPasteboard.generalPasteboard setString:engine_str(bid) forType:NSPasteboardTypeString];
+    return YES;
+}
+
 // The Cheats panel (the menu's "Show Cheats Window", ⌘⇧C, or DM_CHEATS_WINDOW=1 at launch): a utility NSPanel that stays
 // open beside the game window, toggles applied live, scrollable. It never takes the key window from the game for a click
 // (becomesKeyOnlyIfNeeded, shown with orderFront), so the game keeps the keyboard and the controllers; it becomes key only
@@ -1354,17 +1363,24 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 @end
 
 // The Cheats menu of the game window (hle_cheats.c's rows, only meaningful with a window): rebuilt on every open, so the
-// loaded file's state, the menu's toggles and the cheats the VM disabled at run time are what the player sees. Rows: Show
-// Cheats Window (⌘⇧C), Cheats On (the master switch) and, in safe mode, Restore Saved Cheats; then the panel's rows in
-// short (section headers, labels, one row per cheat, a pair as one row, "set" cheats applied on click), the other builds'
-// files when none of this build is loaded, and Reload cheats (⌘R) / Open cheats folder. A click here also refreshes the
-// panel when one exists, so the two never disagree
+// loaded file's state, the menu's toggles and the cheats the VM disabled at run time are what the player sees. Rows: this
+// game's build ID with Copy Build ID, Show Cheats Window (⌘⇧C), Cheats On (the master switch) and, in safe mode, Restore
+// Saved Cheats; then the panel's rows in short (section headers, labels, one row per cheat, a pair as one row, "set" cheats
+// applied on click), the other builds' files when none of this build is loaded, and Reload cheats (⌘R) / Open cheats folder.
+// A click here also refreshes the panel when one exists, so the two never disagree
 @interface DmCheatsMenuDelegate : NSObject <NSMenuDelegate>
 @end
 @implementation DmCheatsMenuDelegate
 // Rebuild the menu's rows from the engine (every open, and once at launch so its key equivalents exist)
 - (void)menuNeedsUpdate:(NSMenu *)menu {
     [menu removeAllItems];
+    const char *bid = dm_cheats_build();
+    if (bid && *bid) {
+        [menu addItemWithTitle:[NSString stringWithFormat:@"This game: %@", build_label(bid, dm_cheats_version())] action:nil keyEquivalent:@""].enabled = NO;
+        NSMenuItem *cp = [menu addItemWithTitle:@"Copy Build ID" action:@selector(copyBuildID:) keyEquivalent:@""];
+        cp.target = self;
+        [menu addItem:NSMenuItem.separatorItem];
+    }
     NSMenuItem *sh = [menu addItemWithTitle:@"Show Cheats Window" action:@selector(showPanel:) keyEquivalent:@"c"];
     sh.target = self;
     sh.keyEquivalentModifierMask = NSEventModifierFlagCommand | NSEventModifierFlagShift;   // ⌘⇧C (the plain "c" already maps ZR)
@@ -1413,6 +1429,8 @@ static DmCheatsPanel *g_cheats_panel;   // created on the first Show Cheats Wind
 - (void)restoreSafe:(NSMenuItem *)it { (void)it; dm_cheats_safe_restore(); if (g_cheats_panel) [g_cheats_panel refresh]; }
 // Reload cheats (⌘R): re-read the file in place
 - (void)reloadCheats:(NSMenuItem *)it { (void)it; dm_cheats_reload(); if (g_cheats_panel) [g_cheats_panel refresh]; }
+// Copy Build ID: the running game's 16-hex build ID, for naming <build ID>.txt cheat files
+- (void)copyBuildID:(NSMenuItem *)it { (void)it; cheats_copy_build_id(); }
 // Open cheats folder: create it when missing, reveal it in Finder
 - (void)openCheatsFolder:(NSMenuItem *)it { (void)it; cheats_open_folder(); }
 // Lazily create the panel on the first Show Cheats Window (it is kept for the process's lifetime) and order it front:
@@ -1567,6 +1585,7 @@ static DmShotTarget *g_shot_target;
 @implementation DmCheatsPanel {
     NSPanel *_panel;              // created once in show, kept for the process's lifetime
     NSTextField *_header;         // the one-line status line above the rows
+    NSButton *_copyBuild;         // copies dm_cheats_build() to the clipboard without making _header selectable
     NSStackView *_safeRow;        // safe mode's line and Restore, hidden otherwise
     NSButton *_master;            // Cheats On: the master switch
     NSButton *_selectAll;         // enabled while some plain cheat is off
@@ -1632,6 +1651,11 @@ static NSTextField *panel_note(NSString *text) {
     _header.translatesAutoresizingMaskIntoConstraints = NO;
     _header.lineBreakMode = NSLineBreakByTruncatingTail;
     [_header setContentCompressionResistancePriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    [_header setContentHuggingPriority:NSLayoutPriorityDefaultLow forOrientation:NSLayoutConstraintOrientationHorizontal];
+    _copyBuild = panel_button(@"Copy Build ID", self, @selector(copyBuildID:));
+    _copyBuild.controlSize = NSControlSizeSmall;
+    [_copyBuild setContentHuggingPriority:NSLayoutPriorityRequired forOrientation:NSLayoutConstraintOrientationHorizontal];
+    NSStackView *headerRow = panel_hrow(@[_header, _copyBuild]);
     NSTextField *safeText = panel_note(@"Last run ended unexpectedly with cheats on: all are off.");
     safeText.textColor = NSColor.systemOrangeColor;
     _safeRow = panel_hrow(@[safeText, panel_button(@"Restore", self, @selector(restoreSafe:))]);
@@ -1681,7 +1705,7 @@ static NSTextField *panel_note(NSString *text) {
                                        panel_button(@"Find Cheats…", self, @selector(findCheats:)), panel_button(@"Report", self, @selector(showReport:))]);
     // the header, the safe-mode line and the toolbar in one column: a stack view detaches a hidden view, so the safe-mode
     // line takes no room while it is hidden
-    NSStackView *top = [NSStackView stackViewWithViews:@[_header, _safeRow, tools]];
+    NSStackView *top = [NSStackView stackViewWithViews:@[headerRow, _safeRow, tools]];
     top.orientation = NSUserInterfaceLayoutOrientationVertical; top.alignment = NSLayoutAttributeLeading; top.spacing = 6;
     top.translatesAutoresizingMaskIntoConstraints = NO;
     for (NSView *v in @[top, _scroll, _details, bottom]) [content addSubview:v];
@@ -1689,7 +1713,7 @@ static NSTextField *panel_note(NSString *text) {
         [top.topAnchor constraintEqualToAnchor:content.topAnchor constant:10],
         [top.leadingAnchor constraintEqualToAnchor:content.leadingAnchor constant:8],
         [top.trailingAnchor constraintEqualToAnchor:content.trailingAnchor constant:-8],
-        [_header.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
+        [headerRow.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
         [tools.trailingAnchor constraintEqualToAnchor:top.trailingAnchor],
         [_scroll.topAnchor constraintEqualToAnchor:top.bottomAnchor constant:8],
         [_scroll.leadingAnchor constraintEqualToAnchor:content.leadingAnchor],
@@ -1734,6 +1758,13 @@ static NSTextField *panel_note(NSString *text) {
 
 // ---- the actions ----
 
+// Copy Build ID: put the running game's 16-hex build ID on the clipboard and confirm in the details line
+- (void)copyBuildID:(NSButton *)b {
+    (void)b;
+    if (!cheats_copy_build_id()) return;
+    _detailsFor = -2;   // the timer leaves this text alone
+    _details.stringValue = [NSString stringWithFormat:@"Copied build ID: %@", engine_str(dm_cheats_build())];
+}
 // Open Folder: create the cheats folder when missing, reveal it in Finder
 - (void)openFolder:(NSButton *)b { (void)b; cheats_open_folder(); }
 // Reload: re-read the file in place (edits during play need no re-launch)
@@ -2125,12 +2156,17 @@ static NSArray<NSURL *> *found_cheat_files(NSString *build) {
         if (kind == 1) { masters++; continue; }
         n++; on += kind == 0 && dm_cheat_on_at(i);
     }
-    NSString *build = build_label(dm_cheats_build(), dm_cheats_version());
-    if (!dir || !*dir) _header.stringValue = @"Cheats are off: no cheats folder (DM_CHEATS or DM_ROOT is not set)";
+    const char *bid = dm_cheats_build();
+    NSString *build = build_label(bid, dm_cheats_version());
+    if (!dir || !*dir) _header.stringValue = bid && *bid
+        ? [NSString stringWithFormat:@"%@ — cheats off (DM_CHEATS or DM_ROOT is not set)", build]
+        : @"Cheats are off: no cheats folder (DM_CHEATS or DM_ROOT is not set)";
     else if (dm_cheats_found()) _header.stringValue = [NSString stringWithFormat:@"%@: %d cheats, %d on%@", build, n, on,
                                                         masters ? [NSString stringWithFormat:@", %d master", masters] : @""];
     else _header.stringValue = [NSString stringWithFormat:@"No cheats for %@", build];
     _header.toolTip = engine_str(dm_cheats_report());
+    _copyBuild.hidden = !(bid && *bid);
+    if (bid && *bid) _copyBuild.toolTip = [NSString stringWithFormat:@"Copy %@", engine_str(bid)];
     _master.state = dm_cheats_master() ? NSControlStateValueOn : NSControlStateValueOff;
     _safeRow.hidden = !dm_cheats_safe();
 }
@@ -2288,6 +2324,36 @@ void front_run(void (*guest)(void)) {
         if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) LOG("front end: Metal performance HUD on (DM_METAL_HUD)");
         v.layer = g_layer; [(DmGameView *)v fitDrawable];
         [win center];
+        // DM_SCREEN: the screen the window opens on (and goes fullscreen on), by CGDirectDisplayID (NSScreenNumber), #<n> for its 0-based index in
+        // NSScreen.screens, or a case-insensitive part of its localizedName (front_mac_present.h). Unset, macOS places it, which for a process another one
+        // starts (scripts/bench.py, regress.py) is the screen the user is working on, not the one asked for. After the move, fitDrawable syncs the layer's
+        // backing scale and drawable size in pixels so a window moved between Retina and non-Retina screens does not keep the first screen's scale until resize.
+        const char *screen_env = getenv("DM_SCREEN");
+        if (screen_env && *screen_env) {
+            NSArray<NSScreen *> *all = NSScreen.screens;
+            int n = (int)all.count;
+            front_mac_screen_info *info = n > 0 ? calloc((size_t)n, sizeof *info) : NULL;
+            for (int i = 0; info && i < n; i++) {
+                info[i].display_id = [all[i].deviceDescription[@"NSScreenNumber"] unsignedIntValue];
+                info[i].name = all[i].localizedName.UTF8String;
+            }
+            int idx = info ? front_mac_pick_screen(screen_env, info, n) : -1;
+            if (info && idx >= 0) {
+                NSScreen *pick = all[idx];
+                NSRect vf = pick.visibleFrame, wf = win.frame;
+                [win setFrameOrigin:NSMakePoint(floor(NSMidX(vf) - wf.size.width / 2), floor(NSMidY(vf) - wf.size.height / 2))];
+                [(DmGameView *)v fitDrawable];
+                LOG("front end: window on screen '%s' (id %u, #%d) at scale %.2g (DM_SCREEN)",
+                    info[idx].name ?: "", info[idx].display_id, idx, win.backingScaleFactor);
+            } else {
+                NSMutableString *avail = [NSMutableString new];
+                for (int i = 0; info && i < n; i++)
+                    [avail appendFormat:@"%s#%d '%s' (id %u)", i ? ", " : "", i, info[i].name ?: "", info[i].display_id];
+                LOG("front end: DM_SCREEN=%s names no screen (available: %s); macOS places the window",
+                    screen_env, avail.length ? avail.UTF8String : "none");
+            }
+            free(info);
+        }
         [win makeKeyAndOrderFront:nil];
         screen_refresh(win.screen ?: NSScreen.mainScreen);
         layer_opaque_sync(win.screen ?: NSScreen.mainScreen, want_fs);

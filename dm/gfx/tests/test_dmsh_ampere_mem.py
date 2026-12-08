@@ -295,6 +295,15 @@ class Bmsk(Translated):
     def test_a_wrapping_mask_tests_only_their_sum(self):
         self.assertEqual(self.msl(self.WRAP).count('>= 32u'), 1)
 
+    def test_uniform_masks_use_uniform_sources_and_destination(self):
+        to_uniform = inst(0x000fe20000000000, 0x00000000030373c2) + inst(0x000fe20000000000, 0x00000000040473c2)
+        from_uniform = inst(0x000fe20000000f00, 0x0000000600037c02)   # MOV R3, UR6
+        for name, lo, expected_checks in (('register', 0x000000040306729b, 3), ('immediate', 0x000000070306789b, 1)):
+            with self.subTest(form=name):
+                mask = inst(0x000fe40008000000, lo)   # UBMSK UR6, UR3, UR4 or 7
+                msl = self.translate(self.MOVS + to_uniform + mask + from_uniform + inst(*SUATOM) + inst(*EXIT))
+                self.assertGreaterEqual(msl.count('>= 32u'), expected_checks)
+
 
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class PixelCovered(unittest.TestCase):

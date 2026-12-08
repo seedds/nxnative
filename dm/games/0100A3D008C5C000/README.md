@@ -5,14 +5,55 @@ Playable on the Mac: language and character selection, the academy opening,
 the native Bink movie, getting up in the bedroom, walking downstairs and
 through the living room and kitchen, camera control, dialogue and save/reload.
 The unsigned 1.0.0 IPA is built (~7.0 GB); iPhone testing is pending.
-Only 1.0.0 is registered, and the profile's shader tables come from v0.
-When the NSP folder also contains updates, build the supported version with
+Only 1.0.0 is registered. Build it with
 `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> -p v0` (add
 `--platform mac` for a Mac build). The builder otherwise selects the newest
-supplied version. The supplied 4.0.0 update is damaged and remains unsupported
-(see [Files and builds](#files-and-builds)).
+supplied version and derives a profile for an unregistered update. A verified
+copy of 4.0.0 is available on S790 (see [Files and builds](#files-and-builds)).
 [Pokémon Violet](../01008F6008C5E000/README.md) is its twin: the same `sdk`
 and `subsdk0` builds and the same shader tables, with a `main` of its own.
+
+## Frame rate
+
+The Scarlet profile selects Trinity's native 60 fps default. The shared
+rewriter rule matches one configuration reader in each of 1.0.0 and 4.0.0
+and changes the fallback for `refreshRate` from `FPS30` to `FPS60`.
+The same value sets the NVN present interval and the engine clock. An explicit
+configuration value still takes precedence. The two reader implementations
+are shared with [Violet](../01008F6008C5E000/README.md#frame-rate).
+
+On an Apple M6 Mac mini (macOS 27.2.1), 20-second headless timing checks
+of both versions with an empty shader library measured 30.0 fps (33.33 ms
+p50) stock and 60.0 fps (16.67 ms p50) with the new default. The stock runs
+set the NVN present interval to two refreshes. The patched runs kept one.
+A probe on 4.0.0's engine clock setter (`main+0x92dd2c`) confirmed its period
+changed from 33,333,334 ns to 16,666,667 ns.
+
+With the full 4.0.0 Metal libraries on the same Mac, 20 seconds at the
+1920×1080 language screen measured 30.0 fps stock and 60.0 fps patched.
+Displayed intervals were 33.33 ms and 16.67 ms at both p50 and p95, with
+zero dropped frames in either run.
+
+Walking indoors at 60 fps made the room and player shift unevenly as the
+camera followed, even while the game presented near 60 fps. Two game Lua
+loops still compared and subtracted a fixed 1/30 s step. On 4.0.0, consecutive
+bedroom frames showed the room moving mostly on alternate frames while the
+player animated every frame. Changing just the two steps to 1/60 s made
+motion even across adjacent frames during the same walking and camera
+route. The player confirmed the flicker was gone in a live Mac test.
+
+The packer finds the two typed constants in the main Lua script on 1.0.0
+and 4.0.0. Their neighboring constants identify the loops across both
+releases. For the native 60 fps default, it places the corrected script
+in the packed RomFS and removes the archive lookup for that file so Trinity
+loads it from the normal loose path.
+
+Koraidon's jump timing at 60 fps remains open on 4.0.0. Its bundled Lua
+bytecode initializes the script clock to 1/30 s and uses it in the update
+loop. The corresponding 1.0.0 loop refreshes that value through native
+calls. PokeV-Recomp measured shorter jumps at 60 fps while the script clock
+stayed at 1/30 s. [PokeV-Recomp #48](https://github.com/didslima/PokeV-Recomp/pull/48)
+Scarlet's jump has yet to be measured on nxnative.
 
 ## Memory
 
@@ -24,7 +65,7 @@ and `subsdk0` builds and the same shader tables, with a `main` of its own.
   `main+0x12ded4c`. This is the same compact-address-space limit as
   [Legends: Z-A](../0100F43008C44000/README.md#memory).
   A build-gated cut at `main+0x12df074` first reduced the virtual reservation
-  to 4 GB. **Current: the host's StandardAllocator cap, no `patches.py`**
+  to 4 GB. **Current: the host supplies the StandardAllocator cap**
   ([StandardAllocators over 12 to 62 GB](../../../docs/reference/memory.md#standardallocators-over-12-to-62-gb-of-address-space)):
   the gate gives the 12 GB request 4.06 GB at alias +0.06 GB. Checked
   2026-10-30 on 1.0.0 without the cut, headless from a fresh save with the
@@ -64,10 +105,10 @@ game's own Oodle decoder extract them. Chain `157e1b96c8da`, profile inputs
 bindings. The complete build supplies the stamped `c1_full.tsv` and
 `cb_extent.tsv`; no shader override is needed.
 
-The 4.0.0 split aborts on 195 malformed active Trinity packs in the damaged
-input described [below](#files-and-builds). Full 4.0.0 shader coverage and an
-update IPA have not been produced. Its partial startup used the base shader
-libraries and reported missing update shader keys.
+The verified 4.0.0 copy splits and compiles all 35,937 Mac shaders on chain
+`6cd714702b19` with input digest `d0816955e720`. An earlier split of the
+damaged copy described [below](#files-and-builds) stopped on 195 malformed
+Trinity packs.
 
 ### Pipeline preparation depth
 
@@ -184,7 +225,10 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
   The host supplies the imports from Nintendo's movie module `subsdk0`.
 - The complete, CRC-checked 1.0.0 IPA remains preserved at
   `<NSP folder>/PokemonScarlet-1.0.0.ipa`.
-- **Blocked: supplied update 4.0.0 (v786432) has erased payload bytes.**
+- **Verified replacement for 4.0.0 (v786432).** The S790 copy checked on
+  2026-12-07 matches the original expected SHA-256 (`7e5b9bbf…`) of the whole
+  program NCA and extracts all 30 merged RomFS files with hash checks enabled.
+- **Earlier 4.0.0 copy had erased payload bytes.**
   Independent checks trace 2,633 invalid 16 KB data blocks to three all-zero
   ciphertext ranges in the original NSP: 2,629 blocks in `arc/data.trpfs`
   and four in `audio/wwise/bin/Switch/DEMO.bnk`. The ranges below use absolute
@@ -222,9 +266,7 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
   outside this release. That partial startup reached the language screen
   through frame 3,475 using base shaders; it was not gameplay validation.
   The investigation is preserved under the work folder's `update4/` and
-  `release-1.0.0/before-scope-trim/`. No 4.0.0 build or cuts are registered in
-  this profile. An intact update source is required for its full shader build
-  and gameplay validation.
+  `release-1.0.0/before-scope-trim/`.
 - The supplied DLC is a licence-only NSP, with no data to extract.
 
 ## Threads
@@ -270,3 +312,4 @@ existing [per-depth-mode entry-point mechanism](../../../docs/reference/shaders.
 - [Transform feedback captures, a pass and a dispatch each](../../../docs/reference/rendering.md#transform-feedback-captures-a-pass-and-a-dispatch-each).
 - [Trinity's rendezvous loses its release on Apple cores](../../../docs/reference/threads.md#trinitys-rendezvous-loses-its-release-on-apple-cores).
 - [Metal's build folders left by pipeline archive flushes](../../../docs/reference/shaders.md#metals-build-folders-left-by-pipeline-archive-flushes).
+- [Local wireless (`nn::ldn`) over `DM_NETWORK=lan`](../../../docs/reference/services.md#local-wireless-nnldn-over-dm_networklan): Scarlet and Violet are reported to list the same `LocalCommunicationId` first in their control data (issue #3807). The host resolved `AutoLocalCommunicationId` to each game's own title ID, so neither saw the other's room, and Wi-Fi discovery paired only copies of one title, so an iPhone, which cannot broadcast, found the other game only through `DM_LAN_PEERS`. Both now use the control data's IDs (resolved on the host; the shared ID and a two-device retest are open).

@@ -225,8 +225,9 @@ class Image:
             raise MatchError(f'callee at {start:#x} does not match')
         return start
 
-    def match(self, rule):
+    def match(self, rule, *, fps_60=False):
         validate(rule)
+        fps_60 = fps_60 or bool(rule.get('fps_60'))
         if 'calls' in rule:
             callers = self.callers(rule['calls'])
             if len(callers) != 1:
@@ -235,7 +236,7 @@ class Image:
             fn = Function(self, start, calls)
             raw_cuts = rule['find'](fn)
             try:
-                _validate_cuts(raw_cuts, fn.end - fn.start)
+                _validate_cuts(raw_cuts, fn.end - fn.start, position_independent=fps_60)
             except ValueError as e:
                 raise MatchError(str(e)) from e
         else:
@@ -243,10 +244,14 @@ class Image:
             if 'check' in rule:
                 rule['check'](self, start)
             raw_cuts = rule['cuts']
+        targets = Function(self, start, []).branch_targets() if fps_60 and any(len(bytes.fromhex(old)) > 4 for _, old, _, _ in raw_cuts) else set()
         cuts = []
         for delta, old, new, reason in raw_cuts:
             off = start + delta
-            if self.image[off:off + len(bytes.fromhex(old))] != bytes.fromhex(old): raise MatchError(f'original bytes differ at {off:#x}')
+            ob = bytes.fromhex(old)
+            if targets & set(range(off + 4, off + len(ob), 4)):
+                raise MatchError(f'branch targets interior of fps_60 cut at {off:#x}')
+            if self.image[off:off + len(ob)] != ob: raise MatchError(f'original bytes differ at {off:#x}')
             cuts.append((off, old, new, reason + ' [function match]'))
         return cuts
 
@@ -254,10 +259,11 @@ class Image:
         """The cuts of a rule of one or several functions: every function must match exactly once, at distinct places, or there are none.
         A miss names every function that did not match (the ones a port to the build must review)"""
         validate(rule)
-        if 'functions' not in rule: return self.match(rule)
+        fps_60 = bool(rule.get('fps_60'))
+        if 'functions' not in rule: return self.match(rule, fps_60=fps_60)
         cuts, starts, misses, n = [], set(), [], len(rule['functions'])
         for i, fn in enumerate(rule['functions'], 1):
-            try: got = self.match(dict(fn, name=rule['name']))
+            try: got = self.match(dict(fn, name=rule['name']), fps_60=fps_60)
             except MatchError as e:
                 misses.append(f'function {i} of {n} ({fn["size"]} bytes): {e}'); continue
             start = got[0][0] - fn['cuts'][0][0]
@@ -501,7 +507,7 @@ class Function:
         return out
 
 
-def _validate_cuts(cuts, size):
+def _validate_cuts(cuts, size, *, position_independent=False):
     """Validate function-relative cuts against size and PC-relative replacement rules."""
     if not isinstance(cuts, (list, tuple)) or not cuts:
         raise ValueError('function patch has no cuts')
@@ -518,30 +524,41 @@ def _validate_cuts(cuts, size):
         span = set(range(delta, delta + len(ob)))
         if used & span: raise ValueError('overlapping cuts')
         used |= span
-        for i, (w,) in enumerate(struct.iter_unpack('<I', nb)):
-            # The fingerprint keeps a function's internal branches exact, so a branch that stays inside it means the same on every build that matches. Anything else depends on an address
-            branch = _relative(w)
-            if _pc_relative(w) and not (branch and 0 <= delta + i * 4 + branch[1] < size):
-                raise ValueError('replacement must not contain PC-relative instructions, except branches inside the matched function')
+        if position_independent:
+            for side, raw in (('original', ob), ('replacement', nb)):
+                for (w,) in struct.iter_unpack('<I', raw):
+                    if _pc_relative(w):
+                        raise ValueError(f'fps_60 {side} must not contain PC-relative instructions')
+        else:
+            for i, (w,) in enumerate(struct.iter_unpack('<I', nb)):
+                # The fingerprint keeps a function's internal branches exact, so a branch that stays inside it means the same on every build that matches. Anything else depends on an address
+                branch = _relative(w)
+                if _pc_relative(w) and not (branch and 0 <= delta + i * 4 + branch[1] < size):
+                    raise ValueError('replacement must not contain PC-relative instructions, except branches inside the matched function')
 
 
-def validate(rule):
+def validate(rule, *, position_independent=False):
     """Reject malformed rules and replacements whose meaning depends on an address."""
     if 'alias_only' in rule and not isinstance(rule['alias_only'], bool):
         raise ValueError('alias_only must be a bool')
+    if 'fps_60' in rule and not isinstance(rule['fps_60'], bool):
+        raise ValueError('fps_60 must be a bool')
+    if rule.get('alias_only') and rule.get('fps_60'):
+        raise ValueError('alias_only and fps_60 cannot both be set')
+    position_independent = position_independent or bool(rule.get('fps_60'))
     if 'functions' in rule:
-        if not {'name', 'functions'} <= set(rule) <= {'name', 'functions', 'alias_only'}:
-            raise ValueError('a patch of several functions needs only name, functions and optional alias_only')
+        if not {'name', 'functions'} <= set(rule) <= {'name', 'functions', 'alias_only', 'fps_60'}:
+            raise ValueError('a patch of several functions needs only name, functions and optional alias_only or fps_60')
         if not isinstance(rule['functions'], (list, tuple)) or len(rule['functions']) < 2: raise ValueError('a patch of several functions needs at least two')
         for fn in rule['functions']:
-            if {'name', 'functions', 'alias_only', 'calls', 'find'} & set(fn):
+            if {'name', 'functions', 'alias_only', 'fps_60', 'calls', 'find'} & set(fn):
                 raise ValueError('a function of a patch has size, fingerprints, cuts and optional called_by and check')
-            validate(dict(fn, name=rule['name']))
+            validate(dict(fn, name=rule['name']), position_independent=position_independent)
         return
     if 'calls' in rule or 'find' in rule:
         required = {'name', 'calls', 'find'}
-        if not required <= set(rule) <= required | {'alias_only'}:
-            raise ValueError('an anchored function patch needs name, calls and find (and optional alias_only)')
+        if not required <= set(rule) <= required | {'alias_only', 'fps_60'}:
+            raise ValueError('an anchored function patch needs name, calls and find (and optional alias_only or fps_60)')
         if not isinstance(rule['name'], str) or not rule['name']:
             raise ValueError('invalid function size/name')
         if not isinstance(rule['calls'], str) or not rule['calls']:
@@ -550,19 +567,19 @@ def validate(rule):
             raise ValueError('an anchored function patch find must be callable')
         return
     required = {'name', 'size', 'fingerprints', 'cuts'}
-    if not required <= set(rule) <= required | {'called_by', 'alias_only', 'check'}:
+    if not required <= set(rule) <= required | {'called_by', 'alias_only', 'fps_60', 'check'}:
         raise ValueError('function patch needs name, size, fingerprints and cuts')
     validate_function(rule)
     if 'called_by' in rule:
         validate_called_by(rule['called_by'], rule['name'])
     if 'check' in rule and not callable(rule['check']):
         raise ValueError('a function patch check must be callable')
-    _validate_cuts(rule['cuts'], rule['size'])
+    _validate_cuts(rule['cuts'], rule['size'], position_independent=position_independent)
 
 
-def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias_only=None):
+def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias_only=None, fps_60=None):
     """Return verified cuts without mutating the image; refuse missing/ambiguous rules. outcomes, a list, gets (patch name, cut offsets or None, why) for each patch.
-    red=False logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need). alias_only, a set, receives the offsets of matched rules with alias_only=True."""
+    red=False logs a patch that does not apply as a plain line (SDK-wide patches, which a module may not need). alias_only and fps_60, sets, receive the offsets of matched rules with alias_only=True or fps_60=True."""
     if not rules: return []
     groups = {}
     # Rules with the same name are one patch's reviewed implementations (code another build changed, with its own size or cut offsets): exactly one of them must match
@@ -586,6 +603,7 @@ def resolve(image, text_end, rules, report=print, outcomes=None, red=True, alias
         (i, matched_rule, got), = found
         cuts.extend(got)
         if alias_only is not None and matched_rule.get('alias_only'): alias_only.update(c[0] for c in got)
+        if fps_60 is not None and matched_rule.get('fps_60'): fps_60.update(c[0] for c in got)
         report(f'function patch {name!r}: matched at {", ".join(f"{c[0]:#x}" for c in got)}' + (f' (implementation {i} of {len(alternatives)})' if len(alternatives) > 1 else ''))
         if outcomes is not None: outcomes.append((name, [c[0] for c in got], f'implementation {i} of {len(alternatives)}'))
     occupied = set()

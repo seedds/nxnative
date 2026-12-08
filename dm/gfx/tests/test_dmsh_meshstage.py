@@ -164,8 +164,8 @@ def sph(pos=0xf0, generics=b''):
     return bytes(s)
 
 
-def control(stage, threads=32, payload=256, task=0, max_v=0, max_p=0, prim_at=0, verts=0):
-    c = bytearray(0x80); c[0x56] = stage; struct.pack_into('<2H', c, 0x58, threads, payload); c[0x5e] = task; c[0x5f] = verts; struct.pack_into('<2H', c, 0x60, max_v, max_p)
+def control(stage, threads=32, payload=256, task=0, max_v=0, max_p=0, prim_at=0, verts=0, shared=0):
+    c = bytearray(0x80); c[0x56] = stage; struct.pack_into('<3H', c, 0x58, threads, payload, shared); c[0x5e] = task; c[0x5f] = verts; struct.pack_into('<2H', c, 0x60, max_v, max_p)
     if prim_at: struct.pack_into('<I', c, 0x64, prim_at); c[0x68] = 0x80
     return bytes(c)
 
@@ -195,7 +195,7 @@ class Facts(unittest.TestCase):
         self.assertEqual(ms.memory(t), ([0, 0x10, 0x10, 0x10 + 27904], 0x10 + 27904))
         m = ms.info(control(7, threads=26, payload=27904, task=1, max_v=64, max_p=126), sph(0xf0, b'\x30'))
         lay, size = ms.memory(m)
-        self.assertEqual(lay[2], 0x10); self.assertEqual(lay[4:], [lay[3] - lay[2], 6, 64 * 24])   # stage[4..6] vertex records stay intact; the input is not in stage memory
+        self.assertEqual(lay, [0, 0x10, 0x10, 0x10 + 1536])   # the input is not in stage memory
         self.assertLessEqual(size, ms.METAL_MAX_SHARED)
         self.assertEqual(ms.payload_words(m), 6976)
 
@@ -235,28 +235,19 @@ class Facts(unittest.TestCase):
 
     def test_without_per_primitive_components_unchanged(self):   # the same shader without a per-primitive SPH keeps the layout it had
         i = ms.info(control(7, payload=128, max_v=128, max_p=126), sph(0xf0))
-        lay, size = ms.memory(i); self.assertEqual((lay[:4], size), ([0, 0x10, 0x90, 0x890], 0x890 + 4 + 3 * 128))   # index bytes for whole primitive blocks (d365496d); [4..6]: the vertex records (test_mesh_vertex_records)
+        lay, size = ms.memory(i); self.assertEqual((lay, size), ([0, 0x10, 0x90, 0x890], 0x890 + 4 + 3 * 128))   # index bytes for whole primitive blocks (d365496d)
 
     def test_system_values_of_an_sph(self):
         self.assertEqual(ms.sph_system(sph(0xf1)), [8]); self.assertEqual(ms.sph_system(sph(0xf0)), [])
 
-    def test_mesh_vertex_records(self):   # PRAGMATA 6adf14e9a4100082's shape: 128 vertices of 6 components. Its non-skew attribute stores (mode 0xb8) name vertex records from
-        # the end of its own SoA area, 24 bytes a vertex: [4..6] tell the translator where (AosToSoa)
-        lay, _ = ms.memory(ms.info(control(7, payload=128, max_v=128, max_p=64), sph(0xf0, b'\x30')))
-        self.assertEqual(lay[4:], [lay[3] - lay[2], 6, 128 * 24])
-        lay, _ = ms.memory(ms.info(control(7, payload=128, max_v=128, max_p=128), sph(0xf0)))   # 4fcffc73d65dc1ed's shape: 4 components
-        self.assertEqual(lay[4:], [lay[3] - lay[2], 4, 128 * 16])
-        self.assertEqual(len(ms.memory(ms.info(control(6), bytes(0x80)))[0]), 4)   # a task's mode 0xb8 is its payload: no records
-
-    def test_vertex_record_to_soa_word(self):   # InstEmitAmpereMem.cs AosToSoa's arithmetic: v = w * ceil(2^18 / n) >> 18 is w / n for every record word a Metal mesh can have
-        for n in range(1, 33):
-            m = ((1 << 18) + n - 1) // n
-            for v in range(256):
-                for c in range(n):
-                    w = v * n + c; vv = (w * m) >> 18
-                    self.assertEqual((vv, w - vv * n), (v, c))
-        n = 6; m = ((1 << 18) + n - 1) // n; rel = 37 * 24 + 5 * 4; w = rel >> 2; v = (w * m) >> 18   # vertex 37, component 5: block 1, lane 5
-        self.assertEqual((v >> 5) * n * 0x80 + (v & 31) * 4 + (w - v * n) * 0x80, 0x300 + 5 * 4 + 5 * 0x80)
+    def test_mesh_shared_memory_reserves_space_before_primitives(self):   # control +0x5c: non-skew (0xb8) ISBE shared area after SoA outputs (Kunitsu-Gami 3fe91d60f146f73e / 53c9b74aa94e1ca8)
+        i = ms.info(control(7, payload=128, shared=7168, max_v=128, max_p=128, prim_at=0x80), sph(0xf0, b'\x0f\x07\x03') + sph(0x01))
+        self.assertEqual(i['shared'], 7168)
+        lay, size = ms.memory(i)
+        # 4 vertex blocks * 13 comps * 128 B = 6656, plus 4 prim blocks * 1 comp * 128 B = 512 -> soa = 7168; + 7168 shared = 14336 before prim
+        self.assertEqual(lay, [0, 0x10, 0x90, 0x90 + 7168 + 7168])
+        self.assertEqual(size, lay[3] + 4 + 3 * 128)
+        self.assertEqual(len(ms.memory(ms.info(control(6), bytes(0x80)))[0]), 4)   # a task's mode 0xb8 is its payload: no mesh shared area
 
     def test_largest_of_the_game_fits_metal(self):   # c34e01565dac1124: 256 vertices, 192 primitives
         i = ms.info(control(7, max_v=256, max_p=192), sph(0xf0, b'\x00\x0f'))

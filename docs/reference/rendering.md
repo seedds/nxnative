@@ -522,6 +522,14 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Check:** `t_bc_alias` checks all six faces at two mip levels under Metal validation. In WRC, the specular probe's BC6H blocks survived the alias replay and reflections returned. The diffuse probe also needed its [source mips shared across sampling targets](#cubemap-mip-writes-through-a-2d-array).
 - **Found on:** [WRC Generations](../../dm/games/0100041018810000/README.md).
 
+### Compressed 2D array writes through an uncompressed 2D array alias
+
+- **Symptom:** terrain roads show a blocky triplanar plaid pattern because BC1/BC3/BC4 2D array clipmap textures stay all zeros after GPU compute compression writes into matching RGBA32UI/RG32UI 2D array aliases. Once those multi-slice aliases are enabled, loading frames can allocate thousands of per-frame arena blocks (11.9 GB across 2,498 blocks), causing multi-second residency commits and queue stalls.
+- **Cause:** `bcp_match` in `dm/gfx/nvn/nvn_mtl.m` allowed `NVN_TEXTURE_TARGET_CUBEMAP` to pair with `NVN_TEXTURE_TARGET_2D_ARRAY`, but rejected `NVN_TEXTURE_TARGET_2D_ARRAY` paired with `NVN_TEXTURE_TARGET_2D_ARRAY`, even though the rest of the `bcp_*` layout checks and slice loops already handled multi-layer 2D arrays. In addition, `gsb_store` allocated a new `img * n` (4–8 MB for an 8-slice clipmap) slice from the shared per-frame arena (`arena_alloc`) on every writeback instead of reusing a private GPU staging buffer as `bcp_blocks` does.
+- **Fix:** `bcp_match` accepts `NVN_TEXTURE_TARGET_2D_ARRAY` alongside `NVN_TEXTURE_TARGET_CUBEMAP` as the compressed side of a `2D_ARRAY` alias pair (subject to the same layer, mip, stride, and GOB-order checks). `gsb_store` reuses a single `MTLResourceStorageModePrivate` staging buffer grown on demand with `defer_obj_release` and `res_add` (matching `bcp_blocks`; `blit()` and `dispatch_enc()` serialize all uses).
+- **Check:** `make -C dm/gfx/tests GAME=04000470212CE000 check_t_bc_alias` (`check_array` verifies 4 layers × 2 mips of a BC3 2D array written through an RGBA32UI 2D array alias under Metal API validation, both `DM_NVN_ENC_THREAD=1` and `0`) and `check_t_cpu_storage`. On Kunitsu-Gami (M6), per-frame arena blocks dropped from 2,498 (11,931 MB) to 5 (16 MB), slow residency commits dropped to 0, and the terrain plaid disappeared.
+- **Found on:** [Kunitsu-Gami: Path of the Goddess](../../dm/games/04000470212CE000/README.md): four terrain clipmap BC1/BC3/BC4 2D arrays (1024×1024×8 and 1056×1056×4).
+
 ### Cubemap mip writes through a 2D array
 
 - **Symptom:** the title cars have reflections, but shadowed body panels, tires, and spectators stay almost black. The 32×32 diffuse cubemap has the same black BC6H block on all six faces.

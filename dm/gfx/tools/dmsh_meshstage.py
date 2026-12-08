@@ -15,10 +15,11 @@ threadgroups (nvn_geometry.inc mtk_encode). The task and object functions read t
   outputs       a task's payload (0xb8): its word 1 is the number of mesh workgroups to launch, its records start at +0x10
                 or a mesh shader's attributes (0xf8): all blocks of 32 vertices (the components the SPH's OMAP enables, 0x80 bytes each, a word per vertex), followed by all blocks of 32
                 primitives (the per-primitive SPH's system values (OMAP 0x34 and 0x35 bits 0..3: primitive id, layer, viewport, ...) before its generic attributes, 0x80 bytes
-                each, a word per primitive). The primitive id is handed to Metal as the primitive's [[primitive_id]] (PRIMITIVE_BUILTINS), which the fragment stage reads as NVN's
-                gl_PrimitiveID. PRAGMATA's mesh shaders (5aab38bb5ba67ef7) write a primitive id (0x35 bit 0): without its room it lay over the primitive count byte, and every
-                workgroup drew nothing
-  primitives    a mesh shader's primitive bytes: the count at +3 (0x88), index bytes from +4 (0x80, control +0x5f per primitive: 1 point, 2 line, 3 triangle)
+                each, a word per primitive), followed by the mesh shader's non-skew (0xb8) ISBE shared/scratch memory of control +0x5c bytes (when non-zero: RE Engine mesh shaders
+                keep an AoS vertex copy and groupshared scratch there while writing hardware outputs via 0xf8). The primitive id is handed to Metal as the primitive's [[primitive_id]]
+                (PRIMITIVE_BUILTINS), which the fragment stage reads as NVN's gl_PrimitiveID. PRAGMATA's mesh shaders (5aab38bb5ba67ef7) write a primitive id (0x35 bit 0): without its
+                room it lay over the primitive count byte, and every workgroup drew nothing
+  primitives    a mesh shader's primitive bytes: the count at +3 (0x88, big-endian 32-bit word 0), index bytes from +4 (0x80 byte or 0x88 big-endian 32-bit word, control +0x5f per primitive: 1 point, 2 line, 3 triangle)
 
 A payload past Metal's (abi.MESH_PAYLOAD_MAX, 16 KB) goes through a device buffer the host binds at abi.MESH_SPILL_SLOT in both stages (payload_spill): word 0 its slice count,
 then a slice of the payload's words (rounded to 4) for each of the draw's task workgroups. The task stores its payload in its threadgroup's slice behind a device-scope fence and
@@ -71,16 +72,16 @@ def sph_system(sph):
 
 def info(ctl, area):
     """A task or mesh shader's facts from its control section and its whole code area (the SPH, the instructions, a mesh shader's second SPH): +0x58 its workgroup's threads, +0x5a its
-    payload's bytes, +0x5e whether a mesh shader has a task, +0x5f a primitive's vertices, +0x60 / +0x62 a mesh shader's most vertices and primitives, +0x64 the offset of its per-primitive
-    SPH where +0x68 bit 7 is set."""
+    payload's bytes, +0x5c a mesh shader's non-skew (0xb8) ISBE shared memory bytes, +0x5e whether a mesh shader has a task, +0x5f a primitive's vertices, +0x60 / +0x62 a mesh shader's
+    most vertices and primitives, +0x64 the offset of its per-primitive SPH where +0x68 bit 7 is set."""
     kind = is_stage(ctl)
-    threads, payload = struct.unpack_from('<2H', ctl, 0x58)
+    threads, payload, shared = struct.unpack_from('<3H', ctl, 0x58)
     out = {'kind': kind, 'threads': threads, 'payload': payload}
     if kind == 'ms':
         max_v, max_p = struct.unpack_from('<2H', ctl, 0x60)
         at = struct.unpack_from('<I', ctl, 0x64)[0] if ctl[0x68] & 0x80 else 0
         prim = sph_outputs(area[at:at + 0x80]) if at else []
-        out.update(task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]), primitive=[c for c in prim if isinstance(c[0], int)],
+        out.update(shared=shared, task=bool(ctl[0x5e]), verts=ctl[0x5f] or 3, max_v=max_v, max_p=max_p, vertex=sph_outputs(area[:0x80]), primitive=[c for c in prim if isinstance(c[0], int)],
                    primitive_system=len(sph_system(area[at:at + 0x80])) if at else 0, primitive_builtins=sph_system(area[at:at + 0x80]) if at else [])
     return out
 
@@ -93,17 +94,16 @@ def memory(i):
     out = INPUT if (i['task'] and payload_spill(i)) else INPUT + (i['payload'] + 15 & ~15)
     # The guest's attribute stores: all vertex blocks of 32 vertices first, then all primitive blocks of 32 primitives, each block its own SPH's components (Ocarina of Time's
     # ee4ef51a4fddc28e, 128 vertices of 6 components and 64 primitives of 4, writes vertex v at (v / 32) * 768 + (v % 32) * 4 and primitive p at 3072 + (p / 32) * 512 + (p % 32) * 4)
-    # A primitive block holds the per-primitive SPH's system values first, then its generic attributes (per_primitive)
+    # A primitive block holds the per-primitive SPH's system values first, then its generic attributes (per_primitive).
+    # Control +0x5c is the mesh shader's non-skew (0xb8) ISBE shared/scratch memory that follows the SoA area; reserving it before prim keeps 0xb8 stores and reads separate from
+    # both the 0xf8 SoA outputs (avoiding clobbering vertex.x when an AoS struct has alignment padding: Kunitsu-Gami 3fe91d60f146f73e) and the primitive count/index bytes (PRAGMATA
+    # 6adf14e9a4100082; Kunitsu-Gami 53c9b74aa94e1ca8 / 278567d9138f02e8 read and write groupshared data there via ISBERD/ISBEWR 0xb8)
     v_blocks, p_blocks = blocks_of(i['max_v']), blocks_of(i['max_p'])
-    # (r9 review) with no per-primitive component this is smaller than r6's blocks_of(max(max_v, max_p)) when max_p > max_v; PRAGMATA's three record meshes (6adf14e9 4fcffc73 c0e44513:
-    # 128/64, 128/128, 128/128) have max_p <= max_v, so their records' base (AosToSoa, words 4..6) is unchanged
-    prim = out + max(v_blocks * len(i['vertex']) + p_blocks * per_primitive(i), 1) * BLOCK * 4
+    soa = max(v_blocks * len(i['vertex']) + p_blocks * per_primitive(i), 1) * BLOCK * 4
+    prim = out + soa + (i.get('shared', 0) + 3 & ~3)
     # The guest writes the index bytes of primitive min(count - 1, lane + 32k) in each of its primitive blocks, and a meshlet count of 0 wraps count - 1, so every lane of every primitive
     # block writes: the bytes are reserved for whole blocks of 32 primitives, a primitive's vertices each (a mesh with max_p 126 wrote past 4 + 3 * 126, into the next workgroup's memory)
-    # [4..6]: the vertex records the non-skew attribute addresses (ISBEWR / ISBERD .O.ATTR.32, mode 0xb8) name, right after the SoA area: InstEmitAmpereMem.cs AosToSoa
-    # sends each to its SoA word (before, PRAGMATA 6adf14e9 / 4fcffc73 / c0e44513 wrote them over the primitive count and index bytes)
-    n = max(len(i['vertex']), 1)
-    return [WORKGROUP, INPUT, out, prim, prim - out, n, i['max_v'] * 4 * n], prim + (4 + i.get('verts', 3) * p_blocks * BLOCK + 3 & ~3)
+    return [WORKGROUP, INPUT, out, prim], prim + (4 + i.get('verts', 3) * p_blocks * BLOCK + 3 & ~3)
 
 
 # The per-primitive system values a Metal mesh hands on, by their OMAP bit (attribute 0x40 + 4 * bit, NAK_ATTR_*): the primitive id (0x60). The fragment stage's [[primitive_id]] then

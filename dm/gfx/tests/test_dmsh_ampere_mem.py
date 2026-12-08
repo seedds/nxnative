@@ -459,11 +459,11 @@ class StageMemory(Translated):
         self.assertRegex(self.msl(self.INPUT, self.KEEP_R19), r'as_type<float>\(_\d+\[12\]\)')
 
     def test_spilled_stage_input_uses_its_own_shared_memory_for_all_widths(self):
-        # With stage_input_words > 0, ISBERD modes 0x38 (B32), 0x34 (U16) and 0x30 (U8) read from dm_stage_in at byte offset [Ra + imm], separate from stage_memory (even alongside stage[4..6] vertex records).
+        # With stage_input_words > 0, ISBERD modes 0x38 (B32), 0x34 (U16) and 0x30 (U8) read from dm_stage_in at byte offset [Ra + imm], separate from stage_memory.
         for mode, offset, bits in ((0x38, 0x20, 32), (0x34, 0x22, 16), (0x30, 0x23, 8)):
             read = (self.INPUT[0] & ~0xff00 | mode << 8, self.INPUT[1] & ~(0xffffff << 40) | offset << 40)
             src = self.translate(inst(*read) + inst(*self.KEEP_R19) + inst(*EXIT),
-                                 stage_memory=[0, 0x10, 0x10, 0x400, 0x3f0, 6, 128 * 24], stage_input_words=6976, shared=0x800)
+                                 stage_memory=[0, 0x10, 0x10, 0x400], stage_input_words=6976, shared=0x800)
             self.assertIn('threadgroup spvUnsafeArray<uint, 512>', src)
             self.assertIn('threadgroup spvUnsafeArray<uint, 6976>', src)
             self.assertIn('[8]', src)   # 0x20 >> 2 = 8 (no stage[1] offset added)
@@ -485,11 +485,11 @@ class StageMemory(Translated):
             write = (self.PAYLOAD[0] & ~0xff00 | mode << 8, self.PAYLOAD[1])
             self.assertRegex(self.msl(write), rf'void dmsh_shared_store{bits}_\d+\(')
 
-    def test_subword_vertex_records_keep_the_offset_within_the_word(self):
-        # A U16 output read at byte 0x202 must read the high half of its remapped SoA word, not its low half.
+    def test_subword_non_skew_output_read_keeps_offset(self):
+        # A U16 non-skew (0xb4) read at byte 0x202 reads the high half of word (0x120 + 0x202) >> 2 = 200 directly in stage memory.
         read = (self.READBACK[0] & ~0xff00 | 0xb400, self.READBACK[1] & ~(0xffffff << 40) | 0x202 << 40)
-        src = self.translate(inst(*read) + inst(*self.KEEP_R8) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 6, 128 * 24], shared=0x800)
-        self.assertIn('[72]', src)
+        src = self.translate(inst(*read) + inst(*self.KEEP_R8) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400], shared=0x800)
+        self.assertIn('[200]', src)
         self.assertIn('>> uint(16)', src)
         self.assertIn('& 65535;', src)
 
@@ -505,23 +505,25 @@ class StageMemory(Translated):
     def test_the_zero_count_is_left_out(self):   # threads are not in step on Metal: it could land after the real count, and the stage memory starts at zero
         without = self.msl(self.COUNT)
         with_zero = self.msl(self.COUNT_ZERO, self.COUNT)
-        self.assertEqual(without.count('atomic_compare_exchange'), with_zero.count('atomic_compare_exchange'))
+        self.assertEqual(without, with_zero)
+        self.assertIn('[256] =', without)   # 0x400 >> 2 = 256, big-endian 32-bit word 0 (count in byte 3)
+        self.assertIn('<< 24', without)
+
+    def test_packed_prim_word_store_byte_swaps_into_prim_word(self):   # mode 0x88 at [R5 + 7] (Kunitsu-Gami 53c9b74aa94e1ca8): four packed index bytes into (stage[3] + R5 + 7) >> 2
+        packed = (self.COUNT[0], (self.COUNT[1] & ~((0xffffff << 40) | (0xff << 24))) | (7 << 40) | (5 << 24))
+        src = self.msl(packed)
+        self.assertNotIn('atomic_compare_exchange', src)
+        self.assertIn('+ 1031', src)   # 0x400 + 7
+        self.assertIn('<< 24', src)
+        self.assertIn('>> uint(24)', src)
 
     def test_a_byte_goes_through_its_word_atomically(self):   # neighbouring threads write neighbouring bytes; the shader build makes the helper's loop one byte store (test_dmsh_shared_store.py)
         self.assertIn('atomic_compare_exchange', self.msl(self.INDEX))
 
-    def test_vertex_records_go_to_their_soa_word(self):   # a mesh shader's mode 0xb8 (PRAGMATA 6adf14e9a4100082): records of 6 words from 0x200, 128 vertices
-        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 6, 128 * 24], shared=0x800)
-        self.assertRegex(mesh, r'< 3072u')       # inside the 128 * 24 bytes of records only
-        self.assertRegex(mesh, r'\* 43691u?\b')   # v = w * ceil(2^18 / 6) >> 18
-        self.assertRegex(mesh, r'\* 768u?\b')     # a block of 32 vertices: 6 components of 0x80 bytes
-        self.assertNotRegex(self.msl(self.PAYLOAD), r'43691')   # a task's mode 0xb8 is its payload, as before
-
-    def test_vertex_records_of_many_components_divide_exactly(self):   # 51 components, 160 vertices: the reciprocal gives vertex 109 for word 5609 (110 * 51 = 5610 > 5609 >= 109 * 51 + 50)
-        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x400, 0x200, 51, 160 * 4 * 51], shared=0x8000)
-        self.assertRegex(mesh, r'< 32640u')                    # inside the records only
-        self.assertNotRegex(mesh, r'\* %du?\b' % (((1 << 18) + 50) // 51))   # no reciprocal
-        self.assertRegex(mesh, r'/ 51\b')                      # an integer division
+    def test_non_skew_output_stores_stay_in_their_own_area(self):   # mode 0xb8 in a mesh shader writes directly at stage[2] + addr (separate from 0xf8 SoA outputs; control +0x5c reserves space before prim)
+        mesh = self.translate(inst(*self.PAYLOAD) + inst(*EXIT), stage_memory=[0, 0x10, 0x120, 0x800], shared=0xa00)
+        self.assertIn('+ 304', mesh)   # 0x120 + 0x10 directly, with no AoS-to-SoA remap into 0xf8 vertex blocks
+        self.assertNotRegex(mesh, r'43691')
 
     def test_outside_a_task_or_mesh_shader_it_is_refused(self):
         with self.assertRaises(AssertionError) as e: self.translate(inst(*self.PAYLOAD) + inst(*EXIT))

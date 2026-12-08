@@ -181,10 +181,10 @@ namespace Ryujinx.Graphics.Shader.Instructions
             {
                 // A task or mesh shader's stage input (QueryAmpereStageMemory). Mode 0x78: its workgroup's number; 0x38: a word of the payload its task wrote, [Ra + offset].
                 // The mode's bits as nvdisasm names them: 0x80 .O (the output area), 0x40 .SKEW, 0x30 .ATTR, 0x08 .32. So 0xf8 (ISBERD.O.ATTR.SKEW.32) and 0xb8 (.O.ATTR.32)
-                // read back a word the shader's own ISBEWR of the same mode wrote: a mesh shader's attributes (0xb8 through its vertex records, AosToSoa), a task's payload
-                // (AStageOut). PRAGMATA's mesh shaders 5aab38bb5ba67ef7 and 28ef097c07ceb429 (the title's lunar terrain) read the x, y and w of each triangle's three positions
-                // back this way and swap two of its indices by the sign of their determinant (a mirrored instance's winding). Ocarina of Time's task shader 5d3a096025e375a1
-                // reads its payload back with 0xb8 in a later thread. From uncraftablexd's PRAGMATA bring-up (PR #1407)
+                // read back a word the shader's own ISBEWR of the same mode wrote: 0xf8 reads the SoA attribute blocks, 0xb8 reads the mesh shader's non-skew ISBE shared area
+                // (control +0x5c bytes immediately after the SoA blocks: Kunitsu-Gami 53c9b74aa94e1ca8 / 278567d9138f02e8) or a task's payload (Ocarina of Time 5d3a096025e375a1).
+                // PRAGMATA's mesh shaders 5aab38bb5ba67ef7 and 28ef097c07ceb429 (the title's lunar terrain) read the x, y and w of each triangle's three positions back via 0xf8
+                // and swap two of its indices by the sign of their determinant (a mirrored instance's winding). From uncraftablexd's PRAGMATA bring-up (PR #1407)
                 int mode = x.Bits(72, 80);
                 int area = mode & ~0x0c;
                 int width = mode & 0x0c;
@@ -208,7 +208,6 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
                 int baseOffset = area == 0x30 ? stage[1] : stage[2];
                 Operand addr = mode == 0x78 ? Const(stage[0])
-                    : area == 0xb0 && stage.Length >= 7 ? context.IAdd(Const(stage[2]), AosToSoa(context, context.IAdd(AGpr(x.Ra), Const((int)x.SignedField(40, 64))), stage, size != LsSize2.B32))
                     : context.IAdd(AGpr(x.Ra), Const(baseOffset + (int)x.SignedField(40, 64)));
                 EmitLoad(context, StorageKind.SharedMemory, size, addr, x.Rd, 0);
                 return;
@@ -220,11 +219,13 @@ namespace Ryujinx.Graphics.Shader.Instructions
             }
         }
 
-        // Task and mesh shaders' stage output (0x927), [Ra + offset], Rb, mode 72..79: 0xb8 a word of the task's payload; 0xf8 a word of a mesh shader's attributes (each component
-        // 0x80 bytes for 32 vertices or primitives); 0x88 the primitive count byte, 0x80 a primitive index byte. Bytes go through the shared memory's byte store, a compare-and-swap
+        // Task and mesh shaders' stage output (0x927), [Ra + offset], Rb, mode 72..79: 0xb8 a word of the task's payload or a mesh shader's non-skew ISBE shared area
+        // (control +0x5c bytes following the SoA blocks, dmsh_meshstage.memory()); 0xf8 a word of a mesh shader's SoA attributes (each component 0x80 bytes for 32 vertices or
+        // primitives); 0x88 a big-endian 32-bit word of the primitive area at (addr & ~3) (the primitive count at [RZ + 3] in byte 3, or four packed index bytes at
+        // [lane * 12 + {7, 11, 15}] in Kunitsu-Gami 53c9b74aa94e1ca8); 0x80 a single primitive index byte. Bytes go through the shared memory's byte store, a compare-and-swap
         // on the word (SharedStoreSmallIntCas), since neighbouring threads write neighbouring bytes. A mesh workgroup of 32 threads is one warp on the console, all at the same
-        // instruction, so the zero count each thread writes first (Mario Kart World: at its start) cannot pass the count one thread writes later; Metal's threads run in no such step,
-        // and the stage memory starts at zero (dmsh_meshstage.py), so that store is left out
+        // instruction, so the zero count each thread writes first at [RZ + 3] (Mario Kart World: at its start) cannot pass the count one thread writes later; Metal's threads run
+        // in no such step, and the stage memory starts at zero (dmsh_meshstage.py), so that startup store is left out
         public static void AStageOut(EmitterContext context)
         {
             AmpereOp x = new(context.CurrOp);
@@ -238,55 +239,32 @@ namespace Ryujinx.Graphics.Shader.Instructions
                 throw AFail(context, $"stage output store mode {mode:x2} outside a task or mesh shader");
             }
 
-            if (mode == 0x88 && x.Rb == RegisterConsts.RegisterZeroIndex)
+            if (mode == 0x88)
             {
+                int imm = (int)x.SignedField(40, 64);
+
+                if (x.Rb == RegisterConsts.RegisterZeroIndex && x.Ra == RegisterConsts.RegisterZeroIndex && imm == 3)
+                {
+                    return;
+                }
+
+                // ISBEWR.O.PRIM.32 writes a 32-bit big-endian word at (addr & ~3): byte 0 of Rb lands at (addr & ~3) + 3, byte 3 at (addr & ~3).
+                Operand raw = context.IAdd(AGpr(x.Ra), Const(stage[3] + imm));
+                Operand wordOffset = context.ShiftRightU32(raw, Const(2));
+                Operand v = AGpr(x.Rb);
+                Operand b0 = context.BitwiseAnd(context.ShiftRightU32(v, Const(24)), Const(0xff));
+                Operand b1 = context.BitwiseAnd(context.ShiftRightU32(v, Const(8)), Const(0xff00));
+                Operand b2 = context.BitwiseAnd(context.ShiftLeft(v, Const(8)), Const(0xff0000));
+                Operand b3 = context.ShiftLeft(v, Const(24));
+                Operand swapped = context.BitwiseOr(context.BitwiseOr(b0, b1), context.BitwiseOr(b2, b3));
+                context.Store(StorageKind.SharedMemory, context.ResourceManager.SharedMemoryId, wordOffset, swapped);
                 return;
             }
 
             bool attr = area == 0xb0 || area == 0xf0;
             LsSize2 size = attr ? width switch { 0 => LsSize2.U8, 4 => LsSize2.U16, _ => LsSize2.B32 } : LsSize2.U8;
-            Operand addr = area == 0xb0 && stage.Length >= 7
-                ? context.IAdd(Const(stage[2]), AosToSoa(context, context.IAdd(AGpr(x.Ra), Const((int)x.SignedField(40, 64))), stage, size != LsSize2.B32))
-                : context.IAdd(AGpr(x.Ra), Const((attr ? stage[2] : stage[3]) + (int)x.SignedField(40, 64)));
+            Operand addr = context.IAdd(AGpr(x.Ra), Const((attr ? stage[2] : stage[3]) + (int)x.SignedField(40, 64)));
             EmitStore(context, StorageKind.SharedMemory, size, addr, x.Rb, 0);
-        }
-
-        // A mesh shader's attribute word by its non-skew address (ISBEWR / ISBERD .O.ATTR.32, mode 0xb8 in a mesh shader; in a task shader it is the payload). Besides the
-        // SoA blocks (.SKEW, mode 0xf8: per component 0x80 bytes for 32 vertices or primitives), a mesh shader may address its vertices as records: vertex v's n enabled
-        // components at aos + 4n * v + 4c, aos being the end of the SoA area. PRAGMATA's 6adf14e9a4100082, 4fcffc73d65dc1ed and c0e44513c35d209a write every vertex both
-        // ways, with the same values. A record word is the SoA word of vertex v, component c, so it goes there: the two writes coincide. Before, the record addresses ran past
-        // the SoA area over the primitive count and index bytes (stage[3]) and drew garbage triangles (white streaks over PRAGMATA's cockpit window). stage[4] = aos,
-        // stage[5] = n, stage[6] = the records' size (max vertices * 4n), from dmsh_meshstage.memory(); other addresses stay as they are. v = w / n as
-        // w * ceil(2^18 / n) >> 18 where that is exact for every word of the records (AosVertex checks it: it is for n up to 42, not for every n above, e.g. 51
-        // components and 160 vertices give vertex 109 for word 5609), else as an integer division
-        private static Operand AosToSoa(EmitterContext context, Operand off, int[] stage, bool subword = false)
-        {
-            int n = Math.Max(stage[5], 1);
-            Operand rel = context.ISubtract(off, Const(stage[4]));
-            Operand inside = context.ICompareLessUnsigned(rel, Const(stage[6]));
-            Operand w = context.ShiftRightU32(rel, Const(2));
-            Operand v = AosVertex(context, w, n, (uint)Math.Max(stage[6], 0) / 4);
-            Operand c = context.ISubtract(w, context.IMultiply(v, Const(n)));
-            Operand soa = context.IAdd(context.IAdd(context.IMultiply(context.ShiftRightU32(v, Const(5)), Const(n * 0x80)), context.ShiftLeft(context.BitwiseAnd(v, Const(31)), Const(2))), context.ShiftLeft(c, Const(7)));
-            if (subword)
-            {
-                soa = context.IAdd(soa, context.BitwiseAnd(rel, Const(3)));
-            }
-            return context.ConditionalSelect(inside, soa, off);
-        }
-
-        // w / n for every w below words: by the reciprocal when it gives the quotient for all of them (and w * m stays within 32 bits), else by a division
-        internal static Operand AosVertex(EmitterContext context, Operand w, int n, uint words)
-        {
-            uint m = ((1u << 18) + (uint)n - 1) / (uint)n;
-            bool exact = (ulong)words * m < (1ul << 32);
-
-            for (uint k = 0; exact && k < words; k++)
-            {
-                exact = (k * m) >> 18 == k / (uint)n;
-            }
-
-            return exact ? context.ShiftRightU32(context.IMultiply(w, Const((int)m)), Const(18)) : context.Add(Instruction.Divide, Local(), w, Const(n));
         }
 
         public static void ALepc(EmitterContext context)

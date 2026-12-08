@@ -184,7 +184,8 @@ static void check_staging_limit(unsigned channels) {
 // Plays one two-frame block and says whether the device got it (1), silence (0) or something else (-1)
 static int play_block(uint32_t *out) {
     aout *a = ao(out);
-    int16_t input[4] = {123, -456, 789, -1234}, played[4] = {1, 1, 1, 1};
+    int16_t input[4] = {123, -456, 789, -1234};
+    int16_t played[2 * DM_AUDIO_SINK_CHANNELS] = {1, 1, 1, 1};   // room for two frames of any route the callback may fill
     aout_buf b = {.ptr = input, .cap = sizeof input, .size = sizeof input};
     if (!h_au_Append(out, &b)) return -1;
     render_frames(a, 2, played);

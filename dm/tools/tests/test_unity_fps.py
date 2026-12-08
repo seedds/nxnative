@@ -105,11 +105,19 @@ def nvn_setter(at, got=GOT, period=NVN_PERIOD):
             0xb9000101, ADRP(8, at + 44, period), ADDI(8, 8, period & 0xfff), 0x1e211800, 0xbd000100, RET]
 
 
-def nvn_wait(at, period=NVN_PERIOD):
-    return [0xb202e7e8, ADRP(22, at + 4, period), ADDI(22, 22, period & 0xfff), 0xf29999a8,
-            ADRP(21, at + 16, 0xab00), ADDI(21, 21, 0xb00), 0xf2e7fd88, 0x9e670109,
-            ADRP(20, at + 32, 0xac00), ADRP(19, at + 36, 0xad00), ADDI(19, 19, 0xd00), 0x1400000c,
-            0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101, 0xfd45c282, 0x1e623821, 0x1e690800, 0x1e602020, RET]
+def nvn_wait(at, period=NVN_PERIOD, fresh=False, account_wait=False):
+    words = [0xb202e7e8, ADRP(22, at + 4, period), ADDI(22, 22, period & 0xfff), 0xf29999a8,
+             ADRP(21, at + 16, 0xab00), ADDI(21, 21, 0xb00), 0xf2e7fd88, 0x9e670109,
+             ADRP(20, at + 32, 0xac00), ADRP(19, at + 36, 0xad00), ADDI(19, 19, 0xd00), 0x1400000c,
+             0xbd4002c0, 0x1e22c000, 0xc8dffea8, 0x9e670101, 0xfd45c282, 0x1e623821, 0x1e690800, 0x1e602020]
+    if not fresh:
+        return words + [RET]
+    wait_call = at + 88
+    extra = [0x1e693900] if account_wait else []
+    return words + [0x54000185, 0xaa1303e0, bl(wait_call, at + 156),
+                    0xc8dffea8, 0xfd45c281, 0x9e670100, 0x1e602020, 0x54fffe24,
+                    0xc8dffea8, 0xf240f91f, 0x54fffee1, 0x17ffffed,
+                    0xc8dffeb3, *extra, 0xf905c293, RET]
 
 
 def nvn_adjacent_setter(at, count=NVN_COUNT, store=NVN_COUNT):
@@ -258,6 +266,21 @@ class FindTest(unittest.TestCase):
     def test_nvn_vblank_without_internal_call_table(self):
         out, why = find(nvn_image())
         self.assertEqual(out, {'nvn': (NVN_COUNT, NVN_PERIOD)}, why)
+
+    def test_nvn_vblank_relocated_fresh_stamp(self):
+        for account_wait in (False, True):
+            with self.subTest(account_wait=account_wait):
+                out, why = find(nvn_image(wait=lambda at, aw=account_wait: nvn_wait(at, fresh=True, account_wait=aw)))
+                self.assertEqual(out, {'nvn': (NVN_COUNT, NVN_PERIOD), 'nvn_single_vblank': True}, why)
+        # Breaking the fresh-stamp check or consumed-stamp store keeps nvn without nvn_single_vblank.
+        for index, bits in ((24, 1 << 10), (27, 1), (33, 1)):
+            def broken_wait(at, index=index, bits=bits):
+                words = nvn_wait(at, fresh=True)
+                words[index] ^= bits
+                return words
+            with self.subTest(index=index):
+                out, why = find(nvn_image(wait=broken_wait))
+                self.assertEqual(out, {'nvn': (NVN_COUNT, NVN_PERIOD)}, why)
 
     def test_nvn_vblank_requires_the_engine_and_matching_wait(self):
         for img in (nvn_image(marker=False),

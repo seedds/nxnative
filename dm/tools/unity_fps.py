@@ -251,19 +251,36 @@ def _adrp_add(page, add, at, reg):
 def _nvn_wait_reads(img, wait, text_end, period):
     # The wait loads the period through x22 and the vblank stamp through x21.
     # The intervening instructions build the 0.9 literal and the SDK wait's arguments.
+    # Returns None if not matched, False if matched without a verified fresh-stamp wait,
+    # or True if the waiter also independently waits for and consumes a newer nonzero stamp.
     if not 0 < wait < text_end or wait % 4:
-        return False
+        return None
     at = img.find(_NVN_WAIT_READ, wait, min(wait + 0x140, text_end))
     if at < wait + 48 or at % 4 or at + 32 > text_end:
-        return False
+        return None
     p = struct.unpack_from('<12I', img, at - 48)
-    return (_adrp_add(p[1], p[2], at - 44, 22) == period and
+    consumed_load = struct.unpack_from('<I', img, at + 16)[0]
+    if not (_adrp_add(p[1], p[2], at - 44, 22) == period and
             _adrp_add(p[4], p[5], at - 32, 21) is not None and
             _adrp_add(p[9], p[10], at - 12, 19) is not None and
             p[8] & 0x9f00001f == 0x90000014 and
             (p[0], p[3], p[6], p[7], p[11]) == (0xb202e7e8, 0xf29999a8, 0xf2e7fd88, 0x9e670109, 0x1400000c) and
-            struct.unpack_from('<I', img, at + 16)[0] & 0xffc003ff == 0xfd400282 and
-            img[at + 20:at + 32] == _NVN_WAIT_COMPARE)
+            consumed_load & 0xffc003ff == 0xfd400282 and
+            img[at + 20:at + 32] == _NVN_WAIT_COMPARE):
+        return None
+    if at + 88 <= text_end:
+        consumed_imm = consumed_load & 0x003ffc00
+        tail = struct.unpack_from('<14I', img, at + 32)
+        fresh = (0xc8dffea8, 0xfd400281 | consumed_imm, 0x9e670100, 0x1e602020, 0x54fffe24,
+                 0xc8dffea8, 0xf240f91f, 0x54fffee1, 0x17ffffed)
+        if tail[:2] == (0x54000185, 0xaa1303e0) and tail[2] & 0xfc000000 == 0x94000000 and tail[3:12] == fresh:
+            saved = tail[12] & 31
+            write_consumed = (struct.unpack_from('<I', img, at + 88)[0]
+                              if tail[13] == 0x1e693900 and at + 92 <= text_end else tail[13])
+            if (saved not in (20, 21, 31) and tail[12] == (0xc8dffea0 | saved) and
+                    write_consumed == (0xf9000280 | consumed_imm | saved)):
+                return True
+    return False
 
 
 def _nvn_adjacent_wait_reads(img, wait, text_end, period):
@@ -358,8 +375,10 @@ def nvn_vblank(img, rel, text_end, ro_off, data_off):
             if 0 < wait < text_end and wait % 4 == 0:
                 if _nvn_adjacent_wait_reads(img, wait, text_end, period):
                     matches.add((count, period, True))
-                elif _nvn_wait_reads(img, wait, text_end, period):
-                    matches.add((count, period, False))
+                else:
+                    single = _nvn_wait_reads(img, wait, text_end, period)
+                    if single is not None:
+                        matches.add((count, period, single))
     return matches.pop() if len(matches) == 1 else None
 
 

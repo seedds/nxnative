@@ -13,9 +13,16 @@ Build with `scripts/build_ipa_from_nsp.py <NSP folder> -k <prod.keys> --platform
 
 ## Mac validation and frame rate
 
-Both Mac development boots reached level 1-1, rendered both characters, and wrote a local save. The HUD-enabled run on an Apple M6 Mac mini with macOS 27.2.1 used a 1920 × 1080 game surface and a 2560 × 1440 drawable. Over 15 seconds standing still, it averaged **49.2 displayed FPS** with 16.67 ms median and 38.70 ms p95 display intervals. The title requests one tick at 60 Hz. No pipelines were created in the sample.
+The title requests one vblank per frame (`vSyncCount = 1`). Before the host and rewriter pacing fixes, both Mac development boots on an Apple M6 Mac mini (macOS 27.2.1, DELL U2725QE 120 Hz VRR display, 1920 × 1080 game surface, 2560 × 1440 drawable) dropped to **49.2 displayed FPS** (16.67 ms median, 38.70 ms p95; 213/1,000 multi-tick frames) on the display link and **49.7 game FPS** (17.11 ms median, 33.87 ms p95) when covered. Unity's NVN vblank waiter (`main+0x600310`) waits for a fresh timestamp from its `vi::GetDisplayVsyncEvent` listener (`main+0x5e4250`) and then rejects any interval shorter than 15.0 ms (`0.9 / 60` s): VRR display-link callbacks dipped to 12.5–14.9 ms, and the host's non-display-link fallback timer used raw `nanosleep` with macOS timer slack (4.3–14.9 ms). [Unity's NVN device waits for its own vblank period](../../../docs/reference/frame-rate.md#unitys-nvn-device-waits-for-its-own-vblank-period)
 
-The repeat used the prebuilt pipeline cache. macOS reported the window covered, so its **49.7 game frames per second** over 15 seconds measures game output only. Both runs finished without crashes or `[RED]` lines. The first logged audio underruns during startup. The repeat and both gameplay samples logged zero underruns.
+With `vsync_sleep_until` in `hle_sdk16.c`, fresh-stamp verification for the relocated Unity NVN waiter in `unity_fps.py`, and automatic single-vblank threshold clearing at native `vSyncCount == 1` in `hle_fpslock.c` (no profile `fps_target` needed):
+- Standing still in level 1-1 for 15 seconds with `DM_METAL_HUD=1` and audio on matched the display link 1:1 with **0/900** multi-tick frames and **0** empty display-link ticks (**61.66 displayed FPS / 61.58 game FPS** following the 120 Hz VRR display link, 16.63 ms median / 20.25 ms p95 game frame time, 16.67 ms median / 25.47 ms p95 display interval, 0 new pipelines, 0 `[RED]` lines, 0 audio underruns).
+- Covered-window pacing held **60.0 game FPS** (16.67 ms median / 17.22–17.35 ms p95); probed under `DM_VSYNC_HZ=60`, Unity's vblank timestamp deltas tightened from 4.34–104.81 ms (27/148 rejected) to **16.38–17.06 ms** (p50 16.67 ms, p95 16.70 ms, **0/121 rejected**).
+- `DM_FPS_TARGET=30` retains the two-vblank elapsed-time check (`p50 33.34 ms`).
+
+## Found on this game
+
+- [Unity's NVN device waits for its own vblank period](../../../docs/reference/frame-rate.md#unitys-nvn-device-waits-for-its-own-vblank-period): relocated Unity 6.3 NVN waiter fresh-stamp recognition (`unity_fps.py`), automatic single-vblank clearing at native `vSyncCount == 1` (`hle_fpslock.c`), and precise fallback `vi::GetDisplayVsyncEvent` pacing (`hle_sdk16.c`).
 
 ## Open
 

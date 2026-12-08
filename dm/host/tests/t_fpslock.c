@@ -75,6 +75,30 @@ static void check(int which) {
     uint8_t object[0x500] = {0};
     float *f = NULL; int32_t *sync = NULL;
     if (which <= 5 && which != 3) g_mod[0].unity_target_fps = 0x4afc868;   // 0 to 5: Unity's targetFrameRate where the rewriter found it (Pokémon Brilliant Diamond 1.3.0); 3: nothing found
+    if (which >= 67) {
+        // 67: DM_FPS_TARGET=0 with verified fresh-stamp waiter clears period at native vSyncCount 1,
+        // leaves native vSyncCount 2 untouched, and clears again if the game returns to 1.
+        // 68: DM_FPS_TARGET=0 without verified fresh-stamp waiter leaves period untouched at vSyncCount 1.
+        sync = (int32_t *)(base + 0x6000);
+        f = (float *)(base + 0x6010);
+        g_mod[0].unity_nvn_count = 0x6000; g_mod[0].unity_nvn_period = 0x6010;
+        g_mod[0].unity_nvn_single_vblank = which == 67;
+        setenv("DM_FPS_TARGET", "0", 1);
+        *sync = 1; *f = 1.0f / 60.0f;
+        assert(dm_fps_lock_engine() == 1);
+        dm_fps_lock_tick();
+        if (which == 67) {
+            assert(*sync == 1 && *f == 0.0f && writes == 1);
+            dm_fps_lock_tick(); assert(writes == 1);
+            *sync = 2; *f = 2.0f / 60.0f;
+            dm_fps_lock_tick(); assert(*sync == 2 && *f == 2.0f / 60.0f && writes == 1);
+            *sync = 1; *f = 1.0f / 60.0f;
+            dm_fps_lock_tick(); assert(*sync == 1 && *f == 0.0f && writes == 2);
+        } else {
+            assert(*sync == 1 && *f == 1.0f / 60.0f && writes == 0);
+        }
+        munmap(base, len); return;
+    }
     if (which >= 62) {
         // 62: 60 fps writes ms_want(60)*1e-3 to all 10 slots; 63: 30 fps writes 1/30; 64: 0 leaves untouched;
         // 65: out-of-range table (past data_off) rejected; 66: count > 32 rejected
@@ -369,7 +393,7 @@ static void check(int which) {
 
 int main(void) {
     // Each process starts the production one-time initialization with a fresh build and target.
-    for (int i = 0; i < 67; i++) {
+    for (int i = 0; i < 69; i++) {
         pid_t p = fork(); assert(p >= 0);
         if (!p) { check(i); _exit(0); }
         int status; assert(waitpid(p, &status, 0) == p); assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);

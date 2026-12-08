@@ -395,6 +395,24 @@ static void lock_find(void) {
         rows[nrow++] = &fb_reg_lock; base = fb.base;
     }
 }
+// A verified Unity NVN fresh-stamp waiter already waits for a new vblank before testing its
+// elapsed-time threshold (0.9 * period). When the game itself selects one vblank per frame
+// (count == 1) with no profile fps_target override, host display-link or timer jitter below
+// 15 ms causes it to reject fresh ticks and drop toward ~49 fps. Clearing the period at
+// count == 1 keeps native 60 fps paced by fresh vblanks while leaving multi-vblank modes intact.
+static void unity_nvn_native_single_vblank_tick(void) {
+    static int nlog_sv;
+    uint32_t cnt = 0, cur = 0;
+    if (!rd((uint64_t)(uintptr_t)(base + unity_nvn[0].field), &cnt, sizeof cnt) || cnt != 1) return;
+    uint64_t a = (uint64_t)(uintptr_t)(base + unity_nvn[1].field);
+    if (!rd(a, &cur, sizeof cur)) return;
+    float f; memcpy(&f, &cur, sizeof f);
+    if (!(f >= 1.0f / 120 && f <= 0.1f)) return;
+    uint32_t zero = 0;
+    uint32_t *p = (uint32_t *)(uintptr_t)a;
+    dm_guest_write_prepare(p, sizeof *p); __atomic_store_n(p, zero, __ATOMIC_RELAXED);
+    if (nlog_sv < 8) { nlog_sv++; LOG("main: Unity NVN vblank wait %.5f s → one vblank (native vSyncCount 1)", f); }
+}
 // Whether fps_target reaches this main's own timing, through its startup interval or a live engine limiter.
 // Without one, and without a frame step state page, nothing makes the game follow the cap, so the graphics layer keeps the game's own present interval (hle_nvn.c fps_present_cap):
 // presenting at a cap the game does not step by runs a fixed-step game fast or slow (Tears of the Kingdom 1.4.2 at 2x with DM_FPS_TARGET=60)
@@ -413,11 +431,22 @@ void dm_fps_lock_tick(void) {
         high = t == 120;
         if (t && ue_missing) LOG("[RED] main: Unreal %s not found by the rewriter (ue_cvar.py NAMES; game profile ue_fps_cvar): the game's own frame limit stays", DM_GAME_UE_FPS_CVAR);
         if (!nrow && !nier && !fb.n && !uq.base && !lanoire.base && !fs_flip.base) return;
-        if (!t) { for (int r = 0; r < nrow; r++) LOG("main: %s left as the game sets it (%s)", rows[r]->what, src); if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
-                  if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src);
-                  if (fs_flip.base) LOG("main: FromSoftware CSFlipper frame time left as the game sets it (%s)", src); return; }
-        target = t; state = 0;
+        if (!t) {
+            int native_sv = unity_nvn[1].field && unity_nvn[1].kind == SINGLE_VBLANK_SECS_F32;
+            for (int r = 0; r < nrow; r++) {
+                if (native_sv && rows[r] == &unity_nvn[1]) LOG("main: %s clears the elapsed-time threshold at native vSyncCount 1 (%s)", rows[r]->what, src);
+                else LOG("main: %s left as the game sets it (%s)", rows[r]->what, src);
+            }
+            if (nier) LOG("main: NieR frame interval left as the game sets it (%s)", src);
+            if (fb.n) LOG("main: Frostbite simulation rate left as the game sets it (%s)", src); if (uq.base) LOG("main: Unity vSyncCount left as the game sets it (%s)", src);
+            if (fs_flip.base) LOG("main: FromSoftware CSFlipper frame time left as the game sets it (%s)", src);
+            if (!native_sv) return;
+            state = 1;
+        } else {
+            target = t; state = 0;
+        }
     }
+    if (state == 1) { unity_nvn_native_single_vblank_tick(); return; }
     if (high) target = nvn_fps_high_now();   // 120 while frames fit, else 60: the game's step stays what the screen shows (hle_nvn.c fps_high)
     if (nier) {
         // NieR:Automata US/EU 1.0.3 (3c10ec35c5ef4c3686b4053afb0e58e7):

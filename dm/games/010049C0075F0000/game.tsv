@@ -1,0 +1,27 @@
+# OPUS: The Day We Found Earth, Switch update 3.1.0. Unity 2017.4.27f1, Nintendo SDK 8.2.1.
+title_id	010049C0075F0000
+program_id	010049C0075F0000
+name	OPUS: The Day We Found Earth
+ipa	OpusTheDayWeFoundEarth.ipa
+app_category	public.app-category.games
+
+build	v196608	3.1.0	main=5c1e472f353209408677deb065a8fcdd	subsdk0=60c6edbbfcebd4176cc301d5d9cb5a6f	sdk=5fd4f531c1195e9e5510c9e73f22cd39
+package	v196608
+shader_versions	v196608
+
+# main imports NintendoSDK_movie from subsdk0.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.assets.resS
+zip_store	.assets:.dat:.mp4:.resource:.ress:.metallib
+
+# The NPDM declares no system resource. The application pool leaves room for the heap and stack.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game selects a near clip depth of zero at runtime. Use the same mode for offline prebuilds.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	OPUS: The Day We Found Earth shaders

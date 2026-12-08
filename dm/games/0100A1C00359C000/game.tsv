@@ -27,6 +27,8 @@ mem_alias	0x10000000
 mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
+# The rewritten modules are 87 MiB together, more than the 64 MB of used memory the host assumes by default: their size plus 4 MB. The heap is the pool less this figure, as on the console
+mem_used	0x5B00000
 
 # ---- Shader split ----
 shader_groups	/Content/=content /DarkWorldContent/=darkworldcontent

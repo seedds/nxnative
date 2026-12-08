@@ -10,6 +10,8 @@ ipa	ZeldaTearsOfTheKingdomSwitch2Edition.ipa
 app_category	public.app-category.adventure-games
 # the 3D gamepad layout, as the Switch 1 profile: the right stick turns the camera
 pad_layout	full
+# The 3D views' base size, docked then handheld (README.md, Render scale): what DM_RENDER_SCALE scales, shown in pixels by a front end
+render_base	2560x1440 1920x1080
 
 # ---- Versions ----
 # The supplied NUP puts 1.4.3 in its base package.

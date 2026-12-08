@@ -389,9 +389,11 @@ HMMA_BODY = '''{
     else if (cslot) { c0 = acc[k]; c1 = acc[k + 1]; }
     else { simdgroup_load(c0, h + 384, 8, ulong2(0, 0)); simdgroup_load(c1, h + 384, 8, ulong2(0, 8)); }
     simdgroup_multiply_accumulate(f0, am[0], b0, c0); simdgroup_multiply_accumulate(f1, am[2], b0, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }   // the first block's rounding
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);   // the first block's rounding (unrolled so compute_loops does not guard it)
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     simdgroup_multiply_accumulate(f0, am[1], b1, c0); simdgroup_multiply_accumulate(f1, am[3], b1, c1);
-    for (int i = 0; i < 2; i++) { c0.thread_elements()[i] = half(f0.thread_elements()[i]); c1.thread_elements()[i] = half(f1.thread_elements()[i]); }
+    c0.thread_elements()[0] = half(f0.thread_elements()[0]); c1.thread_elements()[0] = half(f1.thread_elements()[0]);
+    c0.thread_elements()[1] = half(f0.thread_elements()[1]); c1.thread_elements()[1] = half(f1.thread_elements()[1]);
     if (dslot) { acc[k] = c0; acc[k + 1] = c1; simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }
     if (dkeep) { dk[ks] = c0; dk[ks + 1] = c1; }   // a later call's A (FlagAFromD)
     if (donly) { simdgroup_barrier(mem_flags::mem_threadgroup); %(d1)s = 0; return 0; }

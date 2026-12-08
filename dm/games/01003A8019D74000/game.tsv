@@ -1,0 +1,27 @@
+# R-Type Tactics I • II Cosmos, Switch update 1.0.11. Unreal Engine 5.6.1, Nintendo SDK 20.5.17, NVN 55.15.
+title_id	01003A8019D74000
+program_id	01003A8019D74000
+name	R-Type Tactics I • II Cosmos
+ipa	RTypeTacticsCosmos.ipa
+app_category	public.app-category.games
+
+build	v720896	1.0.11	main=b275fcb280a4b7853403e424f82dd0ff	subsdk0=ab62fe8edd07a6a293f885d54359e559	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v720896
+shader_versions	v720896
+
+# subsdk0 is NintendoSDK_movie, which main imports.
+modules	main subsdk0 sdk
+romfs_marker	E35/Content/Paks/pakchunk200-Switch.ucas
+zip_store	.pak:.ttf:.txt:.ucas:.metallib
+
+# The NPDM declares 80 MiB of system resource. The engine maps its own memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# The game sets NVN's near clip depth to zero. Prebuilt pipelines use main0_z.
+depth_mode	zero
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	R-Type Tactics I • II Cosmos shaders

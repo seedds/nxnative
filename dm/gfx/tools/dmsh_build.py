@@ -861,7 +861,7 @@ def geometry_finish(key, w, j, c1):
         dmsh_geometry.flatten_sets(spv)
         r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
         if r.returncode: return 'geometry MSL failed', r.stderr.strip()[:160], None
-        try: selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout))))))[0], 'gs')   # precise, bit0_mask, select_guards, uniform_tests, Metal compiler workarounds (dmsh_metalwa), and sparse storage inline control, as finish makes them
+        try: selected = dmsh_rewrite.sparse_storage_inline(dmsh_metalwa.apply(dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout)))))))[0], 'gs')   # precise, bit0_mask, const_subgroup_shuffle, select_guards, uniform_tests, Metal compiler workarounds (dmsh_metalwa), and sparse storage inline control, as finish makes them
         except ValueError as e: return 'geometry MSL failed', str(e)[:160], None
         plain = dmsh_geometry.topology_pointer(dmsh_reflect.pool_arrays(selected))
         src = dmsh_geometry.capture_input(plain)
@@ -893,7 +893,7 @@ def geometry_finish(key, w, j, c1):
             spv = os.path.join(w, k + '.reader.spv'); dmsh_geometry.flatten_sets(spv)
             r = dmsh_pch.spawn_run([SPIRV_CROSS, *XC, spv], capture_output=True, text=True)
             if r.returncode: return 'geometry reader failed', r.stderr.strip()[:160], None
-            try: selected = dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout)))))
+            try: selected = dmsh_rewrite.uniform_tests(dmsh_rewrite.select_guards(dmsh_rewrite.const_subgroup_shuffle(dmsh_rewrite.bit0_mask(dmsh_rewrite.precise(dmsh_atomic.check_msl(r.stdout))))))
             except ValueError as e: return 'geometry reader failed', str(e)[:160], None
             reader = dmsh_entry.vs_layer(dmsh_entry.vs_init(dmsh_geometry.reader(dmsh_reflect.pool_arrays(selected))))
             analysis, full = dmsh_entry.vs_depth(reader)
@@ -949,6 +949,7 @@ def finish(key, w, j, c1):
         except ValueError as e: return 'per-vertex input rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.precise(src)   # min / max / clamp with Maxwell's NaN results (see precise)
     src = dmsh_rewrite.bit0_mask(src)   # a tested bit 0's 0 / -1 mask without the compare, which Apple's GPU compiler can fail to encode a jump on (see bit0_mask)
+    src = dmsh_rewrite.const_subgroup_shuffle(src)   # constant-literal subgroup shuffles folded to the literal (see const_subgroup_shuffle)
     try: src = dmsh_rewrite.select_guards(src)   # bounded uniform reads as a load and a select, as the translator means them, not a branch for each (see dmsh_rewrite.select_guards)
     except ValueError as e: return 'uniform bounds rewrite failed', str(e)[:160], None
     src = dmsh_rewrite.mul_extended(src)   # scalar extended products without the optnone wrapper (see mul_extended)
@@ -1008,8 +1009,6 @@ def finish(key, w, j, c1):
         src = dmsh_rewrite.raw_cache_by_value(dmsh_rewrite.raw_noinline(src, mesh['kind'] if mesh else j['stage'])); open(msl, 'w').write(src)   # native stages were translated as cs; mesh searches stay inline (see raw_noinline, raw_cache_by_value)
     if 'dmsh_sparse_storage_' in src:
         src = dmsh_rewrite.sparse_storage_inline(src, mesh['kind'] if mesh else j['stage']); open(msl, 'w').write(src)   # let LLVM outline sparse helpers in huge shaders; mesh stays inline (see sparse_storage_inline)
-    if mesh and mesh['kind'] == 'ms':
-        src = dmsh_rewrite.mesh_subgroup_noinline(src); open(msl, 'w').write(src)
     pad = []
     if j['stage'] == 'vs':   # outputs start as (0,0,0,1) (see vs_init); no point size beside a layer output (see vs_layer); the base instance from Metal (see vs_base_instance)
         src = dmsh_entry.vs_base_instance(dmsh_entry.vs_layer(dmsh_entry.vs_init(src))); open(msl, 'w').write(src)

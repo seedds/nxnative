@@ -3,7 +3,7 @@
 # arithmetic (precise), warp-synchronous shared memory fences (tg_fence), LDSM's barriers ordering device memory (ldsm_barriers), 64-bit products (mul_extended), float atomic adds (float_add_msl), uniform words tested against constants, which the front end would
 # fold into switches (uniform_tests), Ampere's HMMA as simdgroup matrices (hmma_msl), shared-memory stores (shared_store_msl), threadgroup memory
 # past Metal's limit (tg_spill), one copy of the raw global memory lookup's search (raw_noinline), texture gathers with offsets (gather_offsets), border colours Metal has no sampler state for (border_emu), a pixel shader's depth snapped to
-# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify) and the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask). Functions of the MSL text and the library ABI only, with no build state,
+# its position (frag_z_snap), a discarded path's returns without output writes (discard_outputs), multiple conditional discards unified into one branch (discard_unify), the 0 / -1 mask of a tested bit 0 without its compare (bit0_mask) and constant-value subgroup shuffles (const_subgroup_shuffle). Functions of the MSL text and the library ABI only, with no build state,
 # so tests import them. Part of the translation chain (dmsh_chain.FILES) and of every shader's cache key (dmsh_build.py CODE_FP).
 import bisect, collections, itertools, re
 import dmsh_abi as abi, dmsh_side
@@ -870,16 +870,64 @@ def sparse_storage_inline(msl, stage='cs'):
         out = out[:k] + SPARSE_LIVE_FC + out[k:]
     return out
 
-# Work around SIGBUS in Apple's mesh backend at the macOS 26.6 minimum (issue #2825).
-# Keep SPIRV-Cross helpers with subgroup inputs out of line. Ordinary inlining can still crash on these helpers.
-# SPIRV-Cross hands those inputs to helpers by reference (thread uint& gl_SubgroupInvocationID). Once out of line, Apple's backend (-O1 and up, 26.6 and 27.0 minimums)
-# reads gl_SubgroupInvocationID through that reference as one value for the whole SIMD group when one noinline helper passes it on to another: Ocarina of Time's
-# scan helpers then gave every lane the same exclusive prefix sum, its mesh shaders wrote out of their groups and the GPU hung or faulted after loading a save.
-# Pass them by value: they are SPIR-V Input builtins, never written, so a copy has the same meaning.
-MESH_SUBGROUP_HELPER = re.compile(r'(?m)^static inline __attribute__\(\(always_inline\)\)(?=\n\w+ \w+\([^\n]*\bgl_Subgroup\w*\b)')
-MESH_SUBGROUP_REF = re.compile(r'\bthread (\w+)& (gl_Subgroup\w+)\b')
-def mesh_subgroup_noinline(msl):
-    return MESH_SUBGROUP_REF.sub(r'\1 \2', MESH_SUBGROUP_HELPER.sub('static __attribute__((noinline))', msl))
+# Workaround for Apple's M1/M2 (G13/G14) mesh compiler backend (Metal 32023.922, issues #2825, #2909, #3790):
+# passing a small-immediate constant (0, 1, 2, 0.0f, or the subnormal float bitcast of integer 2, 2.8025969e-45,
+# emitted by Instructions.cs GenerateShuffle as FP32) to simd_shuffle crashes applegpu-nt with SIGBUS in
+# llvm::MachineOperand::setReg (Ocarina of Time foliage meshes ac2f3feb11427426 at macOS 26.6 and 3953b535c839bc86,
+# a3c98f4d9ed1a8a4, f987b1d87956318b at macOS 26.6, 27.0 and 27.2). The earlier mesh_subgroup_noinline workaround
+# forced subgroup helpers out of line to perturb codegen, which Apple's M1/M2 mesh backend miscompiled at runtime
+# (Death Mountain Crater / Bolero of Fire GPU hangs and Hyrule Field flicker, issues #2909 and #3790).
+# For any compile-time scalar literal C, every active lane holds C and reading an inactive/out-of-range lane is
+# undefined in both SPIR-V and Metal, so spvSubgroupShuffle*(C, lane) / spvSubgroupBroadcast*(C[, lane]) simplifies
+# directly to C when the lane expression has no side effects.
+_SHFL_CALL = re.compile(r'\bspvSubgroup(?:Shuffle(?:Xor|Up|Down)?|Broadcast(?:First)?)\(')
+_SHFL_LITERAL = re.compile(
+    r'^(?:'
+    r'\(\s*-(?:0[xX][0-9a-fA-F]+|\d+(?:\.\d*)?(?:[eE][-+]?\d+)?[fhFH]?)(?:[uU][lL]?|[lL][uU]?)?\s*\)'
+    r'|-?(?:\d+\.\d*|\.\d+)(?:[eE][-+]?\d+)?[fhFH]?'
+    r'|-?\d+[eE][-+]?\d+[fhFH]?'
+    r'|-?0[xX](?:[0-9a-fA-F]+\.[0-9a-fA-F]*|\.[0-9a-fA-F]+|[0-9a-fA-F]+)[pP][-+]?\d+[fhFH]?'
+    r'|-?(?:0[xX][0-9a-fA-F]+|\d+)(?:[uU][lL]?|[lL][uU]?)?'
+    r'|true|false)$'
+)
+_SHFL_PURE_CALLS = frozenset({'int', 'uint', 'short', 'ushort', 'char', 'uchar', 'long', 'ulong', 'bool', 'as_type', 'static_cast'})
+
+
+def _pure_shuffle_arg(expr):
+    if re.search(r'(?<![=!<>])=(?!=)|\+\+|--', expr): return False
+    return all(m.group(1) in _SHFL_PURE_CALLS for m in re.finditer(r'\b([A-Za-z_]\w*)\s*(?:<[A-Za-z0-9_ ,]+>)?\s*\(', expr))
+
+
+def const_subgroup_shuffle(msl):
+    """Fold spvSubgroupShuffle*(C, lane) and spvSubgroupBroadcast*(C[, lane]) to C for compile-time scalar literals C
+    and side-effect-free lane expressions. Returns msl unchanged when nothing folds."""
+    if 'spvSubgroup' not in msl: return msl
+    out, pos = [], 0
+    for m in _SHFL_CALL.finditer(msl):
+        if m.start() < pos: continue
+        depth, args, cur, i, n = 1, [], [], m.end(), len(msl)
+        while depth and i < n:
+            ch = msl[i]; i += 1
+            if ch == '(': depth += 1; cur.append(ch)
+            elif ch == ')':
+                depth -= 1
+                if depth == 0: args.append(''.join(cur).strip())
+                else: cur.append(ch)
+            elif ch == ',' and depth == 1:
+                args.append(''.join(cur).strip()); cur = []
+            else:
+                cur.append(ch)
+        if depth != 0: continue
+        unary = m.group(0).endswith('BroadcastFirst(')
+        if len(args) != (1 if unary else 2): continue
+        val = args[0]
+        if not _SHFL_LITERAL.match(val): continue
+        if not unary and not _pure_shuffle_arg(args[1]): continue
+        repl = f'({val})' if val.startswith('-') else val
+        out.append(msl[pos:m.start()]); out.append(repl); pos = i
+    if not out: return msl
+    out.append(msl[pos:])
+    return ''.join(out)
 
 GATHER4 = 'template<typename T> static inline __attribute__((always_inline)) vec<T, 4> dm_gather4(T a, T b, T c, T d) { return vec<T, 4>(a, b, c, d); }\n'
 

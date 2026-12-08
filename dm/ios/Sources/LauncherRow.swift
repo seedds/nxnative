@@ -150,6 +150,7 @@ enum Symbols {
         "DM_UPSCALER": "sparkles",
         "DM_HDR": "sun.max",
         "DM_NVN_ANISO": "square.grid.3x3",
+        "DM_NVN_LODBIAS": "camera.aperture",
         "DM_LANG": "globe",
         "DM_AUDIO_MUTE": "speaker.slash",
         "DM_FULLSCREEN": "macwindow",

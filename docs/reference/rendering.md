@@ -428,6 +428,7 @@ The replay on Metal (`dm/gfx/nvn/nvn_mtl.m`) and the Vulkan and OpenGL layers. E
 - **Cause:** the host kept NVN's `SamplerBuilderSetLodBias` and Vulkan's `mipLodBias` but never gave them to Metal, taking them for something Metal samplers lack. Metal 26 has `MTLSamplerDescriptor.lodBias` (range −16 to 15.99).
 - **Fix:** `samp_by_id` (NVN) and `vkCreateSampler` set it, clamped to that range (Vulkan to the ±15 the device reports as `maxSamplerLodBias`).
 - **Found on:** [Super Mario Galaxy](../../dm/games/010099C022B96000/README.md) (the Vulkan red line). MacNativeGames uses the property for its own MetalFX bias, which pointed to it.
+- **Explicit levels:** Metal adds a sampler's bias to an explicit `level()` as well as to the LOD it computes from derivatives (measured on an Apple M4 Max, `t_lodbias_replay`'s positive control), as OpenGL's sampler bias does; with a nearest mip filter the result is rounded, so a bias of -0.5 moves an integer level by one. The player's Texture sharpness offset (`DM_NVN_LODBIAS`, `nvn_lodbias.h`) moves them too: passes that read a mip chain at set levels (environment-map reflections, bloom, depth of field) read finer levels. A bias on the shader's implicit samples only would leave them alone.
 
 ### Inverted sampler LOD clamps (`lod_min > lod_max`)
 

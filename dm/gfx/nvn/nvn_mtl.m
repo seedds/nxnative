@@ -28,6 +28,7 @@ __asm__(".linker_option \"-lz\"");   // system libz: reads compressed pso_manife
 #include <os/proc.h>   // os_proc_available_memory: for the memory readout line
 #endif
 #include "nvn_aniso.h"
+#include "nvn_lodbias.h"
 #include "nvn_mtl.h"
 #import "nvn_gpuarchiver.h"
 #include "nvn_queue.h"
@@ -14229,7 +14230,12 @@ static id<MTLSamplerState> samp_by_id(int sid) {   // Caller holds g_rmu
     d.sAddressMode = wrapm(p.ws); d.tAddressMode = wrapm(p.wt); d.rAddressMode = wrapm(p.wr);
     float lod_min, lod_max; samp_lod_clamp(p.lod_min, p.lod_max, &lod_min, &lod_max);
     d.lodMinClamp = lod_min; d.lodMaxClamp = lod_max;
-    d.lodBias = p.lod_bias < -16 ? -16 : p.lod_bias > 15.99f ? 15.99f : p.lod_bias;   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]
+    static int lodbias_read; static float lodbias_add;
+    if (!lodbias_read) {
+        lodbias_read = 1; lodbias_add = nvn_lodbias_env(getenv("DM_NVN_LODBIAS"));
+        if (lodbias_add != 0.0f) MLOG("DM_NVN_LODBIAS: surface samplers pick mips with %+g on the game's LOD bias", lodbias_add);
+    }
+    d.lodBias = nvn_lodbias(p.minf, p.magf, p.cmp_mode, p.reduction, p.lod_min, p.lod_max, p.lod_bias, lodbias_add);   // SetLodBias: Maxwell's sampler bias, Metal 26's range [-16, 15.99]; DM_NVN_LODBIAS (nvn_lodbias.h)
     static int aniso_floor = -1;
     if (aniso_floor < 0) {
         aniso_floor = nvn_aniso_env(getenv("DM_NVN_ANISO"));

@@ -279,6 +279,8 @@ t_hmap: t_hmap.c ../nvn/nvn_hmap.h
 	clang -O1 -Wall -o $@ t_hmap.c
 t_aniso: t_aniso.c ../nvn/nvn_aniso.h
 	clang -O1 -Wall -Wextra -Werror -o $@ t_aniso.c
+t_lodbias: t_lodbias.c ../nvn/nvn_lodbias.h
+	clang -O1 -Wall -Wextra -Werror -o $@ t_lodbias.c
 t_aniso_replay: $(OBJ_DIR)/t/t_aniso_replay.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_aniso_replay
@@ -291,6 +293,13 @@ t_rect_tex: $(OBJ_DIR)/t/t_rect_tex.m.o $(MTL_T_OBJ)
 check_t_rect_tex: t_rect_tex
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=0 ./t_rect_tex
 	MTL_DEBUG_LAYER=1 DM_NVN_ANISO=16 ./t_rect_tex
+t_lodbias_replay: $(OBJ_DIR)/t/t_lodbias_replay.m.o $(MTL_T_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
+.PHONY: check_t_lodbias_replay
+check_t_lodbias_replay: t_lodbias_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_LODBIAS=-1 ./t_lodbias_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_LODBIAS=-0.5 ./t_lodbias_replay
+	MTL_DEBUG_LAYER=1 DM_NVN_LODBIAS=0 ./t_lodbias_replay
 t_lod_clamp: $(OBJ_DIR)/t/t_lod_clamp.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 .PHONY: check_t_lod_clamp

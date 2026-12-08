@@ -597,7 +597,7 @@ static void hitch_log(const hitch_t *h) {
             uint64_t a = h->pc[k]; module_t *m = module_of((void *)a); Dl_info di;
             if (m) { q += (size_t)snprintf(w + q, n - q, " %s+%#llx", m->name, (unsigned long long)(a - (uint64_t)m->base)); g++; }
             else if (k > 5) continue;
-            else if (dladdr((void *)a, &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
+            else if (dladdr((void *)(k && a ? a - 1 : a), &di) && di.dli_sname) q += (size_t)snprintf(w + q, n - q, " %s", di.dli_sname);
             else q += (size_t)snprintf(w + q, n - q, " %#llx", (unsigned long long)a);
         }
     }
@@ -879,7 +879,7 @@ void svc_thread_dump(void) {
                     for (int k = 0; k < npc && p < (int)sizeof line - 80; k++) {
                         uint64_t pc = pcs[k];
                         Dl_info di = {0}; module_t *m = module_of((void *)pc);
-                        int have = !m && dladdr((void *)pc, &di);
+                        int have = !m && dladdr((void *)(k && pc ? pc - 1 : pc), &di);
                         if (m) p += snprintf(line + p, sizeof line - p, " %s+%#llx", m->name, pc - (uint64_t)m->base);
                         else if (have && di.dli_sname && strcmp(di.dli_sname, "<redacted>") != 0) p += snprintf(line + p, sizeof line - p, " %s+%#lx", di.dli_sname, (unsigned long)(pc - (uint64_t)di.dli_saddr));
                         else if (have && di.dli_fname && *di.dli_fname) { const char *sl = strrchr(di.dli_fname, '/'); const char *im = (sl && sl[1]) ? sl + 1 : di.dli_fname; p += snprintf(line + p, sizeof line - p, " %s+%#lx(%#llx)", im, (unsigned long)(pc - (uint64_t)di.dli_fbase), (unsigned long long)pc); }

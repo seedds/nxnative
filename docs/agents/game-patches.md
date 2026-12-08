@@ -147,7 +147,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [The Legend of Zelda: Link's Awakening](#the-legend-of-zelda-links-awakening) | 1 | 0 | 0 | 0 | 0 | `build` → `game` |
 | [The Legend of Zelda: Ocarina of Time](#the-legend-of-zelda-ocarina-of-time) | 0 | 0 | 23 | 3 | 0 | `game` ×7 |
 | [The Legend of Zelda: Tears of the Kingdom](#the-legend-of-zelda-tears-of-the-kingdom) | 0 | 0 | 18 | 0 | 0 | `game` ×2 |
-| [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](#the-witcher-3-wild-hunt--nintendo-switch-2-edition) | 8 | 0 | 2 | 0 | 0 | `build` ×3 |
+| [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](#the-witcher-3-wild-hunt--nintendo-switch-2-edition) | 4 | 0 | 0 | 0 | 0 | `build` ×2 |
 | [Tomodachi Life: Living the Dream](#tomodachi-life-living-the-dream) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Trails in the Sky 1st Chapter](#trails-in-the-sky-1st-chapter) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
 | [Trails in the Sky 1st Chapter (Asia)](#trails-in-the-sky-1st-chapter-asia) | 0 | 0 | 0 | 1 | 0 | `game` → `engine` |
@@ -1124,20 +1124,13 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [The Witcher 3: Wild Hunt — Nintendo Switch 2 Edition](../../dm/games/040012F028BC2000/README.md), `040012F028BC2000`, [patches.py](../../dm/games/040012F028BC2000/patches.py).
 
 - **`build`**, runtime, at goal, checked: The original call reaches strcmp(0xa, "meta"). Returning a null telemetry interface advances boot through the menu.: Use the offline path for the mismatched REDGalaxy telemetry API. This executable calls Telemetry() slot +0x18 as a boolean getter. Its packaged REDGalaxy64.nro implements that slot as a named integer setter. The cut is specific to the incompatible build.
-- **`build`**, rendering, at goal, checked: Both rewritten call sites were exercised in ARM64 emulation. In two live dispatches shader b390536f653db90f received the actual light count of 2 at 0x454.: Repack the tiled lighting upload for the supplied NVN2 shaders. This executable and its supplied shaders use different offsets within the tiled lighting buffer. The upload is specific to both layouts and must be checked again for new builds.
 - **`build`**, rendering, at goal, checked: The live upload has width 1024, layers 4 through 0 and 5 cascades. Correcting the two consumers in an A/B run restored the Kaer Morhen scene.: Put the shadow cascade inputs at the offsets used by the supplied NVN2 shaders. The shipped executable uploads the shadow width before the layer, bias and count, while its shaders read the older layout. The producer and both shader interfaces must be checked for new builds.
 
-- **5.01 `main`** `e0df3f75…` ([patches.py:4](../../dm/games/040012F028BC2000/patches.py#L4))
+- **5.01 `main`** `e0df3f75…` ([patches.py:1](../../dm/games/040012F028BC2000/patches.py#L1))
   - cut `+0x2964870`: REDGalaxy telemetry API mismatch: return the offline null interface
   - cut `+0x3fab68`: store the shadow cascade count followed by the width
   - cut `+0x3fadc8`: store the shadow cascade layer at 0x30
   - cut `+0x3fae18`: store the shadow depth bias at 0x34
-  - cut `+0x440c3c`: copy the complete 0xe070-byte GPU lighting buffer
-  - cut `+0x441094`: allocate the shader-visible tiled cbuffer at 0xe070 bytes
-  - cut `+0x4410e0`: set the raw cbuffer to 0x381c words
-  - cut `+0x4410f0`: allocate the raw tiled cbuffer at 0xe070 bytes
-  - stub `+0x440ac8`: upload the tiled lighting buffer with its NVN2 shader layout
-  - stub `+0x440c24`: upload the tiled lighting buffer with its NVN2 shader layout
 
 ### Tomodachi Life: Living the Dream
 

@@ -1,9 +1,10 @@
 """TT Games' CC4 v2 DAT indices and shader members.
 
 The DAT's little-endian pointer names a big-endian .CC40TAD index. Name
-records form a folder tree. Layout -11 uses 32-bit path hashes and full
-64-bit offsets. Layout -13 uses 64-bit FNV-1a hashes and stores packing
-flags in the high byte of the offset. Only shader members are read.
+records form a folder tree. Layout -11 uses 32-bit path hashes. Layouts
+-12 and -13 use 64-bit FNV-1a hashes. Layouts -11 and -12 use full 64-bit
+offsets, while -13 stores packing flags in the high byte. Only shader
+members are read.
 https://github.com/linterniGamer/Tt-Games-quickbms-scripts/blob/main/files/ttgames_TSS.bms
 https://github.com/seedds/nxnative/issues/3595
 """
@@ -71,7 +72,7 @@ def entries(path):
         if header is None: return None
         offset, length, h = header
         hlen, _, kind, version, count, names, strings = struct.unpack('>I8si4I', h)
-        if version != 2 or kind not in (-11, -13): raise ValueError(f'{path}: unsupported CC4 version {version}, layout {kind}')
+        if version != 2 or kind not in (-11, -12, -13): raise ValueError(f'{path}: unsupported CC4 version {version}, layout {kind}')
         if hlen + 4 != length: raise ValueError(f'{path}: CC4 index length disagrees with its header')
         hash_record = struct.Struct('>I' if kind == -11 else '>Q')
         names_at = 32 + strings + 4
@@ -106,7 +107,7 @@ def entries(path):
         key = name_hash(full, kind)
         if key not in hashes: raise ValueError(f'{path}/{full}: no matching CC4 file hash')
         encoded, stored, raw = struct.unpack_from('>QII', data, files_at + 16 * hashes[key])
-        at = encoded if kind == -11 else encoded & 0x00ffffffffffffff
+        at = encoded & 0x00ffffffffffffff if kind == -13 else encoded
         raw &= 0x7fffffff
         _range(at, stored, offset, f'{path}/{full}')
         if not 0 < raw <= MAX_MEMBER: raise ValueError(f'{path}/{full}: invalid shader member length {raw}')

@@ -1,0 +1,40 @@
+# SUPER BOMBERMAN R 2 1.3.1, Nintendo SDK 14.3.0, Unity 2020.3.36f1 IL2CPP on NVN.
+
+# ---- Identity ----
+title_id	0100B87017D94000
+program_id	0100B87017D94000
+
+# ---- App ----
+name	SUPER BOMBERMAN R 2
+ipa	SuperBombermanR2.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v327680	1.3.1	main=6d4fab9fdc8f9e9361716a7ccedb95b2	subsdk0=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v327680
+shader_versions	v327680
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/InAppAssets/Switch/movie/epilogue
+zip_store	.dat:.de:.en-us:.es:.fr:.it:.ja:.ko:.nl:.pt:.ress:.ru:.zh-cn:.zh-tw:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource memory, enabling virtual address memory.
+# Cap StandardAllocator at 1 GiB to leave room for Unity's other reservations
+# in the iOS-sized alias region while preserving the hardware application pool.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+stdalloc_cap	0x40000000
+
+# ---- NVN ----
+# Match the game's near-zero depth mode for offline pipelines.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	SUPER BOMBERMAN R 2 shaders

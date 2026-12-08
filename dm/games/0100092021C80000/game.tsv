@@ -1,0 +1,32 @@
+# Tomb Raider: Definitive Edition — Foundation Engine, SDK 19.3.11, NVN
+title_id	0100092021C80000
+program_id	0100092021C80000
+
+name	Tomb Raider: Definitive Edition
+ipa	TombRaiderDefinitiveEdition.ipa
+app_category	public.app-category.games
+
+build	v262144	1.0.4	main=97eb11e9b56a96e50221af535297f847	subsdk1=df7a3960c74c3a4803f826c587153252
+package	v262144
+shader_versions	v262144
+
+# The Nintendo SDK and NVN are in subsdk1.
+modules	main subsdk1
+romfs_marker	Priority0.002.tiger
+zip_store	.bik:.bk2:.nro:.tiger:.metallib
+
+# The NPDM declares 80 MiB of system resource. The game maps its own memory in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# The renderer sets NVN depth to near = 0 when it initializes the device.
+depth_mode	zero
+shader_groups	/movies/=movies /.nrr/=nrr /nro/=nro
+shader_note	Tomb Raider: Definitive Edition shaders
+
+# The game steps by elapsed time. The host can pace its presents at 60 fps.
+fps_target	60
+present_interval	display

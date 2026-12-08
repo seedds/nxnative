@@ -8,10 +8,8 @@ pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown
 pyright	dm/gfx/tools/cb_extent.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "arg2" of type "SupportsRichComparisonT@max" in function "max" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/gfx/tools/cb_extent.py	reportOptionalOperand	1	Operator "<" not supported for "None"
 pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	1	Argument of type "str | None" cannot be assigned to parameter "file" of type "FileDescriptorOrPath" in function "open" Type "str | None" is not assignable to type "FileDescriptorOrPath" Type "None" is not assignable to type "FileDescriptorOrPath" "None" is not assignable to "int" "None" is not assignable to "str" "None" is not assignable to "bytes" "None" is incompatible with protocol "PathLike[str]" "__fspath__" is not present "None" is incompatible with protocol "PathLike[bytes]" ...
-pyright	dm/gfx/tools/dmsh_build.py	reportArgumentType	2	Argument of type "str | None" cannot be assigned to parameter "a" of type "BytesPath" in function "join" Type "str | None" is not assignable to type "BytesPath" Type "str" is not assignable to type "BytesPath" "str" is not assignable to "bytes" "str" is incompatible with protocol "PathLike[bytes]" "__fspath__" is not present
 pyright	dm/gfx/tools/dmsh_build.py	reportAttributeAccessIssue	1	Cannot access attribute "items" for class "str" Attribute "items" is unknown
 pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	1	No overloads for "open" match the provided arguments
-pyright	dm/gfx/tools/dmsh_build.py	reportCallIssue	2	No overloads for "join" match the provided arguments
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_Name']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_Name']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['m_ParsedForm']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['m_ParsedForm']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "Literal['variants']" cannot be assigned to parameter "s" of type "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]" in function "__getitem__" "Literal['variants']" is not assignable to "slice[SupportsIndex | None, SupportsIndex | None, SupportsIndex | None]"
@@ -19,15 +17,13 @@ pyright	dm/gfx/tools/shader_split.py	reportArgumentType	1	Argument of type "byte
 pyright	dm/gfx/tools/shader_split.py	reportArgumentType	2	Argument of type "Unknown | int | None" cannot be assigned to parameter "offset" of type "int" in function "unpack_from" Type "Unknown | int | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/gfx/tools/shader_split.py	reportAttributeAccessIssue	1	Cannot access attribute "get" for class "list[Any]" Attribute "get" is unknown
 pyright	dm/gfx/tools/shader_split.py	reportCallIssue	3	No overloads for "__getitem__" match the provided arguments
-pyright	dm/gfx/tools/shader_split.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/gfx/tools/shader_split.py	reportOperatorIssue	1	Operator "<=" not supported for types "int" and "Any | tuple[Any, ...]" Operator "<=" not supported for types "int" and "tuple[Any, ...]"
-pyright	dm/gfx/tools/shader_split.py	reportOptionalIterable	5	Object of type "None" cannot be used as iterable value
+pyright	dm/gfx/tools/shader_split.py	reportOptionalIterable	4	Object of type "None" cannot be used as iterable value
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	1	"flush" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"read" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalMemberAccess	2	"write" is not a known attribute of "None"
 pyright	dm/gfx/tools/shader_split.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
 pyright	dm/gfx/tools/shader_split.py	reportSelfClsParameterName	5	Instance methods should take a "self" parameter
-pyright	dm/gfx/tools/smash_arc.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/gfx/tools/uepak.py	reportArgumentType	6	Argument of type "tuple[Any, Any, *tuple[Any, ...]] | Any" cannot be assigned to parameter "stop" of type "SupportsIndex" in function "__new__" Type "tuple[Any, Any, *tuple[Any, ...]] | Any" is not assignable to type "SupportsIndex" "tuple[Any, Any, *tuple[Any, ...]]" is incompatible with protocol "SupportsIndex" "__index__" is not present
 pyright	dm/gfx/tools/uepak.py	reportGeneralTypeIssues	1	Index 0 is out of range for type tuple[()]
 pyright	dm/gfx/tools/uepak.py	reportOperatorIssue	1	Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]] | Any" and "Literal[15]" Operator "+" not supported for types "tuple[Any, Any, *tuple[Any, ...]]" and "Literal[15]"
@@ -55,8 +51,6 @@ pyright	dm/gfx/tools/unityfs.py	reportOperatorIssue	2	Operator "+" not supported
 pyright	dm/gfx/tools/unityfs.py	reportOperatorIssue	2	Operator "+=" not supported for types "int" and "Any | tuple[Any, ...]" Operator "+" not supported for types "int" and "tuple[Any, ...]"
 pyright	dm/gfx/tools/unityfs.py	reportOperatorIssue	2	Operator "<=" not supported for types "Literal[0]" and "Any | tuple[Any, ...]" Operator "<=" not supported for types "Literal[0]" and "tuple[Any, ...]"
 pyright	dm/gfx/tools/unityfs.py	reportSelfClsParameterName	4	Instance methods should take a "self" parameter
-pyright	dm/gfx/tools/vk_shaders.py	reportArgumentType	1	Argument of type "list[str]" cannot be assigned to parameter "iterable" of type "Iterable[LiteralString]" in function "join" "list[str]" is not assignable to "Iterable[LiteralString]" Type parameter "_T_co@Iterable" is covariant, but "str" is not a subtype of "LiteralString" "str" is not assignable to "LiteralString"
-pyright	dm/gfx/tools/vk_shaders.py	reportCallIssue	1	No overloads for "join" match the provided arguments
 pyright	dm/ios/tools/pack_ipa.py	reportCallIssue	1	Expected 4 positional arguments
 pyright	dm/ios/tools/xcode_projects.py	reportArgumentType	1	Argument of type "Element[str] | None" cannot be assigned to parameter "parent" of type "Element[Any]" in function "SubElement" Type "Element[str] | None" is not assignable to type "Element[Any]" "None" is not assignable to "Element[Any]"
 pyright	dm/ios/tools/xcode_projects.py	reportOptionalMemberAccess	1	"findall" is not a known attribute of "None"
@@ -69,16 +63,13 @@ pyright	dm/tools/docs_symptoms.py	reportOptionalMemberAccess	1	"group" is not a 
 pyright	dm/tools/gpuprof.py	reportArgumentType	1	Argument of type "Unknown | None" cannot be assigned to parameter "value" of type "int" in function "__setitem__" Type "Unknown | None" is not assignable to type "int" "None" is not assignable to "int"
 pyright	dm/tools/gpuprof.py	reportOptionalMemberAccess	1	"split" is not a known attribute of "None"
 pyright	dm/tools/make_ext_font.py	reportOptionalSubscript	1	Object of type "None" is not subscriptable
-pyright	dm/tools/nro_collect.py	reportMissingImports	1	Import "backports" could not be resolved
 pyright	dm/tools/nro_collect.py	reportOptionalIterable	1	Object of type "None" cannot be used as iterable value
 pyright	dm/tools/nso_fnmap.py	reportMissingImports	1	Import "numpy" could not be resolved
 pyright	dm/tools/nvn_slots_got.py	reportOperatorIssue	1	Operator "+=" not supported for types "int | None" and "int" Operator "+" not supported for types "None" and "int"
 pyright	dm/tools/nvn_slots_got.py	reportOptionalOperand	2	Operator "+" not supported for "None"
 pyright	dm/tools/patch_nso.py	reportArgumentType	1	Argument of type "ModuleSpec | None" cannot be assigned to parameter "spec" of type "ModuleSpec" in function "module_from_spec" Type "ModuleSpec | None" is not assignable to type "ModuleSpec" "None" is not assignable to "ModuleSpec"
-pyright	dm/tools/patch_nso.py	reportArgumentType	1	Argument of type "set[Unknown] | list[Unknown]" cannot be assigned to parameter "a" of type "SupportsLenAndGetItem[SupportsRichComparisonT@bisect_right]" in function "bisect_right" Type "set[Unknown] | list[Unknown]" is not assignable to type "SupportsLenAndGetItem[Unknown]" "set[Unknown]" is incompatible with protocol "SupportsLenAndGetItem[Unknown]" "__getitem__" is not present
 pyright	dm/tools/patch_nso.py	reportArgumentType	2	Argument of type "str | None" cannot be assigned to parameter "string" of type "str" in function "fullmatch" Type "str | None" is not assignable to type "str" "None" is not assignable to "str"
 pyright	dm/tools/patch_nso.py	reportCallIssue	2	No overloads for "fullmatch" match the provided arguments
-pyright	dm/tools/patch_nso.py	reportIndexIssue	3	"__getitem__" method not defined on type "set[Unknown]"
 pyright	dm/tools/patch_nso.py	reportOptionalMemberAccess	1	"exec_module" is not a known attribute of "None"
 pyright	dm/tools/patch_nso.py	reportOptionalMemberAccess	1	"loader" is not a known attribute of "None"
 pyright	dm/tools/patch_nso.py	reportWildcardImportFromLibrary	1	Wildcard import from a library not allowed
@@ -194,10 +185,6 @@ ruff	dm/tools/sdis.py	F841	1	Local variable `lo` is assigned to but never used
 ruff	dm/tools/tests/test_gpuprof.py	F401	1	`os` imported but unused
 ruff	dm/tools/tests/test_gpuprof.py	F401	1	`sys` imported but unused
 ruff	dm/tools/tests/test_image_atomic_bounds.py	B023	1	Function definition does not bind loop variable `dependencies`
-ruff	dm/tools/tests/test_nsp_incremental.py	B023	1	Function definition does not bind loop variable `build`
-ruff	dm/tools/tests/test_nsp_incremental.py	B023	1	Function definition does not bind loop variable `own`
-ruff	dm/tools/tests/test_nsp_incremental.py	B023	1	Function definition does not bind loop variable `roots`
-ruff	dm/tools/tests/test_nsp_incremental.py	B023	1	Function definition does not bind loop variable `sh`
 ruff	dm/tools/tests/test_nsp_nsz.py	F401	1	`sys` imported but unused
 ruff	dm/tools/tests/test_spin_waits.py	F401	1	`sys` imported but unused
 ruff	scripts/bench.py	B023	1	Function definition does not bind loop variable `ok`

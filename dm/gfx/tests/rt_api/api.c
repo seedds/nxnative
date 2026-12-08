@@ -1,5 +1,5 @@
 // Synthetic CPU routing/ABI fixture. The Python runner inserts the production
-// HLE regions verbatim; only the recorder and backend are test-only spies.
+// HLE regions verbatim with test-only spies for the backend and recording.
 #define mtl_rt_program_set spy_rt_program_set
 #define mtl_rt_group_handle spy_rt_group_handle
 #include "nvn_obj.h"
@@ -27,13 +27,15 @@ _Noreturn static void die(const char *format,...) {
     fprintf(stderr,"unexpected fatal\n");exit(90);
 }
 
-static int initialized, raster_calls, backend_calls, init_result=1, backend_result=1;
+static int initialized, raster_calls, backend_calls, device_untracks, init_result=1, backend_result=1;
 static int count_seen;
 static uint32_t trace_seen, callable_seen, flags_seen;
 static uint64_t serial_to_assign=123;
 static const NVNshaderData *modules_seen;
 static NVNdevice *device_seen;
 static prog_t *program_seen;
+static unsigned program_records;
+static prog_t recorded_program;
 static int32_t indices_seen[3];
 static uint8_t handle_prefix[16]={1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16};
 static pthread_mutex_t g_sub_mu=PTHREAD_MUTEX_INITIALIZER;
@@ -50,12 +52,22 @@ static NVNboolean h_nvnProgramInitialize(NVNprogram *program,NVNdevice *device) 
 static NVNboolean h_nvnProgramSetShaders(NVNprogram *program,int n,const NVNshaderData *shaders) {
     (void)program;raster_calls++;count_seen=n;modules_seen=shaders;return 1;
 }
+static void program_track_device(const NVNprogram *program, const NVNdevice *device) {
+    CHECK((const prog_t *)program == program_seen && device == NULL);
+    device_untracks++;
+}
 int mtl_rt_program_set(prog_t *program,int n,const NVNshaderData *modules,uint32_t trace,uint32_t callable,uint32_t flags) {
     require_submit_lock();
     backend_calls++;program_seen=program;count_seen=n;modules_seen=modules;
     trace_seen=trace;callable_seen=callable;flags_seen=flags;
     if(backend_result)program->serial=serial_to_assign;
     return backend_result;
+}
+const prog_t *own_prog_record(const prog_t *program) {
+    CHECK(program == program_seen);
+    program_records++;
+    recorded_program = *program;
+    return &recorded_program;
 }
 void mtl_rt_group_handle(const prog_t *program,const int32_t indices[3],void *out16) {
     require_submit_lock();
@@ -96,6 +108,7 @@ static void builder(void) {
     CHECK(h_nvnProgramBuilderGetShaders(b)==raster && h_nvnProgramBuilderGetShaderCount(b)==2);
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==1 && raster_calls==1 && backend_calls==0);
     CHECK(initialized==1 && device_seen==&device && count_seen==2 && modules_seen==raster);
+    CHECK(program_records == 0);
 
     h_nvnProgramBuilderSetShaders(b,0,NULL);
     h_nvnProgramBuilderSetRayTracingModules(b,3,modules);
@@ -110,10 +123,13 @@ static void builder(void) {
     CHECK(program_seen==(prog_t *)&program && modules_seen==modules && modules_seen[0].data==0x123456789);
     CHECK(count_seen==3 && trace_seen==1 && callable_seen==0 && flags_seen==0x81000000u);
     CHECK(((prog_t *)&program)->serial==123);
+    CHECK(program_records == 1 && recorded_program.serial == 123);
     backend_result=0;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && ((prog_t *)&program)->serial==0);
+    CHECK(device_untracks == 1);
     backend_result=1;serial_to_assign=0;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0); // No fake success from a backend without a serial.
+    CHECK(device_untracks == 2);
     serial_to_assign=123;init_result=0;
     int before=backend_calls;
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && backend_calls==before);
@@ -125,6 +141,7 @@ static void builder(void) {
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && backend_calls==before);
     h_nvnProgramBuilderSetRayTracingModules(b,1,NULL);
     CHECK(h_nvnProgramInitializeFromBuilder(&program,b)==0 && backend_calls==before);
+    CHECK(program_records == 1);
 }
 
 static void group(void) {

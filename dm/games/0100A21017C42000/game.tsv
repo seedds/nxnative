@@ -1,0 +1,43 @@
+# Another Crab's Treasure 2.0.001.6, Unity 2020.3.48f1 IL2CPP, Nintendo SDK 16.2.4.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100A21017C42000
+program_id	0100A21017C42000
+
+# ---- App ----
+name	Another Crab's Treasure
+ipa	AnotherCrabsTreasure.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v655360	2.0.001.6	main=807a2202464d445b25618092ce47802c	subsdk0=091bc184412bfb0ec5e395eafa4f7dd1	sdk=12f161039300861f1054371f0e36b8c9
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.bank:.dat:.png:.resource:.unity3d:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource for virtual address memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# The 3.14 GiB StandardAllocator reservation leaves little room for Unity's later regions.
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# Match the near-zero depth mode the game selects in NVN.
+depth_mode	zero
+# The opening camera follows elapsed time at 30 and 60 FPS.
+present_interval	display
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	Another Crab's Treasure shaders

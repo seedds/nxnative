@@ -1,0 +1,33 @@
+# Pokémon LeafGreen Version 1.0.0, Nintendo SDK 20.5.19.
+
+# ---- Identity ----
+title_id	010034D02340E000
+program_id	010034D02340E000
+
+# ---- App ----
+name	Pokémon LeafGreen Version
+ipa	PokemonLeafGreenVersion.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v0	1.0.0	main=a8dd9bcc29745ae5be9635a11a42dcbd	subsdk0=cd3cc7e5082efeca93bd5d39ff3c17b9	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is the GLSLC compiler used at boot.
+modules	main subsdk0 sdk
+romfs_marker	LeafGreen_e.gba
+zip_store	.gba:.metallib
+
+# ---- Memory ----
+# The startup check measured a 3.14 GiB heap request. This partition leaves 3.25 GiB for the heap.
+mem_reserve	0x140000000
+mem_alias	0x50000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x200000
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	Pokémon LeafGreen Version shaders

@@ -1,0 +1,42 @@
+# LEGO MARVEL Super Heroes 1.0.1, Nintendo SDK 9.3.1, NVN.
+
+# ---- Identity ----
+title_id	01006F600FFC8000
+program_id	01006F600FFC8000
+
+# ---- App ----
+name	LEGO® MARVEL Super Heroes
+ipa	LegoMarvelSuperHeroes.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v65536	1.0.1	main=5d769abcad9f2743805a77e138efc900	subsdk0=0e0956c8d8d7489bf178e9efd9055a3b	subsdk1=5a7ada8dd7447c10aa244944f64d0aff	sdk=ad3fdfbd62a5f4b082d385ffe420d440
+package	v65536
+shader_versions	v65536
+
+# ---- Files ----
+# subsdk0 is GLSLC and subsdk1 is NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	GAME.DAT
+zip_store	.dat:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The 3.14 GiB boot heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+# The game sets near = 0 at startup. Build offline pipeline bases for that depth mode.
+depth_mode	zero
+
+# ---- Frame rate ----
+# GameFramework steps by elapsed time. Present once per display refresh.
+fps_target	60
+present_interval	display
+
+# ---- Shader split ----
+shader_groups	/=romfs
+shader_note	LEGO® MARVEL Super Heroes shaders

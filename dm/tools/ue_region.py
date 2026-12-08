@@ -93,18 +93,18 @@ def plt_stubs(img, text_end, name):
     return out
 
 def find(img, text_end, ro_off, data_off):
-    """(gate site, size register, the instruction to make mov x1, xS or None, reason) when the chain holds; (None, None, None, why not) otherwise, with why starting '[RED] ' when the
+    """(gate site, size register, the instruction to make mov x1, xS or None, reservation bl offset, reason) when the chain holds; (None, None, None, None, why not) otherwise, with why starting '[RED] ' when the
     option is there but the reservation is not found (the engine would ask for its whole default)"""
-    if img.find(OPTION, ro_off, data_off) < 0: return None, None, None, 'no engine region option'
+    if img.find(OPTION, ro_off, data_off) < 0: return None, None, None, None, 'no engine region option'
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     from nso_syms import defined
     from capstone import Cs, CS_ARCH_ARM64, CS_MODE_ARM
     md = Cs(CS_ARCH_ARM64, CS_MODE_ARM); md.detail = True
     syms = defined(img)
     sym = syms.get('nninitStartup')
-    if not sym: return None, None, None, '[RED] Unreal\'s engine region option but no nninitStartup symbol'
+    if not sym: return None, None, None, None, '[RED] Unreal\'s engine region option but no nninitStartup symbol'
     stubs = plt_stubs(img, text_end, ALLOCATE)
-    if not stubs: return None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
+    if not stubs: return None, None, None, None, '[RED] Unreal\'s engine region option but no nn::os::AllocateAddressRegion import'
     word = lambda a: struct.unpack_from('<I', img, a)[0]
     target = lambda a: a + (((word(a) & 0x3FFFFFF) ^ 0x2000000) - 0x2000000) * 4
     # Function starts: the targets of every bl and the defined symbols. A function here runs from its start to the next one (many have no FDE: DRAGON QUEST VII Reimagined's
@@ -126,9 +126,9 @@ def find(img, text_end, ro_off, data_off):
             if got: found.append((p, start, *got))
             else: why.append(f'{p:#x}: {no}')
     if len(found) != 1:
-        return None, None, None, f'[RED] Unreal\'s engine region: {len(found)} reservations in nninitStartup ({", ".join(f"{f:#x}" for f in fns)})' + ''.join(f'; {x}' for x in why)
+        return None, None, None, None, f'[RED] Unreal\'s engine region: {len(found)} reservations in nninitStartup ({", ".join(f"{f:#x}" for f in fns)})' + ''.join(f'; {x}' for x in why)
     call, start, off, s, x1_mov = found[0]
-    return off, s, x1_mov, f'Unreal\'s engine region: reserved at {call:#x} in nninitStartup\'s {start:#x}, its size stored from x{s} at {off:#x}' + (f', x1 set from it at {x1_mov:#x}' if x1_mov is not None else '')
+    return off, s, x1_mov, call, f'Unreal\'s engine region: reserved at {call:#x} in nninitStartup\'s {start:#x}, its size stored from x{s} at {off:#x}' + (f', x1 set from it at {x1_mov:#x}' if x1_mov is not None else '')
 
 if __name__ == '__main__':
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
@@ -136,5 +136,5 @@ if __name__ == '__main__':
     for path in sys.argv[1:]:
         try: m = nso.read(path)
         except nso.Error as e: print(f'{path}\t-\t{e}'); continue
-        off, s, x1_mov, why = find(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0])
+        off, s, x1_mov, call, why = find(bytes(m.image), m.text_end, m.segments[1][0], m.segments[2][0])
         print(f'{path}\t{m.build_id[:16].hex()}\t{why}')

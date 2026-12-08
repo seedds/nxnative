@@ -24,6 +24,30 @@ class Adjacent(unittest.TestCase):
         self.assertEqual([v[1:] for v in found], [('cs', ctl, code)])
         self.assertEqual(log.getvalue(), '')
 
+    def test_control_first_relocations_choose_the_referenced_code(self):
+        ctl, instructions = compute()
+        code = ss.CS_MAGIC + bytes(0xfc) + instructions
+        ctl = bytearray(ctl)
+        struct.pack_into('<2I', ctl, 0x700, len(code), len(code))
+        ctl = bytes(ctl)
+        neighbour = instructions + bytes(0x100)
+        image = bytearray(0x3000)
+        struct.pack_into('<I', image, 4, 0x20)
+        struct.pack_into('<i', image, 0x24, 0x10)
+        struct.pack_into('<6Q', image, 0x30, 36, 0x80, 35, 16, 0, 0)
+        struct.pack_into('<2Q', image, 0x80, 0x100, 0x108)
+        struct.pack_into('<5Q', image, 0x100, 0x2000, 0x1000, 0, len(ctl), len(code))
+        image[0x1000:0x1000 + len(code)] = code
+        image[0x2000 - len(neighbour):0x2000] = neighbour
+        image[0x2000:0x2000 + len(ctl)] = ctl
+
+        found = ss.raw_shaders(bytes(image), 'main')
+        self.assertEqual([v[1:] for v in found], [('cs', ctl, code)])
+
+        struct.pack_into('<Q', image, 0x118, len(ctl) - 8)
+        found = ss.raw_shaders(bytes(image), 'main')
+        self.assertEqual([v[1:] for v in found], [('cs', ctl, neighbour)])
+
     def test_separate_code_copied_by_address(self):
         ctl, code = fz.VS
         ctl = bytearray(ctl)
@@ -33,13 +57,14 @@ class Adjacent(unittest.TestCase):
         struct.pack_into('<I', ctl, 0x20, len(ctl))
         d = bytearray(0x1000 + len(code))
         d[0x1000:] = code
-        # ADRP x1, +4096 / ADD x1, x1, #0 / MOV w2, #size / BL.
-        seq = (0xb0000001, 0x91000021, 0x52800002 | len(code) << 5, 0x94000000)
-        struct.pack_into('<4I', d, 0x80, *seq)
+        # ADRP x1, +4096 / ADD x1, x1, #0 / MOV w2, #size / MOV x21, x27 / BL.
+        seq = (0xb0000001, 0x91000021, 0x52800002 | len(code) << 5, 0xaa1b03f5, 0x94000000)
+        struct.pack_into('<5I', d, 0x80, *seq)
         self.assertEqual(ss.referenced_shader_copy(d, bytes(ctl), [0x70]), ('vs', bytes(ctl), code))
-        struct.pack_into('<I', d, 0x8c, 0xaa0503e1)   # MOV x1, x5 overwrites the source before the call
-        struct.pack_into('<I', d, 0x90, 0x94000000)
-        self.assertIsNone(ss.referenced_shader_copy(d, bytes(ctl), [0x70]))
+        for reg in (1, 2):
+            with self.subTest(reg=reg):
+                struct.pack_into('<I', d, 0x8c, 0xaa1b03e0 | reg)   # MOV overwrites the source or length before the call
+                self.assertIsNone(ss.referenced_shader_copy(d, bytes(ctl), [0x70]))
 
     def test_graphics_before_and_after(self):
         ctl, code = fz.VS

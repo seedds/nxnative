@@ -35,6 +35,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Presentation ----
+# The game uses elapsed time for its updates. Its two-refresh NVN interval caps the field at 30 fps, so follow the display at 60.
+present_interval	display
+fps_target	60
+
 # ---- Shader split (shader_split.py; GLSLC outputs in the G2S containers of Data/NX/Shader/*.g1s, ShaderOriginal/*.fpo / *.cpo, the elixir archives, PostEffect/pe_pack.elixir.gz in Gust's chunked zlib, and main) ----
 shader_groups	/Data/=data /Event/=event /Saves/=saves /Script/=script /DLC/=dlc
 shader_note	Atelier Ryza: Ever Darkness & the Secret Hideout DX shaders

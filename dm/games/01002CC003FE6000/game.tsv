@@ -1,0 +1,39 @@
+# Starlink: Battle for Atlas 1.0.6 (v393216), Ubisoft Snowdrop on NVN, SDK 6.4.0.
+
+# ---- Identity ----
+title_id	01002CC003FE6000
+program_id	01002CC003FE6000
+
+# ---- App ----
+name	Starlink: Battle for Atlas
+ipa	StarlinkBattleForAtlas.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v393216	1.0.6	main=13c816f2a273653cbcd3de1fe7c34941	sdk=e29be8ad6778527aa248310d0c71a8a5
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	onward/sdf/nx/data/sdf-B-1000.sdfdata
+zip_store	.sdfdata:.sdftoc:.metallib
+
+# ---- Memory ----
+# Snowdrop reserves 12 GiB at startup. The live regions reached alias +13.78 GiB in the Mac address check.
+mem_reserve	0x428000000
+mem_alias	0x400000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0xc00000
+
+# ---- Graphics ----
+depth_mode	zero
+shader_groups	/onward/=onward
+shader_note	Starlink: Battle for Atlas shaders
+
+# ---- Frame rate ----
+# Snowdrop's default frame limit comes from the NVN present interval.
+fps_target	60
+present_interval	display

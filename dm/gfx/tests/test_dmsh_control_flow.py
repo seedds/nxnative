@@ -1,12 +1,15 @@
 #!/usr/bin/env python3
-"""Control flow through the offline translator (dmsh_xlate, arch sm86): forward jumps must not come out as loops, and a jump table must stop where the next one starts.
+"""Control flow through the offline translator (dmsh_xlate): forward jumps must not come out as loops, and jump tables must stop at their own bounds.
 A loop the program does not have costs Metal's compilers dearly: Splatoon Raiders' uber shaders, with neither fix, took hours in the front end and crashed the GPU compiler.
 Needs DMSH_TEST_XLATE (the translator) like the other translator tests."""
 import json, os, re, struct, subprocess, sys, tempfile, unittest
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parents[1] / 'tools'
+sys.path.insert(0, str(Path(__file__).resolve().parent))   # sibling fixtures also need to resolve when unittest runs from the repository root
 sys.path.insert(0, str(TOOLS)); import dmsh_chain   # noqa: E402  (the chain's MSL version)
+from test_dmsh_ldc_offset import code as maxwell_code, mov32i, s2r_tid_x, sts   # noqa: E402
+from test_dmsh_maxwell_ftz import EXIT as MAXWELL_EXIT, NOP   # noqa: E402
 SIZE = 16   # an instruction's bytes
 PT = 7      # the predicate that is always true
 EXIT = (0x000fea0003800000, 0x000000000000794d)   # hi, lo
@@ -37,16 +40,27 @@ def assemble(insts):
     return b''.join(struct.pack('<QQ', lo, hi) for hi, lo in insts)
 
 
+def maxwell_address(index):
+    return 8 * (index + index // 3 + 1)
+
+
+def maxwell_branch(opcode, index, target, pred=PT, ra=0):
+    offset = target - (maxwell_address(index) + 8)
+    return opcode << 52 | (offset & 0xffffff) << 20 | pred << 16 | ra << 8 | 0xf
+
+
 @unittest.skipUnless(os.environ.get('DMSH_TEST_XLATE'), 'set DMSH_TEST_XLATE to the offline translator')
 class ControlFlow(unittest.TestCase):
-    def translate(self, insts, c1=b''):
+    def translate(self, insts, c1=b'', *, maxwell=False):
         with tempfile.TemporaryDirectory(prefix='control_flow_') as d:
-            work = Path(d); (work / 'k.bin').write_bytes(assemble(insts))
-            job = [dict(key='k', stage='cs', arch='sm86', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, nvn2_cs=[0, 0, 3, 0x40, 0], c1=c1.hex())]
+            work = Path(d); (work / 'k.bin').write_bytes(maxwell_code(*insts) if maxwell else assemble(insts))
+            options = dict(shared=0x1000) if maxwell else dict(arch='sm86', nvn2_cs=[0, 0, 3, 0x40, 0])
+            job = [dict(key='k', stage='cs', code=str(work / 'k.bin'), tex={}, img={}, attr={}, fout={}, local=[32, 1, 1], debug=True, c1=c1.hex(), **options)]
             (work / 'jobs.json').write_text(json.dumps(job))
             r = subprocess.run([os.environ['DMSH_TEST_XLATE'], str(work / 'jobs.json'), d], capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             self.assertTrue((work / 'k.spv').exists(), r.stdout + r.stderr)
+            self.notes = json.loads((work / 'k.res.json').read_text())['notes']
             sys.path.insert(0, str(TOOLS)); import dmsh_geometry
             dmsh_geometry.flatten_sets(work / 'k.spv')
             r = subprocess.run([str(TOOLS / 'spirv_cross_bin/spirv-cross'), '--msl', '--msl-version', dmsh_chain.MSL_VERSION, '--msl-argument-buffers', str(work / 'k.spv')], capture_output=True, text=True)
@@ -55,6 +69,29 @@ class ControlFlow(unittest.TestCase):
 
     def assert_no_loop(self, msl):
         self.assertNotRegex(msl[msl.index('kernel void main0'):], r'\bdo\b|\bwhile\b|\bfor\b')
+
+    def maxwell_switch(self, alternate=NOP):
+        # Both paths to the minimum can use the limit from the entry block. The other operand is a runtime uniform.
+        jump_over_alternate = maxwell_branch(0xe24, 1, maxwell_address(3), pred=0)
+        minimum = 0x4c20038004b70504 | 9 << 34   # IMNMX.U32 R4, R5, c[9][0x12c], PT
+        shift = 0x3848000000270404               # SHL R4, R4, 2
+        load = 0xef94001000470403                # LDC.B32 R3, c[1][R4 + 4]
+        branch_table = maxwell_branch(0xe25, 6, 0, ra=3)
+        program = [mov32i(5, 2), jump_over_alternate, alternate, minimum, shift, load, branch_table]
+        for offset in (0, 4, 8, 12):
+            program.extend([sts(4, offset), MAXWELL_EXIT])
+        # A code-looking word in the next constant must stay out of the jump table.
+        c1 = struct.pack('<5I', 0, *(maxwell_address(i) for i in (7, 9, 11, 13)))
+        return program, c1
+
+    def test_maxwell_switch_bound_from_the_register_operand(self):
+        msl = self.translate(*self.maxwell_switch(), maxwell=True)
+        self.assertFalse(any('BRX' in note for note in self.notes), self.notes)
+        self.assertEqual(len(re.findall(r'== (?:\w+\()?\d+', msl)), 2, msl)
+
+    def test_maxwell_switch_does_not_use_a_limit_clobbered_on_one_path(self):
+        self.translate(*self.maxwell_switch(s2r_tid_x(5)), maxwell=True)
+        self.assertTrue(any('Failed to find targets for BRX' in note for note in self.notes), self.notes)
 
     def test_jump_into_what_follows_the_if(self):
         # if (!P0) { if (P1) goto M; work; goto N; }  L: work;  M: work;  N: exit. The goto to N moves out of the if, and an else around L and M would leave the goto to M only a loop

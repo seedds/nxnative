@@ -389,7 +389,7 @@ class ParallelRewrite(Tree):
                     if Path(path).name.startswith('rewrite_'): _opened.append(fh)
                     return fh
                 with mock.patch.object(regress, 'rewriter_key', return_value=f'rev-{ignore}'), mock.patch.object(regress, 'say'), \
-                     mock.patch.object(regress, 'open', create=True, side_effect=track_open):
+                     mock.patch.object(regress.proc_group, 'open', create=True, side_effect=track_open):
                     with self.assertRaises(regress.HarnessError):
                         regress.modules_for(tree, g, True, 2)
                 tmp = next((self.dir / 'nsp/game-work/regress/patched').glob('*/*.partial.*'))
@@ -432,7 +432,7 @@ class ParallelRewrite(Tree):
             if Path(path).name.startswith('rewrite_'): opened.append(fh)
             return fh
         with mock.patch.object(nsp, 'PROG', nsp.Progress('off')), mock.patch.object(nsp, 'collect_nros', return_value={}), \
-             mock.patch.object(nsp, 'patch_files', return_value=[]), mock.patch.object(nsp, 'open', create=True, side_effect=track_open), \
+             mock.patch.object(nsp, 'patch_files', return_value=[]), mock.patch.object(nsp.proc_group, 'open', create=True, side_effect=track_open), \
              contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaises(nsp.BuildError):
                 nsp.rewrite(Path(sys.executable), repo, exe, out, {'FAKE_MODE': 'fail_with_sibling_worker', 'WORKER_IGNORE': '1'}, logs, g)
@@ -444,6 +444,74 @@ class ParallelRewrite(Tree):
         self.assertFalse((partial / 'late_from_worker').exists())
         time.sleep(0.9)
         self.assertFalse((partial / 'late_from_worker').exists())
+
+    def test_run_parallel_clamps_jobs_and_tracks_progress(self):
+        seen_done = []
+        proc_group.run_parallel(
+            ['a', 'b'], 0,
+            lambda x: [sys.executable, '-c', f'print({x!r})'],
+            lambda x: self.dir / f'job_{x}.log',
+            on_done=seen_done.append, poll=0.02,
+        )
+        self.assertEqual(seen_done, [1, 2])
+        self.assertEqual((self.dir / 'job_a.log').read_text().strip(), 'a')
+        self.assertEqual((self.dir / 'job_b.log').read_text().strip(), 'b')
+
+    def test_run_parallel_interrupt_sends_sigint_reaps_groups_and_closes_logs(self):
+        opened, real_open = [], open
+        def track_open(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            opened.append(fh)
+            return fh
+        sigs, fired, real_sleep, pids = [], False, time.sleep, []
+        orig_stop_all = proc_group.stop_all
+        def spy_stop_all(groups, sig=signal.SIGTERM):
+            sigs.append(sig)
+            return orig_stop_all(groups, sig)
+        def interrupt_once(secs):
+            nonlocal fired
+            if not fired:
+                fired = True
+                pids.append(self.wait_ready())
+                raise KeyboardInterrupt
+            real_sleep(secs)
+        with mock.patch.object(proc_group, 'open', create=True, side_effect=track_open), \
+             mock.patch.object(proc_group, 'stop_all', side_effect=spy_stop_all), \
+             mock.patch.object(proc_group.time, 'sleep', side_effect=interrupt_once):
+            with self.assertRaises(KeyboardInterrupt):
+                proc_group.run_parallel(
+                    ['a'], 1,
+                    lambda _: self.cmd('--child', 'ignore', fifo=True),
+                    lambda x: self.dir / f'int_{x}.log',
+                    poll=0.02,
+                )
+        w, c = pids[0]
+        self.assertEqual(sigs, [signal.SIGINT])
+        self.assert_gone(w, c)
+        self.assertTrue(opened and all(f.closed for f in opened))
+
+    def test_run_parallel_spawn_failure_reaps_started_group_and_closes_logs(self):
+        opened, real_open, pids = [], open, []
+        def track_open(path, *a, **k):
+            fh = real_open(path, *a, **k)
+            opened.append(fh)
+            return fh
+        def make_cmd(item):
+            if item == 'a':
+                return self.cmd('--child', 'ignore', fifo=True)
+            pids.append(self.wait_ready())
+            raise RuntimeError('boom')
+        with mock.patch.object(proc_group, 'open', create=True, side_effect=track_open):
+            with self.assertRaisesRegex(RuntimeError, 'boom'):
+                proc_group.run_parallel(
+                    ['a', 'b'], 2, make_cmd,
+                    lambda x: self.dir / f'spawn_{x}.log',
+                    poll=0.02,
+                )
+        w, c = pids[0]
+        self.assert_gone(w, c)
+        self.assertEqual(len(opened), 2)
+        self.assertTrue(all(f.closed for f in opened))
 
 
 def proc_status(pid):   # a process's state from its proc_bsdinfo: gone, zombie, stopped or running

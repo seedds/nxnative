@@ -50,6 +50,7 @@ static void mii_default(mii_charinfo *c, int gender, int index) {
     c->glass_color = 8; c->glass_scale = 4; c->glass_y = 10;
     c->mole_scale = 4; c->mole_x = 2; c->mole_y = 20;
 }
+void dm_mii_default_charinfo(void *out) { mii_default(out, 0, 0); }   // an amiibo's owner (hle_sdk16.c)
 
 // The console's Mii database, from the player's own console: <DM_SYSTEM_DIR>/save/8000000000000030/MiiDatabase.dat, the mii service's system save as the Switch and the Switch 2 keep it
 // (Switch 2 program 0400000000000039 mounts that save as "mii" and reads mii:/MiiDatabase.dat). The file is 0x1a98 bytes: "NFDB", 100 StoreData of 0x44 bytes, the version (1) at +0x1a94,
@@ -95,7 +96,6 @@ static int mii_db_parse(const uint8_t *b, size_t size, mii_charinfo *out) {
 // The Miis made in the host's stand-in for the editor (AppendMii), kept for every game in <system folder>/host/MiiDatabase.dat so that a Mii made once is there at the next start, as on a
 // console; the player's console file is never written. The host's own format: "DMMI", the version (1), the count, 2 bytes of zeros, then the CharInfos
 enum { MII_HOST_HEAD = 8 };
-const char *dm_system_dir(char *buf, size_t n);   // hle_fs.c: $DM_SYSTEM_DIR, default $DM_ROOT/run/platform/system
 static int mii_host_path(char *p, size_t n) { char t[1024]; return snprintf(p, n, "%s/host/MiiDatabase.dat", dm_system_dir(t, sizeof t)) < (int)n; }
 // <0: not the host's database; else the Miis read into out (room for max)
 static int mii_host_parse(const uint8_t *b, size_t size, mii_charinfo *out, int max) {

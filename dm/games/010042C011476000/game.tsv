@@ -1,0 +1,34 @@
+# Unrailed! 1.0.12 (Switch), SDK 16.2.6. FNA / NativeAOT-NX, FNA3D on OpenGL 4.6, FMOD.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010042C011476000
+program_id	010042C011476000
+
+# ---- App ----
+name	Unrailed!
+ipa	Unrailed.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v655360	1.0.12	main=4d2c11390f674616f108d2686bf679fe	subsdk2=220d36873cbb6d5dc39a9a37127ea80d	sdk=a5cb2175cad2ca2afdd4c13577dbd079
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+# The host answers EGL and GL. The NVIDIA Vulkan and OpenGL drivers (subsdk0 and subsdk1) stay unloaded.
+modules	main subsdk2 sdk
+romfs_marker	Content/sounds/Master Bank.bank
+zip_store	.bank:.dat:.dds:.otf:.png:.webm:.xnb:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+# Leave room in the 4.375 GiB alias for the regions allocated after the 40 GiB StandardAllocator request.
+stdalloc_cap	0xc0000000
+
+# ---- Shaders ----
+shader_note	Unrailed! assembles GLSL at run time (gl_capture.tsv)

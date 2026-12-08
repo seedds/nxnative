@@ -1,0 +1,32 @@
+# LEGO CITY UNDERCOVER 1.0.2 on Switch. Nintendo SDK 1.3.1, NVN.
+
+title_id	01003A30012C0000
+program_id	01003A30012C0000
+name	LEGO® CITY UNDERCOVER
+ipa	LegoCityUndercover.ipa
+app_category	public.app-category.games
+
+build	v131072	1.0.2	main=669f6e70c268f748adf8422b16291ef5	subsdk0=3612d66d30dbd18d6cce211138c88eec	subsdk1=45e9265eeb138d2b4428df0c5f8ff88d	subsdk2=8a052b6dfd9b1515a85882ad8699869d	subsdk4=ad84f543dad22836a94c58daae35ea3a	sdk=9f841a6521ca02a184ce694c3e242519
+package	v131072
+shader_versions	v131072
+
+# subsdk0 is NVN, subsdk1 is GLSLC, subsdk2 is nn::sf and subsdk4 is NintendoSDK_movie.
+modules	main subsdk0 subsdk1 subsdk2 subsdk4 sdk
+romfs_marker	GAME.DAT
+zip_store	.dat:.mp4:.metallib
+
+# The NPDM declares zero system resource. The 3.14 GiB boot heap fits in the 3.25 GiB heap region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# The game selects NVN near = 0 during device setup.
+depth_mode	zero
+shader_groups	.DAT/=romfs
+shader_note	LEGO CITY UNDERCOVER shaders
+
+# The game advances by elapsed time. Use one display tick per frame at 60 Hz.
+fps_target	60
+present_interval	display

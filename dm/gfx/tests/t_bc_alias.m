@@ -69,6 +69,88 @@ static void store(id<MTLTexture> t, id<MTLBuffer> src, int x0, int y0, int x1, i
     enc_b_copy_buffer_texture(blit(), src, (NSUInteger)(y0 * BLOCKS + x0) * BLOCK, BLOCKS * BLOCK, BLOCKS * BLOCKS * BLOCK, MTLSizeMake((NSUInteger)(x1 - x0), (NSUInteger)(y1 - y0), 1), t, 0, 0, MTLOriginMake((NSUInteger)x0, (NSUInteger)y0, 0));
 }
 
+static id<MTLBuffer> cube_blocks(id<MTLTexture> t, unsigned level, unsigned face) {
+    NSUInteger w = W >> level, row = (w / 4) * BLOCK, size = (w / 4) * row;
+    id<MTLBuffer> out = buffer(size);
+    run(^(id<MTLBlitCommandEncoder> b) {
+        [b copyFromTexture:t sourceSlice:face sourceLevel:level sourceOrigin:MTLOriginMake(0, 0, 0) sourceSize:MTLSizeMake(w, w, 1)
+                  toBuffer:out destinationOffset:0 destinationBytesPerRow:row destinationBytesPerImage:size];
+    });
+    return out;
+}
+
+static void check_cube(NvProg *pr) {
+    static uint8_t storage[6 * W * W * 2];
+    tex_t bc = tex2d(NVN_FORMAT_BPTC_UFLOAT, W, storage), alias = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage);
+    bc.d.target = NVN_TEXTURE_TARGET_CUBEMAP;
+    alias.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    bc.d.depth = alias.d.depth = 6;
+    bc.d.levels = alias.d.levels = 2;
+    nvn_tex_layout(&bc.d, &bc.L); nvn_tex_layout(&alias.d, &alias.L);
+    mtl_tex_init(&bc); mtl_tex_init(&alias);
+    mtl_reg_tex(4, &bc, NULL);
+    view_t mip = {.set_levels = 1, .base_level = 1, .nlevels = 1};
+    mtl_reg_tex(5, &alias, NULL); mtl_reg_tex(6, &alias, &mip);
+    { tex_t pair; CHECK(bcp_find(&alias, &pair) && pair.serial == bc.serial, "a cubemap alias matches its BC6H storage"); }
+    id<MTLTexture> mbc = tex_mtl(&bc);
+    id<MTLBuffer> p0 = buffer((BLOCKS * BLOCKS + 5) * BLOCK), p1 = pattern(137);
+    for (NSUInteger i = 0; i < p0.length; i++) ((uint8_t *)p0.contents)[i] = (uint8_t)(55 + i * 7);
+    mtl_sub_begin();
+    S.img[5][0] = 5; image_prepare(pr, 0x20);
+    S.img[5][0] = 6; image_prepare(pr, 0x20);
+    CHECK(g_nbcp == 1, "the two mip bindings share one pending cubemap alias");
+    id<MTLTexture> ma = bcp_have(&alias);
+    for (unsigned face = 0; face < 6; face++) {
+        enc_b_copy_buffer_texture(blit(), p0, face * BLOCK, BLOCKS * BLOCK, 0, MTLSizeMake(BLOCKS, BLOCKS, 1), ma, face, 0, MTLOriginMake(0, 0, 0));
+        enc_b_copy_buffer_texture(blit(), p1, face * BLOCK, (BLOCKS / 2) * BLOCK, 0, MTLSizeMake(BLOCKS / 2, BLOCKS / 2, 1), ma, face, 1, MTLOriginMake(0, 0, 0));
+    }
+    bcp_flush();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the cubemap writes complete");
+    for (unsigned face = 0; face < 6; face++) {
+        id<MTLBuffer> base = cube_blocks(mbc, 0, face);
+        CHECK(!memcmp(base.contents, (uint8_t *)p0.contents + face * BLOCK, base.length), "base mip reaches its matching BC6H face");
+        id<MTLBuffer> got = cube_blocks(mbc, 1, face);
+        CHECK(!memcmp(got.contents, (uint8_t *)p1.contents + face * BLOCK, got.length), "nonzero mip reaches its matching BC6H face");
+    }
+    S.img[5][0] = 2;
+}
+
+static void check_array(NvProg *pr) {
+    // A 2D array compressed texture (BC3, 4 layers, 2 mips) written through a 2D array RGBA32UI alias (Kunitsu-Gami's terrain clipmap arrays)
+    static uint8_t storage[4 * W * W * 2];
+    tex_t bc = tex2d(NVN_FORMAT_RGBA_DXT5, W, storage), alias = tex2d(NVN_FORMAT_RGBA32UI, BLOCKS, storage);
+    bc.d.target = alias.d.target = NVN_TEXTURE_TARGET_2D_ARRAY;
+    bc.d.depth = alias.d.depth = 4;
+    bc.d.levels = alias.d.levels = 2;
+    nvn_tex_layout(&bc.d, &bc.L); nvn_tex_layout(&alias.d, &alias.L);
+    mtl_tex_init(&bc); mtl_tex_init(&alias);
+    mtl_reg_tex(7, &bc, NULL);
+    view_t mip = {.set_levels = 1, .base_level = 1, .nlevels = 1};
+    mtl_reg_tex(8, &alias, NULL); mtl_reg_tex(9, &alias, &mip);
+    { tex_t pair; CHECK(bcp_find(&alias, &pair) && pair.serial == bc.serial, "a 2D array alias matches its BC3 2D array storage"); }
+    id<MTLTexture> mbc = tex_mtl(&bc);
+    id<MTLBuffer> p0 = buffer((BLOCKS * BLOCKS + 4) * BLOCK), p1 = pattern(73);
+    for (NSUInteger i = 0; i < p0.length; i++) ((uint8_t *)p0.contents)[i] = (uint8_t)(29 + i * 5);
+    mtl_sub_begin();
+    S.img[5][0] = 8; image_prepare(pr, 0x20);
+    S.img[5][0] = 9; image_prepare(pr, 0x20);
+    CHECK(g_nbcp == 1, "the two mip bindings share one pending 2D array alias");
+    id<MTLTexture> ma = bcp_have(&alias);
+    for (unsigned layer = 0; layer < 4; layer++) {
+        enc_b_copy_buffer_texture(blit(), p0, layer * BLOCK, BLOCKS * BLOCK, 0, MTLSizeMake(BLOCKS, BLOCKS, 1), ma, layer, 0, MTLOriginMake(0, 0, 0));
+        enc_b_copy_buffer_texture(blit(), p1, layer * BLOCK, (BLOCKS / 2) * BLOCK, 0, MTLSizeMake(BLOCKS / 2, BLOCKS / 2, 1), ma, layer, 1, MTLOriginMake(0, 0, 0));
+    }
+    bcp_flush();
+    CHECK(mtl_wait(mtl_sub_commit(), 5000000000ull), "the 2D array alias writes complete");
+    for (unsigned layer = 0; layer < 4; layer++) {
+        id<MTLBuffer> base = cube_blocks(mbc, 0, layer);
+        CHECK(!memcmp(base.contents, (uint8_t *)p0.contents + layer * BLOCK, base.length), "base mip reaches its matching BC3 2D array layer");
+        id<MTLBuffer> got = cube_blocks(mbc, 1, layer);
+        CHECK(!memcmp(got.contents, (uint8_t *)p1.contents + layer * BLOCK, got.length), "nonzero mip reaches its matching BC3 2D array layer");
+    }
+    S.img[5][0] = 2;
+}
+
 int main(void) { @autoreleasepool {
     mtl_init();
     static uint8_t storage[W * W], other[BLOCKS * BLOCKS * BLOCK];   // the compressed texture's guest storage (BC3: one byte per texel), and storage nothing else shares
@@ -211,6 +293,9 @@ int main(void) { @autoreleasepool {
     CHECK(zero, "the scissored zero clear reaches the compressed texture's blocks");
     CHECK(blocks_eq(b6, b5, 3, 5, BLOCKS, BLOCKS) && blocks_eq(b6, b5, 0, 0, BLOCKS, 5), "and the rest stays");
     R.has_rt = 0; R.rt.n = 0; R.rt.color[0] = NULL; R.has_sc = 0;
+
+    check_cube(pr);
+    check_array(pr);
 
     printf("t_bc_alias: %d checks, %d failed\n", checks, failed);
     return failed != 0;

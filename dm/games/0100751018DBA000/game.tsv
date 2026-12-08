@@ -1,0 +1,34 @@
+# WITCH ON THE HOLY NIGHT 1.0.3 (v196608), Nintendo SDK 14.3.0, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100751018DBA000
+program_id	0100751018DBA000
+
+# ---- App ----
+name	WITCH ON THE HOLY NIGHT
+ipa	WitchOnTheHolyNight.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v196608	1.0.3	main=59886436b329250bd0b9be87fe4ad5ab	subsdk0=1da80b86dbec7b78d16ed8f10c688606	subsdk1=c781dd63daf0ddcdb9975da50a198f93	sdk=2aef2cffb104ee7c9e212fd2f4c731e9
+package	v196608
+shader_versions	v196608
+
+# ---- Files ----
+# subsdk0 provides GLSLC and subsdk1 provides NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	jallpachd.mrg
+zip_store	.bfsar:.mp4:.mrg:.otf:.ttf:.metallib
+
+# ---- Memory ----
+# Standard 4 GB partition for a title without a system resource.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader split ----
+shader_groups	/shader/=shader
+shader_note	WITCH ON THE HOLY NIGHT shaders

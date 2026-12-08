@@ -1,6 +1,6 @@
 # Kirby and the Forgotten Land (`01004D300C5AE000`)
 
-Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engine on NintendoWare (G3d, Font, Fxt) with `nn::atk2` sound and NEX online. Modules `main`, `subsdk0` (NintendoSDK_movie 11.4.0) and `sdk`; no other profile ships these `sdk` and `subsdk0` builds. Plays on the Mac at 30 fps, as on the Switch: the online and difficulty prompts, the 1080p opening movie, the beach and the walk through Point of Arrival with its guide movies, the reveal of the city, inhaling a Blade Knight for the Sword ability, fights with Awoofies and Bronto Burts, the title screen and continuing a file. An unsigned IPA is built; iOS is untested.
+Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engine on NintendoWare (G3d, Font, Fxt) with `nn::atk2` sound and NEX online. Modules `main`, `subsdk0` (NintendoSDK_movie 11.4.0) and `sdk` (both SDK modules are unique to this profile). Plays on the Mac through the online and difficulty prompts, the 1080p opening movie, Point of Arrival with its guide movies, the reveal of the city, inhaling a Blade Knight for the Sword ability, fights with Awoofies and Bronto Burts, the title screen and continuing a file. See [Frame rate](#frame-rate) for the native 60 fps gameplay mode. An unsigned IPA was built for the original profile. iOS is untested.
 
 ## What it needs
 
@@ -9,9 +9,9 @@ Update 1.1.0 (v65536) over the base game, SDK 11.4.0. HAL Laboratory's own engin
 | 4 GB block: `mem_reserve 0x100000000`, `mem_alias 0x10000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000` | [`game.tsv`](game.tsv) | no system resource; 256 MB in front + 256 MB alias region + 256 MB stack region + 3.25 GB heap region. See [Memory](#memory) |
 | `modules main subsdk0 sdk` | `game.tsv` | `subsdk0` is the movie library: the opening and ending movies and the guide movies |
 | `shader_groups /gfx/=gfx /ptcl/=ptcl /lyt/=lyt /shader/=shader` | `game.tsv` | the shaders are BNSH archives in HAL's `.cmp` containers; see [Files and shaders](#files-and-shaders) |
+| Native 60 fps scene mode | [`basil_defaults.tsv`](basil_defaults.tsv) | the packer changes the scene controller's initial mode in its private RomFS image |
+| BaseSystem initialization before dependent Info setup | `dm/tools/engine_patches.py` | engine-wide HAL Basil rule: `Scn.Step.Modules.Initialize()` queues `InitializeBaseSystem`, `InitializeInfo` and `InitializeDecor` in one parallel batch while Info setup reads managers that BaseSystem creates; see [Audio / scene setup](#audio) |
 | Node area cut and 2 MB alignment of large regions (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `b39add63…` | [Pokémon Legends: Arceus](../01001F5010DFA000/README.md)'s build, cut by the SDK-wide rules; this game has no virtual address memory and never reaches them |
-
-No code of the game is cut, and no run-time key is set. The game asks for present interval 1 and paces itself at 30 fps.
 
 ## Memory
 
@@ -36,12 +36,18 @@ No code of the game is cut, and no run-time key is set. The game asks for presen
 
 ## Frame rate
 
-- **Current:** 30 fps on the Mac, as on the Switch (`power` lines: 28–30 fps; frame interval p99 33.6 ms in play). The game sets present interval 1 and paces its frames itself. CPU about one core and 5–5.6 W on an Apple M6 in Point of Arrival.
+The game presents at interval 1 and chooses its own timing. The Basil `Scn.Step.PerformanceCtrl` constructor selects `Fps30`, and `Reset()` passes the selected rate to `App.PerfVfrSetting.SetTargetFps`. The packer selects `Fps60` as the initial mode. The engine still owns the variable step, the smoothing settings and any later scene-specific mode changes.
+
+The rule has **game** binding. The older Basil archive format in `basil/Scn.bin` has a named unit directory, and the same compiled controller matches on 1.0.0 and 1.1.0. If its implementation changes, packing keeps the original settings. Dream Buffet uses different scene timing rules on the same engine.
+
+On an Apple M6 (macOS 27.2.1, Xcode 27.2 build 27B52), two fresh 1.1.0 runs used the same offline Spring-Breeze route through the opening. During 20 seconds standing on the playable beach in Point of Arrival, stock displayed 601 frames (30.0 fps) and the packed build displayed 1,200 (60.0 fps). The median and p99 display intervals fell from 33.33 to 16.67 ms. The native setter computed a refresh divisor of 2 for 30 fps and 1 for 60 fps. All 11 simulation-step samples per run were two 60 Hz ticks stock and one tick with the new default, giving approximately one game second per real second in both runs. The in-game pause menu opened on both builds after the sample.
+
+Mac runtime testing at 60 fps covers the opening and beach on 1.1.0. The 1.0.0 base was checked at packing. Later stages and iOS remain open at 60 fps.
 
 ## Audio
 
 - `nn::atk2` through an audio renderer (96 voices, 14 effects, one sink). 131,543 of the first 132,000 rendered frames were not silent.
-- **Current, open: with the silent sink the game often crashes right after Continue.** On the Mac's default output (no `DM_AUDIO`, or `DM_AUDIO=0` as `regress.py` runs it), `A` on the title's Continue crashed 7 boots of 11 within 4 s, during the load: `CRASH sig=11 addr=0 pc=main+0x6da824 lr=main+0x6dabf8`, on a job worker (priority 46, backtrace `main+0x6dabf8 main+0x803cd4 main+0x6a69e4 main+0x6d9e80 main+0x78a5b8`), with Continue pressed at 20 s or 26 s, an empty or a full pipeline archive, this host or the one the game was brought up with. With `DM_AUDIO=1` (Core Audio output) 3 boots of 3 reached the beach. The cause is not known: what the null pointer is and why the silent sink's pacing exposes it (2026-10-27).
+- **Resolved ([issue #450](https://github.com/seedds/nxnative/issues/450), [issue #3803](https://github.com/seedds/nxnative/issues/3803)): `main+0x6da824` crash during scene setup (after Continue or cutscenes).** On the Mac's silent sink (`DM_AUDIO=0`), `A` on the title's Continue crashed 7 boots of 11 within 4 s (`CRASH sig=11 addr=0 pc=main+0x6da824 lr=main+0x6dabf8`, job worker priority 46, `bt: main+0x80877c main+0x61b298 main+0x6dabf8 main+0x803cd4 main+0x6a69e4 main+0x6d9e80 main+0x78a5b8 main+0x78a1d0 main+0x78a7c4 main+0x808a64 sdk+0x349d98 sdk+0x3501d4 dm_thread_enter+0x18`), and the same crash still reproduced with `DM_AUDIO=1` after cutscenes (#450) and on scene setup (#3803). Audio was not the cause (`DM_AUDIO=1` only shifted timing): `Scn.Step.Modules.Initialize()` in `basil/Scn.bin` queues `InitializeBaseSystem`, `InitializeInfo` and `InitializeDecor` into `Parallel.Manager` in one parallel batch with no dependency barrier, the exact same HAL Basil engine race as [Kirby's Dream Buffet](../0100A8E016236000/README.md#intro-transition-initialization-dependency). `InitializeInfo` runs `Scn.Step.Info.Manager.Setup()` → `MissionClearNotice.MasterImpl.OnSetup(UiSys.Master)` → `NoticePart.StateWait()` → `IsNeedToShortenShowTime()`, which loads `modules._sfxManager.__bf_SceneSwitchSfxCtrl` (field offset 0, Basil VM opcode `0x52` at `main+0x6da824`, `lr=main+0x6dabf8` from `UiSys.Manager.Extension<Scn.Step.Modules>()`) before `InitializeBaseSystem` assigns `_sfxManager` (six other `Scn.Step.Info.*` setup paths also read `InitializeBaseSystem`-created managers). Fixed by the shared engine-wide rule in `dm/tools/engine_patches.py` (**engine** binding): wrapping `Parallel.Manager.Add` so that queuing `(Scn.Step.Modules, "InitializeBaseSystem")` immediately runs the game's own `ExecuteAndWait` before the caller submits `InitializeInfo` and `InitializeDecor` in parallel. Complete-function fingerprints match both 1.0.0 (`Add` `main+0x650488`, `ExecuteAndWait` `main+0x650568`, task runner `main+0x78530c`) and 1.1.0 (`main+0x651a98`, `main+0x651b78`, `main+0x78a49c`), with VM argument slots at `[vm + 0x80]`. Checked 2026-12-07 on an Apple M4 Pro (1.1.0): delaying `InitializeBaseSystem` in a scratch binary reproduced the exact `pc=main+0x6da824 lr=main+0x6dabf8` crash and all 13 backtrace frames unpatched, and survived cleanly past `ser=3584` and beach load (600+ frames) with the engine patch; an unperturbed `DM_AUDIO=0` silent-sink run with compiled Title+Beach shaders also reached the beach cleanly (33.33 ms p50, zero missing-shader or gameplay red lines). Reporter retest on #3803 (Mac17,5 8 GB) and mid-game cutscene route remain open.
 
 ## Mac routes
 
@@ -49,7 +55,7 @@ No code of the game is cut, and no run-time key is set. The game asks for presen
 - A fresh save, through `DM_CTL`: the online prompt is up about 20 s after boot: `Left`, `A` (Do Not Use), `A`; the difficulty: `Right`, `A` (Spring-Breeze Mode). The game saves here, then plays the opening movie and the beach scene (about 75 s) and gives control on the beach.
 - With that save, the title shows Continue about 25 s after boot; `A` puts Kirby on the beach. Forward (`LUp`) leads to the first guide movie in about 15 s; the path then turns right past a rock, crosses a ravine under a plank (float up on the right with `A`) and runs forward between trees to the city reveal, then right past the building's base to the first Blade Knight.
 - A `DM_CTL` press replaces the one being held: send the next key only after the hold ends.
-- `smoke.tsv` (for `scripts/regress.py`) starts from that save, kept as `saves/beach` in the NSP folder. Run it with `--env DM_AUDIO=1` until the [crash after Continue with the silent sink](#audio) is fixed.
+- `smoke.tsv` (for `scripts/regress.py`) starts from that save, kept as `saves/beach` in the NSP folder.
 
 ## Testing
 

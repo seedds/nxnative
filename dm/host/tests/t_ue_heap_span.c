@@ -30,7 +30,19 @@ static void *free_small_blocks(void *arg) {
     return NULL;
 }
 static void test_freed_small_blocks(void) {
-    enum { kept = 64, grown = 4096, limit = FREED_MAX, more = FREED_RING * 4 };
+    enum { kept = 64, grown = 4096, limit = FREED_MAX };
+    // Size-class ring table covers [0, FREED_SLOTS) with contiguous power-of-two rings up to FREED_MAX
+    assert((16u << (FREED_CLASSES - 1)) == FREED_MAX);
+    unsigned off = 0;
+    for (unsigned c = 0; c < FREED_CLASSES; c++) {
+        unsigned len = (unsigned)k_freed_ring[c].mask + 1;
+        assert(k_freed_ring[c].off == off && len > 0 && (len & (len - 1)) == 0);
+        off += len;
+    }
+    assert(off == FREED_SLOTS);
+    assert(freed_class(0) == 0 && freed_class(1) == 0 && freed_class(16) == 0);
+    assert(freed_class(17) == 1 && freed_class(32) == 1 && freed_class(33) == 2 && freed_class(64) == 2);
+    assert(freed_class(65) == 3 && freed_class(128) == 3 && freed_class(16384) == 10 && freed_class(16385) == 11 && freed_class(FREED_MAX) == 11);
     uint8_t *freed = m_Malloc(NULL, kept, 0);
     memset(freed, 0xa5, kept);
     m_Free(NULL, freed);
@@ -58,9 +70,32 @@ static void test_freed_small_blocks(void) {
     memset(tiny, 0x6d, 8);
     assert(m_Realloc(NULL, tiny, 0, 0) == NULL);
     assert_filled(tiny, 8, 0x6d);
-    // The per-thread ring holds a bounded number of blocks: the oldest is really freed
-    for (unsigned i = 0; i < more; i++) m_Free(NULL, m_Malloc(NULL, 128, 0));
-    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING);
+    // Other size classes cannot evict a freed block in its own class (16 B across 32/64/128/4096 B, and 128 B across 16/256/4096 B)
+    m_Trim(NULL);
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);
+    uint8_t *tiny_pinned = m_Malloc(NULL, 16, 0);
+    memset(tiny_pinned, 0x4d, 16);
+    m_Free(NULL, tiny_pinned);
+    uint8_t *mid_pinned = m_Malloc(NULL, 128, 0);
+    memset(mid_pinned, 0x5e, 128);
+    m_Free(NULL, mid_pinned);
+    const size_t noise[] = { 32, 64, 256, 4096 };
+    for (unsigned i = 0; i < 256; i++) {
+        size_t sz = noise[i & 3];
+        uint8_t *tmp = m_Malloc(NULL, sz, 0);
+        memset(tmp, 0x11, sz);
+        m_Free(NULL, tmp);
+    }
+    assert_filled(tiny_pinned, 16, 0x4d);
+    assert_filled(mid_pinned, 128, 0x5e);
+    // Each class ring holds a bounded number of blocks: the oldest is really freed
+    m_Trim(NULL);
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);
+    unsigned cap16 = (unsigned)k_freed_ring[0].mask + 1;
+    for (unsigned i = 0; i < cap16 * 2; i++) m_Free(NULL, m_Malloc(NULL, 16, 0));
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= cap16);
+    for (unsigned i = 0; i < 256; i++) m_Free(NULL, m_Malloc(NULL, 128, 0));
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_SLOTS);
     // A block over the limit is not kept
     size_t before = blocks_in_zone();
     m_Free(NULL, m_Malloc(NULL, limit + 4096, 0));
@@ -73,8 +108,8 @@ static void test_freed_small_blocks(void) {
     for (uintptr_t i = 0; i < 4; i++) assert(!pthread_create(&threads[i], NULL, free_small_blocks, (void *)i));
     for (unsigned i = 0; i < 4; i++) assert(!pthread_join(threads[i], NULL));
     assert_filled(pinned, kept, 0x9b);
-    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_RING);
-    // Trim drains the calling thread's ring back to the zone
+    assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() <= FREED_SLOTS);
+    // Trim drains the calling thread's rings back to the zone
     m_Trim(NULL);
     assert(!COUNTS_ZONE_BLOCKS || blocks_in_zone() == 0);
 }

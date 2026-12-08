@@ -33,6 +33,14 @@ int front_window_covered(void);
 // lays the picture out in that shape instead of 16:9, so a profile with screen_aspect under DM_SCREEN_ASPECT (1920x1344) fills a 1.43:1 screen and touches map onto the picture
 // as drawn. Before the first call the picture is 16:9. Called from the present thread; the front end switches to its main thread and does not block
 void front_picture_shape(int w, int h);
+// HDR output (DM_HDR=1 or 2; nvn_mtl.m, HDR output). front_layer_hdr: the layer the present wants, 0 SDR (BGRA8Unorm in kCGColorSpaceSRGB, set when the layer is made and
+// whenever it leaves HDR, never left to the format's default or NULL), 1 HDR for both HDR routes (RGBA16Float, wantsExtendedDynamicRangeContent, kCGColorSpaceExtendedLinearSRGB
+// on any screen); change format, colour space and extended range in one CATransaction with actions disabled; never an RGBA16Float layer without a colour space; no EDR metadata.
+// front_edr_poll: read the screen's EDR headroom and hand it to mtl_present_edr (nvn_mtl.h). Both are called from the present thread; the front end switches to its main thread
+// and does not block. The present takes its route from the drawable's actual format and, as its last step before presenting, drops a drawable whose format the layer no longer has;
+// a change that lands after that check can still show one frame at the wrong brightness
+void front_layer_hdr(int mode);
+void front_edr_poll(void);
 // Progress screen of the first-start prepare step (nvn_mtl.m warm_prepare: "Preparing shaders" while the pipelines of the prewarm lists are built before the game's first frame):
 // title and done of total shown over the game's view (a dark screen, the title, a bar and a count), updated on each call; title NULL hides it. Any thread; the front end switches to its main
 // thread and does not block. Nothing is shown without a window
@@ -60,12 +68,29 @@ int front_ctrl_support(int min, int max);
 typedef struct { int slot, open; char nickname[33]; } front_user;
 enum { FRONT_USER_CANCEL = -1, FRONT_USER_CREATE = -2, FRONT_USER_SKIP = -3 };
 int front_user_select(const front_user *users, int count, int allow_create, int allow_skip);
+// Default item index for pickers with an initial selection (e.g. macOS popup, where indices
+// 0..count-1 are users and index count is "Add user" when allow_create is non-zero):
+// prefer the first listed user who is not already open; if every listed user is open,
+// prefer "Add user" (index count) when allowed, else fall back to 0 (-1 if nothing is listed).
+static inline int front_user_default_index(const front_user *users, int count, int allow_create) {
+    if (count < 0) return -1;
+    if (count == 0) return allow_create ? 0 : -1;
+    if (!users) return -1;
+    for (int i = 0; i < count; i++) if (!users[i].open) return i;
+    return allow_create ? count : 0;
+}
+// Error applet (hle_err.c: nn::err Show calls): the main thread shows a native dialog with title (the error code or heading) and text (the game's message, or a short fallback),
+// both valid UTF-8 taken as literal text, and blocks the calling guest thread until the player dismisses it. Returns 1 when closed, or -1 with no window / unable to present.
+// On macOS a Quit button also ends the game (like the console's Home button over an error applet, so a repeated error cannot trap the player). A front end that does not implement
+// this gets hle_err.c's weak default (-1: nothing shown, log line only)
+int front_message(const char *title, const char *text);
 
 // Early start of host loading (main.c): reading the NSO / relocation / forced takeover / prefetch start are moved to a background thread, in parallel with the front end (UIKit launch chain, Metal view);
 // the dm_main / main called afterwards waits for it to finish. For call timing and preconditions see the comments in main.c (set DM_ROMFS and the other environment variables and the cwd first; arguments identical item by item to those of the later main).
 void dm_host_preload_start(int argc, char **argv);
-// iOS: names the loaded image that carries the game's embedded module sections (loader.c map_image, nro_pieces), for an app that links them into a framework it dlopens from its signed bundle.
-// Set it before dm_host_preload_start, once: the loader reads it on the preload thread and at every later NRO load. Not set, they are read from the executable
+// iOS: names the loaded image that carries the game's embedded sections (modules and NROs in loader.c map_image / nro_pieces, and any embedded JIT image in hle_jit.c jit_map_image),
+// for an app that links them into a framework it dlopens from its signed bundle. Set it before dm_host_preload_start, once: the loader reads it on the preload thread and at every later NRO load.
+// Not set (or NULL), they are read from the image that holds the host (executable or framework); the host's own registration tables always come from the host image.
 void dm_set_game_image_header(const void *mh);
 
 // Touchscreen (implemented by the host's hle_touch.c; called by the iOS / Mac front end): whenever the set of touch points changes (down / move / up / cancel) the whole set is pushed once; n = 0 = all lifted.

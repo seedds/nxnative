@@ -34,7 +34,7 @@ class PsoGPU(unittest.TestCase):
     def test_rejected_tokens(self):
         for rows in ('pso_gpu\tnone\n',                     # none is not a value: absence of the key says no archive of its own
                      'pso_mtl4\ton\npso_gpu\tg18p none\n', 'pso_gpu\tx g18p!\n', 'pso_gpu\tg14s g15s g16s g17p g18p\n',
-                     'pso_gpu\tapplegpu_g19p,x\n'):
+                     'pso_gpu\tapplegpu_g19p,x\n', 'pso_gpu\tg\n', 'pso_gpu\tapplegpu_none\n'):
             rc, out = header(rows)
             self.assertNotEqual(rc, 0, rows)
             self.assertIn(': pso_gpu takes 1-4 whitespace-separated GPU architectures', out, rows)
@@ -70,10 +70,6 @@ class UpscalerKeys(unittest.TestCase):
         self.assertEqual(macros(None), none)
         self.assertEqual(macros(MAP.split('cs_other.bin')[0]), none)
         self.assertEqual(macros(MAP), ['#define DM_GAME_UPSCALER_KEYS "7629d857a0a93833,805f2de96bd6d78d,c2fc2ddd604c25e7,c56db3d5a0f1b5af,ddc729bcdb4c8df9,fa3033d05c0a41d6"', '#define DM_GAME_UPSCALER_N 6'])
-
-
-if __name__ == '__main__':
-    unittest.main()
 
 
 class BuildModules(unittest.TestCase):
@@ -187,3 +183,73 @@ class ShaderCovers(unittest.TestCase):
             for v in cov:
                 self.assertIn(v, builds, f'{g.id}: shader_covers {v} is not a registered build')
                 self.assertNotIn(v, sv, f'{g.id}: shader_covers repeats shader_versions {v}')
+
+
+class RepositoryProfileTables(unittest.TestCase):
+    GENERATED_SPLIT_TABLES = (
+        'shader_map.tsv',
+        'shader_map.tsv.conflicts.tsv',
+        'shader_facts.tsv',
+        'shader_pairs.tsv',
+        'pso_pairs.tsv',
+        'geo_pairs.tsv',
+        'mesh_pairs.tsv',
+        'bf_want.tsv',
+    )
+
+    def test_repository_profiles_omit_generated_shader_tables_and_plain_manifests(self):
+        forbidden = (*self.GENERATED_SPLIT_TABLES, 'pso_manifest.tsv')
+        found = []
+        for d in sorted((REPO / 'dm/games').iterdir()):
+            if not d.is_dir(): continue
+            for name in forbidden:
+                if (d / name).exists():
+                    found.append(f'dm/games/{d.name}/{name}')
+        self.assertEqual(
+            found,
+            [],
+            'generated shader split tables belong in <id>_build/profile/<id>/ and prewarm manifests must be pso_manifest.tsv.gz: '
+            + ', '.join(found),
+        )
+
+
+class SnowdropPools(unittest.TestCase):
+    def header_text(self, rows):
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, ID).mkdir()
+            (Path(d, ID) / 'game.tsv').write_text(TSV + rows)
+            out = Path(d, ID) / 'game.h'
+            r = subprocess.run([sys.executable, str(GAME), 'header', ID, str(out)],
+                               env={**os.environ, 'DM_GAMES_DIR': d}, capture_output=True, text=True)
+            return r.returncode, (r.stderr + r.stdout).strip(), (out.read_text() if out.exists() else '')
+
+    def test_default_custom_and_invalid(self):
+        rc, out, text = self.header_text('')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x80000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_512K 0x20000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text)
+
+        rc, out, text = self.header_text('snowdrop_pools\t1024\t256\t768\n')
+        self.assertEqual((rc, out), (0, ''))
+        self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x40000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_512K 0x10000000ull', text)
+        self.assertIn('#define DM_GAME_SNOWDROP_64K 0x30000000ull', text)
+
+        for bad in ('2048\t512', '2048\t512\t2048', '0\t512\t512', 'a\tb\tc'):
+            rc, out, _ = self.header_text(f'snowdrop_pools\t{bad}\n')
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn('snowdrop_pools takes', out, bad)
+
+    def test_the_two_mario_rabbids_profiles(self):
+        sys.path.insert(0, str(REPO / 'dm/games'))
+        import game
+        for gid in ('0100317013770000', '010067300059A000'):
+            text = game.header(game.load(gid))
+            self.assertIn('#define DM_GAME_SNOWDROP_LARGE 0x80000000ull', text, gid)
+            self.assertIn('#define DM_GAME_SNOWDROP_512K 0x20000000ull', text, gid)
+            self.assertIn('#define DM_GAME_SNOWDROP_64K 0x50000000ull', text, gid)
+
+
+if __name__ == '__main__':
+    unittest.main()

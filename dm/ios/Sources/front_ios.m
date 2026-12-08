@@ -4,22 +4,32 @@
 // The host runs on the big-stack thread started by main.m; front_run runs the guest directly on the calling thread.
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <Photos/Photos.h>
+#import <ImageIO/ImageIO.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <Metal/Metal.h>
 #import <AVFAudio/AVFAudio.h>
 #include <errno.h>
 #include <stdatomic.h>   // g_screen_hz: read on the main thread, used from the render thread (front_screen_max_fps)
+#include <unistd.h>
 #include "front.h"
+#include "session_events.h"
+#import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
 #include "haptics_apple.h"
 #include "save_sync.h"
+#include "account_users.h"
+#include "dm_lan_peers.h"
 #import "CloudSaves.h"
 
 void dm_gamepad_active(void);
+void dm_gamepad_inactive(void);
 #import "DmLayout.h"
 #import "DmGameMenu.h"
 #import "DmRotation.h"
+#include "ios_audio_channels.h"
 
 void front_ios_boot(void);
 int front_ios_boot_ok(void);
@@ -27,6 +37,7 @@ const char *front_ios_boot_message(void);   // main.m: why a build that keeps th
 const char *front_ios_device_check(void);   // main.m: why this device cannot run the games (its GPU has no BC textures; NULL = supported)
 bool front_ios_hud_enabled_from_saved_choice(void);   // main.m: the saved choice enabled Metal's HUD at launch
 bool dm_show_launcher(void *view_controller, void (*done)(void));   // Launcher.swift: false = no launcher (no dm/launcher.json, or DM_LAUNCHER=0)
+void dm_prewarm_upload_schedule(void);
 
 static CAMetalLayer *g_layer;
 static void front_ios_notify_setup(void);
@@ -47,7 +58,8 @@ static UILabel *front_ios_fps_label(void);
             [(UIView *)environment setNeedsLayout];
         }];
         CAMetalLayer *l = (CAMetalLayer *)self.layer;
-        l.device = MTLCreateSystemDefaultDevice(); l.pixelFormat = MTLPixelFormatBGRA8Unorm;
+        l.device = MTLCreateSystemDefaultDevice();
+        front_hdr_layer_apply(l, 0);   // the game's sRGB bytes, labelled as such (HDR output, below)
         l.contentsScale = MAX(self.traitCollection.displayScale, 1); l.framebufferOnly = NO; l.opaque = YES;
         self.backgroundColor = UIColor.blackColor;
     }
@@ -90,7 +102,8 @@ static void tv_attach(void);
 @property (nonatomic, strong) UILabel *fps;
 @property (nonatomic) BOOL launched;
 @property (nonatomic, strong) id tv;   // the TV scene accessory's registration (iOS 27)
-@property (nonatomic) BOOL fill;   // DM_PICTURE_FIT=fill: in landscape the picture covers the screen, its edges cropped (DmLayout.h dm_layout_picture)
+@property (nonatomic) BOOL customPicture;   // DM_VIEWPORT_CUSTOM: custom landscape viewport (DmLayout.h dm_layout_custom_picture)
+@property (nonatomic) CGFloat pictureScale, pictureX, pictureY;
 @property (nonatomic) BOOL partiallyOpen;   // an iPhone Duo's hinge half open (UIHingeInteraction, iOS 27.1)
 @property (nonatomic) NSInteger hingeStatus;
 @property (nonatomic, copy) NSString *layoutLog;   // the last layout line logged
@@ -101,6 +114,12 @@ static void tv_attach(void);
 - (void)showFPS:(BOOL)on;
 @end
 static DmRootVC *g_root;
+static CGFloat picture_number(const char *value, CGFloat fallback) {
+    if (!value || !*value) return fallback;
+    char *end;
+    double n = strtod(value, &end);
+    return end != value && !*end && isfinite(n) ? n : fallback;
+}
 static CGFloat g_picture_aspect = DM_PICTURE_16_9;   // the presented picture's width / height (front_picture_shape); main thread
 static void launcher_done(void) { [g_root startGame]; }
 @implementation DmRootVC
@@ -152,10 +171,24 @@ static void launcher_done(void) { [g_root startGame]; }
 // The game view, the pad and the frame-rate counter are made once the launcher has set the switches they read (DM_SHOW_FPS, DM_METAL_HUD); the host's loading began at app launch (main.m)
 - (void)startGame {
     if (self.game) return;
+    const char *net = getenv("DM_NETWORK");
+    if (net && !strcmp(net, "lan")) {
+        dm_lan_apply_saved_peers();
+        dm_lan_discovery_start();   // A prompt still on screen does not hold the game or clear the player's choice.
+    }
     dm_cloud_saves_env();   // DM_SAVE_SYNC from the launcher's Cloud saves pick, before the game's first save mount reads it (CloudSaves.m, save_sync.h)
+    if (!getenv("DM_USER")) {   // saved account.user applies on DM_LAUNCHER=0 / multi-program launches too
+        NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:@"account.user"];
+        unsigned mask = dm_account_users_reload();
+        int slot = saved ? dm_account_parse_user_env(saved.UTF8String) : -1;
+        if (slot > 0 && (mask & (1u << slot))) {
+            char num[4]; snprintf(num, sizeof num, "%d", slot + 1);
+            setenv("DM_USER", num, 0);
+        }
+    }
     front_hud_env();   // apply the Play selection before the device check and game view (GitHub issue #840)
     const char *dev = front_ios_device_check();
-    if (dev) { [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
+    if (dev) { dm_session_events_end_boot_failed(); [self showHint:[NSString stringWithFormat:@"This device is not supported.\n%s", dev]]; return; }   // the host does not start
     {   // Picture shape "auto" (the launcher's Match screen): the app window's own shape when it is taller than 16:9 (an iPad's 4:3, an unfolded iPhone Duo's 1.43:1; loader.c
         // takes 1.3 to 1.77), else 16:9. The window's, not the screen's: on an iPad under Stage Manager or Split View the app does not fill the screen. Resolved here, before the
         // host writes the state page (main.c dm_fps_state_apply)
@@ -167,11 +200,14 @@ static void launcher_done(void) { [g_root startGame]; }
         }
     }
     dm_rotation_set(NULL);   // the launcher's pick (Play put it in the environment), a saved one with DM_LAUNCHER=0, or an env file's
-    self.fill = dm_picture_fill(getenv("DM_PICTURE_FIT"));
-    if (self.fill) LOG("front end: picture Fill (DM_PICTURE_FIT=fill), the 16:9 picture covers the screen in landscape and its edges are cropped");
-    self.view.clipsToBounds = YES;   // with Fill the game view is larger than the screen
+    const char *custom = getenv("DM_VIEWPORT_CUSTOM");
+    self.customPicture = custom && atoi(custom) != 0;
+    self.pictureScale = picture_number(getenv("DM_VIEWPORT_SCALE"), 1);
+    self.pictureX = picture_number(getenv("DM_VIEWPORT_X"), 0);
+    self.pictureY = picture_number(getenv("DM_VIEWPORT_Y"), 0);
     self.view.window.traitOverrides.preferredContentSizeCategory = UIContentSizeCategorySmall;   // UIKit draws the in-game menu (GameMenu.swift) in this window: it keeps one compact text size over the game, whatever the system's text size
     self.game = [[DmGameView alloc] initWithFrame:self.view.bounds];
+    dm_prewarm_upload_schedule();
     [self.view addSubview:self.game];
     g_layer = (CAMetalLayer *)self.game.layer;
     if (getenv("DM_METAL_HUD") && atoi(getenv("DM_METAL_HUD"))) { g_layer.developerHUDProperties = @{@"mode": @"default"}; LOG("front end: Metal performance HUD on (DM_METAL_HUD)"); }   // Apple's HUD over the game: frame rate, frame and GPU time, memory
@@ -204,10 +240,12 @@ static void launcher_done(void) { [g_root startGame]; }
     BOOL duoPortrait = b.size.height > b.size.width && (self.hingeStatus != 0 || !CGRectIsNull(division));
     UIEdgeInsets gameInsets = dm_game_safe_insets(b, self.view.safeAreaInsets, duoPortrait);
     BOOL onTV = self.game.superview != self.view;   // the TV's view lays the picture out; the phone is all pad
-    DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout_picture(dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect), b, self.fill, g_picture_aspect);
+    DmLayout layout = onTV ? dm_layout_pad_only(b) : dm_layout(b, gameInsets, self.partiallyOpen, division, g_picture_aspect);
+    if (!onTV && self.customPicture)
+        layout = dm_layout_custom_picture(layout, b, self.pictureScale, self.pictureX, self.pictureY);
     if (!onTV) self.game.frame = layout.game;
     layout.topSafeOnly = duoPortrait;
-    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : self.fill ? @"overlay, Fill" : @"overlay",
+    NSString *line = [NSString stringWithFormat:@"%@, hinge %ld%s, divisions %@, picture %@, controls %@", onTV ? @"pad only (picture on the TV)" : layout.separated ? @"split" : layout.customPicture ? @"overlay, Custom" : @"overlay",
                       (long)self.hingeStatus, self.partiallyOpen ? " (half open)" : "", regionLog, NSStringFromCGRect(layout.game), NSStringFromCGRect(layout.controls)];
     if (![line isEqualToString:self.layoutLog]) { self.layoutLog = line; LOG("front end: layout %s", line.UTF8String); }
     self.pad.frame = b;
@@ -315,8 +353,20 @@ void front_picture_shape(int w, int h) {   // front.h: the views take the presen
 // dock (the operation mode change notification); while a TV shows the picture the game stays docked, and the choice applies when the TV is unplugged
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
-    if (!strcmp(env, "DM_PICTURE_FIT")) {
-        if (value) { g_root.fill = dm_picture_fill(value); [g_root.view setNeedsLayout]; LOG("front end: picture %s (in-game menu)", g_root.fill ? "Fill" : "Fit"); }
+    if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
+        if (value) { g_root.customPicture = atoi(value) != 0; [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_SCALE")) {
+        if (value) { g_root.pictureScale = picture_number(value, 1); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_X")) {
+        if (value) { g_root.pictureX = picture_number(value, 0); [g_root.view setNeedsLayout]; }
+        return true;
+    }
+    if (!strcmp(env, "DM_VIEWPORT_Y")) {
+        if (value) { g_root.pictureY = picture_number(value, 0); [g_root.view setNeedsLayout]; }
         return true;
     }
     if (!strcmp(env, "DM_OPMODE")) {
@@ -424,15 +474,45 @@ int front_display_pixels(int *w, int *h) {   // the screen in pixels, landscape 
 // maximumFramesPerSecond says. Before the game view has a window: the app's own scene (UIScreen.mainScreen is deprecated in iOS 26). 0 until read
 static _Atomic int g_screen_hz;
 int front_screen_max_fps(void) { return atomic_load_explicit(&g_screen_hz, memory_order_relaxed); }
+static void hdr_screen_for(UIScreen *s);
 static void screen_refresh(void) {
     UIWindowScene *ws = (g_root.game ?: g_root.view).window.windowScene;
     if (!ws) for (UIScene *s in UIApplication.sharedApplication.connectedScenes)
         if ([s isKindOfClass:UIWindowScene.class] && [s.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) { ws = (UIWindowScene *)s; break; }
+    if (ws) hdr_screen_for(ws.screen);
     int hz = ws ? (int)ws.screen.maximumFramesPerSecond : 0, lpm = dm_low_power_now();
     if (hz <= 0) return;   // no screen yet: keep what was read
     if (lpm && hz > 60) hz = 60;
     int was = atomic_exchange_explicit(&g_screen_hz, hz, memory_order_relaxed);
     if (was && was != hz) LOG("front end: screen %d Hz → %d Hz%s", was, hz, lpm ? " (Low Power Mode)" : "");
+}
+// HDR output (front.h front_layer_hdr, front_edr_poll; nvn_mtl.m, HDR output). The layer the present asks for, applied on the main thread: as in front_mac.m, each layer labelled with the
+// colours its values are in, never left to the system's default: SDR is BGRA8Unorm in kCGColorSpaceSRGB (DmGameView sets it); HDR is RGBA16Float with extended range content and
+// no EDR metadata in kCGColorSpaceExtendedLinearSRGB, for both HDR routes (the present writes linear BT.709 values for a PQ window too, and its colours outside BT.709 as negative
+// values); leaving HDR sets kCGColorSpaceSRGB again, never NULL. The headroom of the screen the game view is on (the phone's, or a TV's) goes to the present on screen refresh (including before boot,
+// so a game querying HDR once at startup sees EDR) and every 32 presents while HDR is on: UIScreen's potentialEDRHeadroom and currentEDRHeadroom (iOS 16), which UIKit reads on the main thread and posts no notification for
+void mtl_present_edr(float potential, float live);   // nvn_mtl.h
+static _Atomic int g_hdr_want;   // the mode the present asked for (front.h): 0 SDR, 1 HDR
+static int g_hdr_mode;   // main thread: the mode the layer has
+static void hdr_screen_for(UIScreen *s) {   // main thread: the screen's headroom to the present
+    if (s) mtl_present_edr((float)s.potentialEDRHeadroom, (float)s.currentEDRHeadroom);
+}
+static void hdr_screen(void) { hdr_screen_for((g_root.game ?: g_root.view).window.windowScene.screen); }
+void front_layer_hdr(int mode) {
+    if (atomic_exchange(&g_hdr_want, mode) == mode) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        int m = g_hdr_want;
+        if (m == g_hdr_mode || !g_layer) return;
+        g_hdr_mode = m;
+        front_hdr_layer_apply(g_layer, m);
+        char b[96];
+        LOG("front end: %s, in %s", m ? "HDR layer (RGBA16Float, extended linear)" : "SDR layer (BGRA8Unorm)", front_hdr_space_name(g_layer.colorspace, b, sizeof b));
+        hdr_screen();
+    });
+}
+void front_edr_poll(void) {
+    static _Atomic int pending; if (atomic_exchange(&pending, 1)) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ atomic_store(&pending, 0); hdr_screen(); });
 }
 // Offline HTML pages (web_apple.m): the page's view goes over the game view and under the gamepad, which lets touches on no control through to it while the page is
 // shown (DmGamepad.m hitTest); the page takes them as a click on what they land on, and the gamepad and controllers drive it as on the Switch
@@ -561,6 +641,7 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
         UIViewController *vc = nil;
         for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class]) for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
         if (!vc) { dispatch_semaphore_signal(done); return; }
+        dm_gamepad_reset();
         [vc presentViewController:ac animated:YES completion:nil];
     });
     // The guest clock keeps running meanwhile, as on the Switch (hle_swkbd.c): a freeze here as well stopped Octopath Traveler 0's frame loop for as long as the box was up and made its sound stutter
@@ -569,6 +650,175 @@ int front_text_input(const char *title, const char *sub, const char *guide, cons
     if (!r) return 0;
     snprintf(out, out_cap, "%s", text.UTF8String ? text.UTF8String : "");
     return 1;
+}
+
+// Error applet dialog (front.h): a UIAlertController on the main thread while the guest thread waits until dismissed. OK only: an iOS app does not terminate itself, and the
+// player can leave a game repeating an error from the app switcher. Resets gamepad/touch inputs like front_user_select and guards vc.isBeingDismissed so a refused presentation never deadlocks.
+int front_message(const char *title, const char *text) {
+    if (!g_layer) return -1;
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    // stringWithUTF8String: both texts are UTF-8 (hle_err.c validates guest text) and taken as literal data; nil only on invalid UTF-8, shown empty.
+    NSString *t = (title ? [NSString stringWithUTF8String:title] : nil) ?: @"", *m = (text ? [NSString stringWithUTF8String:text] : nil) ?: @"";
+    __block int shown = 0;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = nil;
+        for (UIScene *s in UIApplication.sharedApplication.connectedScenes) if ([s isKindOfClass:UIWindowScene.class])
+            for (UIWindow *w in ((UIWindowScene *)s).windows) if (w.isKeyWindow) vc = w.rootViewController;
+        while (vc.presentedViewController) vc = vc.presentedViewController;
+        if (!vc || vc.isBeingDismissed) { dispatch_semaphore_signal(done); return; }
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:t message:m preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:^(UIAlertAction *x) { (void)x; dispatch_semaphore_signal(done); }]];
+        dm_gamepad_reset();
+        shown = 1;
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+    dispatch_semaphore_wait(done, DISPATCH_TIME_FOREVER);
+    return shown ? 1 : -1;
+}
+
+// Screenshots: the in-game menu's Take Screenshot, or a controller's Capture / Share button, captures the next presented frame asynchronously at the game's cropped presented
+// resolution (before screen scaling and without touch/menu overlays; SDR games skip the inverse tone map and PQ HDR games decode to SDR through present_route into BGRA8Unorm).
+// Saves directly to the Photos library (add-only permission requested on first use), falling back to DM_ALBUM_DIR (Documents/album/, visible in Files) if Photos is unavailable or denied.
+static UIView *g_shot_toast;
+static uint64_t g_shot_seq;
+static NSString *shot_fallback_dir(void) {
+    const char *env = getenv("DM_ALBUM_DIR");
+    if (env && *env) return @(env);
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    return docs.length ? [docs stringByAppendingPathComponent:@"album"] : nil;
+}
+static void shot_flash(void) {
+    UIView *host = g_root.view; if (!host) return;
+    UIView *f = [[UIView alloc] initWithFrame:host.bounds];
+    f.backgroundColor = UIColor.whiteColor; f.alpha = 0.55f; f.userInteractionEnabled = NO;
+    f.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [host addSubview:f];
+    [UIView animateWithDuration:0.35 animations:^{ f.alpha = 0.0f; } completion:^(BOOL done) { (void)done; [f removeFromSuperview]; }];
+}
+static void shot_toast(NSString *text, int flash) {
+    UIView *host = g_root.view; if (!host) return;
+    if (flash) shot_flash();
+    [g_shot_toast removeFromSuperview];
+    UILabel *label = [UILabel new]; label.text = text; label.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold]; label.textColor = UIColor.whiteColor;
+    UIImageView *icon = [[UIImageView alloc] initWithImage:[UIImage systemImageNamed:@"camera.fill"]]; icon.tintColor = UIColor.whiteColor;
+    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[icon, label]]; row.spacing = 8; row.alignment = UIStackViewAlignmentCenter;
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    UIView *pill = [UIView new]; pill.backgroundColor = [UIColor colorWithWhite:0 alpha:0.7]; pill.layer.cornerRadius = 20;
+    pill.userInteractionEnabled = NO; pill.translatesAutoresizingMaskIntoConstraints = NO;
+    [pill addSubview:row]; [host addSubview:pill];
+    UILayoutGuide *safe = host.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [row.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16], [row.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+        [row.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor], [pill.heightAnchor constraintEqualToConstant:40],
+        [pill.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:16], [pill.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-16]]];
+    g_shot_toast = pill; pill.alpha = 0.0f;
+    [UIView animateWithDuration:0.2 animations:^{ pill.alpha = 1.0f; }];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (g_shot_toast != pill) return;
+        [UIView animateWithDuration:0.3 animations:^{ pill.alpha = 0.0f; } completion:^(BOOL done) { (void)done; if (g_shot_toast == pill) { [pill removeFromSuperview]; g_shot_toast = nil; } }];
+    });
+}
+static void shot_toast_main(NSString *text, int flash) {
+    if ([NSThread isMainThread]) { shot_toast(text, flash); return; }
+    dispatch_async(dispatch_get_main_queue(), ^{ shot_toast(text, flash); });
+}
+static NSString *shot_save_fallback(NSString *tmp) {
+    NSFileManager *fm = [NSFileManager new];
+    NSString *dir = shot_fallback_dir();
+    if (!dir.length || ![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil]) {
+        unlink(tmp.fileSystemRepresentation);
+        return nil;
+    }
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateFormat = @"yyyy-MM-dd 'at' HH.mm.ss";
+    df.locale = [NSLocale localeWithLocaleIdentifier:@"en_US_POSIX"];
+    NSString *stamp = [df stringFromDate:NSDate.date];
+    const char *src = tmp.fileSystemRepresentation;
+    for (int n = 1; n <= 999; n++) {
+        NSString *name = n == 1 ? [NSString stringWithFormat:@"%@.png", stamp] : [NSString stringWithFormat:@"%@-%d.png", stamp, n];
+        NSString *dst = [dir stringByAppendingPathComponent:name];
+        if (link(src, dst.fileSystemRepresentation) == 0) { unlink(src); return dst; }
+        if (errno == EEXIST) continue;
+        if (errno == EXDEV) {
+            if ([fm copyItemAtPath:tmp toPath:dst error:nil]) { unlink(src); return dst; }
+            if ([fm fileExistsAtPath:dst]) continue;
+        }
+        break;
+    }
+    unlink(src);
+    return nil;
+}
+static void shot_finish_fallback(NSString *tmp, const char *why, int is_error) {
+    NSString *saved = shot_save_fallback(tmp);
+    if (saved) LOG("%sfront end: screenshot saved to Files (%s): %s", is_error ? "[RED] " : "", why, saved.fileSystemRepresentation);
+    else LOG("[RED] front end: screenshot not saved (%s; fallback write failed)", why);
+    shot_toast_main(saved ? @"Screenshot saved to Files" : @"Screenshot not saved", 0);
+}
+static void shot_import_photos(CGImageRef img) {
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingFormat:@"dm-screenshot-%@.png", NSUUID.UUID.UUIDString];
+    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)tmp.fileSystemRepresentation, (CFIndex)strlen(tmp.fileSystemRepresentation), false);
+    CGImageDestinationRef dst = url ? CGImageDestinationCreateWithURL(url, (__bridge CFStringRef)UTTypePNG.identifier, 1, NULL) : NULL;
+    if (dst) CGImageDestinationAddImage(dst, img, NULL);
+    BOOL wrote = dst && CGImageDestinationFinalize(dst);
+    if (dst) CFRelease(dst); if (url) CFRelease(url);
+    if (!wrote) {
+        unlink(tmp.fileSystemRepresentation);
+        LOG("[RED] front end: screenshot PNG encode failed (%zux%zu)", w, h);
+        shot_toast_main(@"Screenshot not saved", 0);
+        return;
+    }
+    // Guard against TCC SIGABRT in custom front ends or harnesses that omit NSPhotoLibraryAddUsageDescription
+    id usage = [NSBundle.mainBundle objectForInfoDictionaryKey:@"NSPhotoLibraryAddUsageDescription"];
+    if (![usage isKindOfClass:NSString.class] || ![usage length]) {
+        shot_finish_fallback(tmp, "NSPhotoLibraryAddUsageDescription missing from Info.plist", 0);
+        return;
+    }
+    void (^commit)(PHAuthorizationStatus) = ^(PHAuthorizationStatus st) {
+        if (st != PHAuthorizationStatusAuthorized && st != PHAuthorizationStatusLimited) {
+            shot_finish_fallback(tmp, "Photos add permission not granted", 0);
+            return;
+        }
+        [[PHPhotoLibrary sharedPhotoLibrary] performChanges:^{
+            [PHAssetChangeRequest creationRequestForAssetFromImageAtFileURL:[NSURL fileURLWithPath:tmp]];
+        } completionHandler:^(BOOL success, NSError *error) {
+            if (success) {
+                unlink(tmp.fileSystemRepresentation);
+                LOG("front end: screenshot saved to Photos (%zux%zu)", w, h);
+                shot_toast_main(@"Screenshot saved to Photos", 0);
+            } else {
+                shot_finish_fallback(tmp, error.localizedDescription.UTF8String ?: "Photos import failed", 1);
+            }
+        }];
+    };
+    PHAuthorizationStatus st = [PHPhotoLibrary authorizationStatusForAccessLevel:PHAccessLevelAddOnly];
+    if (st == PHAuthorizationStatusNotDetermined) [PHPhotoLibrary requestAuthorizationForAccessLevel:PHAccessLevelAddOnly handler:commit];
+    else commit(st);
+}
+static void shot_capture_cb(void *cgimage, void *ctx) {
+    uint64_t seq = (uint64_t)(uintptr_t)ctx;
+    if (!cgimage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (seq == g_shot_seq) shot_toast(@"Screenshot not saved", 0);
+        });
+        return;
+    }
+    CGImageRef img = CGImageRetain((CGImageRef)cgimage);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        shot_import_photos(img);
+        CGImageRelease(img);
+    });
+}
+void front_screenshot_take(void) {
+    if (![NSThread isMainThread]) { dispatch_async(dispatch_get_main_queue(), ^{ front_screenshot_take(); }); return; }
+    if (!g_root || !g_layer || UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    uint64_t seq = ++g_shot_seq;
+    shot_toast(@"Saving screenshot…", 1);
+    uint64_t cap = dm_gfx_capture_next(shot_capture_cb, (void *)(uintptr_t)seq);
+    // Cancel only if no frame presents within 3 s; once grab_capture pops the callback, cancel is a no-op and never races with the Photos permission alert.
+    if (cap) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dm_gfx_capture_cancel(cap);
+    });
 }
 
 // Save write failed (most likely the phone's storage is full): show a notice on the main thread without blocking the game. hle_fs.c calls this when a save transaction is refused or a mount has to fall back to read-only;
@@ -593,11 +843,21 @@ void front_save_failed(int err) {
 // the category is Playback, as a game's or media app's: the ring / silent switch does not mute it (the default SoloAmbient follows the switch, which silenced the game whenever the phone was on silent) and it still interrupts other apps' audio.
 // Set once at boot and again on return to the foreground (the system may reset it after an interruption)
 static int g_session_off;   // the last activation failed (another app or a call still held the session): tried again when the app becomes active
-// Six channels when the route takes them (HDMI, a multichannel interface or dock): the session's maximum is the route's, and it stays 2 on headphones, AirPods included.
-// Asked at activation and again on each route change (front_ios_audio_watch), since a preference does not carry from one route to the next
+// Default to stereo (2 channels, clamped to the route's maximum on mono routes): unlike macOS, iOS has no HDMI speaker-layout setting or API
+// (AVAudioSession.supportedOutputChannelLayouts is empty for HDMI), and many USB-C HDMI adapters and TVs advertise 6-8 channels in EDID while only playing 2-ch LPCM.
+// Set DM_AUDIO_CHANNELS=6 (or 0 / auto) for 5.1 on routes with maximumOutputNumberOfChannels >= 6. Asked at activation and on each route change (front_ios_audio_watch),
+// including an explicit 2-channel request when an HDMI route opens at 6 channels on its own (GitHub issue #3826)
 static void front_ios_audio_channels(AVAudioSession *s) {
-    NSError *e = nil; NSInteger most = s.maximumOutputNumberOfChannels, want = most >= 6 ? 6 : 2;
-    if (want > 2 && ![s setPreferredOutputNumberOfChannels:want error:&e]) LOG("[RED] audio session: %ld output channels could not be set: %s", (long)want, e.localizedDescription.UTF8String);
+    NSError *e = nil;
+    NSInteger most = s.maximumOutputNumberOfChannels;
+    const char *env = getenv("DM_AUDIO_CHANNELS");
+    dm_ios_audio_channel_plan plan = dm_ios_audio_channel_plan_for(most, s.outputNumberOfChannels, s.preferredOutputNumberOfChannels, env);
+    if (plan.invalid_env)
+        LOG("audio session: ignoring invalid DM_AUDIO_CHANNELS=\"%s\"; using stereo (expected 2, 6, 0, or auto)", env);
+    if (plan.capped)
+        LOG("audio session: output channels capped to 2 (%s)", plan.from_env ? "DM_AUDIO_CHANNELS" : "iOS default; set DM_AUDIO_CHANNELS=6 for 5.1");
+    if (plan.set_preferred && ![s setPreferredOutputNumberOfChannels:plan.want error:&e])
+        LOG("[RED] audio session: %ld output channels could not be set: %s", (long)plan.want, e.localizedDescription.UTF8String);
     LOG("audio session: route %s, output channels %ld (route maximum %ld)", s.currentRoute.outputs.firstObject.portType.UTF8String ?: "(none)", (long)s.outputNumberOfChannels, (long)most);
 }
 void front_ios_audio_session(void) {
@@ -675,7 +935,7 @@ static void save_sync_background(void) {
 void front_ios_focus_event(int ev) {
     if (!g_layer) return;
     switch (ev) {
-        case 0: dm_movie_active(0); dm_gamepad_reset(); dm_focus_set(2); break;
+        case 0: dm_movie_active(0); dm_gamepad_inactive(); dm_focus_set(2); break;
         case 1:
             UIApplication.sharedApplication.idleTimerDisabled = NO;
             dm_focus_set(3);
@@ -690,6 +950,8 @@ void front_ios_focus_event(int ev) {
             UIApplication.sharedApplication.idleTimerDisabled = YES;
             if (g_audio_intr) { LOG("audio session: active again with no interruption-ended notice; resuming"); g_audio_intr = 0; g_session_off = 1; }
             if (g_session_off) front_ios_audio_session();
-            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_movie_active(1); break;
+            front_ios_audio_apply(); dm_gamepad_active(); dm_focus_set(1); dm_movie_active(1);
+            dm_prewarm_upload_schedule();
+            break;
     }
 }

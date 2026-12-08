@@ -80,7 +80,7 @@ class ShnTests(unittest.TestCase):
     def test_bad_block_bounds_and_lz4_are_named(self):
         meta, code = metadata([{'vs': shader('vs')}])
         for at, values, reason in ((4, (0, 10, 100), 'overlaps the header'), (4, (0x44, 0xffffffff, 100), 'outside'),
-                                   (4, (0x44, 1, 0xffffffff), 'impossible LZ4 length'), (4, (0x44, 1, 100), 'invalid LZ4 data'),
+                                   (4, (0x44, 1, 0xffffffff), 'would expand to'), (4, (0x44, 1, 100), 'invalid LZ4 block'),
                                    (0x24, (0x44, 0xffffffff, 100), 'outside')):
             with self.subTest(values=values):
                 d = bytearray(resource(meta, code)); struct.pack_into('<III', d, at, *values)

@@ -127,12 +127,11 @@ def render_scale(ctx):
              lambda pc: controller_bounds(ctx, pc))
     hook(ctx, 0x7a1588, '64c24fbd', 'World view: enforce aligned pixel limits at the native resize check',
          lambda pc: world_limits(ctx, pc))
-    ctx.render_only = True
     ctx.render_scale = 1
     ctx.capabilities.update(('DYNAMIC_RESOLUTION', 'DRS_BOUNDS'))
 
 
-FRAME_STEP = {'feee7afa8a1541bd67aed1a0061fbb57': render_scale}
+RENDER_STUBS = {'feee7afa8a1541bd67aed1a0061fbb57': render_scale}
 
 
 BINDING = [

@@ -1,0 +1,38 @@
+# Green Hell (Switch, base v0). Unity 2019.4.4f1 IL2CPP, FMOD, SDK 10.4.1, NVN.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100453012FEA000
+program_id	0100453012FEA000
+
+# ---- App ----
+name	Green Hell
+ipa	GreenHell.ipa
+app_category	public.app-category.games
+pad_layout	full
+fps_target	60
+
+# ---- Versions ----
+build	v0	1.0	main=0b0ed086a895204cbdc0ca518dbd90fe	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.dat:.mp4:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resources. StandardAllocator reserves 3.14 GiB in the alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# ---- Shader split ----
+# The game selects near-zero depth before rendering.
+depth_mode	zero
+shader_groups	/Data/=data
+shader_note	Green Hell shaders

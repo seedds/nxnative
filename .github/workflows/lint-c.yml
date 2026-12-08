@@ -48,29 +48,43 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2   # a pull request checks out its merge commit: HEAD^1 is the base revision it merges onto, the ratchet's base
+      - name: Cache LLVM ${{ env.LLVM_VERSION }} (clang-tidy)
+        id: llvm-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nxnative-llvm
+          key: llvm-${{ env.LLVM_VERSION }}-${{ env.LLVM_SHA256 }}
       - name: LLVM ${{ env.LLVM_VERSION }} (clang-tidy)
         run: |
-          name="LLVM-$LLVM_VERSION-macOS-ARM64"
-          curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.zst"
-          echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.zst" | shasum -a 256 -c -
-          command -v zstd || brew install zstd
-          mkdir -p "$RUNNER_TEMP/llvm"
-          # the archive is compressed with a 1 GB window (--long=30)
-          zstd -dc --long=30 "$RUNNER_TEMP/llvm.tar.zst" | tar -x -C "$RUNNER_TEMP/llvm" --strip-components 1 \
-            "$name/bin/clang-tidy" "$name/lib/clang/${LLVM_VERSION%%.*}/include"
-          rm "$RUNNER_TEMP/llvm.tar.zst"
-          echo "LLVM=$RUNNER_TEMP/llvm" >> "$GITHUB_ENV"
-          "$RUNNER_TEMP/llvm/bin/clang-tidy" --version
+          if [ "${{ steps.llvm-cache.outputs.cache-hit }}" != "true" ]; then
+            name="LLVM-$LLVM_VERSION-macOS-ARM64"
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/llvm.tar.zst" "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/$name.tar.zst"
+            echo "$LLVM_SHA256  $RUNNER_TEMP/llvm.tar.zst" | shasum -a 256 -c -
+            command -v zstd || brew install zstd
+            rm -rf "$HOME/.cache/nxnative-llvm"
+            mkdir -p "$HOME/.cache/nxnative-llvm"
+            # the archive is compressed with a 1 GB window (--long=30)
+            zstd -dc --long=30 "$RUNNER_TEMP/llvm.tar.zst" | tar -x -C "$HOME/.cache/nxnative-llvm" --strip-components 1 \
+              "$name/bin/clang-tidy" "$name/lib/clang/${LLVM_VERSION%%.*}/include"
+            rm "$RUNNER_TEMP/llvm.tar.zst"
+          fi
+          echo "LLVM=$HOME/.cache/nxnative-llvm" >> "$GITHUB_ENV"
+          "$HOME/.cache/nxnative-llvm/bin/clang-tidy" --version
           xcodebuild -version
+      - name: Cache per-TU clang-tidy diagnostics
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/nxnative-lint-c
+          key: lint-c-${{ env.LLVM_VERSION }}-${{ hashFiles('.clang-tidy', '.github/workflows/lint-c.yml') }}-${{ github.sha }}
+          restore-keys: |
+            lint-c-${{ env.LLVM_VERSION }}-${{ hashFiles('.clang-tidy', '.github/workflows/lint-c.yml') }}-
       - name: Compile database (dry runs of the Makefiles)
         run: python3 dm/tools/lint_c.py compdb
-      - name: Base branch's baseline (pull requests)
-        if: github.event_name == 'pull_request'
-        run: git fetch --no-tags --depth=1 origin "$GITHUB_BASE_REF"
       - name: clang-tidy against the baseline
         run: |
           mkdir -p logs
-          python3 dm/tools/lint_c.py tidy -j "$(sysctl -n hw.ncpu)" --report logs/clang-tidy.txt ${{ github.event_name == 'pull_request' && '--against FETCH_HEAD' || '' }}
+          python3 dm/tools/lint_c.py tidy --cache-dir "$HOME/.cache/nxnative-lint-c" -j "$(sysctl -n hw.ncpu)" --report logs/clang-tidy.txt ${{ github.event_name == 'pull_request' && '--against HEAD^1' || '' }}
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: ${{ !cancelled() }}
         with:

@@ -1,0 +1,36 @@
+# NINJA GAIDEN Σ 1.0.4, Team Ninja's KTGL, Nintendo SDK 10.9.0.
+
+# ---- Identity ----
+title_id	0100E2F014F46000
+program_id	0100E2F014F46000
+
+# ---- App ----
+name	NINJA GAIDEN Σ
+ipa	NinjaGaidenSigma.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v262144	1.0.4	main=2c25898ac240e8146d940a71b9bbb2bc	subsdk0=84ad6bbd7473bf736132f417dc2e3932	sdk=9d4d47cf4d5162676ff65e81607d37aa
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	databin/databin
+zip_store	.mp4:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Startup asks for a 3.14 GiB heap in a 3.25 GiB region.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Graphics ----
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/databin/=databin /patchbin/=patchbin
+shader_note	NINJA GAIDEN Σ shaders

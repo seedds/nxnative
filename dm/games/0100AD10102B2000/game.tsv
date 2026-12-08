@@ -35,6 +35,11 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x0
 
+# ---- Graphics ----
+# The game requests two refreshes. Shared display pacing lets the stock engine render at 60 fps.
+present_interval	display
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/sounds_nx/=soundsnx /maps/=maps /binkmovies/=binkmovies /flashmovies/=flashmovies /bulkcontent/=bulkcontent
 shader_note	BioShock Remastered shaders (the RomFS shader cache, shadercache.nx, and main's own Phyre shaders)

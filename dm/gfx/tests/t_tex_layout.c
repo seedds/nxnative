@@ -27,6 +27,8 @@ static const shape_t driver[] = {
     {"minimal RGB565 320x320 (Depths)",             1, 0x3c, 0x200, 320, 320, 1, 1, 0, 0,   204800, 204800, 0, 512, 0, 0},
     {"minimal RGB5A1 320x320 (Depths)",             1, 0x3b, 0x200, 320, 320, 1, 1, 0, 0,   204800, 204800, 0, 512, 0, 0},
     {"minimal RGBA8 64x128, no padding: automatic", 1, 0x25, 0x200, 64, 128, 1, 1, 0, 0,    32768, 32768, 0, 512, 4, 0},
+    {"NVN2 one-GOB BC3 logo, same storage size",    1, 0x44, 0x2000, 2048, 1004, 1, 1, 0, 0, 0x200000, 0x200000, 0, 512, 0, 0},
+    {"NVN2 one-GOB BC3 with minimal: automatic",    1, 0x44, 0x2200, 2048, 1004, 1, 1, 0, 0, 0x200000, 0x200000, 0, 512, 4, 0},
     {"minimal R8 8x1920, 11 levels",                1, 0x01, 0x200, 8, 1920, 1, 11, 0, 0,   246784, 246784, 122880, 512, 0, 0},
     {"minimal 3D RGBA8 64x64x8: automatic",         2, 0x25, 0x200, 64, 64, 8, 1, 0, 0,     131072, 131072, 0, 512, 0, 3},
     {"minimal 3D RGBA8 64x64x9",                    2, 0x25, 0x200, 64, 64, 9, 1, 0, 0,     147456, 147456, 0, 512, 0, 0},
@@ -54,6 +56,20 @@ int main(void) {
     nvn_texdesc icon = {.target = 1, .format = 0x48, .flags = 0x20, .width = 192, .height = 160, .depth = 1, .levels = 1};
     uint32_t tw, th, td; int tiled = nvn_tex_sparse_tiles(&icon, &tw, &th, &td);
     if (tw != 256 || th != 256 || tiled) { fail++; printf("FAIL sparse DXT5 192x160: tile %ux%u texels, %d tiled levels; want 256x256, 0\n", tw, th, tiled); }
-    printf("t_tex_layout: %d of %d shapes match\n", n + 1 - fail, n + 1);
+    // Storage classes: buffer/linear -> NVN_STORAGE_CLASS_BUFFER (0x100); NVN1 non-compressible block-linear -> one generic class != 0x100;
+    // NVN2 (Ampere) unifies non-compressible block-linear with 0x100; compressible -> distinct from both, separated by depth/stencil vs color and bpp/samples.
+    nvn_texdesc sc_buf = {.target = 0xA, .format = 0x25}, sc_lin = {.target = 1, .format = 0x25, .flags = 0x10}, sc_lrt = {.target = 1, .format = 0x25, .flags = 0x40};
+    nvn_texdesc sc_rgba = {.target = 1, .format = 0x25}, sc_bc7 = {.target = 1, .format = 0x4d}, sc_crt = {.target = 1, .format = 0x25, .flags = 0x8};
+    nvn_texdesc sc_crt_srgb = {.target = 1, .format = 0x38, .flags = 0x8}, sc_drt = {.target = 1, .format = 0x34, .flags = 0x8};
+    nvn_texdesc sc_ms4 = {.target = 5, .format = 0x25, .flags = 0x8, .samples = 4};
+    int c_buf = nvn_tex_storage_class(&sc_buf, 0), c_lin = nvn_tex_storage_class(&sc_lin, 0), c_lrt = nvn_tex_storage_class(&sc_lrt, 0);
+    int c_rgba = nvn_tex_storage_class(&sc_rgba, 0), c_bc7 = nvn_tex_storage_class(&sc_bc7, 0);
+    int c_rgba2 = nvn_tex_storage_class(&sc_rgba, 1), c_bc7_2 = nvn_tex_storage_class(&sc_bc7, 1);
+    int c_crt = nvn_tex_storage_class(&sc_crt, 1), c_crt_srgb = nvn_tex_storage_class(&sc_crt_srgb, 1), c_drt = nvn_tex_storage_class(&sc_drt, 1), c_ms4 = nvn_tex_storage_class(&sc_ms4, 1);
+    int sc_ok = c_buf == 0x100 && c_lin == 0x100 && c_lrt == 0x100 && c_rgba != 0x100 && c_rgba == c_bc7 &&
+                c_rgba2 == 0x100 && c_bc7_2 == 0x100 &&
+                c_crt != 0x100 && c_crt != c_rgba && c_crt == c_crt_srgb && c_drt != 0x100 && c_drt != c_rgba && c_drt != c_crt && c_ms4 != c_crt;
+    if (!sc_ok) { fail++; printf("FAIL storage classes: buf=%#x lin=%#x lrt=%#x rgba=%#x bc7=%#x rgba2=%#x bc7_2=%#x crt=%#x srgb=%#x drt=%#x ms4=%#x\n", c_buf, c_lin, c_lrt, c_rgba, c_bc7, c_rgba2, c_bc7_2, c_crt, c_crt_srgb, c_drt, c_ms4); }
+    printf("t_tex_layout: %d of %d shapes match\n", n + 2 - fail, n + 2);
     return fail != 0;
 }

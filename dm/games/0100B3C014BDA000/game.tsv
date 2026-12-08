@@ -1,0 +1,32 @@
+# SEGA Genesis – Nintendo Switch Online 3.1.1 (SDK 18.3.0).
+
+# ---- Identity ----
+title_id	0100B3C014BDA000
+program_id	0100B3C014BDA000
+
+# ---- App ----
+name	SEGA Genesis – Nintendo Switch Online
+ipa	SegaGenesisNintendoSwitchOnline.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v851968	3.1.1	main=4bf9ef5a0a2ba69427f1f0d6e5653efd	sdk=0785952c211487ef6e781f54433f023b
+package	v851968
+shader_versions	v851968
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	titles/lclassics.titlesdb
+zip_store	.bin:.dat:.png:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The title sizes its heap from the application pool.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+shader_groups	/bootapp/=bootapp /titles/=titles /sysdata/=sysdata /crt240/=crt240
+shader_note	SEGA Genesis – Nintendo Switch Online shaders

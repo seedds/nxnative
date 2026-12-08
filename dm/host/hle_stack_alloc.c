@@ -35,8 +35,11 @@ static int stack_alloc_lookup(void *self, size_t *guard_out) {
 }
 
 static void *sdk_sym(const char *name) {
-    for (int i = 0; i < g_nmod; i++)
-        if (!strcmp(g_mod[i].name, "sdk")) return module_sym(&g_mod[i], name);
+    module_t *ms[16]; int nms = dm_sdk_modules(ms, 16);
+    for (int i = 0; i < nms; i++) {
+        void *p = module_sym(ms[i], name);
+        if (p) return p;
+    }
     return NULL;
 }
 

@@ -33,6 +33,8 @@ sys_resource	0x1000000
 # ---- Graphics ----
 # The game calls nvnDeviceSetDepthMode with near = 0. Use that mode when building its pipeline bases.
 depth_mode	zero
+# Use Unreal's own frame-rate and present-interval controls, found by name on each build.
+fps_target	60
 
 # ---- Shader split ----
 # The inline shader labels from the version 8 paks produce the fallback group with these archive grouping rules.

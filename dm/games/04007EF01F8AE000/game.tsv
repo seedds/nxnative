@@ -36,9 +36,9 @@ romfs_marker	Fs.bin.zst
 zip_store	.zst:.mp4:.webm:.metallib
 
 # ---- Memory ----
-# The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure, not measured here). The NPDM declares 64 MB of system resource, so virtual address memory is on.
-# 256 MB in front + alias region + 256 MB stack region + heap region: Splatoon Raiders' split as a starting point, to be measured
-mem_reserve	0x550000000
+# The Switch 2 leaves games 9 GB of its 12 GB (Donkey Kong Bananza's figure, not measured here). The NPDM declares 64 MB of system resource, so virtual address memory is on and main never sets a heap.
+# The Mac gives every Switch 2 game at least 128 GB of alias region. On iOS, 16 GB requires com.apple.developer.kernel.increased-memory-limit (up to 64 GB on tested iOS 27.2 devices, requested by build_ipa.sh by default) or com.apple.developer.kernel.extended-virtual-addressing; mem_reserve adds only the standard 640 MB beside it (256 MB in front, 128 MB heap, 256 MB stacks) so DM_ALIAS_SIZE works cleanly as a manual override without carrying unused heap (issue #3525).
+mem_reserve	0x428000000
 mem_alias	0x400000000
 mem_stack	0x10000000
 app_pool	0x240000000

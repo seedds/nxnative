@@ -5,7 +5,7 @@ Update 1.1.1 (v131072), Nintendo SDK 4.5.0, Inti Creates' engine on NVN. The gam
 ## What it needs
 
 - [`game.tsv`](game.tsv) registers update 1.1.1. The NPDM declares no system resource, so virtual address memory is disabled. The game takes a 3.14 GB heap within the standard 3.25 GB heap region for titles without virtual address memory.
-- [Runtime GLSLC capture](../../../docs/reference/shaders.md#built-in-shaders-compiled-with-the-games-own-glslc) finds six compiler outputs, with six vertex and five pixel shader keys. The NSP script captures them automatically and generates the shader tables. [`pso_manifest.tsv`](pso_manifest.tsv) records the pipelines seen on the Mac from setup into Stage 1.
+- [Runtime GLSLC capture](../../../docs/reference/shaders.md#built-in-shaders-compiled-with-the-games-own-glslc) finds six compiler outputs, with six vertex and five pixel shader keys. The NSP script captures them automatically and generates the shader tables. [`pso_manifest.tsv`](pso_manifest.tsv.gz) records the pipelines seen on the Mac from setup into Stage 1.
 - The game uses the standard NSO rewrite and has no game-specific code patches.
 
 ## Mac validation

@@ -41,3 +41,6 @@ render_presets	1.0=720p
 
 # The allocator probes the physical-memory budget by mapping until failure.
 mem_map_limit	on
+
+# Monolith's one-vsync interval updates both the wait and the simulation clock.
+fps_target	60

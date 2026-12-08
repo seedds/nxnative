@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 # A game in a NUP container (one .nup file: https://github.com/a55uka/nup, SPEC.md v1) → the layout build_ipa_from_nsp.py extracts NSPs into. build_ipa_from_nsp.py calls this when it is given
 # a .nup file, or a folder that holds one, and goes on with its other steps; run on its own, this script does only this step.
-# A NUP holds the same packages as a dump folder (scripts/pack_dump.py): the base game, updates by version and DLC by title ID, each an exefs/ and romfs/ tree, its files stored raw or as one zstd
-# frame each, with a SHA-256 per file. Its files are not encrypted, so it needs no keys. Unlike a dump it may carry control data in each package's meta block: the NACP and the icon. Its name,
+# A NUP holds the same packages as a dump folder (scripts/pack_dump.py): the base game, updates by version and DLC by title ID, each an exefs/ and romfs/ tree, its files stored raw, as one zstd
+# frame each, or as LZ4B blocks, with a SHA-256 per file. Its files are not encrypted, so it needs no keys. Unlike a dump it may carry control data in each package's meta block: the NACP and the icon. Its name,
 # publisher and display version records are labels the packer typed (Hyrule Warriors: Age of Imprisonment's says "HWAoI"), not the console's: without a NACP the name comes from the profile.
 # The build script can use a numeric display version label from the selected package after checking control data and the profile.
 # A container may hold no base game, in two forms that mean the same: no base record, with standalone_update on every update (SPEC §3.1.2), or a base record with no files (title ID 0), as packers
@@ -19,16 +19,17 @@
 # An update's RomFS is packed on its own, never laid over the base: the dumps NUPs are packed from hold the patched RomFS of an update (pack_dump.py); an update with no romfs/ uses the base's.
 # Every file read is checked against its SHA-256. A repeat run keeps code modules whose content is the same and an image made from the same container tree by the same packer,
 # or, after a packer update, an image whose bytes check against the container's hashes.
-# Needs the zstd module: compression.zstd (Python 3.14+) or backports.zstd, as the NSP script.
-# Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR]   (exit 1 on error)
-import argparse, hashlib, mmap, os, re, shutil, struct, sys
+# Compressed files need the corresponding module: compression.zstd (Python 3.14+) or backports.zstd for zstd, lz4 for LZ4B.
+# --verify checks every file in the container against its size and SHA-256 and writes nothing: the check a build makes as it extracts, done in one read pass,
+# so a damaged container is reported before a build rather than partway through.
+# Usage: pack_nup.py <game.nup> [--version N] [--program N] [--work-dir DIR] [--verify]   (exit 1 on error)
+import argparse, hashlib, io, mmap, os, re, shutil, struct, sys
 from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
-import npdm as _npdm, romfs_image
-try: from compression import zstd
-except ImportError:
-    try: from backports import zstd   # pyright: ignore[reportMissingImports]  # an optional package, only Python before 3.14 needs it
-    except ImportError: zstd = None
+import nacp as _nacp, npdm as _npdm, romfs_image
+from decomp import lz4_block, zstd_mod
+try: zstd = zstd_mod()
+except ImportError: zstd = None
 
 
 class Error(Exception): pass
@@ -40,6 +41,9 @@ PKG = struct.Struct('<QIIIIBBHIQI20x')   # 0x40
 DIR = struct.Struct('<IIIIQ')   # 0x18
 FILE = struct.Struct('<IIQQQ32sBBH12x')   # 0x50
 TLV = struct.Struct('<HHI')
+LZ4B = 2
+LZ4B_HEADER = struct.Struct('<4sIII')
+LZ4B_OFFSET = struct.Struct('<Q')
 NO_DIR = 0xFFFFFFFF
 BASE, UPDATE, ADDON = 0, 1, 2
 KINDS = ('base', 'update', 'addon', 'addon_update', 'system')
@@ -118,11 +122,20 @@ def shifted_meta(recs):
     return rule, False
 
 
+def _valid_child_name(raw):
+    if raw in (b'', b'.', b'..') or b'/' in raw or b'\0' in raw:
+        return False
+    if os.name != 'posix':
+        filename = os.fsdecode(raw)
+        return Path(filename).name == filename
+    return True
+
+
 class Nup:
     """A validated NUP (SPEC §6.1): the superblock, the TOC's SHA-256, every record's bounds. File content is checked against its SHA-256 as it is read"""
     def __init__(self, path):
         self.path = Path(path)
-        self.application, self.aoc_base, self.siblings = None, None, {}   # scan's: the application, its add-on content base ID, the other programs
+        self.application, self.aoc_base, self.siblings, self.multi_program = None, None, {}, False   # scan's: the application, its add-on content base ID, the other programs, whether same-family multi-program
         with open(self.path, 'rb') as f:   # the map keeps its own descriptor
             try: self.mm = mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ)
             except ValueError: raise Error(f'{self.path}: empty file') from None
@@ -158,7 +171,7 @@ class Nup:
         self.files = []   # (name, size, sha256, extent offset, extent size, codec)
         for _ in range(nfiles):
             o, n, size, eoff, esz, sha, codec, cflags, _ = FILE.unpack_from(toc, p); p += FILE.size
-            if codec not in (0, 1) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses codec {codec}; this reads raw and zstd')
+            if codec not in (0, 1, LZ4B) or cflags: raise Error(f'{self.path}: file {name(o, n)!r} uses unsupported codec {codec} or codec flags {cflags:#x}')
             if size and (eoff < self.blob or eoff + esz > fsize or eoff % 16 or not esz or codec == 0 and esz != size): raise Error(f'{self.path}: file {name(o, n)!r} out of bounds')
             if not size and (eoff or esz or codec): raise Error(f'{self.path}: empty file {name(o, n)!r} with data')
             self.files.append((name(o, n), size, sha, eoff, esz, codec))
@@ -168,9 +181,33 @@ class Nup:
         for s in self.slots:
             if s >= self.ndirs + nfiles: raise Error(f'{self.path}: child {s} out of bounds')
         self._acyclic()
+        # NUP names are labels (§6.1). Reject non-component child names before any consumer uses them as host paths.
+        checked = bytearray(self.ndirs + nfiles)
+        for _, first, count in self.dirs:
+            for s in self.slots[first:first + count]:
+                if checked[s]: continue
+                checked[s] = 1
+                child = self.dirs[s][0] if s < self.ndirs else self.files[s - self.ndirs][0]
+                if not _valid_child_name(child):
+                    kind = 'folder' if s < self.ndirs else 'file'
+                    raise Error(f'{self.path}: invalid {kind} name {child!r}')
         for k in self.packages:
             if k.root >= self.ndirs or any(d != NO_DIR and d >= self.ndirs for d in (k.exefs, k.romfs)) or k.meta_size and k.meta_off + k.meta_size > fsize:
                 raise Error(f'{self.path}: package {k.index} out of bounds')
+            if k.romfs == NO_DIR and k.exefs != NO_DIR:
+                k.romfs = self._program_romfs(k)
+
+    def _program_romfs(self, k):
+        """Some packers index ExeFS but omit the RomFS index for program/<index>/romfs."""
+        matches = []
+        for name, isdir, root in self.children(k.root):
+            if name != b'program' or not isdir: continue
+            for _, is_program, program in self.children(root):
+                if not is_program: continue
+                dirs = {name: d for name, isdir, d in self.children(program) if isdir}
+                if dirs.get(b'exefs') == k.exefs:
+                    matches.append(dirs.get(b'romfs', NO_DIR))
+        return matches[0] if len(matches) == 1 else NO_DIR
 
     def _acyclic(self):
         """Refuses a folder that contains itself, at any depth: the bounds checks pass it, and every walk of the tree (tree_bytes, entries) would recurse or loop for ever"""
@@ -206,40 +243,92 @@ class Nup:
     def tree_bytes(self, d):   # the uncompressed size of everything under folder d
         return sum(self.files[i][1] if not isdir else self.tree_bytes(i) for _, isdir, i in self.children(d))
 
+    READ_CHUNK = 4 << 20
+    DECODE_CHUNK = 1 << 20
+
+    def _lz4b_blocks(self, i, limit=None):
+        """Decode only the requested blocks of the NUP codec 2 framing proposed in a55uka/nup#43."""
+        name, size, _, start, extent_size, _ = self.files[i]
+        where = f'{self.path}: {os.fsdecode(name)}'
+        if extent_size < LZ4B_HEADER.size:
+            raise Error(f'{where}: truncated LZ4B header')
+        magic, shift, count, flags = LZ4B_HEADER.unpack_from(self.mm, start)
+        if magic != b'LZ4B' or not 12 <= shift <= 16 or flags:
+            raise Error(f'{where}: invalid LZ4B header')
+        block_size = 1 << shift
+        if count != (size + block_size - 1) // block_size:
+            raise Error(f'{where}: invalid LZ4B block count')
+        table = start + LZ4B_HEADER.size
+        table_size = LZ4B_HEADER.size + LZ4B_OFFSET.size * (count + 1)
+        if table_size > extent_size:
+            raise Error(f'{where}: truncated LZ4B offset table')
+        first, = LZ4B_OFFSET.unpack_from(self.mm, table)
+        last, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * count)
+        if first != table_size or last != extent_size:
+            raise Error(f'{where}: invalid LZ4B extent bounds')
+        wanted = size if limit is None else min(size, limit)
+        block_start = first
+        for block in range((wanted + block_size - 1) // block_size):
+            block_end, = LZ4B_OFFSET.unpack_from(self.mm, table + LZ4B_OFFSET.size * (block + 1))
+            raw_size = min(block_size, size - block * block_size)
+            stored_size = block_end - block_start
+            if not 0 < stored_size <= raw_size or block_end > extent_size:
+                raise Error(f'{where}: invalid LZ4B block {block} bounds')
+            data = self.mm[start + block_start:start + block_end]
+            if stored_size < raw_size:
+                try:
+                    data = lz4_block(data, raw_size)
+                except ImportError as e:
+                    raise Error('reading LZ4B NUP files needs the lz4 module: pip install lz4') from e
+                except ValueError as e:
+                    raise Error(f'{where}: LZ4B block {block}: {e}') from e
+            yield data
+            block_start = block_end
+
     def copy(self, i, out):
         """File i's content to out (anything with write), streamed and checked against its size and SHA-256; returns its size"""
         name, size, sha, eoff, esz, codec = self.files[i]
         h, n = hashlib.sha256(), 0
+        def bad():
+            raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
         def put(b):
             nonlocal n
+            if not b: return
+            if n + len(b) > size: bad()
             h.update(b); out.write(b); n += len(b)
         with memoryview(self.mm) as view:
             if codec == 0:
                 for p in range(eoff, eoff + esz, 8 << 20):
                     with view[p:min(p + (8 << 20), eoff + esz)] as chunk:
                         put(chunk)
-            elif size:
+            elif codec == LZ4B:
+                for block in self._lz4b_blocks(i):
+                    put(block)
+            else:
                 if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
                 d = zstd.ZstdDecompressor()
+                end = eoff + esz
                 try:
-                    for p in range(eoff, eoff + esz, 4 << 20):
-                        with view[p:min(p + (4 << 20), eoff + esz)] as chunk:
-                            data = d.decompress(chunk)
-                        put(data)
-                        if n > size: break
-                except zstd.ZstdError as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
-                if not d.eof: n = -1
-        if n != size or h.digest() != sha: raise Error(f'{self.path}: {name.decode(errors="replace")} does not match its size or SHA-256 (damaged file)')
+                    for p in range(eoff, end, self.READ_CHUNK):
+                        if d.eof: bad()
+                        step_end = min(p + self.READ_CHUNK, end)
+                        with view[p:step_end] as chunk:
+                            put(d.decompress(chunk, max_length=self.DECODE_CHUNK))
+                        while not d.eof and not d.needs_input:
+                            put(d.decompress(b'', max_length=self.DECODE_CHUNK))
+                        if d.eof and (d.unused_data or step_end < end): bad()
+                except (zstd.ZstdError, EOFError) as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
+                if not d.eof: bad()
+        if n != size or h.digest() != sha: bad()
         return n
 
     def read(self, i):
-        class Buf(bytearray):
-            write = bytearray.extend
-        b = Buf(); self.copy(i, b); return bytes(b)
+        b = io.BytesIO(); self.copy(i, b); return b.getvalue()
 
     def head(self, i, n=32):   # file i's first n bytes (fewer for a shorter file), for a survey's RomFS manifest; not checked against the SHA-256, which covers the whole file
         name, size, sha, eoff, esz, codec = self.files[i]
         if codec == 0 or not size: return bytes(self.mm[eoff:eoff + min(n, size)])
+        if codec == LZ4B: return b''.join(self._lz4b_blocks(i, n))[:n]
         if zstd is None: raise Error('reading a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
         d, out, p = zstd.ZstdDecompressor(), b'', eoff
         try:
@@ -248,6 +337,23 @@ class Nup:
                 while len(out) < min(n, size) and not d.needs_input and not d.eof: out += d.decompress(b'', max_length=n - len(out))
         except zstd.ZstdError as e: raise Error(f'{self.path}: {name.decode(errors="replace")}: {e}') from e
         return out[:n]
+
+
+class Sink:
+    """copy()'s out when the content is only checked: it keeps nothing"""
+    def write(self, b): return len(b)
+
+
+def verify(n, say=print):
+    """Every file against its size and SHA-256, writing nothing (--verify). Reports each damaged file and goes on, so one pass lists them all; returns how many."""
+    if zstd is None and any(f[5] == 1 for f in n.files):
+        raise Error('checking a NUP needs the zstd module: compression.zstd (Python 3.14+) or pip install backports.zstd')
+    sink, bad = Sink(), 0
+    for i in range(len(n.files)):
+        try: n.copy(i, sink)
+        except Error as e: say(f'[RED] {e}'); bad += 1
+        if (i + 1) % 50000 == 0: say(f'  {i + 1:,} of {len(n.files):,} files checked, {bad} damaged')
+    return bad
 
 
 def program_id(npdm, where):   # the ACI0 program ID of an NPDM
@@ -261,14 +367,12 @@ def is_nup(path):
     except OSError: return False
 
 
-NACP_AOC_BASE = 0x3070   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
+NACP_AOC_BASE = _nacp.NACP_AOC_BASE   # ApplicationControlProperty: AddOnContentBaseId, then SaveDataOwnerId (the application's ID)
 
 
 def nacp_ids(k):   # (application ID, add-on content base ID) from the package's NACP; None for each it does not give
     b = k.meta().get(T_NACP)
-    if b is None: return None, None
-    aoc, owner = struct.unpack_from('<QQ', b, NACP_AOC_BASE)
-    return owner or None, aoc or None
+    return _nacp.ids_data(b) if b is not None else (None, None)
 
 
 def scan(n, program=None):
@@ -310,12 +414,19 @@ def scan(n, program=None):
             if not k.version: raise Error(f'{n.path}: an update of version 0')
             vers[k.version] = k
         layout[pid & 0xFFF] = (pid, own_bases[0] if own_bases else None, vers)
-    if program is None: program = max(layout)
+    multi_program = len(layout) > 1 and all((pid & ~0xFFF) == owner[pid] for pid in progs)
+    if program is None: program = min(layout) if multi_program else max(layout)
     if program not in layout: raise Error(f'{n.path}: no program {program}; it holds ' + ', '.join(f'{i} ({pid:016X})' for i, (pid, _, _) in sorted(layout.items())))
     app, base, vers = layout.pop(program)
-    n.application, n.siblings = owner[app], layout
+    n.application, n.siblings, n.multi_program = owner[app], layout, multi_program
     newest = [vers[v] for v in sorted(vers, reverse=True)] + ([base] if base else []) + [k for _, b, vs in layout.values() for k in [*vs.values(), *([b] if b else [])]]
-    n.aoc_base = next((a for k in newest if (a := nacp_ids(k)[1]) is not None), n.application + 0x1000)
+    n.aoc_base = next((a for k in newest if (a := nacp_ids(k)[1]) is not None), None)
+    if n.aoc_base is None:
+        n.aoc_base = n.application + 0x1000
+        # No NACP: a Switch 2 Edition's upgrade add-on keeps the Switch 1 application's ID (01xx...), which the Switch 2 program's ID (04xx...) does not give
+        s1 = (n.application & ~(0xFF << 56) | 0x01 << 56) + 0x1000
+        addons = [k.title_id for k in n.packages if k.kind == ADDON]
+        if n.application >> 56 == 0x04 and addons and all(0 < t - s1 <= 2000 for t in addons): n.aoc_base = s1
     dlc = {}
     for k in n.packages:
         if k.kind != ADDON: continue
@@ -328,7 +439,9 @@ def scan(n, program=None):
 
 def sibling_romfs(n, k):
     """{program index: RomFS folder} of the other programs of the application (scan's n.siblings) at the version package k runs: each one's newest update of no higher version, else its
-    base (an update without romfs/ uses its base's). On Horizon the programs of an application are patched together, and a program mounts another's RomFS by its index"""
+    base (an update without romfs/ uses its base's). On Horizon the programs of an application are patched together, and a program mounts another's RomFS by its index. Same-family
+    multi-program collections pack each program as its own executable instead of copying every other program's RomFS beside each one."""
+    if getattr(n, 'multi_program', False): return {}
     out = {}
     for idx, (_, sbase, svers) in sorted(n.siblings.items()):
         u = max((v for v in svers if v <= k.version), default=None)
@@ -342,14 +455,7 @@ def romfs_bytes(n, k, base):   # the bytes of the images packing version k write
 
 
 def exefs(n, k, dst):   # the package's ExeFS into dst, kept as it is when every file there has the same content
-    files = []
-    for name, isdir, i in n.children(k.exefs):
-        if isdir: continue
-        # NUP names are labels (§6.1). Validate them before using them as host paths.
-        filename = os.fsdecode(name)
-        if filename in ('', '.', '..') or '\0' in filename or Path(filename).name != filename:
-            raise Error(f'{n.path}: invalid ExeFS name {name!r}')
-        if not name.startswith(b'.'): files.append((name, i))
+    files = [(name, i) for name, isdir, i in n.children(k.exefs) if not isdir and not name.startswith(b'.')]
     def same():
         if not dst.is_dir() or {os.fsencode(p.name) for p in dst.iterdir()} != {name for name, _ in files}: return False
         def sha(f):
@@ -407,9 +513,10 @@ def pack(n, d, img, say=print, step=lambda s: None):
     """The RomFS folder d of the container → img. Returns how: 'kept' (the stamp says the container tree and the packers are the same), 'verified' (the stamp is
     from another packer, but the image checks against the container's hashes: its stamp is renewed) or 'packed'. step(name): the step it is in, for a progress line"""
     img.parent.mkdir(parents=True, exist_ok=True)
-    ents, dst = entries(n, d), os.fspath(img)
+    dst = os.fspath(img)
     digest = hashlib.sha256(Path(romfs_image.__file__).read_bytes() + Path(__file__).read_bytes() + n.toc_sha + struct.pack('<I', d)).hexdigest()   # the TOC hash covers every name and file hash
     if romfs_image.reusable(dst, digest): return 'kept'
+    ents = entries(n, d)
     if img.is_file():   # a packer update changes the digest, not the image: check its bytes before unpacking minutes of data again
         step('checking the image'); say(f'checking {img} against {n.path.name}')
         if identity := verified(n, ents, dst):
@@ -479,25 +586,35 @@ def romfs_of(k, base):   # the RomFS folder a version runs with: its own, or the
 PROGRAMS = 'romfs_programs'   # beside a version's RomFS.img: <index>.img, the RomFS of each other program of the application (the host's MountRom by program index, hle_fs.c)
 
 
+def _remove_entry(path):   # remove a generated file, symlink (without following it) or directory inside the version output folder
+    if path.is_dir() and not path.is_symlink(): shutil.rmtree(path)
+    else: path.unlink(missing_ok=True)
+
+
 def pack_version(n, k, base, app, out, say=print, step=lambda s: None, *, note=None):
     """One version (the base package, or an update package) → out/ExeFS, out/RomFS.img and its control data, and out/romfs_programs/<index>.img for each other program of the
     application (sibling_romfs); returns how pack() got this program's image. note receives metadata diagnostics and defaults to say."""
     if k.exefs == NO_DIR or n.child(k.exefs, b'main') is None or n.child(k.exefs, b'main.npdm') is None: raise Error(f'{k.name}: no exefs/main and exefs/main.npdm')
     if (pid := program_id(n.read(n.child(k.exefs, b'main.npdm')), f'{k.name} exefs/main.npdm')) != app: raise Error(f'{k.name}: program ID {pid:016X}, the base is {app:016X}')
     d = romfs_of(k, base)
+    _remove_entry(out / 'extract.key')   # not nx_extract's output: an NSP build of this version extracts it again
     out.mkdir(parents=True, exist_ok=True)
     exefs(n, k, out / 'ExeFS')
     how = pack(n, d, out / 'RomFS.img', say, step)
     others = {f'{idx}.img': sd for idx, sd in sibling_romfs(n, k).items()}
     progs = out / PROGRAMS
-    if progs.is_dir():
-        for f in progs.iterdir():
-            if not any(f.name == w or f.name.startswith(w + '.') for w in others): f.unlink()   # an image and the files beside it (its stamp, the NSP script's format check)
-        if not others: progs.rmdir()
     for name, sd in others.items():
         say(f'program {name.removesuffix(".img")} of the application ({n.siblings[int(name.removesuffix(".img"))][0]:016X}): its RomFS → {PROGRAMS}/{name}')
         pack(n, sd, progs / name, say, step)
     control(k, out, app_package(n) if base is None else None, base, say=say if note is None else note)
+    _remove_entry(out / 'html')
+    _remove_entry(out / 'html.key')
+    if not others:
+        _remove_entry(progs)
+    elif progs.is_dir() and not progs.is_symlink():
+        keep = {entry for w in others for entry in (w, w + '.inputs.json', w + '.formats')}
+        for f in progs.iterdir():
+            if f.name not in keep: _remove_entry(f)
     return how
 
 
@@ -516,10 +633,18 @@ def main():
     ap.add_argument('--version', type=int, help='the update version to pack (default: the newest in the container; 0 = the base game)')
     ap.add_argument('--program', type=int, help='a NUP holding several programs of one application (a Switch 2 Edition of a Switch 1 game): the index of the one to pack (default: the highest)')
     ap.add_argument('--work-dir', type=Path, help='the build folder (default: <folder of the .nup>/<title ID>_build)')
+    ap.add_argument('--verify', action='store_true', help='check every file in the container against its size and SHA-256, write nothing, and list the damaged ones (exit 1 if any)')
     a = ap.parse_args()
     path = a.nup.resolve()
     try:
         with Nup(path) as n:
+            if a.verify:
+                say = lambda s: print(s, flush=True)
+                say(f'{path.name}: {len(n.files):,} files, {sum(f[1] for f in n.files) / 2**30:.2f} GB')
+                bad = verify(n, say)
+                if bad: sys.exit(f'[RED] {bad} of {len(n.files):,} files are damaged')
+                say(f'all {len(n.files):,} files match their size and SHA-256')
+                return
             app, base, vers, dlc = scan(n, a.program)
             ver = a.version if a.version is not None else max(vers, default=0)
             if ver and ver not in vers: raise Error(f'no update {ver} in {path.name} (have: {", ".join(map(str, sorted(vers))) or "none"})')

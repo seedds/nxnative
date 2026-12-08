@@ -1,6 +1,6 @@
 # ROMANCE OF THE THREE KINGDOMS 8 REMAKE (`0100C2A01A730000`)
 
-Update 1.1.3 (v851968) over the base game, with its four DLC. SDK 17.5.3 (Ace Attorney Investigations Collection's `sdk` and `subsdk0` builds). Koei Tecmo's KTGL engine on NVN. Modules `main`, `subsdk0` (the movie library, NintendoSDK_movie: the WebM logo and story movies) and `sdk`. Plays on the iPhone (IPA 16.8 GB); 30 fps, as on the Switch; controller only.
+Update 1.1.3 (v851968) over the base game, with its four DLC. SDK 17.5.3 (Ace Attorney Investigations Collection's `sdk` and `subsdk0` builds). Koei Tecmo's KTGL engine on NVN. Modules `main`, `subsdk0` (the movie library, NintendoSDK_movie: the WebM logo and story movies) and `sdk`. [60 fps on the Mac](#frame-rate). The earlier iPhone build ran at 30 fps (IPA 16.8 GB). Controller only.
 
 ## What it needs
 
@@ -10,6 +10,13 @@ Update 1.1.3 (v851968) over the base game, with its four DLC. SDK 17.5.3 (Ace At
 | `mem_used 0x5000000` (80 MB) | `game.tsv` | the rewritten modules take more than the default 64 MB, which `SetHeapSize` checks the request against |
 | `pad_layout full` | `game.tsv` | the 3D gamepad layout: the dialogue boxes' auto and log buttons are the right stick and R3 |
 | Node area cut 1 GB → 62 MB | `dm/tools/sdk_patches.py`, `sdk` build `311deab1…` | applies to this build by its ID; written for Ace Attorney Investigations Collection ([010005501E68C000](../010005501E68C000/README.md)), whose virtual address memory needs it. This game has none |
+| Native 60 fps timing | [`patches.py`](patches.py) | selects the game's 60 Hz timing mode and the one-refresh NVN interval together |
+
+## Frame rate
+
+- The Switch startup selects mode 0 from the game's 30/60 Hz table. The game initializer passes that rate to the KTGL task, which waits until one period has elapsed since the last update (`main+0x4d8f70` and `main+0x1f8fa40` in 1.1.3). The same mode selects the game's timing tables. Separately, `nnMain` gives NVN a two-refresh interval at startup. Changing only the host's presentation mode left the game at about 30 fps.
+- The game profile selects mode 1 before passing its rate to the task and gives NVN a one-refresh interval at startup. The two startup functions and the rate table are checked before either change applies. The matches cover 1.0.0 and 1.1.3 without module addresses or build IDs. Other implementations keep their original timing until their functions match. The 1.0.8 [FPSLocker patch](https://github.com/masagrator/FPSLocker-Warehouse/blob/v4/SaltySD/plugins/FPSLocker/patches/0100C2A01A730000/9F7C33E21279D3E6.yaml) also identifies the scheduler limit and a cursor timing path.
+- On an Apple M6 Mac (macOS 27.2.1, Xcode 27.2), update 1.1.3 went from 29.9 to 59.5 displayed fps at the title (frame time p50 33.4 → 16.6 ms, p95 34.3 → 17.7 ms). The opening story averaged 59.6 fps and Cao Cao's April 195 council averaged 59.5 fps standing still. The council's game clock advanced in 16–17 ms steps. Combat and the iPhone's 60 fps mode remain untested.
 
 ## Display and input
 
@@ -32,7 +39,7 @@ Update 1.1.3 (v851968) over the base game, with its four DLC. SDK 17.5.3 (Ace At
 ## Status on the Mac
 
 - From the logo movie and intro, the title and its attract demo, the main menu, a new game through the recommended setup (Ruler, Cao Cao, 195), its opening story on the map, the council (espionage, personnel, the help panel), a saved and loaded game, a month's missions, the city view, a visit and a practice duel in 3D.
-- 30 fps, as on the Switch (frame time p50 33.3 ms, p95 34.5 ms; GPU 5–7 ms a frame on the Mac in the duel), sound; about 2 GB resident in the council and 2.5 GB in the duel, flat on a screen left idle. The prewarm list covers that route.
+- At the original 30 fps (frame time p50 33.3 ms, p95 34.5 ms), GPU time was 5–7 ms a frame in the duel. Sound played, and resident memory was about 2 GB in the council and 2.5 GB in the duel, flat on a screen left idle. The prewarm list covers that route.
 
 ## Mac routes
 

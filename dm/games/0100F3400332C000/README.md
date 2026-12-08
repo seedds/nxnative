@@ -47,9 +47,9 @@ a 1024×576 world while MetalFX scaled the 1280×720 surface to 1920×1080.
   memory settings: a 4 GiB guest reservation, 256 MiB alias and 256 MiB stack.
   The NPDM declares no system resource. The render patch does not change these
   settings.
-- `bf2.ard` identifies the RomFS. The NSP packer checks its shader split against
-  the profile's shader map, translation facts and vertex/pixel pairs. Shader
-  programs and compiled libraries are produced locally from the user's game files.
+- `bf2.ard` identifies the RomFS. At pack time the NSP packer splits the shaders
+  from the player's RomFS and `main`, writes the shader map, translation facts
+  and vertex/pixel pairs to the working profile, and builds the libraries locally.
 - [patches.py](patches.py) checks main build ID
   `feee7afa8a1541bd67aed1a0061fbb57` and the original instructions at four sites.
   The hooks choose the native world path, set the bounds after the stock mode

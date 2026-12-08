@@ -22,9 +22,11 @@ romfs_marker	bf2.ard
 zip_store	.ard:.arh:.pck:.webm:.metallib
 
 # ---- Memory ----
-# The Mac's Switch 2 layout supplies the 128 GB alias region this game uses.
-mem_reserve	0x140000000
-mem_alias	0x118000000
+# The Mac's Switch 2 layout supplies the 128 GB alias region this game uses (and restores the 60 GB ALIAS_CUT).
+# On iOS, increased-memory-limit grants 64 GiB VA on tested iOS/iPadOS 27.2.1 devices (issue #3506); 34 GiB alias holds
+# two 16 GiB Monolith containers (patches.py) plus the SDK node area, beside the standard 640 MB (256 MB front, 128 MB heap, 256 MB stacks).
+mem_reserve	0x8a8000000
+mem_alias	0x880000000
 mem_stack	0x10000000
 app_pool	0x240000000
 sys_resource	0x6000000

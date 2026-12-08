@@ -10,12 +10,14 @@ On the Mac: the boot, the Bink opening movie, the title, Nell's introduction, a 
 |---|---|---|
 | Node area cut 1 GB → 62 MB, and 2 MB alignment for regions of 4 MB and more (SDK 20's) | `dm/tools/sdk_patches.py` SDK-wide rules, `sdk` build `d9add76f…` | StandardAllocator's region (more than 1 GB) aborted in `nninitStartup`; see [Memory](#memory) |
 | `sys_resource 0x1000000` | [`game.tsv`](game.tsv) | the NPDM declares 16 MB of system resource (virtual address memory) |
-| 5 GB block with a 2 GB pool: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0x80000000` | `game.tsv` | Engage's 5 GB block (4.375 GB alias region). The heap check's 1 GB pool ran the game's malloc dry at the first loading screen |
+| 5 GB block with a 2 GB pool: `mem_reserve 0x140000000`, `mem_alias 0x118000000`, `mem_stack 0x10000000`, `app_pool 0xCD500000`, `stdalloc_cap 0x80000000` | `game.tsv` | Engage's 5 GB block (4.375 GB alias region). The heap check's 1 GB pool ran the game's malloc dry at the first loading screen |
 | `pad_layout full` | `game.tsv` | the 3D gamepad layout: the map cursor moves with the D-pad |
 
 ## Frame rate
 
-- 60 fps in the menus, 30 fps in battle by the game's own limit (present interval 1, the frame's work 33 ms with the CPU and GPU mostly idle).
+- `AW.HelperMethods.SetFPSTarget` (`main+0x1fb4130` in 1.0.0) sets Unity's `Application.targetFrameRate` to 60 and `QualitySettings.vSyncCount` to 1 in both modes. In the battle map mode it sets `OnDemandRendering.renderFrameInterval` to 2, so Unity renders every second update and NVN still sees present interval 1. The existing host frame-cap controls cover the target rate and vSync count. Unity uses the render interval independently of those settings. [Unity 2020.2 scripting reference](https://docs.unity3d.com/2020.2/Documentation/ScriptReference/Rendering.OnDemandRendering-renderFrameInterval.html)
+- The [function-matched cut](patches.py) gives the battle map the game's existing full-rate render interval of 1. The helper's full fingerprint covers its body and direct callees, including the Unity setter, and the rewriter checks the original instruction before replacing it. Rewrites with the original build ID and a synthetic build ID produced identical code, with one instruction changed from stock.
+- **Mac check (2026-12-03).** In Field Training's Troop Orders opening on an Apple M6 (macOS 27.2.1, 1920×1080), a 12-second measurement went from 30.0 to 59.9 fps, with median frame time dropping from 33.32 to 16.67 ms. The Unity setter received 2 before the change and 1 after it. Unity ran 60 updates per second in both runs, and elapsed game time tracked wall time within 0.1%. Both runs reached the map through the opening movie and menus with no red lines. iPhone play is unchecked at 60 fps.
 
 ## Memory
 
@@ -57,3 +59,7 @@ On the Mac: the boot, the Bink opening movie, the title, Nell's introduction, a 
 - **The heap check's 1 GB pool is too small here**: [dm/games/README.md, Adding a game](../README.md#adding-a-game).
 - **A called recording recorded over before its caller is submitted** (the rendering plugin's three command buffers): [A called recording recorded over before its caller is submitted](../../../docs/reference/nvn-objects.md#a-called-recording-recorded-over-before-its-caller-is-submitted).
 - The spin-wait search's store rule takes one wider loop in its `main`: [development.md, Power](../../../docs/development.md#power).
+
+## Open
+
+- The profile was migrated from `app_pool 0x80000000` to the hardware pool (`app_pool 0xCD500000`) plus `stdalloc_cap 0x80000000` (2 GB StandardAllocator cap; [The heap check's 1 GB pool picked a game's low graphics](../../../docs/reference/memory.md#the-heap-checks-1-gb-pool-picked-a-games-low-graphics)); re-testing under `DM_ALIAS_SIZE=<mem_alias>` on Mac / on iPhone with that layout remains open.

@@ -2,7 +2,10 @@
 // a 2D descriptor from an earlier pass: production tex_fit must bind a valid
 // zero cube without diagnosing the binding itself as a rendering error.
 // The same for a 3D input holding a 2D texture or 2D array (Batman: Arkham Knight's
-// volume slots): the zero 3D texture.
+// volume slots): the zero 3D texture. A 3D descriptor in cube or 2D slots
+// (The Game of Life 2) or a 2D array slot (Ocarina of Time) also gets a zero
+// texture of the declared type. Handle-array callers use tex_fit_view so unbridgeable elements
+// return nil and take the caller's own typed zero resource.
 #include "../nvn/nvn_mtl.m"
 void *front_metal_layer(void) { return NULL; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
@@ -23,7 +26,7 @@ static id<MTLTexture> texture(MTLTextureType type, NSUInteger layers) {
 static void run_case(id<MTLTexture> descriptor, MTLTextureType want, id<MTLTexture> primary, id<MTLComputePipelineState> pipeline) {
     unsigned before = errors(); uint64_t rid = 0;
     os_unfair_lock_lock(&g_rmu);
-    id<MTLTexture> fitted = tex_fit(272, descriptor, want, &rid);
+    id<MTLTexture> fitted = tex_fit(272, descriptor, want, NVN_DPF_FLOAT, &rid);
     os_unfair_lock_unlock(&g_rmu);
     CHECK(fitted && fitted.textureType == want, "fallback matches the shader's declared type");
     CHECK(rid == fitted.gpuResourceID._impl && rid != 0, "binding uses the fallback's actual resource ID");
@@ -49,10 +52,13 @@ int main(void) { @autoreleasepool {
     NSString *source = @"#include <metal_stdlib>\nusing namespace metal;\n"
         "kernel void cube(texturecube<float> a [[texture(0)]], texturecube<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float3(0,0,1),level(0)); else out[0] = a.sample(s,float3(0,0,1),level(0)); }\n"
         "kernel void cubes(texturecube<float> a [[texture(0)]], texturecube_array<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float3(0,0,1),0,level(0)); else out[0] = a.sample(s,float3(0,0,1),level(0)); }\n"
-        "kernel void volume(texture3d<float> a [[texture(0)]], texture3d<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float3(0.5),level(0)); else out[0] = a.sample(s,float3(0.5),level(0)); }\n";
+        "kernel void volume(texture3d<float> a [[texture(0)]], texture3d<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float3(0.5),level(0)); else out[0] = a.sample(s,float3(0.5),level(0)); }\n"
+        "kernel void flat(texture3d<float> a [[texture(0)]], texture2d<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float2(0.5),level(0)); else out[0] = a.sample(s,float3(0.5),level(0)); }\n"
+        "kernel void layers(texture3d<float> a [[texture(0)]], texture2d_array<float> b [[texture(1)]], constant uint& select [[buffer(0)]], device float4* out [[buffer(1)]]) { constexpr sampler s(coord::normalized, filter::nearest); if (select) out[0] = b.sample(s,float2(0.5),0,level(0)); else out[0] = a.sample(s,float3(0.5),level(0)); }\n";
     id<MTLLibrary> library = [g_dev newLibraryWithSource:source options:nil error:&error];
     if (!library) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
     id<MTLTexture> primary = texture(MTLTextureTypeCube, 1);
+    id<MTLTexture> volume = texture(MTLTextureType3D, 1);
     const uint8_t blue[] = {0,0,255,255};
     for (NSUInteger face = 0; face < 6; face++) [primary replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:face withBytes:blue bytesPerRow:4 bytesPerImage:4];
     for (int array = 0; array < 2; array++) {
@@ -63,12 +69,37 @@ int main(void) { @autoreleasepool {
             NSUInteger layers = layer_counts[i];
             run_case(texture(layers ? MTLTextureType2DArray : MTLTextureType2D, layers ?: 1), array ? MTLTextureTypeCubeArray : MTLTextureTypeCube, primary, pipeline);
         }
+        run_case(volume, array ? MTLTextureTypeCubeArray : MTLTextureTypeCube, primary, pipeline);
     }
-    id<MTLTexture> volume = texture(MTLTextureType3D, 1);
     [volume replaceRegion:MTLRegionMake3D(0,0,0,1,1,1) mipmapLevel:0 slice:0 withBytes:blue bytesPerRow:4 bytesPerImage:4];
     id<MTLComputePipelineState> pipeline = [g_dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"volume"] error:&error];
     if (!pipeline) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
     const NSUInteger layer_counts[] = {0, 1, 5};
     for (int i = 0; i < 3; i++) run_case(texture(layer_counts[i] ? MTLTextureType2DArray : MTLTextureType2D, layer_counts[i] ?: 1), MTLTextureType3D, volume, pipeline);
-    printf("cube and 3D placeholders: %d checks, %d failed\n", checks, failed); return failed != 0;
+    pipeline = [g_dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"flat"] error:&error];
+    if (!pipeline) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
+    run_case(volume, MTLTextureType2D, volume, pipeline);
+    pipeline = [g_dev newComputePipelineStateWithFunction:[library newFunctionWithName:@"layers"] error:&error];
+    if (!pipeline) { fprintf(stderr, "%s\n", error.localizedDescription.UTF8String); return 2; }
+    run_case(volume, MTLTextureType2DArray, volume, pipeline);
+    id<MTLTexture> flat = texture(MTLTextureType2D, 1);
+    uint64_t rid = 0;
+    os_unfair_lock_lock(&g_rmu);
+    id<MTLTexture> uint_array = tex_fit(272, volume, MTLTextureType2DArray, NVN_DPF_UINT, &rid);
+    CHECK(uint_array && uint_array.textureType == MTLTextureType2DArray && uint_array.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_array.gpuResourceID._impl && rid != 0,
+          "uint 2D array slot gets a uint 2D array dummy and its resource ID");
+    id<MTLTexture> sint_array = tex_fit(272, volume, MTLTextureType2DArray, NVN_DPF_SINT, &rid);
+    CHECK(sint_array && sint_array.textureType == MTLTextureType2DArray && sint_array.pixelFormat == MTLPixelFormatRGBA32Sint && rid == sint_array.gpuResourceID._impl && rid != 0,
+          "sint 2D array slot gets a sint 2D array dummy and its resource ID");
+    id<MTLTexture> uint_cube = tex_fit(272, flat, MTLTextureTypeCube, NVN_DPF_UINT, &rid);
+    CHECK(uint_cube && uint_cube.textureType == MTLTextureTypeCube && uint_cube.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_cube.gpuResourceID._impl && rid != 0,
+          "uint cube slot gets a uint cube dummy and its resource ID");
+    id<MTLTexture> uint_vol = tex_fit(272, flat, MTLTextureType3D, NVN_DPF_UINT, &rid);
+    CHECK(uint_vol && uint_vol.textureType == MTLTextureType3D && uint_vol.pixelFormat == MTLPixelFormatRGBA32Uint && rid == uint_vol.gpuResourceID._impl && rid != 0,
+          "uint 3D slot gets a uint 3D dummy and its resource ID");
+    CHECK(!tex_fit_view(272, flat, MTLTextureTypeCube, &rid), "handle-array view lookup returns nil for 2D in cube");
+    CHECK(!tex_fit_view(272, flat, MTLTextureType3D, &rid), "handle-array view lookup returns nil for 2D in 3D");
+    CHECK(!tex_fit_view(272, volume, MTLTextureType2DArray, &rid), "handle-array view lookup returns nil for 3D in 2D array");
+    os_unfair_lock_unlock(&g_rmu);
+    printf("cube, 3D and 2D array placeholders: %d checks, %d failed\n", checks, failed); return failed != 0;
 } }

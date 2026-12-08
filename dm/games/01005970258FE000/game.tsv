@@ -1,0 +1,35 @@
+# Bluey's Happy Snaps, Switch update 1.0.6.
+
+# ---- Identity ----
+title_id	01005970258FE000
+program_id	01005970258FE000
+
+# ---- App ----
+name	Bluey's Happy Snaps
+ipa	BlueysHappySnaps.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.0.6	main=a62c6b43cc467f1b5f78482ed13ce068	subsdk0=ab62fe8edd07a6a293f885d54359e559	sdk=0023a1b06130cd795f7bc4613772af0a
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	BMC/Content/Paks/BMC-Switch.ucas
+zip_store	.mp4:.pak:.ttf:.ucas:.utoc:.metallib
+
+# ---- Memory ----
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1400000
+
+# ---- Graphics ----
+depth_mode	zero
+fps_target	60
+
+# ---- Shader split ----
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Bluey's Happy Snaps shaders

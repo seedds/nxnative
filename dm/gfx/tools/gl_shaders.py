@@ -22,8 +22,10 @@
 #   r:<slot>:<count>                             the argument buffer's Metal buffer slot (-1 when absent), and number of argument IDs
 #   b:<id>:<size>                                the default uniform block: its argument ID and size in bytes
 #   n:<name>=<id>:<size>                         a named uniform block (DOOM 3's matrices_ubo): its argument ID and size in bytes
+#   m:<name>=<id>:<offset>:<type>:<count>:<array stride>:<matrix stride>:<row major>  a named uniform block member (qualified with <block>. when instanced)
 #   t:<name>=<texture id>:<sampler id>:<type>[:<unit>[:<count>]]  a combined sampler (-1 for absent sampler ID or implicit unit; count is for arrays)
 #   o:<name>=<location>                          a fragment output, [[color(location)]]
+#   d:1                                        fragment depth is selected by Metal function constant 0
 # <TAB> where it came from
 # Usage: gl_shaders.py <input path>... <out dir> [--ios <dir>]   (input paths: the RomFS, the main NSO, capture folders)
 #        gl_shaders.py --capture-shader <vert|frag> <source file> <out dir>   (one Mac shader for the capture host)
@@ -35,8 +37,10 @@ import mvgl
 from dmsh_chain import SPIRV_CROSS, MAC_MIN_FLAG   # the in-repo spirv-cross build the NVN chain uses too (spirv_cross_bin)
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), '../../ios/tools')); from ios_metal import IOS_FLAGS   # the iPhone's deployment target and math mode
 
-VEC_TYPES = {'float', 'vec2', 'vec3', 'vec4', 'int', 'ivec2', 'ivec3', 'ivec4', 'uint', 'uvec2', 'uvec3', 'uvec4', 'bool', 'mat2', 'mat3', 'mat4'}
-TABLE_ABI = '# GL shader ABI 3'   # sampler arrays extend the argument-buffer table
+VEC_TYPES = {'float', 'vec2', 'vec3', 'vec4', 'int', 'ivec2', 'ivec3', 'ivec4', 'uint', 'uvec2', 'uvec3', 'uvec4', 'bool',
+             'mat2', 'mat3', 'mat4', 'mat2x3', 'mat2x4', 'mat3x2', 'mat3x4', 'mat4x2', 'mat4x3'}
+TABLE_ABI = '# GL shader ABI 5'   # vertex shaders with clip distances take a mask in buffer 1
+DEPTH_OUTPUT = re.compile(r'\[\[depth\((any|greater|less)\)\]\]')
 
 def red(msg): sys.exit('[RED] ' + msg)
 
@@ -119,8 +123,10 @@ def sources(roots):
 #   · the compatibility colour declared as a plain varying, `out vec4 gl_FrontColor;` in the vertex shader and `in vec4 gl_Color;` in the fragment shader (DOOM 3): NVIDIA links the two
 #     as GL's fixed pipeline does, so both become one varying, dm_Color, which the host matches by name;
 #   · `sampler` as a name (DOOM 3's helpers take `sampler2D sampler`): a reserved word in Vulkan GLSL, an ordinary name in OpenGL's;
-#   · a function body closed with `};` (Mega Man Legacy Collection's shaders/nx/*.glsl end main that way): GLSL ES has no empty declaration at file scope, so the `;` goes.
-#     A struct's or a block's `};` ends its declaration and stays: only a `{` opened right after a `)` at file scope is a function body
+#   · a shader's own function named as a newer GLSL built-in (desktop 1.10–1.30: trunc, etc.) or a Metal sampling option type (bias, level, ...): renamed to a collision-free dm_ name;
+#   · empty declarations (`;`) at file scope (Mega Man Legacy Collection's `};` after main; Mark of the Ninja: Remastered's semicolon-terminated macros called with `;`, producing `;;`):
+#     glslang allows empty file-scope declarations only from desktop GLSL 4.60 on (never in ES), while NVIDIA accepts them in any version. A struct's, interface block's, or initializer's
+#     `};` ends its declaration and stays (only a `{` opened right after `)` at file scope is a function body); `;;` inside a function body is an empty statement and stays
 OLD_TEX = [(r'\btexture2DLod\s*\(', 'textureLod('), (r'\btextureCubeLod\s*\(', 'textureLod('), (r'\btexture3DLod\s*\(', 'textureLod('),
            (r'\btexture2DProj\s*\(', 'textureProj('), (r'\btexture3DProj\s*\(', 'textureProj('),
            (r'\btexture2D\s*\(', 'texture('), (r'\btexture3D\s*\(', 'texture('), (r'\btextureCube\s*\(', 'texture(')]
@@ -145,21 +151,39 @@ def own_name(t, decl, name, new, out=None):
     t = re.sub(decl, out or '', t, flags=re.M)
     return re.sub(rf'\b{name}\b', new, t)
 
-def function_semicolons(t):
-    """t without the `;` right after the `}` that closes a function body at file scope"""
-    out, depth, body, i, k = [], 0, False, 0, 0
-    while k < len(t):
+def empty_declarations(t):
+    """t without empty declarations (`;`) at file scope: after a function body's `}`, doubled/repeated `;;`, or standalone `;` after directives."""
+    out, depth, body, decl_start, last, sol, i, k, n = [], 0, False, True, '', True, 0, 0, len(t)
+    while k < n:
         c = t[k]
-        if c == '{':
-            if depth == 0: body = t[:k].rstrip().endswith(')')
-            depth += 1
-        elif c == '}' and depth:
-            depth -= 1
-            if depth == 0 and body:
-                m = re.match(r'\s*;', t[k + 1:])
-                if m: out.append(t[i:k + 1]); i = k + 1 + m.end(); k = i; continue
+        if sol and c == '#':
+            nl = t.find('\n', k)
+            k = n if nl < 0 else nl + 1
+            sol = True
+            continue
+        if depth == 0:
+            if c == ';':
+                if decl_start:
+                    out.append(t[i:k]); i = k + 1; k += 1; continue
+                decl_start, last, sol = True, ';', False
+            elif c == '{':
+                body, depth, decl_start, last, sol = last == ')', 1, False, '{', False
+            elif c == '\n':
+                sol = True
+            elif c in ' \t\r':
+                pass
+            elif c.isspace():
+                sol = False
+            else:
+                decl_start, last, sol = False, c, False
+        else:
+            if c == '{': depth += 1
+            elif c == '}':
+                depth -= 1
+                if depth == 0: decl_start, last = body, '}'
+            sol = True if c == '\n' else (sol if c in ' \t\r' else False)
         k += 1
-    return ''.join(out) + t[i:]
+    return ''.join(out) + t[i:] if out else t
 
 def rename_identifier(t, name, base, renamed, keep_calls=False):
     """Rename an identifier into a free name, recording only replacements made in this translation."""
@@ -171,10 +195,29 @@ def rename_identifier(t, name, base, renamed, keep_calls=False):
     renamed[new] = name
     return re.sub(pattern, new, t)
 
-def fixups(t, stage, renamed=None):
+# Names of Metal sampling option types (metal::bias, metal::level, ...): SPIRV-Cross keeps a shader's own function name, making calls ambiguous in MSL.
+METAL_CLASH = ('bias', 'level', 'gradient2d', 'gradient3d', 'gradientcube', 'min_lod_clamp')
+# Built-ins added in GLSL 1.30–1.40: desktop GLSL 1.10–1.30 shaders may define helpers with these names (30XX defines trunc), which clash after promotion to 4.50 core.
+NEWER_BUILTINS = ('trunc', 'round', 'roundEven', 'isnan', 'isinf', 'sinh', 'cosh', 'tanh', 'asinh', 'acosh', 'atanh', 'determinant', 'inverse', 'floatBitsToInt', 'intBitsToFloat')
+
+def rename_user_functions(t, names):
+    """Rename shader-defined functions in `names` (declarations, definitions, and calls) to collision-free dm_ names."""
+    used = None
+    for name in names:
+        decl = rf'^[ \t]*(?!(?:return|else|case|do|if|for|while|switch)\b)(?:(?:highp|mediump|lowp)\s+)?[A-Za-z_]\w*\s+{name}\s*\([^;{{}}]*\)\s*[{{;]'
+        if not re.search(decl, t, flags=re.M): continue
+        if used is None: used = set(re.findall(r'\b\w+\b', t))
+        new, i = f'dm_{name}', 0
+        while new in used: i += 1; new = f'dm_{name}_{i}'
+        used.add(new)
+        t = re.sub(rf'(?<!\.)\b{name}\b(?=\s*\()', new, t)
+    return t
+
+def fixups(t, stage, renamed=None, desktop_legacy=False):
     if renamed is None: renamed = {}
-    t = function_semicolons(t)
+    t = empty_declarations(t)
     for a, b in OLD_TEX: t = re.sub(a, b, t)
+    t = rename_user_functions(t, METAL_CLASH + (NEWER_BUILTINS if desktop_legacy else ()))
     t = re.sub(BUILTIN_DECL, '', t, flags=re.M)
     t = rename_identifier(t, 'sampler', 'dm_sampler', renamed)
     if stage == 'vert': t = own_name(t, r'^[ \t]*out\s+vec4\s+gl_FrontColor\s*;', 'gl_FrontColor', 'dm_Color', 'out vec4 dm_Color;')
@@ -184,12 +227,11 @@ def fixups(t, stage, renamed=None):
     return variable_offsets(t, stage)
 
 # All GLSL texture functions taking a texel offset: {name: {arg_count: offset_arg_index}}.
-# texelFetchOffset takes 4 args normally (s, P, lod, offset) and 3 on desktop sampler2DRect (s, P, offset).
 OFFSET_ARGS = {
     'textureOffset': {3: 2, 4: 2},
     'textureLodOffset': {4: 3},
     'textureGradOffset': {5: 4},
-    'texelFetchOffset': {3: 2, 4: 3},
+    'texelFetchOffset': {4: 3},
     'textureProjOffset': {3: 2, 4: 2},
     'textureProjLodOffset': {4: 3},
     'textureProjGradOffset': {5: 4},
@@ -245,7 +287,7 @@ def const_names(decls):
 
 def offset_helpers(used, stage, desktop, prefix):
     """Generate overloaded GLSL helper functions for the offset families in `used`. Letting glslang resolve overloads covers every sampler declaration shape (arrays, structs,
-    comma lists, parameters), projective vec3/vec4 variants, desktop 1D/Rect samplers, and single-evaluation of P/lod/offset without regex type inference."""
+    comma lists, parameters), projective vec3/vec4 variants, desktop 1D samplers, and single-evaluation of P/lod/offset without regex type inference."""
     lines = []
     def add(sig, body): lines.append(f'{sig} {{ return {body}; }}')
     tri = (('', 'vec4'), ('i', 'ivec4'), ('u', 'uvec4'))
@@ -270,7 +312,7 @@ def offset_helpers(used, stage, desktop, prefix):
         ('sampler2DArrayShadow', 'float', 'vec4', 'ivec2', 'vec2', None,
          lambda sz: f'vec4(p.xy + vec2(o) / vec2({sz}.xy), p.zw)', None, (), False, False, 'ivec3(1)'),
     ]
-    if desktop:
+    if desktop:   # Vulkan SPIR-V excludes rectangle samplers, including in unused overloads (enforced by glslang 16.7)
         for sp, rt in tri:
             specs += [
                 (f'{sp}sampler1D', rt, 'float', 'int', 'float', 'int',
@@ -279,10 +321,6 @@ def offset_helpers(used, stage, desktop, prefix):
                   ('vec4', lambda sz: f'p.x / p.w + float(o) / float({sz})')), True, True, '1'),
                 (f'{sp}sampler1DArray', rt, 'vec2', 'int', 'float', 'ivec2',
                  lambda sz: f'vec2(p.x + float(o) / float({sz}.x), p.y)', 'p + ivec2(o, 0)', (), True, True, 'ivec2(1)'),
-                (f'{sp}sampler2DRect', rt, 'vec2', 'ivec2', 'vec2', 'ivec2',
-                 lambda _sz: 'p + vec2(o)', 'p + o',
-                 (('vec3', lambda _sz: 'p.xy / p.z + vec2(o)'),
-                  ('vec4', lambda _sz: 'p.xy / p.w + vec2(o)')), False, False, None),
             ]
         specs += [
             ('sampler1DShadow', 'float', 'vec3', 'int', 'float', None,
@@ -290,13 +328,10 @@ def offset_helpers(used, stage, desktop, prefix):
              (('vec4', lambda sz: f'vec3(p.x / p.w + float(o) / float({sz}), p.y / p.w, p.z / p.w)'),), True, True, '1'),
             ('sampler1DArrayShadow', 'float', 'vec3', 'int', 'float', None,
              lambda sz: f'vec3(p.x + float(o) / float({sz}.x), p.yz)', None, (), True, True, 'ivec2(1)'),
-            ('sampler2DRectShadow', 'float', 'vec3', 'ivec2', 'vec2', None,
-             lambda _sz: 'vec3(p.xy + vec2(o), p.z)', None,
-             (('vec4', lambda _sz: 'vec3(p.xy / p.w + vec2(o), p.z / p.w)'),), False, False, None),
         ]
     for sam, rt, pt, ot, gt, ft, coord, fexpr, projs, has_lod, has_bias, lod_one in specs:
         sz0 = 'textureSize(s, 0)'
-        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})' if lod_one else sz0
+        szl = f'max(textureSize(s, max(int(l), 0)), {lod_one})'
         if 'textureOffset' in used:
             add(f'highp {rt} {prefix}textureOffset(highp {sam} s, highp {pt} p, highp {ot} o)', f'texture(s, {coord(sz0)})')
             if stage == 'frag' and has_bias:
@@ -306,10 +341,7 @@ def offset_helpers(used, stage, desktop, prefix):
         if 'textureGradOffset' in used:
             add(f'highp {rt} {prefix}textureGradOffset(highp {sam} s, highp {pt} p, highp {gt} dx, highp {gt} dy, highp {ot} o)', f'textureGrad(s, {coord(sz0)}, dx, dy)')
         if 'texelFetchOffset' in used and ft is not None:
-            if '2DRect' in sam:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp {ot} o)', f'texelFetch(s, {fexpr})')
-            else:
-                add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
+            add(f'highp {rt} {prefix}texelFetchOffset(highp {sam} s, highp {ft} p, highp int l, highp {ot} o)', f'texelFetch(s, {fexpr}, l)')
         for ppt, pcoord in projs:
             if 'textureProjOffset' in used:
                 add(f'highp {rt} {prefix}textureProjOffset(highp {sam} s, highp {ppt} p, highp {ot} o)', f'texture(s, {pcoord(sz0)})')
@@ -361,6 +393,13 @@ def active_default_uniforms(log):
     if not block: return set()
     return {name for name, index in re.findall(r'^(\S+): [^\n]*\bindex (-?\d+),', uniforms, re.M) if index == block[1]}
 
+def active_bool_uniforms(log):
+    """Read active GL_BOOL (0x8b56) uniform names from glslang -q. SPIR-V lowers bool members in uniform blocks to uint."""
+    _, uniform_header, data = log.partition('Uniform reflection:\n')
+    uniforms, block_header, _ = data.partition('\nUniform block reflection:\n')
+    if not uniform_header or not block_header: return set()
+    return {name for name, ty in re.findall(r'^(\S+): [^\n]*\btype ([0-9a-f]+),', uniforms, re.M) if ty.lower() == '8b56'}
+
 def uni_members(refl, ms, prefix, base, f, bools, active):
     """Table rows for default block members. A struct's members recurse with their dotted name, which is the name the game passes to GL (u_LightEnv.m_dirLights_dir[0]); the
     reflection gives a nested member's offset relative to its parent, so the parent's offset is added"""
@@ -375,9 +414,31 @@ def uni_members(refl, ms, prefix, base, f, bools, active):
             continue
         if name not in active: continue
         ty = glsl_type(mb['type'], refl)
-        if ty == 'uint' and mb['name'] in bools: ty = 'bool'
+        if ty == 'uint' and (mb['name'] in bools or name in bools): ty = 'bool'
         if ty not in VEC_TYPES: return f'uniform {name}: type {ty} (structs are not implemented)'
         f.append(f'u:{name}={base + mb["offset"]}:{ty}:{arr[0] if arr else 0}:{mb.get("array_stride", 0)}')
+
+def block_members(refl, ms, prefix, base, aid, f, bools=()):
+    """Table rows for a named block's members:
+    m:<name>=<block argument ID>:<offset>:<type>:<count>:<array stride>:<matrix stride>:<row major>.
+    GL lists them among the active uniforms (glGetActiveUniform, glGetActiveUniformsiv); a block declared with an instance name qualifies its members with `<BlockName>.`.
+    A std140 block's members are all active, so every representable member is listed; arrays of arrays, arrays of structs and opaque types are omitted while the block still
+    works by its name."""
+    for mb in ms:
+        arr = mb.get('array', [])
+        name = prefix + mb['name']
+        if len(arr) > 1: continue
+        if 'members' in refl['types'].get(mb['type'], {}):
+            if not arr: block_members(refl, refl['types'][mb['type']]['members'], name + '.', base + mb['offset'], aid, f, bools)
+            continue
+        ty = glsl_type(mb['type'], refl)
+        if ty == 'uint' and name in bools: ty = 'bool'
+        if ty not in VEC_TYPES: continue
+        count = arr[0] if arr else 0
+        astride = mb.get('array_stride', 0) if count else 0
+        mstride = mb.get('matrix_stride', 0)
+        row_major = 1 if mb.get('row_major') else 0
+        f.append(f'm:{name}={aid}:{base + mb["offset"]}:{ty}:{count}:{astride}:{mstride}:{row_major}')
 
 # GLSL ES 1.00 (#version 100 or unversioned) and legacy desktop GLSL (#version 110 / 120 / 130): `attribute`, `varying`, `texture2D`/`texture3D`, `gl_FragColor`,
 # precision statements and lowp / mediump / highp qualifiers. ES 1.00 promotes to `#version 310 es`; legacy desktop GLSL promotes to `#version 450 core`, preserving
@@ -448,10 +509,43 @@ def explicit_sampler_bindings(text):
             if nm: out[nm.group(1)] = unit
     return out
 
+
+def explicitly_bound_blocks(text):
+    """The block names with a GLSL binding, before glslang assigns the implicit bindings."""
+    pattern = (r'(?:\blayout\s*\(([^;{}]*?)\)\s*uniform\b|\buniform\s+layout\s*\(([^;{}]*?)\))'
+               r'\s+(\w+)\s*\{')
+    return {name for before, after, name in re.findall(pattern, text) if re.search(r'\bbinding\s*=', before or after)}
+
+
+def mask_clip_distances(msl, entry):
+    """Keep Metal's user clipping but send a positive distance for each disabled GL plane."""
+    clip = re.search(r'\bfloat (\w+)(?:\s*\[\s*(\d+)\s*\])?\s*\[\[clip_distance\]\](?:\s*\[\s*(\d+)\s*\])?;', msl)
+    signature = re.search(rf'(?m)^vertex [^\n]*\b{entry}\((.*)\)$', msl)
+    if not clip or not signature:
+        return None
+    name, before, after = clip.groups()
+    count = int(before or after or 1)
+    mask = f'{entry}_clip_mask'
+
+    def guarded_return(match):
+        indent, result = match.groups()
+        value = f'{result}.{name}'
+        if before or after:
+            guard = (f'for (uint i = 0; i < {count}; ++i) '
+                     f'if (!({mask} & (1u << i))) {value}[i] = 1.0;')
+        else:
+            guard = f'if (!({mask} & 1u)) {value} = 1.0;'
+        return f'{indent}{guard}\n{match[0]}'
+
+    # Slot 0 holds shader arguments. Vertex attributes use slots 15 through 30.
+    args = signature[1] + (', ' if signature[1] else '') + f'constant uint& {mask} [[buffer(1)]]'
+    body, returns = re.subn(r'(?m)^([ \t]*)return (\w+);', guarded_return, msl[signature.end():])
+    return msl[:signature.start(1)] + args + ')' + body if returns else None
+
 # The game's names that the rewrite renames (es100, fixups): the table rows give them back as the game wrote them, since the host finds attributes, uniforms and samplers by the
 # game's name (glGetAttribLocation, glGetUniformLocation); the key is the hash of the game's own source
 def game_names(f, renamed):
-    """table fields with the renamed names in their name part (a:, o:, u:, t:, n: up to the '=') given back"""
+    """table fields with the renamed names in their name part (a:, o:, u:, t:, n:, m: up to the '=') given back"""
     def back(x):
         k, sep, rest = x.partition('=')
         return re.sub(r'\b\w+\b', lambda m: renamed.get(m.group(0), m.group(0)), k) + sep + rest
@@ -488,7 +582,8 @@ def argument_names(spv):
     open(spv, 'wb').write(struct.pack(f'<{len(out)}I', *out))
     textures = {names.get(v, ''): name for v, name in renamed.items() if variables[v][1] == 0}   # UniformConstant
     buffers = {f'_{pointers[variables[v][0]]}': name for v, name in renamed.items() if variables[v][1] == 2}   # Uniform
-    return textures, buffers
+    instanced = {f'_{pointers[variables[v][0]]}' for v in renamed if variables[v][1] == 2 and names.get(v)}
+    return textures, buffers, instanced
 
 def translate(src, stage, key, tmp):
     """GLSL → MSL; returns (msl path, table fields) or an error string"""
@@ -511,12 +606,13 @@ def translate(src, stage, key, tmp):
     pre = re.sub(r'^#version[ \t]+300[ \t]+es\b', '#version 310 es', pre, count=1)
     if legacy: pre = strip_legacy_precision(pre, desktop=desktop_legacy)
     if desktop_legacy: pre = legacy_desktop_io(pre, stage)
-    fixed = fixups(pre, stage, renamed)
+    fixed = fixups(pre, stage, renamed, desktop_legacy=desktop_legacy)
     open(g, 'w').write(fixed)
     r = subprocess.run(['glslangValidator', '-V', '-R', '--aml', '--amb', '-q', '-S', stage, g, '-o', spv], capture_output=True, text=True)
     if r.returncode: return 'glslang: ' + ' | '.join(l for l in (r.stdout + r.stderr).splitlines() if 'ERROR' in l and 'compilation' not in l)[:400]
     active = active_default_uniforms(r.stdout)
     if active is None: return 'glslang: could not read active uniform reflection'
+    active_bools = active_bool_uniforms(r.stdout)
     refl = json.loads(subprocess.run([SPIRV_CROSS, spv, '--reflect'], capture_output=True, text=True, check=True).stdout)
     for k in ('separate_images', 'separate_samplers', 'images', 'ssbos', 'push_constants'):
         if refl.get(k): return f'{k} are not implemented'
@@ -525,7 +621,7 @@ def translate(src, stage, key, tmp):
     for t in refl.get('textures', []):
         if 'array' in t and (len(t['array']) != 1 or not 0 < t['array'][0] <= 96):
             return f'unsupported sampler array shape for {t["name"]}'
-    textures, buffers = argument_names(spv)
+    textures, buffers, instanced = argument_names(spv)
     cmd = [SPIRV_CROSS, spv, '--msl', '--msl-version', '20300', '--msl-argument-buffers', '--msl-argument-buffer-tier', '1',
            '--msl-texture-buffer-native', '--rename-entry-point', 'main', f'gl_{key}_{stage[0]}', stage, '--output', msl]
     if stage == 'vert': cmd.append('--fixup-clipspace')
@@ -535,22 +631,40 @@ def translate(src, stage, key, tmp):
     # Varyings by name: the out struct of a vertex shader and the in struct of a fragment shader (stage_in members of a vertex shader are [[attribute(n)]])
     m = re.sub(r'(\b(\w+)\s+\[\[)user\(locn\d+\)', lambda x: f'{x.group(1)}user({renamed.get(x.group(2), x.group(2))})', m)
     m = re.sub(r'\bfast::(min|max|clamp)\(', r'precise::\1(', m)   # a NaN operand gives the other one, as on the Switch's GPU (vk_shaders.py PRECISE)
+    # GL accepts a depth-writing fragment shader with no depth attachment. In Metal the
+    # output has to be absent from the pipeline interface, even when the shader computes it.
+    depth = stage == 'frag' and DEPTH_OUTPUT.search(m)
+    if depth:
+        m = DEPTH_OUTPUT.sub(r'[[depth(\1), function_constant(_dm_gl_writes_depth)]]', m)
+        m = m.replace('using namespace metal;\n', 'using namespace metal;\n'
+                      'constant bool _dm_gl_writes_depth [[function_constant(0)]];\n', 1)
+    clip = stage == 'vert' and '[[clip_distance]]' in m
+    if clip:
+        m = mask_clip_distances(m, f'gl_{key}_v')
+        if m is None: return 'could not bind the OpenGL clip-distance mask'
     open(msl, 'w').write(m)
     ids = {n: int(i) for n, i in re.findall(r'\b(\w+)\s+\[\[id\((\d+)\)\]\]', m)}
     nargs = max(ids.values(), default=-1) + 1
     f = []
     if stage == 'vert':
         for v in refl.get('inputs', []): f.append(f'a:{v["name"]}={v["location"]}:{v["type"]}')
+        if clip: f.append('c:1')
     else:
         for v in refl.get('outputs', []): f.append(f'o:{v["name"]}={v["location"]}')
+        if depth: f.append('d:1')
     # a bool uniform is a uint in the SPIR-V block (it has no bool members), but the game asks GL for its declared type: LÖVE's Shader:send takes only a boolean for a GLSL bool
-    bools = {n for n in re.findall(r'\buniform\s+(?:(?:lowp|mediump|highp)\s+)?bool\s+(\w+)\s*;', pre)}
+    bools = {n for n in re.findall(r'\buniform\s+(?:(?:lowp|mediump|highp)\s+)?bool\s+(\w+)\s*;', pre)} | active_bools
+    bound_blocks = explicitly_bound_blocks(fixed)
     for u in refl.get('ubos', []):
         aid = ids.get(buffers[u['type']])
         if aid is None: continue
         t = refl['types'][u['type']]
         if t['name'] != 'gl_DefaultUniformBlock':   # a named block: the buffer the game binds to its binding point (glUniformBlockBinding, glBindBufferRange)
-            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}'); continue
+            binding = f':{u["binding"]}' if t['name'] in bound_blocks else ''
+            f.append(f'n:{t["name"]}={aid}:{u["block_size"]}{binding}')
+            prefix = f'{t["name"]}.' if u['type'] in instanced else ''
+            block_members(refl, t['members'], prefix, 0, aid, f, active_bools)
+            continue
         f.append(f'b:{aid}:{u["block_size"]}')
         e = uni_members(refl, t['members'], '', 0, f, bools, active)
         if e: return e
@@ -608,6 +722,33 @@ def capture_shader(stage, path, out):
         with open(os.path.join(out, 'gl_shaders.tsv'), 'w') as f:
             f.write(TABLE_ABI + '\n' + '\t'.join((key, stage, ' '.join(fields))) + '\n')
 
+def schedule_sources(raw):
+    """Deduplicate (source, stage, where) so each unique (source, concrete stage) runs at most once.
+    When an untyped source (stage=None) overlaps typed hints for the same bytes, collapse to one
+    untyped job (which runs vert then frag sequentially in one worker, preserving one()'s contract)
+    while recording deterministic first-seen attribution per (key, stage)."""
+    order, hints, first_where, first_src = [], {}, {}, {}
+    for s, st, where in raw:
+        key = hashlib.sha256(s).hexdigest()[:16]
+        if s not in hints:
+            order.append(s)
+            hints[s] = set()
+            first_src[s] = where
+        hints[s].add(st)
+        for concrete in (st,) if st else ('vert', 'frag'):
+            first_where.setdefault((key, concrete), where)
+    items = []
+    for s in order:
+        key = hashlib.sha256(s).hexdigest()[:16]
+        sts = hints[s]
+        if None in sts:
+            items.append((s, None, first_src[s]))
+        else:
+            for st in ('vert', 'frag'):
+                if st in sts:
+                    items.append((s, st, first_where[(key, st)]))
+    return items, first_where
+
 def main():
     a = sys.argv[1:]
     if len(a) == 4 and a[0] == '--capture-shader':
@@ -618,10 +759,7 @@ def main():
     if fixed: a.remove('--fixed-function')
     if len(a) < 2: sys.exit('usage: gl_shaders.py <input path>... <out dir> [--ios <dir>] [--fixed-function]')
     roots, out = a[:-1], a[-1]
-    items, seen_src = [], set()
-    for s, st, where in sources(roots):
-        if (s, st) in seen_src: continue
-        seen_src.add((s, st)); items.append((s, st, where))
+    items, first_where = schedule_sources(sources(roots))
     if fixed and items: red('GLSL sources found in a fixed-function build')
     if not fixed and not items: red(f'no GLSL shaders in {" ".join(roots)}')
     with tempfile.TemporaryDirectory() as tmp:
@@ -629,12 +767,12 @@ def main():
         seen, failed = {}, []
         for key, stage, f, msl, where in rows:
             if not stage: failed.append((key, where, f)); continue
-            if (key, stage) not in seen: seen[(key, stage)] = (stage, f, msl, where)
+            if (key, stage) not in seen: seen[(key, stage)] = (stage, f, msl, first_where.get((key, stage), where))
         for key, where, errs in failed:
             if not any(k == key for k, _ in seen): print(f'[RED] {where} ({key}) does not translate: {" / ".join(errs)}')
         if not fixed and not seen: red('no GLSL shaders translated')
         tsv = [TABLE_ABI, '# GL shaders (dm/gfx/tools/gl_shaders.py): key = sha256(GLSL source)[:16], Metal function gl_<key>_v / gl_<key>_f; a: vertex inputs, u: default uniform block members '
-               '(offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs']
+               '(offset:type:count:stride), r: argument buffer (slot:count), b: the block (id:size), n: named blocks (name=id:size), m: their members (name=block id:offset:type:count:array stride:matrix stride:row major), t: combined samplers (texture-id:sampler-id:type), o: fragment outputs, d: optional fragment depth']
         if fixed:
             tsv.append('# Fixed-function OpenGL uses the host Metal shaders')
         else:

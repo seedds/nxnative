@@ -1,0 +1,48 @@
+# Hogwarts Legacy (`0100F7E00C70E000`)
+
+Bring-up of the original Switch release with update 1.0.5 (`v327680`, in-game build 1396612). It uses Unreal Engine 4.27, Nintendo SDK 17.5.4, NVN API 55.15, Wwise audio and Bink movies. The host loads `main`, `subsdk0` (NintendoSDK_movie) and `sdk` and reports all five accompanying add-on packages.
+
+## Memory and graphics
+
+- The NPDM declares 16 MiB of system resource. The game requests a 62 GiB engine region and uses an allocator that reserves a 37 GiB span within it. The shared allocator replacement lets the game boot with the 5 GiB guest reservation and 4.375 GiB alias region used for iOS. In that layout the host gives the engine a 4.06 GiB region. The same Mac boot without the allocator replacement crashed before `nnMain`. [Unreal's FMallocBinned3 replaced by the host allocator](../../../docs/reference/memory.md#unreals-fmallocbinned3-replaced-by-the-host-allocator).
+- The game selects near-zero depth and an upper-left origin. Its original present interval is two refreshes on a 60 Hz display.
+- The profile selects the full iOS touchscreen controller so that movement and the camera each have a stick.
+- The global shader archive and three Phoenix material archives decode through the game's Oodle. The split deduplicates 81,072 records to 65,047 shaders. The translator restores 55 buffer-texture fetches from spilled handles across seven compute shaders. None of these seven keys appeared in the pipeline record from setup through the first gameplay check. [Buffer-texture handles spilled to thread-local memory](../../../docs/reference/shaders.md#buffer-texture-handles-spilled-to-thread-local-memory).
+- The affected shader keys are `36d87a5a42ce2919`, `3db1a2ead62c880c`, `4ee4eac24c282bfc`, `68a7fd62118b23dd`, `76df6b03f49b4a63`, `993402ed7006564c` and `e23438faa27dc186`.
+- Compute shader `329b62f64273d64b` previously had an unresolved storage binding, `cp_s4`, from literals at `c[1]+0x48`. The corrected translation keeps its driver storage bindings and looks up the remaining addresses in the GPU memory pool table. The host's reflection decoder accepted the rebuilt shader and Metal created its compute pipeline on the M4 Pro. [Embedded shader constants treated as storage-buffer addresses](../../../docs/reference/shaders.md#embedded-shader-constants-treated-as-storage-buffer-addresses).
+- All 2,440 `SAM`/`RAM` regions in the shader archives are zero-gradient cube shadow comparisons, in 97 pixel shaders and 77 compute shaders. A translated Maxwell test used a depth cubemap and disabled lane zero in each quad. On the M4 Pro the original translation returned zero for all 24 participating lanes that should pass the depth test. The corrected translation returned the expected result for all 32 lanes. [Zero-gradient cube comparisons between SAM and RAM](../../../docs/reference/shaders.md#zero-gradient-cube-comparisons-between-sam-and-ram).
+
+## Frame rate
+
+The profile defaults to 60 fps. The launcher offers 30 fps as well. The shared Unreal frame-rate controls use `t.MaxFPS` and `rhi.SyncInterval`, found by name in the game's variable registrations. At 60 fps the host changed both copies of `rhi.SyncInterval` from two refreshes to one. [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
+
+On the M4 Pro, the opening sequence from the same copied save held 30 fps at the original interval and 59.8–60.0 fps in settled samples with the 60 fps target. The 99th-percentile display interval went from 33.34 ms to 16.67 ms in those samples. At the first playable scene, the healing action worked and the camera tutorial held 60.0 fps for two consecutive 300-frame samples, with a 16.67 ms display interval at p99 and no dropped frames. The game saved its next checkpoint. Later areas and iOS gameplay at 60 fps remain unverified.
+
+## Mac verification
+
+On an Apple M4 Pro with macOS 27.2.1 and Xcode 27.2 (27B52), the visible test with the full shader library reached the WB Games license screen through display language, audio language and accessibility options. Input uses the left stick to move the on-screen cursor, A to select, and Y to continue from accessibility options. The setup screens held 30 fps with 33.34 ms p99 on-screen intervals in settled samples, about 2.5 GiB process footprint and zero audio underruns.
+
+The locally signed Mac bundle also booted with its standard save location, loaded the packaged shader library and mounted all five add-ons. It presented over 2,000 setup frames without a red line.
+
+The player completed setup and reached the first controllable gameplay in the same Mac bundle with the Metal HUD enabled. The host logged successive gameplay frames and completed save commits without a red line. Steady samples from this playtest were about 24 fps with a 3.2–3.6 GiB process footprint.
+
+The reported language-screen stall coincided with the window losing focus. Presents resumed when focus returned, including after gaps of 14.5 and 8.9 seconds. On a fresh save, a scripted seven-second loss of guest focus on the display-language menu stopped presents for 7.09 seconds. The game resumed rendering and advanced to the audio-language menu on input. This is the game's focus pause.
+
+The host rebuilt with the buffer-texture fixes loaded the signed Mac bundle's resources and advanced from display language to audio language on a separate test save. After the storage and cube comparison fixes, the final Mac host loaded the signed bundle's resources and produced 882 frames without a red line on another test save.
+
+## iOS build
+
+Xcode 27.2 built an arm64 IPA for iOS 26.0 or later. The archive contains the game image, all five add-ons, the iOS shader library and the three guest modules embedded in the executable. The bundle is unsigned for sideloading, with the increased memory limit entitlement in the executable's ad-hoc signature.
+
+## Found on this game
+
+- [Buffer-texture handles spilled to thread-local memory](../../../docs/reference/shaders.md#buffer-texture-handles-spilled-to-thread-local-memory).
+- [Embedded shader constants treated as storage-buffer addresses](../../../docs/reference/shaders.md#embedded-shader-constants-treated-as-storage-buffer-addresses).
+- [Zero-gradient cube comparisons between SAM and RAM](../../../docs/reference/shaders.md#zero-gradient-cube-comparisons-between-sam-and-ram).
+- [Server environment queries without nsd](../../../docs/reference/services.md#server-environment-queries-without-nsd).
+- [Unreal's frame limit and present interval, found by name](../../../docs/reference/frame-rate.md#unreals-frame-limit-and-present-interval-found-by-name).
+- [Hardware Opus isolated on host libopus (guest libopus symbol collision)](../../../docs/reference/audio.md#hardware-opus-isolated-on-host-libopus-guest-libopus-symbol-collision).
+
+## Open
+
+- iOS device gameplay, later areas and standalone base-game startup remain unverified. The first Mac gameplay check did not reach the storage-binding shader or the cube shadow comparisons.

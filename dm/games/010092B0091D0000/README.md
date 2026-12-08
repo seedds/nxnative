@@ -1,8 +1,8 @@
 # Team Sonic Racing (`010092B0091D0000`)
 
-Update 1.0.3 (v131072), SDK 5.6.0, on NVN (API 53.313; 4,516 shaders in Sumo's own containers). Modules `main`, `subsdk0` (the SDK's movie decoder) and `sdk`. Sumo Digital's own engine, with Wwise for sound (straight to `AudioOut`, six channels) and NEX / Pia for online play. The standard host and rewriter run this build with no game-specific fix: no shader overrides, rewriter cuts or host changes. The profile is the NSP script's provisional one, unchanged apart from its comments and app category ([What it needs](#what-it-needs)). Its shaders became readable with the Sumo container reader ([Found on this game](#found-on-this-game)). Only this update is registered in the profile.
+Update 1.0.3 (v131072), SDK 5.6.0, on NVN (API 53.313; 4,516 shaders in Sumo's own containers). Modules `main`, `subsdk0` (the SDK's movie decoder) and `sdk`. Sumo Digital's own engine, with Wwise for sound (straight to `AudioOut`, six channels) and NEX / Pia for online play. The profile started from the NSP script's provisional one and uses the standard host and rewriter ([What it needs](#what-it-needs)). Its shaders became readable with the Sumo container reader ([Found on this game](#found-on-this-game)). Only this update is registered in the profile.
 
-On the Mac (2026-10-29): the Sumo Digital and Wwise logos with their movies, the autosave notice, the title, the main menu, then Local Play → Team Grand Prix (Normal, Grand Prix 1) → Sonic → Wisp Circuit: the race briefing, the team screen, the countdown, then about a lap of driving (accelerating, steering, coins, the slingshot behind a teammate) with the full HUD and minimap; in another run, the opening of Team Adventure (its dialogue over the 3D scene). No `[RED]` line, no crash. Menus and the garage run at 60 fps; the game sets present interval 2 when the race starts, so races run at 30 fps, as on the Switch (frame time p50 33.33 ms, GPU p50 3–7 ms at 1080p on an Apple M6). The game wrote its save at its first start, and a second boot read it (the autosave notice was not shown again). The unsigned IPA is built but not tested on an iPhone.
+On the Mac (2026-10-29): the Sumo Digital and Wwise logos with their movies, the autosave notice, the title, the main menu, then Local Play → Team Grand Prix (Normal, Grand Prix 1) → Sonic → Wisp Circuit: the race briefing, the team screen, the countdown, then about a lap of driving (accelerating, steering, coins, the slingshot behind a teammate) with the full HUD and minimap; in another run, the opening of Team Adventure (its dialogue over the 3D scene). No `[RED]` line, no crash. The game wrote its save at its first start, and a second boot read it (the autosave notice was not shown again). See [Frame rate](#frame-rate) for the later 60 fps test.
 
 ## What it needs
 
@@ -13,6 +13,11 @@ On the Mac (2026-10-29): the Sumo Digital and Wwise logos with their movies, the
 | `modules main subsdk0 sdk` | `game.tsv` | `main` imports from the movie module (`subsdk0`) and `sdk` |
 | `shader_groups /data/=data` | `game.tsv` | the provisional guess, kept: every file is under `data/` |
 | `pad_layout` (default) | | the full pad: ZR accelerates, the left stick steers, A confirms, B goes back |
+
+## Frame rate
+
+- **Current:** 60 fps target via `present_interval display` and `fps_target 60`. The base and 1.0.3 both request 60 fps in menus and 30 fps at race startup. Their Sumo setter maps those values to NVN present intervals 1 and 2. The existing host display pacing uses one refresh per frame at 60 and two at 30 (the player's **Frame rate** setting or `DM_FPS_TARGET=30`). The profile settings are independent of executable addresses and build IDs. [Present-interval pacing](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode)
+- **Mac check (2026-12-03, 1.0.3, Apple M6, 1080p):** Wisp Circuit Time Trial rendered 29.9 fps at stock cadence and 60.0 fps with display pacing (median frame time 33.33 → 16.67 ms). With Sonic stationary, the stopwatch advanced 12.00 s over 11.97 s at stock cadence and 11.92 s over 11.94 s at 60 fps. The car reached the same part of the track during the automatic start at both rates. With the rebuilt profile's defaults, the visible window presented at a median interval of 16.67 ms (59.8 fps over 8 s).
 
 ## Files
 
@@ -44,6 +49,6 @@ Otherwise it runs on mechanisms found on other games, including SDK 5's NVN and 
 
 ## Open
 
-- iPhone: the IPA is built but not tested.
+- iPhone: build and gameplay with the 60 fps profile are open.
 - The empty prewarm list ([Shaders](#shaders)).
 - Only the first lap of one race and the opening of Team Adventure were played: whole races and their results, a full Grand Prix, the rest of Team Adventure, other tracks, the garage, local split-screen, and other languages are untested. Online play is not supported.

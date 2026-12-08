@@ -23,7 +23,8 @@
 
 void svc_guest_range(uint8_t **base, size_t *size);
 enum { C_GUEST, C_CODE, C_MALLOC, C_GPU, C_STACK, C_FILE, C_OTHER, NC };
-static const char *k_cls[NC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other"};
+enum { C_SYS = NC, NCC };
+static const char *k_cls[NCC] = {"guest", "code", "malloc", "gpu", "stack", "file", "other", "system"};
 
 static int classify(vm_address_t a, const vm_region_submap_info_data_64_t *in) {
     uint8_t *gb; size_t gs; svc_guest_range(&gb, &gs);
@@ -41,21 +42,57 @@ static int classify(vm_address_t a, const vm_region_submap_info_data_64_t *in) {
     return C_OTHER;
 }
 
-// DM_MEMSTAT_DUMP=seconds: at that second, write every VM region ≥1 MiB line by line to <tsv>.regions (for diagnosing the accounting method)
-static void dump_regions(const char *path) {
-    FILE *f = fopen(path, "w"); if (!f) return;
-    fprintf(f, "start	size MiB	class	user_tag	share_mode	obj_id	ref_count	resident MiB	dirty MiB	swapped MiB	file\n");
-    vm_address_t a = 0; vm_size_t sz; natural_t depth = 0; vm_size_t pg = vm_page_size;
+// Top-level span of the dyld shared cache: [first, last) of VM_MEMORY_SHARED_PMAP / VM_MEMORY_UNSHARED_PMAP submaps.
+// Walking at depth=0 avoids descending silently into adjacent shared-cache submaps (a persistent depth>0 skipped
+// is_submap on the next submap, misclassifying ~55 GB of dyld shared cache into "file" and "other tag 0" and crowding
+// out real mappings from top file / top other). Only mach calls: safe in the crash signal handler.
+static void shared_pmap_span(uint64_t *lo_out, uint64_t *hi_out) {
+    uint64_t lo = UINT64_MAX, hi = 0;
+    vm_address_t a = 0; vm_size_t sz;
     for (;;) {
+        natural_t depth = 0;
         vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
         if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&in, &cnt) != KERN_SUCCESS) break;
-        if (in.is_submap) { depth++; continue; }
-        if (((uint64_t)in.pages_resident * pg >> 20) >= 1 || sz >= (64ull << 20))
-            fprintf(f, "%#lx\t%lu\t%s\t%u\t%u\t%#x\t%u\t%llu\t%llu\t%llu\t%d\n", a, sz >> 20, k_cls[classify(a, &in)], in.user_tag, in.share_mode,
+        if (in.is_submap && (in.user_tag == VM_MEMORY_SHARED_PMAP || in.user_tag == VM_MEMORY_UNSHARED_PMAP)) {
+            uint64_t s = (uint64_t)a, e = s + (uint64_t)sz;
+            if (s < lo) lo = s;
+            if (e > hi) hi = e;
+        }
+        if (!sz || sz > UINT64_MAX - (uint64_t)a) break;
+        a += sz;
+    }
+    *lo_out = lo < hi ? lo : 0;
+    *hi_out = lo < hi ? hi : 0;
+}
+
+static int classify_top(vm_address_t a, vm_size_t sz, const vm_region_submap_info_data_64_t *in, uint64_t sh_lo, uint64_t sh_hi) {
+    int c = classify(a, in);
+    if (c == C_GUEST || c == C_CODE) return c;
+    uint64_t s = (uint64_t)a, e = s + (uint64_t)sz;
+    if (in->is_submap || (sh_hi > sh_lo && s >= sh_lo && e <= sh_hi)) return C_SYS;
+    return c;
+}
+
+// DM_MEMSTAT_DUMP=seconds: once elapsed time reaches that second, write every top-level VM region ≥1 MiB (virtual or resident) line by line to <tsv>.regions
+int dm_memstat_dump_regions(const char *path) {
+    FILE *f = fopen(path, "w"); if (!f) return 0;
+    fprintf(f, "start\tsize MiB\tclass\tuser_tag\tshare_mode\tobj_id\tref_count\tresident MiB\tdirty MiB\tswapped MiB\tfile\n");
+    uint64_t sh_lo = 0, sh_hi = 0;
+    shared_pmap_span(&sh_lo, &sh_hi);
+    vm_address_t a = 0; vm_size_t sz; vm_size_t pg = vm_page_size;
+    for (;;) {
+        natural_t depth = 0;
+        vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
+        if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&in, &cnt) != KERN_SUCCESS) break;
+        int c = classify_top(a, sz, &in, sh_lo, sh_hi);
+        if (sz >= (1ull << 20) || ((uint64_t)in.pages_resident * pg >> 20) >= 1)
+            fprintf(f, "%#lx\t%lu\t%s\t%u\t%u\t%#x\t%u\t%llu\t%llu\t%llu\t%d\n", a, sz >> 20, k_cls[c], in.user_tag, in.share_mode,
                     in.object_id, in.ref_count, (uint64_t)in.pages_resident * pg >> 20, (uint64_t)in.pages_dirtied * pg >> 20, (uint64_t)in.pages_swapped_out * pg >> 20, in.external_pager);
+        if (!sz || sz > UINT64_MAX - (uint64_t)a) break;
         a += sz;
     }
     fclose(f);
+    return 1;
 }
 
 // The address-space census the crash handler writes after every crash and abort (crash.c on_crash): how much of the process's address space each class holds, the largest free gaps
@@ -79,14 +116,16 @@ static void vm_top_add(vm_top_reg_t top[4], uint64_t addr, uint64_t size, uint32
     }
 }
 void dm_vm_census(FILE *f) {
-    enum { C_SYS = NC, NCC };
     uint64_t virt[NCC] = {0}, rcnt[NCC] = {0}, gap[3] = {0}, gap_at = 0, prev = 0, lo = 0, hi = 0, nreg = 0, tag[256] = {0};   // tag: "other" by VM user tag
     vm_top_reg_t top_file[4] = {{0}}, top_other[4] = {{0}};
     task_vm_info_data_t vi; mach_msg_type_number_t n = TASK_VM_INFO_COUNT;
     if (task_info(mach_task_self(), TASK_VM_INFO, (task_info_t)&vi, &n) == KERN_SUCCESS && n >= TASK_VM_INFO_REV2_COUNT) { lo = vi.min_address; hi = vi.max_address; }
     prev = lo;
-    vm_address_t a = 0; vm_size_t sz; natural_t depth = 0; uint64_t sub_end = 0;
+    uint64_t sh_lo = 0, sh_hi = 0;
+    shared_pmap_span(&sh_lo, &sh_hi);
+    vm_address_t a = 0; vm_size_t sz;
     for (;;) {
+        natural_t depth = 0;
         vm_region_submap_info_data_64_t in; mach_msg_type_number_t cnt = VM_REGION_SUBMAP_INFO_COUNT_64;
         if (vm_region_recurse_64(mach_task_self(), &a, &sz, &depth, (vm_region_recurse_info_t)&in, &cnt) != KERN_SUCCESS) break;
         uint64_t s = a, e = (uint64_t)a + sz;
@@ -95,13 +134,13 @@ void dm_vm_census(FILE *f) {
             if (g > gap[0]) { gap[2] = gap[1]; gap[1] = gap[0]; gap[0] = g; gap_at = prev; } else if (g > gap[1]) { gap[2] = gap[1]; gap[1] = g; } else if (g > gap[2]) gap[2] = g;
         }
         if (e > prev) prev = e;
-        if (in.is_submap) { if (e > sub_end) sub_end = e; depth++; continue; }
-        int c = s < sub_end ? C_SYS : classify(a, &in); virt[c] += sz; rcnt[c]++; nreg++;
+        int c = classify_top(a, sz, &in, sh_lo, sh_hi); virt[c] += sz; rcnt[c]++; nreg++;
         if (c == C_FILE) vm_top_add(top_file, s, (uint64_t)sz, in.user_tag, (uint32_t)in.protection);
         if (c == C_OTHER) {
             tag[in.user_tag & 255] += sz;
-            if (in.user_tag != 31) vm_top_add(top_other, s, (uint64_t)sz, in.user_tag, (uint32_t)in.protection);
+            if (in.user_tag != VM_MEMORY_GUARD) vm_top_add(top_other, s, (uint64_t)sz, in.user_tag, (uint32_t)in.protection);
         }
+        if (!sz || sz > UINT64_MAX - (uint64_t)a) break;
         a += sz;
     }
     if (hi > prev) { uint64_t g = hi - prev; if (g > gap[0]) { gap[2] = gap[1]; gap[1] = gap[0]; gap[0] = g; gap_at = prev; } else if (g > gap[1]) { gap[2] = gap[1]; gap[1] = g; } else if (g > gap[2]) gap[2] = g; }
@@ -117,7 +156,7 @@ void dm_vm_census(FILE *f) {
     fprintf(f, "[dm] address space: %.2f GB in %llu regions between %#llx and %#llx (%.2f GB); largest free %s at %#llx, then %s and %s; threads %d\n",
             used / G, (unsigned long long)nreg, (unsigned long long)lo, (unsigned long long)hi, (hi - lo) / G, g0, (unsigned long long)gap_at, g1, g2, threads);
     fprintf(f, "[dm] address space by class (GB):");
-    for (int c = 0; c < NCC; c++) fprintf(f, " %s %.2f", c == C_SYS ? "system" : k_cls[c], virt[c] / G);
+    for (int c = 0; c < NCC; c++) fprintf(f, " %s %.2f", k_cls[c], virt[c] / G);
     fprintf(f, "; footprint %.2f GB; other by VM tag:", vi.phys_footprint / G);
     for (int k = 0; k < 3; k++) {   // the three largest tags of "other" (mach/vm_statistics.h VM_MEMORY_*; 0 = untagged, which holds plain mmap reservations)
         int best = -1; for (int t = 0; t < 256; t++) if (tag[t] && (best < 0 || tag[t] > tag[best])) best = t;
@@ -150,6 +189,20 @@ int dm_memstat_walk_interval(const char *s) {
     long v = strtol(s, &end, 10);
     if (errno != 0 || !end || *end != '\0' || v < 1 || v > INT_MAX) return 1;
     return (int)v;
+}
+
+int dm_memstat_dump_at(const char *s) {
+    if (!s || s[0] < '0' || s[0] > '9') return -1;
+    errno = 0;
+    char *end = NULL;
+    long v = strtol(s, &end, 10);
+    if (errno != 0 || !end || *end != '\0' || v < 0 || v > INT_MAX) return -1;
+    return (int)v;
+}
+
+// Match the %.0f elapsed seconds printed in memstat.tsv so a run that logs second N never misses DM_MEMSTAT_DUMP=N when each walk + sleep(1) exceeds 1 s.
+int dm_memstat_should_dump(int dump_at, double elapsed_s) {
+    return dump_at >= 0 && elapsed_s + 0.5 >= (double)dump_at;
 }
 
 void dm_memstat_sample(FILE *f, double t, id<MTLDevice> dev, int walk) {
@@ -205,11 +258,21 @@ static void *memstat_thread(void *arg) {
     fprintf(f, "\tcharged total\tunattributed\n");
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();   // The same device object as the graphics backend (the system default device singleton)
     uint64_t t0 = now_ns();
-    const char *ds = getenv("DM_MEMSTAT_DUMP"); int dump_at = ds ? atoi(ds) : -1;
+    int dump_at = dm_memstat_dump_at(getenv("DM_MEMSTAT_DUMP"));
+    int dumped = 0;
     char dp[1100]; snprintf(dp, sizeof dp, "%s.regions", cfg->path);
     int walk_every = cfg->walk_every;
     free(cfg->path); free(cfg);
-    for (int sec = 0;; sec++) { dm_memstat_sample(f, (now_ns() - t0) / 1e9, dev, sec % walk_every == 0); if (sec == dump_at) dump_regions(dp); sleep(1); }
+    for (int sec = 0;; sec++) {
+        double elapsed = (now_ns() - t0) / 1e9;
+        dm_memstat_sample(f, elapsed, dev, sec % walk_every == 0);
+        if (!dumped && dm_memstat_should_dump(dump_at, elapsed)) {
+            dumped = 1;
+            if (dm_memstat_dump_regions(dp)) LOG("memstat: wrote regions to %s at %.1f s", dp, elapsed);
+            else LOG("memstat: cannot write regions to %s", dp);
+        }
+        sleep(1);
+    }
     return NULL;
 }
 

@@ -1,0 +1,37 @@
+# Super Mario Party, Switch update 1.1.0. Nintendo SDK 9.4.0 and NintendoWare Bezel Engine 1.21.1 on NVN.
+
+# ---- Identity ----
+title_id	010036B0034E4000
+program_id	010036B0034E4000
+
+# ---- App ----
+name	Super Mario Party
+ipa	SuperMarioParty.ipa
+app_category	public.app-category.board-games
+
+# ---- Versions ----
+build	v131072	1.1.0	main=fb321c86b35aa9755d6e42baa5e5d540	subsdk0=f92af17ed915be68a70ed0b46ed256cd	subsdk1=8bdabfabc6964cd9e55b7079659f51f1	sdk=014256a5d58180219805a7d05fba02e4
+package	v131072
+shader_versions	v131072
+
+# ---- Files ----
+# subsdk0 is the game's runtime GLSLC compiler. subsdk1 is NintendoSDK_movie.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	Archive/bdr001.nxonnx32.bea
+zip_store	.bea:.bfstm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The game's startup sets a 3.14 GiB heap in the 4 GiB layout.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0
+
+# ---- NVN ----
+# Build offline pipelines for the depth mode the game selects at startup.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Archive/=archive /stream/=stream /nro/=nro /.nrr/=nrr
+shader_note	Super Mario Party shaders

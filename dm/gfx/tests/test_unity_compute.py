@@ -18,8 +18,9 @@ def string(value):
     return struct.pack('<i', len(raw)) + raw + bytes(-len(raw) % 4)
 
 
-def legacy_compute():
-    # Unity 2019.4 release layout: one platform, one named kernel, no keyword variants.
+def legacy_compute(unity_5_5=False):
+    # The legacy releases store one program per kernel. Unity 5.5's FastPropertyName
+    # has the same wire representation as a string here.
     code = shader_split.CS_MAGIC + bytes(60)
     control = bytearray(0x880)
     control[:4] = shader_split.CTL_MAGIC
@@ -28,17 +29,25 @@ def legacy_compute():
     struct.pack_into('<III', control, 0x748, 64, 1, 1)
     header = [0] * 6 + [-1] * 6 + [0] * 12
     header[11], header[17], header[23] = 0, len(control), len(code)
-    program = struct.pack('<24i', *header) + control + code
+    header_bytes = struct.pack('<4i', 0, 0, len(control), len(code)) if unity_5_5 else struct.pack('<24i', *header)
+    program = header_bytes + control + code
     resource = string('Result') + string('ResultBuffer') + struct.pack('<iii', 0, -1, 1)
-    kernel = (string('SkinVertices') + struct.pack('<4i', 0, 0, 0, 0)
-              + struct.pack('<i', 1) + resource + struct.pack('<i', len(program)) + program
-              + struct.pack('<4I', 3, 64, 1, 1))
     param = string('Count') + struct.pack('<5i', 0, 0, 1, 1, 1)
     cb = string('Params') + struct.pack('<ii', 16, 1) + param
-    payload = (string('LegacySkinning') + struct.pack('<4i', 1, 38, 50, 1) + kernel
-               + struct.pack('<i', 1) + cb + b'\1\0\0\0')
-    type_hash = bytes.fromhex('1a95529ac2eb1a97cd9d2a4356bd722f')
-    metadata = (b'2019.4.27f1\0' + struct.pack('<i?iiBh', 38, False, 1, 72, 0, -1)
+
+    def variant(renderer, program_bytes):
+        kernel = (string('SkinVertices') + struct.pack('<4i', 0, 0, 0, 0)
+                  + struct.pack('<i', 1) + resource + struct.pack('<i', len(program_bytes)) + program_bytes
+                  + struct.pack('<4I', 3, 64, 1, 1))
+        return struct.pack('<3i', renderer, 50, 1) + kernel + struct.pack('<i', 1) + cb + b'\1\0\0\0'
+
+    variants = [variant(22, program)]
+    if unity_5_5:
+        variants.append(variant(2, b'DXBC'))
+    payload = string('LegacySkinning') + struct.pack('<i', len(variants)) + b''.join(variants)
+    type_hash = bytes.fromhex('781bfaa64a7e305b5de35905f0292fca' if unity_5_5 else '1a95529ac2eb1a97cd9d2a4356bd722f')
+    unity_version = b'5.5.0p1\0' if unity_5_5 else b'2019.4.27f1\0'
+    metadata = (unity_version + struct.pack('<i?iiBh', 38, False, 1, 72, 0, -1)
                 + type_hash + struct.pack('<i', 1))
     metadata += bytes(-(20 + len(metadata)) % 4)
     metadata += struct.pack('<qIII', 1, 0, len(payload), 0)
@@ -61,7 +70,7 @@ class LegacyComputeTests(unittest.TestCase):
         data, type_hash, control, code = legacy_compute()
         trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
         program = list(unityfs.serialized_objects(data, {}, {72}, trees))[0][2]['variants'][0]['kernels'][0]['code']
-        shader = {'m_Name': 'Fluid', 'variants': [{'kernels': [
+        shader = {'m_Name': 'Fluid', 'variants': [{'targetRenderer': 22, 'kernels': [
             {'name': 'Empty', 'uniqueVariants': [{'code': b''}]},
             {'name': 'Kept', 'uniqueVariants': [{'code': b''}, {'code': program}]}]}]}
         with mock.patch.object(unityfs, 'serialized_objects', return_value=[(72, 1, shader)]), contextlib.redirect_stdout(io.StringIO()):
@@ -95,6 +104,18 @@ class LegacyComputeTests(unittest.TestCase):
         self.assertEqual(json.loads(lines[0].removeprefix('unity compute source: ')),
                          [shader_split.skey(control, code), 'fixture#LegacySkinning#SkinVertices.0'])
 
+    def test_stripped_5_5_object_extracts_only_its_switch_kernel(self):
+        data, type_hash, control, code = legacy_compute(unity_5_5=True)
+        trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
+        obj, = unityfs.serialized_objects(data, {}, {72}, trees)
+        switch, d3d = obj[2]['variants']
+        self.assertEqual([switch['targetRenderer'], d3d['targetRenderer']], [22, 2])
+        self.assertEqual(switch['kernels'][0]['name'], {'name': 'SkinVertices'})
+        self.assertEqual(d3d['kernels'][0]['code'], b'DXBC')
+        with contextlib.redirect_stdout(io.StringIO()):
+            shaders = shader_split.unity_compute(data, 'fixture', trees)
+        self.assertEqual(shaders, [('fixture#LegacySkinning#SkinVertices.0', 'cs', control, code)])
+
 
 def compute_2021_3(platforms=1, code_padding=0, version='2021.3'):
     # Independent wire fixture from the 2021.3.18f1 release dump (PR #440).
@@ -122,7 +143,7 @@ def compute_2021_3(platforms=1, code_padding=0, version='2021.3'):
               + struct.pack('<i', 1) + string('SKIN_NORMALS'))
     param = string('Count') + struct.pack('<i4I', 0, 4, 2, 3, 4)
     cb = string('Params') + struct.pack('<ii', 64, 1) + param
-    variants = [struct.pack('<iii', 38 + i, 50, 1) + parent
+    variants = [struct.pack('<iii', 22 + i, 50, 1) + parent
                 + struct.pack('<i', 1) + cb + b'\1\0\0\0' for i in range(platforms)]
     payload = string('Skinning2021') + struct.pack('<i', platforms) + b''.join(variants)
     type_hash, unity = {'2021.3': ('abd9135b8ce83d043fef4e9ec7f53366', b'2021.3.18f1'),
@@ -157,7 +178,7 @@ class Compute2021Tests(unittest.TestCase):
                 trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
                 obj, = unityfs.serialized_objects(data, {}, {72}, trees)
                 variants = obj[2]['variants']
-                self.assertEqual([v['targetRenderer'] for v in variants], [38, 39])
+                self.assertEqual([v['targetRenderer'] for v in variants], [22, 23])
                 for variant in variants:
                     self.assertTrue(variant['resourcesResolved'])
                     parent, = variant['kernels']
@@ -178,18 +199,29 @@ class Compute2021Tests(unittest.TestCase):
                 self.assertEqual(reader.p, size)
 
 
-def compute_6000_3():
+def compute_6000_3(*, nvn2=False):
     # Wire fixture written from the 6000.3 release dumps: 2022.3's unique variants and variant indices,
     # each resource with a resource type after its texture dimension.
-    code = shader_split.CS_MAGIC + bytes(60)
-    control = bytearray(0x880)
-    control[:4] = shader_split.CTL_MAGIC
-    struct.pack_into('<I', control, 0x20, len(control))
-    struct.pack_into('<I', control, 0x704, len(code))
-    struct.pack_into('<III', control, 0x748, 8, 8, 1)
-    header = [0] * 6 + [-1] * 6 + [0] * 12
-    header[11], header[17], header[23] = 0, len(control), len(code)
-    program = struct.pack('<24i', *header) + control + code
+    if nvn2:
+        code = bytes(0x100)
+        control = bytearray(0xe0)
+        struct.pack_into('<4sI', control, 0, shader_split.CTL_MAGIC, 0xc9)
+        struct.pack_into('<I', control, 0x30, len(control))
+        struct.pack_into('<I', control, 0x44, len(code))
+        control[0x56] = 5
+        header = [-1] * 36 + [0]
+        header[5], header[14], header[23], header[32] = 0, 0, len(control), len(code)
+        program = struct.pack('<37i', *header) + control + code
+    else:
+        code = shader_split.CS_MAGIC + bytes(60)
+        control = bytearray(0x880)
+        control[:4] = shader_split.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        struct.pack_into('<I', control, 0x704, len(code))
+        struct.pack_into('<III', control, 0x748, 8, 8, 1)
+        header = [0] * 6 + [-1] * 6 + [0] * 12
+        header[11], header[17], header[23] = 0, len(control), len(code)
+        program = struct.pack('<24i', *header) + control + code
     resource = string('_Source') + string('_Source') + struct.pack('<iiii', 0, -1, 2, 5)
     kernel = (struct.pack('<iI', 1, 0)                       # cbVariantIndices
               + struct.pack('<i', 0)                         # cbs
@@ -200,7 +232,7 @@ def compute_6000_3():
     parent = (string('TextureCopy') + struct.pack('<i', 1) + kernel
               + struct.pack('<i', 1) + string('') + struct.pack('<I', 0)
               + struct.pack('<3i', 0, 0, 0))
-    variant = struct.pack('<iii', 38, 50, 1) + parent + struct.pack('<i', 0) + b'\1\0\0\0'
+    variant = struct.pack('<iii', 29, 50, 1) + parent + struct.pack('<i', 0) + b'\1\0\0\0'
     payload = string('VrsTexture') + struct.pack('<i', 1) + variant
     type_hash = bytes.fromhex('43a0948a3f403068c0b31bff90ba0c9a')
     metadata = (b'6000.3.0b4\0' + struct.pack('<i?iiBh', 38, False, 1, 72, 0, -1)
@@ -213,6 +245,13 @@ def compute_6000_3():
 
 
 class Unity6000_3Tests(unittest.TestCase):
+    def test_switch2_compute_program_reaches_shader_split(self):
+        data, type_hash, control, code = compute_6000_3(nvn2=True)
+        trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
+        with contextlib.redirect_stdout(io.StringIO()):
+            shaders = shader_split.unity_compute(data, 'fixture', trees)
+        self.assertEqual(shaders, [('fixture#VrsTexture#TextureCopy.0', 'cs', control, code)])
+
     def test_stripped_compute_resource_type_reaches_shader_split(self):
         data, type_hash, control, code = compute_6000_3()
         trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
@@ -257,7 +296,7 @@ class Compute2020Tests(unittest.TestCase):
                 trees = {(72, type_hash): unityfs.known_tree(72, type_hash)}
                 obj, = unityfs.serialized_objects(data, {}, {72}, trees)
                 variants = obj[2]['variants']
-                self.assertEqual([v['targetRenderer'] for v in variants], [38, 39])
+                self.assertEqual([v['targetRenderer'] for v in variants], [22, 23])
                 for variant in variants:
                     self.assertTrue(variant['resourcesResolved'])
                     parent, = variant['kernels']

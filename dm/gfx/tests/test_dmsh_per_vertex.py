@@ -88,16 +88,16 @@ class PerVertex(unittest.TestCase):
 
     def test_only_a_vertex_value_source_compiles_as_msl_4(self):
         calls = []
-        real_compile, real_run = ios_metal.dmsh_pch.compile, subprocess.run
+        real_compile, real_spawn = ios_metal.dmsh_pch.compile, ios_metal.dmsh_pch.spawn_run
         try:
             ios_metal.dmsh_pch.compile = lambda metal, msl, air: calls.append(metal)
-            subprocess.run = lambda *a, **k: None
+            ios_metal.dmsh_pch.spawn_run = lambda *a, **k: None
             with tempfile.TemporaryDirectory() as d:
                 for name, text in (('pv', dmsh_rewrite.per_vertex(SRC)), ('plain', SRC.replace('dm_pv2_', 'm_pv2_'))):
                     p = Path(d) / f'{name}.metal'; p.write_text(text)
                     ios_metal.compile(str(p), str(Path(d) / f'{name}.air'), str(Path(d) / f'{name}.metallib'))
         finally:
-            ios_metal.dmsh_pch.compile, subprocess.run = real_compile, real_run
+            ios_metal.dmsh_pch.compile, ios_metal.dmsh_pch.spawn_run = real_compile, real_spawn
         self.assertIn(ios_metal.METAL4_FLAG, calls[0])
         self.assertNotIn(ios_metal.METAL4_FLAG, calls[1])
 

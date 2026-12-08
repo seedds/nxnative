@@ -33,6 +33,7 @@ static void dispatch_rays(const p_rt_dispatch *dp) {
         (uint64_t)dp->width * dp->height > 0x40000000ull / dp->depth || xb + zb + rtd_bits(dp->height) > 32)
         MDIE("[RED] ray-tracing launch dimensions exceed the supported packed launch index");
     NvProg *program = S.rprog ? serial_get(S.rprog->serial) : nil;
+    if (!program && S.rprog && !S.rprog->nstage && S.rprog->serial) program = rtp_restore(S.rprog->serial);
     NvRayProgram *rt = program ? program->raytracing : nil;
     if (!rt) MDIE("[RED] ray-tracing dispatch has no initialized ray-tracing program");
     NvRayLibrary *library = rt->library; NvShader *shader = library->shader;

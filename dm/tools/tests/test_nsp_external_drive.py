@@ -1,5 +1,5 @@
-"""NSP script: a game folder on an exFAT / FAT external drive. macOS writes an AppleDouble `._<name>` beside every file there: scan_nsps must not read one as a game file, and rmtree
-must treat an entry that vanished between the listing and its unlink (the `._x` that goes with `x`) as removed. No game files or keys needed."""
+"""NSP script: a game folder on an exFAT / FAT external drive. macOS writes an AppleDouble `._<name>` beside every file there: scan_nsps must not read one as a game file, rmtree
+must treat an entry that vanished between the listing and its unlink (the `._x` that goes with `x`) as removed, and the shader steps' small files leave the drive. No game files or keys needed."""
 import errno
 import importlib.util
 import os
@@ -70,6 +70,29 @@ class ExternalDrive(unittest.TestCase):
         with mock.patch('os.unlink', unlink), mock.patch('os.remove', unlink):
             with self.assertRaises(PermissionError): nsp.rmtree(d)
         self.assertTrue(d.exists())
+
+    def test_scratch_leaves_an_exfat_or_fat_drive(self):   # the shader steps' small files go to a folder of this run's in the system's temporary folder, removed at the end
+        sys_tmp = self.tmp / 'T'; sys_tmp.mkdir(); tmp = self.tmp / '0100_build/tmp'
+        def fake_fs(tmp_fs, root_fs='apfs'):
+            return lambda p: root_fs if Path(p) == sys_tmp else tmp_fs
+        with mock.patch.object(nsp.tempfile, 'gettempdir', return_value=str(sys_tmp)), mock.patch.object(nsp, 'say') as say, \
+             mock.patch.object(nsp, 'free_gb', return_value=100.0):
+            with mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs('apfs')):
+                self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
+            for slow in ('exfat', 'msdos', 'smbfs', 'nfs'):
+                with self.subTest(fs=slow), mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs(slow)):
+                    self.assertEqual(nsp.scratch_environ(tmp, {'WORK': '/elsewhere'}), {'WORK': '/elsewhere'})   # the caller's WORK wins
+                    env = nsp.scratch_environ(tmp, {})
+                    self.assertEqual(env['WORK'], str(sys_tmp))
+                    with nsp.scratch_work(tmp, '0100', env) as own:
+                        self.assertEqual(own.parent, sys_tmp.resolve()); self.assertTrue(own.is_dir())
+                    self.assertFalse(own.exists())
+            with mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs('exfat', 'exfat')):   # system temp also on exFAT: tmp/ stays, and the build says why
+                self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
+                self.assertIn('on exfat too', say.call_args.args[0])
+            with mock.patch.object(nsp.vol_space, 'fs_type', side_effect=fake_fs('exfat')), mock.patch.object(nsp, 'free_gb', return_value=1.0):   # too little room there
+                self.assertNotIn('WORK', nsp.scratch_environ(tmp, {}))
+                self.assertIn('less than', say.call_args.args[0])
 
 
 if __name__ == '__main__':

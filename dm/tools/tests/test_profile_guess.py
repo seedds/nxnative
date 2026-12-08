@@ -5,6 +5,7 @@ import struct
 import sys
 import tempfile
 import unittest
+import zipfile
 import zlib
 from unittest import mock
 
@@ -133,6 +134,80 @@ class GlslSources(unittest.TestCase):
             other = pg.shader_sources(imports, 0, [], 0, 0, gl_fixed_calls=True)
             self.assertEqual(other['graphics'][0], api)
             self.assertFalse(other['gl_fixed'][0])
+
+    def test_direct_vulkan_loader_with_egl_is_vulkan_not_gl(self):
+        egl_loader = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        base = b'\0vkCreateInstance\0vkCreateDevice\0'
+        for draw in pg.VK_DRAW_CMDS:
+            with self.subTest(draw=draw):
+                img = base + b'vkCreateGraphicsPipelines\0' + draw
+                self.assertTrue(pg.named_vulkan(img, egl_loader))
+                self.assertTrue(pg.named_vulkan(img, egl_loader | {pg.RO_LOOKUP}))
+        # MARVEL Cosmic Invasion: imports vkGetInstanceProcAddr, EGL, and nn::ro::LookupSymbol (for its EOS NRO).
+        mci_imports = egl_loader | {pg.RO_LOOKUP}
+        mci_src = pg.shader_sources(mci_imports, 0, [], 0, 0, gl_names=2, vk_named=True)
+        self.assertEqual(mci_src['graphics'][0], 'vulkan')
+        self.assertIn('vkGetInstanceProcAddr', mci_src['graphics'][1])
+        self.assertNotIn('nn::ro', mci_src['graphics'][1])
+        self.assertTrue(mci_src['vk_capture'][0])
+        # Balatro control: unused SDL loader with EGL names no pipeline+draw pair and stays on OpenGL.
+        for non_renderer in (b'\0vkGetInstanceProcAddr\0', base, base + b'vkCreateGraphicsPipelines\0', base + b'vkCmdDraw\0'):
+            with self.subTest(non_renderer=non_renderer):
+                self.assertFalse(pg.named_vulkan(non_renderer, egl_loader))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=False)['graphics'][0], 'gl')
+        # RenderDragon through nn::ro (Minecraft) still requires the vkGetInstanceProcAddr string and reports nn::ro.
+        self.assertTrue(pg.named_vulkan(b'\0vkGetInstanceProcAddr' + base, {pg.RO_LOOKUP}))
+        self.assertFalse(pg.named_vulkan(base, {pg.RO_LOOKUP}))
+        self.assertIn('nn::ro::LookupSymbol', pg.shader_sources({pg.RO_LOOKUP}, 0, [], 1, 0, vk_named=True)['graphics'][1])
+        # Static Vulkan imports stay on the vk-count path, and NVN in main or NROs keeps precedence over named Vulkan.
+        full = base + b'vkCreateGraphicsPipelines\0vkCmdDrawIndexed\0'
+        self.assertFalse(pg.named_vulkan(full, egl_loader | {'vkQueueSubmit'}))
+        self.assertEqual(pg.shader_sources(egl_loader, 0, [], 0, 0, gl_names=2, vk_named=True, nro_imports=frozenset({'nvnBootstrapLoader'}))['graphics'][0], 'nvn')
+        self.assertEqual(pg.shader_sources(egl_loader | {'nvnBootstrapLoader'}, 0, [], 0, 0, gl_names=2, vk_named=True)['graphics'][0], 'gl')
+
+    def test_observed_gl_shaders_resolve_a_name_only_vulkan_match(self):
+        imports = {'vkGetInstanceProcAddr', 'eglCreateWindowSurface'}
+        src = pg.shader_sources(imports, 0, [], 0, 0, captured_gl=True, gl_names=2, vk_named=True)
+        self.assertEqual(src['graphics'][0], 'gl')
+        self.assertTrue(src['gl_capture'][0])
+        self.assertFalse(src['vk_capture'][0])
+        for imp, spirv in ((imports | {'vkQueueSubmit'}, 0), (imports, 1)):
+            src = pg.shader_sources(imp, 0, [], spirv, 0, captured_gl=True, gl_names=2, vk_named=True)
+            self.assertEqual(src['graphics'][0], 'vulkan')
+
+    def test_build_sources_skips_vk_scan_when_nvn_is_imported(self):
+        img = b'\0vkCreateInstance\0vkCreateDevice\0vkCreateGraphicsPipelines\0vkCmdDraw\0glShaderSource\0'
+        imports = [('nvnBootstrapLoader', False, 1), ('eglCreateWindowSurface', False, 1), ('vkGetInstanceProcAddr', False, 1)]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(img, '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports),
+                  mock.patch.dict(sys.modules, {'vk_shaders': None})):
+                src = pg.build_sources(exefs, romfs, ['main'])
+            self.assertEqual(src['graphics'][0], 'gl')
+
+    def test_build_sources_prefers_packaged_nvn_shaders_over_gl_names(self):
+        imports = [(name, False, 1) for name in ('nvnBootstrapLoader', 'eglCreateWindowSurface', 'vkCreateInstance')]
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            exefs, romfs = root / 'ExeFS', root / 'RomFS'
+            exefs.mkdir(); romfs.mkdir()
+            (exefs / 'main').write_bytes(b'NSO0')
+            with (mock.patch.object(pg, 'nso', return_value=(b'\0glShaderSource\0', '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=imports)):
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'w', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/first.glslc', b'not compiled')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
+                with zipfile.ZipFile(romfs / 'shaders.pack', 'a', zipfile.ZIP_DEFLATED) as archive:
+                    archive.writestr('progs/second.glslc', pg.GLSLC_MAGIC + bytes(0x900))
+                src = pg.build_sources(exefs, romfs, ['main'])
+                self.assertEqual(src['graphics'][0], 'nvn')
+                self.assertFalse(src['gl_capture'][0])
+                (romfs / 'shader.vert').write_text('#version 330\nvoid main() { gl_Position = vec4(0); }\n')
+                self.assertEqual(pg.build_sources(exefs, romfs, ['main'])['graphics'][0], 'gl')
 
     def test_survey_detects_a_managed_gl_loader(self):
         managed = 'glShaderSource'.encode('utf-16-le')
@@ -306,6 +381,20 @@ class Switch2(unittest.TestCase):
     def test_sdk_variant(self):   # nnSdk-Generic_22_2_0 (Fire Emblem Fortune's Weave)
         self.assertEqual(pg.SDK_VERSION.findall(b'NintendoSdk_nnSdk-Generic_22_2_0\0NintendoSDK_nnSdk-16_2_0\0'), [b'22_2_0', b'16_2_0'])
 
+    def test_ounce_in_subsdk(self):   # nnSdk packaged as subsdk0 (Hogwarts Legacy Switch 2)
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d)
+            (root / 'main').write_bytes(b'NSO0')
+            (root / 'subsdk0').write_bytes(b'NSO0')
+            manifest = root / 'romfs_manifest.tsv'
+            manifest.write_text('# Empty RomFS\n')
+            imgs = {'main': b'', 'subsdk0': b'NintendoSdk_nnSdk-Generic_20_5_7\0spec: Ounce\0'}
+            with (mock.patch.object(pg, 'nso', side_effect=lambda p: (imgs[Path(p).name], '', [0, 0, 0], 0)),
+                  mock.patch.object(pg.nso_syms, 'dynsyms', return_value=[])):
+                facts = pg.facts_of(root, manifest)
+            self.assertTrue(facts['ounce'])
+            self.assertEqual(pg.guess(facts, hooks=set())['app_pool'][0], '0x240000000')
+
 
 
 class AddressRegions(unittest.TestCase):
@@ -365,6 +454,54 @@ class AddressRegions(unittest.TestCase):
         self.assertTrue(red and text.startswith('in its first 15 s in nnMain'), text)
         self.assertIn('the request returning to main+0x30 takes 62.00 GB through nn::os::AllocateAddressRegion: a smaller one works only if its allocator places nothing by fixed offsets', text)
         self.assertNotIn('stdalloc_cap', text)
+
+    def test_unreal_engine_region_the_host_sizes(self):
+        # Minecraft Dungeons II v65536: Unreal's 62 GB engine region, gated by the rewriter (ue_region.py -> main.fixups.tsv UE_REGION_RET),
+        # in the 3.12 GB alias region of the 3.75 GB block. The host gives it 2.81 GB and the run opened +1.35 GB, so not red; without the gate it stays red.
+        t = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0x565c4000\t0\n'
+        site = pg.unreal_region_sites('# PATCH_OFF\t0x1000\n# UE_REGION_RET\t0x14394\n# BUILD_ID\tabcd\n')
+        self.assertEqual(site, {'main+0x14394'})
+        self.assertEqual(pg.unreal_region_sites('# UE_REGION_RET\t0x1439A\n'), {'main+0x1439a'})
+        self.assertEqual(pg.unreal_region_sites('# PATCH_OFF\t0x1000\n'), set())
+
+        f, mac_stamp = pg.region_verdict(t, 0xC8000000, self.SYMS, mac_only=True, host_sized=site)
+        self.assertFalse(mac_stamp)   # fits the iPhone layout too: shared stamp
+        self.assertFalse(any(red for red, _ in f), f)
+        self.assertIn('on the iPhone layout the host gives it 2.81 GB, what the alias region has room for', f[0][1])
+        self.assertIn("only by Unreal's engine region, which the host makes fit", f[-1][1])
+        red, text = pg.region_findings(t, 0xC8000000, self.SYMS)[-1]
+        self.assertTrue(red); self.assertIn('the request returning to main+0x14394 takes 62.00 GB', text)
+
+        # regions made after it need more than the 256 MB the host leaves: red, and no profile key changes that
+        later = t + '0xf84000000\t0x40000000\tmain+0x40\t0\t-\t-\t0x2010\n'
+        red, text = pg.region_findings(later, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red); self.assertIn('the regions made after the one returning to main+0x14394 take 1.00 GB, more than the 0.25 GB the host leaves them', text)
+
+        # the run opened more of it than the host gives it on the iPhone layout: red (and on Mac-only, judged against Mac's 64 GB with a Mac-only stamp)
+        big = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0xfe0f000\t0\t0xc0000000\t0\n'
+        red, text = pg.region_findings(big, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red); self.assertIn('the run opened 3.00 GB of the region returning to main+0x14394, more than the 2.81 GB the host gives it', text)
+        mac_big, mac_stamp = pg.region_verdict(big, 0xC8000000, self.SYMS, mac_only=True, host_sized=site)
+        self.assertTrue(mac_stamp); self.assertFalse(any(r for r, _ in mac_big), mac_big)
+
+        # both overflows at once: both reasons stay reported
+        both = big + '0xf84000000\t0x40000000\tmain+0x40\t0\t-\t-\t0x2010\n'
+        red, text = pg.region_findings(both, 0xC8000000, self.SYMS, host_sized=site)[-1]
+        self.assertTrue(red)
+        self.assertIn('take 1.00 GB, more than the 0.25 GB the host leaves them', text)
+        self.assertIn('opened 3.00 GB of the region returning to main+0x14394, more than the 2.81 GB the host gives it', text)
+
+        # alias region leaves no room (room == 0) even with nothing opened yet: red (hle_svc.c ue_region skips capping when cap == 0)
+        unopened = self.HEAD + '0x4000000\t0xf80000000\tmain+0x14394\t0\t-\t-\t0\n'
+        f0 = pg.region_findings(unopened, 0x10000000, self.SYMS, host_sized=site)
+        self.assertTrue(f0[-1][0]); self.assertIn('leaves the region returning to main+0x14394 no room', f0[-1][1])
+        self.assertIn('leaves it no room', f0[0][1])
+
+        # a small (< 256 MB) StandardAllocator region after Unreal's 62 GB region moves down with it and does not mislabel the closing line
+        with_small_std = t + '0xf84000000\t0x1000000\tmain+0x10\t0\t-\t-\t0x1010\n'
+        fm = pg.region_findings(with_small_std, 0xC8000000, self.SYMS, host_sized=site)
+        self.assertFalse(any(r for r, _ in fm), fm)
+        self.assertIn("only by Unreal's engine region, which the host makes fit", fm[-1][1])
 
     def test_together_too_big(self):
         t = self.HEAD + '0x4000000\t0xc0000000\tmain+0x30\t0\t-\t-\t0x2010\n0xc4000000\t0x80000000\tmain+0x50\t0\t-\t-\t0x2010\n'
@@ -446,6 +583,12 @@ class Ue3OodlePackages(unittest.TestCase):
         wide = self.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=True)
         self.assertFalse(pg.ue3_oodle_package(wide[:28]))
 
+    def test_detects_oodle_in_whole_file_compressed_package(self):
+        package = self.pkg([(b'\x8c\x06' + b'x' * 10, 0x40)], block=0x20000)
+        wrapped = package[16:]   # no package summary before the outer chunk
+        self.assertTrue(pg.ue3_oodle_package(wrapped, '.xxx'))
+        self.assertFalse(pg.ue3_oodle_package(wrapped[:24], '.xxx'))
+
 
 class ManifestProvenance(unittest.TestCase):
     """Multi-program NUP manifests tag sibling rows in an optional fourth column: combined inventory stays whole, while biggest (romfs_marker) stays in the packed program."""
@@ -522,12 +665,15 @@ class DecoderSources(unittest.TestCase):
 
     def test_other_decoder_formats_across_dir_and_image(self):
         ue3 = Ue3OodlePackages.pkg([(b'\x8c\x0a' + b'x' * 10, 0x40)], wide=False)
+        dcx_krak = b'DCX\0' + bytes(0x24) + b'KRAK' + bytes(0x20)
+        dcx_dflt = b'DCX\0' + bytes(0x24) + b'DFLT' + bytes(0x20)
         cases = (
             ('trinity', {'arc/data.trpfs': b'ONEPACK\0' + bytes(16)}, 'oodle_packs', 'Trinity pack'),
             ('pkz-oodle', {'data/a.pkz': self._pkz(b'OodleKraken\0')}, 'oodle_packs', 'PlatinumGames PKZ'),
             ('gfpak-oodle', {'data/a.gfpak': self._gfpak(3)}, 'oodle_packs', 'GFPAK'),
             ('ue3-oodle', {'cooked/shaders.upk': ue3}, 'oodle_packs', 'Unreal Engine 3'),
             ('frostbite', {'Data/layout.toc': bytes.fromhex('00d1ce01') + bytes(16)}, 'oodle_packs', 'Frostbite'),
+            ('dcx-oodle', {'shader/allshader.shaderbdlebnd.dcx': dcx_krak}, 'oodle_packs', 'FromSoftware DCX'),
             ('ue-v4-legacy', {'Paks/game.pak': self._ue_v4_pak()}, 'ue_legacy', 'Unreal pak'),
         )
         for label, files, key, snippet in cases:
@@ -536,7 +682,8 @@ class DecoderSources(unittest.TestCase):
                     got = pg.decoder_sources([root])
                     self.assertTrue(got[key][0], got)
                     self.assertIn(snippet, got[key][1])
-        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)})):
+        for label, files in (('pkz-zstd', {'data/a.pkz': self._pkz(b'ZStandard\0')}), ('gfpak-lz4', {'data/a.gfpak': self._gfpak(2)}),
+                             ('dcx-dflt', {'shader/shader.shaderbnd.dcx': dcx_dflt}), ('dcx-nonshader', {'map/m10.mapbnd.dcx': dcx_krak})):
             for kind, root in self._roots(files):
                 with self.subTest(label=label, kind=kind):
                     got = pg.decoder_sources([root])
@@ -548,6 +695,35 @@ class DecoderSources(unittest.TestCase):
         (_, forge_dir), (_, forge_img) = self._roots({'ACB/a.forge': self._forge(25)})
         counts = pg.decoder_archives([empty_dir, empty_img, forge_dir, forge_img])
         self.assertEqual(counts['anvil_forges'], 2)
+
+    def test_header_scans_read_only_header_bytes_and_handle_short_reads(self):
+        import romfs
+        (_, big_dir), (_, big_img) = self._roots({'assets/big.bin': b'A' * 65536, 'assets/small.bin': b'tiny'})
+        # Warm the image index cache before spying on os.pread for file header reads.
+        romfs.Image(big_img)
+        pread_sizes = []
+        real_pread = romfs._os.pread
+        def spy_pread(fd, n, off):
+            pread_sizes.append(n)
+            return real_pread(fd, n, off)
+        with mock.patch.object(romfs._os, 'pread', side_effect=spy_pread):
+            self.assertEqual(pg.decoder_archives([big_img]), pg.decoder_archives([big_dir]))
+            img_entries = list(pg.romfs_files(big_img))
+            dir_entries = list(pg.romfs_files(big_dir))
+        self.assertEqual(sorted(img_entries), sorted(dir_entries))
+        self.assertTrue(pread_sizes)
+        self.assertTrue(all(n <= 32 for n in pread_sizes), pread_sizes)
+
+        # _read_exact assembles multi-chunk short reads cleanly without losing bytes.
+        class ShortStream:
+            def __init__(self, data): self._d = data; self._i = 0
+            def read(self, n):
+                chunk = self._d[self._i:self._i + min(n, 3)]
+                self._i += len(chunk)
+                return chunk
+        self.assertEqual(pg._read_exact(ShortStream(b'0123456789abcdef'), 10), b'0123456789')
+        self.assertEqual(pg._read_exact(ShortStream(b'short'), 32), b'short')
+        self.assertEqual(pg._read_exact(ShortStream(b''), 32), b'')
 
 
 if __name__ == '__main__':

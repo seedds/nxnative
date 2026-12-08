@@ -12,7 +12,7 @@ The standalone Mac app loaded its bundled pipeline archive and reached Robin's r
 
 The existing host and rewriter run this build with the [game profile](game.tsv). The NPDM declares zero system resource, so the guest has no virtual address memory. The loader counts `main`'s 582 MiB of bss as used memory. The SDK's 2.58 GiB heap request fits in the profile's 2.75 GiB heap region.
 
-The existing shader split finds 91 GLSLC vertex/pixel pairs in `Assets.dat`. The game selects the upper-left window origin and the host presents a 1280 × 720 swap chain. The [prewarm list](pso_manifest.tsv) covers the title, opening cutscene and first room.
+The existing shader split finds 91 GLSLC vertex/pixel pairs in `Assets.dat`. The game selects the upper-left window origin and the host presents a 1280 × 720 swap chain. The [prewarm list](pso_manifest.tsv.gz) covers the title, opening cutscene and first room.
 
 ## Mac controls
 

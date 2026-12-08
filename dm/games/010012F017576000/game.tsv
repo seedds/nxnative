@@ -1,0 +1,34 @@
+# Game Boy Advance – Nintendo Classics (Switch, update 3.2.0 = v983040 over the base game).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	010012F017576000
+program_id	010012F017576000
+
+# ---- App ----
+name	Game Boy Advance – Nintendo Classics
+ipa	GameBoyAdvanceNintendoClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v983040	3.2.0	main=448676ea59fb7673d4ca9daacef49db9	subsdk0=bfdf0f2d9eb2974d20e107c47717a77c	subsdk1=651781821e2c2e0b2bdfe905e8676f56	sdk=651781821e2c2e0b2bdfe905e8676f56
+package	v983040
+shader_versions	v983040
+
+# ---- Files ----
+# Horizon load order. subsdk0 is NintendoSDK_movie; subsdk1 is byte-identical to sdk in this update.
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	titles/A-4331_p/A-4331_p.gba
+zip_store	.gba:.png:.ttf:.metallib
+
+# ---- Memory ----
+# The NPDM declares zero system resource. The game requests 3.14 GiB of heap in a 3.25 GiB heap region.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+shader_groups	/bootapp/=bootapp /titles/=titles /sysdata/=sysdata
+shader_note	Game Boy Advance – Nintendo Classics shaders

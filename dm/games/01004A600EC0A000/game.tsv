@@ -1,0 +1,41 @@
+# Immortals Fenyx Rising 1.3.4 (v720896), Ubisoft Anvil on NVN, SDK 10.4.0.
+
+# ---- Identity ----
+title_id	01004A600EC0A000
+program_id	01004A600EC0A000
+
+# ---- App ----
+name	Immortals Fenyx Rising
+ipa	ImmortalsFenyxRising.ipa
+app_category	public.app-category.games
+pad_layout	full
+
+# ---- Versions ----
+build	v720896	1.3.4	main=70f3f6751d73c644bce904ccb414e35b	sdk=fc02570343694bff3f20e87d6d0318d1
+package	v720896
+shader_versions	v720896
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	DataNX_Orpheus_ext.forge
+zip_store	.bin:.forge:.pck:.webm:.metallib
+
+# ---- Memory ----
+# Anvil reserves 40 GiB of virtual address space. The host sizes the SDK allocator to fit the guest alias region.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# System resource size from main.npdm.
+sys_resource	0x800000
+
+# ---- Graphics ----
+# The game selects near = 0 through nvnDeviceSetDepthMode.
+depth_mode	zero
+shader_groups	/videos/=videos /sounddata/=sounddata /dlc_44/=dlc44 /dlc_38/=dlc38 /dlc_43/=dlc43 /dlc_47/=dlc47 /dlc_48/=dlc48 /dlc_10/=dlc10 /dlc_11/=dlc11 /dlc_12/=dlc12 /dlc_18/=dlc18 /dlc_19/=dlc19 /dlc_20/=dlc20 /dlc_21/=dlc21 /dlc_22/=dlc22 /dlc_23/=dlc23 /dlc_25/=dlc25 /dlc_26/=dlc26 /dlc_27/=dlc27 /dlc_28/=dlc28 /dlc_29/=dlc29 /dlc_30/=dlc30 /dlc_40/=dlc40 /dlc_41/=dlc41
+shader_note	Immortals Fenyx Rising shaders
+
+# ---- Frame rate ----
+# Anvil's Switch window requests present interval 2. Use the host's display pacing to lift the cap.
+fps_target	60
+present_interval	display

@@ -145,6 +145,19 @@ static NvRayLibrary *rtp_library(void) {
     res_add(o->bank0); cached = o; return o;
 }
 
+static NSMutableDictionary<NSNumber *, NvRayProgram *> *g_rtp_recipes;
+static __attribute__((unused)) NvProg *rtp_restore(uint64_t serial) {
+    if (!serial || !g_rtp_recipes) return nil;
+    NvRayProgram *saved = g_rtp_recipes[@(serial)];
+    if (!saved) return nil;
+    NvRayProgram *rt = [NvRayProgram new];
+    rt->library = saved->library; rt->membership = saved->membership; rt->modules = saved->modules;
+    rt->asSlot = saved->asSlot; rt->tag = saved->tag;
+    NvProg *object = [NvProg new]; object->raytracing = rt;
+    serial_put(serial, object);
+    return object;
+}
+
 int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
                        uint32_t traceDepth, uint32_t callableDepth, uint32_t flags) {
     @autoreleasepool {
@@ -189,6 +202,11 @@ int mtl_rt_program_set(prog_t *program, int count, const NVNshaderData *modules,
     rt->asSlot = asSlots.anyObject.intValue;
     NvProg *object = [NvProg new]; object->raytracing = rt;
     uint64_t serial = nvn_new_serial(); rt->tag = serial;
+    if (!g_rtp_recipes) g_rtp_recipes = [NSMutableDictionary dictionary];
+    NvRayProgram *recipe = [NvRayProgram new];
+    recipe->library = rt->library; recipe->membership = rt->membership; recipe->modules = rt->modules;
+    recipe->asSlot = rt->asSlot; recipe->tag = rt->tag;
+    g_rtp_recipes[@(serial)] = recipe;
     serial_put(serial, object); program->serial = serial; program->nstage = 0;
     return 1;
     }

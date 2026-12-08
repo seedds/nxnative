@@ -1,6 +1,46 @@
 // The launcher's storage (LauncherSettings.swift LauncherModel), run by test_launcher_storage.py on macOS: only choices that differ from the game's default are
 // stored, Reset to tested defaults followed by Play forgets the choices, an env file's values are kept. Arguments: the iOS and the Mac launcher.json of Breath of the Wild (settings.py, GFXAPI=nvn)
 import Foundation
+import zlib
+
+private final class StubManifestProtocol: URLProtocol {
+    static var handler: ((URLRequest) -> (Int, [String: String], Data))?
+    override class func canInit(with request: URLRequest) -> Bool { true }
+    override class func canonicalRequest(for request: URLRequest) -> URLRequest { request }
+    override func startLoading() {
+        let (status, headers, body) = Self.handler?(request) ?? (500, [:], Data())
+        let response = HTTPURLResponse(url: request.url!, statusCode: status, httpVersion: nil, headerFields: headers)!
+        client?.urlProtocol(self, didReceive: response, cacheStoragePolicy: .notAllowed)
+        client?.urlProtocol(self, didLoad: body)
+        client?.urlProtocolDidFinishLoading(self)
+    }
+    override func stopLoading() {}
+}
+
+private func gzipTest(_ text: String) -> Data {
+    let src = Data(text.utf8)
+    var zs = z_stream()
+    precondition(deflateInit2_(&zs, Z_DEFAULT_COMPRESSION, Z_DEFLATED, 15 + 16, 8, Z_DEFAULT_STRATEGY, ZLIB_VERSION, Int32(MemoryLayout<z_stream>.size)) == Z_OK)
+    defer { deflateEnd(&zs) }
+    var out = Data()
+    var chunk = [UInt8](repeating: 0, count: 4096)
+    src.withUnsafeBytes { raw in
+        zs.next_in = raw.bindMemory(to: Bytef.self).baseAddress.map { UnsafeMutablePointer(mutating: $0) }
+        zs.avail_in = uInt(raw.count)
+        while true {
+            let rc: Int32 = chunk.withUnsafeMutableBytes { dst in
+                zs.next_out = dst.bindMemory(to: Bytef.self).baseAddress
+                zs.avail_out = uInt(dst.count)
+                return deflate(&zs, Z_FINISH)
+            }
+            let have = chunk.count - Int(zs.avail_out)
+            if have > 0 { out.append(contentsOf: chunk[0..<have]) }
+            if rc == Z_STREAM_END { break }
+            precondition(rc == Z_OK)
+        }
+    }
+    return out
+}
 @main struct Check {
     static func main() {
         var failed = 0
@@ -45,16 +85,93 @@ import Foundation
         expect(!m.rows(in: "Controls").contains { $0.env == "DM_RUMBLE_GAIN" }, "a sub-setting is hidden while its setting is off")
         expect(m.rows(in: "Controls").contains { $0.env == "DM_RUMBLE" }, "the setting it depends on stays drawn")
         m.values["DM_RUMBLE"] = "1"
-        // DM_LAUNCHER=0 skips the screen, not the saved choices; DM_SAVED_CHOICES=0 ignores them and leaves them stored
+        let viewportPicks = ["DM_VIEWPORT_CUSTOM": "1", "DM_VIEWPORT_SCALE": "0.60", "DM_VIEWPORT_X": "-1.00", "DM_VIEWPORT_Y": "0.50"]
+        for (key, value) in viewportPicks {
+            m.choose(file.settings.first { $0.env == key }!, value)
+        }
+        let reopened = LauncherModel(file.settings, defaults: d)
+        for (key, value) in viewportPicks {
+            expect(reopened.values[key] == value, "Custom viewport choices survive reopening")
+        }
+        expect(reopened.values["DM_RENDER_SCALE"] == scale.def, "Custom viewport keeps render scale independent")
+        let customToggle = file.settings.first { $0.env == "DM_VIEWPORT_CUSTOM" }!
+        reopened.choose(customToggle, "0")
+        expect(!reopened.rows(in: "Game").contains { $0.env.hasPrefix("DM_VIEWPORT_") && $0.env != "DM_VIEWPORT_CUSTOM" }, "turning off Custom viewport hides its three ranges")
+        reopened.choose(customToggle, "1")
+        expect(reopened.rows(in: "Game").filter { $0.env.hasPrefix("DM_VIEWPORT_") && $0.env != "DM_VIEWPORT_CUSTOM" }.count == 3, "turning on Custom viewport restores its three ranges")
+        for key in viewportPicks.keys {
+            d.removeObject(forKey: "launcher." + key)
+            unsetenv(key)
+        }
+        // DM_MENU_BUTTON choices persist normally, DM_LAUNCHER=0 applies them uniformly, and Reset to Tested Defaults clears DmMenuPosition only on Play
+        d.set("{0.25, 0.75}", forKey: "DmMenuPosition")
+        let movedModel = LauncherModel(file.settings, defaults: d)
+        expect(movedModel.changed, "a moved menu button enables Reset to Tested Defaults")
+        movedModel.values["DM_MENU_BUTTON"] = "off"
+        movedModel.apply()
+        expect(String(cString: getenv("DM_MENU_BUTTON")) == "off" && d.string(forKey: "launcher.DM_MENU_BUTTON") == "off" && d.string(forKey: "DmMenuPosition") == "{0.25, 0.75}", "changing Menu button does not clear its saved position")
+        let resetModel = LauncherModel(file.settings, defaults: d)
+        resetModel.reset()
+        expect(!resetModel.changed && d.string(forKey: "DmMenuPosition") == "{0.25, 0.75}", "Reset alone keeps DmMenuPosition until Play")
+        resetModel.apply()
+        expect(d.object(forKey: "DmMenuPosition") == nil && d.object(forKey: "launcher.DM_MENU_BUTTON") == nil, "Play after Reset clears DmMenuPosition and Menu button choice")
+        d.set("{0.25, 0.75}", forKey: "DmMenuPosition")
+        setenv("DM_SAVED_CHOICES", "0", 1)
+        let savedIgnored = LauncherModel(file.settings, defaults: d)
+        expect(!savedIgnored.changed, "DM_SAVED_CHOICES=0 ignores DmMenuPosition")
+        savedIgnored.reset(); savedIgnored.apply()
+        expect(d.string(forKey: "DmMenuPosition") == "{0.25, 0.75}", "DM_SAVED_CHOICES=0 Reset then Play keeps DmMenuPosition")
+        unsetenv("DM_SAVED_CHOICES"); d.removeObject(forKey: "DmMenuPosition")
+        // Touch-control customization keys follow the same Reset-to-tested-defaults and DM_SAVED_CHOICES=0 contract.
+        d.set(true, forKey: "DmPadSwapFace")
+        d.set([0, 1, 1, 1], forKey: "DmPadShow")
+        d.set(120, forKey: "DmPadScale")
+        d.set(50, forKey: "DmPadOpacity")
+        let padCustomModel = LauncherModel(file.settings, defaults: d)
+        expect(padCustomModel.changed, "saved touch-control customizations enable Reset to Tested Defaults")
+        padCustomModel.reset()
+        expect(!padCustomModel.changed && d.object(forKey: "DmPadScale") as? Int == 120, "Reset alone keeps touch-control customizations until Play")
+        padCustomModel.apply()
+        for key in ["DmPadSwapFace", "DmPadShow", "DmPadScale", "DmPadOpacity"] {
+            expect(d.object(forKey: key) == nil, "Play after Reset clears \(key)")
+        }
+        d.set(80, forKey: "DmPadScale")
+        setenv("DM_SAVED_CHOICES", "0", 1)
+        let padIgnored = LauncherModel(file.settings, defaults: d)
+        expect(!padIgnored.changed, "DM_SAVED_CHOICES=0 ignores saved touch-control customizations")
+        padIgnored.reset(); padIgnored.apply()
+        expect(d.object(forKey: "DmPadScale") as? Int == 80, "DM_SAVED_CHOICES=0 Reset then Play keeps DmPadScale")
+        unsetenv("DM_SAVED_CHOICES"); d.removeObject(forKey: "DmPadScale")
+        // DM_LAUNCHER=0 skips the screen, applying saved choices and launcher.json defaults without writing UserDefaults; DM_SAVED_CHOICES=0 ignores saved choices and leaves them stored
         let fps = file.settings.first { $0.env == "DM_FPS_TARGET" }!
-        d.set("30", forKey: "launcher.DM_FPS_TARGET"); unsetenv("DM_FPS_TARGET")
-        LauncherModel(file.settings, defaults: d).applySaved()
+        let snap = file.settings.first { $0.env == "DM_PRESENT_SNAP" }!
+        let mtl4 = file.settings.first { $0.env == "DM_PSO_MTL4" }!
+        setenv("DM_LAUNCHER", "0", 1); unsetenv("DM_MENU_BUTTON")
+        d.set("off", forKey: "launcher.DM_MENU_BUTTON")
+        d.set("30", forKey: "launcher.DM_FPS_TARGET"); d.removeObject(forKey: "launcher.DM_PSO_MTL4")
+        unsetenv("DM_FPS_TARGET"); unsetenv("DM_PRESENT_SNAP"); unsetenv("DM_PSO_MTL4")
+        LauncherModel(file.settings, defaults: d).apply(persist: false)
         expect(String(cString: getenv("DM_FPS_TARGET")) == "30" && d.string(forKey: "launcher.DM_FPS_TARGET") == "30", "without the screen, a saved choice goes into the environment and stays saved")
-        setenv("DM_SAVED_CHOICES", "0", 1); unsetenv("DM_FPS_TARGET")
+        expect(String(cString: getenv("DM_MENU_BUTTON")) == "off" && d.string(forKey: "launcher.DM_MENU_BUTTON") == "off", "without the screen, a saved DM_MENU_BUTTON choice applies uniformly")
+        d.set("fade", forKey: "launcher.DM_MENU_BUTTON"); unsetenv("DM_MENU_BUTTON")
+        LauncherModel(file.settings, defaults: d).apply(persist: false)
+        expect(String(cString: getenv("DM_MENU_BUTTON")) == "fade", "without the screen, DM_MENU_BUTTON=fade applies")
+        unsetenv("DM_LAUNCHER"); unsetenv("DM_MENU_BUTTON"); d.removeObject(forKey: "launcher.DM_MENU_BUTTON")
+        expect(String(cString: getenv("DM_PRESENT_SNAP")) == snap.def && String(cString: getenv("DM_PSO_MTL4")) == mtl4.def && d.string(forKey: "launcher.DM_PSO_MTL4") == nil, "without the screen, launcher.json defaults go into the environment without writing UserDefaults")
+        expect(String(cString: getenv("DM_METAL_HUD")) == "1", "without the screen, fixed env-file values are kept ahead of defaults")
+        let aspect = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_SCREEN_ASPECT","kind":"choice","label":"Picture shape","note":"","default":"auto","options":[["auto","Match screen"],["0","16:9"]]}"#.utf8))
+        unsetenv("DM_SCREEN_ASPECT")
+        LauncherModel([aspect], defaults: d).apply(persist: false)
+        expect(String(cString: getenv("DM_SCREEN_ASPECT")) == "auto" && d.string(forKey: "launcher.DM_SCREEN_ASPECT") == nil, "without the screen, an auto default (DM_SCREEN_ASPECT) is exported so front_ios.m resolves it")
+        setenv("DM_ENV_LAUNCH_KEYS", "DM_SCREEN_ASPECT", 1); setenv("DM_SCREEN_ASPECT", "0", 1)
+        LauncherModel([aspect], defaults: d).apply(persist: false)
+        expect(String(cString: getenv("DM_SCREEN_ASPECT")) == "0", "without the screen, a launch override wins over the launcher.json default")
+        unsetenv("DM_SCREEN_ASPECT"); setenv("DM_ENV_LAUNCH_KEYS", "", 1)
+        setenv("DM_SAVED_CHOICES", "0", 1); unsetenv("DM_FPS_TARGET"); unsetenv("DM_PSO_MTL4")
         let plain = LauncherModel(file.settings, defaults: d)
         expect(plain.values["DM_FPS_TARGET"] == fps.def, "DM_SAVED_CHOICES=0 starts from the defaults")
-        plain.applySaved()
-        expect(getenv("DM_FPS_TARGET") == nil, "DM_SAVED_CHOICES=0: nothing saved goes into the environment")
+        plain.apply(persist: false)
+        expect(String(cString: getenv("DM_FPS_TARGET")) == fps.def && String(cString: getenv("DM_PSO_MTL4")) == mtl4.def && d.string(forKey: "launcher.DM_FPS_TARGET") == "30", "DM_SAVED_CHOICES=0 without the screen applies launcher.json defaults and leaves saved choices stored")
         plain.apply()
         expect(String(cString: getenv("DM_FPS_TARGET")) == fps.def && d.string(forKey: "launcher.DM_FPS_TARGET") == "30", "DM_SAVED_CHOICES=0: Play uses the screen's values and leaves the saved choices")
         plain.reset()
@@ -86,6 +203,35 @@ import Foundation
         launched.reset(); launched.apply()
         expect(launched.values["DM_OPMODE"] == "0" && d.string(forKey: "launcher.DM_OPMODE") == "1", "Reset then Play keeps the saved choice of a setting fixed at launch")
         unsetenv("DM_OPMODE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_OPMODE")
+        // Locked range overrides through both launch environment and env-file key lists: nonfinite, overflowing, out-of-range and valid values
+        expect(mm.rangeLabel(macScale, .nan) == "nan" && mm.rangeLabel(macScale, .infinity) == "inf" && mm.rangeLabel(macScale, 1e100) == String(1e100),
+               "rangeLabel handles nonfinite and overflowing doubles without trapping")
+        d.set("0.80", forKey: "launcher.DM_RENDER_SCALE")
+        for (sourceKey, isLaunch) in [("DM_ENV_LAUNCH_KEYS", true), ("DM_ENV_FILE_KEYS", false)] {
+            setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1)
+            setenv(sourceKey, "DM_RENDER_SCALE", 1)
+            for raw in ["nan", "inf", "-inf", "1e100", "0.25", "2.0", "invalid", "0.75"] {
+                setenv("DM_RENDER_SCALE", raw, 1)
+                let lm = LauncherModel(mac.settings, defaults: d)
+                lm.values["DM_OPMODE"] = "1"
+                let disp = lm.rangeDisplay(macScale)
+                if raw == "0.75" {
+                    expect(disp == .slider(value: 0.75, bounds: 0.5...1.0, step: 0.05, label: "1200 × 675 (75 %)"),
+                           "valid locked range \(raw) (\(sourceKey)) renders slider with expected bounds and pixel label")
+                } else {
+                    expect(disp == .raw(raw), "unsafe/out-of-range locked range \(raw) (\(sourceKey)) renders raw text without slider")
+                }
+                expect(lm.fixed.contains("DM_RENDER_SCALE") && lm.fromLaunch.contains("DM_RENDER_SCALE") == isLaunch && lm.values["DM_RENDER_SCALE"] == raw,
+                       "locked range \(raw) (\(sourceKey)) preserves locked state and original value")
+                lm.reset(); lm.apply()
+                expect(String(cString: getenv("DM_RENDER_SCALE")) == raw && d.string(forKey: "launcher.DM_RENDER_SCALE") == "0.80",
+                       "locked range \(raw) (\(sourceKey)) preserves launch env and saved choice across reset/apply")
+                if isLaunch && ["nan", "inf", "1e100", "2.0", "0.75"].contains(raw) {
+                    failed += checkLockedRangeLayout(lm, defaults: d, label: raw)
+                }
+            }
+        }
+        unsetenv("DM_RENDER_SCALE"); setenv("DM_ENV_LAUNCH_KEYS", "", 1); setenv("DM_ENV_FILE_KEYS", "", 1); d.removeObject(forKey: "launcher.DM_RENDER_SCALE")
         // The cloud-save dialog's answers name the cloud's save (save_sync.c read_choice), whichever side the player keeps
         let lh = String(repeating: "a", count: 32), ch = String(repeating: "b", count: 32)
         let both = SaveSyncReport(line: "sync=1 cloud=1 local=\(lh) saved=1 files=1 size=1 chash=\(ch) csaved=2 cfiles=1 csize=1 cdevice=iPhone17,1 sametitle=1 conflict=1 pull=0")!
@@ -94,6 +240,17 @@ import Foundation
         expect(SaveSyncReport.step(none) == .play("ask") && none.localChoice == "local:none", "no cloud save and never synced: ask, local:none")
         let missing = SaveSyncReport(line: "sync=1 cloud=0 local=\(lh) saved=1 files=1 size=1 chash=- csaved=0 cfiles=0 csize=0 cdevice=- sametitle=1 conflict=1 pull=0")!
         expect(SaveSyncReport.step(missing) == .missing && missing.localChoice == "local:none", "no cloud save though previously synced: missing, local:none")
+        // A value hidden for this game (settings.tsv ?: Game's HDR for a game without nn::vi::QueryDisplayHdrStatus) is not listed: a saved one loads the default, and choose (the
+        // path of the in-game menu's live settings, which do not include HDR) refuses it
+        let hdr = try! JSONDecoder().decode(Setting.self, from: Data(#"{"env":"DM_HDR","kind":"choice","label":"HDR","note":"","default":"0","options":[["0","Off"],["1","BT.2446"]]}"#.utf8))
+        unsetenv("DM_HDR"); d.set("2", forKey: "launcher.DM_HDR")
+        let hm = LauncherModel([hdr], defaults: d)
+        expect(hm.values["DM_HDR"] == "0", "a saved value the game does not list loads the default")
+        hm.choose(hdr, "2")
+        expect(hm.values["DM_HDR"] == "0" && getenv("DM_HDR") == nil, "choose refuses a value the game does not list")
+        hm.apply()
+        expect(d.object(forKey: "launcher.DM_HDR") == nil && String(cString: getenv("DM_HDR")) == "0", "Play forgets a saved value the game does not list and runs the default")
+        d.removeObject(forKey: "launcher.DM_HDR"); unsetenv("DM_HDR")
         // Sync-off effective-folder resolution bypasses save_sync_report in the launchers
         expect(!SaveSyncReport.syncEnabled(nil) && !SaveSyncReport.syncEnabled("") && !SaveSyncReport.syncEnabled("0"), "nil, empty and 0 disable sync")
         expect(SaveSyncReport.syncEnabled("/tmp/cloud") && SaveSyncReport.syncEnabled("icloud"), "a folder path or icloud enables sync")
@@ -109,6 +266,94 @@ import Foundation
         setenv("DM_SAVE_SYNC", "/tmp/env-cloud", 1)
         expect(SaveCheck.effectiveFolder(defaults: d) == "/tmp/env-cloud" && SaveSyncReport.syncEnabled(SaveCheck.effectiveFolder(defaults: d)), "DM_SAVE_SYNC path overrides saved folder")
         unsetenv("DM_SAVE_SYNC"); d.removeObject(forKey: "cloudSaves.folder")
+        // PrewarmManifestUpdate: gzip inflation, strict row validation, ETag conditional fetch, and atomic preservation on errors
+        let sample = "# Pok\u{00e9}mon \u{2014} header\nS\t0123456789abcdef_b\t0\nS\t0123456789abcdef_bgv\t0\nG\t0123456789abcdef\tfedcba9876543210\nC\t0123456789abcdef_b\nR\t" + String(repeating: "0a", count: 512) + "\nM\t-\t" + String(repeating: "1b", count: 512) + "\n"
+        let gz = gzipTest(sample)
+        let multi = gzipTest("# part 1\nC\t0123456789abcdef_b\n") + gzipTest("R\t00ff\n")
+        expect(PrewarmManifestUpdate.validate(gz) == 3, "validate counts R, C, M rows and accepts UTF-8 comments, legacy S/_bgv and G rows")
+        expect(PrewarmManifestUpdate.validate(multi) == 2, "validate handles multi-member gzip")
+        expect(PrewarmManifestUpdate.validate(Data(sample.utf8)) == nil, "validate rejects uncompressed text")
+        expect(PrewarmManifestUpdate.validate(gz.dropLast(4)) == nil, "validate rejects truncated gzip")
+        expect(PrewarmManifestUpdate.validate(gz + Data("junk".utf8)) == nil, "validate rejects trailing garbage after gzip")
+        expect(PrewarmManifestUpdate.validate(gz, maxInflated: 32) == nil, "validate enforces decompressed size cap")
+        expect(PrewarmManifestUpdate.validate(gzipTest("<html>not a manifest</html>\n")) == nil, "validate rejects HTML error pages")
+        expect(PrewarmManifestUpdate.validate(gzipTest("R\t00f\n")) == nil, "validate rejects odd-length hex rows")
+
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.protocolClasses = [StubManifestProtocol.self]
+        let stubSession = URLSession(configuration: cfg)
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("prewarm-manifest-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+        let dest = tmpDir.appendingPathComponent("pso_manifest.tsv.gz")
+        let manifestURL = URL(string: "https://raw.githubusercontent.com/seedds/nxnative/main/dm/games/010015100B514000/pso_manifest.tsv.gz")!
+        func runUpdate() -> PrewarmManifestUpdate.Result {
+            var got: PrewarmManifestUpdate.Result?
+            PrewarmManifestUpdate.update(url: manifestURL, destination: dest, defaults: d, session: stubSession) { got = $0 }
+            let deadline = Date().addingTimeInterval(5)
+            while got == nil && Date() < deadline { RunLoop.main.run(until: Date().addingTimeInterval(0.01)) }
+            return got ?? .failed("timeout")
+        }
+        var seenETag: String?
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (200, ["ETag": "\"v1\""], gz)
+        }
+        expect(runUpdate() == .updated(pipelines: 3) && seenETag == nil && (try? Data(contentsOf: dest)) == gz, "update saves validated gzip manifest and ETag on HTTP 200")
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (304, [:], Data())
+        }
+        expect(runUpdate() == .upToDate(pipelines: 3) && seenETag == "\"v1\"", "update sends If-None-Match and reports upToDate on HTTP 304")
+        StubManifestProtocol.handler = { _ in (200, ["ETag": "\"bad\""], gzipTest("not valid\n")) }
+        if case .failed = runUpdate() {
+            expect((try? Data(contentsOf: dest)) == gz, "invalid payload fails without overwriting existing downloaded manifest")
+        } else {
+            expect(false, "invalid payload must fail")
+        }
+        StubManifestProtocol.handler = { _ in (404, [:], Data()) }
+        expect(runUpdate() == .notFound && (try? Data(contentsOf: dest)) == gz, "HTTP 404 reports notFound without deleting existing manifest")
+        try? FileManager.default.removeItem(at: dest)
+        StubManifestProtocol.handler = { req in
+            seenETag = req.value(forHTTPHeaderField: "If-None-Match")
+            return (200, ["ETag": "\"v2\""], multi)
+        }
+        expect(runUpdate() == .updated(pipelines: 2) && seenETag == nil, "missing local file drops stale If-None-Match and re-downloads")
+        d.removeObject(forKey: "prewarm.manifest.etag"); d.removeObject(forKey: "prewarm.manifest.rows")
+        // Local account picker (AccountUsers): durable <DM_SAVE>.users, UTF-8 nicknames, DM_USER precedence, and per-user saveDir
+        let uTmp = FileManager.default.temporaryDirectory.appendingPathComponent("launcher-users-\(UUID().uuidString)")
+        defer { try? FileManager.default.removeItem(at: uTmp) }
+        try! FileManager.default.createDirectory(at: uTmp.appendingPathComponent("save"), withIntermediateDirectories: true)
+        let uSave = uTmp.appendingPathComponent("save").path
+        setenv("DM_SAVE", uSave, 1); unsetenv("DM_USER"); unsetenv("DM_NICK")
+        d.removeObject(forKey: AccountUsers.prefKey)
+        let initial = AccountUsers.list()
+        expect(!initial.corrupt && initial.users.count == 1 && initial.users[0].name == "Player" && AccountUsers.effectiveSlot(defaults: d) == 0,
+               "AccountUsers starts with User 1 (Player) and slot 0")
+        expect(!AccountUsers.isValidNickname("") && !AccountUsers.isValidNickname("bad\nname") && AccountUsers.isValidNickname("Jos\u{00e9}"),
+               "AccountUsers shares C UTF-8 nickname validation")
+        let s2 = AccountUsers.addUser(name: "Jos\u{00e9}")
+        let s3 = AccountUsers.addUser(name: "Jos\u{00e9}")
+        expect(s2 == 1 && s3 == 2, "AccountUsers registers sequential slots 2 and 3")
+        let listed = AccountUsers.list()
+        expect(listed.users.count == 3 && listed.users[1].name == "Jos\u{00e9}" && AccountUsers.displayLabel(listed.users[1], among: listed.users) == "Jos\u{00e9} (User 2)",
+               "AccountUsers disambiguates duplicate nicknames with user numbers")
+        expect(AccountUsers.rename(slot: 2, name: "Bob") && AccountUsers.nickname(slot: 2) == "Bob", "AccountUsers renames user in place")
+        expect(AccountUsers.displayLabel(AccountUsers.list().users[1], among: AccountUsers.list().users) == "Jos\u{00e9}",
+               "AccountUsers drops disambiguator once nicknames are unique")
+        AccountUsers.select(1, defaults: d)
+        expect(d.string(forKey: AccountUsers.prefKey) == "2" && AccountUsers.effectiveSlot(defaults: d) == 1 && AccountUsers.saveDir(slot: 1) == uSave + "_user2",
+               "AccountUsers persists account.user=2 and resolves save_user2")
+        setenv("DM_USER", "3", 1)
+        expect(AccountUsers.fixedEnvValue() == "3" && AccountUsers.effectiveSlot(defaults: d) == 2, "DM_USER env overrides saved account.user")
+        setenv("DM_USER", "8", 1)
+        expect(AccountUsers.effectiveSlot(defaults: d) == 0, "unregistered DM_USER falls back to User 1")
+        unsetenv("DM_USER")
+        expect(AccountUsers.applyToEnv(defaults: d) == 1 && String(cString: getenv("DM_USER")) == "2", "applyToEnv sets DM_USER from saved account.user")
+        unsetenv("DM_USER")
+        AccountUsers.select(0, defaults: d)
+        expect(d.object(forKey: AccountUsers.prefKey) == nil && AccountUsers.effectiveSlot(defaults: d) == 0 && AccountUsers.saveDir(slot: 0) == uSave,
+               "selecting User 1 clears account.user preference")
+        unsetenv("DM_SAVE")
         failed += checkLauncherLayout(LauncherModel(mac.settings, defaults: d), defaults: d)
         print("launcher storage: \(failed) failed")
         exit(failed == 0 ? 0 : 1)

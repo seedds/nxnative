@@ -52,7 +52,7 @@ static void ref_conv(device const half *in, device half *out, device half *dout,
         int B0 = int(pk(w, (ulong)(tap * K + kb + 2 * t) * N + n0 + g, (ulong)(tap * K + kb + 2 * t + 1) * N + n0 + g));
         int B1 = int(pk(w, (ulong)(tap * K + kb + 2 * t + 8) * N + n0 + g, (ulong)(tap * K + kb + 2 * t + 9) * N + n0 + g));
         int f = chain_flags(c, calls), z = 0, e1;
-        d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, e1, scr);
+        d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, z, z, e1, scr);
         d1 = e1;
     }
     for (int r = 0; r < 2; r++) {
@@ -85,7 +85,7 @@ static void ref_up(device const half *in, device const half *skip, device half *
         int B0 = int(pk(w, (ulong)(tap * K + kb + 2 * t) * N + n0 + g, (ulong)(tap * K + kb + 2 * t + 1) * N + n0 + g));
         int B1 = int(pk(w, (ulong)(tap * K + kb + 2 * t + 8) * N + n0 + g, (ulong)(tap * K + kb + 2 * t + 9) * N + n0 + g));
         int f = c == 0 ? 4 : c == K / 16 - 1 ? 2 : 2 | 4, z = 0, e1;
-        d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, e1, scr);
+        d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, z, z, e1, scr);
         d1 = e1;
     }
     for (int r = 0; r < 2; r++) {
@@ -143,7 +143,7 @@ kernel void ref_resample(device const half *luma [[buffer(0)]], device const hal
                 A[r] = int(pk(wb, 256 * gg + (k < 8 ? 0 : 128) + 8 * m + k % 8, 256 * gg + (k < 8 ? 0 : 128) + 8 * m + k % 8 + 1)); }
             int B0 = int(pkt(x, (2 * t) * 16 + 8 * nb + g, (2 * t + 1) * 16 + 8 * nb + g)), B1 = int(pkt(x, (2 * t + 8) * 16 + 8 * nb + g, (2 * t + 9) * 16 + 8 * nb + g));
             int z = 0, f = 8, e1;
-            uint d0 = uint(dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, z, z, f, z, z, z, z, z, z, e1, scr)), d1 = uint(e1);
+            uint d0 = uint(dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, z, z, f, z, z, z, z, z, z, z, z, e1, scr)), d1 = uint(e1);
             H[sg][gg][g][8 * nb + 2 * t] = lo(d0); H[sg][gg][g][8 * nb + 2 * t + 1] = hi(d0); H[sg][gg][g + 8][8 * nb + 2 * t] = lo(d1); H[sg][gg][g + 8][8 * nb + 2 * t + 1] = hi(d1);
         }
         simdgroup_barrier(mem_flags::mem_threadgroup);
@@ -155,7 +155,7 @@ kernel void ref_resample(device const half *luma [[buffer(0)]], device const hal
                 device const half *wp = wb + 512 + 256 * gg + 128 * j;
                 int B0 = int(pk(wp, 8 * (2 * t) + g, 8 * (2 * t + 1) + g)), B1 = int(pk(wp, 8 * (2 * t + 8) + g, 8 * (2 * t + 9) + g));
                 int f = gg == 0 ? 8 | 4 : 2, z = 0, e1;
-                d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, e1, scr); d1 = e1;
+                d0 = dmsh_hmma16816_f16(l, blk, A[0], A[1], A[2], A[3], B0, B1, d0, d1, f, z, z, z, z, z, z, z, z, e1, scr); d1 = e1;
             }
             const half v[4] = {lo(uint(d0)), hi(uint(d0)), lo(uint(d1)), hi(uint(d1))};
             for (int e = 0; e < 4; e++) Y[sg][g + 8 * (e >> 1)][8 * j + 2 * t + (e & 1)] = k6 < 5 ? half(max(float(v[e]), 0.0f)) : v[e];

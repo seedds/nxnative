@@ -1,0 +1,28 @@
+# Wingspan 1.7.723 (Switch), Unity 6000.0.58f2 IL2CPP, Nintendo SDK 20.5.15.
+title_id	0100E05011350000
+program_id	0100E05011350000
+name	Wingspan
+ipa	Wingspan.ipa
+app_category	public.app-category.games
+
+build	v4063232	1.7.723	main=bba8a5aeae42e5541132d3f15c729b9a	subsdk0=3904a8dee6801472d56bd4921378df27	sdk=190030518b5d64e5d87b84bc54661af9
+package	v4063232
+shader_versions	v4063232
+
+# subsdk0 supplies NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Data/data.unity3d
+zip_store	.assetbundle:.bundle:.dat:.png:.resource:.unity3d:.metallib
+
+# The NPDM declares 16 MiB of system resource. Unity maps its own memory.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x1000000
+
+# The game sets near = 0. Match it when building pipeline bases offline.
+depth_mode	zero
+
+shader_groups	/Data/=data
+shader_note	Wingspan shaders

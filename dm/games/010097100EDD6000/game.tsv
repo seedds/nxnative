@@ -1,0 +1,31 @@
+# Little Nightmares II 1.4, Unreal Engine 4.24, Nintendo SDK 10.4.1.
+title_id	010097100EDD6000
+program_id	010097100EDD6000
+name	Little Nightmares II
+ipa	LittleNightmaresII.ipa
+app_category	public.app-category.games
+
+build	v262144	1.4	main=7f4216b6e784a4b2f880f5bfa581608d	subsdk0=84e50460493a12f26100e5150fbff271	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v262144
+shader_versions	v262144
+
+# subsdk0 is NintendoSDK_movie.
+modules	main subsdk0 sdk
+romfs_marker	Helios/Content/Paks/Helios-Switch.pak
+zip_store	.pak:.metallib
+
+# The NPDM declares 80 MiB of system resource. Unreal uses the shared allocator and engine-region handling.
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x5000000
+
+# Match the game's near=0 depth mode during pipeline prebuild.
+depth_mode	zero
+
+# Use the shared Unreal timing controls to present every refresh.
+fps_target	60
+
+shader_groups	ShaderArchive-Global-=global ShaderArchive-=game
+shader_note	Little Nightmares II shaders

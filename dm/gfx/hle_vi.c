@@ -1,6 +1,8 @@
 // nn::vi (display layer): on a real device, the vi service is used to open the display, create a layer and get the native window handle; the handle is passed to NVN's window builder.
 // Host: returns host static objects; when hooking up Metal, the native window corresponds to the front end's CAMetalLayer (front_metal_layer()).
 #include "../host/hle.h"
+#include "nvn/nvn_mtl.h"
+#include <stdarg.h>
 #include <stdatomic.h>
 
 static struct { uint32_t magic; } g_display = {0x50534944}, g_layer = {0x5259414c};
@@ -144,12 +146,27 @@ HLE_FORCE("_ZN2nn2vi16ListFrameHistoryEPNS0_9FrameInfoEiPKNS0_5LayerE", "the lay
 HLE_FORCE("_ZN2nn2vi32GetDefaultDisplayPanelIdentifierEPNS0_15PanelIdentifierE", "built-in panel identity; the host has no panel: all zero", Result, h_vi_PanelId, void *out) {
     memset(out, 0, 0x18); return RES_OK;
 }
-// Switch 2 BufferMaxResolution tiers. Handheld and an unknown docked display report 1080p; a known docked display gets the largest tier it holds.
+// Switch 2 BufferMaxResolution tiers. Handheld reports 1080p; docked takes DM_DISPLAY_RES (720, 1080, 1440 or 2160), else the largest tier the host display holds (1080p when unknown).
+#ifndef DM_TEST_VI_FRONT
 __attribute__((weak)) int front_display_pixels(int *w, int *h) { (void)w; (void)h; return 0; }   // front_mac.m, front_ios.m; graphics unit tests have none
+#endif
 static const int k_buf_max_res[4][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
-static uint32_t buf_max_res(int *w, int *h) {
+static int display_res_override(void) {   // DM_DISPLAY_RES's tier in k_buf_max_res; -1 for auto, unset or an unknown value
+    const char *e = getenv("DM_DISPLAY_RES");
+    if (!e || !*e || !strcmp(e, "auto")) return -1;
+    static const char *const k_names[4] = {"720", "1080", "1440", "2160"};
+    for (int i = 0; i < 4; i++) if (!strcmp(e, k_names[i])) return i;
+    static atomic_int bad;
+    if (!atomic_exchange(&bad, 1)) LOG("[RED] DM_DISPLAY_RES=%s is not 720, 1080, 1440, 2160 or auto: using display size", e);
+    return -1;
+}
+static uint32_t buf_max_res(int *w, int *h, int *fixed) {
     *w = *h = 0;
-    if (dm_opmode() != 1 || !front_display_pixels(w, h)) return 1;
+    if (fixed) *fixed = 0;
+    if (dm_opmode() != 1) return 1;
+    int ov = display_res_override();
+    if (ov >= 0) { if (fixed) *fixed = 1; return (uint32_t)ov; }
+    if (!front_display_pixels(w, h)) return 1;
     if (*w < *h) { int t = *w; *w = *h; *h = t; }
     uint32_t r = 0;
     for (uint32_t i = 1; i < 4; i++) if (*w >= k_buf_max_res[i][0] && *h >= k_buf_max_res[i][1]) r = i;
@@ -160,11 +177,12 @@ static uint32_t buf_max_res(int *w, int *h) {
 // Star Fox sizes its docked window from the largest layer and clamps it to QueryDisplayBufferMaxResolution. Both replies use the same tier for Switch 2.
 HLE_FORCE("_ZN2nn2vi12ListDisplaysEPNS0_11DisplayInfoEi", "list the Default display and its largest layer", int, h_vi_ListDisp, void *out, int n) {
     if (n <= 0 || !out) return 0;
-    int w, h;
-    uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h) : 1;
+    int w, h, fixed = 0;
+    uint32_t r = dm_sdk_ounce() ? buf_max_res(&w, &h, &fixed) : 1;
     uint8_t *p = out; memset(p, 0, 0x60); strcpy((char *)p, "Default");
     p[0x40] = 1; uint64_t lim[3] = {1, (uint64_t)k_buf_max_res[r][0], (uint64_t)k_buf_max_res[r][1]}; memcpy(p + 0x48, lim, sizeof lim);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) LOG("vi::ListDisplays: \"Default\", largest layer %dx%d%s", k_buf_max_res[r][0], k_buf_max_res[r][1], fixed ? " (DM_DISPLAY_RES)" : "");
     return 1;
 }
 HLE_FORCE("_ZN2nn2vi12DestroyLayerEPNS0_5LayerE", "destroy layer; host static object", void, h_vi_DestroyLayer, void *layer) { (void)layer; }
@@ -173,43 +191,113 @@ HLE_FORCE("_ZN2nn2vi8FinalizeEv", "display service shutdown; the host has no vi 
 
 // ---------- Switch 2 SDKs: HDR, VRR and extended swap intervals ----------
 // The SDK's versions check the display against its own default display object and forward the layer to vi2, whose layer object the host never made (Donkey Kong Bananza: a call
-// through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). The host's output is SDR at a fixed refresh rate: no HDR output, no VRR, and the layer metadata has
-// nothing to apply to. HdrOutputFormat 0 is SDR; paper white is the BT.2408 reference, 203 nits, read only when HDR is on
-HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: SDR output (the host presents SDR)", Result, h_vi_HdrStatus,
+// through null from SetLayerNextHdrContentGamutMetadata, main+0x2036f4). The host has no VRR, and the layer metadata has nothing to apply to: the present's HDR layer takes no
+// metadata (nvn_mtl.m, HDR output). HdrOutputFormat 0 is SDR; paper white is the BT.2408 reference, MTL_HDR_PAPER_WHITE nits, read only when HDR is on.
+// The SDK's DefaultDisplay::QueryHdrStatus (SDK 22.2.8, sdk+0x5de630) writes the format as a u32, the flag as format == 1 (a format above 1 fails with 0x272) and the peak as a u16 in nits.
+// The answer is the present's (mtl_hdr_vi): HDR output (format 1) with DM_HDR=2 (Game's HDR) on a screen with EDR headroom, the peak being the screen's live headroom x the paper
+// white, so a game that renders HDR when the display has it takes that path and tone maps to the range the screen has; SDR otherwise, and with DM_HDR=1 (BT.2446, the inverse tone
+// map for every game).
+// Ocarina of Time queries it every frame and follows a new peak on the same frame. Read at every call, so DM_CTL's env changes DM_HDR while the game runs. With DM_HDR set, the
+// answer is logged when it changes, at most once a second (vi_hdr_log, below); with DM_HDR off nothing is logged
+typedef struct { pthread_mutex_t mu; uint32_t v[3]; int seen; uint64_t at_ns; unsigned skipped; } vi_hdr_track;
+static void vi_hdr_log(vi_hdr_track *t, const uint32_t v[3], const char *what, const char *fmt, ...) __attribute__((format(printf, 4, 5)));
+#define VI_HDR_TRACK {PTHREAD_MUTEX_INITIALIZER, {0}, 0, 0, 0}
+HLE_FORCE("_ZN2nn2vi21QueryDisplayHdrStatusEPbPNS0_15HdrOutputFormatEPtPKNS0_7DisplayE", "display HDR status: HDR with DM_HDR=2 on a screen with EDR headroom, else SDR", Result, h_vi_HdrStatus,
           uint8_t *on, uint32_t *fmt, uint16_t *peak, const void *disp) {
-    (void)disp; if (on) *on = 0; if (fmt) *fmt = 0; if (peak) *peak = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408); HDR is off", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
-    (void)disp; if (nits) *nits = 203; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: not supported (fixed refresh rate)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
-    (void)disp; if (on) *on = 0; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: the host has no VRR", Result, h_vi_SetVrr, void *disp, unsigned on) {
-    (void)disp; (void)on; return RES_OK; }
+    (void)disp; static _Atomic uint64_t calls; static vi_hdr_track t = VI_HDR_TRACK;
+    uint16_t p; int hdr = mtl_hdr_vi(&p); uint64_t n = ++calls; uint32_t v[3] = {(uint32_t)hdr, p};
+    vi_hdr_log(&t, v, "QueryDisplayHdrStatus", "%s, format %d, peak %u nits, call %llu", hdr ? "HDR" : "SDR", hdr, p, (unsigned long long)n);
+    if (on) *on = (uint8_t)hdr; if (fmt) *fmt = (uint32_t)hdr; if (peak) *peak = p; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi25QueryDisplayHdrPaperWhiteEPtPKNS0_7DisplayE", "display HDR paper white: 203 nits (BT.2408), read when HDR is reported on", Result, h_vi_PaperWhite, uint16_t *nits, const void *disp) {
+    (void)disp; if (nits) *nits = MTL_HDR_PAPER_WHITE; return RES_OK; }
+// VRR (DM_VRR=1 / auto / force; off by default): answered on the Mac when the window's screen is in a variable-refresh mode of at least 120 Hz (front_screen_variable_refresh && front_screen_max_fps >= 120),
+// docked too (the Switch 2 has VRR handheld only); never on iOS (untested). When supported, vi::SetLayerExtendedSwapInterval(layer, 1, fps) paces presentation in place of NVN's present interval (hle_nvn.c).
+#ifndef DM_TEST_VI_FRONT
+__attribute__((weak)) int nvn_vrr_available(void) { return 0; }   // hle_nvn.c; builds without NVN have no VRR
+__attribute__((weak)) void nvn_vrr_set(int fps) { (void)fps; }
+#endif
+HLE_FORCE("_ZN2nn2vi24QueryDisplayVrrSupportedEPbPKNS0_7DisplayE", "display VRR: supported when DM_VRR is enabled on a >=120 Hz VRR Mac screen (or DM_VRR=force)", Result, h_vi_VrrSupported, uint8_t *on, const void *disp) {
+    (void)disp;
+    int v = nvn_vrr_available();
+    static atomic_int was = -1;
+    if (atomic_exchange(&was, v) != v) LOG("vi::QueryDisplayVrrSupported: %s", v ? "yes (DM_VRR)" : "no (fixed refresh rate)");
+    if (on) *on = (uint8_t)v;
+    return RES_OK; }
+HLE_FORCE("_ZN2nn2vi23SetDisplayVrrCapabilityEPNS0_7DisplayEb", "display VRR capability: off clears the extended swap interval rate", Result, h_vi_SetVrr, void *disp, unsigned on) {
+    (void)disp; if (!(on & 0xff)) nvn_vrr_set(0);
+    return RES_OK; }
 // The largest display buffer (vi2 through the SDK, sdk+0x5e10c0, which the host does not serve: Result 0x272 and the output left as the game set it). BufferMaxResolution is
 // 0 1280x720, 1 1920x1080, 2 2560x1440, 3 3840x2160 (Fire Emblem Fortune's Weave's own table, main+0x1abc2c0 / +0x1abc050). Fire Emblem Fortune's Weave sets 0 first, so the failed call
 // told it 720p: it chose its 1280x720 DLSS network and rendered at 640x360, and the host scaled that to the window.
-HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: the Switch 2's screen handheld, the host display's docked",
+HLE_FORCE("_ZN2nn2vi31QueryDisplayBufferMaxResolutionEPNS0_19BufferMaxResolutionEPKNS0_7DisplayE", "largest display buffer: the Switch 2's screen handheld, DM_DISPLAY_RES or the host display's docked",
           Result, h_vi_BufMaxRes, uint32_t *out, const void *disp) {
-    (void)disp; int w, h; uint32_t r = buf_max_res(&w, &h);
-    static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    (void)disp; int w, h, fixed = 0; uint32_t r = buf_max_res(&w, &h, &fixed);
+    static atomic_int once;
+    if (!atomic_exchange(&once, 1)) {
+        if (fixed) LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (docked, DM_DISPLAY_RES)", k_buf_max_res[r][0], k_buf_max_res[r][1]);
+        else LOG("vi::QueryDisplayBufferMaxResolution: %dx%d (%s, display %dx%d)", k_buf_max_res[r][0], k_buf_max_res[r][1], dm_opmode() == 1 ? "docked" : "handheld", w, h);
+    }
     if (out) *out = r; return RES_OK;
 }
-// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR); without VRR the swap interval NVN sets stays in effect
-HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: needs VRR, which the host has not; NVN's swap interval stays", Result, h_vi_ExtSwap,
+// The SDK only accepts its own default display (SDK 20.5.3, sdk+0x55dbd0). Answer for the display OpenDefaultDisplay returns here,
+// with the guest's fixed refresh rate in Hz. Cyberpunk 2077 treats a zero as VRR and keeps rebuilding its swap chain when trying to use four active textures.
+int nvn_vsync_hz(void);   // hle_nvn.c, shared with GetDisplayVsyncEvent's nominal pacing
+HLE_FORCE("_ZN2nn2vi30QueryDisplayCurrentRefreshRateEPNS0_11RefreshRateEPKNS0_7DisplayE", "display refresh rate in Hz from guest vsync", Result, h_vi_RefreshRate,
+          uint32_t *out, const void *disp) {
+    if (disp != &g_display) return 0x272;
+    if (out) *out = (uint32_t)nvn_vsync_hz();
+    return RES_OK;
+}
+// The extended swap interval asks for a presentation rate between whole vsync intervals (VRR). Donkey Kong Bananza passes (1, fps) for 40 to 60 fps (main+0x2049a8, main+0x2038d0).
+// When VRR is supported that rate paces presentation (hle_nvn.c); otherwise, or with another first argument, NVN's swap interval stays in effect.
+HLE_FORCE("_ZN2nn2vi28SetLayerExtendedSwapIntervalEPNS0_5LayerEii", "layer extended swap interval: paces presentation while VRR is enabled", Result, h_vi_ExtSwap,
           void *layer, int a, int b) {
-    (void)layer; static atomic_int once; if (!atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: no VRR on the host, the NVN swap interval stays", a, b); return RES_OK; }
-HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared", Result, h_vi_ExtSwapClear, void *layer) { (void)layer; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15HdrContentGamutE", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrGamut, void *layer, int g) {
-    (void)layer; (void)g; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrToneMap, void *layer, int m) {
-    (void)layer; (void)m; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrExtLum,
-          void *layer, uint32_t lo, uint32_t hi) { (void)layer; (void)lo; (void)hi; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrStdLum,
-          void *layer, uint32_t lo, uint32_t hi) { (void)layer; (void)lo; (void)hi; return RES_OK; }
+    (void)layer;
+    int avail = nvn_vrr_available(), use = avail && a == 1 && b > 0 && b <= 120;
+    static atomic_int once;
+    if (!use && !atomic_exchange(&once, 1)) LOG("vi::SetLayerExtendedSwapInterval %d %d: not followed (%s), the NVN swap interval stays", a, b, avail ? "an unknown form" : "VRR off or unsupported on the host");
+    nvn_vrr_set(use ? b : 0);
+    return RES_OK; }
+HLE_FORCE("_ZN2nn2vi30ClearLayerExtendedSwapIntervalEPNS0_5LayerE", "layer extended swap interval cleared: NVN's swap interval paces again", Result, h_vi_ExtSwapClear, void *layer) {
+    (void)layer; nvn_vrr_set(0); return RES_OK; }
+// With DM_HDR set the HDR status answer and the layer HDR metadata setters are logged when their values change (games call them every frame). Each logs at most one line a second, with
+// the number of changes left out since its last line; a value that changed while it could not log is logged at the next call after that second. The luminance ranges are (u16 min, u16 max) in nits:
+// Ocarina of Time (v131072, main+0x570410) passes min 0 and its standard and extended maximums. The gamut and the tone mapping are enums (u32); the Bezier curve's floats are
+// compared by their bits, so a NaN the game passes again is no change
+static void vi_hdr_log(vi_hdr_track *t, const uint32_t v[3], const char *what, const char *fmt, ...) {
+    if (!mtl_hdr_requested()) return;
+    unsigned skipped;
+    pthread_mutex_lock(&t->mu);
+    uint64_t now = now_ns();   // inside the lock: a time read before it could be older than at_ns, and the difference would wrap
+    int changed = !t->seen || memcmp(t->v, v, sizeof t->v), due = !t->at_ns || now - t->at_ns >= 1000000000ull;
+    if (changed) { t->seen = 1; memcpy(t->v, v, sizeof t->v); }
+    if (!due || (!changed && !t->skipped)) { t->skipped += (unsigned)changed; pthread_mutex_unlock(&t->mu); return; }
+    skipped = t->skipped - (changed ? 0 : 1); t->skipped = 0; t->at_ns = now;   // an unchanged call that logs reports the last skipped change itself
+    pthread_mutex_unlock(&t->mu);
+    char b[160]; va_list ap; va_start(ap, fmt); vsnprintf(b, sizeof b, fmt, ap); va_end(ap);
+    if (skipped) LOG("vi::%s: %s (frame %llu; %u changes not logged since the last line)", what, b, (unsigned long long)dm_nvn_frame_count(), skipped);
+    else LOG("vi::%s: %s (frame %llu)", what, b, (unsigned long long)dm_nvn_frame_count());
+}
+HLE_FORCE("_ZN2nn2vi35SetLayerNextHdrContentGamutMetadataEPNS0_5LayerENS0_15HdrContentGamutE", "layer HDR metadata: nothing to apply (the HDR layer takes none); logged with DM_HDR set", Result, h_vi_HdrGamut,
+          void *layer, uint32_t g) {
+    (void)layer; static vi_hdr_track t = VI_HDR_TRACK; uint32_t v[3] = {g}; vi_hdr_log(&t, v, "SetLayerNextHdrContentGamutMetadata", "gamut %u", g); return RES_OK; }
+HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerENS0_14HdrToneMappingE", "layer HDR metadata: nothing to apply (the HDR layer takes none); logged with DM_HDR set", Result, h_vi_HdrToneMap,
+          void *layer, uint32_t m) {
+    (void)layer; static vi_hdr_track t = VI_HDR_TRACK; uint32_t v[3] = {m}; vi_hdr_log(&t, v, "SetLayerNextHdrToSdrToneMappingMetadata", "tone mapping %u", m); return RES_OK; }
+HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrExtendedContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: nothing to apply (the HDR layer takes none); logged with DM_HDR set", Result, h_vi_HdrExtLum,
+          void *layer, uint32_t lo, uint32_t hi) {
+    (void)layer; static vi_hdr_track t = VI_HDR_TRACK; uint32_t v[3] = {lo & 0xffff, hi & 0xffff};
+    vi_hdr_log(&t, v, "SetLayerNextHdrExtendedContentLuminanceRangeMetadata", "min %u, max %u nits", v[0], v[1]); return RES_OK; }
+HLE_FORCE("_ZN2nn2vi52SetLayerNextHdrStandardContentLuminanceRangeMetadataEPNS0_5LayerEtt", "layer HDR metadata: nothing to apply (the HDR layer takes none); logged with DM_HDR set", Result, h_vi_HdrStdLum,
+          void *layer, uint32_t lo, uint32_t hi) {
+    (void)layer; static vi_hdr_track t = VI_HDR_TRACK; uint32_t v[3] = {lo & 0xffff, hi & 0xffff};
+    vi_hdr_log(&t, v, "SetLayerNextHdrStandardContentLuminanceRangeMetadata", "min %u, max %u nits", v[0], v[1]); return RES_OK; }
 // The rest of SDK 22's layer HDR metadata calls (the Bezier tone curve and the clears): the SDK forwards them through a table its graphics system fills, which is null on the host, so
 // unanswered they call through null (Mario Kart World 1.8.0 sets the curve every frame, by pull request #1116)
-HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerEfff", "layer HDR metadata: SDR output, nothing to apply", Result, h_vi_HdrBezier,
-          void *layer, float a, float b, float c) { (void)layer; (void)a; (void)b; (void)c; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerE", "layer HDR metadata cleared: SDR output", Result, h_vi_HdrBezierClear, void *layer) { (void)layer; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi37ClearLayerNextHdrContentGamutMetadataEPNS0_5LayerE", "layer HDR metadata cleared: SDR output", Result, h_vi_HdrGamutClear, void *layer) { (void)layer; return RES_OK; }
-HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerE", "layer HDR metadata cleared: SDR output", Result, h_vi_HdrToneMapClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi39SetLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerEfff", "layer HDR metadata: nothing to apply (the HDR layer takes none); logged with DM_HDR set", Result, h_vi_HdrBezier,
+          void *layer, float a, float b, float c) {
+    (void)layer; static vi_hdr_track t = VI_HDR_TRACK; float f[3] = {a, b, c}; uint32_t v[3]; memcpy(v, f, sizeof v);
+    vi_hdr_log(&t, v, "SetLayerNextHdrAdjustableBezierMetadata", "%g %g %g", (double)a, (double)b, (double)c); return RES_OK; }
+HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrAdjustableBezierMetadataEPNS0_5LayerE", "layer HDR metadata cleared: nothing to apply", Result, h_vi_HdrBezierClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi37ClearLayerNextHdrContentGamutMetadataEPNS0_5LayerE", "layer HDR metadata cleared: nothing to apply", Result, h_vi_HdrGamutClear, void *layer) { (void)layer; return RES_OK; }
+HLE_FORCE("_ZN2nn2vi41ClearLayerNextHdrToSdrToneMappingMetadataEPNS0_5LayerE", "layer HDR metadata cleared: nothing to apply", Result, h_vi_HdrToneMapClear, void *layer) { (void)layer; return RES_OK; }

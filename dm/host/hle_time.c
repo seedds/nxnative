@@ -2,12 +2,61 @@
 // Layout follows the public Horizon ABI: PosixTime = int64 seconds; CalendarTime = {s16 year, s8 month/day/hour/minute/second};
 // CalendarAdditionalInfo = {u32 day of week, u32 day of year, char time zone name[8], u32 DST, s32 UTC offset in seconds}.
 #include "hle.h"
+#include <CoreFoundation/CoreFoundation.h>
 #include <stdatomic.h>
 #include <time.h>
 
 typedef struct { int16_t year; int8_t month, day, hour, minute, second; int8_t pad; } CalendarTime;
 typedef struct { uint32_t wday, yday; char tzname[8]; uint32_t dst; int32_t offset; } CalendarAdditionalInfo;
 static const int64_t ns_per_second = 1000000000;
+static const int64_t steady_epoch_s = 946684800;   // 2000-01-01 00:00:00 UTC (Switch minimum calendar year; keeps offset non-zero and steady time positive through 2292)
+#define STEADY_SOURCE_ID "dmhost-steady-02"        // bumped from dmhost-steady-01 when the steady clock moved off boot uptime so old saves take network spans with zero user-clock diff
+enum { LOCATION_NAME_SIZE = 0x24 };   // nn::time::LocationName: char[0x24], NUL-terminated
+
+// Extract a valid Switch LocationName ("UTC" or a known IANA Area/Location name) from a TZ value or zoneinfo path, zero-filling out.
+// Rejects abbreviations ("PST"), POSIX rules ("PST8PDT,M3.2.0,M11.1.0", "EST5EDT", "JST-9"), path traversal (".."), and names >= 0x24 bytes.
+static int location_name_from_tz(const char *s, char out[LOCATION_NAME_SIZE]) {
+    if (!s) return 0;
+    if (*s == ':') s++;
+    for (const char *z; (z = strstr(s, "zoneinfo/"));) s = z + 9;
+    size_t n = strlen(s);
+    if (!n || n >= LOCATION_NAME_SIZE || *s == '/' || strstr(s, "..")) return 0;
+    if (!strcmp(s, "UTC")) { memset(out, 0, LOCATION_NAME_SIZE); memcpy(out, "UTC", 3); return 1; }
+    if (!strchr(s, '/')) return 0;
+    CFStringRef name = CFStringCreateWithCString(NULL, s, kCFStringEncodingUTF8);
+    if (!name) return 0;
+    CFTimeZoneRef tz = CFTimeZoneCreateWithName(NULL, name, false);
+    CFRelease(name);
+    if (!tz) return 0;
+    CFRelease(tz);
+    memset(out, 0, LOCATION_NAME_SIZE);
+    memcpy(out, s, n);
+    return 1;
+}
+
+// Device location name (char[0x24], NUL-terminated, zero-filled): an IANA name ("Asia/Tokyo", "UTC"), as a Switch reports it.
+// Honors a valid TZ override first (main.c sets TZ=UTC for DM_FIXED_TIME, and unit tests set TZ); otherwise queries CoreFoundation
+// (CFTimeZoneCopySystem, sandbox-safe on both macOS and iOS) and falls back to "UTC".
+static void device_location_name(char out[LOCATION_NAME_SIZE]) {
+    if (location_name_from_tz(getenv("TZ"), out)) return;
+    memset(out, 0, LOCATION_NAME_SIZE);
+    CFTimeZoneRef tz = CFTimeZoneCopySystem();
+    if (tz) {
+        CFStringRef name = CFTimeZoneGetName(tz);
+        char buf[LOCATION_NAME_SIZE];
+        if (name && CFStringGetCString(name, buf, sizeof buf, kCFStringEncodingUTF8) &&
+            buf[0] && (strchr(buf, '/') || !strcmp(buf, "UTC") || !strcmp(buf, "GMT"))) {
+            strlcpy(out, !strcmp(buf, "GMT") ? "UTC" : buf, LOCATION_NAME_SIZE);
+            CFRelease(tz);
+            return;
+        }
+        CFRelease(tz);
+    }
+    memcpy(out, "UTC", 3);
+}
+HLE_FORCE("_ZN2nn4time21GetDeviceLocationNameEPNS0_12LocationNameE", "device time zone name → host time zone (IANA name)", Result, h_time_LocName, char *out) {
+    device_location_name(out); return RES_OK;
+}
 
 // DM_FIXED_TIME=seconds (for deterministic comparison): the user clock always returns this value (and main.c pins the host time zone to UTC)
 static int64_t fixed_time(void) {
@@ -18,12 +67,50 @@ static int64_t fixed_time(void) {
 }
 HLE_FORCE("_ZN2nn4time10InitializeEv", "connect to the time service; clocks come from the host system time instead", Result, h_time_Initialize, void) { return RES_OK; }
 HLE_FORCE("_ZN2nn4time13IsInitializedEv", "the time service is taken over, always initialized", int, h_time_IsInitialized, void) { return 1; }
-// Steady clock (seconds since boot + a clock source ID, a 16-byte UUID): the host's monotonic seconds with a fixed source ID. GetSpanBetween runs as is in sdk: it subtracts only when the source IDs match
-static void write_steady_point(uint8_t *out, int64_t seconds) {
-    memcpy(out, &seconds, 8); memcpy(out + 8, "dmhost-steady-01", 16);
+// Steady clock (continuous seconds since a fixed epoch + a 16-byte source ID UUID): anchored once per process from a paired (CLOCK_MONOTONIC, CLOCK_REALTIME) sample to
+// wall - steady_epoch_s, then advanced strictly with CLOCK_MONOTONIC. Within a process both StandardSteadyClock and clock_gettime(CLOCK_MONOTONIC) stay strictly monotonic
+// and non-negative even if NTP or the user steps the wall clock; across restarts, sleeps, reboots, NTP adjustments and Mac/iPhone cloud saves, wall - steady stays equal to
+// steady_epoch_s and steady spans follow real elapsed time. GetSpanBetween runs as is in sdk: it subtracts only when the source IDs match.
+static pthread_mutex_t g_steady_mu = PTHREAD_MUTEX_INITIALIZER;
+static _Atomic int g_steady_ready;
+static int64_t g_steady_base_ns;
+static int64_t steady_base_init(int64_t wall_ns, int64_t mono_ns) {
+    pthread_mutex_lock(&g_steady_mu);
+    if (!atomic_load_explicit(&g_steady_ready, memory_order_relaxed)) {
+        int64_t epoch_ns = steady_epoch_s * ns_per_second;
+        int64_t steady0 = wall_ns > epoch_ns ? wall_ns - epoch_ns : 0;
+        g_steady_base_ns = steady0 - mono_ns;
+        atomic_store_explicit(&g_steady_ready, 1, memory_order_release);
+    }
+    int64_t base = g_steady_base_ns;
+    pthread_mutex_unlock(&g_steady_mu);
+    return base;
 }
-HLE_FORCE("_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock → host monotonic clock (seconds), fixed source ID", Result, h_time_SteadyNow, uint8_t *out) {
-    write_steady_point(out, (int64_t)(clock_gettime_nsec_np(CLOCK_MONOTONIC) / ns_per_second));
+static int64_t host_steady_from_sample(int64_t wall_ns, int64_t mono_ns, int64_t fixed) {
+    if (fixed >= 0) return mono_ns;
+    int64_t base = atomic_load_explicit(&g_steady_ready, memory_order_acquire)
+        ? g_steady_base_ns : steady_base_init(wall_ns, mono_ns);
+    int64_t s = mono_ns + base;
+    return s >= 0 ? s : 0;
+}
+static int64_t host_steady_ns(void) {
+    int64_t fixed = fixed_time();
+    if (fixed >= 0) return (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    if (!atomic_load_explicit(&g_steady_ready, memory_order_acquire)) {
+        uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
+        uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+        int64_t mono = (int64_t)(before + (after - before) / 2);
+        return host_steady_from_sample((int64_t)wall, mono, -1);
+    }
+    int64_t s = (int64_t)clock_gettime_nsec_np(CLOCK_MONOTONIC) + g_steady_base_ns;
+    return s >= 0 ? s : 0;
+}
+static void write_steady_point(uint8_t *out, int64_t seconds) {
+    memcpy(out, &seconds, 8); memcpy(out + 8, STEADY_SOURCE_ID, 16);
+}
+HLE_FORCE("_ZN2nn4time19StandardSteadyClock19GetCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock → launch-anchored host monotonic clock (seconds), fixed source ID", Result, h_time_SteadyNow, uint8_t *out) {
+    write_steady_point(out, host_steady_ns() / ns_per_second);
     return RES_OK;
 }
 HLE_FORCE("_ZN2nn4time38GetStandardSteadyClockCurrentTimePointEPNS0_20SteadyClockTimePointE", "steady clock (the free function form, SDK 20) → host monotonic clock", Result, h_time_SteadyNowFn, uint8_t *out) { return h_time_SteadyNow(out); }
@@ -60,28 +147,32 @@ HLE_FORCE("_ZN2nn4time41GetStandardUserSystemClockCurrentTimespecEP8timespec", "
 HLE_FORCE("_ZN2nn4time43GetAdjustableUserSystemClockCurrentTimespecEP8timespec", "C library real-time clock from the adjustable user clock → host real time", int, h_time_AdjTimespec, int64_t *ts) { return h_time_timespec(ts); }
 // The C library's monotonic clock (SDK 22): musl's clock_gettime dispatches CLOCK_MONOTONIC to the steady clock through an ifunc over this symbol, whose SDK implementation asks the time service's
 // shared memory, which the host never maps. Unbound, the call fails and std::chrono::steady_clock::now() throws std::system_error: Well Dweller reached that at its first frame timer read (sdk+0x5f2e58
-// → std::terminate). The host's monotonic clock is the steady clock here, so clock_gettime and the steadiness agree
+// → std::terminate). Backed by host_steady_ns() (strictly monotonic within the process), so clock_gettime and StandardSteadyClock agree
 static int h_time_mono_timespec(int64_t *ts) {
-    struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); ts[0] = t.tv_sec; ts[1] = t.tv_nsec; return 0;
+    int64_t ns = host_steady_ns();
+    ts[0] = ns / ns_per_second; ts[1] = ns % ns_per_second; return 0;
 }
 HLE_FORCE("_ZN2nn4time37GetStandardSteadyClockCurrentTimespecEP8timespec", "C library monotonic clock from the steady clock → host monotonic time", int, h_time_MonoTimespec, int64_t *ts) { return h_time_mono_timespec(ts); }
 typedef struct { int64_t wall_ns, steady_ns; } TimeSample;
-static TimeSample sample_clocks(void) {
-    int64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    int64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
-    int64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC);
-    return (TimeSample){wall, before + (after - before) / 2};
+static TimeSample sample_clocks(int64_t fixed) {
+    uint64_t before = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    uint64_t wall = clock_gettime_nsec_np(CLOCK_REALTIME);
+    uint64_t after = clock_gettime_nsec_np(CLOCK_MONOTONIC);
+    int64_t mono = (int64_t)(before + (after - before) / 2);
+    return (TimeSample){(int64_t)wall, host_steady_from_sample((int64_t)wall, mono, fixed)};
 }
 // The context is an s64 offset and the steady time point where it was set. Subtract the
-// paired clocks before rounding to the SDK's whole seconds. Rounding each one first
-// made the offset depend on the phase of the first read after each process start.
+// paired clocks before rounding to the SDK's whole seconds. On initial unadjusted creation
+// (fixed < 0, !made), record steady time point 0 (the epoch origin) so all 0x20 bytes of
+// SystemClockContext stay identical across launches, reboots, NTP steps, and devices; an
+// in-process wall-clock shift (> 1 s against the steady clock) updates it to the current steady point.
 static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static uint8_t ctx[0x20];
     static int64_t anchor_offset;
     static int made;
     pthread_mutex_lock(&mu);
-    TimeSample sample = sample_clocks();
+    TimeSample sample = sample_clocks(fixed);
     int64_t delta_ns = sample.wall_ns - sample.steady_ns;
     int64_t steady = sample.steady_ns / ns_per_second;
     int64_t off = fixed >= 0 ? fixed - steady :
@@ -92,7 +183,7 @@ static TimeSample read_clock_context(uint8_t *out, int64_t fixed) {
         if (made) LOG("time: host clock moved %+lld s against the steady clock, new user clock context",
                       (long long)(off - anchor_offset));
         memcpy(ctx, &off, 8);
-        write_steady_point(ctx + 8, steady);
+        write_steady_point(ctx + 8, (fixed >= 0 || made) ? steady : 0);
         anchor_offset = off;
         made = 1;
     }
@@ -162,7 +253,7 @@ HLE_FORCE("_ZN2nn4time13ClockSnapshot29CreateWithStandardSystemClockEPS1_", "sna
     h_time_ToCalendarTime((CalendarTime *)(s + 0x50), (CalendarAdditionalInfo *)(s + 0x60), &now);
     memcpy(s + 0x20, s, 0x20); memcpy(s + 0x48, &now, 8); memcpy(s + 0x58, s + 0x50, 8); memcpy(s + 0x78, s + 0x60, 0x18);   // the network clock's context, time, calendar and its info
     write_steady_point(s + 0x90, sample.steady_ns / ns_per_second);
-    tzset(); strlcpy((char *)s + 0xa8, tzname[0] && *tzname[0] ? tzname[0] : "UTC", 0x24);
+    device_location_name((char *)s + 0xa8);
     s[0xcd] = 1;   // The SDK passes type 1 for standard snapshots, 2 for adjustable snapshots; 0 is uninitialized.
     return RES_OK;
 }
@@ -208,16 +299,16 @@ HLE_FORCE("_ZN2nn4time39ClaimPeriodicBenefitWithUserSystemClockEPNS0_27PeriodicB
     LOG("time: periodic benefit claim → %u", (unsigned)r);
     return r;
 }
-// The two service questions of the claim above (each through g_pStaticService in the SDK, which the host never sets). A saved claim context from a Switch (a location such as Asia/Tokyo where the
-// host's is its zone abbreviation, automatic correction on) or a Mac whose time zone changed reaches them. The host knows neither moment, so the time point comes back cleared: its source ID matches
+// The two service questions of the claim above (each through g_pStaticService in the SDK, which the host never sets). A saved claim context from a Switch in another zone, one saved
+// before the host answered IANA names (a zone abbreviation such as JST), one with automatic correction on, or one from a Mac whose time zone changed reaches them. The host knows neither moment, so the time point comes back cleared: its source ID matches
 // no snapshot's, and the claim then uses only the snapshots (it takes the time point only when its source ID is the current snapshot's steady clock's, SDK 6.5's detail:: +0x2e8 and +0x3b0)
 HLE_FORCE("_ZN2nn4time6detail56GetStandardUserSystemClockAutomaticCorrectionUpdatedTimeEPNS0_20SteadyClockTimePointE",
           "when automatic correction was last switched (time service); not known on the host: a time point of no clock", Result, h_time_AutoCorrUpdated, uint8_t *tp) {
     memset(tp, 0, 0x18); return RES_OK;
 }
 HLE_FORCE("_ZN2nn4time6detail35GetDeviceLocationNameAndUpdatedTimeEPNS0_12LocationNameEPNS0_20SteadyClockTimePointE",
-          "device location and when it was set (time service): the host's zone, as in its snapshots, and a time point of no clock", Result, h_time_LocUpdated, char *name, uint8_t *tp) {
-    memset(name, 0, 0x24); tzset(); strlcpy(name, tzname[0] && *tzname[0] ? tzname[0] : "UTC", 0x24);
+          "device location and when it was set (time service): the host's zone (IANA name), as in its snapshots, and a time point of no clock", Result, h_time_LocUpdated, char *name, uint8_t *tp) {
+    device_location_name(name);
     memset(tp, 0, 0x18); return RES_OK;
 }
 // The reverse: local calendar → absolute seconds (13 Sentinels). Around a daylight-saving switch one local time maps to 0 or 2 absolute seconds; the host's mktime gives one

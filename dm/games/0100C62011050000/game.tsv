@@ -1,0 +1,40 @@
+# Game profile of Game Boy – Nintendo Classics (Switch, update 3.1.0 = v1376256 over the base game). Plays on the Mac
+# Format: see dm/games/README.md
+# Nintendo's own Game Boy / Game Boy Color emulator app (a Lua UI over its own NVN renderer), SDK 20.5.3 with NintendoSDK_movie, NPLN / gRPC, Mnpp, Pia and LDN linked in;
+# offline it answers like every other offline game (no network, no network service account).
+# Shaders: 8 GLSLC outputs in bootapp/resources/shaders/*.nvnc (16 stages) and 3 in sysdata/shaders/*.glslc (5 unique stages), 21 stage shaders in all.
+# The update's ExeFS carries subsdk0 (NintendoSDK_movie) and subsdk1 (a byte-identical copy of sdk); all four modules are loaded in Horizon order.
+
+# ---- Identity ----
+title_id	0100C62011050000
+program_id	0100C62011050000
+
+# ---- App ----
+# Game name: only a label for profile listings and the Mac window title; the iOS app name is the game name in the base NSP, and the bundle ID comes from the base game title ID (build_ipa.sh / NSP script)
+name	Game Boy – Nintendo Classics
+ipa	GameBoyNintendoClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1376256	3.1.0	main=469610fce7f4b0a5d2ac2b086e5e56ae	subsdk0=bfdf0f2d9eb2974d20e107c47717a77c	subsdk1=651781821e2c2e0b2bdfe905e8676f56	sdk=651781821e2c2e0b2bdfe905e8676f56
+package	v1376256
+shader_versions	v1376256
+
+# ---- Files ----
+# load order as on Horizon: main, subsdk*, sdk (subsdk0 is NintendoSDK_movie, subsdk1 is the same NSO as sdk in this update)
+modules	main subsdk0 subsdk1 sdk
+romfs_marker	titles/C-7224_p/C-7224_p.gbc
+zip_store	.gbc:.png:.ttf:.metallib
+
+# ---- Memory ----
+# No system resource in the NPDM (IsVirtualAddressMemoryEnabled false): main sets a heap of at most the pool − 64 MB, the 4 GB layout with a 3328 MB heap region. Measured on the Mac:
+# resident 1.08–1.12 GB and 1.03–1.06 GB of GPU memory over the menu, settings and gameplay
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shader split ----
+shader_groups	/bootapp/=bootapp /titles/=titles /sysdata/=sysdata
+shader_note	Game Boy – Nintendo Classics shaders

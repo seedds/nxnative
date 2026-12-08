@@ -29,5 +29,6 @@ namespace Ryujinx.Graphics.Shader.Translation
 
         // nxnative: a hull shader reads the address of the stage's circular buffer (S2R of system registers 21 and 22) and writes its control points there (DirectCbeWrites)
         DirectCbe = 1 << 14,
+        SampleMask = 1 << 15,
     }
 }

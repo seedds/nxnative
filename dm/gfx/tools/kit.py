@@ -9,6 +9,7 @@ Every malformed index or member raises ValueError naming it.
 import hashlib
 import struct
 from typing import NamedTuple
+from decomp import lz4_block
 from romfs import os, open
 
 MAGIC = b'kit!'
@@ -50,7 +51,6 @@ def entries(path):
 
 def read(path, entry):
     """One member's decoded data: every LZ4 block decodes to its full length, the stored bytes are used up exactly, and the SHA1 matches"""
-    import lz4.block
     i, part, off, n, size, compressed, sha = entry
     label = f'{path}#{i}'
     with open(f'{path}.{part}', 'rb') as f: f.seek(off); d = f.read(n)
@@ -61,9 +61,7 @@ def read(path, entry):
             stored = struct.unpack_from('<I', d, pos)[0]; pos += 4
             want = min(CHUNK, size - len(out))
             if not 0 < stored <= len(d) - pos: raise ValueError(f'{label}: LZ4 block is outside the KIT member')
-            try: block = lz4.block.decompress(d[pos:pos + stored], uncompressed_size=want, dict=bytes(out[-CHUNK:]))
-            except lz4.block.LZ4BlockError as e: raise ValueError(f'{label}: LZ4 block at {pos - 4:#x}: {e}') from None
-            if len(block) != want: raise ValueError(f'{label}: LZ4 block makes {len(block)} of {want} bytes')
+            block = lz4_block(d[pos:pos + stored], want, dictionary=bytes(out[-CHUNK:]) if out else None, where=f'{label}: LZ4 block at {pos - 4:#x}')
             out += block; pos += stored
         if pos != len(d) or len(out) != size: raise ValueError(f'{label}: incomplete KIT LZ4 stream ({len(out)} of {size} bytes, {pos} of {len(d)} stored)')
         d = bytes(out)

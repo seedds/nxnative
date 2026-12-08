@@ -1,4 +1,5 @@
 using Ryujinx.Graphics.Shader.Decoders;
+using Ryujinx.Graphics.Shader.IntermediateRepresentation;
 using Ryujinx.Graphics.Shader.Translation;
 
 namespace Ryujinx.Graphics.Shader.Instructions
@@ -210,9 +211,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static void Ram(EmitterContext context)
         {
-            context.GetOp<InstRam>();
-
-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Ram is not implemented.");
+            context.Add(Instruction.Ram, null);
         }
 
         public static void Rtt(EmitterContext context)
@@ -224,9 +223,7 @@ namespace Ryujinx.Graphics.Shader.Instructions
 
         public static void Sam(EmitterContext context)
         {
-            context.GetOp<InstSam>();
-
-            context.TranslatorContext.GpuAccessor.Log("Shader instruction Sam is not implemented.");
+            context.Add(Instruction.Sam, null);
         }
 
         public static void Setcrsptr(EmitterContext context)

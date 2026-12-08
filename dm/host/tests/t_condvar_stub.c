@@ -3,9 +3,11 @@
 struct dm_flags g_flag;
 uint64_t g_t0_ns;
 void crash_thread_init(void) {}
+#ifndef DM_TEST_REAL_THREAD
 void guest_thread_init(void) {}
-void guest_thread_set_id(uint64_t id) { (void)id; }
+void guest_thread_set_handle(uint32_t handle) { (void)handle; }
 void guest_gate_stack(int own_stack) { (void)own_stack; }
+#endif
 // The notification scheduler test supplies a C entry for real thread SVCs.
 #ifndef DM_TEST_THREAD_ENTER
 void dm_thread_enter(uint64_t entry, uint64_t arg, uint64_t sp) { (void)entry; (void)arg; (void)sp; abort(); }
@@ -23,4 +25,6 @@ int dm_detclock_enabled(void) { return 0; }
 __thread uint64_t dm_clock_reads;   // guest clock reads per thread (hle_os.c in the host; thr_yield reads it)
 #endif
 __thread _Atomic int dm_host_work;   // referenced by hle_thread.c; in the host it is defined in hle_nvn.c
+#ifndef DM_TEST_REAL_THREAD
 pthread_key_t g_key18;   // read by hle_thread.c's SVC entry and pause signal; in the host it is defined in loader.c (never created here: those paths do not run)
+#endif

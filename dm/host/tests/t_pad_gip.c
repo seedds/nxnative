@@ -12,6 +12,7 @@ static int init_count(pad_gip *g, int vid, int pid, uint8_t first[GIP_PACKET_MAX
 }
 
 int main(void) {
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
     pad_gip g = {0}; uint8_t first[GIP_PACKET_MAX], last[GIP_PACKET_MAX], ack[GIP_PACKET_MAX]; size_t ack_len;
     CHECK(init_count(&g, 0x0e6f, 0x02a8, first, last) == 3);                       // PDP: power on, light on, authentication
     CHECK(first[0] == GIP_CMD_POWER && first[2] == 0 && g.seq == 3);               // sequence numbers count up
@@ -70,6 +71,18 @@ int main(void) {
     CHECK(pad_gip_decode(&g, reactr, 18, ack, &ack_len) == 0);   // declares 0x20 payload bytes, only 18 arrived
     reactr[3] = 13;
     CHECK(pad_gip_decode(&g, reactr, sizeof reactr, ack, &ack_len) == 0);   // payload length < 14 rejected
+
+    // DM_PAD_LETTERS: Xbox One face buttons map by printed letter; other buttons unchanged
+    setenv("DM_PAD_LETTERS", "1", 1); dm_pad_letters_reset();
+    pad_gip_reset(&g); memcpy(r, rest, sizeof r);
+    r[4] = 1 << 4; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == DM_BTN_A);
+    r[4] = 1 << 5; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == DM_BTN_B);
+    r[4] = 1 << 6; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == DM_BTN_X);
+    r[4] = 1 << 7; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == DM_BTN_Y);
+    r[4] = 1 << 2; r[5] = 1 << 0; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == (DM_BTN_PLUS | DM_BTN_UP));
+    unsetenv("DM_PAD_LETTERS"); dm_pad_letters_reset();
+    pad_gip_reset(&g); memcpy(r, rest, sizeof r);
+    r[4] = 1 << 4; CHECK(pad_gip_decode(&g, r, sizeof r, ack, &ack_len) == 1 && g.buttons == DM_BTN_B);
 
     printf("t_pad_gip: %d checks, %d failures\n", checks, fails);
     return fails != 0;

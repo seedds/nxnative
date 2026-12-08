@@ -171,13 +171,14 @@ void nvn_tex_layout(const nvn_texdesc *d, nvn_texlayout *o) {
     else if (dpl == 2) { uint32_t ah = blk(h * sy, t.bh); tileH = pick_tile(ah * 3 / 16); }
     else if (dpl == 3) tileD = pick_tile(z + z / 2);
     uint64_t ls = layer_bytes(d, dpl, layered, w, h, z, tileH, tileD, t);
-    // MINIMAL_LAYOUT (0x200): the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
+    // NVN2 flag 0x2000 explicitly selects one-GOB blocks. MINIMAL_LAYOUT (0x200) takes precedence if both are set:
+    // the driver keeps the automatic block height and depth only when the whole layer (every level, the layer alignment) is no larger than with 1-GOB blocks,
     // else it takes 1-GOB blocks (digitalhivehub's driver sweep, nxnative PR #11: no difference left outside SPARSE). A packaged layout and a sparse texture's tiles keep their own.
     // Tears of the Kingdom's Depths: two 320×320 RGB5A1 / RGB565 textures sit right before mesh data in one resource and take 204,800 bytes each; laid out with the automatic 16 GOBs
     // (245,760 bytes), WriteTexels overwrote the mesh behind them and the terrain came out as huge stretched walls (GitHub issue #183)
-    if ((d->flags & 0x200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
+    if ((d->flags & 0x2200) && !d->pkg_layout && !sparse_of(d) && (tileH || tileD)) {
         uint64_t one = layer_bytes(d, dpl, layered, w, h, z, 0, 0, t);
-        if (one != ls) { tileH = tileD = 0; ls = one; }
+        if (!(d->flags & 0x200) || one != ls) { tileH = tileD = 0; ls = one; }
     }
     o->tileH = tileH; o->tileD = tileD;
     o->layer_size = ls;
@@ -243,4 +244,20 @@ int nvn_tbuf_rows(uint64_t n, uint32_t bpb, uint32_t align, uint32_t *w, uint32_
     uint64_t r = (uint64_t)*w * bpb; r = (r + align - 1) / align * align;
     *row = (uint32_t)r;
     return *h == 1 || r == (uint64_t)NVN_TBUF_ROW * bpb;   // several rows must lie back to back, as the wrapped address assumes
+}
+
+// NVN storage class (NVNstorageClass): the GPU page-table storage kind with bit 8 (0x100) set.
+// 0x100 is NVN_STORAGE_CLASS_BUFFER (pitch-linear: BUFFER target, LINEAR and LINEAR_RENDER_TARGET).
+// On Maxwell (NVN1, nvn2 == 0), pitch-linear (0x100) and non-compressible block-linear (0x1FE = 0x100 | NV_MMU_PTE_KIND_GENERIC_16BX2) are separate storage classes.
+// On Ampere (NVN2 / Switch 2, nvn2 != 0), Turing/Ampere unified pitch and non-compressible block-linear into generic memory (NVN_STORAGE_CLASS_BUFFER = 0x100):
+// ELDEN RING Tarnished Edition routes storage class 0x100 to its 2176 MB main pool and everything else (other than the probe class) to dedicated COMPRESSIBLE pools (main+0x2eec11c);
+// separating non-compressible block-linear from 0x100 on NVN2 left the 2176 MB pool unused and overflowed the 512 MB fallback pool on world load.
+// Compressible textures (NVN_TEXTURE_FLAGS_COMPRESSIBLE) take distinct classes by depth/stencil format or color bytes-per-block and sample count.
+int nvn_tex_storage_class(const nvn_texdesc *d, int nvn2) {
+    if (d->target == 0xA || (d->flags & 0x50)) return 0x100;   // NVN_STORAGE_CLASS_BUFFER (BUFFER target, LINEAR, LINEAR_RENDER_TARGET)
+    if (!(d->flags & 0x8)) return nvn2 ? 0x100 : 0x1FE;        // Ampere NVN2 unifies non-compressible with 0x100; Maxwell NVN1 uses GENERIC_16BX2 (0x1FE)
+    int ms = d->samples >= 8 ? 3 : d->samples >= 4 ? 2 : d->samples >= 2 ? 1 : 0;
+    if (d->format >= 0x31 && d->format <= 0x36) return 0x120 + (d->format - 0x31) * 4 + ms;
+    int bpb = fmt_of(d->format).bpb;
+    return 0x140 + (bpb & 0x1F) * 4 + ms;
 }

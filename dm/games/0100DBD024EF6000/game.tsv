@@ -1,0 +1,24 @@
+# BLUE REFLECTION Quartet, dispatcher. Cartridge 1.0.0, Nintendo SDK 20.5.14.
+
+title_id	0100DBD024EF6000
+program_id	0100DBD024EF6000
+programs	1=0100DBD024EF6001 2=0100DBD024EF6002 3=0100DBD024EF6003 4=0100DBD024EF6004 5=0100DBD024EF6005
+name	BLUE REFLECTION Quartet
+ipa	BlueReflectionQuartet.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=5dccf58a1635fd2b40ca5974d7a8bc0d	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v0
+shader_versions	v0
+modules	main sdk
+romfs_marker	Saves/B0/Text_JP/strCombineAll.xml
+zip_store	.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# nnMain starts program 1 before graphics initialization.
+shaderless	on

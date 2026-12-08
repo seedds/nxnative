@@ -35,8 +35,6 @@ sys_resource	0x0
 # The game asks for present interval 2; display presents every frame the game makes
 fps_target	60
 present_interval	display
-# The game waits on its fence every frame (two SyncWaits): with Metal encoding on the submit thread its 60 fps frame took 18.1 ms (55 fps), on its own thread 16.7
-enc_thread	on
 
 # ---- Shader split ----
 shader_groups	/RU/=ru /EN_US/=enus /IT/=it /DE/=de /ES/=es /FR/=fr /JA/=ja /UI/=ui /DECALLIBRARY/=decallibrary /VEHICLES/=vehicles /PREMADEWRAPS/=premadewraps /SEACREST/=seacrest /GAMELOGIC/=gamelogic /SOUND/=sound /CHARACTERS/=characters /AI/=ai /ENVIRONMENT/=environment /ENVIRONMENTSETTINGS/=environmentsetti /GPGPU/=gpgpu /POSTFX/=postfx

@@ -5,6 +5,7 @@ import ast
 import os
 from pathlib import Path
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -42,6 +43,16 @@ def fixture(out):
 
 
 class TessText(unittest.TestCase):
+    def test_domain_control_layouts(self):
+        expected = {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'}
+        for version, size, base in ((1, 0x880, 0x738), (0xc9, 0xe0, 0x58)):
+            with self.subTest(version=version):
+                control = bytearray(size)
+                struct.pack_into('<2I', control, 0, 0x98761234, version)
+                struct.pack_into('<4I', control, base, 0x0007, 0x0202, 0, 0x0901)
+                self.assertEqual(dmsh_tess.control_mode(control), expected)
+                self.assertIsNone(dmsh_tess.control_mode(control[:base + 0xf]))
+
     def test_host_kernel_starts_with_the_shared_layout(self):
         self.assertTrue(host_kernel().startswith(HEAD + dmsh_tess.TESS_MSL),
                         'nvn_tess.inc k_tess_msl must start with dmsh_tess.TESS_MSL: the expansion kernel and the domain prologue would disagree on the layout')
@@ -50,6 +61,31 @@ class TessText(unittest.TestCase):
         k = host_kernel()
         for name in ('kernel void dm_tess_expand', 'dm_tcount', 'dm_tvert', 'dm_tcull'):
             self.assertIn(name, k)
+
+    def test_domain_without_patch_attributes_uses_generated_coordinates(self):
+        src = HEAD + '''
+struct main0_out
+{
+    float4 gl_Position [[position]];
+};
+
+[[ patch(triangle, 0) ]] vertex main0_out main0(float3 gl_TessCoord [[position_in_patch]])
+{
+    main0_out out;
+    out.gl_Position = float4(gl_TessCoord, 1.0);
+    return out;
+}
+'''
+        mode = {'mode': 'quads', 'spacing': 'equal', 'winding': 'ccw'}
+        with tempfile.TemporaryDirectory() as scratch:
+            spv = Path(scratch, 'domain.spv')
+            spv.write_bytes(struct.pack('<5I', 0x07230203, 0x10000, 0, 1, 0))
+            rewritten, facts = dmsh_tess.domain(src, spv, mode)
+        self.assertEqual(facts['mode'], 'quads')
+        self.assertIn('float3 gl_TessCoord = dm_tvert(', rewritten)
+        self.assertIn('out.gl_Position = float4(gl_TessCoord, 1.0);', rewritten)
+        self.assertNotIn('[[position_in_patch]]', rewritten)
+        self.assertNotIn('patchIn', rewritten)
 
 
 @unittest.skipUnless(os.environ.get('DM_TEST_TESS'), 'set DM_TEST_TESS to the t_tess executable (make check_t_tess)')

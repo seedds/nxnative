@@ -56,7 +56,7 @@ class AlphaVariant(unittest.TestCase):
         # main0_u: the state an argument only with the test, which reads colour 0's alpha before the outputs are typed
         self.assertIn(f'fragment main0_out_u main0_u(float4 gl_FragCoord [[position]], constant dm_alpha_state& dm_alpha [[buffer({dmsh_abi.ALPHA_BUFFER}), function_constant(dm_at)]]', v)
         self.assertIn(UTEST + '\n    main0_out_u r = {};', v)
-        self.assertEqual(dmsh_entry.typed_ops(BASE), {'alpha': True, 'logic': True, 'dual': True})
+        self.assertEqual(dmsh_entry.typed_ops(BASE), {'alpha': True, 'logic': True, 'dual': True, 'depth': False})
 
     def test_the_body_stays_as_written(self):
         v, _ = variant(BASE)

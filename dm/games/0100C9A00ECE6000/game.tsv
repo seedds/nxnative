@@ -1,0 +1,36 @@
+# Nintendo 64 – Nintendo Classics (Switch, update 4.2.0 = v1769472).
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	0100C9A00ECE6000
+program_id	0100C9A00ECE6000
+
+# ---- App ----
+name	Nintendo 64 – Nintendo Classics
+ipa	Nintendo64NintendoClassics.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v1769472	4.2.0	main=44efa84ee9c32b466ea27215d3d91dfd	sdk=df7a3960c74c3a4803f826c587153252
+package	v1769472
+shader_versions	v1769472
+
+# ---- Files ----
+# The host supplies the Vulkan imports from subsdk0.
+modules	main sdk
+romfs_marker	titles/N-3309_e/N-3309_e.bnz
+zip_store	.bnz:.cache:.dtz:.png:.ttf:.metallib
+# l-classics-app.nrr registers a hash with no matching module in the supplied build.
+nro_optional	26e24bec85a1bfde02bd95e2e613a998e49d0dc497f28dfdba51912bb6d2cdcc
+
+# ---- Memory ----
+# Boot requests 2.65 GiB of heap. The program's 511 MiB BSS is outside that heap.
+mem_reserve	0xe0000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- JIT ----
+# The library opens the JIT environment only after a title is selected.
+jit_boot_route	4:A~0.4,8:A~0.4

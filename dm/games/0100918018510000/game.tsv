@@ -1,0 +1,38 @@
+# NEEDY STREAMER OVERLOAD, Switch update 1.4.0. Unity 2022.3.22f1 IL2CPP, SDK 17.5.8, NVN and FMOD.
+
+# ---- Identity ----
+title_id	0100918018510000
+program_id	0100918018510000
+
+# ---- App ----
+name	NEEDY STREAMER OVERLOAD
+ipa	NeedyStreamerOverload.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v393216	1.4.0	main=d0e06a2d61eb1b58654f40ec342e40d8	subsdk0=29b829cc3bb8021bbd447c98f71a66f2	sdk=71b1a025aa30641a53aa4fc53ca742a6
+package	v393216
+shader_versions	v393216
+
+# ---- Files ----
+modules	main subsdk0 sdk
+romfs_marker	Data/resources.resource
+zip_store	.assets:.bundle:.dat:.resource:.ress:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MiB of system resource. Keep the Switch application pool.
+# Cap StandardAllocator's reservation to leave room for Unity's regions in the iPhone alias layout.
+sys_resource	0x1000000
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+stdalloc_cap	0x40000000
+
+# ---- Graphics ----
+# The guest selects near-zero NVN depth. The offline pipeline bases use the same mode.
+depth_mode	zero
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	NEEDY STREAMER OVERLOAD shaders

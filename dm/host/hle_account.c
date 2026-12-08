@@ -1,5 +1,6 @@
 // nn::account: durable local profiles, process-local open sessions, and the native user selector.
-// Online accounts remain unavailable. DM_NICK names user 1 (default Player).
+// Online accounts remain unavailable. DM_USER selects the preselected user (1..8, default 1);
+// DM_NICK overrides user 1's nickname (otherwise stored nickname or Player / Player N).
 #include "hle.h"
 #include "front.h"
 #include "account_users.h"
@@ -18,7 +19,7 @@ typedef struct account_session { struct account_session *next; uint64_t token; i
 static pthread_mutex_t g_account_lock = PTHREAD_MUTEX_INITIALIZER;
 static account_session *g_account_sessions;
 static uint64_t g_account_token = UINT64_C(0x5553455200000000);
-static int g_last_user;
+static int g_last_user = -1;
 static unsigned g_pushed_users;   // bitmask snapshotted by PushOpenUsers for the next program (oe::ExecuteProgram)
 static int g_open_popped;         // incoming DM_OPEN_USERS handoff is consumed at most once per process
 static unsigned opened_users(void) {   // g_account_lock held
@@ -51,11 +52,7 @@ static int list_users(Uid *out, int max, unsigned mask) {
     for (int i = 0; out && i < DM_USERS && n < max; i++) if (mask & (1u << i)) out[n++] = user_uid(i);
     return n;
 }
-static void user_nickname(char *nick, int i) {
-    memset(nick, 0, 33);
-    if (i) snprintf(nick, 33, "Player %d", i + 1);
-    else { const char *e = getenv("DM_NICK"); strncpy(nick, e ? e : "Player", 32); }
-}
+static void user_nickname(char *nick, int i) { dm_account_nickname(i, nick, 33); }
 static Result open_user(UserHandle *h, const Uid *uid) {
     int i = dm_account_user(uid); if (i < 0) return RES_FAIL;
     account_session *s = calloc(1, sizeof *s); if (!s) return RES_FAIL;
@@ -141,11 +138,22 @@ HLE_FORCE("_ZN2nn7account13PushOpenUsersEv", "snapshot current open users for th
     g_pushed_users = opened_users();
     pthread_mutex_unlock(&g_account_lock);
 }
-HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) { return open_user(h, &k_uid) == RES_OK; }
+HLE_FORCE("_ZN2nn7account22TryOpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user (returns bool)", unsigned, h_acc_TryOpenPre, UserHandle *h) {
+    Uid uid = user_uid(dm_account_preselected_user());
+    return open_user(h, &uid) == RES_OK;
+}
 // SDK 6 uses the Result; newer SDKs ignore it. Preserve that shared ABI.
-HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user", Result, h_acc_OpenPre, UserHandle *h) { return open_user(h, &k_uid); }
+HLE_FORCE("_ZN2nn7account19OpenPreselectedUserEPNS0_10UserHandleE", "open a session for the launch user", Result, h_acc_OpenPre, UserHandle *h) {
+    Uid uid = user_uid(dm_account_preselected_user());
+    return open_user(h, &uid);
+}
 HLE_FORCE("_ZN2nn7account17GetLastOpenedUserEPNS0_3UidE", "the most recently opened user (the launch user initially)", Result, h_acc_LastOpened, Uid *out) {
-    pthread_mutex_lock(&g_account_lock); *out = user_uid(g_last_user); pthread_mutex_unlock(&g_account_lock); return RES_OK;
+    pthread_mutex_lock(&g_account_lock);
+    int u = g_last_user;
+    pthread_mutex_unlock(&g_account_lock);
+    if (u < 0) u = dm_account_preselected_user();
+    *out = user_uid(u);
+    return RES_OK;
 }
 HLE_FORCE("_ZN2nn7account8OpenUserEPNS0_10UserHandleERKNS0_3UidE", "open a session for a registered local user", Result, h_acc_OpenUser, UserHandle *h, const Uid *uid) { return open_user(h, uid); }
 HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Uid from any handle, as the SDK accessor does", Result, h_acc_GetUserId, Uid *out, const UserHandle *h) {
@@ -153,7 +161,7 @@ HLE_FORCE("_ZN2nn7account9GetUserIdEPNS0_3UidERKNS0_10UserHandleE", "gets the Ui
     // word. The game's own handles (third word 2 or 8) must continue to work.
     out->v[0] = h->v[0]; out->v[1] = h->v[1]; return RES_OK;
 }
-HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "DM_NICK for user 1, Player N for other registered users", Result, h_acc_GetNick, char *nick, const Uid *uid) {
+HLE_FORCE("_ZN2nn7account11GetNicknameEPNS0_8NicknameERKNS0_3UidE", "stored nickname or Player / Player N (DM_NICK overrides user 1)", Result, h_acc_GetNick, char *nick, const Uid *uid) {
     int i = dm_account_user(uid); if (i < 0) return RES_FAIL;
     user_nickname(nick, i); return RES_OK;
 }

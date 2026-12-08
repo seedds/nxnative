@@ -225,43 +225,49 @@ def fs_uint(src):
     signed vector of the same bits (as_type, nothing converted), by the bool function constants DMSH_UINT_FC + n (dm_ui<n>) and DMSH_SINT_FC + n (dm_si<n>), a float where neither is set
     (dm_uf<n>); its output struct holds the three members on [[color(n)]], each present by its constant. It also holds the fixed-function work Metal lacks, each by a constant and with its
     arguments present only then: NVN's alpha test (DMSH_TYPED_ALPHA_FC, dm_at: dmsh_alpha.test, on colour 0's alpha before the outputs are typed) and logic operation
-    (DMSH_TYPED_LOGIC_FC, dm_lo: dmsh_logic.parts, on the typed outputs, reading the attachments DMSH_LOGIC_FC + n names), and dual-source blending (DMSH_TYPED_DUAL_FC, dm_du: when colour
+    (DMSH_TYPED_LOGIC_FC, dm_lo: dmsh_logic.parts, on the typed outputs, reading the attachments DMSH_LOGIC_FC + n names), dual-source blending (DMSH_TYPED_DUAL_FC, dm_du: when colour
     outputs 0 and 1 share a width and every colour >= 1 is typed, output 1 is returned as [[color(0), index(1)]] and outputs 1..7 are absent, replacing the per-game dual_want.tsv list and
-    main0_d entry point), so one function serves every variant a pipeline asks for, and the
+    main0_d entry point), and depth-output gating (DMSH_TYPED_DEPTH_FC, dm_wd: true keeps [[depth(...)]], false omits it so classic MTLDevice pipelines can draw a depth-writing fragment
+    shader into a pass with no depth attachment), so one function serves every variant a pipeline asks for, and the
     side library holds one more body than before, not three (dmsh_side.unit gives main0 an alpha test entry point, which needs no specialization, and no logic one). The host specializes it
-    with the pipeline's targets and state (nvn_mtl.m typed_fn) when a target's class is not the one main0 declares, the pipeline has a logic operation, or target 0 blends with a SRC1 factor.
+    with the pipeline's targets and state (nvn_mtl.m typed_fn) when a target's class is not the one main0 declares, the pipeline has a logic operation, target 0 blends with a SRC1 factor, or
+    an MTLDevice pipeline draws a depth-writing shader without a depth attachment.
     A shader got an integer entry
     point only when its code looked like an integer writer, which took five rules and still missed (Trails in the Sky 2nd Chapter: a uniform word, zeros, a register reused by two branches,
     a texel read as it is; Kirby's 76 shaders of #2760): every pixel shader gets it, and the build cuts it into the side library <key>_bx that the host loads on first need
     (dmsh_build.py ps_libraries), so the base library every shader loads stays as it was. A colour member of another type (half) or shape (an index, a function constant) stays as it is.
-    → main0_u (with the helpers it uses), to append to the source with its body shared, or None when main0 is not of a shape dmsh_side.entry knows or has no colour output"""
+    → main0_u (with the helpers it uses), to append to the source with its body shared, or None when main0 is not of a shape dmsh_side.entry knows or has neither colour nor depth output"""
     st = re.search(r'struct main0_out\s*\{(.*?)\};', src, re.S)
     try: e = dmsh_side.entry(src, 'main0')
     except ValueError: e = None
     if not e or not st or e['ret'] != 'main0_out': return None
     mem = re.findall(r'^\s*(\w+)\s+(\w+)\s*(\[\[[^\]]*\]\])?;', st.group(1), re.M)
-    col = {}   # member → (scalar type, width suffix, colour)
+    col, depth = {}, {}   # colour member → (scalar type, width suffix, colour); depth member → attribute
     for ty, nm, at in mem:
         c, t = re.fullmatch(r'\[\[color\(([0-7])\)\]\]', at or ''), re.fullmatch(r'(float|uint|int)([234]?)', ty)
         if c and t: col[nm] = (t.group(1), t.group(2), int(c.group(1)))
-    if not col: return None
+        elif re.fullmatch(r'\[\[depth\((?:any|greater|less)\)\]\]', at or ''): depth[nm] = at
+    if not col and not depth: return None
     by_n = {n: (nm, k0, w) for nm, (k0, w, n) in col.items()}
     # Dual-source blending: Maxwell feeds output 1 as target 0's second blend source; Metal reads [[color(0), index(1)]] of the same type as colour 0 with no colour >= 1 present
     dual = (0 in by_n and 1 in by_n and by_n[0][2] == by_n[1][2]
             and all(nm in col for _, nm, at in mem if re.fullmatch(r'\[\[color\([1-7]\)\]\]', at or '')))
     ns = sorted(by_n)
-    consts = (f'constant bool dm_du [[function_constant({dmsh_abi.TYPED_DUAL_FC})]];\n' if dual else '') + ''.join(
+    consts = ((f'constant bool dm_du [[function_constant({dmsh_abi.TYPED_DUAL_FC})]];\n' if dual else '')
+              + (f'constant bool dm_wd [[function_constant({dmsh_abi.TYPED_DEPTH_FC})]];\n' if depth else '') + ''.join(
         f'constant bool dm_ui{n} [[function_constant({dmsh_abi.UINT_FC + n})]];\n'
         f'constant bool dm_si{n} [[function_constant({dmsh_abi.SINT_FC + n})]];\n'
-        f'constant bool dm_uf{n} = !dm_ui{n} && !dm_si{n}{" && !dm_du" if dual and n >= 1 else ""};\n' for n in ns)
+        f'constant bool dm_uf{n} = !dm_ui{n} && !dm_si{n}{" && !dm_du" if dual and n >= 1 else ""};\n' for n in ns))
     kinds = (('float', '', 'dm_uf'), ('uint', '_ui', 'dm_ui'), ('int', '_si', 'dm_si'))
     def member(ty, nm, at):
+        if nm in depth: return f'    {ty} {nm} {at[:-2]}, function_constant(dm_wd)]];\n'
         if nm not in col: return f'    {ty} {nm} {at};\n' if at else f'    {ty} {nm};\n'
         _, w, n = col[nm]
         out_m = ''.join(f'    {k}{w} {nm}{sfx} [[color({n}), function_constant({fc}{n})]];\n' for k, sfx, fc in kinds)
         if dual and n == 1: out_m += f'    float{w} {nm}_du [[color(0), index(1), function_constant(dm_du)]];\n'
         return out_m
     def store(nm):
+        if nm in depth: return f'    if (dm_wd) r.{nm} = out.{nm};\n'
         if nm not in col: return f'    r.{nm} = out.{nm};\n'
         k0, w, n = col[nm]
         put = lambda k, sfx: f'r.{nm}{sfx} = ' + (f'out.{nm};' if k == k0 else f'as_type<{k}{w}>(out.{nm});')
@@ -285,7 +291,8 @@ def fs_uint(src):
             + pre + '    main0_out_u r = {};\n' + ''.join(store(nm) for _, nm, _ in mem) + post + '    return r;\n}\n')
 
 
-def typed_ops(msl):   # what the typed-output entry point of msl holds besides its outputs (nvn_mtl.m: the reflection's entry_u_alpha, entry_u_logic, entry_u_dual)
+def typed_ops(msl):   # what the typed-output entry point of msl holds besides its outputs (nvn_mtl.m: the reflection's entry_u_alpha, entry_u_logic, entry_u_dual, entry_u_depth)
     return {'alpha': f'dm_at [[function_constant({dmsh_abi.TYPED_ALPHA_FC})]]' in msl,
             'logic': f'dm_lo [[function_constant({dmsh_abi.TYPED_LOGIC_FC})]]' in msl,
-            'dual': f'dm_du [[function_constant({dmsh_abi.TYPED_DUAL_FC})]]' in msl}
+            'dual': f'dm_du [[function_constant({dmsh_abi.TYPED_DUAL_FC})]]' in msl,
+            'depth': f'dm_wd [[function_constant({dmsh_abi.TYPED_DEPTH_FC})]]' in msl}

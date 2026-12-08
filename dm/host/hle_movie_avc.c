@@ -2,8 +2,9 @@
 // Super Mario Odyssey's 44 movies are MP4 / H.264 (the hint videos in its tutorial boxes, the kingdom travel videos): 41 High or Main profile with B-frames, 3 Baseline.
 // The SDK's demuxer hands over one access unit per packet with Annex B start codes; SPS / PPS come in Configure's csd-0 / csd-1 (as with Android's MediaCodec) and may also appear in the stream.
 // VideoToolbox wants a format description built from SPS / PPS and NAL units with 4-byte length prefixes. Decoding is synchronous and yields pictures in decode order; MediaCodec yields them
-// in presentation order. For progressive POC type 0 and sliding-window references, Annex C's DPB occupancy and the SPS reorder bound
-// determine which pictures can leave, sorted by coded sequence then POC. Other streams retain timestamp sorting and bounded lookahead;
+// in presentation order. For frame-coded POC type 0 streams, Annex C's DPB occupancy (including sliding-window and adaptive/long-term
+// reference marking, H.264 8.2.5) and the SPS reorder bound determine which pictures can leave, sorted by coded sequence then POC.
+// A frame_num gap keeps POC presentation order under the SPS reorder bound. Other streams retain timestamp sorting and bounded lookahead;
 // complete sequences and end of stream drain the queue. PTS is carried through unchanged, never used to infer a frame interval.
 // SPS pic_order_cnt_type 2 has decode order equal to output order: even High profile needs no reorder queue in that case
 #include "hle.h"
@@ -18,13 +19,16 @@ typedef struct {
 } avc_sps;
 typedef struct { int valid, id, sps_id, bottom, refs[2], weighted, bipred, redundant; } avc_pps;
 typedef struct { uint64_t sequence, ref; int64_t poc; int ordered; } avc_frame;
+typedef struct { int used, frame_num, lt_idx; uint64_t ref_id; } avc_ref;   // used: 0 empty, 1 short-term, 2 long-term (H.264 8.2.5)
 struct mavc {
     uint8_t sps[512], pps[512]; int nsps, npps, dirty;
     CMVideoFormatDescriptionRef fd; VTDecompressionSessionRef vs;
+    CVPixelBufferRef locked;
     struct { CVPixelBufferRef pb; int64_t pts; avc_frame order; int ready; } q[QMAX]; int nq, depth;
     uint64_t sequence; int saw_picture;
     avc_sps sp; avc_pps pp;
-    int ordered, prev_frame, prev_lsb; int64_t prev_msb; uint64_t refs;
+    int ordered, dpb_tracked, prev_frame, prev_lsb, max_lt_idx, order_logged; int64_t prev_msb; uint64_t next_ref;
+    avc_ref dpb[16];
     uint8_t *au; size_t aucap;   // length-prefixed copy of the access unit being decoded
     int red, rgba;               // rgba: pictures as 4-byte RGBA (native texture mode, Monster Hunter Rise) instead of NV12
     movie_vt_history history;
@@ -35,12 +39,20 @@ int mavc_bt709(const mavc *a, int h) {
     if (m && CFGetTypeID(m) == CFStringGetTypeID()) return CFEqual(m, kCMFormatDescriptionYCbCrMatrix_ITU_R_709_2);
     return h >= 720;
 }
-mavc *mavc_new(movie_vt_control *control) { mavc *a = calloc(1, sizeof *a); if (!a) die("movie: AVC decoder allocation failed"); a->history.control = control; return a; }
+mavc *mavc_new(movie_vt_control *control) { mavc *a = calloc(1, sizeof *a); if (!a) die("movie: AVC decoder allocation failed"); a->max_lt_idx = -1; a->history.control = control; return a; }
 static void close_session(mavc *a) {
     if (a->vs) { VTDecompressionSessionWaitForAsynchronousFrames(a->vs); VTDecompressionSessionInvalidate(a->vs); CFRelease(a->vs); a->vs = NULL; }
     if (a->fd) { CFRelease(a->fd); a->fd = NULL; }
 }
-void mavc_drop(mavc *a) { for (int i = 0; i < a->nq; i++) CVPixelBufferRelease(a->q[i].pb); a->nq = 0; a->sequence = 0; a->saw_picture = 0; a->ordered = 0; a->refs = 0; movie_vt_clear(&a->history); }
+static void avc_unlock_picture(mavc *a) {
+    if (a->locked) { CVPixelBufferUnlockBaseAddress(a->locked, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(a->locked); a->locked = NULL; }
+}
+void mavc_drop(mavc *a) {
+    avc_unlock_picture(a);
+    for (int i = 0; i < a->nq; i++) CVPixelBufferRelease(a->q[i].pb);
+    a->nq = 0; a->sequence = 0; a->saw_picture = 0; a->ordered = 0; a->dpb_tracked = 0; a->next_ref = 0; a->max_lt_idx = -1;
+    memset(a->dpb, 0, sizeof a->dpb); movie_vt_clear(&a->history);
+}
 void mavc_free(mavc *a) { if (!a) return; close_session(a); mavc_drop(a); free(a->au); free(a); }
 int mavc_queued(const mavc *a) { return a->nq; }
 int mavc_ready(const mavc *a) { return a->nq && (a->q[0].ready || a->q[0].order.sequence != a->sequence || (!a->ordered && a->nq > a->depth)); }
@@ -181,7 +193,7 @@ static void keep_ps(mavc *a, const uint8_t *nal, size_t n) {   // a parameter se
     if (n > sizeof a->sps) { if (!a->red++) LOG("[RED] movie: AVC parameter set of %zu bytes, too long", n); return; }
     if ((size_t)*dn == n && !memcmp(dst, nal, n)) return;
     memcpy(dst, nal, n); *dn = (int)n; a->dirty = 1;
-    a->ordered = 0; // a changed parameter set cannot inherit the previous DPB interpretation
+    a->ordered = 0; a->dpb_tracked = 0; // a changed parameter set cannot inherit the previous DPB interpretation
     if (t == 7) { a->sp = avc_read_sps(nal, n); a->depth = a->sp.depth; }
     else a->pp = avc_read_pps(nal, n);
 }
@@ -216,17 +228,23 @@ void mavc_avcc(mavc *a, const uint8_t *p, size_t n) {
     }
 }
 
-typedef struct { int valid, frame, lsb, bottom, reference, idr, discard; } avc_slice;
+#define AVC_MMCO_MAX 32
+typedef struct { uint8_t op; unsigned a, b; } avc_mmco;
+typedef struct {
+    int valid, frame, lsb, bottom, reference, idr, discard, long_term, adaptive, mmco5, nmmco;
+    avc_mmco mmco[AVC_MMCO_MAX];
+} avc_slice;
 static avc_slice avc_read_slice(const mavc *a, const uint8_t *nal, size_t n) {
     avc_slice s = {0}; const avc_sps *sp = &a->sp; const avc_pps *pp = &a->pp;
     int type = nal[0] & 31;
-    if (!sp->valid || !pp->valid || pp->sps_id != sp->id || !sp->frame_only || sp->poc != 0 || (type != 1 && type != 5)) return s;
+    if (!sp->valid || !pp->valid || pp->sps_id != sp->id || sp->poc != 0 || (type != 1 && type != 5)) return s;
     avc_bits b = avc_rbsp(nal, n);
     avc_ue(&b); unsigned slice = avc_ue(&b), pid = avc_ue(&b);
     if (slice > 9 || pid != (unsigned)pp->id) return s;
     slice %= 5;
     s.reference = (nal[0] & 96) != 0; s.idr = type == 5;
     s.frame = (int)avc_u(&b, (unsigned)sp->frame_bits);
+    if (!sp->frame_only && avc_u(&b, 1)) return s; // field_pic_flag: interlaced field pictures are not tracked
     if (s.idr) avc_ue(&b);
     s.lsb = (int)avc_u(&b, (unsigned)sp->poc_bits);
     if (pp->bottom) s.bottom = avc_se(&b);
@@ -253,56 +271,175 @@ static avc_slice avc_read_slice(const mavc *a, const uint8_t *nal, size_t n) {
         }
     }
     if (s.reference) {
-        if (s.idr) { s.discard = (int)avc_u(&b, 1); if (avc_u(&b, 1)) return s; } // long-term IDR reference
-        else if (avc_u(&b, 1)) return s; // adaptive marking, including MMCO 5: no sliding-window guarantee
+        if (s.idr) {
+            s.discard = (int)avc_u(&b, 1);
+            s.long_term = (int)avc_u(&b, 1);
+        } else if ((s.adaptive = (int)avc_u(&b, 1))) {
+            for (;;) {
+                unsigned op = avc_ue(&b);
+                if (b.bad || op > 6) return s;
+                if (!op) break;
+                avc_mmco m = {.op = (uint8_t)op};
+                if (op == 1 || op == 3) m.a = avc_ue(&b); // difference_of_pic_nums_minus1
+                if (op == 2) m.a = avc_ue(&b);            // long_term_pic_num
+                if (op == 3 || op == 6) m.b = avc_ue(&b); // long_term_frame_idx
+                if (op == 4) m.a = avc_ue(&b);            // max_long_term_frame_idx_plus1
+                if (op == 5) s.mmco5 = 1;
+                if (b.bad || s.nmmco == AVC_MMCO_MAX) return s;
+                s.mmco[s.nmmco++] = m;
+            }
+        }
     }
     s.valid = !b.bad && (!s.idr || (s.reference && !s.frame)); return s;
 }
 
-// The optimized DPB is deliberately limited to progressive POC type 0 with sliding-window reference marking.
-// A changed/unsupported header, a frame_num gap, or a decode error returns to the existing lookahead/EOS path until an IDR.
+// Frame-coded POC type 0 streams track POC order (H.264 8.2.1.1) and DPB reference marking (H.264 8.2.5: sliding-window,
+// adaptive MMCO 1–6 and long-term references). A frame_num gap disables exact DPB occupancy (falling back to the SPS reorder
+// bound) while keeping POC presentation order. An unsupported/changed header or a decode error falls back to PTS lookahead until an IDR.
 static void avc_order_stop(mavc *a) {
-    a->ordered = 0;
+    a->ordered = 0; a->dpb_tracked = 0;
     for (int i = 1; i < a->nq; i++) {
         __typeof__(a->q[0]) p = a->q[i]; int k = i;
         while (k && a->q[k - 1].order.sequence == p.order.sequence && a->q[k - 1].pts > p.pts) { a->q[k] = a->q[k - 1]; k--; }
         a->q[k] = p;
     }
 }
+static int avc_active_count(const mavc *a) {
+    int n = 0;
+    for (int i = 0; i < 16; i++) if (a->dpb[i].used) n++;
+    return n;
+}
+static int avc_active_ref(const mavc *a, uint64_t ref) {
+    if (!ref) return 0;
+    for (int i = 0; i < 16; i++) if (a->dpb[i].used && a->dpb[i].ref_id == ref) return 1;
+    return 0;
+}
+static int avc_dpb_put(mavc *a, int used, int frame_num, int lt_idx, uint64_t ref_id) {
+    for (int i = 0; i < 16; i++) if (!a->dpb[i].used) {
+        a->dpb[i] = (avc_ref){.used = used, .frame_num = frame_num, .lt_idx = lt_idx, .ref_id = ref_id};
+        return 1;
+    }
+    return 0;
+}
+static int avc_find_short(const mavc *a, int curr_frame, int max_frame, int64_t pic_num_x) {
+    for (int i = 0; i < 16; i++) if (a->dpb[i].used == 1) {
+        int64_t wrap = a->dpb[i].frame_num > curr_frame ? a->dpb[i].frame_num - max_frame : a->dpb[i].frame_num;
+        if (wrap == pic_num_x) return i;
+    }
+    return -1;
+}
+static void avc_unmark_lt(mavc *a, unsigned lt_idx) {
+    for (int i = 0; i < 16; i++) if (a->dpb[i].used == 2 && (unsigned)a->dpb[i].lt_idx == lt_idx) a->dpb[i].used = 0;
+}
+// H.264 8.2.5: decoded reference picture marking for frame pictures (IDR, sliding window and adaptive MMCO 1–6).
+static void avc_mark_refs(mavc *a, const avc_slice *s, uint64_t ref_id) {
+    int max_frame = 1 << a->sp.frame_bits;
+    if (s->idr) {
+        memset(a->dpb, 0, sizeof a->dpb);
+        a->max_lt_idx = s->long_term ? 0 : -1;
+        if (!avc_dpb_put(a, s->long_term ? 2 : 1, 0, 0, ref_id)) a->dpb_tracked = 0;
+        return;
+    }
+    if (!s->adaptive) {
+        if (avc_active_count(a) >= a->sp.refs) {
+            int best = -1; int64_t min_wrap = 0;
+            for (int i = 0; i < 16; i++) if (a->dpb[i].used == 1) {
+                int64_t wrap = a->dpb[i].frame_num > s->frame ? a->dpb[i].frame_num - max_frame : a->dpb[i].frame_num;
+                if (best < 0 || wrap < min_wrap) { best = i; min_wrap = wrap; }
+            }
+            if (best < 0) { a->dpb_tracked = 0; return; }
+            a->dpb[best].used = 0;
+        }
+        if (!avc_dpb_put(a, 1, s->frame, 0, ref_id)) a->dpb_tracked = 0;
+        return;
+    }
+    int curr_lt = 0;
+    for (int k = 0; k < s->nmmco; k++) {
+        avc_mmco m = s->mmco[k];
+        if (m.op == 1) {
+            int idx = avc_find_short(a, s->frame, max_frame, (int64_t)s->frame - ((int64_t)m.a + 1));
+            if (idx < 0) { a->dpb_tracked = 0; return; }
+            a->dpb[idx].used = 0;
+        } else if (m.op == 2) {
+            int found = 0;
+            for (int i = 0; i < 16; i++) if (a->dpb[i].used == 2 && (unsigned)a->dpb[i].lt_idx == m.a) { a->dpb[i].used = 0; found = 1; break; }
+            if (!found) { a->dpb_tracked = 0; return; }
+        } else if (m.op == 3) {
+            if (a->max_lt_idx < 0 || m.b > (unsigned)a->max_lt_idx) { a->dpb_tracked = 0; return; }
+            int idx = avc_find_short(a, s->frame, max_frame, (int64_t)s->frame - ((int64_t)m.a + 1));
+            if (idx < 0) { a->dpb_tracked = 0; return; }
+            avc_unmark_lt(a, m.b);
+            a->dpb[idx].used = 2; a->dpb[idx].lt_idx = (int)m.b;
+        } else if (m.op == 4) {
+            if (m.a > 16) { a->dpb_tracked = 0; return; }
+            a->max_lt_idx = (int)m.a - 1;
+            for (int i = 0; i < 16; i++) if (a->dpb[i].used == 2 && a->dpb[i].lt_idx > a->max_lt_idx) a->dpb[i].used = 0;
+        } else if (m.op == 5) {
+            memset(a->dpb, 0, sizeof a->dpb);
+            a->max_lt_idx = -1;
+        } else if (m.op == 6) {
+            if (curr_lt || a->max_lt_idx < 0 || m.b > (unsigned)a->max_lt_idx) { a->dpb_tracked = 0; return; }
+            avc_unmark_lt(a, m.b);
+            curr_lt = 1;
+            if (!avc_dpb_put(a, 2, s->mmco5 ? 0 : s->frame, (int)m.b, ref_id)) { a->dpb_tracked = 0; return; }
+        }
+    }
+    if (!curr_lt && !avc_dpb_put(a, 1, s->mmco5 ? 0 : s->frame, 0, ref_id)) a->dpb_tracked = 0;
+    if (avc_active_count(a) > a->sp.refs) a->dpb_tracked = 0;
+}
 static avc_frame avc_order_picture(mavc *a, const avc_slice *s) {
     avc_frame f = {.sequence = a->sequence};
-    if (!a->depth || !s->valid || !a->sp.refs || (!s->idr && (!a->ordered || s->frame != (a->prev_frame + 1) % (1 << a->sp.frame_bits)))) {
+    if (!a->depth || !s->valid || !a->sp.refs || (!s->idr && !a->ordered)) {
+        if (a->depth && a->sp.valid && !a->order_logged++)
+            LOG("[movie] AVC: POC ordering off (poc=%d frame_only=%d valid=%d idr=%d)", a->sp.poc, a->sp.frame_only, s->valid, s->idr);
         avc_order_stop(a); return f;
     }
+    int max_frame = 1 << a->sp.frame_bits, max_lsb = 1 << a->sp.poc_bits;
     if (s->idr) {
-        a->ordered = 1; a->refs = 0; a->prev_frame = a->prev_lsb = 0; a->prev_msb = 0;
+        a->ordered = 1; a->dpb_tracked = 1; a->prev_frame = a->prev_lsb = 0; a->prev_msb = 0;
         if (s->discard) {
             for (int i = 0; i < a->nq; i++) CVPixelBufferRelease(a->q[i].pb);
             a->nq = 0;
         }
+    } else if (s->frame != (a->prev_frame + 1) % max_frame) {
+        a->dpb_tracked = 0; // frame_num gap: keep POC ordering under the SPS reorder bound
     }
-    int max_lsb = 1 << a->sp.poc_bits; int64_t msb = a->prev_msb;
+    int64_t msb = a->prev_msb;
     if (s->lsb < a->prev_lsb && a->prev_lsb - s->lsb >= max_lsb / 2) msb += max_lsb;
     else if (s->lsb > a->prev_lsb && s->lsb - a->prev_lsb > max_lsb / 2) msb -= max_lsb;
-    f.poc = msb + s->lsb + (s->bottom < 0 ? s->bottom : 0); f.ordered = 1;
-    if (s->reference) { f.ref = ++a->refs; a->prev_frame = s->frame; a->prev_lsb = s->lsb; a->prev_msb = msb; }
+    int64_t top_poc = msb + s->lsb, bot_poc = top_poc + (int64_t)s->bottom;
+    int64_t pic_poc = top_poc < bot_poc ? top_poc : bot_poc;
+    if (s->mmco5) {
+        if (top_poc - pic_poc >= max_lsb) { avc_order_stop(a); return f; }
+        // H.264 8.2.1.1 / C.4.5.3: MMCO 5 drains prior pictures before this picture and resets POC and frame_num.
+        a->sequence++; f.sequence = a->sequence; f.poc = 0; f.ordered = 1;
+        a->prev_frame = 0; a->prev_msb = 0; a->prev_lsb = (int)(top_poc - pic_poc);
+        a->dpb_tracked = 1; memset(a->dpb, 0, sizeof a->dpb); a->max_lt_idx = -1;
+        f.ref = ++a->next_ref;
+        avc_mark_refs(a, s, f.ref);
+        return f;
+    }
+    f.poc = pic_poc; f.ordered = 1;
+    if (s->reference) {
+        f.ref = ++a->next_ref; a->prev_frame = s->frame; a->prev_lsb = s->lsb; a->prev_msb = msb;
+        if (a->dpb_tracked) avc_mark_refs(a, s, f.ref);
+    }
     return f;
 }
-static int avc_active_ref(const mavc *a, uint64_t ref) { return ref && ref <= a->refs && a->refs - ref < (uint64_t)a->sp.refs; }
-// H.264 C.4.4 / C.4.5: output does NOT free a reference buffer. Sliding-window marking retires the oldest reference when a new
-// one arrives. DPB fullness is active references plus pending non-references/retired references; the incoming picture needs space
+// H.264 C.4.4 / C.4.5: output does NOT free a reference buffer. Reference marking (sliding-window or adaptive MMCO) retires
+// references; DPB fullness is active references plus pending non-references/retired references; the incoming picture needs space
 // too. Bump the lowest POC until it fits (a non-reference can be output directly), or E.2.1's reorder bound is satisfied. Ready pictures
 // remain in q until the player has an output slot, but no longer count as needed for output in the codec DPB. No PTS cadence is inferred.
 static void avc_bump(mavc *a) {
     if (!a->ordered) return;
-    int full = a->refs < (uint64_t)a->sp.refs ? (int)a->refs : a->sp.refs, pending = 0;
+    int full = a->dpb_tracked ? avc_active_count(a) : 0, pending = 0;
     for (int i = 0; i < a->nq; i++) if (a->q[i].order.sequence == a->sequence && !a->q[i].ready) {
-        pending++; if (!avc_active_ref(a, a->q[i].order.ref)) full++;
+        pending++; if (a->dpb_tracked && !avc_active_ref(a, a->q[i].order.ref)) full++;
     }
-    for (int i = 0; i < a->nq && (full > a->sp.dpb || pending > a->sp.reorder); i++) {
+    for (int i = 0; i < a->nq && ((a->dpb_tracked && full > a->sp.dpb) || pending > a->sp.reorder); i++) {
         if (a->q[i].order.sequence != a->sequence || a->q[i].ready) continue;
         a->q[i].ready = 1; pending--;
-        if (!avc_active_ref(a, a->q[i].order.ref)) full--;
+        if (a->dpb_tracked && !avc_active_ref(a, a->q[i].order.ref)) full--;
     }
 }
 
@@ -347,7 +484,10 @@ static void au_add(void *ctx, const uint8_t *nal, size_t n) {
         avc_slice s = avc_read_slice(a, nal, n);
         if (!c->picture) c->slice = s;
         else if (!s.valid || s.frame != c->slice.frame || s.lsb != c->slice.lsb || s.bottom != c->slice.bottom ||
-                 s.reference != c->slice.reference || s.idr != c->slice.idr || s.discard != c->slice.discard) c->slice.valid = 0;
+                 s.reference != c->slice.reference || s.idr != c->slice.idr || s.discard != c->slice.discard ||
+                 s.long_term != c->slice.long_term || s.adaptive != c->slice.adaptive || s.mmco5 != c->slice.mmco5 ||
+                 s.nmmco != c->slice.nmmco || (s.nmmco && memcmp(s.mmco, c->slice.mmco, (size_t)s.nmmco * sizeof s.mmco[0])))
+            c->slice.valid = 0;
         c->picture = 1;
     }
     if (t == 5) c->idr = 1;
@@ -365,6 +505,7 @@ static void avc_picture_sequence(mavc *a, int idr) {
     a->saw_picture = 1;
 }
 int mavc_decode(mavc *a, const uint8_t *p, int n, int64_t pts_us) {
+    avc_unlock_picture(a);
     au_ctx c = {a, 0};
     if (n > 0 && !each_nal(p, (size_t)n, au_add, &c)) { if (!a->red++) LOG("[RED] movie: AVC packet without an Annex B start code (%d bytes), not decoded", n); return -1; }
     if (!c.len) return 0;
@@ -406,10 +547,37 @@ static void take_rgba(CVPixelBufferRef pb, uint8_t *dst, int w, int h) {
         for (; x < cw; x++) { o[4 * x] = s[4 * x + 2]; o[4 * x + 1] = s[4 * x + 1]; o[4 * x + 2] = s[4 * x]; o[4 * x + 3] = 255; }
     }
 }
-int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
-    if (!a->nq || (!flush && !mavc_ready(a))) return 0;
+static CVPixelBufferRef avc_pop(mavc *a, int flush, int64_t *pts_us) {
+    if (!a->nq || (!flush && !mavc_ready(a))) return NULL;
     CVPixelBufferRef pb = a->q[0].pb; if (pts_us) *pts_us = a->q[0].pts;
     memmove(a->q, a->q + 1, --a->nq * sizeof a->q[0]);
+    return pb;
+}
+int mavc_take_picture(mavc *a, int flush, mavc_picture *out) {
+    avc_unlock_picture(a);
+    if (a->rgba) return 0;
+    int64_t pts = 0;
+    CVPixelBufferRef pb = avc_pop(a, flush, &pts);
+    if (!pb) return 0;
+    if (CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly) != kCVReturnSuccess) { CVPixelBufferRelease(pb); return 0; }
+    a->locked = pb;
+    int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);
+    CFTypeRef m = CVBufferCopyAttachment(pb, kCVImageBufferYCbCrMatrixKey, NULL);
+    int matrix = (m && CFGetTypeID(m) == CFStringGetTypeID())
+        ? (CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_709_2) ? 2 : CFEqual(m, kCVImageBufferYCbCrMatrix_ITU_R_2020) ? 5 : 1)
+        : (mavc_bt709(a, ph) ? 2 : 1);
+    if (m) CFRelease(m);
+    *out = (mavc_picture){
+        CVPixelBufferGetBaseAddressOfPlane(pb, 0), CVPixelBufferGetBaseAddressOfPlane(pb, 1),
+        CVPixelBufferGetBytesPerRowOfPlane(pb, 0), CVPixelBufferGetBytesPerRowOfPlane(pb, 1),
+        pw, ph, matrix, pts,
+    };
+    return 1;
+}
+int mavc_take(mavc *a, int flush, uint8_t *dst, int w, int h, int64_t *pts_us) {
+    avc_unlock_picture(a);
+    CVPixelBufferRef pb = avc_pop(a, flush, pts_us);
+    if (!pb) return 0;
     CVPixelBufferLockBaseAddress(pb, kCVPixelBufferLock_ReadOnly);
     if (a->rgba) { take_rgba(pb, dst, w, h); CVPixelBufferUnlockBaseAddress(pb, kCVPixelBufferLock_ReadOnly); CVPixelBufferRelease(pb); return 1; }
     int pw = (int)CVPixelBufferGetWidthOfPlane(pb, 0), ph = (int)CVPixelBufferGetHeightOfPlane(pb, 0);

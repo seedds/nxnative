@@ -24,8 +24,9 @@
 #define DMSH_C0_ROW 0x10                 // bytes of one table entry
 #define DMSH_C0_SSBO_SLOTS 16            // storage buffer slots of a stage's table
 #define DMSH_C0_SSBO_VS 0x110            // vertex stage storage buffer table: slot r at 0x110 + 0x10 r
-#define DMSH_C0_SSBO_CS 0x310            // compute stage storage buffer table
-#define DMSH_C0_SSBO_GS 0x410            // geometry stage storage buffer table (NieR:Automata); the hull and domain stages' bases were never seen
+#define DMSH_C0_SSBO_DS 0x310            // domain (tessellation evaluation) stage storage buffer table (ELDEN RING Tarnished Edition: c0 0x310..0x340); the hull stage's base was never seen
+#define DMSH_C0_SSBO_CS 0x310            // compute stage storage buffer table (separate compute pipeline; shares offset 0x310 with domain)
+#define DMSH_C0_SSBO_GS 0x410            // geometry stage storage buffer table (NieR:Automata)
 #define DMSH_C0_SSBO_PS 0x510            // pixel stage storage buffer table
 #define DMSH_C0_SSBO_TS 0x670            // NVN2 task stage storage buffer table: Mario Kart World's task shaders read c0 0x670 and 0x680, and the game binds their buffers at slots 0 and 1
 #define DMSH_C0_SSBO_MS 0x770            // NVN2 mesh stage storage buffer table: its mesh shaders read c0 0x770, 0x780, 0x790 and 0x7b0, and it binds slots from 0
@@ -58,11 +59,6 @@
 #define DMSH_C0_DISPATCH_NVN2 4          // NVN2 compute keeps them here, below its per-shader layout at 0x10 (x and y read by Fire Emblem Fortune's Weave's light culling; z by their order)
 #define DMSH_C0_CS_UBO 0x210             // compute: uniform slot r's address and size at 0x210 + 0x10 r, read through global memory (the build's ubo_ptr bindings); it ends where the storage buffer table starts
 #define DMSH_C0_CS_UBO_SLOTS 16          // uniform slots of that table
-// NVN2 graphics stages read the buffer entries the game pushes for them from a bank of their own: stage i's (vertex 0, hull or mesh 1, domain 2, geometry 3, pixel 4) is
-// c[25 + i], which holds graphics push block 1 + i (DMSH_PUSH_BLOCKS): {address, size} entries of 16 bytes, or 8-byte handles. PRAGMATA's shaders read c[25] in 9,944
-// vertex shaders, c[26] in 538 mesh and 3 hull shaders, c[27] in 37 domain shaders, c[28] in 1 geometry shader and c[29] in 12,195 pixel shaders, and the game binds no
-// storage buffer at all. The translator maps the bank onto that block of c[24] (the build's job key stage_bank, InstEmitAmpere.cs AStageBlock)
-#define DMSH_NVN2_STAGE_BANK 25
 
 // NVN2 push constants (nvnCommandBufferPushGraphicsConstants / PushComputeConstants): the bytes the game pushes, read by its shaders as c[24] (the translator maps NVN2
 // compute's c0 push region there); one block for the graphics stages, one for compute
@@ -88,10 +84,11 @@
 // before the address B, then B plus the words from it on, at u32 2s and 2s + 1 for the binding's storage slot s (its "sbx"); only a shader with such a buffer has the table (GitHub issue #2618)
 #define DMSH_SBLEN_BANK 27
 #define DMSH_SBLEN_SLOTS 32              // storage slots of a table, two u32 each, as uint4s: 256 bytes
-// The push call's word before the offset names a block of the stage group; c[24] holds block b at b * DMSH_PUSH_SIZE. Block 0 holds the group's constants. Block 1 + i holds
-// stage i's buffer entries: compute has one stage and reads block 1 where its c0 layout counts it (control +0xaa, in words, right after block 0's +0xa9; the translator maps it
-// to c[24] + DMSH_PUSH_SIZE); graphics stage i reads its block through its own bank (DMSH_NVN2_STAGE_BANK + i), up to the pixel stage's block 5. PRAGMATA pushes 16-byte buffer
-// entries (a 64-bit GPU address, then a size) or 8-byte handles there before its dispatches and draws, and its shaders load and store through those addresses
+#define DMSH_SBLEN_BYTES 768             // 256 bytes of bounds followed by one uint4 per slot: page table GPU address (lo, hi), first-page word bias, end word
+// The push call's word before the offset names a block of the stage group; c[24] holds block b at b * DMSH_PUSH_SIZE. Block 0 holds the group's constants. Every stage of the
+// group reads block b as bank c[DMSH_PUSH_BANK + b], which the translator maps to c[24] + b * DMSH_PUSH_SIZE (InstEmitAmpere.cs APushBlock); compute also reads block 1 where its
+// c0 layout counts it (control +0xaa, in words, right after block 0's +0xa9). The game chooses the blocks: PRAGMATA pushes 16-byte buffer entries (a 64-bit GPU address, then a
+// size) or 8-byte handles into blocks 1, 2 and 5 before its dispatches and draws, Cyberpunk 2077 an 8-byte address into block 7, and their shaders load and store through them
 #define DMSH_PUSH_BLOCKS 8              // native groups each contain eight 256-byte banks; RT consumes the compute group's full 0x800 bytes
 #define DMSH_C0_POINT_SIZE 0x610         // graphics stages: the largest point size, to which GLSLC clamps a shader-written gl_PointSize (Super Mario Odyssey's point sprites)
 #define DMSH_C0_SAMPLE_TABLE 0x620       // pixel stage: GLSLC's sample position table, one byte per (pixel of the location grid, sample): x and y in 1/16 pixel, low and high nibble
@@ -125,7 +122,12 @@
 #define DMSH_SREG_C2 255                 // a samp_ubo's sreg: its other word, the sampler's, is the driver table's at c2 byte soff, not in a uniform buffer
 #define DMSH_KIND_TEX_C2A "tex_c2a"      // an array of c2 handles the shader indexes at run time: element k = the texture whose c2 word lies at off + 8 k
 #define DMSH_KIND_SAMP_C2A "samp_c2a"    // the same for samplers
+#define DMSH_KIND_TEX_C2D "tex_c2d"      // a dynamic slot array whose handle the translator proved comes only from c2's tables within slots 0..31: element k = slot k
+#define DMSH_KIND_SAMP_C2D "samp_c2d"    // the same for samplers
 #define DMSH_KIND_TEX_POOL "tex_pool"    // the game's texture pool, indexed by the handle's texture ID (a handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
+#define DMSH_KIND_TEX_QUERY "tex_query"  // registered texture view metadata, indexed by the 20-bit texture ID of a dynamic TXQ
+#define DMSH_TEX_QUERY_MEMBER "nvn_texture_query"
+#define DMSH_TEX_QUERY_WORDS 6           // u32 bound, then per ID: width, height, depth/layers, mip levels, sample count, mipmapped coordinate mask. Last row is all zero.
 #define DMSH_KIND_SAMP_POOL "samp_pool"  // the sampler pool, indexed by the handle's sampler ID
 #define DMSH_KIND_IMG_POOL "img_pool"    // the image pool, indexed by the handle's image ID (an image handle traced to no slot; dmsh_reflect.py pool_arrays): elem = the element type
 #define DMSH_KIND_TEX_HTAB "tex_htab"    // a table the host builds of the handles in uniform slot reg from byte off, element k = the handle at off + 8k (nvn_mtl.m htab_gpu), laid out as a pool: elem = the element type
@@ -171,6 +173,8 @@
 // A pool binding points at a buffer the host keeps (nvn_mtl.m pool_gpu): a 32-bit bound n (the highest index the shader may read), then from DMSH_POOL_HEAD one 8-byte resource ID per ID
 #define DMSH_POOL_HEAD 16                // bytes before element 0 of a pool buffer: the bound n, 4 bytes of padding, and the 64-bit GPU address of the read bitmap: bit i in 32-bit word i / 32 is set by a shader that reads texture ID i (dmsh_reflect.py pool_arrays, nvn_mtl.m pool_seen_scan); 0 in a table of a uniform buffer's handles (htab_gpu), whose reads are not marked
 #define DMSH_POOL_BIAS 4                 // BUFFER tables: header word containing the byte offset of n+1 u32 element leads after the n+1 resource IDs; 0 for other tables
+#define DMSH_POOL_ROW_WORDS 3            // a wrapped 1D fetch binding: bound (low 32 bits), GPU addresses of the 2D and sampled BUFFER tables
+#define DMSH_POOL_BUFFER_ABSENT 0xffffffff  // sampled BUFFER table: this ID does not name a compatible buffer texture
 #define DMSH_KIND_UNKNOWN "?"            // a binding the build could not place: the host refuses the shader
 
 // The alpha test's state (dm/gfx/tools/dmsh_alpha.py, the _a entry points of the <key>_bx libraries): uint function (NVN_ALPHA_FUNC_*), float reference, at this fragment buffer index (nvn_mtl.m at_bind)
@@ -202,8 +206,15 @@
 // rop_word_for: no zero-weight NaN rule and no NVIDIA rounding for any of its targets), so the fix-up and the read of its words go. False or undefined, the words are read at
 // DMSH_BLEND_BUFFER as before (pair archives keep false so one pulling base serves every draw of a shader pair)
 #define DMSH_BLEND_OFF_FC 217
-// Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, KosmicKrisp's KK_WORKAROUND_3 ballot rewrite is used (default true). The host sets it false on macOS 27 and later
-// (whose GPU compiler is fixed; nvn_mtl.m mwa_on, DM_NVN_METALWA) and true on macOS < 27 and iOS, matching pso_offline.py's per-target specialization so KK3 shaders stay in offline archives
+// Texture-pool read-tracking function constant (bool, shaders with dm_pool_mark, dmsh_reflect.py POOL_MARK): true compiles out the bitmap load and atomic OR when the host does not need
+// GPU-side read marks (no budget-deferred, stand-in, or evicted pool entries and outside periodic usage probes). Removing the device atomic restores Apple Silicon TBDR hidden surface removal
+// on opaque pool fragments and hardware early-Z rejection on discarding pool fragments, and removes the per-sample bitmap load across all stages (nvn_mtl.m pool_mark_off, FN_OFF_POOL_MARK)
+#define DMSH_POOL_MARK_FC 218
+// Sized sparse storage fallback function constant (bool, shaders with dmsh_sparse_storage_* helpers, dmsh_rewrite.py sparse_storage_inline): true compiles out the sparse page-table
+// fallback when every bounded storage/uniform binding fits inside its direct Metal buffer (nvn_mtl.m sbuf_sparse_need_sh, FN_OFF_SPARSE). False or undefined keeps the sparse fallback.
+#define DMSH_SPARSE_OFF_FC 219
+// Metal compiler workarounds (dm/gfx/tools/dmsh_metalwa.py): bool, opt-in KosmicKrisp KK_WORKAROUND_3 ballot rewrite (default false). The host (nvn_mtl.m mwa_on)
+// and pso_offline.py leave it false by default (issue #3405: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time) so KK3 shaders stay in offline archives; DM_NVN_METALWA=1 opts in
 #define DMSH_MWA_FC 220
 // The logic operation's state (dm/gfx/tools/dmsh_logic.py, the _l entry points of the <key>_bx libraries): uint operation (NVN_LOGIC_OP_*), 12 bytes of padding, a uint4 channel mask per colour target, at this fragment buffer index (nvn_mtl.m lo_bind)
 #define DMSH_LOGIC_BUFFER 29
@@ -211,13 +222,15 @@
 #define DMSH_LOGIC_FC 200
 // The typed-output entry point's function constants (dm/gfx/tools/dmsh_entry.py fs_uint): bool, colour output n goes to an unsigned (DMSH_UINT_FC + n) or a signed (DMSH_SINT_FC + n)
 // integer target: main0_u returns that output as the integer vector of the same bits, and as a float where neither is set; bool, the alpha test runs (DMSH_TYPED_ALPHA_FC: its state at
-// DMSH_ALPHA_BUFFER, dmsh_alpha.py), the logic operation (DMSH_TYPED_LOGIC_FC: its state at DMSH_LOGIC_BUFFER, the targets it reads by DMSH_LOGIC_FC + n, dmsh_logic.py), and dual-source
-// blending (DMSH_TYPED_DUAL_FC: colour output 1 returned as [[color(0), index(1)]], outputs 1..7 absent). nvn_mtl.m typed_fn specializes it per pipeline's targets and fixed-function state
+// DMSH_ALPHA_BUFFER, dmsh_alpha.py), the logic operation (DMSH_TYPED_LOGIC_FC: its state at DMSH_LOGIC_BUFFER, the targets it reads by DMSH_LOGIC_FC + n, dmsh_logic.py), dual-source
+// blending (DMSH_TYPED_DUAL_FC: colour output 1 returned as [[color(0), index(1)]], outputs 1..7 absent), and depth output (DMSH_TYPED_DEPTH_FC: true keeps [[depth(...)]], false omits
+// it so classic MTLDevice pipelines can draw a depth-writing fragment shader into a pass without a depth attachment). nvn_mtl.m typed_fn specializes it per pipeline's targets and state
 #define DMSH_UINT_FC 208
 #define DMSH_SINT_FC 224
 #define DMSH_TYPED_ALPHA_FC 232
 #define DMSH_TYPED_LOGIC_FC 233
 #define DMSH_TYPED_DUAL_FC 234
+#define DMSH_TYPED_DEPTH_FC 235
 // Compute shared memory past Metal's limit (dm/gfx/tools/dmsh_rewrite.py tg_spill): a kernel whose threadgroup arrays exceed DMSH_TG_MAX bytes takes them from a device buffer at this compute
 // buffer index, one slice of the reflection's tg_spill bytes per workgroup, at the workgroup's index in the whole grid (nvn_mtl.m dispatch binds a slice for every workgroup of the dispatch)
 #define DMSH_TG_SLOT 30

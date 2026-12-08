@@ -1,0 +1,35 @@
+# STAR WARS: Battlefront Classic Collection 1.0.4 (SDK 16.2.0, REI on Vulkan).
+
+# ---- Identity ----
+title_id	010040701B948000
+program_id	010040701B948000
+
+# ---- App ----
+name	STAR WARS™: Battlefront Classic Collection
+ipa	StarWarsBattlefrontClassicCollection.ipa
+app_category	public.app-category.action-games
+pad_layout	full
+# The collection launcher selects either game through the touchscreen.
+op_mode	handheld
+
+# ---- Versions ----
+build	v262144	1.0.4	main=b4aa53d6b0d7b359e361485466f36454	sdk=3053b22935e32ddf15ef81997603e5c2
+package	v262144
+shader_versions	v262144
+
+# ---- Files ----
+# The host supplies Vulkan. The build collects the three registered NROs from the RomFS.
+modules	main sdk
+romfs_marker	data1/_lvl_common/side/all.lvl
+zip_store	.bnk:.lvl:.mvs:.nro:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. The application uses SetHeapSize.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# ---- Shader sources ----
+shader_note	REI ships Vulkan SPIR-V in UCFB archives

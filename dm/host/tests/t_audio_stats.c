@@ -48,7 +48,9 @@ void objmap_put(const void *k, void *v) { key = (void *)k; value = v; }
 void *objmap_del(const void *k) { void *v = objmap_get(k); key = value = NULL; return v; }
 static _Atomic int signals;
 void hle_signal_system_event(void *g) { (void)g; atomic_fetch_add(&signals, 1); dispatch_semaphore_signal(released_event); }
+int hle_signal_bound_system_event(void *g) { hle_signal_system_event(g); return 1; }
 void hle_bind_system_event(void *g, int c) { (void)g; (void)c; }
+void hle_destroy_system_event(void *g) { (void)g; }
 module_t *module_of(const void *p) { (void)p; return NULL; }
 void dm_host_helper_qos(qos_class_t q) { (void)q; }
 static int checks, failures;
@@ -159,6 +161,8 @@ static void check_staging_limit(unsigned channels) {
     atomic_store(&a->q_head, UINT32_MAX);
     atomic_store(&a->q_tail, UINT32_MAX);
     atomic_store(&a->q_played, UINT32_MAX);
+    atomic_store(&a->rel_head, UINT32_MAX);
+    atomic_store(&a->rel_tail, UINT32_MAX);
     int16_t pcm[(CALLBACK_FRAMES + TAIL_FRAMES + 1) * 2] = {0}, played[CALLBACK_FRAMES * 2];
     aout_buf buffer = {.ptr = pcm, .cap = sizeof pcm, .size = (CALLBACK_FRAMES + TAIL_FRAMES) * channels * sizeof(int16_t)};
     CHECK(h_au_Append(out, &buffer), "queue a block with exactly 10 ms left after one callback");

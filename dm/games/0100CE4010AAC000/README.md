@@ -10,7 +10,7 @@ Build IDs (first 16 hex digits, as cheat files name them): 1.0.0 `DF154E1D08E396
 |---|---|---|
 | ThreadedStreamBuffer load-acquires (8 sites) | the engine-wide rule in `dm/tools/engine_patches.py` (Unity 2018), matched by function in any build | without them the boot deadlocks in 3 of 5 runs: [Unity's stream buffer handshake loses a wake-up on Apple cores](../../../docs/reference/threads.md#unitys-stream-buffer-handshake-loses-a-wake-up-on-apple-cores) |
 | the profile's other keys | [`game.tsv`](game.tsv) | the provisional profile's static guesses (`build_ipa_from_nsp.py` / `profile_guess.py`), unchanged: they boot and play |
-| default present interval (30 fps) | none | the game logic counts frames: see [Frame rate](#frame-rate) |
+| 60 fps target and 30 Hz CFlat gameplay | [`game.tsv`](game.tsv) and [`patches.py`](patches.py) | Unity renders at 60 fps while CFlat runs on its original clock. See [Frame rate](#frame-rate). |
 
 `dm/tools/sdk_patches.py`'s SDK-wide rules cut its `sdk` build (`5fd4f531c1195e9e5510c9e73f22cd39`, Super Smash Bros. Ultimate's).
 
@@ -26,8 +26,12 @@ Build IDs (first 16 hex digits, as cheat files name them): 1.0.0 `DF154E1D08E396
 
 ## Frame rate
 
-- The game asks for present interval 2 (30 fps). `DM_PRESENT_INTERVAL=display` (60 fps) keeps the intro's timing (the title movie came at 105 s at 60 fps and 108 s at 30 fps) but **gameplay runs twice as fast**: the logic counts frames. A 60 fps patch would need the game's frame step found and cut (as Dark Souls Remastered's `patches.py`); none is published for any build.
-- On an M2 Pro the GPU takes about 5.7 ms per frame in the village, well inside the 33.3 ms of a 30 fps frame.
+- Stock uses present interval 2 (30 fps). `BootController.Awake` sets both `Time.captureFramerate` and `Application.targetFrameRate` from its 30 fps setting. Unity's TimeManager then advances game time by 1/30 second per rendered frame. `CFlatEngine.Update` and `LateUpdate` also advance the original game's loop once per Unity frame. For example, the native CFlat update adds one to its frame counter and `FadeManager.UpdateTimer` subtracts one from its countdown. Changing presentation alone makes both clocks run twice as fast.
+- The shared Unity limiter finds `Application.targetFrameRate` and applies the profile's 60 fps target. At that target the [matched timing patch](patches.py) gives Unity elapsed time and runs both CFlat callbacks only when the frame crosses a 30 Hz boundary. Both decisions use the same frame timestamp. The callbacks can run at most once per draw, as at stock, and use their original cadence with `DM_FPS_TARGET=30` or `0`.
+- The rewriter checks the CFlat callbacks and the Unity timer and refuses the native 60 fps target if a required function or the shared Unity target field is missing. The functions and sites match on both 1.0.0 and 1.0.3. This is a game-bound correction because the capture setting and CFlat tick rate belong to Crystal Chronicles.
+- `PadController.UpdatePad` runs inside `CFlatEngine.Update`, but Unity menus read its cached button edges every draw. The first 60 fps patch let one A press appear on two consecutive draws in the Terms menu. The rewriter checks the pad layout and clears the previous press, release and repeat flags on a draw without a CFlat tick. It keeps held buttons, analog input and the 30 Hz repeat counter. One A press opened Terms once and one Down press moved one menu item in matching 1.0.3 runs at stock 30 and corrected 60 fps.
+- Mac mini (Apple M6, macOS 27.2.1, 1920×1080), 1.0.3, ten seconds at the first-run autosave notice. The stock build presented 299 frames at 29.97 fps with 33.33 ms p95 frame time. The patched build presented 599 at 59.90 fps with 16.67 ms p95. Probes measured both CFlat callbacks at about 30 Hz in both runs.
+- The rebuilt 5.0 GB Mac app launched with the default 60 fps target. A separate 1.0.3 run with `DM_FPS_TARGET=30` requested present interval 2 and ran one CFlat update per draw.
 
 ## Mac routes
 
@@ -46,5 +50,5 @@ General changes first needed here; each applies to every game:
 ## Open
 
 - The ThreadedStreamBuffer load-acquires on 1.0.1 and 1.0.2: the engine-wide rule matched 1.0.0 and 1.0.3 (2026-11-09); the two between were not on the drives to check.
-- 60 fps: find and cut the frame step.
+- The 60 fps patch was measured through the 1.0.3 startup. A fresh save requires the player to review the Terms of Use and Privacy Policy before starting a caravan. Field and dungeon play at 60 fps and a live run of 1.0.0 remain to check.
 - iPhone: not tried; build an unsigned IPA and record its packaged size in this note.

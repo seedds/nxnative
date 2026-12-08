@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 import warnings
+import zipfile
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -61,6 +62,69 @@ def spirv_with_bindings(bindings):
         words.extend(((4 << 16) | vs.OP_DECORATE, variable, vs.DEC_BINDING, binding))
         words.extend(((4 << 16) | vs.OP_DECORATE, variable, vs.DEC_SET, descriptor_set))
     return struct.pack(f'<{len(words)}I', *words)
+
+
+class UcfbShaders(unittest.TestCase):
+    def test_finds_size_delimited_modules_in_core_and_launcher(self):
+        def chunk(tag, data):
+            return struct.pack('<4sI', tag, len(data)) + data + bytes(-len(data) % 4)
+
+        def shader(tag, data):
+            return chunk(tag, struct.pack('<I', len(data)) + data)
+
+        vertex = spirv_with_bindings([(1, 0, 3)])
+        fragment = spirv_with_bindings([(1, 0, 4)])
+        bad_length = struct.pack('<I', len(vertex) + 4) + vertex
+        overrun = vertex + struct.pack('<I', (8 << 16) | 71)
+        stages = chunk(b'VSP_', chunk(b'VS__', bad_length) + shader(b'VS__', vertex) + shader(b'VS__', overrun))
+        stages += chunk(b'PSP_', shader(b'PS__', fragment))
+        level = chunk(b'ucfb', chunk(b'SHDR', chunk(b'RTYP', b'ui\0') + chunk(b'PIPE', stages)))
+        launcher = chunk(b'ucfb', chunk(b'BIN_', chunk(b'NAME', b'ui\0') + chunk(b'BIN_', level + b'\0\0')))
+
+        with tempfile.TemporaryDirectory() as root:
+            root = Path(root)
+            (root / 'a.lvl').write_bytes(level)
+            (root / 'b.lvl').write_bytes(launcher)
+            (root / 'c.lvl').write_bytes(level[:-8])
+            (root / 'd.lvl').write_bytes(chunk(b'ucfb', chunk(b'tex_', shader(b'VS__', vertex))))
+            self.assertEqual(sorted(Path(p).name for p in vs.spirv_files(str(root))), ['a.lvl', 'b.lvl'])
+            self.assertEqual({data for _, _, data in vs.spirv_sources([str(root)])}, {vertex, fragment})
+
+
+@unittest.skipUnless(shutil.which('xcrun'), 'GRO shader decoding uses the Xcode C++ compiler')
+class GroShaders(unittest.TestCase):
+    def test_cache_members_decode_in_romfs_image_and_deduplicate(self):
+        import romfs_image
+
+        def record(bound, footer):
+            # SMOL-V v0 encoding of OpCapability Shader, followed by the engine footer.
+            return struct.pack('<4s5I', b'LOMS', 0x10000, 0, bound, 0, 28) + b'\x91\x02\x01' + bytes([footer, 0, 0, 0])
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / 'RomFS'; root.mkdir()
+            cache = root / 'shaders.gro'
+            with zipfile.ZipFile(cache, 'w', zipfile.ZIP_DEFLATED) as archive:
+                archive.writestr('ShaderCache/VLK-SPV/first.shc', record(1, 1))
+                archive.writestr('ShaderCache/VLK-SPV/same.shc', record(1, 2))
+                archive.writestr('ShaderCache/VLK-SPV/second.shc', record(2, 3))
+                archive.writestr('ShaderCache/VLK-SPV/ignored.shc', b'ZIPO' + bytes(30))
+                archive.writestr('assets/ignored.shc', record(3, 4))
+            with zipfile.ZipFile(root / 'pipelines.gro', 'w') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/pc.shc', b'ZIPO' + bytes(30))
+            image = Path(tmp) / 'RomFS.img'
+            romfs_image.pack(root, image)
+
+            self.assertEqual([Path(path).name for path in vs.spirv_files(str(image))], ['shaders.gro'])
+            expected = []
+            for name, bound in (('first', 1), ('second', 2)):
+                data = struct.pack('<7I', vs.MAGIC, 0x10000, 0, bound, 0, 0x20011, 1)
+                expected.append((hashlib.sha256(data).hexdigest()[:16], f'/shaders.gro!ShaderCache/VLK-SPV/{name}.shc', data))
+            self.assertEqual(list(vs.spirv_sources([str(image)])), expected)
+
+            with zipfile.ZipFile(cache, 'a') as archive:
+                archive.writestr('ShaderCache/VLK-SPV/bad.shc', b'LOMS' + bytes(30))
+            with self.assertRaisesRegex(ValueError, r'bad\.shc: SMOL-V decoder rejected the shader'):
+                list(vs.spirv_sources([str(root)]))
 
 
 def translate_file(path, tmp):
@@ -190,6 +254,38 @@ class VkShaders(unittest.TestCase):
         self.assertIn('[[viewport_array_index]]', srcs[1])
         self.assertIn(f'vk_{key}_vp1(', srcs[1])
         self.assertEqual(len(self.translate(VERTEX_VIEWPORT.replace('BuiltIn InstanceIndex', 'BuiltIn VertexIndex'))[3]), 1)
+
+    def test_same_entry_name_in_vertex_and_fragment(self):
+        asm = VERTEX_VIEWPORT.replace('OpDecorate %instance', 'OpEntryPoint Fragment %fragment "main" %color\n'
+                                      'OpExecutionMode %fragment OriginUpperLeft\nOpDecorate %color Location 1\nOpDecorate %instance', 1)
+        asm = asm.replace('%main = OpFunction', '%color = OpVariable %vec_out Output\n%main = OpFunction')
+        asm += '%fragment = OpFunction %void None %fn\n%fragment_entry = OpLabel\nOpStore %color %pos\nOpReturn\nOpFunctionEnd\n'
+        path = self.assemble(asm)
+        data = path.read_bytes()
+        key = hashlib.sha256(data).hexdigest()[:16]
+        rows = vs.module_entries((key, str(path), data), str(self.tmp))
+        self.assertEqual([(k, row[1]) for k, _, row in rows], [(key, 'vert'), (key, 'frag')])
+        self.assertEqual(rows[0][1], rows[1][1])
+        vert, frag = [Path(row[3][0]).read_text() for _, _, row in rows]
+        self.assertEqual(vert.count('[[user(locn1)]]'), 1)
+        self.assertIn('[[position]]', vert)
+        self.assertIn('[[color(1)]]', frag)
+        self.assertNotIn('[[position]]', frag)
+
+    def test_hovercraft_archive_reads_only_whole_shader_records(self):
+        import zlib
+        from hovercraft import RECORD
+
+        data = self.assemble(VERTEX_VIEWPORT).read_bytes()
+        def record(name, payload, size=None):
+            if size is None: size = len(payload)
+            return RECORD + bytes(12) + struct.pack('<HHH', len(name), size >> 16, size & 0xffff) + name + payload
+
+        path = self.tmp / 'title.dtz'
+        valid = record(b'vertex.spv\0', data)
+        path.write_bytes(zlib.compress(record(b'metadata.cfg\0', b'{}') + valid +
+                                       record(b'truncated.spv\0', data, len(data) + 4)))
+        self.assertEqual([blob for _, blob in vs.embedded_modules(str(path), 'dtz')], [data])
 
     def test_viewport_variant_preserves_unsigned_bone_indices(self):
         asm = VERTEX_VIEWPORT.replace('%position %route', '%position %route %bones', 1)
@@ -368,6 +464,16 @@ OpFunctionEnd
 
 
 class ShaderTable(unittest.TestCase):
+    def test_tessellation_interface_checks_locations_and_metal_alignment(self):
+        producer = 'struct hull {\n    float2 uv;\n    spvUnsafeArray<float4, 2> lighting;\n};'
+        consumer = 'struct domain {\n    float2 texcoord;\n    spvUnsafeArray<float4, 2> inputs;\n};'
+        out = vs.tess_layout(producer, 'hull', [{'name': 'uv', 'location': 0}, {'name': 'lighting', 'location': 1}])
+        assert out is not None
+        self.assertEqual(out[0], 48)
+        self.assertEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 1}]))
+        self.assertNotEqual(out, vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}, {'name': 'inputs', 'location': 2}]))
+        self.assertIsNone(vs.tess_layout(consumer, 'domain', [{'name': 'texcoord', 'location': 0}]))
+
     # T20: losing array kinds or offset rows breaks bindless lookup; a wrong stage or local size breaks compute dispatch.
     def test_argument_arrays_dynamic_offsets_and_discrete_sets(self):
         reflection = {

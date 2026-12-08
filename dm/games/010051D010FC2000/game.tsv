@@ -1,0 +1,38 @@
+# Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu, Switch update 4.0.0, Nintendo SDK 10.4.1.
+
+# ---- Identity ----
+title_id	010051D010FC2000
+program_id	010051D010FC2000
+
+# ---- App ----
+name	Yo-kai Gakuen Y: Waiwai Gakuen Seikatsu
+ipa	YoKaiGakuenY.ipa
+app_category	public.app-category.role-playing-games
+
+# ---- Versions ----
+build	v655360	4.0.0	main=1df8d13059e84915d7c1171ed6cc78f2	sdk=d9add76fc264863d85fbbd1d70076c76
+package	v655360
+shader_versions	v655360
+
+# ---- Files ----
+modules	main sdk
+romfs_marker	data/nx/shader/0.06.35/0.06.35.cpk
+zip_store	.awb:.cpk:.usm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource. Use the 4 GiB layout for games without virtual address memory.
+sys_resource	0x0
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+
+# ---- Shaders ----
+shader_groups	/data/nx/shader/=shader
+shader_note	Yo-kai Gakuen Y shaders
+# The game sets NVN near = 0 during startup.
+depth_mode	zero
+
+# ---- Frame rate ----
+# The live Level-5 interval controls the frame wait and NVN presentation.
+fps_target	60

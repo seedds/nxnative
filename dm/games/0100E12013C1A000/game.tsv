@@ -1,0 +1,26 @@
+# Tactics Ogre: Reborn 1.0.6, Nintendo SDK 13.3.0, NVN 55.15.
+title_id	0100E12013C1A000
+program_id	0100E12013C1A000
+name	Tactics Ogre: Reborn
+ipa	TacticsOgreReborn.ipa
+app_category	public.app-category.games
+
+build	v393216	1.0.6	main=c784d0edfdeb80eb83506d0f8f27339a	subsdk1=7e9f31f59e001cf5d9b546ffb233f480	sdk=2bf3519216f5b9d3e8ce26863c2e98b6
+package	v393216
+shader_versions	v393216
+
+# subsdk1 is NintendoSDK_movie. The game uses precompiled shaders.
+modules	main subsdk1 sdk
+romfs_marker	Data/movie/prologue.pmf
+zip_store	.pmf:.metallib
+
+# The game requests a 3.14 GiB heap and declares zero system resource memory.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+shader_groups	/Data/=data
+shader_note	Tactics Ogre: Reborn shaders
+depth_mode	zero

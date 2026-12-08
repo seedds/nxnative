@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # scripts/regress.py: the parts that need no game, GPU or git revision: the MSL interface reader (GitHub issue #283), the [RED] normalization, the routes, and the comparisons
-import fcntl, importlib.util, json, os, tempfile, time, unittest
+import concurrent.futures as cf, fcntl, importlib.util, json, os, shutil, subprocess, sys, tempfile, textwrap, threading, time, unittest
 from contextlib import ExitStack
 from pathlib import Path
 from types import SimpleNamespace as NS
@@ -155,6 +155,20 @@ class Regress(unittest.TestCase):
                     self.assertIn('set ' + missing + ':', result.stderr)
             self.assertEqual(list(Path(td).iterdir()), [])
 
+    def test_list_stops_without_games(self):   # as check and usage do; only list runs here, since they clean Metal's cache before they look
+        env = dict(regress.os.environ, REGRESS_ROOT='', REGRESS_GAMES='', REGRESS_SKIP='')
+        with tempfile.TemporaryDirectory() as td:
+            root, empty = Path(td) / 'harness', Path(td) / 'empty'; empty.mkdir()
+            (empty / 'no-build').mkdir()   # an NSP folder without a Mac build
+            command = [regress.sys.executable, REPO / 'scripts/regress.py', '--root', root]
+            for games in (Path(td) / 'mistyped', empty):
+                with self.subTest(games=games.name):
+                    result = regress.sh([*command, '--games-dir', games, 'list'], cwd=td, env=env)
+                    self.assertEqual(result.returncode, 2)
+                    self.assertEqual(result.stderr, f'[RED] regress.py: no game with a Mac build under {games}\n')
+                    self.assertEqual(result.stdout, '')
+            self.assertFalse(root.exists())
+
     def test_interface(self):
         vo, fi = regress.msl_io(VS, 'main0_z', 'vs'), regress.msl_io(PS, 'main0', 'ps')
         self.assertEqual(vo, {'locn0': 'float4', 'locn2': 'float4'})
@@ -237,6 +251,100 @@ class Regress(unittest.TestCase):
             self.assertIsNone(r['hang_at_s'])
             self.assertGreaterEqual(r['max_frame'], 1200)
 
+    def _run_synthetic_watched(self, first_at, limit, start_limit=None, shots=(1,), kind='nvn', hang=30):
+        with tempfile.TemporaryDirectory() as td, ExitStack() as stack:
+            now = [0.0]; log = Path(td) / 'log.txt'; ctl = Path(td) / 'ctl'; frames = Path(td) / 'frames.tsv'
+            stopped = [False]
+            def stop(_): stopped[0] = True
+            child = NS(pid=4242, returncode=0, poll=lambda: 0 if stopped[0] else None, send_signal=stop, wait=lambda _: None)
+            cafe = NS(poll=lambda: 0)
+            first_shot = []
+
+            def popen(cmd, **kw):
+                return cafe if cmd[0] == 'caffeinate' else child
+
+            def sleep(secs):
+                now[0] += secs
+                if kind == 'prebuild':
+                    with log.open('a') as f: f.write(f'tick {now[0]}\n')
+                elif first_at is not None and now[0] >= first_at:
+                    if not frames.exists(): frames.write_text(f'frame\tname\tvalue\n100\t@t_s\t{now[0]}\n')
+                    else:
+                        with frames.open('a') as f: f.write(f'{100 + int((now[0] - first_at) * 60)}\t@t_s\t{now[0]}\n')
+                if not first_shot and ctl.exists() and 'shot ' in ctl.read_text(): first_shot.append(now[0])
+            for name, value in (('check_disk', None), ('wait_idle', True), ('take_lock', None), ('footprint', None), ('hang_evidence', None)):
+                stack.enter_context(patch.object(regress, name, return_value=value))
+            stack.enter_context(patch.object(regress.subprocess, 'Popen', side_effect=popen))
+            stack.enter_context(patch.object(regress.time, 'monotonic', side_effect=lambda: now[0]))
+            stack.enter_context(patch.object(regress.time, 'sleep', side_effect=sleep))
+            r = regress.run_watched(['host'], {}, Path(td), log, NS(min_free_gb=0, wait_idle=0, lock=None), limit=limit, hang=hang,
+                                    kind=kind, what='synthetic', shots=list(shots), frames=frames if kind == 'nvn' else None, start_limit=start_limit)
+            return r, first_shot, ctl.read_text()
+
+    def test_shots_count_from_the_first_frame(self):   # GitHub issue #3513: a cold start prepares pipelines for minutes before frame 1
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=10.0, limit=12, start_limit=30, shots=(1,))
+        self.assertEqual(len(first_shot), 1, 'the shot was never requested')
+        self.assertGreaterEqual(first_shot[0], 11.0, 'a shot timed from the process start, not from the first frame')
+        self.assertIn('shot_1s.png', ctl_text)
+        self.assertGreaterEqual(r['wall'], 22.0, 'the run stopped early, charging the cold start to the play time')
+        self.assertEqual(r['frame_at'](0), 100, 'a reach deadline charged for the time before the first frame')
+
+    def test_cold_startup_exceeding_limit_waits_for_first_frame(self):   # GitHub issue #3513: startup longer than the play route (e.g. 933 s cold prepare vs 400 s route)
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=25.0, limit=12, start_limit=30, shots=(1,))
+        self.assertEqual(r['first_frame_s'], 25.0)
+        self.assertEqual(len(first_shot), 1, 'exited before frame 1 when startup exceeded limit')
+        self.assertGreaterEqual(first_shot[0], 26.0)
+        self.assertIn('shot_1s.png', ctl_text)
+        self.assertGreaterEqual(r['wall'], 37.0)
+        self.assertEqual(r['frame_at'](0), 100)
+
+    def test_wedged_boot_without_first_frame_stops_at_start_limit(self):   # a broken boot that never presents a frame still times out cleanly
+        r, first_shot, ctl_text = self._run_synthetic_watched(first_at=None, limit=12, start_limit=30, shots=(1,))
+        self.assertIsNone(r['first_frame_s'])
+        self.assertEqual(r['max_frame'], -1)
+        self.assertEqual(r['frame_at'](10), -1)
+        self.assertIsNone(r['exit'])
+        self.assertEqual(r['wall'], 30.0)
+        self.assertEqual(first_shot, [])
+        self.assertEqual(ctl_text, '')
+
+    def test_prebuild_uses_wall_limit(self):   # prebuild never sets first_frame_s and stays bounded by its own wall limit
+        r, _, _ = self._run_synthetic_watched(first_at=None, limit=5, start_limit=30, shots=(), kind='prebuild')
+        self.assertIsNone(r['first_frame_s'])
+        self.assertEqual(r['wall'], 5.0)
+
+    def test_smoke_run_shifts_window_and_bounds_nvn_startup(self):
+        route = dict(secs=10, quick=10, prebuild='off', keys='', reach=None, window=(4.0, 4.0), shots=[], hang=20)
+        art = dict(host='host', modules='modules', host_key='h', modules_key='m')
+        a = NS(prebuild_limit=1200)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td); seen = {}
+            def watched_nvn(cmd, env, cwd, log, *args, **kw):
+                seen['nvn'] = kw.get('start_limit')
+                log.write_text('')
+                rows = ['frame\tname\tvalue']
+                for i in range(1, 540):
+                    t = 25.0 + i / 60.0
+                    rows += [f'{i}\t@t_s\t{t:.3f}', f'{i}\t@frame_ms\t16.667', f'{i}\t@present_ms\t16.667']
+                (cwd / 'frames.tsv').write_text('\n'.join(rows) + '\n')
+                return dict(exit=None, hang_at_s=None, hang_sample=None, first_frame_s=25.0, max_frame=539, peak_mb=100, busy=False, presents=[], t0=0)
+            with patch.object(regress, 'run_env', return_value=({}, None)), patch.object(regress, 'run_watched', watched_nvn):
+                run = regress.smoke_run(NS(kind='nvn', id='game', get_depth_zero=False), None, art, route, True, out, a)
+            self.assertEqual(seen['nvn'], 1200)
+            self.assertEqual(run['window'], [29.0, 33.0])
+            self.assertAlmostEqual(run['fps'], 60.0, delta=1.0)
+        with tempfile.TemporaryDirectory() as td:
+            out = Path(td); seen = {}
+            def watched_gl(cmd, env, cwd, log, *args, **kw):
+                seen['gl'] = kw.get('start_limit')
+                log.write_text('')
+                return dict(exit=None, hang_at_s=None, hang_sample=None, first_frame_s=25.0, max_frame=400, peak_mb=100, busy=False,
+                            presents=[(29.0, 100), (33.0, 340)], t0=0)
+            with patch.object(regress, 'run_env', return_value=({}, None)), patch.object(regress, 'run_watched', watched_gl):
+                run = regress.smoke_run(NS(kind='gl', id='game', get_depth_zero=False), None, art, route, True, out, a)
+            self.assertEqual(seen['gl'], 10)
+            self.assertEqual(run['fps'], 60.0)
+
     def test_routes(self):   # every profile's smoke.tsv reads
         for f in (REPO / 'dm/games').glob('*/smoke.tsv'):
             r = regress.read_route(f)
@@ -277,6 +385,45 @@ class Regress(unittest.TestCase):
             m = regress.nvn_manifest(d, 1)
         self.assertEqual((m[k]['deleted'], m[k]['lost']), ({'texture2D': 2}, {'layer': 1}))
         self.assertNotIn('deleted', m['f' * 16]); self.assertNotIn('lost', m['f' * 16])
+
+    def test_nvn_manifest_decodes_each_base_reflection_once_and_preserves_edge_cases(self):
+        k_ok, k_bad, k_missing = '0123456789abcdef', '1111111111111111', '2222222222222222'
+        handle = 'translator: Failed to find handle source for bindless access of type "texture2D".'
+        with tempfile.TemporaryDirectory() as td:
+            d = Path(td)
+            (d / '_b_build.json').write_text(json.dumps([
+                {'key': k_ok, 'st': 'ok'},
+                {'key': k_bad, 'st': 'ok'},
+                {'key': k_missing, 'st': 'ok'},
+            ]))
+            (d / f'{k_ok}_b.json').write_text(json.dumps({
+                'key': k_ok + '_b', 'chain': 'c1', 'chain_metal': 'mac', 'chain_compiler': 'x1',
+                'entries_lost': ['layer'], 'notes': [handle],
+            }))
+            (d / f'{k_ok}_bg0.json').write_text('{not valid json')   # variant raw-byte fallback
+            (d / f'{k_bad}_b.json').write_text('{broken')
+            real_loads = regress.json.loads
+            decode_count = 0
+            def counting_loads(*a, **kw):
+                nonlocal decode_count
+                decode_count += 1
+                return real_loads(*a, **kw)
+            with patch.object(regress.json, 'loads', side_effect=counting_loads):
+                m = regress.nvn_manifest(d, 1)
+            # 1 for _b_build.json + 1 for k_ok_b.json + 1 for k_ok_bg0.json + 1 for k_bad_b.json = 4 total (each base decoded once).
+            self.assertEqual(decode_count, 4)
+            self.assertEqual((m[k_ok]['deleted'], m[k_ok]['lost']), ({'texture2D': 1}, {'layer': 1}))
+            self.assertEqual(m[k_ok]['refl'], regress.refl_hash(d / f'{k_ok}_b.json'))
+            self.assertIn('var', m[k_ok])
+            # Malformed base reflection keeps refl=None with no loss keys; absent base reflection omits refl entirely.
+            self.assertIn('refl', m[k_bad]); self.assertIsNone(m[k_bad]['refl'])
+            self.assertNotIn('deleted', m[k_bad]); self.assertNotIn('lost', m[k_bad])
+            self.assertNotIn('refl', m[k_missing])
+            self.assertNotIn('deleted', m[k_missing]); self.assertNotIn('lost', m[k_missing])
+            # Malformed variant JSON still hashes raw bytes (changing bytes changes var).
+            var_before = m[k_ok]['var']
+            (d / f'{k_ok}_bg0.json').write_text('{still broken!')
+            self.assertNotEqual(regress.nvn_manifest(d, 1)[k_ok]['var'], var_before)
 
     def loss(self, base, cand):
         return regress.chain_diff({'shaders': {k: {'st': 'ok', **e} for k, e in base.items()}}, {'shaders': {k: {'st': 'ok', **e} for k, e in cand.items()}})['losses']
@@ -747,6 +894,7 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             route = {'save': 'run', 'keys': '', 'secs': 90, 'quick': 60, 'shots': [40]}
             with patch.object(regress, 'save_source', return_value=save):
                 original = regress.smoke_context(NS(), art, route, a, {})
+                self.assertEqual(original['checks'], 3)
                 self.assertNotEqual(original, regress.smoke_context(NS(), art, dict(route, shots=[45]), a, {}))
                 self.assertNotEqual(original, regress.smoke_context(NS(), dict(art, host_key='other'), route, a, {}))
                 a.env = ['DM_RENDER_SCALE=0.5']
@@ -779,6 +927,34 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             smoke.reset_mock(); context.return_value = {'settings': 'b'}; regress.cmd_check(a)
             self.assertEqual(smoke.call_count, 2)   # changed settings record a fresh baseline
 
+    def test_legacy_split_tables_and_package_follow_the_imported_reader(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            folder = root / 'nsp'
+            build = folder / ('0' * 16 + '_build')
+            (build / 'shader/pkg').mkdir(parents=True)
+            game = regress.Game(folder, build)
+
+            def revision(marker):
+                tree = NS(path=root / marker, id=marker)
+                profile = tree.path / 'dm/games' / game.id
+                profile.mkdir(parents=True)
+                (profile / 'game.tsv').write_text('depth_mode\tgl\n')
+                tools = tree.path / 'dm/gfx/tools'
+                tools.mkdir(parents=True)
+                (tools / 'kpka.py').write_text(f'MARKER = {marker!r}\n')
+                (tools / 'shader_split.py').write_text(
+                    'from pathlib import Path\nimport sys\nfrom kpka import MARKER\n'
+                    'Path(sys.argv[4]).mkdir()\nPath(sys.argv[5]).write_text(MARKER)\n')
+                return tree
+
+            first, second = revision('first'), revision('second')
+            first_profile = game.profile_dir(first)
+            second_profile = game.profile_dir(second)
+            self.assertEqual((first_profile / 'shader_map.tsv').read_text(), 'first')
+            self.assertEqual((second_profile / 'shader_map.tsv').read_text(), 'second')
+            self.assertNotEqual(game.pkg_dir(first), game.pkg_dir(second))
+
     def test_profiles_and_baselines_stay_in_the_game_work_folder(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); folder = root / 'nsp'; folder.mkdir()
@@ -798,6 +974,73 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
             self.assertEqual(env['DM_GAMES_DIR'], str(g.profile_dir(tree).parent))
             self.assertEqual(env['DM_GAMES_FIRST'], '1')
 
+    def test_derived_profile_omits_linked_patches_across_revisions(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (build / 'profile' / f'{gid}.derived.key').write_text('key\n')
+            checkout = root / 'checkout/dm/games' / gid; checkout.mkdir(parents=True)
+            (checkout / 'patches.py').write_text("CUTS = {'checkout': []}\n")
+            (own / 'patches.py').symlink_to(checkout / 'patches.py')   # as derive_profile(shader_only) links it
+
+            # Two distinct revision trees with identical patches.py bytes share the content-keyed
+            # profile directory without leaking a symlink from rev1 into rev2 (which would make
+            # rev2's patch_nso.py see duplicate CUTS across distinct realpaths).
+            rev1 = NS(path=root / 'rev1', id='rev1')
+            rev2 = NS(path=root / 'rev2', id='rev2')
+            bare = NS(path=root / 'bare', id='bare')
+            for tree in (rev1, rev2):
+                p = tree.path / 'dm/games' / gid; p.mkdir(parents=True)
+                (p / 'patches.py').write_text("CUTS = {'same': []}\n")
+            (bare.path / 'dm/games' / gid).mkdir(parents=True)
+
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1, p2, pb = g.profile_dir(rev1), g.profile_dir(rev2), g.profile_dir(bare)
+            self.assertEqual(p1, p2)
+            self.assertEqual(p1, pb)
+            for prof in (p1, p2, pb):
+                self.assertFalse((prof / 'patches.py').exists())
+                self.assertFalse((prof / 'patches.py').is_symlink())
+                self.assertEqual((prof / 'game.tsv').read_text(), 'depth_mode\tgl\n')
+            # Each revision's patch_nso.py still sees only its own dm/games/<id>/patches.py (and none in DM_GAMES_DIR).
+            for tree, expected in ((rev1, [rev1.path / 'dm/games' / gid / 'patches.py']),
+                                   (rev2, [rev2.path / 'dm/games' / gid / 'patches.py']),
+                                   (bare, [])):
+                dm_dir = Path(g.env(tree)['DM_GAMES_DIR'])
+                seen = sorted((tree.path / 'dm/games').glob('*/patches.py')) + sorted(dm_dir.glob('*/patches.py'))
+                self.assertEqual([os.path.realpath(p) for p in seen], [os.path.realpath(p) for p in expected])
+            # Rewriter cache keys still distinguish revisions whose dm/games/<id>/patches.py differs.
+            self.assertEqual(regress.rewriter_key(rev1), regress.rewriter_key(rev2))
+            self.assertNotEqual(regress.rewriter_key(rev1), regress.rewriter_key(bare))
+
+            # A dangling symlink in the build's derived profile is also ignored rather than crashing copytree.
+            (own / 'patches.py').unlink()
+            (own / 'patches.py').symlink_to(root / 'missing/patches.py')
+            (own / 'game.tsv').write_text('depth_mode\tzero\n')
+            dangling = g.profile_dir(rev1)
+            self.assertNotEqual(dangling, p1)
+            self.assertFalse((dangling / 'patches.py').exists())
+            self.assertFalse((dangling / 'patches.py').is_symlink())
+            self.assertEqual((dangling / 'game.tsv').read_text(), 'depth_mode\tzero\n')
+
+    def test_provisional_profile_keeps_regular_patches_file(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); gid = '0' * 16; folder = root / 'nsp'; folder.mkdir()
+            build = folder / (gid + '_build'); own = build / 'profile' / gid; own.mkdir(parents=True)
+            (own / 'game.tsv').write_text('depth_mode\tgl\n')
+            (own / 'patches.py').write_text("CUTS = {'prov1': []}\n")
+            tree = NS(path=root / 'rev', id='rev')
+            g = regress.Game(folder, build); self.assertTrue(g.derived)
+            p1 = g.profile_dir(tree)
+            self.assertTrue((p1 / 'patches.py').is_file())
+            self.assertFalse((p1 / 'patches.py').is_symlink())
+            self.assertEqual((p1 / 'patches.py').read_text(), "CUTS = {'prov1': []}\n")
+            (own / 'patches.py').write_text("CUTS = {'prov2': []}\n")
+            p2 = g.profile_dir(tree)
+            self.assertNotEqual(p1, p2)
+            self.assertEqual((p2 / 'patches.py').read_text(), "CUTS = {'prov2': []}\n")
+
     def test_vk_roots_include_runtime_capture(self):
         with tempfile.TemporaryDirectory() as td:
             root = Path(td); build = root / ('0' * 16 + '_build')
@@ -816,9 +1059,14 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                     g = NS(id='game', folder=root / str(derived), build=root / 'build', ver='v0',
                            patched=root / 'patched_v0', derived=derived, env=lambda tree, config=env: dict(config))
                     tree = NS(id='tree', path=root, py=lambda code, e: 'main')
-                    group = NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+                    def fake_rewrite(cmd, **kw):
+                        out, mod = Path(cmd[3]), cmd[4]
+                        (out / f'{mod}.patched.bin').write_bytes(b'patched')
+                        (out / f'{mod}.fixups.tsv').write_text('# BUILD_ID\taaa\n')
+                        (out / f'{mod}.gates.tsv').write_text('')
+                        return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
                     with patch.object(regress, 'rewriter_key', return_value='key'), patch.object(regress, 'say'), \
-                         patch.object(regress.proc_group, 'Group', return_value=group) as spawn, patch.object(regress.time, 'sleep'):
+                         patch.object(regress.proc_group, 'Group', side_effect=fake_rewrite) as spawn, patch.object(regress.time, 'sleep'):
                         dst, _ = regress.modules_for(tree, g, True, 1)
                     selected = spawn.call_args.kwargs['env']
                     self.assertEqual(selected.get('DM_GAMES_DIR'), env['DM_GAMES_DIR'] if derived else None)
@@ -898,9 +1146,20 @@ out = Path(sys.argv[2]) / 'b-v'; out.mkdir(parents=True, exist_ok=True)
                 self.assertNotEqual(key5, key4)
                 self.assertEqual((dst5 / 'nro0.patched.bin').read_bytes(), b'patched:nro0-v2')
 
-                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=aaa\nsnowdrop_pools\t1024\t256\t512\n')
+                (prof / 'game.tsv').write_text('build\tv0\t1.0\tmain=bbb\n')
                 _, key6 = regress.modules_for(tree, g, True, 1)
                 self.assertNotEqual(key6, key5)
+
+            # A rewriter exiting 0 without writing all products must fail without publishing .done.
+            (exefs / 'main').write_bytes(b'main-v3')
+            def incomplete_rewrite(cmd, **kw):
+                out, mod = Path(cmd[3]), cmd[4]
+                (out / f'{mod}.patched.bin').write_bytes(b'only-bin')
+                return NS(p=NS(poll=lambda: 0, returncode=0), finish=lambda: 0, stragglers=[])
+            with patch.object(regress, 'rewriter_key', return_value='rev1'), patch.object(regress, 'say'), \
+                 patch.object(regress.proc_group, 'Group', side_effect=incomplete_rewrite), patch.object(regress.time, 'sleep'):
+                with self.assertRaisesRegex(regress.HarnessError, 'main.fixups.tsv'):
+                    regress.modules_for(tree, g, True, 1)
 
     def test_modules_for_without_rewrite_tracks_build_bytes_and_rewriter_tracks_nso_syms(self):
         with tempfile.TemporaryDirectory() as td:
@@ -1148,6 +1407,405 @@ class Validated(unittest.TestCase):
             for mode, row in regress.read_validated(f).items():
                 self.assertIn(mode, ('quick', 'full'), f)
                 self.assertTrue(row.get('chain') and row.get('commit') and row.get('date'), f)
+
+
+class HostAndGL(unittest.TestCase):
+    def _make_host_tree(self, root, codec_val, legacy=False):
+        hd = root / 'dm/host'; hd.mkdir(parents=True)
+        codec_dir = root / 'dm/third_party/codec'; codec_dir.mkdir(parents=True)
+        (codec_dir / 'codec.c').write_text(f'#define CODEC_VAL "{codec_val}"\n')
+        (hd / 'main.c').write_text('#include <stdio.h>\n#include "../third_party/codec/codec.c"\nint main(void) { printf("%s:%s\\n", CODEC_VAL, GAME_ID); return 0; }\n')
+        if legacy:
+            makefile = textwrap.dedent('''\
+                .PHONY: FORCE dmhost
+                FORCE:
+                dmhost: main.c FORCE
+                \t@sleep 0.15
+                \t@cc -DGAME_ID='"$(GAME)"' main.c -o $@
+            ''')
+        else:
+            makefile = textwrap.dedent('''\
+                HOST_BIN = gen/$(GAME)/dmhost
+                OBJ_DIR = gen/$(GAME)/obj
+                HOST_OBJ = $(OBJ_DIR)/main.c.o
+                $(OBJ_DIR)/%.c.o: %.c
+                \t@mkdir -p $(dir $@)
+                \tcc -MMD -MP -DGAME_ID='"$(GAME)"' -c $< -o $@
+                $(HOST_BIN): $(HOST_OBJ)
+                \t@mkdir -p $(dir $@)
+                \tcc -o $@ $<
+                dmhost: $(HOST_BIN)
+                \t@cmp -s $(HOST_BIN) $@ || cp $(HOST_BIN) $@
+                -include $(HOST_OBJ:.o=.d)
+            ''')
+        (hd / 'Makefile').write_text(makefile)
+
+    def test_host_for_tracks_included_codec_across_revisions_and_reuses_identical_output(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            t1, t2 = root / 'tree1', root / 'tree2'
+            self._make_host_tree(t1, 'v1')
+            self._make_host_tree(t2, 'v2')
+            g = NS(id='010015100B514000', env=lambda tree: dict(os.environ, DM_GAME='010015100B514000'))
+            with patch.object(regress, 'game_root', return_value=root / 'regress'), patch.object(regress, 'say'):
+                dst1, k1, _ = regress.host_for(NS(path=t1, id='r1'), g, 1)
+                dst2, k2, _ = regress.host_for(NS(path=t2, id='r2'), g, 1)
+                self.assertNotEqual((dst1, k1), (dst2, k2))
+                self.assertEqual(subprocess.check_output([str(dst1)], text=True).strip(), 'v1:010015100B514000')
+                self.assertEqual(subprocess.check_output([str(dst2)], text=True).strip(), 'v2:010015100B514000')
+                dst1_again, k1_again, s1_again = regress.host_for(NS(path=t1, id='r1'), g, 1)
+                self.assertEqual((dst1_again, k1_again, s1_again), (dst1, k1, 0))
+                past = time.time() - 5
+                for p in t1.rglob('*'):
+                    if p.is_file(): os.utime(p, (past, past))
+                (t1 / 'dm/third_party/codec/codec.c').write_text('#define CODEC_VAL "v1_updated"\n')
+                dst1_new, k1_new, _ = regress.host_for(NS(path=t1, id='r1'), g, 1)
+                self.assertNotEqual((dst1_new, k1_new), (dst1, k1))
+                self.assertEqual(subprocess.check_output([str(dst1_new)], text=True).strip(), 'v1_updated:010015100B514000')
+
+    def test_host_for_isolates_concurrent_titles_on_per_title_and_legacy_makefiles(self):
+        for legacy in (False, True):
+            with self.subTest(legacy=legacy), tempfile.TemporaryDirectory() as td:
+                root = Path(td); tree = root / 'tree'
+                self._make_host_tree(tree, 'shared', legacy=legacy)
+                games = [NS(id=gid, env=lambda t, gid=gid: dict(os.environ, DM_GAME=gid)) for gid in ('010015100B514000', '0100535012974000')]
+                with patch.object(regress, 'game_root', side_effect=lambda g, root=root: root / 'regress' / g.id), patch.object(regress, 'say'):
+                    with cf.ThreadPoolExecutor(max_workers=2) as pool:
+                        futs = [pool.submit(regress.host_for, NS(path=tree, id='rev'), g, 1) for g in games]
+                        results = {g.id: fut.result()[0] for g, fut in zip(games, futs)}
+                for gid, exe in results.items():
+                    self.assertEqual(subprocess.check_output([str(exe)], text=True).strip(), f'shared:{gid}')
+
+    def test_gl_fixed_function_chain_key_manifest_and_translation(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            p = root / 'translations.json'; p.write_text('{}')
+            self.assertEqual(regress.gl_manifest(p, True, root / 'log', fixed=True), {})
+            with self.assertRaises(regress.HarnessError): regress.gl_manifest(p, False, root / 'log', fixed=True)
+            with self.assertRaises(regress.HarnessError): regress.gl_manifest(p, True, root / 'log', fixed=False)
+            (root / 'translations_nonempty.json').write_text(json.dumps({'a_frag': {'st': 'ok'}}))
+            with self.assertRaises(regress.HarnessError): regress.gl_manifest(root / 'translations_nonempty.json', True, root / 'log', fixed=True)
+
+            # gl_fixed_mode uses profile_guess.build_sources evidence, not title ID
+            build = root / '0100000000000001_build'
+            (build / 'extract/v1/ExeFS').mkdir(parents=True)
+            (build / 'extract/v1/ExeFS/main').write_bytes(b'main')
+            (build / 'extract/v1/RomFS').mkdir(parents=True)
+            g = NS(id='0100000000000001', kind='gl', build=build, ver='v1',
+                   romfs=lambda: build / 'extract/v1/RomFS',
+                   shader_roots=lambda: [build / 'extract/v1/RomFS'],
+                   env=lambda tree: dict(os.environ, DM_GAME='0100000000000001'))
+            with patch.object(regress, 'load_module', return_value=NS(build_sources=lambda e, r, m: {'gl_fixed': (True, 'fixed')})):
+                self.assertTrue(regress.gl_fixed_mode(g))
+            with patch.object(regress, 'load_module', side_effect=lambda name, path: NS(build_sources=lambda e, r, m: {'gl_fixed': (False, 'shader')})):
+                self.assertFalse(regress.gl_fixed_mode(g))
+
+            # chain_key distinguishes fixed-function from shader-based GL
+            tree_root = root / 'repo'; tree_root.mkdir()
+            (tree_root / 'dm').symlink_to(REPO / 'dm')
+            tools_bin = root / 'bin'; tools_bin.mkdir()
+            xcrun = tools_bin / 'xcrun'
+            xcrun.write_text(f'#!{sys.executable}\n' + textwrap.dedent('''\
+                import pathlib, sys
+                args = sys.argv[1:]
+                if '-o' in args: pathlib.Path(args[args.index('-o') + 1]).write_bytes(b'stub-metal')
+            '''))
+            xcrun.chmod(0o755)
+            tree = NS(path=tree_root, id='cand')
+            fake_env = dict(os.environ, PATH=str(tools_bin) + os.pathsep + os.environ['PATH'])
+            with patch.dict(os.environ, fake_env, clear=True):
+                with patch.object(regress, 'gl_fixed_mode', return_value=True):
+                    _, _, k_fixed = regress.chain_key(tree, g, 'tools')
+                with patch.object(regress, 'gl_fixed_mode', return_value=False):
+                    _, _, k_shader = regress.chain_key(tree, g, 'tools')
+                self.assertNotEqual(k_fixed, k_shader)
+
+                # End-to-end chain_build_locked with real gl_shaders.py and fake xcrun: fixed=True succeeds, fixed=False fails on empty sources
+                (root / 'regress').mkdir(parents=True, exist_ok=True)
+                with patch.object(regress, 'game_root', return_value=root / 'regress'), patch.object(regress, 'say'):
+                    with patch.object(regress, 'gl_fixed_mode', return_value=True):
+                        m, out = regress.chain_build_locked(tree, g, NS(jobs=1, pause_lock=None), 'v', 'v1', k_fixed, root / 'out_fixed')
+                    self.assertEqual((m['total'], m['failed'], m['build_failed']), (0, 0, False))
+                    self.assertTrue((out / 'gl/gl_shaders.metallib').is_file())
+                    self.assertIn('# Fixed-function OpenGL uses the host Metal shaders', (out / 'gl/gl_shaders.tsv').read_text())
+                    with patch.object(regress, 'gl_fixed_mode', return_value=False):
+                        with self.assertRaises(regress.HarnessError):
+                            regress.chain_build_locked(tree, g, NS(jobs=1, pause_lock=None), 'v', 'v1', k_shader, root / 'out_shader')
+
+    def test_mixed_nvn_gl_chain_key_tracks_gl_capture_and_translator_without_changing_pure_nvn(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); build = root / ('0' * 16 + '_build')
+            (build / 'patched_v0').mkdir(parents=True)
+            pkg = build / 'shader/pkg'; pkg.mkdir(parents=True)
+            (pkg / 'a.bin').write_bytes(b'nvn-shader')
+            cap = build / 'extract/v0/gl_capture'; cap.mkdir(parents=True)
+            vert = cap / '0123456789abcdef.vert'
+            vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(0.0); }\n')
+            prof = root / 'profile'; prof.mkdir()
+            tools = root / 'tree/dm/gfx/tools'; tools.mkdir(parents=True)
+            gl_tool = tools / 'gl_shaders.py'; gl_tool.write_text('# v1\n')
+            compiler = root / 'glslangValidator'; compiler.write_bytes(b'glslang-v1')
+
+            g = regress.Game(root, build)
+            g.id, g.kind, g.derived = '0100D2D0190A4000', 'nvn', False
+            tree = NS(path=root / 'tree', py=lambda *args: '["chain", "inputs"]')
+            with patch.object(g, 'profile_dir', return_value=prof), \
+                 patch.dict(os.environ, {}, clear=True), \
+                 patch.object(regress.shutil, 'which', return_value=str(compiler)):
+                pure_before = regress.chain_key(tree, g, 'tools')[2]
+                vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(1.0); }\n')
+                self.assertEqual(regress.chain_key(tree, g, 'tools')[2], pure_before)
+                (prof / 'gl_capture.tsv').write_text('# comment only\n\n')
+                self.assertEqual(regress.chain_key(tree, g, 'tools')[2], pure_before)
+
+                (prof / 'gl_capture.tsv').write_text('# GL stages\n0123456789abcdef.vert\n')
+                mixed_base = regress.chain_key(tree, g, 'tools')[2]
+                self.assertNotEqual(mixed_base, pure_before)
+
+                # A GL-only edit invalidates the mixed key while NVN stays untouched.
+                vert.write_text('#version 300 es\nvoid main() { gl_Position = vec4(2.0); }\n')
+                mixed_gl_edit = regress.chain_key(tree, g, 'tools')[2]
+                self.assertNotEqual(mixed_gl_edit, mixed_base)
+
+                # Translator and compiler changes invalidate the mixed key.
+                gl_tool.write_text('# v2\n')
+                mixed_tool_edit = regress.chain_key(tree, g, 'tools')[2]
+                self.assertNotEqual(mixed_tool_edit, mixed_gl_edit)
+                compiler.write_bytes(b'glslang-v2')
+                self.assertNotEqual(regress.chain_key(tree, g, 'tools')[2], mixed_tool_edit)
+
+                # Missing gl_capture directory when gl_capture.tsv lists stages fails explicitly.
+                shutil.rmtree(cap)
+                with self.assertRaises(regress.HarnessError):
+                    regress.chain_key(tree, g, 'tools')
+
+    def test_mixed_nvn_gl_build_writes_gl_beside_nvn_and_reports_failures(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td); build = root / 'build'; tree = root / 'tree'
+            tools = tree / 'dm/gfx/tools'; tools.mkdir(parents=True)
+            (tree / 'dm/tools').mkdir(parents=True)
+            (tree / 'dm/tools/shader_lib.py').touch()
+            (build / 'shader/pkg').mkdir(parents=True)
+            cap = build / 'extract/v0/gl_capture'; cap.mkdir(parents=True)
+            (cap / 'aaaabbbbccccdddd.vert').write_text('#version 300 es\nvoid main() {}\n')
+            prof = root / 'profile'; prof.mkdir()
+            (prof / 'game.tsv').write_text('name\tMixed\n')
+
+            (tools / 'dmsh_build.py').write_text(textwrap.dedent('''\
+                import json, sys
+                from pathlib import Path
+                out = Path(sys.argv[2]) / 'b-v'
+                out.mkdir(parents=True, exist_ok=True)
+                (out / '_b_build.json').write_text(json.dumps([{'key': '0123456789abcdef', 'st': 'ok', 'err': ''}]))
+                (out / '0123456789abcdef_b.metal').write_text('kernel void main0() {}')
+                (out / '0123456789abcdef_b.metallib').write_bytes(b'nvn-lib')
+                (out / '0123456789abcdef_b.json').write_text('{}')
+            '''))
+            (tools / 'gl_shaders.py').write_text(textwrap.dedent('''\
+                import os, sys
+                from pathlib import Path
+                def one(item, tmp):
+                    mode = os.environ.get('TEST_GL_MODE', 'ok')
+                    if mode == 'fail_stage':
+                        return [('aaaabbbbccccdddd', None, ['vert: unsupported builtin'], None, '/aaaabbbbccccdddd.vert')]
+                    msl = Path(tmp) / 'aaaabbbbccccdddd_v.metal'
+                    msl.write_text('vertex void gl_aaaabbbbccccdddd_v() {}')
+                    rows = [('aaaabbbbccccdddd', 'vert', ['r:-1:0'], str(msl), '/aaaabbbbccccdddd.vert')]
+                    if mode == 'partial_fail':
+                        rows.append(('1111222233334444', None, ['frag: sampler limit'], None, '/1111222233334444.frag'))
+                    return rows
+                def main():
+                    import tempfile
+                    mode = os.environ.get('TEST_GL_MODE', 'ok')
+                    out = Path(sys.argv[-1])
+                    with tempfile.TemporaryDirectory() as tmp:
+                        one((b'src', 'vert', '/aaaabbbbccccdddd.vert'), tmp)
+                    if mode in ('fail_lib', 'fail_stage'):
+                        sys.exit(1)
+                    gl_dir = out / 'gl'; gl_dir.mkdir(parents=True, exist_ok=True)
+                    (gl_dir / 'gl_shaders.metallib').write_bytes(b'gl-lib')
+                    (gl_dir / 'gl_shaders.tsv').write_text('# GL shader ABI 3\\naaaabbbbccccdddd\\tvert\\tr:-1:0\\t/aaaabbbbccccdddd.vert\\n')
+            '''))
+
+            g = NS(id='0100D2D0190A4000', name='Mixed', kind='nvn', folder=root, build=build, ver='v0',
+                   env=lambda t: dict(os.environ), profile_dir=lambda t: prof)
+            regress.game_root(g).mkdir(parents=True, exist_ok=True)
+            a = NS(jobs=1, tools_fp='', pause_lock=None, shader_cache_gb=None)
+            def run(cmd, log, cwd, env, args, what):
+                r = regress.sh(cmd, cwd=cwd, env=env); log.write_text(r.stdout + r.stderr); return r.returncode, 0
+
+            with patch.object(regress, 'interface_check', return_value={'checked': 0, 'bad': []}), \
+                 patch.object(regress, 'run_heavy', side_effect=run), patch.object(regress, 'say'):
+                # Pure NVN (no gl_capture.tsv): existing behavior unchanged, no gl/ directory or build_failed flag.
+                pure_out = root / 'out_pure'
+                pure_m, _ = regress.chain_build_locked(NS(path=tree, id='pure'), g, a, 'v', 'i', 'k-pure', pure_out)
+                self.assertEqual((pure_m['total'], pure_m['ok'], pure_m['failed']), (1, 1, 0))
+                self.assertNotIn('build_failed', pure_m)
+                self.assertFalse((pure_out / 'gl').exists())
+
+                # Mixed NVN+GL: gl/ built beside b-v.img and GL stages included in manifest.
+                (prof / 'gl_capture.tsv').write_text('aaaabbbbccccdddd.vert\n')
+                mixed_out = root / 'out_ok'
+                with patch.dict(os.environ, TEST_GL_MODE='ok'):
+                    ok_m, _ = regress.chain_build_locked(NS(path=tree, id='base'), g, a, 'v', 'i', 'k-ok', mixed_out)
+                self.assertEqual((ok_m['total'], ok_m['ok'], ok_m['failed'], ok_m['build_failed']), (2, 2, 0, False))
+                self.assertIn('0123456789abcdef', ok_m['shaders'])
+                self.assertIn('gl:aaaabbbbccccdddd_vert', ok_m['shaders'])
+                self.assertTrue((mixed_out / 'gl/gl_shaders.metallib').is_file())
+                self.assertTrue((mixed_out / 'gl/gl_shaders.tsv').is_file())
+
+                # Re-hashing an older NVN manifest version preserves supplemental GL entries.
+                stale = json.loads((mixed_out / 'manifest.json').read_text())
+                stale['hashes'] = regress.NVN_HASHES - 1
+                (mixed_out / 'manifest.json').write_text(json.dumps(stale))
+                rehashed, _ = regress.chain_build_locked(NS(path=tree, id='base'), g, a, 'v', 'i', 'k-ok', mixed_out)
+                self.assertIn('gl:aaaabbbbccccdddd_vert', rehashed['shaders'])
+                self.assertIn('0123456789abcdef', rehashed['shaders'])
+
+                # Supplemental GL translation failure is visible in manifest, cmd_check, and report_md.
+                fail_out = root / 'out_fail'
+                with patch.dict(os.environ, TEST_GL_MODE='fail_stage'):
+                    fail_m, _ = regress.chain_build_locked(NS(path=tree, id='cand'), g, a, 'v', 'i', 'k-fail', fail_out)
+                self.assertEqual((fail_m['total'], fail_m['ok'], fail_m['failed'], fail_m['build_failed']), (2, 1, 1, True))
+                self.assertEqual(fail_m['shaders']['gl:aaaabbbbccccdddd_vert']['st'], 'translation failed')
+                self.assertIn('unsupported builtin', fail_m['shaders']['gl:aaaabbbbccccdddd_vert']['err'])
+
+                # Partial GL translation failure (exit 0, library still built) is still visible in manifest.
+                partial_out = root / 'out_partial'
+                with patch.dict(os.environ, TEST_GL_MODE='partial_fail'):
+                    partial_m, _ = regress.chain_build_locked(NS(path=tree, id='partial'), g, a, 'v', 'i', 'k-partial', partial_out)
+                self.assertEqual((partial_m['total'], partial_m['ok'], partial_m['failed'], partial_m['build_failed']), (3, 2, 1, False))
+                self.assertEqual(partial_m['shaders']['gl:1111222233334444_vert']['st'], 'translation failed')
+
+                # Supplemental GL library build failure is reported as a GL failure, not NVN.
+                lib_fail_out = root / 'out_lib_fail'
+                with patch.dict(os.environ, TEST_GL_MODE='fail_lib'):
+                    lib_fail_m, _ = regress.chain_build_locked(NS(path=tree, id='cand2'), g, a, 'v', 'i', 'k-libfail', lib_fail_out)
+                self.assertTrue(lib_fail_m['build_failed'])
+                self.assertEqual(lib_fail_m['shaders']['gl:aaaabbbbccccdddd_vert']['st'], 'library failed')
+
+            with ExitStack() as stack:
+                ca = NS(baseline='base', candidate='cand', no_smoke=True, rewrite=False, quick=False)
+                stack.enter_context(patch.object(regress, 'Tree', return_value=NS(id='tree')))
+                stack.enter_context(patch.object(regress, 'select', return_value=[g]))
+                stack.enter_context(patch.object(regress, 'rewriter_key', return_value='same'))
+                stack.enter_context(patch.object(regress, 'chain_build', side_effect=[(ok_m, mixed_out), (fail_m, fail_out)]))
+                stack.enter_context(patch.object(regress, 'new_report', return_value={'games': {}}))
+                finish = stack.enter_context(patch.object(regress, 'finish', return_value=1))
+                stack.enter_context(patch.object(regress, 'say'))
+                regress.cmd_check(ca)
+                gr = finish.call_args.args[0]['games'][g.id]
+                self.assertEqual(gr['status'], 'NEW-FAIL')
+                self.assertTrue(any('GL shader build failed' in r for r in gr['reasons']), gr['reasons'])
+                self.assertEqual([x['key'] for x in gr['chain']['newly_failing']], ['gl:aaaabbbbccccdddd_vert'])
+                md = regress.report_md({'baseline': None, 'candidate': None, 'command': 'chain', 'mode': 'static', 'status': 'NEW-FAIL', 'machine': {'chip': 'x', 'macos': 'x', 'xcode': 'x'}, 'secs': 1, 'games': {g.id: {'secs': {}, **gr}}})
+                self.assertIn('`gl:aaaabbbbccccdddd_vert`', md)
+
+    def _init_disposable_repo(self, td):
+        repo = Path(td) / 'repo'; root = Path(td) / 'root'
+        repo.mkdir(); root.mkdir()
+        def g(*args):
+            subprocess.run(['git', *args], cwd=repo, check=True, capture_output=True, text=True)
+        g('init')
+        g('config', 'user.name', 'test')
+        g('config', 'user.email', 'test@example.com')
+        # A developer's global core.excludesFile (one that ignores *.bin, say) hides the untracked payloads the
+        # Tree tests copy, and the copy then never runs; the disposable repo ignores only what it says it does.
+        (Path(td) / 'no-excludes').touch()
+        g('config', 'core.excludesFile', str(Path(td) / 'no-excludes'))
+        (repo / 'tracked.txt').write_text('base\n')
+        g('add', 'tracked.txt')
+        g('commit', '-m', 'init')
+        return repo, root
+
+    def test_tree_interrupted_copy_legacy_overlay_and_clean_reuse(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'first untracked payload\n' * 32, b'second untracked payload\n' * 64
+            (repo / 'extra').mkdir()
+            (repo / 'extra/a.bin').write_bytes(u1)
+            (repo / 'extra/b.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            copied = []
+            def fail_second(src, dst, *a, **kw):
+                copied.append(Path(src).name)
+                if len(copied) == 2:
+                    Path(dst).write_bytes(u2[:5])
+                    raise RuntimeError('interrupted second copy')
+                return real_copy2(src, dst, *a, **kw)
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root):
+                with patch.object(regress.shutil, 'copy2', side_effect=fail_second), self.assertRaisesRegex(RuntimeError, 'interrupted second copy'):
+                    regress.Tree('worktree')
+                # Retry publishes both untracked files intact and stamps completion marker.
+                t = regress.Tree('worktree')
+                self.assertEqual((t.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t.path / 'extra/b.bin').read_bytes(), u2)
+                marker = root / 'trees' / f'{t.id}.ready'
+                self.assertTrue(marker.is_file())
+                # Completed snapshot is reused without recopying.
+                with patch.object(regress.shutil, 'copy2', side_effect=AssertionError('should not recopy')):
+                    t_reuse = regress.Tree('worktree')
+                self.assertEqual(t_reuse.id, t.id)
+                self.assertEqual(t_reuse.path, t.path)
+                # Unmarked legacy overlay with a truncated file is repaired on first reuse and marked ready.
+                marker.unlink()
+                (t.path / 'extra/b.bin').write_bytes(u2[:7])
+                t_repaired = regress.Tree('worktree')
+                self.assertEqual(t_repaired.id, t.id)
+                self.assertEqual((t_repaired.path / 'extra/a.bin').read_bytes(), u1)
+                self.assertEqual((t_repaired.path / 'extra/b.bin').read_bytes(), u2)
+                self.assertTrue(marker.is_file())
+                # Clean revision preserves <sha12> ID and unmarked clean cache reuse.
+                head_sha = subprocess.run(['git', 'rev-parse', 'HEAD'], cwd=repo, check=True, capture_output=True, text=True).stdout.strip()
+                clean = regress.Tree('HEAD')
+                self.assertEqual(clean.id, head_sha[:12])
+                self.assertFalse((root / 'trees' / f'{clean.id}.ready').exists())
+                with patch.object(regress, 'git', wraps=regress.git) as wrapped_git:
+                    clean2 = regress.Tree('HEAD')
+                self.assertEqual(clean2.id, clean.id)
+                self.assertFalse(any(call.args[:2] == ('worktree', 'add') for call in wrapped_git.call_args_list))
+
+    def test_tree_concurrent_caller_waits_for_complete_snapshot(self):
+        with tempfile.TemporaryDirectory() as td:
+            repo, root = self._init_disposable_repo(td)
+            u1, u2 = b'alpha-bytes\n' * 16, b'beta-bytes\n' * 48
+            (repo / 'sub').mkdir()
+            (repo / 'sub/one.bin').write_bytes(u1)
+            (repo / 'sub/two.bin').write_bytes(u2)
+            real_copy2 = shutil.copy2
+            first_copied = threading.Event()
+            release_second = threading.Event()
+            copy_calls = []
+            def gated_copy2(src, dst, *a, **kw):
+                copy_calls.append(Path(src).name)
+                if len(copy_calls) == 1:
+                    res = real_copy2(src, dst, *a, **kw)
+                    first_copied.set()
+                    self.assertTrue(release_second.wait(timeout=10), 'writer was not released')
+                    return res
+                return real_copy2(src, dst, *a, **kw)
+            results, errors = {}, []
+            def run_tree(slot):
+                try: results[slot] = regress.Tree('worktree')
+                except BaseException as e: errors.append((slot, e))
+            with patch.object(regress, 'REPO', repo), patch.object(regress, 'ROOT', root), patch.object(regress.shutil, 'copy2', side_effect=gated_copy2):
+                writer = threading.Thread(target=run_tree, args=('writer',))
+                writer.start()
+                self.assertTrue(first_copied.wait(timeout=10), 'writer never copied first file')
+                reader = threading.Thread(target=run_tree, args=('reader',))
+                reader.start()
+                # Reader must remain blocked while writer holds the snapshot lock mid-copy.
+                reader.join(timeout=0.2)
+                self.assertTrue(reader.is_alive(), 'concurrent caller returned before snapshot publication completed')
+                release_second.set()
+                writer.join(timeout=10); reader.join(timeout=10)
+            self.assertEqual(errors, [])
+            self.assertEqual(results['writer'].id, results['reader'].id)
+            self.assertEqual(copy_calls, ['one.bin', 'two.bin'])   # reader reused the published snapshot without recopying
+            for slot in ('writer', 'reader'):
+                p = results[slot].path
+                self.assertEqual((p / 'sub/one.bin').read_bytes(), u1)
+                self.assertEqual((p / 'sub/two.bin').read_bytes(), u2)
 
 
 if __name__ == '__main__':

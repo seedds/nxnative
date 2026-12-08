@@ -165,6 +165,8 @@ static void input_listen(void) {
     });
 }
 
+void dm_audio_input_platform_listen(void) { input_listen(); }
+
 static int input_prepare_locked(void) {
     if (g_input.unit) return !atomic_load_explicit(&g_input.failed, memory_order_acquire);
     if (atomic_load_explicit(&g_input.failed, memory_order_acquire)) return 0;

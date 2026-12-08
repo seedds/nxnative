@@ -1,0 +1,25 @@
+# BLUE REFLECTION Quartet, Ray. Cartridge 1.0.0, Nintendo SDK 20.5.14.
+
+title_id	0100DBD024EF6003
+program_id	0100DBD024EF6003
+program_of	0100DBD024EF6000
+name	BLUE REFLECTION Quartet
+ipa	BlueReflectionQuartet.ipa
+app_category	public.app-category.games
+
+build	v0	1.0.0	main=a15ba00d263b5eb400eaacbb2c05190a	subsdk0=a9c08210149d6e4e37bfccd4491f58b6	sdk=14113deb20490afc27a1ed12d6930d8b
+package	v0
+shader_versions	v0
+modules	main subsdk0 sdk
+romfs_marker	Data/B2/NX/Res_EN/ui/seed_battle.g1t
+zip_store	.g1t:.metallib
+
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+depth_mode	zero
+shader_groups	/Saves/=saves /Event/=event /Script/=script /Data/=data /DLC/=dlc
+shader_note	BLUE REFLECTION Quartet shaders

@@ -9,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from unittest.mock import patch
+import zlib
 
 REPO = Path(__file__).resolve().parents[3]
 sys.path.insert(0, str(REPO / 'dm/gfx/tools'))
@@ -44,6 +45,71 @@ def legacy_pak(path, key, files):
     data += aes_encrypt(key, bytes(index))
     data += struct.pack('<BIIQQ', 1, uepak.PAK_MAGIC, 4, ioff, len(index)) + bytes(20)
     path.write_bytes(bytes(data))
+
+
+class InlineShaderZlib(unittest.TestCase):
+    def test_shader_header_can_follow_multiple_input_chunks(self):
+        code = ss.GFX_MAGIC + bytes(0x7c)
+        control = bytearray(0x880)
+        control[:4] = uepak.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        struct.pack_into('<I', control, 0x704, len(code))
+        record = b'LSLGSV' + struct.pack('<I', len(code)) + code + struct.pack('<I', len(control)) + control
+        stream = zlib.compress(record)
+        # Non-final empty stored blocks delay the first output past the probe's first chunk.
+        stream = stream[:2] + b'\x00\x00\x00\xff\xff' * 70 + stream[2:]
+        package = struct.pack('<I', len(stream)) + stream
+        out = []
+        ss.ue_inline_shaders(package, '/Game.pak#M', out)
+        self.assertEqual(out, [('/Game.pak#M#UE4', 'vs', bytes(control), code)])
+
+    def test_matching_header_requires_a_stream_that_fills_its_declared_span(self):
+        stream = zlib.compress(b'LSLG') + b'trailing bytes'
+        out = []
+        ss.ue_inline_shaders(struct.pack('<I', len(stream)) + stream, '/Game.pak#M', out)
+        self.assertEqual(out, [])
+
+
+class InlineShaderOodle(unittest.TestCase):
+    def test_framed_stream_without_literal_lslg(self):
+        code = ss.GFX_MAGIC + bytes(0x7c)
+        control = bytearray(0x880)
+        control[:4] = uepak.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        struct.pack_into('<I', control, 0x704, len(code))
+        record = b'LSLGSV' + struct.pack('<I', len(code)) + code + struct.pack('<I', len(control)) + control
+        stream = b'\x8c\x0c' + b'encoded header'
+        false_stream = b'\x8c\x0c' + b'not a shader'
+        false_frame = struct.pack('<QI', len(record), len(false_stream)) + false_stream
+        frame = struct.pack('<QI', len(record), len(stream)) + stream
+        out = []
+        with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed', side_effect=[None, record]) as decode:
+            ss.ue_inline_shaders(false_frame + frame, '/Game.pak#M', out)
+        self.assertEqual(decode.call_count, 2)
+        self.assertEqual(out, [(f'/Game.pak#M#UE{len(false_frame) + 12:x}', 'vs', bytes(control), code)])
+
+    def test_frame_too_short_for_lslg_never_reaches_the_decoder(self):
+        stream = b'\x8c\x06' + bytes(6)
+        frame = struct.pack('<QI', 217, len(stream)) + stream
+        with patch.object(ss, '_OODLE', object()), patch.object(ss, 'oodle_supposed') as decode:
+            out = []
+            ss.ue_inline_shaders(frame, '/Game.pak#M', out)
+        decode.assert_not_called()
+        self.assertEqual(out, [])
+
+    def test_literal_inside_compressed_data_is_not_a_stored_shader(self):
+        control = bytearray(0x880)
+        control[:4] = uepak.CTL_MAGIC
+        struct.pack_into('<I', control, 0x20, len(control))
+        tag = b'LSLGSP'
+        false_record = tag + struct.pack('<II', 0, len(control)) + control
+        code = ss.GFX_MAGIC + bytes(0x7c)
+        struct.pack_into('<I', control, 0x704, len(code))
+        record = tag + struct.pack('<I', len(code)) + code + struct.pack('<I', len(control)) + control
+        data = struct.pack('<I', len(false_record)) + false_record + struct.pack('<I', len(record)) + record
+        out = []
+        ss.ue_inline_shaders(data, '/Game.pak#M', out)
+        self.assertEqual(out, [(f'/Game.pak#M#UE{len(false_record) + 8:x}', 'ps', bytes(control), code)])
 
 
 @unittest.skipUnless(sys.platform == 'darwin', 'CommonCrypto')

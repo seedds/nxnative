@@ -23,7 +23,7 @@ int dm_opmode(void) {
 // Message numbers the host sends: 15 focus change, 30 operation mode change, 31 performance mode change, 95 startup logo disappeared
 enum { MSG_FOCUS = 15, MSG_OPMODE = 30, MSG_PERFMODE = 31, MSG_STARTUP_LOGO = 95 };
 #define MQ 32
-static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER; static pthread_cond_t g_mq_cond = PTHREAD_COND_INITIALIZER;   // cond: wakes the blocking PopNotificationMessage
+static pthread_mutex_t g_mq_lock = PTHREAD_MUTEX_INITIALIZER;
 static uint32_t g_mq[MQ]; static int g_mqh, g_mqn;
 static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after the game turns it on with Set*NotificationEnabled
 // Notification event (Hades main+0x3ed18c polls it every frame and pops one message each time it fires): the SDK's version returns the event oe::Initialize would have
@@ -32,17 +32,12 @@ static _Atomic int g_ntf_opmode, g_ntf_perfmode;          // only pushed after t
 // which does not clear it, then pops until the queue is empty; when the event was only ever signalled, the first focus change on iOS left it set and the thread spun on a core
 // (995 ms/s, 5-6 W on an iPhone). The count is read and the event set or cleared under g_mq_lock, so a push racing a pop cannot leave it cleared over a queued notification
 // (lock order g_mq_lock → G → g_se_lock; nothing takes g_mq_lock while holding G)
-static uint8_t g_mq_ev[0x80] __attribute__((aligned(16)));
-static _Atomic int g_mq_ev_on;
-static void mq_ev_sync(void) {
-    if (!atomic_load(&g_mq_ev_on)) return;
-    pthread_mutex_lock(&g_mq_lock);
+static void *g_mq_ev;
+static void mq_ev_sync(void) {   // g_mq_lock held
+    if (!g_mq_ev) return;
     if (g_mqn) hle_signal_system_event(g_mq_ev); else hle_clear_system_event(g_mq_ev);
-    pthread_mutex_unlock(&g_mq_lock);
 }
-static void mq_push_(uint32_t m);
-static void mq_push(uint32_t m) { mq_push_(m); mq_ev_sync(); }
-static void mq_push_(uint32_t m) {
+static void mq_push(uint32_t m) {
     pthread_mutex_lock(&g_mq_lock);
     // 15/30/31 are invalidation notifications meaning "query the current state", not events carrying historical values.
     // While one of the same type has not been taken yet, the first queue position is kept: a consumer loop only reads the latest state, repeated notifications write back the same thing, and with the same size there is no further resize.
@@ -51,10 +46,10 @@ static void mq_push_(uint32_t m) {
     // Per-occurrence messages (95, startup logo disappeared) keep a position each.
     if (m == MSG_FOCUS || m == MSG_OPMODE || m == MSG_PERFMODE)
         for (int i = 0; i < g_mqn; i++)
-            if (g_mq[(g_mqh + i) % MQ] == m) { pthread_mutex_unlock(&g_mq_lock); return; }
+            if (g_mq[(g_mqh + i) % MQ] == m) { mq_ev_sync(); pthread_mutex_unlock(&g_mq_lock); return; }
     if (g_mqn == MQ) die("oe notification queue overflow (is the game not popping?)");
     g_mq[(g_mqh + g_mqn++) % MQ] = m;
-    pthread_cond_broadcast(&g_mq_cond);
+    mq_ev_sync();
     pthread_mutex_unlock(&g_mq_lock);
 }
 void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc.): change the state and push 30 / 31 according to the switches the game has turned on
@@ -68,8 +63,8 @@ void dm_set_opmode(int m) {   // called by the front end (overheat downgrade etc
 // FocusState: 1 InFocus, 2 OutOfFocus, 3 Background. The front end calls dm_focus_set (iOS lifecycle / Mac window losing focus)
 static _Atomic int g_focus = 1; static _Atomic uint64_t g_focus_in_ns;   // the front end's state; time of its most recent entry into InFocus
 // Focus handling mode the game set (-1: none). The SDK's oe::SetFocusHandlingMode (SDK 18 sdk+0x3c5770) turns it into am's SetFocusHandlingMode(notify, ?, suspend) and
-// SetOutOfFocusSuspendingEnabled: 0 → (0, 0, 1), 1 → (1, 1, 0), 2 → (1, 0, 1), 3 → (0, 0, 1) + out-of-focus suspending. Only 1 and 2 ask for focus notifications; under 0 and 3
-// the system suspends the game out of focus and it never sees message 15 (the host's suspend is the guest clock freeze and the graphics gate). Super Mario Galaxy 2 sets 3, and
+// SetOutOfFocusSuspendingEnabled: 0 → (0, 0, 1), 1 → (1, 1, 0), 2 → (1, 0, 1), 3 → (0, 0, 1) + out-of-focus suspending. Only 1 and 2 ask for focus notifications.
+// Mode 3 also suspends the application during foreground library applets. Super Mario Galaxy 2 sets 3, and
 // its Wii layer's pause on focus 2 (main+0x663ba0) never finished: the main loop waits for the GX thread to pause (main+0x5ce870), which waits for work the paused CPU never sends
 static _Atomic int g_focus_mode = -1;
 static int focus_notifies(void) { int m = atomic_load(&g_focus_mode); return m != 0 && m != 3; }   // no mode set: notify, as before
@@ -79,11 +74,15 @@ static int focus_notifies(void) { int m = atomic_load(&g_focus_mode); return m !
 // after the InFocus notification (its notification thread main+0x8ea560 sets the flag main+0x87b5d0 takes each frame); with none its 2P character select never took input
 // (GitHub issue #550). The game sees the front end's state, or 2 while an applet is open over an application in focus; a change of what it sees is one notification 15
 static int g_applets; static _Atomic int g_seen = 1; static pthread_mutex_t g_seen_lock = PTHREAD_MUTEX_INITIALIZER;
+static void applet_suspend_sync(void) {   // g_seen_lock held
+    guest_clock_freeze_for(DM_CLOCK_APPLET, g_applets > 0 && atomic_load(&g_focus_mode) == 3);
+}
 static void focus_sync(int applets) {   // applets: +1 an applet opens, -1 one closes, 0 the front end's state changed
     pthread_mutex_lock(&g_seen_lock);
     g_applets += applets;
     if (g_applets < 0) die("dm_applet_leave without dm_applet_enter");
     int w = atomic_load(&g_focus), s = w == 1 && g_applets ? 2 : w, changed = atomic_exchange(&g_seen, s) != s;
+    if (applets) applet_suspend_sync();   // AlwaysSuspend: also park the guest while the native applet owns the foreground
     pthread_mutex_unlock(&g_seen_lock);
     if (!changed) return;   // pushed outside the lock: 15 only says "query the state again", so pushes from two threads need no order
     LOG("oe focus state → %d%s", s, applets > 0 ? " (library applet open)" : applets < 0 ? " (library applet closed)" : "");
@@ -92,6 +91,7 @@ static void focus_sync(int applets) {   // applets: +1 an applet opens, -1 one c
 void dm_applet_enter(const char *name) { LOG("oe library applet: %s", name); focus_sync(1); }
 void dm_applet_leave(void) { focus_sync(-1); }
 int dm_focus_now(void) { return atomic_load(&g_focus); }   // the front end's state, not an applet's: the display link follows the window
+int dm_focus_seen(void) { return atomic_load(&g_seen); }   // 1 only when focused and no library applet (keyboard, dialog, etc.) is open
 uint64_t dm_focus_in_since(void) { return atomic_load(&g_focus_in_ns); }   // graphics layer display link watchdog: stalls are only computed while active, counted from activation (nvn_mtl.m mtl_present_wait)
 void dm_focus_set(int st) {
     if (st < 1 || st > 3) die("dm_focus_set: invalid state %d", st);
@@ -229,7 +229,7 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
     if (relaunch) env[k++] = "DM_RELAUNCH=1";
     else {
         char *pp = NULL, *pe = NULL, *pv = NULL, *ou = NULL;
-        if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xf)) < 0) die("%s: out of memory", call);
+        if (asprintf(&pp, "%s/launch_param.bin", dir) < 0 || asprintf(&pe, "DM_LAUNCH_PARAM=%s", pp) < 0 || asprintf(&pv, "DM_PREV_PROGRAM=%d", (int)(DM_GAME_PROGRAM_ID & 0xfff)) < 0) die("%s: out of memory", call);
         if (open_users && asprintf(&ou, "DM_OPEN_USERS=%x", open_users) < 0) die("%s: out of memory", call);
         FILE *po = fopen(pp, "wb");
         if (!po || (n && fwrite(param, n, 1, po) != 1)) LOG("[RED] %s: cannot write %s", call, pp);
@@ -243,7 +243,7 @@ static int prog_plan_make(char **rows, int nr, int hit, prog_plan *out, const vo
 // The Mac's plan for starting program `index` in this one's place, into P (an earlier plan there is freed first); 0: nothing can start, this program just ends (P holds nothing)
 static int oe_plan(int index, const void *param, size_t n, int relaunch, prog_plan *P, const char *call) {
     prog_plan_free(P);
-    int cur = (int)(DM_GAME_PROGRAM_ID & 0xf);   // the program index is the program ID less the application's
+    int cur = (int)(DM_GAME_PROGRAM_ID & 0xfff);   // the program index is the program ID less the application's
     const char *pf = getenv("DM_PROGRAMS");
     if (!pf || !*pf) {   // a program run by itself
         if (!relaunch && index != cur) return 0;
@@ -293,7 +293,7 @@ static void oe_start(int index, const void *param, size_t n, int relaunch) {
     const char *what = relaunch ? "oe::RequestToRelaunchApplication" : "oe::ExecuteProgram";
     char hex[3 * 32 + 1] = "", call[192]; for (size_t i = 0; i < n && i < 32; i++) snprintf(hex + 3 * i, 4, " %02x", ((const uint8_t *)param)[i]);
     if (relaunch) snprintf(call, sizeof call, "%s", what); else snprintf(call, sizeof call, "%s(%d, %zu bytes of parameters:%s)", what, index, n, hex);
-    int cur = (int)(DM_GAME_PROGRAM_ID & 0xf);
+    int cur = (int)(DM_GAME_PROGRAM_ID & 0xfff);
     dm_gfx_quit_begin();   // this program ends: the pipeline archive starts writing now, beside the iPhone's notice (front_program_handoff, 1.5-3 s), and the exit waits for the rest
 #if !TARGET_OS_IPHONE
     static prog_plan P;
@@ -320,6 +320,8 @@ HLE_FORCE("_ZN2nn2oe14ExecuteProgramEiPKvm", "end this program and start another
 // Super Smash Bros. Ultimate 13.0.5 calls it after Options > Language > Yes ("the software will restart"), once the new language is saved. The SDK asks the am application proxy, which the
 // host never opens: applet::RequestToLaunchApplication read through the null proxy (sdk+0x804c8, SIGSEGV at address 0)
 HLE_FORCE("_ZN2nn2oe28RequestToRelaunchApplicationEv", "end this application and start it again from its first program, no launch parameter (on the Mac an execve of the host); never returns", void, h_oe_Relaunch, void) { oe_start(0, NULL, 0, 1); }
+// The SDK 3 entry point transfers a work buffer to the am capture applet. The host has no system recorder or application proxy, so leave the caller's buffer alone.
+HLE_FORCE("_ZN2nn2oe23EnableGamePlayRecordingEPvm", "start system video recording with a work buffer; the host has no system recording", void, h_oe_EnableGameplayRec, void *work, size_t size) { (void)work; (void)size; }
 HLE_FORCE("_ZN2nn2oe16DisableRecordingEv", "video recording switch; the host has no system recording", void, h_oe_DisableRec, void) {}
 // Silence the game's sound in system video captures (through am; FINAL FANTASY RESONANCE imports both): the host records nothing
 HLE_FORCE("_ZN2nn2oe13MuteRecordingEv", "mute the sound of system video recording; the host has no system recording", void, h_oe_MuteRec, void) {}
@@ -433,7 +435,11 @@ static pthread_once_t g_oe_once = PTHREAD_ONCE_INIT;
 
 HLE_FORCE("_ZN2nn2oe20GetCurrentFocusStateEv", "foreground / background state; the front end's dm_focus_set, out of focus while a library applet is open", int, h_oe_GetFocus, void) { return atomic_load(&g_seen); }
 HLE_FORCE("_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE", "focus handling mode; 1 and 2 get focus notifications, 0 and 3 none (see g_focus_mode)", void, h_oe_SetFocusMode, int m) {
-    atomic_store(&g_focus_mode, m); LOG("oe::SetFocusHandlingMode %d (%s)", m, focus_notifies() ? "focus notifications" : "suspended out of focus, no focus notifications");
+    pthread_mutex_lock(&g_seen_lock);
+    atomic_store(&g_focus_mode, m);
+    if (g_applets) applet_suspend_sync();
+    pthread_mutex_unlock(&g_seen_lock);
+    LOG("oe::SetFocusHandlingMode %d (%s)", m, focus_notifies() ? "focus notifications" : "no focus notifications");
 }
 
 // Notification: returns bool (w0), the host has no system notifications
@@ -442,31 +448,42 @@ HLE_FORCE("_ZN2nn2oe25TryPopNotificationMessageEPj", "system notification queue;
     pthread_mutex_lock(&g_mq_lock);
     int ok = g_mqn > 0;
     if (ok) { *msg = g_mq[g_mqh]; g_mqh = (g_mqh + 1) % MQ; g_mqn--; }
+    mq_ev_sync();   // also clear a stale signal when a pop finds the queue empty
     pthread_mutex_unlock(&g_mq_lock);
     if (ok) LOG("oe notification popped by the game: %u", *msg);   // state changes are rare, printing each one does not flood the log
-    mq_ev_sync();   // signalled again while notifications remain, cleared when the queue is empty (also a signal left behind by a pop that found it empty)
     return ok;
-}
-// The blocking form (Link's Awakening pops on a thread of its own, main+0xfa1ff8): the SDK's version waits on the system event oe::Initialize would have created,
-// and the host's oe::Initialize is a no-op, so it aborted on an uninitialized event. Wait for the host queue instead, then take the message the Try path's way
-HLE_FORCE("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits on the host queue", uint32_t, h_oe_PopMsg, void) {
-    pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that only pop this way (Mario Kart 8 Deluxe): the wait below reaches the Try path only once a notification is queued
-    uint32_t m = 0;
-    for (;;) {
-        pthread_mutex_lock(&g_mq_lock);
-        while (!g_mqn) {
-            dm_thread_native_wait(1);
-            pthread_cond_wait(&g_mq_cond, &g_mq_lock);
-            dm_thread_native_wait(0);
-        }
-        pthread_mutex_unlock(&g_mq_lock);
-        if (h_oe_TryPopMsg(&m)) return m;   // another thread may have taken it in between: wait again
-    }
 }
 HLE_FORCE("_ZN2nn2oe27GetNotificationMessageEventEv", "notification event: the host's auto-clear SystemEvent, signalled while the queue holds notifications", void *, h_oe_GetMsgEv, void) {
     pthread_once(&g_oe_once, oe_script_start);   // DM_OE_SCRIPT also for games that wait on the event and pop only once it fires (Monster Hunter Rise)
-    if (!atomic_load(&g_mq_ev_on)) { hle_bind_system_event(g_mq_ev, 1); atomic_store(&g_mq_ev_on, 1); mq_ev_sync(); }   // bound on the game's thread (it runs SDK code)
-    return g_mq_ev;
+    pthread_mutex_lock(&g_mq_lock);
+    void *event = g_mq_ev;
+    pthread_mutex_unlock(&g_mq_lock);
+    if (event) return event;
+
+    // Binding runs SDK code that can be paused in an SVC. Keep the queue lock out of that call and publish only a complete binding.
+    void *candidate = calloc(1, 0x80);
+    if (!candidate) die("oe notification event allocation failed");
+    hle_bind_system_event(candidate, 1);
+    pthread_mutex_lock(&g_mq_lock);
+    if (!g_mq_ev) { g_mq_ev = candidate; mq_ev_sync(); }
+    event = g_mq_ev;
+    pthread_mutex_unlock(&g_mq_lock);
+    if (event != candidate) { hle_destroy_system_event(candidate); free(candidate); }
+    return event;
+}
+// SDK 13.3.5 sdk+0x36d6e0 waits in nn::os::WaitSystemEvent before fetching each notification from am. Use that same guest wait on our queue's event.
+// The Dark Prince's IL2CPP collector could not suspend a waiter blocked in the former host condition variable. On the caller's stack the SDK wait enters the
+// normal SVC gate, which can suspend it and report its guest registers and stack. Event setup and queue access still use the big-stack entries above.
+HLE_FORCE_DIRECT("_ZN2nn2oe22PopNotificationMessageEv", "system notification queue (blocking); waits through the SDK on the queue's event", uint32_t, h_oe_PopMsg, void) {
+    unsigned (*try_pop)(uint32_t *) = (void *)h_oe_TryPopMsg_bs;
+    uint32_t message;
+    if (try_pop(&message)) return message;
+    void *(*get_event)(void) = (void *)h_oe_GetMsgEv_bs;
+    void *event = get_event();
+    void (*wait)(void *) = guest_sym("_ZN2nn2os15WaitSystemEventEPNS0_15SystemEventTypeE");
+    if (!wait) die("nn::os::WaitSystemEvent missing");
+    do { wait(event); } while (!try_pop(&message));
+    return message;
 }
 // bool arguments: Switch callers do not extend them, declared as unsigned and only the low 8 bits are looked at
 HLE_FORCE("_ZN2nn2oe28SetResumeNotificationEnabledEb", "resume notification switch; the host expresses resume as focus notification 15", void, h_oe_SetResumeNtf, unsigned on) { (void)on; }

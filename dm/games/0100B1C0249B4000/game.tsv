@@ -1,0 +1,30 @@
+# Frostpunk 1.0.1, 11 bit studios' Liquid engine, Nintendo SDK 20.5.19, NVN.
+title_id	0100B1C0249B4000
+program_id	0100B1C0249B4000
+name	Frostpunk
+ipa	Frostpunk.ipa
+app_category	public.app-category.games
+
+build	v65536	1.0.1	main=e258a7371ecd2a270591d9c574cf12c0	sdk=8bfebccd6f5c1392597b364b9ab22a8d
+package	v65536
+shader_versions	v65536
+
+modules	main sdk
+romfs_marker	textures-s3.dat
+zip_store	.dat:.metallib
+
+# The game sizes its heap from the application pool. The NPDM declares
+# zero system resource bytes, so Horizon reports no virtual address memory.
+mem_reserve	0x100000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+sys_resource	0x0
+
+# Match the game's NVN depth mode when compiling offline pipeline bases.
+depth_mode	zero
+
+fps_target	60
+
+shader_groups	/=romfs
+shader_note	Frostpunk shaders

@@ -92,7 +92,7 @@ static void finalized_upload(int write_after_record) {
     mtl_sub_begin();
     id<MTLTexture> before = tex_by_id(1), second = tex_by_id(2); uint64_t compatible_id = 0;
     CHECK(before && second && g_treg[1].view && g_treg[2].view, "live descriptors cache their texture");
-    CHECK(tex_fit(2, second, MTLTextureType2DArray, &compatible_id) && g_treg[2].alt, "live descriptor caches a compatible view");
+    CHECK(tex_fit(2, second, MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id) && g_treg[2].alt, "live descriptor caches a compatible view");
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "initial descriptor uploads completed");
     h_nvnTextureFinalize(&tex);
     CHECK(mtl_cpu_tex_count() == 0, "finalized texture leaves the live CPU set");
@@ -105,7 +105,7 @@ static void finalized_upload(int write_after_record) {
     CHECK(!memcmp(mem+131072, pixels, sizeof pixels), "finalized command snapshot uploads CPU-written pixels");
     mtl_sub_begin(); id<MTLTexture> registered = tex_by_id(1);
     CHECK(registered && registered.width == 4, "finalized registered descriptor resolves a Metal texture");
-    CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, &compatible_id), "late compatible view resolves");
+    CHECK(tex_fit(2, tex_by_id(2), MTLTextureType2DArray, NVN_DPF_FLOAT, &compatible_id), "late compatible view resolves");
     CHECK(mtl_wait(mtl_sub_commit(),5000000000ull), "registered descriptor upload completed");
     CHECK(!g_treg[1].view && !g_treg[2].view && !g_treg[2].alt, "late descriptor views retire at submission end");
     // Resolve again: a retired serial may already hold an NvPkg in the ghost cache.
@@ -419,6 +419,33 @@ static void retire_across_threads(void) {
     CHECK(ok, "across threads: the owner's counts and waiting objects agree with its tables");
     g_churn_x = nil;
     }
+}
+@interface TestDeferProbe : NSObject { @public dispatch_semaphore_t entered, gate; int *done; } @end
+@implementation TestDeferProbe
+- (void)dealloc { dispatch_semaphore_signal(entered); dispatch_semaphore_wait(gate, DISPATCH_TIME_FOREVER); *done = 1; }
+@end
+static void *defer_drain_worker(void *arg) { (void)arg; defer_drain(); return NULL; }
+static void *defer_gate_release(void *arg) { usleep(5000); dispatch_semaphore_signal((__bridge dispatch_semaphore_t)arg); return NULL; }
+static void defer_drain_wait_inflight(void) {
+    uint64_t f0 = g_fence, d0 = g_done;
+    dispatch_semaphore_t entered = dispatch_semaphore_create(0), gate = dispatch_semaphore_create(0);
+    int done = 0;
+    @autoreleasepool {
+        TestDeferProbe *p = [TestDeferProbe new];
+        p->entered = entered; p->gate = gate; p->done = &done;
+        defer_obj_at(p, 1, g_fence + 1);
+    }
+    g_fence++; pthread_mutex_lock(&g_mu); g_done = g_fence; pthread_mutex_unlock(&g_mu);
+    pthread_t drainer, releaser;
+    pthread_create(&drainer, NULL, defer_drain_worker, NULL);
+    dispatch_semaphore_wait(entered, DISPATCH_TIME_FOREVER);   // drainer has popped p from g_deferred and is mid-dealloc
+    defer_drain();
+    CHECK(!done, "a plain defer_drain returns while another thread still owns the popped object");
+    pthread_create(&releaser, NULL, defer_gate_release, (__bridge void *)gate);
+    defer_drain_wait();
+    CHECK(done == 1, "defer_drain_wait blocks until an in-flight defer_drain finishes dealloc");
+    pthread_join(releaser, NULL); pthread_join(drainer, NULL);
+    g_fence = f0; pthread_mutex_lock(&g_mu); g_done = d0; pthread_mutex_unlock(&g_mu);
 }
 // A CPU write published through a buffer must be visible to a texture sharing its
 // storage. Compare no flush, a direct pool flush, and a buffer-relative flush.
@@ -804,7 +831,7 @@ int main(int argc, const char **argv) { @autoreleasepool {
     CHECK(!own_tex_live(own.serial), "finalizing the object itself ends it");
     own.serial = 900002; mtl_tex_init(&own); moved = own; own.magic = 0; mtl_tex_release(&moved);
     CHECK(!own_tex_live(moved.serial), "a copy outliving the object it was initialized in ends the texture");
-    retired_classification(); pool_index(); descriptor_replacement();
+    retired_classification(); pool_index(); descriptor_replacement(); defer_drain_wait_inflight();
     if (argc > 1 && !strcmp(argv[1], "--metal")) {
         int stress_n = argc > 2 ? atoi(argv[2]) : 40;
         mtl_init(); write_texels_bounds(); finalized_upload(0); finalized_upload(1);

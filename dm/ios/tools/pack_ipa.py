@@ -18,7 +18,7 @@
 import argparse, atexit, collections, concurrent.futures as cf, ctypes, json, os, re, shutil, stat, struct, sys, tempfile, time, zipfile, zlib
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.realpath(__file__)), '..', '..', 'tools'))
-import shader_lib
+import shader_lib, vol_space
 
 LEVEL = 6
 IDX_VERSION = 3
@@ -88,19 +88,7 @@ def clone(old, dst):   # clone the checked inode, even if its path was replaced;
     except (AttributeError, OSError): return False
 
 
-class Statfs64(ctypes.Structure):   # Darwin's statfs64 layout from sys/mount.h, including the fields after f_fstypename
-    _fields_ = [('f_bsize', ctypes.c_uint32), ('f_iosize', ctypes.c_int32), ('counts', ctypes.c_uint64 * 5), ('f_fsid', ctypes.c_int32 * 2),
-                ('f_owner', ctypes.c_uint32), ('f_type', ctypes.c_uint32), ('f_flags', ctypes.c_uint32), ('f_fssubtype', ctypes.c_uint32),
-                ('f_fstypename', ctypes.c_char * 16), ('f_mntonname', ctypes.c_char * 1024), ('f_mntfromname', ctypes.c_char * 1024), ('reserved', ctypes.c_uint32 * 8)]
-
-
-def fs_type(root):
-    if sys.platform != 'darwin': return b''
-    fs = Statfs64()
-    try:
-        if ctypes.CDLL(None).statfs64(os.fsencode(root), ctypes.byref(fs)) == 0: return fs.f_fstypename
-    except (AttributeError, OSError): pass
-    return b''   # unknown identity: do not reuse
+def fs_type(root): return vol_space.statfs_type(root)   # unknown identity (b''): do not reuse
 
 
 class Zip:
@@ -284,10 +272,10 @@ def main():
     part, tmp, ipart = a.out + '.partial', a.out + '.clone', a.out + '.idx.partial'
     for path in (part, tmp, ipart):
         if os.path.lexists(path): os.unlink(path)
-    old, idx, infos = (None, None, {}) if a.no_reuse else load_index(a.out) or (None, None, {})
-    keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
+    old, idx, infos = (None, None, {}) if a.no_reuse or not any(apfs.values()) else load_index(a.out) or (None, None, {})
     z = None
     try:
+        keep, kept = prefix(es, files, infos, old, idx, apfs) if old else ([], 0)
         if kept:
             if clone(old, tmp):
                 with open(tmp, 'r+b') as f: f.truncate(kept)
@@ -318,6 +306,7 @@ def main():
                 pend.append(('load', e, pool.submit(load, e.path, deflate))); inflight += e.st.st_size
             while pend: inflight -= one()
         z.close()
+        if old: old.close(); old = None   # close before replacing the old IPA (Windows refuses os.replace onto an open file)
         st = os.stat(part)   # bind the index to this file before publishing; rename preserves its mtime
         os.replace(part, a.out)
     except BaseException:
@@ -326,7 +315,6 @@ def main():
             if os.path.lexists(path): os.unlink(path)
         if old: old.close()
         raise
-    if old: old.close()
     try:   # the index only after the rename: an IPA it does not describe (size, time) makes it ignored
         blob = json.dumps({'version': IDX_VERSION, 'level': LEVEL, 'zlib': zlib.ZLIB_RUNTIME_VERSION, 'ipa': [st.st_size, st.st_mtime_ns], 'files': files})
         with open(ipart, 'w') as f: f.write(blob)

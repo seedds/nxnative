@@ -1,4 +1,4 @@
-// Check the Mac presentation layer opacity policy (../front_mac_present.h, GitHub issue #1821).
+// Check the Mac presentation policies (../front_mac_present.h): the layer's opacity (GitHub issue #1821) and the screen's mode in fullscreen.
 #include "../front_mac_present.h"
 #include <stdio.h>
 #include <string.h>
@@ -36,6 +36,84 @@ int main(void) {
     CHECK(!strcmp(front_mac_layer_opaque_why(FRONT_MAC_COMP_AUTO, 0, 1), "window"), "why window");
     CHECK(!strcmp(front_mac_layer_opaque_why(FRONT_MAC_COMP_AUTO, 1, 0), "fullscreen on an unmirrored display"), "why fullscreen unmirrored");
     CHECK(!strcmp(front_mac_layer_opaque_why(FRONT_MAC_COMP_AUTO, 1, 1), "fullscreen on a mirrored display"), "why fullscreen mirrored");
+
+    // DM_SCREEN_MATCH parsing
+    CHECK(front_mac_screen_match_mode(NULL) == FRONT_MAC_MATCH_AUTO, "unset -> auto");
+    CHECK(front_mac_screen_match_mode("0") == FRONT_MAC_MATCH_OFF, "0 -> keeps every mode");
+    CHECK(front_mac_screen_match_mode("1") == FRONT_MAC_MATCH_FIXED, "1 -> fixed-rate mode for variable-refresh screens too");
+    CHECK(front_mac_screen_match_mode("") == FRONT_MAC_MATCH_AUTO, "empty -> auto");
+    CHECK(front_mac_screen_match_mode("2") == FRONT_MAC_MATCH_AUTO, "other -> auto");
+
+    // A variable-refresh mode is kept only by default, for 30/60 Hz requests, where the 120 Hz link paces it and no fixed >=120 Hz candidate exists
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 60, 60, 1) == 1, "auto, VRR, 60 Hz req, fixed 60 candidate, 120 Hz link -> kept");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 30, 60, 1) == 1, "auto, VRR, 30 Hz req, fixed 60 candidate, 120 Hz link -> kept");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 60, 0, 1) == 1, "auto, VRR, 60 Hz req, no fixed candidate, 120 Hz link -> kept");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 60, 120, 1) == 0, "240 Hz VRR with fixed 120 Hz candidate -> switches to fixed 120 Hz");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 30, 120, 1) == 0, "240 Hz VRR at 30 Hz req with fixed 120 Hz candidate -> switches to fixed 120 Hz");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 120, 60, 1) == 0, "120 Hz req -> handled by fixed/VRR mode search");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_FIXED, 1, 60, 60, 1) == 0, "DM_SCREEN_MATCH=1 -> switches to fixed-rate mode");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_FIXED, 1, 30, 60, 1) == 0, "DM_SCREEN_MATCH=1 at 30 Hz req -> switches to fixed-rate mode");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 0, 60, 60, 1) == 0, "fixed-rate mode -> not kept as VRR");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 60, 60, 0) == 0, "no 120 Hz link (144 Hz or DM_PRESENT_LINK set) -> switches to fixed-rate mode");
+    CHECK(front_mac_keep_vrr(FRONT_MAC_MATCH_AUTO, 1, 0, 60, 1) == 0, "zero request -> not kept");
+
+    // DM_WINDOW_TOP parsing and startup DM_FULLSCREEN suppression
+    CHECK(front_mac_window_top(NULL) == 0, "DM_WINDOW_TOP unset -> off");
+    CHECK(front_mac_window_top("") == 0, "DM_WINDOW_TOP empty -> off");
+    CHECK(front_mac_window_top("0") == 0, "DM_WINDOW_TOP=0 -> off");
+    CHECK(front_mac_window_top("bogus") == 0, "DM_WINDOW_TOP non-numeric -> off");
+    CHECK(front_mac_window_top("1") == 1, "DM_WINDOW_TOP=1 -> on");
+    CHECK(front_mac_window_top("2") == 1, "DM_WINDOW_TOP nonzero -> on");
+
+    CHECK(front_mac_want_fullscreen(NULL, 0) == 0, "DM_FULLSCREEN unset -> window");
+    CHECK(front_mac_want_fullscreen("0", 0) == 0, "DM_FULLSCREEN=0 -> window");
+    CHECK(front_mac_want_fullscreen("1", 0) == 1, "DM_FULLSCREEN=1 without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("yes", 0) == 1, "DM_FULLSCREEN non-zero string without top -> fullscreen");
+    CHECK(front_mac_want_fullscreen("1", 1) == 0, "DM_WINDOW_TOP=1 suppresses startup DM_FULLSCREEN=1");
+    CHECK(front_mac_want_fullscreen("yes", 1) == 0, "DM_WINDOW_TOP=1 suppresses any startup DM_FULLSCREEN");
+
+    // DM_SCREEN selection: all-ASCII digits = CGDirectDisplayID (NSScreenNumber), #<n> = 0-based index, else case-insensitive substring
+    const front_mac_screen_info screens[] = {
+        {1u, "Built-in Retina Display"},
+        {3u, "DELL S2725QC"},
+        {69734662u, "Studio Display #3"},
+        {0u, NULL},
+    };
+    const int nscreens = (int)(sizeof screens / sizeof screens[0]);
+    CHECK(front_mac_pick_screen(NULL, screens, nscreens) == -1, "DM_SCREEN unset -> none");
+    CHECK(front_mac_pick_screen("", screens, nscreens) == -1, "DM_SCREEN empty -> none");
+    CHECK(front_mac_pick_screen("1", screens, 0) == -1, "empty screen list -> none");
+    CHECK(front_mac_pick_screen("1", NULL, nscreens) == -1, "NULL screen list -> none");
+
+    // Display ID matching (NX2Apple compatibility: 1 picks display_id 1 at index 0, not index 1)
+    CHECK(front_mac_pick_screen("1", screens, nscreens) == 0, "DM_SCREEN=1 -> display_id 1 (index 0)");
+    CHECK(front_mac_pick_screen("3", screens, nscreens) == 1, "DM_SCREEN=3 -> display_id 3 (index 1)");
+    CHECK(front_mac_pick_screen("69734662", screens, nscreens) == 2, "DM_SCREEN=69734662 -> large display_id (index 2)");
+    CHECK(front_mac_pick_screen("0", screens, nscreens) == -1, "DM_SCREEN=0 (kCGNullDirectDisplay) -> none");
+    CHECK(front_mac_pick_screen("2", screens, nscreens) == -1, "unmatched display ID does not fall through to S2725QC");
+    CHECK(front_mac_pick_screen("27", screens, nscreens) == -1, "all-digit string does not fall through to substring match");
+    CHECK(front_mac_pick_screen("4294967297", screens, nscreens) == -1, "uint32 overflow does not wrap to display_id 1");
+    CHECK(front_mac_pick_screen("99999999999999999999999999", screens, nscreens) == -1, "huge digit string -> none");
+
+    // Positional index (#<n>)
+    CHECK(front_mac_pick_screen("#0", screens, nscreens) == 0, "DM_SCREEN=#0 -> index 0");
+    CHECK(front_mac_pick_screen("#1", screens, nscreens) == 1, "DM_SCREEN=#1 -> index 1");
+    CHECK(front_mac_pick_screen("#3", screens, nscreens) == 3, "DM_SCREEN=#3 -> index 3 (even with NULL name)");
+    CHECK(front_mac_pick_screen("#4", screens, nscreens) == -1, "DM_SCREEN=#4 out of range -> none");
+    CHECK(front_mac_pick_screen("#3", screens, 3) == -1, "out-of-range #<n> does not fall through to 'Studio Display #3'");
+    CHECK(front_mac_pick_screen("#4294967296", screens, nscreens) == -1, "overflowed #<n> -> none");
+
+    // Name substring matching (ASCII case-insensitive) and edge cases
+    CHECK(front_mac_pick_screen("dell", screens, nscreens) == 1, "DM_SCREEN=dell -> DELL S2725QC");
+    CHECK(front_mac_pick_screen("BUILT-IN", screens, nscreens) == 0, "DM_SCREEN=BUILT-IN -> Built-in Retina Display");
+    CHECK(front_mac_pick_screen("s2725qc", screens, nscreens) == 1, "DM_SCREEN=s2725qc -> DELL S2725QC");
+    CHECK(front_mac_pick_screen("display", screens, nscreens) == 0, "first matching screen wins");
+    CHECK(front_mac_pick_screen("Studio", screens, nscreens) == 2, "DM_SCREEN=Studio -> Studio Display #3");
+    CHECK(front_mac_pick_screen("nonexistent", screens, nscreens) == -1, "unmatched name -> none");
+    CHECK(front_mac_pick_screen("#", screens, nscreens) == 2, "bare '#' treated as name substring");
+    CHECK(front_mac_pick_screen("#foo", screens, nscreens) == -1, "non-digit '#foo' treated as name substring");
+    CHECK(front_mac_pick_screen("\xff\xfe", screens, nscreens) == -1, "invalid UTF-8 -> none without crash");
+    CHECK(front_mac_pick_screen("\xd9\xa1", screens, nscreens) == -1, "non-ASCII Unicode digit is not treated as index 0");
 
     printf("front present policy: %d checks, %d failed\n", checks, fails);
     return fails != 0;

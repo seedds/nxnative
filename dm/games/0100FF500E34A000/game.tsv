@@ -31,6 +31,9 @@ app_pool	0xCD500000
 # The NPDM declares no system resource; virtual address memory is disabled.
 sys_resource	0x0
 
+# Monolith's native frame interval controls its frame-end wait.
+fps_target	60
+
 # ---- Shader split ----
 shader_groups	/chr/=chr /menu/=menu /eff/=eff /script/=script /bdat/=bdat /cs/=cs /map/=map /monolib/=monolib /sound/=sound /movie/=movie /param/=param /config/=config
 shader_note	Xenoblade Chronicles: Definitive Edition shaders

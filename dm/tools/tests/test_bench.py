@@ -9,6 +9,25 @@ spec = importlib.util.spec_from_file_location('bench', REPO / 'scripts/bench.py'
 
 
 class Bench(unittest.TestCase):
+    @contextlib.contextmanager
+    def wait_for_host_fixture(self):
+        real_popen = subprocess.Popen
+
+        def popen(*args, cwd, **kwargs):
+            ready = Path(cwd) / 'host.ready'
+            ready.unlink(missing_ok=True)
+            proc = real_popen(*args, cwd=cwd, **kwargs)
+            self.addCleanup(bench.stop_host, proc)
+            # Let the fixture finish setup or exit before bench starts its short window.
+            deadline = time.monotonic() + 10
+            while not ready.is_file() and proc.poll() is None:
+                self.assertLess(time.monotonic(), deadline, 'the synthetic host did not become ready')
+                time.sleep(0.02)
+            return proc
+
+        with mock.patch.object(bench.subprocess, 'Popen', popen), mock.patch.object(bench, 'EXIT_TAIL', 0):
+            yield
+
     def test_window_and_percentiles(self):
         with tempfile.TemporaryDirectory() as d:
             f = Path(d) / 'frames.tsv'
@@ -55,11 +74,14 @@ class Bench(unittest.TestCase):
             for name, r in rs.items(): self.assertTrue(r['keys'] and r['secs'] > 0 and r['from'] >= 0, f'{t}: {name}')
 
     def test_optional_metrics_across_runs(self):
-        runs = [{'frames': 2, 'fps': 60, 'gpu_p50': None}, {'frames': 2, 'fps': 58, 'gpu_p50': 7, 'game_speed': 1.0},
+        runs = [{'frames': 2, 'fps': 1, 'host_exit': 70}, {'frames': 2, 'fps': 1, 'host_exit': -9}, {'frames': 2, 'fps': 1, 'host_exit': 0},
+                {'frames': 2, 'fps': 60, 'gpu_p50': None}, {'frames': 2, 'fps': 58, 'gpu_p50': 7, 'game_speed': 1.0},
                 {'frames': 2, 'fps': 62, 'gpu_p50': 9}, {'frames': 0, 'fps': 1, 'game_speed': 0.1}]
         for order in (runs, list(reversed(runs))):
             row = bench.table({'base': order}, ['fps', 'gpu_p50', 'game_speed', 'missing']).splitlines()[-1]
             self.assertEqual(row, '| base | 3 | 60 (58–62) | 8 (7–9) | 1 | – |')
+        all_failed = bench.table({'failed': [{'frames': 2, 'fps': 1, 'host_exit': 70}]}, ['fps', 'gpu_p50']).splitlines()[-1]
+        self.assertEqual(all_failed, '| failed | 0 | – | – |')
 
     def test_cli_relative_paths(self):
         with mock.patch.dict(os.environ), tempfile.TemporaryDirectory() as d:
@@ -70,8 +92,8 @@ class Bench(unittest.TestCase):
             (root / 'variant/patched_v0').mkdir(parents=True)
             (root / 'variant/msl').mkdir(); (root / 'variant/pso').mkdir(); (root / 'variant/shmap.tsv').write_text('# synthetic\n')
             host = root / 'variant/host'
-            host.write_text('''#!/usr/bin/env python3
-import json, os, pathlib, sys
+            host.write_text(f'''#!{sys.executable}
+import os, pathlib, signal, sys
 paths = [sys.argv[1]] + [os.environ[k] for k in ('DM_ROOT', 'DM_ROMFS', 'DM_SAVE', 'DM_TEMP', 'DM_MSL_DIR', 'DM_NVN_SHMAP', 'DM_NVN_TSV', 'DM_CTL', 'DM_PSO_BUNDLE')]
 assert all(pathlib.Path(p).is_absolute() for p in paths), paths
 assert pathlib.Path(sys.argv[1]).is_dir()
@@ -84,7 +106,8 @@ save = pathlib.Path(os.environ['DM_SAVE']) / 'sentinel'
 assert save.read_text() == 'original'
 save.write_text('child changed its copy')
 pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n')
-pathlib.Path('paths.json').write_text(json.dumps(paths))
+pathlib.Path('host.ready').touch()
+while True: signal.pause()
 ''')
             host.chmod(0o755)
             route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
@@ -95,15 +118,70 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
                 for extra in (['--variant', variant + ',pso=variant/pso'], ['--variant', variant, '--pso-archive', 'variant/pso'],
                               ['--variant', variant + ',pso=off'], ['--variant', variant, '--pso-archive', 'off']):
                     with mock.patch.object(sys, 'argv', ['bench.py', build.name, '--out', 'relative-results', '--runs', '1', '--no-hud'] + extra), \
-                         mock.patch.object(bench, 'routes', return_value={'test': route}), contextlib.redirect_stdout(io.StringIO()):
+                         mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                         self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
                         with self.assertRaises(SystemExit) as ex: bench.main()
                     self.assertEqual(ex.exception.code, 0, (root / 'relative-results/base-1/log.txt').read_text())
                     results = json.loads((root / 'relative-results/results.json').read_text())
                     self.assertEqual(results['results']['base'][0]['frames'], 1)
+                    self.assertNotIn('host_exit', results['results']['base'][0])
                     self.assertTrue((root / 'relative-results/results.md').is_file())
                     self.assertEqual((build / 'run/save/sentinel').read_text(), 'original')
             finally:
                 os.chdir(cwd)
+
+    def test_host_early_exit(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            host = root / 'host'
+            host.write_text('''#!/bin/sh
+if [ "$FAKE_EXIT" = mixed ]; then
+    if [ ! -e "$FAKE_MARKER" ]; then
+        : > "$FAKE_MARKER"
+        printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n2\\t@t_s\\t0.02\\n2\\t@frame_ms\\t10\\n' > "$DM_NVN_TSV"
+        : > host.ready
+        exec sleep 60
+    fi
+    printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n1\\t@draws\\t500\\n1\\t@sub_cpu_ms\\t1.0\\n' > "$DM_NVN_TSV"
+    exit 70
+fi
+printf '1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t10\\n' > "$DM_NVN_TSV"
+case "$FAKE_EXIT" in
+    stay) : > host.ready; exec sleep 60 ;;
+    kill) kill -9 $$ ;;
+    *) exit "$FAKE_EXIT" ;;
+esac
+''')
+            host.chmod(0o755)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            for mode, want_rc, want_exit in (('stay', 0, None), ('70', 1, 70), ('0', 1, 0), ('kill', 1, -signal.SIGKILL)):
+                out = root / f'out-{mode}'; buf = io.StringIO()
+                argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={host},FAKE_EXIT={mode}']
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                     self.wait_for_host_fixture(), contextlib.redirect_stdout(buf):
+                    with self.assertRaises(SystemExit) as ex: bench.main()
+                self.assertEqual(ex.exception.code, want_rc, mode)
+                r = json.loads((out / 'results.json').read_text())['results']['base'][0]
+                self.assertEqual(r['frames'], 1, mode)
+                self.assertEqual(r.get('host_exit'), want_exit, mode)
+                md = (out / 'results.md').read_text()
+                if want_exit is None:
+                    self.assertIn('| base | 1 | 10 |', md)
+                else:
+                    self.assertIn('| base | 0 | – |', md)
+                    self.assertIn(f'host exited early with {want_exit}', buf.getvalue())
+            out = root / 'out-mixed'; marker = root / 'mixed.seen'; buf = io.StringIO()
+            argv = ['bench.py', str(build), '--out', str(out), '--runs', '2', '--no-hud', '--variant', f'base:host={host},FAKE_EXIT=mixed,FAKE_MARKER={marker}']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(buf):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 1)
+            rs = json.loads((out / 'results.json').read_text())['results']['base']
+            self.assertEqual([(r['frames'], r.get('host_exit')) for r in rs], [(2, None), (1, 70)])
+            md = (out / 'results.md').read_text()
+            self.assertIn('| base | 1 | 20 |', md)
+            self.assertNotIn('draws_p50', md)
 
     def test_failed_launch_releases_lock(self):
         with tempfile.TemporaryDirectory() as d:
@@ -131,6 +209,95 @@ pathlib.Path('paths.json').write_text(json.dumps(paths))
                 seen.clear()
                 with self.assertRaises(FileNotFoundError): bench.run_one(argparse.Namespace(**{**vars(a), 'env': ['DM_SAVE_SYNC=0']}), '01007EF00011E000', build, {'host': str(root / 'host')}, route, root / 'out', None)
                 self.assertEqual(seen['DM_SAVE_SYNC'], '0')
+
+    def test_rerun_clears_stale_artifacts_and_preserves_unrelated_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            good_host = root / 'good_host'
+            good_host.write_text(f'''#!{sys.executable}
+import os, pathlib, signal
+pathlib.Path(os.environ['DM_NVN_TSV']).write_text('1\\t@t_s\\t0.01\\n1\\t@frame_ms\\t16\\n')
+pathlib.Path('shot_1s.png').write_bytes(b'old-png')
+(pathlib.Path(os.environ['DM_TEMP']) / 'stale.tmp').write_text('old-temp')
+pathlib.Path('keep.txt').write_text('unrelated')
+pathlib.Path('host.ready').touch()
+while True: signal.pause()
+''')
+            good_host.chmod(0o755)
+            silent_host = root / 'silent_host'
+            silent_host.write_text(f'''#!{sys.executable}
+import pathlib, signal
+pathlib.Path('host.ready').touch()
+while True: signal.pause()
+''')
+            silent_host.chmod(0o755)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+
+            # First run succeeds with 1 frame, screenshot, temp file, and an unrelated file.
+            argv1 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={good_host}']
+            with mock.patch.object(sys, 'argv', argv1), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 0)
+            run_dir = out / 'base-1'
+            self.assertTrue((run_dir / 'frames.tsv').is_file())
+            self.assertTrue((run_dir / 'shot_1s.png').is_file())
+            self.assertTrue((run_dir / 'temp/stale.tmp').is_file())
+            self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
+
+            # Second run with a host that stays alive without writing frames.tsv must NOT inherit stale frames.
+            argv2 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={silent_host}']
+            with mock.patch.object(sys, 'argv', argv2), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 1)
+            r2 = json.loads((out / 'results.json').read_text())['results']['base'][0]
+            self.assertEqual(r2['frames'], 0)
+            self.assertFalse((run_dir / 'frames.tsv').exists())
+            self.assertFalse((run_dir / 'shot_1s.png').exists())
+            self.assertFalse((run_dir / 'temp/stale.tmp').exists())
+            self.assertEqual((run_dir / 'keep.txt').read_text(), 'unrelated')
+
+            # Seed stale frames again, then rerun with /usr/bin/false: must report 0 frames and nonzero exit.
+            (run_dir / 'frames.tsv').write_text('1\t@t_s\t0.01\n1\t@frame_ms\t16\n')
+            argv3 = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', 'base:host=/usr/bin/false']
+            with mock.patch.object(sys, 'argv', argv3), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 self.wait_for_host_fixture(), contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as ex: bench.main()
+            self.assertEqual(ex.exception.code, 1)
+            r3 = json.loads((out / 'results.json').read_text())['results']['base'][0]
+            self.assertEqual(r3['frames'], 0)
+            self.assertEqual(r3.get('host_exit'), 1)
+
+    def test_aborted_rerun_clears_stale_summaries(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            out.mkdir()
+            (out / 'results.json').write_text('{"stale": true}')
+            (out / 'results.md').write_text('stale')
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', f'base:host={root / "missing-host"}']
+            with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(FileNotFoundError): bench.main()
+            self.assertFalse((out / 'results.json').exists())
+            self.assertFalse((out / 'results.md').exists())
+
+    def test_concurrent_out_lock_fails_fast(self):
+        with tempfile.TemporaryDirectory() as d:
+            root = Path(d); gid = '01007EF00011E000'; build = root / f'{gid}_build'; out = root / 'out'
+            for sub in ('patched_v0', 'extract/v0/RomFS', 'run/save'): (build / sub).mkdir(parents=True)
+            route = {'keys': '0:A', 'from': 0, 'secs': 0.1, 'about': 'synthetic'}
+            with bench.hold_out_lock(out):
+                err = io.StringIO()
+                argv = ['bench.py', str(build), '--out', str(out), '--runs', '1', '--no-hud', '--variant', 'base:host=/usr/bin/false']
+                with mock.patch.object(sys, 'argv', argv), mock.patch.object(bench, 'routes', return_value={'test': route}), \
+                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(err):
+                    with self.assertRaises(SystemExit) as ex: bench.main()
+                self.assertEqual(ex.exception.code, 1)
+                self.assertIn('already writing', err.getvalue())
 
 
 class Stop(unittest.TestCase):

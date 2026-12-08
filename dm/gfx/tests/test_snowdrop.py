@@ -106,6 +106,25 @@ class SnowdropTests(unittest.TestCase):
         data = archive(split.zstd_mod().compress(b''.join(shader('ps'))), record(b'other asset' + split.CTL_MAGIC + bytes(8)))
         self.assertEqual(split.snowdrop_shaders(data, '/other assets'), [])
 
+    def test_sdf_v23_lz4_cache_crosses_block_boundary(self):
+        import lz4.block
+
+        def lz4_cache(stage, prefix):
+            body = prefix + b''.join(shader(stage))
+            raw = struct.pack('<5I', 0xbbcdd991, 0x13c, 0, len(body), 0) + body
+            return b''.join(lz4.block.compress(raw[i:i + 0x10000], store_size=False) for i in range(0, len(raw), 0x10000))
+
+        # The compute shader's control section straddles two independent LZ4 blocks.
+        compute = lz4_cache('cs', bytes(0x10000 - 32))
+        pixel = lz4_cache('ps', b'\x91\xd9\xcd\xbb')
+        header = b'BERG\x17\0\0\0' + bytes(48)
+        stray_magic = b'\x51\x91\xd9\xcd\xbb\x00\xff\xff'
+        found = split.snowdrop_shaders(header + stray_magic + compute + pixel, '/v23')
+        self.assertEqual([s for _, s, _, _ in found], ['cs', 'ps'])
+        self.assertEqual([entry[2:] for entry in found], [shader('cs'), shader('ps')])
+        with self.assertRaisesRegex(SystemExit, 'incomplete LZ4 cache block'):
+            split.snowdrop_shaders(header + compute[:-8], '/truncated v23')
+
     def test_record_bounds_and_decoded_length_are_checked(self):
         for legacy in (False, True):
             with self.subTest(legacy=legacy):

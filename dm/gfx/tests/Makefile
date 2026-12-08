@@ -1121,6 +1121,16 @@ check_t_vk_argbuf: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 t_vk_renderdragon: $(OBJ_DIR)/vk/t/t_vk_renderdragon.m.o $(MTL_T_OBJ) $(NVN_MTL_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)
 check_t_vk_renderdragon: RUN_ENV = MTL_DEBUG_LAYER=1
+# Runtime SPIR-V -> MSL fallback (vk_spirv.cpp + vendored SPIRV-Cross): graphics, push constants, dual-source, compute, multi-entry, fix_strides.
+SPIRV_CROSS_LIB = ../../host/gen/spirv_cross/libspirv_cross.a
+$(SPIRV_CROSS_LIB): host_msl_force
+	$(MAKE) -C ../../host gen/spirv_cross/libspirv_cross.a GAME=$(GAME)
+$(OBJ_DIR)/vk/vk_spirv.cpp.o: ../vk/vk_spirv.cpp ../vk/vk_spirv.h
+	@mkdir -p $(dir $@)
+	$(CCACHE) clang++ $(CFLAGS) -std=c++17 -I../../third_party/spirv-cross -c $< -o $@
+t_vk_spirv: $(OBJ_DIR)/vk/t/t_vk_spirv.m.o $(OBJ_DIR)/vk/vk_spirv.cpp.o $(SPIRV_CROSS_LIB) $(MTL_T_OBJ) $(NVN_MTL_OBJ)
+	clang $(CFLAGS) -fobjc-arc -o $@ $^ -lc++ $(FW)
+check_t_vk_spirv: RUN_ENV = MTL_DEBUG_LAYER=1 MTL_SHADER_VALIDATION=1
 # Float32 missing components retain float padding through integer shader inputs.
 t_float_pad: $(OBJ_DIR)/t/t_float_pad.m.o $(MTL_T_OBJ)
 	clang $(CFLAGS) -fobjc-arc -o $@ $^ $(FW)

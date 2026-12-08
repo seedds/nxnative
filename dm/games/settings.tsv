@@ -37,6 +37,7 @@ DM_VIEWPORT_X	range	-1.00:1.00:0.25	0	platform:ios	Game	Horizontal position	Nega
 DM_VIEWPORT_Y	range	-1.00:1.00:0.25	0	platform:ios	Game	Vertical position	Negative moves up; positive moves down.	needs=DM_VIEWPORT_CUSTOM=1
 DM_ROTATION	choice	auto=Automatic,landscape=Landscape,portrait=Portrait	auto	platform:ios	Game	Rotation
 DM_SHOW_FPS	toggle	-	build:DM_SHOW_FPS	platform:ios	Game	Frame-rate counter
+DM_AUDIO_MUTE	toggle	-	0	platform:ios	Game	Mute game audio	Silences the game's sound. The in-game menu turns it on and off while you play.
 DM_TOUCH_HAPTICS	toggle	-	1	platform:ios	Controls	Touch feedback
 DM_MENU_BUTTON	choice	dim=Dimmed,fade=Auto-hide,off=Off	dim	platform:ios	Controls	Menu button
 DM_RUMBLE	toggle	-	1	always	Controls	Game rumble		level=basic

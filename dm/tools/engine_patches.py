@@ -860,7 +860,62 @@ def hal_basil_initialize_base_system_88(ctx):
     _hal_basil_initialize_base_system(ctx, 0x88, 'fd7bbda9')  # stp x29,x30,[sp,#-0x30]!
 
 
+# Koei Tecmo's KTGL compressed stream reader splits reads into 16 KiB chunks and
+# enqueues every CInflateTask up front before entering its work-stealing drain
+# loop. All tasks share a fixed 16,000-slot slab allocator (0x1f4000 / 0x80)
+# whose callers do not null-check the result. On fast host storage (NVMe or warm
+# page cache) with all six Switch 2 cores active, two concurrent ~140-153 MB
+# shader-package loads request 9,330 + 8,531 = 17,861 slots in one dispatch
+# batch and dereference NULL at CInflateTask construction. Cap each parallel
+# batch to 512 chunks (8 MiB, <= 2,560 slots across 5 workers) and loop back to
+# the parallel dispatch after draining while full 16 KiB chunks remain.
+def ktgl_batch_inflate_tasks(ctx):
+    cap_site = ctx.base + 0x84    # lsr x26, x24, #14
+    loop_entry = ctx.base + 0x140 # ldr x24, [x20, #0x4030]
+    next_site = ctx.base + 0x2a0  # subs x23, x23, x19
+    ctx.site(cap_site, '1aff4ed3')
+    ctx.site(loop_entry, '981a60f9')
+    ctx.site(next_site, 'f70213eb')
+
+    batch = 512
+    lsr_x26_x24_14 = 0xd34eff1a
+    cmp_x26_batch = 0xf100001f | (batch << 10) | (26 << 5)  # cmp x26, #512
+    bls_skip_mov = 0x54000049                                # b.ls +8
+    mov_w26_batch = 0x52800000 | (batch << 5) | 26           # mov w26, #512
+    sub_x24_x23_x19 = 0xcb1302f8                             # sub x24, x23, x19
+    subs_x23_x23_x19 = 0xeb1302f7                            # subs x23, x23, x19
+
+    # Cap the initial batch size before deciding between 0, 1, or parallel chunks.
+    cap_stub = ctx.here()
+    ctx.emit(lsr_x26_x24_14)
+    ctx.emit(cmp_x26_batch)
+    ctx.emit(bls_skip_mov)
+    ctx.emit(mov_w26_batch)
+    ctx.emit(nso_asm.B(ctx.here(), cap_site + 4))
+
+    # After draining a batch, loop while at least one full 16 KiB chunk remains.
+    next_stub = ctx.here()
+    ctx.emit(sub_x24_x23_x19)
+    ctx.emit(lsr_x26_x24_14)
+    cbz_at = ctx.here()
+    ctx.emit(0xb4000000 | (5 << 5) | 26)  # cbz x26, +20 (done)
+    ctx.emit(cmp_x26_batch)
+    ctx.emit(bls_skip_mov)
+    ctx.emit(mov_w26_batch)
+    ctx.emit(nso_asm.B(ctx.here(), loop_entry))
+    assert ctx.here() == cbz_at + 20
+    ctx.emit(subs_x23_x23_x19)
+    ctx.emit(nso_asm.B(ctx.here(), next_site + 4))
+
+    ctx.put(cap_site, [nso_asm.B(cap_site, cap_stub)], 'KTGL: cap parallel CInflateTask batch to 512 chunks')
+    ctx.put(next_site, [nso_asm.B(next_site, next_stub)], 'KTGL: loop remaining 16 KiB chunks after draining CInflateTask batch')
+
+
 MATCH_STUBS = {'main': [
+    {'name': 'KTGL compressed stream parallel inflate batching',
+     'size': 0x3b8,
+     'fingerprints': ['79a55be4347acec26cd30842488e21ede0edb52068d8f4cf06493df296c2c1dc'],
+     'stub': ktgl_batch_inflate_tasks},
     {'name': 'HAL Basil BaseSystem initialization precedes Info setup',
      'size': 224,
      'fingerprints': ['aaf9960da3bd195612fbdff97c220b53274c9d02fbd997e51b686f27a5c5ce45'],

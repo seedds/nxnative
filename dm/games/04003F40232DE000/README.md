@@ -9,7 +9,7 @@ A Switch 2 game: update v196608, SDK 20.5.15 built for the Switch 2 (`Ounce`). K
 | `mem_reserve 0x270000000`, `app_pool 0x240000000` | [`game.tsv`](game.tsv) | Donkey Kong Bananza's 9 GB layout, as Pokopia's; not measured here. The NPDM declares no system resource |
 | `pad_layout full` | `game.tsv` | the camera is on the right stick |
 
-The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers them. The rewriter needs no cut for this build.
+The rewritten modules take 62.5 MB, so the default `mem_used` (64 MB) covers them. The profile needs no game-specific cut for this build (the rewriter applies the shared KTGL parallel-inflate batching stub).
 
 ## Files
 
@@ -56,3 +56,4 @@ Run headless: `DM_WINDOW` set to anything, `0` too, opens a window, and a covere
 - [Barrier moves around warp shuffles](../../../docs/reference/shaders.md#barrier-moves-around-warp-shuffles): two pixel shaders left out of the build.
 - [LDC with the bank in its address register (`.IS`)](../../../docs/reference/shaders.md#ldc-with-the-bank-in-its-address-register-is): two shaders left out of the build.
 - [A completed build still needs its original package or NUP](../../../docs/reference/packing.md#a-completed-build-still-needs-its-original-package-or-nup): rebuilding the 43 GB extracted build folder without the 44 GB NUP.
+- [KTGL's compressed stream reader overflows its 16,000-slot task slab](../../../docs/reference/memory.md#ktgls-compressed-stream-reader-overflows-its-16000-slot-task-slab): boot-time `SIGSEGV` at `main+0x289bc` on fast/cached storage when two large `_S2G7000` shader archives inflate concurrently (`engine_patches.py` `ktgl_batch_inflate_tasks`).

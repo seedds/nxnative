@@ -143,6 +143,8 @@ enum Symbols {
         "DM_VARIABLE_STEP": "speedometer",
         "DM_FRAMEGEN": "film.stack",
         "DM_DYNAMIC_RESOLUTION": "square.resize",
+        "DM_DRS_MIN": "arrow.down.to.line",
+        "DM_DRS_MAX": "arrow.up.to.line",
         "DM_RENDER_SCALE": "arrow.up.left.and.arrow.down.right",
         "DM_OPMODE": "console.handheld",
         "DM_DISPLAY_RES": "tv",

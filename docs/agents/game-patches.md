@@ -40,10 +40,12 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | `build` → `game` | frame limiter spin: its branch back cut | frame rate | gap | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the engine's own spin limiter; a function-matched rule could carry it over the game's updates |
 | `build` → `game` | frame step floor 2 → 1 vsync, and its frame step | frame rate | gap | judgement | 1 | [Paper Mario: The Thousand-Year Door](../../dm/games/0100ECD018EBE000/README.md) | the game's own clock floor and step; MATCH_CUTS and MATCH_FRAME_STEP could carry the cut and the stub, both near the step's function (main+0x2e7750; one function not checked yet) |
 | `build` → `game` | malloc region 60 GB → 4 GB and its first arena | address space | gap | judgement | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit |
+| `build` → `game` | native world render scale and DRS limits | rendering | gap | checked: 2.2.1 original main: exact words and the surrounding register use checked | 1 | [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md) | Monolith's world-view layout and dynamic resolution controller are specific to this build |
 | `build` → `game` | PhysX completion task release | race | gap | judgement | 1 | [The Legend of Zelda: Link's Awakening](../../dm/games/01006BB00C6F0000/README.md) | a lifetime race in the game's own completion task (its release slot serves this one vtable) |
 | `build` → `game` | render intervals, the forced-interval flag and the render-wait timeout | frame rate | gap | judgement | 1 | [Fire Emblem: Three Houses](../../dm/games/010055D009F78000/README.md) | the game's own tables, flag and timeout |
 | `build` → `game` | task ring push and pop barriers | race | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | a data race in the game's own task ring |
 | `build` → `game` | UE3's GMalloc setup skipped, the host allocator in (hle_uemalloc.c) | address space | gap | judgement | 1 | [Batman: Arkham Knight](../../dm/games/0100ACD0163D0000/README.md) | UE3 inlines the allocator's constructor into the GMalloc setup and has its own vtable layout (25 slots, 32-bit sizes), so the Unreal 4/5 discovery does not apply |
+| `build` → `game` | XC2 world render scale and DRS limits | rendering | gap | checked: 3.0.0 original words checked at all four sites; opening battle measured in all three modes on Mac and iPhone 15 Pro | 1 | [ゼノブレイド２](../../dm/games/0100F3400332C000/README.md) | the route, controller and resize checks use Monolith's own world-view layout at this main build's addresses |
 | `game` → `engine` | SORA allocator reservation multiplier for the iPhone alias region | address space | blocked: sharing the cut requires checking the resulting address layout on other SORA titles | checked: 1st Chapter 1.0.0/1.0.6 and 2nd Chapter 1.0.0/1.0.4 match offline; 1.0.6 iPhone-layout boot on Mac; Asian 1.0.6.1 (01001E9023920000, main 6656ba1b…) Mac region check and iPhone 18 Pro Max playtest through Rolent and beyond (2026-12-02) | 2 | [Trails in the Sky 1st Chapter](../../dm/games/01002C9022770000/README.md); [Trails in the Sky 1st Chapter (Asia)](../../dm/games/01001E9023920000/README.md) | the import-anchored SORA initializer computes both the SDK reservation and its tail free range from this multiplier |
 | `build` → `engine` | Criterion's 60 fps mode, frame ticks and game step at fixed addresses | frame rate | blocked: one game on that engine here | judgement | 1 | [Need For Speed™ Hot Pursuit Remastered](../../dm/games/010029B0118E8000/README.md) | the studio's engine, which its other games ship |
 | `build` → `engine` | Next Level Games' frame limiter target at a fixed address | frame rate | blocked: one game on that engine here | judgement | 1 | [Luigi's Mansion 3](../../dm/games/0100DCA0064A6000/README.md) | the studio's engine, which its other games ship |
@@ -157,10 +159,11 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 | [Xenoblade Chronicles 2](#xenoblade-chronicles-2) | 0 | 0 | 1 | 0 | 0 | `game` |
 | [Xenoblade Chronicles 2 – Nintendo Switch 2 Edition](#xenoblade-chronicles-2--nintendo-switch-2-edition) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [Xenoblade Chronicles 2: Torna - The Golden Country](#xenoblade-chronicles-2-torna---the-golden-country) | 0 | 0 | 1 | 0 | 0 | `game` |
-| [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 2 | 0 | 0 | `build` → `game`, `game` |
+| [Xenoblade Chronicles 3](#xenoblade-chronicles-3) | 6 | 0 | 8 | 0 | 0 | `build` → `game` ×2, `game` |
 | [Xenoblade Chronicles X: Definitive Edition](#xenoblade-chronicles-x-definitive-edition) | 6 | 0 | 1 | 1 | 0 | `game` ×2 |
 | [Yakuza Kiwami](#yakuza-kiwami) | 0 | 0 | 0 | 1 | 0 | `game` |
 | [ŌKAMI HD](#ōkami-hd) | 0 | 0 | 0 | 1 | 0 | `game` |
+| [ゼノブレイド２](#ゼノブレイド２) | 0 | 0 | 4 | 0 | 0 | `build` → `game` |
 
 ## Games
 
@@ -1205,6 +1208,7 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 [Xenoblade Chronicles 3](../../dm/games/010074F013262000/README.md), `010074F013262000`, [patches.py](../../dm/games/010074F013262000/patches.py).
 
 - **`build` → `game`**, address space, gap, judgement: malloc region 60 GB → 4 GB and its first arena. Monolith's own allocator; its constants span two functions (a multi-function rule). The cause, an iPhone's address space, is a platform limit
+- **`build` → `game`**, rendering, gap, checked: 2.2.1 original main: exact words and the surrounding register use checked: native world render scale and DRS limits. Monolith's world-view layout and dynamic resolution controller are specific to this build
 - **`game`**, frame rate, at goal, checked: both event checks and the Monolith interval setter in 1.0.0 and 2.2.1: event completion follows the native frame interval. XC3's event player adds a fixed 1/30 s margin in two completion checks. Both must use the shorter nominal margin at the engine's one-vsync interval.
 
 - **2.2.1 `main`** `82d187fe…` ([patches.py:19](../../dm/games/010074F013262000/patches.py#L19))
@@ -1214,6 +1218,14 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
   - cut `+0x12418d8`: first arena subtraction, sign extension
   - cut `+0x12418dc`: first arena subtraction: -(512 MB + 128 KB)
   - cut `+0x12418e8`: first arena stored capacity: 512 MB + 128 KB
+  - render-only stub `+0xe98eb4`: graphics configuration: use the non-checkerboard path for a selected native render scale
+  - render-only stub `+0xeb6e40`: DRS controller: take the selected dynamic resolution mode
+  - render-only stub `+0xeb6ed4`: DRS controller: use the selected target-relative limits
+  - render-only stub `+0xeb6f98`: DRS controller: use the selected limits after mode scaling
+  - render-only stub `+0xf54b6c`: world view: take the selected dynamic resolution mode
+  - render-only stub `+0xf54cc8`: world view: apply the aligned render limits before the resize check
+  - render scale stub (the launcher offers DM_RENDER_SCALE)
+  - launcher capabilities: DRS_BOUNDS, DYNAMIC_RESOLUTION
 - **function-matched stub** (`main` of builds without STUBS): event completion follows the native frame interval: a function of 0x1a8 bytes, `+0x34` in it; native frame targets require the complete correction
 
 ### Xenoblade Chronicles X: Definitive Edition
@@ -1248,6 +1260,20 @@ Every patch bound tighter than it could be: the open gaps, then the blocked, kep
 - **`game`**, frame rate, at goal, checked: 1.0.0 startup and scene setup, limiter, animation and frame-counted timing consumers verified by disassembly: Ōkami HD native 60 Hz timing. Ōkami sets a game-owned clock and animation step behind its one-refresh NVN window. Both mode selectors must match to carry the default across updates.
 
 - **function-matched** (`main` of builds without CUTS): Ōkami HD native 60 Hz timing: 2 functions, 2 cuts
+
+### ゼノブレイド２
+
+[ゼノブレイド２](../../dm/games/0100F3400332C000/README.md), `0100F3400332C000`, [patches.py](../../dm/games/0100F3400332C000/patches.py).
+
+- **`build` → `game`**, rendering, gap, checked: 3.0.0 original words checked at all four sites; opening battle measured in all three modes on Mac and iPhone 15 Pro: XC2 world render scale and DRS limits. The route, controller and resize checks use Monolith's own world-view layout at this main build's addresses
+
+- **3.0.0 `main`** `feee7afa…` ([patches.py:134](../../dm/games/0100F3400332C000/patches.py#L134))
+  - render-only stub `+0x7a1484`: World view: select fixed or native dynamic render size
+  - render-only stub `+0x7a1588`: World view: enforce aligned pixel limits at the native resize check
+  - render-only stub `+0x7e3510`: DRS controller: apply target-relative bounds after mode scaling
+  - render-only stub `+0x7e35ac`: DRS controller: apply target-relative bounds after mode scaling
+  - render scale stub (the launcher offers DM_RENDER_SCALE)
+  - launcher capabilities: DRS_BOUNDS, DYNAMIC_RESOLUTION
 
 ## SDK cuts
 

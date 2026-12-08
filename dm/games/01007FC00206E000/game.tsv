@@ -26,3 +26,7 @@ sys_resource	0x0
 depth_mode	zero
 shader_groups	/=romfs
 shader_note	The LEGO® NINJAGO® Movie Video Game shaders
+
+# The framework steps by elapsed time. Use one display tick per frame at 60 Hz.
+fps_target	60
+present_interval	display

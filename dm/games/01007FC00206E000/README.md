@@ -12,7 +12,11 @@ SDK 1 asks for `nvnDeviceWaitForError` twice at boot and continues with the host
 
 ## Frame rate
 
-Standing still in the dojo at 1920 × 1080 and the game's stock two-tick pacing, the host counted 598 frames over 20 seconds (**29.9 fps**). Frame time was 33.33 ms at the median and 33.66 ms at the 95th percentile. Metal returned no usable on-screen timestamps for the sample.
+The game requests two display ticks per frame. In both 1.0.0 and 1.0.2, `NuFrameEnd` measures elapsed time and `GameFramework::Process` uses it to advance the simulation. The [profile](game.tsv) selects the shared [display pacing mode](../../../docs/reference/frame-rate.md#a-present-interval-that-is-the-games-only-limit-in-display-mode) at 60 fps. It applies across builds and the launcher can still select 30 fps.
+
+On the M6 Mac mini at 1920 × 1080, both 20-second samples were taken standing in the dojo in 1.0.2. Host frame rate went from **29.9 fps** with stock pacing to **61.1 fps** with the 60 fps target. Median host frame time fell from 33.33 to 16.64 ms and the 95th percentile from 33.66 to 19.39 ms. Metal reported 61.0 displayed fps and a 16.67 ms median interval at the 60 fps target. The stock sample had no usable presentation timestamps.
+
+At the 60 fps target, the unpaused framework clock advanced 20.86 seconds in 20.82 seconds of wall time. The test reached the same tutorial with the HUD and audio running.
 
 ## Found on this game
 

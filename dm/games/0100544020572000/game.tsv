@@ -23,6 +23,8 @@ mem_stack	0x10000000
 app_pool	0xCD500000
 sys_resource	0x1000000
 
+fps_target	60
+
 shader_groups	/MASTER/=master /Motor/=motor
 shader_note	Atelier Yumia: The Alchemist of Memories & the Envisioned Land shaders
 depth_mode	zero

@@ -182,7 +182,7 @@ class ExistingBuild(unittest.TestCase):
         args = nsp.parse_args([str(self.build), '--platform', 'mac', '--no-heap-check'])
         seen_profile = {}
 
-        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional):
+        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional, **_):
             seen_profile['dir'] = g.dir
             seen_profile['name'] = g.get('name')
             seen_profile['provisional'] = provisional
@@ -227,7 +227,7 @@ class ExistingBuild(unittest.TestCase):
         args = nsp.parse_args([str(build), '--platform', 'mac', '--no-heap-check'])
         seen = {}
 
-        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional):
+        def fake_rewrite(py, repo, exe_dir, out, env, logs, g, provisional, **_):
             seen['provisional'] = provisional
             seen['dir'] = g.dir
             return g
@@ -282,7 +282,7 @@ class ExistingBuild(unittest.TestCase):
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'check_prereqs'), \
              mock.patch.object(nsp, 'free_gb', return_value=100.0), \
              mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}), \
-             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov: g), \
+             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov, **_: g), \
              mock.patch.object(nsp, 'chain_header'), \
              mock.patch.object(nsp, 'build_vk_shaders', return_value=self.build / 'shader'), \
              mock.patch.object(nsp, 'run', side_effect=fake_run), \
@@ -298,7 +298,7 @@ class ExistingBuild(unittest.TestCase):
         with mock.patch.object(nsp, 'find_repo', return_value=REPO), mock.patch.object(nsp, 'apple_silicon', return_value=True), \
              mock.patch.object(nsp, 'check_prereqs'), \
              mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('vulkan', 'Vulkan'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}), \
-             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov: g), \
+             mock.patch.object(nsp, 'rewrite', side_effect=lambda py, repo, exe, out, env, logs, g, prov, **_: g), \
              mock.patch.object(nsp, 'chain_header'), \
              mock.patch.object(nsp, 'build_vk_shaders', return_value=self.build / 'shader'), \
              mock.patch.object(nsp, 'mac_host', return_value=(self.build / 'dmhost', self.build / 'font')), \

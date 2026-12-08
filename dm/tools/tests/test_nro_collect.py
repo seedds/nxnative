@@ -169,4 +169,28 @@ class Collect(unittest.TestCase):
             self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tzstd .nro/plain.nro.zst', (out / 'nro.tsv').read_text())
 
 
+    def test_yaz0_nro_in_another_romfs(self):
+        """Breath of the Wild – Switch 2 Edition: the game's RomFS registers the NRO (.nrr/AllDll.Nin_Ounce_NVN2.nrr) and its upgrade add-on ships it Yaz0-compressed
+        (.nro/libPorterDll.Nin_Ounce_NVN2.snro): found through --also, labelled with that RomFS's name; without --also it is missing, as before"""
+        wanted = nro(13)
+        digest = hashlib.sha256(wanted).digest()
+        stream = bytearray(b'Yaz0' + len(wanted).to_bytes(4, 'big') + bytes(8))   # every item a literal (back-references: test_split_yaz0 checks yaz0dec.yaz0 on them)
+        for g in range(0, len(wanted), 8): stream += b'\xff' + wanted[g:g + 8]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / 'rom/.nrr').mkdir(parents=True); (root / 'aoc/3/.nro').mkdir(parents=True)
+            (root / 'rom/.nrr/AllDll.nrr').write_bytes(nrr([digest], 1))
+            (root / 'aoc/3/.nro/lib.snro').write_bytes(bytes(stream))
+            out = root / 'out'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(out), '--missing-ok', '--also', str(root / 'aoc/3')], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((out / 'nro0.nro').read_bytes(), wanted)
+            self.assertIn(f'nro0\t{digest.hex()}\t{len(wanted)}\tAllDll.nrr\tyaz0 3:.nro/lib.snro', (out / 'nro.tsv').read_text())
+            self.assertFalse((out / 'missing.tsv').exists())
+            alone = root / 'alone'
+            p = subprocess.run([sys.executable, TOOL, str(root / 'rom'), str(alone), '--missing-ok'], capture_output=True, text=True)
+            self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+            self.assertEqual((alone / 'missing.tsv').read_text(), f'{digest.hex()}\tAllDll.nrr\n')
+
+
 if __name__ == '__main__': unittest.main()

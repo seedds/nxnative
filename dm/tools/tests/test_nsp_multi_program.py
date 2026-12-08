@@ -238,7 +238,7 @@ class EndToEndBuildOrder(unittest.TestCase):
             out_ipa.write_bytes(b'ipa')
             return 0
 
-        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov):
+        def fake_rewrite(py, repo, exefs, patched, env, logs, g, prov, **_):
             events.append(('rewrite', g.id))
             patched.mkdir(parents=True, exist_ok=True)
             (patched / 'main.patched.bin').write_bytes(b'code')

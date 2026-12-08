@@ -165,6 +165,23 @@ class CaptureNro(unittest.TestCase):
             nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False)
             self.assertEqual((mk_host.call_count, boot.call_count), (1, 1))
 
+    def test_capture_nro_boots_with_the_dlc(self):
+        """The capture boot gets the DLC folder (DM_AOC_DIR) and the rewrite after it the DLC images: Breath of the Wild – Switch 2 Edition reads its upgrade add-on from the start"""
+        sha = '55' * 32
+        g = self.profile(); aoc = self.tmp / 'aoc'; aoc.mkdir(); roms = [aoc / '3.img']
+        (self.nro_dir / 'missing.tsv').write_text(f'{sha}\tgame.nrr\n')
+        seen = []
+        def fake_boot(host, out, henv, rd, log, secs, ready):
+            seen.append(henv.get('DM_AOC_DIR'))
+            (Path(henv['DM_NRO_CAPTURE']) / f'{sha}.nro').write_bytes(b'captured')
+        with (mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp, 'say'),
+              mock.patch.object(nsp, 'build_mac_host', return_value=self.tmp / 'dmhost'),
+              mock.patch.object(nsp, 'boot_mac', side_effect=fake_boot),
+              mock.patch.object(nsp, 'rewrite', return_value=g) as rw):
+            nsp.capture_nro(sys.executable, self.tmp, self.exe, self.out, self.nro_dir, {}, self.logs, g, False, aoc=aoc, dlc_roms=roms)
+        self.assertEqual(seen, [str(aoc)])
+        self.assertEqual(rw.call_args.kwargs, {'dlc_roms': roms})
+
     def test_capture_nro_passes_shader_map(self):
         sha = '44' * 32
         g = self.profile()
@@ -312,7 +329,7 @@ class CaptureNro(unittest.TestCase):
             (g.dir / 'game.tsv').write_text((g.dir / 'game.tsv').read_text().replace('0x140000000', '0x340000000') + '# heap check: test\n')
             return game.Game(g.dir)
 
-        def fake_capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional):
+        def fake_capture_nro(py, repo, exe_dir, out, nro_dir, env, logs, g, provisional, **_):
             events.append('capture_nro')
             sized.append(g.get('mem_reserve'))
             return g
@@ -327,7 +344,7 @@ class CaptureNro(unittest.TestCase):
               mock.patch.object(nsp, 'apple_silicon', return_value=True),
               mock.patch.object(nsp, 'check_prereqs'), mock.patch.object(nsp, 'check_metal'),
               mock.patch.object(nsp, 'build_sources', return_value={'graphics': ('nvn', 'NVN'), 'glslc_capture': (False, ''), 'vk_capture': (False, ''), 'gl_capture': (False, ''), 'ue_decode': (False, ''), 'oodle_packs': (False, ''), 'ue_legacy': (False, '')}),
-              mock.patch.object(nsp, 'rewrite', side_effect=lambda *a: (events.append('rewrite'), a[6])[1]),
+              mock.patch.object(nsp, 'rewrite', side_effect=lambda *a, **_: (events.append('rewrite'), a[6])[1]),
               mock.patch.object(nsp, 'chain_header', side_effect=lambda *a: events.append('chain_header')),
               mock.patch.object(nsp, 'provisional_prep', side_effect=lambda *a: events.append('provisional_prep')),
               mock.patch.object(profile_guess, 'heap_check_needed', return_value=True),

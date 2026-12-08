@@ -1224,8 +1224,8 @@ class Programs(Base):
         write_nup(self.path, edition(s1_updates=[(VER, 's1new')]))
         got, fam = nsp.scan_nup(self.path); n = fam['nup']; self.addCleanup(n.close)
         real_romfs_bytes, calls, stages = pack_nup.romfs_bytes, [], []
-        def counting_bytes(nup_obj, k, base):
-            val = real_romfs_bytes(nup_obj, k, base)
+        def counting_bytes(nup_obj, k, base, own=()):
+            val = real_romfs_bytes(nup_obj, k, base, own)
             calls.append((k.name, val))
             return val
         class Stop(Exception): pass
@@ -1286,6 +1286,79 @@ class Programs(Base):
                 self.assertIn('# hand-edited provisional profile', text)
                 self.assertIn('# user custom tuning', text)
                 self.assertTrue((romfs.Path(ex_dir / 'RomFS.img') / want_marker).exists())
+
+
+OWN = ['.nrr/game.nrr', 'System/RegionLangMask.txt']   # the Switch 2 program's own RomFS on the console (the profile's program_files)
+
+
+def merged(s2_files=None, addons=None):
+    """A NUP whose packer merged the Switch 1 program's files into the Switch 2 program's RomFS but kept the upgrade add-on apart (Breath of the Wild – Switch 2 Edition's): one program package"""
+    romfs = {'data/s1': b'data' * 100, 'System/Version.txt': b'1.9.0', 'System/RegionLangMask.txt': b'mask', '.nrr/game.nrr': b'nrr'} | (s2_files or {})
+    return ([(0, S2, 0, {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(S2)}, 'romfs': romfs}, program_nacp())]
+            + (addons if addons is not None else [(2, S1 + 0x1003, 0, {'romfs': {'System/AoCUpgradeVersion.txt': b'1', 'Model/TexH.sbyml': b'switch 2'}}, b'')]))
+
+
+class MergedProgram(Base):
+    """pack_nup.merged_program: a Switch 2 program merged with program 0 but not with its upgrade add-on is split into its own RomFS (program_files) and romfs_programs/0.img;
+    every other layout is packed as before"""
+    def out(self): return self.dir / 'out'
+
+    def names(self, img): return {p for p, (isdir, _, _) in romfs_image.read_index(img).items() if not isdir}   # its files
+
+    def pack(self, own):
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        return n, app, base, pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None, own=own)
+
+    def test_split(self):
+        write_nup(self.path, merged())
+        n, app, base, _ = self.pack(OWN)
+        self.assertIn('not merged into it', pack_nup.merged_program(n, base, app, base.romfs, OWN))
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), set(OWN))   # the console's own RomFS: no System/Version.txt, so the game mounts program 0 and the add-on
+        whole = self.names(self.out() / 'romfs_programs/0.img')
+        self.assertTrue({'data/s1', 'System/Version.txt'} <= whole)
+        self.assertNotIn('Model/TexH.sbyml', whole)   # the add-on stays DLC: the game layers it itself
+        own_bytes = sum(len(v) for k, v in merged()[0][3]['romfs'].items() if k in OWN)
+        self.assertEqual(pack_nup.romfs_bytes(n, base, base, OWN), n.tree_bytes(base.romfs) + own_bytes)
+        self.assertEqual(pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None, own=OWN), 'kept')   # a repeat build keeps both images
+        pack_nup.pack_version(n, base, base, app, self.out(), say=lambda s: None)   # the key removed: as before, one merged image and no program 0 beside it
+        self.assertIn('data/s1', self.names(self.out() / 'RomFS.img'))
+        self.assertFalse((self.out() / 'romfs_programs').exists())
+
+    def test_split_with_other_dlc_and_a_folder_listed(self):
+        write_nup(self.path, merged(addons=[(2, S1 + 0x1001, 0, {'romfs': {'dlc/maps': b'dlc 1'}}, b''),
+                                            (2, S1 + 0x1003, 0, {'romfs': {'System/AocUpgradeVersion.txt': b'1', 'Model/TexH.sbyml': b'switch 2'}}, b'')]))   # Wonder's case of the name
+        self.pack(['.nrr', 'System/RegionLangMask.txt'])
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), set(OWN))
+
+    def test_not_split(self):
+        upgrade = {'System/AoCUpgradeVersion.txt': b'1', 'Model/TexH.sbyml': b'switch 2'}
+        own_only = (0, S2, 0, {'exefs': {'main': b'switch 2 code', 'main.npdm': npdm(S2)}, 'romfs': {'.nrr/game.nrr': b'nrr', 'System/RegionLangMask.txt': b'mask'}}, program_nacp())   # a dump of program 1 alone
+        for label, packages, own in (('no program_files', merged(), ()),
+                                     ('the add-on merged too', merged(s2_files=upgrade), OWN),
+                                     ('no upgrade add-on', merged(addons=[(2, S1 + 0x1001, 0, {'romfs': {'dlc/maps': b'dlc 1'}}, b'')]), OWN),
+                                     ('a listed path missing', merged(), OWN + ['System/Nothing.txt']),
+                                     ('the program\'s own files only', [own_only] + merged()[1:], OWN)):
+            with self.subTest(label):
+                nsp.rmtree(self.out()); write_nup(self.path, packages)
+                n, app, base, _ = self.pack(own)
+                self.assertIsNone(pack_nup.merged_program(n, base, app, base.romfs, own))
+                self.assertFalse((self.out() / 'romfs_programs').exists())
+                self.assertIn('System/RegionLangMask.txt', self.names(self.out() / 'RomFS.img'))
+
+    def test_console_layout_is_not_split(self):
+        write_nup(self.path, edition())   # program 0 beside the Switch 2 program: its RomFS goes beside as it did
+        n, app, base, _ = self.pack(['System/RegionLangMask.txt'])
+        self.assertIsNone(pack_nup.merged_program(n, base, app, base.romfs, ['System/RegionLangMask.txt']))
+        self.assertEqual(self.names(self.out() / 'RomFS.img'), {'System/RegionLangMask.txt'})
+        self.assertIn('data/s1', self.names(self.out() / 'romfs_programs/0.img'))
+
+    def test_the_nsp_script_passes_the_profile_list(self):
+        write_nup(self.path, merged())
+        n = self.open(); app, base, _, _ = pack_nup.scan(n)
+        with mock.patch.object(nsp, 'PROG', mock.Mock()), mock.patch.object(nsp.pack_nup, 'pack_version', return_value='packed') as pv, \
+             mock.patch.object(nsp, 'amount', return_value=''), mock.patch.object(nsp.Path, 'stat', return_value=mock.Mock(st_size=1)):
+            nsp.extract_nup(self.dir / 'extract', 'v0', base, base, app, n, own=OWN)
+        self.assertEqual(pv.call_args.kwargs['own'], OWN)
 
 
 class StandaloneCLI(Base):

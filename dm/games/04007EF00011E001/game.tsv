@@ -1,0 +1,45 @@
+# The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition (1.9.0, SDK 20.5.22 Ounce, NVN2). The Switch 2 program (index 1) of application 01007EF00011E000:
+# it mounts the Switch 1 program's RomFS by program index (conorig:) and the upgrade add-on 01007EF00011F003 (aocup:), which holds its Switch 2 files and its NRO.
+# Format: see dm/games/README.md
+
+# ---- Identity ----
+title_id	04007EF00011E001
+program_id	04007EF00011E001
+
+# ---- App ----
+name	The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition
+ipa	ZeldaBreathOfTheWildSwitch2Edition.ipa
+app_category	public.app-category.adventure-games
+# the 3D gamepad layout, as the Switch 1 profile: the right stick turns the camera
+pad_layout	full
+
+# ---- Versions ----
+# The supplied NUP puts 1.9.0 in its base package.
+build	v0	1.9.0	main=417ada05f4c747cd9a2b408ff581a526	subsdk0=588265372f2c3e7ca5d069cf073590f2	sdk=559b60868949ff0dbc304f0cc57f361c
+package	v0
+shader_versions	v0
+
+# ---- Files ----
+# every module main imports from; subsdk0 is the movie library. main also loads one NRO at boot, which the upgrade add-on ships as .nro/libPorterDll.Nin_Ounce_NVN2.snro (Yaz0):
+# the NSP script collects it from the add-on and rewrites it.
+modules	main subsdk0 sdk
+# The program's own RomFS on the console. A NUP that merged the Switch 1 program's files into this program's RomFS, but not the upgrade add-on's, is split back into this
+# RomFS and the Switch 1 program's (pack_nup.merged_program): left merged, the game finds content:/System/Version.txt, mounts neither conorig: nor aocup:, and stops on the
+# add-on's Model/TexH.byml (CRASH at main+0x141117c)
+program_files	.nrr/AllDll.Nin_Ounce_NVN2.nrr System/RegionLangMask.txt
+romfs_marker	.nrr/AllDll.Nin_Ounce_NVN2.nrr
+zip_store	.pack:.sbactorpack:.sbeventpack:.sbfarc:.sbfotf:.sbfres:.sbfttf:.sbitemico:.sblarc:.sblwp:.sbmapopen:.sbmaptex:.sbreviewtex:.sbstftex:.sbyml:.sesetlist:.sfmc:.shknm2:.shksc:.shktmrb:.smubin:.srsizetable:.ssarc:.sstats:.sstera:.webm:.metallib
+
+# ---- Memory ----
+# The NPDM declares no system resource (IsVirtualAddressMemoryEnabled is false, as on Horizon); main sets a heap of at most the pool − 64 MB, a 9216 MB heap region
+mem_reserve	0x270000000
+mem_alias	0x10000000
+mem_stack	0x10000000
+# the Switch 2's 9 GB application pool
+app_pool	0x240000000
+sys_resource	0x0
+
+# ---- Shader split ----
+# Its shaders are the upgrade add-on's (Nin_Ounce_NVN2): the Switch 1 program's are for the Switch 1 GPU and this program never loads them
+shader_groups	/Terrain/=terrain /Voice/=voice /Actor/=actor /Model/=model /UI/=ui /Physics/=physics /Sound/=sound /NavMesh/=navmesh /Event/=event /Effect/=effect /Game/=game /Map/=map /Pack/=pack /Movie/=movie /Font/=font /System/=system /Layout/=layout
+shader_note	The Legend of Zelda: Breath of the Wild – Nintendo Switch 2 Edition shaders

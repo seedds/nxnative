@@ -1,0 +1,45 @@
+# The Stanley Parable: Ultra Deluxe, update 1.10 (v458752) over the base game v0, SDK 13.3.2,
+# Unity 2019.4.33f1 IL2CPP with FMOD on NVN (README.md)
+
+# ---- Identity ----
+title_id	010029300E5C4000
+program_id	010029300E5C4000
+
+# ---- App ----
+name	The Stanley Parable: Ultra Deluxe
+ipa	TheStanleyParableUltraDeluxe.ipa
+app_category	public.app-category.games
+
+# ---- Versions ----
+build	v458752	1.10	main=b115edf28dee2c46aa2d647a800aa65f	subsdk0=a8cb97803f7f442a3b6cce1c7cd4ee4a	sdk=357efc198e728cb5d55265aff304f03c
+package	v458752
+shader_versions	v458752
+
+# ---- Files ----
+# every module main imports from: subsdk0 is NintendoSDK_movie
+modules	main subsdk0 sdk
+romfs_marker	Data/StreamingAssets/voice.default
+zip_store	.assets:.dat:.default:.mp4:.ps4:.resource:.ress:.switch:.xbox:.metallib
+
+# ---- Memory ----
+# The NPDM declares 16 MB of system resource (virtual address memory). The heap check saw no heap
+# request in 28 s, so this 5 GB block and its 4.375 GiB alias region are the survey's, not measured;
+# in the first 15 s of nnMain the game's regions reached alias +3.71 GB, inside that region (README.md, Memory).
+mem_reserve	0x140000000
+mem_alias	0x118000000
+mem_stack	0x10000000
+app_pool	0xCD500000
+# the NPDM declares 16 MB of system resource
+sys_resource	0x1000000
+
+# ---- Shader split ----
+shader_groups	/Data/=data
+shader_note	The Stanley Parable: Ultra Deluxe shaders
+
+# ---- Heap check on the Mac ----
+# the game calls nvnDeviceSetDepthMode with near = 0 in the check boot: the pipeline bases made before it runs are made for that mode
+depth_mode	zero
+
+# heap check: 2026-12-07, no heap set; set depth_mode
+
+# address regions: 2026-12-07, in its first 15 s in nnMain the game's regions reach alias +3.71 GB, within the profile's 4.38 GB alias region (what it takes later in play is not measured here) (rewrite a4cc9791864c)

@@ -1,7 +1,7 @@
 const folderProperty = "PREWARM_FOLDER_ID";
 const mime = "text/tab-separated-values";
 const maxBytes = 32 * 1024 * 1024;
-const filteredHeader = "# prewarm-filtered-v1";
+const filteredHeader = "# prewarm-filtered-v2";
 const row = /^(?:C\t[0-9a-f]{16}_b|G\t[0-9a-f]{16}\t[0-9a-f]{16}|(?:R\t|M\t(?:-|[0-9a-f]{16}_b)\t)(?:[0-9a-f]{864}|[0-9a-f]{880}|[0-9a-f]{1008}|[0-9a-f]{1024}))$/;
 
 // Run once as the maintainer. The new folder inherits the owner's private My Drive access.

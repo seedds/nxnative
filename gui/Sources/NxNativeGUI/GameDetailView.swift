@@ -900,7 +900,7 @@ struct GameDetailView: View {
                     Toggle(isOn: Binding(get: { prewarmUpload }, set: { prewarmUpload = $0; game.preferences.prewarmUpload = $0 })) {
                         VStack(alignment: .leading, spacing: 2) {
                             Text("Contribute prewarm lists automatically")
-                            Text("Sends pso_user.tsv, the game title ID, and version to the nxnative inbox.")
+                            Text("Downloads the latest GitHub prewarm list and sends only added pso_user.tsv rows, the game title ID, and version to the nxnative inbox.")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }

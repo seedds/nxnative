@@ -83,8 +83,8 @@ class ImportSeeds(unittest.TestCase):
         self.env['DM_GAMES_DIR'] = str(root)
         return profile
 
-    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False, filtered=True):
-        lines = ('# prewarm-filtered-v1', *rows) if filtered else rows
+    def upload(self, *rows, title=TITLE, version='1.0.0', corrupt=False, filtered=True, header='# prewarm-filtered-v2'):
+        lines = (header, *rows) if filtered else rows
         data = ('\n'.join(lines) + '\n').encode()
         digest = '0' * 64 if corrupt else hashlib.sha256(data).hexdigest()
         path = self.inbox / f'{title}--{version}--{digest}.tsv'
@@ -344,12 +344,23 @@ class ImportSeeds(unittest.TestCase):
         unfiltered = self.upload(f'C\t{COMPUTE}', filtered=False)
         empty_filtered = self.upload()
         applied = self.run_import('--apply').stdout
-        self.assertIn('expected filtered inbox header (# prewarm-filtered-v1)', applied)
+        self.assertIn('expected filtered inbox header (# prewarm-filtered-v1 or # prewarm-filtered-v2)', applied)
         self.assertIn('empty filtered inbox capture', applied)
         self.assertIn('No manifest updates.', applied)
         self.assertTrue(unfiltered.is_file())
         self.assertTrue(empty_filtered.is_file())
         self.assertEqual(self.read_manifest(), self.original)
+
+    def test_v1_and_v2_filtered_captures_both_import(self):
+        v1 = self.upload(f'C\t{COMPUTE}', header='# prewarm-filtered-v1')
+        render = f'R\t{key(SECOND_VERTEX)}'
+        v2 = self.upload(render, header='# prewarm-filtered-v2')
+        self.run_import('--apply')
+        self.assertFalse(v1.exists())
+        self.assertFalse(v2.exists())
+        manifest = self.read_manifest()
+        self.assertIn(f'C\t{COMPUTE}\n', manifest)
+        self.assertIn(f'{render}\n', manifest)
 
     def test_without_shader_map_imports_filtered_capture_and_rejects_sw2_mesh_on_sw1(self):
         self.manifest.with_name('shader_map.tsv').unlink()

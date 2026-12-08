@@ -33,7 +33,7 @@ ROW = re.compile(rf'S\t{LIBRARY}\t[0-7]|C\t{LIBRARY}|G\t{HASH}\t{HASH}|(?:R\t|M\
 STAGES = {'vertex': '0', 'pixel': '1', 'geometry': '2', 'hull': '3', 'domain': '4',
           'compute': '5', 'task': '36', 'mesh': '47'}  # NVN2 task and mesh can use guest or host stage numbers.
 HEADER = '# Prewarm seed list (shipped in the app, next to shader_map.tsv). See docs/development.md#prewarm-lists.\n'
-FILTERED_HEADER = '# prewarm-filtered-v1'
+FILTERED_HEADERS = ('# prewarm-filtered-v1', '# prewarm-filtered-v2')
 IDENTITY = ('-c', 'user.name=seedds', '-c', 'user.email=seedds@gmail.com')
 GEOMETRY_TABLES = ('geo_pairs.tsv', 'geo_mesh.tsv')
 
@@ -79,8 +79,8 @@ def load_capture(path: Path) -> Capture:
     if not data.endswith(b'\n'):
         raise ValueError('expected LF-terminated rows')
     lines = data.decode('ascii')[:-1].split('\n')
-    if not lines or lines[0] != FILTERED_HEADER:
-        raise ValueError(f'expected filtered inbox header ({FILTERED_HEADER})')
+    if not lines or lines[0] not in FILTERED_HEADERS:
+        raise ValueError(f'expected filtered inbox header ({" or ".join(FILTERED_HEADERS)})')
     rows = lines[1:]
     if not rows:
         raise ValueError('empty filtered inbox capture')

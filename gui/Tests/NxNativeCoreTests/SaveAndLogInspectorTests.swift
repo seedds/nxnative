@@ -268,4 +268,79 @@ final class SaveAndLogInspectorTests: XCTestCase {
         XCTAssertEqual(try Data(contentsOf: backupRoot.appendingPathComponent("override_save/slot.dat")), payload)
         XCTAssertEqual(try String(contentsOf: backupRoot.appendingPathComponent("override_save.size"), encoding: .utf8), sizeRecord)
     }
+
+    func testReadLocalUsersDecodesBitmaskAndV2Nicknames() throws {
+        // v1 bitmask 03 with no secondary save folders -> slots [1, 2]
+        let v1Save = root.appendingPathComponent("v1/save", isDirectory: true)
+        try writeText("nxnative-users-1 03\n", to: URL(fileURLWithPath: v1Save.path + ".users"))
+        let v1Users = SaveAndLogInspector.readLocalUsers(saveURL: v1Save)
+        XCTAssertEqual(v1Users.map(\.slot), [1, 2])
+        XCTAssertEqual(v1Users.map(\.nickname), ["Player", "Player 2"])
+        XCTAssertEqual(v1Users[0].saveDirURL.path, v1Save.standardizedFileURL.path)
+        XCTAssertEqual(v1Users[1].saveDirURL.path, v1Save.standardizedFileURL.path + "_user2")
+
+        // v2 bitmask 07 with custom name only on slot 3 -> slots [1, 2, 3], Dee preserved
+        let v2Save = root.appendingPathComponent("v2/save", isDirectory: true)
+        try writeText("nxnative-users-2 07\nname 3 Dee\n", to: URL(fileURLWithPath: v2Save.path + ".users"))
+        let v2Users = SaveAndLogInspector.readLocalUsers(saveURL: v2Save)
+        XCTAssertEqual(v2Users.map(\.slot), [1, 2, 3])
+        XCTAssertEqual(v2Users.map(\.nickname), ["Player", "Player 2", "Dee"])
+        XCTAssertEqual(v2Users[2].saveDirURL.path, v2Save.standardizedFileURL.path + "_user3")
+    }
+
+    func testReadLocalUsersFallsBackToUserOneOnMissingOrInvalidRegistry() throws {
+        let missingSave = root.appendingPathComponent("missing/save", isDirectory: true)
+        let missingUsers = SaveAndLogInspector.readLocalUsers(saveURL: missingSave)
+        XCTAssertEqual(missingUsers.map(\.slot), [1])
+        XCTAssertEqual(missingUsers.map(\.nickname), ["Player"])
+
+        let invalidPayloads = [
+            "",
+            "nxnative-users-1 02\n",                       // missing bit 0 (slot 1)
+            "nxnative-users-1 1ff\n",                      // out of 8-user range
+            "nxnative-users-1 03 extra\n",                 // trailing token
+            "nxnative-users-1 03\nname 2 Alex\n",          // name line in v1
+            "nxnative-users-2 03\nname 3 Ghost\n",         // name for unregistered slot
+            "nxnative-users-2 03\nname 2 A\nname 2 B\n",   // duplicate name line
+            "nxnative-users-2 03\nname 2  Leading\n",      // leading space
+            "nxnative-users-2 03\nname 2 Trailing \n",     // trailing space
+            "nxnative-users-2 03\nname 2 " + String(repeating: "a", count: 33) + "\n", // > 32 bytes
+            "nxnative-users-2 03\n\nname 2 Alex\n"         // blank line
+        ]
+
+        for (index, payload) in invalidPayloads.enumerated() {
+            let saveBase = root.appendingPathComponent("bad-\(index)/save", isDirectory: true)
+            try writeText(payload, to: URL(fileURLWithPath: saveBase.path + ".users"))
+            let users = SaveAndLogInspector.readLocalUsers(saveURL: saveBase)
+            XCTAssertEqual(users.map(\.slot), [1], "Payload #\(index) should fall back to [1]")
+            XCTAssertEqual(users.map(\.nickname), ["Player"], "Payload #\(index) should fall back to Player")
+        }
+    }
+
+    func testUnregisteredUserFolderIsMeasuredAndBackedUpWithoutBecomingSelectable() throws {
+        let saveBase = root.appendingPathComponent("orphan/save", isDirectory: true)
+        let orphanDir = URL(fileURLWithPath: saveBase.path + "_user4", isDirectory: true)
+        let baseData = Data("slot1-bytes".utf8)
+        let orphanData = Data("unregistered-slot4-bytes".utf8)
+        let orphanSize = "268435456 16777216\n"
+
+        try writeText("nxnative-users-1 01\n", to: URL(fileURLWithPath: saveBase.path + ".users"))
+        try write(baseData, to: saveBase.appendingPathComponent("main.sav"))
+        try write(orphanData, to: orphanDir.appendingPathComponent("legacy.sav"))
+        try writeText(orphanSize, to: URL(fileURLWithPath: saveBase.path + "_user4.size"))
+
+        let summary = SaveAndLogInspector.inspectSaves(saveURL: saveBase)
+        XCTAssertTrue(summary.exists)
+        XCTAssertEqual(summary.users.map(\.slot), [1])
+        XCTAssertEqual(summary.fileCount, 2)
+        XCTAssertEqual(summary.totalBytes, Int64(baseData.count + orphanData.count))
+
+        let backupRoot = try SaveAndLogInspector.backupSaves(
+            titleID: "010015100B514000",
+            saveURL: saveBase,
+            to: root.appendingPathComponent("backups", isDirectory: true)
+        )
+        XCTAssertEqual(try Data(contentsOf: backupRoot.appendingPathComponent("save_user4/legacy.sav")), orphanData)
+        XCTAssertEqual(try String(contentsOf: backupRoot.appendingPathComponent("save_user4.size"), encoding: .utf8), orphanSize)
+    }
 }

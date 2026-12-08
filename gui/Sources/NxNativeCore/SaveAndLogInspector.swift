@@ -83,52 +83,114 @@ public enum SaveAndLogInspector {
         )
     }
 
-    /// Parses `<DM_SAVE>.users` (`nxnative-users-1` / `nxnative-users-2`) per `docs/frontends.md`.
+    /// Parses `<DM_SAVE>.users` (`nxnative-users-1` / `nxnative-users-2`) matching `dm/host/hle_account_users.c`.
+    /// Missing, unreadable, or malformed registries fall back to User 1 (`Player`), matching `LauncherUsers.swift`.
     public static func readLocalUsers(saveURL: URL) -> [LocalUserProfile] {
         let saveURL = saveURL.standardizedFileURL
         let usersFile = URL(fileURLWithPath: saveURL.path + ".users")
-        var slots: Set<Int> = [1]
-        var names: [Int: String] = [:]
+        let fallback = [LocalUserProfile(slot: 1, nickname: "Player", saveDirURL: saveURL)]
 
-        if let text = try? String(contentsOf: usersFile, encoding: .utf8) {
-            for rawLine in text.split(whereSeparator: \.isNewline) {
-                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
-                if line.isEmpty || line.hasPrefix("nxnative-users-") { continue }
-                if line.hasPrefix("name ") {
-                    let rest = line.dropFirst("name ".count)
-                    if let sp = rest.firstIndex(of: " "),
-                       let slot = Int(rest[..<sp]), (1...8).contains(slot) {
-                        let nick = String(rest[rest.index(after: sp)...]).trimmingCharacters(in: .whitespaces)
-                        if !nick.isEmpty { names[slot] = nick }
-                        slots.insert(slot)
-                    }
-                } else if let slot = Int(line), (1...8).contains(slot) {
-                    slots.insert(slot)
-                } else if line.hasPrefix("slot ") {
-                    let rest = line.dropFirst("slot ".count).trimmingCharacters(in: .whitespaces)
-                    if let slot = Int(rest), (1...8).contains(slot) {
-                        slots.insert(slot)
-                    }
-                }
-            }
+        guard let data = try? Data(contentsOf: usersFile) else {
+            return fallback
+        }
+        guard let parsed = parseUsersRegistry(data) else {
+            return fallback
         }
 
-        // Also detect sibling `save_userN` folders on disk even if `.users` was not present.
-        let fm = FileManager.default
-        for slot in 2...8 {
-            let dir = URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true)
-            if fm.fileExists(atPath: dir.path) {
-                slots.insert(slot)
-            }
-        }
-
-        return slots.sorted().map { slot in
+        var profiles: [LocalUserProfile] = []
+        for bit in 0..<8 where (parsed.mask & (1 << bit)) != 0 {
+            let slot = bit + 1
             let defaultNick = slot == 1 ? "Player" : "Player \(slot)"
             let dir = slot == 1
                 ? saveURL
                 : URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true)
-            return LocalUserProfile(slot: slot, nickname: names[slot] ?? defaultNick, saveDirURL: dir)
+            profiles.append(LocalUserProfile(slot: slot, nickname: parsed.names[slot] ?? defaultNick, saveDirURL: dir))
         }
+        return profiles
+    }
+
+    private static func isValidNickname(_ nick: String) -> Bool {
+        let bytes = Array(nick.utf8)
+        guard !bytes.isEmpty, bytes.count <= 32 else { return false }
+        if bytes.first == 0x20 || bytes.last == 0x20 { return false }
+        for b in bytes where b < 0x80 {
+            if b < 0x20 || b == 0x7F { return false }
+        }
+        return true
+    }
+
+    private static func parseUsersRegistry(_ data: Data) -> (mask: UInt32, names: [Int: String])? {
+        guard !data.isEmpty, data.count < 2048, !data.contains(0) else { return nil }
+        guard String(data: data, encoding: .utf8) != nil else { return nil }
+
+        let bytes = Array(data)
+        let nl: UInt8 = 0x0A
+        let cr: UInt8 = 0x0D
+
+        var pos = 0
+        let firstNL = bytes[pos...].firstIndex(of: nl) ?? bytes.endIndex
+        let headerRawLen = firstNL - pos
+        guard headerRawLen > 0, headerRawLen < 256 else { return nil }
+        var headerEnd = firstNL
+        while headerEnd > pos && bytes[headerEnd - 1] == cr { headerEnd -= 1 }
+        guard headerEnd > pos,
+              let headerLine = String(bytes: bytes[pos..<headerEnd], encoding: .utf8) else { return nil }
+
+        let version: Int
+        let rest: Substring
+        if headerLine.hasPrefix("nxnative-users-1 ") {
+            version = 1
+            rest = headerLine.dropFirst("nxnative-users-1 ".count)
+        } else if headerLine.hasPrefix("nxnative-users-2 ") {
+            version = 2
+            rest = headerLine.dropFirst("nxnative-users-2 ".count)
+        } else {
+            return nil
+        }
+
+        let tokens = rest.split(whereSeparator: { $0 == " " || $0 == "\t" })
+        guard tokens.count == 1 else { return nil }
+        var hexStr = tokens[0]
+        if hexStr.hasPrefix("0x") || hexStr.hasPrefix("0X") {
+            hexStr = hexStr.dropFirst(2)
+        }
+        guard !hexStr.isEmpty,
+              hexStr.allSatisfy({ $0.isASCII && $0.isHexDigit }),
+              let mask = UInt32(hexStr, radix: 16),
+              (mask & 1) != 0,
+              mask < (1 << 8) else {
+            return nil
+        }
+
+        var names: [Int: String] = [:]
+        var seenName: UInt32 = 0
+        pos = firstNL < bytes.endIndex ? firstNL + 1 : bytes.endIndex
+        while pos < bytes.endIndex {
+            let lineEnd = bytes[pos...].firstIndex(of: nl) ?? bytes.endIndex
+            let rawLen = lineEnd - pos
+            guard rawLen < 256 else { return nil }
+            var trimmedEnd = lineEnd
+            while trimmedEnd > pos && bytes[trimmedEnd - 1] == cr { trimmedEnd -= 1 }
+            let len = trimmedEnd - pos
+            guard len > 0, version >= 2,
+                  let line = String(bytes: bytes[pos..<trimmedEnd], encoding: .utf8) else { return nil }
+            pos = lineEnd < bytes.endIndex ? lineEnd + 1 : bytes.endIndex
+
+            let lineBytes = Array(line.utf8)
+            guard lineBytes.count > 7,
+                  line.hasPrefix("name "),
+                  lineBytes[5] >= 0x31 && lineBytes[5] <= 0x38,
+                  lineBytes[6] == 0x20 else { return nil }
+            let slot = Int(lineBytes[5] - 0x30)
+            let bit: UInt32 = 1 << UInt32(slot - 1)
+            guard (mask & bit) != 0, (seenName & bit) == 0 else { return nil }
+            guard let nick = String(bytes: lineBytes[7...], encoding: .utf8),
+                  isValidNickname(nick) else { return nil }
+            names[slot] = nick
+            seenName |= bit
+        }
+
+        return (mask: mask, names: names)
     }
 
     public static func inspectSaves(
@@ -146,7 +208,10 @@ public enum SaveAndLogInspector {
         let hasDevice = fm.fileExists(atPath: deviceSaveURL.path)
         let hasSync = fm.fileExists(atPath: saveURL.path + ".sync")
 
-        var dirsToMeasure = users.map(\.saveDirURL)
+        var dirsToMeasure: [URL] = [saveURL]
+        for slot in 2...8 {
+            dirsToMeasure.append(URL(fileURLWithPath: "\(saveURL.path)_user\(slot)", isDirectory: true))
+        }
         if hasDevice { dirsToMeasure.append(deviceSaveURL) }
 
         var totalBytes: Int64 = 0
